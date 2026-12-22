@@ -103,6 +103,49 @@ priv fn zero_alloc_additive_codecs_probe(mut ring: [u8]) -> bool {
         return false
     }
 
+    let cf_in: ChunkForceCmd = ChunkForceCmd {
+        dim: -1i32,
+        cx: -42i32,
+        cz: 1024i32,
+        force: 1u8,
+    }
+    let cf_buf: [u8; 16] = [0xBBu8; 16]
+    if encode_cmd_chunk_force(cf_in, mut cf_buf) != CMD_CHUNK_FORCE_BYTES {
+        return false
+    }
+    if cf_buf[13] != 0u8 || cf_buf[14] != 0u8 || cf_buf[15] != 0u8 {
+        return false
+    }
+    if decode_cmd_chunk_force(cf_buf) != .Some(cf_in) {
+        return false
+    }
+    let short_cf: [u8; 15] = [0x6Bu8; 15]
+    if encode_cmd_chunk_force(cf_in, mut short_cf) != 0u64 {
+        return false
+    }
+    if short_cf[0] != 0x6Bu8 || short_cf[14] != 0x6Bu8 {
+        return false
+    }
+    if !(decode_cmd_chunk_force(short_cf) is .None) {
+        return false
+    }
+    let long_cf: [u8; 17] = [0u8; 17]
+    if !(decode_cmd_chunk_force(long_cf) is .None) {
+        return false
+    }
+    if !cmd_push(mut ring, CMD_CHUNK_FORCE, 0u16, cf_buf) {
+        return false
+    }
+    let .Some(cf_hdr) = cmd_pop_into(mut ring, mut popped) else {
+        return false
+    }
+    if cf_hdr.opcode != CMD_CHUNK_FORCE || cf_hdr.payload_len != 16u32 {
+        return false
+    }
+    if decode_cmd_chunk_force(popped[0u64..16u64]) != .Some(cf_in) {
+        return false
+    }
+
     let st_in: ShaderStateWire = make_sample_shader_state()
     let sbuf: [u8; 124] = [0xCCu8; 124]
     if encode_shader_state_wire(st_in, mut sbuf) != SHADER_STATE_WIRE_BYTES {
@@ -936,4 +979,230 @@ test "checks HF_TERRAIN_DRAW_PASS_MASK codegen guards against duplicates and ove
     assert has_overlapping_field(ext_alias, HF_TERRAIN_DRAW_PASS_MASK, 4u64)
     assert wire_test_count_substr(emit_blood_abi(ext_alias), "HF_TERRAIN_DRAW_PASS_MASK") == 0u64
     assert wire_test_count_substr(emit_java_host_abi(ext_alias), "HF_TERRAIN_DRAW_PASS_MASK") == 0u64
+}
+
+test "checks OUT_SUPPRESS_VANILLA_DROPS, CMD_COMPONENT_INTERN, and CMD_CHUNK_FORCE parity and codegen guards" {
+    let schema: AbiSchema = canonical_abi_schema()
+    assert ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
+    assert compute_abi_schema_hash(schema) == ABI_SCHEMA_HASH
+    assert check_abi_schema_hash(schema) is .Ok(_)
+
+    // OUT_SUPPRESS_VANILLA_DROPS takes bit 12 (first free power-of-two after OUT_CANCEL_INTERACT = 1 << 11).
+    assert OUT_CANCEL_INTERACT == (1u32 << 11u32)
+    assert OUT_SUPPRESS_VANILLA_DROPS == (1u32 << 12u32)
+    assert OUT_SUPPRESS_VANILLA_DROPS == 4096u32
+    assert (OUT_SUPPRESS_VANILLA_DROPS & (OUT_SUPPRESS_VANILLA_DROPS - 1u32)) == 0u32
+    assert OUT_SUPPRESS_VANILLA_DROPS != OUT_CANCEL_EVENT
+    assert (OUT_SUPPRESS_VANILLA_DROPS & ((1u32 << 12u32) - 1u32)) == 0u32
+    let oi: u64 = 0u64
+    while oi < schema.out_flags.len() {
+        assert schema.out_flags[oi].bit != 12u8
+        assert !std.bytes.eq(schema.out_flags[oi].name, "OUT_SUPPRESS_VANILLA_DROPS")
+        assert ((1u32 << schema.out_flags[oi].bit.to_u32()) & OUT_SUPPRESS_VANILLA_DROPS) == 0u32
+        oi += 1u64
+    }
+
+    // CMD_COMPONENT_INTERN (34) exists in the canonical schema; CMD_CHUNK_FORCE takes opcode 37.
+    assert CMD_COMPONENT_INTERN == 34u16
+    assert find_cmd_opcode(schema, "CMD_COMPONENT_INTERN") == .Some(34u16)
+    assert CMD_SYNTH_MOUSE == 36u16
+    assert CMD_CHUNK_FORCE == 37u16
+    assert CMD_CHUNK_FORCE != CMD_COMPONENT_INTERN
+    assert CMD_CHUNK_FORCE != CMD_PORT_MIRROR_SYNC
+    assert CMD_CHUNK_FORCE != CMD_SYNTH_MOUSE
+    assert CMD_CHUNK_FORCE != CMD_WRAP
+    assert CMD_CHUNK_FORCE_BYTES == 16u64
+    assert CMD_CHUNK_FORCE_OFF_DIM == 0u64
+    assert CMD_CHUNK_FORCE_OFF_CX == 4u64
+    assert CMD_CHUNK_FORCE_OFF_CZ == 8u64
+    assert CMD_CHUNK_FORCE_OFF_FORCE == 12u64
+    assert CMD_CHUNK_FORCE_OFF_PAD == 13u64
+    assert CMD_CHUNK_FORCE_OFF_PAD + 3u64 == CMD_CHUNK_FORCE_BYTES
+    let ci: u64 = 0u64
+    while ci < schema.cmds.len() {
+        assert schema.cmds[ci].opcode != CMD_CHUNK_FORCE
+        assert !std.bytes.eq(schema.cmds[ci].name, "CMD_CHUNK_FORCE")
+        ci += 1u64
+    }
+
+    let out_doc: str = "Request that the host suppress vanilla drops for the current event (additive)."
+    let cmd_doc: str = "16 B: dim:i32@0, cx:i32@4, cz:i32@8, force:u8@12, pad:[u8;3]@13 (opcode 37, additive)."
+    let blood_src: str = emit_blood_abi(schema)
+    let java_src: str = emit_java_host_abi(schema)
+
+    assert blood_src.contains("pub const OUT_CANCEL_INTERACT: u32 = 1u32 << 11u32\n/// ${out_doc}\npub const OUT_SUPPRESS_VANILLA_DROPS: u32 = 1u32 << 12u32\n")
+    assert java_src.contains("    public static final int OUT_CANCEL_INTERACT = 1 << 11;\n    /** ${out_doc} */\n    public static final int OUT_SUPPRESS_VANILLA_DROPS = 1 << 12;\n")
+    assert wire_test_count_substr(blood_src, "pub const OUT_SUPPRESS_VANILLA_DROPS") == 1u64
+    assert wire_test_count_substr(java_src, "public static final int OUT_SUPPRESS_VANILLA_DROPS") == 1u64
+
+    assert blood_src.contains("/// [Server, min 16 B] ${cmd_doc}\npub const CMD_CHUNK_FORCE: u16 = 37u16\n")
+    assert java_src.contains("    public static final int CMD_SYNTH_MOUSE = 36;\n    /** ${cmd_doc} */\n    public static final int CMD_CHUNK_FORCE = 37;\n")
+    assert wire_test_count_substr(blood_src, "pub const CMD_CHUNK_FORCE: u16") == 1u64
+    assert wire_test_count_substr(java_src, "public static final int CMD_CHUNK_FORCE =") == 1u64
+    assert blood_src.contains("pub const CMD_CHUNK_FORCE_BYTES: u64 = 16u64\n")
+    assert blood_src.contains("pub const CMD_CHUNK_FORCE_OFF_DIM: u64 = 0u64\n")
+    assert blood_src.contains("pub const CMD_CHUNK_FORCE_OFF_CX: u64 = 4u64\n")
+    assert blood_src.contains("pub const CMD_CHUNK_FORCE_OFF_CZ: u64 = 8u64\n")
+    assert blood_src.contains("pub const CMD_CHUNK_FORCE_OFF_FORCE: u64 = 12u64\n")
+    assert blood_src.contains("pub const CMD_CHUNK_FORCE_OFF_PAD: u64 = 13u64\n")
+    assert java_src.contains("    public static final int CMD_CHUNK_FORCE_BYTES = 16;\n")
+    assert java_src.contains("    public static final int CMD_CHUNK_FORCE_OFF_DIM = 0;\n")
+    assert java_src.contains("    public static final int CMD_CHUNK_FORCE_OFF_CX = 4;\n")
+    assert java_src.contains("    public static final int CMD_CHUNK_FORCE_OFF_CZ = 8;\n")
+    assert java_src.contains("    public static final int CMD_CHUNK_FORCE_OFF_FORCE = 12;\n")
+    assert java_src.contains("    public static final int CMD_CHUNK_FORCE_OFF_PAD = 13;\n")
+    assert blood_src.contains("        37u16 => CAP_WORLD_WRITE,\n")
+    assert blood_src.contains("        37u16 => 16u16,\n")
+    assert wire_test_count_substr(blood_src, "        37u16 => ") == 2u64
+    assert java_src.contains("            case 36: return CMD_SYNTH_MOUSE_BYTES;\n            case 37: return CMD_CHUNK_FORCE_BYTES;\n")
+    assert wire_test_count_substr(java_src, "            case 37: ") == 4u64
+
+    // Extended schema declaring OUT_SUPPRESS_VANILLA_DROPS at bit 12 emits no duplicate.
+    let ext_osame: AbiSchema = canonical_abi_schema()
+    ext_osame.out_flags.push(AbiFlagSpec {
+        bit: 12u8,
+        name: "OUT_SUPPRESS_VANILLA_DROPS",
+        doc: "Extended schema vanilla drop suppression flag.",
+    })
+    assert validate_abi_schema(ext_osame) is .Ok(_)
+    assert wire_test_count_substr(emit_blood_abi(ext_osame), "pub const OUT_SUPPRESS_VANILLA_DROPS") == 1u64
+    assert wire_test_count_substr(emit_java_host_abi(ext_osame), "public static final int OUT_SUPPRESS_VANILLA_DROPS") == 1u64
+
+    // Extended schema declaring OUT_SUPPRESS_VANILLA_DROPS at another bit emits no duplicate at bit 12.
+    let ext_oname: AbiSchema = canonical_abi_schema()
+    ext_oname.out_flags.push(AbiFlagSpec {
+        bit: 15u8,
+        name: "OUT_SUPPRESS_VANILLA_DROPS",
+        doc: "Extended schema relocated drop suppression flag.",
+    })
+    assert validate_abi_schema(ext_oname) is .Ok(_)
+    let blood_oname: str = emit_blood_abi(ext_oname)
+    let java_oname: str = emit_java_host_abi(ext_oname)
+    assert wire_test_count_substr(blood_oname, "pub const OUT_SUPPRESS_VANILLA_DROPS") == 1u64
+    assert wire_test_count_substr(java_oname, "public static final int OUT_SUPPRESS_VANILLA_DROPS") == 1u64
+    assert !blood_oname.contains("OUT_SUPPRESS_VANILLA_DROPS: u32 = 1u32 << 12u32")
+    assert !java_oname.contains("OUT_SUPPRESS_VANILLA_DROPS = 1 << 12;")
+
+    // Extended schema claiming bit 12 under another name suppresses the additive flag.
+    let ext_ocol: AbiSchema = canonical_abi_schema()
+    ext_ocol.out_flags.push(AbiFlagSpec {
+        bit: 12u8,
+        name: "OUT_OTHER_12",
+        doc: "Extended schema flag occupying bit 12.",
+    })
+    assert validate_abi_schema(ext_ocol) is .Ok(_)
+    let blood_ocol: str = emit_blood_abi(ext_ocol)
+    let java_ocol: str = emit_java_host_abi(ext_ocol)
+    assert wire_test_count_substr(blood_ocol, "OUT_SUPPRESS_VANILLA_DROPS") == 0u64
+    assert wire_test_count_substr(java_ocol, "OUT_SUPPRESS_VANILLA_DROPS") == 0u64
+    assert wire_test_count_substr(blood_ocol, "pub const OUT_OTHER_12") == 1u64
+    assert wire_test_count_substr(java_ocol, "public static final int OUT_OTHER_12") == 1u64
+
+    // Extended schema declaring CMD_CHUNK_FORCE at opcode 37 emits no duplicate constant or match arm.
+    let ext_csame: AbiSchema = canonical_abi_schema()
+    ext_csame.cmds.push(AbiCmdSpec {
+        opcode: 37u16,
+        name: "CMD_CHUNK_FORCE",
+        payload_bytes: 16u16,
+        domain: .Server,
+        required_cap: ABI_CAP_WORLD_WRITE,
+        doc: "Extended schema chunk force command.",
+    })
+    assert validate_abi_schema(ext_csame) is .Ok(_)
+    let blood_csame: str = emit_blood_abi(ext_csame)
+    let java_csame: str = emit_java_host_abi(ext_csame)
+    assert wire_test_count_substr(blood_csame, "pub const CMD_CHUNK_FORCE: u16") == 1u64
+    assert wire_test_count_substr(java_csame, "public static final int CMD_CHUNK_FORCE =") == 1u64
+    assert wire_test_count_substr(blood_csame, "        37u16 => ") == 2u64
+    assert wire_test_count_substr(java_csame, "            case 37: ") == 4u64
+
+    // Extended schema declaring CMD_CHUNK_FORCE at opcode 38 suppresses additive opcode 37.
+    let ext_cname: AbiSchema = canonical_abi_schema()
+    ext_cname.cmds.push(AbiCmdSpec {
+        opcode: 38u16,
+        name: "CMD_CHUNK_FORCE",
+        payload_bytes: 16u16,
+        domain: .Server,
+        required_cap: ABI_CAP_WORLD_WRITE,
+        doc: "Extended schema relocated chunk force command.",
+    })
+    assert validate_abi_schema(ext_cname) is .Ok(_)
+    let blood_cname: str = emit_blood_abi(ext_cname)
+    let java_cname: str = emit_java_host_abi(ext_cname)
+    assert wire_test_count_substr(blood_cname, "pub const CMD_CHUNK_FORCE: u16") == 1u64
+    assert wire_test_count_substr(java_cname, "public static final int CMD_CHUNK_FORCE =") == 1u64
+    assert wire_test_count_substr(blood_cname, "        37u16 => ") == 0u64
+    assert wire_test_count_substr(java_cname, "            case 37: ") == 3u64
+
+    // Extended schema claiming opcode 37 under another name suppresses additive CMD_CHUNK_FORCE.
+    let ext_ccol: AbiSchema = canonical_abi_schema()
+    ext_ccol.cmds.push(AbiCmdSpec {
+        opcode: 37u16,
+        name: "CMD_OTHER_37",
+        payload_bytes: 8u16,
+        domain: .Server,
+        required_cap: ABI_CAP_WORLD_WRITE,
+        doc: "Extended schema command occupying opcode 37.",
+    })
+    assert validate_abi_schema(ext_ccol) is .Ok(_)
+    let blood_ccol: str = emit_blood_abi(ext_ccol)
+    let java_ccol: str = emit_java_host_abi(ext_ccol)
+    assert wire_test_count_substr(blood_ccol, "pub const CMD_CHUNK_FORCE: u16") == 0u64
+    assert wire_test_count_substr(java_ccol, "public static final int CMD_CHUNK_FORCE =") == 0u64
+    assert wire_test_count_substr(blood_ccol, "pub const CMD_OTHER_37: u16") == 1u64
+    assert wire_test_count_substr(java_ccol, "public static final int CMD_OTHER_37 =") == 1u64
+    assert wire_test_count_substr(blood_ccol, "        37u16 => ") == 2u64
+    assert wire_test_count_substr(java_ccol, "            case 37: ") == 4u64
+    assert !java_ccol.contains("case 37: return CMD_CHUNK_FORCE_BYTES;")
+}
+
+test "checks CMD_CHUNK_FORCE byte-exact codec, pad zeroing, signed coords, and invalid lengths" {
+    let cmd: ChunkForceCmd = ChunkForceCmd {
+        dim: -1i32,
+        cx: -42i32,
+        cz: 1024i32,
+        force: 1u8,
+    }
+    let buf: [u8; 20] = [0xEEu8; 20]
+    assert encode_cmd_chunk_force(cmd, mut buf) == CMD_CHUNK_FORCE_BYTES
+    // dim = -1 (0xFFFF_FFFF LE)
+    assert buf[0] == 0xFFu8 && buf[1] == 0xFFu8 && buf[2] == 0xFFu8 && buf[3] == 0xFFu8
+    // cx = -42 (0xFFFF_FFD6 LE)
+    assert buf[4] == 0xD6u8 && buf[5] == 0xFFu8 && buf[6] == 0xFFu8 && buf[7] == 0xFFu8
+    // cz = 1024 (0x0000_0400 LE)
+    assert buf[8] == 0x00u8 && buf[9] == 0x04u8 && buf[10] == 0x00u8 && buf[11] == 0x00u8
+    // force = 1, pad[3] = 0
+    assert buf[12] == 1u8
+    assert buf[13] == 0u8 && buf[14] == 0u8 && buf[15] == 0u8
+    // Trailing bytes past 16 remain untouched.
+    assert buf[16] == 0xEEu8 && buf[17] == 0xEEu8 && buf[18] == 0xEEu8 && buf[19] == 0xEEu8
+
+    // Non-zero pad bytes are ignored on decode.
+    buf[13] = 0xDEu8
+    buf[14] = 0xADu8
+    buf[15] = 0xBEu8
+    assert decode_cmd_chunk_force(buf[0u64..16u64]) == .Some(cmd)
+
+    // Extreme i32 bounds and raw u8 force byte round-trip cleanly.
+    let i32_min: i32 = -2147483647i32 - 1i32
+    let i32_max: i32 = 2147483647i32
+    let ext: ChunkForceCmd = ChunkForceCmd {
+        dim: i32_min,
+        cx: i32_max,
+        cz: -2147483647i32,
+        force: 0xFFu8,
+    }
+    let ebuf: [u8; 16] = [0x99u8; 16]
+    assert encode_cmd_chunk_force(ext, mut ebuf) == CMD_CHUNK_FORCE_BYTES
+    assert ebuf[13] == 0u8 && ebuf[14] == 0u8 && ebuf[15] == 0u8
+    assert decode_cmd_chunk_force(ebuf) == .Some(ext)
+
+    // Short buffers fail without mutating; non-16 lengths fail decode.
+    let short_buf: [u8; 15] = [0x5Au8; 15]
+    assert encode_cmd_chunk_force(cmd, mut short_buf) == 0u64
+    assert short_buf[0] == 0x5Au8 && short_buf[14] == 0x5Au8
+    assert decode_cmd_chunk_force(short_buf[0u64..0u64]) is .None
+    assert decode_cmd_chunk_force(short_buf) is .None
+    let long_buf: [u8; 17] = [0u8; 17]
+    assert decode_cmd_chunk_force(long_buf) is .None
 }

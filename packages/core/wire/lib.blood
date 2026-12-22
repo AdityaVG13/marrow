@@ -171,6 +171,24 @@ pub const SYNTH_MOUSE_ACTION_MOVE: u8 = 2u8
 /// `CMD_SYNTH_MOUSE` flag bit 0: `0` = logical GUI pixels, `1` = framebuffer pixels.
 pub const SYNTH_MOUSE_FLAG_FRAMEBUFFER: u32 = 1u32 << 0u32
 
+/// Exact byte size of one `CMD_CHUNK_FORCE` (`opcode = 37`) payload.
+pub const CMD_CHUNK_FORCE_BYTES: u64 = 16u64
+
+/// Byte offset of `dim: i32` inside a `CMD_CHUNK_FORCE` payload.
+pub const CMD_CHUNK_FORCE_OFF_DIM: u64 = 0u64
+
+/// Byte offset of `cx: i32` inside a `CMD_CHUNK_FORCE` payload.
+pub const CMD_CHUNK_FORCE_OFF_CX: u64 = 4u64
+
+/// Byte offset of `cz: i32` inside a `CMD_CHUNK_FORCE` payload.
+pub const CMD_CHUNK_FORCE_OFF_CZ: u64 = 8u64
+
+/// Byte offset of `force: u8` inside a `CMD_CHUNK_FORCE` payload.
+pub const CMD_CHUNK_FORCE_OFF_FORCE: u64 = 12u64
+
+/// Byte offset of reserved zero `pad: [u8; 3]` inside a `CMD_CHUNK_FORCE` payload.
+pub const CMD_CHUNK_FORCE_OFF_PAD: u64 = 13u64
+
 /// Number of dense `stage_programs` slots in `ShaderStateWire` (matches `ShaderGbufferBridge.STAGE_TABLE_SIZE`).
 pub const SHADER_STATE_STAGE_COUNT: u64 = 27u64
 
@@ -905,6 +923,9 @@ pub const OUT_SET_ANGLES: u32 = 1u32 << 10u32
 /// Request that the host cancel the current block or item interaction.
 pub const OUT_CANCEL_INTERACT: u32 = 1u32 << 11u32
 
+/// Request that the host suppress vanilla drops for the current event. Additive constant: preserves `ABI_SCHEMA_HASH`.
+pub const OUT_SUPPRESS_VANILLA_DROPS: u32 = 1u32 << 12u32
+
 // ---------------------------------------------------------------------------
 // Hook mask bits (HF_ACTIVE_HOOKS_MASK, bits 0..39 core; 40..44 Vessel; 45..63 reserved)
 // ---------------------------------------------------------------------------
@@ -1223,6 +1244,10 @@ pub const CMD_MARK_SECTION_DIRTY: u16 = 31u16
 /// Command opcode: synthesize a vanilla host GUI mouse move or button event (`16 B` payload).
 /// Uses opcode `36` because `26..35` are already occupied (`CMD_SET_PLAYER_SLOT` through `CMD_PORT_MIRROR_SYNC`).
 pub const CMD_SYNTH_MOUSE: u16 = 36u16
+
+/// Command opcode: force-load or release a chunk ticket (`16 B` payload: `dim:i32@0, cx:i32@4, cz:i32@8, force:u8@12, pad:[u8;3]@13`).
+/// Additive constant using opcode `37` (first free after `CMD_SYNTH_MOUSE = 36`); preserves `ABI_SCHEMA_HASH`.
+pub const CMD_CHUNK_FORCE: u16 = 37u16
 
 /// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
 pub const CMD_WRAP: u16 = 0xFFFFu16
@@ -1544,6 +1569,19 @@ pub struct SynthMouseCmd {
     pub action: u8
     /// Coordinate-space and auxiliary flags (bit `0` = `SYNTH_MOUSE_FLAG_FRAMEBUFFER`).
     pub flags: u32
+}
+
+/// Decoded `16 B` `CMD_CHUNK_FORCE` payload for forcing or releasing a chunk ticket.
+@derive(Copy, Eq)
+pub struct ChunkForceCmd {
+    /// Target dimension identifier.
+    pub dim: i32
+    /// Target chunk X coordinate.
+    pub cx: i32
+    /// Target chunk Z coordinate.
+    pub cz: i32
+    /// Force state (`0` = release, non-zero = force-load).
+    pub force: u8
 }
 
 /// Decoded `124 B` `QUERY_SHADER_STATE` payload matching Java `HostAbi.ShaderStateWire`.
@@ -2193,7 +2231,7 @@ pub fn packet_pop_into(mut half_ring: [u8], mut out: [u8]) -> Option<(u64, u32, 
 }
 
 // ---------------------------------------------------------------------------
-// Additive wire payload codecs (CMD_SYNTH_MOUSE, QUERY_SHADER_STATE)
+// Additive wire payload codecs (CMD_SYNTH_MOUSE, CMD_CHUNK_FORCE, QUERY_SHADER_STATE)
 // ---------------------------------------------------------------------------
 
 /// Encodes `cmd` as a `16 B` little-endian `CMD_SYNTH_MOUSE` payload into `dst`.
@@ -2227,6 +2265,40 @@ pub fn decode_cmd_synth_mouse(raw: [u8]) -> Option<SynthMouseCmd> {
         button: raw[CMD_SYNTH_MOUSE_OFF_BUTTON],
         action: raw[CMD_SYNTH_MOUSE_OFF_ACTION],
         flags: get_u32_le(raw, CMD_SYNTH_MOUSE_OFF_FLAGS),
+    })
+}
+
+/// Encodes `cmd` as a `16 B` little-endian `CMD_CHUNK_FORCE` payload into `dst`.
+/// Writes `0` into the reserved `[u8; 3]` padding at bytes `13..16`.
+/// Returns `CMD_CHUNK_FORCE_BYTES` (`16`) on success, or `0` without mutating `dst` when `dst.len() < 16`.
+@budget(max_heap_allocs: 0)
+pub fn encode_cmd_chunk_force(cmd: ChunkForceCmd, mut dst: [u8]) -> u64 {
+    if dst.len() < CMD_CHUNK_FORCE_BYTES {
+        return 0u64
+    }
+    put_i32_le(mut dst, CMD_CHUNK_FORCE_OFF_DIM, cmd.dim)
+    put_i32_le(mut dst, CMD_CHUNK_FORCE_OFF_CX, cmd.cx)
+    put_i32_le(mut dst, CMD_CHUNK_FORCE_OFF_CZ, cmd.cz)
+    dst[CMD_CHUNK_FORCE_OFF_FORCE] = cmd.force
+    dst[CMD_CHUNK_FORCE_OFF_PAD] = 0u8
+    dst[CMD_CHUNK_FORCE_OFF_PAD + 1u64] = 0u8
+    dst[CMD_CHUNK_FORCE_OFF_PAD + 2u64] = 0u8
+    CMD_CHUNK_FORCE_BYTES
+}
+
+/// Decodes an exact `16 B` little-endian `CMD_CHUNK_FORCE` payload from `raw`.
+/// Ignores reserved padding bytes `13..16`.
+/// Returns `.None` when `raw.len() != CMD_CHUNK_FORCE_BYTES`.
+@budget(max_heap_allocs: 0)
+pub fn decode_cmd_chunk_force(raw: [u8]) -> Option<ChunkForceCmd> {
+    if raw.len() != CMD_CHUNK_FORCE_BYTES {
+        return .None
+    }
+    .Some(ChunkForceCmd {
+        dim: get_i32_le(raw, CMD_CHUNK_FORCE_OFF_DIM),
+        cx: get_i32_le(raw, CMD_CHUNK_FORCE_OFF_CX),
+        cz: get_i32_le(raw, CMD_CHUNK_FORCE_OFF_CZ),
+        force: raw[CMD_CHUNK_FORCE_OFF_FORCE],
     })
 }
 
@@ -2372,6 +2444,7 @@ test "checks core ABI constants and HostFrame layout" {
     assert OUT_BREAK_SPEED_OVERRIDE == 512u32
     assert OUT_SET_ANGLES == 1024u32
     assert OUT_CANCEL_INTERACT == 2048u32
+    assert OUT_SUPPRESS_VANILLA_DROPS == 4096u32
     assert HOOK_INIT == 1u64
     assert HOOK_WORLD_TRANSLUCENT == (1u64 << 18u64)
     assert HOOK_REGISTER_CONTENT == (1u64 << 19u64)
@@ -2387,6 +2460,7 @@ test "checks core ABI constants and HostFrame layout" {
     assert ABI_SCHEMA_HASH == 0xDDF946659267068Cu64
     assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64 && QUERY_ABI_SCHEMA_HASH == 13u64 && QUERY_SHADER_STATE == 14u64 && QUERY_SHADER_STAGE_FBOS == 15u64
     assert CMD_SYNTH_MOUSE == 36u16 && CMD_SYNTH_MOUSE_BYTES == 16u64
+    assert CMD_CHUNK_FORCE == 37u16 && CMD_CHUNK_FORCE_BYTES == 16u64
     assert SHADER_STATE_STAGE_COUNT == 27u64 && SHADER_STATE_WIRE_BYTES == 124u64
     assert SHADER_STAGE_FBOS_COUNT == 27u64 && SHADER_STAGE_FBOS_BYTES == 108u64 && SHADER_STAGE_FBOS_BYTES == SHADER_STAGE_FBOS_COUNT * 4u64
     assert HF_DEPTHTEX1_FBO == 0x3CCu64
@@ -3381,19 +3455,20 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     }
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
-    let outs: [u32; 12] = [
+    let outs: [u32; 13] = [
         OUT_CANCEL_EVENT, OUT_GRAB_CURSOR, OUT_UNGRAB_CURSOR, OUT_DIRTY_CHUNKS,
         OUT_SCREENSHOT_READY, OUT_QUIT, OUT_CAMERA_OVERRIDE, OUT_BAKE_ICONS,
-        OUT_MOVEMENT_OVERRIDE, OUT_BREAK_SPEED_OVERRIDE, OUT_SET_ANGLES, OUT_CANCEL_INTERACT
+        OUT_MOVEMENT_OVERRIDE, OUT_BREAK_SPEED_OVERRIDE, OUT_SET_ANGLES, OUT_CANCEL_INTERACT,
+        OUT_SUPPRESS_VANILLA_DROPS
     ]
     let seen_outs: u32 = 0u32
-    for i in 0..12u32 {
+    for i in 0..13u32 {
         let o: u32 = outs[i.to_u64()]
         assert o == (1u32 << i)
         assert (seen_outs & o) == 0u32
         seen_outs = seen_outs | o
     }
-    assert seen_outs == ((1u32 << 12u32) - 1u32)
+    assert seen_outs == ((1u32 << 13u32) - 1u32)
 
     let hflags: [u32; 8] = [
         HOST_FLAG_HEADLESS, HOST_FLAG_AGENT, HOST_FLAG_SPLASH_DONE, HOST_FLAG_SERVER,

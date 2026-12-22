@@ -236,6 +236,7 @@ public final class CrossLangWireTest {
         byte[] dualRingInitJava;
         byte[] dualRingHdrJava;
         byte[] synthMouseJavaBytes;
+        byte[] chunkForceJavaBytes;
         byte[] shaderStateJavaBytes;
     }
 
@@ -520,6 +521,13 @@ public final class CrossLangWireTest {
             HostAbi.SYNTH_MOUSE_BUTTON_MIDDLE, HostAbi.SYNTH_MOUSE_ACTION_MOVE, 0xFFFFFFFF);
         writeBytes(ioDir.resolve("c7_mouse_java.bin"), fx.synthMouseJavaBytes);
 
+        fx.chunkForceJavaBytes = new byte[3 * HostAbi.CMD_CHUNK_FORCE_BYTES];
+        Arrays.fill(fx.chunkForceJavaBytes, (byte) 0xCC);
+        putChunkForceJava(fx.chunkForceJavaBytes, 0, 0, 0, 0, 0);
+        putChunkForceJava(fx.chunkForceJavaBytes, 16, -1, -42, 1024, 1);
+        putChunkForceJava(fx.chunkForceJavaBytes, 32, Integer.MIN_VALUE, Integer.MAX_VALUE, -2147483647, 0xFF);
+        writeBytes(ioDir.resolve("c7_chunk_force_java.bin"), fx.chunkForceJavaBytes);
+
         fx.shaderStateJavaBytes = new byte[3 * HostAbi.SHADER_STATE_WIRE_BYTES];
         Arrays.fill(fx.shaderStateJavaBytes, (byte) 0xCC);
         checkEq(124L, HostAbi.packShaderState(false, 0, 0, 0, 0, 0, null, fx.shaderStateJavaBytes, 0),
@@ -552,6 +560,16 @@ public final class CrossLangWireTest {
         dst[off + HostAbi.CMD_SYNTH_MOUSE_OFF_ACTION] = (byte) action;
         putU16Le(dst, off + HostAbi.CMD_SYNTH_MOUSE_OFF_PAD, 0);
         putU32Le(dst, off + HostAbi.CMD_SYNTH_MOUSE_OFF_FLAGS, flags);
+    }
+
+    private static void putChunkForceJava(byte[] dst, int off, int dim, int cx, int cz, int force) {
+        putU32Le(dst, off + HostAbi.CMD_CHUNK_FORCE_OFF_DIM, dim);
+        putU32Le(dst, off + HostAbi.CMD_CHUNK_FORCE_OFF_CX, cx);
+        putU32Le(dst, off + HostAbi.CMD_CHUNK_FORCE_OFF_CZ, cz);
+        dst[off + HostAbi.CMD_CHUNK_FORCE_OFF_FORCE] = (byte) force;
+        dst[off + HostAbi.CMD_CHUNK_FORCE_OFF_PAD] = 0;
+        dst[off + HostAbi.CMD_CHUNK_FORCE_OFF_PAD + 1] = 0;
+        dst[off + HostAbi.CMD_CHUNK_FORCE_OFF_PAD + 2] = 0;
     }
 
     private static byte[] extractFirstRecord(OffHeapRegion ring) {
@@ -1404,6 +1422,34 @@ public final class CrossLangWireTest {
         checkEq(108L, HostAbi.SHADER_STAGE_FBOS_BYTES, "C7 SHADER_STAGE_FBOS_BYTES == 108");
         checkEq(HostAbi.SHADER_STAGE_FBOS_COUNT * 4L, HostAbi.SHADER_STAGE_FBOS_BYTES,
             "C7 SHADER_STAGE_FBOS_BYTES == SHADER_STAGE_FBOS_COUNT * 4");
+        checkEqHex32(le32(c, p), HostAbi.OUT_CANCEL_INTERACT, "C7 OUT_CANCEL_INTERACT"); p += 4;
+        checkEqHex32(le32(c, p), HostAbi.OUT_SUPPRESS_VANILLA_DROPS, "C7 OUT_SUPPRESS_VANILLA_DROPS"); p += 4;
+        checkEq(1L << 12, HostAbi.OUT_SUPPRESS_VANILLA_DROPS, "C7 OUT_SUPPRESS_VANILLA_DROPS == 1 << 12");
+        checkEq(0L, HostAbi.OUT_SUPPRESS_VANILLA_DROPS & (HostAbi.OUT_SUPPRESS_VANILLA_DROPS - 1),
+            "C7 OUT_SUPPRESS_VANILLA_DROPS is power of two");
+        checkEq(0L, HostAbi.OUT_SUPPRESS_VANILLA_DROPS & ((1 << 12) - 1),
+            "C7 OUT_SUPPRESS_VANILLA_DROPS disjoint from bits 0..11");
+        checkEq(le16u(c, p), HostAbi.CMD_COMPONENT_INTERN, "C7 CMD_COMPONENT_INTERN"); p += 2;
+        checkEq(34L, HostAbi.CMD_COMPONENT_INTERN, "C7 CMD_COMPONENT_INTERN == 34");
+        checkEq(le16u(c, p), HostAbi.CMD_CHUNK_FORCE, "C7 CMD_CHUNK_FORCE"); p += 2;
+        checkEq(37L, HostAbi.CMD_CHUNK_FORCE, "C7 CMD_CHUNK_FORCE == 37 (first free after 36)");
+        check(HostAbi.CMD_CHUNK_FORCE != HostAbi.CMD_SYNTH_MOUSE, "C7 CMD_CHUNK_FORCE != CMD_SYNTH_MOUSE");
+        check(HostAbi.CMD_CHUNK_FORCE != HostAbi.CMD_COMPONENT_INTERN, "C7 CMD_CHUNK_FORCE != CMD_COMPONENT_INTERN");
+        check(HostAbi.CMD_CHUNK_FORCE != HostAbi.CMD_WRAP, "C7 CMD_CHUNK_FORCE != CMD_WRAP");
+        checkEq(HostAbi.CMD_CHUNK_FORCE_BYTES, HostAbi.cmdMinPayloadBytes(HostAbi.CMD_CHUNK_FORCE),
+            "C7 cmdMinPayloadBytes(CMD_CHUNK_FORCE) == 16");
+        checkEq(le64(c, p), HostAbi.CMD_CHUNK_FORCE_BYTES, "C7 CMD_CHUNK_FORCE_BYTES"); p += 8;
+        checkEq(16L, HostAbi.CMD_CHUNK_FORCE_BYTES, "C7 CMD_CHUNK_FORCE_BYTES == 16");
+        checkEq(le64(c, p), HostAbi.CMD_CHUNK_FORCE_OFF_DIM, "C7 CMD_CHUNK_FORCE_OFF_DIM"); p += 8;
+        checkEq(0L, HostAbi.CMD_CHUNK_FORCE_OFF_DIM, "C7 CMD_CHUNK_FORCE_OFF_DIM == 0");
+        checkEq(le64(c, p), HostAbi.CMD_CHUNK_FORCE_OFF_CX, "C7 CMD_CHUNK_FORCE_OFF_CX"); p += 8;
+        checkEq(4L, HostAbi.CMD_CHUNK_FORCE_OFF_CX, "C7 CMD_CHUNK_FORCE_OFF_CX == 4");
+        checkEq(le64(c, p), HostAbi.CMD_CHUNK_FORCE_OFF_CZ, "C7 CMD_CHUNK_FORCE_OFF_CZ"); p += 8;
+        checkEq(8L, HostAbi.CMD_CHUNK_FORCE_OFF_CZ, "C7 CMD_CHUNK_FORCE_OFF_CZ == 8");
+        checkEq(le64(c, p), HostAbi.CMD_CHUNK_FORCE_OFF_FORCE, "C7 CMD_CHUNK_FORCE_OFF_FORCE"); p += 8;
+        checkEq(12L, HostAbi.CMD_CHUNK_FORCE_OFF_FORCE, "C7 CMD_CHUNK_FORCE_OFF_FORCE == 12");
+        checkEq(le64(c, p), HostAbi.CMD_CHUNK_FORCE_OFF_PAD, "C7 CMD_CHUNK_FORCE_OFF_PAD"); p += 8;
+        checkEq(13L, HostAbi.CMD_CHUNK_FORCE_OFF_PAD, "C7 CMD_CHUNK_FORCE_OFF_PAD == 13");
         checkEqHex64(le64(c, p), HostAbi.ABI_SCHEMA_HASH, "C7 wire.ABI_SCHEMA_HASH == HostAbi.ABI_SCHEMA_HASH"); p += 8;
         checkEqHex64(0xDDF946659267068CL, HostAbi.ABI_SCHEMA_HASH, "C7 ABI_SCHEMA_HASH preserved");
         checkEq(c.length, p, "C7 c7_consts.bin exact size");
@@ -1572,10 +1618,80 @@ public final class CrossLangWireTest {
         checkEq(1L, countOccurrences(javaAbiTmPart, "public static final long HF_OTHER_TM_PART"),
             "C7 emit_java_host_abi emits HF_OTHER_TM_PART at 0x3FA");
 
+        String outDropDoc = "Request that the host suppress vanilla drops for the current event (additive).";
+        String cfCmdDoc = "16 B: dim:i32@0, cx:i32@4, cz:i32@8, force:u8@12, pad:[u8;3]@13 (opcode 37, additive).";
+        check(bloodAbiCanon.contains("pub const OUT_CANCEL_INTERACT: u32 = 1u32 << 11u32\n/// " + outDropDoc + "\npub const OUT_SUPPRESS_VANILLA_DROPS: u32 = 1u32 << 12u32\n"),
+            "C7 emit_blood_abi emits OUT_SUPPRESS_VANILLA_DROPS after OUT_CANCEL_INTERACT");
+        check(javaAbiCanon.contains("    public static final int OUT_CANCEL_INTERACT = 1 << 11;\n    /** " + outDropDoc + " */\n    public static final int OUT_SUPPRESS_VANILLA_DROPS = 1 << 12;\n"),
+            "C7 emit_java_host_abi emits OUT_SUPPRESS_VANILLA_DROPS after OUT_CANCEL_INTERACT");
+        checkEq(1L, countOccurrences(bloodAbiCanon, "pub const OUT_SUPPRESS_VANILLA_DROPS"),
+            "C7 emit_blood_abi canonical OUT_SUPPRESS_VANILLA_DROPS count");
+        checkEq(1L, countOccurrences(javaAbiCanon, "public static final int OUT_SUPPRESS_VANILLA_DROPS"),
+            "C7 emit_java_host_abi canonical OUT_SUPPRESS_VANILLA_DROPS count");
+        check(bloodAbiCanon.contains("/// [Server, min 16 B] " + cfCmdDoc + "\npub const CMD_CHUNK_FORCE: u16 = 37u16\n"),
+            "C7 emit_blood_abi emits CMD_CHUNK_FORCE = 37u16");
+        check(javaAbiCanon.contains("    public static final int CMD_SYNTH_MOUSE = 36;\n    /** " + cfCmdDoc + " */\n    public static final int CMD_CHUNK_FORCE = 37;\n"),
+            "C7 emit_java_host_abi emits CMD_CHUNK_FORCE = 37 after CMD_SYNTH_MOUSE");
+        check(javaAbiCanon.contains("            case 36: return CMD_SYNTH_MOUSE_BYTES;\n            case 37: return CMD_CHUNK_FORCE_BYTES;\n"),
+            "C7 emit_java_host_abi emits cmdMinPayloadBytes case 37");
+        checkEq(2L, countOccurrences(bloodAbiCanon, "        37u16 => "),
+            "C7 emit_blood_abi canonical opcode 37 arm count");
+        checkEq(4L, countOccurrences(javaAbiCanon, "            case 37: "),
+            "C7 emit_java_host_abi canonical case 37 count (3 hooks + cmdMinPayloadBytes)");
+
+        String bloodAbiOSame = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_osame.txt")), StandardCharsets.UTF_8);
+        String javaAbiOSame = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_osame.txt")), StandardCharsets.UTF_8);
+        checkEq(1L, countOccurrences(bloodAbiOSame, "pub const OUT_SUPPRESS_VANILLA_DROPS"),
+            "C7 emit_blood_abi extended OUT_SUPPRESS_VANILLA_DROPS count (no duplicate)");
+        checkEq(1L, countOccurrences(javaAbiOSame, "public static final int OUT_SUPPRESS_VANILLA_DROPS"),
+            "C7 emit_java_host_abi extended OUT_SUPPRESS_VANILLA_DROPS count (no duplicate)");
+
+        String bloodAbiOCol = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_ocol.txt")), StandardCharsets.UTF_8);
+        String javaAbiOCol = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_ocol.txt")), StandardCharsets.UTF_8);
+        checkEq(0L, countOccurrences(bloodAbiOCol, "OUT_SUPPRESS_VANILLA_DROPS"),
+            "C7 emit_blood_abi suppresses OUT_SUPPRESS_VANILLA_DROPS when bit 12 is occupied");
+        checkEq(0L, countOccurrences(javaAbiOCol, "OUT_SUPPRESS_VANILLA_DROPS"),
+            "C7 emit_java_host_abi suppresses OUT_SUPPRESS_VANILLA_DROPS when bit 12 is occupied");
+        checkEq(1L, countOccurrences(bloodAbiOCol, "pub const OUT_OTHER_12"),
+            "C7 emit_blood_abi emits OUT_OTHER_12 at bit 12");
+        checkEq(1L, countOccurrences(javaAbiOCol, "public static final int OUT_OTHER_12"),
+            "C7 emit_java_host_abi emits OUT_OTHER_12 at bit 12");
+
+        String bloodAbiCSame = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_csame.txt")), StandardCharsets.UTF_8);
+        String javaAbiCSame = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_csame.txt")), StandardCharsets.UTF_8);
+        checkEq(1L, countOccurrences(bloodAbiCSame, "pub const CMD_CHUNK_FORCE: u16"),
+            "C7 emit_blood_abi extended CMD_CHUNK_FORCE count (no duplicate)");
+        checkEq(1L, countOccurrences(javaAbiCSame, "public static final int CMD_CHUNK_FORCE ="),
+            "C7 emit_java_host_abi extended CMD_CHUNK_FORCE count (no duplicate)");
+        checkEq(2L, countOccurrences(bloodAbiCSame, "        37u16 => "),
+            "C7 emit_blood_abi extended CMD_CHUNK_FORCE arm count");
+        checkEq(4L, countOccurrences(javaAbiCSame, "            case 37: "),
+            "C7 emit_java_host_abi extended CMD_CHUNK_FORCE case 37 count");
+
+        String bloodAbiCCol = new String(Files.readAllBytes(ioDir.resolve("c7_abi_blood_ccol.txt")), StandardCharsets.UTF_8);
+        String javaAbiCCol = new String(Files.readAllBytes(ioDir.resolve("c7_abi_java_ccol.txt")), StandardCharsets.UTF_8);
+        checkEq(0L, countOccurrences(bloodAbiCCol, "pub const CMD_CHUNK_FORCE: u16"),
+            "C7 emit_blood_abi suppresses CMD_CHUNK_FORCE when opcode 37 is occupied");
+        checkEq(0L, countOccurrences(javaAbiCCol, "public static final int CMD_CHUNK_FORCE ="),
+            "C7 emit_java_host_abi suppresses CMD_CHUNK_FORCE when opcode 37 is occupied");
+        checkEq(1L, countOccurrences(bloodAbiCCol, "pub const CMD_OTHER_37: u16"),
+            "C7 emit_blood_abi emits CMD_OTHER_37 at opcode 37");
+        checkEq(1L, countOccurrences(javaAbiCCol, "public static final int CMD_OTHER_37 ="),
+            "C7 emit_java_host_abi emits CMD_OTHER_37 at opcode 37");
+        checkEq(2L, countOccurrences(bloodAbiCCol, "        37u16 => "),
+            "C7 emit_blood_abi CMD_OTHER_37 arm count");
+        checkEq(4L, countOccurrences(javaAbiCCol, "            case 37: "),
+            "C7 emit_java_host_abi CMD_OTHER_37 case 37 count");
+
         byte[] mouseBlood = Files.readAllBytes(ioDir.resolve("c7_mouse_blood.bin"));
         byte[] mouseRt = Files.readAllBytes(ioDir.resolve("c7_mouse_rt.bin"));
         checkBytesEq("C7 CMD_SYNTH_MOUSE (3 x 16 B) Blood vs Java", mouseBlood, fx.synthMouseJavaBytes);
         checkBytesEq("C7 CMD_SYNTH_MOUSE (3 x 16 B) Blood decode->encode Java bytes", mouseRt, fx.synthMouseJavaBytes);
+
+        byte[] cfBlood = Files.readAllBytes(ioDir.resolve("c7_chunk_force_blood.bin"));
+        byte[] cfRt = Files.readAllBytes(ioDir.resolve("c7_chunk_force_rt.bin"));
+        checkBytesEq("C7 CMD_CHUNK_FORCE (3 x 16 B) Blood vs Java", cfBlood, fx.chunkForceJavaBytes);
+        checkBytesEq("C7 CMD_CHUNK_FORCE (3 x 16 B) Blood decode->encode Java bytes", cfRt, fx.chunkForceJavaBytes);
 
         byte[] shaderBlood = Files.readAllBytes(ioDir.resolve("c7_shader_blood.bin"));
         byte[] shaderRt = Files.readAllBytes(ioDir.resolve("c7_shader_rt.bin"));
@@ -1836,6 +1952,54 @@ public final class CrossLangWireTest {
                 .append(b[3]).append("i16, ").append(b[4]).append("i16, ").append(b[5]).append("i16),\n");
         }
         s.append("    ]\n");
+        s.append("}\n\n");
+
+        s.append("priv fn dump_c7_out_and_chunk_force() -> bool needs { std.sys.Fs } {\n");
+        s.append("    try {\n");
+        s.append("        let ext_osame: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("        ext_osame.out_flags.push(wire.AbiFlagSpec { bit: 12u8, name: \"OUT_SUPPRESS_VANILLA_DROPS\", doc: \"Extended schema drop suppression flag.\" })\n");
+        s.append("        let ab_os_b: [u8] = wire.emit_blood_abi(ext_osame)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_blood_osame.txt\", ab_os_b)?\n");
+        s.append("        let aj_os_b: [u8] = wire.emit_java_host_abi(ext_osame)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_java_osame.txt\", aj_os_b)?\n");
+        s.append("        let ext_ocol: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("        ext_ocol.out_flags.push(wire.AbiFlagSpec { bit: 12u8, name: \"OUT_OTHER_12\", doc: \"Extended schema flag occupying bit 12.\" })\n");
+        s.append("        let ab_oc_b: [u8] = wire.emit_blood_abi(ext_ocol)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_blood_ocol.txt\", ab_oc_b)?\n");
+        s.append("        let aj_oc_b: [u8] = wire.emit_java_host_abi(ext_ocol)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_java_ocol.txt\", aj_oc_b)?\n");
+        s.append("        let ext_csame: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("        ext_csame.cmds.push(wire.AbiCmdSpec { opcode: 37u16, name: \"CMD_CHUNK_FORCE\", payload_bytes: 16u16, domain: .Server, required_cap: wire.ABI_CAP_WORLD_WRITE, doc: \"Extended schema chunk force command.\" })\n");
+        s.append("        let ab_cs_b: [u8] = wire.emit_blood_abi(ext_csame)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_blood_csame.txt\", ab_cs_b)?\n");
+        s.append("        let aj_cs_b: [u8] = wire.emit_java_host_abi(ext_csame)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_java_csame.txt\", aj_cs_b)?\n");
+        s.append("        let ext_ccol: wire.AbiSchema = wire.canonical_abi_schema()\n");
+        s.append("        ext_ccol.cmds.push(wire.AbiCmdSpec { opcode: 37u16, name: \"CMD_OTHER_37\", payload_bytes: 8u16, domain: .Server, required_cap: wire.ABI_CAP_WORLD_WRITE, doc: \"Extended schema command occupying opcode 37.\" })\n");
+        s.append("        let ab_cc_b: [u8] = wire.emit_blood_abi(ext_ccol)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_blood_ccol.txt\", ab_cc_b)?\n");
+        s.append("        let aj_cc_b: [u8] = wire.emit_java_host_abi(ext_ccol)\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_abi_java_ccol.txt\", aj_cc_b)?\n");
+        s.append("        let cf_all: [u8; 48] = [0xAAu8; 48]\n");
+        s.append("        let _ = wire.encode_cmd_chunk_force(wire.ChunkForceCmd { dim: 0i32, cx: 0i32, cz: 0i32, force: 0u8 }, mut cf_all[0u64..16u64])\n");
+        s.append("        let _ = wire.encode_cmd_chunk_force(wire.ChunkForceCmd { dim: -1i32, cx: -42i32, cz: 1024i32, force: 1u8 }, mut cf_all[16u64..32u64])\n");
+        s.append("        let _ = wire.encode_cmd_chunk_force(wire.ChunkForceCmd { dim: -2147483647i32 - 1i32, cx: 2147483647i32, cz: -2147483647i32, force: 0xFFu8 }, mut cf_all[32u64..48u64])\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_chunk_force_blood.bin\", cf_all)?\n");
+        s.append("        let cfj: Vec<u8> = std.sys.Fs.read(\"io/c7_chunk_force_java.bin\")?\n");
+        s.append("        let cfrt: [u8; 48] = [0x55u8; 48]\n");
+        s.append("        let cfi7: u64 = 0u64\n");
+        s.append("        while cfi7 < 3u64 {\n");
+        s.append("            let cfo: u64 = cfi7 * 16u64\n");
+        s.append("            if wire.decode_cmd_chunk_force(cfj.view_of()[cfo..cfo + 16u64]) is .Some(dcf) {\n");
+        s.append("                let _ = wire.encode_cmd_chunk_force(dcf, mut cfrt[cfo..cfo + 16u64])\n");
+        s.append("            }\n");
+        s.append("            cfi7 += 1u64\n");
+        s.append("        }\n");
+        s.append("        std.sys.Fs.write_atomic(\"io/c7_chunk_force_rt.bin\", cfrt)?\n");
+        s.append("        true\n");
+        s.append("    } catch {\n");
+        s.append("        std.sys.IoError { .. } => false,\n");
+        s.append("    }\n");
         s.append("}\n\n");
 
         s.append("priv fn run_all() -> u8 needs { std.sys.Fs } {\n");
@@ -2349,6 +2513,16 @@ public final class CrossLangWireTest {
         s.append("    prim.push_u64_le(mut c7, wire.QUERY_SHADER_STAGE_FBOS)\n");
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STAGE_FBOS_COUNT)\n");
         s.append("    prim.push_u64_le(mut c7, wire.SHADER_STAGE_FBOS_BYTES)\n");
+        s.append("    prim.push_u32_le(mut c7, wire.OUT_CANCEL_INTERACT)\n");
+        s.append("    prim.push_u32_le(mut c7, wire.OUT_SUPPRESS_VANILLA_DROPS)\n");
+        s.append("    prim.push_u16_le(mut c7, wire.CMD_COMPONENT_INTERN)\n");
+        s.append("    prim.push_u16_le(mut c7, wire.CMD_CHUNK_FORCE)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_BYTES)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_DIM)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_CX)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_CZ)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_FORCE)\n");
+        s.append("    prim.push_u64_le(mut c7, wire.CMD_CHUNK_FORCE_OFF_PAD)\n");
         s.append("    prim.push_u64_le(mut c7, wire.ABI_SCHEMA_HASH)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_consts.bin\", c7.view_of())?\n");
         s.append("    let hfr: Vec<u8> = Vec.new<u8>()\n");
@@ -2437,6 +2611,7 @@ public final class CrossLangWireTest {
         s.append("    let aj_tmp_s: str = wire.emit_java_host_abi(ext7_tm_part)\n");
         s.append("    let aj_tmp_b: [u8] = aj_tmp_s\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_abi_java_tm_part.txt\", aj_tmp_b)?\n");
+
         s.append("    let mb_all: [u8; 48] = [0xAAu8; 48]\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: 128.0f32, y: 256.5f32, button: 0u8, action: 1u8, flags: 0u32 }, mut mb_all[0u64..16u64])\n");
         s.append("    let _ = wire.encode_cmd_synth_mouse(wire.SynthMouseCmd { x: std.f32.from_bits(0x8000_0000u32), y: -12.5f32, button: 1u8, action: 0u8, flags: 0xA55A0001u32 }, mut mb_all[16u64..32u64])\n");
@@ -2453,6 +2628,7 @@ public final class CrossLangWireTest {
         s.append("        mi7 += 1u64\n");
         s.append("    }\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c7_mouse_rt.bin\", mrt)?\n");
+
         s.append("    let sb_all: [u8; 372] = [0xAAu8; 372]\n");
         s.append("    let ss0: [i32; 27] = [0i32; 27]\n");
         s.append("    let _ = wire.encode_shader_state_wire(wire.ShaderStateWire { enabled: 0u8, flags: 0u8, shadow_res: 0u16, gbuffer_fbo: 0i32, shadow_fbo: 0i32, depthtex1: 0i32, stage_programs: ss0 }, mut sb_all[0u64..124u64])\n");
@@ -2516,7 +2692,7 @@ public final class CrossLangWireTest {
         s.append("    c8.push(chunk.MMDL2_STATE_FLAGS_MASK)\n");
         s.append("    prim.push_u32_le(mut c8, chunk.MMDL2_PACK_FLAG_NETHER_SHADE)\n");
         s.append("    std.sys.Fs.write_atomic(\"io/c8_mmdl2_consts.bin\", c8.view_of())?\n");
-        s.append("        0u8\n");
+        s.append("        if dump_c7_out_and_chunk_force() { 0u8 } else { 2u8 }\n");
         s.append("    } catch {\n");
         s.append("        std.sys.IoError { .. } => 2u8,\n");
         s.append("    }\n");

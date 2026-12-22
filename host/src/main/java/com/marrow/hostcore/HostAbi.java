@@ -173,6 +173,18 @@ public final class HostAbi {
     public static final int TERRAIN_PASS_BIT_TRANSLUCENT = 8;
     /** Terrain draw pass bit 4: tripwire pass. */
     public static final int TERRAIN_PASS_BIT_TRIPWIRE = 16;
+    /** Exact byte size of one CMD_CHUNK_FORCE (opcode 37) payload. */
+    public static final int CMD_CHUNK_FORCE_BYTES = 16;
+    /** Byte offset of dim: i32 inside a CMD_CHUNK_FORCE payload. */
+    public static final int CMD_CHUNK_FORCE_OFF_DIM = 0;
+    /** Byte offset of cx: i32 inside a CMD_CHUNK_FORCE payload. */
+    public static final int CMD_CHUNK_FORCE_OFF_CX = 4;
+    /** Byte offset of cz: i32 inside a CMD_CHUNK_FORCE payload. */
+    public static final int CMD_CHUNK_FORCE_OFF_CZ = 8;
+    /** Byte offset of force: u8 inside a CMD_CHUNK_FORCE payload. */
+    public static final int CMD_CHUNK_FORCE_OFF_FORCE = 12;
+    /** Byte offset of reserved zero pad: [u8; 3] inside a CMD_CHUNK_FORCE payload. */
+    public static final int CMD_CHUNK_FORCE_OFF_PAD = 13;
     /** std140 binding slot for BonePaletteUbo. */
     public static final int BONE_PALETTE_UBO_BINDING = 6;
     /** std140 binding slot for BloodUbo. */
@@ -598,6 +610,8 @@ public final class HostAbi {
     public static final int OUT_SET_ANGLES = 1 << 10;
     /** Request that the host cancel the current block or item interaction. */
     public static final int OUT_CANCEL_INTERACT = 1 << 11;
+    /** Request that the host suppress vanilla drops for the current event (additive). */
+    public static final int OUT_SUPPRESS_VANILLA_DROPS = 1 << 12;
 
     // Hook mask bits (HF_ACTIVE_HOOKS_MASK)
     /** Number of active canonical HOOK_* bits. */
@@ -829,6 +843,8 @@ public final class HostAbi {
     public static final int CMD_PORT_MIRROR_SYNC = 35;
     /** 16 B: x:f32, y:f32, button:u8, action:u8, pad:u16, flags:u32 (opcode 36; 26..35 are assigned). */
     public static final int CMD_SYNTH_MOUSE = 36;
+    /** 16 B: dim:i32@0, cx:i32@4, cz:i32@8, force:u8@12, pad:[u8;3]@13 (opcode 37, additive). */
+    public static final int CMD_CHUNK_FORCE = 37;
     /** 0 B internal wrap-pad sentinel indicating remaining tail bytes skip to offset 0. */
     public static final int CMD_WRAP = 0xFFFF;
 
@@ -1089,6 +1105,7 @@ public final class HostAbi {
             case 34: return 16;
             case 35: return 24;
             case 36: return CMD_SYNTH_MOUSE_BYTES;
+            case 37: return CMD_CHUNK_FORCE_BYTES;
             case 0xFFFF: return 0;
             default: return 0;
         }
