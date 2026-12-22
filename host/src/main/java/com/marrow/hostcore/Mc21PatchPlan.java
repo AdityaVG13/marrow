@@ -87,6 +87,8 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_BLOCK_ITEM = "net/minecraft/world/item/BlockItem";
     public static final String MOJANG_BLOCK_PLACE_CONTEXT = "net/minecraft/world/item/context/BlockPlaceContext";
     public static final String MOJANG_COMMANDS = "net/minecraft/commands/Commands";
+    public static final String MOJANG_LIVING_ENTITY = "net/minecraft/world/entity/LivingEntity";
+    public static final String MOJANG_DAMAGE_SOURCE = "net/minecraft/world/damagesource/DamageSource";
     public static final String MOJANG_BUILT_IN_REGISTRIES = "net/minecraft/core/registries/BuiltInRegistries";
     public static final String MOJANG_MODEL_MANAGER = "net/minecraft/client/resources/model/ModelManager";
     public static final String MOJANG_MODEL_MANAGER_RELOAD_STATE =
@@ -142,6 +144,12 @@ public final class Mc21PatchPlan {
         "(L" + MOJANG_BLOCK_PLACE_CONTEXT + ";)L" + MOJANG_INTERACTION_RESULT + ";";
     private static final String DESC_PERFORM_COMMAND =
         "(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V";
+    private static final String DESC_LIVING_HURT =
+        "(L" + MOJANG_DAMAGE_SOURCE + ";F)Z";
+    private static final String COMMAND_VETO_METHOD = "onCommandExecVeto";
+    private static final String COMMAND_VETO_DESC = "(Ljava/lang/Object;Ljava/lang/String;)Z";
+    private static final String COMBAT_DAMAGE_METHOD = "onCombatDamage";
+    private static final String COMBAT_DAMAGE_DESC = "(Ljava/lang/Object;Ljava/lang/Object;F)Z";
     private static final String DESC_MODEL_RELOAD =
         "(L" + MOJANG_PREPARATION_BARRIER + ";L" + MOJANG_RESOURCE_MANAGER
             + ";L" + MOJANG_PROFILER_FILLER + ";L" + MOJANG_PROFILER_FILLER
@@ -355,7 +363,15 @@ public final class Mc21PatchPlan {
                 }
                 return changed ? cur : null;
             }
-            byte[] patched = ClassFilePatcherV2.patch(classBytes, methodHooks, injectedFields);
+            List<MethodHook> activeHooks = methodHooks;
+            if ((MOJANG_COMMANDS.equals(mojangOwner) || MOJANG_LIVING_ENTITY.equals(mojangOwner))
+                && !methodHooks.isEmpty()) {
+                activeHooks = filterUnappliedHeadVetos(classBytes, methodHooks);
+                if (activeHooks.isEmpty() && injectedFields.isEmpty()) {
+                    return null;
+                }
+            }
+            byte[] patched = ClassFilePatcherV2.patch(classBytes, activeHooks, injectedFields);
             if (MOJANG_GL_STATE_MANAGER.equals(mojangOwner)) {
                 String drawRuntimeName = null;
                 boolean hasDrawHead = false;
@@ -448,7 +464,7 @@ public final class Mc21PatchPlan {
             if (className == null || classfileBuffer == null || HostCoreAgent.isExcludedClass(className)) {
                 return null;
             }
-            ClassPlan cp = plan.byRuntime.get(className);
+            ClassPlan cp = plan.transformPlanByRuntime(className);
             if (cp == null) {
                 return null;
             }
@@ -489,6 +505,9 @@ public final class Mc21PatchPlan {
     private final Map<String, ClassPlan> byRuntime;
     private final Map<String, ClassPlan> byMojang;
     private final List<ClassPlan> classPlans;
+    private final Map<String, ClassPlan> auxByRuntime;
+    private final Map<String, ClassPlan> auxByMojang;
+    private final List<ClassPlan> auxClassPlans;
     private final List<UnresolvedHook> unresolvedRequired;
     private final List<UnresolvedHook> unresolvedOptional;
     private final int totalHooks;
@@ -498,6 +517,8 @@ public final class Mc21PatchPlan {
         boolean dedicatedServer,
         Map<String, ClassPlan> byRuntime,
         Map<String, ClassPlan> byMojang,
+        Map<String, ClassPlan> auxByRuntime,
+        Map<String, ClassPlan> auxByMojang,
         List<UnresolvedHook> unresolvedRequired,
         List<UnresolvedHook> unresolvedOptional,
         int totalHooks
@@ -507,6 +528,15 @@ public final class Mc21PatchPlan {
         this.byRuntime = Collections.unmodifiableMap(byRuntime);
         this.byMojang = Collections.unmodifiableMap(byMojang);
         this.classPlans = Collections.unmodifiableList(new ArrayList<ClassPlan>(byRuntime.values()));
+        this.auxByRuntime = auxByRuntime.isEmpty()
+            ? Collections.<String, ClassPlan>emptyMap()
+            : Collections.unmodifiableMap(auxByRuntime);
+        this.auxByMojang = auxByMojang.isEmpty()
+            ? Collections.<String, ClassPlan>emptyMap()
+            : Collections.unmodifiableMap(auxByMojang);
+        this.auxClassPlans = auxByRuntime.isEmpty()
+            ? Collections.<ClassPlan>emptyList()
+            : Collections.unmodifiableList(new ArrayList<ClassPlan>(auxByRuntime.values()));
         this.unresolvedRequired = Collections.unmodifiableList(unresolvedRequired);
         this.unresolvedOptional = Collections.unmodifiableList(unresolvedOptional);
         this.totalHooks = totalHooks;
@@ -710,9 +740,10 @@ public final class Mc21PatchPlan {
             "(ILjava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)I",
             Arg.intConst(HostAbi.EV_BLOCK_PLACE), Arg.ALOAD_0, Arg.ALOAD_1,
             Arg.ACONST_NULL, Arg.ACONST_NULL, MC_VER_ARG);
-        b.head(true, false, MOJANG_COMMANDS, "performCommand", DESC_PERFORM_COMMAND,
-            BRIDGE_CLASS, "onCommandExec", "(Ljava/lang/Object;Ljava/lang/String;I)V",
-            Arg.ALOAD_1, Arg.ALOAD_2, MC_VER_ARG);
+        // HEAD_VETO lets mod-handled commands return early before Brigadier reports an unknown command.
+        b.headVeto(true, false, MOJANG_COMMANDS, "performCommand", DESC_PERFORM_COMMAND,
+            BRIDGE_CLASS, COMMAND_VETO_METHOD, COMMAND_VETO_DESC,
+            Arg.ALOAD_1, Arg.ALOAD_2);
         b.head(true, false, MOJANG_BUILT_IN_REGISTRIES, "freeze", "()V",
             BRIDGE_CLASS, "onRegisterContent", "(I)V", MC_VER_ARG);
         // Wrap PackRepository.<init>(RepositorySource...) so VirtualPackV2 is injected on both client and server.
@@ -784,10 +815,355 @@ public final class Mc21PatchPlan {
         return cp == null ? null : cp.runtimeOwner();
     }
 
+    /** Returns resolved auxiliary class plans applied alongside {@link #classPlans()}. */
+    public List<ClassPlan> auxiliaryClassPlans() { return auxClassPlans; }
+
+    /** Returns the auxiliary {@link ClassPlan} for {@code runtimeInternalName}, or {@code null}. */
+    public ClassPlan auxiliaryClassPlanByRuntime(String runtimeInternalName) {
+        return runtimeInternalName == null ? null : auxByRuntime.get(runtimeInternalName);
+    }
+
+    /** Returns the auxiliary {@link ClassPlan} for {@code mojangInternalName}, or {@code null}. */
+    public ClassPlan auxiliaryClassPlanByMojang(String mojangInternalName) {
+        return mojangInternalName == null ? null : auxByMojang.get(mojangInternalName);
+    }
+
+    ClassPlan transformPlanByRuntime(String runtimeInternalName) {
+        if (runtimeInternalName == null) {
+            return null;
+        }
+        ClassPlan cp = byRuntime.get(runtimeInternalName);
+        return cp != null ? cp : auxByRuntime.get(runtimeInternalName);
+    }
+
     /** Patches {@code classBytes} for {@code runtimeInternalName}, returning {@code null} if untargeted or unchanged. */
     public byte[] patch(String runtimeInternalName, byte[] classBytes) {
-        ClassPlan cp = classPlanByRuntime(runtimeInternalName);
+        ClassPlan cp = transformPlanByRuntime(runtimeInternalName);
         return cp == null ? null : cp.patch(classBytes);
+    }
+
+    /**
+     * Resolves an idempotent auxiliary {@link ClassPlan} for
+     * {@code LivingEntity.hurt(DamageSource, float)Z} targeting
+     * {@code MarrowBridge.onCombatDamage(Object, Object, float)}, or {@code null} if unmapped.
+     */
+    static ClassPlan resolveLivingEntityHurtPlan(SymbolTable symbols) {
+        if (symbols == null) {
+            return null;
+        }
+        String rtOwner = symbols.findClass(MOJANG_LIVING_ENTITY);
+        if (rtOwner == null || rtOwner.isEmpty()) {
+            return null;
+        }
+        SymbolTable.Entry entry = symbols.findMethod(MOJANG_LIVING_ENTITY, "hurt", DESC_LIVING_HURT);
+        if (entry == null || entry.name() == null || entry.name().isEmpty()) {
+            return null;
+        }
+        String rtDesc = (entry.desc() != null && !entry.desc().isEmpty())
+            ? entry.desc()
+            : remapDescriptorStrict(DESC_LIVING_HURT, symbols);
+        if (!isSingleRefFloatBoolDesc(rtDesc)) {
+            return null;
+        }
+        MethodHook hook = MethodHook.headVeto(
+            entry.name(), rtDesc,
+            BRIDGE_CLASS, COMBAT_DAMAGE_METHOD, COMBAT_DAMAGE_DESC,
+            Arg.ALOAD_0, Arg.ALOAD_1, Arg.FLOAD_2
+        );
+        ResolvedHook rh = new ResolvedHook(
+            MOJANG_LIVING_ENTITY, "hurt", DESC_LIVING_HURT,
+            rtOwner, entry.name(), rtDesc,
+            false, false, hook
+        );
+        return new ClassPlan(
+            MOJANG_LIVING_ENTITY, rtOwner,
+            Collections.singletonList(rh),
+            Collections.<InjectField>emptyList()
+        );
+    }
+
+    /**
+     * Idempotently applies the {@code LivingEntity.hurt(DamageSource, float)Z} {@code HEAD_VETO}
+     * hook targeting {@code MarrowBridge.onCombatDamage(Object, Object, float)} using {@code symbols}.
+     *
+     * @return patched classfile bytes, or {@code null} when unmapped, unmatched, or already patched.
+     */
+    public static byte[] patchLivingEntityHurt(byte[] classBytes, SymbolTable symbols) {
+        if (classBytes == null || symbols == null) {
+            return null;
+        }
+        ClassPlan cp = resolveLivingEntityHurtPlan(symbols);
+        return cp == null ? null : cp.patch(classBytes);
+    }
+
+    /**
+     * Idempotently applies the {@code LivingEntity.hurt} {@code HEAD_VETO} hook for an explicit
+     * runtime method name and {@code (L...;F)Z} descriptor.
+     *
+     * @return patched classfile bytes, or {@code null} when invalid, unmatched, or already patched.
+     */
+    public static byte[] patchLivingEntityHurt(byte[] classBytes, String methodName, String methodDesc) {
+        if (classBytes == null || methodName == null || methodName.isEmpty()
+            || !isSingleRefFloatBoolDesc(methodDesc)) {
+            return null;
+        }
+        MethodHook hook = MethodHook.headVeto(
+            methodName, methodDesc,
+            BRIDGE_CLASS, COMBAT_DAMAGE_METHOD, COMBAT_DAMAGE_DESC,
+            Arg.ALOAD_0, Arg.ALOAD_1, Arg.FLOAD_2
+        );
+        ResolvedHook rh = new ResolvedHook(
+            MOJANG_LIVING_ENTITY, "hurt", DESC_LIVING_HURT,
+            MOJANG_LIVING_ENTITY, methodName, methodDesc,
+            false, false, hook
+        );
+        ClassPlan cp = new ClassPlan(
+            MOJANG_LIVING_ENTITY, MOJANG_LIVING_ENTITY,
+            Collections.singletonList(rh),
+            Collections.<InjectField>emptyList()
+        );
+        return cp.patch(classBytes);
+    }
+
+    private static boolean isSingleRefFloatBoolDesc(String desc) {
+        return desc != null
+            && desc.length() > 6
+            && desc.startsWith("(L")
+            && desc.endsWith(";F)Z")
+            && desc.indexOf(';') == desc.length() - 4;
+    }
+
+    private static List<MethodHook> filterUnappliedHeadVetos(byte[] classBytes, List<MethodHook> hooks) {
+        List<MethodHook> filtered = null;
+        for (int i = 0; i < hooks.size(); i++) {
+            MethodHook h = hooks.get(i);
+            boolean guardable = h.point == ClassFilePatcherV2.Point.HEAD_VETO
+                && BRIDGE_CLASS.equals(h.targetOwner)
+                && ((COMMAND_VETO_METHOD.equals(h.targetName) && COMMAND_VETO_DESC.equals(h.targetDesc))
+                    || (COMBAT_DAMAGE_METHOD.equals(h.targetName) && COMBAT_DAMAGE_DESC.equals(h.targetDesc)));
+            boolean alreadyApplied = guardable
+                && methodInvokesStatic(classBytes, h.methodName, h.methodDesc, h.targetOwner, h.targetName, h.targetDesc);
+            if (alreadyApplied) {
+                if (filtered == null) {
+                    filtered = new ArrayList<MethodHook>(hooks.size() - 1);
+                    for (int j = 0; j < i; j++) {
+                        filtered.add(hooks.get(j));
+                    }
+                }
+            } else if (filtered != null) {
+                filtered.add(h);
+            }
+        }
+        return filtered != null ? filtered : hooks;
+    }
+
+    private static boolean methodInvokesStatic(
+        byte[] b,
+        String methodName,
+        String methodDesc,
+        String targetOwner,
+        String targetName,
+        String targetDesc
+    ) {
+        if (b == null || b.length < 24 || readU32(b, 0) != 0xCAFEBABE) {
+            return false;
+        }
+        int cpCount = readU16(b, 8);
+        if (cpCount < 1) {
+            return false;
+        }
+        String[] utf8ByIdx = new String[cpCount];
+        int[] classNameByIdx = new int[cpCount];
+        int[] refTagByIdx = new int[cpCount];
+        int[] refClassByIdx = new int[cpCount];
+        int[] refNatByIdx = new int[cpCount];
+        int[] natNameByIdx = new int[cpCount];
+        int[] natDescByIdx = new int[cpCount];
+        int pos = 10;
+        for (int i = 1; i < cpCount; i++) {
+            if (pos >= b.length) {
+                return false;
+            }
+            int tag = b[pos++] & 0xFF;
+            switch (tag) {
+                case 1: {
+                    if (pos + 2 > b.length) {
+                        return false;
+                    }
+                    int len = readU16(b, pos);
+                    pos += 2;
+                    if (len > b.length - pos) {
+                        return false;
+                    }
+                    utf8ByIdx[i] = new String(b, pos, len, java.nio.charset.StandardCharsets.UTF_8);
+                    pos += len;
+                    break;
+                }
+                case 3:
+                case 4:
+                case 17:
+                case 18:
+                    if (pos + 4 > b.length) {
+                        return false;
+                    }
+                    pos += 4;
+                    break;
+                case 5:
+                case 6:
+                    if (i + 1 >= cpCount || pos + 8 > b.length) {
+                        return false;
+                    }
+                    pos += 8;
+                    i++;
+                    break;
+                case 7:
+                    if (pos + 2 > b.length) {
+                        return false;
+                    }
+                    classNameByIdx[i] = readU16(b, pos);
+                    pos += 2;
+                    break;
+                case 8:
+                case 16:
+                case 19:
+                case 20:
+                    if (pos + 2 > b.length) {
+                        return false;
+                    }
+                    pos += 2;
+                    break;
+                case 9:
+                case 10:
+                case 11:
+                    if (pos + 4 > b.length) {
+                        return false;
+                    }
+                    refTagByIdx[i] = tag;
+                    refClassByIdx[i] = readU16(b, pos);
+                    refNatByIdx[i] = readU16(b, pos + 2);
+                    pos += 4;
+                    break;
+                case 12:
+                    if (pos + 4 > b.length) {
+                        return false;
+                    }
+                    natNameByIdx[i] = readU16(b, pos);
+                    natDescByIdx[i] = readU16(b, pos + 2);
+                    pos += 4;
+                    break;
+                case 15:
+                    if (pos + 3 > b.length) {
+                        return false;
+                    }
+                    pos += 3;
+                    break;
+                default:
+                    return false;
+            }
+        }
+        if (pos + 8 > b.length) {
+            return false;
+        }
+        pos += 6;
+        int ifaceCount = readU16(b, pos);
+        pos += 2;
+        if (ifaceCount * 2 > b.length - pos) {
+            return false;
+        }
+        pos += ifaceCount * 2;
+        if (pos + 2 > b.length) {
+            return false;
+        }
+        int fieldCount = readU16(b, pos);
+        pos += 2;
+        for (int i = 0; i < fieldCount; i++) {
+            if (pos + 8 > b.length) {
+                return false;
+            }
+            pos = skipClassAttributesChecked(b, pos + 6);
+            if (pos < 0) {
+                return false;
+            }
+        }
+        if (pos + 2 > b.length) {
+            return false;
+        }
+        int methodCount = readU16(b, pos);
+        pos += 2;
+        for (int i = 0; i < methodCount; i++) {
+            if (pos + 8 > b.length) {
+                return false;
+            }
+            int nameIdx = readU16(b, pos + 2);
+            int descIdx = readU16(b, pos + 4);
+            int attrCount = readU16(b, pos + 6);
+            pos += 8;
+            boolean match = nameIdx > 0 && nameIdx < cpCount && descIdx > 0 && descIdx < cpCount
+                && methodName.equals(utf8ByIdx[nameIdx]) && methodDesc.equals(utf8ByIdx[descIdx]);
+            for (int a = 0; a < attrCount; a++) {
+                if (pos + 6 > b.length) {
+                    return false;
+                }
+                int aNameIdx = readU16(b, pos);
+                int aLen = readU32(b, pos + 2);
+                int aBody = pos + 6;
+                if (aLen < 0 || aLen > b.length - aBody) {
+                    return false;
+                }
+                if (match && aNameIdx > 0 && aNameIdx < cpCount && "Code".equals(utf8ByIdx[aNameIdx])
+                    && aLen >= 12) {
+                    int codeLen = readU32(b, aBody + 4);
+                    int codeOff = aBody + 8;
+                    if (codeLen > 0 && codeLen <= aLen - 8) {
+                        for (int pc = 0; pc < codeLen; ) {
+                            int op = b[codeOff + pc] & 0xFF;
+                            int step = skyInstrLength(b, codeOff, pc, codeLen);
+                            if (step <= 0 || step > codeLen - pc) {
+                                return false;
+                            }
+                            if (op == 0xB8 && step == 3) {
+                                int mr = readU16(b, codeOff + pc + 1);
+                                if (mr > 0 && mr < cpCount && refTagByIdx[mr] == 10) {
+                                    int ni = refNatByIdx[mr];
+                                    if (ni > 0 && ni < cpCount
+                                        && natNameByIdx[ni] > 0 && natNameByIdx[ni] < cpCount
+                                        && natDescByIdx[ni] > 0 && natDescByIdx[ni] < cpCount
+                                        && isMethodRef(b, codeOff + pc + 1, targetOwner, targetName, targetDesc,
+                                            refTagByIdx, refClassByIdx, refNatByIdx,
+                                            classNameByIdx, natNameByIdx, natDescByIdx, utf8ByIdx)) {
+                                        return true;
+                                    }
+                                }
+                            }
+                            pc += step;
+                        }
+                    }
+                    return false;
+                }
+                pos = aBody + aLen;
+            }
+        }
+        return false;
+    }
+
+    private static int skipClassAttributesChecked(byte[] b, int countPos) {
+        if (countPos + 2 > b.length) {
+            return -1;
+        }
+        int count = readU16(b, countPos);
+        int pos = countPos + 2;
+        for (int i = 0; i < count; i++) {
+            if (pos + 6 > b.length) {
+                return -1;
+            }
+            int len = readU32(b, pos + 2);
+            pos += 6;
+            if (len < 0 || len > b.length - pos) {
+                return -1;
+            }
+            pos += len;
+        }
+        return pos;
     }
 
     /** Wraps this plan in a {@link ClassFileTransformer} backed by an optional {@link TransformCache}. */
@@ -3096,8 +3472,15 @@ public final class Mc21PatchPlan {
                 byRt.put(cp.runtimeOwner(), cp);
                 byMj.put(cp.mojangOwner(), cp);
             }
+            Map<String, ClassPlan> auxByRt = new LinkedHashMap<String, ClassPlan>(2);
+            Map<String, ClassPlan> auxByMj = new LinkedHashMap<String, ClassPlan>(2);
+            ClassPlan livingHurt = resolveLivingEntityHurtPlan(symbols);
+            if (livingHurt != null && !byRt.containsKey(livingHurt.runtimeOwner())) {
+                auxByRt.put(livingHurt.runtimeOwner(), livingHurt);
+                auxByMj.put(livingHurt.mojangOwner(), livingHurt);
+            }
             return new Mc21PatchPlan(
-                headless, dedicatedServer, byRt, byMj, unresolvedReq, unresolvedOpt, totalHooks);
+                headless, dedicatedServer, byRt, byMj, auxByRt, auxByMj, unresolvedReq, unresolvedOpt, totalHooks);
         }
     }
 }

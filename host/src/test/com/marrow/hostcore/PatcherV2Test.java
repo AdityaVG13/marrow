@@ -188,6 +188,7 @@ public final class PatcherV2Test {
         testHeadFilterIntArgs();
         testCodeTypeAnnotationsRemappedAndUnknownDeclined();
         testRenderSkySubStagesAndReal1211Jar();
+        testMc21CommandAndCombatVetoHooks();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -4146,6 +4147,714 @@ public final class PatcherV2Test {
             check(errs.isEmpty(), "ClassFile.verify(" + label + ")" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
         }
     }
+    private static void testMc21CommandAndCombatVetoHooks() throws Exception {
+        // 1. Fail-closed guardrails and empty/identity SymbolTable resolution.
+        check(Mc21PatchPlan.resolveLivingEntityHurtPlan(null) == null,
+            "resolveLivingEntityHurtPlan(null) returns null");
+        check(Mc21PatchPlan.patchLivingEntityHurt(null, (SymbolTable) null) == null,
+            "patchLivingEntityHurt(null, null SymbolTable) returns null");
+        check(Mc21PatchPlan.patchLivingEntityHurt(null, "hurt", "(Ljava/lang/Object;F)Z") == null,
+            "patchLivingEntityHurt(null, name, desc) returns null");
+        check(Mc21PatchPlan.patchLivingEntityHurt(new byte[24], "", "(Ljava/lang/Object;F)Z") == null,
+            "patchLivingEntityHurt(empty name) returns null");
+        check(Mc21PatchPlan.patchLivingEntityHurt(new byte[24], "hurt", "(I)Z") == null,
+            "patchLivingEntityHurt(bad descriptor) returns null");
+        check(Mc21PatchPlan.patchLivingEntityHurt(new byte[24], "hurt", "(Ljava/lang/Object;F)V") == null,
+            "patchLivingEntityHurt(void descriptor) returns null");
+        check(Mc21PatchPlan.patchLivingEntityHurt(new byte[24], "hurt", "(Ljava/lang/Object;Ljava/lang/Object;F)Z") == null,
+            "patchLivingEntityHurt(two-ref descriptor) returns null");
+
+        SymbolTable emptySym = SymbolTable.parse(buildMvmapForTest(MC_1_21_1, new String[0][], new String[0][]));
+        Mc21PatchPlan emptyPlan = Mc21PatchPlan.resolve(emptySym, false, false, null);
+        check(emptyPlan.auxiliaryClassPlans().isEmpty(), "empty MVMAP has 0 auxiliary class plans");
+        check(emptyPlan.auxiliaryClassPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY) == null,
+            "empty MVMAP omits auxiliary LivingEntity plan");
+        check(emptyPlan.auxiliaryClassPlanByRuntime("missing") == null,
+            "empty MVMAP auxiliaryClassPlanByRuntime returns null");
+        check(Mc21PatchPlan.patchLivingEntityHurt(new byte[24], emptySym) == null,
+            "patchLivingEntityHurt with empty MVMAP returns null");
+
+        SymbolTable idSym = SymbolTable.identity(MC_26_1_2);
+        Mc21PatchPlan idHeadless = Mc21PatchPlan.resolve(idSym, true, false, null);
+        check(idHeadless.targetClassCount() == 24,
+            "identity 1.21.1 plan preserves exact 24 primary classes (got " + idHeadless.targetClassCount() + ")");
+        check(idHeadless.totalHooks() == 61,
+            "identity 1.21.1 plan preserves exact 61 resolved hooks (got " + idHeadless.totalHooks() + ")");
+        check(idHeadless.unresolvedRequired().isEmpty(), "identity 1.21.1 plan has 0 unresolved required");
+        check(idHeadless.unresolvedOptional().isEmpty(), "identity 1.21.1 plan has 0 unresolved optional");
+        check(idHeadless.classPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY) == null,
+            "LivingEntity stays out of primary classPlans to preserve 24-class count");
+        check(idHeadless.auxiliaryClassPlans().size() == 1,
+            "identity 1.21.1 plan exposes 1 auxiliary class plan (LivingEntity)");
+
+        Mc21PatchPlan idServer = Mc21PatchPlan.resolve(idSym, false, true, null);
+        check(idServer.unresolvedRequired().isEmpty(), "identity dedicated server plan has 0 unresolved required");
+        check(idServer.unresolvedOptional().isEmpty(), "identity dedicated server plan has 0 unresolved optional");
+        check(idServer.auxiliaryClassPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY) != null,
+            "dedicated server plan retains LivingEntity auxiliary plan");
+
+        Mc21PatchPlan.ClassPlan idCmdPlan = idHeadless.classPlanByMojang(Mc21PatchPlan.MOJANG_COMMANDS);
+        check(idCmdPlan != null && idCmdPlan.hooks().size() == 1, "Commands has 1 primary hook");
+        if (idCmdPlan != null && !idCmdPlan.hooks().isEmpty()) {
+            MethodHook ch = idCmdPlan.hooks().get(0).hook();
+            check(ch.point == Point.HEAD_VETO, "Commands.performCommand uses HEAD_VETO");
+            check(Mc21PatchPlan.BRIDGE_CLASS.equals(ch.targetOwner), "Commands hook targets MarrowBridge");
+            check("onCommandExecVeto".equals(ch.targetName), "Commands hook calls onCommandExecVeto");
+            check("(Ljava/lang/Object;Ljava/lang/String;)Z".equals(ch.targetDesc),
+                "Commands hook descriptor is (Object, String)Z");
+            check(ch.args.length == 2 && ch.args[0].localSlot() == 1 && ch.args[1].localSlot() == 2,
+                "Commands hook passes ALOAD_1, ALOAD_2");
+        }
+
+        Mc21PatchPlan.ClassPlan idLivPlan = idHeadless.auxiliaryClassPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY);
+        check(idLivPlan != null && idLivPlan.hooks().size() == 1, "LivingEntity auxiliary plan has 1 hook");
+        if (idLivPlan != null && !idLivPlan.hooks().isEmpty()) {
+            MethodHook lh = idLivPlan.hooks().get(0).hook();
+            check(lh.point == Point.HEAD_VETO, "LivingEntity.hurt uses HEAD_VETO");
+            check(Mc21PatchPlan.BRIDGE_CLASS.equals(lh.targetOwner), "LivingEntity hook targets MarrowBridge");
+            check("onCombatDamage".equals(lh.targetName), "LivingEntity hook calls onCombatDamage");
+            check("(Ljava/lang/Object;Ljava/lang/Object;F)Z".equals(lh.targetDesc),
+                "LivingEntity hook descriptor is (Object, Object, float)Z");
+            check(lh.args.length == 3
+                && lh.args[0].localSlot() == 0
+                && lh.args[1].localSlot() == 1
+                && lh.args[2].localSlot() == 2,
+                "LivingEntity hook passes ALOAD_0, ALOAD_1, FLOAD_2");
+        }
+
+        Method cmdTramp = com.marrow.bridge.MarrowBridge.class.getMethod(
+            "onCommandExecVeto", Object.class, String.class);
+        check(Modifier.isStatic(cmdTramp.getModifiers()) && cmdTramp.getReturnType() == boolean.class,
+            "MarrowBridge.onCommandExecVeto is public static boolean");
+        Method dmgTramp = com.marrow.bridge.MarrowBridge.class.getMethod(
+            "onCombatDamage", Object.class, Object.class, float.class);
+        check(Modifier.isStatic(dmgTramp.getModifiers()) && dmgTramp.getReturnType() == boolean.class,
+            "MarrowBridge.onCombatDamage is public static boolean");
+
+        // 2. Live execution of patched synthetic major-52 Commands and LivingEntity under JVM verifier.
+        final String parseCls = "com/mojang/brigadier/ParseResults";
+        final String cmdCls = "net/example/SyntheticCommands21";
+        final String cmdDesc = "(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V";
+        final String livCls = "net/example/SyntheticLiving21";
+        final String livDesc = "(Ljava/lang/Object;F)Z";
+
+        byte[] parseRaw = buildEmptyObjectStub(parseCls);
+        byte[] cmdRaw = buildSyntheticCommandsClass(cmdCls, cmdDesc);
+        byte[] livRaw = buildSyntheticLivingClass(livCls, livDesc);
+
+        SymbolTable synthSym = SymbolTable.parse(buildMvmapForTest(
+            MC_1_21_1,
+            new String[][] {
+                { Mc21PatchPlan.MOJANG_COMMANDS, cmdCls },
+                { Mc21PatchPlan.MOJANG_LIVING_ENTITY, livCls }
+            },
+            new String[][] {
+                { Mc21PatchPlan.MOJANG_COMMANDS, "performCommand", cmdDesc, "performCommand", cmdDesc },
+                { Mc21PatchPlan.MOJANG_LIVING_ENTITY, "hurt",
+                    "(Lnet/minecraft/world/damagesource/DamageSource;F)Z", "hurt", livDesc }
+            }
+        ));
+        Mc21PatchPlan synthPlan = Mc21PatchPlan.resolve(synthSym, false, false, null);
+        boolean livingInUnresolved = false;
+        for (int i = 0; i < synthPlan.unresolvedOptional().size(); i++) {
+            if (Mc21PatchPlan.MOJANG_LIVING_ENTITY.equals(synthPlan.unresolvedOptional().get(i).mojangOwner())) {
+                livingInUnresolved = true;
+            }
+        }
+        check(!livingInUnresolved, "auxiliary LivingEntity never populates unresolvedOptional");
+        Mc21PatchPlan.ClassPlan synthCmdPlan = synthPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_COMMANDS);
+        Mc21PatchPlan.ClassPlan synthLivPlan = synthPlan.auxiliaryClassPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY);
+        check(synthCmdPlan != null, "synthetic plan resolved Commands");
+        check(synthLivPlan != null, "synthetic plan resolved auxiliary LivingEntity");
+
+        CodeInfo cmdOrigInfo = inspectCode(cmdRaw, "performCommand", cmdDesc);
+        byte[] cmdPatched = synthCmdPlan.patch(cmdRaw);
+        check(cmdPatched != null, "synthetic Commands ClassPlan.patch succeeded");
+        CodeInfo cmdNewInfo = inspectCode(cmdPatched, "performCommand", cmdDesc);
+        check(cmdNewInfo.codeLen == cmdOrigInfo.codeLen + 9,
+            "synthetic performCommand grew by 9 B (got " + (cmdNewInfo.codeLen - cmdOrigInfo.codeLen) + ")");
+        check(synthCmdPlan.patch(cmdPatched) == null, "synthetic Commands ClassPlan.patch is idempotent");
+
+        CodeInfo livOrigInfo = inspectCode(livRaw, "hurt", livDesc);
+        Mc21PatchPlan.PlanTransformer synthTx = synthPlan.toClassFileTransformer(null, null);
+        byte[] livPatched = synthTx.transform(null, livCls, null, null, livRaw);
+        check(livPatched != null, "synthetic PlanTransformer patched auxiliary LivingEntity");
+        check(Arrays.equals(livPatched, synthPlan.patch(livCls, livRaw)),
+            "Mc21PatchPlan.patch matches PlanTransformer for auxiliary LivingEntity");
+        check(Arrays.equals(livPatched, Mc21PatchPlan.patchLivingEntityHurt(livRaw, synthSym)),
+            "patchLivingEntityHurt(SymbolTable) matches PlanTransformer");
+        check(Arrays.equals(livPatched, Mc21PatchPlan.patchLivingEntityHurt(livRaw, "hurt", livDesc)),
+            "patchLivingEntityHurt(name, desc) matches PlanTransformer");
+        CodeInfo livNewInfo = inspectCode(livPatched, "hurt", livDesc);
+        check(livNewInfo.codeLen == livOrigInfo.codeLen + 11,
+            "synthetic hurt grew by 11 B (got " + (livNewInfo.codeLen - livOrigInfo.codeLen) + ")");
+        check(synthLivPlan.patch(livPatched) == null, "synthetic LivingEntity ClassPlan.patch is idempotent");
+        check(Mc21PatchPlan.patchLivingEntityHurt(livPatched, synthSym) == null,
+            "synthetic patchLivingEntityHurt(SymbolTable) is idempotent");
+        check(synthTx.transform(null, livCls, null, null, livPatched) == null,
+            "synthetic PlanTransformer re-patch of LivingEntity is idempotent");
+        verify25(livPatched, "synthetic LivingEntity hurt HEAD_VETO");
+
+        final Map<String, byte[]> defs = new HashMap<String, byte[]>();
+        defs.put(parseCls.replace('/', '.'), parseRaw);
+        defs.put(cmdCls.replace('/', '.'), cmdPatched);
+        defs.put(livCls.replace('/', '.'), livPatched);
+        ClassLoader cl = new ClassLoader(PatcherV2Test.class.getClassLoader()) {
+            @Override
+            protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                byte[] b = defs.get(name);
+                if (b != null) {
+                    Class<?> c = findLoadedClass(name);
+                    if (c == null) {
+                        c = defineClass(name, b, 0, b.length);
+                    }
+                    if (resolve) {
+                        resolveClass(c);
+                    }
+                    return c;
+                }
+                return super.loadClass(name, resolve);
+            }
+        };
+        Class<?> parseLoaded = Class.forName(parseCls.replace('/', '.'), true, cl);
+        Class<?> cmdLoaded = Class.forName(cmdCls.replace('/', '.'), true, cl);
+        Class<?> livLoaded = Class.forName(livCls.replace('/', '.'), true, cl);
+        Object parseInst = parseLoaded.getDeclaredConstructor().newInstance();
+        Object cmdInst = cmdLoaded.getDeclaredConstructor().newInstance();
+        Object livInst = livLoaded.getDeclaredConstructor().newInstance();
+        Method performM = cmdLoaded.getMethod("performCommand", parseLoaded, String.class);
+        Field cmdCountF = cmdLoaded.getField("executedCount");
+        Method hurtM = livLoaded.getMethod("hurt", Object.class, float.class);
+        Field hurtCountF = livLoaded.getField("hurtCount");
+        Field lastAmtF = livLoaded.getField("lastAmount");
+
+        final long prevMask = com.marrow.bridge.MarrowBridge.activeHooksMask;
+        final com.marrow.bridge.MarrowBridge.Dispatcher prevDisp = com.marrow.bridge.MarrowBridge.dispatcher;
+        try {
+            com.marrow.bridge.MarrowBridge.resetErrorsForTest();
+            final boolean[] vetoCmd = new boolean[] { false };
+            final boolean[] vetoDmg = new boolean[] { false };
+            final Object[] seenCmd = new Object[2];
+            final int[] seenTag = new int[] { -1 };
+            final Object[] seenDmg = new Object[2];
+            final float[] seenAmt = new float[1];
+            final int[] dispCalls = new int[1];
+
+            // Mask 0 bypasses dispatcher on both hooks.
+            com.marrow.bridge.MarrowBridge.activeHooksMask = 0L;
+            com.marrow.bridge.MarrowBridge.dispatcher = new StubVetoDispatcher() {
+                @Override
+                public boolean onCommandExecVeto(Object s, String c) {
+                    dispCalls[0]++;
+                    return true;
+                }
+                @Override
+                public boolean onCombatDamage(Object v, Object ds, float amt) {
+                    dispCalls[0]++;
+                    return true;
+                }
+            };
+            performM.invoke(cmdInst, parseInst, "/say off");
+            check(cmdCountF.getInt(cmdInst) == 1, "performCommand continues when hook mask is 0");
+            Object dmgSrc = new Object();
+            check(Boolean.TRUE.equals(hurtM.invoke(livInst, dmgSrc, Float.valueOf(4.5f))),
+                "hurt continues when hook mask is 0");
+            check(hurtCountF.getInt(livInst) == 1 && lastAmtF.getFloat(livInst) == 4.5f,
+                "hurt body ran with amount 4.5f when mask is 0");
+            check(dispCalls[0] == 0, "dispatcher never called when hook bits are clear");
+
+            // Null dispatcher with bits set continues cleanly.
+            com.marrow.bridge.MarrowBridge.activeHooksMask =
+                com.marrow.bridge.MarrowBridge.HOOK_COMMAND_EXEC_BIT
+                    | com.marrow.bridge.MarrowBridge.HOOK_COMBAT_DAMAGE_BIT;
+            com.marrow.bridge.MarrowBridge.dispatcher = null;
+            performM.invoke(cmdInst, parseInst, "/say null");
+            check(cmdCountF.getInt(cmdInst) == 2, "performCommand continues when dispatcher is null");
+            check(Boolean.TRUE.equals(hurtM.invoke(livInst, dmgSrc, Float.valueOf(2.0f))),
+                "hurt continues when dispatcher is null");
+            check(hurtCountF.getInt(livInst) == 2, "hurt body ran when dispatcher is null");
+
+            // Active dispatcher: false continues, true vetoes early.
+            com.marrow.bridge.MarrowBridge.dispatcher = new StubVetoDispatcher() {
+                @Override
+                public boolean onCommandExecVeto(Object s, String c) {
+                    seenCmd[0] = s;
+                    seenCmd[1] = c;
+                    return vetoCmd[0];
+                }
+                @Override
+                public boolean onCombatDamage(Object v, Object ds, float amt) {
+                    seenDmg[0] = v;
+                    seenDmg[1] = ds;
+                    seenAmt[0] = amt;
+                    return vetoDmg[0];
+                }
+            };
+            vetoCmd[0] = false;
+            performM.invoke(cmdInst, parseInst, "say hi");
+            check(cmdCountF.getInt(cmdInst) == 3 && seenCmd[0] == parseInst && "say hi".equals(seenCmd[1]),
+                "performCommand continues when onCommandExecVeto returns false");
+
+            vetoCmd[0] = true;
+            performM.invoke(cmdInst, parseInst, "/ember color #38BDF8");
+            check(cmdCountF.getInt(cmdInst) == 3
+                && seenCmd[0] == parseInst
+                && "/ember color #38BDF8".equals(seenCmd[1]),
+                "performCommand returns early when onCommandExecVeto returns true");
+
+            vetoDmg[0] = false;
+            check(Boolean.TRUE.equals(hurtM.invoke(livInst, dmgSrc, Float.valueOf(6.25f))),
+                "hurt continues and returns true when onCombatDamage returns false");
+            check(hurtCountF.getInt(livInst) == 3
+                && lastAmtF.getFloat(livInst) == 6.25f
+                && seenDmg[0] == livInst
+                && seenDmg[1] == dmgSrc
+                && seenAmt[0] == 6.25f,
+                "hurt forwarded (this, source, amount) and ran body");
+
+            vetoDmg[0] = true;
+            check(Boolean.FALSE.equals(hurtM.invoke(livInst, dmgSrc, Float.valueOf(9.5f))),
+                "hurt returns false early when onCombatDamage returns true");
+            check(hurtCountF.getInt(livInst) == 3
+                && lastAmtF.getFloat(livInst) == 6.25f
+                && seenDmg[0] == livInst
+                && seenDmg[1] == dmgSrc
+                && seenAmt[0] == 9.5f,
+                "hurt skipped body and preserved prior state on veto");
+
+            // Default Dispatcher.onCommandExecVeto forwards to onCommandExec(tag=0) and continues.
+            com.marrow.bridge.MarrowBridge.dispatcher = new StubVetoDispatcher() {
+                @Override
+                public void onCommandExec(Object s, String c, int tag) {
+                    seenCmd[0] = s;
+                    seenCmd[1] = c;
+                    seenTag[0] = tag;
+                }
+            };
+            performM.invoke(cmdInst, parseInst, "/ember status");
+            check(cmdCountF.getInt(cmdInst) == 4
+                && seenCmd[0] == parseInst
+                && "/ember status".equals(seenCmd[1])
+                && seenTag[0] == 0,
+                "default onCommandExecVeto forwards to onCommandExec with tag 0 and does not veto");
+            check(com.marrow.bridge.MarrowBridge.errorCount() == 0L,
+                "live performCommand and hurt veto execution recorded 0 bridge errors");
+        } finally {
+            com.marrow.bridge.MarrowBridge.activeHooksMask = prevMask;
+            com.marrow.bridge.MarrowBridge.dispatcher = prevDisp;
+            com.marrow.bridge.MarrowBridge.resetErrorsForTest();
+        }
+
+        // 3. Real minecraft-1.21.1-client.jar verification (read-only, no hardcoded obfuscated names).
+        // ClientLevel.getShade is not yet listed in builtin mappings, so only performCommand and hurt are patched.
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism == null) {
+            return;
+        }
+        Path jar21 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (!Files.isRegularFile(jar21)) {
+            return;
+        }
+        try (JarFile jf = new JarFile(jar21.toFile())) {
+            String[] cmdTarget = locateCommandsPerform121(jf);
+            String[] livTarget = locateLivingEntityHurt121(jf);
+            check(cmdTarget != null, "located real 1.21.1 Commands.performCommand without obfuscated literals");
+            check(livTarget != null, "located real 1.21.1 LivingEntity.hurt without obfuscated literals");
+            if (cmdTarget == null || livTarget == null) {
+                return;
+            }
+            SymbolTable realSym = SymbolTable.parse(buildMvmapForTest(
+                MC_1_21_1,
+                new String[][] {
+                    { Mc21PatchPlan.MOJANG_COMMANDS, cmdTarget[0] },
+                    { Mc21PatchPlan.MOJANG_LIVING_ENTITY, livTarget[0] }
+                },
+                new String[][] {
+                    { Mc21PatchPlan.MOJANG_COMMANDS, "performCommand", cmdDesc, cmdTarget[1], cmdTarget[2] },
+                    { Mc21PatchPlan.MOJANG_LIVING_ENTITY, "hurt",
+                        "(Lnet/minecraft/world/damagesource/DamageSource;F)Z", livTarget[1], livTarget[2] }
+                }
+            ));
+            Mc21PatchPlan realPlan = Mc21PatchPlan.resolve(realSym, false, false, null);
+            Mc21PatchPlan realSrvPlan = Mc21PatchPlan.resolve(realSym, false, true, null);
+            Mc21PatchPlan.ClassPlan realCmdPlan = realPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_COMMANDS);
+            Mc21PatchPlan.ClassPlan realLivPlan = realPlan.auxiliaryClassPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY);
+            check(realCmdPlan != null && realLivPlan != null, "real minimal MVMAP resolved Commands and LivingEntity");
+
+            byte[] realCmdRaw = readJarEntryBytes(jf, jf.getJarEntry(cmdTarget[0] + ".class"));
+            CodeInfo realCmdOrig = inspectCode(realCmdRaw, cmdTarget[1], cmdTarget[2]);
+            byte[] realCmdPatched = realCmdPlan.patch(realCmdRaw);
+            check(realCmdPatched != null, "real 1.21.1 Commands ClassPlan.patch succeeded");
+            if (realCmdPatched != null) {
+                CodeInfo realCmdNew = inspectCode(realCmdPatched, cmdTarget[1], cmdTarget[2]);
+                check(realCmdNew.codeLen == realCmdOrig.codeLen + 9,
+                    "real 1.21.1 Commands.performCommand grew by 9 B (got "
+                        + (realCmdNew.codeLen - realCmdOrig.codeLen) + ")");
+                byte[] c = realCmdNew.codeRaw;
+                check((c[0] & 0xFF) == 0x2B && (c[1] & 0xFF) == 0x2C
+                    && (c[2] & 0xFF) == 0xB8 && (c[5] & 0xFF) == 0x99
+                    && (c[6] & 0xFF) == 0x00 && (c[7] & 0xFF) == 0x04
+                    && (c[8] & 0xFF) == 0xB1,
+                    "real 1.21.1 Commands.performCommand begins with aload_1; aload_2; invokestatic; ifeq +4; return");
+                check(realCmdPlan.patch(realCmdPatched) == null,
+                    "real 1.21.1 Commands ClassPlan.patch is idempotent");
+                verify25WithJarFallback(
+                    realCmdPatched, "real 1.21.1 Commands performCommand HEAD_VETO", jar21, prism.resolve("libraries"));
+            }
+
+            byte[] realLivRaw = readJarEntryBytes(jf, jf.getJarEntry(livTarget[0] + ".class"));
+            CodeInfo realLivOrig = inspectCode(realLivRaw, livTarget[1], livTarget[2]);
+            byte[] realLivPatched = realPlan.toClassFileTransformer(null, null)
+                .transform(null, livTarget[0], null, null, realLivRaw);
+            byte[] realLivSrvPatched = realSrvPlan.toClassFileTransformer(null, null)
+                .transform(null, livTarget[0], null, null, realLivRaw);
+            check(realLivPatched != null, "real 1.21.1 LivingEntity patched via PlanTransformer");
+            if (realLivPatched != null) {
+                check(Arrays.equals(realLivPatched, realLivSrvPatched),
+                    "real 1.21.1 LivingEntity client and dedicated-server patches match");
+                check(Arrays.equals(realLivPatched, Mc21PatchPlan.patchLivingEntityHurt(realLivRaw, realSym)),
+                    "real 1.21.1 LivingEntity patchLivingEntityHurt matches PlanTransformer");
+                CodeInfo realLivNew = inspectCode(realLivPatched, livTarget[1], livTarget[2]);
+                check(realLivNew.codeLen == realLivOrig.codeLen + 11,
+                    "real 1.21.1 LivingEntity.hurt grew by 11 B (got "
+                        + (realLivNew.codeLen - realLivOrig.codeLen) + ")");
+                byte[] c = realLivNew.codeRaw;
+                check((c[0] & 0xFF) == 0x2A && (c[1] & 0xFF) == 0x2B && (c[2] & 0xFF) == 0x24
+                    && (c[3] & 0xFF) == 0xB8 && (c[6] & 0xFF) == 0x99
+                    && (c[7] & 0xFF) == 0x00 && (c[8] & 0xFF) == 0x05
+                    && (c[9] & 0xFF) == 0x03 && (c[10] & 0xFF) == 0xAC,
+                    "real 1.21.1 LivingEntity.hurt begins with aload_0; aload_1; fload_2; invokestatic; ifeq +5; iconst_0; ireturn");
+                check(realLivPlan.patch(realLivPatched) == null,
+                    "real 1.21.1 LivingEntity ClassPlan.patch is idempotent");
+                check(Mc21PatchPlan.patchLivingEntityHurt(realLivPatched, realSym) == null,
+                    "real 1.21.1 LivingEntity patchLivingEntityHurt is idempotent");
+                verify25WithJarFallback(
+                    realLivPatched, "real 1.21.1 LivingEntity hurt HEAD_VETO", jar21, prism.resolve("libraries"));
+            }
+        }
+    }
+
+    private static class StubVetoDispatcher implements com.marrow.bridge.MarrowBridge.Dispatcher {
+        @Override public int onHook(long hookBit) { return 0; }
+        @Override public void onInit(Object mc, int versionTag) {}
+        @Override public void onTick(Object mc, int versionTag) {}
+        @Override public void onShutdown(Object mc) {}
+        @Override public void onResize(Object target, int w, int h) {}
+        @Override public void onFrameBegin(Object mc) {}
+        @Override public void onFrameEnd(Object mc) {}
+        @Override public void onWorldPost(Object target, Object mv, Object proj, int versionTag) {}
+        @Override public void onHud(Object target, float partialTick, int versionTag) {}
+        @Override public void onServerTick(Object server) {}
+        @Override public void onPlayerJoin(Object player) {}
+        @Override public void onPlayerLeave(Object player) {}
+        @Override public void onNetC2S(Object packet) {}
+    }
+
+    private static byte[] buildEmptyObjectStub(String internalName) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { (byte) 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticCommandsClass(String internalName, String methodDesc) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { (byte) 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        cb.addField(ACC_PUBLIC, "executedCount", "I");
+        int countF = cb.cpFieldref(internalName, "executedCount", "I");
+        cb.addMethod(ACC_PUBLIC, "performCommand", methodDesc, 3, 3,
+            new byte[] {
+                (byte) 0x2A,
+                (byte) 0x59,
+                (byte) 0xB4, (byte) (countF >>> 8), (byte) countF,
+                (byte) 0x04,
+                (byte) 0x60,
+                (byte) 0xB5, (byte) (countF >>> 8), (byte) countF,
+                (byte) 0xB1
+            },
+            null, null, null);
+        return cb.toBytes();
+    }
+
+    private static byte[] buildSyntheticLivingClass(String internalName, String methodDesc) throws IOException {
+        MiniClassBuilder cb = new MiniClassBuilder(52, internalName);
+        int superInit = cb.cpMethodref("java/lang/Object", "<init>", "()V");
+        cb.addMethod(ACC_PUBLIC, "<init>", "()V", 1, 1,
+            new byte[] { (byte) 0x2A, (byte) 0xB7, (byte) (superInit >>> 8), (byte) superInit, (byte) 0xB1 },
+            null, null, null);
+        cb.addField(ACC_PUBLIC, "hurtCount", "I");
+        cb.addField(ACC_PUBLIC, "lastAmount", "F");
+        int countF = cb.cpFieldref(internalName, "hurtCount", "I");
+        int amtF = cb.cpFieldref(internalName, "lastAmount", "F");
+        cb.addMethod(ACC_PUBLIC, "hurt", methodDesc, 3, 3,
+            new byte[] {
+                (byte) 0x2A,
+                (byte) 0x59,
+                (byte) 0xB4, (byte) (countF >>> 8), (byte) countF,
+                (byte) 0x04,
+                (byte) 0x60,
+                (byte) 0xB5, (byte) (countF >>> 8), (byte) countF,
+                (byte) 0x2A,
+                (byte) 0x24,
+                (byte) 0xB5, (byte) (amtF >>> 8), (byte) amtF,
+                (byte) 0x04,
+                (byte) 0xAC
+            },
+            null, null, null);
+        return cb.toBytes();
+    }
+
+    private static String[] locateCommandsPerform121(JarFile jf) throws IOException {
+        String targetDesc = "(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V";
+        java.util.Enumeration<JarEntry> en = jf.entries();
+        while (en.hasMoreElements()) {
+            JarEntry je = en.nextElement();
+            String name = je.getName();
+            if (!name.endsWith(".class") || name.indexOf('/') >= 0 || je.getSize() < 4096L) {
+                continue;
+            }
+            byte[] raw = readJarEntryBytes(jf, je);
+            String[] utf8 = parseUtf8Pool(raw);
+            if (utf8 == null) {
+                continue;
+            }
+            boolean hasMarker = false;
+            boolean hasDesc = false;
+            for (int i = 1; i < utf8.length; i++) {
+                if ("Command exception: /{}".equals(utf8[i])) {
+                    hasMarker = true;
+                } else if (targetDesc.equals(utf8[i])) {
+                    hasDesc = true;
+                }
+            }
+            if (!hasMarker || !hasDesc) {
+                continue;
+            }
+            String[] m = findInstanceMethodByDesc(raw, utf8, targetDesc, false);
+            if (m != null) {
+                return new String[] { name.substring(0, name.length() - 6), m[0], m[1] };
+            }
+        }
+        return null;
+    }
+
+    private static String[] locateLivingEntityHurt121(JarFile jf) throws IOException {
+        java.util.Enumeration<JarEntry> en = jf.entries();
+        while (en.hasMoreElements()) {
+            JarEntry je = en.nextElement();
+            String name = je.getName();
+            if (!name.endsWith(".class") || name.indexOf('/') >= 0 || je.getSize() < 32768L) {
+                continue;
+            }
+            byte[] raw = readJarEntryBytes(jf, je);
+            String[] utf8 = parseUtf8Pool(raw);
+            if (utf8 == null) {
+                continue;
+            }
+            boolean hasHurtTs = false;
+            boolean hasAbsorb = false;
+            boolean hasFallFly = false;
+            for (int i = 1; i < utf8.length; i++) {
+                if ("HurtByTimestamp".equals(utf8[i])) {
+                    hasHurtTs = true;
+                } else if ("AbsorptionAmount".equals(utf8[i])) {
+                    hasAbsorb = true;
+                } else if ("FallFlying".equals(utf8[i])) {
+                    hasFallFly = true;
+                }
+            }
+            if (!hasHurtTs || !hasAbsorb || !hasFallFly) {
+                continue;
+            }
+            String[] m = findInstanceMethodByDesc(raw, utf8, null, true);
+            if (m != null) {
+                return new String[] { name.substring(0, name.length() - 6), m[0], m[1] };
+            }
+        }
+        return null;
+    }
+
+    private static String[] parseUtf8Pool(byte[] raw) {
+        if (raw.length < 24 || u32(raw, 0) != 0xCAFEBABE) {
+            return null;
+        }
+        int cpCount = u16(raw, 8);
+        String[] utf8 = new String[cpCount];
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = raw[p++] & 0xFF;
+            if (tag == 1) {
+                int len = u16(raw, p);
+                utf8[i] = new String(raw, p + 2, len, StandardCharsets.UTF_8);
+                p += 2 + len;
+            } else if (tag == 5 || tag == 6) {
+                p += 8;
+                i++;
+            } else if (tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) {
+                p += 4;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 2;
+            }
+        }
+        return utf8;
+    }
+
+    private static String[] findInstanceMethodByDesc(
+        byte[] raw, String[] utf8, String exactDesc, boolean requireAbstractClassAndSingleRefFloatBool
+    ) {
+        int cpCount = u16(raw, 8);
+        int p = 10;
+        for (int i = 1; i < cpCount; i++) {
+            int tag = raw[p++] & 0xFF;
+            if (tag == 1) {
+                p += 2 + u16(raw, p);
+            } else if (tag == 5 || tag == 6) {
+                p += 8;
+                i++;
+            } else if (tag == 3 || tag == 4 || tag == 9 || tag == 10 || tag == 11 || tag == 12 || tag == 17 || tag == 18) {
+                p += 4;
+            } else if (tag == 15) {
+                p += 3;
+            } else {
+                p += 2;
+            }
+        }
+        int clsFlags = u16(raw, p);
+        if (requireAbstractClassAndSingleRefFloatBool && (clsFlags & 0x0400) == 0) {
+            return null;
+        }
+        p += 6;
+        p += 2 + u16(raw, p) * 2;
+        int fc = u16(raw, p);
+        p += 2;
+        for (int i = 0; i < fc; i++) {
+            p += 6;
+            int ac = u16(raw, p);
+            p += 2;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(raw, p + 2);
+            }
+        }
+        int mc = u16(raw, p);
+        p += 2;
+        for (int i = 0; i < mc; i++) {
+            int mf = u16(raw, p);
+            String mn = utf8[u16(raw, p + 2)];
+            String md = utf8[u16(raw, p + 4)];
+            int ac = u16(raw, p + 6);
+            p += 8;
+            for (int a = 0; a < ac; a++) {
+                p += 6 + u32(raw, p + 2);
+            }
+            if ((mf & ACC_STATIC) != 0 || mn == null || md == null) {
+                continue;
+            }
+            if (exactDesc != null) {
+                if (exactDesc.equals(md)) {
+                    return new String[] { mn, md };
+                }
+            } else if (md.length() > 6 && md.startsWith("(L") && md.endsWith(";F)Z")
+                && md.indexOf(';') == md.length() - 4) {
+                return new String[] { mn, md };
+            }
+        }
+        return null;
+    }
+
+    private static byte[] buildMvmapForTest(int mcCode, String[][] classes, String[][] methods) {
+        final class Rec {
+            final long hash;
+            final byte[] key;
+            final byte[] name;
+            final byte[] desc;
+            final int flags;
+            Rec(long hash, byte[] key, byte[] name, byte[] desc, int flags) {
+                this.hash = hash;
+                this.key = key;
+                this.name = name;
+                this.desc = desc;
+                this.flags = flags;
+            }
+        }
+        List<Rec> recs = new ArrayList<Rec>(classes.length + methods.length);
+        for (int i = 0; i < classes.length; i++) {
+            byte[] k = ("C\t" + classes[i][0]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Rec(Xxh64.hash(k, 0L), k,
+                classes[i][1].getBytes(StandardCharsets.UTF_8), new byte[0], SymbolTable.KIND_CLASS));
+        }
+        for (int i = 0; i < methods.length; i++) {
+            byte[] k = ("M\t" + methods[i][0] + "\t" + methods[i][1] + "\t" + methods[i][2])
+                .getBytes(StandardCharsets.UTF_8);
+            recs.add(new Rec(Xxh64.hash(k, 0L), k,
+                methods[i][3].getBytes(StandardCharsets.UTF_8),
+                methods[i][4].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_METHOD));
+        }
+        Collections.sort(recs, new java.util.Comparator<Rec>() {
+            @Override
+            public int compare(Rec a, Rec b) {
+                int c = Long.compareUnsigned(a.hash, b.hash);
+                if (c != 0) {
+                    return c;
+                }
+                int min = Math.min(a.key.length, b.key.length);
+                for (int i = 0; i < min; i++) {
+                    int d = (a.key[i] & 0xFF) - (b.key[i] & 0xFF);
+                    if (d != 0) {
+                        return d;
+                    }
+                }
+                return Integer.compare(a.key.length, b.key.length);
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = recs.size();
+        byte[] out = new byte[SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES];
+        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+        System.arraycopy(magic, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, mcCode);
+        Xxh64.putLe32(out, 12, classes.length);
+        Xxh64.putLe32(out, 16, 0);
+        Xxh64.putLe32(out, 20, methods.length);
+        for (int i = 0; i < n; i++) {
+            Rec r = recs.get(i);
+            int ko = pool.size();
+            pool.write(r.key, 0, r.key.length);
+            int no = pool.size();
+            pool.write(r.name, 0, r.name.length);
+            int dOff = pool.size();
+            pool.write(r.desc, 0, r.desc.length);
+            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            HostCoreRuntime.putLe64(out, off, r.hash);
+            Xxh64.putLe32(out, off + 8, ko);
+            Xxh64.putLe32(out, off + 12, r.key.length);
+            Xxh64.putLe32(out, off + 16, no);
+            Xxh64.putLe32(out, off + 20, r.name.length);
+            Xxh64.putLe32(out, off + 24, dOff);
+            Xxh64.putLe32(out, off + 28, r.desc.length);
+            Xxh64.putLe32(out, off + 32, r.flags);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        Xxh64.putLe32(out, 24, poolBytes.length);
+        byte[] full = new byte[out.length + poolBytes.length + SymbolTable.CHECKSUM_BYTES];
+        System.arraycopy(out, 0, full, 0, out.length);
+        System.arraycopy(poolBytes, 0, full, out.length, poolBytes.length);
+        byte[] digest = Blake3.hash(full, 0, out.length + poolBytes.length);
+        System.arraycopy(digest, 0, full, out.length + poolBytes.length, SymbolTable.CHECKSUM_BYTES);
+        return full;
+    }
+
     private static int u32(byte[] b, int p) {
         return ((b[p] & 0xFF) << 24)
             | ((b[p + 1] & 0xFF) << 16)
