@@ -255,6 +255,41 @@ pub fn RsPortBusSync.raw_stock_count(sync: RsPortBusSync) -> u64 {
     sync.raw_stock.len()
 }
 
+/// Returns the `(key_bits, raw_hash, raw_meta, domain)` tuple for tracked raw wire stock entry
+/// `idx`, or `.None` when out of bounds.
+pub fn RsPortBusSync.raw_stock_at(sync: RsPortBusSync, idx: u64) -> Option<(u64, u64, u32, u8)> {
+    if idx >= sync.raw_stock.len() {
+        return .None
+    }
+    let e: RsRawWireStock = sync.raw_stock[idx]
+    .Some((e.key_bits, e.raw_hash, e.raw_meta, e.domain))
+}
+
+priv fn rpb_resolve_vanilla_stack(sh: marrow.StackHandle) -> Option<(resource.ResourceKey, u8, u64, u32)> {
+    if marrow.stack_handle_is_empty(sh) || sh.key.bits == 0u64 {
+        return .None
+    }
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if resource.key_is_valid(sh.key) {
+        let low32: u32 = resource.key_meta_hash(sh.key)
+        if resource.key_id(sh.key) != 0u32 && (low32 == 0u32 || low32 == aux_meta) {
+            if rpb_domain_for_key(sh.key) is .Some(dom) {
+                let rk: resource.ResourceKey = if aux_meta != 0u32 && low32 == 0u32 {
+                    resource.key_with_meta(sh.key, aux_meta)
+                } else {
+                    sh.key
+                }
+                return .Some((rk, dom, sh.key.bits, resource.key_meta_hash(rk)))
+            }
+        }
+    }
+    // Live vanilla container slots carry raw 64-bit xxh64("ns:path", 0) item hashes in `sh.key.bits`.
+    match rpb_key_from_port_domain(sh.key.bits, aux_meta, marrow.PORT_DOMAIN_ITEM) {
+        .Some(rk) => .Some((rk, marrow.PORT_DOMAIN_ITEM, sh.key.bits, aux_meta)),
+        .None => .None,
+    }
+}
+
 /// Summary counters produced by one `rs_step_portbus_io` tick.
 @derive(Eq)
 pub struct RsPortBusTickStats {
@@ -1159,8 +1194,10 @@ priv fn rpb_count_vanilla_matching(
     let s: u16 = 0u16
     while s < RS_PORTBUS_VANILLA_SCAN_SLOTS {
         let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(np.dim, np.x, np.y, np.z, opp, s)
-        if !marrow.stack_handle_is_empty(sh) && resource.key_matches(sh.key, key, match_meta) {
-            total = resource.sat_add_i64(total, sh.amount)
+        if rpb_resolve_vanilla_stack(sh) is .Some((rk, _, _, _)) {
+            if resource.key_matches(rk, key, match_meta) {
+                total = resource.sat_add_i64(total, sh.amount)
+            }
         }
         s += 1u16
     }
@@ -2670,23 +2707,20 @@ priv fn rpb_import_from_vanilla(
     let slot: u16 = 0u16
     while slot < RS_PORTBUS_VANILLA_SCAN_SLOTS && (budget_item > 0i64 || budget_fluid > 0i64) {
         let sh: marrow.StackHandle = marrow.WorldRead.port_slot_get(np.dim, np.x, np.y, np.z, opp, slot)
-        if !marrow.stack_handle_is_empty(sh)
-            && resource.key_is_valid(sh.key)
-            && resource.matches(w.nodes.imp_filter[ii], resource.stack_new(sh.key, sh.amount), empty_tags[0u64..0u64])
-        {
-            if rpb_domain_for_key(sh.key) is .Some(dom) {
+        if rpb_resolve_vanilla_stack(sh) is .Some((rk, dom, raw_hash, raw_meta)) {
+            if resource.matches(w.nodes.imp_filter[ii], resource.stack_new(rk, sh.amount), empty_tags[0u64..0u64]) {
                 let dom_budget: i64 = if dom == marrow.PORT_DOMAIN_ITEM { budget_item } else { budget_fluid }
                 let want: i64 = min_i64(dom_budget, sh.amount)
                 if want > 0i64 && ii < w.nodes.imp_regulators.len() {
-                    if find_regulator_for_key(w.nodes.imp_regulators[ii], sh.key) is .Some((min_keep, rm)) {
-                        let have_src: i64 = rpb_count_vanilla_matching(np, opp, sh.key, rm)
+                    if find_regulator_for_key(w.nodes.imp_regulators[ii], rk) is .Some((min_keep, rm)) {
+                        let have_src: i64 = rpb_count_vanilla_matching(np, opp, rk, rm)
                         let surplus: i64 = if have_src > min_keep { have_src - min_keep } else { 0i64 }
                         want = min_i64(want, surplus)
                     }
                 }
                 if want > 0i64 {
-                    let sim_acc: i64 = storage.StorageNetwork.insert(mut w.storage, sh.key, want, true)
-                    let awaiting: i64 = rpb_task_awaiting_amount(w, sh.key.bits)
+                    let sim_acc: i64 = storage.StorageNetwork.insert(mut w.storage, rk, want, true)
+                    let awaiting: i64 = rpb_task_awaiting_amount(w, rk.bits)
                     let want_pull: i64 = if up.void_upgrade {
                         want
                     } else {
@@ -2705,12 +2739,15 @@ priv fn rpb_import_from_vanilla(
                         )
                         let pulled: i64 = if tr.moved < 0i64 { -tr.moved } else { 0i64 }
                         if pulled > 0i64 {
-                            let arrived: i64 = RsWorld.on_item_arrived(mut w, sh.key, pulled)
+                            let arrived: i64 = RsWorld.on_item_arrived(mut w, rk, pulled)
                             let rem_store: i64 = pulled - arrived
                             let stored: i64 = if rem_store > 0i64 {
-                                storage.StorageNetwork.insert(mut w.storage, sh.key, rem_store, false)
+                                storage.StorageNetwork.insert(mut w.storage, rk, rem_store, false)
                             } else {
                                 0i64
+                            }
+                            if stored > 0i64 {
+                                rpb_record_raw_stock(mut sync, rk, dom, raw_hash, raw_meta, stored)
                             }
                             let leftover: i64 = rem_store - stored
                             let voided: i64 = 0i64
@@ -2731,7 +2768,7 @@ priv fn rpb_import_from_vanilla(
                                     )
                                     let put_back: i64 = if rb.moved > 0i64 { rb.moved } else { 0i64 }
                                     if put_back < leftover {
-                                        add_bag(mut w.overflow_items, sh.key.bits, leftover - put_back)
+                                        add_bag(mut w.overflow_items, rk.bits, leftover - put_back)
                                     }
                                 }
                             }

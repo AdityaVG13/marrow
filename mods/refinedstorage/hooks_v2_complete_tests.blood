@@ -376,7 +376,7 @@ test "rs_hooks_v2_three_mod_live_factory_e2e" {
         assert rhc_place(sim, 0i32, 64i32, 0i32, world_pool.FACE_NORTH, "controller", 0u32)
         assert rhc_place(sim, 1i32, 64i32, 0i32, world_pool.FACE_NORTH, "disk_drive", 0u32)
         assert rhc_place(sim, 2i32, 64i32, 0i32, world_pool.FACE_NORTH, "cable", 0u32)
-        assert rhc_place(sim, 3i32, 64i32, 0i32, world_pool.FACE_SOUTH, "importer", 0u32)
+        assert rhc_place(sim, 3i32, 64i32, 0i32, world_pool.FACE_NORTH, "importer", 0u32)
         assert rhc_place(sim, 2i32, 64i32, -1i32, world_pool.FACE_NORTH, "grid", 0u32)
         assert rhc_place(sim, 1i32, 64i32, -1i32, world_pool.FACE_NORTH, "crafting_grid", 0u32)
         assert rs_live_state_snapshot().node_count == 6u32
@@ -832,4 +832,178 @@ test "rs_hooks_v2_jei_ghost_pattern_wrench_handheld_and_interface_rescue" {
         assert storage.StorageNetwork.get(after_sd.world.storage, cobble) + RsWorld.total_overflow_amount(after_sd.world) == 7i64
     }
     assert rhc_port_count(sim) == 0u64
+}
+test "rs_hooks_v2_orientation_raw_xxh64_portbus_crafting_and_transfer_guard" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rhc_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, RHC_PID, RHC_DIM, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 0.5f64 })
+    marrow.sim_set_camera_pose(sim, rhc_cam(RHC_DIM, 1.5f64, 65.5f64, 0.5f64))
+
+    // Build vanilla MRC2 (1 oak_log -> 4 oak_planks, shapeless) and stage via host config key.
+    let log_rk: resource.ResourceKey = rhc_item_key("minecraft:oak_log")
+    let plank_rk: resource.ResourceKey = rhc_item_key("minecraft:oak_planks")
+    let vidx: craft.RecipeIndex = craft.RecipeIndex.new()
+    let _: u32 = craft.RecipeIndex.add_simple(
+        mut vidx,
+        777u32,
+        craft.RecipeKind.Shapeless,
+        [craft.Ingredient.item(log_rk.bits, 1i64)],
+        [craft.Output.guaranteed(plank_rk.bits, 4i64)],
+        "minecraft:oak_planks",
+    )
+    craft.RecipeIndex.build(mut vidx)
+    let vb: craft.MrcpBuilder = craft.MrcpBuilder.from_recipe_index(vidx)
+    let v_mrc2: Vec<u8> = craft.MrcpBuilder.finish(move vb)
+    let v_hex: str = prim.encode_hex_bytes(v_mrc2.view_of())
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert("ui.vanilla_recipes_mrc2_hex", move v_hex)
+    })
+
+    // External mod at (3, 64, 1) exposing raw 64-bit XXH64 enderio:vibrant_alloy_ingot on FACE_NORTH.
+    let vib_hash: u64 = content.canonical_parse_hash("enderio:vibrant_alloy_ingot")
+    let vib_rk: resource.ResourceKey = rhc_item_key("enderio:vibrant_alloy_ingot")
+    marrow.sim_set_active_mod_slot(sim, RHC_SLOT_STONEWORKS)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_register(RHC_DIM, 3i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_EXTRACT, 64i64)
+        assert marrow.WorldWrite.port_sync_state(RHC_DIM, 3i32, 64i32, 1i32, mesh.FACE_NORTH, marrow.PORT_DOMAIN_ITEM, vib_hash, 0u32, 4i64)
+    }
+
+    marrow.sim_set_active_mod_slot(sim, RHC_SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert rs_hooks_recipe_count() == 1u64
+
+        // 1. Place CreativeController, DiskDrive, Cable, Importer (clicked FACE_NORTH -> faces FACE_SOUTH),
+        //    Exporter (clicked FACE_DOWN=0 -> faces FACE_UP=1), ExternalStorage (clicked FACE_EAST -> faces FACE_WEST),
+        //    Crafter (clicked FACE_UP -> faces FACE_DOWN), CraftingGrid.
+        assert rhc_place(sim, 0i32, 64i32, 0i32, world_pool.FACE_DOWN, "creative_controller", 0u32)
+        assert rhc_place(sim, 1i32, 64i32, 0i32, world_pool.FACE_NORTH, "disk_drive", 0u32)
+        assert rhc_place(sim, 2i32, 64i32, 0i32, world_pool.FACE_NORTH, "cable", 0u32)
+        assert rhc_place(sim, 3i32, 64i32, 0i32, world_pool.FACE_NORTH, "importer", 0u32)
+        assert rhc_place(sim, 2i32, 65i32, 0i32, world_pool.FACE_DOWN, "exporter", 0u32)
+        assert rhc_place(sim, 1i32, 65i32, 0i32, world_pool.FACE_EAST, "external_storage", 0u32)
+        assert rhc_place(sim, 0i32, 65i32, 0i32, world_pool.FACE_UP, "autocrafter", 0u32)
+        assert rhc_place(sim, 2i32, 64i32, -1i32, world_pool.FACE_NORTH, "crafting_grid", 0u32)
+
+        // Lazy hydration via on_block_interact reads blockstate direction from stateMeta (11 = FACE_EAST * 2 + 1),
+        // ignoring the clicked FACE_NORTH.
+        let mut_ev: marrow.EventContext = rhc_ev(RHC_HOOK_BLOCK_INTERACT, RHC_DIM, 4i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u8, 11u32 << 8u32, RHC_PID, rhc_rs_hash("importer"), 0u64, 0u32)
+        mut_ev.block_state_id = 42u32
+        marrow.sim_set_event_context(sim, mut_ev)
+        assert on_block_interact()
+        // Lazy hydration without stateMeta does NOT adopt clicked FACE_SOUTH.
+        let mut_ev2: marrow.EventContext = rhc_ev(RHC_HOOK_BLOCK_INTERACT, RHC_DIM, 4i32, 64i32, -1i32, world_pool.FACE_SOUTH, 0u8, 0u32, RHC_PID, rhc_rs_hash("importer"), 0u64, 0u32)
+        marrow.sim_set_event_context(sim, mut_ev2)
+        assert on_block_interact()
+
+        assert on_world_save()
+        let chk: RsLiveState = RsLiveState.new()
+        assert rs_hooks_world_load(mut chk)
+        assert chk.world.nodes.facings[(rs_find_node_at(chk.world.nodes, RHC_DIM, 3i32, 64i32, 0i32) ?? 0u32).to_u64()] == world_pool.FACE_SOUTH
+        assert chk.world.nodes.facings[(rs_find_node_at(chk.world.nodes, RHC_DIM, 2i32, 65i32, 0i32) ?? 0u32).to_u64()] == world_pool.FACE_UP
+        assert chk.world.nodes.facings[(rs_find_node_at(chk.world.nodes, RHC_DIM, 1i32, 65i32, 0i32) ?? 0u32).to_u64()] == world_pool.FACE_WEST
+        assert chk.world.nodes.facings[(rs_find_node_at(chk.world.nodes, RHC_DIM, 0i32, 65i32, 0i32) ?? 0u32).to_u64()] == world_pool.FACE_DOWN
+        assert chk.world.nodes.facings[(rs_find_node_at(chk.world.nodes, RHC_DIM, 4i32, 64i32, 0i32) ?? 0u32).to_u64()] == world_pool.FACE_EAST
+        assert chk.world.nodes.facings[(rs_find_node_at(chk.world.nodes, RHC_DIM, 4i32, 64i32, -1i32) ?? 0u32).to_u64()] == world_pool.FACE_NORTH
+        // Vanilla recipes from host config must NOT be serialized into the world save blob.
+        assert chk.world.recipes.recipes.len() == 0u64
+        assert on_world_load()
+
+        // 2. While Importer screen (not CraftingGrid/PatternGrid) is open, on_net_c2s must NOT pop marrow:recipe_transfer!
+        assert marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "") == "${RS_SCREEN_IO_ID}"
+        rhc_send_jei_transfer(sim, 0u32, 0u32, 0u32, 777u32, 0u64, net.TransferMode.CraftOne)
+        assert on_net_c2s() == 0u32
+        let ch_xfer: u64 = marrow.channel_hash(RS_CHANNEL_RECIPE_TRANSFER)
+        let peek_buf: [u8; 64] = [0u8; 64]
+        let .Some((_, plen)) = marrow.Net.recv(ch_xfer, mut peek_buf) else { assert false; return }
+        assert plen > 0u32
+
+        // 3. Insert 64k disk into DiskDrive and tick -> Importer pulls raw 64-bit XXH64 vibrant_alloy_ingot!
+        let disk_key: resource.ResourceKey = rhc_disk_64k_key()
+        assert marrow.WorldWrite.set_player_slot(RHC_PID, 0u16, marrow.StackHandle { key: disk_key, amount: 1i64, aux_val: 0u64 })
+        assert rhc_interact(sim, 1i32, 64i32, 0i32, 0u32, 0u64)
+        rhc_clear_ui(sim)
+        marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.QuickMove)
+        assert on_hud_2d()
+
+        let t: u32 = 0u32
+        while t < 25u32 {
+            let _: u64 = on_server_tick()
+            t += 1u32
+        }
+
+        // Open CraftingGrid and withdraw 1 vibrant_alloy_ingot -> hotbar slot 0 receives FULL 64-bit XXH64 hash!
+        assert rhc_interact(sim, 2i32, 64i32, -1i32, 0u32, 0u64)
+        rhc_clear_ui(sim)
+        marrow.sim_set_slot_action(sim, "grid_slot_0", marrow.SlotAction.PickupAll)
+        assert on_hud_2d()
+        let found_vib: i64 = 0i64
+        let ps: u16 = 0u16
+        while ps < 36u16 {
+            let sh: marrow.StackHandle = marrow.WorldRead.player_slot_get(RHC_PID, ps)
+            if sh.key.bits == vib_hash { found_vib += sh.amount }
+            ps += 1u16
+        }
+        assert found_vib >= 1i64
+
+        // 4. Send marrow:recipe_transfer with sender=0, player_entity_id=0, screen_id=0, screen_rev=0 while CraftingGrid is open.
+        assert marrow.WorldWrite.set_player_slot(RHC_PID, 1u16, marrow.StackHandle { key: log_rk, amount: 2i64, aux_val: 0u64 })
+        let wt: net.BitWriter = net.BitWriter.new()
+        net.encode_jei_transfer_c2s_v2(
+            net.JeiTransferC2sV2 {
+                player_entity_id: 0u64,
+                screen_id: 0u32,
+                screen_rev: 0u32,
+                recipe_id: 777u32,
+                category_hash: 0u64,
+                mode: net.TransferMode.CraftOne,
+                allow_partial_ghost: false,
+            },
+            mut wt,
+        )
+        let tbytes: Vec<u8> = net.BitWriter.finish(move wt)
+        marrow.sim_push_packet(sim, ch_xfer, 0u32, tbytes.view_of())
+        assert on_net_c2s() == 1u32
+        let .Some(tres) = rhc_last_jei_result(sim) else { assert false; return }
+        assert tres.status == net.JeiTransferStatus.Ok && tres.craft_count == 1u32
+
+        // 5. Shift-click craft_out -> 4 oak_planks in player inv!
+        rhc_clear_ui(sim)
+        marrow.sim_set_slot_action(sim, "craft_out", marrow.SlotAction.QuickMove)
+        assert on_hud_2d()
+        assert rhc_count_player_item(RHC_PID, plank_rk) == 4i64
+
+        // 6. Manual 3x3 CraftingGrid placement into center slot (craft_in_4) evaluates 4 oak_planks immediately!
+        let _ = vib_rk
+        on_shutdown()
+    }
+
+    // Standalone check for manual craft_in_4 placement & evaluation (shapeless in center slot 40).
+    let cst: RsLiveState = RsLiveState.new()
+    let cui: RsGuiSdkUiState = RsGuiSdkUiState.new()
+    assert craft.mrcp_load_any_into(v_mrc2.view_of(), mut cst.world.recipes).is_ok()
+    assert rs_handle_block_place(mut cst, 0i32, 0i32, 64i32, 0i32, RS_CRAFTING_GRID, 0u8)
+    assert rs_handle_block_interact(mut cst, 0i32, 0i32, 64i32, 0i32).is_some()
+    let b_opt: Option<RsScreenBinding> = std.mem.replace(mut cst.active_core_binding, Option<RsScreenBinding>.None)
+    if b_opt is .Some(b) {
+        b.session.carried = storage.SlotStack.new(log_rk.bits, 1i32, 64i32, 0u32)
+        cst.active_core_binding = .Some(move b)
+    }
+    rhc_clear_ui(sim)
+    marrow.sim_set_slot_action(sim, "craft_in_4", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_gui_sdk_frame(mut cst, mut cui).changed
+    }
+    let out_after_place: storage.SlotStack = match cst.active_core_binding {
+        .Some(b) => b.session.slots[45u64],
+        .None => storage.SlotStack.empty(),
+    }
+    assert out_after_place.item_hash == plank_rk.bits && out_after_place.count == 4i32
+    assert rs_crafting_grid_take_output(mut cst, true) == 1u32
+    assert resource.Inventory.count_of(cst.player_inv, plank_rk, false) == 4i64
+    let out_after_take: storage.SlotStack = match cst.active_core_binding {
+        .Some(b) => b.session.slots[45u64],
+        .None => storage.SlotStack.empty(),
+    }
+    assert storage.SlotStack.is_empty(out_after_take)
 }

@@ -3397,6 +3397,78 @@ priv fn rlh_handle_grid_click(mut st: RsLiveState, slot: u16, shift: bool) -> bo
     let want: i64 = if shift { 64i64 } else { 1i64 }
 
     if slot < RS_GRID_PLAYER_SLOT_BASE {
+        // Clicking any grid cell (empty or occupied) while holding a cursor stack deposits it.
+        if st.active_core_binding.is_some() {
+            let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
+            if b_opt is .Some(b) {
+                let carried: storage.SlotStack = b.session.carried
+                if !storage.SlotStack.is_empty(carried) {
+                    if !rlh_has_perm(st, PERM_INSERT) {
+                        st.active_core_binding = .Some(move b)
+                        return false
+                    }
+                    let c_amt: i64 = carried.count.to_i64()
+                    let c_rk: resource.ResourceKey = rlh_ghost_hash_to_resource_key(st, carried.item_hash, carried.meta_id)
+                    if resource.key_is_empty(c_rk) || c_amt <= 0i64 {
+                        st.active_core_binding = .Some(move b)
+                        return false
+                    }
+                    let sim_in: i64 = storage.StorageNetwork.insert(mut st.world.storage, c_rk, c_amt, true)
+                    if sim_in <= 0i64 {
+                        st.active_core_binding = .Some(move b)
+                        return false
+                    }
+                    let acc_in: i64 = storage.StorageNetwork.insert(mut st.world.storage, c_rk, sim_in, false)
+                    if acc_in <= 0i64 {
+                        st.active_core_binding = .Some(move b)
+                        return false
+                    }
+                    let base_c: u64 = resource.key_base(c_rk).bits
+                    if carried.item_hash != c_rk.bits
+                        && base_c != 0u64
+                        && resource.key_kind_raw(c_rk) == 0u8
+                        && RsGridMetaTable.resolve_key_by_hash(st.grid.meta, carried.item_hash).is_none()
+                        && RsGridMetaTable.resolve_key_by_bits(st.grid.meta, base_c).is_none()
+                    {
+                        let no_tags: [str; 0] = []
+                        let _: u32 = RsGridMetaTable.upsert(
+                            mut st.grid.meta,
+                            content.CanonicalKey.new(content.RES_KIND_ITEM, carried.item_hash),
+                            "",
+                            "",
+                            "",
+                            no_tags,
+                            "",
+                        )
+                        rlh_mark_raw_bridge_key(mut st, base_c)
+                    }
+                    let rem_c: i64 = c_amt - acc_in
+                    if rem_c <= 0i64 {
+                        b.session.carried = storage.SlotStack.empty()
+                    } else {
+                        b.session.carried = storage.SlotStack.new(carried.item_hash, rem_c.to_i32(), carried.max_stack, carried.meta_id)
+                    }
+                    b.session.screen_rev = rlh_next_rev(b.session.screen_rev)
+                    st.active_core_binding = .Some(move b)
+                    rlh_push_delta(mut st, StorageDelta {
+                        tick: st.world.tick
+                        kind: StorageDeltaKind.GridClick
+                        dim: 0i32
+                        x: 0i32
+                        y: 0i32
+                        z: 0i32
+                        key_bits: c_rk.bits
+                        delta: acc_in
+                        target_idx: slot.to_u32()
+                    })
+                    rlh_flush_ext_storages(mut st)
+                    RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
+                    rlh_sync_grid_from_storage(mut st)
+                    return true
+                }
+                st.active_core_binding = .Some(move b)
+            }
+        }
         if !rlh_has_perm(st, PERM_EXTRACT) {
             return false
         }
@@ -7215,6 +7287,13 @@ priv fn rlh_ghost_hash_to_resource_key(st: RsLiveState, item_hash: u64, meta_id:
             return rk
         }
     }
+    let raw: resource.ResourceKey = resource.key_from_bits(item_hash)
+    if resource.key_is_valid(raw) && resource.key_id(raw) != 0u32 {
+        let low32: u32 = resource.key_meta_hash(raw)
+        if low32 == 0u32 || low32 == meta_id {
+            return if meta_id != 0u32 && low32 == 0u32 { resource.key_with_meta(raw, meta_id) } else { raw }
+        }
+    }
     let i: u64 = 0u64
     while i < st.fluid_buckets.entries.len() {
         let fl: content.CanonicalKey = st.fluid_buckets.entries[i].fluid
@@ -7251,39 +7330,58 @@ pub fn rs_handle_jei_transfer_v2(
     py: f64,
     pz: f64,
 ) -> net.JeiTransferResultS2c {
-    let can_reach: bool = if net.ScreenSessionTable.get(st.sessions, pkt.player_entity_id) is .Some(sess) {
+    let eff_pkt: net.JeiTransferC2sV2 = pkt
+    let was_zero_pid: bool = eff_pkt.player_entity_id == 0u64
+    if was_zero_pid {
+        eff_pkt.player_entity_id = st.local_session_player_id
+    }
+    let can_reach: bool = if net.ScreenSessionTable.get(st.sessions, eff_pkt.player_entity_id) is .Some(sess) {
         rlh_can_reach_session(sess, player_dim, px, py, pz)
     } else {
         true
     }
     if !can_reach {
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, st.screen_rev, .OutOfReach, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, st.screen_rev, .OutOfReach, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
     if !RsLiveState.ensure_active_binding(mut st) {
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, st.screen_rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, st.screen_rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
-    let (actor_hi, actor_lo): (u64, u64) = rlh_resolve_player_uuid(st, pkt.player_entity_id)
     let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
     let .Some(b) = b_opt else {
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, st.screen_rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, st.screen_rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
-    if pkt.player_entity_id != b.session.player_entity_id || pkt.screen_id != b.session.screen_id {
+    if was_zero_pid {
+        eff_pkt.player_entity_id = b.session.player_entity_id
+        if eff_pkt.screen_id == 0u32 {
+            eff_pkt.screen_id = b.session.screen_id
+        }
+        eff_pkt.screen_rev = b.session.screen_rev
+    } else {
+        if eff_pkt.screen_id == 0u32 {
+            eff_pkt.screen_id = b.session.screen_id
+        }
+        if eff_pkt.screen_rev == 0u32 {
+            eff_pkt.screen_rev = b.session.screen_rev
+        }
+    }
+    let (actor_hi, actor_lo): (u64, u64) = rlh_resolve_player_uuid(st, eff_pkt.player_entity_id)
+    if eff_pkt.player_entity_id != b.session.player_entity_id || eff_pkt.screen_id != b.session.screen_id {
         let rev: u32 = b.session.screen_rev
         st.active_core_binding = .Some(move b)
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
-    if pkt.screen_rev != b.session.screen_rev {
+    if eff_pkt.screen_rev != b.session.screen_rev {
         let rev: u32 = b.session.screen_rev
         st.active_core_binding = .Some(move b)
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .StaleRevision, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .StaleRevision, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -7292,14 +7390,14 @@ pub fn rs_handle_jei_transfer_v2(
         if !rlh_has_perm_for(st, actor_hi, actor_lo, PERM_MODIFY) {
             let rev: u32 = b.session.screen_rev
             st.active_core_binding = .Some(move b)
-            let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
+            let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
             st.last_jei_transfer_status = .Some(r.status)
             return r
         }
         let ok: bool = rs_pattern_apply_jei_transfer_v2(
             st.world.recipes,
             st.grid.meta,
-            pkt,
+            eff_pkt,
             mut b.session,
             mut b.pattern_template,
             true,
@@ -7314,28 +7412,28 @@ pub fn rs_handle_jei_transfer_v2(
         st.active_core_binding = .Some(move b)
         if ok {
             st.screen_rev = rlh_next_rev(st.screen_rev)
-            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
-            let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .Ok, true, 1u32, dirty, 0u64, 0u8)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, eff_pkt.player_entity_id)
+            let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .Ok, true, 1u32, dirty, 0u64, 0u8)
             st.last_jei_transfer_status = .Some(r.status)
             return r
         }
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
 
-    if b.screen != RsCoreScreen.CraftingGrid || pkt.mode == net.TransferMode.FillGhostPattern {
+    if b.screen != RsCoreScreen.CraftingGrid || eff_pkt.mode == net.TransferMode.FillGhostPattern {
         let rev: u32 = b.session.screen_rev
         st.active_core_binding = .Some(move b)
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
 
-    let .Some(ridx) = craft.RecipeIndex.find_by_id(st.world.recipes, pkt.recipe_id) else {
+    let .Some(ridx) = craft.RecipeIndex.find_by_id(st.world.recipes, eff_pkt.recipe_id) else {
         let rev: u32 = b.session.screen_rev
         st.active_core_binding = .Some(move b)
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .InvalidRequest, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -7343,7 +7441,7 @@ pub fn rs_handle_jei_transfer_v2(
     if rdef.kind != craft.RecipeKind.Shaped && rdef.kind != craft.RecipeKind.Shapeless {
         let rev: u32 = b.session.screen_rev
         st.active_core_binding = .Some(move b)
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .InvalidTarget, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -7357,7 +7455,7 @@ pub fn rs_handle_jei_transfer_v2(
     {
         let rev: u32 = b.session.screen_rev
         st.active_core_binding = .Some(move b)
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .TooLargeForGrid, false, 0u32, 0u32, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .TooLargeForGrid, false, 0u32, 0u32, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -7386,9 +7484,9 @@ pub fn rs_handle_jei_transfer_v2(
         st.active_core_binding = .Some(move b)
         if cleared {
             st.screen_rev = rlh_next_rev(st.screen_rev)
-            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, eff_pkt.player_entity_id)
         }
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .InventoryFull, cleared, 0u32, dirty_clr, 0u64, 0u8)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .InventoryFull, cleared, 0u32, dirty_clr, 0u64, 0u8)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -7414,7 +7512,7 @@ pub fn rs_handle_jei_transfer_v2(
         1i64
     }
     let stack_batches: i64 = if 64i64 / out_count < 1i64 { 1i64 } else { 64i64 / out_count }
-    let want_batches: i64 = match pkt.mode {
+    let want_batches: i64 = match eff_pkt.mode {
         .CraftOne => 1i64,
         .CraftStack => rlh_min_i64(stack_batches, max_slot_batches),
         .CraftAll => max_slot_batches,
@@ -7508,9 +7606,9 @@ pub fn rs_handle_jei_transfer_v2(
         st.active_core_binding = .Some(move b)
         if cleared {
             st.screen_rev = rlh_next_rev(st.screen_rev)
-            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, eff_pkt.player_entity_id)
         }
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .MissingIngredients, cleared, 0u32, dirty_clr, missing_mask, missing_count)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .MissingIngredients, cleared, 0u32, dirty_clr, missing_mask, missing_count)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -7606,9 +7704,9 @@ pub fn rs_handle_jei_transfer_v2(
         rlh_sync_grid_from_storage(mut st)
         if any_changed {
             st.screen_rev = rlh_next_rev(st.screen_rev)
-            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
+            let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, eff_pkt.player_entity_id)
         }
-        let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .MissingIngredients, any_changed, 0u32, dirty_rb, short_mask, short_count)
+        let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .MissingIngredients, any_changed, 0u32, dirty_rb, short_mask, short_count)
         st.last_jei_transfer_status = .Some(r.status)
         return r
     }
@@ -7651,8 +7749,8 @@ pub fn rs_handle_jei_transfer_v2(
     RsNodePool.update_all_drive_leds(mut st.world.nodes, st.world.storage, st.world.network_active)
     rlh_sync_grid_from_storage(mut st)
     st.screen_rev = rlh_next_rev(st.screen_rev)
-    let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, pkt.player_entity_id)
-    let r: net.JeiTransferResultS2c = rlh_xfer_res(pkt, rev, .Ok, true, batches.to_u32(), dirty, 0u64, 0u8)
+    let _: u32 = net.ScreenSessionTable.bump_rev(mut st.sessions, eff_pkt.player_entity_id)
+    let r: net.JeiTransferResultS2c = rlh_xfer_res(eff_pkt, rev, .Ok, true, batches.to_u32(), dirty, 0u64, 0u8)
     st.last_jei_transfer_status = .Some(r.status)
     r
 }
@@ -9077,7 +9175,12 @@ priv fn rlh_drive_handle_sdk_slot_click(
             }
         } else if resource.stack_is_empty(cur) && !rlh_player_inv_slot_is_opaque(st, slot_idx) {
             if rlh_disk_item_id_from_slot_stack(st, carried) is .Some((did, meta)) {
-                let dkey: resource.ResourceKey = resource.key_with_meta(rlh_ikey(did), meta)
+                let raw_dk: resource.ResourceKey = rlh_ghost_hash_to_resource_key(st, carried.item_hash, meta)
+                let dkey: resource.ResourceKey = if !resource.key_is_empty(raw_dk) {
+                    raw_dk
+                } else {
+                    resource.key_with_meta(rlh_ikey(did), meta)
+                }
                 resource.Inventory.set(mut st.player_inv, slot_idx, resource.stack_new(dkey, 1i64))
                 b.session.carried = storage.SlotStack.empty()
                 changed = true
@@ -9211,11 +9314,136 @@ priv fn rlh_matrix_slot_matches_ing(
     false
 }
 
-priv fn rlh_find_matching_cg_recipe(
+priv fn rlh_ing_is_active(ing: craft.Ingredient) -> bool {
+    ing.count > 0i64 && (ing.is_tag || ing.key_or_tag != 0u64)
+}
+
+priv fn rlh_match_shapeless_bt(
+    st: RsLiveState,
+    in_off: u64,
+    in_len: u64,
+    idx: u64,
+    rks: [resource.ResourceKey; 9],
+    counts: [i64; 9],
+    used_mask: u16,
+    mut slot_map: [u8; 9],
+) -> bool {
+    if idx >= in_len {
+        return true
+    }
+    let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + idx]
+    if !rlh_ing_is_active(ing) {
+        slot_map[idx] = 0xFFu8
+        return rlh_match_shapeless_bt(st, in_off, in_len, idx + 1u64, rks, counts, used_mask, mut slot_map)
+    }
+    let s: u64 = 0u64
+    while s < RS_CRAFTING_MATRIX_SLOTS {
+        let bit: u16 = 1u16 << s.to_u16()
+        if (used_mask & bit) == 0u16
+            && counts[s] >= ing.count
+            && rlh_matrix_slot_matches_ing(st, rks[s], ing)
+        {
+            slot_map[idx] = s.to_u8()
+            if rlh_match_shapeless_bt(st, in_off, in_len, idx + 1u64, rks, counts, used_mask | bit, mut slot_map) {
+                return true
+            }
+        }
+        s += 1u64
+    }
+    slot_map[idx] = 0xFFu8
+    false
+}
+
+priv fn rlh_try_match_shaped_width(
+    st: RsLiveState,
+    in_off: u64,
+    in_len: u64,
+    stride: u64,
+    rks: [resource.ResourceKey; 9],
+    counts: [i64; 9],
+    mut slot_map: [u8; 9],
+) -> bool {
+    let min_r: u64 = 3u64
+    let max_r: u64 = 0u64
+    let min_c: u64 = 3u64
+    let max_c: u64 = 0u64
+    let i: u64 = 0u64
+    while i < in_len {
+        if rlh_ing_is_active(st.world.recipes.ingredients[in_off + i]) {
+            let r: u64 = i / stride
+            let c: u64 = i % stride
+            if r >= 3u64 || c >= 3u64 {
+                return false
+            }
+            if r < min_r { min_r = r }
+            if r > max_r { max_r = r }
+            if c < min_c { min_c = c }
+            if c > max_c { max_c = c }
+        }
+        i += 1u64
+    }
+    if min_r > max_r || min_c > max_c {
+        return false
+    }
+    let pat_h: u64 = max_r - min_r + 1u64
+    let pat_w: u64 = max_c - min_c + 1u64
+    let dr: u64 = 0u64
+    while dr + pat_h <= 3u64 {
+        let dc: u64 = 0u64
+        while dc + pat_w <= 3u64 {
+            let ok: bool = true
+            let j: u64 = 0u64
+            while j < in_len {
+                let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + j]
+                if rlh_ing_is_active(ing) {
+                    let mr: u64 = dr + (j / stride - min_r)
+                    let mc: u64 = dc + (j % stride - min_c)
+                    let ms: u64 = mr * 3u64 + mc
+                    if counts[ms] < ing.count || !rlh_matrix_slot_matches_ing(st, rks[ms], ing) {
+                        ok = false
+                        break
+                    }
+                    slot_map[j] = ms.to_u8()
+                } else {
+                    slot_map[j] = 0xFFu8
+                }
+                j += 1u64
+            }
+            if ok {
+                return true
+            }
+            dc += 1u64
+        }
+        dr += 1u64
+    }
+    false
+}
+
+priv fn rlh_match_cg_recipe_at(
     st: RsLiveState,
     sess: storage.ContainerSession,
-    out_slot: storage.SlotStack,
+    out_filter: Option<storage.SlotStack>,
+    mut slot_map: [u8; 9],
 ) -> Option<u64> {
+    if sess.slots.len() < 45u64 {
+        return Option<u64>.None
+    }
+    let rks: [resource.ResourceKey; 9] = [resource.key_empty(); 9]
+    let counts: [i64; 9] = [0i64; 9]
+    let mat_n: u64 = 0u64
+    let s0: u64 = 0u64
+    while s0 < RS_CRAFTING_MATRIX_SLOTS {
+        let cur: storage.SlotStack = sess.slots[36u64 + s0]
+        if !storage.SlotStack.is_empty(cur) {
+            rks[s0] = rlh_matrix_slot_resource_key(st, s0, cur)
+            counts[s0] = cur.count.to_i64()
+            mat_n += 1u64
+        }
+        s0 += 1u64
+    }
+    if mat_n == 0u64 {
+        return Option<u64>.None
+    }
     let rn: u64 = st.world.recipes.recipes.len()
     let ri: u64 = 0u64
     while ri < rn {
@@ -9231,33 +9459,62 @@ priv fn rlh_find_matching_cg_recipe(
                 && out_off + out_len <= st.world.recipes.outputs.len()
             {
                 let oe: craft.Output = st.world.recipes.outputs[out_off]
-                let ork: resource.ResourceKey = resource.key_from_bits(oe.key)
-                let oih: u64 = rlh_slot_hash_with_meta(st, ork)
-                let omid: u32 = resource.key_meta_hash(ork)
-                if oih == out_slot.item_hash && omid == out_slot.meta_id && oe.count.to_i32() == out_slot.count {
-                    let ok: bool = true
-                    let s: u64 = 0u64
-                    while s < RS_CRAFTING_MATRIX_SLOTS {
-                        let cur: storage.SlotStack = sess.slots[36u64 + s]
-                        if s < in_len {
-                            let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
-                            if storage.SlotStack.is_empty(cur) || cur.count.to_i64() < ing.count {
-                                ok = false
-                                break
-                            }
-                            let rk: resource.ResourceKey = rlh_matrix_slot_resource_key(st, s, cur)
-                            if !rlh_matrix_slot_matches_ing(st, rk, ing) {
-                                ok = false
-                                break
-                            }
-                        } else if !storage.SlotStack.is_empty(cur) {
-                            ok = false
-                            break
+                let out_ok: bool = if oe.count <= 0i64 {
+                    false
+                } else if out_filter is .Some(out_slot) {
+                    let ork: resource.ResourceKey = resource.key_from_bits(oe.key)
+                    let oih: u64 = rlh_slot_hash_with_meta(st, ork)
+                    let omid: u32 = resource.key_meta_hash(ork)
+                    oih == out_slot.item_hash && omid == out_slot.meta_id && oe.count.to_i32() == out_slot.count
+                } else {
+                    true
+                }
+                if out_ok {
+                    let req_n: u64 = 0u64
+                    let k: u64 = 0u64
+                    while k < in_len {
+                        if rlh_ing_is_active(st.world.recipes.ingredients[in_off + k]) {
+                            req_n += 1u64
                         }
-                        s += 1u64
+                        k += 1u64
                     }
-                    if ok {
-                        return .Some(ri)
+                    if req_n == mat_n {
+                        slot_map = [0xFFu8; 9]
+                        // 1. Direct packed slot match (matches JEI transfer placement and 3x3 origin).
+                        let direct_ok: bool = true
+                        let ds: u64 = 0u64
+                        while ds < in_len {
+                            let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + ds]
+                            if rlh_ing_is_active(ing) {
+                                if counts[ds] < ing.count || !rlh_matrix_slot_matches_ing(st, rks[ds], ing) {
+                                    direct_ok = false
+                                    break
+                                }
+                                slot_map[ds] = ds.to_u8()
+                            }
+                            ds += 1u64
+                        }
+                        if direct_ok {
+                            return .Some(ri)
+                        }
+                        if rdef.kind == craft.RecipeKind.Shapeless || req_n == 1u64 {
+                            slot_map = [0xFFu8; 9]
+                            if rlh_match_shapeless_bt(st, in_off, in_len, 0u64, rks, counts, 0u16, mut slot_map) {
+                                return .Some(ri)
+                            }
+                        } else {
+                            // 2. Translation-invariant 3x3 shaped match (also handles compact 2x2 recipes).
+                            slot_map = [0xFFu8; 9]
+                            if rlh_try_match_shaped_width(st, in_off, in_len, 3u64, rks, counts, mut slot_map) {
+                                return .Some(ri)
+                            }
+                            if in_len == 4u64 || in_len == 2u64 {
+                                slot_map = [0xFFu8; 9]
+                                if rlh_try_match_shaped_width(st, in_off, in_len, 2u64, rks, counts, mut slot_map) {
+                                    return .Some(ri)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -9267,11 +9524,66 @@ priv fn rlh_find_matching_cg_recipe(
     Option<u64>.None
 }
 
+/// Clears the cached matrix `ResourceKey` for Crafting Grid slot `matrix_slot` (`0..9`).
+pub fn rs_crafting_grid_clear_matrix_cache_slot(mut st: RsLiveState, matrix_slot: u64) {
+    if matrix_slot < RS_CRAFTING_MATRIX_SLOTS {
+        st.rlh_cg_matrix_keys[matrix_slot] = 0u64
+    }
+}
+
+priv fn rlh_refresh_cg_output_in_session(st: RsLiveState, mut sess: storage.ContainerSession) -> bool {
+    if sess.slots.len() < 46u64 {
+        return false
+    }
+    let smap: [u8; 9] = [0xFFu8; 9]
+    let next_out: storage.SlotStack = match rlh_match_cg_recipe_at(st, sess, Option<storage.SlotStack>.None, mut smap) {
+        .Some(ri) => {
+            let rdef: craft.RecipeDef = st.world.recipes.recipes[ri]
+            let oe: craft.Output = st.world.recipes.outputs[rdef.out_off.to_u64()]
+            let ork: resource.ResourceKey = resource.key_from_bits(oe.key)
+            let oih: u64 = rlh_slot_hash_with_meta(st, ork)
+            let omid: u32 = resource.key_meta_hash(ork)
+            if oih != 0u64 && oe.count > 0i64 {
+                storage.SlotStack.new(oih, oe.count.to_i32(), 64i32, omid)
+            } else {
+                storage.SlotStack.empty()
+            }
+        },
+        .None => storage.SlotStack.empty(),
+    }
+    if sess.slots[45u64] == next_out {
+        return false
+    }
+    let _: bool = storage.ContainerSession.set_slot(mut sess, 45u16, next_out)
+    rlh_mark_session_dirty(mut sess, 45u16)
+    true
+}
+
+/// Evaluates the active Crafting Grid 3x3 matrix (`slots 36..45`) against `st.world.recipes`
+/// and updates `slots[45]` with the matching shaped or shapeless recipe output (or empty when
+/// no recipe matches). Returns `true` when `slots[45]` changed.
+pub fn rs_crafting_grid_evaluate_output(mut st: RsLiveState) -> bool {
+    if st.active_screen != RsActiveScreen.Grid || st.grid_kind != RsGridKind.Crafting {
+        return false
+    }
+    let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
+    let .Some(b) = b_opt else {
+        return false
+    }
+    let changed: bool = if b.screen == RsCoreScreen.CraftingGrid {
+        rlh_refresh_cg_output_in_session(st, mut b.session)
+    } else {
+        false
+    }
+    st.active_core_binding = .Some(move b)
+    changed
+}
+
 /// Crafts one batch (or up to a full output stack when `shift == true`) from the active
 /// Crafting Grid matrix (`slots 36..45`) matching `slots[45]`. Places crafted items into
 /// `st.player_inv` on `shift` or onto the cursor `carried` otherwise, consumes matrix
-/// ingredients, clears `slots[45]` when depleted, and advances `screen_rev`. Returns the
-/// number of completed craft batches.
+/// ingredients, refreshes `slots[45]`, and advances `screen_rev`. Returns the number of
+/// completed craft batches.
 pub fn rs_crafting_grid_take_output(mut st: RsLiveState, shift: bool) -> u32 {
     if st.active_screen != RsActiveScreen.Grid || st.grid_kind != RsGridKind.Crafting {
         return 0u32
@@ -9289,7 +9601,8 @@ pub fn rs_crafting_grid_take_output(mut st: RsLiveState, shift: bool) -> u32 {
         st.active_core_binding = .Some(move b)
         return 0u32
     }
-    let .Some(ri) = rlh_find_matching_cg_recipe(st, b.session, out_slot) else {
+    let slot_map: [u8; 9] = [0xFFu8; 9]
+    let .Some(ri) = rlh_match_cg_recipe_at(st, b.session, .Some(out_slot), mut slot_map) else {
         st.active_core_binding = .Some(move b)
         return 0u32
     }
@@ -9314,10 +9627,17 @@ pub fn rs_crafting_grid_take_output(mut st: RsLiveState, shift: bool) -> u32 {
         let s: u64 = 0u64
         while s < in_len {
             let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
-            let cur: storage.SlotStack = b.session.slots[36u64 + s]
-            if storage.SlotStack.is_empty(cur) || cur.count.to_i64() < ing.count {
-                have_all = false
-                break
+            if rlh_ing_is_active(ing) {
+                let ms_u8: u8 = slot_map[s]
+                if ms_u8 >= RS_CRAFTING_MATRIX_SLOTS.to_u8() {
+                    have_all = false
+                    break
+                }
+                let cur: storage.SlotStack = b.session.slots[36u64 + ms_u8.to_u64()]
+                if storage.SlotStack.is_empty(cur) || cur.count.to_i64() < ing.count {
+                    have_all = false
+                    break
+                }
             }
             s += 1u64
         }
@@ -9342,13 +9662,14 @@ pub fn rs_crafting_grid_take_output(mut st: RsLiveState, shift: bool) -> u32 {
         s = 0u64
         while s < in_len {
             let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
-            if !ing.reusable {
-                let sid: u16 = (36u64 + s).to_u16()
+            if rlh_ing_is_active(ing) && !ing.reusable {
+                let ms: u64 = slot_map[s].to_u64()
+                let sid: u16 = (36u64 + ms).to_u16()
                 let cur: storage.SlotStack = b.session.slots[sid.to_u64()]
                 let rem: i64 = cur.count.to_i64() - ing.count
                 if rem <= 0i64 {
                     let _: bool = storage.ContainerSession.set_slot(mut b.session, sid, storage.SlotStack.empty())
-                    st.rlh_cg_matrix_keys[s] = 0u64
+                    st.rlh_cg_matrix_keys[ms] = 0u64
                 } else {
                     let _: bool = storage.ContainerSession.set_slot(
                         mut b.session,
@@ -9371,21 +9692,7 @@ pub fn rs_crafting_grid_take_output(mut st: RsLiveState, shift: bool) -> u32 {
         crafted += 1u32
     }
     if crafted > 0u32 {
-        let still_ok: bool = true
-        let s: u64 = 0u64
-        while s < in_len {
-            let ing: craft.Ingredient = st.world.recipes.ingredients[in_off + s]
-            let cur: storage.SlotStack = b.session.slots[36u64 + s]
-            if storage.SlotStack.is_empty(cur) || cur.count.to_i64() < ing.count {
-                still_ok = false
-                break
-            }
-            s += 1u64
-        }
-        if !still_ok {
-            let _: bool = storage.ContainerSession.set_slot(mut b.session, 45u16, storage.SlotStack.empty())
-            rlh_mark_session_dirty(mut b.session, 45u16)
-        }
+        let _: bool = rlh_refresh_cg_output_in_session(st, mut b.session)
         rlh_sync_player_inv_to_session_front(st, mut b.session)
         b.session.screen_rev = rlh_next_rev(b.session.screen_rev)
     }

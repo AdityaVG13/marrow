@@ -2152,3 +2152,248 @@ test "rs_hooks_atlas_mod_scope_foreign_rejection_and_texture_upload" {
     })
     assert tex_after == 0u64
 }
+priv fn rgst_push_vcat_entry(
+    mut w: prim.ByteWriter,
+    kind: u8,
+    id_str: str,
+    name_str: str,
+) {
+    let id_b: [u8] = id_str
+    let nm_b: [u8] = name_str
+    prim.ByteWriter.push_u8(mut w, kind)
+    prim.ByteWriter.push_u8(mut w, 64u8)
+    prim.ByteWriter.push_u16_le(mut w, id_b.len().to_u16())
+    prim.ByteWriter.push_u16_le(mut w, nm_b.len().to_u16())
+    prim.ByteWriter.push_u16_le(mut w, 0u16)
+    prim.ByteWriter.push_i32_le(mut w, 0i32)
+    prim.ByteWriter.push_u64_le(mut w, prim.id_hash_full(id_b))
+    prim.ByteWriter.push_bytes(mut w, id_b)
+    prim.ByteWriter.push_bytes(mut w, nm_b)
+}
+
+test "rs_gui_sdk_empty_grid_ignores_3303_static_recipes_and_filters_search" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let st: RsLiveState = RsLiveState.new()
+    let ui_st: RsGuiSdkUiState = RsGuiSdkUiState.new()
+
+    // Populate 3,303 static MRC2-style crafting recipes with 0 Crafters and 0 Patterns.
+    let ri: u32 = 1u32
+    while ri <= 3303u32 {
+        let in_k: resource.ResourceKey = rgst_ikey(10_000u32 + ri)
+        let out_k: resource.ResourceKey = rgst_ikey(20_000u32 + ri)
+        let _: u32 = craft.RecipeIndex.add_simple(
+            mut st.world.recipes,
+            ri,
+            craft.RecipeKind.Shapeless,
+            [craft.Ingredient.item(in_k.bits, 1i64)],
+            [craft.Output.guaranteed(out_k.bits, 1i64)],
+            "static_${ri}",
+        )
+        ri += 1u32
+    }
+    craft.RecipeIndex.build(mut st.world.recipes)
+    assert st.world.recipes.recipes.len() == 3303u64
+
+    // Open powered Grid with zero Crafters and zero Patterns.
+    st.world.network_active = true
+    st.active_screen = RsActiveScreen.Grid
+    st.grid_kind = RsGridKind.Normal
+    st.grid_visible_rows = 4u32
+
+    rgst_clear_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let act: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+        assert rs_gui_sdk_action_rendered(act)
+    }
+    let craft_badges: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let c: u64 = 0u64
+        let i: u64 = 0u64
+        while i < s.glyphs.len() {
+            if s.glyphs[i].content == "Craft" { c += 1u64 }
+            i += 1u64
+        }
+        c
+    })
+    assert craft_badges == 0u64
+
+    // Clicking empty grid_slot_0 must NOT open AutocraftingPreview.
+    rgst_clear_frame(sim)
+    marrow.sim_click(sim, "grid_slot_0")
+    provide { marrow.SimHostV2(sim) } {
+        let act: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+        assert act.kind != RsGuiSdkActionKind.OpenCraftPreview
+    }
+    assert ui_st.overlay == RsGuiSdkOverlay.None
+
+    // Install a genuine pattern (recipe 7) into a connected, active Crafter -> shows "Craft" at 0.5 scale.
+    assert rs_handle_block_place(mut st, 0i32, 0i32, 64i32, 0i32, RS_CRAFTER, 0u8)
+    let .Some(cr_nid) = rs_find_node_at(st.world.nodes, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    assert rs_set_crafter_pattern_with_meta(mut st, cr_nid, 0u64, .Some(7u32), 0u32)
+    rgst_clear_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let _: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+    }
+    let (badge_n, badge_scale): (u64, f32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, f32)>(sim, |mut s: marrow.SimState| -> (u64, f32) {
+        let c: u64 = 0u64
+        let sc: f32 = 0.0f32
+        let i: u64 = 0u64
+        while i < s.glyphs.len() {
+            if s.glyphs[i].id == "grid_craft_badge_0" && s.glyphs[i].content == "Craft" {
+                c += 1u64
+                sc = s.glyphs[i].scale
+            }
+            i += 1u64
+        }
+        (c, sc)
+    })
+    assert badge_n == 1u64 && badge_scale == 0.5f32
+
+    // Powering off the network hides the Crafter pattern again.
+    st.world.network_active = false
+    rgst_clear_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let _: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+    }
+    assert !rgst_has_glyph_text(sim, "grid_craft_badge_0", "Craft")
+    st.world.network_active = true
+
+    // Hydrate MCNT-like entry + VCAT v1 entry (VCAT must not overwrite existing MCNT record).
+    let vib_h: u64 = content.canonical_parse_hash("enderio:vibrant_alloy_ingot")
+    let vib_ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, vib_h)
+    let vib_rk: resource.ResourceKey = rs_canonical_to_resource_key(vib_ck, 0u32)
+    let no_tags: [str; 0] = []
+    let _: u32 = RsGridMetaTable.upsert(mut st.grid.meta, vib_ck, "enderio:vibrant_alloy_ingot", "Vibrant Alloy Ingot", "enderio", no_tags, "")
+    let vw: prim.ByteWriter = prim.ByteWriter.new()
+    prim.ByteWriter.push_u32_le(mut vw, 0x5441_4356u32)
+    prim.ByteWriter.push_u16_le(mut vw, 1u16)
+    prim.ByteWriter.push_u16_le(mut vw, 0u16)
+    prim.ByteWriter.push_u32_le(mut vw, 2u32)
+    prim.ByteWriter.push_u32_le(mut vw, 0u32)
+    rgst_push_vcat_entry(mut vw, 0u8, "enderio:vibrant_alloy_ingot", "Should Not Overwrite")
+    rgst_push_vcat_entry(mut vw, 0u8, "minecraft:oak_planks", "Oak Planks")
+    let vbytes: Vec<u8> = prim.ByteWriter.into_vec(move vw)
+    let vlen: u32 = vbytes.len().to_u32()
+    wire.put_u32_le(mut vbytes.view_of_mut(), 12u64, vlen)
+    assert RsGridMetaTable.load_vcat(mut st.grid.meta, vbytes.view_of()) == 1u32
+    let .Some(vrec) = RsGridMetaTable.resolve_by_key_bits(st.grid.meta, vib_rk.bits) else { assert false; return }
+    assert vrec.name == "Vibrant Alloy Ingot"
+    let plank_rk: resource.ResourceKey = rs_canonical_to_resource_key(content.CanonicalKey.new(content.RES_KIND_ITEM, content.canonical_parse_hash("minecraft:oak_planks")), 0u32)
+    assert GridView.apply_deltas(mut st.grid, [(vib_rk.bits, 8i64), (plank_rk.bits, 16i64)], 1u64) == 2u32
+    GridView.search_and_sort(mut st.grid)
+
+    // Typing "vibrant" in grid_search filters on the very same frame; "zzzz" leaves 0 occupied slots (even with Crafter pattern).
+    rgst_clear_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.input_values.insert("grid_search", "vibrant")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let fr: RsActiveSdkRenderResult = rs_gui_sdk_frame(mut st, mut ui_st)
+        assert fr.rendered && fr.changed
+    }
+    assert st.grid.query == "vibrant"
+    assert st.grid.visible_rows.len() == 1u64
+    let (occ_vib, first_id): (u64, str) = std.sync.Shared.with_mutex<marrow.SimState, (u64, str)>(sim, |mut s: marrow.SimState| -> (u64, str) {
+        let c: u64 = 0u64
+        let fid: str = ""
+        let i: u64 = 0u64
+        while i < s.item_draws.len() {
+            if s.item_draws[i].id.starts_with("grid_slot_") && s.item_draws[i].stack.key != 0u64 {
+                c += 1u64
+                if fid.len() == 0u64 { fid = s.item_draws[i].stack.id.clone() }
+            }
+            i += 1u64
+        }
+        (c, fid)
+    })
+    assert occ_vib == 1u64 && first_id == "enderio:vibrant_alloy_ingot"
+
+    // Searching by resource ID substring "vibrant_alloy" also matches.
+    GridView.set_query(mut st.grid, "vibrant_alloy")
+    GridView.search_and_sort(mut st.grid)
+    assert st.grid.visible_rows.len() == 1u64
+
+    // Searching "zzzz" leaves 0 occupied grid slots and 0 Craft badges.
+    rgst_clear_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.input_values.insert("grid_search", "zzzz")
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let _: RsActiveSdkRenderResult = rs_gui_sdk_frame(mut st, mut ui_st)
+    }
+    assert st.grid.query == "zzzz"
+    assert st.grid.visible_rows.len() == 0u64
+    let occ_z: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let c: u64 = 0u64
+        let i: u64 = 0u64
+        while i < s.item_draws.len() {
+            if s.item_draws[i].id.starts_with("grid_slot_") && s.item_draws[i].stack.key != 0u64 { c += 1u64 }
+            i += 1u64
+        }
+        c
+    })
+    assert occ_z == 0u64
+    assert !rgst_has_glyph_text(sim, "grid_craft_badge_0", "Craft")
+}
+
+test "rs_gui_sdk_drive_filter_ghost_slot_preserves_real_64k_disk" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let st: RsLiveState = RsLiveState.new()
+    let ui_st: RsGuiSdkUiState = RsGuiSdkUiState.new()
+    assert rs_handle_block_place(mut st, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+    let disk_rk: resource.ResourceKey = rs_canonical_to_resource_key(rs_canonical_item_key(RS_ITEM_DISK_64K), 0u32)
+    resource.Inventory.set(mut st.player_inv, 27u64, resource.stack_new(disk_rk, 1i64))
+    assert rs_handle_block_interact(mut st, 0i32, 1i32, 64i32, 0i32).is_some()
+    rs_sync_active_session_from_player_inv(mut st)
+
+    // 1. Click inv_27 to pick up the real 64k_storage_disk onto carried.
+    rgst_clear_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } {
+        let fr: RsActiveSdkRenderResult = rs_gui_sdk_frame(mut st, mut ui_st)
+        assert fr.changed
+    }
+    assert resource.stack_is_empty(resource.Inventory.get(st.player_inv, 27u64))
+    let carried_before: storage.SlotStack = match st.active_core_binding {
+        .Some(b) => b.session.carried,
+        .None => storage.SlotStack.empty(),
+    }
+    assert carried_before.item_hash == disk_rk.bits && carried_before.count == 1i32
+
+    // 2. Click drive_filter_0: sets ghost filter template WITHOUT consuming/voiding the carried disk.
+    rgst_clear_frame(sim)
+    marrow.sim_set_slot_action(sim, "drive_filter_0", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        let act: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+        assert act.slot == 8i32
+        assert (act.flags & RS_ACT_FLAG_GHOST) != 0u8
+        assert rs_gui_sdk_apply_action(mut st, mut ui_st, act)
+    }
+    assert ui_st.drive_filters[0u64] == disk_rk.bits
+    let carried_after: storage.SlotStack = match st.active_core_binding {
+        .Some(b) => b.session.carried,
+        .None => storage.SlotStack.empty(),
+    }
+    assert carried_after.item_hash == disk_rk.bits && carried_after.count == 1i32
+
+    // 3. Put the real disk back into inv_27, then click drive_filter_0 empty-handed -> clears filter without spawning a free disk.
+    rgst_clear_frame(sim)
+    marrow.sim_set_slot_action(sim, "inv_27", marrow.SlotAction.PlaceAll)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_gui_sdk_frame(mut st, mut ui_st).changed
+    }
+    assert resource.Inventory.count_of(st.player_inv, disk_rk, false) == 1i64
+    rgst_clear_frame(sim)
+    marrow.sim_set_slot_action(sim, "drive_filter_0", marrow.SlotAction.PickupAll)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_gui_sdk_frame(mut st, mut ui_st).changed
+    }
+    assert ui_st.drive_filters[0u64] == 0u64
+    assert resource.Inventory.count_of(st.player_inv, disk_rk, false) == 1i64
+    let carried_end: storage.SlotStack = match st.active_core_binding {
+        .Some(b) => b.session.carried,
+        .None => storage.SlotStack.empty(),
+    }
+    assert storage.SlotStack.is_empty(carried_end)
+}

@@ -36,6 +36,8 @@ pub const RS_ACT_FLAG_RENDERED: u8 = 1u8 << 2u8
 pub const RS_ACT_FLAG_CHANGED: u8 = 1u8 << 3u8
 /// `RsGuiSdkAction.flags` bit indicating an alternate/fallback sub-target.
 pub const RS_ACT_FLAG_ALT: u8 = 1u8 << 4u8
+/// `RsGuiSdkAction.flags` bit indicating a zero-mass ghost filter slot click.
+pub const RS_ACT_FLAG_GHOST: u8 = 1u8 << 5u8
 
 /// Grid size preset: fill available viewport height (clamped to `3..=12` rows).
 pub const RS_GRID_SIZE_STRETCH: u8 = 0u8
@@ -2329,7 +2331,9 @@ priv fn rgs_draw_filter_grid_9_ex(
         } else {
             let code: u8 = rgs_encode_slot_action(sa)
             if code != 0u8 {
-                rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, slot_base + i.to_i32(), kb, 0i64, code, 0u8)
+                let is_right: bool = sa == marrow.SlotAction.PickupHalf || sa == marrow.SlotAction.PlaceOne
+                let fl: u8 = RS_ACT_FLAG_GHOST | (if is_right { RS_ACT_FLAG_RIGHT } else { 0u8 })
+                rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, slot_base + i.to_i32(), kb, i.to_i64(), code, fl)
             }
         }
         i += 1u64
@@ -2476,16 +2480,89 @@ priv struct RgsGridCell {
     pub craftable: bool
 }
 
+priv fn rgs_push_craftable_cell(
+    st: RsLiveState,
+    ui_st: RsGuiSdkUiState,
+    out_k: u64,
+    canonical_id: str,
+    label: str,
+    eff_query: str,
+    mut seen: Vec<u64>,
+    mut cells: Vec<RgsGridCell>,
+) {
+    if out_k == 0u64 || rgs_contains_u64(seen.view_of(), out_k) {
+        return
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(out_k)
+    let is_fl: bool = resource.key_kind(rk) == .Some(resource.ResourceKind.Fluid)
+    let allow: bool = ui_st.grid_craftables_only || match st.grid.view_mode {
+        .All => true,
+        .Items => !is_fl,
+        .Fluids => is_fl,
+    }
+    if !allow {
+        return
+    }
+    if eff_query.len() > 0u64 && !rs_grid_query_matches_key(st.grid.meta, out_k, canonical_id, label, eff_query) {
+        return
+    }
+    let stock: i64 = storage.StorageNetwork.get(st.world.storage, rk)
+    if stock == 0i64 || ui_st.grid_craftables_only {
+        seen.push(out_k)
+        cells.push(RgsGridCell {
+            key_bits: out_k
+            canonical_id: canonical_id.clone()
+            meta_id: resource.key_meta_hash(rk)
+            amount: if stock > 0i64 { stock } else { 0i64 }
+            is_fluid: is_fl
+            craftable: true
+        })
+    }
+}
+
+priv fn rgs_collect_pattern_spec_outputs(
+    st: RsLiveState,
+    ui_st: RsGuiSdkUiState,
+    raw: [u8],
+    eff_query: str,
+    mut seen: Vec<u64>,
+    mut cells: Vec<RgsGridCell>,
+) -> bool {
+    let .Some(spec) = rs_decode_pattern_mcp1(raw) else {
+        return false
+    }
+    let oi: u64 = 0u64
+    while oi < spec.outputs.len() {
+        let e: RsPatternEntry = spec.outputs[oi]
+        if !RsPatternEntry.is_empty(e) && !e.is_tag && e.count > 0i64 {
+            let rk: resource.ResourceKey = rs_canonical_to_resource_key(e.key, e.meta_id)
+            if resource.key_is_valid(rk) {
+                rgs_push_craftable_cell(st, ui_st, rk.bits, "", "", eff_query, mut seen, mut cells)
+            }
+        }
+        oi += 1u64
+    }
+    true
+}
+
 priv fn rgs_collect_grid_cells(st: RsLiveState, ui_st: RsGuiSdkUiState, portable: bool) -> Vec<RgsGridCell> {
     let cells: Vec<RgsGridCell> = Vec.new<RgsGridCell>()
     let seen: Vec<u64> = Vec.new<u64>()
+    let eff_query: str = if portable {
+        if ui_st.pending_portable_dirty { ui_st.pending_portable_query } else { st.portable_grid_state.search_query }
+    } else if ui_st.pending_search_dirty {
+        ui_st.pending_search_query
+    } else {
+        st.grid.query
+    }
 
     if portable {
         if st.portable_grid_state.disk is .Some(disk) {
-            let n: u64 = st.grid.visible_rows.len()
+            let use_all: bool = ui_st.pending_portable_dirty
+            let n: u64 = if use_all { st.grid.entries.len() } else { st.grid.visible_rows.len() }
             let i: u64 = 0u64
             while i < n {
-                let ri: u64 = st.grid.visible_rows[i].to_u64()
+                let ri: u64 = if use_all { i } else { st.grid.visible_rows[i].to_u64() }
                 if ri < st.grid.entries.len() {
                     let e: storage.GridEntry = st.grid.entries[ri]
                     let rk: resource.ResourceKey = resource.key_from_bits(e.key_bits)
@@ -2497,7 +2574,10 @@ priv fn rgs_collect_grid_cells(st: RsLiveState, ui_st: RsGuiSdkUiState, portable
                             .Items => !is_fl,
                             .Fluids => is_fl,
                         }
-                        if allow {
+                        if allow
+                            && (eff_query.len() == 0u64
+                                || rs_grid_query_matches_key(st.grid.meta, e.key_bits, "", e.name, eff_query))
+                        {
                             seen.push(e.key_bits)
                             cells.push(RgsGridCell {
                                 key_bits: e.key_bits
@@ -2516,12 +2596,13 @@ priv fn rgs_collect_grid_cells(st: RsLiveState, ui_st: RsGuiSdkUiState, portable
         return cells
     }
 
-    // Stored entries from synchronized GridView (unless strictly Craftables view).
+    // Stored entries from synchronized GridView (using live pending query on the same frame).
     if !ui_st.grid_craftables_only {
-        let n: u64 = st.grid.visible_rows.len()
+        let scan_all: bool = ui_st.pending_search_dirty
+        let n: u64 = if scan_all { st.grid.entries.len() } else { st.grid.visible_rows.len() }
         let i: u64 = 0u64
         while i < n {
-            let ri: u64 = st.grid.visible_rows[i].to_u64()
+            let ri: u64 = if scan_all { i } else { st.grid.visible_rows[i].to_u64() }
             if ri < st.grid.entries.len() {
                 let e: storage.GridEntry = st.grid.entries[ri]
                 if e.key_bits != 0u64 && e.count > 0i64 {
@@ -2532,7 +2613,11 @@ priv fn rgs_collect_grid_cells(st: RsLiveState, ui_st: RsGuiSdkUiState, portable
                         .Items => !is_fl,
                         .Fluids => is_fl,
                     }
-                    if allow && !rgs_contains_u64(seen.view_of(), e.key_bits) {
+                    let q_ok: bool = !scan_all
+                        || eff_query.len() == 0u64
+                        || rs_grid_query_matches_key(st.grid.meta, e.key_bits, "", e.name, eff_query)
+                    if allow && q_ok && !rgs_contains_u64(seen.view_of(), e.key_bits) {
+                        let is_cr: bool = GridView.row_is_craftable(st.grid, ri.to_u32())
                         seen.push(e.key_bits)
                         cells.push(RgsGridCell {
                             key_bits: e.key_bits
@@ -2540,7 +2625,7 @@ priv fn rgs_collect_grid_cells(st: RsLiveState, ui_st: RsGuiSdkUiState, portable
                             meta_id: resource.key_meta_hash(rk)
                             amount: e.count
                             is_fluid: is_fl
-                            craftable: false
+                            craftable: is_cr
                         })
                     }
                 }
@@ -2549,71 +2634,91 @@ priv fn rgs_collect_grid_cells(st: RsLiveState, ui_st: RsGuiSdkUiState, portable
         }
     }
 
-    // Craftable entries with `count == 0` from `ui_st.extra_craftables`.
+    // Craftable entries with `count == 0` from explicit `ui_st.extra_craftables`.
     let ci: u64 = 0u64
     while ci < ui_st.extra_craftables.len() {
         let cr: RsGridCraftable = ui_st.extra_craftables[ci]
-        if cr.key_bits != 0u64 && !rgs_contains_u64(seen.view_of(), cr.key_bits) {
-            let rk: resource.ResourceKey = resource.key_from_bits(cr.key_bits)
-            let is_fl: bool = resource.key_kind(rk) == .Some(resource.ResourceKind.Fluid)
-            let allow: bool = ui_st.grid_craftables_only || match st.grid.view_mode {
-                .All => true,
-                .Items => !is_fl,
-                .Fluids => is_fl,
-            }
-            if allow {
-                let stock: i64 = storage.StorageNetwork.get(st.world.storage, rk)
-                if stock == 0i64 || ui_st.grid_craftables_only {
-                    seen.push(cr.key_bits)
-                    cells.push(RgsGridCell {
-                        key_bits: cr.key_bits
-                        canonical_id: cr.canonical_id.clone()
-                        meta_id: resource.key_meta_hash(rk)
-                        amount: if stock > 0i64 { stock } else { 0i64 }
-                        is_fluid: is_fl
-                        craftable: true
-                    })
-                }
-            }
-        }
+        rgs_push_craftable_cell(st, ui_st, cr.key_bits, cr.canonical_id, cr.label, eff_query, mut seen, mut cells)
         ci += 1u64
     }
 
-    // Craftable entries derived directly from `st.world.recipes` outputs with stock == 0.
-    let ri2: u64 = 0u64
-    while ri2 < st.world.recipes.recipes.len() {
-        let rdef: craft.RecipeDef = st.world.recipes.recipes[ri2]
-        let o0: u64 = rdef.out_off.to_u64()
-        let o1: u64 = o0 + rdef.out_len.to_u64()
-        let oi: u64 = o0
-        while oi < o1 && oi < st.world.recipes.outputs.len() {
-            let out_k: u64 = st.world.recipes.outputs[oi].key
-            if out_k != 0u64 && !rgs_contains_u64(seen.view_of(), out_k) {
-                let rk: resource.ResourceKey = resource.key_from_bits(out_k)
-                let stock: i64 = storage.StorageNetwork.get(st.world.storage, rk)
-                if stock == 0i64 || ui_st.grid_craftables_only {
-                    let is_fl: bool = resource.key_kind(rk) == .Some(resource.ResourceKind.Fluid)
-                    let allow: bool = ui_st.grid_craftables_only || match st.grid.view_mode {
-                        .All => true,
-                        .Items => !is_fl,
-                        .Fluids => is_fl,
-                    }
-                    if allow {
-                        seen.push(out_k)
-                        cells.push(RgsGridCell {
-                            key_bits: out_k
-                            canonical_id: ""
-                            meta_id: resource.key_meta_hash(rk)
-                            amount: 0i64
-                            is_fluid: is_fl
-                            craftable: true
-                        })
+    // Craftable entries installed strictly in connected, active, enabled Crafter nodes on this
+    // network (never dump static `.clot` `MRC2` recipes from `st.world.recipes` into the Grid).
+    let cn: u64 = st.world.nodes.crafter_node.len()
+    let cni: u64 = 0u64
+    while cni < cn {
+        let nid: u32 = st.world.nodes.crafter_node[cni]
+        let nu: u64 = nid.to_u64()
+        let eligible: bool = nu < st.world.nodes.alive.len()
+            && st.world.nodes.alive[nu]
+            && st.world.nodes.kinds[nu] == RsNodeKind.Crafter
+            && RsNodePool.node_is_enabled(st.world.nodes, nid)
+        let powered: bool = if !eligible {
+            false
+        } else if st.world.graph_enforced {
+            RsNetworkGraph.node_is_powered(st.world.graph, nid)
+        } else {
+            st.world.network_active || st.world.nodes.active[nu]
+        }
+        if powered {
+            let pi: u64 = st.world.nodes.payload_idx[nu].to_u64()
+            let s: u64 = 0u64
+            while s < RS_CRAFTER_SLOTS {
+                let handled: bool = false
+                let nmeta: u32 = if pi < st.world.nodes.crafter_pattern_meta.len() {
+                    st.world.nodes.crafter_pattern_meta[pi][s]
+                } else {
+                    0u32
+                }
+                if nmeta != 0u32 {
+                    if component.ComponentInternTable.lookup_by_id(st.world.pattern_components, nmeta) is .Some(raw) {
+                        handled = rgs_collect_pattern_spec_outputs(st, ui_st, raw, eff_query, mut seen, mut cells)
+                    } else if component.ComponentInternTable.lookup_by_id(st.components, nmeta) is .Some(raw) {
+                        handled = rgs_collect_pattern_spec_outputs(st, ui_st, raw, eff_query, mut seen, mut cells)
                     }
                 }
+                if !handled && pi < st.crafter_pattern_metas.len() {
+                    let lmeta: u32 = st.crafter_pattern_metas[pi][s]
+                    if lmeta != 0u32 {
+                        if component.ComponentInternTable.lookup_by_id(st.components, lmeta) is .Some(raw) {
+                            handled = rgs_collect_pattern_spec_outputs(st, ui_st, raw, eff_query, mut seen, mut cells)
+                        }
+                    }
+                }
+                if !handled && pi < st.world.nodes.crafter_patterns.len() {
+                    if st.world.nodes.crafter_patterns[pi][s] is .Some(rid) {
+                        if craft.RecipeIndex.find_by_id(st.world.recipes, rid) is .Some(ridx) {
+                            let rdef: craft.RecipeDef = st.world.recipes.recipes[ridx.to_u64()]
+                            let o0: u64 = rdef.out_off.to_u64()
+                            let o1: u64 = o0 + rdef.out_len.to_u64()
+                            let oi: u64 = o0
+                            while oi < o1 && oi < st.world.recipes.outputs.len() {
+                                let oe: craft.Output = st.world.recipes.outputs[oi]
+                                if oe.chance_bps == craft.CHANCE_FULL_BPS && oe.count > 0i64 && oe.key != 0u64 {
+                                    rgs_push_craftable_cell(st, ui_st, oe.key, "", "", eff_query, mut seen, mut cells)
+                                }
+                                oi += 1u64
+                            }
+                        }
+                    }
+                }
+                s += 1u64
             }
-            oi += 1u64
         }
-        ri2 += 1u64
+        cni += 1u64
+    }
+
+    // Surface any `count == 0` craftable rows explicitly marked on `st.grid` (e.g. `GridView.set_craftable`).
+    let scan_c: bool = ui_st.pending_search_dirty
+    let gn: u64 = if scan_c { st.grid.entries.len() } else { st.grid.visible_rows.len() }
+    let gi: u64 = 0u64
+    while gi < gn {
+        let ri: u64 = if scan_c { gi } else { st.grid.visible_rows[gi].to_u64() }
+        if ri < st.grid.entries.len() && GridView.row_is_craftable(st.grid, ri.to_u32()) {
+            let e: storage.GridEntry = st.grid.entries[ri]
+            rgs_push_craftable_cell(st, ui_st, e.key_bits, "", e.name, eff_query, mut seen, mut cells)
+        }
+        gi += 1u64
     }
 
     cells
@@ -2763,7 +2868,7 @@ priv fn rgs_render_grid_screen(
             ui_st.pending_search_dirty = true
         }
         rgs_mark_changed(mut act)
-    } else if edit.changed {
+    } else if edit.changed || edit.value != cur_q {
         if portable {
             ui_st.pending_portable_query = edit.value.clone()
             ui_st.pending_portable_dirty = true
@@ -2863,9 +2968,9 @@ priv fn rgs_render_grid_screen(
                 "grid_craft_badge_${idx}",
                 "Craft",
                 sx + 1.0f32,
-                sy + 10.0f32,
+                sy + 12.0f32,
                 0u8,
-                0.75f32,
+                0.5f32,
                 RGS_COL_CRAFT_BADGE,
                 marrow.GLYPH_FLAG_SHADOW,
             )
@@ -3585,11 +3690,11 @@ priv fn rgs_render_disk_drive(
 
     // 9-slot Filter row (top).
     if used_sheet {
-        rgs_draw_filter_grid_9_ex(dark, true, "drive_filter_", px + 7.0f32, py + 19.0f32, ui_st.drive_filters, mut ui_st, mut act, 44i32)
+        rgs_draw_filter_grid_9_ex(dark, true, "drive_filter_", px + 7.0f32, py + 19.0f32, ui_st.drive_filters, mut ui_st, mut act, 8i32)
         rgs_label("", "Disks", px + 60.0f32, py + 42.0f32, dark)
     } else {
         rgs_label("", "Filter", px + 8.0f32, py + 19.0f32, dark)
-        rgs_draw_filter_grid_9(dark, "drive_filter_", px + 8.0f32, py + 29.0f32, ui_st.drive_filters, mut ui_st, mut act, 44i32)
+        rgs_draw_filter_grid_9(dark, "drive_filter_", px + 8.0f32, py + 29.0f32, ui_st.drive_filters, mut ui_st, mut act, 8i32)
     }
 
     // 8 disk slots (2 cols x 4 rows) with LED indicators.
@@ -3737,7 +3842,7 @@ priv fn rgs_render_disk_interface(
     // 9-slot filter grid.
     let fx: f32 = if used_sheet { px + 7.0f32 } else { px + 8.0f32 }
     let fy: f32 = if used_sheet { py + 19.0f32 } else { py + 32.0f32 }
-    rgs_draw_filter_grid_9_ex(dark, used_sheet, "disk_iface_filter_", fx, fy, fkeys, mut ui_st, mut act, 50i32)
+    rgs_draw_filter_grid_9_ex(dark, used_sheet, "disk_iface_filter_", fx, fy, fkeys, mut ui_st, mut act, 6i32)
 
     // 3 insert disk slots + arrow + 3 extract disk slots.
     let in_x: f32 = if used_sheet { px + 43.0f32 } else { px + 34.0f32 }
@@ -3799,7 +3904,7 @@ priv fn rgs_render_storage_block(
     }
 
     // 9-slot Filter grid.
-    rgs_draw_filter_grid_9(dark, "sb_filter_", px + 8.0f32, py + 24.0f32, ui_st.storage_block_filters, mut ui_st, mut act, 36i32)
+    rgs_draw_filter_grid_9(dark, "sb_filter_", px + 8.0f32, py + 24.0f32, ui_st.storage_block_filters, mut ui_st, mut act, 0i32)
 
     // Capacity/used bar + compact readout.
     let ratio: f32 = if ui_st.storage_block_creative { 1.0f32 } else { rgs_ratio(ui_st.storage_block_stored, ui_st.storage_block_capacity) }
@@ -3937,7 +4042,10 @@ priv fn rgs_render_io(
                 rgs_set_action(mut act, RsGuiSdkActionKind.GhostDrop, i.to_i32(), dk_e, 0i64, 0u8, 0u8)
             } else {
                 let ce: u8 = rgs_encode_slot_action(sa_e)
-                if ce != 0u8 { rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, (36u64 + i).to_i32(), 0u64, 0i64, ce, 0u8) }
+                if ce != 0u8 {
+                    let is_r: bool = sa_e == marrow.SlotAction.PickupHalf || sa_e == marrow.SlotAction.PlaceOne
+                    rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, i.to_i32(), 0u64, i.to_i64(), ce, RS_ACT_FLAG_GHOST | (if is_r { RS_ACT_FLAG_RIGHT } else { 0u8 }))
+                }
             }
             i += 1u64
         }
@@ -3976,7 +4084,7 @@ priv fn rgs_render_io(
         rgs_set_action(mut act, RsGuiSdkActionKind.OpenRegulator, 0i32, 0u64, 0i64, 0u8, 0u8)
     }
 
-    rgs_draw_filter_grid_9_ex(dark, used_sheet, "io_filter_", if used_sheet { px + 7.0f32 } else { px + 8.0f32 }, if used_sheet { py + 19.0f32 } else { py + 22.0f32 }, fkeys, mut ui_st, mut act, 36i32)
+    rgs_draw_filter_grid_9_ex(dark, used_sheet, "io_filter_", if used_sheet { px + 7.0f32 } else { px + 8.0f32 }, if used_sheet { py + 19.0f32 } else { py + 22.0f32 }, fkeys, mut ui_st, mut act, 0i32)
     let pri_x: f32 = if used_sheet { px + 96.0f32 } else { px + 8.0f32 }
     let pri_y: f32 = if used_sheet { py + 4.0f32 } else { py + 42.0f32 }
     rgs_label("", "Pri:", pri_x, pri_y + 3.0f32, dark)
@@ -4165,7 +4273,8 @@ priv fn rgs_render_detector(
     if fdk != 0u64 {
         rgs_set_action(mut act, RsGuiSdkActionKind.GhostDrop, 0i32, fdk, 0i64, 0u8, 0u8)
     } else if fsa != marrow.SlotAction.None {
-        rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, 0i32, ds.filter_key.bits, 0i64, rgs_encode_slot_action(fsa), 0u8)
+        let is_r: bool = fsa == marrow.SlotAction.PickupHalf || fsa == marrow.SlotAction.PlaceOne
+        rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, 0i32, ds.filter_key.bits, 0i64, rgs_encode_slot_action(fsa), RS_ACT_FLAG_GHOST | (if is_r { RS_ACT_FLAG_RIGHT } else { 0u8 }))
     }
 
     // Mode button: Below / Equal / Above.
@@ -4368,9 +4477,15 @@ priv fn rgs_render_regulator_upgrade(
         let ry: f32 = py + 32.0f32 + i.to_f32() * 20.0f32
         let rs: RsRegulatorSlot = ui_st.regulator_slots[iu]
         let iv: marrow.ItemView = rgs_item_view(rs.key_bits, "", 0u32, if rs.key_bits != 0u64 { rs.amount } else { 0i64 }, rs.is_fluid, false)
-        let (_, dk): (marrow.SlotAction, u64) = rgs_slot(dark, "reg_slot_${i}", iv, marrow.rect(px + 10.0f32, ry, 18.0f32, 18.0f32), true, mut ui_st)
+        let (rsa, dk): (marrow.SlotAction, u64) = rgs_slot(dark, "reg_slot_${i}", iv, marrow.rect(px + 10.0f32, ry, 18.0f32, 18.0f32), true, mut ui_st)
         if dk != 0u64 {
             rgs_set_action(mut act, RsGuiSdkActionKind.GhostDrop, i.to_i32(), dk, 0i64, 0u8, 0u8)
+        } else {
+            let rcode: u8 = rgs_encode_slot_action(rsa)
+            if rcode != 0u8 {
+                let is_r: bool = rsa == marrow.SlotAction.PickupHalf || rsa == marrow.SlotAction.PlaceOne
+                rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, i.to_i32(), rs.key_bits, i.to_i64(), rcode, RS_ACT_FLAG_GHOST | (if is_r { RS_ACT_FLAG_RIGHT } else { 0u8 }))
+            }
         }
         if rgs_button(th, "reg_d10_${i}", "-10", rs.amount > 1i64, marrow.rect(px + 34.0f32, ry + 2.0f32, 24.0f32, 14.0f32)) {
             rgs_set_action(mut act, RsGuiSdkActionKind.RegulatorAdjust, i.to_i32(), 0u64, -10i64, 0u8, 0u8)
@@ -4647,7 +4762,8 @@ priv fn rgs_render_storage_monitor(
     if fdk != 0u64 {
         rgs_set_action(mut act, RsGuiSdkActionKind.GhostDrop, 0i32, fdk, 0i64, 0u8, 0u8)
     } else if fsa != marrow.SlotAction.None {
-        rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, 0i32, fkey.bits, 0i64, rgs_encode_slot_action(fsa), 0u8)
+        let is_r: bool = fsa == marrow.SlotAction.PickupHalf || fsa == marrow.SlotAction.PlaceOne
+        rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, 0i32, fkey.bits, 0i64, rgs_encode_slot_action(fsa), RS_ACT_FLAG_GHOST | (if is_r { RS_ACT_FLAG_RIGHT } else { 0u8 }))
     }
 
     let nexact: bool = kit_vanilla.mc_checkbox_sdk(th, "smon_exact", "Exact", exact, px + (if used_sheet { 8.0f32 } else { 36.0f32 }), if used_sheet { py + 20.0f32 } else { py + 26.0f32 })
@@ -4811,66 +4927,196 @@ pub fn rs_gui_sdk_render(st: RsLiveState, mut ui_st: RsGuiSdkUiState) -> RsGuiSd
     }
 }
 
-priv fn rgs_apply_ghost_drop(mut st: RsLiveState, mut ui_st: RsGuiSdkUiState, slot: i32, key_bits: u64) -> bool {
-    if slot < 0i32 || key_bits == 0u64 {
+priv fn rgs_active_carried(st: RsLiveState) -> storage.SlotStack {
+    if st.active_core_binding is .Some(b) {
+        return b.session.carried
+    }
+    if st.active_device_binding is .Some(db) {
+        return db.session.carried
+    }
+    storage.SlotStack.empty()
+}
+
+priv fn rgs_is_session_ghost_slot(st: RsLiveState, slot_id: i32) -> bool {
+    if slot_id < 0i32 {
         return false
     }
-    let su: u64 = slot.to_u64()
+    let su: u64 = slot_id.to_u64()
+    if st.active_core_binding is .Some(b) {
+        return su < b.session.defs.len() && b.session.defs[su].kind == storage.SlotKind.GhostFilter
+    }
+    if st.active_device_binding is .Some(db) {
+        return su < db.session.defs.len() && db.session.defs[su].kind == storage.SlotKind.GhostFilter
+    }
+    false
+}
+
+priv fn rgs_set_session_ghost_slot(mut st: RsLiveState, slot_id: i32, key_bits: u64, meta_id: u32) -> bool {
+    if slot_id < 0i32 {
+        return false
+    }
+    let su: u64 = slot_id.to_u64()
+    let next: storage.SlotStack = if key_bits == 0u64 {
+        storage.SlotStack.empty()
+    } else {
+        storage.SlotStack.new(key_bits, 1i32, 1i32, meta_id)
+    }
+    if st.active_core_binding.is_some() {
+        let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
+        if b_opt is .Some(b) {
+            let ok: bool = su < b.session.defs.len() && b.session.defs[su].kind == storage.SlotKind.GhostFilter
+            let changed: bool = ok && b.session.slots[su] != next
+            if changed {
+                let _: bool = storage.ContainerSession.set_slot(mut b.session, su.to_u16(), next)
+                b.session.dirty_slots.push(su.to_u16())
+            }
+            st.active_core_binding = .Some(move b)
+            return changed
+        }
+    } else if st.active_device_binding.is_some() {
+        let db_opt: Option<RsDeviceBinding> = std.mem.replace(mut st.active_device_binding, Option<RsDeviceBinding>.None)
+        if db_opt is .Some(db) {
+            let ok: bool = su < db.session.defs.len() && db.session.defs[su].kind == storage.SlotKind.GhostFilter
+            let changed: bool = ok && db.session.slots[su] != next
+            if changed {
+                let _: bool = storage.ContainerSession.set_slot(mut db.session, su.to_u16(), next)
+                db.session.dirty_slots.push(su.to_u16())
+            }
+            st.active_device_binding = .Some(move db)
+            return changed
+        }
+    }
+    false
+}
+
+priv fn rgs_filter_rk(st: RsLiveState, key_bits: u64, meta_id: u32) -> resource.ResourceKey {
+    if key_bits == 0u64 {
+        return resource.key_empty()
+    }
+    rlh_ghost_hash_to_resource_key(st, key_bits, meta_id)
+}
+
+priv fn rgs_set_ghost_filter(
+    mut st: RsLiveState,
+    mut ui_st: RsGuiSdkUiState,
+    filter_idx: i32,
+    key_bits: u64,
+    meta_id: u32,
+) -> bool {
+    if filter_idx < 0i32 {
+        return false
+    }
+    let su: u64 = filter_idx.to_u64()
     if ui_st.overlay == RsGuiSdkOverlay.ItemStorageBlock || ui_st.overlay == RsGuiSdkOverlay.FluidStorageBlock {
         if su < 9u64 {
+            let changed: bool = ui_st.storage_block_filters[su] != key_bits
             ui_st.storage_block_filters[su] = key_bits
-            return true
+            return changed || key_bits != 0u64
         }
         return false
     }
     if ui_st.overlay == RsGuiSdkOverlay.RegulatorUpgrade {
         if su < 4u64 {
-            let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+            let rk: resource.ResourceKey = rgs_filter_rk(st, key_bits, meta_id)
+            let changed: bool = ui_st.regulator_slots[su].key_bits != key_bits
             ui_st.regulator_slots[su].key_bits = key_bits
-            ui_st.regulator_slots[su].is_fluid = resource.key_kind(rk) == .Some(resource.ResourceKind.Fluid)
-            return true
+            ui_st.regulator_slots[su].is_fluid = !resource.key_is_empty(rk)
+                && resource.key_kind(rk) == .Some(resource.ResourceKind.Fluid)
+            return changed || key_bits != 0u64
         }
         return false
     }
     match st.active_screen {
         .Drive => {
-            if su < 9u64 { ui_st.drive_filters[su] = key_bits; return true }
+            if su < 9u64 {
+                let changed: bool = ui_st.drive_filters[su] != key_bits
+                ui_st.drive_filters[su] = key_bits
+                let sc: bool = rgs_set_session_ghost_slot(mut st, (8u64 + su).to_i32(), key_bits, meta_id)
+                return changed || sc
+            }
+            false
+        },
+        .DiskInterface => {
+            if su < 9u64 {
+                let idx: u64 = st.selected_disk_interface_idx
+                let sc: bool = rgs_set_session_ghost_slot(mut st, (6u64 + su).to_i32(), key_bits, meta_id)
+                if idx < st.phase2.manipulators.len() {
+                    let rk: resource.ResourceKey = rgs_filter_rk(st, key_bits, meta_id)
+                    while st.phase2.manipulators[idx].filter.keys.len() <= su {
+                        st.phase2.manipulators[idx].filter.keys.push(resource.key_empty())
+                    }
+                    let changed: bool = st.phase2.manipulators[idx].filter.keys[su] != rk
+                    st.phase2.manipulators[idx].filter.keys[su] = rk
+                    return changed || sc
+                }
+                return sc
+            }
             false
         },
         .Detector => {
-            st.detector_state.filter_key = resource.key_from_bits(key_bits)
-            if st.selected_detector_idx < st.phase2.detectors.len() {
-                st.phase2.detectors[st.selected_detector_idx].key = st.detector_state.filter_key
+            if su == 0u64 {
+                let rk: resource.ResourceKey = rgs_filter_rk(st, key_bits, meta_id)
+                let changed: bool = st.detector_state.filter_key != rk
+                st.detector_state.filter_key = rk
+                if st.selected_detector_idx < st.phase2.detectors.len() {
+                    st.phase2.detectors[st.selected_detector_idx].key = rk
+                }
+                let sc: bool = rgs_set_session_ghost_slot(mut st, 0i32, key_bits, meta_id)
+                return changed || sc
             }
-            true
+            false
         },
         .Constructor => {
-            st.constructor_state.filter_key = resource.key_from_bits(key_bits)
-            true
+            if su == 0u64 {
+                let rk: resource.ResourceKey = rgs_filter_rk(st, key_bits, meta_id)
+                let changed: bool = st.constructor_state.filter_key != rk
+                st.constructor_state.filter_key = rk
+                let sc: bool = rgs_set_session_ghost_slot(mut st, 0i32, key_bits, meta_id)
+                return changed || sc
+            }
+            false
+        },
+        .ExternalStorage => {
+            if su < 18u64 {
+                return rgs_set_session_ghost_slot(mut st, filter_idx, key_bits, meta_id)
+            }
+            false
+        },
+        .Destructor => {
+            if su < 9u64 {
+                return rgs_set_session_ghost_slot(mut st, filter_idx, key_bits, meta_id)
+            }
+            false
         },
         .StorageMonitor => {
-            let idx: u64 = st.selected_storage_monitor_idx
-            if idx < st.phase2.monitors.len() && !st.phase2.monitors[idx].locked {
-                let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
-                st.phase2.monitors[idx].key = rk
-                st.phase2.monitors[idx].amount = storage.StorageNetwork.get(st.world.storage, rk)
-                st.phase2.monitors[idx].dirty = true
-                return true
+            if su == 0u64 {
+                let idx: u64 = st.selected_storage_monitor_idx
+                if idx < st.phase2.monitors.len() && !st.phase2.monitors[idx].locked {
+                    let rk: resource.ResourceKey = rgs_filter_rk(st, key_bits, meta_id)
+                    let changed: bool = st.phase2.monitors[idx].key != rk
+                    st.phase2.monitors[idx].key = rk
+                    st.phase2.monitors[idx].amount = if resource.key_is_empty(rk) { 0i64 } else { storage.StorageNetwork.get(st.world.storage, rk) }
+                    st.phase2.monitors[idx].dirty = true
+                    let sc: bool = rgs_set_session_ghost_slot(mut st, 0i32, key_bits, meta_id)
+                    return changed || sc
+                }
             }
             false
         },
         .Io => {
-            if rgs_resolve_io(st) is .Some((nid, k)) {
+            if su < 9u64 && rgs_resolve_io(st) is .Some((nid, k)) {
                 let pi: u64 = st.world.nodes.payload_idx[nid.to_u64()].to_u64()
-                let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+                let rk: resource.ResourceKey = rgs_filter_rk(st, key_bits, meta_id)
+                let sc: bool = rgs_set_session_ghost_slot(mut st, filter_idx, key_bits, meta_id)
                 match k {
                     .Importer => {
                         if pi < st.world.nodes.imp_filter.len() {
                             while st.world.nodes.imp_filter[pi].keys.len() <= su {
                                 st.world.nodes.imp_filter[pi].keys.push(resource.key_empty())
                             }
+                            let changed: bool = st.world.nodes.imp_filter[pi].keys[su] != rk
                             st.world.nodes.imp_filter[pi].keys[su] = rk
-                            return true
+                            return changed || sc
                         }
                     },
                     .Exporter => {
@@ -4878,14 +5124,21 @@ priv fn rgs_apply_ghost_drop(mut st: RsLiveState, mut ui_st: RsGuiSdkUiState, sl
                             while st.world.nodes.exp_filter[pi].keys.len() <= su {
                                 st.world.nodes.exp_filter[pi].keys.push(resource.key_empty())
                             }
+                            let changed: bool = st.world.nodes.exp_filter[pi].keys[su] != rk
                             st.world.nodes.exp_filter[pi].keys[su] = rk
-                            return true
+                            return changed || sc
                         }
                     },
                     .Interface => {
-                        if pi < st.world.nodes.iface_export_cfg.len() && su < 9u64 {
-                            st.world.nodes.iface_export_cfg[pi][su] = .Some(resource.stack_new(rk, 1i64))
-                            return true
+                        if pi < st.world.nodes.iface_export_cfg.len() {
+                            let next_cfg: Option<resource.ResourceStack> = if resource.key_is_empty(rk) {
+                                .None
+                            } else {
+                                .Some(resource.stack_new(rk, 1i64))
+                            }
+                            let changed: bool = st.world.nodes.iface_export_cfg[pi][su] != next_cfg
+                            st.world.nodes.iface_export_cfg[pi][su] = next_cfg
+                            return changed || sc
                         }
                     },
                     _ => {},
@@ -4895,6 +5148,34 @@ priv fn rgs_apply_ghost_drop(mut st: RsLiveState, mut ui_st: RsGuiSdkUiState, sl
         },
         _ => false,
     }
+}
+
+priv fn rgs_apply_ghost_drop(mut st: RsLiveState, mut ui_st: RsGuiSdkUiState, slot: i32, key_bits: u64) -> bool {
+    if slot < 0i32 || key_bits == 0u64 {
+        return false
+    }
+    rgs_set_ghost_filter(mut st, mut ui_st, slot, key_bits, 0u32)
+}
+
+priv fn rgs_apply_ghost_slot_click(
+    mut st: RsLiveState,
+    mut ui_st: RsGuiSdkUiState,
+    session_slot: i32,
+    filter_idx: i32,
+    is_right: bool,
+) -> bool {
+    // Ghost filter slots never consume, decrement, or fabricate real items in `carried` or `player_inv`.
+    let carried: storage.SlotStack = rgs_active_carried(st)
+    let clear: bool = is_right || storage.SlotStack.is_empty(carried)
+    let next_key: u64 = if clear { 0u64 } else { carried.item_hash }
+    let next_meta: u32 = if clear { 0u32 } else { carried.meta_id }
+    if filter_idx >= 0i32 && rgs_set_ghost_filter(mut st, mut ui_st, filter_idx, next_key, next_meta) {
+        return true
+    }
+    if rgs_is_session_ghost_slot(st, session_slot) {
+        return rgs_set_session_ghost_slot(mut st, session_slot, next_key, next_meta)
+    }
+    false
 }
 
 priv fn rgs_crafter_lock_from_u8(v: u8) -> RsCrafterLockMode {
@@ -4940,11 +5221,15 @@ pub fn rs_gui_sdk_apply_action(
     if ui_st.pending_search_dirty {
         GridView.set_query(mut st.grid, ui_st.pending_search_query)
         GridView.search_and_sort(mut st.grid)
+        st.grid_scroll_y = 0.0f32
+        ui_st.next_grid_scroll_y = 0.0f32
         ui_st.pending_search_dirty = false
         changed = true
     }
     if ui_st.pending_portable_dirty {
         st.portable_grid_state.search_query = ui_st.pending_portable_query.clone()
+        st.portable_grid_state.scroll_row = 0u32
+        ui_st.next_grid_scroll_y = 0.0f32
         ui_st.pending_portable_dirty = false
         changed = true
     }
@@ -4974,7 +5259,19 @@ pub fn rs_gui_sdk_apply_action(
         .GridClick => {
             if act.slot >= 0i32 && act.slot < RS_GRID_PLAYER_SLOT_BASE.to_i32() {
                 let shift: bool = (act.flags & RS_ACT_FLAG_SHIFT) != 0u8
-                let ok: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Grid), st.screen_rev, act.slot.to_u16(), shift)
+                let target_slot: u16 = act.slot.to_u16()
+                if act.key != 0u64 && storage.SlotStack.is_empty(rgs_active_carried(st)) {
+                    let vi: u64 = 0u64
+                    while vi < st.grid.visible_rows.len() {
+                        let ru: u64 = st.grid.visible_rows[vi].to_u64()
+                        if ru < st.grid.entries.len() && st.grid.entries[ru].key_bits == act.key {
+                            target_slot = vi.to_u16()
+                            break
+                        }
+                        vi += 1u64
+                    }
+                }
+                let ok: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Grid), st.screen_rev, target_slot, shift)
                 changed || ok
             } else {
                 changed
@@ -4996,13 +5293,23 @@ pub fn rs_gui_sdk_apply_action(
             }
         },
         .ContainerSlotClick => {
-            if st.active_screen == RsActiveScreen.Drive && act.slot >= 36i32 && act.slot < 44i32 {
+            if st.active_screen == RsActiveScreen.Drive && ui_st.overlay == RsGuiSdkOverlay.None && (act.flags & RS_ACT_FLAG_GHOST) == 0u8 && act.slot >= 36i32 && act.slot < 44i32 {
                 let ok: bool = rs_drive_click_disk_slot(mut st, (act.slot - 36i32).to_u64(), act.sub == 5u8)
+                return changed || ok
+            }
+            if (act.flags & RS_ACT_FLAG_GHOST) != 0u8 {
+                let is_right: bool = (act.flags & RS_ACT_FLAG_RIGHT) != 0u8 || act.sub == 2u8 || act.sub == 4u8
+                let ok: bool = rgs_apply_ghost_slot_click(mut st, mut ui_st, act.slot, act.amount.to_i32(), is_right)
                 return changed || ok
             }
             if st.active_screen == RsActiveScreen.Grid && st.grid_kind == RsGridKind.Crafting && act.slot == 45i32 {
                 let crafted: u32 = rs_crafting_grid_take_output(mut st, act.sub == 5u8)
                 return changed || crafted > 0u32
+            }
+            if rgs_is_session_ghost_slot(st, act.slot) {
+                let is_right: bool = (act.flags & RS_ACT_FLAG_RIGHT) != 0u8 || act.sub == 2u8 || act.sub == 4u8
+                let ok: bool = rgs_apply_ghost_slot_click(mut st, mut ui_st, act.slot, -1i32, is_right)
+                return changed || ok
             }
             if rgs_decode_storage_slot_action(act.sub) is .Some((sa, param)) {
                 if st.active_core_binding.is_some() {
@@ -5012,6 +5319,14 @@ pub fn rs_gui_sdk_apply_action(
                         st.active_core_binding = .Some(move b)
                         if cr.changed {
                             st.accepted_clicks += 1u32
+                            if st.active_screen == RsActiveScreen.Grid
+                                && st.grid_kind == RsGridKind.Crafting
+                                && act.slot >= 36i32
+                                && act.slot < 45i32
+                            {
+                                rs_crafting_grid_clear_matrix_cache_slot(mut st, (act.slot - 36i32).to_u64())
+                                let _: bool = rs_crafting_grid_evaluate_output(mut st)
+                            }
                             return true
                         }
                     }

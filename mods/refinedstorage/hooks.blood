@@ -143,6 +143,9 @@ pub const RS_KEY_BIT_CLEAR_NET: u8 = 1u8 << 4u8
 pub const RS_KEY_BIT_CLEAR_INV: u8 = 1u8 << 5u8
 
 priv const RHK_HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+priv const RHK_CFG_VCAT_HEX: str = "ui.vanilla_catalog_vcat_hex"
+priv const RHK_CFG_VANILLA_RECIPES_HEX: str = "ui.vanilla_recipes_mrc2_hex"
+priv const RHK_CFG_VANILLA_TAGS_HEX: str = "ui.vanilla_tags_mtag_hex"
 
 /// Exact encoded byte length of `RsChunkEvent` (`20` bytes, little-endian).
 pub const RS_CHUNK_EVENT_BYTES: u64 = 20u64
@@ -623,6 +626,18 @@ priv struct RhkLiveBox {
     pub tags_loaded: bool
     /// `true` after lazy world replacement until the next `DataV2`-capable hook rehydrates `.clot` data.
     pub clot_rehydrate_pending: bool
+    /// `true` once a valid `VCAT` v1 vanilla registry catalog has been ingested into `state.grid.meta`.
+    pub vcat_loaded: bool
+    /// `true` once host-exported vanilla `MRC2` recipes have been merged into `state.world.recipes`.
+    pub vanilla_recipes_loaded: bool
+    /// `true` once host-exported vanilla `MTAG` v1 tags have been merged into `state.world.tags`.
+    pub vanilla_tags_loaded: bool
+    /// Cached byte length of `.clot` section `11` (`MRC2`), or `0` when absent.
+    pub clot_mrc2_len: i64
+    /// Cached byte length of `.clot` section `10` (`MCNT`), or `0` when absent.
+    pub clot_mcnt_len: i64
+    /// Last `RsPortBusSync.raw_stock_count` mirrored into `state.grid.meta`.
+    pub synced_pb_raw_count: u64
     /// Previous frame/tick `KEY_ESCAPE` state for rising-edge screen dismissal.
     pub prev_esc_down: bool
     /// `true` once a `KEY_ESCAPE` press or tap has been consumed on `esc_tap_consumed_frame`.
@@ -693,6 +708,12 @@ priv fn rhk_fresh_box(gen: u64) -> RhkLiveBox {
         clot_recipe_ids: Vec.new<u32>()
         tags_loaded: false
         clot_rehydrate_pending: false
+        vcat_loaded: false
+        vanilla_recipes_loaded: false
+        vanilla_tags_loaded: false
+        clot_mrc2_len: 0i64
+        clot_mcnt_len: 0i64
+        synced_pb_raw_count: 0u64
         prev_esc_down: false
         esc_tap_consumed: false
         esc_tap_consumed_frame: 0u64
@@ -846,6 +867,12 @@ priv fn rhk_create_live_box(move next_state: RsLiveState, has_world: bool, dirty
         clot_recipe_ids: Vec.new<u32>()
         tags_loaded: false
         clot_rehydrate_pending: false
+        vcat_loaded: false
+        vanilla_recipes_loaded: false
+        vanilla_tags_loaded: false
+        clot_mrc2_len: 0i64
+        clot_mcnt_len: 0i64
+        synced_pb_raw_count: 0u64
         prev_esc_down: false
         esc_tap_consumed: false
         esc_tap_consumed_frame: 0u64
@@ -908,6 +935,12 @@ priv fn rhk_replace_live_box(move next_state: RsLiveState, has_world: bool, dirt
                     clot_recipe_ids: Vec.new<u32>()
                     tags_loaded: false
                     clot_rehydrate_pending: false
+                    vcat_loaded: false
+                    vanilla_recipes_loaded: false
+                    vanilla_tags_loaded: false
+                    clot_mrc2_len: 0i64
+                    clot_mcnt_len: 0i64
+                    synced_pb_raw_count: 0u64
                     prev_esc_down: false
                     esc_tap_consumed: false
                     esc_tap_consumed_frame: 0u64
@@ -2158,8 +2191,15 @@ priv fn rhk_ensure_world_hydrated(mut box_val: RhkLiveBox) -> bool needs { marro
             box_val.absorbed_rssf = abs
             box_val.recipes_loaded = false
             box_val.tags_loaded = false
+            box_val.vcat_loaded = false
+            box_val.vanilla_recipes_loaded = false
+            box_val.vanilla_tags_loaded = false
+            box_val.clot_mrc2_len = 0i64
+            box_val.clot_mcnt_len = 0i64
+            box_val.synced_pb_raw_count = 0u64
             box_val.clot_recipe_ids.clear()
             box_val.clot_rehydrate_pending = true
+            rhk_sync_portbus_raw_meta(mut box_val)
             true
         },
         .Absent => {
@@ -2180,7 +2220,7 @@ priv fn rhk_ensure_world_hydrated(mut box_val: RhkLiveBox) -> bool needs { marro
     }
 }
 
-priv fn rhk_ensure_world_hydrated_data(mut box_val: RhkLiveBox) -> bool needs { marrow.Save, marrow.DataV2 } {
+priv fn rhk_ensure_world_hydrated_data(mut box_val: RhkLiveBox) -> bool needs { marrow.Core, marrow.Save, marrow.DataV2 } {
     if !rhk_ensure_world_hydrated(mut box_val) {
         return false
     }
@@ -4593,6 +4633,15 @@ priv fn rhk_existing_recipes_all_match(
 }
 
 priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex, mut clot_ids: Vec<u32>) -> bool {
+    rhk_merge_mrcp_into_ex(raw, mut idx, mut clot_ids, true)
+}
+
+priv fn rhk_merge_mrcp_into_ex(
+    raw: [u8],
+    mut idx: craft.RecipeIndex,
+    mut clot_ids: Vec<u32>,
+    clear_existing: bool,
+) -> bool {
     if !rs_mrcp_is_valid(raw) {
         return false
     }
@@ -4600,7 +4649,9 @@ priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex, mut clot_ids:
         if load_refinedstorage_mrcp_into(raw, mut idx).is_err() {
             return false
         }
-        clot_ids.clear()
+        if clear_existing {
+            clot_ids.clear()
+        }
         let ri: u64 = 0u64
         while ri < idx.recipes.len() {
             clot_ids.push(idx.recipes[ri].id)
@@ -4613,7 +4664,9 @@ priv fn rhk_merge_mrcp_into(raw: [u8], mut idx: craft.RecipeIndex, mut clot_ids:
     if load_refinedstorage_mrcp_into(raw, mut tmp).is_err() {
         return false
     }
-    clot_ids.clear()
+    if clear_existing {
+        clot_ids.clear()
+    }
     let conflict_ids: Vec<u32> = Vec.new<u32>()
     let added: u32 = 0u32
     let ri: u64 = 0u64
@@ -4721,76 +4774,172 @@ priv fn rhk_load_mtag_into(raw: [u8], mut tags: craft.TagStore) -> bool {
     true
 }
 
-priv fn rhk_ensure_clot_data_loaded(mut box_val: RhkLiveBox) needs { marrow.DataV2 } {
+priv fn rhk_ensure_host_vanilla_data(mut box_val: RhkLiveBox) needs { marrow.Core } {
+    let max_hex: u64 = RHK_CLOT_MAX_BYTES * 2u64
+    if !box_val.vcat_loaded {
+        let vcat_hex: str = marrow.Core.cfg_get_str(RHK_CFG_VCAT_HEX, "")
+        if vcat_hex.len() > 0u64 && vcat_hex.len() <= max_hex {
+            let vbytes: [u8] = vcat_hex
+            if prim.decode_hex_bytes(vbytes) is .Some(raw) {
+                let added: u32 = RsGridMetaTable.load_vcat(mut box_val.state.grid.meta, raw.view_of())
+                if added > 0u32 {
+                    if GridView.hydrate_entries(mut box_val.state.grid) > 0u32 {
+                        GridView.search_and_sort(mut box_val.state.grid)
+                    }
+                    box_val.vcat_loaded = true
+                } else if raw.len() >= 16u64 {
+                    box_val.vcat_loaded = true
+                }
+            }
+        }
+    }
+    if !box_val.vanilla_recipes_loaded {
+        let vr_hex: str = marrow.Core.cfg_get_str(RHK_CFG_VANILLA_RECIPES_HEX, "")
+        if vr_hex.len() > 0u64 && vr_hex.len() <= max_hex {
+            let rbytes: [u8] = vr_hex
+            if prim.decode_hex_bytes(rbytes) is .Some(raw) {
+                if rhk_merge_mrcp_into_ex(
+                    raw.view_of(),
+                    mut box_val.state.world.recipes,
+                    mut box_val.clot_recipe_ids,
+                    false,
+                ) {
+                    box_val.vanilla_recipes_loaded = true
+                }
+            }
+        }
+    }
+    if !box_val.vanilla_tags_loaded {
+        let vt_hex: str = marrow.Core.cfg_get_str(RHK_CFG_VANILLA_TAGS_HEX, "")
+        if vt_hex.len() > 0u64 && vt_hex.len() <= max_hex {
+            let tbytes: [u8] = vt_hex
+            if prim.decode_hex_bytes(tbytes) is .Some(raw) {
+                if rhk_load_mtag_into(raw.view_of(), mut box_val.state.world.tags) {
+                    box_val.vanilla_tags_loaded = true
+                }
+            }
+        }
+    }
+}
+
+priv fn rhk_sync_portbus_raw_meta(mut box_val: RhkLiveBox) {
+    let n: u64 = RsPortBusSync.raw_stock_count(box_val.portbus)
+    let i: u64 = 0u64
+    let no_tags: [str; 0] = []
+    while i < n {
+        if RsPortBusSync.raw_stock_at(box_val.portbus, i) is .Some((_, raw_hash, _, domain)) {
+            if raw_hash != 0u64 {
+                if domain == marrow.PORT_DOMAIN_ITEM {
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, raw_hash)
+                    if content.canonical_to_resource_key_bits(ck, 0u32) is .Some(base_bits) {
+                        rhk_register_raw_item_meta(mut box_val.state.grid.meta, raw_hash)
+                        rlh_mark_raw_bridge_key(mut box_val.state, base_bits)
+                    }
+                } else if domain == marrow.PORT_DOMAIN_FLUID {
+                    if RsGridMetaTable.resolve_key_by_hash(box_val.state.grid.meta, raw_hash).is_none() {
+                        let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_FLUID, raw_hash)
+                        if content.canonical_to_resource_key_bits(ck, 0u32) is .Some(base_bits) {
+                            if RsGridMetaTable.resolve_key_by_bits(box_val.state.grid.meta, base_bits).is_none() {
+                                let _: u32 = RsGridMetaTable.upsert(mut box_val.state.grid.meta, ck, "", "", "", no_tags, "")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    box_val.synced_pb_raw_count = n
+}
+
+priv fn rhk_ensure_clot_data_loaded(mut box_val: RhkLiveBox) needs { marrow.Core, marrow.DataV2 } {
     box_val.clot_rehydrate_pending = false
-    if !box_val.recipes_loaded {
-        let probe: [u8; 1] = [0u8; 1]
-        let total: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_RECIPES, mut probe[0u64..0u64])
-        if total == 0i64 {
+    let r_probe: [u8; 1] = [0u8; 1]
+    let r_total: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_RECIPES, mut r_probe[0u64..0u64])
+    let need_recipes: bool = !box_val.recipes_loaded || (r_total > 0i64 && r_total != box_val.clot_mrc2_len)
+    if need_recipes {
+        if r_total == 0i64 && !box_val.vanilla_recipes_loaded {
             box_val.clot_recipe_ids.clear()
+            box_val.clot_mrc2_len = 0i64
             box_val.recipes_loaded = true
-        } else if total > 0i64 && total.to_u64() <= RHK_CLOT_MAX_BYTES {
-            let need: u64 = total.to_u64()
+        } else if r_total > 0i64 && r_total.to_u64() <= RHK_CLOT_MAX_BYTES {
+            let need: u64 = r_total.to_u64()
             let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
             let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_RECIPES, mut buf.view_of_mut())
-            if got == total
-                && rhk_merge_mrcp_into(buf.view_of(), mut box_val.state.world.recipes, mut box_val.clot_recipe_ids)
+            let clear_ids: bool = !box_val.vanilla_recipes_loaded
+            if got == r_total
+                && rhk_merge_mrcp_into_ex(
+                    buf.view_of(),
+                    mut box_val.state.world.recipes,
+                    mut box_val.clot_recipe_ids,
+                    clear_ids,
+                )
             {
                 if box_val.state.world.nodes.crafter_node.len() > 0u64 {
                     let _: u32 = RsWorld.rebuild_network_patterns(mut box_val.state.world)
                 }
+                box_val.clot_mrc2_len = r_total
                 box_val.recipes_loaded = true
             }
         }
     }
-    if !box_val.tags_loaded || !box_val.state.rlh_mcnt_meta_loaded {
-        let hdr: [u8; 4] = [0u8; 4]
-        let total: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut hdr)
-        if total >= 4i64 && total.to_u64() <= RHK_CLOT_MAX_BYTES {
-            let magic: u32 = wire.get_u32_le(hdr, 0u64)
-            if !box_val.tags_loaded
-                && magic == RHK_MTAG_MAGIC
-                && total >= RHK_MTAG_HEADER_BYTES.to_i64()
-            {
-                let need: u64 = total.to_u64()
-                let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
-                let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut buf.view_of_mut())
-                if got == total && rhk_load_mtag_into(buf.view_of(), mut box_val.state.world.tags) {
-                    box_val.tags_loaded = true
-                }
-            } else if !box_val.state.rlh_mcnt_meta_loaded && magic == content.CONTENT_MAGIC {
-                let need: u64 = total.to_u64()
-                let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
-                let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut buf.view_of_mut())
-                if got == total {
-                    let mloc: Vec<u8> = Vec.new<u8>()
-                    let loc_probe: [u8; 1] = [0u8; 1]
-                    let loc_total: i64 = marrow.DataV2.read_clot_section(
+    let hdr: [u8; 4] = [0u8; 4]
+    let c_total: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut hdr)
+    let need_content: bool = !box_val.tags_loaded
+        || !box_val.state.rlh_mcnt_meta_loaded
+        || (c_total > 0i64 && c_total != box_val.clot_mcnt_len)
+    if need_content && c_total >= 4i64 && c_total.to_u64() <= RHK_CLOT_MAX_BYTES {
+        let magic: u32 = wire.get_u32_le(hdr, 0u64)
+        if !box_val.tags_loaded
+            && magic == RHK_MTAG_MAGIC
+            && c_total >= RHK_MTAG_HEADER_BYTES.to_i64()
+        {
+            let need: u64 = c_total.to_u64()
+            let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+            let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut buf.view_of_mut())
+            if got == c_total && rhk_load_mtag_into(buf.view_of(), mut box_val.state.world.tags) {
+                box_val.tags_loaded = true
+            }
+        } else if magic == content.CONTENT_MAGIC
+            && (!box_val.state.rlh_mcnt_meta_loaded || c_total != box_val.clot_mcnt_len)
+        {
+            let need: u64 = c_total.to_u64()
+            let buf: Vec<u8> = Vec.filled<u8>(need, 0u8)
+            let got: i64 = marrow.DataV2.read_clot_section(RHK_CLOT_SEC_CONTENT, mut buf.view_of_mut())
+            if got == c_total {
+                let mloc: Vec<u8> = Vec.new<u8>()
+                let loc_probe: [u8; 1] = [0u8; 1]
+                let loc_total: i64 = marrow.DataV2.read_clot_section(
+                    RHK_CLOT_SEC_LOCALIZATION,
+                    mut loc_probe[0u64..0u64],
+                )
+                if loc_total > 0i64 && loc_total.to_u64() <= RHK_CLOT_MAX_BYTES {
+                    let loc_need: u64 = loc_total.to_u64()
+                    let loc_buf: Vec<u8> = Vec.filled<u8>(loc_need, 0u8)
+                    let loc_got: i64 = marrow.DataV2.read_clot_section(
                         RHK_CLOT_SEC_LOCALIZATION,
-                        mut loc_probe[0u64..0u64],
+                        mut loc_buf.view_of_mut(),
                     )
-                    if loc_total > 0i64 && loc_total.to_u64() <= RHK_CLOT_MAX_BYTES {
-                        let loc_need: u64 = loc_total.to_u64()
-                        let loc_buf: Vec<u8> = Vec.filled<u8>(loc_need, 0u8)
-                        let loc_got: i64 = marrow.DataV2.read_clot_section(
-                            RHK_CLOT_SEC_LOCALIZATION,
-                            mut loc_buf.view_of_mut(),
-                        )
-                        if loc_got == loc_total {
-                            mloc = move loc_buf
-                        }
+                    if loc_got == loc_total {
+                        mloc = move loc_buf
                     }
-                    let _: u32 = RsGridMetaTable.load_mcnt(
-                        mut box_val.state.grid.meta,
-                        buf.view_of(),
-                        mloc.view_of(),
-                        "en_us",
-                    )
-                    box_val.state.rlh_mcnt_meta_loaded = true
                 }
+                let _: u32 = RsGridMetaTable.load_mcnt(
+                    mut box_val.state.grid.meta,
+                    buf.view_of(),
+                    mloc.view_of(),
+                    "en_us",
+                )
+                if GridView.hydrate_entries(mut box_val.state.grid) > 0u32 {
+                    GridView.search_and_sort(mut box_val.state.grid)
+                }
+                box_val.clot_mcnt_len = c_total
+                box_val.state.rlh_mcnt_meta_loaded = true
             }
         }
     }
+    rhk_ensure_host_vanilla_data(mut box_val)
+    rhk_sync_portbus_raw_meta(mut box_val)
 }
 
 priv fn rhk_event_player_pos(st: RsLiveState) -> (i32, f64, f64, f64) needs { marrow.Core, marrow.WorldRead } {
@@ -5624,7 +5773,14 @@ pub fn on_server_tick() -> u64 needs {
                 return host_tick
             }
             let _: bool = rhk_flush_pending_drops(mut box_val.state)
-            let _pb: RsPortBusTickStats = rs_step_portbus_io(mut box_val.state.world, mut box_val.portbus)
+            let pb_stats: RsPortBusTickStats = rs_step_portbus_io(mut box_val.state.world, mut box_val.portbus)
+            if pb_stats.items_imported > 0i64
+                || pb_stats.fluids_imported > 0i64
+                || pb_stats.interface_imported > 0i64
+                || RsPortBusSync.raw_stock_count(box_val.portbus) != box_val.synced_pb_raw_count
+            {
+                rhk_sync_portbus_raw_meta(mut box_val)
+            }
             let next_tick: u64 = rs_hooks_server_tick(mut box_val.state)
             box_val.dirty = true
             next_tick
@@ -6698,6 +6854,9 @@ pub fn on_hud_2d() -> bool needs {
             if !rhk_ensure_world_hydrated_data(mut box_val) {
                 return false
             }
+            if !box_val.vcat_loaded || !box_val.vanilla_recipes_loaded || !box_val.vanilla_tags_loaded {
+                rhk_ensure_host_vanilla_data(mut box_val)
+            }
             if !box_val.has_world && box_val.ui_state.overlay == RsGuiSdkOverlay.None {
                 return false
             }
@@ -7670,30 +7829,77 @@ priv fn rhk_apply_jei_transfer_pkt(
     let .Ok(pkt) = decoded else {
         return false
     }
-    if !reader.is_eof() || pkt.player_entity_id != xsender.to_u64() {
+    if !reader.is_eof() {
         return false
+    }
+    let eff_pkt: net.JeiTransferC2sV2 = pkt
+    let local_pid: u64 = st.local_session_player_id
+    let was_zero_pid: bool = pkt.player_entity_id == 0u64
+    if was_zero_pid {
+        if xsender != 0u32 && xsender.to_u64() != local_pid {
+            return false
+        }
+        eff_pkt.player_entity_id = if xsender != 0u32 { xsender.to_u64() } else { local_pid }
+    } else if xsender != 0u32 && pkt.player_entity_id != xsender.to_u64() {
+        return false
+    } else if xsender == 0u32 && pkt.player_entity_id != local_pid {
+        return false
+    }
+    if was_zero_pid || eff_pkt.screen_id == 0u32 || eff_pkt.screen_rev == 0u32 {
+        let _: bool = RsLiveState.ensure_active_binding(mut st)
+    }
+    if st.active_core_binding is .Some(b) {
+        if was_zero_pid {
+            eff_pkt.player_entity_id = b.session.player_entity_id
+            if eff_pkt.screen_id == 0u32 {
+                eff_pkt.screen_id = b.session.screen_id
+            }
+            eff_pkt.screen_rev = b.session.screen_rev
+        } else {
+            if eff_pkt.screen_id == 0u32 {
+                eff_pkt.screen_id = b.session.screen_id
+            }
+            if eff_pkt.screen_rev == 0u32 {
+                eff_pkt.screen_rev = b.session.screen_rev
+            }
+        }
     }
     let pid: u32 = st.local_session_player_id.to_u32()
     let has_player: bool = rhk_host_has_player(pid)
-    let res: net.JeiTransferResultS2c = if has_player && pkt.player_entity_id == st.local_session_player_id {
+    let res: net.JeiTransferResultS2c = if has_player && eff_pkt.player_entity_id == st.local_session_player_id {
         let pulled_inv: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
         let pulled_raw: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
         rhk_pull_player_inv(pid, mut st, mut pulled_inv, mut pulled_raw)
         let before_storage: RhkStorageSnap = rhk_snapshot_before_storage(mut st, pulled_inv)
         rs_sync_active_session_from_player_inv(mut st)
-        rhk_handle_crafting_jei_transfer(mut st, pid, pulled_inv, pulled_raw, before_storage, pkt, pdim, px, py, pz)
+        rhk_handle_crafting_jei_transfer(mut st, pid, pulled_inv, pulled_raw, before_storage, eff_pkt, pdim, px, py, pz)
     } else {
-        rs_handle_jei_transfer_v2(mut st, pkt, pdim, px, py, pz)
+        rs_handle_jei_transfer_v2(mut st, eff_pkt, pdim, px, py, pz)
     }
-    rhk_send_jei_transfer_result(xsender, ch_xfer, res)
+    let reply_to: u32 = if xsender != 0u32 { xsender } else { eff_pkt.player_entity_id.to_u32() }
+    rhk_send_jei_transfer_result(reply_to, ch_xfer, res)
     true
+}
+
+priv fn rhk_cfg_owns_recipe_transfer() -> bool needs { marrow.Save } {
+    let cfg: str = marrow.Save.cfg_get(RS_CFG_ACTIVE_SCREEN, "0")
+    cfg == "${RS_SCREEN_CRAFTING_GRID}" || cfg == "${RS_SCREEN_PATTERN_GRID}"
+}
+
+priv fn rhk_state_owns_recipe_transfer(st: RsLiveState, ui_st: RsGuiSdkUiState) -> bool {
+    if ui_st.overlay != RsGuiSdkOverlay.None {
+        return false
+    }
+    st.active_screen == RsActiveScreen.Grid
+        && (st.grid_kind == RsGridKind.Crafting || st.grid_kind == RsGridKind.Pattern)
 }
 
 /// Canonical 0-argument SDK v2 entrypoint for `HOOK_NET_C2S`.
 /// Drains and validates queued `RS_CHANNEL_ACTION` click packets, `RS_CHANNEL_RECIPE_TRANSFER`
-/// (`net.JeiTransferC2sV2` -> `net.JeiTransferResultS2c`), and `RS_CHANNEL_GHOST_SET`
-/// (`net.GhostSetC2s`) against the cached `RsLiveState`, synchronizing player inventory deltas
-/// with `marrow.WorldRead` / `marrow.WorldWrite` per sender before replying.
+/// (`net.JeiTransferC2sV2` -> `net.JeiTransferResultS2c`, popped only while RS2 owns the active
+/// `CraftingGrid` or `PatternGrid` screen), and `RS_CHANNEL_GHOST_SET` (`net.GhostSetC2s`)
+/// against the cached `RsLiveState`, synchronizing player inventory deltas with
+/// `marrow.WorldRead` / `marrow.WorldWrite` per sender before replying.
 pub fn on_net_c2s() -> u32 needs {
     marrow.Core,
     marrow.Net,
@@ -7710,9 +7916,9 @@ pub fn on_net_c2s() -> u32 needs {
     let xfer_buf: [u8; 64] = [0u8; 64]
     let ghost_buf: [u8; 64] = [0u8; 64]
     let first_act: Option<(u32, u32)> = marrow.Net.recv(ch_act, mut act_buf)
-    let first_xfer: Option<(u32, u32)> = marrow.Net.recv(ch_xfer, mut xfer_buf)
     let first_ghost: Option<(u32, u32)> = marrow.Net.recv(ch_ghost, mut ghost_buf)
-    if first_act.is_none() && first_xfer.is_none() && first_ghost.is_none() {
+    let maybe_owns_xfer: bool = rhk_cfg_owns_recipe_transfer()
+    if first_act.is_none() && first_ghost.is_none() && !maybe_owns_xfer {
         return 0u32
     }
     match rhk_acquire_live_box() {
@@ -7723,6 +7929,9 @@ pub fn on_net_c2s() -> u32 needs {
             defer rhk_release_live_box(handle, persisted, move box_val)
             if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world {
                 return 0u32
+            }
+            if !box_val.vanilla_recipes_loaded || !box_val.vanilla_tags_loaded {
+                rhk_ensure_host_vanilla_data(mut box_val)
             }
             let accepted: u32 = 0u32
             if first_act is .Some((first_sender, first_len)) {
@@ -7740,6 +7949,12 @@ pub fn on_net_c2s() -> u32 needs {
                     }
                 }
             }
+            let owns_xfer: bool = rhk_state_owns_recipe_transfer(box_val.state, box_val.ui_state)
+            let first_xfer: Option<(u32, u32)> = if owns_xfer {
+                marrow.Net.recv(ch_xfer, mut xfer_buf)
+            } else {
+                Option<(u32, u32)>.None
+            }
             if first_xfer.is_some() || first_ghost.is_some() {
                 let (pdim, px, py, pz): (i32, f64, f64, f64) = rhk_event_player_pos(box_val.state)
                 if first_xfer is .Some((xsender, xlen)) {
@@ -7752,7 +7967,7 @@ pub fn on_net_c2s() -> u32 needs {
                         accepted += 1u32
                     }
                 }
-                loop {
+                while rhk_state_owns_recipe_transfer(box_val.state, box_val.ui_state) {
                     match marrow.Net.recv(ch_xfer, mut xfer_buf) {
                         .Some((xsender, xlen)) => {
                             if rhk_apply_jei_transfer_pkt(mut box_val.state, xsender, xlen, xfer_buf, ch_xfer, pdim, px, py, pz) {
@@ -7822,6 +8037,52 @@ priv fn rhk_read_staged_block_event(expected_op: u32) -> Option<RsBlockEvent> ne
 /// Reads the live `marrow.Core.event_context()` when `hook_id != 0` (falling back to the staged
 /// `RS_SAVE_KEY_BLOCK_EVENT` blob only when `hook_id == 0`), resolves `block_hash` across all
 /// 368 registered Refined Storage 2 blocks, and rebuilds the network graph on success.
+priv fn rhk_base_id_attaches_to_clicked_face(base_id: u32) -> bool {
+    base_id == RS_IMPORTER
+        || base_id == RS_EXPORTER
+        || base_id == RS_EXTERNAL_STORAGE
+        || base_id == RS_CRAFTER
+}
+
+priv fn rhk_direction_from_state_meta(base_id: u32, block_state_id: u32, flags: u32) -> Option<u8> {
+    let state_meta: u32 = (flags >> 8u32) & 0x0FFFu32
+    if block_state_id == 0u32 || state_meta == 0u32 {
+        return .None
+    }
+    if base_id == RS_IMPORTER || base_id == RS_EXPORTER || base_id == RS_EXTERNAL_STORAGE {
+        // Alphabetical StateDefinition order: direction (6: D,U,N,S,W,E), waterlogged (2).
+        if state_meta < 12u32 {
+            return .Some((state_meta / 2u32).to_u8())
+        }
+        return .None
+    }
+    if base_id == RS_CRAFTER
+        || base_id == RS_WIRELESS_TRANSMITTER
+        || base_id == RS_RELAY
+        || base_id == RS_NETWORK_MONITOR
+    {
+        // Alphabetical StateDefinition order: active (2), direction (6).
+        if state_meta < 12u32 {
+            return .Some((state_meta % 6u32).to_u8())
+        }
+        return .None
+    }
+    if base_id == RS_CONSTRUCTOR || base_id == RS_DESTRUCTOR {
+        // Alphabetical StateDefinition order: active (2), direction (6), waterlogged (2).
+        if state_meta < 24u32 {
+            return .Some(((state_meta / 2u32) % 6u32).to_u8())
+        }
+        return .None
+    }
+    if base_id == RS_DETECTOR {
+        // Alphabetical StateDefinition order: direction (6), powered (2), waterlogged (2).
+        if state_meta < 24u32 {
+            return .Some((state_meta / 4u32).to_u8())
+        }
+        return .None
+    }
+    .None
+}
 pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     let live: marrow.EventContext = marrow.Core.event_context()
@@ -7858,7 +8119,24 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
             if !rhk_ensure_world_hydrated(mut box_val) {
                 return false
             }
-            let has_face: bool = is_live && face > 0u8 && face < world_pool.FACE_COUNT
+            let placed_base_id: u32 = match rs_block_from_hash(block_hash) {
+                .Some((bid, _)) => bid,
+                .None => 0u32,
+            }
+            let eff_face: u8 = face
+            let has_face: bool = false
+            if is_live {
+                if rhk_direction_from_state_meta(placed_base_id, live.block_state_id, live.flags) is .Some(dir) {
+                    eff_face = dir
+                    has_face = true
+                } else if face < world_pool.FACE_COUNT && rhk_base_id_attaches_to_clicked_face(placed_base_id) {
+                    eff_face = face ^ 1u8
+                    has_face = true
+                } else if face > 0u8 && face < world_pool.FACE_COUNT {
+                    eff_face = face
+                    has_face = true
+                }
+            }
             // When block_state_id != 0, rt_decode_server_event writes the 12-bit block stateMeta
             // from WorldEventGate.packStatePayload into live.meta_id rather than an item component
             // ID. Keep block state separate unless RHK_EV_FLAG_ITEM_META is explicitly set.
@@ -7869,7 +8147,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.S
                     || (live.block_state_id == 0u32 && !has_packed_state_meta))
             let meta_id: u32 = if has_item_meta { live.meta_id } else { 0u32 }
             let conflict: bool = false
-            let ok: bool = rhk_place_block_checked(mut box_val.state, dim, x, y, z, block_hash, face, has_face, meta_id, mut conflict)
+            let ok: bool = rhk_place_block_checked(mut box_val.state, dim, x, y, z, block_hash, eff_face, has_face, meta_id, mut conflict)
             if !ok && conflict && is_live {
                 marrow.Core.cancel_event()
             }
@@ -7977,7 +8255,6 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
     let z: i32 = 0i32
     let raw_pid: u64 = 0u64
     let block_hash: u64 = 0u64
-    let face: u8 = 0u8
     let pdim: i32 = 0i32
     let px: f64 = 0.0f64
     let py: f64 = 0.0f64
@@ -8000,7 +8277,6 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
         z = live.z
         raw_pid = live.player_id.to_u64()
         block_hash = live.block_hash
-        face = live.face
         if cam != marrow.camera_pose_empty() {
             pdim = cam.dim
             px = cam.x
@@ -8049,8 +8325,15 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldWrite, marro
                 && storage.is_within_reach(px, py, pz, x, y, z)
                 && RsNodePool.find_at(box_val.state.world.nodes, dim, x, y, z).is_none()
             {
-                let has_face: bool = is_live && face > 0u8 && face < world_pool.FACE_COUNT
-                if rhk_place_block(mut box_val.state, dim, x, y, z, block_hash, face, has_face, 0u32) {
+                let (hyd_face, hyd_has_face): (u8, bool) = if is_live {
+                    match rhk_direction_from_state_meta(matched_base_id, live.block_state_id, live.flags) {
+                        .Some(dir) => (dir, true),
+                        .None => (0u8, false),
+                    }
+                } else {
+                    (0u8, false)
+                }
+                if rhk_place_block(mut box_val.state, dim, x, y, z, block_hash, hyd_face, hyd_has_face, 0u32) {
                     let _: u32 = rs_sync_portbus_endpoints(mut box_val.portbus, box_val.state.world)
                     box_val.has_world = true
                     box_val.world_status = RhkWorldStatus.Loaded

@@ -459,6 +459,117 @@ pub fn RsGridMetaTable.load_mcnt(
     added
 }
 
+priv const RGR_VCAT_MAGIC: u32 = 0x5441_4356u32
+priv const RGR_VCAT_VERSION: u16 = 1u16
+priv const RGR_VCAT_HEADER_BYTES: u64 = 16u64
+priv const RGR_VCAT_ENTRY_HEADER_BYTES: u64 = 20u64
+priv const RGR_VCAT_KIND_ITEM: u8 = 0u8
+priv const RGR_VCAT_KIND_FLUID: u8 = 1u8
+
+/// Loads vanilla item and fluid metadata from a validated `VCAT` v1 binary catalog into `tbl`.
+/// Existing records with a non-empty `full_id` (such as `MCNT` + `MLOC2` entries) are preserved;
+/// absent entries and empty raw-hash stubs are populated. Returns the number of entries applied.
+pub fn RsGridMetaTable.load_vcat(mut tbl: RsGridMetaTable, vcat_raw: [u8]) -> u32 {
+    let total: u64 = vcat_raw.len()
+    if total < RGR_VCAT_HEADER_BYTES {
+        return 0u32
+    }
+    let .Some(magic) = prim.read_u32_le(vcat_raw, 0u64) else { return 0u32 }
+    let .Some(version) = prim.read_u16_le(vcat_raw, 4u64) else { return 0u32 }
+    let .Some(flags) = prim.read_u16_le(vcat_raw, 6u64) else { return 0u32 }
+    let .Some(entry_count) = prim.read_u32_le(vcat_raw, 8u64) else { return 0u32 }
+    let .Some(declared_total) = prim.read_u32_le(vcat_raw, 12u64) else { return 0u32 }
+    if magic != RGR_VCAT_MAGIC || version != RGR_VCAT_VERSION || flags != 0u16 || declared_total.to_u64() != total {
+        return 0u32
+    }
+    let body_bytes: u64 = total - RGR_VCAT_HEADER_BYTES
+    if entry_count.to_u64() > body_bytes / RGR_VCAT_ENTRY_HEADER_BYTES {
+        return 0u32
+    }
+    // Validate whole catalog before mutating `tbl`.
+    let pos: u64 = RGR_VCAT_HEADER_BYTES
+    let i: u32 = 0u32
+    while i < entry_count {
+        if total - pos < RGR_VCAT_ENTRY_HEADER_BYTES {
+            return 0u32
+        }
+        let .Some(kind) = prim.read_u8(vcat_raw, pos) else { return 0u32 }
+        if kind != RGR_VCAT_KIND_ITEM && kind != RGR_VCAT_KIND_FLUID {
+            return 0u32
+        }
+        let .Some(id_len_u16) = prim.read_u16_le(vcat_raw, pos + 2u64) else { return 0u32 }
+        let .Some(name_len_u16) = prim.read_u16_le(vcat_raw, pos + 4u64) else { return 0u32 }
+        let .Some(tab_len_u16) = prim.read_u16_le(vcat_raw, pos + 6u64) else { return 0u32 }
+        let .Some(id_hash) = prim.read_u64_le(vcat_raw, pos + 12u64) else { return 0u32 }
+        let id_len: u64 = id_len_u16.to_u64()
+        let name_len: u64 = name_len_u16.to_u64()
+        let tab_len: u64 = tab_len_u16.to_u64()
+        if id_len == 0u64 || id_hash == 0u64 {
+            return 0u32
+        }
+        pos += RGR_VCAT_ENTRY_HEADER_BYTES
+        let str_total: u64 = id_len + name_len + tab_len
+        if total - pos < str_total {
+            return 0u32
+        }
+        let id_slice: [u8] = vcat_raw[pos..pos + id_len]
+        if !std.bytes.is_valid_utf8(id_slice) || id_hash != prim.id_hash_full(id_slice) {
+            return 0u32
+        }
+        let name_slice: [u8] = vcat_raw[pos + id_len..pos + id_len + name_len]
+        let tab_slice: [u8] = vcat_raw[pos + id_len + name_len..pos + str_total]
+        if !std.bytes.is_valid_utf8(name_slice) || !std.bytes.is_valid_utf8(tab_slice) {
+            return 0u32
+        }
+        pos += str_total
+        i += 1u32
+    }
+    if pos != total {
+        return 0u32
+    }
+    let added: u32 = 0u32
+    let empty_tags: [str; 1] = [""]
+    pos = RGR_VCAT_HEADER_BYTES
+    i = 0u32
+    while i < entry_count {
+        let kind: u8 = vcat_raw[pos]
+        let id_len: u64 = (prim.read_u16_le(vcat_raw, pos + 2u64) ?? 0u16).to_u64()
+        let name_len: u64 = (prim.read_u16_le(vcat_raw, pos + 4u64) ?? 0u16).to_u64()
+        let tab_len: u64 = (prim.read_u16_le(vcat_raw, pos + 6u64) ?? 0u16).to_u64()
+        let id_hash: u64 = prim.read_u64_le(vcat_raw, pos + 12u64) ?? 0u64
+        pos += RGR_VCAT_ENTRY_HEADER_BYTES
+        let id_slice: [u8] = vcat_raw[pos..pos + id_len]
+        let name_slice: [u8] = vcat_raw[pos + id_len..pos + id_len + name_len]
+        pos += id_len + name_len + tab_len
+        let ck_kind: u8 = if kind == RGR_VCAT_KIND_FLUID { content.RES_KIND_FLUID } else { content.RES_KIND_ITEM }
+        let ck: content.CanonicalKey = content.CanonicalKey.new(ck_kind, id_hash)
+        let base_bits: u64 = content.canonical_to_resource_key_bits(ck, 0u32) ?? 0u64
+        let keep_existing: bool = if base_bits != 0u64 {
+            match tbl.by_base_bits.get_cloned(base_bits) {
+                .Some(ri) => {
+                    let ru: u64 = ri.to_u64()
+                    ru < tbl.records.len() && tbl.records[ru].full_id.len() > 0u64 && tbl.records[ru].name.len() > 0u64
+                },
+                .None => false,
+            }
+        } else {
+            false
+        }
+        if !keep_existing {
+            let (ns, path, full_s): (str, str, str) = rgr_split_ns_path(id_slice)
+            let disp: str = if name_len > 0u64 {
+                std.text.from_utf8_lossy(name_slice)
+            } else {
+                rgr_humanize_path(path)
+            }
+            let tip: str = full_s.clone()
+            let _: u32 = RsGridMetaTable.upsert(mut tbl, ck, full_s, disp, ns, empty_tags[0u64..0u64], tip)
+            added += 1u32
+        }
+        i += 1u32
+    }
+    added
+}
 /// Re-resolves localized display names and optional tooltip strings for every existing record
 /// in `tbl` using a validated `MLC2` v2 blob and `locale`. Returns updated record count.
 pub fn RsGridMetaTable.load_mloc2(mut tbl: RsGridMetaTable, mloc_raw: [u8], locale: str) -> u32 {
@@ -1020,15 +1131,271 @@ priv fn mode_accepts_key(mode: GridViewMode, key_bits: u64) -> bool {
     }
 }
 
+priv fn rgr_norm_search_byte(b: u8) -> u8 {
+    let lo: u8 = prim.ascii_lower_byte(b)
+    if lo == '_' || lo == '-' { ' ' } else { lo }
+}
+
+priv fn rgr_contains_ascii_ci(hay: str, needle: str, norm_sep: bool) -> bool {
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 {
+        return true
+    }
+    let hb: [u8] = hay
+    let hlen: u64 = hb.len()
+    if nlen > hlen {
+        return false
+    }
+    let limit: u64 = hlen - nlen + 1u64
+    let i: u64 = 0u64
+    while i < limit {
+        let ok: bool = true
+        let j: u64 = 0u64
+        while j < nlen {
+            let ca: u8 = if norm_sep { rgr_norm_search_byte(hb[i + j]) } else { prim.ascii_lower_byte(hb[i + j]) }
+            let cb: u8 = if norm_sep { rgr_norm_search_byte(nb[j]) } else { prim.ascii_lower_byte(nb[j]) }
+            if ca != cb {
+                ok = false
+                break
+            }
+            j += 1u64
+        }
+        if ok {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rgr_entry_matches_parsed(
+    meta: RsGridMetaTable,
+    entry: storage.GridEntry,
+    full_id: str,
+    label: str,
+    parsed: storage.GridQuery,
+) -> bool {
+    let cn: u64 = parsed.clauses.len()
+    if cn == 0u64 {
+        return true
+    }
+    let ci: u64 = 0u64
+    while ci < cn {
+        let tn: u64 = parsed.clauses[ci].terms.len()
+        let clause_ok: bool = true
+        let ti: u64 = 0u64
+        while ti < tn {
+            let term: storage.QueryTerm = parsed.clauses[ci].terms[ti]
+            let hit: bool = match term.kind {
+                .Name => rgr_contains_ascii_ci(entry.name, term.text, false)
+                    || rgr_contains_ascii_ci(entry.name, term.text, true)
+                    || (full_id.len() > 0u64 && rgr_contains_ascii_ci(full_id, term.text, false))
+                    || (label.len() > 0u64
+                        && (rgr_contains_ascii_ci(label, term.text, false)
+                            || rgr_contains_ascii_ci(label, term.text, true))),
+                .ResourceId => full_id.len() > 0u64 && rgr_contains_ascii_ci(full_id, term.text, false),
+                .Mod => storage.matches_mod_query(entry.mod_id, "", term.text),
+                .Tooltip => rgr_contains_ascii_ci(entry.tooltip, term.text, false),
+                .Tag => {
+                    let found: bool = false
+                    let ki: u64 = 0u64
+                    while ki < entry.tags.len() {
+                        if rgr_contains_ascii_ci(entry.tags[ki], term.text, false) {
+                            found = true
+                            break
+                        }
+                        ki += 1u64
+                    }
+                    found
+                },
+                _ => false,
+            }
+            let _ = meta
+            if if term.negated { hit } else { !hit } {
+                clause_ok = false
+                break
+            }
+            ti += 1u64
+        }
+        if clause_ok {
+            return true
+        }
+        ci += 1u64
+    }
+    false
+}
+
+priv fn rgr_query_needs_id_scan(parsed: storage.GridQuery) -> bool {
+    let ci: u64 = 0u64
+    while ci < parsed.clauses.len() {
+        let ti: u64 = 0u64
+        while ti < parsed.clauses[ci].terms.len() {
+            let t: storage.QueryTerm = parsed.clauses[ci].terms[ti]
+            if t.kind == .ResourceId {
+                return true
+            }
+            if t.kind == .Name {
+                let b: [u8] = t.text
+                let k: u64 = 0u64
+                while k < b.len() {
+                    if b[k] == ':' || b[k] == '_' {
+                        return true
+                    }
+                    k += 1u64
+                }
+            }
+            ti += 1u64
+        }
+        ci += 1u64
+    }
+    false
+}
+
+priv fn rgr_meta_full_id(meta: RsGridMetaTable, key_bits: u64) -> str {
+    if key_bits == 0u64 || meta.records.len() == 0u64 {
+        return ""
+    }
+    let base: u64 = resource.key_base(resource.key_from_bits(key_bits)).bits
+    if meta.by_base_bits.get_cloned(base) is .Some(ri) {
+        let ru: u64 = ri.to_u64()
+        if ru < meta.records.len() {
+            return meta.records[ru].full_id.clone()
+        }
+    }
+    if meta.by_id_hash.get_cloned(key_bits) is .Some(ri) {
+        let ru: u64 = ri.to_u64()
+        if ru < meta.records.len() {
+            return meta.records[ru].full_id.clone()
+        }
+    }
+    ""
+}
+
+priv fn rgr_cmp_ascii_ci(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let n: u64 = if ab.len() < bb.len() { ab.len() } else { bb.len() }
+    let i: u64 = 0u64
+    while i < n {
+        let ca: u8 = prim.ascii_lower_byte(ab[i])
+        let cb: u8 = prim.ascii_lower_byte(bb[i])
+        if ca < cb { return -1i32 }
+        if ca > cb { return 1i32 }
+        i += 1u64
+    }
+    if ab.len() < bb.len() { -1i32 } else if ab.len() > bb.len() { 1i32 } else { 0i32 }
+}
+
+priv fn rgr_sort_visible_rows(
+    entries: [storage.GridEntry],
+    mut rows: Vec<u32>,
+    sort_key: storage.SortKey,
+    sort_dir: storage.SortDir,
+) {
+    let sl = rows.view_of_mut()
+    std.slice.sort_by(mut sl, |a: u32, b: u32| -> Ordering {
+        let ea: storage.GridEntry = entries[a.to_u64()]
+        let eb: storage.GridEntry = entries[b.to_u64()]
+        let c: i32 = match sort_key {
+            .Count => if ea.count < eb.count { -1i32 } else if ea.count > eb.count { 1i32 } else { 0i32 },
+            .Name => rgr_cmp_ascii_ci(ea.name, eb.name),
+            .Id => if ea.id < eb.id { -1i32 } else if ea.id > eb.id { 1i32 } else if ea.key_bits < eb.key_bits { -1i32 } else if ea.key_bits > eb.key_bits { 1i32 } else { 0i32 },
+            .Mod => rgr_cmp_ascii_ci(ea.mod_id, eb.mod_id),
+            .Recent => if ea.recent_tick < eb.recent_tick { -1i32 } else if ea.recent_tick > eb.recent_tick { 1i32 } else { 0i32 },
+        }
+        let dir_c: i32 = match sort_dir {
+            .Asc => c,
+            .Desc => -c,
+        }
+        let final_c: i32 = if dir_c != 0i32 {
+            dir_c
+        } else if ea.key_bits < eb.key_bits {
+            -1i32
+        } else if ea.key_bits > eb.key_bits {
+            1i32
+        } else if a < b {
+            -1i32
+        } else if a > b {
+            1i32
+        } else {
+            0i32
+        }
+        if final_c < 0i32 { Ordering.Less } else if final_c > 0i32 { Ordering.Greater } else { Ordering.Equal }
+    })
+}
+
+/// Evaluates grid search `query` against a single item/craftable identified by `key_bits`,
+/// optional `canonical_id`, and optional display `label` using `meta` for name, mod, tag,
+/// tooltip, and resource ID resolution.
+pub fn rs_grid_query_matches_key(
+    meta: RsGridMetaTable,
+    key_bits: u64,
+    canonical_id: str,
+    label: str,
+    query: str,
+) -> bool {
+    if query.len() == 0u64 {
+        return true
+    }
+    let parsed: storage.GridQuery = storage.parse_query(query)
+    if parsed.clauses.len() == 0u64 {
+        return true
+    }
+    let entry: storage.GridEntry = rgr_build_grid_entry(meta, key_bits, 0i64, 0u64)
+    let full_id: str = if canonical_id.len() > 0u64 {
+        canonical_id.clone()
+    } else {
+        rgr_meta_full_id(meta, key_bits)
+    }
+    if entry.mod_id.len() == 0u64 && full_id.len() > 0u64 {
+        let fb: [u8] = full_id
+        let (ns, path, _): (str, str, str) = rgr_split_ns_path(fb)
+        entry.mod_id = move ns
+        if label.len() == 0u64 && (entry.name.len() == 0u64 || entry.name.starts_with("item_")) {
+            entry.name = rgr_humanize_path(path)
+        }
+    }
+    if label.len() > 0u64 && (entry.name.len() == 0u64 || entry.name.starts_with("item_")) {
+        entry.name = label.clone()
+    }
+    rgr_entry_matches_parsed(meta, entry, full_id, label, parsed)
+}
+
 /// Rebuilds `name_index` if dirty, parses `query`, delegates filtering/sorting to
-/// `storage.sort_and_filter_into`, and compacts `visible_rows` according to `view_mode` and
-/// `craft_view_mode` (keeping `count == 0` craftable rows visible in `All` and `Craftables`).
+/// `storage.sort_and_filter_into` (also matching canonical resource IDs and `&id` / `_` tokens
+/// via `view.meta`), and compacts `visible_rows` according to `view_mode` and `craft_view_mode`
+/// (keeping `count == 0` craftable rows visible in `All` and `Craftables`).
 pub fn GridView.search_and_sort(mut view: GridView) {
     if view.index_dirty {
         view.name_index = storage.build_name_index(view.entries.view_of())
         view.index_dirty = false
     }
     let parsed: storage.GridQuery = storage.parse_query(view.query)
+    let do_id_scan: bool = parsed.clauses.len() > 0u64
+        && (view.entries.len() <= 4096u64 || rgr_query_needs_id_scan(parsed))
+    if do_id_scan {
+        view.visible_rows.clear()
+        let ei: u64 = 0u64
+        while ei < view.entries.len() {
+            let cnt: i64 = view.entries[ei].count
+            let is_craft: bool = ei < view.craftable_flags.len() && view.craftable_flags[ei]
+            let vis_ok: bool = match view.craft_view_mode {
+                .All => cnt > 0i64 || is_craft,
+                .Craftables => is_craft,
+                .NonCraftables => cnt > 0i64 && !is_craft,
+            }
+            if vis_ok && mode_accepts_key(view.view_mode, view.entries[ei].key_bits) {
+                let fid: str = rgr_meta_full_id(view.meta, view.entries[ei].key_bits)
+                if rgr_entry_matches_parsed(view.meta, view.entries[ei], fid, "", parsed) {
+                    view.visible_rows.push(ei.to_u32())
+                }
+            }
+            ei += 1u64
+        }
+        rgr_sort_visible_rows(view.entries.view_of(), mut view.visible_rows, view.sort_key, view.sort_dir)
+        return
+    }
     storage.sort_and_filter_into(
         view.entries.view_of(),
         view.name_index,
