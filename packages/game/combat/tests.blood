@@ -845,3 +845,74 @@ test "audit_attr_bounds_feather_falling_and_eval_inf" {
     assert res5.final_hp_dmg == 0.0f32
     assert approx_f32(bypass_m.final_hp_dmg, 100.0f32, 1.0e-5f32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_combat_edge_sweep() -> (f32, u32, u32) {
+    let neg_zero: f32 = -0.0f32
+    let m0: MitigationResult = mitigate_damage(neg_zero, 20.0f32, 12.0f32, 16u32, 2u32, 100u64, 10u64, 0.5f32, false, false, false)
+    let em: EffectMap = EffectMap.new()
+    let _: bool = em.apply(ActiveEffect {
+        id: EFFECT_ABSORPTION,
+        amplifier: 1u8,
+        duration_ticks: 20i32,
+        ambient: false,
+        show_particles: true,
+    })
+    let exp0: u32 = em.tick_step(10i32)
+    let exp1: u32 = em.tick_step(10i32)
+    (m0.final_hp_dmg, exp0, exp1)
+}
+
+test "audit_absorption_uncurable_and_inf_cancel_edges" {
+    let (z_dmg, e0, e1) = zero_alloc_combat_edge_sweep()
+    assert z_dmg == 0.0f32 && e0 == 0u32 && e1 == 1u32
+
+    // Negative-zero raw damage yields canonical +0.0 without consuming shield energy or armor.
+    let mz: MitigationResult = mitigate_damage(-0.0f32, 20.0f32, 12.0f32, 10u32, 1u32, 500u64, 5u64, 1.0f32, false, false, false)
+    assert mz.final_hp_dmg == 0.0f32 && mz.energy_consumed_fe == 0u64 && mz.armor_dmg == 0u32
+
+    // Radiation-style uncurable effect retains uncurable flag across equal-amplifier curable refresh.
+    let em: EffectMap = EffectMap.new()
+    let rad_id: u16 = 250u16
+    assert em.apply_uncurable(ActiveEffect {
+        id: rad_id,
+        amplifier: 0u8,
+        duration_ticks: 100i32,
+        ambient: false,
+        show_particles: true,
+    })
+    assert em.apply(ActiveEffect {
+        id: rad_id,
+        amplifier: 0u8,
+        duration_ticks: 200i32,
+        ambient: false,
+        show_particles: true,
+    })
+    assert em.apply(ActiveEffect {
+        id: EFFECT_ABSORPTION,
+        amplifier: 0u8,
+        duration_ticks: 50i32,
+        ambient: false,
+        show_particles: true,
+    })
+    assert em.clear_curable() == 1u32
+    assert em.count() == 1u32
+    assert em.get_amp(rad_id) == .Some(0u8)
+    assert em.get_amp(EFFECT_ABSORPTION) == .None
+
+    // Cancelling +1e308 and -1e308 MultiplyBase/Add modifiers must never leak NaN or Inf.
+    let st: AttributeStack = AttributeStack.new()
+    assert st.apply(.AttackDmg, .Add, 1.0e308f64)
+    assert st.apply(.AttackDmg, .Add, 1.0e308f64)
+    assert st.apply(.AttackDmg, .Add, -1.0e308f64)
+    assert st.apply(.AttackDmg, .Add, -1.0e308f64)
+    assert st.apply(.AttackDmg, .MultiplyTotal, -1.0f64)
+    let ev: f32 = st.eval(.AttackDmg)
+    assert std.f32.is_finite(ev) && ev == 0.0f32
+
+    let aset: AttributeSet = AttributeSet.new(10.0f64, 0.0f64, 100.0f64)
+    assert aset.add_modifier(1u32, .MultiplyBase, 1.0e308f64)
+    assert aset.add_modifier(2u32, .MultiplyBase, -1.0e308f64)
+    let av: f64 = aset.value()
+    assert std.f64.is_finite(av) && av >= 0.0f64 && av <= 100.0f64
+}

@@ -1827,3 +1827,87 @@ test "audit_mutf8_nul_symmetry_and_count_mismatch" {
     lit_doc.nodes[lit_reg.to_u64()].count = 0u32
     assert sf_litematic_doc_err(lit_doc, 64u64) == .Some(SchemError.BadDimensions)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_schem_oob_probe(s: Schematic, longs: [i64]) -> u64 {
+    let v0: u64 = Schematic.get(s, 0u16, 0u16, 0u16).to_u64()
+    let v_oob: u64 = Schematic.get(s, 65535u16, 65535u16, 65535u16).to_u64()
+    let u_bad0: u64 = unpack_litematic_bits(longs, 0u32, 0u64).to_u64()
+    let u_bad33: u64 = unpack_litematic_bits(longs, 33u32, 0u64).to_u64()
+    let u_max: u64 = unpack_litematic_bits(longs, 5u32, 0xFFFF_FFFF_FFFF_FFFFu64).to_u64()
+    Schematic.voxel_count(s) + v0 + v_oob + u_bad0 + u_bad33 + u_max + litematic_bits_per_entry(5u64).to_u64()
+}
+
+test "audit_litematic_tile_entity_i64_shift_clamp_and_zero_limit" {
+    // Shifted Litematica sub-volume with TAG_LONG i64::MAX / i64::MIN TileEntity coords must
+    // saturate and clamp to i32::MAX / i32::MIN rather than overflowing i64 on addition.
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let r: u32 = doc.root
+    let _: u32 = doc.put_int(r, "Version", 6i32)
+    let meta: u32 = doc.new_compound()
+    let enc: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(enc, "x", 2i32)
+    let _: u32 = doc.put_int(enc, "y", 2i32)
+    let _: u32 = doc.put_int(enc, "z", 2i32)
+    let _: bool = doc.put_child(meta, "EnclosingSize", enc)
+    let _: bool = doc.put_child(r, "Metadata", meta)
+
+    let sub: u32 = doc.new_compound()
+    let pos: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(pos, "x", 1i32)
+    let _: u32 = doc.put_int(pos, "y", 1i32)
+    let _: u32 = doc.put_int(pos, "z", 1i32)
+    let _: bool = doc.put_child(sub, "Position", pos)
+    let sz: u32 = doc.new_compound()
+    let _: u32 = doc.put_int(sz, "x", 1i32)
+    let _: u32 = doc.put_int(sz, "y", 1i32)
+    let _: u32 = doc.put_int(sz, "z", 1i32)
+    let _: bool = doc.put_child(sub, "Size", sz)
+
+    let pal: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let pe: u32 = doc.new_compound()
+    let _: u32 = doc.put_string(pe, "Name", "minecraft:stone")
+    let _: bool = doc.list_push(pal, pe)
+    let _: bool = doc.put_child(sub, "BlockStatePalette", pal)
+    let states: [i64; 1] = [0i64]
+    let _: u32 = doc.put_long_array(sub, "BlockStates", states)
+
+    let tes: u32 = doc.new_list(nbt.TAG_COMPOUND)
+    let te: u32 = doc.new_compound()
+    let _: u32 = doc.put_long(te, "x", std.i64.MAX)
+    let _: u32 = doc.put_long(te, "y", std.i64.MAX)
+    let _: u32 = doc.put_long(te, "z", std.i64.MIN)
+    let _: u32 = doc.put_string(te, "id", "minecraft:chest")
+    let _: bool = doc.list_push(tes, te)
+    let _: bool = doc.put_child(sub, "TileEntities", tes)
+
+    let regs: u32 = doc.new_compound()
+    let _: bool = doc.put_child(regs, "Shifted", sub)
+    let _: bool = doc.put_child(r, "Regions", regs)
+
+    let decoded: Schematic = decode_litematic_doc(doc, 16u64)?
+    assert decoded.block_entities.len() == 1u64
+    assert decoded.block_entities[0u64].x == 2147483647i32
+    assert decoded.block_entities[0u64].y == 2147483647i32
+    assert decoded.block_entities[0u64].z == -2147483647i32 - 1i32
+
+    // max_voxels = 0 rejects any non-empty schematic across all codecs.
+    let v2: Vec<u8> = encode_sponge_v2(decoded)
+    let st: Vec<u8> = encode_structure_nbt(decoded)
+    let lt: Vec<u8> = encode_litematic(decoded)
+    assert (try decode_sponge(v2.view_of(), 0u64)) is .Err(SchemError.TooLarge)
+    assert (try decode_structure_nbt(st.view_of(), 0u64)) is .Err(SchemError.TooLarge)
+    assert (try decode_litematic(lt.view_of(), 0u64)) is .Err(SchemError.TooLarge)
+    assert (try decode_schematic_auto(v2.view_of(), 0u64)) is .Err(SchemError.TooLarge)
+
+    // Empty and truncated raw/gzip/zlib headers fail cleanly with NbtErr.
+    let empty_raw: [u8; 0] = []
+    let trunc_gz: [u8; 3] = [0x1Fu8, 0x8Bu8, 0x08u8]
+    let trunc_zl: [u8; 2] = [0x78u8, 0x9Cu8]
+    assert (try decode_schematic_auto(empty_raw, 64u64)) is .Err(SchemError.NbtErr)
+    assert (try decode_schematic_auto(trunc_gz, 64u64)) is .Err(SchemError.NbtErr)
+    assert (try decode_schematic_auto(trunc_zl, 64u64)) is .Err(SchemError.NbtErr)
+
+    let probe: u64 = zero_alloc_schem_oob_probe(decoded, states)
+    assert probe == 11u64
+}
