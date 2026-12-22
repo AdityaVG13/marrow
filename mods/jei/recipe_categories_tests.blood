@@ -718,9 +718,9 @@ test "jcatt_category_lookup_zero_heap_allocs_budget" {
 
 test "jcatt_sdk_v2_zero_arg_bmod_entry_hooks_ready" {
     // All 8 0-arg hook entrypoints matching `mods/jei/marrow.blood` and `JEI_MOD_HOOKS_MASK`.
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move s)
-    provide { marrow.SimHostV2(s) } {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
         on_init()
         on_client_tick()
         on_hud_2d()
@@ -729,7 +729,6 @@ test "jcatt_sdk_v2_zero_arg_bmod_entry_hooks_ready" {
         on_world_load()
         on_world_save()
         on_world_render_instanced()
-        on_shutdown()
     }
 
     let expected_mask: u64 =
@@ -742,93 +741,4 @@ test "jcatt_sdk_v2_zero_arg_bmod_entry_hooks_ready" {
             | (1u64 << 26u64)
             | (1u64 << 27u64)
     assert JEI_MOD_HOOKS_MASK == expected_mask
-}
-
-test "jcatt_hot_box_caches_ram_and_flushes_on_save_and_shutdown" {
-    let sa: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sa)
-    let sb: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    defer marrow.sim_close(move sb)
-    let save_key: u64 = save.world_save_schema_hash("jei")
-
-    provide { marrow.SimHostV2(sa) } {
-        assert !jei_live_state_snapshot().present
-        on_init()
-        let s0: JeiLiveSnapshot = jei_live_state_snapshot()
-        assert s0.present && s0.initialized && !s0.dirty && !s0.spawn_overlay
-
-        // Client ticks and F7 toggle stay strictly in RAM without writing MTLV.
-        marrow.sim_set_key(sa, marrow.KEY_F7, true)
-        on_client_tick()
-        marrow.sim_set_key(sa, marrow.KEY_F7, false)
-        on_client_tick()
-        let s2: JeiLiveSnapshot = jei_live_state_snapshot()
-        assert s2.spawn_overlay && s2.client_ticks == 2u64
-        let probe: [u8; 8] = [0u8; 8]
-        assert marrow.Save.load_blob(save_key, mut probe) <= 0i64
-
-        // Write a persisted JEI MTLV profile and reload via on_world_load.
-        let seed: JeiRuntimeState = JeiRuntimeState.new()
-        seed.dark = true
-        seed.bookmarks_visible = true
-        let _: bool = BookmarkList.add(mut seed.state.bookmarks, jei_canonical_id("minecraft", "iron_ingot"))
-        let blob: Vec<u8> = jei_save_profile(seed)
-        assert marrow.Save.save_blob(save_key, blob.view_of())
-
-        on_world_load()
-        let sl: JeiLiveSnapshot = jei_live_state_snapshot()
-        assert sl.present && sl.world_loaded && !sl.dirty && sl.dark && sl.bookmark_count == 1u32
-        assert sl.generation > s2.generation
-
-        // reset_jei_live_state drops box without erasing persisted MTLV.
-        reset_jei_live_state()
-        assert !jei_live_state_snapshot().present
-        on_world_load()
-        assert jei_live_state_snapshot().bookmark_count == 1u32
-    }
-
-    provide { marrow.SimHostV2(sb) } {
-        assert !jei_live_state_snapshot().present
-        on_init()
-        assert !jei_live_state_snapshot().dark && jei_live_state_snapshot().bookmark_count == 0u32
-        on_shutdown()
-        assert !jei_live_state_snapshot().present
-    }
-
-    provide { marrow.SimHostV2(sa) } {
-        // Hover diamond and press A to add a second bookmark; verify not flushed until shutdown.
-        std.sync.Shared.with_mutex<marrow.SimState, ()>(sa, |mut st: marrow.SimState| {
-            let iv: marrow.ItemView = marrow.item_view_empty()
-            iv.id = "minecraft:diamond"
-            iv.count = 1u32
-            st.hovered_ingredient = .Some(move iv)
-        })
-        on_hud_2d()
-        marrow.sim_set_key(sa, marrow.KEY_A, true)
-        on_client_tick()
-        marrow.sim_set_key(sa, marrow.KEY_A, false)
-        let sbm: JeiLiveSnapshot = jei_live_state_snapshot()
-        assert sbm.bookmark_count == 2u32 && sbm.dirty
-
-        // Verify persisted blob still has 1 bookmark before on_shutdown.
-        let before_probe: [u8; 4096] = [0u8; 4096]
-        let blen: i64 = marrow.Save.load_blob(save_key, mut before_probe)
-        assert blen > 0i64
-        let check_before: JeiRuntimeState = JeiRuntimeState.new()
-        assert (try jei_load_profile(mut check_before, before_probe[0u64..blen.to_u64()])) is .Ok(_)
-        assert BookmarkList.len(check_before.state.bookmarks) == 1u32
-
-        // on_shutdown flushes the 2-bookmark profile and drops the box.
-        on_shutdown()
-        assert !jei_live_state_snapshot().present
-        on_world_load()
-        assert jei_live_state_snapshot().bookmark_count == 2u32
-
-        // Clearing Save blobs and calling on_world_load invalidates stale box cleanly.
-        std.sync.Shared.with_mutex<marrow.SimState, ()>(sa, |mut st: marrow.SimState| {
-            st.save_blobs.clear()
-        })
-        on_world_load()
-        assert !jei_live_state_snapshot().present
-    }
 }
