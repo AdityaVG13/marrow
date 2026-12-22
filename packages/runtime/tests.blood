@@ -5462,3 +5462,647 @@ test "w5_rt_glue_preload_cap_and_finish_checked_overflow" {
         assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 100_000u64) == QUERY_STATUS_TOO_LARGE
     }
 }
+
+// ---------------------------------------------------------------------------
+// W6 runtime GL, state telemetry, key casing, and icon-baker regression tests
+// ---------------------------------------------------------------------------
+
+priv fn test_w6_mock_call_len(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        st.call_log.len()
+    })
+}
+
+priv fn test_w6_mock_count_tag(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    tag: gl_api.GlCallTag,
+) -> u64 {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == tag {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
+    })
+}
+
+priv fn test_w6_split_http(resp: [u8]) -> (str, str) {
+    let .Some(he) = find_http_header_end(resp) else {
+        return ("", "")
+    }
+    (bytes_to_str(resp[0u64..he]), bytes_to_str(resp[(he + 4u64)..resp.len()]))
+}
+
+priv fn test_w6_header_content_length(hdrs: str) -> Option<u64> {
+    let raw: [u8] = hdrs
+    let i: u64 = 0u64
+    let n: u64 = raw.len()
+    while i <= n {
+        let e: u64 = i
+        while e + 1u64 < n && !(raw[e] == 13u8 && raw[e + 1u64] == 10u8) {
+            e += 1u64
+        }
+        if e + 1u64 >= n {
+            e = n
+        }
+        let line: [u8] = raw[i..e]
+        if bytes_starts_with_icase(line, "content-length:") {
+            let p: u64 = 15u64
+            while p < line.len() && line[p] == ' ' {
+                p += 1u64
+            }
+            let val: u64 = 0u64
+            let digits: u64 = 0u64
+            while p < line.len() && line[p] >= '0' && line[p] <= '9' {
+                val = val * 10u64 + (line[p] - '0').to_u64()
+                digits += 1u64
+                p += 1u64
+            }
+            if digits > 0u64 {
+                return .Some(val)
+            }
+        }
+        if e >= n {
+            break
+        }
+        i = e + 2u64
+    }
+    .None
+}
+
+priv fn test_w6_str_index_of(hay: str, needle: str) -> Option<u64> {
+    let h: [u8] = hay
+    let n: [u8] = needle
+    if n.len() == 0u64 {
+        return .Some(0u64)
+    }
+    if h.len() < n.len() {
+        return .None
+    }
+    let lim: u64 = h.len() - n.len()
+    let i: u64 = 0u64
+    while i <= lim {
+        let j: u64 = 0u64
+        while j < n.len() && h[i + j] == n[j] {
+            j += 1u64
+        }
+        if j == n.len() {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn test_w6_write_identity_mat4(f_addr: u64, off: u64) needs { sys.SysC } {
+    let m: [u8; 64] = [0u8; 64]
+    wire.put_f32_le(mut m, 0u64, 1.0f32)
+    wire.put_f32_le(mut m, 20u64, 1.0f32)
+    wire.put_f32_le(mut m, 40u64, 1.0f32)
+    wire.put_f32_le(mut m, 60u64, 1.0f32)
+    sys.SysC.msys_mem_write(f_addr + off, m)
+}
+
+priv fn test_w6_write_f64_le(addr: u64, v: f64) needs { sys.SysC } {
+    let b: [u8; 8] = [0u8; 8]
+    wire.put_f64_le(mut b, 0u64, v)
+    sys.SysC.msys_mem_write(addr, b)
+}
+
+priv fn test_w6_build_single_quad_mmdl(key: u64) -> Vec<u8> {
+    let mmdl: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    mmdl.push_u32_le(CLOT_MMDL_MAGIC)
+    mmdl.push_u32_le(1u32)
+    mmdl.push_u32_le(1u32)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u64_le(key)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u32_le(0u32)
+    mmdl.push_u16_le(1u16)
+    mmdl.push_u16_le(0xFFFFu16)
+    mmdl.push_u16_le(0u16)
+    mmdl.push_byte(0u8)
+    mmdl.push_byte(0u8)
+    let qbuf: [u8; 32] = [0u8; 32]
+    let q: gpu.MmdlQuad = gpu.MmdlQuad {
+        v_packed: [
+            gpu.icon_pack_mmdl_vertex(0.0f32, 1.0f32, 0.0f32, 0u8),
+            gpu.icon_pack_mmdl_vertex(0.0f32, 1.0f32, 1.0f32, 1u8),
+            gpu.icon_pack_mmdl_vertex(1.0f32, 1.0f32, 1.0f32, 2u8),
+            gpu.icon_pack_mmdl_vertex(1.0f32, 1.0f32, 0.0f32, 3u8),
+        ],
+        uv_unorm16: [0u16, 0u16, 65535u16, 65535u16],
+        oct_normal: 0u16,
+        tex_id: 0u16,
+        cull_face: 0xFFu8,
+        tint_idx: 0xFFu8,
+        emissive: 0u8,
+        uv_rot_flags: 0u8,
+    }
+    assert gpu.write_mmdl_quad_le(mut qbuf, 0u64, q)
+    mmdl.push_bytes(qbuf)
+    mmdl.into_vec()
+}
+
+test "w6_get_state_telemetry_abi_hash_and_dropped_commands" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let tok: str = "secret-token-w6-state"
+            let port: u32 = 43211u32
+            let cmd_addr: u64 = RtC.mrt_alloc_zero(wire.CMD_RING_BYTES)
+            defer RtC.mrt_free(cmd_addr)
+            // Full legacy ring (write=8, read=16 -> zero free bytes for an 8B header).
+            raw_write_u64(cmd_addr + wire.RING_WRITE_OFF, 8u64)
+            raw_write_u64(cmd_addr + wire.RING_READ_OFF, 16u64)
+
+            let core: RuntimeCore = RuntimeCore.new()
+            let mods: BuiltinMods = BuiltinMods.new()
+            let ctx: ui.UiContext = ui.UiContext.new()
+            core.agent = agent.new_offline("", "1.21.1", tok, port)
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_CMD_RING_ADDR, cmd_addr)
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 7u64)
+
+            let req: Vec<u8> = test_http_req("GET", "/state", tok, port, "")
+            let .Some(resp0) = dispatch_agent_http(mut core, mut ctx, 1i32, req.view_of()) else {
+                assert false
+                return
+            }
+            let (hdr0, body0): (str, str) = test_w6_split_http(resp0.view_of())
+            assert hdr0.starts_with("HTTP/1.1 200 ")
+            assert test_w6_header_content_length(hdr0) == .Some(body0.len())
+
+            let expected_hex: str = wire.format_abi_hash_hex(wire.ABI_SCHEMA_HASH)
+            let parsed_ok0: bool = try {
+                let c: std.json.Cursor = std.json.Cursor.new(body0)
+                c.field("protocol")?.as_u64()? == agent.PROTOCOL_VERSION.to_u64()
+                    && c.field("frame")?.as_u64()? == 7u64
+                    && !c.field("tracing")?.as_bool()?
+                    && c.field("abi_schema_hash")?.as_str()? == expected_hex
+                    && c.field("dropped_commands")?.as_u64()? == 0u64
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            assert parsed_ok0
+
+            // Existing fields and relative order stay intact ahead of appended telemetry keys.
+            let .Some(pos_proto) = test_w6_str_index_of(body0, "\"protocol\":") else { assert false; return }
+            let .Some(pos_trace) = test_w6_str_index_of(body0, "\"tracing\":") else { assert false; return }
+            let .Some(pos_abi) = test_w6_str_index_of(body0, "\"abi_schema_hash\":") else { assert false; return }
+            let .Some(pos_drop) = test_w6_str_index_of(body0, "\"dropped_commands\":") else { assert false; return }
+            assert pos_proto < pos_trace && pos_trace < pos_abi && pos_abi < pos_drop
+
+            // Trigger 2 drops on the full legacy command ring and re-query GET /state.
+            core.agent.pending_cmds.push("/say one")
+            core.agent.pending_cmds.push("two")
+            assert !drain_agent_actions(mut core, mut mods)
+            assert core.cmd_ring_dropped == 2u64
+
+            let .Some(resp1) = dispatch_agent_http(mut core, mut ctx, 2i32, req.view_of()) else {
+                assert false
+                return
+            }
+            let (hdr1, body1): (str, str) = test_w6_split_http(resp1.view_of())
+            assert test_w6_header_content_length(hdr1) == .Some(body1.len())
+            let dropped1: u64 = try {
+                std.json.Cursor.new(body1).field("dropped_commands")?.as_u64()?
+            } catch {
+                std.json.Bad { .. } => 999u64,
+            }
+            assert dropped1 == 2u64
+
+            // Query string GET /state?v=1 is also enriched; double-enrichment is idempotent.
+            let req_q: Vec<u8> = test_http_req("GET", "/state?v=1", tok, port, "")
+            let .Some(resp_q) = dispatch_agent_http(mut core, mut ctx, 3i32, req_q.view_of()) else {
+                assert false
+                return
+            }
+            let resp_q_len: u64 = resp_q.len()
+            let resp_q2: Vec<u8> = enrich_state_http_response(req_q.view_of(), move resp_q, wire.ABI_SCHEMA_HASH, 99u64)
+            assert resp_q2.len() == resp_q_len
+
+            // Non-200 and non-/state routes stay untouched.
+            let req_401: Vec<u8> = test_http_req("GET", "/state", "wrong", port, "")
+            let .Some(resp_401) = dispatch_agent_http(mut core, mut ctx, 4i32, req_401.view_of()) else {
+                assert false
+                return
+            }
+            let (_h401, b401): (str, str) = test_w6_split_http(resp_401.view_of())
+            assert !b401.contains("abi_schema_hash") && !b401.contains("dropped_commands")
+
+            let req_405: Vec<u8> = test_http_req("POST", "/state", tok, port, "{}")
+            let .Some(resp_405) = dispatch_agent_http(mut core, mut ctx, 5i32, req_405.view_of()) else {
+                assert false
+                return
+            }
+            let (_h405, b405): (str, str) = test_w6_split_http(resp_405.view_of())
+            assert !b405.contains("abi_schema_hash")
+
+            let req_bench: Vec<u8> = test_http_req("GET", "/bench", tok, port, "")
+            let .Some(resp_b) = dispatch_agent_http(mut core, mut ctx, 6i32, req_bench.view_of()) else {
+                assert false
+                return
+            }
+            let (_hb, bb): (str, str) = test_w6_split_http(resp_b.view_of())
+            assert !bb.contains("dropped_commands")
+
+            // DualSpscRing drops are counted without double-counting against core.cmd_ring_dropped.
+            let tiny_cc: u64 = test_glue_alloc_dual_ring(16u64)
+            let tiny_sc: u64 = test_glue_alloc_dual_ring(16u64)
+            defer RtC.mrt_free(tiny_cc)
+            defer RtC.mrt_free(tiny_sc)
+            let c_dual: RuntimeCore = RuntimeCore.new()
+            let m_dual: BuiltinMods = BuiltinMods.new()
+            c_dual.agent = agent.new_offline("", "1.21.1", tok, port)
+            wire.put_u64_le(mut c_dual.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, tiny_cc)
+            wire.put_u64_le(mut c_dual.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, tiny_sc)
+            c_dual.agent.pending_cmds.push("overflow-client-chat-payload")
+            assert !drain_agent_actions(mut c_dual, mut m_dual)
+            assert total_dropped_commands(c_dual) == 1u64
+            // Direct ring drop on server ring (not via record_cmd_ring_drop) adds 1 -> total 2.
+            assert !dual_ring_cmd_push(tiny_sc, wire.CMD_EXEC, 0u16, "/overflow-server-cmd-payload")
+            assert total_dropped_commands(c_dual) == 2u64
+            assert poll_agent_control(mut c_dual, mut ctx) == 0u32
+        }
+    }
+}
+
+test "w6_post_act_key_case_insensitive_and_cmd_routing" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            assert parse_key_name_icase("space") == .Some(32u32)
+            assert parse_key_name_icase("SPACE") == .Some(32u32)
+            assert parse_key_name_icase("escape") == .Some(256u32)
+            assert parse_key_name_icase("Esc") == .Some(256u32)
+            assert parse_key_name_icase("enter") == .Some(257u32)
+            assert parse_key_name_icase("keyb") == .Some(66u32)
+            assert parse_key_name_icase("digit5") == .Some(53u32)
+            assert parse_key_name_icase("arrowup") == .Some(265u32)
+            assert parse_key_name_icase("leftshift") == .Some(340u32)
+            assert parse_key_name_icase("notakey") is .None
+
+            let tok: str = "secret-token-w6-key"
+            let port: u32 = 43212u32
+            let core: RuntimeCore = RuntimeCore.new()
+            let ctx: ui.UiContext = ui.UiContext.new()
+            core.agent = agent.new_offline("", "1.21.1", tok, port)
+
+            let r_space: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"key\",\"key\":\"space\",\"action\":\"down\"}")
+            let .Some(s_space) = dispatch_agent_http(mut core, mut ctx, 1i32, r_space.view_of()) else {
+                assert false
+                return
+            }
+            assert test_http_status(s_space) == 200u16
+
+            let r_esc: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"key\",\"key\":\"escape\"}")
+            let .Some(s_esc) = dispatch_agent_http(mut core, mut ctx, 2i32, r_esc.view_of()) else {
+                assert false
+                return
+            }
+            assert test_http_status(s_esc) == 200u16
+
+            let keys: Vec<(u32, u8)> = agent.take_pending_keys(mut core.agent)
+            assert keys.len() == 3u64
+            assert keys[0u64] == (32u32, agent.KEY_ACTION_DOWN)
+            assert keys[1u64] == (256u32, agent.KEY_ACTION_DOWN)
+            assert keys[2u64] == (256u32, agent.KEY_ACTION_UP)
+
+            // Trailing JSON garbage, invalid action, and bad auth still fail closed.
+            let r_junk: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"key\",\"key\":\"space\"} junk")
+            assert test_http_status(dispatch_agent_http(mut core, mut ctx, 3i32, r_junk.view_of()).unwrap_or(Vec.new<u8>())) == 400u16
+            let r_bad_act: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"key\",\"key\":\"space\",\"action\":\"hold\"}")
+            assert test_http_status(dispatch_agent_http(mut core, mut ctx, 4i32, r_bad_act.view_of()).unwrap_or(Vec.new<u8>())) == 400u16
+            let r_unauth: Vec<u8> = test_http_req("POST", "/act", "bad", port, "{\"type\":\"key\",\"key\":\"space\"}")
+            assert test_http_status(dispatch_agent_http(mut core, mut ctx, 5i32, r_unauth.view_of()).unwrap_or(Vec.new<u8>())) == 401u16
+
+            // POST /act cmd routing: leading '/' -> server_cmd CMD_EXEC (5); without '/' -> client_cmd CMD_CHAT (2).
+            let cc: u64 = test_glue_alloc_dual_ring(256u64)
+            let sc: u64 = test_glue_alloc_dual_ring(256u64)
+            defer RtC.mrt_free(cc)
+            defer RtC.mrt_free(sc)
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_CLIENT_CMD_RING_ADDR, cc)
+            wire.put_u64_le(mut core.frame.bytes, wire.HF_SERVER_CMD_RING_ADDR, sc)
+            let r_c1: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"cmd\",\"text\":\"/time set day\"}")
+            let r_c2: Vec<u8> = test_http_req("POST", "/act", tok, port, "{\"type\":\"cmd\",\"text\":\"hello world\"}")
+            assert test_http_status(dispatch_agent_http(mut core, mut ctx, 6i32, r_c1.view_of()).unwrap_or(Vec.new<u8>())) == 200u16
+            assert test_http_status(dispatch_agent_http(mut core, mut ctx, 7i32, r_c2.view_of()).unwrap_or(Vec.new<u8>())) == 200u16
+            let mods_c: BuiltinMods = BuiltinMods.new()
+            assert drain_agent_actions(mut core, mut mods_c)
+            let pop_buf: [u8; 64] = [0u8; 64]
+            let .Some((sop, _sfl, slen)) = dual_ring_cmd_pop(sc, mut pop_buf) else { assert false; return }
+            assert sop == wire.CMD_EXEC && bytes_to_str(pop_buf[0u64..slen.to_u64()]) == "/time set day"
+            let .Some((cop, _cfl, clen)) = dual_ring_cmd_pop(cc, mut pop_buf) else { assert false; return }
+            assert cop == wire.CMD_CHAT && bytes_to_str(pop_buf[0u64..clen.to_u64()]) == "hello world"
+        }
+    }
+}
+
+test "w6_world_render_instanced_noop_when_idle_and_flushes_when_gl_ready" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, 0u32)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 1280u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 720u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_FBO_ID, 0u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_COLOR_TEX, 10u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_DEPTH_TEX, 11u32)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_MV)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_PROJ)
+            test_w6_write_f64_le(f_addr + wire.HF_CAM_POS, 12.5f64)
+            test_w6_write_f64_le(f_addr + wire.HF_CAM_POS + 8u64, 64.0f64)
+            test_w6_write_f64_le(f_addr + wire.HF_CAM_POS + 16u64, -8.25f64)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Trigger lazy GL init via HOOK_FRAME_BEGIN.
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let calls_idle0: u64 = test_w6_mock_call_len(mock)
+            let draws_idle0: u64 = gl_api.mock_gl_draw_count(mock)
+
+            // Empty Batch3D queue: zero GL calls!
+            let _idle: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            assert test_w6_mock_call_len(mock) == calls_idle0
+            assert gl_api.mock_gl_draw_count(mock) == draws_idle0
+            assert gl_api.mock_gl_is_balanced(mock)
+
+            // Upload one triangle mesh and queue beams, volumetric beam, mesh, particle, and bone upload via HostBridge.
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c0.gl_ready
+            let verts: Vec<u8> = Vec.filled<u8>(gpu.MESH_VERTEX_BYTES * 3u64, 0u8)
+            let idxs: Vec<u8> = Vec.filled<u8>(gpu.MESH_INDEX_BYTES * 3u64, 0u8)
+            let mid: u32 = gpu.MeshRenderer.upload_mesh(mut c0.meshes, verts.view_of(), idxs.view_of())
+            assert mid != 0u32
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let seg: marrow.BeamSegment = marrow.BeamSegment {
+                rel_start: [0.0f32, 0.0f32, -2.0f32],
+                width: 0.1f32,
+                rel_end: [1.0f32, 0.0f32, -2.0f32],
+                glow_or_dash: 0.0f32,
+                rgba_start: 0xFFFFFFFFu32,
+                rgba_end: 0xFFFFFFFFu32,
+                uv_flags: [0u16, 0u16, 0u16, 0u16],
+            }
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let s_add: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+            s_add.push(seg)
+            b0.sim.beam_draws.push(marrow.BeamDrawCall { segments: move s_add, additive: true })
+            let s_alp: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+            s_alp.push(seg)
+            b0.sim.volumetric_beams.push(marrow.BeamDrawCall { segments: move s_alp, additive: false })
+            let mi: Vec<marrow.MeshInstance> = Vec.new<marrow.MeshInstance>()
+            mi.push(marrow.MeshInstance {
+                rel_pos_sx: [0.0f32, 0.0f32, -3.0f32, 1.0f32],
+                quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                scale_yz: [1.0f32, 1.0f32],
+                uv_rect: [0u16, 0u16, 65535u16, 65535u16],
+                rgba_le: 0xFFFFFFFFu32,
+                light_mat: [240u8, 240u8, 0u8, 0u8],
+                meta: [0u16, 0u16, 0u16, 0u16],
+            })
+            b0.sim.mesh_draws.push(marrow.MeshDrawCall { mesh_id: mid, instances: move mi })
+            b0.sim.particle_draws.push(marrow.ParticleDrawBatch {
+                blend: 1u8,
+                instances_32b: Vec.filled<u8>(gpu.PARTICLE_INSTANCE_BYTES, 1u8),
+            })
+            b0.sim.bone_uploads.push(marrow.BoneUpload {
+                first_bone: 0u16,
+                mats_3x4: Vec.filled<f32>(12u64, 1.0f32),
+            })
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            let saves0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState)
+            let restores0: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState)
+            let _flushed: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            let saves1: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState)
+            let restores1: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState)
+
+            assert saves1 > saves0 && (saves1 - saves0) == (restores1 - restores0)
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_draw_count(mock) >= draws_idle0 + 4u64
+
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c1.gpu.wrap_fbo != 0u32 && c1.gpu.wrap_color == 10u32 && c1.gpu.wrap_depth == 11u32
+            assert gpu.BeamRenderer.count(c1.beams) == 0u32
+            assert gpu.BeamRenderer.count(c1.beams_alpha) == 0u32
+            assert gpu.MeshRenderer.count(c1.meshes) == 0u32
+            assert queued_particle_count(c1) == 0u32
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert wire.get_f32_le(m1.bloodstream.ubo_buf, wire.UBO_CAMERA_POS) == 12.5f32
+            assert wire.get_f32_le(m1.bloodstream.ubo_buf, wire.UBO_CAMERA_POS + 4u64) == 64.0f32
+            assert wire.get_f32_le(m1.bloodstream.ubo_buf, wire.UBO_CAMERA_POS + 8u64) == -8.25f32
+            assert wire.get_f32_le(m1.bloodstream.ubo_buf, wire.UBO_GBUFFER_MV) == 1.0f32
+            assert wire.get_f32_le(m1.bloodstream.ubo_buf, wire.UBO_GBUFFER_PROJ) == 1.0f32
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b1.sim.bone_uploads.len() == 0u64
+            let s_fbo0: Vec<marrow.BeamSegment> = Vec.new<marrow.BeamSegment>()
+            s_fbo0.push(seg)
+            b1.sim.beam_draws.push(marrow.BeamDrawCall { segments: move s_fbo0, additive: true })
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            // Default FBO (draw_fbo == 0) still wraps in balanced save_state/restore_state.
+            raw_write_u32(f_addr + wire.HF_MAIN_COLOR_TEX, 0u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_DEPTH_TEX, 0u32)
+            let saves2: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState)
+            let restores2: u64 = test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState)
+            let _f0: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_RENDER_INSTANCED)
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.SaveState) > saves2
+            assert test_w6_mock_count_tag(mock, gl_api.GlCallTag.RestoreState) > restores2
+            assert gl_api.mock_gl_is_balanced(mock)
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "w6_world_post_strict_noop_when_off_and_runs_when_active" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, 0u32)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_FBO_ID, 5u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_COLOR_TEX, 10u32)
+            raw_write_u32(f_addr + wire.HF_MAIN_DEPTH_TEX, 11u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let calls_off0: u64 = test_w6_mock_call_len(mock)
+            let draws_off0: u64 = gl_api.mock_gl_draw_count(mock)
+
+            // Bloodstream Off: strict no-op (zero GL calls, zero target allocation).
+            let _wp0: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+            assert test_w6_mock_call_len(mock) == calls_off0
+            assert gl_api.mock_gl_draw_count(mock) == draws_off0
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert c0.gpu.hdr_fbo == 0u32 && c0.gpu.wrap_fbo == 0u32
+            let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            bloodstream.select_pack(mut m0.bloodstream, mut c0.gpu, 1u32, true, true)
+            std.hot.box_put<BuiltinMods>(mh, move m0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            // Bloodstream active preset 1: runs pass chain against host targets cleanly.
+            let _wp1: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+            assert gl_api.mock_gl_draw_count(mock) > draws_off0
+            assert gl_api.mock_gl_is_balanced(mock)
+
+            // Switch back to Off: strict no-op again.
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            bloodstream.select_pack(mut m1.bloodstream, mut c1.gpu, 0u32, true, true)
+            std.hot.box_put<BuiltinMods>(mh, move m1)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            let calls_off1: u64 = test_w6_mock_call_len(mock)
+            let _wp2: u32 = rt_dispatch(f_addr, wire.HOOK_WORLD_POST)
+            assert test_w6_mock_call_len(mock) == calls_off1
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "w6_icon_atlas_baker_budget_and_shutdown_cleanup" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, 0u32)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 640u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 360u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            // Wait: if an earlier test created SLOT_GL_AUX, it starts reset and idle.
+            let _fb: u32 = rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN)
+            let _hud0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+
+            // Queue 10 distinct missing icons (plus 1 duplicate) on UiContext.
+            let uh: u64 = ui_handle()
+            let ctx0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let ki: u64 = 1u64
+            while ki <= 10u64 {
+                ctx0.missing_icons.push(1000u64 + ki)
+                ki += 1u64
+            }
+            ctx0.missing_icons.push(1001u64)
+            std.hot.box_put<ui.UiContext>(uh, move ctx0)
+
+            // Frame 1: drains 10 -> bakes 4 (6 remaining).
+            let _h1: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ah: u64 = rt_gl_aux_handle()
+            assert ah != 0u64
+            let a1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a1.icon_atlas.gpu_ready && a1.icon_atlas.tex_array != 0u32
+            assert a1.icon_baker.ready
+            assert a1.last_baked_count == 4u32
+            assert gpu.IconBaker.pending_count(a1.icon_baker) == 6u32
+            let expected_tex: u32 = a1.icon_atlas.tex_array
+            std.hot.box_put<RtGlAux>(ah, move a1)
+
+            let ctx1: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ctx1.missing_icons.len() == 0u64
+            assert ctx1.item_array_tex == expected_tex
+            std.hot.box_put<ui.UiContext>(uh, move ctx1)
+
+            // Frame 2: bakes 4 (2 remaining).
+            let _h2: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let a2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a2.last_baked_count == 4u32
+            assert gpu.IconBaker.pending_count(a2.icon_baker) == 2u32
+            std.hot.box_put<RtGlAux>(ah, move a2)
+
+            // Frame 3: bakes 2 (0 remaining).
+            let _h3: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let a3: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a3.last_baked_count == 2u32
+            assert gpu.IconBaker.pending_count(a3.icon_baker) == 0u32
+            std.hot.box_put<RtGlAux>(ah, move a3)
+
+            // Frame 4: 0 remaining -> 0 baked.
+            let _h4: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let a4: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a4.last_baked_count == 0u32
+            std.hot.box_put<RtGlAux>(ah, move a4)
+
+            // Mount a synthetic .clot with SECT_MODELS_PACK (MMDL) + live terrain atlas -> real GPU-copied UV registered.
+            let mmdl_key: u64 = 0x0000_002A_0000_0000u64
+            let mmdl_raw: Vec<u8> = test_w6_build_single_quad_mmdl(mmdl_key)
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            pack.ClotBuilder.set_section_bytes(mut cb, pack.SECT_MODELS_PACK, 1u32, mmdl_raw.view_of())
+            let clot_img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let clot_addr: u64 = test_alloc_copy(clot_img.view_of())
+            defer RtC.mrt_free(clot_addr)
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let cm: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            cm.clot_addrs[0u64] = clot_addr
+            cm.clot_lens[0u64] = clot_img.len()
+            cm.clot_gens[0u64] = 0u64
+            cm.ui_icons_dirty = true
+            std.hot.box_put<RuntimeCore>(ch, move cm)
+            raw_write_u32(f_addr + wire.HF_TERRAIN_ATLAS_TEX, 77u32)
+
+            let ctxm: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            ctxm.missing_icons.push(mmdl_key)
+            std.hot.box_put<ui.UiContext>(uh, move ctxm)
+
+            let _h5: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ctxm2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            assert ui.lookup_item_icon_uv_layer(ctxm2, mmdl_key) is .Some(_)
+            std.hot.box_put<ui.UiContext>(uh, move ctxm2)
+
+            // Also allocate HudFbo and confirm rt_shutdown destroys every GL handle cleanly (and twice is safe).
+            let ahf: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert gpu.HudFbo.ensure_size(mut ahf.hud_fbo, 320i32, 200i32)
+            assert ahf.hud_fbo.ready
+            std.hot.box_put<RtGlAux>(ah, move ahf)
+
+            rt_shutdown()
+            let a_end: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert !a_end.icon_atlas.gpu_ready && a_end.icon_atlas.tex_array == 0u32
+            assert !a_end.icon_baker.ready && !a_end.hud_fbo.ready
+            std.hot.box_put<RtGlAux>(ah, move a_end)
+            assert gl_api.mock_gl_is_clean(mock)
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}

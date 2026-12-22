@@ -328,6 +328,24 @@ pub fn CapacitorBankCluster.max_tier_io(c: CapacitorBankCluster) -> i64 {
     sat_mul_pos_i64(c.block_count, bank_tier_io(c.tier))
 }
 
+/// Returns the remaining energy (FE) that `c` can accept during the current tick under `max_in`.
+pub fn CapacitorBankCluster.remaining_in(c: CapacitorBankCluster) -> i64 {
+    if c.tick_in >= c.max_in {
+        0i64
+    } else {
+        c.max_in - c.tick_in
+    }
+}
+
+/// Returns the remaining energy (FE) that `c` can emit during the current tick under `max_out`.
+pub fn CapacitorBankCluster.remaining_out(c: CapacitorBankCluster) -> i64 {
+    if c.tick_out >= c.max_out {
+        0i64
+    } else {
+        c.max_out - c.tick_out
+    }
+}
+
 /// Configures `max_in` and `max_out` per-tick limits, each clamped to `[0, max_tier_io(c)]`.
 pub fn CapacitorBankCluster.set_limits(mut c: CapacitorBankCluster, max_in: i64, max_out: i64) {
     let ceil_io: i64 = CapacitorBankCluster.max_tier_io(c)
@@ -638,7 +656,13 @@ pub fn CapacitorBankPool.cluster_id_at(pool: CapacitorBankPool, pos: world_pool.
         return .None
     }
     let root: world_pool.WorldHandle = world_pool.WorldPool.multiblock_root(pool.spatial, h)
-    let use_h: world_pool.WorldHandle = if world_pool.WorldHandle.is_valid(root) { root } else { h }
+    let use_h: world_pool.WorldHandle = if world_pool.WorldHandle.is_valid(root)
+        && world_pool.WorldPool.is_alive(pool.spatial, root)
+    {
+        root
+    } else {
+        h
+    }
     let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, use_h) else {
         return .None
     }
@@ -877,6 +901,27 @@ pub fn CapacitorBankPool.remove_at(
     let comp_counts: Vec<u32> = Vec.new<u32>()
     let queue: Vec<u32> = Vec.new<u32>()
 
+    // Sort remaining members deterministically by ascending DimPos (insertion sort)
+    // so Hamilton largest-remainder split tie-breaking is invariant to prior swap-pops.
+    let rn: u64 = rem_dense.len()
+    let oi: u64 = 1u64
+    while oi < rn {
+        let key_d: u32 = rem_dense[oi]
+        let key_p: world_pool.DimPos = pool.spatial.dense_pos[key_d.to_u64()]
+        let oj: u64 = oi
+        while oj > 0u64 {
+            let prev_d: u32 = rem_dense[oj - 1u64]
+            if cb_dim_pos_lt(key_p, pool.spatial.dense_pos[prev_d.to_u64()]) {
+                rem_dense[oj] = prev_d
+                oj -= 1u64
+            } else {
+                break
+            }
+        }
+        rem_dense[oj] = key_d
+        oi += 1u64
+    }
+
     let si: u64 = 0u64
     while si < rem_dense.len() {
         let seed: u32 = rem_dense[si]
@@ -924,6 +969,16 @@ pub fn CapacitorBankPool.remove_at(
     split_counts.push(1u32)
     let _: bool = split_energy_proportional(old_c.energy, split_counts.view_of(), mut split_energy.view_of_mut())
     let dropped_energy: i64 = split_energy[k_comps]
+    // Proportionally split active tick_in/tick_out counters so breaking a block mid-tick
+    // cannot reset or bypass the cluster's per-tick I/O transfer limit.
+    let split_tick_in: Vec<i64> = Vec.filled<i64>(k_comps + 1u64, 0i64)
+    let split_tick_out: Vec<i64> = Vec.filled<i64>(k_comps + 1u64, 0i64)
+    if old_c.tick_in > 0i64 {
+        let _: bool = split_energy_proportional(old_c.tick_in, split_counts.view_of(), mut split_tick_in.view_of_mut())
+    }
+    if old_c.tick_out > 0i64 {
+        let _: bool = split_energy_proportional(old_c.tick_out, split_counts.view_of(), mut split_tick_out.view_of_mut())
+    }
 
     // Component 0 updates the surviving cluster in place (keeping `cid`).
     let c0_cnt: u32 = comp_counts[0u64]
@@ -937,6 +992,8 @@ pub fn CapacitorBankPool.remove_at(
         if old_c.max_in > c0_ceil { c0_ceil } else { old_c.max_in },
         if old_c.max_out > c0_ceil { c0_ceil } else { old_c.max_out },
     )
+    c0.tick_in = clamp_i64(split_tick_in[0u64], 0i64, c0.max_in)
+    c0.tick_out = clamp_i64(split_tick_out[0u64], 0i64, c0.max_out)
     pool.clusters[cidx] = move c0
     cb_recompute_cluster_root(mut pool, cid)
 
@@ -956,6 +1013,8 @@ pub fn CapacitorBankPool.remove_at(
             if old_c.max_in > n_ceil { n_ceil } else { old_c.max_in },
             if old_c.max_out > n_ceil { n_ceil } else { old_c.max_out },
         )
+        nc.tick_in = clamp_i64(split_tick_in[ci], 0i64, nc.max_in)
+        nc.tick_out = clamp_i64(split_tick_out[ci], 0i64, nc.max_out)
         pool.clusters.push(move nc)
         let s_off: u64 = comp_starts[ci]
         let m: u64 = 0u64
@@ -991,4 +1050,217 @@ pub fn CapacitorBankPool.total_energy(pool: CapacitorBankPool) -> i64 {
         i += 1u64
     }
     sum
+}
+
+priv fn cb_io_to_port_mode(mode: IoMode) -> world_pool.PortMode {
+    match mode {
+        .None => .Disabled,
+        .Disabled => .Disabled,
+        .Pull => .Input,
+        .Push => .Output,
+        .PullPush => .Energy,
+        .Default => .Energy,
+    }
+}
+
+/// Configures `max_in` and `max_out` per-tick limits for the cluster containing `pos`.
+/// Returns `false` if no capacitor bank occupies `pos`.
+pub fn CapacitorBankPool.set_limits_at(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    max_in: i64,
+    max_out: i64,
+) -> bool {
+    let .Some(cidx) = CapacitorBankPool.cluster_index_at(pool, pos) else {
+        return false
+    }
+    CapacitorBankCluster.set_limits(mut pool.clusters[cidx], max_in, max_out)
+    true
+}
+
+/// Returns the `block_count` of the cluster containing `pos`, or `0` if absent.
+pub fn CapacitorBankPool.cluster_block_count_at(pool: CapacitorBankPool, pos: world_pool.DimPos) -> u32 {
+    let .Some(cidx) = CapacitorBankPool.cluster_index_at(pool, pos) else {
+        return 0u32
+    }
+    pool.clusters[cidx].block_count
+}
+
+/// Inserts up to `amount` FE into the cluster containing `pos`, honoring `max_in` and `capacity`.
+pub fn CapacitorBankPool.insert_energy_at(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let .Some(cidx) = CapacitorBankPool.cluster_index_at(pool, pos) else {
+        return 0i64
+    }
+    CapacitorBankCluster.insert_energy(mut pool.clusters[cidx], amount, simulate)
+}
+
+/// Extracts up to `amount` FE from the cluster containing `pos`, honoring `max_out` and stored energy.
+pub fn CapacitorBankPool.extract_energy_at(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    let .Some(cidx) = CapacitorBankPool.cluster_index_at(pool, pos) else {
+        return 0i64
+    }
+    CapacitorBankCluster.extract_energy(mut pool.clusters[cidx], amount, simulate)
+}
+
+/// Sets the per-face energy I/O mode on the member block at `pos` without altering
+/// its orthogonal `wrench_disabled` flag or `redstone_mode`.
+pub fn CapacitorBankPool.set_member_face_io(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    face: u8,
+    mode: IoMode,
+) -> bool {
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return false
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return false
+    }
+    let pm: world_pool.PortMode = cb_io_to_port_mode(mode)
+    let km: u8 = if pm == .Disabled { 0u8 } else { resource.kind_mask_bit(.Energy) }
+    world_pool.SidePortTable.set_mode(mut pool.ports, d, face, km, pm)
+}
+
+/// Sets or clears the wrench-disabled flag on `(pos, face)` without altering `redstone_mode` or `mode`.
+pub fn CapacitorBankPool.set_member_wrench_disabled(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    face: u8,
+    disabled: bool,
+) -> bool {
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return false
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return false
+    }
+    world_pool.SidePortTable.set_wrench_disabled(mut pool.ports, d, face, disabled)
+}
+
+/// Returns `true` when `(pos, face)` is wrench-disabled, or `false` if enabled or absent.
+pub fn CapacitorBankPool.is_member_wrench_disabled(
+    pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    face: u8,
+) -> bool {
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return false
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return false
+    }
+    world_pool.SidePortTable.is_wrench_disabled(pool.ports, d, face)
+}
+
+/// Sets the redstone control mode byte on `(pos, face)` without altering `wrench_disabled`.
+pub fn CapacitorBankPool.set_member_redstone_mode(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    face: u8,
+    mode: u8,
+) -> bool {
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return false
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return false
+    }
+    world_pool.SidePortTable.set_redstone_mode(mut pool.ports, d, face, mode)
+}
+
+/// Returns the redstone control mode byte on `(pos, face)`, or `world_pool.REDSTONE_IGNORE` if absent.
+pub fn CapacitorBankPool.get_member_redstone_mode(
+    pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    face: u8,
+) -> u8 {
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return world_pool.REDSTONE_IGNORE
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return world_pool.REDSTONE_IGNORE
+    }
+    world_pool.SidePortTable.get_redstone_mode(pool.ports, d, face)
+}
+
+/// Inserts up to `amount` FE through `face` of the member block at `pos`, enforcing
+/// `wrench_disabled`, face `PortMode.can_input`, face redstone mode, cluster `input_rs`,
+/// and the cluster's per-tick `max_in` limit.
+pub fn CapacitorBankPool.insert_energy_face(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    face: u8,
+    amount: i64,
+    signal: SignalState,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || face >= FACE_COUNT {
+        return 0i64
+    }
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return 0i64
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return 0i64
+    }
+    if world_pool.SidePortTable.is_wrench_disabled(pool.ports, d, face) {
+        return 0i64
+    }
+    if !world_pool.PortMode.can_input(world_pool.SidePortTable.get_mode(pool.ports, d, face)) {
+        return 0i64
+    }
+    let powered: bool = signal == .High
+    if !world_pool.redstone_allows(world_pool.SidePortTable.get_redstone_mode(pool.ports, d, face), powered) {
+        return 0i64
+    }
+    let .Some(cidx) = CapacitorBankPool.cluster_index_at(pool, pos) else {
+        return 0i64
+    }
+    CapacitorBankCluster.insert_energy_gated(mut pool.clusters[cidx], amount, signal, simulate)
+}
+
+/// Extracts up to `amount` FE through `face` of the member block at `pos`, enforcing
+/// `wrench_disabled`, face `PortMode.can_output`, face redstone mode, cluster `output_rs`,
+/// and the cluster's per-tick `max_out` limit.
+pub fn CapacitorBankPool.extract_energy_face(
+    mut pool: CapacitorBankPool,
+    pos: world_pool.DimPos,
+    face: u8,
+    amount: i64,
+    signal: SignalState,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || face >= FACE_COUNT {
+        return 0i64
+    }
+    let .Some(h) = world_pool.WorldPool.get_at(pool.spatial, pos) else {
+        return 0i64
+    }
+    let .Some(d) = world_pool.WorldPool.dense_of(pool.spatial, h) else {
+        return 0i64
+    }
+    if world_pool.SidePortTable.is_wrench_disabled(pool.ports, d, face) {
+        return 0i64
+    }
+    if !world_pool.PortMode.can_output(world_pool.SidePortTable.get_mode(pool.ports, d, face)) {
+        return 0i64
+    }
+    let powered: bool = signal == .High
+    if !world_pool.redstone_allows(world_pool.SidePortTable.get_redstone_mode(pool.ports, d, face), powered) {
+        return 0i64
+    }
+    let .Some(cidx) = CapacitorBankPool.cluster_index_at(pool, pos) else {
+        return 0i64
+    }
+    CapacitorBankCluster.extract_energy_gated(mut pool.clusters[cidx], amount, signal, simulate)
 }

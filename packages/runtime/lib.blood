@@ -490,6 +490,19 @@ priv fn append_particle_batches(mut core: RuntimeCore, batches: Vec<marrow.Parti
         }
         i += 1u64
     }
+    if (core.host_flags & wire.HOST_FLAG_SERVER) == 0u32 && queued_particle_count(core) > 0u32 {
+        core.active_hooks_mask = core.active_hooks_mask | wire.HOOK_WORLD_RENDER_INSTANCED
+    }
+}
+
+priv fn bloodstream_needs_targets(bs: bloodstream.BloodstreamState) -> bool {
+    !bloodstream.should_skip_world_post(bs)
+        || bs.active_zip_pack.is_some()
+        || !bs.pending_zip_pack_id.is_empty()
+}
+
+priv fn bloodstream_world_post_active(bs: bloodstream.BloodstreamState) -> bool {
+    bloodstream_needs_targets(bs) || bs.pass_rt.ready
 }
 priv fn write_telemetry_fields(
     mut core: RuntimeCore,
@@ -2400,9 +2413,6 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
     if !has_clot && !has_jar {
         return
     }
-    if core.gl_ready {
-        let _atlas_ok: bool = ui.ensure_owned_item_atlas(mut ctx)
-    }
     let icon_count: u32 = 0u32
     let sprite_count: u32 = 0u32
     let atlas_cache: SlotAtlasCache = slot_atlas_cache_new()
@@ -2417,6 +2427,9 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
         if core.mc_font_default_json.len() == 0u64 && !ctx.use_unicode_atlas {
             try_load_clot_default_font_json(core, mut ctx)
         }
+    }
+    if core.gl_ready && (icon_count > 0u32 || sprite_count > 0u32) {
+        let _atlas_ok: bool = ui.ensure_owned_item_atlas(mut ctx)
     }
 }
 /// Streams `[320..total)` of an off-heap `.clot` mapping at `addr` in 64 KiB stack
@@ -2650,7 +2663,7 @@ priv fn poll_control_inner(
     }
     let uh: u64 = ui_handle()
     let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-    let handled: u32 = agent.poll_once(mut core.agent, mut core.frame, mut ctx, mut core.gpu)
+    let handled: u32 = poll_agent_control(mut core, mut ctx)
     std.hot.box_put<ui.UiContext>(uh, move ctx)
     if force_default_fbo {
         core.gpu.wrap_fbo = saved_wrap
@@ -2743,6 +2756,7 @@ pub fn rt_init(frame_addr: u64, gl_loader: u64) -> i32 needs {
     gpu.MeshRenderer.clear(mut core.meshes)
     clear_particle_queues(mut core)
     core.particles.staging.clear()
+    rt_gl_aux_reset_offline()
 
     if core.game_dir.len() > 0u64 {
         let sd: str = default_shadow_dir(core.game_dir)
@@ -2905,6 +2919,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     mvid_release_pbo_ring(mut core)
     if core.gl_ready {
         bloodstream.destroy(mut mods.bloodstream)
+        rt_gl_aux_destroy_gpu()
         ui.destroy_gpu_gl(mut ctx)
         gpu.BeamRenderer.destroy(mut core.beams)
         gpu.BeamRenderer.destroy(mut core.beams_alpha)
@@ -2913,6 +2928,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         gpu.destroy_gpu(mut core.gpu)
         sys.SysC.msys_gl_shutdown()
     } else {
+        rt_gl_aux_reset_offline()
         gpu.BeamRenderer.clear(mut core.beams)
         gpu.BeamRenderer.clear(mut core.beams_alpha)
         gpu.MeshRenderer.clear(mut core.meshes)
@@ -2978,6 +2994,11 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.local_player_entity_id = 0u64
     b.inv = RtInvState.new()
     b.sim.content_pack = Vec.new<u8>()
+    b.sim.beam_draws.clear()
+    b.sim.volumetric_beams.clear()
+    b.sim.mesh_draws.clear()
+    b.sim.particle_draws.clear()
+    b.sim.bone_uploads.clear()
     b.extra_content_packs.clear()
     b.dyn_paths.clear()
     b.mods = default_mod_metas()
@@ -3157,14 +3178,16 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
             let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
             let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
+            gl_api.GlDispatch.save_state()
             if mfbo == 0u32 && mcol != 0u32 && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
             let draw_fbo: u32 = if mfbo == 0u32 && core.gpu.wrap_fbo != 0u32 { core.gpu.wrap_fbo } else { mfbo }
-            let ubo_slice: [u8] = core.frame.bytes[wire.UBO_OFFSET..(wire.UBO_OFFSET + wire.UBO_BYTES)]
-            gpu.upload_blood_ubo(mut core.gpu, ubo_slice, gpu.BLOOD_UBO_ALT_SLOT)
+            bloodstream.pack_ubo(mut mods.bloodstream, core.frame.bytes)
+            gpu.upload_blood_ubo(mut core.gpu, mods.bloodstream.ubo_buf, gpu.BLOOD_UBO_ALT_SLOT)
             let atlas_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_TERRAIN_ATLAS_TEX)
             let lightmap_tex: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_LIGHTMAP_TEX_ID)
+            let _bones_up: bool = drain_bridge_bones(bh, has_meshes, core.meshes)
             if has_meshes {
                 gpu.MeshRenderer.flush(
                     mut core.meshes,
@@ -3235,7 +3258,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 }
                 clear_particle_queues(mut core)
             }
+            gl_api.GlDispatch.restore_state()
         } else {
+            let _bones_drop: bool = drain_bridge_bones(bh, false, core.meshes)
             if has_beams {
                 gpu.BeamRenderer.clear(mut core.beams)
                 gpu.BeamRenderer.clear(mut core.beams_alpha)
@@ -3253,14 +3278,14 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_WORLD_POST {
         maybe_init_gl(mut core, false)
-        if core.gl_ready && builtin_active(core, 0u32) {
+        if core.gl_ready && builtin_active(core, 0u32) && bloodstream_world_post_active(mods.bloodstream) {
             let fbw: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_WIDTH)
             let fbh: i32 = wire.get_i32_le(core.frame.bytes, wire.HF_FB_HEIGHT)
             let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
             let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)
             let mdep: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_DEPTH_TEX)
             let drbo: bool = wire.get_u32_le(core.frame.bytes, wire.HF_DEPTH_IS_RBO) != 0u32
-            if fbw > 0i32 && fbh > 0i32 {
+            if bloodstream_needs_targets(mods.bloodstream) && fbw > 0i32 && fbh > 0i32 {
                 gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
             }
             let tm: u64 = std.sys.Clock.now()
@@ -3281,6 +3306,8 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 )
             }
             record_mod_timing(mut core, 0u32, tm, std.sys.Clock.now(), false)
+        } else {
+            core.agent.last_gpu_ns = 0u64
         }
         record_trace_span(mut core, t_start, std.sys.Clock.now(), diag.TRACE_SLOT_HOST, diag.TRACE_KIND_GPU)
     } else if hook_bit == wire.HOOK_HUD_2D {
@@ -3308,8 +3335,10 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
         let ctx_begin: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
         if core.ui_icons_dirty {
+            rt_gl_aux_invalidate_icons()
             preload_ui_icons(mut core, mut ctx_begin)
         }
+        rt_gl_aux_stage_missing_icons(core, mut ctx_begin)
         ui.begin_frame_logical(mut ctx_begin, log_w, log_h, scale_f, lmx, lmy, mdown, mclicked, sy)
         ui.set_right_click(mut ctx_begin, mrclicked)
         ui.set_shift_down(mut ctx_begin, shift_down)
@@ -3406,8 +3435,9 @@ pub fn rt_dispatch(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
         if core.gl_ready {
             gl_api.GlDispatch.save_state()
-            gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
             let ctx_end: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let _baked_icons: u32 = rt_gl_aux_drain_icons(core, mut ctx_end)
+            gl_api.GlDispatch.bind_fbo(0u32, fbw, fbh)
             ui.flush_gpu_gl(mut ctx_end)
             let ui_drew: bool = ctx_end.gpu_ready && ctx_end.inst_count > 0u32
             std.hot.box_put<ui.UiContext>(uh, move ctx_end)
@@ -3519,6 +3549,7 @@ pub fn rt_on_resize(frame_addr: u64, w: i32, h: i32) needs { sys.SysC, gl_api.Gl
         raw_write_u32(frame_addr + wire.HF_FB_WIDTH, sw.to_u32())
         raw_write_u32(frame_addr + wire.HF_FB_HEIGHT, sh.to_u32())
         sys.SysC.msys_mem_copy(frame_addr, mut core.frame.bytes)
+        rt_gl_aux_invalidate_hud_fbo()
         if core.gl_ready && sw > 0i32 && sh > 0i32 {
             let mfbo: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_FBO_ID)
             let mcol: u32 = wire.get_u32_le(core.frame.bytes, wire.HF_MAIN_COLOR_TEX)

@@ -804,6 +804,65 @@ pub fn drain_bridge_beams(mut core: RuntimeCore) needs { RtC } {
     }
 }
 
+/// Drains queued `marrow.BoneUpload` records from `HostBridge` (`GpuV2.bones_upload`)
+/// and uploads the packed `mat3x4` bone palette into `meshes.bone_ubo` when `upload` is `true`.
+/// Returns `true` when at least one bone matrix was uploaded, or `false` when the queue was
+/// empty, discarded, or `meshes` is not ready.
+pub fn drain_bridge_bones(
+    bh: u64,
+    upload: bool,
+    meshes: gpu.MeshRenderer,
+) -> bool needs { gl_api.GlDispatch, RtC } {
+    if bh == 0u64 {
+        return false
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    if b.sim.bone_uploads.len() == 0u64 {
+        std.hot.box_put<HostBridge>(bh, move b)
+        return false
+    }
+    let uploads: Vec<marrow.BoneUpload> = std.mem.replace<Vec<marrow.BoneUpload>>(
+        mut b.sim.bone_uploads,
+        Vec.new<marrow.BoneUpload>(),
+    )
+    std.hot.box_put<HostBridge>(bh, move b)
+    if !upload || !meshes.ready || meshes.bone_ubo == 0u32 {
+        return false
+    }
+    let palette: Vec<u8> = Vec.filled<u8>(gpu.BONE_PALETTE_BYTES, 0u8)
+    let max_end: u64 = 0u64
+    let ui: u64 = 0u64
+    while ui < uploads.len() {
+        let first: u64 = uploads[ui].first_bone.to_u64()
+        let n_bones: u64 = uploads[ui].mats_3x4.len() / 12u64
+        let bi: u64 = 0u64
+        while bi < n_bones {
+            let dst_bone: u64 = first + bi
+            if dst_bone >= gpu.BONE_PALETTE_MAX_BONES {
+                break
+            }
+            let base: u64 = dst_bone * gpu.BONE_MAT_BYTES
+            let src_base: u64 = bi * 12u64
+            let fi: u64 = 0u64
+            while fi < 12u64 {
+                wire.put_f32_le(mut palette.view_of_mut(), base + fi * 4u64, uploads[ui].mats_3x4[src_base + fi])
+                fi += 1u64
+            }
+            let end_off: u64 = base + gpu.BONE_MAT_BYTES
+            if end_off > max_end {
+                max_end = end_off
+            }
+            bi += 1u64
+        }
+        ui += 1u64
+    }
+    if max_end == 0u64 {
+        return false
+    }
+    gpu.MeshRenderer.upload_bones(meshes, palette.view_of()[0u64..max_end])
+    true
+}
+
 // ---------------------------------------------------------------------------
 // 2. Lossless `.mvid` (`MVID1`) video recording
 // ---------------------------------------------------------------------------
@@ -2134,4 +2193,522 @@ pub fn record_frame_end_timing(mut core: RuntimeCore, t_start_ns: u64, t_end_ns:
             kind: diag.TRACE_KIND_FRAME,
         })
     }
+}
+
+// ---------------------------------------------------------------------------
+// 6. GET /state telemetry enrichment & agent control polling
+// ---------------------------------------------------------------------------
+
+priv fn bytes_starts_with_str(hay: [u8], prefix: str) -> bool {
+    let p: [u8] = prefix
+    if hay.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < p.len() {
+        if hay[i] != p[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_starts_with_icase(hay: [u8], prefix_lower: str) -> bool {
+    let p: [u8] = prefix_lower
+    if hay.len() < p.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < p.len() {
+        let c: u8 = hay[i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != p[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn bytes_contains_str(hay: [u8], needle: str) -> bool {
+    let n: [u8] = needle
+    if n.len() == 0u64 {
+        return true
+    }
+    if hay.len() < n.len() {
+        return false
+    }
+    let limit: u64 = hay.len() - n.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        while j < n.len() && hay[i + j] == n[j] {
+            j += 1u64
+        }
+        if j == n.len() {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_http_header_end(resp: [u8]) -> Option<u64> {
+    if resp.len() < 4u64 {
+        return .None
+    }
+    let limit: u64 = resp.len() - 4u64
+    let i: u64 = 0u64
+    while i <= limit {
+        if resp[i] == 13u8
+            && resp[i + 1u64] == 10u8
+            && resp[i + 2u64] == 13u8
+            && resp[i + 3u64] == 10u8
+        {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn is_get_state_request(raw_req: [u8]) -> bool {
+    bytes_starts_with_str(raw_req, "GET /state ") || bytes_starts_with_str(raw_req, "GET /state?")
+}
+
+priv fn is_http_200_response(resp: [u8]) -> bool {
+    bytes_starts_with_str(resp, "HTTP/1.1 200 ") || bytes_starts_with_str(resp, "HTTP/1.0 200 ")
+}
+
+priv fn is_post_act_request(raw_req: [u8]) -> bool {
+    bytes_starts_with_str(raw_req, "POST /act ") || bytes_starts_with_str(raw_req, "POST /act?")
+}
+
+priv fn is_bad_action_400(resp: [u8]) -> bool {
+    if !(bytes_starts_with_str(resp, "HTTP/1.1 400 ") || bytes_starts_with_str(resp, "HTTP/1.0 400 ")) {
+        return false
+    }
+    let .Some(hdr_end) = find_http_header_end(resp) else {
+        return false
+    }
+    let body: [u8] = resp[(hdr_end + 4u64)..resp.len()]
+    let want: [u8] = "{\"error\":\"bad_action\"}"
+    if body.len() != want.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < want.len() {
+        if body[i] != want[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn str_eq_icase(s: str, lower: str) -> bool {
+    let a: [u8] = s
+    let b: [u8] = lower
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        let c: u8 = a[i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Maps a DOM/web or shorthand key name case-insensitively (for example `"space"`,
+/// `"escape"`, `"KeyB"`, `"digit5"`, `"F6"`) to its standard GLFW key code.
+/// Note: upstream `agent.parse_key_name` lives in `packages/agent/agent/lib.blood`;
+/// this helper mirrors its exact table with ASCII lowercasing so `POST /act` key
+/// actions accept lowercase and mixed-case names inside the runtime bridge.
+pub fn parse_key_name_icase(name: str) -> Option<u32> {
+    if agent.parse_key_name(name) is .Some(direct) {
+        return .Some(direct)
+    }
+    let b: [u8] = name
+    if b.len() == 4u64 && bytes_starts_with_icase(b, "key") {
+        let c: u8 = b[3u64]
+        if c >= 'a' && c <= 'z' {
+            return .Some((c - 32u8).to_u32())
+        }
+        if c >= 'A' && c <= 'Z' {
+            return .Some(c.to_u32())
+        }
+    }
+    if b.len() == 6u64 && bytes_starts_with_icase(b, "digit") {
+        let c: u8 = b[5u64]
+        if c >= '0' && c <= '9' {
+            return .Some(c.to_u32())
+        }
+    }
+    if str_eq_icase(name, "space") { return .Some(32u32) }
+    if str_eq_icase(name, "escape") || str_eq_icase(name, "esc") { return .Some(256u32) }
+    if str_eq_icase(name, "enter") || str_eq_icase(name, "return") { return .Some(257u32) }
+    if str_eq_icase(name, "tab") { return .Some(258u32) }
+    if str_eq_icase(name, "backspace") { return .Some(259u32) }
+    if str_eq_icase(name, "insert") { return .Some(260u32) }
+    if str_eq_icase(name, "delete") { return .Some(261u32) }
+    if str_eq_icase(name, "arrowright") || str_eq_icase(name, "right") { return .Some(262u32) }
+    if str_eq_icase(name, "arrowleft") || str_eq_icase(name, "left") { return .Some(263u32) }
+    if str_eq_icase(name, "arrowdown") || str_eq_icase(name, "down") { return .Some(264u32) }
+    if str_eq_icase(name, "arrowup") || str_eq_icase(name, "up") { return .Some(265u32) }
+    if str_eq_icase(name, "pageup") { return .Some(266u32) }
+    if str_eq_icase(name, "pagedown") { return .Some(267u32) }
+    if str_eq_icase(name, "home") { return .Some(268u32) }
+    if str_eq_icase(name, "end") { return .Some(269u32) }
+    if str_eq_icase(name, "shiftleft") || str_eq_icase(name, "leftshift") { return .Some(340u32) }
+    if str_eq_icase(name, "controlleft") || str_eq_icase(name, "leftcontrol") { return .Some(341u32) }
+    if str_eq_icase(name, "altleft") || str_eq_icase(name, "leftalt") { return .Some(342u32) }
+    if str_eq_icase(name, "superleft") || str_eq_icase(name, "metaleft") { return .Some(343u32) }
+    if str_eq_icase(name, "shiftright") || str_eq_icase(name, "rightshift") { return .Some(344u32) }
+    if str_eq_icase(name, "controlright") || str_eq_icase(name, "rightcontrol") { return .Some(345u32) }
+    if str_eq_icase(name, "altright") || str_eq_icase(name, "rightalt") { return .Some(346u32) }
+    if str_eq_icase(name, "superright") || str_eq_icase(name, "metaright") { return .Some(347u32) }
+    if str_eq_icase(name, "minus") { return .Some(45u32) }
+    if str_eq_icase(name, "equal") { return .Some(61u32) }
+    if str_eq_icase(name, "bracketleft") { return .Some(91u32) }
+    if str_eq_icase(name, "bracketright") { return .Some(93u32) }
+    if str_eq_icase(name, "backslash") { return .Some(92u32) }
+    if str_eq_icase(name, "semicolon") { return .Some(59u32) }
+    if str_eq_icase(name, "quote") { return .Some(39u32) }
+    if str_eq_icase(name, "backquote") { return .Some(96u32) }
+    if str_eq_icase(name, "comma") { return .Some(44u32) }
+    if str_eq_icase(name, "period") { return .Some(46u32) }
+    if str_eq_icase(name, "slash") { return .Some(47u32) }
+    .None
+}
+
+priv fn is_single_json_object(body: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = body.len()
+    while i < n && is_ascii_ws(body[i]) {
+        i += 1u64
+    }
+    if i >= n || body[i] != '{' {
+        return false
+    }
+    let depth: u64 = 0u64
+    let in_str: bool = false
+    let esc: bool = false
+    let closed_at: u64 = 0u64
+    let closed: bool = false
+    while i < n {
+        let c: u8 = body[i]
+        if in_str {
+            if esc {
+                esc = false
+            } else if c == '\\' {
+                esc = true
+            } else if c == '"' {
+                in_str = false
+            }
+        } else if c == '"' {
+            in_str = true
+        } else if c == '{' {
+            depth += 1u64
+        } else if c == '}' {
+            if depth == 0u64 {
+                return false
+            }
+            depth -= 1u64
+            if depth == 0u64 {
+                closed = true
+                closed_at = i + 1u64
+                break
+            }
+        }
+        i += 1u64
+    }
+    if !closed || in_str {
+        return false
+    }
+    let j: u64 = closed_at
+    while j < n {
+        if !is_ascii_ws(body[j]) {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn rebuild_http_with_body(raw: [u8], hdr_end: u64, new_body: [u8]) -> Vec<u8> {
+    let new_body_len: u64 = new_body.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(hdr_end + 48u64 + new_body_len)
+    let saw_cl: bool = false
+    let line_start: u64 = 0u64
+    while line_start <= hdr_end {
+        let line_end: u64 = line_start
+        while line_end + 1u64 < hdr_end && !(raw[line_end] == 13u8 && raw[line_end + 1u64] == 10u8) {
+            line_end += 1u64
+        }
+        if line_end + 1u64 >= hdr_end {
+            line_end = hdr_end
+        }
+        let line: [u8] = raw[line_start..line_end]
+        if line_start > 0u64 && bytes_starts_with_icase(line, "content-length:") {
+            out.push_str("Content-Length: ")
+            out.push_u64(new_body_len)
+            out.push_str("\r\n")
+            saw_cl = true
+        } else {
+            out.push_bytes(line)
+            out.push_str("\r\n")
+        }
+        if line_end >= hdr_end {
+            break
+        }
+        line_start = line_end + 2u64
+    }
+    if !saw_cl {
+        out.push_str("Content-Length: ")
+        out.push_u64(new_body_len)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.push_bytes(new_body)
+    out.into_vec()
+}
+
+priv fn rewrite_act_key_request(raw_req: [u8]) -> Option<Vec<u8>> {
+    if !is_post_act_request(raw_req) {
+        return .None
+    }
+    let .Some(hdr_end) = find_http_header_end(raw_req) else {
+        return .None
+    }
+    let body: [u8] = raw_req[(hdr_end + 4u64)..raw_req.len()]
+    if !is_single_json_object(body) {
+        return .None
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    let kind: str = try {
+        c.field("type")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if kind != "key" {
+        return .None
+    }
+    let has_code: bool = try {
+        c.opt_field("code")?.is_some()
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if has_code {
+        return .None
+    }
+    let kname: str = try {
+        c.field("key")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(code) = parse_key_name_icase(kname) else {
+        return .None
+    }
+    let act_opt: Option<std.json.Cursor> = try {
+        c.opt_field("action")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let act_name: str = ""
+    let has_act: bool = false
+    if act_opt is .Some(ac) {
+        let aname: str = try {
+            ac.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .None,
+        }
+        if aname != "tap" && aname != "down" && aname != "up" {
+            return .None
+        }
+        act_name = move aname
+        has_act = true
+    }
+    let nb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    nb.push_str("{\"type\":\"key\",\"code\":")
+    nb.push_u64(code.to_u64())
+    if has_act {
+        nb.push_str(",\"action\":\"")
+        nb.push_str(act_name)
+        nb.push_byte('"')
+    }
+    nb.push_byte('}')
+    .Some(rebuild_http_with_body(raw_req, hdr_end, nb.view_of()))
+}
+
+/// Returns the cumulative command-ring drop count for `core`, combining
+/// `core.cmd_ring_dropped` with any live v2 `DualSpscRing` `DROPPED@0x88`
+/// counters on `HF_CLIENT_CMD_RING_ADDR` / `HF_SERVER_CMD_RING_ADDR` without
+/// double-counting drops recorded in both places.
+pub fn total_dropped_commands(core: RuntimeCore) -> u64 needs { sys.SysC } {
+    let best: u64 = core.cmd_ring_dropped
+    let routes: RingRoutes = ring_routes_from_frame(core.frame.bytes)
+    if routes.is_dual {
+        let c_drop: u64 = dual_ring_dropped(routes.client_cmd)
+        let s_drop: u64 = if routes.server_cmd != routes.client_cmd {
+            dual_ring_dropped(routes.server_cmd)
+        } else {
+            0u64
+        }
+        let dual_total: u64 = std.u64.saturating_add(c_drop, s_drop)
+        if dual_total > best {
+            best = dual_total
+        }
+    }
+    best
+}
+
+/// Appends `"abi_schema_hash"` (formatted via `wire.format_abi_hash_hex`) and
+/// `"dropped_commands"` to a `200 OK` JSON response returned for `GET /state`,
+/// preserving all existing fields, field order, and headers while updating
+/// `Content-Length`. Returns `resp` unchanged for all other routes, non-200
+/// statuses, malformed payloads, or responses that already contain both keys.
+pub fn enrich_state_http_response(
+    raw_req: [u8],
+    move resp: Vec<u8>,
+    abi_hash: u64,
+    dropped_commands: u64,
+) -> Vec<u8> {
+    let raw: [u8] = resp.view_of()
+    if !is_get_state_request(raw_req) || !is_http_200_response(raw) {
+        return resp
+    }
+    let .Some(hdr_end) = find_http_header_end(raw) else {
+        return resp
+    }
+    let body_start: u64 = hdr_end + 4u64
+    let body_end: u64 = raw.len()
+    while body_end > body_start && is_ascii_ws(raw[body_end - 1u64]) {
+        body_end -= 1u64
+    }
+    if body_end < body_start + 2u64 || raw[body_start] != '{' || raw[body_end - 1u64] != '}' {
+        return resp
+    }
+    let body: [u8] = raw[body_start..body_end]
+    let has_abi: bool = bytes_contains_str(body, "\"abi_schema_hash\":")
+    let has_drop: bool = bytes_contains_str(body, "\"dropped_commands\":")
+    if has_abi && has_drop {
+        return resp
+    }
+
+    let has_prev: bool = false
+    let bi: u64 = 1u64
+    while bi + 1u64 < body.len() {
+        if !is_ascii_ws(body[bi]) {
+            has_prev = true
+            break
+        }
+        bi += 1u64
+    }
+
+    let new_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 64u64)
+    new_body.push_bytes(body[0u64..(body.len() - 1u64)])
+    if !has_abi {
+        if has_prev {
+            new_body.push_byte(',')
+        }
+        new_body.push_str("\"abi_schema_hash\":\"")
+        let hex: str = wire.format_abi_hash_hex(abi_hash)
+        new_body.push_str(hex)
+        new_body.push_byte('"')
+        has_prev = true
+    }
+    if !has_drop {
+        if has_prev {
+            new_body.push_byte(',')
+        }
+        new_body.push_str("\"dropped_commands\":")
+        new_body.push_u64(dropped_commands)
+    }
+    new_body.push_byte('}')
+
+    rebuild_http_with_body(raw, hdr_end, new_body.view_of())
+}
+
+/// Dispatches a single raw HTTP/1.1 control request through `agent.dispatch_http_request`,
+/// retries `400 bad_action` `POST /act` `key` payloads with case-insensitive key names
+/// mapped to numeric GLFW codes (only after the upstream auth and framing firewall passed),
+/// and enriches `200 OK` `GET /state` payloads with `"abi_schema_hash"` and `"dropped_commands"`.
+pub fn dispatch_agent_http(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    client_id: i32,
+    raw_req: [u8],
+) -> Option<Vec<u8>> needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    let dropped: u64 = total_dropped_commands(core)
+    match agent.dispatch_http_request(mut core.agent, mut core.frame, mut ctx, mut core.gpu, client_id, raw_req) {
+        .Some(resp) => {
+            if is_bad_action_400(resp.view_of()) {
+                if rewrite_act_key_request(raw_req) is .Some(rewritten) {
+                    return agent.dispatch_http_request(
+                        mut core.agent,
+                        mut core.frame,
+                        mut ctx,
+                        mut core.gpu,
+                        client_id,
+                        rewritten.view_of(),
+                    )
+                }
+            }
+            .Some(enrich_state_http_response(raw_req, move resp, wire.ABI_SCHEMA_HASH, dropped))
+        },
+        .None => .None,
+    }
+}
+
+/// Polls the loopback agent IPC server once: runs `agent`'s frame-telemetry sync and
+/// parked `POST /wait` drain (without pulling queued requests by temporarily passing an
+/// empty `req_buf`), then dispatches up to `agent.MAX_POLLS_PER_FRAME` queued requests
+/// through `dispatch_agent_http` so every `GET /state` reply carries runtime telemetry.
+pub fn poll_agent_control(
+    mut core: RuntimeCore,
+    mut ctx: ui.UiContext,
+) -> u32 needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock, std.sys.Fs } {
+    if !core.agent.ready {
+        return 0u32
+    }
+    let saved_req: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.agent.req_buf, Vec.new<u8>())
+    let _synced: u32 = agent.poll_once(mut core.agent, mut core.frame, mut ctx, mut core.gpu)
+    core.agent.req_buf = move saved_req
+    if core.agent.req_buf.len() == 0u64 {
+        return 0u32
+    }
+    let cid_buf: [u8; 4] = [0u8; 4]
+    let handled: u32 = 0u32
+    while handled < agent.MAX_POLLS_PER_FRAME {
+        let got: i32 = sys.SysC.msys_ipc_poll_req(mut cid_buf, mut core.agent.req_buf.view_of_mut())
+        if got <= 0i32 {
+            break
+        }
+        let client_id: i32 = cid_buf[0u64].to_i32()
+            | (cid_buf[1u64].to_i32() << 8i32)
+            | (cid_buf[2u64].to_i32() << 16i32)
+            | (cid_buf[3u64].to_i32() << 24i32)
+        let req_len: u64 = got.to_u64()
+        let clamped: u64 = if req_len > core.agent.req_buf.len() { core.agent.req_buf.len() } else { req_len }
+        let raw_copy: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clamped)
+        raw_copy.push_bytes(core.agent.req_buf.view_of()[0u64..clamped])
+        match dispatch_agent_http(mut core, mut ctx, client_id, raw_copy.view_of()) {
+            .Some(resp) => {
+                let _sent: i32 = sys.SysC.msys_ipc_send_resp(client_id, resp.view_of())
+            },
+            .None => (),
+        }
+        handled += 1u32
+    }
+    handled
 }
