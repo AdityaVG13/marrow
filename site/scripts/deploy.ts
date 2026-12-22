@@ -88,6 +88,7 @@ const REQUIRED_MIME_EXTENSIONS = [
 
 const DEFAULT_MIME = "application/octet-stream";
 const FORBIDDEN_EXTENSIONS = [".zip", ".mvid"] as const;
+const HEADERS_ASSET_PATH = "/_headers";
 
 interface ManifestEntry {
   hash: string;
@@ -111,6 +112,7 @@ interface ScanResult {
   manifest: AssetManifest;
   byHash: Map<string, ScannedFile>;
   totalBytes: number;
+  headers: string | null;
 }
 
 interface MimeCoverageEntry {
@@ -283,6 +285,7 @@ async function scanDist(distDir: string): Promise<ScanResult> {
 
   const violations: string[] = [];
   const files: ScannedFile[] = [];
+  let headers: string | null = null;
 
   async function walk(currentDir: string): Promise<void> {
     const entries = await readdir(currentDir, { withFileTypes: true });
@@ -354,6 +357,17 @@ async function scanDist(distDir: string): Promise<ScanResult> {
         continue;
       }
 
+      // Cloudflare Workers static assets reads _headers from metadata.assets.config._headers
+      // rather than serving /_headers as a public asset.
+      if (posixPath === HEADERS_ASSET_PATH) {
+        if (buf.includes(0)) {
+          violations.push(`Binary NUL byte rejected in ${HEADERS_ASSET_PATH}`);
+          continue;
+        }
+        headers = buf.toString("utf8").replace(/\r\n?/g, "\n");
+        continue;
+      }
+
       const ext = extractExtension(entry.name);
       const mime = mimeForExtension(ext);
       const hash = hashAsset(buf, ext);
@@ -395,7 +409,7 @@ async function scanDist(distDir: string): Promise<ScanResult> {
     totalBytes += file.size;
   }
 
-  return { distDir: realDist, files, manifest, byHash, totalBytes };
+  return { distDir: realDist, files, manifest, byHash, totalBytes, headers };
 }
 
 function assertRequiredFiles(scan: ScanResult): void {
@@ -723,6 +737,7 @@ async function runBuildManifest(args: CliArgs): Promise<void> {
     maxAssetBytes: MAX_ASSET_BYTES,
     mimeCoverage,
     unknownExtensions,
+    hasHeaders: scan.headers !== null,
   };
 
   if (!args.outPath) {
@@ -757,6 +772,7 @@ async function runDryRun(args: CliArgs): Promise<void> {
           })),
           mimeCoverage,
           unknownExtensions,
+          hasHeaders: scan.headers !== null,
         },
         null,
         2,
@@ -773,6 +789,9 @@ async function runDryRun(args: CliArgs): Promise<void> {
   console.log("[deploy] Largest 5 files:");
   for (const file of top) {
     console.log(`  - ${file.rel} (${formatMiB(file.size)} MiB, ${file.size} B, ${file.mime})`);
+  }
+  if (scan.headers !== null) {
+    console.log(`[deploy] Headers file: ${HEADERS_ASSET_PATH} (applied via assets.config._headers)`);
   }
   if (unknownExtensions.length > 0) {
     console.log(`[deploy] Fallback MIME (${DEFAULT_MIME}) extensions: ${unknownExtensions.join(", ")}`);
@@ -871,13 +890,19 @@ async function runDeploy(args: CliArgs): Promise<void> {
 
   const stats = await uploadBuckets(accountId, sessionJwt, buckets, scan);
 
+  const assetConfig: { not_found_handling: string; _headers?: string } = {
+    not_found_handling: NOT_FOUND_HANDLING,
+  };
+  if (scan.headers !== null) {
+    assetConfig._headers = scan.headers;
+    console.error(`[deploy] Attaching ${HEADERS_ASSET_PATH} rules via assets.config._headers.`);
+  }
+
   const metadata = {
     compatibility_date: COMPATIBILITY_DATE,
     assets: {
       jwt: stats.completionJwt,
-      config: {
-        not_found_handling: NOT_FOUND_HANDLING,
-      },
+      config: assetConfig,
     },
   };
 
@@ -908,6 +933,7 @@ async function runDeploy(args: CliArgs): Promise<void> {
     worker: workerName,
     compatibilityDate: COMPATIBILITY_DATE,
     notFoundHandling: NOT_FOUND_HANDLING,
+    hasHeaders: scan.headers !== null,
     fileCount: scan.files.length,
     totalBytes: scan.totalBytes,
     bucketsUploaded: stats.bucketsUploaded,
@@ -1099,7 +1125,20 @@ async function runSelfTest(): Promise<void> {
     assert.equal(parsedDirect.accountId, "acc-2");
     assert.equal(parsedDirect.buckets.length, 2);
 
-    // 8. Verify defaults match project config.
+    // 8. Verify root _headers is captured as LF config and omitted from the asset manifest.
+    assert.equal(scan.headers, null);
+    const headersFile = join(dist, "_headers");
+    await writeFile(headersFile, "/fonts/*\r\n  Cache-Control: public, max-age=31536000, immutable\r\n");
+    const headersScan = await scanDist(dist);
+    assert.equal(headersScan.headers, "/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n");
+    assert.equal(HEADERS_ASSET_PATH in headersScan.manifest, false);
+    assert.equal(headersScan.files.length, 6);
+    assert.deepEqual(buildMimeCoverage(headersScan.files).unknownExtensions, []);
+    await writeFile(headersFile, new Uint8Array([0x2f, 0x00]));
+    await expectRejectsWith(() => scanDist(dist), /Binary NUL byte rejected/);
+    await rm(headersFile);
+
+    // 9. Verify defaults match project config.
     assert.equal(DEFAULT_ACCOUNT_ID, "39c67c75a6dea6b31be9c3b1d026086e");
     assert.equal(DEFAULT_WORKER_NAME, "marrowmc");
     assert.equal(COMPATIBILITY_DATE, "2026-12-01");
