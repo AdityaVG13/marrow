@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
+import com.marrow.hostcore.HostWorldActions.DropOutcome;
 import com.marrow.hostcore.HostWorldActions.LegacyNbtReader;
 import com.marrow.hostcore.HostWorldActions.ReflectiveItemStackResolver;
 import com.marrow.hostcore.HostWorldActions.SynthMouseCommand;
@@ -1475,8 +1476,11 @@ public final class HostWorldActionsTest {
         check(act255.handleDropItems(srv255, p65, 0, p65.length), "full 65 drop succeeds at 255/256");
         checkEq(HostWorldActions.MAX_PENDING_DROPS - 1, act255.pendingDropCount(), "slot released after full spawn");
 
-        // clearPendingDrops() mid-spawn never leaks, underflows, or resurrects the remainder.
+        // clearPendingDrops() mid-spawn preserves the clear, discards the 1-item remainder,
+        // and reports DROP_PARTIAL_CANCELLED distinctly from a 0-spawn rejection.
         final HostWorldActions actClr = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        checkEq(DropOutcome.Kind.NONE, actClr.lastDropOutcome().kind(), "initial lastDropOutcome is NONE");
+        checkEq(0L, actClr.partialCancelledCount(), "initial partialCancelledCount is 0");
         StubModServer srvClr = new StubModServer();
         final StubModServerLevel owClr = new StubModServerLevel(StubModLevel.OW);
         srvClr.putLevel(owClr);
@@ -1492,6 +1496,136 @@ public final class HostWorldActionsTest {
         check(!actClr.handleDropItems(srvClr, p65, 0, p65.length),
                 "split drop returns false when pending queue cleared mid-spawn");
         checkEq(0, actClr.pendingDropCount(), "pendingDropCount == 0 after mid-spawn clear (no underflow or leak)");
+        checkEq(1, owClr.spawned.size(), "64 chunk already spawned before mid-spawn clear");
+        checkEq(64, ((StubModItemEntity) owClr.spawned.get(0)).stack.count, "spawned chunk count == 64");
+        checkEq(1L, actClr.partialCancelledCount(), "partialCancelledCount incremented to 1");
+        DropOutcome clrOut = actClr.lastDropOutcome();
+        checkEq(DropOutcome.Kind.PARTIAL_CANCELLED, clrOut.kind(), "lastDropOutcome is PARTIAL_CANCELLED");
+        check(clrOut.isPartial(), "PARTIAL_CANCELLED isPartial");
+        check(clrOut.isPartialCancelled(), "PARTIAL_CANCELLED isPartialCancelled");
+        check(!clrOut.safeToRetryWholeCommand(), "PARTIAL_CANCELLED must not retry whole command");
+        checkEq(64L, clrOut.spawnedItems(), "PARTIAL_CANCELLED spawnedItems == 64");
+        checkEq(1L, clrOut.unspawnedItems(), "PARTIAL_CANCELLED unspawnedItems == 1");
+        checkEq(1, clrOut.spawnedEntities(), "PARTIAL_CANCELLED spawnedEntities == 1");
+        checkEq(1, clrOut.unspawnedEntities(), "PARTIAL_CANCELLED unspawnedEntities == 1");
+        boolean sawPartialCancelledWarn = false;
+        for (HostDiagRing.Entry entry : actClr.diagnostics().snapshot()) {
+            if (entry.severity() == HostDiagRing.Severity.WARN
+                    && "DROP_PARTIAL_CANCELLED".equals(entry.code())
+                    && entry.message().contains("spawned=64")
+                    && entry.message().contains("unspawned=1")) {
+                sawPartialCancelledWarn = true;
+            }
+        }
+        check(sawPartialCancelledWarn, "WARN DROP_PARTIAL_CANCELLED recorded with spawned=64 unspawned=1");
+
+        // Contrast with a 0-spawn rejection: distinct REJECTED outcome, safe to retry, counter unchanged.
+        owClr.onAddEntity = null;
+        owClr.rejectOnAddCall = -1;
+        owClr.rejectSpawn = true;
+        check(!actClr.handleDropItems(srvClr, p65, 0, p65.length), "0-spawn rejection returns false");
+        checkEq(DropOutcome.Kind.REJECTED, actClr.lastDropOutcome().kind(), "0-spawn rejection kind is REJECTED");
+        check(actClr.lastDropOutcome().safeToRetryWholeCommand(), "0-spawn rejection safe to retry whole command");
+        checkEq(0L, actClr.lastDropOutcome().spawnedItems(), "0-spawn rejection spawnedItems == 0");
+        checkEq(65L, actClr.lastDropOutcome().unspawnedItems(), "0-spawn rejection unspawnedItems == 65");
+        checkEq(1L, actClr.partialCancelledCount(), "0-spawn rejection did not increment partialCancelledCount");
+
+        // Verify SPAWNED_ALL and QUEUED outcomes as well.
+        owClr.rejectSpawn = false;
+        check(actClr.handleDropItems(srvClr, p65, 0, p65.length), "full 65 drop succeeds");
+        checkEq(DropOutcome.Kind.SPAWNED_ALL, actClr.lastDropOutcome().kind(), "full drop kind is SPAWNED_ALL");
+        checkEq(65L, actClr.lastDropOutcome().spawnedItems(), "full drop spawnedItems == 65");
+        check(actClr.handleDropItems(null, p65, 0, p65.length), "null server queues drop");
+        checkEq(DropOutcome.Kind.QUEUED, actClr.lastDropOutcome().kind(), "queued drop kind is QUEUED");
+        actClr.clearPendingDrops();
+
+        // clearPendingDrops() mid-flush after partial spawn also records DROP_PARTIAL_CANCELLED.
+        final HostWorldActions actFlushClr = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        StubModServer srvFlushClr = new StubModServer();
+        check(actFlushClr.handleDropItems(srvFlushClr, p65, 0, p65.length), "queue 65 for flush-clear test");
+        final StubModServerLevel owFlushClr = new StubModServerLevel(StubModLevel.OW);
+        owFlushClr.rejectOnAddCall = 2;
+        owFlushClr.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (owFlushClr.addCalls == 2) {
+                    actFlushClr.clearPendingDrops();
+                }
+            }
+        };
+        srvFlushClr.putLevel(owFlushClr);
+        checkEq(0, actFlushClr.flushPendingDrops(srvFlushClr), "flush-clear returns 0 completed");
+        checkEq(0, actFlushClr.pendingDropCount(), "flush-clear discarded remainder");
+        checkEq(1L, actFlushClr.partialCancelledCount(), "flush-clear incremented partialCancelledCount");
+
+        // 1d. VirtualMachineError on 2nd chunk of a 65-item flush requeues ONLY the 1-item suffix
+        // (preserving trailing queued commands in order) and immediately rethrows the error.
+        final HostWorldActions actVme = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        StubModServer srvVme = new StubModServer();
+        byte[] pDirt10 = HostWorldActions.encodeDropItems(0, 0, 2, 64, 2, dirtKey, 10L);
+        check(actVme.handleDropItems(srvVme, p65, 0, p65.length), "queue 65 stone before VME flush");
+        check(actVme.handleDropItems(srvVme, pDirt10, 0, pDirt10.length), "queue 10 dirt behind 65 stone");
+        final StubModServerLevel owVme = new StubModServerLevel(StubModLevel.OW);
+        final InternalError boom = new InternalError("simulated vm error on 2nd chunk");
+        owVme.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (owVme.addCalls == 2) {
+                    throw boom;
+                }
+            }
+        };
+        srvVme.putLevel(owVme);
+        Throwable caughtVme = null;
+        try {
+            actVme.flushPendingDrops(srvVme);
+        } catch (VirtualMachineError e) {
+            caughtVme = e;
+        }
+        check(caughtVme == boom, "flushPendingDrops immediately rethrew exact VirtualMachineError");
+        checkEq(1, owVme.spawned.size(), "only 1st chunk (64) spawned before VME");
+        checkEq(64, ((StubModItemEntity) owVme.spawned.get(0)).stack.count, "1st chunk count == 64 before VME");
+        checkEq(2, actVme.pendingDropCount(), "only 1-item suffix + trailing 10-dirt remain queued");
+
+        owVme.onAddEntity = null;
+        checkEq(2, actVme.flushPendingDrops(srvVme), "retry flush spawns 1-item suffix and trailing 10-dirt");
+        checkEq(0, actVme.pendingDropCount(), "queue empty after VME recovery flush");
+        checkEq(3, owVme.spawned.size(), "total 3 entities spawned with zero duplication");
+        checkEq(1, ((StubModItemEntity) owVme.spawned.get(1)).stack.count, "requeued suffix count == 1 (not 65)");
+        checkEq(10, ((StubModItemEntity) owVme.spawned.get(2)).stack.count, "trailing dirt count == 10 preserved");
+
+        // Direct handleDropItems VME on 2nd chunk of 65 converts reserved slot into 1-item suffix and rethrows.
+        final HostWorldActions actDirVme = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+        StubModServer srvDirVme = new StubModServer();
+        final StubModServerLevel owDirVme = new StubModServerLevel(StubModLevel.OW);
+        final InternalError dirBoom = new InternalError("simulated direct vm error on 2nd chunk");
+        owDirVme.onAddEntity = new Runnable() {
+            @Override
+            public void run() {
+                if (owDirVme.addCalls == 2) {
+                    throw dirBoom;
+                }
+            }
+        };
+        srvDirVme.putLevel(owDirVme);
+        Throwable caughtDirVme = null;
+        try {
+            actDirVme.handleDropItems(srvDirVme, p65, 0, p65.length);
+        } catch (VirtualMachineError e) {
+            caughtDirVme = e;
+        }
+        check(caughtDirVme == dirBoom, "direct handleDropItems immediately rethrew exact VirtualMachineError");
+        checkEq(1, owDirVme.spawned.size(), "direct VME spawned 64 chunk");
+        checkEq(1, actDirVme.pendingDropCount(), "direct VME converted reserved slot into 1-item suffix");
+        checkEq(DropOutcome.Kind.PARTIAL_ERROR, actDirVme.lastDropOutcome().kind(), "direct VME outcome PARTIAL_ERROR");
+        checkEq(64L, actDirVme.lastDropOutcome().spawnedItems(), "direct VME spawnedItems == 64");
+        checkEq(1L, actDirVme.lastDropOutcome().unspawnedItems(), "direct VME unspawnedItems == 1");
+        check(actDirVme.lastDropOutcome().remainderQueued(), "direct VME remainderQueued == true");
+        check(!actDirVme.lastDropOutcome().safeToRetryWholeCommand(), "direct VME not safe to retry whole command");
+        owDirVme.onAddEntity = null;
+        checkEq(1, actDirVme.flushPendingDrops(srvDirVme), "direct VME recovery flush spawns remaining 1");
+        checkEq(1, ((StubModItemEntity) owDirVme.spawned.get(1)).stack.count, "direct VME suffix count == 1");
+        checkEq(0, actDirVme.pendingDropCount(), "direct VME queue empty after recovery");
     }
 
     private static void testTeleport121() throws Exception {

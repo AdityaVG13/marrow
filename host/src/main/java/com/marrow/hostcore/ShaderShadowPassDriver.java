@@ -1353,7 +1353,9 @@ public final class ShaderShadowPassDriver {
         float getFloat(int pname);
         /**
          * Reads a float-vector state parameter (such as {@link #GL_COLOR_CLEAR_VALUE}) into
-         * {@code out}. Returns {@code true} when supported and populated.
+         * {@code out}. Returns {@code true} when supported and populated. When {@code false} is
+         * returned for {@link #GL_COLOR_CLEAR_VALUE}, shadow color attachment clears are skipped
+         * (depth-only clear) so the host clear color is never overwritten without restoration.
          */
         default boolean getFloatv(int pname, float[] out) {
             return false;
@@ -3068,13 +3070,18 @@ public final class ShaderShadowPassDriver {
                 disabledScissor = true;
                 gl.disable(GL_SCISSOR_TEST);
             }
-            if (hasColorAttachments) {
+            if (hasColorAttachments && savedHasClearColor) {
                 mutatedClearColor = true;
                 gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
                 mutatedClearDepth = true;
                 gl.clearDepth(1.0);
                 gl.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
             } else {
+                if (hasColorAttachments) {
+                    logWarn(diag, "SHADOW_CLEAR_COLOR_QUERY_UNSUPPORTED",
+                            "ShadowGl.getFloatv(GL_COLOR_CLEAR_VALUE) returned false; "
+                                    + "skipping shadow color clear to preserve host clear color");
+                }
                 mutatedClearDepth = true;
                 gl.clearDepth(1.0);
                 gl.clear(GL_DEPTH_BUFFER_BIT);
@@ -3084,7 +3091,7 @@ public final class ShaderShadowPassDriver {
             throw rethrowUnchecked(t);
         } finally {
             Throwable restoreFailure = null;
-            if (mutatedClearColor && savedHasClearColor) {
+            if (mutatedClearColor) {
                 try {
                     gl.clearColor(
                             savedClearColor[0], savedClearColor[1], savedClearColor[2], savedClearColor[3]);

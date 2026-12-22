@@ -1574,6 +1574,41 @@ public final class ShaderShadowPassDriverTest {
         checkNear(0.25f, gl.lastClearColor[0], 0.0f, "clearColor still restored when scissor restore throws");
         checkNear(0.5, gl.lastClearDepth, 0.0, "clearDepth still restored when scissor restore throws");
         check(!driver.isInShadowPass(), "driver exited shadow pass after restore throw");
+
+        // Unsupported getFloatv (default ShadowGl returning false) with color attachments must NOT
+        // mutate glClearColor; it clears depth only, restores depth/scissor, and logs a warning.
+        gl.scissorEnabled = true;
+        gl.lastClearColor[0] = 0.25f;
+        gl.lastClearColor[1] = 0.5f;
+        gl.lastClearColor[2] = 0.75f;
+        gl.lastClearColor[3] = 1.0f;
+        gl.lastClearDepth = 0.5;
+        gl.clearColorCalls = 0;
+        gl.supportGetFloatv = false;
+        try {
+            driver.setExternalShadowTarget(40, 0, 512, true);
+            check(driver.executeShadowPass(bridge, gl, null, null, null, null),
+                    "pass succeeds with unsupported getFloatv");
+        } finally {
+            gl.supportGetFloatv = true;
+        }
+        checkEq(0, gl.clearColorCalls, "unsupported getFloatv never mutated glClearColor");
+        checkNear(0.25f, gl.lastClearColor[0], 0.0f, "host clearColor r preserved");
+        checkNear(0.5f, gl.lastClearColor[1], 0.0f, "host clearColor g preserved");
+        checkNear(0.75f, gl.lastClearColor[2], 0.0f, "host clearColor b preserved");
+        checkNear(1.0f, gl.lastClearColor[3], 0.0f, "host clearColor a preserved");
+        checkEq(ShaderShadowPassDriver.GL_DEPTH_BUFFER_BIT, gl.lastClearMask,
+                "unsupported getFloatv cleared depth buffer only");
+        checkNear(0.5, gl.lastClearDepth, 0.0, "clearDepth restored when getFloatv unsupported");
+        check(gl.scissorEnabled, "scissor restored when getFloatv unsupported");
+        boolean sawUnsupportedWarn = false;
+        for (HostDiagRing.Entry entry : diag.snapshot()) {
+            if (entry.severity() == HostDiagRing.Severity.WARN
+                    && "SHADOW_CLEAR_COLOR_QUERY_UNSUPPORTED".equals(entry.code())) {
+                sawUnsupportedWarn = true;
+            }
+        }
+        check(sawUnsupportedWarn, "WARN SHADOW_CLEAR_COLOR_QUERY_UNSUPPORTED emitted");
     }
 
     private static void testShadowPassManagedGlStateSyncMc26Restore() {
@@ -1857,6 +1892,7 @@ public final class ShaderShadowPassDriverTest {
         int clearCount;
         int clearColorCalls;
         int clearDepthCalls;
+        boolean supportGetFloatv = true;
         RuntimeException throwOnClear;
         int throwOnClearColorCall;
         int throwOnClearDepthCall;
@@ -2075,6 +2111,9 @@ public final class ShaderShadowPassDriverTest {
         }
         @Override public boolean getFloatv(int pname, float[] out) {
             totalCalls++;
+            if (!supportGetFloatv) {
+                return ShadowGl.super.getFloatv(pname, out);
+            }
             if (pname == ShaderShadowPassDriver.GL_COLOR_CLEAR_VALUE && out != null && out.length >= 4) {
                 System.arraycopy(lastClearColor, 0, out, 0, 4);
                 return true;

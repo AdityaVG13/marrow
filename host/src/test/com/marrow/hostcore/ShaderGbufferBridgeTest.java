@@ -1847,6 +1847,92 @@ public final class ShaderGbufferBridgeTest {
         checkEq(19, gl.boundReadFbo, "standalone read FBO 19 restored after uniform throw");
         checkEq(3, gl.boundProgram, "program 3 restored after uniform throw");
         checkEq(0, bridge.getBypassDepth(), "bypassDepth 0 after uniform throw");
+
+        // 6. Off-thread setEnabled(false) during beginFrame() snapshot aborts without GL mutation or deadlock.
+        gl.expectedThread = Thread.currentThread();
+        gl.glCallsFromOtherThread = 0;
+        gl.boundFbo = 7;
+        gl.boundReadFbo = 19;
+        gl.boundProgram = 3;
+        bridge.setEnabled(true);
+        gl.onGetBoundFramebuffer = new Runnable() {
+            @Override public void run() {
+                gl.onGetBoundFramebuffer = null;
+                Thread t = new Thread(new Runnable() {
+                    @Override public void run() {
+                        bridge.setEnabled(false);
+                    }
+                }, "gbuf-disable-during-snapshot");
+                t.start();
+                try {
+                    t.join(5000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted waiting for disable-during-snapshot thread", ie);
+                }
+            }
+        };
+        bridge.beginFrame();
+        checkEq(0, gl.glCallsFromOtherThread, "zero GL calls off-thread during snapshot disable");
+        check(!bridge.isEnabled(), "disabled after off-thread disable during snapshot");
+        check(!bridge.isInFrame(), "inFrame stays false when disabled during snapshot");
+        checkEq(7, gl.boundFbo, "draw FBO never mutated when disabled during snapshot");
+        checkEq(19, gl.boundReadFbo, "read FBO never mutated when disabled during snapshot");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth 0 after aborted beginFrame");
+        int callsAfterAbort = gl.totalCalls;
+        bridge.endFrame();
+        checkEq(callsAfterAbort, gl.totalCalls, "endFrame is no-op after aborted beginFrame");
+
+        // 7. Off-thread setEnabled(false) right after beginFrame commits inFrame defers restore to owner endFrame.
+        bridge.setEnabled(true);
+        gl.glCallsFromOtherThread = 0;
+        gl.onInternalGlCall = new Runnable() {
+            @Override public void run() {
+                gl.onInternalGlCall = null;
+                Thread t = new Thread(new Runnable() {
+                    @Override public void run() {
+                        bridge.setEnabled(false);
+                    }
+                }, "gbuf-disable-during-bind");
+                t.start();
+                try {
+                    t.join(5000L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError("Interrupted waiting for disable-during-bind thread", ie);
+                }
+            }
+        };
+        bridge.beginFrame();
+        checkEq(0, gl.glCallsFromOtherThread, "zero GL calls off-thread during bind disable");
+        check(!bridge.isEnabled(), "disabled after off-thread disable during bind");
+        check(bridge.isInFrame(), "inFrame remains true until owner endFrame restores");
+        checkEq(10, gl.boundFbo, "gbuffer FBO bound on owner thread");
+        final boolean[] sawInFrameDuringEnd = new boolean[] { true };
+        final boolean[] sawBypassDuringEnd = new boolean[] { true };
+        gl.onInternalGlCall = new Runnable() {
+            @Override public void run() {
+                if (!bridge.isInFrame()) {
+                    sawInFrameDuringEnd[0] = false;
+                }
+                if (!bridge.isBypassActive()) {
+                    sawBypassDuringEnd[0] = false;
+                }
+            }
+        };
+        bridge.endFrame();
+        gl.onInternalGlCall = null;
+        check(sawInFrameDuringEnd[0], "inFrame remained true throughout endFrame GL restores");
+        check(sawBypassDuringEnd[0], "bypass remained active throughout endFrame GL restores");
+        check(!bridge.isInFrame(), "inFrame false after deferred endFrame");
+        checkEq(0, bridge.getBypassDepth(), "bypassDepth 0 after deferred endFrame");
+        checkEq(ShaderGbufferBridge.STAGE_NONE, bridge.getCurrentStage(), "stage NONE after deferred endFrame");
+        check(!bridge.isInShadowPass(), "inShadowPass false after deferred endFrame");
+        check(!bridge.isInterceptActive(), "interceptActive false after deferred endFrame");
+        checkEq(7, gl.boundFbo, "draw FBO 7 restored after deferred endFrame");
+        checkEq(19, gl.boundReadFbo, "read FBO 19 restored after deferred endFrame");
+        checkEq(3, gl.boundProgram, "program 3 restored after deferred endFrame");
+        gl.expectedThread = null;
     }
 
     private static void testManagedGlStateSyncMc26AndCacheResync() {
@@ -1870,16 +1956,20 @@ public final class ShaderGbufferBridgeTest {
         check(ShaderGbufferBridge.bindManagedGlStateSync(HostAbi.MC_1_21_1, failIfQueried, diag) == null,
                 "1.21.1 skips ClassLoader lookup");
 
-        // Bind reflective 26.1.2 sync against fake GlStateManager and GlCommandEncoder classes.
+        // Bind reflective 26.1.2 sync mirroring real public GpuDevice wrapper -> private final
+        // GpuDeviceBackend backend -> non-public GlDevice -> non-public GlCommandEncoder.lastProgram.
         FakeLwjgl3.reset();
         FakeMc26GlStateManager.reset();
         FakeMc26GlCommandEncoder encoder = new FakeMc26GlCommandEncoder();
-        FakeMc26GlDevice device = new FakeMc26GlDevice(encoder);
-        FakeMc26RenderSystem.device = device;
+        FakeMc26GlDevice glDevice = new FakeMc26GlDevice(encoder);
+        FakeMc26GpuDevice gpuDevice = new FakeMc26GpuDevice(glDevice);
+        FakeMc26RenderSystem.device = gpuDevice;
         try {
             ManagedGlStateSync sync = ShaderGbufferBridge.bindManagedGlStateSyncFromClasses(
                     FakeMc26GlStateManager.class,
                     FakeMc26RenderSystem.class,
+                    FakeMc26GpuDevice.class,
+                    FakeMc26GpuDeviceBackend.class,
                     FakeMc26GlDevice.class,
                     FakeMc26GlCommandEncoder.class,
                     diag);
@@ -1991,8 +2081,51 @@ public final class ShaderGbufferBridgeTest {
                 hooked.endBypass();
             }
             checkEq(beforeClear + 1, counts[2], "clearCachedProgramIfNeeded invokes on changed program");
+
+            // Non-GL backend inside GpuDevice wrapper is a safe no-op and does not disable reset.
+            encoder.lastProgram = "keep_me";
+            FakeMc26RenderSystem.device = new FakeMc26GpuDevice(new FakeMc26GpuDeviceBackend() {
+                @Override public Object createCommandEncoder() {
+                    return encoder;
+                }
+            });
+            sync.clearCachedProgramIfNeeded(1, 2);
+            check(encoder.lastProgram != null, "non-GL backend skipped without clearing GlCommandEncoder");
+            FakeMc26RenderSystem.device = gpuDevice;
+            sync.clearCachedProgramIfNeeded(1, 2);
+            check(encoder.lastProgram == null, "reset stays enabled after non-GL backend");
+
+            // Non-public direct GlDevice without GpuDevice wrapper or public interface also binds
+            // via setAccessible(true) + MethodHandles.lookup().unreflect (not publicLookup()).
+            FakeMc26GlCommandEncoder directEncoder = new FakeMc26GlCommandEncoder();
+            directEncoder.lastProgram = "direct_prog";
+            FakeMc26RenderSystemDirect.device = new FakeMc26DirectGlDevice(directEncoder);
+            try {
+                ManagedGlStateSync directSync = ShaderGbufferBridge.bindManagedGlStateSyncFromClasses(
+                        FakeMc26GlStateManager.class,
+                        FakeMc26RenderSystemDirect.class,
+                        FakeMc26DirectGlDevice.class,
+                        FakeMc26GlCommandEncoder.class,
+                        diag);
+                check(directSync != null, "direct non-public GlDevice sync bound");
+                if (directSync != null) {
+                    directSync.clearCachedProgramIfNeeded(1, 2);
+                }
+                check(directEncoder.lastProgram == null, "direct non-public GlDevice cleared lastProgram");
+            } finally {
+                FakeMc26RenderSystemDirect.device = null;
+            }
+
+            // Confirm zero skip/failure diagnostics were emitted for the valid 26.1.2 bindings.
+            for (HostDiagRing.Entry entry : diag.snapshot()) {
+                check(!"GBUFFER_MC26_ENCODER_SYNC_SKIPPED".equals(entry.code()),
+                        "no GBUFFER_MC26_ENCODER_SYNC_SKIPPED: " + entry.message());
+                check(!"GBUFFER_MC26_CLEAR_PROGRAM_FAILED".equals(entry.code()),
+                        "no GBUFFER_MC26_CLEAR_PROGRAM_FAILED: " + entry.message());
+            }
         } finally {
             FakeMc26RenderSystem.device = null;
+            FakeMc26RenderSystemDirect.device = null;
             FakeMc26GlStateManager.reset();
         }
     }
@@ -2045,24 +2178,64 @@ public final class ShaderGbufferBridgeTest {
         }
     }
 
+    /** Mirrors public interface {@code com.mojang.blaze3d.systems.GpuDeviceBackend}. */
+    public interface FakeMc26GpuDeviceBackend {
+        Object createCommandEncoder();
+    }
+
+    /** Mirrors public wrapper class {@code com.mojang.blaze3d.systems.GpuDevice}. */
+    public static final class FakeMc26GpuDevice {
+        private final FakeMc26GpuDeviceBackend backend;
+
+        FakeMc26GpuDevice(FakeMc26GpuDeviceBackend backend) {
+            this.backend = backend;
+        }
+
+        public Object createCommandEncoder() {
+            throw new AssertionError("Should unwrap GpuDevice.backend instead of allocating wrapper CommandEncoder");
+        }
+    }
+
     public static final class FakeMc26RenderSystem {
+        static FakeMc26GpuDevice device;
+        public static FakeMc26GpuDevice tryGetDevice() {
+            return device;
+        }
+    }
+
+    public static final class FakeMc26RenderSystemDirect {
         static Object device;
         public static Object tryGetDevice() {
             return device;
         }
     }
 
-    public static final class FakeMc26GlDevice {
+    /** Non-public class mirroring package-private {@code com.mojang.blaze3d.opengl.GlDevice}. */
+    private static final class FakeMc26GlDevice implements FakeMc26GpuDeviceBackend {
         private final Object encoder;
         FakeMc26GlDevice(Object encoder) {
             this.encoder = encoder;
         }
+        @Override
         public Object createCommandEncoder() {
             return encoder;
         }
     }
 
-    public static final class FakeMc26GlCommandEncoder {
+    /** Non-public device without a public interface to exercise lookup.unreflect on non-public classes. */
+    private static final class FakeMc26DirectGlDevice {
+        private final Object encoder;
+        FakeMc26DirectGlDevice(Object encoder) {
+            this.encoder = encoder;
+        }
+        @SuppressWarnings("unused")
+        public Object createCommandEncoder() {
+            return encoder;
+        }
+    }
+
+    /** Non-public class mirroring package-private {@code com.mojang.blaze3d.opengl.GlCommandEncoder}. */
+    private static final class FakeMc26GlCommandEncoder {
         private Object lastProgram;
     }
 
@@ -2097,8 +2270,9 @@ public final class ShaderGbufferBridgeTest {
         boolean throwOnDrawBuffers;
         boolean throwOnUniformMatrix4fv;
         Runnable onInternalGlCall;
-        int glCallsFromOtherThread;
-        Thread expectedThread;
+        Runnable onGetBoundFramebuffer;
+        volatile int glCallsFromOtherThread;
+        volatile Thread expectedThread;
         final List<String> log = new ArrayList<String>();
         final Map<String, Integer> uniformLocations = new HashMap<String, Integer>();
         int uniformLookupCount;
@@ -2120,10 +2294,14 @@ public final class ShaderGbufferBridgeTest {
             uniformLocations.put(program + ":" + name, Integer.valueOf(location));
         }
 
-        private void noteCall() {
+        private void noteThread() {
             if (expectedThread != null && Thread.currentThread() != expectedThread) {
                 glCallsFromOtherThread++;
             }
+        }
+
+        private void noteCall() {
+            noteThread();
             if (onInternalGlCall != null) {
                 onInternalGlCall.run();
             }
@@ -2173,6 +2351,7 @@ public final class ShaderGbufferBridgeTest {
         @Override
         public void viewport(int x, int y, int width, int height) {
             totalCalls++;
+            noteThread();
             viewportX = x;
             viewportY = y;
             viewportW = width;
@@ -2206,12 +2385,17 @@ public final class ShaderGbufferBridgeTest {
         @Override
         public int getBoundFramebuffer() {
             totalCalls++;
+            noteThread();
+            if (onGetBoundFramebuffer != null) {
+                onGetBoundFramebuffer.run();
+            }
             return boundFbo;
         }
 
         @Override
         public int getBoundReadFramebuffer() {
             totalCalls++;
+            noteThread();
             return boundReadFbo >= 0 ? boundReadFbo : boundFbo;
         }
 
