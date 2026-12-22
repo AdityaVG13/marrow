@@ -1281,9 +1281,9 @@ priv fn dual_ring_hdr_valid_addr(ring_addr: u64) -> bool {
 
 /// Initializes a 192-byte `DualRingHeader` at `ring_addr` matching `DualSpscRing.initialize`.
 ///
-/// Zeroes bytes `0..192`, stores `CAP = data_cap` at `0x80` and `DROPPED@0x88 = 0`,
-/// then publishes `TAIL@0x40` and `HEAD@0x00` as `0` with release ordering so metadata
-/// writes are visible before either cursor is observed. Returns `false` on null,
+/// Zeroes bytes `0..192`, release-stores `DROPPED@0x88`, `TAIL@0x40`, and `HEAD@0x00` as `0`,
+/// then publishes `CAP@0x80 = data_cap` last with release ordering so any reader that
+/// acquire-loads `CAP` observes the zeroed header fields and cursors. Returns `false` on null,
 /// unaligned (non-8-byte-aligned), overflowing address, or invalid capacity.
 pub fn dual_ring_init(ring_addr: u64, data_cap: u64) -> bool needs { sys.SysC } {
     if !dual_ring_hdr_valid_addr(ring_addr) || !dual_ring_is_valid_cap(data_cap) {
@@ -1294,10 +1294,11 @@ pub fn dual_ring_init(ring_addr: u64, data_cap: u64) -> bool needs { sys.SysC } 
     }
     let zeros: [u8; 192] = [0u8; 192]
     sys.SysC.msys_mem_write(ring_addr, zeros)
-    raw_write_u64(ring_addr + wire.RING_OFF_CAP, data_cap)
-    raw_write_u64(ring_addr + wire.RING_OFF_DROPPED, 0u64)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_DROPPED, 0u64)
     sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_TAIL, 0u64)
     sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_HEAD, 0u64)
+    // Publish CAP last with release ordering so attach() acquire-loading CAP observes zeroed header fields.
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_CAP, data_cap)
     true
 }
 
@@ -1322,28 +1323,28 @@ pub fn dual_ring_tail(ring_addr: u64) -> u64 needs { sys.SysC } {
 }
 
 /// Reads the payload byte capacity (`CAP@0x80`) of a v2 `DualSpscRing`
-/// (`0` when `ring_addr` is null or not 8-byte aligned).
+/// with acquire ordering (`0` when `ring_addr` is null or not 8-byte aligned).
 pub fn dual_ring_cap(ring_addr: u64) -> u64 needs { sys.SysC } {
     if !dual_ring_hdr_valid_addr(ring_addr) {
         0u64
     } else {
-        raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+        sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
     }
 }
 
 /// Reads the cumulative overflow drop counter (`DROPPED@0x88`) of a v2 `DualSpscRing`
-/// (`0` when `ring_addr` is null or not 8-byte aligned).
+/// with acquire ordering (`0` when `ring_addr` is null or not 8-byte aligned).
 pub fn dual_ring_dropped(ring_addr: u64) -> u64 needs { sys.SysC } {
     if !dual_ring_hdr_valid_addr(ring_addr) {
         0u64
     } else {
-        raw_read_u64(ring_addr + wire.RING_OFF_DROPPED)
+        sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_DROPPED)
     }
 }
 
 priv fn dual_ring_inc_dropped(ring_addr: u64) needs { sys.SysC } {
-    let cur: u64 = raw_read_u64(ring_addr + wire.RING_OFF_DROPPED)
-    raw_write_u64(ring_addr + wire.RING_OFF_DROPPED, u64_wrap_add(cur, 1u64))
+    let cur: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_DROPPED)
+    sys.SysC.msys_atomic_store_u64_rel(ring_addr + wire.RING_OFF_DROPPED, u64_wrap_add(cur, 1u64))
 }
 
 priv fn dual_ring_write_prefix(
@@ -1438,7 +1439,7 @@ priv fn dual_ring_push_parts(
     if !dual_ring_hdr_valid_addr(ring_addr) {
         return false
     }
-    let cap: u64 = raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
     if !dual_ring_is_valid_cap(cap) || ring_addr > std.u64.MAX - (wire.RING_HEADER_BYTES + cap) {
         return false
     }
@@ -1494,7 +1495,7 @@ pub fn dual_ring_peek_len(ring_addr: u64) -> i64 needs { sys.SysC } {
     if !dual_ring_hdr_valid_addr(ring_addr) {
         return DUAL_RING_CORRUPT
     }
-    let cap: u64 = raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
     if !dual_ring_is_valid_cap(cap) || ring_addr > std.u64.MAX - (wire.RING_HEADER_BYTES + cap) {
         return DUAL_RING_CORRUPT
     }
@@ -1527,7 +1528,7 @@ priv fn dual_ring_pop_parts(
     if !dual_ring_hdr_valid_addr(ring_addr) {
         return DUAL_RING_CORRUPT
     }
-    let cap: u64 = raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+    let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
     if !dual_ring_is_valid_cap(cap) || ring_addr > std.u64.MAX - (wire.RING_HEADER_BYTES + cap) {
         return DUAL_RING_CORRUPT
     }
@@ -1593,7 +1594,7 @@ pub fn dual_ring_cmd_push(
         return false
     }
     if payload.len() > 0xFFFF_FFFFu64 {
-        let cap: u64 = raw_read_u64(ring_addr + wire.RING_OFF_CAP)
+        let cap: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_CAP)
         if dual_ring_is_valid_cap(cap) {
             dual_ring_inc_dropped(ring_addr)
         }
@@ -3669,5 +3670,80 @@ pub fn close_all_mmaps() needs { sys.SysC } {
     while s < MAX_MMAP_SLOTS {
         sys.SysC.msys_mmap_close(s)
         s += 1u32
+    }
+}
+
+test "dual_ring_init_and_dropped_atomic_ordering_and_wrap" {
+    provide { sys.SysC, RtC } {
+        let cap: u64 = 16u64
+        let total: u64 = dual_ring_total_bytes(cap)
+        let r: u64 = RtC.mrt_alloc_zero(total)
+        assert r != 0u64 && (r & 7u64) == 0u64
+        defer RtC.mrt_free(r)
+
+        // Poison the full 192-byte header, then verify dual_ring_init clears all fields and publishes CAP.
+        let dirty: [u8; 192] = [0xAAu8; 192]
+        sys.SysC.msys_mem_write(r, dirty)
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_CAP, 128u64)
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_DROPPED, 0xDEAD_BEEFu64)
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_HEAD, 0x40u64)
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_TAIL, 0x20u64)
+        assert dual_ring_init(r, cap)
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_DROPPED) == 0u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_TAIL) == 0u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_HEAD) == 0u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_CAP) == cap
+        assert dual_ring_dropped(r) == 0u64
+        assert dual_ring_tail(r) == 0u64
+        assert dual_ring_head(r) == 0u64
+        assert dual_ring_cap(r) == cap
+
+        let hdr: [u8; 192] = [0u8; 192]
+        sys.SysC.msys_mem_copy(r, mut hdr)
+        let i: u64 = 0u64
+        while i < 192u64 {
+            if i < wire.RING_OFF_CAP || i >= wire.RING_OFF_CAP + 8u64 {
+                assert hdr[i] == 0u8
+            }
+            i += 1u64
+        }
+
+        // Unaligned addresses fail closed without mutating the initialized ring header.
+        let off: u64 = 1u64
+        let one: [u8; 1] = [7u8]
+        let dst: [u8; 16] = [0u8; 16]
+        while off < 8u64 {
+            assert !dual_ring_init(r + off, cap)
+            assert dual_ring_cap(r + off) == 0u64
+            assert dual_ring_dropped(r + off) == 0u64
+            assert !dual_ring_push(r + off, one)
+            assert dual_ring_peek_len(r + off) == DUAL_RING_CORRUPT
+            assert dual_ring_pop(r + off, mut dst) == DUAL_RING_CORRUPT
+            off += 1u64
+        }
+        assert dual_ring_cap(r) == cap
+        assert dual_ring_dropped(r) == 0u64
+
+        // Fill the 16-byte ring with one 12-byte payload (4 + 12 = 16 B) and overflow it.
+        let payload: [u8; 12] = [3u8; 12]
+        assert dual_ring_push(r, payload)
+        assert !dual_ring_push(r, one)
+        assert dual_ring_dropped(r) == 1u64
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_DROPPED) == 1u64
+
+        // Overflowing via dual_ring_cmd_push and wrapping u64.MAX -> 0 publishes via release store.
+        let cmd_body: [u8; 8] = [9u8; 8]
+        assert !dual_ring_cmd_push(r, 1u16, 0u16, cmd_body)
+        assert dual_ring_dropped(r) == 2u64
+        sys.SysC.msys_atomic_store_u64_rel(r + wire.RING_OFF_DROPPED, std.u64.MAX)
+        assert dual_ring_dropped(r) == std.u64.MAX
+        assert !dual_ring_push(r, one)
+        assert sys.SysC.msys_atomic_load_u64_acq(r + wire.RING_OFF_DROPPED) == 0u64
+        assert dual_ring_dropped(r) == 0u64
+
+        // Pop observes the original record cleanly after overflow attempts.
+        assert dual_ring_peek_len(r) == 12i64
+        assert dual_ring_pop(r, mut dst) == 12i64
+        assert dual_ring_peek_len(r) == DUAL_RING_EMPTY
     }
 }

@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
+import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
@@ -757,13 +758,19 @@ public final class HostCoreAgent {
         public static synchronized HostCoreRuntime install(
             Instrumentation inst, String args, Path agentJar, Path gameDir
         ) throws IOException {
+            return install(inst, args, agentJar, gameDir, NativeBackend.create());
+        }
+
+        static synchronized HostCoreRuntime install(
+            Instrumentation inst, String args, Path agentJar, Path gameDir, NativeBackend backend
+        ) throws IOException {
+            Objects.requireNonNull(backend, "backend");
             Map<String, String> parsedArgs = parseAgentArgs(args);
             int mcVersion = parseMcVersion(option("marrow.mc", parsedArgs, "mc"));
             boolean headless = boolOption("marrow.headless", parsedArgs, "headless");
             boolean agent = boolOption("marrow.agent", parsedArgs, "agent");
             boolean server = boolOption("marrow.server", parsedArgs, "server");
 
-            NativeBackend backend = NativeBackend.create();
             HostCoreRuntime runtime = new HostCoreRuntime(backend, gameDir, mcVersion, headless, agent, server);
             boolean installed = false;
             ClassFileTransformer registeredAdapterTx = null;
@@ -865,7 +872,6 @@ public final class HostCoreAgent {
                 }
                 inst.addTransformer(transformer, false);
                 registeredCoreTx = transformer;
-                adapter21.install();
                 final com.marrow.bridge.VesselRuntime.TerrainDrawHandler terrain21 =
                     new com.marrow.bridge.VesselRuntime.TerrainDrawHandler() {
                         @Override
@@ -884,17 +890,32 @@ public final class HostCoreAgent {
                             );
                         }
                     };
-                com.marrow.bridge.VesselRuntime.terrainDrawHandler = terrain21;
-                adapter = adapter21;
+                final AtomicBoolean cleaned21 = new AtomicBoolean();
                 adapterCleanup = new Runnable() {
                     @Override
                     public void run() {
+                        if (!cleaned21.compareAndSet(false, true)) {
+                            return;
+                        }
                         if (com.marrow.bridge.VesselRuntime.terrainDrawHandler == terrain21) {
                             com.marrow.bridge.VesselRuntime.terrainDrawHandler = null;
                         }
-                        adapter21.uninstall();
+                        boolean vmError = false;
+                        try {
+                            adapter21.uninstall();
+                        } catch (VirtualMachineError e) {
+                            vmError = true;
+                            throw e;
+                        } finally {
+                            if (!vmError) {
+                                detachOwnedCallbacks(adapter21);
+                            }
+                        }
                     }
                 };
+                adapter21.install();
+                com.marrow.bridge.VesselRuntime.terrainDrawHandler = terrain21;
+                adapter = adapter21;
             } else if (mcVersion == HostAbi.MC_26_1_2) {
                 final MinecraftAdapter26 adapter26 = new MinecraftAdapter26(runtime);
                 adapter26.setComponentPatchSerializer(new MinecraftAdapter26.ComponentPatchSerializer() {
@@ -912,32 +933,6 @@ public final class HostCoreAgent {
                         }
                     }
                 });
-                // Install adapter26 before registering Mc26PlanTransformer so MarrowBridge.bridge26 is already
-                // populated when supported; stay on direct adapter mode if no Bridge26 listener is installed (N7).
-                adapter26.install();
-                boolean useBridge26 = (com.marrow.bridge.MarrowBridge.bridge26 != null);
-                try {
-                    TransformCache mc26Cache = runtime.openTransformCache(
-                        cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC26
-                    );
-                    Mc26PlanTransformer planTx = new Mc26PlanTransformer(
-                        server, headless, useBridge26, mc26Cache, runtime.diagnostics()
-                    );
-                    adapterTransformer = planTx;
-                    runtime.diagnostics().info(
-                        "MC26_PLAN_READY",
-                        "Registered 26.1.2 patch plan: classes=" + planTx.targetClassCount()
-                            + " server=" + server
-                            + " bridge26=" + useBridge26
-                    );
-                    inst.addTransformer(adapterTransformer, false);
-                    registeredAdapterTx = adapterTransformer;
-                    inst.addTransformer(transformer, false);
-                    registeredCoreTx = transformer;
-                } catch (Throwable t) {
-                    adapter26.uninstall();
-                    throw t;
-                }
                 final com.marrow.bridge.VesselRuntime.TerrainDrawHandler terrain26 =
                     new com.marrow.bridge.VesselRuntime.TerrainDrawHandler() {
                         @Override
@@ -950,17 +945,52 @@ public final class HostCoreAgent {
                             return MinecraftAdapter26.onTerrainDraw(sectionsToRender, layerGroup, sampler);
                         }
                     };
-                com.marrow.bridge.VesselRuntime.terrainDrawHandler = terrain26;
-                adapter = adapter26;
+                final AtomicBoolean cleaned26 = new AtomicBoolean();
                 adapterCleanup = new Runnable() {
                     @Override
                     public void run() {
+                        if (!cleaned26.compareAndSet(false, true)) {
+                            return;
+                        }
                         if (com.marrow.bridge.VesselRuntime.terrainDrawHandler == terrain26) {
                             com.marrow.bridge.VesselRuntime.terrainDrawHandler = null;
                         }
-                        adapter26.uninstall();
+                        boolean vmError = false;
+                        try {
+                            adapter26.uninstall();
+                        } catch (VirtualMachineError e) {
+                            vmError = true;
+                            throw e;
+                        } finally {
+                            if (!vmError) {
+                                detachOwnedCallbacks(adapter26);
+                            }
+                        }
                     }
                 };
+                // Install adapter26 before registering Mc26PlanTransformer so MarrowBridge.bridge26 is already
+                // populated when supported; stay on direct adapter mode if no Bridge26 listener is installed (N7).
+                adapter26.install();
+                boolean useBridge26 = (com.marrow.bridge.MarrowBridge.bridge26 != null);
+                TransformCache mc26Cache = runtime.openTransformCache(
+                    cacheDir, agentDigest, HostCoreRuntime.CACHE_STAGE_MC26
+                );
+                Mc26PlanTransformer planTx = new Mc26PlanTransformer(
+                    server, headless, useBridge26, mc26Cache, runtime.diagnostics()
+                );
+                adapterTransformer = planTx;
+                runtime.diagnostics().info(
+                    "MC26_PLAN_READY",
+                    "Registered 26.1.2 patch plan: classes=" + planTx.targetClassCount()
+                        + " server=" + server
+                        + " bridge26=" + useBridge26
+                );
+                inst.addTransformer(adapterTransformer, false);
+                registeredAdapterTx = adapterTransformer;
+                inst.addTransformer(transformer, false);
+                registeredCoreTx = transformer;
+                com.marrow.bridge.VesselRuntime.terrainDrawHandler = terrain26;
+                adapter = adapter26;
             } else if (mcVersion == HostAbi.MC_1_7_10) {
                 final MinecraftAdapter17 adapter17 = new MinecraftAdapter17(runtime);
                 HostDiagRing diag17 = runtime.diagnostics();
@@ -1003,17 +1033,31 @@ public final class HostCoreAgent {
                 }
                 inst.addTransformer(transformer, false);
                 registeredCoreTx = transformer;
-                adapter17.install();
-                adapter = adapter17;
+                final AtomicBoolean cleaned17 = new AtomicBoolean();
                 adapterCleanup = new Runnable() {
                     @Override
                     public void run() {
-                        adapter17.uninstall();
-                        if (virtualPack17 != null) {
-                            virtualPack17.clear();
+                        if (!cleaned17.compareAndSet(false, true)) {
+                            return;
+                        }
+                        boolean vmError = false;
+                        try {
+                            adapter17.uninstall();
+                        } catch (VirtualMachineError e) {
+                            vmError = true;
+                            throw e;
+                        } finally {
+                            if (!vmError) {
+                                detachOwnedCallbacks(adapter17);
+                                if (virtualPack17 != null) {
+                                    virtualPack17.clear();
+                                }
+                            }
                         }
                     }
                 };
+                adapter17.install();
+                adapter = adapter17;
             } else {
                 inst.addTransformer(transformer, false);
                 registeredCoreTx = transformer;
@@ -1080,14 +1124,8 @@ public final class HostCoreAgent {
             } finally {
                 if (!installed) {
                     clearActiveIfMatching(runtime);
-                    if (inst != null) {
-                        if (registeredAdapterTx != null) {
-                            inst.removeTransformer(registeredAdapterTx);
-                        }
-                        if (registeredCoreTx != null) {
-                            inst.removeTransformer(registeredCoreTx);
-                        }
-                    }
+                    removeTransformerSafely(inst, registeredAdapterTx);
+                    removeTransformerSafely(inst, registeredCoreTx);
                     if (adapterCleanup != null) {
                         try {
                             adapterCleanup.run();
@@ -1107,6 +1145,82 @@ public final class HostCoreAgent {
                         }
                     }
                 }
+            }
+        }
+
+        private static void removeTransformerSafely(Instrumentation inst, ClassFileTransformer tx) {
+            if (inst == null || tx == null) {
+                return;
+            }
+            try {
+                inst.removeTransformer(tx);
+            } catch (Throwable t) {
+                System.err.println("[Marrow] Removing transformer after failed install threw: " + t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
+
+        private static void detachOwnedCallbacks(Object adapter) {
+            if (adapter == null) {
+                return;
+            }
+            if (isOwnedByAdapter(com.marrow.bridge.MarrowBridge.dispatcher, adapter)) {
+                com.marrow.bridge.MarrowBridge.dispatcher = null;
+            }
+            if (isOwnedByAdapter(com.marrow.bridge.MarrowBridge.extraDispatcher, adapter)) {
+                com.marrow.bridge.MarrowBridge.setExtraDispatcher(null);
+            }
+            if (isOwnedByAdapter(com.marrow.bridge.MarrowBridge.bridge26, adapter)) {
+                com.marrow.bridge.MarrowBridge.setBridge26(null);
+            }
+            if (isOwnedByAdapter(com.marrow.bridge.MarrowBridge.hooks17, adapter)) {
+                com.marrow.bridge.MarrowBridge.hooks17 = null;
+            }
+            if (isOwnedByAdapter(com.marrow.bridge.MarrowBridge.errorSink, adapter)) {
+                com.marrow.bridge.MarrowBridge.errorSink = null;
+            }
+            if (isOwnedByAdapter(readStaticField(ProxyBlockFactory.class, "posResolver"), adapter)) {
+                ProxyBlockFactory.setPosResolver(null);
+            }
+            if (isOwnedByAdapter(readStaticField(ProxyBlockFactory.class, "stackCodec"), adapter)) {
+                ProxyBlockFactory.setStackCodec(null);
+            }
+            if (isOwnedByAdapter(readStaticField(ProxyBlockFactory.class, "tileEntityFactory17"), adapter)) {
+                ProxyBlockFactory.setTileEntityFactory17(null);
+            }
+        }
+
+        private static Object readStaticField(Class<?> owner, String name) {
+            try {
+                Field f = owner.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(null);
+            } catch (ReflectiveOperationException e) {
+                System.err.println("[Marrow] Failed reading " + owner.getSimpleName() + "." + name + ": " + e);
+                return null;
+            }
+        }
+
+        private static boolean isOwnedByAdapter(Object callback, Object adapter) {
+            if (callback == null || adapter == null) {
+                return false;
+            }
+            if (callback == adapter) {
+                return true;
+            }
+            Class<?> cbClass = callback.getClass();
+            if (cbClass.getEnclosingClass() != adapter.getClass()) {
+                return false;
+            }
+            try {
+                Field outer = cbClass.getDeclaredField("this$0");
+                outer.setAccessible(true);
+                return outer.get(callback) == adapter;
+            } catch (ReflectiveOperationException e) {
+                System.err.println("[Marrow] Failed inspecting callback owner for " + cbClass.getName() + ": " + e);
+                return false;
             }
         }
 

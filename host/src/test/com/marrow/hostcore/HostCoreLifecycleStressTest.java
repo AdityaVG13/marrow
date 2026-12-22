@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
 import com.marrow.bridge.VesselRuntime;
 import java.io.IOException;
 import java.lang.management.ManagementFactory;
@@ -9,6 +10,7 @@ import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationHandler;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
@@ -3207,6 +3209,124 @@ public final class HostCoreLifecycleStressTest {
         checkEq(1, addedTx.size(), "first transformer registered before failure");
         check(removedTx.equals(addedTx), "failed Boot.install removed registered transformer");
         check(HostCoreAgent.Boot.activeRuntime() == null, "failed Boot.install left no activeRuntime");
+        check(MarrowBridge.dispatcher == null, "failed Boot.install cleared MarrowBridge.dispatcher");
+        check(MarrowBridge.extraDispatcher == null, "failed Boot.install cleared MarrowBridge.extraDispatcher");
+        check(MarrowBridge.bridge26 == null, "failed Boot.install cleared MarrowBridge.bridge26");
+        check(MarrowBridge.hooks17 == null, "failed Boot.install cleared MarrowBridge.hooks17");
+        check(MarrowBridge.errorSink == null, "failed Boot.install cleared MarrowBridge.errorSink");
+        check(MinecraftAdapter26.active() == null, "failed Boot.install left no active MinecraftAdapter26");
+        check(readStaticField(ProxyBlockFactory.class, "posResolver") == null,
+                "failed Boot.install cleared ProxyBlockFactory.posResolver");
+        check(readStaticField(ProxyBlockFactory.class, "stackCodec") == null,
+                "failed Boot.install cleared ProxyBlockFactory.stackCodec");
+
+        // 2b. Boot.install cleans up partial adapter installs when player inventory allocation throws
+        // on both 1.21.1 and 26.1.2, without clearing unrelated callbacks when install fails earlier.
+        String[] partialVersions = new String[] { "1.21.1", "26.1.2" };
+        for (int vi = 0; vi < partialVersions.length; vi++) {
+            final String ver = partialVersions[vi];
+            final List<ClassFileTransformer> pvAdded = new ArrayList<ClassFileTransformer>();
+            final List<ClassFileTransformer> pvRemoved = new ArrayList<ClassFileTransformer>();
+            Instrumentation okInst = (Instrumentation) Proxy.newProxyInstance(
+                    HostCoreLifecycleStressTest.class.getClassLoader(),
+                    new Class<?>[] { Instrumentation.class },
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            String name = method.getName();
+                            if ("addTransformer".equals(name)) {
+                                pvAdded.add((ClassFileTransformer) args[0]);
+                                return null;
+                            }
+                            if ("removeTransformer".equals(name)) {
+                                pvRemoved.add((ClassFileTransformer) args[0]);
+                                return Boolean.TRUE;
+                            }
+                            return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                        }
+                    });
+            final NativeBackend fresh = NativeBackend.create();
+            NativeBackend failInvBackend = (NativeBackend) Proxy.newProxyInstance(
+                    HostCoreLifecycleStressTest.class.getClassLoader(),
+                    new Class<?>[] { NativeBackend.class },
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) throws Throwable {
+                            if ("allocAligned".equals(method.getName()) && args != null && args.length == 2
+                                    && ((Long) args[0]).longValue() == PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES) {
+                                throw new IllegalStateException("injected player inv alloc failure for " + ver);
+                            }
+                            try {
+                                return method.invoke(fresh, args);
+                            } catch (InvocationTargetException e) {
+                                throw e.getTargetException();
+                            }
+                        }
+                    });
+            boolean partialThrew = false;
+            try {
+                HostCoreAgent.Boot.install(okInst, "mc=" + ver + ",headless=true", null, failGameDir, failInvBackend);
+            } catch (IllegalStateException expected) {
+                partialThrew = true;
+            } finally {
+                fresh.shutdown();
+            }
+            check(partialThrew, "Boot.install(" + ver + ") propagated player inv allocation failure");
+            check(pvRemoved.equals(pvAdded), "Boot.install(" + ver + ") removed all registered transformers");
+            check(HostCoreAgent.Boot.activeRuntime() == null, "Boot.install(" + ver + ") left no activeRuntime");
+            check(MarrowBridge.dispatcher == null, "Boot.install(" + ver + ") cleared MarrowBridge.dispatcher");
+            check(MarrowBridge.extraDispatcher == null, "Boot.install(" + ver + ") cleared MarrowBridge.extraDispatcher");
+            check(MarrowBridge.bridge26 == null, "Boot.install(" + ver + ") cleared MarrowBridge.bridge26");
+            check(MarrowBridge.hooks17 == null, "Boot.install(" + ver + ") cleared MarrowBridge.hooks17");
+            check(MarrowBridge.errorSink == null, "Boot.install(" + ver + ") cleared MarrowBridge.errorSink");
+            check(readStaticField(ProxyBlockFactory.class, "posResolver") == null,
+                    "Boot.install(" + ver + ") cleared ProxyBlockFactory.posResolver on partial install");
+            check(readStaticField(ProxyBlockFactory.class, "stackCodec") == null,
+                    "Boot.install(" + ver + ") cleared ProxyBlockFactory.stackCodec on partial install");
+        }
+
+        // 2c. Pre-existing unrelated ProxyBlockFactory callbacks remain intact if Boot.install fails before install().
+        final ProxyBlockFactory.PosResolver sentinelPos = new ProxyBlockFactory.PosResolver() {
+            @Override
+            public int[] resolve(Object level, Object posOrTile, int versionTag) {
+                return null;
+            }
+        };
+        final ProxyBlockFactory.StackCodec sentinelCodec = new ProxyBlockFactory.StackCodec() {
+            @Override public Object emptyStack(int versionTag) { return null; }
+            @Override public Object toStack(PortMirrorContainer.Slot slot, int versionTag) { return null; }
+            @Override public long[] fromStack(Object stack, int versionTag) { return null; }
+        };
+        ProxyBlockFactory.setPosResolver(sentinelPos);
+        ProxyBlockFactory.setStackCodec(sentinelCodec);
+        try {
+            Instrumentation throwFirstInst = (Instrumentation) Proxy.newProxyInstance(
+                    HostCoreLifecycleStressTest.class.getClassLoader(),
+                    new Class<?>[] { Instrumentation.class },
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            if ("addTransformer".equals(method.getName())) {
+                                throw new IllegalStateException("injected first addTransformer failure");
+                            }
+                            return method.getReturnType() == boolean.class ? Boolean.FALSE : null;
+                        }
+                    });
+            boolean earlyThrew = false;
+            try {
+                HostCoreAgent.Boot.install(throwFirstInst, "mc=1.21.1,headless=true", null, failGameDir);
+            } catch (IllegalStateException expected) {
+                earlyThrew = true;
+            }
+            check(earlyThrew, "early addTransformer failure propagated");
+            check(readStaticField(ProxyBlockFactory.class, "posResolver") == sentinelPos,
+                    "early failure preserved unrelated ProxyBlockFactory.posResolver");
+            check(readStaticField(ProxyBlockFactory.class, "stackCodec") == sentinelCodec,
+                    "early failure preserved unrelated ProxyBlockFactory.stackCodec");
+        } finally {
+            ProxyBlockFactory.setPosResolver(null);
+            ProxyBlockFactory.setStackCodec(null);
+        }
 
         // 3. DualSpscRing and ChunkIngestBridge reject non-8-byte-aligned non-zero base addresses.
         OffHeapRegion raw = backend.allocAligned(DualSpscRing.HEADER_BYTES + 256L, HostAbi.ALIGNMENT);
@@ -3266,6 +3386,12 @@ public final class HostCoreLifecycleStressTest {
         ChunkIngestBridge.resetRing(rec);
         check(rec.releaseStores.contains(Long.valueOf(ChunkIngestBridge.RING_OFF_DROPPED)),
                 "ChunkIngestBridge.resetRing release-stores DROPPED");
+    }
+
+    private static Object readStaticField(Class<?> owner, String name) throws Exception {
+        Field f = owner.getDeclaredField(name);
+        f.setAccessible(true);
+        return f.get(null);
     }
 
     private static void deleteRecursive(Path root) throws IOException {

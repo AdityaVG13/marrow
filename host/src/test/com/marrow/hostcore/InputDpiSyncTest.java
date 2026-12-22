@@ -1232,6 +1232,7 @@ public final class InputDpiSyncTest {
     private static final class MockOpenAlBackend implements OpenAlBackend {
         boolean hasContext = true;
         boolean throwOnSourcef;
+        boolean dropContextOnSourcef;
         int nextSourceId = 1;
         int nextBufferId = 1;
         int nextError = SoundCommandQueue.AL_NO_ERROR;
@@ -1316,6 +1317,9 @@ public final class InputDpiSyncTest {
         @Override
         public void sourcef(int source, int param, float value) {
             requireCtx();
+            if (dropContextOnSourcef) {
+                hasContext = false;
+            }
             if (throwOnSourcef) {
                 throw new IllegalStateException("injected sourcef failure");
             }
@@ -2007,7 +2011,58 @@ public final class InputDpiSyncTest {
         al.throwOnSourcef = false;
         pool.shutdown();
 
-        // MinecraftSoundDispatcher must not leak unplayed replacement voice if stopInstance throws.
+        // pool.update() flushes newly reclaimed pending-delete buffers even if sourcef throws,
+        // provided a current OpenAL context still exists.
+        MockOpenAlBackend alFlush = new MockOpenAlBackend();
+        OpenAlSourcePool poolFlush = new OpenAlSourcePool(alFlush, 2, 1, diag);
+        SoundCommand playA = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 101L, 1L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, false);
+        SoundCommand playB = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 102L, 2L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        check(poolFlush.play(playA, pcm) == DispatchResult.DISPATCHED, "play A populates cache");
+        int srcA = alFlush.lastPlayedSource;
+        check(poolFlush.play(playB, pcm) == DispatchResult.DISPATCHED, "play B evicts A while attached");
+        eq(alFlush.deletedBuffers.size(), 0, "buffer A deferred while attached to active source");
+        eq(alFlush.liveBuffers.size(), 2, "buffers A and B both live before A stops");
+        alFlush.intParams.get(Integer.valueOf(srcA)).put(
+                Integer.valueOf(SoundCommandQueue.AL_SOURCE_STATE),
+                Integer.valueOf(SoundCommandQueue.AL_STOPPED));
+        alFlush.throwOnSourcef = true;
+        SoundCommand updateB = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 102L, 2L, 0,
+                1f, 2f, 3f, 0.75f, 1.0f, false, true, true, false);
+        check(!poolFlush.update(updateB), "update B returns false when sourcef throws");
+        check(alFlush.deletedBuffers.contains(Integer.valueOf(1)), "buffer A deleted in finally despite sourcef throw");
+        eq(alFlush.liveBuffers.size(), 1, "only buffer B remains live after failed update flush");
+        alFlush.throwOnSourcef = false;
+
+        // If the context is lost during sourcef, finally skips deleting pending buffers until context returns.
+        SoundCommand playC = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 103L, 3L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        check(poolFlush.play(playC, pcm) == DispatchResult.DISPATCHED, "play C evicts B while attached");
+        int srcB = srcA == 1 ? 2 : 1;
+        alFlush.intParams.get(Integer.valueOf(srcB)).put(
+                Integer.valueOf(SoundCommandQueue.AL_SOURCE_STATE),
+                Integer.valueOf(SoundCommandQueue.AL_STOPPED));
+        alFlush.dropContextOnSourcef = true;
+        alFlush.throwOnSourcef = true;
+        SoundCommand updateC = new SoundCommand(
+                SoundCommandQueue.CMD_PLAY_SOUND_OGG, 0, 103L, 3L, 0,
+                2f, 3f, 4f, 0.5f, 1.0f, false, true, true, false);
+        check(!poolFlush.update(updateC), "update C returns false when context drops and sourcef throws");
+        check(!alFlush.deletedBuffers.contains(Integer.valueOf(2)), "buffer B not deleted without current context");
+        alFlush.dropContextOnSourcef = false;
+        alFlush.throwOnSourcef = false;
+        alFlush.hasContext = true;
+        poolFlush.reclaimStopped();
+        check(alFlush.deletedBuffers.contains(Integer.valueOf(2)), "buffer B deleted once context returns");
+        poolFlush.shutdown();
+
+        // MinecraftSoundDispatcher must retain the playing voice (and skip unplayed replacement)
+        // when stopInstance throws, so a later stop or shutdown can still reach it.
         FakeMc21.reset();
         SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
         final FakeMc21 fakeMc = new FakeMc21();
@@ -2015,19 +2070,59 @@ public final class InputDpiSyncTest {
                 sym21, InputDpiSyncTest.class.getClassLoader(), MethodHandles.publicLookup(),
                 () -> fakeMc, null, new MockOpenAlBackend(), diag);
         d21.registerSoundId("minecraft:block.anvil.land");
+        long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
         SoundCommand first = new SoundCommand(
-                SoundCommandQueue.CMD_SOUND, 0, Xxh64.hash("minecraft:block.anvil.land"), 99L, 0,
-                0f, 0f, 0f, 1f, 1f, false, false, false, false);
-        check(d21.dispatch(first) == DispatchResult.DISPATCHED, "first voice dispatched");
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 99L, 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        check(d21.dispatch(first) == DispatchResult.DISPATCHED, "first looping voice dispatched");
+        Object firstHandle = FakeMc21.played.get(0);
         eq(d21.getTrackedMinecraftVoiceCount(), 1, "1 tracked MC voice");
         FakeMc21.throwOnStop = true;
         SoundCommand replacement = new SoundCommand(
-                SoundCommandQueue.CMD_SOUND, 0, Xxh64.hash("minecraft:block.anvil.land"), 99L, 0,
-                1f, 1f, 1f, 1f, 1f, false, false, false, false);
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 99L, 0,
+                1f, 1f, 1f, 1f, 1f, false, true, false, false);
         check(d21.dispatch(replacement) == DispatchResult.FAILED, "replacement fails when stopInstance throws");
-        eq(d21.getTrackedMinecraftVoiceCount(), 0, "unplayed replacement voice removed on stopInstance failure");
+        eq(FakeMc21.played.size(), 1, "replacement voice not played after stopInstance failure");
+        eq(d21.getTrackedMinecraftVoiceCount(), 1, "original voice stays tracked on stopInstance failure");
         FakeMc21.throwOnStop = false;
+        SoundCommand stopFirst = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 99L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d21.dispatch(stopFirst) == DispatchResult.DISPATCHED, "subsequent stop succeeds for retained voice");
+        eq(FakeMc21.stopped.size(), 1, "original voice stopped by ID after earlier stopInstance failure");
+        check(FakeMc21.stopped.get(0) == firstHandle, "stop targeted original playing handle");
+        eq(d21.getTrackedMinecraftVoiceCount(), 0, "tracked count returns to 0 after stop");
+
+        // Eviction stopInstance failure must also keep the evicted voice tracked and reachable.
+        FakeMc21.reset();
+        for (int i = 1; i <= SoundCommandQueue.MAX_TRACKED_MC_VOICES; i++) {
+            SoundCommand cmd = new SoundCommand(
+                    SoundCommandQueue.CMD_SOUND, 0, anvilHash, (long) i, 0,
+                    0f, 0f, 0f, 1f, 1f, false, true, false, false);
+            check(d21.dispatch(cmd) == DispatchResult.DISPATCHED, "fill voice " + i);
+        }
+        Object eldestHandle = FakeMc21.played.get(0);
+        eq(d21.getTrackedMinecraftVoiceCount(), SoundCommandQueue.MAX_TRACKED_MC_VOICES, "tracked map full");
+        FakeMc21.throwOnStop = true;
+        SoundCommand overflow = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, (long) (SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1), 0,
+                0f, 0f, 0f, 1f, 1f, false, true, false, false);
+        check(d21.dispatch(overflow) == DispatchResult.FAILED, "eviction fails when stopInstance throws");
+        eq(FakeMc21.played.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES, "overflow voice not played when eviction throws");
+        eq(d21.getTrackedMinecraftVoiceCount(), SoundCommandQueue.MAX_TRACKED_MC_VOICES,
+                "evicted voice stays tracked when stopInstance throws");
+        FakeMc21.throwOnStop = false;
+        SoundCommand stopEldest = new SoundCommand(
+                SoundCommandQueue.CMD_SOUND, 0, anvilHash, 1L, 0,
+                0f, 0f, 0f, 1f, 1f, false, false, false, true);
+        check(d21.dispatch(stopEldest) == DispatchResult.DISPATCHED, "subsequent stop succeeds for evicted voice");
+        eq(FakeMc21.stopped.size(), 1, "eldest voice stopped after earlier eviction stop failure");
+        check(FakeMc21.stopped.get(0) == eldestHandle, "stop targeted eldest evicted handle");
+        eq(d21.getTrackedMinecraftVoiceCount(), SoundCommandQueue.MAX_TRACKED_MC_VOICES - 1,
+                "tracked count drops by 1 after stopping eldest");
+        check(d21.dispatch(overflow) == DispatchResult.DISPATCHED, "new voice succeeds once slot is freed");
         d21.shutdown();
+        eq(FakeMc21.stopped.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1, "shutdown stops all remaining voices");
     }
 
     private static void eqd(double actual, double expected, String msg) {

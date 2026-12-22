@@ -920,17 +920,16 @@ public final class SoundCommandQueue {
                 if (shutdown || !backend.hasCurrentContext()) {
                     return false;
                 }
+                boolean vmError = false;
                 try {
                     reclaimStoppedLocked();
                     SourceSlot slot = voiceToSlot.get(Long.valueOf(cmd.voiceId));
                     if (slot == null || !slot.active) {
-                        flushPendingDeleteBuffersLocked();
                         return false;
                     }
                     applySourceParamsLocked(slot.sourceId, cmd);
                     slot.lastUsedSeq = ++useSeq;
                     int err = backend.getError();
-                    flushPendingDeleteBuffersLocked();
                     if (err != AL_NO_ERROR) {
                         logWarn(diag, "SOUND_AL_ERROR", "AL error 0x" + Integer.toHexString(err)
                                 + " updating voice=" + cmd.voiceId);
@@ -939,11 +938,26 @@ public final class SoundCommandQueue {
                     return true;
                 } catch (Throwable t) {
                     if (t instanceof VirtualMachineError) {
+                        vmError = true;
                         throw (VirtualMachineError) t;
                     }
                     logError(diag, "SOUND_AL_UPDATE_FAILED",
                             "OpenAL update failed for voice=" + cmd.voiceId + ": " + t);
                     return false;
+                } finally {
+                    if (!vmError && !shutdown && !pendingDeleteBuffers.isEmpty()) {
+                        try {
+                            if (backend.hasCurrentContext()) {
+                                flushPendingDeleteBuffersLocked();
+                            }
+                        } catch (Throwable t) {
+                            if (t instanceof VirtualMachineError) {
+                                throw (VirtualMachineError) t;
+                            }
+                            logError(diag, "SOUND_AL_UPDATE_FAILED",
+                                    "OpenAL pending buffer flush failed for voice=" + cmd.voiceId + ": " + t);
+                        }
+                    }
                 }
             }
         }
@@ -2124,35 +2138,77 @@ public final class SoundCommandQueue {
                 return DispatchResult.FAILED;
             }
 
+            final Long key = cmd.voiceId != 0L ? Long.valueOf(cmd.voiceId) : null;
             Object previous = null;
+            Long evictedKey = null;
             Object evicted = null;
-            if (cmd.voiceId != 0L) {
+            boolean previousStopped = false;
+            boolean evictedStopped = false;
+            boolean instanceTracked = false;
+            if (key != null) {
                 synchronized (mcVoiceLock) {
-                    Long key = Long.valueOf(cmd.voiceId);
-                    previous = trackedMcVoices.remove(key);
-                    if (trackedMcVoices.size() >= MAX_TRACKED_MC_VOICES) {
+                    if (shutdown) {
+                        return DispatchResult.FAILED;
+                    }
+                    if (trackedMcVoices.containsKey(key)) {
+                        previous = trackedMcVoices.get(key);
+                    }
+                    int remaining = trackedMcVoices.size() - (previous != null ? 1 : 0);
+                    if (remaining >= MAX_TRACKED_MC_VOICES) {
                         Iterator<Map.Entry<Long, Object>> it = trackedMcVoices.entrySet().iterator();
-                        if (it.hasNext()) {
-                            evicted = it.next().getValue();
-                            it.remove();
+                        while (it.hasNext()) {
+                            Map.Entry<Long, Object> entry = it.next();
+                            if (!key.equals(entry.getKey())) {
+                                evictedKey = entry.getKey();
+                                evicted = entry.getValue();
+                                break;
+                            }
                         }
                     }
-                    trackedMcVoices.put(key, instance);
                 }
             }
             try {
+                // Keep prior and evicted mappings tracked until stopInstance succeeds so a
+                // failed stop never orphans a still-playing voice.
                 if (previous != null) {
                     mcBackend.stopInstance(soundManager, previous);
+                    previousStopped = true;
                 }
                 if (evicted != null) {
                     mcBackend.stopInstance(soundManager, evicted);
+                    evictedStopped = true;
+                }
+                if (key != null) {
+                    synchronized (mcVoiceLock) {
+                        if (previousStopped && trackedMcVoices.get(key) == previous) {
+                            trackedMcVoices.remove(key);
+                        }
+                        if (evictedStopped && evictedKey != null && trackedMcVoices.get(evictedKey) == evicted) {
+                            trackedMcVoices.remove(evictedKey);
+                        }
+                        if (shutdown) {
+                            return DispatchResult.FAILED;
+                        }
+                        if (trackedMcVoices.containsKey(key)) {
+                            // A newer voice replaced this key while stopping the prior handle; do not overwrite it.
+                            return DispatchResult.FAILED;
+                        }
+                        trackedMcVoices.put(key, instance);
+                        instanceTracked = true;
+                    }
                 }
                 mcBackend.playInstance(soundManager, instance);
             } catch (Throwable t) {
-                if (cmd.voiceId != 0L) {
+                if (key != null) {
                     synchronized (mcVoiceLock) {
-                        if (trackedMcVoices.get(Long.valueOf(cmd.voiceId)) == instance) {
-                            trackedMcVoices.remove(Long.valueOf(cmd.voiceId));
+                        if (previousStopped && trackedMcVoices.get(key) == previous) {
+                            trackedMcVoices.remove(key);
+                        }
+                        if (evictedStopped && evictedKey != null && trackedMcVoices.get(evictedKey) == evicted) {
+                            trackedMcVoices.remove(evictedKey);
+                        }
+                        if (instanceTracked && trackedMcVoices.get(key) == instance) {
+                            trackedMcVoices.remove(key);
                         }
                     }
                 }
