@@ -886,11 +886,13 @@ public final class McptLowerer {
         }
 
         boolean allPresent(byte[] classBytes) {
-            return BytecodeRewriter.hasAllMethods(classBytes, populateKey, setValueKey, trySetValueKey);
+            return !setValueKey.equals(trySetValueKey)
+                && BytecodeRewriter.hasAllMethods(classBytes, populateKey, setValueKey, trySetValueKey);
         }
 
         boolean allApplied(Set<HeadReturnVeto> applied) {
-            return applied.contains(populateVeto)
+            return setValueRequiredVeto != trySetValueRequiredVeto
+                && applied.contains(populateVeto)
                 && applied.contains(setValueRequiredVeto)
                 && applied.contains(trySetValueRequiredVeto);
         }
@@ -2168,6 +2170,7 @@ public final class McptLowerer {
                     String[] trySetVal = resolveMethodSilent(
                         MOJANG_STATE_HOLDER, STATE_HOLDER_TRY_SET_VALUE, STATE_HOLDER_SET_VALUE_DESC);
                     return setVal != null && trySetVal != null
+                        && !methodKey(setVal[0], setVal[1]).equals(methodKey(trySetVal[0], trySetVal[1]))
                         && findStateHolderReaderVeto(
                             ob, setVal[0], setVal[1],
                             LOOKUP_NEIGHBOUR, LOOKUP_NEIGHBOUR_STATE_DESC) != null
@@ -2255,6 +2258,11 @@ public final class McptLowerer {
             if (setVal == null || trySetVal == null) {
                 return false;
             }
+            String setKey = methodKey(setVal[0], setVal[1]);
+            String trySetKey = methodKey(trySetVal[0], trySetVal[1]);
+            if (setKey.equals(trySetKey) || setKey.equals(targetKey) || trySetKey.equals(targetKey)) {
+                return false;
+            }
             HeadReturnVeto existingSet = findStateHolderReaderVeto(
                 ob, setVal[0], setVal[1], LOOKUP_NEIGHBOUR, LOOKUP_NEIGHBOUR_STATE_DESC);
             HeadReturnVeto autoSet = existingSet != null
@@ -2267,7 +2275,7 @@ public final class McptLowerer {
             HeadReturnVeto reqTrySet = existingTrySet != null ? existingTrySet : autoTrySet;
             HeadReturnVeto popVeto = emitUnconditionalVoidReplace(ob, pendingPopulate, targetKey);
             ob.stateHolderPopulateGuard = new StateHolderPopulateGuard(
-                targetKey, methodKey(setVal[0], setVal[1]), methodKey(trySetVal[0], trySetVal[1]),
+                targetKey, setKey, trySetKey,
                 popVeto, reqSet, reqTrySet, autoSet, autoTrySet);
             return true;
         }

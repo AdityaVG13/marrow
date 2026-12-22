@@ -2013,3 +2013,294 @@ test "VesselTerrainPipeline splits unsorted translucent slot 27 on shared EBO af
     assert gl_api.mock_gl_is_clean(s_sorted)
     gl_api.mock_gl_close(move s_sorted)
 }
+
+priv fn vtp_t_collect_region_rel_z(
+    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    loc: i32,
+) -> Vec<i32> {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, Vec<i32>>(s, |mut st: gl_api.MockGlState| -> Vec<i32> {
+        let out: Vec<i32> = Vec.new<i32>()
+        let i: u64 = 0u64
+        while i < st.uniform_uploads.len() {
+            let rec: gl_api.MockUniformUpload = st.uniform_uploads[i]
+            if rec.loc == loc && rec.floats.len() >= 3u64 {
+                out.push(rec.floats[2u64].to_i32())
+            }
+            i += 1u64
+        }
+        out
+    })
+}
+
+priv fn vtp_t_clear_uniform_uploads(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+        st.uniform_uploads.clear()
+    })
+}
+
+priv fn vtp_t_make_quad_vertex(color: u32, px: u32, facing: u8) -> chunk.FastTerrainVertex {
+    chunk.FastTerrainVertex {
+        pos_x: chunk.fast_pos_from_block(px),
+        pos_y: chunk.fast_pos_from_block(4u32),
+        pos_z: chunk.fast_pos_from_block(4u32),
+        pad_or_chunk_id: 0u16,
+        color_abgr8: color,
+        u: 0u16,
+        v: 0u16,
+        light_block: 240u8,
+        light_sky: 240u8,
+        material_bits: 0u8,
+        facing: facing,
+    }
+}
+
+test "VesselTerrainPipeline preserves B at byte 80 when 160/240 compact-and-grow fails" {
+    let sc_a: chunk.MesherScratch = chunk.MesherScratch.new()
+    let sc_b: chunk.MesherScratch = chunk.MesherScratch.new()
+    let sc_c: chunk.MesherScratch = chunk.MesherScratch.new()
+    let north_b: u64 = chunk.FACE_NORTH.to_u64()
+    vtp_t_push_scratch_quad(mut sc_a, north_b, vtp_t_make_quad_vertex(0xFF11_1111u32, 1u32, chunk.FACE_NORTH))
+    vtp_t_push_scratch_quad(mut sc_b, north_b, vtp_t_make_quad_vertex(0xFF22_2222u32, 5u32, chunk.FACE_NORTH))
+    vtp_t_push_scratch_quad(mut sc_c, north_b, vtp_t_make_quad_vertex(0xFF33_3333u32, 9u32, chunk.FACE_NORTH))
+    vtp_t_push_scratch_quad(mut sc_c, north_b, vtp_t_make_quad_vertex(0xFF44_4444u32, 10u32, chunk.FACE_NORTH))
+
+    // Cutout-only distant section forces sparse mode without interfering with Solid draws.
+    let sc_far_cut: chunk.MesherScratch = chunk.MesherScratch.new()
+    let cut_north: u64 = 2u64 * 7u64 + chunk.FACE_NORTH.to_u64()
+    vtp_t_push_scratch_quad(mut sc_far_cut, cut_north, vtp_t_make_quad_vertex(0xFF55_5555u32, 2u32, chunk.FACE_NORTH))
+
+    let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg.region_initial_bytes = 160u32
+    cfg.region_max_bytes = 240u32
+
+    let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+    let open: math.Frustum = frustum_open_all()
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(false)
+
+        let ka: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let kb: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+        let kc: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+        let kfar: chunk.SectionKey = chunk.SectionKey.new(0i32, 625_000i32, 0i32, 0i32)
+
+        let ga: u64 = pipe.ingest_section_data(ka, true)
+        let gb: u64 = pipe.ingest_section_data(kb, true)
+        let gfar: u64 = pipe.ingest_section_data(kfar, false)
+        assert pipe.commit_section_mesh(ka, ga, CAVE_VIS_ALL, sc_a).0
+        assert pipe.commit_section_mesh(kb, gb, CAVE_VIS_ALL, sc_b).0
+        assert pipe.commit_section_mesh(kfar, gfar, CAVE_VIS_ALL, sc_far_cut).0
+
+        let slot_a: u64 = chunk.region_section_slot(0i32, 0i32, 0i32).to_u64()
+        let slot_b: u64 = chunk.region_section_slot(1i32, 0i32, 0i32).to_u64()
+        assert pipe.regions[0u64].sec_slices[slot_a].offset == 0u32
+        assert pipe.regions[0u64].sec_slices[slot_b].offset == 80u32
+        assert pipe.regions[0u64].arena.capacity_bytes == 160u32
+        assert pipe.regions[0u64].arena.gpu_capacity_bytes == 160u32
+
+        let old_vbo: u32 = pipe.regions[0u64].region_vbo
+        let orig_a: Vec<u8> = gl_api.mock_gl_read_buffer(s, old_vbo, 0u64, 80u64)
+        let orig_b: Vec<u8> = gl_api.mock_gl_read_buffer(s, old_vbo, 80u64, 80u64)
+        assert orig_a.len() == 80u64 && orig_b.len() == 80u64
+
+        // Unload A -> free hole [0, 80), live B at [80, 160).
+        assert pipe.on_chunk_unload(0i32, 0i32, 0i32) == 1u32
+        assert pipe.regions[0u64].arena.used_bytes == 80u32
+        assert pipe.regions[0u64].arena.free_bytes == 80u32
+
+        // Add two-quad C (160 B): requires compacting B to 0 and growing 160 -> 240. Fail VBO alloc.
+        let gc: u64 = pipe.ingest_section_data(kc, true)
+        gl_api.mock_gl_fail_next_alloc(s)
+        let res_fail: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(kc, gc, CAVE_VIS_ALL, sc_c)
+        assert !res_fail.0 && res_fail.2 == 0u32 && res_fail.3 == 0u32
+        assert pipe.regions[0u64].region_vbo == old_vbo
+        assert pipe.regions[0u64].arena.capacity_bytes == 160u32
+        assert pipe.regions[0u64].arena.gpu_capacity_bytes == 160u32
+        assert pipe.regions[0u64].sec_slices[slot_b].offset == 80u32
+        assert pipe.regions[0u64].sec_slices[slot_b].len == 80u32
+        let bi: u64 = 0u64
+        while bi < 80u64 {
+            assert pipe.regions[0u64].cpu_vbo[80u64 + bi] == orig_b[bi]
+            bi += 1u64
+        }
+
+        // Sparse render must still draw B at base_vertex 4 (byte 80 / 20), matching orig_b in old_vbo.
+        let st_fail: TerrainPipelineStats = pipe.render_pass(
+            .Solid, 0i32, 24.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert !pipe.cull_grid_dense
+        assert st_fail.quads_drawn == 1u64 && st_fail.draw_calls == 1u32
+        assert pipe.encoder.cmd_count == 1u32
+        assert pipe.encoder.base_vertices[0u64] == 4i32
+        let vbo_b_after: Vec<u8> = gl_api.mock_gl_read_buffer(s, old_vbo, 80u64, 80u64)
+        let bj: u64 = 0u64
+        while bj < 80u64 {
+            assert vbo_b_after[bj] == orig_b[bj]
+            bj += 1u64
+        }
+
+        // Retry C without fault injection: compacts B to byte 0 and grows VBO to 240 B with both quads intact.
+        let gc2: u64 = pipe.ingest_section_data(kc, true)
+        let res_ok: (bool, u64, u32, u32, bool) = pipe.commit_section_mesh(kc, gc2, CAVE_VIS_ALL, sc_c)
+        assert res_ok.0 && res_ok.2 == 1u32 && res_ok.3 >= 1u32
+        let new_vbo: u32 = pipe.regions[0u64].region_vbo
+        assert new_vbo != old_vbo
+        assert pipe.regions[0u64].arena.capacity_bytes == 240u32
+        assert pipe.regions[0u64].arena.gpu_capacity_bytes == 240u32
+        assert pipe.regions[0u64].sec_slices[slot_b].offset == 0u32
+        let vbo_b_moved: Vec<u8> = gl_api.mock_gl_read_buffer(s, new_vbo, 0u64, 80u64)
+        let bk: u64 = 0u64
+        while bk < 80u64 {
+            assert vbo_b_moved[bk] == orig_b[bk]
+            bk += 1u64
+        }
+
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline translucent PassDistanceFacing draws far-to-near across max_cmds=1 and 2" {
+    let sc_tl: chunk.MesherScratch = chunk.MesherScratch.new()
+    vtp_t_push_scratch_quad(
+        mut sc_tl,
+        27u64,
+        vtp_t_make_quad_vertex(0x80AA_BBCCu32, 4u32, chunk.FAST_BUCKET_UNASSIGNED),
+    )
+    let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 2048.0f32)
+    let open: math.Frustum = frustum_open_all()
+
+    // (a) Sparse mode: register near region (0, 0, 0) first, far region (0, 0, 100) second.
+    //     Compare max_cmds=1 vs 2 (and max_batches=1 vs 2): all must emit far before near.
+    let sparse_cmds: [u64; 3] = [2u64, 1u64, 2u64]
+    let sparse_batches: [u64; 3] = [2u64, 2u64, 1u64]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+        cfg.max_cmds = sparse_cmds[si]
+        cfg.max_batches = sparse_batches[si]
+        let s = gl_api.mock_gl_new()
+        gl_api.mock_gl_set_uniform_loc(s, 1u32, "u_RegionCameraRel", 7i32)
+        provide { gl_api.MockGlDispatch(s) } {
+            let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+            assert pipe.init(false)
+            assert pipe.sort_mode == MdiSortMode.PassDistanceFacing
+
+            let k_near: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+            let k_far: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 800i32)
+            let gn: u64 = pipe.ingest_section_data(k_near, true)
+            let gf: u64 = pipe.ingest_section_data(k_far, true)
+            assert pipe.commit_section_mesh(k_near, gn, CAVE_VIS_ALL, sc_tl).0
+            assert pipe.commit_section_mesh(k_far, gf, CAVE_VIS_ALL, sc_tl).0
+
+            vtp_t_clear_uniform_uploads(s)
+            let st: TerrainPipelineStats = pipe.render_pass(
+                .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+            )
+            assert !pipe.cull_grid_dense
+            assert st.quads_drawn == 2u64 && st.draw_calls == 2u32
+            let order: Vec<i32> = vtp_t_collect_region_rel_z(s, 7i32)
+            assert order.len() == 2u64
+            assert order[0u64] > order[1u64]
+
+            if si == 1u64 {
+                std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut mst: gl_api.MockGlState| {
+                    mst.call_log.clear()
+                    mst.call_log.reserve(256u64)
+                    mst.uniform_uploads.clear()
+                })
+                let prev_ov: bool = pipe.shader_pack_override
+                pipe.shader_pack_override = true
+                let st_w: TerrainPipelineStats = vtp_t_warm_render_kernel(
+                    mut pipe, .Translucent, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1,
+                )
+                pipe.shader_pack_override = prev_ov
+                assert st_w.quads_drawn == 2u64 && st_w.draw_calls == 2u32
+            }
+
+            pipe.destroy()
+        }
+        assert gl_api.mock_gl_is_clean(s)
+        gl_api.mock_gl_close(move s)
+        si += 1u64
+    }
+
+    // (b) Dense mode: near region (0, 0, 0) registered first, far region (0, 0, 1) second (sz = 8).
+    //     Compare max_cmds=1 vs 2 (and max_batches=1): all must emit far before near.
+    let di: u64 = 0u64
+    while di < 3u64 {
+        let cfg: TerrainPipelineConfig = vtp_t_small_cfg()
+        cfg.max_cmds = sparse_cmds[di]
+        cfg.max_batches = sparse_batches[di]
+        let s = gl_api.mock_gl_new()
+        gl_api.mock_gl_set_uniform_loc(s, 1u32, "u_RegionCameraRel", 7i32)
+        provide { gl_api.MockGlDispatch(s) } {
+            let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+            assert pipe.init(false)
+            let k_near: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+            let k_far: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 8i32)
+            let gn: u64 = pipe.ingest_section_data(k_near, true)
+            let gf: u64 = pipe.ingest_section_data(k_far, true)
+            assert pipe.commit_section_mesh(k_near, gn, CAVE_VIS_ALL, sc_tl).0
+            assert pipe.commit_section_mesh(k_far, gf, CAVE_VIS_ALL, sc_tl).0
+
+            vtp_t_clear_uniform_uploads(s)
+            let st: TerrainPipelineStats = pipe.render_pass(
+                .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+            )
+            assert pipe.cull_grid_dense
+            assert st.quads_drawn == 2u64 && st.draw_calls == 2u32
+            let order: Vec<i32> = vtp_t_collect_region_rel_z(s, 7i32)
+            assert order.len() == 2u64
+            assert order[0u64] > order[1u64]
+
+            pipe.destroy()
+        }
+        assert gl_api.mock_gl_is_clean(s)
+        gl_api.mock_gl_close(move s)
+        di += 1u64
+    }
+
+    // (c) Within-region section ordering (dense): near (0,0,0) first, far (0,0,4) second.
+    //     With max_cmds=1, the last flushed command must be the near section (base_vertex 0).
+    let cfg_sec: TerrainPipelineConfig = vtp_t_small_cfg()
+    cfg_sec.max_cmds = 1u64
+    cfg_sec.max_batches = 2u64
+    let s_sec = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s_sec) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg_sec)
+        assert pipe.init(false)
+        let k_near: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let k_far: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 4i32)
+        let gn: u64 = pipe.ingest_section_data(k_near, true)
+        let gf: u64 = pipe.ingest_section_data(k_far, true)
+        assert pipe.commit_section_mesh(k_near, gn, CAVE_VIS_ALL, sc_tl).0
+        assert pipe.commit_section_mesh(k_far, gf, CAVE_VIS_ALL, sc_tl).0
+        let st: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert pipe.cull_grid_dense && st.quads_drawn == 2u64 && st.draw_calls == 2u32
+        assert pipe.encoder.cmd_count == 1u32
+        assert pipe.encoder.base_vertices[0u64] == 0i32
+
+        // Also confirm sparse within-region ordering by adding a distant cutout-only section.
+        let sc_cut: chunk.MesherScratch = chunk.MesherScratch.new()
+        let cut_north: u64 = 2u64 * 7u64 + chunk.FACE_NORTH.to_u64()
+        vtp_t_push_scratch_quad(mut sc_cut, cut_north, vtp_t_make_quad_vertex(0xFF77_7777u32, 2u32, chunk.FACE_NORTH))
+        let k_dist: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 800i32)
+        let gd: u64 = pipe.ingest_section_data(k_dist, false)
+        assert pipe.commit_section_mesh(k_dist, gd, CAVE_VIS_ALL, sc_cut).0
+        let st_sp: TerrainPipelineStats = pipe.render_pass(
+            .Translucent, 0i32, 8.0f64, 8.0f64, -24.0f64, open, cam.0, cam.1, TerrainFogParams.none(),
+        )
+        assert !pipe.cull_grid_dense && st_sp.quads_drawn == 2u64 && st_sp.draw_calls == 2u32
+        assert pipe.encoder.cmd_count == 1u32
+        assert pipe.encoder.base_vertices[0u64] == 0i32
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s_sec)
+    gl_api.mock_gl_close(move s_sec)
+}

@@ -84,7 +84,7 @@ public final class McptLowererTest {
         testInjectCachedField();
         testRedirectInvoke();
         testCombinedPriorityAndOrdering();
-        testVesselAotPatchSetAll15Entries();
+        testVesselAotPatchSetAll20Entries();
         testDiagnosticsStrictAndEdgeCases();
         testHostDiagRingStderrEcho();
         testLiveBootSafetyAndAuditGates();
@@ -93,6 +93,7 @@ public final class McptLowererTest {
         testStateHolder26MatrixLowering();
         testStateHolderUnrelatedHeadVetoAndPopulateAtomicity();
         testStateHolderUnrelatedNonNullRefAndDeclinedReaderRollback();
+        testStateHolderDuplicateReaderMappingDeclined();
         testInterleavedRefVetoAndHeadHookPriority();
         System.out.println("[McptLowererTest] OK: checks=" + passed
             + " classFileVerified=" + verifiedCount
@@ -1313,9 +1314,9 @@ public final class McptLowererTest {
         check(r1 == r2, "combined miss dedup identity");
     }
 
-    // --- Test 8: Full vessel_aot_patch_set() (all 15 entries from packages/core/patch/spec.blood) ---
+    // --- Test 8: Full vessel_aot_patch_set() (all 20 entries from packages/core/patch/spec.blood) ---
 
-    private static void testVesselAotPatchSetAll15Entries() {
+    private static void testVesselAotPatchSetAll20Entries() {
         List<McptSpec> vessel = Arrays.asList(
             spec("net/minecraft/world/level/block/state/StateHolder", "populateNeighbours", "(Ljava/util/Map;)V",
                 "com/marrow/bridge/VesselRuntime", "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
@@ -1368,6 +1369,16 @@ public final class McptLowererTest {
             spec("net/minecraft/world/level/block/entity/BlockEntityType", "marrow$cachedRenderer", "Ljava/lang/Object;",
                 "com/marrow/bridge/VesselRuntime", "resolveBlockEntityRenderer", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
                 MC_1_21_1, MC_26_1_2, 100, McptPatchReader.FLAG_CLIENT_ONLY, PatchKind.INJECT_CACHED_FIELD),
+            spec("net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                "com/marrow/bridge/VesselRuntime", "getEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.REPLACE_FIELD_TABLE),
+            spec("net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                "com/marrow/bridge/VesselRuntime", "getBlockEntityRendererCached", "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.REPLACE_FIELD_TABLE),
             spec("net/minecraft/client/renderer/LevelRenderer", "renderSectionLayer",
                 "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
                 "com/marrow/bridge/MarrowBridge", "onTerrainDraw",
@@ -1379,16 +1390,30 @@ public final class McptLowererTest {
                 "com/marrow/bridge/MarrowBridge", "onTerrainDraw",
                 "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;I)Z",
                 MC_26_1_2, MC_26_1_2, 0,
-                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO)
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("net/minecraft/client/renderer/LightTexture", "updateLightTexture", "(F)V",
+                "com/marrow/bridge/VesselRuntime", "shouldSkipLightmapUpdate", "(F)Z",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("net/minecraft/client/renderer/Lightmap", "render",
+                "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V",
+                "com/marrow/bridge/VesselRuntime", "shouldSkipLightmapRender", "(Ljava/lang/Object;)Z",
+                MC_26_1_2, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO),
+            spec("net/minecraft/client/renderer/entity/EntityRenderDispatcher", "shouldRender",
+                "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z",
+                "com/marrow/bridge/VesselRuntime", "shouldSkipEntityRender", "(Ljava/lang/Object;Ljava/lang/Object;DDD)Z",
+                MC_1_21_1, MC_26_1_2, 100,
+                McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS, PatchKind.HEAD_VETO)
         );
         byte[] raw = buildMcpt(vessel);
         PatchTable table = McptPatchReader.read(raw);
-        checkEq(15, table.size(), "vessel_aot_patch_set has 15 entries");
+        checkEq(20, table.size(), "vessel_aot_patch_set has 20 entries");
 
-        // 26.1.2 client (identity mode): 10 active entries (5 are 1.21.1-only).
+        // 26.1.2 client (identity mode): 14 active entries (6 are 1.21.1-only).
         HostDiagRing diag26c = new HostDiagRing();
         McptLowerer low26c = McptLowerer.compile(MC_26_1_2, false, true, SymbolTable.identity(MC_26_1_2), table, diag26c);
-        checkEq(10, low26c.activeEntryCount(), "26.1.2 client: all 10 entries lowered");
+        checkEq(14, low26c.activeEntryCount(), "26.1.2 client: all 14 entries lowered");
         checkEq(0, low26c.unresolvedCount(), "26.1.2 client: 0 unresolved");
         checkEq(1, low26c.redirectCount(), "26.1.2 client: 1 redirect (DataFixers.optimize)");
         check(!hasDiag(diag26c, "PATCH_KIND_DEFERRED"), "26.1.2 client: zero PATCH_KIND_DEFERRED");
@@ -1401,17 +1426,17 @@ public final class McptLowererTest {
         checkEq(1, low26c.lower("net/minecraft/util/datafix/DataFixers", null).fieldGetRedirects().size(),
             "26.1.2 DataFixers.DATA_FIXER lowered to FieldGetRedirect");
 
-        // 26.1.2 dedicated server: skips 5 CLIENT_ONLY entries -> 5 active.
+        // 26.1.2 dedicated server: skips 9 CLIENT_ONLY entries -> 5 active.
         HostDiagRing diag26s = new HostDiagRing();
         McptLowerer low26s = McptLowerer.compile(MC_26_1_2, true, true, SymbolTable.identity(MC_26_1_2), table, diag26s);
         checkEq(5, low26s.activeEntryCount(), "26.1.2 server: 5 non-client entries lowered");
-        checkEq(5, low26s.skippedCount(), "26.1.2 server: 5 client-only entries skipped");
+        checkEq(9, low26s.skippedCount(), "26.1.2 server: 9 client-only entries skipped");
         check(!hasDiag(diag26s, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK),
             "26.1.2 server: zero PATCH_REPLACE_TABLE_TAIL_FALLBACK");
         check(!hasDiag(diag26s, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
             "26.1.2 server: zero STATE_HOLDER_UNVERIFIED");
 
-        // 1.21.1 client with full obfuscated MVMAP: 10 active entries, 0 unresolved, 0 deferred.
+        // 1.21.1 client with full obfuscated MVMAP: 14 active entries, 0 unresolved, 0 deferred.
         SymbolTable mv121 = SymbolTable.parse(buildMvmap(MC_1_21_1,
             new String[][] {
                 { "net/minecraft/world/level/block/state/StateHolder", "dte" },
@@ -1423,7 +1448,10 @@ public final class McptLowererTest {
                 { "net/minecraft/util/datafix/DataFixers", "azx" },
                 { "net/minecraft/world/entity/EntityType", "bsx" },
                 { "net/minecraft/world/level/block/entity/BlockEntityType", "dqj" },
-                { "net/minecraft/client/renderer/LevelRenderer", "gex" }
+                { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "gkh" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "ggy" },
+                { "net/minecraft/client/renderer/LevelRenderer", "gex" },
+                { "net/minecraft/client/renderer/LightTexture", "gey" }
             },
             new String[0][],
             new String[][] {
@@ -1447,13 +1475,24 @@ public final class McptLowererTest {
                 { "net/minecraft/util/datafix/DataFixers", "optimize",
                   "(Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;",
                   "a", "(Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;" },
+                { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "getRenderer",
+                  "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;",
+                  "a", "(Lbsr;)Lgki;" },
+                { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "getRenderer",
+                  "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;",
+                  "a", "(Ldqh;)Lggz;" },
                 { "net/minecraft/client/renderer/LevelRenderer", "renderSectionLayer",
                   "(Lnet/minecraft/client/renderer/RenderType;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V",
-                  "a", "(Lgfh;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V" }
+                  "a", "(Lgfh;DDDLorg/joml/Matrix4f;Lorg/joml/Matrix4f;)V" },
+                { "net/minecraft/client/renderer/LightTexture", "updateLightTexture", "(F)V",
+                  "a", "(F)V" },
+                { "net/minecraft/client/renderer/entity/EntityRenderDispatcher", "shouldRender",
+                  "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z",
+                  "a", "(Lbsr;Lgie;DDD)Z" }
             }));
         HostDiagRing diag121 = new HostDiagRing();
         McptLowerer low121 = McptLowerer.compile(MC_1_21_1, false, true, mv121, table, diag121);
-        checkEq(10, low121.activeEntryCount(), "1.21.1 client: all 10 entries lowered");
+        checkEq(14, low121.activeEntryCount(), "1.21.1 client: all 14 entries lowered");
         checkEq(0, low121.unresolvedCount(), "1.21.1 client: 0 unresolved");
         checkEq(1, low121.redirectCount(), "1.21.1 client: 1 redirect (azx.a)");
         checkEq("azx", low121.redirects().get(0).calleeOwner, "1.21.1 redirect owner azx");
@@ -3413,6 +3452,80 @@ public final class McptLowererTest {
             "declined explicit setVal reader rolls back populateNeighbours and auto trySetVal to null");
         check(hasDiag(declinedSetDiag, McptLowerer.DIAG_STATE_HOLDER_UNVERIFIED),
             "declined explicit setVal reader logs DIAG_STATE_HOLDER_UNVERIFIED");
+    }
+
+    private static void testStateHolderDuplicateReaderMappingDeclined() throws Exception {
+        String shInternal = "net/minecraft/world/level/block/state/StateHolder";
+        String propInternal = "net/minecraft/world/level/block/state/properties/Property";
+        String setValDesc = "(L" + propInternal + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
+        String vesselRt = "com/marrow/bridge/VesselRuntime";
+        String obfSh = "fake/StateHolderDupReader";
+        String obfProp = "fake/PropDupReader";
+        String obfSetDesc = "(L" + obfProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
+
+        // Both setValue and trySetValue resolve to identical key setVal + obfSetDesc.
+        SymbolTable dupSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            new String[][] {
+                { shInternal, obfSh },
+                { propInternal, obfProp }
+            },
+            new String[0][],
+            new String[][] {
+                { shInternal, "populateNeighbours", "(Ljava/util/Map;)V", "popNbrs", "(Ljava/util/Map;)V" },
+                { shInternal, "setValue", setValDesc, "setVal", obfSetDesc },
+                { shInternal, "trySetValue", setValDesc, "setVal", obfSetDesc }
+            }));
+
+        PatchTable popOnly = McptPatchReader.read(buildMcpt(Collections.singletonList(
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                vesselRt, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE)
+        )));
+
+        HostDiagRing diag = new HostDiagRing();
+        McptLowerer lowerer = McptLowerer.compile(MC_1_21_1, false, true, dupSym, popOnly, diag);
+        ClassPlan plan = lowerer.lower(obfSh, null);
+        checkEq(0, plan.headReturnVetos().size(),
+            "duplicate setValue/trySetValue mapping adds neither auto-veto nor populateNeighbours replacement");
+        checkEq(1, plan.hooks().size(),
+            "duplicate reader mapping downgrades populateNeighbours to a single TAIL_HOOK");
+        check(hasDiag(diag, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK),
+            "duplicate reader mapping logs DIAG_REPLACE_TABLE_TAIL_FALLBACK");
+
+        // Keep actual trySetVal method in bytecode and confirm neither setVal nor trySetVal gets lookupNeighbour.
+        MiniClassBuilder cb = new MiniClassBuilder(52, obfSh);
+        cb.addMethod(0x0001, "popNbrs", "(Ljava/util/Map;)V", 1, 2, new byte[] { (byte) 0xB1 }, null);
+        cb.addMethod(0x0001, "setVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        cb.addMethod(0x0001, "trySetVal", obfSetDesc, 1, 3, new byte[] { 0x01, (byte) 0xB0 }, null);
+        byte[] patched = lowerer.transform(obfSh, cb.toBytes());
+        check(patched != null, "downgraded TAIL_HOOK still transforms classfile");
+        check(!new String(patched, StandardCharsets.ISO_8859_1).contains("lookupNeighbour"),
+            "duplicate reader mapping injects zero lookupNeighbour vetoes");
+
+        // Even with an explicit lookupNeighbour hook on setValue, duplicate mapping still declines replacement.
+        PatchTable withExplicit = McptPatchReader.read(buildMcpt(Arrays.asList(
+            spec(shInternal, "setValue", setValDesc,
+                vesselRt, "lookupNeighbour", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
+                MC_1_21_1, MC_1_21_1, 50,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE),
+            spec(shInternal, "populateNeighbours", "(Ljava/util/Map;)V",
+                vesselRt, "installCompactNeighbours", "(Ljava/lang/Object;Ljava/util/Map;)V",
+                MC_1_21_1, MC_1_21_1, 100,
+                McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
+                PatchKind.REPLACE_FIELD_TABLE)
+        )));
+        HostDiagRing expDiag = new HostDiagRing();
+        ClassPlan expPlan = McptLowerer.compile(MC_1_21_1, false, true, dupSym, withExplicit, expDiag)
+            .lower(obfSh, null);
+        checkEq(1, expPlan.headReturnVetos().size(),
+            "explicit setValue lookupNeighbour kept alone without auto-veto or populateNeighbours replace");
+        checkEq("setVal", expPlan.headReturnVetos().get(0).methodName, "only explicit setVal veto remains");
+        checkEq(1, expPlan.hooks().size(), "populateNeighbours still downgraded to TAIL_HOOK");
+        check(hasDiag(expDiag, McptLowerer.DIAG_REPLACE_TABLE_TAIL_FALLBACK),
+            "explicit setValue + duplicate trySetValue logs DIAG_REPLACE_TABLE_TAIL_FALLBACK");
     }
 
     private static void testInterleavedRefVetoAndHeadHookPriority() throws Exception {

@@ -492,6 +492,14 @@ pub struct VesselTerrainPipeline {
     priv reg_drawn: Vec<bool>,
     /// Reusable per-region distance sort keys updated in `render_pass`.
     priv reg_dist_keys: Vec<u32>,
+    /// Reusable sort keys for ordering visible translucent regions before chunked flushing.
+    priv vis_reg_keys: Vec<u64>,
+    /// Reusable region slot indices paired with `vis_reg_keys`.
+    priv vis_reg_order: Vec<u32>,
+    /// Reusable sort keys for ordering visible translucent sections before chunked flushing.
+    priv vis_sec_keys: Vec<u64>,
+    /// Reusable visible-section indices paired with `vis_sec_keys`.
+    priv vis_sec_order: Vec<u32>,
     /// Reusable `(region_id * 4 + pass)` generation stamps counting distinct batches in the active chunk.
     priv chunk_rp_stamp: Vec<u32>,
     /// Active monotonic stamp for `chunk_rp_stamp` (0 is reserved as never stamped).
@@ -842,6 +850,10 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         reg_visible: Vec.filled<bool>(cfg.max_regions, false),
         reg_drawn: Vec.filled<bool>(cfg.max_regions, false),
         reg_dist_keys: Vec.filled<u32>(cfg.max_regions, 0u32),
+        vis_reg_keys: Vec.filled<u64>(cfg.max_regions, 0u64),
+        vis_reg_order: Vec.filled<u32>(cfg.max_regions, 0u32),
+        vis_sec_keys: Vec.filled<u64>(cfg.max_sections, 0u64),
+        vis_sec_order: Vec.filled<u32>(cfg.max_sections, 0u32),
         chunk_rp_stamp: Vec.filled<u32>(cfg.max_regions * 4u64, 0u32),
         chunk_stamp: 0u32,
         cull_grid_dim: 0i32,
@@ -1725,6 +1737,82 @@ priv fn vtp_commit_staged_region_vbo_gpu(
     reg.region_vao = new_vao
 }
 
+@budget(max_heap_allocs: 0)
+priv fn vtp_align_up_checked_u32(val: u32, align: u32) -> u32 {
+    if val == 0u32 {
+        return 0u32
+    }
+    if align <= 1u32 {
+        return val
+    }
+    let rem: u32 = val % align
+    if rem == 0u32 {
+        return val
+    }
+    let pad: u32 = align - rem
+    if val > std.u32.MAX - pad {
+        return 0u32
+    }
+    val + pad
+}
+
+/// Predicts the exact replacement VBO capacity when `RegionArena.alloc_auto_with_ops`
+/// must compact live spans and then grow to fit `total_bytes`, or returns `0` otherwise.
+@budget(max_heap_allocs: 0)
+priv fn vtp_compact_grow_target_cap(reg: VesselRegionSlot, total_bytes: u32, copy_ops_cap: u64) -> u32 {
+    let align: u32 = if reg.arena.alignment == 0u32 { 1u32 } else { reg.arena.alignment }
+    let aligned: u32 = vtp_align_up_checked_u32(total_bytes, align)
+    if aligned == 0u32 || reg.arena.free_bytes >= aligned {
+        return 0u32
+    }
+    let ops_needed: u64 = RegionArena.compact_op_count(reg.arena)
+    if ops_needed == 0u64 || ops_needed > copy_ops_cap || ops_needed > std.u32.MAX.to_u64() {
+        return 0u32
+    }
+    let cap: u32 = reg.arena.capacity_bytes
+    let max_b: u32 = reg.arena.max_bytes
+    if cap == 0u32 || reg.arena.used_bytes > max_b || aligned > max_b - reg.arena.used_bytes {
+        return 0u32
+    }
+    let max_aligned: u32 = max_b - (max_b % align)
+    if cap >= max_aligned {
+        return 0u32
+    }
+    let live_end_u64: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
+    let cap_u64: u64 = cap.to_u64()
+    let raw_tail_free: u32 = if live_end_u64 < cap_u64 { (cap_u64 - live_end_u64).to_u32() } else { 0u32 }
+    let tail_free: u32 = std.num.min<u32>(raw_tail_free, reg.arena.free_bytes)
+    let extra_needed: u32 = if aligned > tail_free { aligned - tail_free } else { 0u32 }
+    let has_grow_node: bool = tail_free > 0u32
+        || reg.arena.live_blocks.to_u64() + reg.arena.free_blocks.to_u64() < reg.arena.node_cap.to_u64()
+    if has_grow_node && extra_needed <= std.u32.MAX - cap {
+        let grow_only_raw: u32 = cap + extra_needed
+        if grow_only_raw <= max_b {
+            let grow_only_need: u32 = vtp_align_up_checked_u32(grow_only_raw, align)
+            if grow_only_need > 0u32 && grow_only_need <= max_aligned {
+                return 0u32
+            }
+        }
+    }
+    let need_cap: u32 = vtp_align_up_checked_u32(reg.arena.used_bytes + aligned, align)
+    if need_cap == 0u32 || need_cap <= cap || need_cap > max_aligned {
+        return 0u32
+    }
+    let new_cap: u32 = cap
+    while new_cap < need_cap {
+        if new_cap >= max_aligned / 2u32 {
+            new_cap = max_aligned
+            break
+        }
+        new_cap = new_cap * 2u32
+    }
+    if align > 1u32 {
+        let rounded: u32 = vtp_align_up_checked_u32(new_cap, align)
+        new_cap = if rounded == 0u32 || rounded > max_aligned { max_aligned } else { rounded }
+    }
+    new_cap
+}
+
 priv fn vtp_upload_section_bytes(
     mut reg: VesselRegionSlot,
     slot: u64,
@@ -1801,6 +1889,25 @@ priv fn vtp_upload_section_bytes(
                 return (false, 0u32, 0u32)
             }
         }
+    }
+
+    // Pre-stage the replacement VBO/VAO before committing a compact-and-grow plan so a
+    // failed buffer allocation cannot relocate live slices away from the old GPU VBO.
+    let cg_cap: u32 = vtp_compact_grow_target_cap(reg, total_bytes, copy_ops.len())
+    if cg_cap > 0u32 && staged_cap != cg_cap {
+        if staged_vbo != 0u32 {
+            vtp_discard_staged_region_vbo_gpu(staged_vbo, staged_vao)
+            staged_vbo = 0u32
+            staged_vao = 0u32
+            staged_cap = 0u32
+        }
+        let pair_cg: (u32, u32) = vtp_stage_region_vbo_gpu(shared_ebo_buf, cg_cap)
+        if pair_cg.0 == 0u32 {
+            return (false, 0u32, 0u32)
+        }
+        staged_vbo = pair_cg.0
+        staged_vao = pair_cg.1
+        staged_cap = cg_cap
     }
 
     let prev_cap: u32 = reg.arena.capacity_bytes
@@ -2057,6 +2164,9 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
         mut pipe.copy_ops.view_of_mut(),
     )
     if !up_res.0 {
+        if up_res.1 > 0u32 || up_res.2 > 0u32 {
+            pipe.cull_grid_dirty = true
+        }
         if pipe.regions[ru].tracked_sections == 0u32 && pipe.regions[ru].active_mesh_count == 0u32 {
             let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
             vtp_reset_region_slot(mut pipe.regions[ru], cfg)
@@ -3218,6 +3328,19 @@ priv fn vtp_emit_bucket_resuming(
     any_pushed
 }
 
+@budget(max_heap_allocs: 0)
+priv fn vtp_tl_region_sort_key(region_dist_key: u32, region_id: u32) -> u64 {
+    let r_inv: u64 = ((region_dist_key ^ 0xFFFF_FFFFu32) >> 8u32).to_u64()
+    let rid: u64 = (region_id & 0x0FFFu32).to_u64()
+    (r_inv << 12u64) | rid
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_tl_section_sort_key(region_dist_key: u32, region_id: u32, section_dist_key: u32) -> u64 {
+    let s_inv: u64 = ((section_dist_key ^ 0xFFFF_FFFFu32) >> 9u32).to_u64()
+    (vtp_tl_region_sort_key(region_dist_key, region_id) << 23u64) | s_inv
+}
+
 priv fn vtp_run_sparse_cull_and_submit(
     mut pipe: VesselTerrainPipeline,
     dim: i32,
@@ -3238,8 +3361,40 @@ priv fn vtp_run_sparse_cull_and_submit(
     let chunk_distinct: u64 = 0u64
     let max_sq: u32 = std.num.max<u32>(1u32, pipe.shared_ebo.quad_count)
     let sections_in_pass: u32 = 0u32
-    let ri: u64 = 0u64
-    while ri < pipe.regions.len() {
+    let sort_tl_b2f: bool = pass == TerrainRenderPass.Translucent
+        && pipe.sort_mode == .PassDistanceFacing
+    let r_iter: u64 = pipe.regions.len()
+    if sort_tl_b2f {
+        let r_cnt: u64 = 0u64
+        let r_lim: u64 = pipe.vis_reg_order.len()
+        let scan_ri: u64 = 0u64
+        while scan_ri < r_iter && r_cnt < r_lim {
+            if pipe.regions[scan_ri].active
+                && pipe.regions[scan_ri].dim == dim
+                && pipe.regions[scan_ri].active_mesh_count > 0u32
+                && pipe.reg_visible[scan_ri]
+            {
+                pipe.vis_reg_keys[r_cnt] = vtp_tl_region_sort_key(
+                    pipe.reg_dist_keys[scan_ri],
+                    scan_ri.to_u32(),
+                )
+                pipe.vis_reg_order[r_cnt] = scan_ri.to_u32()
+                r_cnt += 1u64
+            }
+            scan_ri += 1u64
+        }
+        if r_cnt > 1u64 {
+            prim.sort_key_idx_soa(
+                mut pipe.vis_reg_keys.view_of_mut(),
+                mut pipe.vis_reg_order.view_of_mut(),
+                r_cnt,
+            )
+        }
+        r_iter = r_cnt
+    }
+    let roi: u64 = 0u64
+    while roi < r_iter {
+        let ri: u64 = if sort_tl_b2f { pipe.vis_reg_order[roi].to_u64() } else { roi }
         if pipe.regions[ri].active
             && pipe.regions[ri].dim == dim
             && pipe.regions[ri].active_mesh_count > 0u32
@@ -3307,19 +3462,50 @@ priv fn vtp_run_sparse_cull_and_submit(
             let reg_sorted_tl: bool = vtp_region_uses_sorted_tl_ebo(pipe.regions[ri])
             let rdist: u32 = pipe.reg_dist_keys[ri]
             let rid_u32: u32 = ri.to_u32()
-            let vi: u64 = 0u64
             let vn: u64 = pipe.culler.visible_count.to_u64()
-            while vi < vn {
+            let sort_secs: bool = sort_tl_b2f && vn > 1u64
+            let si_lim: u64 = std.num.min<u64>(vn, pipe.vis_sec_order.len())
+            if sort_secs {
+                let si_k: u64 = 0u64
+                while si_k < si_lim {
+                    let sl_k: u64 = pipe.culler.out_visible_indices[si_k].to_u64()
+                    let sdist_k: u32 = vtp_section_dist_key(
+                        pipe.regions[ri].sec_sx[sl_k],
+                        pipe.regions[ri].sec_sy[sl_k],
+                        pipe.regions[ri].sec_sz[sl_k],
+                        cam_x,
+                        cam_y,
+                        cam_z,
+                    )
+                    pipe.grid_dist_keys[sl_k] = sdist_k
+                    pipe.vis_sec_keys[si_k] = ((sdist_k ^ 0xFFFF_FFFFu32) >> 9u32).to_u64()
+                    pipe.vis_sec_order[si_k] = si_k.to_u32()
+                    si_k += 1u64
+                }
+                prim.sort_key_idx_soa(
+                    mut pipe.vis_sec_keys.view_of_mut(),
+                    mut pipe.vis_sec_order.view_of_mut(),
+                    si_lim,
+                )
+            }
+            let voi: u64 = 0u64
+            while voi < vn {
+                let use_sorted_sec: bool = sort_secs && voi < si_lim
+                let vi: u64 = if use_sorted_sec { pipe.vis_sec_order[voi].to_u64() } else { voi }
                 let sl: u64 = pipe.culler.out_visible_indices[vi].to_u64()
                 let fmask: u8 = pipe.culler.out_visible_face_masks[vi]
-                let sdist: u32 = vtp_section_dist_key(
-                    pipe.regions[ri].sec_sx[sl],
-                    pipe.regions[ri].sec_sy[sl],
-                    pipe.regions[ri].sec_sz[sl],
-                    cam_x,
-                    cam_y,
-                    cam_z,
-                )
+                let sdist: u32 = if use_sorted_sec {
+                    pipe.grid_dist_keys[sl]
+                } else {
+                    vtp_section_dist_key(
+                        pipe.regions[ri].sec_sx[sl],
+                        pipe.regions[ri].sec_sy[sl],
+                        pipe.regions[ri].sec_sz[sl],
+                        cam_x,
+                        cam_y,
+                        cam_z,
+                    )
+                }
                 let p_base: u64 = sl * VTP_GRID_BUCKETS + pass_u8.to_u64() * 7u64
                 let contributed: bool = false
                 let f: u8 = 0u8
@@ -3366,10 +3552,10 @@ priv fn vtp_run_sparse_cull_and_submit(
                 if contributed {
                     sections_in_pass += 1u32
                 }
-                vi += 1u64
+                voi += 1u64
             }
         }
-        ri += 1u64
+        roi += 1u64
     }
     if out_n > 0u64 {
         vtp_flush_render_chunk(
@@ -3430,8 +3616,31 @@ priv fn vtp_run_dense_cull_and_submit(
     let max_sq: u32 = std.num.max<u32>(1u32, pipe.shared_ebo.quad_count)
     let sections_in_pass: u32 = 0u32
     let vn: u64 = pipe.culler.visible_count.to_u64()
-    let vi: u64 = 0u64
-    while vi < vn {
+    let sort_secs: bool = pass == TerrainRenderPass.Translucent
+        && pipe.sort_mode == .PassDistanceFacing
+        && vn > 1u64
+    let si_lim: u64 = std.num.min<u64>(vn, pipe.vis_sec_order.len())
+    if sort_secs {
+        let si_k: u64 = 0u64
+        while si_k < si_lim {
+            let sidx_k: u64 = pipe.culler.out_visible_indices[si_k].to_u64()
+            pipe.vis_sec_keys[si_k] = vtp_tl_section_sort_key(
+                pipe.grid_region_dist_keys[sidx_k],
+                pipe.grid_region_ids[sidx_k],
+                pipe.grid_dist_keys[sidx_k],
+            )
+            pipe.vis_sec_order[si_k] = si_k.to_u32()
+            si_k += 1u64
+        }
+        prim.sort_key_idx_soa(
+            mut pipe.vis_sec_keys.view_of_mut(),
+            mut pipe.vis_sec_order.view_of_mut(),
+            si_lim,
+        )
+    }
+    let voi: u64 = 0u64
+    while voi < vn {
+        let vi: u64 = if sort_secs && voi < si_lim { pipe.vis_sec_order[voi].to_u64() } else { voi }
         let sidx: u64 = pipe.culler.out_visible_indices[vi].to_u64()
         let fmask: u8 = pipe.culler.out_visible_face_masks[vi]
         let rid: u32 = pipe.grid_region_ids[sidx]
@@ -3491,7 +3700,7 @@ priv fn vtp_run_dense_cull_and_submit(
         if contributed {
             sections_in_pass += 1u32
         }
-        vi += 1u64
+        voi += 1u64
     }
     if out_n > 0u64 {
         vtp_flush_render_chunk(
