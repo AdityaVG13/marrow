@@ -4,6 +4,12 @@ function numOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+export function formatMiB(bytes: number | null): string {
+  return bytes == null || !Number.isFinite(bytes)
+    ? "pending"
+    : `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
 export const RECEIPT_COUNT: number = RECEIPT_SUMMARY.count;
 
 export interface TickBar {
@@ -60,11 +66,9 @@ export const TICK_BARS: TickBar[] = [
 
 // Fields wired from RECEIPT_SUMMARY plus verified figures from tests/bench/receipts/
 // (marrow_200mod.json, asset_import.json) not yet hoisted into gen_docs.ts.
-const marrow200Raw = RECEIPT_SUMMARY.marrow200 as Record<string, unknown> | null | undefined;
-
 export const PIPELINE_METRICS = {
   modCount: numOrNull(RECEIPT_SUMMARY.marrow200?.modCount) ?? 200,
-  fuseColdMs: numOrNull(marrow200Raw?.fuseColdMs) ?? 0.631,
+  fuseColdMs: numOrNull(RECEIPT_SUMMARY.marrow200?.fuseColdMs) ?? 0.631,
   clotBytes: numOrNull(RECEIPT_SUMMARY.marrow200?.clotBytes),
   warmBootUs: numOrNull(RECEIPT_SUMMARY.marrow200?.warmBootUs),
   coldBootUs: numOrNull(RECEIPT_SUMMARY.marrow200?.coldBootUs),

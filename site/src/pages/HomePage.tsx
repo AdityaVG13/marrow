@@ -10,9 +10,10 @@ import { InstallMatrix } from "../components/InstallMatrix";
 import { ModsShowcaseBeat } from "../components/ModsShowcaseBeat";
 import { NativeUiBeat } from "../components/NativeUiBeat";
 import { ShaderWipeBeat } from "../components/ShaderWipeBeat";
-import { PIPELINE_METRICS } from "../data/benchmarks";
+import { formatMiB, LOADER_SIZES, PIPELINE_METRICS } from "../data/benchmarks";
 import { DOC_PAGES } from "../data/docsData";
 import { COMING_FROM_LINKS } from "../data/siteData";
+import { RECEIPT_SUMMARY } from "../generated/receipts";
 import { Link } from "../lib/router";
 import "../styles/home-clean.css";
 
@@ -221,8 +222,13 @@ export function HomePage() {
               <dt className="home-stat-label">200-mod offline archive pack</dt>
             </div>
             <div className="home-stat">
-              <dd className="home-stat-val">3.63 MiB</dd>
-              <dt className="home-stat-label">Win x64 DLL (5.24 MiB core with JARs; 3.57 MiB macOS)</dt>
+              <dd className="home-stat-val">
+                {formatMiB(RECEIPT_SUMMARY.marrowArtifacts?.marrowDllBytes ?? null)}
+              </dd>
+              <dt className="home-stat-label">
+                Win x64 DLL ({formatMiB(LOADER_SIZES[0]?.bytes ?? null)} core with JARs;{" "}
+                {formatMiB(RECEIPT_SUMMARY.marrowArtifacts?.libmarrowDylibBytes ?? null)} macOS)
+              </dt>
             </div>
           </dl>
 

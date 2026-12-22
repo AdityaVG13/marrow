@@ -885,7 +885,117 @@ export const MARROW_SDK_SEED: ApiItem[] = ${JSON.stringify(marrowSeed)};
 `;
 
   const receiptsOut = `// Auto-generated compact summary by site/scripts/gen_docs.ts on ${generatedAt}
-export const RECEIPT_SUMMARY = ${JSON.stringify(receiptSummary, null, 2)} as const;
+// Do not edit by hand; run \`bun run gen:docs\`.
+
+export interface ReceiptFileEntry {
+  readonly file: string;
+  readonly type: string;
+  readonly generatedAt: string;
+  readonly status: string | null;
+}
+
+export interface ReceiptMarrow200 {
+  readonly status: string;
+  readonly modCount: number | null;
+  readonly fuseColdMs: number | null;
+  readonly fuseIncrementalMs: number | null;
+  readonly warmBootUs: number | null;
+  readonly coldBootUs: number | null;
+  readonly clotMmapUs: number | null;
+  readonly clotMmapWarmUs: number | null;
+  readonly clotVerifyHeaderUs: number | null;
+  readonly clotVerifyBlake3Us: number | null;
+  readonly clotBytes: number | null;
+  readonly assetLookupNs: number | null;
+  readonly dllBytes: number | null;
+  readonly dispatch200Ns: number | null;
+}
+
+export interface ReceiptToolchainBaselines {
+  readonly sourceStatus: string;
+  readonly dllBuildColdS: number | null;
+  readonly dllBuildIncrementalDevMs: number | null;
+}
+
+export interface ReceiptLoaders {
+  readonly fabricBytes: number | null;
+  readonly fabricPlusApiBytes: number | null;
+  readonly cleanroomBytes: number | null;
+  readonly neoforgeBytes: number | null;
+}
+
+export interface ReceiptMarrowArtifacts {
+  readonly marrowExeBytes: number | null;
+  readonly marrowDllBytes: number | null;
+  readonly marrowBridgeJarBytes: number | null;
+  readonly marrowAgentJarBytes: number | null;
+  readonly libmarrowDylibStatus: string;
+  readonly libmarrowDylibBytes: number | null;
+  readonly packClotStatus: string;
+  readonly packClotBytes: number | null;
+  readonly runtimeCoreWinBytes: number | null;
+  readonly runtimePlusClotWinBytes: number | null;
+}
+
+export interface ReceiptComparisons {
+  readonly fabricLoaderPlusApiOverMarrowCore: number | null;
+  readonly neoforgeLoaderOverMarrowCore: number | null;
+  readonly fabricShaderStackOverMarrowPlusClot: number | null;
+  readonly neoforgeShaderStackOverMarrowPlusClot: number | null;
+}
+
+export interface ReceiptJava10k {
+  readonly avgUs: number | null;
+  readonly p95Us: number | null;
+  readonly directRefAvgUs: number | null;
+  readonly bytesAllocatedPerTick: number | null;
+}
+
+export interface ReceiptSiphon10k {
+  readonly status: string;
+  readonly nodeCount: number | null;
+  readonly edgeCount: number | null;
+  readonly avgUs: number | null;
+  readonly bytesAllocated: number | null;
+  readonly nodesPerSec: number | null;
+  readonly checksum: number | null;
+}
+
+export interface ReceiptAssetImport {
+  readonly archiveCount: number | null;
+  readonly includedTextures: number | null;
+  readonly failedPngs: number | null;
+  readonly includedTotal: number | null;
+  readonly totalEntries: number | null;
+  readonly importMs: number | null;
+  readonly clotBytes: number | null;
+  readonly zipBytes: number | null;
+  readonly allDigestsOk: boolean | null;
+}
+
+export interface ReceiptVesselParity {
+  readonly status: string;
+  readonly armCount: number;
+  readonly measuredArmCount: number;
+  readonly pendingArmCount: number;
+}
+
+export interface ReceiptSummary {
+  readonly count: number;
+  readonly packageCount: number;
+  readonly files: readonly ReceiptFileEntry[];
+  readonly marrow200: ReceiptMarrow200 | null;
+  readonly toolchainBaselines: ReceiptToolchainBaselines | null;
+  readonly loaders: ReceiptLoaders | null;
+  readonly marrowArtifacts: ReceiptMarrowArtifacts | null;
+  readonly comparisons: ReceiptComparisons | null;
+  readonly java10k: ReceiptJava10k | null;
+  readonly siphon10k: ReceiptSiphon10k | null;
+  readonly assetImport: ReceiptAssetImport | null;
+  readonly vesselParity: ReceiptVesselParity;
+}
+
+export const RECEIPT_SUMMARY: ReceiptSummary = ${JSON.stringify(receiptSummary, null, 2)};
 `;
 
   await mkdir(OUT_DIR, { recursive: true });
