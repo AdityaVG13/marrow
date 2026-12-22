@@ -1,0 +1,2299 @@
+namespace cli
+
+// Subcommands: `parity`, `sdk` (`install`, `path`), and `snapshot`.
+
+// ---------------------------------------------------------------------------
+// Shared constants & helpers
+// ---------------------------------------------------------------------------
+
+/// Default path to the visual parity case manifest read by `marrow parity`.
+pub const DEFAULT_PARITY_CASES_PATH: str = "tests/e2e/parity_cases.json"
+
+/// Default full-frame normalized RGBA MAE threshold (`0..1`) when a parity case omits `max_mae_full`.
+pub const DEFAULT_PARITY_MAX_MAE_FULL: f64 = 0.002f64
+
+/// Default cropped-region normalized RGBA MAE threshold (`0..1`) when a parity case omits `max_mae_crop`.
+pub const DEFAULT_PARITY_MAX_MAE_CROP: f64 = 0.001f64
+
+priv const PARITY_MAX_CASES: u64 = 10000u64
+priv const SNAPSHOT_MAX_FILES: u64 = 10000u64
+priv const PARITY_MAX_WALK_DEPTH: u32 = 32u32
+
+priv const PARITY_USAGE: str = "usage: marrow parity [--cases <path>] [--mod <name>] [--strict] [--ref-dir <dir>] [--actual-dir <dir>] [--diff-dir <dir>] [--max-mae-full <f64>] [--max-mae-crop <f64>] [--json]"
+priv const SDK_USAGE: str = "usage: marrow sdk install [--dest <dir>] [--from <repo_root>] [--json]\n       marrow sdk path [--json]"
+priv const SNAPSHOT_USAGE: str = "usage: marrow snapshot --actual <dir> --golden <dir> [--diff-dir <dir>] [--update] [--max-mae <f64>] [--json]"
+
+priv fn parity_emit_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":false,\"error\":")
+        json_push_str(mut jb, msg)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        err_line("error: ${msg}")
+    }
+}
+
+priv fn parity_parse_mae_flag(flag: str, raw: str) -> Result<f64, str> {
+    match parse_f64_opt(raw) {
+        .Some(v) => {
+            if v < 0.0f64 || v > 1.0f64 {
+                .Err("${flag} must be in [0, 1] (normalized MAE)")
+            } else {
+                .Ok(v)
+            }
+        },
+        .None => .Err("invalid ${flag} value: ${raw}"),
+    }
+}
+
+priv fn parity_lstat_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.lstat(path)?
+        .Some(st.kind)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn parity_is_ident_token_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z')
+        || (c >= 'A' && c <= 'Z')
+        || (c >= '0' && c <= '9')
+        || c == '_'
+        || c == '-'
+        || c == '.'
+}
+
+priv fn parity_is_valid_case_id(id: str) -> bool {
+    let n: u64 = id.len()
+    if n == 0u64 || n > 200u64 {
+        return false
+    }
+    if id.byte(0u64) == '.' || id.byte(n - 1u64) == '.' || id.byte(0u64) == '-' {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !parity_is_ident_token_byte(id.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    if is_windows_reserved_device_name(id) {
+        return false
+    }
+    is_confined_rel_file_path("${id}.png")
+}
+
+priv fn parity_is_valid_mod_name(name: str) -> bool {
+    let n: u64 = name.len()
+    if n == 0u64 || n > 128u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if !parity_is_ident_token_byte(name.byte(i)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn parity_decode_png_file(path: str) -> Result<image.RgbaImage, str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = match fs_read_bytes(path) {
+        .Some(v) => move v,
+        .None => return .Err("cannot read ${path}"),
+    }
+    try {
+        .Ok(image.decode_png_rgba8(raw.view_of())?)
+    } catch {
+        std.Malformed { .. } => {
+            let reason: str = image.decode_png_reason(raw.view_of())
+            .Err("invalid PNG ${path}: ${reason}")
+        },
+    }
+}
+
+priv fn parity_write_diff_png(path: str, width: u32, height: u32, diff_px: [u8]) -> Result<(), str> needs { std.sys.Fs } {
+    let encoded: Vec<u8> = image.encode_png_rgba8(width, height, diff_px, false)
+    if !fs_write_bytes(path, encoded.view_of()) {
+        return .Err("failed to write diff PNG ${path}")
+    }
+    .Ok(())
+}
+
+priv fn parity_pad_right(mut b: std.bytes.Bytes, s: str, width: u64) {
+    b.push_str(s)
+    let len: u64 = s.len()
+    let pad: u64 = if len < width { width - len } else { 1u64 }
+    let i: u64 = 0u64
+    while i < pad {
+        b.push_byte(' ')
+        i += 1u64
+    }
+}
+
+priv fn parity_push_opt_f64(mut b: std.bytes.Bytes, v: Option<f64>, decimals: u8) {
+    match v {
+        .Some(x) => json_push_f64(mut b, x, decimals),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn parity_push_opt_bool(mut b: std.bytes.Bytes, v: Option<bool>) {
+    match v {
+        .Some(flag) => b.push_str(if flag { "true" } else { "false" }),
+        .None => b.push_str("null"),
+    }
+}
+
+priv fn parity_push_opt_nonempty_str(mut b: std.bytes.Bytes, s: str) {
+    if s.len() == 0u64 {
+        b.push_str("null")
+    } else {
+        json_push_str(mut b, s)
+    }
+}
+
+priv fn parity_paths_equal(a: str, b: str) -> bool needs { std.sys.Env } {
+    let na: str = normalize_posix_path(a)
+    let nb: str = normalize_posix_path(b)
+    if is_win() {
+        prim.ascii_to_lower(na) == prim.ascii_to_lower(nb)
+    } else {
+        na == nb
+    }
+}
+
+priv fn parity_path_is_ancestor_or_same(ancestor: str, candidate: str) -> bool needs { std.sys.Env } {
+    let na: str = normalize_posix_path(ancestor)
+    let nc: str = normalize_posix_path(candidate)
+    let ka: str = if is_win() { prim.ascii_to_lower(na) } else { na }
+    let kc: str = if is_win() { prim.ascii_to_lower(nc) } else { nc }
+    rel_dir_from_root(kc, ka) is .Some { .. }
+}
+
+priv fn parity_collect_pngs_rec(
+    base_dir: str,
+    rel_prefix: str,
+    depth: u32,
+    mut out: Vec<str>,
+    mut symlinks: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth >= PARITY_MAX_WALK_DEPTH || out.len() >= SNAPSHOT_MAX_FILES {
+        return
+    }
+    let cur: str = if rel_prefix.len() == 0u64 { base_dir.clone() } else { pjoin(base_dir, rel_prefix) }
+    let names: Vec<str> = fs_list_sorted_names(cur)
+    let i: u64 = 0u64
+    while i < names.len() && out.len() < SNAPSHOT_MAX_FILES {
+        let nm: str = names[i].clone()
+        if nm.len() > 0u64 && nm.byte(0u64) != '.' {
+            let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { pjoin(rel_prefix, nm) }
+            let full: str = pjoin(base_dir, rel)
+            match parity_lstat_kind(full) {
+                .Some(k) => {
+                    if k == std.sys.FileKind.Dir {
+                        parity_collect_pngs_rec(base_dir, rel, depth + 1u32, mut out, mut symlinks)
+                    } else if k == std.sys.FileKind.File {
+                        let nb: [u8] = nm
+                        if ends_with_ci(nb, ".png") && is_confined_rel_file_path(rel) {
+                            out.push(move rel)
+                        }
+                    } else if k == std.sys.FileKind.Symlink {
+                        let nb: [u8] = nm
+                        if ends_with_ci(nb, ".png") {
+                            symlinks.push(move rel)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn parity_strip_png_ext(rel: str) -> str {
+    let raw: [u8] = rel
+    if rel.len() >= 4u64 && ends_with_ci(raw, ".png") {
+        rel[0u64..rel.len() - 4u64].clone()
+    } else {
+        rel.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. `marrow parity`
+// ---------------------------------------------------------------------------
+
+/// Single validated visual parity case parsed from `parity_cases.json`.
+pub struct ParityCase {
+    /// Unique safe case identifier used to locate `<id>.png`.
+    pub id: str
+    /// Mod identifier owning this parity case (for example `laserio` or `vanilla`).
+    pub mod_name: str
+    /// Cropped pixel rectangle `[x, y, w, h]` compared alongside the full frame.
+    pub crop: CropRect
+    /// Maximum allowed full-frame normalized RGBA MAE on the `0..1` scale.
+    pub max_mae_full: f64
+    /// Maximum allowed cropped-region normalized RGBA MAE on the `0..1` scale.
+    pub max_mae_crop: f64
+}
+
+/// Evaluation outcome for one parity case.
+pub struct ParityCaseOutcome {
+    /// Case identifier from `ParityCase.id`.
+    pub id: str
+    /// Mod identifier from `ParityCase.mod_name`.
+    pub mod_name: str
+    /// Status string: `"passed"`, `"failed"`, `"pending"`, `"missing_ref"`, or `"missing_actual"`.
+    pub status: str
+    /// Requested crop rectangle from `ParityCase.crop`.
+    pub crop: CropRect
+    /// Effective full-frame normalized MAE threshold applied to this case.
+    pub max_mae_full: f64
+    /// Effective cropped-region normalized MAE threshold applied to this case.
+    pub max_mae_crop: f64
+    /// Measured full-frame normalized RGBA MAE (`0..1`), or `.None` when not compared.
+    pub full_mae: Option<f64>
+    /// Measured cropped-region normalized RGBA MAE (`0..1`), or `.None` when not compared.
+    pub crop_mae: Option<f64>
+    /// Whether the full-frame MAE met `max_mae_full`, or `.None` when not compared.
+    pub full_passed: Option<bool>
+    /// Whether the cropped-region MAE met `max_mae_crop`, or `.None` when not compared.
+    pub crop_passed: Option<bool>
+    /// Path to the written 5x full-frame diff PNG, or `""` when none was written.
+    pub full_diff_path: str
+    /// Path to the written 5x cropped-region diff PNG, or `""` when none was written.
+    pub crop_diff_path: str
+    /// Concise failure or pending explanation, or `""` when passed cleanly.
+    pub reason: str
+}
+
+/// Aggregated result of running `marrow parity`.
+pub struct ParityReport {
+    /// Total number of cases included after optional `--mod` filtering.
+    pub total: u64
+    /// Number of cases with `status == "passed"`.
+    pub passed: u64
+    /// Number of cases with `status` in `{"failed", "missing_ref", "missing_actual"}`.
+    pub failed: u64
+    /// Number of cases with `status == "pending"`.
+    pub pending: u64
+    /// Per-case evaluation outcomes in manifest order.
+    pub cases: Vec<ParityCaseOutcome>
+}
+
+priv struct ParityOptions {
+    priv cases_path: str
+    priv mod_filter: str
+    priv strict: bool
+    priv ref_dir: str
+    priv actual_dir: str
+    priv diff_dir: str
+    priv override_max_mae_full: Option<f64>
+    priv override_max_mae_crop: Option<f64>
+    priv as_json: bool
+    priv show_help: bool
+}
+
+priv fn parity_json_opt_mae(obj: std.json.Cursor, key: str, fallback: f64, ctx: str) -> Result<f64, str> {
+    let field_opt: Option<std.json.Cursor> = try {
+        obj.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON while reading ${ctx}.${key}"),
+    }
+    let .Some(fc) = field_opt else {
+        return .Ok(fallback)
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON value for ${ctx}.${key}"),
+    }
+    if k != .Number {
+        return .Err("${ctx}.${key} must be a number in [0, 1]")
+    }
+    let v: f64 = try {
+        fc.as_f64()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid numeric value for ${ctx}.${key}"),
+    }
+    if !std.f64.is_finite(v) || v < 0.0f64 || v > 1.0f64 {
+        return .Err("${ctx}.${key} must be a finite number in [0, 1]")
+    }
+    .Ok(v)
+}
+
+priv fn parity_json_req_crop(obj: std.json.Cursor, ctx: str) -> Result<CropRect, str> {
+    let field_opt: Option<std.json.Cursor> = try {
+        obj.opt_field("crop")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON while reading ${ctx}.crop"),
+    }
+    let .Some(fc) = field_opt else {
+        return .Err("${ctx} is missing required field 'crop'")
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON value for ${ctx}.crop"),
+    }
+    if k == .Str {
+        let s: str = try {
+            fc.as_str()?
+        } catch {
+            std.json.Bad { .. } => return .Err("invalid string value for ${ctx}.crop"),
+        }
+        return parse_crop_rect(s)
+    }
+    if k != .Array {
+        return .Err("${ctx}.crop must be a 4-integer array [x, y, w, h]")
+    }
+    let vals: [u32; 4] = [0u32; 4]
+    let count: u64 = 0u64
+    let it: std.json.Cursor = fc
+    while count < 5u64 {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed JSON element in ${ctx}.crop"),
+        }
+        let .Some(el) = elem_opt else {
+            break
+        }
+        if count >= 4u64 {
+            return .Err("${ctx}.crop must have exactly 4 elements [x, y, w, h]")
+        }
+        let ek: std.json.Kind = try {
+            el.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed element kind in ${ctx}.crop"),
+        }
+        if ek != .Number {
+            return .Err("${ctx}.crop[${count}] must be a non-negative integer")
+        }
+        let n: u64 = try {
+            el.as_u64()?
+        } catch {
+            std.json.Bad { .. } => return .Err("${ctx}.crop[${count}] must be a non-negative integer"),
+        }
+        if n > std.u32.MAX.to_u64() {
+            return .Err("${ctx}.crop[${count}] exceeds u32 range")
+        }
+        vals[count] = n.to_u32()
+        count += 1u64
+    }
+    if count != 4u64 {
+        return .Err("${ctx}.crop must have exactly 4 elements [x, y, w, h]")
+    }
+    if vals[2u64] == 0u32 || vals[3u64] == 0u32 {
+        return .Err("${ctx}.crop width and height must be > 0")
+    }
+    .Ok(CropRect { x: vals[0u64], y: vals[1u64], w: vals[2u64], h: vals[3u64] })
+}
+
+priv fn parity_json_req_str(obj: std.json.Cursor, key: str, ctx: str) -> Result<str, str> {
+    let field_opt: Option<std.json.Cursor> = try {
+        obj.opt_field(key)?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON while reading ${ctx}.${key}"),
+    }
+    let .Some(fc) = field_opt else {
+        return .Err("${ctx} is missing required field '${key}'")
+    }
+    let k: std.json.Kind = try {
+        fc.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON value for ${ctx}.${key}"),
+    }
+    if k != .Str {
+        return .Err("${ctx}.${key} must be a non-empty string")
+    }
+    let s: str = try {
+        fc.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid string value for ${ctx}.${key}"),
+    }
+    if s.len() == 0u64 {
+        return .Err("${ctx}.${key} must be a non-empty string")
+    }
+    .Ok(move s)
+}
+
+/// Parses and validates a `parity_cases.json` document into ordered `ParityCase` entries.
+pub fn parse_parity_cases_json(src: str) -> Result<Vec<ParityCase>, str> {
+    let raw: [u8] = src
+    let chk: std.json.Cursor = std.json.Cursor.new(raw)
+    let valid_doc: bool = try {
+        chk.skip_value()?
+        chk.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_doc {
+        return .Err("parity cases manifest is not valid JSON")
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(raw)
+    let root_kind: std.json.Kind = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("parity cases manifest is not valid JSON"),
+    }
+    if root_kind != .Object {
+        return .Err("parity cases manifest root must be a JSON object")
+    }
+
+    let def_full: f64 = DEFAULT_PARITY_MAX_MAE_FULL
+    let def_crop: f64 = DEFAULT_PARITY_MAX_MAE_CROP
+    let defs_opt: Option<std.json.Cursor> = try {
+        root.opt_field("defaults")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON in defaults"),
+    }
+    if defs_opt is .Some(dc) {
+        let dk: std.json.Kind = try {
+            dc.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed JSON value for defaults"),
+        }
+        if dk != .Object {
+            return .Err("defaults must be a JSON object")
+        }
+        def_full = match parity_json_opt_mae(dc, "max_mae_full", def_full, "defaults") {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        def_crop = match parity_json_opt_mae(dc, "max_mae_crop", def_crop, "defaults") {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+    }
+
+    let cases_opt: Option<std.json.Cursor> = try {
+        root.opt_field("cases")?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON while reading cases"),
+    }
+    let .Some(cases_cur) = cases_opt else {
+        return .Err("parity cases manifest is missing required 'cases' array")
+    }
+    let ck: std.json.Kind = try {
+        cases_cur.kind()?
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON value for cases"),
+    }
+    if ck != .Array {
+        return .Err("parity cases manifest 'cases' must be an array")
+    }
+
+    let out: Vec<ParityCase> = Vec.new<ParityCase>()
+    let seen_ids: Vec<str> = Vec.new<str>()
+    let it: std.json.Cursor = cases_cur
+    let idx: u64 = 0u64
+    while true {
+        let elem_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed JSON element at cases[${idx}]"),
+        }
+        let .Some(ec) = elem_opt else {
+            break
+        }
+        if idx >= PARITY_MAX_CASES {
+            return .Err("parity cases manifest exceeds ${PARITY_MAX_CASES} cases")
+        }
+        let ctx: str = "cases[${idx}]"
+        let ek: std.json.Kind = try {
+            ec.kind()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed JSON value at ${ctx}"),
+        }
+        if ek != .Object {
+            return .Err("${ctx} must be a JSON object")
+        }
+        let id: str = match parity_json_req_str(ec, "id", ctx) {
+            .Ok(v) => move v,
+            .Err(msg) => return .Err(msg),
+        }
+        if !parity_is_valid_case_id(id) {
+            return .Err("${ctx}.id '${id}' is not a valid safe case identifier")
+        }
+        if str_vec_contains(seen_ids, id) {
+            return .Err("duplicate parity case id '${id}' at ${ctx}")
+        }
+        let mod_name: str = match parity_json_req_str(ec, "mod", ctx) {
+            .Ok(v) => move v,
+            .Err(msg) => return .Err(msg),
+        }
+        if !parity_is_valid_mod_name(mod_name) {
+            return .Err("${ctx}.mod '${mod_name}' is not a valid mod identifier")
+        }
+        let crop: CropRect = match parity_json_req_crop(ec, ctx) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        let max_full: f64 = match parity_json_opt_mae(ec, "max_mae_full", def_full, ctx) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        let max_crop: f64 = match parity_json_opt_mae(ec, "max_mae_crop", def_crop, ctx) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        seen_ids.push(id.clone())
+        out.push(ParityCase {
+            id: move id
+            mod_name: move mod_name
+            crop: crop
+            max_mae_full: max_full
+            max_mae_crop: max_crop
+        })
+        idx += 1u64
+    }
+    .Ok(move out)
+}
+
+priv fn parse_parity_args(args: Vec<str>) -> Result<ParityOptions, str> {
+    let cases_path: str = DEFAULT_PARITY_CASES_PATH.clone()
+    let mod_filter: str = ""
+    let strict: bool = false
+    let ref_dir: str = ""
+    let actual_dir: str = ""
+    let diff_dir: str = ""
+    let override_full: Option<f64> = .None
+    let override_crop: Option<f64> = .None
+    let as_json: bool = false
+    let show_help: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            show_help = true
+        } else if a == "--strict" {
+            strict = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--cases" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --cases")
+            }
+            i += 1u64
+            cases_path = args[i].clone()
+            if !is_safe_cli_file_path(cases_path) {
+                return .Err("invalid --cases path: ${cases_path}")
+            }
+        } else if a == "--mod" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --mod")
+            }
+            i += 1u64
+            mod_filter = args[i].clone()
+            if !parity_is_valid_mod_name(mod_filter) {
+                return .Err("invalid --mod value: ${mod_filter}")
+            }
+        } else if a == "--ref-dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --ref-dir")
+            }
+            i += 1u64
+            ref_dir = args[i].clone()
+            if !is_safe_cli_dir_path(ref_dir) {
+                return .Err("invalid --ref-dir path: ${ref_dir}")
+            }
+        } else if a == "--actual-dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --actual-dir")
+            }
+            i += 1u64
+            actual_dir = args[i].clone()
+            if !is_safe_cli_dir_path(actual_dir) {
+                return .Err("invalid --actual-dir path: ${actual_dir}")
+            }
+        } else if a == "--diff-dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --diff-dir")
+            }
+            i += 1u64
+            diff_dir = args[i].clone()
+            if !is_safe_cli_dir_path(diff_dir) {
+                return .Err("invalid --diff-dir path: ${diff_dir}")
+            }
+        } else if a == "--max-mae-full" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --max-mae-full")
+            }
+            i += 1u64
+            match parity_parse_mae_flag("--max-mae-full", args[i]) {
+                .Ok(v) => { override_full = .Some(v) },
+                .Err(msg) => return .Err(msg),
+            }
+        } else if a == "--max-mae-crop" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --max-mae-crop")
+            }
+            i += 1u64
+            match parity_parse_mae_flag("--max-mae-crop", args[i]) {
+                .Ok(v) => { override_crop = .Some(v) },
+                .Err(msg) => return .Err(msg),
+            }
+        } else {
+            return .Err("unknown argument '${a}'\n${PARITY_USAGE}")
+        }
+        i += 1u64
+    }
+
+    if !show_help {
+        let has_ref: bool = ref_dir.len() > 0u64
+        let has_actual: bool = actual_dir.len() > 0u64
+        if has_ref != has_actual {
+            return .Err("--ref-dir and --actual-dir must be supplied together")
+        }
+    }
+
+    .Ok(ParityOptions {
+        cases_path: move cases_path
+        mod_filter: move mod_filter
+        strict: strict
+        ref_dir: move ref_dir
+        actual_dir: move actual_dir
+        diff_dir: move diff_dir
+        override_max_mae_full: override_full
+        override_max_mae_crop: override_crop
+        as_json: as_json
+        show_help: show_help
+    })
+}
+
+priv fn parity_append_reason(mut cur: str, part: str) {
+    if cur.len() > 0u64 {
+        cur.push("; ")
+    }
+    cur.push(part)
+}
+
+priv fn parity_make_simple_outcome(
+    c: ParityCase,
+    status: str,
+    max_full: f64,
+    max_crop: f64,
+    reason: str,
+) -> ParityCaseOutcome {
+    ParityCaseOutcome {
+        id: c.id.clone()
+        mod_name: c.mod_name.clone()
+        status: status.clone()
+        crop: c.crop
+        max_mae_full: max_full
+        max_mae_crop: max_crop
+        full_mae: .None
+        crop_mae: .None
+        full_passed: .None
+        crop_passed: .None
+        full_diff_path: ""
+        crop_diff_path: ""
+        reason: reason.clone()
+    }
+}
+
+priv fn parity_eval_one(
+    c: ParityCase,
+    strict: bool,
+    ref_dir: str,
+    actual_dir: str,
+    diff_dir: str,
+    override_full: Option<f64>,
+    override_crop: Option<f64>,
+) -> ParityCaseOutcome needs { std.sys.Fs } {
+    let max_full: f64 = match override_full {
+        .Some(v) => v,
+        .None => c.max_mae_full,
+    }
+    let max_crop: f64 = match override_crop {
+        .Some(v) => v,
+        .None => c.max_mae_crop,
+    }
+    if ref_dir.len() == 0u64 || actual_dir.len() == 0u64 {
+        return parity_make_simple_outcome(c, "pending", max_full, max_crop, "no capture directories supplied")
+    }
+
+    let ref_path: str = pjoin(ref_dir, "${c.id}.png")
+    let actual_path: str = pjoin(actual_dir, "${c.id}.png")
+
+    match parity_lstat_kind(ref_path) {
+        .None => {
+            let st: str = if strict { "missing_ref" } else { "pending" }
+            return parity_make_simple_outcome(c, st, max_full, max_crop, "missing reference PNG: ${ref_path}")
+        },
+        .Some(k) => {
+            if k != std.sys.FileKind.File {
+                return parity_make_simple_outcome(c, "failed", max_full, max_crop, "reference PNG is not a regular file: ${ref_path}")
+            }
+        },
+    }
+    match parity_lstat_kind(actual_path) {
+        .None => {
+            let st: str = if strict { "missing_actual" } else { "pending" }
+            return parity_make_simple_outcome(c, st, max_full, max_crop, "missing actual PNG: ${actual_path}")
+        },
+        .Some(k) => {
+            if k != std.sys.FileKind.File {
+                return parity_make_simple_outcome(c, "failed", max_full, max_crop, "actual PNG is not a regular file: ${actual_path}")
+            }
+        },
+    }
+
+    let ref_img: image.RgbaImage = match parity_decode_png_file(ref_path) {
+        .Ok(img) => move img,
+        .Err(msg) => return parity_make_simple_outcome(c, "failed", max_full, max_crop, msg),
+    }
+    let actual_img: image.RgbaImage = match parity_decode_png_file(actual_path) {
+        .Ok(img) => move img,
+        .Err(msg) => return parity_make_simple_outcome(c, "failed", max_full, max_crop, msg),
+    }
+
+    if ref_img.width != actual_img.width || ref_img.height != actual_img.height {
+        let msg: str = "dimension mismatch: ref ${ref_img.width}x${ref_img.height} vs actual ${actual_img.width}x${actual_img.height}"
+        return parity_make_simple_outcome(c, "failed", max_full, max_crop, msg)
+    }
+
+    let want_diff: bool = diff_dir.len() > 0u64
+    let (full_diff, full_diff_px): (PngDiff, Vec<u8>) = match compute_png_diff(ref_img, actual_img, want_diff) {
+        .Some(pair) => move pair,
+        .None => return parity_make_simple_outcome(c, "failed", max_full, max_crop, "failed to compare full-frame RGBA8 buffers"),
+    }
+    let full_mae: f64 = diff_png_mae(full_diff)
+    let full_ok: bool = full_mae <= max_full
+    let reason: str = ""
+    if !full_ok {
+        parity_append_reason(mut reason, "full_mae ${fmt_f64_n(full_mae, 6u8)} > ${fmt_f64_n(max_full, 6u8)}")
+    }
+
+    let full_diff_out: str = ""
+    let full_diff_candidate: str = if want_diff { pjoin(diff_dir, "${c.id}_diff.png") } else { "" }
+    let write_failed: bool = false
+    if should_write_diff_png(full_diff_candidate, full_diff.changed_pixels, false) {
+        match parity_write_diff_png(full_diff_candidate, full_diff.width, full_diff.height, full_diff_px.view_of()) {
+            .Ok(()) => { full_diff_out = move full_diff_candidate },
+            .Err(msg) => {
+                write_failed = true
+                parity_append_reason(mut reason, msg)
+            },
+        }
+    }
+
+    let crop_mae_opt: Option<f64> = .None
+    let crop_ok_opt: Option<bool> = .None
+    let crop_ok: bool = false
+    let crop_diff_out: str = ""
+    match crop_rgba_image(ref_img, c.crop) {
+        .Err(msg) => {
+            parity_append_reason(mut reason, "ref crop failed: ${msg}")
+        },
+        .Ok((ref_crop, _eff_r)) => {
+            match crop_rgba_image(actual_img, c.crop) {
+                .Err(msg) => {
+                    parity_append_reason(mut reason, "actual crop failed: ${msg}")
+                },
+                .Ok((actual_crop, _eff_a)) => {
+                    match compute_png_diff(ref_crop, actual_crop, want_diff) {
+                        .None => {
+                            parity_append_reason(mut reason, "failed to compare cropped RGBA8 buffers")
+                        },
+                        .Some((cdiff, cdiff_px)) => {
+                            let cmae: f64 = diff_png_mae(cdiff)
+                            let cok: bool = cmae <= max_crop
+                            crop_mae_opt = .Some(cmae)
+                            crop_ok_opt = .Some(cok)
+                            crop_ok = cok
+                            if !cok {
+                                parity_append_reason(mut reason, "crop_mae ${fmt_f64_n(cmae, 6u8)} > ${fmt_f64_n(max_crop, 6u8)}")
+                            }
+                            let crop_diff_candidate: str = if want_diff { pjoin(diff_dir, "${c.id}_crop_diff.png") } else { "" }
+                            if should_write_diff_png(crop_diff_candidate, cdiff.changed_pixels, false) {
+                                match parity_write_diff_png(crop_diff_candidate, cdiff.width, cdiff.height, cdiff_px.view_of()) {
+                                    .Ok(()) => { crop_diff_out = move crop_diff_candidate },
+                                    .Err(msg) => {
+                                        write_failed = true
+                                        parity_append_reason(mut reason, msg)
+                                    },
+                                }
+                            }
+                        },
+                    }
+                },
+            }
+        },
+    }
+
+    let status: str = if full_ok && crop_ok && !write_failed { "passed" } else { "failed" }
+    ParityCaseOutcome {
+        id: c.id.clone()
+        mod_name: c.mod_name.clone()
+        status: move status
+        crop: c.crop
+        max_mae_full: max_full
+        max_mae_crop: max_crop
+        full_mae: .Some(full_mae)
+        crop_mae: crop_mae_opt
+        full_passed: .Some(full_ok)
+        crop_passed: crop_ok_opt
+        full_diff_path: move full_diff_out
+        crop_diff_path: move crop_diff_out
+        reason: move reason
+    }
+}
+
+/// Evaluates `cases` (optionally filtered by `mod_filter`) against `ref_dir` and `actual_dir`.
+pub fn run_parity_cases(
+    cases: Vec<ParityCase>,
+    mod_filter: str,
+    strict: bool,
+    ref_dir: str,
+    actual_dir: str,
+    diff_dir: str,
+    override_full: Option<f64>,
+    override_crop: Option<f64>,
+) -> ParityReport needs { std.sys.Fs } {
+    let outcomes: Vec<ParityCaseOutcome> = Vec.new<ParityCaseOutcome>()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let pending: u64 = 0u64
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let c: ParityCase = cases[i]
+        if mod_filter.len() == 0u64 || c.mod_name == mod_filter {
+            let outcome: ParityCaseOutcome = parity_eval_one(
+                c,
+                strict,
+                ref_dir,
+                actual_dir,
+                diff_dir,
+                override_full,
+                override_crop,
+            )
+            if outcome.status == "passed" {
+                passed += 1u64
+            } else if outcome.status == "pending" {
+                pending += 1u64
+            } else {
+                failed += 1u64
+            }
+            outcomes.push(move outcome)
+        }
+        i += 1u64
+    }
+    ParityReport {
+        total: outcomes.len()
+        passed: passed
+        failed: failed
+        pending: pending
+        cases: move outcomes
+    }
+}
+
+/// Formats `rep` as `{ total, passed, failed, pending, cases: [...] }` JSON.
+pub fn format_parity_json(rep: ParityReport) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"total\":")
+    jb.push_u64(rep.total)
+    jb.push_str(",\"passed\":")
+    jb.push_u64(rep.passed)
+    jb.push_str(",\"failed\":")
+    jb.push_u64(rep.failed)
+    jb.push_str(",\"pending\":")
+    jb.push_u64(rep.pending)
+    jb.push_str(",\"cases\":[")
+    let i: u64 = 0u64
+    while i < rep.cases.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        let o: ParityCaseOutcome = rep.cases[i]
+        jb.push_str("{\"id\":")
+        json_push_str(mut jb, o.id)
+        jb.push_str(",\"mod\":")
+        json_push_str(mut jb, o.mod_name)
+        jb.push_str(",\"status\":")
+        json_push_str(mut jb, o.status)
+        jb.push_str(",\"crop\":[")
+        jb.push_u64(o.crop.x.to_u64())
+        jb.push_byte(',')
+        jb.push_u64(o.crop.y.to_u64())
+        jb.push_byte(',')
+        jb.push_u64(o.crop.w.to_u64())
+        jb.push_byte(',')
+        jb.push_u64(o.crop.h.to_u64())
+        jb.push_str("],\"max_mae_full\":")
+        json_push_f64(mut jb, o.max_mae_full, 6u8)
+        jb.push_str(",\"max_mae_crop\":")
+        json_push_f64(mut jb, o.max_mae_crop, 6u8)
+        jb.push_str(",\"full_mae\":")
+        parity_push_opt_f64(mut jb, o.full_mae, 6u8)
+        jb.push_str(",\"crop_mae\":")
+        parity_push_opt_f64(mut jb, o.crop_mae, 6u8)
+        jb.push_str(",\"full_passed\":")
+        parity_push_opt_bool(mut jb, o.full_passed)
+        jb.push_str(",\"crop_passed\":")
+        parity_push_opt_bool(mut jb, o.crop_passed)
+        jb.push_str(",\"full_diff\":")
+        parity_push_opt_nonempty_str(mut jb, o.full_diff_path)
+        jb.push_str(",\"crop_diff\":")
+        parity_push_opt_nonempty_str(mut jb, o.crop_diff_path)
+        jb.push_str(",\"reason\":")
+        parity_push_opt_nonempty_str(mut jb, o.reason)
+        jb.push_byte('}')
+        i += 1u64
+    }
+    jb.push_str("]}")
+    bytes_to_str_lossy(jb)
+}
+
+priv fn format_parity_text(rep: ParityReport, strict: bool) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    parity_pad_right(mut b, "STATUS", 16u64)
+    parity_pad_right(mut b, "MOD", 16u64)
+    parity_pad_right(mut b, "ID", 28u64)
+    parity_pad_right(mut b, "FULL_MAE", 11u64)
+    parity_pad_right(mut b, "CROP_MAE", 11u64)
+    b.push_str("NOTE\n")
+    let i: u64 = 0u64
+    while i < rep.cases.len() {
+        let o: ParityCaseOutcome = rep.cases[i]
+        parity_pad_right(mut b, o.status, 16u64)
+        parity_pad_right(mut b, o.mod_name, 16u64)
+        parity_pad_right(mut b, o.id, 28u64)
+        let fstr: str = match o.full_mae {
+            .Some(v) => fmt_f64_n(v, 6u8),
+            .None => "-",
+        }
+        let cstr: str = match o.crop_mae {
+            .Some(v) => fmt_f64_n(v, 6u8),
+            .None => "-",
+        }
+        parity_pad_right(mut b, fstr, 11u64)
+        parity_pad_right(mut b, cstr, 11u64)
+        b.push_str(o.reason)
+        b.push_byte('\n')
+        i += 1u64
+    }
+    if strict {
+        b.push_str("parity (strict): total=")
+    } else {
+        b.push_str("parity: total=")
+    }
+    b.push_u64(rep.total)
+    b.push_str(" passed=")
+    b.push_u64(rep.passed)
+    b.push_str(" failed=")
+    b.push_u64(rep.failed)
+    b.push_str(" pending=")
+    b.push_u64(rep.pending)
+    bytes_to_str_lossy(b)
+}
+
+/// Runs `marrow parity` to validate `parity_cases.json` and optionally diff reference vs actual PNGs.
+pub fn cmd_parity(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let opts: ParityOptions = match parse_parity_args(args) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            parity_emit_err(has_flag(args, "--json"), msg)
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        out_line(PARITY_USAGE)
+        return 0u8
+    }
+    let src: str = match fs_read_text(opts.cases_path) {
+        .Some(v) => move v,
+        .None => {
+            parity_emit_err(opts.as_json, "cannot read parity cases file: ${opts.cases_path}")
+            return 2u8
+        },
+    }
+    let cases: Vec<ParityCase> = match parse_parity_cases_json(src) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            parity_emit_err(opts.as_json, msg)
+            return 2u8
+        },
+    }
+    let rep: ParityReport = run_parity_cases(
+        cases,
+        opts.mod_filter,
+        opts.strict,
+        opts.ref_dir,
+        opts.actual_dir,
+        opts.diff_dir,
+        opts.override_max_mae_full,
+        opts.override_max_mae_crop,
+    )
+    if opts.as_json {
+        out_line(format_parity_json(rep))
+    } else {
+        out_line(format_parity_text(rep, opts.strict))
+    }
+    if rep.failed == 0u64 && (!opts.strict || rep.pending == 0u64) {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. `marrow sdk install` & `marrow sdk path`
+// ---------------------------------------------------------------------------
+
+/// Summary returned by `install_sdk_packages`.
+pub struct SdkInstallSummary {
+    /// Absolute source repository or SDK root directory.
+    pub from_dir: str
+    /// Absolute destination SDK directory.
+    pub dest_dir: str
+    /// Path to the written `sdk_manifest.json` file.
+    pub manifest_path: str
+    /// Number of transitive SDK packages copied (`13`).
+    pub package_count: u64
+    /// Total number of source files copied across all SDK packages.
+    pub file_count: u64
+    /// Total size in bytes of all copied SDK files.
+    pub total_bytes: u64
+    /// Uppercase hexadecimal canonical ABI schema hash (`0xDDF946659267068C`).
+    pub abi_schema_hash: str
+}
+
+/// Returns the default user-level Marrow SDK directory matching `resolve_sdk_root`.
+pub fn default_sdk_install_dir() -> Result<str, str> needs { std.sys.Env } {
+    if is_win() {
+        match std.sys.Env.var("LOCALAPPDATA") {
+            .Some(la) => {
+                if la.len() > 0u64 {
+                    .Ok(pjoin_os(pjoin_os(la, "marrow"), "sdk"))
+                } else {
+                    .Err("LOCALAPPDATA is empty; pass --dest <dir>")
+                }
+            },
+            .None => .Err("LOCALAPPDATA is not set; pass --dest <dir>"),
+        }
+    } else {
+        match std.sys.Env.var("HOME") {
+            .Some(home) => {
+                if home.len() > 0u64 {
+                    .Ok(pjoin(home, ".local/share/marrow/sdk"))
+                } else {
+                    .Err("HOME is empty; pass --dest <dir>")
+                }
+            },
+            .None => .Err("HOME is not set; pass --dest <dir>"),
+        }
+    }
+}
+
+priv fn sdk_should_skip_dir(name: str) -> bool {
+    name.len() == 0u64 || name.byte(0u64) == '.' || name == "build" || name == "target"
+}
+
+priv fn sdk_collect_pkg_files(
+    pkg_dir: str,
+    rel_prefix: str,
+    depth: u32,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth >= PARITY_MAX_WALK_DEPTH {
+        return
+    }
+    let cur: str = if rel_prefix.len() == 0u64 { pkg_dir.clone() } else { pjoin(pkg_dir, rel_prefix) }
+    let names: Vec<str> = fs_list_sorted_names(cur)
+    let i: u64 = 0u64
+    while i < names.len() {
+        let nm: str = names[i].clone()
+        if nm.len() > 0u64 && nm.byte(0u64) != '.' {
+            let rel: str = if rel_prefix.len() == 0u64 { nm.clone() } else { pjoin(rel_prefix, nm) }
+            let full: str = pjoin(pkg_dir, rel)
+            match parity_lstat_kind(full) {
+                .Some(k) => {
+                    if k == std.sys.FileKind.Dir {
+                        if !sdk_should_skip_dir(nm) {
+                            sdk_collect_pkg_files(pkg_dir, rel, depth + 1u32, mut out)
+                        }
+                    } else if k == std.sys.FileKind.File {
+                        if !is_sdk_test_file(rel) && is_confined_rel_file_path(rel) {
+                            out.push(move rel)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn format_sdk_manifest_json(
+    rels: Vec<str>,
+    file_count: u64,
+    total_bytes: u64,
+    abi_hash_hex: str,
+) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\n  \"cli_version\": ")
+    json_push_str(mut jb, CLI_VERSION)
+    jb.push_str(",\n  \"abi_schema_hash\": ")
+    json_push_str(mut jb, abi_hash_hex)
+    jb.push_str(",\n  \"package_count\": ")
+    jb.push_u64(rels.len())
+    jb.push_str(",\n  \"file_count\": ")
+    jb.push_u64(file_count)
+    jb.push_str(",\n  \"total_bytes\": ")
+    jb.push_u64(total_bytes)
+    jb.push_str(",\n  \"packages\": [")
+    let i: u64 = 0u64
+    while i < rels.len() {
+        if i > 0u64 {
+            jb.push_str(", ")
+        }
+        json_push_str(mut jb, rels[i])
+        i += 1u64
+    }
+    jb.push_str("]\n}\n")
+    bytes_to_str_lossy(jb)
+}
+
+priv fn format_sdk_install_json(sum: SdkInstallSummary) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":true,\"from\":")
+    json_push_str(mut jb, sum.from_dir)
+    jb.push_str(",\"dest\":")
+    json_push_str(mut jb, sum.dest_dir)
+    jb.push_str(",\"manifest\":")
+    json_push_str(mut jb, sum.manifest_path)
+    jb.push_str(",\"package_count\":")
+    jb.push_u64(sum.package_count)
+    jb.push_str(",\"file_count\":")
+    jb.push_u64(sum.file_count)
+    jb.push_str(",\"total_bytes\":")
+    jb.push_u64(sum.total_bytes)
+    jb.push_str(",\"abi_schema_hash\":")
+    json_push_str(mut jb, sum.abi_schema_hash)
+    jb.push_byte('}')
+    bytes_to_str_lossy(jb)
+}
+
+/// Copies all transitive `sdk_stage_rel_dirs()` packages from `from_root` into `dest_dir` and writes `sdk_manifest.json`.
+pub fn install_sdk_packages(from_root: str, dest_dir: str) -> Result<SdkInstallSummary, str> needs { std.sys.Fs, std.sys.Env } {
+    if !is_sdk_root(from_root) {
+        return .Err("invalid SDK source '${from_root}': expected packages/sdk/package.blood and packages/core/prim/package.blood")
+    }
+    let abs_from: str = resolve_abs_path(from_root)
+    let abs_dest: str = resolve_abs_path(dest_dir)
+    if parity_paths_equal(abs_from, abs_dest) {
+        return .Err("--dest cannot be the same directory as --from")
+    }
+    if parity_path_is_ancestor_or_same(abs_dest, abs_from) {
+        return .Err("--dest cannot be an ancestor of --from")
+    }
+    let rels: Vec<str> = sdk_stage_rel_dirs()
+    let vi: u64 = 0u64
+    while vi < rels.len() {
+        let pkg_manifest: str = pjoin(pjoin(abs_from, rels[vi]), "package.blood")
+        if !fs_exists(pkg_manifest) {
+            return .Err("missing SDK package '${rels[vi]}' under '${abs_from}'")
+        }
+        vi += 1u64
+    }
+    if !fs_mkdir_all(dest_dir) {
+        return .Err("failed to create SDK destination directory '${dest_dir}'")
+    }
+    let file_count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    let si: u64 = 0u64
+    while si < rels.len() {
+        let rel: str = rels[si].clone()
+        let src_pkg: str = pjoin(abs_from, rel)
+        let dst_pkg: str = pjoin(dest_dir, rel)
+        fs_remove_tree_quiet(dst_pkg)
+        let files: Vec<str> = Vec.new<str>()
+        sdk_collect_pkg_files(src_pkg, "", 0u32, mut files)
+        let fi: u64 = 0u64
+        while fi < files.len() {
+            let frel: str = files[fi].clone()
+            let src_file: str = pjoin(src_pkg, frel)
+            let dst_file: str = pjoin(dst_pkg, frel)
+            let data: Vec<u8> = match fs_read_bytes(src_file) {
+                .Some(v) => move v,
+                .None => return .Err("failed to read SDK file '${src_file}'"),
+            }
+            if !fs_write_bytes(dst_file, data.view_of()) {
+                return .Err("failed to write SDK file '${dst_file}'")
+            }
+            file_count += 1u64
+            total_bytes += data.len()
+            fi += 1u64
+        }
+        si += 1u64
+    }
+
+    let abi_hash: u64 = wire.compute_abi_schema_hash(wire.canonical_abi_schema())
+    let abi_hash_hex: str = wire.format_abi_hash_hex(abi_hash)
+    let manifest_path: str = pjoin(dest_dir, "sdk_manifest.json")
+    let manifest_json: str = format_sdk_manifest_json(rels, file_count, total_bytes, abi_hash_hex)
+    if !fs_write_text(manifest_path, manifest_json) {
+        return .Err("failed to write SDK manifest '${manifest_path}'")
+    }
+
+    let final_dest: str = resolve_abs_path(dest_dir)
+    let final_manifest: str = pjoin_os(final_dest, "sdk_manifest.json")
+    .Ok(SdkInstallSummary {
+        from_dir: move abs_from
+        dest_dir: move final_dest
+        manifest_path: move final_manifest
+        package_count: rels.len()
+        file_count: file_count
+        total_bytes: total_bytes
+        abi_schema_hash: move abi_hash_hex
+    })
+}
+
+priv fn cmd_sdk_install(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let dest_arg: str = ""
+    let from_arg: str = ""
+    let as_json: bool = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            out_line(SDK_USAGE)
+            return 0u8
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--dest" {
+            if i + 1u64 >= args.len() {
+                parity_emit_err(has_flag(args, "--json"), "missing value for --dest")
+                return 2u8
+            }
+            i += 1u64
+            dest_arg = args[i].clone()
+            if !is_safe_cli_dir_path(dest_arg) {
+                parity_emit_err(has_flag(args, "--json"), "invalid --dest path: ${dest_arg}")
+                return 2u8
+            }
+        } else if a == "--from" {
+            if i + 1u64 >= args.len() {
+                parity_emit_err(has_flag(args, "--json"), "missing value for --from")
+                return 2u8
+            }
+            i += 1u64
+            from_arg = args[i].clone()
+            if !is_safe_cli_dir_path(from_arg) {
+                parity_emit_err(has_flag(args, "--json"), "invalid --from path: ${from_arg}")
+                return 2u8
+            }
+        } else {
+            parity_emit_err(has_flag(args, "--json"), "unknown argument '${a}'\n${SDK_USAGE}")
+            return 2u8
+        }
+        i += 1u64
+    }
+
+    let from_root: str = if from_arg.len() > 0u64 {
+        move from_arg
+    } else {
+        match find_sdk_workspace_ancestor(".") {
+            .Some(ws) => move ws,
+            .None => match resolve_sdk_root("", ".") {
+                .Ok(r) => move r,
+                .Err(msg) => {
+                    parity_emit_err(as_json, msg)
+                    return 1u8
+                },
+            },
+        }
+    }
+    let dest_dir: str = if dest_arg.len() > 0u64 {
+        move dest_arg
+    } else {
+        match default_sdk_install_dir() {
+            .Ok(d) => move d,
+            .Err(msg) => {
+                parity_emit_err(as_json, msg)
+                return 1u8
+            },
+        }
+    }
+
+    match install_sdk_packages(from_root, dest_dir) {
+        .Ok(sum) => {
+            if as_json {
+                out_line(format_sdk_install_json(sum))
+            } else {
+                out_line("ok: installed Marrow SDK (${sum.package_count} packages, ${sum.file_count} files, ${sum.total_bytes} bytes, abi ${sum.abi_schema_hash}) to ${sum.dest_dir}")
+            }
+            0u8
+        },
+        .Err(msg) => {
+            parity_emit_err(as_json, msg)
+            1u8
+        },
+    }
+}
+
+priv fn cmd_sdk_path(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let as_json: bool = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            out_line(SDK_USAGE)
+            return 0u8
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            parity_emit_err(has_flag(args, "--json"), "unknown argument '${a}'\n${SDK_USAGE}")
+            return 2u8
+        }
+        i += 1u64
+    }
+    match resolve_sdk_root("", ".") {
+        .Ok(root) => {
+            if as_json {
+                let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+                jb.push_str("{\"ok\":true,\"path\":")
+                json_push_str(mut jb, root)
+                jb.push_byte('}')
+                out_line(bytes_to_str_lossy(jb))
+            } else {
+                out_line(root)
+            }
+            0u8
+        },
+        .Err(msg) => {
+            parity_emit_err(as_json, msg)
+            1u8
+        },
+    }
+}
+
+/// Runs `marrow sdk <install|path>`.
+pub fn cmd_sdk(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    if args.len() < 2u64 {
+        parity_emit_err(has_flag(args, "--json"), "missing sdk subcommand\n${SDK_USAGE}")
+        return 2u8
+    }
+    let sub: str = args[1u64].clone()
+    if sub == "-h" || sub == "--help" || sub == "help" {
+        out_line(SDK_USAGE)
+        return 0u8
+    }
+    if sub == "install" {
+        cmd_sdk_install(args)
+    } else if sub == "path" {
+        cmd_sdk_path(args)
+    } else {
+        parity_emit_err(has_flag(args, "--json"), "unknown sdk subcommand '${sub}'\n${SDK_USAGE}")
+        2u8
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. `marrow snapshot`
+// ---------------------------------------------------------------------------
+
+/// Comparison or update outcome for one PNG file in `marrow snapshot`.
+pub struct SnapshotFileOutcome {
+    /// Forward-slash path relative to `--golden` or `--actual`.
+    pub name: str
+    /// Status string: `"passed"`, `"failed"`, `"missing_actual"`, or `"updated"`.
+    pub status: str
+    /// Measured normalized RGBA MAE (`0..1`), or `.None` when not compared.
+    pub mae: Option<f64>
+    /// Number of pixels with at least one differing channel, or `0` when not compared.
+    pub changed_pixels: u64
+    /// Total pixel count compared, or `0` when not compared.
+    pub total_pixels: u64
+    /// Maximum single-channel absolute delta (`0..255`), or `0` when not compared.
+    pub max_channel_delta: u32
+    /// Written 5x diff PNG path on mismatch, or `""` when none was written.
+    pub diff_path: str
+    /// Concise failure note, or `""` when passed or updated.
+    pub reason: str
+}
+
+/// Aggregated result returned by `run_snapshot`.
+pub struct SnapshotReport {
+    /// True when `--update` mode ran.
+    pub update_mode: bool
+    /// Total number of PNG entries processed.
+    pub total: u64
+    /// Number of matching PNGs (compare mode).
+    pub passed: u64
+    /// Number of mismatched, missing, or errored PNGs.
+    pub failed: u64
+    /// Number of golden PNGs written (`--update` mode).
+    pub updated: u64
+    /// Normalized RGBA MAE threshold (`0..1`) used in compare mode.
+    pub max_mae: f64
+    /// Per-file outcomes in sorted relative-path order.
+    pub files: Vec<SnapshotFileOutcome>
+}
+
+priv struct SnapshotOptions {
+    priv actual_dir: str
+    priv golden_dir: str
+    priv diff_dir: str
+    priv update: bool
+    priv max_mae: f64
+    priv as_json: bool
+    priv show_help: bool
+}
+
+priv fn parse_snapshot_args(args: Vec<str>) -> Result<SnapshotOptions, str> {
+    let actual_dir: str = ""
+    let golden_dir: str = ""
+    let diff_dir: str = ""
+    let update: bool = false
+    let max_mae: f64 = DEFAULT_DIFF_THRESHOLD
+    let as_json: bool = false
+    let show_help: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-h" || a == "--help" {
+            show_help = true
+        } else if a == "--update" {
+            update = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a == "--actual" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --actual")
+            }
+            i += 1u64
+            actual_dir = args[i].clone()
+            if !is_safe_cli_dir_path(actual_dir) {
+                return .Err("invalid --actual path: ${actual_dir}")
+            }
+        } else if a == "--golden" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --golden")
+            }
+            i += 1u64
+            golden_dir = args[i].clone()
+            if !is_safe_cli_dir_path(golden_dir) {
+                return .Err("invalid --golden path: ${golden_dir}")
+            }
+        } else if a == "--diff-dir" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --diff-dir")
+            }
+            i += 1u64
+            diff_dir = args[i].clone()
+            if !is_safe_cli_dir_path(diff_dir) {
+                return .Err("invalid --diff-dir path: ${diff_dir}")
+            }
+        } else if a == "--max-mae" {
+            if i + 1u64 >= args.len() {
+                return .Err("missing value for --max-mae")
+            }
+            i += 1u64
+            match parity_parse_mae_flag("--max-mae", args[i]) {
+                .Ok(v) => { max_mae = v },
+                .Err(msg) => return .Err(msg),
+            }
+        } else {
+            return .Err("unknown argument '${a}'\n${SNAPSHOT_USAGE}")
+        }
+        i += 1u64
+    }
+
+    if !show_help {
+        if actual_dir.len() == 0u64 {
+            return .Err("missing required --actual <dir>\n${SNAPSHOT_USAGE}")
+        }
+        if golden_dir.len() == 0u64 {
+            return .Err("missing required --golden <dir>\n${SNAPSHOT_USAGE}")
+        }
+    }
+
+    .Ok(SnapshotOptions {
+        actual_dir: move actual_dir
+        golden_dir: move golden_dir
+        diff_dir: move diff_dir
+        update: update
+        max_mae: max_mae
+        as_json: as_json
+        show_help: show_help
+    })
+}
+
+priv fn snapshot_simple_outcome(name: str, status: str, reason: str) -> SnapshotFileOutcome {
+    SnapshotFileOutcome {
+        name: name.clone()
+        status: status.clone()
+        mae: .None
+        changed_pixels: 0u64
+        total_pixels: 0u64
+        max_channel_delta: 0u32
+        diff_path: ""
+        reason: reason.clone()
+    }
+}
+
+/// Compares PNGs in `golden_dir` against `actual_dir`, or copies `actual_dir` PNGs to `golden_dir` when `update` is true.
+pub fn run_snapshot(
+    actual_dir: str,
+    golden_dir: str,
+    diff_dir: str,
+    update: bool,
+    max_mae: f64,
+) -> Result<SnapshotReport, str> needs { std.sys.Fs, std.sys.Env } {
+    if !fs_is_dir(actual_dir) {
+        return .Err("--actual directory does not exist: ${actual_dir}")
+    }
+    let files: Vec<SnapshotFileOutcome> = Vec.new<SnapshotFileOutcome>()
+    let passed: u64 = 0u64
+    let failed: u64 = 0u64
+    let updated: u64 = 0u64
+
+    if update {
+        let abs_act: str = resolve_abs_path(actual_dir)
+        let abs_gold: str = resolve_abs_path(golden_dir)
+        if parity_paths_equal(abs_act, abs_gold) {
+            return .Err("--actual and --golden cannot be the same directory in --update mode")
+        }
+        if !fs_mkdir_all(golden_dir) {
+            return .Err("failed to create --golden directory: ${golden_dir}")
+        }
+        let pngs: Vec<str> = Vec.new<str>()
+        let syms: Vec<str> = Vec.new<str>()
+        parity_collect_pngs_rec(actual_dir, "", 0u32, mut pngs, mut syms)
+        let si: u64 = 0u64
+        while si < syms.len() {
+            failed += 1u64
+            files.push(snapshot_simple_outcome(syms[si], "failed", "refusing symlink PNG"))
+            si += 1u64
+        }
+        let i: u64 = 0u64
+        while i < pngs.len() {
+            let rel: str = pngs[i].clone()
+            let src: str = pjoin(actual_dir, rel)
+            let dst: str = pjoin(golden_dir, rel)
+            match fs_read_bytes(src) {
+                .Some(data) => {
+                    if fs_write_bytes(dst, data.view_of()) {
+                        updated += 1u64
+                        files.push(snapshot_simple_outcome(rel, "updated", ""))
+                    } else {
+                        failed += 1u64
+                        files.push(snapshot_simple_outcome(rel, "failed", "failed to write ${dst}"))
+                    }
+                },
+                .None => {
+                    failed += 1u64
+                    files.push(snapshot_simple_outcome(rel, "failed", "failed to read ${src}"))
+                },
+            }
+            i += 1u64
+        }
+        return .Ok(SnapshotReport {
+            update_mode: true
+            total: files.len()
+            passed: passed
+            failed: failed
+            updated: updated
+            max_mae: max_mae
+            files: move files
+        })
+    }
+
+    if !fs_is_dir(golden_dir) {
+        return .Err("--golden directory does not exist: ${golden_dir}")
+    }
+    let pngs: Vec<str> = Vec.new<str>()
+    let syms: Vec<str> = Vec.new<str>()
+    parity_collect_pngs_rec(golden_dir, "", 0u32, mut pngs, mut syms)
+    let si: u64 = 0u64
+    while si < syms.len() {
+        failed += 1u64
+        files.push(snapshot_simple_outcome(syms[si], "failed", "refusing symlink golden PNG"))
+        si += 1u64
+    }
+
+    let want_diff: bool = diff_dir.len() > 0u64
+    let i: u64 = 0u64
+    while i < pngs.len() {
+        let rel: str = pngs[i].clone()
+        let golden_path: str = pjoin(golden_dir, rel)
+        let actual_path: str = pjoin(actual_dir, rel)
+        match parity_lstat_kind(actual_path) {
+            .None => {
+                failed += 1u64
+                files.push(snapshot_simple_outcome(rel, "missing_actual", "missing actual PNG: ${actual_path}"))
+                i += 1u64
+                continue
+            },
+            .Some(k) => {
+                if k != std.sys.FileKind.File {
+                    failed += 1u64
+                    files.push(snapshot_simple_outcome(rel, "failed", "actual PNG is not a regular file: ${actual_path}"))
+                    i += 1u64
+                    continue
+                }
+            },
+        }
+        let actual_img: image.RgbaImage = match parity_decode_png_file(actual_path) {
+            .Ok(img) => move img,
+            .Err(msg) => {
+                failed += 1u64
+                files.push(snapshot_simple_outcome(rel, "failed", msg))
+                i += 1u64
+                continue
+            },
+        }
+        let golden_img: image.RgbaImage = match parity_decode_png_file(golden_path) {
+            .Ok(img) => move img,
+            .Err(msg) => {
+                failed += 1u64
+                files.push(snapshot_simple_outcome(rel, "failed", msg))
+                i += 1u64
+                continue
+            },
+        }
+        if actual_img.width != golden_img.width || actual_img.height != golden_img.height {
+            failed += 1u64
+            let msg: str = "dimension mismatch: actual ${actual_img.width}x${actual_img.height} vs golden ${golden_img.width}x${golden_img.height}"
+            files.push(snapshot_simple_outcome(rel, "failed", msg))
+            i += 1u64
+            continue
+        }
+        let (diff, diff_px): (PngDiff, Vec<u8>) = match compute_png_diff(actual_img, golden_img, want_diff) {
+            .Some(pair) => move pair,
+            .None => {
+                failed += 1u64
+                files.push(snapshot_simple_outcome(rel, "failed", "failed to compare RGBA8 buffers"))
+                i += 1u64
+                continue
+            },
+        }
+        let mae: f64 = diff_png_mae(diff)
+        let ok: bool = mae <= max_mae
+        let diff_out: str = ""
+        let reason: str = ""
+        if !ok {
+            reason = "mae ${fmt_f64_n(mae, 6u8)} > ${fmt_f64_n(max_mae, 6u8)}"
+            if want_diff {
+                let stem: str = parity_strip_png_ext(rel)
+                let candidate: str = pjoin(diff_dir, "${stem}_diff.png")
+                match parity_write_diff_png(candidate, diff.width, diff.height, diff_px.view_of()) {
+                    .Ok(()) => { diff_out = move candidate },
+                    .Err(msg) => { parity_append_reason(mut reason, msg) },
+                }
+            }
+            failed += 1u64
+        } else {
+            passed += 1u64
+        }
+        files.push(SnapshotFileOutcome {
+            name: move rel
+            status: if ok { "passed" } else { "failed" }
+            mae: .Some(mae)
+            changed_pixels: diff.changed_pixels
+            total_pixels: diff.total_pixels
+            max_channel_delta: diff.max_channel_delta
+            diff_path: move diff_out
+            reason: move reason
+        })
+        i += 1u64
+    }
+
+    .Ok(SnapshotReport {
+        update_mode: false
+        total: files.len()
+        passed: passed
+        failed: failed
+        updated: updated
+        max_mae: max_mae
+        files: move files
+    })
+}
+
+/// Formats `rep` as JSON for `marrow snapshot --json`.
+pub fn format_snapshot_json(rep: SnapshotReport) -> str {
+    let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+    jb.push_str("{\"ok\":")
+    jb.push_str(if rep.failed == 0u64 { "true" } else { "false" })
+    jb.push_str(",\"total\":")
+    jb.push_u64(rep.total)
+    jb.push_str(",\"passed\":")
+    jb.push_u64(rep.passed)
+    jb.push_str(",\"failed\":")
+    jb.push_u64(rep.failed)
+    jb.push_str(",\"updated\":")
+    jb.push_u64(rep.updated)
+    jb.push_str(",\"max_mae\":")
+    json_push_f64(mut jb, rep.max_mae, 6u8)
+    jb.push_str(",\"files\":[")
+    let i: u64 = 0u64
+    while i < rep.files.len() {
+        if i > 0u64 {
+            jb.push_byte(',')
+        }
+        let f: SnapshotFileOutcome = rep.files[i]
+        jb.push_str("{\"name\":")
+        json_push_str(mut jb, f.name)
+        jb.push_str(",\"status\":")
+        json_push_str(mut jb, f.status)
+        jb.push_str(",\"mae\":")
+        parity_push_opt_f64(mut jb, f.mae, 6u8)
+        jb.push_str(",\"changed_pixels\":")
+        jb.push_u64(f.changed_pixels)
+        jb.push_str(",\"total_pixels\":")
+        jb.push_u64(f.total_pixels)
+        jb.push_str(",\"max_channel_delta\":")
+        jb.push_u64(f.max_channel_delta.to_u64())
+        jb.push_str(",\"diff\":")
+        parity_push_opt_nonempty_str(mut jb, f.diff_path)
+        jb.push_str(",\"reason\":")
+        parity_push_opt_nonempty_str(mut jb, f.reason)
+        jb.push_byte('}')
+        i += 1u64
+    }
+    jb.push_str("]}")
+    bytes_to_str_lossy(jb)
+}
+
+priv fn format_snapshot_text(rep: SnapshotReport) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < rep.files.len() {
+        let f: SnapshotFileOutcome = rep.files[i]
+        parity_pad_right(mut b, f.status, 16u64)
+        parity_pad_right(mut b, f.name, 32u64)
+        match f.mae {
+            .Some(v) => {
+                b.push_str("mae=")
+                b.push_str(fmt_f64_n(v, 6u8))
+                if f.reason.len() > 0u64 {
+                    b.push_str(" (")
+                    b.push_str(f.reason)
+                    b.push_byte(')')
+                }
+            },
+            .None => {
+                if f.reason.len() > 0u64 {
+                    b.push_str(f.reason)
+                }
+            },
+        }
+        if f.diff_path.len() > 0u64 {
+            b.push_str(" diff=")
+            b.push_str(f.diff_path)
+        }
+        b.push_byte('\n')
+        i += 1u64
+    }
+    if rep.update_mode {
+        b.push_str("snapshot update: updated=")
+        b.push_u64(rep.updated)
+        b.push_str(" failed=")
+        b.push_u64(rep.failed)
+    } else {
+        b.push_str("snapshot: total=")
+        b.push_u64(rep.total)
+        b.push_str(" passed=")
+        b.push_u64(rep.passed)
+        b.push_str(" failed=")
+        b.push_u64(rep.failed)
+    }
+    bytes_to_str_lossy(b)
+}
+
+/// Runs `marrow snapshot` to compare or update a golden PNG snapshot directory.
+pub fn cmd_snapshot(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let opts: SnapshotOptions = match parse_snapshot_args(args) {
+        .Ok(v) => move v,
+        .Err(msg) => {
+            parity_emit_err(has_flag(args, "--json"), msg)
+            return 2u8
+        },
+    }
+    if opts.show_help {
+        out_line(SNAPSHOT_USAGE)
+        return 0u8
+    }
+    match run_snapshot(opts.actual_dir, opts.golden_dir, opts.diff_dir, opts.update, opts.max_mae) {
+        .Ok(rep) => {
+            if opts.as_json {
+                out_line(format_snapshot_json(rep))
+            } else {
+                out_line(format_snapshot_text(rep))
+            }
+            if rep.failed == 0u64 { 0u8 } else { 1u8 }
+        },
+        .Err(msg) => {
+            parity_emit_err(opts.as_json, msg)
+            2u8
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Inline unit tests
+// ---------------------------------------------------------------------------
+
+priv layer ParityTestEnv(local_app_data: str, home: str, marrow_sdk: str): std.sys.Env {
+    fn var(name: str) -> std.Option<str> {
+        if name == "LOCALAPPDATA" {
+            if local_app_data.len() > 0u64 { .Some(local_app_data.clone()) } else { .None }
+        } else if name == "HOME" {
+            if home.len() > 0u64 { .Some(home.clone()) } else { .None }
+        } else if name == "MARROW_SDK" {
+            if marrow_sdk.len() > 0u64 { .Some(marrow_sdk.clone()) } else { .None }
+        } else {
+            .None
+        }
+    }
+    fn arg(_i: u64) -> std.Option<str> { .None }
+    fn arg_bytes(_i: u64) -> std.Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "marrow-test" }
+}
+
+priv layer ParityCaptureStdio(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(buf) { mut b =>
+            let i: u64 = 0u64
+            while i < bytes.len() {
+                b.push_byte(bytes[i])
+                i += 1u64
+            }
+        }
+    }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn parity_test_capture_take(buf: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>>) -> str {
+    std.sync.Shared.with_mutex(buf) { mut b =>
+        let s: str = bytes_to_str_lossy(b)
+        b.clear()
+        s
+    }
+}
+
+priv fn parity_test_solid_rgba(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let n: u64 = w.to_u64() * h.to_u64()
+    let px: Vec<u8> = Vec.with_capacity<u8>(n * 4u64)
+    let i: u64 = 0u64
+    while i < n {
+        px.push(r)
+        px.push(g)
+        px.push(b)
+        px.push(a)
+        i += 1u64
+    }
+    px
+}
+
+priv fn parity_test_write_png(path: str, w: u32, h: u32, px: Vec<u8>) -> bool needs { std.sys.Fs } {
+    fs_write_bytes(path, image.encode_png_rgba8(w, h, px.view_of(), false).view_of())
+}
+
+priv fn parity_test_write_fake_sdk(root: str) -> bool needs { std.sys.Fs } {
+    let rels: Vec<str> = sdk_stage_rel_dirs()
+    let i: u64 = 0u64
+    while i < rels.len() {
+        let pdir: str = pjoin(root, rels[i])
+        if !fs_write_text(pjoin(pdir, "package.blood"), "Package { name: \"sdk_${i}\" caps: [] }\n") {
+            return false
+        }
+        if !fs_write_text(pjoin(pdir, "lib.blood"), "namespace sdk_${i}\n") {
+            return false
+        }
+        if !fs_write_text(pjoin(pdir, "tests.blood"), "namespace sdk_${i}\n") {
+            return false
+        }
+        if !fs_write_text(pjoin(pdir, "extra_tests.blood"), "namespace sdk_${i}\n") {
+            return false
+        }
+        if !fs_write_text(pjoin(pdir, "unit_test.blood"), "namespace sdk_${i}\n") {
+            return false
+        }
+        if !fs_write_text(pjoin(pdir, "build/stale.obj"), "ignored") {
+            return false
+        }
+        if !fs_write_text(pjoin(pdir, "target/stale.bin"), "ignored") {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "cli_parity_schema_validation_and_defaults" {
+    let ok_src: str = "{\"version\":1,\"cases\":[{\"id\":\"a_1\",\"mod\":\"laserio\",\"crop\":[1,2,3,4]},{\"id\":\"b_2\",\"mod\":\"jei\",\"crop\":[0,0,8,8],\"max_mae_full\":0.01,\"max_mae_crop\":0.005}]}"
+    match parse_parity_cases_json(ok_src) {
+        .Ok(cs) => {
+            assert cs.len() == 2u64
+            assert cs[0u64].id == "a_1"
+            assert cs[0u64].mod_name == "laserio"
+            assert cs[0u64].crop.x == 1u32 && cs[0u64].crop.y == 2u32 && cs[0u64].crop.w == 3u32 && cs[0u64].crop.h == 4u32
+            assert cs[0u64].max_mae_full == DEFAULT_PARITY_MAX_MAE_FULL
+            assert cs[0u64].max_mae_crop == DEFAULT_PARITY_MAX_MAE_CROP
+            assert cs[1u64].max_mae_full == 0.01f64
+            assert cs[1u64].max_mae_crop == 0.005f64
+        },
+        .Err(_) => assert false,
+    }
+
+    // Invalid schemas must be rejected.
+    assert parse_parity_cases_json("not json") is .Err
+    assert parse_parity_cases_json("[]") is .Err
+    assert parse_parity_cases_json("{}") is .Err
+    assert parse_parity_cases_json("{\"cases\":\"nope\"}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"mod\":\"m\",\"crop\":[0,0,1,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"../evil\",\"mod\":\"m\",\"crop\":[0,0,1,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"CON\",\"mod\":\"m\",\"crop\":[0,0,1,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"dup\",\"mod\":\"m\",\"crop\":[0,0,1,1]},{\"id\":\"dup\",\"mod\":\"m\",\"crop\":[0,0,1,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"crop\":[0,0,1,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\"}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\",\"crop\":[0,0,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\",\"crop\":[0,0,1,1,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\",\"crop\":[0,0,0,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\",\"crop\":[-1,0,1,1]}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\",\"crop\":[0,0,1,1],\"max_mae_full\":1.5}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\",\"crop\":[0,0,1,1],\"max_mae_crop\":-0.1}]}") is .Err
+    assert parse_parity_cases_json("{\"cases\":[{\"id\":\"x\",\"mod\":\"m\",\"crop\":[0,0,1,1],\"max_mae_full\":\"bad\"}]}") is .Err
+
+    // Parse real repository parity_cases.json if running from repo root.
+    provide { std.sys.SystemFs } {
+        if fs_read_text(DEFAULT_PARITY_CASES_PATH) is .Some(real_src) {
+            match parse_parity_cases_json(real_src) {
+                .Ok(real_cs) => {
+                    assert real_cs.len() >= 20u64
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "cli_parity_pass_fail_strict_missing_and_crop_mae" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-parity-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let ref_dir: str = pjoin(base, "ref")
+        let act_dir: str = pjoin(base, "actual")
+        let diff_dir: str = pjoin(base, "diff")
+        assert fs_mkdir_all(ref_dir)
+        assert fs_mkdir_all(act_dir)
+
+        // 16x16 image (1024 RGBA channels).
+        // Case 1: identical -> pass.
+        let solid: Vec<u8> = parity_test_solid_rgba(16u32, 16u32, 100u8, 100u8, 100u8, 255u8)
+        assert parity_test_write_png(pjoin(ref_dir, "ok_case.png"), 16u32, 16u32, solid)
+        assert parity_test_write_png(pjoin(act_dir, "ok_case.png"), 16u32, 16u32, solid)
+
+        // Case 2: 1 pixel inside crop [2,2,2,2] differs by 40 on R only.
+        // full_mae = 40 / (256 * 4 * 255) = 0.000153 <= 0.002 (PASS).
+        // crop_mae = 40 / (4 * 4 * 255)   = 0.009804 >  0.001 (FAIL).
+        let crop_act: Vec<u8> = parity_test_solid_rgba(16u32, 16u32, 100u8, 100u8, 100u8, 255u8)
+        let idx: u64 = (2u64 * 16u64 + 2u64) * 4u64
+        crop_act[idx] = 140u8
+        assert parity_test_write_png(pjoin(ref_dir, "crop_fail.png"), 16u32, 16u32, solid)
+        assert parity_test_write_png(pjoin(act_dir, "crop_fail.png"), 16u32, 16u32, crop_act)
+
+        // Case 3: full-frame mismatch.
+        let white: Vec<u8> = parity_test_solid_rgba(16u32, 16u32, 250u8, 250u8, 250u8, 255u8)
+        assert parity_test_write_png(pjoin(ref_dir, "full_fail.png"), 16u32, 16u32, solid)
+        assert parity_test_write_png(pjoin(act_dir, "full_fail.png"), 16u32, 16u32, white)
+
+        // Case 4: missing_actual (only ref exists).
+        assert parity_test_write_png(pjoin(ref_dir, "no_actual.png"), 16u32, 16u32, solid)
+        // Case 5: missing_ref (only actual exists).
+        assert parity_test_write_png(pjoin(act_dir, "no_ref.png"), 16u32, 16u32, solid)
+
+        let cases_json: str = "{\"version\":1,\"cases\":["
+        cases_json.push("{\"id\":\"ok_case\",\"mod\":\"alpha\",\"crop\":[2,2,2,2]},")
+        cases_json.push("{\"id\":\"crop_fail\",\"mod\":\"beta\",\"crop\":[2,2,2,2]},")
+        cases_json.push("{\"id\":\"full_fail\",\"mod\":\"gamma\",\"crop\":[0,0,4,4]},")
+        cases_json.push("{\"id\":\"no_actual\",\"mod\":\"missing\",\"crop\":[0,0,4,4]},")
+        cases_json.push("{\"id\":\"no_ref\",\"mod\":\"missing\",\"crop\":[0,0,4,4]}")
+        cases_json.push("]}")
+        let cases_path: str = pjoin(base, "cases.json")
+        assert fs_write_text(cases_path, cases_json)
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+
+        provide { ParityCaptureStdio(cap) } {
+            // Pass-only filtered by --mod alpha.
+            let rc_ok: u8 = cmd_parity([
+                "parity", "--cases", cases_path.clone(),
+                "--mod", "alpha",
+                "--ref-dir", ref_dir.clone(),
+                "--actual-dir", act_dir.clone(),
+                "--strict", "--json",
+            ])
+            let out_ok: str = parity_test_capture_take(cap)
+            assert rc_ok == 0u8
+            assert out_ok.contains("\"total\":1,\"passed\":1,\"failed\":0,\"pending\":0")
+            assert out_ok.contains("\"status\":\"passed\"")
+
+            // Crop-MAE fail where full frame passes, writing both 5x diff PNGs.
+            let rc_crop: u8 = cmd_parity([
+                "parity", "--cases", cases_path.clone(),
+                "--mod", "beta",
+                "--ref-dir", ref_dir.clone(),
+                "--actual-dir", act_dir.clone(),
+                "--diff-dir", diff_dir.clone(),
+                "--json",
+            ])
+            let out_crop: str = parity_test_capture_take(cap)
+            assert rc_crop == 1u8
+            assert out_crop.contains("\"failed\":1")
+            assert out_crop.contains("\"full_passed\":true")
+            assert out_crop.contains("\"crop_passed\":false")
+            let full_diff_p: str = pjoin(diff_dir, "crop_fail_diff.png")
+            let crop_diff_p: str = pjoin(diff_dir, "crop_fail_crop_diff.png")
+            assert fs_exists(full_diff_p)
+            assert fs_exists(crop_diff_p)
+            match parity_decode_png_file(crop_diff_p) {
+                .Ok(cimg) => assert cimg.width == 2u32 && cimg.height == 2u32,
+                .Err(_) => assert false,
+            }
+
+            // Full-frame fail.
+            let rc_full: u8 = cmd_parity([
+                "parity", "--cases", cases_path.clone(),
+                "--mod", "gamma",
+                "--ref-dir", ref_dir.clone(),
+                "--actual-dir", act_dir.clone(),
+                "--json",
+            ])
+            let out_full: str = parity_test_capture_take(cap)
+            assert rc_full == 1u8
+            assert out_full.contains("\"full_passed\":false")
+
+            // Missing captures without --strict -> pending, exit 0 (never passed).
+            let rc_pend: u8 = cmd_parity([
+                "parity", "--cases", cases_path.clone(),
+                "--mod", "missing",
+                "--ref-dir", ref_dir.clone(),
+                "--actual-dir", act_dir.clone(),
+                "--json",
+            ])
+            let out_pend: str = parity_test_capture_take(cap)
+            assert rc_pend == 0u8
+            assert out_pend.contains("\"total\":2,\"passed\":0,\"failed\":0,\"pending\":2")
+            assert out_pend.contains("\"status\":\"pending\"")
+
+            // Missing captures with --strict -> missing_actual & missing_ref, exit 1.
+            let rc_strict: u8 = cmd_parity([
+                "parity", "--cases", cases_path.clone(),
+                "--mod", "missing",
+                "--ref-dir", ref_dir.clone(),
+                "--actual-dir", act_dir.clone(),
+                "--strict", "--json",
+            ])
+            let out_strict: str = parity_test_capture_take(cap)
+            assert rc_strict == 1u8
+            assert out_strict.contains("\"total\":2,\"passed\":0,\"failed\":2,\"pending\":0")
+            assert out_strict.contains("\"status\":\"missing_actual\"")
+            assert out_strict.contains("\"status\":\"missing_ref\"")
+
+            // No capture dirs: exit 0 non-strict (all pending), exit 1 strict.
+            let rc_nodir: u8 = cmd_parity(["parity", "--cases", cases_path.clone(), "--mod", "alpha"])
+            let _ = parity_test_capture_take(cap)
+            assert rc_nodir == 0u8
+            let rc_nodir_s: u8 = cmd_parity(["parity", "--cases", cases_path.clone(), "--mod", "alpha", "--strict"])
+            let _ = parity_test_capture_take(cap)
+            assert rc_nodir_s == 1u8
+
+            // Override --max-mae-crop passes the crop_fail case when raised above 0.01.
+            let rc_ovr: u8 = cmd_parity([
+                "parity", "--cases", cases_path.clone(),
+                "--mod", "beta",
+                "--ref-dir", ref_dir.clone(),
+                "--actual-dir", act_dir.clone(),
+                "--max-mae-crop", "0.02",
+            ])
+            let _ = parity_test_capture_take(cap)
+            assert rc_ovr == 0u8
+
+            // Only one capture dir supplied -> exit 2.
+            let rc_half: u8 = cmd_parity(["parity", "--cases", cases_path.clone(), "--ref-dir", ref_dir.clone()])
+            let _ = parity_test_capture_take(cap)
+            assert rc_half == 2u8
+        }
+    }
+}
+
+test "cli_sdk_install_and_resolve_sdk_root" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-sdk-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let fake_repo: str = pjoin(base, "repo")
+        assert parity_test_write_fake_sdk(fake_repo)
+        let custom_dest: str = pjoin(base, "installed")
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+
+        // Install into explicit --dest.
+        provide { ParityCaptureStdio(cap) } {
+            let rc: u8 = cmd_sdk([
+                "sdk", "install",
+                "--from", fake_repo.clone(),
+                "--dest", custom_dest.clone(),
+                "--json",
+            ])
+            let out: str = parity_test_capture_take(cap)
+            assert rc == 0u8
+            assert out.contains("\"ok\":true")
+            assert out.contains("\"package_count\":13")
+            assert out.contains("\"file_count\":26")
+            assert out.contains("\"abi_schema_hash\":\"0xDDF946659267068C\"")
+        }
+
+        // Verify test files and build/target dirs were skipped, manifest matches.
+        assert fs_exists(pjoin(custom_dest, "packages/sdk/package.blood"))
+        assert fs_exists(pjoin(custom_dest, "packages/core/prim/lib.blood"))
+        assert !fs_exists(pjoin(custom_dest, "packages/sdk/tests.blood"))
+        assert !fs_exists(pjoin(custom_dest, "packages/sdk/extra_tests.blood"))
+        assert !fs_exists(pjoin(custom_dest, "packages/sdk/unit_test.blood"))
+        assert !fs_exists(pjoin(custom_dest, "packages/sdk/build/stale.obj"))
+        assert !fs_exists(pjoin(custom_dest, "packages/sdk/target/stale.bin"))
+        let manifest_txt: str = match fs_read_text(pjoin(custom_dest, "sdk_manifest.json")) {
+            .Some(s) => move s,
+            .None => { assert false; return },
+        }
+        assert manifest_txt.contains("\"file_count\": 26")
+        assert manifest_txt.contains("\"total_bytes\": ")
+        assert manifest_txt.contains("\"abi_schema_hash\": \"0xDDF946659267068C\"")
+
+        // Verify explicit and MARROW_SDK discovery plus default OS install path via ParityTestEnv.
+        let fake_la: str = pjoin(base, "localappdata")
+        let fake_home: str = pjoin(base, "home")
+        provide { ParityTestEnv(fake_la.clone(), fake_home.clone(), ""), ParityCaptureStdio(cap) } {
+            let expected_def: str = match default_sdk_install_dir() {
+                .Ok(d) => move d,
+                .Err(_) => { assert false; return },
+            }
+            let rc_def: u8 = cmd_sdk(["sdk", "install", "--from", fake_repo.clone()])
+            let _ = parity_test_capture_take(cap)
+            assert rc_def == 0u8
+            assert fs_exists(pjoin(expected_def, "packages/sdk/package.blood"))
+
+            match resolve_sdk_root("", "") {
+                .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(expected_def)),
+                .Err(_) => assert false,
+            }
+            let rc_path: u8 = cmd_sdk(["sdk", "path"])
+            let printed: str = parity_test_capture_take(cap).trim()
+            assert rc_path == 0u8
+            assert parity_paths_equal(printed, resolve_abs_path(expected_def))
+
+            // Same-dir and ancestor-dir installs must be rejected.
+            assert cmd_sdk(["sdk", "install", "--from", fake_repo.clone(), "--dest", fake_repo.clone()]) == 1u8
+            let _ = parity_test_capture_take(cap)
+            assert cmd_sdk(["sdk", "install", "--from", fake_repo.clone(), "--dest", base.clone()]) == 1u8
+            let _ = parity_test_capture_take(cap)
+        }
+
+        provide { ParityTestEnv(fake_la, fake_home, custom_dest.clone()) } {
+            match resolve_sdk_root("", "") {
+                .Ok(found) => assert parity_paths_equal(found, resolve_abs_path(custom_dest)),
+                .Err(_) => assert false,
+            }
+        }
+    }
+}
+
+test "cli_snapshot_update_pass_fail_and_missing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-snapshot-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let actual_dir: str = pjoin(base, "actual")
+        let golden_dir: str = pjoin(base, "golden")
+        let diff_dir: str = pjoin(base, "diffs")
+        assert fs_mkdir_all(actual_dir)
+
+        let img1: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 20u8, 40u8, 60u8, 255u8)
+        let img2: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 80u8, 90u8, 100u8, 255u8)
+        assert parity_test_write_png(pjoin(actual_dir, "title.png"), 4u32, 4u32, img1)
+        assert parity_test_write_png(pjoin(actual_dir, "1.21.1/drawer.png"), 4u32, 4u32, img2)
+
+        let cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer { std.sync.Shared.release_mutex(move cap) }
+
+        provide { ParityCaptureStdio(cap) } {
+            // --update creates --golden and copies both PNGs (including nested dir).
+            let rc_upd: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--update", "--json",
+            ])
+            let out_upd: str = parity_test_capture_take(cap)
+            assert rc_upd == 0u8
+            assert out_upd.contains("\"updated\":2")
+            assert fs_exists(pjoin(golden_dir, "title.png"))
+            assert fs_exists(pjoin(golden_dir, "1.21.1/drawer.png"))
+
+            // Identical compare passes with exit 0 and writes no diff PNG.
+            let rc_pass: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", diff_dir.clone(),
+                "--json",
+            ])
+            let out_pass: str = parity_test_capture_take(cap)
+            assert rc_pass == 0u8
+            assert out_pass.contains("\"ok\":true,\"total\":2,\"passed\":2,\"failed\":0")
+            assert !fs_exists(pjoin(diff_dir, "title_diff.png"))
+
+            // Mutate title.png heavily -> fail, writes 5x diff PNG.
+            let changed: Vec<u8> = parity_test_solid_rgba(4u32, 4u32, 220u8, 220u8, 220u8, 255u8)
+            assert parity_test_write_png(pjoin(actual_dir, "title.png"), 4u32, 4u32, changed)
+            let rc_fail: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--diff-dir", diff_dir.clone(),
+                "--max-mae", "0.01",
+                "--json",
+            ])
+            let out_fail: str = parity_test_capture_take(cap)
+            assert rc_fail == 1u8
+            assert out_fail.contains("\"ok\":false,\"total\":2,\"passed\":1,\"failed\":1")
+            assert fs_exists(pjoin(diff_dir, "title_diff.png"))
+
+            // Remove actual title.png -> missing_actual fail.
+            fs_remove_quiet(pjoin(actual_dir, "title.png"))
+            let rc_miss: u8 = cmd_snapshot([
+                "snapshot", "--actual", actual_dir.clone(),
+                "--golden", golden_dir.clone(),
+                "--json",
+            ])
+            let out_miss: str = parity_test_capture_take(cap)
+            assert rc_miss == 1u8
+            assert out_miss.contains("\"status\":\"missing_actual\"")
+
+            // Missing required flags -> exit 2.
+            assert cmd_snapshot(["snapshot", "--actual", actual_dir.clone()]) == 2u8
+            let _ = parity_test_capture_take(cap)
+        }
+    }
+}
