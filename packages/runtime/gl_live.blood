@@ -647,6 +647,8 @@ priv const RT_VFS_ICON_MIN_PATH_BYTES: u64 = 14u64
 priv const RT_VFS_ICON_MAX_PATH_BYTES: u64 = 512u64
 priv const RT_VFS_RESOLVE_MAX_STEPS: u32 = 256u32
 priv const RT_ICON_ATLAS_LAYERS: u32 = 16u32
+priv const RT_MAX_DEFERRED_EVICT_BAKES: u64 = 256u64
+priv const RT_MAX_PENDING_VANILLA_ALIASES: u64 = 256u64
 priv const RT_CLOT_META_NONE: u8 = 0xFFu8
 priv const RT_AGENT_MOUSE_QUEUE_CAP: u64 = 256u64
 priv const RT_AGENT_MOUSE_RELEASE_DIST_SQ: f32 = 4.0f32
@@ -729,6 +731,13 @@ priv enum RtMigrateStatus {
     Failed
 }
 
+@derive(Copy, Eq)
+priv enum RtAliasStatus {
+    None
+    Aliased
+    Pending
+}
+
 priv struct RtGlAux {
     pub icon_atlas: gpu.ItemIconAtlas
     pub icon_baker: gpu.IconBaker
@@ -756,6 +765,10 @@ priv struct RtGlAux {
     pub icon_eviction_gen: u64
     /// Linear `icon_atlas` slots whose owner changed or cleared and must be invalidated in `UiContext`.
     pub icon_evicted_slots: Vec<u16>
+    /// Bounded queue of evicting icon bake requests deferred while `FLAG_ITEM_TEX` draws are queued.
+    pub deferred_evict_bakes: Vec<gpu.IconBakeRequest>
+    /// Bounded list of `(alias_key, target_vanilla_key)` pairs waiting for the vanilla target to load.
+    pub pending_vanilla_aliases: Vec<(u64, u64)>
     /// Staged owned-to-array migration waiting to publish before the next frame emits UI draws.
     pub pending_migrate_ready: bool
     pub pending_migrate_tex: u32
@@ -833,6 +846,8 @@ priv fn RtGlAux.new() -> RtGlAux {
         icon_slot_gens: Vec.new<u64>(),
         icon_eviction_gen: 0u64,
         icon_evicted_slots: Vec.new<u16>(),
+        deferred_evict_bakes: Vec.new<gpu.IconBakeRequest>(),
+        pending_vanilla_aliases: Vec.new<(u64, u64)>(),
         pending_migrate_ready: false,
         pending_migrate_tex: 0u32,
         pending_migrate_atlas_gen: 0u32,
@@ -910,6 +925,8 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
     rt_gl_aux_clear_slot_tracking(mut aux)
     rt_gl_aux_clear_pending_migrate(mut aux)
+    aux.deferred_evict_bakes.clear()
+    aux.pending_vanilla_aliases.clear()
     gpu.HudFbo.invalidate(mut aux.hud_fbo)
     gpu.Batch3D.clear(mut aux.batch3d)
     aux.icon_atlas_bound = false
@@ -982,6 +999,8 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
     rt_gl_aux_clear_slot_tracking(mut aux)
     rt_gl_aux_clear_pending_migrate(mut aux)
+    aux.deferred_evict_bakes.clear()
+    aux.pending_vanilla_aliases.clear()
     gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
     aux.mmdl_dirty = true
     aux.icon_migrate_blocked = false
@@ -1474,6 +1493,8 @@ priv fn rt_gl_aux_flush_batch3d(target: gpu.Batch3DTarget) -> gpu.Batch3DStats n
     gpu.Batch3D.flush(mut aux.batch3d, target)
 }
 
+priv const RT_KEY_F1: u32 = 290u32
+
 priv fn rt_is_mirrorable_agent_key(code: u32) -> bool {
     code == marrow.KEY_W
         || code == marrow.KEY_A
@@ -1485,6 +1506,7 @@ priv fn rt_is_mirrorable_agent_key(code: u32) -> bool {
         || code == marrow.KEY_E
         || (code >= marrow.KEY_1 && code <= marrow.KEY_9)
         || code == marrow.KEY_ESCAPE
+        || code == RT_KEY_F1
 }
 
 priv fn rt_gl_aux_record_agent_key(code: u32, down: bool) needs { RtC } {
@@ -1835,6 +1857,7 @@ priv fn rt_gl_aux_index_slot_vfs_icons(
     addr: u64,
     len: u64,
     gen: u64,
+    mut model_slot: Map<u64, u32>,
 ) needs { sys.SysC } {
     let (sec_off, n, sec_len) = match rt_gl_aux_slot_section_bounds(slot, addr, len, gen, pack.SECT_ASSET_VFS) {
         .Some(v) => v,
@@ -1877,12 +1900,25 @@ priv fn rt_gl_aux_index_slot_vfs_icons(
                             let cb: [u8] = canon_path
                             if cb.len() <= RT_VFS_ICON_MAX_PATH_BYTES {
                                 let ch: u64 = prim.id_hash_full(cb)
-                                if ch != 0u64 {
-                                    if aux.icon_vfs_fb_hashes.lookup(ch) is .None {
-                                        aux.icon_vfs_fb_hashes.insert(ch, path_hash)
+                                if ch != 0u64 && path_hash != 0u64 {
+                                    match model_slot.lookup(ch) {
+                                        .None => {
+                                            model_slot.insert(ch, slot)
+                                            aux.icon_vfs_fb_hashes.insert(ch, path_hash)
+                                        }
+                                        .Some(prev_slot) => {
+                                            if prev_slot == slot && aux.icon_vfs_fb_hashes.lookup(ch) is .None {
+                                                aux.icon_vfs_fb_hashes.insert(ch, path_hash)
+                                            }
+                                        }
                                     }
                                     gpu.IconVfsIndex.insert_path(mut aux.icon_vfs, cb, ch)
                                 }
+                            }
+                        } else if rt_gl_aux_is_canonical_model_json_path(path_slice) {
+                            let ch: u64 = if path_hash != 0u64 { path_hash } else { prim.id_hash_full(path_slice) }
+                            if ch != 0u64 && model_slot.lookup(ch) is .None {
+                                model_slot.insert(ch, slot)
                             }
                         }
                     }
@@ -1970,6 +2006,7 @@ priv fn rt_gl_aux_sync_mmdl(mut aux: RtGlAux, core: RuntimeCore) needs { sys.Sys
     aux.mmdl_dirty = false
     let have_mmdl: bool = false
     let seen_mcnt: Set<u64> = Set.new<u64>()
+    let model_slot: Map<u64, u32> = Map.new<u64, u32>()
     let s: u32 = 0u32
     while s < 16u32 {
         let idx: u64 = s.to_u64()
@@ -1990,11 +2027,29 @@ priv fn rt_gl_aux_sync_mmdl(mut aux: RtGlAux, core: RuntimeCore) needs { sys.Sys
                     }
                 }
             }
-            rt_gl_aux_index_slot_vfs_icons(mut aux, s, addr, len, gen)
+            rt_gl_aux_index_slot_vfs_icons(mut aux, s, addr, len, gen, mut model_slot)
             rt_gl_aux_index_slot_mcnt_icons(mut aux, s, addr, len, gen, mut seen_mcnt)
         }
         s += 1u32
     }
+}
+
+priv fn rt_gl_aux_is_canonical_model_json_path(raw: [u8]) -> bool {
+    if raw.len() < 22u64
+        || !rt_bytes_starts_with(raw, 0u64, "assets/")
+        || !rt_bytes_ends_with(raw, ".json")
+    {
+        return false
+    }
+    let ns_end: u64 = 7u64
+    let end_no_ext: u64 = raw.len() - 5u64
+    while ns_end < end_no_ext && raw[ns_end] != '/' {
+        ns_end += 1u64
+    }
+    if ns_end <= 7u64 || !rt_bytes_starts_with(raw, ns_end, "/models/") {
+        return false
+    }
+    ns_end + 8u64 < end_no_ext && !rt_bytes_starts_with(raw, ns_end, "/models/marrow_fallback/")
 }
 
 priv fn rt_gl_aux_marrow_fallback_canonical_path(raw: [u8]) -> Option<str> {
@@ -2241,21 +2296,278 @@ priv fn rt_gl_aux_extract_vanilla_tex_key(json_bytes: [u8]) -> u64 {
     best_key
 }
 
-priv fn rt_gl_aux_try_alias_vanilla_icon(
-    aux: RtGlAux,
+priv fn rt_gl_aux_is_atlas_bound(aux: RtGlAux, ctx: ui.UiContext) -> bool {
+    !ctx.item_array_owned
+        && aux.icon_atlas.tex_array != 0u32
+        && ctx.item_array_tex == aux.icon_atlas.tex_array
+}
+
+priv fn rt_gl_aux_must_defer_eviction(aux: RtGlAux, ctx: ui.UiContext, key: u64) -> bool {
+    ui.has_pending_item_draws(ctx)
+        && rt_gl_aux_is_atlas_bound(aux, ctx)
+        && aux.icon_atlas.capacity > 0u16
+        && aux.icon_atlas.used >= aux.icon_atlas.capacity
+        && gpu.ItemIconAtlas.get_entry(aux.icon_atlas, key) is .None
+}
+
+priv fn rt_gl_aux_atlas_full_under_draws(aux: RtGlAux, ctx: ui.UiContext) -> bool {
+    ui.has_pending_item_draws(ctx)
+        && rt_gl_aux_is_atlas_bound(aux, ctx)
+        && aux.icon_atlas.capacity > 0u16
+        && aux.icon_atlas.used >= aux.icon_atlas.capacity
+}
+
+priv fn rt_gl_aux_copy_bake_req(req: gpu.IconBakeRequest) -> gpu.IconBakeRequest {
+    gpu.IconBakeRequest {
+        key: req.key,
+        job: rt_gl_aux_copy_bake_job(req.job),
+        visible: req.visible,
+    }
+}
+
+priv fn rt_gl_aux_deferred_evict_contains(aux: RtGlAux, key: u64) -> bool {
+    let i: u64 = 0u64
+    while i < aux.deferred_evict_bakes.len() {
+        if aux.deferred_evict_bakes[i].key == key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rt_gl_aux_defer_evict_bake(mut aux: RtGlAux, key: u64, job: gpu.IconBakeJob, visible: bool) -> bool {
+    if key == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < aux.deferred_evict_bakes.len() {
+        if aux.deferred_evict_bakes[i].key == key {
+            let merged_vis: bool = aux.deferred_evict_bakes[i].visible || visible
+            let merged_job: gpu.IconBakeJob = if !gpu.IconBakeJob.is_empty_uv(job) {
+                rt_gl_aux_copy_bake_job(job)
+            } else {
+                rt_gl_aux_copy_bake_job(aux.deferred_evict_bakes[i].job)
+            }
+            aux.deferred_evict_bakes[i] = gpu.IconBakeRequest {
+                key: key,
+                job: merged_job,
+                visible: merged_vis,
+            }
+            return true
+        }
+        i += 1u64
+    }
+    if aux.deferred_evict_bakes.len() >= RT_MAX_DEFERRED_EVICT_BAKES {
+        return false
+    }
+    aux.deferred_evict_bakes.push(gpu.IconBakeRequest {
+        key: key,
+        job: rt_gl_aux_copy_bake_job(job),
+        visible: visible,
+    })
+    true
+}
+
+priv fn rt_gl_aux_requeue_bake_req(mut aux: RtGlAux, req: gpu.IconBakeRequest) {
+    let job: gpu.IconBakeJob = rt_gl_aux_copy_bake_job(req.job)
+    if req.visible {
+        let _: bool = gpu.IconBaker.enqueue_visible(mut aux.icon_baker, req.key, job)
+    } else {
+        let _: bool = gpu.IconBaker.enqueue(mut aux.icon_baker, req.key, job)
+    }
+}
+
+priv fn rt_gl_aux_release_deferred_evict_bakes(
+    mut aux: RtGlAux,
+    ctx: ui.UiContext,
+    allow_pre_evict: bool,
+) {
+    if aux.deferred_evict_bakes.len() == 0u64 {
+        return
+    }
+    let queued: Vec<gpu.IconBakeRequest> = std.mem.replace<Vec<gpu.IconBakeRequest>>(
+        mut aux.deferred_evict_bakes,
+        Vec.new<gpu.IconBakeRequest>(),
+    )
+    let array_bound: bool = rt_gl_aux_is_atlas_bound(aux, ctx)
+    let cap: u16 = aux.icon_atlas.capacity
+    let max_b: u64 = gpu.MAX_BAKES_PER_FRAME.to_u64()
+    let cap_budget: u64 = if cap > 0u16 && cap.to_u64() < max_b { cap.to_u64() } else { max_b }
+    let to_requeue: Vec<gpu.IconBakeRequest> = Vec.new<gpu.IconBakeRequest>()
+    let keep: Vec<gpu.IconBakeRequest> = Vec.new<gpu.IconBakeRequest>()
+    let reserved_new: Vec<(u64, u16)> = Vec.new<(u64, u16)>()
+    let need_slots: u64 = 0u64
+    let i: u64 = 0u64
+    while i < queued.len() {
+        let req: gpu.IconBakeRequest = rt_gl_aux_copy_bake_req(queued[i])
+        i += 1u64
+        if req.key == 0u64 || gpu.IconBaker.is_missing_cached(aux.icon_baker, req.key) {
+            continue
+        }
+        if array_bound && ui.lookup_item_icon_uv_layer(ctx, req.key) is .Some(_) {
+            continue
+        }
+        if !array_bound && ctx.icon_slots.lookup(req.key) is .Some(_) {
+            continue
+        }
+        let already_in_atlas: bool = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, req.key) is .Some(_)
+        if !allow_pre_evict || !array_bound || cap == 0u16 || already_in_atlas {
+            to_requeue.push(move req)
+        } else if need_slots < cap_budget {
+            let (ev_e, was_hit, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
+                gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, req.key)
+            if evicted is .Some(_) {
+                aux.icon_evicted_slots.push(ev_e.slot)
+            }
+            if !was_hit {
+                reserved_new.push((req.key, ev_e.slot))
+            }
+            need_slots += 1u64
+            to_requeue.push(move req)
+        } else {
+            keep.push(move req)
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < reserved_new.len() {
+        let (rk, rslot): (u64, u16) = reserved_new[ri]
+        let _: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, rk)
+        rt_gl_aux_clear_slot_owner(mut aux, rslot)
+        ri += 1u64
+    }
+    aux.deferred_evict_bakes = move keep
+    let qi: u64 = 0u64
+    while qi < to_requeue.len() {
+        rt_gl_aux_requeue_bake_req(mut aux, to_requeue[qi])
+        qi += 1u64
+    }
+}
+
+priv fn rt_gl_aux_pending_alias_contains(aux: RtGlAux, alias_key: u64) -> bool {
+    let i: u64 = 0u64
+    while i < aux.pending_vanilla_aliases.len() {
+        if aux.pending_vanilla_aliases[i].0 == alias_key {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rt_gl_aux_remove_pending_alias(mut aux: RtGlAux, alias_key: u64) {
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = aux.pending_vanilla_aliases.len()
+    while i < n {
+        let pair: (u64, u64) = aux.pending_vanilla_aliases[i]
+        if pair.0 != alias_key {
+            if w != i {
+                aux.pending_vanilla_aliases[w] = pair
+            }
+            w += 1u64
+        }
+        i += 1u64
+    }
+    aux.pending_vanilla_aliases.truncate(w)
+}
+
+priv fn rt_gl_aux_record_pending_alias(mut aux: RtGlAux, alias_key: u64, target_key: u64) -> bool {
+    if alias_key == 0u64 || target_key == 0u64 || alias_key == target_key {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < aux.pending_vanilla_aliases.len() {
+        if aux.pending_vanilla_aliases[i].0 == alias_key {
+            aux.pending_vanilla_aliases[i] = (alias_key, target_key)
+            return true
+        }
+        i += 1u64
+    }
+    if aux.pending_vanilla_aliases.len() >= RT_MAX_PENDING_VANILLA_ALIASES {
+        return false
+    }
+    aux.pending_vanilla_aliases.push((alias_key, target_key))
+    true
+}
+
+priv fn rt_gl_aux_bind_vanilla_alias(
+    mut aux: RtGlAux,
+    mut ctx: ui.UiContext,
+    alias_key: u64,
+    target_key: u64,
+    use_array: bool,
+) -> bool {
+    if alias_key == 0u64 || target_key == 0u64 || alias_key == target_key {
+        return false
+    }
+    if use_array {
+        if ui.lookup_item_icon_uv_layer(ctx, target_key) is .Some(vuv) {
+            if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, target_key) is .Some(ve) {
+                ui.register_item_icon_uv_slot(mut ctx, alias_key, ve.slot, target_key, vuv.layer, vuv.u0, vuv.v0, vuv.u1, vuv.v1)
+                let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, alias_key)
+                let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, target_key)
+                return true
+            }
+        }
+    } else if ctx.icon_slots.lookup(target_key) is .Some(vs) {
+        ui.register_icon_slot(mut ctx, alias_key, vs)
+        let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, alias_key)
+        let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, target_key)
+        return true
+    }
+    false
+}
+
+priv fn rt_gl_aux_resolve_pending_vanilla_aliases(mut aux: RtGlAux, mut ctx: ui.UiContext) -> u32 {
+    let n: u64 = aux.pending_vanilla_aliases.len()
+    if n == 0u64 || aux.pending_migrate_ready {
+        return 0u32
+    }
+    let array_bound: bool = rt_gl_aux_is_atlas_bound(aux, ctx)
+    let resolved: u32 = 0u32
+    let w: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let pair: (u64, u64) = aux.pending_vanilla_aliases[i]
+        let alias_key: u64 = pair.0
+        let target_key: u64 = pair.1
+        let already_mapped: bool = if array_bound {
+            ui.lookup_item_icon_uv_layer(ctx, alias_key) is .Some(_)
+        } else {
+            ctx.icon_slots.lookup(alias_key) is .Some(_)
+        }
+        if already_mapped {
+            let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, alias_key)
+        } else if rt_gl_aux_bind_vanilla_alias(mut aux, mut ctx, alias_key, target_key, array_bound) {
+            resolved += 1u32
+        } else {
+            if w != i {
+                aux.pending_vanilla_aliases[w] = pair
+            }
+            w += 1u64
+        }
+        i += 1u64
+    }
+    aux.pending_vanilla_aliases.truncate(w)
+    resolved
+}
+
+priv fn rt_gl_aux_try_alias_vanilla_icon_status(
+    mut aux: RtGlAux,
     core: RuntimeCore,
     mut ctx: ui.UiContext,
     req_key: u64,
     use_array: bool,
-) -> bool needs { sys.SysC } {
+) -> RtAliasStatus needs { sys.SysC } {
     if req_key == 0u64 {
-        return false
+        return .None
     }
     let .Some(ent) = gpu.IconVfsIndex.lookup_id(aux.icon_vfs, req_key) else {
-        return false
+        return .None
     }
     if std.bytes.eq(ent.ns, "minecraft") {
-        return false
+        return .None
     }
     let vkey: u64 = 0u64
     let item_p: str = "assets/${ent.ns}/models/item/${ent.id}.json"
@@ -2269,20 +2581,32 @@ priv fn rt_gl_aux_try_alias_vanilla_icon(
         }
     }
     if vkey == 0u64 {
-        return false
+        return .None
     }
-    if use_array {
-        if ui.lookup_item_icon_uv_layer(ctx, vkey) is .Some(vuv) {
-            if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, vkey) is .Some(ve) {
-                ui.register_item_icon_uv_slot(mut ctx, req_key, ve.slot, vkey, vuv.layer, vuv.u0, vuv.v0, vuv.u1, vuv.v1)
-                return true
-            }
+    if rt_gl_aux_bind_vanilla_alias(mut aux, mut ctx, req_key, vkey, use_array) {
+        rt_gl_aux_remove_pending_alias(mut aux, req_key)
+        return .Aliased
+    }
+    if rt_gl_aux_record_pending_alias(mut aux, req_key, vkey) {
+        let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, req_key)
+        if !gpu.IconBaker.queue_contains(aux.icon_baker, vkey)
+            && !rt_gl_aux_deferred_evict_contains(aux, vkey)
+        {
+            let _: bool = gpu.IconBaker.enqueue(mut aux.icon_baker, vkey, gpu.IconBakeJob.missing(0u32))
         }
-    } else if ctx.icon_slots.lookup(vkey) is .Some(vs) {
-        ui.register_icon_slot(mut ctx, req_key, vs)
-        return true
+        return .Pending
     }
-    false
+    .None
+}
+
+priv fn rt_gl_aux_try_alias_vanilla_icon(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    mut ctx: ui.UiContext,
+    req_key: u64,
+    use_array: bool,
+) -> bool needs { sys.SysC } {
+    rt_gl_aux_try_alias_vanilla_icon_status(mut aux, core, mut ctx, req_key, use_array) == .Aliased
 }
 
 priv fn rt_gl_aux_try_bake_vfs_icon(
@@ -2474,6 +2798,7 @@ priv fn rt_gl_aux_sync_icon_invalidation(mut aux: RtGlAux, core: RuntimeCore, sr
     }
     if !rt_gl_aux_slots_match(aux, core) {
         aux.mmdl_dirty = true
+        aux.pending_vanilla_aliases.clear()
         gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
         if aux.icon_atlas.used > 0u16 {
             gpu.ItemIconAtlas.clear_all(mut aux.icon_atlas)
@@ -2524,7 +2849,12 @@ priv fn rt_gl_aux_pending_migrate_matches(aux: RtGlAux, ctx: ui.UiContext) -> bo
     let i: u64 = 0u64
     while i < aux.pending_migrate_regs.len() {
         let r: RtStagedIconReg = aux.pending_migrate_regs[i]
-        if gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, r.slot) != r.slot_gen {
+        let owns: bool = match gpu.ItemIconAtlas.get_entry(aux.icon_atlas, r.owner_key) {
+            .Some(cur_e) => cur_e.slot == r.slot
+                && gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, r.slot) == r.slot_gen,
+            .None => false,
+        }
+        if !owns {
             return false
         }
         i += 1u64
@@ -2544,7 +2874,12 @@ priv fn rt_gl_aux_commit_migration_to_ui(
     let i: u64 = 0u64
     while i < regs.len() {
         let r: RtStagedIconReg = regs[i]
-        ui.register_item_icon_uv_slot(mut ctx, r.key, r.slot, r.owner_key, r.uv.layer, r.uv.u0, r.uv.v0, r.uv.u1, r.uv.v1)
+        if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, r.owner_key) is .Some(cur_e)
+            && cur_e.slot == r.slot
+            && gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, r.slot) == r.slot_gen
+        {
+            ui.register_item_icon_uv_slot(mut ctx, r.key, r.slot, r.owner_key, r.uv.layer, r.uv.u0, r.uv.v0, r.uv.u1, r.uv.v1)
+        }
         i += 1u64
     }
     aux.icon_atlas_bound = true
@@ -2552,6 +2887,7 @@ priv fn rt_gl_aux_commit_migration_to_ui(
     aux.icon_migrate_blocked = false
     aux.icon_migrate_blocked_slots = 0u64
     aux.icon_migrate_blocked_gen = 0u32
+    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
 }
 
 priv fn rt_gl_aux_try_publish_pending_migration(mut aux: RtGlAux, mut ctx: ui.UiContext) -> bool {
@@ -2666,64 +3002,57 @@ priv fn rt_gl_aux_migrate_owned_icons_to_array(
         part_i += 1u64
     }
 
-    let empty_uv: ui.ItemIconUv = ui.ItemIconUv { layer: 0u8, u0: 0u16, v0: 0u16, u1: 0u16, v1: 0u16 }
-    let slot_uv: Vec<ui.ItemIconUv> = Vec.filled<ui.ItemIconUv>(slots_total, empty_uv)
-    let slot_atlas_slot: Vec<u16> = Vec.filled<u16>(slots_total, 0u16)
-    let slot_owner_key: Vec<u64> = Vec.filled<u64>(slots_total, 0u64)
+    // Reserve and promote all existing hits to MRU before inserting new keys.
+    // Because `unique_slots <= capacity`, new inserts can only claim free slots
+    // or evict non-migrating LRU entries, never an entry participating in this batch.
+    let overwrite_entries: Vec<(gpu.IconAtlasEntry, u64)> =
+        Vec.with_capacity<(gpu.IconAtlasEntry, u64)>(overwrites.len())
     let inserted_keys: Vec<(u64, u16)> = Vec.with_capacity<(u64, u16)>(inserts.len())
     let touched_overwrites: Vec<(u64, u16)> = Vec.with_capacity<(u64, u16)>(overwrites.len())
     let evicted_slots_local: Vec<u16> = Vec.new<u16>()
     let ok: bool = true
 
-    // Upload new inserts first (non-evicting slots are allocated before LRU victims).
-    let ii: u64 = 0u64
-    while ii < inserts.len() {
-        let (key, slot): (u64, u16) = inserts[ii]
-        let su: u64 = slot.to_u64()
-        let _r: bool = ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut())
-        let (entry, was_hit, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
+    let ri_ov: u64 = 0u64
+    while ri_ov < overwrites.len() {
+        let (key, _slot): (u64, u16) = overwrites[ri_ov]
+        let (oe, was_hit, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
             gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, key)
-        if evicted is .Some(_) {
-            evicted_slots_local.push(entry.slot)
-        }
         if !was_hit {
-            inserted_keys.push((key, entry.slot))
-        }
-        if !rt_gl_aux_upload_tile_to_array(aux, entry, key, tile_buf.view_of()[0u64..need_bytes]) {
+            if evicted is .Some(_) {
+                evicted_slots_local.push(oe.slot)
+            }
+            inserted_keys.push((key, oe.slot))
             ok = false
             break
         }
-        let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(entry, aux.icon_atlas.grid)
-        slot_uv[su] = ui.ItemIconUv { layer: entry.tex_layer, u0, v0, u1, v1 }
-        slot_atlas_slot[su] = entry.slot
-        slot_owner_key[su] = key
-        ii += 1u64
+        overwrite_entries.push((oe, gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, oe.slot)))
+        ri_ov += 1u64
     }
 
-    // Upload existing-hit overwrites last, deferring `touch_entry` and `mark_slot_baked` until commit.
+    let empty_uv: ui.ItemIconUv = ui.ItemIconUv { layer: 0u8, u0: 0u16, v0: 0u16, u1: 0u16, v1: 0u16 }
+    let slot_uv: Vec<ui.ItemIconUv> = Vec.filled<ui.ItemIconUv>(slots_total, empty_uv)
+    let slot_atlas_slot: Vec<u16> = Vec.filled<u16>(slots_total, 0u16)
+    let slot_owner_key: Vec<u64> = Vec.filled<u64>(slots_total, 0u64)
+    let slot_atlas_gen: Vec<u64> = Vec.filled<u64>(slots_total, 0u64)
+
+    // Upload new inserts first so existing-hit pixels stay intact if an insert upload fails.
     if ok {
-        let oi: u64 = 0u64
-        while oi < overwrites.len() {
-            let (key, slot): (u64, u16) = overwrites[oi]
+        let ii: u64 = 0u64
+        while ii < inserts.len() {
+            let (key, slot): (u64, u16) = inserts[ii]
             let su: u64 = slot.to_u64()
             let _r: bool = ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut())
-            let entry: gpu.IconAtlasEntry = gpu.IconAtlasEntry.empty()
-            if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, key) is .Some(existing) {
-                entry = existing
-                touched_overwrites.push((key, entry.slot))
-            } else {
-                let (e_new, was_hit, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
-                    gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, key)
-                if evicted is .Some(_) {
-                    evicted_slots_local.push(e_new.slot)
-                }
-                if !was_hit {
-                    inserted_keys.push((key, e_new.slot))
-                } else {
-                    touched_overwrites.push((key, e_new.slot))
-                }
-                entry = e_new
+            let (entry, was_hit, evicted): (gpu.IconAtlasEntry, bool, Option<u64>) =
+                gpu.ItemIconAtlas.touch_entry_evicting(mut aux.icon_atlas, key)
+            if evicted is .Some(_) {
+                evicted_slots_local.push(entry.slot)
             }
+            if !was_hit {
+                inserted_keys.push((key, entry.slot))
+            } else {
+                touched_overwrites.push((key, entry.slot))
+            }
+            let cur_sg: u64 = gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, entry.slot)
             if !rt_gl_aux_upload_tile_to_array(aux, entry, key, tile_buf.view_of()[0u64..need_bytes]) {
                 ok = false
                 break
@@ -2732,24 +3061,82 @@ priv fn rt_gl_aux_migrate_owned_icons_to_array(
             slot_uv[su] = ui.ItemIconUv { layer: entry.tex_layer, u0, v0, u1, v1 }
             slot_atlas_slot[su] = entry.slot
             slot_owner_key[su] = key
+            slot_atlas_gen[su] = cur_sg
+            ii += 1u64
+        }
+    }
+
+    // Upload reserved existing-hit overwrites into their verified slots.
+    if ok {
+        let oi: u64 = 0u64
+        while oi < overwrites.len() {
+            let (key, slot): (u64, u16) = overwrites[oi]
+            let (expected_entry, expected_sg): (gpu.IconAtlasEntry, u64) = overwrite_entries[oi]
+            let su: u64 = slot.to_u64()
+            let _r: bool = ui.read_owned_icon_rgba8(ctx, slot, pending_map.view_of(), mut tile_buf.view_of_mut())
+            let .Some(entry) = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, key) else {
+                ok = false
+                break
+            }
+            if entry.slot != expected_entry.slot
+                || gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, entry.slot) != expected_sg
+            {
+                ok = false
+                break
+            }
+            touched_overwrites.push((key, entry.slot))
+            if !rt_gl_aux_upload_tile_to_array(aux, entry, key, tile_buf.view_of()[0u64..need_bytes]) {
+                ok = false
+                break
+            }
+            let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(entry, aux.icon_atlas.grid)
+            slot_uv[su] = ui.ItemIconUv { layer: entry.tex_layer, u0, v0, u1, v1 }
+            slot_atlas_slot[su] = entry.slot
+            slot_owner_key[su] = key
+            slot_atlas_gen[su] = expected_sg
             oi += 1u64
         }
     }
     aux.tile_scratch = move tile_buf
 
+    // Verify every migrated key still owns its exact uploaded slot and generation before publishing.
+    if ok {
+        let vk: u64 = 0u64
+        while vk < unique_slots {
+            let (key, slot): (u64, u16) = unique_items[vk]
+            let su: u64 = slot.to_u64()
+            let aslot: u16 = slot_atlas_slot[su]
+            let expected_sg: u64 = slot_atlas_gen[su]
+            let owns: bool = match gpu.ItemIconAtlas.get_entry(aux.icon_atlas, key) {
+                .Some(cur_e) => cur_e.slot == aslot
+                    && gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, aslot) == expected_sg,
+                .None => false,
+            }
+            if !owns {
+                ok = false
+                break
+            }
+            vk += 1u64
+        }
+    }
+
     if !ok {
         let ri: u64 = 0u64
         while ri < inserted_keys.len() {
             let (ik, islot): (u64, u16) = inserted_keys[ri]
-            let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, ik)
-            rt_gl_aux_clear_slot_owner(mut aux, islot)
+            if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, ik) is .Some(cur_e) && cur_e.slot == islot {
+                let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, ik)
+                rt_gl_aux_clear_slot_owner(mut aux, islot)
+            }
             ri += 1u64
         }
         let wi: u64 = 0u64
         while wi < touched_overwrites.len() {
             let (wk, wslot): (u64, u16) = touched_overwrites[wi]
-            let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, wk)
-            rt_gl_aux_clear_slot_owner(mut aux, wslot)
+            if gpu.ItemIconAtlas.get_entry(aux.icon_atlas, wk) is .Some(cur_e) && cur_e.slot == wslot {
+                let _rm: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, wk)
+                rt_gl_aux_clear_slot_owner(mut aux, wslot)
+            }
             wi += 1u64
         }
         let ei: u64 = 0u64
@@ -2762,13 +3149,7 @@ priv fn rt_gl_aux_migrate_owned_icons_to_array(
         return .Failed
     }
 
-    // Commit: promote touched overwrites, mark all migrated slots baked, and update slot ownership.
-    let ci: u64 = 0u64
-    while ci < touched_overwrites.len() {
-        let (wk, _wslot): (u64, u16) = touched_overwrites[ci]
-        let (_e, _h): (gpu.IconAtlasEntry, bool) = gpu.ItemIconAtlas.touch_entry(mut aux.icon_atlas, wk)
-        ci += 1u64
-    }
+    // Commit: mark all verified migrated slots baked and update slot ownership.
     let ei2: u64 = 0u64
     while ei2 < evicted_slots_local.len() {
         aux.icon_evicted_slots.push(evicted_slots_local[ei2])
@@ -2795,7 +3176,7 @@ priv fn rt_gl_aux_migrate_owned_icons_to_array(
             key: key,
             slot: aslot,
             owner_key: slot_owner_key[su],
-            slot_gen: gpu.ItemIconAtlas.slot_gen(aux.icon_atlas, aslot),
+            slot_gen: slot_atlas_gen[su],
             uv: slot_uv[su],
         })
         reg_i += 1u64
@@ -2838,6 +3219,7 @@ priv fn rt_gl_aux_prepare_icon_work(core: RuntimeCore, mut ctx: ui.UiContext) ->
     if aux.pending_migrate_ready && !has_staged_match {
         rt_gl_aux_clear_pending_migrate(mut aux)
     }
+    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
     let can_migrate: bool = wants_migrate
         && !rt_gl_aux_migrate_is_blocked(aux, ctx)
         && !(has_staged_match && ui.has_pending_item_draws(ctx))
@@ -2853,10 +3235,14 @@ priv fn rt_gl_aux_prepare_icon_work(core: RuntimeCore, mut ctx: ui.UiContext) ->
         ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
         aux.icon_atlas_bound = true
         aux.icon_sheet_gen = aux.icon_atlas.generation
+        let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
     }
+    let has_runnable_deferred: bool = aux.deferred_evict_bakes.len() > 0u64
+        && !rt_gl_aux_atlas_full_under_draws(aux, ctx)
     has_missing
         || can_migrate
         || gpu.IconBaker.pending_count(aux.icon_baker) > 0u32
+        || has_runnable_deferred
         || gpu.ItemIconAtlas.has_pending_bakes(aux.icon_atlas)
 }
 
@@ -2879,6 +3265,8 @@ priv fn rt_gl_aux_enqueue_missing(mut aux: RtGlAux, mut ctx: ui.UiContext) {
             && ui.lookup_item_icon_uv_layer(ctx, key) is .None
             && ctx.icon_slots.lookup(key) is .None
             && gpu.ItemIconAtlas.get_entry(aux.icon_atlas, key) is .None
+            && !rt_gl_aux_deferred_evict_contains(aux, key)
+            && !rt_gl_aux_pending_alias_contains(aux, key)
         {
             let _enq: bool = gpu.IconBaker.enqueue(mut aux.icon_baker, key, gpu.IconBakeJob.missing(0u32))
         }
@@ -2902,7 +3290,12 @@ priv fn rt_gl_aux_stage_missing_icons(core: RuntimeCore, mut ctx: ui.UiContext) 
         rt_gl_aux_sync_icon_invalidation(mut aux, core, src_atlas_tex)
         let _: bool = rt_gl_aux_try_publish_pending_migration(mut aux, mut ctx)
     }
+    // Pre-evict LRU victims for deferred evicting bakes before `begin_frame_logical`
+    // emits any `FLAG_ITEM_TEX` quads so the previous frame's flush stays intact and
+    // the new frame never samples a slot overwritten mid-frame.
+    rt_gl_aux_release_deferred_evict_bakes(mut aux, ctx, true)
     rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
+    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
     if ctx.missing_icons.len() > 0u64 {
         rt_gl_aux_enqueue_missing(mut aux, mut ctx)
     }
@@ -2934,6 +3327,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     if aux.pending_migrate_ready && !has_staged_match {
         rt_gl_aux_clear_pending_migrate(mut aux)
     }
+    let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
     let can_migrate: bool = wants_migrate
         && !rt_gl_aux_migrate_is_blocked(aux, ctx)
         && !(has_staged_match && ui.has_pending_item_draws(ctx))
@@ -2948,11 +3342,15 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         ui.set_item_array_tex(mut ctx, aux.icon_atlas.tex_array, gen)
         aux.icon_atlas_bound = true
         aux.icon_sheet_gen = aux.icon_atlas.generation
+        let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
     }
 
+    let has_runnable_deferred: bool = aux.deferred_evict_bakes.len() > 0u64
+        && !rt_gl_aux_atlas_full_under_draws(aux, ctx)
     if !has_missing
         && !can_migrate
         && gpu.IconBaker.pending_count(aux.icon_baker) == 0u32
+        && !has_runnable_deferred
         && !gpu.ItemIconAtlas.has_pending_bakes(aux.icon_atlas)
     {
         return 0u32
@@ -3033,6 +3431,10 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         rt_gl_aux_enqueue_missing(mut aux, mut ctx)
     }
 
+    if !migration_deferred && !rt_gl_aux_atlas_full_under_draws(aux, ctx) {
+        rt_gl_aux_release_deferred_evict_bakes(mut aux, ctx, false)
+    }
+
     // While a migration is staged to publish before the next frame's UI emission, avoid
     // writing new bakes into the legacy owned atlas so the staged snapshot stays valid.
     if migration_deferred || gpu.IconBaker.pending_count(aux.icon_baker) == 0u32 {
@@ -3043,14 +3445,25 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     gpu.IconBaker.begin_frame(mut aux.icon_baker)
 
     let baked_total_now: u32 = 0u32
+    let popped_total: u32 = 0u32
     let req_buf: [gpu.IconBakeRequest; 1] = [gpu.IconBakeRequest.empty()]
-    while baked_total_now < gpu.MAX_BAKES_PER_FRAME {
+    while baked_total_now < gpu.MAX_BAKES_PER_FRAME && popped_total < gpu.MAX_BAKES_PER_FRAME {
         let popped: u32 = gpu.IconBaker.drain_frame_budget(mut aux.icon_baker, mut req_buf)
         if popped == 0u32 {
             break
         }
+        popped_total += 1u32
         let req_key: u64 = req_buf[0u64].key
         let req_job: gpu.IconBakeJob = rt_gl_aux_copy_bake_job(req_buf[0u64].job)
+        let req_vis: bool = req_buf[0u64].visible
+
+        // When the bound array atlas is full and `FLAG_ITEM_TEX` quads are already queued,
+        // defer evicting inserts until the next frame before `begin_frame_logical` so queued
+        // quads never sample a victim slot overwritten before UI flush.
+        if rt_gl_aux_must_defer_eviction(aux, ctx, req_key) {
+            let _: bool = rt_gl_aux_defer_evict_bake(mut aux, req_key, req_job, req_vis)
+            continue
+        }
 
         if rt_gl_aux_try_bake_vfs_icon(mut aux, core, req_key) is .Some(vfs_entry) {
             rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
@@ -3073,6 +3486,8 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
                         if rt_gl_aux_upload_tile_to_array(aux, vfs_entry, req_key, tile_view) {
                             let (u0, v0, u1, v1): (u16, u16, u16, u16) = gpu.IconAtlasEntry.uv_u16(vfs_entry, aux.icon_atlas.grid)
                             ui.register_item_icon_uv_slot(mut ctx, req_key, vfs_entry.slot, req_key, vfs_entry.tex_layer, u0, v0, u1, v1)
+                            rt_gl_aux_remove_pending_alias(mut aux, req_key)
+                            let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
                         } else {
                             let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, req_key)
                             rt_gl_aux_clear_slot_owner(mut aux, vfs_entry.slot)
@@ -3080,6 +3495,8 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
                         }
                     } else {
                         let _slot: i32 = ui.queue_item_icon_rgba8(mut ctx, req_key, tile_view, tp, tp)
+                        rt_gl_aux_remove_pending_alias(mut aux, req_key)
+                        let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
                     }
                 }
             }
@@ -3088,9 +3505,16 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
         rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
 
-        if rt_gl_aux_try_alias_vanilla_icon(aux, core, mut ctx, req_key, use_array) {
-            baked_total_now += 1u32
-            continue
+        let alias_pending: bool = false
+        match rt_gl_aux_try_alias_vanilla_icon_status(mut aux, core, mut ctx, req_key, use_array) {
+            .Aliased => {
+                baked_total_now += 1u32
+                continue
+            }
+            .Pending => {
+                alias_pending = true
+            }
+            .None => {}
         }
 
         let mmdl_done: bool = false
@@ -3106,6 +3530,8 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
                     gpu.ItemIconAtlas.mark_slot_baked(mut aux.icon_atlas, m_entry.slot)
                     if copied {
                         rt_gl_aux_publish_fbo_icon(aux, mut ctx, req_key, m_entry, use_array)
+                        rt_gl_aux_remove_pending_alias(mut aux, req_key)
+                        let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
                     } else {
                         let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, req_key)
                         rt_gl_aux_clear_slot_owner(mut aux, m_entry.slot)
@@ -3117,6 +3543,9 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
         if !mmdl_done {
             let is_empty: bool = gpu.IconBakeJob.is_empty_uv(req_job)
+            if alias_pending && is_empty {
+                continue
+            }
             let ev_before: u64 = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
             let (entry, copied): (gpu.IconAtlasEntry, bool) = gpu.IconBaker.bake_into_array_slot_gpu_copy(
                 mut aux.icon_baker,
@@ -3130,6 +3559,8 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
             if copied {
                 rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
                 rt_gl_aux_publish_fbo_icon(aux, mut ctx, req_key, entry, use_array)
+                rt_gl_aux_remove_pending_alias(mut aux, req_key)
+                let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
             } else if is_empty {
                 let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, req_key)
                 rt_gl_aux_clear_slot_owner(mut aux, entry.slot)
