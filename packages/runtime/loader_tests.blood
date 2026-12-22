@@ -6595,3 +6595,103 @@ test "close_screen_preserves_state_on_rejected_command_ring" {
         assert wire.get_u16_le(drain_buf, 0u64) == 7u16 && wire.get_u16_le(drain_buf, 2u64) == 0u16
     }
 }
+
+test "v245_op_ui_sprite_lazy_loads_vfs_and_atlas_and_caches_misses" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        let px: Vec<u8> = Vec.filled<u8>(8u64 * 8u64 * 4u64, 0xEEu8)
+        let standalone_png: Vec<u8> = image.encode_png_rgba8_compressed(8u32, 8u32, px.view_of(), false)
+        let page_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0x77u8)
+        let page_png: Vec<u8> = image.encode_png_rgba8_compressed(16u32, 16u32, page_px.view_of(), false)
+
+        let vfs_path: str = "assets/enderio/textures/gui/screen/alloy_smelter_auto.png"
+        let atlas_path: str = "assets/jei/textures/gui/sprites/recipe_arrow.png"
+        let miss_path: str = "assets/jei/textures/gui/sprites/does_not_exist.png"
+        let k_vfs: u64 = content.id_hash_full(vfs_path)
+        let k_atlas: u64 = content.id_hash_full(atlas_path)
+        let k_miss: u64 = content.id_hash_full(miss_path)
+
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb.add_asset(vfs_path, standalone_png.view_of())
+        cb.add_asset("marrow/atlas_main.png", page_png.view_of())
+        cb.add_asset(
+            "marrow/atlas_manifest.json",
+            r##"{"asset":"marrow/atlas_main.png","sprites":[{"path":"assets/jei/textures/gui/sprites/recipe_arrow.png","x":0,"y":0,"w":8,"h":8}]}"##,
+        )
+        let img: Vec<u8> = cb.finish()
+        let clot_addr: u64 = test_alloc_copy(img.view_of())
+        defer RtC.mrt_free(clot_addr)
+
+        let b: HostBridge = HostBridge.new()
+        b.clot_addrs[0u64] = clot_addr
+        b.clot_lens[0u64] = img.len()
+        let bh: u64 = std.hot.box_new_shared<HostBridge>(move b)
+        rt_gl_aux_reset_offline()
+        let ah: u64 = rt_gl_aux_ensure_slot()
+        defer rt_gl_aux_reset_offline()
+
+        let out_addr: u64 = RtC.mrt_alloc_zero(4u64)
+        defer RtC.mrt_free(out_addr)
+        let out_b: [u8; 1] = [0u8; 1]
+        let req: [u8; 44] = [0u8; 44]
+        let src: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 8.0f32, 8.0f32)
+        let dst: marrow.Rect = marrow.rect(4.0f32, 8.0f32, 8.0f32, 8.0f32)
+
+        let ctx: ui.UiContext = ui.UiContext.new()
+        ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        assert !ui.has_packed_sprites(ctx)
+
+        // 1. Standalone ASSET_VFS PNG loads lazily on first OP_UI_SPRITE call.
+        assert marrow.encode_ui_sprite_req(mut req, k_vfs, src, dst, 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert ui.has_packed_sprites(ctx) && !ui.sprite_is_missing(ctx, k_vfs)
+
+        // 2. Sprite packed in marrow/atlas_manifest.json loads lazily via SlotAtlasCache.
+        assert marrow.encode_ui_sprite_req(mut req, k_atlas, src, dst, 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert !ui.sprite_is_missing(ctx, k_atlas)
+
+        // 3. Absent key returns false and populates negative miss cache (atlas manifest stays loaded once).
+        assert marrow.encode_ui_sprite_req(mut req, k_miss, src, dst, 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert ui.sprite_is_missing(ctx, k_miss)
+
+        // Swap in a second .clot containing miss_path without clearing misses: call stays false (no re-probe).
+        let cb2: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb2.add_asset(miss_path, standalone_png.view_of())
+        let img2: Vec<u8> = cb2.finish()
+        let clot_addr2: u64 = test_alloc_copy(img2.view_of())
+        defer RtC.mrt_free(clot_addr2)
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b2.clot_addrs[0u64] = clot_addr2
+        b2.clot_lens[0u64] = img2.len()
+        std.hot.box_put<HostBridge>(bh, move b2)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 0u8
+        assert ui.sprite_is_missing(ctx, k_miss)
+
+        // 4. Previously loaded sprites survive set_item_array_tex even after slot list changes.
+        ui.set_item_array_tex(mut ctx, 55u32, 9u32)
+        assert marrow.encode_ui_sprite_req(mut req, k_vfs, src, dst, 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+
+        // 5. clear_sprite_misses lets miss_path load from the newly mounted slot; is_extra_gui_sprite_path matches new prefixes.
+        ui.clear_sprite_misses(mut ctx)
+        assert !ui.sprite_is_missing(ctx, k_miss)
+        assert marrow.encode_ui_sprite_req(mut req, k_miss, src, dst, 0xFFFFFFFFu32)
+        assert svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, marrow.OP_UI_SPRITE, req, out_addr, 4u32) == 1i32
+        sys.SysC.msys_mem_copy(out_addr, mut out_b)
+        assert out_b[0u64] == 1u8
+        assert is_extra_gui_sprite_path("assets/mekanismgenerators/textures/gui/sprites/foo.png")
+        assert is_extra_gui_sprite_path("assets/jei/textures/jei/gui/debug.png")
+        assert is_extra_gui_sprite_path("assets/laserio/textures/gui/buttons/settings.png")
+    }
+}

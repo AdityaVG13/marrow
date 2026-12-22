@@ -3043,9 +3043,102 @@ priv fn svc_slot_ex(
     ev.action
 }
 
+// Result codes for lazy on-demand `OP_UI_SPRITE` asset loading.
+priv const SVC_SPRITE_LOAD_MISS: u8 = 0u8
+priv const SVC_SPRITE_LOAD_OK: u8 = 1u8
+priv const SVC_SPRITE_LOAD_STALE: u8 = 2u8
+
+priv fn svc_lazy_load_ui_sprite(
+    mut ctx: ui.UiContext,
+    bh: u64,
+    ah: u64,
+    sprite_key: u64,
+) -> u8 needs { sys.SysC } {
+    if bh == 0u64 || sprite_key == 0u64 {
+        return SVC_SPRITE_LOAD_MISS
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let addrs: [u64; 16] = b.clot_addrs
+    let lens: [u64; 16] = b.clot_lens
+    let gens: [u64; 16] = b.clot_gens
+    std.hot.box_put<HostBridge>(bh, move b)
+
+    let has_slot: bool = false
+    let si: u64 = 0u64
+    while si < MAX_MMAP_SLOTS.to_u64() {
+        if (addrs[si] != 0u64 && lens[si] != 0u64) || gens[si] != 0u64 {
+            has_slot = true
+            break
+        }
+        si += 1u64
+    }
+    if !has_slot {
+        return SVC_SPRITE_LOAD_MISS
+    }
+
+    let empty: [u8; 0] = []
+    let byte_len: i64 = clot_slots_copy_asset(addrs, lens, gens, sprite_key, mut empty)
+    if byte_len == CLOT_COPY_STALE {
+        return SVC_SPRITE_LOAD_STALE
+    }
+    if byte_len > 0i64 && byte_len.to_u64() <= UI_LAZY_SPRITE_MAX_PNG_BYTES {
+        let want: u64 = byte_len.to_u64()
+        let buf: Vec<u8> = Vec.filled<u8>(want, 0u8)
+        let rc: i64 = clot_slots_copy_asset(addrs, lens, gens, sprite_key, mut buf.view_of_mut())
+        if rc == CLOT_COPY_STALE {
+            return SVC_SPRITE_LOAD_STALE
+        }
+        if rc != byte_len {
+            return SVC_SPRITE_LOAD_MISS
+        }
+        let decoded: Option<image.RgbaImage> = try {
+            .Some(image.decode_png_rgba8(buf.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if decoded is .Some(img) {
+            if ui.queue_sprite_rgba8(mut ctx, sprite_key, img.pixels.view_of(), img.width, img.height) {
+                return SVC_SPRITE_LOAD_OK
+            }
+        }
+        return SVC_SPRITE_LOAD_MISS
+    }
+    if byte_len != CLOT_COPY_MISS {
+        return SVC_SPRITE_LOAD_MISS
+    }
+
+    let atlas_img: Option<image.RgbaImage> = if ah != 0u64 {
+        let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+        defer std.hot.box_put<RtGlAux>(ah, move aux)
+        rt_gl_aux_sync_sprite_atlas_cache(mut aux, addrs, lens, gens)
+        atlas_cache_read_sprite_by_key(mut aux.sprite_atlas_cache, addrs, lens, sprite_key)
+    } else {
+        let tmp_cache: SlotAtlasCache = slot_atlas_cache_new()
+        atlas_cache_read_sprite_by_key(mut tmp_cache, addrs, lens, sprite_key)
+    }
+    if atlas_img is .Some(img) {
+        if ui.queue_sprite_rgba8(mut ctx, sprite_key, img.pixels.view_of(), img.width, img.height) {
+            return SVC_SPRITE_LOAD_OK
+        }
+    }
+    SVC_SPRITE_LOAD_MISS
+}
+
 priv fn svc_dispatch_ui_bytes(
     mut ctx: ui.UiContext,
     bh: u64,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    svc_dispatch_ui_bytes_aux(mut ctx, bh, 0u64, op, in_bytes, out_ptr, out_cap)
+}
+
+priv fn svc_dispatch_ui_bytes_aux(
+    mut ctx: ui.UiContext,
+    bh: u64,
+    ah: u64,
     op: u32,
     in_bytes: [u8],
     out_ptr: u64,
@@ -3121,6 +3214,14 @@ priv fn svc_dispatch_ui_bytes(
             return abi_vtable.SVC_ERR_BAD_ARG
         }
         let ok: bool = ui.draw_sprite_subrect(mut ctx, sprite_key, src.x, src.y, src.w, src.h, dst, tint)
+        if !ok && sprite_key != 0u64 && bh != 0u64 && !ui.sprite_is_missing(ctx, sprite_key) {
+            let load_rc: u8 = svc_lazy_load_ui_sprite(mut ctx, bh, ah, sprite_key)
+            if load_rc == SVC_SPRITE_LOAD_OK {
+                ok = ui.draw_sprite_subrect(mut ctx, sprite_key, src.x, src.y, src.w, src.h, dst, tint)
+            } else if load_rc == SVC_SPRITE_LOAD_MISS {
+                ui.sprite_mark_missing(mut ctx, sprite_key)
+            }
+        }
         svc_reply_bool(out_ptr, out_cap, ok)
     } else if op == marrow.OP_UI_NINE_SLICE {
         if in_bytes.len() != marrow.UI_NINE_SLICE_REQ_WIRE_BYTES { return abi_vtable.SVC_ERR_BAD_ARG }
@@ -4831,6 +4932,7 @@ priv fn svc_dispatch_decoded(
     out_cap: u32,
     uh: u64,
     bh: u64,
+    ah: u64,
 ) -> i32 needs { sys.SysC } {
     if svc_id == abi_vtable.SVC_CORE {
         svc_dispatch_core(bh, mod_slot, op, in_bytes, out_ptr, out_cap)
@@ -4900,7 +5002,7 @@ priv fn svc_dispatch_decoded(
             }
             std.hot.box_put<ui.UiContext>(uh, move ctx)
         }
-        svc_dispatch_ui_bytes(mut ctx, bh, op, in_bytes, out_ptr, out_cap)
+        svc_dispatch_ui_bytes_aux(mut ctx, bh, ah, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_GPU {
         svc_dispatch_gpu(bh, op, in_bytes, out_ptr, out_cap)
     } else if svc_id == abi_vtable.SVC_WORLD_READ {
@@ -4944,6 +5046,27 @@ priv fn svc_dispatch_with_handles(
     out_cap: u32,
     uh: u64,
     bh: u64,
+) -> i32 needs { sys.SysC } {
+    svc_dispatch_with_handles_aux(
+        svc_id, granted_caps, slot_flags, host_ctx, mod_slot, op,
+        in_ptr, in_len, out_ptr, out_cap, uh, bh, 0u64,
+    )
+}
+
+priv fn svc_dispatch_with_handles_aux(
+    svc_id: u32,
+    granted_caps: u64,
+    slot_flags: u32,
+    host_ctx: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+    uh: u64,
+    bh: u64,
+    ah: u64,
 ) -> i32 needs { sys.SysC } {
     let _ctx: u64 = host_ctx
     let vrc: i32 = svc_validate_call(svc_id, op, granted_caps, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
@@ -4991,12 +5114,12 @@ priv fn svc_dispatch_with_handles(
     }
     if in_len == 0u32 {
         let empty: [u8; 0] = []
-        return svc_dispatch_decoded(svc_id, mod_slot, op, empty, out_ptr, out_cap, uh, bh)
+        return svc_dispatch_decoded(svc_id, mod_slot, op, empty, out_ptr, out_cap, uh, bh, ah)
     }
     if in_len <= SVC_IN_STACK_BYTES {
         let stack_buf: [u8; 256] = [0u8; 256]
         let n: u64 = svc_read_in_stack(in_ptr, in_len, mut stack_buf)
-        return svc_dispatch_decoded(svc_id, mod_slot, op, stack_buf[0u64..n], out_ptr, out_cap, uh, bh)
+        return svc_dispatch_decoded(svc_id, mod_slot, op, stack_buf[0u64..n], out_ptr, out_cap, uh, bh, ah)
     }
     if svc_id == abi_vtable.SVC_CORE
         && (op == marrow.OP_CORE_SET_CLIPBOARD || op == marrow.OP_CORE_SEND_CHAT)
@@ -5044,7 +5167,7 @@ priv fn svc_dispatch_with_handles(
             let stack_ci: [u8; 264] = [0u8; 264]
             let n: u64 = in_len.to_u64()
             sys.SysC.msys_mem_copy(in_ptr, mut stack_ci[0u64..n])
-            return svc_dispatch_decoded(svc_id, mod_slot, op, stack_ci[0u64..n], out_ptr, out_cap, uh, bh)
+            return svc_dispatch_decoded(svc_id, mod_slot, op, stack_ci[0u64..n], out_ptr, out_cap, uh, bh, ah)
         }
         let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
         let full: bool = !rt_bridge_has_server_cmd_ring(b_chk)
@@ -5057,7 +5180,7 @@ priv fn svc_dispatch_with_handles(
         }
     }
     let req: Vec<u8> = svc_read_in_bytes(in_ptr, in_len)
-    svc_dispatch_decoded(svc_id, mod_slot, op, req.view_of(), out_ptr, out_cap, uh, bh)
+    svc_dispatch_decoded(svc_id, mod_slot, op, req.view_of(), out_ptr, out_cap, uh, bh, ah)
 }
 /// Pure capability-checked core of `mrt_svc_dispatch` using `abi_vtable.op_is_allowed`.
 ///
@@ -5110,7 +5233,12 @@ pub fn mrt_svc_dispatch(
     provide { sys.SysC, RtC } {
         let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
         let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
-        svc_dispatch_with_handles(
+        let ah: u64 = if svc_id == abi_vtable.SVC_UI && op == marrow.OP_UI_SPRITE {
+            rt_gl_aux_ensure_slot()
+        } else {
+            0u64
+        }
+        svc_dispatch_with_handles_aux(
             svc_id,
             granted,
             flags,
@@ -5123,6 +5251,7 @@ pub fn mrt_svc_dispatch(
             out_cap,
             ui_handle(),
             bridge_handle(),
+            ah,
         )
     }
 }

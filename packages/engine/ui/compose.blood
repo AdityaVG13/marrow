@@ -32,7 +32,6 @@ priv const ITEM_ATLAS_SLOT_WORDS: u64 = 64u64
 priv const OWNED_ITEM_ATLAS_EXTRA_COLS: u32 = 32u32
 priv const OWNED_ITEM_ATLAS_EXTRA_SLOTS: u32 = 1024u32
 priv const OWNED_ITEM_ATLAS_MAX_LAYERS: i32 = 5i32
-priv const ITEM_PENDING_SLOT_SPRITE: u16 = 0xFFFFu16
 
 /// Vanilla Minecraft tooltip semi-transparent interior fill (`#F0100010` ARGB).
 pub const TOOLTIP_BG: u32 = 0x100010F0u32
@@ -479,18 +478,54 @@ priv fn record_item_icon_key(mut ctx: UiContext, item_key: u64, slot_idx: u16) {
     bump_item_icon_mutation_seq(mut ctx)
 }
 
-priv fn reset_sprite_atlas(mut ctx: UiContext) {
-    ctx.sprite_map.clear()
-    ctx.sprite_entries.clear()
-    ctx.shelf_a_x = 1024u16
-    ctx.shelf_a_y = 0u16
-    ctx.shelf_a_row_h = 0u16
-    ctx.shelf_b_x = 0u16
-    ctx.shelf_b_y = 1024u16
-    ctx.shelf_b_row_h = 0u16
+priv fn clear_pending_item_uploads(mut ctx: UiContext) {
     ctx.item_pending_uploads.clear()
     ctx.item_pending_layers.clear()
     ctx.item_pending_slots.clear()
+}
+
+priv fn reset_sprite_atlas(mut ctx: UiContext) {
+    ctx.sprite_map.clear()
+    ctx.sprite_entries.clear()
+    ctx.sprite_miss_set.clear()
+    ctx.sprite_shelf_x = [0u16; 16]
+    ctx.sprite_shelf_y = [0u16; 16]
+    ctx.sprite_shelf_row_h = [0u16; 16]
+    ctx.sprite_max_layer = 0u8
+    ctx.sprite_pending_uploads.clear()
+    ctx.sprite_pending_layers.clear()
+    ctx.sprite_array_cpu_layers.clear()
+    if ctx.sprite_array_tex != 0u32 {
+        ctx.retired_sprite_array_tex = ctx.sprite_array_tex
+        ctx.sprite_array_tex = 0u32
+    }
+    ctx.sprite_array_alloc_layers = 0i32
+    ctx.last_bound_sprite_array_tex = 0u32
+}
+
+/// Clears all packed GUI sprites, pending sprite uploads, CPU shadow layers, and
+/// cached sprite misses from `ctx`, retiring any owned `uSpriteArray` GPU handle for
+/// deletion on the next flush or teardown.
+pub fn reset_sprites(mut ctx: UiContext) {
+    reset_sprite_atlas(mut ctx)
+}
+
+/// Returns `true` when `sprite_key` is recorded in `ctx`'s negative lookup cache.
+pub fn sprite_is_missing(ctx: UiContext, sprite_key: u64) -> bool {
+    sprite_key != 0u64 && ctx.sprite_miss_set.contains(sprite_key)
+}
+
+/// Records `sprite_key` in `ctx`'s negative lookup cache so callers do not re-probe
+/// absent or invalid sprite assets on subsequent frames.
+pub fn sprite_mark_missing(mut ctx: UiContext, sprite_key: u64) {
+    if sprite_key != 0u64 {
+        let _: bool = ctx.sprite_miss_set.insert(sprite_key)
+    }
+}
+
+/// Clears `ctx`'s negative sprite lookup cache without evicting already-packed sprites.
+pub fn clear_sprite_misses(mut ctx: UiContext) {
+    ctx.sprite_miss_set.clear()
 }
 
 priv fn ensure_owned_item_atlas_logical(mut ctx: UiContext) {
@@ -506,7 +541,7 @@ priv fn ensure_owned_item_atlas_logical(mut ctx: UiContext) {
         if had_external {
             clear_icon_cache(mut ctx)
             clear_item_icon_uv_layers(mut ctx)
-            reset_sprite_atlas(mut ctx)
+            clear_pending_item_uploads(mut ctx)
         }
     }
 }
@@ -528,7 +563,7 @@ pub fn set_item_tex(mut ctx: UiContext, tex: u32, gen: u32) {
     if gen != ctx.item_sheet_gen {
         ctx.item_sheet_gen = gen
         clear_icon_cache(mut ctx)
-        reset_sprite_atlas(mut ctx)
+        clear_pending_item_uploads(mut ctx)
     }
 }
 
@@ -565,9 +600,14 @@ pub fn has_packed_sprites(ctx: UiContext) -> bool {
     ctx.sprite_entries.len() > 0u64
 }
 
-/// Returns `true` when `ctx` has queued item icon or GUI sprite uploads awaiting GPU flush.
+/// Returns `true` when `ctx` has queued item icon uploads awaiting GPU flush.
 pub fn has_pending_item_uploads(ctx: UiContext) -> bool {
     ctx.item_pending_uploads.len() > 0u64
+}
+
+/// Returns `true` when `ctx` has queued GUI sprite uploads awaiting GPU flush.
+pub fn has_pending_sprite_uploads(ctx: UiContext) -> bool {
+    ctx.sprite_pending_uploads.len() > 0u64
 }
 
 /// Returns all live `(item_key, slot_idx)` pairs currently registered in `ctx.icon_slots`.
@@ -761,19 +801,26 @@ priv fn try_alloc_shelf(
     .Some((px, py))
 }
 
-priv fn alloc_sprite_rect(mut ctx: UiContext, w: u16, h: u16) -> Option<(u16, u16)> {
-    let prefer_b: bool = w >= 128u16 || h >= 128u16
-    if prefer_b {
-        if try_alloc_shelf(mut ctx.shelf_b_x, mut ctx.shelf_b_y, mut ctx.shelf_b_row_h, 0u16, 2048u16, 2048u16, w, h) is .Some(pos) {
-            return .Some(pos)
+priv fn alloc_sprite_rect(mut ctx: UiContext, w: u16, h: u16) -> Option<(u8, u16, u16)> {
+    let dim: u16 = SPRITE_ATLAS_DIM.to_u16()
+    let l: u64 = 0u64
+    while l < SPRITE_ATLAS_MAX_LAYERS_U64 {
+        let cx: u16 = ctx.sprite_shelf_x[l]
+        let cy: u16 = ctx.sprite_shelf_y[l]
+        let rh: u16 = ctx.sprite_shelf_row_h[l]
+        if try_alloc_shelf(mut cx, mut cy, mut rh, 0u16, dim, dim, w, h) is .Some(pos) {
+            ctx.sprite_shelf_x[l] = cx
+            ctx.sprite_shelf_y[l] = cy
+            ctx.sprite_shelf_row_h[l] = rh
+            let layer: u8 = l.to_u8()
+            if layer > ctx.sprite_max_layer {
+                ctx.sprite_max_layer = layer
+            }
+            return .Some((layer, pos.0, pos.1))
         }
-        try_alloc_shelf(mut ctx.shelf_a_x, mut ctx.shelf_a_y, mut ctx.shelf_a_row_h, 1024u16, 2048u16, 1024u16, w, h)
-    } else {
-        if try_alloc_shelf(mut ctx.shelf_a_x, mut ctx.shelf_a_y, mut ctx.shelf_a_row_h, 1024u16, 2048u16, 1024u16, w, h) is .Some(pos) {
-            return .Some(pos)
-        }
-        try_alloc_shelf(mut ctx.shelf_b_x, mut ctx.shelf_b_y, mut ctx.shelf_b_row_h, 0u16, 2048u16, 2048u16, w, h)
+        l += 1u64
     }
+    .None
 }
 
 priv fn copy_rgba8_exact(rgba: [u8], w: u32, h: u32) -> Vec<u8> {
@@ -787,43 +834,45 @@ priv fn copy_rgba8_exact(rgba: [u8], w: u32, h: u32) -> Vec<u8> {
     out.into_vec()
 }
 
-/// Shelf-packs an RGBA8 sprite sheet (`w x h`, up to `2048x1024`) into the owned
-/// `2048x2048` `uItem` atlas outside the top-left `1024x1024` item icon region,
-/// and queues its upload for `flush_gpu`. Returns `true` if packed (or already present
-/// with identical dimensions), or `false` on invalid input or atlas exhaustion.
+/// Shelf-packs an RGBA8 sprite sheet (`w x h`, up to `2048x2048`) into the dedicated
+/// multi-layer `uSpriteArray` atlas (independent of `uItem` / `uItemArray`), and
+/// queues its upload for `flush_gpu_gl` / `flush_gpu`. Returns `true` if packed (or
+/// already present with identical dimensions), or `false` on invalid input or atlas exhaustion.
 pub fn queue_sprite_rgba8(mut ctx: UiContext, sprite_key: u64, rgba: [u8], w: u32, h: u32) -> bool {
-    if sprite_key == 0u64 || w == 0u32 || h == 0u32 || w > 2048u32 || h > 1024u32 {
+    let max_dim: u32 = SPRITE_ATLAS_DIM.to_u32()
+    if sprite_key == 0u64 || w == 0u32 || h == 0u32 || w > max_dim || h > max_dim {
         return false
     }
     if rgba.len() < w.to_u64() * h.to_u64() * 4u64 {
         return false
     }
-    ensure_owned_item_atlas_logical(mut ctx)
     let wu16: u16 = w.to_u16()
     let hu16: u16 = h.to_u16()
     if ctx.sprite_map.lookup(sprite_key) is .Some(existing_idx) {
         let cur: SpriteEntry = ctx.sprite_entries[existing_idx.to_u64()]
         if cur.w == wu16 && cur.h == hu16 {
+            let _: bool = ctx.sprite_miss_set.remove(sprite_key)
             return true
         }
         if alloc_sprite_rect(mut ctx, wu16, hu16) is .Some(pos) {
             let pixels: Vec<u8> = copy_rgba8_exact(rgba, w, h)
             ctx.sprite_entries[existing_idx.to_u64()] = SpriteEntry {
                 key: sprite_key
-                x: pos.0
-                y: pos.1
+                layer: pos.0
+                x: pos.1
+                y: pos.2
                 w: wu16
                 h: hu16
             }
-            ctx.item_pending_uploads.push(PendingTexUpload {
-                x: pos.0.to_i32()
-                y: pos.1.to_i32()
+            ctx.sprite_pending_uploads.push(PendingTexUpload {
+                x: pos.1.to_i32()
+                y: pos.2.to_i32()
                 w: w.to_i32()
                 h: h.to_i32()
                 pixels: move pixels
             })
-            ctx.item_pending_layers.push(0u8)
-            ctx.item_pending_slots.push(ITEM_PENDING_SLOT_SPRITE)
+            ctx.sprite_pending_layers.push(pos.0)
+            let _: bool = ctx.sprite_miss_set.remove(sprite_key)
             return true
         }
         return false
@@ -832,22 +881,23 @@ pub fn queue_sprite_rgba8(mut ctx: UiContext, sprite_key: u64, rgba: [u8], w: u3
         let idx: u32 = ctx.sprite_entries.len().to_u32()
         ctx.sprite_entries.push(SpriteEntry {
             key: sprite_key
-            x: pos.0
-            y: pos.1
+            layer: pos.0
+            x: pos.1
+            y: pos.2
             w: wu16
             h: hu16
         })
         ctx.sprite_map.insert(sprite_key, idx)
         let pixels: Vec<u8> = copy_rgba8_exact(rgba, w, h)
-        ctx.item_pending_uploads.push(PendingTexUpload {
-            x: pos.0.to_i32()
-            y: pos.1.to_i32()
+        ctx.sprite_pending_uploads.push(PendingTexUpload {
+            x: pos.1.to_i32()
+            y: pos.2.to_i32()
             w: w.to_i32()
             h: h.to_i32()
             pixels: move pixels
         })
-        ctx.item_pending_layers.push(0u8)
-        ctx.item_pending_slots.push(ITEM_PENDING_SLOT_SPRITE)
+        ctx.sprite_pending_layers.push(pos.0)
+        let _: bool = ctx.sprite_miss_set.remove(sprite_key)
         true
     } else {
         false
@@ -902,9 +952,9 @@ pub fn draw_sprite_subrect(
     }
     let bx: f32 = entry.x.to_f32()
     let by: f32 = entry.y.to_f32()
-    let tw: i32 = if ctx.item_tex_w > 0i32 { ctx.item_tex_w } else { OWNED_ITEM_ATLAS_DIM }
-    let th: i32 = if ctx.item_tex_h > 0i32 { ctx.item_tex_h } else { OWNED_ITEM_ATLAS_DIM }
-    emit_inst(
+    let tw: i32 = SPRITE_ATLAS_DIM
+    let th: i32 = SPRITE_ATLAS_DIM
+    emit_inst_layer(
         mut ctx,
         UiInstance {
             x: sr.x
@@ -921,11 +971,12 @@ pub fn draw_sprite_subrect(
             clip_idx: ctx.current_clip
             flags: FLAG_ITEM_TEX
             rgba1: 0u32
-            aux0: 0u8
-            aux1: 0u8
+            aux0: entry.layer
+            aux1: ITEM_AUX1_SPRITE_ARRAY
             aux2: 0u8
             aux3: 0u8
         },
+        entry.layer,
     )
     true
 }

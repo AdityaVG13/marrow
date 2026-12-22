@@ -749,7 +749,7 @@ test "owned uItem atlas icon scaling sprite shelf packing and subrect uv" {
     assert queue_item_icon_rgba8(mut ctx, 1u64, empty_buf, 16u32, 16u32) == -1i32
     assert !queue_sprite_rgba8(mut ctx, 0u64, empty_buf, 1u32, 1u32)
     assert !queue_sprite_rgba8(mut ctx, 1u64, empty_buf, 2049u32, 16u32)
-    assert !queue_sprite_rgba8(mut ctx, 1u64, empty_buf, 16u32, 1025u32)
+    assert !queue_sprite_rgba8(mut ctx, 1u64, empty_buf, 16u32, 2049u32)
     assert !queue_sprite_rgba8(mut ctx, 1u64, empty_buf, 16u32, 16u32)
     assert !draw_sprite_subrect(mut ctx, 999u64, 0.0f32, 0.0f32, 8.0f32, 8.0f32, marrow.rect(0.0f32, 0.0f32, 8.0f32, 8.0f32), 0xFFFFFFFFu32)
 
@@ -810,25 +810,25 @@ test "owned uItem atlas icon scaling sprite shelf packing and subrect uv" {
         gi += 1u64
     }
     assert queue_sprite_rgba8(mut ctx, 2000u64, std.Vec.view_of(icon16), 16u32, 16u32)
-    // All 33 packed sprites stay outside top-left 1024x1024 and pairwise disjoint.
+    // All 33 packed sprites stay within 2048x2048 and pairwise disjoint on each layer.
     assert ctx.sprite_entries.len() == 33u64
     let ei: u64 = 0u64
     while ei < 33u64 {
         let a: SpriteEntry = ctx.sprite_entries[ei]
+        assert a.layer.to_i32() < SPRITE_ATLAS_MAX_LAYERS
         assert a.x.to_u32() + a.w.to_u32() <= 2048u32
         assert a.y.to_u32() + a.h.to_u32() <= 2048u32
-        assert !(a.x < 1024u16 && a.y < 1024u16)
         let ej: u64 = ei + 1u64
         while ej < 33u64 {
             let b: SpriteEntry = ctx.sprite_entries[ej]
-            let sep: bool = (a.x + a.w <= b.x) || (b.x + b.w <= a.x) || (a.y + a.h <= b.y) || (b.y + b.h <= a.y)
+            let sep: bool = (a.layer != b.layer) || (a.x + a.w <= b.x) || (b.x + b.w <= a.x) || (a.y + a.h <= b.y) || (b.y + b.h <= a.y)
             assert sep
             ej += 1u64
         }
         ei += 1u64
     }
 
-    // draw_sprite_subrect emits 1 snapped FLAG_ITEM_TEX quad with exact normalized u16 UVs.
+    // draw_sprite_subrect emits 1 snapped FLAG_ITEM_TEX quad selecting uSpriteArray with exact normalized u16 UVs.
     let e0: SpriteEntry = ctx.sprite_entries[0u64]
     begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
     assert draw_sprite_subrect(mut ctx, 1000u64, 10.0f32, 20.0f32, 32.0f32, 48.0f32, marrow.rect(5.4f32, 6.6f32, 32.0f32, 48.0f32), 0xFFFFFFFFu32)
@@ -836,6 +836,8 @@ test "owned uItem atlas icon scaling sprite shelf packing and subrect uv" {
     assemble_layers(mut ctx)
     let raw_sp: [u8] = ctx.inst_bytes.view_of()
     assert raw_sp[31u64] == FLAG_ITEM_TEX
+    assert raw_sp[36u64] == e0.layer
+    assert raw_sp[37u64] == ITEM_AUX1_SPRITE_ARRAY
     assert wire.get_f32_le(raw_sp, 0u64) == 5.0f32
     assert wire.get_f32_le(raw_sp, 4u64) == 7.0f32
     assert wire.get_f32_le(raw_sp, 8u64) == 32.0f32
@@ -845,9 +847,14 @@ test "owned uItem atlas icon scaling sprite shelf packing and subrect uv" {
     assert wire.get_u16_le(raw_sp, 20u64) == norm_uv_u16(e0.x.to_u32() + 42u32, 2048u32)
     assert wire.get_u16_le(raw_sp, 22u64) == norm_uv_u16(e0.y.to_u32() + 68u32, 2048u32)
 
-    // Rebinding external texture resets ownership and 1024x1024 dimensions.
+    // Rebinding external texture resets item ownership/dimensions without wiping uSpriteArray sprites.
     set_item_tex(mut ctx, 77u32, 5u32)
     assert !ctx.item_tex_owned && ctx.item_tex == 77u32 && ctx.item_tex_w == 1024i32 && ctx.item_tex_h == 1024i32
+    assert has_packed_sprites(ctx) && ctx.sprite_entries.len() == 33u64
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert draw_sprite_subrect(mut ctx, 1000u64, 10.0f32, 20.0f32, 32.0f32, 48.0f32, marrow.rect(0.0f32, 0.0f32, 32.0f32, 48.0f32), 0xFFFFFFFFu32)
+    assemble_layers(mut ctx)
+    assert wire.get_u16_le(ctx.inst_bytes.view_of(), 20u64) == norm_uv_u16(e0.x.to_u32() + 42u32, 2048u32)
 }
 
 test "subpixel snap fixes strikethrough tiled rect ulp and slot badge" {
@@ -1290,4 +1297,61 @@ test "tooltip flips left of right-side exclusion rect without affecting exclusio
     assert right_panel_exclusion_x(ctx) == 1020i32
     register_exclusion(mut ctx, marrow.rect(980.9f32, 200.0f32, 290.0f32, 300.0f32))
     assert right_panel_exclusion_x(ctx) == 980i32
+}
+
+test "sprite array packs across multiple layers and survives item atlas switches" {
+    let ctx: UiContext = UiContext.new()
+    let sheet256: Vec<u8> = Vec.filled<u8>(256u64 * 256u64 * 4u64, 0xCCu8)
+
+    // Layer 0 fits 64 (8x8) 256x256 sheets; sheet 64 spills onto layer 1.
+    let i: u64 = 0u64
+    while i < 65u64 {
+        assert queue_sprite_rgba8(mut ctx, 5000u64 + i, std.Vec.view_of(sheet256), 256u32, 256u32)
+        i += 1u64
+    }
+    assert !ctx.item_tex_owned
+    assert !has_pending_item_uploads(ctx)
+    assert has_pending_sprite_uploads(ctx)
+    assert ctx.sprite_entries.len() == 65u64
+    assert ctx.sprite_entries[0u64].layer == 0u8
+    assert ctx.sprite_entries[63u64].layer == 0u8
+    assert ctx.sprite_entries[64u64].layer == 1u8
+    assert ctx.sprite_entries[64u64].x == 0u16 && ctx.sprite_entries[64u64].y == 0u16
+
+    // Sprites survive set_item_array_tex and set_item_tex generation bumps and ensure_owned_item_atlas_logical.
+    set_item_array_tex(mut ctx, 42u32, 1u32)
+    set_item_array_tex(mut ctx, 43u32, 2u32)
+    let px: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
+    assert queue_item_icon_rgba8(mut ctx, 99u64, px, 1u32, 1u32) == 0i32
+    set_item_tex(mut ctx, 88u32, 3u32)
+    assert ctx.sprite_entries.len() == 65u64
+    assert has_pending_sprite_uploads(ctx)
+
+    // draw_sprite_subrect on layer 1 emits FLAG_ITEM_TEX, aux0 = 1, aux1 = ITEM_AUX1_SPRITE_ARRAY, and 48B tex_layer = 1.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert draw_sprite_subrect(mut ctx, 5064u64, 4.0f32, 8.0f32, 16.0f32, 32.0f32, marrow.rect(10.0f32, 20.0f32, 16.0f32, 32.0f32), 0xFFFFFFFFu32)
+    assert !has_pending_item_draws(ctx)
+    assemble_layers(mut ctx)
+    let raw40: [u8] = ctx.inst_bytes.view_of()
+    assert raw40[31u64] == FLAG_ITEM_TEX
+    assert raw40[36u64] == 1u8
+    assert raw40[37u64] == ITEM_AUX1_SPRITE_ARRAY
+    assemble_layers_48(mut ctx)
+    let raw48: [u8] = ctx.inst_bytes_48.view_of()
+    assert raw48[30u64] == 1u8
+    assert raw48[31u64] == FLAG_ITEM_TEX
+    assert raw48[36u64] == 1u8
+    assert raw48[37u64] == ITEM_AUX1_SPRITE_ARRAY
+
+    // Negative miss cache and reset_sprites.
+    assert !sprite_is_missing(ctx, 7777u64)
+    sprite_mark_missing(mut ctx, 7777u64)
+    assert sprite_is_missing(ctx, 7777u64)
+    assert queue_sprite_rgba8(mut ctx, 7777u64, px, 1u32, 1u32)
+    assert !sprite_is_missing(ctx, 7777u64)
+    sprite_mark_missing(mut ctx, 8888u64)
+    reset_sprites(mut ctx)
+    assert !has_packed_sprites(ctx)
+    assert !has_pending_sprite_uploads(ctx)
+    assert !sprite_is_missing(ctx, 8888u64)
 }

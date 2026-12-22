@@ -4036,6 +4036,7 @@ priv fn clear_clot_slot_state(mut core: RuntimeCore, slot: u32) needs { sys.SysC
         let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
         ui.clear_icon_cache(mut ctx)
         ui.clear_item_icon_uv_layers(mut ctx)
+        ui.reset_sprites(mut ctx)
         std.hot.box_put<ui.UiContext>(uh, move ctx)
     }
     core.ui_icons_dirty = true
@@ -4066,7 +4067,8 @@ priv fn read_abi_bytes_capped(ptr: u64, len: u64, cap: u64) -> Vec<u8> needs { s
 }
 priv const MC_FONT_DEFAULT_VFS_PATH: str = "assets/minecraft/font/default.json"
 priv const UI_PRELOAD_MAX_ICONS: u32 = ui.UI_PRELOAD_MAX_ICONS
-priv const UI_PRELOAD_MAX_SPRITES: u32 = 128u32
+priv const UI_PRELOAD_MAX_SPRITES: u32 = 2048u32
+priv const UI_LAZY_SPRITE_MAX_PNG_BYTES: u64 = 4_194_304u64
 priv const UI_PRELOAD_MAX_PNG_BYTES: u64 = 262_144u64
 priv const UI_PRELOAD_MAX_JAR_BYTES: u64 = 536_870_912u64
 priv const UI_PRELOAD_MAX_ZIP_ENTRIES: u32 = 65_534u32
@@ -4709,6 +4711,7 @@ priv struct SlotAtlas {
     priv sprite_paths: Vec<str>
     priv sprite_rects: Vec<AtlasSpriteRect>
     priv sprite_index: Map<str, u64>
+    priv sprite_key_index: Map<u64, u64>
 }
 
 priv fn slot_atlas_new() -> SlotAtlas {
@@ -4720,6 +4723,7 @@ priv fn slot_atlas_new() -> SlotAtlas {
         sprite_paths: Vec.new<str>()
         sprite_rects: Vec.new<AtlasSpriteRect>()
         sprite_index: Map.new<str, u64>()
+        sprite_key_index: Map.new<u64, u64>()
     }
 }
 
@@ -4917,7 +4921,11 @@ priv fn atlas_parse_manifest_bytes(mut slot: SlotAtlas, raw: [u8]) fails { std.j
                         if atlas_parse_sprite_entry(el) is .Some((path, rect)) {
                             if !slot.sprite_index.contains_str(path) {
                                 let ridx: u64 = slot.sprite_rects.len()
+                                let key_hash: u64 = std.hash.xxh64(path, 0u64)
                                 slot.sprite_index.insert(path.clone(), ridx)
+                                if key_hash != 0u64 {
+                                    slot.sprite_key_index.insert(key_hash, ridx)
+                                }
                                 slot.sprite_paths.push(move path)
                                 slot.sprite_rects.push(rect)
                             }
@@ -4962,6 +4970,7 @@ priv fn atlas_load_manifest(mut slot: SlotAtlas, clot_addr: u64, clot_len: u64) 
             slot.sprite_paths.clear()
             slot.sprite_rects.clear()
             slot.sprite_index.clear()
+            slot.sprite_key_index.clear()
         },
     }
 }
@@ -5058,6 +5067,37 @@ priv fn atlas_cache_read_sprite(
         if addr != 0u64 && len != 0u64 {
             atlas_load_manifest(mut cache.slots[s], addr, len)
             if cache.slots[s].sprite_index.lookup_str(vfs_path) is .Some(ridx) {
+                let rect: AtlasSpriteRect = cache.slots[s].sprite_rects[ridx]
+                let pidx: u64 = rect.page.to_u64()
+                if atlas_ensure_slot_page(mut cache.slots[s], mut cache.decode_count, addr, len, pidx) {
+                    if atlas_slice_rgba8(cache.slots[s].page_images[pidx], rect.x, rect.y, rect.w, rect.h) is .Some(img) {
+                        return .Some(move img)
+                    }
+                }
+            }
+        }
+        s += 1u64
+    }
+    .None
+}
+
+priv fn atlas_cache_read_sprite_by_key(
+    mut cache: SlotAtlasCache,
+    addrs: [u64; 16],
+    lens: [u64; 16],
+    sprite_key: u64,
+) -> Option<image.RgbaImage> needs { sys.SysC } {
+    if sprite_key == 0u64 {
+        return .None
+    }
+    atlas_cache_ensure_slots(mut cache)
+    let s: u64 = 0u64
+    while s < MAX_MMAP_SLOTS.to_u64() {
+        let addr: u64 = addrs[s]
+        let len: u64 = lens[s]
+        if addr != 0u64 && len != 0u64 {
+            atlas_load_manifest(mut cache.slots[s], addr, len)
+            if cache.slots[s].sprite_key_index.lookup(sprite_key) is .Some(ridx) {
                 let rect: AtlasSpriteRect = cache.slots[s].sprite_rects[ridx]
                 let pidx: u64 = rect.page.to_u64()
                 if atlas_ensure_slot_page(mut cache.slots[s], mut cache.decode_count, addr, len, pidx) {
@@ -5263,7 +5303,10 @@ priv fn is_extra_gui_sprite_path(p: str) -> bool {
     p.starts_with("assets/enderio/textures/gui/")
         || p.starts_with("assets/refinedstorage/textures/gui/")
         || p.starts_with("assets/mekanism/textures/gui/sprites/")
+        || p.starts_with("assets/mekanismgenerators/textures/gui/sprites/")
         || p.starts_with("assets/jei/textures/gui/sprites/")
+        || p.starts_with("assets/jei/textures/jei/")
+        || p.starts_with("assets/laserio/textures/gui/")
 }
 
 priv fn ui_preload_icon_limit() -> u32 {
@@ -5685,7 +5728,8 @@ pub fn preload_ui_icons(mut core: RuntimeCore, mut ctx: ui.UiContext) needs { sy
     if jar_arch is .Some(arch) && icon_count < max_icons {
         preload_vanilla_jar_scan(mut ctx, jar_raw, arch, mut icon_count, max_icons)
     }
-    if core.gl_ready && !ctx.use_48b_gpu && (icon_count > 0u32 || sprite_count > 0u32) {
+    let _preloaded_sprites: u32 = sprite_count
+    if core.gl_ready && !ctx.use_48b_gpu && icon_count > 0u32 {
         let _atlas_ok: bool = ui.ensure_owned_item_atlas(mut ctx)
     }
 }
@@ -5808,7 +5852,22 @@ priv fn mount_clot_core(mut core: RuntimeCore, slot: u32, path_bytes: [u8]) -> i
     if slot == 0u32 {
         core.clot_path = move pstr
     }
+    let prev_slot_addr: u64 = core.clot_addrs[idx]
+    let prev_slot_len: u64 = core.clot_lens[idx]
+    let prev_slot_gen: u64 = core.clot_gens[idx]
     set_clot_slot_with_gen(mut core, slot, addr, len, gen)
+    if prev_slot_addr != addr || prev_slot_len != len || prev_slot_gen != gen {
+        let uh_m: u64 = ui_handle()
+        if uh_m != 0u64 {
+            let ctx_m: ui.UiContext = std.hot.box_take<ui.UiContext>(uh_m)
+            if prev_slot_addr != 0u64 {
+                ui.reset_sprites(mut ctx_m)
+            } else {
+                ui.clear_sprite_misses(mut ctx_m)
+            }
+            std.hot.box_put<ui.UiContext>(uh_m, move ctx_m)
+        }
+    }
     core.ui_icons_dirty = true
     sz
 }
@@ -6287,6 +6346,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
         sys.SysC.msys_gl_shutdown()
     } else {
         rt_gl_aux_reset_offline()
+        ui.reset_sprites(mut ctx)
         gpu.BeamRenderer.clear(mut core.beams)
         gpu.BeamRenderer.clear(mut core.beams_alpha)
         gpu.MeshRenderer.clear(mut core.meshes)
