@@ -2,6 +2,68 @@ namespace zip
 
 // EOCD scanner, Central Directory parser, and bounded ZIP entry extractor.
 
+@derive(Copy, Eq)
+priv struct LocalSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+priv fn span_lt(a: LocalSpan, b: LocalSpan) -> bool {
+    a.start < b.start || (a.start == b.start && a.end < b.end)
+}
+
+priv fn sift_down_spans(mut spans: Vec<LocalSpan>, start: u64, end: u64) {
+    let root: u64 = start
+    loop {
+        let left: u64 = root * 2u64 + 1u64
+        if left >= end {
+            return
+        }
+        let swap_idx: u64 = root
+        if span_lt(spans[swap_idx], spans[left]) {
+            swap_idx = left
+        }
+        let right: u64 = left + 1u64
+        if right < end && span_lt(spans[swap_idx], spans[right]) {
+            swap_idx = right
+        }
+        if swap_idx == root {
+            return
+        }
+        let tmp: LocalSpan = spans[root]
+        spans[root] = spans[swap_idx]
+        spans[swap_idx] = tmp
+        root = swap_idx
+    }
+}
+
+priv fn sort_spans(mut spans: Vec<LocalSpan>) {
+    let n: u64 = spans.len()
+    if n < 2u64 {
+        return
+    }
+    let start: u64 = n / 2u64
+    loop {
+        start -= 1u64
+        sift_down_spans(mut spans, start, n)
+        if start == 0u64 {
+            break
+        }
+    }
+    let end: u64 = n - 1u64
+    while end > 0u64 {
+        let tmp: LocalSpan = spans[end]
+        spans[end] = spans[0u64]
+        spans[0u64] = tmp
+        sift_down_spans(mut spans, 0u64, end)
+        end -= 1u64
+    }
+}
+
+priv fn is_ntfs_like_os(ver_made_hi: u16) -> bool {
+    ver_made_hi == 0u16 || ver_made_hi == 10u16 || ver_made_hi == 11u16 || ver_made_hi == 14u16
+}
+
 priv fn find_eocd(raw: [u8]) -> u64 fails { ZipError } {
     let n: u64 = raw.len()
     if n < EOCD_MIN_LEN {
@@ -13,7 +75,7 @@ priv fn find_eocd(raw: [u8]) -> u64 fails { ZipError } {
     loop {
         if std.bytes.load_u32_le(raw, p) == SIG_EOCD {
             let comment_len: u64 = std.bytes.load_u16_le(raw, p + 20u64).to_u64()
-            if p + EOCD_MIN_LEN + comment_len == n {
+            if comment_len == n - p - EOCD_MIN_LEN {
                 return p
             }
         }
@@ -27,8 +89,9 @@ priv fn find_eocd(raw: [u8]) -> u64 fails { ZipError } {
 
 /// Parses a ZIP archive's End-of-Central-Directory and Central Directory headers.
 ///
-/// Scans backwards up to `65557` bytes for `0x06054B50`, rejects multi-disk archives and
-/// ZIP64 sentinels (`0xFFFF` / `0xFFFFFFFF`), checks that `entries.len() <= max_entries`,
+/// Scans backwards up to `65557` bytes for `0x06054B50`, rejects multi-disk archives,
+/// ZIP64 sentinels (`0xFFFF` / `0xFFFFFFFF`) and ZIP64 records, and overlapping local
+/// file records (in `O(n log n)` time), checks that `entries.len() <= max_entries`,
 /// verifies that the sum of declared uncompressed sizes does not exceed `max_total_uncomp`,
 /// and records `is_dir` and `is_symlink` on every entry.
 ///
@@ -72,8 +135,12 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
         fail .BadCentralDir
     }
     let cd_end: u64 = cd_off + cd_size
+    if eocd - cd_end >= 4u64 && std.bytes.load_u32_le(raw, cd_end) == SIG_ZIP64_EOCD {
+        fail .Zip64Unsupported
+    }
 
     let entries: Vec<ZipEntry> = Vec.with_capacity<ZipEntry>(count)
+    let spans: Vec<LocalSpan> = Vec.with_capacity<LocalSpan>(count)
     let total_comp: u64 = 0u64
     let total_uncomp: u64 = 0u64
     let cur: u64 = cd_off
@@ -86,6 +153,7 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
         if std.bytes.load_u32_le(raw, cur) != SIG_CD {
             fail .BadCentralDir
         }
+        let ver_made_by: u16 = std.bytes.load_u16_le(raw, cur + 4u64)
         let flags: u16 = std.bytes.load_u16_le(raw, cur + 8u64)
         let method: u16 = std.bytes.load_u16_le(raw, cur + 10u64)
         let crc: u32 = std.bytes.load_u32_le(raw, cur + 16u64)
@@ -126,6 +194,17 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
         if comp > cd_off - local_off - LOCAL_HDR_LEN {
             fail .BadCentralDir
         }
+        let span_end: u64 = if std.bytes.load_u32_le(raw, local_off) == SIG_LOCAL {
+            let l_name_len: u64 = std.bytes.load_u16_le(raw, local_off + 26u64).to_u64()
+            let l_extra_len: u64 = std.bytes.load_u16_le(raw, local_off + 28u64).to_u64()
+            let l_hdr_len: u64 = LOCAL_HDR_LEN + l_name_len + l_extra_len
+            if l_hdr_len > cd_off - local_off || comp > cd_off - local_off - l_hdr_len {
+                fail .BadLocalHeader
+            }
+            local_off + l_hdr_len + comp
+        } else {
+            local_off + LOCAL_HDR_LEN + comp
+        }
         if uncomp > max_total_uncomp || uncomp > max_total_uncomp - total_uncomp {
             fail .ZipBomb
         }
@@ -137,8 +216,11 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
 
         let name_off: u64 = cur + CD_HDR_LEN
         let is_dir: bool = name_len > 0u64 && raw[name_off + name_len - 1u64] == '/'
-        let is_symlink: bool = ((ext_attrs >> 16u32) & UNIX_MODE_MASK) == UNIX_MODE_SYMLINK
+        let is_unix_symlink: bool = ((ext_attrs >> 16u32) & UNIX_MODE_MASK) == UNIX_MODE_SYMLINK
+        let is_ntfs_reparse: bool = is_ntfs_like_os(ver_made_by >> 8u16) && (ext_attrs & NTFS_ATTR_REPARSE) != 0u32
+        let is_symlink: bool = is_unix_symlink || is_ntfs_reparse
 
+        spans.push(LocalSpan { start: local_off, end: span_end })
         entries.push(ZipEntry {
             name_off: name_off,
             name_len: name_len16.to_u32(),
@@ -158,6 +240,17 @@ pub fn open_zip(raw: [u8], max_entries: u32, max_total_uncomp: u64) -> ZipArchiv
 
     if cur != cd_end {
         fail .BadCentralDir
+    }
+
+    if count >= 2u64 {
+        sort_spans(mut spans)
+        let si: u64 = 1u64
+        while si < count {
+            if spans[si].start < spans[si - 1u64].end {
+                fail .BadLocalHeader
+            }
+            si += 1u64
+        }
     }
 
     ZipArchive {
@@ -225,11 +318,26 @@ pub fn read_entry(raw: [u8], e: ZipEntry, max_entry_bytes: u64, max_ratio: u32) 
     if !is_safe_rel_path(name) {
         fail .UnsafePath
     }
-    if e.is_symlink || ((e.ext_attrs >> 16u32) & UNIX_MODE_MASK) == UNIX_MODE_SYMLINK {
+    let unix_type: u32 = (e.ext_attrs >> 16u32) & UNIX_MODE_MASK
+    if e.is_symlink || unix_type == UNIX_MODE_SYMLINK {
         fail .SymlinkRejected
     }
-    if (e.flags & FLAG_ENCRYPTED) != 0u16 {
+    if unix_type != 0u32 && unix_type != UNIX_MODE_REG && unix_type != UNIX_MODE_DIR {
+        fail .BadCentralDir
+    }
+    if (e.flags & FLAG_UNSUPPORTED_MASK) != 0u16 {
         fail .UnsupportedMethod
+    }
+    if e.comp_size >= ZIP64_SENTINEL_U64
+        || e.uncomp_size >= ZIP64_SENTINEL_U64
+        || e.local_hdr_off >= ZIP64_SENTINEL_U64
+    {
+        fail .Zip64Unsupported
+    }
+    if name_len > 0u64 && name[name_len - 1u64] == '/'
+        && (e.uncomp_size != 0u64 || (e.method == METHOD_STORED && e.comp_size != 0u64))
+    {
+        fail .BadCentralDir
     }
     if e.uncomp_size > max_entry_bytes {
         fail .ZipBomb
@@ -251,7 +359,7 @@ pub fn read_entry(raw: [u8], e: ZipEntry, max_entry_bytes: u64, max_ratio: u32) 
     let l_name_len: u64 = std.bytes.load_u16_le(raw, loff + 26u64).to_u64()
     let l_extra_len: u64 = std.bytes.load_u16_le(raw, loff + 28u64).to_u64()
 
-    if (l_flags & FLAG_ENCRYPTED) != 0u16 {
+    if (l_flags & FLAG_UNSUPPORTED_MASK) != 0u16 {
         fail .UnsupportedMethod
     }
     if l_comp32 == ZIP64_SENTINEL_U32 || l_uncomp32 == ZIP64_SENTINEL_U32 {
@@ -260,8 +368,21 @@ pub fn read_entry(raw: [u8], e: ZipEntry, max_entry_bytes: u64, max_ratio: u32) 
     if l_method != e.method {
         fail .BadLocalHeader
     }
-    if (l_flags & FLAG_DATA_DESC) == 0u16 && (e.flags & FLAG_DATA_DESC) == 0u16 {
-        if l_crc != e.crc32 || l_comp32.to_u64() != e.comp_size || l_uncomp32.to_u64() != e.uncomp_size {
+    let l_has_dd: bool = (l_flags & FLAG_DATA_DESC) != 0u16
+    let c_has_dd: bool = (e.flags & FLAG_DATA_DESC) != 0u16
+    if l_has_dd != c_has_dd {
+        fail .BadLocalHeader
+    }
+    let l_matches_cd: bool = l_crc == e.crc32
+        && l_comp32.to_u64() == e.comp_size
+        && l_uncomp32.to_u64() == e.uncomp_size
+    if !l_has_dd {
+        if !l_matches_cd {
+            fail .BadLocalHeader
+        }
+    } else {
+        let l_zeroed: bool = l_crc == 0u32 && l_comp32 == 0u32 && l_uncomp32 == 0u32
+        if !l_zeroed && !l_matches_cd {
             fail .BadLocalHeader
         }
     }

@@ -22,6 +22,12 @@ priv const I64_MIN_MAG: u64 = 9223372036854775808u64
 /// Maximum positive `i64` (`2^63 - 1`), used for overflow-free decimal parsing.
 priv const I64_MAX_MAG: u64 = 9223372036854775807u64
 
+/// Maximum dot-separated nesting depth for a section name, key, or flattened `section.key`.
+priv const MAX_KEY_DEPTH: u64 = 64u64
+
+/// Maximum byte length for a section name, key, or flattened `section.key`.
+priv const MAX_KEY_LEN: u64 = 4096u64
+
 /// Ordering mode used when encoding a `BcfgDoc` to text.
 @derive(Copy, Eq)
 pub enum EncodeOrder {
@@ -561,6 +567,9 @@ priv fn is_valid_ident(raw: [u8], from: u64, to: u64) -> bool {
         if c == '=' || c == ':' || c == '"' || c == '[' || c == ']' || c == '\\' || c == '#' || c == ';' {
             return false
         }
+        if c == '/' && i + 1u64 < to && raw[i + 1u64] == '/' {
+            return false
+        }
         if c == '.' {
             if prev_dot {
                 return false
@@ -572,6 +581,34 @@ priv fn is_valid_ident(raw: [u8], from: u64, to: u64) -> bool {
         i += 1u64
     }
     true
+}
+
+/// Counts dot-separated segments in `raw[from..to]` (`0` when empty).
+priv fn ident_depth(raw: [u8], from: u64, to: u64) -> u64 {
+    if from >= to {
+        return 0u64
+    }
+    let depth: u64 = 1u64
+    let i = from
+    while i < to {
+        if raw[i] == '.' {
+            depth += 1u64
+        }
+        i += 1u64
+    }
+    depth
+}
+
+/// Returns `true` when `raw[from..to]` contains a NUL (`0x00`) byte.
+priv fn contains_nul(raw: [u8], from: u64, to: u64) -> bool {
+    let i = from
+    while i < to {
+        if raw[i] == 0u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Joins `section` and `raw_key` with `'.'` when `section` is non-empty.
@@ -629,6 +666,12 @@ priv fn parse_quoted_value(raw: [u8], v_from: u64, end: u64, line_no: u64) -> Re
             }
             i += 2u64
         } else {
+            if (c < 0x20u8 && c != '\t') || c == 0x7Fu8 {
+                return .Err(BcfgError {
+                    line: line_no
+                    msg: "unescaped control character in quoted string"
+                })
+            }
             out.push_byte(c)
             i += 1u64
         }
@@ -683,6 +726,18 @@ priv fn parse_line(mut doc: BcfgDoc, mut section: str, raw: [u8], line_from: u64
                 msg: "invalid section header name"
             })
         }
+        if s_to - s_from > MAX_KEY_LEN {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "section name exceeds maximum length"
+            })
+        }
+        if ident_depth(raw, s_from, s_to) > MAX_KEY_DEPTH {
+            return .Some(BcfgError {
+                line: line_no
+                msg: "section nesting depth exceeds limit"
+            })
+        }
         section = slice_to_str(raw, s_from, s_to)
         return .None
     }
@@ -715,6 +770,21 @@ priv fn parse_line(mut doc: BcfgDoc, mut section: str, raw: [u8], line_from: u64
             msg: "invalid key name"
         })
     }
+    let k_len = k_to - start
+    let sb: [u8] = section
+    if k_len > MAX_KEY_LEN || (sb.len() > 0u64 && sb.len() + 1u64 + k_len > MAX_KEY_LEN) {
+        return .Some(BcfgError {
+            line: line_no
+            msg: "key exceeds maximum length"
+        })
+    }
+    let total_depth = ident_depth(sb, 0u64, sb.len()) + ident_depth(raw, start, k_to)
+    if total_depth > MAX_KEY_DEPTH {
+        return .Some(BcfgError {
+            line: line_no
+            msg: "key nesting depth exceeds limit"
+        })
+    }
     let v_from = skip_hws_left(raw, sep + 1u64, end)
     let val: str = if v_from < end && raw[v_from] == '"' {
         match parse_quoted_value(raw, v_from, end, line_no) {
@@ -729,9 +799,8 @@ priv fn parse_line(mut doc: BcfgDoc, mut section: str, raw: [u8], line_from: u64
     .None
 }
 
-/// Shared streaming line loop backing both `parse` and `parse_strict`.
-priv fn parse_core(src: str, strict: bool) -> Result<BcfgDoc, BcfgError> {
-    let raw: [u8] = src
+/// Shared streaming line loop backing `parse`, `parse_strict`, `parse_bytes`, and `parse_bytes_strict`.
+priv fn parse_core_bytes(raw: [u8], strict: bool) -> Result<BcfgDoc, BcfgError> {
     let n = raw.len()
     let pos: u64 = 0u64
     if n >= 3u64 && raw[0u64] == 0xEFu8 && raw[1u64] == 0xBBu8 && raw[2u64] == 0xBFu8 {
@@ -752,6 +821,30 @@ priv fn parse_core(src: str, strict: bool) -> Result<BcfgDoc, BcfgError> {
         if line_to > line_from && raw[line_to - 1u64] == '\r' {
             line_to -= 1u64
         }
+        if !std.bytes.is_valid_utf8(raw[line_from..line_to]) {
+            let err = BcfgError {
+                line: line_no
+                msg: "invalid UTF-8 byte sequence"
+            }
+            if strict {
+                return .Err(err)
+            }
+            doc.warnings.push(err)
+            line_no += 1u64
+            continue
+        }
+        if contains_nul(raw, line_from, line_to) {
+            let err = BcfgError {
+                line: line_no
+                msg: "invalid NUL byte"
+            }
+            if strict {
+                return .Err(err)
+            }
+            doc.warnings.push(err)
+            line_no += 1u64
+            continue
+        }
         if parse_line(mut doc, mut section, raw, line_from, line_to, line_no) is .Some(err) {
             if strict {
                 return .Err(err)
@@ -768,17 +861,37 @@ priv fn parse_core(src: str, strict: bool) -> Result<BcfgDoc, BcfgError> {
 /// Malformed lines are skipped (leaving the active `[section]` unchanged) and recorded in
 /// `doc.warnings`. Strips a leading UTF-8 BOM and accepts both LF and CRLF line endings.
 pub fn parse(src: str) -> BcfgDoc {
-    match parse_core(src, false) {
-        .Ok(doc) => doc,
-        .Err(_) => BcfgDoc.new(),
-    }
+    let raw: [u8] = src
+    parse_bytes(raw)
 }
 
 /// Parses `.bcfg`, `.properties`, or `options.txt` text strictly, failing on the first bad line.
 ///
 /// Strips a leading UTF-8 BOM and accepts both LF and CRLF line endings.
 pub fn parse_strict(src: str) -> BcfgDoc fails { BcfgError } {
-    match parse_core(src, true) {
+    let raw: [u8] = src
+    parse_bytes_strict(raw)?
+}
+
+/// Parses raw `.bcfg`, `.properties`, or `options.txt` bytes leniently without panicking.
+///
+/// Lines containing invalid UTF-8 sequences, NUL bytes, or syntax errors are skipped (leaving
+/// the active `[section]` unchanged) and recorded in `doc.warnings` with 1-based line numbers.
+/// Strips a leading UTF-8 BOM and accepts both LF and CRLF line endings.
+pub fn parse_bytes(raw: [u8]) -> BcfgDoc {
+    match parse_core_bytes(raw, false) {
+        .Ok(doc) => doc,
+        .Err(_) => BcfgDoc.new(),
+    }
+}
+
+/// Parses raw `.bcfg`, `.properties`, or `options.txt` bytes strictly, failing on the first bad line.
+///
+/// Rejects invalid UTF-8 sequences (including truncated BOMs and invalid bytes inside comments),
+/// NUL bytes, unescaped control characters in quoted strings, and nesting beyond 64 segments or
+/// 4096 bytes. Strips a leading UTF-8 BOM and accepts both LF and CRLF line endings.
+pub fn parse_bytes_strict(raw: [u8]) -> BcfgDoc fails { BcfgError } {
+    match parse_core_bytes(raw, true) {
         .Ok(doc) => doc,
         .Err(err) => fail err,
     }

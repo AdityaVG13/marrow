@@ -7,6 +7,7 @@ namespace zip
 priv const SIG_LOCAL: u32 = 0x0403_4B50u32
 priv const SIG_CD: u32 = 0x0201_4B50u32
 priv const SIG_EOCD: u32 = 0x0605_4B50u32
+priv const SIG_ZIP64_EOCD: u32 = 0x0606_4B50u32
 priv const SIG_ZIP64_LOC: u32 = 0x0706_4B50u32
 
 priv const METHOD_STORED: u16 = 0u16
@@ -14,7 +15,11 @@ priv const METHOD_DEFLATE: u16 = 8u16
 
 priv const FLAG_ENCRYPTED: u16 = 0x0001u16
 priv const FLAG_DATA_DESC: u16 = 0x0008u16
+priv const FLAG_PATCHED: u16 = 0x0020u16
+priv const FLAG_STRONG_ENC: u16 = 0x0040u16
 priv const FLAG_UTF8: u16 = 0x0800u16
+priv const FLAG_MASKED_HDR: u16 = 0x2000u16
+priv const FLAG_UNSUPPORTED_MASK: u16 = FLAG_ENCRYPTED | FLAG_PATCHED | FLAG_STRONG_ENC | FLAG_MASKED_HDR
 
 priv const EOCD_MIN_LEN: u64 = 22u64
 priv const EOCD_MAX_COMMENT: u64 = 65535u64
@@ -31,7 +36,10 @@ priv const U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
 priv const MAX_DEFLATE_BLOCKS: u64 = 1_000_000u64
 priv const UNIX_MODE_MASK: u32 = 0xF000u32
+priv const UNIX_MODE_DIR: u32 = 0x4000u32
+priv const UNIX_MODE_REG: u32 = 0x8000u32
 priv const UNIX_MODE_SYMLINK: u32 = 0xA000u32
+priv const NTFS_ATTR_REPARSE: u32 = 0x0400u32
 priv const VERSION_MADE_BY_UNIX: u16 = 0x0314u16
 priv const VERSION_NEEDED_STORED: u16 = 10u16
 priv const VERSION_NEEDED_DEFLATE: u16 = 20u16
@@ -93,7 +101,7 @@ pub struct ZipEntry {
     pub ext_attrs: u32,
     /// True when the entry name ends with `/`.
     pub is_dir: bool,
-    /// True when the upper 16 bits of `ext_attrs` encode a Unix symlink (`0xA000`).
+    /// True when the entry encodes a Unix symlink (`0xA000`) or Windows/NTFS reparse point (`0x0400`).
     pub is_symlink: bool,
 }
 
@@ -105,10 +113,6 @@ pub struct ZipArchive {
     pub total_comp: u64,
     /// Sum of declared uncompressed payload sizes across all entries.
     pub total_uncomp: u64,
-}
-
-priv fn is_ascii_alpha(c: u8) -> bool {
-    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
 
 priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -154,9 +158,9 @@ priv fn bytes_cmp(a: [u8], b: [u8]) -> i32 {
 /// Returns `true` if `name` is a safe, canonical relative ZIP path.
 ///
 /// Rejects empty paths, leading `/` or `\`, any `\` separator, ASCII control bytes
-/// (`< 0x20`, including NUL), Windows drive prefixes (`C:`), empty interior segments
-/// (`a//b`), and any `.` or `..` path segment. A single trailing `/` is permitted for
-/// directory entries.
+/// (`< 0x20`, including NUL, and `0x7F` DEL), any `:` byte (Windows drive prefixes and
+/// alternate data streams), empty interior segments (`a//b`), and any `.` or `..` path
+/// segment. A single trailing `/` is permitted for directory entries.
 pub fn is_safe_rel_path(name: [u8]) -> bool {
     let n: u64 = name.len()
     if n == 0u64 {
@@ -165,14 +169,11 @@ pub fn is_safe_rel_path(name: [u8]) -> bool {
     if name[0u64] == '/' || name[0u64] == '\\' {
         return false
     }
-    if n >= 2u64 && is_ascii_alpha(name[0u64]) && name[1u64] == ':' {
-        return false
-    }
     let seg_start: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
         let c: u8 = name[i]
-        if c < 0x20u8 || c == '\\' {
+        if c < 0x20u8 || c == 0x7Fu8 || c == '\\' || c == ':' {
             return false
         }
         if c == '/' {

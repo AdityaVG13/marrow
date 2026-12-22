@@ -700,3 +700,203 @@ test "edge_cases_dir_cd_zip64_ratio_and_timestamps" {
     }
     assert t_read_err(raw, spoof, 8192u64, 1000u32) == .Some(ZipError.SymlinkRejected)
 }
+
+priv fn t_raw_two_entry_zip(
+    name1: [u8],
+    data1: [u8],
+    off1: u32,
+    name2: [u8],
+    data2: [u8],
+    off2: u32,
+    write_second_lfh: bool,
+) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let crc1: u32 = std.hash.crc32(data1)
+    let crc2: u32 = std.hash.crc32(data2)
+
+    out.push_u32_le(0x0403_4B50u32)
+    out.push_u16_le(10u16)
+    out.push_u16_le(0x0800u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(crc1)
+    out.push_u32_le(data1.len().to_u32())
+    out.push_u32_le(data1.len().to_u32())
+    out.push_u16_le(name1.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_bytes(name1)
+    if data1.len() > 0u64 {
+        out.push_bytes(data1)
+    }
+
+    if write_second_lfh {
+        out.push_u32_le(0x0403_4B50u32)
+        out.push_u16_le(10u16)
+        out.push_u16_le(0x0800u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u16_le(0u16)
+        out.push_u32_le(crc2)
+        out.push_u32_le(data2.len().to_u32())
+        out.push_u32_le(data2.len().to_u32())
+        out.push_u16_le(name2.len().to_u16())
+        out.push_u16_le(0u16)
+        out.push_bytes(name2)
+        if data2.len() > 0u64 {
+            out.push_bytes(data2)
+        }
+    }
+
+    let cd_off: u32 = out.len().to_u32()
+
+    out.push_u32_le(0x0201_4B50u32)
+    out.push_u16_le(0x0314u16)
+    out.push_u16_le(10u16)
+    out.push_u16_le(0x0800u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(crc1)
+    out.push_u32_le(data1.len().to_u32())
+    out.push_u32_le(data1.len().to_u32())
+    out.push_u16_le(name1.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0x81A4_0000u32)
+    out.push_u32_le(off1)
+    out.push_bytes(name1)
+
+    out.push_u32_le(0x0201_4B50u32)
+    out.push_u16_le(0x0314u16)
+    out.push_u16_le(10u16)
+    out.push_u16_le(0x0800u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(crc2)
+    out.push_u32_le(data2.len().to_u32())
+    out.push_u32_le(data2.len().to_u32())
+    out.push_u16_le(name2.len().to_u16())
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u32_le(0x81A4_0000u32)
+    out.push_u32_le(off2)
+    out.push_bytes(name2)
+
+    let cd_size: u32 = (out.len() - cd_off.to_u64()).to_u32()
+    out.push_u32_le(0x0605_4B50u32)
+    out.push_u16_le(0u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(2u16)
+    out.push_u16_le(2u16)
+    out.push_u32_le(cd_size)
+    out.push_u32_le(cd_off)
+    out.push_u16_le(0u16)
+    out.into_vec()
+}
+
+test "adversarial_zip_overlap_paths_flags_and_zip64" {
+    // DEL byte and colon (drive letter / ADS) anywhere in path are rejected.
+    assert !is_safe_rel_path(b"a\x7fb.txt")
+    assert !is_safe_rel_path(b"file.txt:stream")
+    assert !is_safe_rel_path(b"dir/C:foo")
+    assert !is_safe_rel_path(b":leading")
+    assert !is_safe_rel_path(b"a//")
+    assert !is_safe_rel_path(b"dir\\..\\sub")
+
+    let w: ZipWriter = ZipWriter.new()
+    assert t_add_err(mut w, "bad\x7f.txt", b"x", false) == .Some(ZipError.UnsafePath)
+    assert t_add_err(mut w, "file.txt:alt", b"x", false) == .Some(ZipError.UnsafePath)
+
+    // Backslash traversal in crafted archive rejected by read_entry.
+    let bs_z: Vec<u8> = t_raw_single_zip(b"sub\\out.txt", 0u16, 0u16, std.hash.crc32(b"x"), b"x", 1u32, 0x81A4_0000u32, [])
+    let bsa: ZipArchive = open_zip(bs_z.view_of(), 8u32, 4096u64)?
+    assert t_read_err(bs_z.view_of(), bsa.entries[0u64], 4096u64, 10u32) == .Some(ZipError.UnsafePath)
+
+    // Identical local_hdr_off across two CD entries (shared-payload overlap).
+    let dup_off: Vec<u8> = t_raw_two_entry_zip(b"a.txt", b"hello", 0u32, b"b.txt", b"hello", 0u32, false)
+    assert t_open_err(dup_off.view_of(), 8u32, 4096u64) == .Some(ZipError.BadLocalHeader)
+
+    // Partially overlapping local header (entry 2 starts inside entry 1's payload).
+    // Entry 1: 30 + 5 + 20 = 55 bytes; entry 2 starts at offset 35.
+    let payload20: Vec<u8> = Vec.filled<u8>(20u64, 'A')
+    let part_ov: Vec<u8> = t_raw_two_entry_zip(b"a.txt", payload20.view_of(), 0u32, b"b.txt", b"hi", 35u32, true)
+    assert t_open_err(part_ov.view_of(), 8u32, 4096u64) == .Some(ZipError.BadLocalHeader)
+
+    // Out-of-order CD entries pointing to overlapping local headers (tests sorting).
+    let rev_ov: Vec<u8> = t_raw_two_entry_zip(b"a.txt", payload20.view_of(), 35u32, b"b.txt", payload20.view_of(), 0u32, true)
+    assert t_open_err(rev_ov.view_of(), 8u32, 4096u64) == .Some(ZipError.BadLocalHeader)
+
+    // Valid out-of-order CD entries referencing disjoint local headers must still succeed.
+    let rev_ok: Vec<u8> = t_raw_two_entry_zip(b"b.txt", b"hi", 55u32, b"a.txt", payload20.view_of(), 0u32, true)
+    let roa: ZipArchive = open_zip(rev_ok.view_of(), 8u32, 4096u64)?
+    assert roa.entries.len() == 2u64
+
+    // Local header extra_len pushing entry into the next entry or Central Directory.
+    let lfh_ext: Vec<u8> = t_raw_single_zip(b"a.txt", 0u16, 0u16, std.hash.crc32(b"hi"), b"hi", 2u32, 0x81A4_0000u32, [])
+    lfh_ext[28u64] = 16u8
+    assert t_open_err(lfh_ext.view_of(), 8u32, 4096u64) == .Some(ZipError.BadLocalHeader)
+
+    // NTFS reparse point (version_made_by NTFS=10, ext_attrs bit 0x0400) flagged as symlink.
+    let ntfs: Vec<u8> = t_raw_single_zip(b"junc.txt", 0u16, 0u16, std.hash.crc32(b"x"), b"x", 1u32, 0x0400u32, [])
+    let cd_pos: u64 = 30u64 + 8u64 + 1u64
+    ntfs[cd_pos + 5u64] = 10u8
+    let na: ZipArchive = open_zip(ntfs.view_of(), 8u32, 4096u64)?
+    assert na.entries[0u64].is_symlink
+    assert t_read_err(ntfs.view_of(), na.entries[0u64], 4096u64, 10u32) == .Some(ZipError.SymlinkRejected)
+
+    // Unix FIFO special file mode (0x1000) rejected by read_entry.
+    let fifo: Vec<u8> = t_raw_single_zip(b"pipe", 0u16, 0u16, 0u32, [], 0u32, 0x11A4_0000u32, [])
+    let fa: ZipArchive = open_zip(fifo.view_of(), 8u32, 4096u64)?
+    assert t_read_err(fifo.view_of(), fa.entries[0u64], 4096u64, 10u32) == .Some(ZipError.BadCentralDir)
+
+    // Directory entry carrying non-zero stored payload rejected by read_entry.
+    let bad_dir: Vec<u8> = t_raw_single_zip(b"sub/", 0u16, 0u16, std.hash.crc32(b"x"), b"x", 1u32, 0x41ED_0010u32, [])
+    let bda: ZipArchive = open_zip(bad_dir.view_of(), 8u32, 4096u64)?
+    assert t_read_err(bad_dir.view_of(), bda.entries[0u64], 4096u64, 10u32) == .Some(ZipError.BadCentralDir)
+
+    // Strong encryption (bit 6), patched (bit 5), masked header (bit 13) rejected.
+    let strong: Vec<u8> = t_raw_single_zip(b"s.bin", 0u16, 0x0040u16, std.hash.crc32(b"x"), b"x", 1u32, 0x81A4_0000u32, [])
+    let sta: ZipArchive = open_zip(strong.view_of(), 8u32, 4096u64)?
+    assert t_read_err(strong.view_of(), sta.entries[0u64], 4096u64, 10u32) == .Some(ZipError.UnsupportedMethod)
+
+    let patched: Vec<u8> = t_raw_single_zip(b"p.bin", 0u16, 0x0020u16, std.hash.crc32(b"x"), b"x", 1u32, 0x81A4_0000u32, [])
+    let pa: ZipArchive = open_zip(patched.view_of(), 8u32, 4096u64)?
+    assert t_read_err(patched.view_of(), pa.entries[0u64], 4096u64, 10u32) == .Some(ZipError.UnsupportedMethod)
+
+    // Asymmetric data-descriptor flag (set only in LFH, not CD) rejected.
+    let asym: Vec<u8> = t_raw_single_zip(b"dd.txt", 0u16, 0x0800u16, std.hash.crc32(b"hi"), b"hi", 2u32, 0x81A4_0000u32, [])
+    asym[6u64] = asym[6u64] | 0x08u8
+    let aa: ZipArchive = open_zip(asym.view_of(), 8u32, 4096u64)?
+    assert t_read_err(asym.view_of(), aa.entries[0u64], 4096u64, 10u32) == .Some(ZipError.BadLocalHeader)
+
+    // Data-descriptor flag set in both, with mismatched non-zero LFH CRC, rejected.
+    let bad_dd: Vec<u8> = t_raw_single_zip(b"dd.txt", 0u16, 0x0808u16, std.hash.crc32(b"hi"), b"hi", 2u32, 0x81A4_0000u32, [])
+    bad_dd[14u64] = 0xAAu8
+    let bdda: ZipArchive = open_zip(bad_dd.view_of(), 8u32, 4096u64)?
+    assert t_read_err(bad_dd.view_of(), bdda.entries[0u64], 4096u64, 10u32) == .Some(ZipError.BadLocalHeader)
+
+    // ZIP64 EOCD record signature (0x06064B50) immediately after CD without locator.
+    let z64e: std.bytes.Bytes = std.bytes.Bytes.new()
+    z64e.push_u32_le(0x0606_4B50u32)
+    z64e.push_u32_le(0x0605_4B50u32)
+    let zp: u64 = 0u64
+    while zp < 18u64 {
+        z64e.push_byte(0u8)
+        zp += 1u64
+    }
+    assert t_open_err(z64e.view_of(), 8u32, 1024u64) == .Some(ZipError.Zip64Unsupported)
+
+    // EOCD truncated comment_len mismatch and CD size exceeding EOCD.
+    let base: Vec<u8> = t_raw_single_zip(b"a.txt", 0u16, 0u16, std.hash.crc32(b"hi"), b"hi", 2u32, 0x81A4_0000u32, b"12345")
+    assert t_open_err(base.view_of()[0u64..(base.len() - 1u64)], 8u32, 4096u64) == .Some(ZipError.BadEocd)
+    let bad_cd: Vec<u8> = t_raw_single_zip(b"a.txt", 0u16, 0u16, std.hash.crc32(b"hi"), b"hi", 2u32, 0x81A4_0000u32, [])
+    let eoff: u64 = bad_cd.len() - 22u64
+    bad_cd[eoff + 12u64] = bad_cd[eoff + 12u64] + 1u8
+    assert t_open_err(bad_cd.view_of(), 8u32, 4096u64) == .Some(ZipError.BadCentralDir)
+}

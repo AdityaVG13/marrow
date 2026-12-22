@@ -584,3 +584,128 @@ test "zero alloc scalar parsers budget" {
     )
     assert acc == 16u64 * (1u64 + 2u64 + 4u64 + 8u64 + 0xFFu64 + 0x44u64 + 0x55u64 + 0xCDu64 + 16u64 + 32u64)
 }
+
+priv fn must_fail_bytes_strict(raw: [u8]) -> BcfgError {
+    let res: Result<BcfgDoc, BcfgError> = try parse_bytes_strict(raw)
+    match res {
+        .Ok(_) => {
+            assert false
+            BcfgError { line: 0u64, msg: "" }
+        },
+        .Err(err) => err,
+    }
+}
+
+/// Builds a dotted key chain of `count` single-letter segments (`a.a....`).
+priv fn t_build_chain(count: u64) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < count {
+        if i > 0u64 {
+            out.push_byte('.')
+        }
+        out.push_byte('a')
+        i += 1u64
+    }
+    out
+}
+
+test "adversarial bcfg utf8 nul controls comments duplicates and deep nesting" {
+    // Invalid UTF-8 sequences rejected strictly with exact line numbers and skipped leniently.
+    assert must_fail_bytes_strict([0xEFu8, 0xBBu8]).line == 1u64
+    assert must_fail_bytes_strict([0xFFu8, 0xFEu8]).line == 1u64
+    assert must_fail_bytes_strict(b"ok = 1\nbad = \xC0\xAF\n").line == 2u64
+    assert must_fail_bytes_strict(b"ok = 1\n# bad comment \xED\xA0\x80\n").line == 2u64
+    assert must_fail_bytes_strict(b"ok = 1\nk = \"\xF4\x90\x80\x80\"\n").line == 2u64
+    let mixed_utf8: [u8] = b"a = 1\nb = \x80\nc = 3\n"
+    let len_utf8: BcfgDoc = parse_bytes(mixed_utf8)
+    assert len_utf8.len() == 2u64
+    assert len_utf8.get("a") == .Some("1")
+    assert len_utf8.get("c") == .Some("3")
+    assert len_utf8.warnings.len() == 1u64
+    assert len_utf8.warnings[0u64].line == 2u64
+
+    // Valid UTF-8 with BOM via parse_bytes_strict.
+    let valid_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    valid_b.push_byte(0xEFu8)
+    valid_b.push_byte(0xBBu8)
+    valid_b.push_byte(0xBFu8)
+    valid_b.push_str("greeting = \"caf\u{00E9}\"\n")
+    let ok_doc: BcfgDoc = parse_bytes_strict(valid_b.view_of())?
+    assert ok_doc.get("greeting") == .Some("caf\u{00E9}")
+
+    // NUL byte rejected anywhere on a line (value, key, comment).
+    assert must_fail_bytes_strict(b"k = a\x00b\n").line == 1u64
+    assert must_fail_bytes_strict(b"a = 1\n# comment\x00\n").line == 2u64
+
+    // Unescaped control characters and DEL inside quoted strings rejected; escaped forms allowed.
+    assert must_fail_bytes_strict(b"k = \"a\x01b\"").line == 1u64
+    assert must_fail_bytes_strict(b"k = \"a\x0bb\"").line == 1u64
+    assert must_fail_bytes_strict(b"k = \"a\rb\"").line == 1u64
+    assert must_fail_bytes_strict(b"k = \"a\x7fb\"").line == 1u64
+    assert must_parse_strict("k = \"a\\tb\\nc\\rd\\\\e\\\"f\"").get("k") == .Some("a\tb\nc\rd\\e\"f")
+    assert must_parse_strict("k = \"tab\tok\"").get("k") == .Some("tab\tok")
+
+    // Unterminated quotes and trailing slashes/comments.
+    assert must_fail_strict("k = \"abc\\\"").line == 1u64
+    assert must_parse_strict("k = \"abc\\\\\"#tight").get("k") == .Some("abc\\")
+    assert must_fail_strict("k = \"ok\" /not-a-comment").line == 1u64
+    assert must_fail_strict("k = \"ok\" /").line == 1u64
+    assert must_fail_strict("[sec] /bad").line == 1u64
+    assert must_fail_strict("a//b = 1").line == 1u64
+    assert must_fail_strict("[a//b]").line == 1u64
+
+    // Duplicate keys: cross-section and repeated section headers update in place without duplicating entries.
+    let dup_src = "render.fov = 70\n[render]\nfov = 90\n[audio]\nvol = 1\n[render]\nfov = 110\n"
+    let dup_doc = must_parse_strict(dup_src)
+    assert dup_doc.len() == 2u64
+    assert dup_doc.entries[0u64].key == "render.fov"
+    assert dup_doc.get("render.fov") == .Some("110")
+    assert dup_doc.entries[1u64].key == "audio.vol"
+
+    // Nested brackets rejected iteratively (no recursion).
+    let brackets: std.bytes.Bytes = std.bytes.Bytes.new()
+    let bi: u64 = 0u64
+    while bi < 256u64 {
+        brackets.push_byte('[')
+        bi += 1u64
+    }
+    brackets.push_byte('a')
+    bi = 0u64
+    while bi < 256u64 {
+        brackets.push_byte(']')
+        bi += 1u64
+    }
+    assert must_fail_bytes_strict(brackets.view_of()).line == 1u64
+
+    // Deep dot-separated nesting beyond 64 segments rejected; 64 exact segments allowed.
+    let ok64 = t_build_chain(64u64)
+    ok64.push_str(" = 1")
+    let d64: BcfgDoc = parse_bytes_strict(ok64.view_of())?
+    assert d64.len() == 1u64
+
+    let bad65 = t_build_chain(65u64)
+    bad65.push_str(" = 1")
+    assert must_fail_bytes_strict(bad65.view_of()).line == 1u64
+
+    let bad_sec: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_sec.push_byte('[')
+    let c40 = t_build_chain(40u64)
+    bad_sec.push_bytes(c40.view_of())
+    bad_sec.push_str("]\n")
+    let c25 = t_build_chain(25u64)
+    bad_sec.push_bytes(c25.view_of())
+    bad_sec.push_str(" = 1\n")
+    assert must_fail_bytes_strict(bad_sec.view_of()).line == 2u64
+
+    // Overlong key/section rejected (prevents quadratic section-prefix amplification).
+    let long_sec: std.bytes.Bytes = std.bytes.Bytes.new()
+    long_sec.push_byte('[')
+    let li: u64 = 0u64
+    while li < 4097u64 {
+        long_sec.push_byte('x')
+        li += 1u64
+    }
+    long_sec.push_byte(']')
+    assert must_fail_bytes_strict(long_sec.view_of()).line == 1u64
+}

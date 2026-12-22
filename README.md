@@ -19,26 +19,31 @@
 </p>
 
 <p align="center">
-  <img src="site/public/media/rtx-sunset-comp.webp" alt="Minecraft 1.21.1 at sunset rendered with Bloodstream shaders on an RTX 5070 Ti" />
+  <img src="site/public/media/standalone-sunset-comp.webp" alt="Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2 running standalone Marrow with the Bloodstream Complementary Reimagined preset and Vitals HUD" />
 </p>
-<p align="center"><sub>Real frame captured on an RTX 5070 Ti. Minecraft 1.21.1 running Bloodstream shaders.</sub></p>
+<p align="center"><sub>Captured directly on standalone Marrow running on unmodified vanilla Minecraft 26.1.2 (Bloodstream Complementary Reimagined preset).</sub></p>
 
 <details>
-<summary>Compare Vanilla vs. Bloodstream and the live drawer</summary>
+<summary>Compare Vanilla vs. Bloodstream and in-game screenshots (Minecraft 26.1.2)</summary>
 <br />
 <table>
   <tr>
-    <td><img src="site/public/media/rtx-sunset-vanilla.webp" alt="Vanilla Minecraft 1.21.1 at sunset" /><br /><sub>Vanilla</sub></td>
-    <td><img src="site/public/media/rtx-sunset-comp.webp" alt="Bloodstream shader pack at sunset" /><br /><sub>Bloodstream</sub></td>
+    <td><img src="site/public/media/standalone-sunset-vanilla.webp" alt="Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2 with Bloodstream shaders off" /><br /><sub><strong>Vanilla:</strong> shaders off, same scene on unmodified vanilla Minecraft 26.1.2.</sub></td>
+    <td><img src="site/public/media/standalone-sunset-comp.webp" alt="Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2 with the Bloodstream Complementary Reimagined preset" /><br /><sub><strong>Bloodstream:</strong> Complementary Reimagined preset at sunset.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="site/public/media/standalone-drawer.webp" alt="Bloodstream live in-game shader drawer showing 31 presets beside the Ember Shrine at sunset on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Bloodstream drawer:</strong> switch between 31 shader presets over a live, unblurred world.</sub></td>
+    <td><img src="site/public/media/standalone-laserio-beams.webp" alt="LaserIO dual-core red, gold, and cyan laser beams occluded behind a stone-brick pillar at sunset on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>LaserIO:</strong> depth-occluded dual-core laser beams routed cleanly in Blood.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="site/public/media/standalone-showcase-dark.webp" alt="Dark-slate Ember Forge machine screen with gauges and side I/O grid beside the Marrow Inspector drawer and Probe HUD on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Minecraft-native UI kits:</strong> integer-snapped dark-slate Ember Forge screen, Marrow Inspector, and Probe HUD.</sub></td>
+    <td><img src="site/public/media/standalone-laserio-gui.webp" alt="Classic stone Laser Node North screen with six-face tabs and docked Holder drawer over live LaserIO beams on unmodified vanilla Minecraft 26.1.2" /><br /><sub><strong>Classic stone screens:</strong> Laser Node screen with six-face tabs and docked Holder drawer.</sub></td>
   </tr>
 </table>
-<p align="center">
-  <img src="site/public/media/rtx-drawer.webp" alt="Bloodstream live in-game drawer" /><br />
-  <sub>Live in-game drawer: swap packs and tune settings without pausing or reloading.</sub>
-</p>
+<p align="center"><sub>All screenshots captured directly on standalone Marrow running on unmodified vanilla Minecraft 26.1.2.</sub></p>
 </details>
 
-> **Media status:** All **45/45** live standalone Minecraft `26.1.2` docs captures (`30` WebP stills + `15` VP9 WebM videos, with Opus audio on `first-effects`) are now live on the site. The top `rtx-*.webp` preview stills above are temporary pre-Marrow placeholders; only `bloodstream-demo.mp4`, swapping those placeholders, and standalone FPS re-runs remain before release (`BLK-010`). All rows in **Measured numbers** below come directly from verified Marrow receipts.
+> **Media status:** All preview stills above and all **45/45** docs captures on the site (`30` WebP stills + `15` VP9 WebM videos, with Opus audio on `first-effects`) were captured directly on standalone Marrow running on unmodified vanilla Minecraft `26.1.2`. Only replacing the homepage `bloodstream-demo.mp4` video and standalone FPS re-runs remain before release (`BLK-010`). All rows in **Measured numbers** below come directly from verified Marrow receipts.
 
 ## Why Marrow
 

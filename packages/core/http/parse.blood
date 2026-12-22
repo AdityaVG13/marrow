@@ -10,11 +10,11 @@ pub enum HttpError {
     BadRequestLine
     /// Response status-line is malformed or carries an invalid status code or version.
     BadStatusLine
-    /// Header line is malformed, contains illegal bytes, or exceeds `max_hdrs` or `u32` offsets.
+    /// Header line is malformed, contains illegal bytes, violates framing/Host rules, or exceeds `max_hdrs` or `u32` offsets.
     BadHeader
     /// Header uses obsolete line-folding (`obs-fold`) or whitespace before `:`.
     SmugglingWhitespace
-    /// Multiple `Content-Length` headers were supplied with conflicting numeric values.
+    /// Multiple `Content-Length` headers were supplied with conflicting values or differing raw digits.
     DuplicateContentLength
     /// Declared `Content-Length` exceeds `max_body` or overflows `u64`.
     BodyTooLarge
@@ -82,6 +82,7 @@ priv struct ParsedHeaders {
     pub hdrs: Vec<HeaderSpan>
     pub content_len: u64
     pub has_content_len: bool
+    pub host_count: u32
 }
 
 priv const MAX_U32_U64: u64 = 4294967295u64
@@ -107,6 +108,66 @@ priv fn is_ows(b: u8) -> bool {
 
 priv fn is_field_value_byte(b: u8) -> bool {
     b == '\t' || (b >= 32u8 && b != 127u8)
+}
+
+priv fn is_valid_host_value(val: [u8]) -> bool {
+    let n: u64 = val.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = val[i]
+        if b <= 32u8 || b >= 127u8 || b == '@' || b == '/' || b == '?' || b == '#' || b == '\\' {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn is_valid_transfer_encoding(val: [u8]) -> bool {
+    let n: u64 = val.len()
+    if n == 0u64 {
+        return false
+    }
+    let chunked_lit: [u8] = "chunked"
+    let saw_chunked: bool = false
+    let pos: u64 = 0u64
+    loop {
+        if saw_chunked {
+            return false
+        }
+        let comma: u64 = pos
+        while comma < n && val[comma] != ',' {
+            comma += 1u64
+        }
+        let ts: u64 = pos
+        let te: u64 = comma
+        while ts < te && is_ows(val[ts]) {
+            ts += 1u64
+        }
+        while te > ts && is_ows(val[te - 1u64]) {
+            te -= 1u64
+        }
+        if ts >= te {
+            return false
+        }
+        let ti: u64 = ts
+        while ti < te {
+            if !is_tchar(val[ti]) {
+                return false
+            }
+            ti += 1u64
+        }
+        if eq_ascii_ci(val[ts..te], chunked_lit) {
+            saw_chunked = true
+        }
+        if comma >= n {
+            return true
+        }
+        pos = comma + 1u64
+    }
 }
 
 priv fn eq_bytes_exact(a: [u8], b: [u8]) -> bool {
@@ -190,11 +251,19 @@ priv fn parse_headers_block(
     start: u64,
     hdr_end: u64,
     max_hdrs: u32,
+    is_request: bool,
+    is_http11: bool,
 ) -> ParsedHeaders fails { HttpError } {
     let hdrs: Vec<HeaderSpan> = Vec.new<HeaderSpan>()
     let content_len: u64 = 0u64
     let has_content_len: bool = false
+    let first_cl_off: u64 = 0u64
+    let first_cl_len: u64 = 0u64
+    let has_transfer_encoding: bool = false
+    let host_count: u32 = 0u32
     let cl_name: [u8] = "content-length"
+    let te_name: [u8] = "transfer-encoding"
+    let host_name: [u8] = "host"
     let max_h: u64 = max_hdrs.to_u64()
     let pos: u64 = start
 
@@ -252,15 +321,31 @@ priv fn parse_headers_block(
         let name_slice: [u8] = raw[pos..colon]
         let val_slice: [u8] = raw[vs..ve]
         if eq_ascii_ci(name_slice, cl_name) {
+            if has_transfer_encoding {
+                fail HttpError.BadHeader
+            }
             let parsed_cl: u64 = parse_content_length(val_slice)?
             if has_content_len {
-                if parsed_cl != content_len {
+                let prev_cl: [u8] = raw[first_cl_off..(first_cl_off + first_cl_len)]
+                if parsed_cl != content_len || !eq_bytes_exact(val_slice, prev_cl) {
                     fail HttpError.DuplicateContentLength
                 }
             } else {
                 has_content_len = true
                 content_len = parsed_cl
+                first_cl_off = vs
+                first_cl_len = ve - vs
             }
+        } else if eq_ascii_ci(name_slice, te_name) {
+            if !is_http11 || has_content_len || has_transfer_encoding || !is_valid_transfer_encoding(val_slice) {
+                fail HttpError.BadHeader
+            }
+            has_transfer_encoding = true
+        } else if is_request && eq_ascii_ci(name_slice, host_name) {
+            if host_count >= 1u32 || !is_valid_host_value(val_slice) {
+                fail HttpError.BadHeader
+            }
+            host_count += 1u32
         }
 
         hdrs.push(HeaderSpan {
@@ -279,14 +364,17 @@ priv fn parse_headers_block(
         hdrs: move hdrs
         content_len: content_len
         has_content_len: has_content_len
+        host_count: host_count
     }
 }
 
 /// Parses an HTTP/1.1 (or HTTP/1.0) request head from `raw` without copying header bytes.
 ///
 /// Rejects missing `\r\n\r\n` (`Incomplete`), malformed request lines (`BadRequestLine`),
-/// obsolete line-folding or whitespace before `:` (`SmugglingWhitespace`), conflicting
-/// duplicate `Content-Length` headers (`DuplicateContentLength`), headers exceeding
+/// obsolete line-folding or whitespace before `:` (`SmugglingWhitespace`), conflicting or
+/// differently formatted duplicate `Content-Length` headers (`DuplicateContentLength`),
+/// combined `Content-Length` and `Transfer-Encoding`, duplicate/invalid/HTTP/1.0
+/// `Transfer-Encoding`, missing (HTTP/1.1), duplicate, or invalid `Host`, headers exceeding
 /// `max_hdrs` or containing illegal bytes (`BadHeader`), and `Content-Length > max_body`
 /// (`BodyTooLarge`).
 pub fn parse_request(raw: [u8], max_hdrs: u32, max_body: u64) -> ParsedReq fails { HttpError } {
@@ -327,9 +415,11 @@ pub fn parse_request(raw: [u8], max_hdrs: u32, max_body: u64) -> ParsedReq fails
     }
 
     let ver_start: u64 = sp2 + 1u64
-    if !is_supported_http_version(raw[ver_start..rl_end]) {
+    let ver_slice: [u8] = raw[ver_start..rl_end]
+    if !is_supported_http_version(ver_slice) {
         fail HttpError.BadRequestLine
     }
+    let is_http11: bool = eq_bytes_exact(ver_slice, "HTTP/1.1")
 
     let qpos: u64 = tgt_start
     while qpos < sp2 && raw[qpos] != '?' {
@@ -346,9 +436,12 @@ pub fn parse_request(raw: [u8], max_hdrs: u32, max_body: u64) -> ParsedReq fails
     }
 
     let hdr_start: u64 = if rl_end < hdr_end { rl_end + 2u64 } else { hdr_end }
-    let ph: ParsedHeaders = parse_headers_block(raw, hdr_start, hdr_end, max_hdrs)?
+    let ph: ParsedHeaders = parse_headers_block(raw, hdr_start, hdr_end, max_hdrs, true, is_http11)?
     if ph.has_content_len && ph.content_len > max_body {
         fail HttpError.BodyTooLarge
+    }
+    if is_http11 && ph.host_count == 0u32 {
+        fail HttpError.BadHeader
     }
 
     ParsedReq {
@@ -365,9 +458,10 @@ pub fn parse_request(raw: [u8], max_hdrs: u32, max_body: u64) -> ParsedReq fails
 /// Parses an HTTP/1.1 (or HTTP/1.0) response head from `raw` without copying header bytes.
 ///
 /// Rejects missing `\r\n\r\n` (`Incomplete`), malformed status lines (`BadStatusLine`),
-/// obs-fold or whitespace before `:` (`SmugglingWhitespace`), conflicting duplicate
-/// `Content-Length` headers (`DuplicateContentLength`), and illegal or excessive headers
-/// (`BadHeader`).
+/// obs-fold or whitespace before `:` (`SmugglingWhitespace`), conflicting or differently
+/// formatted duplicate `Content-Length` headers (`DuplicateContentLength`), combined
+/// `Content-Length` and `Transfer-Encoding`, duplicate/invalid/HTTP/1.0 `Transfer-Encoding`,
+/// and illegal or excessive headers (`BadHeader`).
 pub fn parse_response(raw: [u8], max_hdrs: u32) -> ParsedResp fails { HttpError } {
     let .Some(hdr_end) = find_header_end(raw) else {
         fail HttpError.Incomplete
@@ -416,8 +510,9 @@ pub fn parse_response(raw: [u8], max_hdrs: u32) -> ParsedResp fails { HttpError 
         fail HttpError.BadStatusLine
     }
 
+    let is_http11: bool = eq_bytes_exact(raw[0u64..8u64], "HTTP/1.1")
     let hdr_start: u64 = if sl_end < hdr_end { sl_end + 2u64 } else { hdr_end }
-    let ph: ParsedHeaders = parse_headers_block(raw, hdr_start, hdr_end, max_hdrs)?
+    let ph: ParsedHeaders = parse_headers_block(raw, hdr_start, hdr_end, max_hdrs, false, is_http11)?
 
     ParsedResp {
         status: status
@@ -533,14 +628,44 @@ pub fn status_reason(code: u16) -> str {
     }
 }
 
+priv fn has_header_safe_bytes(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if is_field_value_byte(raw[i]) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 priv fn push_header_safe(mut out: std.bytes.Bytes, s: str) {
     let raw: [u8] = s
     let n: u64 = raw.len()
     let i: u64 = 0u64
     let start: u64 = 0u64
     while i < n {
-        let b: u8 = raw[i]
-        if b == 13u8 || b == 10u8 || b == 0u8 {
+        if !is_field_value_byte(raw[i]) {
+            if i > start {
+                out.push_bytes(raw[start..i])
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push_bytes(raw[start..n])
+    }
+}
+
+priv fn push_method_safe(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < n {
+        if !is_tchar(raw[i]) {
             if i > start {
                 out.push_bytes(raw[start..i])
             }
@@ -560,7 +685,7 @@ priv fn push_token_safe(mut out: std.bytes.Bytes, s: str) {
     let start: u64 = 0u64
     while i < n {
         let b: u8 = raw[i]
-        if b <= 32u8 || b == 127u8 {
+        if b <= 32u8 || b >= 127u8 {
             if i > start {
                 out.push_bytes(raw[start..i])
             }
@@ -573,19 +698,41 @@ priv fn push_token_safe(mut out: std.bytes.Bytes, s: str) {
     }
 }
 
-/// Serializes an HTTP/1.1 response with `Content-Type` (when non-empty), `Content-Length`,
-/// `Connection: close`, and `body`. Strips any CR, LF, or NUL bytes from `content_type`.
+priv fn push_host_safe(mut out: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    let start: u64 = 0u64
+    while i < n {
+        let b: u8 = raw[i]
+        if b <= 32u8 || b >= 127u8 || b == '@' || b == '/' || b == '?' || b == '#' || b == '\\' {
+            if i > start {
+                out.push_bytes(raw[start..i])
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < n {
+        out.push_bytes(raw[start..n])
+    }
+}
+
+/// Serializes an HTTP/1.1 response with `Content-Type` (when non-empty after stripping),
+/// `Content-Length`, `Connection: close`, and `body`. Strips illegal control and DEL bytes
+/// from `content_type`, and maps out-of-range status codes (outside `100..=999`) to `500`.
 pub fn format_response(status: u16, content_type: str, body: [u8]) -> Vec<u8> {
-    let reason: str = status_reason(status)
+    let safe_status: u16 = if status < 100u16 || status > 999u16 { 500u16 } else { status }
+    let reason: str = status_reason(safe_status)
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
         96u64 + reason.len() + content_type.len() + body.len()
     )
     out.push_str("HTTP/1.1 ")
-    out.push_u64(status.to_u64())
+    out.push_u64(safe_status.to_u64())
     out.push_byte(' ')
     out.push_str(reason)
     out.push_str("\r\n")
-    if content_type.len() > 0u64 {
+    if has_header_safe_bytes(content_type) {
         out.push_str("Content-Type: ")
         push_header_safe(mut out, content_type)
         out.push_str("\r\n")
@@ -600,30 +747,32 @@ pub fn format_response(status: u16, content_type: str, body: [u8]) -> Vec<u8> {
 }
 
 /// Serializes an HTTP/1.1 request with `Host`, optional `Authorization: Bearer <bearer>`
-/// (omitted when `bearer` is empty), `Connection: close`, `Content-Length` (when `body` is
-/// non-empty or `method` is `POST`, `PUT`, or `PATCH`), and `body`. Strips CR, LF, and NUL
-/// bytes from header fields (and control, space, and DEL bytes from `method` and `target`).
+/// (omitted when `bearer` is empty after stripping), `Connection: close`, `Content-Length`
+/// (when `body` is non-empty or sanitized `method` is `POST`, `PUT`, or `PATCH`), and
+/// `body`. Strips non-token bytes from `method`, control/space/non-ASCII bytes from `target`,
+/// whitespace/control/delimiter bytes from `host`, and illegal control/DEL bytes from `bearer`.
 pub fn format_request(method: str, target: str, host: str, bearer: str, body: [u8]) -> Vec<u8> {
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(
         128u64 + method.len() + target.len() + host.len() + bearer.len() + body.len()
     )
-    push_token_safe(mut out, method)
+    push_method_safe(mut out, method)
+    let method_len: u64 = out.len()
+    let method_needs_cl: bool = {
+        let mv: [u8] = out.view_of()[0u64..method_len]
+        eq_ascii_ci(mv, "POST") || eq_ascii_ci(mv, "PUT") || eq_ascii_ci(mv, "PATCH")
+    }
     out.push_byte(' ')
     push_token_safe(mut out, target)
     out.push_str(" HTTP/1.1\r\nHost: ")
-    push_header_safe(mut out, host)
+    push_host_safe(mut out, host)
     out.push_str("\r\n")
-    if bearer.len() > 0u64 {
+    if has_header_safe_bytes(bearer) {
         out.push_str("Authorization: Bearer ")
         push_header_safe(mut out, bearer)
         out.push_str("\r\n")
     }
     out.push_str("Connection: close\r\n")
-    let needs_cl: bool = body.len() > 0u64
-        || eq_ascii_ci(method, "POST")
-        || eq_ascii_ci(method, "PUT")
-        || eq_ascii_ci(method, "PATCH")
-    if needs_cl {
+    if body.len() > 0u64 || method_needs_cl {
         out.push_str("Content-Length: ")
         out.push_u64(body.len())
         out.push_str("\r\n")

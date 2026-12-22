@@ -404,3 +404,133 @@ test "http_zero_alloc_hot_paths" {
     let hs: [HeaderSpan] = req.hdrs.view_of()
     assert zero_alloc_hot_paths(raw, hs, "/assets/shot.WEBP?v=1")
 }
+
+priv fn t_build_many_req_headers(count: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("GET / HTTP/1.1\r\nHost: a\r\n")
+    let i: u32 = 1u32
+    while i < count {
+        b.push_str("X-H-")
+        b.push_u64(i.to_u64())
+        b.push_str(": v\r\n")
+        i += 1u32
+    }
+    b.push_str("\r\n")
+    b.into_vec()
+}
+
+test "adversarial_http_smuggling_host_injection_and_header_count" {
+    // CL.TE and TE.CL request smuggling (including Content-Length: 0 and mixed case).
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\ntransfer-encoding: chunked\r\ncontent-length: 0\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nTransfer-Encoding: identity\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+
+    // CL.TE and TE.CL response smuggling.
+    assert resp_err(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        16u32,
+    ) == .Some(HttpError.BadHeader)
+    assert resp_err(
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+        16u32,
+    ) == .Some(HttpError.BadHeader)
+
+    // Transfer-Encoding rules: forbidden in HTTP/1.0, duplicate, empty, or misplaced chunked.
+    assert req_err("POST / HTTP/1.0\r\nTransfer-Encoding: chunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.0 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: \r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, gzip\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked, chunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: ,chunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    // Single valid HTTP/1.1 Transfer-Encoding without Content-Length succeeds.
+    let te_ok: ParsedResp = parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n", 16u32)?
+    assert te_ok.status == 200u16
+    assert !te_ok.has_content_len
+
+    // Duplicate Content-Length with differing raw digits (octal confusion) rejected.
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 010\r\nContent-Length: 10\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.DuplicateContentLength)
+    assert req_err(
+        "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5, 5\r\n\r\n",
+        16u32,
+        1024u64,
+    ) == .Some(HttpError.BadHeader)
+
+    // Duplicate, missing (HTTP/1.1), and invalid Host headers rejected.
+    assert req_err("GET / HTTP/1.1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\nhost: a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.0\r\nHost: a\r\nHost: a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: \r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a b\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: user@a\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a/path\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a?q\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a#f\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\\b\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+    let ipv6_req: ParsedReq = parse_request("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", 16u32, 0u64)?
+    assert opt_bytes_eq(find_header("GET / HTTP/1.1\r\nHost: [::1]:8080\r\n\r\n", ipv6_req.hdrs.view_of(), "host"), "[::1]:8080")
+
+    // Bare LF and bare CR rejected in request/response start-lines and headers.
+    assert req_err("GET / HTTP/1.1\rHost: a\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadRequestLine)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\rEvil: b\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert req_err("GET / HTTP/1.1\r\nHost: a\n\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\nX: 1\r\n\r\n", 16u32) == .Some(HttpError.BadStatusLine)
+    assert resp_err("HTTP/1.1 200 OK\r\nX: 1\rY: 2\r\n\r\n", 16u32) == .Some(HttpError.BadHeader)
+
+    // Formatter strips CRLF, VT, FF, DEL, NUL, non-ASCII, and Host delimiters; omits empty-after-strip headers.
+    let f_req: Vec<u8> = format_request("PO\r\nST", "/x\x7f\u{00E9}", "a@b.com/p?q#f", "t\x0b\x0c\x7fk", [])
+    let f_raw: [u8] = f_req.view_of()
+    let f_parsed: ParsedReq = parse_request(f_raw, 16u32, 0u64)?
+    assert span_text(f_raw, f_parsed.method) == "POST"
+    assert span_text(f_raw, f_parsed.path) == "/x"
+    assert opt_bytes_eq(find_header(f_raw, f_parsed.hdrs.view_of(), "host"), "ab.compqf")
+    assert opt_bytes_eq(find_header(f_raw, f_parsed.hdrs.view_of(), "authorization"), "Bearer tk")
+    assert opt_bytes_eq(find_header(f_raw, f_parsed.hdrs.view_of(), "content-length"), "0")
+
+    let empty_auth: Vec<u8> = format_request("GET", "/", "example.com", "\r\n\x00\x0b", [])
+    let ea_parsed: ParsedReq = parse_request(empty_auth.view_of(), 16u32, 0u64)?
+    assert find_header(empty_auth.view_of(), ea_parsed.hdrs.view_of(), "authorization").is_none()
+
+    let f_resp: Vec<u8> = format_response(42u16, "\r\n\x0c", [])
+    let fr_parsed: ParsedResp = parse_response(f_resp.view_of(), 16u32)?
+    assert fr_parsed.status == 500u16
+    assert find_header(f_resp.view_of(), fr_parsed.hdrs.view_of(), "content-type").is_none()
+
+    let f_resp2: Vec<u8> = format_response(1234u16, "text/plain\x0b\x7f", [])
+    let fr_parsed2: ParsedResp = parse_response(f_resp2.view_of(), 16u32)?
+    assert fr_parsed2.status == 500u16
+    assert opt_bytes_eq(find_header(f_resp2.view_of(), fr_parsed2.hdrs.view_of(), "content-type"), "text/plain")
+
+    // Huge header count enforcement (0, exact limit 64, limit+1 = 65, and 500 headers).
+    assert req_err("GET / HTTP/1.1\r\nHost: a\r\n\r\n", 0u32, 0u64) == .Some(HttpError.BadHeader)
+    let h64: Vec<u8> = t_build_many_req_headers(64u32)
+    let p64: ParsedReq = parse_request(h64.view_of(), 64u32, 0u64)?
+    assert p64.hdrs.len() == 64u64
+    let h65: Vec<u8> = t_build_many_req_headers(65u32)
+    assert req_err(h65.view_of(), 64u32, 0u64) == .Some(HttpError.BadHeader)
+    let h500: Vec<u8> = t_build_many_req_headers(500u32)
+    assert req_err(h500.view_of(), 100u32, 0u64) == .Some(HttpError.BadHeader)
+    assert resp_err("HTTP/1.1 200 OK\r\nX-1: a\r\n\r\n", 0u32) == .Some(HttpError.BadHeader)
+}
