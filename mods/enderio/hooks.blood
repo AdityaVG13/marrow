@@ -2711,23 +2711,27 @@ priv fn ehk_portbus_reclaim_at_mode(
     y: i32,
     z: i32,
     force_all: bool,
-) needs { marrow.WorldRead, marrow.WorldWrite } {
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let any_ext: bool = false
     let f: u8 = 0u8
     while f < FACE_COUNT {
         let d: u8 = 0u8
         while d < marrow.PORT_DOMAIN_COUNT {
             let k: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, f, d)
             if ehk_port_find(box_val, k) is .Some(du) {
-                let _: bool = ehk_portbus_reclaim_one(mut box_val, du, force_all)
+                if ehk_portbus_reclaim_one(mut box_val, du, force_all) {
+                    any_ext = true
+                }
             }
             d += 1u8
         }
         f += 1u8
     }
+    any_ext
 }
 
 priv fn ehk_portbus_reclaim_at(mut box_val: EhkLiveBox, dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
-    ehk_portbus_reclaim_at_mode(mut box_val, dim, x, y, z, true)
+    let _: bool = ehk_portbus_reclaim_at_mode(mut box_val, dim, x, y, z, true)
 }
 
 priv fn ehk_portbus_reclaim_neighbors(mut box_val: EhkLiveBox, dim: i32, x: i32, y: i32, z: i32) needs { marrow.WorldRead, marrow.WorldWrite } {
@@ -2735,10 +2739,57 @@ priv fn ehk_portbus_reclaim_neighbors(mut box_val: EhkLiveBox, dim: i32, x: i32,
     let f: u8 = 0u8
     while f < FACE_COUNT {
         if world_pool.DimPos.offset(dp, f) is .Some(np) {
-            ehk_portbus_reclaim_at_mode(mut box_val, np.dim, np.x, np.y, np.z, false)
+            let _: bool = ehk_portbus_reclaim_at_mode(mut box_val, np.dim, np.x, np.y, np.z, false)
         }
         f += 1u8
     }
+}
+
+priv fn ehk_pending_energy_at(
+    box_val: EhkLiveBox,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> i64 {
+    let total: i64 = 0i64
+    let i: u64 = 0u64
+    while i < box_val.pending_reclaim.len() {
+        let p: EhkPendingReclaim = box_val.pending_reclaim[i]
+        if p.key.dim == dim
+            && p.key.x == x
+            && p.key.y == y
+            && p.key.z == z
+            && p.key.domain == marrow.PORT_DOMAIN_ENERGY
+            && p.resource_hash != 0u64
+            && p.amount > 0i64
+        {
+            total = resource.sat_add_i64(total, p.amount)
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn ehk_portbus_has_buffered_energy_at(
+    box_val: EhkLiveBox,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> bool needs { marrow.WorldRead } {
+    let f: u8 = 0u8
+    while f < FACE_COUNT {
+        let k: marrow.PortEndpointKey = marrow.port_endpoint_key(dim, x, y, z, f, marrow.PORT_DOMAIN_ENERGY)
+        if ehk_port_find(box_val, k).is_some() {
+            let cur: marrow.PortView = ehk_port_view_self(k)
+            if cur.present && cur.amount > 0i64 && cur.resource_hash != 0u64 {
+                return true
+            }
+        }
+        f += 1u8
+    }
+    false
 }
 
 priv fn ehk_portbus_reclaim_and_unregister_at(
@@ -5357,8 +5408,19 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
                 broke = true
             }
             let had_capbank: bool = world_pool.WorldPool.get_at(box_val.live.state.world.banks.spatial, dp).is_some()
+            let reclaimed_capbank: bool = false
             let extra_drops: Vec<(u64, i32)> = if had_capbank {
-                ehk_portbus_reclaim_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
+                let pend_before: i64 = ehk_pending_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z)
+                let changed_ext: bool = ehk_portbus_reclaim_at_mode(mut box_val, ev.dim, ev.x, ev.y, ev.z, true)
+                let pend_after: i64 = ehk_pending_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z)
+                reclaimed_capbank = changed_ext || pend_after != pend_before
+                if pend_after > 0i64 || ehk_portbus_has_buffered_energy_at(box_val, ev.dim, ev.x, ev.y, ev.z) {
+                    if reclaimed_capbank {
+                        box_val.live.dirty = true
+                        marrow.Save.mark_dirty()
+                    }
+                    return false
+                }
                 Vec.new<(u64, i32)>()
             } else {
                 ehk_portbus_reclaim_and_unregister_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
@@ -5366,6 +5428,10 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
             let (drops, evicted): (Vec<(u64, i32)>, u32) = EioLiveState.break_block(mut box_val.live, ev.dim, ev.x, ev.y, ev.z)
             if had_capbank {
                 if world_pool.WorldPool.get_at(box_val.live.state.world.banks.spatial, dp).is_some() {
+                    if reclaimed_capbank {
+                        box_val.live.dirty = true
+                        marrow.Save.mark_dirty()
+                    }
                     return false
                 }
                 extra_drops = ehk_portbus_reclaim_and_unregister_at(mut box_val, ev.dim, ev.x, ev.y, ev.z)
