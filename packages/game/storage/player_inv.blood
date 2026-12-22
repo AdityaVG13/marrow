@@ -1,0 +1,921 @@
+namespace storage
+
+// Canonical zero-allocation mirror of a player's 41-slot Minecraft inventory, cursor stack,
+// and exact `AbstractContainerMenu.doClick` solver emitting deduplicated `InvDelta` updates
+// back to `host/`.
+
+/// Total number of slots in `PlayerInvMirror` (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
+pub const PLAYER_INV_SLOT_COUNT: i32 = 41i32
+
+/// Inclusive start slot index of the player hotbar.
+pub const PLAYER_HOTBAR_START: i32 = 0i32
+
+/// Exclusive end slot index of the player hotbar.
+pub const PLAYER_HOTBAR_END: i32 = 9i32
+
+/// Highest valid hotbar key button accepted by `ContainerClickKind.SwapHotbar` (`0..=8`).
+pub const PLAYER_HOTBAR_MAX_BUTTON: u8 = 8u8
+
+/// Inclusive start slot index of the player main inventory.
+pub const PLAYER_MAIN_START: i32 = 9i32
+
+/// Exclusive end slot index of the player main inventory.
+pub const PLAYER_MAIN_END: i32 = 36i32
+
+/// Inclusive start slot index of the player armor slots.
+pub const PLAYER_ARMOR_START: i32 = 36i32
+
+/// Exclusive end slot index of the player armor slots.
+pub const PLAYER_ARMOR_END: i32 = 40i32
+
+/// Slot index of the player offhand slot.
+pub const PLAYER_OFFHAND_SLOT: i32 = 40i32
+
+/// Sentinel `InvDelta.slot_id` referring to `PlayerInvMirror.carried`.
+pub const INV_DELTA_CARRIED_SLOT: i32 = -1i32
+
+/// Sentinel `slot_idx` passed to `apply_container_click` for clicks outside the container.
+pub const CONTAINER_SLOT_OUTSIDE: i32 = -999i32
+
+/// Fallback maximum stack size used when a non-empty `MirrorSlot` carries `max_stack <= 0`.
+pub const MIRROR_DEFAULT_MAX_STACK: i32 = 64i32
+
+priv const PIM_I32_MAX: i32 = 0x7FFF_FFFFi32
+priv const PIM_U32_MAX: u32 = 0xFFFF_FFFFu32
+priv const PIM_DRAG_EVEN_PASS: i32 = 0i32
+priv const PIM_DRAG_ONE_SHARE: i32 = 1i32
+
+/// Single item slot inside a `PlayerInvMirror` or attached machine container.
+@derive(Copy, Eq)
+pub struct MirrorSlot {
+    /// Canonical packed item identifier (`0` when empty).
+    pub item_key: u64
+    /// Stack quantity (`0` when empty; non-positive values are treated as empty).
+    pub amount: i32
+    /// Maximum stack size for this item (`<= 0` resolves to `MIRROR_DEFAULT_MAX_STACK`).
+    pub max_stack: i32
+    /// Metadata or component hash distinguishing stacks that share `item_key`.
+    pub meta_hash: u64
+}
+
+/// Zero-allocation mirror of a player's 41-slot Minecraft inventory, cursor stack, and generation.
+///
+/// Slot layout matches vanilla `Inventory`: `0..9` hotbar, `9..36` main storage, `36..40` armor,
+/// and `40` offhand.
+@derive(Eq)
+pub struct PlayerInvMirror {
+    /// Fixed 41-slot inventory array (`0..9` hotbar, `9..36` main, `36..40` armor, `40` offhand).
+    pub slots: [MirrorSlot; 41]
+    /// Stack currently held on the mouse cursor.
+    pub carried: MirrorSlot
+    /// Monotonic wrapping generation incremented whenever a click changes any slot or `carried`.
+    pub gen: u64
+}
+
+/// Half-open routing rule `[src_start, src_end) -> [dst_start, dst_end)` used by `QuickMoveShift`.
+@derive(Copy, Eq)
+pub struct SlotGroupRule {
+    /// Inclusive start index of the source slot range.
+    pub src_start: i32
+    /// Exclusive end index of the source slot range.
+    pub src_end: i32
+    /// Inclusive start index of the destination slot range.
+    pub dst_start: i32
+    /// Exclusive end index of the destination slot range.
+    pub dst_end: i32
+    /// When `true`, scans destination slots from `dst_end - 1` down to `dst_start`.
+    pub reverse: bool
+}
+
+/// Compact post-click slot update emitted for synchronization back to `host/`.
+@derive(Copy, Eq)
+pub struct InvDelta {
+    /// Updated slot index (`-1` for `carried`, `0..41` for `PlayerInvMirror.slots`, `>= 41` for `extra_slots`).
+    pub slot_id: i32
+    /// Final canonical packed item identifier (`0` when empty).
+    pub item_key: u64
+    /// Final stack quantity (`0` when empty).
+    pub amount: i32
+    /// Final metadata or component hash (`0` when empty).
+    pub meta_hash: u64
+}
+
+/// Container interaction mode mirroring Minecraft's `AbstractContainerMenu.doClick` actions.
+@derive(Copy, Eq)
+pub enum ContainerClickKind {
+    /// Left-click a slot to pick up, merge, or swap with `carried` (or throw all of `carried` at `-999`).
+    PickupLeft,
+    /// Right-click a slot to pick up `ceil(n / 2)`, place `1`, or swap (or throw `1` of `carried` at `-999`).
+    PickupRight,
+    /// Shift-click a slot to transfer its stack along matching `SlotGroupRule` ranges.
+    QuickMoveShift,
+    /// Hotbar swap using `button` in `0..=8` against the targeted slot.
+    SwapHotbar,
+    /// Drop `1` item from the targeted slot (when `carried` is empty) or from `carried` at `-999`.
+    ThrowOne,
+    /// Drop the entire targeted slot (when `carried` is empty) or all of `carried` at `-999`.
+    ThrowAll,
+    /// Double-click an empty slot with a non-empty cursor to gather matching stacks up to `max_stack`.
+    PickupAllDouble,
+    /// Middle-click in creative mode to copy a full stack of the targeted slot onto an empty cursor.
+    CloneCreative,
+    /// Finish a left-drag distributing `floor(carried / k)` evenly across unique compatible slots.
+    DragEndEven,
+    /// Finish a right-drag placing `1` item into each unique compatible slot while `carried` lasts.
+    DragEndOne,
+}
+
+/// Summary returned by `apply_container_click`.
+@derive(Copy, Eq)
+pub struct ClickOutcome {
+    /// Number of deduplicated `InvDelta` entries written into `out_deltas[0..delta_count]`.
+    pub delta_count: u32
+    /// Stack dropped into the world by this click (empty when nothing was thrown).
+    pub thrown: MirrorSlot
+    /// Post-click `PlayerInvMirror.gen`.
+    pub gen: u64
+    /// `true` when at least one slot in `inv.slots`, `extra_slots`, or `inv.carried` changed.
+    pub changed: bool
+    /// `true` when more unique slots changed than `out_deltas.len()` could hold.
+    pub deltas_truncated: bool
+}
+
+/// Returns an empty `MirrorSlot` with all fields set to zero.
+pub fn mirror_slot_empty() -> MirrorSlot {
+    MirrorSlot {
+        item_key: 0u64,
+        amount: 0i32,
+        max_stack: 0i32,
+        meta_hash: 0u64,
+    }
+}
+
+/// Returns `true` when `slot` carries `item_key == 0` or `amount <= 0`.
+pub fn mirror_slot_is_empty(slot: MirrorSlot) -> bool {
+    slot.item_key == 0u64 || slot.amount <= 0i32
+}
+
+/// Constructs a normalized `MirrorSlot`, returning `mirror_slot_empty()` when `item_key == 0` or `amount <= 0`.
+pub fn mirror_slot_new(item_key: u64, amount: i32, max_stack: i32, meta_hash: u64) -> MirrorSlot {
+    if item_key == 0u64 || amount <= 0i32 {
+        return mirror_slot_empty()
+    }
+    let eff_max: i32 = if max_stack > 0i32 { max_stack } else { MIRROR_DEFAULT_MAX_STACK }
+    MirrorSlot {
+        item_key: item_key,
+        amount: amount,
+        max_stack: eff_max,
+        meta_hash: meta_hash,
+    }
+}
+
+/// Returns `true` when `a` and `b` are both non-empty and match on `item_key` and `meta_hash`.
+pub fn mirror_slot_can_stack(a: MirrorSlot, b: MirrorSlot) -> bool {
+    !mirror_slot_is_empty(a) && !mirror_slot_is_empty(b) && a.item_key == b.item_key && a.meta_hash == b.meta_hash
+}
+
+/// Returns a zero-initialized `InvDelta` suitable for pre-filling caller output buffers.
+pub fn inv_delta_empty() -> InvDelta {
+    InvDelta {
+        slot_id: 0i32,
+        item_key: 0u64,
+        amount: 0i32,
+        meta_hash: 0u64,
+    }
+}
+
+/// Creates an empty 41-slot `PlayerInvMirror` with an empty cursor and `gen == 0`.
+pub fn PlayerInvMirror.new() -> PlayerInvMirror {
+    let empty: MirrorSlot = mirror_slot_empty()
+    PlayerInvMirror {
+        slots: [empty; 41],
+        carried: empty,
+        gen: 0u64,
+    }
+}
+
+/// Returns the slot at `slot_idx`, or `mirror_slot_empty()` when `slot_idx` is outside `0..41`.
+pub fn PlayerInvMirror.get(inv: PlayerInvMirror, slot_idx: i32) -> MirrorSlot {
+    if slot_idx < 0i32 || slot_idx >= PLAYER_INV_SLOT_COUNT {
+        return mirror_slot_empty()
+    }
+    inv.slots[slot_idx.to_u64()]
+}
+
+/// Replaces the slot at `slot_idx` with normalized `slot`, returning `false` when outside `0..41`.
+pub fn PlayerInvMirror.set(mut inv: PlayerInvMirror, slot_idx: i32, slot: MirrorSlot) -> bool {
+    if slot_idx < 0i32 || slot_idx >= PLAYER_INV_SLOT_COUNT {
+        return false
+    }
+    inv.slots[slot_idx.to_u64()] = pim_norm(slot)
+    true
+}
+
+/// Returns an explicit zero-allocation value copy of `inv` (avoiding implicit 1 KiB `Copy` traffic).
+pub fn PlayerInvMirror.duplicate(inv: PlayerInvMirror) -> PlayerInvMirror {
+    let out: PlayerInvMirror = PlayerInvMirror.new()
+    let i: u64 = 0u64
+    while i < 41u64 {
+        out.slots[i] = inv.slots[i]
+        i += 1u64
+    }
+    out.carried = inv.carried
+    out.gen = inv.gen
+    out
+}
+
+priv fn pim_min_i32(a: i32, b: i32) -> i32 {
+    if a < b { a } else { b }
+}
+
+priv fn pim_max_i32(a: i32, b: i32) -> i32 {
+    if a > b { a } else { b }
+}
+
+@overflow(wrap)
+priv fn pim_wrap_inc_u64(v: u64) -> u64 {
+    v + 1u64
+}
+
+priv fn pim_norm(slot: MirrorSlot) -> MirrorSlot {
+    if mirror_slot_is_empty(slot) {
+        return mirror_slot_empty()
+    }
+    slot
+}
+
+priv fn pim_effective_max(slot: MirrorSlot) -> i32 {
+    if slot.max_stack > 0i32 { slot.max_stack } else { MIRROR_DEFAULT_MAX_STACK }
+}
+
+priv fn pim_merge_cap(dst: MirrorSlot, src: MirrorSlot) -> i32 {
+    pim_min_i32(pim_effective_max(dst), pim_effective_max(src))
+}
+
+priv fn pim_merge_space(dst: MirrorSlot, src: MirrorSlot) -> i32 {
+    let cap: i32 = pim_merge_cap(dst, src)
+    if dst.amount >= cap { 0i32 } else { cap - dst.amount }
+}
+
+priv fn pim_with_amount(src: MirrorSlot, amount: i32) -> MirrorSlot {
+    if src.item_key == 0u64 || amount <= 0i32 {
+        return mirror_slot_empty()
+    }
+    MirrorSlot {
+        item_key: src.item_key,
+        amount: amount,
+        max_stack: pim_effective_max(src),
+        meta_hash: src.meta_hash,
+    }
+}
+
+priv fn pim_slot_valid(slot_idx: i32, extra_len: u64) -> bool {
+    if slot_idx < 0i32 {
+        return false
+    }
+    if slot_idx < PLAYER_INV_SLOT_COUNT {
+        return true
+    }
+    (slot_idx - PLAYER_INV_SLOT_COUNT).to_u64() < extra_len
+}
+
+priv fn pim_total_slots_i32(extra_len: u64) -> i32 {
+    let base: u64 = PLAYER_INV_SLOT_COUNT.to_u64()
+    let max_u: u64 = PIM_I32_MAX.to_u64()
+    if extra_len >= max_u - base {
+        return PIM_I32_MAX
+    }
+    (base + extra_len).to_i32()
+}
+
+priv fn pim_get_any(inv: PlayerInvMirror, extra_slots: [MirrorSlot], slot_idx: i32) -> MirrorSlot {
+    if slot_idx < PLAYER_INV_SLOT_COUNT {
+        return pim_norm(inv.slots[slot_idx.to_u64()])
+    }
+    pim_norm(extra_slots[(slot_idx - PLAYER_INV_SLOT_COUNT).to_u64()])
+}
+
+priv fn pim_set_any(mut inv: PlayerInvMirror, mut extra_slots: [MirrorSlot], slot_idx: i32, slot: MirrorSlot) {
+    let norm: MirrorSlot = pim_norm(slot)
+    if slot_idx < PLAYER_INV_SLOT_COUNT {
+        inv.slots[slot_idx.to_u64()] = norm
+    } else {
+        extra_slots[(slot_idx - PLAYER_INV_SLOT_COUNT).to_u64()] = norm
+    }
+}
+
+priv fn pim_record_delta(
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+    slot_id: i32,
+    slot: MirrorSlot,
+) {
+    changed = true
+    let norm: MirrorSlot = pim_norm(slot)
+    let entry: InvDelta = InvDelta {
+        slot_id: slot_id,
+        item_key: norm.item_key,
+        amount: norm.amount,
+        meta_hash: norm.meta_hash,
+    }
+    let count_u: u64 = delta_count.to_u64()
+    let i: u64 = 0u64
+    while i < count_u {
+        if out_deltas[i].slot_id == slot_id {
+            out_deltas[i] = entry
+            return
+        }
+        i += 1u64
+    }
+    if count_u < out_deltas.len() && delta_count < PIM_U32_MAX {
+        out_deltas[count_u] = entry
+        delta_count += 1u32
+    } else {
+        truncated = true
+    }
+}
+
+priv fn pim_is_first_in_slice(xs: [i32], idx: u64) -> bool {
+    let target: i32 = xs[idx]
+    let j: u64 = 0u64
+    while j < idx {
+        if xs[j] == target {
+            return false
+        }
+        j += 1u64
+    }
+    true
+}
+
+priv fn pim_drag_accepts(slot: MirrorSlot, carried: MirrorSlot) -> bool {
+    mirror_slot_is_empty(slot) || mirror_slot_can_stack(slot, carried)
+}
+
+priv fn pim_apply_pickup_left(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+    mut thrown: MirrorSlot,
+) {
+    let carried: MirrorSlot = pim_norm(inv.carried)
+    if slot_idx == CONTAINER_SLOT_OUTSIDE {
+        if !mirror_slot_is_empty(carried) {
+            thrown = carried
+            inv.carried = mirror_slot_empty()
+            pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, inv.carried)
+        }
+        return
+    }
+    if !pim_slot_valid(slot_idx, extra_slots.len()) {
+        return
+    }
+    let slot: MirrorSlot = pim_get_any(inv, extra_slots, slot_idx)
+    if mirror_slot_is_empty(slot) {
+        if mirror_slot_is_empty(carried) {
+            return
+        }
+        let move_n: i32 = pim_min_i32(carried.amount, pim_effective_max(carried))
+        let next_slot: MirrorSlot = pim_with_amount(carried, move_n)
+        let next_carried: MirrorSlot = pim_with_amount(carried, carried.amount - move_n)
+        pim_set_any(mut inv, mut extra_slots, slot_idx, next_slot)
+        inv.carried = next_carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, next_slot)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+        return
+    }
+    if mirror_slot_is_empty(carried) {
+        inv.carried = slot
+        pim_set_any(mut inv, mut extra_slots, slot_idx, mirror_slot_empty())
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, mirror_slot_empty())
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, slot)
+        return
+    }
+    if mirror_slot_can_stack(slot, carried) {
+        let space: i32 = pim_merge_space(slot, carried)
+        let move_n: i32 = pim_min_i32(carried.amount, space)
+        if move_n <= 0i32 {
+            return
+        }
+        let next_slot: MirrorSlot = MirrorSlot {
+            item_key: slot.item_key,
+            amount: slot.amount + move_n,
+            max_stack: pim_merge_cap(slot, carried),
+            meta_hash: slot.meta_hash,
+        }
+        let next_carried: MirrorSlot = pim_with_amount(carried, carried.amount - move_n)
+        pim_set_any(mut inv, mut extra_slots, slot_idx, next_slot)
+        inv.carried = next_carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, next_slot)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+        return
+    }
+    if carried.amount <= pim_effective_max(carried) {
+        pim_set_any(mut inv, mut extra_slots, slot_idx, carried)
+        inv.carried = slot
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, carried)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, slot)
+    }
+}
+
+priv fn pim_apply_pickup_right(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+    mut thrown: MirrorSlot,
+) {
+    let carried: MirrorSlot = pim_norm(inv.carried)
+    if slot_idx == CONTAINER_SLOT_OUTSIDE {
+        if !mirror_slot_is_empty(carried) {
+            thrown = pim_with_amount(carried, 1i32)
+            let next_carried: MirrorSlot = pim_with_amount(carried, carried.amount - 1i32)
+            inv.carried = next_carried
+            pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+        }
+        return
+    }
+    if !pim_slot_valid(slot_idx, extra_slots.len()) {
+        return
+    }
+    let slot: MirrorSlot = pim_get_any(inv, extra_slots, slot_idx)
+    if mirror_slot_is_empty(slot) {
+        if mirror_slot_is_empty(carried) {
+            return
+        }
+        let next_slot: MirrorSlot = pim_with_amount(carried, 1i32)
+        let next_carried: MirrorSlot = pim_with_amount(carried, carried.amount - 1i32)
+        pim_set_any(mut inv, mut extra_slots, slot_idx, next_slot)
+        inv.carried = next_carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, next_slot)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+        return
+    }
+    if mirror_slot_is_empty(carried) {
+        // Compute ceil(n / 2) without overflowing i32::MAX.
+        let stay: i32 = slot.amount / 2i32
+        let take: i32 = slot.amount - stay
+        let next_slot: MirrorSlot = pim_with_amount(slot, stay)
+        let next_carried: MirrorSlot = pim_with_amount(slot, take)
+        pim_set_any(mut inv, mut extra_slots, slot_idx, next_slot)
+        inv.carried = next_carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, next_slot)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+        return
+    }
+    if mirror_slot_can_stack(slot, carried) {
+        if pim_merge_space(slot, carried) < 1i32 {
+            return
+        }
+        let next_slot: MirrorSlot = MirrorSlot {
+            item_key: slot.item_key,
+            amount: slot.amount + 1i32,
+            max_stack: pim_merge_cap(slot, carried),
+            meta_hash: slot.meta_hash,
+        }
+        let next_carried: MirrorSlot = pim_with_amount(carried, carried.amount - 1i32)
+        pim_set_any(mut inv, mut extra_slots, slot_idx, next_slot)
+        inv.carried = next_carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, next_slot)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+        return
+    }
+    if carried.amount <= pim_effective_max(carried) {
+        pim_set_any(mut inv, mut extra_slots, slot_idx, carried)
+        inv.carried = slot
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, carried)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, slot)
+    }
+}
+
+priv fn pim_shift_merge_one(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    src_idx: i32,
+    dst_idx: i32,
+    mut src: MirrorSlot,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    if dst_idx == src_idx || mirror_slot_is_empty(src) {
+        return
+    }
+    let dst: MirrorSlot = pim_get_any(inv, extra_slots, dst_idx)
+    if !mirror_slot_can_stack(dst, src) {
+        return
+    }
+    let space: i32 = pim_merge_space(dst, src)
+    let move_n: i32 = pim_min_i32(src.amount, space)
+    if move_n <= 0i32 {
+        return
+    }
+    let next_dst: MirrorSlot = MirrorSlot {
+        item_key: dst.item_key,
+        amount: dst.amount + move_n,
+        max_stack: pim_merge_cap(dst, src),
+        meta_hash: dst.meta_hash,
+    }
+    pim_set_any(mut inv, mut extra_slots, dst_idx, next_dst)
+    pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, dst_idx, next_dst)
+    src = pim_with_amount(src, src.amount - move_n)
+}
+
+priv fn pim_shift_empty_one(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    src_idx: i32,
+    dst_idx: i32,
+    mut src: MirrorSlot,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    if dst_idx == src_idx || mirror_slot_is_empty(src) {
+        return
+    }
+    let dst: MirrorSlot = pim_get_any(inv, extra_slots, dst_idx)
+    if !mirror_slot_is_empty(dst) {
+        return
+    }
+    let move_n: i32 = pim_min_i32(src.amount, pim_effective_max(src))
+    let next_dst: MirrorSlot = pim_with_amount(src, move_n)
+    pim_set_any(mut inv, mut extra_slots, dst_idx, next_dst)
+    pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, dst_idx, next_dst)
+    src = pim_with_amount(src, src.amount - move_n)
+}
+
+priv fn pim_apply_quick_move(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    rules: [SlotGroupRule],
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    if !pim_slot_valid(slot_idx, extra_slots.len()) {
+        return
+    }
+    let initial: MirrorSlot = pim_get_any(inv, extra_slots, slot_idx)
+    if mirror_slot_is_empty(initial) {
+        return
+    }
+    let src: MirrorSlot = initial
+    let total: i32 = pim_total_slots_i32(extra_slots.len())
+    let ri: u64 = 0u64
+    while ri < rules.len() && !mirror_slot_is_empty(src) {
+        let rule: SlotGroupRule = rules[ri]
+        if rule.src_start < rule.src_end && slot_idx >= rule.src_start && slot_idx < rule.src_end {
+            let lo: i32 = pim_max_i32(rule.dst_start, 0i32)
+            let hi: i32 = pim_min_i32(rule.dst_end, total)
+            if lo < hi {
+                if rule.reverse {
+                    let cur: i32 = hi
+                    while cur > lo && !mirror_slot_is_empty(src) {
+                        cur -= 1i32
+                        pim_shift_merge_one(mut inv, mut extra_slots, slot_idx, cur, mut src, mut out_deltas, mut delta_count, mut truncated, mut changed)
+                    }
+                    let cur2: i32 = hi
+                    while cur2 > lo && !mirror_slot_is_empty(src) {
+                        cur2 -= 1i32
+                        pim_shift_empty_one(mut inv, mut extra_slots, slot_idx, cur2, mut src, mut out_deltas, mut delta_count, mut truncated, mut changed)
+                    }
+                } else {
+                    let cur: i32 = lo
+                    while cur < hi && !mirror_slot_is_empty(src) {
+                        pim_shift_merge_one(mut inv, mut extra_slots, slot_idx, cur, mut src, mut out_deltas, mut delta_count, mut truncated, mut changed)
+                        cur += 1i32
+                    }
+                    let cur2: i32 = lo
+                    while cur2 < hi && !mirror_slot_is_empty(src) {
+                        pim_shift_empty_one(mut inv, mut extra_slots, slot_idx, cur2, mut src, mut out_deltas, mut delta_count, mut truncated, mut changed)
+                        cur2 += 1i32
+                    }
+                }
+            }
+        }
+        ri += 1u64
+    }
+    if src.amount != initial.amount {
+        pim_set_any(mut inv, mut extra_slots, slot_idx, src)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, src)
+    }
+}
+
+priv fn pim_apply_swap_hotbar(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    button: u8,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    if button > PLAYER_HOTBAR_MAX_BUTTON || !pim_slot_valid(slot_idx, extra_slots.len()) {
+        return
+    }
+    let hb_idx: i32 = button.to_i32()
+    if slot_idx == hb_idx {
+        return
+    }
+    let slot: MirrorSlot = pim_get_any(inv, extra_slots, slot_idx)
+    let hotbar: MirrorSlot = pim_norm(inv.slots[hb_idx.to_u64()])
+    if slot == hotbar {
+        return
+    }
+    if mirror_slot_is_empty(slot) {
+        let cap: i32 = pim_effective_max(hotbar)
+        let move_n: i32 = pim_min_i32(hotbar.amount, cap)
+        let next_slot: MirrorSlot = pim_with_amount(hotbar, move_n)
+        let next_hb: MirrorSlot = pim_with_amount(hotbar, hotbar.amount - move_n)
+        pim_set_any(mut inv, mut extra_slots, slot_idx, next_slot)
+        inv.slots[hb_idx.to_u64()] = next_hb
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, next_slot)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, hb_idx, next_hb)
+        return
+    }
+    if mirror_slot_is_empty(hotbar) || hotbar.amount <= pim_effective_max(hotbar) {
+        pim_set_any(mut inv, mut extra_slots, slot_idx, hotbar)
+        inv.slots[hb_idx.to_u64()] = slot
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, hotbar)
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, hb_idx, slot)
+    }
+}
+
+priv fn pim_apply_throw(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    drop_all: bool,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+    mut thrown: MirrorSlot,
+) {
+    let carried: MirrorSlot = pim_norm(inv.carried)
+    if slot_idx == CONTAINER_SLOT_OUTSIDE {
+        if mirror_slot_is_empty(carried) {
+            return
+        }
+        let drop_n: i32 = if drop_all { carried.amount } else { 1i32 }
+        thrown = pim_with_amount(carried, drop_n)
+        let next_carried: MirrorSlot = pim_with_amount(carried, carried.amount - drop_n)
+        inv.carried = next_carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+        return
+    }
+    if !mirror_slot_is_empty(carried) || !pim_slot_valid(slot_idx, extra_slots.len()) {
+        return
+    }
+    let slot: MirrorSlot = pim_get_any(inv, extra_slots, slot_idx)
+    if mirror_slot_is_empty(slot) {
+        return
+    }
+    let drop_n: i32 = if drop_all { slot.amount } else { 1i32 }
+    thrown = pim_with_amount(slot, drop_n)
+    let next_slot: MirrorSlot = pim_with_amount(slot, slot.amount - drop_n)
+    pim_set_any(mut inv, mut extra_slots, slot_idx, next_slot)
+    pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, slot_idx, next_slot)
+}
+
+priv fn pim_pickup_all_visit(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    idx: i32,
+    pass: u8,
+    mut carried: MirrorSlot,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    let other: MirrorSlot = pim_get_any(inv, extra_slots, idx)
+    if !mirror_slot_can_stack(carried, other) {
+        return
+    }
+    let cap: i32 = pim_merge_cap(carried, other)
+    if carried.amount >= cap {
+        return
+    }
+    // Pass 0 drains partial stacks before Pass 1 touches full stacks, matching vanilla doClick.
+    if pass == 0u8 && other.amount >= cap {
+        return
+    }
+    let take: i32 = pim_min_i32(other.amount, cap - carried.amount)
+    if take <= 0i32 {
+        return
+    }
+    let next_other: MirrorSlot = pim_with_amount(other, other.amount - take)
+    pim_set_any(mut inv, mut extra_slots, idx, next_other)
+    pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, idx, next_other)
+    carried = MirrorSlot {
+        item_key: carried.item_key,
+        amount: carried.amount + take,
+        max_stack: cap,
+        meta_hash: carried.meta_hash,
+    }
+}
+
+priv fn pim_apply_pickup_all(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    button: u8,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    if !pim_slot_valid(slot_idx, extra_slots.len()) {
+        return
+    }
+    let initial: MirrorSlot = pim_norm(inv.carried)
+    if mirror_slot_is_empty(initial) || initial.amount >= pim_effective_max(initial) {
+        return
+    }
+    // Vanilla double-click only triggers when the clicked slot is empty (already lifted by click 1).
+    if !mirror_slot_is_empty(pim_get_any(inv, extra_slots, slot_idx)) {
+        return
+    }
+    let carried: MirrorSlot = initial
+    let total: i32 = pim_total_slots_i32(extra_slots.len())
+    let pass: u8 = 0u8
+    while pass < 2u8 && carried.amount < pim_effective_max(carried) {
+        if button == 0u8 {
+            let cur: i32 = 0i32
+            while cur < total && carried.amount < pim_effective_max(carried) {
+                pim_pickup_all_visit(mut inv, mut extra_slots, cur, pass, mut carried, mut out_deltas, mut delta_count, mut truncated, mut changed)
+                cur += 1i32
+            }
+        } else {
+            let cur: i32 = total
+            while cur > 0i32 && carried.amount < pim_effective_max(carried) {
+                cur -= 1i32
+                pim_pickup_all_visit(mut inv, mut extra_slots, cur, pass, mut carried, mut out_deltas, mut delta_count, mut truncated, mut changed)
+            }
+        }
+        pass += 1u8
+    }
+    if carried.amount != initial.amount {
+        inv.carried = carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, carried)
+    }
+}
+
+priv fn pim_apply_clone_creative(
+    mut inv: PlayerInvMirror,
+    extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    if !mirror_slot_is_empty(inv.carried) || !pim_slot_valid(slot_idx, extra_slots.len()) {
+        return
+    }
+    let slot: MirrorSlot = pim_get_any(inv, extra_slots, slot_idx)
+    if mirror_slot_is_empty(slot) {
+        return
+    }
+    let cloned: MirrorSlot = pim_with_amount(slot, pim_effective_max(slot))
+    inv.carried = cloned
+    pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, cloned)
+}
+
+priv fn pim_apply_drag(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    drag_slots: [i32],
+    fixed_share: i32,
+    mut out_deltas: [InvDelta],
+    mut delta_count: u32,
+    mut truncated: bool,
+    mut changed: bool,
+) {
+    let carried: MirrorSlot = pim_norm(inv.carried)
+    if mirror_slot_is_empty(carried) || drag_slots.len() == 0u64 {
+        return
+    }
+    let share: i32 = fixed_share
+    if share == PIM_DRAG_EVEN_PASS {
+        let unique_compat: u64 = 0u64
+        let i: u64 = 0u64
+        while i < drag_slots.len() {
+            let sid: i32 = drag_slots[i]
+            if pim_is_first_in_slice(drag_slots, i) && pim_slot_valid(sid, extra_slots.len()) {
+                if pim_drag_accepts(pim_get_any(inv, extra_slots, sid), carried) {
+                    unique_compat += 1u64
+                }
+            }
+            i += 1u64
+        }
+        let carried_u: u64 = carried.amount.to_u64()
+        if unique_compat == 0u64 || unique_compat > carried_u {
+            return
+        }
+        share = (carried_u / unique_compat).to_i32()
+    }
+    if share <= 0i32 {
+        return
+    }
+    let rem: i32 = carried.amount
+    let cap_carried: i32 = pim_effective_max(carried)
+    let k: u64 = 0u64
+    while k < drag_slots.len() && rem > 0i32 {
+        let sid: i32 = drag_slots[k]
+        if pim_is_first_in_slice(drag_slots, k) && pim_slot_valid(sid, extra_slots.len()) {
+            let slot: MirrorSlot = pim_get_any(inv, extra_slots, sid)
+            if mirror_slot_is_empty(slot) {
+                let add: i32 = pim_min_i32(pim_min_i32(share, cap_carried), rem)
+                if add > 0i32 {
+                    let next_slot: MirrorSlot = pim_with_amount(carried, add)
+                    pim_set_any(mut inv, mut extra_slots, sid, next_slot)
+                    pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, sid, next_slot)
+                    rem -= add
+                }
+            } else if mirror_slot_can_stack(slot, carried) {
+                let space: i32 = pim_merge_space(slot, carried)
+                let add: i32 = pim_min_i32(pim_min_i32(share, space), rem)
+                if add > 0i32 {
+                    let next_slot: MirrorSlot = MirrorSlot {
+                        item_key: slot.item_key,
+                        amount: slot.amount + add,
+                        max_stack: pim_merge_cap(slot, carried),
+                        meta_hash: slot.meta_hash,
+                    }
+                    pim_set_any(mut inv, mut extra_slots, sid, next_slot)
+                    pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, sid, next_slot)
+                    rem -= add
+                }
+            }
+        }
+        k += 1u64
+    }
+    if rem != carried.amount {
+        let next_carried: MirrorSlot = pim_with_amount(carried, rem)
+        inv.carried = next_carried
+        pim_record_delta(mut out_deltas, mut delta_count, mut truncated, mut changed, INV_DELTA_CARRIED_SLOT, next_carried)
+    }
+}
+
+/// Applies one container click using exact Minecraft `AbstractContainerMenu.doClick` semantics.
+///
+/// Indices `0..41` address `inv.slots`, indices `>= 41` address `extra_slots[slot_idx - 41]`,
+/// and `CONTAINER_SLOT_OUTSIDE` (`-999`) drops from `inv.carried`. Performs zero heap allocations,
+/// writes deduplicated post-click deltas into `out_deltas`, and increments `inv.gen` when any
+/// slot or `inv.carried` changes. Supplying `out_deltas.len() >= 42 + extra_slots.len()` guarantees
+/// `deltas_truncated == false`.
+pub fn apply_container_click(
+    mut inv: PlayerInvMirror,
+    mut extra_slots: [MirrorSlot],
+    slot_idx: i32,
+    kind: ContainerClickKind,
+    button: u8,
+    drag_slots: [i32],
+    rules: [SlotGroupRule],
+    mut out_deltas: [InvDelta],
+) -> ClickOutcome {
+    let delta_count: u32 = 0u32
+    let truncated: bool = false
+    let changed: bool = false
+    let thrown: MirrorSlot = mirror_slot_empty()
+
+    match kind {
+        .PickupLeft => pim_apply_pickup_left(mut inv, mut extra_slots, slot_idx, mut out_deltas, mut delta_count, mut truncated, mut changed, mut thrown),
+        .PickupRight => pim_apply_pickup_right(mut inv, mut extra_slots, slot_idx, mut out_deltas, mut delta_count, mut truncated, mut changed, mut thrown),
+        .QuickMoveShift => pim_apply_quick_move(mut inv, mut extra_slots, slot_idx, rules, mut out_deltas, mut delta_count, mut truncated, mut changed),
+        .SwapHotbar => pim_apply_swap_hotbar(mut inv, mut extra_slots, slot_idx, button, mut out_deltas, mut delta_count, mut truncated, mut changed),
+        .ThrowOne => pim_apply_throw(mut inv, mut extra_slots, slot_idx, false, mut out_deltas, mut delta_count, mut truncated, mut changed, mut thrown),
+        .ThrowAll => pim_apply_throw(mut inv, mut extra_slots, slot_idx, true, mut out_deltas, mut delta_count, mut truncated, mut changed, mut thrown),
+        .PickupAllDouble => pim_apply_pickup_all(mut inv, mut extra_slots, slot_idx, button, mut out_deltas, mut delta_count, mut truncated, mut changed),
+        .CloneCreative => pim_apply_clone_creative(mut inv, extra_slots, slot_idx, mut out_deltas, mut delta_count, mut truncated, mut changed),
+        .DragEndEven => pim_apply_drag(mut inv, mut extra_slots, drag_slots, PIM_DRAG_EVEN_PASS, mut out_deltas, mut delta_count, mut truncated, mut changed),
+        .DragEndOne => pim_apply_drag(mut inv, mut extra_slots, drag_slots, PIM_DRAG_ONE_SHARE, mut out_deltas, mut delta_count, mut truncated, mut changed),
+    }
+
+    if changed {
+        inv.gen = pim_wrap_inc_u64(inv.gen)
+    }
+    ClickOutcome {
+        delta_count: delta_count,
+        thrown: thrown,
+        gen: inv.gen,
+        changed: changed,
+        deltas_truncated: truncated,
+    }
+}

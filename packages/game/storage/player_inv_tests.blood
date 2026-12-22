@@ -1,0 +1,757 @@
+namespace storage
+
+// Unit tests, 500-case randomized mass-conservation and delta-replay fuzz test (seed 0x6D6172726F77),
+// and `@budget(max_heap_allocs: 0)` verification for `player_inv.blood`.
+
+priv const PIM_TEST_FUZZ_SEED: u64 = 0x6D6172726F77u64
+priv const PIM_TEST_FUZZ_CASES: u64 = 500u64
+priv const PIM_TEST_STEPS_PER_CASE: u64 = 16u64
+priv const PIM_TEST_ITEM_TYPES: u64 = 8u64
+priv const PIM_TEST_EXTRA_CAP: u64 = 12u64
+priv const PIM_TEST_DELTA_CAP: u64 = 64u64
+priv const PIM_TEST_KEY_STONE: u64 = 101u64
+priv const PIM_TEST_KEY_IRON: u64 = 202u64
+priv const PIM_TEST_KEY_PEARL: u64 = 303u64
+priv const PIM_TEST_KEY_SWORD: u64 = 404u64
+priv const PIM_TEST_I32_MAX: i32 = 0x7FFF_FFFFi32
+priv const PIM_TEST_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+@overflow(wrap)
+priv fn pim_test_rng_next(mut state: u64) -> u64 {
+    state = state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn pim_test_rng_range(mut state: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= 1u64 {
+        return 0u64
+    }
+    pim_test_rng_next(mut state) % hi_excl
+}
+
+priv fn pim_test_catalog_key(idx: u64) -> u64 {
+    match idx {
+        0u64 => 10u64,
+        1u64 => 10u64,
+        2u64 => 20u64,
+        3u64 => 20u64,
+        4u64 => 30u64,
+        5u64 => 30u64,
+        6u64 => 40u64,
+        _ => 50u64,
+    }
+}
+
+priv fn pim_test_catalog_meta(idx: u64) -> u64 {
+    match idx {
+        0u64 => 0u64,
+        1u64 => 0xABCDu64,
+        2u64 => 0u64,
+        3u64 => 0x1234_5678u64,
+        4u64 => 0u64,
+        5u64 => 0xDEAD_BEEFu64,
+        6u64 => 0x0001u64,
+        _ => 0x0002u64,
+    }
+}
+
+priv fn pim_test_catalog_max(idx: u64) -> i32 {
+    match idx {
+        0u64 => 64i32,
+        1u64 => 64i32,
+        2u64 => 16i32,
+        3u64 => 16i32,
+        4u64 => 1i32,
+        5u64 => 1i32,
+        6u64 => 64i32,
+        _ => 32i32,
+    }
+}
+
+priv fn pim_test_catalog_index(item_key: u64, meta_hash: u64) -> u64 {
+    let i: u64 = 0u64
+    while i < PIM_TEST_ITEM_TYPES {
+        if pim_test_catalog_key(i) == item_key && pim_test_catalog_meta(i) == meta_hash {
+            return i
+        }
+        i += 1u64
+    }
+    PIM_TEST_ITEM_TYPES
+}
+
+priv fn pim_test_kind_from_u64(v: u64) -> ContainerClickKind {
+    match v {
+        0u64 => .PickupLeft,
+        1u64 => .PickupRight,
+        2u64 => .QuickMoveShift,
+        3u64 => .SwapHotbar,
+        4u64 => .ThrowOne,
+        5u64 => .ThrowAll,
+        6u64 => .PickupAllDouble,
+        7u64 => .DragEndEven,
+        _ => .DragEndOne,
+    }
+}
+
+priv fn pim_test_random_slot(mut rng: u64) -> MirrorSlot {
+    if pim_test_rng_range(mut rng, 100u64) < 55u64 {
+        return mirror_slot_empty()
+    }
+    let tid: u64 = pim_test_rng_range(mut rng, PIM_TEST_ITEM_TYPES)
+    let cap: i32 = pim_test_catalog_max(tid)
+    let amt: i32 = (1u64 + pim_test_rng_range(mut rng, cap.to_u64())).to_i32()
+    mirror_slot_new(pim_test_catalog_key(tid), amt, cap, pim_test_catalog_meta(tid))
+}
+
+priv fn pim_test_accumulate_slot(slot: MirrorSlot, mut totals: [i64]) {
+    if mirror_slot_is_empty(slot) {
+        assert slot.item_key == 0u64 && slot.amount == 0i32 && slot.meta_hash == 0u64
+        return
+    }
+    let tid: u64 = pim_test_catalog_index(slot.item_key, slot.meta_hash)
+    assert tid < PIM_TEST_ITEM_TYPES
+    assert slot.amount > 0i32 && slot.amount <= pim_test_catalog_max(tid)
+    totals[tid] += slot.amount.to_i64()
+}
+
+priv fn pim_test_tally_state(inv: PlayerInvMirror, extra: [MirrorSlot], mut totals: [i64]) {
+    let t: u64 = 0u64
+    while t < PIM_TEST_ITEM_TYPES {
+        totals[t] = 0i64
+        t += 1u64
+    }
+    let i: u64 = 0u64
+    while i < 41u64 {
+        pim_test_accumulate_slot(inv.slots[i], mut totals)
+        i += 1u64
+    }
+    let e: u64 = 0u64
+    while e < extra.len() {
+        pim_test_accumulate_slot(extra[e], mut totals)
+        e += 1u64
+    }
+    pim_test_accumulate_slot(inv.carried, mut totals)
+}
+
+priv fn pim_test_apply_delta_to_shadow(
+    mut shadow_inv: PlayerInvMirror,
+    mut shadow_extra: [MirrorSlot],
+    d: InvDelta,
+) {
+    let reconstructed: MirrorSlot = if d.item_key == 0u64 || d.amount <= 0i32 {
+        mirror_slot_empty()
+    } else {
+        let tid: u64 = pim_test_catalog_index(d.item_key, d.meta_hash)
+        assert tid < PIM_TEST_ITEM_TYPES
+        mirror_slot_new(d.item_key, d.amount, pim_test_catalog_max(tid), d.meta_hash)
+    }
+    if d.slot_id == INV_DELTA_CARRIED_SLOT {
+        shadow_inv.carried = reconstructed
+    } else if d.slot_id >= 0i32 && d.slot_id < PLAYER_INV_SLOT_COUNT {
+        shadow_inv.slots[d.slot_id.to_u64()] = reconstructed
+    } else {
+        let eidx: u64 = (d.slot_id - PLAYER_INV_SLOT_COUNT).to_u64()
+        assert d.slot_id >= PLAYER_INV_SLOT_COUNT && eidx < shadow_extra.len()
+        shadow_extra[eidx] = reconstructed
+    }
+}
+
+priv fn pim_test_assert_states_eq(a_inv: PlayerInvMirror, a_extra: [MirrorSlot], b_inv: PlayerInvMirror, b_extra: [MirrorSlot]) {
+    assert a_inv.carried == b_inv.carried
+    let i: u64 = 0u64
+    while i < 41u64 {
+        assert a_inv.slots[i] == b_inv.slots[i]
+        i += 1u64
+    }
+    assert a_extra.len() == b_extra.len()
+    let e: u64 = 0u64
+    while e < a_extra.len() {
+        assert a_extra[e] == b_extra[e]
+        e += 1u64
+    }
+}
+
+priv fn pim_test_find_delta(deltas: [InvDelta], count: u32, slot_id: i32) -> i32 {
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        if deltas[i].slot_id == slot_id {
+            return i.to_i32()
+        }
+        i += 1u64
+    }
+    -1i32
+}
+
+priv fn pim_test_assert_deltas_unique(deltas: [InvDelta], count: u32) {
+    let n: u64 = count.to_u64()
+    assert n <= deltas.len()
+    let i: u64 = 0u64
+    while i < n {
+        let j: u64 = i + 1u64
+        while j < n {
+            assert deltas[i].slot_id != deltas[j].slot_id
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pim_test_zero_alloc_hot_path(
+    mut inv: PlayerInvMirror,
+    mut extra: [MirrorSlot],
+    drag: [i32],
+    rules: [SlotGroupRule],
+    mut deltas: [InvDelta],
+) -> u64 {
+    let acc: u64 = 0u64
+    let iter: u32 = 0u32
+    while iter < 32u32 {
+        inv = PlayerInvMirror.new()
+        let e: u64 = 0u64
+        while e < extra.len() {
+            extra[e] = mirror_slot_empty()
+            e += 1u64
+        }
+        inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 40i32, 64i32, 0u64)
+        inv.slots[1u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 20i32, 64i32, 0u64)
+        inv.slots[2u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 64i32, 64i32, 0u64)
+        inv.slots[8u64] = mirror_slot_new(PIM_TEST_KEY_IRON, 12i32, 64i32, 7u64)
+        extra[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 10i32, 64i32, 0u64)
+
+        let o1: ClickOutcome = apply_container_click(mut inv, mut extra, 1i32, .PickupLeft, 0u8, drag[0..0], rules, mut deltas)
+        let o2: ClickOutcome = apply_container_click(mut inv, mut extra, 1i32, .PickupAllDouble, 0u8, drag[0..0], rules, mut deltas)
+        let o3: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .DragEndEven, 0u8, drag, rules, mut deltas)
+        let o4: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .PickupLeft, 0u8, drag[0..0], rules, mut deltas)
+        let o5: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .DragEndOne, 0u8, drag, rules, mut deltas)
+        let o6: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .QuickMoveShift, 0u8, drag[0..0], rules, mut deltas)
+        let o7: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .SwapHotbar, 8u8, drag[0..0], rules, mut deltas)
+        let o8: ClickOutcome = apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .PickupLeft, 0u8, drag[0..0], rules, mut deltas)
+        let o9: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .PickupRight, 0u8, drag[0..0], rules, mut deltas)
+        let o10: ClickOutcome = apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .PickupRight, 0u8, drag[0..0], rules, mut deltas)
+        let o11: ClickOutcome = apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .ThrowAll, 0u8, drag[0..0], rules, mut deltas)
+        let o12: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .ThrowOne, 0u8, drag[0..0], rules, mut deltas)
+        let o13: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .CloneCreative, 0u8, drag[0..0], rules, mut deltas)
+
+        acc += o1.delta_count.to_u64() + o2.delta_count.to_u64() + o3.delta_count.to_u64()
+        acc += o4.delta_count.to_u64() + o5.delta_count.to_u64() + o6.delta_count.to_u64()
+        acc += o7.delta_count.to_u64() + o8.thrown.amount.to_u64() + o9.delta_count.to_u64()
+        acc += o10.thrown.amount.to_u64() + o11.thrown.amount.to_u64() + o12.thrown.amount.to_u64()
+        acc += o13.delta_count.to_u64() + inv.gen
+        iter += 1u32
+    }
+    acc
+}
+
+test "pim_pickup_left_merge_swap_meta_and_throw" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let extra: [MirrorSlot; 2] = [mirror_slot_empty(); 2]
+    let deltas: [InvDelta; 16] = [inv_delta_empty(); 16]
+    let no_drag: [i32; 0] = []
+    let no_rules: [SlotGroupRule; 0] = []
+
+    inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 50i32, 64i32, 0u64)
+    inv.slots[1u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 30i32, 64i32, 0u64)
+    inv.slots[2u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 10i32, 64i32, 99u64)
+    inv.slots[3u64] = mirror_slot_new(PIM_TEST_KEY_IRON, 5i32, 64i32, 0u64)
+
+    // Pick up slot 1 (30 stone).
+    let r1: ClickOutcome = apply_container_click(mut inv, mut extra, 1i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    assert r1.changed && r1.gen == 1u64 && r1.delta_count == 2u32 && !r1.deltas_truncated
+    assert mirror_slot_is_empty(inv.slots[1u64])
+    assert inv.carried.amount == 30i32 && inv.carried.item_key == PIM_TEST_KEY_STONE
+
+    // Merge into slot 0 (50 -> 64, 16 stays on cursor).
+    let r2: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    assert r2.changed && r2.gen == 2u64 && inv.slots[0u64].amount == 64i32 && inv.carried.amount == 16i32
+
+    // Merging into already-full matching slot is a no-op.
+    let r3: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    assert !r3.changed && r3.gen == 2u64 && r3.delta_count == 0u32 && inv.carried.amount == 16i32
+
+    // Same item_key with different meta_hash must swap, never merge.
+    let r4: ClickOutcome = apply_container_click(mut inv, mut extra, 2i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    assert r4.changed && inv.slots[2u64].amount == 16i32 && inv.slots[2u64].meta_hash == 0u64
+    assert inv.carried.amount == 10i32 && inv.carried.meta_hash == 99u64
+
+    // Different item_key swaps.
+    let r5: ClickOutcome = apply_container_click(mut inv, mut extra, 3i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    assert r5.changed && inv.slots[3u64].item_key == PIM_TEST_KEY_STONE && inv.carried.item_key == PIM_TEST_KEY_IRON
+
+    // Left-click into empty extra slot 42 (extra[1]).
+    let r6: ClickOutcome = apply_container_click(mut inv, mut extra, 42i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    assert r6.changed && extra[1u64].amount == 5i32 && mirror_slot_is_empty(inv.carried)
+    let di: i32 = pim_test_find_delta(deltas, r6.delta_count, 42i32)
+    assert di >= 0i32 && deltas[di.to_u64()].amount == 5i32
+
+    // Pick up slot 2 and throw outside at -999.
+    let _: ClickOutcome = apply_container_click(mut inv, mut extra, 2i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    let r7: ClickOutcome = apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .PickupLeft, 0u8, no_drag, no_rules, mut deltas)
+    assert r7.changed && r7.thrown.amount == 16i32 && r7.thrown.item_key == PIM_TEST_KEY_STONE
+    assert mirror_slot_is_empty(inv.carried) && r7.delta_count == 1u32
+    assert deltas[0u64].slot_id == INV_DELTA_CARRIED_SLOT && deltas[0u64].amount == 0i32
+
+    // Empty outside click and out-of-bounds clicks are no-ops.
+    let g_before: u64 = inv.gen
+    assert !apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .PickupLeft, 0u8, no_drag, no_rules, mut deltas).changed
+    assert !apply_container_click(mut inv, mut extra, -5i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas).changed
+    assert !apply_container_click(mut inv, mut extra, 43i32, .PickupLeft, 0u8, no_drag, no_rules, mut deltas).changed
+    assert inv.gen == g_before
+}
+
+test "pim_pickup_right_half_place_one_and_overflow_safety" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let extra: [MirrorSlot; 1] = [mirror_slot_empty(); 1]
+    let deltas: [InvDelta; 16] = [inv_delta_empty(); 16]
+    let no_drag: [i32; 0] = []
+    let no_rules: [SlotGroupRule; 0] = []
+
+    // Odd stack: ceil(3/2) = 2 to cursor, floor(3/2) = 1 stays.
+    inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_PEARL, 3i32, 16i32, 0u64)
+    let r1: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .PickupRight, 1u8, no_drag, no_rules, mut deltas)
+    assert r1.changed && inv.carried.amount == 2i32 && inv.slots[0u64].amount == 1i32
+
+    // Place 1 onto empty extra slot 41.
+    let r2: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .PickupRight, 1u8, no_drag, no_rules, mut deltas)
+    assert r2.changed && extra[0u64].amount == 1i32 && inv.carried.amount == 1i32
+
+    // Place 1 onto matching slot 0 (1 -> 2, cursor cleared).
+    let r3: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .PickupRight, 1u8, no_drag, no_rules, mut deltas)
+    assert r3.changed && inv.slots[0u64].amount == 2i32 && mirror_slot_is_empty(inv.carried)
+
+    // Stack of 1: 1 to cursor, 0 stays.
+    let r4: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .PickupRight, 1u8, no_drag, no_rules, mut deltas)
+    assert r4.changed && inv.carried.amount == 1i32 && mirror_slot_is_empty(extra[0u64])
+
+    // Full pearl stack (16) blocks place-1.
+    inv.slots[4u64] = mirror_slot_new(PIM_TEST_KEY_PEARL, 16i32, 16i32, 0u64)
+    assert !apply_container_click(mut inv, mut extra, 4i32, .PickupRight, 1u8, no_drag, no_rules, mut deltas).changed
+
+    // Throw 1 from cursor at -999.
+    let r5: ClickOutcome = apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .PickupRight, 1u8, no_drag, no_rules, mut deltas)
+    assert r5.changed && r5.thrown.amount == 1i32 && mirror_slot_is_empty(inv.carried)
+
+    // Right-click half-pickup on i32::MAX must not overflow.
+    inv.slots[5u64] = mirror_slot_new(PIM_TEST_KEY_STONE, PIM_TEST_I32_MAX, PIM_TEST_I32_MAX, 0u64)
+    let r6: ClickOutcome = apply_container_click(mut inv, mut extra, 5i32, .PickupRight, 1u8, no_drag, no_rules, mut deltas)
+    assert r6.changed
+    assert inv.carried.amount == 1_073_741_824i32
+    assert inv.slots[5u64].amount == 1_073_741_823i32
+    assert inv.carried.amount + inv.slots[5u64].amount == PIM_TEST_I32_MAX
+
+    // Right-click on different item swaps (vanilla doClick behavior).
+    inv.carried = mirror_slot_new(PIM_TEST_KEY_IRON, 4i32, 64i32, 0u64)
+    inv.slots[6u64] = mirror_slot_new(PIM_TEST_KEY_SWORD, 1i32, 1i32, 11u64)
+    let r7: ClickOutcome = apply_container_click(mut inv, mut extra, 6i32, .PickupRight, 1u8, no_drag, no_rules, mut deltas)
+    assert r7.changed && inv.slots[6u64].item_key == PIM_TEST_KEY_IRON && inv.carried.item_key == PIM_TEST_KEY_SWORD
+}
+
+test "pim_quick_move_rules_partial_first_reverse_and_fallback" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let extra: [MirrorSlot; 3] = [mirror_slot_empty(); 3]
+    let deltas: [InvDelta; 64] = [inv_delta_empty(); 64]
+    let no_drag: [i32; 0] = []
+
+    // Slot 1 has partial 60 stone, slot 2 has 60 stone with different meta, slot 0 & 8 are empty.
+    inv.slots[1u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 60i32, 64i32, 0u64)
+    inv.slots[2u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 60i32, 64i32, 55u64)
+    extra[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 10i32, 64i32, 0u64)
+
+    let fwd_rules: [SlotGroupRule; 2] = [
+        SlotGroupRule { src_start: 41i32, src_end: 44i32, dst_start: 0i32, dst_end: 9i32, reverse: false },
+        SlotGroupRule { src_start: 41i32, src_end: 44i32, dst_start: 9i32, dst_end: 36i32, reverse: false },
+    ]
+    let r1: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .QuickMoveShift, 0u8, no_drag, fwd_rules, mut deltas)
+    assert r1.changed && mirror_slot_is_empty(extra[0u64])
+    // Partial slot 1 topped to 64 (4 moved), remaining 6 placed in first empty slot 0; meta 55 untouched.
+    assert inv.slots[1u64].amount == 64i32
+    assert inv.slots[0u64].amount == 6i32
+    assert inv.slots[2u64].amount == 60i32 && inv.slots[2u64].meta_hash == 55u64
+
+    // Reverse shift-move clears partial slot 3 first (62 -> 64), then fills partial slot 0 (6 -> 9) before empty slot 8.
+    inv.slots[3u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 62i32, 64i32, 0u64)
+    extra[1u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 5i32, 64i32, 0u64)
+    let rev_rules: [SlotGroupRule; 2] = [
+        // Overlapping rule containing src slot 42 must skip src itself and clamp end bound.
+        SlotGroupRule { src_start: 41i32, src_end: 44i32, dst_start: 0i32, dst_end: 9i32, reverse: true },
+        SlotGroupRule { src_start: 41i32, src_end: 44i32, dst_start: 42i32, dst_end: 9999i32, reverse: false },
+    ]
+    let r2: ClickOutcome = apply_container_click(mut inv, mut extra, 42i32, .QuickMoveShift, 0u8, no_drag, rev_rules, mut deltas)
+    assert r2.changed && mirror_slot_is_empty(extra[1u64])
+    assert inv.slots[3u64].amount == 64i32
+    assert inv.slots[0u64].amount == 9i32
+    assert mirror_slot_is_empty(inv.slots[8u64])
+
+    // With no partial stack matching iron and both slot 0 and slot 4..8 empty, reverse picks slot 8.
+    inv.slots[0u64] = mirror_slot_empty()
+    extra[1u64] = mirror_slot_new(PIM_TEST_KEY_IRON, 4i32, 64i32, 0u64)
+    let r2b: ClickOutcome = apply_container_click(mut inv, mut extra, 42i32, .QuickMoveShift, 0u8, no_drag, rev_rules, mut deltas)
+    assert r2b.changed && mirror_slot_is_empty(extra[1u64])
+    assert inv.slots[8u64].item_key == PIM_TEST_KEY_IRON && inv.slots[8u64].amount == 4i32
+    assert mirror_slot_is_empty(inv.slots[0u64])
+
+    // When first rule's destination is completely full, fallback rule receives overflow.
+    let i: u64 = 0u64
+    while i < 9u64 {
+        inv.slots[i] = mirror_slot_new(PIM_TEST_KEY_IRON, 64i32, 64i32, 0u64)
+        i += 1u64
+    }
+    extra[2u64] = mirror_slot_new(PIM_TEST_KEY_PEARL, 7i32, 16i32, 0u64)
+    let r3: ClickOutcome = apply_container_click(mut inv, mut extra, 43i32, .QuickMoveShift, 0u8, no_drag, fwd_rules, mut deltas)
+    assert r3.changed && mirror_slot_is_empty(extra[2u64])
+    assert inv.slots[9u64].item_key == PIM_TEST_KEY_PEARL && inv.slots[9u64].amount == 7i32
+
+    // Self-only destination rule and inverted ranges do nothing.
+    let bad_rules: [SlotGroupRule; 2] = [
+        SlotGroupRule { src_start: 9i32, src_end: 10i32, dst_start: 9i32, dst_end: 10i32, reverse: false },
+        SlotGroupRule { src_start: 9i32, src_end: 10i32, dst_start: 20i32, dst_end: 10i32, reverse: true },
+    ]
+    assert !apply_container_click(mut inv, mut extra, 9i32, .QuickMoveShift, 0u8, no_drag, bad_rules, mut deltas).changed
+    assert inv.slots[9u64].amount == 7i32
+}
+
+test "pim_swap_hotbar_throw_and_clone_creative" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let extra: [MirrorSlot; 1] = [mirror_slot_new(PIM_TEST_KEY_IRON, 12i32, 64i32, 3u64)]
+    let deltas: [InvDelta; 16] = [inv_delta_empty(); 16]
+    let no_drag: [i32; 0] = []
+    let no_rules: [SlotGroupRule; 0] = []
+
+    inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 5i32, 64i32, 0u64)
+    inv.slots[8u64] = mirror_slot_new(PIM_TEST_KEY_PEARL, 4i32, 16i32, 0u64)
+
+    // Swap extra[0] (41) with hotbar 8.
+    let r1: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .SwapHotbar, 8u8, no_drag, no_rules, mut deltas)
+    assert r1.changed && extra[0u64].item_key == PIM_TEST_KEY_PEARL && inv.slots[8u64].item_key == PIM_TEST_KEY_IRON
+
+    // Swap with self and out-of-range hotbar buttons (9, 40) are no-ops.
+    assert !apply_container_click(mut inv, mut extra, 0i32, .SwapHotbar, 0u8, no_drag, no_rules, mut deltas).changed
+    assert !apply_container_click(mut inv, mut extra, 41i32, .SwapHotbar, 9u8, no_drag, no_rules, mut deltas).changed
+    assert !apply_container_click(mut inv, mut extra, 41i32, .SwapHotbar, 40u8, no_drag, no_rules, mut deltas).changed
+
+    // ThrowOne / ThrowAll from extra[0].
+    let r2: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .ThrowOne, 0u8, no_drag, no_rules, mut deltas)
+    assert r2.changed && r2.thrown.amount == 1i32 && extra[0u64].amount == 3i32
+    let r3: ClickOutcome = apply_container_click(mut inv, mut extra, 41i32, .ThrowAll, 0u8, no_drag, no_rules, mut deltas)
+    assert r3.changed && r3.thrown.amount == 3i32 && mirror_slot_is_empty(extra[0u64])
+
+    // CloneCreative on empty cursor fills max_stack preserving meta_hash.
+    let r4: ClickOutcome = apply_container_click(mut inv, mut extra, 8i32, .CloneCreative, 2u8, no_drag, no_rules, mut deltas)
+    assert r4.changed && inv.carried.item_key == PIM_TEST_KEY_IRON && inv.carried.amount == 64i32 && inv.carried.meta_hash == 3u64
+    assert inv.slots[8u64].amount == 12i32
+
+    // CloneCreative and slot ThrowOne are blocked while cursor is non-empty.
+    assert !apply_container_click(mut inv, mut extra, 0i32, .CloneCreative, 2u8, no_drag, no_rules, mut deltas).changed
+    assert !apply_container_click(mut inv, mut extra, 0i32, .ThrowOne, 0u8, no_drag, no_rules, mut deltas).changed
+    assert inv.slots[0u64].amount == 5i32
+
+    // ThrowOne / ThrowAll at -999 drops from cursor even when non-empty.
+    let r5: ClickOutcome = apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .ThrowOne, 0u8, no_drag, no_rules, mut deltas)
+    assert r5.changed && r5.thrown.amount == 1i32 && inv.carried.amount == 63i32
+    let r6: ClickOutcome = apply_container_click(mut inv, mut extra, CONTAINER_SLOT_OUTSIDE, .ThrowAll, 0u8, no_drag, no_rules, mut deltas)
+    assert r6.changed && r6.thrown.amount == 63i32 && mirror_slot_is_empty(inv.carried)
+}
+
+test "pim_pickup_all_double_skips_full_stacks_first" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let extra: [MirrorSlot; 1] = [mirror_slot_new(PIM_TEST_KEY_STONE, 5i32, 64i32, 0u64)]
+    let deltas: [InvDelta; 64] = [inv_delta_empty(); 64]
+    let no_drag: [i32; 0] = []
+    let no_rules: [SlotGroupRule; 0] = []
+
+    inv.carried = mirror_slot_new(PIM_TEST_KEY_STONE, 10i32, 64i32, 0u64)
+    inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 64i32, 64i32, 0u64)
+    inv.slots[1u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 20i32, 64i32, 0u64)
+    inv.slots[2u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 64i32, 64i32, 0u64)
+    inv.slots[3u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 15i32, 64i32, 77u64)
+
+    // Non-empty target slot is a no-op (vanilla doClick guard).
+    assert !apply_container_click(mut inv, mut extra, 0i32, .PickupAllDouble, 0u8, no_drag, no_rules, mut deltas).changed
+
+    // Empty slot 5 triggers forward double-click: partials (20 + 5) drained first, then 29 from slot 0.
+    let r1: ClickOutcome = apply_container_click(mut inv, mut extra, 5i32, .PickupAllDouble, 0u8, no_drag, no_rules, mut deltas)
+    assert r1.changed && inv.carried.amount == 64i32
+    assert mirror_slot_is_empty(inv.slots[1u64])
+    assert mirror_slot_is_empty(extra[0u64])
+    assert inv.slots[0u64].amount == 35i32
+    assert inv.slots[2u64].amount == 64i32
+    assert inv.slots[3u64].amount == 15i32
+
+    // Already-full cursor is a no-op.
+    assert !apply_container_click(mut inv, mut extra, 5i32, .PickupAllDouble, 0u8, no_drag, no_rules, mut deltas).changed
+
+    // Backward double-click (button != 0) drains slot 2 before slot 0.
+    inv.carried = mirror_slot_new(PIM_TEST_KEY_STONE, 40i32, 64i32, 0u64)
+    inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 64i32, 64i32, 0u64)
+    inv.slots[2u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 64i32, 64i32, 0u64)
+    let r2: ClickOutcome = apply_container_click(mut inv, mut extra, 5i32, .PickupAllDouble, 1u8, no_drag, no_rules, mut deltas)
+    assert r2.changed && inv.carried.amount == 64i32
+    assert inv.slots[2u64].amount == 40i32
+    assert inv.slots[0u64].amount == 64i32
+}
+
+test "pim_drag_even_and_one_dedup_and_clamping" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let extra: [MirrorSlot; 2] = [mirror_slot_empty(); 2]
+    let deltas: [InvDelta; 64] = [inv_delta_empty(); 64]
+    let no_rules: [SlotGroupRule; 0] = []
+
+    inv.carried = mirror_slot_new(PIM_TEST_KEY_STONE, 10i32, 64i32, 0u64)
+    inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 62i32, 64i32, 0u64)
+    inv.slots[1u64] = mirror_slot_new(PIM_TEST_KEY_IRON, 5i32, 64i32, 0u64)
+    inv.slots[2u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 5i32, 64i32, 8u64)
+
+    // Duplicates (0, 41), incompatible (1, 2), and invalid (-1, 99) are ignored; unique compatible = {0, 41, 3}.
+    let drag: [i32; 9] = [0i32, 0i32, 1i32, 2i32, 41i32, -1i32, 99i32, 3i32, 41i32]
+    let r1: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .DragEndEven, 0u8, drag, no_rules, mut deltas)
+    // share = floor(10 / 3) = 3; slot 0 takes 2 (clamped to 64), slot 41 takes 3, slot 3 takes 3; rem = 2.
+    assert r1.changed && !r1.deltas_truncated && r1.delta_count == 4u32
+    pim_test_assert_deltas_unique(deltas, r1.delta_count)
+    assert inv.slots[0u64].amount == 64i32
+    assert extra[0u64].amount == 3i32
+    assert inv.slots[3u64].amount == 3i32
+    assert inv.slots[1u64].amount == 5i32
+    assert inv.slots[2u64].amount == 5i32
+    assert inv.carried.amount == 2i32
+
+    // DragEndEven with more unique compatible slots than carried items is a no-op.
+    let drag_wide: [i32; 3] = [10i32, 11i32, 12i32]
+    assert !apply_container_click(mut inv, mut extra, 0i32, .DragEndEven, 0u8, drag_wide, no_rules, mut deltas).changed
+    assert inv.carried.amount == 2i32
+
+    // DragEndOne places 1 each into deduplicated slots until cursor runs out.
+    let drag_one: [i32; 4] = [10i32, 10i32, 42i32, 11i32]
+    let r2: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .DragEndOne, 1u8, drag_one, no_rules, mut deltas)
+    assert r2.changed && inv.slots[10u64].amount == 1i32 && extra[1u64].amount == 1i32
+    assert mirror_slot_is_empty(inv.slots[11u64]) && mirror_slot_is_empty(inv.carried)
+}
+
+test "pim_delta_truncation_gen_wrap_and_overstack" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    inv.gen = PIM_TEST_U64_MAX
+    inv.slots[0u64] = mirror_slot_new(PIM_TEST_KEY_STONE, 20i32, 64i32, 0u64)
+    let extra: [MirrorSlot; 0] = []
+    let no_drag: [i32; 0] = []
+    let no_rules: [SlotGroupRule; 0] = []
+
+    // Zero-length delta buffer still mutates cleanly, sets changed + deltas_truncated, and wraps gen.
+    let tiny0: [InvDelta; 0] = []
+    let r0: ClickOutcome = apply_container_click(mut inv, mut extra, 0i32, .PickupLeft, 0u8, no_drag, no_rules, mut tiny0)
+    assert r0.changed && r0.deltas_truncated && r0.delta_count == 0u32 && inv.gen == 0u64 && r0.gen == 0u64
+    assert inv.carried.amount == 20i32
+
+    // Length-1 delta buffer retains first delta and reports truncation when 2 slots change.
+    let tiny1: [InvDelta; 1] = [inv_delta_empty(); 1]
+    let r1: ClickOutcome = apply_container_click(mut inv, mut extra, 1i32, .PickupLeft, 0u8, no_drag, no_rules, mut tiny1)
+    assert r1.changed && r1.deltas_truncated && r1.delta_count == 1u32 && inv.slots[1u64].amount == 20i32
+
+    // Overstacked cursor (100, max_stack 64) places 64 into empty slot and keeps 36.
+    let full: [InvDelta; 16] = [inv_delta_empty(); 16]
+    inv.carried = MirrorSlot { item_key: PIM_TEST_KEY_STONE, amount: 100i32, max_stack: 64i32, meta_hash: 0u64 }
+    let r2: ClickOutcome = apply_container_click(mut inv, mut extra, 2i32, .PickupLeft, 0u8, no_drag, no_rules, mut full)
+    assert r2.changed && !r2.deltas_truncated && inv.slots[2u64].amount == 64i32 && inv.carried.amount == 36i32
+
+    // Overstacked hotbar swap into empty slot splits at max_stack without losing items.
+    inv.carried = mirror_slot_empty()
+    inv.slots[0u64] = MirrorSlot { item_key: PIM_TEST_KEY_IRON, amount: 90i32, max_stack: 64i32, meta_hash: 0u64 }
+    let r3: ClickOutcome = apply_container_click(mut inv, mut extra, 3i32, .SwapHotbar, 0u8, no_drag, no_rules, mut full)
+    assert r3.changed && inv.slots[3u64].amount == 64i32 && inv.slots[0u64].amount == 26i32
+
+    // Helper bounds checks, negative-amount normalization, and max_stack == 0 fallback (64).
+    assert !PlayerInvMirror.set(mut inv, -1i32, mirror_slot_new(PIM_TEST_KEY_STONE, 1i32, 64i32, 0u64))
+    assert !PlayerInvMirror.set(mut inv, 41i32, mirror_slot_new(PIM_TEST_KEY_STONE, 1i32, 64i32, 0u64))
+    assert mirror_slot_is_empty(PlayerInvMirror.get(inv, -1i32))
+    assert mirror_slot_is_empty(PlayerInvMirror.get(inv, 41i32))
+    assert PlayerInvMirror.set(mut inv, 40i32, MirrorSlot { item_key: PIM_TEST_KEY_STONE, amount: -5i32, max_stack: 64i32, meta_hash: 2u64 })
+    assert mirror_slot_is_empty(PlayerInvMirror.get(inv, 40i32))
+    assert PlayerInvMirror.get(inv, 40i32).item_key == 0u64
+    let raw_zero_cap: MirrorSlot = mirror_slot_new(PIM_TEST_KEY_STONE, 10i32, 0i32, 0u64)
+    assert raw_zero_cap.max_stack == MIRROR_DEFAULT_MAX_STACK
+    inv.slots[40u64] = MirrorSlot { item_key: PIM_TEST_KEY_STONE, amount: 50i32, max_stack: 0i32, meta_hash: 0u64 }
+    inv.carried = MirrorSlot { item_key: PIM_TEST_KEY_STONE, amount: 20i32, max_stack: 0i32, meta_hash: 0u64 }
+    let r4: ClickOutcome = apply_container_click(mut inv, mut extra, PLAYER_OFFHAND_SLOT, .PickupLeft, 0u8, no_drag, no_rules, mut full)
+    assert r4.changed && inv.slots[40u64].amount == 64i32 && inv.carried.amount == 6i32
+}
+
+test "pim_fuzz_500_cases_strict_mass_conservation" {
+    let rng: u64 = PIM_TEST_FUZZ_SEED
+    let kind_hits: [u32; 9] = [0u32; 9]
+    let kind_mutations: [u32; 9] = [0u32; 9]
+    let total_steps: u64 = 0u64
+    let truncated_steps: u64 = 0u64
+    let deltas_full: [InvDelta; 64] = [inv_delta_empty(); 64]
+    let extra_buf: [MirrorSlot; 12] = [mirror_slot_empty(); 12]
+    let shadow_extra_buf: [MirrorSlot; 12] = [mirror_slot_empty(); 12]
+    let drag_buf: [i32; 16] = [0i32; 16]
+    let rules_buf: [SlotGroupRule; 4] = [
+        SlotGroupRule { src_start: 0i32, src_end: 9i32, dst_start: 9i32, dst_end: 36i32, reverse: false },
+        SlotGroupRule { src_start: 9i32, src_end: 36i32, dst_start: 0i32, dst_end: 9i32, reverse: true },
+        SlotGroupRule { src_start: 41i32, src_end: 53i32, dst_start: 0i32, dst_end: 36i32, reverse: false },
+        SlotGroupRule { src_start: 0i32, src_end: 36i32, dst_start: 41i32, dst_end: 53i32, reverse: true },
+    ]
+    let initial_totals: [i64; 8] = [0i64; 8]
+    let thrown_totals: [i64; 8] = [0i64; 8]
+    let cur_totals: [i64; 8] = [0i64; 8]
+
+    let case_idx: u64 = 0u64
+    while case_idx < PIM_TEST_FUZZ_CASES {
+        let extra_len: u64 = 1u64 + pim_test_rng_range(mut rng, PIM_TEST_EXTRA_CAP)
+        let total_slots: u64 = 41u64 + extra_len
+        let inv: PlayerInvMirror = PlayerInvMirror.new()
+        let i: u64 = 0u64
+        while i < 41u64 {
+            inv.slots[i] = pim_test_random_slot(mut rng)
+            i += 1u64
+        }
+        inv.carried = pim_test_random_slot(mut rng)
+        let e: u64 = 0u64
+        while e < extra_len {
+            extra_buf[e] = pim_test_random_slot(mut rng)
+            shadow_extra_buf[e] = extra_buf[e]
+            e += 1u64
+        }
+        let shadow_inv: PlayerInvMirror = PlayerInvMirror.duplicate(inv)
+        pim_test_tally_state(inv, extra_buf[0..extra_len], mut initial_totals)
+        let t: u64 = 0u64
+        while t < PIM_TEST_ITEM_TYPES {
+            thrown_totals[t] = 0i64
+            t += 1u64
+        }
+
+        let step: u64 = 0u64
+        while step < PIM_TEST_STEPS_PER_CASE {
+            let kind_u: u64 = pim_test_rng_range(mut rng, 9u64)
+            let kind: ContainerClickKind = pim_test_kind_from_u64(kind_u)
+            kind_hits[kind_u] += 1u32
+
+            let slot_roll: u64 = pim_test_rng_range(mut rng, 20u64)
+            let slot_idx: i32 = if slot_roll == 0u64 {
+                CONTAINER_SLOT_OUTSIDE
+            } else if slot_roll == 1u64 {
+                -3i32
+            } else if slot_roll == 2u64 {
+                (total_slots + 4u64).to_i32()
+            } else {
+                pim_test_rng_range(mut rng, total_slots).to_i32()
+            }
+            let button: u8 = pim_test_rng_range(mut rng, 12u64).to_u8()
+
+            let drag_len: u64 = pim_test_rng_range(mut rng, 17u64)
+            let d: u64 = 0u64
+            while d < drag_len {
+                if d > 0u64 && pim_test_rng_range(mut rng, 4u64) == 0u64 {
+                    drag_buf[d] = drag_buf[d - 1u64]
+                } else if pim_test_rng_range(mut rng, 16u64) == 0u64 {
+                    drag_buf[d] = -2i32
+                } else {
+                    drag_buf[d] = pim_test_rng_range(mut rng, total_slots + 2u64).to_i32()
+                }
+                d += 1u64
+            }
+
+            let rule_count: u64 = pim_test_rng_range(mut rng, 5u64)
+            let rc: u64 = 0u64
+            while rc < rule_count {
+                let s0: i32 = pim_test_rng_range(mut rng, total_slots + 2u64).to_i32()
+                let s1: i32 = pim_test_rng_range(mut rng, total_slots + 4u64).to_i32()
+                let d0: i32 = pim_test_rng_range(mut rng, total_slots + 2u64).to_i32() - 1i32
+                let d1: i32 = pim_test_rng_range(mut rng, total_slots + 4u64).to_i32()
+                rules_buf[rc] = SlotGroupRule {
+                    src_start: s0,
+                    src_end: s1,
+                    dst_start: d0,
+                    dst_end: d1,
+                    reverse: pim_test_rng_range(mut rng, 2u64) == 1u64,
+                }
+                rc += 1u64
+            }
+
+            // Exercise truncated delta buffers on a subset of steps as well as full replay.
+            let delta_cap: u64 = if pim_test_rng_range(mut rng, 16u64) == 0u64 {
+                pim_test_rng_range(mut rng, 4u64)
+            } else {
+                PIM_TEST_DELTA_CAP
+            }
+
+            let prev_gen: u64 = inv.gen
+            let out: ClickOutcome = apply_container_click(
+                mut inv,
+                mut extra_buf[0..extra_len],
+                slot_idx,
+                kind,
+                button,
+                drag_buf[0..drag_len],
+                rules_buf[0..rule_count],
+                mut deltas_full[0..delta_cap],
+            )
+            assert out.gen == inv.gen
+            assert out.changed == (out.gen != prev_gen)
+            assert out.changed == (out.delta_count > 0u32 || out.deltas_truncated)
+            pim_test_assert_deltas_unique(deltas_full[0..delta_cap], out.delta_count)
+
+            let may_throw: bool = kind_u == 4u64 || kind_u == 5u64 || ((kind_u == 0u64 || kind_u == 1u64) && slot_idx == CONTAINER_SLOT_OUTSIDE)
+            if !may_throw {
+                assert mirror_slot_is_empty(out.thrown)
+            }
+            if out.changed {
+                kind_mutations[kind_u] += 1u32
+            }
+            if out.deltas_truncated {
+                truncated_steps += 1u64
+            }
+            total_steps += 1u64
+
+            if !out.deltas_truncated {
+                let di: u64 = 0u64
+                while di < out.delta_count.to_u64() {
+                    pim_test_apply_delta_to_shadow(mut shadow_inv, mut shadow_extra_buf[0..extra_len], deltas_full[di])
+                    di += 1u64
+                }
+                pim_test_assert_states_eq(inv, extra_buf[0..extra_len], shadow_inv, shadow_extra_buf[0..extra_len])
+            } else {
+                shadow_inv = PlayerInvMirror.duplicate(inv)
+                let se: u64 = 0u64
+                while se < extra_len {
+                    shadow_extra_buf[se] = extra_buf[se]
+                    se += 1u64
+                }
+            }
+
+            pim_test_accumulate_slot(out.thrown, mut thrown_totals)
+            pim_test_tally_state(inv, extra_buf[0..extra_len], mut cur_totals)
+            let k: u64 = 0u64
+            while k < PIM_TEST_ITEM_TYPES {
+                assert cur_totals[k] + thrown_totals[k] == initial_totals[k]
+                k += 1u64
+            }
+            step += 1u64
+        }
+        case_idx += 1u64
+    }
+
+    assert case_idx == PIM_TEST_FUZZ_CASES
+    assert total_steps == PIM_TEST_FUZZ_CASES * PIM_TEST_STEPS_PER_CASE
+    assert truncated_steps > 0u64
+    let kh: u64 = 0u64
+    while kh < 9u64 {
+        assert kind_hits[kh] > 0u32
+        assert kind_mutations[kh] > 0u32
+        kh += 1u64
+    }
+}
+
+test "pim_zero_heap_allocs_hot_path" {
+    let inv: PlayerInvMirror = PlayerInvMirror.new()
+    let extra: [MirrorSlot; 8] = [mirror_slot_empty(); 8]
+    let drag: [i32; 10] = [3i32, 4i32, 3i32, 5i32, 41i32, 42i32, 41i32, 6i32, 7i32, 9i32]
+    let rules: [SlotGroupRule; 2] = [
+        SlotGroupRule { src_start: 41i32, src_end: 49i32, dst_start: 9i32, dst_end: 36i32, reverse: false },
+        SlotGroupRule { src_start: 41i32, src_end: 49i32, dst_start: 0i32, dst_end: 9i32, reverse: true },
+    ]
+    let deltas: [InvDelta; 64] = [inv_delta_empty(); 64]
+    let score: u64 = pim_test_zero_alloc_hot_path(mut inv, mut extra, drag, rules, mut deltas)
+    assert score > 0u64
+}

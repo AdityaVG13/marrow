@@ -801,3 +801,421 @@ pub fn emit_demo_frame_beams_steady(
 pub fn build_laserio_demo_clot() -> Vec<u8> {
     build_laserio_clot()
 }
+
+// ---------------------------------------------------------------------------
+// Live Block Placement, Break, Wrench Interaction, and World Beam Emission
+// ---------------------------------------------------------------------------
+
+priv const LBR_POS_XZ_MIN: i32 = -33_554_432i32
+priv const LBR_POS_XZ_MAX: i32 = 33_554_431i32
+priv const LBR_POS_Y_MIN: i32 = -2048i32
+priv const LBR_POS_Y_MAX: i32 = 2047i32
+priv const LBR_MAX_EMIT_SEGS: u64 = 0xFFFF_FFFEu64
+
+/// Result of dispatching a live player block right-click against `LaserWorld`.
+///
+/// Check `consumed` to cancel the host's default block-use or placement pass,
+/// `open_node_screen` / `open_connector_screen` to open the matching GUI on
+/// `active_face` (`0..5`: `DOWN`, `UP`, `NORTH`, `SOUTH`, `WEST`, `EAST`), and
+/// `wrench` / `link_changed` for `LaserWrench` feedback and beam updates.
+@derive(Copy, Eq)
+pub struct LaserInteractOutcome {
+    /// `true` when the interaction targeted a live LaserIO block and was handled.
+    pub consumed: bool,
+    /// `true` when the caller should open `LaserNodeScreen` for `node_id`.
+    pub open_node_screen: bool,
+    /// `true` when the caller should open `ConnectorScreen` for `node_id`.
+    pub open_connector_screen: bool,
+    /// Selected node face tab (`0..5`: `DOWN`, `UP`, `NORTH`, `SOUTH`, `WEST`, `EAST`).
+    pub active_face: u8,
+    /// Dense `LaserWorld` node ID of the interacted block, or `NODE_NONE` when unhandled.
+    pub node_id: u32,
+    /// Outcome of a `LaserWrench` bind or link action (`WrenchResult.None` otherwise).
+    pub wrench: WrenchResult,
+    /// `true` when a local laser link or `LaserConnectorAdv` pair was created or removed.
+    pub link_changed: bool,
+}
+
+/// Returns an unhandled no-op `LaserInteractOutcome`.
+pub fn LaserInteractOutcome.none() -> LaserInteractOutcome {
+    LaserInteractOutcome {
+        consumed: false,
+        open_node_screen: false,
+        open_connector_screen: false,
+        active_face: graph.DIR_DOWN,
+        node_id: NODE_NONE,
+        wrench: .None,
+        link_changed: false,
+    }
+}
+
+priv fn lbr_in_pos_bounds(x: i32, y: i32, z: i32) -> bool {
+    x >= LBR_POS_XZ_MIN && x <= LBR_POS_XZ_MAX
+        && z >= LBR_POS_XZ_MIN && z <= LBR_POS_XZ_MAX
+        && y >= LBR_POS_Y_MIN && y <= LBR_POS_Y_MAX
+}
+
+priv fn lbr_clamp_face(face: u8) -> u8 {
+    if face < graph.DIR_COUNT { face } else { graph.DIR_DOWN }
+}
+
+priv fn lbr_wrench_changed_link(res: WrenchResult) -> bool {
+    match res {
+        .LinkedLocal => true,
+        .UnlinkedLocal => true,
+        .LinkedAdv => true,
+        .UnlinkedAdv => true,
+        _ => false,
+    }
+}
+
+priv fn lbr_build_beam_link(world: LaserWorld, lo: u32, hi: u32, node_u8: u8) -> BeamLink {
+    let lu: u64 = lo.to_u64()
+    let hu: u64 = hi.to_u64()
+    let (sx, sy, sz) = graph.unpack_pos(world.grid.node_pos[lu])
+    let (dx, dy, dz) = graph.unpack_pos(world.grid.node_pos[hu])
+    let is_conn: bool = world.node_kind[lu] != node_u8 || world.node_kind[hu] != node_u8
+    BeamLink.from_blocks(
+        lo,
+        sx,
+        sy,
+        sz,
+        hi,
+        dx,
+        dy,
+        dz,
+        world.node_color_rgba[lu],
+        world.node_wrench_alpha[lu],
+        BEAM_NO_CHANNEL_TINT,
+        is_conn,
+    )
+}
+
+/// Returns the canonical 64-bit `xxh64` content hash for `laserio:laser_wrench`.
+pub fn laserio_wrench_item_hash() -> u64 {
+    content.id_hash_full("laserio:laser_wrench")
+}
+
+/// Returns `true` when `held_item_hash` matches `laserio:laser_wrench`.
+pub fn laserio_is_wrench_item(held_item_hash: u64) -> bool {
+    held_item_hash == laserio_wrench_item_hash()
+}
+
+/// Maps a 64-bit `xxh64` content block hash to its `LaserBlockKind`, or `.None`
+/// if the hash is not one of the 3 registered LaserIO blocks.
+pub fn laserio_block_kind_from_hash(block_hash: u64) -> Option<LaserBlockKind> {
+    if block_hash == content.id_hash_full("laserio:laser_node") {
+        .Some(.Node)
+    } else if block_hash == content.id_hash_full("laserio:laser_connector") {
+        .Some(.Connector)
+    } else if block_hash == content.id_hash_full("laserio:laser_connector_advanced") {
+        .Some(.ConnectorAdv)
+    } else {
+        .None
+    }
+}
+
+/// Registers a newly placed LaserIO block in `w` at `(dim, x, y, z)`.
+///
+/// Connectors attach to the clicked face (`graph.dir_opposite(clicked_face)`),
+/// while `LaserNode` stores `graph.DIR_DOWN`. Returns `.None` if `block_hash` is
+/// not a LaserIO block or `(x, y, z)` lies outside the packed `BlockPos` range.
+pub fn laserio_handle_block_place(
+    mut w: LaserWorld,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_hash: u64,
+    clicked_face: u8,
+) -> Option<u32> {
+    if !lbr_in_pos_bounds(x, y, z) {
+        return .None
+    }
+    let .Some(kind) = laserio_block_kind_from_hash(block_hash) else {
+        return .None
+    }
+    let face: u8 = lbr_clamp_face(clicked_face)
+    let facing: u8 = match kind {
+        .Node => graph.DIR_DOWN,
+        .Connector => graph.dir_opposite(face),
+        .ConnectorAdv => graph.dir_opposite(face),
+    }
+    let pos: u64 = graph.pack_pos(x, y, z)
+    .Some(LaserWorld.add_node(mut w, dim, pos, kind, facing))
+}
+
+/// Removes a broken LaserIO block at `(dim, x, y, z)`, severing all incident
+/// links and reciprocal `LaserConnectorAdv` partners, clearing `pending_link` if
+/// it pointed at the removed block, and returning its dropped cards/overclockers.
+///
+/// Returns `.None` when no live LaserIO block occupies `(dim, x, y, z)` or the
+/// coordinate lies outside the packed `BlockPos` range.
+pub fn laserio_handle_block_break(
+    mut w: LaserWorld,
+    mut pending_link: LaserWrench,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<RemovedNodeDrops> {
+    if !lbr_in_pos_bounds(x, y, z) {
+        return .None
+    }
+    let pos: u64 = graph.pack_pos(x, y, z)
+    let .Some(node_id) = LaserWorld.node_at(w, dim, pos) else {
+        return .None
+    }
+    if pending_link.has_bound && pending_link.bound_dim == dim && pending_link.bound_pos == pos {
+        pending_link = LaserWrench.new()
+    }
+    .Some(LaserWorld.remove_node(mut w, node_id))
+}
+
+/// Handles a live player right-click on `(dim, x, y, z)` against `LaserWorld`.
+///
+/// Behavior:
+/// - Sneak + right-click with `laserio:laser_wrench` on any LaserIO block calls
+///   `wrench_bind` to store `(dim, x, y, z)` into `pending_link` (or clear it if
+///   already bound to the same block).
+/// - Right-click with `laserio:laser_wrench` on a second LaserIO block delegates
+///   to `wrench_link`, enforcing `MAX_LOCAL_LINK_DIST_SQ` (`dist_sq < 64`, same
+///   dimension) for local links or unlimited cross-dimension pairing when both
+///   endpoints are `laserio:laser_connector_advanced`. Clears `pending_link` when
+///   the link is toggled (or if the previously bound source block no longer exists).
+/// - Right-click without the wrench on a `laserio:laser_node` returns
+///   `open_node_screen = true` with `active_face = clicked_face` (`0..5`,
+///   `D/U/N/S/W/E`). Empty-hand sneak + right-click opens `graph.dir_opposite`,
+///   while sneaking with a non-wrench item returns unhandled so block placement
+///   passes through.
+/// - Right-click without the wrench (not sneaking) on a connector returns
+///   `open_connector_screen = true`.
+pub fn laserio_handle_block_interact(
+    mut w: LaserWorld,
+    mut pending_link: LaserWrench,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    clicked_face: u8,
+    held_item_hash: u64,
+    sneaking: bool,
+) -> LaserInteractOutcome {
+    if !lbr_in_pos_bounds(x, y, z) {
+        return LaserInteractOutcome.none()
+    }
+    let pos: u64 = graph.pack_pos(x, y, z)
+    let .Some(node_id) = LaserWorld.node_at(w, dim, pos) else {
+        return LaserInteractOutcome.none()
+    }
+    let face: u8 = lbr_clamp_face(clicked_face)
+    if laserio_is_wrench_item(held_item_hash) {
+        if sneaking {
+            let res: WrenchResult = wrench_bind(mut pending_link, w, dim, pos, false)
+            if res == .Cleared {
+                pending_link = LaserWrench.new()
+            }
+            return LaserInteractOutcome {
+                consumed: true,
+                open_node_screen: false,
+                open_connector_screen: false,
+                active_face: face,
+                node_id,
+                wrench: res,
+                link_changed: false,
+            }
+        }
+        if pending_link.has_bound
+            && LaserWorld.node_at(w, pending_link.bound_dim, pending_link.bound_pos).is_none()
+        {
+            pending_link = LaserWrench.new()
+            return LaserInteractOutcome {
+                consumed: true,
+                open_node_screen: false,
+                open_connector_screen: false,
+                active_face: face,
+                node_id,
+                wrench: .NoTarget,
+                link_changed: false,
+            }
+        }
+        let res: WrenchResult = wrench_link(pending_link, mut w, dim, pos)
+        let changed: bool = lbr_wrench_changed_link(res)
+        if changed {
+            pending_link = LaserWrench.new()
+        }
+        return LaserInteractOutcome {
+            consumed: true,
+            open_node_screen: false,
+            open_connector_screen: false,
+            active_face: face,
+            node_id,
+            wrench: res,
+            link_changed: changed,
+        }
+    }
+    let kind: u8 = w.node_kind[node_id.to_u64()]
+    if sneaking {
+        if held_item_hash == 0u64 && kind == BLK_LASER_NODE.to_u8() {
+            return LaserInteractOutcome {
+                consumed: true,
+                open_node_screen: true,
+                open_connector_screen: false,
+                active_face: graph.dir_opposite(face),
+                node_id,
+                wrench: .None,
+                link_changed: false,
+            }
+        }
+        return LaserInteractOutcome.none()
+    }
+    if kind == BLK_LASER_NODE.to_u8() {
+        LaserInteractOutcome {
+            consumed: true,
+            open_node_screen: true,
+            open_connector_screen: false,
+            active_face: face,
+            node_id,
+            wrench: .None,
+            link_changed: false,
+        }
+    } else if kind == BLK_LASER_CONNECTOR.to_u8() || kind == BLK_LASER_CONNECTOR_ADV.to_u8() {
+        LaserInteractOutcome {
+            consumed: true,
+            open_node_screen: false,
+            open_connector_screen: true,
+            active_face: face,
+            node_id,
+            wrench: .None,
+            link_changed: false,
+        }
+    } else {
+        LaserInteractOutcome.none()
+    }
+}
+
+/// Streams tightly packed `48`-byte `gpu.BeamSegment` records (`gpu.BEAM_SEGMENT_BYTES`)
+/// into `out_buf` for all live, loaded local links in `dim`, paired
+/// `LaserConnectorAdv` quantum stubs in `dim`, and active card face sub-beams in `dim`.
+///
+/// Strictly zero heap allocations with no fixed link staging limit (bounded only
+/// by `out_buf.len()`). Leaves `gpu.BEAM_XRAY_DASH` unset so solid world geometry
+/// occludes every beam against the hardware depth buffer, and returns the count
+/// of `gpu.BeamSegment` records written (`returned.to_u64() * gpu.BEAM_SEGMENT_BYTES`
+/// bytes occupied in `out_buf`).
+pub fn laserio_emit_live_world_beams(
+    w: LaserWorld,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mut out_buf: [u8],
+) -> u32 {
+    let max_segs_u64: u64 = out_buf.len() / gpu.BEAM_SEGMENT_BYTES
+    if max_segs_u64 < 2u64 {
+        return 0u32
+    }
+    let seg_cap: u32 = if max_segs_u64 > LBR_MAX_EMIT_SEGS {
+        LBR_MAX_EMIT_SEGS.to_u32()
+    } else {
+        max_segs_u64.to_u32()
+    }
+    let cam_pos: [f64; 3] = [cam_x, cam_y, cam_z]
+    let world_time: f32 = w.tick_count.to_f32()
+    let written: u32 = 0u32
+    let node_u8: u8 = BLK_LASER_NODE.to_u8()
+    let adv_u8: u8 = BLK_LASER_CONNECTOR_ADV.to_u8()
+
+    let li: u64 = 0u64
+    while li < w.links.len() && seg_cap - written >= BEAM_SEGMENTS_PER_DUAL {
+        let lk: LaserLink = w.links[li]
+        if (lk.flags & LINK_FLAG_ADV) == 0u16 {
+            let lo: u32 = if lk.a < lk.b { lk.a } else { lk.b }
+            let hi: u32 = if lk.a < lk.b { lk.b } else { lk.a }
+            if lo < hi
+                && LaserWorld.is_alive(w, lo)
+                && LaserWorld.is_alive(w, hi)
+                && LaserWorld.is_loaded(w, lo)
+                && LaserWorld.is_loaded(w, hi)
+            {
+                let lu: u64 = lo.to_u64()
+                let hu: u64 = hi.to_u64()
+                if w.grid.node_dim[lu] == dim && w.grid.node_dim[hu] == dim {
+                    let link: BeamLink = lbr_build_beam_link(w, lo, hi, node_u8)
+                    let off: u64 = written.to_u64() * gpu.BEAM_SEGMENT_BYTES
+                    written += emit_link_beam(mut out_buf, off, link, cam_pos, world_time, false)
+                }
+            }
+        }
+        li += 1u64
+    }
+
+    let slots: u64 = graph.GridManager.slot_count(w.grid).to_u64()
+    let ni: u64 = 0u64
+    while ni < slots && seg_cap - written >= BEAM_SEGMENTS_PER_DUAL {
+        let nu: u32 = ni.to_u32()
+        if LaserWorld.is_alive(w, nu)
+            && LaserWorld.is_loaded(w, nu)
+            && w.grid.node_dim[ni] == dim
+            && w.node_kind[ni] == adv_u8
+            && w.adv_partner[ni] != NODE_NONE
+        {
+            let (bx, by, bz) = graph.unpack_pos(w.grid.node_pos[ni])
+            let spec: AdvQuantumBeam = AdvQuantumBeam {
+                block_pos: [bx.to_f64(), by.to_f64(), bz.to_f64()],
+                facing: LaserWorld.node_facing(w, nu),
+                rgba: w.node_color_rgba[ni],
+                wrench_alpha: w.node_wrench_alpha[ni],
+                has_partner: true,
+            }
+            let off: u64 = written.to_u64() * gpu.BEAM_SEGMENT_BYTES
+            written += emit_adv_quantum_beam(mut out_buf, off, spec, cam_pos, w.tick_count, 0.0f32, false)
+        }
+        ni += 1u64
+    }
+
+    ni = 0u64
+    while ni < slots && seg_cap - written >= BEAM_SEGMENTS_PER_DUAL {
+        let nu: u32 = ni.to_u32()
+        if LaserWorld.is_alive(w, nu)
+            && LaserWorld.is_loaded(w, nu)
+            && w.grid.node_dim[ni] == dim
+            && w.node_kind[ni] == node_u8
+        {
+            let base: u32 = w.node_card_base[ni]
+            if base != NODE_NONE {
+                let (bx, by, bz) = graph.unpack_pos(w.grid.node_pos[ni])
+                let origin: [f64; 3] = [bx.to_f64(), by.to_f64(), bz.to_f64()]
+                let bu: u64 = base.to_u64()
+                let f: u8 = 0u8
+                while f < graph.DIR_COUNT && seg_cap - written >= BEAM_SEGMENTS_PER_DUAL {
+                    let fbase: u64 = bu + f.to_u64() * SLOTS_PER_FACE
+                    let s: u8 = 0u8
+                    while s.to_u64() < SLOTS_PER_FACE && seg_cap - written >= BEAM_SEGMENTS_PER_DUAL {
+                        let c: CardConfig = w.cards[fbase + s.to_u64()]
+                        if !CardConfig.is_empty(c) {
+                            let card: CardFaceBeam = CardFaceBeam {
+                                node_pos: origin,
+                                face: f,
+                                slot: s,
+                                card_kind: c.kind,
+                                card_mode: c.mode,
+                                channel: c.channel,
+                                rs_channel: c.rs_channel,
+                                enabled: c.enabled != 0u8,
+                                reach: DEMO_CARD_BEAM_REACH,
+                            }
+                            let off: u64 = written.to_u64() * gpu.BEAM_SEGMENT_BYTES
+                            written += emit_card_sub_beam(mut out_buf, off, card, cam_pos, world_time)
+                        }
+                        s += 1u8
+                    }
+                    f += 1u8
+                }
+            }
+        }
+        ni += 1u64
+    }
+
+    written
+}
