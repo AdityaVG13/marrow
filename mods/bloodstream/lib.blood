@@ -315,6 +315,8 @@ pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, ins
             st.pending_zip_pack_id = ""
         }
         st.pending_zip_recompile = false
+        st.pending_gbuffer_sync = false
+        pr_clear_geometry_exports(mut st.pass_rt)
         st.last_failed_zip_hash = 0u64
         st.has_failed_zip_hash = false
         st.pending_host_zip_error_clear = false
@@ -371,6 +373,8 @@ pub fn select_pack(
             st.pending_zip_pack_id = ""
         }
         st.pending_zip_recompile = false
+        st.pending_gbuffer_sync = false
+        pr_clear_geometry_exports(mut st.pass_rt)
         st.last_failed_zip_hash = 0u64
         st.has_failed_zip_hash = false
         st.pending_host_zip_error_clear = false
@@ -1612,6 +1616,7 @@ priv fn bs_as_log_quarantine(mut st: BloodstreamState, reason: str) needs { gl_a
     quarantine_to_off_gpu(mut st, msg)
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
+    st.pending_gbuffer_sync = false
     st.pending_host_zip_error_clear = true
     st.last_logged_error = st.last_pack_error.clone()
     st.last_logged_active_zip_key = ""
@@ -2042,6 +2047,8 @@ pub fn on_world_post(
         && !bs_has_pass_rt_resources(st.pass_rt)
         && st.active_compiled_pack.is_none()
     {
+        st.pass_rt.host_gbuffers_bound = false
+        st.pass_rt.host_shadow_bound = false
         st.trans_needs_capture = false
         return g.last_gpu_ns
     }
@@ -2068,6 +2075,8 @@ pub fn on_world_post(
             || !st.pending_zip_pack_id.is_empty()
             || st.pass_rt.ready
         if st.active_pack == 0u32 && !zip_active && !st.transition.active {
+            st.pass_rt.host_gbuffers_bound = false
+            st.pass_rt.host_shadow_bound = false
             st.trans_needs_capture = false
             return g.last_gpu_ns
         }
@@ -2148,7 +2157,8 @@ pub fn on_world_post(
         let uniforms: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame_bytes, st.pass_rt.view_w, st.pass_rt.view_h)
         let uses_wrap_zip: bool = main_fbo == 0u32 && main_color != 0u32
         let target_fbo_zip: u32 = if uses_wrap_zip && g.wrap_fbo != 0u32 { g.wrap_fbo } else { main_fbo }
-        if !PassGraphRuntime.execute_with_targets(mut st.pass_rt, uniforms, target_fbo_zip, main_color, main_depth, false) {
+        let geom_bound: bool = st.pass_rt.gbuffers_enabled && st.pass_rt.gbuffer_ready && st.pass_rt.host_gbuffers_bound
+        if !PassGraphRuntime.execute_with_targets(mut st.pass_rt, uniforms, target_fbo_zip, main_color, main_depth, geom_bound) {
             let err_msg: str = if st.pass_rt.last_error.is_empty() {
                 "external shaderpack pass execution failed"
             } else {
@@ -2156,9 +2166,13 @@ pub fn on_world_post(
             }
             bs_as_log_quarantine(mut st, err_msg)
         }
+        st.pass_rt.host_gbuffers_bound = false
+        st.pass_rt.host_shadow_bound = false
         return g.last_gpu_ns
     }
 
+    st.pass_rt.host_gbuffers_bound = false
+    st.pass_rt.host_shadow_bound = false
     if should_skip_world_post(st) {
         st.trans_needs_capture = false
         return g.last_gpu_ns
@@ -3465,8 +3479,8 @@ pub const BS_SHADER_STATE_WIRE_BYTES: u64 = 124u64
 pub const BS_SHADER_STAGE_TABLE_LEN: u64 = 27u64
 
 /// `QUERY_SHADER_STATE` byte `1` (`flags`) bit 3: active external `.zip` shaderpack
-/// requests vanilla clouds off (`clouds = off` in `shaders/shaders.properties`).
-pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = 8u8
+/// requests vanilla clouds off (`clouds = off` in `shaders/shaders.properties`, matches `wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS`).
+pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS
 
 /// Returns `true` only when an active external `.zip` shaderpack is ready on `pass_rt`
 /// and its parsed `shaders/shaders.properties` sets `clouds = off`.
@@ -3492,28 +3506,34 @@ priv fn bs_u32_to_gl_i32(v: u32) -> i32 {
 /// `depthtex1: i32` (`12..16`), and `stage_programs[27]: i32` (`16..124`).
 ///
 /// Returns an all-zero buffer when no external `.zip` shaderpack is active and ready
-/// (including `Off` and built-in LDR presets). When `st.pass_rt.gbuffer_ready` is `false`,
-/// bits 0..2, framebuffer/depth handles, and `stage_programs[0..26]` stay `0` while
-/// preserving `BS_SHADER_FLAG_SUPPRESS_CLOUDS`. Performs zero heap allocations.
+/// (including `Off` and built-in LDR presets). Sets `enabled` (byte `0`) to `1` only when
+/// `(st.pass_rt.gbuffers_enabled && st.pass_rt.gbuffer_ready)` or `BS_SHADER_FLAG_SUPPRESS_CLOUDS`
+/// is active, matching `NativeShaderBridge.applyParsedSlice` (which clears `appliedFlags` to `0`
+/// when `enabled == 0` and gates `isSuppressVanillaClouds()` on `isShaderEnabled()` separately
+/// from `flags` bits `0..1`). When `gbuffers_enabled` or `gbuffer_ready` is `false`, bits `0..2`,
+/// framebuffer/depth handles, and `stage_programs[0..26]` stay `0` while preserving
+/// `BS_SHADER_FLAG_SUPPRESS_CLOUDS`. Performs zero heap allocations.
 pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
     let out: [u8; 124] = [0u8; 124]
     if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready {
         return out
     }
-    out[0u64] = 1u8
-    let cloud_flag: u8 = if bs_wants_vanilla_clouds_suppressed(st) {
+    let suppress_clouds: bool = bs_wants_vanilla_clouds_suppressed(st)
+    let cloud_flag: u8 = if suppress_clouds {
         BS_SHADER_FLAG_SUPPRESS_CLOUDS
     } else {
         0u8
     }
+    let gbuf_active: bool = st.pass_rt.gbuffers_enabled && st.pass_rt.gbuffer_ready
+    out[0u64] = if gbuf_active || suppress_clouds { 1u8 } else { 0u8 }
     let sres_u16: u16 = if st.pass_rt.pool.shadow_res > 0xFFFFu32 {
         0xFFFFu16
     } else {
         st.pass_rt.pool.shadow_res.to_u16()
     }
     wire.put_u16_le(mut out, 2u64, sres_u16)
-    if st.pass_rt.gbuffer_ready {
-        let gbuf_mask: u8 = PR_FLAG_GBUFFER_READY | PR_FLAG_SHADOW_READY | PR_FLAG_DEPTHTEX1_READY
+    if gbuf_active {
+        let gbuf_mask: u8 = PR_FLAG_SHADOW_READY | PR_FLAG_GBUFFER_READY | PR_FLAG_DEPTHTEX1_READY
         out[1u64] = (st.pass_rt.gbuffer_flags & gbuf_mask) | cloud_flag
         wire.put_i32_le(mut out, 4u64, bs_u32_to_gl_i32(st.pass_rt.gbuffer_fbo))
         wire.put_i32_le(mut out, 8u64, bs_u32_to_gl_i32(st.pass_rt.shadow_fbo))
@@ -3759,8 +3779,35 @@ pub fn frame_begin_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.In
     let _ = marrow.Input.mods_mask()
 }
 
-/// Stateful SDK v2 `.WorldPost` handler: records the post-world hook invocation and
-/// steps any active transition sweep if not yet stepped this tick.
+/// Stateful SDK v2 `.WorldShadow` handler: marks shadow geometry bound for the current
+/// frame only when an external `.zip` pack is active with `gbuffers_enabled && gbuffer_ready`.
+pub fn world_shadow_v2(mut st: BloodstreamV2State) -> bool {
+    if active_source_kind(st.bs) == .ExternalZipPack
+        && st.bs.pass_rt.gbuffers_enabled
+        && st.bs.pass_rt.gbuffer_ready
+    {
+        PassGraphRuntime.mark_shadow_bound(mut st.bs.pass_rt)
+        return true
+    }
+    false
+}
+
+/// Stateful SDK v2 `.WorldGbuffer` handler: marks G-buffer geometry bound for the current
+/// frame only when an external `.zip` pack is active with `gbuffers_enabled && gbuffer_ready`.
+pub fn world_gbuffer_v2(mut st: BloodstreamV2State) -> bool {
+    if active_source_kind(st.bs) == .ExternalZipPack
+        && st.bs.pass_rt.gbuffers_enabled
+        && st.bs.pass_rt.gbuffer_ready
+    {
+        PassGraphRuntime.mark_gbuffers_bound(mut st.bs.pass_rt)
+        return true
+    }
+    false
+}
+
+/// Stateful SDK v2 `.WorldPost` handler: records the post-world hook invocation,
+/// steps any active transition sweep if not yet stepped this tick, and clears per-frame
+/// host geometry-bound flags.
 pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
     st.world_posts += 1u64
     let dt: f32 = marrow.Core.dt()
@@ -3769,12 +3816,17 @@ pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
         st.bs.trans_progress = gpu.step_transition(mut st.bs.transition, dt)
         st.bs.last_stepped_frame = tick
     }
+    st.bs.pass_rt.host_gbuffers_bound = false
+    st.bs.pass_rt.host_shadow_bound = false
     st.world_posts
 }
 
-/// Stateful SDK v2 `.ClientTick` handler: toggles the drawer on `KEY_B` rising edge,
-/// dismisses on `KEY_ESCAPE`, steps transitions, and returns the current tick.
+/// Stateful SDK v2 `.ClientTick` handler: syncs `bloodstream.gbuffers_enabled` config,
+/// toggles the drawer on `KEY_B` rising edge, dismisses on `KEY_ESCAPE`, steps transitions,
+/// and returns the current tick.
 pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, marrow.Input } {
+    let raw_gb: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
+    bs_sync_gbuffers_cfg_str(mut st.bs, raw_gb)
     let b_down: bool = marrow.Input.key_down(marrow.KEY_B)
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
     let b_tapped: bool = b_down && !st.prev_key_b
@@ -4134,6 +4186,38 @@ pub fn frame_begin_v2_box(handle: u64) -> bool needs { marrow.Core, marrow.Input
     }
 }
 
+/// Claims `handle` from `std.hot` and runs `world_shadow_v2`. Returns `false` if unclaimable or not marked.
+pub fn world_shadow_v2_box(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    match std.hot.try_box_claim<BloodstreamV2State>(handle) {
+        .Claimed { value } => {
+            let st: BloodstreamV2State = move value
+            defer bs_v2_release_box(handle, move st)
+            world_shadow_v2(mut st)
+        }
+        .Busy => false,
+        .Invalid => false,
+    }
+}
+
+/// Claims `handle` from `std.hot` and runs `world_gbuffer_v2`. Returns `false` if unclaimable or not marked.
+pub fn world_gbuffer_v2_box(handle: u64) -> bool {
+    if handle == 0u64 {
+        return false
+    }
+    match std.hot.try_box_claim<BloodstreamV2State>(handle) {
+        .Claimed { value } => {
+            let st: BloodstreamV2State = move value
+            defer bs_v2_release_box(handle, move st)
+            world_gbuffer_v2(mut st)
+        }
+        .Busy => false,
+        .Invalid => false,
+    }
+}
+
 /// Claims `handle` from `std.hot` and runs `world_post_v2`. Returns `0` if unclaimable.
 pub fn world_post_v2_box(handle: u64) -> u64 needs { marrow.Core } {
     if handle == 0u64 {
@@ -4266,6 +4350,16 @@ pub fn on_resize() needs { marrow.Core, marrow.UiV2 } {
 /// Standalone 0-argument `.FrameBegin` entrypoint matching `mods/bloodstream/marrow.blood`.
 pub fn on_frame_begin() needs { marrow.Core, marrow.Input } {
     let _: bool = frame_begin_v2_box(marrow.Core.state_handle_get())
+}
+
+/// Standalone 0-argument `.WorldShadow` entrypoint matching `mods/bloodstream/marrow.blood`.
+pub fn on_world_shadow() needs { marrow.Core } {
+    let _: bool = world_shadow_v2_box(marrow.Core.state_handle_get())
+}
+
+/// Standalone 0-argument `.WorldGbuffer` entrypoint matching `mods/bloodstream/marrow.blood`.
+pub fn on_world_gbuffer() needs { marrow.Core } {
+    let _: bool = world_gbuffer_v2_box(marrow.Core.state_handle_get())
 }
 
 /// Standalone 0-argument `.WorldPost` body for SDK v2 (rename to `on_world_post` once

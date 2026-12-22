@@ -1738,10 +1738,10 @@ test "bs_export_shader_state_wire packs 124B LE layout for off, active, preceden
     st.pass_rt.shadow_fbo = 77u32
     st.pass_rt.depthtex1 = 88u32
 
-    // When gbuffer_ready is false, bits 0..2, handles, and stage_programs[0..26] stay strictly 0.
+    // When gbuffer_ready is false and clouds are not suppressed, enabled, bits 0..2, handles, and stages stay 0.
     assert !st.pass_rt.gbuffer_ready
     let w_off: [u8; 124] = zero_alloc_export_shader_state_wire(st)
-    assert w_off[0u64] == 1u8
+    assert w_off[0u64] == 0u8
     assert w_off[1u64] == 0u8
     assert wire.get_u16_le(w_off, 2u64) == 2048u16
     assert wire.get_i32_le(w_off, 4u64) == 0i32
@@ -1753,8 +1753,17 @@ test "bs_export_shader_state_wire packs 124B LE layout for off, active, preceden
         zi += 1u64
     }
 
-    // When gbuffer_ready is true, export masked bits 0..2, handles, and stage_programs[0..26].
+    // When gbuffer_ready is true but gbuffers_enabled is false, bits 0..2, handles, and stage_programs stay 0.
     st.pass_rt.gbuffer_ready = true
+    let w_dis: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+    assert w_dis[0u64] == 0u8 && w_dis[1u64] == 0u8
+    assert wire.get_i32_le(w_dis, 4u64) == 0i32
+    assert wire.get_i32_le(w_dis, 8u64) == 0i32
+    assert wire.get_i32_le(w_dis, 12u64) == 0i32
+    assert wire.get_i32_le(w_dis, 16u64 + 14u64 * 4u64) == 0i32
+
+    // When gbuffers_enabled && gbuffer_ready, export masked bits 0..2, handles, and stage_programs[0..26].
+    st.pass_rt.gbuffers_enabled = true
     let w: [u8; 124] = zero_alloc_export_shader_state_wire(st)
     assert w[0u64] == 1u8
     assert w[1u64] == (PR_FLAG_GBUFFER_READY | PR_FLAG_SHADOW_READY | PR_FLAG_DEPTHTEX1_READY)
@@ -2324,7 +2333,7 @@ test "bs_wants_vanilla_clouds_suppressed and wire flag bit 3 track parsed clouds
             assert st.pass_rt.ready
             assert !zero_alloc_wants_vanilla_clouds_suppressed(st)
             let w_on: [u8; 124] = zero_alloc_export_shader_state_wire(st)
-            assert w_on[0u64] == 1u8
+            assert w_on[0u64] == 0u8
             assert w_on[1u64] == 0u8
             i += 1u64
         }
@@ -2708,4 +2717,296 @@ test "idle off tick, on_hud_ui, and on_world_post execute with zero heap allocat
         assert st.cached_game_dir == "C:\\updated_game_dir"
     }
     assert gl_api.mock_gl_is_clean(mock)
+}
+
+priv fn bs_t_make_gbuf_only_zip(clouds_off: bool) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: [u8] = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: [u8] = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    let props_str: str = if clouds_off { "clouds = off\n" } else { "clouds = default\n" }
+    let pbytes: [u8] = props_str
+    try {
+        w.add_file("shaders/shaders.properties", pbytes, false)?
+        w.add_file("shaders/gbuffers_basic.vsh", vsh, false)?
+        w.add_file("shaders/gbuffers_basic.fsh", fsh, false)?
+        w.add_file("shaders/gbuffers_terrain.vsh", vsh, false)?
+        w.add_file("shaders/gbuffers_terrain.fsh", fsh, false)?
+        w.add_file("shaders/final.vsh", vsh, false)?
+        w.add_file("shaders/final.fsh", fsh, false)?
+    } catch {
+        _e => assert false,
+    }
+    w.finish()
+}
+
+test "PR_FLAG bits match wire SHADER_STATE_FLAG for shadow-only, gbuffer-only, and both" {
+    assert PR_FLAG_SHADOW_READY == 1u8
+    assert PR_FLAG_GBUFFER_READY == 2u8
+    assert PR_FLAG_DEPTHTEX1_READY == 4u8
+    assert PR_FLAG_SHADOW_READY == wire.SHADER_STATE_FLAG_SHADOW
+    assert PR_FLAG_GBUFFER_READY == wire.SHADER_STATE_FLAG_GBUFFERS
+    assert PR_FLAG_DEPTHTEX1_READY == wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT
+    assert BS_SHADER_FLAG_SUPPRESS_CLOUDS == wire.SHADER_STATE_FLAG_SUPPRESS_CLOUDS
+
+    // Direct wire flag export: shadow-only sets bit 0 (1), gbuffer-only sets bit 1 (2), both sets 3.
+    let st: BloodstreamState = BloodstreamState.new()
+    st.zip_packs.push(bs_t_make_zip_meta("flag-check"))
+    st.active_zip_pack = .Some(0u32)
+    st.pass_rt.ready = true
+    st.pass_rt.gbuffers_enabled = true
+    st.pass_rt.gbuffer_ready = true
+
+    st.pass_rt.gbuffer_flags = PR_FLAG_SHADOW_READY
+    let w_sh: [u8; 124] = bs_export_shader_state_wire(st)
+    assert w_sh[0u64] == 1u8 && w_sh[1u64] == 1u8
+    assert (w_sh[1u64] & wire.SHADER_STATE_FLAG_SHADOW) != 0u8
+    assert (w_sh[1u64] & wire.SHADER_STATE_FLAG_GBUFFERS) == 0u8
+
+    st.pass_rt.gbuffer_flags = PR_FLAG_GBUFFER_READY
+    let w_gb: [u8; 124] = bs_export_shader_state_wire(st)
+    assert w_gb[0u64] == 1u8 && w_gb[1u64] == 2u8
+    assert (w_gb[1u64] & wire.SHADER_STATE_FLAG_SHADOW) == 0u8
+    assert (w_gb[1u64] & wire.SHADER_STATE_FLAG_GBUFFERS) != 0u8
+
+    st.pass_rt.gbuffer_flags = PR_FLAG_SHADOW_READY | PR_FLAG_GBUFFER_READY
+    let w_both: [u8; 124] = bs_export_shader_state_wire(st)
+    assert w_both[0u64] == 1u8 && w_both[1u64] == 3u8
+    assert (w_both[1u64] & wire.SHADER_STATE_FLAG_SHADOW) != 0u8
+    assert (w_both[1u64] & wire.SHADER_STATE_FLAG_GBUFFERS) != 0u8
+
+    // Compiled gbuffer-only ZIP (no shadow stage) sets bit 1 without bit 0; shadow+gbuffer ZIP sets both.
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let raw_gbuf_only: Vec<u8> = bs_t_make_gbuf_only_zip(false)
+    let raw_both: Vec<u8> = bs_t_make_geom_zip(false)
+    let st_real: BloodstreamState = BloodstreamState.new()
+    pr_set_gbuffers_enabled(mut st_real.pass_rt, true)
+    provide { gl_api.MockGlDispatch(mock) } {
+        assert activate_zip_pack_gpu(mut st_real, "GbufOnly", "shaderpacks/GbufOnly.zip", raw_gbuf_only.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert st_real.pass_rt.gbuffer_ready
+        assert (st_real.pass_rt.gbuffer_flags & 2u8) != 0u8
+        assert (st_real.pass_rt.gbuffer_flags & 1u8) == 0u8
+        let wg: [u8; 124] = bs_export_shader_state_wire(st_real)
+        assert wg[0u64] == 1u8
+        assert (wg[1u64] & wire.SHADER_STATE_FLAG_GBUFFERS) == 2u8
+        assert (wg[1u64] & wire.SHADER_STATE_FLAG_SHADOW) == 0u8
+
+        assert activate_zip_pack_gpu(mut st_real, "Both", "shaderpacks/Both.zip", raw_both.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert st_real.pass_rt.gbuffer_ready
+        assert (st_real.pass_rt.gbuffer_flags & 1u8) != 0u8
+        assert (st_real.pass_rt.gbuffer_flags & 2u8) != 0u8
+        let wb: [u8; 124] = bs_export_shader_state_wire(st_real)
+        assert wb[0u64] == 1u8
+        assert (wb[1u64] & 3u8) == 3u8
+        destroy(mut st_real)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "bs_export_shader_state_wire seals comp_only with clouds_off and clears stage_programs on ZIP to Off" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let raw_clouds_off: Vec<u8> = bs_t_make_geom_zip(true)
+    let raw_clouds_def: Vec<u8> = bs_t_make_geom_zip(false)
+    let st: BloodstreamState = BloodstreamState.new()
+    provide { gl_api.MockGlDispatch(mock) } {
+        // gbuffers_enabled = false with clouds = off: enabled = 1, flags = 8, handles and stages = 0.
+        assert activate_zip_pack_gpu(mut st, "CloudsOff", "shaderpacks/CloudsOff.zip", raw_clouds_off.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert !st.pass_rt.gbuffers_enabled && !st.pass_rt.gbuffer_ready
+        // Even if gbuffer_ready is forced true while gbuffers_enabled stays false, handles and stages stay 0.
+        st.pass_rt.gbuffer_ready = true
+        st.pass_rt.gbuffer_flags = 7u8
+        st.pass_rt.gbuffer_fbo = 11u32
+        st.pass_rt.shadow_fbo = 12u32
+        st.pass_rt.depthtex1 = 13u32
+        st.pass_rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] = 99u32
+        let w_co: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+        assert w_co[0u64] == 1u8
+        assert w_co[1u64] == 8u8
+        assert wire.get_i32_le(w_co, 4u64) == 0i32
+        assert wire.get_i32_le(w_co, 8u64) == 0i32
+        assert wire.get_i32_le(w_co, 12u64) == 0i32
+        bs_t_assert_stage_programs_zero(w_co)
+
+        // Restore real sync, enable gbuffers, verify stage programs populated, then flip ZIP -> Off.
+        pr_set_gbuffers_enabled(mut st.pass_rt, false)
+        bs_apply_gbuffers_enabled(mut st, true)
+        assert st.pass_rt.gbuffer_ready && st.pending_gbuffer_sync
+        assert st.pass_rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] > 0u32
+        let slot: u32 = st.active_zip_pack ?? 99u32
+        assert slot != 99u32
+
+        select_pack_logical(mut st, 0u32, true, true)
+        assert !st.pass_rt.gbuffer_ready && st.pass_rt.gbuffer_flags == 0u8
+        assert !st.pending_gbuffer_sync
+        assert st.pass_rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] == 0u32
+        bs_t_assert_all_zero_124(zero_alloc_export_shader_state_wire(st))
+
+        // Rapid ZIP -> Off -> same ZIP before on_world_post restores stage_programs cleanly.
+        assert select_zip_pack(mut st, slot, true)
+        assert st.pass_rt.gbuffer_ready
+        assert st.pass_rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] > 0u32
+
+        // Clearing via apply_host_zip_config("") also clears stage_programs and pending_gbuffer_sync immediately.
+        st.pending_gbuffer_sync = true
+        assert apply_host_zip_config(mut st, "")
+        assert !st.pass_rt.gbuffer_ready && !st.pending_gbuffer_sync
+        assert st.pass_rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] == 0u32
+
+        // gbuffers_enabled = false with clouds = default: enabled = 0 and flags = 0.
+        pr_set_gbuffers_enabled(mut st.pass_rt, false)
+        assert activate_zip_pack_gpu(mut st, "CloudsDef", "shaderpacks/CloudsDef.zip", raw_clouds_def.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        let w_cd: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+        assert w_cd[0u64] == 0u8
+        assert w_cd[1u64] == 0u8
+        assert wire.get_i32_le(w_cd, 4u64) == 0i32
+        assert wire.get_i32_le(w_cd, 8u64) == 0i32
+        assert wire.get_i32_le(w_cd, 12u64) == 0i32
+        bs_t_assert_stage_programs_zero(w_cd)
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "host_gbuffers_bound is gated, consumed by on_world_post, and reset across frames" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let raw_zip: Vec<u8> = bs_t_make_geom_zip(false)
+    let st: BloodstreamState = BloodstreamState.new()
+    provide { gl_api.MockGlDispatch(mock), std.sys.MemFs() } {
+        assert activate_zip_pack_gpu(mut st, "BoundPack", "shaderpacks/BoundPack.zip", raw_zip.view_of(), 0i32, opts, cfg, 320u32, 180u32) is .Ok(_)
+        assert !st.pass_rt.gbuffers_enabled && !st.pass_rt.gbuffer_ready
+
+        // When gbuffers_enabled is false, bind_stage_pass and mark_gbuffers_bound do not activate; on_world_post still seeds.
+        assert !PassGraphRuntime.bind_stage_pass(st.pass_rt, "gbuffers_terrain")
+        PassGraphRuntime.mark_gbuffers_bound(mut st.pass_rt)
+        assert !st.pass_rt.host_gbuffers_bound
+        // Even a stale direct host_gbuffers_bound flag is ignored and cleared in comp_only mode.
+        st.pass_rt.host_gbuffers_bound = true
+        let _: u64 = on_world_post(mut st, mut g, frame, 12u32, 800u32, 801u32)
+        assert st.pass_rt.last_seeded_color
+        assert !st.pass_rt.host_gbuffers_bound
+
+        // Enable gbuffers and ensure targets.
+        pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        assert st.pass_rt.gbuffer_ready
+
+        // When gbuffers are active and bound this frame, on_world_post skips host seeding and resets the flag.
+        assert PassGraphRuntime.bind_stage_pass(st.pass_rt, "gbuffers_terrain")
+        PassGraphRuntime.mark_gbuffers_bound(mut st.pass_rt)
+        PassGraphRuntime.mark_shadow_bound(mut st.pass_rt)
+        assert st.pass_rt.host_gbuffers_bound && st.pass_rt.host_shadow_bound
+        let _: u64 = on_world_post(mut st, mut g, frame, 12u32, 800u32, 801u32)
+        assert !st.pass_rt.last_seeded_color && !st.pass_rt.last_seeded_depth
+        assert !st.pass_rt.host_gbuffers_bound && !st.pass_rt.host_shadow_bound
+
+        // Next frame without mark_gbuffers_bound seeds again (no stale flag leak).
+        let _: u64 = on_world_post(mut st, mut g, frame, 12u32, 800u32, 801u32)
+        assert st.pass_rt.last_seeded_color
+        assert !st.pass_rt.host_gbuffers_bound
+
+        // If execute_with_targets returns false (GL not ready), stale flags are still reset.
+        PassGraphRuntime.mark_gbuffers_bound(mut st.pass_rt)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(mock, |mut ms: gl_api.MockGlState| { ms.is_ready = false })
+        let u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        assert !PassGraphRuntime.execute_with_targets(mut st.pass_rt, u, 12u32, 800u32, 801u32, true)
+        assert !st.pass_rt.host_gbuffers_bound && !st.pass_rt.host_shadow_bound
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(mock, |mut ms: gl_api.MockGlState| { ms.is_ready = true })
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+
+    // SDK v2 on_world_gbuffer / on_world_shadow fail closed when unset or disabled, mark when active+ready, and reset on world_post_v2.
+    let sim_v2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_v2)
+    provide { marrow.SimHostV2(sim_v2) } {
+        on_world_shadow()
+        on_world_gbuffer()
+        let v2: BloodstreamV2State = BloodstreamV2State.new()
+        v2.bs.zip_packs.push(bs_t_make_zip_meta("v2-gbuf"))
+        v2.bs.active_zip_pack = .Some(0u32)
+        v2.bs.pass_rt.ready = true
+        assert !world_gbuffer_v2(mut v2) && !v2.bs.pass_rt.host_gbuffers_bound
+        assert !world_shadow_v2(mut v2) && !v2.bs.pass_rt.host_shadow_bound
+        v2.bs.pass_rt.gbuffers_enabled = true
+        assert !world_gbuffer_v2(mut v2) && !v2.bs.pass_rt.host_gbuffers_bound
+        v2.bs.pass_rt.gbuffer_ready = true
+        assert world_gbuffer_v2(mut v2) && v2.bs.pass_rt.host_gbuffers_bound
+        assert world_shadow_v2(mut v2) && v2.bs.pass_rt.host_shadow_bound
+        let _ = world_post_v2(mut v2)
+        assert !v2.bs.pass_rt.host_gbuffers_bound && !v2.bs.pass_rt.host_shadow_bound
+    }
+}
+
+test "runtime bloodstream.gbuffers_enabled toggle in SDK v2 client_tick_v2 and host path preserves bcfg when empty" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 1u64
+        s.dt = 0.016f32
+    })
+    provide { marrow.SimHostV2(sim) } {
+        let v2: BloodstreamV2State = BloodstreamV2State.new()
+        // Empty runtime config preserves marrow.bcfg value decoded beforehand.
+        decode_config(mut v2.bs, "bloodstream.gbuffers_enabled=true\n")
+        assert v2.bs.pass_rt.gbuffers_enabled
+        init_v2(mut v2)
+        assert v2.bs.pass_rt.gbuffers_enabled
+        let _ = client_tick_v2(mut v2)
+        assert v2.bs.pass_rt.gbuffers_enabled
+
+        // Live toggle false -> true -> false via client_tick_v2 (marrow.Core.cfg_get_str).
+        v2.bs.pass_rt.ready = true
+        v2.bs.pending_gbuffer_sync = false
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "false")
+        let _ = client_tick_v2(mut v2)
+        assert !v2.bs.pass_rt.gbuffers_enabled && v2.bs.pending_gbuffer_sync && !v2.bs.dirty_config
+        v2.bs.pending_gbuffer_sync = false
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "true")
+        let _ = client_tick_v2(mut v2)
+        assert v2.bs.pass_rt.gbuffers_enabled && v2.bs.pending_gbuffer_sync && !v2.bs.dirty_config
+        v2.bs.pending_gbuffer_sync = false
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "0")
+        let _ = client_tick_v2(mut v2)
+        assert !v2.bs.pass_rt.gbuffers_enabled && v2.bs.pending_gbuffer_sync && !v2.bs.dirty_config
+        v2.bs.pending_gbuffer_sync = false
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "1")
+        let _ = client_tick_v2(mut v2)
+        assert v2.bs.pass_rt.gbuffers_enabled && v2.bs.pending_gbuffer_sync && !v2.bs.dirty_config
+    }
+
+    // Host path: empty runtime config preserves bcfg decoded on fresh state, and false -> true -> false toggles cleanly.
+    let sim_h: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_h)
+    let st_h: BloodstreamState = BloodstreamState.new()
+    provide { marrow.SimHost(sim_h) } {
+        decode_config(mut st_h, "gbuffers_enabled=true\n")
+        assert st_h.pass_rt.gbuffers_enabled
+        on_tick(mut st_h)
+        assert st_h.pass_rt.gbuffers_enabled
+        sim_v2_set_cfg(sim_h, "bloodstream.gbuffers_enabled", "false")
+        on_tick(mut st_h)
+        assert !st_h.pass_rt.gbuffers_enabled
+        sim_v2_set_cfg(sim_h, "bloodstream.gbuffers_enabled", "true")
+        on_tick(mut st_h)
+        assert st_h.pass_rt.gbuffers_enabled
+        sim_v2_set_cfg(sim_h, "bloodstream.gbuffers_enabled", "false")
+        on_tick(mut st_h)
+        assert !st_h.pass_rt.gbuffers_enabled
+    }
 }

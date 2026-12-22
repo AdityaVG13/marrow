@@ -23,14 +23,14 @@ priv const PR_MAX_TRIM_LOG_BYTES: u64 = 240u64
 /// Number of dense `stage_programs` slots aligned with `glsl.STAGE_ID_TABLE_SIZE` (`27`).
 pub const PR_STAGE_TABLE_SIZE: u64 = 27u64
 
-/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: gbuffer geometry pipeline is active and ready.
-pub const PR_FLAG_GBUFFER_READY: u8 = 1u8
+/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: shadow geometry program and `shadow_fbo` are ready (matches `wire.SHADER_STATE_FLAG_SHADOW`, bit 0).
+pub const PR_FLAG_SHADOW_READY: u8 = wire.SHADER_STATE_FLAG_SHADOW
 
-/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: shadow geometry program and `shadow_fbo` are ready.
-pub const PR_FLAG_SHADOW_READY: u8 = 2u8
+/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: gbuffer geometry pipeline is active and ready (matches `wire.SHADER_STATE_FLAG_GBUFFERS`, bit 1).
+pub const PR_FLAG_GBUFFER_READY: u8 = wire.SHADER_STATE_FLAG_GBUFFERS
 
-/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: `depthtex1` depth snapshot texture is allocated.
-pub const PR_FLAG_DEPTHTEX1_READY: u8 = 4u8
+/// Bitmask flag on `PassGraphRuntime.gbuffer_flags`: `depthtex1` depth snapshot texture is allocated (matches `wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT`, bit 2).
+pub const PR_FLAG_DEPTHTEX1_READY: u8 = wire.SHADER_STATE_FLAG_DEPTH_SNAPSHOT
 
 // Custom `uniform.*` / `variable.*` bytecode evaluator (parsed once in `init`, zero per-frame
 // string parsing or heap allocation, matching OptiFine/Iris `shaders.properties` expressions).
@@ -2882,10 +2882,18 @@ priv fn pr_resolve_linked_geom_pass(passes: Vec<CompiledPassGpu>, stage: str) ->
     .None
 }
 
+priv fn pr_clear_geometry_exports(mut rt: PassGraphRuntime) {
+    rt.gbuffer_ready = false
+    rt.gbuffer_flags = 0u8
+    rt.stage_programs = [0u32; 27]
+    rt.host_shadow_bound = false
+    rt.host_gbuffers_bound = false
+}
+
 priv fn pr_sync_geometry_exports(mut rt: PassGraphRuntime) {
     let ready: bool = rt.ready && rt.gbuffers_enabled && rt.terrain_stage_linked && rt.gbuffer_fbo > 0u32
-    rt.gbuffer_ready = ready
     if ready {
+        rt.gbuffer_ready = true
         rt.stage_programs = rt.resolved_stage_programs
         let flags: u8 = PR_FLAG_GBUFFER_READY
         if rt.stage_programs[glsl.STAGE_ID_SHADOW.to_u64()] > 0u32 && rt.shadow_fbo > 0u32 {
@@ -2896,8 +2904,7 @@ priv fn pr_sync_geometry_exports(mut rt: PassGraphRuntime) {
         }
         rt.gbuffer_flags = flags
     } else {
-        rt.stage_programs = [0u32; 27]
-        rt.gbuffer_flags = 0u8
+        pr_clear_geometry_exports(mut rt)
     }
 }
 
@@ -3776,9 +3783,9 @@ pub fn PassGraphRuntime.unbind_shadow_samplers(rt: PassGraphRuntime) needs { gl_
 
 /// Binds the framebuffer, textures, dual shadow samplers, blend state, and program for
 /// geometry stage `stage` (such as `"shadow"` or `"gbuffers_terrain"`). Returns `false`
-/// if `stage` is not compiled.
+/// if `rt.gbuffers_enabled` or `rt.gbuffer_ready` is `false`, or if `stage` is not compiled.
 pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> bool needs { gl_api.GlDispatch } {
-    if !rt.ready || !gl_api.GlDispatch.ready() {
+    if !rt.ready || !rt.gbuffers_enabled || !rt.gbuffer_ready || !gl_api.GlDispatch.ready() {
         return false
     }
     let found: Option<u64> = .None
@@ -3790,7 +3797,7 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
         }
         si_scan += 1u64
     }
-    if found.is_none() && rt.gbuffer_ready {
+    if found.is_none() {
         found = pr_resolve_linked_geom_pass(rt.passes, stage)
     }
     let .Some(i) = found else {
@@ -3836,16 +3843,20 @@ pub fn PassGraphRuntime.bind_stage_pass(rt: PassGraphRuntime, stage: str) -> boo
 }
 
 /// Records that the host directly bound and rendered `.Shadow` geometry passes for
-/// the current frame.
+/// the current frame when `rt.gbuffers_enabled && rt.gbuffer_ready` is `true`.
 pub fn PassGraphRuntime.mark_shadow_bound(mut rt: PassGraphRuntime) {
-    rt.host_shadow_bound = true
+    if rt.gbuffers_enabled && rt.gbuffer_ready {
+        rt.host_shadow_bound = true
+    }
 }
 
 /// Records that the host directly bound and rendered `.Gbuffers` geometry passes for
-/// the current frame so `execute_with_targets` skips seeding `colortex0` and `depthtex0`
-/// from the host framebuffer.
+/// the current frame when `rt.gbuffers_enabled && rt.gbuffer_ready` is `true`, so
+/// `execute_with_targets` skips seeding `colortex0` and `depthtex0` from the host framebuffer.
 pub fn PassGraphRuntime.mark_gbuffers_bound(mut rt: PassGraphRuntime) {
-    rt.host_gbuffers_bound = true
+    if rt.gbuffers_enabled && rt.gbuffer_ready {
+        rt.host_gbuffers_bound = true
+    }
 }
 
 /// Decodes a `992`-byte `"MSFU"` binary frame-uniform packet via
@@ -4116,6 +4127,8 @@ pub fn PassGraphRuntime.execute_with_targets(
     host_geometry_bound: bool,
 ) -> bool needs { gl_api.GlDispatch } {
     if !rt.ready || !gl_api.GlDispatch.ready() {
+        rt.host_shadow_bound = false
+        rt.host_gbuffers_bound = false
         return false
     }
     gl_api.GlDispatch.save_state()
@@ -4223,6 +4236,8 @@ pub fn PassGraphRuntime.execute_with_targets(
     let iris_eff: gpu.IrisUniformBlock = gpu.StdUniformFrame.to_iris(std_frame)
     if !gpu.TargetPool.upload_iris_ubo(mut rt.pool, iris_eff, gpu.IRIS_UBO_SLOT) {
         rt.last_error = "failed to upload IrisUniforms UBO"
+        rt.host_shadow_bound = false
+        rt.host_gbuffers_bound = false
         return false
     }
     if rt.std_ubo != 0u32 {
@@ -4238,8 +4253,9 @@ pub fn PassGraphRuntime.execute_with_targets(
     }
     rt.msfu_geom_uploaded = false
 
-    let geom_done: bool = host_geometry_bound || rt.host_gbuffers_bound
-    if geom_done || rt.host_shadow_bound {
+    let geom_active: bool = rt.gbuffers_enabled && rt.gbuffer_ready
+    let geom_done: bool = geom_active && (host_geometry_bound || rt.host_gbuffers_bound)
+    if geom_done || (geom_active && rt.host_shadow_bound) {
         if rt.mipmaps.shadow_depth_mask != 0u8 || rt.mipmaps.shadow_color_mask != 0u8 {
             rt.dirty_mip_shadow = true
         }
