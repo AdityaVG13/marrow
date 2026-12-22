@@ -28,11 +28,14 @@ import static java.lang.foreign.ValueLayout.JAVA_LONG;
  *
  * <p>All native library mappings and long-lived off-heap allocations live in {@link Arena#global()}
  * so Windows {@code FreeLibrary} is never called during JVM teardown (preserving {@code BLD-001}
- * safety). Atomic 64-bit cursor loads/stores use a 64-bit-aligned little-endian {@link VarHandle}
- * with {@code getAcquire} and {@code setRelease}.
+ * safety). Short-lived string marshaling reuses an 8 KiB per-thread direct scratch segment with a
+ * zero-allocation ASCII fast path and spills to a temporary {@link Arena#ofConfined()} only when
+ * the encoded payload exceeds {@value #SCRATCH_BYTES} bytes or a call re-enters on the same thread.
+ * Atomic 64-bit cursor loads/stores use a 64-bit-aligned little-endian {@link VarHandle} with
+ * {@code getAcquire} and {@code setRelease} (emitting {@code ldar}/{@code stlr} on ARM64).
  */
 final class FfmNativeBackend implements NativeBackend {
-    private static final int SCRATCH_BYTES = 64 * 1024;
+    static final int SCRATCH_BYTES = 8 * 1024;
     private static final byte[] EMPTY_BYTES = new byte[0];
 
     private static final ValueLayout.OfShort SHORT_LE =
@@ -50,28 +53,81 @@ final class FfmNativeBackend implements NativeBackend {
     private static final VarHandle VH_LONG_ALIGNED_LE =
         ValueLayout.JAVA_LONG.withOrder(ByteOrder.LITTLE_ENDIAN).varHandle();
 
-    // Thread-local 64 KiB scratch buffer reclaimed automatically when the owning thread exits.
-    private static final ThreadLocal<MemorySegment> SCRATCH = ThreadLocal.withInitial(
-        () -> Arena.ofAuto().allocate(SCRATCH_BYTES, 8L)
-    );
+    // Thread-local 8 KiB scratch buffer reclaimed automatically when the owning thread exits.
+    // Covers hot config payloads such as "hud.hidden" and "shader.msfu_hex" (15 + 1,984 B)
+    // with zero per-call heap allocation or Arena.ofConfined() churn.
+    private static final ThreadLocal<Scratch> SCRATCH = ThreadLocal.withInitial(Scratch::new);
 
-    private volatile boolean bound;
-    private MethodHandle fnAbi;
-    private MethodHandle fnInit;
-    private MethodHandle fnShutdown;
-    private MethodHandle fnDispatch;
-    private MethodHandle fnResize;
-    private MethodHandle fnPoll;
-    private MethodHandle fnReload;
-    private MethodHandle fnMmap;
-    private MethodHandle fnQuery;
-    private MethodHandle fnSetCfg;
-    private MethodHandle fnThreadEnter;
-    private MethodHandle fnThreadLeave;
-    private MethodHandle fnLastTrap;
+    private static final class Scratch {
+        final MemorySegment seg = Arena.ofAuto().allocate(SCRATCH_BYTES, 8L);
+        boolean inUse;
+    }
+
+    // Lazy holder so the single restricted reinterpret(Long.MAX_VALUE) call runs at most once
+    // and only when raw-address cursor access is invoked, avoiding per-call segment allocation.
+    private static final class AllMemory {
+        @SuppressWarnings("restricted")
+        static final MemorySegment SEGMENT = MemorySegment.NULL.reinterpret(Long.MAX_VALUE);
+
+        private AllMemory() {}
+    }
+
+    // Immutable handle bundle published once per bind() so hot downcalls perform a single volatile
+    // read and never observe partially initialized handles during bind() failure or shutdown().
+    private record Handles(
+        MethodHandle abi,
+        MethodHandle init,
+        MethodHandle shutdown,
+        MethodHandle dispatch,
+        MethodHandle resize,
+        MethodHandle poll,
+        MethodHandle reload,
+        MethodHandle mmap,
+        MethodHandle query,
+        MethodHandle setCfg,
+        MethodHandle threadEnter,
+        MethodHandle threadLeave,
+        MethodHandle lastTrap
+    ) {}
+
+    private final AtomicBoolean bound = new AtomicBoolean();
     private final AtomicBoolean warnedMissingTls = new AtomicBoolean();
+    private volatile Handles handles;
 
     FfmNativeBackend() {}
+
+    static FfmNativeBackend forTest(
+        MethodHandle abi,
+        MethodHandle shutdown,
+        MethodHandle dispatch,
+        MethodHandle poll,
+        MethodHandle mmap,
+        MethodHandle reload,
+        MethodHandle query,
+        MethodHandle setCfg,
+        MethodHandle lastTrap
+    ) {
+        FfmNativeBackend backend = new FfmNativeBackend();
+        backend.handles = new Handles(
+            abi, null, shutdown, dispatch, null, poll, reload, mmap, query, setCfg, null, null, lastTrap
+        );
+        backend.bound.set(true);
+        return backend;
+    }
+
+    static byte[] copyNativeForTest(long addr, int len) {
+        if (len == 0) {
+            return EMPTY_BYTES;
+        }
+        if (addr <= 0L || len < 0 || addr > Long.MAX_VALUE - len) {
+            throw new IllegalArgumentException(
+                "Invalid native test slice: addr=0x" + Long.toHexString(addr) + " len=" + len
+            );
+        }
+        byte[] out = new byte[len];
+        MemorySegment.copy(AllMemory.SEGMENT, JAVA_BYTE, addr, out, 0, len);
+        return out;
+    }
 
     @Override
     public String backendName() {
@@ -86,7 +142,7 @@ final class FfmNativeBackend implements NativeBackend {
     @Override
     @SuppressWarnings("restricted")
     public synchronized boolean bind(String absDllPath) {
-        if (bound) {
+        if (bound.get()) {
             return true;
         }
         if (absDllPath == null || absDllPath.isEmpty()) {
@@ -98,52 +154,64 @@ final class FfmNativeBackend implements NativeBackend {
             SymbolLookup lib = SymbolLookup.libraryLookup(path, Arena.global());
             Linker linker = Linker.nativeLinker();
 
-            fnAbi = linker.downcallHandle(
+            // critical(false) is applied strictly to marrow_abi_version because it is a guaranteed
+            // constant-return leaf (wire.ABI_VERSION) with no locks, I/O, OpenGL, or upcalls.
+            // marrow_dispatch and all other marrow_* downcalls intentionally stay non-critical:
+            // marrow_dispatch acquires runtime reentrancy/state locks, invokes OpenGL drivers,
+            // performs filesystem or clock calls, and executes mod/shader hooks that can run longer
+            // than a microsecond leaf call and must allow JVM GC safepoints without stalling threads.
+            MethodHandle fnAbi = linker.downcallHandle(
                 lib.findOrThrow("marrow_abi_version"),
-                FunctionDescriptor.of(JAVA_INT)
+                FunctionDescriptor.of(JAVA_INT),
+                Linker.Option.critical(false)
             );
-            fnInit = linker.downcallHandle(
+            MethodHandle fnInit = linker.downcallHandle(
                 lib.findOrThrow("marrow_init"),
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG)
             );
-            fnShutdown = linker.downcallHandle(
+            MethodHandle fnShutdown = linker.downcallHandle(
                 lib.findOrThrow("marrow_shutdown"),
                 FunctionDescriptor.ofVoid()
             );
-            fnDispatch = linker.downcallHandle(
+            MethodHandle fnDispatch = linker.downcallHandle(
                 lib.findOrThrow("marrow_dispatch"),
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG)
             );
-            fnResize = linker.downcallHandle(
+            MethodHandle fnResize = linker.downcallHandle(
                 lib.findOrThrow("marrow_on_resize"),
                 FunctionDescriptor.ofVoid(JAVA_LONG, JAVA_INT, JAVA_INT)
             );
-            fnPoll = linker.downcallHandle(
+            MethodHandle fnPoll = linker.downcallHandle(
                 lib.findOrThrow("marrow_poll_control"),
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG)
             );
-            fnReload = linker.downcallHandle(
+            MethodHandle fnReload = linker.downcallHandle(
                 lib.findOrThrow("marrow_reload_mod"),
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG)
             );
-            fnMmap = linker.downcallHandle(
+            MethodHandle fnMmap = linker.downcallHandle(
                 lib.findOrThrow("marrow_mmap_clot"),
                 FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG)
             );
-            fnQuery = linker.downcallHandle(
+            MethodHandle fnQuery = linker.downcallHandle(
                 lib.findOrThrow("marrow_query"),
                 FunctionDescriptor.of(JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG)
             );
-            fnSetCfg = linker.downcallHandle(
+            MethodHandle fnSetCfg = linker.downcallHandle(
                 lib.findOrThrow("marrow_set_config"),
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG)
             );
 
-            fnThreadEnter = bindOptional(linker, lib.find("blood_thread_enter"), FunctionDescriptor.of(JAVA_INT));
-            fnThreadLeave = bindOptional(linker, lib.find("blood_thread_leave"), FunctionDescriptor.ofVoid());
+            // Optional Blood runtime TLS/trap hooks stay non-critical to remain safepoint-safe.
+            MethodHandle fnThreadEnter = bindOptional(
+                linker, lib.find("blood_thread_enter"), FunctionDescriptor.of(JAVA_INT)
+            );
+            MethodHandle fnThreadLeave = bindOptional(
+                linker, lib.find("blood_thread_leave"), FunctionDescriptor.ofVoid()
+            );
             Optional<MemorySegment> trapSym = lib.find("blood_cdylib_last_trap")
                 .or(() -> lib.find("blood_take_last_trap"));
-            fnLastTrap = bindOptional(linker, trapSym, FunctionDescriptor.of(JAVA_INT));
+            MethodHandle fnLastTrap = bindOptional(linker, trapSym, FunctionDescriptor.of(JAVA_INT));
             if ((fnThreadEnter == null || fnThreadLeave == null || fnLastTrap == null)
                 && warnedMissingTls.compareAndSet(false, true)) {
                 System.err.println(
@@ -151,7 +219,11 @@ final class FfmNativeBackend implements NativeBackend {
                 );
             }
 
-            bound = true;
+            this.handles = new Handles(
+                fnAbi, fnInit, fnShutdown, fnDispatch, fnResize, fnPoll,
+                fnReload, fnMmap, fnQuery, fnSetCfg, fnThreadEnter, fnThreadLeave, fnLastTrap
+            );
+            this.bound.set(true);
             return true;
         } catch (Throwable t) {
             handleError("bind(" + absDllPath + ")", t);
@@ -168,7 +240,7 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public boolean isBound() {
-        return bound;
+        return bound.get();
     }
 
     @Override
@@ -179,18 +251,20 @@ final class FfmNativeBackend implements NativeBackend {
         if (align <= 0L || (align & (align - 1L)) != 0L) {
             throw new IllegalArgumentException("align must be a positive power of two, got " + align);
         }
+        // Arena.global().allocate(long, long) is specified to return zero-initialized native memory
+        // and never closes, matching BLD-001 teardown safety.
         MemorySegment seg = Arena.global().allocate(bytes, align);
-        seg.fill((byte) 0);
         return new FfmOffHeapRegion(seg);
     }
 
     @Override
     public int abiVersion() {
-        if (!bound) {
+        Handles h = this.handles;
+        if (h == null) {
             return -1;
         }
         try {
-            return (int) fnAbi.invokeExact();
+            return (int) h.abi.invokeExact();
         } catch (Throwable t) {
             handleError("abiVersion", t);
             return -1;
@@ -199,11 +273,12 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public int init(long frameAddr, long glLoaderAddr) {
-        if (!bound) {
+        Handles h = this.handles;
+        if (h == null) {
             return -1;
         }
         try {
-            return (int) fnInit.invokeExact(frameAddr, glLoaderAddr);
+            return (int) h.init.invokeExact(frameAddr, glLoaderAddr);
         } catch (Throwable t) {
             handleError("init", t);
             return -1;
@@ -212,11 +287,16 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public synchronized void shutdown() {
-        if (!bound) {
+        if (!bound.compareAndSet(true, false)) {
+            return;
+        }
+        Handles h = this.handles;
+        this.handles = null;
+        if (h == null || h.shutdown == null) {
             return;
         }
         try {
-            fnShutdown.invokeExact();
+            h.shutdown.invokeExact();
         } catch (Throwable t) {
             handleError("shutdown", t);
         }
@@ -224,11 +304,12 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public int dispatch(long frameAddr, long hookBit) {
-        if (!bound) {
+        Handles h = this.handles;
+        if (h == null) {
             return 0;
         }
         try {
-            return (int) fnDispatch.invokeExact(frameAddr, hookBit);
+            return (int) h.dispatch.invokeExact(frameAddr, hookBit);
         } catch (Throwable t) {
             handleError("dispatch", t);
             return 0;
@@ -237,11 +318,12 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public int pollControl(long frameAddr) {
-        if (!bound) {
+        Handles h = this.handles;
+        if (h == null) {
             return -1;
         }
         try {
-            return (int) fnPoll.invokeExact(frameAddr);
+            return (int) h.poll.invokeExact(frameAddr);
         } catch (Throwable t) {
             handleError("pollControl", t);
             return -1;
@@ -250,11 +332,12 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public void onResize(long frameAddr, int width, int height) {
-        if (!bound) {
+        Handles h = this.handles;
+        if (h == null) {
             return;
         }
         try {
-            fnResize.invokeExact(frameAddr, width, height);
+            h.resize.invokeExact(frameAddr, width, height);
         } catch (Throwable t) {
             handleError("onResize", t);
         }
@@ -262,86 +345,146 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public long mmapClot(long slot, String clotPath) {
-        if (!bound || slot < 0L || clotPath == null || clotPath.isEmpty()) {
+        Handles h = this.handles;
+        if (h == null || slot < 0L || clotPath == null || clotPath.isEmpty()) {
             return -1L;
         }
-        byte[] utf8 = clotPath.getBytes(StandardCharsets.UTF_8);
         try {
-            if (utf8.length <= SCRATCH_BYTES) {
-                MemorySegment scratch = SCRATCH.get();
-                MemorySegment.copy(utf8, 0, scratch, JAVA_BYTE, 0L, utf8.length);
-                try {
-                    return (long) fnMmap.invokeExact(slot, scratch.address(), (long) utf8.length);
-                } finally {
-                    Reference.reachabilityFence(scratch);
+            if (clotPath.length() <= SCRATCH_BYTES) {
+                Scratch buf = SCRATCH.get();
+                if (!buf.inUse) {
+                    buf.inUse = true;
+                    MemorySegment seg = buf.seg;
+                    try {
+                        int len = tryWriteAscii(clotPath, seg, 0L);
+                        if (len >= 0) {
+                            return (long) h.mmap.invokeExact(slot, seg.address(), (long) len);
+                        }
+                        byte[] utf8 = clotPath.getBytes(StandardCharsets.UTF_8);
+                        if (utf8.length <= SCRATCH_BYTES) {
+                            MemorySegment.copy(utf8, 0, seg, JAVA_BYTE, 0L, utf8.length);
+                            return (long) h.mmap.invokeExact(slot, seg.address(), (long) utf8.length);
+                        }
+                        return invokeOneUtf8Spill(h.mmap, slot, utf8);
+                    } finally {
+                        buf.inUse = false;
+                        Reference.reachabilityFence(seg);
+                    }
                 }
             }
-            try (Arena tmp = Arena.ofConfined()) {
-                MemorySegment seg = tmp.allocateFrom(JAVA_BYTE, utf8);
-                return (long) fnMmap.invokeExact(slot, seg.address(), (long) utf8.length);
-            }
+            return invokeOneUtf8Spill(h.mmap, slot, clotPath.getBytes(StandardCharsets.UTF_8));
         } catch (Throwable t) {
             handleError("mmapClot", t);
             return -1L;
         }
     }
 
+    private static long invokeOneUtf8Spill(MethodHandle fn, long slot, byte[] utf8) throws Throwable {
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment seg = tmp.allocateFrom(JAVA_BYTE, utf8);
+            return (long) fn.invokeExact(slot, seg.address(), (long) utf8.length);
+        }
+    }
+
     @Override
     public int reloadMod(long slot, String dllPath, String shadowDir) {
-        if (!bound || slot < 0L || dllPath == null || dllPath.isEmpty()) {
+        Handles h = this.handles;
+        if (h == null || slot < 0L || dllPath == null || dllPath.isEmpty()) {
             return -1;
         }
-        return invokeTwoUtf8("reloadMod", fnReload, slot, dllPath, shadowDir);
+        return invokeTwoUtf8("reloadMod", h.reload, slot, dllPath, shadowDir);
     }
 
     @Override
     public int setConfig(long flags, String key, String val) {
-        if (!bound || key == null || key.isEmpty()) {
+        Handles h = this.handles;
+        if (h == null || key == null || key.isEmpty()) {
             return -1;
         }
-        return invokeTwoUtf8("setConfig", fnSetCfg, flags, key, val);
+        return invokeTwoUtf8("setConfig", h.setCfg, flags, key, val);
     }
 
-    private int invokeTwoUtf8(String op, MethodHandle fn, long first, String s1, String s2) {
-        byte[] b1 = s1.getBytes(StandardCharsets.UTF_8);
-        byte[] b2 = (s2 == null || s2.isEmpty()) ? EMPTY_BYTES : s2.getBytes(StandardCharsets.UTF_8);
-        long need = (long) b1.length + (long) b2.length;
+    private static int invokeTwoUtf8(String op, MethodHandle fn, long first, String s1, String s2) {
+        int n1 = s1.length();
+        int n2 = (s2 == null) ? 0 : s2.length();
         try {
-            if (need <= SCRATCH_BYTES) {
-                MemorySegment scratch = SCRATCH.get();
-                long base = scratch.address();
-                long p1 = b1.length == 0 ? 0L : base;
-                long p2 = b2.length == 0 ? 0L : base + b1.length;
-                if (b1.length > 0) {
-                    MemorySegment.copy(b1, 0, scratch, JAVA_BYTE, 0L, b1.length);
-                }
-                if (b2.length > 0) {
-                    MemorySegment.copy(b2, 0, scratch, JAVA_BYTE, b1.length, b2.length);
-                }
-                try {
-                    return (int) fn.invokeExact(first, p1, (long) b1.length, p2, (long) b2.length);
-                } finally {
-                    Reference.reachabilityFence(scratch);
+            if ((long) n1 + (long) n2 <= SCRATCH_BYTES) {
+                Scratch buf = SCRATCH.get();
+                if (!buf.inUse) {
+                    buf.inUse = true;
+                    MemorySegment seg = buf.seg;
+                    try {
+                        int len1 = tryWriteAscii(s1, seg, 0L);
+                        if (len1 >= 0) {
+                            int len2 = (n2 == 0) ? 0 : tryWriteAscii(s2, seg, len1);
+                            if (len2 >= 0) {
+                                long base = seg.address();
+                                long p1 = len1 == 0 ? 0L : base;
+                                long p2 = len2 == 0 ? 0L : base + len1;
+                                return (int) fn.invokeExact(first, p1, (long) len1, p2, (long) len2);
+                            }
+                        }
+                        byte[] b1 = s1.getBytes(StandardCharsets.UTF_8);
+                        byte[] b2 = (n2 == 0) ? EMPTY_BYTES : s2.getBytes(StandardCharsets.UTF_8);
+                        long need = (long) b1.length + (long) b2.length;
+                        if (need <= SCRATCH_BYTES) {
+                            long base = seg.address();
+                            long p1 = b1.length == 0 ? 0L : base;
+                            long p2 = b2.length == 0 ? 0L : base + b1.length;
+                            if (b1.length > 0) {
+                                MemorySegment.copy(b1, 0, seg, JAVA_BYTE, 0L, b1.length);
+                            }
+                            if (b2.length > 0) {
+                                MemorySegment.copy(b2, 0, seg, JAVA_BYTE, b1.length, b2.length);
+                            }
+                            return (int) fn.invokeExact(first, p1, (long) b1.length, p2, (long) b2.length);
+                        }
+                        return invokeTwoUtf8Spill(fn, first, b1, b2);
+                    } finally {
+                        buf.inUse = false;
+                        Reference.reachabilityFence(seg);
+                    }
                 }
             }
-            try (Arena tmp = Arena.ofConfined()) {
-                MemorySegment m1 = b1.length == 0 ? MemorySegment.NULL : tmp.allocateFrom(JAVA_BYTE, b1);
-                MemorySegment m2 = b2.length == 0 ? MemorySegment.NULL : tmp.allocateFrom(JAVA_BYTE, b2);
-                return (int) fn.invokeExact(first, m1.address(), (long) b1.length, m2.address(), (long) b2.length);
-            }
+            byte[] b1 = s1.getBytes(StandardCharsets.UTF_8);
+            byte[] b2 = (n2 == 0) ? EMPTY_BYTES : s2.getBytes(StandardCharsets.UTF_8);
+            return invokeTwoUtf8Spill(fn, first, b1, b2);
         } catch (Throwable t) {
             handleError(op, t);
             return -1;
         }
     }
 
+    private static int invokeTwoUtf8Spill(MethodHandle fn, long first, byte[] b1, byte[] b2) throws Throwable {
+        try (Arena tmp = Arena.ofConfined()) {
+            MemorySegment m1 = b1.length == 0 ? MemorySegment.NULL : tmp.allocateFrom(JAVA_BYTE, b1);
+            MemorySegment m2 = b2.length == 0 ? MemorySegment.NULL : tmp.allocateFrom(JAVA_BYTE, b2);
+            return (int) fn.invokeExact(first, m1.address(), (long) b1.length, m2.address(), (long) b2.length);
+        }
+    }
+
+    // Writes 7-bit ASCII characters directly into dst with zero allocation, or returns -1 on any
+    // non-ASCII code unit so callers fall back to StandardCharsets.UTF_8 (preserving surrogate rules).
+    private static int tryWriteAscii(String s, MemorySegment dst, long offset) {
+        int n = s.length();
+        for (int i = 0; i < n; i++) {
+            char c = s.charAt(i);
+            if (c > 0x7F) {
+                return -1;
+            }
+            dst.set(JAVA_BYTE, offset + i, (byte) c);
+        }
+        return n;
+    }
+
     @Override
     public long query(long kind, long arg, long outAddr, long outCap) {
-        if (!bound) {
+        Handles h = this.handles;
+        if (h == null) {
             return -1L;
         }
         try {
-            return (long) fnQuery.invokeExact(kind, arg, outAddr, outCap);
+            return (long) h.query.invokeExact(kind, arg, outAddr, outCap);
         } catch (Throwable t) {
             handleError("query", t);
             return -1L;
@@ -350,11 +493,12 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public int threadEnter() {
-        if (!bound || fnThreadEnter == null) {
+        Handles h = this.handles;
+        if (h == null || h.threadEnter == null) {
             return 0;
         }
         try {
-            return (int) fnThreadEnter.invokeExact();
+            return (int) h.threadEnter.invokeExact();
         } catch (Throwable t) {
             handleError("threadEnter", t);
             return -1;
@@ -363,11 +507,12 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public void threadLeave() {
-        if (!bound || fnThreadLeave == null) {
+        Handles h = this.handles;
+        if (h == null || h.threadLeave == null) {
             return;
         }
         try {
-            fnThreadLeave.invokeExact();
+            h.threadLeave.invokeExact();
         } catch (Throwable t) {
             handleError("threadLeave", t);
         }
@@ -375,11 +520,12 @@ final class FfmNativeBackend implements NativeBackend {
 
     @Override
     public int lastTrap() {
-        if (!bound || fnLastTrap == null) {
+        Handles h = this.handles;
+        if (h == null || h.lastTrap == null) {
             return 0;
         }
         try {
-            return (int) fnLastTrap.invokeExact();
+            return (int) h.lastTrap.invokeExact();
         } catch (Throwable t) {
             handleError("lastTrap", t);
             return -1;
@@ -397,34 +543,31 @@ final class FfmNativeBackend implements NativeBackend {
     }
 
     @Override
-    @SuppressWarnings("restricted")
     public long loadLongAcquire(long addr) {
         checkAlignedNativeAddr(addr);
-        MemorySegment seg = MemorySegment.ofAddress(addr).reinterpret(8L);
-        return (long) VH_LONG_ALIGNED_LE.getAcquire(seg, 0L);
+        return (long) VH_LONG_ALIGNED_LE.getAcquire(AllMemory.SEGMENT, addr);
     }
 
     @Override
-    @SuppressWarnings("restricted")
     public void storeLongRelease(long addr, long value) {
         checkAlignedNativeAddr(addr);
-        MemorySegment seg = MemorySegment.ofAddress(addr).reinterpret(8L);
-        VH_LONG_ALIGNED_LE.setRelease(seg, 0L, value);
+        VH_LONG_ALIGNED_LE.setRelease(AllMemory.SEGMENT, addr, value);
     }
 
     private static void checkAlignedNativeAddr(long addr) {
-        if (addr == 0L || (addr & 7L) != 0L) {
+        if (addr <= 0L || addr > Long.MAX_VALUE - Long.BYTES || (addr & 7L) != 0L) {
             throw new IllegalArgumentException(
-                "Native cursor address must be non-zero and 8-byte aligned: 0x" + Long.toHexString(addr)
+                "Native cursor address must be in (0, Long.MAX_VALUE - 8] and 8-byte aligned: 0x"
+                    + Long.toHexString(addr)
             );
         }
     }
 
     private static void handleError(String op, Throwable t) {
-        System.err.println("[Marrow] FFM " + op + " failed: " + t);
         if (t instanceof VirtualMachineError err) {
             throw err;
         }
+        System.err.println("[Marrow] FFM " + op + " failed: " + t);
     }
 
     private static final class FfmOffHeapRegion implements OffHeapRegion {
@@ -440,6 +583,12 @@ final class FfmNativeBackend implements NativeBackend {
                 throw new IndexOutOfBoundsException(
                     "OffHeapRegion bounds exceeded: offset=" + offset + " len=" + len + " size=" + size
                 );
+            }
+        }
+
+        private static void checkArrayBounds(byte[] arr, int off, int len) {
+            if (arr == null || off < 0 || len < 0 || off > arr.length - len) {
+                throw new IndexOutOfBoundsException("Byte array bounds exceeded: off=" + off + " len=" + len);
             }
         }
 
@@ -515,9 +664,7 @@ final class FfmNativeBackend implements NativeBackend {
 
         @Override
         public void getBytes(long offset, byte[] dst, int dstOff, int len) {
-            if (dst == null || dstOff < 0 || len < 0 || dstOff > dst.length - len) {
-                throw new IndexOutOfBoundsException("Byte array bounds exceeded: off=" + dstOff + " len=" + len);
-            }
+            checkArrayBounds(dst, dstOff, len);
             checkBounds(offset, len);
             if (len > 0) {
                 MemorySegment.copy(seg, JAVA_BYTE, offset, dst, dstOff, len);
@@ -526,9 +673,7 @@ final class FfmNativeBackend implements NativeBackend {
 
         @Override
         public void putBytes(long offset, byte[] src, int srcOff, int len) {
-            if (src == null || srcOff < 0 || len < 0 || srcOff > src.length - len) {
-                throw new IndexOutOfBoundsException("Byte array bounds exceeded: off=" + srcOff + " len=" + len);
-            }
+            checkArrayBounds(src, srcOff, len);
             checkBounds(offset, len);
             if (len > 0) {
                 MemorySegment.copy(src, srcOff, seg, JAVA_BYTE, offset, len);
@@ -537,7 +682,7 @@ final class FfmNativeBackend implements NativeBackend {
 
         @Override
         public long loadLongAcquire(long offset) {
-            checkBounds(offset, 8L);
+            checkBounds(offset, Long.BYTES);
             if ((offset & 7L) != 0L) {
                 throw new IllegalArgumentException("loadLongAcquire offset must be 8-byte aligned: " + offset);
             }
@@ -546,7 +691,7 @@ final class FfmNativeBackend implements NativeBackend {
 
         @Override
         public void storeLongRelease(long offset, long value) {
-            checkBounds(offset, 8L);
+            checkBounds(offset, Long.BYTES);
             if ((offset & 7L) != 0L) {
                 throw new IllegalArgumentException("storeLongRelease offset must be 8-byte aligned: " + offset);
             }
@@ -556,7 +701,12 @@ final class FfmNativeBackend implements NativeBackend {
         @Override
         public void fillZero(long offset, long len) {
             checkBounds(offset, len);
-            if (len > 0L) {
+            if (len == 0L) {
+                return;
+            }
+            if (offset == 0L && len == seg.byteSize()) {
+                seg.fill((byte) 0);
+            } else {
                 seg.asSlice(offset, len).fill((byte) 0);
             }
         }

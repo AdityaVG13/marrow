@@ -1,9 +1,20 @@
 package com.marrow.hostcore;
 
 import com.marrow.bridge.MarrowBridge;
+import java.io.ByteArrayOutputStream;
+import java.io.PrintStream;
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -46,6 +57,7 @@ public final class HostCoreRingTest {
         testConcurrentStress(backend);
         testJniAllocationTrackingClearedOnShutdown();
         testCursorWrapBoundsAndJniHardening(feature, backend);
+        testFfmBackendHardening(feature, backend);
         testMarrowBridgeSmoke();
 
         backend.shutdown();
@@ -793,6 +805,470 @@ public final class HostCoreRingTest {
         jni.shutdown();
         jni.shutdown();
         checkEq(0, jni.trackedAllocationCount(), "JNI shutdown idempotent");
+    }
+
+    private static void testFfmBackendHardening(int feature, final NativeBackend backend) throws Exception {
+        // 1. Exhaustive bulk getBytes/putBytes/fillZero wraparound and alignment checks on active backend.
+        final OffHeapRegion r = backend.allocAligned(64L, HostAbi.ALIGNMENT);
+        final byte[] buf = new byte[16];
+        checkOob("putBytes off+len int wrap", new Runnable() {
+            @Override public void run() { r.putBytes(0L, buf, Integer.MAX_VALUE, 1); }
+        });
+        checkOob("putBytes max+max int wrap", new Runnable() {
+            @Override public void run() { r.putBytes(0L, buf, Integer.MAX_VALUE, Integer.MAX_VALUE); }
+        });
+        checkOob("getBytes 1+max int wrap", new Runnable() {
+            @Override public void run() { r.getBytes(0L, buf, 1, Integer.MAX_VALUE); }
+        });
+        checkOob("getBytes negative off", new Runnable() {
+            @Override public void run() { r.getBytes(0L, buf, -1, 1); }
+        });
+        checkOob("getBytes negative len", new Runnable() {
+            @Override public void run() { r.getBytes(0L, buf, 0, -1); }
+        });
+        checkOob("putBytes min int len", new Runnable() {
+            @Override public void run() { r.putBytes(0L, buf, 0, Integer.MIN_VALUE); }
+        });
+        checkOob("getBytes null dst", new Runnable() {
+            @Override public void run() { r.getBytes(0L, null, 0, 0); }
+        });
+        checkOob("putBytes null src", new Runnable() {
+            @Override public void run() { r.putBytes(0L, null, 0, 0); }
+        });
+        checkOob("putBytes region long wrap", new Runnable() {
+            @Override public void run() { r.putBytes(Long.MAX_VALUE, buf, 0, 1); }
+        });
+        checkOob("putBytes region negative off", new Runnable() {
+            @Override public void run() { r.putBytes(-1L, buf, 0, 1); }
+        });
+        checkOob("getBytes region end+1", new Runnable() {
+            @Override public void run() { r.getBytes(64L, buf, 0, 1); }
+        });
+        checkOob("fillZero negative len", new Runnable() {
+            @Override public void run() { r.fillZero(0L, -1L); }
+        });
+        checkOob("fillZero 1+Long.MAX_VALUE wrap", new Runnable() {
+            @Override public void run() { r.fillZero(1L, Long.MAX_VALUE); }
+        });
+        checkOob("loadLongAcquire region -8", new Runnable() {
+            @Override public void run() { r.loadLongAcquire(-8L); }
+        });
+        checkOob("loadLongAcquire region end", new Runnable() {
+            @Override public void run() { r.loadLongAcquire(64L); }
+        });
+        checkOob("storeLongRelease region partial tail", new Runnable() {
+            @Override public void run() { r.storeLongRelease(60L, 1L); }
+        });
+        checkOob("storeLongRelease region long wrap", new Runnable() {
+            @Override public void run() { r.storeLongRelease(Long.MAX_VALUE - 7L, 1L); }
+        });
+        // Zero-length copies at exact boundary must succeed without throwing.
+        r.putBytes(64L, buf, buf.length, 0);
+        r.getBytes(64L, buf, buf.length, 0);
+        r.putLong(0L, 0x123456789ABCDEF0L);
+        r.fillZero(64L, 0L);
+        checkEq(0x123456789ABCDEF0L, r.getLong(0L), "fillZero(64, 0) leaves data untouched");
+        r.fillZero(0L, 64L);
+        checkEq(0L, r.getLong(0L), "fillZero(0, 64) clears whole region");
+
+        checkIae("allocAligned bytes=0", new Runnable() {
+            @Override public void run() { backend.allocAligned(0L, 8L); }
+        });
+        checkIae("allocAligned align=0", new Runnable() {
+            @Override public void run() { backend.allocAligned(8L, 0L); }
+        });
+        checkIae("allocAligned non-pow2 align", new Runnable() {
+            @Override public void run() { backend.allocAligned(8L, 24L); }
+        });
+
+        if (feature < NativeBackend.FFM_MIN_JAVA_FEATURE || !"ffm-25".equals(backend.backendName())) {
+            return;
+        }
+
+        // 2. Raw-address cursor guard checks + stderr WARNING-free FFM verification on JDK 25.
+        final PrintStream origErr = System.err;
+        final ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        try {
+            System.setErr(new PrintStream(errBuf, true, "UTF-8"));
+
+            checkIae("region loadLongAcquire misaligned", new Runnable() {
+                @Override public void run() { r.loadLongAcquire(4L); }
+            });
+            checkIae("region storeLongRelease misaligned", new Runnable() {
+                @Override public void run() { r.storeLongRelease(4L, 1L); }
+            });
+            checkIae("raw loadLongAcquire 0", new Runnable() {
+                @Override public void run() { backend.loadLongAcquire(0L); }
+            });
+            checkIae("raw loadLongAcquire -8", new Runnable() {
+                @Override public void run() { backend.loadLongAcquire(-8L); }
+            });
+            checkIae("raw loadLongAcquire MIN_VALUE", new Runnable() {
+                @Override public void run() { backend.loadLongAcquire(Long.MIN_VALUE); }
+            });
+            checkIae("raw loadLongAcquire MAX_VALUE", new Runnable() {
+                @Override public void run() { backend.loadLongAcquire(Long.MAX_VALUE); }
+            });
+            checkIae("raw storeLongRelease MAX_VALUE-7 wrap", new Runnable() {
+                @Override public void run() { backend.storeLongRelease(Long.MAX_VALUE - 7L, 1L); }
+            });
+            checkIae("raw loadLongAcquire +1", new Runnable() {
+                @Override public void run() { backend.loadLongAcquire(r.address() + 1L); }
+            });
+            checkIae("raw storeLongRelease +4", new Runnable() {
+                @Override public void run() { backend.storeLongRelease(r.address() + 4L, 1L); }
+            });
+            backend.storeLongRelease(r.address() + 24L, 0x01020304FEDCBA98L);
+            checkEq(0x01020304FEDCBA98L, backend.loadLongAcquire(r.address() + 24L), "FFM ALL_MEMORY round-trip");
+            checkEq(0x01020304FEDCBA98L, r.loadLongAcquire(24L), "FFM region sees raw ALL_MEMORY store");
+
+            // 3. FfmNativeBackend scratch vs >8 KiB spill, shader.msfu_hex 1,984 B, UTF-8, reentrancy,
+            //    exact invokeExact handles, VirtualMachineError rethrow, and idempotent shutdown().
+            final Class<?> ffmCls = backend.getClass();
+            final Method copyNative = ffmCls.getDeclaredMethod("copyNativeForTest", long.class, int.class);
+            final Method forTest = ffmCls.getDeclaredMethod(
+                "forTest",
+                MethodHandle.class, MethodHandle.class, MethodHandle.class,
+                MethodHandle.class, MethodHandle.class, MethodHandle.class,
+                MethodHandle.class, MethodHandle.class, MethodHandle.class
+            );
+            final int scratchBytes = ffmCls.getDeclaredField("SCRATCH_BYTES").getInt(null);
+            checkEq(8192, scratchBytes, "FFM SCRATCH_BYTES is 8 KiB");
+
+            final AtomicInteger cfgCalls = new AtomicInteger();
+            final AtomicInteger mmapCalls = new AtomicInteger();
+            final AtomicInteger shutdownCalls = new AtomicInteger();
+            final AtomicLong lastFlags = new AtomicLong();
+            final AtomicLong lastP1 = new AtomicLong();
+            final AtomicLong lastP2 = new AtomicLong();
+            final AtomicLong lastLen1 = new AtomicLong();
+            final AtomicLong lastLen2 = new AtomicLong();
+            final AtomicReference<byte[]> lastB1 = new AtomicReference<byte[]>();
+            final AtomicReference<byte[]> lastB2 = new AtomicReference<byte[]>();
+            final AtomicBoolean throwOomNext = new AtomicBoolean();
+            final AtomicReference<Runnable> reentrantHook = new AtomicReference<Runnable>();
+
+            MethodHandles.Lookup lk = MethodHandles.lookup();
+            FfmTestRecorder rec = new FfmTestRecorder(
+                copyNative, cfgCalls, mmapCalls, shutdownCalls,
+                lastFlags, lastP1, lastP2, lastLen1, lastLen2, lastB1, lastB2,
+                throwOomNext, reentrantHook
+            );
+            MethodHandle mhAbi = lk.findStatic(
+                FfmTestRecorder.class, "abi", MethodType.methodType(int.class)
+            );
+            MethodHandle mhShutdown = lk.findVirtual(
+                FfmTestRecorder.class, "shutdown", MethodType.methodType(void.class)
+            ).bindTo(rec);
+            MethodHandle mhDispatch = lk.findVirtual(
+                FfmTestRecorder.class, "dispatch", MethodType.methodType(int.class, long.class, long.class)
+            ).bindTo(rec);
+            MethodHandle mhPoll = lk.findStatic(
+                FfmTestRecorder.class, "poll", MethodType.methodType(int.class, long.class)
+            );
+            MethodHandle mhMmap = lk.findVirtual(
+                FfmTestRecorder.class, "mmap", MethodType.methodType(long.class, long.class, long.class, long.class)
+            ).bindTo(rec);
+            MethodHandle mhQuery = lk.findStatic(
+                FfmTestRecorder.class, "query",
+                MethodType.methodType(long.class, long.class, long.class, long.class, long.class)
+            );
+            MethodHandle mhSetCfg = lk.findVirtual(
+                FfmTestRecorder.class, "setCfg",
+                MethodType.methodType(int.class, long.class, long.class, long.class, long.class, long.class)
+            ).bindTo(rec);
+            MethodHandle mhLastTrap = lk.findStatic(
+                FfmTestRecorder.class, "lastTrap", MethodType.methodType(int.class)
+            );
+
+            final NativeBackend ffm = (NativeBackend) forTest.invoke(
+                null, mhAbi, mhShutdown, mhDispatch, mhPoll, mhMmap, mhSetCfg, mhQuery, mhSetCfg, mhLastTrap
+            );
+            check(ffm.isBound(), "FFM test backend bound");
+            checkEq(HostAbi.ABI_VERSION, ffm.abiVersion(), "FFM abiVersion");
+            checkEq(7, ffm.dispatch(0x1000L, 0x20L), "FFM dispatch");
+            checkEq(3, ffm.pollControl(0x1000L), "FFM pollControl");
+            checkEq(42L, ffm.query(1L, 2L, 0L, 0L), "FFM query");
+            checkEq(0, ffm.lastTrap(), "FFM lastTrap");
+
+            // Invalid empty/null keys rejected without invoking native handle.
+            checkEq(-1, ffm.setConfig(0L, null, "x"), "FFM setConfig null key");
+            checkEq(-1, ffm.setConfig(0L, "", "x"), "FFM setConfig empty key");
+            checkEq(0, cfgCalls.get(), "FFM invalid keys did not invoke downcall");
+
+            // Small ASCII config -> thread-local scratch.
+            checkEq(0, ffm.setConfig(0x5L, "hud.hidden", "1"), "FFM setConfig small");
+            long scratchBase = lastP1.get();
+            check(scratchBase != 0L, "FFM scratch address non-zero");
+            checkEq(0x5L, lastFlags.get(), "FFM setConfig flags forwarded");
+            checkEq(scratchBase + 10L, lastP2.get(), "FFM small val packed right after key");
+            check(Arrays.equals("hud.hidden".getBytes(StandardCharsets.UTF_8), lastB1.get()), "FFM small key bytes");
+            check(Arrays.equals("1".getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM small val bytes");
+
+            // Empty and null values -> valPtr == 0, valLen == 0.
+            checkEq(0, ffm.setConfig(0L, "hud.hidden", null), "FFM setConfig null val");
+            checkEq(scratchBase, lastP1.get(), "FFM null val reuses scratch");
+            checkEq(0L, lastP2.get(), "FFM null val passes 0 ptr");
+            checkEq(0L, lastLen2.get(), "FFM null val passes 0 len");
+            checkEq(0, ffm.setConfig(0L, "hud.hidden", ""), "FFM setConfig empty val");
+            checkEq(0L, lastP2.get(), "FFM empty val passes 0 ptr");
+
+            // shader.msfu_hex 1,984 B hot path -> reuses scratch, zero error.
+            String msfuHex = repeatHex(1984);
+            checkEq(0, ffm.setConfig(0L, NativeShaderBridge.CFG_SHADER_MSFU_HEX, msfuHex), "FFM shader.msfu_hex 1984 B");
+            checkEq(scratchBase, lastP1.get(), "FFM shader.msfu_hex reuses scratch");
+            checkEq(15L, lastLen1.get(), "FFM shader.msfu_hex key len");
+            checkEq(1984L, lastLen2.get(), "FFM shader.msfu_hex val len");
+            check(Arrays.equals(msfuHex.getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM shader.msfu_hex bytes");
+
+            // Exact 8,192 B boundary stays in scratch.
+            String exactVal = repeatChar('a', scratchBytes - 1);
+            checkEq(0, ffm.setConfig(0L, "k", exactVal), "FFM exact 8 KiB setConfig");
+            checkEq(scratchBase, lastP1.get(), "FFM exact 8 KiB stays in scratch");
+            check(Arrays.equals(exactVal.getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM exact 8 KiB bytes");
+
+            // 8,193 B and 16 KiB spill to Arena.ofConfined() (distinct native address).
+            String spill1 = repeatChar('b', scratchBytes);
+            checkEq(0, ffm.setConfig(0L, "k", spill1), "FFM 8193 B spill");
+            check(lastP1.get() != 0L && lastP1.get() != scratchBase, "FFM 8193 B spilled off scratch");
+            check(Arrays.equals(spill1.getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM 8193 B bytes");
+
+            String spill16k = repeatChar('c', 16384);
+            checkEq(0, ffm.setConfig(1L, "k", spill16k), "FFM 16 KiB spill");
+            check(lastP1.get() != 0L && lastP1.get() != scratchBase, "FFM 16 KiB spilled off scratch");
+            checkEq(16384L, lastLen2.get(), "FFM 16 KiB len");
+            check(Arrays.equals(spill16k.getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM 16 KiB bytes");
+
+            // Non-ASCII UTF-8 small stays in scratch; 5,000 'e-acute' (10,000 UTF-8 B) spills; lone surrogate matches UTF-8.
+            String utf8Small = "h\u00E9llo\uD83C\uDF0D";
+            checkEq(0, ffm.setConfig(0L, "k", utf8Small), "FFM UTF-8 small");
+            checkEq(scratchBase, lastP1.get(), "FFM UTF-8 small stays in scratch");
+            check(Arrays.equals(utf8Small.getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM UTF-8 small bytes");
+
+            String utf8Spill = repeatChar('\u00E9', 5000);
+            checkEq(0, ffm.setConfig(0L, "k", utf8Spill), "FFM UTF-8 spill");
+            check(lastP1.get() != 0L && lastP1.get() != scratchBase, "FFM UTF-8 10000 B spilled");
+            check(Arrays.equals(utf8Spill.getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM UTF-8 spill bytes");
+
+            String loneSurrogate = "a\uD800b";
+            checkEq(0, ffm.setConfig(0L, "k", loneSurrogate), "FFM lone surrogate");
+            check(Arrays.equals(loneSurrogate.getBytes(StandardCharsets.UTF_8), lastB2.get()), "FFM lone surrogate UTF-8");
+
+            // Reentrant setConfig inside active callback spills inner call without corrupting outer scratch.
+            final AtomicLong innerP1 = new AtomicLong();
+            final AtomicReference<byte[]> outerAfterInner = new AtomicReference<byte[]>();
+            final long expectedOuterP1 = scratchBase;
+            reentrantHook.set(new Runnable() {
+                @Override
+                public void run() {
+                    checkEq(0, ffm.setConfig(0L, "inner", "2"), "FFM reentrant inner setConfig");
+                    innerP1.set(lastP1.get());
+                    try {
+                        outerAfterInner.set((byte[]) copyNative.invoke(null, expectedOuterP1, 10));
+                    } catch (Throwable t) {
+                        throw new AssertionError("copyNative failed", t);
+                    }
+                }
+            });
+            checkEq(0, ffm.setConfig(0L, "outer", "12345"), "FFM reentrant outer setConfig");
+            check(innerP1.get() != 0L && innerP1.get() != expectedOuterP1, "FFM reentrant inner spilled off scratch");
+            check(Arrays.equals("outer12345".getBytes(StandardCharsets.UTF_8), outerAfterInner.get()),
+                "FFM reentrant inner preserved outer scratch");
+
+            // Subsequent small call reuses the original scratch base address again.
+            checkEq(0, ffm.setConfig(0L, "after", "ok"), "FFM post-reentrant setConfig");
+            checkEq(scratchBase, lastP1.get(), "FFM scratch released and reused");
+
+            // mmapClot and reloadMod scratch vs spill.
+            checkEq(100L, ffm.mmapClot(2L, "pack.clot"), "FFM mmapClot small");
+            checkEq(scratchBase, lastP1.get(), "FFM mmapClot small uses scratch");
+            String bigPath = repeatChar('p', scratchBytes + 128);
+            checkEq(100L, ffm.mmapClot(2L, bigPath), "FFM mmapClot spill");
+            check(lastP1.get() != 0L && lastP1.get() != scratchBase, "FFM mmapClot spilled");
+            check(Arrays.equals(bigPath.getBytes(StandardCharsets.UTF_8), lastB1.get()), "FFM mmapClot spill bytes");
+            checkEq(2, mmapCalls.get(), "FFM mmapClot call count");
+            checkEq(0, ffm.reloadMod(1L, "mod.dll", "shadow"), "FFM reloadMod small");
+            checkEq(scratchBase, lastP1.get(), "FFM reloadMod small uses scratch");
+
+            // VirtualMachineError must be rethrown rather than swallowed.
+            throwOomNext.set(true);
+            boolean sawVme = false;
+            try {
+                ffm.dispatch(0L, 0L);
+            } catch (OutOfMemoryError expected) {
+                sawVme = true;
+            }
+            check(sawVme, "FFM dispatch rethrows VirtualMachineError");
+
+            // Concurrent and repeated shutdown() must invoke native shutdown exactly once.
+            final int threads = 4;
+            final CountDownLatch ready = new CountDownLatch(threads);
+            final CountDownLatch go = new CountDownLatch(1);
+            final AtomicReference<Throwable> sdFail = new AtomicReference<Throwable>();
+            Thread[] workers = new Thread[threads];
+            for (int i = 0; i < threads; i++) {
+                workers[i] = new Thread(new Runnable() {
+                    @Override
+                    public void run() {
+                        ready.countDown();
+                        try {
+                            go.await(5L, TimeUnit.SECONDS);
+                            ffm.shutdown();
+                        } catch (Throwable t) {
+                            sdFail.compareAndSet(null, t);
+                        }
+                    }
+                }, "marrow-ffm-shutdown-" + i);
+                workers[i].start();
+            }
+            check(ready.await(5L, TimeUnit.SECONDS), "shutdown workers ready");
+            go.countDown();
+            for (int i = 0; i < threads; i++) {
+                workers[i].join(5000L);
+                check(!workers[i].isAlive(), "shutdown worker finished");
+            }
+            if (sdFail.get() != null) {
+                throw new AssertionError("concurrent FFM shutdown failed", sdFail.get());
+            }
+            ffm.shutdown();
+            checkEq(1, shutdownCalls.get(), "FFM shutdown invoked exactly once across concurrent/repeat calls");
+            check(!ffm.isBound(), "FFM unbound after shutdown");
+            checkEq(-1, ffm.abiVersion(), "FFM abiVersion after shutdown");
+            checkEq(0, ffm.dispatch(0L, 1L), "FFM dispatch after shutdown");
+            checkEq(-1, ffm.setConfig(0L, "hud.hidden", "1"), "FFM setConfig after shutdown");
+            checkEq(-1L, ffm.mmapClot(0L, "pack.clot"), "FFM mmapClot after shutdown");
+        } finally {
+            System.err.flush();
+            System.setErr(origErr);
+            String captured = errBuf.toString("UTF-8");
+            if (!captured.isEmpty()) {
+                origErr.print(captured);
+            }
+            check(!captured.contains("WARNING:"), "FFM backend must emit 0 WARNING: lines on JDK 25");
+        }
+    }
+
+    private static final class FfmTestRecorder {
+        private final Method copyNative;
+        private final AtomicInteger cfgCalls;
+        private final AtomicInteger mmapCalls;
+        private final AtomicInteger shutdownCalls;
+        private final AtomicLong lastFlags;
+        private final AtomicLong lastP1;
+        private final AtomicLong lastP2;
+        private final AtomicLong lastLen1;
+        private final AtomicLong lastLen2;
+        private final AtomicReference<byte[]> lastB1;
+        private final AtomicReference<byte[]> lastB2;
+        private final AtomicBoolean throwOomNext;
+        private final AtomicReference<Runnable> reentrantHook;
+
+        FfmTestRecorder(
+            Method copyNative,
+            AtomicInteger cfgCalls,
+            AtomicInteger mmapCalls,
+            AtomicInteger shutdownCalls,
+            AtomicLong lastFlags,
+            AtomicLong lastP1,
+            AtomicLong lastP2,
+            AtomicLong lastLen1,
+            AtomicLong lastLen2,
+            AtomicReference<byte[]> lastB1,
+            AtomicReference<byte[]> lastB2,
+            AtomicBoolean throwOomNext,
+            AtomicReference<Runnable> reentrantHook
+        ) {
+            this.copyNative = copyNative;
+            this.cfgCalls = cfgCalls;
+            this.mmapCalls = mmapCalls;
+            this.shutdownCalls = shutdownCalls;
+            this.lastFlags = lastFlags;
+            this.lastP1 = lastP1;
+            this.lastP2 = lastP2;
+            this.lastLen1 = lastLen1;
+            this.lastLen2 = lastLen2;
+            this.lastB1 = lastB1;
+            this.lastB2 = lastB2;
+            this.throwOomNext = throwOomNext;
+            this.reentrantHook = reentrantHook;
+        }
+
+        static int abi() {
+            return HostAbi.ABI_VERSION;
+        }
+
+        static int poll(long frameAddr) {
+            return frameAddr != 0L ? 3 : -1;
+        }
+
+        static long query(long kind, long arg, long outAddr, long outCap) {
+            return (kind == 1L && arg == 2L && outAddr == 0L && outCap == 0L) ? 42L : -1L;
+        }
+
+        static int lastTrap() {
+            return 0;
+        }
+
+        int dispatch(long frameAddr, long hookBit) {
+            if (throwOomNext.compareAndSet(true, false)) {
+                throw new OutOfMemoryError("synthetic-vme-test");
+            }
+            return (frameAddr == 0x1000L && hookBit == 0x20L) ? 7 : 0;
+        }
+
+        void shutdown() {
+            shutdownCalls.incrementAndGet();
+        }
+
+        long mmap(long slot, long ptr, long len) throws Exception {
+            mmapCalls.incrementAndGet();
+            lastP1.set(ptr);
+            lastLen1.set(len);
+            lastB1.set((byte[]) copyNative.invoke(null, ptr, (int) len));
+            return slot == 2L ? 100L : -1L;
+        }
+
+        int setCfg(long flags, long p1, long len1, long p2, long len2) throws Exception {
+            cfgCalls.incrementAndGet();
+            byte[] b1 = (byte[]) copyNative.invoke(null, p1, (int) len1);
+            byte[] b2 = (byte[]) copyNative.invoke(null, p2, (int) len2);
+            Runnable hook = reentrantHook.getAndSet(null);
+            if (hook != null) {
+                hook.run();
+            }
+            lastFlags.set(flags);
+            lastP1.set(p1);
+            lastP2.set(p2);
+            lastLen1.set(len1);
+            lastLen2.set(len2);
+            lastB1.set(b1);
+            lastB2.set(b2);
+            return 0;
+        }
+    }
+
+    private static String repeatChar(char c, int count) {
+        char[] chars = new char[count];
+        Arrays.fill(chars, c);
+        return new String(chars);
+    }
+
+    private static String repeatHex(int count) {
+        final char[] hex = "0123456789abcdef".toCharArray();
+        char[] chars = new char[count];
+        for (int i = 0; i < count; i++) {
+            chars[i] = hex[i & 15];
+        }
+        return new String(chars);
+    }
+
+    private static void checkIae(String label, Runnable r) {
+        try {
+            r.run();
+        } catch (IllegalArgumentException expected) {
+            return;
+        }
+        throw new AssertionError("FAIL: expected IllegalArgumentException for " + label);
     }
 
     private static void checkOob(String label, Runnable r) {
