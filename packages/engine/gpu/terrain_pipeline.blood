@@ -1352,7 +1352,7 @@ priv fn vtp_ensure_region_gpu(
         created_ubo = true
     }
     if reg.region_vao == 0u32 {
-        let vao: u32 = gl_api.GlDispatch.create_terrain_region_vao(reg.region_vbo, shared_ebo_buf)
+        let vao: u32 = gl_api.GlDispatch.create_terrain_vertex20_vao(reg.region_vbo, shared_ebo_buf)
         if vao == 0u32 {
             if created_ubo {
                 gl_api.GlDispatch.delete_buffer(reg.origin_ubo)
@@ -1454,14 +1454,58 @@ priv fn vtp_rebuild_region_tl_ebo(
     let had_old: bool = reg.sec_tl_count[slot] > 0u32
     let had_overflow: bool = reg.sec_tl_overflow[slot]
     let has_new: bool = !new_quads.is_empty() && !new_overflow
-    if had_overflow && !new_overflow && reg.tl_overflow_sections > 0u32 {
-        reg.tl_overflow_sections -= 1u32
-    } else if !had_overflow && new_overflow {
-        reg.tl_overflow_sections += 1u32
-    }
-    reg.sec_tl_overflow[slot] = new_overflow
     if !had_old && !has_new {
+        if had_overflow && !new_overflow && reg.tl_overflow_sections > 0u32 {
+            reg.tl_overflow_sections -= 1u32
+        } else if !had_overflow && new_overflow {
+            reg.tl_overflow_sections += 1u32
+        }
+        reg.sec_tl_overflow[slot] = new_overflow
         return true
+    }
+
+    // Compute total quad count and validate u32/index bounds before mutating region state.
+    let max_tl_quads_u64: u64 = (std.u32.MAX / 6u32).to_u64()
+    let total_q_u64: u64 = if has_new { new_quads.len() } else { 0u64 }
+    if total_q_u64 > max_tl_quads_u64 {
+        return false
+    }
+    let cs: u64 = 0u64
+    while cs < VTP_SECTIONS_PER_REGION {
+        if cs != slot {
+            let cnt_u64: u64 = reg.sec_tl_count[cs].to_u64()
+            if cnt_u64 > max_tl_quads_u64 - total_q_u64 {
+                return false
+            }
+            total_q_u64 += cnt_u64
+        }
+        cs += 1u64
+    }
+    let total_q: u32 = total_q_u64.to_u32()
+
+    // Allocate the grown translucent EBO before publishing updated spans so failure preserves
+    // the previous EBO, spans, and overflow counters intact.
+    let grew_ebo: bool = false
+    let new_ebo: u32 = 0u32
+    let next_q: u32 = reg.tl_ebo_cap_quads
+    if total_q > reg.tl_ebo_cap_quads {
+        next_q = if reg.tl_ebo_cap_quads == 0u32 {
+            std.num.max<u32>(total_q, 64u32)
+        } else {
+            let c: u32 = reg.tl_ebo_cap_quads
+            while c < total_q {
+                c = if c > std.u32.MAX / 2u32 { total_q } else { c * 2u32 }
+            }
+            c
+        }
+        if next_q.to_u64() > max_tl_quads_u64 {
+            next_q = total_q
+        }
+        new_ebo = gl_api.GlDispatch.create_buffer(next_q.to_u64() * 24u64, gl_api.GL_DYNAMIC_DRAW)
+        if new_ebo == 0u32 {
+            return false
+        }
+        grew_ebo = true
     }
 
     let rebuilt: Vec<chunk.TranslucentQuad> = Vec.new<chunk.TranslucentQuad>()
@@ -1493,7 +1537,7 @@ priv fn vtp_rebuild_region_tl_ebo(
                 rebuilt.push(reg.tl_quads[old_start + qi])
                 qi += 1u64
             }
-            if dst_start != reg.sec_tl_start[s] {
+            if grew_ebo || dst_start != reg.sec_tl_start[s] {
                 reg.sec_tl_keys[s] = SubCellKey.invalid()
             }
             reg.sec_tl_start[s] = dst_start
@@ -1501,8 +1545,14 @@ priv fn vtp_rebuild_region_tl_ebo(
         }
         s += 1u64
     }
-    let total_q: u32 = rebuilt.len().to_u32()
     reg.tl_quads = move rebuilt
+
+    if had_overflow && !new_overflow && reg.tl_overflow_sections > 0u32 {
+        reg.tl_overflow_sections -= 1u32
+    } else if !had_overflow && new_overflow {
+        reg.tl_overflow_sections += 1u32
+    }
+    reg.sec_tl_overflow[slot] = new_overflow
 
     if total_q == 0u32 {
         if reg.tl_ebo != 0u32 {
@@ -1513,32 +1563,12 @@ priv fn vtp_rebuild_region_tl_ebo(
         return true
     }
 
-    if total_q > reg.tl_ebo_cap_quads {
-        let next_q: u32 = if reg.tl_ebo_cap_quads == 0u32 {
-            std.num.max<u32>(total_q, 64u32)
-        } else {
-            let c: u32 = reg.tl_ebo_cap_quads
-            while c < total_q {
-                c = if c > std.u32.MAX / 2u32 { total_q } else { c * 2u32 }
-            }
-            c
-        }
-        let new_ebo: u32 = gl_api.GlDispatch.create_buffer(next_q.to_u64() * 24u64, gl_api.GL_DYNAMIC_DRAW)
-        if new_ebo == 0u32 {
-            return false
-        }
+    if grew_ebo {
         if reg.tl_ebo != 0u32 {
             gl_api.GlDispatch.delete_buffer(reg.tl_ebo)
         }
         reg.tl_ebo = new_ebo
         reg.tl_ebo_cap_quads = next_q
-        let k: u64 = 0u64
-        while k < VTP_SECTIONS_PER_REGION {
-            if reg.sec_tl_count[k] > 0u32 {
-                reg.sec_tl_keys[k] = SubCellKey.invalid()
-            }
-            k += 1u64
-        }
     }
     true
 }
@@ -1594,7 +1624,7 @@ priv fn vtp_replace_region_vbo_gpu(
     if new_vbo == 0u32 {
         return false
     }
-    let new_vao: u32 = gl_api.GlDispatch.create_terrain_region_vao(new_vbo, shared_ebo_buf)
+    let new_vao: u32 = gl_api.GlDispatch.create_terrain_vertex20_vao(new_vbo, shared_ebo_buf)
     if new_vao == 0u32 {
         gl_api.GlDispatch.delete_buffer(new_vbo)
         return false
@@ -1642,7 +1672,33 @@ priv fn vtp_upload_section_bytes(
 
     if old_slice.is_valid() {
         if RegionArena.reupload_same_size(mut reg.arena, old_slice, total_bytes) is .Some(updated) {
+            vtp_ensure_u8_len(mut reg.cpu_vbo, reg.arena.capacity_bytes.to_u64())
             vtp_copy_bytes_into(mut reg.cpu_vbo.view_of_mut(), updated.offset.to_u64(), data, total_bytes_u64)
+            if reg.arena.gpu_capacity_bytes < reg.arena.capacity_bytes {
+                let hi_pre: u64 = vtp_region_max_live_end(reg, updated)
+                if !vtp_replace_region_vbo_gpu(mut reg, shared_ebo_buf, reg.arena.capacity_bytes, hi_pre) {
+                    return (false, 0u32, 0u32)
+                }
+                reg.sec_slices[slot] = updated
+                return (true, 1u32, 0u32)
+            }
+            if reg.arena.gpu_sync_pending {
+                let hi_sync: u64 = vtp_region_max_live_end(reg, updated)
+                let clamped_sync: u64 = std.num.min<u64>(hi_sync, reg.cpu_vbo.len())
+                if clamped_sync > 0u64 && reg.region_vbo != 0u32 {
+                    gl_api.GlDispatch.save_state()
+                    gl_api.GlDispatch.update_buffer(
+                        reg.region_vbo,
+                        gl_api.GL_ARRAY_BUFFER,
+                        0u64,
+                        reg.cpu_vbo.view_of()[0u64..clamped_sync],
+                    )
+                    gl_api.GlDispatch.restore_state()
+                }
+                RegionArena.record_gpu_buffer(mut reg.arena, reg.region_vbo, reg.arena.gpu_capacity_bytes)
+                reg.sec_slices[slot] = updated
+                return (true, 0u32, 0u32)
+            }
             let ok_up: bool = RegionArena.upload_slice_gpu(reg.arena, updated, gl_api.GL_ARRAY_BUFFER, data)
             if ok_up {
                 reg.sec_slices[slot] = updated
@@ -1661,6 +1717,7 @@ priv fn vtp_upload_section_bytes(
     let opt_slice: Option<ArenaSlice> = alloc_res.0
     let op_count: u32 = alloc_res.1
     let did_grow: bool = alloc_res.2 || reg.arena.capacity_bytes > prev_cap
+    let needs_vbo_replace: bool = did_grow || reg.arena.gpu_capacity_bytes < reg.arena.capacity_bytes
 
     if op_count > 0u32 {
         let oi: u64 = 0u64
@@ -1678,7 +1735,7 @@ priv fn vtp_upload_section_bytes(
         vtp_refresh_region_slices(mut reg)
     }
 
-    if did_grow {
+    if needs_vbo_replace {
         vtp_ensure_u8_len(mut reg.cpu_vbo, reg.arena.capacity_bytes.to_u64())
         match opt_slice {
             .Some(fresh) => {
@@ -1696,8 +1753,8 @@ priv fn vtp_upload_section_bytes(
             },
             .None => {
                 let hi: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
-                let _: bool = vtp_replace_region_vbo_gpu(mut reg, shared_ebo_buf, reg.arena.capacity_bytes, hi)
-                return (false, 1u32, op_count)
+                let replaced: bool = vtp_replace_region_vbo_gpu(mut reg, shared_ebo_buf, reg.arena.capacity_bytes, hi)
+                return (false, if replaced { 1u32 } else { 0u32 }, op_count)
             },
         }
     }
@@ -1715,7 +1772,7 @@ priv fn vtp_upload_section_bytes(
             )
             gl_api.GlDispatch.restore_state()
         }
-        RegionArena.record_gpu_buffer(mut reg.arena, reg.region_vbo, reg.arena.capacity_bytes)
+        RegionArena.record_gpu_buffer(mut reg.arena, reg.region_vbo, reg.arena.gpu_capacity_bytes)
     }
 
     match opt_slice {
@@ -1896,12 +1953,16 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
     }
 
     let tl_overflow: bool = pipe.tl_build_scratch.len() > pipe.sorter.max_quads
-    let _: bool = vtp_rebuild_region_tl_ebo(
+    let tl_ok: bool = vtp_rebuild_region_tl_ebo(
         mut pipe.regions[ru],
         slot,
         pipe.tl_build_scratch.view_of(),
         tl_overflow,
     )
+    if !tl_ok {
+        let empty_tl: [chunk.TranslucentQuad; 0] = []
+        let _: bool = vtp_rebuild_region_tl_ebo(mut pipe.regions[ru], slot, empty_tl, true)
+    }
 
     if !had_mesh {
         pipe.regions[ru].active_mesh_count += 1u32
@@ -2588,9 +2649,11 @@ priv fn vtp_maybe_sort_section_translucent(
         vtp_encode_index_bytes(idx_scratch, sres.1, mut byte_scratch)
         let byte_off: u64 = reg.sec_tl_first_idx[slot].to_u64() * 4u64
         let byte_len: u64 = sres.1 * 4u64
+        // Upload via GL_ARRAY_BUFFER (never GL_ELEMENT_ARRAY_BUFFER) so updates remain valid
+        // when VAO 0 is bound on strict OpenGL Core contexts (such as macOS GL 4.1 Core).
         gl_api.GlDispatch.update_buffer(
             reg.tl_ebo,
-            gl_api.GL_ELEMENT_ARRAY_BUFFER,
+            gl_api.GL_ARRAY_BUFFER,
             byte_off,
             byte_scratch[0u64..byte_len],
         )
@@ -2698,19 +2761,25 @@ priv fn vtp_run_sparse_cull(
                         let bi: u64 = p_base + f.to_u64()
                         let qc: u32 = pipe.grid_bucket_quads[bi]
                         if qc > 0u32 {
-                            pipe.scratch_inputs[out_n] = MdiSectionBucketInput {
-                                region_id: ri.to_u32(),
-                                section_slot: sl.to_u8(),
-                                render_pass: pass_u8,
-                                facing: f,
-                                first_index: pipe.grid_bucket_first_indices[bi],
-                                quad_count: qc,
-                                base_vertex: pipe.grid_bucket_base_verts[bi],
-                                region_dist_key: rdist,
-                                section_dist_key: sdist,
+                            let max_sq: u32 = std.num.max<u32>(1u32, pipe.shared_ebo.quad_count)
+                            let added: u64 = vtp_push_bucket_inputs(
+                                mut pipe.scratch_inputs.view_of_mut(),
+                                out_n,
+                                ri.to_u32(),
+                                sl.to_u8(),
+                                pass_u8,
+                                f,
+                                pipe.grid_bucket_first_indices[bi],
+                                qc,
+                                pipe.grid_bucket_base_verts[bi],
+                                rdist,
+                                sdist,
+                                max_sq,
+                            )
+                            if added > 0u64 {
+                                out_n += added
+                                contributed = true
                             }
-                            out_n += 1u64
-                            contributed = true
                         }
                     }
                     f += 1u8
@@ -2748,6 +2817,69 @@ priv fn vtp_count_pass_batches(enc: MdiCommandEncoder, pass_u8: u8, total_batche
 }
 
 @budget(max_heap_allocs: 0)
+priv fn vtp_push_bucket_inputs(
+    mut dst: [MdiSectionBucketInput],
+    start: u64,
+    region_id: u32,
+    section_slot: u8,
+    render_pass: u8,
+    facing: u8,
+    first_index: u32,
+    quad_count: u32,
+    base_vertex: i32,
+    region_dist_key: u32,
+    section_dist_key: u32,
+    max_shared_quads: u32,
+) -> u64 {
+    let cap: u64 = dst.len()
+    if quad_count == 0u32 || start >= cap {
+        return 0u64
+    }
+    // Sorted translucent draws read from the per-region tl_ebo (sized to fit the full section
+    // with a non-shared index order), whereas all other buckets index into shared_ebo starting
+    // at 0 and must be split so no single draw requests more than max_shared_quads * 6 indices.
+    let uses_sorted_tl: bool = render_pass == chunk.FAST_PASS_TRANSLUCENT && facing == NORMAL_UNASSIGNED
+    let limit: u32 = std.num.max<u32>(1u32, max_shared_quads)
+    if uses_sorted_tl || quad_count <= limit {
+        dst[start] = MdiSectionBucketInput {
+            region_id: region_id,
+            section_slot: section_slot,
+            render_pass: render_pass,
+            facing: facing,
+            first_index: first_index,
+            quad_count: quad_count,
+            base_vertex: base_vertex,
+            region_dist_key: region_dist_key,
+            section_dist_key: section_dist_key,
+        }
+        return 1u64
+    }
+    let written: u64 = 0u64
+    let rem: u32 = quad_count
+    let cur_bv: i32 = base_vertex
+    while rem > 0u32 && start + written < cap {
+        let take: u32 = std.num.min<u32>(rem, limit)
+        dst[start + written] = MdiSectionBucketInput {
+            region_id: region_id,
+            section_slot: section_slot,
+            render_pass: render_pass,
+            facing: facing,
+            first_index: 0u32,
+            quad_count: take,
+            base_vertex: cur_bv,
+            region_dist_key: region_dist_key,
+            section_dist_key: section_dist_key,
+        }
+        written += 1u64
+        rem -= take
+        if rem > 0u32 {
+            cur_bv = (cur_bv.to_i64() + take.to_i64() * 4i64).to_i32()
+        }
+    }
+    written
+}
+
+@budget(max_heap_allocs: 0)
 priv fn vtp_build_dense_frame_sorted(
     mut pipe: VesselTerrainPipeline,
     frustum_planes: math.Frustum,
@@ -2756,31 +2888,6 @@ priv fn vtp_build_dense_frame_sorted(
     cam_z: f64,
 ) -> MdiFrameStats {
     let total: u64 = pipe.cull_grid_total
-    let total_b: u64 = total * VTP_GRID_BUCKETS
-    if pipe.sort_mode == .PassDistanceFacing {
-        return build_mdi_terrain_frame(
-            mut pipe.culler,
-            mut pipe.encoder,
-            mut pipe.scratch_inputs.view_of_mut(),
-            pipe.cull_grid,
-            pipe.grid_vis_masks.view_of()[0u64..total],
-            pipe.grid_section_flags.view_of()[0u64..total],
-            pipe.grid_bypass_indices.view_of()[0u64..pipe.grid_bypass_count],
-            pipe.grid_region_ids.view_of()[0u64..total],
-            pipe.grid_slots.view_of()[0u64..total],
-            pipe.grid_region_dist_keys.view_of()[0u64..total],
-            pipe.grid_dist_keys.view_of()[0u64..total],
-            pipe.grid_bucket_quads.view_of()[0u64..total_b],
-            pipe.grid_bucket_base_verts.view_of()[0u64..total_b],
-            pipe.grid_bucket_first_indices.view_of()[0u64..total_b],
-            frustum_planes,
-            cam_x,
-            cam_y,
-            cam_z,
-            pipe.stats.vram_used_bytes,
-            pipe.stats.vram_cap_bytes,
-        )
-    }
     let cs: CullStats = CaveGraphCuller.cull(
         mut pipe.culler,
         pipe.cull_grid,
@@ -2794,6 +2901,7 @@ priv fn vtp_build_dense_frame_sorted(
     )
     let out_n: u64 = 0u64
     let out_cap: u64 = pipe.scratch_inputs.len()
+    let max_sq: u32 = std.num.max<u32>(1u32, pipe.shared_ebo.quad_count)
     let vn: u64 = pipe.culler.visible_count.to_u64()
     let vi: u64 = 0u64
     while vi < vn && out_n < out_cap {
@@ -2813,18 +2921,20 @@ priv fn vtp_build_dense_frame_sorted(
                     let bi: u64 = p_base + f.to_u64()
                     let qc: u32 = pipe.grid_bucket_quads[bi]
                     if qc > 0u32 {
-                        pipe.scratch_inputs[out_n] = MdiSectionBucketInput {
-                            region_id: rid,
-                            section_slot: slot,
-                            render_pass: p,
-                            facing: f,
-                            first_index: pipe.grid_bucket_first_indices[bi],
-                            quad_count: qc,
-                            base_vertex: pipe.grid_bucket_base_verts[bi],
-                            region_dist_key: rdist,
-                            section_dist_key: sdist,
-                        }
-                        out_n += 1u64
+                        out_n += vtp_push_bucket_inputs(
+                            mut pipe.scratch_inputs.view_of_mut(),
+                            out_n,
+                            rid,
+                            slot,
+                            p,
+                            f,
+                            pipe.grid_bucket_first_indices[bi],
+                            qc,
+                            pipe.grid_bucket_base_verts[bi],
+                            rdist,
+                            sdist,
+                            max_sq,
+                        )
                     }
                 }
                 f += 1u8
