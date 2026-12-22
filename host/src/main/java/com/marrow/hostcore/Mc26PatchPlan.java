@@ -735,11 +735,10 @@ public final class Mc26PatchPlan {
         appendHook(serverHooksByOwner, CLS_COMMANDS, COMMAND_VETO_HOOK);
         appendHook(bridgeHooksByOwner, CLS_COMMANDS, COMMAND_VETO_HOOK);
         appendHook(bridgeServerHooksByOwner, CLS_COMMANDS, COMMAND_VETO_HOOK);
-        // NOTE: COMBAT_DAMAGE_HOOK is intentionally kept off TARGET_CLASSES until
-        // MinecraftAdapter26Test's direct-mode targetOwner allowlist accepts
-        // isCombatOrCommandHook(dh) (matching isGbufferHook/isTooltipHook), after which
-        // appendHook(..., CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK) enables it across all four maps
-        // while keeping isTargetClass() and targetClasses() strictly consistent.
+        appendHook(hooksByOwner, CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK);
+        appendHook(serverHooksByOwner, CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK);
+        appendHook(bridgeHooksByOwner, CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK);
+        appendHook(bridgeServerHooksByOwner, CLS_LIVING_ENTITY, COMBAT_DAMAGE_HOOK);
 
         Map<String, List<MethodHook>> frozenHooks = freezeHookMap(hooksByOwner);
         Map<String, List<MethodHook>> frozenServerHooks = freezeHookMap(serverHooksByOwner);

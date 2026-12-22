@@ -22,8 +22,10 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -60,99 +62,111 @@ public final class PatcherV2Test {
     private static final int MC_1_21_1 = 12101;
     private static final int MC_26_1_2 = 260102;
 
-    // Exact 6813-byte MCPT1 v1 table emitted by packages/core/patch.vessel_aot_patch_set() (CRC-32 0x31617912).
+    // Exact 7670-byte MCPT1 v1 table emitted by packages/core/patch.vessel_aot_patch_set() (CRC-32 0x3EF9D242).
     private static final String VESSEL_MCPT_B64 =
-        "VFBDTQEAAAAdAAAARRMAAAAAAAASeWExAAAAACsAAAArAAAABgAAADEAAAAuAAAAXwAAAB8AAAB+AAAADwAAAI0AAAAnAAAABvgD"
-        + "AAb4AwBkADQAAQAAAAAAAAArAAAAKwAAAAYAAAAxAAAALgAAAF8AAAAfAAAAtAAAAA8AAADDAAAAFQAAAAb4AwAG+AMAZAAUAAIA"
-        + "AADYAAAAKwAAAAMBAAASAAAAFQEAAFYAAABrAQAAHgAAAIkBAAANAAAAlgEAAE8AAABFLwAARS8AAAAANAABAAAA5QEAACoAAAAP"
-        + "AgAAEgAAACECAAAEAAAAXwAAAB8AAAAlAgAAGAAAAD0CAAAEAAAARS8AAEUvAABkACQAAQAAAEECAAAmAAAAKwAAAAYAAABnAgAA"
-        + "PAAAAF8AAAAfAAAAowIAABgAAAC7AgAAFQAAAAb4AwAG+AMAZAAkAAEAAADQAgAAPAAAAAwDAAAIAAAAFAMAAAMAAABfAAAAHwAA"
-        + "ABcDAAAWAAAAwwAAABUAAABFLwAABvgDAGQAFAACAAAALQMAADQAAABhAwAACAAAAGkDAABjAQAAXwAAAB8AAADMBAAADwAAANsE"
-        + "AAAmAAAARS8AAEUvAABkAEQABAAAAAEFAABFAAAARgUAAAsAAABRBQAAdQAAAF8AAAAfAAAAxgUAABwAAADiBQAAOAAAAEUvAAAG"
-        + "+AMAZAA0AAMAAAAaBgAAOQAAAFMGAAALAAAAXgYAAGcAAABrAQAAHgAAAIkBAAANAAAAxQYAADoAAAAG+AMABvgDAAAANAABAAAA"
-        + "/wYAADsAAAA6BwAACAAAAEIHAABaAAAAXwAAAB8AAACcBwAAEgAAALsCAAAVAAAARS8AAAb4AwBkACQAAQAAAK4HAAA7AAAARgUA"
-        + "AAsAAADpBwAAWgAAAF8AAAAfAAAAQwgAABcAAADiBQAAOAAAAEUvAAAG+AMAZAA0AAMAAACuBwAAOwAAAFoIAAAMAAAAZggAAFgA"
-        + "AABfAAAAHwAAAL4IAAAWAAAA1AgAACoAAABFLwAABvgDAGQAJAABAAAA/ggAADEAAAAvCQAABQAAADQJAABCAAAAXwAAAB8AAAB2"
-        + "CQAACQAAABQDAAADAAAABvgDAAb4AwDIAEQAAgAAAP4IAAAxAAAALwkAAAUAAAB/CQAAbwAAAF8AAAAfAAAAdgkAAAkAAAAUAwAA"
-        + "AwAAAEUvAABFLwAAyABEAAIAAADuCQAANgAAAGEDAAAIAAAAJAoAAMwBAABfAAAAHwAAAMwEAAAPAAAA2wQAACYAAAAG+AMABvgD"
-        + "AGQARgAEAAAA8AsAACUAAAAVDAAACgAAAB8MAAAvAAAAXwAAAB8AAABODAAAEwAAAGEMAAAUAAAABvgDAAb4AwAyAAMABQAAAPAL"
-        + "AAAlAAAAdQwAABAAAACFDAAAMQAAAF8AAAAfAAAAtgwAAA0AAABhDAAAFAAAAEUvAABFLwAAMgACAAUAAADwCwAAJQAAAMMMAAAI"
-        + "AAAAywwAADkAAABfAAAAHwAAAAQNAAAWAAAAywwAADkAAABFLwAABvgDADIAIgAHAAAAGg0AACUAAAA/DQAAFQAAAFQNAAASAAAA"
-        + "XwAAAB8AAABmDQAAFQAAAOIFAAA4AAAARS8AAAb4AwBkAAQABgAAAHsNAAAvAAAAqg0AAAQAAAAUAwAAAwAAAF8AAAAfAAAArg0A"
-        + "ABIAAAC7AgAAFQAAAEUvAAAG+AMAZAAQAAEAAADADQAALwAAAO8NAAAMAAAA+w0AAJQAAABfAAAAHwAAAI8OAAAOAAAAnQ4AAFwA"
-        + "AABFLwAABvgDAGQAMAADAAAA+Q4AADYAAAA/DQAAFQAAAFQNAAASAAAAXwAAAB8AAAAvDwAAGgAAAOIFAAA4AAAARS8AAAb4AwBk"
-        + "AAQABgAAAEkPAAA4AAAAgQ8AAA0AAACODwAArQAAAF8AAAAfAAAAOxAAABAAAABLEAAASwAAAEUvAAAG+AMAZAAiAAEAAACWEAAA"
-        + "MQAAAMcQAAATAAAA2hAAABcAAABfAAAAHwAAAPEQAAAcAAAADREAACkAAAAG+AMABvgDAGQAMQADAAAAlhAAADEAAAA2EQAAEgAA"
-        + "AEgRAAASAAAAXwAAAB8AAABaEQAAGAAAAHIRAAAkAAAARS8AAEUvAABkADAAAwAAAJYRAAA/AAAAqg0AAAQAAAAUAwAAAwAAAF8A"
-        + "AAAfAAAA1REAABMAAAC7AgAAFQAAAEUvAAAG+AMAZAAQAAEAAADoEQAAMwAAABsSAAAKAAAAJRIAACAAAABfAAAAHwAAAEUSAAAR"
-        + "AAAAVhIAACcAAABFLwAABvgDAGQAMAAAAAAAfRIAACYAAACjEgAABgAAAKkSAAA0AAAAXwAAAB8AAADdEgAAEAAAANsEAAAmAAAA"
-        + "RS8AAAb4AwBkAAIABAAAAO0SAAAqAAAAwwwAAAgAAAAXEwAALgAAAF8AAAAfAAAA3RIAABAAAADbBAAAJgAAAEUvAAAG+AMAZAAA"
-        + "AAQAAABuZXQvbWluZWNyYWZ0L2NsaWVudC9ndWkvcmVuZGVyL0d1aVJlbmRlcmVycmVuZGVyKExjb20vbW9qYW5nL2JsYXplM2Qv"
-        + "YnVmZmVycy9HcHVCdWZmZXJTbGljZTspVmNvbS9tYXJyb3cvYnJpZGdlL1Zlc3NlbFJ1bnRpbWVvbkh1ZFJlbmRlckhlYWQoTGph"
-        + "dmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7KVpvbkh1ZFJlbmRlclRhaWwoTGphdmEvbGFuZy9PYmplY3Q7KVZuZXQv"
-        + "bWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9MZXZlbFJlbmRlcmVycmVuZGVyU2VjdGlvbkxheWVyKExuZXQvbWluZWNyYWZ0L2Ns"
-        + "aWVudC9yZW5kZXJlci9SZW5kZXJUeXBlO0RERExvcmcvam9tbC9NYXRyaXg0ZjtMb3JnL2pvbWwvTWF0cml4NGY7KVZjb20vbWFy"
-        + "cm93L2JyaWRnZS9NYXJyb3dCcmlkZ2VvblRlcnJhaW5EcmF3KExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0RE"
-        + "RExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0kpWm5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL0xpZ2h0"
-        + "VGV4dHVyZXVwZGF0ZUxpZ2h0VGV4dHVyZShGKVZzaG91bGRTa2lwTGlnaHRtYXBVcGRhdGUoRilabmV0L21pbmVjcmFmdC9jbGll"
-        + "bnQvcmVuZGVyZXIvTGlnaHRtYXAoTG5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL3N0YXRlL0xpZ2h0bWFwUmVuZGVyU3Rh"
-        + "dGU7KVZzaG91bGRTa2lwTGlnaHRtYXBSZW5kZXIoTGphdmEvbGFuZy9PYmplY3Q7KVpuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5k"
-        + "ZXJlci9NdWx0aUJ1ZmZlclNvdXJjZSRCdWZmZXJTb3VyY2VlbmRCYXRjaCgpVm9uQnVmZmVyU291cmNlRW5kQmF0Y2huZXQvbWlu"
-        + "ZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9jay9tb2RlbC9GYWNlQmFrZXJ5YmFrZVF1YWQoTG9yZy9qb21sL1ZlY3RvcjNmO0xv"
-        + "cmcvam9tbC9WZWN0b3IzZjtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxvY2svbW9kZWwvQmxvY2tFbGVtZW50RmFj"
-        + "ZTtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvdGV4dHVyZS9UZXh0dXJlQXRsYXNTcHJpdGU7TG5ldC9taW5lY3JhZnQv"
-        + "Y29yZS9EaXJlY3Rpb247TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9Nb2RlbFN0YXRlO0xuZXQvbWluZWNy"
-        + "YWZ0L2NsaWVudC9yZW5kZXJlci9ibG9jay9tb2RlbC9CbG9ja0VsZW1lbnRSb3RhdGlvbjtaKUxuZXQvbWluZWNyYWZ0L2NsaWVu"
-        + "dC9yZW5kZXJlci9ibG9jay9tb2RlbC9CYWtlZFF1YWQ7aW50ZXJuQmFrZWRRdWFkKExqYXZhL2xhbmcvT2JqZWN0OylMamF2YS9s"
-        + "YW5nL09iamVjdDtuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9ja2VudGl0eS9CbG9ja0VudGl0eVJlbmRlckRpc3Bh"
-        + "dGNoZXJnZXRSZW5kZXJlcihMbmV0L21pbmVjcmFmdC93b3JsZC9sZXZlbC9ibG9jay9lbnRpdHkvQmxvY2tFbnRpdHk7KUxuZXQv"
-        + "bWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9ibG9ja2VudGl0eS9CbG9ja0VudGl0eVJlbmRlcmVyO2dldEJsb2NrRW50aXR5UmVu"
-        + "ZGVyZXJDYWNoZWQoTGphdmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7KUxqYXZhL2xhbmcvT2JqZWN0O25ldC9taW5l"
-        + "Y3JhZnQvY2xpZW50L3JlbmRlcmVyL2NodW5rL0NodW5rU2VjdGlvbnNUb1JlbmRlcnJlbmRlckdyb3VwKExuZXQvbWluZWNyYWZ0"
-        + "L2NsaWVudC9yZW5kZXJlci9jaHVuay9DaHVua1NlY3Rpb25MYXllckdyb3VwO0xjb20vbW9qYW5nL2JsYXplM2QvdGV4dHVyZXMv"
-        + "R3B1U2FtcGxlcjspVihMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDtJKVpuZXQv"
-        + "bWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9jaHVuay9TZWN0aW9uUmVuZGVyRGlzcGF0Y2hlcnNjaGVkdWxlKExuZXQvbWluZWNy"
-        + "YWZ0L2NsaWVudC9yZW5kZXJlci9jaHVuay9TZWN0aW9uUmVuZGVyRGlzcGF0Y2hlciRSZW5kZXJTZWN0aW9uJENvbXBpbGVUYXNr"
-        + "OylWdmV0b1NlY3Rpb25Db21waWxlbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvZW50aXR5L0VudGl0eVJlbmRlckRpc3Bh"
-        + "dGNoZXIoTG5ldC9taW5lY3JhZnQvd29ybGQvZW50aXR5L0VudGl0eTspTG5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL2Vu"
-        + "dGl0eS9FbnRpdHlSZW5kZXJlcjtnZXRFbnRpdHlSZW5kZXJlckNhY2hlZHNob3VsZFJlbmRlcihMbmV0L21pbmVjcmFmdC93b3Js"
-        + "ZC9lbnRpdHkvRW50aXR5O0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9jdWxsaW5nL0ZydXN0dW07REREKVpzaG91bGRT"
-        + "a2lwRW50aXR5UmVuZGVyKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0RERClabmV0L21pbmVjcmFmdC9jbGll"
-        + "bnQvcmVzb3VyY2VzL21vZGVsL01vZGVsTWFuYWdlcmFwcGx5KExuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwv"
-        + "TW9kZWxNYW5hZ2VyJFJlbG9hZFN0YXRlOylWZW5kUmVsb2FkKExuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwv"
-        + "TW9kZWxNYW5hZ2VyJFJlbG9hZFN0YXRlO0xuZXQvbWluZWNyYWZ0L3V0aWwvcHJvZmlsaW5nL1Byb2ZpbGVyRmlsbGVyOylWbmV0"
-        + "L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL2N1Ym9pZC9GYWNlQmFrZXJ5KExuZXQvbWluZWNyYWZ0L2NsaWVudC9y"
-        + "ZXNvdXJjZXMvbW9kZWwvTW9kZWxCYWtlciRJbnRlcm5lcjtMb3JnL2pvbWwvVmVjdG9yM2ZjO0xvcmcvam9tbC9WZWN0b3IzZmM7"
-        + "TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9jdWJvaWQvQ3Vib2lkRmFjZSRVVnM7TGNvbS9tb2phbmcvbWF0"
-        + "aC9RdWFkcmFudDtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL2dlb21ldHJ5L0Jha2VkUXVhZCRNYXRlcmlh"
-        + "bEluZm87TG5ldC9taW5lY3JhZnQvY29yZS9EaXJlY3Rpb247TG5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL2Jsb2NrL2Rp"
-        + "c3BhdGNoL01vZGVsU3RhdGU7TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9jdWJvaWQvQ3Vib2lkUm90YXRp"
-        + "b247KUxuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvZ2VvbWV0cnkvQmFrZWRRdWFkO25ldC9taW5lY3JhZnQv"
-        + "dXRpbC9kYXRhZml4L0RhdGFGaXhlcnNEQVRBX0ZJWEVSTGNvbS9tb2phbmcvZGF0YWZpeGVycy9EYXRhRml4ZXJCdWlsZGVyJFJl"
-        + "c3VsdDtsYXp5RGF0YUZpeGVyUmVzdWx0KClMamF2YS9sYW5nL09iamVjdDtjcmVhdGVGaXhlclVwcGVyKClMY29tL21vamFuZy9k"
-        + "YXRhZml4ZXJzL0RhdGFGaXhlckJ1aWxkZXIkUmVzdWx0O2xhenlEYXRhRml4ZXJvcHRpbWl6ZShMamF2YS91dGlsL1NldDspTGph"
-        + "dmEvdXRpbC9jb25jdXJyZW50L0NvbXBsZXRhYmxlRnV0dXJlO2RlZmVyRGF0YUZpeGVyT3B0aW1pemVuZXQvbWluZWNyYWZ0L3dv"
-        + "cmxkL2VudGl0eS9FbnRpdHlUeXBlbWFycm93JGNhY2hlZFJlbmRlcmVyTGphdmEvbGFuZy9PYmplY3Q7cmVzb2x2ZUVudGl0eVJl"
-        + "bmRlcmVybmV0L21pbmVjcmFmdC93b3JsZC9lbnRpdHkvYWkvZ29hbC9Hb2FsU2VsZWN0b3J0aWNrb25Hb2FsU2VsZWN0b3JUaWNr"
-        + "bmV0L21pbmVjcmFmdC93b3JsZC9pdGVtL2NyYWZ0aW5nL1JlY2lwZU1hbmFnZXJnZXRSZWNpcGVGb3IoTG5ldC9taW5lY3JhZnQv"
-        + "d29ybGQvaXRlbS9jcmFmdGluZy9SZWNpcGVUeXBlO0xuZXQvbWluZWNyYWZ0L3dvcmxkL2l0ZW0vY3JhZnRpbmcvUmVjaXBlSW5w"
-        + "dXQ7TG5ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvTGV2ZWw7KUxqYXZhL3V0aWwvT3B0aW9uYWw7b25HZXRSZWNpcGVGb3IoTGph"
-        + "dmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7KUxqYXZh"
-        + "L2xhbmcvT2JqZWN0O25ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvYmxvY2svZW50aXR5L0Jsb2NrRW50aXR5VHlwZXJlc29sdmVC"
-        + "bG9ja0VudGl0eVJlbmRlcmVybmV0L21pbmVjcmFmdC93b3JsZC9sZXZlbC9ibG9jay9lbnRpdHkvSG9wcGVyQmxvY2tFbnRpdHlw"
-        + "dXNoSXRlbXNUaWNrKExuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL0xldmVsO0xuZXQvbWluZWNyYWZ0L2NvcmUvQmxvY2tQb3M7"
-        + "TG5ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvYmxvY2svc3RhdGUvQmxvY2tTdGF0ZTtMbmV0L21pbmVjcmFmdC93b3JsZC9sZXZl"
-        + "bC9ibG9jay9lbnRpdHkvSG9wcGVyQmxvY2tFbnRpdHk7KVZvbkhvcHBlclB1c2hUaWNrKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZh"
-        + "L2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0OylabmV0L21pbmVjcmFmdC93b3JsZC9sZXZl"
-        + "bC9ibG9jay9zdGF0ZS9TdGF0ZUhvbGRlcmluaXRpYWxpemVOZWlnaGJvcnMoW1tMamF2YS9sYW5nL09iamVjdDspVmluc3RhbGxD"
-        + "b21wYWN0TmVpZ2hib3JNYXRyaXgoTGphdmEvbGFuZy9PYmplY3Q7W1tMamF2YS9sYW5nL09iamVjdDspVnBvcHVsYXRlTmVpZ2hi"
-        + "b3VycyhMamF2YS91dGlsL01hcDspVmluc3RhbGxDb21wYWN0TmVpZ2hib3VycyhMamF2YS9sYW5nL09iamVjdDtMamF2YS91dGls"
-        + "L01hcDspVm5ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvZW50aXR5L1BlcnNpc3RlbnRFbnRpdHlTZWN0aW9uTWFuYWdlcm9uRW50"
-        + "aXR5U2VjdGlvblRpY2tuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2xpZ2h0aW5nL0xldmVsTGlnaHRFbmdpbmVjaGVja0Jsb2Nr"
-        + "KExuZXQvbWluZWNyYWZ0L2NvcmUvQmxvY2tQb3M7KVZvbkNoZWNrTGlnaHRCbG9jayhMamF2YS9sYW5nL09iamVjdDtMamF2YS9s"
-        + "YW5nL09iamVjdDspVm5ldC9taW5lY3JhZnQvd29ybGQvcGh5cy9zaGFwZXMvU2hhcGVzY3JlYXRlKERERERERClMbmV0L21pbmVj"
-        + "cmFmdC93b3JsZC9waHlzL3NoYXBlcy9Wb3hlbFNoYXBlO2ludGVyblZveGVsU2hhcGVuZXQvbWluZWNyYWZ0L3dvcmxkL3BoeXMv"
-        + "c2hhcGVzL1ZveGVsU2hhcGUoKUxuZXQvbWluZWNyYWZ0L3dvcmxkL3BoeXMvc2hhcGVzL1ZveGVsU2hhcGU7";
+        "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"
+        + "AAAfAAAAIREAABoAAABKBgAAOAAAAEUvAAAG+AMAZAAEAAYAAAA7EQAAOAAAAHMRAAANAAAAgBEAAK0AAABuAAAAHwAAAC0SAAAQ"
+        + "AAAAPRIAAEsAAABFLwAABvgDAGQAIgABAAAAiBIAADEAAAC5EgAAEwAAAMwSAAAXAAAAbgAAAB8AAADjEgAAHAAAAP8SAAApAAAA"
+        + "BvgDAAb4AwBkADEAAwAAAIgSAAAxAAAAKBMAABIAAAA6EwAAEgAAAG4AAAAfAAAATBMAABgAAABkEwAAJAAAAEUvAABFLwAAZAAw"
+        + "AAMAAACIEwAAPwAAAJwPAAAEAAAAfAMAAAMAAABuAAAAHwAAAMcTAAATAAAAIwMAABUAAABFLwAABvgDAGQAEAABAAAA2hMAADMA"
+        + "AAANFAAACgAAABcUAAAgAAAAbgAAAB8AAAA3FAAAEQAAAEgUAAAnAAAARS8AAAb4AwBkADAAAAAAANoTAAAzAAAAbxQAAA8AAAB+"
+        + "FAAAAwAAAG4AAAAfAAAAbxQAAA8AAACBFAAAFQAAAEUvAAAG+AMAZAAQAQEAAACWFAAAJgAAALwUAAAGAAAAwhQAADQAAABuAAAA"
+        + "HwAAAPYUAAAQAAAAQwUAACYAAABFLwAABvgDAGQAAgAEAAAABhUAACoAAAC1DgAACAAAADAVAAAuAAAAbgAAAB8AAAD2FAAAEAAA"
+        + "AEMFAAAmAAAARS8AAAb4AwBkAAAABAAAAG5ldC9taW5lY3JhZnQvY2xpZW50L2d1aS9HdWlyZW5kZXIoTG5ldC9taW5lY3JhZnQv"
+        + "Y2xpZW50L2d1aS9HdWlHcmFwaGljcztMbmV0L21pbmVjcmFmdC9jbGllbnQvRGVsdGFUcmFja2VyOylWY29tL21hcnJvdy9icmlk"
+        + "Z2UvVmVzc2VsUnVudGltZW9uSHVkUmVuZGVySGVhZChMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDspWm9uSHVk"
+        + "UmVuZGVyVGFpbChMamF2YS9sYW5nL09iamVjdDspVm5ldC9taW5lY3JhZnQvY2xpZW50L2d1aS9yZW5kZXIvR3VpUmVuZGVyZXIo"
+        + "TGNvbS9tb2phbmcvYmxhemUzZC9idWZmZXJzL0dwdUJ1ZmZlclNsaWNlOylWbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIv"
+        + "TGV2ZWxSZW5kZXJlcnJlbmRlclNlY3Rpb25MYXllcihMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvUmVuZGVyVHlwZTtE"
+        + "RERMb3JnL2pvbWwvTWF0cml4NGY7TG9yZy9qb21sL01hdHJpeDRmOylWY29tL21hcnJvdy9icmlkZ2UvTWFycm93QnJpZGdlb25U"
+        + "ZXJyYWluRHJhdyhMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDtERERMamF2YS9sYW5nL09iamVjdDtMamF2YS9s"
+        + "YW5nL09iamVjdDtJKVpuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9MaWdodFRleHR1cmV1cGRhdGVMaWdodFRleHR1cmUo"
+        + "RilWc2hvdWxkU2tpcExpZ2h0bWFwVXBkYXRlKEYpWm5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL0xpZ2h0bWFwKExuZXQv"
+        + "bWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9zdGF0ZS9MaWdodG1hcFJlbmRlclN0YXRlOylWc2hvdWxkU2tpcExpZ2h0bWFwUmVu"
+        + "ZGVyKExqYXZhL2xhbmcvT2JqZWN0OylabmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvTXVsdGlCdWZmZXJTb3VyY2UkQnVm"
+        + "ZmVyU291cmNlZW5kQmF0Y2goKVZvbkJ1ZmZlclNvdXJjZUVuZEJhdGNobmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxv"
+        + "Y2svbW9kZWwvRmFjZUJha2VyeWJha2VRdWFkKExvcmcvam9tbC9WZWN0b3IzZjtMb3JnL2pvbWwvVmVjdG9yM2Y7TG5ldC9taW5l"
+        + "Y3JhZnQvY2xpZW50L3JlbmRlcmVyL2Jsb2NrL21vZGVsL0Jsb2NrRWxlbWVudEZhY2U7TG5ldC9taW5lY3JhZnQvY2xpZW50L3Jl"
+        + "bmRlcmVyL3RleHR1cmUvVGV4dHVyZUF0bGFzU3ByaXRlO0xuZXQvbWluZWNyYWZ0L2NvcmUvRGlyZWN0aW9uO0xuZXQvbWluZWNy"
+        + "YWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvTW9kZWxTdGF0ZTtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxvY2sv"
+        + "bW9kZWwvQmxvY2tFbGVtZW50Um90YXRpb247WilMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxvY2svbW9kZWwvQmFr"
+        + "ZWRRdWFkO2ludGVybkJha2VkUXVhZChMamF2YS9sYW5nL09iamVjdDspTGphdmEvbGFuZy9PYmplY3Q7bmV0L21pbmVjcmFmdC9j"
+        + "bGllbnQvcmVuZGVyZXIvYmxvY2tlbnRpdHkvQmxvY2tFbnRpdHlSZW5kZXJEaXNwYXRjaGVyZ2V0UmVuZGVyZXIoTG5ldC9taW5l"
+        + "Y3JhZnQvd29ybGQvbGV2ZWwvYmxvY2svZW50aXR5L0Jsb2NrRW50aXR5OylMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIv"
+        + "YmxvY2tlbnRpdHkvQmxvY2tFbnRpdHlSZW5kZXJlcjtnZXRCbG9ja0VudGl0eVJlbmRlcmVyQ2FjaGVkKExqYXZhL2xhbmcvT2Jq"
+        + "ZWN0O0xqYXZhL2xhbmcvT2JqZWN0OylMamF2YS9sYW5nL09iamVjdDsoTG5ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvYmxvY2sv"
+        + "ZW50aXR5L0Jsb2NrRW50aXR5O0ZMY29tL21vamFuZy9ibGF6ZTNkL3ZlcnRleC9Qb3NlU3RhY2s7TG5ldC9taW5lY3JhZnQvY2xp"
+        + "ZW50L3JlbmRlcmVyL011bHRpQnVmZmVyU291cmNlOylWc2hvdWxkU2tpcEJsb2NrRW50aXR5UmVuZGVydHJ5RXh0cmFjdFJlbmRl"
+        + "clN0YXRlKExuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2Jsb2NrL2VudGl0eS9CbG9ja0VudGl0eTtGTG5ldC9taW5lY3JhZnQv"
+        + "Y2xpZW50L3JlbmRlcmVyL2ZlYXR1cmUvTW9kZWxGZWF0dXJlUmVuZGVyZXIkQ3J1bWJsaW5nT3ZlcmxheTspTG5ldC9taW5lY3Jh"
+        + "ZnQvY2xpZW50L3JlbmRlcmVyL2Jsb2NrZW50aXR5L3N0YXRlL0Jsb2NrRW50aXR5UmVuZGVyU3RhdGU7bmV0L21pbmVjcmFmdC9j"
+        + "bGllbnQvcmVuZGVyZXIvY2h1bmsvQ2h1bmtTZWN0aW9uc1RvUmVuZGVycmVuZGVyR3JvdXAoTG5ldC9taW5lY3JhZnQvY2xpZW50"
+        + "L3JlbmRlcmVyL2NodW5rL0NodW5rU2VjdGlvbkxheWVyR3JvdXA7TGNvbS9tb2phbmcvYmxhemUzZC90ZXh0dXJlcy9HcHVTYW1w"
+        + "bGVyOylWKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2JqZWN0O0kpWm5ldC9taW5lY3Jh"
+        + "ZnQvY2xpZW50L3JlbmRlcmVyL2NodW5rL1NlY3Rpb25SZW5kZXJEaXNwYXRjaGVyc2NoZWR1bGUoTG5ldC9taW5lY3JhZnQvY2xp"
+        + "ZW50L3JlbmRlcmVyL2NodW5rL1NlY3Rpb25SZW5kZXJEaXNwYXRjaGVyJFJlbmRlclNlY3Rpb24kQ29tcGlsZVRhc2s7KVZ2ZXRv"
+        + "U2VjdGlvbkNvbXBpbGVuZXQvbWluZWNyYWZ0L2NsaWVudC9yZW5kZXJlci9lbnRpdHkvRW50aXR5UmVuZGVyRGlzcGF0Y2hlcihM"
+        + "bmV0L21pbmVjcmFmdC93b3JsZC9lbnRpdHkvRW50aXR5OylMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvZW50aXR5L0Vu"
+        + "dGl0eVJlbmRlcmVyO2dldEVudGl0eVJlbmRlcmVyQ2FjaGVkc2hvdWxkUmVuZGVyKExuZXQvbWluZWNyYWZ0L3dvcmxkL2VudGl0"
+        + "eS9FbnRpdHk7TG5ldC9taW5lY3JhZnQvY2xpZW50L3JlbmRlcmVyL2N1bGxpbmcvRnJ1c3R1bTtEREQpWnNob3VsZFNraXBFbnRp"
+        + "dHlSZW5kZXIoTGphdmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7REREKVpuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNv"
+        + "dXJjZXMvbW9kZWwvTW9kZWxNYW5hZ2VyYXBwbHkoTG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9Nb2RlbE1h"
+        + "bmFnZXIkUmVsb2FkU3RhdGU7KVZlbmRSZWxvYWQoTG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9Nb2RlbE1h"
+        + "bmFnZXIkUmVsb2FkU3RhdGU7TG5ldC9taW5lY3JhZnQvdXRpbC9wcm9maWxpbmcvUHJvZmlsZXJGaWxsZXI7KVZuZXQvbWluZWNy"
+        + "YWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvY3Vib2lkL0ZhY2VCYWtlcnkoTG5ldC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNl"
+        + "cy9tb2RlbC9Nb2RlbEJha2VyJEludGVybmVyO0xvcmcvam9tbC9WZWN0b3IzZmM7TG9yZy9qb21sL1ZlY3RvcjNmYztMbmV0L21p"
+        + "bmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL2N1Ym9pZC9DdWJvaWRGYWNlJFVWcztMY29tL21vamFuZy9tYXRoL1F1YWRy"
+        + "YW50O0xuZXQvbWluZWNyYWZ0L2NsaWVudC9yZXNvdXJjZXMvbW9kZWwvZ2VvbWV0cnkvQmFrZWRRdWFkJE1hdGVyaWFsSW5mbztM"
+        + "bmV0L21pbmVjcmFmdC9jb3JlL0RpcmVjdGlvbjtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVuZGVyZXIvYmxvY2svZGlzcGF0Y2gv"
+        + "TW9kZWxTdGF0ZTtMbmV0L21pbmVjcmFmdC9jbGllbnQvcmVzb3VyY2VzL21vZGVsL2N1Ym9pZC9DdWJvaWRSb3RhdGlvbjspTG5l"
+        + "dC9taW5lY3JhZnQvY2xpZW50L3Jlc291cmNlcy9tb2RlbC9nZW9tZXRyeS9CYWtlZFF1YWQ7bmV0L21pbmVjcmFmdC91dGlsL2Rh"
+        + "dGFmaXgvRGF0YUZpeGVyc0RBVEFfRklYRVJMY29tL21vamFuZy9kYXRhZml4ZXJzL0RhdGFGaXhlckJ1aWxkZXIkUmVzdWx0O2xh"
+        + "enlEYXRhRml4ZXJSZXN1bHQoKUxqYXZhL2xhbmcvT2JqZWN0O2NyZWF0ZUZpeGVyVXBwZXIoKUxjb20vbW9qYW5nL2RhdGFmaXhl"
+        + "cnMvRGF0YUZpeGVyQnVpbGRlciRSZXN1bHQ7bGF6eURhdGFGaXhlcm9wdGltaXplKExqYXZhL3V0aWwvU2V0OylMamF2YS91dGls"
+        + "L2NvbmN1cnJlbnQvQ29tcGxldGFibGVGdXR1cmU7ZGVmZXJEYXRhRml4ZXJPcHRpbWl6ZW5ldC9taW5lY3JhZnQvd29ybGQvZW50"
+        + "aXR5L0VudGl0eVR5cGVtYXJyb3ckY2FjaGVkUmVuZGVyZXJMamF2YS9sYW5nL09iamVjdDtyZXNvbHZlRW50aXR5UmVuZGVyZXJu"
+        + "ZXQvbWluZWNyYWZ0L3dvcmxkL2VudGl0eS9haS9nb2FsL0dvYWxTZWxlY3RvcnRpY2tvbkdvYWxTZWxlY3RvclRpY2tuZXQvbWlu"
+        + "ZWNyYWZ0L3dvcmxkL2l0ZW0vY3JhZnRpbmcvUmVjaXBlTWFuYWdlcmdldFJlY2lwZUZvcihMbmV0L21pbmVjcmFmdC93b3JsZC9p"
+        + "dGVtL2NyYWZ0aW5nL1JlY2lwZVR5cGU7TG5ldC9taW5lY3JhZnQvd29ybGQvaXRlbS9jcmFmdGluZy9SZWNpcGVJbnB1dDtMbmV0"
+        + "L21pbmVjcmFmdC93b3JsZC9sZXZlbC9MZXZlbDspTGphdmEvdXRpbC9PcHRpb25hbDtvbkdldFJlY2lwZUZvcihMamF2YS9sYW5n"
+        + "L09iamVjdDtMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDtMamF2YS9sYW5nL09iamVjdDspTGphdmEvbGFuZy9P"
+        + "YmplY3Q7bmV0L21pbmVjcmFmdC93b3JsZC9sZXZlbC9ibG9jay9lbnRpdHkvQmxvY2tFbnRpdHlUeXBlcmVzb2x2ZUJsb2NrRW50"
+        + "aXR5UmVuZGVyZXJuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2Jsb2NrL2VudGl0eS9Ib3BwZXJCbG9ja0VudGl0eXB1c2hJdGVt"
+        + "c1RpY2soTG5ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvTGV2ZWw7TG5ldC9taW5lY3JhZnQvY29yZS9CbG9ja1BvcztMbmV0L21p"
+        + "bmVjcmFmdC93b3JsZC9sZXZlbC9ibG9jay9zdGF0ZS9CbG9ja1N0YXRlO0xuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2Jsb2Nr"
+        + "L2VudGl0eS9Ib3BwZXJCbG9ja0VudGl0eTspVm9uSG9wcGVyUHVzaFRpY2soTGphdmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9P"
+        + "YmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7TGphdmEvbGFuZy9PYmplY3Q7KVpuZXQvbWluZWNyYWZ0L3dvcmxkL2xldmVsL2Jsb2Nr"
+        + "L3N0YXRlL1N0YXRlSG9sZGVyaW5pdGlhbGl6ZU5laWdoYm9ycyhbW0xqYXZhL2xhbmcvT2JqZWN0OylWaW5zdGFsbENvbXBhY3RO"
+        + "ZWlnaGJvck1hdHJpeChMamF2YS9sYW5nL09iamVjdDtbW0xqYXZhL2xhbmcvT2JqZWN0OylWcG9wdWxhdGVOZWlnaGJvdXJzKExq"
+        + "YXZhL3V0aWwvTWFwOylWaW5zdGFsbENvbXBhY3ROZWlnaGJvdXJzKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL3V0aWwvTWFwOylW"
+        + "bmV0L21pbmVjcmFmdC93b3JsZC9sZXZlbC9lbnRpdHkvUGVyc2lzdGVudEVudGl0eVNlY3Rpb25NYW5hZ2Vyb25FbnRpdHlTZWN0"
+        + "aW9uVGlja25ldC9taW5lY3JhZnQvd29ybGQvbGV2ZWwvbGlnaHRpbmcvTGV2ZWxMaWdodEVuZ2luZWNoZWNrQmxvY2soTG5ldC9t"
+        + "aW5lY3JhZnQvY29yZS9CbG9ja1BvczspVm9uQ2hlY2tMaWdodEJsb2NrKExqYXZhL2xhbmcvT2JqZWN0O0xqYXZhL2xhbmcvT2Jq"
+        + "ZWN0OylWcnVuTGlnaHRVcGRhdGVzKClJKExqYXZhL2xhbmcvT2JqZWN0OylJbmV0L21pbmVjcmFmdC93b3JsZC9waHlzL3NoYXBl"
+        + "cy9TaGFwZXNjcmVhdGUoREREREREKUxuZXQvbWluZWNyYWZ0L3dvcmxkL3BoeXMvc2hhcGVzL1ZveGVsU2hhcGU7aW50ZXJuVm94"
+        + "ZWxTaGFwZW5ldC9taW5lY3JhZnQvd29ybGQvcGh5cy9zaGFwZXMvVm94ZWxTaGFwZSgpTG5ldC9taW5lY3JhZnQvd29ybGQvcGh5"
+        + "cy9zaGFwZXMvVm94ZWxTaGFwZTs=";
 
     private static final String SINK = Sink.class.getName().replace('.', '/');
     private static final String HOOKS = RedirectHelpers.class.getName().replace('.', '/');
@@ -190,6 +204,7 @@ public final class PatcherV2Test {
         testRenderSkySubStagesAndReal1211Jar();
         testMc21CommandAndCombatVetoHooks();
         testOldLightingShadeBypass();
+        testMc26CombatDamageHookAndRealVesselMcpt();
 
         System.out.println("[PatcherV2Test] passed=" + passed + " failed=" + failed
             + " classFileVerified=" + verifiedCount
@@ -1433,32 +1448,38 @@ public final class PatcherV2Test {
             check(Arrays.equals(liveVessel, golden), "live Blood vessel.mcpt matches embedded golden byte-for-byte");
         }
         check(McptPatchReader.verify(blob), "vessel.mcpt verifies");
-        check(blob.length == 6813, "vessel.mcpt is 6813 bytes (got " + blob.length + ")");
+        check(blob.length == 7670, "vessel.mcpt is 7670 bytes (got " + blob.length + ")");
         int crc32 = McptPatchReader.computeCrc32(blob);
-        check(crc32 == 0x31617912,
-            "vessel.mcpt CRC-32 == 0x31617912 (got 0x" + Integer.toHexString(crc32) + ")");
+        check(crc32 == 0x3EF9D242,
+            "vessel.mcpt CRC-32 == 0x3EF9D242 (got 0x" + Integer.toHexString(crc32) + ")");
         PatchTable table = McptPatchReader.read(blob);
-        check(table.size() == 29, "vessel.mcpt has 29 entries (got " + table.size() + ")");
-        check(!table.isEmpty() && table.poolBytes() > 0 && table.poolBytes() < blob.length, "vessel.mcpt pool valid");
+        check(table.size() == 34, "vessel.mcpt has 34 entries (got " + table.size() + ")");
+        check(table.poolBytes() == 5470, "vessel.mcpt pool is 5470 bytes (got " + table.poolBytes() + ")");
         check(table.filterForMc(MC_1_7_10).isEmpty(), "vessel 1.7.10 matches == 0");
         List<PatchEntry> mc121 = table.filterForMc(MC_1_21_1);
         List<PatchEntry> mc26 = table.filterForMc(MC_26_1_2);
-        check(mc121.size() == 21, "vessel 1.21.1 matches == 21 (got " + mc121.size() + ")");
-        check(mc26.size() == 23, "vessel 26.1.2 matches == 23 (got " + mc26.size() + ")");
+        check(mc121.size() == 25, "vessel 1.21.1 matches == 25 (got " + mc121.size() + ")");
+        check(mc26.size() == 25, "vessel 26.1.2 matches == 25 (got " + mc26.size() + ")");
+        Set<String> owners121 = new LinkedHashSet<String>();
         int srv121 = 0;
         for (PatchEntry e : mc121) {
+            owners121.add(e.owner);
             if (!e.hasFlag(McptPatchReader.FLAG_CLIENT_ONLY)) {
                 srv121++;
             }
         }
+        Set<String> owners26 = new LinkedHashSet<String>();
         int srv26 = 0;
         for (PatchEntry e : mc26) {
+            owners26.add(e.owner);
             if (!e.hasFlag(McptPatchReader.FLAG_CLIENT_ONLY)) {
                 srv26++;
             }
         }
-        check(srv121 == 10, "vessel 1.21.1 server matches == 10 (got " + srv121 + ")");
-        check(srv26 == 10, "vessel 26.1.2 server matches == 10 (got " + srv26 + ")");
+        check(owners121.size() == 20, "vessel 1.21.1 unique owners == 20 (got " + owners121.size() + ")");
+        check(owners26.size() == 20, "vessel 26.1.2 unique owners == 20 (got " + owners26.size() + ")");
+        check(srv121 == 11, "vessel 1.21.1 server matches == 11 (got " + srv121 + ")");
+        check(srv26 == 11, "vessel 26.1.2 server matches == 11 (got " + srv26 + ")");
         check(table.filterForMc(MC_1_21_1 - 1).isEmpty(), "vessel 12100 matches == 0");
         check(table.filterForMc(MC_26_1_2 + 1).isEmpty(), "vessel 260103 matches == 0");
 
@@ -1527,15 +1548,52 @@ public final class PatcherV2Test {
                 && erd.get(1).flags == (McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS),
             "EntityRenderDispatcher getRenderer + shouldRender entries exact");
 
-        List<PatchEntry> berd = table.filterForClass(
-            "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", MC_26_1_2);
-        check(berd.size() == 1 && "getRenderer".equals(berd.get(0).member)
-                && berd.get(0).kind == PatchKind.REPLACE_FIELD_TABLE
-                && "getBlockEntityRendererCached".equals(berd.get(0).helperMethod)
-                && berd.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY
+        List<PatchEntry> berd121 = table.filterForClass(
+            "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", MC_1_21_1);
+        check(berd121.size() == 2 && "getRenderer".equals(berd121.get(0).member)
+                && berd121.get(0).kind == PatchKind.REPLACE_FIELD_TABLE
+                && "getBlockEntityRendererCached".equals(berd121.get(0).helperMethod)
+                && berd121.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY
                     | McptPatchReader.FLAG_PASS_THIS
-                    | McptPatchReader.FLAG_PASS_ARGS),
-            "BlockEntityRenderDispatcher.getRenderer entry exact");
+                    | McptPatchReader.FLAG_PASS_ARGS)
+                && "render".equals(berd121.get(1).member)
+                && berd121.get(1).kind == PatchKind.HEAD_VETO
+                && "shouldSkipBlockEntityRender".equals(berd121.get(1).helperMethod)
+                && "(Ljava/lang/Object;)Z".equals(berd121.get(1).helperDesc)
+                && berd121.get(1).flags == (McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS),
+            "BlockEntityRenderDispatcher 1.21.1 getRenderer + render entries exact");
+
+        List<PatchEntry> berd26 = table.filterForClass(
+            "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", MC_26_1_2);
+        check(berd26.size() == 2 && "getRenderer".equals(berd26.get(0).member)
+                && berd26.get(0).kind == PatchKind.REPLACE_FIELD_TABLE
+                && "getBlockEntityRendererCached".equals(berd26.get(0).helperMethod)
+                && berd26.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY
+                    | McptPatchReader.FLAG_PASS_THIS
+                    | McptPatchReader.FLAG_PASS_ARGS)
+                && "tryExtractRenderState".equals(berd26.get(1).member)
+                && berd26.get(1).kind == PatchKind.HEAD_VETO
+                && "shouldSkipBlockEntityRender".equals(berd26.get(1).helperMethod)
+                && "(Ljava/lang/Object;)Z".equals(berd26.get(1).helperDesc)
+                && berd26.get(1).flags == (McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_ARGS),
+            "BlockEntityRenderDispatcher 26.1.2 getRenderer + tryExtractRenderState entries exact");
+
+        List<PatchEntry> gui121 = table.filterForClass("net/minecraft/client/gui/Gui", MC_1_21_1);
+        check(gui121.size() == 2
+                && table.filterForClass("net/minecraft/client/gui/Gui", MC_26_1_2).isEmpty()
+                && "render".equals(gui121.get(0).member)
+                && gui121.get(0).kind == PatchKind.HEAD_VETO
+                && "onHudRenderHead".equals(gui121.get(0).helperMethod)
+                && "(Ljava/lang/Object;Ljava/lang/Object;)Z".equals(gui121.get(0).helperDesc)
+                && gui121.get(0).flags == (McptPatchReader.FLAG_CLIENT_ONLY
+                    | McptPatchReader.FLAG_PASS_THIS
+                    | McptPatchReader.FLAG_PASS_ARGS)
+                && "render".equals(gui121.get(1).member)
+                && gui121.get(1).kind == PatchKind.TAIL_HOOK
+                && "onHudRenderTail".equals(gui121.get(1).helperMethod)
+                && "(Ljava/lang/Object;)V".equals(gui121.get(1).helperDesc)
+                && gui121.get(1).flags == (McptPatchReader.FLAG_CLIENT_ONLY | McptPatchReader.FLAG_PASS_THIS),
+            "Gui.render 1.21.1 head + tail entries exact");
 
         List<PatchEntry> gui26 = table.filterForClass("net/minecraft/client/gui/render/GuiRenderer", MC_26_1_2);
         check(gui26.size() == 2
@@ -1575,12 +1633,21 @@ public final class PatcherV2Test {
 
         List<PatchEntry> lle = table.filterForClass(
             "net/minecraft/world/level/lighting/LevelLightEngine", MC_1_21_1);
-        check(lle.size() == 1 && "checkBlock".equals(lle.get(0).member)
+        check(lle.size() == 2
+                && table.filterForClass("net/minecraft/world/level/lighting/LevelLightEngine", MC_26_1_2).size() == 2
+                && "checkBlock".equals(lle.get(0).member)
                 && lle.get(0).kind == PatchKind.HEAD_HOOK
                 && "onCheckLightBlock".equals(lle.get(0).helperMethod)
                 && "(Ljava/lang/Object;Ljava/lang/Object;)V".equals(lle.get(0).helperDesc)
-                && lle.get(0).flags == (McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS),
-            "LevelLightEngine.checkBlock entry exact");
+                && lle.get(0).flags == (McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS)
+                && "runLightUpdates".equals(lle.get(1).member)
+                && "()I".equals(lle.get(1).desc)
+                && lle.get(1).kind == PatchKind.HEAD_VETO
+                && "runLightUpdates".equals(lle.get(1).helperMethod)
+                && "(Ljava/lang/Object;)I".equals(lle.get(1).helperDesc)
+                && lle.get(1).flags == (McptPatchReader.FLAG_PASS_THIS
+                    | McptLowerer.PATCH_FLAG_RETURN_NON_NEGATIVE_INT),
+            "LevelLightEngine checkBlock + runLightUpdates entries exact");
 
         List<PatchEntry> hop = table.filterForClass(
             "net/minecraft/world/level/block/entity/HopperBlockEntity", MC_26_1_2);
@@ -1621,7 +1688,7 @@ public final class PatcherV2Test {
                 && pesm.get(0).flags == McptPatchReader.FLAG_PASS_THIS,
             "PersistentEntitySectionManager.tick entry exact");
 
-        // All 29 entries live under net/minecraft/ and are strictly sorted.
+        // All 34 entries live under net/minecraft/ and are strictly sorted.
         for (PatchEntry e : table.entries()) {
             check(e.owner.startsWith("net/minecraft/"), "Mojang owner: " + e.owner);
             check(e.mcMinUnsigned() <= e.mcMaxUnsigned(), "mc_min <= mc_max");
@@ -2498,7 +2565,7 @@ public final class PatcherV2Test {
             }
         });
 
-        // 6. Exhaustive truncation of real 29-entry Vessel MCPT1 blob (0..len-1) + unknown PatchKind tags 8..255.
+        // 6. Exhaustive truncation of real 34-entry Vessel MCPT1 blob (0..len-1) + unknown PatchKind tags 8..255.
         byte[] golden = Base64.getDecoder().decode(VESSEL_MCPT_B64);
         boolean allTruncRejected = true;
         for (int n = 0; n < golden.length; n++) {
@@ -5283,6 +5350,218 @@ public final class PatcherV2Test {
         }
     }
 
+    private static void testMc26CombatDamageHookAndRealVesselMcpt() throws Exception {
+        // 1. Mc26PatchPlan enables COMBAT_DAMAGE_HOOK across client/server and direct/bridge modes
+        //    without altering ALL_SPECS (54 specs) or any existing public signature.
+        check(Mc26PatchPlan.allSpecs().size() == 54, "Mc26PatchPlan allSpecs stays 54 with LivingEntity enabled");
+        check(Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_LIVING_ENTITY, false),
+            "Mc26PatchPlan targets LivingEntity on client");
+        check(Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_LIVING_ENTITY, true),
+            "Mc26PatchPlan targets LivingEntity on dedicated server");
+        check(Mc26PatchPlan.targetClasses(false).contains(Mc26PatchPlan.CLS_LIVING_ENTITY)
+                && Mc26PatchPlan.targetClasses(true).contains(Mc26PatchPlan.CLS_LIVING_ENTITY),
+            "Mc26PatchPlan targetClasses contains LivingEntity in client and server modes");
+        MethodHook expectedCombat = Mc26PatchPlan.combatDamageHook();
+        boolean[] bools = new boolean[] { false, true };
+        for (int di = 0; di < bools.length; di++) {
+            for (int hi = 0; hi < bools.length; hi++) {
+                for (int bi = 0; bi < bools.length; bi++) {
+                    List<MethodHook> hs = Mc26PatchPlan.hooksFor(
+                        Mc26PatchPlan.CLS_LIVING_ENTITY, bools[di], bools[hi], bools[bi]);
+                    check(hs.size() == 1 && hs.get(0) == expectedCombat,
+                        "Mc26PatchPlan LivingEntity hook is combatDamageHook (d=" + bools[di]
+                            + " h=" + bools[hi] + " b=" + bools[bi] + ")");
+                }
+            }
+        }
+
+        String prismEnv = System.getenv("MARROW_PRISM_DIR");
+        String appData = System.getenv("APPDATA");
+        Path prism = prismEnv != null && !prismEnv.isEmpty()
+            ? Paths.get(prismEnv)
+            : (appData != null && !appData.isEmpty() ? Paths.get(appData, "PrismLauncher") : null);
+        if (prism == null) {
+            return;
+        }
+        Path libsRoot = prism.resolve("libraries");
+        PatchTable vesselTable = McptPatchReader.read(Base64.getDecoder().decode(VESSEL_MCPT_B64));
+
+        // 2. Real minecraft-26.1.2-client.jar: LivingEntity.hurtServer via Mc26PatchPlan.patchClass
+        //    plus all 20/20 Vessel MCPT1 owner classes verified via JDK 24+ ClassFile.verify.
+        Path jar26 = libsRoot.resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("26.1.2").resolve("minecraft-26.1.2-client.jar");
+        if (Files.isRegularFile(jar26)) {
+            try (JarFile jf = new JarFile(jar26.toFile())) {
+                JarEntry livEntry = jf.getJarEntry(Mc26PatchPlan.CLS_LIVING_ENTITY + ".class");
+                check(livEntry != null, "real 26.1.2 jar contains LivingEntity.class");
+                if (livEntry != null) {
+                    byte[] rawLiv = readJarEntryBytes(jf, livEntry);
+                    byte[] cliDirect = Mc26PatchPlan.patchClass(
+                        Mc26PatchPlan.CLS_LIVING_ENTITY, rawLiv, false, false, false);
+                    byte[] srvDirect = Mc26PatchPlan.patchClass(
+                        Mc26PatchPlan.CLS_LIVING_ENTITY, rawLiv, true, false, false);
+                    byte[] cliBridge = Mc26PatchPlan.patchClass(
+                        Mc26PatchPlan.CLS_LIVING_ENTITY, rawLiv, false, false, true);
+                    byte[] srvBridge = Mc26PatchPlan.patchClass(
+                        Mc26PatchPlan.CLS_LIVING_ENTITY, rawLiv, true, false, true);
+                    check(cliDirect != null && cliDirect.length > rawLiv.length,
+                        "real 26.1.2 LivingEntity patched via Mc26PatchPlan.patchClass");
+                    if (cliDirect != null) {
+                        check(Arrays.equals(cliDirect, srvDirect)
+                                && Arrays.equals(cliDirect, cliBridge)
+                                && Arrays.equals(cliDirect, srvBridge),
+                            "real 26.1.2 LivingEntity patch identical across client/server and direct/bridge");
+                        byte[] directSingle = ClassFilePatcherV2.patch(
+                            rawLiv, Collections.singletonList(expectedCombat));
+                        check(Arrays.equals(cliDirect, directSingle),
+                            "real 26.1.2 LivingEntity Mc26PatchPlan.patchClass matches combatDamageHook()");
+                        CodeInfo livBefore = inspectCode(rawLiv, "hurtServer", Mc26PatchPlan.DESC_HURT_SERVER);
+                        CodeInfo livAfter = inspectCode(cliDirect, "hurtServer", Mc26PatchPlan.DESC_HURT_SERVER);
+                        check(livBefore != null && livAfter != null && livAfter.codeLen == livBefore.codeLen + 12,
+                            "real 26.1.2 LivingEntity.hurtServer grew by 12 B");
+                        verify25WithJarFallback(
+                            cliDirect, "real 26.1.2 LivingEntity hurtServer HEAD_VETO", jar26, libsRoot);
+                    }
+                }
+            }
+            verifyVesselMcptOwnersOnRealJar(
+                "26.1.2", MC_26_1_2, SymbolTable.identity(MC_26_1_2), vesselTable, jar26, libsRoot);
+        }
+
+        // 3. Optional real minecraft-1.21.1-client.jar 20/20 Vessel MCPT1 verification when an
+        //    external MVMAP path is provided via -Dmarrow.mvmap.1211 or MARROW_MVMAP_1211.
+        String mvmap21Prop = System.getProperty("marrow.mvmap.1211");
+        if (mvmap21Prop == null || mvmap21Prop.isEmpty()) {
+            mvmap21Prop = System.getenv("MARROW_MVMAP_1211");
+        }
+        Path jar21 = libsRoot.resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+        if (mvmap21Prop != null && !mvmap21Prop.isEmpty() && Files.isRegularFile(jar21)) {
+            Path mvmap21Path = Paths.get(mvmap21Prop);
+            check(Files.isRegularFile(mvmap21Path), "marrow.mvmap.1211 file exists: " + mvmap21Path);
+            if (Files.isRegularFile(mvmap21Path)) {
+                SymbolTable sym21 = SymbolTable.parse(Files.readAllBytes(mvmap21Path));
+                verifyVesselMcptOwnersOnRealJar("1.21.1", MC_1_21_1, sym21, vesselTable, jar21, libsRoot);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void verifyVesselMcptOwnersOnRealJar(
+        String label,
+        int mcVersion,
+        SymbolTable symbols,
+        PatchTable table,
+        Path jarPath,
+        Path libsRoot
+    ) throws Exception {
+        HostDiagRing diag = new HostDiagRing();
+        McptLowerer lowerer = McptLowerer.compile(mcVersion, false, true, true, symbols, table, diag);
+        check(lowerer.activeEntryCount() == 25,
+            "vessel " + label + " McptLowerer active == 25 (got " + lowerer.activeEntryCount() + ")");
+        check(lowerer.unresolvedCount() == 0,
+            "vessel " + label + " McptLowerer unresolved == 0 (got " + lowerer.unresolvedCount() + ")");
+        check(lowerer.targetClassCount() == 20,
+            "vessel " + label + " McptLowerer targetClassCount == 20 (got " + lowerer.targetClassCount() + ")");
+
+        Set<String> mojangOwners = new LinkedHashSet<String>();
+        for (PatchEntry e : table.filterForMc(mcVersion)) {
+            mojangOwners.add(e.owner);
+        }
+        // Transform EntityType and BlockEntityType first so render dispatchers exercise their
+        // verified inline renderer cache path on the same loader.
+        List<String> ordered = new ArrayList<String>(mojangOwners.size());
+        for (String owner : mojangOwners) {
+            if (owner.endsWith("/EntityType") || owner.endsWith("/BlockEntityType")) {
+                ordered.add(owner);
+            }
+        }
+        for (String owner : mojangOwners) {
+            if (!ordered.contains(owner)) {
+                ordered.add(owner);
+            }
+        }
+
+        List<URL> urls = new ArrayList<URL>();
+        urls.add(jarPath.toUri().toURL());
+        if (libsRoot != null) {
+            collectJars(libsRoot.resolve("org").resolve("joml"), urls);
+            collectJars(libsRoot.resolve("org").resolve("lwjgl"), urls);
+            collectJars(libsRoot.resolve("org").resolve("slf4j"), urls);
+            collectJars(libsRoot.resolve("org").resolve("apache").resolve("commons"), urls);
+            collectJars(libsRoot.resolve("com").resolve("google").resolve("guava"), urls);
+            collectJars(libsRoot.resolve("com").resolve("google").resolve("code").resolve("gson"), urls);
+            collectJars(libsRoot.resolve("com").resolve("mojang").resolve("authlib"), urls);
+            collectJars(libsRoot.resolve("com").resolve("mojang").resolve("brigadier"), urls);
+            collectJars(libsRoot.resolve("com").resolve("mojang").resolve("datafixerupper"), urls);
+            collectJars(libsRoot.resolve("it").resolve("unimi").resolve("dsi").resolve("fastutil"), urls);
+            collectJars(libsRoot.resolve("io").resolve("netty"), urls);
+        }
+        try (JarFile jf = new JarFile(jarPath.toFile());
+             URLClassLoader jarCl = new URLClassLoader(
+                 urls.toArray(new URL[urls.size()]), PatcherV2Test.class.getClassLoader());
+             URLClassLoader scopeLoader = new URLClassLoader(new URL[0], null)) {
+            Object cf = null;
+            Method verifyMethod = null;
+            if (verifier25 != null) {
+                Class<?> cfCls = Class.forName("java.lang.classfile.ClassFile");
+                Class<?> chrCls = Class.forName("java.lang.classfile.ClassHierarchyResolver");
+                Class<?> optCls = Class.forName("java.lang.classfile.ClassFile$Option");
+                Class<?> chrOptCls = Class.forName("java.lang.classfile.ClassFile$ClassHierarchyResolverOption");
+                Class<?> cdCls = Class.forName("java.lang.constant.ClassDesc");
+                Class<?> chiCls = Class.forName("java.lang.classfile.ClassHierarchyResolver$ClassHierarchyInfo");
+                Object resLoader = chrCls.getMethod("ofResourceParsing", ClassLoader.class).invoke(null, jarCl);
+                Object defRes = chrCls.getMethod("defaultResolver").invoke(null);
+                Object cdObject = cdCls.getMethod("of", String.class).invoke(null, "java.lang.Object");
+                final Object objInfo = chiCls.getMethod("ofClass", cdCls).invoke(null, cdObject);
+                Object fallback = Proxy.newProxyInstance(
+                    chrCls.getClassLoader(),
+                    new Class<?>[] { chrCls },
+                    new InvocationHandler() {
+                        @Override
+                        public Object invoke(Object proxy, Method method, Object[] args) {
+                            return "getClassInfo".equals(method.getName()) ? objInfo : null;
+                        }
+                    });
+                Object combined = chrCls.getMethod("orElse", chrCls).invoke(resLoader, defRes);
+                combined = chrCls.getMethod("orElse", chrCls).invoke(combined, fallback);
+                Object opt = chrOptCls.getMethod("of", chrCls).invoke(null, combined);
+                Object optArr = Array.newInstance(optCls, 1);
+                Array.set(optArr, 0, opt);
+                cf = cfCls.getMethod("of", optArr.getClass()).invoke(null, optArr);
+                verifyMethod = cfCls.getMethod("verify", byte[].class);
+            }
+            int transformed = 0;
+            for (int i = 0; i < ordered.size(); i++) {
+                String mojang = ordered.get(i);
+                String runtime = symbols.findClass(mojang);
+                check(runtime != null && !runtime.isEmpty(), "vessel " + label + " maps " + mojang);
+                if (runtime == null || runtime.isEmpty()) {
+                    continue;
+                }
+                JarEntry je = jf.getJarEntry(runtime + ".class");
+                check(je != null, "real " + label + " jar contains " + mojang);
+                if (je == null) {
+                    continue;
+                }
+                byte[] raw = readJarEntryBytes(jf, je);
+                byte[] patched = lowerer.transform(scopeLoader, runtime, raw);
+                check(patched != null, "vessel " + label + " patched " + mojang);
+                if (patched == null) {
+                    continue;
+                }
+                transformed++;
+                if (cf != null && verifyMethod != null) {
+                    List<VerifyError> errs = (List<VerifyError>) verifyMethod.invoke(cf, new Object[] { patched });
+                    verifiedCount++;
+                    check(errs.isEmpty(),
+                        "ClassFile.verify(vessel " + label + " " + mojang + ")"
+                            + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                }
+            }
+            check(transformed == 20, "vessel " + label + " transformed 20/20 owners (got " + transformed + ")");
+        }
+    }
     private static boolean hasShadePrologue(byte[] code) {
         return code != null && code.length >= 8
             && (code[0] & 0xFF) == 0xB8
