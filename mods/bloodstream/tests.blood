@@ -5612,3 +5612,368 @@ test "execute_command zip reselection resets frame gate on switch-back and keeps
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compat_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
+    bs_apply_msfu_config_hex(mut st, hex)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compat_has_pending_msfu(st: BloodstreamState) -> bool {
+    bs_has_pending_msfu(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compat_old_lighting_disabled(st: BloodstreamState) -> bool {
+    bs_old_lighting_disabled(st)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compat_separate_ao_enabled(st: BloodstreamState) -> bool {
+    bs_separate_ao_enabled(st)
+}
+
+priv fn bs_t_make_msfu_pkt_with_time(dim_id: i32, world_time: i32) -> [u8; 992] {
+    let pkt: [u8; 992] = [0u8; 992]
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_MAGIC, gpu.MSFU_MAGIC)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_VERSION, gpu.MSFU_VERSION)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_FIELD_COUNT, gpu.MSFU_FIELD_COUNT)
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_TOTAL_BYTES, gpu.MSFU_TOTAL_BYTES.to_u32())
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_FLAGS, gpu.MSFU_FLAG_HAS_PREVIOUS)
+    let sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+    sf.gbuffer_model_view = math.m4_translate(math.v3(4.0f32, 8.0f32, 12.0f32))
+    sf.gbuffer_model_view_inverse = math.m4_invert(sf.gbuffer_model_view)
+    sf.gbuffer_projection = math.m4_perspective(1.22f32, 1.777f32, 0.05f32, 256.0f32)
+    sf.gbuffer_projection_inverse = math.m4_invert(sf.gbuffer_projection)
+    sf.world_time = world_time
+    sf.eye_brightness = [32i32, 224i32]
+    sf.eye_brightness_smooth = [32i32, 224i32]
+    sf.dimension_id = dim_id
+    assert gpu.pack_std_uniform_frame_std140(sf, mut pkt[gpu.MSFU_OFF_STD_UBO..gpu.MSFU_OFF_EXT_BASE])
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_DIMENSION_ID, dim_id)
+    pkt
+}
+
+test "compat bs_apply_msfu_config_hex stages into live pass_rt for deferred and world post" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let raw_zip: Vec<u8> = bs_t_make_deferred_geom_zip()
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let pkt1: [u8; 992] = bs_t_make_msfu_pkt_with_time(-1i32, 2000i32)
+    let pkt2: [u8; 992] = bs_t_make_msfu_pkt_with_time(1i32, 9000i32)
+    let pkt3: [u8; 992] = bs_t_make_msfu_pkt_with_time(-1i32, 15000i32)
+    let hex2: str = std.enc.hex_str(pkt2)
+    let hex3: str = std.enc.hex_str(pkt3)
+    let st: BloodstreamState = BloodstreamState.new()
+
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic("shaderpacks/DefCompat.zip", raw_zip.view_of())?
+        assert activate_shaderpack_path_gpu(
+            mut st,
+            "DefCompat",
+            "shaderpacks/DefCompat.zip",
+            0i32,
+            ShaderPackOptions.new(),
+            CoreUpgradeConfig.default_330(),
+            320u32,
+            180u32,
+        ) is .Ok(_)
+        pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        assert st.pass_rt.ready && st.pass_rt.gbuffer_ready
+
+        // Stage and upload packet 1 directly on pass_rt, then update via compat hex before deferred.
+        assert pr_apply_msfu_bytes_gpu(mut st.pass_rt, pkt1)
+        assert PassGraphRuntime.begin_gbuffer_frame(mut st.pass_rt)
+        assert !zero_alloc_compat_has_pending_msfu(st)
+        let ubo1: Vec<u8> = gl_api.mock_gl_read_buffer(mock, st.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(got1) = gpu.unpack_iris_uniforms_std140(ubo1.view_of()) else { assert false; return }
+        assert got1.world_time == 2000i32
+
+        assert !zero_alloc_compat_apply_msfu_config_hex(mut st, "bad-hex")
+        assert !zero_alloc_compat_has_pending_msfu(st)
+        assert st.pass_rt.inner.dimension_id == -1i32
+
+        let epoch1: u64 = st.pass_rt.inner.msfu_epoch
+        assert zero_alloc_compat_apply_msfu_config_hex(mut st, hex2)
+        assert zero_alloc_compat_has_pending_msfu(st)
+        assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt2)
+        assert st.pass_rt.inner.msfu_pending
+        assert !st.pass_rt.inner.msfu_geom_uploaded
+        assert st.pass_rt.inner.msfu_epoch != epoch1
+        assert st.pass_rt.inner.dimension_id == 1i32
+        assert !st.inner.pass_rt.msfu_pending
+
+        // Invalid input after staging preserves packet 2 on both outer state and live pass_rt.
+        assert !zero_alloc_compat_apply_msfu_config_hex(mut st, "not-valid")
+        assert std.bytes.eq(bs_pending_msfu_bytes(st), pkt2)
+        assert st.pass_rt.inner.msfu_pending && st.pass_rt.inner.dimension_id == 1i32
+
+        let .Some(staged2) = st.pass_rt.inner.msfu_frame else { assert false; return }
+        assert staged2.world_time == 9000i32
+
+        // Deferred passes and world post must observe packet 2, not the superseded packet 1.
+        bs_t_clear_gl_log(mock)
+        assert bs_run_deferred_before_water(mut st)
+        assert bs_t_count_gl(mock, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert st.pass_rt.inner.msfu_pending && st.pass_rt.inner.dimension_id == 1i32
+
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !zero_alloc_compat_has_pending_msfu(st)
+        assert !st.pass_rt.inner.msfu_pending
+        assert st.pass_rt.inner.dimension_id == 1i32
+        let ubo2_post: Vec<u8> = gl_api.mock_gl_read_buffer(mock, st.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(got2_post) = gpu.unpack_iris_uniforms_std140(ubo2_post.view_of()) else { assert false; return }
+        assert got2_post.world_time == 9000i32
+
+        // Superseding a pending pass_rt packet directly before world post also replaces it.
+        assert pr_apply_msfu_bytes_gpu(mut st.pass_rt, pkt2)
+        assert st.pass_rt.inner.msfu_pending
+        assert zero_alloc_compat_apply_msfu_config_hex(mut st, hex3)
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !zero_alloc_compat_has_pending_msfu(st)
+        assert !st.pass_rt.inner.msfu_pending
+        assert st.pass_rt.inner.dimension_id == -1i32
+        let ubo3: Vec<u8> = gl_api.mock_gl_read_buffer(mock, st.pass_rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(got3) = gpu.unpack_iris_uniforms_std140(ubo3.view_of()) else { assert false; return }
+        assert got3.world_time == 15000i32
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "compat lighting wrappers follow outer selection, readiness, and latched flags" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let zip_both: Vec<u8> = bs_t_make_zip_with_props("oldLighting = false\nseparateAo = true\n")
+    let zip_def: Vec<u8> = bs_t_make_zip_with_props("oldLighting = true\nseparateAo = false\n")
+    let st: BloodstreamState = BloodstreamState.new()
+    assert !zero_alloc_compat_old_lighting_disabled(st)
+    assert !zero_alloc_compat_separate_ao_enabled(st)
+
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("shaderpacks")?
+        std.sys.Fs.write_atomic("shaderpacks/Both.zip", zip_both.view_of())?
+        assert activate_shaderpack_path_gpu(
+            mut st,
+            "Both",
+            "shaderpacks/Both.zip",
+            0i32,
+            ShaderPackOptions.new(),
+            CoreUpgradeConfig.default_330(),
+            320u32,
+            180u32,
+        ) is .Ok(_)
+        assert zero_alloc_compat_old_lighting_disabled(st)
+        assert zero_alloc_compat_separate_ao_enabled(st)
+
+        // Outer readiness and ZIP selection mismatch gate the flags off.
+        st.pass_rt.ready = false
+        assert !zero_alloc_compat_old_lighting_disabled(st)
+        assert !zero_alloc_compat_separate_ao_enabled(st)
+        st.pass_rt.ready = true
+
+        st.zip_packs.push(bs_t_make_zip_meta("other-pack"))
+        st.active_zip_pack = .Some(1u32)
+        assert !zero_alloc_compat_old_lighting_disabled(st)
+        assert !zero_alloc_compat_separate_ao_enabled(st)
+        st.active_zip_pack = .Some(0u32)
+        assert zero_alloc_compat_old_lighting_disabled(st)
+        assert zero_alloc_compat_separate_ao_enabled(st)
+
+        // Latched GPU flags stay active across a same-gate CPU-only compiled pack swap.
+        let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+        let .Ok(cp_def) = gpu.compile_zip_pack(
+            "Both",
+            "shaderpacks/Both.zip",
+            zip_def.view_of(),
+            0i32,
+            "",
+            no_ov.view_of(),
+            gpu.CoreUpgradeConfig.default_330(),
+        ) else { assert false; return }
+        st.inner.active_compiled_pack = .Some(move cp_def)
+        assert st.pass_rt.inner.stage_gate_handle != 0u64
+        assert zero_alloc_compat_old_lighting_disabled(st)
+        assert zero_alloc_compat_separate_ao_enabled(st)
+
+        // Clearing the latched gate falls back to active_compiled_pack.
+        st.inner.gpu_lighting_gate_handle = 0u64
+        assert !zero_alloc_compat_old_lighting_disabled(st)
+        assert !zero_alloc_compat_separate_ao_enabled(st)
+
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "run_shader_world_post waits when selected zip is not GPU-ready" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    defer gl_api.mock_gl_close(move mock)
+    let raw_zip: Vec<u8> = bs_t_make_deferred_geom_zip()
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let pkt: [u8; 992] = bs_t_make_valid_msfu_pkt(-1i32, 4i32)
+    let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+
+    provide { gl_api.MockGlDispatch(mock) } {
+        let g: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        assert g.ready
+        g.width = 320i32
+        g.height = 180i32
+        g.last_gpu_ns = 99u64
+
+        assert gpu.activate_zip_pack_gpu(
+            mut st,
+            "PackA",
+            "shaderpacks/PackA.zip",
+            raw_zip.view_of(),
+            0i32,
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
+            320u32,
+            180u32,
+        ) is .Ok(_)
+        let id_a: str = st.zip_packs[0u64].id.clone()
+        assert gpu.bs_is_active_zip_ready(st) && st.pass_rt.pack_id == id_a
+
+        // Select registered pack B without GPU activation; A's ready runtime stays attached.
+        st.zip_packs.push(bs_t_make_zip_meta("pack-b"))
+        assert gpu.select_zip_pack(mut st, 1u32, true)
+        assert !gpu.bs_is_active_zip_ready(st)
+        assert st.pass_rt.ready && st.pass_rt.pack_id == id_a
+        assert gpu.bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt))
+        st.pass_rt.host_gbuffers_bound = true
+        st.pass_rt.host_shadow_bound = true
+        st.trans_needs_capture = true
+
+        // Same-size frame returns early without running A, compiling Tier A, or consuming MSFU.
+        bs_t_clear_gl_log(mock)
+        let ns_same: u64 = gpu.run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert ns_same == 99u64
+        assert bs_t_gl_log_len(mock) == 0u64
+        assert !st.programs_ready
+        assert st.pass_rt.pack_id == id_a
+        assert st.pass_rt.view_w == 320u32 && st.pass_rt.view_h == 180u32
+        assert !st.pass_rt.host_gbuffers_bound && !st.pass_rt.host_shadow_bound && !st.trans_needs_capture
+        assert gpu.bs_has_pending_msfu(st)
+
+        // Resized frame also returns early without rebuilding A and relabeling it as B.
+        g.width = 640i32
+        g.height = 360i32
+        wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+        wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+        bs_t_clear_gl_log(mock)
+        let ns_resize: u64 = gpu.run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert ns_resize == 99u64
+        assert bs_t_gl_log_len(mock) == 0u64
+        assert !st.programs_ready
+        assert st.pass_rt.pack_id == id_a
+        assert st.pass_rt.view_w == 320u32 && st.pass_rt.view_h == 180u32
+
+        // Pending recompile on the active pack also waits without running or rebuilding.
+        assert gpu.select_zip_pack(mut st, 0u32, true)
+        st.pending_zip_recompile = true
+        assert !gpu.bs_is_active_zip_ready(st)
+        bs_t_clear_gl_log(mock)
+        let ns_recomp: u64 = gpu.run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert ns_recomp == 99u64
+        assert bs_t_gl_log_len(mock) == 0u64
+        assert st.pass_rt.view_w == 320u32 && st.pass_rt.view_h == 180u32
+
+        // Once ready again, A resizes and executes normally and consumes the retained MSFU.
+        st.pending_zip_recompile = false
+        assert gpu.bs_is_active_zip_ready(st)
+        bs_t_clear_gl_log(mock)
+        let _: u64 = gpu.run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert bs_t_gl_log_len(mock) > 0u64
+        assert st.pass_rt.pack_id == id_a
+        assert st.pass_rt.view_w == 640u32 && st.pass_rt.view_h == 360u32
+        assert !gpu.bs_has_pending_msfu(st)
+
+        gpu.destroy(mut st)
+        gpu.destroy_gpu(mut g)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "run_shader_world_post skips Tier A while Off with a pending scan" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    defer gl_api.mock_gl_close(move mock)
+    let raw_zip: Vec<u8> = bs_t_make_zip_with_props("")
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+
+    provide { gl_api.MockGlDispatch(mock) } {
+        let g: gpu.GpuPipeline = gpu.init_gpu(0u64, "")
+        assert g.ready
+        g.width = 320i32
+        g.height = 180i32
+        g.last_gpu_ns = 77u64
+
+        let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        let cfg: gpu.ShaderHostConfigIn = gpu.ShaderHostConfigIn.empty()
+        cfg.game_dir = "/virtual/mc"
+        cfg.now_ns = 1_000_000_000u64
+        let out: gpu.ShaderHostSyncOut = gpu.sh_step_shader_tick(mut st, cfg)
+        assert out.schedule_rescan
+        assert st.active_pack == 0u32 && !st.transition.active
+        assert gpu.has_pending_shaderpacks_scan(st)
+        assert !gpu.should_skip_world_post(st)
+        st.trans_needs_capture = true
+
+        bs_t_clear_gl_log(mock)
+        let ns: u64 = gpu.run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert ns == 77u64
+        assert bs_t_gl_log_len(mock) == 0u64
+        assert !st.programs_ready
+        assert st.prog_composite == 0u32 && st.prog_bloom_down == 0u32 && st.prog_bloom_up == 0u32
+        assert st.prog_final == 0u32 && st.prog_trans == 0u32
+        assert gpu.has_pending_shaderpacks_scan(st)
+        assert !st.trans_needs_capture
+
+        // Teardown of orphaned pass_rt resources still runs while skipping Tier A.
+        let st2: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        assert gpu.activate_zip_pack_gpu(
+            mut st2,
+            "Orphan",
+            "shaderpacks/Orphan.zip",
+            raw_zip.view_of(),
+            0i32,
+            gpu.ShaderPackOptions.new(),
+            gpu.CoreUpgradeConfig.default_330(),
+            320u32,
+            180u32,
+        ) is .Ok(_)
+        st2.active_zip_pack = .None
+        st2.committed_zip_pack = .None
+        st2.pending_zip_pack_id = ""
+        st2.pending_shaderpacks_scan = true
+        let _: u64 = gpu.run_shader_world_post(mut st2, mut g, frame, 0u32, 0u32, 0u32)
+        assert !st2.pass_rt.ready
+        assert gpu.has_pending_shaderpacks_scan(st2)
+        assert !st2.programs_ready
+
+        // An active transition back to Off still compiles and runs Tier A, keeping scan queued.
+        gpu.select_pack_logical(mut st, 2u32, true, true)
+        gpu.select_pack_logical(mut st, 0u32, true, false)
+        assert st.active_pack == 0u32 && st.transition.active
+        let _: u64 = gpu.run_shader_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.programs_ready
+        assert gpu.has_pending_shaderpacks_scan(st)
+
+        gpu.destroy(mut st)
+        gpu.destroy(mut st2)
+        gpu.destroy_gpu(mut g)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
