@@ -779,50 +779,6 @@ pub fn SyncState.set_stack(mut st: SyncState, h: SyncStack, val: SyncStackValue)
     true
 }
 
-priv fn us_write_u16_le(mut w: BitWriter, v: u16) {
-    let buf: [u8; 2] = [0u8; 2]
-    let _ = prim.write_u16_le(mut buf, 0u64, v)
-    w.write_bytes(buf)
-}
-
-priv fn us_write_u32_le(mut w: BitWriter, v: u32) {
-    let buf: [u8; 4] = [0u8; 4]
-    let _ = prim.write_u32_le(mut buf, 0u64, v)
-    w.write_bytes(buf)
-}
-
-priv fn us_write_u64_le(mut w: BitWriter, v: u64) {
-    let buf: [u8; 8] = [0u8; 8]
-    let _ = prim.write_u64_le(mut buf, 0u64, v)
-    w.write_bytes(buf)
-}
-
-priv fn us_read_u16_le(mut r: BitReader) -> u16 fails { NetError } {
-    let buf: [u8; 2] = [0u8; 2]
-    r.read_bytes_into(mut buf)?
-    match prim.read_u16_le(buf, 0u64) {
-        .Some(v) => v,
-        .None => fail NetError.Eof,
-    }
-}
-
-priv fn us_read_u32_le(mut r: BitReader) -> u32 fails { NetError } {
-    let buf: [u8; 4] = [0u8; 4]
-    r.read_bytes_into(mut buf)?
-    match prim.read_u32_le(buf, 0u64) {
-        .Some(v) => v,
-        .None => fail NetError.Eof,
-    }
-}
-
-priv fn us_read_u64_le(mut r: BitReader) -> u64 fails { NetError } {
-    let buf: [u8; 8] = [0u8; 8]
-    r.read_bytes_into(mut buf)?
-    match prim.read_u64_le(buf, 0u64) {
-        .Some(v) => v,
-        .None => fail NetError.Eof,
-    }
-}
 
 priv fn us_write_str_raw(mut w: BitWriter, raw: [u8]) {
     w.write_var_u32(raw.len().to_u32())
@@ -832,7 +788,9 @@ priv fn us_write_str_raw(mut w: BitWriter, raw: [u8]) {
 }
 
 priv fn us_write_stack_raw(mut w: BitWriter, val: SyncStackValue) {
-    us_write_u64_le(mut w, val.item_key)
+    let key_buf: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut key_buf, 0u64, val.item_key)
+    w.write_bytes(key_buf)
     w.write_var_i64(val.count)
     w.write_var_u64(val.aux)
 }
@@ -847,7 +805,9 @@ priv fn us_write_state_field(st: SyncState, id: u16, mut w: BitWriter) {
     } else if kind == US_KIND_F32 {
         let bits: u32 = st.f32_bits[idx]
         let safe_bits: u32 = if std.f32.is_finite(std.f32.from_bits(bits)) { bits } else { 0u32 }
-        us_write_u32_le(mut w, safe_bits)
+        let fbuf: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut fbuf, 0u64, safe_bits)
+        w.write_bytes(fbuf)
     } else if kind == US_KIND_STR {
         let raw: [u8] = st.get_str_bytes(SyncStr { id: id })
         us_write_str_raw(mut w, raw)
@@ -887,17 +847,23 @@ pub fn encode_s2c_delta(mut st: SyncState, full_sync: bool, mut w: BitWriter) ->
         cnt
     }
 
-    us_write_u64_le(mut w, st.schema_hash)
-    us_write_u32_le(mut w, st.screen_id)
-    us_write_u32_le(mut w, st.screen_rev)
+    let hdr: [u8; 16] = [0u8; 16]
+    wire.put_u64_le(mut hdr, 0u64, st.schema_hash)
+    wire.put_u32_le(mut hdr, 8u64, st.screen_id)
+    wire.put_u32_le(mut hdr, 12u64, st.screen_rev)
+    w.write_bytes(hdr)
     w.write_bit(full_sync)
-    us_write_u16_le(mut w, changed)
+    let cnt_buf: [u8; 2] = [0u8; 2]
+    wire.put_u16_le(mut cnt_buf, 0u64, changed)
+    w.write_bytes(cnt_buf)
 
     if changed > 0u16 {
         let i: u16 = 0u16
         while i < n {
             if full_sync || us_is_dirty_raw(st, i) {
-                us_write_u16_le(mut w, i)
+                let id_buf: [u8; 2] = [0u8; 2]
+                wire.put_u16_le(mut id_buf, 0u64, i)
+                w.write_bytes(id_buf)
                 us_write_state_field(st, i, mut w)
             }
             i += 1u16
@@ -956,7 +922,11 @@ priv fn us_validate_payload(
             true
         })
     } else if kind == US_KIND_F32 {
-        match try { us_read_u32_le(mut r)? } {
+        let fbuf: [u8; 4] = [0u8; 4]
+        match try {
+            r.read_bytes_into(mut fbuf)?
+            wire.get_u32_le(fbuf, 0u64)
+        } {
             .Ok(bits) => {
                 if std.f32.is_finite(std.f32.from_bits(bits)) {
                     SyncErr.Ok
@@ -973,7 +943,9 @@ priv fn us_validate_payload(
         }
     } else if kind == US_KIND_STACK {
         us_net_to_trunc(try {
-            let _: u64 = us_read_u64_le(mut r)?
+            let kbuf: [u8; 8] = [0u8; 8]
+            r.read_bytes_into(mut kbuf)?
+            let _: u64 = wire.get_u64_le(kbuf, 0u64)
             let _: i64 = r.read_var_i64()?
             let _: u64 = r.read_var_u64()?
             true
@@ -1008,7 +980,11 @@ priv fn us_apply_validated_payload(
             .Err(_) => false,
         }
     } else if kind == US_KIND_F32 {
-        match try { us_read_u32_le(mut r)? } {
+        let fbuf: [u8; 4] = [0u8; 4]
+        match try {
+            r.read_bytes_into(mut fbuf)?
+            wire.get_u32_le(fbuf, 0u64)
+        } {
             .Ok(bits) => {
                 st.f32_bits[idx] = bits
                 true
@@ -1043,7 +1019,9 @@ priv fn us_apply_validated_payload(
         true
     } else if kind == US_KIND_STACK {
         let ok: Result<bool, NetError> = try {
-            let key: u64 = us_read_u64_le(mut r)?
+            let kbuf: [u8; 8] = [0u8; 8]
+            r.read_bytes_into(mut kbuf)?
+            let key: u64 = wire.get_u64_le(kbuf, 0u64)
             let cnt: i64 = r.read_var_i64()?
             let aux: u64 = r.read_var_u64()?
             st.stack_keys[idx] = key
@@ -1067,26 +1045,24 @@ priv fn us_apply_validated_payload(
 /// Clears the dirty bit for each applied field and advances `st.screen_rev` on `SyncErr.Ok`.
 pub fn decode_s2c_delta(schema: SyncSchema, mut st: SyncState, mut r: BitReader) -> SyncErr {
     let cur: BitReader = r
-    let wire_hash: u64 = match try { us_read_u64_le(mut cur)? } {
-        .Ok(v) => v,
+    let hdr: [u8; 16] = [0u8; 16]
+    match try { cur.read_bytes_into(mut hdr)? } {
+        .Ok(_) => (),
         .Err(_) => return SyncErr.Truncated,
     }
-    let wire_screen_id: u32 = match try { us_read_u32_le(mut cur)? } {
-        .Ok(v) => v,
-        .Err(_) => return SyncErr.Truncated,
-    }
-    let wire_screen_rev: u32 = match try { us_read_u32_le(mut cur)? } {
-        .Ok(v) => v,
-        .Err(_) => return SyncErr.Truncated,
-    }
+    let wire_hash: u64 = wire.get_u64_le(hdr, 0u64)
+    let wire_screen_id: u32 = wire.get_u32_le(hdr, 8u64)
+    let wire_screen_rev: u32 = wire.get_u32_le(hdr, 12u64)
     let wire_full: bool = match try { cur.read_bit()? } {
         .Ok(v) => v,
         .Err(_) => return SyncErr.Truncated,
     }
-    let changed_count: u16 = match try { us_read_u16_le(mut cur)? } {
-        .Ok(v) => v,
+    let cnt_buf: [u8; 2] = [0u8; 2]
+    match try { cur.read_bytes_into(mut cnt_buf)? } {
+        .Ok(_) => (),
         .Err(_) => return SyncErr.Truncated,
     }
+    let changed_count: u16 = wire.get_u16_le(cnt_buf, 0u64)
 
     if wire_hash != schema.schema_hash
         || st.schema_hash != schema.schema_hash
@@ -1115,10 +1091,12 @@ pub fn decode_s2c_delta(schema: SyncSchema, mut st: SyncState, mut r: BitReader)
     // Pass 1: validate every entry without mutating `st` or `r`.
     let vi: u16 = 0u16
     while vi < changed_count {
-        let id: u16 = match try { us_read_u16_le(mut cur)? } {
-            .Ok(v) => v,
+        let id_buf: [u8; 2] = [0u8; 2]
+        match try { cur.read_bytes_into(mut id_buf)? } {
+            .Ok(_) => (),
             .Err(_) => return SyncErr.Truncated,
         }
+        let id: u16 = wire.get_u16_le(id_buf, 0u64)
         if id >= schema.field_count {
             return SyncErr.InvalidField
         }
@@ -1148,10 +1126,12 @@ pub fn decode_s2c_delta(schema: SyncSchema, mut st: SyncState, mut r: BitReader)
     // Pass 2: apply all pre-validated entries in order.
     let ai: u16 = 0u16
     while ai < changed_count {
-        let id: u16 = match try { us_read_u16_le(mut payload_start)? } {
-            .Ok(v) => v,
+        let id_buf: [u8; 2] = [0u8; 2]
+        match try { payload_start.read_bytes_into(mut id_buf)? } {
+            .Ok(_) => (),
             .Err(_) => return SyncErr.Truncated,
         }
+        let id: u16 = wire.get_u16_le(id_buf, 0u64)
         let applied: bool = us_apply_validated_payload(mut st, id, mut payload_start, mut scratch)
         if !applied {
             return SyncErr.Malformed
@@ -1194,10 +1174,12 @@ priv fn us_write_c2s_header(
     field_id: u16,
     mut w: BitWriter
 ) {
-    us_write_u64_le(mut w, schema_hash)
-    us_write_u32_le(mut w, screen_id)
-    us_write_u32_le(mut w, screen_rev)
-    us_write_u16_le(mut w, field_id)
+    let hdr: [u8; 18] = [0u8; 18]
+    wire.put_u64_le(mut hdr, 0u64, schema_hash)
+    wire.put_u32_le(mut hdr, 8u64, screen_id)
+    wire.put_u32_le(mut hdr, 12u64, screen_rev)
+    wire.put_u16_le(mut hdr, 16u64, field_id)
+    w.write_bytes(hdr)
 }
 
 /// Encodes a validated client-to-server `bool` action targeting `h` into `w`.
@@ -1256,7 +1238,9 @@ pub fn encode_c2s_f32(
         return SyncErr.NonFiniteFloat
     }
     us_write_c2s_header(schema.schema_hash, screen_id, screen_rev, h.id, mut w)
-    us_write_u32_le(mut w, val.to_bits())
+    let fbuf: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut fbuf, 0u64, val.to_bits())
+    w.write_bytes(fbuf)
     SyncErr.Ok
 }
 
@@ -1349,22 +1333,15 @@ pub fn decode_c2s_action(
         return .Err(SyncErr.CannotInteract)
     }
     let cur: BitReader = r
-    let wire_hash: u64 = match try { us_read_u64_le(mut cur)? } {
-        .Ok(v) => v,
+    let hdr: [u8; 18] = [0u8; 18]
+    match try { cur.read_bytes_into(mut hdr)? } {
+        .Ok(_) => (),
         .Err(_) => return .Err(SyncErr.Truncated),
     }
-    let wire_screen_id: u32 = match try { us_read_u32_le(mut cur)? } {
-        .Ok(v) => v,
-        .Err(_) => return .Err(SyncErr.Truncated),
-    }
-    let wire_screen_rev: u32 = match try { us_read_u32_le(mut cur)? } {
-        .Ok(v) => v,
-        .Err(_) => return .Err(SyncErr.Truncated),
-    }
-    let field_id: u16 = match try { us_read_u16_le(mut cur)? } {
-        .Ok(v) => v,
-        .Err(_) => return .Err(SyncErr.Truncated),
-    }
+    let wire_hash: u64 = wire.get_u64_le(hdr, 0u64)
+    let wire_screen_id: u32 = wire.get_u32_le(hdr, 8u64)
+    let wire_screen_rev: u32 = wire.get_u32_le(hdr, 12u64)
+    let field_id: u16 = wire.get_u16_le(hdr, 16u64)
 
     if wire_hash != schema.schema_hash
         || st.schema_hash != schema.schema_hash
@@ -1404,10 +1381,12 @@ pub fn decode_c2s_action(
             .Err(_) => return .Err(SyncErr.Truncated),
         }
     } else if kind == US_KIND_F32 {
-        let bits: u32 = match try { us_read_u32_le(mut cur)? } {
-            .Ok(v) => v,
+        let fbuf: [u8; 4] = [0u8; 4]
+        match try { cur.read_bytes_into(mut fbuf)? } {
+            .Ok(_) => (),
             .Err(_) => return .Err(SyncErr.Truncated),
         }
+        let bits: u32 = wire.get_u32_le(fbuf, 0u64)
         let f: f32 = std.f32.from_bits(bits)
         if !std.f32.is_finite(f) {
             return .Err(SyncErr.NonFiniteFloat)
@@ -1431,7 +1410,9 @@ pub fn decode_c2s_action(
         SyncValue.Str(move s)
     } else if kind == US_KIND_STACK {
         let st_val: SyncStackValue = match try {
-            let key: u64 = us_read_u64_le(mut cur)?
+            let kbuf: [u8; 8] = [0u8; 8]
+            cur.read_bytes_into(mut kbuf)?
+            let key: u64 = wire.get_u64_le(kbuf, 0u64)
             let cnt: i64 = cur.read_var_i64()?
             let aux: u64 = cur.read_var_u64()?
             SyncStackValue { item_key: key, count: cnt, aux: aux }
