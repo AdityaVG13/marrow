@@ -288,3 +288,103 @@ test "probe_v2_hud_hidden_zero_alloc_and_restore" {
     provide { marrow.SimHostV2(sim) } { render_hud_v2(st) }
     assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() }) >= 2u64
 }
+
+priv fn v2t_find_glyph(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    target_id: str,
+) -> Option<(str, f32, f32)> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<(str, f32, f32)>>(sim, |mut s: marrow.SimState| -> Option<(str, f32, f32)> {
+        let i: u64 = 0u64
+        while i < s.glyphs.len() {
+            if s.glyphs[i].id == target_id {
+                return .Some((s.glyphs[i].content.clone(), s.glyphs[i].x, s.glyphs[i].y))
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+test "probe_v2_caps_label_truncates_before_timing_and_drawer_edge" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Direct boundary checks for v2_truncate_text under SimHostV2 6px metrics.
+    provide { marrow.SimHostV2(sim) } {
+        assert v2_truncate_text("Render", 0.0f32) == ""
+        assert v2_truncate_text("Render", -4.0f32) == ""
+        assert v2_truncate_text("Render", std.f32.NAN) == ""
+        assert v2_truncate_text("Render", 12.0f32) == ""
+        assert v2_truncate_text("Render", 18.0f32) == "..."
+        assert v2_truncate_text("Render", 36.0f32) == "Render"
+        // Strips trailing comma/space immediately before ellipsis.
+        assert v2_truncate_text("Render, Hud", 60.0f32) == "Render..."
+    }
+
+    let ember_caps: u64 = (1u64 << 0u64)
+        | (1u64 << 1u64)
+        | (1u64 << 2u64)
+        | (1u64 << 3u64)
+        | (1u64 << 4u64)
+        | (1u64 << 7u64)
+        | (1u64 << 8u64)
+    let all_caps: u64 = 0x0001_03FFu64
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: ember_caps, hooks_mask: 4u64, traps: 0u32, enabled: true, last_us: 15u32, is_builtin: true })
+        s.mods.push(marrow.ModInfo { slot: 1u32, caps_mask: 1u64, hooks_mask: 4u64, traps: 0u32, enabled: true, last_us: 5u32, is_builtin: false })
+        s.mods.push(marrow.ModInfo { slot: 2u32, caps_mask: all_caps, hooks_mask: 4u64, traps: 4294967295u32, enabled: true, last_us: 4294967295u32, is_builtin: false })
+    })
+
+    marrow.sim_set_key(sim, marrow.KEY_F8, true)
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+
+    let well_right: f32 = std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
+        // Surface 0 is panel, surface 1 is recessed list well.
+        assert s.surfaces.len() >= 2u64
+        let (_l, r, _st) = s.surfaces[1u64]
+        r.x + r.w
+    })
+
+    let .Some((c0, c0_x, c0_y)) = v2t_find_glyph(sim, "probe.slot.0.caps") else {
+        assert false
+        return
+    }
+    let .Some((u0, u0_x, u0_y)) = v2t_find_glyph(sim, "probe.slot.0.us") else {
+        assert false
+        return
+    }
+    assert u0 == "15 us" && c0_y == u0_y
+    let full_ember: str = v2_caps_summary(ember_caps)
+    assert c0.len() < full_ember.len()
+    assert c0.ends_with("...")
+    let c0_w: f32 = provide { marrow.SimHostV2(sim) } {
+        marrow.UiV2.measure_text(c0, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+    }
+    assert c0_x + c0_w <= u0_x - 6.0f32
+    assert c0_x + c0_w <= well_right
+
+    let .Some((c1, _c1_x, _c1_y)) = v2t_find_glyph(sim, "probe.slot.1.caps") else {
+        assert false
+        return
+    }
+    assert c1 == "Render"
+
+    let .Some((c2, c2_x, c2_y)) = v2t_find_glyph(sim, "probe.slot.2.caps") else {
+        assert false
+        return
+    }
+    let .Some((_u2, u2_x, u2_y)) = v2t_find_glyph(sim, "probe.slot.2.us") else {
+        assert false
+        return
+    }
+    assert c2_y == u2_y && c2.len() < v2_caps_summary(all_caps).len() && c2.ends_with("...")
+    let c2_w: f32 = provide { marrow.SimHostV2(sim) } {
+        marrow.UiV2.measure_text(c2, 0u8, 1.0f32, marrow.GLYPH_FLAG_SHADOW)
+    }
+    assert c2_x + c2_w <= u2_x - 6.0f32 && c2_x + c2_w <= well_right
+}

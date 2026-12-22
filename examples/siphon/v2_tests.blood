@@ -659,3 +659,189 @@ test "siphon_v2_hud_hidden_zero_alloc_nan_guards_and_canonical_hooks" {
         assert !live_state_snapshot().link_active
     }
 }
+
+test "siphon_v2_break_stops_vanilla_transfer_and_persists_across_reload" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let item_mask: u8 = resource.kind_mask_bit(resource.ResourceKind.Item)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 23u32, 0u32)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_add_storage_port(sim, 0i32, 4i32, 65i32, 4i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, 4i32, 63i32, 4i32, 0x3Fu8, item_mask, 4u64, 64i64)
+
+    provide { marrow.SimHostV2(sim) } {
+        let seeded: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 4i32, 65i32, 4i32, FACE_DOWN, iron, 10i64, false)
+        assert seeded.moved == 10i64
+    }
+
+    let ev_place: marrow.EventContext = marrow.event_context_empty()
+    ev_place.hook_id = 20u16
+    ev_place.dim = 0i32
+    ev_place.x = 4i32
+    ev_place.y = 64i32
+    ev_place.z = 4i32
+    ev_place.face = FACE_DOWN
+    ev_place.block_hash = siphon_block_hash()
+    marrow.sim_set_event_context(sim, ev_place)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place_v2()
+        assert on_server_tick_v2() == 1i64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 65i32, 4i32, FACE_DOWN, 0u16).amount == 9i64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 63i32, 4i32, FACE_UP, 0u16).amount == 1i64
+    }
+
+    // Breaking a different position does not affect the active siphon.
+    let ev_other: marrow.EventContext = ev_place
+    ev_other.hook_id = 21u16
+    ev_other.x = 5i32
+    marrow.sim_set_event_context(sim, ev_other)
+    provide { marrow.SimHostV2(sim) } {
+        assert !on_block_break_v2()
+        assert live_state_snapshot().link_active
+    }
+
+    // Breaking the placed siphon disables the link and persists it immediately.
+    let ev_break: marrow.EventContext = ev_place
+    ev_break.hook_id = 21u16
+    marrow.sim_set_event_context(sim, ev_break)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break_v2()
+        let snap: SiphonLiveSnapshot = live_state_snapshot()
+        assert !snap.link_active
+        assert snap.link.max_per_tick == 0u32 && snap.link.slots_to_scan == 0u16
+        let saved: [u8; 48] = [0u8; 48]
+        assert marrow.Save.load_blob(DEFAULT_SIPHON_SAVE_KEY, mut saved) == 48i64
+        match decode_siphon_link_blob(saved) {
+            .Some((l, tot)) => assert l.max_per_tick == 0u32 && l.slots_to_scan == 0u16 && tot == 1u64
+            .None => assert false
+        }
+        assert v2t_budget_server_tick() == 0i64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 65i32, 4i32, FACE_DOWN, 0u16).amount == 9i64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 63i32, 4i32, FACE_UP, 0u16).amount == 1i64
+    }
+
+    // Reload hydration cannot restore the broken placed link.
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init_v2()
+        assert on_server_tick_v2() == 0i64
+        let snap: SiphonLiveSnapshot = live_state_snapshot()
+        assert !snap.link_active && snap.moved_total == 1u64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 65i32, 4i32, FACE_DOWN, 0u16).amount == 9i64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 63i32, 4i32, FACE_UP, 0u16).amount == 1i64
+    }
+
+    // Breaking immediately after reload and placement preserves prior moved_total and blocks restore.
+    let prior_blob: [u8; 48] = [0u8; 48]
+    assert encode_siphon_link_blob(SiphonLink.default_vertical(), 42u64, mut prior_blob)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, prior_blob)
+        reset_live_state()
+    }
+    marrow.sim_set_event_context(sim, ev_place)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place_v2()
+    }
+    marrow.sim_set_event_context(sim, ev_break)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_break_v2()
+        reset_live_state()
+        assert on_server_tick_v2() == 0i64
+        assert live_state_snapshot().moved_total == 42u64
+    }
+
+    // Re-placing a siphon after break resumes transfers cleanly.
+    marrow.sim_set_event_context(sim, ev_place)
+    provide { marrow.SimHostV2(sim) } {
+        assert on_block_place_v2()
+        assert on_server_tick_v2() == 1i64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 65i32, 4i32, FACE_DOWN, 0u16).amount == 8i64
+        assert marrow.WorldRead.port_slot_get(0i32, 4i32, 63i32, 4i32, FACE_UP, 0u16).amount == 2i64
+    }
+}
+
+test "siphon_v2_powered_placed_siphon_pauses_portbus_and_vanilla" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    let item_mask: u8 = resource.kind_mask_bit(resource.ResourceKind.Item)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 31u32, 0u32)
+    let h_fe: u64 = siphon_energy_hash()
+    let k_dst_fe: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 6i32, 63i32, 6i32, FACE_UP, marrow.PORT_DOMAIN_ENERGY)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    marrow.sim_add_storage_port(sim, 0i32, 6i32, 65i32, 6i32, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, 6i32, 63i32, 6i32, 0x3Fu8, item_mask, 4u64, 64i64)
+
+    provide { marrow.SimHostV2(sim) } {
+        let seeded: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 6i32, 65i32, 6i32, FACE_DOWN, iron, 10i64, false)
+        assert seeded.moved == 10i64
+        assert marrow.WorldWrite.port_register(0i32, 6i32, 65i32, 6i32, FACE_DOWN, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_BOTH, 10000i64)
+        assert marrow.WorldWrite.port_insert(0i32, 6i32, 65i32, 6i32, FACE_DOWN, marrow.PORT_DOMAIN_ENERGY, h_fe, 0u32, 1000i64, false) == 1000i64
+        assert marrow.WorldWrite.port_register(0i32, 6i32, 63i32, 6i32, FACE_UP, marrow.PORT_DOMAIN_ENERGY, marrow.PORT_ACCESS_INSERT, 10000i64)
+    }
+
+    let ev_place: marrow.EventContext = marrow.event_context_empty()
+    ev_place.hook_id = 20u16
+    ev_place.dim = 0i32
+    ev_place.x = 6i32
+    ev_place.y = 64i32
+    ev_place.z = 6i32
+    ev_place.face = FACE_DOWN
+    ev_place.block_hash = siphon_block_hash()
+    marrow.sim_set_event_context(sim, ev_place)
+    provide { marrow.SimHostV2(sim) } {
+        on_init_v2()
+        assert on_block_place_v2()
+    }
+
+    // Power only the placed siphon block; source and destination remain unpowered.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dims[0u64].redstone.insert(marrow.pack_block_pos(6i32, 64i32, 6i32), 15u8)
+        s.dims[0u64].redstone.insert(marrow.pack_block_pos(6i32, 65i32, 6i32), 0u8)
+        s.dims[0u64].redstone.insert(marrow.pack_block_pos(6i32, 63i32, 6i32), 0u8)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_server_tick() == 0i64
+        let snap: SiphonLiveSnapshot = live_state_snapshot()
+        assert snap.moved_total == 0u64 && snap.energy_moved_total == 0u64
+        assert marrow.WorldRead.port_slot_get(0i32, 6i32, 65i32, 6i32, FACE_DOWN, 0u16).amount == 10i64
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.port_slot_get(0i32, 6i32, 63i32, 6i32, FACE_UP, 0u16))
+    }
+    let .Some(fe_paused) = marrow.sim_port_get(sim, k_dst_fe) else {
+        assert false
+        return
+    }
+    assert fe_paused.amount == 0i64
+
+    // Weak signal (1) still pauses both paths.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dims[0u64].redstone.insert(marrow.pack_block_pos(6i32, 64i32, 6i32), 1u8)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_server_tick() == 0i64
+    }
+
+    // Removing power resumes both vanilla item and PortBus energy transfers.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dims[0u64].redstone.insert(marrow.pack_block_pos(6i32, 64i32, 6i32), 0u8)
+    })
+    provide { marrow.SimHostV2(sim) } {
+        assert on_server_tick_v2() == 1i64
+        let snap: SiphonLiveSnapshot = live_state_snapshot()
+        assert snap.moved_total == 1u64 && snap.energy_moved_total == SIPHON_DEFAULT_ENERGY_RATE.to_u64()
+        assert marrow.WorldRead.port_slot_get(0i32, 6i32, 65i32, 6i32, FACE_DOWN, 0u16).amount == 9i64
+        assert marrow.WorldRead.port_slot_get(0i32, 6i32, 63i32, 6i32, FACE_UP, 0u16).amount == 1i64
+    }
+    let .Some(fe_resumed) = marrow.sim_port_get(sim, k_dst_fe) else {
+        assert false
+        return
+    }
+    assert fe_resumed.amount == SIPHON_DEFAULT_ENERGY_RATE
+}

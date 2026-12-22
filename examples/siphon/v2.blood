@@ -803,6 +803,29 @@ priv fn shk_release_live_box(handle: u64, persisted: bool, move slot: SiphonLive
     }
 }
 
+priv fn v2_disabled_link() -> SiphonLink {
+    SiphonLink {
+        dim: 0i32
+        src_x: 0i32
+        src_y: 0i32
+        src_z: 0i32
+        src_face: FACE_DOWN
+        dst_x: 0i32
+        dst_y: 0i32
+        dst_z: 0i32
+        dst_face: FACE_UP
+        slots_to_scan: 0u16
+        max_per_tick: 0u32
+    }
+}
+
+priv fn shk_persist_link(link: SiphonLink, moved_total: u64) needs { marrow.Save } {
+    let blob: [u8; 48] = [0u8; 48]
+    if encode_siphon_link_blob(link, moved_total, mut blob) {
+        let _: bool = marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, blob)
+    }
+}
+
 priv fn shk_hydrate(mut st: SiphonLiveState) needs { marrow.Save } {
     if st.hydrated {
         return
@@ -1005,7 +1028,9 @@ pub fn on_block_place_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
                         max_per_tick: SIPHON_DEFAULT_RATE
                     }
                 }
-                _ => {}
+                _ => {
+                    box_val.state.link = v2_disabled_link()
+                }
             }
             box_val.state.blocks_placed += 1u64
             box_val.state.last_event_hook = ev.hook_id
@@ -1016,9 +1041,10 @@ pub fn on_block_place_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
 }
 
 /// Standalone 0-argument `.BlockBreak` body reading `marrow.Core.event_context()`.
-/// Unregisters `PortBus` endpoints and clears `link_active` when the active placed
-/// `siphon:siphon` block is broken. Returns `true` when matched.
-pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
+/// Unregisters `PortBus` endpoints, clears `link_active`, disables `link`, and persists
+/// the disabled link when the active placed `siphon:siphon` block is broken.
+/// Returns `true` when matched.
+pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if ev.block_hash != 0u64 && ev.block_hash != siphon_block_hash() {
         return false
@@ -1038,8 +1064,11 @@ pub fn on_block_break_v2() -> bool needs { marrow.Core, marrow.WorldWrite } {
             {
                 return false
             }
+            shk_hydrate(mut box_val.state)
             let _: u64 = siphon_unregister_ports(ev.dim, ev.x, ev.y, ev.z)
             box_val.state.link_active = false
+            box_val.state.link = v2_disabled_link()
+            shk_persist_link(box_val.state.link, box_val.state.moved_total)
             box_val.state.blocks_broken += 1u64
             box_val.state.last_event_hook = ev.hook_id
             box_val.state.last_player_id = ev.player_id
@@ -1121,20 +1150,28 @@ pub fn on_server_tick_v2() -> i64 needs {
             let moved_energy: i64 = 0i64
             if !box_val.state.locked {
                 if box_val.state.link_active {
-                    let (pb_items, pb_energy): (i64, i64) = siphon_step_portbus(
+                    let self_powered: bool = marrow.WorldRead.redstone_get(
                         box_val.state.node_dim,
                         box_val.state.node_x,
                         box_val.state.node_y,
                         box_val.state.node_z,
-                        box_val.state.node_facing,
-                        box_val.state.transfer_domain_mask,
-                        box_val.state.link.max_per_tick.to_i64(),
-                        box_val.state.energy_per_tick,
-                    )
-                    moved = pb_items
-                    moved_energy = pb_energy
-                    if moved == 0i64 && (box_val.state.transfer_domain_mask & SIPHON_DOMAIN_BIT_ITEM) != 0u8 {
-                        moved = siphon_step_link(box_val.state.link)
+                    ) > 0u8
+                    if !self_powered {
+                        let (pb_items, pb_energy): (i64, i64) = siphon_step_portbus(
+                            box_val.state.node_dim,
+                            box_val.state.node_x,
+                            box_val.state.node_y,
+                            box_val.state.node_z,
+                            box_val.state.node_facing,
+                            box_val.state.transfer_domain_mask,
+                            box_val.state.link.max_per_tick.to_i64(),
+                            box_val.state.energy_per_tick,
+                        )
+                        moved = pb_items
+                        moved_energy = pb_energy
+                        if moved == 0i64 && (box_val.state.transfer_domain_mask & SIPHON_DOMAIN_BIT_ITEM) != 0u8 {
+                            moved = siphon_step_link(box_val.state.link)
+                        }
                     }
                 } else {
                     moved = siphon_step_link(box_val.state.link)
@@ -1150,10 +1187,7 @@ pub fn on_server_tick_v2() -> i64 needs {
             box_val.state.last_energy_moved = if energy_u64 > U32_MAX_U64 { U32_MAX_U64.to_u32() } else { energy_u64.to_u32() }
             box_val.state.server_ticks += 1u64
             if moved > 0i64 {
-                let blob: [u8; 48] = [0u8; 48]
-                if encode_siphon_link_blob(box_val.state.link, next_total, mut blob) {
-                    let _: bool = marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, blob)
-                }
+                shk_persist_link(box_val.state.link, next_total)
             }
             if tick > 0u64 && (tick % SYNC_INTERVAL_TICKS) == 0u64 {
                 let msg: SiphonSyncMsg = SiphonSyncMsg {
@@ -1363,7 +1397,7 @@ pub fn on_block_place() -> bool needs { marrow.Core, marrow.WorldWrite } {
 }
 
 /// Canonical 0-argument `.BlockBreak` entrypoint forwarding to `on_block_break_v2`.
-pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite } {
+pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldWrite, marrow.Save } {
     on_block_break_v2()
 }
 
