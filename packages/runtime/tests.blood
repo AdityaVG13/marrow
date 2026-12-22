@@ -14881,3 +14881,252 @@ test "v169_rt_terrain_draw_cancel_requires_positive_draws" {
     }
 }
 
+test "world_load_clears_open_screen_state" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let bh: u64 = bridge_handle()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+            // 1. Open screen with non-zero id clears on HOOK_WORLD_LOAD and stays closed on subsequent ticks.
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b0.active_screen_id = 42u32
+            b0.screen_open = true
+            b0.sim.gui_screen_open = true
+            b0.sim.gui_screen_id = 42u32
+            std.hot.box_put<HostBridge>(bh, move b0)
+
+            let gl0: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert test_w6_mock_call_len(mock) == gl0
+
+            let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b1.active_screen_id == 0u32
+            assert !b1.screen_open
+            assert !b1.sim.gui_screen_open
+            assert b1.sim.gui_screen_id == 0u32
+            std.hot.box_put<HostBridge>(bh, move b1)
+
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            sync_bridge_from_core(mut c1, false, false, f_addr)
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b2.active_screen_id == 0u32
+            assert !b2.screen_open
+            std.hot.box_put<HostBridge>(bh, move b2)
+
+            // 2. Open screen with id 0 also clears on HOOK_WORLD_LOAD.
+            let b3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b3.active_screen_id = 0u32
+            b3.screen_open = true
+            b3.sim.gui_screen_open = true
+            b3.sim.gui_screen_id = 0u32
+            std.hot.box_put<HostBridge>(bh, move b3)
+
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            let b4: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b4.active_screen_id == 0u32
+            assert !b4.screen_open
+            assert !b4.sim.gui_screen_open
+            assert b4.sim.gui_screen_id == 0u32
+            std.hot.box_put<HostBridge>(bh, move b4)
+
+            // 3. Stale mod screen id clears even when HF_MC_SCREEN_OPEN is set; host flag still syncs afterwards.
+            let b5: HostBridge = std.hot.box_take<HostBridge>(bh)
+            b5.active_screen_id = 77u32
+            b5.screen_open = true
+            b5.sim.gui_screen_open = true
+            b5.sim.gui_screen_id = 77u32
+            std.hot.box_put<HostBridge>(bh, move b5)
+
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            let b6: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b6.active_screen_id == 0u32
+            assert !b6.screen_open
+            assert !b6.sim.gui_screen_open
+            assert b6.sim.gui_screen_id == 0u32
+            std.hot.box_put<HostBridge>(bh, move b6)
+
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            sync_bridge_from_core(mut c2, false, false, f_addr)
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+            let b7: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b7.active_screen_id == 0u32
+            assert b7.screen_open
+            std.hot.box_put<HostBridge>(bh, move b7)
+
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            sys.SysC.msys_mem_copy(f_addr, mut c3.frame.bytes)
+            sync_bridge_from_core(mut c3, false, false, f_addr)
+            std.hot.box_put<RuntimeCore>(ch, move c3)
+            let b8: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b8.active_screen_id == 0u32
+            assert !b8.screen_open
+            std.hot.box_put<HostBridge>(bh, move b8)
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
+test "world_load_discards_chunk_ingest_ring_tail" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let cap: u64 = 65_536u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            defer RtC.mrt_free(ring_addr)
+
+            // 1. Null, misaligned, overflowing, empty, legacy MCHK, and corrupt rings are ignored safely.
+            discard_chunk_ingest_ring(0u64)
+            discard_chunk_ingest_ring(1u64)
+            discard_chunk_ingest_ring(7u64)
+            discard_chunk_ingest_ring(std.u64.MAX - 7u64)
+
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 80u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 80u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 80u64
+
+            raw_write_u32(ring_addr, wire.CHUNK_BUF_MAGIC)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 32u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 32u64
+
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, 0u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 128u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 32u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 32u64
+
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, ING_MAX_RING_CAP + 8u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 32u64
+
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 16u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 32u64
+
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 32u64 + cap + 8u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 32u64
+
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 68u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 32u64
+
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 128u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 36u64)
+            discard_chunk_ingest_ring(ring_addr)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == 36u64
+
+            // 2. Push 17 world-A records in dim 0, drain one 16-record batch, then load world B (same dim 0).
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, 0u64)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, 0u64)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+            raw_write_u32(f_addr + wire.HF_DIMENSION_ID, 0u32)
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+
+            let i: i32 = 0i32
+            while i < 17i32 {
+                let rec: Vec<u8> = test_build_uniform_ingest_rec(0i32, i, 0i32, 0i32, (100i32 + i).to_u16(), 15u8, 0u8)
+                assert test_push_ingest_rec(ring_addr, rec.view_of())
+                i += 1i32
+            }
+
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert world_mirror.get_block(c0.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32) == 100u32
+            assert world_mirror.get_block(c0.world_mirror.chunks, 0i32, 15i32 * 16i32, 0i32, 0i32) == 115u32
+            assert !world_mirror.is_section_loaded(c0.world_mirror.chunks, 0i32, 16i32, 0i32, 0i32)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+            let head_a: u64 = raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) < head_a
+
+            // World load discards leftover record 17 with zero GL calls and clears world A from the mirror.
+            let gl_wl: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_wl
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == head_a
+
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 0i32, 0i32, 0i32)
+            assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 15i32, 0i32, 0i32)
+            assert !world_mirror.is_section_loaded(c1.world_mirror.chunks, 0i32, 16i32, 0i32, 0i32)
+            assert world_mirror.get_block(c1.world_mirror.chunks, 0i32, 16i32 * 16i32, 0i32, 0i32) == 0u32
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+
+            // Fresh world-B record 18 still ingests cleanly on the next tick.
+            let rec_b: Vec<u8> = test_build_uniform_ingest_rec(0i32, 17i32, 0i32, 0i32, 218u16, 12u8, 3u8)
+            assert test_push_ingest_rec(ring_addr, rec_b.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            let c2: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !world_mirror.is_section_loaded(c2.world_mirror.chunks, 0i32, 16i32, 0i32, 0i32)
+            assert world_mirror.get_block(c2.world_mirror.chunks, 0i32, 17i32 * 16i32, 0i32, 0i32) == 218u32
+            std.hot.box_put<RuntimeCore>(ch, move c2)
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+
+            // 3. Unread batch crossing a wrap marker (18 world-A records) is discarded cleanly on world load.
+            let near_end: u64 = cap - 16u64
+            raw_write_u64(ring_addr + wire.RING_OFF_HEAD, near_end)
+            raw_write_u64(ring_addr + wire.RING_OFF_TAIL, near_end)
+            let wi: i32 = 0i32
+            while wi < 18i32 {
+                let wrec: Vec<u8> = test_build_uniform_ingest_rec(0i32, 40i32 + wi, 0i32, 0i32, (300i32 + wi).to_u16(), 0u8, 0u8)
+                assert test_push_ingest_rec(ring_addr, wrec.view_of())
+                wi += 1i32
+            }
+            let gl_wrap: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_wrap
+            assert raw_read_u64(ring_addr + wire.RING_OFF_TAIL) == raw_read_u64(ring_addr + wire.RING_OFF_HEAD)
+
+            let rec_c: Vec<u8> = test_build_uniform_ingest_rec(0i32, 70i32, 0i32, 0i32, 401u16, 15u8, 0u8)
+            assert test_push_ingest_rec(ring_addr, rec_c.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK) == 0u32
+            let c3: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !world_mirror.is_section_loaded(c3.world_mirror.chunks, 0i32, 40i32, 0i32, 0i32)
+            assert !world_mirror.is_section_loaded(c3.world_mirror.chunks, 0i32, 57i32, 0i32, 0i32)
+            assert world_mirror.get_block(c3.world_mirror.chunks, 0i32, 70i32 * 16i32, 0i32, 0i32) == 401u32
+            std.hot.box_put<RuntimeCore>(ch, move c3)
+
+            // 4. Misaligned HF_MAIN_CHUNK_BUF_ADDR on HOOK_WORLD_LOAD is a safe no-op with zero GL calls.
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, 1u64)
+            let gl_bad: u64 = test_w6_mock_call_len(mock)
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert test_w6_mock_call_len(mock) == gl_bad
+
+            rt_shutdown()
+            assert gl_api.mock_gl_is_balanced(mock)
+            assert gl_api.mock_gl_is_clean(mock)
+        }
+    }
+}
+
