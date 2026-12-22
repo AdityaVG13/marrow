@@ -322,3 +322,414 @@ test "zero_alloc_hot_paths" {
     let out: i64 = zero_alloc_hot_step(mut hg, mut fp, mut rx, mut bl, mut tb)
     assert out > 0i64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_extended_step(
+    mut hg: HeatGrid,
+    mut ev: EvapTower,
+    mut rf: RadiationField,
+    mut mix_a: ChemicalMix,
+    mut mix_b: ChemicalMix,
+) -> i64 {
+    HeatGrid.step(mut hg, 4u32)
+    let e_out: i64 = EvapTower.step(mut ev)
+    RadiationField.step_decay(mut rf, 999_999i64, 500u32)
+    let dose: i64 = RadiationField.expose_entity(mut rf, 7u64, 0i32, -1i32, 2i32, 10u32)
+    RadiationField.decay_entities(mut rf, 999_000i64, 50u32)
+    let _: i64 = ChemicalMix.insert(mut mix_a, 1u32, 10i64)
+    let _: i64 = ChemicalMix.phase_change(mut mix_a, 1u32, 2u32, 400_000i64, TEMP_BOIL_WATER_MK, true, 5i64)
+    ChemicalMix.merge(mut mix_a, mut mix_b)
+    sat_add_i64(HeatGrid.total_energy_j(hg), sat_add_i64(e_out, sat_add_i64(dose, ChemicalMix.total(mix_a))))
+}
+
+priv fn naive_decay_ref(val: i64, keep_ppm: i64, ticks: u32) -> i64 {
+    if val <= 0i64 {
+        return 0i64
+    }
+    let kp: i64 = min_i64(RAD_SCALE_PPM, max_i64(0i64, keep_ppm))
+    let cur: i64 = val
+    let t: u32 = 0u32
+    while t < ticks && cur > 0i64 {
+        cur = mul_div_i64(cur, kp, RAD_SCALE_PPM)
+        t += 1u32
+    }
+    cur
+}
+
+test "u128_saturation_and_i64_extremes" {
+    let max128: U128 = U128 { hi: U64_MAX, lo: U64_MAX }
+    assert add_u128_u64(max128, 1u64) == max128
+    assert add_u128_u64(max128, U64_MAX) == max128
+    let near_hi: U128 = U128 { hi: U64_MAX - 1u64, lo: U64_MAX }
+    assert add_u128_u64(near_hi, 1u64) == U128 { hi: U64_MAX, lo: 0u64 }
+    assert add_u128_u64(near_hi, 2u64) == U128 { hi: U64_MAX, lo: 1u64 }
+    assert add_u128(max128, U128 { hi: 1u64, lo: 0u64 }) == max128
+    assert add_u128(U128 { hi: U64_MAX, lo: 5u64 }, U128 { hi: 0u64, lo: U64_MAX }) == max128
+    assert add_u128(U128 { hi: 0u64, lo: U64_MAX }, U128 { hi: 0u64, lo: 1u64 }) == U128 { hi: 1u64, lo: 0u64 }
+
+    assert mul_u64_wide(U64_MAX, U64_MAX) == U128 { hi: U64_MAX - 1u64, lo: 1u64 }
+    let dm_exact: DivModU64 = div_mod_u128_u64(near_hi, U64_MAX)
+    assert dm_exact.q == U64_MAX && dm_exact.r == U64_MAX - 1u64
+    let dm_sat: DivModU64 = div_mod_u128_u64(max128, U64_MAX)
+    assert dm_sat.q == U64_MAX && dm_sat.r == U64_MAX - 1u64
+    let dm_zero: DivModU64 = div_mod_u128_u64(max128, 0u64)
+    assert dm_zero.q == 0u64 && dm_zero.r == 0u64
+
+    assert mul_div_i64(I64_MIN, I64_MIN, I64_MIN) == I64_MIN
+    assert mul_div_i64(I64_MIN, 1i64, -1i64) == I64_MAX
+    assert mul_div_i64(I64_MIN, 1i64, 2i64) == -4_611_686_018_427_387_904i64
+    assert mul_div_i64(I64_MAX, I64_MAX, 1i64) == I64_MAX
+    assert mul_div_i64(I64_MIN, I64_MAX, 1i64) == I64_MIN
+    assert sat_mul_i64(I64_MIN, I64_MIN) == I64_MAX
+    assert sat_mul_i64(I64_MAX, 2i64) == I64_MAX
+    assert sat_add_i64(I64_MIN, I64_MIN) == I64_MIN
+    assert sat_sub_i64(0i64, I64_MIN) == I64_MAX
+    assert sat_sub_i64(-1i64, I64_MIN) == I64_MAX
+    assert sat_sub_i64(I64_MIN, I64_MIN) == 0i64
+    assert celsius_to_mk(I64_MIN) == TEMP_ZERO_MK
+    assert celsius_to_mk(I64_MAX) == TEMP_MAX_MK
+    assert mk_to_celsius(I64_MIN) == I64_MIN / 1_000i64
+    assert mk_to_celsius(I64_MAX) == (I64_MAX - TEMP_FREEZE_WATER_MK) / 1_000i64
+}
+
+test "heat_unit_capacity_conduction_and_zero_sum_saturation" {
+    // Regression: capacity 1 J/K pair previously truncated effective_cap(1, 1) to 0 and never conducted.
+    let g1: HeatGrid = HeatGrid.new()
+    let a1: u32 = HeatGrid.add_node(mut g1, 1_000_000i64, 1i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let b1: u32 = HeatGrid.add_node(mut g1, 0i64, 1i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut g1, a1, b1, 1_000_000i64)
+    let e0: i64 = HeatGrid.total_energy_j(g1)
+    assert e0 == 1_000i64
+    HeatGrid.step(mut g1, 1u32)
+    assert g1.temp_mk[0u64] == 500_000i64 && g1.temp_mk[1u64] == 500_000i64
+    assert HeatGrid.total_energy_j(g1) == e0
+
+    // Asymmetric capacity 1 vs 1_000 and sub-1 J equilibrium guard.
+    let g2: HeatGrid = HeatGrid.new()
+    let a2: u32 = HeatGrid.add_node(mut g2, TEMP_MAX_MK, 1i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let b2: u32 = HeatGrid.add_node(mut g2, 0i64, 1_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut g2, a2, b2, 1_000_000_000i64)
+    let e2_0: i64 = HeatGrid.total_energy_j(g2)
+    HeatGrid.step(mut g2, 5u32)
+    assert g2.temp_mk[0u64] >= g2.temp_mk[1u64]
+    assert g2.temp_mk[1u64] > 0i64
+    assert HeatGrid.total_energy_j(g2) == e2_0
+
+    let g_tiny: HeatGrid = HeatGrid.new()
+    let at: u32 = HeatGrid.add_node(mut g_tiny, 1_999i64, 1i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let bt: u32 = HeatGrid.add_node(mut g_tiny, 0i64, 1i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut g_tiny, at, bt, 1_000_000i64)
+    HeatGrid.step(mut g_tiny, 10u32)
+    assert g_tiny.temp_mk[0u64] == 1_999i64 && g_tiny.temp_mk[1u64] == 0i64
+
+    // Regression: saturated pending delta_j on destination must not drain source without crediting destination.
+    let g_sat: HeatGrid = HeatGrid.new()
+    let hs: u32 = HeatGrid.add_node(mut g_sat, 1_000_000i64, 1_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let cs: u32 = HeatGrid.add_node(mut g_sat, 0i64, 1_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut g_sat, hs, cs, 1_000_000i64)
+    HeatGrid.inject_heat_j(mut g_sat, cs, I64_MAX - 50i64)
+    HeatGrid.step(mut g_sat, 1u32)
+    assert g_sat.temp_mk[0u64] == 999_950i64
+    assert g_sat.temp_mk[1u64] == TEMP_MAX_MK
+
+    // Extreme star saturation with 10^18 capacities does not trap or violate temperature bounds.
+    let g_star: HeatGrid = HeatGrid.new()
+    let center: u32 = HeatGrid.add_node(mut g_star, TEMP_MAX_MK, 1_000_000_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let leaf0: u32 = HeatGrid.add_node(mut g_star, 0i64, 1_000_000_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let leaf1: u32 = HeatGrid.add_node(mut g_star, 0i64, 1_000_000_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut g_star, center, leaf0, I64_MAX)
+    HeatGrid.add_link(mut g_star, center, leaf1, I64_MAX)
+    HeatGrid.step(mut g_star, 3u32)
+    assert g_star.temp_mk[0u64] >= TEMP_ZERO_MK && g_star.temp_mk[0u64] <= TEMP_MAX_MK
+    assert g_star.temp_mk[1u64] >= TEMP_ZERO_MK && g_star.temp_mk[1u64] <= TEMP_MAX_MK
+    assert g_star.temp_mk[2u64] >= TEMP_ZERO_MK && g_star.temp_mk[2u64] <= TEMP_MAX_MK
+    assert HeatGrid.total_energy_j(g_star) == I64_MAX
+
+    // Regression: order-independent 128-bit total_energy_j avoids intermediate i64 saturation.
+    let g_ord: HeatGrid = HeatGrid.new()
+    let o0: u32 = HeatGrid.add_node(mut g_ord, 1_000_000_000i64, 5_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let o1: u32 = HeatGrid.add_node(mut g_ord, 1_000_000_000i64, 5_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let _: u32 = o0
+    HeatGrid.inject_heat_j(mut g_ord, o1, -2_000_000_000_000_000_000i64)
+    assert HeatGrid.total_energy_j(g_ord) == 8_000_000_000_000_000_000i64
+
+    // Regression: node at TEMP_MAX_MK conducting into TEMP_MAX_MK - 1 with high sub-mK remainder must not clip energy.
+    let g_ceil: HeatGrid = HeatGrid.new()
+    let ch: u32 = HeatGrid.add_node(mut g_ceil, TEMP_MAX_MK, 1_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let cw: u32 = HeatGrid.add_node(mut g_ceil, TEMP_MAX_MK - 1i64, 1_000_000_000_000i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    g_ceil.rem_mj[1u64] = 999_000_000_000i64
+    HeatGrid.add_link(mut g_ceil, ch, cw, I64_MAX)
+    let ec0: i64 = HeatGrid.total_energy_j(g_ceil)
+    HeatGrid.step(mut g_ceil, 5u32)
+    assert HeatGrid.total_energy_j(g_ceil) == ec0
+    assert g_ceil.temp_mk[0u64] <= TEMP_MAX_MK && g_ceil.temp_mk[1u64] <= TEMP_MAX_MK
+    assert g_ceil.temp_mk[1u64] == TEMP_MAX_MK && g_ceil.rem_mj[1u64] == 0i64
+
+    // Direct public field mutation safety: no traps and mK always clamped into [0, TEMP_MAX_MK].
+    let g_bad: HeatGrid = HeatGrid.new()
+    let _: u32 = HeatGrid.add_node(mut g_bad, 300_000i64, 100i64, 1i64, 0i64, TEMP_AMBIENT_MK)
+    let _: u32 = HeatGrid.add_node(mut g_bad, 300_000i64, 100i64, 1i64, 0i64, TEMP_AMBIENT_MK)
+    g_bad.temp_mk[0u64] = I64_MIN
+    g_bad.temp_mk[1u64] = I64_MAX
+    g_bad.capacity_j_per_k[0u64] = 0i64
+    g_bad.inv_conduction[0u64] = -10i64
+    g_bad.insulation[0u64] = -50i64
+    g_bad.ambient_mk[0u64] = I64_MIN
+    g_bad.edge_a.push(0u32)
+    g_bad.edge_b.push(0u32)
+    g_bad.edge_conductance.push(100i64)
+    g_bad.edge_a.push(0u32)
+    g_bad.edge_b.push(99u32)
+    g_bad.edge_conductance.push(100i64)
+    g_bad.edge_a.push(0u32)
+    g_bad.edge_b.push(1u32)
+    g_bad.edge_conductance.push(1_000_000i64)
+    let _: i64 = HeatGrid.total_energy_j(g_bad)
+    HeatGrid.step(mut g_bad, 2u32)
+    assert g_bad.temp_mk[0u64] >= TEMP_ZERO_MK && g_bad.temp_mk[0u64] <= TEMP_MAX_MK
+    assert g_bad.temp_mk[1u64] >= TEMP_ZERO_MK && g_bad.temp_mk[1u64] <= TEMP_MAX_MK
+}
+
+test "heat_seeded_conservation_canonical" {
+    let rng: [u64; 1] = [0x6D6172726F77u64]
+    let c: u32 = 0u32
+    while c < 200u32 {
+        let g: HeatGrid = HeatGrid.with_capacity(8u64, 16u64)
+        let n: u32 = 2u32 + rng_range(mut rng, 6u64).to_u32()
+        let lo_t: i64 = TEMP_MAX_MK
+        let hi_t: i64 = TEMP_ZERO_MK
+        let i: u32 = 0u32
+        while i < n {
+            let t_mode: u64 = rng_range(mut rng, 4u64)
+            let t: i64 = if t_mode == 0u64 {
+                TEMP_ZERO_MK
+            } else if t_mode == 1u64 {
+                TEMP_MAX_MK
+            } else {
+                rng_range(mut rng, (TEMP_MAX_MK + 1i64).to_u64()).to_i64()
+            }
+            let cap_mode: u64 = rng_range(mut rng, 4u64)
+            let cap: i64 = if cap_mode == 0u64 {
+                1i64
+            } else if cap_mode == 1u64 {
+                1i64 + rng_range(mut rng, 5u64).to_i64()
+            } else if cap_mode == 2u64 {
+                1i64 + rng_range(mut rng, 1_000_000u64).to_i64()
+            } else {
+                1i64 + rng_range(mut rng, 1_000_000_000_000u64).to_i64()
+            }
+            let inv: i64 = if rng_range(mut rng, 8u64) == 0u64 { I64_MAX } else { 1i64 + rng_range(mut rng, 50u64).to_i64() }
+            let _: u32 = HeatGrid.add_node(mut g, t, cap, inv, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+            if t < lo_t { lo_t = t }
+            if t > hi_t { hi_t = t }
+            i += 1u32
+        }
+        let m: u32 = 1u32 + rng_range(mut rng, 12u64).to_u32()
+        let e: u32 = 0u32
+        while e < m {
+            let a: u32 = rng_range(mut rng, n.to_u64()).to_u32()
+            let b: u32 = rng_range(mut rng, n.to_u64()).to_u32()
+            let cond: i64 = if rng_range(mut rng, 5u64) == 0u64 { I64_MAX } else { rng_range(mut rng, 10_000_000_000u64).to_i64() }
+            HeatGrid.add_link(mut g, a, b, cond)
+            e += 1u32
+        }
+        let e0: i64 = HeatGrid.total_energy_j(g)
+        let step_i: u32 = 0u32
+        while step_i < 10u32 {
+            HeatGrid.step(mut g, 1u32)
+            let ei: i64 = HeatGrid.total_energy_j(g)
+            assert ei == e0
+            let k: u32 = 0u32
+            while k < n {
+                let tk: i64 = g.temp_mk[k.to_u64()]
+                assert tk >= lo_t && tk <= hi_t
+                assert tk >= TEMP_ZERO_MK && tk <= TEMP_MAX_MK
+                k += 1u32
+            }
+            step_i += 1u32
+        }
+        c += 1u32
+    }
+
+    // Monotonic ambient cooling and heating without overshoot.
+    let g_amb: HeatGrid = HeatGrid.new()
+    let _: u32 = HeatGrid.add_node(mut g_amb, 900_000i64, 100i64, 1i64, 5i64, TEMP_AMBIENT_MK)
+    let _: u32 = HeatGrid.add_node(mut g_amb, 100_000i64, 100i64, 1i64, 5i64, TEMP_AMBIENT_MK)
+    let prev_hi: i64 = 900_000i64
+    let prev_lo: i64 = 100_000i64
+    let t: u32 = 0u32
+    while t < 200u32 {
+        HeatGrid.step(mut g_amb, 1u32)
+        assert g_amb.temp_mk[0u64] <= prev_hi && g_amb.temp_mk[0u64] >= TEMP_AMBIENT_MK
+        assert g_amb.temp_mk[1u64] >= prev_lo && g_amb.temp_mk[1u64] <= TEMP_AMBIENT_MK
+        prev_hi = g_amb.temp_mk[0u64]
+        prev_lo = g_amb.temp_mk[1u64]
+        t += 1u32
+    }
+    assert prev_hi < 900_000i64 && prev_lo > 100_000i64
+}
+
+test "fluid_chem_reactor_extreme_saturation" {
+    let p: FluidPool = FluidPool.new()
+    let t0: u32 = FluidPool.add_tank(mut p, I64_MAX, I64_MAX, 1u32, I64_MAX)
+    let t1: u32 = FluidPool.add_tank(mut p, I64_MAX, 0i64, FLUID_EMPTY, I64_MAX)
+    let moved: i64 = FluidPool.equalize_pair(mut p, t0, t1, I64_MAX)
+    assert moved == I64_MAX - (I64_MAX / 2i64)
+    assert p.amount[0u64] == I64_MAX / 2i64
+
+    // Direct negative and over-capacity mutation resilience.
+    let pb: FluidPool = FluidPool.new()
+    let b0: u32 = FluidPool.add_tank(mut pb, I64_MAX, 0i64, FLUID_EMPTY, I64_MAX)
+    let b1: u32 = FluidPool.add_tank(mut pb, 100i64, 0i64, FLUID_EMPTY, I64_MAX)
+    pb.amount[0u64] = -100i64
+    assert FluidPool.insert(mut pb, b0, 2u32, I64_MAX) == I64_MAX
+    pb.amount[1u64] = I64_MAX
+    pb.fluid_id[1u64] = 2u32
+    let _: i64 = FluidPool.equalize_pair(mut pb, b1, b0, I64_MAX)
+
+    let cm: ChemicalMix = ChemicalMix.empty()
+    cm.ids[0u64] = 1u32
+    cm.amounts[0u64] = -10i64
+    assert ChemicalMix.insert(mut cm, 1u32, I64_MAX) == I64_MAX
+    assert ChemicalMix.insert(mut cm, 1u32, 1i64) == 0i64
+    cm.ids[1u64] = 2u32
+    cm.amounts[1u64] = -5i64
+    assert ChemicalMix.extract(mut cm, 2u32, 10i64) == 0i64
+    assert cm.ids[1u64] == FLUID_EMPTY
+
+    let rx: FissionReactor = FissionReactor.new(10u32, COOLANT_WATER)
+    rx.temp_mk = I64_MIN
+    rx.damage_temp_mk = I64_MIN
+    rx.waste = -5i64
+    rx.waste_cap = I64_MAX
+    rx.heated_coolant = -5i64
+    rx.heated_cap = I64_MAX
+    rx.coolant = I64_MAX
+    rx.heat_capacity = I64_MAX
+    rx.fuel = 1_000i64
+    rx.burn_rate_target = 100i64
+    rx.active = true
+    FissionReactor.step(mut rx)
+    assert rx.temp_mk >= TEMP_ZERO_MK && rx.temp_mk <= TEMP_MAX_MK
+
+    let bl: Boiler = Boiler.new(4u32)
+    bl.stored_heat_j = I64_MIN
+    bl.heat_capacity = I64_MAX
+    bl.cooled_sodium = -5i64
+    bl.cooled_sodium_cap = I64_MAX
+    bl.steam = -5i64
+    bl.steam_cap = I64_MAX
+    bl.superheated_sodium = 1_000i64
+    bl.water = 1_000i64
+    Boiler.step(mut bl)
+    assert bl.temp_mk >= TEMP_ZERO_MK && bl.temp_mk <= TEMP_MAX_MK
+
+    let tb: Turbine = Turbine.new(4u32, 2u32, 2u32, 2u32, 1u32)
+    tb.rpm = I64_MIN
+    tb.condensed_water = -5i64
+    tb.water_cap = I64_MAX
+    tb.steam = I64_MAX
+    let _: i64 = Turbine.step(mut tb)
+    assert tb.rpm >= 0i64 && tb.rpm <= 10_000i64
+
+    let ev: EvapTower = EvapTower.new(10u32, TEMP_AMBIENT_MK)
+    ev.temp_mk = I64_MIN
+    ev.output = -5i64
+    ev.output_cap = I64_MAX
+    ev.input = 1_000i64
+    ev.heater_j_per_tick = I64_MAX
+    let _: i64 = EvapTower.step(mut ev)
+    assert ev.temp_mk >= TEMP_ZERO_MK && ev.temp_mk <= EVAP_TEMP_MAX_MK
+}
+
+test "radiation_decay_monotonicity_exactness_and_extremes" {
+    let rng: [u64; 1] = [0x6D6172726F77u64]
+    let i: u32 = 0u32
+    while i < 500u32 {
+        let v_mode: u64 = rng_range(mut rng, 4u64)
+        let val: i64 = if v_mode == 0u64 {
+            rng_range(mut rng, 50u64).to_i64()
+        } else if v_mode == 1u64 {
+            rng_range(mut rng, 10_000_000u64).to_i64()
+        } else if v_mode == 2u64 {
+            (rng_next(mut rng) & 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()
+        } else {
+            I64_MAX
+        }
+        let kp_mode: u64 = rng_range(mut rng, 5u64)
+        let kp: i64 = if kp_mode == 0u64 {
+            0i64
+        } else if kp_mode == 1u64 {
+            999_999i64
+        } else if kp_mode == 2u64 {
+            999_900i64
+        } else if kp_mode == 3u64 {
+            RAD_SCALE_PPM
+        } else {
+            rng_range(mut rng, (RAD_SCALE_PPM + 1i64).to_u64()).to_i64()
+        }
+        let ticks: u32 = rng_range(mut rng, 200u64).to_u32()
+        let got: i64 = decay_value(val, kp, ticks)
+        let want: i64 = naive_decay_ref(val, kp, ticks)
+        assert got == want
+        // Monotonicity in ticks and strict drop when kp < 1_000_000 and got > 0.
+        let next: i64 = decay_value(val, kp, ticks + 1u32)
+        assert next <= got && next >= 0i64
+        if got > 0i64 && kp < RAD_SCALE_PPM {
+            assert next < got
+        }
+        i += 1u32
+    }
+
+    // Large tick count completes in bounded steps and prunes completely.
+    assert decay_value(1_000_000i64, 999_999i64, 0xFFFF_FFFFu32) == 0i64
+    assert decay_value(1_000_000i64, 999_999i64, 1_000_000u32) == 0i64
+    assert decay_value(1_000_000i64, 999_999i64, 999_999u32) == 1i64
+
+    // Strict monotonicity at I64_MAX.
+    let cur: i64 = I64_MAX
+    let k: u32 = 0u32
+    while k < 16u32 {
+        let nxt: i64 = decay_value(cur, 999_999i64, 1u32)
+        assert nxt < cur && nxt > 0i64
+        cur = nxt
+        k += 1u32
+    }
+
+    // Out-of-range keep_ppm clamped; negative chunk mutation cannot reduce entity dose.
+    let rf: RadiationField = RadiationField.new()
+    RadiationField.emit(mut rf, 0i32, -3i32, 4i32, I64_MAX)
+    RadiationField.step_decay(mut rf, I64_MAX, 100u32)
+    assert RadiationField.get_chunk(rf, 0i32, -3i32, 4i32) == I64_MAX
+    let d_sat: i64 = RadiationField.expose_entity(mut rf, 1u64, 0i32, -3i32, 4i32, 72_000u32)
+    assert d_sat == I64_MAX
+    RadiationField.step_decay(mut rf, I64_MIN, 1u32)
+    assert RadiationField.chunk_count(rf) == 0u64
+
+    RadiationField.emit(mut rf, 0i32, 0i32, 0i32, 100i64)
+    rf.micro_sv_per_hr[0u64] = -500i64
+    assert RadiationField.expose_entity(mut rf, 1u64, 0i32, 0i32, 0i32, 72_000u32) == I64_MAX
+    assert RadiationField.expose_entity(mut rf, 2u64, 0i32, 0i32, 0i32, 72_000u32) == 0i64
+    RadiationField.step_decay(mut rf, 999_999i64, 1u32)
+    assert RadiationField.chunk_count(rf) == 0u64
+}
+
+test "zero_alloc_hot_paths_extended" {
+    let hg: HeatGrid = HeatGrid.with_capacity(2u64, 1u64)
+    let a: u32 = HeatGrid.add_node(mut hg, 1_000_000i64, 1i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    let b: u32 = HeatGrid.add_node(mut hg, 0i64, 1i64, 1i64, INSULATION_PERFECT, TEMP_AMBIENT_MK)
+    HeatGrid.add_link(mut hg, a, b, 100i64)
+    let ev: EvapTower = EvapTower.new(12u32, 350_000i64)
+    ev.input = 500_000i64
+    ev.heater_j_per_tick = 2_000i64
+    let rf: RadiationField = RadiationField.new()
+    RadiationField.emit(mut rf, 0i32, -1i32, 2i32, 100_000i64)
+    let _: i64 = RadiationField.expose_entity(mut rf, 7u64, 0i32, -1i32, 2i32, 10u32)
+    let ma: ChemicalMix = ChemicalMix.empty()
+    let _: i64 = ChemicalMix.insert(mut ma, 1u32, 50i64)
+    let _: i64 = ChemicalMix.insert(mut ma, 2u32, 50i64)
+    let mb: ChemicalMix = ChemicalMix.empty()
+    let _: i64 = ChemicalMix.insert(mut mb, 3u32, 25i64)
+    let out: i64 = zero_alloc_extended_step(mut hg, mut ev, mut rf, mut ma, mut mb)
+    assert out > 0i64
+}

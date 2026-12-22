@@ -119,6 +119,7 @@ pub fn FissionReactor.reset_scram(mut r: FissionReactor) {
 pub fn FissionReactor.step(mut r: FissionReactor) {
     r.last_burned = 0i64
     r.last_heated = 0i64
+    r.temp_mk = clamp_temp_mk(r.temp_mk)
     if r.melted_down {
         r.active = false
         r.scram = true
@@ -131,12 +132,13 @@ pub fn FissionReactor.step(mut r: FissionReactor) {
     let cap: i64 = max_i64(1i64, r.heat_capacity)
     if r.active && !r.scram {
         let max_burn: i64 = sat_mul_i64(r.fuel_assemblies.to_i64(), DROPLETS_PER_BUCKET)
-        let waste_space: i64 = max_i64(0i64, r.waste_cap - r.waste)
+        let cur_waste: i64 = max_i64(0i64, r.waste)
+        let waste_space: i64 = max_i64(0i64, sat_sub_i64(r.waste_cap, cur_waste))
         let target: i64 = max_i64(0i64, r.burn_rate_target)
         let burn: i64 = min_i64(target, min_i64(max_burn, min_i64(r.fuel, waste_space)))
         if burn > 0i64 {
             r.fuel -= burn
-            r.waste += burn
+            r.waste = cur_waste + burn
             r.last_burned = burn
             let gen_j: i64 = sat_mul_i64(burn, HEAT_PER_FUEL_J)
             let dt_gen: i64 = mul_div_i64(gen_j, 1_000i64, cap)
@@ -147,11 +149,12 @@ pub fn FissionReactor.step(mut r: FissionReactor) {
         let excess_mk: i64 = r.temp_mk - TEMP_BOIL_WATER_MK
         let excess_j: i64 = mul_div_i64(excess_mk, cap, 1_000i64)
         let enthalpy: i64 = if r.coolant_kind == COOLANT_SODIUM { SODIUM_ENTHALPY_J } else { WATER_ENTHALPY_J }
-        let heated_space: i64 = max_i64(0i64, r.heated_cap - r.heated_coolant)
+        let cur_heated: i64 = max_i64(0i64, r.heated_coolant)
+        let heated_space: i64 = max_i64(0i64, sat_sub_i64(r.heated_cap, cur_heated))
         let conv: i64 = min_i64(excess_j / enthalpy, min_i64(max_i64(0i64, r.coolant), heated_space))
         if conv > 0i64 {
             r.coolant -= conv
-            r.heated_coolant += conv
+            r.heated_coolant = cur_heated + conv
             r.last_heated = conv
             let rem_j: i64 = sat_mul_i64(conv, enthalpy)
             let dt_cool: i64 = mul_div_i64(rem_j, 1_000i64, cap)
@@ -162,7 +165,7 @@ pub fn FissionReactor.step(mut r: FissionReactor) {
         r.temp_mk -= (r.temp_mk - TEMP_AMBIENT_MK) / 10_000i64
     }
     if r.temp_mk > r.damage_temp_mk {
-        let dmg: i64 = max_i64(1i64, (r.temp_mk - r.damage_temp_mk) / 1_000i64)
+        let dmg: i64 = max_i64(1i64, sat_sub_i64(r.temp_mk, r.damage_temp_mk) / 1_000i64)
         r.damage_bps = min_i64(DAMAGE_MAX_BPS, sat_add_i64(r.damage_bps, dmg))
         if r.damage_bps >= DAMAGE_MAX_BPS {
             r.melted_down = true
@@ -242,22 +245,24 @@ pub fn Boiler.step(mut b: Boiler) {
     b.last_steam = 0i64
     b.last_sodium_cooled = 0i64
     let rate_lim: i64 = sat_mul_i64(max_i64(1i64, b.superheaters.to_i64()), 1_000_000i64)
-    let na_space: i64 = max_i64(0i64, b.cooled_sodium_cap - b.cooled_sodium)
+    let cur_cooled: i64 = max_i64(0i64, b.cooled_sodium)
+    let na_space: i64 = max_i64(0i64, sat_sub_i64(b.cooled_sodium_cap, cur_cooled))
     let na_used: i64 = min_i64(max_i64(0i64, b.superheated_sodium), min_i64(na_space, rate_lim))
     if na_used > 0i64 {
         b.superheated_sodium -= na_used
-        b.cooled_sodium += na_used
+        b.cooled_sodium = cur_cooled + na_used
         b.last_sodium_cooled = na_used
         b.stored_heat_j = sat_add_i64(b.stored_heat_j, sat_mul_i64(na_used, SODIUM_ENTHALPY_J))
     }
     let cap: i64 = max_i64(1i64, b.heat_capacity)
     let warm_j: i64 = mul_div_i64(TEMP_BOIL_WATER_MK - TEMP_AMBIENT_MK, cap, 1_000i64)
-    let avail_j: i64 = max_i64(0i64, b.stored_heat_j - warm_j)
-    let steam_space: i64 = max_i64(0i64, b.steam_cap - b.steam)
+    let avail_j: i64 = max_i64(0i64, sat_sub_i64(b.stored_heat_j, warm_j))
+    let cur_steam: i64 = max_i64(0i64, b.steam)
+    let steam_space: i64 = max_i64(0i64, sat_sub_i64(b.steam_cap, cur_steam))
     let boiled: i64 = min_i64(avail_j / WATER_ENTHALPY_J, min_i64(rate_lim, min_i64(max_i64(0i64, b.water), steam_space)))
     if boiled > 0i64 {
         b.water -= boiled
-        b.steam += boiled
+        b.steam = cur_steam + boiled
         b.last_steam = boiled
         b.stored_heat_j -= sat_mul_i64(boiled, WATER_ENTHALPY_J)
     }
@@ -329,7 +334,8 @@ pub fn Turbine.step(mut t: Turbine) -> i64 {
     let vent_flow: i64 = sat_mul_i64(t.vents.to_i64(), 100_000i64)
     let cond_flow: i64 = sat_mul_i64(t.condensers.to_i64(), 100_000i64)
     let base_flow: i64 = min_i64(disp_flow, vent_flow)
-    let water_space: i64 = max_i64(0i64, t.water_cap - t.condensed_water)
+    let cur_water: i64 = max_i64(0i64, t.condensed_water)
+    let water_space: i64 = max_i64(0i64, sat_sub_i64(t.water_cap, cur_water))
     let max_cond: i64 = min_i64(cond_flow, water_space)
     let flow_cap: i64 = if t.vent_excess { base_flow } else { min_i64(base_flow, max_cond) }
     let used: i64 = min_i64(max_i64(0i64, t.steam), flow_cap)
@@ -337,7 +343,7 @@ pub fn Turbine.step(mut t: Turbine) -> i64 {
         t.steam -= used
         t.last_steam_used = used
         let cond: i64 = min_i64(used, max_cond)
-        t.condensed_water += cond
+        t.condensed_water = cur_water + cond
         t.last_condensed = cond
     }
     let target_rpm: i64 = if t.blades > 0u32 && base_flow > 0i64 {
@@ -345,6 +351,7 @@ pub fn Turbine.step(mut t: Turbine) -> i64 {
     } else {
         0i64
     }
+    t.rpm = max_i64(0i64, min_i64(TURBINE_MAX_RPM, t.rpm))
     let diff: i64 = target_rpm - t.rpm
     let step_rpm: i64 = diff / 10i64
     if step_rpm == 0i64 && diff != 0i64 {
@@ -423,20 +430,22 @@ pub fn EvapTower.step(mut e: EvapTower) -> i64 {
     }
     e.height = h
     let amb: i64 = min_i64(EVAP_TEMP_MAX_MK, clamp_temp_mk(e.ambient_mk))
+    let cur_t: i64 = min_i64(EVAP_TEMP_MAX_MK, clamp_temp_mk(e.temp_mk))
     let heat_cap: i64 = sat_mul_i64(h.to_i64(), 1_000i64)
     let gain_mk: i64 = mul_div_i64(max_i64(0i64, e.heater_j_per_tick), 1_000i64, heat_cap)
-    let loss_mk: i64 = (e.temp_mk - amb) / 100i64
-    let next_t: i64 = sat_sub_i64(sat_add_i64(e.temp_mk, gain_mk), loss_mk)
+    let loss_mk: i64 = (cur_t - amb) / 100i64
+    let next_t: i64 = sat_sub_i64(sat_add_i64(cur_t, gain_mk), loss_mk)
     e.temp_mk = min_i64(EVAP_TEMP_MAX_MK, max_i64(TEMP_ZERO_MK, next_t))
     if e.temp_mk > TEMP_AMBIENT_MK {
         let r: i64 = max_i64(1i64, e.ratio)
         let rate_out: i64 = mul_div_i64(e.temp_mk - TEMP_AMBIENT_MK, h.to_i64(), 1_000i64)
-        let out_space: i64 = max_i64(0i64, e.output_cap - e.output)
+        let cur_out: i64 = max_i64(0i64, e.output)
+        let out_space: i64 = max_i64(0i64, sat_sub_i64(e.output_cap, cur_out))
         let max_from_in: i64 = max_i64(0i64, e.input) / r
         let produced: i64 = min_i64(rate_out, min_i64(out_space, max_from_in))
         if produced > 0i64 {
             e.input -= sat_mul_i64(produced, r)
-            e.output += produced
+            e.output = cur_out + produced
             e.last_output = produced
         }
     }

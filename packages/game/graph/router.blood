@@ -113,7 +113,7 @@ priv fn can_extract(ep: Endpoint) -> bool {
 }
 
 priv fn is_eligible_target(ext: Endpoint, ins: Endpoint) -> bool {
-    if !ins.enabled || !can_insert(ins) {
+    if !ins.enabled || !can_insert(ins) || ins.channel != ext.channel {
         return false
     }
     if !ext.self_feed && ins.node == ext.node && ins.face == ext.face {
@@ -125,6 +125,30 @@ priv fn is_eligible_target(ext: Endpoint, ins: Endpoint) -> bool {
 @overflow(wrap)
 priv fn advance_cursor_u32(v: u32) -> u32 {
     v + 1u32
+}
+
+priv fn gcd_u32(a_in: u32, b_in: u32) -> u32 {
+    let a: u32 = a_in
+    let b: u32 = b_in
+    while b != 0u32 {
+        let t: u32 = a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+priv fn lcm_u32_checked(a: u32, b: u32) -> u32 {
+    if a == 0u32 || b == 0u32 {
+        return 0u32
+    }
+    let g: u32 = gcd_u32(a, b)
+    let prod: u64 = (a / g).to_u64() * b.to_u64()
+    if prod > 0xFFFFFFFFu64 {
+        0u32
+    } else {
+        prod.to_u32()
+    }
 }
 
 /// Rebuilds the per-channel sorted insert tables in descending `priority` order with deterministic
@@ -180,15 +204,16 @@ pub fn ChannelRouter.rebuild(mut r: ChannelRouter) {
 ///    `round_robin == true` (skipping ineligible endpoints before computing the rotation offset).
 /// 4. `self_feed` suppression when `ext.self_feed == false` and `(node, face)` matches.
 ///
-/// Advances `rr_cursor[extract_idx]` by `1` whenever `round_robin` is enabled and at least one
-/// eligible target exists. Returns the number of target indices written.
+/// Advances `rr_cursor[extract_idx]` by `1` modulo the visited tiers' combined cycle length
+/// (wrapping cleanly on `u32` overflow) whenever `round_robin` is enabled and at least one
+/// target index is written. Returns the number of target indices written.
 pub fn ChannelRouter.plan_routes(
     mut r: ChannelRouter,
     extract_idx: u32,
     mut out_insert_indices: [u32],
 ) -> u32 {
     let eu: u64 = extract_idx.to_u64()
-    if eu >= r.endpoints.len() {
+    if eu >= r.endpoints.len() || eu >= r.rr_cursor.len() {
         return 0u32
     }
     let ext: Endpoint = r.endpoints[eu]
@@ -202,6 +227,7 @@ pub fn ChannelRouter.plan_routes(
     let written: u64 = 0u64
     let cursor: u32 = r.rr_cursor[eu]
     let total_eligible: u32 = 0u32
+    let rr_cycle: u32 = 1u32
 
     let tier_lo: u64 = ch_lo
     while tier_lo < ch_hi && written < cap {
@@ -261,6 +287,9 @@ pub fn ChannelRouter.plan_routes(
                     }
                     p2 += 1u64
                 }
+                if rr_cycle > 0u32 && elig > 1u32 {
+                    rr_cycle = lcm_u32_checked(rr_cycle, elig)
+                }
                 total_eligible += elig
             }
         }
@@ -268,7 +297,12 @@ pub fn ChannelRouter.plan_routes(
     }
 
     if ext.round_robin && total_eligible > 0u32 && written > 0u64 {
-        r.rr_cursor[eu] = advance_cursor_u32(cursor)
+        if rr_cycle > 0u32 {
+            let pos_in_cycle: u32 = cursor % rr_cycle
+            r.rr_cursor[eu] = if pos_in_cycle + 1u32 >= rr_cycle { 0u32 } else { pos_in_cycle + 1u32 }
+        } else {
+            r.rr_cursor[eu] = advance_cursor_u32(cursor)
+        }
     }
     written.to_u32()
 }
@@ -354,7 +388,11 @@ pub fn RedstoneNet.evaluate(mut rn: RedstoneNet, g: CsrGraph) {
     if cc > rn.comp_cap {
         RedstoneNet.ensure_capacity(mut rn, rn.node_cap, cc)
     }
-    let cap_u64: u64 = rn.comp_cap.to_u64()
+    let out_comps: u64 = rn.comp_out.len() / 16u64
+    let mask_comps: u64 = rn.comp_mask.len()
+    let cap_a: u64 = rn.comp_cap.to_u64()
+    let cap_b: u64 = if out_comps < mask_comps { out_comps } else { mask_comps }
+    let cap_u64: u64 = if cap_a < cap_b { cap_a } else { cap_b }
     let ci: u64 = 0u64
     while ci < cap_u64 {
         rn.comp_mask[ci] = 0u16
@@ -368,18 +406,20 @@ pub fn RedstoneNet.evaluate(mut rn: RedstoneNet, g: CsrGraph) {
     }
 
     let g_nodes: u64 = g.comp_id.len()
-    let r_nodes: u64 = rn.node_cap.to_u64()
+    let in_nodes: u64 = rn.inputs.len() / 16u64
+    let r_nodes: u64 = if rn.node_cap.to_u64() < in_nodes { rn.node_cap.to_u64() } else { in_nodes }
     let n: u64 = if g_nodes < r_nodes { g_nodes } else { r_nodes }
     let u: u64 = 0u64
     while u < n {
         let cid: u32 = g.comp_id[u]
-        if cid < cc {
+        if cid != COMP_NONE && cid < cc && cid.to_u64() < cap_u64 {
             let in_base: u64 = u * 16u64
             let out_base: u64 = cid.to_u64() * 16u64
             let mask: u16 = rn.comp_mask[cid.to_u64()]
             let ch: u64 = 0u64
             while ch < 16u64 {
-                let v: u8 = rn.inputs[in_base + ch]
+                let raw_v: u8 = rn.inputs[in_base + ch]
+                let v: u8 = if raw_v > REDSTONE_MAX { REDSTONE_MAX } else { raw_v }
                 if v > rn.comp_out[out_base + ch] {
                     rn.comp_out[out_base + ch] = v
                 }

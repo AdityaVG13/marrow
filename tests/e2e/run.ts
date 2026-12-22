@@ -55,6 +55,8 @@ const REPO_ROOT = resolve(E2E_DIR, "..", "..");
 const HOST_DIR = join(REPO_ROOT, "host");
 const HOST_BUILD = join(HOST_DIR, "build");
 const REPORT_PATH = join(E2E_DIR, "report.json");
+// Canonical Marrow 64-bit seed: ASCII "marrow" (0x6D6172726F77 = 120265299357559).
+const CANONICAL_SEED = 0x6d6172726f77;
 const TEMP_BASE =
   process.platform === "win32"
     ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
@@ -88,6 +90,74 @@ function findJavac(javaExe: string | null): string | null {
   return existsSync(jc) ? jc : null;
 }
 
+function buildSubprocessEnv(
+  extra?: Record<string, string | undefined>
+): Record<string, string | undefined> {
+  return {
+    ...process.env,
+    ...extra,
+    ALSOFT_DRIVERS: extra?.ALSOFT_DRIVERS || "null",
+  };
+}
+
+function parseSeed(raw: string): number {
+  const cleaned = raw.trim().replace(/_/g, "");
+  let parsed: number;
+  if (/^0x[0-9a-f]+$/i.test(cleaned)) {
+    parsed = Number.parseInt(cleaned.slice(2), 16);
+  } else if (/^\d+$/.test(cleaned)) {
+    parsed = Number.parseInt(cleaned, 10);
+  } else {
+    throw new Error(`Invalid --seed value: ${raw}`);
+  }
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new Error(
+      `Seed out of safe integer range [0, ${Number.MAX_SAFE_INTEGER}]: ${raw}`
+    );
+  }
+  return parsed;
+}
+
+function formatSeedHex(seed: number): string {
+  return `0x${seed.toString(16).toUpperCase()}`;
+}
+
+function nextArg(args: string[], index: number, flag: string): string {
+  const val = args[index + 1];
+  if (val === undefined) {
+    throw new Error(`Missing value for ${flag}`);
+  }
+  return val;
+}
+
+function printUsage(): void {
+  console.log(
+    [
+      "usage: bun tests/e2e/run.ts [options]",
+      "",
+      "options:",
+      "  --tier <tier>           fast | full | unit | props | host | native | mc (default: fast)",
+      "  --versions <list>       comma-separated MC versions (default: 26.1.2,1.21.1)",
+      "  --headless              run Minecraft headlessly (default)",
+      "  --no-headless           run Minecraft with a visible window",
+      "  --update-snapshots      record new golden PNGs under tests/e2e/snapshots/",
+      "  --threshold <mae>       max normalized RGBA MAE in [0, 1] (default: 0.015)",
+      `  --seed <N|0xHEX>        PRNG/world seed (default: ${formatSeedHex(CANONICAL_SEED)} / ${CANONICAL_SEED})`,
+      "  --cases <n>             property test case count (min: 12, default: 260)",
+      "  --require-runtime       fail instead of reporting pending_runtime",
+      "  --require-cli           fail instead of reporting pending_cli",
+      "  --strict-workspace      fail on check-refused Blood tests (default in full)",
+      "  --marrow-dll <path>     override marrow native library path (alias: --dll)",
+      "  --marrow-exe <path>     override marrow CLI executable path",
+      "  --clot <path>           override fused .clot pack path",
+      "  --keep-temp             retain isolated temp directories",
+      "  --dry-run               resolve MC launch plan without launching",
+      "  --json                  print JSON report to stdout",
+      "  -h, --help              show this help",
+    ].join("\n")
+  );
+}
+
 function runCmd(
   cmd: string[],
   opts?: { cwd?: string; env?: Record<string, string | undefined>; timeoutMs?: number }
@@ -95,7 +165,7 @@ function runCmd(
   const t0 = performance.now();
   const proc = Bun.spawnSync(cmd, {
     cwd: opts?.cwd,
-    env: opts?.env ? { ...process.env, ...opts.env } : process.env,
+    env: buildSubprocessEnv(opts?.env),
     stdout: "pipe",
     stderr: "pipe",
     timeout: opts?.timeoutMs ?? 180_000,
@@ -597,7 +667,7 @@ function runNativeFfi(opts: {
 }
 
 function fmtCell(v: number | null, suffix = ""): string {
-  return v === null ? "—" : `${v}${suffix}`;
+  return v === null ? "-" : `${v}${suffix}`;
 }
 
 function printMarkdown(rows: ReportRow[]): void {
@@ -605,7 +675,7 @@ function printMarkdown(rows: ReportRow[]): void {
   console.log("|---|---|---|---:|---:|---:|---:|---|");
   for (const r of rows) {
     console.log(
-      `| ${r.version} | ${r.scenario} | ${r.status} | ${fmtCell(r.boot_ms)} | ${fmtCell(r.fps)} | ${fmtCell(r.traps)} | ${r.mae_pct === null ? "—" : `${r.mae_pct.toFixed(4)}%`} | ${r.diff_path ?? "—"} |`
+      `| ${r.version} | ${r.scenario} | ${r.status} | ${fmtCell(r.boot_ms)} | ${fmtCell(r.fps)} | ${fmtCell(r.traps)} | ${r.mae_pct === null ? "-" : `${r.mae_pct.toFixed(4)}%`} | ${r.diff_path ?? "-"} |`
     );
   }
   console.log("");
@@ -621,7 +691,7 @@ async function main(): Promise<void> {
   let headless = true;
   let updateSnapshots = false;
   let threshold = DEFAULT_THRESHOLD;
-  let seed = 20261222;
+  let seed = CANONICAL_SEED;
   let cases = 260;
   let requireRuntime = false;
   let requireCli = false;
@@ -635,26 +705,41 @@ async function main(): Promise<void> {
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i]!;
-    if (a === "--tier" && args[i + 1]) {
-      const t = args[++i] as Tier;
+    if (a === "-h" || a === "--help") {
+      printUsage();
+      process.exit(0);
+    } else if (a === "--tier") {
+      const t = nextArg(args, i++, a) as Tier;
       if (["fast", "full", "unit", "props", "host", "native", "mc"].includes(t)) tier = t;
       else throw new Error(`Unknown tier: ${t}`);
-    } else if (a === "--versions" && args[i + 1]) versions = parseVersions(args[++i]!);
+    } else if (a === "--versions") versions = parseVersions(nextArg(args, i++, a));
     else if (a === "--headless") headless = true;
     else if (a === "--no-headless") headless = false;
     else if (a === "--update-snapshots") updateSnapshots = true;
-    else if (a === "--threshold" && args[i + 1]) threshold = Number(args[++i]!);
-    else if (a === "--seed" && args[i + 1]) seed = Number.parseInt(args[++i]!, 10) >>> 0;
-    else if (a === "--cases" && args[i + 1]) cases = Math.max(12, Number.parseInt(args[++i]!, 10) || 260);
-    else if (a === "--require-runtime") requireRuntime = true;
+    else if (a === "--threshold") {
+      const raw = nextArg(args, i++, a);
+      const parsed = Number(raw);
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+        throw new Error(`Invalid --threshold value (expected [0, 1]): ${raw}`);
+      }
+      threshold = parsed;
+    } else if (a === "--seed") seed = parseSeed(nextArg(args, i++, a));
+    else if (a === "--cases") {
+      const raw = nextArg(args, i++, a);
+      if (!/^\d+$/.test(raw.trim())) {
+        throw new Error(`Invalid --cases value: ${raw}`);
+      }
+      cases = Math.max(12, Number.parseInt(raw.trim(), 10));
+    } else if (a === "--require-runtime") requireRuntime = true;
     else if (a === "--require-cli") requireCli = true;
     else if (a === "--strict-workspace") strictWorkspace = true;
-    else if ((a === "--marrow-dll" || a === "--dll") && args[i + 1]) marrowDllArg = args[++i]!;
-    else if (a === "--marrow-exe" && args[i + 1]) marrowExeArg = args[++i]!;
-    else if (a === "--clot" && args[i + 1]) clotArg = args[++i]!;
+    else if (a === "--marrow-dll" || a === "--dll") marrowDllArg = nextArg(args, i++, a);
+    else if (a === "--marrow-exe") marrowExeArg = nextArg(args, i++, a);
+    else if (a === "--clot") clotArg = nextArg(args, i++, a);
     else if (a === "--keep-temp") keepTemp = true;
     else if (a === "--dry-run") dryRunMc = true;
     else if (a === "--json") asJson = true;
+    else throw new Error(`Unknown argument: ${a}`);
   }
 
   mkdirSync(TEMP_BASE, { recursive: true });
@@ -674,8 +759,20 @@ async function main(): Promise<void> {
     rows.push(...runUnitSuites(strictWorkspace || tier === "full"));
   }
 
+  if (headless && !process.env.MARROW_CAPTURE_AUDIO) {
+    process.env.ALSOFT_DRIVERS = "null";
+  }
+
   if (want("props")) {
-    const propReport = runPropSuite({ seed, cases, requireCli, marrowExe, keepTemp });
+    const prevAlsoft = process.env.ALSOFT_DRIVERS;
+    process.env.ALSOFT_DRIVERS = "null";
+    let propReport: ReturnType<typeof runPropSuite>;
+    try {
+      propReport = runPropSuite({ seed, cases, requireCli, marrowExe, keepTemp });
+    } finally {
+      if (prevAlsoft === undefined) delete process.env.ALSOFT_DRIVERS;
+      else process.env.ALSOFT_DRIVERS = prevAlsoft;
+    }
     for (const c of propReport.checks) {
       rows.push({
         version: "core",
@@ -775,11 +872,13 @@ async function main(): Promise<void> {
     skipped: rows.filter((r) => r.status === "skipped").length,
   };
 
+  const seedHex = formatSeedHex(seed);
   const report = {
     schema_version: 1,
     timestamp: new Date().toISOString(),
     tier,
     seed,
+    seed_hex: seedHex,
     cases,
     platform: process.platform,
     arch: process.arch,
@@ -800,7 +899,7 @@ async function main(): Promise<void> {
   if (asJson) {
     console.log(JSON.stringify(report, null, 2));
   } else {
-    console.log(`## Marrow E2E Report (tier: ${tier})`);
+    console.log(`## Marrow E2E Report (tier: ${tier}, seed: ${seedHex})`);
     console.log(
       `pass=${summary.pass} fail=${summary.fail} dry_run=${summary.dry_run} pending_runtime=${summary.pending_runtime} pending_cli=${summary.pending_cli} pending_wave=${summary.pending_wave} skipped=${summary.skipped} | report=${basename(REPORT_PATH)}\n`
     );
@@ -810,4 +909,12 @@ async function main(): Promise<void> {
   process.exit(summary.fail === 0 ? 0 : 1);
 }
 
-await main();
+main().catch((err) => {
+  const message = err instanceof Error ? err.message : String(err);
+  if (process.argv.includes("--json")) {
+    console.log(JSON.stringify({ ok: false, error: message }));
+  } else {
+    console.error(`[e2e] ERROR: ${message}`);
+  }
+  process.exit(2);
+});

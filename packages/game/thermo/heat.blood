@@ -95,8 +95,12 @@ pub fn HeatGrid.add_link(mut g: HeatGrid, a: u32, b: u32, conductance: i64) {
     g.edge_a.push(a)
     g.edge_b.push(b)
     g.edge_conductance.push(max_i64(0i64, conductance))
-    g.degree[ia] = g.degree[ia] + 1u32
-    g.degree[ib] = g.degree[ib] + 1u32
+    if g.degree[ia] < 0xFFFF_FFFFu32 {
+        g.degree[ia] = g.degree[ia] + 1u32
+    }
+    if g.degree[ib] < 0xFFFF_FFFFu32 {
+        g.degree[ib] = g.degree[ib] + 1u32
+    }
 }
 
 /// Queues `joules` of heat into node `idx` (negative values remove heat).
@@ -118,22 +122,57 @@ pub fn HeatGrid.set_temp_mk(mut g: HeatGrid, idx: u32, temp_mk: i64) {
     g.rem_mj[i] = 0i64
 }
 
-priv fn effective_cap_u64(ca: u64, cb: u64) -> u64 {
-    let sum: u64 = if cb > U64_MAX - ca {
-        return min_u64(ca, cb)
+priv fn eq_flow_u64(abs_dt: u64, ca: u64, cb: u64, d_max: u64) -> u64 {
+    let lo_c: u64 = if ca < cb { ca } else { cb }
+    let hi_c: u64 = if ca < cb { cb } else { ca }
+    let sum: u64 = lo_c + hi_c
+    // Multiply abs_dt before dividing when lo_c is small so ca = cb = 1 J/K does not truncate to 0.
+    let total_j: u64 = if lo_c <= 1_000_000_000u64 && abs_dt <= 1_000_000_000u64 {
+        mul_div_u64(abs_dt * lo_c, hi_c, sum) / 1_000u64
     } else {
-        ca + cb
+        let c_eff: u64 = mul_div_u64(lo_c, hi_c, sum)
+        mul_div_u64(abs_dt, c_eff, 1_000u64)
     }
-    mul_div_u64(ca, cb, sum)
+    total_j / d_max
+}
+
+priv fn ceil_headroom_j(t_dst: i64, rem_dst: u64, cap_dst: u64, d_dst: u64) -> u64 {
+    if t_dst >= TEMP_MAX_MK {
+        return 0u64
+    }
+    let gap: u64 = (TEMP_MAX_MK - t_dst).to_u64()
+    let headroom_mj: U128 = add_u128_u64(mul_u64_wide(gap - 1u64, cap_dst), cap_dst - rem_dst)
+    let q_hi: u64 = headroom_mj.hi / 1_000u64
+    if q_hi > 0u64 {
+        U64_MAX / d_dst
+    } else {
+        let dm: DivModU64 = div_mod_u128_u64(headroom_mj, 1_000u64)
+        dm.q / d_dst
+    }
+}
+
+priv fn clamp_transfer_i64(mag: i64, src_delta: i64, dst_delta: i64) -> i64 {
+    let max_sub: i64 = if src_delta >= 0i64 { I64_MAX } else { src_delta - I64_MIN }
+    let max_add: i64 = if dst_delta <= 0i64 { I64_MAX } else { I64_MAX - dst_delta }
+    min_i64(mag, min_i64(max_sub, max_add))
 }
 
 priv fn apply_node_delta(mut g: HeatGrid, i: u64, dj: i64) {
+    let cap: u64 = max_i64(1i64, g.capacity_j_per_k[i]).to_u64()
+    let raw_t: i64 = g.temp_mk[i]
+    let cur_t: i64 = clamp_temp_mk(raw_t)
+    let cur_rem: u64 = if raw_t != cur_t {
+        g.temp_mk[i] = cur_t
+        g.rem_mj[i] = 0i64
+        0u64
+    } else {
+        let clamped_rem: u64 = min_u64(max_i64(0i64, g.rem_mj[i]).to_u64(), cap - 1u64)
+        g.rem_mj[i] = clamped_rem.to_i64()
+        clamped_rem
+    }
     if dj == 0i64 {
         return
     }
-    let cap: u64 = g.capacity_j_per_k[i].to_u64()
-    let cur_t: i64 = g.temp_mk[i]
-    let cur_rem: u64 = g.rem_mj[i].to_u64()
     if dj > 0i64 {
         let total_mj: U128 = add_u128_u64(mul_u64_wide(dj.to_u64(), 1_000u64), cur_rem)
         let dm: DivModU64 = div_mod_u128_u64(total_mj, cap)
@@ -173,7 +212,7 @@ priv fn apply_node_delta(mut g: HeatGrid, i: u64, dj: i64) {
 /// so stiff nodes never overshoot equilibrium or drop below `TEMP_ZERO_MK`.
 pub fn HeatGrid.step(mut g: HeatGrid, ticks: u32) {
     let n: u64 = g.temp_mk.len()
-    let m: u64 = g.edge_a.len()
+    let m: u64 = min_u64(g.edge_a.len(), min_u64(g.edge_b.len(), g.edge_conductance.len()))
     let tick: u32 = 0u32
     while tick < ticks {
         let e: u64 = 0u64
@@ -182,24 +221,59 @@ pub fn HeatGrid.step(mut g: HeatGrid, ticks: u32) {
             if cond > 0i64 {
                 let ia: u64 = g.edge_a[e].to_u64()
                 let ib: u64 = g.edge_b[e].to_u64()
-                let dt: i64 = g.temp_mk[ia] - g.temp_mk[ib]
-                if dt != 0i64 {
-                    let abs_dt: u64 = abs_i64_u64(dt)
-                    let r_pair: i64 = sat_add_i64(g.inv_conduction[ia], g.inv_conduction[ib])
-                    let denom: i64 = sat_mul_i64(r_pair, 1_000i64)
-                    let raw: u64 = mul_div_u64(abs_dt, cond.to_u64(), denom.to_u64())
-                    if raw > 0u64 {
-                        let da: u64 = g.degree[ia].to_u64() + (if g.insulation[ia] < INSULATION_PERFECT { 1u64 } else { 0u64 })
-                        let db: u64 = g.degree[ib].to_u64() + (if g.insulation[ib] < INSULATION_PERFECT { 1u64 } else { 0u64 })
-                        let d_max: u64 = if da > db { da } else { db }
-                        let c_eff: u64 = effective_cap_u64(g.capacity_j_per_k[ia].to_u64(), g.capacity_j_per_k[ib].to_u64())
-                        let eq_j: u64 = mul_div_u64(abs_dt, c_eff, 1_000u64) / d_max
-                        let mag_u: u64 = min_u64(raw, min_u64(eq_j, I64_MAX_U64))
-                        let mag: i64 = mag_u.to_i64()
-                        if mag > 0i64 {
-                            let flow: i64 = if dt > 0i64 { mag } else { -mag }
-                            g.delta_j[ia] = sat_sub_i64(g.delta_j[ia], flow)
-                            g.delta_j[ib] = sat_add_i64(g.delta_j[ib], flow)
+                if ia < n && ib < n && ia != ib {
+                    let ta: i64 = clamp_temp_mk(g.temp_mk[ia])
+                    let tb: i64 = clamp_temp_mk(g.temp_mk[ib])
+                    let dt: i64 = ta - tb
+                    if dt != 0i64 {
+                        let abs_dt: u64 = abs_i64_u64(dt)
+                        let inv_a: i64 = max_i64(1i64, g.inv_conduction[ia])
+                        let inv_b: i64 = max_i64(1i64, g.inv_conduction[ib])
+                        let r_pair: i64 = sat_add_i64(inv_a, inv_b)
+                        let denom: i64 = sat_mul_i64(r_pair, 1_000i64)
+                        let raw: u64 = mul_div_u64(abs_dt, cond.to_u64(), denom.to_u64())
+                        if raw > 0u64 {
+                            let ins_a: i64 = max_i64(0i64, g.insulation[ia])
+                            let ins_b: i64 = max_i64(0i64, g.insulation[ib])
+                            let da: u64 = g.degree[ia].to_u64() + (if ins_a < INSULATION_PERFECT { 1u64 } else { 0u64 })
+                            let db: u64 = g.degree[ib].to_u64() + (if ins_b < INSULATION_PERFECT { 1u64 } else { 0u64 })
+                            let d_max: u64 = if da > db { da } else { db }
+                            if d_max == 0u64 {
+                                d_max = 1u64
+                            }
+                            let cap_a: u64 = max_i64(1i64, g.capacity_j_per_k[ia]).to_u64()
+                            let cap_b: u64 = max_i64(1i64, g.capacity_j_per_k[ib]).to_u64()
+                            let eq_j: u64 = eq_flow_u64(abs_dt, cap_a, cap_b, d_max)
+                            // When the hotter node sits at TEMP_MAX_MK, also bound inflow by the
+                            // receiver's exact headroom so its sub-mK remainder is never clipped.
+                            if dt > 0i64 && ta == TEMP_MAX_MK {
+                                let rem_b: u64 = if g.temp_mk[ib] == tb {
+                                    min_u64(max_i64(0i64, g.rem_mj[ib]).to_u64(), cap_b - 1u64)
+                                } else {
+                                    0u64
+                                }
+                                eq_j = min_u64(eq_j, ceil_headroom_j(tb, rem_b, cap_b, d_max))
+                            } else if dt < 0i64 && tb == TEMP_MAX_MK {
+                                let rem_a: u64 = if g.temp_mk[ia] == ta {
+                                    min_u64(max_i64(0i64, g.rem_mj[ia]).to_u64(), cap_a - 1u64)
+                                } else {
+                                    0u64
+                                }
+                                eq_j = min_u64(eq_j, ceil_headroom_j(ta, rem_a, cap_a, d_max))
+                            }
+                            let mag_u: u64 = min_u64(raw, min_u64(eq_j, I64_MAX_U64))
+                            let mag: i64 = mag_u.to_i64()
+                            if mag > 0i64 {
+                                if dt > 0i64 {
+                                    let moved: i64 = clamp_transfer_i64(mag, g.delta_j[ia], g.delta_j[ib])
+                                    g.delta_j[ia] = g.delta_j[ia] - moved
+                                    g.delta_j[ib] = g.delta_j[ib] + moved
+                                } else {
+                                    let moved: i64 = clamp_transfer_i64(mag, g.delta_j[ib], g.delta_j[ia])
+                                    g.delta_j[ib] = g.delta_j[ib] - moved
+                                    g.delta_j[ia] = g.delta_j[ia] + moved
+                                }
+                            }
                         }
                     }
                 }
@@ -208,16 +282,20 @@ pub fn HeatGrid.step(mut g: HeatGrid, ticks: u32) {
         }
         let i: u64 = 0u64
         while i < n {
-            let ins: i64 = g.insulation[i]
+            let ins: i64 = max_i64(0i64, g.insulation[i])
             if ins < INSULATION_PERFECT {
-                let dt_amb: i64 = g.temp_mk[i] - g.ambient_mk[i]
+                let ti: i64 = clamp_temp_mk(g.temp_mk[i])
+                let amb: i64 = clamp_temp_mk(g.ambient_mk[i])
+                let dt_amb: i64 = ti - amb
                 if dt_amb != 0i64 {
                     let abs_dt: u64 = abs_i64_u64(dt_amb)
-                    let denom: i64 = sat_add_i64(g.inv_conduction[i], ins)
+                    let inv: i64 = max_i64(1i64, g.inv_conduction[i])
+                    let denom: i64 = sat_add_i64(inv, ins)
                     let raw: u64 = abs_dt / denom.to_u64()
                     if raw > 0u64 {
                         let d_eff: u64 = g.degree[i].to_u64() + 1u64
-                        let eq_j: u64 = mul_div_u64(abs_dt, g.capacity_j_per_k[i].to_u64(), 1_000u64) / d_eff
+                        let cap: u64 = max_i64(1i64, g.capacity_j_per_k[i]).to_u64()
+                        let eq_j: u64 = mul_div_u64(abs_dt, cap, 1_000u64) / d_eff
                         let mag: i64 = min_u64(raw, min_u64(eq_j, I64_MAX_U64)).to_i64()
                         if mag > 0i64 {
                             let loss: i64 = if dt_amb > 0i64 { mag } else { -mag }
@@ -238,25 +316,45 @@ pub fn HeatGrid.step(mut g: HeatGrid, ticks: u32) {
 /// Returns total thermal energy across all nodes (including pending `delta_j`) in Joules.
 pub fn HeatGrid.total_energy_j(g: HeatGrid) -> i64 {
     let n: u64 = g.temp_mk.len()
-    let total_j: i64 = 0i64
+    let pos_j: U128 = U128 { hi: 0u64, lo: 0u64 }
+    let neg_j: U128 = U128 { hi: 0u64, lo: 0u64 }
     let carry_mj: u64 = 0u64
     let i: u64 = 0u64
     while i < n {
-        let t: u64 = g.temp_mk[i].to_u64()
-        let c: u64 = g.capacity_j_per_k[i].to_u64()
-        let rem: u64 = g.rem_mj[i].to_u64()
+        let t: u64 = clamp_temp_mk(g.temp_mk[i]).to_u64()
+        let c: u64 = max_i64(1i64, g.capacity_j_per_k[i]).to_u64()
+        let rem: u64 = min_u64(max_i64(0i64, g.rem_mj[i]).to_u64(), c - 1u64)
         let total_mj: U128 = add_u128_u64(mul_u64_wide(t, c), rem)
-        let dm: DivModU64 = div_mod_u128_u64(total_mj, 1_000u64)
-        let node_j: i64 = if dm.q >= I64_MAX_U64 { I64_MAX } else { dm.q.to_i64() }
-        total_j = sat_add_i64(total_j, node_j)
-        total_j = sat_add_i64(total_j, g.delta_j[i])
+        let q_hi: u64 = total_mj.hi / 1_000u64
+        let r_hi: u64 = total_mj.hi % 1_000u64
+        let dm: DivModU64 = div_mod_u128_u64(U128 { hi: r_hi, lo: total_mj.lo }, 1_000u64)
+        pos_j = add_u128(pos_j, U128 { hi: q_hi, lo: dm.q })
         carry_mj += dm.r
         if carry_mj >= 1_000u64 {
-            let extra: u64 = carry_mj / 1_000u64
+            pos_j = add_u128_u64(pos_j, carry_mj / 1_000u64)
             carry_mj = carry_mj % 1_000u64
-            total_j = sat_add_i64(total_j, extra.to_i64())
+        }
+        let dj: i64 = g.delta_j[i]
+        if dj > 0i64 {
+            pos_j = add_u128_u64(pos_j, dj.to_u64())
+        } else if dj < 0i64 {
+            neg_j = add_u128_u64(neg_j, abs_i64_u64(dj))
         }
         i += 1u64
     }
-    total_j
+    if ge_u128(pos_j, neg_j) {
+        let diff: U128 = sub_u128(pos_j, neg_j)
+        if diff.hi > 0u64 || diff.lo >= I64_MAX_U64 {
+            I64_MAX
+        } else {
+            diff.lo.to_i64()
+        }
+    } else {
+        let diff: U128 = sub_u128(neg_j, pos_j)
+        if diff.hi > 0u64 || diff.lo >= U64_SIGN_BIT {
+            I64_MIN
+        } else {
+            -(diff.lo.to_i64())
+        }
+    }
 }

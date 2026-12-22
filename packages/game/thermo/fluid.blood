@@ -101,10 +101,11 @@ pub fn FluidPool.insert(mut p: FluidPool, idx: u32, fluid_id: u32, amount: i64) 
     if p.amount[i] > 0i64 && p.fluid_id[i] != fluid_id {
         return 0i64
     }
-    let space: i64 = max_i64(0i64, p.capacity[i] - p.amount[i])
+    let cur_amt: i64 = max_i64(0i64, p.amount[i])
+    let space: i64 = max_i64(0i64, sat_sub_i64(p.capacity[i], cur_amt))
     let moved: i64 = min_i64(amount, space)
     if moved > 0i64 {
-        p.amount[i] = p.amount[i] + moved
+        p.amount[i] = cur_amt + moved
         p.fluid_id[i] = fluid_id
     }
     moved
@@ -142,8 +143,8 @@ pub fn FluidPool.equalize_pair(mut p: FluidPool, a: u32, b: u32, max_rate: i64) 
     if ca <= 0i64 || cb <= 0i64 {
         return 0i64
     }
-    let aa: i64 = p.amount[ia]
-    let ab: i64 = p.amount[ib]
+    let aa: i64 = max_i64(0i64, p.amount[ia])
+    let ab: i64 = max_i64(0i64, p.amount[ib])
     let fa: u32 = if aa > 0i64 { p.fluid_id[ia] } else { FLUID_EMPTY }
     let fb: u32 = if ab > 0i64 { p.fluid_id[ib] } else { FLUID_EMPTY }
     if fa == FLUID_EMPTY && fb == FLUID_EMPTY {
@@ -159,7 +160,7 @@ pub fn FluidPool.equalize_pair(mut p: FluidPool, a: u32, b: u32, max_rate: i64) 
     }
     let total_u: u64 = aa.to_u64() + ab.to_u64()
     let cap_u: u64 = ca.to_u64() + cb.to_u64()
-    let target_a: i64 = mul_div_u64(total_u, ca.to_u64(), cap_u).to_i64()
+    let target_a: i64 = min_u64(mul_div_u64(total_u, ca.to_u64(), cap_u), ca.to_u64()).to_i64()
     if aa > target_a {
         let moved: i64 = min_i64(aa - target_a, min_i64(lim, min_i64(aa, cb - ab)))
         if moved <= 0i64 {
@@ -269,9 +270,10 @@ pub fn ChemicalMix.insert(mut m: ChemicalMix, species_id: u32, amount: i64) -> i
     let i: u64 = 0u64
     while i < CHEM_SLOTS {
         if m.ids[i] == species_id {
-            let space: i64 = I64_MAX - m.amounts[i]
+            let cur: i64 = max_i64(0i64, m.amounts[i])
+            let space: i64 = I64_MAX - cur
             let add: i64 = min_i64(amount, space)
-            m.amounts[i] = m.amounts[i] + add
+            m.amounts[i] = cur + add
             return add
         }
         if free == CHEM_SLOTS && m.ids[i] == FLUID_EMPTY {
@@ -296,6 +298,11 @@ pub fn ChemicalMix.extract(mut m: ChemicalMix, species_id: u32, amount: i64) -> 
     let i: u64 = 0u64
     while i < CHEM_SLOTS {
         if m.ids[i] == species_id {
+            if m.amounts[i] <= 0i64 {
+                m.amounts[i] = 0i64
+                m.ids[i] = FLUID_EMPTY
+                return 0i64
+            }
             let take: i64 = min_i64(amount, m.amounts[i])
             m.amounts[i] = m.amounts[i] - take
             if m.amounts[i] == 0i64 {
@@ -363,7 +370,8 @@ pub fn ChemicalMix.phase_change(
     let avail: i64 = m.amounts[from_idx]
     let want: i64 = min_i64(avail, max_amount)
     if to_idx < CHEM_SLOTS {
-        let space: i64 = I64_MAX - m.amounts[to_idx]
+        let cur_to: i64 = max_i64(0i64, m.amounts[to_idx])
+        let space: i64 = I64_MAX - cur_to
         want = min_i64(want, space)
         if want <= 0i64 {
             return 0i64
@@ -372,7 +380,7 @@ pub fn ChemicalMix.phase_change(
         if m.amounts[from_idx] == 0i64 {
             m.ids[from_idx] = FLUID_EMPTY
         }
-        m.amounts[to_idx] = m.amounts[to_idx] + want
+        m.amounts[to_idx] = cur_to + want
         want
     } else if want == avail {
         m.ids[from_idx] = to_id
@@ -400,13 +408,33 @@ priv fn pop_u64(mut v: Vec<u64>) {
 }
 
 priv fn decay_value(val: i64, keep_ppm: i64, ticks: u32) -> i64 {
-    let cur: i64 = val
-    let t: u32 = 0u32
-    while t < ticks && cur > 0i64 {
-        cur = mul_div_i64(cur, keep_ppm, RAD_SCALE_PPM)
-        t += 1u32
+    if val <= 0i64 {
+        return 0i64
     }
-    cur
+    if ticks == 0u32 || keep_ppm >= RAD_SCALE_PPM {
+        return val
+    }
+    if keep_ppm <= 0i64 {
+        return 0i64
+    }
+    let cur: u64 = val.to_u64()
+    let kp: u64 = keep_ppm.to_u64()
+    let scale: u64 = RAD_SCALE_PPM.to_u64()
+    let loss: u64 = scale - kp
+    let rem: u64 = ticks.to_u64()
+    while rem > 0u64 && cur > 0u64 {
+        let next: u64 = mul_div_u64(cur, kp, scale)
+        if rem == 1u64 {
+            return next.to_i64()
+        }
+        let drop: u64 = cur - next
+        let min_x: u64 = mul_div_u64(drop - 1u64, scale, loss) + 1u64
+        let run: u64 = (cur - min_x) / drop + 1u64
+        let take: u64 = min_u64(rem, run)
+        cur = cur - take * drop
+        rem = rem - take
+    }
+    cur.to_i64()
 }
 
 /// Sparse per-chunk radiation field and entity dose accumulator.
@@ -512,7 +540,7 @@ pub fn RadiationField.expose_entity(
     cz: i32,
     ticks: u32,
 ) -> i64 {
-    let rate: i64 = RadiationField.get_chunk(f, dim, cx, cz)
+    let rate: i64 = max_i64(0i64, RadiationField.get_chunk(f, dim, cx, cz))
     let add_nsv: i64 = mul_div_i64(rate, sat_mul_i64(ticks.to_i64(), 1_000i64), TICKS_PER_HOUR)
     let i: u64 = 0u64
     let n: u64 = f.entity_id.len()

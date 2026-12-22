@@ -12,9 +12,17 @@
  *   bun tests/e2e/snapshot.ts info <file.png>
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { deflateSync, inflateSync } from "node:zlib";
 
 export interface RgbaImage {
@@ -56,10 +64,246 @@ export interface SnapshotDiff {
 export const DEFAULT_THRESHOLD = 0.015;
 export const DEFAULT_AMPLIFY = 5;
 
-export const DEFAULT_DIFF_DIR =
+const E2E_DIR = dirname(resolve(import.meta.path));
+const REPO_ROOT = resolve(E2E_DIR, "..", "..");
+const TEMP_BASE =
   process.platform === "win32"
-    ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode\\marrow-e2e-diffs"
-    : join(tmpdir(), "opencode", "marrow-e2e-diffs");
+    ? "C:\\Users\\Lukem\\AppData\\Local\\Temp\\opencode"
+    : join(tmpdir(), "opencode");
+
+export const DEFAULT_DIFF_DIR = join(TEMP_BASE, "marrow-e2e-diffs");
+
+const MAX_PNG_DIM = 32768;
+const MAX_PNG_PIXELS = 64_000_000;
+const MAX_IDAT_BYTES = 128 * 1024 * 1024;
+
+function normalizeForCompare(p: string): string {
+  const r = resolve(p);
+  return process.platform === "win32" ? r.toLowerCase() : r;
+}
+
+function isWithinDir(candidate: string, root: string, allowEqual = false): boolean {
+  const c = normalizeForCompare(candidate);
+  const r = normalizeForCompare(root);
+  if (c === r) return allowEqual;
+  const rel = relative(r, c);
+  return rel.length > 0 && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function canonicalizeExisting(target: string, label: string): string {
+  const resolved = resolve(target);
+  const tail: string[] = [];
+  let cur = resolved;
+  while (true) {
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        // Throws ENOENT for dangling symlinks so callers never traverse or create through them.
+        const real = realpathSync(cur);
+        return tail.length === 0 ? real : join(real, ...tail.reverse());
+      }
+      const realBase = realpathSync(cur);
+      return tail.length === 0 ? realBase : join(realBase, ...tail.reverse());
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code === "ENOENT") {
+        // Distinguish a dangling symlink at `cur` from a merely missing path component.
+        let isDanglingLink = false;
+        try {
+          isDanglingLink = lstatSync(cur).isSymbolicLink();
+        } catch {
+          isDanglingLink = false;
+        }
+        if (isDanglingLink) {
+          throw new Error(`Dangling symlink rejected in ${label}: '${target}'`);
+        }
+        const parent = dirname(cur);
+        if (parent === cur) return resolved;
+        tail.push(basename(cur));
+        cur = parent;
+        continue;
+      }
+      throw new Error(
+        `Cannot resolve ${label} '${target}': ${code ?? (err instanceof Error ? err.message : String(err))}`
+      );
+    }
+  }
+}
+
+function assertNoTraversalSyntax(rawPath: string, label: string): string {
+  if (typeof rawPath !== "string" || rawPath.trim().length === 0) {
+    throw new Error(`Invalid ${label}: path must be a non-empty string`);
+  }
+  if (/[\x00-\x1f\x7f]/.test(rawPath)) {
+    throw new Error(`Invalid ${label}: path contains control or NUL characters`);
+  }
+  const trimmed = rawPath.trim();
+  if (/^(?:\\\\|\/\/)/.test(trimmed)) {
+    throw new Error(`Invalid ${label}: UNC and device paths are not allowed ('${trimmed}')`);
+  }
+  const hasDrivePrefix = /^[A-Za-z]:/.test(trimmed);
+  if (hasDrivePrefix && !/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    throw new Error(`Invalid ${label}: drive-relative paths are not allowed ('${trimmed}')`);
+  }
+  if (trimmed.indexOf(":", hasDrivePrefix ? 2 : 0) !== -1) {
+    throw new Error(`Invalid ${label}: unexpected ':' in path ('${trimmed}')`);
+  }
+  const withoutDrive = hasDrivePrefix ? trimmed.slice(2) : trimmed;
+  for (const seg of withoutDrive.split(/[\\/]+/)) {
+    if (seg === "..") {
+      throw new Error(`Path traversal rejected in ${label}: '${trimmed}' contains '..'`);
+    }
+  }
+  return trimmed;
+}
+
+function defaultAllowedRoots(): string[] {
+  const unique = new Map<string, string>();
+  for (const dir of [DEFAULT_DIFF_DIR, TEMP_BASE, process.cwd(), REPO_ROOT, tmpdir()]) {
+    const resolved = resolve(dir);
+    unique.set(normalizeForCompare(resolved), resolved);
+  }
+  // Check deepest roots first so a symlink inside a narrow root cannot escape to a broader ancestor.
+  return [...unique.values()].sort((a, b) => b.length - a.length);
+}
+
+function matchAllowedRoot(
+  resolved: string,
+  rawPath: string,
+  label: string,
+  allowedRoot?: string
+): string {
+  if (allowedRoot !== undefined) {
+    const root = resolve(allowedRoot);
+    if (!isWithinDir(resolved, root, false)) {
+      throw new Error(`Path traversal rejected in ${label}: '${rawPath}' escapes '${root}'`);
+    }
+    return root;
+  }
+  const matched = defaultAllowedRoots().find((r) => isWithinDir(resolved, r, false));
+  if (!matched) {
+    throw new Error(`Path traversal rejected in ${label}: '${rawPath}' is outside allowed roots`);
+  }
+  return matched;
+}
+
+export function resolveSafeReadPath(
+  rawPath: string,
+  label = "input path",
+  allowedRoot?: string
+): string {
+  const cleaned = assertNoTraversalSyntax(rawPath, label);
+  const resolved = resolve(allowedRoot ?? process.cwd(), cleaned);
+  const root = matchAllowedRoot(resolved, rawPath, label, allowedRoot);
+  if (!isWithinDir(canonicalizeExisting(resolved, label), canonicalizeExisting(root, label), false)) {
+    throw new Error(`Symlink escape rejected in ${label}: '${rawPath}' resolves outside '${root}'`);
+  }
+  return resolved;
+}
+
+export function resolveSafeWritePath(
+  rawPath: string,
+  label = "output path",
+  allowedRoot?: string
+): string {
+  const cleaned = assertNoTraversalSyntax(rawPath, label);
+  if (/[\\/]$/.test(cleaned)) {
+    throw new Error(`Invalid ${label}: output path must name a file, not a directory ('${cleaned}')`);
+  }
+  const resolved = resolve(allowedRoot ?? process.cwd(), cleaned);
+  const root = matchAllowedRoot(resolved, rawPath, label, allowedRoot);
+  try {
+    const st = lstatSync(resolved);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Symlink target rejected in ${label}: '${rawPath}'`);
+    }
+    if (st.isDirectory()) {
+      throw new Error(`Invalid ${label}: output path is an existing directory ('${rawPath}')`);
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    if (code !== "ENOENT") throw err;
+  }
+  if (!isWithinDir(canonicalizeExisting(resolved, label), canonicalizeExisting(root, label), false)) {
+    throw new Error(`Symlink escape rejected in ${label}: '${rawPath}' resolves outside '${root}'`);
+  }
+  return resolved;
+}
+
+function safeDiffFileName(expectedPath: string): string {
+  const base = basename(expectedPath).replace(/\.png$/i, "");
+  const cleaned = base.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "");
+  const stem = cleaned.length > 0 && cleaned !== "." && cleaned !== ".." ? cleaned : "snapshot";
+  return `${stem}-diff.png`;
+}
+
+function readPngFileSafe(
+  rawPath: string,
+  label: string,
+  allowedRoot?: string
+): { path: string; bytes: Uint8Array } {
+  const resolved = resolveSafeReadPath(rawPath, label, allowedRoot);
+  let st: ReturnType<typeof statSync>;
+  try {
+    st = statSync(resolved);
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    throw new Error(`Cannot read ${label} '${resolved}': ${e.code ?? e.message}`);
+  }
+  if (!st.isFile()) {
+    throw new Error(`Invalid ${label} '${resolved}': not a regular file`);
+  }
+  try {
+    return { path: resolved, bytes: new Uint8Array(readFileSync(resolved)) };
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    throw new Error(`Cannot read ${label} '${resolved}': ${e.code ?? e.message}`);
+  }
+}
+
+function expectedInflatedLength(
+  width: number,
+  height: number,
+  bitDepth: number,
+  channels: number,
+  interlace: number
+): number {
+  const passBytes = (pw: number, ph: number): number => {
+    if (pw <= 0 || ph <= 0) return 0;
+    return ph * (1 + Math.ceil((pw * bitDepth * channels) / 8));
+  };
+  if (interlace === 0) return passBytes(width, height);
+  let total = 0;
+  for (let p = 0; p < 7; p++) {
+    const pw = Math.floor((width - ADAM7_X0[p]! + ADAM7_DX[p]! - 1) / ADAM7_DX[p]!);
+    const ph = Math.floor((height - ADAM7_Y0[p]! + ADAM7_DY[p]! - 1) / ADAM7_DY[p]!);
+    total += passBytes(pw, ph);
+  }
+  return total;
+}
+
+function validateRgbaImage(img: RgbaImage, label: string): void {
+  if (
+    !Number.isInteger(img.width) ||
+    !Number.isInteger(img.height) ||
+    img.width < 0 ||
+    img.height < 0 ||
+    img.width > MAX_PNG_DIM ||
+    img.height > MAX_PNG_DIM
+  ) {
+    throw new Error(`Invalid ${label} dimensions: ${img.width}x${img.height}`);
+  }
+  const pixels = img.width * img.height;
+  if (pixels > MAX_PNG_PIXELS) {
+    throw new Error(`Invalid ${label}: pixel count ${pixels} exceeds limit ${MAX_PNG_PIXELS}`);
+  }
+  const expectedBytes = pixels * 4;
+  if (!(img.data instanceof Uint8Array) || img.data.length !== expectedBytes) {
+    throw new Error(
+      `Invalid ${label} buffer: expected ${expectedBytes} RGBA bytes, got ${img.data?.length ?? "none"}`
+    );
+  }
+}
 
 const PNG_SIG = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const ADAM7_X0 = [0, 4, 0, 2, 0, 1, 0];
@@ -329,7 +573,13 @@ export function decodePng(buf: Uint8Array, opts?: { verifyCrc?: boolean }): Rgba
       const comp = chunk[10]!;
       const filt = chunk[11]!;
       interlace = chunk[12]!;
-      if (width === 0 || height === 0 || width > 32768 || height > 32768) {
+      if (
+        width === 0 ||
+        height === 0 ||
+        width > MAX_PNG_DIM ||
+        height > MAX_PNG_DIM ||
+        width * height > MAX_PNG_PIXELS
+      ) {
         throw new Error(`Invalid PNG dimensions: ${width}x${height}`);
       }
       if (comp !== 0 || filt !== 0) {
@@ -350,16 +600,23 @@ export function decodePng(buf: Uint8Array, opts?: { verifyCrc?: boolean }): Rgba
       }
       sawIhdr = true;
     } else if (tag === "PLTE") {
+      if (!sawIhdr) throw new Error("PNG PLTE chunk before IHDR");
       if (len % 3 !== 0 || len === 0 || len > 768) {
         throw new Error(`Invalid PLTE length: ${len}`);
       }
       palette = chunk;
     } else if (tag === "tRNS") {
+      if (!sawIhdr) throw new Error("PNG tRNS chunk before IHDR");
       trns = chunk;
     } else if (tag === "IDAT") {
+      if (!sawIhdr) throw new Error("PNG IDAT chunk before IHDR");
+      if (idatTotal + len > MAX_IDAT_BYTES) {
+        throw new Error(`PNG IDAT payload exceeds limit (${MAX_IDAT_BYTES} bytes)`);
+      }
       idats.push(chunk);
       idatTotal += len;
     } else if (tag === "IEND") {
+      if (len !== 0) throw new Error(`Invalid IEND length: ${len}`);
       sawIend = true;
       break;
     }
@@ -382,8 +639,15 @@ export function decodePng(buf: Uint8Array, opts?: { verifyCrc?: boolean }): Rgba
     }
   }
 
-  const inflated = new Uint8Array(inflateSync(compressed));
   const channels = channelsForColorType(colorType);
+  const maxInflated = expectedInflatedLength(width, height, bitDepth, channels, interlace);
+  let inflated: Uint8Array;
+  try {
+    inflated = new Uint8Array(inflateSync(compressed, { maxOutputLength: maxInflated }));
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    throw new Error(`Failed to inflate PNG IDAT: ${e.code ?? e.message}`);
+  }
   const rgba = new Uint8Array(width * height * 4);
 
   if (interlace === 0) {
@@ -469,9 +733,10 @@ export function encodePng(
     chunkSize?: number;
   }
 ): Uint8Array {
+  validateRgbaImage(img, "image");
   const { width, height, data } = img;
-  if (data.length !== width * height * 4) {
-    throw new Error(`Expected ${width * height * 4} RGBA bytes, got ${data.length}`);
+  if (width === 0 || height === 0) {
+    throw new Error(`Cannot encode empty PNG: ${width}x${height}`);
   }
   const colorType = opts?.colorType ?? 6;
   const bitDepth = opts?.bitDepth ?? 8;
@@ -561,13 +826,26 @@ export function compareRgba(
   expected: RgbaImage,
   opts?: { threshold?: number; amplify?: number }
 ): { diff: Omit<SnapshotDiff, "diffPath">; diffImage: RgbaImage } {
+  validateRgbaImage(actual, "actual image");
+  validateRgbaImage(expected, "expected image");
   const threshold = opts?.threshold ?? DEFAULT_THRESHOLD;
   const amplify = opts?.amplify ?? DEFAULT_AMPLIFY;
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1) {
+    throw new Error(`Invalid threshold: expected finite normalized MAE in [0, 1], got ${threshold}`);
+  }
+  if (!Number.isFinite(amplify) || amplify <= 0 || amplify > 255) {
+    throw new Error(`Invalid amplify factor: expected finite value in (0, 255], got ${amplify}`);
+  }
   const dimensionMismatch = actual.width !== expected.width || actual.height !== expected.height;
 
   if (dimensionMismatch) {
     const dw = Math.max(actual.width, expected.width);
     const dh = Math.max(actual.height, expected.height);
+    if (dw * dh > MAX_PNG_PIXELS) {
+      throw new Error(
+        `Dimension mismatch ${actual.width}x${actual.height} vs ${expected.width}x${expected.height} exceeds diff pixel limit (${MAX_PNG_PIXELS})`
+      );
+    }
     const diffData = new Uint8Array(dw * dh * 4);
     let changedPixels = 0;
     let maxChannelDelta = 255;
@@ -584,9 +862,9 @@ export function compareRgba(
           const db = Math.abs(actual.data[ai + 2]! - expected.data[ei + 2]!);
           const da = Math.abs(actual.data[ai + 3]! - expected.data[ei + 3]!);
           if ((dr | dg | db | da) !== 0) changedPixels++;
-          diffData[di] = Math.min(255, (dr + da) * amplify);
-          diffData[di + 1] = Math.min(255, dg * amplify);
-          diffData[di + 2] = Math.min(255, (db + da) * amplify);
+          diffData[di] = Math.min(255, Math.round((dr + da) * amplify));
+          diffData[di + 1] = Math.min(255, Math.round(dg * amplify));
+          diffData[di + 2] = Math.min(255, Math.round((db + da) * amplify));
           diffData[di + 3] = 255;
         } else {
           changedPixels++;
@@ -651,9 +929,9 @@ export function compareRgba(
       if (da > maxChannelDelta) maxChannelDelta = da;
     }
 
-    diffData[o] = Math.min(255, (dr + da) * amplify);
-    diffData[o + 1] = Math.min(255, dg * amplify);
-    diffData[o + 2] = Math.min(255, (db + da) * amplify);
+    diffData[o] = Math.min(255, Math.round((dr + da) * amplify));
+    diffData[o + 1] = Math.min(255, Math.round(dg * amplify));
+    diffData[o + 2] = Math.min(255, Math.round((db + da) * amplify));
     diffData[o + 3] = 255;
   }
 
@@ -692,16 +970,55 @@ export function compareRgba(
 export function comparePngBuffers(
   actualBuf: Uint8Array,
   expectedBuf: Uint8Array,
-  opts?: { threshold?: number; diffOutPath?: string | null; alwaysWriteDiff?: boolean }
+  opts?: {
+    threshold?: number;
+    amplify?: number;
+    diffOutPath?: string | null;
+    alwaysWriteDiff?: boolean;
+    allowedRoot?: string;
+    actualLabel?: string;
+    expectedLabel?: string;
+  }
 ): SnapshotDiff {
-  const actual = decodePng(actualBuf);
-  const expected = decodePng(expectedBuf);
-  const { diff, diffImage } = compareRgba(actual, expected, { threshold: opts?.threshold });
+  const amplify = opts?.amplify ?? DEFAULT_AMPLIFY;
+  const safeDiffPath =
+    opts?.diffOutPath !== undefined && opts.diffOutPath !== null
+      ? resolveSafeWritePath(opts.diffOutPath, "diff output path", opts.allowedRoot)
+      : null;
+
+  let actual: RgbaImage;
+  try {
+    actual = decodePng(actualBuf);
+  } catch (err) {
+    const label = opts?.actualLabel ? `actual PNG '${opts.actualLabel}'` : "actual PNG";
+    throw new Error(`Invalid ${label}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  let expected: RgbaImage;
+  try {
+    expected = decodePng(expectedBuf);
+  } catch (err) {
+    const label = opts?.expectedLabel ? `expected PNG '${opts.expectedLabel}'` : "expected PNG";
+    throw new Error(`Invalid ${label}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const { diff, diffImage } = compareRgba(actual, expected, {
+    threshold: opts?.threshold,
+    amplify,
+  });
   let writtenPath: string | null = null;
-  if ((!diff.passed || opts?.alwaysWriteDiff) && opts?.diffOutPath) {
-    mkdirSync(dirname(opts.diffOutPath), { recursive: true });
-    writeFileSync(opts.diffOutPath, encodePng(diffImage));
-    writtenPath = opts.diffOutPath;
+  if ((!diff.passed || opts?.alwaysWriteDiff) && safeDiffPath !== null) {
+    const encoded = encodePng(diffImage, { filter: 0, colorType: 6, bitDepth: 8, level: 6 });
+    try {
+      mkdirSync(dirname(safeDiffPath), { recursive: true });
+      writeFileSync(safeDiffPath, encoded);
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException;
+      throw new Error(
+        `Failed to write ${amplify}x diff PNG to '${safeDiffPath}': ${e.code ?? e.message}`
+      );
+    }
+    writtenPath = safeDiffPath;
   }
   return { ...diff, diffPath: writtenPath };
 }
@@ -709,19 +1026,28 @@ export function comparePngBuffers(
 export function comparePngFiles(
   actualPath: string,
   expectedPath: string,
-  opts?: { threshold?: number; diffOutPath?: string | null; alwaysWriteDiff?: boolean }
+  opts?: {
+    threshold?: number;
+    amplify?: number;
+    diffOutPath?: string | null;
+    alwaysWriteDiff?: boolean;
+    allowedRoot?: string;
+  }
 ): SnapshotDiff {
-  const actualBuf = new Uint8Array(readFileSync(actualPath));
-  const expectedBuf = new Uint8Array(readFileSync(expectedPath));
-  const defaultDiff = join(
-    DEFAULT_DIFF_DIR,
-    `${basename(expectedPath, ".png")}-diff.png`
-  );
-  const diffOutPath = opts?.diffOutPath === undefined ? defaultDiff : opts.diffOutPath;
-  return comparePngBuffers(actualBuf, expectedBuf, {
+  const actual = readPngFileSafe(actualPath, "actual PNG path", opts?.allowedRoot);
+  const expected = readPngFileSafe(expectedPath, "expected PNG path", opts?.allowedRoot);
+  const usingDefaultDiff = opts?.diffOutPath === undefined;
+  const diffOutPath = usingDefaultDiff
+    ? join(DEFAULT_DIFF_DIR, safeDiffFileName(expected.path))
+    : opts.diffOutPath;
+  return comparePngBuffers(actual.bytes, expected.bytes, {
     threshold: opts?.threshold,
+    amplify: opts?.amplify,
     diffOutPath,
     alwaysWriteDiff: opts?.alwaysWriteDiff,
+    allowedRoot: usingDefaultDiff ? DEFAULT_DIFF_DIR : opts?.allowedRoot,
+    actualLabel: actual.path,
+    expectedLabel: expected.path,
   });
 }
 
@@ -957,6 +1283,107 @@ export function runSelfTest(): {
   assert(threw, "corrupted PNG byte must trigger CRC failure");
   checks++;
 
+  // 11. 5x diff PNG output is deterministic (byte-identical across runs)
+  const detPath = join(DEFAULT_DIFF_DIR, "self-test-diff-det.png");
+  try {
+    const sp2 = comparePngBuffers(modPng, basePng, { threshold: 0, diffOutPath: detPath });
+    assert(sp2.diffPath === detPath, "determinism diff PNG path mismatch");
+    const bytes1 = new Uint8Array(readFileSync(diffPath));
+    const bytes2 = new Uint8Array(readFileSync(detPath));
+    assert(bytes1.length === bytes2.length, "5x diff PNG byte length drifted");
+    let same = true;
+    for (let i = 0; i < bytes1.length; i++) {
+      if (bytes1[i] !== bytes2[i]) { same = false; break; }
+    }
+    assert(same, "5x diff PNG output must be byte-identical across runs");
+    checks++;
+  } finally {
+    rmSync(detPath, { force: true });
+  }
+
+  // 12. Path traversal, control bytes, empty diffOutPath, and outside-root targets are rejected
+  const expectThrows = (fn: () => void, needle: string, label: string): void => {
+    let errMsg: string | null = null;
+    try {
+      fn();
+    } catch (err) {
+      errMsg = err instanceof Error ? err.message : String(err);
+    }
+    assert(errMsg !== null, `${label}: expected error`);
+    assert(
+      errMsg!.toLowerCase().includes(needle.toLowerCase()),
+      `${label}: expected '${needle}' in '${errMsg}'`
+    );
+    checks++;
+  };
+  const outsideAbs = process.platform === "win32" ? "C:\\Windows\\System32\\marrow-nope.png" : "/etc/marrow-nope.png";
+  expectThrows(
+    () => comparePngBuffers(basePng, basePng, { diffOutPath: "../escape.png" }),
+    "traversal",
+    "relative .. diffOutPath"
+  );
+  expectThrows(
+    () => comparePngBuffers(basePng, basePng, { diffOutPath: `${DEFAULT_DIFF_DIR}/../escape.png` }),
+    "traversal",
+    "embedded .. diffOutPath"
+  );
+  expectThrows(
+    () => comparePngBuffers(basePng, basePng, { diffOutPath: "diff\0.png" }),
+    "NUL",
+    "NUL byte diffOutPath"
+  );
+  expectThrows(
+    () => comparePngBuffers(basePng, basePng, { diffOutPath: "" }),
+    "non-empty",
+    "empty diffOutPath"
+  );
+  expectThrows(
+    () => comparePngBuffers(basePng, basePng, { diffOutPath: outsideAbs }),
+    "outside allowed roots",
+    "outside-root diffOutPath"
+  );
+  expectThrows(
+    () => resolveSafeWritePath(join(DEFAULT_DIFF_DIR, "ok.png"), "diff", join(DEFAULT_DIFF_DIR, "sub")),
+    "escapes",
+    "allowedRoot containment"
+  );
+  expectThrows(
+    () => comparePngFiles("../missing.png", "../missing2.png"),
+    "traversal",
+    "relative .. actualPath"
+  );
+  if (process.platform === "win32") {
+    expectThrows(
+      () => resolveSafeWritePath(join(DEFAULT_DIFF_DIR, "diff.png:ads"), "diff"),
+      "unexpected ':'",
+      "Windows ADS colon"
+    );
+  }
+  assert(safeDiffFileName("/tmp/.png") === "snapshot-diff.png", "empty stem fallback failed");
+  checks++;
+
+  // 13. Invalid threshold and missing file emit clean deterministic errors
+  expectThrows(
+    () => compareRgba(baseImg, baseImg, { threshold: Number.NaN }),
+    "Invalid threshold",
+    "NaN threshold"
+  );
+  expectThrows(
+    () => compareRgba(baseImg, baseImg, { threshold: 1.5 }),
+    "Invalid threshold",
+    "out-of-range threshold"
+  );
+  expectThrows(
+    () => comparePngBuffers(corrupt, basePng),
+    "Invalid actual PNG",
+    "corrupt actual PNG label"
+  );
+  expectThrows(
+    () => comparePngFiles(join(DEFAULT_DIFF_DIR, "does-not-exist-a.png"), join(DEFAULT_DIFF_DIR, "does-not-exist-b.png")),
+    "Cannot read actual PNG",
+    "missing actual PNG error"
+  );
+
   return {
     ok: true,
     checks,
@@ -968,51 +1395,112 @@ export function runSelfTest(): {
   };
 }
 
+const USAGE = [
+  "usage:",
+  "  bun tests/e2e/snapshot.ts --self-test [--json]",
+  "  bun tests/e2e/snapshot.ts compare <actual.png> <expected.png> [--diff <out.png>] [--threshold 0.015] [--json]",
+  "  bun tests/e2e/snapshot.ts info <file.png> [--json]",
+].join("\n");
+
+function cliFail(asJson: boolean, message: string, code = 2): never {
+  if (asJson) {
+    console.log(JSON.stringify({ ok: false, error: message }));
+  } else {
+    console.error(`[snapshot] ERROR: ${message}`);
+  }
+  process.exit(code);
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
   const asJson = args.includes("--json");
-  if (args.includes("--self-test")) {
-    const res = runSelfTest();
-    if (asJson) {
-      console.log(JSON.stringify(res));
-    } else {
-      console.log(
-        `[snapshot] self-test PASS (${res.checks} checks) | identical MAE=${res.identicalMaePct.toFixed(2)}% | 1px+20R MAE=${res.singlePixelMaePct.toFixed(6)}% RMSE=${res.singlePixelRmse255.toFixed(4)} max=${res.singlePixelMaxDelta} | diff=${res.diffPath}`
-      );
-    }
+
+  if (args.length === 0) {
+    console.error(USAGE);
+    process.exit(2);
+  }
+  if (args.includes("-h") || args.includes("--help")) {
+    console.log(USAGE);
     process.exit(0);
   }
 
-  const cmd = args[0];
-  if (cmd === "info" && args[1]) {
-    const info = inspectPng(new Uint8Array(readFileSync(resolve(args[1]))));
-    console.log(JSON.stringify(info));
-    process.exit(0);
-  }
-
-  if (cmd === "compare" && args[1] && args[2]) {
-    let diffOut: string | undefined;
-    let threshold = DEFAULT_THRESHOLD;
-    for (let i = 3; i < args.length; i++) {
-      if (args[i] === "--diff" && args[i + 1]) diffOut = resolve(args[++i]!);
-      else if (args[i] === "--threshold" && args[i + 1]) threshold = Number(args[++i]!);
+  try {
+    if (args.includes("--self-test")) {
+      const res = runSelfTest();
+      if (asJson) {
+        console.log(JSON.stringify(res));
+      } else {
+        console.log(
+          `[snapshot] self-test PASS (${res.checks} checks) | identical MAE=${res.identicalMaePct.toFixed(2)}% | 1px+20R MAE=${res.singlePixelMaePct.toFixed(6)}% RMSE=${res.singlePixelRmse255.toFixed(4)} max=${res.singlePixelMaxDelta} | diff=${res.diffPath}`
+        );
+      }
+      process.exit(0);
     }
-    const res = comparePngFiles(resolve(args[1]), resolve(args[2]), {
-      diffOutPath: diffOut,
-      threshold,
-    });
-    if (asJson) {
-      console.log(JSON.stringify(res));
-    } else {
-      console.log(
-        `[snapshot] ${res.passed ? "PASS" : "FAIL"} | MAE=${res.maePct.toFixed(4)}% (thr ${(res.threshold * 100).toFixed(3)}%) | RMSE=${res.rmse255.toFixed(3)} | max=${res.maxChannelDelta} | changed=${res.changedPixels}/${res.totalPixels}${res.diffPath ? ` | diff=${res.diffPath}` : ""}`
-      );
-    }
-    process.exit(res.passed ? 0 : 1);
-  }
 
-  console.error(
-    "usage:\n  bun tests/e2e/snapshot.ts --self-test [--json]\n  bun tests/e2e/snapshot.ts compare <actual.png> <expected.png> [--diff <out.png>] [--threshold 0.015] [--json]\n  bun tests/e2e/snapshot.ts info <file.png>"
-  );
-  process.exit(2);
+    const cmd = args[0];
+    if (cmd === "info") {
+      const fileArg = args[1];
+      if (!fileArg || fileArg.startsWith("-")) {
+        cliFail(asJson, "info requires <file.png>");
+      }
+      for (let i = 2; i < args.length; i++) {
+        if (args[i] !== "--json") cliFail(asJson, `unknown argument: ${args[i]}`);
+      }
+      const file = readPngFileSafe(fileArg, "PNG file path");
+      const info = inspectPng(file.bytes);
+      console.log(JSON.stringify(asJson ? { ok: true, ...info } : info));
+      process.exit(0);
+    }
+
+    if (cmd === "compare") {
+      const actualArg = args[1];
+      const expectedArg = args[2];
+      if (!actualArg || !expectedArg || actualArg.startsWith("-") || expectedArg.startsWith("-")) {
+        cliFail(asJson, "compare requires <actual.png> <expected.png>");
+      }
+      let diffOut: string | undefined;
+      let threshold = DEFAULT_THRESHOLD;
+      for (let i = 3; i < args.length; i++) {
+        const a = args[i]!;
+        if (a === "--diff") {
+          const val = args[++i];
+          if (val === undefined) cliFail(asJson, "missing value for --diff");
+          diffOut = val;
+        } else if (a === "--threshold") {
+          const raw = args[++i];
+          if (raw === undefined) cliFail(asJson, "missing value for --threshold");
+          const parsed = Number(raw);
+          if (!Number.isFinite(parsed) || parsed < 0 || parsed > 1) {
+            cliFail(asJson, `invalid --threshold value (expected [0, 1]): ${raw}`);
+          }
+          threshold = parsed;
+        } else if (a === "--json") {
+          continue;
+        } else {
+          cliFail(asJson, `unknown argument: ${a}`);
+        }
+      }
+      const res = comparePngFiles(actualArg, expectedArg, {
+        diffOutPath: diffOut,
+        threshold,
+      });
+      if (asJson) {
+        console.log(JSON.stringify({ ok: res.passed, ...res }));
+      } else {
+        const dimNote = res.dimensionMismatch
+          ? ` | dimension mismatch ${res.width}x${res.height} != ${res.expectedWidth}x${res.expectedHeight}`
+          : "";
+        const diffNote = res.diffPath ? ` | diff=${res.diffPath} (${DEFAULT_AMPLIFY}x)` : "";
+        console.log(
+          `[snapshot] ${res.passed ? "PASS" : "FAIL"}${dimNote} | MAE=${res.maePct.toFixed(4)}% (thr ${(res.threshold * 100).toFixed(3)}%) | RMSE=${res.rmse255.toFixed(3)} | max=${res.maxChannelDelta} | changed=${res.changedPixels}/${res.totalPixels}${diffNote}`
+        );
+      }
+      process.exit(res.passed ? 0 : 1);
+    }
+
+    cliFail(asJson, `unknown command: ${cmd}`);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    cliFail(asJson, message, args.includes("--self-test") ? 1 : 2);
+  }
 }
