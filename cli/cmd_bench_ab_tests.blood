@@ -1974,11 +1974,12 @@ test "bench_ab_idle_daemon_filter_and_transparency" {
     assert def_c.len() == 7u64
     assert def_i.len() == 0u64
 
-    // 5. --ignore-zero-cpu-daemons ignores bun at 0.0% and node at 0.5%, but still flags bun at 2.3%, cargo at 0.0%, and ffmpeg at 0.0%.
+    // 5. --ignore-zero-cpu-daemons ignores bun at 0.0%, node at 0.5%, and deno at 0.0%, but still flags bun at 2.3%, cargo at 0.0%, and ffmpeg at 0.0%.
     let (z_c, z_i): (Vec<str>, Vec<str>) = bench_ab_partition_conflicting_processes(samples, 99u64, empty.view_of(), true)
-    assert z_i.len() == 2u64
+    assert z_i.len() == 3u64
     assert z_i[0u64] == "bun (pid 10, cpu 0.0%)"
     assert z_i[1u64] == "node (pid 12, cpu 0.5%)"
+    assert z_i[2u64] == "deno (pid 17, cpu 0.0%)"
     assert z_c.len() == 5u64
     assert str_vec_contains(z_c, "bun (pid 11)")
     assert str_vec_contains(z_c, "cargo (pid 13)")
@@ -2039,7 +2040,7 @@ test "bench_ab_idle_daemon_filter_and_transparency" {
     assert tl_i.len() == 0u64
 
     let win_cpu: Vec<(u64, f64)> = bab_parse_win_proc_cpu_output(
-        CmdResult { code: 0u8, stdout: "201|0.00\r\n202|2.30\r\n203|-1.00\r\nbad|line\r\n", stderr: "" },
+        CmdResult { code: 0u8, stdout: "201|0.000000|1\r\n202|2.300000|0\r\n203|-1.000000|0\r\nbad|line\r\n204|0.00\r\n", stderr: "" },
     )
     assert win_cpu.len() == 2u64
     let (win_entries, we): (Vec<BenchAbProcSample>, Option<str>) = bab_parse_proc_entries_cmd(
@@ -2056,7 +2057,7 @@ test "bench_ab_idle_daemon_filter_and_transparency" {
     assert str_vec_contains(wc, "bun.exe (pid 203)")
 
     // Non-zero exit from Windows CPU probe produces empty samples (fails closed).
-    assert bab_parse_win_proc_cpu_output(CmdResult { code: 1u8, stdout: "201|0.00", stderr: "err" }).len() == 0u64
+    assert bab_parse_win_proc_cpu_output(CmdResult { code: 1u8, stdout: "201|0.000000|1", stderr: "err" }).len() == 0u64
 
     // 10. Idle-check JSON emits ignored_processes transparently.
     let idle_s: BenchAbIdleSample = BenchAbIdleSample {
@@ -2265,5 +2266,584 @@ test "bench_ab_review_clot_abs_resume_digest_thermal_and_min_ms" {
             hide_hud: true, hide_hand: false, arm_b_clot_sha256: .Some("aaaa1111")
         }
         assert bench_ab_load_resume_checkpoint(rec_no_sha, exp_want, sched_b.view_of()) is .Err(_)
+    }
+}
+
+priv struct BabArmBTestState {
+    pub executed_tags: Vec<str>
+    pub arm_b_digests: Vec<str>
+    pub arm_b_calls: u64
+}
+
+priv layer BabArmBTestHooks(st: std.sync.Shared<std.sync.Mutex<BabArmBTestState>>): BabRunHooks {
+    fn sample_idle(
+        sample_ms: u64,
+        max_cpu: f64,
+        max_gpu: f64,
+        _ignore_names: [str],
+        _ignore_zero_cpu_daemons: bool,
+    ) -> BenchAbIdleSample {
+        BenchAbIdleSample {
+            sample_ms: sample_ms
+            cpu_busy_pct: 1.0f64
+            max_cpu_pct: max_cpu
+            ram_total_mb: 16384.0f64
+            ram_used_mb: 4096.0f64
+            ram_free_mb: 12288.0f64
+            ram_used_pct: 25.0f64
+            gpu_util_pct: .None
+            gpu_temp_c: .None
+            gpu_clock_mhz: .None
+            max_gpu_pct: max_gpu
+            thermal_pressure: .Some("Nominal")
+            conflicting_processes: Vec.new<str>()
+            ignored_processes: Vec.new<str>()
+            warnings: Vec.new<str>()
+            ok: true
+        }
+    }
+    fn run_trial(
+        item: BenchAbScheduleItem,
+        _opts: BenchAbOptions,
+        _machine: BenchAbMachine,
+        _run_id: str,
+        mut _arm_a_png_by_res: Vec<BenchAbEnvEntry>,
+        _archive_dir: str,
+        _idle: BenchAbIdleSample,
+        _runtime_ov: Option<BenchAbRuntimeOverride>,
+    ) -> BabTrialOutcome {
+        let digest_opt: Option<str> = std.sync.Shared.with_mutex(st) { mut s =>
+            s.executed_tags.push(item.tag.clone())
+            if item.arm == BenchAbArm.B {
+                let idx: u64 = s.arm_b_calls
+                s.arm_b_calls += 1u64
+                if idx < s.arm_b_digests.len() { .Some(s.arm_b_digests[idx].clone()) } else { .None }
+            } else {
+                .None
+            }
+        }
+        let spec: BenchAbArmSpec = bench_ab_arm_spec(item.arm)
+        let nat: Option<bool> = if spec.requires_native_active { .Some(true) } else { .None }
+        let tr: BenchAbTrialRecord = bab_test_make_trial("ok", 140.0f64, 7.14f64, nat, "25.0.1", "3.4.1")
+        tr.trial_index = item.trial_index
+        tr.schedule_index = item.schedule_index
+        tr.actual_gl_res = .Some(item.resolution.clone())
+        tr.verify_png_path = .None
+        tr.verify_png_written = false
+        let mods: Vec<BenchAbEnvEntry> = Vec.new<BenchAbEnvEntry>()
+        match digest_opt {
+            .Some(d) => mods.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: move d }),
+            .None => (),
+        }
+        BabTrialOutcome {
+            trial: move tr
+            mods_sha256: move mods
+            verify_png_archive: .None
+            warnings: Vec.new<str>()
+        }
+    }
+    fn read_git_head(_repo_root: str) -> (str, bool) { ("abc1234", false) }
+    fn probe_host(machine: BenchAbMachine, _sample_java: str) -> BenchAbHostInfo {
+        BenchAbHostInfo {
+            machine: bench_ab_machine_name(machine)
+            os: .Some("TestOS")
+            gpu: .Some("TestGPU")
+            gl_version: .Some("4.6")
+            java_version: .Some("25")
+            cpu: .None
+            logical_cores: .Some(8u32)
+            memory_mb: .Some(16384u64)
+            blood_version: .None
+            fanless: .Some(false)
+            cooldown_sec: .Some(0u32)
+            probed: true
+        }
+    }
+}
+
+priv fn bab_test_take_arm_b_tags(st: std.sync.Shared<std.sync.Mutex<BabArmBTestState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        bab_clone_str_vec(s.executed_tags)
+    }
+}
+
+priv fn bab_test_make_arm_b_receipt(
+    include_arm_a: bool,
+    arm_b_mods: Vec<BenchAbEnvEntry>,
+    runs_per_cell: u32,
+    expected_trials: u64,
+) -> BenchAbReceipt {
+    let arms: Vec<BenchAbArmEntry> = Vec.new<BenchAbArmEntry>()
+    let ok_cnt: u64 = 0u64
+    if include_arm_a {
+        let tr_a: BenchAbTrialRecord = bab_test_make_trial("ok", 100.0f64, 10.0f64, .None, "25.0.1", "3.4.1")
+        tr_a.actual_gl_res = .Some("1920x1080")
+        tr_a.verify_png_path = .None
+        tr_a.verify_png_written = false
+        let spec_a: BenchAbArmSpec = bench_ab_arm_spec(BenchAbArm.A)
+        arms.push(BenchAbArmEntry {
+            arm: BenchAbArm.A, machine: BenchAbMachine.Adais
+            label: spec_a.label, short_label: spec_a.short_label, mc_version: "1.21.1", loader: spec_a.loader
+            world: spec_a.world, gc: "g1", heap_mb: 4096u32
+            shader_pack: .None, requested_res: "1920x1080", actual_gl_res: if runs_per_cell == 1u32 { .Some("1920x1080") } else { .None }
+            status: if runs_per_cell == 1u32 { "complete" } else { "partial" }, blocker: .None
+            mods_sha256: Vec.new<BenchAbEnvEntry>(), expected_mods: Vec.new<str>()
+            median: if runs_per_cell == 1u32 { bench_ab_aggregate_trials([tr_a.clone()], false) } else { bench_ab_empty_median() }
+            trials: [move tr_a]
+        })
+        ok_cnt += 1u64
+    }
+    let tr_b: BenchAbTrialRecord = bab_test_make_trial("ok", 150.0f64, 6.6667f64, .Some(true), "25.0.1", "3.4.1")
+    tr_b.actual_gl_res = .Some("1920x1080")
+    tr_b.verify_png_path = .None
+    tr_b.verify_png_written = false
+    let spec_b: BenchAbArmSpec = bench_ab_arm_spec(BenchAbArm.B)
+    arms.push(BenchAbArmEntry {
+        arm: BenchAbArm.B, machine: BenchAbMachine.Adais
+        label: spec_b.label, short_label: spec_b.short_label, mc_version: "1.21.1", loader: spec_b.loader
+        world: spec_b.world, gc: "g1", heap_mb: 4096u32
+        shader_pack: .None, requested_res: "1920x1080", actual_gl_res: if runs_per_cell == 1u32 { .Some("1920x1080") } else { .None }
+        status: if runs_per_cell == 1u32 { "complete" } else { "partial" }, blocker: .None
+        mods_sha256: bab_clone_env_entries(arm_b_mods), expected_mods: Vec.new<str>()
+        median: if runs_per_cell == 1u32 { bench_ab_aggregate_trials([tr_b.clone()], true) } else { bench_ab_empty_median() }
+        trials: [move tr_b]
+    })
+    ok_cnt += 1u64
+    BenchAbReceipt {
+        schema_version: BENCH_AB_SCHEMA_VERSION, generated_at: "2026-12-23T01:00:00Z"
+        repo_head: "abc1234", repo_dirty: false, status: "partial"
+        completed_trials: .Some(ok_cnt), expected_trials: .Some(expected_trials)
+        notes: Vec.new<str>()
+        protocol: BenchAbProtocol {
+            world: "blood_bench", cam_x: 16.5f64, cam_y: 84.0f64, cam_z: -95.5f64, cam_yaw: -88.0f64, cam_pitch: 5.0f64
+            world_time_ticks: 4500u32, render_distance: 12u32, simulation_distance: 12u32
+            warmup_frames: 120u32, measured_frames: 300u32, runs_per_cell: runs_per_cell
+            interleaved: true, audio_driver: "null", hide_hud: false, hide_hand: false
+            heap_mb: 4096u32, gc: "g1", display_scale: .Some(1u32), allow_clouds: .Some(false), ignored_processes: Vec.new<str>()
+        }
+        host: BenchAbHostInfo {
+            machine: "adais", os: .Some("Windows"), gpu: .Some("GPU"), gl_version: .Some("4.6"), java_version: .Some("25")
+            cpu: .None, logical_cores: .None, memory_mb: .None, blood_version: .None, fanless: .Some(false), cooldown_sec: .Some(0u32), probed: true
+        }
+        hosts: Vec.new<BenchAbHostInfo>(), arms: move arms
+    }
+}
+
+test "bench_ab_audit_v19_hardening_regressions" {
+    assert BENCH_AB_CLOT_NONE == "none"
+
+    // 1. Unified filtered candidate predicate: preserves default behavior, flags protected names and busy/unknown deno & custom daemons.
+    let cand_samples: [BenchAbProcSample; 12] = [
+        BenchAbProcSample { name: "deno", pid: 10u64, cpu_pct: 0.0f64 },
+        BenchAbProcSample { name: "deno", pid: 11u64, cpu_pct: 2.5f64 },
+        BenchAbProcSample { name: "deno", pid: 12u64, cpu_pct: -1.0f64 },
+        BenchAbProcSample { name: "clang++", pid: 13u64, cpu_pct: 0.0f64 },
+        BenchAbProcSample { name: "g++", pid: 14u64, cpu_pct: 0.0f64 },
+        BenchAbProcSample { name: "cc", pid: 15u64, cpu_pct: 0.0f64 },
+        BenchAbProcSample { name: "marrow", pid: 16u64, cpu_pct: 0.0f64 },
+        BenchAbProcSample { name: "marrow", pid: 999u64, cpu_pct: 0.0f64 },
+        BenchAbProcSample { name: "myworker", pid: 17u64, cpu_pct: 0.2f64 },
+        BenchAbProcSample { name: "myworker", pid: 18u64, cpu_pct: 0.8f64 },
+        BenchAbProcSample { name: "myworker", pid: 19u64, cpu_pct: -1.0f64 },
+        BenchAbProcSample { name: "explorer.exe", pid: 20u64, cpu_pct: 0.0f64 },
+    ]
+    let empty: Vec<str> = Vec.new<str>()
+    let (def_c, def_i): (Vec<str>, Vec<str>) = bench_ab_partition_conflicting_processes(cand_samples, 999u64, empty.view_of(), false)
+    assert def_c.len() == 0u64 && def_i.len() == 0u64
+
+    let (zd_c, zd_i): (Vec<str>, Vec<str>) = bench_ab_partition_conflicting_processes(cand_samples, 999u64, empty.view_of(), true)
+    assert zd_i.len() == 1u64 && zd_i[0u64] == "deno (pid 10, cpu 0.0%)"
+    assert zd_c.len() == 6u64
+    assert str_vec_contains(zd_c, "deno (pid 11)")
+    assert str_vec_contains(zd_c, "deno (pid 12)")
+    assert str_vec_contains(zd_c, "clang++ (pid 13)")
+    assert str_vec_contains(zd_c, "g++ (pid 14)")
+    assert str_vec_contains(zd_c, "cc (pid 15)")
+    assert str_vec_contains(zd_c, "marrow (pid 16)")
+    assert !str_vec_contains(zd_c, "marrow (pid 999)")
+
+    let custom: [str; 1] = ["myworker"]
+    let (cu_c, cu_i): (Vec<str>, Vec<str>) = bench_ab_partition_conflicting_processes(cand_samples, 999u64, custom, false)
+    assert cu_i.len() == 1u64 && cu_i[0u64] == "myworker (pid 17, cpu 0.2%)"
+    assert cu_c.len() == 6u64
+    assert str_vec_contains(cu_c, "myworker (pid 18)")
+    assert str_vec_contains(cu_c, "myworker (pid 19)")
+    assert str_vec_contains(cu_c, "clang++ (pid 13)")
+    assert str_vec_contains(cu_c, "g++ (pid 14)")
+    assert str_vec_contains(cu_c, "cc (pid 15)")
+    assert str_vec_contains(cu_c, "marrow (pid 16)")
+
+    // Windows CPU probe candidate collection uses the same filtered predicate (includes deno and custom, excludes protected/self/0/unrelated).
+    let win_pids_z: Vec<u64> = bab_collect_win_cpu_sample_pids(cand_samples, 999u64, empty.view_of(), true)
+    assert win_pids_z.len() == 3u64
+    assert bab_u64_vec_contains(win_pids_z, 10u64)
+    assert bab_u64_vec_contains(win_pids_z, 11u64)
+    assert bab_u64_vec_contains(win_pids_z, 12u64)
+    let win_pids_c: Vec<u64> = bab_collect_win_cpu_sample_pids(cand_samples, 999u64, custom, false)
+    assert win_pids_c.len() == 3u64
+    assert bab_u64_vec_contains(win_pids_c, 17u64)
+    assert bab_u64_vec_contains(win_pids_c, 18u64)
+    assert bab_u64_vec_contains(win_pids_c, 19u64)
+    assert bab_collect_win_cpu_sample_pids(cand_samples, 999u64, empty.view_of(), false).len() == 0u64
+
+    // 2. POSIX two-sample CPU time parser and delta logic.
+    assert bab_parse_posix_cpu_time_ns("0:00.00") == .Some((0u64, true))
+    assert bab_parse_posix_cpu_time_ns("0:00.04") == .Some((40000000u64, true))
+    assert bab_parse_posix_cpu_time_ns("12:34.56") == .Some((754560000000u64, true))
+    assert bab_parse_posix_cpu_time_ns("00:00:05") == .Some((5000000000u64, false))
+    assert bab_parse_posix_cpu_time_ns("01:02:03") == .Some((3723000000000u64, false))
+    assert bab_parse_posix_cpu_time_ns("2-03:04:05") == .Some((183845000000000u64, false))
+    assert bab_parse_posix_cpu_time_ns("1-00:00:00.5") == .Some((86400500000000u64, true))
+    assert bab_parse_posix_cpu_time_ns("-") is .None
+    assert bab_parse_posix_cpu_time_ns("unavailable") is .None
+    assert bab_parse_posix_cpu_time_ns("0:60.00") is .None
+    assert bab_parse_posix_cpu_time_ns("00:60:00") is .None
+    assert bab_parse_posix_cpu_time_ns("1-24:00:00") is .None
+    assert bab_parse_posix_cpu_time_ns("0:00,50") is .None
+    assert bab_parse_posix_cpu_time_ns("-0:01.00") is .None
+    assert bab_parse_posix_cpu_time_ns("") is .None
+
+    let ps_s0: str = "  101 Wed Dec  3 01:00:00 2026 00:00:10 /usr/bin/node\n  102 Wed Dec  3 01:00:00 2026 00:00:10 /Applications/My App/node\n  103 Wed Dec 23 02:00:00 2026 0:12.00 /opt/homebrew/bin/bun\n  104 Wed Dec 23 02:00:00 2026 0:12.00 /opt/homebrew/bin/bun\n  105 Wed Dec 23 02:00:00 2026 0:00.000 deno\n  106 Wed Dec 23 02:00:00 2026 0:05.00 deno\n  107 Wed Dec 23 02:00:00 2026 0:10.00 node\n  108 Wed Dec 23 02:00:00 2026 unavailable /usr/bin/java\n  109 Wed Dec 23 02:00:00 2026 0:00.00 node\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n"
+    let ps_s1: str = "  101 Wed Dec  3 01:00:00 2026 00:00:15 /usr/bin/node\n  102 Wed Dec  3 01:00:00 2026 00:00:10 /Applications/My App/node\n  103 Wed Dec 23 02:00:00 2026 0:12.02 /opt/homebrew/bin/bun\n  104 Wed Dec 23 02:00:00 2026 0:12.03 /opt/homebrew/bin/bun\n  105 Wed Dec 23 02:00:00 2026 0:00.0252 deno\n  106 Wed Dec 23 02:00:01 2026 0:05.00 deno\n  107 Wed Dec 23 02:00:00 2026 0:09.00 node\n  108 Wed Dec 23 02:00:00 2026 unavailable /usr/bin/java\n  109 Wed Dec 23 02:00:00 2026 0:00.00 bun\n  110 Wed Dec 23 02:00:04 2026 0:00.00 deno\n  111 Wed Dec 23 02:00:00 2026 0:00.00 node\n"
+    let (ds, derr): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
+        CmdResult { code: 0u8, stdout: ps_s0, stderr: "" },
+        CmdResult { code: 0u8, stdout: ps_s1, stderr: "" },
+        5000000000u64,
+    )
+    assert derr is .None
+    let (dc, di): (Vec<str>, Vec<str>) = bench_ab_partition_conflicting_processes(ds.view_of(), 1u64, empty.view_of(), true)
+    assert di.len() == 2u64
+    assert str_vec_contains(di, "node (pid 102, cpu 0.0%)")
+    assert str_vec_contains(di, "bun (pid 103, cpu 0.4%)")
+    assert dc.len() == 9u64
+    assert str_vec_contains(dc, "node (pid 101)")
+    assert str_vec_contains(dc, "bun (pid 104)")
+    assert str_vec_contains(dc, "deno (pid 105)")
+    assert str_vec_contains(dc, "deno (pid 106)")
+    assert str_vec_contains(dc, "node (pid 107)")
+    assert str_vec_contains(dc, "java (pid 108)")
+    assert str_vec_contains(dc, "bun (pid 109)")
+    assert str_vec_contains(dc, "deno (pid 110)")
+    assert str_vec_contains(dc, "node (pid 111)")
+
+    // elapsed_ns == 0 fails closed for every process.
+    let (ds0, derr0): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.00 node\n", stderr: "" },
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.00 node\n", stderr: "" },
+        0u64,
+    )
+    assert derr0 is .None && ds0.len() == 1u64 && ds0[0u64].cpu_pct < 0.0f64
+
+    // Integer-second Linux time= with 0 delta over < 1s fails closed.
+    let (dsc, derrc): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 00:00:00 node\n", stderr: "" },
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 00:00:00 node\n", stderr: "" },
+        500000000u64,
+    )
+    assert derrc is .None && dsc.len() == 1u64 && dsc[0u64].cpu_pct < 0.0f64
+
+    // Non-zero exit or empty stdout in either delta snapshot yields an inspection error.
+    let (_e0, err_e0): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
+        CmdResult { code: 0u8, stdout: "", stderr: "" },
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.00 node\n", stderr: "" },
+        5000000000u64,
+    )
+    assert err_e0 is .Some(_)
+    let (_e1, err_e1): (Vec<BenchAbProcSample>, Option<str>) = bab_compute_posix_delta_samples(
+        CmdResult { code: 0u8, stdout: "  102 Wed Dec 3 01:00:00 2026 0:00.00 node\n", stderr: "" },
+        CmdResult { code: 1u8, stdout: "", stderr: "denied" },
+        5000000000u64,
+    )
+    assert err_e1 is .Some(_)
+
+    // 3. 3-column ps preserves command on bad CPU token, warns on 0 parsed rows, pins LC_ALL=C, passes -ww.
+    let (bad_entries, bad_err): (Vec<BenchAbProcSample>, Option<str>) = bab_parse_proc_entries_cmd(
+        CmdResult { code: 0u8, stdout: "  123 unavailable java\n  124 N/A /usr/bin/java\n  125 bad /Applications/My App/bun\n", stderr: "" },
+        false,
+    )
+    assert bad_err is .None && bad_entries.len() == 3u64
+    assert bad_entries[0u64].name == "java" && bad_entries[0u64].cpu_pct < 0.0f64
+    assert bad_entries[1u64].name == "java" && bad_entries[1u64].cpu_pct < 0.0f64
+    assert bad_entries[2u64].name == "bun" && bad_entries[2u64].cpu_pct < 0.0f64
+    let (_emp_ps, emp_ps_err): (Vec<BenchAbProcSample>, Option<str>) = bab_parse_proc_entries_cmd(
+        CmdResult { code: 0u8, stdout: "", stderr: "" },
+        false,
+    )
+    assert emp_ps_err is .Some(_)
+    let (_ws_ps, ws_ps_err): (Vec<BenchAbProcSample>, Option<str>) = bab_parse_proc_entries_cmd(
+        CmdResult { code: 0u8, stdout: "   \n\t\n", stderr: "" },
+        false,
+    )
+    assert ws_ps_err is .Some(_)
+    let (_emp_tl, emp_tl_err): (Vec<BenchAbProcSample>, Option<str>) = bab_parse_proc_entries_cmd(
+        CmdResult { code: 0u8, stdout: "", stderr: "" },
+        true,
+    )
+    assert emp_tl_err is .Some(_)
+
+    let ps_args_3: Vec<str> = bab_posix_ps_args(false)
+    assert str_vec_contains(ps_args_3, "-ww") && str_vec_contains(ps_args_3, "-eo") && str_vec_contains(ps_args_3, "pid=,pcpu=,comm=")
+    let ps_args_d: Vec<str> = bab_posix_ps_args(true)
+    assert str_vec_contains(ps_args_d, "-ww") && str_vec_contains(ps_args_d, "-eo") && str_vec_contains(ps_args_d, "pid=,lstart=,time=,comm=")
+    let c_env: Vec<str> = bab_build_lc_all_c_env([
+        BenchAbEnvEntry { key: "PATH", value: "/usr/bin" },
+        BenchAbEnvEntry { key: "LC_ALL", value: "de_DE.UTF-8" },
+        BenchAbEnvEntry { key: "LC_NUMERIC", value: "fr_FR.UTF-8" },
+        BenchAbEnvEntry { key: "LC_TIME", value: "de_DE.UTF-8" },
+        BenchAbEnvEntry { key: "LANG", value: "de_DE.UTF-8" },
+    ])
+    assert c_env.len() == 2u64
+    assert str_vec_contains(c_env, "PATH=/usr/bin")
+    assert str_vec_contains(c_env, "LC_ALL=C")
+
+    // 4. Windows PowerShell probe null guard, unrounded threshold comparison, and strict 3-field output parser.
+    let ps_script: str = bab_build_win_proc_cpu_script([101u64, 202u64], 250u64)
+    assert ps_script.contains(r#"$null -ne $c0"#)
+    assert ps_script.contains(r#"$null -ne $c1"#)
+    assert ps_script.contains("[System.TimeSpan]")
+    assert ps_script.contains("IsNaN")
+    assert ps_script.contains("IsInfinity")
+    assert ps_script.contains(r#"$pct -le 0.5"#)
+    assert ps_script.contains("'F6'")
+
+    let w_parsed: Vec<(u64, f64)> = bab_parse_win_proc_cpu_output(
+        CmdResult {
+            code: 0u8
+            stdout: "101|0.500000|1\r\n102|0.500000|0\r\n103|0.504000|0\r\n104|0.50|0\r\n105|0.900000|1\r\n106|0.000000|maybe\r\n107|0.00\r\n"
+            stderr: ""
+        },
+    )
+    assert w_parsed.len() == 4u64
+    let w_samples: Vec<BenchAbProcSample> = [
+        BenchAbProcSample { name: "deno.exe", pid: 101u64, cpu_pct: -1.0f64 },
+        BenchAbProcSample { name: "deno.exe", pid: 102u64, cpu_pct: -1.0f64 },
+        BenchAbProcSample { name: "deno.exe", pid: 103u64, cpu_pct: -1.0f64 },
+        BenchAbProcSample { name: "deno.exe", pid: 104u64, cpu_pct: -1.0f64 },
+        BenchAbProcSample { name: "deno.exe", pid: 105u64, cpu_pct: -1.0f64 },
+        BenchAbProcSample { name: "deno.exe", pid: 107u64, cpu_pct: -1.0f64 },
+    ]
+    bab_apply_win_proc_cpu_samples(mut w_samples, w_parsed)
+    let (wc2, wi2): (Vec<str>, Vec<str>) = bench_ab_partition_conflicting_processes(w_samples.view_of(), 1u64, empty.view_of(), true)
+    assert wi2.len() == 1u64 && wi2[0u64] == "deno.exe (pid 101, cpu 0.5%)"
+    assert wc2.len() == 5u64
+
+    // 5. Verbatim \\?\ prefix stripped even when --clot-arm-b is already absolute (drive and UNC).
+    assert bab_strip_win_verbatim("\\\\?\\D:\\packs\\bare.clot") == "D:\\packs\\bare.clot"
+    assert bab_strip_win_verbatim("\\\\?\\UNC\\srv\\share\\bare.clot") == "\\\\srv\\share\\bare.clot"
+    assert bab_strip_win_verbatim("\\\\?\\unc\\srv\\share\\bare.clot") == "\\\\srv\\share\\bare.clot"
+    assert bab_strip_win_verbatim("/opt/packs/bare.clot") == "/opt/packs/bare.clot"
+
+    // 6. Arm B .clot absence sentinel, legacy checkpoint resume (rerun Arm B), and mid-run digest pinning.
+    let m_none: Vec<BenchAbEnvEntry> = [BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE }]
+    let m_aaaa: Vec<BenchAbEnvEntry> = [BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: "aaaa1111" }]
+    let m_bbbb: Vec<BenchAbEnvEntry> = [BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: "bbbb2222" }]
+    let m_empty: Vec<BenchAbEnvEntry> = Vec.new<BenchAbEnvEntry>()
+    assert bab_merge_cell_mods_sha256(BenchAbArm.B, .Some(BENCH_AB_CLOT_NONE), m_none, true, true, m_none) is .Ok(_)
+    assert bab_merge_cell_mods_sha256(BenchAbArm.B, .Some(BENCH_AB_CLOT_NONE), m_none, true, true, m_aaaa) is .Err(_)
+    assert bab_merge_cell_mods_sha256(BenchAbArm.B, .Some("aaaa1111"), m_aaaa, true, true, m_none) is .Err(_)
+    assert bab_merge_cell_mods_sha256(BenchAbArm.B, .Some("aaaa1111"), m_aaaa, true, true, m_bbbb) is .Err(_)
+    assert bab_merge_cell_mods_sha256(BenchAbArm.B, .Some("aaaa1111"), m_aaaa, true, true, m_empty) is .Err(_)
+    assert bab_merge_cell_mods_sha256(BenchAbArm.B, .Some("AAAA1111"), m_aaaa, true, true, m_aaaa) is .Ok(_)
+    // Failed trial cannot overwrite previously pinned mods_sha256.
+    match bab_merge_cell_mods_sha256(BenchAbArm.B, .Some("aaaa1111"), m_aaaa, true, false, m_bbbb) {
+        .Ok(kept) => assert bab_env_get(kept, BENCH_AB_CLOT_DIGEST_KEY) == .Some("aaaa1111"),
+        .Err(_) => assert false,
+    }
+    // Non-Arm-B drift across ok trials is also rejected.
+    assert bab_merge_cell_mods_sha256(BenchAbArm.C, .None, m_aaaa, true, true, m_bbbb) is .Err(_)
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess, sys.SysC } {
+        assert bab_resolve_clot_abs("\\\\?\\D:\\packs\\bare.clot", true) == "D:\\packs\\bare.clot"
+        assert bab_resolve_clot_abs("\\\\?\\D:\\packs\\bare.clot", false) == "D:\\packs\\bare.clot"
+        assert bab_resolve_clot_abs("\\\\?\\UNC\\srv\\share\\bare.clot", true) == "\\\\srv\\share\\bare.clot"
+        let po_v: BenchAbPlanOptions = bab_test_default_plan_opts(BenchAbMachine.Adais, BenchAbArm.B)
+        po_v.clot_arm_b = .Some("\\\\?\\D:\\packs\\bare.clot")
+        match bench_ab_build_launch_plan(po_v) {
+            .Ok(p) => {
+                assert bab_find_jvm_arg_val(p.jvm_args, "-Dmarrow.clot=") == "D:\\packs\\bare.clot"
+                assert str_vec_contains(p.jvm_args, "-Dmarrow.mc=1.21.1")
+                assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:").len() == 0u64
+            },
+            .Err(_) => assert false,
+        }
+        // Arm C emits -Dmarrow.mc=1.21.1 and appends -Xbootclasspath/a: when agent_jar lives outside bridge_jar's directory.
+        let po_c_mc: BenchAbPlanOptions = bab_test_default_plan_opts(BenchAbMachine.Air, BenchAbArm.C)
+        match bench_ab_build_launch_plan(po_c_mc) {
+            .Ok(p) => {
+                assert str_vec_contains(p.jvm_args, "-Dmarrow.mc=1.21.1")
+                assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:").len() == 0u64
+            },
+            .Err(_) => assert false,
+        }
+        let po_b_sep: BenchAbPlanOptions = bab_test_default_plan_opts(BenchAbMachine.Air, BenchAbArm.B)
+        po_b_sep.agent_jar = .Some("/opt/custom/marrow-agent-core.jar")
+        match bench_ab_build_launch_plan(po_b_sep) {
+            .Ok(p) => {
+                assert str_vec_contains(p.jvm_args, "-Dmarrow.mc=1.21.1")
+                assert bab_find_jvm_arg_val(p.jvm_args, "-Xbootclasspath/a:").ends_with("marrow-bridge-core.jar")
+            },
+            .Err(_) => assert false,
+        }
+
+        let sched_b: Vec<BenchAbScheduleItem> = match bench_ab_build_schedule([BenchAbArm.B], ["1920x1080"], 2u32, .None) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return },
+        }
+        let rec_absent_json: str = bench_ab_format_receipt_json(bab_test_make_arm_b_receipt(false, m_none, 2u32, 2u64))
+        assert validate_bench_receipt(rec_absent_json).len() == 0u64
+        let exp_absent_none: BenchAbResumeExpect = BenchAbResumeExpect {
+            machine: BenchAbMachine.Adais, arms: [BenchAbArm.B], resolutions: ["1920x1080"]
+            runs: 2u32, display_scale: 1u32, render_distance: 12u32, allow_clouds: false
+            hide_hud: false, hide_hand: false, arm_b_clot_sha256: .None
+        }
+        let exp_absent_sent: BenchAbResumeExpect = BenchAbResumeExpect {
+            machine: BenchAbMachine.Adais, arms: [BenchAbArm.B], resolutions: ["1920x1080"]
+            runs: 2u32, display_scale: 1u32, render_distance: 12u32, allow_clouds: false
+            hide_hud: false, hide_hand: false, arm_b_clot_sha256: .Some("NONE")
+        }
+        let exp_digest: BenchAbResumeExpect = BenchAbResumeExpect {
+            machine: BenchAbMachine.Adais, arms: [BenchAbArm.B], resolutions: ["1920x1080"]
+            runs: 2u32, display_scale: 1u32, render_distance: 12u32, allow_clouds: false
+            hide_hud: false, hide_hand: false, arm_b_clot_sha256: .Some("aaaa1111")
+        }
+        match bench_ab_load_resume_checkpoint(rec_absent_json, exp_absent_none, sched_b.view_of()) {
+            .Ok(st) => assert st.completed_trials == 1u64 && st.cells[0u64].trials.len() == 1u64,
+            .Err(_) => assert false,
+        }
+        match bench_ab_load_resume_checkpoint(rec_absent_json, exp_absent_sent, sched_b.view_of()) {
+            .Ok(st) => assert st.completed_trials == 1u64 && st.cells[0u64].trials.len() == 1u64,
+            .Err(_) => assert false,
+        }
+        assert bench_ab_load_resume_checkpoint(rec_absent_json, exp_digest, sched_b.view_of()) is .Err(_)
+
+        let rec_dig_json: str = bench_ab_format_receipt_json(bab_test_make_arm_b_receipt(false, m_aaaa, 2u32, 2u64))
+        assert bench_ab_load_resume_checkpoint(rec_dig_json, exp_absent_none, sched_b.view_of()) is .Err(_)
+        assert bench_ab_load_resume_checkpoint(rec_dig_json, exp_absent_sent, sched_b.view_of()) is .Err(_)
+
+        // Legacy A+B checkpoint without marrow.clot retains Arm A and discards Arm B so Arm B reruns.
+        let sched_ab: Vec<BenchAbScheduleItem> = match bench_ab_build_schedule([BenchAbArm.A, BenchAbArm.B], ["1920x1080"], 1u32, .None) {
+            .Ok(s) => move s,
+            .Err(_) => { assert false; return },
+        }
+        let rec_legacy_json: str = bench_ab_format_receipt_json(bab_test_make_arm_b_receipt(true, m_empty, 1u32, 2u64))
+        assert validate_bench_receipt(rec_legacy_json).len() == 0u64
+        let exp_ab_absent: BenchAbResumeExpect = BenchAbResumeExpect {
+            machine: BenchAbMachine.Adais, arms: [BenchAbArm.A, BenchAbArm.B], resolutions: ["1920x1080"]
+            runs: 1u32, display_scale: 1u32, render_distance: 12u32, allow_clouds: false
+            hide_hud: false, hide_hand: false, arm_b_clot_sha256: .None
+        }
+        match bench_ab_load_resume_checkpoint(rec_legacy_json, exp_ab_absent, sched_ab.view_of()) {
+            .Ok(st) => {
+                assert st.completed_trials == 1u64
+                assert st.cells.len() == 2u64
+                assert st.cells[0u64].arm == BenchAbArm.A && st.cells[0u64].trials.len() == 1u64
+                assert st.cells[1u64].arm == BenchAbArm.B && st.cells[1u64].trials.len() == 0u64 && st.cells[1u64].mods_sha256.len() == 0u64
+            },
+            .Err(_) => assert false,
+        }
+        assert bab_collect_discarded_arm_b_resume_warnings(rec_legacy_json).len() == 1u64
+        assert bab_collect_discarded_arm_b_resume_warnings(rec_absent_json).len() == 0u64
+        // Tampered completed_trials on legacy checkpoint is still rejected.
+        let tampered_legacy: str = bab_replace_str(rec_legacy_json, "\"completed_trials\": 2", "\"completed_trials\": 1")
+        assert bench_ab_load_resume_checkpoint(tampered_legacy, exp_ab_absent, sched_ab.view_of()) is .Err(_)
+
+        // End-to-end resume of legacy A+B checkpoint reruns Arm B and records explicit "none", and end-to-end drift stops without relabeling.
+        let scratch: str = pjoin(std.sys.temp_dir(), "marrow-bab-v19-${sys.SysC.msys_pid()}")
+        fs_remove_tree_quiet(scratch)
+        defer fs_remove_tree_quiet(scratch)
+        let empty_repo: str = pjoin(scratch, "repo")
+        let tmp_root: str = pjoin(scratch, "tmp")
+        assert fs_mkdir_all(empty_repo)
+        assert fs_mkdir_all(tmp_root)
+        let legacy_part: str = pjoin(scratch, "legacy.partial.json")
+        let out_leg: str = pjoin(scratch, "legacy-out.json")
+        assert fs_write_text(legacy_part, rec_legacy_json)
+
+        let err_cap: std.sync.Shared<std.sync.Mutex<std.bytes.Bytes>> = std.sync.Shared.new_mutex<std.bytes.Bytes>(std.bytes.Bytes.new())
+        defer std.sync.Shared.release_mutex(move err_cap)
+        let st_leg: std.sync.Shared<std.sync.Mutex<BabArmBTestState>> = std.sync.Shared.new_mutex<BabArmBTestState>(BabArmBTestState {
+            executed_tags: Vec.new<str>()
+            arm_b_digests: [BENCH_AB_CLOT_NONE]
+            arm_b_calls: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move st_leg)
+
+        let opts_leg: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "A,B", "--machine", "adais", "--runs", "1", "--rd", "12",
+            "--res", "1920x1080", "--temp-root", tmp_root.clone(), "--resume", legacy_part, "--out", out_leg.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc_leg: i32 = provide { BabTestEnv("", "", empty_repo.clone(), "adais"), BabCaptureErrStdio(err_cap), BabArmBTestHooks(st_leg) } {
+            bab_execute_run_with(opts_leg, BenchAbMachine.Adais, [BenchAbArm.A, BenchAbArm.B], ["1920x1080"], out_leg)
+        }
+        assert rc_leg == 0i32
+        let tags_leg: Vec<str> = bab_test_take_arm_b_tags(st_leg)
+        assert tags_leg.len() == 1u64 && tags_leg[0u64] == "t0-B-1920x1080"
+        let leg_final: str = fs_read_text(out_leg) ?? ""
+        assert validate_bench_receipt(leg_final).len() == 0u64
+        assert leg_final.contains("\"marrow.clot\": \"none\"")
+
+        // Mid-run digest drift across trials aborts with exit 1 and keeps trial 0's pinned digest intact.
+        let pack_file: str = pjoin(scratch, "bare.clot")
+        assert fs_write_text(pack_file, "clot-v1")
+        let pack_sha: str = match bab_sha256_file_hex(pack_file) {
+            .Ok(d) => move d,
+            .Err(_) => { assert false; return },
+        }
+        let out_drift: str = pjoin(scratch, "drift-out.json")
+        let part_drift: str = bench_ab_partial_receipt_path(out_drift)
+        let st_drift: std.sync.Shared<std.sync.Mutex<BabArmBTestState>> = std.sync.Shared.new_mutex<BabArmBTestState>(BabArmBTestState {
+            executed_tags: Vec.new<str>()
+            arm_b_digests: [pack_sha.clone(), "ffffffff"]
+            arm_b_calls: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move st_drift)
+        let opts_drift: BenchAbOptions = match parse_bench_ab_args([
+            "--run", "--arms", "B", "--machine", "adais", "--runs", "2", "--rd", "12",
+            "--res", "1920x1080", "--temp-root", tmp_root, "--clot-arm-b", pack_file, "--out", out_drift.clone(),
+        ]) {
+            .Ok(o) => move o,
+            .Err(_) => { assert false; return },
+        }
+        let rc_drift: i32 = provide { BabTestEnv("", "", empty_repo, "adais"), BabCaptureErrStdio(err_cap), BabArmBTestHooks(st_drift) } {
+            bab_execute_run_with(opts_drift, BenchAbMachine.Adais, [BenchAbArm.B], ["1920x1080"], out_drift)
+        }
+        assert rc_drift == 1i32
+        assert !fs_exists(out_drift)
+        let drift_part_raw: str = fs_read_text(part_drift) ?? ""
+        assert drift_part_raw.contains("\"marrow.clot\": \"${pack_sha}\"")
+        assert !drift_part_raw.contains("ffffffff")
+
+        // Failed trial log preservation copies stdout.log, stderr.log, and logs/latest.log into <out_dir>/failed-logs/<trial_id>/.
+        let fake_gd: str = pjoin(scratch, "fake-gd")
+        assert fs_mkdir_all(pjoin(fake_gd, "logs"))
+        assert fs_write_text(pjoin(fake_gd, "stdout.log"), "out-line\n")
+        assert fs_write_text(pjoin(fake_gd, "stderr.log"), "err-line\n")
+        assert fs_write_text(pjoin(fake_gd, "logs/latest.log"), "mc-log-line\n")
+        let log_out_dir: str = pjoin(scratch, "receipt-dir")
+        assert fs_mkdir_all(log_out_dir)
+        match bab_preserve_failed_trial_logs(fake_gd, log_out_dir, "t0-B-1920x1080-42") {
+            .Some(ld) => {
+                assert ld == pjoin(pjoin(log_out_dir, "failed-logs"), "t0-B-1920x1080-42")
+                assert (fs_read_text(pjoin(ld, "stdout.log")) ?? "") == "out-line\n"
+                assert (fs_read_text(pjoin(ld, "stderr.log")) ?? "") == "err-line\n"
+                assert (fs_read_text(pjoin(ld, "latest.log")) ?? "") == "mc-log-line\n"
+            },
+            .None => assert false,
+        }
+        let empty_gd: str = pjoin(scratch, "empty-gd")
+        assert fs_mkdir_all(empty_gd)
+        assert bab_preserve_failed_trial_logs(empty_gd, log_out_dir, "t0-B-empty") is .None
+
+        // Live Windows PowerShell probe smoke check on current process (verifies syntax and 3-field parsing).
+        if is_win() {
+            let live_pid: u64 = std.sys.Process.pid().to_u64()
+            let live_samples: Vec<(u64, f64)> = bab_probe_win_proc_cpu_pct([live_pid], 150u64)
+            assert live_samples.len() == 1u64
+            let (lpid, lpct): (u64, f64) = live_samples[0u64]
+            assert lpid == live_pid && std.f64.is_finite(lpct) && lpct >= 0.0f64
+        }
     }
 }

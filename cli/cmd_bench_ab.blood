@@ -82,6 +82,10 @@ pub const BENCH_AB_IGNORE_MAX_CPU_PCT: f64 = 0.5f64
 /// Canonical `mods_sha256` key storing the active `.clot` pack SHA-256 digest for Marrow arms.
 pub const BENCH_AB_CLOT_DIGEST_KEY: str = "marrow.clot"
 
+/// Sentinel `mods_sha256` value for `BENCH_AB_CLOT_DIGEST_KEY` recording explicit Arm B `.clot`
+/// pack absence, distinct from a missing key in legacy checkpoints whose prior pack state is unknown.
+pub const BENCH_AB_CLOT_NONE: str = "none"
+
 /// Default per-trial timeout in seconds.
 pub const BENCH_AB_DEFAULT_TIMEOUT_SEC: u32 = 240u32
 
@@ -1049,7 +1053,7 @@ pub struct BenchAbResumeExpect {
     pub hide_hud: bool
     /// First-person hand hiding flag (`--hide-hand`).
     pub hide_hand: bool
-    /// Expected SHA-256 hex digest of Arm B's `.clot` pack, or `.None` when Arm B is absent or has no `.clot` file.
+    /// Expected SHA-256 hex digest of Arm B's `.clot` pack, or `.None` / `.Some("none")` when Arm B has no `.clot` file (or Arm B is not scheduled).
     pub arm_b_clot_sha256: Option<str>
 }
 
@@ -4036,11 +4040,28 @@ priv fn bab_resolve_mod_pattern_source(
     (placeholder, .None)
 }
 
-priv fn bab_resolve_clot_abs(raw: str, resolve_local: bool) -> str needs { std.sys.Fs } {
-    if !resolve_local || prism_is_abs_path(raw) {
-        return raw.clone()
+priv fn bab_strip_win_verbatim(p: str) -> str {
+    if p.len() >= 8u64
+        && p.byte(0u64) == '\\'
+        && p.byte(1u64) == '\\'
+        && p.byte(2u64) == '?'
+        && p.byte(3u64) == '\\'
+        && sw_ascii_lower_byte(p.byte(4u64)) == 'u'
+        && sw_ascii_lower_byte(p.byte(5u64)) == 'n'
+        && sw_ascii_lower_byte(p.byte(6u64)) == 'c'
+        && p.byte(7u64) == '\\'
+    {
+        return "\\\\${p[8u64..p.len()]}"
     }
-    prism_strip_win_verbatim(resolve_abs_path(raw))
+    prism_strip_win_verbatim(p)
+}
+
+priv fn bab_resolve_clot_abs(raw: str, resolve_local: bool) -> str needs { std.sys.Fs } {
+    let cleaned: str = bab_strip_win_verbatim(raw)
+    if !resolve_local || prism_is_abs_path(cleaned) {
+        return cleaned
+    }
+    bab_strip_win_verbatim(resolve_abs_path(cleaned))
 }
 
 /// Builds a complete `BenchAbLaunchPlan` for the given machine, arm, and options.
@@ -4245,6 +4266,16 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
 
     if arm.driver == BenchAbDriver.Marrow {
         jvm_args.push("-javaagent:${agent_jar}")
+        let bridge_dir_norm: str = bab_replace_char(pparent(bridge_jar), '\\', '/')
+        let agent_dir_norm: str = bab_replace_char(pparent(agent_jar), '\\', '/')
+        let same_jar_dir: bool = if plat == "win32" {
+            bab_lower(bridge_dir_norm) == bab_lower(agent_dir_norm)
+        } else {
+            bridge_dir_norm == agent_dir_norm
+        }
+        if bridge_jar.len() > 0u64 && !same_jar_dir {
+            jvm_args.push("-Xbootclasspath/a:${bridge_jar}")
+        }
         if eff_java_slot != BenchAbJavaSlot.Java8 {
             jvm_args.push("--enable-native-access=ALL-UNNAMED")
         }
@@ -4257,6 +4288,7 @@ pub fn bench_ab_build_launch_plan(opts: BenchAbPlanOptions) -> Result<BenchAbLau
         }
         jvm_args.push("-Dmarrow.gamedir=${game_dir}")
         jvm_args.push("-Dmarrow.agent=true")
+        jvm_args.push("-Dmarrow.mc=${mc_ver_s}")
         jvm_args.push("-Dmarrow.perf.enabled=${pf_s}")
         jvm_args.push("-Dmarrow.perf.idle=false")
         jvm_args.push("-Dmarrow.bloodstream.enabled=${bs_s}")
@@ -4668,6 +4700,9 @@ priv fn bab_is_zero_cpu_daemon(norm_name: str) -> bool {
 }
 
 priv fn bab_name_matches_ignore_list(norm_name: str, ignore_names: [str]) -> bool {
+    if norm_name.len() == 0u64 {
+        return false
+    }
     let i: u64 = 0u64
     while i < ignore_names.len() {
         if bench_ab_normalize_process_name(ignore_names[i]) == norm_name {
@@ -4685,6 +4720,12 @@ priv fn bab_name_is_ignorable(raw_name: str, ignore_names: [str], ignore_zero_cp
     }
     (ignore_zero_cpu_daemons && bab_is_zero_cpu_daemon(norm))
         || bab_name_matches_ignore_list(norm, ignore_names)
+}
+
+priv fn bab_is_filtered_candidate_process(raw_name: str, ignore_names: [str], ignore_zero_cpu_daemons: bool) -> bool {
+    bench_ab_is_conflicting_process(raw_name)
+        || bench_ab_is_protected_process(raw_name)
+        || bab_name_is_ignorable(raw_name, ignore_names, ignore_zero_cpu_daemons)
 }
 
 priv fn bab_cpu_pct_is_idle(cpu_pct: f64) -> bool {
@@ -4739,8 +4780,8 @@ pub fn bench_ab_partition_conflicting_processes(
     let i: u64 = 0u64
     while i < entries.len() {
         let e: BenchAbProcSample = entries[i]
-        if e.pid != self_pid && bench_ab_is_conflicting_process(e.name) {
-            if has_filter && bab_name_is_ignorable(e.name, ignore_names, ignore_zero_cpu_daemons) && bab_cpu_pct_is_idle(e.cpu_pct) {
+        if e.pid != self_pid && bab_is_filtered_candidate_process(e.name, ignore_names, ignore_zero_cpu_daemons) {
+            if bab_name_is_ignorable(e.name, ignore_names, ignore_zero_cpu_daemons) && bab_cpu_pct_is_idle(e.cpu_pct) {
                 let shown_cpu: f64 = if e.cpu_pct <= 0.0f64 { 0.0f64 } else { e.cpu_pct }
                 ignored.push("${e.name} (pid ${e.pid}, cpu ${fmt_f64_n(shown_cpu, 1u8)}%)")
             } else {
@@ -4783,30 +4824,439 @@ priv fn bab_parse_nonneg_cpu_pct(tok: str) -> Option<f64> {
     }
 }
 
-priv fn bab_is_unknown_cpu_token(tok: str) -> bool {
-    let low: str = bab_lower(tok.trim())
-    if low == "-" || low == "?" || low == "nan" || low == "inf" || low == "-inf" || low == "+inf" {
-        return true
+priv fn bab_posix_ps_args(delta_mode: bool) -> Vec<str> {
+    let fmt: str = if delta_mode { "pid=,lstart=,time=,comm=" } else { "pid=,pcpu=,comm=" }
+    ["-ww", "-eo", fmt]
+}
+
+priv fn bab_build_lc_all_c_env(base: Vec<BenchAbEnvEntry>) -> Vec<str> {
+    let out: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(base.len() + 1u64)
+    let i: u64 = 0u64
+    while i < base.len() {
+        let k: str = base[i].key
+        if k != "LC_ALL" && k != "LC_NUMERIC" && k != "LC_TIME" && k != "LANG" {
+            out.push(BenchAbEnvEntry { key: k.clone(), value: base[i].value.clone() })
+        }
+        i += 1u64
     }
-    if low.len() == 0u64 {
+    out.push(BenchAbEnvEntry { key: "LC_ALL", value: "C" })
+    bab_env_entries_to_kv_strs(out)
+}
+
+priv fn bab_run_ps_capture(args: Vec<str>) -> CmdResult needs { std.sys.Env, std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("ps")
+    cmd.args = args.clone()
+    cmd.cwd = ""
+    cmd.env = .Some(bab_build_lc_all_c_env(bab_current_process_env_entries()))
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    try {
+        let out: std.sys.Output = std.sys.Process.run_status(cmd)?
+        CmdResult {
+            code: exit_code_of(out.status)
+            stdout: out.stdout.clone()
+            stderr: out.stderr.clone()
+        }
+    } catch {
+        std.sys.IoError { .. } => CmdResult {
+            code: 127u8
+            stdout: ""
+            stderr: "failed to launch ps"
+        },
+    }
+}
+
+priv struct BabPosixDeltaRow {
+    pub pid: u64
+    pub name: str
+    pub lstart: str
+    pub lstart_valid: bool
+    pub cpu_ns: Option<u64>
+    pub has_frac: bool
+}
+
+priv fn bab_next_ws_token(s: str, start: u64) -> Option<(str, u64)> {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i < n && (s.byte(i) == ' ' || s.byte(i) == '\t') {
+        i += 1u64
+    }
+    if i >= n {
+        return .None
+    }
+    let j: u64 = i
+    while j < n && s.byte(j) != ' ' && s.byte(j) != '\t' {
+        j += 1u64
+    }
+    .Some((s[i..j].clone(), j))
+}
+
+priv fn bab_last_ws_token(s: str) -> str {
+    let t: str = s.trim()
+    let i: u64 = t.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c: u8 = t.byte(i)
+        if c == ' ' || c == '\t' {
+            return t[i + 1u64..t.len()].clone()
+        }
+    }
+    t.clone()
+}
+
+priv fn bab_is_ascii_letters(s: str, exact_len: u64) -> bool {
+    if s.len() != exact_len {
         return false
     }
-    let c0: u8 = low.byte(0u64)
-    if c0 == '-' || c0 == '+' {
-        return true
-    }
-    let has_digit: bool = false
     let i: u64 = 0u64
-    while i < low.len() {
-        let c: u8 = low.byte(i)
-        if c >= '0' && c <= '9' {
-            has_digit = true
-        } else if c != '.' && c != ',' && c != '%' {
+    while i < exact_len {
+        if !cli_ascii_is_alpha(s.byte(i)) {
             return false
         }
         i += 1u64
     }
-    has_digit
+    true
+}
+
+priv fn bab_is_valid_lstart_tokens(toks: [str]) -> bool {
+    if toks.len() < 5u64 {
+        return false
+    }
+    let dow: str = toks[0u64]
+    let mon: str = toks[1u64]
+    let day: str = toks[2u64]
+    let tod: str = toks[3u64]
+    let year: str = toks[4u64]
+    if !bab_is_ascii_letters(dow, 3u64) || !bab_is_ascii_letters(mon, 3u64) {
+        return false
+    }
+    if day.len() == 0u64 || day.len() > 2u64 {
+        return false
+    }
+    let day_ok: bool = match bab_parse_u64_digits(day) {
+        .Some(d) => d >= 1u64 && d <= 31u64,
+        .None => false,
+    }
+    if !day_ok {
+        return false
+    }
+    if tod.len() != 8u64 || tod.byte(2u64) != ':' || tod.byte(5u64) != ':' {
+        return false
+    }
+    let hh_ok: bool = match bab_parse_u64_digits(tod[0u64..2u64]) {
+        .Some(h) => h < 24u64,
+        .None => false,
+    }
+    let mm_ok: bool = match bab_parse_u64_digits(tod[3u64..5u64]) {
+        .Some(m) => m < 60u64,
+        .None => false,
+    }
+    let ss_ok: bool = match bab_parse_u64_digits(tod[6u64..8u64]) {
+        .Some(sec) => sec <= 60u64,
+        .None => false,
+    }
+    if !hh_ok || !mm_ok || !ss_ok {
+        return false
+    }
+    if year.len() != 4u64 {
+        return false
+    }
+    match bab_parse_u64_digits(year) {
+        .Some(y) => y >= 1970u64,
+        .None => false,
+    }
+}
+
+priv fn bab_parse_posix_cpu_time_ns(tok: str) -> Option<(u64, bool)> {
+    let t: str = tok.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let days: u64 = 0u64
+    let has_days: bool = false
+    let rest: str = t.clone()
+    match bab_find_substr(t, "-", 0u64) {
+        .Some(dash) => {
+            if dash == 0u64 || dash + 1u64 >= t.len() {
+                return .None
+            }
+            if bab_find_substr(t, "-", dash + 1u64) is .Some(_) {
+                return .None
+            }
+            match bab_parse_u64_digits(t[0u64..dash]) {
+                .Some(d) => {
+                    if d > 100000u64 {
+                        return .None
+                    }
+                    days = d
+                    has_days = true
+                    rest = t[dash + 1u64..t.len()].clone()
+                },
+                .None => return .None,
+            }
+        },
+        .None => (),
+    }
+    let frac_ns: u64 = 0u64
+    let has_frac: bool = false
+    let hms: str = rest.clone()
+    match bab_find_substr(rest, ".", 0u64) {
+        .Some(dot) => {
+            if dot == 0u64 || dot + 1u64 >= rest.len() {
+                return .None
+            }
+            if bab_find_substr(rest, ".", dot + 1u64) is .Some(_) {
+                return .None
+            }
+            let frac_str: str = rest[dot + 1u64..rest.len()]
+            if frac_str.len() > 9u64 || !is_all_digits(frac_str) {
+                return .None
+            }
+            match bab_parse_u64_digits(frac_str) {
+                .Some(fv) => {
+                    let scaled: u64 = fv
+                    let pad: u64 = 9u64 - frac_str.len()
+                    let pi: u64 = 0u64
+                    while pi < pad {
+                        scaled *= 10u64
+                        pi += 1u64
+                    }
+                    frac_ns = scaled
+                    has_frac = true
+                    hms = rest[0u64..dot].clone()
+                },
+                .None => return .None,
+            }
+        },
+        .None => (),
+    }
+    let parts: Vec<str> = bab_split_byte(hms, ':')
+    let hours: u64 = 0u64
+    let mins: u64 = 0u64
+    let secs: u64 = 0u64
+    if parts.len() == 2u64 && !has_days {
+        match (bab_parse_u64_digits(parts[0u64]), bab_parse_u64_digits(parts[1u64])) {
+            (.Some(m), .Some(s)) => {
+                if m > 100000000u64 || s >= 60u64 {
+                    return .None
+                }
+                mins = m
+                secs = s
+            },
+            _ => return .None,
+        }
+    } else if parts.len() == 3u64 {
+        match (bab_parse_u64_digits(parts[0u64]), bab_parse_u64_digits(parts[1u64]), bab_parse_u64_digits(parts[2u64])) {
+            (.Some(h), .Some(m), .Some(s)) => {
+                if has_days && h >= 24u64 {
+                    return .None
+                }
+                if h > 1000000u64 || m >= 60u64 || s >= 60u64 {
+                    return .None
+                }
+                hours = h
+                mins = m
+                secs = s
+            },
+            _ => return .None,
+        }
+    } else {
+        return .None
+    }
+    let total_secs: u64 = days * 86400u64 + hours * 3600u64 + mins * 60u64 + secs
+    if total_secs > 10000000000u64 {
+        return .None
+    }
+    .Some((total_secs * 1000000000u64 + frac_ns, has_frac))
+}
+
+priv fn bab_parse_posix_delta_line(line: str) -> Option<BabPosixDeltaRow> {
+    let t: str = line.trim()
+    if t.len() == 0u64 {
+        return .None
+    }
+    let (pid_tok, p0): (str, u64) = match bab_next_ws_token(t, 0u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let pid: u64 = match bab_parse_u64_digits(pid_tok) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let after_pid: str = t[p0..t.len()].trim()
+    if after_pid.len() == 0u64 {
+        return .None
+    }
+    let toks: Vec<str> = Vec.with_capacity<str>(6u64)
+    let cur: u64 = p0
+    let ti: u64 = 0u64
+    while ti < 6u64 {
+        match bab_next_ws_token(t, cur) {
+            .Some((tk, next_pos)) => {
+                toks.push(move tk)
+                cur = next_pos
+            },
+            .None => break,
+        }
+        ti += 1u64
+    }
+    if toks.len() < 6u64 {
+        let fb: str = bab_last_ws_token(after_pid)
+        return .Some(BabPosixDeltaRow {
+            pid: pid
+            name: bab_lower(pbase(fb))
+            lstart: ""
+            lstart_valid: false
+            cpu_ns: .None
+            has_frac: false
+        })
+    }
+    let comm: str = t[cur..t.len()].trim()
+    if comm.len() == 0u64 {
+        return .None
+    }
+    let dow: str = toks[0u64].clone()
+    let mon: str = toks[1u64].clone()
+    let day: str = toks[2u64].clone()
+    let tod: str = toks[3u64].clone()
+    let year: str = toks[4u64].clone()
+    let time_tok: str = toks[5u64].clone()
+    let lstart_ok: bool = bab_is_valid_lstart_tokens(toks.view_of())
+    if !lstart_ok {
+        return .Some(BabPosixDeltaRow {
+            pid: pid
+            name: bab_lower(pbase(comm))
+            lstart: ""
+            lstart_valid: false
+            cpu_ns: .None
+            has_frac: false
+        })
+    }
+    let (cpu_ns, has_frac): (Option<u64>, bool) = match bab_parse_posix_cpu_time_ns(time_tok) {
+        .Some((ns, hf)) => (.Some(ns), hf),
+        .None => (.None, false),
+    }
+    .Some(BabPosixDeltaRow {
+        pid: pid
+        name: bab_lower(pbase(comm))
+        lstart: "${dow} ${mon} ${day} ${tod} ${year}"
+        lstart_valid: true
+        cpu_ns: cpu_ns
+        has_frac: has_frac
+    })
+}
+
+priv fn bab_parse_posix_delta_entries_cmd(r: CmdResult) -> (Vec<BabPosixDeltaRow>, Option<str>) {
+    if r.code != 0u8 {
+        let snip: str = bab_cmd_err_snippet(r.stderr, r.stdout)
+        return (Vec.new<BabPosixDeltaRow>(), .Some("Failed to inspect running processes via ps (exit ${r.code})${snip}."))
+    }
+    let rows: Vec<BabPosixDeltaRow> = Vec.new<BabPosixDeltaRow>()
+    let lines: Vec<str> = doc_split_lines(r.stdout)
+    let i: u64 = 0u64
+    while i < lines.len() {
+        match bab_parse_posix_delta_line(lines[i]) {
+            .Some(row) => rows.push(move row),
+            .None => (),
+        }
+        i += 1u64
+    }
+    if rows.len() == 0u64 {
+        if r.stdout.trim().len() > 0u64 {
+            let snip: str = bab_cmd_err_snippet("", r.stdout)
+            return (Vec.new<BabPosixDeltaRow>(), .Some("Failed to parse running processes from ps output${snip}."))
+        }
+        return (Vec.new<BabPosixDeltaRow>(), .Some("Failed to inspect running processes via ps: command exited 0 but returned 0 process rows."))
+    }
+    (rows, .None)
+}
+
+priv fn bab_count_posix_delta_pid(rows: [BabPosixDeltaRow], pid: u64) -> u64 {
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rows.len() {
+        if rows[i].pid == pid {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}
+
+priv fn bab_compute_posix_delta_samples(
+    r0: CmdResult,
+    r1: CmdResult,
+    elapsed_ns: u64,
+) -> (Vec<BenchAbProcSample>, Option<str>) {
+    let (rows0, err0): (Vec<BabPosixDeltaRow>, Option<str>) = bab_parse_posix_delta_entries_cmd(r0)
+    match err0 {
+        .Some(e) => return (Vec.new<BenchAbProcSample>(), .Some(move e)),
+        .None => (),
+    }
+    let (rows1, err1): (Vec<BabPosixDeltaRow>, Option<str>) = bab_parse_posix_delta_entries_cmd(r1)
+    match err1 {
+        .Some(e) => return (Vec.new<BenchAbProcSample>(), .Some(move e)),
+        .None => (),
+    }
+    let entries: Vec<BenchAbProcSample> = Vec.with_capacity<BenchAbProcSample>(rows1.len())
+    let i: u64 = 0u64
+    while i < rows1.len() {
+        let s1_pid: u64 = rows1[i].pid
+        let s1_name: str = rows1[i].name.clone()
+        let cpu_pct: f64 = -1.0f64
+        if elapsed_ns > 0u64
+            && rows1[i].lstart_valid
+            && bab_count_posix_delta_pid(rows1.view_of(), s1_pid) == 1u64
+            && bab_count_posix_delta_pid(rows0.view_of(), s1_pid) == 1u64
+        {
+            match rows1[i].cpu_ns {
+                .Some(c1) => {
+                    let s1_norm: str = bench_ab_normalize_process_name(s1_name)
+                    let j: u64 = 0u64
+                    while j < rows0.len() {
+                        if rows0[j].pid == s1_pid {
+                            if rows0[j].lstart_valid
+                                && rows0[j].lstart == rows1[i].lstart
+                                && bench_ab_normalize_process_name(rows0[j].name) == s1_norm
+                            {
+                                match rows0[j].cpu_ns {
+                                    .Some(c0) => {
+                                        if c1 >= c0 {
+                                            let delta_ns: u64 = c1 - c0
+                                            let coarse_zero: bool = delta_ns == 0u64
+                                                && !rows0[j].has_frac
+                                                && !rows1[i].has_frac
+                                                && elapsed_ns < 1000000000u64
+                                            if !coarse_zero {
+                                                let pct: f64 = (delta_ns.to_f64() / elapsed_ns.to_f64()) * 100.0f64
+                                                // Guard 0.5% (1/200) boundary against float rounding downward.
+                                                let strictly_above_half: bool = BENCH_AB_IGNORE_MAX_CPU_PCT == 0.5f64
+                                                    && (delta_ns > 92233720368547758u64 || delta_ns * 200u64 > elapsed_ns)
+                                                if std.f64.is_finite(pct) && pct >= 0.0f64 {
+                                                    cpu_pct = if strictly_above_half && pct <= BENCH_AB_IGNORE_MAX_CPU_PCT {
+                                                        BENCH_AB_IGNORE_MAX_CPU_PCT + 0.01f64
+                                                    } else {
+                                                        pct
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            }
+                            break
+                        }
+                        j += 1u64
+                    }
+                },
+                .None => (),
+            }
+        }
+        entries.push(BenchAbProcSample { name: move s1_name, pid: s1_pid, cpu_pct: cpu_pct })
+        i += 1u64
+    }
+    (entries, .None)
 }
 
 priv fn bab_parse_proc_entries_cmd(r: CmdResult, is_windows: bool) -> (Vec<BenchAbProcSample>, Option<str>) {
@@ -4863,7 +5313,7 @@ priv fn bab_parse_proc_entries_cmd(r: CmdResult, is_windows: bool) -> (Vec<Bench
                                 let (cpu_pct, raw_comm): (f64, str) = if after_cpu.len() > 0u64 {
                                     match bab_parse_nonneg_cpu_pct(tok2) {
                                         .Some(cpu) => (cpu, after_cpu),
-                                        .None => if bab_is_unknown_cpu_token(tok2) { (-1.0f64, after_cpu) } else { (-1.0f64, after_pid) },
+                                        .None => (-1.0f64, after_cpu),
                                     }
                                 } else {
                                     (-1.0f64, after_pid)
@@ -4878,9 +5328,12 @@ priv fn bab_parse_proc_entries_cmd(r: CmdResult, is_windows: bool) -> (Vec<Bench
             i += 1u64
         }
     }
-    if entries.len() == 0u64 && r.stdout.trim().len() > 0u64 {
-        let snip: str = bab_cmd_err_snippet("", r.stdout)
-        return (Vec.new<BenchAbProcSample>(), .Some("Failed to parse running processes from ${tool} output${snip}."))
+    if entries.len() == 0u64 {
+        if r.stdout.trim().len() > 0u64 {
+            let snip: str = bab_cmd_err_snippet("", r.stdout)
+            return (Vec.new<BenchAbProcSample>(), .Some("Failed to parse running processes from ${tool} output${snip}."))
+        }
+        return (Vec.new<BenchAbProcSample>(), .Some("Failed to inspect running processes via ${tool}: command exited 0 but returned 0 process rows."))
     }
     (entries, .None)
 }
@@ -4929,9 +5382,24 @@ priv fn bab_parse_win_proc_cpu_output(r: CmdResult) -> Vec<(u64, f64)> {
     while i < lines.len() {
         let line: str = lines[i].trim()
         let parts: Vec<str> = bab_split_byte(line, '|')
-        if parts.len() == 2u64 {
+        if parts.len() == 3u64 {
+            let idle_flag: str = parts[2u64].trim()
             match (bab_parse_u64_digits(parts[0u64].trim()), bab_parse_nonneg_cpu_pct(parts[1u64])) {
-                (.Some(pid), .Some(pct)) => out.push((pid, pct)),
+                (.Some(pid), .Some(pct)) => {
+                    if idle_flag == "1" {
+                        if bab_cpu_pct_is_idle(pct) {
+                            out.push((pid, pct))
+                        }
+                    } else if idle_flag == "0" {
+                        // Preserve unrounded > threshold decision when fixed-point formatting rounded down.
+                        let eff: f64 = if pct <= BENCH_AB_IGNORE_MAX_CPU_PCT {
+                            BENCH_AB_IGNORE_MAX_CPU_PCT + 0.01f64
+                        } else {
+                            pct
+                        }
+                        out.push((pid, eff))
+                    }
+                },
                 _ => (),
             }
         }
@@ -4940,12 +5408,9 @@ priv fn bab_parse_win_proc_cpu_output(r: CmdResult) -> Vec<(u64, f64)> {
     out
 }
 
-priv fn bab_probe_win_proc_cpu_pct(pids: [u64], window_ms: u64) -> Vec<(u64, f64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if pids.len() == 0u64 {
-        return Vec.new<(u64, f64)>()
-    }
-    let pwsh: str = bab_find_pwsh()
-    let script_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1024u64)
+priv fn bab_build_win_proc_cpu_script(pids: [u64], window_ms: u64) -> str {
+    let thresh: str = bab_fmt_f64_trim(BENCH_AB_IGNORE_MAX_CPU_PCT, 4u8)
+    let script_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1536u64)
     script_b.push_str(r##"$ids = @("##)
     let i: u64 = 0u64
     while i < pids.len() {
@@ -4955,12 +5420,50 @@ priv fn bab_probe_win_proc_cpu_pct(pids: [u64], window_ms: u64) -> Vec<(u64, f64
         script_b.push_str(fmt_u64(pids[i]))
         i += 1u64
     }
-    script_b.push_str(r##"); $t0 = @{}; foreach ($id in $ids) { try { $p = Get-Process -Id $id -ErrorAction Stop; $t0[$id] = @($p.TotalProcessorTime.TotalMilliseconds, $p.StartTime.ToFileTimeUtc()) } catch {} }; $sw = [System.Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds "##)
+    script_b.push_str(r##"); $t0 = @{}; foreach ($id in $ids) { try { $p = Get-Process -Id $id -ErrorAction Stop; if (-not $p.HasExited) { $c0 = $p.TotalProcessorTime; $s0 = $p.StartTime; if ($null -ne $c0 -and $c0 -is [System.TimeSpan] -and $null -ne $s0 -and $s0 -is [System.DateTime]) { $m0 = [double]$c0.TotalMilliseconds; if (-not [double]::IsNaN($m0) -and -not [double]::IsInfinity($m0)) { $t0[$id] = @($c0, $m0, $s0.ToFileTimeUtc()) } } } } catch {} }; $sw = [System.Diagnostics.Stopwatch]::StartNew(); Start-Sleep -Milliseconds "##)
     script_b.push_str(fmt_u64(window_ms))
-    script_b.push_str(r##"; $dt = $sw.Elapsed.TotalMilliseconds; if ($dt -ge 100.0) { foreach ($id in $ids) { if ($t0.ContainsKey($id)) { try { $p = Get-Process -Id $id -ErrorAction Stop; if (-not $p.HasExited -and $p.StartTime.ToFileTimeUtc() -eq $t0[$id][1]) { $dc = $p.TotalProcessorTime.TotalMilliseconds - $t0[$id][0]; if ($dc -ge 0.0) { $pct = ($dc / $dt) * 100.0; Write-Output ($id.ToString() + '|' + $pct.ToString('F2', [System.Globalization.CultureInfo]::InvariantCulture)) } } } catch {} } } }"##)
-    let script: str = bytes_to_str_lossy(script_b)
+    script_b.push_str(r##"; $dt = [double]$sw.Elapsed.TotalMilliseconds; if (-not [double]::IsNaN($dt) -and -not [double]::IsInfinity($dt) -and $dt -ge 100.0) { foreach ($id in $ids) { if ($t0.ContainsKey($id)) { try { $p = Get-Process -Id $id -ErrorAction Stop; if (-not $p.HasExited) { $c0 = $t0[$id][0]; $c1 = $p.TotalProcessorTime; $s1 = $p.StartTime; if ($null -ne $c0 -and $c0 -is [System.TimeSpan] -and $null -ne $c1 -and $c1 -is [System.TimeSpan] -and $null -ne $s1 -and $s1 -is [System.DateTime] -and $s1.ToFileTimeUtc() -eq $t0[$id][2]) { $m0 = [double]$t0[$id][1]; $m1 = [double]$c1.TotalMilliseconds; if (-not [double]::IsNaN($m0) -and -not [double]::IsInfinity($m0) -and -not [double]::IsNaN($m1) -and -not [double]::IsInfinity($m1)) { $dc = $m1 - $m0; if ($dc -ge 0.0 -and -not [double]::IsNaN($dc) -and -not [double]::IsInfinity($dc)) { $pct = ($dc / $dt) * 100.0; if (-not [double]::IsNaN($pct) -and -not [double]::IsInfinity($pct)) { $idle = if ($pct -le "##)
+    script_b.push_str(thresh)
+    script_b.push_str(r##") { '1' } else { '0' }; Write-Output ($id.ToString() + '|' + $pct.ToString('F6', [System.Globalization.CultureInfo]::InvariantCulture) + '|' + $idle) } } } } } } catch {} } } }"##)
+    bytes_to_str_lossy(script_b)
+}
+
+priv fn bab_probe_win_proc_cpu_pct(pids: [u64], window_ms: u64) -> Vec<(u64, f64)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if pids.len() == 0u64 {
+        return Vec.new<(u64, f64)>()
+    }
+    let pwsh: str = bab_find_pwsh()
+    let script: str = bab_build_win_proc_cpu_script(pids, window_ms)
     let r: CmdResult = run_cmd_capture(pwsh, ["-NoProfile", "-NonInteractive", "-Command", script], "")
     bab_parse_win_proc_cpu_output(r)
+}
+
+priv fn bab_collect_win_cpu_sample_pids(
+    entries: [BenchAbProcSample],
+    self_pid: u64,
+    ignore_names: [str],
+    ignore_zero_cpu_daemons: bool,
+) -> Vec<u64> {
+    let cand_pids: Vec<u64> = Vec.new<u64>()
+    let has_filter: bool = ignore_zero_cpu_daemons || ignore_names.len() > 0u64
+    if !has_filter {
+        return cand_pids
+    }
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let e: BenchAbProcSample = entries[i]
+        if e.pid != self_pid
+            && e.pid != 0u64
+            && bab_is_filtered_candidate_process(e.name, ignore_names, ignore_zero_cpu_daemons)
+            && bab_name_is_ignorable(e.name, ignore_names, ignore_zero_cpu_daemons)
+        {
+            if !bab_u64_vec_contains(cand_pids, e.pid) {
+                cand_pids.push(e.pid)
+            }
+        }
+        i += 1u64
+    }
+    cand_pids
 }
 
 priv fn bab_u64_vec_contains(xs: Vec<u64>, target: u64) -> bool {
@@ -4995,32 +5498,36 @@ priv fn bab_probe_conflicting_processes_with(
     sample_ms: u64,
     ignore_names: [str],
     ignore_zero_cpu_daemons: bool,
+    posix_r0: Option<CmdResult>,
+    posix_r1: Option<CmdResult>,
+    posix_elapsed_ns: u64,
 ) -> (Vec<str>, Vec<str>, Option<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let win: bool = is_win()
     let self_pid: u64 = std.sys.Process.pid().to_u64()
-    let r: CmdResult = if win {
-        run_cmd_capture("tasklist", ["/FO", "CSV", "/NH"], "")
+    let has_filter: bool = ignore_zero_cpu_daemons || ignore_names.len() > 0u64
+    let (entries, err_opt): (Vec<BenchAbProcSample>, Option<str>) = if win {
+        let r: CmdResult = run_cmd_capture("tasklist", ["/FO", "CSV", "/NH"], "")
+        bab_parse_proc_entries_cmd(r, true)
+    } else if has_filter {
+        match (posix_r0, posix_r1) {
+            (.Some(r0), .Some(r1)) => bab_compute_posix_delta_samples(r0, r1, posix_elapsed_ns),
+            _ => (Vec.new<BenchAbProcSample>(), .Some("Failed to inspect running processes via ps: missing two-sample delta snapshot.")),
+        }
     } else {
-        run_cmd_capture("ps", ["-eo", "pid=,pcpu=,comm="], "")
+        let r: CmdResult = bab_run_ps_capture(bab_posix_ps_args(false))
+        bab_parse_proc_entries_cmd(r, false)
     }
-    let (entries, err_opt): (Vec<BenchAbProcSample>, Option<str>) = bab_parse_proc_entries_cmd(r, win)
     match err_opt {
         .Some(e) => return (Vec.new<str>(), Vec.new<str>(), .Some(move e)),
         .None => (),
     }
-    let has_filter: bool = ignore_zero_cpu_daemons || ignore_names.len() > 0u64
     if win && has_filter {
-        let cand_pids: Vec<u64> = Vec.new<u64>()
-        let i: u64 = 0u64
-        while i < entries.len() {
-            let e: BenchAbProcSample = entries[i]
-            if e.pid != self_pid && e.pid != 0u64 && bench_ab_is_conflicting_process(e.name) && bab_name_is_ignorable(e.name, ignore_names, ignore_zero_cpu_daemons) {
-                if !bab_u64_vec_contains(cand_pids, e.pid) {
-                    cand_pids.push(e.pid)
-                }
-            }
-            i += 1u64
-        }
+        let cand_pids: Vec<u64> = bab_collect_win_cpu_sample_pids(
+            entries.view_of(),
+            self_pid,
+            ignore_names,
+            ignore_zero_cpu_daemons,
+        )
         if cand_pids.len() > 0u64 {
             let win_ms: u64 = if sample_ms < 250u64 {
                 250u64
@@ -5395,7 +5902,16 @@ pub fn bench_ab_sample_idle_state_with(
     } else {
         sample_ms_raw
     }
-    let (cpu_raw, total_mb, free_mb): (f64, f64, f64) = if is_win() {
+    let win: bool = is_win()
+    let has_filter: bool = ignore_zero_cpu_daemons || ignore_names.len() > 0u64
+    let take_posix_delta: bool = !win && has_filter
+    let posix_r0: Option<CmdResult> = if take_posix_delta {
+        .Some(bab_run_ps_capture(bab_posix_ps_args(true)))
+    } else {
+        .None
+    }
+    let posix_t0_ns: u64 = if take_posix_delta { std.sys.Clock.now() } else { 0u64 }
+    let (cpu_raw, total_mb, free_mb): (f64, f64, f64) = if win {
         bab_sample_win_cpu_ram(sample_ms)
     } else if is_macos() {
         bab_sample_macos_cpu_ram(sample_ms)
@@ -5414,6 +5930,23 @@ pub fn bench_ab_sample_idle_state_with(
         let (tm, fm): (f64, f64) = bab_parse_linux_meminfo_mb()
         (busy, tm, fm)
     }
+    let posix_elapsed_ns: u64 = 0u64
+    let posix_r1: Option<CmdResult> = .None
+    if take_posix_delta {
+        let posix_t1_ns: u64 = std.sys.Clock.now()
+        let elapsed_now: u64 = if posix_t1_ns > posix_t0_ns { posix_t1_ns - posix_t0_ns } else { 0u64 }
+        let min_win_ms: u64 = if sample_ms < 250u64 { 250u64 } else { sample_ms }
+        let target_ns: u64 = min_win_ms * 1000000u64
+        if elapsed_now < target_ns {
+            let rem_ms: u64 = (target_ns - elapsed_now + 999999u64) / 1000000u64
+            std.sys.Clock.sleep(std.time.millis(rem_ms.to_i64()))
+            let posix_t2_ns: u64 = std.sys.Clock.now()
+            posix_elapsed_ns = if posix_t2_ns > posix_t0_ns { posix_t2_ns - posix_t0_ns } else { 0u64 }
+        } else {
+            posix_elapsed_ns = elapsed_now
+        }
+        posix_r1 = .Some(bab_run_ps_capture(bab_posix_ps_args(true)))
+    }
     let cpu_busy_pct: f64 = bab_clamp_f64(cpu_raw, 0.0f64, 100.0f64)
     let used_mb: f64 = if total_mb > free_mb { total_mb - free_mb } else { 0.0f64 }
     let used_pct: f64 = if total_mb > 0.0f64 { (used_mb / total_mb) * 100.0f64 } else { 0.0f64 }
@@ -5423,6 +5956,9 @@ pub fn bench_ab_sample_idle_state_with(
         sample_ms,
         ignore_names,
         ignore_zero_cpu_daemons,
+        posix_r0,
+        posix_r1,
+        posix_elapsed_ns,
     )
     let warnings: Vec<str> = Vec.new<str>()
     if cpu_busy_pct > max_cpu_pct {
@@ -8026,6 +8562,41 @@ priv fn bab_resolve_trial_min_ms(reported: Option<f64>, computed_ns_min_ms: f64)
     (computed, .None)
 }
 
+priv fn bab_preserve_failed_trial_logs(
+    game_dir: str,
+    out_dir: str,
+    trial_id: str,
+) -> Option<str> needs { std.sys.Fs } {
+    let src_stdout: str = pjoin(game_dir, "stdout.log")
+    let src_stderr: str = pjoin(game_dir, "stderr.log")
+    let src_latest: str = pjoin(game_dir, "logs/latest.log")
+    let has_stdout: bool = bab_fs_is_file(src_stdout)
+    let has_stderr: bool = bab_fs_is_file(src_stderr)
+    let has_latest: bool = bab_fs_is_file(src_latest)
+    if !has_stdout && !has_stderr && !has_latest {
+        return .None
+    }
+    let dst_dir: str = pjoin(pjoin(out_dir, "failed-logs"), trial_id)
+    if !fs_mkdir_all(dst_dir) {
+        return .None
+    }
+    let copied: u64 = 0u64
+    if has_stdout && bab_copy_file(src_stdout, pjoin(dst_dir, "stdout.log")) {
+        copied += 1u64
+    }
+    if has_stderr && bab_copy_file(src_stderr, pjoin(dst_dir, "stderr.log")) {
+        copied += 1u64
+    }
+    if has_latest && bab_copy_file(src_latest, pjoin(dst_dir, "latest.log")) {
+        copied += 1u64
+    }
+    if copied == 0u64 {
+        .None
+    } else {
+        .Some(move dst_dir)
+    }
+}
+
 priv fn bab_run_single_trial(
     item: BenchAbScheduleItem,
     opts: BenchAbOptions,
@@ -8042,7 +8613,8 @@ priv fn bab_run_single_trial(
     let run_parent: str = pjoin(temp_root, run_id)
     let _mk: bool = fs_mkdir_all(run_parent)
     let nonce: u64 = std.sys.Clock.now()
-    let game_dir: str = pjoin(run_parent, "${item.tag}-${fmt_u64(nonce)}")
+    let trial_id: str = "${item.tag}-${fmt_u64(nonce)}"
+    let game_dir: str = pjoin(run_parent, trial_id)
     let _mkg: bool = fs_mkdir_all(game_dir)
 
     let plat: str = if is_win() { "win32" } else { "darwin" }
@@ -8152,6 +8724,8 @@ priv fn bab_run_single_trial(
                     .Ok(digest) => mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: move digest }),
                     .Err(e) => { fail_err = .Some(move e) },
                 }
+            } else if arm.id == BenchAbArm.B {
+                mods_sha256.push(BenchAbEnvEntry { key: BENCH_AB_CLOT_DIGEST_KEY, value: BENCH_AB_CLOT_NONE })
             }
         } else {
             let probe_arg: str = bab_find_jvm_arg_val(plan.jvm_args, "-javaagent:")
@@ -8428,6 +9002,22 @@ priv fn bab_run_single_trial(
         },
         .None => (),
     }
+    if tr.status != "ok" {
+        let out_dir: str = match opts.out_path {
+            .Some(op) => {
+                let abs_out: str = bab_strip_win_verbatim(resolve_abs_path(op))
+                let parent: str = pparent(abs_out)
+                if parent.len() > 0u64 { parent } else { "." }
+            },
+            .None => pparent(archive_dir),
+        }
+        match bab_preserve_failed_trial_logs(game_dir, out_dir, trial_id) {
+            .Some(ld) => {
+                err_line("[bench-ab]   Preserved failed trial logs for ${item.tag} in: ${ld}")
+            },
+            .None => (),
+        }
+    }
     tr.elapsed_ms = (std.sys.Clock.now() - t_start_ns) / 1000000u64
     BabTrialOutcome {
         trial: move tr
@@ -8531,10 +9121,207 @@ priv fn bab_sort_trials_by_index(mut trials: Vec<BenchAbTrialRecord>) {
     }
 }
 
+priv enum BabClotState {
+    Unknown
+    Absent
+    Digest(str)
+}
+
+priv fn bab_classify_clot_value(raw: Option<str>) -> BabClotState {
+    match raw {
+        .None => BabClotState.Unknown,
+        .Some(v) => {
+            let t: str = bab_lower(v.trim())
+            if t.len() == 0u64 {
+                BabClotState.Unknown
+            } else if t == BENCH_AB_CLOT_NONE {
+                BabClotState.Absent
+            } else {
+                BabClotState.Digest(move t)
+            }
+        },
+    }
+}
+
+priv fn bab_classify_expected_clot(raw: Option<str>) -> BabClotState {
+    match raw {
+        .None => BabClotState.Absent,
+        .Some(v) => bab_classify_clot_value(.Some(v.clone())),
+    }
+}
+
+priv fn bab_clot_state_label(s: BabClotState) -> str {
+    match s {
+        .Unknown => "unknown (missing)",
+        .Absent => BENCH_AB_CLOT_NONE,
+        .Digest(d) => d.clone(),
+    }
+}
+
+priv fn bab_clot_state_eq(a: BabClotState, b: BabClotState) -> bool {
+    match (a, b) {
+        (.Unknown, .Unknown) => true,
+        (.Absent, .Absent) => true,
+        (.Digest(x), .Digest(y)) => x == y,
+        _ => false,
+    }
+}
+
+priv fn bab_clone_env_entries(items: Vec<BenchAbEnvEntry>) -> Vec<BenchAbEnvEntry> {
+    let out: Vec<BenchAbEnvEntry> = Vec.with_capacity<BenchAbEnvEntry>(items.len())
+    let i: u64 = 0u64
+    while i < items.len() {
+        out.push(BenchAbEnvEntry { key: items[i].key.clone(), value: items[i].value.clone() })
+        i += 1u64
+    }
+    out
+}
+
+priv fn bab_cell_any_ok_trial(trials: Vec<BenchAbTrialRecord>) -> bool {
+    let i: u64 = 0u64
+    while i < trials.len() {
+        if trials[i].status == "ok" {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bab_resolve_expected_arm_b_clot_state(
+    arms: [BenchAbArm],
+    opts: BenchAbOptions,
+) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Env } {
+    let has_arm_b: bool = false
+    let abi: u64 = 0u64
+    while abi < arms.len() {
+        if arms[abi] == BenchAbArm.B {
+            has_arm_b = true
+            break
+        }
+        abi += 1u64
+    }
+    if !has_arm_b {
+        return .Ok(.None)
+    }
+    let local_repo: str = bab_find_repo_root()
+    let env_repo: str = std.sys.Env.var("MARROW_REPO_ROOT") ?? ""
+    let default_clot: str = if fs_exists(pjoin(local_repo, "dist/pack.clot")) {
+        pjoin(local_repo, "dist/pack.clot")
+    } else if env_repo.len() > 0u64 {
+        pjoin(env_repo, "dist/pack.clot")
+    } else {
+        pjoin(local_repo, "dist/pack.clot")
+    }
+    let raw_b: str = match opts.clot_arm_b {
+        .Some(p) => p.clone(),
+        .None => match opts.clot_path {
+            .Some(p) => p.clone(),
+            .None => default_clot,
+        },
+    }
+    let abs_b: str = bab_resolve_clot_abs(raw_b, true)
+    if fs_exists(abs_b) {
+        match bab_sha256_file_hex(abs_b) {
+            .Ok(d) => .Ok(.Some(move d)),
+            .Err(e) => .Err("Failed to hash Arm B .clot (${abs_b}): ${e}"),
+        }
+    } else if opts.clot_arm_b is .Some(_) {
+        .Err("Arm B .clot missing: ${abs_b}")
+    } else if opts.clot_path is .Some(_) {
+        .Err("pack.clot missing: ${abs_b}")
+    } else {
+        .Ok(.Some(BENCH_AB_CLOT_NONE))
+    }
+}
+
+priv fn bab_merge_cell_mods_sha256(
+    arm: BenchAbArm,
+    pinned_arm_b_clot: Option<str>,
+    existing: Vec<BenchAbEnvEntry>,
+    existing_has_ok: bool,
+    trial_is_ok: bool,
+    incoming: Vec<BenchAbEnvEntry>,
+) -> Result<Vec<BenchAbEnvEntry>, str> {
+    if arm == BenchAbArm.B {
+        if !trial_is_ok {
+            return .Ok(bab_clone_env_entries(existing))
+        }
+        let next_state: BabClotState = bab_classify_clot_value(bab_env_get(incoming, BENCH_AB_CLOT_DIGEST_KEY))
+        match pinned_arm_b_clot {
+            .Some(pin_raw) => {
+                let pin_state: BabClotState = bab_classify_clot_value(.Some(pin_raw.clone()))
+                if !bab_clot_state_eq(pin_state, next_state) {
+                    return .Err("Arm B .clot state changed mid-run: expected \"${bab_clot_state_label(pin_state)}\", got \"${bab_clot_state_label(next_state)}\"; refusing to relabel prior trials.")
+                }
+            },
+            .None => (),
+        }
+        if existing_has_ok {
+            let prev_state: BabClotState = bab_classify_clot_value(bab_env_get(existing, BENCH_AB_CLOT_DIGEST_KEY))
+            if !bab_clot_state_eq(prev_state, next_state) {
+                return .Err("Arm B .clot state changed between trials: prior cell recorded \"${bab_clot_state_label(prev_state)}\", got \"${bab_clot_state_label(next_state)}\"; refusing to relabel prior trials.")
+            }
+        }
+        if incoming.len() > 0u64 {
+            return .Ok(bab_clone_env_entries(incoming))
+        }
+        return .Ok(bab_clone_env_entries(existing))
+    }
+    if !trial_is_ok {
+        return .Ok(bab_clone_env_entries(existing))
+    }
+    if incoming.len() > 0u64 {
+        if existing_has_ok {
+            let prev_opt: Option<str> = bab_env_get(existing, BENCH_AB_CLOT_DIGEST_KEY)
+            let next_opt: Option<str> = bab_env_get(incoming, BENCH_AB_CLOT_DIGEST_KEY)
+            match (prev_opt, next_opt) {
+                (.Some(prev_v), .Some(next_v)) => {
+                    if bab_lower(prev_v.trim()) != bab_lower(next_v.trim()) {
+                        return .Err("Arm ${bench_ab_arm_name(arm)} .clot state changed between trials: prior cell recorded \"${prev_v}\", got \"${next_v}\"; refusing to relabel prior trials.")
+                    }
+                },
+                _ => (),
+            }
+        }
+        return .Ok(bab_clone_env_entries(incoming))
+    }
+    .Ok(bab_clone_env_entries(existing))
+}
+
+priv fn bab_collect_discarded_arm_b_resume_warnings(raw_json: str) -> Vec<str> {
+    let warns: Vec<str> = Vec.new<str>()
+    let rec: BenchAbReceipt = match bab_parse_receipt_for_summary(raw_json) {
+        .Ok(r) => move r,
+        .Err(_) => return warns,
+    }
+    let ci: u64 = 0u64
+    while ci < rec.arms.len() {
+        if rec.arms[ci].arm == BenchAbArm.B {
+            let ok_cnt: u64 = 0u64
+            let ti: u64 = 0u64
+            while ti < rec.arms[ci].trials.len() {
+                if rec.arms[ci].trials[ti].status == "ok" {
+                    ok_cnt += 1u64
+                }
+                ti += 1u64
+            }
+            if ok_cnt > 0u64 {
+                if bab_classify_clot_value(bab_env_get(rec.arms[ci].mods_sha256, BENCH_AB_CLOT_DIGEST_KEY)) is .Unknown {
+                    warns.push("Resume checkpoint Arm B cell (${rec.arms[ci].requested_res}) has no \"${BENCH_AB_CLOT_DIGEST_KEY}\" state in mods_sha256; discarding ${ok_cnt} unverified trial(s) so Arm B reruns.")
+                }
+            }
+        }
+        ci += 1u64
+    }
+    warns
+}
+
 /// Validates and loads a `--resume` partial checkpoint JSON against `expect` and `schedule`.
 /// Checks schema, `status == "partial"`, machine, resolutions, arms, runs, display scale,
 /// render distance, cloud toggle, exact scheduled cells, and trial indices.
-/// Retains only `status == "ok"` trials so failed trials are cleanly re-executed.
+/// Retains only `status == "ok"` trials so failed trials (and legacy Arm B cells with missing
+/// `marrow.clot` state when no pack is active) are cleanly re-executed.
 pub fn bench_ab_load_resume_checkpoint(
     raw_json: str,
     expect: BenchAbResumeExpect,
@@ -8647,7 +9434,8 @@ pub fn bench_ab_load_resume_checkpoint(
     }
 
     let retained_cells: Vec<BenchAbArmEntry> = Vec.with_capacity<BenchAbArmEntry>(rec.arms.len())
-    let ok_total: u64 = 0u64
+    let raw_ok_total: u64 = 0u64
+    let retained_ok_total: u64 = 0u64
     let ci: u64 = 0u64
     while ci < rec.arms.len() {
         let entry: BenchAbArmEntry = rec.arms[ci].clone()
@@ -8677,27 +9465,50 @@ pub fn bench_ab_load_resume_checkpoint(
                     return .Err("Resume checkpoint arms[${ci}].trials[${ti}] for Marrow arm ${an} is ok without native_active=true.")
                 }
                 ok_trials.push(move tr)
-                ok_total += 1u64
+                raw_ok_total += 1u64
             }
             ti += 1u64
         }
         bab_sort_trials_by_index(mut ok_trials)
+        let cell_mods: Vec<BenchAbEnvEntry> = entry.mods_sha256
+        let cell_actual_res: Option<str> = entry.actual_gl_res
+        let cell_status: str = entry.status
         if entry.arm == BenchAbArm.B && ok_trials.len() > 0u64 {
-            let got_clot_sha: Option<str> = bab_env_get(entry.mods_sha256, BENCH_AB_CLOT_DIGEST_KEY)
-            match (got_clot_sha, expect.arm_b_clot_sha256) {
-                (.Some(got), .Some(want)) => {
-                    if bab_lower(got) != bab_lower(want) {
+            let got_state: BabClotState = bab_classify_clot_value(bab_env_get(cell_mods, BENCH_AB_CLOT_DIGEST_KEY))
+            let want_state: BabClotState = bab_classify_expected_clot(bab_clone_opt_str(expect.arm_b_clot_sha256))
+            match (got_state, want_state) {
+                (.Digest(got), .Digest(want)) => {
+                    if got != want {
                         return .Err("Resume checkpoint Arm B .clot SHA-256 mismatch: checkpoint is \"${got}\", expected \"${want}\".")
                     }
                 },
-                (.None, .Some(_)) => {
+                (.Absent, .Absent) => (),
+                (.Unknown, .Absent) => {
+                    ok_trials.clear()
+                    cell_mods = Vec.new<BenchAbEnvEntry>()
+                    cell_actual_res = .None
+                    cell_status = "pending"
+                },
+                (.Unknown, .Digest(_)) => {
                     return .Err("Resume checkpoint Arm B cell is missing \"${BENCH_AB_CLOT_DIGEST_KEY}\" SHA-256 digest in mods_sha256; cannot reuse retained Arm B trials.")
                 },
-                (.Some(_), .None) => {
+                (.Absent, .Digest(want)) => {
+                    return .Err("Resume checkpoint Arm B cell recorded no .clot pack (\"${BENCH_AB_CLOT_NONE}\"), expected SHA-256 \"${want}\".")
+                },
+                (.Digest(_), .Absent) => {
                     return .Err("Resume checkpoint Arm B cell recorded a \"${BENCH_AB_CLOT_DIGEST_KEY}\" SHA-256 digest, but no readable Arm B .clot pack was found for this run.")
                 },
-                (.None, .None) => (),
+                (_, .Unknown) => {
+                    return .Err("Invalid expected Arm B .clot state: empty value.")
+                },
             }
+        }
+        if ok_trials.len() == 0u64 {
+            cell_mods = Vec.new<BenchAbEnvEntry>()
+            cell_actual_res = .None
+            cell_status = "pending"
+        } else {
+            retained_ok_total += ok_trials.len()
         }
         retained_cells.push(BenchAbArmEntry {
             arm: entry.arm
@@ -8711,23 +9522,23 @@ pub fn bench_ab_load_resume_checkpoint(
             heap_mb: entry.heap_mb
             shader_pack: entry.shader_pack
             requested_res: entry.requested_res
-            actual_gl_res: entry.actual_gl_res
-            status: entry.status
+            actual_gl_res: move cell_actual_res
+            status: move cell_status
             blocker: entry.blocker
-            mods_sha256: entry.mods_sha256
+            mods_sha256: move cell_mods
             expected_mods: entry.expected_mods
             median: bench_ab_empty_median()
             trials: move ok_trials
         })
         ci += 1u64
     }
-    if rec.completed_trials != .Some(ok_total) {
+    if rec.completed_trials != .Some(raw_ok_total) {
         let got_ct: str = match rec.completed_trials { .Some(v) => fmt_u64(v), .None => "null" }
-        return .Err("Resume checkpoint completed_trials (${got_ct}) does not match retained ok trials (${ok_total}).")
+        return .Err("Resume checkpoint completed_trials (${got_ct}) does not match retained ok trials (${raw_ok_total}).")
     }
     .Ok(BenchAbResumeState {
         generated_at: rec.generated_at.clone()
-        completed_trials: ok_total
+        completed_trials: retained_ok_total
         cells: move retained_cells
         ignored_processes: bab_clone_str_vec(rec.protocol.ignored_processes)
     })
@@ -9072,6 +9883,14 @@ priv fn bab_execute_run_with(
         psi += 1u64
     }
 
+    let pinned_arm_b_clot: Option<str> = match bab_resolve_expected_arm_b_clot_state(arms.view_of(), opts) {
+        .Ok(st) => move st,
+        .Err(e) => {
+            err_line("Error: ${e}")
+            return 2i32
+        },
+    }
+
     let resumed_last_wall: Option<std.time.Timestamp> = .None
     let completed_ok_count: u64 = 0u64
     let wrote_partial: bool = false
@@ -9084,53 +9903,6 @@ priv fn bab_execute_run_with(
                     return 2i32
                 },
             }
-            let has_arm_b: bool = false
-            let abi: u64 = 0u64
-            while abi < arms.len() {
-                if arms[abi] == BenchAbArm.B {
-                    has_arm_b = true
-                    break
-                }
-                abi += 1u64
-            }
-            let arm_b_clot_sha256: Option<str> = if has_arm_b {
-                let local_repo: str = bab_find_repo_root()
-                let env_repo: str = std.sys.Env.var("MARROW_REPO_ROOT") ?? ""
-                let default_clot: str = if fs_exists(pjoin(local_repo, "dist/pack.clot")) {
-                    pjoin(local_repo, "dist/pack.clot")
-                } else if env_repo.len() > 0u64 {
-                    pjoin(env_repo, "dist/pack.clot")
-                } else {
-                    pjoin(local_repo, "dist/pack.clot")
-                }
-                let raw_b: str = match opts.clot_arm_b {
-                    .Some(p) => p.clone(),
-                    .None => match opts.clot_path {
-                        .Some(p) => p.clone(),
-                        .None => default_clot,
-                    },
-                }
-                let abs_b: str = bab_resolve_clot_abs(raw_b, true)
-                if fs_exists(abs_b) {
-                    match bab_sha256_file_hex(abs_b) {
-                        .Ok(d) => .Some(move d),
-                        .Err(e) => {
-                            err_line("Error: Failed to hash Arm B .clot (${abs_b}): ${e}")
-                            return 2i32
-                        },
-                    }
-                } else if opts.clot_arm_b is .Some(_) {
-                    err_line("Error: Arm B .clot missing: ${abs_b}")
-                    return 2i32
-                } else if opts.clot_path is .Some(_) {
-                    err_line("Error: pack.clot missing: ${abs_b}")
-                    return 2i32
-                } else {
-                    .None
-                }
-            } else {
-                .None
-            }
             let expect: BenchAbResumeExpect = BenchAbResumeExpect {
                 machine: machine
                 arms: arms.clone()
@@ -9141,7 +9913,7 @@ priv fn bab_execute_run_with(
                 allow_clouds: opts.allow_clouds
                 hide_hud: opts.hide_hud
                 hide_hand: opts.hide_hand
-                arm_b_clot_sha256: move arm_b_clot_sha256
+                arm_b_clot_sha256: bab_clone_opt_str(pinned_arm_b_clot)
             }
             let rstate: BenchAbResumeState = match bench_ab_load_resume_checkpoint(raw_partial, expect, schedule.view_of()) {
                 .Ok(st) => move st,
@@ -9149,6 +9921,16 @@ priv fn bab_execute_run_with(
                     err_line("Error: ${e}")
                     return 2i32
                 },
+            }
+            if pinned_arm_b_clot == .Some(BENCH_AB_CLOT_NONE) {
+                let resume_warns: Vec<str> = bab_collect_discarded_arm_b_resume_warnings(raw_partial)
+                let rwi: u64 = 0u64
+                while rwi < resume_warns.len() {
+                    let rw: str = resume_warns[rwi].clone()
+                    err_line("[bench-ab] WARN: ${rw}")
+                    bab_push_unique_str(mut run_warnings, rw)
+                    rwi += 1u64
+                }
             }
             completed_ok_count = rstate.completed_trials
             let rii: u64 = 0u64
@@ -9195,7 +9977,7 @@ priv fn bab_execute_run_with(
                             bab_upsert_cell_trial(mut cells, cidx, move rtr)
                             rti += 1u64
                         }
-                        if rc_entry.mods_sha256.len() > 0u64 {
+                        if rc_entry.trials.len() > 0u64 && rc_entry.mods_sha256.len() > 0u64 {
                             cells[cidx].mods_sha256 = rc_entry.mods_sha256.clone()
                         }
                     },
@@ -9383,10 +10165,33 @@ priv fn bab_execute_run_with(
             }
         }
         let cidx: u64 = bab_find_or_add_cell(mut cells, item)
-        bab_upsert_cell_trial(mut cells, cidx, move outcome.trial)
-        if outcome.mods_sha256.len() > 0u64 {
-            cells[cidx].mods_sha256 = move outcome.mods_sha256
+        let existing_has_ok: bool = bab_cell_any_ok_trial(cells[cidx].trials)
+        let trial_is_ok: bool = outcome.trial.status == "ok"
+        match bab_merge_cell_mods_sha256(
+            item.arm,
+            bab_clone_opt_str(pinned_arm_b_clot),
+            cells[cidx].mods_sha256,
+            existing_has_ok,
+            trial_is_ok,
+            outcome.mods_sha256,
+        ) {
+            .Ok(merged_mods) => {
+                cells[cidx].mods_sha256 = move merged_mods
+            },
+            .Err(drift_err) => {
+                err_line("[bench-ab] Error: ${drift_err}")
+                if wrote_partial {
+                    err_line("[bench-ab] Partial checkpoint preserved at: ${partial_abs} (${completed_ok_count}/${schedule.len()} completed).")
+                } else {
+                    match resume_abs {
+                        .Some(ra) => err_line("[bench-ab] Resume checkpoint preserved at: ${ra} (${completed_ok_count}/${schedule.len()} completed)."),
+                        .None => (),
+                    }
+                }
+                return 1i32
+            },
         }
+        bab_upsert_cell_trial(mut cells, cidx, move outcome.trial)
         completed_ok_count = bab_count_ok_trials(cells)
 
         // Write an atomic partial checkpoint after every single completed trial.
