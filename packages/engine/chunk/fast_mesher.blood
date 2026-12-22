@@ -53,8 +53,17 @@ pub const FAST_PASS_TRANSLUCENT: u8 = 3u8
 /// Number of fast mesher render passes (`Solid`, `CutoutMipped`, `Cutout`, `Translucent`).
 pub const FAST_PASS_COUNT: u64 = 4u64
 
-/// Total number of `(render_pass, facing)` output buckets (`4 * 6 = 24`).
-pub const FAST_BUCKET_COUNT: u64 = 24u64
+/// Facing bucket slot `6` for unculled non-axis-aligned or zero-normal quads
+/// (slanted cross flowers, tall grass, torches, rails), matching
+/// `BAKED_BUCKET_UNASSIGNED` and `gpu.NORMAL_UNASSIGNED`.
+pub const FAST_BUCKET_UNASSIGNED: u8 = BAKED_BUCKET_UNASSIGNED
+
+/// Number of facing buckets per render pass (`6` cardinal faces plus
+/// `FAST_BUCKET_UNASSIGNED` = `7`).
+pub const FAST_BUCKETS_PER_PASS: u64 = 7u64
+
+/// Total number of `(render_pass, facing)` output buckets (`4 * 7 = 28`).
+pub const FAST_BUCKET_COUNT: u64 = 28u64
 
 /// Exact byte size of one packed little-endian `FastTerrainVertex` (`20` bytes).
 pub const FAST_VERTEX_BYTES: u64 = 20u64
@@ -203,12 +212,12 @@ pub fn fast_should_flip_quad(
     l0.to_u32() + l2.to_u32() < l1.to_u32() + l3.to_u32()
 }
 
-/// Returns the flat bucket index `pass * 6 + facing` in `0..24`, defaulting out-of-range
-/// `pass` or `facing` values to `0`.
+/// Returns the flat bucket index `pass * 7 + facing` in `0..28`, defaulting out-of-range
+/// `pass` (`>= 4`) or `facing` (`>= 7`) values to `0`.
 pub fn fast_bucket_index(pass: u8, facing: u8) -> u64 {
     let p: u64 = if pass < FM_PASS_COUNT_U8 { pass.to_u64() } else { 0u64 }
-    let f: u64 = if facing < FACE_COUNT { facing.to_u64() } else { 0u64 }
-    p * 6u64 + f
+    let f: u64 = if facing <= FAST_BUCKET_UNASSIGNED { facing.to_u64() } else { 0u64 }
+    p * FAST_BUCKETS_PER_PASS + f
 }
 
 // ---------------------------------------------------------------------------
@@ -580,7 +589,7 @@ priv fn fm_lookup_app(entries: [BlockAppearance], block_id: u16) -> BlockAppeara
 /// `0..2` `pos_x`, `2..4` `pos_y`, `4..6` `pos_z`, `6..8` `pad_or_chunk_id`,
 /// `8..12` `color_abgr8`, `12..14` `u`, `14..16` `v`,
 /// `16` `light_block` (`0..=240`), `17` `light_sky` (`0..=240`),
-/// `18` `material_bits`, `19` `facing` (`0..=5`).
+/// `18` `material_bits`, `19` `facing` (`0..=5` cardinal, or `6` unassigned).
 @derive(Copy, Eq)
 pub struct FastTerrainVertex {
     /// Section-local X coordinate encoded in `0..=65535` over `[0, 16]` blocks.
@@ -603,7 +612,7 @@ pub struct FastTerrainVertex {
     pub light_sky: u8,
     /// Packed `FAST_MAT_*` bits (pass `0..1`, emissive, fluid, tinted, AO).
     pub material_bits: u8,
-    /// Canonical outward cardinal face index (`FACE_DOWN..FACE_EAST`, `0..=5`).
+    /// Canonical outward face index (`FACE_DOWN..FACE_EAST`, `0..=5`, or `FAST_BUCKET_UNASSIGNED = 6`).
     pub facing: u8,
 }
 
@@ -672,11 +681,11 @@ pub fn fast_vertex_decode_le(src: [u8], off: u64) -> Option<FastTerrainVertex> {
 
 /// Contiguous vertex range for one `(render_pass, facing)` bucket in `MesherScratch`.
 ///
-/// `first_vertex` is the starting vertex offset when all 24 buckets are concatenated in
-/// `pass * 6 + facing` order (matching `MesherScratch.pack_into`).
+/// `first_vertex` is the starting vertex offset when all 28 buckets are concatenated in
+/// `pass * 7 + facing` order (matching `MesherScratch.pack_into`).
 @derive(Copy, Eq)
 pub struct BucketRange {
-    /// First vertex index across the concatenated 24-bucket vertex stream.
+    /// First vertex index across the concatenated 28-bucket vertex stream.
     pub first_vertex: u32,
     /// Number of 20-byte vertices in this bucket (`quad_count * 4`).
     pub vertex_count: u32,
@@ -686,21 +695,21 @@ priv fn fm_empty_range() -> BucketRange {
     BucketRange { first_vertex: 0u32, vertex_count: 0u32 }
 }
 
-/// Reusable, thread-local scratch buffer holding 24 per-`(render_pass, facing)` vertex
-/// byte streams (`4 * 6`), quad counts, and exact `BucketRange` metadata.
+/// Reusable, thread-local scratch buffer holding 28 per-`(render_pass, facing)` vertex
+/// byte streams (`4 * 7`), quad counts, and exact `BucketRange` metadata.
 pub struct MesherScratch {
     /// Packed 20-byte LE vertex streams indexed by `fast_bucket_index(pass, facing)`.
-    pub buckets: [Vec<u8>; 24],
+    pub buckets: [Vec<u8>; 28],
     /// Emitted quad count per bucket (`buckets[b].len() == quad_counts[b] * 80`).
-    pub quad_counts: [u32; 24],
-    /// Concatenated vertex ranges per bucket in `0..24` order.
-    pub ranges: [BucketRange; 24],
-    /// Total quads emitted across all 24 buckets in the last mesh call.
+    pub quad_counts: [u32; 28],
+    /// Concatenated vertex ranges per bucket in `0..28` order.
+    pub ranges: [BucketRange; 28],
+    /// Total quads emitted across all 28 buckets in the last mesh call.
     pub total_quads: u32,
     /// Total candidate faces culled in the last mesh call.
     pub culled_faces: u32,
     /// Known minimum reserved byte capacity for each bucket (avoids `reserve_u8` when warm).
-    priv cap_bytes: [u64; 24],
+    priv cap_bytes: [u64; 28],
 }
 
 /// Allocates a `MesherScratch` with `quads_per_bucket * 80` bytes reserved in each bucket.
@@ -708,20 +717,19 @@ pub fn MesherScratch.with_quad_capacity(quads_per_bucket: u64) -> MesherScratch 
     let cap: u64 = quads_per_bucket * FAST_QUAD_BYTES
     MesherScratch {
         buckets: [
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
-            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
+            Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap), Vec.with_capacity_u8(cap),
         ],
-        quad_counts: [0u32; 24],
-        ranges: [fm_empty_range(); 24],
+        quad_counts: [0u32; 28],
+        ranges: [fm_empty_range(); 28],
         total_quads: 0u32,
         culled_faces: 0u32,
-        cap_bytes: [cap; 24],
+        cap_bytes: [cap; 28],
     }
 }
 
@@ -744,7 +752,7 @@ pub fn MesherScratch.reserve_bucket(mut s: MesherScratch, pass: u8, facing: u8, 
     }
 }
 
-/// Clears all 24 buckets and counters while preserving existing backing allocations.
+/// Clears all 28 buckets and counters while preserving existing backing allocations.
 pub fn MesherScratch.clear(mut s: MesherScratch) {
     let b: u64 = 0u64
     while b < FAST_BUCKET_COUNT {
@@ -757,17 +765,17 @@ pub fn MesherScratch.clear(mut s: MesherScratch) {
     s.culled_faces = 0u32
 }
 
-/// Returns total emitted vertices across all 24 buckets (`total_quads * 4`).
+/// Returns total emitted vertices across all 28 buckets (`total_quads * 4`).
 pub fn MesherScratch.total_vertices(s: MesherScratch) -> u32 {
     s.total_quads * 4u32
 }
 
-/// Returns total emitted bytes across all 24 buckets (`total_quads * 80`).
+/// Returns total emitted bytes across all 28 buckets (`total_quads * 80`).
 pub fn MesherScratch.total_bytes(s: MesherScratch) -> u64 {
     s.total_quads.to_u64() * FAST_QUAD_BYTES
 }
 
-/// Copies all 24 buckets consecutively into `out` in `0..24` order matching `s.ranges`.
+/// Copies all 28 buckets consecutively into `out` in `0..28` order matching `s.ranges`.
 /// Returns total bytes written, or `0` without writing when `out.len() < s.total_bytes()`.
 pub fn MesherScratch.pack_into(s: MesherScratch, mut out: [u8]) -> u64 {
     let total: u64 = s.total_bytes()
@@ -1136,7 +1144,7 @@ priv fn fm_count_cube_voxel(
     cur: u64,
     sid: u16,
     sf: u8,
-    mut counts: [u32; 24],
+    mut counts: [u32; 28],
 ) {
     let pass: u8 = fm_lookup_app(entries, sid).render_pass
     let base_b: u64 = fast_bucket_index(pass, 0u8)
@@ -1161,8 +1169,8 @@ priv fn fm_count_cube_voxel(
 }
 
 @budget(max_heap_allocs: 0)
-priv fn fm_count_bucket_quads(sec: PaddedSection18, table: BlockModelTable) -> [u32; 24] {
-    let counts: [u32; 24] = [0u32; 24]
+priv fn fm_count_bucket_quads(sec: PaddedSection18, table: BlockModelTable) -> [u32; 28] {
+    let counts: [u32; 28] = [0u32; 28]
     if sec.is_all_air() {
         return counts
     }
@@ -1383,7 +1391,7 @@ priv fn fm_emit_cube_voxel(
 /// needed bucket in `scratch` already has sufficient reserved capacity (or call
 /// `mesh_section_fast`, which reserves once on cold buffers and delegates here).
 ///
-/// Returns the total number of quads emitted across all 24 buckets.
+/// Returns the total number of quads emitted across all 28 buckets.
 @budget(max_heap_allocs: 0)
 pub fn mesh_section_fast_core(
     sec: PaddedSection18,
@@ -1495,14 +1503,14 @@ pub fn mesh_section_fast_core(
 }
 
 /// Meshes `sec` using `table`, appending compact 20-byte LE vertices into `scratch`'s
-/// 24 per-`(render_pass, facing)` buckets and stamping `chunk_id` on every vertex.
+/// 28 per-`(render_pass, facing)` buckets and stamping `chunk_id` on every vertex.
 ///
 /// Reuses existing bucket capacity with zero heap allocations once `scratch` is warm.
 /// On cold buckets, runs a zero-allocation quad-count pass, grows only buckets whose
 /// capacity falls short, and delegates emission to `mesh_section_fast_core`.
 /// When every bucket already holds `FAST_MAX_QUADS_PER_BUCKET`, runs in a single pass.
 ///
-/// Returns the total number of quads emitted across all 24 buckets.
+/// Returns the total number of quads emitted across all 28 buckets.
 pub fn mesh_section_fast(
     sec: PaddedSection18,
     table: BlockModelTable,
@@ -1513,7 +1521,7 @@ pub fn mesh_section_fast(
         return mesh_section_fast_core(sec, table, chunk_id, mut scratch)
     }
     if !fm_has_worst_case_capacity(scratch) {
-        let counts: [u32; 24] = fm_count_bucket_quads(sec, table)
+        let counts: [u32; 28] = fm_count_bucket_quads(sec, table)
         scratch.clear()
         let b: u64 = 0u64
         while b < FAST_BUCKET_COUNT {
@@ -1591,7 +1599,7 @@ priv fn fm_count_mmdl2_variant_quads(
     lx: i32,
     ly: i32,
     lz: i32,
-    mut counts: [u32; 24],
+    mut counts: [u32; 28],
 ) {
     let fq: u64 = variant.first_quad.to_u64()
     let qc: u64 = variant.quad_count.to_u64()
@@ -1616,8 +1624,8 @@ priv fn fm_count_mmdl2_variant_quads(
             }
         }
         if !culled {
-            let facing: u8 = mmdl2_quad_facing(quad)
-            let bi: u64 = fast_bucket_index(pass, facing)
+            let bucket_facing: u8 = mmdl2_quad_bucket_facing(quad)
+            let bi: u64 = fast_bucket_index(pass, bucket_facing)
             counts[bi] += 1u32
         }
         qi += 1u64
@@ -1636,7 +1644,7 @@ priv fn fm_count_mmdl2_state_quads(
     wx: i32,
     wy: i32,
     wz: i32,
-    mut counts: [u32; 24],
+    mut counts: [u32; 28],
 ) {
     let si: u64 = state_id.to_u64()
     if si >= pack.states.len() {
@@ -1671,8 +1679,8 @@ priv fn fm_count_bucket_quads_with_mmdl2(
     origin_bx: i32,
     origin_by: i32,
     origin_bz: i32,
-) -> [u32; 24] {
-    let counts: [u32; 24] = [0u32; 24]
+) -> [u32; 28] {
+    let counts: [u32; 28] = [0u32; 28]
     let entries: [BlockAppearance] = table.entries.view_of()
     let y: u64 = 0u64
     while y < 16u64 {
@@ -1815,7 +1823,7 @@ pub fn apply_blended_biomes_to_section(
 /// Callers must ensure each needed bucket in `scratch` already has sufficient reserved
 /// capacity (custom models can emit more than `FAST_MAX_QUADS_PER_BUCKET` quads in one
 /// bucket; use `mesh_section_fast_with_mmdl2` to count and reserve on cold buffers).
-/// Recomputes `quad_counts` and `ranges` across all 24 buckets and returns total quads
+/// Recomputes `quad_counts` and `ranges` across all 28 buckets and returns total quads
 /// emitted.
 @budget(max_heap_allocs: 0)
 pub fn mesh_section_fast_with_mmdl2_core(
@@ -1897,7 +1905,7 @@ pub fn mesh_section_fast_with_mmdl2_core(
 }
 
 /// Meshes `sec` using `table` for standard cubes/fluids and `pack` for
-/// `VOXEL_FLAG_CUSTOM` non-cube or multi-variant blocks into `scratch`'s 24
+/// `VOXEL_FLAG_CUSTOM` non-cube or multi-variant blocks into `scratch`'s 28
 /// `(render_pass, facing)` buckets, stamping `chunk_id` on every vertex.
 ///
 /// When `pack.states.len() == 0`, `sec.is_all_air()`, or `sec` contains no interior
@@ -1908,7 +1916,7 @@ pub fn mesh_section_fast_with_mmdl2_core(
 /// `mesh_section_fast_with_mmdl2_core`. Reuses existing capacity with zero heap
 /// allocations once `scratch` is warm.
 ///
-/// Returns the total number of quads emitted across all 24 buckets.
+/// Returns the total number of quads emitted across all 28 buckets.
 pub fn mesh_section_fast_with_mmdl2(
     mut scratch: MesherScratch,
     sec: PaddedSection18,
@@ -1925,7 +1933,7 @@ pub fn mesh_section_fast_with_mmdl2(
     if pack.states.len() == 0u64 || sec.is_all_air() || !fm_section_has_custom(sec) {
         return mesh_section_fast(sec, table, chunk_id, mut scratch)
     }
-    let counts: [u32; 24] = fm_count_bucket_quads_with_mmdl2(
+    let counts: [u32; 28] = fm_count_bucket_quads_with_mmdl2(
         sec, table, pack, origin_bx, origin_by, origin_bz,
     )
     scratch.clear()

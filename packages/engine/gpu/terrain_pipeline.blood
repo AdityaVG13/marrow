@@ -66,12 +66,13 @@ pub const VTP_MIN_MAX_SECTIONS: u64 = 256u64
 /// Number of `16x16x16` sections per `8x4x8` region (`256`).
 pub const VTP_SECTIONS_PER_REGION: u64 = 256u64
 
-/// Number of fast-mesher buckets per section (`4` passes x `6` faces = `24`).
+/// Number of fast-mesher buckets per section (`4` passes x `7` normal slots = `28`).
 pub const VTP_FAST_BUCKETS: u64 = chunk.FAST_BUCKET_COUNT
 
 /// Number of MDI cull-grid buckets per section (`4` passes x `7` normal slots = `28`).
 pub const VTP_GRID_BUCKETS: u64 = 28u64
 
+priv const VTP_LEGACY_FAST_BUCKETS_24: u64 = 24u64
 priv const VTP_UNIFORM_ABSENT: i32 = -1i32
 priv const VTP_COPY_OPS_CAP: u64 = 512u64
 priv const VTP_JOB_BATCH_CAP: u64 = 64u64
@@ -364,9 +365,9 @@ pub struct VesselRegionSlot {
     priv sec_slices: Vec<ArenaSlice>,
     /// Per-slot (`0..256`) total uploaded quad count.
     priv sec_total_quads: Vec<u32>,
-    /// Flat `256 * 24` quad counts indexed as `slot * 24 + pass * 6 + face`.
+    /// Flat `256 * 28` quad counts indexed as `slot * 28 + pass * 7 + face`.
     priv bucket_quad_counts: Vec<u32>,
-    /// Flat `256 * 24` slice-relative first vertex offsets indexed as `slot * 24 + pass * 6 + face`.
+    /// Flat `256 * 28` slice-relative first vertex offsets indexed as `slot * 28 + pass * 7 + face`.
     priv bucket_first_verts: Vec<u32>,
     /// Per-slot (`0..256`) last sorted translucent `[0..3]^3` sub-cell key.
     priv sec_tl_keys: Vec<SubCellKey>,
@@ -605,10 +606,13 @@ priv fn vtp_section_origin_i32(coord: i32) -> i32 {
     coord * 16i32
 }
 
-/// Remaps a section's `24` fast-mesher buckets (`4` passes x `6` cardinal faces) into the
-/// `28`-bucket MDI cull-grid layout (`4` passes x `7` normal slots), copying all `6` facing
-/// buckets to their exact indices `pass * 7 + face` and clearing every `7`th unculled slot
-/// (`pass * 7 + NORMAL_UNASSIGNED`). Returns `false` when any slice is undersized.
+/// Remaps a section's legacy `24` fast-mesher buckets (`4` passes x `6` cardinal faces) into
+/// the `28`-bucket MDI cull-grid layout (`4` passes x `7` normal slots), copying all `6`
+/// facing buckets to their exact indices `pass * 7 + face` and clearing every `7`th unculled
+/// slot (`pass * 7 + NORMAL_UNASSIGNED`). Returns `false` when any slice is undersized.
+///
+/// Retained for compatibility; new callers producing `28`-slot fast-mesher output should use
+/// `remap_fast_buckets_28_to_28`.
 @budget(max_heap_allocs: 0)
 pub fn remap_fast_buckets_24_to_28(
     src_quad_counts: [u32],
@@ -618,8 +622,8 @@ pub fn remap_fast_buckets_24_to_28(
     mut dst_base_verts: [i32],
     mut dst_first_indices: [u32],
 ) -> bool {
-    if src_quad_counts.len() < VTP_FAST_BUCKETS
-        || src_first_verts.len() < VTP_FAST_BUCKETS
+    if src_quad_counts.len() < VTP_LEGACY_FAST_BUCKETS_24
+        || src_first_verts.len() < VTP_LEGACY_FAST_BUCKETS_24
         || dst_quad_counts.len() < VTP_GRID_BUCKETS
         || dst_base_verts.len() < VTP_GRID_BUCKETS
         || dst_first_indices.len() < VTP_GRID_BUCKETS
@@ -647,8 +651,48 @@ pub fn remap_fast_buckets_24_to_28(
     true
 }
 
+/// Copies a section's `28` fast-mesher buckets (`4` passes x `7` normal slots, including slot
+/// `6` `chunk.FAST_BUCKET_UNASSIGNED` / `NORMAL_UNASSIGNED`) directly into the `28`-bucket
+/// MDI cull-grid layout, rebasing `src_first_verts` by `slice_base_vert` (clamped to `i32`)
+/// and clearing `dst_first_indices` to `0`. Returns `false` when any slice has fewer than
+/// `28` elements.
+@budget(max_heap_allocs: 0)
+pub fn remap_fast_buckets_28_to_28(
+    src_quad_counts: [u32],
+    src_first_verts: [u32],
+    slice_base_vert: i32,
+    mut dst_quad_counts: [u32],
+    mut dst_base_verts: [i32],
+    mut dst_first_indices: [u32],
+) -> bool {
+    if src_quad_counts.len() < VTP_FAST_BUCKETS
+        || src_first_verts.len() < VTP_FAST_BUCKETS
+        || dst_quad_counts.len() < VTP_GRID_BUCKETS
+        || dst_base_verts.len() < VTP_GRID_BUCKETS
+        || dst_first_indices.len() < VTP_GRID_BUCKETS
+    {
+        return false
+    }
+    let b: u64 = 0u64
+    while b < VTP_GRID_BUCKETS {
+        let bv_i64: i64 = slice_base_vert.to_i64() + src_first_verts[b].to_i64()
+        dst_quad_counts[b] = src_quad_counts[b]
+        dst_base_verts[b] = std.num.clamp<i64>(bv_i64, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+        dst_first_indices[b] = 0u32
+        b += 1u64
+    }
+    true
+}
+
 /// Converts a `20 B` `chunk.FastTerrainVertex` emitted by `mesh_section_fast` into a `20 B`
 /// `TerrainVertex20` matching `VSH_TERRAIN_MDI_430` and `VSH_TERRAIN_MDI_410`.
+///
+/// Packs `vert.facing` (`0..=5` cardinal, or `6` `FAST_BUCKET_UNASSIGNED` ->
+/// `NORMAL_UNASSIGNED`) into `TV20_MAT_FACE_MASK` (`bits 0..2`) and derives `bits 3..7` from
+/// `pass` (`TV20_MAT_CUTOUT`, `TV20_MAT_MIPMAPPED`, `TV20_MAT_FOG`, `TV20_MAT_ALPHA_*`).
+/// All 8 bits of `TerrainVertex20.material_bits` are occupied by those fields, and
+/// `FAST_MAT_EMISSIVE`, `FAST_MAT_TINTED`, and `FAST_MAT_AO` are already baked into
+/// `light_block` and `color_abgr8`, so `vert.material_bits` is not OR'd in directly.
 @budget(max_heap_allocs: 0)
 pub fn fast_vertex_to_terrain_vertex20(
     vert: chunk.FastTerrainVertex,
@@ -1814,7 +1858,7 @@ priv fn vtp_pack_scratch_to_tv20(
     let cursor_verts: u32 = 0u32
     let b: u64 = 0u64
     while b < VTP_FAST_BUCKETS {
-        let pass_u8: u8 = (b / 6u64).to_u8()
+        let pass_u8: u8 = (b / chunk.FAST_BUCKETS_PER_PASS).to_u8()
         let pass_enum: TerrainRenderPass = vtp_pass_from_u8(pass_u8)
         let qc: u32 = scratch.quad_counts[b]
         out_first_verts[b] = cursor_verts
@@ -1921,8 +1965,8 @@ pub fn VesselTerrainPipeline.commit_section_mesh(
         return (true, 0u64, 0u32, 0u32, false)
     }
 
-    let first_verts: [u32; 24] = [0u32; 24]
-    let quad_counts: [u32; 24] = [0u32; 24]
+    let first_verts: [u32; 28] = [0u32; 28]
+    let quad_counts: [u32; 28] = [0u32; 28]
     let total_bytes: u64 = vtp_pack_scratch_to_tv20(
         scratch,
         slot_u8,
@@ -2385,7 +2429,7 @@ priv fn vtp_populate_grid_slot(
         let slice_bv: i32 = (slice_off / VTP_VERTEX_BYTES.to_u32()).to_i32()
         let src_base: u64 = slot * VTP_FAST_BUCKETS
         let dst_base: u64 = grid_idx * VTP_GRID_BUCKETS
-        let _: bool = remap_fast_buckets_24_to_28(
+        let _: bool = remap_fast_buckets_28_to_28(
             reg.bucket_quad_counts.view_of()[src_base..(src_base + VTP_FAST_BUCKETS)],
             reg.bucket_first_verts.view_of()[src_base..(src_base + VTP_FAST_BUCKETS)],
             slice_bv,
@@ -2396,7 +2440,7 @@ priv fn vtp_populate_grid_slot(
         let use_sorted_tl: bool = reg.tl_ebo != 0u32 && reg.tl_overflow_sections == 0u32
         if use_sorted_tl {
             let f: u64 = 0u64
-            while f < 6u64 {
+            while f < chunk.FAST_BUCKETS_PER_PASS {
                 let db: u64 = dst_base + 21u64 + f
                 bucket_quads[db] = 0u32
                 bucket_base_verts[db] = 0i32

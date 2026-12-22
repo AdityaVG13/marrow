@@ -1355,13 +1355,7 @@ priv fn m2_abs_i32(v: i32) -> i32 {
     if v < 0i32 { -v } else { v }
 }
 
-/// Resolves the canonical cardinal facing (`FACE_DOWN..=FACE_EAST`, `0..=5`) for `quad`:
-/// returns `quad.cull_face` when `< 6`, otherwise selects the dominant normal axis across
-/// the four vertices (defaulting ties and zero normals to `FACE_UP`).
-pub fn mmdl2_quad_facing(quad: Mmdl2Quad) -> u8 {
-    if quad.cull_face < FACE_COUNT {
-        return quad.cull_face
-    }
+priv fn m2_quad_normal_sum(quad: Mmdl2Quad) -> (i32, i32, i32) {
     let sx: i32 = quad.verts[0u64].normal_x.to_i32()
         + quad.verts[1u64].normal_x.to_i32()
         + quad.verts[2u64].normal_x.to_i32()
@@ -1374,6 +1368,20 @@ pub fn mmdl2_quad_facing(quad: Mmdl2Quad) -> u8 {
         + quad.verts[1u64].normal_z.to_i32()
         + quad.verts[2u64].normal_z.to_i32()
         + quad.verts[3u64].normal_z.to_i32()
+    (sx, sy, sz)
+}
+
+/// Resolves the canonical cardinal facing (`FACE_DOWN..=FACE_EAST`, `0..=5`) for `quad`:
+/// returns `quad.cull_face` when `< 6`, otherwise selects the dominant normal axis across
+/// the four vertices (defaulting ties and zero normals to `FACE_UP`).
+///
+/// Used for directional face shading; see `mmdl2_quad_bucket_facing` for the 7-slot
+/// backface-cull bucket assignment.
+pub fn mmdl2_quad_facing(quad: Mmdl2Quad) -> u8 {
+    if quad.cull_face < FACE_COUNT {
+        return quad.cull_face
+    }
+    let (sx, sy, sz): (i32, i32, i32) = m2_quad_normal_sum(quad)
     let ax: i32 = m2_abs_i32(sx)
     let ay: i32 = m2_abs_i32(sy)
     let az: i32 = m2_abs_i32(sz)
@@ -1381,6 +1389,58 @@ pub fn mmdl2_quad_facing(quad: Mmdl2Quad) -> u8 {
         if sy < 0i32 { FACE_DOWN } else { FACE_UP }
     } else if az >= ax {
         if sz < 0i32 { FACE_NORTH } else { FACE_SOUTH }
+    } else if sx < 0i32 {
+        FACE_WEST
+    } else {
+        FACE_EAST
+    }
+}
+
+/// Resolves the 7-slot fast-mesher bucket facing (`FACE_DOWN..=FACE_EAST`, `0..=5`, or
+/// `FAST_BUCKET_UNASSIGNED = 6`) for `quad`.
+///
+/// Culled quads (`cull_face < 6`) keep `cull_face`. Unculled quads (`MMDL2_CULL_NONE`)
+/// with more than one nonzero normal axis or a zero normal `(0, 0, 0)` route to
+/// `FAST_BUCKET_UNASSIGNED` so slanted geometry (cross flowers, tall grass, torches,
+/// sloped rails) is never falsely backface-culled from a side view. Axis-aligned
+/// unculled quads keep their cardinal face `0..=5`.
+pub fn mmdl2_quad_bucket_facing(quad: Mmdl2Quad) -> u8 {
+    if quad.cull_face < FACE_COUNT {
+        return quad.cull_face
+    }
+    if quad.cull_face != MMDL2_CULL_NONE {
+        return FAST_BUCKET_UNASSIGNED
+    }
+    let has_x: bool = quad.verts[0u64].normal_x != 0i8
+        || quad.verts[1u64].normal_x != 0i8
+        || quad.verts[2u64].normal_x != 0i8
+        || quad.verts[3u64].normal_x != 0i8
+    let has_y: bool = quad.verts[0u64].normal_y != 0i8
+        || quad.verts[1u64].normal_y != 0i8
+        || quad.verts[2u64].normal_y != 0i8
+        || quad.verts[3u64].normal_y != 0i8
+    let has_z: bool = quad.verts[0u64].normal_z != 0i8
+        || quad.verts[1u64].normal_z != 0i8
+        || quad.verts[2u64].normal_z != 0i8
+        || quad.verts[3u64].normal_z != 0i8
+    let axes: u8 = (if has_x { 1u8 } else { 0u8 })
+        + (if has_y { 1u8 } else { 0u8 })
+        + (if has_z { 1u8 } else { 0u8 })
+    if axes != 1u8 {
+        return FAST_BUCKET_UNASSIGNED
+    }
+    let (sx, sy, sz): (i32, i32, i32) = m2_quad_normal_sum(quad)
+    if sx == 0i32 && sy == 0i32 && sz == 0i32 {
+        return FAST_BUCKET_UNASSIGNED
+    }
+    if sy < 0i32 {
+        FACE_DOWN
+    } else if sy > 0i32 {
+        FACE_UP
+    } else if sz < 0i32 {
+        FACE_NORTH
+    } else if sz > 0i32 {
+        FACE_SOUTH
     } else if sx < 0i32 {
         FACE_WEST
     } else {
@@ -1482,13 +1542,14 @@ priv fn m2_emit_one_quad(
         }
     }
 
-    let facing: u8 = mmdl2_quad_facing(quad)
+    let shade_facing: u8 = mmdl2_quad_facing(quad)
+    let bucket_facing: u8 = mmdl2_quad_bucket_facing(quad)
     let pass: u8 = if state.render_pass < M2_PASS_COUNT_U8 { state.render_pass } else { FAST_PASS_SOLID }
-    let bucket: u64 = fast_bucket_index(pass, facing)
+    let bucket: u64 = fast_bucket_index(pass, bucket_facing)
 
     let tinted: bool = quad.tint_channel != MMDL2_TINT_NONE
     let tint: u32 = m2_resolve_tint(quad.tint_channel, biome, state.constant_tint_abgr8)
-    let shade_pm: u32 = m2_shade_permille(facing, quad.shade != 0u8, nether)
+    let shade_pm: u32 = m2_shade_permille(shade_facing, quad.shade != 0u8, nether)
     let color: u32 = fast_modulate_color_abgr8(tint, shade_pm, 1000u32)
 
     let is_emissive: bool = (self_flags & VOXEL_FLAG_EMISSIVE) != 0u8
@@ -1515,7 +1576,7 @@ priv fn m2_emit_one_quad(
             light_block: bl,
             light_sky: sl,
             material_bits: mat,
-            facing: facing,
+            facing: bucket_facing,
         }
         let _ok: bool = fast_vertex_write_le(fv, mut qbuf, k * FAST_VERTEX_BYTES)
         k += 1u64

@@ -841,7 +841,7 @@ priv fn vtp_t_make_mmdl2_pack() -> chunk.Mmdl2Pack {
         i += 1u16
     }
 
-    // Quads 0..2: cross flower (cutout, grass tint, XZ offset, uncullable, normals tie to FACE_NORTH).
+    // Quads 0..2: cross flower (cutout, grass tint, XZ offset, diagonal normals -> slot 6, shaded FACE_NORTH).
     pack.quads.push(chunk.Mmdl2Quad {
         verts: [
             chunk.Mmdl2Vertex.from_blocks(0.15f32, 0.0f32, 0.15f32, 10u16, 20u16, 90i8, 0i8, -90i8),
@@ -1234,13 +1234,15 @@ test "VesselTerrainPipeline MMDL2 flower/slab and cube mixed section builds, ble
         )
         assert r_bio.immediate_rebuilt == 1u32 && pipe.regions[0u64].sec_total_quads[0u64] == 13u32
         let exp_fl_col: u32 = chunk.fast_modulate_color_abgr8(green, chunk.baked_face_shade_permille(chunk.FACE_NORTH), 1000u32)
-        let fl_bucket: u64 = chunk.fast_bucket_index(chunk.FAST_PASS_CUTOUT, chunk.FACE_NORTH)
+        let fl_bucket: u64 = chunk.fast_bucket_index(chunk.FAST_PASS_CUTOUT, chunk.FAST_BUCKET_UNASSIGNED)
         assert pipe.regions[0u64].bucket_quad_counts[fl_bucket] == 2u32
+        assert pipe.regions[0u64].bucket_quad_counts[chunk.fast_bucket_index(chunk.FAST_PASS_CUTOUT, chunk.FACE_NORTH)] == 0u32
         let fl_off: u64 = pipe.regions[0u64].sec_slices[0u64].offset.to_u64()
             + pipe.regions[0u64].bucket_first_verts[fl_bucket].to_u64() * VTP_VERTEX_BYTES
         match terrain_vertex20_read_le(pipe.regions[0u64].cpu_vbo.view_of(), fl_off) {
             .Some(tv_fl) => {
                 assert tv_fl.color_abgr8 == exp_fl_col
+                assert (tv_fl.material_bits & TV20_MAT_FACE_MASK) == NORMAL_UNASSIGNED
                 assert (tv_fl.material_bits & TV20_MAT_CUTOUT) != 0u8
                 assert (tv_fl.material_bits & 0xC0u8) == TV20_MAT_ALPHA_LOW
                 assert tv_fl.chunk_draw_id == 0u8
@@ -1495,6 +1497,105 @@ test "VesselTerrainPipeline preserves translucent EBO spans on failed growth and
             ci3 += 1u64
         }
 
+        pipe.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "remap_fast_buckets_28_to_28 and cross-flower bucket 6 render from all 6 cardinal directions" {
+    assert VTP_FAST_BUCKETS == 28u64
+    let src_q: [u32; 28] = [0u32; 28]
+    let src_fv: [u32; 28] = [0u32; 28]
+    let i: u64 = 0u64
+    while i < 28u64 {
+        src_q[i] = (i + 1u64).to_u32()
+        src_fv[i] = (i * 4u64).to_u32()
+        i += 1u64
+    }
+    let dst_q: [u32; 28] = [0xDEADu32; 28]
+    let dst_bv: [i32; 28] = [-999i32; 28]
+    let dst_fi: [u32; 28] = [777u32; 28]
+    assert remap_fast_buckets_28_to_28(src_q, src_fv, 400i32, mut dst_q, mut dst_bv, mut dst_fi)
+    let j: u64 = 0u64
+    while j < 28u64 {
+        assert dst_q[j] == (j + 1u64).to_u32()
+        assert dst_bv[j] == 400i32 + (j * 4u64).to_i32()
+        assert dst_fi[j] == 0u32
+        j += 1u64
+    }
+    let short27: [u32; 27] = [0u32; 27]
+    assert !remap_fast_buckets_28_to_28(short27, src_fv, 0i32, mut dst_q, mut dst_bv, mut dst_fi)
+    assert !remap_fast_buckets_28_to_28(src_q, src_fv, 0i32, mut short27, mut dst_bv, mut dst_fi)
+
+    // Section (0, 0, 0) has a 6-face solid stone cube and a 2-quad diagonal cutout cross flower,
+    // plus a 1-quad diagonal translucent pane appended to state 7.
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec.fill_light(0u8, 15u8)
+    sec.set(5i32, 5i32, 5i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, chunk.TINT_WHITE)
+    sec.set(9i32, 5i32, 9i32, VTP_T_FLOWER, VTP_T_F_CUSTOM_CUTOUT, 0xF0u8, chunk.TINT_WHITE)
+    let tl_pane_id: u16 = 7u16
+    sec.set(11i32, 5i32, 5i32, tl_pane_id, chunk.VOXEL_FLAG_CUSTOM | chunk.VOXEL_FLAG_TRANSLUCENT | chunk.VOXEL_FLAG_NON_AIR, 0xF0u8, chunk.TINT_WHITE)
+
+    let pack: chunk.Mmdl2Pack = vtp_t_make_mmdl2_pack()
+    let tl_q_idx: u32 = pack.quads.len().to_u32()
+    pack.quads.push(chunk.Mmdl2Quad {
+        verts: [
+            chunk.Mmdl2Vertex.from_blocks(0.1f32, 0.0f32, 0.1f32, 0u16, 0u16, 90i8, 0i8, 90i8),
+            chunk.Mmdl2Vertex.from_blocks(0.9f32, 0.0f32, 0.9f32, 16u16, 0u16, 90i8, 0i8, 90i8),
+            chunk.Mmdl2Vertex.from_blocks(0.9f32, 1.0f32, 0.9f32, 16u16, 16u16, 90i8, 0i8, 90i8),
+            chunk.Mmdl2Vertex.from_blocks(0.1f32, 1.0f32, 0.1f32, 0u16, 16u16, 90i8, 0i8, 90i8),
+        ],
+        cull_face: chunk.MMDL2_CULL_NONE,
+        tint_channel: chunk.MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    })
+    let tl_v_idx: u32 = pack.variants.len().to_u32()
+    pack.variants.push(chunk.Mmdl2Variant.new(1u16, tl_q_idx, 1u16, 0u8))
+    pack.states.push(chunk.Mmdl2StateEntry.new(tl_v_idx, 1u16, chunk.FAST_PASS_TRANSLUCENT, 0u8, chunk.MMDL2_FAST_CUBE_NONE, chunk.TINT_WHITE))
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        pipe.set_mmdl2_pack(move pack)
+        // Populate section (0, 0, 0) and verify grid slots 20 (Cutout, 6) and 27 (Translucent, 6).
+        let key: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        assert pipe.ingest_section_data(key, true) > 0u64
+        let rb: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 4u32, tbl,
+            |_k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                vtp_t_copy_section_into(sec, mut dst)
+                true
+            },
+        )
+        assert rb.immediate_rebuilt == 1u32
+        assert pipe.grid_bucket_quads[20u64] == 2u32
+        assert pipe.grid_bucket_quads[27u64] == 1u32
+
+        let cam: (math.M4, math.M4, math.Frustum) = vtp_t_build_frustum(1.0f32, 512.0f32)
+        let open: math.Frustum = frustum_open_all()
+        let cam_x: [f64; 6] = [8.0f64, 8.0f64, 8.0f64, 8.0f64, -24.0f64, 40.0f64]
+        let cam_y: [f64; 6] = [-24.0f64, 40.0f64, 8.0f64, 8.0f64, 8.0f64, 8.0f64]
+        let cam_z: [f64; 6] = [8.0f64, 8.0f64, -24.0f64, 40.0f64, 8.0f64, 8.0f64]
+        let d: u64 = 0u64
+        while d < 6u64 {
+            let st_solid: TerrainPipelineStats = pipe.render_pass(
+                .Solid, 0i32, cam_x[d], cam_y[d], cam_z[d], open, cam.0, cam.1, TerrainFogParams.none(),
+            )
+            let st_cut: TerrainPipelineStats = pipe.render_pass(
+                .Cutout, 0i32, cam_x[d], cam_y[d], cam_z[d], open, cam.0, cam.1, TerrainFogParams.none(),
+            )
+            let st_tl: TerrainPipelineStats = pipe.render_pass(
+                .Translucent, 0i32, cam_x[d], cam_y[d], cam_z[d], open, cam.0, cam.1, TerrainFogParams.none(),
+            )
+            assert st_solid.quads_drawn == 5u64
+            assert st_cut.quads_drawn == 2u64
+            assert st_tl.quads_drawn == 1u64
+            d += 1u64
+        }
         pipe.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
