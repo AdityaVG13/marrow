@@ -224,7 +224,7 @@ test "fast_vertex_to_terrain_vertex20 and compute_region_origin_rel are exact at
         v: 65_535u16,
         light_block: 128u8,
         light_sky: 240u8,
-        material_bits: 0xFFu8,
+        material_bits: 0xFFu8 ^ chunk.FAST_MAT_POS_BIASED,
         facing: chunk.FACE_EAST,
     }
     let tv_bounds: TerrainVertex20 = fast_vertex_to_terrain_vertex20(fv_bounds, .Cutout, 42u8)
@@ -5154,6 +5154,150 @@ test "VesselTerrainPipeline retrying overflowed generation preserves prior mesh"
         assert pipe.active_sections == 2u32
         assert pipe.regions[0u64].sec_has_mesh[slot2] && pipe.regions[0u64].sec_gen[slot2] == g2_1
         assert pipe.scheduler.quad_count_of(k2) == 6u32
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "fast_vertex_to_terrain_vertex20 and translucent centroid preserve FAST_MAT_POS_BIASED coordinates" {
+    let bx: u16 = chunk.fast_pos_from_biased(-1.5f64)
+    let by: u16 = chunk.fast_pos_from_biased(0.0f64)
+    let bz: u16 = chunk.fast_pos_from_biased(17.5f64)
+    let fv_b: chunk.FastTerrainVertex = chunk.FastTerrainVertex {
+        pos_x: bx,
+        pos_y: by,
+        pos_z: bz,
+        pad_or_chunk_id: 0u16,
+        color_abgr8: 0xFFFF_FFFFu32,
+        u: 0u16,
+        v: 0u16,
+        light_block: 16u8,
+        light_sky: 240u8,
+        material_bits: chunk.FAST_MAT_POS_BIASED | chunk.FAST_MAT_AO,
+        facing: chunk.FAST_BUCKET_UNASSIGNED,
+    }
+    let tv_b: TerrainVertex20 = fast_vertex_to_terrain_vertex20(fv_b, .Translucent, 3u8)
+    assert tv_b.pos_x == bx && tv_b.pos_y == by && tv_b.pos_z == bz
+    let dec: (f32, f32, f32) = terrain_vertex20_decode_pos(tv_b)
+    assert dec.0 == -1.5f32 && dec.1 == 0.0f32 && dec.2 == 17.5f32
+
+    let sc: chunk.MesherScratch = chunk.MesherScratch.new()
+    let b_idx: u64 = chunk.FAST_PASS_TRANSLUCENT.to_u64() * chunk.FAST_BUCKETS_PER_PASS + chunk.FAST_BUCKET_UNASSIGNED.to_u64()
+    sc.buckets[b_idx] = Vec.filled<u8>(VTP_QUAD_BYTES, 0u8)
+    sc.quad_counts[b_idx] = 1u32
+    sc.total_quads = 1u32
+    let k: u64 = 0u64
+    while k < 4u64 {
+        assert chunk.fast_vertex_write_le(fv_b, mut sc.buckets[b_idx].view_of_mut(), k * VTP_VERTEX_BYTES)
+        k += 1u64
+    }
+    let staging: Vec<u8> = Vec.new<u8>()
+    let tl_out: Vec<chunk.TranslucentQuad> = Vec.new<chunk.TranslucentQuad>()
+    let fvs: [u32; 28] = [0u32; 28]
+    let qcs: [u32; 28] = [0u32; 28]
+    let bytes: u64 = vtp_pack_scratch_to_tv20(sc, 3u8, mut staging, mut tl_out, mut fvs, mut qcs)
+    assert bytes == VTP_QUAD_BYTES && tl_out.len() == 1u64
+    assert tl_out[0u64].cx == -1.5f32 && tl_out[0u64].cy == 0.0f32 && tl_out[0u64].cz == 17.5f32
+}
+
+test "VesselTerrainPipeline provider ingestion evicts stale raw section and dirties halo neighbors" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_mmdl2_pack())
+    let crc: u32 = std.hash.crc32(raw_pack.view_of())
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let palette: [u16; 2] = [0u16, 1u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+
+    // Place stone at (15, 8, 8) in (0, 0, 0) and touching stone at (0, 8, 8) in (1, 0, 0).
+    let vox_a: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_a[(8u64 << 8u64) | (8u64 << 4u64) | 15u64] = 1u8
+    let packed_a: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_a.view_of())
+
+    let vox_nb: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_nb[(8u64 << 8u64) | (8u64 << 4u64) | 0u64] = 1u8
+    let packed_nb: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_nb.view_of())
+
+    let vox_top: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_top[(0u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_top: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_top.view_of())
+
+    let ka: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+    let knb: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+    let ktop: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 1i32, 0i32)
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32, 4u8, packed_a.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 1i32, 0i32, 0i32, 4u8, packed_nb.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 1i32, 0i32, 4u8, packed_top.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 3u32
+        assert pipe.scheduler.quad_count_of(ka) == 5u32
+        assert pipe.scheduler.quad_count_of(knb) == 5u32
+        assert pipe.scheduler.quad_count_of(ktop) == 6u32
+
+        // Replace ka with air via provider ingestion: stale raw snapshot must be evicted
+        // and touching +X neighbor knb must be dirtied while untouched +Y neighbor ktop stays clean.
+        let sec_air: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+        let g_air: u64 = pipe.ingest_section_single_val(ka, mut sec_air, VTP_T_AIR, 0u8, 0xF0u8, chunk.TINT_WHITE, true)
+        assert g_air > 0u64
+        assert vtp_raw_find(pipe.raw_sections, ka) == VTP_RAW_NONE
+        assert pipe.scheduler.is_queued(knb)
+        assert !pipe.scheduler.is_queued(ktop)
+
+        // Running raw rebuild first must not consume ka's provider job or commit stale stone;
+        // it must rebuild knb with the now-exposed -X face (6 quads).
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 1u32
+        assert pipe.scheduler.quad_count_of(knb) == 6u32
+        assert pipe.scheduler.is_queued(ka) && !pipe.scheduler.is_in_flight(ka)
+
+        // Provider rebuild receives ka and commits air (0 quads), leaving knb and ktop active.
+        let saw_ka: bool = false
+        let rp: TerrainRebuildStats = pipe.rebuild_and_upload_budgeted(
+            0i32, 0i32, 0i32, 8u32, tbl,
+            |k: chunk.SectionKey, mut dst: chunk.PaddedSection18| -> bool {
+                if k == ka {
+                    saw_ka = true
+                    vtp_t_copy_section_into(sec_air, mut dst)
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        assert saw_ka && rp.immediate_rebuilt == 1u32
+        assert pipe.scheduler.quad_count_of(ka) == 0u32
+        assert pipe.active_sections == 2u32
+
+        // Failed provider ingestion (invalid input) leaves a newly staged raw snapshot intact.
+        assert pipe.ingest_section_mc21_raw(
+            0i32, 0i32, 0i32, 0i32, 4u8, packed_a.view_of(), 2u32, palette,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) > 0u64
+        assert pipe.rebuild_and_upload_mmdl2_budgeted(8u32) == 2u32
+        let empty_u64: [u64; 0] = []
+        assert pipe.ingest_section_mc21(
+            ka, mut sec_air, 4u8, empty_u64, 2u32, palette, empty_u8,
+            empty_u8, empty_u8, 0u8, 0u8, empty_u32, true,
+        ) == 0u64
+        assert vtp_raw_find(pipe.raw_sections, ka) != VTP_RAW_NONE
+        assert !pipe.scheduler.is_queued(knb)
 
         pipe.destroy()
         assert gl_api.mock_gl_live_count(s) == 0u64

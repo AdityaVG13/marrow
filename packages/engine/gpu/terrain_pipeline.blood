@@ -1862,6 +1862,9 @@ pub fn remap_fast_buckets_28_to_28(
 /// Converts a `20 B` `chunk.FastTerrainVertex` emitted by `mesh_section_fast` into a `20 B`
 /// `TerrainVertex20` matching `VSH_TERRAIN_MDI_430` and `VSH_TERRAIN_MDI_410`.
 ///
+/// When `chunk.FAST_MAT_POS_BIASED` is set in `vert.material_bits`, `pos_x`, `pos_y`, and
+/// `pos_z` are already packed in biased `[-8.0, +24.0)` `2048`-units/block `TerrainVertex20`
+/// space and are preserved verbatim; otherwise they are converted from `[0, 16]`.
 /// Packs `vert.facing` (`0..=5` cardinal, or `6` `FAST_BUCKET_UNASSIGNED` ->
 /// `NORMAL_UNASSIGNED`) into `TV20_MAT_FACE_MASK` (`bits 0..2`) and derives `bits 3..7` from
 /// `pass` (`TV20_MAT_CUTOUT`, `TV20_MAT_MIPMAPPED`, `TV20_MAT_FOG`, `TV20_MAT_ALPHA_*`).
@@ -1874,10 +1877,11 @@ pub fn fast_vertex_to_terrain_vertex20(
     pass: TerrainRenderPass,
     section_slot: u8,
 ) -> TerrainVertex20 {
+    let biased: bool = (vert.material_bits & chunk.FAST_MAT_POS_BIASED) != 0u8
     TerrainVertex20 {
-        pos_x: fast_pos_u16_to_tv20_u16(vert.pos_x),
-        pos_y: fast_pos_u16_to_tv20_u16(vert.pos_y),
-        pos_z: fast_pos_u16_to_tv20_u16(vert.pos_z),
+        pos_x: if biased { vert.pos_x } else { fast_pos_u16_to_tv20_u16(vert.pos_x) },
+        pos_y: if biased { vert.pos_y } else { fast_pos_u16_to_tv20_u16(vert.pos_y) },
+        pos_z: if biased { vert.pos_z } else { fast_pos_u16_to_tv20_u16(vert.pos_z) },
         pos_pad: 0u16,
         color_abgr8: vert.color_abgr8,
         uv_u: vert.u,
@@ -2646,6 +2650,28 @@ pub fn VesselTerrainPipeline.set_world_textures(
     pipe.lightmap_tex = lightmap_tex
 }
 
+priv fn vtp_evict_raw_section(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    immediate: bool,
+) -> bool {
+    let raw_idx: u64 = vtp_raw_find(pipe.raw_sections, key)
+    if raw_idx == VTP_RAW_NONE {
+        return false
+    }
+    let halo_mask: u32 = vtp_raw_entry_nonzero_halo_mask(pipe.raw_sections.entries[raw_idx])
+    vtp_raw_swap_remove(mut pipe.raw_sections, raw_idx)
+    if pipe.raw_sections.entries.is_empty() {
+        pipe.raw_sections.buckets.clear()
+    } else {
+        vtp_raw_rehash(mut pipe.raw_sections, pipe.raw_sections.buckets.len())
+    }
+    if halo_mask != 0u32 && !pipe.raw_sections.entries.is_empty() {
+        vtp_mark_raw_neighbors_dirty(mut pipe, key, halo_mask, immediate, true)
+    }
+    true
+}
+
 priv fn vtp_ingest_section_data_inner(
     mut pipe: VesselTerrainPipeline,
     key: chunk.SectionKey,
@@ -2661,6 +2687,7 @@ priv fn vtp_ingest_section_data_inner(
         vtp_key_set_insert(mut pipe.sched_keys, key)
         if is_provider {
             vtp_key_set_insert(mut pipe.provider_keys, key)
+            let _: bool = vtp_evict_raw_section(mut pipe, key, immediate)
         } else {
             vtp_key_set_remove_key(mut pipe.provider_keys, key)
         }
@@ -3822,10 +3849,10 @@ priv fn vtp_pack_scratch_to_tv20(
                 let v_off: u64 = quad_src_off + k * VTP_VERTEX_BYTES
                 match chunk.fast_vertex_decode_le(src, v_off) {
                     .Some(fv) => {
-                        sum_x += fv.pos_x.to_u32()
-                        sum_y += fv.pos_y.to_u32()
-                        sum_z += fv.pos_z.to_u32()
                         let tv: TerrainVertex20 = fast_vertex_to_terrain_vertex20(fv, pass_enum, section_slot)
+                        sum_x += tv.pos_x.to_u32()
+                        sum_y += tv.pos_y.to_u32()
+                        sum_z += tv.pos_z.to_u32()
                         let dst_off: u64 = (cursor_verts.to_u64() + q.to_u64() * 4u64 + k) * VTP_VERTEX_BYTES
                         let _: bool = terrain_vertex20_write_le(tv, mut staging.view_of_mut(), dst_off)
                     },
@@ -3834,11 +3861,11 @@ priv fn vtp_pack_scratch_to_tv20(
                 k += 1u64
             }
             if pass_u8 == chunk.FAST_PASS_TRANSLUCENT {
-                let scale: f32 = 4.0f32 / 65_535.0f32
+                let scale: f32 = TV20_POS_INV_SCALE * 0.25f32
                 tl_out.push(chunk.TranslucentQuad {
-                    cx: sum_x.to_f32() * scale,
-                    cy: sum_y.to_f32() * scale,
-                    cz: sum_z.to_f32() * scale,
+                    cx: sum_x.to_f32() * scale + TV20_POS_ORIGIN,
+                    cy: sum_y.to_f32() * scale + TV20_POS_ORIGIN,
+                    cz: sum_z.to_f32() * scale + TV20_POS_ORIGIN,
                     base_vert: cursor_verts + q * 4u32,
                 })
             }
@@ -4421,9 +4448,10 @@ pub fn VesselTerrainPipeline.rebuild_and_upload_mmdl2_budgeted(
             break
         }
         let job: chunk.MeshJob = one[0u64]
-        let raw_idx: u64 = vtp_raw_find(raw_store, job.key)
+        let is_provider_owned: bool = vtp_key_set_contains(pipe.provider_keys, job.key)
+        let raw_idx: u64 = if is_provider_owned { VTP_RAW_NONE } else { vtp_raw_find(raw_store, job.key) }
         if raw_idx == VTP_RAW_NONE {
-            if vtp_is_section_tracked(pipe, job.key) || vtp_key_set_contains(pipe.provider_keys, job.key) {
+            if is_provider_owned || vtp_is_section_tracked(pipe, job.key) {
                 retry_jobs.push(VtpDeferredJob {
                     key: job.key,
                     generation: job.generation,
@@ -4575,22 +4603,7 @@ pub fn VesselTerrainPipeline.on_section_unload(
     let po_removed: bool = pipe.parked_oversized.len() < prev_po
     let pr_removed: bool = vtp_deferred_remove_key(mut pipe.parked_region, key)
 
-    let raw_removed: bool = false
-    let halo_mask: u32 = 0u32
-    let raw_idx: u64 = vtp_raw_find(pipe.raw_sections, key)
-    if raw_idx != VTP_RAW_NONE {
-        halo_mask = vtp_raw_entry_nonzero_halo_mask(pipe.raw_sections.entries[raw_idx])
-        vtp_raw_swap_remove(mut pipe.raw_sections, raw_idx)
-        if pipe.raw_sections.entries.is_empty() {
-            pipe.raw_sections.buckets.clear()
-        } else {
-            vtp_raw_rehash(mut pipe.raw_sections, pipe.raw_sections.buckets.len())
-        }
-        raw_removed = true
-    }
-    if halo_mask != 0u32 && !pipe.raw_sections.entries.is_empty() {
-        vtp_mark_raw_neighbors_dirty(mut pipe, key, halo_mask, false, true)
-    }
+    let raw_removed: bool = vtp_evict_raw_section(mut pipe, key, false)
 
     let mesh_removed: bool = false
     let freed_region: bool = false
@@ -5239,6 +5252,7 @@ priv fn vtp_push_bucket_inputs_from(
             base_vertex: base_vertex,
             region_dist_key: region_dist_key,
             section_dist_key: section_dist_key,
+            ebo: if uses_sorted_tl || first_index != 0u32 { .Dedicated } else { .Shared },
         }
         return (1u64, rem_total)
     }
@@ -5258,6 +5272,7 @@ priv fn vtp_push_bucket_inputs_from(
             base_vertex: cur_bv,
             region_dist_key: region_dist_key,
             section_dist_key: section_dist_key,
+            ebo: .Shared,
         }
         written += 1u64
         consumed += take
@@ -5338,7 +5353,10 @@ priv fn vtp_flush_render_chunk(
                 continue
             }
             let rid: u64 = batch.region_id.to_u64()
-            if rid < pipe.regions.len() && vtp_region_uses_sorted_tl_ebo(pipe.regions[rid]) {
+            if rid < pipe.regions.len()
+                && batch.ebo == .Dedicated
+                && vtp_region_uses_sorted_tl_ebo(pipe.regions[rid])
+            {
                 let ci: u64 = batch.first_cmd.to_u64()
                 let ci_end: u64 = ci + batch.cmd_count.to_u64()
                 while ci < ci_end {
@@ -5415,6 +5433,7 @@ priv fn vtp_flush_render_chunk(
             let ry: i32 = pipe.regions[rid].region_y
             let rz: i32 = pipe.regions[rid].region_z
             let use_tl_ebo: bool = pass == TerrainRenderPass.Translucent
+                && batch.ebo == .Dedicated
                 && vtp_region_uses_sorted_tl_ebo(pipe.regions[rid])
             let active_ebo: u32 = if use_tl_ebo {
                 pipe.regions[rid].tl_ebo

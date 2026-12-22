@@ -1101,3 +1101,149 @@ test "rs_exporter_autocraft_respects_graph_isolation_and_unavailable_externals" 
     assert w.storage.ext_sources[0u64].access_mode == storage.ACCESS_EXTRACT_ONLY
     assert w.storage.ext_sources[1u64].access_mode == storage.ACCESS_BOTH
 }
+
+test "rs_exporter_autocraft_outputs_and_refunds_stay_scoped_to_exporter_network" {
+    let log_k: resource.ResourceKey = gt_ik(740u32)
+    let plank_k: resource.ResourceKey = gt_ik(741u32)
+    let stick_k: resource.ResourceKey = gt_ik(742u32)
+    let nb: [craft.Output; 1] = gt_no_byp()
+
+    let w: RsWorld = RsWorld.new()
+    let invs: [resource.Inventory; 2] = [
+        resource.Inventory.new(4u64, 64i64),
+        resource.Inventory.new(4u64, 64i64),
+    ]
+
+    // Component A (x = 0..1): highest-priority writable disk (priority 100) and an extract-only disk.
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 0i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv_a: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 1i32, 0i32, 0i32)
+    assert RsWorld.mount_drive_disk(mut w, drv_a, 0u64, storage.StorageDisk.item(940u64, 4u64, 64i64))
+    assert RsWorld.set_disk_priority(mut w, drv_a, 0u64, 100i32)
+    let .Some(sb_a) = RsNodePool.add_storage_block(mut w.nodes, 0i32, 1i32, 1i32, 0i32, RS_ITEM_STORAGE_BLOCK_1K) else { assert false; return }
+    assert RsWorld.mount_storage_block(mut w, sb_a, storage.StorageDisk.item(941u64, 1u64, 64i64))
+    assert RsWorld.set_storage_block_access(mut w, sb_a, storage.ACCESS_EXTRACT_ONLY)
+
+    // Component B (x = 20..23): lower-priority writable disk (priority 0) with 3 logs, crafter, and autocraft exporter.
+    let _: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 20i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    let drv_b: u32 = RsNodePool.add_disk_drive(mut w.nodes, 0i32, 21i32, 0i32, 0i32)
+    let disk_b: storage.StorageDisk = storage.StorageDisk.item(942u64, 4u64, 64i64)
+    assert storage.StorageDisk.insert(mut disk_b, log_k, 3i64, false).stored == 3i64
+    assert RsWorld.mount_drive_disk(mut w, drv_b, 0u64, move disk_b)
+    assert RsWorld.set_disk_priority(mut w, drv_b, 0u64, 0i32)
+    let crf_b: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 22i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert encode_pattern_tab_to_crafter(
+        mut w, crf_b, 0u64, 940u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        nb[0u64..0u64], "planks_940",
+    )
+    let exp_b: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 23i32, 0i32, 0i32, RS_COLOR_GRAY, 1u32)
+    let up_b: UpgradeSet = UpgradeSet.empty()
+    up_b.autocraft = true
+    assert RsNodePool.set_upgrades(mut w.nodes, exp_b, up_b)
+    let flt_b: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut flt_b, plank_k)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp_b, move flt_b)
+
+    RsWorld.rebuild_network_graph(mut w)
+    assert RsWorld.step_controller_energy(mut w)
+    assert RsWorld.rebuild_network_patterns(mut w) == 1u32
+    assert !RsNetworkGraph.nodes_share_storage(w.graph, exp_b, drv_a)
+
+    // 1. Completed craft inserts all 4 planks into B's disk, never into A's higher-priority disk.
+    assert RsWorld.step_io_nodes(mut w, mut invs) == 0i64
+    assert w.active_tasks.len() == 1u64
+    assert storage.StorageDisk.get(w.storage.disks[2u64], log_k) == 2i64
+    assert RsWorld.step_autocrafts(mut w) >= 1u32
+    assert storage.StorageDisk.get(w.storage.disks[0u64], plank_k) == 0i64
+    assert storage.StorageDisk.get(w.storage.disks[2u64], plank_k) == 4i64
+    assert w.overflow_items.len() == 0u64
+    assert w.task_scope_nodes.len() == 0u64
+    assert w.storage.disks[0u64].access_mode == storage.ACCESS_BOTH
+    assert w.storage.disks[1u64].access_mode == storage.ACCESS_EXTRACT_ONLY
+    assert w.storage.disks[2u64].access_mode == storage.ACCESS_BOTH
+
+    // Exporter on B can now export the planks stored in B.
+    w.nodes.exp_cooldown[0u64] = 0u32
+    assert RsWorld.step_io_nodes(mut w, mut invs) >= 1i64
+    assert resource.Inventory.count_of(invs[1u64], plank_k, true) >= 1i64
+
+    // Clear remaining planks from B to test cancel and failure refunds.
+    let _ = RsWorld.prune_finished_tasks(mut w)
+    let _ = storage.StorageNetwork.extract(mut w.storage, plank_k, 4i64, true, false)
+
+    // 2. Cancelled craft refunds its log to B's disk, not A's higher-priority disk.
+    w.nodes.exp_cooldown[0u64] = 0u32
+    assert RsWorld.step_io_nodes(mut w, mut invs) == 0i64
+    assert w.active_tasks.len() == 1u64
+    assert storage.StorageDisk.get(w.storage.disks[2u64], log_k) == 1i64
+    let cancel_tid: u32 = w.task_ids[0u64]
+    assert RsWorld.cancel_autocraft(mut w, cancel_tid)
+    assert storage.StorageDisk.get(w.storage.disks[0u64], log_k) == 0i64
+    assert storage.StorageDisk.get(w.storage.disks[2u64], log_k) == 2i64
+    assert w.task_scope_nodes.len() == 0u64
+    assert w.storage.disks[0u64].access_mode == storage.ACCESS_BOTH
+    assert w.storage.disks[1u64].access_mode == storage.ACCESS_EXTRACT_ONLY
+    let _ = RsWorld.prune_finished_tasks(mut w)
+
+    // 3. Binary (RSX5) and MTLV (tag 11) persistence preserve the exporter scope across reload.
+    w.nodes.exp_cooldown[0u64] = 0u32
+    assert RsWorld.step_io_nodes(mut w, mut invs) == 0i64
+    assert w.active_tasks.len() == 1u64
+    assert w.task_scope_nodes.len() == 1u64
+
+    let bin_raw: Vec<u8> = RsWorld.encode_state(w)
+    let bin_res: Result<RsWorld, save.SaveError> = try RsWorld.decode_state(bin_raw.view_of(), 4_194_304u32)
+    let .Ok(wb) = bin_res else { assert false; return }
+    assert wb.task_scope_nodes.len() == 1u64
+    assert encode_pattern_tab(
+        mut wb, 940u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        nb[0u64..0u64], "planks_940",
+    ).is_some()
+    RsWorld.rebuild_network_graph(mut wb)
+    assert RsWorld.step_controller_energy(mut wb)
+    assert RsWorld.rebuild_network_patterns(mut wb) == 1u32
+    assert RsWorld.step_autocrafts(mut wb) >= 1u32
+    assert storage.StorageDisk.get(wb.storage.disks[0u64], plank_k) == 0i64
+    assert storage.StorageDisk.get(wb.storage.disks[2u64], plank_k) == 4i64
+    assert wb.task_scope_nodes.len() == 0u64
+
+    let sw: save.SaveWriter = save.SaveWriter.new(1u16)
+    encode_rs_world_mtlv(mut sw, w)
+    let mtlv_raw: Vec<u8> = sw.finish()
+    let .Some(sr) = save.SaveReader.open(mtlv_raw.view_of()) else { assert false; return }
+    let mtlv_res: Result<RsWorld, save.SaveError> = try decode_rs_world_mtlv(sr, 4_194_304u32)
+    let .Ok(wm) = mtlv_res else { assert false; return }
+    assert wm.task_scope_nodes.len() == 1u64
+    assert encode_pattern_tab(
+        mut wm, 940u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(log_k.bits, 1i64)],
+        [craft.Output.guaranteed(plank_k.bits, 4i64)],
+        nb[0u64..0u64], "planks_940",
+    ).is_some()
+    RsWorld.rebuild_network_graph(mut wm)
+    assert RsWorld.step_controller_energy(mut wm)
+    assert RsWorld.rebuild_network_patterns(mut wm) == 1u32
+    assert RsWorld.step_autocrafts(mut wm) >= 1u32
+    assert storage.StorageDisk.get(wm.storage.disks[0u64], plank_k) == 0i64
+    assert storage.StorageDisk.get(wm.storage.disks[2u64], plank_k) == 4i64
+    assert wm.task_scope_nodes.len() == 0u64
+
+    // 4. Failed task (stale recipe after pattern change) refunds its log to B's disk, not A's.
+    assert encode_pattern_tab_to_crafter(
+        mut w, crf_b, 0u64, 941u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(plank_k.bits, 2i64)],
+        [craft.Output.guaranteed(stick_k.bits, 4i64)],
+        nb[0u64..0u64], "sticks_941",
+    )
+    assert RsWorld.rebuild_network_patterns(mut w) == 1u32
+    let _ = RsWorld.step_autocrafts(mut w)
+    assert w.active_tasks[0u64].state == craft.TaskState.Failed
+    assert storage.StorageDisk.get(w.storage.disks[0u64], log_k) == 0i64
+    assert storage.StorageDisk.get(w.storage.disks[2u64], log_k) == 2i64
+    assert w.task_scope_nodes.len() == 0u64
+    assert w.storage.disks[0u64].access_mode == storage.ACCESS_BOTH
+    assert w.storage.disks[1u64].access_mode == storage.ACCESS_EXTRACT_ONLY
+}

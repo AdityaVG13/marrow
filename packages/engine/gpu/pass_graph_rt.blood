@@ -5809,6 +5809,8 @@ pub struct PassGraphRuntime {
     priv pre_geom_cleared_color: u16,
     /// `true` when pre-geometry execution already evaluated `custom_uniforms` for this frame.
     priv pre_geom_custom_evaluated: bool,
+    /// `true` when `execute_phase(.Shadow)` ran at least one pass and its depth snapshot/mipmaps are still pending.
+    priv pre_geom_shadow_pending: bool,
     /// `true` when pre-geometry execution already ran the post-shadow depth snapshot and mipmap refresh this frame.
     priv pre_geom_shadow_finalized: bool,
 }
@@ -5853,6 +5855,7 @@ pub fn PassGraphRuntime.new() -> PassGraphRuntime {
         pre_geom_phases_done: 0u8,
         pre_geom_cleared_color: 0u16,
         pre_geom_custom_evaluated: false,
+        pre_geom_shadow_pending: false,
         pre_geom_shadow_finalized: false,
     }
 }
@@ -8102,6 +8105,7 @@ priv fn pgr_reset_pre_geom(mut rt: PassGraphRuntime) {
     rt.pre_geom_phases_done = 0u8
     rt.pre_geom_cleared_color = 0u16
     rt.pre_geom_custom_evaluated = false
+    rt.pre_geom_shadow_pending = false
     rt.pre_geom_shadow_finalized = false
 }
 
@@ -8122,6 +8126,16 @@ priv fn pgr_pass_is_live(rt: PassGraphRuntime, idx: u64) -> bool {
         && rt.passes[idx].fbo != 0u32
         && rt.passes[idx].viewport_w != 0u32
         && rt.passes[idx].viewport_h != 0u32
+}
+
+priv fn pgr_pass_will_dispatch(rt: PassGraphRuntime, idx: u64) -> bool {
+    if rt.passes[idx].program == 0u32 {
+        return false
+    }
+    if rt.passes[idx].kind == .Final {
+        return rt.view_w != 0u32 && rt.view_h != 0u32
+    }
+    pgr_pass_is_live(rt, idx)
 }
 
 priv fn pgr_pass_write_color_masks(pool: TargetPool, bplan: PassBindingPlan) -> (u16, u16) {
@@ -8208,9 +8222,10 @@ priv fn pgr_pass_overlaps_color_masks(
 /// evaluation within the same frame (matching `execute_pre_geometry`), and records completion
 /// so a following `execute_frame` with `host_geometry_rendered = true` omits replaying it.
 /// Repeating an already-completed or earlier pre-geometry phase starts a fresh frame state.
-/// When `.Shadow` executes at least one pass, finalizes shadow depth (`shadowtex0 -> shadowtex1`)
-/// and shadow mipmaps immediately and marks shadow finalization complete so subsequent
-/// `execute_pre_geometry` or host-rendered `execute_frame` calls skip repeating it.
+/// When `.Shadow` executes at least one pass, records shadow finalization as pending without
+/// blitting yet so the host can draw shadow geometry first. The `shadowtex0 -> shadowtex1`
+/// blit and shadow mipmap refresh run once immediately before the first subsequent dispatched
+/// phase pass in `execute_phase`, `execute_pre_geometry`, or host-rendered `execute_frame`.
 pub fn PassGraphRuntime.execute_phase(
     mut rt: PassGraphRuntime,
     phase: FramePhase,
@@ -8245,6 +8260,15 @@ pub fn PassGraphRuntime.execute_phase(
     while oi < rt.phase_order.len() {
         let idx: u64 = rt.phase_order[oi]
         if rt.passes[idx].phase == phase {
+            if phase_rank > 0u8
+                && rt.pre_geom_shadow_pending
+                && !rt.pre_geom_shadow_finalized
+                && pgr_pass_will_dispatch(rt, idx)
+            {
+                pgr_finalize_shadow_pass(rt, mut stats)
+                rt.pre_geom_shadow_pending = false
+                rt.pre_geom_shadow_finalized = true
+            }
             pgr_dispatch_single_pass(
                 mut rt,
                 idx,
@@ -8270,8 +8294,8 @@ pub fn PassGraphRuntime.execute_phase(
         rt.pre_geom_custom_evaluated = true
     }
     if phase == .Shadow && stats.passes_executed > 0u32 {
-        pgr_finalize_shadow_pass(rt, mut stats)
-        rt.pre_geom_shadow_finalized = true
+        rt.pre_geom_shadow_pending = true
+        rt.pre_geom_shadow_finalized = false
     }
     pgr_unbind_sampler_mask(mut active_samplers)
     gl_api.GlDispatch.restore_state()
@@ -8317,12 +8341,13 @@ pub fn PassGraphRuntime.execute_pre_geometry(
         }
         ci += 1u64
     }
-    if !has_shadow && !has_any_fs {
+    let need_shadow: bool = has_shadow || rt.pre_geom_shadow_pending
+    if !need_shadow && !has_any_fs {
         pgr_reset_pre_geom(mut rt)
         return move stats
     }
     let did_shadow_blit: bool = rt.pre_geom_shadow_finalized
-    if (!has_shadow || did_shadow_blit) && !has_pending_fs {
+    if (!need_shadow || did_shadow_blit) && !has_pending_fs {
         rt.pre_geom_phases_done = rt.pre_geom_phases_done | sc_bit | prep_bit | begin_bit
         return move stats
     }
@@ -8347,9 +8372,10 @@ pub fn PassGraphRuntime.execute_pre_geometry(
         let idx: u64 = rt.phase_order[oi]
         let phase: FramePhase = rt.passes[idx].phase
         let rank: u8 = FramePhase.rank(phase)
-        if saw_shadow && !did_shadow_blit && rank > 0u8 {
+        if (saw_shadow || rt.pre_geom_shadow_pending) && !did_shadow_blit && rank > 0u8 {
             pgr_finalize_shadow_pass(rt, mut stats)
             did_shadow_blit = true
+            rt.pre_geom_shadow_pending = false
         }
         if phase == .Shadow {
             saw_shadow = true
@@ -8388,12 +8414,14 @@ pub fn PassGraphRuntime.execute_pre_geometry(
         }
         oi += 1u64
     }
-    if saw_shadow && !did_shadow_blit {
+    if (saw_shadow || rt.pre_geom_shadow_pending) && !did_shadow_blit {
         pgr_finalize_shadow_pass(rt, mut stats)
         did_shadow_blit = true
+        rt.pre_geom_shadow_pending = false
     }
     if did_shadow_blit {
         rt.pre_geom_shadow_finalized = true
+        rt.pre_geom_shadow_pending = false
     }
     rt.pre_geom_phases_done = rt.pre_geom_phases_done | sc_bit | prep_bit | begin_bit
     rt.pre_geom_cleared_color = cleared_color
@@ -8432,6 +8460,7 @@ pub fn PassGraphRuntime.execute_frame(
     let pre_done: u8 = if inputs.host_geometry_rendered { rt.pre_geom_phases_done } else { 0u8 }
     let cleared_color: u16 = if inputs.host_geometry_rendered { rt.pre_geom_cleared_color } else { 0u16 }
     let skip_cu_eval: bool = inputs.host_geometry_rendered && rt.pre_geom_custom_evaluated
+    let pending_shadow: bool = inputs.host_geometry_rendered && rt.pre_geom_shadow_pending
     let did_shadow_blit: bool = inputs.host_geometry_rendered && rt.pre_geom_shadow_finalized
     pgr_reset_pre_geom(mut rt)
 
@@ -8473,7 +8502,7 @@ pub fn PassGraphRuntime.execute_frame(
         let rank: u8 = FramePhase.rank(phase)
 
         // Snapshot `shadowtex0 -> shadowtex1` and refresh shadow mipmaps after `.Shadow`.
-        if saw_shadow && !did_shadow_blit && rank > 0u8 {
+        if (saw_shadow || pending_shadow) && !did_shadow_blit && rank > 0u8 {
             pgr_finalize_shadow_pass(rt, mut stats)
             did_shadow_blit = true
         }
@@ -8626,7 +8655,7 @@ pub fn PassGraphRuntime.execute_frame(
     }
 
     // Flush trailing depth snapshot and shadow mipmaps if the graph ended right after `.Shadow`.
-    if saw_shadow && !did_shadow_blit {
+    if (saw_shadow || pending_shadow) && !did_shadow_blit {
         pgr_finalize_shadow_pass(rt, mut stats)
     }
 

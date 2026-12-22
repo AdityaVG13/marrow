@@ -1585,7 +1585,8 @@ test "regression_exact_stock_fuzzy_two_small_slots_live" {
     let cobble: resource.ResourceKey = item_key(58u32)
     let item_mask: u8 = resource.kind_mask_bit(.Item)
 
-    // 1. Two empty slots of limit 8 fit 4 x v1 + 4 x v2 atomically.
+    // 1. Two empty slots of limit 8 are ambiguous under marrow.World (indistinguishable from
+    //    one empty insert-only slot of limit 16), so exact mode rejects the pull without mutating.
     let sim1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim1)
     let (w1, pa1, pb1) = make_exact_stock_world(base, 8i64, 8i64)
@@ -1598,14 +1599,14 @@ test "regression_exact_stock_fuzzy_two_small_slots_live" {
         let _ = marrow.World.storage_transfer(0i32, sx, sy, sz, graph.DIR_EAST, v2, 4i64, false)
         LaserWorld.step_live(mut w1, meta)
     }
-    assert st1.units_moved == 8i64 && w1.pending_refunds.len() == 0u64
+    assert st1.units_moved == 0i64 && w1.pending_refunds.len() == 0u64
     provide { marrow.SimHost(sim1) } {
         let buf: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
         let dn: u32 = marrow.World.storage_list(0i32, dx, dy, dz, graph.DIR_WEST, mut buf)
-        assert live_count_exact_key(buf, dn, v1, true) == 4i64
-        assert live_count_exact_key(buf, dn, v2, true) == 4i64
+        assert live_count_exact_key(buf, dn, base, false) == 0i64
         let sn: u32 = marrow.World.storage_list(0i32, sx, sy, sz, graph.DIR_EAST, mut buf)
-        assert live_count_exact_key(buf, sn, base, false) == 0i64
+        assert live_count_exact_key(buf, sn, v1, true) == 4i64
+        assert live_count_exact_key(buf, sn, v2, true) == 4i64
     }
 
     // 2. Single empty slot of limit 16 cannot hold both variants; rolls back cleanly.
@@ -1672,5 +1673,50 @@ test "regression_exact_stock_fuzzy_two_small_slots_live" {
         let sn: u32 = marrow.World.storage_list(0i32, sx, sy, sz, graph.DIR_EAST, mut buf)
         assert live_count_exact_key(buf, sn, v1, true) == 4i64
         assert live_count_exact_key(buf, sn, v2, true) == 4i64
+    }
+
+    // 5. Empty insert-only single slot of limit 16 must move zero (never leave half a batch).
+    let sim5: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim5)
+    let (w5, _, _) = make_exact_stock_world(base, 8i64, 8i64)
+    marrow.sim_add_storage_port(sim5, 0i32, sx, sy, sz, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim5, 0i32, dx, dy, dz, 0x3Fu8, item_mask, 1u64, 16i64)
+    provide { marrow.SimHost(sim5) } {
+        let _ = marrow.World.storage_transfer(0i32, sx, sy, sz, graph.DIR_EAST, v1, 4i64, false)
+        let _ = marrow.World.storage_transfer(0i32, sx, sy, sz, graph.DIR_EAST, v2, 4i64, false)
+    }
+    let st5: StepStats = provide { LioNoExtractDstWorld(sim5, dx) } {
+        LaserWorld.step_live(mut w5, meta)
+    }
+    assert st5.units_moved == 0i64 && w5.pending_refunds.len() == 0u64
+    provide { marrow.SimHost(sim5) } {
+        let buf: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let dn: u32 = marrow.World.storage_list(0i32, dx, dy, dz, graph.DIR_WEST, mut buf)
+        assert live_count_exact_key(buf, dn, base, false) == 0i64
+        let sn: u32 = marrow.World.storage_list(0i32, sx, sy, sz, graph.DIR_EAST, mut buf)
+        assert live_count_exact_key(buf, sn, v1, true) == 4i64
+        assert live_count_exact_key(buf, sn, v2, true) == 4i64
+    }
+
+    // 6. Empty insert-only single slot of limit 16 still succeeds for a guaranteed single variant.
+    let sim6: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim6)
+    let (w6, _, _) = make_exact_stock_world(base, 8i64, 8i64)
+    marrow.sim_add_storage_port(sim6, 0i32, sx, sy, sz, 0x3Fu8, item_mask, 4u64, 64i64)
+    marrow.sim_add_storage_port(sim6, 0i32, dx, dy, dz, 0x3Fu8, item_mask, 1u64, 16i64)
+    provide { marrow.SimHost(sim6) } {
+        let _ = marrow.World.storage_transfer(0i32, sx, sy, sz, graph.DIR_EAST, v1, 4i64, false)
+        let _ = marrow.World.storage_transfer(0i32, sx, sy, sz, graph.DIR_EAST, v2, 8i64, false)
+    }
+    let st6: StepStats = provide { LioNoExtractDstWorld(sim6, dx) } {
+        LaserWorld.step_live(mut w6, meta)
+    }
+    assert st6.units_moved == 8i64 && w6.pending_refunds.len() == 0u64
+    provide { marrow.SimHost(sim6) } {
+        let buf: [resource.ResourceStack; 8] = [resource.stack_empty(); 8]
+        let dn: u32 = marrow.World.storage_list(0i32, dx, dy, dz, graph.DIR_WEST, mut buf)
+        assert live_count_exact_key(buf, dn, v2, true) == 8i64
+        let sn: u32 = marrow.World.storage_list(0i32, sx, sy, sz, graph.DIR_EAST, mut buf)
+        assert live_count_exact_key(buf, sn, v1, true) == 4i64
     }
 }

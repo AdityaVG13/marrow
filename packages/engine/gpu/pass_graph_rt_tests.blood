@@ -6309,7 +6309,7 @@ test "PassGraphRuntime and finalize_upgraded_glsl_core gate PBR map macros opt-i
     gl_api.mock_gl_close(move s)
 }
 
-test "PassGraphRuntime.execute_phase Shadow finalizes shadow depth before ShadowComp and avoids duplicate blit" {
+test "PassGraphRuntime.execute_phase Shadow defers finalization until first shadow consumer and avoids duplicate blit" {
     let s = gl_api.mock_gl_new()
     let log = std.sync.Shared.new_mutex<Vec<PgrTSpyEvent>>(Vec.new<PgrTSpyEvent>())
     let faults = pgr_t_faults_new()
@@ -6329,19 +6329,44 @@ test "PassGraphRuntime.execute_phase Shadow finalizes shadow depth before Shadow
         let fin_host: FrameInputs = FrameInputs.new(0u32)
         fin_host.host_geometry_rendered = true
 
-        // 1. execute_phase(.Shadow) blits shadowtex0 -> shadowtex1 before generating shadow mipmaps.
+        // 1. execute_phase(.Shadow) binds/clears shadow without blitting or generating mipmaps yet.
         pgr_t_spy_clear(log)
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
             ms.generated_mipmaps.clear()
         })
         let st_sh: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
         assert st_sh.passes_executed == 1u32
-        assert st_sh.shadow_depth_blits == 1u32
-        let sh_order_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+        assert st_sh.geometry_passes_bound == 1u32
+        assert st_sh.shadow_depth_blits == 0u32
+        let sh_deferred_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
+            let saw_sh: bool = false
+            let i: u64 = 0u64
+            while i < xs.len() {
+                let e: PgrTSpyEvent = xs[i]
+                if e.tag == PGR_SPY_USE_PROG && e.a == sh_prog {
+                    saw_sh = true
+                } else if e.tag == PGR_SPY_BLIT_DEPTH || e.tag == PGR_SPY_GEN_MIPMAP {
+                    return false
+                }
+                i += 1u64
+            }
+            saw_sh
+        })
+        assert sh_deferred_ok
+
+        // Simulate host drawing shadow geometry between execute_phase(.Shadow) and execute_phase(.ShadowComp).
+        gl_api.GlDispatch.clear_depth(0.5f32)
+
+        // 2. execute_phase(.ShadowComp) finalizes shadow depth -> mipmaps right before binding ShadowComp.
+        let st_sc: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .ShadowComp, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sc.passes_executed == 1u32
+        assert st_sc.shadow_depth_blits == 1u32
+        let sc_order_ok: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
             let idx_sh: i64 = -1i64
             let idx_blit: i64 = -1i64
             let idx_mip0: i64 = -1i64
             let idx_mip1: i64 = -1i64
+            let idx_sc: i64 = -1i64
             let i: u64 = 0u64
             while i < xs.len() {
                 let e: PgrTSpyEvent = xs[i]
@@ -6356,34 +6381,19 @@ test "PassGraphRuntime.execute_phase Shadow finalizes shadow depth before Shadow
                     } else if e.a == st1 {
                         idx_mip1 = ii
                     }
+                } else if e.tag == PGR_SPY_USE_PROG && e.a == sc_prog {
+                    idx_sc = ii
                 }
                 i += 1u64
             }
-            idx_sh >= 0i64 && idx_sh < idx_blit && idx_blit < idx_mip0 && idx_blit < idx_mip1
+            idx_sh >= 0i64
+                && idx_sh < idx_blit
+                && idx_blit < idx_mip0
+                && idx_blit < idx_mip1
+                && idx_mip0 < idx_sc
+                && idx_mip1 < idx_sc
         })
-        assert sh_order_ok
-
-        // 2. execute_phase(.ShadowComp) runs next without resetting or repeating shadow finalization.
-        pgr_t_spy_clear(log)
-        let st_sc: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .ShadowComp, StdUniformFrame.defaults(), FrameInputs.new(0u32))
-        assert st_sc.passes_executed == 1u32
-        assert st_sc.shadow_depth_blits == 0u32
-        let sc_ran: bool = std.sync.Shared.with_mutex<Vec<PgrTSpyEvent>, bool>(log, |mut xs: Vec<PgrTSpyEvent>| -> bool {
-            let saw_sc: bool = false
-            let i: u64 = 0u64
-            while i < xs.len() {
-                let e: PgrTSpyEvent = xs[i]
-                if e.tag == PGR_SPY_USE_PROG && e.a == sc_prog {
-                    saw_sc = true
-                }
-                if e.tag == PGR_SPY_BLIT_DEPTH {
-                    return false
-                }
-                i += 1u64
-            }
-            saw_sc
-        })
-        assert sc_ran
+        assert sc_order_ok
 
         // 3. Subsequent host-rendered execute_frame skips both the shadow blit/mipmaps and completed ShadowComp.
         pgr_t_spy_clear(log)
@@ -6417,21 +6427,46 @@ test "PassGraphRuntime.execute_phase Shadow finalizes shadow depth before Shadow
         })
         assert frame_ok
 
-        // 4. execute_phase(.Shadow) followed by execute_pre_geometry skips duplicate shadow finalization.
+        // 4. execute_phase(.Shadow) -> host draw -> execute_pre_geometry finalizes once before ShadowComp,
+        //    and a repeat execute_pre_geometry or host-rendered execute_frame does not repeat it.
         let st_sh2: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
-        assert st_sh2.shadow_depth_blits == 1u32
+        assert st_sh2.shadow_depth_blits == 0u32
+        gl_api.GlDispatch.clear_depth(0.25f32)
         let st_pre: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
-        assert st_pre.shadow_depth_blits == 0u32
+        assert st_pre.shadow_depth_blits == 1u32
         assert st_pre.passes_executed == 2u32
+        let st_pre_dup: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_pre_dup.shadow_depth_blits == 0u32 && st_pre_dup.passes_executed == 0u32
+        let st_frame2: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_frame2.shadow_depth_blits == 0u32
 
-        // 5. execute_phase(.Shadow) with zero executed passes does not blit or mark finalized.
-        let saved_prog: u32 = rt.passes[sh_i].program
+        // 5. execute_phase(.Shadow) followed directly by host-rendered execute_frame finalizes once.
+        let st_sh3: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sh3.shadow_depth_blits == 0u32
+        let st_frame3: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_frame3.shadow_depth_blits == 1u32
+
+        // 6. An empty ShadowComp phase does not consume pending shadow work; Prepare finalizes it instead.
+        let st_sh4: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sh4.shadow_depth_blits == 0u32
+        rt.passes[sc_i].program = 0u32
+        let st_sc_empty: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .ShadowComp, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sc_empty.passes_executed == 0u32 && st_sc_empty.shadow_depth_blits == 0u32
+        let st_prep4: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Prepare, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_prep4.passes_executed == 1u32 && st_prep4.shadow_depth_blits == 1u32
+        rt.passes[sc_i].program = sc_prog
+        let st_frame4: FrameExecStats = PassGraphRuntime.execute_frame(mut rt, StdUniformFrame.defaults(), fin_host)
+        assert st_frame4.shadow_depth_blits == 0u32
+
+        // 7. execute_phase(.Shadow) with zero executed passes leaves shadow neither pending nor finalized.
         rt.passes[sh_i].program = 0u32
         let st_sh_empty: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .Shadow, StdUniformFrame.defaults(), FrameInputs.new(0u32))
         assert st_sh_empty.passes_executed == 0u32 && st_sh_empty.shadow_depth_blits == 0u32
-        rt.passes[sh_i].program = saved_prog
+        let st_sc_none: FrameExecStats = PassGraphRuntime.execute_phase(mut rt, .ShadowComp, StdUniformFrame.defaults(), FrameInputs.new(0u32))
+        assert st_sc_none.passes_executed == 1u32 && st_sc_none.shadow_depth_blits == 0u32
+        rt.passes[sh_i].program = sh_prog
         let st_pre2: FrameExecStats = PassGraphRuntime.execute_pre_geometry(mut rt, StdUniformFrame.defaults(), FrameInputs.new(0u32))
-        assert st_pre2.shadow_depth_blits == 1u32 && st_pre2.passes_executed == 2u32
+        assert st_pre2.shadow_depth_blits == 1u32 && st_pre2.passes_executed == 1u32
 
         PassGraphRuntime.destroy(mut rt)
     }

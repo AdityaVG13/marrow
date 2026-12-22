@@ -1542,7 +1542,7 @@ pub struct MdiSectionBucketInput {
     pub ebo: MdiBucketEbo = .LegacyInfer,
 }
 
-/// One contiguous `(region_id, render_pass)` multi-draw batch issued in a single
+/// One contiguous `(region_id, render_pass, ebo)` multi-draw batch issued in a single
 /// `glMultiDrawElementsIndirect` (or `glMultiDrawElementsBaseVertex`) call.
 @derive(Copy, Eq)
 pub struct MdiDrawBatch {
@@ -1558,6 +1558,8 @@ pub struct MdiDrawBatch {
     pub byte_offset: u64,
     /// Total quads covered by this batch.
     pub quad_count: u64,
+    /// Resolved index-buffer kind for all commands in this batch (`.Shared` or `.Dedicated`).
+    pub ebo: MdiBucketEbo = .Shared,
 }
 
 /// Returns an empty `MdiDrawBatch`.
@@ -1569,6 +1571,7 @@ pub fn MdiDrawBatch.empty() -> MdiDrawBatch {
         cmd_count: 0u32,
         byte_offset: 0u64,
         quad_count: 0u64,
+        ebo: .Shared,
     }
 }
 
@@ -1587,7 +1590,7 @@ pub struct MdiFrameStats {
     pub sections_graph_culled: u32,
     /// Cardinal faces eliminated by normal-slab backface culling.
     pub faces_backface_culled: u32,
-    /// Total `glMultiDrawElementsIndirect` calls (`1` per non-empty `(region, pass)` batch).
+    /// Total `glMultiDrawElementsIndirect` calls (`1` per non-empty `(region, pass, ebo)` batch).
     pub draw_calls_mdi: u32,
     /// Total individual `glDrawElementsBaseVertex` draws (equal to `commands_emitted`).
     pub draw_calls_base_vertex: u32,
@@ -1624,7 +1627,7 @@ pub fn MdiFrameStats.new() -> MdiFrameStats {
 
 /// Reusable zero-allocation encoder producing tightly packed `20 B` `DrawElementsIndirectCommand`
 /// streams (GL 4.3+ MDI) and parallel `glMultiDrawElementsBaseVertex` arrays (macOS GL 4.1 Core),
-/// grouped into per-`(region_id, render_pass)` `MdiDrawBatch` slices.
+/// grouped into per-`(region_id, render_pass, ebo)` `MdiDrawBatch` slices.
 pub struct MdiCommandEncoder {
     /// Maximum command entries supported without heap allocation.
     pub max_cmds: u64,
@@ -1810,6 +1813,7 @@ pub fn MdiCommandEncoder.encode(
     let have_batch: bool = false
     let cur_batch_rid: u32 = 0u32
     let cur_batch_pass: u8 = 0u8
+    let cur_batch_dedicated: bool = false
     let cur_batch_start: u32 = 0u32
     let cur_batch_quads: u64 = 0u64
 
@@ -1869,7 +1873,11 @@ pub fn MdiCommandEncoder.encode(
             break
         }
 
-        if have_batch && (inp.region_id != cur_batch_rid || inp.render_pass != cur_batch_pass) {
+        if have_batch
+            && (inp.region_id != cur_batch_rid
+                || inp.render_pass != cur_batch_pass
+                || is_dedicated != cur_batch_dedicated)
+        {
             let bi: u64 = enc.batch_count.to_u64()
             if bi >= enc.max_batches {
                 have_batch = false
@@ -1882,6 +1890,7 @@ pub fn MdiCommandEncoder.encode(
                 cmd_count: enc.cmd_count - cur_batch_start,
                 byte_offset: cur_batch_start.to_u64() * MDI_ELEMENTS_COMMAND_BYTES,
                 quad_count: cur_batch_quads,
+                ebo: if cur_batch_dedicated { .Dedicated } else { .Shared },
             }
             enc.batch_count += 1u32
             have_batch = false
@@ -1893,6 +1902,7 @@ pub fn MdiCommandEncoder.encode(
             have_batch = true
             cur_batch_rid = inp.region_id
             cur_batch_pass = inp.render_pass
+            cur_batch_dedicated = is_dedicated
             cur_batch_start = enc.cmd_count
             cur_batch_quads = 0u64
         }
@@ -1971,6 +1981,7 @@ pub fn MdiCommandEncoder.encode(
             cmd_count: enc.cmd_count - cur_batch_start,
             byte_offset: cur_batch_start.to_u64() * MDI_ELEMENTS_COMMAND_BYTES,
             quad_count: cur_batch_quads,
+            ebo: if cur_batch_dedicated { .Dedicated } else { .Shared },
         }
         enc.batch_count += 1u32
     }
@@ -2023,6 +2034,8 @@ pub fn MdiCommandEncoder.active_command_bytes(enc: MdiCommandEncoder) -> [u8] {
 
 /// Submits a single `MdiDrawBatch` (`batch_idx`) via `MdiTerrainPipeline.submit_elements_pass`
 /// (`glMultiDrawElementsBaseVertex`, macOS GL 4.1 Core & desktop `u32` EBO path).
+///
+/// Callers must pass the EBO handle matching `enc.batches[batch_idx].ebo` (`.Shared` or `.Dedicated`).
 pub fn MdiCommandEncoder.submit_base_vertex_batch_gpu(
     enc: MdiCommandEncoder,
     batch_idx: u32,
