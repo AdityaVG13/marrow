@@ -1631,3 +1631,80 @@ test "mc_scrollbar sanitizes negative dims and hover bar clamps fractional scree
     mc_tank_gauge(mut ctx_big, th, "tk.huge", "Water", 500i64, 1000i64, th.tokens.gauge_water, true, marrow.rect(0.0f32, 0.0f32, 16.0f32, 3.0e38f32))
     assert_fuzz_frame_ok(mut ctx_big)
 }
+
+test "mc_scrollbar matches thumb on large offset and narrow hover bar skips empty inset content" {
+    let th: VanillaTheme = VanillaTheme.dark()
+    let track: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 12.0f32, 80.0f32)
+    let inner: layout.Rect = layout.rect(11.0f32, 11.0f32, 10.0f32, 78.0f32)
+    let ctx: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+
+    // Large scroll offset over a small range overflows f32 division; node value must stay 1.0 with the thumb.
+    mc_scrollbar(mut ctx, th, track, -1.0f32, 0.5f32, 3.0e38f32)
+    mc_scrollbar(mut ctx, th, track, -1.0f32, 0.5f32, std.f32.INFINITY)
+    mc_scrollbar(mut ctx, th, track, -1.0f32, 0.5f32, -std.f32.INFINITY)
+    mc_scrollbar(mut ctx, th, track, -1.0f32, 0.5f32, std.f32.NAN)
+    mc_scrollbar(mut ctx, th, track, -1.0f32, 0.5f32, 0.25f32)
+    mc_scrollbar(mut ctx, th, track, 1.0f32, 1.0000001f32, 3.0e38f32)
+
+    let thumb_bot: layout.Rect = layout.scrollbar_thumb(inner, -1.0f32, 0.5f32, 3.0e38f32, MIN_THUMB_H)
+    assert approx_eq(thumb_bot.y + thumb_bot.h, inner.y + inner.h, 0.01f32)
+    assert ctx.nodes[0u64].enabled && approx_eq(ctx.nodes[0u64].value, 1.0f32, 0.0001f32)
+    assert ctx.nodes[1u64].enabled && approx_eq(ctx.nodes[1u64].value, 1.0f32, 0.0001f32)
+    assert ctx.nodes[2u64].enabled && ctx.nodes[2u64].value == 0.0f32
+    assert ctx.nodes[3u64].enabled && ctx.nodes[3u64].value == 0.0f32
+    assert ctx.nodes[4u64].enabled && approx_eq(ctx.nodes[4u64].value, 0.5f32, 0.0001f32)
+    assert ctx.nodes[5u64].enabled && approx_eq(ctx.nodes[5u64].value, 1.0f32, 0.0001f32)
+    assert_fuzz_frame_ok(mut ctx)
+
+    // At screen_w 4.6, the panel floors to width 4 (empty 2px inset); keep frame and node, skip content.
+    let ctx_nar: ui.UiContext = ui.UiContext.new()
+    ui.register_icon_slot(mut ctx_nar, 77u64, 1u16)
+    ui.begin_frame(mut ctx_nar, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    mc_top_hover_bar(mut ctx_nar, th, 4.6f32, "Furnace", "Minecraft", 77u64, 0.5f32, "50%")
+    let br_nar: marrow.Rect = match find_node_idx(ctx_nar, "top_hover_bar") {
+        .Some(idx) => ctx_nar.nodes[idx].bounds,
+        .None => {
+            assert false
+            marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+        }
+    }
+    assert br_nar.x == 0.0f32 && br_nar.w == 4.0f32 && br_nar.h > 0.0f32
+    ui.assemble_layers(mut ctx_nar)
+    assert ctx_nar.inst_count > 0u32
+    let raw_nar: [u8] = ctx_nar.inst_bytes.view_of()
+    let i: u64 = 0u64
+    while i < ctx_nar.inst_count.to_u64() {
+        let flags: u8 = inst_flags_at(raw_nar, i)
+        assert (flags & ui.FLAG_GLYPH) == 0u8
+        assert (flags & ui.FLAG_ITEM_TEX) == 0u8
+        assert inst_clip_at(raw_nar, i) == 0u8
+        let r: marrow.Rect = inst_rect_at(raw_nar, i)
+        assert r.x >= br_nar.x && r.y >= br_nar.y
+        assert r.x + r.w <= br_nar.x + br_nar.w && r.y + r.h <= br_nar.y + br_nar.h
+        i += 1u64
+    }
+    assert ui.current_layer(ctx_nar) == ui.LAYER_BASE
+
+    // At screen_w 5.0 (1px inset), glyphs run under a pushed clip and the clip is popped afterward.
+    let ctx_five: ui.UiContext = ui.UiContext.new()
+    ui.begin_frame(mut ctx_five, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    mc_top_hover_bar(mut ctx_five, th, 5.0f32, "Furnace", "", 0u64, -1.0f32, "")
+    ui.rect_fill(mut ctx_five, marrow.rect(0.0f32, 0.0f32, 1.0f32, 1.0f32), 0xFFFFFFFFu32, 0u8)
+    ui.assemble_layers(mut ctx_five)
+    let raw_five: [u8] = ctx_five.inst_bytes.view_of()
+    let cnt_five: u64 = ctx_five.inst_count.to_u64()
+    assert cnt_five > 0u64
+    let saw_glyph: bool = false
+    let j: u64 = 0u64
+    while j < cnt_five {
+        if (inst_flags_at(raw_five, j) & ui.FLAG_GLYPH) != 0u8 {
+            assert inst_clip_at(raw_five, j) != 0u8
+            saw_glyph = true
+        }
+        j += 1u64
+    }
+    assert saw_glyph
+    assert inst_clip_at(raw_five, cnt_five - 1u64) == 0u8
+}
+

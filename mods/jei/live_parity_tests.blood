@@ -1314,3 +1314,112 @@ test "jlp_t_dag_energy_zero_when_expensive_ingredient_is_stocked" {
         on_shutdown()
     }
 }
+
+test "jlp_t_stock_resolves_local_player_beyond_64_entry_list" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    // Fill all 64 slots of jhk_resolve_local_player_id's stack buffer before adding the local player.
+    let pid: u32 = 1u32
+    while pid <= 64u32 {
+        let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: pid.to_f64(), y: 64.0f64, z: 0.0f64 })
+        pid += 1u32
+    }
+    let local_id: u32 = 200u32
+    let _ = marrow.sim_add_player(sim, local_id, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_clot_section(sim, content.SECT_CONTENT_DEFS.to_u8(), jvl_t_build_mod_mcnt())
+    marrow.sim_set_clot_section(sim, content.SECT_RECIPE_GRAPH.to_u8(), jlp_t_build_mrc2())
+    marrow.sim_set_clot_section(sim, content.SECT_LOCALIZATION.to_u8(), jvl_t_build_mloc2())
+    let vcat_hex: str = jlp_t_build_vcat_hex()
+
+    let k_ds: u64 = content.CanonicalKey.item("enderio", "dark_steel_ingot").id_hash
+    let k_dust: u64 = content.CanonicalKey.item("mekanism", "dust_osmium").id_hash
+    let k_obs: u64 = content.CanonicalKey.item("minecraft", "obsidian").id_hash
+    let h_alloy: u64 = recipe_type_hash("enderio:alloy_smelting")
+
+    provide { marrow.SimHostV2(sim) } {
+        let probe: [u32; 64] = [0u32; 64]
+        assert marrow.WorldRead.player_list(mut probe) == 64u32
+        assert jhk_resolve_local_player_id(local_id.to_u64()) == .Some(local_id)
+        assert jhk_resolve_local_player_id(0u64) == .None
+
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, vcat_hex)
+        let mtag: Vec<u8> = jvl_t_build_mtag()
+        let _: bool = marrow.Save.save_blob(JEI_SAVE_KEY_MTAG_CACHE, mtag.view_of())
+        on_init()
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 0.0f64, y: 64.0f64, z: 0.0f64,
+            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+            dim: 0i32, pad: 0u64,
+        })
+        marrow.sim_set_gui_screen(sim, true, 12u32)
+
+        // Stock player 1 (within the first 64) to ensure the local player never inherits another player's items.
+        assert marrow.WorldWrite.set_player_slot(1u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_obs)
+            amount: 1i64
+            aux_val: 0u64
+        })
+        assert marrow.WorldWrite.set_player_slot(1u32, 1u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_dust)
+            amount: 2i64
+            aux_val: 0u64
+        })
+        assert jhk_inspect_add_recipe_bookmark(k_ds, 602u32, h_alloy)
+
+        // 1. Missing event player_id on a full list must not credit player 1.
+        let ev0: marrow.EventContext = marrow.event_context_empty()
+        marrow.sim_set_event_context(sim, ev0)
+        jhk_inspect_set_hovered_key(k_ds)
+        jlp_t_tap_key(sim, marrow.KEY_R, 0u8)
+        jlp_t_tap_key(sim, marrow.KEY_T, 0u8)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom0, bmk0, miss0, tot0): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom0 == .Some((0i64, 1i64)) && bmk0 == .Some((0i64, 1i64)) && miss0 == .Some(1i64) && tot0 == 3i64
+
+        // 2. Unknown event player_id on a full list reads empty slots without crediting player 1.
+        let ev_unknown: marrow.EventContext = marrow.event_context_empty()
+        ev_unknown.player_id = 999u32
+        marrow.sim_set_event_context(sim, ev_unknown)
+        on_client_tick()
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom_u, _, _, tot_u): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom_u == .Some((0i64, 1i64)) && tot_u == 3i64
+
+        // 3. 65th player (omitted from the 64-entry player_list) initially sees zero stock.
+        let ev_local: marrow.EventContext = marrow.event_context_empty()
+        ev_local.player_id = local_id
+        marrow.sim_set_event_context(sim, ev_local)
+        on_client_tick()
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom_e, bmk_e, miss_e, tot_e): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom_e == .Some((0i64, 1i64)) && bmk_e == .Some((0i64, 1i64)) && miss_e == .Some(1i64) && tot_e == 3i64
+
+        // 4. Giving player 200 obsidian updates DAG and bookmark stock totals.
+        assert marrow.WorldWrite.set_player_slot(local_id, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_obs)
+            amount: 1i64
+            aux_val: 0u64
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom_1, bmk_1, miss_1, tot_1): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom_1 == .Some((1i64, 1i64)) && bmk_1 == .Some((1i64, 1i64)) && miss_1 == .Some(0i64) && tot_1 == 2i64
+
+        // 5. Adding osmium dust refreshes player 200's fingerprint and clears remaining missing count.
+        assert marrow.WorldWrite.set_player_slot(local_id, 1u16, marrow.StackHandle {
+            key: resource.key_from_bits(k_dust)
+            amount: 2i64
+            aux_val: 0u64
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        let (bom_2, bmk_2, miss_2, tot_2): (Option<(i64, i64)>, Option<(i64, i64)>, Option<i64>, i64) = jhk_inspect_stock_totals(k_obs)
+        assert bom_2 == .Some((1i64, 1i64)) && bmk_2 == .Some((1i64, 1i64)) && miss_2 == .Some(0i64) && tot_2 == 0i64
+
+        on_shutdown()
+    }
+}
