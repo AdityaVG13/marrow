@@ -39,7 +39,7 @@ Blood 0.0.13:
 
 ```
 [check] rejected convention_mismatch: takes argument 1 by `view`, but this argument is `mut`; the callee only reads it: drop `move`/`mut`
-  hint: drop `mut`/`move` at the call site — read borrows are the default convention
+  hint: drop `mut`/`move` at the call site - read borrows are the default convention
 ```
 
 RIGHT: `bump(x)`. Read parameters are the default; add `mut` or `move` to the signature only when needed, then mirror it at every call.
@@ -352,7 +352,7 @@ WRONG: `fn test() -> u64` or `let test: u64 = 1`.
 RIGHT: `priv fn r#test() -> u64 { 1 }`, call `r#test()`, bind `let r#test: u64 = 7`. Test blocks are `test "name" { assert ... }`; they are roots, but host layers still need package capabilities. `std.r#test.TempDir.with_prefix("x")` needs `std.sys.Env` (and `Fs` for files): outside a root that declares them, 0.0.13 reports
 
 ```
-[check] rejected service_wiring: this call needs `std.sys.Env`, which the enclosing definition does not hold — write `needs { std.sys.Env }` on it, or provide it at the root
+[check] rejected service_wiring: this call needs `std.sys.Env`, which the enclosing definition does not hold - write `needs { std.sys.Env }` on it, or provide it at the root
 ```
 
 and providing `std.sys.SystemFs, std.sys.SystemEnv` with `caps: []` reports
@@ -521,7 +521,7 @@ WRONG: `fn helper() -> u64 needs { std.sys.Fs } { 1 }` called from `main` withou
 Blood 0.0.13:
 
 ```
-[check] rejected service_wiring: this call needs `std.sys.Fs`, which the enclosing definition does not hold — write `needs { std.sys.Fs }` on it, or provide it at the root
+[check] rejected service_wiring: this call needs `std.sys.Fs`, which the enclosing definition does not hold - write `needs { std.sys.Fs }` on it, or provide it at the root
   hint: add `needs { std.sys.Fs }` after the return type (`fn f(...) -> R needs { std.sys.Fs }`), or wire it at a root (`main` / `test`) with `provide { std.sys.Fs } { ... }` (or `provide { std.sys.Fs = MyLayer } { ... }`)
 ```
 
@@ -552,7 +552,7 @@ for x in v { v.push(x) }
 ```
 
 ```
-[access] rejected aliased_loop_source: cannot mutate `v` while iterating over it (borrowed at expr N) — collect edits or iterate over a `.clone()`
+[access] rejected aliased_loop_source: cannot mutate `v` while iterating over it (borrowed at expr N) - collect edits or iterate over a `.clone()`
   at main.blood:4:3 (expr N): borrows `v` here
 ```
 
@@ -593,7 +593,7 @@ RIGHT: `let .Some(v) = o else { return 0 }` (or `else { fail ... }`). A refutabl
 WRONG: calling `f() -> u64 fails { std.NotFound }` from `main` without handling.
 
 ```
-[check] rejected unhandled_failure: `t.f` raises `std.NotFound`, which is not handled here — write `try ...`, or handle them with `catch`
+[check] rejected unhandled_failure: `t.f` raises `std.NotFound`, which is not handled here - write `try ...`, or handle them with `catch`
   hint: propagate it with `expr?` (and name it in the signature's `fails { ... }` row), or handle it here: `try { expr } catch { Error { .. } => fallback }` (or `expr ?? fallback` for a default). Inside a `test "..." { ... }` block no `fails` row is needed: a `?` there fails the test with that error
 ```
 
@@ -623,7 +623,7 @@ RIGHT: add `fails { ... }` and call `f()?`, or `try { f()? } catch { ... => ... 
 WRONG: `match e { .A(v) if { n += 1; v > 0 } => v, _ => 0 }`.
 
 ```
-[check] rejected invalid_pattern_guard: a `match` guard must be a pure read-only expression: it cannot assign, mutate (`mut`), `move`, fail, defer, or call functions with `needs` — move the effect into the arm body
+[check] rejected invalid_pattern_guard: a `match` guard must be a pure read-only expression: it cannot assign, mutate (`mut`), `move`, fail, defer, or call functions with `needs` - move the effect into the arm body
 ```
 
 RIGHT: keep the guard read-only (`if v > 0`), move side effects into the arm.
@@ -651,7 +651,7 @@ RIGHT: drop `Copy` (use `.clone()` / `.to_owned()`), or give the type only bit-c
 |---|---|---|
 | `P { x: 1 }` missing `y` | `[check] rejected missing_struct_field: y` | write `y`, or declare a default `y: u64 = 0` on the field |
 | `v[i]` with `i: i64` | `[check] rejected invalid_index_type: expected `u64`, found `i64`` | index with `u64` (or `u8`/`u16`/`u32`), e.g. `v[i.to_u64()]` |
-| `v.map(|x: u64, _: u64| ...)` on one-arg `Vec.map` | `[check] rejected argument_arity_mismatch: expected 1 argument, got 2: match the signature — every parameter with no default is required, so pass it or add `= value` to the parameter` | pass one argument |
+| `v.map(|x: u64, _: u64| ...)` on one-arg `Vec.map` | `[check] rejected argument_arity_mismatch: expected 1 argument, got 2: match the signature - every parameter with no default is required, so pass it or add `= value` to the parameter` | pass one argument |
 | `2` where `f32` expected | `[check] rejected type_mismatch: expected `f32`, found `u64`` | write `2.0` or convert |
 | `xs.len` on a `Vec` | `[check] rejected unknown_field: no `len` field on this type: use one of the type's fields, or call the length method `x.len()` (t.main)` | use `.len()` on `str`, `Vec`, `Map`, `[T]`; `Stat.st_len` is a `u64` struct field read without parentheses |
 
@@ -677,7 +677,7 @@ Runtime trap codes (a native binary exits 101 or 1; `blood test` reports `fail 1
 | `empty_read`, `use_after_free`, `double_free`, `change_under_view` | ownership trap names: reading unwritten storage, use after release, second release, a view used after a conflicting write or move |
 | `step_budget_exceeded`, `heap_budget_exceeded`, `buffer_copy_budget_exceeded` | `max_steps`, `max_heap_allocs`, `max_buffer_copies` exceeded; tune the budget on a non-leaf wrapper |
 
-CLI refusals: `dirty_disk` (checked dependency cone differs from the store after sync was skipped — drop `--branch` or pass `--frozen`; under K2 `test` refuses an explicit `--branch` with `--branch requires a stored test snapshot; K2 tests a captured checkout`) and `definition app.main, branch main has no completed load: run blood load . once` (usually the wrong `--db`, `$BLOOD_DB`, or branch never loaded).
+CLI refusals: `dirty_disk` (checked dependency cone differs from the store after sync was skipped - drop `--branch` or pass `--frozen`; under K2 `test` refuses an explicit `--branch` with `--branch requires a stored test snapshot; K2 tests a captured checkout`) and `definition app.main, branch main has no completed load: run blood load . once` (usually the wrong `--db`, `$BLOOD_DB`, or branch never loaded).
 
 - `@c_fn("sym", signal_safe: true)`: traps lower to `@llvm.trap()`/`unreachable` (`SIGTRAP`/`SIGILL`) without Blood trap reporting; opening `provide`, a task scope, or `@budget` is rejected with `extern_signature`.
 - Empty test runs exit `2` (`no matching tests`); `assertless_test` flags tests with no assertion-like call; `unwired_export` flags test-only bare/`pub fn` helpers in binary packages (mark them `priv fn`).

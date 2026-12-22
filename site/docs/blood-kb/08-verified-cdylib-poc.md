@@ -1,4 +1,4 @@
-# 08 — Verified cdylib POC (Blood 0.0.13 → C11 & Java 21/LWJGL 3.3.3)
+# 08 - Verified cdylib POC (Blood 0.0.13 → C11 & Java 21/LWJGL 3.3.3)
 
 Live end-to-end proof on macOS arm64 (M4 MacBook Air): a Blood package built with
 `--cdylib --emit-header` into `libpoc.dylib`, loaded and called from both a clang C11 binary

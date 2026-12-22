@@ -135,7 +135,7 @@ let xs = [0.0f32, 0.5, 1.0]    // first element fixes the rest
 let y = 5; let z: u64 = y      // later use can fix the type; when in doubt annotate
 ```
 
-### Casts: `.to_*()` methods — no `as` operator
+### Casts: `.to_*()` methods - no `as` operator
 There is **no `as` cast** and no `x as u64`. Use methods.
 
 | Conversion | Syntax (verified methods) | Behaviour |
@@ -622,7 +622,7 @@ test "shapes" {
 
 | Topic | Rust / C instinct | Blood 0.0.13 rule |
 |---|---|---|
-| Mutability | `let mut x` to mutate | `let x = 0` is mutable by default; `let mut` is a legacy no-op — avoid |
+| Mutability | `let mut x` to mutate | `let x = 0` is mutable by default; `let mut` is a legacy no-op - avoid |
 | References | `&T`, `&mut T`, `*p`, lifetimes | No reference/deref syntax or lifetimes. Params borrow by default; `mut x: T` exclusive borrow with `f(mut x)`; `move x: T` ownership with `f(move x)`; dot calls auto-supply `mut`; `view T` for view returns |
 | Paths | `std::u64::MAX`, `use` imports | Dot paths only: `std.u64.MAX`. No `use`/`mod`; per-file `namespace a.b`; no imports |
 | Attributes | `#[derive(Copy)]` | `@derive(Copy, Eq, ...)`; item attributes use `@`; doc comments `///` directly above item |
@@ -630,7 +630,7 @@ test "shapes" {
 | Characters | `char` 4-byte Unicode scalar, `b'a'`, `b".."` types | **No `char` type.** `'a'` is an ASCII integer literal typed by its slot (`let c: u8 = 'a'`); no `b'x'`; `b"AB"` is `[u8; N]` |
 | Strings | `String` + `&`, `s + t`, `format!` | `str` is an owned 24-byte UTF-8 value (SSO up to 23 bytes); no `+` on strings; build with `push`/`push_u64` or interpolate `"hi $name (${n + 1})"`; literal dollar `$$`; no `\$` escape |
 | Option/Result constructors | `Some(x)`, `None`, `Ok(x)`, `Err(e)` | In expressions write `.Some(x)`, `.None`, `.Ok(x)`, `.Err(e)` when expected type is known, else `Option.Some(x)` / `Option<u64>.None`; bare forms are `unbound_name` in expressions (allowed in patterns). Single named field uses positional `.Some(x)` / `.Paid(ts)` (Rule P′) |
-| `is` | Identity/type check | Pattern test for enum variants; binds payload; `x is 3` and `x is CONST` are rejected in 0.0.13 — use `==` or `match` |
+| `is` | Identity/type check | Pattern test for enum variants; binds payload; `x is 3` and `x is CONST` are rejected in 0.0.13 - use `==` or `match` |
 | Conditionals | `if let`, ternary `?:` | No `if let` (use `if x is .Some(v)` or `let .Some(v) = x else { .. }`); `if`/`else` is an expression; no ternary |
 | Loops | C `for (i=0; i<n; i++)`, Rust `iter()` | `for i in 0..n` (half-open) or `for i in 1..=n` (inclusive); `for x in xs` borrows, `for x in mut xs` mutates elements, `for x in move xs` consumes `Vec`; optional `for ... else`; `break value` yields loop value |
 | Stateful loop | `recur(..)` or manual tail call | `loop (i: u64 = 0, acc: u64 = 0) { ... continue(i + 1, acc) }`; every path ends in `continue(..)` or `break` |
@@ -639,7 +639,7 @@ test "shapes" {
 | Integer overflow | Wraps in release, traps in debug | Checked **always** (dev and release) for `+ - *`, unary `-`, division/remainder, shifts; opt in per function with `@overflow(wrap)` for hashing/PRNG math only; `wrapping_add`, `checked_add` (fails `std.Overflow`), `saturating_add` |
 | Numeric suffixes | Usually required / type inference differs | Omit suffixes when slot/operand/expected type flows; add `u8..u64`, `i8..i64`, `f32`, `f64` when the checker reports `untyped_literal` |
 | Integer types | `usize`, `isize`, `u128`, `i128` | Only `u8`–`u64`, `i8`–`i64`, `f32`, `f64` (plus `f16` for conversion); lengths/indices are `u64` |
-| Module/visibility | `pub(crate)`, implicit private | `pub` exported, `priv` hidden; bare items currently parse public but target rule is package-private — write `pub` or `priv` explicitly |
+| Module/visibility | `pub(crate)`, implicit private | `pub` exported, `priv` hidden; bare items currently parse public but target rule is package-private - write `pub` or `priv` explicitly |
 | Methods | `impl Type { fn m(&self) }`, `self` | Top-level companion functions `fn Type.m(first: Type, ..)`, called `x.m()`; first parameter written explicitly, no `self` keyword |
 | Struct update | `..old` copies or moves per field | `Type { x: 1, ..old }`; non-`Copy` fields are **moved** out of `old`, making `old` partially moved |
 | Recursive types | `Box<T>` / `Option<Box<T>>` | No inline self-containment; use storage like `Vec<T>` or `Box<T>` even inside `Option` for structs |

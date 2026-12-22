@@ -165,7 +165,7 @@ public interface org.lwjgl.system.FunctionProvider {
 - `JNI` is a class of `static native` dispatchers whose final parameter is always `long __functionAddress`. Method names encode byte/short signedness and return type, and are **overloaded by parameter types**, not named per full signature (for example `invokeI(int, int, long)` calls `int f(int, int)`, `invokeI(int, long)` calls `int f(int)`, `invokePPPPP(long, long, long, long, long)` calls `long f(long, long, long, long)`). `J`/`N`/`P` all pass a 64-bit `long` on arm64 LP64, so pointers, `size_t`, `int64_t`, and `uint64_t` all use `long` arguments. Not every C signature exists (the class only carries what LWJGL's own bindings need); if a method is missing, use JNA or a JNI shim, or LWJGL's `libffi` module if present.
 - Call the `JNI.invoke*` path only after the LWJGL JNI native library (`liblwjgl.dylib`) has been loaded: putting `lwjgl-3.3.3.jar` and `lwjgl-natives-macos-arm64-3.3.3.jar` on the classpath is enough (touching `Library`, `MemoryUtil`, or `JNI` triggers loading).
 
-### 3.3 Exact zero-flag Java 21 binding (LWJGL 3.3.3) — **verified**
+### 3.3 Exact zero-flag Java 21 binding (LWJGL 3.3.3) - **verified**
 
 ```java
 import org.lwjgl.system.*;
@@ -284,9 +284,9 @@ ALL OK
 | `double f(double, float)` | `JNI.invokeD(double, float, fn)` (see `JNI` overload list; verify with `javap`) |
 | `bool f(int32_t)` | `JNI.invokeZ(int, long)`-family or `invokeI` for int-sized bool; check the `JNI` overloads first |
 
-Look up any other combination with `javap -cp "$LJ" -public org.lwjgl.system.JNI` — the name only encodes byte/short signedness and the return type; the Java overload selected is the exact parameter list plus trailing `long __functionAddress`. For pointer arguments use `MemoryUtil.memAddress(ByteBuffer)` (or `MemoryStack`: `try (MemoryStack s = MemoryStack.stackPush()) { ByteBuffer b = s.malloc(n); ... }`); keep direct buffers alive until the call returns; `MemoryUtil.memAddressSafe` maps null to `0L`. `Library.loadNative(Class, module, name)` also works when loading from a specific class's classpath resources instead of an absolute file.
+Look up any other combination with `javap -cp "$LJ" -public org.lwjgl.system.JNI` - the name only encodes byte/short signedness and the return type; the Java overload selected is the exact parameter list plus trailing `long __functionAddress`. For pointer arguments use `MemoryUtil.memAddress(ByteBuffer)` (or `MemoryStack`: `try (MemoryStack s = MemoryStack.stackPush()) { ByteBuffer b = s.malloc(n); ... }`); keep direct buffers alive until the call returns; `MemoryUtil.memAddressSafe` maps null to `0L`. `Library.loadNative(Class, module, name)` also works when loading from a specific class's classpath resources instead of an absolute file.
 
-### 3.5 JNA 5.14.0 alternative (zero flags, no LWJGL natives jar) — **verified**
+### 3.5 JNA 5.14.0 alternative (zero flags, no LWJGL natives jar) - **verified**
 
 JNA is in PrismLauncher's libraries and needs only `jna-5.14.0.jar` on the classpath. It dispatches C ABI calls from Java with a declared `Library` interface:
 

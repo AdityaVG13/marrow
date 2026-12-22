@@ -1,4 +1,4 @@
-# Third-Party Notices — `marrow/mods/enderio`
+# Third-Party Notices - `marrow/mods/enderio`
 
 This package is an **unofficial, clean-room Marrow port** inspired by **Ender IO**
 (`Team-EnderIO/EnderIO`, legacy `CrazyPants/EnderIO` and `SleepyTrousers/EnderIO-1.5-1.12`).

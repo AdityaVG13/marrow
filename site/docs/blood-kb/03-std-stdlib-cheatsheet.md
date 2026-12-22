@@ -296,7 +296,7 @@ fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap from {} fails { std.sys.Io
 
 Free helpers (from `blood map --sig std/sys/fs.blood` etc.):
 
-- `pub fn std.sys.write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }` — **not** `Fs.write_text`.
+- `pub fn std.sys.write_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }` - **not** `Fs.write_text`.
 - `pub fn std.sys.Fs.copy_file(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError }`
 - `pub fn std.sys.Fs.create_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError }` / `create_dir_os(path: std.path.OsPath)`
 - `pub fn std.sys.Fs.lstat(path: str) -> std.sys.Stat needs { std.sys.Fs } fails { std.sys.IoError }`
@@ -529,8 +529,8 @@ Free byte helpers:
 - `pub fn std.bytes.of_str(s: str) -> Vec<u8>`
 - `pub fn std.bytes.to_str(bytes: [u8]) -> str fails { std.Malformed }` / `to_str_ascii(bytes: [u8]) -> str fails { std.Malformed }`
 - `pub fn std.bytes.load_u16_le(bytes: [u8], at: u64) -> u16` / `load_u16_be` / `load_u24_le(bytes, at) -> u32` / `load_u24_be` / `load_u32_le` / `load_u32_be` / `load_u64_le` / `load_u64_be`, and signed `load_i16_{le,be}`, `load_i32_{le,be}`, `load_i64_{le,be}` (all trap `bounds_check` unless `len >= width && at <= len - width`; no `load_i24_le`).
-- `pub fn std.bytes.store_u16_le(mut b: buf<u8>, at: u64, v: u16)` / `store_u16_be` / `store_u32_le(mut b: buf<u8>, at: u64, v: u32)` / `store_u32_be` / `store_u64_le` / `store_u64_be` — **take `mut b: buf<u8>`** (e.g. `v.into_buf()`).
-- `pub fn std.bytes.store_u16_le_slice(mut dst: [u8], at: u64, v: u16)` / `store_u16_be_slice` / `store_u32_le_slice(mut dst: [u8], at: u64, v: u32)` / `store_u32_be_slice` / `store_u64_le_slice` / `store_u64_be_slice` — for `mut [u8]` (e.g. `mut v.view_of_mut()`).
+- `pub fn std.bytes.store_u16_le(mut b: buf<u8>, at: u64, v: u16)` / `store_u16_be` / `store_u32_le(mut b: buf<u8>, at: u64, v: u32)` / `store_u32_be` / `store_u64_le` / `store_u64_be` - **take `mut b: buf<u8>`** (e.g. `v.into_buf()`).
+- `pub fn std.bytes.store_u16_le_slice(mut dst: [u8], at: u64, v: u16)` / `store_u16_be_slice` / `store_u32_le_slice(mut dst: [u8], at: u64, v: u32)` / `store_u32_be_slice` / `store_u64_le_slice` / `store_u64_be_slice` - for `mut [u8]` (e.g. `mut v.view_of_mut()`).
 - `pub fn std.bytes.find_byte(buf: [u8], from: u64, to: u64, needle: u8) -> u64 requires from <= to && to <= buf.len` / `find_byte2`, `find_byte3`, `find_non_ascii`, `find(buf, from, to, needle: [u8]) -> u64` (returns `to` on miss; whole-slice `rfind_byte(d: [u8], c: u8) -> Option<u64>`).
 - `pub fn std.bytes.find_byte_opt(haystack: [u8], needle: u8) -> Option<u64>` / `find_any2(haystack, a, b) -> Option<u64>`
 - `pub fn std.bytes.eq(a: [u8], b: [u8]) -> bool` / `cmp(a, b) -> Ordering` / `starts_with`, `ends_with` / `eq_ignore_ascii_case(bytes, from, to, lit: str) -> bool requires from <= to && to <= bytes.len`

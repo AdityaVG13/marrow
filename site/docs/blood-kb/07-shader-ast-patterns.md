@@ -1,4 +1,4 @@
-# 07 — Shader AST, interpreter, and emission patterns (Blood 0.0.13)
+# 07 - Shader AST, interpreter, and emission patterns (Blood 0.0.13)
 
 Source studied: `docs/ref/pkg_shader/{shader,wgsl,value,schema,color,controls,interp}.blood`, plus Blood 0.0.13 stdlib signatures in the sealed std-store.
 
@@ -330,12 +330,12 @@ Emission idioms:
 Verified via `blood map --sig` and `blood show` against the sealed std-store:
 
 - `std/hash_fast.blood`:
-  - `pub fn std.hash.crc32(d: [u8]) -> u32` — `crc32_from(0, d)`.
-  - `pub fn std.hash.crc32_from(crc: u32, d: [u8]) -> u32` — incremental/seedable CRC-32.
+  - `pub fn std.hash.crc32(d: [u8]) -> u32` - `crc32_from(0, d)`.
+  - `pub fn std.hash.crc32_from(crc: u32, d: [u8]) -> u32` - incremental/seedable CRC-32.
   - Doc comment: CRC-32 of gzip, PNG and zip (polynomial `0xEDB88320`, reflected); `crc32("123456789")` is `0xcbf43926`. Verified by running the built binary.
 - `std/hash.blood` also has `crc32c` / `crc32c_from` (Castagnoli), distinct from PNG's `crc32`.
 - `std/compress/deflate.blood`:
-  - `pub fn std.compress.deflate.adler32(bytes: [u8]) -> u32` and `adler32_from(adler: u32, bytes: [u8]) -> u32` — RFC 1950 Adler-32. `adler32(b"123456789") == 0x091e01deu32` (verified).
+  - `pub fn std.compress.deflate.adler32(bytes: [u8]) -> u32` and `adler32_from(adler: u32, bytes: [u8]) -> u32` - RFC 1950 Adler-32. `adler32(b"123456789") == 0x091e01deu32` (verified).
   - `pub fn deflate_zlib(input: [u8]) -> Vec<u8>`, `deflate_zlib_into(input: [u8], mut out: Vec<u8>) -> u64`, `deflate_zlib_level(input, level) -> Vec<u8>`, `deflate_zlib_level_into(input, level, mut out) -> u64`.
   - `deflate_zlib_into` **appends** an RFC 1950 zlib stream at default level `6` (CMF/FLG for 32 KiB window, no preset dictionary; raw DEFLATE body; big-endian Adler-32) and returns bytes written. `deflate_zlib_level_into` clamps levels above 9 to 9.
   - Raw/other counterparts: `deflate`, `deflate_into`, `deflate_level`, `inflate`, `inflate_raw`, `inflate_zlib`, `inflate_zlib_into`, `Options.default()`; the package also includes `std.compress.gzip` and `std.compress.zstd`.

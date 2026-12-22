@@ -29,7 +29,7 @@ Layout facts that make zero-alloc writing possible: on 64-bit hosts `buf<T>` is 
 - **Split fast and slow paths.** Never put `@inline` on a whole compare-and-swap, map `put`, or slow probe. Make a tiny `@inline` fast path and a separate `@cold` outlined slow path (for example `seek` / `seek_slow` in `std/map.blood`).
 - **Release inlining tiers (compiler behavior):** in release builds only eligible `@inline(always)` leaves and soft `@inline` bodies of ≤ 14 weighted ops join the uncapped pool; larger soft `@inline` hints outrank unmarked leaves in the Tier-1 pool (≤ 40 weighted ops) and bypass the minimum call-site gate with a 2× benefit multiplier in Tier 2. Adding soft `@inline` to a small leaf selects `inlinehint` instead of automatic Tier-0 or array-place `alwaysinline`.
 - **Flat derives beat manual methods for most types:** `@derive(Eq, Ord)` is tag-first (distinct tags decide in constant time, narrowest unsigned tag scalar, zero indirect jumps). Hand-written `@inline(always)` `Eq`/`Hash` is only needed for tiny (≤ 64 B) hot leaves evicted across shards.
-- **Never annotate a budgeted function with `@inline` and expect automatic inlining of its callees** — a heap-charging budget frame suppresses automatic `inlinehint`/`alwaysinline`.
+- **Never annotate a budgeted function with `@inline` and expect automatic inlining of its callees** - a heap-charging budget frame suppresses automatic `inlinehint`/`alwaysinline`.
 - **Verify with `blood profile ENTRY --fn SUBSTR --asm`** rather than assuming a hint won.
 
 ## Pre-allocation and buffer reuse
@@ -54,7 +54,7 @@ Layout facts that make zero-alloc writing possible: on 64-bit hosts `buf<T>` is 
 
 Rules:
 
-- **Reuse one buffer; do not replace a working `Vec`/`Bytes` with `T.new()` each iteration** (`loop_transient_buffer` lint) — that discards reserved capacity.
+- **Reuse one buffer; do not replace a working `Vec`/`Bytes` with `T.new()` each iteration** (`loop_transient_buffer` lint) - that discards reserved capacity.
 - **Borrow before cloning:** `v[i]` or `v.get_view(i)` instead of `v.get(i)` (clones on a hit); `m.get_view(k)` / `m.get_view_str(key)` instead of `m.get(k)`; `v.retain` instead of `v.filter`; `m.into_entries()` instead of `m.keys()`; `Vec.append_move(move more)` steals in O(1) when the target is empty (skip `with_capacity` on the target), `Vec.append_copy` bulk-copies `std.Copy` items, and plain `Vec.append` clones each item.
 - **Preallocate state and output buffers, warm up, then `rewind()`/`reset()`** before snapshotting `std.perf.heap_allocs()`, `heap_bytes()`, and `buffer_copies()` across the hot pass.
 
@@ -174,7 +174,7 @@ blood test  [TARGET...] [-k TEXT] [--list] [--last] [--failed] [--release]
 ```
 
 - **Keep the inner loop small:** targeted `check` + `test` on ≤ 5 files, plus `blood show` (`--sig`, `--callers`), `blood map`, `blood find`, and `blood lint --dead` answer most questions in milliseconds. `blood show` and `blood map` only resolve packages already listed in `package.blood`.
-- **`blood check` re-reads the checkout and re-checks callers whose inputs changed** — a warm store makes repeated checks cheap. Pass `--frozen` to judge the stored snapshot without syncing edits, `--all-errors` to see every refusal instead of the first, and `--json` / `--format=compact|json` for scripts.
+- **`blood check` re-reads the checkout and re-checks callers whose inputs changed** - a warm store makes repeated checks cheap. Pass `--frozen` to judge the stored snapshot without syncing edits, `--all-errors` to see every refusal instead of the first, and `--json` / `--format=compact|json` for scripts.
 - **Use an isolated database in parallel runs:** `--db DIR` (or `$BLOOD_DB`) points the store elsewhere; the default is `.blood/store` when present, else `.blood/store-main`.
 - **Test selection:** `blood test FILE.blood` runs that file's tests plus matching sibling `*_tests.blood` and 1-hop callers; `-k TEXT` filters by name; `--list` lists without running; `--last`, `--failed`, and `--replay TOKEN` rerun recent or failing cases. `blood test` exits `2` when zero tests exist or match. Wide bare runs cap at 500 tests unless `--all-reaching` is set.
 - **Prefer sibling `*_tests.blood` files in a manifest package**; inline `test "what it checks" { assert <bool> }` blocks still work and print as `ns: what it checks`. Each `assert` is one check with concrete value diffs; `try { ... } catch { ... }` tests fallible code, and `blood check` rejects unreachable `catch` arms naming failures the body cannot raise.

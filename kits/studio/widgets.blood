@@ -342,12 +342,139 @@ priv fn draw_text_shadowed(mut ctx: ui.UiContext, content: str, x: f32, y: f32, 
     ui.draw_rich_text(mut ctx, content, snap_f32(x), snap_f32(y), 1.0f32, rgba, true)
 }
 
+priv fn norm_uv_u16(texel: u32, dim: u32) -> u16 {
+    if dim == 0u32 {
+        return 0u16
+    }
+    let clamped: u64 = if texel > dim { dim.to_u64() } else { texel.to_u64() }
+    let d: u64 = dim.to_u64()
+    ((clamped * 65535u64 + (d / 2u64)) / d).to_u16()
+}
+
+// Integer-snapped 9-slice wrapper: delegates to `ui.draw_nine_slice` whenever both
+// axes fit their uncollapsed borders, and splits collapsed axes on whole logical pixels
+// so tiny viewports and rects never emit fractional 9-slice quads.
+priv fn draw_nine_slice_snapped(mut ctx: ui.UiContext, sprite_id: u32, r: marrow.Rect, tint: u32) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (tint & 0xFFu32) == 0u32 {
+        return
+    }
+    if !std.f32.is_finite(r.x)
+        || !std.f32.is_finite(r.y)
+        || !std.f32.is_finite(r.w)
+        || !std.f32.is_finite(r.h)
+    {
+        return
+    }
+    let ns: theme.NineSlice = theme.sprite_slice(sprite_id)
+    if ns.w == 0u16 || ns.h == 0u16 {
+        return
+    }
+    let sw: u32 = ns.w.to_u32()
+    let sh: u32 = ns.h.to_u32()
+    let sl: u32 = ns.left.to_u32()
+    let sr: u32 = ns.right.to_u32()
+    let st: u32 = ns.top.to_u32()
+    let sb: u32 = ns.bottom.to_u32()
+    if sl + sr > sw {
+        let sum_x: u32 = sl + sr
+        sl = (sl * sw) / sum_x
+        sr = sw - sl
+    }
+    if st + sb > sh {
+        let sum_y: u32 = st + sb
+        st = (st * sh) / sum_y
+        sb = sh - st
+    }
+    let sum_x_f: f32 = (sl + sr).to_f32()
+    let sum_y_f: f32 = (st + sb).to_f32()
+    if r.w >= sum_x_f && r.h >= sum_y_f {
+        ui.draw_nine_slice(mut ctx, sprite_id, r, tint)
+        return
+    }
+    let collapsed_x: bool = r.w < sum_x_f
+    let collapsed_y: bool = r.h < sum_y_f
+    let dl: f32 = if collapsed_x && sl + sr > 0u32 {
+        let rw_u: u32 = std.f32.round(r.w).to_u32()
+        let sum_x: u32 = sl + sr
+        let left_u: u32 = (rw_u * sl + sum_x / 2u32) / sum_x
+        (if left_u > rw_u { rw_u } else { left_u }).to_f32()
+    } else {
+        sl.to_f32()
+    }
+    let dr: f32 = if collapsed_x { r.w - dl } else { sr.to_f32() }
+    let dt: f32 = if collapsed_y && st + sb > 0u32 {
+        let rh_u: u32 = std.f32.round(r.h).to_u32()
+        let sum_y: u32 = st + sb
+        let top_u: u32 = (rh_u * st + sum_y / 2u32) / sum_y
+        (if top_u > rh_u { rh_u } else { top_u }).to_f32()
+    } else {
+        st.to_f32()
+    }
+    let db: f32 = if collapsed_y { r.h - dt } else { sb.to_f32() }
+
+    let x0: f32 = r.x
+    let x3: f32 = r.x + r.w
+    let x1: f32 = min_f32(max_f32(x0 + dl, x0), x3)
+    let x2: f32 = if collapsed_x { x1 } else { max_f32(min_f32(x3 - dr, x3), x1) }
+    let y0: f32 = r.y
+    let y3: f32 = r.y + r.h
+    let y1: f32 = min_f32(max_f32(y0 + dt, y0), y3)
+    let y2: f32 = if collapsed_y { y1 } else { max_f32(min_f32(y3 - db, y3), y1) }
+    let xs: [f32; 4] = [x0, x1, x2, x3]
+    let ys: [f32; 4] = [y0, y1, y2, y3]
+
+    let sx: u32 = ns.x.to_u32()
+    let sy: u32 = ns.y.to_u32()
+    let us: [u16; 4] = [
+        norm_uv_u16(sx, theme.ATLAS_DIM),
+        norm_uv_u16(sx + sl, theme.ATLAS_DIM),
+        norm_uv_u16(sx + sw - sr, theme.ATLAS_DIM),
+        norm_uv_u16(sx + sw, theme.ATLAS_DIM),
+    ]
+    let vs: [u16; 4] = [
+        norm_uv_u16(sy, theme.ATLAS_DIM),
+        norm_uv_u16(sy + st, theme.ATLAS_DIM),
+        norm_uv_u16(sy + sh - sb, theme.ATLAS_DIM),
+        norm_uv_u16(sy + sh, theme.ATLAS_DIM),
+    ]
+    let row: u64 = 0u64
+    while row < 3u64 {
+        let qy: f32 = ys[row]
+        let qh: f32 = ys[row + 1u64] - qy
+        if qh > 0.0f32 {
+            let col: u64 = 0u64
+            while col < 3u64 {
+                let qx: f32 = xs[col]
+                let qw: f32 = xs[col + 1u64] - qx
+                if qw > 0.0f32 {
+                    ui.surface(
+                        mut ctx,
+                        marrow.Rect { x: qx, y: qy, w: qw, h: qh },
+                        marrow.SurfaceStyle {
+                            mode: marrow.SURF_NINE_SLICE
+                            rgba0: tint
+                            rgba1: 0u32
+                            radius_px: 0u8
+                            border_half_px: 0u8
+                            uv: (us[col], vs[row], us[col + 1u64], vs[row + 1u64])
+                            aux: (ns.left, ns.top, ns.right, ns.bottom)
+                            flags: 0u8
+                        },
+                    )
+                }
+                col += 1u64
+            }
+        }
+        row += 1u64
+    }
+}
+
 priv fn draw_slate_panel(mut ctx: ui.UiContext, th: StudioTheme, r: layout.Rect) {
     let sr: layout.Rect = snap_lrect(r)
     if layout.rect_is_empty(sr) {
         return
     }
-    ui.draw_nine_slice(mut ctx, theme.SPR_PANEL_DARK, to_mrect(sr), COL_WHITE)
+    draw_nine_slice_snapped(mut ctx, theme.SPR_PANEL_DARK, to_mrect(sr), COL_WHITE)
     if is_high_contrast(th) {
         draw_frame_1px(mut ctx, sr, th.tokens.border_outer)
     }
@@ -418,7 +545,7 @@ pub fn checkbox(
     } else {
         COL_CHECK_DARK_TINT
     }
-    ui.draw_nine_slice(mut ctx, spr, mr, tint)
+    draw_nine_slice_snapped(mut ctx, spr, mr, tint)
     if next {
         draw_pixel_checkmark(mut ctx, r.x, r.y, th.tokens.success)
     }
@@ -467,7 +594,7 @@ pub fn bevel_button(
             theme.SPR_BTN_DARK_IDLE
         }
         let tint: u32 = if pressed { 0xD0D4DCFFu32 } else { COL_WHITE }
-        ui.draw_nine_slice(mut ctx, spr, mr, tint)
+        draw_nine_slice_snapped(mut ctx, spr, mr, tint)
         if is_high_contrast(th) {
             let rim: u32 = if hovered { th.tokens.border_focus } else { th.tokens.border_outer }
             draw_frame_1px(mut ctx, sr, rim)
@@ -802,7 +929,7 @@ pub fn tab_bar(
             } else {
                 COL_TAB_OFF_TINT
             }
-            ui.draw_nine_slice(mut ctx, theme.SPR_TAB_TOP_OFF, to_mrect(tr), tint)
+            draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_OFF, to_mrect(tr), tint)
             if hc {
                 let rim: u32 = if is_hov { th.tokens.border_focus } else { th.tokens.border_inner }
                 draw_frame_1px(mut ctx, tr, rim)
@@ -830,7 +957,7 @@ pub fn tab_bar(
 
     if !layout.rect_is_empty(active_rect) {
         let on_tint: u32 = if hc { COL_HC_TAB_ON_TINT } else { COL_TAB_ON_TINT }
-        ui.draw_nine_slice(mut ctx, theme.SPR_TAB_TOP_ON, to_mrect(active_rect), on_tint)
+        draw_nine_slice_snapped(mut ctx, theme.SPR_TAB_TOP_ON, to_mrect(active_rect), on_tint)
         if hc {
             draw_frame_1px(mut ctx, active_rect, th.tokens.border_outer)
             if active_rect.w > 2.0f32 {
@@ -913,7 +1040,7 @@ pub fn search_field(
             } else {
                 th.tokens.text_secondary
             }
-            ui.draw_nine_slice(
+            draw_nine_slice_snapped(
                 mut ctx,
                 theme.SPR_SEARCH,
                 marrow.Rect { x: icon_x, y: icon_y, w: 12.0f32, h: 12.0f32 },

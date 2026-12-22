@@ -34,7 +34,7 @@ pub fn owned_label2(move b: Boxed) -> str { b.label }      // or take b by move
 
 Returning or storing an owned value from a read parameter requires `move` on the parameter or `.clone()`:
 
-- `pub fn f(s: str) -> str { s }` → `moved_read_param`: *cannot move out of read parameter `s`; parameter 1 is a read borrow; its value is moved into an owned result here — write `move` on that parameter, or `.clone()` it*.
+- `pub fn f(s: str) -> str { s }` → `moved_read_param`: *cannot move out of read parameter `s`; parameter 1 is a read borrow; its value is moved into an owned result here - write `move` on that parameter, or `.clone()` it*.
 - `Boxed { n: 0, label: b.label }` from `b: Boxed` → `moved_read_param`.
 - `pub fn f(n: u64) { n += 1 }` → `cannot_mutate_immutable_borrow`: *this parameter is a read borrow, so it cannot be written through: declare it `mut` in the signature (`mut x: T`) and pass `mut x` at every call site, or mutate an owned `x.clone()`*.
 - `pub fn f(v: Vec<u64>) { v.push(1) }` → `cannot_mutate_immutable_borrow`: *this argument is a read borrow, so it cannot be passed `mut`: declare that parameter `mut p: T` in the signature, or pass an owned `p.clone()` here*.
@@ -57,7 +57,7 @@ pub fn calls() -> u64 {
 
 - `bump(n)` → `convention_mismatch`: *takes argument 1 by `mut`, but this argument is `view`; the callee writes it: write `mut` at the call*.
 - The `mut` argument must be a place (local, field, or `v[i]`); a non-place gives `invalid_inout_argument`.
-- Two arguments of one call that borrow the same `mut` root give `aliased_call_arguments`: *argument 2 uses the same place argument 1 lends `mut` — pass two disjoint places...*
+- Two arguments of one call that borrow the same `mut` root give `aliased_call_arguments`: *argument 2 uses the same place argument 1 lends `mut` - pass two disjoint places...*
 
 ### 1.4 `move` at declaration and call site
 
@@ -70,7 +70,7 @@ pub fn use_move() -> u64 {
 }
 ```
 
-- Using `v` after `take_vec(move v)` → `use_after_move`: *use of moved value `v` (moved at expr N) — `.clone()` `v` before moving it*.
+- Using `v` after `take_vec(move v)` → `use_after_move`: *use of moved value `v` (moved at expr N) - `.clone()` `v` before moving it*.
 - A local's **last use** moves it for free: `let a = take(v); a + v.len()` (without `move`) still moves `v` at the call and then rejects `v.len()` with `use_after_move`. Passing a field of a read parameter without `move` still requires the keyword: `take(s.v)` where `s: S` is a read param → `convention_mismatch`: *takes argument 1 by `move`, but this argument is `view`; the callee keeps this argument: write `move` on it, or `.clone()` it*.
 - `take(move s.v)` on a local struct compiles.
 - Indexed places cannot be moved: `move v[i]` is `move_from_index`. Use `std.Vec.take(mut v, i)` / `std.Vec.replace(mut v, i, move x)` or `std.mem.take`/`std.mem.replace`.
@@ -80,7 +80,7 @@ pub fn use_move() -> u64 {
 Verified behavior for arrays, `[T]`, and `Vec<T>`:
 
 - `for x in xs` borrows each element.
-- `for x in mut xs` binds the element in place: `for x in mut v { x += 1 }` compiles. Mutating, reassigning, or passing `mut xs` inside the loop gives `aliased_loop_source`: *cannot mutate `v` while iterating over it (borrowed at expr N) — collect edits or iterate over a `.clone()`*. A read or `view` source gives `cannot_mutate_immutable_borrow`.
+- `for x in mut xs` binds the element in place: `for x in mut v { x += 1 }` compiles. Mutating, reassigning, or passing `mut xs` inside the loop gives `aliased_loop_source`: *cannot mutate `v` while iterating over it (borrowed at expr N) - collect edits or iterate over a `.clone()`*. A read or `view` source gives `cannot_mutate_immutable_borrow`.
 - `for x in move xs` consumes the `Vec` and transfers each item: `for x in move v { out.push(x + 1) }` compiles; using `v` after the loop gives `use_after_move`.
 
 ---
@@ -141,7 +141,7 @@ Verified diagnostics and behavior:
 - `@derive(Copy)` on `pub struct BadCopy { s: str }` → `invalid_copy`: *field `s` holds text, which never copies: drop `Copy` from the type's `@derive(...)`, or change the field*.
 - `.copy()` is retired (`dot_call`: write `.clone()`, `.to_owned()`, or drop it on `std.Copy`).
 - `.clone()` on a linear type or a generic without `std.Clone` → `not_copyable`: *`.clone()` on a type parameter needs `std.Clone` in its bounds...*
-- `let b = a` on a non-Copy local does not make an independent heap owner: the checker treats `b` as a borrow of `a` (diagnostic: *`b` borrows `a` here*) or a move, depending on later use. Verified: `let a: Vec<u64> = [1]; let b = a; b.len() + a.len()` compiles, but `b.push(2); ... a.len()` → `use_after_move`; `let b = a; a.label.push("y")` on a heap `str` → `live_view`: *cannot mutate or move `a` while view `b` borrows it (borrowed at expr N) — finish using `b` first or `.clone()` it*; `take(move b); a.n` → `view_escapes`. **Use `.clone()` when you need two owners.**
+- `let b = a` on a non-Copy local does not make an independent heap owner: the checker treats `b` as a borrow of `a` (diagnostic: *`b` borrows `a` here*) or a move, depending on later use. Verified: `let a: Vec<u64> = [1]; let b = a; b.len() + a.len()` compiles, but `b.push(2); ... a.len()` → `use_after_move`; `let b = a; a.label.push("y")` on a heap `str` → `live_view`: *cannot mutate or move `a` while view `b` borrows it (borrowed at expr N) - finish using `b` first or `.clone()` it*; `take(move b); a.n` → `view_escapes`. **Use `.clone()` when you need two owners.**
 - Copy a `Copy` field into a `let` before moving the struct: `let n = item.count` then move `item`.
 - `@interior_mut` is restricted to the `std`/compiler realms; application code uses `std.sync` types instead.
 
@@ -227,7 +227,7 @@ Verified rules:
 
 - **Roots** (`main`, `test`, a needs-free local-FFI `@export`, a needs-free non-`signal_safe` `@c_fn`) wire host layers directly. `main` gets the matching `std.sys.System*` layer automatically for services it lists in `needs` (also `std.sys.Host` and a service's declared `default` layer).
 - **Helpers** need authority for the host service they provide: `fn helper() { provide { std.sys.SystemFs } { ... } }` → `service_wiring`: *cannot provide layer `std.sys.SystemFs` in a non-entry function without holding its service: declare `needs { std.sys.Fs }` on this function (naming the service, not the layer `std.sys.SystemFs`), or wire `provide { std.sys.SystemFs }` at `main` / `test`*. Name the **service** in `needs` and the **layer** in `provide` (`needs { std.sys.Fs }` + `provide { std.sys.SystemFs }` verified).
-- A call that needs an unheld service gives `service_wiring`: *this call needs `std.sys.Clock`, which the enclosing definition does not hold — write `needs { std.sys.Clock }` on it, or provide it at the root*. For example `std.time.sleep(std.time.millis(1))` requires `needs { std.sys.Clock }`.
+- A call that needs an unheld service gives `service_wiring`: *this call needs `std.sys.Clock`, which the enclosing definition does not hold - write `needs { std.sys.Clock }` on it, or provide it at the root*. For example `std.time.sleep(std.time.millis(1))` requires `needs { std.sys.Clock }`.
 - `main` may also declare `fails { ... }`; an uncaught native failure prints `blood failure: ...` and a trace to stderr, then exits 1.
 - Write single-service layers bare: `provide { std.sys.SystemFs }`, `provide { std.tasks.PoolTasks }`, `provide { std.sys.SystemStdio }`. Reserve `Service = Layer` for disambiguation. A multi-name list (`provide { std.sys.SystemFs, std.os.Libc }`) and bundles work.
 - **`std.sys.Host` bundle:** supplies `SystemFs`, `SystemClock`, `SystemProcess`, `SystemNet`, `SystemUnix`, `SystemDns`, `SystemPoll`, `SystemSignals`, `SystemEnv`, `SystemStdio`, `SystemTty`, `SystemRandom`, `SystemTlsRoots`. It excludes `std.os.Libc` and `std.tasks.*`. **Charging is lazy per member demanded in the body:** verified with `caps: [.Clock]`, `provide { std.sys.Host } { let _ = std.sys.Clock.now(); 0 }` passes, while adding `std.sys.Fs.exists("/")` fails `service_wiring`: *cannot provide `std.sys.Fs`: package does not declare capability `.Fs`*. Only roots may provide `std.sys.Host` or a bundle wrapping it. Prefer the narrowest `std.sys.*` layer a function uses.
@@ -258,7 +258,7 @@ pub fn with_enum(kind: bool) -> u64 fails { Bad } {
 
 - `fail TooBig { n }` works for a struct error; `fail Err.Empty` and `fail Err.Bad { code: 42 }` also compile.
 - `fail .Overflow { n: 0 }` / `fail .Empty` shorten the failure only when the variant is unique in the `fails` row (an enum variant). On a **struct** error, `fail .TooBig { n }` is rejected: `unsupported_type`: *`.TooBig` is not a variant of any type in this function's `fails` row (`p1.TooBig`): write the full type, as `Type.TooBig`, or add the error type that declares it*. Write `fail TooBig { n }`.
-- `fail` of a type not declared in `fails` gives `unhandled_failure`: *`t.TooBig` is not handled here — add `t.TooBig` to this function's `fails { ... }` clause ... or handle it with `try { ... } catch { ... }`*.
+- `fail` of a type not declared in `fails` gives `unhandled_failure`: *`t.TooBig` is not handled here - add `t.TooBig` to this function's `fails { ... }` clause ... or handle it with `try { ... } catch { ... }`*.
 - A `fails` entry must name a struct or enum; otherwise `invalid_error_type`.
 - Package error types are usually named `Error`; prefer a `@derive(Copy)` enum over bare bools.
 - `needs` lists service wire errors explicitly: `std.sys.Fs.read_text(path)?` raises `std.sys.IoError` and `std.Malformed`, so both must be in `fails` or caught (verified).
@@ -410,7 +410,7 @@ fn main() -> u8 {
 // package.blood
 Package { name: "app", caps: [.Fs] }
 
-// src/main.blood — OK
+// src/main.blood - OK
 fn main() -> u8 needs { std.sys.Fs } { 0 }
 
 // ERROR service_wiring: cannot provide `std.sys.Stdio`: package does not declare capability `.Stdio`
