@@ -10,15 +10,12 @@ namespace gpu
 // `select_terrain_mdi_shaders`) behind one `caps: []` `gl_api.GlDispatch`
 // facade with zero heap allocations on warm `render_pass` calls.
 //
-// Note on `GlDispatch` draw and copy primitives: `gl_api.GlDispatch` currently
-// exposes `multi_draw_elements_base_vertex` and `update_buffer` rather than
-// `multi_draw_elements_indirect` or `copy_buffer_sub_data`. When `use_mdi` is
-// `true`, `render_pass` encodes and uploads the packed `20 B`
-// `DrawElementsIndirectCommand` stream into `indirect_buf` and submits each
-// `(region, pass)` batch as a single indexed `multi_draw_elements_base_vertex`
-// call so real OpenGL 3.2+ and 4.1-4.6 drivers receive semantically exact
-// indexed draws (1 draw call per region per pass). Region arena growth and
-// compaction replay `ArenaCopyOp` moves on a per-region CPU mirror before
+// Draw submission selects `multi_draw_elements_indirect` (stride `20 B`) when
+// `use_mdi` is `true` and `indirect_buf` is non-zero (uploading the encoded
+// `DrawElementsIndirectCommand` stream first), and falls back to
+// `multi_draw_elements_base_vertex` (skipping the `indirect_buf` upload) when
+// `use_mdi` is `false` (for example OpenGL 4.1 on macOS). Region arena growth
+// and compaction replay `ArenaCopyOp` moves on a per-region CPU mirror before
 // synchronizing the replacement VBO.
 
 /// Byte stride of one packed `TerrainVertex20` record (`20` bytes).
@@ -470,6 +467,10 @@ pub struct VesselTerrainPipeline {
     priv mmdl2_pack: chunk.Mmdl2Pack,
     /// Cached link-time uniform locations for `shader_program`.
     priv locs: VtpUniformLocs,
+    /// Host-owned terrain block atlas texture handle bound to unit `0` during `render_pass` (`0` skips binding).
+    priv atlas_tex: u32,
+    /// Host-owned lightmap texture handle bound to unit `2` during `render_pass` (`0` skips binding).
+    priv lightmap_tex: u32,
     /// Single heap-backed `PaddedSection18` staging slot passed into `section_provider`.
     priv section_scratch: Vec<chunk.PaddedSection18>,
     /// Reusable packed `TerrainVertex20` staging bytes for `rebuild_and_upload_budgeted`.
@@ -839,6 +840,8 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         last_frame_stats: MdiFrameStats.new(),
         mmdl2_pack: chunk.Mmdl2Pack.new(),
         locs: vtp_empty_locs(),
+        atlas_tex: 0u32,
+        lightmap_tex: 0u32,
         section_scratch: move sec_scratch,
         upload_staging: Vec.new<u8>(),
         copy_ops: Vec.filled<ArenaCopyOp>(VTP_COPY_OPS_CAP, ArenaCopyOp.zero()),
@@ -1056,6 +1059,8 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     pipe.active_region_count = 0u32
     pipe.active_sections = 0u32
     pipe.locs = vtp_empty_locs()
+    pipe.atlas_tex = 0u32
+    pipe.lightmap_tex = 0u32
     pipe.use_mdi = false
     pipe.initialized = false
     pipe.cull_grid_dirty = true
@@ -1107,6 +1112,19 @@ pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
 /// Returns `true` when a non-empty `MMDL2` custom-model pack is currently attached to `pipe`.
 pub fn VesselTerrainPipeline.has_mmdl2_pack(pipe: VesselTerrainPipeline) -> bool {
     !pipe.mmdl2_pack.states.is_empty()
+}
+
+/// Stores the host-owned OpenGL 2D terrain atlas (`atlas_tex`, bound to texture unit `0`)
+/// and lightmap (`lightmap_tex`, bound to texture unit `2`) texture handles used by
+/// `render_pass`. Passing `0` for a handle skips binding that unit. Handles are not deleted
+/// by `destroy` and are cleared to `0` when `destroy` runs.
+pub fn VesselTerrainPipeline.set_world_textures(
+    mut pipe: VesselTerrainPipeline,
+    atlas_tex: u32,
+    lightmap_tex: u32,
+) {
+    pipe.atlas_tex = atlas_tex
+    pipe.lightmap_tex = lightmap_tex
 }
 
 /// Marks section `key` dirty in `pipe.scheduler` (immediate lane when `immediate` is `true`
@@ -3178,10 +3196,17 @@ priv fn vtp_flush_render_chunk(
             let vp: math.M4 = math.m4_mul(proj_mat, mv_mat)
             vtp_upload_pass_uniforms(pipe.locs, pipe.use_mdi, pass, vp, fog_params)
         }
+        if pipe.atlas_tex != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(SAMPLER_ATLAS_UNIT.to_u32(), pipe.atlas_tex)
+        }
+        if pipe.lightmap_tex != 0u32 {
+            gl_api.GlDispatch.bind_tex2d(SAMPLER_LIGHTMAP_UNIT.to_u32(), pipe.lightmap_tex)
+        }
         exec.gl_begun = true
     }
 
-    if pipe.use_mdi && pipe.indirect_buf != 0u32 {
+    let use_indirect: bool = pipe.use_mdi && pipe.indirect_buf != 0u32
+    if use_indirect {
         let _: u64 = MdiCommandEncoder.upload_indirect_bytes_gpu(pipe.encoder, pipe.indirect_buf, 0u64)
     }
 
@@ -3200,9 +3225,9 @@ priv fn vtp_flush_render_chunk(
             let rx: i32 = pipe.regions[rid].region_x
             let ry: i32 = pipe.regions[rid].region_y
             let rz: i32 = pipe.regions[rid].region_z
-            let active_ebo: u32 = if pass == TerrainRenderPass.Translucent
+            let use_tl_ebo: bool = pass == TerrainRenderPass.Translucent
                 && vtp_region_uses_sorted_tl_ebo(pipe.regions[rid])
-            {
+            let active_ebo: u32 = if use_tl_ebo {
                 pipe.regions[rid].tl_ebo
             } else {
                 shared_buf
@@ -3221,16 +3246,34 @@ priv fn vtp_flush_render_chunk(
                         vtp_upload_region_origin_uniforms(pipe.locs, rel)
                     }
                     let lo: u64 = batch.first_cmd.to_u64()
-                    let hi: u64 = lo + batch.cmd_count.to_u64()
-                    let submitted: i32 = gl_api.GlDispatch.multi_draw_elements_base_vertex(
-                        vao,
-                        active_ebo,
-                        gl_api.GL_TRIANGLES,
-                        pipe.encoder.counts.view_of()[lo..hi],
-                        pipe.encoder.first_index_bytes.view_of()[lo..hi],
-                        pipe.encoder.base_vertices.view_of()[lo..hi],
-                        batch.cmd_count.to_i32(),
-                    )
+                    let submitted: i32 = if use_indirect {
+                        let index_type: u32 = if use_tl_ebo || pipe.shared_ebo.index_bytes != 2u32 {
+                            gl_api.GL_UNSIGNED_INT
+                        } else {
+                            gl_api.GL_UNSIGNED_SHORT
+                        }
+                        gl_api.GlDispatch.multi_draw_elements_indirect(
+                            vao,
+                            active_ebo,
+                            pipe.indirect_buf,
+                            gl_api.GL_TRIANGLES,
+                            index_type,
+                            lo * MDI_ELEMENTS_COMMAND_BYTES,
+                            batch.cmd_count.to_i32(),
+                            MDI_ELEMENTS_COMMAND_BYTES.to_i32(),
+                        )
+                    } else {
+                        let hi: u64 = lo + batch.cmd_count.to_u64()
+                        gl_api.GlDispatch.multi_draw_elements_base_vertex(
+                            vao,
+                            active_ebo,
+                            gl_api.GL_TRIANGLES,
+                            pipe.encoder.counts.view_of()[lo..hi],
+                            pipe.encoder.first_index_bytes.view_of()[lo..hi],
+                            pipe.encoder.base_vertices.view_of()[lo..hi],
+                            batch.cmd_count.to_i32(),
+                        )
+                    }
                     if submitted > 0i32 {
                         exec.draws += 1u32
                         if rid < pipe.reg_drawn.len() && !pipe.reg_drawn[rid] {
@@ -3812,8 +3855,12 @@ priv fn vtp_upload_region_origin_uniforms(
 /// Runs 3-level culling (`region_in_frustum`, `CaveGraphCuller` monotonic BFS, and 6-face normal
 /// backface culling), updates `TranslucentSubCellSorter` only when `pass == .Translucent` and the
 /// camera crosses a `[0..3]^3` sub-cell boundary, encodes `DrawElementsIndirectCommand`s via
-/// `MdiCommandEncoder`, computes camera-relative `u_RegionCameraRel` / `u_RegionOrigin` in `f64`,
-/// and skips `use_program(pipe.shader_program)` when `pipe.shader_pack_override` is `true`.
+/// `MdiCommandEncoder`, binds any non-zero terrain atlas (unit `0`) and lightmap (unit `2`)
+/// handles inside the `save_state` / `restore_state` scope, computes camera-relative
+/// `u_RegionCameraRel` / `u_RegionOrigin` in `f64`, dispatches `multi_draw_elements_indirect`
+/// when `use_mdi` is `true` and `indirect_buf` is non-zero (otherwise `multi_draw_elements_base_vertex`
+/// without uploading `indirect_buf`), and skips `use_program(pipe.shader_program)` when
+/// `pipe.shader_pack_override` is `true`.
 pub fn VesselTerrainPipeline.render_pass(
     mut pipe: VesselTerrainPipeline,
     pass: TerrainRenderPass,
@@ -3957,4 +4004,43 @@ pub fn VesselTerrainPipeline.render_pass(
     pipe.stats.draw_calls = exec.draws
     pipe.stats.quads_drawn = exec.quads_drawn
     TerrainPipelineStats.copy_of(pipe.stats)
+}
+
+/// Renders one `TerrainRenderPass` for dimension `dim` with explicit host-owned terrain atlas
+/// (`atlas_tex`, texture unit `0`) and lightmap (`lightmap_tex`, texture unit `2`) handles
+/// without permanently modifying the handles stored by `set_world_textures`. Passing `0` for a
+/// handle skips binding that unit.
+pub fn VesselTerrainPipeline.render_pass_with_textures(
+    mut pipe: VesselTerrainPipeline,
+    pass: TerrainRenderPass,
+    dim: i32,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    frustum_planes: math.Frustum,
+    mv_mat: math.M4,
+    proj_mat: math.M4,
+    fog_params: TerrainFogParams,
+    atlas_tex: u32,
+    lightmap_tex: u32,
+) -> TerrainPipelineStats needs { gl_api.GlDispatch } {
+    let prev_atlas: u32 = pipe.atlas_tex
+    let prev_lightmap: u32 = pipe.lightmap_tex
+    pipe.atlas_tex = atlas_tex
+    pipe.lightmap_tex = lightmap_tex
+    let stats: TerrainPipelineStats = VesselTerrainPipeline.render_pass(
+        mut pipe,
+        pass,
+        dim,
+        cam_x,
+        cam_y,
+        cam_z,
+        frustum_planes,
+        mv_mat,
+        proj_mat,
+        fog_params,
+    )
+    pipe.atlas_tex = prev_atlas
+    pipe.lightmap_tex = prev_lightmap
+    stats
 }
