@@ -841,13 +841,13 @@ pub fn search_and_save_profile(
       },
       {
         type: "p",
-        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, paired with `packages/core/glsl` which verifies `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) across 5 external packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`); composite `BSL` renders live today, `100%` of live `gbuffers_*` + `shadow` stages compile and link cleanly (`22/22` opt-in geometry stages compile behind `bloodstream.gbuffers_enabled`), and live G-buffer and shadow frame wiring is still in progress).",
+        text: "A typical Java performance setup chains six to ten separate Mixin mods across mismatched licenses, plus Iris compiling a fresh `.vsh`/`.fsh` shader pipeline every time you swap packs. Marrow splits that job cleanly into **Vessel** (one umbrella pack bundling `10` MIT-clean modules, in active build) and **Bloodstream** (`Off` plus `30` built-in native grading presets driven by a single `#version 330 core` pass graph, paired with the `packages/core/glsl` compiler for external packs summarized below).",
       },
       {
         type: "callout",
         tone: "status",
         title: "Honest current status",
-        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). Across 5 external OptiFine/Iris shaderpacks and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`), `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) pass `glslangValidator`; composite `BSL` is live today, `100%` of live `gbuffers_*` + `shadow` stages compile and link cleanly (`22/22` opt-in geometry stages behind `bloodstream.gbuffers_enabled`), and live G-buffer and shadow frame wiring is still in progress (no live cast shadows yet). Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
+        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while live JVM/GL hookup and standalone 3-machine A/B benchmarks (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) are **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). For external OptiFine/Iris shaderpacks, `packages/core/glsl` verifies `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) across 5 packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`) via `glslangValidator`; composite `BSL` renders live today, `100%` of live `gbuffers_*` + `shadow` stages compile and link cleanly (`22/22` opt-in geometry stages compile behind `bloodstream.gbuffers_enabled`), and live G-buffer and shadow frame wiring is still in progress (no live cast shadows yet). Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
       },
       { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
       {
@@ -913,7 +913,7 @@ pub fn search_and_save_profile(
       { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
       {
         type: "p",
-        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. Across 5 external OptiFine/Iris shaderpacks and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`), `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) pass `glslangValidator`; composite `BSL` is live today, `100%` of live `gbuffers_*` + `shadow` stages compile and link cleanly (`22/22` opt-in geometry stages behind `bloodstream.gbuffers_enabled`), and live G-buffer and shadow frame wiring is still in progress.",
+        text: "**Bloodstream** (`mods/bloodstream`) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. External OptiFine/Iris `.zip` packs compile through the separate `packages/core/glsl` pipeline; see **Honest current status** above for current validation and live-wiring counts.",
       },
       {
         type: "table",
@@ -937,7 +937,7 @@ pub fn search_and_save_profile(
           [
             "Custom external shaderpacks",
             "Loads arbitrary OptiFine/Iris `.zip` packs with custom `.fsh`/`.vsh` programs.",
-            "Built-in LDR presets render live; across 5 external packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`), `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) pass `glslangValidator`. Composite `BSL` is live today; `100%` of live `gbuffers_*` + `shadow` stages compile and link cleanly (`22/22` opt-in geometry stages behind `bloodstream.gbuffers_enabled`), and live G-buffer and shadow frame wiring is still in progress.",
+            "Built-in LDR presets render live. External `.zip` packs compile via `packages/core/glsl` (composite `BSL` live; G-buffer and shadow frame wiring still in progress). See **Honest current status** above for full validation counts.",
           ],
         ],
       },
@@ -1045,7 +1045,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
           },
           {
             title: "Keep third-party shader expectations clear",
-            text: "Built-in Bloodstream LDR grading presets (`Off` plus `30`) render live today. Across 5 external OptiFine/Iris shaderpacks and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`), `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) pass `glslangValidator`; composite `BSL` is live today, `100%` of live `gbuffers_*` + `shadow` stages compile and link cleanly (`22/22` opt-in geometry stages compile behind `bloodstream.gbuffers_enabled`), and live G-buffer and shadow frame wiring is still in progress (no live cast shadows yet).",
+            text: "Built-in Bloodstream LDR grading presets (`Off` plus `30`) render live today. For external OptiFine/Iris `.zip` packs, only composite `BSL` renders live while G-buffer and shadow frame wiring finishes (no live cast shadows yet; see **Honest current status** above for the verified compiler counts).",
           },
         ],
       },

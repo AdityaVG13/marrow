@@ -446,7 +446,7 @@ export function CommandPalette() {
             autoComplete="off"
             spellCheck={false}
             className="cmd-input"
-            placeholder="Search docs, packages, API symbols, or actions..."
+            placeholder="Search docs, API, or commands..."
             value={query}
             onChange={(e) => {
               setQuery(e.target.value);

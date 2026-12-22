@@ -104,7 +104,8 @@ function renderMediaPane(
       alt={pane.alt}
       width={width}
       height={height}
-      loading="eager"
+      loading={pane.eager ? "eager" : "lazy"}
+      fetchPriority={pane.eager ? undefined : "low"}
       decoding={pane.eager ? "sync" : "async"}
       draggable={false}
       aria-hidden={hidden || undefined}

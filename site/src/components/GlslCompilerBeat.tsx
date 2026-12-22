@@ -28,7 +28,7 @@ export function GlslCompilerBeat() {
           >
             {open ? "Hide packs" : "View packs"}
           </button>
-          <Link href="/docs/first-shaderpack-glsl" className="text-link">
+          <Link href="/docs/first-shaderpack-glsl/" className="text-link">
             <span>Docs</span>
             <IconArrowRight size={12} />
           </Link>

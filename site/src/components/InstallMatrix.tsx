@@ -192,7 +192,7 @@ export function InstallMatrix() {
           </span>
         </div>
 
-        <Link href="/docs/quickstart" className="text-link">
+        <Link href="/docs/quickstart/" className="text-link">
           <span>Read the quickstart</span>
           <IconArrowRight size={13} />
         </Link>

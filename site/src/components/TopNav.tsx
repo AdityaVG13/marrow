@@ -36,7 +36,7 @@ export function TopNav() {
         <div className="nav-right" style={{ minWidth: 0 }}>
           <nav className="nav-links" aria-label="Primary" style={{ minWidth: 0 }}>
             <Link
-              href="/docs"
+              href="/docs/"
               className="nav-link"
               data-active={isDocs || undefined}
               aria-current={isDocs ? "page" : undefined}
@@ -44,7 +44,7 @@ export function TopNav() {
               Docs
             </Link>
             <Link
-              href="/api"
+              href="/api/"
               className="nav-link"
               data-active={isApi || undefined}
               aria-current={isApi ? "page" : undefined}

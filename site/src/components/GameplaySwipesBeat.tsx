@@ -14,7 +14,7 @@ function GameplaySwipeRow({ pair }: { pair: GameplaySwipePair }) {
           <h3 className="gameplay-row-title">{pair.label}</h3>
           <p className="gameplay-row-desc">{pair.caption}</p>
         </div>
-        <Link href={`/docs/${pair.guideSlug}`} className="text-link gameplay-row-link">
+        <Link href={`/docs/${pair.guideSlug}/`} className="text-link gameplay-row-link">
           <span>{pair.guideLabel}</span>
           <IconArrowRight size={13} />
         </Link>

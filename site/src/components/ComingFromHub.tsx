@@ -230,7 +230,7 @@ export function ComingFromHub() {
                 <ul className="cf-rosetta-list">
                   {visibleRosetta.map((item) => (
                     <li key={`${item.slug}:${item.from}`}>
-                      <Link href={`/docs/${item.slug}`} className="cf-rosetta-row">
+                      <Link href={`/docs/${item.slug}/`} className="cf-rosetta-row">
                         <span className="cf-rosetta-from mono">
                           {highlightMatch(item.from, trimmed)}
                         </span>
@@ -315,7 +315,7 @@ export function ComingFromHub() {
               const kind = statusKind(eco.status);
               return (
                 <li key={eco.slug} className="cf-row-item">
-                  <Link href={`/docs/${eco.slug}`} className="cf-row">
+                  <Link href={`/docs/${eco.slug}/`} className="cf-row">
                     <span className="cf-cell cf-cell-eco">
                       <span className="cf-eco-name">{eco.name}</span>
                       <span className="cf-eco-tagline">{eco.tagline}</span>

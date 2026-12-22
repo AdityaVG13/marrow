@@ -118,11 +118,11 @@ export function ComingFromCodeBeat() {
           {active.summary}
         </p>
         <nav className="cf-diff-links" aria-label="Migration guides" style={{ display: "inline-flex", alignItems: "center", gap: 18, flexWrap: "wrap" }}>
-          <Link href={`/docs/${active.guideSlug}`} className="text-link">
+          <Link href={`/docs/${active.guideSlug}/`} className="text-link">
             <span>{active.label} migration guide</span>
             <IconArrowRight size={13} />
           </Link>
-          <Link href="/docs/coming-from" className="text-link cf-diff-all">
+          <Link href="/docs/coming-from/" className="text-link cf-diff-all">
             <span className="tnum">All {MIGRATION_GUIDE_COUNT} migration guides</span>
             <IconArrowRight size={13} />
           </Link>

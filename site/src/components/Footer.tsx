@@ -11,9 +11,9 @@ export function Footer() {
           <span>MIT</span>
         </div>
         <nav className="footer-links" aria-label="Footer">
-          <Link href="/docs">Docs</Link>
-          <Link href="/api">API</Link>
-          <Link href="/playground">Playground</Link>
+          <Link href="/docs/">Docs</Link>
+          <Link href="/api/">API</Link>
+          <Link href="/playground/">Playground</Link>
           <a href="https://github.com/Hona/marrow" target="_blank" rel="noopener noreferrer">
             GitHub
           </a>
