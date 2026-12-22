@@ -18,7 +18,7 @@ pub const SECT_MOD_TABLE: u64 = 0u64
 /// Section index 1: `u16` mod indices in deterministic topological order.
 pub const SECT_TOPO_ORDER: u64 = 1u64
 
-/// Section index 2: 20 hook dispatch tables of `u16` mod indices.
+/// Section index 2: `64` hook dispatch tables of `u16` mod indices (`512 B` descriptor header).
 pub const SECT_HOOK_TABLES: u64 = 2u64
 
 /// Section index 3: per-mod `u64` capability bitmasks.
@@ -39,23 +39,46 @@ pub const SECT_TEX_ATLAS: u64 = 7u64
 /// Section index 8: SoA shader blob table sorted by `xxh64(id, 0)`.
 pub const SECT_SHADER_CACHE: u64 = 8u64
 
-/// Section index 9: immutable 64-byte-padded byte pool referenced by sections 0..8.
+/// Section index 9: immutable 64-byte-padded byte pool referenced by sections 0..15.
 pub const SECT_DATA_ARENA: u64 = 9u64
+
+/// Section index 10: declarative content definitions (`"MCDF"` `0x4644434D`).
+pub const SECT_CONTENT_DEFS: u64 = 10u64
+
+/// Section index 11: recipe graph v2 and frozen trigram index (`"MRCP"` `0x5043524D`).
+pub const SECT_RECIPE_GRAPH: u64 = 11u64
+
+/// Section index 12: baked models, static quads, CTM, and skeletal rigs (`"MMDL"` `0x4C444D4D`).
+pub const SECT_MODELS_PACK: u64 = 12u64
+
+/// Section index 13: per-locale sorted localization string table (`"MLOC"` `0x434F4C4D`).
+pub const SECT_LOCALIZATION: u64 = 13u64
+
+/// Section index 14: entities, gear, combat, loot, and advancement sub-tables (`"MECB"` `0x4243454D`).
+pub const SECT_ENTITIES_COMBAT: u64 = 14u64
+
+/// Section index 15: worldgen densities, biomes, structures, and dimensions (`"MWGN"` `0x4E47574D`).
+pub const SECT_WORLDGEN_DIMS: u64 = 15u64
+
+/// Canonical number of hook dispatch table slots emitted in `SECT_HOOK_TABLES` (`0..63`).
+pub const HOOK_TABLE_COUNT: u64 = 64u64
 
 /// Byte stride of one record inside `SECT_MOD_TABLE`.
 pub const MOD_ENTRY_BYTES: u64 = 32u64
 
 priv const CLOT_MAGIC: str = "CLOTIMG1"
 priv const CLOT_FLAGS_LE_ALIGN64: u32 = 1u32
+priv const MIN_SECTIONS: u64 = 10u64
 priv const CANONICAL_SECTIONS: u32 = 10u32
+priv const EXTRA_SECTION_COUNT: u64 = 6u64
 priv const DIR_ENTRY_BYTES: u64 = 16u64
 priv const HEADER_AND_DIR_BYTES: u64 = 320u64
 priv const ALIGN_BYTES: u64 = 64u64
 priv const ALIGN_MASK: u64 = 63u64
 priv const ALIGN_SHIFT: u64 = 6u64
-priv const HOOK_TABLE_COUNT: u64 = 20u64
+priv const MIN_HOOK_TABLE_COUNT: u64 = 20u64
 priv const HOOK_DESC_BYTES: u64 = 8u64
-priv const HOOK_HEADER_BYTES: u64 = 160u64
+priv const HOOK_HEADER_BYTES: u64 = 512u64
 priv const ASSET_STRIDE_BYTES: u64 = 32u64
 priv const PATCH_STRIDE_BYTES: u64 = 28u64
 priv const TEX_HEADER_BYTES: u64 = 16u64
@@ -187,6 +210,8 @@ pub struct ClotBuilder {
     priv textures: Vec<TexRec>
     priv shaders: Vec<ShaderRec>
     priv arena: std.bytes.Bytes
+    priv extra_sections: Vec<std.bytes.Bytes>
+    priv extra_counts: [u32; 6]
 }
 
 priv fn zero_dir_slot() -> DirSlot {
@@ -234,7 +259,7 @@ priv fn pad_to_64(mut out: std.bytes.Bytes) {
 
 priv fn write_aligned_section(
     mut out: std.bytes.Bytes,
-    mut dir: [DirSlot; 10],
+    mut dir: [DirSlot; 16],
     sect_idx: u64,
     elem_count: u32,
     payload: [u8]
@@ -326,6 +351,12 @@ pub fn ClotBuilder.new() -> ClotBuilder {
         hooks.push(move Vec.new<u16>())
         i += 1u64
     }
+    let extras: Vec<std.bytes.Bytes> = Vec.with_capacity<std.bytes.Bytes>(EXTRA_SECTION_COUNT)
+    let e: u64 = 0u64
+    while e < EXTRA_SECTION_COUNT {
+        extras.push(move std.bytes.Bytes.new())
+        e += 1u64
+    }
     ClotBuilder {
         mods: Vec.new<ModRec>(),
         topo_order: Vec.new<u16>(),
@@ -337,6 +368,8 @@ pub fn ClotBuilder.new() -> ClotBuilder {
         textures: Vec.new<TexRec>(),
         shaders: Vec.new<ShaderRec>(),
         arena: std.bytes.Bytes.new(),
+        extra_sections: move extras,
+        extra_counts: [0u32; 6],
     }
 }
 
@@ -459,9 +492,9 @@ pub fn ClotBuilder.set_bin_tables(mut b: ClotBuilder, data: [u8]) {
     }
 }
 
-/// Replaces the dispatch list for hook slot `hook_idx` (`0..19`) in `SECT_HOOK_TABLES`.
+/// Replaces the dispatch list for hook slot `hook_idx` (`0..63`) in `SECT_HOOK_TABLES`.
 ///
-/// Out-of-range hook indices (`>= 20`) are ignored.
+/// Out-of-range hook indices (`>= HOOK_TABLE_COUNT`) are ignored.
 pub fn ClotBuilder.set_hook_table(mut b: ClotBuilder, hook_idx: u64, mods: [u16]) {
     if hook_idx >= HOOK_TABLE_COUNT {
         return
@@ -474,6 +507,27 @@ pub fn ClotBuilder.set_hook_table(mut b: ClotBuilder, hook_idx: u64, mods: [u16]
     }
     b.hook_tables[hook_idx] = move slot
     b.has_hooks = true
+}
+
+/// Replaces extension section `slot` (`10..=15`, `SECT_CONTENT_DEFS..=SECT_WORLDGEN_DIMS`)
+/// with a copy of `data` and its directory `elem_count`.
+///
+/// Passing an empty `data` slice clears the slot. Out-of-range slots (`< 10` or `>= 16`)
+/// are ignored so dedicated sections `0..9` retain their canonical builders.
+pub fn ClotBuilder.set_section_bytes(mut b: ClotBuilder, slot: u64, elem_count: u32, data: [u8]) {
+    if slot < SECT_CONTENT_DEFS || slot >= MAX_SECTIONS {
+        return
+    }
+    let idx = slot - SECT_CONTENT_DEFS
+    if data.len() == 0u64 {
+        b.extra_sections[idx] = move std.bytes.Bytes.new()
+        b.extra_counts[idx] = 0u32
+        return
+    }
+    let buf = std.bytes.Bytes.with_capacity(data.len())
+    buf.push_bytes(data)
+    b.extra_sections[idx] = move buf
+    b.extra_counts[idx] = elem_count
 }
 
 /// Finalizes the `.clot` image, writing 64-byte-aligned sections and the BLAKE3-256 digest.
@@ -515,7 +569,7 @@ pub fn ClotBuilder.finish(move b: ClotBuilder) -> Vec<u8> {
         i += 1u64
     }
 
-    // Section 2: HOOK_TABLES (20 x (offset_bytes: u32, count: u32) followed by u16 arrays).
+    // Section 2: HOOK_TABLES (64 x (offset_bytes: u32, count: u32) followed by u16 arrays).
     let hook_buf = std.bytes.Bytes.new()
     let hook_elems: u32 = 0u32
     if b.has_hooks {
@@ -670,7 +724,7 @@ pub fn ClotBuilder.finish(move b: ClotBuilder) -> Vec<u8> {
 
     // Reserve header + directory bytes, then append each section 64-byte aligned.
     let out = std.bytes.Bytes.zeroed(HEADER_AND_DIR_BYTES)
-    let dir: [DirSlot; 10] = [zero_dir_slot(); 10]
+    let dir: [DirSlot; 16] = [zero_dir_slot(); 16]
 
     write_aligned_section(mut out, mut dir, SECT_MOD_TABLE, mod_n.to_u32(), mod_buf.view_of())
     write_aligned_section(mut out, mut dir, SECT_TOPO_ORDER, topo_n.to_u32(), topo_buf.view_of())
@@ -683,6 +737,17 @@ pub fn ClotBuilder.finish(move b: ClotBuilder) -> Vec<u8> {
     write_aligned_section(mut out, mut dir, SECT_SHADER_CACHE, shader_n.to_u32(), shader_buf.view_of())
     write_aligned_section(mut out, mut dir, SECT_DATA_ARENA, b.arena.len().to_u32(), b.arena.view_of())
 
+    let sect_count: u32 = CANONICAL_SECTIONS
+    i = 0u64
+    while i < EXTRA_SECTION_COUNT {
+        let slot = SECT_CONTENT_DEFS + i
+        write_aligned_section(mut out, mut dir, slot, b.extra_counts[i], b.extra_sections[i].view_of())
+        if dir[slot].byte_len > 0u64 {
+            sect_count = (slot + 1u64).to_u32()
+        }
+        i += 1u64
+    }
+
     pad_to_64(mut out)
     let total = out.len()
 
@@ -692,11 +757,11 @@ pub fn ClotBuilder.finish(move b: ClotBuilder) -> Vec<u8> {
     out.put_u32_le(12u64, CLOT_FLAGS_LE_ALIGN64)
     out.put_u64_le(16u64, total)
     out.put_u32_le(24u64, mod_n.to_u32())
-    out.put_u32_le(28u64, CANONICAL_SECTIONS)
+    out.put_u32_le(28u64, sect_count)
 
-    // Patch directory entries 0..9 (10..15 remain zeroed).
+    // Patch directory entries 0..15 (entries >= sect_count remain zeroed).
     i = 0u64
-    while i < 10u64 {
+    while i < MAX_SECTIONS {
         let base = HEADER_BYTES + i * DIR_ENTRY_BYTES
         out.put_u32_le(base, dir[i].offset_granules)
         out.put_u32_le(base + 4u64, dir[i].elem_count)
@@ -740,7 +805,7 @@ pub fn verify_header(raw: [u8]) -> Result<(), ClotError> {
         return .Err(.Truncated)
     }
     let sect_count = std.bytes.load_u32_le(raw, 28u64).to_u64()
-    if sect_count > MAX_SECTIONS {
+    if sect_count < MIN_SECTIONS || sect_count > MAX_SECTIONS {
         return .Err(.SectionOutOfBounds)
     }
     let i: u64 = 0u64
@@ -1080,13 +1145,18 @@ pub fn tex_pixels(raw: [u8], hdr: TexHeaderView) -> Option<[u8]> from { raw } {
     arena_slice_opt(raw, hdr.data_off.to_u64(), px * ch)
 }
 
-/// Returns the raw little-endian `u16` bytes for hook slot `hook_idx` (`0..19`), or an empty slice.
+/// Returns the raw little-endian `u16` bytes for hook slot `hook_idx`, or an empty slice.
+///
+/// Reads `DirSlot.elem_count` for `SECT_HOOK_TABLES` (`20..=64`) so legacy 20-slot
+/// Wave 1-4 images and canonical 64-slot Wave 5+ images both decode cleanly without allocation.
 pub fn hook_table_slice(raw: [u8], hook_idx: u64) -> [u8] from { raw } {
-    if hook_idx >= HOOK_TABLE_COUNT {
+    let table_count = section_elem_count(raw, SECT_HOOK_TABLES).to_u64()
+    if table_count < MIN_HOOK_TABLE_COUNT || table_count > HOOK_TABLE_COUNT || hook_idx >= table_count {
         return raw[0u64..0u64]
     }
+    let header_bytes = table_count * HOOK_DESC_BYTES
     let sec = section_slice(raw, SECT_HOOK_TABLES)
-    if sec.len() < HOOK_HEADER_BYTES {
+    if sec.len() < header_bytes {
         return raw[0u64..0u64]
     }
     let desc = hook_idx * HOOK_DESC_BYTES
@@ -1096,7 +1166,7 @@ pub fn hook_table_slice(raw: [u8], hook_idx: u64) -> [u8] from { raw } {
     if byte_len == 0u64 {
         return raw[0u64..0u64]
     }
-    if off < HOOK_HEADER_BYTES || off > sec.len() || byte_len > sec.len() - off {
+    if off < header_bytes || off > sec.len() || byte_len > sec.len() - off {
         return raw[0u64..0u64]
     }
     sec[off..off + byte_len]
@@ -1162,9 +1232,11 @@ priv fn make_sample_pack() -> Vec<u8> {
 
     let hook0: [u16; 3] = [0u16, 42u16, 199u16]
     let hook19: [u16; 1] = [7u16]
+    let hook63: [u16; 2] = [13u16, 101u16]
     b.set_hook_table(0u64, hook0)
     b.set_hook_table(19u64, hook19)
-    b.set_hook_table(20u64, hook19)
+    b.set_hook_table(63u64, hook63)
+    b.set_hook_table(64u64, hook19)
 
     b.finish()
 }
@@ -1212,6 +1284,9 @@ priv fn zero_alloc_read_probe(raw: [u8], asset_hash: u64, patch_hash: u64) -> u6
         }
     }
     acc += hook_table_slice(raw, 0u64).len()
+    acc += hook_table_slice(raw, 63u64).len()
+    acc += section_elem_count(raw, SECT_CONTENT_DEFS).to_u64()
+    acc += section_slice(raw, SECT_WORLDGEN_DIMS).len()
     acc
 }
 
@@ -1368,9 +1443,15 @@ test "clot round-trip 200 mods 50 assets patches tex shaders topo" {
     assert std.bytes.load_u16_le(h0, 2u64) == 42u16
     assert std.bytes.load_u16_le(h0, 4u64) == 199u16
     assert hook_table_slice(img, 1u64).len() == 0u64
+    assert section_elem_count(img, SECT_HOOK_TABLES) == 64u32
     let h19 = hook_table_slice(img, 19u64)
     assert h19.len() == 2u64 && std.bytes.load_u16_le(h19, 0u64) == 7u16
     assert hook_table_slice(img, 20u64).len() == 0u64
+    let h63 = hook_table_slice(img, 63u64)
+    assert h63.len() == 4u64
+    assert std.bytes.load_u16_le(h63, 0u64) == 13u16
+    assert std.bytes.load_u16_le(h63, 2u64) == 101u16
+    assert hook_table_slice(img, 64u64).len() == 0u64
 }
 
 test "clot digest matches one-shot blake3 and detects bit flips" {
@@ -1544,6 +1625,196 @@ test "clot edge cases empty records overflow slack and replacement" {
     img[mod_off + 3u64] = 255u8
     img[mod_off + 4u64] = 4u8
     assert mod_id_slice(img, 0u32).len() == 0u64
+}
+
+priv fn patch_u32_le(mut img: [u8], off: u64, v: u32) {
+    img[off] = (v & 255u32).to_u8()
+    img[off + 1u64] = ((v >> 8u32) & 255u32).to_u8()
+    img[off + 2u64] = ((v >> 16u32) & 255u32).to_u8()
+    img[off + 3u64] = ((v >> 24u32) & 255u32).to_u8()
+}
+
+priv fn reseal_clot_digest(mut img: [u8]) {
+    let total = std.bytes.load_u64_le(img, 16u64)
+    let digest: [u8; 32] = compute_digest(img, total)
+    let i: u64 = 0u64
+    while i < DIGEST_LEN {
+        img[DIGEST_OFF + i] = digest[i]
+        i += 1u64
+    }
+}
+
+priv fn make_raw_hook_clot(table_count: u32, payload_slot: u64, mod_id: u16) -> Vec<u8> {
+    let tc = table_count.to_u64()
+    let hdr_bytes = tc * HOOK_DESC_BYTES
+    let sec_len = hdr_bytes + 2u64
+    let out = std.bytes.Bytes.zeroed(HEADER_AND_DIR_BYTES)
+    let hook_off = out.len()
+    let i: u64 = 0u64
+    while i < tc {
+        if i == payload_slot {
+            out.push_u32_le(hdr_bytes.to_u32())
+            out.push_u32_le(1u32)
+        } else {
+            out.push_u32_le(hdr_bytes.to_u32())
+            out.push_u32_le(0u32)
+        }
+        i += 1u64
+    }
+    out.push_u16_le(mod_id)
+    pad_to_64(mut out)
+    let total = out.len()
+    out.copy_from_str(0u64, CLOT_MAGIC, 0u64, 8u64)
+    out.put_u32_le(8u64, CLOT_FORMAT_VERSION)
+    out.put_u32_le(12u64, CLOT_FLAGS_LE_ALIGN64)
+    out.put_u64_le(16u64, total)
+    out.put_u32_le(24u64, 0u32)
+    out.put_u32_le(28u64, CANONICAL_SECTIONS)
+    let base = HEADER_BYTES + SECT_HOOK_TABLES * DIR_ENTRY_BYTES
+    out.put_u32_le(base, (hook_off >> ALIGN_SHIFT).to_u32())
+    out.put_u32_le(base + 4u64, table_count)
+    out.put_u64_le(base + 8u64, sec_len)
+    let vec = std.bytes.Bytes.into_vec(move out)
+    reseal_clot_digest(mut vec.view_of_mut())
+    vec
+}
+
+test "clot extension slots 10 to 15 alignment replace clear and digest" {
+    assert SECT_CONTENT_DEFS == 10u64
+    assert SECT_RECIPE_GRAPH == 11u64
+    assert SECT_MODELS_PACK == 12u64
+    assert SECT_LOCALIZATION == 13u64
+    assert SECT_ENTITIES_COMBAT == 14u64
+    assert SECT_WORLDGEN_DIMS == 15u64
+    assert HOOK_TABLE_COUNT == 64u64
+    assert HOOK_HEADER_BYTES == HOOK_TABLE_COUNT * HOOK_DESC_BYTES
+
+    let b = ClotBuilder.new()
+    let _ = b.add_mod("marrow:core", "1.0.0", 2u8, 1u64, 1u64)
+    let p10: [u8; 5] = [0x4Du8, 0x43u8, 0x44u8, 0x46u8, 1u8]
+    let p11_old: [u8; 2] = [0xAAu8, 0xBBu8]
+    let p11: [u8; 63] = [0x11u8; 63]
+    let p12: [u8; 64] = [0x22u8; 64]
+    let p13: [u8; 65] = [0x33u8; 65]
+    let p14: [u8; 1] = [0x44u8]
+    let p15: [u8; 17] = [0x55u8; 17]
+
+    // Out-of-range slots (< 10 or >= 16) are ignored without overwriting dedicated slots.
+    b.set_section_bytes(0u64, 99u32, p14)
+    b.set_section_bytes(9u64, 99u32, p14)
+    b.set_section_bytes(16u64, 99u32, p14)
+    b.set_section_bytes(99u64, 99u32, p14)
+
+    b.set_section_bytes(SECT_CONTENT_DEFS, 10u32, p10)
+    b.set_section_bytes(SECT_RECIPE_GRAPH, 1u32, p11_old)
+    b.set_section_bytes(SECT_RECIPE_GRAPH, 11u32, p11)
+    b.set_section_bytes(SECT_MODELS_PACK, 12u32, p12)
+    b.set_section_bytes(SECT_LOCALIZATION, 13u32, p13)
+    b.set_section_bytes(SECT_ENTITIES_COMBAT, 14u32, p14)
+    b.set_section_bytes(SECT_WORLDGEN_DIMS, 15u32, p15)
+
+    let img = b.finish()
+    assert (img.len() & 63u64) == 0u64
+    assert verify_header(img).is_ok()
+    assert verify_digest(img).is_ok()
+    assert std.bytes.load_u32_le(img, 28u64) == 16u32
+    assert mod_count(img) == 1u32
+    assert section_elem_count(img, SECT_MOD_TABLE) == 1u32
+
+    assert section_elem_count(img, SECT_CONTENT_DEFS) == 10u32
+    assert std.bytes.eq(section_slice(img, SECT_CONTENT_DEFS), p10)
+    assert section_elem_count(img, SECT_RECIPE_GRAPH) == 11u32
+    assert std.bytes.eq(section_slice(img, SECT_RECIPE_GRAPH), p11)
+    assert section_elem_count(img, SECT_MODELS_PACK) == 12u32
+    assert std.bytes.eq(section_slice(img, SECT_MODELS_PACK), p12)
+    assert section_elem_count(img, SECT_LOCALIZATION) == 13u32
+    assert std.bytes.eq(section_slice(img, SECT_LOCALIZATION), p13)
+    assert section_elem_count(img, SECT_ENTITIES_COMBAT) == 14u32
+    assert std.bytes.eq(section_slice(img, SECT_ENTITIES_COMBAT), p14)
+    assert section_elem_count(img, SECT_WORLDGEN_DIMS) == 15u32
+    assert std.bytes.eq(section_slice(img, SECT_WORLDGEN_DIMS), p15)
+
+    // Every slot 10..15 starts strictly on a 64-byte boundary.
+    let s: u64 = SECT_CONTENT_DEFS
+    while s < MAX_SECTIONS {
+        let base = HEADER_BYTES + s * DIR_ENTRY_BYTES
+        let off = std.bytes.load_u32_le(img, base).to_u64() << ALIGN_SHIFT
+        assert off >= HEADER_AND_DIR_BYTES
+        assert (off & 63u64) == 0u64
+        s += 1u64
+    }
+
+    // Bit-flip inside slot 15 fails BLAKE3-256 verification.
+    let slot15_off = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_WORLDGEN_DIMS * DIR_ENTRY_BYTES).to_u64() << ALIGN_SHIFT
+    img[slot15_off] = img[slot15_off] ^ 0x80u8
+    assert verify_digest(img) is .Err(ed) && ed == ClotError.DigestMismatch
+    img[slot15_off] = img[slot15_off] ^ 0x80u8
+
+    // Clearing slot 15 drops section_count back down; clearing all drops it to 10.
+    let b2 = ClotBuilder.new()
+    let empty: [u8; 0] = []
+    b2.set_section_bytes(SECT_CONTENT_DEFS, 3u32, p10)
+    b2.set_section_bytes(SECT_WORLDGEN_DIMS, 9u32, p15)
+    b2.set_section_bytes(SECT_WORLDGEN_DIMS, 9u32, empty)
+    let img2 = b2.finish()
+    assert verify_digest(img2).is_ok()
+    assert std.bytes.load_u32_le(img2, 28u64) == 11u32
+    assert section_elem_count(img2, SECT_CONTENT_DEFS) == 3u32
+    assert section_slice(img2, SECT_WORLDGEN_DIMS).len() == 0u64
+    assert section_elem_count(img2, SECT_WORLDGEN_DIMS) == 0u32
+
+    let b3 = ClotBuilder.new()
+    b3.set_section_bytes(SECT_CONTENT_DEFS, 3u32, p10)
+    b3.set_section_bytes(SECT_CONTENT_DEFS, 0u32, empty)
+    let img3 = b3.finish()
+    assert verify_digest(img3).is_ok()
+    assert std.bytes.load_u32_le(img3, 28u64) == 10u32
+    assert img3.len() == HEADER_AND_DIR_BYTES
+}
+
+test "clot verify_header accepts section_count 10 to 16 and rejects outside" {
+    let img = ClotBuilder.new().finish()
+    let sc: u32 = 10u32
+    while sc <= 16u32 {
+        patch_u32_le(mut img.view_of_mut(), 28u64, sc)
+        reseal_clot_digest(mut img.view_of_mut())
+        assert verify_header(img).is_ok()
+        assert verify_digest(img).is_ok()
+        sc += 1u32
+    }
+    let bad_counts: [u32; 5] = [0u32, 1u32, 9u32, 17u32, 255u32]
+    for bc in bad_counts {
+        patch_u32_le(mut img.view_of_mut(), 28u64, bc)
+        assert verify_header(img) is .Err(eb) && eb == ClotError.SectionOutOfBounds
+    }
+}
+
+test "clot hook_table_slice supports 20 to 64 hook tables and rejects invalid counts" {
+    // Legacy Wave 1-4 20-slot hook table (160 B descriptor header).
+    let leg20 = make_raw_hook_clot(20u32, 19u64, 0x1234u16)
+    assert verify_digest(leg20).is_ok()
+    let s19 = hook_table_slice(leg20, 19u64)
+    assert s19.len() == 2u64 && std.bytes.load_u16_le(s19, 0u64) == 0x1234u16
+    assert hook_table_slice(leg20, 0u64).len() == 0u64
+    assert hook_table_slice(leg20, 20u64).len() == 0u64
+
+    // Intermediate 32-slot hook table (256 B descriptor header).
+    let mid32 = make_raw_hook_clot(32u32, 31u64, 0xBEEFu16)
+    assert verify_digest(mid32).is_ok()
+    let s31 = hook_table_slice(mid32, 31u64)
+    assert s31.len() == 2u64 && std.bytes.load_u16_le(s31, 0u64) == 0xBEEFu16
+    assert hook_table_slice(mid32, 32u64).len() == 0u64
+
+    // Invalid table counts (< 20 or > 64) return empty slices safely.
+    let bad19 = make_raw_hook_clot(19u32, 0u64, 1u16)
+    assert hook_table_slice(bad19, 0u64).len() == 0u64
+    let bad65 = make_raw_hook_clot(65u32, 0u64, 1u16)
+    assert hook_table_slice(bad65, 0u64).len() == 0u64
+
+    // Corrupt descriptor pointing inside header (off < table_count * 8) returns empty safely.
+    let hook_off = std.bytes.load_u32_le(mid32, HEADER_BYTES + SECT_HOOK_TABLES * DIR_ENTRY_BYTES).to_u64() << ALIGN_SHIFT
+    patch_u32_le(mut mid32.view_of_mut(), hook_off + 31u64 * 8u64, 16u32)
+    assert hook_table_slice(mid32, 31u64).len() == 0u64
 }
 
 test "clot reader functions allocate zero heap bytes" {
