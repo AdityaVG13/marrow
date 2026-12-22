@@ -1911,6 +1911,33 @@ public final class VirtualPackV2 {
                 }
             }
 
+            if (isExtendedLegacyTextureEnabled() && !clientMap.isEmpty()) {
+                for (Map.Entry<String, TreeSet<String>> nsEntry : clientMap.entrySet()) {
+                    String ns = nsEntry.getKey();
+                    TreeSet<String> rels = nsEntry.getValue();
+                    List<String> extraSidecars = null;
+                    for (String rel : rels) {
+                        if (!isLegacyPluralTexturePng(rel)) {
+                            continue;
+                        }
+                        String sidecar = rel + SFX_MCMETA;
+                        if (rels.contains(sidecar)) {
+                            continue;
+                        }
+                        LegacyTextureHit target = resolveLegacyTextureTarget(pub, ns, rel);
+                        if (legacyTextureHitExists(target, true)) {
+                            if (extraSidecars == null) {
+                                extraSidecars = new ArrayList<String>();
+                            }
+                            extraSidecars.add(sidecar);
+                        }
+                    }
+                    if (extraSidecars != null) {
+                        rels.addAll(extraSidecars);
+                    }
+                }
+            }
+
             built = new IndexSnapshot(
                 pub,
                 Collections.unmodifiableSet(new LinkedHashSet<String>(clientNs)),

@@ -97,6 +97,11 @@ public final class SoundCommandQueue {
     public static final int AL_FALSE = 0;
     public static final int AL_TRUE = 1;
     public static final int AL_NO_ERROR = 0;
+    public static final int AL_INVALID_NAME = 0xA001;
+    public static final int AL_INVALID_ENUM = 0xA002;
+    public static final int AL_INVALID_VALUE = 0xA003;
+    public static final int AL_INVALID_OPERATION = 0xA004;
+    public static final int AL_OUT_OF_MEMORY = 0xA005;
     public static final int AL_SOURCE_RELATIVE = 0x0202;
     public static final int AL_PITCH = 0x1003;
     public static final int AL_POSITION = 0x1004;
@@ -776,9 +781,17 @@ public final class SoundCommandQueue {
         private final List<SourceSlot> slots;
         private final Map<Long, SourceSlot> voiceToSlot = new HashMap<Long, SourceSlot>();
         private final LinkedHashMap<Long, Integer> bufferCache;
+        private static final int MAX_AL_ERROR_DRAIN = 8;
+
+        private static final class DecodeGeneration {
+            long epoch;
+            int waiters;
+        }
+
         private final Set<Integer> pendingDeleteBuffers = new LinkedHashSet<Integer>();
+        private final Set<Integer> failedDeletesThisCall = new HashSet<Integer>();
+        private final Map<Long, DecodeGeneration> activeDecodes = new HashMap<Long, DecodeGeneration>();
         private long useSeq;
-        private long bufferEpoch;
         private long evictedCount;
         private long reclaimedCount;
         private boolean shutdown;
@@ -886,9 +899,35 @@ public final class SoundCommandQueue {
             }
         }
 
-        long bufferEpoch() {
+        long beginDecode(long assetHash) {
             synchronized (lock) {
-                return bufferEpoch;
+                if (shutdown) {
+                    return -1L;
+                }
+                Long key = Long.valueOf(assetHash);
+                DecodeGeneration gen = activeDecodes.get(key);
+                if (gen == null) {
+                    gen = new DecodeGeneration();
+                    activeDecodes.put(key, gen);
+                }
+                gen.waiters++;
+                return gen.epoch;
+            }
+        }
+
+        void endDecode(long assetHash) {
+            synchronized (lock) {
+                if (shutdown) {
+                    return;
+                }
+                Long key = Long.valueOf(assetHash);
+                DecodeGeneration gen = activeDecodes.get(key);
+                if (gen != null) {
+                    gen.waiters--;
+                    if (gen.waiters <= 0) {
+                        activeDecodes.remove(key);
+                    }
+                }
             }
         }
 
@@ -897,8 +936,12 @@ public final class SoundCommandQueue {
                 if (shutdown) {
                     return false;
                 }
-                bufferEpoch++;
-                Integer removed = bufferCache.remove(Long.valueOf(assetHash));
+                Long key = Long.valueOf(assetHash);
+                DecodeGeneration gen = activeDecodes.get(key);
+                if (gen != null) {
+                    gen.epoch++;
+                }
+                Integer removed = bufferCache.remove(key);
                 if (removed == null) {
                     return false;
                 }
@@ -918,7 +961,24 @@ public final class SoundCommandQueue {
                 if (shutdown) {
                     return 0;
                 }
-                bufferEpoch++;
+                if (!activeDecodes.isEmpty()) {
+                    if (assetHashes instanceof Set<?> && activeDecodes.size() < assetHashes.size()) {
+                        for (Map.Entry<Long, DecodeGeneration> entry : activeDecodes.entrySet()) {
+                            if (assetHashes.contains(entry.getKey())) {
+                                entry.getValue().epoch++;
+                            }
+                        }
+                    } else {
+                        for (Long key : assetHashes) {
+                            if (key != null) {
+                                DecodeGeneration gen = activeDecodes.get(key);
+                                if (gen != null) {
+                                    gen.epoch++;
+                                }
+                            }
+                        }
+                    }
+                }
                 if (bufferCache.isEmpty()) {
                     return 0;
                 }
@@ -1099,8 +1159,11 @@ public final class SoundCommandQueue {
                 if (requireCached && !bufferCache.containsKey(Long.valueOf(cmd.soundHash))) {
                     return null;
                 }
-                if (checkEpoch && bufferEpoch != expectedEpoch) {
-                    return null;
+                if (checkEpoch) {
+                    DecodeGeneration gen = activeDecodes.get(Long.valueOf(cmd.soundHash));
+                    if (gen == null || gen.epoch != expectedEpoch) {
+                        return null;
+                    }
                 }
                 try {
                     reclaimStoppedLocked();
@@ -1160,6 +1223,10 @@ public final class SoundCommandQueue {
                     logError(diag, "SOUND_AL_PLAY_FAILED",
                             "OpenAL play failed for asset=0x" + Long.toHexString(cmd.soundHash) + ": " + t);
                     return DispatchResult.FAILED;
+                } finally {
+                    if (!failedDeletesThisCall.isEmpty()) {
+                        failedDeletesThisCall.clear();
+                    }
                 }
             }
         }
@@ -1173,6 +1240,8 @@ public final class SoundCommandQueue {
         public void shutdown() {
             synchronized (lock) {
                 shutdown = true;
+                activeDecodes.clear();
+                failedDeletesThisCall.clear();
                 if (slots.isEmpty() && bufferCache.isEmpty() && pendingDeleteBuffers.isEmpty()) {
                     voiceToSlot.clear();
                     return;
@@ -1229,16 +1298,64 @@ public final class SoundCommandQueue {
         }
 
         private boolean deleteBufferSafely(int bufId) {
+            String code = shutdown ? "SOUND_AL_SHUTDOWN_FAILED" : "SOUND_AL_DELETE_BUFFER_FAILED";
             try {
+                if (!drainPriorAlErrorsLocked(bufId)) {
+                    if (shutdown) {
+                        backend.deleteBuffer(bufId);
+                    }
+                    return false;
+                }
                 backend.deleteBuffer(bufId);
+                int err = backend.getError();
+                if (err == AL_NO_ERROR) {
+                    return true;
+                }
+                if (isRetryableDeleteError(err)) {
+                    logWarn(diag, code, "alDeleteBuffers(" + bufId + ") returned retryable AL error 0x"
+                            + Integer.toHexString(err));
+                    return false;
+                }
+                logWarn(diag, code, "alDeleteBuffers(" + bufId + ") returned non-retryable AL error 0x"
+                        + Integer.toHexString(err) + "; dropping buffer ID");
                 return true;
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
                 }
-                String code = shutdown ? "SOUND_AL_SHUTDOWN_FAILED" : "SOUND_AL_DELETE_BUFFER_FAILED";
                 logWarn(diag, code, "alDeleteBuffers(" + bufId + ") failed: " + t);
                 return false;
+            }
+        }
+
+        private boolean drainPriorAlErrorsLocked(int bufId) {
+            int err = backend.getError();
+            if (err == AL_NO_ERROR) {
+                return true;
+            }
+            String priorCode = shutdown ? "SOUND_AL_SHUTDOWN_FAILED" : "SOUND_AL_ERROR";
+            for (int i = 0; i < MAX_AL_ERROR_DRAIN; i++) {
+                logWarn(diag, priorCode, "Clearing prior AL error 0x" + Integer.toHexString(err)
+                        + " before alDeleteBuffers(" + bufId + ")");
+                err = backend.getError();
+                if (err == AL_NO_ERROR) {
+                    return true;
+                }
+            }
+            logWarn(diag, priorCode, "Prior AL error 0x" + Integer.toHexString(err)
+                    + " persisted before alDeleteBuffers(" + bufId + ")");
+            return false;
+        }
+
+        private static boolean isRetryableDeleteError(int err) {
+            return err != AL_INVALID_NAME && err != AL_INVALID_ENUM && err != AL_INVALID_VALUE;
+        }
+
+        private void deleteBufferOrDeferLocked(int bufId) {
+            if (!deleteBufferSafely(bufId)) {
+                Integer boxed = Integer.valueOf(bufId);
+                pendingDeleteBuffers.add(boxed);
+                failedDeletesThisCall.add(boxed);
             }
         }
 
@@ -1345,7 +1462,7 @@ public final class SoundCommandQueue {
                 if (isBufferAttachedLocked(evictedBuf)) {
                     pendingDeleteBuffers.add(Integer.valueOf(evictedBuf));
                 } else {
-                    backend.deleteBuffer(evictedBuf);
+                    deleteBufferOrDeferLocked(evictedBuf);
                 }
             }
             int bufId = backend.genBuffer();
@@ -1360,14 +1477,14 @@ public final class SoundCommandQueue {
                     logError(diag, "SOUND_AL_BUFFER_ERROR",
                             "AL error 0x" + Integer.toHexString(err)
                                     + " uploading buffer for asset=0x" + Long.toHexString(assetHash));
-                    deleteBufferSafely(bufId);
+                    deleteBufferOrDeferLocked(bufId);
                     return 0;
                 }
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
                     throw (VirtualMachineError) t;
                 }
-                deleteBufferSafely(bufId);
+                deleteBufferOrDeferLocked(bufId);
                 logError(diag, "SOUND_AL_BUFFER_ERROR",
                         "alBufferData failed for asset=0x" + Long.toHexString(assetHash) + ": " + t);
                 return 0;
@@ -1392,7 +1509,11 @@ public final class SoundCommandQueue {
             }
             Iterator<Integer> it = pendingDeleteBuffers.iterator();
             while (it.hasNext()) {
-                int bufId = it.next().intValue();
+                Integer boxed = it.next();
+                if (failedDeletesThisCall.contains(boxed)) {
+                    continue;
+                }
+                int bufId = boxed.intValue();
                 if (!isBufferAttachedLocked(bufId) && deleteBufferSafely(bufId)) {
                     it.remove();
                 }
@@ -2014,7 +2135,7 @@ public final class SoundCommandQueue {
             if (soundId == null || soundId.isEmpty()) {
                 return;
             }
-            soundIdsByHash.put(Long.valueOf(Xxh64.hash(soundId)), soundId);
+            registerSoundId(Xxh64.hash(soundId), soundId);
         }
 
         /** Registers an explicit {@code soundHash -> soundId} mapping. */
@@ -2022,7 +2143,10 @@ public final class SoundCommandQueue {
             if (soundId == null || soundId.isEmpty()) {
                 return;
             }
-            soundIdsByHash.put(Long.valueOf(soundHash), soundId);
+            String previous = soundIdsByHash.put(Long.valueOf(soundHash), soundId);
+            if (openAlPool != null && !soundId.equals(previous)) {
+                openAlPool.invalidateBuffer(soundHash);
+            }
         }
 
         /** Registers a collection of sound event or asset IDs. */
@@ -2401,14 +2525,18 @@ public final class SoundCommandQueue {
                 if (cached != null) {
                     return cached;
                 }
-                long epoch = openAlPool.bufferEpoch();
-                PcmAudio pcm = resolvePcmAudio(cmd.soundHash);
-                if (pcm == null) {
-                    return DispatchResult.FAILED;
-                }
-                DispatchResult played = openAlPool.playIfEpochMatches(cmd, pcm, epoch);
-                if (played != null) {
-                    return played;
+                long epoch = openAlPool.beginDecode(cmd.soundHash);
+                try {
+                    PcmAudio pcm = resolvePcmAudio(cmd.soundHash);
+                    if (pcm == null) {
+                        return DispatchResult.FAILED;
+                    }
+                    DispatchResult played = openAlPool.playIfEpochMatches(cmd, pcm, epoch);
+                    if (played != null) {
+                        return played;
+                    }
+                } finally {
+                    openAlPool.endDecode(cmd.soundHash);
                 }
             }
             logWarn(diag, "SOUND_OGG_RETRY_EXHAUSTED",
@@ -2427,8 +2555,8 @@ public final class SoundCommandQueue {
             if (resolver != null) {
                 String resolved = resolver.resolveSoundId(soundHash);
                 if (resolved != null && !resolved.isEmpty()) {
-                    soundIdsByHash.putIfAbsent(key, resolved);
-                    return resolved;
+                    String existing = soundIdsByHash.putIfAbsent(key, resolved);
+                    return existing != null ? existing : resolved;
                 }
             }
             if (soundManager != null && mcBackend != null && !mcSoundIndexLoaded) {

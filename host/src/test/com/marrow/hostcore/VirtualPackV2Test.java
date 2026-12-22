@@ -6292,6 +6292,72 @@ public final class VirtualPackV2Test {
         });
         checkEq("s1-gem-png", crossListed21.get("textures/items/gem.png"), "1.21.1 listResources keeps slot1 plural gem png");
         checkEq("s1-gem-meta", crossListed21.get("textures/items/gem.png.mcmeta"), "1.21.1 listResources keeps slot1 plural gem meta");
+
+        // When slot 1 has only the plural PNG (no plural .mcmeta) and slot 0 supplies the
+        // winning singular PNG plus .mcmeta, 1.7.10 listings include the plural sidecar key.
+        VfsSection singMetaSlot0 = buildVfs(
+            entry("assets/demo/textures/item/gem.png", "s0-gem-png"),
+            entry("assets/demo/textures/item/gem.png.mcmeta", "s0-gem-meta"),
+            entry("assets/demo/textures/block/ore.png", "s0-ore-png"),
+            entry("assets/demo/textures/block/ore.png.mcmeta", "s0-ore-meta"),
+            entry("assets/demo/textures/item/only_sing.png", "s0-only-png"),
+            entry("assets/demo/textures/item/only_sing.png.mcmeta", "s0-only-meta"),
+            entry("assets/demo/textures/items/gem_static.png", "s0-static-png"),
+            entry("assets/demo/textures/item/gem_static.png", "s0-static-sing-png"),
+            entry("assets/demo/textures/item/gem_static.png.mcmeta", "s0-static-sing-meta"),
+            entry("demo:textures/item/colon.png", "s0-colon-png"),
+            entry("demo:textures/item/colon.png.mcmeta", "s0-colon-meta")
+        );
+        VfsSection plurOnlySlot1 = buildVfs(
+            entry("assets/demo/textures/items/gem.png", "s1-gem-png"),
+            entry("assets/demo/textures/blocks/ore.png", "s1-ore-png"),
+            entry("assets/demo/textures/items/colon.png", "s1-colon-png")
+        );
+        VirtualPackV2 vp17Sidecar = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17Sidecar.mountSlot(0, singMetaSlot0.vfs, singMetaSlot0.arena);
+        vp17Sidecar.mountSlot(1, plurOnlySlot1.vfs, plurOnlySlot1.arena);
+
+        final Map<String, String> itemsListed17 = new LinkedHashMap<String, String>();
+        vp17Sidecar.listResources(false, "demo", "textures/items/", new BiConsumer<String, byte[]>() {
+            @Override public void accept(String rel, byte[] data) {
+                itemsListed17.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq("s0-gem-png", itemsListed17.get("textures/items/gem.png"), "1.7.10 plural-only listing emits slot0 gem png");
+        checkEq("s0-gem-meta", itemsListed17.get("textures/items/gem.png.mcmeta"), "1.7.10 plural-only listing emits slot0 gem meta");
+        checkEq("s0-colon-png", itemsListed17.get("textures/items/colon.png"), "1.7.10 plural-only listing emits slot0 colon png");
+        checkEq("s0-colon-meta", itemsListed17.get("textures/items/colon.png.mcmeta"), "1.7.10 plural-only listing emits slot0 colon meta");
+        checkEq("s0-static-png", itemsListed17.get("textures/items/gem_static.png"), "1.7.10 plural in slot0 wins over singular");
+        check(!itemsListed17.containsKey("textures/items/gem_static.png.mcmeta"), "1.7.10 static plural in slot0 does not expose singular meta");
+        check(!itemsListed17.containsKey("textures/items/only_sing.png.mcmeta"), "1.7.10 unindexed singular PNG does not synthesize plural meta");
+        checkEq(new ArrayList<String>(itemsListed17.keySet()), vp17Sidecar.listPaths(false, "demo", "textures/items/"),
+            "1.7.10 plural-only items listPaths matches listResources keys");
+        checkEq(Collections.singletonList("textures/items/gem.png.mcmeta"),
+            vp17Sidecar.listPaths(false, "demo", "textures/items/gem.png.mcmeta"),
+            "1.7.10 exact listPaths finds winning singular sidecar under plural key");
+
+        final Map<String, String> blocksListed17 = new LinkedHashMap<String, String>();
+        vp17Sidecar.listResources(false, "demo", "textures/blocks/", new BiConsumer<String, byte[]>() {
+            @Override public void accept(String rel, byte[] data) {
+                blocksListed17.put(rel, new String(data, StandardCharsets.UTF_8));
+            }
+        });
+        checkEq("s0-ore-png", blocksListed17.get("textures/blocks/ore.png"), "1.7.10 plural-only listing emits slot0 ore png");
+        checkEq("s0-ore-meta", blocksListed17.get("textures/blocks/ore.png.mcmeta"), "1.7.10 plural-only listing emits slot0 ore meta");
+        checkEq(new ArrayList<String>(blocksListed17.keySet()), vp17Sidecar.listPaths(false, "demo", "textures/blocks/"),
+            "1.7.10 plural-only blocks listPaths matches listResources keys");
+
+        VirtualPackV2 vp17NoFallback = new VirtualPackV2(HostAbi.MC_1_7_10, "test", false);
+        vp17NoFallback.mountSlot(0, singMetaSlot0.vfs, singMetaSlot0.arena);
+        vp17NoFallback.mountSlot(1, plurOnlySlot1.vfs, plurOnlySlot1.arena);
+        check(!vp17NoFallback.listPaths(false, "demo", "textures/items/").contains("textures/items/gem.png.mcmeta"),
+            "1.7.10 with legacyPluralFallback disabled does not add plural sidecar");
+
+        VirtualPackV2 vp21Sidecar = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21Sidecar.mountSlot(0, singMetaSlot0.vfs, singMetaSlot0.arena);
+        vp21Sidecar.mountSlot(1, plurOnlySlot1.vfs, plurOnlySlot1.arena);
+        check(!vp21Sidecar.listPaths(false, "demo", "textures/items/").contains("textures/items/gem.png.mcmeta"),
+            "1.21.1 does not add plural sidecar for slot1 plural PNG");
     }
 
     private static void checkEq(Object expected, Object actual, String msg) {
