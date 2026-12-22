@@ -820,8 +820,10 @@ pub fn pattern_tab_to_recipe_kind(tab: RsPatternTab) -> (craft.RecipeKind, u32) 
 /// with optional guaranteed `byproducts` (such as empty buckets) into `world.recipes` and rebuilds
 /// the lookup index.
 ///
-/// Validates non-zero unique `recipe_id`, non-empty inputs/outputs, exact 1-input 1-output for
-/// `Stonecutter`, and `2..=3` inputs (base+addition or template+base+addition) for `Smithing`.
+/// Validates non-zero unique `recipe_id`, non-empty inputs/outputs within
+/// `craft.RECIPE_MAX_ENTRIES`, exact 1-input 1-output for `Stonecutter`, `2..=3` inputs
+/// (base+addition or template+base+addition) for `Smithing`, and `RecipeIndex` pool capacity.
+/// Returns `.None` without rebuilding `world.recipes` when validation or insertion fails.
 pub fn encode_pattern_tab(
     mut world: RsWorld,
     recipe_id: u32,
@@ -831,11 +833,33 @@ pub fn encode_pattern_tab(
     byproducts: [craft.Output],
     name: str,
 ) -> Option<u32> {
+    rac_encode_pattern_tab_with_limit(
+        mut world,
+        recipe_id,
+        tab,
+        inputs,
+        outputs,
+        byproducts,
+        name,
+        0xFFFF_FFFFu64,
+    )
+}
+
+priv fn rac_encode_pattern_tab_with_limit(
+    mut world: RsWorld,
+    recipe_id: u32,
+    tab: RsPatternTab,
+    inputs: [craft.Ingredient],
+    outputs: [craft.Output],
+    byproducts: [craft.Output],
+    name: str,
+    max_pool: u64,
+) -> Option<u32> {
     if recipe_id == 0u32
         || inputs.len() == 0u64
         || outputs.len() == 0u64
-        || inputs.len() > 65_535u64
-        || outputs.len() > 65_535u64
+        || inputs.len() > craft.RECIPE_MAX_ENTRIES
+        || outputs.len() > craft.RECIPE_MAX_ENTRIES
     {
         return .None
     }
@@ -884,25 +908,37 @@ pub fn encode_pattern_tab(
             return .None
         }
         if bp.count > 0i64 {
-            if !resource.key_is_valid(resource.key_from_bits(bp.key)) || all_outs.len() >= 65_535u64 {
+            if !resource.key_is_valid(resource.key_from_bits(bp.key)) || all_outs.len() >= craft.RECIPE_MAX_ENTRIES {
                 return .None
             }
             all_outs.push(craft.Output.guaranteed(bp.key, bp.count))
         }
         i += 1u64
     }
-    let ridx: u32 = craft.RecipeIndex.add_recipe(
-        mut world.recipes,
-        recipe_id,
-        kind,
-        machine_type,
-        0u32,
-        0i64,
-        0i16,
-        inputs,
-        all_outs.view_of(),
-        name,
-    )
+    let ridx: u32 = if world.recipes.recipes.len() >= max_pool
+        || inputs.len() > max_pool
+        || world.recipes.ingredients.len() > max_pool - inputs.len()
+        || all_outs.len() > max_pool
+        || world.recipes.outputs.len() > max_pool - all_outs.len()
+    {
+        craft.RECIPE_INVALID_INDEX
+    } else {
+        craft.RecipeIndex.add_recipe(
+            mut world.recipes,
+            recipe_id,
+            kind,
+            machine_type,
+            0u32,
+            0i64,
+            0i16,
+            inputs,
+            all_outs.view_of(),
+            name,
+        )
+    }
+    if ridx == craft.RECIPE_INVALID_INDEX {
+        return .None
+    }
     craft.RecipeIndex.build(mut world.recipes)
     .Some(ridx)
 }
