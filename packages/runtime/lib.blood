@@ -1565,6 +1565,54 @@ priv fn rt_hide_status_len_for_hook(hook_bit: u64, frame_addr: u64) -> u32 needs
     cur
 }
 
+priv fn rt_decode_combat_info_from_frame(frame_bytes: [u8]) -> marrow.CombatEventInfo {
+    if frame_bytes.len() < wire.HF_COMBAT_LOOT_FLAGS + 1u64 {
+        return marrow.combat_event_info_empty()
+    }
+    let raw_dmg: f32 = wire.get_f32_le(frame_bytes, wire.HF_COMBAT_LOOT_IN_AMT)
+    marrow.CombatEventInfo {
+        attacker_id: wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_ACTOR),
+        target_id: wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_TARGET),
+        weapon_hash: wire.get_u64_le(frame_bytes, wire.HF_COMBAT_LOOT_HASH),
+        damage_in: if std.f32.is_finite(raw_dmg) { raw_dmg } else { 0.0f32 },
+        flags: frame_bytes[wire.HF_COMBAT_LOOT_FLAGS].to_u32(),
+    }
+}
+
+priv fn rt_set_bridge_combat_info(active: bool, info: marrow.CombatEventInfo) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    b.in_combat_damage = active
+    b.current_combat_info = if active { info } else { marrow.combat_event_info_empty() }
+    std.hot.box_put<HostBridge>(bh, move b)
+}
+
+priv fn rt_clear_combat_info_state() needs { RtC } {
+    rt_set_bridge_combat_info(false, marrow.combat_event_info_empty())
+}
+
+priv fn rt_hide_combat_info_for_hook(hook_bit: u64) -> (bool, marrow.CombatEventInfo) needs { RtC } {
+    if hook_bit == wire.HOOK_COMBAT_DAMAGE {
+        return (false, marrow.combat_event_info_empty())
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return (false, marrow.combat_event_info_empty())
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let was_active: bool = b.in_combat_damage
+    let prev_info: marrow.CombatEventInfo = b.current_combat_info
+    if was_active {
+        b.in_combat_damage = false
+        b.current_combat_info = marrow.combat_event_info_empty()
+    }
+    std.hot.box_put<HostBridge>(bh, move b)
+    (was_active, prev_info)
+}
+
 priv fn rt_clear_bridge_port_bus() needs { RtC } {
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
@@ -3311,7 +3359,9 @@ priv fn rt_sync_shadowed_bloodstream_cfg(
     }
     if zip_valid && raw_zip != core.shadow_bs_last_zip_cfg {
         core.shadow_bs_last_zip_cfg = raw_zip.clone()
-        let _changed_zip: bool = bloodstream.apply_host_zip_config(mut mods.bloodstream, raw_zip.clone())
+        if bloodstream.apply_host_zip_config(mut mods.bloodstream, raw_zip.clone()) && raw_zip.len() == 0u64 {
+            core.shadow_bs_last_pack_cfg = ""
+        }
     }
 
     let raw_pack: str = match b.config.lookup("bloodstream.pack") {
@@ -3388,7 +3438,11 @@ priv fn rt_dispatch_config_reload_with(mut core: RuntimeCore) needs { sys.SysC, 
     let q_before: u32 = core.loader.quarantined_count
     let mask_dirty: bool = false
     let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
+    let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_bit)
     defer {
+        if saved_combat.0 {
+            rt_set_bridge_combat_info(true, saved_combat.1)
+        }
         if saved_status_len != 0u32 && frame_addr != 0u64 {
             raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
         }
@@ -3528,7 +3582,11 @@ priv fn dispatch_dynamic_mods_with(
     hook_bit: u64,
 ) -> u32 needs { sys.SysC, std.sys.Clock, RtC, ReloadDyn } {
     let saved_status_len: u32 = rt_hide_status_len_for_hook(hook_bit, frame_addr)
+    let saved_combat: (bool, marrow.CombatEventInfo) = rt_hide_combat_info_for_hook(hook_bit)
     defer {
+        if saved_combat.0 {
+            rt_set_bridge_combat_info(true, saved_combat.1)
+        }
         if saved_status_len != 0u32 && frame_addr != 0u64 {
             raw_write_u32(frame_addr + wire.HF_STATUS_LEN, saved_status_len)
         }
@@ -6029,6 +6087,8 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     b.partial_tick = 0.0f32
     b.current_event = marrow.event_context_empty()
     b.current_command_text = ""
+    b.in_combat_damage = false
+    b.current_combat_info = marrow.combat_event_info_empty()
     b.screen_open = false
     b.active_screen_id = 0u32
     b.mods = default_mod_metas()
@@ -6606,6 +6666,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             ui.set_frame_time_ms(mut ctx_begin, wall_time_ns / 1_000_000u64)
             ui.set_right_click(mut ctx_begin, mrclicked)
             ui.set_shift_down(mut ctx_begin, shift_down)
+            ui.set_input_ext(mut ctx_begin, 0.0f32, (core.key_mods & marrow.MOD_CTRL) != 0u8, (core.key_mods & marrow.MOD_ALT) != 0u8)
+            let tci: u64 = 0u64
+            while tci < core.typed_chars.len() {
+                ui.push_char_input(mut ctx_begin, core.typed_chars[tci])
+                tci += 1u64
+            }
             std.hot.box_put<ui.UiContext>(uh, move ctx_begin)
 
             sync_bridge_from_core(mut core, false, false, frame_addr)
@@ -6847,14 +6913,24 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
     } else if rt_is_frame_event_hook(hook_bit) {
         let frame_player: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_LOCAL_PLAYER_ENTITY)
         let ev_ctx: marrow.EventContext = rt_event_from_frame(core.frame.bytes, hook_bit, frame_player)
+        let is_combat_damage: bool = hook_bit == wire.HOOK_COMBAT_DAMAGE
         if has_subscribed_dyn_mods_with(core, hook_bit) {
             sync_bridge_from_core(mut core, true, false, frame_addr)
             rt_set_bridge_current_event(ev_ctx)
+            if is_combat_damage {
+                rt_set_bridge_combat_info(true, rt_decode_combat_info_from_frame(core.frame.bytes))
+            }
             out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
+            if is_combat_damage {
+                rt_clear_combat_info_state()
+            }
             rt_set_bridge_current_event(marrow.event_context_empty())
             out_flags = out_flags | flush_bridge_outputs(mut core, mut mods, frame_addr)
         } else {
             rt_set_bridge_current_event(ev_ctx)
+            if is_combat_damage {
+                rt_clear_combat_info_state()
+            }
             rt_set_bridge_current_event(marrow.event_context_empty())
         }
         dyn_dispatched = true

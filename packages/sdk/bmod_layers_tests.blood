@@ -182,6 +182,7 @@ priv fn mock_dispatch(
             mock_write_vec(lm, enc.view_of(), mut out)
         },
         0x0011u32 => abi_vtable.SVC_ERR_OK,
+        0x0012u32 => { let _ = encode_combat_event_info(mut out, sample_combat_event_info()); mock_finish(lm, COMBAT_EVENT_INFO_WIRE_BYTES) },
 
         // 1: Input
         0x0101u32 => {
@@ -668,6 +669,16 @@ priv fn sample_camera_pose() -> CameraPose {
     }
 }
 
+priv fn sample_combat_event_info() -> CombatEventInfo {
+    CombatEventInfo {
+        attacker_id: 0x0000_0001_0000_002Au64
+        target_id: 0x0000_0002_0000_2329u64
+        weapon_hash: 0xDEAD_BEEF_CAFE_0007u64
+        damage_in: 11.5f32
+        flags: 0x0000_00A5u32
+    }
+}
+
 priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>, len_mode: bool) -> bool {
     std.sync.Shared.with_mutex<MockInvokerState, ()>(s, |mut st: MockInvokerState| {
         st.calls.clear()
@@ -732,6 +743,7 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
             assert Core.camera_pose() == sample_camera_pose()
             assert Core.command_text() == "ember wisp"
             Core.cancel_event()
+            assert Core.combat_info() == sample_combat_event_info()
 
             // 1: Input (6)
             assert Input.key_down(KEY_SPACE)
@@ -917,9 +929,9 @@ priv fn run_all_118_methods(s: std.sync.Shared<std.sync.Mutex<MockInvokerState>>
         }
     }
 
-    // Verify all 121 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
+    // Verify all 122 distinct opcodes ran and every call forwarded `ctx` + valid `(svc_id, op)`.
     let ok: bool = std.sync.Shared.with_mutex<MockInvokerState, bool>(s, |mut st: MockInvokerState| -> bool {
-        if st.calls.len() != 121u64 {
+        if st.calls.len() != 122u64 {
             return false
         }
         let i: u64 = 0u64
@@ -998,6 +1010,7 @@ test "bmod_layers_reject_ungranted_and_unbound_without_calling_trampoline" {
                         assert Core.camera_pose() == camera_pose_empty()
                         assert Core.command_text() == ""
                         Core.cancel_event()
+                        assert Core.combat_info() == combat_event_info_empty()
                     },
                     1u32 => {
                         assert !Input.key_down(KEY_SPACE)
@@ -1168,6 +1181,7 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
             assert Core.gui_screen_id() == 0u32
             assert Core.camera_pose() == camera_pose_empty()
             assert Core.command_text() == ""
+            assert Core.combat_info() == combat_event_info_empty()
             let tpp: Vec3d = WorldRead.player_pos()
             assert tpp.x == 0.0f64 && tpp.y == 0.0f64 && tpp.z == 0.0f64
             assert WorldRead.player_dim() == 0i32
@@ -1406,6 +1420,19 @@ test "bmod_layers_wire_codecs_round_trip" {
     assert decode_camera_pose(cp_buf) == .Some(cp_s)
     assert !encode_camera_pose(mut tiny, cp_s) && decode_camera_pose(cp_buf[0u64..47u64]).is_none()
 
+    assert std.mem.size_of<CombatEventInfo>() == 32u64
+    assert std.mem.size_of<CombatEventInfo>() == COMBAT_EVENT_INFO_WIRE_BYTES
+    let ci_s: CombatEventInfo = sample_combat_event_info()
+    let ci_buf: [u8; 32] = [0xFFu8; 32]
+    assert encode_combat_event_info(mut ci_buf, ci_s)
+    assert wire.get_u64_le(ci_buf, 0u64) == ci_s.attacker_id
+    assert wire.get_u64_le(ci_buf, 8u64) == ci_s.target_id
+    assert wire.get_u64_le(ci_buf, 16u64) == ci_s.weapon_hash
+    assert wire.get_f32_le(ci_buf, 24u64).to_bits() == ci_s.damage_in.to_bits()
+    assert wire.get_u32_le(ci_buf, 28u64) == ci_s.flags
+    assert decode_combat_event_info(ci_buf) == .Some(ci_s)
+    assert !encode_combat_event_info(mut tiny, ci_s) && decode_combat_event_info(ci_buf[0u64..31u64]).is_none()
+
     let pk: PortEndpointKey = port_endpoint_key(-1i32, 10i32, -20i32, 30i32, mesh.FACE_NORTH, PORT_DOMAIN_CHEMICAL)
     let kbuf: [u8; 20] = [0u8; 20]
     assert encode_port_endpoint_key(mut kbuf, pk) && decode_port_endpoint_key(kbuf) == .Some(pk)
@@ -1495,6 +1522,7 @@ priv layer ZeroAllocInvoker(): VtableInvoker {
             0x000Fu32 => { let _ = encode_camera_pose(mut out, sample_camera_pose()); 48i32 },
             0x0010u32 => { out[0u64] = 0u8; 1i32 },
             0x0011u32 => abi_vtable.SVC_ERR_OK,
+            0x0012u32 => { let _ = encode_combat_event_info(mut out, sample_combat_event_info()); 32i32 },
             0x0101u32 => { let _ = encode_bool_resp(mut out, true); 1i32 },
             0x0304u32 => {
                 if out.len() >= 15u64 {
@@ -1567,6 +1595,7 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             if Core.camera_pose() != sample_camera_pose() { ok = false }
             if Core.command_text() != "" { ok = false }
             Core.cancel_event()
+            if Core.combat_info() != sample_combat_event_info() { ok = false }
             if !Input.key_down(KEY_SPACE) { ok = false }
             let nbuf: [u8; 8] = [0u8; 8]
             if Net.recv(1u64, mut nbuf) != .Some((42u32, 2u32)) || nbuf[0u64] != 0xAAu8 || nbuf[1u64] != 0xBBu8 { ok = false }
@@ -1620,6 +1649,7 @@ priv fn bmod_zero_alloc_hot_paths() -> bool {
             if Core.camera_pose() != camera_pose_empty() { ok = false }
             if Core.command_text() != "" { ok = false }
             Core.cancel_event()
+            if Core.combat_info() != combat_event_info_empty() { ok = false }
             if Net.send_server(1u64, "another payload that must not allocate when denied") { ok = false }
             if UiV2.scroll_offset("denied.scroll.id.long", rect(0.0f32, 0.0f32, 10.0f32, 10.0f32), 100.0f32, 20.0f32, 8.0f32) != 0.0f32 { ok = false }
             UiV2.set_scroll_offset("denied.scroll.id.long", 12.0f32)
@@ -2502,5 +2532,118 @@ test "bmod_save_load_blob_distinguishes_absent_from_errors" {
             assert std.slice.eq<u8>(big[0u64..300u64], heap_pay.view_of())
             assert bytes_all_eq(big[300u64..320u64], sentinel)
         }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bmod_zero_alloc_combat_info_probe() -> bool {
+    let ok: bool = true
+    let granted: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_WRITE)
+    let denied: VtableCallCtx = mock_ctx(0u64)
+    provide { marrow.VtableInvoker = ZeroAllocInvoker() } {
+        provide { marrow.Core = BmodCoreLayer(granted), marrow.WorldWrite = BmodWorldWriteLayer(granted) } {
+            let got: CombatEventInfo = Core.combat_info()
+            let want: CombatEventInfo = sample_combat_event_info()
+            if got.attacker_id != want.attacker_id
+                || got.target_id != want.target_id
+                || got.weapon_hash != want.weapon_hash
+                || got.damage_in.to_bits() != want.damage_in.to_bits()
+                || got.flags != want.flags
+            {
+                ok = false
+            }
+            WorldWrite.set_damage_out(14.25f32)
+            WorldWrite.set_damage_out(-2.0f32)
+            WorldWrite.set_damage_out(std.f32.NAN)
+        }
+        provide { marrow.Core = BmodCoreLayer(denied) } {
+            if Core.combat_info() != combat_event_info_empty() {
+                ok = false
+            }
+        }
+    }
+    ok
+}
+
+test "combat_event_info_bmod_layer_zero_alloc_and_sim_host_parity" {
+    assert abi_vtable.VTABLE_BYTES == 152u64
+    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
+    assert OP_CORE_COMBAT_INFO == 0x0012u32
+    assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_COMBAT_INFO)
+    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0013u32)
+    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, OP_CORE_COMBAT_INFO)
+    assert bmod_zero_alloc_combat_info_probe()
+
+    // ProbeInvoker verifies both explicit byte-count and SVC_ERR_OK modes, plus short/error replies.
+    let ps = probe_state_new()
+    defer std.sync.Shared.release_mutex(move ps)
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_CORE)
+    let sample: CombatEventInfo = sample_combat_event_info()
+    let enc: [u8; 32] = [0u8; 32]
+    assert encode_combat_event_info(mut enc, sample)
+
+    let modes: [bool; 2] = [true, false]
+    let mi: u64 = 0u64
+    while mi < 2u64 {
+        probe_reset(ps, enc, modes[mi], false)
+        provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+            provide { marrow.Core = BmodCoreLayer(ctx) } {
+                assert Core.combat_info() == sample
+            }
+        }
+        assert probe_call_count(ps) == 1u64
+        assert probe_out_cap(ps, 0u64) == COMBAT_EVENT_INFO_WIRE_BYTES
+        mi += 1u64
+    }
+
+    probe_reset(ps, enc[0u64..31u64], true, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.combat_info() == combat_event_info_empty()
+        }
+    }
+    probe_set_rc(ps, true, abi_vtable.SVC_ERR_TOO_SMALL, false)
+    provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.combat_info() == combat_event_info_empty()
+        }
+    }
+    probe_set_rc(ps, false, 0i32, true)
+    provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+        provide { marrow.Core = BmodCoreLayer(ctx) } {
+            assert Core.combat_info() == combat_event_info_empty()
+        }
+    }
+
+    // SimHostV2 parity: default empty, set/read/clear combat_info, and set_damage_out clamping.
+    let sim = sim_new()
+    defer sim_close(move sim)
+    assert sim_damage_out(sim).to_bits() == 0.0f32.to_bits()
+    provide { SimHostV2(sim) } {
+        assert Core.combat_info() == combat_event_info_empty()
+    }
+    sim_set_combat_info(sim, sample)
+    provide { SimHostV2(sim) } {
+        assert Core.combat_info() == sample
+        WorldWrite.set_damage_out(16.75f32)
+    }
+    assert sim_damage_out(sim).to_bits() == 16.75f32.to_bits()
+    provide { SimHostV2(sim) } {
+        WorldWrite.set_damage_out(-5.0f32)
+    }
+    assert sim_damage_out(sim).to_bits() == 0.0f32.to_bits()
+    sim_set_damage_out(sim, 9.0f32)
+    provide { SimHostV2(sim) } {
+        WorldWrite.set_damage_out(std.f32.NAN)
+    }
+    assert sim_damage_out(sim).to_bits() == 0.0f32.to_bits()
+    sim_set_damage_out(sim, 9.0f32)
+    provide { SimHostV2(sim) } {
+        WorldWrite.set_damage_out(std.f32.INFINITY)
+    }
+    assert sim_damage_out(sim).to_bits() == 0.0f32.to_bits()
+    sim_set_combat_info(sim, combat_event_info_empty())
+    provide { SimHostV2(sim) } {
+        assert Core.combat_info() == combat_event_info_empty()
     }
 }

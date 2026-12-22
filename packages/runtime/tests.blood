@@ -12029,14 +12029,283 @@ test "v52_rt_zip_pack_rejects_control_and_whitespace_only" {
             std.hot.box_put<RuntimeCore>(ch, move c_dir)
             std.hot.box_put<HostBridge>(bh, move b_dir)
 
-            // Explicit empty string clears the active pack.
+            // Explicit empty string clears the active pack and restores a configured bloodstream.pack.
+            assert test_set_cfg(0u64, "bloodstream.pack", "2") == 0i32
             assert test_set_cfg(0u64, "bloodstream.zip_pack", "") == 0i32
             let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
             assert m_clr.bloodstream.active_zip_pack.is_none()
+            assert m_clr.bloodstream.active_pack == 2u32
             std.hot.box_put<BuiltinMods>(mh, move m_clr)
             let c_clr: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
             assert c_clr.shadow_bs_last_zip_cfg == ""
+            assert c_clr.shadow_bs_last_pack_cfg == "2"
             std.hot.box_put<RuntimeCore>(ch, move c_clr)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct CombatHookSeen {
+    pub hook_bit: u64
+    pub info: marrow.CombatEventInfo
+    pub bridge_active: bool
+}
+
+priv struct CombatHookDynState {
+    pub slot: u32
+    pub set_out_on_combat: bool
+    pub out_amt: f32
+    pub seen: Vec<CombatHookSeen>
+}
+
+priv layer ScratchZeroAllocInvoker(in_addr: u64, out_addr: u64): marrow.VtableInvoker needs { sys.SysC, RtC } {
+    fn call(ctx: marrow.VtableCallCtx, svc_id: u32, op: u32, in_bytes: [u8], mut out_buf: [u8]) -> i32 {
+        let in_ptr: u64 = if in_bytes.len() > 0u64 {
+            sys.SysC.msys_mem_write(in_addr, in_bytes)
+            in_addr
+        } else {
+            0u64
+        }
+        let out_ptr: u64 = if out_buf.len() > 0u64 { out_addr } else { 0u64 }
+        let rc: i32 = svc_dispatch_with_handles(
+            svc_id,
+            RtC.mrt_slot_caps_get(ctx.mod_slot),
+            RtC.mrt_slot_flags_get(ctx.mod_slot),
+            ctx.host_ctx,
+            ctx.mod_slot,
+            op,
+            in_ptr,
+            in_bytes.len().to_u32(),
+            out_ptr,
+            out_buf.len().to_u32(),
+            ui_handle(),
+            bridge_handle(),
+        )
+        if rc > 0i32 && out_ptr != 0u64 {
+            let n: u64 = rc.to_u64()
+            if n <= out_buf.len() {
+                sys.SysC.msys_mem_copy(out_ptr, mut out_buf[0u64..n])
+            }
+        }
+        rc
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn rt_zero_alloc_combat_info_roundtrip(
+    slot: u32,
+    frame_bytes: [u8],
+    in_addr: u64,
+    out_addr: u64,
+) -> bool needs { sys.SysC, RtC } {
+    let decoded: marrow.CombatEventInfo = rt_decode_combat_info_from_frame(frame_bytes)
+    rt_set_bridge_combat_info(true, decoded)
+    let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+        vtable_addr: 0x1000_0000u64,
+        host_ctx: 0u64,
+        mod_slot: slot,
+        granted_caps: abi_vtable.SVC_BIT_CORE,
+    }
+    let inside: marrow.CombatEventInfo = provide { ScratchZeroAllocInvoker(in_addr, out_addr) } {
+        provide { marrow.BmodCoreLayer(vctx) } {
+            marrow.Core.combat_info()
+        }
+    }
+    rt_clear_combat_info_state()
+    let outside: marrow.CombatEventInfo = provide { ScratchZeroAllocInvoker(in_addr, out_addr) } {
+        provide { marrow.BmodCoreLayer(vctx) } {
+            marrow.Core.combat_info()
+        }
+    }
+    inside == decoded && outside == marrow.combat_event_info_empty()
+}
+
+priv layer CombatHookDyn(sh: u64): ReloadDyn needs { sys.SysC, RtC } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: CombatHookDynState = std.hot.box_take<CombatHookDynState>(sh)
+        let ok: bool = slot == st.slot
+        std.hot.box_put<CombatHookDynState>(sh, move st)
+        if ok { 1i32 } else { 0i32 }
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
+        mock_write_trap(mut trap_out, "")
+        -1i32
+    }
+    fn call(slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op != wire.BMOD_OP_DISPATCH {
+            return 0i64
+        }
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64,
+            host_ctx: 0u64,
+            mod_slot: slot,
+            granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+        let in_s: u64 = RtC.mrt_alloc_zero(16u64)
+        let out_s: u64 = RtC.mrt_alloc_zero(64u64)
+        defer RtC.mrt_free(in_s)
+        defer RtC.mrt_free(out_s)
+        let info: marrow.CombatEventInfo = provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                marrow.Core.combat_info()
+            }
+        }
+        let bh: u64 = bridge_handle()
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let active: bool = b.in_combat_damage
+        std.hot.box_put<HostBridge>(bh, move b)
+
+        let st: CombatHookDynState = std.hot.box_take<CombatHookDynState>(sh)
+        let do_set: bool = st.set_out_on_combat && a1 == wire.HOOK_COMBAT_DAMAGE
+        let amt: f32 = st.out_amt
+        if slot == st.slot {
+            st.seen.push(CombatHookSeen { hook_bit: a1, info: info, bridge_active: active })
+        }
+        std.hot.box_put<CombatHookDynState>(sh, move st)
+        if do_set {
+            provide { ScratchZeroAllocInvoker(in_s, out_s) } {
+                provide { marrow.BmodWorldWriteLayer(vctx) } {
+                    marrow.WorldWrite.set_damage_out(amt)
+                }
+            }
+        }
+        0i64
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+test "rt_combat_info_scoped_to_hook_combat_damage_and_damage_out" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { LiveGlDispatch } {
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            let in_s: u64 = RtC.mrt_alloc_zero(16u64)
+            let out_s: u64 = RtC.mrt_alloc_zero(64u64)
+            defer RtC.mrt_free(f_addr)
+            defer RtC.mrt_free(in_s)
+            defer RtC.mrt_free(out_s)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+
+            rt_shutdown()
+            assert test_set_cfg(0u64, "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+
+            let slot: u32 = BUILTIN_MOD_COUNT
+            RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+            defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            ensure_mod_meta_len(mut c0, mut b0, (slot + 1u32).to_u64())
+            c0.mod_count = slot + 1u32
+            c0.dyn_hooks[slot.to_u64()] = wire.HOOK_COMBAT_DAMAGE
+                | wire.HOOK_ITEM_ACTION
+                | wire.HOOK_CLIENT_TICK
+                | wire.HOOK_HUD_2D
+            c0.agent.mod_enabled[slot.to_u64()] = true
+            sync_mod_tables(mut c0, mut b0)
+            std.hot.box_put<HostBridge>(bh, move b0)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let sh: u64 = std.hot.box_new<CombatHookDynState>(CombatHookDynState {
+                slot: slot,
+                set_out_on_combat: true,
+                out_amt: 14.5f32,
+                seen: Vec.new<CombatHookSeen>(),
+            })
+
+            let want: marrow.CombatEventInfo = marrow.CombatEventInfo {
+                attacker_id: 101u64,
+                target_id: 4040u64,
+                weapon_hash: 0x1122_3344_5566_7788u64,
+                damage_in: 8.25f32,
+                flags: 0x05u32,
+            }
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_ACTOR, want.attacker_id)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_TARGET, want.target_id)
+            raw_write_u64(f_addr + wire.HF_COMBAT_LOOT_HASH, want.weapon_hash)
+            raw_write_f32(f_addr + wire.HF_COMBAT_LOOT_IN_AMT, want.damage_in)
+            raw_write_u8(f_addr + wire.HF_COMBAT_LOOT_FLAGS, 0x05u8)
+
+            // 1. Zero-alloc runtime decode + set + SDK read + clear check.
+            let frame_copy: Vec<u8> = Vec.filled<u8>(wire.HOST_FRAME_BYTES, 0u8)
+            sys.SysC.msys_mem_copy(f_addr, mut frame_copy.view_of_mut())
+            assert rt_zero_alloc_combat_info_roundtrip(slot, frame_copy.view_of(), in_s, out_s)
+
+            // 2. HOOK_COMBAT_DAMAGE populates combat_info, preserves HF_COMBAT_LOOT_OUT_AMT, then clears state.
+            provide { CombatHookDyn(sh) } {
+                let _r0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMBAT_DAMAGE)
+                assert loader_mem_f32(f_addr + wire.HF_COMBAT_LOOT_OUT_AMT).to_bits() == 14.5f32.to_bits()
+                let _r1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_ITEM_ACTION)
+                let _r2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            }
+            let b_after: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b_after.in_combat_damage && b_after.current_combat_info == marrow.combat_event_info_empty()
+            std.hot.box_put<HostBridge>(bh, move b_after)
+
+            // 3. Non-finite damage_in sanitizes to 0.0f32 during HOOK_COMBAT_DAMAGE.
+            raw_write_f32(f_addr + wire.HF_COMBAT_LOOT_IN_AMT, std.f32.NAN)
+            provide { CombatHookDyn(sh) } {
+                let _r3: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMBAT_DAMAGE)
+            }
+
+            // 4. Pre-seeded in_combat_damage is hidden during a non-combat hook and restored afterward.
+            rt_set_bridge_combat_info(true, want)
+            provide { CombatHookDyn(sh) } {
+                let _r4: u32 = rt_dispatch_inner(f_addr, wire.HOOK_CLIENT_TICK)
+            }
+            let b_rest: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_rest.in_combat_damage && b_rest.current_combat_info == want
+            std.hot.box_put<HostBridge>(bh, move b_rest)
+
+            // 5. HOOK_HUD_2D forwards core.typed_chars and ctrl/alt modifiers to UiContext.
+            let c_hud: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_hud.typed_chars.clear()
+            c_hud.typed_chars.push(0x69u32)
+            c_hud.typed_chars.push(0x72u32)
+            c_hud.key_mods = marrow.MOD_CTRL | marrow.MOD_ALT
+            std.hot.box_put<RuntimeCore>(ch, move c_hud)
+            provide { CombatHookDyn(sh) } {
+                let _r_hud: u32 = rt_dispatch_inner(f_addr, wire.HOOK_HUD_2D)
+            }
+            let uh: u64 = ui_handle()
+            let ctx_hud: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let hud_ctrl: bool = ctx_hud.ctrl_down
+            let hud_alt: bool = ctx_hud.alt_down
+            let hud_chars: Vec<u32> = ui.drain_chars(mut ctx_hud)
+            std.hot.box_put<ui.UiContext>(uh, move ctx_hud)
+            assert hud_ctrl && hud_alt && hud_chars.len() == 2u64 && hud_chars[0u64] == 0x69u32 && hud_chars[1u64] == 0x72u32
+
+            // 6. Unsubscribed HOOK_COMBAT_DAMAGE clears any pre-seeded combat state.
+            let c_unsub: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_unsub.dyn_hooks[slot.to_u64()] = wire.HOOK_CLIENT_TICK
+            std.hot.box_put<RuntimeCore>(ch, move c_unsub)
+            provide { CombatHookDyn(sh) } {
+                let _r5: u32 = rt_dispatch_inner(f_addr, wire.HOOK_COMBAT_DAMAGE)
+            }
+            let b_clr: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert !b_clr.in_combat_damage && b_clr.current_combat_info == marrow.combat_event_info_empty()
+            std.hot.box_put<HostBridge>(bh, move b_clr)
+
+            let st: CombatHookDynState = std.hot.box_take<CombatHookDynState>(sh)
+            assert st.seen.len() == 5u64
+            assert st.seen[0u64].hook_bit == wire.HOOK_COMBAT_DAMAGE && st.seen[0u64].bridge_active && st.seen[0u64].info == want
+            assert st.seen[1u64].hook_bit == wire.HOOK_ITEM_ACTION && !st.seen[1u64].bridge_active && st.seen[1u64].info == marrow.combat_event_info_empty()
+            assert st.seen[2u64].hook_bit == wire.HOOK_CLIENT_TICK && !st.seen[2u64].bridge_active && st.seen[2u64].info == marrow.combat_event_info_empty()
+            assert st.seen[3u64].hook_bit == wire.HOOK_COMBAT_DAMAGE && st.seen[3u64].info.damage_in.to_bits() == 0.0f32.to_bits()
+            assert st.seen[4u64].hook_bit == wire.HOOK_CLIENT_TICK && !st.seen[4u64].bridge_active && st.seen[4u64].info == marrow.combat_event_info_empty()
         }
     }
 }
