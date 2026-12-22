@@ -34,7 +34,7 @@ const API_PENDING_BOOT_SCRIPT = [
   "var h=window.location.hash?window.location.hash.slice(1):'';",
   "if(h){try{h=decodeURIComponent(h);}catch(_e){}}",
   "var c=h.indexOf(':'),hp=c>0?h.slice(0,c):'';",
-  "if((g!==null&&g!==''&&g!=='marrow')||(t!==null&&t.trim()!=='')||(hp!==''&&hp!=='marrow')){",
+  "if((g!==null&&g.trim()!==''&&g!=='marrow')||(t!==null&&t.trim()!=='')||(hp!==''&&hp!=='marrow')){",
   "var disarm=function(){",
   "if(!s)return;",
   "if(s.timer){window.clearTimeout(s.timer);s.timer=0;}",
@@ -278,7 +278,7 @@ function buildLlmsTxt(): string {
 12. \`marrow.SimHostV2\`: deterministic in-memory test layer providing all 11 SDK v2 services without a JVM.
 
 ## Platform & Bundled Modules
-- **Minecraft 1.21.1 and 26.1.2:** attach directly to unmodified vanilla via the unified multi-release host (\`host/src/\`, \`marrow-agent-core.jar\` with Java 25 FFM overlay and \`marrow-bridge-core.jar\`; ${SITE_COUNTS.hostCoreSuites}/${SITE_COUNTS.hostCoreSuites} registered host-core suites, 0 unregistered, including \`VesselLightSimTest\` 260/260, \`VesselServerAccelTest\` 583/583, \`CrossLangWireTest\` 526/526).
+- **Minecraft 1.21.1 and 26.1.2:** attach directly to unmodified vanilla via the unified multi-release host (\`host/src/\`, \`marrow-agent-core.jar\` with Java 25 FFM overlay and \`marrow-bridge-core.jar\`; ${SITE_COUNTS.hostCoreSuites}/${SITE_COUNTS.hostCoreSuites} registered host-core suites, 0 unregistered, including \`VesselLightSimTest\`, \`VesselServerAccelTest\`, and \`CrossLangWireTest\`).
 - **Minecraft 1.7.10:** attaches via the unified multi-release host (\`host/src/\`, \`marrow-agent-core.jar\` Java 8 base and \`marrow-bridge-core.jar\`; zero Forge or ASM). All 3 unmodified vanilla versions (\`1.7.10\`, \`1.21.1\`, \`26.1.2\`) enter a real world live with all 17 mods and 0 traps (0 tag/model load errors on \`1.21.1\`/\`26.1.2\`; \`1.7.10\` missing textures cut from 666 to 26; 175/176 JEI page-1 icons filled; macOS arm64 live verification and full mod parity remain in progress).
 - **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** ${CLI_COMMANDS.map((c) => `\`${c}\``).join(", ")}.
 - **Bloodstream (\`mods/bloodstream\`):** shader module with 30 built-in grading presets (\`Off\` plus 30 procedural parameter presets on a unified post-process pipeline) and instant live switching. The third-party \`.zip\` GLSL shaderpack compiler has 1,200/1,200 pass pairs (2,400/2,400 stages) verified by glslangValidator across 5 packs and 3 dimensions at GLSL 330/410 Core; 22/22 geometry stages compile behind opt-in bloodstream.gbuffers_enabled.
