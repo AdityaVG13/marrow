@@ -62,6 +62,17 @@ find_java8_bin() {
         "${MARROW_JAVA8_HOME:+$MARROW_JAVA8_HOME/bin/java}"
         "${JAVA8_HOME:+$JAVA8_HOME/bin/java}"
     )
+    local tmp_base
+    for tmp_base in "${TMPDIR:-/tmp}" "${TEMP:-}"; do
+        if [ -n "$tmp_base" ] && [ -d "$tmp_base/opencode" ]; then
+            for d in "$tmp_base/opencode"/jre8*; do
+                [ -x "$d/bin/java" ] && candidates+=("$d/bin/java")
+                for sub in "$d"/jre1.8*; do
+                    [ -x "$sub/bin/java" ] && candidates+=("$sub/bin/java")
+                done
+            done
+        fi
+    done
     if [ "$(uname -s)" = "Darwin" ]; then
         candidates+=(
             "$HOME/Library/Application Support/PrismLauncher/java/jre-legacy/jre.bundle/Contents/Home/bin/java"
@@ -132,6 +143,7 @@ BRIDGE_SRC=()
 while IFS= read -r f; do BRIDGE_SRC+=("$f"); done < <(find "$SRC_DIR/bridge" -name '*.java' | sort)
 "$JAVAC" --release 8 -Xlint:all,-options -Werror -d "$BRIDGE_CLASSES" "${BRIDGE_SRC[@]}"
 "$JAR" --create --file "$BRIDGE_JAR" -C "$BRIDGE_CLASSES" .
+"$JAR" --validate --file "$BRIDGE_JAR"
 
 # 2. Compile base hostcore classes (--release 8).
 MAIN8_SRC=()
@@ -145,29 +157,48 @@ while IFS= read -r f; do MAIN25_SRC+=("$f"); done < <(find "$SRC_DIR/main/java25
 
 # 4. Package multi-release marrow-agent-core.jar and validate it.
 cp "$BRIDGE_JAR" "$AGENT_CLASSES/META-INF/marrow-bridge-core.jar"
-printf 'Manifest-Version: 1.0\nMulti-Release: true\nEnable-Native-Access: ALL-UNNAMED\n\n' > "$MANIFEST"
+printf 'Manifest-Version: 1.0\nMulti-Release: true\nPremain-Class: com.marrow.hostcore.HostCoreAgent\nAgent-Class: com.marrow.hostcore.HostCoreAgent\nMain-Class: com.marrow.hostcore.HostCoreAgent\nBoot-Class-Path: marrow-bridge-core.jar\nClass-Path: marrow-bridge-core.jar\nEnable-Native-Access: ALL-UNNAMED\n\n' > "$MANIFEST"
 "$JAR" --create --file "$AGENT_JAR" --manifest "$MANIFEST" -C "$AGENT_CLASSES" .
 "$JAR" --validate --file "$AGENT_JAR"
 
-# 5. Compile HostCoreRingTest (--release 8).
+# 5. Compile all 8 hostcore test suites (--release 8).
 TEST_SRC=()
 while IFS= read -r f; do TEST_SRC+=("$f"); done < <(find "$SRC_DIR/test" -name '*.java' | sort)
 "$JAVAC" --release 8 -Xlint:all,-options -Werror -cp "$BRIDGE_JAR:$AGENT_JAR" -d "$TEST_CLASSES" "${TEST_SRC[@]}"
 
-# 6. Run HostCoreRingTest on JDK 25 (default FFM) and JDK 25 (forced JNI).
-TEST_CP="$BRIDGE_JAR:$AGENT_JAR:$TEST_CLASSES"
-"$JAVA" --enable-native-access=ALL-UNNAMED -ea -cp "$TEST_CP" com.marrow.hostcore.HostCoreRingTest
-"$JAVA" --enable-native-access=ALL-UNNAMED -ea -Dmarrow.backend=jni -cp "$TEST_CP" com.marrow.hostcore.HostCoreRingTest
+SUITES=(
+    "com.marrow.hostcore.HostCoreRingTest"
+    "com.marrow.hostcore.SymbolTableTest"
+    "com.marrow.hostcore.PatcherV2Test"
+    "com.marrow.hostcore.EventAndComponentTest"
+    "com.marrow.hostcore.ProxyHelpersTest"
+    "com.marrow.hostcore.InputDpiSyncTest"
+    "com.marrow.hostcore.VesselAotRuntimeTest"
+    "com.marrow.hostcore.HostCoreIntegrationTest"
+)
 
-# 7. Run HostCoreRingTest on JRE 8 if available.
+# 6. Run all 8 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
+TEST_CP="$BRIDGE_JAR:$AGENT_JAR:$TEST_CLASSES"
+for suite in "${SUITES[@]}"; do
+    "$JAVA" --enable-native-access=ALL-UNNAMED -ea -cp "$TEST_CP" "$suite"
+done
+for suite in "com.marrow.hostcore.HostCoreRingTest" "com.marrow.hostcore.HostCoreIntegrationTest"; do
+    "$JAVA" --enable-native-access=ALL-UNNAMED -ea -Dmarrow.backend=jni -cp "$TEST_CP" "$suite"
+done
+"$JAVA" --enable-native-access=ALL-UNNAMED -jar "$AGENT_JAR" --self-test
+
+# 7. Run all 8 test suites and --self-test on JRE 8 if available.
 if JAVA8="$(find_java8_bin)"; then
     echo "[build-core] JRE 8: $JAVA8"
-    "$JAVA8" -ea -cp "$TEST_CP" com.marrow.hostcore.HostCoreRingTest
+    for suite in "${SUITES[@]}"; do
+        "$JAVA8" -ea -cp "$TEST_CP" "$suite"
+    done
+    "$JAVA8" -jar "$AGENT_JAR" --self-test
 elif [ "${MARROW_REQUIRE_JAVA8:-0}" = "1" ]; then
     echo "JRE 8 required (MARROW_REQUIRE_JAVA8=1) but not found. Set MARROW_JAVA8_HOME." >&2
     exit 1
 else
-    echo "[build-core] JRE 8 not found; skipping Java 8 runtime test (set MARROW_JAVA8_HOME to enable)."
+    echo "[build-core] JRE 8 not found; skipping Java 8 runtime tests (set MARROW_JAVA8_HOME to enable)."
 fi
 
 BRIDGE_BYTES="$(wc -c < "$BRIDGE_JAR" | tr -d ' ')"

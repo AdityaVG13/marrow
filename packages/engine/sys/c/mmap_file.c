@@ -108,12 +108,20 @@ static int msys_mmap_has_active(void) {
 #endif
 }
 
+/* Error code -6 indicates an unrepresentable mapping length exceeding
+ * min(INT64_MAX, SIZE_MAX). Pack-specific verification limits (such as the
+ * 128 MiB .clot cap) are enforced by the runtime layer. */
 static int msys_mmap_len_fits_address_space(uint64_t file_len) {
     if (file_len > MSYS_MMAP_MAX_BYTES) return 0;
 #if UINT64_MAX > SIZE_MAX
     if (file_len > (uint64_t)SIZE_MAX) return 0;
 #endif
     return 1;
+}
+
+static uint64_t msys_mmap_next_gen(uint64_t gen) {
+    uint64_t next = gen + 1u;
+    return next == 0u ? 1u : next;
 }
 
 static void msys_mmap_unmap_detached(MsysMmapSlot *m) {
@@ -136,7 +144,7 @@ static void msys_mmap_detach_locked(uint32_t slot, MsysMmapSlot *out) {
     if (m->addr != NULL) {
         msys_mmap_active_dec();
     }
-    uint64_t next_gen = m->gen + 1u;
+    uint64_t next_gen = msys_mmap_next_gen(m->gen);
     memset(m, 0, sizeof(*m));
     m->gen = next_gen;
 }
@@ -150,7 +158,8 @@ void msys_mmap_close(uint32_t slot) {
     msys_mmap_unmap_detached(&old);
 }
 
-int64_t msys_mmap_open(uint32_t slot, const uint8_t *path, size_t path_len) {
+int64_t msys_mmap_open_ex(uint32_t slot, const uint8_t *path, size_t path_len, uint64_t *gen_out) {
+    if (gen_out) *gen_out = 0u;
     if (slot >= MSYS_MMAP_MAX_SLOTS || !path || path_len == 0u || path_len >= MSYS_MMAP_PATH_CAP) {
         return -1;
     }
@@ -214,6 +223,8 @@ int64_t msys_mmap_open(uint32_t slot, const uint8_t *path, size_t path_len) {
     g_maps[slot].map_handle = mh;
     g_maps[slot].addr = view;
     g_maps[slot].len = file_len;
+    if (g_maps[slot].gen == 0u) g_maps[slot].gen = 1u;
+    if (gen_out) *gen_out = g_maps[slot].gen;
     msys_mmap_active_inc();
     msys_mmap_wrunlock();
     msys_mmap_unmap_detached(&raced);
@@ -244,11 +255,17 @@ int64_t msys_mmap_open(uint32_t slot, const uint8_t *path, size_t path_len) {
     msys_mmap_detach_locked(slot, &raced);
     g_maps[slot].addr = view;
     g_maps[slot].len = file_len;
+    if (g_maps[slot].gen == 0u) g_maps[slot].gen = 1u;
+    if (gen_out) *gen_out = g_maps[slot].gen;
     msys_mmap_active_inc();
     msys_mmap_wrunlock();
     msys_mmap_unmap_detached(&raced);
     return (int64_t)file_len;
 #endif
+}
+
+int64_t msys_mmap_open(uint32_t slot, const uint8_t *path, size_t path_len) {
+    return msys_mmap_open_ex(slot, path, path_len, NULL);
 }
 
 uint64_t msys_mmap_addr(uint32_t slot) {
@@ -267,6 +284,63 @@ uint64_t msys_mmap_len(uint32_t slot) {
     return len;
 }
 
+/* Returns the active non-zero mapping generation for slot, or 0 if closed. */
+uint64_t msys_mmap_gen(uint32_t slot) {
+    if (slot >= MSYS_MMAP_MAX_SLOTS) return 0u;
+    msys_mmap_rdlock();
+    uint64_t gen = g_maps[slot].addr ? g_maps[slot].gen : 0u;
+    msys_mmap_rdunlock();
+    return gen;
+}
+
+/* Atomically snapshots (addr, len, gen) for slot under one shared lock.
+ * Returns 1 if slot holds an active mapping, 0 otherwise. */
+int32_t msys_mmap_info(uint32_t slot, uint64_t *addr_out, uint64_t *len_out, uint64_t *gen_out) {
+    if (addr_out) *addr_out = 0u;
+    if (len_out) *len_out = 0u;
+    if (gen_out) *gen_out = 0u;
+    if (slot >= MSYS_MMAP_MAX_SLOTS) return 0;
+    msys_mmap_rdlock();
+    const MsysMmapSlot *m = &g_maps[slot];
+    int32_t active = (m->addr != NULL && m->gen != 0u) ? 1 : 0;
+    if (active) {
+        if (addr_out) *addr_out = (uint64_t)(uintptr_t)m->addr;
+        if (len_out) *len_out = m->len;
+        if (gen_out) *gen_out = m->gen;
+    }
+    msys_mmap_rdunlock();
+    return active;
+}
+
+/* Generation-checked copy from a mapped slot under one shared read lock.
+ * Prevents concurrent close/remap from unmapping or reusing pages mid-copy.
+ * Returns bytes copied (>= 0), or -1 (bad args), -2 (closed or stale gen),
+ * -3 (offset/length out of bounds). */
+int64_t msys_mmap_copy(uint32_t slot, uint64_t gen, uint64_t offset, uint8_t *dst, size_t dst_len) {
+    if (slot >= MSYS_MMAP_MAX_SLOTS || gen == 0u || (!dst && dst_len > 0u)) return -1;
+    if ((uint64_t)dst_len > MSYS_MMAP_MAX_BYTES) return -1;
+    msys_mmap_rdlock();
+    const MsysMmapSlot *m = &g_maps[slot];
+    if (!m->addr || m->gen != gen) {
+        msys_mmap_rdunlock();
+        return -2;
+    }
+    if (offset > m->len || (uint64_t)dst_len > m->len - offset) {
+        msys_mmap_rdunlock();
+        return -3;
+    }
+    if (dst_len > 0u) {
+        const uint8_t *src = (const uint8_t *)m->addr + (size_t)offset;
+        memmove(dst, src, dst_len);
+    }
+    msys_mmap_rdunlock();
+    return (int64_t)dst_len;
+}
+
+/* Raw copy helper for separately owned memory. When src_addr falls inside an
+ * active mapped slot, holds the shared table lock across the copy. Concurrent
+ * callers reading mapped files should use msys_mmap_copy with (slot, gen) so
+ * lookup and copy share one lock without a unmap-before-lock gap. */
 void msys_mem_copy(uint64_t src_addr, uint8_t *dst, size_t dst_len) {
     if (src_addr == 0u || (uint64_t)(uintptr_t)src_addr != src_addr || !dst || dst_len == 0u) return;
     uintptr_t src_u = (uintptr_t)src_addr;

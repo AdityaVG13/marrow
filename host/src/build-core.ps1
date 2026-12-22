@@ -133,6 +133,8 @@ $BridgeSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "bridge") -Recurse -Filter
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Jar --create --file $BridgeJar -C $BridgeClasses .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+& $Jar --validate --file $BridgeJar
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 2. Compile base hostcore classes (--release 8).
 $Main8Src = @(Get-ChildItem -Path (Join-Path $SrcDir "main\java") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
@@ -146,36 +148,69 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 # 4. Package multi-release marrow-agent-core.jar and validate it.
 Copy-Item $BridgeJar (Join-Path $AgentClasses "META-INF\marrow-bridge-core.jar")
-$ManifestText = "Manifest-Version: 1.0`nMulti-Release: true`nEnable-Native-Access: ALL-UNNAMED`n`n"
+$ManifestText = @(
+    "Manifest-Version: 1.0",
+    "Multi-Release: true",
+    "Premain-Class: com.marrow.hostcore.HostCoreAgent",
+    "Agent-Class: com.marrow.hostcore.HostCoreAgent",
+    "Main-Class: com.marrow.hostcore.HostCoreAgent",
+    "Boot-Class-Path: marrow-bridge-core.jar",
+    "Class-Path: marrow-bridge-core.jar",
+    "Enable-Native-Access: ALL-UNNAMED",
+    "",
+    ""
+) -join "`n"
 [IO.File]::WriteAllText($Manifest, $ManifestText, (New-Object Text.ASCIIEncoding))
 & $Jar --create --file $AgentJar --manifest $Manifest -C $AgentClasses .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 & $Jar --validate --file $AgentJar
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 5. Compile HostCoreRingTest (--release 8).
+# 5. Compile all 8 hostcore test suites (--release 8).
 $TestSrc = @(Get-ChildItem -Path (Join-Path $SrcDir "test") -Recurse -Filter "*.java" | Sort-Object FullName | Select-Object -ExpandProperty FullName)
 & $Javac --release 8 -Xlint:all,-options -Werror -cp "$BridgeJar;$AgentJar" -d $TestClasses @TestSrc
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-# 6. Run HostCoreRingTest on JDK 25 (default FFM) and JDK 25 (forced JNI).
+$Suites = @(
+    "com.marrow.hostcore.HostCoreRingTest",
+    "com.marrow.hostcore.SymbolTableTest",
+    "com.marrow.hostcore.PatcherV2Test",
+    "com.marrow.hostcore.EventAndComponentTest",
+    "com.marrow.hostcore.ProxyHelpersTest",
+    "com.marrow.hostcore.InputDpiSyncTest",
+    "com.marrow.hostcore.VesselAotRuntimeTest",
+    "com.marrow.hostcore.HostCoreIntegrationTest"
+)
+
+# 6. Run all 8 test suites on JDK 25 (default FFM) plus forced JNI checks and --self-test.
 $TestCp = "$BridgeJar;$AgentJar;$TestClasses"
-& $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp com.marrow.hostcore.HostCoreRingTest
+foreach ($suite in $Suites) {
+    & $Java --enable-native-access=ALL-UNNAMED -ea -cp $TestCp $suite
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+foreach ($suite in @("com.marrow.hostcore.HostCoreRingTest", "com.marrow.hostcore.HostCoreIntegrationTest")) {
+    & $Java --enable-native-access=ALL-UNNAMED -ea "-Dmarrow.backend=jni" -cp $TestCp $suite
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+
+& $Java --enable-native-access=ALL-UNNAMED -jar $AgentJar --self-test
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-& $Java --enable-native-access=ALL-UNNAMED -ea "-Dmarrow.backend=jni" -cp $TestCp com.marrow.hostcore.HostCoreRingTest
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-# 7. Run HostCoreRingTest on JRE 8 if available.
+# 7. Run all 8 test suites and --self-test on JRE 8 if available.
 $Java8 = Find-Java8Exe
 if ($Java8) {
     Write-Output "[build-core] JRE 8: $Java8"
-    & $Java8 -ea -cp $TestCp com.marrow.hostcore.HostCoreRingTest
+    foreach ($suite in $Suites) {
+        & $Java8 -ea -cp $TestCp $suite
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    }
+    & $Java8 -jar $AgentJar --self-test
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } elseif ($env:MARROW_REQUIRE_JAVA8 -eq "1") {
     throw "JRE 8 required (MARROW_REQUIRE_JAVA8=1) but not found. Set MARROW_JAVA8_HOME."
 } else {
-    Write-Output "[build-core] JRE 8 not found; skipping Java 8 runtime test (set MARROW_JAVA8_HOME to enable)."
+    Write-Output "[build-core] JRE 8 not found; skipping Java 8 runtime tests (set MARROW_JAVA8_HOME to enable)."
 }
 
 $agentBytes = (Get-Item $AgentJar).Length

@@ -44,15 +44,29 @@ typedef int msys_sock_t;
 #endif
 
 #define MSYS_IPC_MAX_CLIENTS 8
+#define MSYS_IPC_SLOT_BITS 3u
+#define MSYS_IPC_SLOT_MASK ((1u << MSYS_IPC_SLOT_BITS) - 1u)
+#define MSYS_IPC_GEN_MASK ((uint32_t)0x0FFFFFFFu)
 #define MSYS_IPC_BUF_CAP 65536u
 #define MSYS_IPC_MAX_INTR 16
 #ifndef MSYS_IPC_IDLE_TIMEOUT_MS
 #define MSYS_IPC_IDLE_TIMEOUT_MS 5000u
 #endif
-#define MSYS_IPC_ERR_RESP_TIMEOUT_MS 20u
+#ifndef MSYS_IPC_MAX_REQ_AGE_MS
+#define MSYS_IPC_MAX_REQ_AGE_MS ((uint64_t)MSYS_IPC_IDLE_TIMEOUT_MS * 6u)
+#endif
 #define MSYS_IPC_PATH_CAP 4096u
 #define MSYS_PRIV_TMP_CAP (MSYS_IPC_PATH_CAP + 96u)
 #define MSYS_PRIV_TMP_ATTEMPTS 32u
+
+_Static_assert(
+    MSYS_IPC_MAX_CLIENTS == (1 << MSYS_IPC_SLOT_BITS),
+    "MSYS_IPC_MAX_CLIENTS must equal 1 << MSYS_IPC_SLOT_BITS"
+);
+_Static_assert(
+    ((MSYS_IPC_GEN_MASK << MSYS_IPC_SLOT_BITS) | MSYS_IPC_SLOT_MASK) == (uint32_t)INT32_MAX,
+    "encoded IPC client_id must stay strictly within nonnegative int32_t"
+);
 
 static const char MSYS_HTTP_408[] =
     "HTTP/1.1 408 Request Timeout\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
@@ -63,11 +77,18 @@ typedef struct MsysIpcClient {
     msys_sock_t fd;
     int active;
     int waiting_resp;
+    uint32_t gen;
     uint64_t accepted_at_ms;
     uint64_t last_activity_ms;
     size_t len;
     uint8_t buf[MSYS_IPC_BUF_CAP];
 } MsysIpcClient;
+
+typedef struct MsysIpcReject {
+    msys_sock_t fd;
+    const char *resp;
+    size_t len;
+} MsysIpcReject;
 
 #ifdef _WIN32
 static SRWLOCK g_ipc_lock = SRWLOCK_INIT;
@@ -249,33 +270,68 @@ static int msys_wait_sock(msys_sock_t s, int want_write, int timeout_ms) {
     }
 }
 
-static void msys_close_client_locked(int idx) {
-    if (idx < 0 || idx >= MSYS_IPC_MAX_CLIENTS) return;
-    if (g_clients[idx].active && msys_sock_valid(g_clients[idx].fd)) {
-        (void)msys_closesock(g_clients[idx].fd);
-    }
-    g_clients[idx].fd = MSYS_INVALID_SOCK;
-    g_clients[idx].active = 0;
-    g_clients[idx].waiting_resp = 0;
-    g_clients[idx].accepted_at_ms = 0u;
-    g_clients[idx].last_activity_ms = 0u;
-    g_clients[idx].len = 0u;
+static uint32_t msys_ipc_bump_gen(uint32_t gen) {
+    uint32_t next = (gen + 1u) & MSYS_IPC_GEN_MASK;
+    if (next == 0u) next = 1u;
+    return next;
 }
 
-static void msys_ipc_close_locked(void) {
+static msys_sock_t msys_detach_client_locked(int idx) {
+    if (idx < 0 || idx >= MSYS_IPC_MAX_CLIENTS) return MSYS_INVALID_SOCK;
+    MsysIpcClient *c = &g_clients[idx];
+    msys_sock_t fd = c->active ? c->fd : MSYS_INVALID_SOCK;
+    if (c->active || c->waiting_resp) {
+        c->gen = msys_ipc_bump_gen(c->gen);
+    }
+    c->fd = MSYS_INVALID_SOCK;
+    c->active = 0;
+    c->waiting_resp = 0;
+    c->accepted_at_ms = 0u;
+    c->last_activity_ms = 0u;
+    c->len = 0u;
+    return fd;
+}
+
+static size_t msys_ipc_detach_all_locked(msys_sock_t *out, size_t cap) {
+    size_t n = 0u;
     for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
-        msys_close_client_locked(i);
+        msys_sock_t fd = msys_detach_client_locked(i);
+        if (msys_sock_valid(fd)) {
+            if (n < cap) {
+                out[n++] = fd;
+            } else {
+                (void)msys_closesock(fd);
+            }
+        }
     }
     if (msys_sock_valid(g_listen_fd)) {
-        (void)msys_closesock(g_listen_fd);
+        msys_sock_t lfd = g_listen_fd;
+        g_listen_fd = MSYS_INVALID_SOCK;
+        if (n < cap) {
+            out[n++] = lfd;
+        } else {
+            (void)msys_closesock(lfd);
+        }
+    } else {
+        g_listen_fd = MSYS_INVALID_SOCK;
     }
-    g_listen_fd = MSYS_INVALID_SOCK;
+    return n;
+}
+
+static void msys_close_socks(const msys_sock_t *socks, size_t count) {
+    for (size_t i = 0u; i < count; i++) {
+        if (msys_sock_valid(socks[i])) {
+            (void)msys_closesock(socks[i]);
+        }
+    }
 }
 
 void msys_ipc_close(void) {
+    msys_sock_t to_close[MSYS_IPC_MAX_CLIENTS + 1];
     msys_ipc_lock();
-    msys_ipc_close_locked();
+    size_t n = msys_ipc_detach_all_locked(to_close, MSYS_IPC_MAX_CLIENTS + 1);
     msys_ipc_unlock();
+    msys_close_socks(to_close, n);
 }
 
 int32_t msys_ipc_listen(uint32_t requested_port) {
@@ -297,8 +353,11 @@ int32_t msys_ipc_listen(uint32_t requested_port) {
         return -4;
     }
 
+    msys_sock_t prev_socks[MSYS_IPC_MAX_CLIENTS + 1];
     msys_ipc_lock();
-    msys_ipc_close_locked();
+    size_t prev_n = msys_ipc_detach_all_locked(prev_socks, MSYS_IPC_MAX_CLIENTS + 1);
+    msys_ipc_unlock();
+    msys_close_socks(prev_socks, prev_n);
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -306,12 +365,10 @@ int32_t msys_ipc_listen(uint32_t requested_port) {
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((uint16_t)requested_port);
     if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        msys_ipc_unlock();
         (void)msys_closesock(s);
         return -5;
     }
     if (listen(s, MSYS_IPC_MAX_CLIENTS) != 0) {
-        msys_ipc_unlock();
         (void)msys_closesock(s);
         return -6;
     }
@@ -324,18 +381,19 @@ int32_t msys_ipc_listen(uint32_t requested_port) {
     socklen_t blen = (socklen_t)sizeof(bound);
 #endif
     if (getsockname(s, (struct sockaddr *)&bound, &blen) != 0) {
-        msys_ipc_unlock();
         (void)msys_closesock(s);
         return -7;
     }
     uint16_t port = ntohs(bound.sin_port);
     if (port == 0u) {
-        msys_ipc_unlock();
         (void)msys_closesock(s);
         return -7;
     }
+    msys_ipc_lock();
+    prev_n = msys_ipc_detach_all_locked(prev_socks, MSYS_IPC_MAX_CLIENTS + 1);
     g_listen_fd = s;
     msys_ipc_unlock();
+    msys_close_socks(prev_socks, prev_n);
     return (int32_t)port;
 }
 
@@ -472,32 +530,155 @@ static int msys_send_all(msys_sock_t s, const uint8_t *data, size_t len, uint32_
 }
 
 static int msys_client_expired(const MsysIpcClient *c, uint64_t now) {
-    if (now < c->accepted_at_ms) return 0;
-    return (now - c->accepted_at_ms) >= (uint64_t)MSYS_IPC_IDLE_TIMEOUT_MS;
-}
-
-static void msys_reject_client_locked(int idx, const char *resp, size_t resp_len) {
-    if (idx < 0 || idx >= MSYS_IPC_MAX_CLIENTS) return;
-    MsysIpcClient *c = &g_clients[idx];
-    if (c->active && msys_sock_valid(c->fd) && resp && resp_len > 0u) {
-        (void)msys_send_all(c->fd, (const uint8_t *)resp, resp_len, MSYS_IPC_ERR_RESP_TIMEOUT_MS);
-        (void)shutdown(c->fd, MSYS_SHUT_WR);
+    if (now >= c->last_activity_ms &&
+        (now - c->last_activity_ms) >= (uint64_t)MSYS_IPC_IDLE_TIMEOUT_MS) {
+        return 1;
     }
-    msys_close_client_locked(idx);
+    if ((uint64_t)MSYS_IPC_MAX_REQ_AGE_MS > 0u &&
+        now >= c->accepted_at_ms &&
+        (now - c->accepted_at_ms) >= (uint64_t)MSYS_IPC_MAX_REQ_AGE_MS) {
+        return 1;
+    }
+    return 0;
 }
 
-static void msys_evict_idle_clients_locked(uint64_t now) {
-    for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
-        MsysIpcClient *c = &g_clients[i];
-        if (!c->active || c->waiting_resp) continue;
-        if (!msys_sock_valid(c->fd)) {
-            msys_close_client_locked(i);
+static void msys_send_best_effort(msys_sock_t s, const uint8_t *data, size_t len) {
+    if (!msys_sock_valid(s) || !data || len == 0u) return;
+    int flags = 0;
+#if !defined(_WIN32) && !defined(__APPLE__)
+    flags = MSG_NOSIGNAL;
+#endif
+    int intr_count = 0;
+    size_t chunk = len > (size_t)INT32_MAX ? (size_t)INT32_MAX : len;
+    for (;;) {
+#ifdef _WIN32
+        int n = send(s, (const char *)data, (int)chunk, flags);
+#else
+        ssize_t n = send(s, data, chunk, flags);
+#endif
+        if (n < 0 && msys_is_intr() && intr_count < MSYS_IPC_MAX_INTR) {
+            intr_count++;
             continue;
         }
-        if (msys_client_expired(c, now)) {
-            msys_reject_client_locked(i, MSYS_HTTP_408, sizeof(MSYS_HTTP_408) - 1u);
-        }
+        break;
     }
+}
+
+static void msys_flush_rejects(const MsysIpcReject *rejects, size_t count) {
+    for (size_t i = 0u; i < count; i++) {
+        msys_sock_t fd = rejects[i].fd;
+        if (!msys_sock_valid(fd)) continue;
+        if (rejects[i].resp && rejects[i].len > 0u) {
+            msys_send_best_effort(fd, (const uint8_t *)rejects[i].resp, rejects[i].len);
+            (void)shutdown(fd, MSYS_SHUT_WR);
+        }
+        (void)msys_closesock(fd);
+    }
+}
+
+static void msys_queue_sock_close(
+    msys_sock_t fd, const char *resp, size_t resp_len,
+    MsysIpcReject *rejects, size_t *nrejects, size_t cap
+) {
+    if (!msys_sock_valid(fd)) return;
+    if (*nrejects < cap) {
+        rejects[*nrejects].fd = fd;
+        rejects[*nrejects].resp = resp;
+        rejects[*nrejects].len = resp_len;
+        (*nrejects)++;
+    } else {
+        (void)msys_closesock(fd);
+    }
+}
+
+static void msys_queue_reject_locked(
+    int idx, const char *resp, size_t resp_len,
+    MsysIpcReject *rejects, size_t *nrejects, size_t cap
+) {
+    msys_sock_t fd = msys_detach_client_locked(idx);
+    msys_queue_sock_close(fd, resp, resp_len, rejects, nrejects, cap);
+}
+
+static int32_t msys_drain_client_locked(
+    int i, size_t req_len, size_t effective_cap,
+    uint8_t *client_id_out, uint8_t *req_out,
+    MsysIpcReject *rejects, size_t *nrejects, size_t reject_cap
+) {
+    MsysIpcClient *c = &g_clients[i];
+    if (!c->active || c->waiting_resp) return 0;
+    if (!msys_sock_valid(c->fd)) {
+        (void)msys_detach_client_locked(i);
+        return 0;
+    }
+
+    int peer_closed = 0;
+    int recv_intr = 0;
+    while (c->len < MSYS_IPC_BUF_CAP) {
+        size_t avail = MSYS_IPC_BUF_CAP - c->len;
+#ifdef _WIN32
+        int n = recv(c->fd, (char *)(c->buf + c->len), (int)avail, 0);
+#else
+        ssize_t n = recv(c->fd, c->buf + c->len, avail, 0);
+#endif
+        if (n > 0) {
+            c->len += (size_t)n;
+            c->last_activity_ms = msys_now_ms();
+            recv_intr = 0;
+            continue;
+        }
+        if (n == 0) {
+            peer_closed = 1;
+            break;
+        }
+        if (msys_is_intr()) {
+            if (recv_intr < MSYS_IPC_MAX_INTR) {
+                recv_intr++;
+                continue;
+            }
+            break;
+        }
+        if (msys_would_block()) break;
+        if (c->len > 0u) {
+            peer_closed = 1;
+            break;
+        }
+        msys_queue_reject_locked(i, NULL, 0u, rejects, nrejects, reject_cap);
+        return 0;
+    }
+
+    size_t total = 0u;
+    int st = msys_http_complete(c->buf, c->len, effective_cap, &total, NULL);
+    if (st == -2 || (st == 1 && total > req_len)) {
+        msys_queue_reject_locked(
+            i, MSYS_HTTP_413, sizeof(MSYS_HTTP_413) - 1u, rejects, nrejects, reject_cap
+        );
+        return 0;
+    }
+    if (st < 0) {
+        msys_queue_reject_locked(i, NULL, 0u, rejects, nrejects, reject_cap);
+        return 0;
+    }
+    if (st == 0) {
+        if (peer_closed) {
+            msys_queue_reject_locked(i, NULL, 0u, rejects, nrejects, reject_cap);
+        } else if (msys_client_expired(c, msys_now_ms())) {
+            msys_queue_reject_locked(
+                i, MSYS_HTTP_408, sizeof(MSYS_HTTP_408) - 1u, rejects, nrejects, reject_cap
+            );
+        }
+        return 0;
+    }
+
+    uint32_t id = ((c->gen & MSYS_IPC_GEN_MASK) << MSYS_IPC_SLOT_BITS) | (uint32_t)i;
+    client_id_out[0] = (uint8_t)(id & 0xFFu);
+    client_id_out[1] = (uint8_t)((id >> 8) & 0xFFu);
+    client_id_out[2] = (uint8_t)((id >> 16) & 0xFFu);
+    client_id_out[3] = (uint8_t)((id >> 24) & 0xFFu);
+    memcpy(req_out, c->buf, total);
+    /* Single-response Connection: close contract: discard any pipelined tail. */
+    c->len = 0u;
+    c->waiting_resp = 1;
+    return msys_clamp_i32(total);
 }
 
 int32_t msys_ipc_poll_req(
@@ -506,151 +687,98 @@ int32_t msys_ipc_poll_req(
 ) {
     if (!client_id_out || cid_len < 4u || !req_out || req_len == 0u) return -1;
 
+    MsysIpcReject rejects[MSYS_IPC_MAX_CLIENTS * 3];
+    size_t nrejects = 0u;
+    const size_t reject_cap = sizeof(rejects) / sizeof(rejects[0]);
+    size_t effective_cap = req_len < MSYS_IPC_BUF_CAP ? req_len : MSYS_IPC_BUF_CAP;
+    int32_t result = 0;
+
     msys_ipc_lock();
     if (!msys_sock_valid(g_listen_fd)) {
         msys_ipc_unlock();
         return -1;
     }
 
-    uint64_t now = msys_now_ms();
-    msys_evict_idle_clients_locked(now);
-
-    int accept_intr = 0;
-    for (int iter = 0; iter < MSYS_IPC_MAX_CLIENTS; iter++) {
-        msys_sock_t cs = accept(g_listen_fd, NULL, NULL);
-        if (!msys_sock_valid(cs)) {
-            if (msys_is_intr() && accept_intr < MSYS_IPC_MAX_INTR) {
-                accept_intr++;
-                iter--;
-                continue;
-            }
+    /* Drain readable clients before evicting idle ones so queued data is not
+     * dropped when a poll runs late, and so expired silent slots free up
+     * before accepting new connections. */
+    for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
+        int32_t got = msys_drain_client_locked(
+            i, req_len, effective_cap, client_id_out, req_out, rejects, &nrejects, reject_cap
+        );
+        if (got > 0) {
+            result = got;
             break;
         }
-        int slot = -1;
-        for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
-            if (!g_clients[i].active) {
-                slot = i;
-                break;
-            }
-        }
-        if (slot < 0 || !msys_set_nonblock(cs)) {
-            (void)msys_closesock(cs);
-            continue;
-        }
-        msys_tune_sock(cs);
-        g_clients[slot].fd = cs;
-        g_clients[slot].active = 1;
-        g_clients[slot].waiting_resp = 0;
-        g_clients[slot].accepted_at_ms = now;
-        g_clients[slot].last_activity_ms = now;
-        g_clients[slot].len = 0u;
     }
 
-    size_t effective_cap = req_len < MSYS_IPC_BUF_CAP ? req_len : MSYS_IPC_BUF_CAP;
-
-    for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
-        MsysIpcClient *c = &g_clients[i];
-        if (!c->active || c->waiting_resp) continue;
-        if (!msys_sock_valid(c->fd)) {
-            msys_close_client_locked(i);
-            continue;
-        }
-
-        int peer_closed = 0;
-        int recv_intr = 0;
-        while (c->len < MSYS_IPC_BUF_CAP) {
-            size_t avail = MSYS_IPC_BUF_CAP - c->len;
-#ifdef _WIN32
-            int n = recv(c->fd, (char *)(c->buf + c->len), (int)avail, 0);
-#else
-            ssize_t n = recv(c->fd, c->buf + c->len, avail, 0);
-#endif
-            if (n > 0) {
-                c->len += (size_t)n;
-                c->last_activity_ms = msys_now_ms();
-                recv_intr = 0;
-                continue;
-            }
-            if (n == 0) {
-                peer_closed = 1;
-                break;
-            }
-            if (msys_is_intr()) {
-                if (recv_intr < MSYS_IPC_MAX_INTR) {
-                    recv_intr++;
+    if (result == 0) {
+        uint64_t now = msys_now_ms();
+        uint32_t newly_accepted = 0u;
+        int accept_intr = 0;
+        for (int iter = 0; iter < MSYS_IPC_MAX_CLIENTS; iter++) {
+            msys_sock_t cs = accept(g_listen_fd, NULL, NULL);
+            if (!msys_sock_valid(cs)) {
+                if (msys_is_intr() && accept_intr < MSYS_IPC_MAX_INTR) {
+                    accept_intr++;
+                    iter--;
                     continue;
                 }
                 break;
             }
-            if (msys_would_block()) break;
-            if (c->len > 0u) {
-                peer_closed = 1;
+            int slot = -1;
+            for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
+                if (!g_clients[i].active) {
+                    slot = i;
+                    break;
+                }
+            }
+            if (slot < 0 || !msys_set_nonblock(cs)) {
+                msys_queue_sock_close(cs, NULL, 0u, rejects, &nrejects, reject_cap);
+                continue;
+            }
+            msys_tune_sock(cs);
+            g_clients[slot].fd = cs;
+            g_clients[slot].active = 1;
+            g_clients[slot].waiting_resp = 0;
+            g_clients[slot].accepted_at_ms = now;
+            g_clients[slot].last_activity_ms = now;
+            g_clients[slot].len = 0u;
+            newly_accepted |= (1u << (uint32_t)slot);
+        }
+
+        for (int i = 0; i < MSYS_IPC_MAX_CLIENTS; i++) {
+            if ((newly_accepted & (1u << (uint32_t)i)) == 0u) continue;
+            int32_t got = msys_drain_client_locked(
+                i, req_len, effective_cap, client_id_out, req_out, rejects, &nrejects, reject_cap
+            );
+            if (got > 0) {
+                result = got;
                 break;
             }
-            msys_close_client_locked(i);
-            peer_closed = -1;
-            break;
         }
-        if (peer_closed < 0) continue;
-
-        size_t total = 0u;
-        int st = msys_http_complete(c->buf, c->len, effective_cap, &total, NULL);
-        if (st == -2 || (st == 1 && total > req_len)) {
-            msys_reject_client_locked(i, MSYS_HTTP_413, sizeof(MSYS_HTTP_413) - 1u);
-            continue;
-        }
-        if (st < 0) {
-            msys_close_client_locked(i);
-            continue;
-        }
-        if (st == 0) {
-            if (peer_closed) {
-                msys_close_client_locked(i);
-            } else if (msys_client_expired(c, msys_now_ms())) {
-                msys_reject_client_locked(i, MSYS_HTTP_408, sizeof(MSYS_HTTP_408) - 1u);
-            }
-            continue;
-        }
-
-        uint32_t id = (uint32_t)i;
-        client_id_out[0] = (uint8_t)(id & 0xFFu);
-        client_id_out[1] = (uint8_t)((id >> 8) & 0xFFu);
-        client_id_out[2] = (uint8_t)((id >> 16) & 0xFFu);
-        client_id_out[3] = (uint8_t)((id >> 24) & 0xFFu);
-        memcpy(req_out, c->buf, total);
-        if (c->len > total) {
-            size_t rem = c->len - total;
-            memmove(c->buf, c->buf + total, rem);
-            c->len = rem;
-        } else {
-            c->len = 0u;
-        }
-        c->waiting_resp = 1;
-        msys_ipc_unlock();
-        return msys_clamp_i32(total);
     }
 
     msys_ipc_unlock();
-    return 0;
+    msys_flush_rejects(rejects, nrejects);
+    return result;
 }
 
 int32_t msys_ipc_send_resp(int32_t client_id, const uint8_t *resp, size_t resp_len) {
-    if (client_id < 0 || client_id >= MSYS_IPC_MAX_CLIENTS) return -1;
+    if (client_id < 0) return -1;
     if (!resp && resp_len > 0u) return -1;
+    uint32_t uid = (uint32_t)client_id;
+    uint32_t slot = uid & MSYS_IPC_SLOT_MASK;
+    uint32_t gen = (uid >> MSYS_IPC_SLOT_BITS) & MSYS_IPC_GEN_MASK;
+    if (slot >= (uint32_t)MSYS_IPC_MAX_CLIENTS) return -1;
 
     msys_ipc_lock();
-    MsysIpcClient *c = &g_clients[client_id];
-    if (!c->active || !msys_sock_valid(c->fd)) {
+    MsysIpcClient *c = &g_clients[slot];
+    if (!c->active || !c->waiting_resp || c->gen != gen || !msys_sock_valid(c->fd)) {
         msys_ipc_unlock();
         return -1;
     }
-    msys_sock_t fd = c->fd;
-    c->fd = MSYS_INVALID_SOCK;
-    c->active = 0;
-    c->waiting_resp = 0;
-    c->accepted_at_ms = 0u;
-    c->last_activity_ms = 0u;
-    c->len = 0u;
+    msys_sock_t fd = msys_detach_client_locked((int)slot);
     msys_ipc_unlock();
 
     int sent = 0;
@@ -718,8 +846,17 @@ int32_t msys_http_get_local(
         }
     }
 
+    if (resp_len == 0u) {
+        (void)msys_closesock(s);
+        return 0;
+    }
+
     size_t got = 0u;
     int recv_intr = 0;
+    int eof = 0;
+    int last_st = 0;
+    int last_has_cl = 0;
+    size_t last_total = 0u;
     while (got < resp_len) {
         size_t avail = resp_len - got;
         if (avail > (size_t)INT32_MAX) avail = (size_t)INT32_MAX;
@@ -731,19 +868,28 @@ int32_t msys_http_get_local(
         if (n > 0) {
             got += (size_t)n;
             recv_intr = 0;
-            size_t total = 0u;
-            int has_cl = 0;
-            if (msys_http_complete(resp_out, got, resp_len, &total, &has_cl) == 1 && has_cl) {
-                break;
+            last_total = 0u;
+            last_has_cl = 0;
+            last_st = msys_http_complete(resp_out, got, resp_len, &last_total, &last_has_cl);
+            if (last_st < 0) {
+                (void)msys_closesock(s);
+                return -5;
+            }
+            if (last_st == 1 && last_has_cl) {
+                (void)msys_closesock(s);
+                return msys_clamp_i32(last_total);
             }
             continue;
         }
-        if (n == 0) break;
+        if (n == 0) {
+            eof = 1;
+            break;
+        }
         if (msys_is_intr()) {
             recv_intr++;
             if (recv_intr > MSYS_IPC_MAX_INTR && msys_elapsed_ms(start) >= (uint64_t)timeout_ms) {
                 (void)msys_closesock(s);
-                return got > 0u ? msys_clamp_i32(got) : -4;
+                return -4;
             }
             continue;
         }
@@ -751,20 +897,84 @@ int32_t msys_http_get_local(
             int rem = msys_rem_timeout_ms(start, timeout_ms);
             if (rem <= 0) {
                 (void)msys_closesock(s);
-                return got > 0u ? msys_clamp_i32(got) : -4;
+                return -4;
             }
             int wr = msys_wait_sock(s, 0, rem);
-            if (wr <= 0) {
+            if (wr == 0) {
                 (void)msys_closesock(s);
-                return got > 0u ? msys_clamp_i32(got) : -4;
+                return -4;
+            }
+            if (wr < 0) {
+                (void)msys_closesock(s);
+                return -5;
             }
             continue;
         }
-        break;
+        (void)msys_closesock(s);
+        return -5;
+    }
+
+    if (!eof) {
+        /* Buffer filled without completing a Content-Length response. For a
+         * close-delimited body with complete headers, confirm clean EOF so an
+         * exact-fit response succeeds while an oversized one fails closed. */
+        if (last_st != 1 || last_has_cl) {
+            (void)msys_closesock(s);
+            return -5;
+        }
+        recv_intr = 0;
+        for (;;) {
+            uint8_t extra = 0u;
+#ifdef _WIN32
+            int n = recv(s, (char *)&extra, 1, 0);
+#else
+            ssize_t n = recv(s, &extra, 1u, 0);
+#endif
+            if (n == 0) {
+                eof = 1;
+                break;
+            }
+            if (n > 0) {
+                (void)msys_closesock(s);
+                return -5;
+            }
+            if (msys_is_intr()) {
+                recv_intr++;
+                if (recv_intr > MSYS_IPC_MAX_INTR && msys_elapsed_ms(start) >= (uint64_t)timeout_ms) {
+                    (void)msys_closesock(s);
+                    return -4;
+                }
+                continue;
+            }
+            if (msys_would_block()) {
+                int rem = msys_rem_timeout_ms(start, timeout_ms);
+                if (rem <= 0) {
+                    (void)msys_closesock(s);
+                    return -4;
+                }
+                int wr = msys_wait_sock(s, 0, rem);
+                if (wr == 0) {
+                    (void)msys_closesock(s);
+                    return -4;
+                }
+                if (wr < 0) {
+                    (void)msys_closesock(s);
+                    return -5;
+                }
+                continue;
+            }
+            (void)msys_closesock(s);
+            return -5;
+        }
     }
 
     (void)msys_closesock(s);
-    return msys_clamp_i32(got);
+    if (!eof || got == 0u) return -5;
+    last_total = 0u;
+    last_has_cl = 0;
+    last_st = msys_http_complete(resp_out, got, resp_len, &last_total, &last_has_cl);
+    if (last_st != 1) return -5;
+    return msys_clamp_i32(last_has_cl ? last_total : got);
 }
 
 uint64_t msys_pid(void) {
@@ -803,21 +1013,20 @@ static int msys_load_advapi(MsysAdvapi *out) {
     AcquireSRWLockExclusive(&g_advapi_lock);
     if (!g_advapi.attempted) {
         g_advapi.attempted = 1;
-        /* Load strictly from the already-loaded module or System32 to prevent
-         * CWD DLL hijacking. Kept loaded for process lifetime (no unload). */
-        HMODULE hm = GetModuleHandleW(L"advapi32.dll");
-        if (!hm) {
-            wchar_t sysdir[MAX_PATH];
-            UINT slen = GetSystemDirectoryW(sysdir, (UINT)MAX_PATH);
-            if (slen > 0u && slen < (UINT)MAX_PATH) {
-                wchar_t full[MAX_PATH + 32];
-                const wchar_t *sep = (sysdir[slen - 1u] == L'\\') ? L"" : L"\\";
-                int fn = swprintf(
-                    full, sizeof(full) / sizeof(full[0]), L"%ls%lsadvapi32.dll", sysdir, sep
-                );
-                if (fn > 0 && (size_t)fn < sizeof(full) / sizeof(full[0])) {
-                    hm = LoadLibraryW(full);
-                }
+        /* Always load from System32 with LoadLibraryW so this table owns a
+         * counted module reference and avoids CWD DLL hijacking. Kept loaded
+         * for process lifetime (never unloaded). */
+        HMODULE hm = NULL;
+        wchar_t sysdir[MAX_PATH];
+        UINT slen = GetSystemDirectoryW(sysdir, (UINT)MAX_PATH);
+        if (slen > 0u && slen < (UINT)MAX_PATH) {
+            wchar_t full[MAX_PATH + 32];
+            const wchar_t *sep = (sysdir[slen - 1u] == L'\\') ? L"" : L"\\";
+            int fn = swprintf(
+                full, sizeof(full) / sizeof(full[0]), L"%ls%lsadvapi32.dll", sysdir, sep
+            );
+            if (fn > 0 && (size_t)fn < sizeof(full) / sizeof(full[0])) {
+                hm = LoadLibraryW(full);
             }
         }
         if (hm) {
@@ -987,7 +1196,7 @@ int32_t msys_write_file_private(
         }
         fh = CreateFileW(
             tmp_w,
-            GENERIC_WRITE | DELETE,
+            GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES,
             0u,
             &sa,
             CREATE_NEW,
@@ -1000,6 +1209,13 @@ int32_t msys_write_file_private(
     (void)LocalFree(sd);
     if (fh == INVALID_HANDLE_VALUE) return -3;
 
+    DWORD fs_flags = 0u;
+    if (!GetVolumeInformationByHandleW(fh, NULL, 0u, NULL, NULL, &fs_flags, NULL, 0u) ||
+        (fs_flags & FILE_PERSISTENT_ACLS) == 0u) {
+        (void)CloseHandle(fh);
+        (void)DeleteFileW(tmp_w);
+        return -2;
+    }
     size_t off = 0u;
     int io_ok = 1;
     while (off < data_len) {

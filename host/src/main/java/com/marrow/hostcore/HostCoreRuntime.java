@@ -1,0 +1,2308 @@
+package com.marrow.hostcore;
+
+import com.marrow.bridge.MarrowBridge;
+import java.io.File;
+import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Properties;
+
+/**
+ * Unified lifecycle manager for all Marrow {@code hostcore} components across
+ * Minecraft 1.7.10, 1.21.1, and 26.1.2 (Java 8..21 JNI and Java 22+ FFM).
+ *
+ * <p>Owns the 4096-byte, 128-byte-aligned {@code HostFrame}, five disjoint
+ * cache-line-padded SPSC rings ({@link DualSpscRing.DualDomainRings}), the
+ * rate-limited {@link HostDiagRing}, mappings, declarative {@code MCPT1} patch
+ * table, persistent {@link TransformCache}, and all host-side gameplay/render
+ * synchronization helpers. Client/render commands and server commands are
+ * drained exclusively on their respective domain rings without cross-thread
+ * contention.
+ */
+public final class HostCoreRuntime {
+    /** Maximum number of mounted {@code .clot} image slots ({@code 0..15}). */
+    public static final int MAX_CLOT_SLOTS = 16;
+
+    /** Maximum number of {@code .clot} sections in the fixed 256-byte directory. */
+    public static final int CLOT_MAX_SECTIONS = 16;
+
+    /** Minimum canonical {@code .clot} section count. */
+    public static final int CLOT_MIN_SECTIONS = 10;
+
+    /** {@code .clot} header byte size ({@code 0x000..0x03F}). */
+    public static final int CLOT_HEADER_BYTES = 64;
+
+    /** {@code .clot} combined header + directory byte size ({@code 0x000..0x13F}). */
+    public static final int CLOT_HEADER_AND_DIR_BYTES = 320;
+
+    /** {@code .clot} section index for tagged binary registry subtables. */
+    public static final int SECT_BIN_TABLES = 5;
+
+    /** {@code .clot} section index for SoA class-patch table. */
+    public static final int SECT_CLASS_PATCHES = 6;
+
+    /** {@code .clot} section index for immutable 64-byte-padded data arena. */
+    public static final int SECT_DATA_ARENA = 9;
+
+    /** {@code .clot} section index for declarative content definitions ({@code MCNT}/{@code MTAG}). */
+    public static final int SECT_CONTENT_DEFS = 10;
+
+    /** Little-endian FourCC for embedded {@code MVMAP} v1 symbol table ({@code "MMAP"}). */
+    public static final int FOURCC_MMAP = 0x50414D4D;
+
+    /** Canonical class-patch key storing the compiled {@code MCPT1} patch table. */
+    public static final String MCPT1_PATCH_ENTRY_NAME = "marrow/mcpt1";
+
+    /** Optional {@code marrow_query} kind probing the 8-byte native ABI schema hash. */
+    public static final long QUERY_ABI_SCHEMA_HASH = 13L;
+
+    /** Compiled ABI schema hash fingerprint verified against {@link HostAbi#ABI_SCHEMA_HASH}. */
+    public static final long COMPILED_ABI_SCHEMA_HASH = 0xDDF946659267068CL;
+
+    /** Fixed 24-byte payload header length for {@link HostAbi#CMD_PORT_MIRROR_SYNC}. */
+    public static final int CMD_PORT_MIRROR_HEADER_BYTES = 24;
+
+    /** Fixed 16-byte payload header length for {@link HostAbi#CMD_COMPONENT_INTERN}. */
+    public static final int CMD_COMPONENT_INTERN_HEADER_BYTES = 16;
+
+    /** Flag bit on {@link HostAbi#CMD_PORT_MIRROR_SYNC} requesting removal when {@code slot_count == 0}. */
+    public static final int PORT_SYNC_FLAG_REMOVE = 1 << 0;
+
+    private static final long MAX_QUERY_BYTES = 64L * 1024L * 1024L;
+    private static final int MAX_DRAIN_PER_CALL = 1024;
+    private static final int SCRATCH_CMD_BYTES = 65536;
+    private static final int NATIVE_DIAG_HEADER_BYTES = 8;
+    private static final byte[] CLOT_MAGIC = { 'C', 'L', 'O', 'T', 'I', 'M', 'G', '1' };
+    private static final byte[] MVMAP_MAGIC = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+    private static final int CLOT_PATCH_STRIDE = 28;
+    private static final int CLOT_FORMAT_VERSION = 1;
+    private static final int CLOT_MAX_BIN_ENTRIES = 1024;
+
+    /** Observer receiving validated inventory mutations and host-executed server commands. */
+    public interface ServerCommandListener {
+        /** Called when an inventory command on {@code serverCmd} passes player/meta_id validation. */
+        default void onValidatedInventoryCommand(PlayerInvSync.ValidatedCommand command) {}
+
+        /**
+         * Called for other server-domain commands not handled internally by {@link HostCoreRuntime}.
+         * Return {@code true} if handled.
+         */
+        default boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+            return false;
+        }
+    }
+
+    /** Observer receiving host-executed client-domain commands. */
+    public interface ClientCommandListener {
+        /**
+         * Called for client-domain commands not handled internally by {@link HostCoreRuntime}.
+         * Return {@code true} if handled.
+         */
+        boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length);
+    }
+
+    private final NativeBackend backend;
+    private final Path gameDir;
+    private final int mcVersion;
+    private final boolean headless;
+    private final boolean agentEnabled;
+    private final boolean dedicatedServer;
+    private final long startNs;
+    private final OffHeapRegion hostFrame;
+    private final DualSpscRing.DualDomainRings rings;
+    private final Object queryLock = new Object();
+    private OffHeapRegion queryBuf;
+    private final HostDiagRing diagRing;
+
+    private final WorldEventGate worldEventGate;
+    private final ComponentInternBridge componentBridge;
+    private final PlayerInvSync playerInvSync;
+    private final PortMirrorContainer.Store portStore;
+    private final InputDpiNormalizer inputNormalizer;
+    private final RenderFrameSync renderFrameSync;
+    private final SoundCommandQueue soundQueue;
+    private final VesselAotRuntime.StartupDeduplicator startupDeduplicator;
+
+    // Reusable thread-confined scratch buffers (zero allocation on hot paths).
+    private final byte[] clientFrameScratch = new byte[(int) HostAbi.HOST_FRAME_BYTES];
+    private final ByteBuffer clientFrameBuf =
+        ByteBuffer.wrap(clientFrameScratch).order(ByteOrder.LITTLE_ENDIAN);
+    private final byte[] clientCmdScratch = new byte[SCRATCH_CMD_BYTES];
+    private final byte[] serverCmdScratch = new byte[SCRATCH_CMD_BYTES];
+    private final byte[] serverEventScratch = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
+    private final Object diagDrainLock = new Object();
+    private final byte[] diagScratch = new byte[4096];
+
+    private final Path[] mountedClots = new Path[MAX_CLOT_SLOTS];
+    private final Path[] discoveredClots = new Path[MAX_CLOT_SLOTS];
+    private final List<String> forwardedConfigKeys = new ArrayList<String>();
+
+    private volatile int mountedClotCount;
+    private volatile int discoveredClotCount;
+    private volatile SymbolTable symbolTable;
+    private volatile McptPatchReader.PatchTable patchTable;
+    private volatile byte[] mcptDigest;
+    private volatile TransformCache transformCache;
+    private volatile Msh2ShapeReader shapeReader;
+    private volatile ItemDef88[] itemDefs = new ItemDef88[0];
+    private volatile Map<Long, ItemDef88> itemDefsByHash = Collections.emptyMap();
+    private volatile WorldIdMap17 worldIdMap17;
+    private volatile Path worldDir;
+
+    private volatile long activeHooksMask;
+    private volatile boolean initialized;
+    private volatile boolean shutdownDone;
+    private volatile boolean strictSchemaHash;
+    private volatile boolean bridgeInstalled;
+    private volatile long clientTickCount;
+    private volatile long serverTickCount;
+    private volatile long frameCount;
+    private volatile int lastOutFlags;
+
+    private volatile WorldEventGate.DefIdResolver blockDefIdResolver;
+    private volatile PlayerInvSync.ItemMaxStackResolver itemMaxStackResolverOverride;
+    private volatile ServerCommandListener serverCommandListener;
+    private volatile ClientCommandListener clientCommandListener;
+    private volatile SoundCommandQueue.SoundPlayer soundPlayer;
+    private volatile Object bridgeAdapter;
+
+    private final PlayerInvSync.ItemMaxStackResolver effectiveMaxStackResolver =
+        new PlayerInvSync.ItemMaxStackResolver() {
+            @Override
+            public int maxStackForItem(long itemHash) {
+                PlayerInvSync.ItemMaxStackResolver override = itemMaxStackResolverOverride;
+                if (override != null) {
+                    return override.maxStackForItem(itemHash);
+                }
+                ItemDef88 def = itemDefsByHash.get(Long.valueOf(itemHash));
+                return def != null && def.maxStack > 0 ? def.maxStack : PlayerInvSync.DEFAULT_MAX_STACK;
+            }
+        };
+
+    private final WorldEventGate.EventSink blockEventSink = new WorldEventGate.EventSink() {
+        @Override
+        public int onEvent(
+            long serverTick,
+            int eventKind,
+            long hookBit,
+            long playerEntityId,
+            int dimId,
+            long blockPos64,
+            int face,
+            int handOrdinal,
+            boolean sneaking,
+            int defId,
+            int stateMeta,
+            Object heldStack
+        ) {
+            int mods = WorldEventGate.packInteractMods(face, handOrdinal, sneaking);
+            int lo = (int) blockPos64;
+            int hi = (int) (blockPos64 >>> 32);
+            int payload = WorldEventGate.packStatePayload(defId, stateMeta);
+            encodeEventRecord(serverEventScratch, 0, eventKind, mods, lo, hi, payload);
+            if (!rings.serverEvent.tryPush(serverEventScratch, 0, serverEventScratch.length)) {
+                diagRing.warn(
+                    "SERVER_EVENT_RING_FULL",
+                    "Dropped server event kind=" + eventKind + " pos64=0x" + Long.toHexString(blockPos64)
+                        + " dropped=" + rings.serverEvent.dropped()
+                );
+            }
+            if (hookBit != 0L) {
+                hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
+                hostFrame.putInt(HostAbi.HF_CLICKED_FACE, face);
+                hostFrame.putInt(HostAbi.HF_INTERACT_FLAGS, (sneaking ? 1 : 0) | ((handOrdinal & 1) << 1));
+                int out = dispatchIfActive(hookBit);
+                drainServerCommands();
+                return out;
+            }
+            return 0;
+        }
+    };
+
+    /** Creates a runtime with default ring sizes (64 KiB event/cmd, 16 KiB diag) and a new {@link HostDiagRing}. */
+    public HostCoreRuntime(
+        NativeBackend backend,
+        Path gameDir,
+        int mcVersion,
+        boolean headless,
+        boolean agentEnabled,
+        boolean dedicatedServer
+    ) {
+        this(
+            backend,
+            gameDir,
+            mcVersion,
+            headless,
+            agentEnabled,
+            dedicatedServer,
+            DualSpscRing.DualDomainRings.DEFAULT_EVENT_CAP,
+            DualSpscRing.DualDomainRings.DEFAULT_CMD_CAP,
+            DualSpscRing.DualDomainRings.DEFAULT_DIAG_CAP,
+            new HostDiagRing()
+        );
+    }
+
+    /** Creates a runtime with explicit ring capacities and diagnostic ring (useful for deterministic testing). */
+    public HostCoreRuntime(
+        NativeBackend backend,
+        Path gameDir,
+        int mcVersion,
+        boolean headless,
+        boolean agentEnabled,
+        boolean dedicatedServer,
+        long eventRingCap,
+        long cmdRingCap,
+        long diagRingCap,
+        HostDiagRing diagRing
+    ) {
+        this.backend = Objects.requireNonNull(backend, "backend");
+        this.gameDir = Objects.requireNonNull(gameDir, "gameDir").toAbsolutePath();
+        this.mcVersion = mcVersion;
+        this.headless = headless;
+        this.agentEnabled = agentEnabled;
+        this.dedicatedServer = dedicatedServer;
+        this.diagRing = Objects.requireNonNull(diagRing, "diagRing");
+        this.startNs = System.nanoTime();
+
+        // Confirm compiled HostAbi matches this runtime's expected schema hash.
+        HostAbi.verifySchemaHash(COMPILED_ABI_SCHEMA_HASH);
+
+        this.hostFrame = backend.allocAligned(HostAbi.HOST_FRAME_BYTES, HostAbi.ALIGNMENT);
+        this.rings = DualSpscRing.DualDomainRings.allocate(backend, eventRingCap, cmdRingCap, diagRingCap);
+        this.queryBuf = backend.allocAligned(4096L, HostAbi.ALIGNMENT);
+
+        this.worldEventGate = new WorldEventGate();
+        this.componentBridge = new ComponentInternBridge();
+        this.playerInvSync = new PlayerInvSync();
+        this.shapeReader = Msh2ShapeReader.empty();
+        this.portStore = new PortMirrorContainer.Store();
+        this.worldIdMap17 = new WorldIdMap17();
+        this.inputNormalizer = new InputDpiNormalizer();
+        this.renderFrameSync = new RenderFrameSync();
+        this.soundQueue = new SoundCommandQueue();
+        this.startupDeduplicator = new VesselAotRuntime.StartupDeduplicator();
+
+        this.symbolTable = defaultSymbolTable(mcVersion);
+        this.patchTable = McptPatchReader.PatchTable.EMPTY;
+
+        initializeHostFrameHeader();
+    }
+
+    private void initializeHostFrameHeader() {
+        hostFrame.putInt(HostAbi.HF_MAGIC, HostAbi.FRAME_MAGIC);
+        hostFrame.putInt(HostAbi.HF_ABI_VERSION, HostAbi.ABI_VERSION);
+        hostFrame.putInt(HostAbi.HF_MC_VERSION_ID, mcVersion);
+        hostFrame.putInt(HostAbi.HF_HOST_FLAGS, computeHostFlags());
+        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+        hostFrame.putFloat(HostAbi.HF_OUT_FOV_SCALE, 1.0f);
+        hostFrame.putShort(HostAbi.HF_BAKE_ICON_CAP, (short) HostAbi.BAKE_ICON_CAP);
+        rings.bindToHostFrame(hostFrame);
+    }
+
+    private int computeHostFlags() {
+        int flags = 0;
+        if (headless) {
+            flags |= HostAbi.HOST_FLAG_HEADLESS;
+        }
+        if (agentEnabled) {
+            flags |= HostAbi.HOST_FLAG_AGENT;
+        }
+        if (dedicatedServer) {
+            flags |= HostAbi.HOST_FLAG_SERVER;
+        }
+        String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+        if (os.contains("mac")) {
+            flags |= HostAbi.HOST_FLAG_MACOS;
+        }
+        return flags;
+    }
+
+    private long computeHostCaps() {
+        long caps = backend.hostCapBit() | HostAbi.HCAP_PLAYER_INV | HostAbi.HCAP_SOUND_OPENAL;
+        McptPatchReader.PatchTable pt = patchTable;
+        if (pt != null && !pt.isEmpty()) {
+            caps |= HostAbi.HCAP_AOT_PATCHES;
+        }
+        return caps;
+    }
+
+    private static SymbolTable defaultSymbolTable(int mcCode) {
+        if (Integer.compareUnsigned(mcCode, SymbolTable.IDENTITY_MIN_MC_CODE) >= 0) {
+            return SymbolTable.identity(mcCode);
+        }
+        byte[] empty = new byte[SymbolTable.MIN_BYTES];
+        System.arraycopy(MVMAP_MAGIC, 0, empty, 0, MVMAP_MAGIC.length);
+        Xxh64.putLe32(empty, 8, mcCode);
+        byte[] digest = Blake3.hash(empty, 0, SymbolTable.HEADER_BYTES);
+        System.arraycopy(digest, 0, empty, SymbolTable.HEADER_BYTES, SymbolTable.CHECKSUM_BYTES);
+        return SymbolTable.parse(empty);
+    }
+
+    /** Enables or disables failing startup if the native backend does not implement {@link #QUERY_ABI_SCHEMA_HASH}. */
+    public void setStrictSchemaHash(boolean strict) {
+        this.strictSchemaHash = strict;
+    }
+
+    /** Sets the optional block defId resolver used by {@link WorldEventGate}. */
+    public void setBlockDefIdResolver(WorldEventGate.DefIdResolver resolver) {
+        this.blockDefIdResolver = resolver;
+    }
+
+    /** Overrides per-item max stack size resolution for {@link PlayerInvSync} command validation. */
+    public void setItemMaxStackResolver(PlayerInvSync.ItemMaxStackResolver resolver) {
+        this.itemMaxStackResolverOverride = resolver;
+    }
+
+    /** Sets the listener receiving validated inventory mutations and server-domain commands. */
+    public void setServerCommandListener(ServerCommandListener listener) {
+        this.serverCommandListener = listener;
+    }
+
+    /** Sets the listener receiving non-sound client-domain commands. */
+    public void setClientCommandListener(ClientCommandListener listener) {
+        this.clientCommandListener = listener;
+    }
+
+    /** Sets the sound player invoked when draining {@link SoundCommandQueue} on client ticks. */
+    public void setSoundPlayer(SoundCommandQueue.SoundPlayer player) {
+        this.soundPlayer = player;
+    }
+
+    /**
+     * Verifies that the bound native backend reports {@code abiVersion() == 1} and matches
+     * {@link HostAbi#ABI_SCHEMA_HASH} when queried.
+     *
+     * @throws IllegalStateException if the backend is not bound or reports a mismatched ABI/schema.
+     */
+    public void verifyNativeAbi() {
+        if (!backend.isBound()) {
+            throw new IllegalStateException("Cannot verify native ABI: backend is not bound");
+        }
+        int magic = hostFrame.getInt(HostAbi.HF_MAGIC);
+        if (magic != HostAbi.FRAME_MAGIC) {
+            throw new IllegalStateException("HostFrame magic corrupted: 0x" + Integer.toHexString(magic));
+        }
+        int nativeAbi = backend.abiVersion();
+        if (nativeAbi != HostAbi.ABI_VERSION) {
+            String msg = "Marrow ABI version mismatch: java=" + HostAbi.ABI_VERSION + " native=" + nativeAbi;
+            diagRing.error("ABI_VERSION_MISMATCH", msg);
+            throw new IllegalStateException(msg);
+        }
+        synchronized (queryLock) {
+            if (queryBuf.address() == 0L) {
+                if (strictSchemaHash) {
+                    throw new IllegalStateException("Cannot query native ABI schema hash: scratch address is 0");
+                }
+                diagRing.warn("ABI_SCHEMA_QUERY_SKIPPED", "Skipping native schema hash query (scratch address is 0)");
+                return;
+            }
+            long got = backend.query(QUERY_ABI_SCHEMA_HASH, 0L, queryBuf.address(), 8L);
+            if (got == 8L) {
+                long nativeHash = queryBuf.getLong(0L);
+                verifySchemaHash(nativeHash);
+            } else if (got >= 0L) {
+                String msg = "Unexpected native ABI schema hash byte length: " + got;
+                diagRing.error("ABI_SCHEMA_BAD_LEN", msg);
+                throw new IllegalStateException(msg);
+            } else if (strictSchemaHash) {
+                String msg = "Native backend does not report ABI schema hash (query returned " + got + ")";
+                diagRing.error("ABI_SCHEMA_UNAVAILABLE", msg);
+                throw new IllegalStateException(msg);
+            } else {
+                diagRing.warn(
+                    "ABI_SCHEMA_UNAVAILABLE",
+                    "Native backend returned " + got + " for ABI schema hash query; verified abiVersion=1 only"
+                );
+            }
+        }
+    }
+
+    /**
+     * Verifies an explicit native schema hash via {@link HostAbi#verifySchemaHash(long)},
+     * recording an error to {@link HostDiagRing} before throwing on mismatch.
+     */
+    public void verifySchemaHash(long nativeSchemaHash) {
+        try {
+            HostAbi.verifySchemaHash(nativeSchemaHash);
+        } catch (IllegalStateException mismatch) {
+            diagRing.error("ABI_SCHEMA_MISMATCH", mismatch.getMessage());
+            throw mismatch;
+        }
+    }
+
+    /** Initializes the native runtime against {@link #hostFrame()} with {@code glLoaderAddr = 0}. */
+    public synchronized boolean init() {
+        return init(0L);
+    }
+
+    /**
+     * Verifies the native ABI (and schema hash if supported) and calls {@code backend.init}.
+     *
+     * @throws IllegalStateException on ABI version or schema hash mismatch, or if the backend rejects init.
+     */
+    public synchronized boolean init(long glLoaderAddr) {
+        return initInternal(glLoaderAddr, false, 0L);
+    }
+
+    /**
+     * Verifies the native ABI and an explicit {@code nativeSchemaHash} before calling {@code backend.init}.
+     *
+     * @throws IllegalStateException on ABI version or schema hash mismatch, or if the backend rejects init.
+     */
+    public synchronized boolean init(long glLoaderAddr, long nativeSchemaHash) {
+        return initInternal(glLoaderAddr, true, nativeSchemaHash);
+    }
+
+    private boolean initInternal(long glLoaderAddr, boolean hasExplicitHash, long explicitHash) {
+        if (shutdownDone) {
+            throw new IllegalStateException("HostCoreRuntime has already been shut down");
+        }
+        if (initialized) {
+            return true;
+        }
+        if (hasExplicitHash) {
+            verifySchemaHash(explicitHash);
+        }
+        if (!backend.isBound()) {
+            diagRing.warn("INIT_UNBOUND", "HostCoreRuntime.init called while native backend is unbound");
+            return false;
+        }
+        verifyNativeAbi();
+        hostFrame.putInt(HostAbi.HF_HOST_FLAGS, computeHostFlags());
+        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+        rings.bindToHostFrame(hostFrame);
+        publishBridgeAddresses();
+
+        int rc = backend.init(hostFrame.address(), glLoaderAddr);
+        if (rc != 0) {
+            String msg = "Native backend init failed with code " + rc;
+            diagRing.error("NATIVE_INIT_FAILED", msg);
+            throw new IllegalStateException(msg);
+        }
+        long bootUs = Math.max(1L, (System.nanoTime() - startNs) / 1000L);
+        if (hostFrame.getLong(HostAbi.HF_BOOT_US) == 0L) {
+            hostFrame.putLong(HostAbi.HF_BOOT_US, bootUs);
+        }
+        initialized = true;
+        syncHooksMask();
+        diagRing.info(
+            "RUNTIME_INIT",
+            "Initialized backend=" + backend.backendName()
+                + " mc=" + mcVersion
+                + " clots=" + mountedClotCount
+                + " hooks=0x" + Long.toHexString(activeHooksMask)
+        );
+        return true;
+    }
+
+    /**
+     * Forwards {@code game_dir} and Marrow JVM system properties ({@code marrow.perf.*},
+     * {@code marrow.bloodstream.*}, {@code marrow.vessel.*}, {@code marrow.agent},
+     * {@code marrow.headless}, {@code marrow.world_dir}) to {@code backend.setConfig}.
+     *
+     * @return number of configuration entries forwarded to the backend.
+     */
+    public int forwardSystemProperties() {
+        return forwardSystemProperties(System.getProperties());
+    }
+
+    /**
+     * Forwards {@code game_dir} and Marrow configuration keys from {@code props} to
+     * {@code backend.setConfig} in deterministic sorted key order.
+     */
+    public synchronized int forwardSystemProperties(Properties props) {
+        Objects.requireNonNull(props, "props");
+        String wd = props.getProperty("marrow.world_dir");
+        if (wd != null && !wd.trim().isEmpty()) {
+            try {
+                this.worldDir = Paths.get(wd.trim()).toAbsolutePath();
+            } catch (InvalidPathException e) {
+                diagRing.warn("CONFIG_BAD_WORLD_DIR", "Invalid marrow.world_dir '" + wd + "': " + e.getMessage());
+            }
+        }
+        if (!backend.isBound()) {
+            return 0;
+        }
+        int sent = 0;
+        long flags = computeHostFlags() & 0xFFFFFFFFL;
+        if (sendConfig(flags, "game_dir", gameDir.toString())) {
+            sent++;
+        }
+        List<String> keys = new ArrayList<String>();
+        for (String name : props.stringPropertyNames()) {
+            if (shouldForwardProperty(name)) {
+                keys.add(name);
+            }
+        }
+        Collections.sort(keys);
+        for (int i = 0; i < keys.size(); i++) {
+            String propName = keys.get(i);
+            String val = props.getProperty(propName);
+            if (val == null) {
+                continue;
+            }
+            String configKey = propName.substring("marrow.".length());
+            if (sendConfig(0L, configKey, val)) {
+                sent++;
+            }
+        }
+        return sent;
+    }
+
+    private static boolean shouldForwardProperty(String name) {
+        if (name == null || !name.startsWith("marrow.")) {
+            return false;
+        }
+        if ("marrow.agent".equals(name) || "marrow.headless".equals(name) || "marrow.world_dir".equals(name)) {
+            return true;
+        }
+        return (name.startsWith("marrow.perf.") && name.length() > "marrow.perf.".length())
+            || (name.startsWith("marrow.bloodstream.") && name.length() > "marrow.bloodstream.".length())
+            || (name.startsWith("marrow.vessel.") && name.length() > "marrow.vessel.".length());
+    }
+
+    private boolean sendConfig(long flags, String key, String val) {
+        int rc = backend.setConfig(flags, key, val);
+        if (rc < 0) {
+            diagRing.warn("CONFIG_REJECTED", "setConfig rejected key='" + key + "' rc=" + rc);
+            return false;
+        }
+        forwardedConfigKeys.add(key);
+        return true;
+    }
+
+    /** Returns an immutable list of config keys successfully forwarded via {@link #forwardSystemProperties}. */
+    public synchronized List<String> forwardedConfigKeys() {
+        return Collections.unmodifiableList(new ArrayList<String>(forwardedConfigKeys));
+    }
+
+    /**
+     * Parses a {@link File#pathSeparator}-delimited {@code -Dmarrow.clot} property (up to 16 slots),
+     * falling back to {@code gameDir/pack.clot} or {@code gameDir/.marrow/pack.clot} when blank,
+     * and mounts each file into the native backend if bound.
+     *
+     * @return number of {@code .clot} images mounted (when bound) or discovered on disk (when unbound).
+     */
+    public synchronized int mountClots(String clotProp) {
+        return mountClots(resolveClotPaths(clotProp));
+    }
+
+    /** Mounts up to {@link #MAX_CLOT_SLOTS} (16) {@code .clot} files in slot order {@code 0..15}. */
+    public synchronized int mountClots(List<Path> paths) {
+        Arrays.fill(mountedClots, null);
+        Arrays.fill(discoveredClots, null);
+        mountedClotCount = 0;
+        discoveredClotCount = 0;
+        if (paths == null || paths.isEmpty()) {
+            return 0;
+        }
+        long t0 = System.nanoTime();
+        int disc = 0;
+        int mounted = 0;
+        for (int i = 0; i < paths.size(); i++) {
+            Path p = paths.get(i);
+            if (p == null) {
+                continue;
+            }
+            if (disc >= MAX_CLOT_SLOTS) {
+                diagRing.warn(
+                    "CLOT_SLOT_LIMIT",
+                    "Ignoring clot beyond " + MAX_CLOT_SLOTS + " slots: " + p
+                );
+                break;
+            }
+            Path abs = p.toAbsolutePath();
+            if (!Files.isRegularFile(abs)) {
+                diagRing.warn("CLOT_MISSING", "Clot file not found: " + abs);
+                continue;
+            }
+            discoveredClots[disc++] = abs;
+            if (backend.isBound()) {
+                long mapped = backend.mmapClot(mounted, abs.toString());
+                if (mapped > 0L) {
+                    String cfgKey = mounted == 0 ? "clot_path" : ("clot_path." + mounted);
+                    int rc = backend.setConfig(0L, cfgKey, abs.toString());
+                    if (rc < 0) {
+                        diagRing.warn("CLOT_CONFIG_WARN", "setConfig failed for " + cfgKey + " rc=" + rc);
+                    }
+                    mountedClots[mounted++] = abs;
+                } else {
+                    diagRing.error(
+                        "CLOT_MOUNT_FAIL",
+                        "Failed to mount clot slot " + mounted + ": " + abs + " rc=" + mapped
+                    );
+                }
+            }
+        }
+        discoveredClotCount = disc;
+        mountedClotCount = mounted;
+        if (mounted > 0) {
+            hostFrame.putLong(HostAbi.HF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
+            syncHooksMask();
+        }
+        return backend.isBound() ? mounted : disc;
+    }
+
+    private List<Path> resolveClotPaths(String clotProp) {
+        if (clotProp == null || clotProp.trim().isEmpty()) {
+            Path p0 = gameDir.resolve("pack.clot");
+            if (Files.isRegularFile(p0)) {
+                return Collections.singletonList(p0);
+            }
+            Path p1 = gameDir.resolve(".marrow").resolve("pack.clot");
+            if (Files.isRegularFile(p1)) {
+                return Collections.singletonList(p1);
+            }
+            return Collections.emptyList();
+        }
+        List<String> raw = splitClotPaths(clotProp, File.pathSeparator);
+        List<Path> out = new ArrayList<Path>(raw.size());
+        for (int i = 0; i < raw.size(); i++) {
+            String seg = raw.get(i);
+            try {
+                out.add(Paths.get(seg));
+            } catch (InvalidPathException e) {
+                diagRing.warn("CLOT_BAD_PATH", "Invalid clot path '" + seg + "': " + e.getMessage());
+            }
+        }
+        return out;
+    }
+
+    /** Splits a path-separated clot list into trimmed non-empty segments (preserving entries beyond 16 so callers can warn). */
+    public static List<String> splitClotPaths(String prop, String sep) {
+        if (prop == null || prop.trim().isEmpty() || sep == null || sep.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<String>();
+        for (int i = 0, j; i <= prop.length(); i = j + sep.length()) {
+            j = prop.indexOf(sep, i);
+            if (j < 0) {
+                j = prop.length();
+            }
+            String seg = prop.substring(i, j).trim();
+            if (!seg.isEmpty()) {
+                out.add(seg);
+            }
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    /** Returns an immutable list of active {@code .clot} paths discovered on disk (in slot order). */
+    public synchronized List<Path> activeClotPaths() {
+        int n = discoveredClotCount;
+        if (n == 0) {
+            return Collections.emptyList();
+        }
+        List<Path> out = new ArrayList<Path>(n);
+        for (int i = 0; i < n; i++) {
+            out.add(discoveredClots[i]);
+        }
+        return Collections.unmodifiableList(out);
+    }
+
+    /** Parses and installs an {@code MVMAP} v1 binary symbol table (or resets to default empty/identity if empty). */
+    public SymbolTable loadMappings(byte[] mvmapRaw) {
+        if (mvmapRaw == null || mvmapRaw.length == 0) {
+            SymbolTable fallback = defaultSymbolTable(mcVersion);
+            this.symbolTable = fallback;
+            if (!fallback.isIdentityMode()) {
+                diagRing.warn(
+                    "MVMAP_EMPTY",
+                    "No MVMAP symbol table supplied for obfuscated mc=" + mcVersion + "; lookups will return null"
+                );
+            }
+            return fallback;
+        }
+        try {
+            SymbolTable parsed = SymbolTable.parse(mvmapRaw);
+            this.symbolTable = parsed;
+            if (parsed.mcCode() != mcVersion) {
+                diagRing.warn(
+                    "MVMAP_MC_MISMATCH",
+                    "Loaded MVMAP mc_code=" + parsed.mcCode() + " differs from runtime mc=" + mcVersion
+                );
+            }
+            return parsed;
+        } catch (IllegalArgumentException e) {
+            diagRing.error("MVMAP_INVALID", "Failed to parse MVMAP symbol table: " + e.getMessage());
+            throw e;
+        }
+    }
+
+    /** Loads an {@code MVMAP} v1 symbol table from disk. */
+    public SymbolTable loadMappingsFromFile(Path filePath) throws IOException {
+        Objects.requireNonNull(filePath, "filePath");
+        return loadMappings(Files.readAllBytes(filePath));
+    }
+
+    /**
+     * Loads the first {@code MVMAP} v1 subtable ({@link #FOURCC_MMAP}) from mounted {@code .clot}
+     * {@link #SECT_BIN_TABLES}, querying the backend first when bound and falling back to
+     * direct BLAKE3-verified {@code .clot} inspection.
+     */
+    public SymbolTable loadMappingsFromMountedClots() {
+        byte[] raw = queryBytes(HostAbi.QUERY_BIN_SUBTABLE, Integer.toUnsignedLong(FOURCC_MMAP));
+        if (raw == null || raw.length == 0) {
+            List<Path> clots = activeClotPaths();
+            for (int i = 0; i < clots.size(); i++) {
+                Path clot = clots.get(i);
+                try {
+                    byte[] sub = ClotReader.readBinSubtable(clot, FOURCC_MMAP);
+                    if (sub != null && sub.length > 0) {
+                        raw = sub;
+                        break;
+                    }
+                } catch (IOException | IllegalArgumentException e) {
+                    diagRing.warn("CLOT_MVMAP_READ_FAIL", "Failed reading MVMAP from " + clot + ": " + e.getMessage());
+                }
+            }
+        }
+        return loadMappings(raw);
+    }
+
+    /** Parses and installs a declarative {@code MCPT1} patch table (or resets to empty if null/empty). */
+    public McptPatchReader.PatchTable loadMcptPatches(byte[] mcptRaw) {
+        if (mcptRaw == null || mcptRaw.length == 0) {
+            this.patchTable = McptPatchReader.PatchTable.EMPTY;
+            this.mcptDigest = null;
+            hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+            return this.patchTable;
+        }
+        try {
+            McptPatchReader.PatchTable parsed = McptPatchReader.read(mcptRaw);
+            this.patchTable = parsed;
+            this.mcptDigest = Blake3.hash(mcptRaw);
+            hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+            return parsed;
+        } catch (IllegalArgumentException e) {
+            diagRing.error("MCPT_INVALID", "Failed to parse MCPT1 patch table: " + e.getMessage());
+            throw e;
+        }
+    }
+
+    /** Loads a declarative {@code MCPT1} patch table from disk. */
+    public McptPatchReader.PatchTable loadMcptPatchesFromFile(Path filePath) throws IOException {
+        Objects.requireNonNull(filePath, "filePath");
+        return loadMcptPatches(Files.readAllBytes(filePath));
+    }
+
+    /**
+     * Loads and merges {@code MCPT1} patch tables ({@link #MCPT1_PATCH_ENTRY_NAME}) from mounted
+     * {@code .clot} {@link #SECT_CLASS_PATCHES} sections in slot order {@code 0..15}.
+     */
+    public McptPatchReader.PatchTable loadMcptPatchesFromMountedClots() {
+        List<Path> clots = activeClotPaths();
+        if (clots.size() <= 1 && backend.isBound()) {
+            long keyHash = Xxh64.hash(MCPT1_PATCH_ENTRY_NAME, 0L);
+            byte[] queried = queryBytes(HostAbi.QUERY_CLASS_PATCH, keyHash);
+            if (queried != null && queried.length > 0) {
+                return loadMcptPatches(queried);
+            }
+        }
+        if (clots.isEmpty()) {
+            return loadMcptPatches(null);
+        }
+        List<McptPatchReader.PatchEntry> merged = new ArrayList<McptPatchReader.PatchEntry>();
+        Blake3.Hasher combined = new Blake3.Hasher();
+        int totalPoolBytes = 0;
+        int loadedTables = 0;
+        for (int i = 0; i < clots.size(); i++) {
+            Path clot = clots.get(i);
+            try {
+                byte[] blob = ClotReader.readClassPatch(clot, MCPT1_PATCH_ENTRY_NAME);
+                if (blob == null || blob.length == 0) {
+                    continue;
+                }
+                McptPatchReader.PatchTable table = McptPatchReader.read(blob);
+                merged.addAll(table.entries());
+                totalPoolBytes += table.poolBytes();
+                combined.updateIntLe(blob.length);
+                combined.update(blob);
+                loadedTables++;
+            } catch (IOException | IllegalArgumentException e) {
+                diagRing.warn("CLOT_MCPT_READ_FAIL", "Failed reading MCPT1 from " + clot + ": " + e.getMessage());
+            }
+        }
+        if (loadedTables == 0) {
+            return loadMcptPatches(null);
+        }
+        if (loadedTables > 1) {
+            Collections.sort(merged, new Comparator<McptPatchReader.PatchEntry>() {
+                @Override
+                public int compare(McptPatchReader.PatchEntry a, McptPatchReader.PatchEntry b) {
+                    int cmp = a.owner.compareTo(b.owner);
+                    if (cmp != 0) {
+                        return cmp;
+                    }
+                    cmp = a.member.compareTo(b.member);
+                    if (cmp != 0) {
+                        return cmp;
+                    }
+                    cmp = a.desc.compareTo(b.desc);
+                    if (cmp != 0) {
+                        return cmp;
+                    }
+                    return Short.compare(a.priority, b.priority);
+                }
+            });
+        }
+        McptPatchReader.PatchTable table = new McptPatchReader.PatchTable(merged, totalPoolBytes);
+        this.patchTable = table;
+        this.mcptDigest = combined.digest();
+        hostFrame.putLong(HostAbi.HF_HOST_CAPS_MASK, computeHostCaps());
+        return table;
+    }
+
+    /** Loads {@link ItemDef88} records and optional {@link Msh2ShapeReader} shapes from an {@code MCNT} section. */
+    public void loadContentDefs(byte[] mcntRaw) {
+        if (mcntRaw == null || mcntRaw.length < ItemDef88.MCNT_HEADER_BYTES) {
+            return;
+        }
+        if (Xxh64.le32(mcntRaw, 0) != ItemDef88.MCNT_MAGIC) {
+            return;
+        }
+        try {
+            loadItemDefs(ItemDef88.decodeTableFromMcnt(mcntRaw));
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_ITEM_PARSE_FAIL", "Failed parsing MCNT item table: " + e.getMessage());
+        }
+        try {
+            Msh2ShapeReader shapes = Msh2ShapeReader.parseFromMcnt(mcntRaw);
+            if (shapes != null) {
+                this.shapeReader = shapes;
+            }
+        } catch (IllegalArgumentException e) {
+            diagRing.warn("MCNT_SHAPE_PARSE_FAIL", "Failed parsing MCNT shapes: " + e.getMessage());
+        }
+    }
+
+    /** Attempts to load optional {@code MCNT} content definitions from the first mounted {@code .clot} containing them. */
+    public void loadContentDefsFromMountedClots() {
+        byte[] raw = queryBytes(HostAbi.QUERY_CLOT_SECTION, SECT_CONTENT_DEFS);
+        if (raw == null || raw.length == 0) {
+            List<Path> clots = activeClotPaths();
+            for (int i = 0; i < clots.size(); i++) {
+                Path clot = clots.get(i);
+                try {
+                    byte[] sec = ClotReader.readSection(clot, SECT_CONTENT_DEFS);
+                    if (sec != null && sec.length >= ItemDef88.MCNT_HEADER_BYTES
+                        && Xxh64.le32(sec, 0) == ItemDef88.MCNT_MAGIC) {
+                        raw = sec;
+                        break;
+                    }
+                } catch (IOException | IllegalArgumentException e) {
+                    diagRing.warn("CLOT_MCNT_READ_FAIL", "Failed reading MCNT from " + clot + ": " + e.getMessage());
+                }
+            }
+        }
+        if (raw != null && raw.length > 0) {
+            loadContentDefs(raw);
+        }
+    }
+
+    /** Installs decoded {@link ItemDef88} metadata for max-stack validation and content queries. */
+    public void loadItemDefs(ItemDef88[] defs) {
+        if (defs == null || defs.length == 0) {
+            this.itemDefs = new ItemDef88[0];
+            this.itemDefsByHash = Collections.emptyMap();
+            return;
+        }
+        ItemDef88[] copy = defs.clone();
+        Map<Long, ItemDef88> map = new HashMap<Long, ItemDef88>(copy.length * 2);
+        for (int i = 0; i < copy.length; i++) {
+            ItemDef88 d = copy[i];
+            if (d != null) {
+                map.put(Long.valueOf(d.idHash), d);
+            }
+        }
+        this.itemDefs = copy;
+        this.itemDefsByHash = Collections.unmodifiableMap(map);
+    }
+
+    /** Parses and installs an {@code MSH2} block-shape table. */
+    public Msh2ShapeReader loadShapes(byte[] msh2Raw) {
+        if (msh2Raw == null || msh2Raw.length == 0) {
+            this.shapeReader = Msh2ShapeReader.empty();
+            return this.shapeReader;
+        }
+        try {
+            Msh2ShapeReader parsed = Msh2ShapeReader.parse(msh2Raw);
+            this.shapeReader = parsed;
+            return parsed;
+        } catch (IllegalArgumentException e) {
+            diagRing.error("MSH2_INVALID", "Failed to parse MSH2 shape table: " + e.getMessage());
+            throw e;
+        }
+    }
+
+    /**
+     * Opens the persistent {@link TransformCache} keyed by
+     * {@code blake3(name || bytes || agentJar || mappings)} using the active
+     * {@link SymbolTable} and {@code MCPT1} digest.
+     */
+    public TransformCache openTransformCache(Path cacheDir, byte[] agentJarBlake3) {
+        Path dir = cacheDir != null ? cacheDir : TransformCache.defaultCacheDir(gameDir);
+        TransformCache cache = new TransformCache(dir, agentJarBlake3, computeMappingsDigest(), diagRing);
+        this.transformCache = cache;
+        return cache;
+    }
+
+    /**
+     * Returns the 32-byte mappings digest used to key {@link TransformCache}.
+     * Equals {@code symbolTable.imageHash()} when no {@code MCPT1} patch table is loaded,
+     * and folds in the {@code MCPT1} digest when patches are active so patch changes invalidate cache entries.
+     */
+    public byte[] computeMappingsDigest() {
+        byte[] symHash = symbolTable.imageHash();
+        byte[] patchHash = this.mcptDigest;
+        if (patchHash == null) {
+            return symHash;
+        }
+        Blake3.Hasher h = new Blake3.Hasher();
+        h.update(symHash);
+        h.update(patchHash);
+        h.updateIntLe(mcVersion);
+        return h.digest();
+    }
+
+    /** Runs one fixed-rate client game tick on the client thread. */
+    public int onClientTick() {
+        return onClientTick(null, mcVersion);
+    }
+
+    /** Runs one fixed-rate client game tick on the client thread. */
+    public int onClientTick(Object mc, int versionTag) {
+        clientTickCount++;
+        hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
+        int out = dispatchIfActive(HostAbi.HOOK_CLIENT_TICK);
+        syncClientOutputs(out);
+        if (initialized && agentEnabled) {
+            int rc = backend.pollControl(hostFrame.address());
+            if (rc < 0) {
+                diagRing.warn("POLL_CONTROL_FAIL", "pollControl returned " + rc);
+            }
+            syncHooksMask();
+        }
+        drainClientCommands();
+        drainSoundQueueIfPlayerAttached();
+        drainNativeDiag();
+        return out;
+    }
+
+    /** Runs one fixed-rate server tick on the server thread. */
+    public int onServerTick() {
+        return onServerTick(null);
+    }
+
+    /** Runs one fixed-rate server tick on the server thread. */
+    public int onServerTick(Object server) {
+        long tick = serverTickCount + 1L;
+        serverTickCount = tick;
+        hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
+        int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
+        drainServerCommands();
+        if (dedicatedServer) {
+            drainNativeDiag();
+        }
+        return out;
+    }
+
+    /** Runs the start-of-frame render hook on the client/render thread. */
+    public int onFrameBegin() {
+        return onFrameBegin(null);
+    }
+
+    /** Runs the start-of-frame render hook on the client/render thread. */
+    public int onFrameBegin(Object mc) {
+        inputNormalizer.beginFrame();
+        long frameIdx = frameCount + 1L;
+        frameCount = frameIdx;
+        hostFrame.putLong(HostAbi.HF_FRAME_INDEX, frameIdx);
+        hostFrame.putLong(HostAbi.HF_WALL_TIME_NS, System.nanoTime() - startNs);
+        flushInputToHostFrame();
+        flushRenderToHostFrame();
+        int out = dispatchIfActive(HostAbi.HOOK_FRAME_BEGIN);
+        syncClientOutputs(out);
+        drainClientCommands();
+        drainSoundQueueIfPlayerAttached();
+        return out;
+    }
+
+    /** Runs the post-world 3D render hook on the client/render thread. */
+    public int onWorldPost() {
+        return onWorldPost(null, null, null, mcVersion);
+    }
+
+    /** Runs the post-world 3D render hook on the client/render thread. */
+    public int onWorldPost(Object target, Object mv, Object proj, int versionTag) {
+        flushRenderToHostFrame();
+        int out = dispatchIfActive(HostAbi.HOOK_WORLD_POST);
+        syncClientOutputs(out);
+        return out;
+    }
+
+    /** Runs the 2D HUD render hook on the client/render thread. */
+    public int onHud2d(float partialTick) {
+        return onHud2d(null, partialTick, mcVersion);
+    }
+
+    /** Runs the 2D HUD render hook on the client/render thread. */
+    public int onHud2d(Object target, float partialTick, int versionTag) {
+        renderFrameSync.setPartialTick(partialTick);
+        hostFrame.putFloat(HostAbi.HF_PARTIAL_TICK, partialTick);
+        int out = dispatchIfActive(HostAbi.HOOK_HUD_2D);
+        syncClientOutputs(out);
+        return out;
+    }
+
+    /** Runs the end-of-frame render hook on the client/render thread. */
+    public int onFrameEnd(Object mc) {
+        int out = dispatchIfActive(HostAbi.HOOK_FRAME_END);
+        syncClientOutputs(out);
+        return out;
+    }
+
+    /** Notifies the runtime and native backend of a framebuffer resize on the client/render thread. */
+    public void onResize(Object target, int width, int height) {
+        if (width > 0 && height > 0) {
+            hostFrame.putInt(HostAbi.HF_FB_WIDTH, width);
+            hostFrame.putInt(HostAbi.HF_FB_HEIGHT, height);
+        }
+        if (initialized) {
+            backend.onResize(hostFrame.address(), width, height);
+            syncHooksMask();
+        }
+    }
+
+    /**
+     * Authoritative single-fire block event entry point gated through {@link WorldEventGate}.
+     * Client-side events, passive removals nested inside a player destroy, and duplicate
+     * {@code (serverTick, eventKind, playerEntityId, blockPos64)} tuples are dropped cleanly.
+     */
+    public int onBlockEvent(
+        boolean isClientSide,
+        boolean fromPassiveRemoval,
+        int eventKind,
+        long playerEntityId,
+        int dimId,
+        int x,
+        int y,
+        int z,
+        int face,
+        Object blockStateOrBlock,
+        int handOrdinal,
+        boolean sneaking,
+        Object heldStack
+    ) {
+        return worldEventGate.fireAt(
+            blockEventSink,
+            blockDefIdResolver,
+            isClientSide,
+            fromPassiveRemoval,
+            serverTickCount,
+            eventKind,
+            playerEntityId,
+            dimId,
+            x,
+            y,
+            z,
+            face,
+            blockStateOrBlock,
+            handOrdinal,
+            sneaking,
+            heldStack
+        );
+    }
+
+    /** Authoritative single-fire block event entry point when the caller already holds {@code (defId, stateMeta)}. */
+    public int onBlockEvent(
+        boolean isClientSide,
+        boolean fromPassiveRemoval,
+        int eventKind,
+        long playerEntityId,
+        int dimId,
+        long blockPos64,
+        int face,
+        int defId,
+        int stateMeta,
+        int handOrdinal,
+        boolean sneaking,
+        Object heldStack
+    ) {
+        return worldEventGate.fireWithDefId(
+            blockEventSink,
+            isClientSide,
+            fromPassiveRemoval,
+            serverTickCount,
+            eventKind,
+            playerEntityId,
+            dimId,
+            blockPos64,
+            face,
+            defId,
+            stateMeta,
+            handOrdinal,
+            sneaking,
+            heldStack
+        );
+    }
+
+    /** Handles world load: loads {@link WorldIdMap17} remap state if present and dispatches {@code HOOK_WORLD_LOAD}. */
+    public int onWorldLoad(Path newWorldDir) {
+        if (newWorldDir != null) {
+            Path abs = newWorldDir.toAbsolutePath();
+            this.worldDir = abs;
+            if (backend.isBound()) {
+                sendConfig(0L, "world_dir", abs.toString());
+            }
+            Path remapPath = Paths.get(WorldIdMap17.buildRemapPath(abs.toString()));
+            if (Files.isRegularFile(remapPath)) {
+                try {
+                    this.worldIdMap17 = WorldIdMap17.readFile(remapPath);
+                } catch (IOException | IllegalArgumentException e) {
+                    diagRing.error("WORLD_ID_MAP_LOAD_FAIL", "Failed loading " + remapPath + ": " + e.getMessage());
+                    this.worldIdMap17 = new WorldIdMap17();
+                }
+            } else {
+                this.worldIdMap17 = new WorldIdMap17();
+            }
+        }
+        worldEventGate.reset();
+        int out = dispatchIfActive(HostAbi.HOOK_WORLD_LOAD);
+        drainServerCommands();
+        return out;
+    }
+
+    /** Handles world load using the previously configured {@code worldDir}. */
+    public int onWorldLoad(Object server) {
+        return onWorldLoad(this.worldDir);
+    }
+
+    /** Handles world save: persists {@link WorldIdMap17} remap state when applicable and dispatches {@code HOOK_WORLD_SAVE}. */
+    public int onWorldSave(Path targetWorldDir) {
+        Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : this.worldDir;
+        if (dir != null) {
+            this.worldDir = dir;
+            if (mcVersion == HostAbi.MC_1_7_10 || hasWorldIdMapEntries(worldIdMap17)) {
+                Path remapPath = Paths.get(WorldIdMap17.buildRemapPath(dir.toString()));
+                try {
+                    worldIdMap17.writeFile(remapPath);
+                } catch (IOException e) {
+                    diagRing.error("WORLD_ID_MAP_SAVE_FAIL", "Failed saving " + remapPath + ": " + e.getMessage());
+                }
+            }
+        }
+        int out = dispatchIfActive(HostAbi.HOOK_WORLD_SAVE);
+        drainServerCommands();
+        return out;
+    }
+
+    /** Handles world save using the previously configured {@code worldDir}. */
+    public int onWorldSave() {
+        return onWorldSave(this.worldDir);
+    }
+
+    private static boolean hasWorldIdMapEntries(WorldIdMap17 map) {
+        if (map == null) {
+            return false;
+        }
+        for (WorldIdMap17.Kind k : WorldIdMap17.Kind.values()) {
+            if (map.activeCount(k) > 0 || map.tombstoneCount(k) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Opens a resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator}. */
+    public void beginResourceReload() {
+        startupDeduplicator.beginReload();
+    }
+
+    /** Closes the resource-reload deduplication window and releases its transient maps. */
+    public void endResourceReload() {
+        startupDeduplicator.endReload();
+    }
+
+    /** Shuts down the runtime cleanly (idempotent). */
+    public synchronized void shutdown() {
+        if (shutdownDone) {
+            return;
+        }
+        shutdownDone = true;
+        startupDeduplicator.endReload();
+        if (initialized) {
+            try {
+                dispatchIfActive(HostAbi.HOOK_SHUTDOWN);
+            } catch (Throwable t) {
+                diagRing.error("SHUTDOWN_HOOK_FAIL", "Shutdown hook threw: " + t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+            initialized = false;
+        }
+        activeHooksMask = 0L;
+        drainNativeDiag();
+        if (bridgeInstalled) {
+            uninstallFromBridge();
+        }
+        try {
+            backend.shutdown();
+        } catch (Throwable t) {
+            diagRing.error("BACKEND_SHUTDOWN_FAIL", "Backend shutdown threw: " + t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    /** Dispatches one hook bit directly if the runtime is initialized. */
+    public int dispatch(long hookBit) {
+        if (!initialized) {
+            return 0;
+        }
+        int out = backend.dispatch(hostFrame.address(), hookBit);
+        int trap = backend.lastTrap();
+        if (trap != 0) {
+            diagRing.error(
+                "NATIVE_TRAP",
+                "Mod trap during hook=0x" + Long.toHexString(hookBit) + " trapCode=" + trap
+            );
+        }
+        syncHooksMask();
+        return out;
+    }
+
+    /** Dispatches {@code hookBit} only when set in {@code activeHooksMask}. */
+    public int dispatchIfActive(long hookBit) {
+        return (activeHooksMask & hookBit) == 0L ? 0 : dispatch(hookBit);
+    }
+
+    /** Pushes a 16-byte client-domain event record into {@code rings.clientEvent} (client thread only). */
+    public boolean pushClientEvent(int kind, int mods, int a, int b, int c) {
+        byte[] rec = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
+        encodeEventRecord(rec, 0, kind, mods, a, b, c);
+        if (!rings.clientEvent.tryPush(rec, 0, rec.length)) {
+            diagRing.warn("CLIENT_EVENT_RING_FULL", "Dropped client event kind=" + kind);
+            return false;
+        }
+        return true;
+    }
+
+    /** Pushes a pre-encoded 16-byte client-domain event record (for example from {@link InputDpiNormalizer}). */
+    public boolean pushClientEventBytes(byte[] record, int off, int len) {
+        if (len != HostAbi.EVENT_RECORD_BYTES) {
+            diagRing.warn("CLIENT_EVENT_BAD_LEN", "Expected 16-byte EventRecord, got " + len);
+            return false;
+        }
+        if (!rings.clientEvent.tryPush(record, off, len)) {
+            diagRing.warn("CLIENT_EVENT_RING_FULL", "Dropped client event record");
+            return false;
+        }
+        return true;
+    }
+
+    /** Drains pending commands from {@code rings.serverCmd} (server thread only). */
+    public int drainServerCommands() {
+        int processed = 0;
+        while (processed < MAX_DRAIN_PER_CALL) {
+            int peek = rings.serverCmd.peekLength();
+            if (peek < 0) {
+                break;
+            }
+            byte[] buf = peek <= serverCmdScratch.length ? serverCmdScratch : new byte[peek];
+            int len = rings.serverCmd.tryPop(buf, 0, buf.length);
+            if (len < 0) {
+                break;
+            }
+            processed++;
+            dispatchServerCommandRecord(buf, len);
+        }
+        return processed;
+    }
+
+    /** Drains pending commands from {@code rings.clientCmd} (client/render thread only). */
+    public int drainClientCommands() {
+        int processed = 0;
+        while (processed < MAX_DRAIN_PER_CALL) {
+            int peek = rings.clientCmd.peekLength();
+            if (peek < 0) {
+                break;
+            }
+            byte[] buf = peek <= clientCmdScratch.length ? clientCmdScratch : new byte[peek];
+            int len = rings.clientCmd.tryPop(buf, 0, buf.length);
+            if (len < 0) {
+                break;
+            }
+            processed++;
+            dispatchClientCommandRecord(buf, len);
+        }
+        return processed;
+    }
+
+    private void dispatchServerCommandRecord(byte[] buf, int len) {
+        if (len < HostAbi.CMD_HEADER_BYTES) {
+            diagRing.warn("CMD_TRUNCATED", "Server command record truncated: len=" + len);
+            return;
+        }
+        int opcode = readU16Le(buf, 0);
+        int flags = readU16Le(buf, 2);
+        long payloadLenLong = Integer.toUnsignedLong(Xxh64.le32(buf, 4));
+        if (opcode == HostAbi.CMD_WRAP) {
+            return;
+        }
+        if (payloadLenLong > len - HostAbi.CMD_HEADER_BYTES) {
+            diagRing.warn(
+                "CMD_BAD_LENGTH",
+                "Server command opcode=" + opcode + " declared payload=" + payloadLenLong
+                    + " but record only has " + (len - HostAbi.CMD_HEADER_BYTES) + " bytes"
+            );
+            return;
+        }
+        int payloadOff = (int) HostAbi.CMD_HEADER_BYTES;
+        int payloadLen = (int) payloadLenLong;
+        int minBytes = HostAbi.cmdMinPayloadBytes(opcode);
+        if (payloadLen < minBytes) {
+            diagRing.warn(
+                "CMD_SHORT_PAYLOAD",
+                "Server command opcode=" + opcode + " payload=" + payloadLen + " < min=" + minBytes
+            );
+            return;
+        }
+
+        try {
+            switch (opcode) {
+                case HostAbi.CMD_SET_PLAYER_SLOT:
+                case HostAbi.CMD_SET_CARRIED:
+                case HostAbi.CMD_DROP_ITEM:
+                    handlePlayerInventoryCommand(opcode, buf, payloadOff, payloadLen);
+                    break;
+                case HostAbi.CMD_COMPONENT_INTERN:
+                    handleComponentInternCommand(buf, payloadOff, payloadLen);
+                    break;
+                case HostAbi.CMD_PORT_MIRROR_SYNC:
+                    handlePortMirrorSyncCommand(flags, buf, payloadOff, payloadLen);
+                    break;
+                case HostAbi.CMD_SOUND:
+                case HostAbi.CMD_PLAY_SOUND_OGG:
+                    diagRing.warn(
+                        "CMD_WRONG_DOMAIN",
+                        "Client-only sound opcode=" + opcode + " arrived on serverCmd ring"
+                    );
+                    break;
+                default:
+                    if (isKnownCommandOpcode(opcode)) {
+                        ServerCommandListener listener = serverCommandListener;
+                        if (listener == null || !listener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen)) {
+                            diagRing.info("CMD_SERVER_UNHANDLED", "Unhandled server command opcode=" + opcode);
+                        }
+                    } else {
+                        diagRing.warn("CMD_UNKNOWN_OPCODE", "Unknown server command opcode=" + opcode);
+                    }
+                    break;
+            }
+        } catch (Throwable t) {
+            diagRing.error("CMD_SERVER_ERROR", "Server command opcode=" + opcode + " failed: " + t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private void handlePlayerInventoryCommand(int opcode, byte[] buf, int off, int len) {
+        if (len < PlayerInvSync.CMD_SET_CARRIED_BYTES) {
+            diagRing.warn("CMD_INV_REJECTED", "opcode=" + opcode + " reason=INVALID_PAYLOAD_LENGTH");
+            return;
+        }
+        long cmdPlayerId = Xxh64.le64(buf, off + 16);
+        PlayerInvSync.ValidatedCommand validated = playerInvSync.validateCommandForTrackedPlayer(
+            opcode,
+            cmdPlayerId,
+            buf,
+            off,
+            len,
+            componentBridge,
+            effectiveMaxStackResolver
+        );
+        if (!validated.isAccepted()) {
+            diagRing.warn(
+                "CMD_INV_REJECTED",
+                "opcode=" + opcode + " player=" + cmdPlayerId + " reason=" + validated.rejectReason()
+            );
+            return;
+        }
+        if (opcode == HostAbi.CMD_SET_PLAYER_SLOT || opcode == HostAbi.CMD_SET_CARRIED) {
+            playerInvSync.applyCommandToMirror(validated);
+        }
+        ServerCommandListener listener = serverCommandListener;
+        if (listener != null) {
+            listener.onValidatedInventoryCommand(validated);
+        }
+    }
+
+    private void handleComponentInternCommand(byte[] buf, int off, int len) {
+        if (len < CMD_COMPONENT_INTERN_HEADER_BYTES) {
+            diagRing.warn("CMD_COMPONENT_BAD_LEN", "CMD_COMPONENT_INTERN too short: " + len);
+            return;
+        }
+        int metaId = Xxh64.le32(buf, off);
+        int codecFlags = Xxh64.le32(buf, off + 4);
+        long expectedHash = Xxh64.le64(buf, off + 8);
+        if (codecFlags != 0) {
+            diagRing.warn("CMD_COMPONENT_BAD_FLAGS", "Unsupported codec_flags=0x" + Integer.toHexString(codecFlags));
+            return;
+        }
+        int compOff = off + CMD_COMPONENT_INTERN_HEADER_BYTES;
+        int compLen = len - CMD_COMPONENT_INTERN_HEADER_BYTES;
+        long actualHash = Xxh64.hash(buf, compOff, compLen, 0L);
+        if (actualHash != expectedHash) {
+            diagRing.warn(
+                "CMD_COMPONENT_HASH_MISMATCH",
+                "metaId=0x" + Integer.toHexString(metaId)
+                    + " expected=0x" + Long.toHexString(expectedHash)
+                    + " actual=0x" + Long.toHexString(actualHash)
+            );
+            return;
+        }
+        if (!componentBridge.insertWithId(metaId, buf, compOff, compLen)) {
+            diagRing.warn(
+                "CMD_COMPONENT_INTERN_REJECTED",
+                "ComponentInternBridge rejected metaId=0x" + Integer.toHexString(metaId) + " len=" + compLen
+            );
+        }
+    }
+
+    private void handlePortMirrorSyncCommand(int flags, byte[] buf, int off, int len) {
+        if (len < CMD_PORT_MIRROR_HEADER_BYTES) {
+            diagRing.warn("CMD_PORT_MIRROR_BAD_LEN", "CMD_PORT_MIRROR_SYNC too short: " + len);
+            return;
+        }
+        int dim = Xxh64.le32(buf, off);
+        int face = buf[off + 4] & 0xFF;
+        int slotCount = readU16Le(buf, off + 6);
+        long pos64 = Xxh64.le64(buf, off + 8);
+        int x = WorldEventGate.unpackX(pos64);
+        int y = WorldEventGate.unpackY(pos64);
+        int z = WorldEventGate.unpackZ(pos64);
+        int rem = len - CMD_PORT_MIRROR_HEADER_BYTES;
+        long expected = (long) slotCount * PortMirrorContainer.PORT_SLOT_LE_BYTES;
+        if (slotCount > PortMirrorContainer.MAX_SLOTS_PER_PORT || rem != expected) {
+            diagRing.warn(
+                "CMD_PORT_MIRROR_BAD_LEN",
+                "dim=" + dim + " face=" + face + " slotCount=" + slotCount
+                    + " expectedBytes=" + expected + " got=" + rem
+            );
+            return;
+        }
+        if (!PortMirrorContainer.isValidSide(face)) {
+            diagRing.warn("CMD_PORT_MIRROR_BAD_SIDE", "Invalid port side=" + face);
+            return;
+        }
+        if (slotCount == 0 && (flags & PORT_SYNC_FLAG_REMOVE) != 0) {
+            portStore.removePort(dim, x, y, z, face);
+            return;
+        }
+        PortMirrorContainer updated = portStore.syncPortFromLe(
+            dim, x, y, z, face, 0, buf, off + CMD_PORT_MIRROR_HEADER_BYTES, slotCount
+        );
+        if (updated == null) {
+            diagRing.warn("CMD_PORT_MIRROR_FAIL", "PortMirrorContainer.Store rejected port update at dim=" + dim);
+        }
+    }
+
+    private void dispatchClientCommandRecord(byte[] buf, int len) {
+        if (len < HostAbi.CMD_HEADER_BYTES) {
+            diagRing.warn("CMD_TRUNCATED", "Client command record truncated: len=" + len);
+            return;
+        }
+        int opcode = readU16Le(buf, 0);
+        int flags = readU16Le(buf, 2);
+        long payloadLenLong = Integer.toUnsignedLong(Xxh64.le32(buf, 4));
+        if (opcode == HostAbi.CMD_WRAP) {
+            return;
+        }
+        if (payloadLenLong > len - HostAbi.CMD_HEADER_BYTES) {
+            diagRing.warn(
+                "CMD_BAD_LENGTH",
+                "Client command opcode=" + opcode + " declared payload=" + payloadLenLong
+                    + " but record only has " + (len - HostAbi.CMD_HEADER_BYTES) + " bytes"
+            );
+            return;
+        }
+        int payloadOff = (int) HostAbi.CMD_HEADER_BYTES;
+        int payloadLen = (int) payloadLenLong;
+        int minBytes = HostAbi.cmdMinPayloadBytes(opcode);
+        if (payloadLen < minBytes) {
+            diagRing.warn(
+                "CMD_SHORT_PAYLOAD",
+                "Client command opcode=" + opcode + " payload=" + payloadLen + " < min=" + minBytes
+            );
+            return;
+        }
+
+        try {
+            switch (opcode) {
+                case HostAbi.CMD_SOUND:
+                case HostAbi.CMD_PLAY_SOUND_OGG:
+                    if (!soundQueue.enqueue(opcode, flags, buf, payloadOff, payloadLen)) {
+                        diagRing.warn(
+                            "CMD_SOUND_DROPPED",
+                            "Sound command rejected/dropped opcode=" + opcode
+                                + " dropped=" + soundQueue.getDroppedCount()
+                                + " rejected=" + soundQueue.getRejectedCount()
+                        );
+                    }
+                    break;
+                case HostAbi.CMD_SET_PLAYER_SLOT:
+                case HostAbi.CMD_SET_CARRIED:
+                case HostAbi.CMD_DROP_ITEM:
+                case HostAbi.CMD_COMPONENT_INTERN:
+                case HostAbi.CMD_PORT_MIRROR_SYNC:
+                    diagRing.warn(
+                        "CMD_WRONG_DOMAIN",
+                        "Server-only opcode=" + opcode + " arrived on clientCmd ring"
+                    );
+                    break;
+                default:
+                    if (isKnownCommandOpcode(opcode)) {
+                        ClientCommandListener listener = clientCommandListener;
+                        if (listener == null || !listener.onClientCommand(opcode, flags, buf, payloadOff, payloadLen)) {
+                            diagRing.info("CMD_CLIENT_UNHANDLED", "Unhandled client command opcode=" + opcode);
+                        }
+                    } else {
+                        diagRing.warn("CMD_UNKNOWN_OPCODE", "Unknown client command opcode=" + opcode);
+                    }
+                    break;
+            }
+        } catch (Throwable t) {
+            diagRing.error("CMD_CLIENT_ERROR", "Client command opcode=" + opcode + " failed: " + t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private void drainSoundQueueIfPlayerAttached() {
+        SoundCommandQueue.SoundPlayer player = soundPlayer;
+        if (player != null && !soundQueue.isEmpty()) {
+            soundQueue.drain(player);
+        }
+    }
+
+    /** Drains structured diagnostic records emitted by native code into {@link #diagnostics()}. */
+    public int drainNativeDiag() {
+        synchronized (diagDrainLock) {
+            int count = 0;
+            while (count < MAX_DRAIN_PER_CALL) {
+                int peek = rings.diag.peekLength();
+                if (peek < 0) {
+                    break;
+                }
+                byte[] buf = peek <= diagScratch.length ? diagScratch : new byte[peek];
+                int len = rings.diag.tryPop(buf, 0, buf.length);
+                if (len < 0) {
+                    break;
+                }
+                count++;
+                if (len >= NATIVE_DIAG_HEADER_BYTES && buf[1] == 0) {
+                    int sevRaw = buf[0] & 0xFF;
+                    int modSlot = (short) readU16Le(buf, 2);
+                    int codeLen = readU16Le(buf, 4);
+                    int msgLen = readU16Le(buf, 6);
+                    if (sevRaw <= 2 && NATIVE_DIAG_HEADER_BYTES + codeLen + msgLen == len) {
+                        HostDiagRing.Severity sev = sevRaw == 0
+                            ? HostDiagRing.Severity.INFO
+                            : (sevRaw == 1 ? HostDiagRing.Severity.WARN : HostDiagRing.Severity.ERROR);
+                        String code = new String(buf, NATIVE_DIAG_HEADER_BYTES, codeLen, StandardCharsets.UTF_8);
+                        String msg = new String(buf, NATIVE_DIAG_HEADER_BYTES + codeLen, msgLen, StandardCharsets.UTF_8);
+                        diagRing.record(sev, code, modSlot, msg);
+                        continue;
+                    }
+                }
+                diagRing.warn("NATIVE_DIAG", new String(buf, 0, len, StandardCharsets.UTF_8));
+            }
+            return count;
+        }
+    }
+
+    /** Copies normalized viewport, mouse, and modifier fields into {@code hostFrame} (client thread only). */
+    public void flushInputToHostFrame() {
+        inputNormalizer.writeToHostFrame(clientFrameBuf, 0);
+        copyScratchToHostFrame(InputDpiNormalizer.HF_FB_WIDTH, 20);
+        copyScratchToHostFrame(InputDpiNormalizer.HF_MOUSE_X, 16);
+        hostFrame.putByte(InputDpiNormalizer.HF_KEY_MODS_MASK, clientFrameScratch[InputDpiNormalizer.HF_KEY_MODS_MASK]);
+    }
+
+    /** Copies active render/camera fields and matrices into {@code hostFrame} (client thread only). */
+    public void flushRenderToHostFrame() {
+        renderFrameSync.writeToHostFrame(clientFrameBuf, 0);
+        hostFrame.putFloat(RenderFrameSync.HF_PARTIAL_TICK, renderFrameSync.getPartialTick());
+        hostFrame.putFloat(RenderFrameSync.HF_FOV_DEG, renderFrameSync.getFovDeg());
+        hostFrame.putInt(RenderFrameSync.HF_MAIN_FBO_ID, renderFrameSync.getMainFboId());
+        copyScratchToHostFrame(RenderFrameSync.HF_LIGHTMAP_TEX_ID, 8);
+        copyScratchToHostFrame(RenderFrameSync.HF_CAM_POS, 56);
+        hostFrame.putInt(RenderFrameSync.HF_EYE_IN_WATER, renderFrameSync.getEyeInWater());
+        hostFrame.putFloat(RenderFrameSync.HF_DEPTH_FAR, renderFrameSync.getDepthFar());
+        copyScratchToHostFrame(RenderFrameSync.HF_GBUFFER_MV, 128);
+        copyScratchToHostFrame(RenderFrameSync.UBO_CAM_POS, 12);
+        copyScratchToHostFrame(RenderFrameSync.UBO_NEAR_PLANE, 8);
+    }
+
+    private void copyScratchToHostFrame(int offset, int length) {
+        hostFrame.putBytes(offset, clientFrameScratch, offset, length);
+    }
+
+    /** Reads native client-domain output flags (including {@code OUT_CAMERA_OVERRIDE}) from {@code hostFrame}. */
+    public void syncClientOutputs(int dispatchOutFlags) {
+        int frameOut = hostFrame.getInt(HostAbi.HF_OUT_FLAGS);
+        int combined = dispatchOutFlags | frameOut;
+        lastOutFlags = combined;
+        boolean wantCam = (combined & HostAbi.OUT_CAMERA_OVERRIDE) != 0;
+        if (wantCam || renderFrameSync.isCameraOverrideActive()) {
+            hostFrame.getBytes(0L, clientFrameScratch, 0, RenderFrameSync.MIN_HOST_FRAME_READ_BYTES);
+            Xxh64.putLe32(clientFrameScratch, RenderFrameSync.HF_OUT_FLAGS, combined);
+            renderFrameSync.applyOverridesFromHostFrame(clientFrameBuf, 0);
+        }
+        if (bridgeInstalled) {
+            BridgeAdapter.syncFogAndMask(hostFrame.getInt(HostAbi.HF_OUT_FOG_RGBA), activeHooksMask);
+        }
+    }
+
+    /** Synchronizes {@code activeHooksMask} from {@code hostFrame} into this runtime and {@code MarrowBridge}. */
+    public void syncHooksMask() {
+        long mask = hostFrame.getLong(HostAbi.HF_ACTIVE_HOOKS_MASK);
+        this.activeHooksMask = mask;
+        if (bridgeInstalled) {
+            BridgeAdapter.syncMask(mask);
+        }
+    }
+
+    /** Executes a two-step {@code marrow_query} probe and copies the returned bytes, or returns {@code null}. */
+    public byte[] queryBytes(long kind, long arg) {
+        if (!backend.isBound()) {
+            return null;
+        }
+        if (kind == HostAbi.QUERY_CLOT_SECTION && (arg < 0L || arg >= CLOT_MAX_SECTIONS)) {
+            return null;
+        }
+        synchronized (queryLock) {
+            long need = backend.query(kind, arg, 0L, 0L);
+            if (need <= 0L || need > MAX_QUERY_BYTES) {
+                return null;
+            }
+            if (queryBuf.byteSize() < need) {
+                long cap = queryBuf.byteSize();
+                while (cap < need && cap < MAX_QUERY_BYTES) {
+                    cap = Math.min(MAX_QUERY_BYTES, cap * 2L);
+                }
+                if (cap < need) {
+                    cap = need;
+                }
+                queryBuf = backend.allocAligned(cap, HostAbi.ALIGNMENT);
+            }
+            if (queryBuf.address() == 0L) {
+                return null;
+            }
+            long got = backend.query(kind, arg, queryBuf.address(), need);
+            if (got != need) {
+                return null;
+            }
+            byte[] out = new byte[(int) need];
+            queryBuf.getBytes(0L, out, 0, out.length);
+            return out;
+        }
+    }
+
+    /** Wires this runtime's shared addresses, error sink, and hook callbacks into {@code com.marrow.bridge.MarrowBridge}. */
+    public synchronized void installIntoBridge() {
+        BridgeAdapter adapter = new BridgeAdapter(this);
+        this.bridgeAdapter = adapter;
+        this.bridgeInstalled = true;
+        adapter.install();
+        publishBridgeAddresses();
+    }
+
+    /** Detaches this runtime from {@code com.marrow.bridge.MarrowBridge}. */
+    public synchronized void uninstallFromBridge() {
+        if (!bridgeInstalled) {
+            return;
+        }
+        bridgeInstalled = false;
+        Object adapter = this.bridgeAdapter;
+        this.bridgeAdapter = null;
+        if (adapter instanceof BridgeAdapter) {
+            ((BridgeAdapter) adapter).uninstall();
+        }
+    }
+
+    private void publishBridgeAddresses() {
+        if (bridgeInstalled) {
+            BridgeAdapter.publishAddresses(hostFrame.address(), rings, activeHooksMask);
+        }
+    }
+
+    /** Serializes a compact RFC 8259 JSON snapshot of this runtime's state. */
+    public String toStatusJson() {
+        StringBuilder sb = new StringBuilder(384);
+        sb.append("{\"ok\":true")
+            .append(",\"abiVersion\":").append(HostAbi.ABI_VERSION)
+            .append(",\"abiSchemaHash\":\"0x").append(Long.toHexString(HostAbi.ABI_SCHEMA_HASH)).append('"')
+            .append(",\"javaFeature\":").append(NativeBackend.javaFeatureVersion())
+            .append(",\"backend\":");
+        HostDiagRing.appendJsonString(sb, backend.backendName());
+        sb.append(",\"bound\":").append(backend.isBound())
+            .append(",\"initialized\":").append(initialized)
+            .append(",\"mcVersion\":").append(mcVersion)
+            .append(",\"headless\":").append(headless)
+            .append(",\"agent\":").append(agentEnabled)
+            .append(",\"server\":").append(dedicatedServer)
+            .append(",\"frameBytes\":").append(hostFrame.byteSize())
+            .append(",\"mountedClots\":").append(mountedClotCount)
+            .append(",\"discoveredClots\":").append(discoveredClotCount)
+            .append(",\"mappingEntries\":").append(symbolTable.entryCount())
+            .append(",\"identityMappings\":").append(symbolTable.isIdentityMode())
+            .append(",\"mcptEntries\":").append(patchTable.size())
+            .append(",\"itemDefs\":").append(itemDefs.length)
+            .append(",\"shapeEntries\":").append(shapeReader.entryCount())
+            .append(",\"diagSize\":").append(diagRing.size())
+            .append(",\"activeHooksMask\":\"0x").append(Long.toHexString(activeHooksMask)).append('"')
+            .append('}');
+        return sb.toString();
+    }
+
+    private static boolean isKnownCommandOpcode(int opcode) {
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_PORT_MIRROR_SYNC;
+    }
+
+    /** Encodes one 8-byte {@code CmdHeader} followed by its raw payload bytes for {@link DualSpscRing}. */
+    public static byte[] encodeCommandRecord(int opcode, int flags, byte[] payload, int off, int len) {
+        if (len < 0) {
+            throw new IllegalArgumentException("Negative payload length: " + len);
+        }
+        if (len > 0 && (payload == null || off < 0 || off > payload.length - len)) {
+            throw new IndexOutOfBoundsException("Invalid payload slice: off=" + off + " len=" + len);
+        }
+        byte[] out = new byte[(int) HostAbi.CMD_HEADER_BYTES + len];
+        putU16Le(out, 0, opcode);
+        putU16Le(out, 2, flags);
+        Xxh64.putLe32(out, 4, len);
+        if (len > 0) {
+            System.arraycopy(payload, off, out, (int) HostAbi.CMD_HEADER_BYTES, len);
+        }
+        return out;
+    }
+
+    /** Encodes one 24-byte header + {@code slots.length * 40}-byte {@link HostAbi#CMD_PORT_MIRROR_SYNC} payload. */
+    public static byte[] encodePortMirrorSyncPayload(
+        int dim, int face, int kind, long pos64, long generation, PortMirrorContainer.Slot[] slots
+    ) {
+        int count = slots == null ? 0 : slots.length;
+        byte[] out = new byte[CMD_PORT_MIRROR_HEADER_BYTES + count * PortMirrorContainer.PORT_SLOT_LE_BYTES];
+        Xxh64.putLe32(out, 0, dim);
+        out[4] = (byte) face;
+        out[5] = (byte) kind;
+        putU16Le(out, 6, count);
+        putLe64(out, 8, pos64);
+        putLe64(out, 16, generation);
+        for (int i = 0; i < count; i++) {
+            PortMirrorContainer.Slot s = slots[i] != null ? slots[i] : PortMirrorContainer.Slot.EMPTY;
+            s.encodeLe(out, CMD_PORT_MIRROR_HEADER_BYTES + i * PortMirrorContainer.PORT_SLOT_LE_BYTES);
+        }
+        return out;
+    }
+
+    /** Encodes one 16-byte header + canonical component bytes for {@link HostAbi#CMD_COMPONENT_INTERN}. */
+    public static byte[] encodeComponentInternPayload(int metaId, int codecFlags, byte[] canonical) {
+        int len = canonical == null ? 0 : canonical.length;
+        byte[] out = new byte[CMD_COMPONENT_INTERN_HEADER_BYTES + len];
+        Xxh64.putLe32(out, 0, metaId);
+        Xxh64.putLe32(out, 4, codecFlags);
+        long hash = len == 0 ? Xxh64.hash(new byte[0], 0L) : Xxh64.hash(canonical, 0L);
+        putLe64(out, 8, hash);
+        if (len > 0) {
+            System.arraycopy(canonical, 0, out, CMD_COMPONENT_INTERN_HEADER_BYTES, len);
+        }
+        return out;
+    }
+
+    /** Encodes one structured diagnostic record for {@code rings.diag}. */
+    public static byte[] encodeNativeDiagRecord(HostDiagRing.Severity severity, int modSlot, String code, String message) {
+        byte[] codeBytes = (code == null ? "" : code).getBytes(StandardCharsets.UTF_8);
+        byte[] msgBytes = (message == null ? "" : message).getBytes(StandardCharsets.UTF_8);
+        int cLen = Math.min(codeBytes.length, 0xFFFF);
+        int mLen = Math.min(msgBytes.length, 0xFFFF);
+        byte[] out = new byte[NATIVE_DIAG_HEADER_BYTES + cLen + mLen];
+        out[0] = (byte) (severity == null ? 0 : severity.level());
+        out[1] = 0;
+        putU16Le(out, 2, modSlot);
+        putU16Le(out, 4, cLen);
+        putU16Le(out, 6, mLen);
+        System.arraycopy(codeBytes, 0, out, NATIVE_DIAG_HEADER_BYTES, cLen);
+        System.arraycopy(msgBytes, 0, out, NATIVE_DIAG_HEADER_BYTES + cLen, mLen);
+        return out;
+    }
+
+    /** Encodes one 16-byte {@code EventRecord} into {@code dst[off .. off + 16)}. */
+    public static void encodeEventRecord(byte[] dst, int off, int kind, int mods, int a, int b, int c) {
+        putU16Le(dst, off, kind);
+        putU16Le(dst, off + 2, mods);
+        Xxh64.putLe32(dst, off + 4, a);
+        Xxh64.putLe32(dst, off + 8, b);
+        Xxh64.putLe32(dst, off + 12, c);
+    }
+
+    static int readU16Le(byte[] d, int i) {
+        return (d[i] & 0xFF) | ((d[i + 1] & 0xFF) << 8);
+    }
+
+    static void putU16Le(byte[] d, int i, int v) {
+        d[i] = (byte) v;
+        d[i + 1] = (byte) (v >>> 8);
+    }
+
+    static void putLe64(byte[] d, int i, long v) {
+        Xxh64.putLe32(d, i, (int) v);
+        Xxh64.putLe32(d, i + 4, (int) (v >>> 32));
+    }
+
+    // Accessors for all owned components and state.
+    public NativeBackend backend() { return backend; }
+    public Path gameDir() { return gameDir; }
+    public Path worldDir() { return worldDir; }
+    public int mcVersion() { return mcVersion; }
+    public boolean isHeadless() { return headless; }
+    public boolean isAgentEnabled() { return agentEnabled; }
+    public boolean isDedicatedServer() { return dedicatedServer; }
+    public boolean isInitialized() { return initialized; }
+    public boolean isShutdown() { return shutdownDone; }
+    public boolean isBridgeInstalled() { return bridgeInstalled; }
+    public long activeHooksMask() { return activeHooksMask; }
+    public int lastOutFlags() { return lastOutFlags; }
+    public long clientTickCount() { return clientTickCount; }
+    public long serverTickCount() { return serverTickCount; }
+    public long frameCount() { return frameCount; }
+    public int mountedClotCount() { return mountedClotCount; }
+    public int discoveredClotCount() { return discoveredClotCount; }
+    public OffHeapRegion hostFrame() { return hostFrame; }
+    public DualSpscRing.DualDomainRings rings() { return rings; }
+    public HostDiagRing diagnostics() { return diagRing; }
+    public SymbolTable symbolTable() { return symbolTable; }
+    public McptPatchReader.PatchTable patchTable() { return patchTable; }
+    public TransformCache transformCache() { return transformCache; }
+    public WorldEventGate worldEventGate() { return worldEventGate; }
+    public ComponentInternBridge componentBridge() { return componentBridge; }
+    public PlayerInvSync playerInvSync() { return playerInvSync; }
+    public Msh2ShapeReader shapeReader() { return shapeReader; }
+    public ItemDef88[] itemDefs() { return itemDefs.clone(); }
+    public PortMirrorContainer.Store portStore() { return portStore; }
+    public WorldIdMap17 worldIdMap17() { return worldIdMap17; }
+    public InputDpiNormalizer inputNormalizer() { return inputNormalizer; }
+    public RenderFrameSync renderFrameSync() { return renderFrameSync; }
+    public SoundCommandQueue soundQueue() { return soundQueue; }
+    public VesselAotRuntime.StartupDeduplicator startupDeduplicator() { return startupDeduplicator; }
+
+    /**
+     * Isolated nested class referencing {@code com.marrow.bridge.MarrowBridge} so
+     * {@link HostCoreRuntime} can be loaded (for example during {@code --self-test})
+     * before the bridge JAR is linked onto the bootstrap classpath.
+     */
+    private static final class BridgeAdapter implements MarrowBridge.Dispatcher, MarrowBridge.Hooks17, MarrowBridge.ErrorSink {
+        private final HostCoreRuntime rt;
+
+        BridgeAdapter(HostCoreRuntime rt) {
+            this.rt = rt;
+        }
+
+        void install() {
+            MarrowBridge.errorSink = this;
+            MarrowBridge.dispatcher = this;
+            MarrowBridge.hooks17 = this;
+        }
+
+        void uninstall() {
+            if (MarrowBridge.dispatcher == this) {
+                MarrowBridge.dispatcher = null;
+            }
+            if (MarrowBridge.hooks17 == this) {
+                MarrowBridge.hooks17 = null;
+            }
+            if (MarrowBridge.errorSink == this) {
+                MarrowBridge.errorSink = null;
+            }
+            MarrowBridge.activeHooksMask = 0L;
+        }
+
+        static void publishAddresses(long frameAddr, DualSpscRing.DualDomainRings rings, long activeMask) {
+            MarrowBridge.frameAddr = frameAddr;
+            MarrowBridge.eventRingAddr = rings.clientEvent.address();
+            MarrowBridge.cmdRingAddr = rings.clientCmd.address();
+            MarrowBridge.clientEventRingAddr = rings.clientEvent.address();
+            MarrowBridge.serverEventRingAddr = rings.serverEvent.address();
+            MarrowBridge.clientCmdRingAddr = rings.clientCmd.address();
+            MarrowBridge.serverCmdRingAddr = rings.serverCmd.address();
+            MarrowBridge.diagRingAddr = rings.diag.address();
+            MarrowBridge.activeHooksMask = activeMask;
+        }
+
+        static void syncMask(long mask) {
+            MarrowBridge.activeHooksMask = mask;
+        }
+
+        static void syncFogAndMask(int fogRgba, long mask) {
+            MarrowBridge.fogOverrideRgba = fogRgba;
+            MarrowBridge.activeHooksMask = mask;
+        }
+
+        @Override
+        public void onHookError(String hook, Throwable error) {
+            rt.diagRing.error("BRIDGE_" + (hook == null ? "UNKNOWN" : hook), String.valueOf(error));
+        }
+
+        @Override
+        public int onHook(long hookBit) {
+            return rt.dispatchIfActive(hookBit);
+        }
+
+        @Override
+        public void onInit(Object mc, int versionTag) {
+            if (rt.backend.isBound() && !rt.initialized) {
+                rt.init(0L);
+            }
+        }
+
+        @Override
+        public void onTick(Object mc, int versionTag) {
+            rt.onClientTick(mc, versionTag);
+        }
+
+        @Override
+        public void onShutdown(Object mc) {
+            rt.shutdown();
+        }
+
+        @Override
+        public void onResize(Object target, int w, int h) {
+            rt.onResize(target, w, h);
+        }
+
+        @Override
+        public void onFrameBegin(Object mc) {
+            rt.onFrameBegin(mc);
+        }
+
+        @Override
+        public void onFrameEnd(Object mc) {
+            rt.onFrameEnd(mc);
+        }
+
+        @Override
+        public void onWorldPost(Object target, Object mv, Object proj, int versionTag) {
+            rt.onWorldPost(target, mv, proj, versionTag);
+        }
+
+        @Override
+        public void onHud(Object target, float partialTick, int versionTag) {
+            rt.onHud2d(target, partialTick, versionTag);
+        }
+
+        @Override
+        public void onServerTick(Object server) {
+            rt.onServerTick(server);
+        }
+
+        @Override
+        public void onPlayerJoin(Object player) {
+            rt.dispatchIfActive(HostAbi.HOOK_PLAYER_JOIN);
+        }
+
+        @Override
+        public void onPlayerLeave(Object player) {
+            rt.dispatchIfActive(HostAbi.HOOK_PLAYER_LEAVE);
+        }
+
+        @Override
+        public void onNetC2S(Object packet) {
+            rt.dispatchIfActive(HostAbi.HOOK_NET_C2S);
+        }
+
+        @Override
+        public void onRegisterContent(int tag) {
+            rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
+        }
+
+        @Override
+        public void onWorldEvent(int hookBitIdx, Object server, int tag) {
+            if (hookBitIdx == 25) {
+                rt.onWorldLoad(server);
+            } else if (hookBitIdx == 26) {
+                rt.onWorldSave();
+            } else {
+                rt.dispatchIfActive(1L << (hookBitIdx & 63));
+            }
+        }
+
+        @Override
+        public byte[] queryAsset(long pathHash) {
+            return rt.queryBytes(HostAbi.QUERY_ASSET_BYTES, pathHash);
+        }
+
+        @Override
+        public byte[] queryClotSection(long sectionId) {
+            return rt.queryBytes(HostAbi.QUERY_CLOT_SECTION, sectionId);
+        }
+
+        @Override
+        public double[] getBlockShapeBox(int defId) {
+            double[][] boxes = rt.shapeReader.lookupOutline(defId, Msh2ShapeReader.STATE_DEFAULT);
+            if (boxes != null && boxes.length > 0 && boxes[0] != null && boxes[0].length >= 6) {
+                double[] b = boxes[0];
+                return new double[] {
+                    b[0] * 16.0d, b[1] * 16.0d, b[2] * 16.0d,
+                    b[3] * 16.0d, b[4] * 16.0d, b[5] * 16.0d
+                };
+            }
+            return null;
+        }
+
+        @Override
+        public void onReloadResources(Object resourceManager, Object packList) {
+            rt.endResourceReload();
+        }
+
+        @Override
+        public void onRegisterBlocks(ClassLoader loader) {
+            rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
+        }
+
+        @Override
+        public void onRegisterItems(ClassLoader loader) {
+            rt.dispatchIfActive(HostAbi.HOOK_REGISTER_CONTENT);
+        }
+
+        @Override
+        public void onWorldPre(Object entityRenderer, float partialTick) {
+            rt.dispatchIfActive(HostAbi.HOOK_WORLD_GBUFFER);
+        }
+
+        @Override
+        public void onFogColor(Object entityRenderer, int rgba) {
+            // Fog override color is published directly to MarrowBridge.fogOverrideRgba.
+        }
+
+        @Override
+        public void onBeforeDisplayCreate() {
+            rt.diagRing.info("MC17_DISPLAY", "Before 1.7.10 Display.create");
+        }
+
+        @Override
+        public void onChunkLoad(Object chunk) {
+            rt.dispatchIfActive(HostAbi.HOOK_CHUNK_LOAD);
+        }
+
+        @Override
+        public void onChunkUnload(Object chunk) {
+            rt.dispatchIfActive(HostAbi.HOOK_CHUNK_UNLOAD);
+        }
+
+        @Override
+        public int onBlockInteract(Object player, Object world, Object stack, int x, int y, int z, int face) {
+            return rt.onBlockEvent(
+                false, false, WorldEventGate.EV_BLOCK_INTERACT, 0L, 0, x, y, z, face, null, 0, false, stack
+            );
+        }
+    }
+
+    /**
+     * Pure Java 8 streaming reader and BLAKE3-256 verifier for {@code .clot} v1 images,
+     * matching {@code packages/core/pack/lib.blood}.
+     */
+    static final class ClotReader {
+        private ClotReader() {}
+
+        static final class SectionBound {
+            final long offset;
+            final long elemCount;
+            final long byteLen;
+
+            SectionBound(long offset, long elemCount, long byteLen) {
+                this.offset = offset;
+                this.elemCount = elemCount;
+                this.byteLen = byteLen;
+            }
+        }
+
+        static byte[] readSection(Path clotPath, int sectIdx) throws IOException {
+            if (sectIdx < 0 || sectIdx >= CLOT_MAX_SECTIONS) {
+                throw new IllegalArgumentException("Invalid clot section index: " + sectIdx);
+            }
+            try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
+                byte[] hdr = readAndVerifyHeader(raf);
+                SectionBound bound = sectionBound(hdr, sectIdx);
+                if (bound == null) {
+                    return null;
+                }
+                if (bound.byteLen > MAX_QUERY_BYTES) {
+                    throw new IllegalArgumentException("Clot section " + sectIdx + " exceeds 64 MiB: " + bound.byteLen);
+                }
+                return readFullyAt(raf, bound.offset, (int) bound.byteLen);
+            }
+        }
+
+        static byte[] readBinSubtable(Path clotPath, int fourcc) throws IOException {
+            try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
+                byte[] hdr = readAndVerifyHeader(raf);
+                SectionBound bound = sectionBound(hdr, SECT_BIN_TABLES);
+                if (bound == null || bound.byteLen < 16L) {
+                    return null;
+                }
+                byte[] head16 = readFullyAt(raf, bound.offset, 16);
+                long count = Integer.toUnsignedLong(Xxh64.le32(head16, 0));
+                if (count == 0L || count > CLOT_MAX_BIN_ENTRIES || count * 16L > bound.byteLen - 16L) {
+                    return null;
+                }
+                byte[] dir = readFullyAt(raf, bound.offset + 16L, (int) (count * 16L));
+                for (int i = 0; i < (int) count; i++) {
+                    int e = i * 16;
+                    if (Xxh64.le32(dir, e) == fourcc) {
+                        long off = Integer.toUnsignedLong(Xxh64.le32(dir, e + 4));
+                        long len = Integer.toUnsignedLong(Xxh64.le32(dir, e + 8));
+                        if (off <= bound.byteLen && len <= bound.byteLen - off && len <= MAX_QUERY_BYTES) {
+                            return readFullyAt(raf, bound.offset + off, (int) len);
+                        }
+                        return null;
+                    }
+                }
+                return null;
+            }
+        }
+
+        static byte[] readClassPatch(Path clotPath, String entryName) throws IOException {
+            long targetHash = Xxh64.hash(entryName, 0L);
+            try (RandomAccessFile raf = new RandomAccessFile(clotPath.toFile(), "r")) {
+                byte[] hdr = readAndVerifyHeader(raf);
+                SectionBound patchBound = sectionBound(hdr, SECT_CLASS_PATCHES);
+                SectionBound arenaBound = sectionBound(hdr, SECT_DATA_ARENA);
+                if (patchBound == null || arenaBound == null || patchBound.elemCount == 0L) {
+                    return null;
+                }
+                long n = patchBound.elemCount;
+                if (n > Integer.MAX_VALUE / CLOT_PATCH_STRIDE || n * CLOT_PATCH_STRIDE != patchBound.byteLen) {
+                    throw new IllegalArgumentException("Malformed SECT_CLASS_PATCHES size");
+                }
+                if (patchBound.byteLen > MAX_QUERY_BYTES) {
+                    throw new IllegalArgumentException("SECT_CLASS_PATCHES exceeds 64 MiB");
+                }
+                byte[] sec = readFullyAt(raf, patchBound.offset, (int) patchBound.byteLen);
+                int count = (int) n;
+                int lo = 0;
+                int hi = count;
+                while (lo < hi) {
+                    int mid = lo + ((hi - lo) >>> 1);
+                    long h = Xxh64.le64(sec, mid * 8);
+                    if (Long.compareUnsigned(h, targetHash) < 0) {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if (lo >= count || Xxh64.le64(sec, lo * 8) != targetHash) {
+                    return null;
+                }
+                long dataOff = Xxh64.le64(sec, 8 * count + lo * 8);
+                long dataLen = Integer.toUnsignedLong(Xxh64.le32(sec, 24 * count + lo * 4));
+                if (Long.compareUnsigned(dataOff, arenaBound.byteLen) > 0
+                    || Long.compareUnsigned(dataLen, arenaBound.byteLen - dataOff) > 0
+                    || dataLen > MAX_QUERY_BYTES) {
+                    throw new IllegalArgumentException("Class patch arena slice out of bounds");
+                }
+                return readFullyAt(raf, arenaBound.offset + dataOff, (int) dataLen);
+            }
+        }
+
+        private static byte[] readAndVerifyHeader(RandomAccessFile raf) throws IOException {
+            long fileLen = raf.length();
+            if (fileLen < CLOT_HEADER_AND_DIR_BYTES) {
+                throw new IllegalArgumentException("Clot truncated: " + fileLen + " bytes");
+            }
+            byte[] hdr = readFullyAt(raf, 0L, CLOT_HEADER_AND_DIR_BYTES);
+            for (int i = 0; i < CLOT_MAGIC.length; i++) {
+                if (hdr[i] != CLOT_MAGIC[i]) {
+                    throw new IllegalArgumentException("Clot bad magic at byte " + i);
+                }
+            }
+            int version = Xxh64.le32(hdr, 8);
+            if (version != CLOT_FORMAT_VERSION) {
+                throw new IllegalArgumentException("Clot unsupported version: " + version);
+            }
+            long total = Xxh64.le64(hdr, 16);
+            if (total < CLOT_HEADER_AND_DIR_BYTES || (total & 63L) != 0L || total > fileLen) {
+                throw new IllegalArgumentException("Clot invalid total length: " + total + " (file=" + fileLen + ")");
+            }
+            int sectCount = Xxh64.le32(hdr, 28);
+            if (sectCount < CLOT_MIN_SECTIONS || sectCount > CLOT_MAX_SECTIONS) {
+                throw new IllegalArgumentException("Clot invalid section count: " + sectCount);
+            }
+            Blake3.Hasher hasher = new Blake3.Hasher();
+            hasher.update(hdr, 0, 32);
+            hasher.update(hdr, CLOT_HEADER_BYTES, CLOT_HEADER_AND_DIR_BYTES - CLOT_HEADER_BYTES);
+            long remaining = total - CLOT_HEADER_AND_DIR_BYTES;
+            byte[] buf = new byte[16384];
+            while (remaining > 0L) {
+                int want = (int) Math.min(buf.length, remaining);
+                raf.readFully(buf, 0, want);
+                hasher.update(buf, 0, want);
+                remaining -= want;
+            }
+            byte[] digest = hasher.digest();
+            if (!Blake3.constantTimeEquals(digest, 0, hdr, 32, Blake3.DIGEST_LEN)) {
+                throw new IllegalArgumentException("Clot BLAKE3-256 digest mismatch");
+            }
+            return hdr;
+        }
+
+        private static SectionBound sectionBound(byte[] hdr, int sectIdx) {
+            int sectCount = Xxh64.le32(hdr, 28);
+            if (sectIdx < 0 || sectIdx >= sectCount) {
+                return null;
+            }
+            long total = Xxh64.le64(hdr, 16);
+            int base = CLOT_HEADER_BYTES + sectIdx * 16;
+            long offGranules = Integer.toUnsignedLong(Xxh64.le32(hdr, base));
+            long elemCount = Integer.toUnsignedLong(Xxh64.le32(hdr, base + 4));
+            long byteLen = Xxh64.le64(hdr, base + 8);
+            if (byteLen == 0L) {
+                return null;
+            }
+            long off = offGranules << 6;
+            if (off < CLOT_HEADER_AND_DIR_BYTES || off > total || Long.compareUnsigned(byteLen, total - off) > 0) {
+                throw new IllegalArgumentException("Clot section " + sectIdx + " out of bounds");
+            }
+            return new SectionBound(off, elemCount, byteLen);
+        }
+
+        private static byte[] readFullyAt(RandomAccessFile raf, long offset, int len) throws IOException {
+            byte[] out = new byte[len];
+            if (len > 0) {
+                raf.seek(offset);
+                raf.readFully(out, 0, len);
+            }
+            return out;
+        }
+    }
+}
