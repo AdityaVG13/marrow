@@ -904,7 +904,8 @@ pub fn BookmarkGroupBook.inspect(raw: [u8]) -> save.BlobFrame fails { save.SaveE
 
 /// Encodes `book` into an authenticated `JEIBMK02` `save` `MSAV1` blob (CRC-32 + BLAKE3-256 + optional DEFLATE).
 pub fn BookmarkGroupBook.encode(book: BookmarkGroupBook) -> Vec<u8> {
-    let gn: u64 = book.groups.len()
+    let raw_gn: u64 = book.groups.len()
+    let gn: u64 = if raw_gn > MAX_BOOKMARK_GROUPS.to_u64() { MAX_BOOKMARK_GROUPS.to_u64() } else { raw_gn }
     let cap_est: u64 = 12u64 + gn * 32u64
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(cap_est)
     buf.push_u32_le(BOOKMARK_V2_MAGIC)
@@ -924,7 +925,7 @@ pub fn BookmarkGroupBook.encode(book: BookmarkGroupBook) -> Vec<u8> {
         let name_bytes: [u8] = book.groups[gi].name
         let nlen: u64 = name_bytes.len()
         let write_nlen: u64 = if nlen > MAX_BOOKMARK_NAME_BYTES.to_u64() {
-            MAX_BOOKMARK_NAME_BYTES.to_u64()
+            prim.utf8_clamp_boundary(name_bytes, MAX_BOOKMARK_NAME_BYTES.to_u64())
         } else {
             nlen
         }
@@ -1269,8 +1270,9 @@ pub fn CollapseRegistry.build(mut reg: CollapseRegistry) {
         let lo: u64 = reg.groups[gi].member_off.to_u64()
         let hi: u64 = lo + reg.groups[gi].member_len.to_u64()
         let gu: u32 = gi.to_u32()
+        let mlen: u64 = reg.members.len()
         let i: u64 = lo
-        while i < hi {
+        while i < hi && i < mlen {
             reg.key_sorted.push(reg.members[i])
             reg.key_group.push(gu)
             i += 1u64
@@ -1312,8 +1314,9 @@ pub fn CollapseRegistry.group_of(reg: CollapseRegistry, key: u64) -> Option<u32>
         while gi < gn {
             let lo: u64 = reg.groups[gi].member_off.to_u64()
             let hi: u64 = lo + reg.groups[gi].member_len.to_u64()
+            let mlen: u64 = reg.members.len()
             let i: u64 = lo
-            while i < hi {
+            while i < hi && i < mlen {
                 if reg.members[i] == key {
                     return .Some(gi.to_u32())
                 }
@@ -2510,6 +2513,9 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
             } else {
                 cur_terms.clear()
             }
+            if clauses.len() >= MAX_EXT_QUERY_CLAUSES.to_u64() {
+                break
+            }
             i += 1u64
             continue
         }
@@ -2564,6 +2570,7 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
             continue
         }
 
+        let take_term: bool = cur_terms.len() < MAX_EXT_QUERY_TERMS.to_u64()
         if !exact && i + 1u64 < n && (raw[i] == 114u8 || raw[i] == 82u8) && raw[i + 1u64] == 47u8 {
             // Bounded regex literal `r/.../`.
             i += 2u64
@@ -2571,12 +2578,14 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
             let closed: bool = false
             while i < n {
                 if raw[i] == 92u8 && i + 1u64 < n {
-                    let esc: u8 = raw[i + 1u64]
-                    if esc == 47u8 {
-                        pbuf.push_byte(47u8)
-                    } else {
-                        pbuf.push_byte(92u8)
-                        pbuf.push_byte(esc)
+                    if take_term {
+                        let esc: u8 = raw[i + 1u64]
+                        if esc == 47u8 {
+                            pbuf.push_byte(47u8)
+                        } else {
+                            pbuf.push_byte(92u8)
+                            pbuf.push_byte(esc)
+                        }
                     }
                     i += 2u64
                 } else if raw[i] == 47u8 {
@@ -2584,11 +2593,13 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
                     closed = true
                     break
                 } else {
-                    pbuf.push_byte(raw[i])
+                    if take_term {
+                        pbuf.push_byte(raw[i])
+                    }
                     i += 1u64
                 }
             }
-            if cur_terms.len() < MAX_EXT_QUERY_TERMS.to_u64() {
+            if take_term {
                 let re: ExtRegex = if closed {
                     let pat_str: str = gs_bytes_to_str(pbuf)
                     ExtRegex.compile(pat_str)
@@ -2614,10 +2625,14 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
             i += 1u64
             while i < n && raw[i] != 34u8 {
                 if raw[i] == 92u8 && i + 1u64 < n && (raw[i + 1u64] == 34u8 || raw[i + 1u64] == 92u8) {
-                    buf.push_byte(text.ascii_lower(raw[i + 1u64]))
+                    if take_term {
+                        buf.push_byte(text.ascii_lower(raw[i + 1u64]))
+                    }
                     i += 2u64
                 } else {
-                    buf.push_byte(text.ascii_lower(raw[i]))
+                    if take_term {
+                        buf.push_byte(text.ascii_lower(raw[i]))
+                    }
                     i += 1u64
                 }
             }
@@ -2626,11 +2641,13 @@ pub fn ExtQuery.parse(input: str) -> ExtQuery {
             }
         } else {
             while i < n && !gs_is_sep(raw[i]) {
-                let b: u8 = raw[i]
-                if b == 42u8 || b == 63u8 {
-                    saw_glob = true
+                if take_term {
+                    let b: u8 = raw[i]
+                    if b == 42u8 || b == 63u8 {
+                        saw_glob = true
+                    }
+                    buf.push_byte(text.ascii_lower(b))
                 }
-                buf.push_byte(text.ascii_lower(b))
                 i += 1u64
             }
         }

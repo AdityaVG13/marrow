@@ -390,12 +390,24 @@ pub fn compute_panel_rects(st: JeiState, screen_w: f32, screen_h: f32) -> (layou
     (left, right)
 }
 
+priv fn jst_sat_mul_u32(a: u32, b: u32) -> u32 {
+    let p: u64 = a.to_u64() * b.to_u64()
+    if p > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { p.to_u32() }
+}
+
+priv fn jst_layout_rect_finite(r: layout.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
 priv fn ingredient_grid_rect(panel: layout.Rect) -> layout.Rect {
+    if !jst_layout_rect_finite(panel) {
+        return layout.rect_zero()
+    }
     let top_used: f32 = PANEL_TITLE_H + PAGE_BAR_H + SECTION_GAP
     let bottom_used: f32 = SEARCH_BAR_H + PANEL_PAD + SECTION_GAP
     let w: f32 = panel.w - PANEL_PAD * 2.0f32
     let h: f32 = panel.h - top_used - bottom_used
-    if !(w > 0.0f32) || !(h > 0.0f32) {
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || !(w > 0.0f32) || !(h > 0.0f32) {
         layout.rect_zero()
     } else {
         layout.rect(panel.x + PANEL_PAD, panel.y + top_used, w, h)
@@ -403,10 +415,13 @@ priv fn ingredient_grid_rect(panel: layout.Rect) -> layout.Rect {
 }
 
 priv fn bookmark_grid_rect(panel: layout.Rect) -> layout.Rect {
+    if !jst_layout_rect_finite(panel) {
+        return layout.rect_zero()
+    }
     let top_used: f32 = PANEL_TITLE_H + SECTION_GAP
     let w: f32 = panel.w - PANEL_PAD * 2.0f32
     let h: f32 = panel.h - top_used - PANEL_PAD
-    if !(w > 0.0f32) || !(h > 0.0f32) {
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) || !(w > 0.0f32) || !(h > 0.0f32) {
         layout.rect_zero()
     } else {
         layout.rect(panel.x + PANEL_PAD, panel.y + top_used, w, h)
@@ -414,20 +429,28 @@ priv fn bookmark_grid_rect(panel: layout.Rect) -> layout.Rect {
 }
 
 priv fn grid_dims(grid: layout.Rect) -> (u32, u32) {
-    if grid.w < CELL_SIZE || grid.h < CELL_SIZE {
+    if !std.f32.is_finite(grid.w) || !std.f32.is_finite(grid.h)
+        || !(grid.w >= CELL_SIZE) || !(grid.h >= CELL_SIZE)
+    {
         return (0u32, 0u32)
     }
     let cols: u32 = layout.fit_columns(grid.w, CELL_SIZE, CELL_GAP)
     let stride_y: f64 = (CELL_SIZE + CELL_GAP).to_f64()
     let rows_f: f64 = std.f64.floor((grid.h.to_f64() + CELL_GAP.to_f64()) / stride_y)
-    let rows: u32 = if rows_f >= 1.0f64 { rows_f.to_u32() } else { 0u32 }
+    let rows: u32 = if !(rows_f >= 1.0f64) {
+        0u32
+    } else if !std.f64.is_finite(rows_f) || rows_f >= 4_294_967_295.0f64 {
+        0xFFFF_FFFFu32
+    } else {
+        rows_f.to_u32()
+    }
     (cols, rows)
 }
 
 /// Returns how many ingredient cells fit on a single page inside the right `panel`.
 pub fn grid_page_size(panel: layout.Rect) -> u32 {
     let (cols, rows): (u32, u32) = grid_dims(ingredient_grid_rect(panel))
-    cols * rows
+    jst_sat_mul_u32(cols, rows)
 }
 
 /// Returns the total number of pages required for `st.filtered` at `page_size` cells per page.
@@ -441,7 +464,7 @@ pub fn next_page(mut st: JeiState, page_size: u32) {
     if total <= 1u32 {
         st.page = 0u32
     } else {
-        st.page = (st.page + 1u32) % total
+        st.page = ((st.page % total) + 1u32) % total
     }
 }
 
@@ -450,7 +473,7 @@ pub fn prev_page(mut st: JeiState, page_size: u32) {
     let total: u32 = page_count(st, page_size)
     if total <= 1u32 {
         st.page = 0u32
-    } else if st.page == 0u32 {
+    } else if st.page == 0u32 || st.page >= total {
         st.page = total - 1u32
     } else {
         st.page -= 1u32
@@ -589,7 +612,12 @@ pub fn on_tick(
 ) needs { marrow.Host } {
     let dt_sec: f32 = marrow.Host.dt()
     let dt_ms: u32 = if dt_sec > 0.0f32 && std.f32.is_finite(dt_sec) {
-        (dt_sec * 1000.0f32 + 0.5f32).to_u32()
+        let ms: f64 = dt_sec.to_f64() * 1000.0f64 + 0.5f64
+        if !std.f64.is_finite(ms) || ms >= 4_294_967_295.0f64 {
+            0xFFFF_FFFFu32
+        } else {
+            ms.to_u32()
+        }
     } else {
         0u32
     }
@@ -1077,7 +1105,7 @@ priv fn render_right_panel(
     // Header page navigation bar.
     let grid: layout.Rect = ingredient_grid_rect(panel)
     let (cols, rows): (u32, u32) = grid_dims(grid)
-    let ps: u32 = cols * rows
+    let ps: u32 = jst_sat_mul_u32(cols, rows)
     let total_pages: u32 = storage.page_count(st.filtered.len(), ps)
     if total_pages == 0u32 {
         st.page = 0u32
@@ -1153,7 +1181,7 @@ priv fn render_left_bookmarks(
     }
     let grid: layout.Rect = bookmark_grid_rect(panel)
     let (cols, rows): (u32, u32) = grid_dims(grid)
-    let ps: u32 = cols * rows
+    let ps: u32 = jst_sat_mul_u32(cols, rows)
     if ps == 0u32 {
         return
     }
@@ -1195,7 +1223,9 @@ priv fn render_modal(mut st: JeiState, catalog: JeiCatalog) needs { marrow.Ui } 
         target_key = view.target_key
         rcount = view.recipe_ids.len()
     }
-    if !has_modal {
+    if !has_modal || !std.f32.is_finite(st.screen_w) || !std.f32.is_finite(st.screen_h)
+        || !(st.screen_w > 0.0f32) || !(st.screen_h > 0.0f32)
+    {
         return
     }
 
@@ -1210,7 +1240,7 @@ priv fn render_modal(mut st: JeiState, catalog: JeiCatalog) needs { marrow.Ui } 
     let tab_y: f32 = modal.y + PANEL_TITLE_H + 2.0f32
     let _: bool = marrow.Ui.tab(
         "jei.modal.tab.${st.recipe_tab_idx}",
-        "Tab ${st.recipe_tab_idx + 1u32}",
+        "Tab ${st.recipe_tab_idx.to_u64() + 1u64}",
         true,
         marrow.rect(ix, tab_y, 72.0f32, 20.0f32),
     )
@@ -1221,7 +1251,7 @@ priv fn render_modal(mut st: JeiState, catalog: JeiCatalog) needs { marrow.Ui } 
     let count_str: str = text.format_compact_count(rcount.to_i64())
     marrow.Ui.text(
         "jei.modal.summary",
-        "${target_name} · ${count_str} · p${st.recipe_page + 1u32}",
+        "${target_name} · ${count_str} · p${st.recipe_page.to_u64() + 1u64}",
         ix,
         tab_y + 28.0f32,
         COL_TEXT_SEC,

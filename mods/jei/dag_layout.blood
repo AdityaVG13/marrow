@@ -75,7 +75,24 @@ priv fn dl_nonneg_finite(x: f32) -> f32 {
 }
 
 priv fn dl_ceil_nonneg(x: f32) -> f32 {
-    std.f32.ceil(dl_nonneg_finite(x))
+    dl_nonneg_finite(std.f32.ceil(dl_nonneg_finite(x)))
+}
+
+priv fn dl_sat_add_f32(a: f32, b: f32) -> f32 {
+    let s: f32 = a + b
+    if std.f32.is_finite(s) {
+        s
+    } else {
+        std.f32.from_bits(0x7F7F_FFFFu32)
+    }
+}
+
+priv fn dl_sub_nonneg_f32(a: f32, b: f32) -> f32 {
+    if !(a > b) {
+        return 0.0f32
+    }
+    let d: f32 = a - b
+    if std.f32.is_finite(d) && d > 0.0f32 { d } else { 0.0f32 }
 }
 
 priv fn dl_pop_u32(mut v: Vec<u32>) -> u32 {
@@ -647,13 +664,13 @@ pub fn layout_dag(
             while k < cnt {
                 let nu: u64 = layer_nodes[base + k].to_u64()
                 if k > 0u64 {
-                    span = span + sib_gap
+                    span = dl_sat_add_f32(span, sib_gap)
                 }
                 if top_down {
-                    span = span + w_ceil[nu]
+                    span = dl_sat_add_f32(span, w_ceil[nu])
                     thick = dl_max_f32(thick, h_ceil[nu])
                 } else {
-                    span = span + h_ceil[nu]
+                    span = dl_sat_add_f32(span, h_ceil[nu])
                     thick = dl_max_f32(thick, w_ceil[nu])
                 }
                 k += 1u64
@@ -673,26 +690,26 @@ pub fn layout_dag(
         let base: u64 = layer_off[l]
         let cnt: u64 = layer_off[l + 1u64] - base
         if cnt > 0u64 {
-            let sib_cursor: f32 = std.f32.floor((max_span - layer_span[l]) * 0.5f32)
+            let sib_cursor: f32 = std.f32.floor(dl_sub_nonneg_f32(max_span, layer_span[l]) * 0.5f32)
             let thick: f32 = layer_thick[l]
             let k: u64 = 0u64
             while k < cnt {
                 let nu: u64 = layer_nodes[base + k].to_u64()
                 if top_down {
                     node_x[nu] = sib_cursor
-                    node_y[nu] = lay_cursor + std.f32.floor((thick - h_ceil[nu]) * 0.5f32)
-                    sib_cursor = sib_cursor + w_ceil[nu] + hg
+                    node_y[nu] = dl_sat_add_f32(lay_cursor, std.f32.floor(dl_sub_nonneg_f32(thick, h_ceil[nu]) * 0.5f32))
+                    sib_cursor = dl_sat_add_f32(dl_sat_add_f32(sib_cursor, w_ceil[nu]), hg)
                 } else {
-                    node_x[nu] = lay_cursor + std.f32.floor((thick - w_ceil[nu]) * 0.5f32)
+                    node_x[nu] = dl_sat_add_f32(lay_cursor, std.f32.floor(dl_sub_nonneg_f32(thick, w_ceil[nu]) * 0.5f32))
                     node_y[nu] = sib_cursor
-                    sib_cursor = sib_cursor + h_ceil[nu] + vg
+                    sib_cursor = dl_sat_add_f32(dl_sat_add_f32(sib_cursor, h_ceil[nu]), vg)
                 }
                 k += 1u64
             }
-            lay_cursor = lay_cursor + thick
+            lay_cursor = dl_sat_add_f32(lay_cursor, thick)
         }
         if l + 1u64 < lc {
-            lay_cursor = lay_cursor + lay_gap
+            lay_cursor = dl_sat_add_f32(lay_cursor, lay_gap)
         }
         l += 1u64
     }
@@ -812,20 +829,23 @@ priv fn dl_pick_producer(
         }
     }
     let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_producing_range(recipes, key)
-    if lo >= hi {
+    let out_rc: u64 = recipes.out_recipes.len()
+    let rec_n: u64 = recipes.recipes.len()
+    if lo >= hi || lo.to_u64() >= out_rc {
         return .None
     }
     if FavoriteRecipes.get(favorites, key) is .Some(fav_id) {
         let j: u32 = lo
-        while j < hi {
+        while j < hi && j.to_u64() < out_rc {
             let ri: u32 = recipes.out_recipes[j.to_u64()]
-            if ri.to_u64() < recipes.recipes.len() && recipes.recipes[ri.to_u64()].id == fav_id {
+            if ri.to_u64() < rec_n && recipes.recipes[ri.to_u64()].id == fav_id {
                 return .Some(ri)
             }
             j += 1u32
         }
     }
-    .Some(recipes.out_recipes[lo.to_u64()])
+    let first: u32 = recipes.out_recipes[lo.to_u64()]
+    if first.to_u64() < rec_n { .Some(first) } else { .None }
 }
 
 priv fn dl_finalize_modal_data(
@@ -965,7 +985,9 @@ pub fn build_dag_modal_from_calc(
                     nid
                 }
             }
-            runs[dst_idx.to_u64()] = resource.sat_add_i64(runs[dst_idx.to_u64()], step.count)
+            if step.count > 0i64 {
+                runs[dst_idx.to_u64()] = resource.sat_add_i64(runs[dst_idx.to_u64()], step.count)
+            }
             let ilo: u64 = step.in_off.to_u64()
             let ihi: u64 = ilo + step.in_len.to_u64()
             let ii: u64 = ilo
@@ -995,7 +1017,7 @@ pub fn build_dag_modal_from_calc(
     let missing: Vec<i64> = Vec.with_capacity<i64>(n)
     let i: u64 = 0u64
     while i < n {
-        if runs[i] == 0i64 {
+        if runs[i] <= 0i64 {
             runs[i] = 1i64
         }
         missing.push(CalcResult.missing_of(calc, keys[i]))
@@ -1035,7 +1057,9 @@ pub fn build_recipe_dag_modal(
     max_nodes: u32,
     top_down: bool,
 ) -> DagModalData {
-    let cap_u64: u64 = if max_nodes == 0u32 { DAG_MODAL_MAX_NODES.to_u64() } else { max_nodes.to_u64() }
+    let raw_cap: u64 = if max_nodes == 0u32 { DAG_MODAL_MAX_NODES.to_u64() } else { max_nodes.to_u64() }
+    let cap_u64: u64 = if raw_cap > 4096u64 { 4096u64 } else { raw_cap }
+    let edge_cap: u64 = if cap_u64 * 16u64 > 16384u64 { 16384u64 } else { cap_u64 * 16u64 }
     let root_key: u64 = root_key_in
     if root_key == 0u64 && root_recipe_id != 0u32 {
         if craft.RecipeIndex.find_by_id(recipes, root_recipe_id) is .Some(ri) {
@@ -1108,10 +1132,12 @@ pub fn build_recipe_dag_modal(
                             if expanded[existing_id.to_u64()] == 0u8 {
                                 runs[existing_id.to_u64()] = resource.sat_add_i64(runs[existing_id.to_u64()], req_amt)
                             }
-                            edges.push((cur_id, existing_id))
+                            if edges.len() < edge_cap {
+                                edges.push((cur_id, existing_id))
+                            }
                         }
                         .None => {
-                            if keys.len() < cap_u64 {
+                            if keys.len() < cap_u64 && edges.len() < edge_cap {
                                 let nid: u32 = keys.len().to_u32()
                                 keys.push(ik)
                                 runs.push(req_amt)
