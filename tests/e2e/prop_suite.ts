@@ -236,7 +236,11 @@ function runCmd(
 ): { code: number; stdout: string; stderr: string } {
   const proc = Bun.spawnSync(cmd, {
     cwd: opts?.cwd,
-    env: opts?.env ? { ...process.env, ...opts.env } : process.env,
+    env: {
+      ...process.env,
+      ...opts?.env,
+      ALSOFT_DRIVERS: opts?.env?.ALSOFT_DRIVERS || "null",
+    },
     stdout: "pipe",
     stderr: "pipe",
     timeout: opts?.timeoutMs ?? 120_000,
@@ -706,7 +710,7 @@ export function runPropSuite(opts: PropSuiteOptions): PropSuiteReport {
 if (import.meta.main) {
   const args = process.argv.slice(2);
   let seed = CANONICAL_SEED;
-  let cases = 260;
+  let cases = 285;
   let requireCli = false;
   let marrowExe: string | null = null;
   let keepTemp = false;
@@ -719,7 +723,7 @@ if (import.meta.main) {
       const parsed = /^0x/i.test(raw) ? Number.parseInt(raw, 16) : Number.parseInt(raw, 10);
       seed = normalizeSeed(parsed);
     }
-    else if (a === "--cases" && args[i + 1]) cases = Math.max(12, Number.parseInt(args[++i]!, 10) || 260);
+    else if (a === "--cases" && args[i + 1]) cases = Math.max(12, Number.parseInt(args[++i]!, 10) || 285);
     else if (a === "--require-cli") requireCli = true;
     else if (a === "--marrow-exe" && args[i + 1]) marrowExe = args[++i]!;
     else if (a === "--keep-temp") keepTemp = true;

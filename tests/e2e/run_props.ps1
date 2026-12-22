@@ -10,8 +10,8 @@
 #>
 [CmdletBinding()]
 param(
-    [uint32]$Seed = 20261222,
-    [int]$Cases = 260,
+    [string]$Seed = "0x6D6172726F77",
+    [int]$Cases = 285,
     [switch]$RequireCli,
     [string]$MarrowExe = "",
     [switch]$KeepTemp,

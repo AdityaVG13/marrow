@@ -9,7 +9,7 @@
  *
  * Drives the live game exclusively through Marrow's own `packages/agent/agent` loopback
  * HTTP/1.1 API (`Authorization: Bearer <token>`, exact `Host: 127.0.0.1:<port>`,
- * zero `Origin` / `Sec-Fetch-Site` headers) — zero duplicate automation stack.
+ * zero `Origin` / `Sec-Fetch-Site` headers); zero duplicate automation stack.
  */
 
 import {
@@ -1094,7 +1094,7 @@ if (import.meta.main) {
     console.log(JSON.stringify({ rows }, null, 2));
   } else {
     for (const r of rows) {
-      console.log(`[mc ${r.version}] ${r.scenario.padEnd(16)} ${r.status.padEnd(25)} — ${r.detail}`);
+      console.log(`[mc ${r.version}] ${r.scenario.padEnd(16)} ${r.status.padEnd(25)} - ${r.detail}`);
     }
   }
   const hasFail = rows.some((r) => r.status === "fail");

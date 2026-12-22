@@ -962,7 +962,7 @@ pub const EV_ITEM_MINE: u16 = 22u16
 pub const EV_LOOT_ROLL: u16 = 23u16
 
 // ---------------------------------------------------------------------------
-// CmdHeader.opcode discriminants (CmdRing, 1..23 + 0xFFFF sentinel)
+// CmdHeader.opcode discriminants (CmdRing, 1..25 + 0xFFFF sentinel)
 // ---------------------------------------------------------------------------
 
 /// Set a block state at `(x, y, z)`.
@@ -1033,6 +1033,7 @@ pub const CMD_GRANT_ADVANCEMENT: u16 = 22u16
 
 /// Increment a player statistic counter.
 pub const CMD_ADD_STAT: u16 = 23u16
+
 /// Command opcode: transfer items with a vanilla Container or WorldlyContainer (28-byte header + item ID).
 pub const CMD_STORAGE_TRANSFER: u16 = 24u16
 
@@ -1367,11 +1368,13 @@ pub fn get_i64_le(b: [u8], at: u64) -> i64 {
 }
 
 /// Read an IEEE-754 little-endian `f32` at byte offset `at`, preserving exact bit patterns.
+/// Traps on out-of-bounds access.
 pub fn get_f32_le(b: [u8], at: u64) -> f32 {
     std.f32.from_bits(std.bytes.load_u32_le(b, at))
 }
 
 /// Read an IEEE-754 little-endian `f64` at byte offset `at`, preserving exact bit patterns.
+/// Traps on out-of-bounds access.
 pub fn get_f64_le(b: [u8], at: u64) -> f64 {
     std.f64.from_bits(std.bytes.load_u64_le(b, at))
 }
@@ -1402,11 +1405,13 @@ pub fn put_i64_le(mut b: [u8], at: u64, v: i64) {
 }
 
 /// Write an IEEE-754 little-endian `f32` at byte offset `at`, preserving exact bit patterns.
+/// Traps on out-of-bounds access.
 pub fn put_f32_le(mut b: [u8], at: u64, v: f32) {
     std.bytes.store_u32_le_slice(mut b, at, v.to_bits())
 }
 
 /// Write an IEEE-754 little-endian `f64` at byte offset `at`, preserving exact bit patterns.
+/// Traps on out-of-bounds access.
 pub fn put_f64_le(mut b: [u8], at: u64, v: f64) {
     std.bytes.store_u64_le_slice(mut b, at, v.to_bits())
 }
@@ -1419,6 +1424,7 @@ pub fn put_f64_le(mut b: [u8], at: u64, v: f64) {
 /// (`magic = FRAME_MAGIC`, `abi_version = ABI_VERSION`, `mc_version_id`, `host_flags`,
 /// and `out_fov_scale = 1.0`). Traps if `b.len() < HOST_FRAME_BYTES`.
 pub fn host_frame_init(mut b: [u8], mc_ver: u32, flags: u32) {
+    assert b.len() >= HOST_FRAME_BYTES
     for i in 0..HOST_FRAME_BYTES {
         b[i] = 0u8
     }
@@ -1430,9 +1436,9 @@ pub fn host_frame_init(mut b: [u8], mc_ver: u32, flags: u32) {
 }
 
 /// Set or clear bit `key` (`0..KEY_COUNT`) in `HostFrame.key_bitmap`.
-/// Out-of-range key indices (`>= KEY_COUNT`) are ignored.
+/// Out-of-range key indices (`>= KEY_COUNT`) and undersized buffers (`< HOST_FRAME_BYTES`) are ignored.
 pub fn key_bitmap_set(mut b: [u8], key: u32, down: bool) {
-    if key >= KEY_COUNT {
+    if key >= KEY_COUNT || b.len() < HOST_FRAME_BYTES {
         return
     }
     let word: u64 = (key >> 6u32).to_u64()
@@ -1445,9 +1451,9 @@ pub fn key_bitmap_set(mut b: [u8], key: u32, down: bool) {
 }
 
 /// Read bit `key` (`0..KEY_COUNT`) from `HostFrame.key_bitmap`.
-/// Returns `false` for out-of-range key indices (`>= KEY_COUNT`).
+/// Returns `false` for out-of-range key indices (`>= KEY_COUNT`) or undersized buffers (`< HOST_FRAME_BYTES`).
 pub fn key_bitmap_get(b: [u8], key: u32) -> bool {
-    if key >= KEY_COUNT {
+    if key >= KEY_COUNT || b.len() < HOST_FRAME_BYTES {
         return false
     }
     let word: u64 = (key >> 6u32).to_u64()
@@ -1514,25 +1520,52 @@ pub fn host_status_read(b: [u8]) -> [u8] {
 
 /// Zero the first `CHUNK_BUF_BYTES` of `b` and write the canonical `"MCHK"` header
 /// (`magic = CHUNK_BUF_MAGIC`, `abi_ver = ABI_VERSION`, `mc_version_id`, `chunk_x`, `chunk_z`,
-/// `min_y`, clamped `height <= CB_MAX_HEIGHT`, and default `stone/fluid/bedrock` palette IDs
-/// `1`, `2`, `3`). Traps if `b.len() < CHUNK_BUF_BYTES`.
+/// `min_y`, `height` clamped and rounded down to a 16-block section multiple `<= CB_MAX_HEIGHT`,
+/// and default `stone/fluid/bedrock` palette IDs `1`, `2`, `3`).
+/// Traps before mutating `b` if `b.len() < CHUNK_BUF_BYTES`.
 pub fn chunk_buf_init(mut b: [u8], mc_ver: u32, cx: i32, cz: i32, min_y: i32, height: u32) {
+    assert b.len() >= CHUNK_BUF_BYTES
     zero_bytes(mut b, 0u64, CHUNK_BUF_BYTES)
     let clamped_h: u32 = if height > CB_MAX_HEIGHT { CB_MAX_HEIGHT } else { height }
+    let aligned_h: u32 = clamped_h & (~15u32)
     put_u32_le(mut b, CB_MAGIC, CHUNK_BUF_MAGIC)
     put_u32_le(mut b, CB_ABI_VERSION, ABI_VERSION.to_u32())
     put_u32_le(mut b, CB_MC_VERSION_ID, mc_ver)
     put_i32_le(mut b, CB_CHUNK_X, cx)
     put_i32_le(mut b, CB_CHUNK_Z, cz)
     put_i32_le(mut b, CB_MIN_Y, min_y)
-    put_u32_le(mut b, CB_HEIGHT, clamped_h)
+    put_u32_le(mut b, CB_HEIGHT, aligned_h)
     put_u16_le(mut b, CB_STONE_PAL, 1u16)
     put_u16_le(mut b, CB_FLUID_PAL, 2u16)
     put_u16_le(mut b, CB_BEDROCK_PAL, 3u16)
 }
 
+/// Return `true` if `b` is at least `CHUNK_BUF_BYTES` long and carries a valid `"MCHK"` header:
+/// `magic == CHUNK_BUF_MAGIC`, `abi_ver == ABI_VERSION`, `height <= CB_MAX_HEIGHT`,
+/// `height` is a multiple of 16, and `min_y + height <= i32.MAX`.
+pub fn chunk_buf_is_valid(b: [u8]) -> bool {
+    if b.len() < CHUNK_BUF_BYTES {
+        return false
+    }
+    if get_u32_le(b, CB_MAGIC) != CHUNK_BUF_MAGIC {
+        return false
+    }
+    if get_u32_le(b, CB_ABI_VERSION) != ABI_VERSION.to_u32() {
+        return false
+    }
+    let raw_h: u32 = get_u32_le(b, CB_HEIGHT)
+    if raw_h > CB_MAX_HEIGHT || (raw_h & 15u32) != 0u32 {
+        return false
+    }
+    let min_y: i64 = get_i32_le(b, CB_MIN_Y).to_i64()
+    if min_y + raw_h.to_i64() > std.i32.MAX.to_i64() {
+        return false
+    }
+    true
+}
+
 priv fn chunk_buf_voxel_loc(b: [u8], lx: u32, y: i32, lz: u32) -> Option<(u64, u64)> {
-    if b.len() < CHUNK_BUF_BYTES || lx >= 16u32 || lz >= 16u32 {
+    if lx >= 16u32 || lz >= 16u32 || !chunk_buf_is_valid(b) {
         return .None
     }
     let min_y: i64 = get_i32_le(b, CB_MIN_Y).to_i64()
@@ -1541,8 +1574,7 @@ priv fn chunk_buf_voxel_loc(b: [u8], lx: u32, y: i32, lz: u32) -> Option<(u64, u
         return .None
     }
     let rel_y: u64 = (yi - min_y).to_u64()
-    let raw_h: u32 = get_u32_le(b, CB_HEIGHT)
-    let max_h: u64 = if raw_h > CB_MAX_HEIGHT { CB_MAX_HEIGHT.to_u64() } else { raw_h.to_u64() }
+    let max_h: u64 = get_u32_le(b, CB_HEIGHT).to_u64()
     if rel_y >= max_h {
         return .None
     }
@@ -1553,7 +1585,8 @@ priv fn chunk_buf_voxel_loc(b: [u8], lx: u32, y: i32, lz: u32) -> Option<(u64, u
 }
 
 /// Read the chunk-local `u16` block palette ID at `(lx, y, lz)` in YZX section layout.
-/// Returns `0` (air) when `b` is undersized or `(lx, y, lz)` lies outside `[0, 16) x [min_y, min_y + height)`.
+/// Returns `0` (air) when `chunk_buf_is_valid(b)` is `false` or `(lx, y, lz)` lies outside
+/// `[0, 16) x [min_y, min_y + height)`.
 pub fn chunk_buf_get_voxel(b: [u8], lx: u32, y: i32, lz: u32) -> u16 {
     match chunk_buf_voxel_loc(b, lx, y, lz) {
         .Some((_, off)) => get_u16_le(b, off),
@@ -1563,7 +1596,7 @@ pub fn chunk_buf_get_voxel(b: [u8], lx: u32, y: i32, lz: u32) -> u16 {
 
 /// Write the chunk-local `u16` block palette ID `pal` at `(lx, y, lz)` in YZX section layout,
 /// maintaining `CB_SECTION_NON_EMPTY` and setting `CB_FLAG_DIRTY_VOXELS` when changed.
-/// Ignores undersized buffers and out-of-range coordinates.
+/// Ignores invalid headers (see `chunk_buf_is_valid`) and out-of-range coordinates.
 pub fn chunk_buf_set_voxel(mut b: [u8], lx: u32, y: i32, lz: u32, pal: u16) {
     let loc: Option<(u64, u64)> = chunk_buf_voxel_loc(b, lx, y, lz)
     let .Some((sec, off)) = loc else {
@@ -1617,14 +1650,15 @@ priv fn zero_bytes(mut dst: [u8], dst_off: u64, len: u64) {
 
 /// Push one `EventRecord` into a `64 KiB` `EventRing` (`EVENT_RING_CAP = 4,080` slots).
 /// Cursors are monotonic `u64` record sequence numbers. Writes the 16-byte record before
-/// advancing `write_seq`. Returns `false` if the ring is full, undersized, or has invalid cursors.
+/// advancing `write_seq`. Returns `false` without mutating the ring if it is full, undersized,
+/// has invalid cursors, or advancing `write_seq` would overflow `u64`.
 pub fn event_push(mut ring: [u8], ev: EventRecord) -> bool {
     if ring.len() < EVENT_RING_BYTES {
         return false
     }
     let w: u64 = get_u64_le(ring, RING_WRITE_OFF)
     let r: u64 = get_u64_le(ring, RING_READ_OFF)
-    if w < r || (w - r) >= EVENT_RING_CAP {
+    if w < r || (w - r) >= EVENT_RING_CAP || w == std.u64.MAX {
         return false
     }
     let slot: u64 = w % EVENT_RING_CAP
@@ -1667,7 +1701,8 @@ pub fn event_pop(mut ring: [u8]) -> Option<EventRecord> {
 /// When the record does not fit in the contiguous tail, writes an internal `CMD_WRAP` pad header
 /// across the tail and places the command at data offset `0` before advancing `write_off`.
 /// Returns `false` without mutating the ring if `opcode == CMD_WRAP`, `payload` exceeds
-/// `CMD_MAX_PAYLOAD_BYTES`, `ring` is undersized, cursors are invalid, or free space is insufficient.
+/// `CMD_MAX_PAYLOAD_BYTES`, `ring` is undersized, cursors are invalid, free space is insufficient,
+/// or advancing `write_off` would overflow `u64`.
 pub fn cmd_push(mut ring: [u8], opcode: u16, flags: u16, payload: [u8]) -> bool {
     if ring.len() < CMD_RING_BYTES || opcode == CMD_WRAP {
         return false
@@ -1690,21 +1725,18 @@ pub fn cmd_push(mut ring: [u8], opcode: u16, flags: u16, payload: [u8]) -> bool 
     let rec_bytes: u64 = CMD_HEADER_BYTES + padded
     let w_pos: u64 = w % CMD_RING_DATA_BYTES
     let tail: u64 = CMD_RING_DATA_BYTES - w_pos
+    let needs_wrap: bool = rec_bytes > tail
+    let advance: u64 = if needs_wrap { tail + rec_bytes } else { rec_bytes }
+    if advance > free || advance > std.u64.MAX - w {
+        return false
+    }
     let write_pos: u64 = w_pos
-    let advance: u64 = rec_bytes
-    if rec_bytes > tail {
-        let total: u64 = tail + rec_bytes
-        if total > free {
-            return false
-        }
+    if needs_wrap {
         let wrap_off: u64 = RING_DATA_OFF + w_pos
         put_u16_le(mut ring, wrap_off, CMD_WRAP)
         put_u16_le(mut ring, wrap_off + 2u64, 0u16)
         put_u32_le(mut ring, wrap_off + 4u64, (tail - CMD_HEADER_BYTES).to_u32())
         write_pos = 0u64
-        advance = total
-    } else if rec_bytes > free {
-        return false
     }
     let off: u64 = RING_DATA_OFF + write_pos
     put_u16_le(mut ring, off, opcode)
@@ -1716,10 +1748,12 @@ pub fn cmd_push(mut ring: [u8], opcode: u16, flags: u16, payload: [u8]) -> bool 
     true
 }
 
-/// Pop the next framed command from a `64 KiB` `CmdRing`, skipping any `CMD_WRAP` pad header.
+/// Pop the next framed command from a `64 KiB` `CmdRing`, skipping any valid `CMD_WRAP` pad header.
 /// Copies `min(header.payload_len, payload_out.len())` bytes into `payload_out`, advances
 /// `read_off` past the full record (preventing head-of-line deadlock), and returns the header
 /// with the exact original `payload_len` so callers can detect truncation.
+/// Returns `.None` without advancing `read_off` if empty, undersized, cursors are invalid, or a
+/// `CMD_WRAP` or command header is corrupt, oversized, or truncated.
 pub fn cmd_pop_into(mut ring: [u8], mut payload_out: [u8]) -> Option<CmdHeader> {
     if ring.len() < CMD_RING_BYTES {
         return .None
@@ -1752,7 +1786,7 @@ pub fn cmd_pop_into(mut ring: [u8], mut payload_out: [u8]) -> Option<CmdHeader> 
         let flags: u16 = get_u16_le(ring, off + 2u64)
         let plen_u32: u32 = get_u32_le(ring, off + 4u64)
         if opcode == CMD_WRAP {
-            if avail < tail {
+            if r_pos == 0u64 || flags != 0u16 || plen_u32.to_u64() != tail - CMD_HEADER_BYTES || avail < tail {
                 return .None
             }
             r += tail
@@ -1782,6 +1816,9 @@ pub fn cmd_pop_into(mut ring: [u8], mut payload_out: [u8]) -> Option<CmdHeader> 
 /// When wrapping with `tail >= 16`, writes a sentinel header with `len = PACKET_WRAP_LEN` (leaving
 /// all `u64` channel hashes and `u32` sender IDs unrestricted); when wrapping with `tail == 8`,
 /// zeroes the implicit 8-byte tail pad since no 16-byte header can start there.
+/// Returns `false` without mutating the half-ring if `payload` exceeds `PACKET_MAX_PAYLOAD_BYTES`,
+/// `half_ring` is undersized, cursors are invalid, free space is insufficient, or advancing
+/// `write_off` would overflow `u64`.
 pub fn packet_push(mut half_ring: [u8], chan_hash: u64, sender: u32, payload: [u8]) -> bool {
     if half_ring.len() < PACKET_HALF_BYTES {
         return false
@@ -1804,13 +1841,13 @@ pub fn packet_push(mut half_ring: [u8], chan_hash: u64, sender: u32, payload: [u
     let rec_bytes: u64 = PACKET_HEADER_BYTES + padded
     let w_pos: u64 = w % PACKET_RING_DATA_BYTES
     let tail: u64 = PACKET_RING_DATA_BYTES - w_pos
+    let needs_wrap: bool = rec_bytes > tail
+    let advance: u64 = if needs_wrap { tail + rec_bytes } else { rec_bytes }
+    if advance > free || advance > std.u64.MAX - w {
+        return false
+    }
     let write_pos: u64 = w_pos
-    let advance: u64 = rec_bytes
-    if rec_bytes > tail {
-        let total: u64 = tail + rec_bytes
-        if total > free {
-            return false
-        }
+    if needs_wrap {
         let wrap_off: u64 = RING_DATA_OFF + w_pos
         if tail >= PACKET_HEADER_BYTES {
             put_u64_le(mut half_ring, wrap_off, 0u64)
@@ -1820,9 +1857,6 @@ pub fn packet_push(mut half_ring: [u8], chan_hash: u64, sender: u32, payload: [u
             zero_bytes(mut half_ring, wrap_off, tail)
         }
         write_pos = 0u64
-        advance = total
-    } else if rec_bytes > free {
-        return false
     }
     let off: u64 = RING_DATA_OFF + write_pos
     put_u64_le(mut half_ring, off, chan_hash)
@@ -1834,9 +1868,11 @@ pub fn packet_push(mut half_ring: [u8], chan_hash: u64, sender: u32, payload: [u
     true
 }
 
-/// Pop the next framed packet from a `128 KiB` `PacketArena` half-ring, skipping any wrap pad.
+/// Pop the next framed packet from a `128 KiB` `PacketArena` half-ring, skipping any valid wrap pad.
 /// Copies `min(len, out.len())` bytes into `out`, advances `read_off` past the full packet,
 /// and returns `.Some((channel_hash, sender_id, len))` with the exact original `len`.
+/// Returns `.None` without advancing `read_off` if empty, undersized, cursors are invalid, or a
+/// `PACKET_WRAP_LEN` or packet header is corrupt, oversized, or truncated.
 pub fn packet_pop_into(mut half_ring: [u8], mut out: [u8]) -> Option<(u64, u32, u32)> {
     if half_ring.len() < PACKET_HALF_BYTES {
         return .None
@@ -1877,7 +1913,7 @@ pub fn packet_pop_into(mut half_ring: [u8], mut out: [u8]) -> Option<(u64, u32, 
         let sender: u32 = get_u32_le(half_ring, off + 8u64)
         let plen_u32: u32 = get_u32_le(half_ring, off + 12u64)
         if plen_u32 == PACKET_WRAP_LEN {
-            if avail < tail {
+            if r_pos == 0u64 || chan_hash != 0u64 || sender != 0u32 || avail < tail {
                 return .None
             }
             r += tail
@@ -1920,8 +1956,11 @@ test "checks core ABI constants and HostFrame layout" {
     assert KEY_COUNT == 512u32
     assert RING_DATA_OFF + EVENT_RING_CAP * EVENT_RECORD_BYTES == EVENT_RING_BYTES
     assert RING_DATA_OFF + CMD_RING_DATA_BYTES == CMD_RING_BYTES
+    assert CMD_HEADER_BYTES == 8u64 && CMD_HEADER_BYTES + CMD_MAX_PAYLOAD_BYTES == CMD_RING_DATA_BYTES
     assert RING_DATA_OFF + PACKET_RING_DATA_BYTES == PACKET_HALF_BYTES
+    assert PACKET_HEADER_BYTES == 16u64 && PACKET_HEADER_BYTES + PACKET_MAX_PAYLOAD_BYTES == PACKET_RING_DATA_BYTES
     assert PACKET_HALF_BYTES * 2u64 == PACKET_ARENA_BYTES
+    assert CLOCK_MODE_WALL == 0u32 && CLOCK_MODE_STEP == 1u32
     assert CHUNK_BUF_MAGIC == 0x4D43484Bu32
     assert CHUNK_BUF_BYTES == 262144u64
     assert UI_INSTANCE_BYTES == 40u64
@@ -1948,7 +1987,9 @@ test "checks core ABI constants and HostFrame layout" {
     assert HF_OUT_MOVE_BLOCK + HF_OUT_MOVE_BLOCK_BYTES == HF_OUT_BREAK_SPEED
     assert HF_OUT_BREAK_SPEED + 4u64 == HF_HELD_SLOT_FLAGS
     assert HF_HELD_SLOT_FLAGS + 4u64 == HF_HELD_STACK
-    assert HF_HELD_STACK + HF_HELD_STACK_BYTES == 0x3C8u64
+    assert HF_OUT_FOG_RGBA == 0x3C8u64
+    assert HF_HELD_STACK + HF_HELD_STACK_BYTES == HF_OUT_FOG_RGBA
+    assert HF_OUT_FOG_RGBA + 4u64 == 0x3CCu64
     assert HF_PER_MOD_US_TOP32 + 256u64 == HF_COMBAT_LOOT_MAILBOX
     assert HF_COMBAT_LOOT_MAILBOX + HF_COMBAT_LOOT_HEADER_BYTES == HF_COMBAT_LOOT_DROPS
     assert HF_COMBAT_LOOT_DROPS + HF_COMBAT_LOOT_MAX_DROPS * HF_COMBAT_LOOT_DROP_STRIDE == HF_UBO
@@ -1984,13 +2025,15 @@ test "checks core ABI constants and HostFrame layout" {
     assert OUT_BAKE_ICONS == 128u32
     assert OUT_MOVEMENT_OVERRIDE == 256u32
     assert OUT_BREAK_SPEED_OVERRIDE == 512u32
+    assert OUT_SET_ANGLES == 1024u32
     assert HOOK_INIT == 1u64
     assert HOOK_WORLD_TRANSLUCENT == (1u64 << 18u64)
     assert HOOK_REGISTER_CONTENT == (1u64 << 19u64)
     assert HOOK_COMMAND_EXEC == (1u64 << 39u64)
     assert HOOK_ACTIVE_COUNT == 40u64 && HOOK_SLOT_COUNT == 64u64
     assert EV_KEY == 1u16 && EV_CHUNK_LOAD == 9u16 && EV_LOOT_ROLL == 23u16
-    assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_ADD_STAT == 23u16 && CMD_WRAP == 0xFFFFu16
+    assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_ADD_STAT == 23u16
+    assert CMD_STORAGE_TRANSFER == 24u16 && CMD_SELECT_HOTBAR == 25u16 && CMD_WRAP == 0xFFFFu16
     assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64 && BMOD_OP_EXPORT_VTBL == 7u64
     assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64 && QUERY_CMD_TREE == 12u64
 }
@@ -2034,6 +2077,42 @@ test "checks little-endian slice helpers and float bit fidelity" {
     let nan64: f64 = std.f64.from_bits(0x7FF80000CAFEBABEu64)
     put_f64_le(mut buf, 56u64, nan64)
     assert get_f64_le(buf, 56u64).to_bits() == 0x7FF80000CAFEBABEu64
+
+    // Exact-width slices (at == 0) and exact tail offsets (at == len - width) leave guard bytes intact.
+    // OOB offsets (including len - width + 1, empty slices, and u64.MAX wrap-around) trap via bounds_check.
+    let w2: [u8; 2] = [0xA5u8; 2]
+    put_u16_le(mut w2, 0u64, 0xCAFEu16)
+    assert get_u16_le(w2, 0u64) == 0xCAFEu16
+
+    let w4: [u8; 4] = [0xA5u8; 4]
+    put_u32_le(mut w4, 0u64, 0xDEADBEEFu32)
+    assert get_u32_le(w4, 0u64) == 0xDEADBEEFu32
+    put_i32_le(mut w4, 0u64, -987654321i32)
+    assert get_i32_le(w4, 0u64) == -987654321i32
+    put_f32_le(mut w4, 0u64, std.f32.from_bits(0x7F800001u32))
+    assert get_f32_le(w4, 0u64).to_bits() == 0x7F800001u32
+
+    let w8: [u8; 8] = [0xA5u8; 8]
+    put_u64_le(mut w8, 0u64, 0xFEDCBA9876543210u64)
+    assert get_u64_le(w8, 0u64) == 0xFEDCBA9876543210u64
+    put_i64_le(mut w8, 0u64, std.i64.MAX)
+    assert get_i64_le(w8, 0u64) == std.i64.MAX
+    put_f64_le(mut w8, 0u64, -0.0f64)
+    assert get_f64_le(w8, 0u64).to_bits() == 0x8000000000000000u64
+    put_f64_le(mut w8, 0u64, std.f64.from_bits(0xFFF0000000000000u64))
+    assert get_f64_le(w8, 0u64).to_bits() == 0xFFF0000000000000u64
+
+    let g3: [u8; 3] = [0xA5u8; 3]
+    put_u16_le(mut g3, 1u64, 0x1234u16)
+    assert g3[0] == 0xA5u8 && get_u16_le(g3, 1u64) == 0x1234u16
+
+    let g5: [u8; 5] = [0xA5u8; 5]
+    put_u32_le(mut g5, 1u64, 0x89ABCDEFu32)
+    assert g5[0] == 0xA5u8 && get_u32_le(g5, 1u64) == 0x89ABCDEFu32
+
+    let g9: [u8; 9] = [0xA5u8; 9]
+    put_u64_le(mut g9, 1u64, 0x1122334455667788u64)
+    assert g9[0] == 0xA5u8 && get_u64_le(g9, 1u64) == 0x1122334455667788u64
 }
 
 test "checks host_frame_init defaults and dirty zeroing" {
@@ -2047,6 +2126,7 @@ test "checks host_frame_init defaults and dirty zeroing" {
     assert get_f32_le(raw, HF_OUT_FOV_SCALE) == 1.0f32
     assert get_u64_le(raw, HF_ACTIVE_HOOKS_MASK) == 0u64
     assert get_u32_le(raw, HF_OUT_FLAGS) == 0u32
+    assert get_u32_le(raw, HF_OUT_FOG_RGBA) == 0u32
     assert get_u32_le(raw, HF_STATUS_LEN) == 0u32
     assert raw[0x0FF] == 0u8
     assert raw[0x35F] == 0u8
@@ -2060,6 +2140,12 @@ test "checks host_frame_init defaults and dirty zeroing" {
     host_frame_init(mut hf.bytes, MC_26_1_2, HOST_FLAG_HEADLESS | HOST_FLAG_CORE_GL)
     assert get_u32_le(hf.bytes, HF_MC_VERSION_ID) == MC_26_1_2
     assert get_f32_le(hf.bytes, HF_OUT_FOV_SCALE) == 1.0f32
+    assert get_u32_le(hf.bytes, HF_OUT_FOG_RGBA) == 0u32
+    put_u32_le(mut hf.bytes, HF_OUT_FOG_RGBA, 0x8F2D1AFFu32)
+    assert get_u32_le(hf.bytes, HF_OUT_FOG_RGBA) == 0x8F2D1AFFu32
+    assert hf.bytes[HF_OUT_FOG_RGBA] == 0xFFu8 && hf.bytes[HF_OUT_FOG_RGBA + 3u64] == 0x8Fu8
+    assert get_u64_le(hf.bytes, HF_HELD_STACK + 8u64) == 0u64
+    assert get_u32_le(hf.bytes, 0x3CCu64) == 0u32
 }
 
 test "checks key_bitmap_set and key_bitmap_get boundaries" {
@@ -2086,6 +2172,16 @@ test "checks key_bitmap_set and key_bitmap_get boundaries" {
     assert !key_bitmap_get(hf.bytes, 512u32)
     assert !key_bitmap_get(hf.bytes, 0xFFFFFFFFu32)
     assert get_i32_le(hf.bytes, HF_PLAYER_BLOCK_POS) == 0i32
+    // Undersized buffers are ignored without trapping or mutating.
+    let empty: [u8; 0] = []
+    key_bitmap_set(mut empty, 0u32, true)
+    assert !key_bitmap_get(empty, 0u32)
+    let short_frame: Vec<u8> = Vec.filled<u8>(HOST_FRAME_BYTES - 1u64, 0x5Au8)
+    key_bitmap_set(mut short_frame.view_of_mut(), 0u32, false)
+    key_bitmap_set(mut short_frame.view_of_mut(), 511u32, true)
+    assert !key_bitmap_get(short_frame.view_of(), 0u32)
+    assert !key_bitmap_get(short_frame.view_of(), 511u32)
+    assert short_frame[HF_KEY_BITMAP] == 0x5Au8
 }
 
 test "checks host_status_write and host_status_read" {
@@ -2129,6 +2225,34 @@ test "checks host_status_write and host_status_read" {
     utf4[764] = 0x80u8
     assert host_status_write(mut hf.bytes, utf4) == 761u32
     assert std.bytes.is_valid_utf8(host_status_read(hf.bytes))
+
+    // 4-byte character ending exactly at index 763 is preserved; split offsets step back cleanly.
+    let utf4_fit: Vec<u8> = Vec.filled<u8>(766u64, 'd')
+    utf4_fit[760] = 0xF0u8
+    utf4_fit[761] = 0x9Fu8
+    utf4_fit[762] = 0x98u8
+    utf4_fit[763] = 0x80u8
+    assert host_status_write(mut hf.bytes, utf4_fit) == 764u32
+    assert std.bytes.is_valid_utf8(host_status_read(hf.bytes))
+
+    let utf4_mid: Vec<u8> = Vec.filled<u8>(766u64, 'e')
+    utf4_mid[762] = 0xF0u8
+    utf4_mid[763] = 0x9Fu8
+    utf4_mid[764] = 0x98u8
+    utf4_mid[765] = 0x80u8
+    assert host_status_write(mut hf.bytes, utf4_mid) == 762u32
+    assert std.bytes.is_valid_utf8(host_status_read(hf.bytes))
+
+    let utf3_one: Vec<u8> = Vec.filled<u8>(766u64, 'f')
+    utf3_one[763] = 0xE2u8
+    utf3_one[764] = 0x82u8
+    utf3_one[765] = 0xACu8
+    assert host_status_write(mut hf.bytes, utf3_one) == 763u32
+    assert std.bytes.is_valid_utf8(host_status_read(hf.bytes))
+
+    // Corrupted continuation run cannot underflow or exceed STATUS_MAX_BYTES.
+    let bad_cont: Vec<u8> = Vec.filled<u8>(770u64, 0x80u8)
+    assert host_status_write(mut hf.bytes, bad_cont) == STATUS_MAX_BYTES.to_u32()
 
     // Corrupted status_len is clamped to STATUS_MAX_BYTES.
     put_u32_le(mut hf.bytes, HF_STATUS_LEN, 0xFFFFFFFFu32)
@@ -2639,7 +2763,7 @@ test "checks HostFrame HF_* and ChunkBuf ranges are strictly disjoint and aligne
     total += claim_range(mut used.view_of_mut(), HF_KEY_MODS_MASK, 1u64, 1u64)
     total += claim_range(mut used.view_of_mut(), HF_PERM_LEVEL, 1u64, 1u64)
 
-    // Matrices & Overrides (0x200..0x3FF, 456 B fields + 56 B reserved zero pad).
+    // Matrices & Overrides (0x200..0x3FF, 460 B fields + 52 B reserved zero pad).
     total += claim_range(mut used.view_of_mut(), HF_GBUFFER_MV, 64u64, 16u64)
     total += claim_range(mut used.view_of_mut(), HF_GBUFFER_PROJ, 64u64, 16u64)
     total += claim_range(mut used.view_of_mut(), HF_GBUFFER_MV_INV, 64u64, 16u64)
@@ -2660,6 +2784,7 @@ test "checks HostFrame HF_* and ChunkBuf ranges are strictly disjoint and aligne
     total += claim_range(mut used.view_of_mut(), HF_OUT_BREAK_SPEED, 4u64, 4u64)
     total += claim_range(mut used.view_of_mut(), HF_HELD_SLOT_FLAGS, 4u64, 4u64)
     total += claim_range(mut used.view_of_mut(), HF_HELD_STACK, HF_HELD_STACK_BYTES, 8u64)
+    total += claim_range(mut used.view_of_mut(), HF_OUT_FOG_RGBA, 4u64, 4u64)
 
     // Telemetry & Combat/Loot Mailbox (0x400..0x5FF, 512 B).
     total += claim_range(mut used.view_of_mut(), HF_BOOT_US, 8u64, 8u64)
@@ -2693,8 +2818,6 @@ test "checks HostFrame HF_* and ChunkBuf ranges are strictly disjoint and aligne
     total += claim_range(mut used.view_of_mut(), HF_UBO, UBO_BYTES, 16u64)
     total += claim_range(mut used.view_of_mut(), HF_STATUS_LEN, 4u64, 4u64)
     total += claim_range(mut used.view_of_mut(), HF_STATUS_DATA, STATUS_MAX_BYTES, 1u64)
-
-    total += claim_range(mut used.view_of_mut(), HF_OUT_FOG_RGBA, 4u64, 4u64)
 
     // Claim the exact 3 reserved zero gaps (40 B + 13 B + 52 B = 105 B) and confirm full 4,096 B coverage.
     assert total == HOST_FRAME_BYTES - (40u64 + 13u64 + 52u64)
@@ -2846,19 +2969,19 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
     }
     assert seen_hooks == ((1u64 << HOOK_ACTIVE_COUNT) - 1u64)
 
-    let outs: [u32; 10] = [
+    let outs: [u32; 11] = [
         OUT_CANCEL_EVENT, OUT_GRAB_CURSOR, OUT_UNGRAB_CURSOR, OUT_DIRTY_CHUNKS,
         OUT_SCREENSHOT_READY, OUT_QUIT, OUT_CAMERA_OVERRIDE, OUT_BAKE_ICONS,
-        OUT_MOVEMENT_OVERRIDE, OUT_BREAK_SPEED_OVERRIDE
+        OUT_MOVEMENT_OVERRIDE, OUT_BREAK_SPEED_OVERRIDE, OUT_SET_ANGLES
     ]
     let seen_outs: u32 = 0u32
-    for i in 0..10u32 {
+    for i in 0..11u32 {
         let o: u32 = outs[i.to_u64()]
         assert o == (1u32 << i)
         assert (seen_outs & o) == 0u32
         seen_outs = seen_outs | o
     }
-    assert seen_outs == ((1u32 << 10u32) - 1u32)
+    assert seen_outs == ((1u32 << 11u32) - 1u32)
 
     let hflags: [u32; 8] = [
         HOST_FLAG_HEADLESS, HOST_FLAG_AGENT, HOST_FLAG_SPLASH_DONE, HOST_FLAG_SERVER,
@@ -2885,19 +3008,19 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
         assert evs[i] == (i + 1u64).to_u16()
     }
 
-    let cmds: [u16; 24] = [
+    let cmds: [u16; 26] = [
         CMD_SET_BLOCK, CMD_CHAT, CMD_SOUND, CMD_TELEPORT, CMD_EXEC, CMD_CURSOR,
         CMD_NET_SEND, CMD_BLOCK_BATCH, CMD_INVENTORY_DELTA, CMD_DROP_ITEMS,
         CMD_OPEN_SCREEN, CMD_PARTICLE_BATCH, CMD_DIRTY_CHUNK, CMD_BAKE_ICON,
         CMD_CLIPBOARD, CMD_ENTITY_SPAWN, CMD_ENTITY_DESPAWN, CMD_ENTITY_SYNC,
         CMD_APPLY_DAMAGE, CMD_EFFECT_SYNC, CMD_STACK_MUTATE, CMD_GRANT_ADVANCEMENT,
-        CMD_ADD_STAT, CMD_WRAP
+        CMD_ADD_STAT, CMD_STORAGE_TRANSFER, CMD_SELECT_HOTBAR, CMD_WRAP
     ]
     assert_unique_u16(cmds)
-    for i in 0..23u64 {
+    for i in 0..25u64 {
         assert cmds[i] == (i + 1u64).to_u16()
     }
-    assert cmds[23] == 0xFFFFu16
+    assert cmds[25] == 0xFFFFu16
 
     let queries: [u64; 12] = [
         QUERY_BOOT_US, QUERY_LAST_ERROR, QUERY_MOD_LIST_JSON, QUERY_CLASS_PATCH,
@@ -2926,6 +3049,9 @@ test "checks HOOK_*, EV_*, CMD_*, QUERY_*, OUT_*, HOST_FLAG_* uniqueness" {
 @budget(max_heap_allocs: 0)
 priv fn zero_alloc_chunk_buf_probe(mut cb: [u8]) -> u16 {
     chunk_buf_init(mut cb, MC_26_1_2, -3i32, 7i32, -64i32, 384u32)
+    if !chunk_buf_is_valid(cb) {
+        return 0xFFFFu16
+    }
     chunk_buf_set_voxel(mut cb, 5u32, -64i32, 11u32, 17u16)
     chunk_buf_set_voxel(mut cb, 15u32, 319i32, 15u32, 42u16)
     chunk_buf_set_voxel(mut cb, 5u32, -64i32, 11u32, 17u16)
@@ -2933,6 +3059,16 @@ priv fn zero_alloc_chunk_buf_probe(mut cb: [u8]) -> u16 {
     chunk_buf_set_voxel(mut cb, 5u32, -64i32, 11u32, 0u16)
     let v1: u16 = chunk_buf_get_voxel(cb, 5u32, -64i32, 11u32)
     let v2: u16 = chunk_buf_get_voxel(cb, 15u32, 319i32, 15u32)
+    // Corrupt magic must fail validation and skip mutation with zero allocations.
+    put_u32_le(mut cb, CB_MAGIC, 0u32)
+    if chunk_buf_is_valid(cb) || chunk_buf_get_voxel(cb, 15u32, 319i32, 15u32) != 0u16 {
+        return 0xFFFFu16
+    }
+    chunk_buf_set_voxel(mut cb, 15u32, 319i32, 15u32, 99u16)
+    put_u32_le(mut cb, CB_MAGIC, CHUNK_BUF_MAGIC)
+    if chunk_buf_get_voxel(cb, 15u32, 319i32, 15u32) != 42u16 {
+        return 0xFFFFu16
+    }
     v0 + v1 + v2
 }
 
@@ -2984,14 +3120,521 @@ test "checks ChunkBuf init, YZX voxel layout, counters, bounds, and zero alloc" 
     assert chunk_buf_get_voxel(slab.view_of(), 0u32, -2147483648i32, 0u32) == 0u16
     assert chunk_buf_get_voxel(slab.view_of(), 0u32, 2147483647i32, 0u32) == 0u16
 
-    // Corrupted header height cannot index past CB_VOXELS_OFF + CB_VOXELS_BYTES.
+    // Corrupted header height (oversized or unaligned), bad magic, bad ABI version,
+    // and overflowing min_y + height are rejected without reading or mutating voxels.
+    assert chunk_buf_is_valid(slab.view_of())
     put_u32_le(mut slab.view_of_mut(), CB_HEIGHT, 0xFFFFFFFFu32)
+    assert !chunk_buf_is_valid(slab.view_of())
     assert chunk_buf_get_voxel(slab.view_of(), 0u32, 320i32, 0u32) == 0u16
+    assert chunk_buf_get_voxel(slab.view_of(), 3u32, -47i32, 9u32) == 0u16
     chunk_buf_set_voxel(mut slab.view_of_mut(), 0u32, 320i32, 0u32, 99u16)
+    chunk_buf_set_voxel(mut slab.view_of_mut(), 3u32, -47i32, 9u32, 0x1111u16)
     assert get_u32_le(slab.view_of(), CB_OVERFLOW_OFF) == 0u32
+    assert get_u16_le(slab.view_of(), CB_VOXELS_OFF + expected_idx * 2u64) == 0x5678u16
+
+    put_u32_le(mut slab.view_of_mut(), CB_HEIGHT, CB_MAX_HEIGHT + 16u32)
+    assert !chunk_buf_is_valid(slab.view_of())
+    assert chunk_buf_get_voxel(slab.view_of(), 3u32, -47i32, 9u32) == 0u16
+
+    put_u32_le(mut slab.view_of_mut(), CB_HEIGHT, 17u32)
+    assert !chunk_buf_is_valid(slab.view_of())
+    assert chunk_buf_get_voxel(slab.view_of(), 3u32, -47i32, 9u32) == 0u16
+    chunk_buf_set_voxel(mut slab.view_of_mut(), 3u32, -47i32, 9u32, 0x2222u16)
+    assert get_u16_le(slab.view_of(), CB_VOXELS_OFF + expected_idx * 2u64) == 0x5678u16
+
+    put_u32_le(mut slab.view_of_mut(), CB_HEIGHT, CB_MAX_HEIGHT)
+    put_u32_le(mut slab.view_of_mut(), CB_MAGIC, FRAME_MAGIC)
+    assert !chunk_buf_is_valid(slab.view_of())
+    assert chunk_buf_get_voxel(slab.view_of(), 3u32, -47i32, 9u32) == 0u16
+    chunk_buf_set_voxel(mut slab.view_of_mut(), 3u32, -47i32, 9u32, 0x3333u16)
+    assert get_u16_le(slab.view_of(), CB_VOXELS_OFF + expected_idx * 2u64) == 0x5678u16
+
+    put_u32_le(mut slab.view_of_mut(), CB_MAGIC, CHUNK_BUF_MAGIC)
+    put_u32_le(mut slab.view_of_mut(), CB_ABI_VERSION, 2u32)
+    assert !chunk_buf_is_valid(slab.view_of())
+    assert chunk_buf_get_voxel(slab.view_of(), 3u32, -47i32, 9u32) == 0u16
+    chunk_buf_set_voxel(mut slab.view_of_mut(), 3u32, -47i32, 9u32, 0x4444u16)
+    assert get_u16_le(slab.view_of(), CB_VOXELS_OFF + expected_idx * 2u64) == 0x5678u16
+
+    // min_y + height overflowing i32.MAX is rejected.
+    put_u32_le(mut slab.view_of_mut(), CB_ABI_VERSION, ABI_VERSION.to_u32())
+    put_i32_le(mut slab.view_of_mut(), CB_MIN_Y, std.i32.MAX - 8i32)
+    put_u32_le(mut slab.view_of_mut(), CB_HEIGHT, 16u32)
+    assert !chunk_buf_is_valid(slab.view_of())
+    assert chunk_buf_get_voxel(slab.view_of(), 0u32, std.i32.MAX - 8i32, 0u32) == 0u16
+
+    // chunk_buf_init rounds unaligned height down to a 16-block section multiple.
+    chunk_buf_init(mut slab.view_of_mut(), MC_26_1_2, 1i32, 2i32, 0i32, 25u32)
+    assert chunk_buf_is_valid(slab.view_of())
+    assert get_u32_le(slab.view_of(), CB_HEIGHT) == 16u32
+
+    // Zero-height ChunkBuf is structurally valid and returns air for all coordinates.
+    chunk_buf_init(mut slab.view_of_mut(), MC_26_1_2, 1i32, 2i32, 0i32, 0u32)
+    assert chunk_buf_is_valid(slab.view_of())
+    assert chunk_buf_get_voxel(slab.view_of(), 0u32, 0i32, 0u32) == 0u16
+    chunk_buf_set_voxel(mut slab.view_of_mut(), 0u32, 0i32, 0u32, 5u16)
+    assert get_u32_le(slab.view_of(), CB_FLAGS) == 0u32
 
     // Undersized slice is safely ignored.
     let tiny: [u8; 64] = [0u8; 64]
+    assert !chunk_buf_is_valid(tiny)
     chunk_buf_set_voxel(mut tiny, 0u32, 0i32, 0u32, 5u16)
     assert chunk_buf_get_voxel(tiny, 0u32, 0i32, 0u32) == 0u16
+    assert !chunk_buf_is_valid(slab.view_of()[0u64..(CHUNK_BUF_BYTES - 1u64)])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_ring_hardening_check(
+    mut frame: [u8],
+    mut ev_ring: [u8],
+    mut cmd_ring: [u8],
+    mut pkt_ring: [u8],
+    mut out: [u8]
+) -> bool {
+    // Exercise all 7 LE put/get pairs, HF_OUT_FOG_RGBA, and OUT_SET_ANGLES.
+    put_u16_le(mut frame, 0x3D0u64, 0x1234u16)
+    put_u32_le(mut frame, HF_OUT_FOG_RGBA, 0x4B1D52FFu32)
+    put_u32_le(mut frame, HF_OUT_FLAGS, OUT_SET_ANGLES)
+    put_u64_le(mut frame, 0x3D8u64, 0x0102030405060708u64)
+    put_i32_le(mut frame, 0x3D4u64, -77i32)
+    put_i64_le(mut frame, 0x3E0u64, -9999999999i64)
+    put_f32_le(mut frame, 0x3E8u64, 2.5f32)
+    put_f64_le(mut frame, 0x3F0u64, -6.25f64)
+    if get_u16_le(frame, 0x3D0u64) != 0x1234u16 {
+        return false
+    }
+    if get_u32_le(frame, HF_OUT_FOG_RGBA) != 0x4B1D52FFu32 {
+        return false
+    }
+    if (get_u32_le(frame, HF_OUT_FLAGS) & OUT_SET_ANGLES) == 0u32 {
+        return false
+    }
+    if get_u64_le(frame, 0x3D8u64) != 0x0102030405060708u64 {
+        return false
+    }
+    if get_i32_le(frame, 0x3D4u64) != -77i32 || get_i64_le(frame, 0x3E0u64) != -9999999999i64 {
+        return false
+    }
+    if get_f32_le(frame, 0x3E8u64) != 2.5f32 || get_f64_le(frame, 0x3F0u64) != -6.25f64 {
+        return false
+    }
+
+    // Undersized key_bitmap guard.
+    let short_f: [u8; 8] = [0u8; 8]
+    key_bitmap_set(mut short_f, 1u32, true)
+    if key_bitmap_get(short_f, 1u32) {
+        return false
+    }
+
+    // EventRing empty pop and u64.MAX overflow rejection.
+    let ev: EventRecord = EventRecord { kind: EV_KEY, mods: 0u16, a: 1i32, b: 2i32, c: 3u32 }
+    if !(event_pop(mut ev_ring) is .None) {
+        return false
+    }
+    put_u64_le(mut ev_ring, RING_WRITE_OFF, std.u64.MAX)
+    put_u64_le(mut ev_ring, RING_READ_OFF, std.u64.MAX)
+    if event_push(mut ev_ring, ev) {
+        return false
+    }
+
+    // CmdRing CMD_SELECT_HOTBAR push/pop, corrupt CMD_WRAP rejection, and u64.MAX rejection.
+    if !(cmd_pop_into(mut cmd_ring, mut out) is .None) {
+        return false
+    }
+    let slot_p: [u8; 4] = [0u8; 4]
+    put_u32_le(mut slot_p, 0u64, 5u32)
+    if !cmd_push(mut cmd_ring, CMD_SELECT_HOTBAR, 5u16, slot_p) {
+        return false
+    }
+    let hotbar_ok: bool = match cmd_pop_into(mut cmd_ring, mut out) {
+        .Some(h) => h.opcode == CMD_SELECT_HOTBAR && h.flags == 5u16 && h.payload_len == 4u32 && get_u32_le(out, 0u64) == 5u32
+        .None => false
+    }
+    if !hotbar_ok {
+        return false
+    }
+    put_u64_le(mut cmd_ring, RING_READ_OFF, 0u64)
+    put_u64_le(mut cmd_ring, RING_WRITE_OFF, CMD_RING_DATA_BYTES)
+    put_u16_le(mut cmd_ring, RING_DATA_OFF, CMD_WRAP)
+    put_u16_le(mut cmd_ring, RING_DATA_OFF + 2u64, 0u16)
+    put_u32_le(mut cmd_ring, RING_DATA_OFF + 4u64, (CMD_RING_DATA_BYTES - CMD_HEADER_BYTES).to_u32())
+    if !(cmd_pop_into(mut cmd_ring, mut out) is .None) {
+        return false
+    }
+    put_u64_le(mut cmd_ring, RING_WRITE_OFF, std.u64.MAX - 7u64)
+    put_u64_le(mut cmd_ring, RING_READ_OFF, std.u64.MAX - 7u64)
+    if cmd_push(mut cmd_ring, CMD_CHAT, 0u16, "") {
+        return false
+    }
+
+    // PacketArena explicit PACKET_WRAP_LEN round-trip, corrupt wrap rejection, and u64.MAX rejection.
+    if !(packet_pop_into(mut pkt_ring, mut out) is .None) {
+        return false
+    }
+    let t16: u64 = PACKET_RING_DATA_BYTES - PACKET_HEADER_BYTES
+    put_u64_le(mut pkt_ring, RING_WRITE_OFF, t16)
+    put_u64_le(mut pkt_ring, RING_READ_OFF, t16)
+    if !packet_push(mut pkt_ring, 0x77u64, 9u32, "ok") {
+        return false
+    }
+    let pkt_ok: bool = match packet_pop_into(mut pkt_ring, mut out) {
+        .Some((h, s, n)) => h == 0x77u64 && s == 9u32 && n == 2u32
+        .None => false
+    }
+    if !pkt_ok {
+        return false
+    }
+    put_u64_le(mut pkt_ring, RING_READ_OFF, 0u64)
+    put_u64_le(mut pkt_ring, RING_WRITE_OFF, PACKET_RING_DATA_BYTES)
+    put_u64_le(mut pkt_ring, RING_DATA_OFF, 0u64)
+    put_u32_le(mut pkt_ring, RING_DATA_OFF + 8u64, 0u32)
+    put_u32_le(mut pkt_ring, RING_DATA_OFF + 12u64, PACKET_WRAP_LEN)
+    if !(packet_pop_into(mut pkt_ring, mut out) is .None) {
+        return false
+    }
+    put_u64_le(mut pkt_ring, RING_WRITE_OFF, std.u64.MAX - 15u64)
+    put_u64_le(mut pkt_ring, RING_READ_OFF, std.u64.MAX - 15u64)
+    !packet_push(mut pkt_ring, 1u64, 1u32, "")
+}
+
+test "checks SPSC ring corruption, overflow, CMD_SELECT_HOTBAR, and zero-alloc guards" {
+    let out: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+    let empty_out: [u8; 0] = []
+
+    // EventRing: w - r > cap, undersized by 1, and u64.MAX cursor overflow guard.
+    let ev_ring: Vec<u8> = Vec.filled<u8>(EVENT_RING_BYTES, 0xCCu8)
+    let ev: EventRecord = EventRecord { kind: EV_KEY, mods: 3u16, a: 10i32, b: -2i32, c: 99u32 }
+    assert !event_push(mut ev_ring.slice_mut(0u64, EVENT_RING_BYTES - 1u64), ev)
+    assert event_pop(mut ev_ring.slice_mut(0u64, EVENT_RING_BYTES - 1u64)) is .None
+    put_u64_le(mut ev_ring.view_of_mut(), RING_WRITE_OFF, EVENT_RING_CAP + 1u64)
+    put_u64_le(mut ev_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    assert !event_push(mut ev_ring.view_of_mut(), ev)
+    assert event_pop(mut ev_ring.view_of_mut()) is .None
+    assert get_u64_le(ev_ring.view_of(), RING_WRITE_OFF) == EVENT_RING_CAP + 1u64
+    assert get_u64_le(ev_ring.view_of(), RING_READ_OFF) == 0u64
+
+    let max_slot_off: u64 = RING_DATA_OFF + (std.u64.MAX % EVENT_RING_CAP) * EVENT_RECORD_BYTES
+    ev_ring[max_slot_off] = 0x55u8
+    put_u64_le(mut ev_ring.view_of_mut(), RING_WRITE_OFF, std.u64.MAX)
+    put_u64_le(mut ev_ring.view_of_mut(), RING_READ_OFF, std.u64.MAX)
+    assert !event_push(mut ev_ring.view_of_mut(), ev)
+    assert ev_ring[max_slot_off] == 0x55u8
+    assert get_u64_le(ev_ring.view_of(), RING_WRITE_OFF) == std.u64.MAX
+
+    // Pushing into std.u64.MAX - 1 succeeds once, pops to std.u64.MAX, then stops.
+    put_u64_le(mut ev_ring.view_of_mut(), RING_WRITE_OFF, std.u64.MAX - 1u64)
+    put_u64_le(mut ev_ring.view_of_mut(), RING_READ_OFF, std.u64.MAX - 1u64)
+    assert event_push(mut ev_ring.view_of_mut(), ev)
+    assert get_u64_le(ev_ring.view_of(), RING_WRITE_OFF) == std.u64.MAX
+    assert !event_push(mut ev_ring.view_of_mut(), ev)
+    match event_pop(mut ev_ring.view_of_mut()) {
+        .Some(got) => assert got == ev
+        .None => assert false
+    }
+    assert get_u64_le(ev_ring.view_of(), RING_READ_OFF) == std.u64.MAX
+    assert event_pop(mut ev_ring.view_of_mut()) is .None
+
+    // CmdRing: CMD_SELECT_HOTBAR round-trip across slots 0..=8 and across tail wrap.
+    let cmd_ring: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0xEEu8)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, CMD_RING_DATA_BYTES - 16u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, CMD_RING_DATA_BYTES - 16u64)
+    let slot: u32 = 0u32
+    while slot <= 8u32 {
+        let sp: [u8; 4] = [0u8; 4]
+        put_u32_le(mut sp, 0u64, slot)
+        assert cmd_push(mut cmd_ring.view_of_mut(), CMD_SELECT_HOTBAR, slot.to_u16(), sp)
+        match cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) {
+            .Some(hdr) => {
+                assert hdr.opcode == CMD_SELECT_HOTBAR
+                assert hdr.flags == slot.to_u16()
+                assert hdr.payload_len == 4u32
+                assert get_u32_le(out.view_of(), 0u64) == slot
+                assert out[0] == slot.to_u8() && out[1] == 0u8 && out[2] == 0u8 && out[3] == 0u8
+            }
+            .None => assert false
+        }
+        slot += 1u32
+    }
+    assert get_u64_le(cmd_ring.view_of(), RING_WRITE_OFF) == CMD_RING_DATA_BYTES - 16u64 + 9u64 * 16u64
+
+    // CMD_SELECT_HOTBAR forcing CMD_WRAP at tail == 8 zeroes the 4 trailing pad bytes at offset 0.
+    let tail8: u64 = CMD_RING_DATA_BYTES - 8u64
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, tail8)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, tail8)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 12u64, 0xEEEEEEEEu32)
+    let wrap_slot: [u8; 4] = [0u8; 4]
+    put_u32_le(mut wrap_slot, 0u64, 8u32)
+    assert cmd_push(mut cmd_ring.view_of_mut(), CMD_SELECT_HOTBAR, 8u16, wrap_slot)
+    assert get_u16_le(cmd_ring.view_of(), RING_DATA_OFF + tail8) == CMD_WRAP
+    assert get_u32_le(cmd_ring.view_of(), RING_DATA_OFF + 12u64) == 0u32
+    match cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) {
+        .Some(hdr) => {
+            assert hdr == CmdHeader { opcode: CMD_SELECT_HOTBAR, flags: 8u16, payload_len: 4u32 }
+            assert get_u32_le(out.view_of(), 0u64) == 8u32
+        }
+        .None => assert false
+    }
+
+    // CmdRing: undersized by 1, spoofed empty CMD_WRAP, and zero-length out slice.
+    assert !cmd_push(mut cmd_ring.slice_mut(0u64, CMD_RING_BYTES - 1u64), CMD_CHAT, 0u16, "")
+    assert cmd_pop_into(mut cmd_ring.slice_mut(0u64, CMD_RING_BYTES - 1u64), mut out.view_of_mut()) is .None
+    assert !cmd_push(mut cmd_ring.view_of_mut(), CMD_WRAP, 0u16, "")
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, 0u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    assert cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 2u16, "abc")
+    match cmd_pop_into(mut cmd_ring.view_of_mut(), mut empty_out) {
+        .Some(hdr) => assert hdr == CmdHeader { opcode: CMD_CHAT, flags: 2u16, payload_len: 3u32 }
+        .None => assert false
+    }
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == 16u64
+
+    // Exact max payload at non-zero w_pos is rejected without mutating ring or cursor.
+    let max_cmd: Vec<u8> = Vec.filled<u8>(CMD_MAX_PAYLOAD_BYTES, 0x77u8)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, 8u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, 8u64)
+    cmd_ring[RING_DATA_OFF + 8u64] = 0x3Au8
+    assert !cmd_push(mut cmd_ring.view_of_mut(), CMD_EXEC, 0u16, max_cmd)
+    assert get_u64_le(cmd_ring.view_of(), RING_WRITE_OFF) == 8u64
+    assert cmd_ring[RING_DATA_OFF + 8u64] == 0x3Au8
+
+    // Corrupt CMD_WRAP cases must return .None without advancing read_off.
+    // 1) CMD_WRAP at r_pos == 0 spanning the full ring.
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, CMD_RING_DATA_BYTES)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF, CMD_WRAP)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 2u64, 0u16)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 4u64, (CMD_RING_DATA_BYTES - CMD_HEADER_BYTES).to_u32())
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == 0u64
+
+    // 2) Truncated CMD_WRAP (avail < tail).
+    let w16: u64 = CMD_RING_DATA_BYTES - 16u64
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, w16)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, w16 + 8u64)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16, CMD_WRAP)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 2u64, 0u16)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 4u64, 8u32)
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == w16
+
+    // 3) CMD_WRAP with non-zero flags.
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, CMD_RING_DATA_BYTES + 8u64)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF, CMD_CHAT)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 2u64, 0u16)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 4u64, 0u32)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 2u64, 1u16)
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == w16
+
+    // 4) CMD_WRAP with mismatched payload_len (0, 16, or 0xFFFFFFFF when tail == 16 -> expected 8).
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 2u64, 0u16)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 4u64, 0u32)
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == w16
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 4u64, 16u32)
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 4u64, 0xFFFFFFFFu32)
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == w16
+
+    // 5) Valid CMD_WRAP followed by a second CMD_WRAP at offset 0.
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + w16 + 4u64, 8u32)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF, CMD_WRAP)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 4u64, (CMD_RING_DATA_BYTES - CMD_HEADER_BYTES).to_u32())
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == w16
+
+    // 6) Valid CMD_WRAP followed by oversized payload_len at offset 0.
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF, CMD_CHAT)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 4u64, (CMD_MAX_PAYLOAD_BYTES + 1u64).to_u32())
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == w16
+
+    // 7) Valid standalone CMD_WRAP flushes read_off to the wrap boundary and returns .None.
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, CMD_RING_DATA_BYTES)
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == CMD_RING_DATA_BYTES
+
+    // Corrupt non-wrap record headers and cursors in CmdRing.
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, 64u64)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF, CMD_CHAT)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 2u64, 0u16)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 4u64, 0xFFFFFFFFu32)
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 4u64, 57u32) // rec_bytes = 72 > avail = 64
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == 0u64
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, 8u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, CMD_RING_DATA_BYTES + 8u64)
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 8u64, CMD_CHAT)
+    put_u32_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + 12u64, CMD_MAX_PAYLOAD_BYTES.to_u32()) // > tail
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(cmd_ring.view_of(), RING_READ_OFF) == 8u64
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, 1u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, 16u64)
+    assert !cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 0u16, "")
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, CMD_RING_DATA_BYTES + 8u64)
+    assert !cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 0u16, "")
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) is .None
+
+    // CmdRing near-u64.MAX cursor overflow guard (no partial mutation).
+    let near_cmd: u64 = std.u64.MAX - 7u64
+    let near_cmd_pos: u64 = RING_DATA_OFF + (near_cmd % CMD_RING_DATA_BYTES)
+    cmd_ring[near_cmd_pos] = 0x6Bu8
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, near_cmd)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, near_cmd)
+    assert !cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 0u16, "")
+    assert cmd_ring[near_cmd_pos] == 0x6Bu8
+    assert get_u64_le(cmd_ring.view_of(), RING_WRITE_OFF) == near_cmd
+
+    let near_cmd16: u64 = std.u64.MAX - 15u64
+    let near_cmd16_pos: u64 = RING_DATA_OFF + (near_cmd16 % CMD_RING_DATA_BYTES)
+    cmd_ring[near_cmd16_pos] = 0x6Cu8
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, near_cmd16)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, near_cmd16)
+    assert !cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 0u16, "x") // advance = 16 > 15
+    assert cmd_ring[near_cmd16_pos] == 0x6Cu8
+    assert cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 4u16, "") // advance = 8 <= 15
+    assert get_u64_le(cmd_ring.view_of(), RING_WRITE_OFF) == near_cmd
+    match cmd_pop_into(mut cmd_ring.view_of_mut(), mut out.view_of_mut()) {
+        .Some(hdr) => assert hdr == CmdHeader { opcode: CMD_CHAT, flags: 4u16, payload_len: 0u32 }
+        .None => assert false
+    }
+
+    // Wrap-path overflow in CmdRing must reject BEFORE writing CMD_WRAP into the tail.
+    let near_wrap_cmd: u64 = std.u64.MAX - 263u64
+    assert (near_wrap_cmd % CMD_RING_DATA_BYTES) == CMD_RING_DATA_BYTES - 8u64
+    put_u16_le(mut cmd_ring.view_of_mut(), RING_DATA_OFF + tail8, 0x1234u16)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_WRITE_OFF, near_wrap_cmd)
+    put_u64_le(mut cmd_ring.view_of_mut(), RING_READ_OFF, near_wrap_cmd)
+    let p260: Vec<u8> = Vec.filled<u8>(260u64, 0x99u8)
+    assert !cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 0u16, p260)
+    assert get_u16_le(cmd_ring.view_of(), RING_DATA_OFF + tail8) == 0x1234u16
+    assert get_u64_le(cmd_ring.view_of(), RING_WRITE_OFF) == near_wrap_cmd
+
+    // PacketArena: corrupt PACKET_WRAP_LEN, corrupt records, cursors, zero-len out, and overflow guard.
+    let pkt_ring: Vec<u8> = Vec.filled<u8>(PACKET_HALF_BYTES, 0xDDu8)
+    assert !packet_push(mut pkt_ring.slice_mut(0u64, PACKET_HALF_BYTES - 1u64), 1u64, 1u32, "")
+    assert packet_pop_into(mut pkt_ring.slice_mut(0u64, PACKET_HALF_BYTES - 1u64), mut out.view_of_mut()) is .None
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, 0u64)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    assert packet_push(mut pkt_ring.view_of_mut(), 0xAAu64, 5u32, "hello")
+    match packet_pop_into(mut pkt_ring.view_of_mut(), mut empty_out) {
+        .Some((h, s, n)) => assert h == 0xAAu64 && s == 5u32 && n == 5u32
+        .None => assert false
+    }
+
+    // Full-ring rejection and max payload at non-zero w_pos.
+    let max_pkt: Vec<u8> = Vec.filled<u8>(PACKET_MAX_PAYLOAD_BYTES, 0x88u8)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, 8u64)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, 8u64)
+    pkt_ring[RING_DATA_OFF + 8u64] = 0x4Du8
+    assert !packet_push(mut pkt_ring.view_of_mut(), 1u64, 1u32, max_pkt)
+    assert pkt_ring[RING_DATA_OFF + 8u64] == 0x4Du8
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, PACKET_RING_DATA_BYTES)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    assert !packet_push(mut pkt_ring.view_of_mut(), 1u64, 1u32, "")
+
+    // 1) PACKET_WRAP_LEN at r_pos == 0 spanning the full half-ring.
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF, 0u64)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + 8u64, 0u32)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + 12u64, PACKET_WRAP_LEN)
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(pkt_ring.view_of(), RING_READ_OFF) == 0u64
+
+    // 2) Truncated PACKET_WRAP_LEN (avail < tail), non-zero chan_hash, and non-zero sender.
+    let p24: u64 = PACKET_RING_DATA_BYTES - 24u64
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, p24)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, p24 + 16u64)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + p24, 0u64)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + p24 + 8u64, 0u32)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + p24 + 12u64, PACKET_WRAP_LEN)
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(pkt_ring.view_of(), RING_READ_OFF) == p24
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, PACKET_RING_DATA_BYTES + 16u64)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF, 0x11u64)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + 8u64, 2u32)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + 12u64, 0u32)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + p24, 1u64)
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + p24, 0u64)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + p24 + 8u64, 1u32)
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(pkt_ring.view_of(), RING_READ_OFF) == p24
+
+    // 3) Valid PACKET_WRAP_LEN followed by oversized payload or second PACKET_WRAP_LEN at 0.
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + p24 + 8u64, 0u32)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + 12u64, PACKET_WRAP_LEN)
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(pkt_ring.view_of(), RING_READ_OFF) == p24
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + 12u64, 0xFFFFFFFEu32)
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    assert get_u64_le(pkt_ring.view_of(), RING_READ_OFF) == p24
+
+    // 4) Corrupt PacketArena cursors and truncated header/body.
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, 8u64)
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, 24u64)
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + 12u64, 9u32) // rec_bytes = 32 > avail = 24
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, 1u64)
+    assert !packet_push(mut pkt_ring.view_of_mut(), 1u64, 1u32, "")
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, 0u64)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, PACKET_RING_DATA_BYTES + 8u64)
+    assert !packet_push(mut pkt_ring.view_of_mut(), 1u64, 1u32, "")
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) is .None
+
+    // 5) PacketArena near-u64.MAX cursor overflow guard (no partial mutation).
+    let near_pkt: u64 = std.u64.MAX - 15u64
+    let near_pkt_pos: u64 = RING_DATA_OFF + (near_pkt % PACKET_RING_DATA_BYTES)
+    pkt_ring[near_pkt_pos] = 0x7Au8
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, near_pkt)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, near_pkt)
+    assert !packet_push(mut pkt_ring.view_of_mut(), 1u64, 1u32, "") // advance = 16 > 15
+    assert pkt_ring[near_pkt_pos] == 0x7Au8
+    assert get_u64_le(pkt_ring.view_of(), RING_WRITE_OFF) == near_pkt
+
+    let near_pkt24: u64 = std.u64.MAX - 23u64
+    let near_pkt24_pos: u64 = RING_DATA_OFF + (near_pkt24 % PACKET_RING_DATA_BYTES)
+    pkt_ring[near_pkt24_pos] = 0x7Bu8
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, near_pkt24)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, near_pkt24)
+    assert !packet_push(mut pkt_ring.view_of_mut(), 1u64, 1u32, "x") // advance = 24 > 23
+    assert pkt_ring[near_pkt24_pos] == 0x7Bu8
+    assert packet_push(mut pkt_ring.view_of_mut(), 0x55u64, 7u32, "") // advance = 16 <= 23
+    assert get_u64_le(pkt_ring.view_of(), RING_WRITE_OFF) == std.u64.MAX - 7u64
+    match packet_pop_into(mut pkt_ring.view_of_mut(), mut out.view_of_mut()) {
+        .Some((h, s, n)) => assert h == 0x55u64 && s == 7u32 && n == 0u32
+        .None => assert false
+    }
+
+    // Wrap-path overflow in PacketArena must reject BEFORE writing PACKET_WRAP_LEN into the tail.
+    let near_wrap_pkt: u64 = std.u64.MAX - 1039u64
+    let pt16: u64 = PACKET_RING_DATA_BYTES - 16u64
+    assert (near_wrap_pkt % PACKET_RING_DATA_BYTES) == pt16
+    put_u32_le(mut pkt_ring.view_of_mut(), RING_DATA_OFF + pt16 + 12u64, 0x55667788u32)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_WRITE_OFF, near_wrap_pkt)
+    put_u64_le(mut pkt_ring.view_of_mut(), RING_READ_OFF, near_wrap_pkt)
+    let p1040: Vec<u8> = Vec.filled<u8>(1040u64, 0x99u8)
+    assert !packet_push(mut pkt_ring.view_of_mut(), 1u64, 1u32, p1040)
+    assert get_u32_le(pkt_ring.view_of(), RING_DATA_OFF + pt16 + 12u64) == 0x55667788u32
+    assert get_u64_le(pkt_ring.view_of(), RING_WRITE_OFF) == near_wrap_pkt
+
+    // Verify @budget(max_heap_allocs: 0) across all hardening and boundary paths.
+    let z_frame: Vec<u8> = Vec.filled<u8>(HOST_FRAME_BYTES, 0u8)
+    let z_ev: Vec<u8> = Vec.filled<u8>(EVENT_RING_BYTES, 0u8)
+    let z_cmd: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0u8)
+    let z_pkt: Vec<u8> = Vec.filled<u8>(PACKET_HALF_BYTES, 0u8)
+    assert zero_alloc_ring_hardening_check(
+        mut z_frame.view_of_mut(),
+        mut z_ev.view_of_mut(),
+        mut z_cmd.view_of_mut(),
+        mut z_pkt.view_of_mut(),
+        mut out.view_of_mut()
+    )
 }

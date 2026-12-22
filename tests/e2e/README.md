@@ -19,7 +19,7 @@ By default this runs `--tier fast` and writes `tests/e2e/report.json` alongside 
 | `--headless` / `--no-headless` | `--headless` | Pass `-Dmarrow.headless=true` (`GLFW_VISIBLE=GLFW_FALSE`, zero focus steal) |
 | `--update-snapshots` | off | Record new golden PNGs into `tests/e2e/snapshots/<mc-ver>/<keyframe>.png` |
 | `--threshold <mae>` | `0.015` | Maximum normalized RGBA MAE (`0.015` = `1.5%`) before a snapshot fails |
-| `--seed <u32>` / `--cases <n>` | `20261222` / `260` | PRNG seed and case count for `prop_suite.ts` |
+| `--seed <N\|0xHEX>` / `--cases <n>` | `0x6D6172726F77` / `285` | PRNG/world seed (`120265299357559`) and default case count for `prop_suite.ts` and `run_props.ps1` (`run.ts` defaults `--cases` to `260`) |
 | `--require-runtime` / `--require-cli` | off | Fail instead of reporting `pending_runtime` / `pending_cli` |
 | `--marrow-dll <path>` / `--marrow-exe <path>` / `--clot <path>` | auto | Override discovered native runtime, CLI binary, or fused pack image |
 | `--strict-workspace` | off (`on` in `full`) | Fail instead of reporting `pending_wave` for packages with check-refused tests |
@@ -39,10 +39,19 @@ By default this runs `--tier fast` and writes `tests/e2e/report.json` alongside 
 
 ## Standalone Entry Points
 
-- `bun tests/e2e/snapshot.ts --self-test` — verifies the pure-Bun PNG codec and 5× diff generator.
-- `pwsh tests/e2e/run_props.ps1` — runs the seeded property-based suite (`prop_suite.ts` + `prop_test.blood`).
-- `java --enable-native-access=ALL-UNNAMED tests/e2e/NativeE2eTest.java --dll <marrow.dll>` — exercises the Java 25 FFM ABI, rings, hot-reload (`v1` -> `v2`), 3-in-60 trap quarantine (`crashy`), and live `packages/agent/agent` HTTP firewall.
-- `bun tests/e2e/mc_driver.ts --versions 26.1.2 --dry-run` — resolves PrismLauncher classpath and mod staging read-only without launching.
+- `bun tests/e2e/snapshot.ts --self-test`: verifies the pure-Bun PNG codec and 5× diff generator.
+- `pwsh tests/e2e/run_props.ps1`: runs the seeded property-based suite (`prop_suite.ts` + `prop_test.blood`).
+- `java --enable-native-access=ALL-UNNAMED tests/e2e/NativeE2eTest.java --dll <marrow.dll>`: exercises the Java 25 FFM ABI, rings, hot-reload (`v1` -> `v2`), 3-in-60 trap quarantine (`crashy`), and live `packages/agent/agent` HTTP firewall.
+- `bun tests/e2e/mc_driver.ts --versions 26.1.2 --dry-run`: resolves PrismLauncher classpath and mod staging read-only without launching.
+
+## Native CLI Subcommands
+
+The native `marrow` CLI (`cli/`) exposes the following Blood-first testing and capture commands:
+
+- `marrow prop [--seed <N|0xHEX>] [--cases <N>] [--json]`: runs deterministic SplitMix64 property-based suites across pure-Blood packages (default seed `0x6D6172726F77`).
+- `marrow arena-init --version <V> --game-dir <d>`: creates a deterministic superflat arena world for headless runs.
+- `marrow capture-docs [--slug <s>] [--out <d>] [--list]`: captures docs DemoStage media and encodes web assets.
+- `marrow encode-web <in> -o <out.webp|out.webm>`: encodes PNG/MP4/MVID inputs with Pareto WebP/VP9 flags.
 
 ## Safety & Isolation
 
