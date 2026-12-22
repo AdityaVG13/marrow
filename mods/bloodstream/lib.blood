@@ -162,6 +162,8 @@ pub struct BloodstreamState {
     priv last_trans_h: i32
     priv last_host_zip_cfg: str
     priv last_host_zip_prof_cfg: str
+    priv last_host_gbuffers_cfg: u8
+    priv pending_gbuffer_sync: bool
     priv last_failed_zip_hash: u64
     priv has_failed_zip_hash: bool
     priv pending_host_zip_error_clear: bool
@@ -241,6 +243,8 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         last_trans_h: 0i32,
         last_host_zip_cfg: "",
         last_host_zip_prof_cfg: "",
+        last_host_gbuffers_cfg: 0u8,
+        pending_gbuffer_sync: false,
         last_failed_zip_hash: 0u64,
         has_failed_zip_hash: false,
         pending_host_zip_error_clear: false,
@@ -803,6 +807,32 @@ priv fn bs_matches_failed_zip_query(st: BloodstreamState, query: str) -> bool {
     bs_zip_query_hash(trimmed) == st.last_failed_zip_hash
 }
 
+priv fn bs_apply_gbuffers_enabled(mut st: BloodstreamState, enabled: bool) {
+    let changed: bool = st.pass_rt.gbuffers_enabled != enabled
+    pr_set_gbuffers_enabled(mut st.pass_rt, enabled)
+    if changed && st.pass_rt.ready {
+        st.pending_gbuffer_sync = true
+    }
+}
+
+priv fn bs_sync_gbuffers_cfg_str(mut st: BloodstreamState, raw: str) {
+    let cfg_gb: str = raw.trim()
+    if cfg_gb.is_empty() {
+        if st.last_host_gbuffers_cfg != 0u8 {
+            st.last_host_gbuffers_cfg = 0u8
+            bs_apply_gbuffers_enabled(mut st, false)
+        }
+        return
+    }
+    if parse_bool_opt(cfg_gb) is .Some(enabled) {
+        let code: u8 = if enabled { 2u8 } else { 1u8 }
+        if code != st.last_host_gbuffers_cfg {
+            st.last_host_gbuffers_cfg = code
+            bs_apply_gbuffers_enabled(mut st, enabled)
+        }
+    }
+}
+
 priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
     if st.pending_host_zip_error_clear {
         st.pending_host_zip_error_clear = false
@@ -848,18 +878,26 @@ priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
             marrow.Host.set_cfg("bloodstream.source_kind", want_kind)
         }
     }
-    let raw_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "")
-    let cfg_prof: str = raw_prof.trim()
-    if cfg_prof != st.last_host_zip_prof_cfg {
-        st.last_host_zip_prof_cfg = cfg_prof.clone()
-        if !cfg_prof.is_empty() && cfg_prof != st.zip_options.profile && is_safe_cfg_token(cfg_prof) {
-            ShaderPackOptions.set_profile(mut st.zip_options, cfg_prof)
-            bs_clear_failed_zip_hash(mut st)
-            if st.active_zip_pack.is_some() {
-                st.pending_zip_recompile = true
+    if st.drawer_open
+        || st.active_zip_pack.is_some()
+        || !st.pending_zip_pack_id.is_empty()
+        || !cfg_zip.is_empty()
+    {
+        let raw_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "")
+        let cfg_prof: str = raw_prof.trim()
+        if cfg_prof != st.last_host_zip_prof_cfg {
+            st.last_host_zip_prof_cfg = cfg_prof.clone()
+            if !cfg_prof.is_empty() && cfg_prof != st.zip_options.profile && is_safe_cfg_token(cfg_prof) {
+                ShaderPackOptions.set_profile(mut st.zip_options, cfg_prof)
+                bs_clear_failed_zip_hash(mut st)
+                if st.active_zip_pack.is_some() {
+                    st.pending_zip_recompile = true
+                }
             }
         }
     }
+    let raw_gb: str = marrow.Host.cfg("bloodstream.gbuffers_enabled", "")
+    bs_sync_gbuffers_cfg_str(mut st, raw_gb)
 }
 
 /// Looks up the active external `.zip` shaderpack's `mc_Entity` ID for a full block-state
@@ -1580,22 +1618,26 @@ priv fn bs_as_log_quarantine(mut st: BloodstreamState, reason: str) needs { gl_a
     bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: zip pack quarantined -> Off: ${msg}")
 }
 
+priv fn bs_has_pass_rt_resources(rt: PassGraphRuntime) -> bool {
+    rt.ready
+        || rt.passes.len() > 0u64
+        || !rt.pack_id.is_empty()
+        || rt.fs_vao != 0u32
+        || rt.std_ubo != 0u32
+        || rt.noise_tex != 0u32
+        || rt.custom_textures.len() > 0u64
+        || rt.shadow_sampler_pcf != 0u32
+        || rt.shadow_sampler_raw != 0u32
+}
+
 priv fn bs_teardown_pass_rt(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
-    if st.pass_rt.ready
-        || st.pass_rt.passes.len() > 0u64
-        || !st.pass_rt.pack_id.is_empty()
-        || st.pass_rt.fs_vao != 0u32
-        || st.pass_rt.std_ubo != 0u32
-        || st.pass_rt.noise_tex != 0u32
-        || st.pass_rt.custom_textures.len() > 0u64
-        || st.pass_rt.shadow_sampler_pcf != 0u32
-        || st.pass_rt.shadow_sampler_raw != 0u32
-    {
+    if bs_has_pass_rt_resources(st.pass_rt) {
         PassGraphRuntime.destroy(mut st.pass_rt)
     }
     if st.active_compiled_pack.is_some() {
         st.active_compiled_pack = .None
     }
+    st.pending_gbuffer_sync = false
 }
 
 priv fn bs_sync_pass_rt_pack_id(mut st: BloodstreamState, slot: u32) {
@@ -1666,6 +1708,7 @@ priv fn bs_as_activate_and_log(
     let res: Result<u32, StageDiagnostic> = activate_zip_pack_gpu(mut st, name, path, zip_bytes, dim_id, opts, cfg, vw, vh)
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
+    st.pending_gbuffer_sync = false
     match res {
         .Ok(slot) => {
             bs_sync_pass_rt_pack_id(mut st, slot)
@@ -1718,6 +1761,7 @@ priv fn bs_try_reuse_compiled_pack(
     }
     st.pending_zip_pack_id = ""
     st.pending_zip_recompile = false
+    st.pending_gbuffer_sync = false
     if init_err is .Some(msg) {
         bs_record_failed_zip_query(mut st, fail_query)
         bs_as_log_quarantine(mut st, msg)
@@ -1874,16 +1918,7 @@ priv fn maybe_activate_pending_zip_gpu(
     }
 }
 
-/// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
-/// reversion on close, cursor grab synchronization, `<gameDir>/shaderpacks/` auto-scan
-/// (on boot and throttled to at most once per 2 s on drawer open), host zip-pack
-/// config sync, active transition stepping, and host diagnostic log flushing.
-pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
-    let dt: f32 = marrow.Host.dt()
-    let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
-    if st.has_scanned_once && st.last_scan_elapsed_sec < 10.0f32 {
-        st.last_scan_elapsed_sec += step_dt
-    }
+priv fn bs_refresh_host_game_dir(mut st: BloodstreamState) needs { marrow.Host } {
     let host_gdir_owned: str = marrow.Host.cfg("game_dir", "")
     let host_gdir: str = host_gdir_owned.trim()
     if !host_gdir.is_empty() && host_gdir != st.cached_game_dir {
@@ -1892,7 +1927,22 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
             bs_as_schedule_rescan_host(mut st, true)
         }
     }
+}
+
+/// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
+/// reversion on close, cursor grab synchronization, `<gameDir>/shaderpacks/` auto-scan
+/// (on boot and throttled to at most once per 2 s on drawer open), host zip-pack
+/// config sync, active transition stepping, and host diagnostic log flushing.
+pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+    let needs_scan_dt: bool = st.has_scanned_once && st.last_scan_elapsed_sec < 10.0f32
+    let needs_dt: bool = needs_scan_dt || st.transition.active
+    let dt: f32 = if needs_dt { marrow.Host.dt() } else { 0.0f32 }
+    if needs_scan_dt {
+        let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
+        st.last_scan_elapsed_sec += step_dt
+    }
     if !st.did_boot_scan {
+        bs_refresh_host_game_dir(mut st)
         st.did_boot_scan = true
         bs_as_schedule_rescan_host(mut st, true)
     }
@@ -1901,6 +1951,7 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
         st.drawer_open = !st.drawer_open
         st.scroll_offset = 0i32
         if st.drawer_open {
+            bs_refresh_host_game_dir(mut st)
             bs_as_schedule_rescan_host(mut st, false)
         } else {
             clear_hover_and_revert(mut st)
@@ -1913,16 +1964,27 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
         marrow.Host.cursor(true)
     }
 
-    let frame_id: u64 = marrow.Host.frame()
     if st.transition.active {
+        let frame_id: u64 = marrow.Host.frame()
         if st.last_stepped_frame != frame_id {
-            st.trans_progress = gpu.step_transition(mut st.transition, dt)
+            let trans_dt: f32 = if needs_dt { dt } else { marrow.Host.dt() }
+            st.trans_progress = gpu.step_transition(mut st.transition, trans_dt)
             st.last_stepped_frame = frame_id
         }
     } else {
         st.trans_progress = 1.0f32
     }
-    bs_as_flush_host_logs(mut st)
+    let needs_log_flush: bool = st.pending_logs.len() > 0u64
+        || st.active_zip_pack.is_some()
+        || st.committed_zip_pack.is_some()
+        || !st.pending_zip_pack_id.is_empty()
+        || st.committed_pack != st.last_logged_pack
+        || !st.last_logged_zip_id.is_empty()
+        || !st.last_pack_error.is_empty()
+        || !st.last_logged_error.is_empty()
+    if needs_log_flush {
+        bs_as_flush_host_logs(mut st)
+    }
 }
 
 priv fn upload_capture_ubo(
@@ -1970,6 +2032,18 @@ pub fn on_world_post(
 ) -> u64 needs { gl_api.GlDispatch, std.sys.Fs } {
     if g.width != st.last_trans_w || g.height != st.last_trans_h {
         st.has_valid_trans_prev = false
+    }
+    if should_skip_world_post(st)
+        && st.active_zip_pack.is_none()
+        && st.committed_zip_pack.is_none()
+        && st.pending_zip_pack_id.is_empty()
+        && !st.pending_gpu_retarget
+        && !st.pending_gbuffer_sync
+        && !bs_has_pass_rt_resources(st.pass_rt)
+        && st.active_compiled_pack.is_none()
+    {
+        st.trans_needs_capture = false
+        return g.last_gpu_ns
     }
 
     if st.pending_gpu_retarget {
@@ -2055,10 +2129,17 @@ pub fn on_world_post(
                     bs_as_log_quarantine(mut st, msg)
                     return g.last_gpu_ns
                 }
-                if resized_ok && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-                    st.pass_rt.pack_id = st.zip_packs[zidx.to_u64()].id.clone()
+                if resized_ok {
+                    st.pending_gbuffer_sync = false
+                    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+                        st.pass_rt.pack_id = st.zip_packs[zidx.to_u64()].id.clone()
+                    }
                 }
             }
+        }
+        if st.pending_gbuffer_sync && (!st.pass_rt.gbuffers_enabled || gl_api.GlDispatch.ready()) {
+            let _: bool = pr_ensure_gbuffer_targets(mut st.pass_rt)
+            st.pending_gbuffer_sync = false
         }
         if bs_has_pending_msfu(st) {
             let _: bool = pr_apply_msfu_bytes(mut st.pass_rt, st.pending_msfu_bytes)
@@ -2677,7 +2758,6 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
 /// Renders the unified right-docked `B` drawer (`Packs` · `Knobs` ·
 /// `FX` · `Mods`) via `marrow.Ui` while `st.drawer_open` is `true`.
 pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
-    sync_host_zip_config(mut st)
     if !st.drawer_open {
         return
     }
@@ -3203,7 +3283,6 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
 /// Renders the embedded `Mods` tab directly via `probe.render_mods_tab_ui` and
 /// returns `None` (reserved for external `marrow.Ui` fallback callers).
 pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marrow.Rect> needs { marrow.Host, marrow.Gpu } {
-    sync_host_zip_config(mut st)
     if !st.drawer_open {
         return .None
     }
@@ -3369,6 +3448,8 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     st.last_trans_h = 0i32
     st.last_host_zip_cfg = ""
     st.last_host_zip_prof_cfg = ""
+    st.last_host_gbuffers_cfg = 0u8
+    st.pending_gbuffer_sync = false
     bs_clear_failed_zip_hash(mut st)
     st.pending_host_zip_error_clear = false
     st.pending_zip_pack_id = ""
@@ -3404,50 +3485,23 @@ priv fn bs_u32_to_gl_i32(v: u32) -> i32 {
     if v > 0x7FFF_FFFFu32 { 0i32 } else { v.to_i32() }
 }
 
-priv fn bs_stage_wire_index(stage: str) -> u64 {
-    match stage {
-        "shadow" => 1u64,
-        "shadow_solid" => 2u64,
-        "shadow_cutout" => 3u64,
-        "shadow_water" => 4u64,
-        "shadow_entities" => 5u64,
-        "gbuffers_basic" => 10u64,
-        "gbuffers_skybasic" => 11u64,
-        "gbuffers_skytextured" => 12u64,
-        "gbuffers_clouds" => 13u64,
-        "gbuffers_terrain" => 14u64,
-        "gbuffers_damagedblock" => 15u64,
-        "gbuffers_block" => 16u64,
-        "gbuffers_beaconbeam" => 17u64,
-        "gbuffers_item" => 18u64,
-        "gbuffers_entities" => 19u64,
-        "gbuffers_armor_glint" => 20u64,
-        "gbuffers_weather" => 21u64,
-        "gbuffers_hand" => 22u64,
-        "gbuffers_water" => 23u64,
-        "gbuffers_hand_water" => 24u64,
-        "gbuffers_textured" => 25u64,
-        "gbuffers_textured_lit" => 26u64,
-        _ => 0u64,
-    }
-}
-
 /// Packs Bloodstream's active external `.zip` shaderpack GPU state into the canonical
 /// `124`-byte little-endian `QUERY_SHADER_STATE` wire layout:
-/// `enabled: u8` (`0`), `flags: u8` (`1`, bit 3 = `BS_SHADER_FLAG_SUPPRESS_CLOUDS`), `shadow_res: u16` (`2..4`),
-/// `gbuffer_fbo: i32` (`4..8`), `shadow_fbo: i32` (`8..12`), `depthtex1: i32` (`12..16`),
-/// and `stage_programs[27]: i32` (`16..124`, indexed by `ShaderGbufferBridge.STAGE_*`).
+/// `enabled: u8` (`0`), `flags: u8` (`1`, bits 0..2 = `PR_FLAG_*`, bit 3 = `BS_SHADER_FLAG_SUPPRESS_CLOUDS`),
+/// `shadow_res: u16` (`2..4`), `gbuffer_fbo: i32` (`4..8`), `shadow_fbo: i32` (`8..12`),
+/// `depthtex1: i32` (`12..16`), and `stage_programs[27]: i32` (`16..124`).
 ///
 /// Returns an all-zero buffer when no external `.zip` shaderpack is active and ready
-/// (including `Off` and built-in LDR presets). Uses `wire.put_*_le` (backed directly by
-/// `prim.write_*_le`) and performs zero heap allocations.
+/// (including `Off` and built-in LDR presets). When `st.pass_rt.gbuffer_ready` is `false`,
+/// bits 0..2, framebuffer/depth handles, and `stage_programs[0..26]` stay `0` while
+/// preserving `BS_SHADER_FLAG_SUPPRESS_CLOUDS`. Performs zero heap allocations.
 pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
     let out: [u8; 124] = [0u8; 124]
     if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready {
         return out
     }
     out[0u64] = 1u8
-    out[1u64] = if bs_wants_vanilla_clouds_suppressed(st) {
+    let cloud_flag: u8 = if bs_wants_vanilla_clouds_suppressed(st) {
         BS_SHADER_FLAG_SUPPRESS_CLOUDS
     } else {
         0u8
@@ -3457,39 +3511,21 @@ pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
     } else {
         st.pass_rt.pool.shadow_res.to_u16()
     }
-    let gbuf_terrain_fbo: u32 = 0u32
-    let gbuf_basic_fbo: u32 = 0u32
-    let gbuf_any_fbo: u32 = 0u32
-    let i: u64 = 0u64
-    while i < st.pass_rt.passes.len() {
-        let stage_idx: u64 = bs_stage_wire_index(st.pass_rt.passes[i].stage)
-        let pfbo: u32 = st.pass_rt.passes[i].fbo
-        if stage_idx > 0u64 && stage_idx < BS_SHADER_STAGE_TABLE_LEN {
-            wire.put_i32_le(mut out, 16u64 + stage_idx * 4u64, bs_u32_to_gl_i32(st.pass_rt.passes[i].program))
-            if stage_idx == 14u64 && pfbo != 0u32 && gbuf_terrain_fbo == 0u32 {
-                gbuf_terrain_fbo = pfbo
-            } else if stage_idx == 10u64 && pfbo != 0u32 && gbuf_basic_fbo == 0u32 {
-                gbuf_basic_fbo = pfbo
-            }
-        }
-        if st.pass_rt.passes[i].kind == .Gbuffers && pfbo != 0u32 && gbuf_any_fbo == 0u32 {
-            gbuf_any_fbo = pfbo
-        }
-        i += 1u64
-    }
-    let gbuf_fbo: u32 = if gbuf_terrain_fbo != 0u32 {
-        gbuf_terrain_fbo
-    } else if gbuf_basic_fbo != 0u32 {
-        gbuf_basic_fbo
-    } else if gbuf_any_fbo != 0u32 {
-        gbuf_any_fbo
-    } else {
-        st.pass_rt.pool.colortex0_fbo
-    }
     wire.put_u16_le(mut out, 2u64, sres_u16)
-    wire.put_i32_le(mut out, 4u64, bs_u32_to_gl_i32(gbuf_fbo))
-    wire.put_i32_le(mut out, 8u64, bs_u32_to_gl_i32(st.pass_rt.pool.shadow_fbo))
-    wire.put_i32_le(mut out, 12u64, bs_u32_to_gl_i32(st.pass_rt.pool.depthtex[1u64]))
+    if st.pass_rt.gbuffer_ready {
+        let gbuf_mask: u8 = PR_FLAG_GBUFFER_READY | PR_FLAG_SHADOW_READY | PR_FLAG_DEPTHTEX1_READY
+        out[1u64] = (st.pass_rt.gbuffer_flags & gbuf_mask) | cloud_flag
+        wire.put_i32_le(mut out, 4u64, bs_u32_to_gl_i32(st.pass_rt.gbuffer_fbo))
+        wire.put_i32_le(mut out, 8u64, bs_u32_to_gl_i32(st.pass_rt.shadow_fbo))
+        wire.put_i32_le(mut out, 12u64, bs_u32_to_gl_i32(st.pass_rt.depthtex1))
+        let i: u64 = 0u64
+        while i < BS_SHADER_STAGE_TABLE_LEN {
+            wire.put_i32_le(mut out, 16u64 + i * 4u64, bs_u32_to_gl_i32(st.pass_rt.stage_programs[i]))
+            i += 1u64
+        }
+    } else {
+        out[1u64] = cloud_flag
+    }
     out
 }
 
@@ -3627,6 +3663,8 @@ priv fn bs_v2_sync_status(mut st: BloodstreamV2State) {
 
 priv fn bs_v2_apply_initial_config(mut st: BloodstreamState) needs { marrow.Core } {
     let was_dirty: bool = st.dirty_config
+    let raw_gb_owned: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
+    bs_sync_gbuffers_cfg_str(mut st, raw_gb_owned)
     let raw_zip_owned: str = marrow.Core.cfg_get_str("bloodstream.zip_pack", "")
     let raw_zip: str = raw_zip_owned.trim()
     let raw_pack_owned: str = marrow.Core.cfg_get_str("pack", "0")
