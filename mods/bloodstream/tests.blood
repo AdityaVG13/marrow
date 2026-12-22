@@ -862,6 +862,7 @@ priv fn bs_v2_hook_budget_client_tick() -> u64 needs { marrow.Core, marrow.Input
 priv fn assert_v2_box_fail_closed(handle: u64) needs { marrow.Core, marrow.UiV2, marrow.Input } {
     assert_snapshot_empty(live_box_snapshot(handle))
     assert !init_v2_box(handle)
+    assert !config_reload_v2_box(handle)
     assert !resize_v2_box(handle)
     assert !frame_begin_v2_box(handle)
     assert world_post_v2_box(handle) == 0u64
@@ -3881,4 +3882,274 @@ test "bs_apply_msfu_config_hex_gpu uploads immediately when ready and stages saf
         destroy(mut st)
     }
     assert gl_api.mock_gl_is_clean(mock)
+}
+
+priv fn sim_v2_take_log_msgs(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<marrow.SimState, Vec<str>>(sim, |mut s: marrow.SimState| -> Vec<str> {
+        let out: Vec<str> = Vec.with_capacity<str>(s.logs.len())
+        let i: u64 = 0u64
+        while i < s.logs.len() {
+            out.push(s.logs[i].1.clone())
+            i += 1u64
+        }
+        s.logs.clear()
+        out
+    })
+}
+
+priv fn str_vec_has_substr(msgs: Vec<str>, needle: str) -> bool {
+    let i: u64 = 0u64
+    while i < msgs.len() {
+        if msgs[i].contains(needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn live_v2_flags(handle: u64) -> (bool, bool, bool) {
+    match std.hot.try_box_claim<BloodstreamV2State>(handle) {
+        .Claimed { value } => {
+            let gb: bool = value.bs.pass_rt.gbuffers_enabled
+            let hidden: bool = value.hud_hidden
+            let dirty: bool = value.bs.dirty_config
+            let _: Option<BloodstreamV2State> = std.hot.try_box_put<BloodstreamV2State>(handle, move value)
+            (gb, hidden, dirty)
+        }
+        .Busy => (false, false, false),
+        .Invalid => (false, false, false),
+    }
+}
+
+test "bloodstream marrow.blood declares ConfigReload without Host cap or runtime deps" {
+    let raw: Vec<u8> = provide { std.sys.SystemFs } {
+        std.sys.Fs.read("mods/bloodstream/marrow.blood")?
+    }
+    let src: str = std.text.from_utf8_lossy(raw.view_of())
+    assert src.contains(".ConfigReload")
+    assert src.contains("deps: []")
+    assert src.contains("caps: [.Render, .WorldRead, .Input, .Hud]")
+    // Verify no non-comment line grants .Host.
+    let raw_b: [u8] = src
+    let pos: u64 = 0u64
+    while pos < raw_b.len() {
+        let start: u64 = pos
+        while pos < raw_b.len() && raw_b[pos] != '\n' {
+            pos += 1u64
+        }
+        let line: str = src[start..pos].trim()
+        if !line.starts_with("//") {
+            assert !line.contains(".Host")
+        }
+        if pos < raw_b.len() {
+            pos += 1u64
+        }
+    }
+}
+
+test "on_config_reload updates zip_pack, gbuffers_enabled, pack, and hud.hidden with change logs" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 10u64
+        s.dt = 0.016f32
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let bliss_id: str = normalize_pack_slug("Bliss_v2.0.4.zip")
+    let makeup_id: str = normalize_pack_slug("MakeUp-UltraFast.zip")
+    sim_v2_set_cfg(sim, "game_dir", "cfg_mc")
+
+    provide { marrow.SimHostV2(sim), std.sys.MemFs() } {
+        // Fails closed before on_init without allocating a state box or logging.
+        on_config_reload()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert !config_reload_v2_box(0u64)
+        assert sim_v2_take_log_msgs(sim).len() == 0u64
+
+        on_init()
+        let h: u64 = marrow.Core.state_handle_get()
+        assert h != 0u64
+        let _ = sim_v2_take_log_msgs(sim)
+
+        // 1. bloodstream.pack takes precedence over legacy pack, clamps, and ignores non-numeric.
+        sim_v2_set_cfg(sim, "pack", "5")
+        on_config_reload()
+        assert live_state_status().active_pack == 5u32
+        sim_v2_set_cfg(sim, "bloodstream.pack", " 4 ")
+        on_config_reload()
+        assert live_state_status().active_pack == 4u32
+        sim_v2_set_cfg(sim, "bloodstream.pack", "0")
+        on_config_reload()
+        assert live_state_status().active_pack == 0u32
+        sim_v2_set_cfg(sim, "bloodstream.pack", "999")
+        on_config_reload()
+        assert live_state_status().active_pack == PACK_COUNT - 1u32
+        sim_v2_set_cfg(sim, "bloodstream.pack", "nope")
+        on_config_reload()
+        assert live_state_status().active_pack == PACK_COUNT - 1u32
+        sim_v2_set_cfg(sim, "bloodstream.pack", "")
+        on_config_reload()
+        assert live_state_status().active_pack == 5u32
+        let _ = sim_v2_take_log_msgs(sim)
+
+        // 2. bloodstream.zip_pack overrides pack, logs on change only, resolves after scan, and switches cleanly.
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "  Bliss_v2.0.4.zip  ")
+        on_config_reload()
+        let st_pend: BloodstreamV2Status = live_state_status()
+        assert st_pend.active_pack == 0u32 && st_pend.pending_zip_pack_id == "Bliss_v2.0.4.zip"
+        assert st_pend.active_zip_pack_id.is_empty()
+        let logs_z1: Vec<str> = sim_v2_take_log_msgs(sim)
+        assert str_vec_has_substr(logs_z1, "Bliss_v2.0.4.zip")
+
+        // Unchanged zip_pack emits no duplicate log.
+        on_config_reload()
+        assert sim_v2_take_log_msgs(sim).len() == 0u64
+
+        // Populate shaderpacks/ and autoscan; Bliss activates.
+        std.sys.Fs.make_dir_all("cfg_mc/shaderpacks")?
+        std.sys.Fs.write_atomic("cfg_mc/shaderpacks/Bliss_v2.0.4.zip", raw_zip.view_of())?
+        std.sys.Fs.write_atomic("cfg_mc/shaderpacks/MakeUp-UltraFast.zip", raw_zip.view_of())?
+        assert on_autoscan_shaderpacks_v2() == 2u32
+        assert live_state_status().active_zip_pack_id == bliss_id
+        let _ = sim_v2_take_log_msgs(sim)
+
+        // Reloading the same Bliss query stays a no-op with no extra log.
+        on_config_reload()
+        assert live_state_status().active_zip_pack_id == bliss_id
+        assert sim_v2_take_log_msgs(sim).len() == 0u64
+
+        // Switch to MakeUp via on_config_reload and verify log line.
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "MakeUp-UltraFast.zip")
+        on_config_reload()
+        assert live_state_status().active_zip_pack_id == makeup_id
+        assert live_state_status().pending_zip_pack_id.is_empty()
+        let logs_z2: Vec<str> = sim_v2_take_log_msgs(sim)
+        assert str_vec_has_substr(logs_z2, makeup_id)
+
+        // Unsafe control-byte zip_pack is ignored without clobbering the active zip pack.
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "bad\npack.zip")
+        on_config_reload()
+        assert live_state_status().active_zip_pack_id == makeup_id
+        assert sim_v2_take_log_msgs(sim).len() == 0u64
+
+        // Clearing zip_pack reverts to bloodstream.pack (or pack fallback) and logs clearing.
+        sim_v2_set_cfg(sim, "bloodstream.pack", "2")
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "")
+        on_config_reload()
+        let st_clr: BloodstreamV2Status = live_state_status()
+        assert st_clr.active_zip_pack_id.is_empty() && st_clr.pending_zip_pack_id.is_empty()
+        assert st_clr.active_pack == 2u32
+        let logs_z3: Vec<str> = sim_v2_take_log_msgs(sim)
+        assert str_vec_has_substr(logs_z3, "cleared zip pack")
+
+        // 3. bloodstream.gbuffers_enabled toggles cleanly, ignores invalid text, and logs only transitions.
+        let f0: (bool, bool, bool) = live_v2_flags(h)
+        assert !f0.0 && !f0.1 && !f0.2
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "maybe")
+        on_config_reload()
+        assert !live_v2_flags(h).0 && sim_v2_take_log_msgs(sim).len() == 0u64
+
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "true")
+        on_config_reload()
+        assert live_v2_flags(h).0 && !live_v2_flags(h).2
+        assert str_vec_has_substr(sim_v2_take_log_msgs(sim), "gbuffers_enabled=true")
+
+        // Equivalent truthy representation does not re-log.
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "1")
+        on_config_reload()
+        assert live_v2_flags(h).0 && sim_v2_take_log_msgs(sim).len() == 0u64
+
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "0")
+        on_config_reload()
+        assert !live_v2_flags(h).0 && !live_v2_flags(h).2
+        assert str_vec_has_substr(sim_v2_take_log_msgs(sim), "gbuffers_enabled=false")
+
+        // Enabling then clearing back to "" turns gbuffers_enabled off and logs.
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "YES")
+        on_config_reload()
+        assert live_v2_flags(h).0
+        let _ = sim_v2_take_log_msgs(sim)
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "")
+        on_config_reload()
+        assert !live_v2_flags(h).0
+        assert str_vec_has_substr(sim_v2_take_log_msgs(sim), "gbuffers_enabled=false")
+
+        // 4. hud.hidden updates BloodstreamV2State.hud_hidden (case-insensitive, trimmed) and suppresses on_hud_2d.
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        let _ = on_client_tick()
+        assert live_state_snapshot().drawer_open
+        let _ = sim_v2_take_log_msgs(sim)
+
+        let truthy: [str; 5] = ["1", "true", "TRUE", "On", "  YeS\t "]
+        let ti: u64 = 0u64
+        while ti < truthy.len() {
+            sim_v2_set_cfg(sim, HUD_HIDDEN_CFG_KEY, truthy[ti])
+            on_config_reload()
+            assert live_v2_flags(h).1 && !live_v2_flags(h).2
+            assert sim_v2_take_log_msgs(sim).len() == 0u64
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.surfaces.clear()
+                s.glyphs.clear()
+            })
+            let local_v2: BloodstreamV2State = BloodstreamV2State.new()
+            local_v2.bs.drawer_open = true
+            zero_alloc_suppressed_bs_v2_hud(mut local_v2)
+            assert local_v2.hud_hidden
+            let (sc, gc): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(
+                sim,
+                |mut s: marrow.SimState| -> (u64, u64) { (s.surfaces.len(), s.glyphs.len()) },
+            )
+            assert sc == 0u64 && gc == 0u64
+            ti += 1u64
+        }
+
+        let falsy: [str; 4] = ["0", "false", "OFF", ""]
+        let fi: u64 = 0u64
+        while fi < falsy.len() {
+            sim_v2_set_cfg(sim, HUD_HIDDEN_CFG_KEY, falsy[fi])
+            on_config_reload()
+            assert !live_v2_flags(h).1
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.surfaces.clear()
+                s.glyphs.clear()
+            })
+            on_hud_2d()
+            let (sc, gc): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(
+                sim,
+                |mut s: marrow.SimState| -> (u64, u64) { (s.surfaces.len(), s.glyphs.len()) },
+            )
+            assert sc >= 2u64 && gc >= 4u64
+            fi += 1u64
+        }
+
+        on_shutdown()
+    }
+
+    // 5. Direct stateful config_reload_v2 preserves bcfg gbuffers_enabled when runtime key is never set,
+    //    and init_v2 / shutdown_v2 maintain hud_hidden cleanly.
+    let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim2)
+    sim_v2_set_cfg(sim2, HUD_HIDDEN_CFG_KEY, "TRUE")
+    let v2: BloodstreamV2State = BloodstreamV2State.new()
+    decode_config(mut v2.bs, "gbuffers_enabled=true\n")
+    provide { marrow.SimHostV2(sim2) } {
+        init_v2(mut v2)
+        assert v2.hud_hidden && v2.bs.pass_rt.gbuffers_enabled
+        let _ = sim_v2_take_log_msgs(sim2)
+        config_reload_v2(mut v2)
+        assert v2.hud_hidden && v2.bs.pass_rt.gbuffers_enabled && !v2.bs.dirty_config
+        assert sim_v2_take_log_msgs(sim2).len() == 0u64
+        v2.bs.pass_rt.ready = true
+        v2.bs.pending_gbuffer_sync = false
+        sim_v2_set_cfg(sim2, "bloodstream.gbuffers_enabled", "false")
+        config_reload_v2(mut v2)
+        assert !v2.bs.pass_rt.gbuffers_enabled && v2.bs.pending_gbuffer_sync
+        assert str_vec_has_substr(sim_v2_take_log_msgs(sim2), "gbuffers_enabled=false")
+        shutdown_v2(mut v2)
+        assert !v2.hud_hidden && !v2.initialized
+    }
 }

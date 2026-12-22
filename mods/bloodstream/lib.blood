@@ -3893,7 +3893,7 @@ pub fn bs_pending_msfu_bytes(st: BloodstreamState) -> [u8; 992] {
 // ---------------------------------------------------------------------------
 // SDK v2 stateful lifecycle helpers and 0-argument hook entrypoints
 // Matching `mods/bloodstream/marrow.blood` (`caps: [.Render, .WorldRead, .Input, .Hud]`,
-// `hooks: [.Init, .Shutdown, .Resize, .FrameBegin, .WorldPost, .Hud2d, .ClientTick]`).
+// `hooks: [.Init, .Shutdown, .Resize, .FrameBegin, .WorldShadow, .WorldGbuffer, .WorldPost, .Hud2d, .ClientTick, .ConfigReload]`).
 // ---------------------------------------------------------------------------
 
 priv const V2_COL_PANEL_BG: u32 = 0x100A12D8u32
@@ -3944,6 +3944,8 @@ pub struct BloodstreamV2State {
     pub last_scan_added: u32
     /// Canonical ID of `bs.active_zip_pack`, or `""` when no `.zip` pack is active.
     pub active_zip_pack_id: str
+    /// Latest HUD hidden flag read from host config `hud.hidden` (`F1`).
+    pub hud_hidden: bool = false
 }
 
 /// Creates a fresh `BloodstreamV2State` initialized to `Off` with a closed drawer.
@@ -3962,6 +3964,7 @@ pub fn BloodstreamV2State.new() -> BloodstreamV2State {
         scanned_zip_count: 0u32,
         last_scan_added: 0u32,
         active_zip_pack_id: "",
+        hud_hidden: false,
     }
 }
 
@@ -3982,14 +3985,12 @@ priv fn bs_v2_sync_status(mut st: BloodstreamV2State) {
     }
 }
 
-priv fn bs_v2_apply_initial_config(mut st: BloodstreamState) needs { marrow.Core } {
+priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
     let was_dirty: bool = st.dirty_config
     let raw_gb_owned: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
     bs_sync_gbuffers_cfg_str(mut st, raw_gb_owned)
     let raw_zip_owned: str = marrow.Core.cfg_get_str("bloodstream.zip_pack", "")
     let raw_zip: str = raw_zip_owned.trim()
-    let raw_pack_owned: str = marrow.Core.cfg_get_str("pack", "0")
-    let raw_pack: str = raw_pack_owned.trim()
     if !raw_zip.is_empty() && is_safe_cfg_path(raw_zip) {
         if raw_zip != st.last_host_zip_cfg {
             st.last_host_zip_cfg = raw_zip.clone()
@@ -4005,16 +4006,28 @@ priv fn bs_v2_apply_initial_config(mut st: BloodstreamState) needs { marrow.Core
             st.pending_zip_pack_id = ""
         }
     } else {
-        if !st.last_host_zip_cfg.is_empty() {
+        if raw_zip.is_empty() && !st.last_host_zip_cfg.is_empty() {
             st.last_host_zip_cfg = ""
             bs_clear_failed_zip_hash(mut st)
             let _: bool = apply_host_zip_config(mut st, "")
         }
-        if parse_u64_opt(raw_pack) is .Some(v) {
-            let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
-            if pidx != 0u32 || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty()) {
-                select_pack_logical(mut st, pidx, true, true)
-                st.prev_pack = pidx
+        let allow_pack: bool = raw_zip.is_empty()
+            || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty())
+        if allow_pack {
+            let raw_bs_pack_owned: str = marrow.Core.cfg_get_str("bloodstream.pack", "")
+            let has_bs_pack: bool = !raw_bs_pack_owned.trim().is_empty()
+            let cfg_pack_owned: str = if has_bs_pack {
+                move raw_bs_pack_owned
+            } else {
+                marrow.Core.cfg_get_str("pack", "")
+            }
+            let cfg_pack: str = cfg_pack_owned.trim()
+            if parse_u64_opt(cfg_pack) is .Some(v) {
+                let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
+                if pidx != 0u32 || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty()) {
+                    select_pack_logical(mut st, pidx, true, true)
+                    st.prev_pack = pidx
+                }
             }
         }
     }
@@ -4036,15 +4049,32 @@ pub fn autoscan_shaderpacks_v2(mut st: BloodstreamV2State, game_dir: str) -> u32
     added
 }
 
-/// Stateful SDK v2 `.Init` handler: reads initial pack config via `marrow.Core.cfg_get_str`,
-/// syncs status, marks `st` initialized, and logs the active Minecraft version.
+/// Stateful SDK v2 `.Init` handler: reads initial pack config and `hud.hidden` via
+/// `marrow.Core.cfg_get_str`, syncs status, marks `st` initialized, and logs the active Minecraft version.
 pub fn init_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
-    bs_v2_apply_initial_config(mut st.bs)
+    bs_v2_apply_config(mut st.bs)
+    st.hud_hidden = v2_hud_suppressed()
     bs_v2_sync_status(mut st)
     st.initialized = true
     st.last_tick = marrow.Core.tick()
     let mc: u32 = marrow.Core.mc_code()
     marrow.Core.log(.Info, "bloodstream: initialized (mc=${mc})")
+    bs_as_flush_core_logs(mut st.bs)
+}
+
+/// Stateful SDK v2 `.ConfigReload` handler: reloads `bloodstream.zip_pack`,
+/// `bloodstream.gbuffers_enabled`, `bloodstream.pack` (falling back to `pack`), and
+/// `hud.hidden` via `marrow.Core.cfg_get_str`, syncs `st`, and logs zip-pack or
+/// `gbuffers_enabled` changes through `marrow.Core.log`. Preserves `st.bs.dirty_config`.
+pub fn config_reload_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
+    let prev_gb: bool = st.bs.pass_rt.gbuffers_enabled
+    bs_v2_apply_config(mut st.bs)
+    st.hud_hidden = v2_hud_suppressed()
+    bs_v2_sync_status(mut st)
+    if st.bs.pass_rt.gbuffers_enabled != prev_gb {
+        let gb_lbl: str = if st.bs.pass_rt.gbuffers_enabled { "true" } else { "false" }
+        marrow.Core.log(.Info, "bloodstream: gbuffers_enabled=${gb_lbl}")
+    }
     bs_as_flush_core_logs(mut st.bs)
 }
 
@@ -4054,6 +4084,7 @@ pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     st.bs.drawer_open = false
     clear_hover_and_revert(mut st.bs)
     bs_v2_sync_status(mut st)
+    st.hud_hidden = false
     st.initialized = false
     bs_as_flush_core_logs(mut st.bs)
     marrow.Core.log(.Info, "bloodstream: shutdown")
@@ -4165,7 +4196,12 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
 /// Stateful SDK v2 `.Hud2d` handler: draws a crisp integer-grid Minecraft-native
 /// Bloodstream status plate via `marrow.UiV2` when `st.bs.drawer_open` is `true`.
 pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if !st.bs.drawer_open || v2_hud_suppressed() {
+    if !st.bs.drawer_open {
+        return
+    }
+    let hidden: bool = v2_hud_suppressed()
+    st.hud_hidden = hidden
+    if hidden {
         return
     }
     marrow.UiV2.push_layer(marrow.UiLayer.Popover)
@@ -4440,6 +4476,23 @@ pub fn init_v2_box(handle: u64) -> bool needs { marrow.Core } {
     }
 }
 
+/// Claims `handle` from `std.hot` and runs `config_reload_v2`. Returns `true` if claimed.
+pub fn config_reload_v2_box(handle: u64) -> bool needs { marrow.Core } {
+    if handle == 0u64 {
+        return false
+    }
+    match std.hot.try_box_claim<BloodstreamV2State>(handle) {
+        .Claimed { value } => {
+            let st: BloodstreamV2State = move value
+            defer bs_v2_release_box(handle, move st)
+            config_reload_v2(mut st)
+            true
+        }
+        .Busy => false,
+        .Invalid => false,
+    }
+}
+
 /// Claims `handle` from `std.hot` and runs `shutdown_v2`. Returns `true` if claimed.
 pub fn shutdown_v2_box(handle: u64) -> bool needs { marrow.Core } {
     if handle == 0u64 {
@@ -4691,4 +4744,11 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
 /// Standalone 0-argument `.ClientTick` entrypoint matching `mods/bloodstream/marrow.blood`.
 pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
     client_tick_v2_box(marrow.Core.state_handle_get())
+}
+
+/// Standalone 0-argument `.ConfigReload` entrypoint matching `mods/bloodstream/marrow.blood`.
+/// Reloads `bloodstream.zip_pack`, `bloodstream.gbuffers_enabled`, `bloodstream.pack`, and
+/// `hud.hidden` against the anchored `std.hot` box (fails closed when unset).
+pub fn on_config_reload() needs { marrow.Core } {
+    let _: bool = config_reload_v2_box(marrow.Core.state_handle_get())
 }
