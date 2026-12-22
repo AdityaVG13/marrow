@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { COMPARE_LOOKS, LOOK_BY_ID, VANILLA_LOOK } from "../data/siteData";
 import { useStore } from "../lib/store";
 import { IconGrab } from "./Icons";
-import { LazyVideo } from "./LazyVideo";
 
 type ShaderMode = "compare" | "drawer";
 
@@ -78,7 +77,7 @@ export function ShaderWipeBeat() {
   return (
     <div ref={rootRef} className="stage-shell">
       <div className="stage-bar shader-bar">
-        <div className="tabs" role="tablist" aria-label="Shader preview mode">
+        <div className="tabs" role="tablist" aria-label="Bloodstream preview mode">
           <button
             type="button"
             role="tab"
@@ -97,14 +96,14 @@ export function ShaderWipeBeat() {
             data-active={!isCompare}
             onClick={() => setMode("drawer")}
           >
-            Live drawer
+            Drawer
           </button>
         </div>
 
         <div
           className={`whispers shader-looks ${isCompare ? "" : "is-invisible"}`}
           role="group"
-          aria-label="Shader preset"
+          aria-label="Built-in grading preset"
           aria-hidden={!isCompare || undefined}
         >
           {COMPARE_LOOKS.map((look) => (
@@ -131,7 +130,7 @@ export function ShaderWipeBeat() {
             role="slider"
             tabIndex={isCompare ? 0 : -1}
             aria-hidden={!isCompare || undefined}
-            aria-label={`Compare ${VANILLA_LOOK.name} and ${right.name}. Drag or press arrow keys.`}
+            aria-label={`Compare ${VANILLA_LOOK.name} and ${right.name} grading preset. Drag or press arrow keys.`}
             aria-valuemin={4}
             aria-valuemax={96}
             aria-valuenow={Math.round(split)}
@@ -144,7 +143,7 @@ export function ShaderWipeBeat() {
             <img
               className="stage-media"
               src={VANILLA_LOOK.src}
-              alt="Vanilla Minecraft sunset courtyard"
+              alt="Vanilla Minecraft 26.1.2 sunset courtyard"
               width={1280}
               height={720}
               loading="lazy"
@@ -159,7 +158,7 @@ export function ShaderWipeBeat() {
                     key={look.id}
                     className={`stage-media shader-layer ${isActive ? "is-active" : ""}`}
                     src={look.src}
-                    alt={`Minecraft sunset courtyard with ${look.name}`}
+                    alt={`Minecraft 26.1.2 sunset courtyard with ${look.name} built-in LDR grading preset`}
                     aria-hidden={!isActive || undefined}
                     width={1280}
                     height={720}
@@ -178,23 +177,33 @@ export function ShaderWipeBeat() {
             </div>
 
             <span className="stage-label is-left">{VANILLA_LOOK.name}</span>
-            <span className="stage-label is-right">{right.name}</span>
+            <span className="stage-label is-right">{right.name} (preset)</span>
           </div>
 
           <div
             className={`media-layer ${isCompare ? "is-hidden" : ""}`}
             aria-hidden={isCompare || undefined}
           >
-            <LazyVideo
-              src="/media/bloodstream-drawer-loop.webm"
-              poster="/media/bloodstream-drawer-loop-poster.webp"
+            <img
+              className="stage-media"
+              src="/media/standalone-drawer.webp"
+              alt="Bloodstream in-game drawer displaying Off plus 30 built-in grading presets beside the sunset courtyard"
               width={1280}
               height={720}
-              active={!isCompare}
-              ariaLabel="Bloodstream in-game shader drawer switching presets over a live world"
+              loading="lazy"
+              decoding="async"
             />
           </div>
         </div>
+      </div>
+
+      <div className="hero-caption-stack">
+        <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
+          Single-pass LDR post-process grading presets on standalone vanilla Minecraft 26.1.2. Drag divider or use arrow keys.
+        </p>
+        <p className={`hero-caption ${!isCompare ? "" : "is-hidden"}`} aria-hidden={isCompare || undefined}>
+          In-game drawer prototype listing Off plus 30 built-in grading presets (not loaded third-party .zip shaderpacks).
+        </p>
       </div>
     </div>
   );

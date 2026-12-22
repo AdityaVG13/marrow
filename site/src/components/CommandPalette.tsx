@@ -83,8 +83,8 @@ function getSearchIndex(): SearchIndex {
     makeNavItem({ id: "go-pg", label: "Playground", group: "Pages", hint: "/playground", action: { kind: "route", to: "/playground" } }),
     makeNavItem({ id: "go-bench", label: "Benchmarks", group: "Home", hint: "#benchmarks", action: { kind: "route", to: "/#benchmarks" } }),
     makeNavItem({ id: "go-install", label: "Install", group: "Home", hint: "#install", action: { kind: "route", to: "/#install" } }),
-    makeNavItem({ id: "act-video", label: "Watch demo video", group: "Actions", action: { kind: "play-demo" } }),
-    makeNavItem({ id: "act-compare", label: "Compare shaders", group: "Actions", action: { kind: "compare-shaders" } }),
+    makeNavItem({ id: "act-video", label: "View showcase", group: "Actions", action: { kind: "play-demo" } }),
+    makeNavItem({ id: "act-compare", label: "Compare grading presets", group: "Actions", action: { kind: "compare-shaders" } }),
     makeNavItem({
       id: "go-gh",
       label: "GitHub repository",

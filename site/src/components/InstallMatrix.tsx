@@ -1,11 +1,15 @@
 import { useEffect, useState } from "react";
 import { getInstallCommand, type McVersion, type OsId } from "../data/siteData";
+import { highlightCode } from "../lib/highlight";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
-import { highlightCode } from "../lib/highlight";
 import { CopyButton } from "./Primitives";
 
-const VERSIONS: McVersion[] = ["1.21.1", "26.1.2"];
+const VERSIONS: { id: McVersion; label: string }[] = [
+  { id: "1.21.1", label: "1.21.1" },
+  { id: "26.1.2", label: "26.1.2" },
+];
+
 const OSES: { id: OsId; label: string }[] = [
   { id: "win", label: "Windows" },
   { id: "mac", label: "macOS" },
@@ -31,15 +35,15 @@ export function InstallMatrix() {
         <div className="tabs" role="tablist" aria-label="Minecraft version">
           {VERSIONS.map((v) => (
             <button
-              key={v}
+              key={v.id}
               type="button"
               role="tab"
               className="tab mono tnum"
-              aria-selected={mc === v}
-              data-active={mc === v}
-              onClick={() => setMc(v)}
+              aria-selected={mc === v.id}
+              data-active={mc === v.id}
+              onClick={() => setMc(v.id)}
             >
-              {v}
+              {v.label}
             </button>
           ))}
         </div>
@@ -84,7 +88,11 @@ export function InstallMatrix() {
       </div>
 
       <div className="install-foot">
-        <span>Installs <code>marrow</code> to <code>~/.local/bin</code> on your PATH. Requires Blood. Standalone 1.7.10 is planned.</span>
+        <span>
+          Installs <code className="inline-code">marrow</code> to <code className="inline-code">~/.local/bin</code>.
+          Requires the Blood compiler on PATH (1.21.1 and 26.1.2 standalone runtime live; 1.7.10 vanilla title-screen
+          boot verified live, GL and full parity in progress).
+        </span>
         <Link href="/docs/quickstart" className="text-link">
           <span>Read the quickstart</span>
           <IconArrowRight size={13} />

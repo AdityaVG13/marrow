@@ -4,19 +4,6 @@ import { useStore } from "../lib/store";
 import { IconSearch } from "./Icons";
 import { LogoMark } from "./LogoMark";
 
-const NARROW_NAV_CSS =
-  "@media (max-width:380px){" +
-  ".topnav .topnav-inner{padding-inline:12px;gap:8px;min-width:0}" +
-  ".topnav .brand-link{gap:6px;font-size:13.5px;flex-shrink:0}" +
-  ".topnav .nav-right{gap:4px;min-width:0}" +
-  ".topnav .nav-links{gap:0;min-width:0}" +
-  ".topnav .nav-link{padding:0 6px;font-size:12px}" +
-  ".topnav .nav-search{padding:0 6px;flex-shrink:0}" +
-  "}" +
-  "@media (max-width:310px){" +
-  ".topnav .brand-link span{display:none}" +
-  "}";
-
 export function TopNav() {
   const { path } = useRoute();
   const { paletteOpen, setPaletteOpen } = useStore();
@@ -34,7 +21,6 @@ export function TopNav() {
 
   return (
     <header className="topnav">
-      <style>{NARROW_NAV_CSS}</style>
       <div className="wrap topnav-inner">
         <Link
           href="/"

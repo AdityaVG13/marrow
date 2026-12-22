@@ -1,10 +1,16 @@
 import { Fragment } from "react";
+import { PIPELINE_METRICS } from "../data/benchmarks";
 import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 
 const LEGACY_STEPS = ["Vanilla", "Loader", "Mixin", "300 nested JARs"] as const;
-const MARROW_STEPS = ["Vanilla", "marrow", "One signed .clot"] as const;
-const ERAS = ["1.7.10", "1.21.1", "26.1.2"] as const;
+const MARROW_STEPS = ["Vanilla", "marrow-agent", "BLAKE3-verified .clot"] as const;
+
+const ERAS = [
+  { version: "1.21.1", status: "Live", tone: "ok" },
+  { version: "26.1.2", status: "Live", tone: "ok" },
+  { version: "1.7.10", status: "Boot verified · parity in progress", tone: "warn" },
+] as const;
 
 export function StackCompareBeat() {
   return (
@@ -24,7 +30,7 @@ export function StackCompareBeat() {
               </Fragment>
             ))}
           </ol>
-          <span className="stack-metric tnum">45–96 s launch</span>
+          <span className="stack-metric">Runtime bytecode patching</span>
         </div>
 
         <div className="stack-row is-marrow">
@@ -43,26 +49,30 @@ export function StackCompareBeat() {
               </Fragment>
             ))}
           </ol>
-          <span className="stack-metric is-strong tnum">
+          <span className="stack-metric is-strong">
             <i className="stack-metric-dot" aria-hidden="true" />
-            <span>0.57 ms fuse</span>
+            <span>Unkeyed BLAKE3-256 check</span>
           </span>
         </div>
+
+        <p className="stack-note tnum">
+          <strong className="stack-note-lead">Offline packing vs. game launch:</strong>{" "}
+          <code className="inline-code">marrow fuse</code> packs manifests, dependency order, and static assets
+          offline ({PIPELINE_METRICS.fuseColdMs.toFixed(3)} ms median across {PIPELINE_METRICS.modCount} synthetic
+          manifests). It does not compile code, start a JVM, or replace Minecraft's full startup time.
+        </p>
       </div>
 
       <div className="stack-foot">
-        <span className="stack-eras mono tnum" aria-label="Supported Minecraft eras">
-          {ERAS.map((era, i) => (
-            <Fragment key={era}>
-              {i > 0 && (
-                <span className="stack-sep" aria-hidden="true">
-                  ·
-                </span>
-              )}
-              <span>{era}</span>
-            </Fragment>
+        <ul className="stack-era-list" aria-label="Minecraft version status">
+          {ERAS.map((era) => (
+            <li key={era.version} className="stack-era-item">
+              <i className={`stack-era-dot is-${era.tone}`} aria-hidden="true" />
+              <span className="mono tnum stack-era-ver">{era.version}</span>
+              <span className="stack-era-status">{era.status}</span>
+            </li>
           ))}
-        </span>
+        </ul>
         <Link href="/playground" className="text-link">
           <span>Inspect a .clot</span>
           <IconArrowRight size={13} />

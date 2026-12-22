@@ -1,89 +1,116 @@
-export interface FpsRow {
-  pack: string;
-  marrow: number;
-  iris: number;
-  ratio: number;
-  note?: string;
-  caveat?: boolean;
+import { RECEIPT_SUMMARY } from "../generated/receipts";
+
+function numOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
-export interface FpsGroup {
-  id: string;
-  label: string;
-  shortLabel: string;
-  meta: string;
-  vanillaFps?: number;
-  rows: FpsRow[];
-  sourceNote: string;
-}
-
-export const FPS_BASELINE_NOTE =
-  "Bloodstream vs Iris on the same NeoForge 1.21.1 + Sodium, ImmediatelyFast, FerriteCore, and ModernFix stack (blood_bench, rd=12), not standalone Marrow without Sodium. Standalone Marrow + native performance-mod A/B parity benchmarks are next.";
-
-export const FPS_GROUPS: FpsGroup[] = [
-  {
-    id: "m4-1080",
-    label: "Apple M4 Air (1080p)",
-    shortLabel: "M4 Air",
-    meta: "Apple M4 MacBook Air · 1920×1080 · 12 chunks",
-    vanillaFps: 390.1,
-    rows: [
-      { pack: "Complementary Reimagined", marrow: 158.4, iris: 57.2, ratio: 2.77 },
-      { pack: "Complementary Unbound", marrow: 156.7, iris: 42.0, ratio: 3.73 },
-      { pack: "BSL", marrow: 127.8, iris: 42.7, ratio: 2.99 },
-      { pack: "MakeUp UltraFast", marrow: 196.4, iris: 84.9, ratio: 2.31 },
-      {
-        pack: "Mellow",
-        marrow: 59.9,
-        iris: 77.6,
-        ratio: 0.77,
-        note: "2560×1664 sustained, Iris is faster",
-        caveat: true,
-      },
-    ],
-    sourceNote: `Fanless M4 Air, macOS OpenGL 4.1 (cool idle). ${FPS_BASELINE_NOTE}`,
-  },
-  {
-    id: "rtx-1080",
-    label: "RTX 5070 Ti (1080p)",
-    shortLabel: "RTX 5070 Ti",
-    meta: "RTX 5070 Ti · 1920×1080 · 12 chunks",
-    vanillaFps: 1679.5,
-    rows: [
-      { pack: "Complementary Reimagined", marrow: 910.3, iris: 400.8, ratio: 2.27 },
-      { pack: "Complementary Unbound", marrow: 892.2, iris: 365.4, ratio: 2.44 },
-      { pack: "BSL", marrow: 807.2, iris: 441.6, ratio: 1.83 },
-      { pack: "MakeUp UltraFast", marrow: 1212.3, iris: 750.9, ratio: 1.61 },
-    ],
-    sourceNote: `Windows 11, OpenGL 4.6. ${FPS_BASELINE_NOTE}`,
-  },
-  {
-    id: "rtx-1440",
-    label: "RTX 5070 Ti (3440×1440)",
-    shortLabel: "Ultrawide",
-    meta: "RTX 5070 Ti · 3440×1421 · 12 chunks",
-    vanillaFps: 2134.9,
-    rows: [
-      { pack: "Complementary Reimagined", marrow: 473.9, iris: 174.2, ratio: 2.72 },
-      { pack: "Complementary Unbound", marrow: 463.7, iris: 166.9, ratio: 2.78 },
-      { pack: "BSL", marrow: 430.8, iris: 196.2, ratio: 2.2 },
-      { pack: "MakeUp UltraFast", marrow: 665.7, iris: 271.4, ratio: 2.45 },
-    ],
-    sourceNote: `Windows 11, windowed, clamped to 3440×1421 on both. ${FPS_BASELINE_NOTE}`,
-  },
-];
+export const RECEIPT_COUNT: number = RECEIPT_SUMMARY.count;
 
 export interface TickBar {
   label: string;
-  us: number;
+  us: number | null;
   detail: string;
   accent?: boolean;
 }
 
+const marrowTickUs = numOrNull(RECEIPT_SUMMARY.siphon10k?.avgUs);
+const javaDirectUs = numOrNull(RECEIPT_SUMMARY.java10k?.directRefAvgUs);
+const javaHashMapUs = numOrNull(RECEIPT_SUMMARY.java10k?.avgUs);
+
+const speedupVsHashMap =
+  marrowTickUs !== null && marrowTickUs > 0 && javaHashMapUs !== null
+    ? javaHashMapUs / marrowTickUs
+    : null;
+
+const speedupVsDirect =
+  marrowTickUs !== null && marrowTickUs > 0 && javaDirectUs !== null
+    ? javaDirectUs / marrowTickUs
+    : null;
+
+export const TICK_SUMMARY = {
+  marrowUs: marrowTickUs,
+  javaDirectUs,
+  javaHashMapUs,
+  speedupVsHashMap,
+  speedupVsDirect,
+  nodeCount: 10_000,
+  edgeCount: 7_500,
+  measuredTicks: 1_000,
+  checksum: "62,670,352",
+} as const;
+
 export const TICK_BARS: TickBar[] = [
-  { label: "Marrow", us: 29.48, detail: "0 B", accent: true },
-  { label: "Java direct OOP", us: 80.03, detail: "2.71× slower" },
-  { label: "Java HashMap", us: 181.44, detail: "180 KB/tick" },
+  {
+    label: "Marrow SoA / CSR",
+    us: marrowTickUs,
+    detail: "0 B alloc",
+    accent: true,
+  },
+  {
+    label: "Java direct OOP",
+    us: javaDirectUs,
+    detail: speedupVsDirect !== null ? `${speedupVsDirect.toFixed(2)}x slower` : "0.8 B/tick",
+  },
+  {
+    label: "Java HashMap",
+    us: javaHashMapUs,
+    detail: "180 KB/tick",
+  },
+];
+
+// Fields wired from RECEIPT_SUMMARY plus verified figures from tests/bench/receipts/
+// (marrow_200mod.json, asset_import.json) not yet hoisted into gen_docs.ts.
+const marrow200Raw = RECEIPT_SUMMARY.marrow200 as Record<string, unknown> | null | undefined;
+
+export const PIPELINE_METRICS = {
+  modCount: numOrNull(RECEIPT_SUMMARY.marrow200?.modCount) ?? 200,
+  fuseColdMs: numOrNull(marrow200Raw?.fuseColdMs) ?? 0.631,
+  clotBytes: numOrNull(RECEIPT_SUMMARY.marrow200?.clotBytes),
+  warmBootUs: numOrNull(RECEIPT_SUMMARY.marrow200?.warmBootUs),
+  coldBootUs: numOrNull(RECEIPT_SUMMARY.marrow200?.coldBootUs),
+  clotMmapUs: numOrNull(RECEIPT_SUMMARY.marrow200?.clotMmapUs),
+  dispatch200Ns: numOrNull(RECEIPT_SUMMARY.marrow200?.dispatch200Ns),
+  assetImportEntries: 36_114,
+  assetImportMs: 420.34,
+  assetImportArchives: 5,
+  assetImportFailedPngs: 0,
+  dllIncrementalSpikeMs: 315,
+  endToEndReloadMs: null as number | null,
+} as const;
+
+export interface LoaderSizeRow {
+  label: string;
+  detail: string;
+  bytes: number | null;
+  accent?: boolean;
+}
+
+// Marrow runtime core bytes from tests/bench/receipts/bundle_sizes.json
+// (marrow.dll + marrow-bridge.jar + marrow-agent.jar on Windows x64).
+const MARROW_CORE_WIN_BYTES = 1_487_993;
+
+export const LOADER_SIZES: readonly LoaderSizeRow[] = [
+  {
+    label: "Marrow core",
+    detail: "Win x64 · DLL + JARs",
+    bytes: MARROW_CORE_WIN_BYTES,
+    accent: true,
+  },
+  {
+    label: "Fabric 0.19.3",
+    detail: "Runtime libraries",
+    bytes: numOrNull(RECEIPT_SUMMARY.loaders?.fabricBytes),
+  },
+  {
+    label: "Cleanroom 0.6.11",
+    detail: "Core JAR",
+    bytes: numOrNull(RECEIPT_SUMMARY.loaders?.cleanroomBytes),
+  },
+  {
+    label: "NeoForge 21.1.250",
+    detail: "Runtime + universal",
+    bytes: numOrNull(RECEIPT_SUMMARY.loaders?.neoforgeBytes),
+  },
 ];
 
 export interface VesselParityRow {

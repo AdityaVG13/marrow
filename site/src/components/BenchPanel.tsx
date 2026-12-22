@@ -1,188 +1,63 @@
-import { useState } from "react";
-import { FPS_GROUPS, TICK_BARS, VESSEL_PARITY_ROWS } from "../data/benchmarks";
+import {
+  LOADER_SIZES,
+  PIPELINE_METRICS,
+  RECEIPT_COUNT,
+  TICK_BARS,
+  TICK_SUMMARY,
+  VESSEL_PARITY_ROWS,
+} from "../data/benchmarks";
+import { StatusTag } from "./Primitives";
 import { VesselParityStrip } from "./VesselParityStrip";
 
-function fmtFps(v: number): string {
-  return v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+function fmtUs(v: number | null): string {
+  if (v === null) return "Pending";
+  return `${v.toFixed(2)} µs`;
 }
 
-function fmtRatio(v: number): string {
-  return `${v.toFixed(2)}×`;
+function fmtUsAsMs(v: number | null): string {
+  if (v === null) return "Pending";
+  if (v >= 1000) return `${(v / 1000).toFixed(2)} ms`;
+  return `${v.toFixed(1)} µs`;
 }
 
-const PACK_DISPLAY_NAMES: Record<string, string> = {
-  BSL: "BSL Shaders",
-  Solas: "Solas Shader",
-};
+function fmtKib(bytes: number | null): string {
+  if (bytes === null) return "Pending";
+  return `${(bytes / 1024).toFixed(1)} KiB`;
+}
 
-function displayPackName(pack: string): string {
-  return PACK_DISPLAY_NAMES[pack] ?? pack;
+function fmtMib(bytes: number | null): string {
+  if (bytes === null) return "Pending";
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
 export function BenchPanel() {
-  const [groupId, setGroupId] = useState(FPS_GROUPS[0].id);
-  const [selectedPack, setSelectedPack] = useState("Complementary Reimagined");
-
-  const group = FPS_GROUPS.find((g) => g.id === groupId) ?? FPS_GROUPS[0];
-  const activeRow = group.rows.find((r) => r.pack === selectedPack) ?? group.rows[0];
-  const maxFps = Math.max(...group.rows.flatMap((r) => [r.marrow, r.iris]));
-  const maxTickUs = Math.max(...TICK_BARS.map((b) => b.us));
-  const maxRows = Math.max(...FPS_GROUPS.map((g) => g.rows.length));
-  const padCount = Math.max(0, maxRows - group.rows.length);
-
-  const onSelectGroup = (id: string) => {
-    setGroupId(id);
-    const next = FPS_GROUPS.find((g) => g.id === id);
-    if (next && !next.rows.some((r) => r.pack === selectedPack)) {
-      setSelectedPack(next.rows[0].pack);
-    }
-  };
+  const numericTicks = TICK_BARS.map((b) => b.us ?? 0);
+  const maxTickUs = Math.max(1, ...numericTicks);
+  const numericSizes = LOADER_SIZES.map((s) => s.bytes ?? 0);
+  const maxLoaderBytes = Math.max(1, ...numericSizes);
 
   return (
     <div className="bench-layout">
-      <article className="bench-card bench-hero">
-        <div className="bench-card-top">
-          <span className="bench-kicker">Frame rate · Prior Bloodstream 1.21.1 baseline</span>
-          <div className="whispers bench-hw-tabs" role="group" aria-label="Hardware">
-            {FPS_GROUPS.map((g) => (
-              <button
-                key={g.id}
-                type="button"
-                className="whisper"
-                aria-pressed={group.id === g.id}
-                data-active={group.id === g.id}
-                onClick={() => onSelectGroup(g.id)}
-              >
-                {g.shortLabel}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <div className="bench-hero-body">
-          <div className="bench-hero-lead">
-            <div className="bench-hero-stack">
-              <div className={`bench-big tnum ${activeRow.caveat ? "is-warn" : ""}`}>
-                <span>{fmtRatio(activeRow.ratio)}</span>
-                <span className="bench-big-unit">{activeRow.caveat ? "vs Iris" : "faster"}</span>
-              </div>
-
-              <div className="bench-hero-pack">
-                <strong className="bench-pack-title">{displayPackName(activeRow.pack)}</strong>
-                <p className="bench-fps-line tnum">
-                  <span className="is-strong">{fmtFps(activeRow.marrow)} FPS</span>
-                  <span className="bench-fps-sep">vs</span>
-                  <span className="is-muted">{fmtFps(activeRow.iris)} FPS</span>
-                  <span className="bench-fps-sep">on Iris</span>
-                </p>
-                <p className={`bench-pack-note ${activeRow.note ? "" : "is-empty"}`} aria-hidden={!activeRow.note || undefined}>
-                  {activeRow.note ?? "\u00A0"}
-                </p>
-              </div>
-            </div>
-
-            <div style={{ display: "grid", minWidth: 0 }}>
-              {FPS_GROUPS.map((g) => {
-                const isActive = g.id === group.id;
-                return (
-                  <p
-                    key={g.id}
-                    className="bench-card-foot"
-                    aria-hidden={!isActive || undefined}
-                    style={{
-                      gridArea: "1 / 1",
-                      minWidth: 0,
-                      alignSelf: "end",
-                      visibility: isActive ? "visible" : "hidden",
-                      pointerEvents: isActive ? undefined : "none",
-                      userSelect: isActive ? undefined : "none",
-                    }}
-                  >
-                    {g.meta}
-                    <br />
-                    {g.sourceNote}
-                  </p>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="bench-bars-col">
-            <div className="bench-legend" aria-hidden="true">
-              <span className="bench-legend-item">
-                <i className="bench-dot is-accent" />
-                Bloodstream
-              </span>
-              <span className="bench-legend-item">
-                <i className="bench-dot" />
-                Iris
-              </span>
-            </div>
-
-            <div className="bench-bar-list" role="listbox" aria-label="Shader packs (Bloodstream vs Iris)">
-              {group.rows.map((row) => {
-                const isSelected = row.pack === activeRow.pack;
-                const marrowPct = Math.max(3, (row.marrow / maxFps) * 100);
-                const irisPct = Math.max(3, (row.iris / maxFps) * 100);
-                return (
-                  <button
-                    key={row.pack}
-                    type="button"
-                    role="option"
-                    aria-selected={isSelected}
-                    className={`bench-bar-row ${isSelected ? "is-selected" : ""} ${row.caveat ? "is-caveat" : ""}`}
-                    onClick={() => setSelectedPack(row.pack)}
-                  >
-                    <div className="bench-bar-head">
-                      <span className="bench-bar-name">
-                        {displayPackName(row.pack)}
-                        {row.caveat && <span className="bench-bar-sub">2560×1664</span>}
-                      </span>
-                      <span className="bench-bar-vals tnum">
-                        <span className={`bench-col-num ${row.caveat ? "is-warn" : "is-strong"}`}>
-                          {fmtFps(row.marrow)}
-                        </span>
-                        <span className="bench-col-slash">/</span>
-                        <span className="bench-col-num is-muted">{fmtFps(row.iris)}</span>
-                        <span className={`bench-col-ratio ${row.caveat ? "is-warn" : "is-accent"}`}>
-                          {fmtRatio(row.ratio)}
-                        </span>
-                      </span>
-                    </div>
-                    <div className="bench-tracks" aria-hidden="true">
-                      <div className="bench-rail">
-                        <div
-                          className={`bench-fill ${row.caveat ? "is-warn" : "is-accent"}`}
-                          style={{ width: `${marrowPct.toFixed(1)}%` }}
-                        />
-                      </div>
-                      <div className="bench-rail">
-                        <div className="bench-fill is-base" style={{ width: `${irisPct.toFixed(1)}%` }} />
-                      </div>
-                    </div>
-                  </button>
-                );
-              })}
-              {Array.from({ length: padCount }, (_, i) => (
-                <div key={`pad-${i}`} className="bench-bar-row bench-bar-spacer" aria-hidden="true">
-                  <div className="bench-bar-head"><span>\u00A0</span></div>
-                  <div className="bench-tracks"><div className="bench-rail" /><div className="bench-rail" /></div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      </article>
-
       <div className="bench-grid">
         <article className="bench-card">
-          <span className="bench-kicker">10,000-machine tick</span>
+          <div className="bench-card-top bench-card-top-tight">
+            <span className="bench-kicker">10,000-machine tick</span>
+            <StatusTag tone="ok">Measured</StatusTag>
+          </div>
           <div className="bench-stat tnum">
-            <span>6.15×</span>
-            <span className="bench-stat-unit">faster</span>
+            {TICK_SUMMARY.speedupVsHashMap !== null ? (
+              <>
+                <span>{TICK_SUMMARY.speedupVsHashMap.toFixed(2)}×</span>
+                <span className="bench-stat-unit">vs Java HashMap</span>
+              </>
+            ) : (
+              <span className="is-pending">Pending</span>
+            )}
           </div>
           <p className="bench-card-desc">
-            Same 7,500-edge graph, bit-exact results. Zero heap allocations and zero GC pauses.
+            Same {TICK_SUMMARY.edgeCount.toLocaleString("en-US")}-edge graph, bit-exact checksum (
+            {TICK_SUMMARY.checksum}) over {TICK_SUMMARY.measuredTicks.toLocaleString("en-US")} ticks.
+            Zero heap allocations. Standalone microbenchmark, not full-world FPS.
           </p>
 
           <div className="bench-viz bench-mini-bars">
@@ -193,68 +68,136 @@ export function BenchPanel() {
                     <span className={bar.accent ? "is-strong" : "is-muted"}>{bar.label}</span>
                     <span className="bench-mini-meta">{bar.detail}</span>
                   </span>
-                  <span className={`tnum ${bar.accent ? "is-strong" : "is-muted"}`}>{bar.us.toFixed(1)} µs</span>
+                  <span className={`tnum ${bar.us === null ? "is-pending" : bar.accent ? "is-strong" : "is-muted"}`}>
+                    {fmtUs(bar.us)}
+                  </span>
                 </div>
                 <div className="bench-rail" aria-hidden="true">
                   <div
                     className={`bench-fill ${bar.accent ? "is-accent" : "is-base"}`}
-                    style={{ width: `${Math.max(4, (bar.us / maxTickUs) * 100).toFixed(1)}%` }}
+                    style={{ width: bar.us !== null ? `${Math.max(4, (bar.us / maxTickUs) * 100).toFixed(1)}%` : "0%" }}
                   />
                 </div>
               </div>
             ))}
           </div>
 
-          <p className="bench-card-foot">OpenJDK 25 · Lower is better · Measured on Marrow</p>
+          <p className="bench-card-foot">marrow_200mod.json · java_blockentity_10k.json · OpenJDK 25 · Lower is better</p>
         </article>
 
         <article className="bench-card">
-          <span className="bench-kicker">macOS shader support</span>
-          <div className="bench-stat bench-stat-tight tnum">
-            <span>30</span>
-            <span className="bench-stat-unit">/ 30</span>
+          <div className="bench-card-top bench-card-top-tight">
+            <span className="bench-kicker">Offline fuse &amp; asset import</span>
+            <StatusTag tone="ok">Measured</StatusTag>
+          </div>
+          <div className="bench-stat tnum">
+            <span>{PIPELINE_METRICS.fuseColdMs.toFixed(3)}</span>
+            <span className="bench-stat-unit">ms cold fuse median</span>
           </div>
           <p className="bench-card-desc">
-            All 30 top shader packs ran on Bloodstream (Apple Silicon OpenGL 4.1), vs 15 of 30 on Iris.
+            Packs {PIPELINE_METRICS.modCount} synthetic manifests into one BLAKE3-verified .clot offline.
+            Does not compile code, boot a JVM, or measure Minecraft launch time.
           </p>
 
-          <div className="bench-viz bench-slots" aria-label="30 of 30 packs run on Bloodstream versus 15 of 30 on Iris">
-            <div className="bench-slot-group">
-              <div className="bench-mini-head">
-                <span className="is-strong">Bloodstream</span>
-                <span className="tnum is-strong">30 / 30</span>
-              </div>
-              <div className="bench-pips" aria-hidden="true">
-                {Array.from({ length: 30 }, (_, i) => (
-                  <span key={i} className="bench-pip is-accent" />
-                ))}
-              </div>
+          <dl className="bench-kv">
+            <div className="bench-kv-row">
+              <dt>
+                <span>Packed .clot</span>
+                <span className="bench-mini-meta">{PIPELINE_METRICS.modCount} synthetic mods</span>
+              </dt>
+              <dd className="tnum">{fmtKib(PIPELINE_METRICS.clotBytes)}</dd>
             </div>
-            <div className="bench-slot-group">
-              <div className="bench-mini-head">
-                <span className="is-muted">Iris</span>
-                <span className="tnum is-muted">15 / 30</span>
-              </div>
-              <div className="bench-pips" aria-hidden="true">
-                {Array.from({ length: 30 }, (_, i) => (
-                  <span key={i} className={`bench-pip ${i < 15 ? "is-base" : ""}`} />
-                ))}
-              </div>
+            <div className="bench-kv-row">
+              <dt>
+                <span>Warm .clot load</span>
+                <span className="bench-mini-meta">mmap + header</span>
+              </dt>
+              <dd className="tnum">{fmtUsAsMs(PIPELINE_METRICS.warmBootUs)}</dd>
             </div>
-          </div>
+            <div className="bench-kv-row">
+              <dt>
+                <span>Cold .clot load</span>
+                <span className="bench-mini-meta">mmap + BLAKE3</span>
+              </dt>
+              <dd className="tnum">{fmtUsAsMs(PIPELINE_METRICS.coldBootUs)}</dd>
+            </div>
+            <div className="bench-kv-row">
+              <dt>
+                <span>Asset import</span>
+                <span className="bench-mini-meta">{PIPELINE_METRICS.assetImportArchives} ZIPs · {PIPELINE_METRICS.assetImportFailedPngs} failed PNGs</span>
+              </dt>
+              <dd className="tnum">
+                {PIPELINE_METRICS.assetImportEntries.toLocaleString("en-US")} in {PIPELINE_METRICS.assetImportMs.toFixed(2)} ms
+              </dd>
+            </div>
+            <div className="bench-kv-row">
+              <dt>
+                <span>Incremental --cdylib</span>
+                <span className="bench-mini-meta">compile-only spike</span>
+              </dt>
+              <dd className="tnum">{PIPELINE_METRICS.dllIncrementalSpikeMs} ms</dd>
+            </div>
+            <div className="bench-kv-row">
+              <dt>
+                <span>End-to-end reload</span>
+                <span className="bench-mini-meta">watch to live swap</span>
+              </dt>
+              <dd className="is-pending">Pending</dd>
+            </div>
+          </dl>
 
-          <p className="bench-card-foot">Apple M4 MacBook Air · Prior Bloodstream 1.21.1 baseline</p>
+          <p className="bench-card-foot">
+            RECEIPT_SUMMARY ({RECEIPT_COUNT} receipts) · asset_import.json · Win 11 x64
+          </p>
         </article>
       </div>
 
-      <VesselParityStrip rows={VESSEL_PARITY_ROWS} />
+      <article className="bench-card bench-compact-card">
+        <div className="bench-card-top bench-card-top-tight">
+          <span className="bench-kicker">Core runtime size</span>
+          <span className="bench-parity-meta">Bytes on disk · Excludes Minecraft and modpacks</span>
+        </div>
+        <div className="bench-size-grid">
+          {LOADER_SIZES.map((row) => (
+            <div key={row.label} className="bench-mini-row">
+              <div className="bench-mini-head">
+                <span className={row.accent ? "is-strong" : "is-muted"}>{row.label}</span>
+                <span className={`tnum ${row.bytes === null ? "is-pending" : row.accent ? "is-strong" : "is-muted"}`}>
+                  {fmtMib(row.bytes)}
+                </span>
+              </div>
+              <div className="bench-rail" aria-hidden="true">
+                <div
+                  className={`bench-fill ${row.accent ? "is-accent" : "is-base"}`}
+                  style={{ width: row.bytes !== null ? `${Math.max(4, (row.bytes / maxLoaderBytes) * 100).toFixed(1)}%` : "0%" }}
+                />
+              </div>
+              <span className="bench-mini-meta">{row.detail}</span>
+            </div>
+          ))}
+        </div>
+      </article>
+
+      <article className="bench-card bench-vessel-card" id="vessel">
+        <div className="bench-card-top bench-card-top-tight">
+          <div className="bench-vessel-title">
+            <h3 className="bench-subhead">Vessel performance suite</h3>
+            <StatusTag tone="warn">In active build</StatusTag>
+          </div>
+          <span className="bench-parity-meta">Separate from Bloodstream</span>
+        </div>
+        <p className="bench-card-desc bench-vessel-desc">
+          Planned native performance modules for terrain meshing, draw batching, HUD caching, occlusion culling,
+          and memory deduplication. Standalone 3-machine benchmarks across Adais, Blade, and MacBook Air are pending.
+        </p>
+        <VesselParityStrip rows={VESSEL_PARITY_ROWS} />
+      </article>
 
       <p className="bench-footnote">
-        Frame rate numbers are from the prior Bloodstream 1.21.1 baseline (same NeoForge 1.21.1 + Sodium,
-        ImmediatelyFast, FerriteCore, and ModernFix stack; blood_bench, rd=12), not standalone Marrow without Sodium.
-        The 30-pack macOS test is from that same prior Bloodstream 1.21.1 stack. Standalone Marrow + native
-        performance-mod A/B parity benchmarks are next. Startup and reload comparisons stay hidden until measured
-        side by side on the same modpack.
+        Platform receipts: 1.21.1 and 26.1.2 standalone runtimes are live; 1.7.10 vanilla title-screen boot is
+        verified live (GL and full parity in progress); macOS arm64 native library size receipt is pending.
+        Legacy NeoForge + Sodium Bloodstream vs. Iris FPS figures are excluded because Bloodstream's built-in
+        presets are single-pass LDR post-process filters, not deferred shaderpacks or Vessel measurements.
       </p>
     </div>
   );
