@@ -3523,37 +3523,90 @@ priv layer BabMockHttpClock(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>
     }
 }
 
+priv fn bab_mock_http_record(
+    st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u32,
+) -> Result<HttpResp, str> {
+    std.sync.Shared.with_mutex(st) { mut s =>
+        s.reqs.push(BabMockReq {
+            method: method.clone()
+            path: path.clone()
+            body: body.clone()
+            timeout_ms: timeout_ms
+        })
+        if s.next_idx >= s.replies.len() {
+            return .Err("unexpected extra request")
+        }
+        let idx: u64 = s.next_idx
+        s.next_idx += 1u64
+        if idx < s.delays_ms.len() {
+            s.now_ns = std.u64.saturating_add(s.now_ns, s.delays_ms[idx] * 1_000_000u64)
+        }
+        match s.replies[idx] {
+            .Ok(r) => {
+                let b: Vec<u8> = Vec.with_capacity<u8>(r.body.len())
+                let i: u64 = 0u64
+                while i < r.body.len() {
+                    b.push(r.body[i])
+                    i += 1u64
+                }
+                .Ok(HttpResp { status: r.status, body: move b })
+            },
+            .Err(e) => .Err(e.clone()),
+        }
+    }
+}
+
 priv layer BabMockAgentHttp(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>): BabAgentHttp {
     fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
+        bab_mock_http_record(st, method, path, body, timeout_ms)
+    }
+    fn wait_frames(frames: u32, max_wait_ms: u32, timeout_ms: u32) -> Result<HttpResp, str> {
+        let body: str = bab_wait_frames_body(frames, max_wait_ms, timeout_ms)
+        bab_mock_http_record(st, "POST", "/wait", body, timeout_ms)
+    }
+}
+
+priv layer BabMockAgentHttpTransport(st: std.sync.Shared<std.sync.Mutex<BabMockHttpState>>): BabAgentHttpTransport {
+    fn send(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
+        bab_mock_http_record(st, method, path, body, timeout_ms)
+    }
+}
+
+priv struct BabStepClockState {
+    pub samples_ns: Vec<u64>
+    pub next_idx: u64
+}
+
+priv fn bab_step_clock_new(move samples_ns: Vec<u64>) -> std.sync.Shared<std.sync.Mutex<BabStepClockState>> {
+    std.sync.Shared.new_mutex<BabStepClockState>(BabStepClockState {
+        samples_ns: move samples_ns
+        next_idx: 0u64
+    })
+}
+
+priv layer BabStepClock(st: std.sync.Shared<std.sync.Mutex<BabStepClockState>>): std.sys.Clock {
+    fn now() -> u64 {
         std.sync.Shared.with_mutex(st) { mut s =>
-            s.reqs.push(BabMockReq {
-                method: method.clone()
-                path: path.clone()
-                body: body.clone()
-                timeout_ms: timeout_ms
-            })
-            if s.next_idx >= s.replies.len() {
-                return .Err("unexpected extra request")
-            }
-            let idx: u64 = s.next_idx
-            s.next_idx += 1u64
-            if idx < s.delays_ms.len() {
-                s.now_ns = std.u64.saturating_add(s.now_ns, s.delays_ms[idx] * 1_000_000u64)
-            }
-            match s.replies[idx] {
-                .Ok(r) => {
-                    let b: Vec<u8> = Vec.with_capacity<u8>(r.body.len())
-                    let i: u64 = 0u64
-                    while i < r.body.len() {
-                        b.push(r.body[i])
-                        i += 1u64
-                    }
-                    .Ok(HttpResp { status: r.status, body: move b })
-                },
-                .Err(e) => .Err(e.clone()),
+            if s.samples_ns.len() == 0u64 {
+                0u64
+            } else if s.next_idx < s.samples_ns.len() {
+                let v: u64 = s.samples_ns[s.next_idx]
+                s.next_idx += 1u64
+                v
+            } else {
+                s.samples_ns[s.samples_ns.len() - 1u64]
             }
         }
     }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(_d: std.time.Duration) { () }
 }
 
 priv const BAB_MOCK_FAR_DEADLINE_NS: u64 = 1_000_000_000_000u64
@@ -3840,6 +3893,186 @@ test "bench_ab_marrow_hide_hud_enforces_trial_deadline" {
     provide { sys.SysC, BabMockHttpClock(s_live_clk) } {
         provide { BabLiveAgentHttp(0u32, "tok", 11_000_000_000u64) } {
             match BabAgentHttp.request("POST", "/wait", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("POST /wait") && e.contains("deadline"),
+            }
+            match BabAgentHttp.wait_frames(BAB_HIDE_HUD_WAIT_FRAMES, BAB_HIDE_HUD_WAIT_TIMEOUT_MS, 20000u32) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("POST /wait") && e.contains("deadline"),
+            }
+        }
+    }
+}
+
+priv fn bab_assert_wait_req_bounded(req: BabMockReq, exp_frames: u64, exp_server_ms: u64, exp_http_ms: u32) {
+    assert req.method == "POST" && req.path == "/wait"
+    assert req.timeout_ms == exp_http_ms
+    let raw: [u8] = req.body
+    let cur: std.json.Cursor = std.json.Cursor.new(raw)
+    assert bab_cur_opt_u64(cur, "frames") == .Some(exp_frames)
+    let ser_ms: u64 = match bab_cur_opt_u64(cur, "timeout_ms") {
+        .Some(v) => v,
+        .None => {
+            assert false
+            0u64
+        },
+    }
+    assert ser_ms == exp_server_ms
+    assert ser_ms <= req.timeout_ms.to_u64()
+}
+
+test "bench_ab_marrow_wait_timeout_matches_deadline_clamp" {
+    // 1. Clock advances from 1000ms to 350ms remaining between entry and dispatch.
+    let s1 = bab_mock_http_new([bab_mock_resp_ok(200u32, "{\"ok\":true}")])
+    defer std.sync.Shared.release_mutex(move s1)
+    let c1 = bab_step_clock_new([
+        10_000_000_000u64,
+        10_650_000_000u64,
+        10_700_000_000u64,
+        10_700_000_000u64,
+    ])
+    defer std.sync.Shared.release_mutex(move c1)
+    provide { BabMockAgentHttpTransport(s1), BabStepClock(c1) } {
+        provide { BabDeadlineAgentHttp(11_000_000_000u64) } {
+            assert bab_marrow_wait_hud_frames(11_000_000_000u64) is .Ok
+        }
+    }
+    let q1: Vec<BabMockReq> = bab_mock_http_reqs(s1)
+    assert q1.len() == 1u64
+    bab_assert_wait_req_bounded(q1[0u64], 2u64, 350u64, 350u32)
+
+    // 2. Clock crosses below the 15s wait cap between entry (18s left) and dispatch (12s left).
+    let s2 = bab_mock_http_new([bab_mock_resp_ok(200u32, "{\"ok\":true}")])
+    defer std.sync.Shared.release_mutex(move s2)
+    let c2 = bab_step_clock_new([
+        12_000_000_000u64,
+        18_000_000_000u64,
+        18_500_000_000u64,
+        18_500_000_000u64,
+    ])
+    defer std.sync.Shared.release_mutex(move c2)
+    provide { BabMockAgentHttpTransport(s2), BabStepClock(c2) } {
+        provide { BabDeadlineAgentHttp(30_000_000_000u64) } {
+            assert bab_marrow_wait_hud_frames(30_000_000_000u64) is .Ok
+        }
+    }
+    let q2: Vec<BabMockReq> = bab_mock_http_reqs(s2)
+    assert q2.len() == 1u64
+    bab_assert_wait_req_bounded(q2[0u64], 2u64, 12_000u64, 12_000u32)
+
+    // 3. Clock stays above the 15s wait cap after advancing (40s left -> 17.5s left), preserving 15s cap.
+    let s3 = bab_mock_http_new([bab_mock_resp_ok(200u32, "{\"ok\":true}")])
+    defer std.sync.Shared.release_mutex(move s3)
+    let c3 = bab_step_clock_new([
+        10_000_000_000u64,
+        32_500_000_000u64,
+        32_600_000_000u64,
+        32_600_000_000u64,
+    ])
+    defer std.sync.Shared.release_mutex(move c3)
+    provide { BabMockAgentHttpTransport(s3), BabStepClock(c3) } {
+        provide { BabDeadlineAgentHttp(50_000_000_000u64) } {
+            assert bab_marrow_wait_hud_frames(50_000_000_000u64) is .Ok
+        }
+    }
+    let q3: Vec<BabMockReq> = bab_mock_http_reqs(s3)
+    assert q3.len() == 1u64
+    assert q3[0u64].body == BAB_HIDE_HUD_WAIT_BODY
+    bab_assert_wait_req_bounded(q3[0u64], 2u64, 15_000u64, 17_500u32)
+
+    // 4. Clock drops to 1ms at dispatch: both serialized timeout_ms and socket timeout clamp to 1ms.
+    let s4 = bab_mock_http_new([bab_mock_resp_ok(200u32, "{\"ok\":true}")])
+    defer std.sync.Shared.release_mutex(move s4)
+    let c4 = bab_step_clock_new([
+        10_000_000_000u64,
+        10_999_000_000u64,
+        10_999_000_000u64,
+        10_999_000_000u64,
+    ])
+    defer std.sync.Shared.release_mutex(move c4)
+    provide { BabMockAgentHttpTransport(s4), BabStepClock(c4) } {
+        provide { BabDeadlineAgentHttp(11_000_000_000u64) } {
+            assert bab_marrow_wait_hud_frames(11_000_000_000u64) is .Ok
+        }
+    }
+    let q4: Vec<BabMockReq> = bab_mock_http_reqs(s4)
+    assert q4.len() == 1u64
+    bab_assert_wait_req_bounded(q4[0u64], 2u64, 1u64, 1u32)
+
+    // 5. Sub-millisecond remaining at dispatch rejects before sending anything.
+    let s5 = bab_mock_http_new([bab_mock_resp_ok(200u32, "{\"ok\":true}")])
+    defer std.sync.Shared.release_mutex(move s5)
+    let c5 = bab_step_clock_new([
+        10_000_000_000u64,
+        10_999_000_001u64,
+    ])
+    defer std.sync.Shared.release_mutex(move c5)
+    provide { BabMockAgentHttpTransport(s5), BabStepClock(c5) } {
+        provide { BabDeadlineAgentHttp(11_000_000_000u64) } {
+            match bab_marrow_wait_hud_frames(11_000_000_000u64) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("POST /wait") && e.contains("deadline"),
+            }
+        }
+    }
+    assert bab_mock_http_reqs(s5).len() == 0u64
+
+    // 6. Direct raw POST /wait on BabDeadlineAgentHttp.request fails closed without sending.
+    let s6 = bab_mock_http_new([bab_mock_resp_ok(200u32, "{\"ok\":true}")])
+    defer std.sync.Shared.release_mutex(move s6)
+    let c6 = bab_step_clock_new([10_000_000_000u64])
+    defer std.sync.Shared.release_mutex(move c6)
+    provide { BabMockAgentHttpTransport(s6), BabStepClock(c6) } {
+        provide { BabDeadlineAgentHttp(11_000_000_000u64) } {
+            match BabAgentHttp.request("POST", "/wait", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("POST /wait") && e.contains("wait_frames"),
+            }
+            match BabAgentHttp.request("POST", "/wait?x=1", BAB_HIDE_HUD_WAIT_BODY, 20000u32) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e.contains("POST /wait") && e.contains("wait_frames"),
+            }
+        }
+    }
+    assert bab_mock_http_reqs(s6).len() == 0u64
+
+    // 7. Full bab_marrow_apply_hide_hud flow re-clamps POST /wait body when clock slips mid-call.
+    let s7 = bab_mock_http_new([
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"ok\":true}"),
+        bab_mock_resp_ok(200u32, "{\"hud_hidden\":true}"),
+    ])
+    defer std.sync.Shared.release_mutex(move s7)
+    let c7 = bab_step_clock_new([
+        // GET /state (entry, dispatch, post-send, post-expect)
+        10_000_000_000u64, 10_000_000_000u64, 10_000_000_000u64, 10_000_000_000u64,
+        // POST /config (entry, dispatch, post-send, post-expect)
+        10_000_000_000u64, 10_000_000_000u64, 10_000_000_000u64, 10_000_000_000u64,
+        // POST /wait (entry sees 1000ms left; dispatch sees 250ms left)
+        10_000_000_000u64, 10_750_000_000u64, 10_800_000_000u64, 10_800_000_000u64,
+        // GET /state (entry, dispatch, post-send, post-expect)
+        10_800_000_000u64, 10_800_000_000u64, 10_800_000_000u64, 10_800_000_000u64,
+    ])
+    defer std.sync.Shared.release_mutex(move c7)
+    provide { BabMockAgentHttpTransport(s7), BabStepClock(c7) } {
+        provide { BabDeadlineAgentHttp(11_000_000_000u64) } {
+            assert bab_marrow_apply_hide_hud(true, 4u32, 11_000_000_000u64) == .Ok(true)
+        }
+    }
+    let q7: Vec<BabMockReq> = bab_mock_http_reqs(s7)
+    assert q7.len() == 4u64
+    bab_assert_wait_req_bounded(q7[2u64], 2u64, 250u64, 250u32)
+
+    // 8. BabLiveAgentHttp rejects before touching SysC when deadline expires between entry and dispatch.
+    let c8 = bab_step_clock_new([
+        10_000_000_000u64,
+        11_000_000_000u64,
+    ])
+    defer std.sync.Shared.release_mutex(move c8)
+    provide { sys.SysC, BabStepClock(c8) } {
+        provide { BabLiveAgentHttp(0u32, "tok", 11_000_000_000u64) } {
+            match bab_marrow_wait_hud_frames(11_000_000_000u64) {
                 .Ok(_) => assert false,
                 .Err(e) => assert e.contains("POST /wait") && e.contains("deadline"),
             }

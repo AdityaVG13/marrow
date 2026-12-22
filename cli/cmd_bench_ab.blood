@@ -8569,6 +8569,7 @@ priv fn bab_scale_hint(plan: BenchAbLaunchPlan) -> str {
 }
 
 priv const BAB_HIDE_HUD_WAIT_ATTEMPTS: u32 = 20u32
+priv const BAB_HIDE_HUD_WAIT_FRAMES: u32 = 2u32
 priv const BAB_HIDE_HUD_WAIT_TIMEOUT_MS: u32 = 15000u32
 priv const BAB_HIDE_HUD_REQ_TIMEOUT_MS: u32 = 20000u32
 priv const BAB_HIDE_HUD_STATE_TIMEOUT_MS: u32 = 15000u32
@@ -8588,38 +8589,106 @@ priv fn bab_cap_timeout_to_deadline(requested_ms: u32, now_ns: u64, deadline_ns:
     .Some(cap_u64.to_u32())
 }
 
-priv fn bab_hide_hud_wait_body(timeout_ms: u32) -> str {
-    let server_ms: u32 = if timeout_ms < BAB_HIDE_HUD_WAIT_TIMEOUT_MS {
-        timeout_ms
+priv fn bab_wait_frames_body(frames: u32, max_wait_ms: u32, http_timeout_ms: u32) -> str {
+    let server_ms: u32 = if http_timeout_ms < max_wait_ms {
+        http_timeout_ms
     } else {
-        BAB_HIDE_HUD_WAIT_TIMEOUT_MS
+        max_wait_ms
     }
-    if server_ms == BAB_HIDE_HUD_WAIT_TIMEOUT_MS {
+    if frames == BAB_HIDE_HUD_WAIT_FRAMES && server_ms == BAB_HIDE_HUD_WAIT_TIMEOUT_MS {
         BAB_HIDE_HUD_WAIT_BODY
     } else {
-        "{\"frames\":2,\"timeout_ms\":${server_ms}}"
+        "{\"frames\":${frames},\"timeout_ms\":${server_ms}}"
     }
 }
 
 priv service BabAgentHttp {
     fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str>
+    fn wait_frames(frames: u32, max_wait_ms: u32, timeout_ms: u32) -> Result<HttpResp, str>
+}
+
+priv service BabAgentHttpTransport {
+    fn send(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str>
+}
+
+priv layer BabSysAgentHttpTransport(port: u32, token: str): BabAgentHttpTransport needs { sys.SysC } {
+    fn send(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
+        let ctrl: ControlInfo = ControlInfo { port: port, token: token.clone() }
+        bab_agent_http(ctrl, method, path, body, timeout_ms)
+    }
+}
+
+priv fn bab_is_wait_endpoint(method: str, path: str) -> bool {
+    method == "POST" && (path == "/wait" || path.starts_with("/wait?"))
+}
+
+priv fn bab_deadline_send_clamped(
+    deadline_ns: u64,
+    method: str,
+    path: str,
+    body: str,
+    eff_ms: u32,
+) -> Result<HttpResp, str> needs { BabAgentHttpTransport, std.sys.Clock } {
+    match BabAgentHttpTransport.send(method, path, body, eff_ms) {
+        .Ok(resp) => {
+            if std.sys.Clock.now() >= deadline_ns {
+                .Err("trial deadline exceeded during ${method} ${path}")
+            } else {
+                .Ok(move resp)
+            }
+        },
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn bab_deadline_request(
+    deadline_ns: u64,
+    method: str,
+    path: str,
+    body: str,
+    timeout_ms: u32,
+) -> Result<HttpResp, str> needs { BabAgentHttpTransport, std.sys.Clock } {
+    let .Some(eff_ms) = bab_cap_timeout_to_deadline(timeout_ms, std.sys.Clock.now(), deadline_ns) else {
+        return .Err("trial deadline exceeded before ${method} ${path}")
+    }
+    if bab_is_wait_endpoint(method, path) {
+        return .Err("POST /wait must use BabAgentHttp.wait_frames so timeout_ms matches the clamped socket timeout")
+    }
+    bab_deadline_send_clamped(deadline_ns, method, path, body, eff_ms)
+}
+
+priv fn bab_deadline_wait_frames(
+    deadline_ns: u64,
+    frames: u32,
+    max_wait_ms: u32,
+    timeout_ms: u32,
+) -> Result<HttpResp, str> needs { BabAgentHttpTransport, std.sys.Clock } {
+    // Clamp once right before dispatch so serialized timeout_ms and socket timeout share one snapshot.
+    let .Some(eff_ms) = bab_cap_timeout_to_deadline(timeout_ms, std.sys.Clock.now(), deadline_ns) else {
+        return .Err("trial deadline exceeded before POST /wait")
+    }
+    let body: str = bab_wait_frames_body(frames, max_wait_ms, eff_ms)
+    bab_deadline_send_clamped(deadline_ns, "POST", "/wait", body, eff_ms)
+}
+
+priv layer BabDeadlineAgentHttp(deadline_ns: u64): BabAgentHttp needs { BabAgentHttpTransport, std.sys.Clock } {
+    fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
+        bab_deadline_request(deadline_ns, method, path, body, timeout_ms)
+    }
+    fn wait_frames(frames: u32, max_wait_ms: u32, timeout_ms: u32) -> Result<HttpResp, str> {
+        bab_deadline_wait_frames(deadline_ns, frames, max_wait_ms, timeout_ms)
+    }
 }
 
 priv layer BabLiveAgentHttp(port: u32, token: str, deadline_ns: u64): BabAgentHttp needs { sys.SysC, std.sys.Clock } {
     fn request(method: str, path: str, body: str, timeout_ms: u32) -> Result<HttpResp, str> {
-        let .Some(eff_ms) = bab_cap_timeout_to_deadline(timeout_ms, std.sys.Clock.now(), deadline_ns) else {
-            return .Err("trial deadline exceeded before ${method} ${path}")
+        provide { BabSysAgentHttpTransport(port, token.clone()) } {
+            bab_deadline_request(deadline_ns, method, path, body, timeout_ms)
         }
-        let ctrl: ControlInfo = ControlInfo { port: port, token: token.clone() }
-        match bab_agent_http(ctrl, method, path, body, eff_ms) {
-            .Ok(resp) => {
-                if std.sys.Clock.now() >= deadline_ns {
-                    .Err("trial deadline exceeded during ${method} ${path}")
-                } else {
-                    .Ok(move resp)
-                }
-            },
-            .Err(e) => .Err(move e),
+    }
+    fn wait_frames(frames: u32, max_wait_ms: u32, timeout_ms: u32) -> Result<HttpResp, str> {
+        provide { BabSysAgentHttpTransport(port, token.clone()) } {
+            bab_deadline_wait_frames(deadline_ns, frames, max_wait_ms, timeout_ms)
         }
     }
 }
@@ -8652,8 +8721,8 @@ priv fn bab_marrow_wait_hud_frames(deadline_ns: u64) -> Result<(), str> needs { 
     let .Some(eff_ms) = bab_cap_timeout_to_deadline(BAB_HIDE_HUD_REQ_TIMEOUT_MS, std.sys.Clock.now(), deadline_ns) else {
         return .Err("hide-hud setup failed at POST /wait: trial deadline exceeded")
     }
-    let body: str = bab_hide_hud_wait_body(eff_ms)
-    match BabAgentHttp.request("POST", "/wait", body, eff_ms) {
+    // Defer JSON timeout_ms serialization to wait_frames so any tighter deadline clamp updates both.
+    match BabAgentHttp.wait_frames(BAB_HIDE_HUD_WAIT_FRAMES, BAB_HIDE_HUD_WAIT_TIMEOUT_MS, eff_ms) {
         .Ok(resp) => {
             if resp.status != 200u32 {
                 .Err("hide-hud setup failed at POST /wait: HTTP ${resp.status}")
