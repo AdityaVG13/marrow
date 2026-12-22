@@ -1066,3 +1066,198 @@ test "sdk v2 composition primitives live ui consume helpers and role names" {
         assert json.contains("\"role\":\"region\"")
     })
 }
+
+priv fn inst48_rgba_at(raw: [u8], idx: u64) -> u32 {
+    let off: u64 = idx * UI_INSTANCE_48_BYTES + 24u64
+    (raw[off].to_u32() << 24u32)
+        | (raw[off + 1u64].to_u32() << 16u32)
+        | (raw[off + 2u64].to_u32() << 8u32)
+        | raw[off + 3u64].to_u32()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hot_is_hovered_with_popover(ctx: UiContext, r: marrow.Rect) -> bool {
+    is_hovered(ctx, r)
+}
+
+test "cross mod stable layer order in 40b and 48b streams and same frame popover hit test" {
+    let ctx: UiContext = UiContext.new()
+    let modal_r: marrow.Rect = marrow.rect(100.0f32, 60.0f32, 160.0f32, 120.0f32)
+    let overlap_r: marrow.Rect = marrow.rect(120.0f32, 90.0f32, 40.0f32, 20.0f32)
+    let outside_r: marrow.Rect = marrow.rect(10.0f32, 10.0f32, 40.0f32, 20.0f32)
+
+    // Frame 1 (no prior popover_rects): mod "jei" emits LAYER_POPOVER before mod "refinedstorage"
+    // emits overlapping LAYER_BASE and LAYER_BG widgets.
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 130.0f32, 100.0f32, true, true, 0.0f32)
+
+    set_owner_mod(mut ctx, "jei")
+    push_layer(mut ctx, LAYER_POPOVER)
+    let _: bool = panel(mut ctx, "jei.recipe.modal", "Crafting", modal_r)
+    let jei_btn_clicked: bool = button(mut ctx, "jei.recipe.action", "Craft", overlap_r)
+    assert jei_btn_clicked
+    let jei_stack: marrow.ItemView = marrow.ItemView {
+        id: "minecraft:oak_planks"
+        nbt_hash: 0u64
+        count: 4u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+    }
+    let _: SlotExEvent = slot_ex(mut ctx, "jei.recipe.out", jei_stack, overlap_r, 0u8)
+    pop_layer(mut ctx)
+
+    set_owner_mod(mut ctx, "refinedstorage")
+    assert !hot_is_hovered_with_popover(ctx, overlap_r)
+    assert !button(mut ctx, "grid.behind", "Behind", overlap_r)
+    let rs_sense: marrow.Interaction = sense(mut ctx, "grid.panel", marrow.UiRole.Panel, "Crafting Grid", overlap_r)
+    assert !rs_sense.hovered && !rs_sense.clicked && !rs_sense.held
+    let rs_stack: marrow.ItemView = marrow.ItemView {
+        id: "minecraft:cobblestone"
+        nbt_hash: 0u64
+        count: 64u32
+        max_damage: 0u32
+        damage: 0u32
+        cooldown01: 0.0f32
+        glint: false
+        is_fluid: false
+    }
+    let rs_slot: SlotExEvent = slot_ex(mut ctx, "grid.slot.0", rs_stack, overlap_r, 0u8)
+    assert !rs_slot.hovered && rs_slot.action == marrow.SlotAction.None
+    match hovered_ingredient(ctx) {
+        .Some(hv) => assert hv.id == "minecraft:oak_planks",
+        .None => assert false,
+    }
+    // LAYER_BG is also occluded on the same frame behind the earlier popover.
+    push_layer(mut ctx, LAYER_BG)
+    assert !hot_is_hovered_with_popover(ctx, overlap_r)
+    pop_layer(mut ctx)
+    // Non-overlapping LAYER_BASE area remains interactive when the cursor is inside it.
+    ctx.mouse_x = 20.0f32
+    ctx.mouse_y = 20.0f32
+    assert hot_is_hovered_with_popover(ctx, outside_r)
+    ctx.mouse_x = 130.0f32
+    ctx.mouse_y = 100.0f32
+    // LAYER_DRAG and LAYER_TOOLTIP stay unoccluded.
+    push_layer(mut ctx, LAYER_DRAG)
+    assert hot_is_hovered_with_popover(ctx, overlap_r)
+    pop_layer(mut ctx)
+    push_layer(mut ctx, LAYER_TOOLTIP)
+    assert hot_is_hovered_with_popover(ctx, overlap_r)
+    pop_layer(mut ctx)
+
+    // Frame 2: verify reverse order uses prev_popover_rects at old rect, while moved popover
+    // blocks subsequent lower-layer widgets immediately at the new rect.
+    let moved_r: marrow.Rect = marrow.rect(300.0f32, 60.0f32, 100.0f32, 80.0f32)
+    let moved_btn: marrow.Rect = marrow.rect(310.0f32, 70.0f32, 40.0f32, 20.0f32)
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 320.0f32, 80.0f32, true, true, 0.0f32)
+    // Before jei moves its popover, pointer at moved_btn is not occluded by old modal_r.
+    set_owner_mod(mut ctx, "early")
+    assert is_hovered(ctx, moved_btn)
+    set_owner_mod(mut ctx, "jei")
+    push_layer(mut ctx, LAYER_POPOVER)
+    push_popover_rect(mut ctx, moved_r)
+    assert button(mut ctx, "jei.moved.btn", "OK", moved_btn)
+    pop_layer(mut ctx)
+    set_owner_mod(mut ctx, "refinedstorage")
+    assert !hot_is_hovered_with_popover(ctx, moved_btn)
+    assert !button(mut ctx, "grid.moved.behind", "Behind", moved_btn)
+
+    // Raw rect_fill on LAYER_POPOVER without a semantic node does not block lower layers
+    // (preserves non-blocking highlight overlays), and NaN entries in popover_rects do not poison.
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+    push_layer(mut ctx, LAYER_POPOVER)
+    rect_fill(mut ctx, outside_r, 0x00000080u32, 0u8)
+    pop_layer(mut ctx)
+    assert ctx.popover_rects.len() == 0u64
+    let nan: f32 = 0.0f32 / 0.0f32
+    ctx.popover_rects.push(marrow.rect(nan, 0.0f32, 50.0f32, 50.0f32))
+    assert hot_is_hovered_with_popover(ctx, outside_r)
+
+    // Stable (layer, submission_index) ordering across both 40-byte and 48-byte assembly,
+    // including when use_48b_gpu skips the legacy 40-byte buffers.
+    let mode: u8 = 0u8
+    while mode < 2u8 {
+        let zctx: UiContext = UiContext.new()
+        zctx.use_48b_gpu = mode == 1u8
+        begin_frame_logical(mut zctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        let q: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 16.0f32, 16.0f32)
+
+        set_owner_mod(mut zctx, "jei")
+        push_layer(mut zctx, LAYER_POPOVER)
+        rect_fill(mut zctx, q, 0x20000001u32, 0u8)
+        pop_layer(mut zctx)
+        rect_fill(mut zctx, q, 0x10000001u32, 0u8)
+        push_layer(mut zctx, LAYER_BG)
+        rect_fill(mut zctx, q, 0x01000001u32, 0u8)
+        pop_layer(mut zctx)
+
+        set_owner_mod(mut zctx, "refinedstorage")
+        rect_fill(mut zctx, q, 0x10000002u32, 0u8)
+        push_layer(mut zctx, LAYER_POPOVER)
+        rect_fill(mut zctx, q, 0x20000002u32, 0u8)
+        pop_layer(mut zctx)
+        push_layer(mut zctx, LAYER_BG)
+        rect_fill(mut zctx, q, 0x01000002u32, 0u8)
+        pop_layer(mut zctx)
+
+        assemble_layers_48(mut zctx)
+        assert zctx.inst_count_48 == 6u32
+        let r48: [u8] = zctx.inst_bytes_48.view_of()
+        assert inst48_rgba_at(r48, 0u64) == 0x01000001u32
+        assert inst48_rgba_at(r48, 1u64) == 0x01000002u32
+        assert inst48_rgba_at(r48, 2u64) == 0x10000001u32
+        assert inst48_rgba_at(r48, 3u64) == 0x10000002u32
+        assert inst48_rgba_at(r48, 4u64) == 0x20000001u32
+        assert inst48_rgba_at(r48, 5u64) == 0x20000002u32
+
+        if mode == 0u8 {
+            assemble_layers(mut zctx)
+            assert zctx.inst_count == 6u32
+            let r40: [u8] = zctx.inst_bytes.view_of()
+            assert inst_rgba_at(r40, 0u64) == 0x01000001u32
+            assert inst_rgba_at(r40, 1u64) == 0x01000002u32
+            assert inst_rgba_at(r40, 2u64) == 0x10000001u32
+            assert inst_rgba_at(r40, 3u64) == 0x10000002u32
+            assert inst_rgba_at(r40, 4u64) == 0x20000001u32
+            assert inst_rgba_at(r40, 5u64) == 0x20000002u32
+        }
+        mode += 1u8
+    }
+}
+
+test "inject_text routes qualified jei overlay search across mods and popovers" {
+    let ctx: UiContext = UiContext.new()
+    inject_text(mut ctx, "mod:jei/jei.overlay.search", "oak_planks")
+    let search_r: marrow.Rect = marrow.rect(480.0f32, 320.0f32, 140.0f32, 18.0f32)
+    let rs_r: marrow.Rect = marrow.rect(200.0f32, 80.0f32, 120.0f32, 14.0f32)
+
+    // Frame 1: a popover sits over the search rect, yet synthetic inject_text still delivers
+    // to mod:jei/jei.overlay.search and leaves refinedstorage untouched.
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    push_layer(mut ctx, LAYER_POPOVER)
+    push_popover_rect(mut ctx, search_r)
+    pop_layer(mut ctx)
+
+    set_owner_mod(mut ctx, "jei")
+    push_layer(mut ctx, LAYER_BG)
+    let ev1: TextFieldEvent = draw_text_field(mut ctx, "jei.overlay.search", search_r, "Search...", 128u32)
+    pop_layer(mut ctx)
+    assert ev1.text == "oak_planks"
+    assert ev1.changed
+    assert ev1.focused
+    assert ctx.focused_id == "mod:jei/jei.overlay.search"
+
+    set_owner_mod(mut ctx, "refinedstorage")
+    let rs1: TextFieldEvent = draw_text_field(mut ctx, "jei.overlay.search", rs_r, "Search...", 128u32)
+    assert rs1.text == "" && !rs1.changed && !rs1.focused
+    assert ctx.focused_id == "mod:jei/jei.overlay.search"
+
+    // Frame 2: override was consumed once and does not re-fire or overwrite synced text.
+    begin_frame_logical(mut ctx, 640i32, 360i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    set_owner_mod(mut ctx, "jei")
+    let ev2: TextFieldEvent = draw_text_field(mut ctx, "jei.overlay.search", search_r, "Search...", 128u32)
+    assert ev2.text == "oak_planks" && !ev2.changed && ev2.focused
+}
