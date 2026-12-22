@@ -182,7 +182,7 @@ export function BenchPanel() {
           </div>
           <p className="num-note">
             Synced from local PrismLauncher logs (prism_startup.json) and exact disk byte counts (bundle_sizes.json,
-            1 KiB = 1,024 B). marrow-agent.jar is the thin Java bridge that loads the native Marrow runtime.
+            1 KiB = 1,024 B), marrow-agent.jar is the thin Java bridge that loads the native Marrow runtime.
           </p>
         </>
       )}

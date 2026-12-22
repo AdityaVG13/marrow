@@ -28,8 +28,8 @@ export function HomePage() {
           <div className="hero-copy">
             <h1 className="hero-title">The modern mod loader for Minecraft.</h1>
             <p className="hero-sub">
-              Instant startup, higher frame rates, and live reload on save. Built in Blood — write a mod once and run it
-              across 1.7.10, 1.21.1, and 26.1.2.
+              Instant startup, higher frame rates, and live reload on save. Built in Blood. Write a mod once and run it
+              across 1.21.1 and 26.1.2.
             </p>
             <div className="hero-actions">
               <Link href="/docs/quickstart" className="btn btn-primary">
@@ -133,7 +133,7 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head">
             <h2 className="sec-title">Start in one minute.</h2>
-            <p className="sec-sub">Standalone mod loader for vanilla Minecraft 1.7.10, 1.21.1, and 26.1.2. No Forge, NeoForge, Fabric, or Mixin required.</p>
+            <p className="sec-sub">Standalone mod loader for vanilla Minecraft 1.21.1 and 26.1.2. No Forge, NeoForge, Fabric, or Mixin required.</p>
           </div>
           <InstallMatrix />
         </div>

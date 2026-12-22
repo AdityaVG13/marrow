@@ -1,0 +1,1107 @@
+namespace agent
+
+// Wave 6 headless bot-control, world-action, event-stream, video-recording,
+// and Chrome Trace / Perfetto endpoints for `marrow/agent`.
+//
+// All HTTP routes and `POST /act` verbs handled here are invoked strictly after
+// `inspect_auth_headers` enforces the `127.0.0.1` `Host`, `Origin` /
+// `Sec-Fetch-Site`, and constant-time `Bearer` token firewall.
+
+priv const I32_MIN_I64: i64 = -2147483648i64
+priv const I32_MAX_I64: i64 = 2147483647i64
+priv const U32_MAX_U64: u64 = 4294967295u64
+priv const U16_MAX_U64: u64 = 65535u64
+priv const MAX_HOLD_TICKS: u64 = 1000000u64
+priv const MAX_FILL_VOXELS: i64 = 65536i64
+priv const MAX_WAYPOINTS: u64 = 4096u64
+priv const MAX_EVENT_DATA_BYTES: u64 = 2048u64
+priv const DEFAULT_GOTO_TIMEOUT_TICKS: u32 = 300u32
+priv const DEFAULT_DIG_TIMEOUT_TICKS: u32 = 100u32
+priv const DEFAULT_DIG_EXPECTED_TICKS: u32 = 20u32
+priv const DEFAULT_LOOK_TIMEOUT_TICKS: u32 = 40u32
+priv const DEFAULT_GOTO_RADIUS: f32 = 1.25f32
+priv const LOOK_RAY_DIST: f64 = 16.0f64
+
+/// Queued world-mutation, inventory, chat, or admin action drained by `runtime`
+/// via `take_pending_world_actions`.
+pub enum WorldAction {
+    /// Instant teleport to world coordinates `(x, y, z)` in `dim` with gaze `(yaw, pitch)`.
+    Teleport {
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        dim: i32,
+    },
+    /// Grants `count` of `item_id` with optional metadata and SNBT payload.
+    Give {
+        item_id: str,
+        count: u32,
+        meta_id: u32,
+        aux_val: u64,
+        snbt: str,
+    },
+    /// Spawns `entity_id` at `(x, y, z)` with `yaw` in `dim`.
+    SpawnEntity {
+        entity_id: str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        dim: i32,
+        meta_id: u32,
+        snbt: str,
+    },
+    /// Fills the normalized inclusive box `[min, max]` (`<= 65,536` voxels) with `block_id`.
+    FillBlocks {
+        min_x: i32,
+        min_y: i32,
+        min_z: i32,
+        max_x: i32,
+        max_y: i32,
+        max_z: i32,
+        block_id: str,
+        state_meta: u16,
+    },
+    /// Stamps a schematic file at `path` anchored at `(x, y, z)`.
+    LoadSchematic {
+        path: str,
+        x: i32,
+        y: i32,
+        z: i32,
+        include_air: bool,
+    },
+    /// Loads chunk `(cx, cz)` in `dim`, optionally pinning a chunk ticket.
+    LoadChunk {
+        cx: i32,
+        cz: i32,
+        dim: i32,
+        ticket: bool,
+    },
+    /// Releases or unloads chunk `(cx, cz)` in `dim`.
+    UnloadChunk {
+        cx: i32,
+        cz: i32,
+        dim: i32,
+    },
+    /// Triggers a deterministic world save (optionally flushing to disk).
+    SaveWorld {
+        flush: bool,
+    },
+    /// Triggers a deterministic world reload.
+    ReloadWorld,
+    /// Sets the world clock to `ticks` and optionally locks the daylight cycle.
+    SetTime {
+        ticks: i64,
+        lock: bool,
+    },
+    /// Sets weather (`"clear"`, `"rain"`, or `"thunder"`) for `ticks` (`0` = default).
+    SetWeather {
+        kind: str,
+        ticks: u32,
+    },
+    /// Sends a public chat message (leading `'/'` is rejected so commands cannot leak).
+    Chat {
+        text: str,
+    },
+    /// Clicks a container or inventory slot guarded by `(screen_id, rev)`.
+    ClickSlot {
+        screen_id: u16,
+        rev: u32,
+        slot_region: str,
+        index: u16,
+        button: u8,
+        shift: bool,
+        action: str,
+    },
+    /// Selects active player hotbar slot (`0..=8`).
+    SelectHotbar {
+        slot: u8,
+    },
+    /// Injects text into the currently focused screen input when no UI node `id` is supplied.
+    TypeText {
+        text: str,
+    },
+    /// Attacks a specific entity ID when `attack` omits explicit 3D coordinates.
+    AttackEntity {
+        entity_id: u64,
+    },
+}
+
+/// Drains and returns all queued `WorldAction` entries from `srv`.
+pub fn take_pending_world_actions(mut srv: AgentServer) -> Vec<WorldAction> {
+    let out: Vec<WorldAction> = move srv.pending_world_actions
+    srv.pending_world_actions = Vec.new<WorldAction>()
+    out
+}
+
+/// Returns `true` when `wire.HOST_FLAG_SPLASH_DONE` is set in `frame`'s host flags.
+pub fn read_splash_done(frame: wire.HostFrame) -> bool {
+    (wire.get_u32_le(frame.bytes, wire.HF_HOST_FLAGS) & wire.HOST_FLAG_SPLASH_DONE) != 0u32
+}
+
+/// Returns `true` when either `frame` or the cached `srv.splash_done` flag marks splash complete.
+priv fn effective_splash_done(srv: AgentServer, frame: wire.HostFrame) -> bool {
+    read_splash_done(frame) || srv.splash_done
+}
+
+/// Returns `true` when `srv.rec` is actively recording (matching `video.encode_status_json`).
+priv fn is_recording_active(srv: AgentServer) -> bool {
+    srv.rec.state == video.RecordState.Recording
+}
+
+/// Returns `true` once `job_id` has a recorded terminal `bot.JobResult`, or when the
+/// controller is completely idle and `job_id` was already issued earlier.
+priv fn is_bot_job_done(b: bot.BotController, job_id: u32) -> bool {
+    if job_id == 0u32 {
+        return false
+    }
+    if bot.job_result(b, job_id) is .Some {
+        return true
+    }
+    bot.is_idle(b) && job_id < b.next_job_id
+}
+
+/// Maps a numeric `bot.EV_*` event discriminant to its canonical lowercase JSON label.
+pub fn bot_event_kind_name(kind: u8) -> str {
+    if kind == bot.EV_JOB_DONE { return "job_done" }
+    if kind == bot.EV_CHAT { return "chat" }
+    if kind == bot.EV_DAMAGE { return "damage" }
+    if kind == bot.EV_DEATH { return "death" }
+    if kind == bot.EV_BLOCK { return "block_update" }
+    if kind == bot.EV_SCREEN { return "screen" }
+    if kind == bot.EV_PICKUP { return "item_pickup" }
+    if kind == bot.EV_STUCK { return "stuck" }
+    "unknown"
+}
+
+// ---------------------------------------------------------------------------
+// Internal JSON parsing & encoding helpers
+// ---------------------------------------------------------------------------
+
+priv fn bad_json(at: u64) -> std.json.Bad {
+    std.json.Bad { at: at, field: .None, expected: "valid value", found: .Other }
+}
+
+priv fn bad_action_resp() -> std.bytes.Bytes {
+    build_json_response(400u16, "{\"error\":\"bad_action\"}")
+}
+
+priv fn ok_resp() -> std.bytes.Bytes {
+    build_json_response(200u16, "{\"ok\":true}")
+}
+
+priv fn job_enqueued_resp(job_id: u32) -> std.bytes.Bytes {
+    if job_id == 0u32 {
+        return build_json_response(503u16, "{\"error\":\"job_queue_full\"}")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("{\"ok\":true,\"job_id\":")
+    push_dec_u64(mut out, job_id.to_u64())
+    out.push_byte('}')
+    build_json_response(200u16, finish_utf8(out))
+}
+
+priv fn i64_to_i32_checked(v: i64) -> Option<i32> {
+    if v < I32_MIN_I64 || v > I32_MAX_I64 {
+        return .None
+    }
+    .Some(v.to_i32())
+}
+
+priv fn opt_i32_field(c: std.json.Cursor, key: str) -> Option<i32> fails { std.json.Bad } {
+    let .Some(v) = c.opt_i64(key)? else { return .None }
+    let .Some(iv) = i64_to_i32_checked(v) else { fail bad_json(c.offset()) }
+    .Some(iv)
+}
+
+priv fn req_i32_field(c: std.json.Cursor, key: str) -> i32 fails { std.json.Bad } {
+    let v: i64 = c.field(key)?.as_i64()?
+    let .Some(iv) = i64_to_i32_checked(v) else { fail bad_json(c.offset()) }
+    iv
+}
+
+priv fn req_finite_f64_field(c: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    let v: f64 = c.field(key)?.as_f64()?
+    if !std.f64.is_finite(v) {
+        fail bad_json(c.offset())
+    }
+    v
+}
+
+priv fn finite_f64_or(c: std.json.Cursor, key: str, fallback: f64) -> f64 fails { std.json.Bad } {
+    let v: f64 = c.f64_or(key, fallback)?
+    if !std.f64.is_finite(v) {
+        fail bad_json(c.offset())
+    }
+    v
+}
+
+priv fn parse_vec3_i32(arr: std.json.Cursor) -> (i32, i32, i32) fails { std.json.Bad } {
+    if arr.kind()? != .Array {
+        fail bad_json(arr.offset())
+    }
+    let .Some(x) = i64_to_i32_checked(arr.index(0u64)?.as_i64()?) else {
+        fail bad_json(arr.offset())
+    }
+    let .Some(y) = i64_to_i32_checked(arr.index(1u64)?.as_i64()?) else {
+        fail bad_json(arr.offset())
+    }
+    let .Some(z) = i64_to_i32_checked(arr.index(2u64)?.as_i64()?) else {
+        fail bad_json(arr.offset())
+    }
+    if (try { let _ = arr.index(3u64)?; true } catch { std.json.Bad { .. } => false }) {
+        fail bad_json(arr.offset())
+    }
+    (x, y, z)
+}
+
+priv fn parse_vec3_f64(arr: std.json.Cursor) -> (f64, f64, f64) fails { std.json.Bad } {
+    if arr.kind()? != .Array {
+        fail bad_json(arr.offset())
+    }
+    let x: f64 = arr.index(0u64)?.as_f64()?
+    let y: f64 = arr.index(1u64)?.as_f64()?
+    let z: f64 = arr.index(2u64)?.as_f64()?
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        fail bad_json(arr.offset())
+    }
+    if (try { let _ = arr.index(3u64)?; true } catch { std.json.Bad { .. } => false }) {
+        fail bad_json(arr.offset())
+    }
+    (x, y, z)
+}
+
+priv fn parse_pos_i32(c: std.json.Cursor) -> (i32, i32, i32) fails { std.json.Bad } {
+    if c.opt_field("pos")? is .Some(pc) {
+        return parse_vec3_i32(pc)?
+    }
+    let x: i32 = req_i32_field(c, "x")?
+    let y: i32 = req_i32_field(c, "y")?
+    let z: i32 = req_i32_field(c, "z")?
+    (x, y, z)
+}
+
+priv fn parse_pos_f64(c: std.json.Cursor) -> (f64, f64, f64) fails { std.json.Bad } {
+    if c.opt_field("pos")? is .Some(pc) {
+        return parse_vec3_f64(pc)?
+    }
+    let x: f64 = req_finite_f64_field(c, "x")?
+    let y: f64 = req_finite_f64_field(c, "y")?
+    let z: f64 = req_finite_f64_field(c, "z")?
+    (x, y, z)
+}
+
+priv fn parse_face_or(c: std.json.Cursor, fallback: u8) -> u8 fails { std.json.Bad } {
+    let .Some(fc) = c.opt_field("face")? else { return fallback }
+    match fc.kind()? {
+        .Str => {
+            let name: str = fc.as_str()?
+            let .Some(f) = mesh.face_from_name(name) else {
+                fail bad_json(fc.offset())
+            }
+            f
+        },
+        .Number => {
+            let v: u64 = fc.as_u64()?
+            if v > 5u64 {
+                fail bad_json(fc.offset())
+            }
+            v.to_u8()
+        },
+        _ => fail bad_json(fc.offset()),
+    }
+}
+
+priv fn parse_hit_uv(c: std.json.Cursor) -> (f32, f32) fails { std.json.Bad } {
+    if c.opt_field("hit_uv")? is .Some(uvc) {
+        if uvc.kind()? != .Array {
+            fail bad_json(uvc.offset())
+        }
+        let u: f64 = uvc.index(0u64)?.as_f64()?
+        let v: f64 = uvc.index(1u64)?.as_f64()?
+        if !std.f64.is_finite(u) || !std.f64.is_finite(v) {
+            fail bad_json(uvc.offset())
+        }
+        return (u.to_f32(), v.to_f32())
+    }
+    let u: f64 = finite_f64_or(c, "u", 0.5f64)?
+    let v: f64 = finite_f64_or(c, "v", 0.5f64)?
+    (u.to_f32(), v.to_f32())
+}
+
+priv fn parse_timeout_ticks(c: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad } {
+    if c.opt_u64("timeout_ticks")? is .Some(tt) {
+        if tt > MAX_HOLD_TICKS {
+            fail bad_json(c.offset())
+        }
+        return tt.to_u32()
+    }
+    if c.opt_u64("timeout_ms")? is .Some(ms) {
+        if ms > MAX_WAIT_TIMEOUT_MS {
+            fail bad_json(c.offset())
+        }
+        if ms == 0u64 {
+            return 0u32
+        }
+        return ((ms + 49u64) / 50u64).to_u32()
+    }
+    fallback
+}
+
+priv fn parse_hold_ticks(c: std.json.Cursor, fallback: u32) -> u32 fails { std.json.Bad } {
+    if c.opt_u64("hold_ticks")? is .Some(ht) {
+        if ht > MAX_HOLD_TICKS {
+            fail bad_json(c.offset())
+        }
+        return ht.to_u32()
+    }
+    if c.opt_u64("ticks")? is .Some(t) {
+        if t > MAX_HOLD_TICKS {
+            fail bad_json(c.offset())
+        }
+        return t.to_u32()
+    }
+    fallback
+}
+
+priv fn parse_u32_or(c: std.json.Cursor, key: str, fallback: u32) -> u32 fails { std.json.Bad } {
+    let .Some(v) = c.opt_u64(key)? else { return fallback }
+    if v > U32_MAX_U64 {
+        fail bad_json(c.offset())
+    }
+    v.to_u32()
+}
+
+priv fn parse_u16_or(c: std.json.Cursor, key: str, fallback: u16) -> u16 fails { std.json.Bad } {
+    let .Some(v) = c.opt_u64(key)? else { return fallback }
+    if v > U16_MAX_U64 {
+        fail bad_json(c.offset())
+    }
+    v.to_u16()
+}
+
+priv fn parse_nonempty_str_pair(c: std.json.Cursor, primary: str, alias: str) -> str fails { std.json.Bad } {
+    let s: str = match c.opt_str(primary)? {
+        .Some(v) => move v,
+        .None => c.field(alias)?.as_str()?,
+    }
+    if s.len() == 0u64 {
+        fail bad_json(c.offset())
+    }
+    s
+}
+
+priv fn parse_u32_pair(c: std.json.Cursor, primary: str, alias: str, fallback: u32) -> u32 fails { std.json.Bad } {
+    if c.opt_u64(primary)? is .Some(v) {
+        if v > U32_MAX_U64 { fail bad_json(c.offset()) }
+        return v.to_u32()
+    }
+    if c.opt_u64(alias)? is .Some(v) {
+        if v > U32_MAX_U64 { fail bad_json(c.offset()) }
+        return v.to_u32()
+    }
+    fallback
+}
+
+// ---------------------------------------------------------------------------
+// POST /act: Bot locomotion, interaction, and world-mutation dispatch
+// ---------------------------------------------------------------------------
+
+priv fn dispatch_move_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let forward: bool = false
+    let back: bool = c.bool_or("back", false)?
+    let left: bool = c.bool_or("left", false)?
+    let right: bool = c.bool_or("right", false)?
+    if c.opt_field("forward")? is .Some(fc) {
+        match fc.kind()? {
+            .Bool => { forward = fc.as_bool()? },
+            .Number => {
+                let fv: f64 = fc.as_f64()?
+                if !std.f64.is_finite(fv) { fail bad_json(fc.offset()) }
+                if fv > 0.0f64 { forward = true } else if fv < 0.0f64 { back = true }
+            },
+            _ => fail bad_json(fc.offset()),
+        }
+    }
+    if c.opt_field("strafe")? is .Some(sc) {
+        let sv: f64 = sc.as_f64()?
+        if !std.f64.is_finite(sv) { fail bad_json(sc.offset()) }
+        if sv > 0.0f64 { right = true } else if sv < 0.0f64 { left = true }
+    }
+    let jump: bool = c.bool_or("jump", false)?
+    let sprint: bool = c.bool_or("sprint", false)?
+    let sneak: bool = c.bool_or("sneak", false)?
+    let ticks: u32 = parse_hold_ticks(c, 1u32)?
+    let jid: u32 = bot.enqueue_move(
+        mut srv.bot_ctrl,
+        forward,
+        back,
+        left,
+        right,
+        jump,
+        sprint,
+        sneak,
+        ticks,
+    )
+    job_enqueued_resp(jid)
+}
+
+priv fn dispatch_look_act(
+    mut srv: AgentServer,
+    frame: wire.HostFrame,
+    c: std.json.Cursor,
+) -> std.bytes.Bytes fails { std.json.Bad } {
+    let timeout: u32 = parse_timeout_ticks(c, DEFAULT_LOOK_TIMEOUT_TICKS)?
+    let has_at: Option<std.json.Cursor> = c.opt_field("at")?
+    if has_at is .Some(ac) {
+        let (tx, ty, tz) = parse_vec3_f64(ac)?
+        let max_deg: f32 = finite_f64_or(c, "max_deg", srv.bot_ctrl.turn_rate_deg.to_f64())?.to_f32()
+        return job_enqueued_resp(bot.enqueue_look(mut srv.bot_ctrl, tx, ty, tz, max_deg, timeout))
+    }
+    if c.opt_field("x")? is .Some {
+        let tx: f64 = req_finite_f64_field(c, "x")?
+        let ty: f64 = req_finite_f64_field(c, "y")?
+        let tz: f64 = req_finite_f64_field(c, "z")?
+        let max_deg: f32 = finite_f64_or(c, "max_deg", srv.bot_ctrl.turn_rate_deg.to_f64())?.to_f32()
+        return job_enqueued_resp(bot.enqueue_look(mut srv.bot_ctrl, tx, ty, tz, max_deg, timeout))
+    }
+    let has_yaw: Option<f64> = c.opt_f64("yaw")?
+    let has_pitch: Option<f64> = c.opt_f64("pitch")?
+    if has_yaw is .None && has_pitch is .None {
+        fail bad_json(c.offset())
+    }
+    let yaw: f64 = match has_yaw {
+        .Some(v) => v,
+        .None => wire.get_f32_le(frame.bytes, wire.HF_CAM_YAW).to_f64(),
+    }
+    let pitch: f64 = match has_pitch {
+        .Some(v) => v,
+        .None => wire.get_f32_le(frame.bytes, wire.HF_CAM_PITCH).to_f64(),
+    }
+    if !std.f64.is_finite(yaw) || !std.f64.is_finite(pitch) {
+        fail bad_json(c.offset())
+    }
+    let dir: math.V3 = bot.look_direction(yaw.to_f32(), pitch.to_f32())
+    let raw_cx: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS)
+    let raw_cy: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 8u64)
+    let raw_cz: f64 = wire.get_f64_le(frame.bytes, wire.HF_CAM_POS + 16u64)
+    let cx: f64 = if std.f64.is_finite(raw_cx) { raw_cx } else { 0.0f64 }
+    let cy: f64 = if std.f64.is_finite(raw_cy) { raw_cy } else { 0.0f64 }
+    let cz: f64 = if std.f64.is_finite(raw_cz) { raw_cz } else { 0.0f64 }
+    let max_deg: f32 = finite_f64_or(c, "max_deg", 0.0f64)?.to_f32()
+    let jid: u32 = bot.enqueue_look(
+        mut srv.bot_ctrl,
+        cx + dir.x.to_f64() * LOOK_RAY_DIST,
+        cy + dir.y.to_f64() * LOOK_RAY_DIST,
+        cz + dir.z.to_f64() * LOOK_RAY_DIST,
+        max_deg,
+        timeout,
+    )
+    job_enqueued_resp(jid)
+}
+
+priv fn dispatch_goto_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let wps: Vec<(i32, i32, i32)> = Vec.new<(i32, i32, i32)>()
+    if c.opt_field("waypoints")? is .Some(wpc) {
+        if wpc.kind()? != .Array {
+            fail bad_json(wpc.offset())
+        }
+        let iter: std.json.Cursor = wpc
+        let count: u64 = 0u64
+        while count < MAX_WAYPOINTS {
+            let .Some(el) = iter.next_elem()? else { break }
+            wps.push(parse_vec3_i32(el)?)
+            count += 1u64
+        }
+        if count == MAX_WAYPOINTS {
+            if iter.next_elem()? is .Some {
+                fail bad_json(iter.offset())
+            }
+        }
+        if wps.is_empty() {
+            fail bad_json(wpc.offset())
+        }
+    } else if c.opt_field("to")? is .Some(tc) {
+        wps.push(parse_vec3_i32(tc)?)
+    } else {
+        let x: i32 = req_i32_field(c, "x")?
+        let y: i32 = req_i32_field(c, "y")?
+        let z: i32 = req_i32_field(c, "z")?
+        wps.push((x, y, z))
+    }
+    let radius_f64: f64 = finite_f64_or(c, "radius", DEFAULT_GOTO_RADIUS.to_f64())?
+    if radius_f64 < 0.0f64 {
+        fail bad_json(c.offset())
+    }
+    let sprint: bool = c.bool_or("sprint", true)?
+    let timeout: u32 = parse_timeout_ticks(c, DEFAULT_GOTO_TIMEOUT_TICKS)?
+    job_enqueued_resp(bot.enqueue_goto(mut srv.bot_ctrl, wps.view_of(), radius_f64.to_f32(), sprint, timeout))
+}
+
+priv fn dispatch_stop_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    if c.opt_u64("job_id")? is .Some(jid_u64) {
+        if jid_u64 == 0u64 || jid_u64 > U32_MAX_U64 {
+            fail bad_json(c.offset())
+        }
+        let jid: u32 = jid_u64.to_u32()
+        let cancelled: bool = bot.cancel_job(mut srv.bot_ctrl, jid)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+        out.push_str("{\"ok\":true,\"job_id\":")
+        push_dec_u64(mut out, jid.to_u64())
+        out.push_str(",\"cancelled\":")
+        out.push_str(if cancelled { "true" } else { "false" })
+        out.push_byte('}')
+        return build_json_response(200u16, finish_utf8(out))
+    }
+    bot.cancel_all(mut srv.bot_ctrl)
+    build_json_response(200u16, "{\"ok\":true,\"job_id\":0,\"cancelled\":true}")
+}
+
+priv fn dispatch_dig_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let (bx, by, bz) = parse_pos_i32(c)?
+    let face: u8 = parse_face_or(c, mesh.FACE_UP)?
+    let expected: u32 = parse_u32_or(c, "expected_ticks", DEFAULT_DIG_EXPECTED_TICKS)?
+    if expected.to_u64() > MAX_HOLD_TICKS {
+        fail bad_json(c.offset())
+    }
+    let timeout: u32 = parse_timeout_ticks(c, DEFAULT_DIG_TIMEOUT_TICKS)?
+    job_enqueued_resp(bot.enqueue_dig(mut srv.bot_ctrl, bx, by, bz, face, expected, timeout))
+}
+
+priv fn dispatch_place_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let (bx, by, bz) = parse_pos_i32(c)?
+    let face: u8 = parse_face_or(c, mesh.FACE_UP)?
+    let (u, v) = parse_hit_uv(c)?
+    let sneak: bool = c.bool_or("sneak", false)?
+    let slot_opt: Option<i64> = match c.opt_i64("hotbar_slot")? {
+        .Some(s) => .Some(s),
+        .None => c.opt_i64("slot")?,
+    }
+    let hotbar_slot: i8 = match slot_opt {
+        .None => bot.HOTBAR_UNCHANGED,
+        .Some(s) => {
+            if s < -1i64 || s > 8i64 {
+                fail bad_json(c.offset())
+            }
+            s.to_i8()
+        },
+    }
+    job_enqueued_resp(bot.enqueue_place(mut srv.bot_ctrl, bx, by, bz, face, u, v, sneak, hotbar_slot))
+}
+
+priv fn dispatch_interact_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let (bx, by, bz) = parse_pos_i32(c)?
+    let face: u8 = parse_face_or(c, mesh.FACE_UP)?
+    let (u, v) = parse_hit_uv(c)?
+    let sneak: bool = c.bool_or("sneak", false)?
+    job_enqueued_resp(bot.enqueue_interact(mut srv.bot_ctrl, bx, by, bz, face, u, v, sneak))
+}
+
+priv fn dispatch_attack_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let hold: u32 = parse_hold_ticks(c, 1u32)?
+    if c.opt_field("target")? is .Some(tc) {
+        let (tx, ty, tz) = parse_vec3_f64(tc)?
+        return job_enqueued_resp(bot.enqueue_attack(mut srv.bot_ctrl, tx, ty, tz, hold))
+    }
+    if c.opt_field("pos")? is .Some(pc) {
+        let (tx, ty, tz) = parse_vec3_f64(pc)?
+        return job_enqueued_resp(bot.enqueue_attack(mut srv.bot_ctrl, tx, ty, tz, hold))
+    }
+    if c.opt_field("x")? is .Some {
+        let tx: f64 = req_finite_f64_field(c, "x")?
+        let ty: f64 = req_finite_f64_field(c, "y")?
+        let tz: f64 = req_finite_f64_field(c, "z")?
+        return job_enqueued_resp(bot.enqueue_attack(mut srv.bot_ctrl, tx, ty, tz, hold))
+    }
+    if c.opt_u64("entity_id")? is .Some(eid) {
+        srv.pending_world_actions.push(.AttackEntity { entity_id: eid })
+        return build_json_response(200u16, "{\"ok\":true,\"job_id\":0}")
+    }
+    fail bad_json(c.offset())
+}
+
+priv fn dispatch_fill_blocks_act(mut srv: AgentServer, c: std.json.Cursor) -> std.bytes.Bytes fails { std.json.Bad } {
+    let min_c: std.json.Cursor = match c.opt_field("min")? {
+        .Some(v) => v,
+        .None => c.field("from")?,
+    }
+    let max_c: std.json.Cursor = match c.opt_field("max")? {
+        .Some(v) => v,
+        .None => c.field("to")?,
+    }
+    let (ax, ay, az) = parse_vec3_i32(min_c)?
+    let (bx, by, bz) = parse_vec3_i32(max_c)?
+    let min_x: i32 = if ax <= bx { ax } else { bx }
+    let max_x: i32 = if ax <= bx { bx } else { ax }
+    let min_y: i32 = if ay <= by { ay } else { by }
+    let max_y: i32 = if ay <= by { by } else { ay }
+    let min_z: i32 = if az <= bz { az } else { bz }
+    let max_z: i32 = if az <= bz { bz } else { az }
+    let dx: i64 = max_x.to_i64() - min_x.to_i64() + 1i64
+    let dy: i64 = max_y.to_i64() - min_y.to_i64() + 1i64
+    let dz: i64 = max_z.to_i64() - min_z.to_i64() + 1i64
+    if dx > MAX_FILL_VOXELS || dy > MAX_FILL_VOXELS || dz > MAX_FILL_VOXELS {
+        fail bad_json(c.offset())
+    }
+    let xy: i64 = dx * dy
+    if xy > MAX_FILL_VOXELS || xy * dz > MAX_FILL_VOXELS {
+        fail bad_json(c.offset())
+    }
+    let block_id: str = parse_nonempty_str_pair(c, "id", "block")?
+    let state_meta: u16 = parse_u16_or(c, "state_meta", 0u16)?
+    srv.pending_world_actions.push(.FillBlocks {
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: max_x,
+        max_y: max_y,
+        max_z: max_z,
+        block_id: move block_id,
+        state_meta: state_meta,
+    })
+    ok_resp()
+}
+
+priv fn dispatch_world_act(
+    mut srv: AgentServer,
+    mut ui_ctx: ui.UiContext,
+    c: std.json.Cursor,
+    kind: str,
+) -> std.bytes.Bytes fails { std.json.Bad } {
+    if kind == "teleport" {
+        let (x, y, z) = parse_pos_f64(c)?
+        let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
+        let yaw: f32 = finite_f64_or(c, "yaw", 0.0f64)?.to_f32()
+        let pitch: f32 = finite_f64_or(c, "pitch", 0.0f64)?.to_f32()
+        srv.pending_world_actions.push(.Teleport { x: x, y: y, z: z, yaw: yaw, pitch: pitch, dim: dim })
+        return ok_resp()
+    }
+    if kind == "give" {
+        let item_id: str = parse_nonempty_str_pair(c, "id", "item")?
+        let count: u32 = parse_u32_or(c, "count", 1u32)?
+        if count == 0u32 { fail bad_json(c.offset()) }
+        let meta_id: u32 = parse_u32_or(c, "meta_id", 0u32)?
+        let aux_val: u64 = c.u64_or("aux_val", 0u64)?
+        let snbt: str = c.str_or("snbt", "")?
+        srv.pending_world_actions.push(.Give {
+            item_id: move item_id,
+            count: count,
+            meta_id: meta_id,
+            aux_val: aux_val,
+            snbt: move snbt,
+        })
+        return ok_resp()
+    }
+    if kind == "spawn_entity" {
+        let entity_id: str = parse_nonempty_str_pair(c, "id", "entity")?
+        let (x, y, z) = parse_pos_f64(c)?
+        let yaw: f32 = finite_f64_or(c, "yaw", 0.0f64)?.to_f32()
+        let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
+        let meta_id: u32 = parse_u32_or(c, "meta_id", 0u32)?
+        let snbt: str = c.str_or("snbt", "")?
+        srv.pending_world_actions.push(.SpawnEntity {
+            entity_id: move entity_id,
+            x: x,
+            y: y,
+            z: z,
+            yaw: yaw,
+            dim: dim,
+            meta_id: meta_id,
+            snbt: move snbt,
+        })
+        return ok_resp()
+    }
+    if kind == "fill_blocks" {
+        return dispatch_fill_blocks_act(mut srv, c)?
+    }
+    if kind == "load_schematic" {
+        let path: str = c.field("path")?.as_str()?
+        if path.len() == 0u64 { fail bad_json(c.offset()) }
+        let (x, y, z) = parse_pos_i32(c)?
+        let include_air: bool = c.bool_or("include_air", false)?
+        srv.pending_world_actions.push(.LoadSchematic {
+            path: move path,
+            x: x,
+            y: y,
+            z: z,
+            include_air: include_air,
+        })
+        return ok_resp()
+    }
+    if kind == "load_chunk" {
+        let cx: i32 = match opt_i32_field(c, "cx")? { .Some(v) => v, .None => req_i32_field(c, "x")? }
+        let cz: i32 = match opt_i32_field(c, "cz")? { .Some(v) => v, .None => req_i32_field(c, "z")? }
+        let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
+        let ticket: bool = c.bool_or("ticket", true)?
+        srv.pending_world_actions.push(.LoadChunk { cx: cx, cz: cz, dim: dim, ticket: ticket })
+        return ok_resp()
+    }
+    if kind == "unload_chunk" {
+        let cx: i32 = match opt_i32_field(c, "cx")? { .Some(v) => v, .None => req_i32_field(c, "x")? }
+        let cz: i32 = match opt_i32_field(c, "cz")? { .Some(v) => v, .None => req_i32_field(c, "z")? }
+        let dim: i32 = match opt_i32_field(c, "dim")? { .Some(d) => d, .None => 0i32 }
+        srv.pending_world_actions.push(.UnloadChunk { cx: cx, cz: cz, dim: dim })
+        return ok_resp()
+    }
+    if kind == "save_world" {
+        let flush: bool = c.bool_or("flush", true)?
+        srv.pending_world_actions.push(.SaveWorld { flush: flush })
+        return ok_resp()
+    }
+    if kind == "reload_world" {
+        srv.pending_world_actions.push(.ReloadWorld)
+        return ok_resp()
+    }
+    if kind == "set_time" {
+        let ticks: i64 = match c.opt_i64("ticks")? {
+            .Some(v) => v,
+            .None => c.field("time")?.as_i64()?,
+        }
+        let lock: bool = c.bool_or("lock", false)?
+        srv.pending_world_actions.push(.SetTime { ticks: ticks, lock: lock })
+        return ok_resp()
+    }
+    if kind == "set_weather" {
+        let wkind: str = parse_nonempty_str_pair(c, "kind", "weather")?
+        if wkind != "clear" && wkind != "rain" && wkind != "thunder" {
+            fail bad_json(c.offset())
+        }
+        let ticks: u32 = parse_u32_or(c, "ticks", 0u32)?
+        srv.pending_world_actions.push(.SetWeather { kind: move wkind, ticks: ticks })
+        return ok_resp()
+    }
+    if kind == "chat" {
+        let text: str = parse_nonempty_str_pair(c, "text", "message")?
+        let raw: [u8] = text
+        if raw.len() == 0u64 || raw[0u64] == '/' {
+            fail bad_json(c.offset())
+        }
+        srv.pending_world_actions.push(.Chat { text: move text })
+        return ok_resp()
+    }
+    if kind == "click_slot" {
+        let screen_id: u16 = parse_u16_or(c, "screen_id", 0u16)?
+        let rev: u32 = parse_u32_or(c, "rev", 0u32)?
+        let slot_region: str = c.str_or("region", "")?
+        let idx_u64: u64 = match c.opt_u64("index")? {
+            .Some(v) => v,
+            .None => c.field("slot")?.as_u64()?,
+        }
+        if idx_u64 > U16_MAX_U64 { fail bad_json(c.offset()) }
+        let btn_u64: u64 = c.u64_or("button", 0u64)?
+        if btn_u64 > 255u64 { fail bad_json(c.offset()) }
+        let shift: bool = c.bool_or("shift", false)?
+        let action: str = c.str_or("action", "pickup_all")?
+        if action.len() == 0u64 { fail bad_json(c.offset()) }
+        srv.pending_world_actions.push(.ClickSlot {
+            screen_id: screen_id,
+            rev: rev,
+            slot_region: move slot_region,
+            index: idx_u64.to_u16(),
+            button: btn_u64.to_u8(),
+            shift: shift,
+            action: move action,
+        })
+        return ok_resp()
+    }
+    if kind == "select_hotbar" {
+        let slot_u64: u64 = c.field("slot")?.as_u64()?
+        if slot_u64 > 8u64 { fail bad_json(c.offset()) }
+        srv.pending_world_actions.push(.SelectHotbar { slot: slot_u64.to_u8() })
+        return ok_resp()
+    }
+    if kind == "type_text" {
+        let text: str = match c.opt_str("text")? {
+            .Some(v) => move v,
+            .None => c.field("value")?.as_str()?,
+        }
+        if c.opt_str("id")? is .Some(nid) {
+            if nid.len() > 0u64 {
+                ui.inject_text(mut ui_ctx, nid, text)
+                return ok_resp()
+            }
+        }
+        srv.pending_world_actions.push(.TypeText { text: move text })
+        return ok_resp()
+    }
+    if kind == "set_pack" {
+        let idx: u64 = c.field("index")?.as_u64()?
+        if idx > I32_MAX_I64.to_u64() { fail bad_json(c.offset()) }
+        let instant: bool = c.bool_or("instant", false)?
+        srv.pending_pack = idx.to_i32()
+        srv.pending_pack_instant = instant
+        return ok_resp()
+    }
+    if kind == "set_knob" {
+        let name: str = c.field("name")?.as_str()?
+        if name.len() == 0u64 { fail bad_json(c.offset()) }
+        let val: f64 = req_finite_f64_field(c, "value")?
+        srv.pending_knobs.push((move name, val.to_f32()))
+        return ok_resp()
+    }
+    bad_action_resp()
+}
+
+/// Dispatches all Wave 6 bot locomotion, interaction, and world-mutation `POST /act` verbs.
+///
+/// Called only after the existing 12 core `AgentAction` verbs fail to match and strictly
+/// behind `inspect_auth_headers`. Returns `400 {"error":"bad_action"}` on unknown or
+/// malformed payloads, or `503 {"error":"job_queue_full"}` when `srv.bot_ctrl` is full.
+priv fn handle_bot_media_action(
+    mut srv: AgentServer,
+    frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    body: [u8],
+) -> std.bytes.Bytes {
+    if !json_object_is_complete(body) {
+        return bad_action_resp()
+    }
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        let kind: str = c.field("type")?.as_str()?
+        if kind == "move" { return dispatch_move_act(mut srv, c)? }
+        if kind == "look" { return dispatch_look_act(mut srv, frame, c)? }
+        if kind == "goto" { return dispatch_goto_act(mut srv, c)? }
+        if kind == "stop" { return dispatch_stop_act(mut srv, c)? }
+        if kind == "dig" { return dispatch_dig_act(mut srv, c)? }
+        if kind == "place" { return dispatch_place_act(mut srv, c)? }
+        if kind == "interact" { return dispatch_interact_act(mut srv, c)? }
+        if kind == "use_item" {
+            let hold: u32 = parse_hold_ticks(c, 1u32)?
+            return job_enqueued_resp(bot.enqueue_use(mut srv.bot_ctrl, hold))
+        }
+        if kind == "attack" { return dispatch_attack_act(mut srv, c)? }
+        dispatch_world_act(mut srv, mut ui_ctx, c, kind)?
+    } catch {
+        std.json.Bad { .. } => bad_action_resp(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /events?since=<seq>
+// ---------------------------------------------------------------------------
+
+/// Encodes all retained `bot.BotEvent` entries with `event.seq > since` as JSON.
+///
+/// `since` is an exclusive watermark passed straight to `bot.events_since`, and
+/// `next_seq` reports the highest sequence number issued so far (`0` when empty),
+/// so passing `next_seq` back to `?since=` neither duplicates nor drops events.
+priv fn encode_events_json(srv: AgentServer, since: u64) -> str {
+    let evs: Vec<bot.BotEvent> = Vec.new<bot.BotEvent>()
+    bot.events_since(srv.bot_ctrl, since, mut evs)
+    let cursor_seq: u64 = if srv.bot_ctrl.next_seq > 0u64 {
+        srv.bot_ctrl.next_seq - 1u64
+    } else {
+        0u64
+    }
+    let n: u64 = evs.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64 + n * 72u64)
+    out.push_str("{\"next_seq\":")
+    push_dec_u64(mut out, cursor_seq)
+    out.push_str(",\"events\":[")
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        out.push_str("{\"seq\":")
+        push_dec_u64(mut out, evs[i].seq)
+        out.push_str(",\"tick\":")
+        push_dec_u64(mut out, evs[i].tick)
+        out.push_str(",\"kind\":")
+        push_json_str(mut out, bot_event_kind_name(evs[i].kind), 32u64)
+        out.push_str(",\"kind_id\":")
+        push_dec_u64(mut out, evs[i].kind.to_u64())
+        out.push_str(",\"data\":")
+        push_json_str(mut out, evs[i].data, MAX_EVENT_DATA_BYTES)
+        out.push_byte('}')
+        i += 1u64
+    }
+    out.push_str("]}")
+    finish_utf8(out)
+}
+
+priv fn handle_events_request(srv: AgentServer, query: [u8]) -> std.bytes.Bytes {
+    let since_key: [u8] = "since"
+    let since: u64 = match find_query_param_bytes(query, since_key) {
+        .None => 0u64,
+        .Some(sv) => {
+            if sv.len() == 0u64 {
+                0u64
+            } else {
+                match parse_u64_ascii(sv) {
+                    .Some(v) => v,
+                    .None => return build_json_response(400u16, "{\"error\":\"bad_query\"}"),
+                }
+            }
+        },
+    }
+    build_json_response(200u16, encode_events_json(srv, since))
+}
+
+// ---------------------------------------------------------------------------
+// POST /record/start, POST /record/stop, GET /record/status
+// ---------------------------------------------------------------------------
+
+priv fn parse_record_codec(name: str) -> Option<video.RecordCodec> {
+    if name == "mp4" || name == "mp4_h264" {
+        .Some(.Mp4H264)
+    } else if name == "webm" || name == "webm_vp9" {
+        .Some(.WebmVp9)
+    } else if name == "mvid" || name == "mvid_rle" {
+        .Some(.MvidRle)
+    } else if name == "png" || name == "png_seq" {
+        .Some(.PngSeq)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_record_pace(name: str) -> Option<video.PaceMode> {
+    if name == "realtime" {
+        .Some(.Realtime)
+    } else if name == "fixed_step" {
+        .Some(.FixedStep)
+    } else {
+        .None
+    }
+}
+
+priv fn handle_record_start(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    body: [u8],
+    now_ns: u64,
+) -> std.bytes.Bytes {
+    if !json_object_is_complete(body) {
+        return build_json_response(400u16, "{\"error\":\"bad_record\"}")
+    }
+    let fb_w: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_WIDTH)
+    let fb_h: i32 = wire.get_i32_le(frame.bytes, wire.HF_FB_HEIGHT)
+    let def_w: u32 = if fb_w > 0i32 { fb_w.to_u32() } else { 0u32 }
+    let def_h: u32 = if fb_h > 0i32 { fb_h.to_u32() } else { 0u32 }
+
+    let c: std.json.Cursor = std.json.Cursor.new(body)
+    try {
+        let width: u32 = parse_u32_pair(c, "width", "w", def_w)?
+        let height: u32 = parse_u32_pair(c, "height", "h", def_h)?
+        if width == 0u32 || height == 0u32 || width > video.MAX_DIM || height > video.MAX_DIM {
+            fail bad_json(c.offset())
+        }
+        if width.to_u64() * height.to_u64() > video.MAX_FRAME_PIXELS {
+            fail bad_json(c.offset())
+        }
+        let fps: u32 = parse_u32_or(c, "fps", video.DEFAULT_FPS)?
+        if fps == 0u32 || fps > video.MAX_FPS {
+            fail bad_json(c.offset())
+        }
+        let pace_str: str = match c.opt_str("pace")? {
+            .Some(v) => move v,
+            .None => c.str_or("mode", "realtime")?,
+        }
+        let .Some(pace) = parse_record_pace(pace_str) else {
+            fail bad_json(c.offset())
+        }
+        let codec_str: str = c.str_or("codec", "mp4")?
+        let .Some(codec) = parse_record_codec(codec_str) else {
+            fail bad_json(c.offset())
+        }
+        let out_path: str = match c.opt_str("out_path")? {
+            .Some(v) => move v,
+            .None => c.str_or("path", "")?,
+        }
+        let path_raw: [u8] = out_path
+        if path_raw.len() > 0u64 && path_raw[0u64] == '-' {
+            fail bad_json(c.offset())
+        }
+        let flip_y: bool = c.bool_or("flip_y", true)?
+        let max_frames: u64 = c.u64_or("max_frames", 0u64)?
+        let crf_u64: u64 = c.u64_or("crf", video.DEFAULT_CRF.to_u64())?
+        if crf_u64 > video.MAX_CRF_VP9.to_u64() {
+            fail bad_json(c.offset())
+        }
+        let pbo_u64: u64 = c.u64_or("pbo_depth", video.DEFAULT_PBO_DEPTH.to_u64())?
+        if pbo_u64 < video.MIN_PBO_DEPTH.to_u64() || pbo_u64 > video.MAX_PBO_DEPTH.to_u64() {
+            fail bad_json(c.offset())
+        }
+        let stage_str: str = c.str_or("stage", "final")?
+        let .Some(stage) = video.stage_from_name(stage_str) else {
+            fail bad_json(c.offset())
+        }
+        let cfg: video.RecordConfig = video.RecordConfig {
+            width: width,
+            height: height,
+            fps: fps,
+            crf: crf_u64.to_u8(),
+            max_frames: max_frames,
+            pbo_depth: pbo_u64.to_u8(),
+            pace: pace,
+            codec: codec,
+            flip_y: flip_y,
+            stage: stage,
+        }
+        srv.rec = video.RecordSession.start(cfg, out_path, now_ns)
+        if pace == .FixedStep {
+            srv.clock_mode = .Step
+            wire.put_u32_le(mut frame.bytes, wire.HF_CLOCK_MODE, clock_mode_code(srv.clock_mode))
+        }
+        build_json_response(200u16, video.encode_status_json(srv.rec))
+    } catch {
+        std.json.Bad { .. } => build_json_response(400u16, "{\"error\":\"bad_record\"}"),
+    }
+}
+
+priv fn handle_record_stop(mut srv: AgentServer, mut frame: wire.HostFrame) -> std.bytes.Bytes {
+    video.RecordSession.request_stop(mut srv.rec)
+    if srv.clock_mode == .Step {
+        srv.step_budget = 0u32
+    }
+    srv.clock_mode = .Wall
+    wire.put_u32_le(mut frame.bytes, wire.HF_CLOCK_MODE, clock_mode_code(srv.clock_mode))
+    wire.put_u32_le(mut frame.bytes, wire.HF_STEP_REMAINING, srv.step_budget)
+    build_json_response(200u16, video.encode_status_json(srv.rec))
+}
+
+priv fn handle_record_status(srv: AgentServer) -> std.bytes.Bytes {
+    build_json_response(200u16, video.encode_status_json(srv.rec))
+}
+
+// ---------------------------------------------------------------------------
+// POST /trace/start, POST /trace/stop, GET /trace/last
+// ---------------------------------------------------------------------------
+
+priv fn body_is_blank(body: [u8]) -> bool {
+    let i: u64 = 0u64
+    while i < body.len() {
+        if !is_ws(body[i]) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn handle_trace_start(mut srv: AgentServer, body: [u8]) -> std.bytes.Bytes {
+    if !body_is_blank(body) && !json_object_is_complete(body) {
+        return build_json_response(400u16, "{\"error\":\"bad_trace\"}")
+    }
+    diag.TraceRing.clear(mut srv.trace)
+    srv.trace_active = true
+    ok_resp()
+}
+
+priv fn handle_trace_stop(mut srv: AgentServer) -> std.bytes.Bytes {
+    srv.trace_active = false
+    let count: u32 = diag.TraceRing.len(srv.trace)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+    out.push_str("{\"ok\":true,\"events\":")
+    push_dec_u64(mut out, count.to_u64())
+    out.push_byte('}')
+    build_json_response(200u16, finish_utf8(out))
+}
+
+priv fn handle_trace_last(srv: AgentServer) -> std.bytes.Bytes {
+    build_json_response(200u16, diag.encode_trace_json(srv.trace))
+}

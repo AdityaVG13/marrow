@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="site/public/favicon.svg" width="40" alt="Placeholder prototype capture — Marrow" />
+  <img src="site/public/favicon.svg" width="40" alt="Placeholder prototype capture | Marrow" />
 </p>
 
 <h1 align="center">Marrow</h1>
@@ -8,7 +8,7 @@
 
 <p align="center">
   Instant startup, dramatically higher frame rates, and live reload on save.<br />
-  Write a mod once and run it on Minecraft 1.7.10, 1.21.1, and 26.1.2 — sandboxed so a buggy mod cannot crash your world.
+  Write a mod once and run it on Minecraft 1.7.10, 1.21.1, and 26.1.2, sandboxed so a buggy mod cannot crash your world.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 <p align="center">
   <img src="site/public/media/rtx-sunset-comp.webp" alt="Minecraft 1.21.1 at sunset rendered with Bloodstream shaders on an RTX 5070 Ti" />
 </p>
-<p align="center"><sub>Real frame captured on an RTX 5070 Ti — Minecraft 1.21.1 running Bloodstream shaders.</sub></p>
+<p align="center"><sub>Real frame captured on an RTX 5070 Ti. Minecraft 1.21.1 running Bloodstream shaders.</sub></p>
 
 <details>
 <summary>Compare Vanilla vs. Bloodstream and the live drawer</summary>
@@ -34,7 +34,7 @@
 </table>
 <p align="center">
   <img src="site/public/media/rtx-drawer.webp" alt="Bloodstream live in-game drawer" /><br />
-  <sub>Live in-game drawer — swap packs and tune settings without pausing or reloading.</sub>
+  <sub>Live in-game drawer. swap packs and tune settings without pausing or reloading.</sub>
 </p>
 </details>
 
@@ -45,12 +45,12 @@
 - **Opens in milliseconds, not minutes.** Modpacks load from one compact, pre-built file instead of unpacking and patching hundreds of archives every launch.
 - **Higher frame rates, fewer lag spikes.** Mod logic runs directly as native machine code with zero garbage-collection pauses in hot loops.
 - **Safe by default.** Every mod starts with zero access to your computer or game internals, and a mod that keeps crashing is automatically paused so your world keeps running.
-- **One tool, live reload on save.** Create, test, package, and update a running mod with one small command-line tool — no Gradle or fragile patching required.
+- **One tool, live reload on save.** Create, test, package, and update a running mod with one small command-line tool. no Gradle or fragile patching required.
 - **Built-in headless testing.** Launch and drive a real game programmatically so both humans and AI agents can inspect menus, trigger actions, and capture real screenshots.
 
 ## A mod in 12 lines
 
-Marrow mods are written in **Blood**, a fast compiled language where every permission is declared right on the function. This mod prints your coordinates when you press `F6` and asks only for `marrow.Host` — it cannot touch your files, network, or renderer:
+Marrow mods are written in **Blood**, a fast compiled language where every permission is declared right on the function. This mod prints your coordinates when you press `F6` and asks only for `marrow.Host`. it cannot touch your files, network, or renderer:
 
 ```blood
 namespace whereami
@@ -78,7 +78,7 @@ All figures below come from real Windows x64 runs (`marrow.exe bench` / `dev` / 
 | Fuse 200 mods (`marrow bench --mods 200`) | **0.570 ms** | Produces a **36.5 KiB** `.clot` image (200 assets) |
 | Warm 200-mod `.clot` `mmap` + header check | **32.6 µs** | `+ 21.1 µs` BLAKE3-256 verify; cold first-open on a newly created file: **2.52 ms** |
 | Asset lookup (`.clot` VFS) | **11.55 ns/op** | 10,000 / 10,000 hits |
-| 10,000-node SoA factory tick | **28.83 µs/tick** | **0 B** allocated, 346.9M nodes/s (**7,500 edges**). vs. OpenJDK 25 `HashMap<Long, BlockEntity>`: **393.27 µs/tick** (246.2 KB/tick) and cached direct-ref OOP: **166.44 µs/tick** — both at **10,256 edges** ([`java_blockentity_10k.json`](marrow/bench/receipts/java_blockentity_10k.json)) |
+| 10,000-node SoA factory tick | **28.83 µs/tick** | **0 B** allocated, 346.9M nodes/s (**7,500 edges**). vs. OpenJDK 25 `HashMap<Long, BlockEntity>`: **393.27 µs/tick** (246.2 KB/tick) and cached direct-ref OOP: **166.44 µs/tick**. both at **10,256 edges** ([`java_blockentity_10k.json`](marrow/bench/receipts/java_blockentity_10k.json)) |
 | Incremental hot reload (`marrow dev --once`) | **292 ms** | Rebuild + live `HTTP 200` reload |
 | Legacy JAR audit (`audit-legacy`) | **19.0 ms** | 24 JARs + 179 nested Jar-in-Jar (9,452 entries) |
 | Loader + shader stack size (disk) | **74.2 MiB → 58.7 KiB** | Top-30 Modrinth shaderpack ZIPs (77.8 MB decimal) vs. Bloodstream 30-pack ZIP (1,294× smaller). Fabric 0.19.3 + API + Iris + Sodium = **10.53 MiB**; NeoForge 21.1.250 + Iris + Sodium = **18.27 MiB** ([`bundle_sizes.json`](marrow/bench/receipts/bundle_sizes.json)) |
@@ -87,7 +87,7 @@ All figures below come from real Windows x64 runs (`marrow.exe bench` / `dev` / 
 
 ## How it works & packages
 
-Marrow compiles a modpack's manifests, hooks, and assets ahead of time into one immutable, content-addressed `.clot` image that the loader maps straight into memory (`mmap`) and checks with BLAKE3-256. A tiny Java host agent (`marrow/host`) bridges Minecraft across `1.7.10`, `1.21.1`, and `26.1.2` over a single 10-function C ABI (FFM on Java 25, JNI on Java 8/21) — with zero ASM or Mixin. Mods declare `caps: []` (deny-by-default) and are quarantined automatically after 3 traps in 60 seconds.
+Marrow compiles a modpack's manifests, hooks, and assets ahead of time into one immutable, content-addressed `.clot` image that the loader maps straight into memory (`mmap`) and checks with BLAKE3-256. A tiny Java host agent (`marrow/host`) bridges Minecraft across `1.7.10`, `1.21.1`, and `26.1.2` over a single 10-function C ABI (FFM on Java 25, JNI on Java 8/21). with zero ASM or Mixin. Mods declare `caps: []` (deny-by-default) and are quarantined automatically after 3 traps in 60 seconds.
 
 Every Blood package lives in [`workspace.blood`](workspace.blood) under a strict dependency DAG (`Tier(dep) < Tier(pkg)`):
 
@@ -132,8 +132,8 @@ marrow mcp --game-dir ./run             # stdio MCP server exposing 7 driver too
 
 Marrow is in **active development**. The core Marrow packages, native runtime, `marrow` CLI, Java host agent, headless driver, and five built-in mods (`Bloodstream`, `Vitals`, `Optic`, `Probe`, and `Siphon`) are in this repository. Upcoming flagship mods include unofficial MIT/CC0 clean-room rewrites of **Mekanism**, **Ender IO**, and **Refined Storage**.
 
-- [`AGENTS.md`](AGENTS.md) — repository rules, portability contract, and Definition of Done
-- [`docs/specs/MARROW_ARCHITECTURE.md`](docs/specs/MARROW_ARCHITECTURE.md) — wire ABI, `.clot` layout, and full architecture spec
-- [`docs/ledgers/BLOCKERS.md`](docs/ledgers/BLOCKERS.md) — Marrow SDK, host, and E2E gaps encountered while dogfooding
-- [`docs/ledgers/BLOOD_FEEDBACK.md`](docs/ledgers/BLOOD_FEEDBACK.md) — Blood compiler, runtime, and stdlib issues logged upstream
-- [`LICENSE`](LICENSE) — MIT
+- [`AGENTS.md`](AGENTS.md). repository rules, portability contract, and Definition of Done
+- [`docs/specs/MARROW_ARCHITECTURE.md`](docs/specs/MARROW_ARCHITECTURE.md). wire ABI, `.clot` layout, and full architecture spec
+- [`docs/ledgers/BLOCKERS.md`](docs/ledgers/BLOCKERS.md) | Marrow SDK, host, and E2E gaps encountered while dogfooding
+- [`docs/ledgers/BLOOD_FEEDBACK.md`](docs/ledgers/BLOOD_FEEDBACK.md). Blood compiler, runtime, and stdlib issues logged upstream
+- [`LICENSE`](LICENSE). MIT

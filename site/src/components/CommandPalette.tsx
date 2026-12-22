@@ -11,6 +11,7 @@ interface CmdItem {
   label: string;
   group: string;
   hint?: string;
+  keywords?: string;
   run: () => void;
 }
 
@@ -45,6 +46,8 @@ export function CommandPalette() {
         id: `doc-${d.slug}`,
         label: d.title,
         group: "Docs",
+        hint: d.group,
+        keywords: `${d.slug} ${d.short} ${d.summary}`,
         run: () => { navigate(`/docs/${d.slug}`); close(); },
       })),
       ...API_ITEMS.map((a) => ({
@@ -61,7 +64,7 @@ export function CommandPalette() {
     const q = query.trim().toLowerCase();
     if (!q) return items.slice(0, 10);
     return items
-      .filter((it) => (it.label + " " + it.group + " " + (it.hint ?? "")).toLowerCase().includes(q))
+      .filter((it) => (it.label + " " + it.group + " " + (it.hint ?? "") + " " + (it.keywords ?? "")).toLowerCase().includes(q))
       .slice(0, 16);
   }, [items, query]);
 

@@ -6,7 +6,7 @@
  */
 import { rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { DOC_PAGES } from "../src/data/docsData";
+import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES } from "../src/data/docsData";
 import { API_ITEMS, API_PACKAGES } from "../src/generated/apiDocs";
 
 const SITE_DIR = resolve(import.meta.dir, "..");
@@ -21,49 +21,63 @@ interface RouteSpec {
   title: string;
   description: string;
   ogImage?: string;
+  canonicalPath?: string;
+  noSitemap?: boolean;
 }
 
 const ROUTES: RouteSpec[] = [
   {
     url: "/",
     outFile: "index.html",
-    title: "Marrow — The modern mod loader for Minecraft.",
+    title: "Marrow",
     description:
-      "Instant startup, higher frame rates, and live reload on save. Built in Blood — write a mod once and run it across 1.7.10, 1.21.1, and 26.1.2.",
+      "Instant startup, higher frame rates, and live reload on save. Built in Blood. Write a mod once and run it on vanilla 1.21.1 and 26.1.2 (1.7.10 planned).",
     ogImage: "/media/bloodstream-poster.webp",
   },
   {
     url: "/docs",
     outFile: "docs/index.html",
-    title: "Docs — Marrow",
+    title: "Docs | Marrow",
     description: "Build, test, and run fast Minecraft mods written in Blood.",
     ogImage: "/media/bloodstream-poster.webp",
   },
   ...DOC_PAGES.map((doc) => ({
     url: `/docs/${doc.slug}`,
     outFile: `docs/${doc.slug}/index.html`,
-    title: `${doc.title} — Marrow Docs`,
+    title: `${doc.title} | Marrow Docs`,
     description: doc.summary,
     ogImage: "/media/bloodstream-poster.webp",
   })),
+  ...Object.entries(DOC_ALIASES).map(([alias, target]) => {
+    const doc = DOC_BY_SLUG[target] ?? DOC_PAGES[0];
+    return {
+      url: `/docs/${target}`,
+      outFile: `docs/${alias}/index.html`,
+      title: `${doc.title} | Marrow Docs`,
+      description: doc.summary,
+      ogImage: "/media/bloodstream-poster.webp",
+      canonicalPath: `/docs/${target}`,
+      noSitemap: true,
+    };
+  }),
   {
     url: "/api",
     outFile: "api/index.html",
-    title: "API Reference — Marrow",
+    title: "API Reference | Marrow",
     description: "Searchable API reference for Marrow's Blood SDK and runtime packages.",
     ogImage: "/media/rtx-drawer.webp",
   },
   {
     url: "/playground",
     outFile: "playground/index.html",
-    title: "Playground — Marrow",
+    title: "Playground | Marrow",
     description: "Inspect .clot sections and edit marrow.blood manifests.",
     ogImage: "/media/rtx-sunset-solas.webp",
   },
   {
     url: "/404",
     outFile: "404.html",
-    title: "Not Found — Marrow",
+    title: "Not Found | Marrow",
     description: "Page not found.",
     ogImage: "/media/rtx-night-solas.webp",
   },
@@ -78,15 +92,15 @@ function buildLlmsTxt(): string {
   const pkgList = API_PACKAGES.map((p) => `- \`${p.dir}\` (Tier ${p.tier}, ${p.count} symbols): ${p.summary}`).join("\n");
   return `# Marrow (${ORIGIN})
 
-> Standalone mod loader for vanilla Minecraft 1.7.10, 1.21.1, and 26.1.2. No Forge, NeoForge, Fabric, or Mixin required. Instant startup, higher frame rates, and live reload on save.
+> Standalone mod loader for vanilla Minecraft 26.1.2 and 1.21.1 (1.7.10 tracked in BLK-009). No other mod loaders required. Instant startup, higher frame rates, and live reload on save.
 
 ## Public SDK (\`marrow/sdk\`)
 Four runtime services plus the \`SimHost\` test layer:
-1. \`Host\` — frame, time, position (\`Vec3d\`), input, commands, messaging, assets, config, logging, mod lifecycle.
-2. \`Ui\` — 8 immediate-mode widgets (panel, tab, button, slider, toggle, text, input, plot) emitting a semantic UI tree.
-3. \`Gpu\` — viewport, FOV, camera override, shader pack switching, uniform knobs, rain, time01.
-4. \`Sim\` — seed, block read/write, chunk column & ore emission, SoA MachineWorld factory nodes.
-5. \`SimHost\` — deterministic in-memory test layer implementing Host, Ui, Gpu, and Sim without a JVM.
+1. \`Host\`, frame, time, position (\`Vec3d\`), input, commands, messaging, assets, config, logging, mod lifecycle.
+2. \`Ui\`. 8 immediate-mode widgets (panel, tab, button, slider, toggle, text, input, plot) emitting a semantic UI tree.
+3. \`Gpu\`, viewport, FOV, camera override, shader pack switching, uniform knobs, rain, time01.
+4. \`Sim\`, seed, block read/write, and chunk column & ore emission (pair with domain-neutral \`marrow/resource\`, \`marrow/craft\`, and \`marrow/graph\` for machines and networks).
+5. \`SimHost\`, deterministic in-memory test layer implementing Host, Ui, Gpu, and Sim without a JVM.
 
 ## Guides
 ${docsList}
@@ -100,7 +114,7 @@ ${pkgList}
 - RTX 5070 Ti 3440x1440 rd=12 (3440x1421 actual framebuffer): MakeUp UltraFast 665.7 vs 271.4 FPS (2.45x), Comp. Reimagined 473.9 vs 174.2 FPS (2.72x), Comp. Unbound 463.7 vs 166.9 FPS (2.78x), BSL 430.8 vs 196.2 FPS (2.20x).
 - Apple M4 Air 1080p rd=12 (fanless, cool idle): Comp. Reimagined 158.4 vs 57.2 FPS (2.77x); 30/30 top packs run vs Iris 15/30 on macOS OpenGL 4.1. Caveat: on sustained 2560x1664 Mellow, Iris led 77.6 vs 59.9 FPS (0.77x).
 - PrismLauncher startup logs: Bloodstream 1.21.1 (5 JARs) 15.19 s title; Distantly Optimized 26.1.2 (24 JARs + 179 nested) 24.00 s; IE-Expert-GTNH 1.7.10 (146 JARs) 40.19 s FML; ATM10: Sky 1.21.1 (329 JARs) 45.80 s title / 79.36 s in-game; Enigmatica 2: Expert 1.12.2 (271 JARs) 96.12 s.
-- Loader size on disk: marrow-agent.jar 42.2 KiB vs Fabric+API+Iris+Sodium 10.53 MiB vs NeoForge+Iris+Sodium 18.27 MiB.
+- Loader size on disk: marrow-agent.jar 38.8 KiB vs Fabric+API+Iris+Sodium 10.53 MiB vs NeoForge+Iris+Sodium 18.27 MiB.
 
 ## Routes
 - ${ORIGIN}/
@@ -112,7 +126,7 @@ ${pkgList}
 }
 
 function buildSitemap(): string {
-  const urls = ROUTES.filter((r) => r.url !== "/404")
+  const urls = ROUTES.filter((r) => r.url !== "/404" && !r.noSitemap)
     .map((r) => `  <url><loc>${ORIGIN}${r.url}</loc></url>`)
     .join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -129,7 +143,7 @@ async function main() {
 
   for (const route of ROUTES) {
     const appHtml = render(route.url);
-    const canonical = route.url === "/404" ? ORIGIN + "/" : ORIGIN + route.url;
+    const canonical = route.url === "/404" ? ORIGIN + "/" : ORIGIN + (route.canonicalPath ?? route.url);
     const ogImg = ORIGIN + (route.ogImage ?? "/media/bloodstream-poster.webp");
     const metaTags = [
       `<link rel="canonical" href="${escapeAttr(canonical)}" />`,

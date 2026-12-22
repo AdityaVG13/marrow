@@ -28,7 +28,7 @@ const SHELL_RULES: [RegExp, Role | null][] = [
   [/"(?:\\.|[^"\\\n])*"?|'(?:[^'\\\n]|\\.)*'?/y, "s"],
   [/--?[a-zA-Z0-9_-]+/y, "a"],
   [/(?:\.\\marrow\.exe|\.\/marrow)\b/y, "k"],
-  [/\b(?:git|marrow|blood|curl|brew|bun|npx|java|cd|cat|mkdir|export|set)\b/y, "k"],
+  [/\b(?:git|marrow|blood|curl|irm|iex|sh|brew|bun|npx|java|cd|cat|mkdir|export|set)\b/y, "k"],
   [/\b\d+(?:\.\d+)*\b/y, "n"],
   [/[|&;><=()]/y, "p"],
   [/[A-Za-z0-9_./\\:-]+/y, null],

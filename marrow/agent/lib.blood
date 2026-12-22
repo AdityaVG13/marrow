@@ -70,6 +70,10 @@ pub enum WaitKind {
     StateEq,
     /// Complete once no pending actions remain queued on `AgentServer`.
     Idle,
+    /// Complete once `wire.HOST_FLAG_SPLASH_DONE` is observed (or `srv.splash_done` is `true`).
+    SplashDone,
+    /// Complete once the bot job identified by `target_frame` has terminated.
+    JobDone,
 }
 
 /// Single structured log entry stored inside `AgentServer.logs`.
@@ -225,6 +229,22 @@ pub struct AgentServer {
     pub pending_knobs: Vec<(str, f32)>
     /// Queued mod slot enable/disable updates `(slot, enabled)` drained by `runtime`.
     pub pending_toggles: Vec<(u32, bool)>
+    /// Headless bot controller managing queued locomotion/interaction jobs and the event ring.
+    pub bot_ctrl: bot.BotController
+    /// Active or idle headless video recording session state machine.
+    pub rec: video.RecordSession
+    /// Rolling frame, GPU, server-tick, and per-slot latency profiler.
+    pub profiler: diag.FrameProfiler
+    /// Fixed-capacity Chrome Trace / Perfetto span ring recorded while `trace_active` is `true`.
+    pub trace: diag.TraceRing
+    /// `true` while span recording into `trace` is armed via `POST /trace/start`.
+    pub trace_active: bool
+    /// Queued world-mutation and admin actions drained by `runtime` via `take_pending_world_actions`.
+    pub pending_world_actions: Vec<WorldAction>
+    /// `true` once `wire.HOST_FLAG_SPLASH_DONE` is set in `HostFrame.host_flags`.
+    pub splash_done: bool
+    /// Most recent frame draw-call count reported on `GET /bench` (`0` when unset).
+    pub draw_calls: u32
     /// Index of the oldest entry in `logs` once `logs.len() == MAX_LOGS`.
     priv log_head: u64
     /// Number of entries in `waits` with `active == true` (fast zero-alloc idle check).
@@ -855,6 +875,14 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         pending_pack_instant: false,
         pending_knobs: Vec.new<(str, f32)>(),
         pending_toggles: Vec.new<(u32, bool)>(),
+        bot_ctrl: bot.BotController.new(),
+        rec: video.RecordSession.idle(),
+        profiler: diag.FrameProfiler.new(),
+        trace: diag.TraceRing.new(),
+        trace_active: false,
+        pending_world_actions: Vec.new<WorldAction>(),
+        splash_done: false,
+        draw_calls: 0u32,
         log_head: 0u64,
         active_wait_count: 0u32,
         cid_buf: [0u8; 4],
@@ -932,6 +960,9 @@ pub fn stop_server(mut srv: AgentServer) needs { sys.SysC, std.sys.Fs } {
     srv.port = 0u32
     srv.waits.clear()
     srv.active_wait_count = 0u32
+    bot.cancel_all(mut srv.bot_ctrl)
+    video.RecordSession.request_stop(mut srv.rec)
+    srv.trace_active = false
     if srv.game_dir.len() > 0u64 {
         let path: str = control_json_path(srv.game_dir)
         let _removed: bool = try_remove_file(path)
@@ -1737,6 +1768,14 @@ priv fn encode_state_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.
     push_dec_u64(mut out, active_pack.to_u64())
     out.push_str(",\"quit_requested\":")
     out.push_str(if srv.quit_requested { "true" } else { "false" })
+    out.push_str(",\"splash_done\":")
+    out.push_str(if effective_splash_done(srv, frame) { "true" } else { "false" })
+    out.push_str(",\"active_job_id\":")
+    push_dec_u64(mut out, bot.active_job_id(srv.bot_ctrl).to_u64())
+    out.push_str(",\"recording\":")
+    out.push_str(if is_recording_active(srv) { "true" } else { "false" })
+    out.push_str(",\"tracing\":")
+    out.push_str(if srv.trace_active { "true" } else { "false" })
     out.push_byte('}')
     finish_utf8(out)
 }
@@ -1774,8 +1813,22 @@ priv fn encode_bench_json(srv: AgentServer, frame: wire.HostFrame, gpu_ctx: gpu.
     push_fixed_f64(mut out, gpu_ms)
     out.push_str(",\"programs_cached\":")
     push_dec_u64(mut out, gpu_ctx.programs_cached.to_u64())
+    let frame_stats: diag.StatSummary = diag.RingStats.summary(srv.profiler.frame_us)
+    let server_stats: diag.StatSummary = diag.RingStats.summary(srv.profiler.server_tick_us)
     out.push_str(",\"programs_compiled\":")
     push_dec_u64(mut out, gpu_ctx.programs_compiled.to_u64())
+    out.push_str(",\"frame_p50_us\":")
+    push_dec_u64(mut out, frame_stats.p50_us.to_u64())
+    out.push_str(",\"frame_p95_us\":")
+    push_dec_u64(mut out, frame_stats.p95_us.to_u64())
+    out.push_str(",\"frame_p99_us\":")
+    push_dec_u64(mut out, frame_stats.p99_us.to_u64())
+    out.push_str(",\"server_p50_us\":")
+    push_dec_u64(mut out, server_stats.p50_us.to_u64())
+    out.push_str(",\"server_p95_us\":")
+    push_dec_u64(mut out, server_stats.p95_us.to_u64())
+    out.push_str(",\"java_block_entities\":0,\"draw_calls\":")
+    push_dec_u64(mut out, srv.draw_calls.to_u64())
     out.push_str(",\"mods\":[")
     let emitted: u64 = 0u64
     let i: u64 = 0u64
@@ -1863,6 +1916,18 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
         let cur: str = if srv.quit_requested { "true" } else { "false" }
         return cur == expected
     }
+    if field == "splash_done" {
+        let cur: str = if effective_splash_done(srv, frame) { "true" } else { "false" }
+        return cur == expected
+    }
+    if field == "recording" {
+        let cur: str = if is_recording_active(srv) { "true" } else { "false" }
+        return cur == expected
+    }
+    if field == "tracing" {
+        let cur: str = if srv.trace_active { "true" } else { "false" }
+        return cur == expected
+    }
     if field == "mc_version" {
         return srv.mc_ver == expected
     }
@@ -1879,6 +1944,8 @@ priv fn state_field_equals(srv: AgentServer, frame: wire.HostFrame, field: str, 
         push_dec_u64(mut buf, srv.traps.total_traps.to_u64())
     } else if field == "frame" {
         push_dec_u64(mut buf, wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX))
+    } else if field == "active_job_id" {
+        push_dec_u64(mut buf, bot.active_job_id(srv.bot_ctrl).to_u64())
     } else {
         return false
     }
@@ -1891,7 +1958,9 @@ priv fn is_server_idle(srv: AgentServer) -> bool {
         && srv.pending_keys.is_empty()
         && srv.pending_cmds.is_empty()
         && srv.pending_knobs.is_empty()
+        && srv.pending_world_actions.is_empty()
         && srv.pending_pack < 0i32
+        && bot.is_idle(srv.bot_ctrl)
 }
 
 priv fn wait_is_satisfied(
@@ -1906,6 +1975,8 @@ priv fn wait_is_satisfied(
         .TreeHas => ui.find_node_bounds(ui_ctx, w.target_id) is .Some,
         .StateEq => state_field_equals(srv, frame, w.target_id, w.expected_val),
         .Idle => is_server_idle(srv),
+        .SplashDone => effective_splash_done(srv, frame),
+        .JobDone => is_bot_job_done(srv.bot_ctrl, (w.target_frame & 0xFFFFFFFFu64).to_u32()),
     }
 }
 
@@ -1969,7 +2040,8 @@ priv fn handle_wait_request(
     ui_ctx: ui.UiContext,
     client_id: i32,
     body: [u8],
-) -> Option<std.bytes.Bytes> needs { std.sys.Clock } {
+    now_ns: u64,
+) -> Option<std.bytes.Bytes> {
     if !json_object_is_complete(body) {
         return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
     }
@@ -1992,7 +2064,6 @@ priv fn handle_wait_request(
     }
 
     let cur_frame: u64 = wire.get_u64_le(frame.bytes, wire.HF_FRAME_INDEX)
-    let now_ns: u64 = std.sys.Clock.now()
     let delta_ns: u64 = timeout_ms * 1000000u64
     let deadline_ns: u64 = if now_ns > 18446744073709551615u64 - delta_ns {
         18446744073709551615u64
@@ -2151,6 +2222,76 @@ priv fn handle_wait_request(
         .None => (),
     }
 
+    let splash_opt: Option<std.json.Cursor> = try {
+        c.opt_field("splash_done")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    match splash_opt {
+        .Some(sc) => {
+            let want_splash: bool = try {
+                sc.as_bool()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if !want_splash {
+                return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+            }
+            if effective_splash_done(srv, frame) {
+                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+            }
+            let pw: PendingWait = PendingWait {
+                client_id: client_id,
+                kind: .SplashDone,
+                target_frame: 0u64,
+                target_id: "",
+                expected_val: "",
+                deadline_ns: deadline_ns,
+                active: true,
+            }
+            if queue_wait(mut srv, move pw) {
+                return .None
+            }
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        },
+        .None => (),
+    }
+
+    let job_opt: Option<std.json.Cursor> = try {
+        c.opt_field("job_done")?
+    } catch {
+        std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+    }
+    match job_opt {
+        .Some(jc) => {
+            let jid: u64 = try {
+                jc.as_u64()?
+            } catch {
+                std.json.Bad { .. } => return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}")),
+            }
+            if jid == 0u64 || jid > 4294967295u64 {
+                return .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
+            }
+            if is_bot_job_done(srv.bot_ctrl, jid.to_u32()) {
+                return .Some(build_json_response(200u16, encode_wait_ok_json(cur_frame)))
+            }
+            let pw: PendingWait = PendingWait {
+                client_id: client_id,
+                kind: .JobDone,
+                target_frame: jid,
+                target_id: "",
+                expected_val: "",
+                deadline_ns: deadline_ns,
+                active: true,
+            }
+            if queue_wait(mut srv, move pw) {
+                return .None
+            }
+            return .Some(build_json_response(503u16, "{\"error\":\"wait_queue_full\"}"))
+        },
+        .None => (),
+    }
+
     .Some(build_json_response(400u16, "{\"error\":\"bad_wait\"}"))
 }
 
@@ -2220,6 +2361,31 @@ priv fn handle_screenshot_request(
     build_http_response(200u16, "image/png", png.view_of())
 }
 
+priv enum DispatchOutcome {
+    Reply(std.bytes.Bytes),
+    Parked,
+    Screenshot(u64, u64),
+}
+
+/// Pure variant of `dispatch_http_request` requiring neither `sys.SysC` nor `std.sys.Clock`.
+/// Enforces the exact same HTTP/1.1 security firewall and routing for every endpoint except
+/// `GET /screenshot`, which returns `503 {"error":"gpu_unavailable"}`.
+pub fn dispatch_http_pure(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    client_id: i32,
+    now_ns: u64,
+    raw_req: [u8],
+) -> Option<Vec<u8>> {
+    match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req) {
+        .Reply(b) => .Some(std.bytes.Bytes.into_vec(move b)),
+        .Parked => .None,
+        .Screenshot(_qs, _qe) => .Some(std.bytes.Bytes.into_vec(build_json_response(503u16, "{\"error\":\"gpu_unavailable\"}"))),
+    }
+}
+
 /// Processes a single complete raw HTTP/1.1 request against `srv`, `frame`, `ui_ctx`, and
 /// `gpu_ctx`. Returns `.Some(response_bytes)` for immediate responses, or `.None` when a
 /// `POST /wait` request was parked asynchronously for `client_id`.
@@ -2245,8 +2411,25 @@ priv fn dispatch_http_bytes(
     client_id: i32,
     raw_req: [u8],
 ) -> Option<std.bytes.Bytes> needs { sys.SysC, std.sys.Clock } {
+    let now_ns: u64 = std.sys.Clock.now()
+    match dispatch_http_core(mut srv, mut frame, mut ui_ctx, gpu_ctx, client_id, now_ns, raw_req) {
+        .Reply(b) => .Some(move b),
+        .Parked => .None,
+        .Screenshot(qs, qe) => .Some(handle_screenshot_request(frame, mut gpu_ctx, raw_req[qs..qe])),
+    }
+}
+
+priv fn dispatch_http_core(
+    mut srv: AgentServer,
+    mut frame: wire.HostFrame,
+    mut ui_ctx: ui.UiContext,
+    gpu_ctx: gpu.GpuPipeline,
+    client_id: i32,
+    now_ns: u64,
+    raw_req: [u8],
+) -> DispatchOutcome {
     let .Some((hdr_end, body_start)) = find_header_end(raw_req) else {
-        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+        return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
     let head: [u8] = raw_req[0u64..hdr_end]
     let body: [u8] = raw_req[body_start..raw_req.len()]
@@ -2262,20 +2445,20 @@ priv fn dispatch_http_bytes(
         sp1 += 1u64
     }
     if sp1 == 0u64 || sp1 >= req_line.len() {
-        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+        return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
     let sp2: u64 = sp1 + 1u64
     while sp2 < req_line.len() && req_line[sp2] != 32u8 {
         sp2 += 1u64
     }
     if sp2 == sp1 + 1u64 || sp2 >= req_line.len() {
-        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+        return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
     let method: [u8] = req_line[0u64..sp1]
     let target: [u8] = req_line[(sp1 + 1u64)..sp2]
     let version: [u8] = req_line[(sp2 + 1u64)..req_line.len()]
     if !eq_str_bytes("HTTP/1.1", version) && !eq_str_bytes("HTTP/1.0", version) {
-        return .Some(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
+        return .Reply(build_json_response(400u16, "{\"error\":\"bad_request\"}"))
     }
 
     // Extract headers block after request line and run the firewall before routing.
@@ -2290,62 +2473,64 @@ priv fn dispatch_http_bytes(
     let tok_bytes: [u8] = srv.token
     let auth_rc: u8 = inspect_auth_headers(hdr_slice, tok_bytes, srv.port)
     if auth_rc == AUTH_CROSS_ORIGIN {
-        return .Some(build_json_response(403u16, "{\"error\":\"cross_origin_forbidden\"}"))
+        return .Reply(build_json_response(403u16, "{\"error\":\"cross_origin_forbidden\"}"))
     }
     if auth_rc == AUTH_INVALID_HOST {
-        return .Some(build_json_response(403u16, "{\"error\":\"invalid_host\"}"))
+        return .Reply(build_json_response(403u16, "{\"error\":\"invalid_host\"}"))
     }
     if auth_rc != AUTH_OK {
-        return .Some(build_json_response(401u16, "{\"error\":\"unauthorized\"}"))
+        return .Reply(build_json_response(401u16, "{\"error\":\"unauthorized\"}"))
     }
 
     // Split `<target>` into `<path>` and `<query>`.
+    let target_start: u64 = sp1 + 1u64
     let qpos: u64 = 0u64
     while qpos < target.len() && target[qpos] != '?' {
         qpos += 1u64
     }
     let path: [u8] = target[0u64..qpos]
-    let query: [u8] = if qpos < target.len() {
-        target[(qpos + 1u64)..target.len()]
-    } else {
-        target[target.len()..target.len()]
-    }
+    let q_start: u64 = if qpos < target.len() { target_start + qpos + 1u64 } else { sp2 }
+    let q_end: u64 = sp2
+    let query: [u8] = raw_req[q_start..q_end]
 
     let is_get: bool = eq_str_bytes("GET", method)
     let is_post: bool = eq_str_bytes("POST", method)
 
     if eq_str_bytes("/state", path) {
-        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return .Some(build_json_response(200u16, encode_state_json(srv, frame, gpu_ctx)))
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(build_json_response(200u16, encode_state_json(srv, frame, gpu_ctx)))
     }
     if eq_str_bytes("/tree", path) {
-        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return .Some(build_json_response(200u16, ui.encode_tree_json(ui_ctx)))
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(build_json_response(200u16, ui.encode_tree_json(ui_ctx)))
     }
     if eq_str_bytes("/act", path) {
-        if !is_post { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         match parse_action_bytes(body) {
             .Some(act) => {
                 apply_action(mut srv, mut frame, mut ui_ctx, move act)
-                return .Some(build_json_response(200u16, "{\"ok\":true}"))
+                return .Reply(build_json_response(200u16, "{\"ok\":true}"))
             },
-            .None => return .Some(build_json_response(400u16, "{\"error\":\"bad_action\"}")),
+            .None => return .Reply(handle_bot_media_action(mut srv, frame, mut ui_ctx, body)),
         }
     }
     if eq_str_bytes("/wait", path) {
-        if !is_post { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return handle_wait_request(mut srv, frame, ui_ctx, client_id, body)
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        match handle_wait_request(mut srv, frame, ui_ctx, client_id, body, now_ns) {
+            .Some(b) => return .Reply(move b),
+            .None => return .Parked,
+        }
     }
     if eq_str_bytes("/screenshot", path) {
-        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return .Some(handle_screenshot_request(frame, mut gpu_ctx, query))
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Screenshot(q_start, q_end)
     }
     if eq_str_bytes("/bench", path) {
-        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
-        return .Some(build_json_response(200u16, encode_bench_json(srv, frame, gpu_ctx)))
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(build_json_response(200u16, encode_bench_json(srv, frame, gpu_ctx)))
     }
     if eq_str_bytes("/logs", path) {
-        if !is_get { return .Some(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
         let since_key: [u8] = "since"
         let since: u64 = match find_query_param_bytes(query, since_key) {
             .None => 0u64,
@@ -2355,18 +2540,47 @@ priv fn dispatch_http_bytes(
                 } else {
                     match parse_u64_ascii(sv) {
                         .Some(v) => v,
-                        .None => return .Some(build_json_response(400u16, "{\"error\":\"bad_query\"}")),
+                        .None => return .Reply(build_json_response(400u16, "{\"error\":\"bad_query\"}")),
                     }
                 }
             },
         }
-        return .Some(build_json_response(200u16, encode_logs_json(srv, since)))
+        return .Reply(build_json_response(200u16, encode_logs_json(srv, since)))
+    }
+    if eq_str_bytes("/events", path) {
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_events_request(srv, query))
+    }
+    if eq_str_bytes("/record/start", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_record_start(mut srv, mut frame, body, now_ns))
+    }
+    if eq_str_bytes("/record/stop", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_record_stop(mut srv, mut frame))
+    }
+    if eq_str_bytes("/record/status", path) {
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_record_status(srv))
+    }
+    if eq_str_bytes("/trace/start", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_trace_start(mut srv, body))
+    }
+    if eq_str_bytes("/trace/stop", path) {
+        if !is_post { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_trace_stop(mut srv))
+    }
+    if eq_str_bytes("/trace/last", path) {
+        if !is_get { return .Reply(build_json_response(405u16, "{\"error\":\"method_not_allowed\"}")) }
+        return .Reply(handle_trace_last(srv))
     }
 
-    .Some(build_json_response(404u16, "{\"error\":\"not_found\"}"))
+    .Reply(build_json_response(404u16, "{\"error\":\"not_found\"}"))
 }
 
-priv fn sync_frame_telemetry(srv: AgentServer, mut frame: wire.HostFrame) {
+priv fn sync_frame_telemetry(mut srv: AgentServer, mut frame: wire.HostFrame) {
+    srv.splash_done = read_splash_done(frame)
     wire.put_u32_le(mut frame.bytes, wire.HF_TRAP_COUNT, srv.traps.total_traps)
     wire.put_u32_le(mut frame.bytes, wire.HF_QUARANTINED_COUNT, srv.traps.quarantined_count)
     wire.put_u32_le(mut frame.bytes, wire.HF_CONTROL_PORT, srv.port)
@@ -2392,7 +2606,7 @@ pub fn poll_once(
     if !srv.ready {
         return 0u32
     }
-    sync_frame_telemetry(srv, mut frame)
+    sync_frame_telemetry(mut srv, mut frame)
     if srv.active_wait_count > 0u32 {
         let now_ns: u64 = std.sys.Clock.now()
         drain_waits(mut srv, frame, ui_ctx, now_ns)

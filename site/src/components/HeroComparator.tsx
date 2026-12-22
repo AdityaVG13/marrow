@@ -230,7 +230,7 @@ export function HeroComparator() {
             ))}
           </div>
         ) : (
-          <span className="stage-caption">Placeholder — pre-Marrow prototype capture (replacing before release)</span>
+          <span className="stage-caption">Placeholder: pre-Marrow prototype capture (replacing before release)</span>
         )}
       </div>
     </div>

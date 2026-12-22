@@ -1022,3 +1022,370 @@ test "edge cases: NaN state floats, escaped Windows reload path, action defaults
         assert remove_tree_ok(tmp_dir)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Wave 6 pure tests (zero `provide { sys.SysC }` — exercises full HTTP/1.1
+// firewall, routing, bot actions, events, recording, trace, and bench JSON)
+// ---------------------------------------------------------------------------
+
+priv fn send_pure(
+    mut s: AgentServer,
+    mut f: wire.HostFrame,
+    mut u: ui.UiContext,
+    g: gpu.GpuPipeline,
+    method: str,
+    target: str,
+    now_ns: u64,
+    body: str,
+) -> (u16, str) {
+    let req: Vec<u8> = make_req(method, target, s.port, s.token, "", body)
+    let .Some(resp) = dispatch_http_pure(mut s, mut f, mut u, g, 0i32, now_ns, req.view_of()) else {
+        return (0u16, "")
+    }
+    let (st, _h, b) = split_resp(resp.view_of())
+    (st, b)
+}
+
+test "wave6 state splash_done, bot_media flags, and wait predicates (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40101u32)
+    let frame: wire.HostFrame = make_frame()
+    wire.put_u64_le(mut frame.bytes, wire.HF_FRAME_INDEX, 12u64)
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Initial GET /state: splash_done=false, active_job_id=0, recording=false, tracing=false.
+    let (st0, b0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 1000u64, "")
+    assert st0 == 200u16
+    let c0: std.json.Cursor = std.json.Cursor.new(b0)
+    let ok0: bool = try {
+        !c0.field("splash_done")?.as_bool()?
+            && c0.field("active_job_id")?.as_u64()? == 0u64
+            && !c0.field("recording")?.as_bool()?
+            && !c0.field("tracing")?.as_bool()?
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ok0
+
+    // POST /wait splash_done=true parks while flag is unset; splash_done=false -> 400.
+    let (sw_bad, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"splash_done\":false}")
+    assert sw_bad == 400u16
+    let (sw_park, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 1000u64, "{\"splash_done\":true}")
+    assert sw_park == 0u16
+
+    // Set HOST_FLAG_SPLASH_DONE on HostFrame -> GET /state reports true, wait resolves immediately.
+    let cur_flags: u32 = wire.get_u32_le(frame.bytes, wire.HF_HOST_FLAGS)
+    wire.put_u32_le(mut frame.bytes, wire.HF_HOST_FLAGS, cur_flags | wire.HOST_FLAG_SPLASH_DONE)
+    sync_frame_telemetry(mut srv, mut frame)
+    assert srv.splash_done
+    let (st1, b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 2000u64, "")
+    assert st1 == 200u16
+    let c1: std.json.Cursor = std.json.Cursor.new(b1)
+    assert (try { c1.field("splash_done")?.as_bool()? } catch { std.json.Bad { .. } => false })
+    let (sw_ok, bw_ok) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 2000u64, "{\"splash_done\":true}")
+    assert sw_ok == 200u16
+    assert bw_ok == "{\"ok\":true,\"frame\":12}"
+    let (swe_ok, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 2000u64, "{\"state_eq\":{\"field\":\"splash_done\",\"value\":true}}")
+    assert swe_ok == 200u16
+
+    // Enqueue a move job -> job_done parks; invalid job_done=0 -> 400; cancel -> job_done=200.
+    let (sa, ba) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 2000u64, "{\"type\":\"move\",\"forward\":true,\"ticks\":5}")
+    assert sa == 200u16
+    assert ba == "{\"ok\":true,\"job_id\":1}"
+    let (sj_bad, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 2000u64, "{\"job_done\":0}")
+    assert sj_bad == 400u16
+    let (sj_park, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 2000u64, "{\"job_done\":1}")
+    assert sj_park == 0u16
+    let (si_park, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 2000u64, "{\"idle\":true}")
+    assert si_park == 0u16
+
+    // Step one tick to activate job 1 and check active_job_id in GET /state.
+    let pose: bot.BotPose = bot.bot_pose(0.0f64, 64.0f64, 0.0f64, 0.0f32, 0.0f32)
+    let _vi: bot.VirtualInput = bot.step_tick(mut srv.bot_ctrl, pose, false, 1u64)
+    let (st2, b2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 3000u64, "")
+    assert st2 == 200u16
+    let c2: std.json.Cursor = std.json.Cursor.new(b2)
+    assert (try { c2.field("active_job_id")?.as_u64()? == 1u64 } catch { std.json.Bad { .. } => false })
+
+    let (ss, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 3000u64, "{\"type\":\"stop\",\"job_id\":1}")
+    assert ss == 200u16
+    let (sj_ok, bw_j) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 3000u64, "{\"job_done\":1}")
+    assert sj_ok == 200u16
+    assert bw_j == "{\"ok\":true,\"frame\":12}"
+    let (si_ok, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/wait", 3000u64, "{\"idle\":true}")
+    assert si_ok == 200u16
+}
+
+test "wave6 POST /act dispatches bot locomotion, interaction, and world-mutation verbs (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40102u32)
+    let frame: wire.HostFrame = make_frame()
+    wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS, 10.0f64)
+    wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS + 8u64, 65.0f64)
+    wire.put_f64_le(mut frame.bytes, wire.HF_CAM_POS + 16u64, -5.0f64)
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // Locomotion & interaction verbs enqueue into bot_ctrl with sequential job_id.
+    let (s1, b1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"goto\",\"to\":[10,64,-3],\"radius\":1.5,\"sprint\":true,\"timeout_ms\":10000}")
+    assert s1 == 200u16 && b1 == "{\"ok\":true,\"job_id\":1}"
+    let (s2, b2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"goto\",\"waypoints\":[[1,64,2],[3,64,4]]}")
+    assert s2 == 200u16 && b2 == "{\"ok\":true,\"job_id\":2}"
+    let (s3, b3) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"move\",\"forward\":1.0,\"strafe\":-0.5,\"jump\":true,\"hold_ticks\":4}")
+    assert s3 == 200u16 && b3 == "{\"ok\":true,\"job_id\":3}"
+    let (s4, b4) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"look\",\"at\":[12.5,66.0,-1.0],\"max_deg\":30}")
+    assert s4 == 200u16 && b4 == "{\"ok\":true,\"job_id\":4}"
+    let (s5, b5) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"look\",\"yaw\":90.0,\"pitch\":-15.0}")
+    assert s5 == 200u16 && b5 == "{\"ok\":true,\"job_id\":5}"
+    let (s6, b6) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"dig\",\"pos\":[12,64,-4],\"face\":\"west\",\"expected_ticks\":15,\"timeout_ms\":5000}")
+    assert s6 == 200u16 && b6 == "{\"ok\":true,\"job_id\":6}"
+    let (s7, b7) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"place\",\"pos\":[12,64,-4],\"face\":\"north\",\"u\":0.25,\"v\":0.75,\"sneak\":true,\"hotbar_slot\":2}")
+    assert s7 == 200u16 && b7 == "{\"ok\":true,\"job_id\":7}"
+    let (s8, b8) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"interact\",\"pos\":[10,64,-4],\"face\":\"east\",\"u\":0.2,\"v\":0.8,\"sneak\":true}")
+    assert s8 == 200u16 && b8 == "{\"ok\":true,\"job_id\":8}"
+    let (s9, b9) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"use_item\",\"hold_ticks\":32}")
+    assert s9 == 200u16 && b9 == "{\"ok\":true,\"job_id\":9}"
+    let (s10, b10) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"attack\",\"target\":[5.0,64.0,5.0],\"hold_ticks\":2}")
+    assert s10 == 200u16 && b10 == "{\"ok\":true,\"job_id\":10}"
+    assert bot.queued_count(srv.bot_ctrl) == 10u32
+
+    // Cancel single job, then stop all.
+    let (sc1, bc1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"stop\",\"job_id\":3}")
+    assert sc1 == 200u16 && bc1 == "{\"ok\":true,\"job_id\":3,\"cancelled\":true}"
+    assert bot.queued_count(srv.bot_ctrl) == 9u32
+    let (sc_all, _) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"stop\"}")
+    assert sc_all == 200u16
+    assert bot.is_idle(srv.bot_ctrl)
+
+    // World-mutation, inventory, chat, and alias verbs.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"teleport\",\"pos\":[1.5,70.0,-2.5],\"dim\":-1,\"yaw\":45,\"pitch\":10}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"give\",\"id\":\"minecraft:diamond\",\"count\":16}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"spawn_entity\",\"id\":\"minecraft:zombie\",\"pos\":[4.0,64.0,8.0],\"yaw\":180}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"fill_blocks\",\"min\":[3,64,3],\"max\":[0,64,0],\"id\":\"minecraft:stone\",\"state_meta\":2}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"load_schematic\",\"path\":\"fixtures/arena.schem\",\"pos\":[0,64,0],\"include_air\":true}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"load_chunk\",\"cx\":2,\"cz\":-3,\"dim\":0,\"ticket\":true}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"unload_chunk\",\"cx\":2,\"cz\":-3}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"save_world\",\"flush\":true}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"reload_world\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"set_time\",\"ticks\":6000,\"lock\":true}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"set_weather\",\"kind\":\"rain\",\"ticks\":1200}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"chat\",\"text\":\"hello marrow\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"click_slot\",\"screen_id\":2,\"rev\":7,\"region\":\"hotbar\",\"index\":4,\"action\":\"quick_move\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"select_hotbar\",\"slot\":5}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"type_text\",\"text\":\"search term\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"attack\",\"entity_id\":99}").0 == 200u16
+
+    // type_text with UI id routes into ui.UiContext; set_pack & set_knob update pending queues.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"type_text\",\"id\":\"filter\",\"text\":\"iron\"}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"set_pack\",\"index\":4,\"instant\":true}").0 == 200u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"set_knob\",\"name\":\"bloom\",\"value\":0.75}").0 == 200u16
+
+    let actions: Vec<WorldAction> = take_pending_world_actions(mut srv)
+    assert actions.len() == 16u64
+    assert take_pending_world_actions(mut srv).is_empty()
+    let spawn_ok: bool = match actions[2u64] {
+        .SpawnEntity { entity_id, yaw, .. } => entity_id == "minecraft:zombie" && approx_eq(yaw.to_f64(), 180.0f64, 0.01f64),
+        _ => false,
+    }
+    assert spawn_ok
+    let fill_ok: bool = match actions[3u64] {
+        .FillBlocks { min_x, max_x, block_id, state_meta, .. } => {
+            min_x == 0i32 && max_x == 3i32 && block_id == "minecraft:stone" && state_meta == 2u16
+        },
+        _ => false,
+    }
+    assert fill_ok
+    let schem_ok: bool = match actions[4u64] {
+        .LoadSchematic { path, y, include_air, .. } => path == "fixtures/arena.schem" && y == 64i32 && include_air,
+        _ => false,
+    }
+    assert schem_ok
+    let slot_ok: bool = match actions[12u64] {
+        .ClickSlot { screen_id, rev, slot_region, index, action, .. } => {
+            screen_id == 2u16 && rev == 7u32 && slot_region == "hotbar" && index == 4u16 && action == "quick_move"
+        },
+        _ => false,
+    }
+    assert slot_ok
+
+    assert take_pending_pack(mut srv) == .Some((4u32, true))
+    let knobs: Vec<(str, f32)> = take_pending_knobs(mut srv)
+    assert knobs.len() == 1u64 && knobs[0u64].0 == "bloom" && approx_eq(knobs[0u64].1.to_f64(), 0.75f64, 0.001f64)
+    ui.begin_frame(mut ui_ctx, 320i32, 240i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert ui.input(mut ui_ctx, "filter", "", marrow.rect(0.0f32, 0.0f32, 80.0f32, 20.0f32)) == "iron"
+
+    // Validation & rejection checks -> 400.
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"goto\",\"waypoints\":[]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"goto\",\"to\":[1,2]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"look\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"interact\",\"pos\":[0,0,0],\"face\":\"sideways\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"chat\",\"text\":\"/op me\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"select_hotbar\",\"slot\":9}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"set_weather\",\"kind\":\"blizzard\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"fill_blocks\",\"min\":[0,0,0],\"max\":[100,100,100],\"id\":\"minecraft:air\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"stop\",\"job_id\":0}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"attack\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"load_schematic\",\"path\":\"\",\"pos\":[0,0,0]}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, "{\"type\":\"reload_world\"} junk").0 == 400u16
+}
+
+test "wave6 GET /events, /record, /trace, /bench, and auth firewall (pure)" {
+    let srv: AgentServer = new_offline("", "26.1.2", TEST_TOKEN, 40103u32)
+    let frame: wire.HostFrame = make_frame()
+    wire.put_i32_le(mut frame.bytes, wire.HF_FB_WIDTH, 1280i32)
+    wire.put_i32_le(mut frame.bytes, wire.HF_FB_HEIGHT, 720i32)
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. Firewall still gates new endpoints (401/403) and wrong methods (405).
+    let bad_tok: Vec<u8> = make_req("GET", "/events?since=0", srv.port, "deadbeef", "", "")
+    assert split_resp(dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_tok.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 401u16
+    let bad_origin: Vec<u8> = make_req("POST", "/record/start", srv.port, TEST_TOKEN, "Origin: https://evil.test\r\n", "{}")
+    assert split_resp(dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_origin.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 403u16
+    let bad_sfs: Vec<u8> = make_req("POST", "/trace/start", srv.port, TEST_TOKEN, "Sec-Fetch-Site: cross-site\r\n", "")
+    assert split_resp(dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 0i32, 0u64, bad_sfs.view_of()).unwrap_or(Vec.new<u8>()).view_of()).0 == 403u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/events", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/record/start", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/record/stop", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/status", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/trace/start", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/trace/stop", 0u64, "").0 == 405u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/last", 0u64, "").0 == 405u16
+
+    // 2. GET /events?since= watermark round-trip.
+    let (se0, be0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=0", 0u64, "")
+    assert se0 == 200u16 && be0 == "{\"next_seq\":0,\"events\":[]}"
+    let _q1: u64 = bot.push_event(mut srv.bot_ctrl, 10u64, bot.EV_CHAT, "hi \"bot\"\nok")
+    let _q2: u64 = bot.push_event(mut srv.bot_ctrl, 11u64, bot.EV_PICKUP, "minecraft:iron_ingot")
+    let (se1, be1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=0", 0u64, "")
+    assert se1 == 200u16
+    let ce1: std.json.Cursor = std.json.Cursor.new(be1)
+    let ev1_ok: bool = try {
+        let evs: std.json.Cursor = ce1.field("events")?
+        ce1.field("next_seq")?.as_u64()? == 2u64
+            && evs.index(0u64)?.field("seq")?.as_u64()? == 1u64
+            && evs.index(0u64)?.field("kind")?.as_str()? == "chat"
+            && evs.index(0u64)?.field("data")?.as_str()? == "hi \"bot\"\nok"
+            && evs.index(1u64)?.field("seq")?.as_u64()? == 2u64
+            && evs.index(1u64)?.field("kind")?.as_str()? == "item_pickup"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ev1_ok
+    let (se2, be2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=1", 0u64, "")
+    assert se2 == 200u16
+    let ce2: std.json.Cursor = std.json.Cursor.new(be2)
+    let ev2_ok: bool = try {
+        let evs: std.json.Cursor = ce2.field("events")?
+        evs.index(0u64)?.field("seq")?.as_u64()? == 2u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert ev2_ok
+    let (se3, be3) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=2", 0u64, "")
+    assert se3 == 200u16 && be3 == "{\"next_seq\":2,\"events\":[]}"
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/events?since=nope", 0u64, "").0 == 400u16
+
+    // 3. POST /record/start (fixed_step switches clock_mode), GET /record/status, POST /record/stop.
+    let (sr0, br0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/record/status", 100u64, "")
+    assert sr0 == 200u16
+    assert (try { !std.json.Cursor.new(br0).field("recording")?.as_bool()? } catch { std.json.Bad { .. } => false })
+    assert srv.clock_mode == .Wall
+
+    let rec_body: str = "{\"width\":640,\"height\":360,\"fps\":30,\"pace\":\"fixed_step\",\"codec\":\"mvid\",\"out_path\":\"build/test.mvid\",\"flip_y\":false,\"max_frames\":120}"
+    let (sr1, br1) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 5000u64, rec_body)
+    assert sr1 == 200u16
+    assert srv.clock_mode == .Step
+    assert wire.get_u32_le(frame.bytes, wire.HF_CLOCK_MODE) == wire.CLOCK_MODE_STEP
+    let cr1: std.json.Cursor = std.json.Cursor.new(br1)
+    let rec1_ok: bool = try {
+        cr1.field("recording")?.as_bool()?
+            && cr1.field("state")?.as_str()? == "recording"
+            && cr1.field("width")?.as_u64()? == 640u64
+            && cr1.field("height")?.as_u64()? == 360u64
+            && cr1.field("fps")?.as_u64()? == 30u64
+            && cr1.field("pace")?.as_str()? == "fixed_step"
+            && cr1.field("codec")?.as_str()? == "mvid_rle"
+            && !cr1.field("flip_y")?.as_bool()?
+            && cr1.field("max_frames")?.as_u64()? == 120u64
+            && cr1.field("out_path")?.as_str()? == "build/test.mvid"
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert rec1_ok
+    let (_srs, brs) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 5000u64, "")
+    assert (try { std.json.Cursor.new(brs).field("recording")?.as_bool()? } catch { std.json.Bad { .. } => false })
+
+    let (sr2, br2) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/stop", 6000u64, "")
+    assert sr2 == 200u16
+    assert srv.clock_mode == .Wall
+    assert wire.get_u32_le(frame.bytes, wire.HF_CLOCK_MODE) == wire.CLOCK_MODE_WALL
+    let cr2: std.json.Cursor = std.json.Cursor.new(br2)
+    assert (try { !cr2.field("recording")?.as_bool()? && cr2.field("state")?.as_str()? == "idle" } catch { std.json.Bad { .. } => false })
+
+    // Invalid record configs rejected -> 400 (leading dash, bad codec, 0 fps).
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"width\":320,\"height\":240,\"out_path\":\"-evil.mp4\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"width\":320,\"height\":240,\"codec\":\"avi\"}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"width\":320,\"height\":240,\"fps\":0}").0 == 400u16
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/record/start", 0u64, "{\"width\":320,\"height\":240,\"pace\":\"turbo\"}").0 == 400u16
+
+    // 4. POST /trace/start, /trace/stop, GET /trace/last validated via std.json.Cursor.
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 1u64, dur_us: 1u32, slot: 0u16, kind: diag.TRACE_KIND_FRAME })
+    let (st_ts, bt_ts) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/start", 7000u64, "{}")
+    assert st_ts == 200u16 && bt_ts == "{\"ok\":true}"
+    assert srv.trace_active
+    assert diag.TraceRing.len(srv.trace) == 0u32
+    let (_sts, bts) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/state", 7000u64, "")
+    assert (try { std.json.Cursor.new(bts).field("tracing")?.as_bool()? } catch { std.json.Bad { .. } => false })
+
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 1000u64, dur_us: 250u32, slot: diag.TRACE_SLOT_HOST, kind: diag.TRACE_KIND_FRAME })
+    diag.TraceRing.push(mut srv.trace, diag.TraceEvent { ts_us: 1050u64, dur_us: 40u32, slot: 2u16, kind: diag.TRACE_KIND_HOOK })
+    let (st_te, bt_te) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/stop", 8000u64, "")
+    assert st_te == 200u16 && bt_te == "{\"ok\":true,\"events\":2}"
+    assert !srv.trace_active
+
+    let (st_tl, bt_tl) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/trace/last", 8000u64, "")
+    assert st_tl == 200u16
+    let ct: std.json.Cursor = std.json.Cursor.new(bt_tl)
+    let trace_ok: bool = try {
+        let te: std.json.Cursor = ct.field("traceEvents")?
+        let e0: std.json.Cursor = te.index(0u64)?
+        let e1: std.json.Cursor = te.index(1u64)?
+        e0.field("name")?.as_str()? == "frame"
+            && e0.field("ph")?.as_str()? == "X"
+            && e0.field("ts")?.as_u64()? == 1000u64
+            && e0.field("dur")?.as_u64()? == 250u64
+            && e1.field("name")?.as_str()? == "hook"
+            && e1.field("tid")?.as_u64()? == 2u64
+            && e1.field("dur")?.as_u64()? == 40u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert trace_ok
+    assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/start", 0u64, "{").0 == 400u16
+
+    // 5. Upgraded GET /bench percentiles, java_block_entities == 0, and draw_calls.
+    let samples_f: [u32; 5] = [1000u32, 2000u32, 3000u32, 4000u32, 10000u32]
+    for sv in samples_f {
+        diag.RingStats.record(mut srv.profiler.frame_us, sv)
+    }
+    let samples_s: [u32; 4] = [500u32, 600u32, 700u32, 2000u32]
+    for sv in samples_s {
+        diag.RingStats.record(mut srv.profiler.server_tick_us, sv)
+    }
+    srv.draw_calls = 42u32
+    let (sb, bb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 9000u64, "")
+    assert sb == 200u16
+    let cb: std.json.Cursor = std.json.Cursor.new(bb)
+    let bench_ok: bool = try {
+        cb.field("frame_p50_us")?.as_u64()? == 3000u64
+            && cb.field("frame_p95_us")?.as_u64()? == 10000u64
+            && cb.field("frame_p99_us")?.as_u64()? == 10000u64
+            && cb.field("server_p50_us")?.as_u64()? == 600u64
+            && cb.field("server_p95_us")?.as_u64()? == 2000u64
+            && cb.field("java_block_entities")?.as_u64()? == 0u64
+            && cb.field("draw_calls")?.as_u64()? == 42u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert bench_ok
+}

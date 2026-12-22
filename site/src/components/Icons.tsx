@@ -98,3 +98,38 @@ export function IconArrowRight({ size = 13, ...p }: P) {
     </svg>
   );
 }
+
+export function IconFilm({ size = 15, ...p }: P) {
+  return (
+    <svg {...base(size)} {...p}>
+      <rect x="2" y="3.2" width="12" height="9.6" rx="1.6" />
+      <path d="M6.8 6.1L10.3 8L6.8 9.9V6.1Z" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function IconCamera({ size = 15, ...p }: P) {
+  return (
+    <svg {...base(size)} {...p}>
+      <path d="M2.2 5.4A1.4 1.4 0 0 1 3.6 4h1.6l.9-1.4h3.8L10.8 4h1.6a1.4 1.4 0 0 1 1.4 1.4v6.2a1.4 1.4 0 0 1-1.4 1.4H3.6a1.4 1.4 0 0 1-1.4-1.4V5.4Z" />
+      <circle cx="8" cy="8.4" r="2.2" />
+    </svg>
+  );
+}
+
+export function IconFolder({ size = 13, ...p }: P) {
+  return (
+    <svg {...base(size)} {...p}>
+      <path d="M2.2 4.4A1.2 1.2 0 0 1 3.4 3.2h2.9l1.2 1.4h5.1a1.2 1.2 0 0 1 1.2 1.2v5.8a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2V4.4Z" />
+    </svg>
+  );
+}
+
+export function IconFile({ size = 13, ...p }: P) {
+  return (
+    <svg {...base(size)} {...p}>
+      <path d="M3.8 2.4h5.2l3.2 3.2v8a1 1 0 0 1-1 1H3.8a1 1 0 0 1-1-1V3.4a1 1 0 0 1 1-1Z" />
+      <path d="M9 2.4v3.2h3.2" />
+    </svg>
+  );
+}

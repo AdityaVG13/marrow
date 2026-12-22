@@ -1,21 +1,53 @@
+import { Fragment, useEffect, type ReactNode } from "react";
+import { DemoStage } from "../components/DemoStage";
+import { IconFile, IconFolder } from "../components/Icons";
 import { CodeBlock, StatusTag } from "../components/Primitives";
-import { DOC_BY_SLUG, DOC_PAGES, type DocBlock } from "../data/docsData";
-import { Link } from "../lib/router";
+import { DOC_ALIASES, DOC_BY_SLUG, DOC_PAGES, resolveDocSlug, type DocBlock } from "../data/docsData";
+import { Link, useRoute } from "../lib/router";
+
+/** Safely renders inline `code` and **bold** spans without raw HTML injection. */
+function renderInline(text?: string): ReactNode {
+  if (!text) return null;
+  const parts = text.split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+  if (parts.length === 1) return text;
+  return parts.map((part, i) => {
+    if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+      return (
+        <code key={i} className="inline-code">
+          {part.slice(1, -1)}
+        </code>
+      );
+    }
+    if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      return <strong key={i}>{part.slice(2, -2)}</strong>;
+    }
+    return <Fragment key={i}>{part}</Fragment>;
+  });
+}
 
 function renderBlock(block: DocBlock, idx: number) {
   switch (block.type) {
     case "p":
-      return <p key={idx}>{block.text}</p>;
+      return <p key={idx}>{renderInline(block.text)}</p>;
     case "h2":
-      return <h2 key={idx} id={block.id}>{block.text}</h2>;
+      return (
+        <h2 key={idx} id={block.id}>
+          {block.text}
+        </h2>
+      );
     case "h3":
-      return <h3 key={idx} id={block.id}>{block.text}</h3>;
+      return (
+        <h3 key={idx} id={block.id}>
+          {block.text}
+        </h3>
+      );
     case "code":
       return (
         <CodeBlock
           key={idx}
           code={block.code}
           lang={block.lang ?? "blood"}
+          label={block.label}
           tabs={block.tabs}
           disclosureLabel={block.disclosureLabel}
           disclosureCode={block.disclosureCode}
@@ -25,17 +57,56 @@ function renderBlock(block: DocBlock, idx: number) {
       return (
         <div key={idx} className={`callout ${block.tone === "warn" ? "is-warn" : ""}`}>
           {block.title && <strong>{block.title}</strong>}
-          <p>{block.text}</p>
+          <p>{renderInline(block.text)}</p>
         </div>
       );
     case "list":
       return (
         <ul key={idx}>
           {(block.items ?? []).map((it, i) => (
-            <li key={i}>{it}</li>
+            <li key={i}>{renderInline(it)}</li>
           ))}
         </ul>
       );
+    case "steps":
+      return (
+        <ol key={idx} className="doc-steps">
+          {(block.steps ?? []).map((step, i) => (
+            <li key={i} className="doc-step">
+              <span className="doc-step-num mono" aria-hidden="true">
+                {i + 1}
+              </span>
+              <div className="doc-step-body">
+                <strong>{step.title}</strong>
+                <p>{renderInline(step.text)}</p>
+              </div>
+            </li>
+          ))}
+        </ol>
+      );
+    case "files":
+      return (
+        <div key={idx} className="doc-files" aria-label={block.filesTitle ? `Files in ${block.filesTitle}` : "File layout"}>
+          {block.filesTitle && <div className="doc-files-bar mono">{block.filesTitle}</div>}
+          <ul className="doc-files-list">
+            {(block.files ?? []).map((entry, i) => (
+              <li
+                key={i}
+                className={`doc-file-row ${entry.dir ? "is-dir" : ""}`}
+                style={entry.depth ? { paddingLeft: `${14 + entry.depth * 18}px` } : undefined}
+              >
+                <span className="doc-file-name mono">
+                  {entry.dir ? <IconFolder size={13} /> : <IconFile size={13} />}
+                  <span>{entry.path}</span>
+                </span>
+                {entry.note && <span className="doc-file-note">{renderInline(entry.note)}</span>}
+              </li>
+            ))}
+          </ul>
+        </div>
+      );
+    case "demo":
+      return block.demo ? <DemoStage key={idx} demo={block.demo} /> : null;
     case "table":
       return (
         <div key={idx} className="doc-table-wrap">
@@ -53,7 +124,7 @@ function renderBlock(block: DocBlock, idx: number) {
               {(block.rows ?? []).map((row, ri) => (
                 <tr key={ri}>
                   {row.map((cell, ci) => (
-                    <td key={ci}>{cell}</td>
+                    <td key={ci}>{ci === 0 ? cell : renderInline(cell)}</td>
                   ))}
                 </tr>
               ))}
@@ -65,12 +136,18 @@ function renderBlock(block: DocBlock, idx: number) {
 }
 
 export function DocsPage({ slug }: { slug?: string }) {
-  const activeSlug = slug && DOC_BY_SLUG[slug] ? slug : DOC_PAGES[0].slug;
+  const { navigate } = useRoute();
+  const activeSlug = resolveDocSlug(slug) ?? DOC_PAGES[0].slug;
   const doc = DOC_BY_SLUG[activeSlug] ?? DOC_PAGES[0];
   const curIdx = DOC_PAGES.findIndex((d) => d.slug === doc.slug);
   const prev = curIdx > 0 ? DOC_PAGES[curIdx - 1] : null;
   const next = curIdx < DOC_PAGES.length - 1 ? DOC_PAGES[curIdx + 1] : null;
 
+  useEffect(() => {
+    if (slug && DOC_ALIASES[slug]) {
+      navigate(`/docs/${DOC_ALIASES[slug]}`, { replace: true });
+    }
+  }, [slug, navigate]);
 
   const groups = Array.from(new Set(DOC_PAGES.map((d) => d.group)));
 

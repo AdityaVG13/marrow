@@ -4,7 +4,7 @@ import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 import { CodeBlock } from "./Primitives";
 
-const VERSIONS: McVersion[] = ["1.7.10", "1.21.1", "26.1.2"];
+const VERSIONS: McVersion[] = ["1.21.1", "26.1.2"];
 const OSES: { id: OsId; label: string }[] = [
   { id: "win", label: "Windows" },
   { id: "mac", label: "macOS" },
@@ -63,7 +63,7 @@ export function InstallMatrix() {
       <CodeBlock code={cmd} lang="shell" label={label} />
 
       <div className="install-foot">
-        <span>Built from source with the Blood compiler.</span>
+        <span>Installs <code>marrow</code> to <code>~/.local/bin</code> on your PATH. Requires Blood. Standalone 1.7.10 is planned.</span>
         <Link href="/docs/quickstart" className="text-link">
           <span>Read the quickstart</span>
           <IconArrowRight size={13} />

@@ -1,12 +1,19 @@
+import { useEffect, useState } from "react";
 import { Link, useRoute } from "../lib/router";
 import { useStore } from "../lib/store";
 import { IconSearch } from "./Icons";
 import { LogoMark } from "./LogoMark";
-import { Keycap } from "./Primitives";
 
 export function TopNav() {
   const { path } = useRoute();
   const { setPaletteOpen } = useStore();
+  const [shortcut, setShortcut] = useState("Ctrl K");
+
+  useEffect(() => {
+    if (typeof navigator !== "undefined" && /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent)) {
+      setShortcut("⌘ K");
+    }
+  }, []);
 
   const isDocs = path === "/docs" || path.startsWith("/docs/");
 
@@ -40,11 +47,12 @@ export function TopNav() {
             type="button"
             className="nav-search"
             onClick={() => setPaletteOpen(true)}
-            aria-label="Search (Cmd+K)"
-            title="Search (⌘K)"
+            aria-label={`Search (${shortcut})`}
+            title={`Search (${shortcut})`}
           >
-            <IconSearch size={13} />
-            <Keycap>⌘K</Keycap>
+            <IconSearch size={14} />
+            <span className="nav-search-label">Search</span>
+            <span className="nav-search-key" aria-hidden="true">{shortcut}</span>
           </button>
         </div>
       </div>

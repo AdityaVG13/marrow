@@ -69,7 +69,7 @@ export function CodeBlock({
   label?: string;
   tabs?: { label: string; lang: CodeLang; code: string }[];
   disclosureLabel?: string;
-  disclosureCode?: { lang: CodeLang; code: string };
+  disclosureCode?: { lang: CodeLang; code: string; label?: string };
   compact?: boolean;
 }) {
   const [tabIdx, setTabIdx] = useState(0);
@@ -121,7 +121,7 @@ export function CodeBlock({
           </button>
           {open && (
             <div className="disclose-body">
-              <CodeBlock code={disclosureCode.code} lang={disclosureCode.lang} label={disclosureCode.lang} />
+              <CodeBlock code={disclosureCode.code} lang={disclosureCode.lang} label={disclosureCode.label ?? disclosureCode.lang} />
             </div>
           )}
         </div>

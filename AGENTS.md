@@ -12,6 +12,10 @@ A task is **not done** until all applicable items below pass against the real co
 - **Marrow bugs, missing SDK/host/E2E primitives, or API friction:** Do **not** build fragile workarounds or fake stubs. Log the exact issue in `docs/ledgers/BLOCKERS.md` (next `BLK-XXX` ID) and stop cleanly so Marrow core can fix it first.
 - **Blood language, compiler, runtime, or stdlib issues:** Whenever you work around a Blood bug, quirk, or missing feature, append it to `docs/ledgers/BLOOD_FEEDBACK.md` (next `BLD-XXX` ID) with exact toolchain version, symptom, workaround, and desired fix.
 
+## Writing Style
+- **No em dashes:** Never use em dashes (U+2014) in UI copy, page titles, docs, README, comments, or commit messages.
+- **Plain, short, human prose:** Say one thing cleanly in as few words as possible. Cut filler, jargon, and extra decoration.
+
 ## Git & Remote Visibility
 - **Keep `marrowmc.com` in sync and deployed:** Whenever a public API, CLI command, feature status, or architecture decision changes (including deprecations or removals), update `site/` and re-deploy straight to `https://marrowmc.com` in the same milestone so the live docs never show stale or removed APIs.
 - **Commit and push often** to `origin` (`Hona/marrow`) after each verified milestone so progress can be reviewed directly on GitHub.
@@ -19,25 +23,25 @@ A task is **not done** until all applicable items below pass against the real co
 - **License & attribution compliance:** Only import upstream mod assets/code from verified `MIT`, `BSD`, `Apache-2.0`, `CC0`, or `Unlicense` repositories (after checking for nested non-permissive asset files). Preserve upstream `LICENSE` files and copyright notices, credit the original authors, and label ports clearly as unofficial Marrow ports.
 
 ## Blood-First & Single CLI (No JS/Bun Outside `site/`)
-- **Build everything in Blood first:** Tooling, tests, E2E runners, snapshot PNG diffing, asset importers, doc extraction, and benchmarks belong inside the single native `marrow` CLI (`marrow/cli`) or pure-Blood workspace packages — not ad-hoc TypeScript, JavaScript, or Bun scripts. A single composable CLI is a cleaner primitive for both humans and agents.
+- **Build everything in Blood first:** Tooling, tests, E2E runners, snapshot PNG diffing, asset importers, doc extraction, and benchmarks belong inside the single native `marrow` CLI (`marrow/cli`) or pure-Blood workspace packages, not ad-hoc TypeScript, JavaScript, or Bun scripts. A single composable CLI is a cleaner primitive for both humans and agents.
 - **Explicit non-Blood exceptions (call out any new one before adding):**
-  - `site/` (`marrowmc.com` browser frontend — React + TypeScript + Vite SSR, fed by `marrow docs --json` and `marrow bench --json`).
+  - `site/` (`marrowmc.com` browser frontend: React + TypeScript + Vite SSR, fed by `marrow docs --json` and `marrow bench --json`).
   - `marrow/host` and JVM-side FFM/comparator tests (`NativeE2eTest.java`, `JavaBlockEntityBench.java`) that must execute inside Minecraft's JVM.
   - `marrow/sys/c/*.c` thin C11 OS/OpenGL/JNI shim (shrink as Blood gains native equivalents; log gaps in `docs/ledgers/BLOOD_FEEDBACK.md`).
 
 ## In-Game UI Must Feel Native to Minecraft (No Web Components)
 - **True to Minecraft's art form:** Reserve sleek web styling (`oc-2` rounded cards, smooth CSS curves, hairline dividers) for `marrowmc.com`, **never** inside Minecraft! In-game UI (mods, HUDs, drawers, machines, terminals) must look like authentic Minecraft / AE2 / Ender IO / Mekanism / Jade UI:
   - **Integer pixel grid (`GL_NEAREST`, snapped to `gui_scale`):** Zero smooth anti-aliased SDF `border-radius` curves, zero sub-pixel blurry borders, zero iOS pill toggle switches.
-  - **Tactile pixel-art 9-slice bevels:** Sharp `1px` outer black/near-black outline with stepped 1-pixel notched corners, crisp `1–2px` top-left light bevel and bottom-right dark bevel (classic `#C6C6C6` light stone AND cohesive dark-slate `#2B2D32` / `#1E2024` — subtle pixel grain/depth, never flat `#161616` CSS plastic).
-  - **Recessed inset wells for lists, search & slots:** Put scrollable lists inside **one** recessed stone/slate well (`#373737` top-left / `#FFFFFF` bottom-right, or dark equivalents) with borderless flat rows and a sharp rectangular highlight + chunky pixel scrollbar — never a stack of 14 rounded bordered button cards.
+  - **Tactile pixel-art 9-slice bevels:** Sharp `1px` outer black/near-black outline with stepped 1-pixel notched corners, crisp `1–2px` top-left light bevel and bottom-right dark bevel (classic `#C6C6C6` light stone AND cohesive dark-slate `#2B2D32` / `#1E2024`, subtle pixel grain/depth, never flat `#161616` CSS plastic).
+  - **Recessed inset wells for lists, search & slots:** Put scrollable lists inside **one** recessed stone/slate well (`#373737` top-left / `#FFFFFF` bottom-right, or dark equivalents) with borderless flat rows and a sharp rectangular highlight + chunky pixel scrollbar, never a stack of 14 rounded bordered button cards.
   - **Physical Minecraft controls:** Chunky beveled buttons (textured/dithered with depressed hover/active border), blocky toggle checkboxes or sharp `[ON]`/`[OFF]` beveled buttons (no iOS sliders), notched Minecraft sliders, and physically fused beveled tabs (no floating CSS red underlines).
   - **Bold chunky proportional pixel font with hard 1px drop shadow:** Narrow `i`/`l`, sturdy `2px` stems matching Minecraft's `Mojangles` rhythm, hard 1px pixel-offset shadow on dark backgrounds, crisp flat dark ink on light stone panels.
-  - **Sharp HUD overlays:** Jade/F3/Sodium-style flat sharp-cornered translucent plates (`rgba(16, 10, 18, 0.85)` or `rgba(0, 0, 0, 0.58)`) with a crisp 1px pixel border — never rounded pill capsules.
+  - **Sharp HUD overlays:** Jade/F3/Sodium-style flat sharp-cornered translucent plates (`rgba(16, 10, 18, 0.85)` or `rgba(0, 0, 0, 0.58)`) with a crisp 1px pixel border, never rounded pill capsules.
 
 ## Standalone Ecosystem Only (Zero Fallbacks)
 - **No legacy screenshots/videos at release (`BLK-010`):** Every screenshot, video, demo, comparison, and benchmark shipped publicly on `marrowmc.com` or `README.md` must be captured directly from **standalone Marrow running on unmodified vanilla Minecraft**. Label any temporary pre-Marrow prototype captures explicitly as placeholders and never ship a release until all of them are replaced.
 - **No other mod loaders:** Marrow is a **100% standalone** mod loader that attaches directly to unmodified vanilla Minecraft. Never add compatibility layers, fallbacks, or hooks for Forge, NeoForge, Fabric, Quilt, Sodium, Iris, Mixin, ASM, or LWJGL3ify inside Marrow packages or `marrow/host`. (Only reference other loaders as apples-to-apples benchmark comparison baselines.)
-- **No silent fallbacks:** Follow `anomaly-design` simplicity — implement one clean, canonical path per primitive. If a target version lacks a clean standalone primitive (for example pure vanilla `1.7.10` without Forge), log it in `docs/ledgers/BLOCKERS.md` instead of bolting on a legacy loader shim.
+- **No silent fallbacks:** Follow `anomaly-design` simplicity: implement one clean, canonical path per primitive. If a target version lacks a clean standalone primitive (for example pure vanilla `1.7.10` without Forge), log it in `docs/ledgers/BLOCKERS.md` instead of bolting on a legacy loader shim.
 
 ## Hard Constraints
 - **Private Blood `--db`:** Pass a unique `--db` path under your temp directory on concurrent `blood` runs to avoid database lock contention.

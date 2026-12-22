@@ -1,0 +1,224 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { DemoPane, DemoSpec } from "../data/docsTypes";
+import { IconCamera, IconFilm, IconPause, IconPlay } from "./Icons";
+import { CopyButton } from "./Primitives";
+
+function resolveSrc(item?: { src?: string; videoSrc?: string; imgSrc?: string }): string | undefined {
+  if (!item) return undefined;
+  return item.src || item.videoSrc || item.imgSrc || undefined;
+}
+
+function formatTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.floor(seconds % 60);
+  return `${mins}:${secs < 10 ? "0" : ""}${secs}`;
+}
+
+function PendingSlot({
+  kind,
+  label,
+  note,
+  seed,
+  compact,
+  command,
+}: {
+  kind: "video" | "image";
+  label: string;
+  note?: string;
+  seed: number;
+  compact?: boolean;
+  command?: string;
+}) {
+  return (
+    <div className={`demo-pending ${compact ? "is-compact" : ""}`} role="img" aria-label={`${label}, pending standalone capture`}>
+      <span className="demo-pending-icon">
+        {kind === "video" ? <IconFilm size={compact ? 16 : 18} /> : <IconCamera size={compact ? 16 : 18} />}
+      </span>
+      <span className="demo-pending-title">
+        {kind === "video" ? "Pending clip" : "Pending frame"}
+      </span>
+      {!compact && note && <span className="demo-pending-note mono">{note}</span>}
+      <span className="demo-pending-meta mono">seed {seed}</span>
+      {!compact && command && (
+        <div className="demo-pending-cmd">
+          <code className="mono">{command}</code>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CompareStage({ demo }: { demo: DemoSpec }) {
+  const before: DemoPane = demo.before ?? { label: "Before", pending: true };
+  const after: DemoPane = demo.after ?? { label: "After", pending: true };
+  const beforeSrc = resolveSrc(before);
+  const afterSrc = resolveSrc(after);
+  const isPending = Boolean(demo.pending || before.pending || after.pending || !beforeSrc || !afterSrc);
+  const isVideo = demo.kind === "video" && !isPending;
+
+  const leftRef = useRef<HTMLVideoElement | null>(null);
+  const rightRef = useRef<HTMLVideoElement | null>(null);
+  const [playing, setPlaying] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+
+  const badge =
+    demo.badge ??
+    (demo.kind === "video" ? `seed ${demo.seed} · fixed-step · identical frames` : `seed ${demo.seed} · identical camera`);
+
+  useEffect(() => {
+    if (!isVideo) return;
+    const a = leftRef.current;
+    const b = rightRef.current;
+    if (!a || !b) return;
+    const onTime = () => {
+      setElapsed(a.currentTime);
+      if (Math.abs(a.currentTime - b.currentTime) > 0.08 && !a.paused && !b.paused) {
+        try {
+          b.currentTime = a.currentTime;
+        } catch {
+          // Ignore seek errors before metadata is ready.
+        }
+      }
+    };
+    const onPause = () => setPlaying(!a.paused && !b.paused);
+    a.addEventListener("timeupdate", onTime);
+    a.addEventListener("pause", onPause);
+    a.addEventListener("play", onPause);
+    return () => {
+      a.removeEventListener("timeupdate", onTime);
+      a.removeEventListener("pause", onPause);
+      a.removeEventListener("play", onPause);
+    };
+  }, [isVideo]);
+
+  const toggleBoth = useCallback(() => {
+    const a = leftRef.current;
+    const b = rightRef.current;
+    if (!a || !b) return;
+    if (a.paused || b.paused) {
+      try {
+        if (a.ended || b.ended) {
+          a.currentTime = 0;
+          b.currentTime = 0;
+        } else {
+          b.currentTime = a.currentTime;
+        }
+      } catch {
+        // Ignore seek errors while loading.
+      }
+      Promise.all([a.play(), b.play()])
+        .then(() => setPlaying(true))
+        .catch(() => setPlaying(false));
+    } else {
+      a.pause();
+      b.pause();
+      setPlaying(false);
+    }
+  }, []);
+
+  return (
+    <figure className="demo-stage is-compare">
+      <div className="demo-bar">
+        <div className="demo-bar-left">
+          {isVideo ? (
+            <button type="button" className="demo-play-btn" onClick={toggleBoth} aria-label={playing ? "Pause both clips" : "Play both clips"}>
+              {playing ? <IconPause size={11} /> : <IconPlay size={11} />}
+              <span>{playing ? "Pause" : "Play both"}</span>
+            </button>
+          ) : (
+            <span className="demo-bar-title">{demo.label ?? "Before & after"}</span>
+          )}
+          {isVideo && <span className="demo-time mono">{formatTime(elapsed)}</span>}
+        </div>
+        <div className="demo-bar-right">
+          <span className="demo-badge mono">{badge}</span>
+          {demo.command && <CopyButton text={demo.command} label="Copy" />}
+        </div>
+      </div>
+
+      <div className="demo-grid">
+        <div className="demo-pane">
+          <div className="demo-viewport">
+            {isPending ? (
+              <PendingSlot kind={demo.kind} label={before.label} note={before.note} seed={demo.seed} compact />
+            ) : demo.kind === "video" ? (
+              <video ref={leftRef} src={beforeSrc} poster={before.poster} playsInline muted loop preload="metadata" />
+            ) : (
+              <img src={beforeSrc} alt={before.alt ?? before.label} loading="lazy" />
+            )}
+          </div>
+          <div className="demo-pane-foot">
+            <span className="demo-pane-lbl">{before.label}</span>
+            {before.note && <span className="demo-pane-note mono">{before.note}</span>}
+          </div>
+        </div>
+
+        <div className="demo-pane">
+          <div className="demo-viewport">
+            {isPending ? (
+              <PendingSlot kind={demo.kind} label={after.label} note={after.note} seed={demo.seed} compact />
+            ) : demo.kind === "video" ? (
+              <video ref={rightRef} src={afterSrc} poster={after.poster} playsInline muted loop preload="metadata" />
+            ) : (
+              <img src={afterSrc} alt={after.alt ?? after.label} loading="lazy" />
+            )}
+          </div>
+          <div className="demo-pane-foot">
+            <span className="demo-pane-lbl">{after.label}</span>
+            {after.note && <span className="demo-pane-note mono">{after.note}</span>}
+          </div>
+        </div>
+      </div>
+
+      {isPending && demo.command && (
+        <div className="demo-cmd-strip">
+          <code className="mono">{demo.command}</code>
+        </div>
+      )}
+
+      <figcaption className="demo-caption">
+        {demo.caption ? `${demo.caption} ` : ""}
+        {isPending && <span className="demo-blk">Pending standalone capture (BLK-010).</span>}
+      </figcaption>
+    </figure>
+  );
+}
+
+export function DemoStage({ demo }: { demo: DemoSpec }) {
+  if (demo.mode === "compare") {
+    return <CompareStage demo={demo} />;
+  }
+
+  const mediaSrc = resolveSrc(demo);
+  const isPending = Boolean(demo.pending || !mediaSrc);
+  const label = demo.label ?? (demo.kind === "video" ? "Recorded clip" : "Captured frame");
+  const badge = demo.badge ?? `seed ${demo.seed}`;
+
+  return (
+    <figure className="demo-stage is-single">
+      <div className="demo-bar">
+        <span className="demo-bar-title">{label}</span>
+        <div className="demo-bar-right">
+          <span className="demo-badge mono">{badge}</span>
+          {demo.command && <CopyButton text={demo.command} label="Copy" />}
+        </div>
+      </div>
+
+      <div className="demo-viewport">
+        {isPending ? (
+          <PendingSlot kind={demo.kind} label={label} seed={demo.seed} command={demo.command} />
+        ) : demo.kind === "video" ? (
+          <video src={mediaSrc} poster={demo.poster} controls playsInline muted loop preload="metadata" />
+        ) : (
+          <img src={mediaSrc} alt={demo.alt ?? label} loading="lazy" />
+        )}
+      </div>
+
+      <figcaption className="demo-caption">
+        {demo.caption ? `${demo.caption} ` : ""}
+        {isPending && <span className="demo-blk">Pending standalone capture (BLK-010).</span>}
+      </figcaption>
+    </figure>
+  );
+}
