@@ -4960,6 +4960,7 @@ priv struct RlhTestDropFault {
     pub intern_calls: u32
     pub carried_calls: u32
     pub slot_write_calls: u32
+    pub sent_on_slot_write: u32
 }
 
 priv fn rlh_t_fault_default(deny_drops: bool) -> RlhTestDropFault {
@@ -4972,6 +4973,7 @@ priv fn rlh_t_fault_default(deny_drops: bool) -> RlhTestDropFault {
         intern_calls: 0u32
         carried_calls: 0u32
         slot_write_calls: 0u32
+        sent_on_slot_write: 0u32
     }
 }
 
@@ -4995,8 +4997,12 @@ priv layer RlhTestFaultyWorldWrite(
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
     }
     fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        let sent_now: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(s, |mut st: marrow.SimState| -> u32 {
+            st.sent.len().to_u32()
+        })
         let deny: bool = std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
             f.slot_write_calls += 1u32
+            f.sent_on_slot_write = sent_now
             f.deny_slot_write || (slot < 64u16 && (f.deny_slot_mask & (1u64 << slot.to_u64())) != 0u64)
         })
         if deny {
@@ -8167,5 +8173,401 @@ test "rs_live_hooks_portbus_raw_stock_tag28_roundtrip_and_hydration" {
         assert marrow.Save.save_blob(rhk_world_blob_key(), dup_env.view_of())
         assert !on_world_load()
         assert !rs_live_state_snapshot().present
+    }
+}
+
+priv fn rlh_t_push_jei_xfer(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    pid: u32,
+    rev: u32,
+    recipe_id: u32,
+    mode: net.TransferMode,
+) {
+    let w: net.BitWriter = net.BitWriter.new()
+    net.encode_jei_transfer_c2s_v2(
+        net.JeiTransferC2sV2 {
+            player_entity_id: pid.to_u64(),
+            screen_id: RS_SCREEN_CRAFTING_GRID,
+            screen_rev: rev,
+            recipe_id: recipe_id,
+            category_hash: 0u64,
+            mode: mode,
+            allow_partial_ghost: false,
+        },
+        mut w,
+    )
+    let bytes: Vec<u8> = net.BitWriter.finish(move w)
+    marrow.sim_push_packet(sim, marrow.channel_hash(RS_CHANNEL_RECIPE_TRANSFER), pid, bytes.view_of())
+}
+
+priv fn rlh_t_jei_sent_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u32 {
+    std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
+        s.sent.len().to_u32()
+    })
+}
+
+priv fn rlh_t_jei_last_result(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+) -> Option<net.JeiTransferResultS2c> {
+    let ch: u64 = marrow.channel_hash(RS_CHANNEL_RECIPE_TRANSFER)
+    std.sync.Shared.with_mutex<marrow.SimState, Option<net.JeiTransferResultS2c>>(
+        sim,
+        |mut s: marrow.SimState| -> Option<net.JeiTransferResultS2c> {
+            let i: u64 = s.sent.len()
+            while i > 0u64 {
+                i -= 1u64
+                if s.sent[i].channel == ch {
+                    let r: net.BitReader = net.BitReader.new(s.sent[i].payload.view_of())
+                    let dec: Result<net.JeiTransferResultS2c, net.NetError> = try {
+                        net.decode_jei_transfer_result_s2c(mut r)?
+                    }
+                    if dec is .Ok(pkt) {
+                        return .Some(pkt)
+                    }
+                }
+            }
+            Option<net.JeiTransferResultS2c>.None
+        },
+    )
+}
+
+test "rs_jei_transfer_failed_player_write_rolls_back_and_replies_after_write" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let fault: std.sync.Shared<std.sync.Mutex<RlhTestDropFault>> =
+        std.sync.Shared.new_mutex<RlhTestDropFault>(rlh_t_fault_default(false))
+    defer std.sync.Shared.release_mutex(move fault)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let gold: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_GOLD, 0u32)
+    let plank: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_PLANK, 0u32)
+    let cobble: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_COBBLE, 0u32)
+    let r_iron: u32 = 9101u32
+    let r_pair: u32 = 9102u32
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RlhTestFaultyWorldWrite(sim, fault) } {
+            let seed: RsLiveState = RsLiveState.new()
+            assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+            assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_CRAFTING_GRID, RS_COLOR_LIGHT_BLUE)
+            assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_DISK_DRIVE, RS_COLOR_LIGHT_BLUE)
+            assert rs_hooks_world_save(seed)
+
+            on_init()
+            assert on_world_load()
+            assert on_server_tick() == 1u64
+            marrow.sim_set_event_context(sim, rlh_t_v28_ev(22u16, 0i32, 1i32, 64i32, 0i32, 0u32, pid, 0u64, 0u64, 0u32))
+            assert on_block_interact()
+            assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+                key: iron
+                amount: 1i64
+                aux_val: 0u64
+            })
+
+            let rev0: u32 = 0u32
+            let st_rev0: u32 = 0u32
+            let ss_rev0: u32 = 0u32
+            let dirty0: u64 = 0u64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    let _: u32 = craft.RecipeIndex.add_simple(
+                        mut bv.state.world.recipes,
+                        r_iron,
+                        .Shapeless,
+                        [craft.Ingredient.item(iron.bits, 1i64)],
+                        [craft.Output.guaranteed(plank.bits, 1i64)],
+                        "iron_to_plank",
+                    )
+                    let _: u32 = craft.RecipeIndex.add_simple(
+                        mut bv.state.world.recipes,
+                        r_pair,
+                        .Shapeless,
+                        [craft.Ingredient.item(gold.bits, 1i64), craft.Ingredient.item(iron.bits, 1i64)],
+                        [craft.Output.guaranteed(cobble.bits, 1i64)],
+                        "gold_iron_to_cobble",
+                    )
+                    craft.RecipeIndex.build(mut bv.state.world.recipes)
+                    // Sync player slot into the binding first so dirty0 reflects steady state.
+                    let pulled_i: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
+                    let pulled_r: [marrow.StackHandle; 36] = [marrow.stack_handle_empty(); 36]
+                    rhk_pull_player_inv(pid, mut bv.state, mut pulled_i, mut pulled_r)
+                    rs_sync_active_session_from_player_inv(mut bv.state)
+                    assert bv.state.active_core_binding.is_some()
+                    if bv.state.active_core_binding is .Some(b) {
+                        rev0 = b.session.screen_rev
+                        dirty0 = b.session.dirty_slots.len()
+                    }
+                    st_rev0 = bv.state.screen_rev
+                    if net.ScreenSessionTable.get(bv.state.sessions, pid.to_u64()) is .Some(ss0) {
+                        ss_rev0 = ss0.revision
+                    } else {
+                        assert false
+                    }
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // A. Player-only iron with rejected slot clear: player keeps iron, matrix and output stay empty,
+            // revision does not advance, and the reply is sent only after the host write returns.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_slot_write = true
+                f.slot_write_calls = 0u32
+                f.sent_on_slot_write = 999u32
+            })
+            rlh_t_push_jei_xfer(sim, pid, rev0, r_iron, .CraftOne)
+            assert on_net_c2s() == 1u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+                f.slot_write_calls == 1u32 && f.sent_on_slot_write == 0u32
+            })
+            assert rlh_t_jei_sent_count(sim) == 1u32
+            let .Some(res_a) = rlh_t_jei_last_result(sim) else { assert false; return }
+            assert res_a.status == net.JeiTransferStatus.MissingIngredients
+            assert !res_a.changed
+            assert res_a.craft_count == 0u32
+            assert res_a.dirty_count == 0u32
+            assert res_a.missing_mask == 1u64
+            assert res_a.missing_count == 1u8
+            assert res_a.screen_rev == rev0
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 1i64
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert resource.Inventory.get(bv.state.player_inv, 0u64).amount == 1i64
+                    assert bv.state.rlh_cg_matrix_keys[0u64] == 0u64
+                    assert bv.state.screen_rev == st_rev0
+                    assert bv.state.last_jei_transfer_status == .Some(net.JeiTransferStatus.MissingIngredients)
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 0i64
+                    assert bv.state.world.overflow_items.len() == 0u64
+                    if net.ScreenSessionTable.get(bv.state.sessions, pid.to_u64()) is .Some(ss) {
+                        assert ss.revision == ss_rev0
+                    } else {
+                        assert false
+                    }
+                    if bv.state.active_core_binding is .Some(b) {
+                        assert storage.SlotStack.is_empty(b.session.slots[36u64])
+                        assert storage.SlotStack.is_empty(b.session.slots[45u64])
+                        assert b.session.screen_rev == rev0
+                        assert b.session.dirty_slots.len() == dirty0
+                    } else {
+                        assert false
+                    }
+                    assert rs_crafting_grid_take_output(mut bv.state, false) == 0u32
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // B. Second queued transfer in the same on_net_c2s call also rolls back and replies after write.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.slot_write_calls = 0u32
+                f.sent_on_slot_write = 999u32
+            })
+            rlh_t_push_jei_xfer(sim, pid, rev0 + 77u32, r_iron, .CraftOne)
+            rlh_t_push_jei_xfer(sim, pid, rev0, r_iron, .CraftOne)
+            assert on_net_c2s() == 2u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+                f.slot_write_calls == 1u32 && f.sent_on_slot_write == 2u32
+            })
+            assert rlh_t_jei_sent_count(sim) == 3u32
+            let .Some(res_b) = rlh_t_jei_last_result(sim) else { assert false; return }
+            assert res_b.status == net.JeiTransferStatus.MissingIngredients
+            assert !res_b.changed
+            assert res_b.screen_rev == rev0
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 1i64
+
+            // C. Mixed storage + player (gold in storage, iron in player slot 9 denied):
+            // storage gold remains in slot 36, failed iron is omitted from slot 37, output slot 45 is empty.
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    let d: storage.StorageDisk = storage.StorageDisk.item(0xA101u64, 0xA102u64, 64i64)
+                    assert storage.StorageDisk.insert(mut d, gold, 1i64, false).stored == 1i64
+                    assert storage.StorageDisk.insert(mut d, iron, 1i64, false).stored == 1i64
+                    let .Some(dnid) = rs_find_node_at(bv.state.world.nodes, 0i32, 2i32, 64i32, 0i32) else {
+                        assert false; rhk_release_live_box(handle, persisted, move bv); return
+                    }
+                    assert RsWorld.mount_drive_disk(mut bv.state.world, dnid, 0u64, move d)
+                    storage.StorageNetwork.rebuild_mount_order(mut bv.state.world.storage)
+                    storage.StorageNetwork.reconcile_view(mut bv.state.world.storage)
+                    // Extract the extra iron for test C so only gold is in storage; re-insert for test D.
+                    assert storage.StorageNetwork.extract(mut bv.state.world.storage, iron, 1i64, true, false) == 1i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_slot_write = false
+                f.deny_slot_mask = 1u64 << 9u64
+                f.slot_write_calls = 0u32
+                f.sent_on_slot_write = 999u32
+            })
+            rlh_t_push_jei_xfer(sim, pid, rev0, r_pair, .CraftOne)
+            assert on_net_c2s() == 1u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+                f.slot_write_calls == 1u32 && f.sent_on_slot_write == 3u32
+            })
+            let .Some(res_c) = rlh_t_jei_last_result(sim) else { assert false; return }
+            assert res_c.status == net.JeiTransferStatus.MissingIngredients
+            assert res_c.changed
+            assert res_c.craft_count == 0u32
+            assert res_c.missing_mask == 2u64
+            assert res_c.missing_count == 1u8
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 1i64
+            let rev_c: u32 = res_c.screen_rev
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, gold) == 0i64
+                    if bv.state.active_core_binding is .Some(b) {
+                        assert b.session.slots[36u64].count == 1i32
+                        assert storage.SlotStack.is_empty(b.session.slots[37u64])
+                        assert storage.SlotStack.is_empty(b.session.slots[45u64])
+                        assert b.session.screen_rev == rev_c
+                    } else {
+                        assert false
+                    }
+                    assert bv.state.rlh_cg_matrix_keys[1u64] == 0u64
+                    assert rs_crafting_grid_take_output(mut bv.state, false) == 0u32
+                    // Seed 1 iron in storage for CraftStack mixed test D (clear returns gold to disk).
+                    assert storage.StorageNetwork.insert(mut bv.state.world.storage, iron, 1i64, false) == 1i64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // D. CraftStack with 1 iron in storage + 1 iron in denied player slot 9:
+            // slot 36 holds only the 1 storage iron, player keeps 1 iron, craft_count reports 1.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.slot_write_calls = 0u32
+                f.sent_on_slot_write = 999u32
+            })
+            rlh_t_push_jei_xfer(sim, pid, rev_c, r_iron, .CraftStack)
+            assert on_net_c2s() == 1u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+                f.slot_write_calls == 1u32 && f.sent_on_slot_write == 4u32
+            })
+            let .Some(res_d) = rlh_t_jei_last_result(sim) else { assert false; return }
+            assert res_d.status == net.JeiTransferStatus.Ok
+            assert res_d.craft_count == 1u32
+            assert res_d.missing_mask == 0u64
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 1i64
+            let rev_d: u32 = res_d.screen_rev
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 0i64
+                    assert storage.StorageNetwork.get(bv.state.world.storage, gold) == 1i64
+                    if bv.state.active_core_binding is .Some(b) {
+                        assert b.session.slots[36u64].count == 1i32
+                        assert b.session.slots[45u64].count == 1i32
+                    } else {
+                        assert false
+                    }
+                    // Craft that 1 legitimate plank to empty slot 36 cleanly, then clear carried.
+                    assert rs_crafting_grid_take_output(mut bv.state, false) == 1u32
+                    let b_opt: Option<RsScreenBinding> = std.mem.replace(mut bv.state.active_core_binding, Option<RsScreenBinding>.None)
+                    if b_opt is .Some(b) {
+                        b.session.carried = storage.SlotStack.empty()
+                        rev_d = b.session.screen_rev
+                        bv.state.active_core_binding = .Some(move b)
+                    }
+                    // Fill remaining disk capacity (62 cobble) and stage 1 iron in slot 36 + 64 in player slot 9
+                    // to verify clear-to-player + rejected decrement on slot 9 conserves all 65 iron.
+                    assert storage.StorageNetwork.insert(mut bv.state.world.storage, cobble, 62i64, false) == 62i64
+                    assert storage.StorageNetwork.insert(mut bv.state.world.storage, cobble, 1i64, false) == 1i64
+                    let b_opt2: Option<RsScreenBinding> = std.mem.replace(mut bv.state.active_core_binding, Option<RsScreenBinding>.None)
+                    if b_opt2 is .Some(b) {
+                        let ih: u64 = rlh_slot_hash_with_meta(bv.state, iron)
+                        let _: bool = storage.ContainerSession.set_slot(mut b.session, 36u16, storage.SlotStack.new(ih, 1i32, 64i32, 0u32))
+                        bv.state.rlh_cg_matrix_keys[0u64] = iron.bits
+                        bv.state.active_core_binding = .Some(move b)
+                    }
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_slot_mask = 0u64
+            })
+            assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+                key: iron
+                amount: 64i64
+                aux_val: 0u64
+            })
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_slot_mask = 1u64 << 9u64
+                f.slot_write_calls = 0u32
+                f.sent_on_slot_write = 999u32
+            })
+            rlh_t_push_jei_xfer(sim, pid, rev_d, r_iron, .CraftOne)
+            assert on_net_c2s() == 1u32
+            let .Some(res_e) = rlh_t_jei_last_result(sim) else { assert false; return }
+            assert res_e.status == net.JeiTransferStatus.MissingIngredients
+            assert res_e.craft_count == 0u32
+            assert res_e.missing_mask == 1u64
+            assert marrow.WorldRead.player_slot_get(pid, 9u16).amount == 64i64
+            assert marrow.WorldRead.player_slot_get(pid, 10u16).amount == 1i64
+            let rev_e: u32 = res_e.screen_rev
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    if bv.state.active_core_binding is .Some(b) {
+                        assert storage.SlotStack.is_empty(b.session.slots[36u64])
+                        assert storage.SlotStack.is_empty(b.session.slots[45u64])
+                    } else {
+                        assert false
+                    }
+                    assert storage.StorageNetwork.get(bv.state.world.storage, iron) == 0i64
+                    assert bv.state.world.overflow_items.len() == 0u64
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+
+            // F. Positive control: once host writes succeed, the transfer commits and replies after write.
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.deny_slot_write = false
+                f.deny_slot_mask = 0u64
+            })
+            assert marrow.WorldWrite.set_player_slot(pid, 9u16, marrow.StackHandle {
+                key: iron
+                amount: 1i64
+                aux_val: 0u64
+            })
+            assert marrow.WorldWrite.set_player_slot(pid, 10u16, marrow.stack_handle_empty())
+            let sent_before_f: u32 = rlh_t_jei_sent_count(sim)
+            std.sync.Shared.with_mutex<RlhTestDropFault, ()>(fault, |mut f: RlhTestDropFault| {
+                f.slot_write_calls = 0u32
+                f.sent_on_slot_write = 999u32
+            })
+            rlh_t_push_jei_xfer(sim, pid, rev_e, r_iron, .CraftOne)
+            assert on_net_c2s() == 1u32
+            assert std.sync.Shared.with_mutex<RlhTestDropFault, bool>(fault, |mut f: RlhTestDropFault| -> bool {
+                f.slot_write_calls == 1u32 && f.sent_on_slot_write == sent_before_f
+            })
+            let .Some(res_f) = rlh_t_jei_last_result(sim) else { assert false; return }
+            assert res_f.status == net.JeiTransferStatus.Ok
+            assert res_f.changed
+            assert res_f.craft_count == 1u32
+            assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 9u16))
+            match rhk_try_claim_existing() {
+                .Ready { handle, persisted, slot } => {
+                    let bv: RhkLiveBox = move slot
+                    if bv.state.active_core_binding is .Some(b) {
+                        assert b.session.slots[36u64].count == 1i32
+                        assert b.session.slots[45u64].count == 1i32
+                    } else {
+                        assert false
+                    }
+                    assert rs_crafting_grid_take_output(mut bv.state, false) == 1u32
+                    rhk_release_live_box(handle, persisted, move bv)
+                }
+                _ => assert false,
+            }
+            on_shutdown()
+        }
     }
 }
