@@ -1,0 +1,591 @@
+namespace component
+
+priv fn cdt_make_single(key_id: str, payload: [u8]) -> Vec<u8> {
+    let p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut p, key_id, payload)
+    let .Some(raw) = encode_patch_checked(p) else {
+        assert false
+        return Vec.new<u8>()
+    }
+    move raw
+}
+
+priv fn cdt_wrap_field_nbt(field_name: str, inner: [u8]) -> Vec<u8> {
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte_array(mut doc, doc.root, field_name, inner) != nbt.NO_NODE
+    nbt.encode_nbt(doc)
+}
+
+priv fn cdt_push_u16_be(mut b: std.bytes.Bytes, v: u16) {
+    let raw: [u8; 2] = [((v >> 8u16) & 0xFFu16).to_u8(), (v & 0xFFu16).to_u8()]
+    b.push_bytes(raw)
+}
+
+priv fn cdt_push_u32_be(mut b: std.bytes.Bytes, v: u32) {
+    let raw: [u8; 4] = [
+        ((v >> 24u32) & 0xFFu32).to_u8(),
+        ((v >> 16u32) & 0xFFu32).to_u8(),
+        ((v >> 8u32) & 0xFFu32).to_u8(),
+        (v & 0xFFu32).to_u8(),
+    ]
+    b.push_bytes(raw)
+}
+
+priv fn cdt_root_key_order(cd_nbt: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let .Some(doc) = decode_nbt_bounded(cd_nbt) else {
+        assert false
+        return move out
+    }
+    let cnt: u32 = nbt.NbtDoc.compound_len(doc, doc.root)
+    let i: u32 = 0u32
+    while i < cnt {
+        let .Some((k, _)) = nbt.NbtDoc.compound_entry_at(doc, doc.root, i) else {
+            assert false
+            return move out
+        }
+        out.push(move k)
+        i += 1u32
+    }
+    move out
+}
+
+priv fn cdt_next_blood_id(id: u32) -> u32 {
+    if id >= BLOOD_META_ID_MAX {
+        BLOOD_META_ID_MIN
+    } else {
+        id + 1u32
+    }
+}
+
+priv fn cdt_build_deep_nbt(depth: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes([10u8, 0u8, 0u8])
+    let i: u32 = 1u32
+    while i < depth {
+        b.push_bytes([10u8, 0u8, 1u8, 'a'])
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < depth {
+        b.push_byte(0u8)
+        j += 1u32
+    }
+    b.into_vec()
+}
+
+priv fn cdt_build_wide_nbt(field_count: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + field_count.to_u64() * 8u64)
+    b.push_bytes([10u8, 0u8, 0u8])
+    let i: u32 = 0u32
+    while i < field_count {
+        let d0: u8 = 'a' + ((i / 676u32) % 26u32).to_u8()
+        let d1: u8 = 'a' + ((i / 26u32) % 26u32).to_u8()
+        let d2: u8 = 'a' + (i % 26u32).to_u8()
+        b.push_bytes([1u8, 0u8, 3u8, d0, d1, d2, 1u8])
+        i += 1u32
+    }
+    b.push_byte(0u8)
+    b.into_vec()
+}
+
+test "blood_range_content_seeded_determinism_collision_and_insert_with_id" {
+    assert BLOOD_META_ID_MODULUS == 0x7FFF_FFFFu64
+    assert blood_meta_id_from_hash(0u64) == BLOOD_META_ID_MIN
+    assert blood_meta_id_from_hash(BLOOD_META_ID_MODULUS - 1u64) == BLOOD_META_ID_MAX
+    assert blood_meta_id_from_hash(BLOOD_META_ID_MODULUS) == BLOOD_META_ID_MIN
+    assert blood_meta_id_from_hash(std.u64.MAX) >= BLOOD_META_ID_MIN
+    assert blood_meta_id_from_hash(std.u64.MAX) <= BLOOD_META_ID_MAX
+
+    let p_a: Vec<u8> = cdt_make_single("enderio:energy", [1u8, 2u8, 3u8, 4u8])
+    let p_b: Vec<u8> = cdt_make_single("laserio:card", [9u8, 8u8, 7u8])
+    let p_c: Vec<u8> = cdt_make_single("marrow:rs_storage_disk", [5u8, 6u8])
+
+    let want_a: u32 = BLOOD_META_ID_MIN + (std.hash.xxh64(p_a.view_of(), 0u64) % 0x7FFF_FFFFu64).to_u32()
+    let want_b: u32 = BLOOD_META_ID_MIN + (std.hash.xxh64(p_b.view_of(), 0u64) % 0x7FFF_FFFFu64).to_u32()
+    assert want_a == blood_meta_id_from_hash(std.hash.xxh64(p_a.view_of(), 0u64))
+    assert want_a != want_b
+
+    // Two independent tables produce the exact same IDs regardless of insertion order.
+    let t1: ComponentInternTable = ComponentInternTable.new_blood_range()
+    let t2: ComponentInternTable = ComponentInternTable.new_blood_range()
+    let .Some(a1) = t1.intern_canonical(p_a.view_of()) else { assert false; return }
+    let .Some(b1) = t1.intern_canonical(p_b.view_of()) else { assert false; return }
+    let .Some(b2) = t2.intern_canonical(p_b.view_of()) else { assert false; return }
+    let .Some(a2) = t2.intern_canonical(p_a.view_of()) else { assert false; return }
+    assert a1 == want_a && a2 == want_a
+    assert b1 == want_b && b2 == want_b
+    assert a1 >= BLOOD_META_ID_MIN && a1 <= BLOOD_META_ID_MAX
+    assert b1 >= BLOOD_META_ID_MIN && b1 <= BLOOD_META_ID_MAX
+
+    // Releasing and re-interning recovers the exact same content-seeded ID without growing free_ids.
+    assert t1.release(a1)
+    assert !t1.contains(a1)
+    assert t1.free_ids.len() == 0u64
+    assert t1.intern_canonical(p_a.view_of()) == .Some(want_a)
+
+    // Default JVM-range table still allocates sequentially starting at 1u32.
+    let jvm: ComponentInternTable = ComponentInternTable.new()
+    assert jvm.intern_canonical(p_a.view_of()) == .Some(1u32)
+    assert jvm.intern_canonical(p_b.view_of()) == .Some(2u32)
+
+    // Forced collision at seed and seed+1 linearly probes to seed+2 (wrapping within Blood range).
+    let tc: ComponentInternTable = ComponentInternTable.new_blood_range()
+    let s0: u32 = want_a
+    let s1: u32 = cdt_next_blood_id(s0)
+    let s2: u32 = cdt_next_blood_id(s1)
+    assert tc.insert_with_id(s0, p_b.view_of())
+    assert tc.insert_with_id(s1, p_c.view_of())
+    assert tc.intern_canonical(p_a.view_of()) == .Some(s2)
+
+    // Legacy partitioned and JVM-range IDs remain pinned via insert_with_id and deduplicate on intern.
+    let tp: ComponentInternTable = ComponentInternTable.new_blood_range()
+    let p_eio: Vec<u8> = cdt_make_single("enderio:conduit", [10u8])
+    let p_lio: Vec<u8> = cdt_make_single("laserio:filter", [20u8])
+    let p_mek: Vec<u8> = cdt_make_single("mekanism:item_kind", [30u8])
+    let p_jvm: Vec<u8> = cdt_make_single(KEY_DAMAGE, encode_i32_payload(4i32).view_of())
+    assert tp.insert_with_id(0x9000_0042u32, p_eio.view_of())
+    assert tp.insert_with_id(0xA000_0077u32, p_lio.view_of())
+    assert tp.insert_with_id(0xB000_0099u32, p_mek.view_of())
+    assert tp.insert_with_id(17u32, p_jvm.view_of())
+    assert tp.intern_canonical(p_eio.view_of()) == .Some(0x9000_0042u32)
+    assert tp.intern_canonical(p_lio.view_of()) == .Some(0xA000_0077u32)
+    assert tp.intern_canonical(p_mek.view_of()) == .Some(0xB000_0099u32)
+    assert tp.intern_canonical(p_jvm.view_of()) == .Some(17u32)
+    assert !tp.insert_with_id(0x9000_0042u32, p_c.view_of())
+
+    // Tiny seeded range pinned at BLOOD_META_ID_MAX wraps cleanly and fails closed on exhaustion.
+    let tiny: ComponentInternTable = with_limits_in_range_mode(
+        8u64,
+        4096u64,
+        BLOOD_META_ID_MAX - 1u32,
+        BLOOD_META_ID_MAX,
+        true,
+    )
+    let .Some(ta) = tiny.intern_canonical(p_a.view_of()) else { assert false; return }
+    let .Some(tb) = tiny.intern_canonical(p_b.view_of()) else { assert false; return }
+    assert (ta == BLOOD_META_ID_MAX - 1u32 || ta == BLOOD_META_ID_MAX)
+    assert (tb == BLOOD_META_ID_MAX - 1u32 || tb == BLOOD_META_ID_MAX) && tb != ta
+    assert tiny.intern_canonical(p_c.view_of()).is_none()
+    // Deduplication hit still succeeds while full.
+    assert tiny.intern_canonical(p_a.view_of()) == .Some(ta)
+    assert tiny.release(tb)
+    assert tiny.intern_canonical(p_c.view_of()) == .Some(tb)
+
+    // Direct probe wrap from BLOOD_META_ID_MAX -> BLOOD_META_ID_MIN on a full Blood-range table.
+    let full_wrap: ComponentInternTable = ComponentInternTable.new_blood_range()
+    assert full_wrap.insert_with_id(BLOOD_META_ID_MAX, p_a.view_of())
+    assert alloc_meta_id(mut full_wrap, BLOOD_META_ID_MODULUS - 1u64) == .Some(BLOOD_META_ID_MIN)
+
+    // Forced exhaustion on a 1-slot seeded table at BLOOD_META_ID_MAX fails closed.
+    let wrap_tbl: ComponentInternTable = with_limits_in_range_mode(
+        8u64,
+        4096u64,
+        BLOOD_META_ID_MAX,
+        BLOOD_META_ID_MAX,
+        true,
+    )
+    assert wrap_tbl.insert_with_id(BLOOD_META_ID_MAX, p_a.view_of())
+    assert wrap_tbl.intern_canonical(p_b.view_of()).is_none()
+}
+
+test "custom_data_mcp1_round_trip_sorted_nbt_and_sibling_preservation" {
+    assert CUSTOM_DATA_MCP1_FIELD == "marrow_mcp1"
+    assert is_custom_data_mcp1_field("marrow_mcp1")
+    assert is_custom_data_mcp1_field("marrow_rs_mcp1")
+    assert is_custom_data_mcp1_field("marrow_eio_mcp1")
+    assert is_custom_data_mcp1_field("marrow_lio_mcp1")
+    assert is_custom_data_mcp1_field("marrow_mek_mcp1")
+    assert !is_custom_data_mcp1_field("marrow_other_mcp1")
+
+    // Empty slice and canonical empty patch pass through unchanged.
+    let empty_slice: [u8; 0] = []
+    let .Some(ew0) = wrap_host_custom_data_mcp1(empty_slice) else { assert false; return }
+    assert ew0.len() == 0u64
+    let .Some(eu0) = unwrap_host_custom_data_mcp1(empty_slice) else { assert false; return }
+    assert eu0.len() == 0u64
+    let ep: Vec<u8> = empty_patch_bytes()
+    let .Some(ew1) = wrap_host_custom_data_mcp1(ep.view_of()) else { assert false; return }
+    assert std.bytes.eq(ew1.view_of(), ep.view_of())
+    let .Some(eu1) = unwrap_host_custom_data_mcp1(ep.view_of()) else { assert false; return }
+    assert std.bytes.eq(eu1.view_of(), ep.view_of())
+    assert !has_wrapped_custom_data_mcp1(ep.view_of())
+
+    // Build unsorted existing custom_data with nested unsorted compound and a non-empty root name.
+    let cd_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    cd_doc.root_name = "legacy_root"
+    assert nbt.NbtDoc.put_byte(mut cd_doc, cd_doc.root, "zzz", 7i8) != nbt.NO_NODE
+    let nested: u32 = nbt.NbtDoc.new_compound(mut cd_doc)
+    assert nbt.NbtDoc.put_byte(mut cd_doc, nested, "b", 2i8) != nbt.NO_NODE
+    assert nbt.NbtDoc.put_byte(mut cd_doc, nested, "a", 1i8) != nbt.NO_NODE
+    assert nbt.NbtDoc.put_child(mut cd_doc, cd_doc.root, "nested", nested)
+    assert nbt.NbtDoc.put_int(mut cd_doc, cd_doc.root, "aaa", 42i32) != nbt.NO_NODE
+    let cd_unsorted: Vec<u8> = nbt.encode_nbt(cd_doc)
+
+    // Valid vanilla block_entity_data compound stays host-native alongside damage & custom_name.
+    let be_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_string(mut be_doc, be_doc.root, "id", "minecraft:chest") != nbt.NO_NODE
+    let be_nbt: Vec<u8> = nbt.encode_nbt(be_doc)
+    assert is_host_native_component_key(KEY_BLOCK_ENTITY_DATA, be_nbt.view_of())
+    assert is_host_native_component_key(KEY_DAMAGE, encode_i32_payload(5i32).view_of())
+    assert !is_host_native_component_key(KEY_ENERGY, encode_energy_i64(500i64).view_of())
+    assert !is_host_native_component_key("enderio:energy", [1u8])
+    assert !is_host_native_component_key("thirdparty:widget", [2u8])
+
+    let orig: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut orig, KEY_DAMAGE, encode_i32_payload(12i32).view_of())
+    ComponentPatch.set_key(mut orig, KEY_CUSTOM_NAME, "Chrono Cube")
+    ComponentPatch.set_key(mut orig, KEY_BLOCK_ENTITY_DATA, be_nbt.view_of())
+    ComponentPatch.set_key(mut orig, KEY_CUSTOM_DATA, cd_unsorted.view_of())
+    ComponentPatch.set_key(mut orig, KEY_ENERGY, encode_energy_i64(9001i64).view_of())
+    ComponentPatch.set_key(mut orig, "enderio:energy", [0x11u8, 0x22u8])
+    ComponentPatch.set_key(mut orig, "thirdparty:widget", [0x33u8])
+    let .Some(orig_raw) = encode_patch_checked(orig) else { assert false; return }
+    assert !has_wrapped_custom_data_mcp1(orig_raw.view_of())
+
+    let .Some(wrapped) = wrap_host_custom_data_mcp1(orig_raw.view_of()) else { assert false; return }
+    assert has_wrapped_custom_data_mcp1(wrapped.view_of())
+    assert is_valid_canonical_patch(wrapped.view_of())
+
+    let .Some(wp) = decode_patch(wrapped.view_of()) else { assert false; return }
+    assert wp.entries.len() == 4u64
+    assert ComponentPatch.has_key(wp, KEY_DAMAGE)
+    assert ComponentPatch.has_key(wp, KEY_CUSTOM_NAME)
+    assert ComponentPatch.has_key(wp, KEY_BLOCK_ENTITY_DATA)
+    assert ComponentPatch.has_key(wp, KEY_CUSTOM_DATA)
+    assert !ComponentPatch.has_key(wp, KEY_ENERGY)
+    assert !ComponentPatch.has_key(wp, "enderio:energy")
+    assert !ComponentPatch.has_key(wp, "thirdparty:widget")
+
+    // Verify canonical NBT: empty root name and lexicographically sorted root + nested keys.
+    let .Some(w_cd) = ComponentPatch.get_payload(wp, KEY_CUSTOM_DATA) else { assert false; return }
+    assert w_cd.len() >= 4u64 && w_cd[0u64] == 10u8 && w_cd[1u64] == 0u8 && w_cd[2u64] == 0u8
+    let keys: Vec<str> = cdt_root_key_order(w_cd)
+    assert keys.len() == 4u64
+    assert keys[0u64] == "aaa"
+    assert keys[1u64] == "marrow_mcp1"
+    assert keys[2u64] == "nested"
+    assert keys[3u64] == "zzz"
+    let .Some(w_doc) = decode_nbt_bounded(w_cd) else { assert false; return }
+    let .Some(w_nested) = nbt.NbtDoc.get_field(w_doc, w_doc.root, "nested") else { assert false; return }
+    let .Some((nk0, _)) = nbt.NbtDoc.compound_entry_at(w_doc, w_nested, 0u32) else { assert false; return }
+    let .Some((nk1, _)) = nbt.NbtDoc.compound_entry_at(w_doc, w_nested, 1u32) else { assert false; return }
+    assert nk0 == "a" && nk1 == "b"
+
+    // Idempotent wrapping produces identical bytes.
+    let .Some(wrapped2) = wrap_host_custom_data_mcp1(wrapped.view_of()) else { assert false; return }
+    assert std.bytes.eq(wrapped.view_of(), wrapped2.view_of())
+
+    // Unwrapping restores all mod keys, sibling components, and canonically sorted user custom_data.
+    let .Some(unwrapped) = unwrap_host_custom_data_mcp1(wrapped.view_of()) else { assert false; return }
+    assert !has_wrapped_custom_data_mcp1(unwrapped.view_of())
+    let .Some(up) = decode_patch(unwrapped.view_of()) else { assert false; return }
+    assert up.entries.len() == 7u64
+    assert std.bytes.eq(ComponentPatch.get_payload(up, "enderio:energy") ?? [], [0x11u8, 0x22u8])
+    assert std.bytes.eq(ComponentPatch.get_payload(up, "thirdparty:widget") ?? [], [0x33u8])
+    let .Some(u_cd) = ComponentPatch.get_payload(up, KEY_CUSTOM_DATA) else { assert false; return }
+    let u_keys: Vec<str> = cdt_root_key_order(u_cd)
+    assert u_keys.len() == 3u64 && u_keys[0u64] == "aaa" && u_keys[1u64] == "nested" && u_keys[2u64] == "zzz"
+    // Second wrap -> unwrap round-trip is bit-for-bit identical once custom_data is canonical.
+    let .Some(wrapped3) = wrap_host_custom_data_mcp1(unwrapped.view_of()) else { assert false; return }
+    assert std.bytes.eq(wrapped3.view_of(), wrapped.view_of())
+    let .Some(unwrapped2) = unwrap_host_custom_data_mcp1(wrapped3.view_of()) else { assert false; return }
+    assert std.bytes.eq(unwrapped2.view_of(), unwrapped.view_of())
+
+    // Unsigned UTF-8 ordering for non-ASCII keys matches JavaNbtMutf8.writeNamedCompoundCanonical:
+    // "a" (0x61) < "marrow_mcp1" (0x6D) < U+0080 (0xC2 0x80) < U+FFFF (0xEF 0xBF 0xBF).
+    let uni_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte(mut uni_doc, uni_doc.root, "\u{FFFF}", 3i8) != nbt.NO_NODE
+    assert nbt.NbtDoc.put_byte(mut uni_doc, uni_doc.root, "\u{0080}", 2i8) != nbt.NO_NODE
+    assert nbt.NbtDoc.put_byte(mut uni_doc, uni_doc.root, "a", 1i8) != nbt.NO_NODE
+    let uni_cd: Vec<u8> = nbt.encode_nbt(uni_doc)
+    let uni_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut uni_p, KEY_CUSTOM_DATA, uni_cd.view_of())
+    ComponentPatch.set_key(mut uni_p, "laserio:card", [4u8])
+    let .Some(uni_raw) = encode_patch_checked(uni_p) else { assert false; return }
+    let .Some(uni_w) = wrap_host_custom_data_mcp1(uni_raw.view_of()) else { assert false; return }
+    let .Some(uni_wp) = decode_patch(uni_w.view_of()) else { assert false; return }
+    let .Some(uni_wcd) = ComponentPatch.get_payload(uni_wp, KEY_CUSTOM_DATA) else { assert false; return }
+    let uo: Vec<str> = cdt_root_key_order(uni_wcd)
+    assert uo.len() == 4u64
+    assert uo[0u64] == "a" && uo[1u64] == "marrow_mcp1" && uo[2u64] == "\u{0080}" && uo[3u64] == "\u{FFFF}"
+
+    // Mod-only patch drops minecraft:custom_data completely upon unwrap.
+    let solo: Vec<u8> = cdt_make_single("marrow:rs_storage_disk", [7u8, 8u8])
+    let .Some(solo_w) = wrap_host_custom_data_mcp1(solo.view_of()) else { assert false; return }
+    let .Some(solo_u) = unwrap_host_custom_data_mcp1(solo_w.view_of()) else { assert false; return }
+    assert std.bytes.eq(solo_u.view_of(), solo.view_of())
+
+    // Raw non-NBT minecraft:block_entity_data (Mekanism cardboard box MTLV) wraps and round-trips.
+    let mtlv: [u8; 6] = [0x4Du8, 0x54u8, 0x4Cu8, 0x56u8, 1u8, 0u8]
+    assert !is_host_native_component_key(KEY_BLOCK_ENTITY_DATA, mtlv)
+    let cb_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut cb_p, "mekanism:item_kind", [3u8])
+    ComponentPatch.set_key(mut cb_p, KEY_BLOCK_ENTITY_DATA, mtlv)
+    let .Some(cb_raw) = encode_patch_checked(cb_p) else { assert false; return }
+    let .Some(cb_w) = wrap_host_custom_data_mcp1(cb_raw.view_of()) else { assert false; return }
+    let .Some(cb_wp) = decode_patch(cb_w.view_of()) else { assert false; return }
+    assert cb_wp.entries.len() == 1u64 && cb_wp.entries[0u64].key_id == KEY_CUSTOM_DATA
+    let .Some(cb_u) = unwrap_host_custom_data_mcp1(cb_w.view_of()) else { assert false; return }
+    assert std.bytes.eq(cb_u.view_of(), cb_raw.view_of())
+
+    // Plain vanilla custom_data without a wrapper key passes through both wrap and unwrap unchanged.
+    let plain_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte(mut plain_doc, plain_doc.root, "tag", 9i8) != nbt.NO_NODE
+    let plain_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, nbt.encode_nbt(plain_doc).view_of())
+    let .Some(pw) = wrap_host_custom_data_mcp1(plain_raw.view_of()) else { assert false; return }
+    let .Some(pu) = unwrap_host_custom_data_mcp1(plain_raw.view_of()) else { assert false; return }
+    assert std.bytes.eq(pw.view_of(), plain_raw.view_of())
+    assert std.bytes.eq(pu.view_of(), plain_raw.view_of())
+}
+
+test "custom_data_mcp1_all_four_legacy_wrappers_and_normalization" {
+    // 1. marrow_rs_mcp1 (marrow:rs_* + marrow:energy)
+    let rs_inner_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut rs_inner_p, "marrow:rs_storage_disk", [1u8, 2u8])
+    ComponentPatch.set_key(mut rs_inner_p, KEY_ENERGY, encode_energy_i64(400i64).view_of())
+    let .Some(rs_inner) = encode_patch_checked(rs_inner_p) else { assert false; return }
+    let rs_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte(mut rs_doc, rs_doc.root, "keep", 5i8) != nbt.NO_NODE
+    assert nbt.NbtDoc.put_byte_array(mut rs_doc, rs_doc.root, LEGACY_CUSTOM_DATA_RS_FIELD, rs_inner.view_of()) != nbt.NO_NODE
+    let rs_outer: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, nbt.encode_nbt(rs_doc).view_of())
+    assert has_wrapped_custom_data_mcp1(rs_outer.view_of())
+    let .Some(rs_unw) = unwrap_host_custom_data_mcp1(rs_outer.view_of()) else { assert false; return }
+    let .Some(rs_up) = decode_patch(rs_unw.view_of()) else { assert false; return }
+    assert rs_up.entries.len() == 3u64
+    assert ComponentPatch.has_key(rs_up, "marrow:rs_storage_disk")
+    assert ComponentPatch.has_key(rs_up, KEY_ENERGY)
+    assert ComponentPatch.has_key(rs_up, KEY_CUSTOM_DATA)
+    // Wrapping a legacy payload upgrades its key to canonical "marrow_mcp1".
+    let .Some(rs_norm) = wrap_host_custom_data_mcp1(rs_outer.view_of()) else { assert false; return }
+    let .Some(rs_np) = decode_patch(rs_norm.view_of()) else { assert false; return }
+    let .Some(rs_ncd) = ComponentPatch.get_payload(rs_np, KEY_CUSTOM_DATA) else { assert false; return }
+    let rs_nk: Vec<str> = cdt_root_key_order(rs_ncd)
+    assert rs_nk.len() == 2u64 && rs_nk[0u64] == "keep" && rs_nk[1u64] == "marrow_mcp1"
+    let .Some(rs_from_unw) = wrap_host_custom_data_mcp1(rs_unw.view_of()) else { assert false; return }
+    assert std.bytes.eq(rs_norm.view_of(), rs_from_unw.view_of())
+
+    // 2. marrow_eio_mcp1 (enderio:* + marrow:paint_block + marrow:soul_entity + marrow:soul_hp)
+    let eio_inner_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut eio_inner_p, "enderio:energy", [3u8, 4u8])
+    ComponentPatch.set_key(mut eio_inner_p, "marrow:paint_block", "minecraft:stone")
+    ComponentPatch.set_key(mut eio_inner_p, "marrow:soul_entity", "minecraft:enderman")
+    ComponentPatch.set_key(mut eio_inner_p, "marrow:soul_hp", [40u8])
+    let .Some(eio_inner) = encode_patch_checked(eio_inner_p) else { assert false; return }
+    let eio_outer: Vec<u8> = cdt_make_single(
+        KEY_CUSTOM_DATA,
+        cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_EIO_FIELD, eio_inner.view_of()).view_of(),
+    )
+    assert has_wrapped_custom_data_mcp1(eio_outer.view_of())
+    let .Some(eio_unw) = unwrap_host_custom_data_mcp1(eio_outer.view_of()) else { assert false; return }
+    assert std.bytes.eq(eio_unw.view_of(), eio_inner.view_of())
+    let .Some(eio_norm) = wrap_host_custom_data_mcp1(eio_outer.view_of()) else { assert false; return }
+    let .Some(eio_canon) = wrap_host_custom_data_mcp1(eio_inner.view_of()) else { assert false; return }
+    assert std.bytes.eq(eio_norm.view_of(), eio_canon.view_of())
+
+    // 3. marrow_lio_mcp1 (laserio:*)
+    let lio_inner: Vec<u8> = cdt_make_single("laserio:card_data", [0xAAu8, 0xBBu8])
+    let lio_outer: Vec<u8> = cdt_make_single(
+        KEY_CUSTOM_DATA,
+        cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_LIO_FIELD, lio_inner.view_of()).view_of(),
+    )
+    assert has_wrapped_custom_data_mcp1(lio_outer.view_of())
+    let .Some(lio_unw) = unwrap_host_custom_data_mcp1(lio_outer.view_of()) else { assert false; return }
+    assert std.bytes.eq(lio_unw.view_of(), lio_inner.view_of())
+    let .Some(lio_norm) = wrap_host_custom_data_mcp1(lio_outer.view_of()) else { assert false; return }
+    let .Some(lio_canon) = wrap_host_custom_data_mcp1(lio_inner.view_of()) else { assert false; return }
+    assert std.bytes.eq(lio_norm.view_of(), lio_canon.view_of())
+
+    // 4. marrow_mek_mcp1 (mekanism:* + marrow:energy + marrow:fluid + raw non-NBT block_entity_data)
+    let mek_inner_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut mek_inner_p, "mekanism:item_kind", [2u8])
+    ComponentPatch.set_key(mut mek_inner_p, KEY_ENERGY, encode_energy_i64(12_000i64).view_of())
+    ComponentPatch.set_key(mut mek_inner_p, KEY_FLUID, [0u8; 16])
+    ComponentPatch.set_key(mut mek_inner_p, KEY_BLOCK_ENTITY_DATA, [0x4Du8, 0x54u8, 0x4Cu8, 0x56u8])
+    let .Some(mek_inner) = encode_patch_checked(mek_inner_p) else { assert false; return }
+    let mek_outer: Vec<u8> = cdt_make_single(
+        KEY_CUSTOM_DATA,
+        cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_MEK_FIELD, mek_inner.view_of()).view_of(),
+    )
+    assert has_wrapped_custom_data_mcp1(mek_outer.view_of())
+    let .Some(mek_unw) = unwrap_host_custom_data_mcp1(mek_outer.view_of()) else { assert false; return }
+    assert std.bytes.eq(mek_unw.view_of(), mek_inner.view_of())
+    let .Some(mek_norm) = wrap_host_custom_data_mcp1(mek_outer.view_of()) else { assert false; return }
+    let .Some(mek_canon) = wrap_host_custom_data_mcp1(mek_inner.view_of()) else { assert false; return }
+    assert std.bytes.eq(mek_norm.view_of(), mek_canon.view_of())
+
+    // Wrapping a patch carrying both a legacy wrapper and a new disjoint outer mod key merges both.
+    let mix_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(
+        mut mix_p,
+        KEY_CUSTOM_DATA,
+        cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_LIO_FIELD, lio_inner.view_of()).view_of(),
+    )
+    ComponentPatch.set_key(mut mix_p, "enderio:energy", [9u8])
+    let .Some(mix_raw) = encode_patch_checked(mix_p) else { assert false; return }
+    let .Some(mix_w) = wrap_host_custom_data_mcp1(mix_raw.view_of()) else { assert false; return }
+    let .Some(mix_u) = unwrap_host_custom_data_mcp1(mix_w.view_of()) else { assert false; return }
+    let .Some(mix_up) = decode_patch(mix_u.view_of()) else { assert false; return }
+    assert mix_up.entries.len() == 2u64
+    assert ComponentPatch.has_key(mix_up, "laserio:card_data")
+    assert ComponentPatch.has_key(mix_up, "enderio:energy")
+}
+
+test "custom_data_mcp1_rejects_malformed_nbt_and_unexpected_inner_keys" {
+    // 1. Invalid outer MCP1 bytes.
+    assert wrap_host_custom_data_mcp1([1u8, 2u8, 3u8]).is_none()
+    assert unwrap_host_custom_data_mcp1([1u8, 2u8, 3u8]).is_none()
+    assert !has_wrapped_custom_data_mcp1([1u8, 2u8, 3u8])
+
+    // 2. Malformed minecraft:custom_data NBT (wrong root, truncated, trailing byte, unknown tag,
+    //    bad MUTF-8 raw NUL, depth > LEGACY_NBT_MAX_DEPTH, nodes > LEGACY_NBT_MAX_NODES).
+    let bad_wrong_root: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, [9u8, 0u8, 0u8, 0u8])
+    let bad_trunc: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, [10u8, 0u8, 0u8, 1u8, 0u8, 1u8, 'x'])
+    let bad_trail: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, [10u8, 0u8, 0u8, 0u8, 99u8])
+    let bad_tag: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, [10u8, 0u8, 0u8, 99u8, 0u8, 1u8, 'x', 0u8])
+    let bad_mutf8: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, [10u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 1u8, 0u8])
+    assert unwrap_host_custom_data_mcp1(bad_wrong_root.view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(bad_trunc.view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(bad_trail.view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(bad_tag.view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(bad_mutf8.view_of()).is_none()
+    assert wrap_host_custom_data_mcp1(bad_trunc.view_of()).is_none()
+
+    let deep_over: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, cdt_build_deep_nbt(LEGACY_NBT_MAX_DEPTH + 1u32).view_of())
+    assert unwrap_host_custom_data_mcp1(deep_over.view_of()).is_none()
+    let nodes_over: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, cdt_build_wide_nbt(LEGACY_NBT_MAX_NODES).view_of())
+    assert unwrap_host_custom_data_mcp1(nodes_over.view_of()).is_none()
+    // 1 root + 4094 children + 1 added wrapper fits exact LEGACY_NBT_MAX_NODES (4096) and unwraps.
+    let nodes_fit: Vec<u8> = cdt_build_wide_nbt(LEGACY_NBT_MAX_NODES - 2u32)
+    let fit_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut fit_p, KEY_CUSTOM_DATA, nodes_fit.view_of())
+    ComponentPatch.set_key(mut fit_p, "enderio:energy", [1u8])
+    let .Some(fit_raw) = encode_patch_checked(fit_p) else { assert false; return }
+    let .Some(fit_w) = wrap_host_custom_data_mcp1(fit_raw.view_of()) else { assert false; return }
+    let .Some(fit_u) = unwrap_host_custom_data_mcp1(fit_w.view_of()) else { assert false; return }
+    assert std.bytes.eq(fit_u.view_of(), fit_raw.view_of())
+
+    // Exactly LEGACY_NBT_MAX_NODES (1 root + 4095 children) cannot accept an added wrapper node.
+    let nodes_full: Vec<u8> = cdt_build_wide_nbt(LEGACY_NBT_MAX_NODES - 1u32)
+    let full_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut full_p, KEY_CUSTOM_DATA, nodes_full.view_of())
+    ComponentPatch.set_key(mut full_p, "enderio:energy", [1u8])
+    let .Some(full_raw) = encode_patch_checked(full_p) else { assert false; return }
+    assert wrap_host_custom_data_mcp1(full_raw.view_of()).is_none()
+
+    // Duplicate key inside a nested compound is rejected on wrap and unwrap.
+    let dup_nested: [u8; 20] = [
+        10u8, 0u8, 0u8,
+        10u8, 0u8, 1u8, 's',
+        1u8, 0u8, 1u8, 'k', 1u8,
+        1u8, 0u8, 1u8, 'k', 2u8,
+        0u8,
+        0u8,
+        0u8,
+    ]
+    let dn_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, dup_nested[0u64..19u64])
+    assert unwrap_host_custom_data_mcp1(dn_raw.view_of()).is_none()
+    assert wrap_host_custom_data_mcp1(dn_raw.view_of()).is_none()
+
+    // 3. Wrong tag type on wrapper key, duplicate wrapper keys, and multiple legacy/canonical wrappers.
+    let valid_inner: Vec<u8> = cdt_make_single("marrow:rs_storage_disk", [1u8])
+    let wrong_tag_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte(mut wrong_tag_doc, wrong_tag_doc.root, CUSTOM_DATA_MCP1_FIELD, 1i8) != nbt.NO_NODE
+    let wrong_tag_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, nbt.encode_nbt(wrong_tag_doc).view_of())
+    assert !has_wrapped_custom_data_mcp1(wrong_tag_raw.view_of())
+    assert unwrap_host_custom_data_mcp1(wrong_tag_raw.view_of()).is_none()
+
+    let two_kinds_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    assert nbt.NbtDoc.put_byte_array(mut two_kinds_doc, two_kinds_doc.root, CUSTOM_DATA_MCP1_FIELD, valid_inner.view_of()) != nbt.NO_NODE
+    assert nbt.NbtDoc.put_byte_array(mut two_kinds_doc, two_kinds_doc.root, LEGACY_CUSTOM_DATA_RS_FIELD, valid_inner.view_of()) != nbt.NO_NODE
+    let two_kinds_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, nbt.encode_nbt(two_kinds_doc).view_of())
+    assert !has_wrapped_custom_data_mcp1(two_kinds_raw.view_of())
+    assert unwrap_host_custom_data_mcp1(two_kinds_raw.view_of()).is_none()
+
+    let dup_nbt: std.bytes.Bytes = std.bytes.Bytes.new()
+    dup_nbt.push_bytes([10u8, 0u8, 0u8])
+    let kb: [u8] = CUSTOM_DATA_MCP1_FIELD
+    let di: u32 = 0u32
+    while di < 2u32 {
+        dup_nbt.push_byte(7u8)
+        cdt_push_u16_be(mut dup_nbt, kb.len().to_u16())
+        dup_nbt.push_bytes(kb)
+        cdt_push_u32_be(mut dup_nbt, valid_inner.len().to_u32())
+        dup_nbt.push_bytes(valid_inner.view_of())
+        di += 1u32
+    }
+    dup_nbt.push_byte(0u8)
+    let dup_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, dup_nbt.view_of())
+    assert unwrap_host_custom_data_mcp1(dup_raw.view_of()).is_none()
+
+    // 4. Empty or invalid inner MCP1 payload.
+    let empty_arr_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, []).view_of())
+    let empty_mcp_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, empty_patch_bytes().view_of()).view_of())
+    let junk_mcp_raw: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, [0x4Du8, 0x43u8, 0x50u8, 0x31u8]).view_of())
+    assert unwrap_host_custom_data_mcp1(empty_arr_raw.view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(empty_mcp_raw.view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(junk_mcp_raw.view_of()).is_none()
+
+    // 5. Inner removed tombstone and smuggled vanilla minecraft:* keys (including valid-NBT block_entity_data).
+    let rem_inner_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.remove_key(mut rem_inner_p, "enderio:energy")
+    let .Some(rem_inner) = encode_patch_checked(rem_inner_p) else { assert false; return }
+    assert unwrap_host_custom_data_mcp1(
+        cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, rem_inner.view_of()).view_of()).view_of(),
+    ).is_none()
+
+    let smuggle_dmg: Vec<u8> = cdt_make_single(KEY_DAMAGE, encode_i32_payload(99i32).view_of())
+    let smuggle_ench: Vec<u8> = cdt_make_single(KEY_ENCHANTMENTS, [1u8])
+    let smuggle_cd: Vec<u8> = cdt_make_single(KEY_CUSTOM_DATA, [10u8, 0u8, 0u8, 0u8])
+    let smuggle_be: Vec<u8> = cdt_make_single(KEY_BLOCK_ENTITY_DATA, [10u8, 0u8, 0u8, 0u8])
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, smuggle_dmg.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, smuggle_ench.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, smuggle_cd.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, smuggle_be.view_of()).view_of()).view_of()).is_none()
+
+    // 6. Unexpected non-owned inner keys rejected inside each of the four legacy wrappers.
+    let eio_payload: Vec<u8> = cdt_make_single("enderio:energy", [1u8])
+    let lio_payload: Vec<u8> = cdt_make_single("laserio:card", [1u8])
+    let mek_payload: Vec<u8> = cdt_make_single("mekanism:item_kind", [1u8])
+    let raw_bed: Vec<u8> = cdt_make_single(KEY_BLOCK_ENTITY_DATA, [0x4Du8, 0x54u8, 0x4Cu8, 0x56u8])
+    let energy_payload: Vec<u8> = cdt_make_single(KEY_ENERGY, encode_energy_i64(10i64).view_of())
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_RS_FIELD, eio_payload.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_RS_FIELD, raw_bed.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_EIO_FIELD, lio_payload.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_EIO_FIELD, raw_bed.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_LIO_FIELD, energy_payload.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_LIO_FIELD, mek_payload.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_MEK_FIELD, eio_payload.view_of()).view_of()).view_of()).is_none()
+    assert unwrap_host_custom_data_mcp1(cdt_make_single(KEY_CUSTOM_DATA, cdt_wrap_field_nbt(LEGACY_CUSTOM_DATA_MEK_FIELD, smuggle_be.view_of()).view_of()).view_of()).is_none()
+
+    // 7. Duplicate key colliding with an outer patch entry fails closed on unwrap and wrap.
+    let col_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.set_key(mut col_p, "enderio:energy", [9u8])
+    ComponentPatch.set_key(mut col_p, KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, eio_payload.view_of()).view_of())
+    let .Some(col_raw) = encode_patch_checked(col_p) else { assert false; return }
+    assert unwrap_host_custom_data_mcp1(col_raw.view_of()).is_none()
+    assert wrap_host_custom_data_mcp1(col_raw.view_of()).is_none()
+
+    let col_rem_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.remove_key(mut col_rem_p, "enderio:energy")
+    ComponentPatch.set_key(mut col_rem_p, KEY_CUSTOM_DATA, cdt_wrap_field_nbt(CUSTOM_DATA_MCP1_FIELD, eio_payload.view_of()).view_of())
+    let .Some(col_rem_raw) = encode_patch_checked(col_rem_p) else { assert false; return }
+    assert unwrap_host_custom_data_mcp1(col_rem_raw.view_of()).is_none()
+    assert wrap_host_custom_data_mcp1(col_rem_raw.view_of()).is_none()
+
+    // 8. Removed outer minecraft:custom_data blocks wrapping when mod keys are present,
+    //    but passes through on pure vanilla patches.
+    let rm_mod_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.remove_key(mut rm_mod_p, KEY_CUSTOM_DATA)
+    ComponentPatch.set_key(mut rm_mod_p, "enderio:energy", [1u8])
+    let .Some(rm_mod_raw) = encode_patch_checked(rm_mod_p) else { assert false; return }
+    assert wrap_host_custom_data_mcp1(rm_mod_raw.view_of()).is_none()
+
+    let rm_van_p: ComponentPatch = ComponentPatch.new()
+    ComponentPatch.remove_key(mut rm_van_p, KEY_CUSTOM_DATA)
+    let .Some(rm_van_raw) = encode_patch_checked(rm_van_p) else { assert false; return }
+    let .Some(rm_van_w) = wrap_host_custom_data_mcp1(rm_van_raw.view_of()) else { assert false; return }
+    let .Some(rm_van_u) = unwrap_host_custom_data_mcp1(rm_van_raw.view_of()) else { assert false; return }
+    assert std.bytes.eq(rm_van_w.view_of(), rm_van_raw.view_of())
+    assert std.bytes.eq(rm_van_u.view_of(), rm_van_raw.view_of())
+}

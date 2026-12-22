@@ -1,0 +1,511 @@
+namespace component
+
+// Shared canonical `minecraft:custom_data` NBT envelope codec for non-host-native `MCP1`
+// component entries.
+//
+// Encodes wrapped entries as a single `TAG_Byte_Array` under `CUSTOM_DATA_MCP1_FIELD`
+// (`"marrow_mcp1"`) inside a named-root `TAG_COMPOUND` with an empty root name and
+// unsigned UTF-8-sorted compound keys matching `JavaNbtMutf8.writeNamedCompoundCanonical`.
+// Decodes both `"marrow_mcp1"` and the four legacy per-mod wrapper keys
+// (`"marrow_rs_mcp1"`, `"marrow_eio_mcp1"`, `"marrow_lio_mcp1"`, `"marrow_mek_mcp1"`)
+// while preserving sibling components and sibling `minecraft:custom_data` fields and
+// failing closed on malformed NBT, duplicate keys, or unexpected inner entries.
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Canonical `TAG_Byte_Array` field name inside `minecraft:custom_data` carrying wrapped `MCP1` entries.
+pub const CUSTOM_DATA_MCP1_FIELD: str = "marrow_mcp1"
+
+/// Legacy Refined Storage `TAG_Byte_Array` field name inside `minecraft:custom_data`.
+pub const LEGACY_CUSTOM_DATA_RS_FIELD: str = "marrow_rs_mcp1"
+
+/// Legacy Ender IO `TAG_Byte_Array` field name inside `minecraft:custom_data`.
+pub const LEGACY_CUSTOM_DATA_EIO_FIELD: str = "marrow_eio_mcp1"
+
+/// Legacy LaserIO `TAG_Byte_Array` field name inside `minecraft:custom_data`.
+pub const LEGACY_CUSTOM_DATA_LIO_FIELD: str = "marrow_lio_mcp1"
+
+/// Legacy Mekanism `TAG_Byte_Array` field name inside `minecraft:custom_data`.
+pub const LEGACY_CUSTOM_DATA_MEK_FIELD: str = "marrow_mek_mcp1"
+
+priv const LEGACY_EIO_PAINT_BLOCK_KEY: str = "marrow:paint_block"
+priv const LEGACY_EIO_SOUL_ENTITY_KEY: str = "marrow:soul_entity"
+priv const LEGACY_EIO_SOUL_HP_KEY: str = "marrow:soul_hp"
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum CustomDataWrapperKind {
+    Canonical
+    LegacyRs
+    LegacyEio
+    LegacyLio
+    LegacyMek
+}
+
+@derive(Copy, Eq)
+priv enum CustomDataScan {
+    Absent
+    Found {
+        /// Matched wrapper key family.
+        pub kind: CustomDataWrapperKind
+        /// `NbtDoc` node handle of the `TAG_Byte_Array` wrapper field.
+        pub node: u32
+        /// Number of non-wrapper sibling fields directly under the root compound.
+        pub other_count: u64
+    }
+    Invalid
+}
+
+priv fn classify_wrapper_field_bytes(name: [u8]) -> Option<CustomDataWrapperKind> {
+    if std.bytes.eq(name, CUSTOM_DATA_MCP1_FIELD) {
+        return .Some(.Canonical)
+    }
+    if std.bytes.eq(name, LEGACY_CUSTOM_DATA_RS_FIELD) {
+        return .Some(.LegacyRs)
+    }
+    if std.bytes.eq(name, LEGACY_CUSTOM_DATA_EIO_FIELD) {
+        return .Some(.LegacyEio)
+    }
+    if std.bytes.eq(name, LEGACY_CUSTOM_DATA_LIO_FIELD) {
+        return .Some(.LegacyLio)
+    }
+    if std.bytes.eq(name, LEGACY_CUSTOM_DATA_MEK_FIELD) {
+        return .Some(.LegacyMek)
+    }
+    .None
+}
+
+priv fn is_valid_nbt_compound_payload(raw: [u8]) -> bool {
+    decode_nbt_bounded(raw).is_some()
+}
+
+priv fn doc_has_duplicate_compound_keys(doc: nbt.NbtDoc) -> bool {
+    let pool: [u8] = doc.strings.view_of()
+    let work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+    let n: u64 = doc.nodes.len()
+    let ni: u64 = 0u64
+    while ni < n {
+        if doc.nodes[ni].tag == nbt.TAG_COMPOUND {
+            work.clear()
+            let span: (u64, u64) = gather_children(doc, ni.to_u32(), true, mut work)
+            let k: u64 = span.0 + 1u64
+            while k < span.1 {
+                if cmp_nbt_child(pool, work[k - 1u64], work[k]) == 0i32 {
+                    return true
+                }
+                k += 1u64
+            }
+        }
+        ni += 1u64
+    }
+    false
+}
+
+priv fn inspect_custom_data_root(doc: nbt.NbtDoc) -> CustomDataScan {
+    if nbt.NbtDoc.tag_of(doc, doc.root) != nbt.TAG_COMPOUND {
+        return .Invalid
+    }
+    if doc_has_duplicate_compound_keys(doc) {
+        return .Invalid
+    }
+    let pool: [u8] = doc.strings.view_of()
+    let work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+    let span: (u64, u64) = gather_children(doc, doc.root, true, mut work)
+    let found: bool = false
+    let found_kind: CustomDataWrapperKind = .Canonical
+    let found_node: u32 = nbt.NO_NODE
+    let other_count: u64 = 0u64
+    let i: u64 = span.0
+    while i < span.1 {
+        let ch: NbtCopyChild = work[i]
+        let nlen: u64 = ch.name_len.to_u64()
+        if ch.name_off > pool.len() || nlen > pool.len() - ch.name_off {
+            return .Invalid
+        }
+        let name: [u8] = pool[ch.name_off..ch.name_off + nlen]
+        match classify_wrapper_field_bytes(name) {
+            .Some(kind) => {
+                if found {
+                    return .Invalid
+                }
+                if nbt.NbtDoc.tag_of(doc, ch.src_node) != nbt.TAG_BYTE_ARRAY {
+                    return .Invalid
+                }
+                found = true
+                found_kind = kind
+                found_node = ch.src_node
+            },
+            .None => {
+                other_count += 1u64
+            },
+        }
+        i += 1u64
+    }
+    if found {
+        .Found {
+            kind: found_kind,
+            node: found_node,
+            other_count: other_count,
+        }
+    } else {
+        .Absent
+    }
+}
+
+priv fn is_allowed_inner_entry(kind: CustomDataWrapperKind, entry: ComponentEntry) -> bool {
+    if entry.removed || entry.key_id == KEY_CUSTOM_DATA {
+        return false
+    }
+    let key: str = entry.key_id
+    match kind {
+        .Canonical => !is_host_native_component_key(key, entry.payload.view_of()),
+        .LegacyRs => key.starts_with("marrow:rs_") || key == KEY_ENERGY,
+        .LegacyEio => {
+            key.starts_with("enderio:")
+                || key == LEGACY_EIO_PAINT_BLOCK_KEY
+                || key == LEGACY_EIO_SOUL_ENTITY_KEY
+                || key == LEGACY_EIO_SOUL_HP_KEY
+        },
+        .LegacyLio => key.starts_with("laserio:"),
+        .LegacyMek => {
+            if key.starts_with("mekanism:") || key == KEY_ENERGY || key == KEY_FLUID {
+                true
+            } else if key == KEY_BLOCK_ENTITY_DATA {
+                !is_valid_nbt_compound_payload(entry.payload.view_of())
+            } else {
+                false
+            }
+        },
+    }
+}
+
+priv fn encode_compound_canonical_excluding(doc: nbt.NbtDoc, skip_node: u32) -> Option<Vec<u8>> {
+    let work: Vec<NbtCopyChild> = Vec.new<NbtCopyChild>()
+    let span: (u64, u64) = gather_children(doc, doc.root, true, mut work)
+    let dst: nbt.NbtDoc = nbt.NbtDoc.new()
+    let i: u64 = span.0
+    while i < span.1 {
+        let ch: NbtCopyChild = work[i]
+        if ch.src_node != skip_node {
+            let .Some(name) = decode_nbt_name(doc, ch.name_off, ch.name_len.to_u64()) else {
+                return .None
+            }
+            if !copy_nbt_field_into(doc, ch.src_node, mut dst, dst.root, name) {
+                return .None
+            }
+        }
+        i += 1u64
+    }
+    let out: Vec<u8> = nbt.encode_nbt(dst)
+    if out.len() > MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    .Some(move out)
+}
+
+priv fn encode_wrapped_custom_data_nbt(existing_cd: Option<[u8]>, inner: [u8]) -> Option<Vec<u8>> {
+    if inner.len() == 0u64 || is_empty_canonical_patch(inner) || inner.len() > MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    match existing_cd {
+        .None => {
+            let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+            if nbt.NbtDoc.put_byte_array(mut doc, doc.root, CUSTOM_DATA_MCP1_FIELD, inner) == nbt.NO_NODE {
+                return .None
+            }
+            let out: Vec<u8> = nbt.encode_nbt(doc)
+            if out.len() > MAX_PAYLOAD_BYTES {
+                return .None
+            }
+            .Some(move out)
+        },
+        .Some(cd_raw) => {
+            let .Some(doc) = decode_nbt_bounded(cd_raw) else {
+                return .None
+            }
+            match inspect_custom_data_root(doc) {
+                .Absent => {},
+                .Found { .. } => return .None,
+                .Invalid => return .None,
+            }
+            if doc.nodes.len() + 1u64 > LEGACY_NBT_MAX_NODES.to_u64() {
+                return .None
+            }
+            if nbt.NbtDoc.put_byte_array(mut doc, doc.root, CUSTOM_DATA_MCP1_FIELD, inner) == nbt.NO_NODE {
+                return .None
+            }
+            let .Some(out) = encode_compound_canonical(doc, doc.root) else {
+                return .None
+            }
+            if out.len() > MAX_PAYLOAD_BYTES {
+                return .None
+            }
+            .Some(move out)
+        },
+    }
+}
+
+priv fn unwrap_decoded_patch(raw: [u8], patch: ComponentPatch) -> Option<Vec<u8>> {
+    let .Some(cd_idx) = ComponentPatch.find_key(patch, KEY_CUSTOM_DATA) else {
+        return .Some(clone_byte_slice(raw))
+    }
+    if patch.entries[cd_idx].removed {
+        return .Some(clone_byte_slice(raw))
+    }
+    let cd_raw: [u8] = patch.entries[cd_idx].payload.view_of()
+    let .Some(doc) = decode_nbt_bounded(cd_raw) else {
+        return .None
+    }
+    let kind: CustomDataWrapperKind = .Canonical
+    let wrapper_node: u32 = nbt.NO_NODE
+    let other_count: u64 = 0u64
+    match inspect_custom_data_root(doc) {
+        .Absent => return .Some(clone_byte_slice(raw)),
+        .Invalid => return .None,
+        .Found { kind: k, node: n, other_count: oc } => {
+            kind = k
+            wrapper_node = n
+            other_count = oc
+        },
+    }
+    let .Some(inner_slice) = nbt.NbtDoc.as_bytes(doc, wrapper_node) else {
+        return .None
+    }
+    if inner_slice.len() == 0u64
+        || is_empty_canonical_patch(inner_slice)
+        || !is_valid_canonical_patch(inner_slice)
+    {
+        return .None
+    }
+    let .Some(inner_patch) = decode_patch(inner_slice) else {
+        return .None
+    }
+    if inner_patch.entries.len() == 0u64 {
+        return .None
+    }
+    let k_idx: u64 = 0u64
+    while k_idx < inner_patch.entries.len() {
+        let ie: ComponentEntry = inner_patch.entries[k_idx]
+        if !is_allowed_inner_entry(kind, ie) || ComponentPatch.has_key(patch, ie.key_id) {
+            return .None
+        }
+        k_idx += 1u64
+    }
+    if other_count == 0u64 && patch.entries.len() == 1u64 {
+        return .Some(clone_byte_slice(inner_slice))
+    }
+    let out_patch: ComponentPatch = ComponentPatch.new()
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        if i == cd_idx {
+            if other_count > 0u64 {
+                let .Some(rem_nbt) = encode_compound_canonical_excluding(doc, wrapper_node) else {
+                    return .None
+                }
+                ComponentPatch.set_key(mut out_patch, KEY_CUSTOM_DATA, rem_nbt.view_of())
+            }
+        } else {
+            out_patch.entries.push(ComponentEntry.clone_entry(patch.entries[i]))
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < inner_patch.entries.len() {
+        out_patch.entries.push(ComponentEntry.clone_entry(inner_patch.entries[j]))
+        j += 1u64
+    }
+    encode_patch_checked(out_patch)
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Returns `true` when `name` matches `CUSTOM_DATA_MCP1_FIELD` (`"marrow_mcp1"`) or one of the
+/// four legacy per-mod wrapper keys (`"marrow_rs_mcp1"`, `"marrow_eio_mcp1"`, `"marrow_lio_mcp1"`,
+/// `"marrow_mek_mcp1"`).
+pub fn is_custom_data_mcp1_field(name: str) -> bool {
+    let raw: [u8] = name
+    classify_wrapper_field_bytes(raw).is_some()
+}
+
+/// Returns `true` when `(key_id, payload)` can cross the host boundary as a native `minecraft:*`
+/// component entry without being wrapped inside `minecraft:custom_data`.
+///
+/// Non-vanilla namespaces (`marrow:*`, `enderio:*`, `laserio:*`, `mekanism:*`, and third-party
+/// namespaces) always return `false`. `minecraft:block_entity_data` returns `true` only when
+/// `payload` is a valid bounded named-root NBT compound so raw non-NBT payloads travel wrapped
+/// while valid vanilla block-entity compounds stay host-native.
+pub fn is_host_native_component_key(key_id: str, payload: [u8]) -> bool {
+    if !key_id.starts_with("minecraft:") {
+        return false
+    }
+    if key_id == KEY_BLOCK_ENTITY_DATA {
+        return is_valid_nbt_compound_payload(payload)
+    }
+    true
+}
+
+/// Returns `true` when `raw` is a valid canonical `MCP1` patch whose non-removed
+/// `minecraft:custom_data` compound contains a single `TAG_Byte_Array` entry under
+/// `CUSTOM_DATA_MCP1_FIELD` or one of the four legacy wrapper keys.
+pub fn has_wrapped_custom_data_mcp1(raw: [u8]) -> bool {
+    if raw.len() == 0u64 || is_empty_canonical_patch(raw) || !is_valid_canonical_patch(raw) {
+        return false
+    }
+    let .Some(patch) = decode_patch(raw) else {
+        return false
+    }
+    let .Some(cd_idx) = ComponentPatch.find_key(patch, KEY_CUSTOM_DATA) else {
+        return false
+    }
+    if patch.entries[cd_idx].removed {
+        return false
+    }
+    let .Some(doc) = decode_nbt_bounded(patch.entries[cd_idx].payload.view_of()) else {
+        return false
+    }
+    match inspect_custom_data_root(doc) {
+        .Found { .. } => true,
+        .Absent => false,
+        .Invalid => false,
+    }
+}
+
+/// Wraps all non-removed entries for which `is_host_native_component_key` returns `false` into a
+/// canonical `MCP1` sub-patch stored under `CUSTOM_DATA_MCP1_FIELD` (`"marrow_mcp1"`) inside
+/// `minecraft:custom_data`, using canonical named-root NBT with empty root name and unsigned
+/// UTF-8-sorted keys matching `JavaNbtMutf8.writeNamedCompoundCanonical`.
+///
+/// Preserves sibling host-native components and existing `minecraft:custom_data` fields.
+/// Idempotent on already-wrapped canonical patches and normalizes valid legacy per-mod wrappers
+/// (`"marrow_rs_mcp1"`, `"marrow_eio_mcp1"`, `"marrow_lio_mcp1"`, `"marrow_mek_mcp1"`) to
+/// `"marrow_mcp1"`. Returns `.None` on invalid `MCP1`, malformed `minecraft:custom_data` NBT,
+/// duplicate NBT keys, removed `minecraft:custom_data` when wrapping is required, unexpected inner
+/// wrapper keys, or size/node-budget overflow.
+pub fn wrap_host_custom_data_mcp1(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 || is_empty_canonical_patch(raw) {
+        return .Some(clone_byte_slice(raw))
+    }
+    if !is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let .Some(patch0) = decode_patch(raw) else {
+        return .None
+    }
+    let has_wrap: bool = false
+    let cd_idx0: Option<u64> = .None
+    let cd_removed0: bool = false
+    let i0: u64 = 0u64
+    while i0 < patch0.entries.len() {
+        let e_key: str = patch0.entries[i0].key_id
+        if !patch0.entries[i0].removed
+            && !is_host_native_component_key(e_key, patch0.entries[i0].payload.view_of())
+        {
+            has_wrap = true
+        }
+        if e_key == KEY_CUSTOM_DATA {
+            cd_idx0 = .Some(i0)
+            cd_removed0 = patch0.entries[i0].removed
+        }
+        i0 += 1u64
+    }
+    let needs_unwrap: bool = false
+    if !cd_removed0 {
+        if cd_idx0 is .Some(ci) {
+            let .Some(doc0) = decode_nbt_bounded(patch0.entries[ci].payload.view_of()) else {
+                return .None
+            }
+            match inspect_custom_data_root(doc0) {
+                .Absent => {},
+                .Found { .. } => needs_unwrap = true,
+                .Invalid => return .None,
+            }
+        }
+    }
+    if !has_wrap && !needs_unwrap {
+        return .Some(clone_byte_slice(raw))
+    }
+    if cd_removed0 {
+        return .None
+    }
+    let norm_buf: Vec<u8> = if needs_unwrap {
+        let .Some(unw) = unwrap_decoded_patch(raw, patch0) else {
+            return .None
+        }
+        move unw
+    } else {
+        Vec.new<u8>()
+    }
+    let base_raw: [u8] = if needs_unwrap { norm_buf.view_of() } else { raw }
+    let .Some(patch) = decode_patch(base_raw) else {
+        return .None
+    }
+    let inner_patch: ComponentPatch = ComponentPatch.new()
+    let out_patch: ComponentPatch = ComponentPatch.new()
+    let existing_cd_idx: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < patch.entries.len() {
+        let e_key: str = patch.entries[i].key_id
+        if e_key == KEY_CUSTOM_DATA {
+            if patch.entries[i].removed {
+                return .None
+            }
+            existing_cd_idx = .Some(i)
+        } else if !patch.entries[i].removed
+            && !is_host_native_component_key(e_key, patch.entries[i].payload.view_of())
+        {
+            inner_patch.entries.push(ComponentEntry.clone_entry(patch.entries[i]))
+        } else {
+            out_patch.entries.push(ComponentEntry.clone_entry(patch.entries[i]))
+        }
+        i += 1u64
+    }
+    if inner_patch.entries.len() == 0u64 {
+        return .Some(clone_byte_slice(base_raw))
+    }
+    let .Some(inner_bytes) = encode_patch_checked(inner_patch) else {
+        return .None
+    }
+    let nbt_opt: Option<Vec<u8>> = match existing_cd_idx {
+        .Some(ci) => encode_wrapped_custom_data_nbt(
+            .Some(patch.entries[ci].payload.view_of()),
+            inner_bytes.view_of(),
+        ),
+        .None => encode_wrapped_custom_data_nbt(.None, inner_bytes.view_of()),
+    }
+    let .Some(nbt_bytes) = nbt_opt else {
+        return .None
+    }
+    ComponentPatch.set_key(mut out_patch, KEY_CUSTOM_DATA, nbt_bytes.view_of())
+    encode_patch_checked(out_patch)
+}
+
+/// Unwraps a canonical `MCP1` patch whose `minecraft:custom_data` carries a `TAG_Byte_Array` under
+/// `CUSTOM_DATA_MCP1_FIELD` (`"marrow_mcp1"`) or one of the four legacy per-mod wrapper keys
+/// (`"marrow_rs_mcp1"`, `"marrow_eio_mcp1"`, `"marrow_lio_mcp1"`, `"marrow_mek_mcp1"`).
+///
+/// Preserves all sibling components and any remaining `minecraft:custom_data` fields (encoded
+/// canonically with sorted keys and an empty root name when fields remain). Patches without a
+/// wrapper key pass through unchanged. Returns `.None` on invalid `MCP1`, malformed NBT,
+/// depth/node-budget overflow (`LEGACY_NBT_MAX_DEPTH` / `LEGACY_NBT_MAX_NODES`), duplicate NBT
+/// keys, multiple wrapper keys, non-`TAG_Byte_Array` wrapper fields, empty or invalid inner `MCP1`,
+/// inner `removed` tombstones, unexpected or non-owned inner keys, or keys colliding with the outer
+/// patch.
+pub fn unwrap_host_custom_data_mcp1(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 0u64 || is_empty_canonical_patch(raw) {
+        return .Some(clone_byte_slice(raw))
+    }
+    if !is_valid_canonical_patch(raw) {
+        return .None
+    }
+    let .Some(patch) = decode_patch(raw) else {
+        return .None
+    }
+    unwrap_decoded_patch(raw, patch)
+}
