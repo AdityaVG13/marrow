@@ -574,3 +574,88 @@ test "flatworld_1_7_10_roundtrip_and_determinism" {
 
     assert fw_zero_alloc_1_7_10_check("1.7.10", "1.21.1") == 7u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn fw_zero_alloc_overwrite_skip(cfg: ArenaConfig, existing: [str], clean: [str]) -> u64 {
+    let acc: u64 = 0u64
+    if has_existing_arena_world(existing) {
+        acc += 1u64
+    }
+    if !has_existing_arena_world(clean) {
+        acc += 2u64
+    }
+    let skipped_plan: ArenaWritePlan = plan_arena_world_files(cfg, existing, false)
+    if skipped_plan.skipped && skipped_plan.files.len() == 0u64 {
+        acc += 4u64
+    }
+    acc
+}
+
+test "flatworld_overwrite_guard_and_all_three_versions" {
+    let cfgs: [ArenaConfig; 3] = [
+        ArenaConfig.default_1_7_10(),
+        ArenaConfig.default_1_21_1(),
+        ArenaConfig.default_26_1_2(),
+    ]
+    let want_counts: [u64; 3] = [1u64, 1u64, 5u64]
+    let empty: [str; 0] = []
+    let has_lvl: [str; 1] = ["level.dat"]
+    let has_old: [str; 1] = ["level.dat_old"]
+    let has_lock: [str; 1] = ["session.lock"]
+    let unrelated: [str; 1] = ["notes.txt"]
+
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let cfg: ArenaConfig = cfgs[i]
+        let expected: Vec<ArenaFile> = build_arena_world_files(cfg)
+        assert expected.len() == want_counts[i]
+
+        // Empty folder writes full file set without needing overwrite.
+        let p_empty: ArenaWritePlan = plan_arena_world_files(cfg, empty, false)
+        assert !p_empty.skipped && p_empty.files.len() == expected.len()
+        assert std.bytes.eq(p_empty.files[0u64].bytes.view_of(), expected[0u64].bytes.view_of())
+
+        // Existing world markers skip writing when overwrite is false.
+        let p_lvl: ArenaWritePlan = plan_arena_world_files(cfg, has_lvl, false)
+        assert p_lvl.skipped && p_lvl.files.len() == 0u64
+        let p_old: ArenaWritePlan = plan_arena_world_files(cfg, has_old, false)
+        assert p_old.skipped && p_old.files.len() == 0u64
+        let p_lock: ArenaWritePlan = plan_arena_world_files(cfg, has_lock, false)
+        assert p_lock.skipped && p_lock.files.len() == 0u64
+
+        // Unrelated file does not block creating a new arena world.
+        let p_unrel: ArenaWritePlan = plan_arena_world_files(cfg, unrelated, false)
+        assert !p_unrel.skipped && p_unrel.files.len() == expected.len()
+
+        // Explicit overwrite = true replaces existing world with identical deterministic output.
+        let p_over: ArenaWritePlan = plan_arena_world_files(cfg, has_lvl, true)
+        assert !p_over.skipped && p_over.files.len() == expected.len()
+        assert std.bytes.eq(p_over.files[0u64].bytes.view_of(), expected[0u64].bytes.view_of())
+
+        // Decoded document re-encodes to unnamed root TAG_Compound (0x0A 0x00 0x00).
+        let doc: nbt.NbtDoc = fw_decode(expected[0u64].bytes.view_of())
+        let raw_nbt: Vec<u8> = nbt.encode_nbt(doc)
+        assert raw_nbt.len() >= 4u64
+        assert raw_nbt[0u64] == nbt.TAG_COMPOUND && raw_nbt[1u64] == 0u8 && raw_nbt[2u64] == 0u8
+
+        // Zero-allocation skip path verification.
+        assert fw_zero_alloc_overwrite_skip(cfg, has_lvl, unrelated) == 7u64
+
+        i += 1u64
+    }
+
+    // 26.1.2 split saved-data conflicts (both POSIX '/' and Windows '\' separators).
+    let cfg26: ArenaConfig = ArenaConfig.default_26_1_2()
+    let split_posix: [str; 1] = ["data/minecraft/game_rules.dat"]
+    let split_win: [str; 1] = ["data\\minecraft\\world_clocks.dat"]
+    let p_sp1: ArenaWritePlan = plan_arena_world_files(cfg26, split_posix, false)
+    assert p_sp1.skipped && p_sp1.files.len() == 0u64
+    let p_sp2: ArenaWritePlan = plan_arena_world_files(cfg26, split_win, false)
+    assert p_sp2.skipped && p_sp2.files.len() == 0u64
+    let p_sp_over: ArenaWritePlan = plan_arena_world_files_with_rules(cfg26, ArenaRuleOptions.quiet_capture(), split_win, true)
+    assert !p_sp_over.skipped && p_sp_over.files.len() == 5u64
+
+    // Pre-split versions (1.7.10 and 1.21.1) do not treat 26.1.2 split paths as conflicts.
+    assert !plan_arena_world_files(ArenaConfig.default_1_7_10(), split_posix, false).skipped
+    assert !plan_arena_world_files(ArenaConfig.default_1_21_1(), split_posix, false).skipped
+}

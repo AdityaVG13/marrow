@@ -147,6 +147,18 @@ pub const UI_ITEM_ARRAY_UNIT: u32 = 2u32
 /// Sentinel uniform location for inactive, absent, or unqueried shader uniforms (`-1`).
 pub const UI_UNIFORM_ABSENT: i32 = -1i32
 
+/// Translucent white preview overlay tinting visited slots during a multi-slot
+/// container drag-split gesture (`#60FFFFFF` ARGB in canonical `0xRRGGBBAA` packing).
+pub const SLOT_OVERLAY_DRAG_SPLIT: u32 = 0xFFFFFF60u32
+
+/// Maximum elapsed time in milliseconds between two clicks on the same slot to
+/// trigger a double-click pickup-all cursor gather gesture (`250 ms`).
+pub const DOUBLE_CLICK_WINDOW_MS: u64 = 250u64
+
+/// Maximum Euclidean pointer drift in logical pixels between two clicks to
+/// trigger a double-click pickup-all cursor gather gesture (`4 px`).
+pub const DOUBLE_CLICK_MAX_DIST_PX: f32 = 4.0f32
+
 // OpenGL constants used with `sys.SysC` and `gl_api.GlDispatch`.
 priv const GL_RGBA8: u32 = 0x8058u32
 priv const GL_RGBA: u32 = 0x1908u32
@@ -527,6 +539,81 @@ pub struct UiNode {
     pub bounds: marrow.Rect
 }
 
+/// Distribution mode for multi-slot container drag-split previews.
+@derive(Copy, Eq)
+pub enum DragSplitMode {
+    /// Left-drag: divides the carried stack evenly across visited slots (`floor(carried / n)`).
+    Even
+    /// Right-drag: places one item into each visited slot in visit order.
+    OneEach
+    /// Middle-drag (creative): fills each visited slot up to `max_stack` without consuming the cursor.
+    CloneCreative
+}
+
+/// One deduplicated visited slot recorded during a container drag-split gesture.
+@derive(Copy, Eq)
+pub struct DragSplitSlot {
+    /// Container slot identifier.
+    pub slot_id: u32
+    /// Item count already present in the slot before the drag commits.
+    pub existing_count: i64
+    /// Maximum stack capacity accepted by the slot for the carried item.
+    pub max_stack: i64
+}
+
+/// Reusable state tracking visited slots during a multi-slot container drag-split.
+///
+/// Preserves backing `Vec` capacity across `begin` and `clear` calls so repeated
+/// drags perform zero heap allocations once warmed.
+pub struct DragSplitState {
+    /// `true` while a drag-split gesture is actively collecting visited slots.
+    pub active: bool
+    /// Active distribution mode (`Even`, `OneEach`, or `CloneCreative`).
+    pub mode: DragSplitMode
+    /// Non-negative carried cursor stack count captured when the drag began.
+    pub carried_count: i64
+    /// Deduplicated visited slots stored in visit order.
+    pub slots: Vec<DragSplitSlot>
+}
+
+/// Pure detector tracking the prior primary slot click for double-click pickup-all
+/// cursor gather gestures (`<= DOUBLE_CLICK_WINDOW_MS` and `<= DOUBLE_CLICK_MAX_DIST_PX`).
+///
+/// A matched double-click disarms `armed` so a third rapid click starts a fresh
+/// pair rather than firing a duplicate gather.
+@derive(Copy)
+pub struct DoubleClickState {
+    /// `true` when a prior click is armed and awaiting a matching second click.
+    pub armed: bool
+    /// Canonical XXH64 hash of the previously clicked qualified slot identifier.
+    pub last_slot_key: u64
+    /// Monotonic timestamp in milliseconds of the previously clicked slot.
+    pub last_time_ms: u64
+    /// Logical pointer X coordinate recorded on the previous click.
+    pub last_x: f32
+    /// Logical pointer Y coordinate recorded on the previous click.
+    pub last_y: f32
+}
+
+/// Extended per-frame interaction snapshot returned by `slot_ex`.
+@derive(Copy, Eq)
+pub struct SlotExEvent {
+    /// `true` when the pointer hovers inside the slot bounds and active clip.
+    pub hovered: bool
+    /// `true` on primary click inside the slot or a consumed synthetic click.
+    pub clicked: bool
+    /// `true` on secondary (right) mouse click inside the slot.
+    pub right_clicked: bool
+    /// `true` when Shift was held while clicking this slot.
+    pub shift_clicked: bool
+    /// `true` while the pointer hovers the slot with the primary button held.
+    pub held: bool
+    /// `true` when this slot triggered a double-click pickup-all gather on this frame.
+    pub double_clicked: bool
+    /// Resolved high-level `marrow.SlotAction` (`PickupAllMatching` on double-click).
+    pub action: marrow.SlotAction
+}
+
 /// Immediate-mode UI batch builder, input state, scissor table, GPU handle set,
 /// and semantic UI tree collector for one active UI context.
 pub struct UiContext {
@@ -558,6 +645,14 @@ pub struct UiContext {
     pub mouse_right_clicked: bool
     /// Whether the primary mouse button double-clicked on this frame.
     pub mouse_double_clicked: bool
+    /// `true` when a slot double-click pickup-all gather (or `set_double_click`) fired this frame.
+    pub double_clicked: bool
+    /// Monotonic frame timestamp in milliseconds provided via `set_frame_time_ms`.
+    pub frame_time_ms: u64
+    /// `true` when `set_frame_time_ms` supplied a timestamp for the current frame.
+    pub has_frame_time: bool
+    /// Persistent per-slot double-click pickup-all detector (preserved across `begin_frame`).
+    pub double_click: DoubleClickState
     /// Whether a Shift modifier key is held this frame.
     pub shift_down: bool
     /// Accumulated horizontal scroll delta for this frame.
@@ -757,6 +852,8 @@ pub struct UiContext {
     pub text_fields: UiTextFieldState
     priv scroll_offsets: Map<str, f32>
     priv drag_icon_drawn: bool
+    priv slot_clicked_this_frame: bool
+    priv double_click_consumed: bool
 }
 
 /// Allocates an empty, CPU-ready `UiContext` with `gpu_ready = false`.
@@ -786,6 +883,10 @@ pub fn UiContext.new() -> UiContext {
         active_id: ""
         mouse_right_clicked: false
         mouse_double_clicked: false
+        double_clicked: false
+        frame_time_ms: 0u64
+        has_frame_time: false
+        double_click: DoubleClickState.new()
         shift_down: false
         scroll_x: 0.0f32
         mouse_released: false
@@ -920,6 +1021,8 @@ pub fn UiContext.new() -> UiContext {
         text_fields: UiTextFieldState.new()
         scroll_offsets: Map.new<str, f32>()
         drag_icon_drawn: false
+        slot_clicked_this_frame: false
+        double_click_consumed: false
     }
 }
 
@@ -2145,9 +2248,16 @@ pub fn begin_frame(
     ctx.mouse_down = mdown
     ctx.mouse_released = ctx.prev_mouse_down && !mdown
     ctx.right_released = false
+    if ctx.mouse_clicked && !ctx.slot_clicked_this_frame {
+        DoubleClickState.reset(mut ctx.double_click)
+    }
+    ctx.slot_clicked_this_frame = false
+    ctx.double_click_consumed = false
     ctx.mouse_clicked = mclicked
     ctx.mouse_right_clicked = false
     ctx.mouse_double_clicked = false
+    ctx.double_clicked = false
+    ctx.has_frame_time = false
     ctx.shift_down = false
     ctx.ctrl_down = false
     ctx.alt_down = false
@@ -2293,13 +2403,345 @@ pub fn set_owner_mod(mut ctx: UiContext, mod_id: str) {
 }
 
 /// Sets whether the secondary (right) mouse button clicked on the current frame.
+/// A right-click disarms any pending left-button double-click slot sequence.
 pub fn set_right_click(mut ctx: UiContext, right_clicked: bool) {
     ctx.mouse_right_clicked = right_clicked
+    if right_clicked {
+        DoubleClickState.reset(mut ctx.double_click)
+    }
 }
 
 /// Sets whether the primary mouse button double-clicked on the current frame.
 pub fn set_double_click(mut ctx: UiContext, double_clicked: bool) {
     ctx.mouse_double_clicked = double_clicked
+    ctx.double_clicked = double_clicked
+}
+
+/// Supplies the current monotonic frame timestamp in milliseconds for automatic
+/// double-click pickup-all detection in `slot` and `slot_ex`.
+pub fn set_frame_time_ms(mut ctx: UiContext, now_ms: u64) {
+    ctx.frame_time_ms = now_ms
+    ctx.has_frame_time = true
+}
+
+/// Disarms the persistent per-slot double-click detector on `ctx`.
+pub fn reset_double_click(mut ctx: UiContext) {
+    DoubleClickState.reset(mut ctx.double_click)
+}
+
+/// Creates a disarmed `DoubleClickState`.
+pub fn DoubleClickState.new() -> DoubleClickState {
+    DoubleClickState {
+        armed: false
+        last_slot_key: 0u64
+        last_time_ms: 0u64
+        last_x: 0.0f32
+        last_y: 0.0f32
+    }
+}
+
+/// Disarms `st` so the next primary click starts a fresh double-click pair.
+pub fn DoubleClickState.reset(mut st: DoubleClickState) {
+    st.armed = false
+    st.last_slot_key = 0u64
+    st.last_time_ms = 0u64
+    st.last_x = 0.0f32
+    st.last_y = 0.0f32
+}
+
+/// Records a primary click on `slot_key` at logical pointer coordinates `(x, y)`
+/// and monotonic timestamp `now_ms`. Returns `true` when it matches the armed
+/// prior click on the same slot within `DOUBLE_CLICK_WINDOW_MS` (`250 ms`) and
+/// `DOUBLE_CLICK_MAX_DIST_PX` (`4 px`), disarming `st` on a match.
+pub fn DoubleClickState.record_click(
+    mut st: DoubleClickState,
+    slot_key: u64,
+    x: f32,
+    y: f32,
+    now_ms: u64,
+) -> bool {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) {
+        DoubleClickState.reset(mut st)
+        return false
+    }
+    if st.armed
+        && st.last_slot_key == slot_key
+        && now_ms >= st.last_time_ms
+        && (now_ms - st.last_time_ms) <= DOUBLE_CLICK_WINDOW_MS
+    {
+        let dx: f64 = std.f64.abs(x.to_f64() - st.last_x.to_f64())
+        let dy: f64 = std.f64.abs(y.to_f64() - st.last_y.to_f64())
+        let lim: f64 = DOUBLE_CLICK_MAX_DIST_PX.to_f64()
+        if dx <= lim && dy <= lim && (dx * dx + dy * dy) <= (lim * lim) {
+            st.armed = false
+            st.last_slot_key = slot_key
+            st.last_time_ms = now_ms
+            st.last_x = x
+            st.last_y = y
+            return true
+        }
+    }
+    st.armed = true
+    st.last_slot_key = slot_key
+    st.last_time_ms = now_ms
+    st.last_x = x
+    st.last_y = y
+    false
+}
+
+/// Records a primary click on qualified `slot_id` at `ctx`'s current pointer
+/// position and timestamp `now_ms`. When a double-click is detected within
+/// `DOUBLE_CLICK_WINDOW_MS` and `DOUBLE_CLICK_MAX_DIST_PX`, sets both
+/// `ctx.double_clicked` and `ctx.mouse_double_clicked` to `true` and returns `true`.
+pub fn record_slot_click(mut ctx: UiContext, slot_id: str, now_ms: u64) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, slot_id)
+    if full_id.len() == 0u64 {
+        DoubleClickState.reset(mut ctx.double_click)
+        return false
+    }
+    ctx.slot_clicked_this_frame = true
+    let key: u64 = prim.id_hash_full(full_id)
+    let hit: bool = DoubleClickState.record_click(mut ctx.double_click, key, ctx.mouse_x, ctx.mouse_y, now_ms)
+    if hit {
+        ctx.mouse_double_clicked = true
+        ctx.double_clicked = true
+    }
+    hit
+}
+
+/// Creates an idle `DragSplitState` with zero initial heap allocations.
+pub fn DragSplitState.new() -> DragSplitState {
+    DragSplitState {
+        active: false
+        mode: DragSplitMode.Even
+        carried_count: 0i64
+        slots: Vec.new<DragSplitSlot>()
+    }
+}
+
+/// Begins a container drag-split gesture with distribution `mode` and carried stack
+/// count `carried_count`, clearing any prior visited slots while retaining capacity.
+/// Remains inactive when `carried_count <= 0`.
+pub fn DragSplitState.begin(mut st: DragSplitState, mode: DragSplitMode, carried_count: i64) {
+    st.slots.clear()
+    st.mode = mode
+    if carried_count > 0i64 {
+        st.carried_count = carried_count
+        st.active = true
+    } else {
+        st.carried_count = 0i64
+        st.active = false
+    }
+}
+
+/// Ends any active drag-split gesture and clears visited slots while retaining capacity.
+pub fn DragSplitState.clear(mut st: DragSplitState) {
+    st.active = false
+    st.carried_count = 0i64
+    st.slots.clear()
+}
+
+/// Returns the number of unique visited slots recorded in `st`.
+pub fn DragSplitState.len(st: DragSplitState) -> u64 {
+    st.slots.len()
+}
+
+/// Returns `true` when `slot_id` is already recorded in `st.slots`.
+pub fn DragSplitState.contains(st: DragSplitState, slot_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        if st.slots[i].slot_id == slot_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Records `(slot_id, existing_count, max_stack)` during an active drag-split gesture.
+/// Returns `true` if newly added, or `false` when inactive or `slot_id` was already visited.
+pub fn DragSplitState.visit(mut st: DragSplitState, slot_id: u32, existing_count: i64, max_stack: i64) -> bool {
+    if !st.active || st.carried_count <= 0i64 {
+        return false
+    }
+    if DragSplitState.contains(st, slot_id) {
+        return false
+    }
+    let ex: i64 = if existing_count > 0i64 { existing_count } else { 0i64 }
+    let mx: i64 = if max_stack > 0i64 { max_stack } else { 0i64 }
+    st.slots.push(DragSplitSlot {
+        slot_id
+        existing_count: ex
+        max_stack: mx
+    })
+    true
+}
+
+priv fn drag_split_headroom(slot: DragSplitSlot) -> i64 {
+    let ex: i64 = if slot.existing_count > 0i64 { slot.existing_count } else { 0i64 }
+    let mx: i64 = if slot.max_stack > 0i64 { slot.max_stack } else { 0i64 }
+    if mx > ex { mx - ex } else { 0i64 }
+}
+
+priv fn drag_split_eval(st: DragSplitState, target_idx: u64) -> (i64, i64) {
+    let carried: i64 = if st.carried_count > 0i64 { st.carried_count } else { 0i64 }
+    let n: u64 = st.slots.len()
+    if !st.active || carried == 0i64 || n == 0u64 {
+        return (0i64, carried)
+    }
+    match st.mode {
+        .CloneCreative => {
+            let d: i64 = if target_idx < n { drag_split_headroom(st.slots[target_idx]) } else { 0i64 }
+            (d, carried)
+        },
+        .Even => {
+            let share: i64 = if n > carried.to_u64() { 0i64 } else { (carried.to_u64() / n).to_i64() }
+            let rem: i64 = carried
+            let hit: i64 = 0i64
+            let i: u64 = 0u64
+            while i < n {
+                let cap: i64 = drag_split_headroom(st.slots[i])
+                let want: i64 = if share < cap { share } else { cap }
+                let add: i64 = if want < rem { want } else { rem }
+                rem -= add
+                if i == target_idx {
+                    hit = add
+                }
+                i += 1u64
+            }
+            (hit, rem)
+        },
+        .OneEach => {
+            let rem: i64 = carried
+            let hit: i64 = 0i64
+            let i: u64 = 0u64
+            while i < n {
+                let cap: i64 = drag_split_headroom(st.slots[i])
+                let want: i64 = if cap > 0i64 { 1i64 } else { 0i64 }
+                let add: i64 = if want < rem { want } else { rem }
+                rem -= add
+                if i == target_idx {
+                    hit = add
+                }
+                i += 1u64
+            }
+            (hit, rem)
+        },
+    }
+}
+
+/// Returns the exact preview item delta added to the visited slot at `index`,
+/// clamped by `max_stack - existing_count` and remaining carried count.
+/// Allocates zero heap memory.
+pub fn DragSplitState.preview_delta_at(st: DragSplitState, index: u64) -> i64 {
+    if index >= st.slots.len() {
+        return 0i64
+    }
+    let (delta, _rem): (i64, i64) = drag_split_eval(st, index)
+    delta
+}
+
+/// Returns the exact preview item delta added to `slot_id`, or `0` when inactive
+/// or `slot_id` has not been visited. Allocates zero heap memory.
+pub fn DragSplitState.preview_delta(st: DragSplitState, slot_id: u32) -> i64 {
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        if st.slots[i].slot_id == slot_id {
+            let (delta, _rem): (i64, i64) = drag_split_eval(st, i)
+            return delta
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Returns the resulting total preview stack count (`existing_count + delta`) for
+/// `slot_id`, or `0` when `slot_id` has not been visited. Allocates zero heap memory.
+pub fn DragSplitState.preview_count(st: DragSplitState, slot_id: u32) -> i64 {
+    let i: u64 = 0u64
+    while i < st.slots.len() {
+        if st.slots[i].slot_id == slot_id {
+            let (delta, _rem): (i64, i64) = drag_split_eval(st, i)
+            return st.slots[i].existing_count + delta
+        }
+        i += 1u64
+    }
+    0i64
+}
+
+/// Returns the exact remaining carried cursor count (always `>= 0`).
+///
+/// For `Even` and `OneEach`, strictly conserves `sum(deltas) + remaining == carried_count`.
+/// For `CloneCreative`, returns `carried_count` unchanged. Allocates zero heap memory.
+pub fn DragSplitState.remaining(st: DragSplitState) -> i64 {
+    let (_delta, rem): (i64, i64) = drag_split_eval(st, std.u64.MAX)
+    rem
+}
+
+/// Returns a `Vec<i64>` containing the exact preview delta for every visited slot
+/// in visit order, computed in a single linear pass.
+pub fn DragSplitState.preview_deltas(st: DragSplitState) -> Vec<i64> {
+    let n: u64 = st.slots.len()
+    let out: Vec<i64> = Vec.with_capacity<i64>(n)
+    let carried: i64 = if st.carried_count > 0i64 { st.carried_count } else { 0i64 }
+    if !st.active || carried == 0i64 || n == 0u64 {
+        let z: u64 = 0u64
+        while z < n {
+            out.push(0i64)
+            z += 1u64
+        }
+        return out
+    }
+    match st.mode {
+        .CloneCreative => {
+            let i: u64 = 0u64
+            while i < n {
+                out.push(drag_split_headroom(st.slots[i]))
+                i += 1u64
+            }
+        },
+        .Even => {
+            let share: i64 = if n > carried.to_u64() { 0i64 } else { (carried.to_u64() / n).to_i64() }
+            let rem: i64 = carried
+            let i: u64 = 0u64
+            while i < n {
+                let cap: i64 = drag_split_headroom(st.slots[i])
+                let want: i64 = if share < cap { share } else { cap }
+                let add: i64 = if want < rem { want } else { rem }
+                rem -= add
+                out.push(add)
+                i += 1u64
+            }
+        },
+        .OneEach => {
+            let rem: i64 = carried
+            let i: u64 = 0u64
+            while i < n {
+                let cap: i64 = drag_split_headroom(st.slots[i])
+                let want: i64 = if cap > 0i64 { 1i64 } else { 0i64 }
+                let add: i64 = if want < rem { want } else { rem }
+                rem -= add
+                out.push(add)
+                i += 1u64
+            }
+        },
+    }
+    out
+}
+
+/// Draws the crisp `0 px` `#60FFFFFF` ARGB (`SLOT_OVERLAY_DRAG_SPLIT`) preview
+/// highlight over the snapped interior of `slot_rect` when `slot_id` is currently
+/// visited in an active `DragSplitState`. Returns `true` when a quad was emitted.
+pub fn draw_drag_split_overlay(mut ctx: UiContext, st: DragSplitState, slot_id: u32, slot_rect: marrow.Rect) -> bool {
+    if !st.active || !DragSplitState.contains(st, slot_id) {
+        return false
+    }
+    let inner: marrow.Rect = slot_inner_rect(slot_rect)
+    if !(inner.w > 0.0f32) || !(inner.h > 0.0f32) {
+        return false
+    }
+    rect_fill(mut ctx, inner, SLOT_OVERLAY_DRAG_SPLIT, 0u8)
+    true
 }
 
 /// Sets whether a Shift modifier key is held on the current frame.
@@ -2607,16 +3049,61 @@ pub fn layer_inst_count(ctx: UiContext, layer: u8) -> u32 {
     ctx.layer_counts[layer.to_u64()]
 }
 
+priv fn finalize_deferred_layers(mut ctx: UiContext) {
+    let need_drag: bool = ctx.drag_payload.active
+        && !ctx.drag_icon_drawn
+        && ctx.layer_counts[LAYER_DRAG.to_u64()] == 0u32
+    if !ctx.tooltip_active && !need_drag {
+        return
+    }
+    // Temporarily carve out headroom when a caller saturated the 16-entry layer stack
+    // so deferred tooltips and drag icons always emit into LAYER_TOOLTIP / LAYER_DRAG.
+    let stack_full: bool = ctx.layer_depth.to_u64() >= MAX_LAYER_DEPTH
+    let saved_depth: u8 = ctx.layer_depth
+    let saved_overflow: u16 = ctx.layer_overflow
+    let saved_layer: u8 = ctx.current_layer
+    let top_idx: u64 = MAX_LAYER_DEPTH - 1u64
+    let saved_top_layer: u8 = ctx.layer_stack[top_idx]
+    let saved_top_floor: u8 = ctx.layer_clip_floor[top_idx]
+    let saved_top_clip: u8 = ctx.layer_clip_saved[top_idx]
+    let saved_top_cdepth: u8 = ctx.layer_clip_depth_saved[top_idx]
+    let saved_top_cover: u16 = ctx.layer_clip_overflow_saved[top_idx]
+    let saved_top_cempty: u16 = ctx.layer_clip_empty_saved[top_idx]
+    let saved_top_f48: u64 = ctx.layer_clip_48_floor[top_idx]
+    let saved_top_s48: u64 = ctx.layer_clip_48_saved[top_idx]
+    if stack_full {
+        ctx.layer_depth = top_idx.to_u8()
+        ctx.layer_overflow = 0u16
+        ctx.current_layer = ctx.layer_stack[top_idx - 1u64]
+    } else if saved_overflow > 0u16 {
+        ctx.layer_overflow = 0u16
+    }
+    if ctx.tooltip_active {
+        end_tooltip(mut ctx)
+    }
+    if need_drag {
+        draw_active_drag_icon(mut ctx)
+    }
+    if stack_full {
+        ctx.layer_stack[top_idx] = saved_top_layer
+        ctx.layer_clip_floor[top_idx] = saved_top_floor
+        ctx.layer_clip_saved[top_idx] = saved_top_clip
+        ctx.layer_clip_depth_saved[top_idx] = saved_top_cdepth
+        ctx.layer_clip_overflow_saved[top_idx] = saved_top_cover
+        ctx.layer_clip_empty_saved[top_idx] = saved_top_cempty
+        ctx.layer_clip_48_floor[top_idx] = saved_top_f48
+        ctx.layer_clip_48_saved[top_idx] = saved_top_s48
+        ctx.layer_depth = saved_depth
+        ctx.current_layer = saved_layer
+    }
+    ctx.layer_overflow = saved_overflow
+}
+
 /// Finalizes any unclosed staged tooltip and concatenates all 5 per-layer instance
 /// buffers (`LAYER_BG` through `LAYER_TOOLTIP`) into `ctx.inst_bytes` for a single
 /// instanced draw call. Idempotent within a frame.
 pub fn assemble_layers(mut ctx: UiContext) {
-    if ctx.tooltip_active {
-        end_tooltip(mut ctx)
-    }
-    if ctx.drag_payload.active && !ctx.drag_icon_drawn && ctx.layer_counts[LAYER_DRAG.to_u64()] == 0u32 {
-        draw_active_drag_icon(mut ctx)
-    }
+    finalize_deferred_layers(mut ctx)
     ctx.inst_bytes.clear()
     ctx.inst_bytes.push_bytes(ctx.layer_bg.view_of())
     ctx.inst_bytes.push_bytes(ctx.layer_base.view_of())
@@ -2630,12 +3117,7 @@ pub fn assemble_layers(mut ctx: UiContext) {
 /// `UiInstance48` buffers (`LAYER_BG` through `LAYER_TOOLTIP`) into `ctx.inst_bytes_48`
 /// for a single instanced draw call. Idempotent within a frame.
 pub fn assemble_layers_48(mut ctx: UiContext) {
-    if ctx.tooltip_active {
-        end_tooltip(mut ctx)
-    }
-    if ctx.drag_payload.active && !ctx.drag_icon_drawn && ctx.layer_counts[LAYER_DRAG.to_u64()] == 0u32 {
-        draw_active_drag_icon(mut ctx)
-    }
+    finalize_deferred_layers(mut ctx)
     ctx.inst_bytes_48.clear()
     ctx.inst_bytes_48.push_bytes(ctx.layer_bg_48.view_of())
     ctx.inst_bytes_48.push_bytes(ctx.layer_base_48.view_of())
@@ -4623,7 +5105,7 @@ priv fn clip_uniform_name(idx: u64) -> str {
 /// Binds `uKit` (`GL_TEXTURE_2D`) on unit `1` and routes `uFontArray` (unit `0`) and
 /// `uItemArray` (unit `2`) through `bind_tex2d_array_gl` (never `bind_tex2d`).
 pub fn flush_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
-    if ctx.inst_count > 0u32 || ctx.inst_count_48 > 0u32 || ctx.tooltip_active {
+    if ctx.inst_count > 0u32 || ctx.inst_count_48 > 0u32 || ctx.tooltip_active || (ctx.drag_payload.active && !ctx.drag_icon_drawn) {
         assemble_layers_48(mut ctx)
         ctx.inst_count = ctx.inst_count_48
     }
@@ -4697,7 +5179,7 @@ pub fn flush_gpu_gl(mut ctx: UiContext) needs { gl_api.GlDispatch } {
 /// and the active `uClips[32]` table, submits every queued quad in one
 /// `msys_gl_draw_ui_instanced` call, and restores the prior OpenGL state.
 pub fn flush_gpu(mut ctx: UiContext) needs { sys.SysC } {
-    if ctx.inst_count > 0u32 || ctx.tooltip_active {
+    if ctx.inst_count > 0u32 || ctx.tooltip_active || (ctx.drag_payload.active && !ctx.drag_icon_drawn) {
         assemble_layers(mut ctx)
     }
     if !ctx.gpu_ready {
@@ -5175,41 +5657,148 @@ pub fn sense(mut ctx: UiContext, id: str, role: marrow.UiRole, label: str, r: ma
     }
 }
 
-/// Runs container slot gestures, updates `hovered_item`, emits `marrow.UiRole.Slot`,
-/// and returns the resulting `marrow.SlotAction`.
-pub fn slot(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
+/// Runs container slot gestures with `marrow.SLOT_FLAG_*` display and hover-publish
+/// options, applies double-click pickup-all cursor gather detection when frame
+/// timestamps are provided via `set_frame_time_ms` (or `set_double_click`), and
+/// returns the extended `SlotExEvent` (including `double_clicked` and `action`).
+pub fn slot_ex(
+    mut ctx: UiContext,
+    id: str,
+    stack: marrow.ItemView,
+    r: marrow.Rect,
+    flags: u8,
+) -> SlotExEvent {
+    let publish_hover: bool = (flags & marrow.SLOT_FLAG_NO_HOVER_PUBLISH) == 0u8
+    let prev_item: Option<marrow.ItemView> = if !publish_hover {
+        if ctx.hovered_item is .Some(ref_i) {
+            .Some(marrow.item_view_clone(ref_i))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let prev_key: u64 = ctx.hovered_ingredient
     let key: u64 = item_view_key(stack)
     let amt: i64 = item_view_amount(stack)
-    let ev: SlotEvent = item_slot(
-        mut ctx,
-        id,
-        key,
-        amt,
-        item_view_dur01(stack),
-        stack.cooldown01,
-        r,
-        true,
-    )
-    if ctx.nodes.len() > 0u64 {
-        let last: u64 = ctx.nodes.len() - 1u64
-        ctx.nodes[last].role = marrow.UiRole.Slot
-        ctx.nodes[last].label = stack.id.clone()
-        ctx.nodes[last].checked = ev.hovered
+    let occupied: bool = stack.id.len() > 0u64 || stack.count > 0u32 || stack.key != 0u64 || stack.count_i64 != 0i64
+
+    let hovered: bool = false
+    let clicked: bool = false
+    let right_clicked: bool = false
+    let shift_clicked: bool = false
+    let held: bool = false
+    if (flags & marrow.SLOT_FLAG_NO_FRAME) != 0u8 {
+        let sr: marrow.Rect = snap_rect(r)
+        hovered = is_hovered(ctx, sr)
+        if hovered {
+            ctx.capture_mouse = true
+        }
+        let full_id: str = qualify_id(ctx.owner_mod, id)
+        let injected: bool = consume_click_raw(mut ctx, full_id)
+        clicked = (hovered && ctx.mouse_clicked) || injected
+        right_clicked = hovered && ctx.mouse_right_clicked
+        shift_clicked = (clicked || right_clicked) && ctx.shift_down
+        held = hovered && ctx.mouse_down
+        item(mut ctx, id, marrow.item_view_clone(stack), sr)
+        if ctx.nodes.len() > 0u64 {
+            let last: u64 = ctx.nodes.len() - 1u64
+            ctx.nodes[last].checked = hovered
+        }
+        if hovered && publish_hover && occupied {
+            ctx.hovered_ingredient = key
+            ctx.hovered_item = .Some(marrow.item_view_clone(stack))
+        }
+    } else {
+        let dark: bool = (flags & marrow.SLOT_FLAG_DARK) != 0u8
+        let ev: SlotEvent = item_slot(
+            mut ctx,
+            id,
+            key,
+            amt,
+            item_view_dur01(stack),
+            stack.cooldown01,
+            r,
+            dark,
+        )
+        hovered = ev.hovered
+        clicked = ev.clicked
+        right_clicked = ev.right_clicked
+        shift_clicked = ev.shift_clicked
+        held = ev.held
+        if ctx.nodes.len() > 0u64 {
+            let last: u64 = ctx.nodes.len() - 1u64
+            ctx.nodes[last].role = marrow.UiRole.Slot
+            ctx.nodes[last].label = stack.id.clone()
+            ctx.nodes[last].checked = hovered
+        }
+        if hovered && publish_hover && occupied {
+            ctx.hovered_item = .Some(marrow.item_view_clone(stack))
+        }
     }
-    if ev.hovered && (stack.id.len() > 0u64 || stack.count > 0u32 || stack.key != 0u64 || stack.count_i64 != 0i64) {
-        ctx.hovered_item = .Some(marrow.item_view_clone(stack))
+
+    if !publish_hover {
+        ctx.hovered_item = move prev_item
+        ctx.hovered_ingredient = prev_key
     }
-    if ev.clicked {
-        if ev.shift_clicked {
+
+    let double_clicked: bool = if hovered && !ctx.shift_down && !right_clicked && !ctx.double_click_consumed {
+        if ctx.mouse_double_clicked {
+            DoubleClickState.reset(mut ctx.double_click)
+            ctx.double_clicked = true
+            ctx.double_click_consumed = true
+            ctx.slot_clicked_this_frame = true
+            true
+        } else if ctx.mouse_clicked && !ctx.slot_clicked_this_frame {
+            if ctx.has_frame_time {
+                let hit: bool = record_slot_click(mut ctx, id, ctx.frame_time_ms)
+                if hit {
+                    ctx.double_click_consumed = true
+                }
+                hit
+            } else {
+                ctx.slot_clicked_this_frame = true
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    if right_clicked || (clicked && ctx.shift_down) || (clicked && !ctx.mouse_clicked) {
+        DoubleClickState.reset(mut ctx.double_click)
+    }
+
+    let action: marrow.SlotAction = if double_clicked {
+        marrow.SlotAction.PickupAllMatching
+    } else if clicked {
+        if shift_clicked {
             marrow.SlotAction.QuickMove
         } else {
             marrow.SlotAction.PickupAll
         }
-    } else if ev.right_clicked {
+    } else if right_clicked {
         marrow.SlotAction.PickupHalf
     } else {
         marrow.SlotAction.None
     }
+
+    SlotExEvent {
+        hovered
+        clicked
+        right_clicked
+        shift_clicked
+        held
+        double_clicked
+        action
+    }
+}
+
+/// Runs container slot gestures, updates `hovered_item`, emits `marrow.UiRole.Slot`,
+/// and returns the resulting `marrow.SlotAction`.
+pub fn slot(mut ctx: UiContext, id: str, stack: marrow.ItemView, r: marrow.Rect) -> marrow.SlotAction {
+    slot_ex(mut ctx, id, stack, r, marrow.SLOT_FLAG_DARK).action
 }
 
 /// Returns the item or fluid currently hovered in any `slot` call this frame.
