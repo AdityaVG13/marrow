@@ -22,6 +22,8 @@ priv const MOCK_VENDOR_STR: str = "Marrow Mock | MockGlDispatch | 4.6.0"
 priv const MOCK_ALLOC_FAIL_LOG: str = "mock: injected allocation failure"
 priv const MOCK_MAP_BASE_ADDR: u64 = 0x1000_0000u64
 priv const MOCK_MAX_DRAW_BUFFERS: u64 = 8u64
+priv const MOCK_RESET_DRAW_BUFFERS_DEFAULT: u32 = 8u32
+priv const MOCK_RESET_DRAW_BUFFERS_MAX: u32 = 16u32
 priv const MOCK_TRACKED_TEX_UNITS: u64 = 16u64
 priv const MOCK_MAX_TEX_UNITS: u32 = 1024u32
 priv const MOCK_TRACKED_SAMPLER_UNITS: u64 = 16u64
@@ -54,8 +56,12 @@ pub enum GlCallTag {
     SetBlend,
     /// `GlDispatch.set_depth_state`
     SetDepthState,
+    /// `GlDispatch.set_color_mask`
+    SetColorMask,
     /// `GlDispatch.set_draw_buffer_blend`
     SetDrawBufferBlend,
+    /// `GlDispatch.reset_draw_buffer_blend_and_mask`
+    ResetDrawBufferBlendAndMask,
     /// `GlDispatch.clear_color`
     ClearColor,
     /// `GlDispatch.clear_depth`
@@ -118,6 +124,8 @@ pub enum GlCallTag {
     UploadTex2dArrayLayer,
     /// `GlDispatch.copy_fbo_to_tex2d_array_layer`
     CopyFboToTex2dArrayLayer,
+    /// `GlDispatch.active_texture`
+    ActiveTexture,
     /// `GlDispatch.bind_tex2d`
     BindTex2d,
     /// `GlDispatch.bind_tex2d_array`
@@ -261,6 +269,10 @@ pub struct SavedGlState {
     pub depth_test_enabled: bool,
     /// Saved depth buffer write mask flag.
     pub depth_write_mask: bool,
+    /// Saved global color write mask `(r, g, b, a)`.
+    pub color_mask: [bool; 4],
+    /// Saved active texture unit index (`GL_TEXTURE0 + unit`).
+    pub active_texture_unit: u32,
     /// Saved bound framebuffer handle.
     pub bound_fbo: u32,
     /// Saved bound shader program handle.
@@ -395,6 +407,29 @@ pub struct MockFboCopyRecord {
     pub w: i32,
     /// Copy height in pixels.
     pub h: i32,
+}
+
+/// Recorded accepted color write mask call from `GlDispatch.set_color_mask`.
+@derive(Copy, Eq)
+pub struct MockColorMaskRecord {
+    /// Red channel write enable.
+    pub r: bool,
+    /// Green channel write enable.
+    pub g: bool,
+    /// Blue channel write enable.
+    pub b: bool,
+    /// Alpha channel write enable.
+    pub a: bool,
+}
+
+/// Recorded accepted draw-buffer reset call from
+/// `GlDispatch.reset_draw_buffer_blend_and_mask`.
+@derive(Copy, Eq)
+pub struct MockDrawBufferResetRecord {
+    /// Raw `max_buffers` argument passed by the caller.
+    pub max_buffers: u32,
+    /// Effective buffer count after defaulting `0` to `8` and clamping to `16`.
+    pub effective_buffers: u32,
 }
 
 /// Recorded validated per-draw-buffer blend call from
@@ -561,6 +596,16 @@ pub struct MockGlState {
     pub depth_test_enabled: bool,
     /// Whether depth buffer writes are currently enabled.
     pub depth_write_mask: bool,
+    /// Active global color write mask `(r, g, b, a)`.
+    pub color_mask: [bool; 4],
+    /// Currently active texture unit index (`GL_TEXTURE0 + unit`).
+    pub active_texture_unit: u32,
+    /// Total number of accepted `set_color_mask` calls issued while ready.
+    pub color_mask_count: u64,
+    /// Total number of accepted `reset_draw_buffer_blend_and_mask` calls issued while ready.
+    pub reset_draw_buffer_count: u64,
+    /// Total number of accepted `active_texture` calls (`unit < 1024`) issued while ready.
+    pub active_texture_count: u64,
     /// Currently bound framebuffer handle (`0` is the default framebuffer).
     pub bound_fbo: u32,
     /// Currently bound shader program handle (`0` is unbound).
@@ -619,8 +664,14 @@ pub struct MockGlState {
     pub uniform_uploads: Vec<MockUniformUpload>,
     /// Recorded validated framebuffer-to-texture-array copies.
     pub fbo_copies: Vec<MockFboCopyRecord>,
+    /// Recorded accepted `set_color_mask` calls.
+    pub color_mask_calls: Vec<MockColorMaskRecord>,
     /// Recorded validated `set_draw_buffer_blend` calls (`buf_slot < 8`).
     pub draw_buffer_blends: Vec<MockDrawBufferBlendRecord>,
+    /// Recorded accepted `reset_draw_buffer_blend_and_mask` calls.
+    pub reset_draw_buffer_calls: Vec<MockDrawBufferResetRecord>,
+    /// Texture units passed to accepted `active_texture` calls (`unit < 1024`).
+    pub active_texture_calls: Vec<u32>,
     /// Recorded successful `create_depth_tex2d` allocations.
     pub depth_textures: Vec<MockDepthTexRecord>,
     /// Texture handles passed to validated `generate_mipmap_2d` calls.
@@ -682,6 +733,11 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         blend_dst_alpha: GL_ZERO,
         depth_test_enabled: false,
         depth_write_mask: true,
+        color_mask: [true; 4],
+        active_texture_unit: 0u32,
+        color_mask_count: 0u64,
+        reset_draw_buffer_count: 0u64,
+        active_texture_count: 0u64,
         bound_fbo: 0u32,
         bound_program: 0u32,
         bound_tex2d_arrays: [0u32; 16],
@@ -711,7 +767,10 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         name_queries: Vec.new<MockNameQuery>(),
         uniform_uploads: Vec.new<MockUniformUpload>(),
         fbo_copies: Vec.new<MockFboCopyRecord>(),
+        color_mask_calls: Vec.new<MockColorMaskRecord>(),
         draw_buffer_blends: Vec.new<MockDrawBufferBlendRecord>(),
+        reset_draw_buffer_calls: Vec.new<MockDrawBufferResetRecord>(),
+        active_texture_calls: Vec.new<u32>(),
         depth_textures: Vec.new<MockDepthTexRecord>(),
         generated_mipmaps: Vec.new<u32>(),
         compiled_geom_programs: Vec.new<MockProgramGeomRecord>(),
@@ -1313,6 +1372,8 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 blend_dst_alpha: st.blend_dst_alpha,
                 depth_test_enabled: st.depth_test_enabled,
                 depth_write_mask: st.depth_write_mask,
+                color_mask: st.color_mask,
+                active_texture_unit: st.active_texture_unit,
                 bound_fbo: st.bound_fbo,
                 bound_program: st.bound_program,
                 viewport_x: st.viewport_x,
@@ -1358,6 +1419,8 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.blend_dst_alpha = popped.blend_dst_alpha
             st.depth_test_enabled = popped.depth_test_enabled
             st.depth_write_mask = popped.depth_write_mask
+            st.color_mask = popped.color_mask
+            st.active_texture_unit = popped.active_texture_unit
             st.bound_fbo = popped.bound_fbo
             st.bound_program = popped.bound_program
             st.viewport_x = popped.viewport_x
@@ -1413,6 +1476,18 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
+    fn set_color_mask(r: bool, g: bool, b: bool, a: bool) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.SetColorMask)
+            if !st.is_ready {
+                return
+            }
+            st.color_mask = [r, g, b, a]
+            st.color_mask_count += 1u64
+            st.color_mask_calls.push(MockColorMaskRecord { r: r, g: g, b: b, a: a })
+        })
+    }
+
     fn set_draw_buffer_blend(
         buf_slot: u32,
         enabled: i32,
@@ -1435,6 +1510,29 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 dst_a: dst_a,
             })
             0i32
+        })
+    }
+
+    fn reset_draw_buffer_blend_and_mask(max_buffers: u32) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.ResetDrawBufferBlendAndMask)
+            if !st.is_ready {
+                return
+            }
+            let effective: u32 = if max_buffers == 0u32 {
+                MOCK_RESET_DRAW_BUFFERS_DEFAULT
+            } else if max_buffers > MOCK_RESET_DRAW_BUFFERS_MAX {
+                MOCK_RESET_DRAW_BUFFERS_MAX
+            } else {
+                max_buffers
+            }
+            st.blend_enabled = false
+            st.color_mask = [true; 4]
+            st.reset_draw_buffer_count += 1u64
+            st.reset_draw_buffer_calls.push(MockDrawBufferResetRecord {
+                max_buffers: max_buffers,
+                effective_buffers: effective,
+            })
         })
     }
 
@@ -1771,6 +1869,18 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 h: h,
             })
             0i32
+        })
+    }
+
+    fn active_texture(unit: u32) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.ActiveTexture)
+            if !st.is_ready || unit >= MOCK_MAX_TEX_UNITS {
+                return
+            }
+            st.active_texture_unit = unit
+            st.active_texture_count += 1u64
+            st.active_texture_calls.push(unit)
         })
     }
 

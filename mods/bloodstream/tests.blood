@@ -5441,3 +5441,80 @@ test "same-ID CPU reload preserves latched GPU lighting flags until pass_rt repl
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+test "bs_reset_frame_gate drops pending MSFU on active reset while keeping init and resize replay" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+    let raw_zip: Vec<u8> = bs_t_make_zip_with_props("clouds = on\n")
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+    let pkt_init: [u8; 992] = bs_t_make_valid_msfu_pkt(-1i32, 2i32)
+    let pkt_abort: [u8; 992] = bs_t_make_valid_msfu_pkt(1i32, 4i32)
+    let pkt_resize: [u8; 992] = bs_t_make_valid_msfu_pkt(-1i32, 6i32)
+    let st: BloodstreamState = BloodstreamState.new()
+
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("msfu_mc/shaderpacks")?
+        std.sys.Fs.write_atomic("msfu_mc/shaderpacks/ResetPack.zip", raw_zip.view_of())?
+        assert load_and_select_zip_pack(mut st, "ResetPack", "msfu_mc/shaderpacks/ResetPack.zip", raw_zip.view_of(), 0i32, opts, cfg) is .Ok(_)
+
+        // Inactive reset before GPU init must preserve the staged MSFU packet for init replay.
+        assert bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt_init))
+        zero_alloc_reset_frame_gate(mut st)
+        assert bs_has_pending_msfu(st) && st.pass_rt.msfu_pending
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready && !bs_has_pending_msfu(st) && !st.pass_rt.msfu_pending
+        assert st.pass_rt.dimension_id == -1i32
+
+        // Mismatched-pack reset must stay a no-op and preserve the outer pending MSFU flag.
+        st.zip_packs.push(bs_t_make_zip_meta("other-pack"))
+        assert bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt_abort))
+        st.active_zip_pack = .Some(1u32)
+        zero_alloc_reset_frame_gate(mut st)
+        assert bs_has_pending_msfu(st) && st.pass_rt.msfu_pending
+        st.active_zip_pack = .Some(0u32)
+
+        // Active explicit reset discards the aborted frame's MSFU packet so world post does not replay it.
+        let epoch_before: u64 = st.pass_rt.msfu_epoch
+        zero_alloc_reset_frame_gate(mut st)
+        assert !bs_has_pending_msfu(st) && !st.pass_rt.msfu_pending
+        assert wire.get_u32_le(bs_pending_msfu_bytes(st), gpu.MSFU_OFF_MAGIC) == 0u32
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !bs_has_pending_msfu(st) && !st.pass_rt.msfu_pending
+        assert st.pass_rt.msfu_epoch == epoch_before
+
+        // Same-frame resize reset keeps the outer pending MSFU packet so world post replays it.
+        assert bs_apply_msfu_config_hex(mut st, std.enc.hex_str(pkt_resize))
+        let v2: BloodstreamV2State = BloodstreamV2State.new()
+        v2.bs = move st
+        v2.last_view_w = 320u32
+        v2.last_view_h = 180u32
+        provide { marrow.SimHostV2(sim) } {
+            resize_v2(mut v2)
+        }
+        assert bs_has_pending_msfu(v2.bs) && !v2.bs.pass_rt.msfu_pending
+        g.width = 640i32
+        g.height = 360i32
+        wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+        wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+        let _: u64 = legacy_on_world_post(mut v2.bs, mut g, frame, 0u32, 0u32, 0u32)
+        assert !bs_has_pending_msfu(v2.bs) && !v2.bs.pass_rt.msfu_pending
+        assert v2.bs.pass_rt.msfu_epoch == 1u64
+        assert v2.bs.pass_rt.dimension_id == -1i32
+
+        destroy(mut v2.bs)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
