@@ -1062,3 +1062,384 @@ test "jei_v2_on_hud_2d_respects_hud_hidden_cfg" {
         on_shutdown()
     }
 }
+
+@budget(max_heap_allocs: 0)
+priv fn jvl_t_budget_hud_2d() needs {
+    marrow.Core,
+    marrow.UiV2,
+    marrow.Input,
+    marrow.Assets,
+    marrow.DataV2,
+    marrow.Net,
+    marrow.WorldWrite,
+    marrow.Save,
+} {
+    on_hud_2d()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn jvl_t_budget_cfg_is_truthy(raw: str) -> bool {
+    jhk_cfg_is_truthy(raw)
+}
+
+priv fn jvl_t_clear_frame_all(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    jvl_t_clear_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.glyphs.clear()
+        s.tooltips.clear()
+        s.clicks.clear()
+        s.right_clicks.clear()
+        s.hovered_id = ""
+        s.scroll = 0.0f32
+    })
+}
+
+priv fn jvl_t_total_emitted(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (u64, u64) {
+    std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(sim, |mut s: marrow.SimState| -> (u64, u64) {
+        let drawn: u64 = s.surfaces.len()
+            + s.glyphs.len()
+            + s.tree.len()
+            + s.item_draws.len()
+            + s.sprite_draws.len()
+            + s.nine_slice_draws.len()
+            + s.tooltips.len()
+        (drawn, s.exclusions.len())
+    })
+}
+
+priv fn jvl_t_find_right_panel_excl(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    vw: f32,
+    vh: f32,
+) -> Option<marrow.Rect> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.Rect>>(sim, |mut s: marrow.SimState| -> Option<marrow.Rect> {
+        let i: u64 = 0u64
+        while i < s.exclusions.len() {
+            let (eid, r): (str, marrow.Rect) = s.exclusions[i]
+            if eid == "jei.overlay.excl"
+                && r.x >= vw * 0.5f32
+                && r.x + r.w >= vw - 24.0f32
+                && r.h >= vh * 0.33f32
+            {
+                return .Some(r)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+priv fn jvl_t_tap_ctrl_o(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) needs {
+    marrow.Core,
+    marrow.Input,
+    marrow.Assets,
+    marrow.DataV2,
+    marrow.Net,
+    marrow.WorldWrite,
+    marrow.Save,
+} {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.key_mods = marrow.MOD_CTRL
+    })
+    marrow.sim_set_key(sim, marrow.KEY_O, true)
+    on_client_tick()
+    marrow.sim_set_key(sim, marrow.KEY_O, false)
+    on_client_tick()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.key_mods = 0u8
+    })
+}
+
+test "jei_v2_right_panel_exclusion_and_hud_hidden_zero_alloc_contract" {
+    let long_true: str = "                        TRUE                        "
+    let long_false: str = "                        not_a_boolean_value_1234567890"
+    let long_ws: str = "                                        "
+    assert jvl_t_budget_cfg_is_truthy(long_true)
+    assert !jvl_t_budget_cfg_is_truthy(long_false)
+    assert !jvl_t_budget_cfg_is_truthy(long_ws)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
+
+        // 1. TitleScreen (not in world, even with gui_screen_open = true and always_show = "1"): 0 exclusions.
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "1")
+        marrow.sim_set_gui_screen(sim, true, 1u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        // 2. In-world bare 3D HUD (no screen open, always_show = "0"): 0 exclusions.
+        marrow.Save.cfg_set(JEI_CFG_ALWAYS_SHOW, "0")
+        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+            x: 12.0f64, y: 64.0f64, z: -4.0f64,
+            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+            dim: 0i32, pad: 0u64,
+        })
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        // 3. In-world container screen at 640x360 (1280x720 guiScale:2) with centered 176x166 container:
+        //    registers right-anchored jei.overlay.excl covering [jei_x .. vw - margin].
+        marrow.sim_set_gui_screen(sim, true, 10u32)
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.exclusions.push(("vanilla.container", marrow.rect(232.0f32, 97.0f32, 176.0f32, 166.0f32)))
+        })
+        on_hud_2d()
+        match jvl_t_find_right_panel_excl(sim, 640.0f32, 360.0f32) {
+            .Some(ex640) => assert ex640.x >= 232.0f32 + 176.0f32,
+            .None => assert false,
+        }
+
+        // 4. In-world container screen at 1280x720 (guiScale:1) also satisfies right-edge exclusion predicate.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 1280i32
+            s.viewport_h = 720i32
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_find_right_panel_excl(sim, 1280.0f32, 720.0f32).is_some()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 640i32
+            s.viewport_h = 360i32
+        })
+
+        // 5. While hud.hidden is truthy, on_hud_2d uses 0 heap allocs, emits 0 draws/exclusions,
+        //    ignores hover/click/scroll/Ctrl+O, and restores cleanly when hud.hidden turns falsy.
+        let truthy: [str; 8] = ["1", " 1 ", "true", "TRUE", "\tTrUe\n", "on", " ON ", "YeS"]
+        let ti: u64 = 0u64
+        while ti < truthy.len() {
+            let v: str = truthy[ti]
+            jvl_t_clear_frame_all(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                let _ = s.config.insert("hud.hidden", v.clone())
+                s.pointer_x = 560.0f32
+                s.pointer_y = 180.0f32
+                s.scroll = -3.0f32
+                let _ = s.clicks.insert("jei.overlay.next")
+                s.hovered_id = "jei.overlay.slot.0"
+            })
+            jvl_t_budget_hud_2d()
+            assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+            ti += 1u64
+        }
+        jvl_t_tap_ctrl_o(sim)
+
+        // Unhide F1: JEI visible state and right-panel exclusion are preserved.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "0")
+        })
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_find_right_panel_excl(sim, 640.0f32, 360.0f32).is_some()
+
+        // 6. Toggle hidden via Ctrl+O: 0 exclusions. Toggling F1 on/off preserves Ctrl+O hidden state.
+        jvl_t_tap_ctrl_o(sim)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "TRUE")
+        })
+        jvl_t_budget_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert("hud.hidden", "false")
+        })
+        on_hud_2d()
+        assert jvl_t_total_emitted(sim) == (0u64, 0u64)
+
+        // Restore via Ctrl+O: right-panel exclusion returns.
+        jvl_t_tap_ctrl_o(sim)
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+        assert jvl_t_find_right_panel_excl(sim, 640.0f32, 360.0f32).is_some()
+
+        on_shutdown()
+    }
+}
+
+test "jei_v2_transfer_wire_parity_and_screen_rev_sync" {
+    // Byte-for-byte wire check against VanillaJeiTransferBridge.java (v1 = 22 B, v2 = 30 B, s2c = 48 B).
+    let v1: net.JeiTransferC2s = net.JeiTransferC2s {
+        player_entity_id: 0x0102030405060708u64,
+        screen_id: 0x11121314u32,
+        screen_rev: 0x21222324u32,
+        recipe_id: 0x31323334u32,
+        max_transfer: true,
+    }
+    let raw1: Vec<u8> = jei_encode_transfer_packet(v1)
+    assert raw1.len() == 22u64
+    assert raw1[0u64] == 7u8
+    assert std.bytes.load_u64_le(raw1.view_of(), 1u64) == 0x0102030405060708u64
+    assert std.bytes.load_u32_le(raw1.view_of(), 9u64) == 0x11121314u32
+    assert std.bytes.load_u32_le(raw1.view_of(), 13u64) == 0x21222324u32
+    assert std.bytes.load_u32_le(raw1.view_of(), 17u64) == 0x31323334u32
+    assert raw1[21u64] == 0x01u8
+
+    let cat_craft: u64 = recipe_type_hash("minecraft:crafting")
+    let v2: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 {
+        player_entity_id: 0x0A0B0C0D0E0F1011u64,
+        screen_id: 42u32,
+        screen_rev: 9u32,
+        recipe_id: 502u32,
+        category_hash: cat_craft,
+        mode: .FillGhostPattern,
+        allow_partial_ghost: true,
+    }
+    let raw2: Vec<u8> = encode_jei_transfer_v2_packet(v2)
+    assert raw2.len() == 30u64
+    assert raw2[0u64] == 11u8
+    assert std.bytes.load_u64_le(raw2.view_of(), 1u64) == 0x0A0B0C0D0E0F1011u64
+    assert std.bytes.load_u32_le(raw2.view_of(), 9u64) == 42u32
+    assert std.bytes.load_u32_le(raw2.view_of(), 13u64) == 9u32
+    assert std.bytes.load_u32_le(raw2.view_of(), 17u64) == 502u32
+    assert std.bytes.load_u64_le(raw2.view_of(), 21u64) == cat_craft
+    assert raw2[29u64] == 0x07u8
+
+    let s2c: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+        player_entity_id: 7u64,
+        screen_id: 42u32,
+        screen_rev: 3u32,
+        recipe_id: 502u32,
+        status: .Ok,
+        mode: .CraftStack,
+        changed: true,
+        craft_count: 16u32,
+        dirty_count: 4u32,
+        missing_mask: 0u64,
+        ghost_mask: 0u64,
+        missing_count: 0u8,
+    }
+    let raw_res: Vec<u8> = encode_jei_transfer_result_packet(s2c)
+    assert raw_res.len() == 48u64
+    assert raw_res[0u64] == 10u8
+    assert raw_res[21u64] == 0u8
+    assert raw_res[22u64] == 0x05u8
+    assert std.bytes.load_u32_le(raw_res.view_of(), 13u64) == 3u32
+
+    // Live round-trip: S2C screen_rev updates next [+] C2S packet, stale screen_id is ignored,
+    // StaleRevision syncs authoritative rev, and switching gui_screen_id resets rev to 0.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    let closes: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    defer std.sync.Shared.release_mutex(move closes)
+
+    let vcat_raw: Vec<u8> = jvl_t_build_vcat_1400(false)
+    let vcat_hex: str = prim.encode_hex_bytes(vcat_raw.view_of())
+    marrow.sim_set_clot_section(sim, content.SECT_CONTENT_DEFS.to_u8(), jvl_t_build_mod_mcnt())
+    marrow.sim_set_clot_section(sim, content.SECT_RECIPE_GRAPH.to_u8(), jvl_t_build_mod_mrc2())
+    marrow.sim_set_clot_section(sim, content.SECT_LOCALIZATION.to_u8(), jvl_t_build_mloc2())
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.WorldWrite = JvlCountingWorldWrite(sim, closes) } {
+            reset_jei_live_state()
+            marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, vcat_hex)
+            on_init()
+            marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+                x: 0.0f64, y: 64.0f64, z: 0.0f64,
+                yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+                dim: 0i32, pad: 0u64,
+            })
+            marrow.sim_set_gui_screen(sim, true, 42u32)
+            marrow.Save.cfg_set(JEI_CFG_SHOW_RECIPES, "enderio:dark_steel_ingot")
+            on_client_tick()
+            assert jhk_inspect_hw_counts().modal_open
+
+            let ch_xfer: u64 = marrow.channel_hash(RECIPE_TRANSFER_CHANNEL)
+            assert ch_xfer == std.hash.xxh64("marrow:recipe_transfer", 0u64)
+
+            // Server reports rev = 3 after transfer on screen 42.
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, raw_res.view_of())
+            on_net_s2c()
+
+            // Stale reply for another screen (99) must not overwrite active screen 42's rev.
+            let stale_other: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+                player_entity_id: 7u64, screen_id: 99u32, screen_rev: 77u32, recipe_id: 502u32,
+                status: .Ok, mode: .CraftOne, changed: true,
+                craft_count: 1u32, dirty_count: 1u32, missing_mask: 0u64, ghost_mask: 0u64, missing_count: 0u8,
+            }
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, encode_jei_transfer_result_packet(stale_other).view_of())
+            on_net_s2c()
+
+            // Ctrl+click emits CraftAll (0x02) with synced screen_rev == 3.
+            jvl_t_clear_frame_all(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.sent.clear()
+                s.key_mods = marrow.MOD_CTRL
+            })
+            marrow.sim_click(sim, "jei.recipe.c0.transfer")
+            on_hud_2d()
+            let (raw_len, raw_flags, p_rev, p_mode): (u64, u8, u32, net.TransferMode) =
+                std.sync.Shared.with_mutex<marrow.SimState, (u64, u8, u32, net.TransferMode)>(
+                    sim,
+                    |mut s: marrow.SimState| -> (u64, u8, u32, net.TransferMode) {
+                        assert s.sent.len() == 1u64 && s.sent[0u64].channel == ch_xfer
+                        let pl: [u8] = s.sent[0u64].payload.view_of()
+                        match decode_jei_transfer_v2_packet(pl) {
+                            .Some(p) => (pl.len(), pl[29u64], p.screen_rev, p.mode),
+                            .None => (0u64, 0u8, 0u32, .CraftOne),
+                        }
+                    },
+                )
+            assert raw_len == 30u64 && raw_flags == 0x02u8 && p_rev == 3u32 && p_mode == .CraftAll
+
+            // StaleRevision reply updates rev to authoritative 5.
+            let stale_rev: net.JeiTransferResultS2c = net.JeiTransferResultS2c {
+                player_entity_id: 7u64, screen_id: 42u32, screen_rev: 5u32, recipe_id: 502u32,
+                status: .StaleRevision, mode: .CraftAll, changed: false,
+                craft_count: 0u32, dirty_count: 0u32, missing_mask: 0u64, ghost_mask: 0u64, missing_count: 0u8,
+            }
+            marrow.sim_push_packet(sim, ch_xfer, 0u32, encode_jei_transfer_result_packet(stale_rev).view_of())
+            on_net_s2c()
+
+            jvl_t_clear_frame_all(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.sent.clear()
+                s.key_mods = marrow.MOD_SHIFT
+            })
+            marrow.sim_click(sim, "jei.recipe.c0.transfer")
+            on_hud_2d()
+            let (rev2, flags2): (u32, u8) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u8)>(
+                sim,
+                |mut s: marrow.SimState| -> (u32, u8) {
+                    assert s.sent.len() == 1u64
+                    let pl: [u8] = s.sent[0u64].payload.view_of()
+                    (std.bytes.load_u32_le(pl, 13u64), pl[29u64])
+                },
+            )
+            assert rev2 == 5u32 && flags2 == 0x01u8
+
+            // Switching to a new container screen (43) resets screen_rev back to 0.
+            marrow.sim_set_gui_screen(sim, true, 43u32)
+            jvl_t_clear_frame_all(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.sent.clear()
+                s.key_mods = 0u8
+            })
+            marrow.sim_click(sim, "jei.recipe.c0.transfer")
+            on_hud_2d()
+            let (sid3, rev3, flags3): (u32, u32, u8) = std.sync.Shared.with_mutex<marrow.SimState, (u32, u32, u8)>(
+                sim,
+                |mut s: marrow.SimState| -> (u32, u32, u8) {
+                    assert s.sent.len() == 1u64
+                    let pl: [u8] = s.sent[0u64].payload.view_of()
+                    (std.bytes.load_u32_le(pl, 9u64), std.bytes.load_u32_le(pl, 13u64), pl[29u64])
+                },
+            )
+            assert sid3 == 43u32 && rev3 == 0u32 && flags3 == 0x00u8
+
+            on_shutdown()
+        }
+    }
+}

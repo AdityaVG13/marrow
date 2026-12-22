@@ -896,3 +896,118 @@ test "vitals_v2_plate_region_middot_and_steady_state_cache_hits" {
     let (sum_u, met_u, scan_u): (u64, u64, u64) = provide { marrow.SimHostV2(sim) } { v2t_cache_counts() }
     assert sum_u == sum_h + 1u64 && met_u == met_h + 1u64 && scan_u == scan_h + 1u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_parse_bool(raw: str) -> bool {
+    parse_bool_cfg(raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_parse_false(raw: str) -> bool {
+    parse_false_cfg(raw)
+}
+
+test "vitals_v2_hud_hidden_icase_ignores_chip_click_and_zero_alloc" {
+    let long_true: str = "                        YeS                         "
+    let long_false: str = "                        FaLsE                       "
+    let long_other: str = "                        not_a_boolean_value_987654321"
+    assert v2t_budget_parse_bool(long_true)
+    assert !v2t_budget_parse_bool(long_other)
+    assert v2t_budget_parse_false(long_false)
+    assert !v2t_budget_parse_false(long_other)
+
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { on_shutdown() }
+        marrow.sim_close(move sim)
+    }
+
+    // Warm one visible frame and capture the exact [+] chip rect plus baseline node count (3).
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 1.0f32 / 120.0f32
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    let (base_nodes, base_excl, chip_r): (u64, u64, marrow.Rect) =
+        std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, marrow.Rect)>(
+            sim,
+            |mut s: marrow.SimState| -> (u64, u64, marrow.Rect) {
+                assert s.surfaces.len() >= 2u64
+                (s.tree.len(), s.exclusions.len(), s.surfaces[1u64].1)
+            },
+        )
+    assert base_nodes == 3u64 && base_excl == 1u64
+    let st: VitalsState = VitalsState.new()
+    let inp: VitalsV2Input = VitalsV2Input.new()
+
+    // All trimmed ASCII case-insensitive truthy values suppress with 0 allocs, 0 nodes/draws/exclusions,
+    // and ignore clicks aimed directly at the [+] chip.
+    let truthy: [str; 8] = ["1", " 1 ", "true", "TRUE", "\tTrUe\n", "on", " ON ", "YeS"]
+    let ti: u64 = 0u64
+    while ti < truthy.len() {
+        let v: str = truthy[ti]
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), v.clone())
+            s.pointer_x = chip_r.x + 2.0f32
+            s.pointer_y = chip_r.y + 2.0f32
+            s.mouse_buttons = if (ti & 1u64) == 0u64 { 1u32 } else { 0u32 }
+        })
+        provide { marrow.SimHostV2(sim) } {
+            v2t_budget_hud_2d()
+            v2t_budget_render_hud_at(mut st, mut inp)
+        }
+        let counts: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.surfaces.len() + s.glyphs.len() + s.tree.len() + s.exclusions.len()
+        })
+        assert counts == 0u64
+        assert !st.expanded
+        assert !(provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot().expanded })
+        ti += 1u64
+    }
+
+    // Holding LMB while hidden and unhiding does not trigger a spurious expand on [+].
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "true")
+        s.pointer_x = chip_r.x + 2.0f32
+        s.pointer_y = chip_r.y + 2.0f32
+        s.mouse_buttons = 1u32
+    })
+    provide { marrow.SimHostV2(sim) } { v2t_budget_hud_2d() }
+
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), "0")
+        s.mouse_buttons = 1u32
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert !(provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot().expanded })
+
+    // All falsy/non-matching values render the 3-node plate again.
+    let falsy: [str; 7] = ["", "0", "false", "OFF", "no", "2", "maybe"]
+    let fi: u64 = 0u64
+    while fi < falsy.len() {
+        let v: str = falsy[fi]
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), v.clone())
+            s.mouse_buttons = 0u32
+        })
+        provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+        let nodes: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+            s.tree.len()
+        })
+        assert nodes == 3u64
+        fi += 1u64
+    }
+
+    // A fresh click on [+] after unhiding expands cleanly.
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.pointer_x = chip_r.x + 2.0f32
+        s.pointer_y = chip_r.y + 2.0f32
+        s.mouse_buttons = 1u32
+    })
+    provide { marrow.SimHostV2(sim) } { on_hud_2d() }
+    assert provide { marrow.SimHostV2(sim) } { vitals_v2_snapshot().expanded }
+}
