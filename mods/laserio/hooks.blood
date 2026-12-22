@@ -576,6 +576,8 @@ pub struct LaserLiveState {
     priv load_failed: bool,
     priv next_mod_meta_id: u32,
     priv shard_meta_remap: Map<u32, u32>,
+    priv esc_tap_latched: bool,
+    priv esc_tap_latched_tick: u64,
 }
 
 /// Creates a fresh empty `LaserLiveState`.
@@ -688,12 +690,19 @@ pub fn LaserLiveState.new() -> LaserLiveState {
         load_failed: false,
         next_mod_meta_id: LIO_BLOOD_META_ID_MIN,
         shard_meta_remap: Map.new<u32, u32>(),
+        esc_tap_latched: false,
+        esc_tap_latched_tick: 0u64,
     }
 }
 
 priv enum LiveAcquire {
     Ready { handle: u64, persisted: bool, state: LaserLiveState },
     Busy,
+}
+
+priv enum LiveTryClaim {
+    Ready { handle: u64, state: LaserLiveState },
+    Absent,
 }
 
 priv fn lhk_empty_snapshot() -> LaserLiveSnapshot {
@@ -803,6 +812,18 @@ priv fn lhk_acquire_live_state() -> LiveAcquire needs { marrow.Save } {
         .Claimed { value } => .Ready { handle: new_h, persisted: true, state: move value },
         .Busy => .Busy,
         .Invalid => .Ready { handle: 0u64, persisted: false, state: LaserLiveState.new() },
+    }
+}
+
+priv fn lhk_try_claim_live_state() -> LiveTryClaim needs { marrow.Save } {
+    let h: u64 = lhk_load_handle()
+    if h == 0u64 {
+        return .Absent
+    }
+    match std.hot.try_box_claim<LaserLiveState>(h) {
+        .Claimed { value } => .Ready { handle: h, state: move value },
+        .Busy => .Absent,
+        .Invalid => .Absent,
     }
 }
 
@@ -10708,9 +10729,63 @@ pub fn on_server_tick() needs {
     }
 }
 
+priv fn lhk_poll_escape_pressed(
+    mut st: LaserLiveState,
+    tick: u64,
+    has_open_screen: bool,
+) -> bool needs { marrow.Input } {
+    if st.esc_tap_latched && tick != st.esc_tap_latched_tick {
+        st.esc_tap_latched = false
+    }
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let prev_down: bool = st.prev_esc_down
+    let esc_rising: bool = esc_down && !prev_down
+    let esc_tap: bool = false
+    if !esc_down && !prev_down && (has_open_screen || st.esc_tap_latched) {
+        let esc_just: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+        if !esc_just {
+            st.esc_tap_latched = false
+        } else if has_open_screen && !st.esc_tap_latched {
+            esc_tap = true
+        }
+    }
+    st.prev_esc_down = esc_down
+    let esc_pressed: bool = esc_rising || esc_tap
+    if esc_pressed && has_open_screen {
+        st.esc_tap_latched = true
+        st.esc_tap_latched_tick = tick
+    }
+    esc_pressed
+}
+
+/// Hook entrypoint for `HOOK_INPUT`: dismisses an active LaserIO screen on a
+/// `KEY_ESCAPE` rising edge or single-tick tap and calls `marrow.Core.cancel_event`
+/// so the press does not leak to the vanilla pause menu.
+pub fn on_input() needs {
+    marrow.Core,
+    marrow.Input,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.Save,
+} {
+    match lhk_try_claim_live_state() {
+        .Absent => {}
+        .Ready { handle, state } => {
+            let st: LaserLiveState = move state
+            defer lhk_release_live_state(handle, true, move st)
+            let tick: u64 = marrow.Core.tick()
+            let was_open: bool = st.active_screen_kind != LIVE_SCREEN_NONE
+            if lhk_poll_escape_pressed(mut st, tick, was_open) && was_open {
+                let _: bool = lhk_try_close_screen_live(mut st)
+                marrow.Core.cancel_event()
+            }
+        }
+    }
+}
+
 /// Hook entrypoint for `HOOK_CLIENT_TICK`: samples `marrow.Input` cursor/key/button state,
-/// closes active screens on Escape rising edge, advances client animation time, and
-/// tracks whether a player is holding `laserio:laser_wrench`.
+/// closes active screens on Escape rising edge or single-tick tap, advances client
+/// animation time, and tracks whether a player is holding `laserio:laser_wrench`.
 pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     match lhk_acquire_live_state() {
         .Busy => {}
@@ -10731,11 +10806,10 @@ pub fn on_client_tick() needs { marrow.Core, marrow.Input, marrow.WorldRead, mar
             let (mx, my) = marrow.Input.mouse_pos()
             st.cursor_x = mx
             st.cursor_y = my
-            let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-            if esc && !st.prev_esc_down && st.active_screen_kind != LIVE_SCREEN_NONE {
+            let was_open: bool = st.active_screen_kind != LIVE_SCREEN_NONE
+            if lhk_poll_escape_pressed(mut st, st.client_tick, was_open) && was_open {
                 let _: bool = lhk_try_close_screen_live(mut st)
             }
-            st.prev_esc_down = esc
             st.prev_mouse_buttons = marrow.Input.mouse_buttons()
             lhk_refresh_holding_wrench(mut st)
         }
@@ -11998,20 +12072,16 @@ pub fn on_hud_2d() needs {
         .Ready { handle, persisted, state } => {
             let st: LaserLiveState = move state
             defer lhk_release_live_state(handle, persisted, move st)
-            let _tick: u64 = marrow.Core.tick()
+            let tick: u64 = marrow.Core.tick()
             let th: kit_vanilla.VanillaTheme = lio_sdk_theme_from_ui()
             let (vw, _) = marrow.UiV2.viewport()
             let screen_w: f32 = if vw > 0.0f32 { vw } else { 427.0f32 }
 
-            let esc: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-            if esc && !st.prev_esc_down && st.active_screen_kind != LIVE_SCREEN_NONE {
-                st.prev_esc_down = true
+            let was_open: bool = st.active_screen_kind != LIVE_SCREEN_NONE
+            if lhk_poll_escape_pressed(mut st, tick, was_open) && was_open {
                 if lhk_try_close_screen_live(mut st) {
                     return
                 }
-            }
-            if !esc && st.prev_esc_down {
-                st.prev_esc_down = false
             }
             if st.active_screen_kind != LIVE_SCREEN_NONE {
                 lhk_sync_session_inputs(mut st)

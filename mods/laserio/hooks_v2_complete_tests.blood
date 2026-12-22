@@ -1134,3 +1134,135 @@ test "hooks_v2_complete_portbus_wire_key_parity_fluid_81_and_jei_ipc" {
     let .Some(v_fld) = marrow.sim_port_get(sim, k_fl_dst) else { assert false; return }
     assert v_fls.amount == 0i64 && v_fld.amount == 81_098i64 && v_fld.resource_hash == rk_water.bits
 }
+
+test "hooks_v2_complete_escape_on_input_and_sneak_place" {
+    assert (LASERIO_HOOKS_MASK & wire.HOOK_INPUT) != 0u64
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let pid: u32 = 31u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    marrow.sim_set_active_mod_slot(sim, LCT_SLOT_LASERIO)
+
+    // Before init, on_input with Escape does not allocate state or cancel the event.
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        on_input()
+        assert !live_state_snapshot().present
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+    lct_place(sim, pid, 0i32, 0i32, 64i32, 0i32, BLK_LASER_NODE, graph.DIR_UP)
+
+    // When no screen is open, Escape in on_input must not cancel the event.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        on_input()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Sneak-interact with a held block item does not open the node GUI or cancel placement.
+    let h_chest: u64 = content.id_hash("minecraft", "chest")
+    let h_node_blk: u64 = mod_block_hash(BLK_LASER_NODE)
+    marrow.sim_set_event_cancelled(sim, false)
+    lct_interact(sim, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_NORTH, h_chest, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+    }
+    assert !marrow.sim_event_cancelled(sim)
+    let (open_s1, _, _) = lct_screen_state(sim)
+    assert !open_s1
+
+    marrow.sim_set_event_cancelled(sim, false)
+    lct_interact(sim, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_NORTH, h_node_blk, true)
+    provide { marrow.SimHostV2(sim) } {
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Empty-hand sneak-interact still opens the opposite face of the LaserNode.
+    lct_interact(sim, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_NORTH, 0u64, true)
+    provide { marrow.SimHostV2(sim) } {
+        let sn: LaserLiveSnapshot = live_state_snapshot()
+        assert sn.active_screen_kind == LIVE_SCREEN_NODE
+        assert sn.active_face == graph.DIR_SOUTH
+    }
+
+    // Single Escape tap (key_just_pressed without key_down) closes in on_input and cancels event.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        on_input()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+    }
+    assert marrow.sim_event_cancelled(sim)
+    let (open_after_tap, sid_after_tap, _) = lct_screen_state(sim)
+    assert !open_after_tap && sid_after_tap == 0u32
+
+    // Same-tick latched tap must not re-fire on_input or close a newly opened screen.
+    marrow.sim_set_event_cancelled(sim, false)
+    lct_interact(sim, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_EAST, h_chest, false)
+    provide { marrow.SimHostV2(sim) } {
+        let sn: LaserLiveSnapshot = live_state_snapshot()
+        assert sn.active_screen_kind == LIVE_SCREEN_NODE
+        assert sn.active_face == graph.DIR_EAST
+        on_input()
+        on_client_tick()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NODE
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    // Single Escape tap also closes via on_client_tick when on_input did not run first.
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        on_client_tick()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+    }
+
+    // Single Escape tap also closes via on_hud_2d.
+    lct_interact(sim, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_WEST, 0u64, false)
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHostV2(sim) } {
+        on_hud_2d()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+    }
+
+    // Holding Escape closes once and does not cancel or close a reopened screen until released.
+    lct_interact(sim, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_UP, 0u64, false)
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+    provide { marrow.SimHostV2(sim) } {
+        on_input()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NONE
+    }
+    assert marrow.sim_event_cancelled(sim)
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_set_event_cancelled(sim, false)
+    lct_interact(sim, pid, 0i32, 0i32, 64i32, 0i32, graph.DIR_DOWN, 0u64, false)
+    provide { marrow.SimHostV2(sim) } {
+        on_input()
+        assert live_state_snapshot().active_screen_kind == LIVE_SCREEN_NODE
+        assert live_state_snapshot().active_face == graph.DIR_DOWN
+    }
+    assert !marrow.sim_event_cancelled(sim)
+
+    marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+    provide { marrow.SimHostV2(sim) } {
+        on_input()
+        reset_live_state()
+    }
+}
