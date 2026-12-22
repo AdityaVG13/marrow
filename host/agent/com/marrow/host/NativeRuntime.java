@@ -1,10 +1,12 @@
 package com.marrow.host;
 
 import com.marrow.bridge.MarrowBridge;
+import java.io.File;
 import java.lang.foreign.*;
 import java.lang.invoke.MethodHandle;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.*;
+import java.util.*;
 import static com.marrow.host.HostAbi.*;
 import static java.lang.foreign.ValueLayout.*;
 
@@ -38,19 +40,11 @@ public final class NativeRuntime {
         if (dll == null) { System.out.println("[Marrow] native library not found (" + libName + "); running in passthrough mode"); return; }
         if (!bindFfm(dll)) { System.err.println("[Marrow] failed to bind native library via FFM: " + dll); return; }
         int ver = abiVersion();
-        if (ver != ABI_VERSION) {
-            System.err.println("[Marrow] ABI mismatch: host=" + ABI_VERSION + " native=" + ver); bound = false; return;
-        }
+        if (ver != ABI_VERSION) { System.err.println("[Marrow] ABI mismatch: host=" + ABI_VERSION + " native=" + ver); bound = false; return; }
         setConfig((headless ? 1L : 0L) | (agent ? 2L : 0L), "game_dir", gameDir.toAbsolutePath().toString());
-        Path clot = findFile(clotProp, gameDir.resolve("pack.clot"), gameDir.resolve(".marrow").resolve("pack.clot"));
-        if (clot != null) {
-            long t0 = System.nanoTime(); String cs = clot.toAbsolutePath().toString();
-            setConfig(0L, "clot_path", cs);
-            clotLoaded = mmapClot(0L, cs) > 0L;
-            frame.set(LONG_LE, OFF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
-        }
+        int mounted = mountClots(clotProp);
         syncHooksMask();
-        System.out.println("[Marrow] loaded " + dll.getFileName() + " via FFM" + (clotLoaded ? " (+clot)" : ""));
+        System.out.println("[Marrow] loaded " + dll.getFileName() + " via FFM" + (mounted > 0 ? " (+clot" + (mounted > 1 ? " x" + mounted : "") + ")" : ""));
     }
 
     private boolean bindFfm(Path dll) {
@@ -88,23 +82,13 @@ public final class NativeRuntime {
         } catch (Throwable t) { System.err.println("[Marrow] init failed: " + t); return false; }
     }
 
-    public synchronized void shutdown() {
-        if (!initialized) return;
-        initialized = false; MarrowBridge.activeHooksMask = 0L;
-        try { fnShutdown.invokeExact(); } catch (Throwable ignored) {}
-    }
-    public int dispatch(long hookBit) {
-        if (!initialized) return 0;
-        try { int out = (int) fnDispatch.invokeExact(frame.address(), hookBit); syncHooksMask(); return out; } catch (Throwable t) { return 0; }
-    }
+    public synchronized void shutdown() { if (!initialized) return; initialized = false; MarrowBridge.activeHooksMask = 0L; try { fnShutdown.invokeExact(); } catch (Throwable ignored) {} }
+    public int dispatch(long hookBit) { if (!initialized) return 0; try { int out = (int) fnDispatch.invokeExact(frame.address(), hookBit); syncHooksMask(); return out; } catch (Throwable t) { return 0; } }
     public int dispatchIfActive(long hookBit) { return (MarrowBridge.activeHooksMask & hookBit) == 0L ? 0 : dispatch(hookBit); }
     public void onResize(int w, int h) { if (initialized) try { fnResize.invokeExact(frame, w, h); syncHooksMask(); } catch (Throwable ignored) {} }
     public int pollControl() { if (!initialized) return 0; try { int rc = (int) fnPoll.invokeExact(frame); syncHooksMask(); return rc; } catch (Throwable t) { return 0; } }
 
-    public int reloadMod(long slot, String dllPath, String shadowDir) {
-        if (!bound || slot < 0L || slot >= 256L || dllPath == null || dllPath.isEmpty()) return -1;
-        try { int rc = call2Str(fnReload, slot, dllPath, shadowDir); syncHooksMask(); return rc; } catch (Throwable t) { return -1; }
-    }
+    public int reloadMod(long slot, String dllPath, String shadowDir) { if (!bound || slot < 0L || slot >= 256L || dllPath == null || dllPath.isEmpty()) return -1; try { int rc = call2Str(fnReload, slot, dllPath, shadowDir); syncHooksMask(); return rc; } catch (Throwable t) { return -1; } }
     public long mmapClot(long slot, String clotPath) {
         if (!bound || slot < 0L || slot >= 16L || clotPath == null || clotPath.isEmpty()) return -1L;
         try (Arena a = Arena.ofConfined()) {
@@ -125,13 +109,8 @@ public final class NativeRuntime {
             }
         } catch (Throwable t) { return null; }
     }
-    public int setConfig(long flags, String key, String val) {
-        if (!bound || key == null || key.isEmpty()) return -1;
-        try { return call2Str(fnSetCfg, flags, key, val); } catch (Throwable t) { return -1; }
-    }
-    private static int call2Str(MethodHandle fn, long first, String s1, String s2) throws Throwable {
-        try (Arena a = Arena.ofConfined()) { MemorySegment m1 = copyUtf8(a, s1), m2 = copyUtf8(a, s2); return (int) fn.invokeExact(first, m1, m1.byteSize(), m2, m2.byteSize()); }
-    }
+    public int setConfig(long flags, String key, String val) { if (!bound || key == null || key.isEmpty()) return -1; try { return call2Str(fnSetCfg, flags, key, val); } catch (Throwable t) { return -1; } }
+    private static int call2Str(MethodHandle fn, long first, String s1, String s2) throws Throwable { try (Arena a = Arena.ofConfined()) { MemorySegment m1 = copyUtf8(a, s1), m2 = copyUtf8(a, s2); return (int) fn.invokeExact(first, m1, m1.byteSize(), m2, m2.byteSize()); } }
     public boolean pushEvent(int kind, int mods, int a, int b, int c) {
         long w = eventRing.get(LONG_LE, RING_WRITE_OFF), r = eventRing.get(LONG_LE, RING_READ_OFF);
         if (Long.compareUnsigned(w, r) < 0 || Long.compareUnsigned(w - r, EVENT_CAP) >= 0) return false;
@@ -156,18 +135,36 @@ public final class NativeRuntime {
         }
         cmdRing.set(LONG_LE, RING_READ_OFF, r);
     }
-    private static MemorySegment copyUtf8(Arena a, String s) {
-        return (s == null || s.isEmpty()) ? MemorySegment.NULL : a.allocateFrom(JAVA_BYTE, s.getBytes(StandardCharsets.UTF_8));
+    int mountClots(String clotProp) {
+        if (!bound) return 0;
+        List<String> paths = splitClotPaths(clotProp);
+        if (clotProp == null || clotProp.isBlank()) { Path d = findFile(null, gameDir.resolve("pack.clot"), gameDir.resolve(".marrow").resolve("pack.clot")); if (d != null) paths = List.of(d.toString()); }
+        if (paths.isEmpty()) return 0;
+        long t0 = System.nanoTime(); int slot = 0;
+        for (String seg : paths) {
+            Path p; try { p = Path.of(seg); } catch (InvalidPathException e) { System.err.println("[Marrow] invalid clot path: " + seg); continue; }
+            if (!Files.isRegularFile(p)) { System.err.println("[Marrow] clot not found: " + seg); continue; }
+            String cs = p.toAbsolutePath().toString();
+            if (mmapClot(slot, cs) > 0L) { setConfig(0L, slot == 0 ? "clot_path" : "clot_path." + slot, cs); slot++; }
+            else System.err.println("[Marrow] failed to mount clot slot " + slot + ": " + cs);
+        }
+        if (slot > 0) frame.set(LONG_LE, OFF_CLOT_MMAP_US, Math.max(1L, (System.nanoTime() - t0) / 1000L));
+        return slot;
     }
-
+    public static List<String> splitClotPaths(String prop) { return splitClotPaths(prop, File.pathSeparator); }
+    static List<String> splitClotPaths(String prop, String sep) {
+        if (prop == null || prop.isBlank() || sep == null || sep.isEmpty()) return List.of();
+        List<String> out = new ArrayList<>();
+        for (int i = 0, j; i <= prop.length() && out.size() < 16; i = j + sep.length()) {
+            j = prop.indexOf(sep, i); if (j < 0) j = prop.length();
+            String s = prop.substring(i, j).trim(); if (!s.isEmpty()) out.add(s);
+        }
+        return List.copyOf(out);
+    }
+    private static MemorySegment copyUtf8(Arena a, String s) { return (s == null || s.isEmpty()) ? MemorySegment.NULL : a.allocateFrom(JAVA_BYTE, s.getBytes(StandardCharsets.UTF_8)); }
     private static Path findFile(String prop, Path... candidates) {
         if (prop != null && !prop.isBlank()) { Path p = Path.of(prop); return Files.isRegularFile(p) ? p : null; }
-        for (Path c : candidates) if (Files.isRegularFile(c)) return c;
-        return null;
+        for (Path c : candidates) if (Files.isRegularFile(c)) return c; return null;
     }
-
-    public static String libFileName() {
-        String os = System.getProperty("os.name", "").toLowerCase();
-        return os.contains("win") ? "marrow.dll" : os.contains("mac") ? "libmarrow.dylib" : "libmarrow.so";
-    }
+    public static String libFileName() { String os = System.getProperty("os.name", "").toLowerCase(); return os.contains("win") ? "marrow.dll" : os.contains("mac") ? "libmarrow.dylib" : "libmarrow.so"; }
 }

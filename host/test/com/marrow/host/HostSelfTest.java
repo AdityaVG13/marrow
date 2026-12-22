@@ -36,6 +36,7 @@ public final class HostSelfTest {
             testWave5AbiAndWireParity(buildDir);
             testXxh64();
             testNativeRuntimeNoDllAndRings(tmp);
+            testSplitAndMountClots(tmp);
             testClotContentReader();
             testMshpAndFogHooks(tmp);
             testVirtualPack();
@@ -2734,6 +2735,95 @@ public final class HostSelfTest {
         }
     }
 
+    private static long mockCaptureMmap(List<String> calls, String failName, long slot, MemorySegment p, long pl) {
+        String s = pl == 0L ? "" : new String(p.asSlice(0, pl).toArray(JAVA_BYTE), java.nio.charset.StandardCharsets.UTF_8);
+        calls.add(slot + "=" + s);
+        return (failName != null && s.endsWith(failName)) ? -11L : 64L;
+    }
+
+    private static void testSplitAndMountClots(Path tmp) throws Throwable {
+        String sep = File.pathSeparator;
+        check(NativeRuntime.splitClotPaths(null).isEmpty(), "splitClotPaths null");
+        check(NativeRuntime.splitClotPaths("").isEmpty(), "splitClotPaths empty");
+        check(NativeRuntime.splitClotPaths("   \t  ").isEmpty(), "splitClotPaths blank");
+        check(NativeRuntime.splitClotPaths(sep + sep + "  " + sep).isEmpty(), "splitClotPaths only separators");
+        check(NativeRuntime.splitClotPaths("pack.clot").equals(List.of("pack.clot")), "splitClotPaths single");
+        check(NativeRuntime.splitClotPaths("  pack.clot  ").equals(List.of("pack.clot")), "splitClotPaths single trimmed");
+        check(NativeRuntime.splitClotPaths("a" + sep + "b" + sep + "c").equals(List.of("a", "b", "c")), "splitClotPaths platform sep");
+        check(NativeRuntime.splitClotPaths(sep + sep + "  " + sep + "a" + sep + sep + " b " + sep + "  " + sep).equals(List.of("a", "b")), "splitClotPaths skips empty segments");
+        String winList = "C:\\foo\\a.clot; D:\\bar\\b.clot ;;E:\\baz\\c.clot;";
+        List<String> winExp = List.of("C:\\foo\\a.clot", "D:\\bar\\b.clot", "E:\\baz\\c.clot");
+        check(NativeRuntime.splitClotPaths(winList, ";").equals(winExp), "splitClotPaths Windows drive letters");
+        if (";".equals(sep)) check(NativeRuntime.splitClotPaths(winList).equals(winExp), "splitClotPaths Windows default sep");
+        String posixList = "/opt/a.clot:: /opt/b.clot :";
+        List<String> posixExp = List.of("/opt/a.clot", "/opt/b.clot");
+        check(NativeRuntime.splitClotPaths(posixList, ":").equals(posixExp), "splitClotPaths POSIX sep");
+        if (":".equals(sep)) check(NativeRuntime.splitClotPaths(posixList).equals(posixExp), "splitClotPaths POSIX default sep");
+        List<String> twenty = new ArrayList<>(), sixteen = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            String p = "p" + i + ".clot";
+            twenty.add(p);
+            if (i < 16) sixteen.add(p);
+        }
+        check(NativeRuntime.splitClotPaths(String.join(sep, sixteen)).equals(sixteen), "splitClotPaths exact 16");
+        check(NativeRuntime.splitClotPaths(sep + String.join(sep + sep, twenty) + sep).equals(sixteen), "splitClotPaths caps >16 at 16");
+        check(NativeRuntime.splitClotPaths("a;b", "").isEmpty() && NativeRuntime.splitClotPaths("a;b", null).isEmpty(), "splitClotPaths empty/null sep");
+
+        // Multi-clot mountClots: skips missing/failed segments, sets clotLoaded when any succeeds, configures clot_path + clot_path.<n>
+        Path dir = Files.createDirectories(tmp.resolve("multiclot"));
+        Path fa = Files.writeString(dir.resolve("a.clot"), "a"), fbad = Files.writeString(dir.resolve("bad.clot"), "x"), fc = Files.writeString(dir.resolve("c.clot"), "c");
+        Path fmiss = dir.resolve("missing.clot");
+        List<String[]> cfgs = new ArrayList<>();
+        List<String> mmaps = new ArrayList<>();
+        NativeRuntime rt = mockCfgRuntime(dir, cfgs, 0);
+        var fClot = NativeRuntime.class.getDeclaredField("clotLoaded"); fClot.setAccessible(true); fClot.setBoolean(rt, false);
+        var fMmap = NativeRuntime.class.getDeclaredField("fnMmap"); fMmap.setAccessible(true);
+        var mhMmap = java.lang.invoke.MethodHandles.insertArguments(
+            java.lang.invoke.MethodHandles.lookup().findStatic(HostSelfTest.class, "mockCaptureMmap",
+                java.lang.invoke.MethodType.methodType(long.class, List.class, String.class, long.class, MemorySegment.class, long.class)),
+            0, mmaps, "bad.clot");
+        fMmap.set(rt, mhMmap);
+        PrintStream prevErr = System.err;
+        ByteArrayOutputStream errBuf = new ByteArrayOutputStream();
+        int mounted;
+        try {
+            System.setErr(new PrintStream(errBuf));
+            mounted = rt.mountClots(fa + sep + fmiss + sep + sep + fbad + sep + fc);
+        } finally { System.setErr(prevErr); }
+        eq(mounted, 2, "mountClots mounted 2 of 4 segments");
+        check(rt.hasClot(), "mountClots sets clotLoaded when any slot succeeds");
+        check(rt.frame.get(LONG_LE, OFF_CLOT_MMAP_US) >= 1L, "mountClots records OFF_CLOT_MMAP_US");
+        check(mmaps.equals(List.of("0=" + fa.toAbsolutePath(), "1=" + fbad.toAbsolutePath(), "1=" + fc.toAbsolutePath())), "mountClots slot sequence & retry on failed slot");
+        eq(cfgs.size(), 2, "mountClots setConfig only for mounted slots");
+        check("clot_path".equals(cfgs.get(0)[1]) && fa.toAbsolutePath().toString().equals(cfgs.get(0)[2]), "slot 0 uses clot_path");
+        check("clot_path.1".equals(cfgs.get(1)[1]) && fc.toAbsolutePath().toString().equals(cfgs.get(1)[2]), "slot 1 uses clot_path.1");
+        String errText = errBuf.toString();
+        check(errText.contains("missing.clot") && errText.contains("bad.clot"), "mountClots warns on missing and failed segments");
+
+        // All failing keeps clotLoaded false and OFF_CLOT_MMAP_US untouched
+        cfgs.clear(); mmaps.clear(); fClot.setBoolean(rt, false); rt.frame.set(LONG_LE, OFF_CLOT_MMAP_US, 0L);
+        try { System.setErr(new PrintStream(new ByteArrayOutputStream())); mounted = rt.mountClots(fbad.toString()); } finally { System.setErr(prevErr); }
+        eq(mounted, 0, "mountClots all-fail returns 0");
+        check(!rt.hasClot() && rt.frame.get(LONG_LE, OFF_CLOT_MMAP_US) == 0L && cfgs.isEmpty(), "mountClots all-fail leaves clotLoaded false");
+
+        // Explicit separator-only prop does not fall back to default pack.clot; null/blank does
+        Path fdef = Files.writeString(dir.resolve("pack.clot"), "d");
+        eq(rt.mountClots(sep + sep), 0, "mountClots separator-only skips default fallback");
+        check(!rt.hasClot(), "separator-only leaves clotLoaded false");
+        eq(rt.mountClots(null), 1, "mountClots null falls back to pack.clot");
+        check(rt.hasClot() && fdef.toAbsolutePath().toString().equals(cfgs.get(0)[2]), "null fallback mounts gameDir/pack.clot");
+
+        // Unbound runtime is a no-op
+        NativeRuntime unbound = new NativeRuntime(dir, dir, null, null, false, false);
+        eq(unbound.mountClots(fa.toString()), 0, "mountClots unbound returns 0");
+
+        // 18 existing files cap at 16 slots (0..15)
+        List<String> files18 = new ArrayList<>();
+        for (int i = 0; i < 18; i++) files18.add(Files.writeString(dir.resolve("slot" + i + ".clot"), "s").toString());
+        cfgs.clear(); mmaps.clear(); fClot.setBoolean(rt, false);
+        eq(rt.mountClots(String.join(sep, files18)), 16, "mountClots caps 18 files at 16 slots");
+        check("clot_path.15".equals(cfgs.get(15)[1]) && mmaps.get(15).startsWith("15="), "last mounted slot is 15");
+    }
     private static boolean keyDown(Object opt, String field) throws Throwable {
         Object km = opt.getClass().getField(field).get(opt);
         return km.getClass().getField("down").getBoolean(km);
