@@ -649,6 +649,17 @@ priv const RT_VFS_RESOLVE_MAX_STEPS: u32 = 256u32
 priv const RT_ICON_ATLAS_LAYERS: u32 = 16u32
 priv const RT_MAX_DEFERRED_EVICT_BAKES: u64 = 256u64
 priv const RT_MAX_PENDING_VANILLA_ALIASES: u64 = 256u64
+priv const RT_ICON_MODEL_MAX_NODES: u64 = 64u64
+priv const RT_ICON_MODEL_MAX_JSON_DEPTH: u32 = 4u32
+priv const RT_ICON_MODEL_MAX_CHAIN_DEPTH: u32 = 12u32
+priv const RT_ICON_MODEL_MAX_ELEMENTS: u64 = 256u64
+priv const RT_ICON_MODEL_MAX_TEXTURES: u64 = 64u64
+priv const RT_ICON_MODEL_MAX_RASTER_PX: u32 = 256u32
+priv const RT_MC_JAR_MAX_BYTES: u64 = 536_870_912u64
+priv const RT_MC_JAR_MAX_PNG_BYTES: u64 = 262_144u64
+priv const RT_MC_JAR_MAX_ZIP_ENTRIES: u32 = 65_534u32
+priv const RT_MC_JAR_MAX_ZIP_UNCOMP: u64 = 1_073_741_824u64
+priv const RT_MC_JAR_MAX_ZIP_RATIO: u32 = 100u32
 priv const RT_CLOT_META_NONE: u8 = 0xFFu8
 priv const RT_AGENT_MOUSE_QUEUE_CAP: u64 = 256u64
 priv const RT_AGENT_MOUSE_RELEASE_DIST_SQ: f32 = 4.0f32
@@ -736,6 +747,98 @@ priv enum RtAliasStatus {
     None
     Aliased
     Pending
+    Saturated
+}
+
+@derive(Copy)
+priv struct RtIconTransform {
+    pub rot: [f32; 3]
+    pub trans: [f32; 3]
+    pub scale: [f32; 3]
+}
+
+@derive(Copy)
+priv struct RtIconElemRot {
+    pub origin: [f32; 3]
+    pub axis: u8
+    pub angle: f32
+    pub rescale: bool
+}
+
+priv struct RtIconElemFace {
+    pub face: u8
+    pub has_uv: bool
+    pub uv: [f32; 4]
+    pub texture: str
+    pub rotation: u16
+    pub tintindex: i16
+}
+
+priv struct RtIconElem {
+    pub from: [f32; 3]
+    pub to: [f32; 3]
+    pub rotation: Option<RtIconElemRot>
+    pub shade: bool
+    pub faces: Vec<RtIconElemFace>
+}
+
+priv struct RtIconTexPair {
+    pub key: str
+    pub val: str
+}
+
+priv struct RtIconModelNode {
+    pub loader: str
+    pub parent: str
+    pub model_ref: str
+    pub textures: Vec<RtIconTexPair>
+    pub has_elements: bool
+    pub elements: Vec<RtIconElem>
+    pub has_gui: bool
+    pub gui: RtIconTransform
+    pub gui_idx: i32
+    pub base_idx: i32
+}
+
+priv struct RtIconResolvedRich {
+    pub textures: Vec<RtIconTexPair>
+    pub has_elements: bool
+    pub elements: Vec<RtIconElem>
+    pub has_gui: bool
+    pub gui: RtIconTransform
+    pub is_block: bool
+    pub block_kind: gpu.IconBlockKind
+    pub used_sep: bool
+}
+
+priv struct RtIconTexCache {
+    pub hashes: Vec<u64>
+    pub ok: Vec<bool>
+    pub widths: Vec<u32>
+    pub heights: Vec<u32>
+    pub pixels: Vec<Vec<u8>>
+}
+
+priv struct RtIconTri {
+    pub x0: f32
+    pub y0: f32
+    pub z0: f32
+    pub u0: f32
+    pub v0: f32
+    pub x1: f32
+    pub y1: f32
+    pub z1: f32
+    pub u1: f32
+    pub v1: f32
+    pub x2: f32
+    pub y2: f32
+    pub z2: f32
+    pub u2: f32
+    pub v2: f32
+    pub shade: f32
+    pub tint_rgba: u32
+    pub apply_tint: bool
+    pub flip_winding: bool
 }
 
 priv struct RtGlAux {
@@ -769,6 +872,12 @@ priv struct RtGlAux {
     pub deferred_evict_bakes: Vec<gpu.IconBakeRequest>
     /// Bounded list of `(alias_key, target_vanilla_key)` pairs waiting for the vanilla target to load.
     pub pending_vanilla_aliases: Vec<(u64, u64)>
+    /// Lazily indexed vanilla client JAR for resolving `minecraft:*` textures absent from `.clot` VFS.
+    pub mc_jar_loaded: bool
+    pub mc_jar_loaded_path: str
+    pub mc_jar_raw: std.bytes.Bytes
+    pub mc_jar_arch: Option<zip.ZipArchive>
+    pub mc_jar_idx: zip.ZipIndex
     /// Staged owned-to-array migration waiting to publish before the next frame emits UI draws.
     pub pending_migrate_ready: bool
     pub pending_migrate_tex: u32
@@ -848,6 +957,11 @@ priv fn RtGlAux.new() -> RtGlAux {
         icon_evicted_slots: Vec.new<u16>(),
         deferred_evict_bakes: Vec.new<gpu.IconBakeRequest>(),
         pending_vanilla_aliases: Vec.new<(u64, u64)>(),
+        mc_jar_loaded: false,
+        mc_jar_loaded_path: "",
+        mc_jar_raw: std.bytes.Bytes.new(),
+        mc_jar_arch: .None,
+        mc_jar_idx: zip.ZipIndex.empty(),
         pending_migrate_ready: false,
         pending_migrate_tex: 0u32,
         pending_migrate_atlas_gen: 0u32,
@@ -896,6 +1010,14 @@ priv fn rt_gl_aux_ensure_slot() -> u64 needs { RtC } {
     h
 }
 
+priv fn rt_gl_aux_clear_mc_jar_cache(mut aux: RtGlAux) {
+    aux.mc_jar_loaded = false
+    aux.mc_jar_loaded_path = ""
+    aux.mc_jar_raw = std.bytes.Bytes.new()
+    aux.mc_jar_arch = .None
+    aux.mc_jar_idx = zip.ZipIndex.empty()
+}
+
 priv fn rt_gl_aux_clear_vfs_index(mut aux: RtGlAux) {
     gpu.IconVfsIndex.clear(mut aux.icon_vfs)
     aux.icon_vfs_fb_hashes.clear()
@@ -927,6 +1049,7 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     rt_gl_aux_clear_pending_migrate(mut aux)
     aux.deferred_evict_bakes.clear()
     aux.pending_vanilla_aliases.clear()
+    rt_gl_aux_clear_mc_jar_cache(mut aux)
     gpu.HudFbo.invalidate(mut aux.hud_fbo)
     gpu.Batch3D.clear(mut aux.batch3d)
     aux.icon_atlas_bound = false
@@ -1001,6 +1124,7 @@ priv fn rt_gl_aux_invalidate_icons() needs { RtC } {
     rt_gl_aux_clear_pending_migrate(mut aux)
     aux.deferred_evict_bakes.clear()
     aux.pending_vanilla_aliases.clear()
+    rt_gl_aux_clear_mc_jar_cache(mut aux)
     gpu.IconBaker.clear_missing_cache(mut aux.icon_baker)
     aux.mmdl_dirty = true
     aux.icon_migrate_blocked = false
@@ -2553,6 +2677,32 @@ priv fn rt_gl_aux_resolve_pending_vanilla_aliases(mut aux: RtGlAux, mut ctx: ui.
     resolved
 }
 
+priv fn rt_gl_aux_requeue_pending_alias_targets(mut aux: RtGlAux, ctx: ui.UiContext) {
+    let n: u64 = aux.pending_vanilla_aliases.len()
+    if n == 0u64 || aux.pending_migrate_ready {
+        return
+    }
+    let seen: Set<u64> = Set.new<u64>()
+    let i: u64 = 0u64
+    while i < n {
+        let target_key: u64 = aux.pending_vanilla_aliases[i].1
+        i += 1u64
+        if target_key == 0u64 || !seen.insert(target_key) {
+            continue
+        }
+        let in_atlas: bool = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, target_key) is .Some(_)
+            || ui.lookup_item_icon_uv_layer(ctx, target_key) is .Some(_)
+            || ctx.icon_slots.lookup(target_key) is .Some(_)
+        if !in_atlas
+            && !gpu.IconBaker.queue_contains(aux.icon_baker, target_key)
+            && !rt_gl_aux_deferred_evict_contains(aux, target_key)
+            && !gpu.IconBaker.is_missing_cached(aux.icon_baker, target_key)
+        {
+            let _: bool = gpu.IconBaker.enqueue(mut aux.icon_baker, target_key, gpu.IconBakeJob.missing(0u32))
+        }
+    }
+}
+
 priv fn rt_gl_aux_try_alias_vanilla_icon_status(
     mut aux: RtGlAux,
     core: RuntimeCore,
@@ -2580,7 +2730,7 @@ priv fn rt_gl_aux_try_alias_vanilla_icon_status(
             vkey = rt_gl_aux_extract_vanilla_tex_key(bb.view_of())
         }
     }
-    if vkey == 0u64 {
+    if vkey == 0u64 || vkey == req_key {
         return .None
     }
     if rt_gl_aux_bind_vanilla_alias(mut aux, mut ctx, req_key, vkey, use_array) {
@@ -2589,14 +2739,20 @@ priv fn rt_gl_aux_try_alias_vanilla_icon_status(
     }
     if rt_gl_aux_record_pending_alias(mut aux, req_key, vkey) {
         let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, req_key)
-        if !gpu.IconBaker.queue_contains(aux.icon_baker, vkey)
+        let in_atlas: bool = gpu.ItemIconAtlas.get_entry(aux.icon_atlas, vkey) is .Some(_)
+            || ui.lookup_item_icon_uv_layer(ctx, vkey) is .Some(_)
+            || ctx.icon_slots.lookup(vkey) is .Some(_)
+        if !in_atlas
+            && !gpu.IconBaker.queue_contains(aux.icon_baker, vkey)
             && !rt_gl_aux_deferred_evict_contains(aux, vkey)
+            && !gpu.IconBaker.is_missing_cached(aux.icon_baker, vkey)
         {
             let _: bool = gpu.IconBaker.enqueue(mut aux.icon_baker, vkey, gpu.IconBakeJob.missing(0u32))
         }
         return .Pending
     }
-    .None
+    let _: bool = gpu.IconBaker.clear_missing_key(mut aux.icon_baker, req_key)
+    .Saturated
 }
 
 priv fn rt_gl_aux_try_alias_vanilla_icon(
@@ -2609,11 +2765,1424 @@ priv fn rt_gl_aux_try_alias_vanilla_icon(
     rt_gl_aux_try_alias_vanilla_icon_status(mut aux, core, mut ctx, req_key, use_array) == .Aliased
 }
 
+priv fn rt_icon_default_transform() -> RtIconTransform {
+    RtIconTransform {
+        rot: [0.0f32, 0.0f32, 0.0f32],
+        trans: [0.0f32, 0.0f32, 0.0f32],
+        scale: [1.0f32, 1.0f32, 1.0f32],
+    }
+}
+
+priv fn rt_icon_default_gui_block_transform() -> RtIconTransform {
+    // Matches vanilla `minecraft:block/block` GUI transform (shows up, east, and north).
+    RtIconTransform {
+        rot: [30.0f32, 225.0f32, 0.0f32],
+        trans: [0.0f32, 0.0f32, 0.0f32],
+        scale: [0.625f32, 0.625f32, 0.625f32],
+    }
+}
+
+priv fn rt_icon_empty_node() -> RtIconModelNode {
+    RtIconModelNode {
+        loader: "",
+        parent: "",
+        model_ref: "",
+        textures: Vec.new<RtIconTexPair>(),
+        has_elements: false,
+        elements: Vec.new<RtIconElem>(),
+        has_gui: false,
+        gui: rt_icon_default_transform(),
+        gui_idx: -1i32,
+        base_idx: -1i32,
+    }
+}
+
+priv fn rt_icon_tex_cache_new() -> RtIconTexCache {
+    RtIconTexCache {
+        hashes: Vec.new<u64>(),
+        ok: Vec.new<bool>(),
+        widths: Vec.new<u32>(),
+        heights: Vec.new<u32>(),
+        pixels: Vec.new<Vec<u8>>(),
+    }
+}
+
+priv fn rt_icon_strip_hash(raw: str) -> str {
+    let b: [u8] = raw
+    if b.len() > 0u64 && b[0u64] == '#' {
+        bytes_to_str(b[1u64..b.len()])
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn rt_icon_tex_put_absent(mut out: Vec<RtIconTexPair>, move key: str, move val: str) {
+    if key.len() == 0u64 || val.len() == 0u64 || out.len() >= RT_ICON_MODEL_MAX_TEXTURES {
+        return
+    }
+    let kb: [u8] = key
+    let i: u64 = 0u64
+    while i < out.len() {
+        let eb: [u8] = out[i].key
+        if std.bytes.eq(eb, kb) {
+            return
+        }
+        i += 1u64
+    }
+    out.push(RtIconTexPair { key: move key, val: move val })
+}
+
+priv fn rt_icon_tex_find(list: Vec<RtIconTexPair>, key: [u8]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < list.len() {
+        let eb: [u8] = list[i].key
+        if std.bytes.eq(eb, key) {
+            return .Some(list[i].val.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rt_icon_resolve_tex_var(textures: Vec<RtIconTexPair>, raw_ref: str) -> str {
+    let cur: str = raw_ref.clone()
+    let hops: u32 = 0u32
+    while hops < 8u32 {
+        let cb: [u8] = cur
+        if cb.len() == 0u64 {
+            return ""
+        }
+        if cb[0u64] != '#' {
+            return cur
+        }
+        if cb.len() == 1u64 {
+            return ""
+        }
+        let next_opt: Option<str> = rt_icon_tex_find(textures, cb[1u64..cb.len()])
+        match next_opt {
+            .Some(nv) => {
+                cur = move nv
+            }
+            .None => return "",
+        }
+        hops += 1u32
+    }
+    let fb: [u8] = cur
+    if fb.len() > 0u64 && fb[0u64] != '#' { cur } else { "" }
+}
+
+priv fn rt_icon_cur_f32(cur: std.json.Cursor) -> Option<f32> {
+    let v64: f64 = try { cur.as_f64()? } catch { std.json.Bad { .. } => return .None }
+    if !std.f64.is_finite(v64) {
+        return .None
+    }
+    let v32: f32 = v64.to_f32()
+    if std.f32.is_finite(v32) { .Some(v32) } else { .None }
+}
+
+priv fn rt_icon_cur_i64(cur: std.json.Cursor) -> Option<i64> {
+    try { .Some(cur.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn rt_icon_cur_bool(cur: std.json.Cursor) -> Option<bool> {
+    try { .Some(cur.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn rt_icon_cur_vec3(cur: std.json.Cursor) -> Option<[f32; 3]> {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(k is .Array) {
+        return .None
+    }
+    let it: std.json.Cursor = cur
+    let out: [f32; 3] = [0.0f32; 3]
+    let i: u64 = 0u64
+    loop {
+        let el: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(ec) = el else { break }
+        if i >= 3u64 {
+            return .None
+        }
+        let .Some(v) = rt_icon_cur_f32(ec) else { return .None }
+        out[i] = v
+        i += 1u64
+    }
+    if i == 3u64 { .Some(out) } else { .None }
+}
+
+priv fn rt_icon_cur_vec4(cur: std.json.Cursor) -> Option<[f32; 4]> {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(k is .Array) {
+        return .None
+    }
+    let it: std.json.Cursor = cur
+    let out: [f32; 4] = [0.0f32; 4]
+    let i: u64 = 0u64
+    loop {
+        let el: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(ec) = el else { break }
+        if i >= 4u64 {
+            return .None
+        }
+        let .Some(v) = rt_icon_cur_f32(ec) else { return .None }
+        out[i] = v
+        i += 1u64
+    }
+    if i == 4u64 { .Some(out) } else { .None }
+}
+
+priv fn rt_icon_parse_textures(cur: std.json.Cursor, mut out: Vec<RtIconTexPair>) {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if !(k is .Object) {
+        return
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        if out.len() >= RT_ICON_MODEL_MAX_TEXTURES {
+            break
+        }
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        let tk_raw: str = try { f.key_str()? } catch { std.json.Bad { .. } => continue }
+        let tk: str = rt_icon_strip_hash(tk_raw)
+        let tv: str = rt_gl_aux_read_json_tex_str(f.value)
+        if tk.len() > 0u64 && tv.len() > 0u64 {
+            rt_icon_tex_put_absent(mut out, move tk, move tv)
+        }
+    }
+}
+
+priv fn rt_icon_parse_display_gui(cur: std.json.Cursor) -> Option<RtIconTransform> {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) {
+        return .None
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if !f.key_eq("gui") {
+            continue
+        }
+        let gk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => return .None }
+        if !(gk is .Object) {
+            return .None
+        }
+        let out: RtIconTransform = rt_icon_default_transform()
+        let git: std.json.Cursor = f.value
+        loop {
+            let gf_opt: Option<std.json.Field> = try { git.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(gf) = gf_opt else { break }
+            if gf.key_eq("rotation") {
+                if rt_icon_cur_vec3(gf.value) is .Some(rv) {
+                    out.rot = rv
+                }
+            } else if gf.key_eq("translation") {
+                if rt_icon_cur_vec3(gf.value) is .Some(tv) {
+                    out.trans = [
+                        std.num.clamp<f32>(tv[0u64], -80.0f32, 80.0f32),
+                        std.num.clamp<f32>(tv[1u64], -80.0f32, 80.0f32),
+                        std.num.clamp<f32>(tv[2u64], -80.0f32, 80.0f32),
+                    ]
+                }
+            } else if gf.key_eq("scale") {
+                if rt_icon_cur_vec3(gf.value) is .Some(sv) {
+                    out.scale = [
+                        std.num.clamp<f32>(sv[0u64], -4.0f32, 4.0f32),
+                        std.num.clamp<f32>(sv[1u64], -4.0f32, 4.0f32),
+                        std.num.clamp<f32>(sv[2u64], -4.0f32, 4.0f32),
+                    ]
+                }
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn rt_icon_parse_elem_rot(cur: std.json.Cursor) -> Option<RtIconElemRot> {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) {
+        return .None
+    }
+    let origin: [f32; 3] = [0.0f32; 3]
+    let has_origin: bool = false
+    let axis: u8 = mesh.AXIS_Y
+    let has_axis: bool = false
+    let angle: f32 = 0.0f32
+    let has_angle: bool = false
+    let rescale: bool = false
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("origin") {
+            if rt_icon_cur_vec3(f.value) is .Some(ov) {
+                origin = ov
+                has_origin = true
+            }
+        } else if f.key_eq("axis") {
+            if rt_gl_aux_json_cur_str_opt(f.value) is .Some(ax) {
+                let axb: [u8] = ax
+                if std.bytes.eq(axb, "x") {
+                    axis = mesh.AXIS_X
+                    has_axis = true
+                } else if std.bytes.eq(axb, "y") {
+                    axis = mesh.AXIS_Y
+                    has_axis = true
+                } else if std.bytes.eq(axb, "z") {
+                    axis = mesh.AXIS_Z
+                    has_axis = true
+                }
+            }
+        } else if f.key_eq("angle") {
+            if rt_icon_cur_f32(f.value) is .Some(ang) {
+                if ang >= -360.0f32 && ang <= 360.0f32 {
+                    angle = ang
+                    has_angle = true
+                }
+            }
+        } else if f.key_eq("rescale") {
+            if rt_icon_cur_bool(f.value) is .Some(rs) {
+                rescale = rs
+            }
+        }
+    }
+    if has_origin && has_axis && has_angle {
+        .Some(RtIconElemRot { origin: origin, axis: axis, angle: angle, rescale: rescale })
+    } else {
+        .None
+    }
+}
+
+priv fn rt_icon_parse_elem_face(face_idx: u8, cur: std.json.Cursor) -> Option<RtIconElemFace> {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) {
+        return .None
+    }
+    let has_uv: bool = false
+    let uv: [f32; 4] = [0.0f32; 4]
+    let texture: str = ""
+    let rotation: u16 = 0u16
+    let tintindex: i16 = -1i16
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("uv") {
+            if rt_icon_cur_vec4(f.value) is .Some(uvv) {
+                uv = uvv
+                has_uv = true
+            }
+        } else if f.key_eq("texture") {
+            let ts: str = rt_gl_aux_read_json_tex_str(f.value)
+            if ts.len() > 0u64 {
+                texture = move ts
+            }
+        } else if f.key_eq("rotation") {
+            if rt_icon_cur_i64(f.value) is .Some(rv) {
+                if rv == 0i64 || rv == 90i64 || rv == 180i64 || rv == 270i64 {
+                    rotation = rv.to_u16()
+                }
+            }
+        } else if f.key_eq("tintindex") {
+            if rt_icon_cur_i64(f.value) is .Some(ti) {
+                if ti >= std.i16.MIN.to_i64() && ti <= std.i16.MAX.to_i64() {
+                    tintindex = ti.to_i16()
+                }
+            }
+        }
+    }
+    let tb: [u8] = texture
+    if tb.len() == 0u64 || (tb.len() == 1u64 && tb[0u64] == '#') {
+        return .None
+    }
+    .Some(RtIconElemFace {
+        face: face_idx,
+        has_uv: has_uv,
+        uv: uv,
+        texture: move texture,
+        rotation: rotation,
+        tintindex: tintindex,
+    })
+}
+
+priv fn rt_icon_parse_elements(cur: std.json.Cursor, mut out: Vec<RtIconElem>) {
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return }
+    if !(k is .Array) {
+        return
+    }
+    let it: std.json.Cursor = cur
+    loop {
+        if out.len() >= RT_ICON_MODEL_MAX_ELEMENTS {
+            break
+        }
+        let el_opt: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => break }
+        let .Some(ec) = el_opt else { break }
+        let ek: std.json.Kind = try { ec.kind()? } catch { std.json.Bad { .. } => continue }
+        if !(ek is .Object) {
+            continue
+        }
+        let from_v: [f32; 3] = [0.0f32; 3]
+        let to_v: [f32; 3] = [0.0f32; 3]
+        let has_from: bool = false
+        let has_to: bool = false
+        let rot: Option<RtIconElemRot> = .None
+        let shade: bool = true
+        let faces: Vec<RtIconElemFace> = Vec.new<RtIconElemFace>()
+        let eit: std.json.Cursor = ec
+        loop {
+            let ef_opt: Option<std.json.Field> = try { eit.next_field()? } catch { std.json.Bad { .. } => break }
+            let .Some(ef) = ef_opt else { break }
+            if ef.key_eq("from") {
+                if rt_icon_cur_vec3(ef.value) is .Some(fv) {
+                    from_v = fv
+                    has_from = true
+                }
+            } else if ef.key_eq("to") {
+                if rt_icon_cur_vec3(ef.value) is .Some(tv) {
+                    to_v = tv
+                    has_to = true
+                }
+            } else if ef.key_eq("rotation") {
+                rot = rt_icon_parse_elem_rot(ef.value)
+            } else if ef.key_eq("shade") {
+                if rt_icon_cur_bool(ef.value) is .Some(sh) {
+                    shade = sh
+                }
+            } else if ef.key_eq("faces") {
+                let fk: std.json.Kind = try { ef.value.kind()? } catch { std.json.Bad { .. } => continue }
+                if !(fk is .Object) {
+                    continue
+                }
+                let fit: std.json.Cursor = ef.value
+                loop {
+                    let ff_opt: Option<std.json.Field> = try { fit.next_field()? } catch { std.json.Bad { .. } => break }
+                    let .Some(ff) = ff_opt else { break }
+                    let fname: str = try { ff.key_str()? } catch { std.json.Bad { .. } => continue }
+                    let .Some(fidx) = mesh.face_from_name(fname) else { continue }
+                    if rt_icon_parse_elem_face(fidx, ff.value) is .Some(pf) {
+                        faces.push(move pf)
+                    }
+                }
+            }
+        }
+        if has_from && has_to && faces.len() > 0u64 {
+            out.push(RtIconElem {
+                from: from_v,
+                to: to_v,
+                rotation: rot,
+                shade: shade,
+                faces: move faces,
+            })
+        }
+    }
+}
+
+priv fn rt_icon_parse_model_node(
+    cur: std.json.Cursor,
+    depth: u32,
+    mut arena: Vec<RtIconModelNode>,
+) -> i32 {
+    if depth > RT_ICON_MODEL_MAX_JSON_DEPTH || arena.len() >= RT_ICON_MODEL_MAX_NODES {
+        return -1i32
+    }
+    let k: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return -1i32 }
+    if k is .Str {
+        let .Some(sv) = rt_gl_aux_json_cur_str_opt(cur) else { return -1i32 }
+        if sv.len() == 0u64 {
+            return -1i32
+        }
+        let slot: u64 = arena.len()
+        let node: RtIconModelNode = rt_icon_empty_node()
+        node.parent = move sv
+        arena.push(move node)
+        return slot.to_i32()
+    }
+    if !(k is .Object) {
+        return -1i32
+    }
+    let slot: u64 = arena.len()
+    arena.push(rt_icon_empty_node())
+    let node: RtIconModelNode = rt_icon_empty_node()
+    let it: std.json.Cursor = cur
+    loop {
+        let f_opt: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => break }
+        let .Some(f) = f_opt else { break }
+        if f.key_eq("loader") {
+            if rt_gl_aux_json_cur_str_opt(f.value) is .Some(sv) {
+                node.loader = move sv
+            }
+        } else if f.key_eq("parent") {
+            if rt_gl_aux_json_cur_str_opt(f.value) is .Some(sv) {
+                node.parent = move sv
+            }
+        } else if f.key_eq("model") {
+            if rt_gl_aux_json_cur_str_opt(f.value) is .Some(sv) {
+                node.model_ref = move sv
+            }
+        } else if f.key_eq("textures") {
+            rt_icon_parse_textures(f.value, mut node.textures)
+        } else if f.key_eq("elements") {
+            let ek: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+            if ek is .Array {
+                node.elements.clear()
+                rt_icon_parse_elements(f.value, mut node.elements)
+                node.has_elements = node.elements.len() > 0u64
+            }
+        } else if f.key_eq("display") {
+            if rt_icon_parse_display_gui(f.value) is .Some(gx) {
+                node.has_gui = true
+                node.gui = gx
+            }
+        } else if f.key_eq("perspectives") {
+            let pk: std.json.Kind = try { f.value.kind()? } catch { std.json.Bad { .. } => continue }
+            if pk is .Object {
+                let pit: std.json.Cursor = f.value
+                loop {
+                    let pf_opt: Option<std.json.Field> = try { pit.next_field()? } catch { std.json.Bad { .. } => break }
+                    let .Some(pf) = pf_opt else { break }
+                    if pf.key_eq("gui") {
+                        node.gui_idx = rt_icon_parse_model_node(pf.value, depth + 1u32, mut arena)
+                    }
+                }
+            }
+        } else if f.key_eq("base") {
+            node.base_idx = rt_icon_parse_model_node(f.value, depth + 1u32, mut arena)
+        }
+    }
+    arena[slot] = move node
+    slot.to_i32()
+}
+
+priv fn rt_icon_clone_elems(src: Vec<RtIconElem>) -> Vec<RtIconElem> {
+    let out: Vec<RtIconElem> = Vec.with_capacity<RtIconElem>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        let faces: Vec<RtIconElemFace> = Vec.with_capacity<RtIconElemFace>(src[i].faces.len())
+        let fi: u64 = 0u64
+        while fi < src[i].faces.len() {
+            faces.push(RtIconElemFace {
+                face: src[i].faces[fi].face,
+                has_uv: src[i].faces[fi].has_uv,
+                uv: src[i].faces[fi].uv,
+                texture: src[i].faces[fi].texture.clone(),
+                rotation: src[i].faces[fi].rotation,
+                tintindex: src[i].faces[fi].tintindex,
+            })
+            fi += 1u64
+        }
+        out.push(RtIconElem {
+            from: src[i].from,
+            to: src[i].to,
+            rotation: src[i].rotation,
+            shade: src[i].shade,
+            faces: move faces,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn rt_icon_clone_rich(src: RtIconResolvedRich) -> RtIconResolvedRich {
+    let tex: Vec<RtIconTexPair> = Vec.with_capacity<RtIconTexPair>(src.textures.len())
+    let i: u64 = 0u64
+    while i < src.textures.len() {
+        tex.push(RtIconTexPair { key: src.textures[i].key.clone(), val: src.textures[i].val.clone() })
+        i += 1u64
+    }
+    RtIconResolvedRich {
+        textures: move tex,
+        has_elements: src.has_elements,
+        elements: rt_icon_clone_elems(src.elements),
+        has_gui: src.has_gui,
+        gui: src.gui,
+        is_block: src.is_block,
+        block_kind: src.block_kind,
+        used_sep: src.used_sep,
+    }
+}
+
+priv fn rt_icon_clone_u64_vec(src: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity<u64>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn rt_icon_u64_vec_contains(v: Vec<u64>, x: u64) -> bool {
+    let i: u64 = 0u64
+    while i < v.len() {
+        if v[i] == x {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn rt_icon_is_sep_loader(loader: str) -> bool {
+    let lb: [u8] = loader
+    lb.len() == 0u64
+        || std.bytes.eq(lb, "neoforge:separate_transforms")
+        || std.bytes.eq(lb, "forge:separate_transforms")
+        || std.bytes.eq(lb, "forge:separate-perspective")
+}
+
+priv fn rt_icon_is_flat_item_parent(ref_id: str) -> bool {
+    let rb: [u8] = ref_id
+    std.bytes.eq(rb, "item/generated")
+        || std.bytes.eq(rb, "minecraft:item/generated")
+        || std.bytes.eq(rb, "item/handheld")
+        || std.bytes.eq(rb, "minecraft:item/handheld")
+        || std.bytes.eq(rb, "item/handheld_rod")
+        || std.bytes.eq(rb, "minecraft:item/handheld_rod")
+}
+
+priv fn rt_icon_kind_is_fluid_or_chem(k: gpu.IconEntryKind) -> bool {
+    match k {
+        .Fluid => true,
+        .ChemGas => true,
+        .ChemInfuse => true,
+        .ChemPigment => true,
+        .ChemSlurry => true,
+        _ => false,
+    }
+}
+
+priv fn rt_gl_aux_ensure_mc_jar_loaded(mut aux: RtGlAux, core: RuntimeCore) needs { std.sys.Fs } {
+    if core.mc_jar_path.len() == 0u64 {
+        return
+    }
+    let cur_b: [u8] = core.mc_jar_path
+    let loaded_b: [u8] = aux.mc_jar_loaded_path
+    if aux.mc_jar_loaded && std.bytes.eq(cur_b, loaded_b) {
+        return
+    }
+    rt_gl_aux_clear_mc_jar_cache(mut aux)
+    aux.mc_jar_loaded = true
+    aux.mc_jar_loaded_path = core.mc_jar_path.clone()
+    let jar_data: std.bytes.Bytes = try {
+        std.sys.Fs.read_regular_bounded(core.mc_jar_path, RT_MC_JAR_MAX_BYTES)?
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+    let raw: [u8] = jar_data.view_of()
+    if raw.len() == 0u64 {
+        return
+    }
+    let arch_res: Result<zip.ZipArchive, zip.ZipError> =
+        try zip.open_zip(raw, RT_MC_JAR_MAX_ZIP_ENTRIES, RT_MC_JAR_MAX_ZIP_UNCOMP)
+    let arch: zip.ZipArchive = match arch_res {
+        .Ok { value } => move value,
+        .Err { .. } => return,
+    }
+    let idx_res: Result<zip.ZipIndex, zip.ZipError> = try zip.ZipIndex.build(raw, arch, false)
+    let idx: zip.ZipIndex = match idx_res {
+        .Ok { value } => move value,
+        .Err { .. } => return,
+    }
+    aux.mc_jar_raw = move jar_data
+    aux.mc_jar_arch = .Some(move arch)
+    aux.mc_jar_idx = move idx
+}
+
+priv fn rt_gl_aux_copy_mc_jar_tex(mut aux: RtGlAux, core: RuntimeCore, tex_path: str) -> Option<Vec<u8>> needs {
+    std.sys.Fs,
+} {
+    let tb: [u8] = tex_path
+    if core.mc_jar_path.len() == 0u64 || !rt_bytes_starts_with(tb, 0u64, "assets/minecraft/textures/") {
+        return .None
+    }
+    rt_gl_aux_ensure_mc_jar_loaded(mut aux, core)
+    let arch_opt: Option<zip.ZipArchive> =
+        std.mem.replace<Option<zip.ZipArchive>>(mut aux.mc_jar_arch, .None)
+    let .Some(arch) = arch_opt else {
+        return .None
+    }
+    let raw: [u8] = aux.mc_jar_raw.view_of()
+    let found: Option<u64> = zip.ZipIndex.find(aux.mc_jar_idx, raw, arch, tex_path)
+    if found is .None && rt_bytes_starts_with(tb, 0u64, "assets/minecraft/textures/block/") {
+        let suf: str = bytes_to_str(tb[32u64..tb.len()])
+        found = zip.ZipIndex.find(aux.mc_jar_idx, raw, arch, "assets/minecraft/textures/blocks/${suf}")
+    } else if found is .None && rt_bytes_starts_with(tb, 0u64, "assets/minecraft/textures/item/") {
+        let suf: str = bytes_to_str(tb[31u64..tb.len()])
+        found = zip.ZipIndex.find(aux.mc_jar_idx, raw, arch, "assets/minecraft/textures/items/${suf}")
+    }
+    let out: Option<Vec<u8>> = match found {
+        .Some(ei) => {
+            let entry: zip.ZipEntry = arch.entries[ei]
+            if !entry.is_dir
+                && !entry.is_symlink
+                && entry.uncomp_size > 0u64
+                && entry.uncomp_size <= RT_MC_JAR_MAX_PNG_BYTES
+            {
+                let res: Result<Vec<u8>, zip.ZipError> =
+                    try zip.read_entry(raw, entry, RT_MC_JAR_MAX_PNG_BYTES, RT_MC_JAR_MAX_ZIP_RATIO)
+                match res {
+                    .Ok { value } => .Some(move value),
+                    .Err { .. } => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+    aux.mc_jar_arch = .Some(move arch)
+    out
+}
+
+priv fn rt_icon_load_tex_png(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    tex_path: str,
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Fs } {
+    if tex_path.len() == 0u64 {
+        return .None
+    }
+    let ph: u64 = prim.id_hash_full(tex_path)
+    if ph != 0u64 {
+        if rt_gl_aux_copy_vfs_asset(core, ph) is .Some(vb) {
+            return .Some(move vb)
+        }
+    }
+    rt_gl_aux_copy_mc_jar_tex(mut aux, core, tex_path)
+}
+
+priv fn rt_icon_load_decoded_tex(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    tex_path: str,
+    mut cache: RtIconTexCache,
+) -> Option<u64> needs { sys.SysC, std.sys.Fs } {
+    if tex_path.len() == 0u64 {
+        return .None
+    }
+    let ph: u64 = prim.id_hash_full(tex_path)
+    if ph == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < cache.hashes.len() {
+        if cache.hashes[i] == ph {
+            return if cache.ok[i] { .Some(i) } else { .None }
+        }
+        i += 1u64
+    }
+    let idx: u64 = cache.hashes.len()
+    if idx >= RT_ICON_MODEL_MAX_TEXTURES {
+        return .None
+    }
+    if rt_icon_load_tex_png(mut aux, core, tex_path) is .Some(png) {
+        if gpu.icon_decode_png_frame0(png.view_of()) is .Some(img) {
+            cache.hashes.push(ph)
+            cache.ok.push(true)
+            cache.widths.push(img.width)
+            cache.heights.push(img.height)
+            cache.pixels.push(move img.pixels)
+            return .Some(idx)
+        }
+    }
+    cache.hashes.push(ph)
+    cache.ok.push(false)
+    cache.widths.push(0u32)
+    cache.heights.push(0u32)
+    cache.pixels.push(Vec.new<u8>())
+    .None
+}
+
+priv fn rt_icon_default_face_uv(from_v: [f32; 3], to_v: [f32; 3], face: u8) -> [f32; 4] {
+    if face == mesh.FACE_DOWN {
+        [from_v[0u64], 16.0f32 - to_v[2u64], to_v[0u64], 16.0f32 - from_v[2u64]]
+    } else if face == mesh.FACE_UP {
+        [from_v[0u64], from_v[2u64], to_v[0u64], to_v[2u64]]
+    } else if face == mesh.FACE_NORTH {
+        [16.0f32 - to_v[0u64], 16.0f32 - to_v[1u64], 16.0f32 - from_v[0u64], 16.0f32 - from_v[1u64]]
+    } else if face == mesh.FACE_SOUTH {
+        [from_v[0u64], 16.0f32 - to_v[1u64], to_v[0u64], 16.0f32 - from_v[1u64]]
+    } else if face == mesh.FACE_WEST {
+        [from_v[2u64], 16.0f32 - to_v[1u64], to_v[2u64], 16.0f32 - from_v[1u64]]
+    } else {
+        [16.0f32 - to_v[2u64], 16.0f32 - to_v[1u64], 16.0f32 - from_v[2u64], 16.0f32 - from_v[1u64]]
+    }
+}
+
+priv fn rt_icon_face_corners(from_v: [f32; 3], to_v: [f32; 3], face: u8) -> [math.V3; 4] {
+    let inv16: f32 = 1.0f32 / 16.0f32
+    let x0: f32 = std.num.min<f32>(from_v[0u64], to_v[0u64]) * inv16
+    let x1: f32 = std.num.max<f32>(from_v[0u64], to_v[0u64]) * inv16
+    let y0: f32 = std.num.min<f32>(from_v[1u64], to_v[1u64]) * inv16
+    let y1: f32 = std.num.max<f32>(from_v[1u64], to_v[1u64]) * inv16
+    let z0: f32 = std.num.min<f32>(from_v[2u64], to_v[2u64]) * inv16
+    let z1: f32 = std.num.max<f32>(from_v[2u64], to_v[2u64]) * inv16
+    // Outward CCW winding when viewed from outside: [TL, BL, BR, TR].
+    if face == mesh.FACE_DOWN {
+        [math.v3(x0, y0, z1), math.v3(x0, y0, z0), math.v3(x1, y0, z0), math.v3(x1, y0, z1)]
+    } else if face == mesh.FACE_UP {
+        [math.v3(x0, y1, z0), math.v3(x0, y1, z1), math.v3(x1, y1, z1), math.v3(x1, y1, z0)]
+    } else if face == mesh.FACE_NORTH {
+        [math.v3(x1, y1, z0), math.v3(x1, y0, z0), math.v3(x0, y0, z0), math.v3(x0, y1, z0)]
+    } else if face == mesh.FACE_SOUTH {
+        [math.v3(x0, y1, z1), math.v3(x0, y0, z1), math.v3(x1, y0, z1), math.v3(x1, y1, z1)]
+    } else if face == mesh.FACE_WEST {
+        [math.v3(x0, y1, z0), math.v3(x0, y0, z0), math.v3(x0, y0, z1), math.v3(x0, y1, z1)]
+    } else {
+        [math.v3(x1, y1, z1), math.v3(x1, y0, z1), math.v3(x1, y0, z0), math.v3(x1, y1, z0)]
+    }
+}
+
+priv fn rt_icon_edge2d(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+priv fn rt_icon_mul_u8(a: u8, b: u32) -> u8 {
+    ((a.to_u32() * b + 127u32) / 255u32).to_u8()
+}
+
+priv fn rt_icon_shade_u8(ch: u8, shade: f32) -> u8 {
+    let sc: f32 = std.num.clamp<f32>(ch.to_f32() * shade, 0.0f32, 255.0f32)
+    std.f32.floor(sc + 0.5f32).to_u8()
+}
+
+priv fn rt_icon_rasterize_tri(
+    tri: RtIconTri,
+    src_px: [u8],
+    src_w: u32,
+    src_h: u32,
+    dp: u64,
+    mut z_buf: [f32],
+    mut out_rgba: [u8],
+) -> u64 {
+    if src_w == 0u32 || src_h == 0u32 || dp == 0u64 {
+        return 0u64
+    }
+    let x0: f32 = tri.x0
+    let y0: f32 = tri.y0
+    let z0: f32 = tri.z0
+    let u0: f32 = tri.u0
+    let v0: f32 = tri.v0
+    let x1: f32 = if tri.flip_winding { tri.x2 } else { tri.x1 }
+    let y1: f32 = if tri.flip_winding { tri.y2 } else { tri.y1 }
+    let z1: f32 = if tri.flip_winding { tri.z2 } else { tri.z1 }
+    let u1: f32 = if tri.flip_winding { tri.u2 } else { tri.u1 }
+    let v1: f32 = if tri.flip_winding { tri.v2 } else { tri.v1 }
+    let x2: f32 = if tri.flip_winding { tri.x1 } else { tri.x2 }
+    let y2: f32 = if tri.flip_winding { tri.y1 } else { tri.y2 }
+    let z2: f32 = if tri.flip_winding { tri.z1 } else { tri.z2 }
+    let u2: f32 = if tri.flip_winding { tri.u1 } else { tri.u2 }
+    let v2: f32 = if tri.flip_winding { tri.v1 } else { tri.v2 }
+
+    let area: f32 = rt_icon_edge2d(x0, y0, x1, y1, x2, y2)
+    if !std.f32.is_finite(area) || area <= 1.0e-7f32 {
+        return 0u64
+    }
+    let min_nx: f32 = std.num.min<f32>(x0, std.num.min<f32>(x1, x2))
+    let max_nx: f32 = std.num.max<f32>(x0, std.num.max<f32>(x1, x2))
+    let min_ny: f32 = std.num.min<f32>(y0, std.num.min<f32>(y1, y2))
+    let max_ny: f32 = std.num.max<f32>(y0, std.num.max<f32>(y1, y2))
+    if max_nx < -1.0f32 || min_nx > 1.0f32 || max_ny < -1.0f32 || min_ny > 1.0f32 {
+        return 0u64
+    }
+    let dp_f: f32 = dp.to_f32()
+    let half: f32 = dp_f * 0.5f32
+    let inv_half: f32 = 2.0f32 / dp_f
+    let ix0: u64 = std.num.clamp<f32>(std.f32.floor((min_nx + 1.0f32) * half) - 1.0f32, 0.0f32, dp_f).to_u64()
+    let ix1: u64 = std.num.clamp<f32>(std.f32.ceil((max_nx + 1.0f32) * half) + 1.0f32, 0.0f32, dp_f).to_u64()
+    let iy0: u64 = std.num.clamp<f32>(std.f32.floor((1.0f32 - max_ny) * half) - 1.0f32, 0.0f32, dp_f).to_u64()
+    let iy1: u64 = std.num.clamp<f32>(std.f32.ceil((1.0f32 - min_ny) * half) + 1.0f32, 0.0f32, dp_f).to_u64()
+
+    let inv_area: f32 = 1.0f32 / area
+    let eps: f32 = -1.0e-4f32 * area
+    let wu: u64 = src_w.to_u64()
+    let hu: u64 = src_h.to_u64()
+    let wf: f32 = src_w.to_f32()
+    let hf: f32 = src_h.to_f32()
+    let tr: u32 = (tri.tint_rgba >> 24u32) & 0xFFu32
+    let tg: u32 = (tri.tint_rgba >> 16u32) & 0xFFu32
+    let tb: u32 = (tri.tint_rgba >> 8u32) & 0xFFu32
+    let ta: u32 = tri.tint_rgba & 0xFFu32
+    let drawn: u64 = 0u64
+
+    let iy: u64 = iy0
+    while iy < iy1 {
+        let ndc_y: f32 = 1.0f32 - (iy.to_f32() + 0.5f32) * inv_half
+        let row_pi: u64 = iy * dp
+        let ix: u64 = ix0
+        while ix < ix1 {
+            let ndc_x: f32 = -1.0f32 + (ix.to_f32() + 0.5f32) * inv_half
+            let e0: f32 = rt_icon_edge2d(x1, y1, x2, y2, ndc_x, ndc_y)
+            let e1: f32 = rt_icon_edge2d(x2, y2, x0, y0, ndc_x, ndc_y)
+            let e2: f32 = rt_icon_edge2d(x0, y0, x1, y1, ndc_x, ndc_y)
+            if e0 >= eps && e1 >= eps && e2 >= eps {
+                let z: f32 = (e0 * z0 + e1 * z1 + e2 * z2) * inv_area
+                let pi: u64 = row_pi + ix
+                if z >= -1.0f32 && z <= 1.0f32 && z <= z_buf[pi] {
+                    let u: f32 = std.num.clamp<f32>((e0 * u0 + e1 * u1 + e2 * u2) * inv_area, 0.0f32, 0.99999994f32)
+                    let v: f32 = std.num.clamp<f32>((e0 * v0 + e1 * v1 + e2 * v2) * inv_area, 0.0f32, 0.99999994f32)
+                    let sx: u64 = std.num.clamp<f32>(std.f32.floor(u * wf), 0.0f32, (wu - 1u64).to_f32()).to_u64()
+                    let sy: u64 = std.num.clamp<f32>(std.f32.floor(v * hf), 0.0f32, (hu - 1u64).to_f32()).to_u64()
+                    let soff: u64 = (sy * wu + sx) * 4u64
+                    let sr: u8 = src_px[soff + 0u64]
+                    let sg: u8 = src_px[soff + 1u64]
+                    let sb: u8 = src_px[soff + 2u64]
+                    let sa: u8 = src_px[soff + 3u64]
+                    if tri.apply_tint {
+                        sr = rt_icon_mul_u8(sr, tr)
+                        sg = rt_icon_mul_u8(sg, tg)
+                        sb = rt_icon_mul_u8(sb, tb)
+                        sa = rt_icon_mul_u8(sa, ta)
+                    }
+                    if sa >= gpu.ICON_SPRITE_ALPHA_CUTOUT {
+                        z_buf[pi] = z
+                        let doff: u64 = pi * 4u64
+                        out_rgba[doff + 0u64] = rt_icon_shade_u8(sr, tri.shade)
+                        out_rgba[doff + 1u64] = rt_icon_shade_u8(sg, tri.shade)
+                        out_rgba[doff + 2u64] = rt_icon_shade_u8(sb, tri.shade)
+                        out_rgba[doff + 3u64] = sa
+                        drawn += 1u64
+                    }
+                }
+            }
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    drawn
+}
+
+priv fn rt_icon_rasterize_elements(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    acc: RtIconResolvedRich,
+    tint_rgba: u32,
+    rtp: u32,
+    mut cache: RtIconTexCache,
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Fs } {
+    if acc.elements.len() == 0u64 || rtp == 0u32 {
+        return .None
+    }
+    let gx: RtIconTransform = if acc.has_gui { acc.gui } else { rt_icon_default_gui_block_transform() }
+    if gx.scale[0u64] == 0.0f32 || gx.scale[1u64] == 0.0f32 || gx.scale[2u64] == 0.0f32 {
+        return .None
+    }
+    let t_center: math.M4 = math.m4_translate(math.v3(-0.5f32, -0.5f32, -0.5f32))
+    let sc_m: math.M4 = math.m4_scale(math.v3(gx.scale[0u64], gx.scale[1u64], gx.scale[2u64]))
+    let rz_m: math.M4 = math.m4_rotate_z(gx.rot[2u64] * math.DEG_TO_RAD)
+    let ry_m: math.M4 = math.m4_rotate_y(gx.rot[1u64] * math.DEG_TO_RAD)
+    let rx_m: math.M4 = math.m4_rotate_x(gx.rot[0u64] * math.DEG_TO_RAD)
+    let rot_m: math.M4 = math.m4_mul(rx_m, math.m4_mul(ry_m, rz_m))
+    let tr_m: math.M4 = math.m4_translate(
+        math.v3(gx.trans[0u64] / 16.0f32, gx.trans[1u64] / 16.0f32, gx.trans[2u64] / 16.0f32),
+    )
+    let ortho_m: math.M4 = math.m4_ortho(-0.5f32, 0.5f32, -0.5f32, 0.5f32, -16.0f32, 16.0f32)
+    let mvp: math.M4 = math.m4_mul(ortho_m, math.m4_mul(tr_m, math.m4_mul(rot_m, math.m4_mul(sc_m, t_center))))
+    let flip_winding: bool = (gx.scale[0u64] * gx.scale[1u64] * gx.scale[2u64]) < 0.0f32
+
+    let dp: u64 = rtp.to_u64()
+    let z_buf: Vec<f32> = Vec.filled<f32>(dp * dp, 2.0f32)
+    let out_rgba: Vec<u8> = Vec.filled<u8>(dp * dp * 4u64, 0u8)
+    let norm_tint: u32 = if tint_rgba == 0u32 { 0xFFFF_FFFFu32 } else { tint_rgba }
+    let inv16: f32 = 1.0f32 / 16.0f32
+    let drawn_total: u64 = 0u64
+
+    let ei: u64 = 0u64
+    while ei < acc.elements.len() {
+        let has_erot: bool = false
+        let erot_origin: math.V3 = math.v3(0.0f32, 0.0f32, 0.0f32)
+        let erot_mat: math.M4 = math.m4_identity()
+        let erot_scale: math.V3 = math.v3(1.0f32, 1.0f32, 1.0f32)
+        if acc.elements[ei].rotation is .Some(er) {
+            has_erot = true
+            erot_origin = math.v3(er.origin[0u64] * inv16, er.origin[1u64] * inv16, er.origin[2u64] * inv16)
+            let rad: f32 = er.angle * math.DEG_TO_RAD
+            erot_mat = if er.axis == mesh.AXIS_X {
+                math.m4_rotate_x(rad)
+            } else if er.axis == mesh.AXIS_Y {
+                math.m4_rotate_y(rad)
+            } else {
+                math.m4_rotate_z(rad)
+            }
+            if er.rescale {
+                let ac: f32 = std.f32.abs(std.f32.cos(rad))
+                let sc: f32 = if ac > 1.0e-4f32 { 1.0f32 / ac } else { 1.0f32 }
+                if er.axis == mesh.AXIS_X {
+                    erot_scale = math.v3(1.0f32, sc, sc)
+                } else if er.axis == mesh.AXIS_Y {
+                    erot_scale = math.v3(sc, 1.0f32, sc)
+                } else {
+                    erot_scale = math.v3(sc, sc, 1.0f32)
+                }
+            }
+        }
+        let fi: u64 = 0u64
+        while fi < acc.elements[ei].faces.len() {
+            let f_idx: u8 = acc.elements[ei].faces[fi].face
+            let raw_tex: str = acc.elements[ei].faces[fi].texture.clone()
+            let has_uv: bool = acc.elements[ei].faces[fi].has_uv
+            let uv_explicit: [f32; 4] = acc.elements[ei].faces[fi].uv
+            let uv_rot_steps: u64 = (acc.elements[ei].faces[fi].rotation / 90u16).to_u64() % 4u64
+            let tint_idx: i16 = acc.elements[ei].faces[fi].tintindex
+            fi += 1u64
+
+            let concrete: str = rt_icon_resolve_tex_var(acc.textures, raw_tex)
+            let tex_path: str = gpu.icon_res_loc_to_texture_path(concrete)
+            let .Some(ti) = rt_icon_load_decoded_tex(mut aux, core, tex_path, mut cache) else {
+                continue
+            }
+            let uv_rect: [f32; 4] = if has_uv {
+                uv_explicit
+            } else {
+                rt_icon_default_face_uv(acc.elements[ei].from, acc.elements[ei].to, f_idx)
+            }
+            let ru: [f32; 4] = [
+                uv_rect[0u64] * inv16,
+                uv_rect[0u64] * inv16,
+                uv_rect[2u64] * inv16,
+                uv_rect[2u64] * inv16,
+            ]
+            let rv: [f32; 4] = [
+                uv_rect[1u64] * inv16,
+                uv_rect[3u64] * inv16,
+                uv_rect[3u64] * inv16,
+                uv_rect[1u64] * inv16,
+            ]
+            let corners: [math.V3; 4] = rt_icon_face_corners(acc.elements[ei].from, acc.elements[ei].to, f_idx)
+            let n: math.V3 = mesh.face_normal(f_idx)
+            if has_erot {
+                let ci: u64 = 0u64
+                while ci < 4u64 {
+                    let rel: math.V3 = math.v3_sub(corners[ci], erot_origin)
+                    let scaled: math.V3 = math.v3(rel.x * erot_scale.x, rel.y * erot_scale.y, rel.z * erot_scale.z)
+                    let r4: math.V4 = math.m4_mul_v4(erot_mat, math.v4(scaled.x, scaled.y, scaled.z, 0.0f32))
+                    corners[ci] = math.v3_add(math.v3(r4.x, r4.y, r4.z), erot_origin)
+                    ci += 1u64
+                }
+                let nr4: math.V4 = math.m4_mul_v4(erot_mat, math.v4(n.x, n.y, n.z, 0.0f32))
+                n = math.v3_norm(math.v3(nr4.x, nr4.y, nr4.z))
+            }
+            let px: [f32; 4] = [0.0f32; 4]
+            let py: [f32; 4] = [0.0f32; 4]
+            let pz: [f32; 4] = [0.0f32; 4]
+            let pi_c: u64 = 0u64
+            while pi_c < 4u64 {
+                let p4: math.V4 = math.m4_mul_v4(
+                    mvp,
+                    math.v4(corners[pi_c].x, corners[pi_c].y, corners[pi_c].z, 1.0f32),
+                )
+                px[pi_c] = p4.x
+                py[pi_c] = p4.y
+                pz[pi_c] = p4.z
+                pi_c += 1u64
+            }
+            let shade: f32 = if acc.elements[ei].shade {
+                gpu.icon_normal_shade(n.x, n.y, n.z)
+            } else {
+                1.0f32
+            }
+            let apply_tint: bool = tint_idx >= 0i16 && norm_tint != 0xFFFF_FFFFu32
+            let i0: u64 = (0u64 + uv_rot_steps) % 4u64
+            let i1: u64 = (1u64 + uv_rot_steps) % 4u64
+            let i2: u64 = (2u64 + uv_rot_steps) % 4u64
+            let i3: u64 = (3u64 + uv_rot_steps) % 4u64
+            let t0: RtIconTri = RtIconTri {
+                x0: px[0u64], y0: py[0u64], z0: pz[0u64], u0: ru[i0], v0: rv[i0],
+                x1: px[1u64], y1: py[1u64], z1: pz[1u64], u1: ru[i1], v1: rv[i1],
+                x2: px[2u64], y2: py[2u64], z2: pz[2u64], u2: ru[i2], v2: rv[i2],
+                shade: shade, tint_rgba: norm_tint, apply_tint: apply_tint, flip_winding: flip_winding,
+            }
+            let t1: RtIconTri = RtIconTri {
+                x0: px[0u64], y0: py[0u64], z0: pz[0u64], u0: ru[i0], v0: rv[i0],
+                x1: px[2u64], y1: py[2u64], z1: pz[2u64], u1: ru[i2], v1: rv[i2],
+                x2: px[3u64], y2: py[3u64], z2: pz[3u64], u2: ru[i3], v2: rv[i3],
+                shade: shade, tint_rgba: norm_tint, apply_tint: apply_tint, flip_winding: flip_winding,
+            }
+            let sw: u32 = cache.widths[ti]
+            let sh: u32 = cache.heights[ti]
+            drawn_total += rt_icon_rasterize_tri(t0, cache.pixels[ti].view_of(), sw, sh, dp, mut z_buf.view_of_mut(), mut out_rgba.view_of_mut())
+            drawn_total += rt_icon_rasterize_tri(t1, cache.pixels[ti].view_of(), sw, sh, dp, mut z_buf.view_of_mut(), mut out_rgba.view_of_mut())
+        }
+        ei += 1u64
+    }
+    if drawn_total > 0u64 { .Some(move out_rgba) } else { .None }
+}
+
+priv fn rt_icon_resolve_key_png(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    textures: Vec<RtIconTexPair>,
+    key: str,
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Fs } {
+    let kb: [u8] = key
+    let .Some(raw_val) = rt_icon_tex_find(textures, kb) else {
+        return .None
+    }
+    let concrete: str = rt_icon_resolve_tex_var(textures, raw_val)
+    let tp: str = gpu.icon_res_loc_to_texture_path(concrete)
+    rt_icon_load_tex_png(mut aux, core, tp)
+}
+
+priv fn rt_icon_pick_first_key_png(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    textures: Vec<RtIconTexPair>,
+    keys: [str],
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Fs } {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        if rt_icon_resolve_key_png(mut aux, core, textures, keys[i]) is .Some(png) {
+            return .Some(move png)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rt_icon_pick_any_png(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    textures: Vec<RtIconTexPair>,
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Fs } {
+    let pref: [str; 12] = [
+        "layer0", "layer1", "all", "front", "side", "top",
+        "end", "particle", "base", "texture", "0", "1",
+    ]
+    if rt_icon_pick_first_key_png(mut aux, core, textures, pref) is .Some(png) {
+        return .Some(move png)
+    }
+    let i: u64 = 0u64
+    while i < textures.len() {
+        let concrete: str = rt_icon_resolve_tex_var(textures, textures[i].val.clone())
+        let tp: str = gpu.icon_res_loc_to_texture_path(concrete)
+        if rt_icon_load_tex_png(mut aux, core, tp) is .Some(png) {
+            return .Some(move png)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn rt_icon_try_bake_rich_acc(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    acc: RtIconResolvedRich,
+    tint_rgba: u32,
+    rtp: u32,
+    mut cache: RtIconTexCache,
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Fs } {
+    if acc.has_elements && acc.elements.len() > 0u64 {
+        if rt_icon_rasterize_elements(mut aux, core, acc, tint_rgba, rtp, mut cache) is .Some(rgba) {
+            return .Some(move rgba)
+        }
+    }
+    if !acc.used_sep {
+        return .None
+    }
+    let tint: u32 = if tint_rgba == 0u32 { 0xFFFF_FFFFu32 } else { tint_rgba }
+    let need: u64 = rtp.to_u64() * rtp.to_u64() * 4u64
+    if rt_icon_resolve_key_png(mut aux, core, acc.textures, "layer0") is .Some(l0) {
+        let out: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        if gpu.icon_bake_png_rgba8(l0.view_of(), tint, rtp, mut out.view_of_mut()) {
+            if rt_icon_resolve_key_png(mut aux, core, acc.textures, "layer1") is .Some(l1) {
+                if gpu.icon_decode_png_frame0(l1.view_of()) is .Some(ov) {
+                    let _: bool = gpu.icon_composite_sprite_rgba8(
+                        ov.pixels.view_of(),
+                        ov.width,
+                        ov.height,
+                        0xFFFF_FFFFu32,
+                        rtp,
+                        mut out.view_of_mut(),
+                    )
+                }
+            }
+            return .Some(move out)
+        }
+    }
+    if acc.is_block {
+        let top_keys: [str; 4] = ["top", "up", "end", "panel"]
+        let side_keys: [str; 4] = ["side", "west", "east", "wall"]
+        let front_keys: [str; 3] = ["front", "north", "south"]
+        let top_opt: Option<Vec<u8>> = rt_icon_pick_first_key_png(mut aux, core, acc.textures, top_keys)
+        let side_opt: Option<Vec<u8>> = rt_icon_pick_first_key_png(mut aux, core, acc.textures, side_keys)
+        let front_opt: Option<Vec<u8>> = rt_icon_pick_first_key_png(mut aux, core, acc.textures, front_keys)
+        let all_opt: Option<Vec<u8>> = match rt_icon_resolve_key_png(mut aux, core, acc.textures, "all") {
+            .Some(v) => .Some(move v),
+            .None => rt_icon_pick_any_png(mut aux, core, acc.textures),
+        }
+        let base_png: Vec<u8> = match all_opt {
+            .Some(v) => move v,
+            .None => return .None,
+        }
+        let has_top: bool = top_opt is .Some(_)
+        let has_side: bool = side_opt is .Some(_)
+        let has_front: bool = front_opt is .Some(_)
+        let top_png: Vec<u8> = match top_opt { .Some(v) => move v, .None => base_png.clone() }
+        let side_png: Vec<u8> = match side_opt { .Some(v) => move v, .None => base_png.clone() }
+        let front_png: Vec<u8> = match front_opt { .Some(v) => move v, .None => base_png.clone() }
+        let bkind: gpu.IconBlockKind = if has_front {
+            gpu.IconBlockKind.Orientable
+        } else if has_top && has_side {
+            gpu.IconBlockKind.CubeColumn
+        } else if acc.block_kind == gpu.IconBlockKind.Orientable || acc.block_kind == gpu.IconBlockKind.CubeColumn {
+            acc.block_kind
+        } else {
+            gpu.IconBlockKind.CubeAll
+        }
+        let out: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        if gpu.icon_bake_block_pngs_rgba8(
+            bkind,
+            top_png.view_of(),
+            side_png.view_of(),
+            front_png.view_of(),
+            tint,
+            rtp,
+            mut out.view_of_mut(),
+        ) {
+            return .Some(move out)
+        }
+        return .None
+    }
+    if rt_icon_pick_any_png(mut aux, core, acc.textures) is .Some(any_png) {
+        let out: Vec<u8> = Vec.filled<u8>(need, 0u8)
+        if gpu.icon_bake_png_rgba8(any_png.view_of(), tint, rtp, mut out.view_of_mut()) {
+            return .Some(move out)
+        }
+    }
+    .None
+}
+
+priv fn rt_icon_resolve_and_bake_node(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    arena: Vec<RtIconModelNode>,
+    node_idx: i32,
+    mut acc: RtIconResolvedRich,
+    mut visited: Vec<u64>,
+    depth: u32,
+    tint_rgba: u32,
+    rtp: u32,
+    mut cache: RtIconTexCache,
+) -> Option<Vec<u8>> needs { sys.SysC, std.sys.Fs } {
+    if node_idx < 0i32 || node_idx.to_u64() >= arena.len() || depth > RT_ICON_MODEL_MAX_CHAIN_DEPTH {
+        return .None
+    }
+    let ni: u64 = node_idx.to_u64()
+    if !acc.has_gui && arena[ni].has_gui {
+        acc.has_gui = true
+        acc.gui = arena[ni].gui
+    }
+    let is_sep: bool = rt_icon_is_sep_loader(arena[ni].loader.clone())
+    let gui_idx: i32 = arena[ni].gui_idx
+    let base_idx: i32 = arena[ni].base_idx
+    if is_sep && (gui_idx >= 0i32 || base_idx >= 0i32) {
+        if gui_idx >= 0i32 {
+            let gui_acc: RtIconResolvedRich = rt_icon_clone_rich(acc)
+            gui_acc.used_sep = true
+            gui_acc.is_block = false
+            gui_acc.has_elements = false
+            gui_acc.elements.clear()
+            let gui_vis: Vec<u64> = rt_icon_clone_u64_vec(visited)
+            if rt_icon_resolve_and_bake_node(
+                mut aux,
+                core,
+                arena,
+                gui_idx,
+                mut gui_acc,
+                mut gui_vis,
+                depth + 1u32,
+                tint_rgba,
+                rtp,
+                mut cache,
+            ) is .Some(rgba) {
+                return .Some(move rgba)
+            }
+        }
+        if base_idx >= 0i32 {
+            let base_acc: RtIconResolvedRich = rt_icon_clone_rich(acc)
+            base_acc.used_sep = true
+            let base_vis: Vec<u64> = rt_icon_clone_u64_vec(visited)
+            if rt_icon_resolve_and_bake_node(
+                mut aux,
+                core,
+                arena,
+                base_idx,
+                mut base_acc,
+                mut base_vis,
+                depth + 1u32,
+                tint_rgba,
+                rtp,
+                mut cache,
+            ) is .Some(rgba) {
+                return .Some(move rgba)
+            }
+        }
+        return .None
+    }
+    let ti: u64 = 0u64
+    while ti < arena[ni].textures.len() {
+        rt_icon_tex_put_absent(
+            mut acc.textures,
+            move arena[ni].textures[ti].key.clone(),
+            move arena[ni].textures[ti].val.clone(),
+        )
+        ti += 1u64
+    }
+    if !acc.has_elements && arena[ni].has_elements {
+        acc.has_elements = true
+        acc.elements = rt_icon_clone_elems(arena[ni].elements)
+        acc.is_block = true
+    }
+    let next_ref: str = if arena[ni].parent.len() > 0u64 {
+        arena[ni].parent.clone()
+    } else {
+        arena[ni].model_ref.clone()
+    }
+    if next_ref.len() > 0u64 {
+        if rt_icon_is_flat_item_parent(next_ref.clone()) && !acc.has_elements {
+            acc.is_block = false
+        } else if gpu.icon_model_is_block(next_ref.clone()) {
+            acc.is_block = true
+            acc.block_kind = gpu.icon_block_kind_from_parent(next_ref.clone())
+        }
+        let vp: str = gpu.icon_res_loc_to_model_path(next_ref)
+        if vp.len() > 0u64 && depth < RT_ICON_MODEL_MAX_CHAIN_DEPTH {
+            let vh: u64 = prim.id_hash_full(vp)
+            if vh != 0u64 && !rt_icon_u64_vec_contains(visited, vh) {
+                if rt_gl_aux_copy_vfs_model_or_fallback(aux, core, vh) is .Some(pbytes) {
+                    visited.push(vh)
+                    let p_arena: Vec<RtIconModelNode> = Vec.new<RtIconModelNode>()
+                    let p_root: i32 = rt_icon_parse_model_node(
+                        std.json.Cursor.new(pbytes.view_of()),
+                        0u32,
+                        mut p_arena,
+                    )
+                    if p_root >= 0i32 {
+                        return rt_icon_resolve_and_bake_node(
+                            mut aux,
+                            core,
+                            p_arena,
+                            p_root,
+                            mut acc,
+                            mut visited,
+                            depth + 1u32,
+                            tint_rgba,
+                            rtp,
+                            mut cache,
+                        )
+                    }
+                }
+            }
+        }
+    }
+    rt_icon_try_bake_rich_acc(mut aux, core, acc, tint_rgba, rtp, mut cache)
+}
+
+priv fn rt_gl_aux_try_bake_vfs_model_rich(
+    mut aux: RtGlAux,
+    core: RuntimeCore,
+    key: u64,
+) -> Option<gpu.IconAtlasEntry> needs { sys.SysC, std.sys.Fs } {
+    if key == 0u64 {
+        return .None
+    }
+    let .Some(ent) = gpu.IconVfsIndex.lookup_id(aux.icon_vfs, key) else {
+        return .None
+    }
+    if rt_icon_kind_is_fluid_or_chem(ent.kind) {
+        return .None
+    }
+    let candidates: Vec<str> = Vec.new<str>()
+    let ij_path: str = "assets/${ent.ns}/items/${ent.id}.json"
+    if rt_gl_aux_copy_vfs_asset(core, prim.id_hash_full(ij_path)) is .Some(ij_bytes) {
+        let refs: Vec<str> = gpu.icon_parse_items_json_models(ij_bytes.view_of())
+        let ri: u64 = 0u64
+        while ri < refs.len() {
+            candidates.push(refs[ri].clone())
+            ri += 1u64
+        }
+    }
+    candidates.push("${ent.ns}:item/${ent.id}")
+    candidates.push("${ent.ns}:block/${ent.id}")
+
+    let raw_tp: u32 = gpu.icon_sanitize_tile_px(aux.icon_atlas.tile_px)
+    let rtp: u32 = if raw_tp > RT_ICON_MODEL_MAX_RASTER_PX { RT_ICON_MODEL_MAX_RASTER_PX } else { raw_tp }
+    let cache: RtIconTexCache = rt_icon_tex_cache_new()
+    let ci: u64 = 0u64
+    while ci < candidates.len() {
+        let vp: str = gpu.icon_res_loc_to_model_path(candidates[ci].clone())
+        ci += 1u64
+        if vp.len() == 0u64 {
+            continue
+        }
+        let vh: u64 = prim.id_hash_full(vp)
+        if vh == 0u64 {
+            continue
+        }
+        let .Some(mbytes) = rt_gl_aux_copy_vfs_model_or_fallback(aux, core, vh) else {
+            continue
+        }
+        let arena: Vec<RtIconModelNode> = Vec.new<RtIconModelNode>()
+        let root_idx: i32 = rt_icon_parse_model_node(std.json.Cursor.new(mbytes.view_of()), 0u32, mut arena)
+        if root_idx < 0i32 {
+            continue
+        }
+        let acc: RtIconResolvedRich = RtIconResolvedRich {
+            textures: Vec.new<RtIconTexPair>(),
+            has_elements: false,
+            elements: Vec.new<RtIconElem>(),
+            has_gui: false,
+            gui: rt_icon_default_transform(),
+            is_block: ent.kind == gpu.IconEntryKind.Block,
+            block_kind: gpu.IconBlockKind.CubeAll,
+            used_sep: false,
+        }
+        let visited: Vec<u64> = Vec.new<u64>()
+        visited.push(vh)
+        if rt_icon_resolve_and_bake_node(
+            mut aux,
+            core,
+            arena,
+            root_idx,
+            mut acc,
+            mut visited,
+            0u32,
+            ent.tint_rgba,
+            rtp,
+            mut cache,
+        ) is .Some(rgba) {
+            let ev_before: u64 = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
+            let entry: gpu.IconAtlasEntry = gpu.IconBaker.bake_sprite_into_array_slot(
+                mut aux.icon_baker,
+                mut aux.icon_atlas,
+                key,
+                rgba.view_of(),
+                rtp,
+                rtp,
+                .None,
+            )
+            let did_evict: bool = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas) != ev_before
+            rt_gl_aux_note_slot_owner(mut aux, entry.slot, key, did_evict)
+            if aux.icon_baker.last_baked_was_missing {
+                let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, key)
+                rt_gl_aux_clear_slot_owner(mut aux, entry.slot)
+                return .None
+            }
+            return .Some(entry)
+        }
+    }
+    .None
+}
+
 priv fn rt_gl_aux_try_bake_vfs_icon(
     mut aux: RtGlAux,
     core: RuntimeCore,
     key: u64,
-) -> Option<gpu.IconAtlasEntry> needs { sys.SysC } {
+) -> Option<gpu.IconAtlasEntry> needs { sys.SysC, std.sys.Fs } {
+    if rt_gl_aux_try_bake_vfs_model_rich(mut aux, core, key) is .Some(rich_entry) {
+        return .Some(rich_entry)
+    }
     let sess: gpu.IconResolveSession = gpu.IconVfsIndex.start_resolve(aux.icon_vfs, key)
     let resolved_opt: Option<gpu.IconResolvedPlan> = .None
     let empty: [u8; 0] = []
@@ -3237,6 +4806,7 @@ priv fn rt_gl_aux_prepare_icon_work(core: RuntimeCore, mut ctx: ui.UiContext) ->
         aux.icon_sheet_gen = aux.icon_atlas.generation
         let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
     }
+    rt_gl_aux_requeue_pending_alias_targets(mut aux, ctx)
     let has_runnable_deferred: bool = aux.deferred_evict_bakes.len() > 0u64
         && !rt_gl_aux_atlas_full_under_draws(aux, ctx)
     has_missing
@@ -3296,6 +4866,7 @@ priv fn rt_gl_aux_stage_missing_icons(core: RuntimeCore, mut ctx: ui.UiContext) 
     rt_gl_aux_release_deferred_evict_bakes(mut aux, ctx, true)
     rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
     let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
+    rt_gl_aux_requeue_pending_alias_targets(mut aux, ctx)
     if ctx.missing_icons.len() > 0u64 {
         rt_gl_aux_enqueue_missing(mut aux, mut ctx)
     }
@@ -3305,6 +4876,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
     sys.SysC,
     gl_api.GlDispatch,
     RtC,
+    std.sys.Fs,
 } {
     if !core.gl_ready {
         return 0u32
@@ -3345,6 +4917,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         let _: u32 = rt_gl_aux_resolve_pending_vanilla_aliases(mut aux, mut ctx)
     }
 
+    rt_gl_aux_requeue_pending_alias_targets(mut aux, ctx)
     let has_runnable_deferred: bool = aux.deferred_evict_bakes.len() > 0u64
         && !rt_gl_aux_atlas_full_under_draws(aux, ctx)
     if !has_missing
@@ -3505,14 +5078,17 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
         rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
 
-        let alias_pending: bool = false
+        let alias_retryable: bool = false
         match rt_gl_aux_try_alias_vanilla_icon_status(mut aux, core, mut ctx, req_key, use_array) {
             .Aliased => {
                 baked_total_now += 1u32
                 continue
             }
             .Pending => {
-                alias_pending = true
+                alias_retryable = true
+            }
+            .Saturated => {
+                alias_retryable = true
             }
             .None => {}
         }
@@ -3543,7 +5119,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
         }
         if !mmdl_done {
             let is_empty: bool = gpu.IconBakeJob.is_empty_uv(req_job)
-            if alias_pending && is_empty {
+            if alias_retryable && is_empty {
                 continue
             }
             let ev_before: u64 = gpu.ItemIconAtlas.eviction_gen(aux.icon_atlas)
@@ -3565,7 +5141,7 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
                 let _removed: bool = gpu.ItemIconAtlas.remove_entry(mut aux.icon_atlas, req_key)
                 rt_gl_aux_clear_slot_owner(mut aux, entry.slot)
                 rt_gl_aux_flush_evicted_slots(mut aux, mut ctx)
-                if aux.icon_baker.ready && src_atlas_tex != 0u32 {
+                if !alias_retryable && aux.icon_baker.ready && src_atlas_tex != 0u32 {
                     gpu.IconBaker.mark_missing(mut aux.icon_baker, req_key)
                 }
             } else {
