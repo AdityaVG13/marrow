@@ -983,3 +983,88 @@ test "gl_api_depth_tex_mipmap_blend_i_terrain_vao_and_geom_program" {
     assert mock_gl_is_clean(s)
     mock_gl_close(move s)
 }
+
+test "gl_api_bind_tex2d_array_tracking_and_state_restore" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(0u32)
+    provide { MockGlDispatch(s) } {
+        // Pre-init calls record call_log only and do not mutate tracked slots or binds.
+        GlDispatch.bind_tex2d_array(0u32, 9u32)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.call_log.len() == 1u64 && st.call_log[0u64] == GlCallTag.BindTex2dArray
+            assert st.bound_tex2d_arrays[0u64] == 0u32
+            assert st.tex2d_array_binds.len() == 0u64
+        })
+        assert GlDispatch.init(0u64) == 0i32
+
+        let t_font: u32 = GlDispatch.create_tex2d_array(
+            16i32, 16i32, 4i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE,
+        )
+        let t_item: u32 = GlDispatch.create_tex2d_array(
+            32i32, 32i32, 8i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE,
+        )
+        let t_alt: u32 = GlDispatch.create_tex2d_array(
+            16i32, 16i32, 2i32, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, GL_CLAMP_TO_EDGE,
+        )
+        assert t_font != 0u32 && t_item != 0u32 && t_alt != 0u32
+
+        GlDispatch.bind_tex2d_array(0u32, t_font)
+        GlDispatch.bind_tex2d_array(15u32, t_item)
+        GlDispatch.bind_tex2d_array(16u32, t_alt)
+        GlDispatch.bind_tex2d_array(1023u32, t_alt)
+        GlDispatch.bind_tex2d_array(1024u32, t_alt)
+
+        // Nested save_state / restore_state restores all 16 tracked array units.
+        GlDispatch.save_state()
+        GlDispatch.bind_tex2d_array(0u32, t_alt)
+        GlDispatch.bind_tex2d_array(2u32, t_item)
+        GlDispatch.save_state()
+        GlDispatch.bind_tex2d_array(0u32, 0u32)
+        GlDispatch.bind_tex2d_array(15u32, t_font)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_tex2d_arrays[0u64] == 0u32
+            assert st.bound_tex2d_arrays[2u64] == t_item
+            assert st.bound_tex2d_arrays[15u64] == t_font
+        })
+        GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_tex2d_arrays[0u64] == t_alt
+            assert st.bound_tex2d_arrays[2u64] == t_item
+            assert st.bound_tex2d_arrays[15u64] == t_item
+        })
+        GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_tex2d_arrays[0u64] == t_font
+            assert st.bound_tex2d_arrays[2u64] == 0u32
+            assert st.bound_tex2d_arrays[15u64] == t_item
+            // 4 valid pre-save (0, 15, 16, 1023) + 2 outer + 2 inner; 1024 was rejected.
+            assert st.tex2d_array_binds.len() == 8u64
+            assert st.tex2d_array_binds[0u64] == MockTex2dArrayBind { unit: 0u32, tex: t_font }
+            assert st.tex2d_array_binds[2u64] == MockTex2dArrayBind { unit: 16u32, tex: t_alt }
+            assert st.tex2d_array_binds[3u64] == MockTex2dArrayBind { unit: 1023u32, tex: t_alt }
+            assert st.tex2d_array_binds[6u64] == MockTex2dArrayBind { unit: 0u32, tex: 0u32 }
+        })
+
+        // Underflow restore_state leaves tracked array bindings untouched.
+        GlDispatch.restore_state()
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.state_underflows == 1u64
+            assert st.bound_tex2d_arrays[0u64] == t_font
+            assert st.bound_tex2d_arrays[15u64] == t_item
+            st.state_underflows = 0u64
+        })
+
+        // Deleting 0 is a no-op; deleting a bound array texture clears all tracked slots referencing it.
+        GlDispatch.bind_tex2d_array(2u32, t_font)
+        GlDispatch.delete_tex2d(0u32)
+        GlDispatch.delete_tex2d(t_font)
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            assert st.bound_tex2d_arrays[0u64] == 0u32
+            assert st.bound_tex2d_arrays[2u64] == 0u32
+            assert st.bound_tex2d_arrays[15u64] == t_item
+        })
+        GlDispatch.delete_tex2d(t_item)
+        GlDispatch.delete_tex2d(t_alt)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}

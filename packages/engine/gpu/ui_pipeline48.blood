@@ -18,13 +18,11 @@ namespace gpu
 //   `GlDispatch.multi_draw_arrays_fallback`, matching `VSH_UI_48`'s
 //   `vec2(gl_VertexID & 1, (gl_VertexID >> 1) & 1)` corner generation and
 //   `msys_gl_draw_ui_instanced` (GL 3.3 Core and macOS GL 4.1 Core safe).
-// - Note on `GL_TEXTURE_2D_ARRAY`: `gl_api.GlDispatch` currently exposes
-//   `bind_tex2d` (`GL_TEXTURE_2D`) but not `bind_tex2d_array` (even though C11
-//   `msys_gl_bind_tex2d_array_unit` exists in `sys`). Binding an array texture
-//   to `GL_TEXTURE_2D` raises `GL_INVALID_OPERATION` on OpenGL Core, so
-//   `upload_and_draw_48` only binds `kit_tex` on unit `1` and preserves units
-//   `0` and `2` across `save_state`/`restore_state` for callers that pre-bind
-//   `uFontArray` and `uItemArray` as `GL_TEXTURE_2D_ARRAY`.
+// - Texture binding: `upload_and_draw_48_arrays` binds `uFontArray` (unit `0`)
+//   and `uItemArray` (unit `2`) via `GlDispatch.bind_tex2d_array` and `uKit`
+//   (unit `1`) via `GlDispatch.bind_tex2d` inside `save_state`/`restore_state`.
+//   `upload_and_draw_48` remains compatible by binding only `kit_tex` on unit
+//   `1` and preserving any caller-bound array textures on units `0` and `2`.
 
 /// Byte stride of one packed `UiInstance48` record matching `GlDispatch.create_ui_vao_48`.
 pub const UI48_INSTANCE_BYTES: u64 = 48u64
@@ -305,11 +303,10 @@ pub fn UiPipeline48.ensure_capacity(
 /// Returns `false` with zero draw calls when `p` is not ready, `count > UI48_MAX_INSTANCES`,
 /// `inst_bytes_48.len() < count * 48`, or buffer growth fails.
 ///
-/// Binds `kit_tex` as `GL_TEXTURE_2D` on unit `UI48_KIT_UNIT` (`1`). Because
-/// `gl_api.GlDispatch` does not yet expose `bind_tex2d_array`, callers sampling
-/// `uFontArray` (unit `0`) or `uItemArray` (unit `2`) must bind those `GL_TEXTURE_2D_ARRAY`
-/// handles beforehand; `save_state` / `restore_state` preserves array bindings on units
-/// `0` and `2`.
+/// Binds only `kit_tex` as `GL_TEXTURE_2D` on unit `UI48_KIT_UNIT` (`1`), preserving
+/// any pre-bound `GL_TEXTURE_2D_ARRAY` handles on units `0` and `2`. Prefer
+/// `UiPipeline48.upload_and_draw_48_arrays` to bind all three samplers inside the
+/// `save_state` / `restore_state` scope.
 pub fn UiPipeline48.upload_and_draw_48(
     mut p: UiPipeline48,
     inst_bytes_48: [u8],
@@ -318,6 +315,68 @@ pub fn UiPipeline48.upload_and_draw_48(
     viewport_h: f32,
     gui_scale: f32,
     kit_tex: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    ui48_upload_and_draw_impl(
+        mut p,
+        inst_bytes_48,
+        count,
+        viewport_w,
+        viewport_h,
+        gui_scale,
+        false,
+        0u32,
+        kit_tex,
+        0u32,
+    )
+}
+
+/// Uploads `count` packed `48 B` `UiInstance48` records from `inst_bytes_48` and draws
+/// them as one instanced `GL_TRIANGLE_STRIP` (`4` vertices x `count` instances) inside a
+/// balanced `save_state` / `restore_state` firewall with Porter-Duff source-over alpha
+/// blending.
+///
+/// Binds `font_array_tex` on unit `UI48_FONT_ARRAY_UNIT` (`0`) via `bind_tex2d_array`,
+/// `kit_tex` on unit `UI48_KIT_UNIT` (`1`) via `bind_tex2d`, and `item_array_tex` on unit
+/// `UI48_ITEM_ARRAY_UNIT` (`2`) via `bind_tex2d_array`, all restored on `restore_state`.
+/// Returns `true` with zero GL calls when `count == 0` and `p.ready` is `true`.
+/// Returns `false` with zero draw calls when `p` is not ready, `count > UI48_MAX_INSTANCES`,
+/// `inst_bytes_48.len() < count * 48`, or buffer growth fails.
+pub fn UiPipeline48.upload_and_draw_48_arrays(
+    mut p: UiPipeline48,
+    inst_bytes_48: [u8],
+    count: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    gui_scale: f32,
+    font_array_tex: u32,
+    kit_tex: u32,
+    item_array_tex: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    ui48_upload_and_draw_impl(
+        mut p,
+        inst_bytes_48,
+        count,
+        viewport_w,
+        viewport_h,
+        gui_scale,
+        true,
+        font_array_tex,
+        kit_tex,
+        item_array_tex,
+    )
+}
+
+priv fn ui48_upload_and_draw_impl(
+    mut p: UiPipeline48,
+    inst_bytes_48: [u8],
+    count: u32,
+    viewport_w: f32,
+    viewport_h: f32,
+    gui_scale: f32,
+    bind_arrays: bool,
+    font_array_tex: u32,
+    kit_tex: u32,
+    item_array_tex: u32,
 ) -> bool needs { gl_api.GlDispatch } {
     if !p.ready || p.prog == 0u32 || p.inst_vbo == 0u32 || p.vao == 0u32 {
         return false
@@ -354,7 +413,13 @@ pub fn UiPipeline48.upload_and_draw_48(
     if p.loc_viewport >= 0i32 {
         gl_api.GlDispatch.uniform_4fv(p.loc_viewport, vp)
     }
+    if bind_arrays {
+        gl_api.GlDispatch.bind_tex2d_array(UI48_FONT_ARRAY_UNIT, font_array_tex)
+    }
     gl_api.GlDispatch.bind_tex2d(UI48_KIT_UNIT, kit_tex)
+    if bind_arrays {
+        gl_api.GlDispatch.bind_tex2d_array(UI48_ITEM_ARRAY_UNIT, item_array_tex)
+    }
     gl_api.GlDispatch.set_blend(1i32, blend.0, blend.1, blend.2, blend.3)
     let drawn: i32 = gl_api.GlDispatch.multi_draw_arrays_fallback(
         p.vao,

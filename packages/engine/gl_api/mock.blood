@@ -22,6 +22,8 @@ priv const MOCK_VENDOR_STR: str = "Marrow Mock | MockGlDispatch | 4.6.0"
 priv const MOCK_ALLOC_FAIL_LOG: str = "mock: injected allocation failure"
 priv const MOCK_MAP_BASE_ADDR: u64 = 0x1000_0000u64
 priv const MOCK_MAX_DRAW_BUFFERS: u64 = 8u64
+priv const MOCK_TRACKED_TEX_UNITS: u64 = 16u64
+priv const MOCK_MAX_TEX_UNITS: u32 = 1024u32
 priv const MOCK_TRACKED_SAMPLER_UNITS: u64 = 16u64
 priv const MOCK_MAX_SAMPLER_UNITS: u32 = 1024u32
 priv const MOCK_MAX_IDENT_LEN: u64 = 255u64
@@ -109,6 +111,8 @@ pub enum GlCallTag {
     CopyFboToTex2dArrayLayer,
     /// `GlDispatch.bind_tex2d`
     BindTex2d,
+    /// `GlDispatch.bind_tex2d_array`
+    BindTex2dArray,
     /// `GlDispatch.delete_tex2d`
     DeleteTex2d,
     /// `GlDispatch.create_shadow_sampler`
@@ -274,6 +278,15 @@ pub struct MockSamplerRecord {
     pub sampler: u32,
     /// Whether hardware PCF comparison (`compare_pcf != 0`) was requested.
     pub compare_pcf: bool,
+}
+
+/// Recorded validated texture-array binding from `GlDispatch.bind_tex2d_array` (`unit < 1024`).
+@derive(Copy, Eq)
+pub struct MockTex2dArrayBind {
+    /// Target texture unit index (`0..1023`).
+    pub unit: u32,
+    /// Bound `GL_TEXTURE_2D_ARRAY` handle (`0` unbinds).
+    pub tex: u32,
 }
 
 /// Recorded validated sampler binding from `GlDispatch.bind_sampler_unit` (`unit < 1024`).
@@ -470,6 +483,8 @@ pub struct MockGlState {
     pub bound_fbo: u32,
     /// Currently bound shader program handle (`0` is unbound).
     pub bound_program: u32,
+    /// Currently bound `GL_TEXTURE_2D_ARRAY` handles for tracked texture units `0..15` (`0` is unbound).
+    pub bound_tex2d_arrays: [u32; 16],
     /// Currently bound sampler handles for tracked texture units `0..15` (`0` is unbound).
     pub bound_samplers: [u32; 16],
     /// Active viewport X origin in pixels.
@@ -508,6 +523,8 @@ pub struct MockGlState {
     pub mrt_fbos: Vec<MockMrtFboRecord>,
     /// Recorded creation descriptors for every successful `create_shadow_sampler` call.
     pub created_samplers: Vec<MockSamplerRecord>,
+    /// Recorded validated texture-array bindings from `bind_tex2d_array` (`unit < 1024`).
+    pub tex2d_array_binds: Vec<MockTex2dArrayBind>,
     /// Recorded validated sampler bindings from `bind_sampler_unit` (`unit < 1024`).
     pub sampler_binds: Vec<MockSamplerBind>,
     /// Configured `(prog, name) -> location` mappings returned by `query_uniform_loc`.
@@ -532,6 +549,8 @@ pub struct MockGlState {
     pub terrain_region_vaos: Vec<MockTerrainVaoRecord>,
     /// Internal stack of saved state snapshots.
     priv state_stack: Vec<SavedGlState>,
+    /// Internal stack of saved tracked `GL_TEXTURE_2D_ARRAY` bindings (`0..15`) paired with `state_stack`.
+    priv tex2d_array_stack: Vec<[u32; 16]>,
     /// Internal stack of saved tracked sampler bindings (`0..15`) paired with `state_stack`.
     priv sampler_stack: Vec<[u32; 16]>,
     /// PBO handle with an in-flight asynchronous read (`0` when none).
@@ -571,6 +590,7 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         blend_dst_alpha: GL_ZERO,
         bound_fbo: 0u32,
         bound_program: 0u32,
+        bound_tex2d_arrays: [0u32; 16],
         bound_samplers: [0u32; 16],
         viewport_x: 0i32,
         viewport_y: 0i32,
@@ -590,6 +610,7 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         cache_issued: 0u64,
         mrt_fbos: Vec.new<MockMrtFboRecord>(),
         created_samplers: Vec.new<MockSamplerRecord>(),
+        tex2d_array_binds: Vec.new<MockTex2dArrayBind>(),
         sampler_binds: Vec.new<MockSamplerBind>(),
         uniform_locs: Vec.new<MockNameSlot>(),
         ubo_indices: Vec.new<MockNameSlot>(),
@@ -602,6 +623,7 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         compiled_geom_programs: Vec.new<MockProgramGeomRecord>(),
         terrain_region_vaos: Vec.new<MockTerrainVaoRecord>(),
         state_stack: Vec.new<SavedGlState>(),
+        tex2d_array_stack: Vec.new<[u32; 16]>(),
         sampler_stack: Vec.new<[u32; 16]>(),
         pending_pbo: 0u32,
         pending_pbo_bytes: 0u64,
@@ -1047,6 +1069,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 viewport_h: st.viewport_h,
             }
             st.state_stack.push(snap)
+            st.tex2d_array_stack.push(st.bound_tex2d_arrays)
             st.sampler_stack.push(st.bound_samplers)
             st.state_depth = st.state_stack.len().to_u32()
             if st.state_depth > st.max_state_depth {
@@ -1087,6 +1110,12 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.viewport_y = popped.viewport_y
             st.viewport_w = popped.viewport_w
             st.viewport_h = popped.viewport_h
+            let popped_tex2d_arrays: [u32; 16] = try {
+                st.tex2d_array_stack.pop()?
+            } catch {
+                std.NotFound { .. } => [0u32; 16]
+            }
+            st.bound_tex2d_arrays = popped_tex2d_arrays
             let popped_samplers: [u32; 16] = try {
                 st.sampler_stack.pop()?
             } catch {
@@ -1503,6 +1532,20 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
+    fn bind_tex2d_array(unit: u32, tex: u32) {
+        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+            st.call_log.push(GlCallTag.BindTex2dArray)
+            if !st.is_ready || unit >= MOCK_MAX_TEX_UNITS {
+                return
+            }
+            let u: u64 = unit.to_u64()
+            if u < MOCK_TRACKED_TEX_UNITS {
+                st.bound_tex2d_arrays[u] = tex
+            }
+            st.tex2d_array_binds.push(MockTex2dArrayBind { unit: unit, tex: tex })
+        })
+    }
+
     fn delete_tex2d(tex: u32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.DeleteTex2d)
@@ -1511,6 +1554,14 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             }
             if !remove_u32(mut st.live_textures, tex) {
                 st.double_deletes += 1u64
+            } else {
+                let u: u64 = 0u64
+                while u < MOCK_TRACKED_TEX_UNITS {
+                    if st.bound_tex2d_arrays[u] == tex {
+                        st.bound_tex2d_arrays[u] = 0u32
+                    }
+                    u += 1u64
+                }
             }
         })
     }

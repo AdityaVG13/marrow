@@ -35,6 +35,7 @@ priv fn ui48_t_clear_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlSta
         st.call_log.clear()
         st.uniform_uploads.clear()
         st.name_queries.clear()
+        st.tex2d_array_binds.clear()
     })
 }
 
@@ -411,6 +412,137 @@ test "UiPipeline48 handles 0-instance no-op, resize, rollback, >64 distinct clip
         p.destroy()
         assert !p.upload_and_draw_48(buf.view_of(), 1u32, 1280.0f32, 720.0f32, 1.0f32, kit_tex)
         gl_api.GlDispatch.delete_tex2d(kit_tex)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ui48_t_zero_alloc_arrays_draw_kernel(
+    mut p: UiPipeline48,
+    bytes: [u8],
+    count: u32,
+    font_array_tex: u32,
+    kit_tex: u32,
+    item_array_tex: u32,
+) -> bool needs { gl_api.GlDispatch } {
+    UiPipeline48.upload_and_draw_48_arrays(
+        mut p,
+        bytes,
+        count,
+        1280.0f32,
+        720.0f32,
+        2.0f32,
+        font_array_tex,
+        kit_tex,
+        item_array_tex,
+    )
+}
+
+test "UiPipeline48.upload_and_draw_48_arrays binds units 0 and 2 inside save/restore" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let p: UiPipeline48 = UiPipeline48.init_with_capacity(UI48_T_VSH, UI48_T_FSH, 4u32)
+        assert p.ready
+        let prev_font: u32 = gl_api.GlDispatch.create_tex2d_array(
+            16i32, 16i32, 2i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE,
+        )
+        let prev_item: u32 = gl_api.GlDispatch.create_tex2d_array(
+            16i32, 16i32, 2i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE,
+        )
+        let font_tex: u32 = gl_api.GlDispatch.create_tex2d_array(
+            32i32, 32i32, 4i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE,
+        )
+        let kit_tex: u32 = gl_api.GlDispatch.create_tex2d(
+            16i32, 16i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE,
+        )
+        let item_tex: u32 = gl_api.GlDispatch.create_tex2d_array(
+            32i32, 32i32, 8i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE,
+            gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE,
+        )
+        assert prev_font != 0u32 && prev_item != 0u32 && font_tex != 0u32 && kit_tex != 0u32 && item_tex != 0u32
+
+        gl_api.GlDispatch.bind_tex2d_array(UI48_FONT_ARRAY_UNIT, prev_font)
+        gl_api.GlDispatch.bind_tex2d_array(UI48_ITEM_ARRAY_UNIT, prev_item)
+
+        // 0-instance no-op and short slice fail closed with zero GL calls.
+        let empty: [u8; 0] = []
+        let short_rec: [u8; 47] = [0u8; 47]
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48_arrays(empty, 0u32, 1280.0f32, 720.0f32, 2.0f32, font_tex, kit_tex, item_tex)
+        assert !p.upload_and_draw_48_arrays(short_rec, 1u32, 1280.0f32, 720.0f32, 2.0f32, font_tex, kit_tex, item_tex)
+        assert ui48_t_log_len(s) == 0u64
+
+        let bytes: [u8; 96] = [0u8; 96]
+        assert p.upload_and_draw_48_arrays(bytes, 2u32, 1280.0f32, 720.0f32, 2.0f32, font_tex, kit_tex, item_tex)
+        assert p.draws == 1u64 && p.instances_drawn == 2u64
+        assert ui48_t_count_tag(s, .BindTex2dArray) == 2u64
+        assert ui48_t_count_tag(s, .BindTex2d) == 1u64
+        assert ui48_t_count_tag(s, .QueryUniformLoc) == 0u64
+        assert gl_api.mock_gl_is_balanced(s)
+
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.tex2d_array_binds.len() == 2u64
+            assert st.tex2d_array_binds[0u64] == gl_api.MockTex2dArrayBind { unit: 0u32, tex: font_tex }
+            assert st.tex2d_array_binds[1u64] == gl_api.MockTex2dArrayBind { unit: 2u32, tex: item_tex }
+            // Verify both BindTex2dArray and BindTex2d occur strictly inside save/restore before draw.
+            let idx_save: u64 = 999u64
+            let idx_arr0: u64 = 999u64
+            let idx_kit: u64 = 999u64
+            let idx_arr1: u64 = 999u64
+            let idx_draw: u64 = 999u64
+            let idx_restore: u64 = 999u64
+            let i: u64 = 0u64
+            while i < st.call_log.len() {
+                let tag: gl_api.GlCallTag = st.call_log[i]
+                if tag == .SaveState && idx_save == 999u64 {
+                    idx_save = i
+                } else if tag == .BindTex2dArray && idx_arr0 == 999u64 {
+                    idx_arr0 = i
+                } else if tag == .BindTex2d && idx_kit == 999u64 {
+                    idx_kit = i
+                } else if tag == .BindTex2dArray {
+                    idx_arr1 = i
+                } else if tag == .MultiDrawArraysFallback && idx_draw == 999u64 {
+                    idx_draw = i
+                } else if tag == .RestoreState && idx_restore == 999u64 {
+                    idx_restore = i
+                }
+                i += 1u64
+            }
+            assert idx_save < idx_arr0 && idx_arr0 < idx_kit && idx_kit < idx_arr1
+            assert idx_arr1 < idx_draw && idx_draw < idx_restore && idx_restore < st.call_log.len()
+            // Prior array bindings on units 0 and 2 were restored.
+            assert st.bound_tex2d_arrays[0u64] == prev_font
+            assert st.bound_tex2d_arrays[2u64] == prev_item
+        })
+
+        // Existing upload_and_draw_48 does not emit BindTex2dArray and preserves units 0 and 2.
+        ui48_t_clear_log(s)
+        assert p.upload_and_draw_48(bytes, 1u32, 1280.0f32, 720.0f32, 2.0f32, kit_tex)
+        assert ui48_t_count_tag(s, .BindTex2dArray) == 0u64
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.tex2d_array_binds.len() == 0u64
+            assert st.bound_tex2d_arrays[0u64] == prev_font
+            assert st.bound_tex2d_arrays[2u64] == prev_item
+            st.call_log.clear()
+            st.call_log.reserve(64u64)
+            st.tex2d_array_binds.reserve(64u64)
+        })
+
+        // Steady-state upload_and_draw_48_arrays performs zero heap allocations.
+        assert ui48_t_zero_alloc_arrays_draw_kernel(mut p, bytes, 2u32, font_tex, kit_tex, item_tex)
+
+        p.destroy()
+        gl_api.GlDispatch.delete_tex2d(item_tex)
+        gl_api.GlDispatch.delete_tex2d(kit_tex)
+        gl_api.GlDispatch.delete_tex2d(font_tex)
+        gl_api.GlDispatch.delete_tex2d(prev_item)
+        gl_api.GlDispatch.delete_tex2d(prev_font)
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
