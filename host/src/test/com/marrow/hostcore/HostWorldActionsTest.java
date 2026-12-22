@@ -1,0 +1,1967 @@
+package com.marrow.hostcore;
+
+import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
+import com.marrow.hostcore.HostWorldActions.LegacyNbtReader;
+import com.marrow.hostcore.HostWorldActions.ReflectiveItemStackResolver;
+import com.marrow.hostcore.HostWorldActions.SynthMouseCommand;
+import com.marrow.hostcore.HostWorldActions.TeleportCommand;
+import com.marrow.hostcore.McComponentSerializers.HostPatchBridge;
+import com.marrow.hostcore.McComponentSerializers.ModernComponentSerializer;
+import com.marrow.hostcore.JavaNbtMutf8.ByteTag;
+import com.marrow.hostcore.JavaNbtMutf8.IntTag;
+import com.marrow.hostcore.JavaNbtMutf8.Tag;
+import com.marrow.hostcore.McComponentSerializers.NbtOpsCodec;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
+
+/**
+ * Pure Java 8 test suite for {@link HostWorldActions} covering {@code CMD_DROP_ITEMS (10)},
+ * {@code CMD_TELEPORT (4)}, and {@code CMD_SYNTH_MOUSE (36)} across Minecraft {@code 1.7.10},
+ * {@code 1.21.1}, and {@code 26.1.2} via synthetic {@link SymbolTable}-mapped stubs.
+ */
+public final class HostWorldActionsTest {
+    private static int passed;
+    private static int failed;
+
+    private HostWorldActionsTest() {}
+
+    // =========================================================================
+    // 1.21.1 / 26.1.2 modern stubs (non-trivial mapped names in 1.21.1 table)
+    // =========================================================================
+
+    public interface StubModItemLike {}
+
+    public static final class StubModItem implements StubModItemLike {
+        public final String id;
+        public final int maxStack;
+
+        public StubModItem(String id, int maxStack) {
+            this.id = id;
+            this.maxStack = maxStack;
+        }
+    }
+
+    public static final class StubModPatch {
+        public final Map<String, Optional<Object>> entries;
+
+        public StubModPatch(Map<String, Optional<Object>> entries) {
+            this.entries = entries;
+        }
+
+        public boolean isEmpty() {
+            return entries == null || entries.isEmpty();
+        }
+    }
+
+    public static final class StubModStack {
+        public static boolean throwOnApply;
+        public final StubModItemLike item;
+        public int count;
+        public final int maxStack;
+        public StubModPatch appliedPatch;
+
+        public StubModStack(StubModItemLike item, int count) {
+            this.item = item;
+            this.count = count;
+            this.maxStack = (item instanceof StubModItem) ? ((StubModItem) item).maxStack : 64;
+        }
+
+        public int maxStackVal() {
+            return maxStack;
+        }
+
+        public void setStackCount(int c) {
+            this.count = c;
+        }
+
+        public void applyPatch(StubModPatch patch) {
+            if (throwOnApply) {
+                throw new IllegalStateException("simulated patch apply failure");
+            }
+            this.appliedPatch = patch;
+        }
+    }
+
+    public static final class StubModLoc {
+        public final String value;
+
+        public StubModLoc(String value) {
+            this.value = value;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+    }
+
+    public static final class StubModResKey {
+        public final StubModLoc loc;
+
+        public StubModResKey(String loc) {
+            this.loc = new StubModLoc(loc);
+        }
+
+        public StubModLoc getLoc() {
+            return loc;
+        }
+    }
+
+    public static final class StubModRegistry implements Iterable<StubModItem> {
+        private final List<StubModItem> list = new ArrayList<StubModItem>();
+
+        public StubModRegistry() {}
+
+        public void clear() {
+            list.clear();
+        }
+
+        public void add(StubModItem item) {
+            list.add(item);
+        }
+
+        public StubModLoc keyOf(Object item) {
+            return (item instanceof StubModItem) ? new StubModLoc(((StubModItem) item).id) : null;
+        }
+
+        @Override
+        public Iterator<StubModItem> iterator() {
+            return list.iterator();
+        }
+    }
+
+    public static final class StubModBuiltIn {
+        public static StubModRegistry ITEMS = new StubModRegistry();
+
+        private StubModBuiltIn() {}
+    }
+
+    public static class StubModEntity {
+        public int id;
+        public StubModLevel level;
+        public double vx;
+        public double vy;
+        public double vz;
+        public boolean velocitySet;
+        public float headYaw;
+        public double absX;
+        public double absY;
+        public double absZ;
+        public float absYaw;
+        public float absPitch;
+        public int absMoveCalls;
+
+        public StubModEntity() {}
+
+        public int entityId() {
+            return id;
+        }
+
+        public StubModLevel curLevel() {
+            return level;
+        }
+
+        public void setVel(double vx, double vy, double vz) {
+            this.vx = vx;
+            this.vy = vy;
+            this.vz = vz;
+            this.velocitySet = true;
+        }
+
+        public void setHeadYaw(float y) {
+            this.headYaw = y;
+        }
+
+        public void moveAbs(double x, double y, double z, float yaw, float pitch) {
+            this.absX = x;
+            this.absY = y;
+            this.absZ = z;
+            this.absYaw = yaw;
+            this.absPitch = pitch;
+            this.absMoveCalls++;
+        }
+    }
+
+    public static final class StubModItemEntity extends StubModEntity {
+        public final double x;
+        public final double y;
+        public final double z;
+        public final StubModStack stack;
+        public int pickupDelay = -1;
+        public boolean defaultPickupCalled;
+
+        public StubModItemEntity(StubModLevel level, double x, double y, double z, StubModStack stack) {
+            this.level = level;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.stack = stack;
+            this.vx = 0.05;
+            this.vy = 0.20;
+            this.vz = -0.05;
+        }
+
+        public void defaultDelay() {
+            this.pickupDelay = 10;
+            this.defaultPickupCalled = true;
+        }
+
+        public void delayTicks(int ticks) {
+            this.pickupDelay = ticks;
+        }
+    }
+
+    public static class StubModLevel {
+        public static final StubModResKey OW = new StubModResKey("minecraft:overworld");
+        public static final StubModResKey NETHER = new StubModResKey("minecraft:the_nether");
+        public static final StubModResKey END = new StubModResKey("minecraft:the_end");
+
+        public final StubModResKey dimKey;
+        public final List<StubModEntity> spawned = new ArrayList<StubModEntity>();
+        public boolean rejectSpawn;
+
+        public StubModLevel(StubModResKey dimKey) {
+            this.dimKey = dimKey;
+        }
+
+        public StubModResKey dim() {
+            return dimKey;
+        }
+
+        public boolean addEntity(StubModEntity e) {
+            if (rejectSpawn) {
+                return false;
+            }
+            spawned.add(e);
+            return true;
+        }
+    }
+
+    public static final class StubModServerLevel extends StubModLevel {
+        public StubModServerLevel(StubModResKey dimKey) {
+            super(dimKey);
+        }
+    }
+
+    public static final class StubModConn {
+        public double x;
+        public double y;
+        public double z;
+        public float yaw;
+        public float pitch;
+        public int calls;
+
+        public StubModConn() {}
+
+        public void sendTp(double x, double y, double z, float yaw, float pitch) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.yaw = yaw;
+            this.pitch = pitch;
+            this.calls++;
+        }
+    }
+
+    public static final class StubModPlayer extends StubModEntity {
+        public StubModConn conn = new StubModConn();
+        public StubModServerLevel tpLevel;
+        public double tpX;
+        public double tpY;
+        public double tpZ;
+        public float tpYaw;
+        public float tpPitch;
+        public Set<?> tpRel;
+        public boolean tpResetCam;
+        public int tp6Calls;
+        public int tp8Calls;
+        public boolean tp8Return = true;
+
+        public StubModPlayer(int id, StubModLevel level) {
+            this.id = id;
+            this.level = level;
+        }
+
+        public void tp6(StubModServerLevel lvl, double x, double y, double z, float yaw, float pitch) {
+            this.tpLevel = lvl;
+            this.level = lvl;
+            this.tpX = x;
+            this.tpY = y;
+            this.tpZ = z;
+            this.tpYaw = yaw;
+            this.tpPitch = pitch;
+            this.tp6Calls++;
+        }
+
+        public boolean tp8(
+                StubModServerLevel lvl, double x, double y, double z,
+                Set<?> rel, float yaw, float pitch, boolean resetCam) {
+            this.tpLevel = lvl;
+            this.tpX = x;
+            this.tpY = y;
+            this.tpZ = z;
+            this.tpRel = rel;
+            this.tpYaw = yaw;
+            this.tpPitch = pitch;
+            this.tpResetCam = resetCam;
+            this.tp8Calls++;
+            if (tp8Return) {
+                this.level = lvl;
+            }
+            return tp8Return;
+        }
+    }
+
+    public static final class StubModPlayerList {
+        public final List<StubModPlayer> players = new ArrayList<StubModPlayer>();
+
+        public StubModPlayerList() {}
+
+        public List<StubModPlayer> allPlayers() {
+            return players;
+        }
+    }
+
+    public static final class StubModServer {
+        public StubModServerLevel overworld;
+        public final Map<StubModResKey, StubModServerLevel> byKey = new HashMap<StubModResKey, StubModServerLevel>();
+        public final List<StubModServerLevel> all = new ArrayList<StubModServerLevel>();
+        public final StubModPlayerList playerList = new StubModPlayerList();
+
+        public StubModServer() {}
+
+        public void putLevel(StubModServerLevel lvl) {
+            if (lvl.dimKey == StubModLevel.OW) {
+                this.overworld = lvl;
+            }
+            this.byKey.put(lvl.dimKey, lvl);
+            if (!this.all.contains(lvl)) {
+                this.all.add(lvl);
+            }
+        }
+
+        public StubModServerLevel getOw() {
+            return overworld;
+        }
+
+        public StubModServerLevel levelFor(StubModResKey key) {
+            return byKey.get(key);
+        }
+
+        public Iterable<StubModServerLevel> levels() {
+            return all;
+        }
+
+        public StubModPlayerList listPlayers() {
+            return playerList;
+        }
+    }
+
+    public static final class Stub21Window {
+        public long handle = 0x11223344L;
+        public double guiScale = 2.0;
+        public int fbW = 1920;
+        public int fbH = 1080;
+        public int winW = 1920;
+        public int winH = 1080;
+
+        public Stub21Window() {}
+
+        public long winHandle() { return handle; }
+        public double scale() { return guiScale; }
+        public int width() { return fbW; }
+        public int height() { return fbH; }
+        public int screenW() { return winW; }
+        public int screenH() { return winH; }
+    }
+
+    public static final class Stub26Window {
+        public long handleVal = 0x55667788L;
+        public int guiScale = 3;
+        public int fbW = 1920;
+        public int fbH = 1080;
+        public int winW = 1920;
+        public int winH = 1080;
+
+        public Stub26Window() {}
+
+        public long handle() { return handleVal; }
+        public int getGuiScale() { return guiScale; }
+        public int getWidth() { return fbW; }
+        public int getHeight() { return fbH; }
+        public int getScreenWidth() { return winW; }
+        public int getScreenHeight() { return winH; }
+    }
+
+    public static final class Stub26BtnInfo {
+        public final int button;
+        public final int modifiers;
+
+        public Stub26BtnInfo(int button, int modifiers) {
+            this.button = button;
+            this.modifiers = modifiers;
+        }
+    }
+
+    public static final class StubModMouseHandler {
+        public final List<String> events = new ArrayList<String>();
+        public Runnable onPressHook;
+        public boolean throwOnPress;
+
+        public StubModMouseHandler() {}
+
+        @SuppressWarnings("unused")
+        private void onMove(long win, double x, double y) {
+            events.add("move:" + win + ":" + x + ":" + y);
+        }
+
+        @SuppressWarnings("unused")
+        private void onPress(long win, int button, int action, int mods) {
+            events.add("press:" + win + ":" + button + ":" + action + ":" + mods);
+            if (onPressHook != null) {
+                onPressHook.run();
+            }
+            if (throwOnPress) {
+                throw new RuntimeException("boom in onPress");
+            }
+        }
+
+        @SuppressWarnings("unused")
+        private void onButton(long win, Stub26BtnInfo info, int action) {
+            events.add("btn:" + win + ":" + info.button + ":" + info.modifiers + ":" + action);
+            if (onPressHook != null) {
+                onPressHook.run();
+            }
+            if (throwOnPress) {
+                throw new RuntimeException("boom in onButton");
+            }
+        }
+    }
+
+    public static final class Stub21Minecraft {
+        public Stub21Window window = new Stub21Window();
+        @SuppressWarnings("unused")
+        private StubModMouseHandler mouseHandler = new StubModMouseHandler();
+
+        public Stub21Minecraft() {}
+
+        public Stub21Window getWin() {
+            return window;
+        }
+
+        public StubModMouseHandler mouse() {
+            return mouseHandler;
+        }
+    }
+
+    public static final class Stub26Minecraft {
+        public Stub26Window window = new Stub26Window();
+        public StubModMouseHandler mouseHandler = new StubModMouseHandler();
+
+        public Stub26Minecraft() {}
+
+        public Stub26Window getWindow() {
+            return window;
+        }
+    }
+
+    // =========================================================================
+    // 1.7.10 legacy stubs
+    // =========================================================================
+
+    public static final class Stub17Item {
+        public final String id;
+        public final int maxStack;
+
+        public Stub17Item(String id, int maxStack) {
+            this.id = id;
+            this.maxStack = maxStack;
+        }
+    }
+
+    public static final class Stub17Nbt {
+        public final byte[] raw;
+
+        public Stub17Nbt(byte[] raw) {
+            this.raw = raw;
+        }
+    }
+
+    public static final class Stub17Stack {
+        public final Stub17Item item;
+        public int stackSize;
+        public int itemDamage;
+        public Stub17Nbt tag;
+
+        public Stub17Stack(Stub17Item item, int count, int damage) {
+            this.item = item;
+            this.stackSize = count;
+            this.itemDamage = damage;
+        }
+
+        public Stub17Stack(Stub17Item item, int count) {
+            this(item, count, 0);
+        }
+
+        public int maxStack() {
+            return item.maxStack;
+        }
+
+        public void setTag(Stub17Nbt t) {
+            this.tag = t;
+        }
+    }
+
+    public static final class Stub17Provider {
+        public int dimId;
+
+        public Stub17Provider(int dimId) {
+            this.dimId = dimId;
+        }
+    }
+
+    public static class Stub17Entity {
+        public int entityId;
+        public Stub17World worldObj;
+        public double motionX = 0.02;
+        public double motionY = 0.20;
+        public double motionZ = -0.02;
+        public float yaw;
+        public float pitch;
+
+        public Stub17Entity() {}
+
+        public int getEid() {
+            return entityId;
+        }
+    }
+
+    public static final class Stub17EntityItem extends Stub17Entity {
+        public final double x;
+        public final double y;
+        public final double z;
+        public final Stub17Stack stack;
+        public int delay = -1;
+
+        public Stub17EntityItem(Stub17World world, double x, double y, double z, Stub17Stack stack) {
+            this.worldObj = world;
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.stack = stack;
+        }
+    }
+
+    public static class Stub17World {
+        public final Stub17Provider provider;
+        public final List<Stub17Entity> spawned = new ArrayList<Stub17Entity>();
+
+        public Stub17World(int dimId) {
+            this.provider = new Stub17Provider(dimId);
+        }
+
+        public boolean spawnEnt(Stub17Entity e) {
+            spawned.add(e);
+            return true;
+        }
+    }
+
+    public static final class Stub17WorldServer extends Stub17World {
+        public Stub17WorldServer(int dimId) {
+            super(dimId);
+        }
+    }
+
+    public static final class Stub17NetHandler {
+        public double x;
+        public double y;
+        public double z;
+        public float yaw;
+        public float pitch;
+        public int calls;
+
+        public Stub17NetHandler() {}
+
+        public void setLoc(double x, double y, double z, float yaw, float pitch) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+            this.yaw = yaw;
+            this.pitch = pitch;
+            this.calls++;
+        }
+    }
+
+    public static final class Stub17Player extends Stub17Entity {
+        public Stub17NetHandler netHandler = new Stub17NetHandler();
+        public double posX;
+        public double posY;
+        public double posZ;
+        public int setPosCalls;
+
+        public Stub17Player(int id, Stub17World world) {
+            this.entityId = id;
+            this.worldObj = world;
+        }
+
+        public void setPosUpd(double x, double y, double z) {
+            this.posX = x;
+            this.posY = y;
+            this.posZ = z;
+            this.setPosCalls++;
+        }
+    }
+
+    public static final class Stub17CfgMgr {
+        public final List<Stub17Player> players = new ArrayList<Stub17Player>();
+        public int lastTransferDim = Integer.MIN_VALUE;
+        public int transferCalls;
+        public final Stub17Server server;
+
+        public Stub17CfgMgr(Stub17Server server) {
+            this.server = server;
+        }
+
+        public void transfer(Stub17Player p, int dim) {
+            this.lastTransferDim = dim;
+            this.transferCalls++;
+            Stub17WorldServer target = server.worlds.get(Integer.valueOf(dim));
+            if (target != null) {
+                p.worldObj = target;
+            }
+        }
+    }
+
+    public static final class Stub17Server {
+        public final Map<Integer, Stub17WorldServer> worlds = new HashMap<Integer, Stub17WorldServer>();
+        public final Stub17CfgMgr cfg = new Stub17CfgMgr(this);
+
+        public Stub17Server() {}
+
+        public Stub17WorldServer worldFor(int dim) {
+            return worlds.get(Integer.valueOf(dim));
+        }
+
+        public Stub17CfgMgr cfgMgr() {
+            return cfg;
+        }
+    }
+
+    public static final class Stub17Settings {
+        public int guiScale = 2;
+
+        public Stub17Settings() {}
+    }
+
+    public static class Stub17GuiScreen {
+        public int width;
+        public int height;
+        public int eventButton = -1;
+        public long lastMouseEvent;
+        public final List<String> events = new ArrayList<String>();
+        public Runnable clickHook;
+
+        public Stub17GuiScreen(int width, int height) {
+            this.width = width;
+            this.height = height;
+        }
+
+        protected void onClicked(int gx, int gy, int button) {
+            events.add("down:" + gx + ":" + gy + ":" + button);
+            if (clickHook != null) {
+                clickHook.run();
+            }
+        }
+
+        protected void onMovedOrUp(int gx, int gy, int state) {
+            events.add("upOrMove:" + gx + ":" + gy + ":" + state);
+        }
+
+        protected void onClickMove(int gx, int gy, int button, long elapsedMs) {
+            events.add("drag:" + gx + ":" + gy + ":" + button + ":" + elapsedMs);
+        }
+    }
+
+    public static final class Stub17MainMenu extends Stub17GuiScreen {
+        public Stub17MainMenu(int width, int height) {
+            super(width, height);
+        }
+
+        @Override
+        protected void onClicked(int gx, int gy, int button) {
+            events.add("menuDown:" + gx + ":" + gy + ":" + button);
+            super.onClicked(gx, gy, button);
+        }
+    }
+
+    public static final class Stub17Minecraft {
+        public Stub17GuiScreen currentScreen;
+        public int displayWidth = 1280;
+        public int displayHeight = 720;
+        public Stub17Settings gameSettings = new Stub17Settings();
+
+        public Stub17Minecraft() {}
+    }
+
+    // =========================================================================
+    // Test runner
+    // =========================================================================
+
+    public static void main(String[] args) throws Exception {
+        testResourceKeyAndVelocityCodecs();
+        testDropItemsInvalidPayloads();
+        testDropItemsMultiStackAndVersions();
+        testDropItemsMetadataAndFailClosed();
+        testDropItemsProxyItemDefAndRegistry();
+        testDropItemsRetryQueueAndOverflow();
+        testTeleport121();
+        testTeleport26();
+        testTeleport17();
+        testTeleportValidation();
+        testSynthMouse121();
+        testSynthMouse26();
+        testSynthMouse17();
+        testSynthMouseValidationAndReentrancy();
+        testUnifiedDispatch();
+
+        System.out.println("[HostWorldActionsTest] passed=" + passed + " failed=" + failed);
+        if (failed > 0) {
+            System.exit(1);
+        }
+    }
+
+    // =========================================================================
+    // Tests
+    // =========================================================================
+
+    private static void testResourceKeyAndVelocityCodecs() {
+        checkEq(1, HostWorldActions.foldId28(0L), "foldId28(0) == 1");
+        checkEq(1, HostWorldActions.foldId28(0x1234_5678L << 56), "foldId28(high-only zero) == 1");
+        long h = Xxh64.hash("minecraft:diamond_sword");
+        int f = HostWorldActions.foldId28(h);
+        check(f >= 1 && f <= 0x0FFFFFFF, "foldId28 range");
+        long packed = HostWorldActions.packItemKey(h, 0x8000_0042);
+        checkEq(0, HostWorldActions.unpackResourceKind(packed), "kind item");
+        checkEq(f, HostWorldActions.unpackResourceId(packed), "id28 roundtrip");
+        checkEq(0x8000_0042, HostWorldActions.unpackMetaId(packed), "metaId roundtrip");
+        checkEq(0L, HostWorldActions.packItemKey(0L, 123), "zero hash returns 0");
+
+        int v0 = HostWorldActions.packVelocity(0.0, 0.0, 0.0);
+        checkEq(0, v0, "zero velocity packs to 0");
+        int vp = HostWorldActions.packVelocity(0.25, -0.5, 1.0);
+        double[] uv = HostWorldActions.unpackVelocity(vp);
+        checkNear(0.25, uv[0], 1e-6, "vel vx");
+        checkNear(-0.5, uv[1], 1e-6, "vel vy");
+        checkNear(1.0, uv[2], 1e-6, "vel vz");
+
+        int vClamp = HostWorldActions.packVelocity(99.0, -99.0, Double.NaN);
+        double[] uc = HostWorldActions.unpackVelocity(vClamp);
+        checkNear(511.0 / 256.0, uc[0], 1e-6, "vel clamp max");
+        checkNear(-512.0 / 256.0, uc[1], 1e-6, "vel clamp min");
+        checkNear(0.0, uc[2], 1e-6, "vel NaN -> 0");
+
+        // Pad bytes ignored on CMD_SYNTH_MOUSE decode (matching Blood wire codec).
+        byte[] raw = HostWorldActions.encodeSynthMouse(128.0f, 256.5f, 1, 0, HostAbi.SYNTH_MOUSE_FLAG_FRAMEBUFFER);
+        raw[HostAbi.CMD_SYNTH_MOUSE_OFF_PAD] = (byte) 0xAB;
+        raw[HostAbi.CMD_SYNTH_MOUSE_OFF_PAD + 1] = (byte) 0xCD;
+        SynthMouseCommand dec = HostWorldActions.decodeSynthMouse(raw, 0, raw.length);
+        check(dec != null, "synth mouse ignores pad");
+        checkNear(128.0, dec.x, 1e-6, "synth x");
+        checkNear(256.5, dec.y, 1e-6, "synth y");
+        checkEq(1, dec.button, "synth btn");
+        checkEq(0, dec.action, "synth act");
+        check(dec.isFramebufferCoords(), "synth fb flag");
+    }
+
+    private static void testDropItemsInvalidPayloads() throws Exception {
+        SymbolTable sym = buildSym21(true, true, true, true);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym, loader(), null);
+        long validKey = HostWorldActions.packItemKey(Xxh64.hash("minecraft:stone"), 0);
+
+        check(!act.handleDropItems(null, null, 0, 0), "drop null payload");
+        check(!act.handleDropItems(null, new byte[0], 0, 0), "drop empty payload");
+        check(!act.handleDropItems(null, new byte[15], 0, 15), "drop 15 B");
+        check(!act.handleDropItems(null, new byte[17], 0, 17), "drop 17 B trailing byte for count=0");
+        byte[] count2Short = new byte[32];
+        count2Short[2] = 2; // count = 2 needs 48 B
+        check(!act.handleDropItems(null, count2Short, 0, 32), "drop count=2 truncated");
+        byte[] valid = HostWorldActions.encodeDropItems(0, 0, 1, 2, 3, validKey, 1);
+        check(!act.handleDropItems(null, valid, -1, 32), "drop negative offset");
+        check(!act.handleDropItems(null, valid, 1, 32), "drop offset overflow");
+        check(!act.handleDropItems(null, HostWorldActions.encodeDropItems(0, 0, 0, 0, 0, 0L, 1), 0, 32),
+                "drop empty keyBits");
+        check(!act.handleDropItems(null, HostWorldActions.encodeDropItems(0, 0, 0, 0, 0,
+                HostWorldActions.packResourceKey(1, 5, 0), 1), 0, 32), "drop non-item fluid kind");
+        check(!act.handleDropItems(null, HostWorldActions.encodeDropItems(0, 0, 0, 0, 0,
+                HostWorldActions.packResourceKey(0, 0, 7), 1), 0, 32), "drop zero id28");
+        check(!act.handleDropItems(null, HostWorldActions.encodeDropItems(0, 0, 0, 0, 0,
+                HostWorldActions.packResourceKey(0, 5, ComponentInternBridge.META_ID_INVALID), 1), 0, 32),
+                "drop META_ID_INVALID");
+        check(!act.handleDropItems(null, HostWorldActions.encodeDropItems(0, 0, 0, 0, 0, validKey, 0L), 0, 32),
+                "drop zero amount");
+        check(!act.handleDropItems(null, HostWorldActions.encodeDropItems(0, 0, 0, 0, 0, validKey, -5L), 0, 32),
+                "drop negative amount");
+        check(!act.handleDropItems(null, HostWorldActions.encodeDropItems(0, 0, 0, 0, 0,
+                validKey, (long) Integer.MAX_VALUE + 1L), 0, 32), "drop > Integer.MAX_VALUE");
+        checkEq(0, act.pendingDropCount(), "invalid payloads never enqueue");
+
+        // count == 0 is valid no-op.
+        byte[] emptyDrop = HostWorldActions.encodeDropItems(0, 0, 0, 0, 0, new long[0], new long[0]);
+        checkEq(16, emptyDrop.length, "empty drop is 16 B");
+        check(act.handleDropItems(null, emptyDrop, 0, emptyDrop.length), "count=0 returns true");
+        checkEq(0, act.pendingDropCount(), "count=0 does not enqueue");
+    }
+
+    private static void testDropItemsMultiStackAndVersions() throws Exception {
+        long stoneHash = Xxh64.hash("minecraft:stone");
+        long pearlHash = Xxh64.hash("minecraft:ender_pearl");
+        long swordHash = Xxh64.hash("minecraft:diamond_sword");
+        long stoneKey = HostWorldActions.packItemKey(stoneHash, 0);
+        long pearlKey = HostWorldActions.packItemKey(pearlHash, 0);
+        long swordKey = HostWorldActions.packItemKey(swordHash, 0);
+
+        // --- 1.21.1 ---
+        StubModServer srv21 = new StubModServer();
+        StubModServerLevel ow21 = new StubModServerLevel(StubModLevel.OW);
+        StubModServerLevel nether21 = new StubModServerLevel(StubModLevel.NETHER);
+        srv21.putLevel(ow21);
+        srv21.putLevel(nether21);
+        final StubModItem stone21 = new StubModItem("minecraft:stone", 64);
+        final StubModItem pearl21 = new StubModItem("minecraft:ender_pearl", 16);
+        final StubModItem sword21 = new StubModItem("minecraft:diamond_sword", 1);
+
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        ReflectiveItemStackResolver res21 = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), null, null, null, null);
+        res21.registerItem("minecraft:stone", stone21);
+        res21.registerItem("minecraft:ender_pearl", pearl21);
+        res21.registerItem("minecraft:diamond_sword", sword21);
+        HostWorldActions act21 = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+
+        // 200 -> 64 + 64 + 64 + 8 at negative block coords in Nether (dim = -1).
+        byte[] p200 = HostWorldActions.encodeDropItems(-1, 0, -17, -64, 300, stoneKey, 200L);
+        check(act21.handleDropItems(srv21, p200, 0, p200.length), "21 drop 200 ok");
+        checkEq(0, ow21.spawned.size(), "21 overworld untouched");
+        checkEq(4, nether21.spawned.size(), "21 nether spawned 4 entities");
+        int[] expected200 = { 64, 64, 64, 8 };
+        Set<Object> seenStacks = Collections.newSetFromMap(new IdentityHashMap<Object, Boolean>());
+        for (int i = 0; i < 4; i++) {
+            StubModItemEntity ie = (StubModItemEntity) nether21.spawned.get(i);
+            checkEq(expected200[i], ie.stack.count, "21 split[" + i + "]");
+            check(seenStacks.add(ie.stack), "21 distinct stack instance " + i);
+            checkNear(-16.5, ie.x, 1e-9, "21 center x");
+            checkNear(-63.5, ie.y, 1e-9, "21 center y");
+            checkNear(300.5, ie.z, 1e-9, "21 center z");
+            check(ie.defaultPickupCalled && ie.pickupDelay == 10, "21 default pickup delay");
+            check(!ie.velocitySet, "21 velPacked=0 keeps default ctor velocity");
+        }
+
+        // maxStack=16: 50 -> 16 + 16 + 16 + 2 with explicit velocity, sliced with offset.
+        int vel = HostWorldActions.packVelocity(0.5, 0.25, -0.125);
+        byte[] p50 = HostWorldActions.encodeDropItems(0, vel, 10, 70, -5, pearlKey, 50L);
+        byte[] padded = new byte[p50.length + 7];
+        System.arraycopy(p50, 0, padded, 3, p50.length);
+        check(act21.handleDropItems(srv21, padded, 3, p50.length), "21 drop 50 pearls ok");
+        checkEq(4, ow21.spawned.size(), "21 pearls split into 4");
+        int[] exp50 = { 16, 16, 16, 2 };
+        for (int i = 0; i < 4; i++) {
+            StubModItemEntity ie = (StubModItemEntity) ow21.spawned.get(i);
+            checkEq(exp50[i], ie.stack.count, "21 pearl split[" + i + "]");
+            check(ie.velocitySet, "21 vel applied");
+            checkNear(0.5, ie.vx, 1e-6, "21 vx");
+            checkNear(0.25, ie.vy, 1e-6, "21 vy");
+            checkNear(-0.125, ie.vz, 1e-6, "21 vz");
+        }
+
+        // Multi-entry + maxStack=1 (3 swords + 70 stone -> 3 + 2 = 5 entities).
+        ow21.spawned.clear();
+        byte[] multi = HostWorldActions.encodeDropItems(0, 0, 1, 2, 3,
+                new long[] { swordKey, stoneKey }, new long[] { 3L, 70L });
+        check(act21.handleDropItems(srv21, multi, 0, multi.length), "21 multi drop ok");
+        checkEq(5, ow21.spawned.size(), "21 multi spawned 5");
+        checkEq(1, ((StubModItemEntity) ow21.spawned.get(0)).stack.count, "21 sword 0");
+        checkEq(1, ((StubModItemEntity) ow21.spawned.get(1)).stack.count, "21 sword 1");
+        checkEq(1, ((StubModItemEntity) ow21.spawned.get(2)).stack.count, "21 sword 2");
+        checkEq(64, ((StubModItemEntity) ow21.spawned.get(3)).stack.count, "21 stone 0");
+        checkEq(6, ((StubModItemEntity) ow21.spawned.get(4)).stack.count, "21 stone 1");
+
+        // Cap guard: > MAX_ENTITIES_PER_DROP rejected.
+        ow21.spawned.clear();
+        byte[] huge = HostWorldActions.encodeDropItems(0, 0, 0, 0, 0,
+                swordKey, HostWorldActions.MAX_ENTITIES_PER_DROP + 1L);
+        check(!act21.handleDropItems(srv21, huge, 0, huge.length), "21 entity cap rejected");
+        checkEq(0, ow21.spawned.size(), "21 entity cap spawned 0");
+
+        // --- 26.1.2 (using setPickUpDelay(10) fallback when setDefaultPickUpDelay omitted) ---
+        SymbolTable sym26 = buildSym26(true);
+        StubModServer srv26 = new StubModServer();
+        StubModServerLevel ow26 = new StubModServerLevel(StubModLevel.OW);
+        srv26.putLevel(ow26);
+        ReflectiveItemStackResolver res26 = new ReflectiveItemStackResolver(
+                HostAbi.MC_26_1_2, sym26, loader(), null, null, null, null);
+        res26.registerItem("minecraft:stone", stone21);
+        HostWorldActions act26 = new HostWorldActions(HostAbi.MC_26_1_2, sym26, loader(), res26, null);
+        byte[] p200Ow = HostWorldActions.encodeDropItems(0, 0, 0, 64, 0, stoneKey, 200L);
+        check(act26.handleDropItems(srv26, p200Ow, 0, p200Ow.length), "26 drop 200 ok");
+        checkEq(4, ow26.spawned.size(), "26 spawned 4");
+        checkEq(8, ((StubModItemEntity) ow26.spawned.get(3)).stack.count, "26 remainder 8");
+        checkEq(10, ((StubModItemEntity) ow26.spawned.get(0)).pickupDelay, "26 pickupDelay=10");
+
+        // --- 1.7.10 ---
+        SymbolTable sym17 = buildSym17(true, true);
+        Stub17Server srv17 = new Stub17Server();
+        Stub17WorldServer ow17 = new Stub17WorldServer(0);
+        srv17.worlds.put(Integer.valueOf(0), ow17);
+        ReflectiveItemStackResolver res17 = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_7_10, sym17, loader(), null, null, null, null);
+        res17.registerItem("stone", new Stub17Item("minecraft:stone", 64));
+        HostWorldActions act17 = new HostWorldActions(HostAbi.MC_1_7_10, sym17, loader(), res17, null);
+        byte[] p200Vel = HostWorldActions.encodeDropItems(0, vel, 4, 65, -2, stoneKey, 200L);
+        check(act17.handleDropItems(srv17, p200Vel, 0, p200Vel.length), "17 drop 200 ok");
+        checkEq(4, ow17.spawned.size(), "17 spawned 4");
+        for (int i = 0; i < 4; i++) {
+            Stub17EntityItem ei = (Stub17EntityItem) ow17.spawned.get(i);
+            checkEq(expected200[i], ei.stack.stackSize, "17 split[" + i + "]");
+            checkEq(10, ei.delay, "17 delayBeforeCanPickup == 10");
+            checkNear(4.5, ei.x, 1e-9, "17 center x");
+            checkNear(0.5, ei.motionX, 1e-6, "17 motionX");
+            checkNear(0.25, ei.motionY, 1e-6, "17 motionY");
+            checkNear(-0.125, ei.motionZ, 1e-6, "17 motionZ");
+        }
+        checkEq(4L, act17.spawnedEntityCount(), "17 spawned count");
+    }
+
+    private static void testDropItemsMetadataAndFailClosed() throws Exception {
+        long cardHash = Xxh64.hash("laserio:card_item");
+        ComponentInternBridge bridge = new ComponentInternBridge();
+        int metaId = bridge.internPatch(Arrays.asList(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(17)),
+                ComponentEntry.present(ComponentInternBridge.KEY_UNBREAKABLE,
+                        ComponentInternBridge.encodeBoolPayload(true))));
+        check(metaId != 0, "interned metaId != 0");
+        long cardMetaKey = HostWorldActions.packItemKey(cardHash, metaId);
+        long cardPlainKey = HostWorldActions.packItemKey(cardHash, 0);
+        long cardUnknownMeta = HostWorldActions.packItemKey(cardHash, metaId + 999);
+
+        StubModItem cardItem = new StubModItem("laserio:card_item", 64);
+        HostPatchBridge patchBridge = new HostPatchBridge() {
+            @Override
+            public Object getComponentsPatch(Object hostStack) {
+                return ((StubModStack) hostStack).appliedPatch;
+            }
+            @Override
+            public boolean isPatchEmpty(Object hostPatch) {
+                return hostPatch == null || ((StubModPatch) hostPatch).isEmpty();
+            }
+            @Override
+            public Map<String, Optional<Object>> readPatchEntries(Object hostPatch) {
+                return ((StubModPatch) hostPatch).entries;
+            }
+            @Override
+            public Object buildPatch(Map<String, Optional<Object>> entries) {
+                return new StubModPatch(new HashMap<String, Optional<Object>>(entries));
+            }
+            @Override
+            public Object createStack(long itemHash, int count, Object hostPatch) {
+                // Return null so ReflectiveItemStackResolver uses the applyComponentsAndValidate path.
+                return null;
+            }
+        };
+        NbtOpsCodec stubCodec = new NbtOpsCodec() {
+            @Override
+            public Tag encodeToNbt(String keyId, Object value) throws IOException {
+                return NbtOpsCodec.DEFAULT.encodeToNbt(keyId, value);
+            }
+            @Override
+            public Object decodeFromNbt(String keyId, Tag tag) {
+                if (tag instanceof IntTag) {
+                    return Integer.valueOf(((IntTag) tag).value());
+                }
+                if (tag instanceof ByteTag) {
+                    return Boolean.valueOf(((ByteTag) tag).value() != 0);
+                }
+                return tag != null ? tag.toString() : null;
+            }
+        };
+        ModernComponentSerializer modSer = new ModernComponentSerializer(stubCodec, patchBridge);
+
+        // 1.21.1 success: MCP1 patch restored on every split stack (130 -> 64 + 64 + 2).
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        StubModServer srv21 = new StubModServer();
+        StubModServerLevel ow21 = new StubModServerLevel(StubModLevel.OW);
+        srv21.putLevel(ow21);
+        ReflectiveItemStackResolver res21 = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), bridge, modSer, null, null);
+        res21.registerItem("laserio:card_item", cardItem);
+        HostWorldActions act21 = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res21, null);
+
+        byte[] p130 = HostWorldActions.encodeDropItems(0, 0, 2, 64, 2, cardMetaKey, 130L);
+        check(act21.handleDropItems(srv21, p130, 0, p130.length), "21 MCP1 drop ok");
+        checkEq(3, ow21.spawned.size(), "21 MCP1 spawned 3");
+        for (int i = 0; i < 3; i++) {
+            StubModStack st = ((StubModItemEntity) ow21.spawned.get(i)).stack;
+            check(st.appliedPatch != null, "21 MCP1 patch applied on chunk " + i);
+            check(st.appliedPatch.entries.containsKey(ComponentInternBridge.KEY_DAMAGE), "21 damage present");
+            check(st.appliedPatch.entries.containsKey(ComponentInternBridge.KEY_UNBREAKABLE), "21 unbreakable present");
+        }
+
+        // Fail closed 1: unknown metaId -> false, 0 spawned (no bare stack).
+        ow21.spawned.clear();
+        byte[] pUnk = HostWorldActions.encodeDropItems(0, 0, 2, 64, 2, cardUnknownMeta, 1L);
+        check(!act21.handleDropItems(srv21, pUnk, 0, pUnk.length), "21 unknown metaId rejected");
+        checkEq(0, ow21.spawned.size(), "21 unknown metaId spawned 0");
+
+        // Fail closed 2: multi-entry atomicity (valid plain + failing meta -> 0 spawned).
+        byte[] pMixed = HostWorldActions.encodeDropItems(0, 0, 2, 64, 2,
+                new long[] { cardPlainKey, cardUnknownMeta }, new long[] { 5L, 1L });
+        check(!act21.handleDropItems(srv21, pMixed, 0, pMixed.length), "21 mixed invalid meta rejected");
+        checkEq(0, ow21.spawned.size(), "21 mixed drop spawned 0 (atomic)");
+
+        // Fail closed 3: no ComponentInternBridge -> false, 0 spawned.
+        ReflectiveItemStackResolver noBridge = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), null, modSer, null, null);
+        noBridge.registerItem("laserio:card_item", cardItem);
+        HostWorldActions actNoBridge = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), noBridge, null);
+        check(!actNoBridge.handleDropItems(srv21, p130, 0, p130.length), "21 no bridge rejects metaId");
+        checkEq(0, ow21.spawned.size(), "21 no bridge spawned 0");
+
+        // Fail closed 4: ModernComponentSerializer without HostPatchBridge -> false, 0 spawned.
+        ReflectiveItemStackResolver noPatchBridge = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), bridge, ModernComponentSerializer.INSTANCE, null, null);
+        noPatchBridge.registerItem("laserio:card_item", cardItem);
+        HostWorldActions actNoPb = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), noPatchBridge, null);
+        check(!actNoPb.handleDropItems(srv21, p130, 0, p130.length), "21 no host patch bridge rejects metaId");
+        checkEq(0, ow21.spawned.size(), "21 no host patch bridge spawned 0");
+
+        // Fail closed 5: applyComponents throws -> false, 0 spawned.
+        StubModStack.throwOnApply = true;
+        try {
+            check(!act21.handleDropItems(srv21, p130, 0, p130.length), "21 throwing applyPatch rejects metaId");
+            checkEq(0, ow21.spawned.size(), "21 throwing applyPatch spawned 0");
+        } finally {
+            StubModStack.throwOnApply = false;
+        }
+
+        // Fail closed 6: applyComponents unbound -> false, 0 spawned.
+        SymbolTable symNoApply = buildSym21(true, true, true, false);
+        ReflectiveItemStackResolver resNoApply = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, symNoApply, loader(), bridge, modSer, null, null);
+        resNoApply.registerItem("laserio:card_item", cardItem);
+        HostWorldActions actNoApply = new HostWorldActions(HostAbi.MC_1_21_1, symNoApply, loader(), resNoApply, null);
+        check(!actNoApply.handleDropItems(srv21, p130, 0, p130.length), "21 unbound applyPatch rejects metaId");
+        checkEq(0, ow21.spawned.size(), "21 unbound applyPatch spawned 0");
+
+        // 26.1.2 direct hostStack return from HostPatchBridge.
+        HostPatchBridge directBridge = new HostPatchBridge() {
+            @Override public Object getComponentsPatch(Object s) { return ((StubModStack) s).appliedPatch; }
+            @Override public boolean isPatchEmpty(Object p) { return ((StubModPatch) p).isEmpty(); }
+            @Override public Map<String, Optional<Object>> readPatchEntries(Object p) { return ((StubModPatch) p).entries; }
+            @Override public Object buildPatch(Map<String, Optional<Object>> e) { return new StubModPatch(e); }
+            @Override
+            public Object createStack(long ih, int cnt, Object hp) {
+                StubModStack s = new StubModStack(cardItem, cnt);
+                s.appliedPatch = (StubModPatch) hp;
+                return s;
+            }
+        };
+        SymbolTable sym26 = buildSym26(true);
+        StubModServer srv26 = new StubModServer();
+        StubModServerLevel ow26 = new StubModServerLevel(StubModLevel.OW);
+        srv26.putLevel(ow26);
+        ReflectiveItemStackResolver res26 = new ReflectiveItemStackResolver(
+                HostAbi.MC_26_1_2, sym26, loader(), bridge,
+                new ModernComponentSerializer(stubCodec, directBridge), null, null);
+        res26.registerItem("laserio:card_item", cardItem);
+        HostWorldActions act26 = new HostWorldActions(HostAbi.MC_26_1_2, sym26, loader(), res26, null);
+        check(act26.handleDropItems(srv26, p130, 0, p130.length), "26 MCP1 direct hostStack ok");
+        checkEq(3, ow26.spawned.size(), "26 MCP1 spawned 3");
+        check(((StubModItemEntity) ow26.spawned.get(0)).stack.appliedPatch != null, "26 patch preserved");
+
+        // 1.7.10 MCP1 metadata preserved (damage + NBT) and fail-closed on NBT failure.
+        SymbolTable sym17 = buildSym17(true, true);
+        Stub17Server srv17 = new Stub17Server();
+        Stub17WorldServer ow17 = new Stub17WorldServer(0);
+        srv17.worlds.put(Integer.valueOf(0), ow17);
+        Stub17Item card17 = new Stub17Item("laserio:card_item", 64);
+        ReflectiveItemStackResolver res17 = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_7_10, sym17, loader(), bridge, null, null, null);
+        res17.registerItem("laserio:card_item", card17);
+        final AtomicBoolean failNbt = new AtomicBoolean(false);
+        res17.setLegacyNbtReader(new LegacyNbtReader() {
+            @Override
+            public Object readCompound(byte[] nbtBytes) throws IOException {
+                if (failNbt.get()) {
+                    throw new IOException("corrupt nbt");
+                }
+                return new Stub17Nbt(nbtBytes);
+            }
+        });
+        HostWorldActions act17 = new HostWorldActions(HostAbi.MC_1_7_10, sym17, loader(), res17, null);
+        check(act17.handleDropItems(srv17, p130, 0, p130.length), "17 MCP1 drop ok");
+        checkEq(3, ow17.spawned.size(), "17 MCP1 spawned 3");
+        Stub17Stack s17 = ((Stub17EntityItem) ow17.spawned.get(0)).stack;
+        checkEq(17, s17.itemDamage, "17 damage restored");
+        check(s17.tag != null && s17.tag.raw.length > 0, "17 NBT tag restored");
+
+        // 1.7.10 fail closed when NBT reader fails.
+        ow17.spawned.clear();
+        failNbt.set(true);
+        check(!act17.handleDropItems(srv17, p130, 0, p130.length), "17 NBT read failure rejects metaId");
+        checkEq(0, ow17.spawned.size(), "17 NBT failure spawned 0");
+
+        // 1.7.10 fail closed when setTagCompound is unbound.
+        failNbt.set(false);
+        SymbolTable sym17NoTag = buildSym17(true, false);
+        ReflectiveItemStackResolver res17NoTag = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_7_10, sym17NoTag, loader(), bridge, null, null, null);
+        res17NoTag.registerItem("laserio:card_item", card17);
+        res17NoTag.setLegacyNbtReader(new LegacyNbtReader() {
+            @Override public Object readCompound(byte[] b) { return new Stub17Nbt(b); }
+        });
+        HostWorldActions act17NoTag = new HostWorldActions(HostAbi.MC_1_7_10, sym17NoTag, loader(), res17NoTag, null);
+        check(!act17NoTag.handleDropItems(srv17, p130, 0, p130.length), "17 unbound setTag rejects metaId");
+        checkEq(0, ow17.spawned.size(), "17 unbound setTag spawned 0");
+    }
+
+    private static void testDropItemsProxyItemDefAndRegistry() throws Exception {
+        String id = "enderio:conduit_energy";
+        long hash = Xxh64.hash(id);
+        StubModItem item = new StubModItem(id, 64);
+        StubModBuiltIn.ITEMS.clear();
+        StubModBuiltIn.ITEMS.add(item);
+
+        byte[] rawDef = new byte[ItemDef88.STRIDE];
+        putLe64(rawDef, ItemDef88.OFF_ID_HASH, hash);
+        rawDef[ItemDef88.OFF_MAX_STACK] = 64;
+        ItemDef88 def = ItemDef88.decodeRecord(rawDef, 0, 777, id);
+        ProxyItemFactory.registerItemDef(def);
+        try {
+            SymbolTable sym21 = buildSym21(true, true, true, true);
+            StubModServer srv = new StubModServer();
+            StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+            srv.putLevel(ow);
+            // Default constructor resolver must lazily scan BuiltInRegistries.ITEM and resolve defId 777 via ProxyItemFactory.
+            HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), null);
+            long defKey = HostWorldActions.packResourceKey(HostWorldActions.RESOURCE_KIND_ITEM, 777, 0);
+            byte[] payload = HostWorldActions.encodeDropItems(0, 0, 5, 65, 5, defKey, 12L);
+            check(act.handleDropItems(srv, payload, 0, payload.length), "proxy defId drop ok");
+            checkEq(1, ow.spawned.size(), "proxy defId spawned 1");
+            StubModItemEntity ie = (StubModItemEntity) ow.spawned.get(0);
+            check(ie.stack.item == item, "proxy defId resolved exact registry item");
+            checkEq(12, ie.stack.count, "proxy defId count 12");
+        } finally {
+            ProxyItemFactory.clearItemDefs();
+            StubModBuiltIn.ITEMS.clear();
+        }
+    }
+
+    private static void testDropItemsRetryQueueAndOverflow() throws Exception {
+        long stoneHash = Xxh64.hash("minecraft:stone");
+        long stoneKey = HostWorldActions.packItemKey(stoneHash, 0);
+        StubModItem stone = new StubModItem("minecraft:stone", 64);
+
+        SymbolTable sym21 = buildSym21(true, true, true, true);
+        ReflectiveItemStackResolver res = new ReflectiveItemStackResolver(
+                HostAbi.MC_1_21_1, sym21, loader(), null, null, null, null);
+        res.registerItem("minecraft:stone", stone);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), res, null);
+
+        StubModServer srv = new StubModServer();
+        byte[] owDrop = HostWorldActions.encodeDropItems(0, 0, 1, 64, 1, stoneKey, 10L);
+        byte[] netherDrop = HostWorldActions.encodeDropItems(-1, 0, 2, 64, 2, stoneKey, 20L);
+
+        check(act.handleDropItems(null, owDrop, 0, owDrop.length), "null server queues owDrop");
+        check(act.handleDropItems(srv, netherDrop, 0, netherDrop.length), "unloaded nether queues netherDrop");
+        checkEq(2, act.pendingDropCount(), "2 pending drops");
+        checkEq(0, act.flushPendingDrops(srv), "flush with no levels loaded returns 0");
+        checkEq(2, act.pendingDropCount(), "both remain queued");
+
+        // Load overworld only: owDrop flushes, netherDrop stays.
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        srv.putLevel(ow);
+        checkEq(1, act.flushPendingDrops(srv), "flush drains overworld only");
+        checkEq(1, act.pendingDropCount(), "nether still pending");
+        checkEq(1, ow.spawned.size(), "overworld received 1 entity");
+        checkEq(10, ((StubModItemEntity) ow.spawned.get(0)).stack.count, "owDrop count 10");
+
+        // Load nether: netherDrop flushes.
+        StubModServerLevel nether = new StubModServerLevel(StubModLevel.NETHER);
+        srv.putLevel(nether);
+        checkEq(1, act.flushPendingDrops(srv), "flush drains nether");
+        checkEq(0, act.pendingDropCount(), "queue empty");
+        checkEq(1, nether.spawned.size(), "nether received 1 entity");
+
+        // Fill queue to exact MAX_PENDING_DROPS = 256, verify 257th returns false.
+        byte[] endDrop = HostWorldActions.encodeDropItems(1, 0, 0, 64, 0, stoneKey, 1L);
+        for (int i = 0; i < HostWorldActions.MAX_PENDING_DROPS; i++) {
+            check(act.handleDropItems(srv, endDrop, 0, endDrop.length), "enqueue #" + i);
+        }
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, act.pendingDropCount(), "queue at exact cap 256");
+        check(!act.handleDropItems(srv, endDrop, 0, endDrop.length), "257th rejected");
+        checkEq(HostWorldActions.MAX_PENDING_DROPS, act.pendingDropCount(), "queue stays 256");
+        checkEq(1L, act.pendingOverflowCount(), "overflow count == 1");
+        act.clearPendingDrops();
+        checkEq(0, act.pendingDropCount(), "cleared");
+    }
+
+    private static void testTeleport121() throws Exception {
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        StubModServerLevel nether = new StubModServerLevel(StubModLevel.NETHER);
+        srv.putLevel(ow);
+        srv.putLevel(nether);
+        StubModPlayer p1 = new StubModPlayer(10, ow);
+        StubModPlayer p2 = new StubModPlayer(20, ow);
+        srv.playerList.players.add(p1);
+        srv.playerList.players.add(p2);
+
+        SymbolTable sym = buildSym21(true, true, true, true);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym, loader(), null);
+
+        // Same-dim, playerId=0 picks first player, pitch clamped to 90.
+        byte[] tpSame = HostWorldActions.encodeTeleport(12.5, 64.0, -3.25, 0, 135.0f, 120.0f, 0);
+        check(act.handleTeleport(srv, 0, tpSame, 0, tpSame.length), "21 same-dim tp ok");
+        checkEq(1, p1.tp6Calls, "21 p1 tp6 called");
+        check(p1.tpLevel == ow, "21 p1 stays in ow");
+        checkNear(12.5, p1.tpX, 1e-9, "21 p1 x");
+        checkNear(64.0, p1.tpY, 1e-9, "21 p1 y");
+        checkNear(-3.25, p1.tpZ, 1e-9, "21 p1 z");
+        checkNear(135.0, p1.tpYaw, 1e-6, "21 p1 yaw");
+        checkNear(90.0, p1.tpPitch, 1e-6, "21 p1 pitch clamped");
+
+        // Cross-dim targeting explicit playerId=20.
+        byte[] tpCross = HostWorldActions.encodeTeleport(100.0, 70.0, 200.0, -1, -45.0f, -150.0f, 20);
+        check(act.handleTeleport(srv, 0, tpCross, 0, tpCross.length), "21 cross-dim tp ok");
+        checkEq(1, p2.tp6Calls, "21 p2 tp6 called");
+        check(p2.tpLevel == nether, "21 p2 moved to nether");
+        checkNear(-90.0, p2.tpPitch, 1e-6, "21 p2 pitch clamped -90");
+
+        // Unknown playerId rejected.
+        byte[] tpMissing = HostWorldActions.encodeTeleport(0, 64, 0, 0, 0, 0, 999);
+        check(!act.handleTeleport(srv, 0, tpMissing, 0, tpMissing.length), "21 unknown player rejected");
+
+        // Unloaded cross-dim rejected.
+        byte[] tpEnd = HostWorldActions.encodeTeleport(0, 64, 0, 1, 0, 0, 10);
+        check(!act.handleTeleport(srv, 0, tpEnd, 0, tpEnd.length), "21 unloaded dim rejected");
+
+        // Fallback to connection.teleport when teleportTo is unbound (same-dim).
+        SymbolTable symConn = buildSym21(false, true, true, true);
+        HostWorldActions actConn = new HostWorldActions(HostAbi.MC_1_21_1, symConn, loader(), null);
+        check(actConn.handleTeleport(srv, 0, tpSame, 0, tpSame.length), "21 same-dim conn.teleport ok");
+        checkEq(1, p1.conn.calls, "21 conn.teleport called");
+        checkNear(135.0, p1.headYaw, 1e-6, "21 setYHeadRot called");
+        // Cross-dim without teleportTo must fail.
+        byte[] tpCrossP1 = HostWorldActions.encodeTeleport(1, 2, 3, -1, 0, 0, 10);
+        check(!actConn.handleTeleport(srv, 0, tpCrossP1, 0, tpCrossP1.length), "21 cross-dim fails without tp6");
+
+        // Fallback to absMoveTo when both teleportTo and connection.teleport are unbound.
+        SymbolTable symAbs = buildSym21(false, false, true, true);
+        HostWorldActions actAbs = new HostWorldActions(HostAbi.MC_1_21_1, symAbs, loader(), null);
+        check(actAbs.handleTeleport(srv, 0, tpSame, 0, tpSame.length), "21 same-dim absMoveTo ok");
+        checkEq(1, p1.absMoveCalls, "21 absMoveTo called");
+        checkNear(12.5, p1.absX, 1e-9, "21 absX");
+    }
+
+    private static void testTeleport26() throws Exception {
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        StubModServerLevel end = new StubModServerLevel(StubModLevel.END);
+        srv.putLevel(ow);
+        srv.putLevel(end);
+        StubModPlayer p = new StubModPlayer(42, ow);
+        srv.playerList.players.add(p);
+
+        SymbolTable sym26 = buildSym26(true);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_26_1_2, sym26, loader(), null);
+        byte[] tp = HostWorldActions.encodeTeleport(5.0, 80.0, 9.0, 1, 90.0f, -15.0f, 42);
+        check(act.handleTeleport(srv, 0, tp, 0, tp.length), "26 tp8 cross-dim ok");
+        checkEq(1, p.tp8Calls, "26 tp8 called");
+        check(p.tpLevel == end, "26 moved to end");
+        check(p.tpRel != null && p.tpRel.isEmpty(), "26 Set<Relative> empty");
+        check(!p.tpResetCam, "26 resetCamera false");
+        checkNear(90.0, p.tpYaw, 1e-6, "26 yaw");
+        checkNear(-15.0, p.tpPitch, 1e-6, "26 pitch");
+
+        p.tp8Return = false;
+        check(!act.handleTeleport(srv, 0, tp, 0, tp.length), "26 tp8 false propagates");
+    }
+
+    private static void testTeleport17() throws Exception {
+        Stub17Server srv = new Stub17Server();
+        Stub17WorldServer ow = new Stub17WorldServer(0);
+        Stub17WorldServer nether = new Stub17WorldServer(-1);
+        srv.worlds.put(Integer.valueOf(0), ow);
+        srv.worlds.put(Integer.valueOf(-1), nether);
+        Stub17Player p = new Stub17Player(7, ow);
+        srv.cfg.players.add(p);
+
+        SymbolTable sym17 = buildSym17(true, true);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_7_10, sym17, loader(), null);
+        byte[] tpSame = HostWorldActions.encodeTeleport(3.0, 70.0, -4.0, 0, 45.0f, 30.0f, 7);
+        check(act.handleTeleport(srv, 0, tpSame, 0, tpSame.length), "17 same-dim setPlayerLocation ok");
+        checkEq(1, p.netHandler.calls, "17 setPlayerLocation called");
+        checkEq(0, p.setPosCalls, "17 setPositionAndUpdate not double-called");
+        checkNear(45.0, p.netHandler.yaw, 1e-6, "17 yaw");
+        checkNear(30.0, p.netHandler.pitch, 1e-6, "17 pitch");
+
+        // Cross-dim calls transferPlayerToDimension then setPlayerLocation.
+        byte[] tpNether = HostWorldActions.encodeTeleport(10.0, 60.0, 20.0, -1, 180.0f, 0.0f, 7);
+        check(act.handleTeleport(srv, 0, tpNether, 0, tpNether.length), "17 cross-dim ok");
+        checkEq(1, srv.cfg.transferCalls, "17 transfer called");
+        checkEq(-1, srv.cfg.lastTransferDim, "17 transferred to -1");
+        checkEq(2, p.netHandler.calls, "17 setPlayerLocation called after transfer");
+
+        // Fallback to setPositionAndUpdate when netHandler is null.
+        p.netHandler = null;
+        byte[] tpFb = HostWorldActions.encodeTeleport(8.0, 65.0, 9.0, -1, 22.0f, -12.0f, 0);
+        check(act.handleTeleport(srv, 0, tpFb, 0, tpFb.length), "17 fallback setPositionAndUpdate ok");
+        checkEq(1, p.setPosCalls, "17 setPositionAndUpdate called");
+        checkNear(22.0, p.yaw, 1e-6, "17 yaw written");
+        checkNear(-12.0, p.pitch, 1e-6, "17 pitch written");
+
+        // Cross-dim fails when transferPlayerToDimension unbound.
+        SymbolTable symNoXfer = buildSym17(false, true);
+        HostWorldActions actNoXfer = new HostWorldActions(HostAbi.MC_1_7_10, symNoXfer, loader(), null);
+        check(!actNoXfer.handleTeleport(srv, 0, tpSame, 0, tpSame.length), "17 cross-dim without transfer fails");
+    }
+
+    private static void testTeleportValidation() throws Exception {
+        SymbolTable sym = buildSym21(true, true, true, true);
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        srv.putLevel(ow);
+        StubModPlayer p = new StubModPlayer(1, ow);
+        srv.playerList.players.add(p);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym, loader(), null);
+
+        check(!act.handleTeleport(srv, 0, null, 0, 0), "tp null");
+        check(!act.handleTeleport(srv, 0, new byte[39], 0, 39), "tp 39 B");
+        check(!act.handleTeleport(srv, 0, new byte[41], 0, 41), "tp 41 B");
+        check(!act.handleTeleport(null, 0, HostWorldActions.encodeTeleport(0, 0, 0, 0, 0, 0, 0), 0, 40), "tp null srv");
+
+        double[] badD = { Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY };
+        for (int i = 0; i < badD.length; i++) {
+            double b = badD[i];
+            check(!act.handleTeleport(srv, 0, HostWorldActions.encodeTeleport(b, 0, 0, 0, 0, 0, 0), 0, 40), "tp bad x");
+            check(!act.handleTeleport(srv, 0, HostWorldActions.encodeTeleport(0, b, 0, 0, 0, 0, 0), 0, 40), "tp bad y");
+            check(!act.handleTeleport(srv, 0, HostWorldActions.encodeTeleport(0, 0, b, 0, 0, 0, 0), 0, 40), "tp bad z");
+        }
+        float[] badF = { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY };
+        for (int i = 0; i < badF.length; i++) {
+            float b = badF[i];
+            check(!act.handleTeleport(srv, 0, HostWorldActions.encodeTeleport(0, 0, 0, 0, b, 0, 0), 0, 40), "tp bad yaw");
+            check(!act.handleTeleport(srv, 0, HostWorldActions.encodeTeleport(0, 0, 0, 0, 0, b, 0), 0, 40), "tp bad pitch");
+        }
+        checkEq(0, p.tp6Calls, "no tp called on invalid payloads");
+        check(!act.handleTeleport(srv, new TeleportCommand(Double.NaN, 0, 0, 0, 0, 0, 0, 0)), "direct cmd NaN rejected");
+    }
+
+    private static void testSynthMouse121() throws Exception {
+        SymbolTable sym = buildSym21(true, true, true, true);
+        Stub21Minecraft mc = new Stub21Minecraft();
+        mc.window.handle = 12345L;
+        mc.window.guiScale = 2.0;
+        mc.window.fbW = 1920;
+        mc.window.fbH = 1080;
+        mc.window.winW = 1920;
+        mc.window.winH = 1080;
+
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym, loader(), null);
+        // Logical GUI (100, 50) * scale 2 -> window (200, 100), MOVE only invokes onMove.
+        byte[] move = HostWorldActions.encodeSynthMouse(100.0f, 50.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE, 0);
+        check(act.handleSynthMouse(mc, move, 0, move.length), "21 mouse move ok");
+        checkEq(1, mc.mouse().events.size(), "21 move only 1 event");
+        checkEq("move:12345:200.0:100.0", mc.mouse().events.get(0), "21 move scaled");
+
+        // DOWN invokes onMove then private onPress; reserved upper flag bits must NOT leak into mods.
+        mc.mouse().events.clear();
+        byte[] down = HostWorldActions.encodeSynthMouse(
+                100.0f, 50.0f, 1, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0xA55A0000);
+        check(act.handleSynthMouse(mc, down, 0, down.length), "21 mouse down ok");
+        checkEq(2, mc.mouse().events.size(), "21 down emits move+press");
+        checkEq("move:12345:200.0:100.0", mc.mouse().events.get(0), "21 down move");
+        checkEq("press:12345:1:1:0", mc.mouse().events.get(1), "21 down press mods=0");
+        checkEq(1 << 1, act.synthMouseButtonsMask(), "21 button mask");
+
+        // 2x HiDPI Retina: fb=1920x1080, win=960x540, guiScale=4.0.
+        // Logical (100, 50) -> fb (400, 200) -> win (200, 100).
+        // Framebuffer (400, 200) -> win (200, 100).
+        mc.window.fbW = 1920;
+        mc.window.fbH = 1080;
+        mc.window.winW = 960;
+        mc.window.winH = 540;
+        mc.window.guiScale = 4.0;
+        mc.mouse().events.clear();
+        byte[] logRetina = HostWorldActions.encodeSynthMouse(100.0f, 50.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE, 0);
+        check(act.handleSynthMouse(mc, logRetina, 0, 16), "21 retina logical ok");
+        checkEq("move:12345:200.0:100.0", mc.mouse().events.get(0), "21 retina logical -> win");
+
+        mc.mouse().events.clear();
+        byte[] fbRetina = HostWorldActions.encodeSynthMouse(
+                400.0f, 200.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE, HostAbi.SYNTH_MOUSE_FLAG_FRAMEBUFFER);
+        check(act.handleSynthMouse(mc, fbRetina, 0, 16), "21 retina fb ok");
+        checkEq("move:12345:200.0:100.0", mc.mouse().events.get(0), "21 retina fb -> win");
+        checkNear(100.0, act.lastGuiMouseX(), 1e-4, "21 retina lastGuiX");
+        checkNear(50.0, act.lastGuiMouseY(), 1e-4, "21 retina lastGuiY");
+    }
+
+    private static void testSynthMouse26() throws Exception {
+        SymbolTable sym = buildSym26(true);
+        Stub26Minecraft mc = new Stub26Minecraft();
+        mc.window.handleVal = 98765L;
+        mc.window.guiScale = 3;
+        mc.window.fbW = 1280;
+        mc.window.fbH = 720;
+        mc.window.winW = 1280;
+        mc.window.winH = 720;
+
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_26_1_2, sym, loader(), null);
+        byte[] down = HostWorldActions.encodeSynthMouse(40.0f, 30.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0);
+        check(act.handleSynthMouse(mc, down, 0, 16), "26 mouse down ok");
+        checkEq(2, mc.mouseHandler.events.size(), "26 move+btn");
+        checkEq("move:98765:120.0:90.0", mc.mouseHandler.events.get(0), "26 move scaled by 3");
+        checkEq("btn:98765:0:0:1", mc.mouseHandler.events.get(1), "26 MouseButtonInfo dispatched");
+
+        mc.mouseHandler.events.clear();
+        byte[] upFb = HostWorldActions.encodeSynthMouse(
+                300.0f, 150.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_UP, HostAbi.SYNTH_MOUSE_FLAG_FRAMEBUFFER);
+        check(act.handleSynthMouse(mc, upFb, 0, 16), "26 mouse up fb ok");
+        checkEq("move:98765:300.0:150.0", mc.mouseHandler.events.get(0), "26 fb 1x move");
+        checkEq("btn:98765:0:0:0", mc.mouseHandler.events.get(1), "26 fb up");
+    }
+
+    private static void testSynthMouse17() throws Exception {
+        SymbolTable sym = buildSym17(true, true);
+        Stub17Minecraft mc = new Stub17Minecraft();
+        mc.displayWidth = 1280;
+        mc.displayHeight = 720;
+        mc.gameSettings.guiScale = 2;
+
+        final AtomicLong clock = new AtomicLong(1000L);
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_7_10, sym, loader(), null);
+        act.setClockMillis(new LongSupplier() {
+            @Override public long getAsLong() { return clock.get(); }
+        });
+
+        // No currentScreen -> false.
+        byte[] down = HostWorldActions.encodeSynthMouse(200.0f, 120.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0);
+        check(!act.handleSynthMouse(mc, down, 0, 16), "17 null screen returns false");
+
+        // Subclass GuiMainMenu verifies virtual dispatch of protected GuiScreen methods.
+        Stub17MainMenu menu = new Stub17MainMenu(640, 360);
+        mc.currentScreen = menu;
+        check(act.handleSynthMouse(mc, down, 0, 16), "17 down ok");
+        checkEq("menuDown:200:120:0", menu.events.get(0), "17 virtual override invoked");
+        checkEq("down:200:120:0", menu.events.get(1), "17 super mouseClicked invoked");
+        checkEq(0, menu.eventButton, "17 eventButton set");
+        checkEq(1000L, menu.lastMouseEvent, "17 lastMouseEvent set");
+
+        // MOVE while button 0 held -> mouseClickMove with elapsed ms.
+        clock.set(1250L);
+        byte[] drag = HostWorldActions.encodeSynthMouse(220.0f, 140.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE, 0);
+        check(act.handleSynthMouse(mc, drag, 0, 16), "17 drag ok");
+        checkEq("drag:220:140:0:250", menu.events.get(2), "17 mouseClickMove elapsed=250");
+
+        // UP -> mouseMovedOrUp with button 0.
+        clock.set(1300L);
+        byte[] up = HostWorldActions.encodeSynthMouse(220.0f, 140.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_UP, 0);
+        check(act.handleSynthMouse(mc, up, 0, 16), "17 up ok");
+        checkEq("upOrMove:220:140:0", menu.events.get(3), "17 mouseMovedOrUp release");
+        checkEq(-1, menu.eventButton, "17 eventButton cleared");
+
+        // MOVE while released, framebuffer coords (640, 360) in 1280x720 -> GUI (320, 180), state -1.
+        byte[] moveFb = HostWorldActions.encodeSynthMouse(
+                640.0f, 360.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE, HostAbi.SYNTH_MOUSE_FLAG_FRAMEBUFFER);
+        check(act.handleSynthMouse(mc, moveFb, 0, 16), "17 move fb ok");
+        checkEq("upOrMove:320:180:-1", menu.events.get(4), "17 fb scaled to 320x180");
+        checkNear(320.0, act.lastGuiMouseX(), 1e-6, "17 lastGuiX");
+        checkNear(180.0, act.lastGuiMouseY(), 1e-6, "17 lastGuiY");
+
+        // Fallback when screen.width/height are 0: uses InputDpiNormalizer.computeIntGuiScale (scale=2).
+        Stub17GuiScreen zeroSize = new Stub17GuiScreen(0, 0);
+        mc.currentScreen = zeroSize;
+        check(act.handleSynthMouse(mc, moveFb, 0, 16), "17 move fb fallback ok");
+        checkEq("upOrMove:320:180:-1", zeroSize.events.get(0), "17 fb fallback scaled by guiScale=2");
+
+        // Re-entrancy guard on 1.7.10.
+        final AtomicBoolean nested17 = new AtomicBoolean(true);
+        final AtomicBoolean saw17 = new AtomicBoolean(false);
+        zeroSize.clickHook = new Runnable() {
+            @Override
+            public void run() {
+                saw17.set(act.isDispatchingSyntheticMouse());
+                nested17.set(act.handleSynthMouse(mc, down, 0, 16));
+            }
+        };
+        check(act.handleSynthMouse(mc, down, 0, 16), "17 outer click ok");
+        check(saw17.get(), "17 guard true inside click");
+        check(!nested17.get(), "17 nested click rejected");
+        check(!act.isDispatchingSyntheticMouse(), "17 guard reset");
+    }
+
+    private static void testSynthMouseValidationAndReentrancy() throws Exception {
+        SymbolTable sym = buildSym21(true, true, true, true);
+        final Stub21Minecraft mc = new Stub21Minecraft();
+        final HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym, loader(), null);
+
+        check(!act.handleSynthMouse(mc, null, 0, 0), "mouse null");
+        check(!act.handleSynthMouse(mc, new byte[15], 0, 15), "mouse 15 B");
+        check(!act.handleSynthMouse(mc, new byte[17], 0, 17), "mouse 17 B");
+        check(!act.handleSynthMouse(null, HostWorldActions.encodeSynthMouse(0, 0, 0, 0, 0), 0, 16), "mouse null mc");
+        check(!act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(Float.NaN, 0, 0, 0, 0), 0, 16), "mouse NaN x");
+        check(!act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(0, Float.POSITIVE_INFINITY, 0, 0, 0), 0, 16), "mouse Inf y");
+        check(!act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(0, 0, 3, 1, 0), 0, 16), "mouse button=3");
+        check(!act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(0, 0, 255, 1, 0), 0, 16), "mouse button=255");
+        check(!act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(0, 0, 0, 3, 0), 0, 16), "mouse action=3");
+        check(!act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(0, 0, 0, 255, 0), 0, 16), "mouse action=255");
+        check(!act.handleSynthMouse(mc, new SynthMouseCommand(0, 0, -1, 1, 0)), "mouse direct button=-1");
+
+        // Re-entrancy guard: flag true inside callback, nested call rejected, reset in finally.
+        final AtomicBoolean sawFlag = new AtomicBoolean(false);
+        final AtomicBoolean sawThreadFlag = new AtomicBoolean(false);
+        final AtomicBoolean nestedResult = new AtomicBoolean(true);
+        final byte[] click = HostWorldActions.encodeSynthMouse(10.0f, 10.0f, 0, HostAbi.SYNTH_MOUSE_ACTION_DOWN, 0);
+        mc.mouse().onPressHook = new Runnable() {
+            @Override
+            public void run() {
+                sawFlag.set(act.isDispatchingSyntheticMouse());
+                sawThreadFlag.set(HostWorldActions.isCurrentThreadDispatchingSyntheticMouse());
+                nestedResult.set(act.handleSynthMouse(mc, click, 0, 16));
+            }
+        };
+        check(!act.isDispatchingSyntheticMouse(), "guard initially false");
+        check(act.handleSynthMouse(mc, click, 0, 16), "outer click ok");
+        check(sawFlag.get(), "guard true inside callback");
+        check(sawThreadFlag.get(), "thread guard true inside callback");
+        check(!nestedResult.get(), "nested re-entrant click rejected");
+        check(!act.isDispatchingSyntheticMouse(), "guard reset after return");
+        check(!HostWorldActions.isCurrentThreadDispatchingSyntheticMouse(), "thread guard reset");
+
+        // Throwing callback resets guard and records diagnostic error (no silent swallow).
+        mc.mouse().onPressHook = null;
+        mc.mouse().throwOnPress = true;
+        long beforeErr = act.errorCount();
+        check(!act.handleSynthMouse(mc, click, 0, 16), "throwing callback returns false");
+        check(!act.isDispatchingSyntheticMouse(), "guard reset after throw");
+        check(act.errorCount() == beforeErr + 1L, "error counted on throw");
+        check(act.diagnostics().totalRecorded() > 0L, "error logged to HostDiagRing");
+    }
+
+    private static void testUnifiedDispatch() throws Exception {
+        SymbolTable sym = buildSym21(true, true, true, true);
+        StubModServer srv = new StubModServer();
+        StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
+        srv.putLevel(ow);
+        StubModPlayer p = new StubModPlayer(1, ow);
+        srv.playerList.players.add(p);
+        Stub21Minecraft mc = new Stub21Minecraft();
+        HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym, loader(), null);
+
+        byte[] tp = HostWorldActions.encodeTeleport(1, 2, 3, 0, 0, 0, 0);
+        check(act.dispatchServerCommand(srv, HostAbi.CMD_TELEPORT, 0, tp, 0, 40), "dispatch CMD_TELEPORT");
+        byte[] emptyDrop = HostWorldActions.encodeDropItems(0, 0, 0, 0, 0, new long[0], new long[0]);
+        check(act.dispatchServerCommand(srv, HostAbi.CMD_DROP_ITEMS, 0, emptyDrop, 0, 16), "dispatch CMD_DROP_ITEMS");
+        check(!act.dispatchServerCommand(srv, HostAbi.CMD_SYNTH_MOUSE, 0, new byte[16], 0, 16), "server rejects mouse");
+
+        byte[] mv = HostWorldActions.encodeSynthMouse(5, 5, 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE, 0);
+        check(act.dispatchClientCommand(mc, HostAbi.CMD_SYNTH_MOUSE, 0, mv, 0, 16), "dispatch CMD_SYNTH_MOUSE");
+        check(!act.dispatchClientCommand(mc, HostAbi.CMD_TELEPORT, 0, tp, 0, 40), "client rejects tp");
+    }
+
+    // =========================================================================
+    // Synthetic MVMAP builders (100% SymbolTable-driven)
+    // =========================================================================
+
+    private static ClassLoader loader() {
+        return HostWorldActionsTest.class.getClassLoader();
+    }
+
+    private static String in(Class<?> c) {
+        return c.getName().replace('.', '/');
+    }
+
+    private static SymbolTable buildSym21(
+            boolean includeTp6, boolean includeConnTp, boolean includeAbsMove, boolean includeApplyPatch)
+            throws IOException {
+        MapBuilder b = new MapBuilder(HostAbi.MC_1_21_1);
+        b.cls("net/minecraft/client/Minecraft", Stub21Minecraft.class);
+        b.cls("com/mojang/blaze3d/platform/Window", Stub21Window.class);
+        b.cls("net/minecraft/client/MouseHandler", StubModMouseHandler.class);
+        b.cls("net/minecraft/server/MinecraftServer", StubModServer.class);
+        b.cls("net/minecraft/server/level/ServerLevel", StubModServerLevel.class);
+        b.cls("net/minecraft/world/level/Level", StubModLevel.class);
+        b.cls("net/minecraft/server/players/PlayerList", StubModPlayerList.class);
+        b.cls("net/minecraft/server/level/ServerPlayer", StubModPlayer.class);
+        b.cls("net/minecraft/server/network/ServerGamePacketListenerImpl", StubModConn.class);
+        b.cls("net/minecraft/world/entity/Entity", StubModEntity.class);
+        b.cls("net/minecraft/world/entity/item/ItemEntity", StubModItemEntity.class);
+        b.cls("net/minecraft/world/item/ItemStack", StubModStack.class);
+        b.cls("net/minecraft/world/item/Item", StubModItem.class);
+        b.cls("net/minecraft/world/level/ItemLike", StubModItemLike.class);
+        b.cls("net/minecraft/core/component/DataComponentPatch", StubModPatch.class);
+        b.cls("net/minecraft/core/registries/BuiltInRegistries", StubModBuiltIn.class);
+        b.cls("net/minecraft/core/Registry", StubModRegistry.class);
+        b.cls("net/minecraft/resources/ResourceKey", StubModResKey.class);
+        b.cls("net/minecraft/resources/ResourceLocation", StubModLoc.class);
+
+        b.mtd("net/minecraft/client/Minecraft", "getWindow", "()Lcom/mojang/blaze3d/platform/Window;", "getWin");
+        b.fld("net/minecraft/client/Minecraft", "mouseHandler", "mouseHandler", StubModMouseHandler.class);
+        b.mtd("com/mojang/blaze3d/platform/Window", "getWindow", "()J", "winHandle");
+        b.mtd("com/mojang/blaze3d/platform/Window", "getGuiScale", "()D", "scale");
+        b.mtd("com/mojang/blaze3d/platform/Window", "getWidth", "()I", "width");
+        b.mtd("com/mojang/blaze3d/platform/Window", "getHeight", "()I", "height");
+        b.mtd("com/mojang/blaze3d/platform/Window", "getScreenWidth", "()I", "screenW");
+        b.mtd("com/mojang/blaze3d/platform/Window", "getScreenHeight", "()I", "screenH");
+        b.mtd("net/minecraft/client/MouseHandler", "onMove", "(JDD)V", "onMove");
+        b.mtd("net/minecraft/client/MouseHandler", "onPress", "(JIII)V", "onPress");
+
+        b.mtd("net/minecraft/server/MinecraftServer", "overworld", "()Lnet/minecraft/server/level/ServerLevel;", "getOw");
+        b.mtd("net/minecraft/server/MinecraftServer", "getLevel",
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;", "levelFor");
+        b.mtd("net/minecraft/server/MinecraftServer", "getAllLevels", "()Ljava/lang/Iterable;", "levels");
+        b.mtd("net/minecraft/server/MinecraftServer", "getPlayerList",
+                "()Lnet/minecraft/server/players/PlayerList;", "listPlayers");
+        b.mtd("net/minecraft/server/players/PlayerList", "getPlayers", "()Ljava/util/List;", "allPlayers");
+        b.mtd("net/minecraft/world/level/Level", "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dim");
+        b.mtd("net/minecraft/resources/ResourceKey", "location", "()Lnet/minecraft/resources/ResourceLocation;", "getLoc");
+        b.fld("net/minecraft/world/level/Level", "OVERWORLD", "OW", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "NETHER", "NETHER", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "END", "END", StubModResKey.class);
+        b.mtd("net/minecraft/world/entity/Entity", "getId", "()I", "entityId");
+        b.mtd("net/minecraft/world/entity/Entity", "level", "()Lnet/minecraft/world/level/Level;", "curLevel");
+        b.mtd("net/minecraft/world/entity/Entity", "setDeltaMovement", "(DDD)V", "setVel");
+        b.mtd("net/minecraft/world/entity/Entity", "setYHeadRot", "(F)V", "setHeadYaw");
+        if (includeAbsMove) {
+            b.mtd("net/minecraft/world/entity/Entity", "absMoveTo", "(DDDFF)V", "moveAbs");
+        }
+        b.fld("net/minecraft/server/level/ServerPlayer", "connection", "conn", StubModConn.class);
+        if (includeConnTp) {
+            b.mtd("net/minecraft/server/network/ServerGamePacketListenerImpl", "teleport", "(DDDFF)V", "sendTp");
+        }
+        if (includeTp6) {
+            b.mtd("net/minecraft/server/level/ServerPlayer", "teleportTo",
+                    "(Lnet/minecraft/server/level/ServerLevel;DDDFF)V", "tp6");
+        }
+        b.mtd("net/minecraft/world/entity/item/ItemEntity", "setDefaultPickUpDelay", "()V", "defaultDelay");
+        b.mtd("net/minecraft/server/level/ServerLevel", "addFreshEntity",
+                "(Lnet/minecraft/world/entity/Entity;)Z", "addEntity");
+        b.mtd("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "maxStackVal");
+        b.mtd("net/minecraft/world/item/ItemStack", "setCount", "(I)V", "setStackCount");
+        if (includeApplyPatch) {
+            b.mtd("net/minecraft/world/item/ItemStack", "applyComponentsAndValidate",
+                    "(Lnet/minecraft/core/component/DataComponentPatch;)V", "applyPatch");
+        }
+        b.mtd("net/minecraft/core/component/DataComponentPatch", "isEmpty", "()Z", "isEmpty");
+        b.fld("net/minecraft/core/registries/BuiltInRegistries", "ITEM", "ITEMS", StubModRegistry.class);
+        b.mtd("net/minecraft/core/Registry", "getKey",
+                "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "keyOf");
+        return b.build();
+    }
+
+    private static SymbolTable buildSym26(boolean includeTp8) throws IOException {
+        MapBuilder b = new MapBuilder(HostAbi.MC_26_1_2);
+        b.cls("net/minecraft/client/Minecraft", Stub26Minecraft.class);
+        b.cls("com/mojang/blaze3d/platform/Window", Stub26Window.class);
+        b.cls("net/minecraft/client/MouseHandler", StubModMouseHandler.class);
+        b.cls("net/minecraft/client/input/MouseButtonInfo", Stub26BtnInfo.class);
+        b.cls("net/minecraft/server/MinecraftServer", StubModServer.class);
+        b.cls("net/minecraft/server/level/ServerLevel", StubModServerLevel.class);
+        b.cls("net/minecraft/world/level/Level", StubModLevel.class);
+        b.cls("net/minecraft/server/players/PlayerList", StubModPlayerList.class);
+        b.cls("net/minecraft/server/level/ServerPlayer", StubModPlayer.class);
+        b.cls("net/minecraft/server/network/ServerGamePacketListenerImpl", StubModConn.class);
+        b.cls("net/minecraft/world/entity/Entity", StubModEntity.class);
+        b.cls("net/minecraft/world/entity/item/ItemEntity", StubModItemEntity.class);
+        b.cls("net/minecraft/world/item/ItemStack", StubModStack.class);
+        b.cls("net/minecraft/world/item/Item", StubModItem.class);
+        b.cls("net/minecraft/world/level/ItemLike", StubModItemLike.class);
+        b.cls("net/minecraft/core/component/DataComponentPatch", StubModPatch.class);
+        b.cls("net/minecraft/core/registries/BuiltInRegistries", StubModBuiltIn.class);
+        b.cls("net/minecraft/core/Registry", StubModRegistry.class);
+        b.cls("net/minecraft/resources/ResourceKey", StubModResKey.class);
+        b.cls("net/minecraft/resources/Identifier", StubModLoc.class);
+
+        b.mtd("net/minecraft/server/MinecraftServer", "overworld", "()Lnet/minecraft/server/level/ServerLevel;", "getOw");
+        b.mtd("net/minecraft/server/MinecraftServer", "getLevel",
+                "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/server/level/ServerLevel;", "levelFor");
+        b.mtd("net/minecraft/server/MinecraftServer", "getAllLevels", "()Ljava/lang/Iterable;", "levels");
+        b.mtd("net/minecraft/server/MinecraftServer", "getPlayerList",
+                "()Lnet/minecraft/server/players/PlayerList;", "listPlayers");
+        b.mtd("net/minecraft/server/players/PlayerList", "getPlayers", "()Ljava/util/List;", "allPlayers");
+        b.mtd("net/minecraft/world/level/Level", "dimension", "()Lnet/minecraft/resources/ResourceKey;", "dim");
+        b.mtd("net/minecraft/resources/ResourceKey", "identifier", "()Lnet/minecraft/resources/Identifier;", "getLoc");
+        b.fld("net/minecraft/world/level/Level", "OVERWORLD", "OW", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "NETHER", "NETHER", StubModResKey.class);
+        b.fld("net/minecraft/world/level/Level", "END", "END", StubModResKey.class);
+        b.mtd("net/minecraft/world/entity/Entity", "getId", "()I", "entityId");
+        b.mtd("net/minecraft/world/entity/Entity", "level", "()Lnet/minecraft/world/level/Level;", "curLevel");
+        if (includeTp8) {
+            b.mtd("net/minecraft/server/level/ServerPlayer", "teleportTo",
+                    "(Lnet/minecraft/server/level/ServerLevel;DDDLjava/util/Set;FFZ)Z", "tp8");
+        }
+        // Only map setPickUpDelay(I)V (not setDefaultPickUpDelay) to exercise fallback.
+        b.mtd("net/minecraft/world/entity/item/ItemEntity", "setPickUpDelay", "(I)V", "delayTicks");
+        b.mtd("net/minecraft/server/level/ServerLevel", "addFreshEntity",
+                "(Lnet/minecraft/world/entity/Entity;)Z", "addEntity");
+        b.mtd("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "maxStackVal");
+        b.mtd("net/minecraft/world/item/ItemStack", "setCount", "(I)V", "setStackCount");
+        return b.build();
+    }
+
+    private static SymbolTable buildSym17(boolean includeTransfer, boolean includeSetTag) throws IOException {
+        MapBuilder b = new MapBuilder(HostAbi.MC_1_7_10);
+        b.cls("net/minecraft/client/Minecraft", Stub17Minecraft.class);
+        b.cls("net/minecraft/client/gui/GuiScreen", Stub17GuiScreen.class);
+        b.cls("net/minecraft/client/settings/GameSettings", Stub17Settings.class);
+        b.cls("net/minecraft/server/MinecraftServer", Stub17Server.class);
+        b.cls("net/minecraft/world/World", Stub17World.class);
+        b.cls("net/minecraft/world/WorldServer", Stub17WorldServer.class);
+        b.cls("net/minecraft/world/WorldProvider", Stub17Provider.class);
+        b.cls("net/minecraft/server/management/ServerConfigurationManager", Stub17CfgMgr.class);
+        b.cls("net/minecraft/entity/player/EntityPlayerMP", Stub17Player.class);
+        b.cls("net/minecraft/network/NetHandlerPlayServer", Stub17NetHandler.class);
+        b.cls("net/minecraft/entity/Entity", Stub17Entity.class);
+        b.cls("net/minecraft/entity/item/EntityItem", Stub17EntityItem.class);
+        b.cls("net/minecraft/item/ItemStack", Stub17Stack.class);
+        b.cls("net/minecraft/item/Item", Stub17Item.class);
+        b.cls("net/minecraft/nbt/NBTTagCompound", Stub17Nbt.class);
+
+        b.fld("net/minecraft/client/Minecraft", "currentScreen", "currentScreen", Stub17GuiScreen.class);
+        b.fldRaw("net/minecraft/client/Minecraft", "displayWidth", "displayWidth", "I");
+        b.fldRaw("net/minecraft/client/Minecraft", "displayHeight", "displayHeight", "I");
+        b.fld("net/minecraft/client/Minecraft", "gameSettings", "gameSettings", Stub17Settings.class);
+        b.fldRaw("net/minecraft/client/settings/GameSettings", "guiScale", "guiScale", "I");
+        b.fldRaw("net/minecraft/client/gui/GuiScreen", "width", "width", "I");
+        b.fldRaw("net/minecraft/client/gui/GuiScreen", "height", "height", "I");
+        b.fldRaw("net/minecraft/client/gui/GuiScreen", "eventButton", "eventButton", "I");
+        b.fldRaw("net/minecraft/client/gui/GuiScreen", "lastMouseEvent", "lastMouseEvent", "J");
+        b.mtd("net/minecraft/client/gui/GuiScreen", "mouseClicked", "(III)V", "onClicked");
+        b.mtd("net/minecraft/client/gui/GuiScreen", "mouseMovedOrUp", "(III)V", "onMovedOrUp");
+        b.mtd("net/minecraft/client/gui/GuiScreen", "mouseClickMove", "(IIIJ)V", "onClickMove");
+
+        b.mtd("net/minecraft/server/MinecraftServer", "worldServerForDimension",
+                "(I)Lnet/minecraft/world/WorldServer;", "worldFor");
+        b.mtd("net/minecraft/server/MinecraftServer", "getConfigurationManager",
+                "()Lnet/minecraft/server/management/ServerConfigurationManager;", "cfgMgr");
+        b.fld("net/minecraft/server/management/ServerConfigurationManager", "playerEntityList", "players", List.class);
+        if (includeTransfer) {
+            b.mtd("net/minecraft/server/management/ServerConfigurationManager", "transferPlayerToDimension",
+                    "(Lnet/minecraft/entity/player/EntityPlayerMP;I)V", "transfer");
+        }
+        b.fld("net/minecraft/world/World", "provider", "provider", Stub17Provider.class);
+        b.fldRaw("net/minecraft/world/WorldProvider", "dimensionId", "dimId", "I");
+        b.mtd("net/minecraft/entity/Entity", "getEntityId", "()I", "getEid");
+        b.fld("net/minecraft/entity/Entity", "worldObj", "worldObj", Stub17World.class);
+        b.fldRaw("net/minecraft/entity/Entity", "motionX", "motionX", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "motionY", "motionY", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "motionZ", "motionZ", "D");
+        b.fldRaw("net/minecraft/entity/Entity", "rotationYaw", "yaw", "F");
+        b.fldRaw("net/minecraft/entity/Entity", "rotationPitch", "pitch", "F");
+        b.fld("net/minecraft/entity/player/EntityPlayerMP", "playerNetServerHandler", "netHandler", Stub17NetHandler.class);
+        b.mtd("net/minecraft/network/NetHandlerPlayServer", "setPlayerLocation", "(DDDFF)V", "setLoc");
+        b.mtd("net/minecraft/entity/player/EntityPlayerMP", "setPositionAndUpdate", "(DDD)V", "setPosUpd");
+        b.fldRaw("net/minecraft/entity/item/EntityItem", "delayBeforeCanPickup", "delay", "I");
+        b.mtd("net/minecraft/world/World", "spawnEntityInWorld", "(Lnet/minecraft/entity/Entity;)Z", "spawnEnt");
+        b.mtd("net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "maxStack");
+        b.fldRaw("net/minecraft/item/ItemStack", "stackSize", "stackSize", "I");
+        if (includeSetTag) {
+            b.mtd("net/minecraft/item/ItemStack", "setTagCompound",
+                    "(Lnet/minecraft/nbt/NBTTagCompound;)V", "setTag");
+        }
+        return b.build();
+    }
+
+    private static final class RawEntry {
+        final long hash;
+        final String key;
+        final String obfName;
+        final String obfDesc;
+        final int flags;
+
+        RawEntry(String key, String obfName, String obfDesc, int flags) {
+            this.hash = Xxh64.hash(key);
+            this.key = key;
+            this.obfName = obfName;
+            this.obfDesc = obfDesc;
+            this.flags = flags;
+        }
+    }
+
+    private static final class MapBuilder {
+        private final int mcCode;
+        private final Map<String, String> classMap = new HashMap<String, String>();
+        private final List<RawEntry> entries = new ArrayList<RawEntry>();
+
+        MapBuilder(int mcCode) {
+            this.mcCode = mcCode;
+        }
+
+        void cls(String mojang, Class<?> target) {
+            String obf = in(target);
+            classMap.put(mojang, obf);
+            entries.add(new RawEntry("C\t" + mojang, obf, "", SymbolTable.KIND_CLASS));
+        }
+
+        void fld(String owner, String name, String obfName, Class<?> type) {
+            fldRaw(owner, name, obfName, "L" + in(type) + ";");
+        }
+
+        void fldRaw(String owner, String name, String obfName, String obfDesc) {
+            entries.add(new RawEntry("F\t" + owner + "\t" + name, obfName, obfDesc, SymbolTable.KIND_FIELD));
+        }
+
+        void mtd(String owner, String name, String mojangDesc, String obfName) {
+            entries.add(new RawEntry("M\t" + owner + "\t" + name + "\t" + mojangDesc,
+                    obfName, remapDesc(mojangDesc), SymbolTable.KIND_METHOD));
+        }
+
+        private String remapDesc(String desc) {
+            StringBuilder sb = new StringBuilder();
+            int i = 0;
+            while (i < desc.length()) {
+                char c = desc.charAt(i);
+                if (c == 'L') {
+                    int semi = desc.indexOf(';', i + 1);
+                    String orig = desc.substring(i + 1, semi);
+                    String mapped = classMap.get(orig);
+                    sb.append('L').append(mapped != null ? mapped : orig).append(';');
+                    i = semi + 1;
+                } else {
+                    sb.append(c);
+                    i++;
+                }
+            }
+            return sb.toString();
+        }
+
+        SymbolTable build() throws IOException {
+            List<RawEntry> list = new ArrayList<RawEntry>(entries);
+            list.sort(new Comparator<RawEntry>() {
+                @Override
+                public int compare(RawEntry a, RawEntry b) {
+                    int c = Long.compareUnsigned(a.hash, b.hash);
+                    return c != 0 ? c : a.key.compareTo(b.key);
+                }
+            });
+            ByteArrayOutputStream pool = new ByteArrayOutputStream();
+            int n = list.size();
+            int[] ko = new int[n];
+            int[] kl = new int[n];
+            int[] no = new int[n];
+            int[] nl = new int[n];
+            int[] doff = new int[n];
+            int[] dl = new int[n];
+            int cc = 0;
+            int fc = 0;
+            int mc = 0;
+            for (int i = 0; i < n; i++) {
+                RawEntry e = list.get(i);
+                byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
+                byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
+                byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
+                ko[i] = pool.size();
+                kl[i] = kb.length;
+                pool.write(kb);
+                no[i] = pool.size();
+                nl[i] = nb.length;
+                pool.write(nb);
+                if (db.length > 0) {
+                    doff[i] = pool.size();
+                    dl[i] = db.length;
+                    pool.write(db);
+                }
+                int kind = e.flags & SymbolTable.KIND_MASK;
+                if (kind == SymbolTable.KIND_CLASS) {
+                    cc++;
+                } else if (kind == SymbolTable.KIND_FIELD) {
+                    fc++;
+                } else {
+                    mc++;
+                }
+            }
+            byte[] poolBytes = pool.toByteArray();
+            int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
+            byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
+            byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
+            System.arraycopy(magic, 0, out, 0, 8);
+            Xxh64.putLe32(out, 8, mcCode);
+            Xxh64.putLe32(out, 12, cc);
+            Xxh64.putLe32(out, 16, fc);
+            Xxh64.putLe32(out, 20, mc);
+            Xxh64.putLe32(out, 24, poolBytes.length);
+            for (int i = 0; i < n; i++) {
+                RawEntry e = list.get(i);
+                int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+                putLe64(out, off, e.hash);
+                Xxh64.putLe32(out, off + 8, ko[i]);
+                Xxh64.putLe32(out, off + 12, kl[i]);
+                Xxh64.putLe32(out, off + 16, no[i]);
+                Xxh64.putLe32(out, off + 20, nl[i]);
+                Xxh64.putLe32(out, off + 24, doff[i]);
+                Xxh64.putLe32(out, off + 28, dl[i]);
+                Xxh64.putLe32(out, off + 32, e.flags);
+            }
+            System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
+            byte[] digest = Blake3.hash(out, 0, bodyLen);
+            System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
+            return SymbolTable.parse(out);
+        }
+    }
+
+    private static void putLe64(byte[] d, int i, long v) {
+        Xxh64.putLe32(d, i, (int) v);
+        Xxh64.putLe32(d, i + 4, (int) (v >>> 32));
+    }
+
+    private static void check(boolean cond, String msg) {
+        if (cond) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + msg);
+        }
+    }
+
+    private static void checkEq(long expected, long actual, String msg) {
+        if (expected == actual) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void checkEq(Object expected, Object actual, String msg) {
+        if (expected == null ? actual == null : expected.equals(actual)) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void checkNear(double expected, double actual, double eps, String msg) {
+        if (Double.isFinite(actual) && Math.abs(expected - actual) <= eps) {
+            passed++;
+        } else {
+            failed++;
+            System.err.println("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
+        }
+    }
+}
