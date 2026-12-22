@@ -418,7 +418,7 @@ pub fn ClotBuilder.new() -> ClotBuilder {
 /// Appends a mod record to `SECT_MOD_TABLE` and returns its assigned 0-based index.
 ///
 /// The `id` and `ver` UTF-8 bytes are copied into `SECT_DATA_ARENA`. If `id` exceeds
-/// 65,535 bytes, only its first 65,535 bytes are stored.
+/// 65,535 bytes, it is truncated on a UTF-8 codepoint boundary to at most 65,535 bytes.
 pub fn ClotBuilder.add_mod(
     mut b: ClotBuilder,
     id: str,
@@ -429,7 +429,11 @@ pub fn ClotBuilder.add_mod(
 ) -> u32 {
     let idx = b.mods.len().to_u32()
     let id_bytes: [u8] = id
-    let id_clamped = if id_bytes.len() > U16_MAX_U64 { U16_MAX_U64 } else { id_bytes.len() }
+    let id_clamped = if id_bytes.len() > U16_MAX_U64 {
+        prim.utf8_clamp_boundary(id_bytes, U16_MAX_U64)
+    } else {
+        id_bytes.len()
+    }
     let id_off = arena_append_bytes(mut b.arena, id_bytes[0u64..id_clamped])
     let ver_off = arena_append_str(mut b.arena, ver)
     b.mods.push(ModRec {
@@ -3205,4 +3209,25 @@ test "clot slot 10 SECT_CONTENT_DEFS and slot 5 SECT_BIN_TABLES MTAG coexistence
 
     patch_dir_slot(mut img.view_of_mut(), SECT_BIN_TABLES, g5, 0u32, 8u64)
     assert verify_header(img) is .Err(ez) && ez == ClotError.SectionOutOfBounds
+}
+
+test "clot add_mod truncates overlong id on utf8 boundary" {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65540u64)
+    let i: u64 = 0u64
+    while i < 65534u64 {
+        buf.push_byte('a')
+        i += 1u64
+    }
+    // Append a 3-byte UTF-8 scalar straddling byte 65535 (65534..65537).
+    buf.push_byte(0xE6u8)
+    buf.push_byte(0x97u8)
+    buf.push_byte(0xA5u8)
+    let long_id: str = std.text.from_utf8_lossy(buf.view_of())
+    let b: ClotBuilder = ClotBuilder.new()
+    let _idx: u32 = b.add_mod(long_id, "1.0.0", 0u8, 0u64, 0u64)
+    let img: Vec<u8> = b.finish()
+    assert verify_digest(img.view_of()).is_ok()
+    let stored: [u8] = mod_id_slice(img.view_of(), 0u32)
+    assert stored.len() == 65534u64
+    assert std.bytes.is_valid_utf8(stored)
 }
