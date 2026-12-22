@@ -732,3 +732,170 @@ test "eio mtlv round-trips machines conduits wrench/redstone capbank coords and 
     let bad_res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(bad.view_of())
     assert bad_res.is_err()
 }
+
+priv fn esn_test_make_damage_patch(dmg: i32) -> Vec<u8> {
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    p.set(.Damage, component.encode_i32_payload(dmg).view_of())
+    component.encode_patch(p)
+}
+
+priv fn esn_test_single_comp_mtlv(mid: u32, raw: [u8], has_rc: bool, rc: u32) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    w.begin_nested(ESN_MTLV_COMPONENTS)
+    w.begin_nested(1u16)
+    w.put_u32(1u16, mid)
+    if has_rc {
+        w.put_u32(2u16, rc)
+    }
+    w.put_bytes(3u16, raw)
+    w.end_nested()
+    w.end_nested()
+    match w.try_finish() {
+        .Some(bytes) => move bytes,
+        .None => Vec.new<u8>(),
+    }
+}
+
+test "eio component refcount decode uses retain_n for 1 100 cap and rejections" {
+    let raw_a: Vec<u8> = esn_test_make_damage_patch(11i32)
+    let raw_b: Vec<u8> = esn_test_make_damage_patch(22i32)
+    let raw_c: Vec<u8> = esn_test_make_damage_patch(33i32)
+    let u32_max: u32 = 0xFFFF_FFFFu32
+
+    // 1. Exact round-trip for rc = 1 and rc = 100 across standalone blob and MTLV.
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    assert component.ComponentInternTable.insert_with_id(mut tbl, 3u32, raw_a.view_of())
+    assert component.ComponentInternTable.insert_with_id(mut tbl, 9u32, raw_b.view_of())
+    assert component.ComponentInternTable.retain_n(mut tbl, 9u32, 99u32)
+    assert component.ComponentInternTable.refcount(tbl, 3u32) == 1u32
+    assert component.ComponentInternTable.refcount(tbl, 9u32) == 100u32
+
+    let blob: Vec<u8> = encode_component_intern_table(tbl)?
+    let dec_blob: component.ComponentInternTable = decode_component_intern_table(blob.view_of())?
+    assert component.ComponentInternTable.len(dec_blob) == 2u64
+    assert component.ComponentInternTable.refcount(dec_blob, 3u32) == 1u32
+    assert component.ComponentInternTable.refcount(dec_blob, 9u32) == 100u32
+    let .Some(got_a) = component.ComponentInternTable.lookup_by_id(dec_blob, 3u32) else { assert false; return }
+    assert std.bytes.eq(got_a, raw_a.view_of())
+    let .Some(got_b) = component.ComponentInternTable.lookup_by_id(dec_blob, 9u32) else { assert false; return }
+    assert std.bytes.eq(got_b, raw_b.view_of())
+
+    let st: EnderIoModState = EnderIoModState.new()
+    let mtlv: Vec<u8> = encode_eio_mtlv_with_components(st, tbl)?
+    let (_, dec_mtlv): (EnderIoModState, component.ComponentInternTable) = decode_eio_mtlv_with_components(mtlv.view_of())?
+    assert component.ComponentInternTable.refcount(dec_mtlv, 3u32) == 1u32
+    assert component.ComponentInternTable.refcount(dec_mtlv, 9u32) == 100u32
+    assert component.ComponentInternTable.release(mut dec_mtlv, 9u32)
+    assert component.ComponentInternTable.refcount(dec_mtlv, 9u32) == 99u32
+    assert component.ComponentInternTable.release(mut dec_mtlv, 3u32)
+    assert !component.ComponentInternTable.contains(dec_mtlv, 3u32)
+
+    // Explicit tag 2 == 1 stays at refcount 1 (no extra retain).
+    let b_one: Vec<u8> = esn_test_single_comp_mtlv(5u32, raw_a.view_of(), true, 1u32)
+    let (_, dec_one): (EnderIoModState, component.ComponentInternTable) = decode_eio_mtlv_with_components(b_one.view_of())?
+    assert component.ComponentInternTable.refcount(dec_one, 5u32) == 1u32
+
+    // 2. rc = 0 is rejected with BadHeader.
+    let b_zero: Vec<u8> = esn_test_single_comp_mtlv(6u32, raw_a.view_of(), true, 0u32)
+    let r_zero: Result<(EnderIoModState, component.ComponentInternTable), save.SaveError> =
+        try decode_eio_mtlv_with_components(b_zero.view_of())
+    assert r_zero is .Err { error: save.SaveError.BadHeader }
+
+    // 3. rc = ESN_MAX_COMP_REFCOUNT decodes instantly in O(1), decrements cleanly, and round-trips.
+    let b_cap: Vec<u8> = esn_test_single_comp_mtlv(7u32, raw_c.view_of(), true, ESN_MAX_COMP_REFCOUNT)
+    let (_, dec_cap): (EnderIoModState, component.ComponentInternTable) = decode_eio_mtlv_with_components(b_cap.view_of())?
+    assert component.ComponentInternTable.refcount(dec_cap, 7u32) == ESN_MAX_COMP_REFCOUNT
+    assert component.ComponentInternTable.release(mut dec_cap, 7u32)
+    assert component.ComponentInternTable.refcount(dec_cap, 7u32) == ESN_MAX_COMP_REFCOUNT - 1u32
+    let rt_blob: Vec<u8> = encode_component_intern_table(dec_cap)?
+    let rt_dec: component.ComponentInternTable = decode_component_intern_table(rt_blob.view_of())?
+    assert component.ComponentInternTable.refcount(rt_dec, 7u32) == ESN_MAX_COMP_REFCOUNT - 1u32
+
+    // 4. Over-cap and U32_MAX refcounts are rejected with BadHeader on decode;
+    //    saturated U32_MAX entries stay pinned in memory and clamp to ESN_MAX_COMP_REFCOUNT on encode.
+    let r_over: Result<(EnderIoModState, component.ComponentInternTable), save.SaveError> =
+        try decode_eio_mtlv_with_components(
+            esn_test_single_comp_mtlv(8u32, raw_a.view_of(), true, ESN_MAX_COMP_REFCOUNT + 1u32).view_of(),
+        )
+    assert r_over is .Err { error: save.SaveError.BadHeader }
+    let r_max: Result<(EnderIoModState, component.ComponentInternTable), save.SaveError> =
+        try decode_eio_mtlv_with_components(
+            esn_test_single_comp_mtlv(8u32, raw_a.view_of(), true, u32_max).view_of(),
+        )
+    assert r_max is .Err { error: save.SaveError.BadHeader }
+
+    let sat_tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    assert component.ComponentInternTable.insert_with_id(mut sat_tbl, 10u32, raw_c.view_of())
+    assert component.ComponentInternTable.retain_n(mut sat_tbl, 10u32, u32_max)
+    assert component.ComponentInternTable.refcount(sat_tbl, 10u32) == u32_max
+    let sat_blob: Vec<u8> = encode_component_intern_table(sat_tbl)?
+    let sat_dec: component.ComponentInternTable = decode_component_intern_table(sat_blob.view_of())?
+    assert component.ComponentInternTable.refcount(sat_dec, 10u32) == ESN_MAX_COMP_REFCOUNT
+
+    // 5. Cumulative retain budget boundary (exact cap passes; +1 fails with TooLarge),
+    //    plus duplicate and sentinel meta_id rejections.
+    let w_ok: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    w_ok.begin_nested(ESN_MTLV_COMPONENTS)
+    w_ok.begin_nested(1u16)
+    w_ok.put_u32(1u16, 11u32)
+    w_ok.put_u32(2u16, ESN_MAX_COMP_REFCOUNT)
+    w_ok.put_bytes(3u16, raw_a.view_of())
+    w_ok.end_nested()
+    w_ok.begin_nested(1u16)
+    w_ok.put_u32(1u16, 12u32)
+    w_ok.put_u32(2u16, 2u32)
+    w_ok.put_bytes(3u16, raw_b.view_of())
+    w_ok.end_nested()
+    w_ok.end_nested()
+    let .Some(b_ok) = w_ok.try_finish() else { assert false; return }
+    let (_, dec_ok): (EnderIoModState, component.ComponentInternTable) = decode_eio_mtlv_with_components(b_ok.view_of())?
+    assert component.ComponentInternTable.refcount(dec_ok, 11u32) == ESN_MAX_COMP_REFCOUNT
+    assert component.ComponentInternTable.refcount(dec_ok, 12u32) == 2u32
+
+    let w_big: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    w_big.begin_nested(ESN_MTLV_COMPONENTS)
+    w_big.begin_nested(1u16)
+    w_big.put_u32(1u16, 11u32)
+    w_big.put_u32(2u16, ESN_MAX_COMP_REFCOUNT)
+    w_big.put_bytes(3u16, raw_a.view_of())
+    w_big.end_nested()
+    w_big.begin_nested(1u16)
+    w_big.put_u32(1u16, 12u32)
+    w_big.put_u32(2u16, 3u32)
+    w_big.put_bytes(3u16, raw_b.view_of())
+    w_big.end_nested()
+    w_big.end_nested()
+    let .Some(b_big) = w_big.try_finish() else { assert false; return }
+    let r_big: Result<(EnderIoModState, component.ComponentInternTable), save.SaveError> =
+        try decode_eio_mtlv_with_components(b_big.view_of())
+    assert r_big is .Err { error: save.SaveError.TooLarge }
+
+    let w_dup: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    w_dup.begin_nested(ESN_MTLV_COMPONENTS)
+    w_dup.begin_nested(1u16)
+    w_dup.put_u32(1u16, 15u32)
+    w_dup.put_u32(2u16, 4u32)
+    w_dup.put_bytes(3u16, raw_a.view_of())
+    w_dup.end_nested()
+    w_dup.begin_nested(1u16)
+    w_dup.put_u32(1u16, 15u32)
+    w_dup.put_u32(2u16, 5u32)
+    w_dup.put_bytes(3u16, raw_a.view_of())
+    w_dup.end_nested()
+    w_dup.end_nested()
+    let .Some(b_dup) = w_dup.try_finish() else { assert false; return }
+    let r_dup: Result<(EnderIoModState, component.ComponentInternTable), save.SaveError> =
+        try decode_eio_mtlv_with_components(b_dup.view_of())
+    assert r_dup is .Err { error: save.SaveError.DuplicateKey }
+
+    let r_id0: Result<(EnderIoModState, component.ComponentInternTable), save.SaveError> =
+        try decode_eio_mtlv_with_components(
+            esn_test_single_comp_mtlv(0u32, raw_a.view_of(), true, 2u32).view_of(),
+        )
+    assert r_id0 is .Err { error: save.SaveError.BadHeader }
+    let r_idmax: Result<(EnderIoModState, component.ComponentInternTable), save.SaveError> =
+        try decode_eio_mtlv_with_components(
+            esn_test_single_comp_mtlv(u32_max, raw_a.view_of(), true, 2u32).view_of(),
+        )
+    assert r_idmax is .Err { error: save.SaveError.BadHeader }
+}
