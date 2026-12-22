@@ -2061,6 +2061,9 @@ priv layer Hv2RejectSlotWrite(
     fn close_screen() -> bool {
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
     }
+    fn component_intern(meta_id: u32, payload: [u8]) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.component_intern(meta_id, payload) }
+    }
 }
 
 priv fn hv2_farm_seed_total(fm: EhkFarmingStation) -> i64 {
@@ -2839,3 +2842,396 @@ test "hv2_ext_machines_enforce_per_kind_limit_on_place_and_save" {
     provide { marrow.SimHostV2(s3) } { reset_eio_live_state() }
 }
 
+priv struct Hv2InternFaultCfg {
+    pub deny_intern: bool
+    pub deny_drops: bool
+    pub events: Vec<u64>
+}
+
+priv const HV2_EV_TAG_INTERN: u64 = 1u64 << 32u64
+priv const HV2_EV_TAG_DROP: u64 = 2u64 << 32u64
+priv const HV2_EV_TAG_SLOT: u64 = 3u64 << 32u64
+priv const HV2_EV_TAG_CARRIED: u64 = 4u64 << 32u64
+
+priv fn hv2_intern_fault_new() -> Hv2InternFaultCfg {
+    Hv2InternFaultCfg {
+        deny_intern: false,
+        deny_drops: false,
+        events: Vec.new<u64>(),
+    }
+}
+
+priv layer Hv2InternOrderWorldWrite(
+    s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    cfg: std.sync.Shared<std.sync.Mutex<Hv2InternFaultCfg>>,
+): marrow.WorldWrite {
+    fn set_block(dim: i32, x: i32, y: i32, z: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_block(dim, x, y, z, state_id) }
+    }
+    fn fill_box(dim: i32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, state_id: u32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.fill_box(dim, x0, y0, z0, x1, y1, z1, state_id) }
+    }
+    fn spawn_entity(def_id: u32, dim: i32, pos: marrow.Vec3d, half_w: f32, height: f32, max_hp: f32) -> ai.EntityId {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.spawn_entity(def_id, dim, pos, half_w, height, max_hp) }
+    }
+    fn apply_damage(target: ai.EntityId, damage_type: u64, amount: f32, attacker: ai.EntityId) -> marrow.DamageEvent {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.apply_damage(target, damage_type, amount, attacker) }
+    }
+    fn play_sound(sound_hash: u64, voice_id: u64, dim: i32, pos: marrow.Vec3d, volume: f32, pitch: f32, flags: u16) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
+    }
+    fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        let mid: u32 = if stack.aux_val != 0u64 {
+            (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+        } else {
+            resource.key_meta_hash(stack.key)
+        }
+        std.sync.Shared.with_mutex<Hv2InternFaultCfg, ()>(cfg, |mut c: Hv2InternFaultCfg| {
+            c.events.push(HV2_EV_TAG_SLOT | mid.to_u64())
+        })
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
+    }
+    fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
+        let mid: u32 = if stack.aux_val != 0u64 {
+            (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+        } else {
+            resource.key_meta_hash(stack.key)
+        }
+        std.sync.Shared.with_mutex<Hv2InternFaultCfg, ()>(cfg, |mut c: Hv2InternFaultCfg| {
+            c.events.push(HV2_EV_TAG_CARRIED | mid.to_u64())
+        })
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
+    }
+    fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        let mid: u32 = resource.key_meta_hash(stack.key)
+        let deny: bool = std.sync.Shared.with_mutex<Hv2InternFaultCfg, bool>(cfg, |mut c: Hv2InternFaultCfg| -> bool {
+            c.events.push(HV2_EV_TAG_DROP | mid.to_u64())
+            c.deny_drops
+        })
+        if deny {
+            return ai.ENTITY_NULL
+        }
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.drop_item(dim, pos, stack) }
+    }
+    fn storage_transfer(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        key: resource.ResourceKey,
+        signed_delta: i64,
+        simulate: bool,
+    ) -> marrow.TransferResult {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate) }
+    }
+    fn mark_section_dirty(dim: i32, sx: i32, sy: i32, sz: i32) {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.mark_section_dirty(dim, sx, sy, sz) }
+    }
+    fn open_screen(player_id: u32, screen_id: u16, dim: i32, x: i32, y: i32, z: i32) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.open_screen(player_id, screen_id, dim, x, y, z) }
+    }
+    fn port_register(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8, access: u8, capacity: i64) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_register(dim, x, y, z, face, domain, access, capacity) }
+    }
+    fn port_unregister(dim: i32, x: i32, y: i32, z: i32, face: u8, domain: u8) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_unregister(dim, x, y, z, face, domain) }
+    }
+    fn port_insert(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_insert(dim, x, y, z, face, domain, resource_hash, meta_id, amount, simulate) }
+    }
+    fn port_extract(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+        simulate: bool,
+    ) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_extract(dim, x, y, z, face, domain, resource_hash, meta_id, max_amount, simulate) }
+    }
+    fn port_transfer(
+        src_dim: i32,
+        sx: i32,
+        sy: i32,
+        sz: i32,
+        sface: u8,
+        dst_dim: i32,
+        dx: i32,
+        dy: i32,
+        dz: i32,
+        dface: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        max_amount: i64,
+    ) -> i64 {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_transfer(src_dim, sx, sy, sz, sface, dst_dim, dx, dy, dz, dface, domain, resource_hash, meta_id, max_amount) }
+    }
+    fn player_effect(
+        player_entity_id: u64,
+        effect_hash: u64,
+        duration_ticks: i32,
+        amplifier: u8,
+        ambient: bool,
+        show_particles: bool,
+    ) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.player_effect(player_entity_id, effect_hash, duration_ticks, amplifier, ambient, show_particles) }
+    }
+    fn port_sync_state(
+        dim: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        face: u8,
+        domain: u8,
+        resource_hash: u64,
+        meta_id: u32,
+        amount: i64,
+    ) -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.port_sync_state(dim, x, y, z, face, domain, resource_hash, meta_id, amount) }
+    }
+    fn close_screen() -> bool {
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
+    }
+    fn component_intern(meta_id: u32, payload: [u8]) -> bool {
+        let deny: bool = std.sync.Shared.with_mutex<Hv2InternFaultCfg, bool>(cfg, |mut c: Hv2InternFaultCfg| -> bool {
+            c.events.push(HV2_EV_TAG_INTERN | meta_id.to_u64())
+            c.deny_intern
+        })
+        if deny {
+            return false
+        }
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.component_intern(meta_id, payload) }
+    }
+}
+
+priv fn hv2_find_ev_idx(
+    cfg: std.sync.Shared<std.sync.Mutex<Hv2InternFaultCfg>>,
+    want: u64,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex<Hv2InternFaultCfg, Option<u64>>(cfg, |mut c: Hv2InternFaultCfg| -> Option<u64> {
+        let i: u64 = 0u64
+        while i < c.events.len() {
+            if c.events[i] == want {
+                return .Some(i)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+priv fn hv2_clear_ev_log(cfg: std.sync.Shared<std.sync.Mutex<Hv2InternFaultCfg>>) {
+    std.sync.Shared.with_mutex<Hv2InternFaultCfg, ()>(cfg, |mut c: Hv2InternFaultCfg| {
+        c.events.clear()
+    })
+}
+
+priv fn hv2_set_deny_intern(cfg: std.sync.Shared<std.sync.Mutex<Hv2InternFaultCfg>>, deny: bool) {
+    std.sync.Shared.with_mutex<Hv2InternFaultCfg, ()>(cfg, |mut c: Hv2InternFaultCfg| {
+        c.deny_intern = deny
+    })
+}
+
+test "hv2_blood_range_component_intern_and_suppress_vanilla_drops" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s)
+    let cfg: std.sync.Shared<std.sync.Mutex<Hv2InternFaultCfg>> = std.sync.Shared.new_mutex<Hv2InternFaultCfg>(hv2_intern_fault_new())
+    defer std.sync.Shared.release_mutex(move cfg)
+    marrow.sim_set_active_mod_slot(s, HV2_SLOT_EIO)
+    let _ = marrow.sim_add_player(s, HV2_PID, 0i32, marrow.Vec3d { x: 0.5f64, y: 63.0f64, z: 0.5f64 })
+    let _ = marrow.sim_add_player(s, 1u32, 0i32, marrow.Vec3d { x: 0.5f64, y: 63.0f64, z: 0.5f64 })
+    marrow.sim_set_camera_pose(s, hv2_cam(0i32, 0.5f64, 63.0f64, 0.5f64, 0.0f32, 0.0f32))
+    provide { marrow.SimHostV2(s) } { on_init() }
+
+    // 1. Place charged bank (10, 64, 0), empty bank (12, 64, 0), creative charged bank (14, 64, 0),
+    // and plain alloy smelter (16, 64, 0).
+    assert hv2_place(s, 10i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    assert hv2_place(s, 12i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    assert hv2_place(s, 14i32, 64i32, 0i32, "enderio:basic_capacitor_bank")
+    assert hv2_place(s, 16i32, 64i32, 0i32, "enderio:alloy_smelter")
+    let h_box: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(c10) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 10i32, 64i32, 0i32)) else { assert false; return }
+            let .Some(c14) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 14i32, 64i32, 0i32)) else { assert false; return }
+            bv.live.state.world.banks.clusters[c10].energy = 25_000i64
+            bv.live.state.world.banks.clusters[c14].energy = 12_000i64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 2. When component_intern fails, breaking a charged capbank cancels cleanly with zero drops,
+    // zero vanilla drop suppression, and zero leaked component entries.
+    hv2_set_deny_intern(cfg, true)
+    hv2_clear_ev_log(cfg)
+    marrow.sim_set_event_cancelled(s, false)
+    marrow.sim_set_vanilla_drops_suppressed(s, false)
+    marrow.sim_set_event_context(s, hv2_ev(HV2_HOOK_BREAK, 0i32, 10i32, 64i32, 0i32, FACE_UP, HV2_PID, 0u64, 0u64, 0u32, 0u32))
+    let fail_flags: u32 = provide { marrow.SimHostV2(s) } {
+        provide { Hv2InternOrderWorldWrite(s, cfg) } { on_block_break_out_flags() }
+    }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    assert fail_flags == wire.OUT_CANCEL_EVENT
+    assert marrow.sim_event_cancelled(s)
+    assert !marrow.sim_vanilla_drops_suppressed(s)
+    let drop_n_fail: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 { st.dropped_items.len() })
+    assert drop_n_fail == 0u64
+    assert marrow.sim_interned_component_count(s) == 0u64
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let .Some(c10) = CapacitorBankPool.cluster_index_at(bv.live.state.world.banks, world_pool.DimPos.new(0i32, 10i32, 64i32, 0i32)) else { assert false; return }
+            assert bv.live.state.world.banks.clusters[c10].energy == 25_000i64
+            assert component.ComponentInternTable.len(bv.live.host.components) == 0u64
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    // 3. Re-enabling component_intern lets the charged capbank drop with Blood-range meta_id,
+    // component_intern strictly before drop_item, and suppress_vanilla_drops enabled.
+    hv2_set_deny_intern(cfg, false)
+    hv2_clear_ev_log(cfg)
+    marrow.sim_set_event_cancelled(s, false)
+    marrow.sim_set_vanilla_drops_suppressed(s, false)
+    marrow.sim_set_event_context(s, hv2_ev(HV2_HOOK_BREAK, 0i32, 10i32, 64i32, 0i32, FACE_UP, HV2_PID, 0u64, 0u64, 0u32, 0u32))
+    let ok_flags: u32 = provide { marrow.SimHostV2(s) } {
+        provide { Hv2InternOrderWorldWrite(s, cfg) } { on_block_break_out_flags() }
+    }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    assert ok_flags == 0u32 && !marrow.sim_event_cancelled(s)
+    assert marrow.sim_vanilla_drops_suppressed(s)
+    let (dn_ok, cb_mid): (u64, u32) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u32)>(s, |mut st: marrow.SimState| -> (u64, u32) {
+        (st.dropped_items.len(), resource.key_meta_hash(st.dropped_items[0u64].stack.key))
+    })
+    assert dn_ok == 1u64
+    assert cb_mid >= marrow.COMPONENT_BLOOD_META_ID_MIN && cb_mid <= marrow.COMPONENT_BLOOD_META_ID_MAX
+    assert marrow.sim_has_interned_component(s, cb_mid)
+    let .Some(idx_i) = hv2_find_ev_idx(cfg, HV2_EV_TAG_INTERN | cb_mid.to_u64()) else { assert false; return }
+    let .Some(idx_d) = hv2_find_ev_idx(cfg, HV2_EV_TAG_DROP | cb_mid.to_u64()) else { assert false; return }
+    assert idx_i < idx_d
+
+    // 4. Empty 0 FE capbank, Creative charged capbank, and plain machine must NOT suppress vanilla drops.
+    marrow.sim_set_vanilla_drops_suppressed(s, false)
+    assert hv2_break(s, 12i32, 64i32, 0i32)
+    assert !marrow.sim_vanilla_drops_suppressed(s)
+
+    marrow.sim_set_vanilla_drops_suppressed(s, false)
+    marrow.sim_set_event_context(s, hv2_ev(HV2_HOOK_BREAK, 0i32, 14i32, 64i32, 0i32, FACE_UP, HV2_PID, 0u64, 0u64, 0u32, EHK_EV_FLAG_CREATIVE))
+    assert provide { marrow.SimHostV2(s) } { on_block_break() }
+    marrow.sim_set_event_context(s, marrow.event_context_empty())
+    assert !marrow.sim_vanilla_drops_suppressed(s)
+
+    marrow.sim_set_vanilla_drops_suppressed(s, false)
+    assert hv2_break(s, 16i32, 64i32, 0i32)
+    assert !marrow.sim_vanilla_drops_suppressed(s)
+
+    // 5. Staff of Travelling teleport uses player_selected_slot (slot 4, leaving slot 0 empty),
+    // mirrors new Blood-range meta_id before set_player_slot, and fails closed without teleporting
+    // or draining energy when component_intern is refused.
+    marrow.sim_set_player_selected_slot(s, 1u64, 4u32)
+    let mid_staff: u32 = hv2_equip_staff_with_fe(s, 1u32, 4u16, 10_000i64, false)
+    assert mid_staff >= marrow.COMPONENT_BLOOD_META_ID_MIN && mid_staff <= marrow.COMPONENT_BLOOD_META_ID_MAX
+    hv2_set_deny_intern(cfg, true)
+    hv2_clear_ev_log(cfg)
+    marrow.sim_set_key(s, marrow.KEY_LEFT_SHIFT, true)
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.Save.save_blob(EIO_SAVE_KEY_STAFF_TELEPORT, [0u8; 4])
+        provide { Hv2InternOrderWorldWrite(s, cfg) } {
+            assert !on_client_tick()
+        }
+        assert marrow.WorldRead.player_slot_get(1u32, 4u16).aux_val == mid_staff.to_u64()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+        let tp_fail: [u8; 36] = [0u8; 36]
+        assert marrow.Save.load_blob(EIO_SAVE_KEY_STAFF_TELEPORT, mut tp_fail) == 4i64
+    }
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, false)
+    provide { marrow.SimHostV2(s) } { let _ = on_client_tick() }
+
+    hv2_set_deny_intern(cfg, false)
+    hv2_clear_ev_log(cfg)
+    marrow.sim_set_key(s, EIO_KEY_TRAVEL_STAFF, true)
+    let next_staff_mid: u32 = 0u32
+    provide { marrow.SimHostV2(s) } {
+        provide { Hv2InternOrderWorldWrite(s, cfg) } {
+            assert on_client_tick()
+        }
+        next_staff_mid = (marrow.WorldRead.player_slot_get(1u32, 4u16).aux_val & 0xFFFF_FFFFu64).to_u32()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(1u32, 0u16))
+    }
+    assert next_staff_mid >= marrow.COMPONENT_BLOOD_META_ID_MIN && next_staff_mid <= marrow.COMPONENT_BLOOD_META_ID_MAX
+    assert marrow.sim_has_interned_component(s, next_staff_mid)
+    let .Some(si_i) = hv2_find_ev_idx(cfg, HV2_EV_TAG_INTERN | next_staff_mid.to_u64()) else { assert false; return }
+    let .Some(si_s) = hv2_find_ev_idx(cfg, HV2_EV_TAG_SLOT | next_staff_mid.to_u64()) else { assert false; return }
+    assert si_i < si_s
+
+    // 5b. Capacitor installation on a Vat also debits player_selected_slot (slot 4, keeping slot 0 intact).
+    assert hv2_place(s, 2i32, 64i32, 0i32, "enderio:vat")
+    let k_oct: resource.ResourceKey = resource.key_from_bits(content.id_hash_full("enderio:octadic_capacitor"))
+    marrow.sim_set_player_selected_slot(s, HV2_PID.to_u64(), 4u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 0u16, marrow.StackHandle { key: k_oct, amount: 1i64, aux_val: 0u64 })
+        assert marrow.WorldWrite.set_player_slot(HV2_PID, 4u16, marrow.StackHandle { key: k_oct, amount: 2i64, aux_val: 0u64 })
+    }
+    assert hv2_interact(s, 2i32, 64i32, 0i32, "enderio:octadic_capacitor", FACE_UP, 0u32)
+    provide { marrow.SimHostV2(s) } {
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 0u16).amount == 1i64
+        assert marrow.WorldRead.player_slot_get(HV2_PID, 4u16).amount == 1i64
+    }
+
+    // 6. Legacy < 0x8000_0000 saved IDs load cleanly into a new_blood_range table and new interns stay in Blood range.
+    let legacy_mid: u32 = 42u32
+    let leg_buf: [u8; 8] = [0u8; 8]
+    wire.put_i64_le(mut leg_buf, 0u64, 7_777i64)
+    let leg_patch: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut leg_patch, EIO_COMP_KEY_ENERGY, leg_buf)
+    let .Some(leg_raw) = component.encode_patch_checked(leg_patch) else { assert false; return }
+    match std.hot.try_box_claim<EhkLiveBox>(h_box) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert component.ComponentInternTable.insert_with_id(mut bv.live.host.components, legacy_mid, leg_raw.view_of())
+            bv.live.dirty = true
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box, move bv)
+        },
+        _ => { assert false; return },
+    }
+    provide { marrow.SimHostV2(s) } {
+        assert on_world_save()
+        reset_eio_live_state()
+        assert on_world_load()
+    }
+    let h_box2: u64 = hv2_read_box_handle(s)
+    match std.hot.try_box_claim<EhkLiveBox>(h_box2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            assert component.ComponentInternTable.contains(bv.live.host.components, legacy_mid)
+            assert ehk_decode_energy_meta(bv.live.host.components, legacy_mid) == 7_777i64
+            let .Some(fresh_mid) = eio_intern_energy_meta(mut bv.live.host.components, 8_888i64) else { assert false; return }
+            assert fresh_mid >= marrow.COMPONENT_BLOOD_META_ID_MIN && fresh_mid <= marrow.COMPONENT_BLOOD_META_ID_MAX
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h_box2, move bv)
+        },
+        _ => { assert false; return },
+    }
+
+    provide { marrow.SimHostV2(s) } { on_shutdown() }
+}

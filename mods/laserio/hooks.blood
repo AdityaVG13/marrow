@@ -580,7 +580,7 @@ pub struct LaserLiveState {
 pub fn LaserLiveState.new() -> LaserLiveState {
     LaserLiveState {
         world: LaserWorld.new(16u64),
-        meta: component.ComponentInternTable.new(),
+        meta: component.ComponentInternTable.new_blood_range(),
         wrenches: Vec.new<PlayerWrenchEntry>(),
         active_screen_kind: LIVE_SCREEN_NONE,
         active_session: .None,
@@ -2260,6 +2260,40 @@ priv fn lhk_verify_player_item_slot(
     }
 }
 
+priv fn lhk_stack_handle_meta_id(sh: marrow.StackHandle) -> u32 {
+    if marrow.stack_handle_is_empty(sh) {
+        return component.META_ID_EMPTY
+    }
+    let aux_meta: u32 = (sh.aux_val & 0xFFFF_FFFFu64).to_u32()
+    if aux_meta != component.META_ID_EMPTY {
+        aux_meta
+    } else {
+        resource_key_meta_id(sh.key)
+    }
+}
+
+priv fn lhk_mirror_component_to_host(
+    meta: component.ComponentInternTable,
+    meta_id: u32,
+) -> bool needs { marrow.WorldWrite } {
+    if meta_id == component.META_ID_EMPTY {
+        return true
+    }
+    if meta_id == 0xFFFF_FFFFu32 {
+        return false
+    }
+    if meta_id < marrow.COMPONENT_BLOOD_META_ID_MIN || meta_id > marrow.COMPONENT_BLOOD_META_ID_MAX {
+        return true
+    }
+    let .Some(raw) = component.ComponentInternTable.lookup_by_id(meta, meta_id) else {
+        return true
+    }
+    if raw.len() == 0u64 || raw.len() > marrow.CMD_COMPONENT_INTERN_MAX_BYTES {
+        return false
+    }
+    marrow.WorldWrite.component_intern(meta_id, raw)
+}
+
 priv fn lhk_write_item_meta_to_slot(
     mut st: LaserLiveState,
     pid: u32,
@@ -2278,6 +2312,9 @@ priv fn lhk_write_item_meta_to_slot(
         return false
     }
     if resource_key_meta_id(cur.key) == new_mid {
+        return false
+    }
+    if !lhk_mirror_component_to_host(st.meta, new_mid) {
         return false
     }
     let next_sh: marrow.StackHandle = marrow.StackHandle {
@@ -2340,6 +2377,9 @@ priv fn lhk_flush_holder_to_player(mut st: LaserLiveState) needs { marrow.WorldR
         }
         let hmid: u32 = encode_holder_component(mut st.meta, hd) ?? component.META_ID_EMPTY
         st.holder = move hd.holder
+        if !lhk_mirror_component_to_host(st.meta, hmid) {
+            return
+        }
         let _: bool = lhk_write_item_meta_to_slot(mut st, pid, slot, ITEM_CARD_HOLDER, hmid)
     }
     st.holder_dirty = false
@@ -2352,16 +2392,24 @@ priv fn lhk_flush_held_edit_to_player(mut st: LaserLiveState) needs { marrow.Wor
     if st.held_edit_kind == LHK_HELD_HOLDER {
         st.holder_dirty = true
         lhk_flush_holder_to_player(mut st)
-        st.held_edit_dirty = false
+        if !st.holder_dirty {
+            st.held_edit_dirty = false
+        }
         return
     }
     let pid: u32 = lhk_resolve_player_id(st.active_player_id) ?? st.active_player_id
     if st.held_edit_slot != LHK_SLOT_NONE && pid != 0u32 {
         if st.held_edit_kind == LHK_HELD_CARD {
             let cmid: u32 = encode_card_component(mut st.meta, st.active_card_config, st.world.filters) ?? component.META_ID_EMPTY
+            if !lhk_mirror_component_to_host(st.meta, cmid) {
+                return
+            }
             let _: bool = lhk_write_item_meta_to_slot(mut st, pid, st.held_edit_slot, st.held_edit_item_id, cmid)
         } else if st.held_edit_kind == LHK_HELD_FILTER {
             let fmid: u32 = encode_filter_component(mut st.meta, st.active_filter_def) ?? component.META_ID_EMPTY
+            if !lhk_mirror_component_to_host(st.meta, fmid) {
+                return
+            }
             let _: bool = lhk_write_item_meta_to_slot(mut st, pid, st.held_edit_slot, st.held_edit_item_id, fmid)
         }
     }
@@ -2568,7 +2616,9 @@ priv fn lhk_push_player_inv_diff(
         let prev_ss: storage.SlotStack = laserio_stack_handle_to_slot(prev_sh)
         if prev_ss != next_ss {
             let next_sh: marrow.StackHandle = laserio_slot_to_stack_handle(next_ss)
-            if marrow.WorldWrite.set_player_slot(player_id, inv_slot, next_sh) {
+            if lhk_mirror_component_to_host(st.meta, lhk_stack_handle_meta_id(next_sh))
+                && marrow.WorldWrite.set_player_slot(player_id, inv_slot, next_sh)
+            {
                 st.synced_inv[inv_slot.to_u64()] = if marrow.stack_handle_is_empty(next_sh) {
                     marrow.stack_handle_empty()
                 } else {
@@ -2592,7 +2642,9 @@ priv fn lhk_push_player_inv_diff(
         marrow.stack_handle_empty()
     }
     if !lhk_stack_handle_eq(prev_c, norm_c) {
-        if marrow.WorldWrite.set_carried(player_id, norm_c) {
+        if lhk_mirror_component_to_host(st.meta, lhk_stack_handle_meta_id(norm_c))
+            && marrow.WorldWrite.set_carried(player_id, norm_c)
+        {
             st.synced_carried = norm_c
             st.synced_carried_valid = true
         }
@@ -5034,7 +5086,7 @@ priv fn lhk_decode_meta_v2(raw: [u8]) -> Option<component.ComponentInternTable> 
     if cnt.to_u64() > component.DEFAULT_MAX_ENTRIES {
         return .None
     }
-    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
     let pos: u64 = LHK_META_HDR_BYTES
     let i: u32 = 0u32
     while i < cnt {
@@ -6792,7 +6844,7 @@ priv fn lhk_load_world_store_status(mut st: LaserLiveState) -> LhkLoadStatus nee
         },
         .None => match lhk_load_meta_store() {
             .Loaded { table } => move table,
-            .Missing => component.ComponentInternTable.new(),
+            .Missing => component.ComponentInternTable.new_blood_range(),
             .Failed => {
                 st.load_failed = true
                 return LhkLoadStatus.Failed
@@ -7112,16 +7164,17 @@ priv fn lhk_try_drop_item(
         }
         return q
     }
-    let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, stack)
-    if !ai.EntityId.is_null(eid) {
-        LHK_DROP_SPAWNED
-    } else {
-        let q: u8 = lhk_enqueue_pending_drop(mut st, dim, pos, stack)
-        if q == LHK_DROP_QUEUED {
-            marrow.Save.mark_dirty()
+    if lhk_mirror_component_to_host(st.meta, resource_key_meta_id(stack.key)) {
+        let eid: ai.EntityId = marrow.WorldWrite.drop_item(dim, pos, stack)
+        if !ai.EntityId.is_null(eid) {
+            return LHK_DROP_SPAWNED
         }
-        q
     }
+    let q: u8 = lhk_enqueue_pending_drop(mut st, dim, pos, stack)
+    if q == LHK_DROP_QUEUED {
+        marrow.Save.mark_dirty()
+    }
+    q
 }
 
 priv fn lhk_drop_front_pending_drops(mut v: Vec<LhkPendingDrop>, drop_n: u64) {
@@ -7155,6 +7208,9 @@ priv fn lhk_flush_pending_drops(mut st: LaserLiveState) -> u64 needs { marrow.Wo
     while flushed < n {
         let entry: LhkPendingDrop = st.pending_drops[flushed]
         let pos: marrow.Vec3d = marrow.Vec3d { x: entry.x, y: entry.y, z: entry.z }
+        if !lhk_mirror_component_to_host(st.meta, resource_key_meta_id(entry.stack.key)) {
+            break
+        }
         let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.dim, pos, entry.stack)
         if ai.EntityId.is_null(eid) {
             break
@@ -7172,6 +7228,9 @@ priv fn lhk_flush_pending_drops(mut st: LaserLiveState) -> u64 needs { marrow.Wo
             while consumed < cn {
                 let entry: LhkPendingDrop = st.pending_cursor_drops[consumed]
                 let pos: marrow.Vec3d = marrow.Vec3d { x: entry.x, y: entry.y, z: entry.z }
+                if !lhk_mirror_component_to_host(st.meta, resource_key_meta_id(entry.stack.key)) {
+                    break
+                }
                 let eid: ai.EntityId = marrow.WorldWrite.drop_item(entry.dim, pos, entry.stack)
                 if ai.EntityId.is_null(eid) {
                     break
@@ -7555,7 +7614,7 @@ priv fn lhk_give_or_drop_stack(
         return true
     }
     let rem: i64 = amount
-    if pid != 0u32 {
+    if pid != 0u32 && lhk_mirror_component_to_host(st.meta, resource_key_meta_id(key)) {
         let slot: u16 = 0u16
         while slot < LHK_PLAYER_INV_SLOTS && rem > 0i64 {
             let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, key, rem, false)
@@ -9007,6 +9066,7 @@ priv fn lhk_apply_block_break(
             // Vanilla block loot tables own the bare self-block drop (1x Survival, 0x Creative).
             // Only spawn LaserIO-owned internal contents (installed cards and node overclockers)
             // by clearing block_kind, and suppress all drops when breaking in Creative mode.
+            // Do not call Core.suppress_vanilla_drops because LaserIO emits no stateful self-block drop.
             if !creative && lhk_drops_has_contents(drops) {
                 let content_drops: RemovedNodeDrops = RemovedNodeDrops {
                     block_kind: 0u8,
@@ -9761,7 +9821,7 @@ priv fn lhk_return_carried_on_close(
         let pid_opt: Option<u32> = lhk_resolve_player_id(st.active_player_id)
         let sh: marrow.StackHandle = laserio_slot_to_stack_handle(sess.carried)
         let rem: i64 = sh.amount
-        if pid_opt is .Some(pid) {
+        if pid_opt is .Some(pid) && lhk_mirror_component_to_host(st.meta, lhk_stack_handle_meta_id(sh)) {
             let slot: u16 = 0u16
             while slot < LASERIO_PLAYER_INV_SLOTS && rem > 0i64 {
                 let tr: marrow.TransferResult = laserio_player_inv_transfer(pid, slot, sh.key, rem, false)
@@ -9804,7 +9864,9 @@ priv fn lhk_return_carried_on_close(
                     rem = 0i64
                 } else if allow_defer {
                     let preserved_host: bool = if pid_opt is .Some(pid) {
-                        if marrow.WorldWrite.set_carried(pid, rem_sh) {
+                        if lhk_mirror_component_to_host(st.meta, lhk_stack_handle_meta_id(rem_sh))
+                            && marrow.WorldWrite.set_carried(pid, rem_sh)
+                        {
                             st.synced_carried = rem_sh
                             st.synced_carried_valid = true
                             true
@@ -9826,7 +9888,9 @@ priv fn lhk_return_carried_on_close(
                 } else {
                     sess.carried = rem_slot
                     if pid_opt is .Some(pid) {
-                        if marrow.WorldWrite.set_carried(pid, rem_sh) {
+                        if lhk_mirror_component_to_host(st.meta, lhk_stack_handle_meta_id(rem_sh))
+                            && marrow.WorldWrite.set_carried(pid, rem_sh)
+                        {
                             st.synced_carried = rem_sh
                             st.synced_carried_valid = true
                         } else {

@@ -1141,25 +1141,34 @@ test "lia_zero_alloc_hot_path_budget" {
 
 priv const LIA_HOOK_BLOCK_INTERACT: u16 = 22u16
 
+priv const LIA_EV_TAG_INTERN: u64 = 1u64 << 32u64
+priv const LIA_EV_TAG_DROP: u64 = 2u64 << 32u64
+priv const LIA_EV_TAG_SLOT: u64 = 3u64 << 32u64
+priv const LIA_EV_TAG_CARRIED: u64 = 4u64 << 32u64
+
 priv struct LiaFaultCfg {
     pub deny_drops: bool,
+    pub deny_intern: bool,
     pub dst_x: i32,
     pub dst_insert_cap: i64,
     pub src_x: i32,
     pub src_insert_cap: i64,
     pub deny_other_inserts: bool,
     pub ops: Vec<i64>,
+    pub intern_events: Vec<u64>,
 }
 
 priv fn lia_fault_cfg_new() -> LiaFaultCfg {
     LiaFaultCfg {
         deny_drops: false,
+        deny_intern: false,
         dst_x: -999_999i32,
         dst_insert_cap: -1i64,
         src_x: -999_999i32,
         src_insert_cap: -1i64,
         deny_other_inserts: false,
         ops: Vec.new<i64>(),
+        intern_events: Vec.new<u64>(),
     }
 }
 
@@ -1183,13 +1192,31 @@ priv layer LiaFaultyWorldWrite(
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.play_sound(sound_hash, voice_id, dim, pos, volume, pitch, flags) }
     }
     fn set_player_slot(player_id: u32, slot: u16, stack: marrow.StackHandle) -> bool {
+        let mid: u32 = if stack.aux_val != 0u64 {
+            (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+        } else {
+            resource_key_meta_id(stack.key)
+        }
+        std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| {
+            cfg.intern_events.push(LIA_EV_TAG_SLOT | mid.to_u64())
+        })
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_player_slot(player_id, slot, stack) }
     }
     fn set_carried(player_id: u32, stack: marrow.StackHandle) -> bool {
+        let mid: u32 = if stack.aux_val != 0u64 {
+            (stack.aux_val & 0xFFFF_FFFFu64).to_u32()
+        } else {
+            resource_key_meta_id(stack.key)
+        }
+        std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| {
+            cfg.intern_events.push(LIA_EV_TAG_CARRIED | mid.to_u64())
+        })
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.set_carried(player_id, stack) }
     }
     fn drop_item(dim: i32, pos: marrow.Vec3d, stack: resource.ResourceStack) -> ai.EntityId {
+        let mid: u32 = resource_key_meta_id(stack.key)
         let deny: bool = std.sync.Shared.with_mutex<LiaFaultCfg, bool>(fault, |mut cfg: LiaFaultCfg| -> bool {
+            cfg.intern_events.push(LIA_EV_TAG_DROP | mid.to_u64())
             cfg.deny_drops
         })
         if deny {
@@ -1267,6 +1294,16 @@ priv layer LiaFaultyWorldWrite(
     }
     fn close_screen() -> bool {
         provide { marrow.SimHostV2(s) } { marrow.WorldWrite.close_screen() }
+    }
+    fn component_intern(meta_id: u32, payload: [u8]) -> bool {
+        let deny: bool = std.sync.Shared.with_mutex<LiaFaultCfg, bool>(fault, |mut cfg: LiaFaultCfg| -> bool {
+            cfg.intern_events.push(LIA_EV_TAG_INTERN | meta_id.to_u64())
+            cfg.deny_intern
+        })
+        if deny {
+            return false
+        }
+        provide { marrow.SimHostV2(s) } { marrow.WorldWrite.component_intern(meta_id, payload) }
     }
 }
 
@@ -4062,7 +4099,7 @@ test "lia_committed_break_stashes_and_persists_unencoded_drops_when_meta_full" {
         c.deny_drops = true
     })
     provide { marrow.SimHostV2(sim) } {
-        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         lia_set_pending_drops(LHK_PENDING_DROPS_MAX)
         provide { LiaFaultyWorldWrite(sim, drop_fault) } { on_server_tick() }
         assert lia_unencoded_queue_len() == 1u64
@@ -4133,8 +4170,9 @@ test "lia_committed_break_stashes_and_persists_unencoded_drops_when_meta_full" {
     assert lia_sim_drop_len(sim) == 0u64
 
     // 8. Committed break with free MCP1 capacity drops immediately without stashing.
+    marrow.sim_clear_interned_components(sim)
     provide { marrow.SimHostV2(sim) } {
-        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         let .Some(nid_ok) = live_state_node_at(0i32, 22i32, 64i32, 0i32) else { assert false; return }
         let cok: CardConfig = CardConfig.new(CARD_ITEM)
         cok.channel = 4u8
@@ -4641,8 +4679,18 @@ test "lia_deferred_overflow_preserves_batches_past_4096_and_reserves_capacity" {
         on_world_load()
         assert !lia_live_load_failed()
         assert lia_total_unencoded_len() == expected_total
-        lia_set_meta_table(component.ComponentInternTable.new())
-        on_server_tick()
+        marrow.sim_clear_interned_components(sim)
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
+        let dt: u32 = 0u32
+        while dt < 8u32 {
+            on_server_tick()
+            marrow.sim_clear_interned_components(sim)
+            let (plen_d, _, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+            if lia_total_unencoded_len() == 0u64 && plen_d == 0u64 {
+                break
+            }
+            dt += 1u32
+        }
         assert lia_total_unencoded_len() == 0u64
         on_world_save()
         assert !live_state_snapshot().dirty
@@ -4949,7 +4997,7 @@ test "lia_deferred_save_dedups_filters_3000x54_spills_shards_and_preserves_on_sh
         on_world_load()
         assert !lia_live_load_failed()
         assert lia_total_unencoded_len() == 11u64
-        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         on_server_tick()
         assert lia_total_unencoded_len() == 0u64
         reset_live_state()
@@ -5021,7 +5069,8 @@ test "lia_deferred_save_dedups_filters_3000x54_spills_shards_and_preserves_on_sh
         on_init()
         on_world_load()
         assert !lia_live_load_failed()
-        lia_set_meta_table(component.ComponentInternTable.new())
+        marrow.sim_clear_interned_components(sim)
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         lia_clear_sim_drops(sim)
         on_server_tick()
         assert lia_total_unencoded_len() == 0u64
@@ -5599,7 +5648,7 @@ test "lia_primary_save_shrinks_inline_to_fit_bmod_blob_limit" {
         on_world_load()
         assert !lia_live_load_failed()
         assert lia_total_unencoded_len() == 13u64
-        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         on_server_tick()
         assert lia_total_unencoded_len() == 0u64
     }
@@ -5865,7 +5914,7 @@ test "lia_reservation_enforces_writable_shards_and_repacks_fifo" {
         on_world_load()
         assert !lia_live_load_failed()
         assert lia_total_unencoded_len() == 1025u64
-        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         on_server_tick()
         assert lia_total_unencoded_len() == 0u64
     }
@@ -6029,7 +6078,7 @@ test "lia_failed_bank_clears_retry_and_reload_scans_past_holes" {
     let bank0_s4: u64 = lhk_overflow_bank_key(0u64, 4u64)
     // First drain to 0 shards and save cleanly so reload can commit a 0-shard world and sweep bank1_s1 past hole bank1_s0.
     provide { marrow.SimHostV2(sim) } {
-        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         on_server_tick()
         assert lia_total_unencoded_len() == 0u64
         on_world_save()
@@ -6097,7 +6146,7 @@ test "lia_blocked_card_encode_halts_tail_and_shard_promotion" {
 
     // Restoring MCP1 emits A (configured), then the two defaults in exact FIFO order.
     provide { marrow.SimHostV2(sim) } {
-        lia_set_meta_table(component.ComponentInternTable.new())
+        lia_set_meta_table(component.ComponentInternTable.new_blood_range())
         on_server_tick()
         assert lia_total_unencoded_len() == 0u64
     }
@@ -6140,6 +6189,225 @@ test "lia_blocked_card_encode_halts_tail_and_shard_promotion" {
         let (act, sh, _, _): (u64, u64, u64, u64) = lia_overflow_stats()
         assert act == 1u64 && sh == 1u64
         assert lia_sim_drop_len(sim) == 0u64
+        reset_live_state()
+    }
+}
+priv fn lia_find_intern_ev_idx(
+    fault: std.sync.Shared<std.sync.Mutex<LiaFaultCfg>>,
+    want: u64,
+) -> Option<u64> {
+    std.sync.Shared.with_mutex<LiaFaultCfg, Option<u64>>(fault, |mut cfg: LiaFaultCfg| -> Option<u64> {
+        let i: u64 = 0u64
+        while i < cfg.intern_events.len() {
+            if cfg.intern_events[i] == want {
+                return .Some(i)
+            }
+            i += 1u64
+        }
+        .None
+    })
+}
+
+priv fn lia_has_intern_ev_with_tag(
+    fault: std.sync.Shared<std.sync.Mutex<LiaFaultCfg>>,
+    tag: u64,
+) -> bool {
+    std.sync.Shared.with_mutex<LiaFaultCfg, bool>(fault, |mut cfg: LiaFaultCfg| -> bool {
+        let i: u64 = 0u64
+        while i < cfg.intern_events.len() {
+            if (cfg.intern_events[i] & 0xFFFF_FFFF_0000_0000u64) == tag {
+                return true
+            }
+            i += 1u64
+        }
+        false
+    })
+}
+
+test "lia_blood_range_component_intern_retry_and_no_vanilla_drop_suppression" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fault = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+    defer std.sync.Shared.release_mutex(move fault)
+
+    let pid: u32 = 88u32
+    let _ = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 4.0f64, y: 64.0f64, z: 4.0f64 })
+    let h_node: u64 = mod_block_hash(BLK_LASER_NODE)
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_live_state()
+        on_init()
+    }
+
+    // Place a configured node at (4, 64, 6) and a plain node at (8, 64, 6).
+    let ev_p: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_PLACE, pid, 0i32, 4i32, 64i32, 6i32, graph.DIR_UP, 0u32, 0u64)
+    ev_p.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+    ev_p.x = 8i32
+    marrow.sim_set_event_context(sim, ev_p)
+    provide { marrow.SimHostV2(sim) } { on_block_place() }
+
+    provide { marrow.SimHostV2(sim) } {
+        let .Some(nid) = live_state_node_at(0i32, 4i32, 64i32, 6i32) else { assert false; return }
+        let c: CardConfig = CardConfig.new(CARD_ITEM)
+        c.mode = MODE_EXTRACT
+        c.channel = 11u8
+        c.priority = 5i16
+        assert live_state_set_card(nid, graph.DIR_UP, 0u64, c)
+    }
+
+    // 1. Breaking a plain node must NOT suppress vanilla drops (vanilla owns the bare laser_node drop).
+    marrow.sim_set_vanilla_drops_suppressed(sim, false)
+    let ev_b_plain: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_BREAK, pid, 0i32, 8i32, 64i32, 6i32, graph.DIR_UP, 0u32, 0u64)
+    ev_b_plain.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_b_plain)
+    provide { marrow.SimHostV2(sim) } { on_block_break() }
+    assert !marrow.sim_vanilla_drops_suppressed(sim)
+    assert lia_sim_drop_len(sim) == 0u64
+
+    // 2. When component_intern is refused, breaking the configured node retains the card drop in
+    // pending_drops without calling drop_item and without suppressing vanilla drops.
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| {
+        cfg.deny_intern = true
+        cfg.deny_drops = false
+        cfg.intern_events.clear()
+    })
+    marrow.sim_set_vanilla_drops_suppressed(sim, false)
+    let ev_b: marrow.EventContext = lia_make_ev(LIA_HOOK_BLOCK_BREAK, pid, 0i32, 4i32, 64i32, 6i32, graph.DIR_UP, 0u32, 0u64)
+    ev_b.block_hash = h_node
+    marrow.sim_set_event_context(sim, ev_b)
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, fault) } {
+            on_block_break()
+            on_server_tick()
+        }
+        let (plen, _, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert plen == 1u64
+    }
+    assert !marrow.sim_vanilla_drops_suppressed(sim)
+    assert !lia_has_intern_ev_with_tag(fault, LIA_EV_TAG_DROP)
+    assert lia_sim_drop_len(sim) == 0u64
+    assert marrow.sim_interned_component_count(sim) == 0u64
+
+    // 3. When component_intern succeeds while drop_item fails, then host component table clears,
+    // the next retry tick re-mirrors component_intern strictly before drop_item with a Blood-range ID.
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| {
+        cfg.deny_intern = false
+        cfg.deny_drops = true
+        cfg.intern_events.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, fault) } { on_server_tick() }
+        let (plen, _, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert plen == 1u64
+    }
+    assert marrow.sim_interned_component_count(sim) == 1u64
+    marrow.sim_clear_interned_components(sim)
+    assert marrow.sim_interned_component_count(sim) == 0u64
+
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| {
+        cfg.deny_intern = false
+        cfg.deny_drops = false
+        cfg.intern_events.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        provide { LiaFaultyWorldWrite(sim, fault) } { on_server_tick() }
+        let (plen, _, _, _): (u64, u64, bool, u64) = lia_live_drop_and_meta_stats()
+        assert plen == 0u64
+    }
+    assert lia_sim_drop_len(sim) == 1u64
+    let .Some(d_card) = lia_find_sim_drop_first(sim, "card_item") else { assert false; return }
+    let card_mid: u32 = resource_key_meta_id(d_card.stack.key)
+    assert card_mid >= marrow.COMPONENT_BLOOD_META_ID_MIN && card_mid <= marrow.COMPONENT_BLOOD_META_ID_MAX
+    assert marrow.sim_has_interned_component(sim, card_mid)
+    let .Some(idx_i) = lia_find_intern_ev_idx(fault, LIA_EV_TAG_INTERN | card_mid.to_u64()) else { assert false; return }
+    let .Some(idx_d) = lia_find_intern_ev_idx(fault, LIA_EV_TAG_DROP | card_mid.to_u64()) else { assert false; return }
+    assert idx_i < idx_d
+
+    // 4. Held card write-back via lhk_write_item_meta_to_slot refuses to call set_player_slot when
+    // component_intern is denied, and mirrors before set_player_slot once allowed.
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.set_player_slot(pid, 0u16, marrow.StackHandle {
+            key: mod_item_resource_key(ITEM_CARD_ITEM, component.META_ID_EMPTY),
+            amount: 1i64,
+            aux_val: 0u64,
+        })
+    }
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| {
+        cfg.deny_intern = true
+        cfg.intern_events.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                provide { LiaFaultyWorldWrite(sim, fault) } {
+                    assert !lhk_write_item_meta_to_slot(mut st, pid, 0u16, ITEM_CARD_ITEM, card_mid)
+                }
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        assert resource_key_meta_id(marrow.WorldRead.player_slot_get(pid, 0u16).key) == component.META_ID_EMPTY
+    }
+    assert !lia_has_intern_ev_with_tag(fault, LIA_EV_TAG_SLOT)
+
+    std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| {
+        cfg.deny_intern = false
+        cfg.intern_events.clear()
+    })
+    provide { marrow.SimHostV2(sim) } {
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                provide { LiaFaultyWorldWrite(sim, fault) } {
+                    assert lhk_write_item_meta_to_slot(mut st, pid, 0u16, ITEM_CARD_ITEM, card_mid)
+                }
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        assert resource_key_meta_id(marrow.WorldRead.player_slot_get(pid, 0u16).key) == card_mid
+    }
+    let .Some(si_i) = lia_find_intern_ev_idx(fault, LIA_EV_TAG_INTERN | card_mid.to_u64()) else { assert false; return }
+    let .Some(si_s) = lia_find_intern_ev_idx(fault, LIA_EV_TAG_SLOT | card_mid.to_u64()) else { assert false; return }
+    assert si_i < si_s
+
+    // 5. Legacy < 0x8000_0000 LIOM1 entries load cleanly on reload and subsequent interns stay in Blood range.
+    let legacy_mid: u32 = 17u32
+    let c_leg: CardConfig = CardConfig.new(CARD_ENERGY)
+    c_leg.channel = 3u8
+    let tmp_meta: component.ComponentInternTable = component.ComponentInternTable.new_blood_range()
+    let empty_fp: FilterPool = FilterPool.new()
+    let .Some(tmp_mid) = encode_card_component(mut tmp_meta, c_leg, empty_fp) else { assert false; return }
+    let .Some(leg_raw) = component.ComponentInternTable.lookup_by_id(tmp_meta, tmp_mid) else { assert false; return }
+    provide { marrow.SimHostV2(sim) } {
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert component.ComponentInternTable.insert_with_id(mut st.meta, legacy_mid, leg_raw)
+                st.dirty = true
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
+        on_world_save()
+        reset_live_state()
+        on_world_load()
+        assert !lia_live_load_failed()
+        match lhk_acquire_live_state() {
+            .Ready { handle, persisted, state } => {
+                let st: LaserLiveState = move state
+                assert component.ComponentInternTable.contains(st.meta, legacy_mid)
+                let c_new: CardConfig = CardConfig.new(CARD_FLUID)
+                c_new.channel = 14u8
+                let .Some(new_mid) = encode_card_component(mut st.meta, c_new, st.world.filters) else { assert false; return }
+                assert new_mid >= marrow.COMPONENT_BLOOD_META_ID_MIN && new_mid <= marrow.COMPONENT_BLOOD_META_ID_MAX
+                lhk_release_live_state(handle, persisted, move st)
+            }
+            .Busy => assert false,
+        }
         reset_live_state()
     }
 }
