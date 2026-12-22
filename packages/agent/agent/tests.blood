@@ -1658,7 +1658,17 @@ test "wave6 GET /events, /record, /trace, /bench, and auth firewall (pure)" {
     assert trace_ok
     assert send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/trace/start", 0u64, "{").0 == 400u16
 
-    // 5. Upgraded GET /bench percentiles, java_block_entities == 0, and draw_calls.
+    // 5. Upgraded GET /bench min/max/percentiles, java_block_entities == 0, and draw_calls.
+    let (sb0, bb0) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 8999u64, "")
+    assert sb0 == 200u16
+    let cb0: std.json.Cursor = std.json.Cursor.new(bb0)
+    let bench0_ok: bool = try {
+        cb0.field("frame_min_us")?.as_u64()? == 0u64
+            && cb0.field("frame_max_us")?.as_u64()? == 0u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert bench0_ok
     let samples_f: [u32; 5] = [1000u32, 2000u32, 3000u32, 4000u32, 10000u32]
     for sv in samples_f {
         diag.RingStats.record(mut srv.profiler.frame_us, sv)
@@ -1672,9 +1682,11 @@ test "wave6 GET /events, /record, /trace, /bench, and auth firewall (pure)" {
     assert sb == 200u16
     let cb: std.json.Cursor = std.json.Cursor.new(bb)
     let bench_ok: bool = try {
-        cb.field("frame_p50_us")?.as_u64()? == 3000u64
+        cb.field("frame_min_us")?.as_u64()? == 1000u64
+            && cb.field("frame_p50_us")?.as_u64()? == 3000u64
             && cb.field("frame_p95_us")?.as_u64()? == 10000u64
             && cb.field("frame_p99_us")?.as_u64()? == 10000u64
+            && cb.field("frame_max_us")?.as_u64()? == 10000u64
             && cb.field("server_p50_us")?.as_u64()? == 600u64
             && cb.field("server_p95_us")?.as_u64()? == 2000u64
             && cb.field("java_block_entities")?.as_u64()? == 0u64
@@ -2220,4 +2232,111 @@ test "W8: all 19 scenario POST /act types, world queue cap, push_event ring wrap
 
     // 4. Zero-heap-alloc hot idle poll check + set_ring_counters.
     assert hot_idle_with_ring_counters(mut srv_s)
+}
+
+test "v13 audit: 401 on all endpoints, bench NaN/Inf guard, oversized POST /act, and act validation" {
+    let port: u32 = 41355u32
+    let srv: AgentServer = new_offline("", "1.21.1", TEST_TOKEN, port)
+    let frame: wire.HostFrame = make_frame()
+    let ui_ctx: ui.UiContext = ui.UiContext.new()
+    let gpu_ctx: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+
+    // 1. Missing Authorization header returns 401 on every HTTP endpoint.
+    let get_paths: [str; 9] = [
+        "/state",
+        "/tree",
+        "/screenshot",
+        "/bench",
+        "/logs",
+        "/events",
+        "/record/status",
+        "/trace/last",
+        "/trace/export",
+    ]
+    for p in get_paths {
+        let req_s: str = "GET ${p} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\n\r\n"
+        let req_b: [u8] = req_s
+        let .Some(resp) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, req_b) else {
+            assert false
+            return
+        }
+        assert split_resp(resp.view_of()).0 == 401u16
+    }
+    let post_paths: [str; 7] = [
+        "/act",
+        "/wait",
+        "/record/start",
+        "/record/stop",
+        "/trace/start",
+        "/trace/stop",
+        "/config",
+    ]
+    for p in post_paths {
+        let req_s: str = "POST ${p} HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nContent-Length: 2\r\n\r\n{}"
+        let req_b: [u8] = req_s
+        let .Some(resp) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 1i32, 0u64, req_b) else {
+            assert false
+            return
+        }
+        assert split_resp(resp.view_of()).0 == 401u16
+    }
+
+    // 2. GET /bench guards NaN/+Inf/-Inf floats (never emits NaN/Infinity) and stays valid JSON.
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let pinf32: f32 = 1.0f32 / 0.0f32
+    let ninf32: f32 = -1.0f32 / 0.0f32
+    wire.put_f32_le(mut frame.bytes, wire.HF_DT_SEC, nan32)
+    wire.put_f32_le(mut frame.bytes, wire.HF_FPS_EWMA, pinf32)
+    srv.fps_ewma = ninf32
+    srv.last_frame_ms = pinf32
+    let (sb, bb) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "GET", "/bench", 10u64, "")
+    assert sb == 200u16
+    assert !bb.contains("NaN") && !bb.contains("Infinity") && !bb.contains("inf")
+    let cb: std.json.Cursor = std.json.Cursor.new(bb)
+    let bench_finite: bool = try {
+        cb.field("fps")?.as_f64()? == 0.0f64
+            && cb.field("frame_ms")?.as_f64()? == 0.0f64
+            && cb.field("frame_min_us")?.as_u64()? == 0u64
+            && cb.field("frame_max_us")?.as_u64()? == 0u64
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert bench_finite
+
+    // 3. Oversized POST /act (> MAX_REQ_BYTES) returns 413 Payload Too Large.
+    let big: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_REQ_BYTES + 64u64)
+    big.push_str("POST /act HTTP/1.1\r\nHost: 127.0.0.1:")
+    push_dec_u64(mut big, port.to_u64())
+    big.push_str("\r\nAuthorization: Bearer ")
+    big.push_str(TEST_TOKEN)
+    big.push_str("\r\nContent-Length: ")
+    push_dec_u64(mut big, MAX_REQ_BYTES + 1u64)
+    big.push_str("\r\n\r\n")
+    let bi: u64 = 0u64
+    while bi <= MAX_REQ_BYTES {
+        big.push_byte('a')
+        bi += 1u64
+    }
+    let big_vec: Vec<u8> = std.bytes.Bytes.into_vec(move big)
+    let .Some(r413) = dispatch_http_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, 2i32, 0u64, big_vec.view_of()) else {
+        assert false
+        return
+    }
+    assert split_resp(r413.view_of()).0 == 413u16
+
+    // 4. POST /act mouse_move, unknown click_xy alias, and quit validation.
+    let bad_acts: [str; 7] = [
+        "{\"type\":\"click_xy\",\"x\":10,\"y\":20}",
+        "{\"type\":\"mouse_move\",\"x\":NaN,\"y\":20}",
+        "{\"type\":\"mouse_move\",\"x\":10,\"y\":Infinity}",
+        "{\"type\":\"mouse_move\",\"x\":16385,\"y\":20}",
+        "{\"type\":\"mouse_move\",\"x\":10,\"y\":1e40}",
+        "{\"type\":\"mouse_move\",\"x\":\"10\",\"y\":20}",
+        "{\"type\":\"quit\",}",
+    ]
+    for ba in bad_acts {
+        let (st, body) = send_pure(mut srv, mut frame, mut ui_ctx, gpu_ctx, "POST", "/act", 0u64, ba)
+        assert st == 400u16 && body == "{\"error\":\"bad_action\"}"
+    }
+    assert !srv.quit_requested && srv.pending_mouse.is_empty()
 }
