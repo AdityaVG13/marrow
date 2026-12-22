@@ -11,13 +11,24 @@ priv const LITEMATIC_MAX_VERSION: i64 = 7i64
 
 @derive(Copy, Eq)
 priv struct AreaMeta {
+    /// NBT compound node index for this sub-volume.
     pub node: u32
+    /// Minimum X coordinate in schematic space.
     pub min_x: i64
+    /// Minimum Y coordinate in schematic space.
     pub min_y: i64
+    /// Minimum Z coordinate in schematic space.
     pub min_z: i64
+    /// Extent along X.
     pub abs_x: u64
+    /// Extent along Y.
     pub abs_y: u64
+    /// Extent along Z.
     pub abs_z: u64
+    /// Validated `BlockStatePalette` list node index.
+    pub pal_node: u32
+    /// Validated `BlockStates` long-array node index.
+    pub states_node: u32
 }
 
 priv fn read_xyz_compound(doc: nbt.NbtDoc, comp: u32) -> Option<(i64, i64, i64)> {
@@ -105,7 +116,7 @@ pub fn unpack_litematic_bits(longs: [i64], bits_per_entry: u32, index: u64) -> u
     let low_bits: u32 = 64u32 - bit_in_word
     let low_part: u64 = lo >> bit_in_word.to_u64()
     if word_idx + 1u64 >= longs.len() {
-        return (low_part & mask).to_u32()
+        return 0u32
     }
     let hi: u64 = longs[word_idx + 1u64].to_u64()
     ((low_part | (hi << low_bits.to_u64())) & mask).to_u32()
@@ -234,6 +245,31 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
         if ax.1 > enc.0.to_u64() || ay.1 > enc.1.to_u64() || az.1 > enc.2.to_u64() {
             fail SchemError.BadDimensions
         }
+        let .Some(pal_list) = doc.get_field(anode, "BlockStatePalette") else {
+            fail SchemError.MissingField
+        }
+        if doc.tag_of(pal_list) != nbt.TAG_LIST {
+            fail SchemError.BadPalette
+        }
+        let pal_count: u64 = doc.nodes[pal_list.to_u64()].count.to_u64()
+        if pal_count == 0u64 || pal_count > MAX_PALETTE_ENTRIES {
+            fail SchemError.BadPalette
+        }
+        if doc.nodes[pal_list.to_u64()].elem_tag != nbt.TAG_COMPOUND {
+            fail SchemError.BadPalette
+        }
+        let .Some(states_node) = doc.get_field(anode, "BlockStates") else {
+            fail SchemError.MissingField
+        }
+        let .Some(longs_chk) = doc.as_longs(states_node) else {
+            fail SchemError.BadBlockData
+        }
+        let bits_chk: u32 = litematic_bits_per_entry(pal_count)
+        let area_voxels_chk: u64 = ax.1 * ay.1 * az.1
+        let expected_longs_chk: u64 = (area_voxels_chk * bits_chk.to_u64() + 63u64) / 64u64
+        if longs_chk.len() != expected_longs_chk {
+            fail SchemError.BadBlockData
+        }
         let max_x: i64 = ax.0 + (ax.1 - 1u64).to_i64()
         let max_y: i64 = ay.0 + (ay.1 - 1u64).to_i64()
         let max_z: i64 = az.0 + (az.1 - 1u64).to_i64()
@@ -261,6 +297,8 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
             abs_x: ax.1,
             abs_y: ay.1,
             abs_z: az.1,
+            pal_node: pal_list,
+            states_node: states_node,
         })
         cur = ch.next
     }
@@ -285,52 +323,40 @@ pub fn decode_litematic_doc(doc: nbt.NbtDoc, max_voxels: u64) -> Schematic fails
     s.offset_y = clamp_i32(origin_y)
     s.offset_z = clamp_i32(origin_z)
     s.data_version = data_version
+    let pal_index: Map<str, u16> = new_palette_index(16u64)
 
     // Pass 2: decode each sub-volume's palette and tightly bit-packed block states.
     let ai: u64 = 0u64
     while ai < areas.len() {
         let subvol: AreaMeta = areas[ai]
-        let .Some(pal_list) = doc.get_field(subvol.node, "BlockStatePalette") else {
-            fail SchemError.MissingField
-        }
-        if doc.tag_of(pal_list) != nbt.TAG_LIST {
-            fail SchemError.BadPalette
-        }
+        let pal_list: u32 = subvol.pal_node
         let pal_count: u64 = doc.nodes[pal_list.to_u64()].count.to_u64()
-        if pal_count == 0u64 || pal_count > MAX_PALETTE_ENTRIES {
-            fail SchemError.BadPalette
-        }
-        if doc.nodes[pal_list.to_u64()].elem_tag != nbt.TAG_COMPOUND {
-            fail SchemError.BadPalette
-        }
         let local_to_global: Vec<u16> = Vec.with_capacity<u16>(pal_count)
         let local_is_air: Vec<u8> = Vec.filled<u8>(pal_count, 0u8)
         let pcur: u32 = doc.nodes[pal_list.to_u64()].first_child
         let pi: u64 = 0u64
         while pcur != nbt.NO_NODE {
+            if pi >= pal_count {
+                fail SchemError.BadPalette
+            }
             let pch: nbt.NbtChild = doc.children[pcur.to_u64()]
             let canon: str = canonicalize_palette_entry(doc, pch.node)?
             if is_air_str(canon) {
                 local_is_air[pi] = 1u8
             }
-            let gid: u16 = Schematic.intern_state(mut s, canon)?
+            let gid: u16 = intern_state_indexed(mut s, mut pal_index, canon)?
             local_to_global.push(gid)
             pi += 1u64
             pcur = pch.next
         }
-
-        let .Some(states_node) = doc.get_field(subvol.node, "BlockStates") else {
-            fail SchemError.MissingField
+        if pi != pal_count {
+            fail SchemError.BadPalette
         }
-        let .Some(longs) = doc.as_longs(states_node) else {
+
+        let .Some(longs) = doc.as_longs(subvol.states_node) else {
             fail SchemError.BadBlockData
         }
         let bits: u32 = litematic_bits_per_entry(local_to_global.len())
-        let area_voxels: u64 = subvol.abs_x * subvol.abs_y * subvol.abs_z
-        let expected_longs: u64 = (area_voxels * bits.to_u64() + 63u64) / 64u64
-        if longs.len() != expected_longs {
-            fail SchemError.BadBlockData
-        }
 
         let base_x: u64 = (subvol.min_x - origin_x).to_u64()
         let base_y: u64 = (subvol.min_y - origin_y).to_u64()

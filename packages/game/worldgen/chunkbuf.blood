@@ -263,6 +263,16 @@ priv fn clamp_u16_len(n: u64) -> u16 {
     if n > 65535u64 { 65535u16 } else { n.to_u16() }
 }
 
+priv fn clamp_i16(v: i32) -> i16 {
+    if v < -32768i32 {
+        -32768i16
+    } else if v > 32767i32 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
 priv fn fill_heightmap(mut hm: [i16; 256], val: i16) -> [i16; 256] {
     let i: u64 = 0u64
     while i < CHUNK_COLUMNS {
@@ -356,8 +366,8 @@ pub fn ChunkWork.voxel_index(w: ChunkWork, lx: i32, y: i32, lz: i32) -> Option<u
     if lx < 0i32 || lx >= 16i32 || lz < 0i32 || lz >= 16i32 {
         return .None
     }
-    let ry: i32 = y - w.min_y.to_i32()
-    if ry < 0i32 || ry >= w.height.to_i32() {
+    let ry: i64 = y.to_i64() - w.min_y.to_i64()
+    if ry < 0i64 || ry >= w.height.to_i64() {
         return .None
     }
     let idx: u64 = ry.to_u64() * CHUNK_COLUMNS + lz.to_u64() * CHUNK_SIZE_X + lx.to_u64()
@@ -398,8 +408,8 @@ pub fn ChunkWork.set_or_overflow(
     state: u32,
     flags: u32,
 ) -> bool {
-    let ry: i32 = y - w.min_y.to_i32()
-    if ry < 0i32 || ry >= w.height.to_i32() {
+    let ry: i64 = y.to_i64() - w.min_y.to_i64()
+    if ry < 0i64 || ry >= w.height.to_i64() {
         return false
     }
     if lx >= 0i32 && lx < 16i32 && lz >= 0i32 && lz < 16i32 {
@@ -485,9 +495,9 @@ pub fn ChunkWork.biome_at_block(w: ChunkWork, lx: i32, y: i32, lz: i32) -> u16 {
     }
     let cx_i: i32 = if lx < 0i32 { 0i32 } else if lx > 15i32 { 15i32 } else { lx }
     let cz_i: i32 = if lz < 0i32 { 0i32 } else if lz > 15i32 { 15i32 } else { lz }
-    let max_ry: i32 = w.height.to_i32() - 1i32
-    let ry: i32 = y - w.min_y.to_i32()
-    let cy_i: i32 = if ry < 0i32 { 0i32 } else if ry > max_ry { max_ry } else { ry }
+    let max_ry: i64 = w.height.to_i64() - 1i64
+    let ry: i64 = y.to_i64() - w.min_y.to_i64()
+    let cy_i: i32 = if ry < 0i64 { 0i32 } else if ry > max_ry { max_ry.to_i32() } else { ry.to_i32() }
     w.get_biome_quart(cx_i / 4i32, cy_i / 4i32, cz_i / 4i32)
 }
 
@@ -518,7 +528,7 @@ pub fn ChunkWork.recompute_heightmaps(mut w: ChunkWork, is_solid_table: [u8]) {
             let stu: u64 = st.to_u64()
             let mask: u8 = if stu < tlen { is_solid_table[stu] } else { 0u8 }
             if mask != 0u8 {
-                let top_y: i16 = (base + y_off.to_i32() + 1i32).to_i16()
+                let top_y: i16 = clamp_i16(base + y_off.to_i32() + 1i32)
                 let is_solid: bool = (mask & BLOCK_MASK_SOLID) != 0u8
                 let is_fluid: bool = (mask & BLOCK_MASK_FLUID) != 0u8
                 let is_leaf: bool = (mask & BLOCK_MASK_LEAF) != 0u8
@@ -617,7 +627,9 @@ pub fn ChunkWork.write_mchk_header(
 /// Decodes and validates a 256-byte little-endian `MCHK` header from `src`.
 ///
 /// Returns `.None` if `src` is shorter than `MCHK_HEADER_BYTES`, has the wrong
-/// magic word, or declares an unsupported ABI version.
+/// magic word, declares an unsupported ABI version, or exceeds the `MCHK` bounds
+/// (`height <= 384`, `overflow_count <= 2048`, `be_count <= 512`,
+/// `spawn_count <= 880`, and `section_non_empty[s] <= 4096`).
 pub fn read_mchk_header(src: [u8]) -> Option<MchkHeader> {
     if src.len() < MCHK_HEADER_BYTES {
         return .None
@@ -627,10 +639,25 @@ pub fn read_mchk_header(src: [u8]) -> Option<MchkHeader> {
     if magic != MCHK_MAGIC || abi_ver != MCHK_ABI_VERSION {
         return .None
     }
+    let height: u32 = wire.get_u32_le(src, MCHK_OFF_HEIGHT)
+    let overflow_count: u16 = wire.get_u16_le(src, MCHK_OFF_OVERFLOW_COUNT)
+    let be_count: u16 = wire.get_u16_le(src, MCHK_OFF_BE_COUNT)
+    let spawn_count: u16 = wire.get_u16_le(src, MCHK_OFF_SPAWN_COUNT)
+    if height.to_u64() > MAX_SECTIONS * SECTION_HEIGHT
+        || overflow_count.to_u64() > MAX_OVERFLOW_VOXELS
+        || be_count.to_u64() > MAX_BLOCK_ENTITY_STAMPS
+        || spawn_count.to_u64() > MAX_SPAWN_STAMPS
+    {
+        return .None
+    }
     let counts: [u16; 24] = [0u16; 24]
     let s: u64 = 0u64
     while s < MAX_SECTIONS {
-        counts[s] = wire.get_u16_le(src, MCHK_OFF_SECTION_NON_EMPTY + s * 2u64)
+        let c: u16 = wire.get_u16_le(src, MCHK_OFF_SECTION_NON_EMPTY + s * 2u64)
+        if c.to_u64() > SECTION_VOXELS {
+            return .None
+        }
+        counts[s] = c
         s += 1u64
     }
     .Some(MchkHeader {
@@ -643,12 +670,12 @@ pub fn read_mchk_header(src: [u8]) -> Option<MchkHeader> {
         chunk_x: wire.get_i32_le(src, MCHK_OFF_CHUNK_X),
         chunk_z: wire.get_i32_le(src, MCHK_OFF_CHUNK_Z),
         min_y: wire.get_i32_le(src, MCHK_OFF_MIN_Y),
-        height: wire.get_u32_le(src, MCHK_OFF_HEIGHT),
+        height: height,
         sea_level: wire.get_i32_le(src, MCHK_OFF_SEA_LEVEL),
         flags: wire.get_u32_le(src, MCHK_OFF_FLAGS),
-        overflow_count: wire.get_u16_le(src, MCHK_OFF_OVERFLOW_COUNT),
-        be_count: wire.get_u16_le(src, MCHK_OFF_BE_COUNT),
-        spawn_count: wire.get_u16_le(src, MCHK_OFF_SPAWN_COUNT),
+        overflow_count: overflow_count,
+        be_count: be_count,
+        spawn_count: spawn_count,
         section_non_empty: counts,
     })
 }

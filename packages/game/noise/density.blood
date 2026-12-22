@@ -3,6 +3,48 @@ namespace noise
 /// Sentinel node index indicating an unused child input in a `DensityNode`.
 pub const NO_NODE: u32 = 0xFFFFFFFFu32
 
+priv const DENSITY_LIMIT: f64 = 1.0e100f64
+
+priv fn sanitize_density(v: f64) -> f64 {
+    if !(v == v) {
+        0.0f64
+    } else if v > DENSITY_LIMIT {
+        DENSITY_LIMIT
+    } else if v < -DENSITY_LIMIT {
+        -DENSITY_LIMIT
+    } else {
+        v
+    }
+}
+
+priv fn safe_lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    let tc: f64 = math.clamp_f64(t, 0.0f64, 1.0f64)
+    let diff: f64 = b - a
+    if std.f64.is_finite(diff) {
+        a + diff * tc
+    } else {
+        a * (1.0f64 - tc) + b * tc
+    }
+}
+
+priv fn safe_inv_lerp(y: f64, from_y: f64, to_y: f64) -> f64 {
+    let span: f64 = to_y - from_y
+    if std.f64.is_finite(span) && span != 0.0f64 {
+        let num: f64 = y - from_y
+        if std.f64.is_finite(num) {
+            return math.clamp_f64(num / span, 0.0f64, 1.0f64)
+        }
+    }
+    let half_span: f64 = to_y * 0.5f64 - from_y * 0.5f64
+    if std.f64.is_finite(half_span) && half_span != 0.0f64 {
+        let half_num: f64 = y * 0.5f64 - from_y * 0.5f64
+        if std.f64.is_finite(half_num) {
+            return math.clamp_f64(half_num / half_span, 0.0f64, 1.0f64)
+        }
+    }
+    0.0f64
+}
+
 /// Single control point `(loc, val, deriv)` of a `CubicSpline`.
 @derive(Copy)
 pub struct SplineKnot {
@@ -100,11 +142,22 @@ pub fn CubicSpline.eval(s: CubicSpline, x: f64) -> f64 {
     if dx <= 0.0f64 {
         return k0.val
     }
-    let t: f64 = (x - k0.loc) / dx
+    let t: f64 = safe_inv_lerp(x, k0.loc, k1.loc)
+    let linear: f64 = safe_lerp_f64(k0.val, k1.val, t)
+    if !std.f64.is_finite(dx) {
+        return if std.f64.is_finite(linear) { linear } else { sanitize_density(linear) }
+    }
     let dv: f64 = k1.val - k0.val
     let p: f64 = k0.deriv * dx - dv
     let q: f64 = -k1.deriv * dx + dv
-    math.lerp_f64(k0.val, k1.val, t) + t * (1.0f64 - t) * math.lerp_f64(p, q, t)
+    let res: f64 = math.lerp_f64(k0.val, k1.val, t) + t * (1.0f64 - t) * math.lerp_f64(p, q, t)
+    if std.f64.is_finite(res) {
+        res
+    } else if std.f64.is_finite(linear) {
+        linear
+    } else {
+        sanitize_density(linear)
+    }
 }
 
 /// Operation tag for a node in a flat topologically ordered `DensityGraph`.
@@ -399,7 +452,8 @@ pub fn DensityGraph.eval_point(
     mut scratch: [f64],
 ) -> f64 {
     let n: u64 = graph.nodes.len()
-    if n == 0u64 || scratch.len() < n {
+    let root_u: u64 = graph.root.to_u64()
+    if n == 0u64 || scratch.len() < n || root_u >= n {
         return 0.0f64
     }
     let nn: u64 = graph.noises.len()
@@ -407,8 +461,14 @@ pub fn DensityGraph.eval_point(
     let i: u64 = 0u64
     while i < n {
         let nd: DensityNode = graph.nodes[i]
+        if (nd.a != NO_NODE && nd.a.to_u64() >= i)
+            || (nd.b != NO_NODE && nd.b.to_u64() >= i)
+            || (nd.c != NO_NODE && nd.c.to_u64() >= i)
+        {
+            return 0.0f64
+        }
         let out: f64 = match nd.op {
-            .Const => nd.p0,
+            .Const => sanitize_density(nd.p0),
             .Add => read_scratch(scratch, nd.a, i) + read_scratch(scratch, nd.b, i),
             .Mul => read_scratch(scratch, nd.a, i) * read_scratch(scratch, nd.b, i),
             .Min => {
@@ -421,7 +481,11 @@ pub fn DensityGraph.eval_point(
                 let vb: f64 = read_scratch(scratch, nd.b, i)
                 if va > vb { va } else { vb }
             },
-            .Clamp => math.clamp_f64(read_scratch(scratch, nd.a, i), nd.p0, nd.p1),
+            .Clamp => {
+                let lo: f64 = sanitize_density(nd.p0)
+                let hi: f64 = sanitize_density(nd.p1)
+                math.clamp_f64(read_scratch(scratch, nd.a, i), lo, hi)
+            },
             .Abs => std.f64.abs(read_scratch(scratch, nd.a, i)),
             .Squeeze => {
                 let c: f64 = math.clamp_f64(read_scratch(scratch, nd.a, i), -1.0f64, 1.0f64)
@@ -444,11 +508,30 @@ pub fn DensityGraph.eval_point(
                 if va > 0.0f64 { va } else { va * 0.25f64 }
             },
             .YGrad => {
-                if nd.p0 == nd.p1 {
-                    if y < nd.p0 { nd.p2 } else { nd.p3 }
+                let v0: f64 = sanitize_density(nd.p2)
+                let v1: f64 = sanitize_density(nd.p3)
+                if !(nd.p0 == nd.p0) || !(nd.p1 == nd.p1) {
+                    v0
+                } else if nd.p0 == nd.p1 {
+                    if y < nd.p0 { v0 } else { v1 }
+                } else if !(y == y) {
+                    v0
+                } else if nd.p0 < nd.p1 {
+                    if y <= nd.p0 {
+                        v0
+                    } else if y >= nd.p1 {
+                        v1
+                    } else {
+                        safe_lerp_f64(v0, v1, safe_inv_lerp(y, nd.p0, nd.p1))
+                    }
                 } else {
-                    let t: f64 = math.clamp_f64((y - nd.p0) / (nd.p1 - nd.p0), 0.0f64, 1.0f64)
-                    math.lerp_f64(nd.p2, nd.p3, t)
+                    if y >= nd.p0 {
+                        v0
+                    } else if y <= nd.p1 {
+                        v1
+                    } else {
+                        safe_lerp_f64(v0, v1, safe_inv_lerp(y, nd.p0, nd.p1))
+                    }
                 }
             },
             .Noise2D => {
@@ -503,13 +586,12 @@ pub fn DensityGraph.eval_point(
                 } else {
                     let vb: f64 = read_scratch(scratch, nd.b, i)
                     let raw_t: f64 = if nd.c != NO_NODE { read_scratch(scratch, nd.c, i) } else { nd.p0 }
-                    math.lerp_f64(va, vb, math.clamp_f64(raw_t, 0.0f64, 1.0f64))
+                    safe_lerp_f64(va, vb, raw_t)
                 }
             },
         }
-        scratch[i] = out
+        scratch[i] = sanitize_density(out)
         i += 1u64
     }
-    let root_u: u64 = graph.root.to_u64()
-    if root_u < n { scratch[root_u] } else { scratch[n - 1u64] }
+    scratch[root_u]
 }

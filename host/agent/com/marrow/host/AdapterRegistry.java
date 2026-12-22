@@ -47,6 +47,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     @Override public void onNetC2S(Object pkt) { server.onNetC2S(pkt); }
     @Override public void onShutdown(Object mcInst) { content.stopAllVoices(); server.shutdown(); rt.shutdown(); }
     @Override public void onRegisterContent(int tag) { content.registerContent(tag == MC_1_21_1, loader); }
+    @Override public int getBlockRenderLayer(Object block) { return content.blockRenderLayer(block); }
     @Override public void initBlockState(Object b, int tag) { content.initBlockState(b, tag == MC_1_21_1); }
     @Override public byte[] queryAsset(long h) { return rt.queryBytes(QUERY_ASSET_BYTES, h); }
     @Override public byte[] queryClotSection(long s) { return rt.queryBytes(QUERY_CLOT_SECTION, s); }
@@ -57,7 +58,7 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     public void onInit(Object mcInst, int tag) {
         if (mcInst == null) return;
         this.mc = mcInst; this.loader = mcInst.getClass().getClassLoader();
-        this.is121 = (tag == MC_1_21_1);
+        this.is121 = (tag == MC_1_21_1); content.applyClientRenderLayers(is121, loader);
         this.mcVer = is121 ? MC_1_21_1 : MC_26_1_2;
         resolveHandles();
         int flags = rt.frame.get(INT_LE, OFF_HOST_FLAGS)

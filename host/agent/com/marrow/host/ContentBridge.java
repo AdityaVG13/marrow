@@ -32,8 +32,9 @@ public final class ContentBridge {
     private final ThreadLocal<Integer> pendingStateBits = ThreadLocal.withInitial(() -> 0);
     private final long[] bakedMask = new long[4];
     private volatile ContentPack pack = EMPTY;
-    private boolean registered, glChecked, glReady;
-    private ClassLoader particleCl;
+    private volatile Map<Object, Integer> renderLayers = Map.of();
+    private boolean registered, renderLayersApplied, glChecked, glReady;
+    private ClassLoader particleCl, clientCl;
     private int itemSheetFbo, itemSheetTex, itemSheetGen;
     public int commandsHandled, lastCmdOp, dirtyChunkCount, soundCount, bakedCount, activeScreenId;
     public int serverExecCount, serverQueuedCount, blocksSetCount, particleCount, lastParticleId, lastBlockX, lastBlockY, lastBlockZ, lastBlockId, lastTpDim, lastHotbarSlot = -1;
@@ -43,6 +44,7 @@ public final class ContentBridge {
 
     public ContentBridge(NativeRuntime rt) { this.rt = rt; }
     public ContentPack pack() { return pack; }
+    public int blockRenderLayer(Object block) { return block == null ? 0 : renderLayers.getOrDefault(block, 0); }
     public boolean needsIconBake() { return !pendingBakes.isEmpty(); }
     public int pendingBakeCount() { return pendingBakes.size(); }
     public int activeVoiceCount() { return voices.size(); }
@@ -73,14 +75,15 @@ public final class ContentBridge {
             Method mOf = bpC.getMethod(is121 ? "a" : "of"), mStr = bpC.getMethod(is121 ? "a" : "strength", float.class, float.class), mLt = bpC.getMethod(is121 ? "a" : "lightLevel", ToIntFunction.class);
             Method mNo = bpC.getMethod(is121 ? "c" : "noOcclusion"), mRt = bpC.getMethod(is121 ? "m" : "requiresCorrectToolForDrops"), mBId = is121 ? null : bpC.getMethod("setId", rkC);
             Method mStk = ipC.getMethod(is121 ? "a" : "stacksTo", int.class), mDur = ipC.getMethod(is121 ? "b" : "durability", int.class), mFire = ipC.getMethod(is121 ? "a" : "fireResistant");
+            Class<?> rarC = c(cl, is121, "cvo", "net.minecraft.world.item.Rarity"); Object[] rarVals = rarC.getEnumConstants(); Method mRar = ipC.getMethod(is121 ? "a" : "rarity", rarC);
             Method mIId = is121 ? null : ipC.getMethod("setId", rkC), mUseB = is121 ? null : ipC.getMethod("useBlockDescriptionPrefix");
             Class<?> stC = c(cl, is121, "dtc", "net.minecraft.world.level.block.state.BlockState"), sdC = c(cl, is121, "dtd", "net.minecraft.world.level.block.state.StateDefinition");
             Class<?> propC = c(cl, is121, "duf", "net.minecraft.world.level.block.state.properties.Property"), bspC = c(cl, is121, "dts", "net.minecraft.world.level.block.state.properties.BlockStateProperties");
             Method mGetSd = blkC.getMethod(is121 ? "l" : "getStateDefinition"), mPoss = sdC.getMethod(is121 ? "a" : "getPossibleStates"), mInitCache = stC.getMethod(is121 ? "a" : "initCache");
             this.mGetSd = mGetSd; this.mPoss = mPoss; this.mInitCache = mInitCache;
-            Method mRegDef = blkC.getDeclaredMethod(is121 ? "k" : "registerDefaultState", stC), mSetVal = stC.getMethod(is121 ? "a" : "setValue", propC, Comparable.class);
+            Method mRegDef = blkC.getDeclaredMethod(is121 ? "k" : "registerDefaultState", stC), mSetVal = stC.getMethod(is121 ? "a" : "setValue", propC, Comparable.class), mGetVal = stC.getMethod(is121 ? "c" : "getValue", propC);
             mRegDef.setAccessible(true);
-            Object[] bspProps = new Object[STATE_ORDER.length];
+            Object[] bspProps = new Object[STATE_ORDER.length]; Map<Object, Integer> layers = new IdentityHashMap<>();
             Object north = c(cl, is121, "ji", "net.minecraft.core.Direction").getField(is121 ? "c" : "NORTH").get(null);
             for (BlockEntry b : loaded.blocks()) {
                 double[] sh = b.shapeBox();
@@ -91,11 +94,20 @@ public final class ContentBridge {
                 if (b.id().isEmpty()) continue;
                 Object rid = mId.invoke(null, b.id()); if ((boolean) mHas.invoke(blkReg, rid)) continue;
                 Object props = mOf.invoke(null); mStr.invoke(props, b.hardness(), b.blastRes());
-                if (b.lightLevel() > 0) { int lv = b.lightLevel(); mLt.invoke(props, (ToIntFunction<Object>) s -> lv); }
-                if ((b.flags() & BLK_OPAQUE) == 0 || (b.flags() & BLK_SUB_BOX_SHAPE) != 0) mNo.invoke(props);
+                int sb = normalizeStateBits(b.stateBits() | ((b.flags() & BLK_WATERLOGGABLE) != 0 ? STATE_WATERLOGGED : 0));
+                int rl = b.renderLayer(); boolean nonSolid = rl == RENDER_CUTOUT || rl == RENDER_TRANSLUCENT;
+                if (b.lightLevel() > 0) {
+                    int lv = Math.min(15, b.lightLevel());
+                    if ((sb & STATE_LIT) != 0) {
+                        if (bspProps[2] == null) bspProps[2] = bspC.getField(is121 ? PROP_121[2] : PROP_26[2]).get(null);
+                        Object litP = bspProps[2];
+                        mLt.invoke(props, (ToIntFunction<Object>) s -> { try { return Boolean.TRUE.equals(mGetVal.invoke(s, litP)) ? lv : 0; } catch (Throwable t) { return 0; } });
+                    } else mLt.invoke(props, (ToIntFunction<Object>) s -> lv);
+                }
+                if ((b.flags() & BLK_OPAQUE) == 0 || (b.flags() & BLK_SUB_BOX_SHAPE) != 0 || nonSolid) mNo.invoke(props);
                 if ((b.flags() & BLK_REQUIRES_TOOL) != 0) mRt.invoke(props);
                 Object key = is121 ? rid : mRk.invoke(null, rkB, rid); if (!is121) mBId.invoke(props, key);
-                int sb = normalizeStateBits(b.stateBits() | ((b.flags() & BLK_WATERLOGGABLE) != 0 ? STATE_WATERLOGGED : 0)); Object blk;
+                Object blk;
                 pendingStateBits.set(sb); try { blk = cBlk.newInstance(props, b.defId()); } finally { pendingStateBits.remove(); }
                 if (sb != 0) {
                     Object ds = mDefSt.invoke(blk);
@@ -109,13 +121,18 @@ public final class ContentBridge {
                 Object sd = mGetSd.invoke(blk);
                 if (sd != null && mPoss.invoke(sd) instanceof Iterable<?> all) { for (Object st : all) addAndInitState(st, stMap, mStId, mStAdd, mInitCache); }
                 else addAndInitState(mDefSt.invoke(blk), stMap, mStId, mStAdd, mInitCache);
+                if (nonSolid) layers.put(blk, rl);
                 blocksByDef.put(b.defId(), blk); blocksById.put(b.id(), blk); nBlk++;
             }
+            this.renderLayers = layers;
+            com.marrow.bridge.MarrowBridge.hasRenderLayers = !is121 && !layers.isEmpty();
+            if (is121 && clientCl != null && !layers.isEmpty()) applyClientRenderLayers(true, clientCl);
             for (ItemEntry it : loaded.items()) {
                 if (it.id().isEmpty()) continue;
                 Object rid = mId.invoke(null, it.id()); if ((boolean) mHas.invoke(itmReg, rid)) continue;
                 Object props = ipC.getConstructor().newInstance();
                 if (it.durability() > 0) mDur.invoke(props, it.durability()); else if (it.maxStack() > 0) mStk.invoke(props, Math.min(99, it.maxStack()));
+                int r = it.rarity(); if (r > 0 && rarVals != null && r < rarVals.length) mRar.invoke(props, rarVals[r]);
                 if ((it.flags() & ITEM_FIREPROOF) != 0) mFire.invoke(props);
                 Object key = is121 ? rid : mRk.invoke(null, rkI, rid); if (!is121) mIId.invoke(props, key);
                 Object blk = (it.category() == ITEM_CAT_BLOCK) ? blocksById.getOrDefault(it.id(), blocksByDef.get(it.blockId())) : null;
@@ -127,6 +144,24 @@ public final class ContentBridge {
         rt.dispatchIfActive(HOOK_REGISTER_CONTENT);
     }
 
+    // 1.21.1 puts cutout/translucent blocks in ItemBlockRenderTypes (geu.a); 26.1.2 removed that class and uses the SectionCompiler hook.
+    public synchronized void applyClientRenderLayers(boolean is121, ClassLoader cl) {
+        if (cl != null) this.clientCl = cl;
+        if (!is121 || renderLayersApplied || renderLayers.isEmpty() || this.clientCl == null) return;
+        try {
+            Field f = Class.forName("geu", true, this.clientCl).getDeclaredField("a"); f.setAccessible(true);
+            @SuppressWarnings("unchecked") Map<Object, Object> map = (Map<Object, Object>) f.get(null);
+            Class<?> rtC = Class.forName("gfh", true, this.clientCl);
+            Object cut = null, trans = null;
+            for (var e : renderLayers.entrySet()) {
+                map.put(e.getKey(), e.getValue() == RENDER_TRANSLUCENT
+                    ? (trans != null ? trans : (trans = rtC.getMethod("f").invoke(null)))
+                    : (cut != null ? cut : (cut = rtC.getMethod("e").invoke(null))));
+            }
+            renderLayersApplied = true;
+        } catch (ClassNotFoundException | NoClassDefFoundError ignored) { renderLayersApplied = true; }
+        catch (Throwable t) { System.err.println("[Marrow] render layer registration failed: " + t); }
+    }
     private static void addAndInitState(Object st, Object stMap, Method mStId, Method mStAdd, Method mInitCache) throws Throwable {
         if ((int) mStId.invoke(stMap, st) < 0) mStAdd.invoke(stMap, st);
         mInitCache.invoke(st);
@@ -296,9 +331,10 @@ public final class ContentBridge {
             case CMD_STORAGE_TRANSFER -> {
                 if (p.length < 28) break;
                 int dim = le32(p, 0), x = le32(p, 4), y = le32(p, 8), z = le32(p, 12), face = p[16] & 0xFF, idLen = le16(p, 18), av = p.length - 28;
-                boolean sim = ((p[17] | flags) & 1) != 0; int n = (idLen > 0 && idLen <= av) ? idLen : av;
+                int mf = p[17] | flags; boolean sim = (mf & STORAGE_FLAG_SIMULATE) != 0, exact = (mf & STORAGE_FLAG_EXACT_META) != 0;
+                int n = (idLen > 0 && idLen <= av) ? idLen : av;
                 String itemId = n > 0 ? new String(p, 28, n, StandardCharsets.UTF_8) : ""; long delta = le64(p, 20);
-                runOnServer(server, is121, () -> lastStorageMoved = transferVanillaContainer(resolveLevel(server, dim, is121), dim, x, y, z, face, itemId, delta, sim, is121));
+                runOnServer(server, is121, () -> lastStorageMoved = transferVanillaContainer(resolveLevel(server, dim, is121), dim, x, y, z, face, itemId, delta, sim, exact, is121));
             }
             case CMD_CLIPBOARD -> {
                 if (p.length >= 4 && p[0] == 1 && win != 0L && mc != null) try {
@@ -389,15 +425,18 @@ public final class ContentBridge {
     // Transfers items into (signedDelta > 0) or out of (signedDelta < 0) a vanilla Container or WorldlyContainer.
     // Returns signed count moved (or simulated). Calls setChanged only when !simulate && moved != 0.
     public long transferVanillaContainer(Object level, int dim, int x, int y, int z, int face, String itemIdStr, long signedDelta, boolean simulate) {
+        return transferVanillaContainer(level, dim, x, y, z, face, itemIdStr, signedDelta, simulate, false);
+    }
+    public long transferVanillaContainer(Object level, int dim, int x, int y, int z, int face, String itemIdStr, long signedDelta, boolean simulate, boolean exactMeta) {
         if (level == null || signedDelta == 0L) return 0L;
         ClassLoader cl = level.getClass().getClassLoader(); boolean is121 = false;
         try { Class.forName("net.minecraft.world.Container", false, cl); } catch (ClassNotFoundException e) {
             try { Class.forName("bqk", false, cl); is121 = true; } catch (ClassNotFoundException e2) { return 0L; }
         }
-        return transferVanillaContainer(level, dim, x, y, z, face, itemIdStr, signedDelta, simulate, is121);
+        return transferVanillaContainer(level, dim, x, y, z, face, itemIdStr, signedDelta, simulate, exactMeta, is121);
     }
 
-    private long transferVanillaContainer(Object level, int dim, int x, int y, int z, int face, String itemIdStr, long signedDelta, boolean simulate, boolean is121) {
+    private long transferVanillaContainer(Object level, int dim, int x, int y, int z, int face, String itemIdStr, long signedDelta, boolean simulate, boolean exactMeta, boolean is121) {
         boolean insert = signedDelta > 0L; String rawId = itemIdStr != null ? itemIdStr.trim() : "";
         if (level == null || signedDelta == 0L || (insert && rawId.isEmpty())) return 0L;
         try {
@@ -453,12 +492,21 @@ public final class ContentBridge {
             } else {
                 Method mItm = stkC.getMethod(is121 ? "g" : "getItem"), mRem = contC.getMethod(is121 ? "a" : "removeItem", int.class, int.class);
                 Method mTakeF = worldly ? wContC.getMethod(is121 ? "b" : "canTakeItemThroughFace", int.class, stkC, dirC) : null;
+                // Wire payload carries item_id only (no component patch), so exactMeta skips stacks whose components differ from an unpatched stack.
+                Constructor<?> cStk = exactMeta ? stkC.getConstructor(c(cl, is121, "dcv", "net.minecraft.world.level.ItemLike"), int.class) : null;
+                Method mSame = exactMeta ? stkC.getMethod(is121 ? "c" : "isSameItemSameComponents", stkC, stkC) : null;
+                Object probe = (exactMeta && targetItem != null) ? cStk.newInstance(targetItem, 1) : null;
                 int rem = signedDelta == Long.MIN_VALUE ? Integer.MAX_VALUE : (int) Math.min(-signedDelta, Integer.MAX_VALUE);
                 for (int slot : slots) {
                     if (rem <= 0) break; if (slot < 0 || slot >= size) continue;
                     Object cur = mGet.invoke(cont, slot); if (cur == null || (boolean) mEmpty.invoke(cur)) continue;
                     Object ci = mItm.invoke(cur);
                     if ((targetItem != null && !Objects.equals(ci, targetItem)) || (worldly && !(boolean) mTakeF.invoke(cont, slot, cur, dir))) continue;
+                    if (exactMeta) {
+                        Object cmp = probe != null ? probe : cStk.newInstance(ci, 1);
+                        if (!(boolean) mSame.invoke(null, cur, cmp)) continue;
+                        if (probe == null) probe = cmp;
+                    }
                     if (targetItem == null) targetItem = ci;
                     int take = Math.min(rem, (int) mCnt.invoke(cur)); if (take <= 0) continue;
                     if (!simulate) { Object got = mRem.invoke(cont, slot, take); take = (got != null && !(boolean) mEmpty.invoke(got)) ? (int) mCnt.invoke(got) : 0; }

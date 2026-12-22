@@ -743,3 +743,219 @@ test "zero_heap_allocations_hot_path" {
     let d2: [u8; 32] = zero_alloc_chunk_hot_path(mut work, cfg, table)
     assert digests_eq(d1, d2)
 }
+
+test "extreme_coordinates_density_cycles_and_heightmap_clamp" {
+    let imax: i32 = 2147483647i32
+    let imin: i32 = -2147483648i32
+    let seed: u64 = 0x6D6172726F77u64
+
+    // ChunkWork bounds helpers must not overflow i32 when y is i32::MAX / i32::MIN.
+    let cw: ChunkWork = ChunkWork.new(-64i16, 128u16)
+    cw.set_biome_quart(0i32, 0i32, 0i32, BIOME_DESERT)
+    cw.set_biome_quart(0i32, 31i32, 0i32, BIOME_FOREST)
+    assert cw.voxel_index(0i32, imax, 0i32).is_none()
+    assert cw.voxel_index(0i32, imin, 0i32).is_none()
+    assert cw.get(0i32, imax, 0i32) == 0u32
+    assert !cw.set_or_overflow(0i32, imax, 0i32, STATE_STONE, OVERFLOW_FLAG_NONE)
+    assert !cw.set_or_overflow(0i32, imin, 0i32, STATE_STONE, OVERFLOW_FLAG_NONE)
+    assert cw.biome_at_block(0i32, imax, 0i32) == BIOME_FOREST
+    assert cw.biome_at_block(0i32, imin, 0i32) == BIOME_DESERT
+
+    // Heightmap clamps to i16::MAX instead of wrapping negative when min_y + height > 32767.
+    let high_w: ChunkWork = ChunkWork.new(32760i16, 16u16)
+    high_w.set(0i32, 32775i32, 0i32, STATE_STONE)
+    high_w.recompute_heightmaps(default_preset_solid_table())
+    assert high_w.hm_world_surface[0u64] == 32767i16
+
+    // stamp_schematic with overflowing i32 origin + offset clips cleanly without trapping.
+    let tiny_s: schematic.Schematic = try {
+        schematic.Schematic.new(2u16, 2u16, 2u16)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    let st_idx: u16 = try {
+        schematic.Schematic.intern_state(mut tiny_s, "minecraft:stone")?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    schematic.Schematic.set(mut tiny_s, 0u16, 0u16, 0u16, st_idx)
+    tiny_s.offset_x = 100i32
+    tiny_s.offset_y = 100i32
+    tiny_s.offset_z = 100i32
+    let pmap: [u32; 2] = [STATE_AIR, STATE_STONE]
+    assert stamp_schematic(mut cw, tiny_s, pmap, imax, imax, imax, true, STATE_AIR) == 0u64
+    tiny_s.offset_x = -100i32
+    tiny_s.offset_y = -100i32
+    tiny_s.offset_z = -100i32
+    assert stamp_schematic(mut cw, tiny_s, pmap, imin, imin, imin, true, STATE_AIR) == 0u64
+
+    // Full pipeline at extreme chunk coordinates including i32::MAX / i32::MIN and non-dividing structure spacing.
+    let cfg: GenConfig = preset_overworld_demo(seed)
+    cfg.min_y = 0i16
+    cfg.height = 16u16
+    cfg.sea_level = 8i16
+    let s_pal: Vec<u32> = Vec.new<u32>()
+    s_pal.push(STATE_AIR)
+    s_pal.push(STATE_STONE)
+    let st_schem: schematic.Schematic = try {
+        schematic.Schematic.new(1u16, 1u16, 1u16)?
+    } catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    cfg.structures.push(StructurePlacement {
+        schem: move st_schem,
+        palette_map: move s_pal,
+        spacing_chunks: 3i32,
+        separation_chunks: 1i32,
+        biome_filter: -1i32,
+        y_offset: 0i16,
+        anchor_surface: true,
+        skip_air: true,
+        salt: 0x1234u64,
+    })
+
+    let w1: ChunkWork = ChunkWork.new(0i16, 16u16)
+    let w2: ChunkWork = ChunkWork.new(0i16, 16u16)
+    let extreme_coords: [(i32, i32); 4] = [
+        (134217727i32, 134217727i32),
+        (134217728i32, -134217728i32),
+        (imax, imin),
+        (imin, imax),
+    ]
+    let ei: u64 = 0u64
+    while ei < 4u64 {
+        let (ecx, ecz): (i32, i32) = extreme_coords[ei]
+        w1.reset(ecx, ecz, seed)
+        w2.reset(ecx, ecz, seed)
+        generate_chunk_full(mut w1, cfg)
+        generate_chunk_full(mut w2, cfg)
+        assert digests_eq(w1.blake3_digest(), w2.blake3_digest())
+        assert w1.get(0i32, 0i32, 0i32) == STATE_BEDROCK
+        ei += 1u64
+    }
+
+    // Cyclic DensityGraph and NaN/Inf DensityGraph never trap or produce corrupt chunks.
+    let cyc_cfg: GenConfig = preset_overworld_demo(seed)
+    cyc_cfg.min_y = 0i16
+    cyc_cfg.height = 16u16
+    cyc_cfg.sea_level = 8i16
+    let cyc_g: noise.DensityGraph = noise.DensityGraph.new()
+    let _c0: u32 = cyc_g.op_const(5.0f64)
+    let _c1: u32 = cyc_g.op_add(0u32, 0u32)
+    cyc_g.nodes[0u64].a = 1u32
+    assert !cyc_g.validate()
+    cyc_cfg.density = move cyc_g
+    w1.reset(0i32, 0i32, seed)
+    stage_noise(mut w1, cyc_cfg)
+    assert count_state(w1, STATE_STONE) == 0u64
+
+    let nan: f64 = 0.0f64 / 0.0f64
+    let pinf: f64 = 1.0f64 / 0.0f64
+    let ninf: f64 = -1.0f64 / 0.0f64
+    let inf_g: noise.DensityGraph = noise.DensityGraph.new()
+    let a: u32 = inf_g.op_const(pinf)
+    let b: u32 = inf_g.op_const(ninf)
+    let c: u32 = inf_g.op_add(a, b)
+    let _ = inf_g.op_clamp(c, nan, 1.0f64)
+    cyc_cfg.density = move inf_g
+    cyc_cfg.cave_thresh = nan
+    w1.reset(imax, imin, seed)
+    generate_chunk_full(mut w1, cyc_cfg)
+    let _ = w1.blake3_digest()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_extreme_coord_probe(mut work: ChunkWork, cfg: GenConfig) -> [u8; 32] {
+    work.reset(2147483647i32, -2147483648i32, 0x6D6172726F77u64)
+    stage_noise(mut work, cfg)
+    stage_surface(mut work, cfg)
+    stage_carve(mut work, cfg)
+    work.blake3_digest()
+}
+
+test "zero_alloc_budget_extreme_worldgen_coords" {
+    let cfg: GenConfig = preset_overworld_demo(0x6D6172726F77u64)
+    cfg.min_y = 0i16
+    cfg.height = 16u16
+    let work: ChunkWork = ChunkWork.new(0i16, 16u16)
+    let d1: [u8; 32] = zero_alloc_extreme_coord_probe(mut work, cfg)
+    let d2: [u8; 32] = zero_alloc_extreme_coord_probe(mut work, cfg)
+    assert digests_eq(d1, d2)
+}
+
+test "read_mchk_header_rejects_corrupt_bounds_and_accepts_max" {
+    let w: ChunkWork = ChunkWork.new(-64i16, 384u16)
+    let buf: [u8; 256] = [0u8; 256]
+    assert w.write_mchk_header(wire.MC_26_1_2, 0u32, mut buf)
+
+    // Exact maximum bounds are accepted.
+    wire.put_u32_le(mut buf, MCHK_OFF_HEIGHT, 384u32)
+    wire.put_u16_le(mut buf, MCHK_OFF_OVERFLOW_COUNT, 2048u16)
+    wire.put_u16_le(mut buf, MCHK_OFF_BE_COUNT, 512u16)
+    wire.put_u16_le(mut buf, MCHK_OFF_SPAWN_COUNT, 880u16)
+    let s: u64 = 0u64
+    while s < MAX_SECTIONS {
+        wire.put_u16_le(mut buf, MCHK_OFF_SECTION_NON_EMPTY + s * 2u64, 4096u16)
+        s += 1u64
+    }
+    if read_mchk_header(buf) is .Some(hdr) {
+        assert hdr.height == 384u32
+        assert hdr.overflow_count == 2048u16
+        assert hdr.be_count == 512u16
+        assert hdr.spawn_count == 880u16
+        assert hdr.section_non_empty[0u64] == 4096u16
+        assert hdr.section_non_empty[23u64] == 4096u16
+    } else {
+        assert false
+    }
+
+    // height > 384 rejected.
+    wire.put_u32_le(mut buf, MCHK_OFF_HEIGHT, 385u32)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u32_le(mut buf, MCHK_OFF_HEIGHT, 0xFFFF_FFFFu32)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u32_le(mut buf, MCHK_OFF_HEIGHT, 384u32)
+
+    // overflow_count > 2048 rejected.
+    wire.put_u16_le(mut buf, MCHK_OFF_OVERFLOW_COUNT, 2049u16)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u16_le(mut buf, MCHK_OFF_OVERFLOW_COUNT, 65535u16)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u16_le(mut buf, MCHK_OFF_OVERFLOW_COUNT, 2048u16)
+
+    // be_count > 512 rejected.
+    wire.put_u16_le(mut buf, MCHK_OFF_BE_COUNT, 513u16)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u16_le(mut buf, MCHK_OFF_BE_COUNT, 65535u16)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u16_le(mut buf, MCHK_OFF_BE_COUNT, 512u16)
+
+    // spawn_count > 880 rejected.
+    wire.put_u16_le(mut buf, MCHK_OFF_SPAWN_COUNT, 881u16)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u16_le(mut buf, MCHK_OFF_SPAWN_COUNT, 65535u16)
+    assert read_mchk_header(buf).is_none()
+    wire.put_u16_le(mut buf, MCHK_OFF_SPAWN_COUNT, 880u16)
+
+    // section_non_empty[s] > 4096 rejected across first, middle, and last sections.
+    let bad_secs: [u64; 3] = [0u64, 12u64, 23u64]
+    let bi: u64 = 0u64
+    while bi < 3u64 {
+        let idx: u64 = bad_secs[bi]
+        wire.put_u16_le(mut buf, MCHK_OFF_SECTION_NON_EMPTY + idx * 2u64, 4097u16)
+        assert read_mchk_header(buf).is_none()
+        wire.put_u16_le(mut buf, MCHK_OFF_SECTION_NON_EMPTY + idx * 2u64, 65535u16)
+        assert read_mchk_header(buf).is_none()
+        wire.put_u16_le(mut buf, MCHK_OFF_SECTION_NON_EMPTY + idx * 2u64, 4096u16)
+        bi += 1u64
+    }
+}

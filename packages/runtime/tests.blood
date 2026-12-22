@@ -541,6 +541,9 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         // Verify fog.rgba, ember.scene*, and demo.hud overlays (radius_px == 0) plus headless clearing.
         test_verify_demo_scenes_and_hud_singleton(f_addr)
 
+        // Verify HOOK_HUD_2D propagates record_mod_timing and trap counts into RuntimeHost.mod_info.
+        test_verify_hud_mod_timing_sync_singleton(f_addr)
+
         // Verify multi-slot .clot mounting (0..15), slot-0 tie precedence, and config keys.
         test_verify_multi_slot_clot_singleton(base_dir)?
 
@@ -1826,16 +1829,17 @@ priv fn test_verify_demo_scenes_and_hud_singleton(f_addr: u64) needs {
     assert n_none == 0u32
 
     // Every single demo.hud mode emits non-zero instances with strictly radius_px == 0.
-    let hud_modes: [str; 17] = [
+    let hud_modes: [str; 19] = [
         "coords", "toast", "kiln_bad", "kiln_ok",
         "config_a", "config_b",
         "tank_fill", "tank_orange", "tank_cyan",
         "machine_slow", "machine_fast",
         "save_v1", "save_v2", "sync_ok", "sync_rej", "cmd_a", "cmd_b",
+        "shield_50", "shield_75",
     ]
-    let digests: [u64; 17] = [0u64; 17]
+    let digests: [u64; 19] = [0u64; 19]
     let hi: u64 = 0u64
-    while hi < 17u64 {
+    while hi < 19u64 {
         assert test_set_cfg(0u64, "demo.hud", hud_modes[hi]) == 0i32
         let (cnt, dig, sharp) = test_hud_snapshot_sharp(f_addr)
         assert cnt > 0u32
@@ -1846,9 +1850,11 @@ priv fn test_verify_demo_scenes_and_hud_singleton(f_addr: u64) needs {
     assert digests[2u64] != digests[3u64]
     assert digests[4u64] != digests[5u64]
     assert digests[7u64] != digests[8u64]
+    assert digests[9u64] != digests[10u64]
     assert digests[11u64] != digests[12u64]
     assert digests[13u64] != digests[14u64]
     assert digests[15u64] != digests[16u64]
+    assert digests[17u64] != digests[18u64]
 
     // coords reflects live HF_CAM_POS updates.
     assert test_set_cfg(0u64, "demo.hud", "coords") == 0i32
@@ -1942,6 +1948,134 @@ test "demo_config_parsers_accept_valid_and_reject_invalid" {
     assert parse_demo_hud_kind("coords") is .Some(DEMO_HUD_COORDS)
     assert parse_demo_hud_kind("toast") is .Some(DEMO_HUD_TOAST)
     assert parse_demo_hud_kind("tank_orange") is .Some(DEMO_HUD_TANK_ORANGE)
+    assert parse_demo_hud_kind("cmd_a") is .Some(DEMO_HUD_CMD_A)
     assert parse_demo_hud_kind("cmd_b") is .Some(DEMO_HUD_CMD_B)
+    assert parse_demo_hud_kind("shield_50") is .Some(DEMO_HUD_SHIELD_50)
+    assert parse_demo_hud_kind("shield_75") is .Some(DEMO_HUD_SHIELD_75)
+    assert !demo_hud_is_animated(DEMO_HUD_SHIELD_50)
+    assert !demo_hud_is_animated(DEMO_HUD_SHIELD_75)
     assert parse_demo_hud_kind("nope") is .None
+}
+
+priv fn test_verify_hud_mod_timing_sync_singleton(f_addr: u64) needs {
+    sys.SysC,
+    RtC,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+    let bh: u64 = bridge_handle()
+
+    let saved_us: [u32; 4] = [0u32; 4]
+    let saved_traps: [u32; 4] = [0u32; 4]
+    let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let si: u64 = 0u64
+    while si < 4u64 {
+        saved_us[si] = c0.agent.mod_last_us[si]
+        saved_traps[si] = c0.agent.traps.counts[si]
+        si += 1u64
+    }
+    record_mod_timing(mut c0, 0u32, 0u64, 123_000u64, false)
+    record_mod_timing(mut c0, 1u32, 0u64, 45_000u64, false)
+    record_mod_timing(mut c0, 2u32, 0u64, 77_000u64, false)
+    record_mod_timing(mut c0, 3u32, 0u64, 89_000u64, false)
+    c0.agent.traps.counts[3u64] = 2u32
+    let mod_ids_len_before: u64 = c0.agent.mod_ids.len()
+    std.hot.box_put<RuntimeCore>(ch, move c0)
+
+    let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let bi: u64 = 0u64
+    while bi < 4u64 {
+        b0.mods[bi].last_us = 0u32
+        b0.mods[bi].traps = 0u32
+        bi += 1u64
+    }
+    std.hot.box_put<HostBridge>(bh, move b0)
+
+    // Bridge still holds 0 us until HOOK_HUD_2D runs sync_bridge_mod_timings.
+    provide { RuntimeHost(bh) } {
+        assert marrow.Host.mod_info(2u32).last_us == 0u32
+    }
+
+    // HOOK_HUD_2D propagates core.agent.mod_last_us and traps into RuntimeHost.mod_info.
+    let _hf: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+    let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let expect_us: [u32; 4] = [
+        c1.agent.mod_last_us[0u64],
+        c1.agent.mod_last_us[1u64],
+        c1.agent.mod_last_us[2u64],
+        c1.agent.mod_last_us[3u64],
+    ]
+    assert c1.agent.mod_ids.len() == mod_ids_len_before
+    std.hot.box_put<RuntimeCore>(ch, move c1)
+
+    assert expect_us[0u64] >= 123u32
+    assert expect_us[1u64] >= 45u32
+    assert expect_us[2u64] == 77u32
+    assert expect_us[3u64] >= 89u32
+
+    provide { RuntimeHost(bh) } {
+        let i0: marrow.ModInfo = marrow.Host.mod_info(0u32)
+        let i1: marrow.ModInfo = marrow.Host.mod_info(1u32)
+        let i2: marrow.ModInfo = marrow.Host.mod_info(2u32)
+        let i3: marrow.ModInfo = marrow.Host.mod_info(3u32)
+        assert i0.last_us == expect_us[0u64]
+        assert i1.last_us == expect_us[1u64]
+        assert i2.last_us == expect_us[2u64]
+        assert i3.last_us == expect_us[3u64]
+        assert i3.traps == 2u32
+    }
+
+    // A 20 Hz HOOK_CLIENT_TICK reset must not drop RuntimeHost.mod_info back to 0 us.
+    let _tf: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+    provide { RuntimeHost(bh) } {
+        assert marrow.Host.mod_info(0u32).last_us == expect_us[0u64]
+        assert marrow.Host.mod_info(1u32).last_us == expect_us[1u64]
+        assert marrow.Host.mod_info(2u32).last_us == expect_us[2u64]
+        assert marrow.Host.mod_info(3u32).last_us == expect_us[3u64]
+    }
+
+    // Restore original per-mod timing and trap counters.
+    let cr: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+    let ri: u64 = 0u64
+    while ri < 4u64 {
+        cr.agent.mod_last_us[ri] = saved_us[ri]
+        cr.agent.traps.counts[ri] = saved_traps[ri]
+        ri += 1u64
+    }
+    let br: HostBridge = std.hot.box_take<HostBridge>(bh)
+    sync_bridge_mod_timings(cr, mut br)
+    std.hot.box_put<HostBridge>(bh, move br)
+    std.hot.box_put<RuntimeCore>(ch, move cr)
+}
+
+test "sync_bridge_mod_timings_copies_last_us_and_traps_zero_alloc" {
+    provide { sys.SysC } {
+        let core: RuntimeCore = RuntimeCore.new()
+        let bridge: HostBridge = HostBridge.new()
+        core.agent.mod_ids.push("sentinel")
+        record_mod_timing(mut core, 0u32, 1_000u64, 51_000u64, false)
+        record_mod_timing(mut core, 1u32, 2_000u64, 19_000u64, false)
+        core.agent.traps.counts[1u64] = 3u32
+        bridge.mods.push(ModMeta {
+            slot: MAX_MOD_SLOTS,
+            id: "oob",
+            caps_mask: 0u64,
+            hooks_mask: 0u64,
+            traps: 9u32,
+            enabled: false,
+            quarantined: false,
+            last_us: 99u32,
+        })
+
+        sync_bridge_mod_timings(core, mut bridge)
+
+        assert bridge.mods[0u64].last_us == 50u32
+        assert bridge.mods[1u64].last_us == 17u32
+        assert bridge.mods[1u64].traps == 3u32
+        assert bridge.mods[bridge.mods.len() - 1u64].last_us == 99u32
+        assert bridge.mods[bridge.mods.len() - 1u64].traps == 9u32
+        assert core.agent.mod_ids.len() == 1u64
+        assert core.agent.mod_ids[0u64] == "sentinel"
+    }
 }

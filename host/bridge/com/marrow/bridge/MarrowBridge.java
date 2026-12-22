@@ -11,6 +11,8 @@ public final class MarrowBridge {
     private static final double[] FULL_CUBE = { 0d, 0d, 0d, 16d, 16d, 16d };
     private static volatile double[][] shapeBoxes = new double[0][];
     public static volatile int shapeGeneration, fogOverrideRgba;
+    public static volatile boolean hasRenderLayers;
+    private static final ThreadLocal<int[]> activeRenderLayer = new ThreadLocal<int[]>() { @Override protected int[] initialValue() { return new int[1]; } };
 
     public interface Dispatcher {
         int onHook(long hookBit);
@@ -43,6 +45,7 @@ public final class MarrowBridge {
         default void onBlockPlace(int defId, Object state, Object level, Object pos, Object placer, Object stack, int tag) {}
         default void onBlockBreak(int defId, Object state, Object level, Object pos, boolean moved, int tag) {}
         default double[] getBlockShapeBox(int defId) { return null; }
+        default int getBlockRenderLayer(Object block) { return 0; }
     }
 
     private MarrowBridge() {}
@@ -118,6 +121,9 @@ public final class MarrowBridge {
         return FULL_CUBE;
     }
 
+    public static int setActiveRenderLayer(Object block) { if (!hasRenderLayers) return 0; Dispatcher d = dispatcher; int l = 0; if (d != null) try { l = d.getBlockRenderLayer(block); } catch (Throwable t) { logOnce(t); } if (l != 0) activeRenderLayer.get()[0] = l; return l; }
+    public static void clearActiveRenderLayer(int layer) { if (layer != 0) activeRenderLayer.get()[0] = 0; }
+    public static int activeRenderLayer() { return hasRenderLayers ? activeRenderLayer.get()[0] : 0; }
     public static void setFogOverride(int rgba) { fogOverrideRgba = rgba; }
     public static float blendFog(float base, int rgba, int shift) { float a = (rgba & 0xFF) / 255f; return base * (1f - a) + (((rgba >>> shift) & 0xFF) / 255f) * a; }
     private static void logOnce(Throwable t) { if (!errorLogged) { errorLogged = true; System.err.println("[Marrow] hook error: " + t); } }

@@ -12,6 +12,7 @@ public final class ClotContentReader {
     public static final int TBL_BLOCK = 0, TBL_ITEM = 1, TBL_ENTITY = 4;
     public static final int[] EXPECTED_STRIDES = { 48, 88, 56, 48, 56, 40, 32, 32, 40, 40, 64, 48, 32, 32, 56, 32 };
     public static final int BLK_REQUIRES_TOOL = 1, BLK_OPAQUE = 2, BLK_TICKLESS = 4, BLK_REPLACEABLE = 8, BLK_WATERLOGGABLE = 1 << 4, BLK_SUB_BOX_SHAPE = 1 << 5, BLK_EMITS_REDSTONE = 1 << 6;
+    public static final int RENDER_SOLID = 0, RENDER_CUTOUT = 1, RENDER_TRANSLUCENT = 2, RARITY_COMMON = 0, RARITY_UNCOMMON = 1, RARITY_RARE = 2, RARITY_EPIC = 3;
     public static final int ITEM_FIREPROOF = 1, ITEM_GLINT = 2, ITEM_CAT_BLOCK = 10;
     public static final int STATE_FACING = 1 << 0, STATE_LIT = 1 << 1, STATE_TIER = 1 << 2, STATE_AXIS = 1 << 3, STATE_OPEN = 1 << 4, STATE_POWERED = 1 << 5, STATE_WATERLOGGED = 1 << 6, STATE_ACTIVE = 1 << 7;
     public static final int STATE_FACING_6 = 1 << 8;

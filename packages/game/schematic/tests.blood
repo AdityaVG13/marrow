@@ -706,3 +706,271 @@ test "zero alloc budget for Schematic.get and unpack_litematic_bits" {
     let sum: u64 = zero_alloc_hot_probe(s, packed.view_of(), 32u64)
     assert sum == 2u64 + 351u64 + 10u64
 }
+
+test "sponge_and_nbt_allocation_bombs_and_palette_overflow" {
+    let u64_max: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+    // Sponge v2: 65535^3 declared voxels with empty BlockData and huge max_voxels must fail without allocating.
+    let sb2: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = sb2.put_int(sb2.root, "Version", 2i32)
+    let _: u32 = sb2.put_int(sb2.root, "Width", 65535i32)
+    let _: u32 = sb2.put_int(sb2.root, "Height", 65535i32)
+    let _: u32 = sb2.put_int(sb2.root, "Length", 65535i32)
+    let sb2_pal: u32 = sb2.new_compound()
+    let _: u32 = sb2.put_int(sb2_pal, "minecraft:air", 0i32)
+    let _: bool = sb2.put_child(sb2.root, "Palette", sb2_pal)
+    let _: u32 = sb2.put_byte_array(sb2.root, "BlockData", [])
+    assert sponge_err(nbt.encode_nbt(sb2).view_of(), u64_max) == .Some(SchemError.BadBlockData)
+    assert sponge_err(nbt.encode_nbt(sb2).view_of(), DEFAULT_MAX_VOXELS) == .Some(SchemError.TooLarge)
+
+    // Sponge v3 wrapped: huge dimensions with empty Blocks.Data, plus wrapped Version=2 rejected.
+    let sb3: nbt.NbtDoc = nbt.NbtDoc.new()
+    let inner: u32 = sb3.new_compound()
+    let _: u32 = sb3.put_int(inner, "Version", 3i32)
+    let _: u32 = sb3.put_int(inner, "Width", 65535i32)
+    let _: u32 = sb3.put_int(inner, "Height", 65535i32)
+    let _: u32 = sb3.put_int(inner, "Length", 65535i32)
+    let blks: u32 = sb3.new_compound()
+    let bpal: u32 = sb3.new_compound()
+    let _: u32 = sb3.put_int(bpal, "minecraft:air", 0i32)
+    let _: bool = sb3.put_child(blks, "Palette", bpal)
+    let _: u32 = sb3.put_byte_array(blks, "Data", [])
+    let _: bool = sb3.put_child(inner, "Blocks", blks)
+    let _: bool = sb3.put_child(sb3.root, "Schematic", inner)
+    assert sponge_err(nbt.encode_nbt(sb3).view_of(), u64_max) == .Some(SchemError.BadBlockData)
+    assert sponge_err(nbt.encode_nbt(sb3).view_of(), DEFAULT_MAX_VOXELS) == .Some(SchemError.TooLarge)
+    let _: u32 = sb3.put_int(inner, "Version", 2i32)
+    assert sponge_err(nbt.encode_nbt(sb3).view_of(), DEFAULT_MAX_VOXELS) == .Some(SchemError.BadVersion)
+
+    // Sponge v2: BlockData longer than total * 5, negative i32 VarInt, 6-byte VarInt, PaletteMax overflow.
+    let ov: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = ov.put_int(ov.root, "Version", 2i32)
+    let _: u32 = ov.put_short(ov.root, "Width", 1i16)
+    let _: u32 = ov.put_short(ov.root, "Height", 1i16)
+    let _: u32 = ov.put_short(ov.root, "Length", 1i16)
+    let ovp: u32 = ov.new_compound()
+    let _: u32 = ov.put_int(ovp, "minecraft:air", 0i32)
+    let _: bool = ov.put_child(ov.root, "Palette", ovp)
+    let _: u32 = ov.put_byte_array(ov.root, "BlockData", [0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    assert sponge_err(nbt.encode_nbt(ov).view_of(), 10u64) == .Some(SchemError.BadBlockData)
+    let _: u32 = ov.put_byte_array(ov.root, "BlockData", [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8])
+    assert sponge_err(nbt.encode_nbt(ov).view_of(), 10u64) == .Some(SchemError.BadBlockData)
+    let _: u32 = ov.put_byte_array(ov.root, "BlockData", [0u8])
+    let _: u32 = ov.put_int(ov.root, "PaletteMax", 65537i32)
+    assert sponge_err(nbt.encode_nbt(ov).view_of(), 10u64) == .Some(SchemError.BadPalette)
+    let _: u32 = ov.put_int(ov.root, "PaletteMax", -1i32)
+    assert sponge_err(nbt.encode_nbt(ov).view_of(), 10u64) == .Some(SchemError.BadPalette)
+    let _: u32 = ov.put_int(ov.root, "PaletteMax", 1i32)
+    let _: u32 = ov.put_int(ovp, "minecraft:stone", 65536i32)
+    assert sponge_err(nbt.encode_nbt(ov).view_of(), 10u64) == .Some(SchemError.BadPalette)
+    let _: u32 = ov.put_int(ovp, "minecraft:stone", 65535i32)
+    let _: u32 = ov.put_byte_array(ov.root, "BlockData", [0xFFu8, 0xFFu8, 0x03u8])
+    let max_id_s: Schematic = decode_sponge(nbt.encode_nbt(ov).view_of(), 10u64)?
+    assert max_id_s.state_at(0u16, 0u16, 0u16) == "minecraft:stone"
+
+    // Litematic: huge EnclosingSize with empty BlockStates and u64::MAX max_voxels must fail before allocation.
+    let lb: nbt.NbtDoc = nbt.NbtDoc.new()
+    let _: u32 = lb.put_int(lb.root, "Version", 6i32)
+    let lm: u32 = lb.new_compound()
+    put_xyz(mut lb, lm, "EnclosingSize", 65535i32, 65535i32, 65535i32)
+    let _: bool = lb.put_child(lb.root, "Metadata", lm)
+    let la: u32 = lb.new_compound()
+    add_litematic_area(mut lb, la, "Huge", 0i32, 0i32, 0i32, 65535i32, 65535i32, 65535i32, 2u32, [])
+    let _: bool = lb.put_child(lb.root, "Regions", la)
+    assert litematic_err(nbt.encode_nbt(lb).view_of(), u64_max) == .Some(SchemError.BadBlockData)
+    assert litematic_err(nbt.encode_nbt(lb).view_of(), DEFAULT_MAX_VOXELS) == .Some(SchemError.TooLarge)
+
+    // unpack_litematic_bits returns 0 when an entry straddles past the end of the slice.
+    let hi_bits: i64 = (1u64 << 63u64).to_i64()
+    assert unpack_litematic_bits([hi_bits], 3u32, 21u64) == 0u32
+
+    // Vanilla structure .nbt: bomb guard, bad palette elem_tag with huge size, empty palettes, palette overflow.
+    let st_doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    let sz: u32 = st_doc.new_list(nbt.TAG_INT)
+    let _d0: u32 = st_doc.new_int(65535i32)
+    let _d1: u32 = st_doc.new_int(65535i32)
+    let _d2: u32 = st_doc.new_int(65535i32)
+    let _: bool = st_doc.list_push(sz, _d0)
+    let _: bool = st_doc.list_push(sz, _d1)
+    let _: bool = st_doc.list_push(sz, _d2)
+    let _: bool = st_doc.put_child(st_doc.root, "size", sz)
+    let bad_pl: u32 = st_doc.new_list(nbt.TAG_INT)
+    let _pi: u32 = st_doc.new_int(1i32)
+    let _: bool = st_doc.list_push(bad_pl, _pi)
+    let _: bool = st_doc.put_child(st_doc.root, "palette", bad_pl)
+    let empty_bl: u32 = st_doc.new_list(nbt.TAG_END)
+    let _: bool = st_doc.put_child(st_doc.root, "blocks", empty_bl)
+    assert structure_err(nbt.encode_nbt(st_doc).view_of(), DEFAULT_MAX_VOXELS) == .Some(SchemError.TooLarge)
+    assert structure_err(nbt.encode_nbt(st_doc).view_of(), u64_max) == .Some(SchemError.BadPalette)
+
+    // Structure palette count > 65536 fails BadPalette immediately.
+    let st_ov: nbt.NbtDoc = nbt.NbtDoc.new()
+    let sz1: u32 = st_ov.new_list(nbt.TAG_INT)
+    let _e0: u32 = st_ov.new_int(1i32)
+    let _e1: u32 = st_ov.new_int(1i32)
+    let _e2: u32 = st_ov.new_int(1i32)
+    let _: bool = st_ov.list_push(sz1, _e0)
+    let _: bool = st_ov.list_push(sz1, _e1)
+    let _: bool = st_ov.list_push(sz1, _e2)
+    let _: bool = st_ov.put_child(st_ov.root, "size", sz1)
+    let ov_pl: u32 = st_ov.new_list(nbt.TAG_COMPOUND)
+    let _: bool = st_ov.put_child(st_ov.root, "palette", ov_pl)
+    let ov_bl: u32 = st_ov.new_list(nbt.TAG_END)
+    let _: bool = st_ov.put_child(st_ov.root, "blocks", ov_bl)
+    st_ov.nodes[ov_pl.to_u64()].count = 65537u32
+    let ov_res: Option<SchemError> = try {
+        let _ = decode_structure_doc(st_ov, 16u64)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert ov_res == .Some(SchemError.BadPalette)
+
+    // Structure with 2048 distinct palette entries decodes cleanly and deduplicates in O(N).
+    let st_big: nbt.NbtDoc = nbt.NbtDoc.new()
+    let szb: u32 = st_big.new_list(nbt.TAG_INT)
+    let _b0: u32 = st_big.new_int(1i32)
+    let _b1: u32 = st_big.new_int(1i32)
+    let _b2: u32 = st_big.new_int(1i32)
+    let _: bool = st_big.list_push(szb, _b0)
+    let _: bool = st_big.list_push(szb, _b1)
+    let _: bool = st_big.list_push(szb, _b2)
+    let _: bool = st_big.put_child(st_big.root, "size", szb)
+    let big_pl: u32 = st_big.new_list(nbt.TAG_COMPOUND)
+    let k: u32 = 1u32
+    while k <= 2048u32 {
+        let ent: u32 = st_big.new_compound()
+        let _: u32 = st_big.put_string(ent, "Name", make_numbered_state(k))
+        let _: bool = st_big.list_push(big_pl, ent)
+        k += 1u32
+    }
+    let _: bool = st_big.put_child(st_big.root, "palette", big_pl)
+    let big_bl: u32 = st_big.new_list(nbt.TAG_END)
+    let _: bool = st_big.put_child(st_big.root, "blocks", big_bl)
+    let big_s: Schematic = decode_structure_doc(st_big, 16u64)?
+    assert big_s.palette.len() == 2049u64
+
+    // Schematic.intern_state exact 65536 ceiling: existing entry succeeds, 65537th fails BadPalette.
+    let full: Schematic = Schematic.new(1u16, 1u16, 1u16)?
+    let pi: u32 = 1u32
+    while pi < 65536u32 {
+        full.palette.push(make_numbered_state(pi))
+        pi += 1u32
+    }
+    assert full.palette.len() == MAX_PALETTE_ENTRIES
+    let hit: u16 = full.intern_state(make_numbered_state(65535u32))?
+    assert hit == 65535u16
+    let miss_err: Option<SchemError> = try {
+        let _ = full.intern_state("marrow:overflow_65536")?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    assert miss_err == .Some(SchemError.BadPalette)
+
+    // non_air_count ignores trailing blocks past voxel_count.
+    let na: Schematic = Schematic.new(1u16, 1u16, 1u16)?
+    let st: u16 = na.intern_state("minecraft:stone")?
+    na.blocks.push(st)
+    na.blocks.push(st)
+    assert na.non_air_count() == 0u64
+}
+
+test "rotate_y_odd_asymmetric_4x_roundtrip_and_extreme_steps" {
+    let dims: [(u16, u16, u16); 6] = [
+        (3u16, 5u16, 7u16),
+        (1u16, 3u16, 5u16),
+        (7u16, 1u16, 3u16),
+        (5u16, 3u16, 1u16),
+        (1u16, 1u16, 1u16),
+        (0u16, 3u16, 5u16),
+    ]
+    let di: u64 = 0u64
+    while di < 6u64 {
+        let (w, h, l): (u16, u16, u16) = dims[di]
+        let s: Schematic = Schematic.new(w, h, l)?
+        s.offset_x = -3i32
+        s.offset_y = 11i32
+        s.offset_z = 5i32
+        let p: u32 = 1u32
+        while p <= 17u32 {
+            let _ = s.intern_state(make_numbered_state(p))?
+            p += 1u32
+        }
+        let y: u16 = 0u16
+        while y < h {
+            let z: u16 = 0u16
+            while z < l {
+                let x: u16 = 0u16
+                while x < w {
+                    let v: u32 = (x.to_u32() * 3u32 + y.to_u32() * 5u32 + z.to_u32() * 11u32) % 18u32
+                    s.set(x, y, z, v.to_u16())
+                    x += 1u16
+                }
+                z += 1u16
+            }
+            y += 1u16
+        }
+
+        // 0-step identity.
+        let r0: Schematic = s.rotate_y(0i32)
+        assert r0.width == w && r0.height == h && r0.length == l
+        assert Schematic.diff_count(s, r0) == 0u64
+
+        // 90-degree 4x round-trip restores dimensions, offsets, and exact voxel array.
+        let r1: Schematic = s.rotate_y(1i32)
+        let r2: Schematic = r1.rotate_y(1i32)
+        let r3: Schematic = r2.rotate_y(1i32)
+        let r4: Schematic = r3.rotate_y(1i32)
+        assert r1.width == l && r1.length == w
+        assert r2.width == w && r2.length == l
+        assert r3.width == l && r3.length == w
+        assert r4.width == w && r4.height == h && r4.length == l
+        assert r4.offset_x == s.offset_x && r4.offset_y == s.offset_y && r4.offset_z == s.offset_z
+        assert r4.blocks.len() == s.blocks.len()
+        let bi: u64 = 0u64
+        while bi < s.blocks.len() {
+            assert r4.blocks[bi] == s.blocks[bi]
+            bi += 1u64
+        }
+
+        // Direct 180 and 270 match sequential quarter-turns; 270 x 4 == identity; -90 x 4 == identity.
+        assert Schematic.diff_count(r2, s.rotate_y(2i32)) == 0u64
+        assert Schematic.diff_count(r3, s.rotate_y(3i32)) == 0u64
+        assert Schematic.diff_count(r3, s.rotate_y(-1i32)) == 0u64
+        let c4: Schematic = s.rotate_y(3i32).rotate_y(3i32).rotate_y(3i32).rotate_y(3i32)
+        assert Schematic.diff_count(s, c4) == 0u64
+        let n4: Schematic = s.rotate_y(-1i32).rotate_y(-1i32).rotate_y(-1i32).rotate_y(-1i32)
+        assert Schematic.diff_count(s, n4) == 0u64
+
+        // Extreme steps_90 (i32::MIN == 0 mod 4, i32::MAX == 3 mod 4).
+        assert Schematic.diff_count(s, s.rotate_y(-2147483648i32)) == 0u64
+        assert Schematic.diff_count(r3, s.rotate_y(2147483647i32)) == 0u64
+        di += 1u64
+    }
+
+    // Extreme i32::MIN offset clamps without trapping.
+    let ext: Schematic = Schematic.new(3u16, 1u16, 5u16)?
+    ext.offset_x = -2147483648i32
+    ext.offset_z = -2147483648i32
+    let rext: Schematic = ext.rotate_y(2i32)
+    assert rext.offset_x == 2147483646i32 && rext.offset_z == 2147483644i32
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_schem_stats_probe(s: Schematic, longs: [i64]) -> u64 {
+    let vc: u64 = Schematic.voxel_count(s)
+    let na: u64 = Schematic.non_air_count(s)
+    let bw: u64 = litematic_bits_per_entry(17u64).to_u64()
+    let g: u64 = Schematic.get(s, 1u16, 0u16, 2u16).to_u64()
+    let u: u64 = unpack_litematic_bits(longs, 3u32, 21u64).to_u64()
+    vc + na + bw + g + u
+}
+
+test "zero_alloc_budget_schematic_stats_and_truncated_unpack" {
+    let s: Schematic = Schematic.new(3u16, 2u16, 5u16)?
+    let st: u16 = s.intern_state("minecraft:stone")?
+    s.set(1u16, 0u16, 2u16, st)
+    let hi_bits: i64 = (1u64 << 63u64).to_i64()
+    assert zero_alloc_schem_stats_probe(s, [hi_bits]) == 30u64 + 1u64 + 5u64 + 1u64 + 0u64
+}

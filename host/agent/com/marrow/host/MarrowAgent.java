@@ -67,8 +67,8 @@ public final class MarrowAgent {
     public static final class Transformer implements ClassFileTransformer {
         private static final ClassDesc CD_BRIDGE = ClassDesc.of("com.marrow.bridge.MarrowBridge");
         private static final ClassDesc CD_GLFW = ClassDesc.of("org.lwjgl.glfw.GLFW");
-        private static final MethodTypeDesc MTD_I = MethodTypeDesc.of(CD_void, CD_int);
-        private static final MethodTypeDesc MTD_O = MethodTypeDesc.of(CD_void, CD_Object);
+        private static final MethodTypeDesc MTD_I = MethodTypeDesc.of(CD_void, CD_int), MTD_VI = MethodTypeDesc.of(CD_int);
+        private static final MethodTypeDesc MTD_O = MethodTypeDesc.of(CD_void, CD_Object), MTD_OI_R = MethodTypeDesc.of(CD_int, CD_Object);
         private static final MethodTypeDesc MTD_OI = MethodTypeDesc.of(CD_void, CD_Object, CD_int);
         private static final MethodTypeDesc MTD_IOI = MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_int);
         private static final MethodTypeDesc MTD_IOOI = MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_Object, CD_int);
@@ -140,7 +140,7 @@ public final class MarrowAgent {
                      "net/minecraft/server/packs/repository/PackRepository", "net/minecraft/server/level/ServerLevel",
                      "net/minecraft/client/multiplayer/ClientLevel", "net/minecraft/server/level/ServerPlayerGameMode",
                      "net/minecraft/world/item/BlockItem", "net/minecraft/commands/Commands",
-                     "net/minecraft/client/gui/screens/Screen", "net/minecraft/client/renderer/fog/FogRenderer",
+                     "net/minecraft/client/gui/screens/Screen", "net/minecraft/client/renderer/fog/FogRenderer", "net/minecraft/client/renderer/chunk/SectionCompiler",
                      "fgo", "ezv", "ger", "gex", "lt", "atp", "aqu", "fzf", "aqw", "cso", "eu", "fod",
                      "net/minecraft/server/MinecraftServer", "net/minecraft/server/players/PlayerList",
                      "net/minecraft/server/network/ServerCommonPacketListenerImpl" -> true;
@@ -214,6 +214,7 @@ public final class MarrowAgent {
                 case "net/minecraft/client/gui/screens/Screen" -> (m.equals("extractRenderStateWithTooltipAndSubtitles") && d.endsWith(";IIF)V")) ? atRet(b -> callScr(b, MC_26_1_2)) : null;
                 case "fod" -> (m.equals("c") && d.equals("(Lfhz;IIF)V")) ? atRet(b -> callScr(b, MC_1_21_1)) : null;
                 case "net/minecraft/client/renderer/fog/FogRenderer" -> (m.equals("computeFogColor") && d.equals("(Lnet/minecraft/client/Camera;FLnet/minecraft/client/multiplayer/ClientLevel;IFLorg/joml/Vector4f;)V")) ? tintFog(false) : null;
+                case "net/minecraft/client/renderer/chunk/SectionCompiler" -> (m.equals("compile") && d.equals("(Lnet/minecraft/core/SectionPos;Lnet/minecraft/client/renderer/chunk/RenderSectionRegion;Lcom/mojang/blaze3d/vertex/VertexSorting;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;)Lnet/minecraft/client/renderer/chunk/SectionCompiler$Results;")) ? sectionCompile26() : (m.equals("lambda$compile$0") && d.equals("(Ljava/util/Map;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;Lcom/mojang/blaze3d/vertex/QuadInstance;)V")) ? sectionLayer26() : null;
                 case "ger" -> (m.equals("a") && d.equals("(Lffy;FLfzf;IF)V")) ? tintFog(true) : null;
                 case "com/mojang/blaze3d/platform/Window", "fam" -> (headless && (m.equals("<init>") || m.equals("createGlfwWindow")))
                     ? beforeInvoke(Opcode.INVOKESTATIC, "org/lwjgl/glfw/GLFW", "glfwCreateWindow",
@@ -256,6 +257,40 @@ public final class MarrowAgent {
                     .invokestatic(ClassDesc.ofInternalName("com/mojang/blaze3d/systems/RenderSystem"), "clearColor", MTD_FFFF);
                 b.labelBinding(done);
             });
+        }
+        private static CodeTransform sectionCompile26() {
+            ClassDesc bs = ClassDesc.ofInternalName("net/minecraft/world/level/block/state/BlockState");
+            MethodTypeDesc mBlk = MethodTypeDesc.of(ClassDesc.ofInternalName("net/minecraft/world/level/block/Block"));
+            return CodeTransform.ofStateful(() -> new CodeTransform() {
+                int lv;
+                @Override public void atStart(CodeBuilder b) { lv = b.allocateLocal(TypeKind.INT); b.iconst_0().istore(lv); }
+                @Override public void accept(CodeBuilder b, CodeElement e) {
+                    if (e instanceof InvokeInstruction i) {
+                        String own = i.owner().asInternalName(), nm = i.name().stringValue();
+                        if ("net/minecraft/client/renderer/block/ModelBlockRenderer".equals(own) && "forceOpaque".equals(nm))
+                            b.dup().invokevirtual(bs, "getBlock", mBlk).invokestatic(CD_BRIDGE, "setActiveRenderLayer", MTD_OI_R).istore(lv);
+                        else if ("net/minecraft/CrashReport".equals(own) && "forThrowable".equals(nm))
+                            b.iload(lv).invokestatic(CD_BRIDGE, "clearActiveRenderLayer", MTD_I).iconst_0().istore(lv);
+                        b.with(e);
+                        if ("net/minecraft/client/renderer/block/ModelBlockRenderer".equals(own) && "tesselateBlock".equals(nm))
+                            b.iload(lv).invokestatic(CD_BRIDGE, "clearActiveRenderLayer", MTD_I).iconst_0().istore(lv);
+                        return;
+                    }
+                    b.with(e);
+                }
+            });
+        }
+        private static CodeTransform sectionLayer26() {
+            ClassDesc csl = ClassDesc.ofInternalName("net/minecraft/client/renderer/chunk/ChunkSectionLayer");
+            return (b, e) -> {
+                b.with(e);
+                if (e instanceof InvokeInstruction i && "net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo".equals(i.owner().asInternalName()) && "layer".equals(i.name().stringValue())) {
+                    Label keep = b.newLabel(), c2 = b.newLabel();
+                    b.getstatic(CD_BRIDGE, "hasRenderLayers", CD_boolean).ifeq(keep).invokestatic(CD_BRIDGE, "activeRenderLayer", MTD_VI)
+                     .dup().iconst_1().if_icmpne(c2).pop().pop().getstatic(csl, "CUTOUT", csl).goto_(keep)
+                     .labelBinding(c2).iconst_2().if_icmpne(keep).pop().getstatic(csl, "TRANSLUCENT", csl).labelBinding(keep);
+                }
+            };
         }
         private static CodeTransform atRet(Consumer<CodeBuilder> fn) { return (b, e) -> { if (e instanceof ReturnInstruction r && r.opcode() == Opcode.RETURN) fn.accept(b); b.with(e); }; }
         private static CodeTransform atHead(Consumer<CodeBuilder> fn) { return atBoth(fn, null); }

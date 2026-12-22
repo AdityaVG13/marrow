@@ -11,7 +11,7 @@ public final class HostAbi {
     public static final long ALIGNMENT = 128L, HOST_FRAME_BYTES = 4096L, CHUNK_BUF_BYTES = 262144L;
     public static final long EVENT_RING_BYTES = 65536L, CMD_RING_BYTES = 65536L, PACKET_ARENA_BYTES = 262144L;
     public static final int MC_1_21_1 = 12101, MC_26_1_2 = 260102, BAKE_ICON_CAP = 256, CMD_SOUND_BYTES = 32;
-    public static final int SOUND_LOOP = 1, SOUND_UPDATE = 2, SOUND_STOP = 4, SOUND_UI_2D = 8;
+    public static final int SOUND_LOOP = 1, SOUND_UPDATE = 2, SOUND_STOP = 4, SOUND_UI_2D = 8, STORAGE_FLAG_SIMULATE = 1, STORAGE_FLAG_EXACT_META = 2;
 
     // Host flags (WAVE5_MASTER_ABI §2.2 / marrow/wire/lib.blood)
     public static final int HOST_FLAG_HEADLESS = 1 << 0, HOST_FLAG_AGENT = 1 << 1, HOST_FLAG_SPLASH_DONE = 1 << 2;
