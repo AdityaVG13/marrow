@@ -6047,13 +6047,20 @@ pub fn RsWorld.encode_state(world: RsWorld) -> Vec<u8> {
         }
     }
 
-    // Optional backward-compatible extension block ("RSX3") for uncollected external shortfalls.
-    if world.ext_withdrawal_shortfalls.len() > 0u64 {
+    // Optional backward-compatible extension blocks ("RSX3") for uncollected external shortfalls.
+    // Emit bounded chunks of at most RSW_MAX_EXT_SHORTFALLS pairs so every block stays within the
+    // per-chunk decode cap without dropping entries or writing an unreadable save.
+    let sf_len: u64 = world.ext_withdrawal_shortfalls.len()
+    let sf_off: u64 = 0u64
+    while sf_off < sf_len {
+        let sf_rem: u64 = sf_len - sf_off
+        let sf_take: u64 = if sf_rem > RSW_MAX_EXT_SHORTFALLS { RSW_MAX_EXT_SHORTFALLS } else { sf_rem }
         b.push_byte(0x52u8)
         b.push_byte(0x53u8)
         b.push_byte(0x58u8)
         b.push_byte(0x33u8)
-        push_pairs(mut b, world.ext_withdrawal_shortfalls.view_of())
+        push_pairs(mut b, world.ext_withdrawal_shortfalls.view_of()[sf_off..sf_off + sf_take])
+        sf_off += sf_take
     }
 
     let payload: Vec<u8> = std.bytes.Bytes.into_vec(move b)
@@ -6202,7 +6209,11 @@ priv fn read_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails { save.SaveEr
     out
 }
 
-priv fn rsw_read_shortfall_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails { save.SaveError } {
+priv fn rsw_read_shortfall_pairs_into(
+    p: [u8],
+    mut pos: u64,
+    mut out: Vec<(u64, i64)>,
+) fails { save.SaveError } {
     let .Some(n_u32) = prim.read_u32_le(p, pos) else { fail save.SaveError.Truncated }
     pos += 4u64
     let n: u64 = n_u32.to_u64()
@@ -6210,7 +6221,6 @@ priv fn rsw_read_shortfall_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails
         fail save.SaveError.TooLarge
     }
     need_bytes(p, pos, n * 16u64)?
-    let out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(n)
     let i: u64 = 0u64
     while i < n {
         let .Some(k) = prim.read_u64_le(p, pos) else { fail save.SaveError.Truncated }
@@ -6222,16 +6232,17 @@ priv fn rsw_read_shortfall_pairs(p: [u8], mut pos: u64) -> Vec<(u64, i64)> fails
         out.push((k, v))
         i += 1u64
     }
-    out
 }
 
-priv fn rsw_unpack_shortfall_pairs(raw: [u8]) -> Vec<(u64, i64)> fails { save.SaveError } {
+priv fn rsw_unpack_shortfall_pairs_into(
+    raw: [u8],
+    mut out: Vec<(u64, i64)>,
+) fails { save.SaveError } {
     let pos: u64 = 0u64
-    let out: Vec<(u64, i64)> = rsw_read_shortfall_pairs(raw, mut pos)?
+    rsw_read_shortfall_pairs_into(raw, mut pos, mut out)?
     if pos != raw.len() {
         fail save.SaveError.BadHeader
     }
-    out
 }
 
 /// Decodes and validates an authenticated `RsWorld` binary blob created by `RsWorld.encode_state`.
@@ -6830,14 +6841,14 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
             i += 1u64
         }
     }
-    if pos + 4u64 <= p.len()
+    while pos + 4u64 <= p.len()
         && p[pos] == 0x52u8
         && p[pos + 1u64] == 0x53u8
         && p[pos + 2u64] == 0x58u8
         && p[pos + 3u64] == 0x33u8
     {
         pos += 4u64
-        world.ext_withdrawal_shortfalls = rsw_read_shortfall_pairs(p, mut pos)?
+        rsw_read_shortfall_pairs_into(p, mut pos, mut world.ext_withdrawal_shortfalls)?
     }
     if pos != p.len() {
         fail save.SaveError.BadHeader
@@ -7463,10 +7474,16 @@ pub fn encode_rs_world_mtlv(mut w: save.SaveWriter, world: RsWorld) {
         i += 1u64
     }
 
-    // Uncollected external storage withdrawal shortfalls (tag 24, omitted when empty).
-    if world.ext_withdrawal_shortfalls.len() > 0u64 {
-        let sfv: Vec<u8> = rsw_pack_pairs(world.ext_withdrawal_shortfalls.view_of())
+    // Uncollected external storage withdrawal shortfalls (repeated tag 24 chunks of at most
+    // RSW_MAX_EXT_SHORTFALLS pairs, omitted when empty).
+    let sf_len: u64 = world.ext_withdrawal_shortfalls.len()
+    let sf_off: u64 = 0u64
+    while sf_off < sf_len {
+        let sf_rem: u64 = sf_len - sf_off
+        let sf_take: u64 = if sf_rem > RSW_MAX_EXT_SHORTFALLS { RSW_MAX_EXT_SHORTFALLS } else { sf_rem }
+        let sfv: Vec<u8> = rsw_pack_pairs(world.ext_withdrawal_shortfalls.view_of()[sf_off..sf_off + sf_take])
         save.SaveWriter.put_bytes(mut w, 24u16, sfv.view_of())
+        sf_off += sf_take
     }
 }
 
@@ -7645,6 +7662,8 @@ priv fn decode_rs_world_mtlv_budgeted(r_in: save.SaveReader, mut disk_budget: u3
     let ext_voids: Vec<bool> = Vec.new<bool>()
     let ext_filters: Vec<resource.ResourceFilter> = Vec.new<resource.ResourceFilter>()
     let deferred_res: Vec<PendingReservation> = Vec.new<PendingReservation>()
+    let sf_budget: u64 = disk_budget.to_u64()
+    let sf_bytes_seen: u64 = 0u64
     loop {
         let .Some(f) = save.SaveReader.next_field(mut r) else { break }
         if f.tag == 1u16 {
@@ -7989,7 +8008,11 @@ priv fn decode_rs_world_mtlv_budgeted(r_in: save.SaveReader, mut disk_budget: u3
             world.nodes.ntx_cfg_loaded.push(tld)
         } else if f.tag == 24u16 {
             let .Some(sfv) = save.SaveReader.read_bytes(r, f) else { fail save.SaveError.BadHeader }
-            world.ext_withdrawal_shortfalls = rsw_unpack_shortfall_pairs(sfv)?
+            if sfv.len() > sf_budget - sf_bytes_seen {
+                fail save.SaveError.TooLarge
+            }
+            sf_bytes_seen += sfv.len()
+            rsw_unpack_shortfall_pairs_into(sfv, mut world.ext_withdrawal_shortfalls)?
         } else {
             save.SaveReader.skip_field(mut r, f)
         }

@@ -58,6 +58,8 @@ public final class ShaderGbufferBridgeTest {
         testConcurrentDisableRaces();
         testTooltipClampingAnd17FieldHooks();
         testUniformPopulatedFlagAndRenderDistance();
+        testMidDrawAndRenderLevelOffThreadDisableCleanup();
+        testVanillaFogClearAndStageDrawBuffersAndShadowChunkOffset();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1185,6 +1187,7 @@ public final class ShaderGbufferBridgeTest {
         bridge.endShadowPass();
 
         // Bind gbuffers_terrain: uploads marrow_TextureMatrix[8], chunkOffset, alphaTestRef, entityColor, entityId.
+        int lookupsBeforeTerrain = gl.uniformLookupCount;
         bridge.setChunkOffset(16.0f, 64.0f, -32.0f);
         bridge.setEntityColor(1.0f, 0.0f, 0.0f, 0.35f);
         bridge.setEntityId(1001);
@@ -1214,7 +1217,7 @@ public final class ShaderGbufferBridgeTest {
 
         // Live per-draw updates while terrain is active upload immediately with 0 extra lookups.
         int lookupsAfterFirstBind = gl.uniformLookupCount;
-        checkEq(5, lookupsAfterFirstBind, "5 uniform lookups on first bind of prog 104");
+        checkEq(5, lookupsAfterFirstBind - lookupsBeforeTerrain, "5 uniform lookups on first bind of prog 104");
         bridge.setChunkOffset(Float.NaN, 12.0f, Float.POSITIVE_INFINITY);
         checkNear(0.0f, gl.lastVec3[0], 0.0f, "NaN chunkOffset x -> 0");
         checkNear(12.0f, gl.lastVec3[1], 0.0f, "live chunkOffset y");
@@ -1642,14 +1645,21 @@ public final class ShaderGbufferBridgeTest {
                 "GL_DRAW_FRAMEBUFFER capturedMainFbo 7 -> 10");
         checkEq(7, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_READ_FRAMEBUFFER, 7),
                 "GL_READ_FRAMEBUFFER 7 preserved");
-        checkEq(99, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 99),
-                "unrelated scratch FBO 99 preserved");
-        checkEq(0, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 0),
-                "default FBO 0 preserved when capturedMainFbo == 7");
-        check(bridge.shouldSuppressBindWrite(7), "shouldSuppressBindWrite true for capturedMainFbo 7");
+        check(bridge.shouldSuppressBindWrite(7), "shouldSuppressBindWrite true while stage FBO 10 is bound");
         check(!bridge.shouldSuppressBindWrite(99), "shouldSuppressBindWrite false for scratch FBO 99");
         check(!bridge.shouldSuppressBindWrite(0), "shouldSuppressBindWrite false for 0 when capturedMainFbo == 7");
-        checkEq(3L, bridge.getInterceptStats().redirectedFbos(), "3 FBO redirects counted");
+        checkEq(99, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 99),
+                "unrelated scratch FBO 99 preserved");
+        gl.boundFbo = 99;
+        check(!bridge.shouldSuppressBindWrite(7), "shouldSuppressBindWrite false after scratch FBO 99 bind");
+        checkEq(0, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 0),
+                "default FBO 0 preserved when capturedMainFbo == 7");
+        gl.boundFbo = 0;
+        check(!bridge.shouldSuppressBindWrite(7), "shouldSuppressBindWrite false after FBO 0 bind");
+        gl.boundFbo = bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 7);
+        checkEq(10, gl.boundFbo, "rebind 7 redirected back to 10");
+        check(bridge.shouldSuppressBindWrite(7), "shouldSuppressBindWrite true again after restoring 10");
+        checkEq(5L, bridge.getInterceptStats().redirectedFbos(), "5 FBO redirects counted");
         bridge.endPhase();
         bridge.endFrame();
 
@@ -2259,6 +2269,7 @@ public final class ShaderGbufferBridgeTest {
         int viewportW = 1280;
         int viewportH = 720;
         int[] lastDrawBuffers;
+        final Map<Integer, int[]> drawBuffersByFbo = new HashMap<Integer, int[]>();
         int blitCount;
         int blitFailuresRemaining;
         int lastBlitSrcFbo;
@@ -2342,6 +2353,7 @@ public final class ShaderGbufferBridgeTest {
                 throw new RuntimeException("boom drawBuffers");
             }
             lastDrawBuffers = buffers != null ? buffers.clone() : null;
+            drawBuffersByFbo.put(Integer.valueOf(boundFbo), lastDrawBuffers);
         }
 
         @Override
@@ -3022,21 +3034,56 @@ public final class ShaderGbufferBridgeTest {
             checkEq(20, bridge.resolveStageFbo(ShaderGbufferBridge.STAGE_SHADOW_SOLID), "shadow falls back to shadowFbo 20");
 
             bridge.beginFrame();
+            checkEq(0, gl.boundFbo, "draw-scoped beginFrame restored prior FBO 0 after clear");
             // Vanilla binds mainRenderTarget (FBO 1) before calling LevelRenderer.renderLevel.
             gl.boundFbo = 1;
             bridge.beginRenderLevel();
-            check(bridge.isRenderLevelFboLocked(), "renderLevel FBO lock active");
+            check(!bridge.isRenderLevelFboLocked(), "renderLevel lock stays deferred across initial vanilla clear");
             checkEq(1, bridge.getCapturedMainFbo(), "capturedMainFbo updated to real mainRenderTarget 1");
-            checkEq(10, gl.boundFbo, "beginRenderLevel bound gbufferFbo 10");
+            checkEq(1, gl.boundFbo, "beginRenderLevel leaves main FBO 1 bound until first stage");
 
-            // Between stages (interceptActive == false), mainFbo 1 still redirects/suppresses to 10!
+            // First non-shadow stage activates the renderLevel FBO lock and binds gbufferFbo 10.
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+            check(bridge.isRenderLevelFboLocked(), "renderLevel FBO lock active once first stage begins");
+            checkEq(10, gl.boundFbo, "first stage bound gbufferFbo 10");
+            bridge.endStage();
+            check(bridge.isRenderLevelFboLocked(), "renderLevel FBO lock stays active after endStage");
+            checkEq(10, gl.boundFbo, "endStage kept gbufferFbo 10 bound");
+
+            // Between stages (interceptActive == false), mainFbo 1 redirects to 10 and only vetoes while 10 is bound.
             check(!bridge.isInterceptActive(), "interceptActive false between stages");
-            checkEq(10, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 1),
-                    "mainFbo 1 redirected to 10 while renderLevel locked");
-            checkEq(99, bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 99),
-                    "unrelated scratch FBO 99 passes through");
-            check(bridge.shouldSuppressBindWrite(new FakeRenderTarget(1)), "suppress main RenderTarget._bindWrite");
-            check(!bridge.shouldSuppressBindWrite(new FakeRenderTarget(99)), "allow scratch RenderTarget._bindWrite");
+            FakeRenderTarget mainRt = new FakeRenderTarget(1);
+            FakeRenderTarget scratchRt = new FakeRenderTarget(99);
+            gl.boundFbo = bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 1);
+            checkEq(10, gl.boundFbo, "mainFbo 1 redirected to 10 while renderLevel locked");
+            check(bridge.shouldSuppressBindWrite(mainRt), "suppress main RenderTarget._bindWrite while 10 is bound");
+            check(!bridge.shouldSuppressBindWrite(scratchRt), "allow scratch RenderTarget._bindWrite");
+
+            // Scratch round trip (1 -> 99 -> main._bindWrite(true)) must NOT veto; must restore FBO 10 and viewport.
+            gl.viewportX = 0; gl.viewportY = 0; gl.viewportW = 320; gl.viewportH = 180;
+            gl.boundFbo = bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 99);
+            checkEq(99, gl.boundFbo, "unrelated scratch FBO 99 passes through");
+            check(!bridge.shouldSuppressBindWrite(mainRt), "do not suppress main._bindWrite after scratch FBO 99");
+            if (!bridge.shouldSuppressBindWrite(mainRt)) {
+                gl.boundFbo = bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, mainRt.customFbo);
+                gl.viewport(0, 0, 1280, 720);
+            }
+            checkEq(10, gl.boundFbo, "actual bound FBO after 1 -> 99 -> main._bindWrite(true) is 10");
+            checkEq(1280, gl.viewportW, "main._bindWrite(true) restored viewport width");
+            checkEq(720, gl.viewportH, "main._bindWrite(true) restored viewport height");
+            check(bridge.shouldSuppressBindWrite(mainRt), "suppress main._bindWrite again once 10 is bound");
+
+            // Auxiliary copyDepthFrom unbinding to FBO 0 (or direct GL30 bind to 0) must also allow main._bindWrite(false).
+            gl.boundFbo = bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 0);
+            checkEq(0, gl.boundFbo, "copyDepthFrom unbind to FBO 0 passes through");
+            check(!bridge.shouldSuppressBindWrite(mainRt), "do not suppress main._bindWrite(false) after FBO 0 unbind");
+            gl.boundFbo = bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, mainRt.customFbo);
+            checkEq(10, gl.boundFbo, "main._bindWrite(false) restored FBO 10 after FBO 0 unbind");
+            // Unhooked direct FBO mutation is also caught before vetoing.
+            gl.boundFbo = 0;
+            check(!bridge.shouldSuppressBindWrite(mainRt), "do not suppress main._bindWrite when actual GL FBO is 0");
+            gl.boundFbo = bridge.interceptBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, mainRt.customFbo);
+            checkEq(10, gl.boundFbo, "main._bindWrite restored FBO 10 after unhooked FBO 0");
 
             // Entering water stage binds per-stage FBO 15 and redirects mainFbo 1 -> 15.
             bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
@@ -3218,7 +3265,323 @@ public final class ShaderGbufferBridgeTest {
         }
     }
 
-    private static final class FakeExtendedGl extends FakeGl {
+    private static void testMidDrawAndRenderLevelOffThreadDisableCleanup() {
+        boolean prevDrawSwapped = MarrowBridge.gbufferDrawSwapped;
+        boolean prevFboLock = MarrowBridge.gbufferFboLockActive;
+        boolean prevIntercept = MarrowBridge.gbufferInterceptActive;
+        MarrowBridge.GbufferListener prevListener = MarrowBridge.gbufferListener;
+        MarrowBridge.GbufferListener prevDrawListener = MarrowBridge.gbufferDrawListener;
+        try {
+            // Case A: Off-thread setGbufferListener(null) mid-draw retains draw listener until onAfterDraw restores V.
+            FakeGl gl = new FakeGl();
+            gl.boundFbo = 1;
+            gl.boundProgram = 11;
+            gl.expectedThread = Thread.currentThread();
+            final ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+            bridge.setDrawScopedSwap(true);
+            bridge.configureFramebuffers(10, 0, 20, 1024);
+            bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+            final MarrowBridge.GbufferListener adapter = new MarrowBridge.GbufferListener() {};
+            MarrowBridge.setGbufferListener(adapter);
+            bridge.setEnabled(true);
+            check(MarrowBridge.gbufferDrawListener != null, "BridgeHook attached as gbufferDrawListener");
+
+            bridge.beginFrame();
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            MarrowBridge.gbufferInterceptActive = true;
+            checkEq(11, bridge.interceptUseProgram(11), "vanilla program 11 retained before draw");
+            MarrowBridge.onBeforeDraw();
+            checkEq(104, gl.boundProgram, "onBeforeDraw swapped to pack program 104");
+            check(MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped true mid-draw");
+
+            runAndJoin(new Runnable() {
+                @Override public void run() {
+                    MarrowBridge.gbufferInterceptActive = false;
+                    MarrowBridge.setGbufferListener(null);
+                }
+            }, "mid-draw-disable");
+
+            checkEq(0, gl.glCallsFromOtherThread, "zero off-thread GL calls during mid-draw disable");
+            check(!MarrowBridge.gbufferInterceptActive, "gbufferInterceptActive cleared immediately");
+            check(MarrowBridge.gbufferListener == null, "gbufferListener cleared immediately");
+            check(MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped preserved until onAfterDraw");
+            check(MarrowBridge.gbufferDrawListener != null, "gbufferDrawListener retained until onAfterDraw");
+            check(MarrowBridge.isGbufferDrawDetachPending(), "detach pending flag set mid-draw");
+
+            MarrowBridge.onAfterDraw();
+            checkEq(11, gl.boundProgram, "onAfterDraw restored vanilla program 11 after off-thread disable");
+            check(!MarrowBridge.gbufferDrawSwapped, "gbufferDrawSwapped cleared after onAfterDraw");
+            check(MarrowBridge.gbufferDrawListener == null, "gbufferDrawListener detached automatically after onAfterDraw");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "detach pending cleared after onAfterDraw");
+            bridge.endStage();
+            bridge.endFrame();
+
+            // Case B: Combined draw swap + renderLevel FBO lock keeps draw listener until BOTH finish restoring.
+            gl.boundFbo = 1;
+            gl.boundProgram = 11;
+            MarrowBridge.setGbufferListener(adapter);
+            bridge.beginFrame();
+            bridge.beginRenderLevel();
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            check(MarrowBridge.gbufferFboLockActive, "FBO lock active in stage");
+            MarrowBridge.gbufferInterceptActive = true;
+            bridge.interceptUseProgram(11);
+            MarrowBridge.onBeforeDraw();
+            checkEq(104, gl.boundProgram, "case B swapped to pack program 104");
+
+            runAndJoin(new Runnable() {
+                @Override public void run() {
+                    bridge.setEnabled(false);
+                    MarrowBridge.gbufferInterceptActive = false;
+                    MarrowBridge.setGbufferListener(null);
+                }
+            }, "mid-draw-fbo-disable");
+
+            checkEq(0, gl.glCallsFromOtherThread, "zero off-thread GL calls in case B");
+            check(MarrowBridge.gbufferDrawListener != null, "case B draw listener retained");
+            checkEq(1, MarrowBridge.onGlBindFramebuffer(ShaderGbufferBridge.GL_FRAMEBUFFER, 1),
+                    "no new FBO redirection while detach pending");
+            check(!MarrowBridge.shouldSuppressBindWrite(new FakeRenderTarget(1)),
+                    "no new bindWrite veto while detach pending");
+
+            MarrowBridge.onAfterDraw();
+            checkEq(11, gl.boundProgram, "case B onAfterDraw restored vanilla program 11");
+            check(!MarrowBridge.gbufferDrawSwapped, "case B draw swap cleared");
+            check(MarrowBridge.gbufferFboLockActive, "case B FBO lock still active until onRenderLevelEnd");
+            check(MarrowBridge.gbufferDrawListener != null, "case B draw listener still retained for onRenderLevelEnd");
+
+            MarrowBridge.onRenderLevelEnd();
+            checkEq(1, gl.boundFbo, "case B onRenderLevelEnd restored main FBO 1");
+            check(!MarrowBridge.gbufferFboLockActive, "case B FBO lock cleared");
+            check(MarrowBridge.gbufferDrawListener == null, "case B draw listener detached after onRenderLevelEnd");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "case B detach pending cleared");
+            bridge.endStage();
+            bridge.endFrame();
+
+            // Case C: Re-attaching the same main listener cancels pending detach while still restoring vanilla program.
+            gl.boundFbo = 1;
+            gl.boundProgram = 11;
+            MarrowBridge.setGbufferListener(adapter);
+            bridge.setEnabled(true);
+            MarrowBridge.GbufferListener hook = MarrowBridge.gbufferDrawListener;
+            bridge.beginFrame();
+            bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            MarrowBridge.gbufferInterceptActive = true;
+            bridge.interceptUseProgram(11);
+            MarrowBridge.onBeforeDraw();
+            MarrowBridge.setGbufferListener(null);
+            check(MarrowBridge.isGbufferDrawDetachPending(), "case C detach pending before re-attach");
+            MarrowBridge.setGbufferListener(adapter);
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "case C same-owner re-attach canceled pending detach");
+            MarrowBridge.onAfterDraw();
+            checkEq(11, gl.boundProgram, "case C vanilla program 11 restored");
+            check(MarrowBridge.gbufferDrawListener == hook, "case C draw listener stayed attached");
+            bridge.endStage();
+            bridge.endFrame();
+            bridge.setEnabled(false);
+            MarrowBridge.setGbufferListener(null);
+
+            // Case D: Replacing draw listener mid-draw delivers onAfterDraw to old listener, then installs new listener.
+            final int[] afterCounts = new int[] { 0, 0 };
+            MarrowBridge.GbufferListener l1 = new MarrowBridge.GbufferListener() {
+                @Override public void onAfterDraw() { afterCounts[0]++; }
+            };
+            MarrowBridge.GbufferListener l2 = new MarrowBridge.GbufferListener() {
+                @Override public void onAfterDraw() { afterCounts[1]++; }
+            };
+            MarrowBridge.setGbufferDrawListener(l1);
+            MarrowBridge.gbufferDrawSwapped = true;
+            MarrowBridge.setGbufferDrawListener(l2);
+            check(MarrowBridge.gbufferDrawListener == l1, "case D l1 retained until cleanup");
+            MarrowBridge.onAfterDraw();
+            checkEq(1, afterCounts[0], "case D l1 received onAfterDraw");
+            checkEq(0, afterCounts[1], "case D l2 did not receive l1 onAfterDraw");
+            check(MarrowBridge.gbufferDrawListener == l2, "case D l2 installed after l1 cleaned up");
+            MarrowBridge.setGbufferDrawListener(null);
+
+            // Case E: Main-only listener (no draw listener) still receives onAfterDraw after setGbufferListener(null).
+            MarrowBridge.setGbufferListener(l1);
+            MarrowBridge.gbufferDrawSwapped = true;
+            MarrowBridge.setGbufferListener(null);
+            check(MarrowBridge.gbufferListener == null, "case E main listener cleared");
+            MarrowBridge.onAfterDraw();
+            checkEq(2, afterCounts[0], "case E promoted main listener received onAfterDraw");
+            check(MarrowBridge.gbufferDrawListener == null, "case E promoted listener detached");
+            check(!MarrowBridge.isGbufferDrawDetachPending(), "case E detach pending cleared");
+            gl.expectedThread = null;
+        } finally {
+            MarrowBridge.gbufferDrawSwapped = false;
+            MarrowBridge.gbufferFboLockActive = false;
+            MarrowBridge.gbufferInterceptActive = false;
+            MarrowBridge.setGbufferDrawListener(null);
+            MarrowBridge.setGbufferListener(null);
+            MarrowBridge.setGbufferListener(prevListener);
+            MarrowBridge.setGbufferDrawListener(prevDrawListener);
+            MarrowBridge.gbufferDrawSwapped = prevDrawSwapped;
+            MarrowBridge.gbufferFboLockActive = prevFboLock;
+            MarrowBridge.gbufferInterceptActive = prevIntercept;
+        }
+    }
+
+    private static void runAndJoin(Runnable task, String name) {
+        Thread t = new Thread(task, name);
+        t.start();
+        try {
+            t.join(5000L);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            throw new AssertionError("Interrupted waiting for " + name, ie);
+        }
+        if (t.isAlive()) {
+            throw new AssertionError("Timed out waiting for " + name);
+        }
+    }
+
+    private static void testVanillaFogClearAndStageDrawBuffersAndShadowChunkOffset() {
+        // 1. Vanilla fog clear in LevelRenderer.renderLevel must not overwrite zero-cleared G-buffer FBO 10.
+        final Map<Integer, float[]> clearColorByFbo = new HashMap<Integer, float[]>();
+        final Map<Integer, Integer> clearCountByFbo = new HashMap<Integer, Integer>();
+        FakeExtendedGl gl = new FakeExtendedGl() {
+            @Override public void clear(int mask) {
+                super.clear(mask);
+                clearColorByFbo.put(Integer.valueOf(boundFbo), clearColor.clone());
+                Integer prev = clearCountByFbo.get(Integer.valueOf(boundFbo));
+                clearCountByFbo.put(Integer.valueOf(boundFbo), Integer.valueOf((prev != null ? prev.intValue() : 0) + 1));
+            }
+        };
+        gl.attachedColors.add(Integer.valueOf(0));
+        gl.attachedColors.add(Integer.valueOf(1));
+        gl.hasDepthAttachment = true;
+        gl.boundFbo = 0;
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(true);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        int[] defaultBufs = new int[] {
+            ShaderGbufferBridge.GL_COLOR_ATTACHMENT0,
+            ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1
+        };
+        int[] singleBuf = new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 };
+        bridge.setDefaultDrawBuffers(defaultBufs);
+        bridge.setStageFbo(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 15);
+        bridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, singleBuf);
+        bridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, singleBuf);
+        bridge.setEnabled(true);
+
+        bridge.beginFrame();
+        checkEq(0, gl.boundFbo, "draw-scoped beginFrame restored swapchain FBO 0");
+        checkEq(1, clearCountByFbo.get(Integer.valueOf(10)).intValue(), "gbuffer 10 cleared once in beginFrame");
+        checkNear(0.0f, clearColorByFbo.get(Integer.valueOf(10))[0], 0.0f, "gbuffer 10 cleared to 0");
+
+        // Vanilla binds main FBO 1, enters renderLevel, and runs FogRenderer + RenderSystem.clear(16640).
+        gl.boundFbo = 1;
+        bridge.beginRenderLevel();
+        checkEq(1, gl.boundFbo, "main FBO 1 stays bound across renderLevel initial clear");
+        gl.clearColor(0.7f, 0.8f, 1.0f, 0.0f);
+        gl.clear(ShaderGbufferBridge.GL_COLOR_BUFFER_BIT | ShaderGbufferBridge.GL_DEPTH_BUFFER_BIT);
+        checkEq(1, clearCountByFbo.get(Integer.valueOf(1)).intValue(), "vanilla fog clear hit main FBO 1");
+        checkEq(1, clearCountByFbo.get(Integer.valueOf(10)).intValue(), "gbuffer 10 was NOT cleared by vanilla fog clear");
+        checkNear(0.0f, clearColorByFbo.get(Integer.valueOf(10))[0], 0.0f, "gbuffer 10 auxiliary clear stayed 0");
+
+        // 2. Stage exit must NOT write gbuffer defaultDrawBuffers onto a separate stage FBO (15).
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        checkEq(15, gl.boundFbo, "water stage bound FBO 15");
+        check(Arrays.equals(singleBuf, gl.drawBuffersByFbo.get(Integer.valueOf(15))), "water FBO 15 has [COLOR0]");
+        bridge.endStage();
+        checkEq(10, gl.boundFbo, "endStage restored locked gbuffer 10");
+        check(Arrays.equals(singleBuf, gl.drawBuffersByFbo.get(Integer.valueOf(15))),
+                "water FBO 15 kept [COLOR0] after endStage");
+        check(Arrays.equals(defaultBufs, gl.drawBuffersByFbo.get(Integer.valueOf(10))),
+                "gbuffer 10 kept [COLOR0, COLOR1]");
+
+        // Terrain on gbuffer 10 with custom [COLOR0] restores [COLOR0, COLOR1] onto 10 on endStage.
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        check(Arrays.equals(singleBuf, gl.drawBuffersByFbo.get(Integer.valueOf(10))), "terrain set [COLOR0] on 10");
+        bridge.endStage();
+        check(Arrays.equals(defaultBufs, gl.drawBuffersByFbo.get(Integer.valueOf(10))),
+                "terrain endStage restored [COLOR0, COLOR1] on 10");
+
+        // Direct switch terrain (10, [COLOR0]) -> water (15, [COLOR0]) -> endStage restores 10 without touching 15.
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        bridge.endStage();
+        check(Arrays.equals(singleBuf, gl.drawBuffersByFbo.get(Integer.valueOf(15))),
+                "direct switch endStage kept [COLOR0] on FBO 15");
+        check(Arrays.equals(defaultBufs, gl.drawBuffersByFbo.get(Integer.valueOf(10))),
+                "direct switch endStage restored [COLOR0, COLOR1] on FBO 10");
+
+        bridge.endRenderLevel();
+        checkEq(1, gl.boundFbo, "endRenderLevel restored main FBO 1");
+        bridge.endFrame();
+
+        // Standalone beginRenderLevel (when gbufferClearedThisFrame is false) clears 10 and restores 1.
+        ShaderGbufferBridge standalone = new ShaderGbufferBridge(gl);
+        standalone.setDrawScopedSwap(true);
+        standalone.configureFramebuffers(10, 0, 20, 1024);
+        standalone.setEnabled(true);
+        clearCountByFbo.clear();
+        gl.boundFbo = 1;
+        standalone.beginRenderLevel();
+        Integer standaloneClears = clearCountByFbo.get(Integer.valueOf(10));
+        checkEq(1, standaloneClears != null ? standaloneClears.intValue() : 0, "standalone beginRenderLevel cleared 10");
+        checkEq(1, gl.boundFbo, "standalone beginRenderLevel restored main FBO 1");
+        standalone.endRenderLevel();
+
+        // 3. Shadow passes receive per-section chunkOffset and reset it to (0,0,0) on pass/stage boundaries.
+        FakeGl sgl = new FakeGl();
+        sgl.setUniformLocation(50, "chunkOffset", 7);
+        sgl.setUniformLocation(50, "marrow_TextureMatrix", 8);
+        sgl.setUniformLocation(51, "chunkOffset", 9);
+        ShaderGbufferBridge sb = new ShaderGbufferBridge(sgl);
+        sb.configureFramebuffers(10, 0, 20, 1024);
+        sb.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        sb.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_SOLID, 51);
+        sb.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW_ENTITIES, 50);
+        sb.setEnabled(true);
+        sb.beginFrame();
+        sb.setChunkOffset(16.0f, 32.0f, -48.0f);
+        check(sb.beginShadowPass(), "beginShadowPass entered");
+        checkEq(0, sgl.mat4UploadCount, "beginShadowPass does not upload marrow_TextureMatrix");
+        checkEq(7, sgl.lastVec3Loc, "beginShadowPass uploaded chunkOffset to shadow root 50");
+        checkNear(0.0f, sgl.lastVec3[0], 0.0f, "beginShadowPass reset chunkOffset x to 0");
+        checkNear(0.0f, sgl.lastVec3[1], 0.0f, "beginShadowPass reset chunkOffset y to 0");
+        checkNear(0.0f, sgl.lastVec3[2], 0.0f, "beginShadowPass reset chunkOffset z to 0");
+
+        sb.beginStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID);
+        sb.setChunkOffset(64.0f, 16.0f, -32.0f);
+        checkEq(9, sgl.lastVec3Loc, "setChunkOffset uploaded live to shadow_solid 51");
+        checkNear(64.0f, sgl.lastVec3[0], 0.0f, "shadow_solid chunkOffset x");
+        checkNear(16.0f, sgl.lastVec3[1], 0.0f, "shadow_solid chunkOffset y");
+        checkNear(-32.0f, sgl.lastVec3[2], 0.0f, "shadow_solid chunkOffset z");
+
+        sb.endStage();
+        checkEq(7, sgl.lastVec3Loc, "shadow endStage reset chunkOffset on shadow root 50");
+        checkNear(0.0f, sgl.lastVec3[0], 0.0f, "shadow endStage reset chunkOffset x to 0");
+        checkNear(0.0f, sgl.lastVec3[1], 0.0f, "shadow endStage reset chunkOffset y to 0");
+        checkNear(0.0f, sgl.lastVec3[2], 0.0f, "shadow endStage reset chunkOffset z to 0");
+
+        sb.beginStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID);
+        sb.setChunkOffset(48.0f, 0.0f, 80.0f);
+        sb.beginStage(ShaderGbufferBridge.STAGE_SHADOW_ENTITIES);
+        checkEq(7, sgl.lastVec3Loc, "shadow_entities received reset chunkOffset on prog 50");
+        checkNear(0.0f, sgl.lastVec3[0], 0.0f, "shadow_entities chunkOffset x is 0");
+        checkNear(0.0f, sgl.lastVec3[2], 0.0f, "shadow_entities chunkOffset z is 0");
+        checkEq(0, sgl.mat4UploadCount, "shadow stages never upload marrow_TextureMatrix");
+
+        // Reapply after vanilla program switch inside shadow pass re-uploads chunkOffset without mat4.
+        sb.beginStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID);
+        sb.setChunkOffset(8.0f, 4.0f, -12.0f);
+        sgl.lastVec3Loc = -1;
+        checkEq(0, sb.interceptUseProgram(0), "shadow useProgram 0 resets reapply guard");
+        checkEq(51, sb.interceptUseProgram(99), "shadow useProgram 99 redirects to 51");
+        checkEq(9, sgl.lastVec3Loc, "reapplyUniformsIfNeeded uploaded chunkOffset in shadow stage");
+        checkNear(8.0f, sgl.lastVec3[0], 0.0f, "reapplied shadow chunkOffset x");
+        checkEq(0, sgl.mat4UploadCount, "reapplyUniformsIfNeeded skips marrow_TextureMatrix in shadow stage");
+
+        sb.endShadowPass();
+        sb.endFrame();
+    }
+
+    private static class FakeExtendedGl extends FakeGl {
         final java.util.Set<Integer> attachedColors = new java.util.HashSet<Integer>();
         boolean hasDepthAttachment;
         final boolean[] colorMask = new boolean[] { true, true, true, true };

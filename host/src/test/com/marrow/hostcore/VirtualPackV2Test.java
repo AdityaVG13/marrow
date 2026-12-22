@@ -55,6 +55,7 @@ public final class VirtualPackV2Test {
             testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
             testAuditV22RegressionsAndAdditions();
             testAuditV29ModelCyclesAndEscapedSkull();
+            testAuditV36PaintedBlockMountedCycle();
             testProxyBlockNoOcclusion();
 
             testChunkIngestHeaderAndLayout(backend);
@@ -2729,6 +2730,90 @@ public final class VirtualPackV2Test {
             "1.21.1 escaped template_skull without fallback untouched");
         checkStr(escSkullMc, vp21.getRaw("assets/demo/models/item/esc_skull_mc.json"),
             "getRaw preserves original escaped template_skull bytes");
+    }
+
+    private static void testAuditV36PaintedBlockMountedCycle() {
+        String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
+        String stone = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/b\"}";
+        String b = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:stone\"}";
+
+        // Indirect committed-edge cycle through a mounted painted_block target.
+        String indA = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/pb_x\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String pbX = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:oak_planks\"}";
+        String oakPlanks = "{\"parent\":\"demo:item/ind_b\"}";
+        String indB = "{\"parent\":\"minecraft:item/generated\",\"overrides\":["
+            + "{\"predicate\":{\"s\":0},\"model\":\"demo:item/ind_y\"},"
+            + "{\"predicate\":{\"s\":1},\"model\":\"demo:item/valid_c\"}]}";
+        String indY = "{\"parent\":\"demo:item/ind_a\",\"textures\":{\"all\":\"demo:block/y\"}}";
+
+        // Mounted acyclic vanilla target stays accepted, and unmounted vanilla target stays terminal.
+        String dirt = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"minecraft:block/dirt\"}}";
+        String pbDirt = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:dirt\"}";
+        String pbDirtUser = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/pb_dirt\"}";
+        String pbCobble = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:cobblestone\"}";
+        String pbCobbleUser = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/pb_cobble\"}";
+
+        // Painted block with textures does not emit painted parent (synthesizes cube_all/generated instead).
+        String pbTex = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:stone\",\"textures\":{\"all\":\"demo:block/t\"}}";
+        String pbTexUser = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/pb_tex\"}";
+
+        VfsSection vfs = buildVfs(
+            entry("assets/demo/models/item/valid_c.json", validC),
+            entry("assets/minecraft/models/block/stone.json", stone),
+            entry("assets/demo/models/item/b.json", b),
+            entry("assets/demo/models/item/ind_a.json", indA),
+            entry("assets/demo/models/item/pb_x.json", pbX),
+            entry("assets/minecraft/models/block/oak_planks.json", oakPlanks),
+            entry("assets/demo/models/item/ind_b.json", indB),
+            entry("assets/demo/models/item/ind_y.json", indY),
+            entry("assets/minecraft/models/block/dirt.json", dirt),
+            entry("assets/demo/models/item/pb_dirt.json", pbDirt),
+            entry("assets/demo/models/item/pb_dirt_user.json", pbDirtUser),
+            entry("assets/demo/models/item/pb_cobble.json", pbCobble),
+            entry("assets/demo/models/item/pb_cobble_user.json", pbCobbleUser),
+            entry("assets/demo/models/item/pb_tex.json", pbTex),
+            entry("assets/demo/models/item/pb_tex_user.json", pbTexUser)
+        );
+
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp26.mountSlot(0, vfs.vfs, vfs.arena);
+
+        // Order 1: stone first, then b.
+        checkStr(stone, vp26.getResource(false, "minecraft", "models/block/stone.json"),
+            "26.1.2 stone-first rejects no_data cycle through painted_block b");
+        checkStr("{\"parent\":\"minecraft:block/stone\"}", vp26.getResource(false, "demo", "models/item/b.json"),
+            "26.1.2 stone-first keeps b -> minecraft:block/stone");
+
+        // Order 2: fresh snapshot, b first, then stone.
+        vp26.invalidateIndex();
+        checkStr("{\"parent\":\"minecraft:block/stone\"}", vp26.getResource(false, "demo", "models/item/b.json"),
+            "26.1.2 b-first emits b -> minecraft:block/stone");
+        checkStr(stone, vp26.getResource(false, "minecraft", "models/block/stone.json"),
+            "26.1.2 b-first rejects no_data cycle through painted_block b");
+
+        // Indirect committed-edge cycle via painted_block (A first, then B).
+        vp26.invalidateIndex();
+        checkStr("{\"parent\":\"demo:item/pb_x\"}", vp26.getResource(false, "demo", "models/item/ind_a.json"),
+            "26.1.2 indirect painted cycle A-first commits ind_a -> pb_x");
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/ind_b.json"),
+            "26.1.2 indirect painted cycle A-first breaks via ind_b -> valid_c");
+
+        // Indirect committed-edge cycle via painted_block (B first, then A).
+        vp26.invalidateIndex();
+        checkStr("{\"parent\":\"demo:item/ind_y\"}", vp26.getResource(false, "demo", "models/item/ind_b.json"),
+            "26.1.2 indirect painted cycle B-first commits ind_b -> ind_y");
+        checkStr("{\"parent\":\"demo:item/valid_c\"}", vp26.getResource(false, "demo", "models/item/ind_a.json"),
+            "26.1.2 indirect painted cycle B-first breaks via ind_a -> valid_c");
+
+        // Mounted acyclic vanilla target, unmounted vanilla target, and textured painted_block.
+        checkStr("{\"parent\":\"demo:item/pb_dirt\"}", vp26.getResource(false, "demo", "models/item/pb_dirt_user.json"),
+            "26.1.2 mounted acyclic painted_block target accepted");
+        checkStr("{\"parent\":\"demo:item/pb_cobble\"}", vp26.getResource(false, "demo", "models/item/pb_cobble_user.json"),
+            "26.1.2 unmounted vanilla painted_block target stays terminal");
+        checkStr("{\"parent\":\"demo:item/pb_tex\"}", vp26.getResource(false, "demo", "models/item/pb_tex_user.json"),
+            "26.1.2 textured painted_block does not trigger painted-parent cycle");
     }
 
     private static void testProxyBlockNoOcclusion() throws Exception {

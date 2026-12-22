@@ -2506,3 +2506,130 @@ test "rs_audit_9f0e_rsx2_reservation_fps_preserve_ordinal_after_relock_drop" {
     assert dec_mtlv.pending_reservations[0u64].step_fps.len() == 1u64
     assert dec_mtlv.pending_reservations[0u64].step_fps[0u64] == expected_fp_888
 }
+
+test "rs_audit_0a92_ext_shortfalls_chunked_over_65536" {
+    let (base_w, _): (RsWorld, u32) = rat_base_world(64i64, 0i64)
+    let extra_key: resource.ResourceKey = rat_ik(90_001u32)
+    let einv: [resource.Inventory; 1] = [resource.Inventory.new(4u64, 64i64)]
+    assert resource.Inventory.insert(mut einv[0u64], extra_key, 7i64, false) == 7i64
+    assert RsWorld.mount_external_storage(
+        mut base_w, 0i32, 2i32, 0i32, 0i32, RS_COLOR_GRAY, 72u32, 0u32, 0i32, storage.ACCESS_BOTH, einv[0u64],
+    ).is_some()
+
+    let base_raw: Vec<u8> = RsWorld.encode_state(base_w)
+    let base_payload: Vec<u8> = save.decode_blob(base_raw.view_of(), 1_048_576u32)?.payload
+    let max_n: u64 = RSW_MAX_EXT_SHORTFALLS
+
+    // Load exactly 65,536 distinct valid shortfalls via one RSX3 block.
+    let seed_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_payload.len() + 8u64 + max_n * 16u64)
+    seed_buf.push_bytes(base_payload.view_of())
+    seed_buf.push_bytes([0x52u8, 0x53u8, 0x58u8, 0x33u8])
+    push_u32_le(mut seed_buf, max_n.to_u32())
+    let si: u64 = 0u64
+    while si < max_n {
+        let k: resource.ResourceKey = rat_ik((si + 1u64).to_u32())
+        push_u64_le(mut seed_buf, k.bits)
+        push_i64_le(mut seed_buf, (si + 1u64).to_i64())
+        si += 1u64
+    }
+    let seed_v: Vec<u8> = std.bytes.Bytes.into_vec(move seed_buf)
+    let seed_blob: Vec<u8> = save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, seed_v.view_of(), false)
+    let budget_4m: u32 = 4_194_304u32
+    let w: RsWorld = RsWorld.decode_state(seed_blob.view_of(), budget_4m)?
+
+    // Hydrate the external storage cache after reload, then record one more distinct shortfall (65,537 total).
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+    assert storage.StorageNetwork.extract(mut w.storage, extra_key, 3i64, true, false) == 3i64
+    assert resource.Inventory.extract(mut einv[0u64], extra_key, 6i64, true, false) == 6i64
+    assert RsWorld.sync_external_storages(mut w, einv) == 1u32
+
+    let first_bits: u64 = rat_ik(1u32).bits
+    let last_seed_bits: u64 = rat_ik(max_n.to_u32()).bits
+    let want_total: u64 = max_n + 1u64
+
+    // MRSW1 (RSX3): emits two bounded RSX3 chunks (65,536 + 1) and round-trips all 65,537 pairs.
+    let raw_bin: Vec<u8> = RsWorld.encode_state(w)
+    let decoded_bin_blob: save.DecodedBlob = save.decode_blob(raw_bin.view_of(), budget_4m)?
+    let bp: [u8] = decoded_bin_blob.payload.view_of()
+    let tail_bytes: u64 = (8u64 + max_n * 16u64) + (8u64 + 16u64)
+    assert bp.len() >= tail_bytes
+    let cpos: u64 = bp.len() - tail_bytes
+    assert bp[cpos] == 0x52u8 && bp[cpos + 1u64] == 0x53u8 && bp[cpos + 2u64] == 0x58u8 && bp[cpos + 3u64] == 0x33u8
+    let .Some(cnt1) = prim.read_u32_le(bp, cpos + 4u64) else { assert false; return }
+    assert cnt1 == max_n.to_u32()
+    let cpos2: u64 = cpos + 8u64 + max_n * 16u64
+    assert bp[cpos2] == 0x52u8 && bp[cpos2 + 1u64] == 0x53u8 && bp[cpos2 + 2u64] == 0x58u8 && bp[cpos2 + 3u64] == 0x33u8
+    let .Some(cnt2) = prim.read_u32_le(bp, cpos2 + 4u64) else { assert false; return }
+    assert cnt2 == 1u32
+
+    let dec_bin: RsWorld = RsWorld.decode_state(raw_bin.view_of(), budget_4m)?
+    let sf_bin: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut dec_bin)
+    assert sf_bin.len() == want_total
+    assert sf_bin[0u64].0 == first_bits && sf_bin[0u64].1 == 1i64
+    assert sf_bin[max_n - 1u64].0 == last_seed_bits && sf_bin[max_n - 1u64].1 == max_n.to_i64()
+    assert sf_bin[max_n].0 == extra_key.bits && sf_bin[max_n].1 == 2i64
+
+    // Tight 1 MiB budget still rejects the 65,537-entry MRSW1 blob as TooLarge.
+    let .Err(bin_err) = try RsWorld.decode_state(raw_bin.view_of(), 1_048_576u32) else { assert false; return }
+    assert bin_err is .TooLarge
+
+    // MTLV (tag 24): emits two bounded tag 24 chunks (65,536 + 1) and round-trips all 65,537 pairs.
+    let sw: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 4096u64)
+    encode_rs_world_mtlv(mut sw, w)
+    let raw_mtlv: Vec<u8> = save.SaveWriter.finish(move sw)
+    let .Some(sr_scan) = save.SaveReader.open(raw_mtlv.view_of()) else { assert false; return }
+    let tag24_chunks: u64 = 0u64
+    let tag24_first: u32 = 0u32
+    let tag24_second: u32 = 0u32
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut sr_scan) else { break }
+        if f.tag == 24u16 {
+            let .Some(fv) = save.SaveReader.read_bytes(sr_scan, f) else { assert false; return }
+            let .Some(fc) = prim.read_u32_le(fv, 0u64) else { assert false; return }
+            if tag24_chunks == 0u64 {
+                tag24_first = fc
+            } else if tag24_chunks == 1u64 {
+                tag24_second = fc
+            }
+            tag24_chunks += 1u64
+        } else {
+            save.SaveReader.skip_field(mut sr_scan, f)
+        }
+    }
+    assert tag24_chunks == 2u64
+    assert tag24_first == max_n.to_u32()
+    assert tag24_second == 1u32
+
+    let .Some(sr_dec) = save.SaveReader.open(raw_mtlv.view_of()) else { assert false; return }
+    let dec_mtlv: RsWorld = decode_rs_world_mtlv(sr_dec, budget_4m)?
+    let sf_mtlv: Vec<(u64, i64)> = RsWorld.take_external_withdrawal_shortfalls(mut dec_mtlv)
+    assert sf_mtlv.len() == want_total
+    assert sf_mtlv[0u64].0 == first_bits && sf_mtlv[0u64].1 == 1i64
+    assert sf_mtlv[max_n - 1u64].0 == last_seed_bits && sf_mtlv[max_n - 1u64].1 == max_n.to_i64()
+    assert sf_mtlv[max_n].0 == extra_key.bits && sf_mtlv[max_n].1 == 2i64
+
+    // Tight 1 MiB budget still rejects multi-chunk tag 24 when cumulative bytes exceed max_bytes.
+    let .Some(sr_small) = save.SaveReader.open(raw_mtlv.view_of()) else { assert false; return }
+    let .Err(mtlv_err) = try decode_rs_world_mtlv(sr_small, 1_048_576u32) else { assert false; return }
+    assert mtlv_err is .TooLarge
+
+    // A single oversized RSX3 or tag 24 chunk claiming 65,537 entries is still rejected as TooLarge.
+    let single_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(base_payload.len() + 8u64)
+    single_buf.push_bytes(base_payload.view_of())
+    single_buf.push_bytes([0x52u8, 0x53u8, 0x58u8, 0x33u8])
+    push_u32_le(mut single_buf, want_total.to_u32())
+    let single_v: Vec<u8> = std.bytes.Bytes.into_vec(move single_buf)
+    let single_blob: Vec<u8> = save.encode_blob(RS_STATE_SCHEMA_HASH, RS_STATE_SCHEMA_VERSION, single_v.view_of(), false)
+    let .Err(ov_bin_err) = try RsWorld.decode_state(single_blob.view_of(), budget_4m) else { assert false; return }
+    assert ov_bin_err is .TooLarge
+
+    let sw_ov: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 64u64)
+    let ov_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    push_u32_le(mut ov_b, want_total.to_u32())
+    let ov_bv: Vec<u8> = std.bytes.Bytes.into_vec(move ov_b)
+    save.SaveWriter.put_bytes(mut sw_ov, 24u16, ov_bv.view_of())
+    let b_ov: Vec<u8> = save.SaveWriter.finish(move sw_ov)
+    let .Some(sr_ov) = save.SaveReader.open(b_ov.view_of()) else { assert false; return }
+    let .Err(ov_mtlv_err) = try decode_rs_world_mtlv(sr_ov, budget_4m) else { assert false; return }
+    assert ov_mtlv_err is .TooLarge
+}

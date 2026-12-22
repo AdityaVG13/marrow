@@ -4439,8 +4439,13 @@ public final class VirtualPackV2 {
             if (isOverridesOnlyGenerated(obj, parent)) {
                 return false;
             }
-            if (!fromFallback && extractNoDataRedirect(snap, ns, sub, obj, parent) != null) {
-                return false;
+            if (!fromFallback) {
+                String paintedParent = extractPaintedBlockParent(obj, parent);
+                if (paintedParent != null) {
+                    parent = paintedParent;
+                } else if (extractNoDataRedirect(snap, ns, sub, obj, parent) != null) {
+                    return false;
+                }
             }
             if (parent == null || parent.isEmpty()) {
                 return false;
@@ -4454,6 +4459,27 @@ public final class VirtualPackV2 {
             }
         }
         return true;
+    }
+
+    private static String extractPaintedBlockParent(JsonObj obj, String parent) {
+        if (!LOADER_ENDERIO_PAINTED_BLOCK.equals(obj.getString("loader"))) {
+            return null;
+        }
+        boolean hasNoParent = parent == null || parent.isEmpty();
+        boolean isEmptyParent = isEmptyParentRef(parent) || PARENT_MC_BUILTIN_ENTITY.equals(parent);
+        boolean isNeoForgeBucketParent = PARENT_NEOFORGE_BUCKET.equals(parent);
+        boolean hasGeometryParent = !hasNoParent
+            && !isEmptyParent
+            && !isNeoForgeBucketParent
+            && !PARENT_BLOCK_BASE.equals(parent)
+            && !PARENT_MC_BLOCK_BASE.equals(parent);
+        if (isNeoForgeBucketParent || obj.getArray("elements") != null || hasGeometryParent) {
+            return null;
+        }
+        if (pickBestTexture(obj.getObject("textures")) != null) {
+            return null;
+        }
+        return resolvePaintedBlockTarget(obj);
     }
 
     private static String extractNoDataRedirect(Slot[] snap, String ns, String sub, JsonObj obj, String parent) {
@@ -4472,7 +4498,7 @@ public final class VirtualPackV2 {
             && !isNeoForgeBucketParent
             && !PARENT_BLOCK_BASE.equals(parent)
             && !PARENT_MC_BLOCK_BASE.equals(parent);
-        if (obj.getArray("elements") != null || hasGeometryParent) {
+        if (isNeoForgeBucketParent || obj.getArray("elements") != null || hasGeometryParent) {
             return null;
         }
         boolean hasChildren = obj.getObject("children") != null;
@@ -4553,11 +4579,16 @@ public final class VirtualPackV2 {
                 return null;
             }
             if (!fromFallback) {
-                String noDataRedirect = extractNoDataRedirect(snap, ns, sub, obj, parent);
-                if (noDataRedirect != null) {
-                    return resolveAcyclicOverrideTarget(
-                        snap, committed, noDataRedirect, normalizeResourceId(noDataRedirect), visited, depth + 1, budget
-                    );
+                String paintedParent = extractPaintedBlockParent(obj, parent);
+                if (paintedParent != null) {
+                    parent = paintedParent;
+                } else {
+                    String noDataRedirect = extractNoDataRedirect(snap, ns, sub, obj, parent);
+                    if (noDataRedirect != null) {
+                        return resolveAcyclicOverrideTarget(
+                            snap, committed, noDataRedirect, normalizeResourceId(noDataRedirect), visited, depth + 1, budget
+                        );
+                    }
                 }
             }
             if (parent == null || parent.isEmpty()) {

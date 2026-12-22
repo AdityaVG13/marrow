@@ -505,6 +505,9 @@ public final class ShaderGbufferBridge {
     private int savedFrameStageDrawFbo;
     private int savedFrameStageReadFbo;
     private volatile boolean renderLevelFboLocked;
+    private volatile boolean renderLevelFboLockPending;
+    private boolean renderLevelFboBoundByLock;
+    private boolean gbufferUsedCustomDrawBuffers;
     private boolean hasRenderLevelSavedFbo;
     private int renderLevelSavedDrawFbo;
     private int renderLevelSavedReadFbo;
@@ -1063,6 +1066,7 @@ public final class ShaderGbufferBridge {
             synchronized (lifecycleLock) {
                 interceptActive = false;
                 renderLevelFboLocked = false;
+                renderLevelFboLockPending = false;
                 boolean active = enteringScope || inFrame || inShadowPass || currentStage != STAGE_NONE || hasRenderLevelSavedFbo;
                 if (active) {
                     Thread owner = this.frameThread;
@@ -1188,6 +1192,9 @@ public final class ShaderGbufferBridge {
         savedFrameStageDrawFbo = 0;
         savedFrameStageReadFbo = 0;
         renderLevelFboLocked = false;
+        renderLevelFboLockPending = false;
+        renderLevelFboBoundByLock = false;
+        gbufferUsedCustomDrawBuffers = false;
         hasRenderLevelSavedFbo = false;
         renderLevelSavedDrawFbo = 0;
         renderLevelSavedReadFbo = 0;
@@ -1505,9 +1512,28 @@ public final class ShaderGbufferBridge {
         uploadTextureMatricesIfActive();
     }
 
+    private void resetChunkOffset() {
+        this.chunkOffset[0] = 0.0f;
+        this.chunkOffset[1] = 0.0f;
+        this.chunkOffset[2] = 0.0f;
+        this.hasCapturedChunkOffset = false;
+        this.drawUniformDirtyMask |= DIRTY_CHUNK;
+    }
+
+    private void uploadChunkOffsetIfPresent(int program) {
+        if (program <= 0) {
+            return;
+        }
+        int slot = resolveUniformCacheSlot(program);
+        int loc = cachedLocChunkOffset[slot];
+        if (loc >= 0) {
+            gl.uniform3f(loc, this.chunkOffset[0], this.chunkOffset[1], this.chunkOffset[2]);
+        }
+    }
+
     /**
      * Updates the per-chunk {@code chunkOffset} ({@code vec3}) uniform and uploads
-     * it immediately when a {@code gbuffers_*} stage program is active.
+     * it immediately when a stage program (gbuffer or shadow) is active.
      */
     public void setChunkOffset(float x, float y, float z) {
         float sx = sanitizeFinite(x);
@@ -1518,7 +1544,7 @@ public final class ShaderGbufferBridge {
         this.chunkOffset[2] = sz;
         this.hasCapturedChunkOffset = false;
         this.drawUniformDirtyMask |= DIRTY_CHUNK;
-        if (enabled && currentProgram > 0 && isGbufferStage(currentStage) && canUploadToActiveProgram()) {
+        if (enabled && currentProgram > 0 && isValidStage(currentStage) && canUploadToActiveProgram()) {
             bypassDepth++;
             try {
                 int slot = resolveUniformCacheSlot(currentProgram);
@@ -1714,7 +1740,7 @@ public final class ShaderGbufferBridge {
      * (such as entity, particle, and hand rendering) do not escape back to the vanilla main FBO.
      */
     public void beginRenderLevel() {
-        if (!enabled || gbufferFbo <= 0 || inShadowPass || renderLevelFboLocked) {
+        if (!enabled || gbufferFbo <= 0 || inShadowPass || renderLevelFboLocked || renderLevelFboLockPending) {
             return;
         }
         bypassDepth++;
@@ -1724,39 +1750,65 @@ public final class ShaderGbufferBridge {
             renderLevelSavedDrawFbo = curDraw;
             renderLevelSavedReadFbo = curRead;
             hasRenderLevelSavedFbo = true;
+            renderLevelFboBoundByLock = false;
             if (curDraw != gbufferFbo && curDraw != 0) {
                 capturedMainFbo = curDraw;
             } else if (curDraw == 0 && capturedMainFbo == 0) {
                 capturedMainFbo = 0;
             }
             activeGbufferFbo = gbufferFbo;
-            if (curDraw != gbufferFbo || curRead != gbufferFbo) {
-                bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
-            }
             if (!gbufferClearedThisFrame) {
-                clearGbufferAttachmentsInBeginFrame(viewportWidth, viewportHeight);
+                boolean boundForClear = curDraw != gbufferFbo || curRead != gbufferFbo;
+                Throwable clearErr = null;
+                try {
+                    if (boundForClear) {
+                        bindFramebufferInternal(GL_FRAMEBUFFER, gbufferFbo);
+                    }
+                    clearGbufferAttachmentsInBeginFrame(viewportWidth, viewportHeight);
+                    if (defaultDrawBuffers != null) {
+                        gl.drawBuffers(defaultDrawBuffers);
+                    }
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        hasRenderLevelSavedFbo = false;
+                        renderLevelSavedDrawFbo = 0;
+                        renderLevelSavedReadFbo = 0;
+                        throw (VirtualMachineError) t;
+                    }
+                    clearErr = t;
+                }
+                if (boundForClear) {
+                    clearErr = restoreReadDrawFramebuffers(
+                            "beginRenderLevel.clearRestore", curRead, curDraw, clearErr);
+                }
+                if (clearErr != null) {
+                    hasRenderLevelSavedFbo = false;
+                    renderLevelSavedDrawFbo = 0;
+                    renderLevelSavedReadFbo = 0;
+                    stageFboBound = false;
+                    rethrowIfPresent(clearErr);
+                }
             }
-            stageFboBound = true;
-            boolean locked;
+            // Defer binding and locking gbufferFbo until the first non-shadow stage so vanilla's
+            // initial fog-color clear in LevelRenderer.renderLevel does not overwrite zero-cleared
+            // auxiliary G-buffer color attachments before sky or terrain rendering starts.
+            boolean armed;
             synchronized (lifecycleLock) {
-                locked = enabled && !pendingDisableRestore;
-                renderLevelFboLocked = locked;
-                if (locked && !inFrame && frameThread == null) {
+                armed = enabled && !pendingDisableRestore;
+                renderLevelFboLockPending = armed;
+                if (armed && !inFrame && frameThread == null) {
                     frameThread = Thread.currentThread();
                 }
             }
-            if (!locked) {
-                Throwable err = restoreReadDrawFramebuffers(
-                        "beginRenderLevel.abort", renderLevelSavedReadFbo, renderLevelSavedDrawFbo, null);
+            if (!armed) {
                 hasRenderLevelSavedFbo = false;
                 renderLevelSavedDrawFbo = 0;
                 renderLevelSavedReadFbo = 0;
                 stageFboBound = false;
                 BridgeHook.setFboLockActive(false);
-                rethrowIfPresent(err);
                 return;
             }
-            BridgeHook.setFboLockActive(true);
+            stageFboBound = (curDraw == gbufferFbo);
             BridgeHook.attachIfListenerPresent(this);
         } finally {
             bypassDepth--;
@@ -1768,25 +1820,45 @@ public final class ShaderGbufferBridge {
      * framebuffer strictly before {@code onWorldPost} composites into it.
      */
     public void endRenderLevel() {
-        if (!renderLevelFboLocked && !hasRenderLevelSavedFbo) {
-            return;
-        }
-        renderLevelFboLocked = false;
-        BridgeHook.setFboLockActive(false);
-        if (!hasRenderLevelSavedFbo) {
-            return;
+        boolean shouldRestore;
+        boolean detachNow = false;
+        synchronized (lifecycleLock) {
+            if (!renderLevelFboLockPending && !renderLevelFboLocked && !hasRenderLevelSavedFbo) {
+                return;
+            }
+            shouldRestore = hasRenderLevelSavedFbo && (renderLevelFboLocked || renderLevelFboBoundByLock);
+            renderLevelFboLockPending = false;
+            renderLevelFboLocked = false;
+            if (!inFrame && !inShadowPass && currentStage == STAGE_NONE) {
+                frameThread = null;
+                pendingDisableRestore = false;
+                detachNow = !enabled;
+            }
         }
         Throwable firstError = null;
-        bypassDepth++;
-        try {
-            firstError = restoreReadDrawFramebuffers(
-                    "endRenderLevel", renderLevelSavedReadFbo, renderLevelSavedDrawFbo, firstError);
-        } finally {
+        if (shouldRestore) {
+            bypassDepth++;
+            try {
+                firstError = restoreReadDrawFramebuffers(
+                        "endRenderLevel", renderLevelSavedReadFbo, renderLevelSavedDrawFbo, firstError);
+            } finally {
+                hasRenderLevelSavedFbo = false;
+                renderLevelFboBoundByLock = false;
+                renderLevelSavedDrawFbo = 0;
+                renderLevelSavedReadFbo = 0;
+                stageFboBound = false;
+                bypassDepth--;
+                BridgeHook.setFboLockActive(false);
+            }
+        } else {
             hasRenderLevelSavedFbo = false;
+            renderLevelFboBoundByLock = false;
             renderLevelSavedDrawFbo = 0;
             renderLevelSavedReadFbo = 0;
-            stageFboBound = false;
-            bypassDepth--;
+            BridgeHook.setFboLockActive(false);
+        }
+        if (detachNow && this.bridgeHook != null) {
+            BridgeHook.detach(this);
         }
         rethrowIfPresent(firstError);
     }
@@ -2052,7 +2124,7 @@ public final class ShaderGbufferBridge {
         if (uniformsReappliedProgram == program) {
             return;
         }
-        if (!isGbufferStage(currentStage)) {
+        if (!isValidStage(currentStage)) {
             uniformsReappliedProgram = program;
             return;
         }
@@ -2094,16 +2166,14 @@ public final class ShaderGbufferBridge {
             stageFboBound = true;
             return targetFbo;
         }
-        if (vanillaFbo != targetFbo) {
-            stageFboBound = false;
-        }
+        stageFboBound = (vanillaFbo == targetFbo);
         return vanillaFbo;
     }
 
     /**
      * Returns {@code true} when a vanilla {@code RenderTarget.bindWrite} (or 1.7.10
      * {@code Framebuffer.bindFramebuffer}) call for {@code vanillaFbo} should be suppressed
-     * because an active stage/shadow FBO owns the main draw target.
+     * because the active stage/shadow FBO is already the bound draw framebuffer.
      */
     public boolean shouldSuppressBindWrite(int vanillaFbo) {
         if (!interceptActive && !renderLevelFboLocked) {
@@ -2118,6 +2188,13 @@ public final class ShaderGbufferBridge {
             return false;
         }
         if (vanillaFbo == capturedMainFbo && targetFbo != capturedMainFbo) {
+            if (!stageFboBound) {
+                return false;
+            }
+            if (gl.getBoundFramebuffer() != targetFbo) {
+                stageFboBound = false;
+                return false;
+            }
             redirectedFbos++;
             return true;
         }
@@ -2627,7 +2704,7 @@ public final class ShaderGbufferBridge {
             if (locAlpha >= 0) {
                 gl.uniform1f(locAlpha, resolveAlphaTestRef(stage, resolvedStage));
             }
-            if (isGbufferStage(stage)) {
+            if (isValidStage(stage)) {
                 int locEntityColor = cachedLocEntityColor[baseSlot];
                 if (locEntityColor >= 0) {
                     gl.uniform4f(
@@ -2910,6 +2987,13 @@ public final class ShaderGbufferBridge {
                 drawUniformDirtyMask = DIRTY_ALL;
                 resetCapturedVanillaUniforms();
                 stageUsedCustomDrawBuffers = false;
+                gbufferUsedCustomDrawBuffers = false;
+                renderLevelFboLockPending = false;
+                renderLevelFboLocked = false;
+                renderLevelFboBoundByLock = false;
+                hasRenderLevelSavedFbo = false;
+                renderLevelSavedDrawFbo = 0;
+                renderLevelSavedReadFbo = 0;
                 capturedMainFbo = snapFbo;
                 activeStageProgram = 0;
                 activeStageFbo = 0;
@@ -2938,6 +3022,15 @@ public final class ShaderGbufferBridge {
                 }
                 if (defaultDrawBuffers != null && gbufferFbo > 0) {
                     gl.drawBuffers(defaultDrawBuffers);
+                }
+                if (boundGbuffer && isEffectiveDrawScopedSwap()) {
+                    Throwable restoreErr = restoreReadDrawFramebuffers(
+                            "beginFrame.clearRestore", savedFrameReadFbo, savedFrameFbo, null);
+                    if (restoreErr != null) {
+                        needClearFlags = true;
+                        rethrowIfPresent(restoreErr);
+                    }
+                    boundGbuffer = false;
                 }
             } catch (Throwable t) {
                 if (t instanceof VirtualMachineError) {
@@ -3097,9 +3190,11 @@ public final class ShaderGbufferBridge {
                 boolean drawScoped = isEffectiveDrawScopedSwap();
                 bindFramebufferInternal(GL_FRAMEBUFFER, shadowFbo);
                 gl.viewport(0, 0, shadowResolution, shadowResolution);
+                resetChunkOffset();
                 int shadowProg = resolveProgramId(STAGE_SHADOW, stagePrograms);
                 if (shadowProg > 0 && !drawScoped) {
                     useProgramInternal(shadowProg, false);
+                    uploadGbufferUniforms(shadowProg, STAGE_SHADOW, STAGE_SHADOW);
                 }
                 int[] shadowBufs = stageDrawBuffers[STAGE_SHADOW];
                 if (shadowBufs != null) {
@@ -3232,6 +3327,7 @@ public final class ShaderGbufferBridge {
             currentStage = STAGE_NONE;
             hasSavedShadowViewport = false;
             stageFboBound = false;
+            resetChunkOffset();
             drawUniformUploadedProgram = 0;
             interceptActive = false;
             bypassDepth--;
@@ -3335,12 +3431,14 @@ public final class ShaderGbufferBridge {
             boolean prevIntercept = interceptActive;
             int prevSavedStageProgram = savedStageProgram;
             boolean prevStageCustomBufs = stageUsedCustomDrawBuffers;
+            boolean prevGbufferCustomBufs = gbufferUsedCustomDrawBuffers;
             boolean wasStageNone = (currentStage == STAGE_NONE);
             boolean boundStandaloneFbo = false;
             boolean reboundFrameGbuffer = false;
             int reboundPrevDrawFbo = 0;
             int reboundPrevReadFbo = 0;
             boolean changedProgram = false;
+            boolean activatedRenderLevelLock = false;
 
             boolean prevHasFrameStageFbo = hasSavedFrameStageFbo;
             int prevFrameStageDraw = savedFrameStageDrawFbo;
@@ -3361,21 +3459,32 @@ public final class ShaderGbufferBridge {
                             }
                             return 0;
                         }
-                        savedStageFbo = snapFbo;
-                        savedStageReadFbo = snapReadFbo;
+                        if (renderLevelFboLockPending && gbufferFbo > 0 && !pendingDisableRestore) {
+                            renderLevelFboLockPending = false;
+                            renderLevelFboLocked = true;
+                            renderLevelFboBoundByLock = true;
+                            activatedRenderLevelLock = true;
+                        }
+                        savedStageFbo = renderLevelFboLocked && gbufferFbo > 0 ? gbufferFbo : snapFbo;
+                        savedStageReadFbo = renderLevelFboLocked && gbufferFbo > 0 ? gbufferFbo : snapReadFbo;
                         savedStageProgram = snapProg;
                         hasSavedStageFbo = true;
                         hasSavedStageViewport = gotSnapVp;
                         if (gotSnapVp) {
                             System.arraycopy(scratchStageViewport, 0, savedStageViewport, 0, 4);
                         }
-                        capturedMainFbo = snapFbo;
+                        if (!renderLevelFboLocked) {
+                            capturedMainFbo = snapFbo;
+                        }
                         frameThread = self;
                         currentProgram = snapProg;
                         prevProgram = snapProg;
                         currentStage = stage;
                         enteringScope = false;
                         committedStandalone = true;
+                    }
+                    if (activatedRenderLevelLock) {
+                        BridgeHook.setFboLockActive(true);
                     }
                     BridgeHook.attachIfListenerPresent(this);
                     if (gbufferFbo > 0 && (gbufferFbo != snapFbo || gbufferFbo != snapReadFbo)) {
@@ -3388,6 +3497,15 @@ public final class ShaderGbufferBridge {
                             return 0;
                         }
                         currentStage = stage;
+                        if (!inShadowPass && renderLevelFboLockPending && gbufferFbo > 0 && !pendingDisableRestore) {
+                            renderLevelFboLockPending = false;
+                            renderLevelFboLocked = true;
+                            renderLevelFboBoundByLock = true;
+                            activatedRenderLevelLock = true;
+                        }
+                    }
+                    if (activatedRenderLevelLock) {
+                        BridgeHook.setFboLockActive(true);
                     }
                     BridgeHook.attachIfListenerPresent(this);
                     if (wasStageNone) {
@@ -3407,7 +3525,7 @@ public final class ShaderGbufferBridge {
                     if (curDraw != targetStageFbo) {
                         reboundPrevDrawFbo = curDraw;
                         reboundPrevReadFbo = gl.getBoundReadFramebuffer();
-                        if (wasStageNone && inFrame && (drawScoped || targetStageFbo != gbufferFbo)) {
+                        if (!hasSavedFrameStageFbo && inFrame && (drawScoped || targetStageFbo != gbufferFbo)) {
                             savedFrameStageDrawFbo = renderLevelFboLocked && gbufferFbo > 0 ? gbufferFbo : reboundPrevDrawFbo;
                             savedFrameStageReadFbo = renderLevelFboLocked && gbufferFbo > 0 ? gbufferFbo : reboundPrevReadFbo;
                             hasSavedFrameStageFbo = true;
@@ -3430,7 +3548,11 @@ public final class ShaderGbufferBridge {
                     changedProgram = true;
                 }
 
-                if (prog > 0 && !drawScoped && isGbufferStage(stage)) {
+                if (stage == STAGE_SHADOW_ENTITIES
+                        || (prevStage != STAGE_NONE && prevStage != STAGE_SHADOW && prevStage != stage)) {
+                    resetChunkOffset();
+                }
+                if (prog > 0 && !drawScoped && isValidStage(stage)) {
                     uploadGbufferUniforms(prog, stage, resolvedStage);
                 }
 
@@ -3441,9 +3563,17 @@ public final class ShaderGbufferBridge {
                 if (bufs != null) {
                     gl.drawBuffers(bufs);
                     stageUsedCustomDrawBuffers = true;
-                } else if (!inShadowPass && gbufferFbo > 0 && targetStageFbo == gbufferFbo && defaultDrawBuffers == null
-                        && probedGbufferDrawBuffers != null && probedGbufferDrawBuffers.length > 0) {
-                    gl.drawBuffers(probedGbufferDrawBuffers);
+                    if (!inShadowPass && gbufferFbo > 0 && targetStageFbo == gbufferFbo) {
+                        gbufferUsedCustomDrawBuffers = true;
+                    }
+                } else if (!inShadowPass && gbufferFbo > 0 && targetStageFbo == gbufferFbo) {
+                    if (gbufferUsedCustomDrawBuffers && defaultDrawBuffers != null) {
+                        gl.drawBuffers(defaultDrawBuffers);
+                        gbufferUsedCustomDrawBuffers = false;
+                    } else if (defaultDrawBuffers == null
+                            && probedGbufferDrawBuffers != null && probedGbufferDrawBuffers.length > 0) {
+                        gl.drawBuffers(probedGbufferDrawBuffers);
+                    }
                 }
 
                 int stageFbo = targetStageFbo > 0 ? targetStageFbo : 0;
@@ -3489,6 +3619,7 @@ public final class ShaderGbufferBridge {
                     throw (VirtualMachineError) t;
                 }
                 stageUsedCustomDrawBuffers = prevStageCustomBufs;
+                gbufferUsedCustomDrawBuffers = prevGbufferCustomBufs;
                 hasSavedFrameStageFbo = prevHasFrameStageFbo;
                 savedFrameStageDrawFbo = prevFrameStageDraw;
                 savedFrameStageReadFbo = prevFrameStageRead;
@@ -3520,12 +3651,21 @@ public final class ShaderGbufferBridge {
                     activeStageResolved = prevActiveResolved;
                     uniformsReappliedProgram = 0;
                     currentStage = prevStage;
-                    if (!inShadowPass && !inFrame && prevStage == STAGE_NONE && frameThread == self) {
+                    if (activatedRenderLevelLock) {
+                        renderLevelFboLocked = false;
+                        renderLevelFboBoundByLock = false;
+                        renderLevelFboLockPending = hasRenderLevelSavedFbo && enabled && !pendingDisableRestore;
+                    }
+                    if (!inShadowPass && !inFrame && !hasRenderLevelSavedFbo
+                            && prevStage == STAGE_NONE && frameThread == self) {
                         frameThread = null;
                         pendingDisableRestore = false;
                     }
                     interceptActive = enabled && !pendingDisableRestore
                             && prevIntercept && (prevActiveFbo > 0 || prevActiveProg > 0);
+                }
+                if (activatedRenderLevelLock) {
+                    BridgeHook.setFboLockActive(false);
                 }
                 rethrowIfPresent(t);
                 return 0;
@@ -3576,11 +3716,15 @@ public final class ShaderGbufferBridge {
                 int targetProg = shadowRoot > 0 ? shadowRoot : savedShadowProgram;
                 try {
                     firstError = restoreDrawSwappedIfNeeded("endStage.shadow", firstError);
+                    resetChunkOffset();
                     if (!isEffectiveDrawScopedSwap()) {
                         if (targetProg != currentProgram) {
                             useProgramInternal(targetProg, true);
                         } else {
                             clearCachedProgramIfNeeded(this.managedGlStateSync, -1, targetProg);
+                        }
+                        if (shadowRoot > 0 && currentProgram == shadowRoot) {
+                            uploadChunkOffsetIfPresent(shadowRoot);
                         }
                     }
                 } finally {
@@ -3605,6 +3749,7 @@ public final class ShaderGbufferBridge {
                 activeStageResolved = STAGE_NONE;
                 uniformsReappliedProgram = 0;
             }
+            boolean restoredDefaultDrawBufs = false;
             try {
                 firstError = restoreDrawSwappedIfNeeded("endStage", firstError);
                 if (!isEffectiveDrawScopedSwap()) {
@@ -3618,9 +3763,12 @@ public final class ShaderGbufferBridge {
                         clearCachedProgramIfNeeded(this.managedGlStateSync, -1, savedStageProgram);
                     }
                 }
-                if (inFrame && stageUsedCustomDrawBuffers && defaultDrawBuffers != null && gbufferFbo > 0) {
+                if (inFrame && gbufferUsedCustomDrawBuffers && defaultDrawBuffers != null
+                        && gbufferFbo > 0 && gl.getBoundFramebuffer() == gbufferFbo) {
                     try {
                         gl.drawBuffers(defaultDrawBuffers);
+                        restoredDefaultDrawBufs = true;
+                        gbufferUsedCustomDrawBuffers = false;
                     } catch (Throwable t) {
                         firstError = recordRestoreFailure("endStage.drawBuffers", firstError, t);
                     }
@@ -3646,7 +3794,9 @@ public final class ShaderGbufferBridge {
                     hasSavedStageFbo = false;
                     standaloneStageBoundFbo = false;
                     hasSavedStageViewport = false;
-                    capturedMainFbo = 0;
+                    if (!renderLevelFboLocked) {
+                        capturedMainFbo = 0;
+                    }
                 } else if (hasSavedFrameStageFbo) {
                     firstError = restoreReadDrawFramebuffers(
                             "endStage.frameStageFbo", savedFrameStageReadFbo, savedFrameStageDrawFbo, firstError);
@@ -3654,7 +3804,18 @@ public final class ShaderGbufferBridge {
                     savedFrameStageDrawFbo = 0;
                     savedFrameStageReadFbo = 0;
                 }
+                if (!restoredDefaultDrawBufs && inFrame && gbufferUsedCustomDrawBuffers
+                        && defaultDrawBuffers != null && gbufferFbo > 0
+                        && gl.getBoundFramebuffer() == gbufferFbo) {
+                    try {
+                        gl.drawBuffers(defaultDrawBuffers);
+                        gbufferUsedCustomDrawBuffers = false;
+                    } catch (Throwable t) {
+                        firstError = recordRestoreFailure("endStage.drawBuffers", firstError, t);
+                    }
+                }
                 stageFboBound = false;
+                resetChunkOffset();
                 drawUniformUploadedProgram = 0;
                 stageUsedCustomDrawBuffers = false;
                 interceptActive = false;
@@ -3664,7 +3825,8 @@ public final class ShaderGbufferBridge {
             if (enteredGbufferCleanup) {
                 boolean detachNow = false;
                 synchronized (lifecycleLock) {
-                    if (clearStandaloneOwner && !inFrame && !inShadowPass) {
+                    if (clearStandaloneOwner && !inFrame && !inShadowPass
+                            && !renderLevelFboLocked && !renderLevelFboLockPending && !hasRenderLevelSavedFbo) {
                         frameThread = null;
                         pendingDisableRestore = false;
                         detachNow = !enabled;
@@ -3716,7 +3878,7 @@ public final class ShaderGbufferBridge {
                         firstError = recordRestoreFailure("endFrame.endStage", firstError, t);
                     }
                 }
-                if (renderLevelFboLocked || hasRenderLevelSavedFbo) {
+                if (renderLevelFboLockPending || renderLevelFboLocked || hasRenderLevelSavedFbo) {
                     try {
                         endRenderLevel();
                     } catch (Throwable t) {
@@ -3758,6 +3920,8 @@ public final class ShaderGbufferBridge {
             standaloneStageBoundFbo = false;
             hasSavedStageViewport = false;
             stageUsedCustomDrawBuffers = false;
+            gbufferUsedCustomDrawBuffers = false;
+            resetChunkOffset();
             capturedMainFbo = 0;
             prevShadowCapturedMainFbo = 0;
             hasPrevShadowCapturedMainFbo = false;
@@ -4050,7 +4214,7 @@ public final class ShaderGbufferBridge {
             }
         }
         boolean changedViewport = false;
-        if (fbW > 0 && fbH > 0
+        if (hasSavedFrameViewport && fbW > 0 && fbH > 0
                 && (savedFrameViewport[0] != 0 || savedFrameViewport[1] != 0
                         || savedFrameViewport[2] != fbW || savedFrameViewport[3] != fbH)) {
             gl.viewport(0, 0, fbW, fbH);
@@ -4160,7 +4324,7 @@ public final class ShaderGbufferBridge {
     private void uploadGbufferUniforms(int program, int stage, int resolvedStage) {
         int slot = resolveUniformCacheSlot(program);
         int locTex = cachedLocTexMatrix[slot];
-        if (locTex >= 0) {
+        if (locTex >= 0 && isGbufferStage(stage)) {
             gl.uniformMatrix4fv(locTex, TEXTURE_MATRIX_COUNT, false, this.textureMatrices);
         }
         int locChunk = cachedLocChunkOffset[slot];
@@ -6386,15 +6550,11 @@ public final class ShaderGbufferBridge {
         }
 
         static void setDrawSwapped(boolean swapped) {
-            if (com.marrow.bridge.MarrowBridge.gbufferDrawSwapped != swapped) {
-                com.marrow.bridge.MarrowBridge.gbufferDrawSwapped = swapped;
-            }
+            com.marrow.bridge.MarrowBridge.setGbufferDrawSwapped(swapped);
         }
 
         static void setFboLockActive(boolean locked) {
-            if (com.marrow.bridge.MarrowBridge.gbufferFboLockActive != locked) {
-                com.marrow.bridge.MarrowBridge.gbufferFboLockActive = locked;
-            }
+            com.marrow.bridge.MarrowBridge.setGbufferFboLockActive(locked);
         }
 
         static ByteBuffer frameView() {
@@ -6408,7 +6568,8 @@ public final class ShaderGbufferBridge {
                     hook = new BridgeHook(owner);
                     owner.bridgeHook = hook;
                 }
-                if (com.marrow.bridge.MarrowBridge.gbufferDrawListener != hook) {
+                if (com.marrow.bridge.MarrowBridge.gbufferDrawListener != hook
+                        || com.marrow.bridge.MarrowBridge.isGbufferDrawDetachPending()) {
                     com.marrow.bridge.MarrowBridge.setGbufferDrawListener(hook);
                 }
             }
@@ -6416,8 +6577,8 @@ public final class ShaderGbufferBridge {
 
         static void detach(ShaderGbufferBridge owner) {
             BridgeHook hook = owner.bridgeHook;
-            if (hook != null && com.marrow.bridge.MarrowBridge.gbufferDrawListener == hook) {
-                com.marrow.bridge.MarrowBridge.setGbufferDrawListener(null);
+            if (hook != null) {
+                com.marrow.bridge.MarrowBridge.detachGbufferDrawListener(hook);
             }
         }
 
