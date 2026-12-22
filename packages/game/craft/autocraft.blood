@@ -46,6 +46,9 @@ priv const DAG_MISSING: u8 = 2u8
 priv const DAG_OVERFLOW: u8 = 3u8
 priv const DAG_BUDGET: u8 = 4u8
 
+priv const MAX_RECIPE_ORDER_RETRIES: u32 = 64u32
+priv const MAX_TOTAL_ORDER_RETRIES: u32 = 256u32
+
 /// One concrete crafting or external-processing step in a `CraftPlan`.
 @derive(Copy, Eq)
 pub struct CraftStep {
@@ -160,6 +163,21 @@ priv struct CoalIng {
     pub count: i64
 }
 
+@derive(Copy, Eq)
+priv struct RecipeOrderState {
+    pub cp_undo: u32
+    pub cp_steps: u32
+    pub cp_step_inputs: u32
+    pub cp_unlock: u32
+    pub cp_pin_borrows: u32
+    pub cp_picks: u32
+    pub cp_energy: i64
+    pub entry_short_seq: u64
+    pub child_short_seq: u64
+    pub retries: u32
+    pub saw_cycle: bool
+}
+
 priv struct Frame {
     pub kind: u8
     pub phase: u8
@@ -172,6 +190,7 @@ priv struct Frame {
     pub child_is_tag: bool
     pub child_reusable: bool
     pub in_cycle_fallback: bool
+    pub has_order_state: bool
     pub slot: u32
     pub owner_depth: u32
     pub tag_id: u64
@@ -208,12 +227,19 @@ priv struct SolverState {
     pub active_depth: Vec<u32>
     pub fail_min_need: Vec<i64>
     pub fail_epoch: Vec<u64>
+    pub short_seq_of: Vec<u64>
+    pub short_seq: u64
+    pub last_memo_fail_seq: u64
     pub gain_epoch: u64
     pub undo: Vec<UndoEntry>
     pub unlocks: Vec<UnlockEntry>
     pub pin_borrows: Vec<PinBorrow>
     pub picks: Vec<TagPick>
     pub coal_ings: Vec<CoalIng>
+    pub coal_undo_lo: Vec<u32>
+    pub coal_undo_hi: Vec<u32>
+    pub order_stack: Vec<RecipeOrderState>
+    pub order_retries: u32
     pub steps: Vec<CraftStep>
     pub step_inputs: Vec<(u64, i64)>
     pub stack: Vec<Frame>
@@ -221,8 +247,6 @@ priv struct SolverState {
     pub nodes_visited: u32
     pub max_steps: u32
     pub abort_err: u32
-    pub exact_first: bool
-    pub saw_deferred_exact: bool
 }
 
 priv fn find_item_count(items: [(u64, i64)], key: u64) -> i64 {
@@ -267,12 +291,19 @@ priv fn state_new(max_steps: u32) -> SolverState {
         active_depth: Vec.new<u32>()
         fail_min_need: Vec.new<i64>()
         fail_epoch: Vec.new<u64>()
+        short_seq_of: Vec.new<u64>()
+        short_seq: 1u64
+        last_memo_fail_seq: 0u64
         gain_epoch: 1u64
         undo: Vec.new<UndoEntry>()
         unlocks: Vec.new<UnlockEntry>()
         pin_borrows: Vec.new<PinBorrow>()
         picks: Vec.new<TagPick>()
         coal_ings: Vec.new<CoalIng>()
+        coal_undo_lo: Vec.new<u32>()
+        coal_undo_hi: Vec.new<u32>()
+        order_stack: Vec.new<RecipeOrderState>()
+        order_retries: 0u32
         steps: Vec.new<CraftStep>()
         step_inputs: Vec.new<(u64, i64)>()
         stack: Vec.new<Frame>()
@@ -280,8 +311,6 @@ priv fn state_new(max_steps: u32) -> SolverState {
         nodes_visited: 0u32
         max_steps: max_steps
         abort_err: CRAFT_OK
-        exact_first: false
-        saw_deferred_exact: false
     }
 }
 
@@ -301,6 +330,7 @@ priv fn intern_key(mut st: SolverState, key: u64) -> u32 {
             st.active_depth.push(0u32)
             st.fail_min_need.push(0i64)
             st.fail_epoch.push(0u64)
+            st.short_seq_of.push(0u64)
             id
         }
     }
@@ -403,6 +433,7 @@ priv fn dummy_frame() -> Frame {
         child_is_tag: false
         child_reusable: false
         in_cycle_fallback: false
+        has_order_state: false
         slot: 0u32
         owner_depth: 0u32
         tag_id: 0u64
@@ -454,6 +485,79 @@ priv fn truncate_coal(mut st: SolverState, keep: u64) {
     while st.coal_ings.len() > keep {
         let _: CoalIng = try { st.coal_ings.pop()? } catch { std.NotFound { .. } => dummy_coal() }
     }
+    while st.coal_undo_lo.len() > keep {
+        let _: u32 = st.coal_undo_lo.pop() ?? 0u32
+    }
+    while st.coal_undo_hi.len() > keep {
+        let _: u32 = st.coal_undo_hi.pop() ?? 0u32
+    }
+}
+
+priv fn dummy_order_state() -> RecipeOrderState {
+    RecipeOrderState {
+        cp_undo: 0u32
+        cp_steps: 0u32
+        cp_step_inputs: 0u32
+        cp_unlock: 0u32
+        cp_pin_borrows: 0u32
+        cp_picks: 0u32
+        cp_energy: 0i64
+        entry_short_seq: 0u64
+        child_short_seq: 0u64
+        retries: 0u32
+        saw_cycle: false
+    }
+}
+
+priv fn pop_order_state(mut st: SolverState, has: bool) -> bool {
+    if !has {
+        return false
+    }
+    let ro: RecipeOrderState = st.order_stack.pop() ?? dummy_order_state()
+    ro.saw_cycle
+}
+
+priv fn coalesce_has_deferred_exact(st: SolverState, start: u64, end: u64) -> bool {
+    let i: u64 = start
+    while i < end && !st.coal_ings[i].is_tag {
+        i += 1u64
+    }
+    while i < end {
+        if !st.coal_ings[i].is_tag {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn find_competing_earlier_tag(
+    st: SolverState,
+    start: u64,
+    pos: u64,
+    thresh_seq: u64,
+) -> Option<u64> {
+    let t: u64 = pos
+    while t > start {
+        t -= 1u64
+        if !st.coal_ings[t].is_tag {
+            continue
+        }
+        let u_lo: u64 = st.coal_undo_lo[t].to_u64()
+        let u_hi: u64 = st.coal_undo_hi[t].to_u64()
+        let ui: u64 = u_lo
+        while ui < u_hi && ui < st.undo.len() {
+            let e: UndoEntry = st.undo[ui]
+            let s_idx: u64 = e.slot.to_u64()
+            let lowered: bool = (e.kind == UNDO_AVAIL && e.prev > st.avail[s_idx])
+                || (e.kind == UNDO_SURPLUS && e.prev > st.surplus[s_idx])
+            if lowered && st.short_seq_of[s_idx] >= thresh_seq {
+                return .Some(t)
+            }
+            ui += 1u64
+        }
+    }
+    .None
 }
 
 priv fn truncate_steps(mut st: SolverState, keep: u64) {
@@ -542,20 +646,26 @@ priv fn reset_for_preview(mut st: SolverState) {
         st.active_depth[i] = 0u32
         st.fail_min_need[i] = 0i64
         st.fail_epoch[i] = 0u64
+        st.short_seq_of[i] = 0u64
         i += 1u64
     }
+    st.short_seq = 1u64
+    st.last_memo_fail_seq = 0u64
     st.gain_epoch = 1u64
     st.undo.clear()
     st.unlocks.clear()
     st.pin_borrows.clear()
     st.picks.clear()
     st.coal_ings.clear()
+    st.coal_undo_lo.clear()
+    st.coal_undo_hi.clear()
+    st.order_stack.clear()
+    st.order_retries = 0u32
     st.steps.clear()
     st.step_inputs.clear()
     st.stack.clear()
     st.total_energy = 0i64
     st.abort_err = CRAFT_OK
-    st.saw_deferred_exact = false
 }
 
 priv fn ancestor_pinned_avail(
@@ -847,6 +957,8 @@ priv fn coalesce_recipe_ings(
                         reusable: ing.reusable
                         count: ing.count
                     })
+                    st.coal_undo_lo.push(0u32)
+                    st.coal_undo_hi.push(0u32)
                 }
             }
         }
@@ -860,60 +972,34 @@ priv fn coalesce_recipe_ings(
     while first_tag < end && !st.coal_ings[first_tag].is_tag {
         first_tag += 1u64
     }
-    if first_tag < end {
-        if st.exact_first {
-            let tags_tmp: Vec<CoalIng> = Vec.with_capacity<CoalIng>(end - first_tag)
-            let w: u64 = first_tag
-            let r_i: u64 = first_tag
-            while r_i < end {
-                let item: CoalIng = st.coal_ings[r_i]
-                if item.is_tag {
-                    tags_tmp.push(item)
-                } else {
-                    st.coal_ings[w] = item
-                    w += 1u64
-                }
-                r_i += 1u64
-            }
-            let t_i: u64 = 0u64
-            while t_i < tags_tmp.len() {
-                st.coal_ings[w] = tags_tmp[t_i]
-                w += 1u64
-                t_i += 1u64
-            }
-        } else if tags.tag_ids.len() > 0u64 {
-            let scan: u64 = first_tag + 1u64
-            while scan < end {
-                let item: CoalIng = st.coal_ings[scan]
-                if !item.is_tag {
-                    let dst: u64 = scan
-                    let t: u64 = first_tag
-                    while t < scan {
-                        let prev: CoalIng = st.coal_ings[t]
-                        if prev.is_tag && TagStore.has(tags, prev.key_or_tag, item.key_or_tag) {
-                            dst = t
-                            break
-                        }
-                        t += 1u64
+    if first_tag < end && tags.tag_ids.len() > 0u64 {
+        let scan: u64 = first_tag + 1u64
+        while scan < end {
+            let item: CoalIng = st.coal_ings[scan]
+            if !item.is_tag {
+                let dst: u64 = scan
+                let t: u64 = first_tag
+                while t < scan {
+                    let prev: CoalIng = st.coal_ings[t]
+                    if prev.is_tag && TagStore.has(tags, prev.key_or_tag, item.key_or_tag) {
+                        dst = t
+                        break
                     }
-                    if dst < scan {
-                        let shift: u64 = scan
-                        while shift > dst {
-                            st.coal_ings[shift] = st.coal_ings[shift - 1u64]
-                            shift -= 1u64
-                        }
-                        st.coal_ings[dst] = item
-                        if dst == first_tag {
-                            first_tag += 1u64
-                        } else {
-                            st.saw_deferred_exact = true
-                        }
-                    } else {
-                        st.saw_deferred_exact = true
+                    t += 1u64
+                }
+                if dst < scan {
+                    let shift: u64 = scan
+                    while shift > dst {
+                        st.coal_ings[shift] = st.coal_ings[shift - 1u64]
+                        shift -= 1u64
+                    }
+                    st.coal_ings[dst] = item
+                    if dst == first_tag {
+                        first_tag += 1u64
                     }
                 }
-                scan += 1u64
             }
+            scan += 1u64
         }
     }
     (COAL_OK, end.to_u32())
@@ -1139,6 +1225,9 @@ priv fn run_solver(
                         child_overflow = false
                         continue
                     }
+                    if !f.allow_missing {
+                        st.short_seq_of[f.slot.to_u64()] = st.short_seq
+                    }
                 }
                 if st.active_depth[f.slot.to_u64()] > 0u32 {
                     has_child_res = true
@@ -1153,6 +1242,7 @@ priv fn run_solver(
                         && st.fail_min_need[s_idx] > 0i64
                         && f.rem >= st.fail_min_need[s_idx]
                     {
+                        st.last_memo_fail_seq = st.short_seq
                         has_child_res = true
                         child_ok = false
                         child_cycle = false
@@ -1302,11 +1392,35 @@ priv fn run_solver(
                 f.cursor = saved_coal
                 f.unlock_base = st.unlocks.len().to_u32()
                 f.pin_borrow_base = st.pin_borrows.len().to_u32()
+                let has_order: bool = !f.allow_missing
+                    && tags.tag_ids.len() > 0u64
+                    && coalesce_has_deferred_exact(st, saved_coal.to_u64(), coal_end.to_u64())
+                f.has_order_state = has_order
+                if has_order {
+                    st.short_seq += 1u64
+                    let seq_now: u64 = st.short_seq
+                    st.order_stack.push(RecipeOrderState {
+                        cp_undo: st.undo.len().to_u32()
+                        cp_steps: st.steps.len().to_u32()
+                        cp_step_inputs: st.step_inputs.len().to_u32()
+                        cp_unlock: st.unlocks.len().to_u32()
+                        cp_pin_borrows: st.pin_borrows.len().to_u32()
+                        cp_picks: st.picks.len().to_u32()
+                        cp_energy: st.total_energy
+                        entry_short_seq: seq_now
+                        child_short_seq: seq_now
+                        retries: 0u32
+                        saw_cycle: false
+                    })
+                }
                 f.phase = 1u8
                 has_child_res = false
             } else if has_child_res {
                 has_child_res = false
                 if child_ok {
+                    if f.has_order_state {
+                        st.coal_undo_hi[f.cursor.to_u64()] = st.undo.len().to_u32()
+                    }
                     if child_cycle {
                         f.saw_cycle = true
                     }
@@ -1374,12 +1488,53 @@ priv fn run_solver(
                             f.cursor += 1u32
                         }
                     } else {
+                        if !f.allow_missing && !child_overflow && !f.child_is_tag && f.cursor > f.range_start && f.has_order_state {
+                            let top_i: u64 = st.order_stack.len() - 1u64
+                            let ro: RecipeOrderState = st.order_stack[top_i]
+                            if ro.retries < MAX_RECIPE_ORDER_RETRIES && st.order_retries < MAX_TOTAL_ORDER_RETRIES {
+                                let thresh: u64 = if st.last_memo_fail_seq >= ro.child_short_seq {
+                                    ro.entry_short_seq
+                                } else {
+                                    ro.child_short_seq
+                                }
+                                if find_competing_earlier_tag(st, f.range_start.to_u64(), f.cursor.to_u64(), thresh) is .Some(dst) {
+                                    let pos: u64 = f.cursor.to_u64()
+                                    let item: CoalIng = st.coal_ings[pos]
+                                    let shift: u64 = pos
+                                    while shift > dst {
+                                        st.coal_ings[shift] = st.coal_ings[shift - 1u64]
+                                        shift -= 1u64
+                                    }
+                                    st.coal_ings[dst] = item
+                                    f.cp_undo = ro.cp_undo
+                                    f.cp_steps = ro.cp_steps
+                                    f.cp_step_inputs = ro.cp_step_inputs
+                                    f.cp_unlock = ro.cp_unlock
+                                    f.cp_pin_borrows = ro.cp_pin_borrows
+                                    f.cp_picks = ro.cp_picks
+                                    f.cp_energy = ro.cp_energy
+                                    rollback_frame(mut st, f)
+                                    st.gain_epoch += 1u64
+                                    st.order_retries += 1u32
+                                    st.short_seq += 1u64
+                                    st.order_stack[top_i].retries = ro.retries + 1u32
+                                    st.order_stack[top_i].saw_cycle = ro.saw_cycle || f.saw_cycle
+                                    st.order_stack[top_i].entry_short_seq = st.short_seq
+                                    st.order_stack[top_i].child_short_seq = st.short_seq
+                                    f.saw_cycle = false
+                                    f.cursor = f.range_start
+                                    st.stack.push(move f)
+                                    continue
+                                }
+                            }
+                        }
+                        let prev_cycle: bool = pop_order_state(mut st, f.has_order_state)
                         truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                         discard_owner_picks(mut st, cur_depth)
                         truncate_coal(mut st, f.coal_saved_len.to_u64())
                         has_child_res = true
                         child_ok = false
-                        child_cycle = f.saw_cycle
+                        child_cycle = f.saw_cycle || prev_cycle
                         child_overflow = f.saw_overflow
                         continue
                     }
@@ -1393,18 +1548,27 @@ priv fn run_solver(
                 } else {
                     let prod_opt: Option<i64> = checked_mul_i64(ci.count, f.need)
                     let .Some(pv) = prod_opt else {
+                        let prev_cycle: bool = pop_order_state(mut st, f.has_order_state)
                         truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                         discard_owner_picks(mut st, cur_depth)
                         truncate_coal(mut st, f.coal_saved_len.to_u64())
                         has_child_res = true
                         child_ok = false
-                        child_cycle = f.saw_cycle
+                        child_cycle = f.saw_cycle || prev_cycle
                         child_overflow = true
                         continue
                     }
                     pv
                 }
                 save_cp(mut f, st)
+                if f.has_order_state {
+                    st.coal_undo_lo[f.cursor.to_u64()] = st.undo.len().to_u32()
+                    if !ci.is_tag {
+                        st.short_seq += 1u64
+                        let top_i: u64 = st.order_stack.len() - 1u64
+                        st.order_stack[top_i].child_short_seq = st.short_seq
+                    }
+                }
                 f.child_is_tag = ci.is_tag
                 f.child_reusable = ci.reusable
                 f.child_need = req
@@ -1430,6 +1594,7 @@ priv fn run_solver(
                 }
             } else {
                 // All ingredients satisfied: release catalysts, record exact inputs, emit outputs and step.
+                let prev_cycle: bool = pop_order_state(mut st, f.has_order_state)
                 truncate_pin_borrows(mut st, f.pin_borrow_base.to_u64())
                 if !release_unlocks(mut st, f.unlock_base) {
                     truncate_unlocks(mut st, f.unlock_base.to_u64())
@@ -1437,7 +1602,7 @@ priv fn run_solver(
                     truncate_coal(mut st, f.coal_saved_len.to_u64())
                     has_child_res = true
                     child_ok = false
-                    child_cycle = f.saw_cycle
+                    child_cycle = f.saw_cycle || prev_cycle
                     child_overflow = true
                     continue
                 }
@@ -1453,7 +1618,7 @@ priv fn run_solver(
                     truncate_coal(mut st, f.coal_saved_len.to_u64())
                     has_child_res = true
                     child_ok = false
-                    child_cycle = f.saw_cycle
+                    child_cycle = f.saw_cycle || prev_cycle
                     child_overflow = true
                     continue
                 }
@@ -1485,7 +1650,7 @@ priv fn run_solver(
                 if out_ov {
                     has_child_res = true
                     child_ok = false
-                    child_cycle = f.saw_cycle
+                    child_cycle = f.saw_cycle || prev_cycle
                     child_overflow = true
                     continue
                 }
@@ -1532,6 +1697,16 @@ priv fn run_solver(
                     child_cycle = false
                     child_overflow = false
                     continue
+                }
+                if !f.allow_missing {
+                    let mi: u64 = t_lo.to_u64()
+                    let mend: u64 = t_hi.to_u64()
+                    while mi < mend {
+                        if st.key_map.lookup(tags.members[mi]) is .Some(ms) {
+                            st.short_seq_of[ms.to_u64()] = st.short_seq
+                        }
+                        mi += 1u64
+                    }
                 }
                 if t_lo >= t_hi {
                     if f.allow_missing {
@@ -2081,7 +2256,6 @@ priv fn plan_inner(
     let stock_bit: u8 = if mode == MODE_SATISFY { 1u8 } else { 0u8 }
 
     // Pass 1: strict solve (no missing items allowed, full backtracking).
-    st.exact_first = false
     let (ok, _, _): (bool, bool, bool) = run_solver(
         mut st,
         recipes,
@@ -2092,25 +2266,6 @@ priv fn plan_inner(
     )
     if st.abort_err != CRAFT_OK {
         return empty_plan(false, st.abort_err, st.nodes_visited)
-    }
-    if !ok && st.saw_deferred_exact {
-        // Retry once with all exact ingredients placed ahead of tags so an exact
-        // ingredient's sub-recipe can borrow a tag member as a catalyst before the tag claims it.
-        reset_for_preview(mut st)
-        st.exact_first = true
-        let (ok_ef, _, _): (bool, bool, bool) = run_solver(
-            mut st,
-            recipes,
-            tags,
-            root_slot,
-            count,
-            pack_flags(stock_bit, 0u8, 0u8),
-        )
-        st.exact_first = false
-        if st.abort_err != CRAFT_OK {
-            return empty_plan(false, st.abort_err, st.nodes_visited)
-        }
-        ok = ok_ef
     }
     if ok {
         if !plan_replay_fits_i64(st, recipes) {

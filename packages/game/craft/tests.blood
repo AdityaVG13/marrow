@@ -3930,3 +3930,128 @@ test "autocraft_retries_exact_first_when_exact_input_borrows_tag_member_catalyst
     assert !p_miss.ok && p_miss.err_code == CRAFT_ERR_MISSING
     assert CraftPlan.missing_of(p_miss, item_a) == 2i64
 }
+
+test "autocraft_promotes_only_blocked_exact_input_for_mixed_catalyst_ordering" {
+    let item_a: u64 = 10u64
+    let item_b: u64 = 20u64
+    let item_c: u64 = 30u64
+    let item_d: u64 = 40u64
+    let item_e: u64 = 50u64
+    let item_f: u64 = 60u64
+    let target: u64 = 70u64
+    let target_nested: u64 = 71u64
+    let target_sep: u64 = 72u64
+    let tag_a: u64 = 100u64
+    let tag_d: u64 = 101u64
+
+    let tags: TagStore = TagStore.new()
+    TagStore.add_member(mut tags, tag_a, item_a)
+    TagStore.add_member(mut tags, tag_d, item_d)
+    TagStore.build(mut tags)
+
+    let idx: RecipeIndex = RecipeIndex.new()
+    // B consumes C and borrows A as a reusable catalyst.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 1u32, RecipeKind.Shapeless,
+        [Ingredient.item(item_c, 1i64), Ingredient.catalyst(item_a, 1i64)],
+        [Output.guaranteed(item_b, 1i64)],
+        "make_b",
+    )
+    // D consumes F and borrows E as a reusable catalyst.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 2u32, RecipeKind.Shapeless,
+        [Ingredient.item(item_f, 1i64), Ingredient.catalyst(item_e, 1i64)],
+        [Output.guaranteed(item_d, 1i64)],
+        "make_d",
+    )
+    // Target inputs: [#A, B, #D, E]. Only B must move ahead of #A; E must stay after #D.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 3u32, RecipeKind.Shapeless,
+        [
+            Ingredient.tag(tag_a, 1i64),
+            Ingredient.item(item_b, 1i64),
+            Ingredient.tag(tag_d, 1i64),
+            Ingredient.item(item_e, 1i64),
+        ],
+        [Output.guaranteed(target, 1i64)],
+        "make_target",
+    )
+    // Non-adjacent competing tag: [#A, #D, B, E]. B moves ahead of #A while E stays after #D.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 4u32, RecipeKind.Shapeless,
+        [
+            Ingredient.tag(tag_a, 1i64),
+            Ingredient.tag(tag_d, 1i64),
+            Ingredient.item(item_b, 1i64),
+            Ingredient.item(item_e, 1i64),
+        ],
+        [Output.guaranteed(target_sep, 1i64)],
+        "make_target_sep",
+    )
+    // Nested wrapper around target.
+    let _: u32 = RecipeIndex.add_simple(
+        mut idx, 5u32, RecipeKind.Shapeless,
+        [Ingredient.item(target, 1i64)],
+        [Output.guaranteed(target_nested, 1i64)],
+        "make_nested",
+    )
+    RecipeIndex.build(mut idx)
+
+    let stock: [(u64, i64); 4] = [(item_a, 1i64), (item_c, 1i64), (item_e, 1i64), (item_f, 1i64)]
+    let solver: AutocraftSolver = AutocraftSolver.default()
+
+    let p: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, target, 1i64)
+    assert p.ok
+    assert p.steps.len() == 3u64
+    assert CraftPlan.reserved_of(p, item_a) == 1i64
+    assert CraftPlan.reserved_of(p, item_c) == 1i64
+    assert CraftPlan.reserved_of(p, item_e) == 1i64
+    assert CraftPlan.reserved_of(p, item_f) == 1i64
+    let task: CraftTask = CraftTask.from_plan(p, target, 1i64)
+    assert CraftTask.start(mut task)
+    let disp: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert CraftTask.step(mut task, idx, mut disp) == 3u32
+    assert task.state == TaskState.Completed
+    assert find_item_count(CraftTask.take_outputs(mut task).view_of(), target) == 1i64
+
+    let p_sep: CraftPlan = AutocraftSolver.plan(solver, idx, tags, stock, target_sep, 1i64)
+    assert p_sep.ok && p_sep.steps.len() == 3u64
+
+    let p_nested: CraftPlan = AutocraftSolver.plan_craft(solver, idx, tags, stock, target_nested, 1i64)
+    assert p_nested.ok && p_nested.steps.len() == 4u64
+
+    // Missing E still fails cleanly with CRAFT_ERR_MISSING.
+    let p_miss: CraftPlan = AutocraftSolver.plan(
+        solver, idx, tags, [(item_a, 1i64), (item_c, 1i64), (item_f, 1i64)], target, 1i64,
+    )
+    assert !p_miss.ok && p_miss.err_code == CRAFT_ERR_MISSING
+
+    // Deep chain of unrelated tag+exact recipes with a missing leaf must not explode retries.
+    let dtags: TagStore = TagStore.new()
+    let didx: RecipeIndex = RecipeIndex.new()
+    let dstock: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    let depth: u64 = 18u64
+    let di: u64 = 0u64
+    while di < depth {
+        let leaf_t: u64 = 1000u64 + di
+        let tag_i: u64 = 2000u64 + di
+        let node_i: u64 = 3000u64 + di
+        let child_i: u64 = 3000u64 + di + 1u64
+        TagStore.add_member(mut dtags, tag_i, leaf_t)
+        dstock.push((leaf_t, 1i64))
+        let _: u32 = RecipeIndex.add_simple(
+            mut didx, (100u64 + di).to_u32(), RecipeKind.Shapeless,
+            [Ingredient.tag(tag_i, 1i64), Ingredient.item(child_i, 1i64)],
+            [Output.guaranteed(node_i, 1i64)],
+            "chain",
+        )
+        di += 1u64
+    }
+    TagStore.build(mut dtags)
+    RecipeIndex.build(mut didx)
+    let p_chain: CraftPlan = AutocraftSolver.plan(
+        solver, didx, dtags, dstock.view_of(), 3000u64, 1i64,
+    )
+    assert !p_chain.ok && p_chain.err_code == CRAFT_ERR_MISSING
+    assert p_chain.nodes_visited < 1000u32
+}

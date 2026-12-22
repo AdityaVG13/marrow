@@ -1870,21 +1870,121 @@ priv fn cap_remove_empty_dir_quiet(dir: str) needs { std.sys.Fs } {
     }
 }
 
-priv fn cap_wait_record_drain(
-    ci: ControlInfo,
-    expected_file: str,
-) needs { std.sys.Clock, std.sys.Fs, sys.SysC } {
-    let status_req: LocalHttpRequest = LocalHttpRequest {
-        port: ci.port,
-        token: ci.token.clone(),
-        method: "GET",
-        path: "/record/status",
-        body: "",
+priv service CapControlHttp {
+    fn send(method: str, path: str, body: str, max_resp: u64, timeout_ms: u32) -> Result<HttpResp, str>
+}
+
+priv layer CapSysControlHttp(port: u32, token: str): CapControlHttp needs { sys.SysC } {
+    fn send(method: str, path: str, body: str, max_resp: u64, timeout_ms: u32) -> Result<HttpResp, str> {
+        http_local_request_strict(
+            LocalHttpRequest {
+                port: port,
+                token: token.clone(),
+                method: method.clone(),
+                path: path.clone(),
+                body: body.clone(),
+            },
+            max_resp,
+            timeout_ms,
+        )
     }
+}
+
+priv fn cap_path_is_route(path: str, route: str) -> bool {
+    path == route || (path.len() > route.len() && path.starts_with(route) && path.byte(route.len()) == '?')
+}
+
+priv fn cap_is_json_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn cap_prepare_record_start_body(body_json: str, record_out: str) -> Result<str, str> {
+    let blen: u64 = body_json.len()
+    let start: u64 = 0u64
+    while start < blen && cap_is_json_ws(body_json.byte(start)) {
+        start += 1u64
+    }
+    let end: u64 = blen
+    while end > start && cap_is_json_ws(body_json.byte(end - 1u64)) {
+        end -= 1u64
+    }
+    if start == end {
+        return .Ok(substitute_raw_out_placeholder("", record_out))
+    }
+    let trimmed: str = body_json[start..end].clone()
+    let chk: std.json.Cursor = std.json.Cursor.new(trimmed)
+    let valid_obj: bool = try {
+        if chk.kind()? != .Object {
+            false
+        } else {
+            chk.skip_value()?
+            chk.at_end()
+        }
+    } catch {
+        std.json.Bad { .. } => return .Err("malformed JSON body"),
+    }
+    if !valid_obj {
+        return .Err("body must be a single JSON object")
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(trimmed.len() + record_out.len() + 32u64)
+    out.push_byte('{')
+    let wrote_any: bool = false
+    let it: std.json.Cursor = std.json.Cursor.new(trimmed)
+    let built: Result<(), str> = try {
+        while true {
+            let .Some(fld) = it.next_field()? else { break }
+            if fld.key_eq("out_path") || fld.key_eq("path") {
+                let vk: std.json.Kind = fld.value.kind()?
+                if vk != .Str && vk != .Null {
+                    return .Err("field 'out_path'/'path' must be a string or null")
+                }
+            } else {
+                if wrote_any {
+                    out.push_byte(',')
+                }
+                if fld.key_eq("codec") {
+                    let is_mp4: bool = fld.value.kind()? == .Str && fld.value.as_str()? == "mp4"
+                    out.push_str("\"codec\":")
+                    if is_mp4 {
+                        out.push_str("\"mp4\"")
+                    } else {
+                        out.push_bytes(fld.value.raw()?)
+                    }
+                } else {
+                    out.push_byte('"')
+                    out.push_bytes(fld.key_raw)
+                    out.push_str("\":")
+                    out.push_bytes(fld.value.raw()?)
+                }
+                wrote_any = true
+            }
+        }
+        .Ok(())
+    } catch {
+        std.json.Bad { .. } => .Err("malformed JSON body"),
+    }
+    match built {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    if wrote_any {
+        out.push_byte(',')
+    }
+    out.push_str("\"out_path\":")
+    json_push_str(mut out, record_out)
+    out.push_byte('}')
+    .Ok(bytes_to_str_lossy(out))
+}
+
+priv fn cap_wait_record_drain(
+    expected_file: str,
+) needs { std.sys.Clock, std.sys.Fs, CapControlHttp } {
     let attempt: u64 = 0u64
     while attempt < 40u64 {
-        let resp_res: Result<HttpResp, str> = http_local_request_strict(
-            status_req,
+        let resp_res: Result<HttpResp, str> = CapControlHttp.send(
+            "GET",
+            "/record/status",
+            "",
             CAPTURE_TEXT_MAX_RESP,
             5000u32,
         )
@@ -1912,15 +2012,11 @@ priv fn cap_wait_record_drain(
     }
 }
 
-priv fn cap_best_effort_stop_record(ci: ControlInfo) needs { sys.SysC } {
-    let _ = http_local_request_strict(
-        LocalHttpRequest {
-            port: ci.port,
-            token: ci.token.clone(),
-            method: "POST",
-            path: "/record/stop",
-            body: "{}",
-        },
+priv fn cap_best_effort_stop_record() needs { CapControlHttp } {
+    let _ = CapControlHttp.send(
+        "POST",
+        "/record/stop",
+        "{}",
         CAPTURE_TEXT_MAX_RESP,
         5000u32,
     )
@@ -1945,6 +2041,20 @@ priv fn cap_execute_entry(
     ffmpeg_bin: str,
     audio_path: str,
 ) -> Result<CaptureManifestItem, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, sys.SysC } {
+    provide { CapSysControlHttp(ci.port, ci.token.clone()) } {
+        cap_execute_entry_with(game_dir, entry, out_dir, encode_web, keep_raw, ffmpeg_bin, audio_path)
+    }
+}
+
+priv fn cap_execute_entry_with(
+    game_dir: str,
+    entry: CaptureEntry,
+    out_dir: str,
+    encode_web: bool,
+    keep_raw: bool,
+    ffmpeg_bin: str,
+    audio_path: str,
+) -> Result<CaptureManifestItem, str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, CapControlHttp } {
     let web_out: str = capture_target_path(entry, out_dir)
     let raw_out: str = capture_raw_path(entry, out_dir, encode_web)
     let parent: str = pparent(raw_out)
@@ -1974,13 +2084,6 @@ priv fn cap_execute_entry(
     let rec_stopped: bool = false
     let saved_raw: bool = false
     let poster_raw: str = ""
-    let step_req: LocalHttpRequest = LocalHttpRequest {
-        port: ci.port,
-        token: ci.token.clone(),
-        method: "",
-        path: "",
-        body: "",
-    }
 
     let si: u64 = 0u64
     while si < entry.steps.len() {
@@ -1989,15 +2092,24 @@ priv fn cap_execute_entry(
         let save_role: str = entry.steps[si].save.clone()
         let is_shot: bool = method == "GET" && path.starts_with("/screenshot")
         let is_wait: bool = method == "POST" && path == "/wait"
-        let is_rec_start: bool = method == "POST" && path == "/record/start"
-        let is_rec_stop: bool = method == "POST" && path == "/record/stop"
+        let is_rec_start: bool = method == "POST" && cap_path_is_route(path, "/record/start")
+        let is_rec_stop: bool = method == "POST" && cap_path_is_route(path, "/record/stop")
 
         let body: str = if is_rec_start {
-            let sub_body: str = substitute_raw_out_placeholder(entry.steps[si].body_json, record_out)
+            let stage_out: str = if entry.kind == CaptureKind.Video { record_out } else { "" }
+            let prepared: str = match cap_prepare_record_start_body(entry.steps[si].body_json, stage_out) {
+                .Ok { value } => move value,
+                .Err { error } => {
+                    if rec_started && !rec_stopped {
+                        cap_best_effort_stop_record()
+                    }
+                    return .Err("step ${si + 1u64} (${method} ${path}) invalid body: ${error}")
+                },
+            }
             if is_mvid_path(raw_out) {
-                ensure_mvid_codec_json(sub_body)
+                ensure_mvid_codec_json(prepared)
             } else {
-                move sub_body
+                move prepared
             }
         } else {
             entry.steps[si].body_json.clone()
@@ -2011,14 +2123,11 @@ priv fn cap_execute_entry(
             CAPTURE_DEFAULT_TIMEOUT_MS
         }
 
-        step_req.method = method.clone()
-        step_req.path = path.clone()
-        step_req.body = move body
-        let resp: HttpResp = match http_local_request_strict(step_req, max_resp, timeout_ms) {
+        let resp: HttpResp = match CapControlHttp.send(method, path, body, max_resp, timeout_ms) {
             .Ok { value } => move value,
             .Err { error } => {
                 if rec_started && !rec_stopped {
-                    cap_best_effort_stop_record(ci)
+                    cap_best_effort_stop_record()
                 }
                 return .Err("step ${si + 1u64} (${method} ${path}) failed: ${error}")
             },
@@ -2026,7 +2135,7 @@ priv fn cap_execute_entry(
 
         if resp.status < 200u32 || resp.status >= 300u32 {
             if rec_started && !rec_stopped {
-                cap_best_effort_stop_record(ci)
+                cap_best_effort_stop_record()
             }
             let msg: str = slice_to_str_lossy(resp.body.view_of())
             return .Err("step ${si + 1u64} (${method} ${path}) HTTP ${resp.status}: ${msg}")
@@ -2046,9 +2155,9 @@ priv fn cap_execute_entry(
             let is_video: bool = entry.kind == CaptureKind.Video
             if state == "draining" || state == "recording" || (is_video && (!fs_exists(staged_video) || fs_file_size(staged_video) == 0u64)) {
                 if is_video {
-                    cap_wait_record_drain(ci, staged_video)
+                    cap_wait_record_drain(staged_video)
                 } else {
-                    cap_wait_record_drain(ci, "")
+                    cap_wait_record_drain("")
                 }
             }
         } else if is_shot {
@@ -2056,7 +2165,7 @@ priv fn cap_execute_entry(
                 let pp: str = cap_poster_path(entry, out_dir, encode_web)
                 if !fs_write_bytes(pp, resp.body.view_of()) {
                     if rec_started && !rec_stopped {
-                        cap_best_effort_stop_record(ci)
+                        cap_best_effort_stop_record()
                     }
                     return .Err("failed to write poster PNG '${pp}'")
                 }
@@ -2064,7 +2173,7 @@ priv fn cap_execute_entry(
             } else if save_role == "raw" || (save_role.len() == 0u64 && entry.kind == CaptureKind.Image) {
                 if !fs_write_bytes(raw_out, resp.body.view_of()) {
                     if rec_started && !rec_stopped {
-                        cap_best_effort_stop_record(ci)
+                        cap_best_effort_stop_record()
                     }
                     return .Err("failed to write raw PNG '${raw_out}'")
                 }
@@ -2075,9 +2184,9 @@ priv fn cap_execute_entry(
     }
 
     if rec_started && !rec_stopped {
-        cap_best_effort_stop_record(ci)
+        cap_best_effort_stop_record()
         if entry.kind == CaptureKind.Video {
-            cap_wait_record_drain(ci, staged_video)
+            cap_wait_record_drain(staged_video)
         }
     }
 
@@ -3106,5 +3215,250 @@ test "cmd_capture_encode_web_uses_unique_scratch_and_keeps_other_jobs_temp" {
         assert p1 != sentinel_webm
         assert p2 != sentinel_webm
         assert fs_read_text(sentinel_webm) == .Some("other-job-webm")
+    }
+}
+
+priv struct CapRecMockState {
+    pub captures_dir: str
+    pub start_out_paths: Vec<str>
+    pub write_payload: str
+    pub fail_wait: bool
+    pub now_ns: u64
+}
+
+priv layer CapRecMockClock(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>): std.sys.Clock {
+    fn now() -> u64 {
+        std.sync.Shared.with_mutex(st) { mut s => s.now_ns }
+    }
+    fn wall() -> std.time.Timestamp {
+        std.time.Timestamp { ns: 0i64 }
+    }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0i64 }
+    fn sleep(d: std.time.Duration) {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if d.ns > 0i64 {
+                s.now_ns = std.u64.saturating_add(s.now_ns, d.ns.to_u64())
+            }
+        }
+    }
+}
+
+priv fn cap_mock_json_resp(status: u32, text: str) -> Result<HttpResp, str> {
+    let raw: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        out.push(raw[i])
+        i += 1u64
+    }
+    .Ok(HttpResp { status: status, body: move out })
+}
+
+priv layer CapRecMockHttp(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>): CapControlHttp needs { std.sys.Fs } {
+    fn send(method: str, path: str, body: str, _max_resp: u64, _timeout_ms: u32) -> Result<HttpResp, str> {
+        if method == "POST" && cap_path_is_route(path, "/record/start") {
+            let cur: std.json.Cursor = std.json.Cursor.new(body)
+            let out_p: str = try {
+                match cur.opt_str("out_path")? {
+                    .Some(v) => move v,
+                    .None => cur.str_or("path", "")?,
+                }
+            } catch {
+                std.json.Bad { .. } => return cap_mock_json_resp(400u32, "{\"error\":\"bad_record\"}"),
+            }
+            let (caps_dir, payload): (str, str) = std.sync.Shared.with_mutex(st) { mut s =>
+                s.start_out_paths.push(out_p.clone())
+                (s.captures_dir.clone(), s.write_payload.clone())
+            }
+            if !cap_is_safe_confined_rel_path(out_p) {
+                return cap_mock_json_resp(400u32, "{\"error\":\"bad_record\"}")
+            }
+            if payload.len() > 0u64 {
+                let _ = fs_write_text(pjoin(caps_dir, out_p), payload)
+            }
+            return cap_mock_json_resp(200u32, "{\"recording\":true,\"state\":\"recording\"}")
+        }
+        if method == "POST" && path == "/wait" {
+            let should_fail: bool = std.sync.Shared.with_mutex(st) { mut s => s.fail_wait }
+            if should_fail {
+                return cap_mock_json_resp(500u32, "{\"error\":\"wait_failed\"}")
+            }
+            return cap_mock_json_resp(200u32, "{\"ok\":true}")
+        }
+        if method == "POST" && cap_path_is_route(path, "/record/stop") {
+            return cap_mock_json_resp(200u32, "{\"recording\":false,\"state\":\"idle\"}")
+        }
+        if method == "GET" && path == "/record/status" {
+            return cap_mock_json_resp(200u32, "{\"recording\":false,\"state\":\"idle\"}")
+        }
+        cap_mock_json_resp(200u32, "{}")
+    }
+}
+
+priv fn cap_mock_take_paths(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex(st) { mut s => std.mem.take(mut s.start_out_paths) }
+}
+
+priv fn cap_mock_set_fail_wait(st: std.sync.Shared<std.sync.Mutex<CapRecMockState>>, fail_wait: bool) {
+    std.sync.Shared.with_mutex(st) { mut s => s.fail_wait = fail_wait }
+}
+
+test "cmd_capture_record_start_forces_staged_out_path_and_blocks_bypass" {
+    // Unit checks for cap_prepare_record_start_body and route matching.
+    assert cap_path_is_route("/record/start", "/record/start")
+    assert cap_path_is_route("/record/start?x=1", "/record/start")
+    assert !cap_path_is_route("/record/starter", "/record/start")
+    assert !cap_path_is_route("/record/stop", "/record/start")
+
+    let staged: str = "demo-one-tmp-1-0000000000000001.mvid"
+    assert cap_prepare_record_start_body("{\"out_path\":\"demo-one.mvid\",\"fps\":30}", staged)
+        == .Ok("{\"fps\":30,\"out_path\":\"${staged}\"}")
+    assert cap_prepare_record_start_body("{\"path\":\"demo-one.mvid\",\"fps\":30}", staged)
+        == .Ok("{\"fps\":30,\"out_path\":\"${staged}\"}")
+    assert cap_prepare_record_start_body("{\"\\u006fut_path\":\"demo-one.mvid\",\"out_path\":\"$$RAW_OUT\"}", staged)
+        == .Ok("{\"out_path\":\"${staged}\"}")
+    assert cap_prepare_record_start_body("{\"fps\":30}", staged)
+        == .Ok("{\"fps\":30,\"out_path\":\"${staged}\"}")
+    assert cap_prepare_record_start_body("{\"out_path\":\"demo-one.mvid\"}", "")
+        == .Ok("{\"out_path\":\"\"}")
+    match cap_prepare_record_start_body("{\"out_path\":null,\"\\u0063odec\" : \"mp4\"}", staged) {
+        .Ok { value } => assert ensure_mvid_codec_json(value) == "{\"codec\":\"mvid\",\"out_path\":\"${staged}\"}",
+        .Err { .. } => assert false,
+    }
+    match cap_prepare_record_start_body("   ", staged) {
+        .Ok { value } => assert value.contains("\"out_path\":\"${staged}\""),
+        .Err { .. } => assert false,
+    }
+    assert cap_prepare_record_start_body("{\"out_path\":123}", staged) is .Err
+    assert cap_prepare_record_start_body("{\"path\":true}", staged) is .Err
+    assert cap_prepare_record_start_body("[]", staged) is .Err
+    assert cap_prepare_record_start_body("{bad", staged) is .Err
+    assert cap_prepare_record_start_body("{\"fps\":60} junk", staged) is .Err
+
+    // End-to-end execution: a literal out_path, path alias, escaped key, or query string must
+    // still record to the unique staged file and never overwrite an existing file before success.
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let (pid, seed) = std.sys.Fs.temp_seed("cmd-capture-stage")
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-cap-stage-${pid}-${seed}")
+        fs_remove_tree_quiet(base)
+        defer fs_remove_tree_quiet(base)
+
+        let game_dir: str = pjoin(base, "game")
+        let captures_dir: str = pjoin(pjoin(game_dir, ".marrow"), "captures")
+        assert fs_mkdir_all(captures_dir)
+        let existing: str = pjoin(captures_dir, "demo-one.mvid")
+        assert fs_write_text(existing, "original-demo-one")
+
+        let st = std.sync.Shared.new_mutex<CapRecMockState>(CapRecMockState {
+            captures_dir: captures_dir.clone()
+            start_out_paths: Vec.new<str>()
+            write_payload: "new-staged-bytes"
+            fail_wait: true
+            now_ns: 0u64
+        })
+        defer std.sync.Shared.release_mutex(move st)
+
+        let cases: [(str, str); 4] = [
+            ("/record/start", "{\"out_path\":\"demo-one.mvid\"}"),
+            ("/record/start", "{\"path\":\"demo-one.mvid\"}"),
+            ("/record/start", "{\"\\u006fut_path\":\"demo-one.mvid\"}"),
+            ("/record/start?debug=1", "{\"out_path\":\"demo-one.mvid\"}"),
+        ]
+        for (req_path, req_body) in cases {
+            let entry: CaptureEntry = CaptureEntry {
+                slug: "demo",
+                id: "one",
+                demo_index: 1u32,
+                mode: "single",
+                pane: "single",
+                kind: CaptureKind.Video,
+                seed: 1u64,
+                out_rel: "site/public/media/docs/demo-one.webm",
+                target_path: "",
+                requires_tier: CaptureRequires.VideoRecord,
+                label: "Demo one",
+                note: "",
+                steps: [
+                    CaptureStep { method: "POST", path: req_path.clone(), body_json: req_body.clone(), save: "", timeout_ms: 1000u32 },
+                    CaptureStep { method: "POST", path: "/wait", body_json: "{\"frames\":1}", save: "", timeout_ms: 1000u32 },
+                    CaptureStep { method: "POST", path: "/record/stop", body_json: "{}", save: "", timeout_ms: 1000u32 },
+                ],
+            }
+            let res: Result<CaptureManifestItem, str> = provide {
+                CapRecMockClock(st),
+                CapRecMockHttp(st),
+            } {
+                cap_execute_entry_with(game_dir, entry, captures_dir, false, false, "", "")
+            }
+            assert res is .Err
+            let sent: Vec<str> = cap_mock_take_paths(st)
+            assert sent.len() == 1u64
+            assert sent[0u64] != "demo-one.mvid"
+            assert sent[0u64].starts_with("demo-one-tmp-")
+            assert fs_read_text(existing) == .Some("original-demo-one")
+            assert fs_list_sorted_names(captures_dir).len() == 1u64
+        }
+
+        // Malformed /record/start body is rejected before any HTTP request is sent.
+        let bad_entry: CaptureEntry = CaptureEntry {
+            slug: "demo",
+            id: "one",
+            demo_index: 1u32,
+            mode: "single",
+            pane: "single",
+            kind: CaptureKind.Video,
+            seed: 1u64,
+            out_rel: "site/public/media/docs/demo-one.webm",
+            target_path: "",
+            requires_tier: CaptureRequires.VideoRecord,
+            label: "Demo one",
+            note: "",
+            steps: [
+                CaptureStep { method: "POST", path: "/record/start", body_json: "{\"out_path\":42}", save: "", timeout_ms: 1000u32 },
+            ],
+        }
+        let bad_res: Result<CaptureManifestItem, str> = provide {
+            CapRecMockClock(st),
+            CapRecMockHttp(st),
+        } {
+            cap_execute_entry_with(game_dir, bad_entry, captures_dir, false, false, "", "")
+        }
+        assert bad_res is .Err
+        assert cap_mock_take_paths(st).len() == 0u64
+        assert fs_read_text(existing) == .Some("original-demo-one")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
+
+        // Once the recording completes cleanly, the staged file replaces demo-one.mvid.
+        cap_mock_set_fail_wait(st, false)
+        let ok_entry: CaptureEntry = CaptureEntry {
+            slug: "demo",
+            id: "one",
+            demo_index: 1u32,
+            mode: "single",
+            pane: "single",
+            kind: CaptureKind.Video,
+            seed: 1u64,
+            out_rel: "site/public/media/docs/demo-one.webm",
+            target_path: "",
+            requires_tier: CaptureRequires.VideoRecord,
+            label: "Demo one",
+            note: "",
+            steps: [
+                CaptureStep { method: "POST", path: "/record/start", body_json: "{\"out_path\":\"demo-one.mvid\"}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/wait", body_json: "{\"frames\":1}", save: "", timeout_ms: 1000u32 },
+                CaptureStep { method: "POST", path: "/record/stop", body_json: "{}", save: "", timeout_ms: 1000u32 },
+            ],
+        }
+        let ok_res: Result<CaptureManifestItem, str> = provide {
+            CapRecMockClock(st),
+            CapRecMockHttp(st),
+        } {
+            cap_execute_entry_with(game_dir, ok_entry, captures_dir, false, false, "", "")
+        }
+        assert ok_res is .Ok
+        let ok_sent: Vec<str> = cap_mock_take_paths(st)
+        assert ok_sent.len() == 1u64 && ok_sent[0u64] != "demo-one.mvid"
+        assert fs_read_text(existing) == .Some("new-staged-bytes")
+        assert fs_list_sorted_names(captures_dir).len() == 1u64
     }
 }

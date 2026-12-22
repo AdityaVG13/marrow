@@ -25,6 +25,17 @@ pub const RS_INTERFACE_PORT_FLUID_CAP: i64 = 64i64 * resource.FLUID_UNITS_PER_BU
 /// Maximum vanilla inventory slots scanned during `storage_transfer` fallback (double chest).
 pub const RS_PORTBUS_VANILLA_SCAN_SLOTS: u16 = 54u16
 
+/// Top-level `MTLV` tag reserved for persisted non-canonical `PortBus` raw stock identities.
+/// Payload layout: `u32` LE entry count followed by `count` packed `29`-byte records in FIFO order.
+pub const RS_MTLV_TAG_PORTBUS_RAW_STOCK: u16 = 28u16
+
+/// Encoded byte width of one persisted `PortBus` raw wire stock record:
+/// `key_bits: u64`, `raw_hash: u64`, `raw_meta: u32`, `amount: i64` (all LE), and `domain: u8`.
+pub const RS_PORTBUS_RAW_STOCK_ENTRY_BYTES: u64 = 29u64
+
+/// Maximum number of persisted `PortBus` raw wire stock records accepted by encode and decode.
+pub const RS_PORTBUS_RAW_STOCK_MAX_ENTRIES: u64 = 65_536u64
+
 priv const RPB_KIND_CONTROLLER: u8 = 1u8
 priv const RPB_KIND_INTERFACE: u8 = 2u8
 priv const RPB_NO_SLOT: u8 = 0xFFu8
@@ -239,6 +250,11 @@ pub fn RsPortBusSync.registered_count(sync: RsPortBusSync) -> u64 {
     sync.registered.len()
 }
 
+/// Returns the number of non-canonical raw wire stock entries currently tracked by `sync`.
+pub fn RsPortBusSync.raw_stock_count(sync: RsPortBusSync) -> u64 {
+    sync.raw_stock.len()
+}
+
 /// Summary counters produced by one `rs_step_portbus_io` tick.
 @derive(Eq)
 pub struct RsPortBusTickStats {
@@ -383,6 +399,112 @@ priv fn rpb_wire_for_insert(key: resource.ResourceKey, pv: marrow.PortView) -> (
 
 priv fn rpb_is_raw_wire(key: resource.ResourceKey, raw_hash: u64, raw_meta: u32) -> bool {
     raw_hash != 0u64 && (raw_hash != key.bits || raw_meta != resource.key_meta_hash(key))
+}
+
+priv fn rpb_raw_stock_entry_valid(e: RsRawWireStock) -> bool {
+    if e.amount <= 0i64 || rpb_canonical_kind_for_domain(e.domain).is_none() {
+        return false
+    }
+    let key: resource.ResourceKey = resource.key_from_bits(e.key_bits)
+    if !resource.key_is_valid(key) || !rpb_is_raw_wire(key, e.raw_hash, e.raw_meta) {
+        return false
+    }
+    rpb_key_from_port_domain(e.raw_hash, e.raw_meta, e.domain) == .Some(key)
+}
+
+/// Encodes all valid non-canonical `PortBus` raw stock records from `sync` in FIFO order for
+/// persistence under `RS_MTLV_TAG_PORTBUS_RAW_STOCK`.
+///
+/// Returns an empty `Vec<u8>` when `sync` tracks no valid raw stock records. Fails with
+/// `save.SaveError.TooLarge` if more than `RS_PORTBUS_RAW_STOCK_MAX_ENTRIES` records exist.
+pub fn rs_encode_portbus_raw_stock(sync: RsPortBusSync) -> Vec<u8> fails { save.SaveError } {
+    let valid_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < sync.raw_stock.len() {
+        if rpb_raw_stock_entry_valid(sync.raw_stock[i]) {
+            valid_count += 1u64
+        }
+        i += 1u64
+    }
+    if valid_count == 0u64 {
+        return Vec.new<u8>()
+    }
+    if valid_count > RS_PORTBUS_RAW_STOCK_MAX_ENTRIES {
+        fail save.SaveError.TooLarge
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(4u64 + valid_count * RS_PORTBUS_RAW_STOCK_ENTRY_BYTES, 0u8)
+    wire.put_u32_le(mut buf.view_of_mut(), 0u64, valid_count.to_u32())
+    let out_i: u64 = 0u64
+    i = 0u64
+    while i < sync.raw_stock.len() {
+        let e: RsRawWireStock = sync.raw_stock[i]
+        if rpb_raw_stock_entry_valid(e) {
+            let off: u64 = 4u64 + out_i * RS_PORTBUS_RAW_STOCK_ENTRY_BYTES
+            wire.put_u64_le(mut buf.view_of_mut(), off, e.key_bits)
+            wire.put_u64_le(mut buf.view_of_mut(), off + 8u64, e.raw_hash)
+            wire.put_u32_le(mut buf.view_of_mut(), off + 16u64, e.raw_meta)
+            wire.put_i64_le(mut buf.view_of_mut(), off + 20u64, e.amount)
+            buf[off + 28u64] = e.domain
+            out_i += 1u64
+        }
+        i += 1u64
+    }
+    buf
+}
+
+/// Validates and decodes an `RS_MTLV_TAG_PORTBUS_RAW_STOCK` payload produced by
+/// `rs_encode_portbus_raw_stock`, replacing `sync`'s tracked raw stock only after every record
+/// validates. Returns the number of decoded records.
+///
+/// Fails with `save.SaveError.BadHeader` on truncated input, trailing bytes, counts above
+/// `RS_PORTBUS_RAW_STOCK_MAX_ENTRIES`, non-positive counts, invalid domains or keys, canonical
+/// (non-raw) entries, or hash-to-key mismatches, and `save.SaveError.DuplicateKey` on duplicate
+/// `(domain, raw_hash, raw_meta)` identities.
+pub fn rs_decode_portbus_raw_stock(raw: [u8], mut sync: RsPortBusSync) -> u32 fails { save.SaveError } {
+    if raw.len() < 4u64 {
+        fail save.SaveError.BadHeader
+    }
+    let count: u64 = wire.get_u32_le(raw, 0u64).to_u64()
+    if count > RS_PORTBUS_RAW_STOCK_MAX_ENTRIES || raw.len() != 4u64 + count * RS_PORTBUS_RAW_STOCK_ENTRY_BYTES {
+        fail save.SaveError.BadHeader
+    }
+    let decoded: Vec<RsRawWireStock> = Vec.with_capacity<RsRawWireStock>(count)
+    let by_hash: Map<u64, u64> = Map.new<u64, u64>()
+    let next_same: Vec<u64> = Vec.with_capacity<u64>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let off: u64 = 4u64 + i * RS_PORTBUS_RAW_STOCK_ENTRY_BYTES
+        let e: RsRawWireStock = RsRawWireStock {
+            key_bits: wire.get_u64_le(raw, off)
+            raw_hash: wire.get_u64_le(raw, off + 8u64)
+            raw_meta: wire.get_u32_le(raw, off + 16u64)
+            amount: wire.get_i64_le(raw, off + 20u64)
+            domain: raw[off + 28u64]
+        }
+        if !rpb_raw_stock_entry_valid(e) {
+            fail save.SaveError.BadHeader
+        }
+        let prev_head: u64 = match by_hash.get_cloned(e.raw_hash) {
+            .Some(head) => {
+                let cur: u64 = head
+                while cur != std.u64.MAX {
+                    let prev: RsRawWireStock = decoded[cur]
+                    if prev.domain == e.domain && prev.raw_meta == e.raw_meta {
+                        fail save.SaveError.DuplicateKey
+                    }
+                    cur = next_same[cur]
+                }
+                head
+            },
+            .None => std.u64.MAX,
+        }
+        decoded.push(e)
+        next_same.push(prev_head)
+        by_hash.insert(e.raw_hash, i)
+        i += 1u64
+    }
+    sync.raw_stock = move decoded
+    count.to_u32()
 }
 
 priv fn rpb_raw_stock_remove_at(mut sync: RsPortBusSync, idx: u64) {

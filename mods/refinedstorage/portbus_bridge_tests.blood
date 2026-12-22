@@ -1511,3 +1511,201 @@ test "portbus_bridge_raw_hash_preserved_on_empty_export_interface_and_collisions
     }
     assert storage.StorageNetwork.get(w5.storage, ffolded_key) == bkt
 }
+
+test "portbus_bridge_raw_stock_codec_roundtrip_fifo_and_validation" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // Empty sync encodes to an empty payload; decoding an explicit 0-count tag clears prior entries.
+    let empty_sync: RsPortBusSync = RsPortBusSync.new()
+    assert RsPortBusSync.raw_stock_count(empty_sync) == 0u64
+    let empty_bytes: Vec<u8> = rs_encode_portbus_raw_stock(empty_sync)?
+    assert empty_bytes.len() == 0u64
+
+    // Two distinct colliding 64-bit hashes; import in reverse numeric order (h_hi then h_lo)
+    // plus a fluid with non-zero metadata to verify FIFO order, metadata, domain, and counts.
+    let h_lo: u64 = 0xB2E6_3AF1_F35C_62B1u64
+    let h_hi: u64 = 0xD2E6_3AF1_F35C_62B1u64
+    let .Some(item_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, h_lo),
+        0u32,
+    ) else {
+        assert false
+        return
+    }
+    assert content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, h_hi),
+        0u32,
+    ) == .Some(item_bits)
+    let item_key: resource.ResourceKey = resource.key_from_bits(item_bits)
+
+    let fh: u64 = 0xE2E6_3AF1_F35C_62B1u64
+    let .Some(fluid_bits) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_FLUID, fh),
+        19u32,
+    ) else {
+        assert false
+        return
+    }
+    let fluid_key: resource.ResourceKey = resource.key_from_bits(fluid_bits)
+    let bkt: i64 = resource.FLUID_UNITS_PER_BUCKET
+
+    let up_fast: UpgradeSet = UpgradeSet.empty()
+    up_fast.stack = true
+    up_fast.speed = 4u8
+
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 16i64 * bkt)
+    let imp_hi: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 0i32, 64i32, 70i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, imp_hi, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w, imp_hi, up_fast)
+    let imp_lo: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 0i32, 64i32, 71i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, imp_lo, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w, imp_lo, up_fast)
+    let imp_fl: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 0i32, 64i32, 72i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, imp_fl, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w, imp_fl, up_fast)
+
+    let k_hi: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 70i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_lo: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 71i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_fl: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 72i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, k_hi, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h_hi, 0u32, 2i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_lo, SLOT_EIO, marrow.PORT_ACCESS_BOTH, h_lo, 0u32, 3i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_fl, SLOT_MEK, marrow.PORT_ACCESS_BOTH, fh, 19u32, bkt, 8i64 * bkt, 0u32)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert RsPortBusSync.raw_stock_count(sync) == 3u64
+    assert storage.StorageNetwork.get(w.storage, item_key) == 5i64
+    assert storage.StorageNetwork.get(w.storage, fluid_key) == bkt
+
+    // Encode both the world state and the raw stock tag, then reload into fresh state.
+    let saved_world: Vec<u8> = RsWorld.encode_state(w)
+    let saved_raw: Vec<u8> = rs_encode_portbus_raw_stock(sync)?
+    assert saved_raw.len() == 4u64 + 3u64 * RS_PORTBUS_RAW_STOCK_ENTRY_BYTES
+
+    let w2: RsWorld = RsWorld.decode_state(saved_world.view_of(), 1_048_576u32)?
+    let sync2: RsPortBusSync = RsPortBusSync.new()
+    assert rs_decode_portbus_raw_stock(saved_raw.view_of(), mut sync2)? == 3u32
+    assert RsPortBusSync.raw_stock_count(sync2) == 3u64
+    assert rs_encode_portbus_raw_stock(sync2)? == saved_raw
+
+    // Add exporters after reload targeting empty unfiltered ports; first item export must receive
+    // h_hi (count 2, preserving FIFO order), leaving h_lo (count 3) isolated, and fluid export
+    // must receive fh with meta_id 19.
+    let exp_i: u32 = RsNodePool.add_exporter(mut w2.nodes, 0i32, 0i32, 64i32, 73i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w2.nodes, exp_i, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w2, exp_i, up_fast)
+    let efi: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut efi, item_key)
+    assert RsNodePool.set_exporter_filter(mut w2.nodes, exp_i, move efi)
+
+    let exp_f: u32 = RsNodePool.add_exporter(mut w2.nodes, 0i32, 0i32, 64i32, 74i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w2.nodes, exp_f, world_pool.FACE_EAST)
+    assert RsWorld.apply_node_upgrades(mut w2, exp_f, up_fast)
+    let eff: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut eff, fluid_key)
+    assert RsNodePool.set_exporter_filter(mut w2.nodes, exp_f, move eff)
+
+    let k_di: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 73i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+    let k_df: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 74i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_FLUID)
+    assert marrow.sim_port_register_full(sim, k_di, SLOT_EIO, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+    assert marrow.sim_port_register_full(sim, k_df, SLOT_MEK, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 8i64 * bkt, 0u32)
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w2, mut sync2) }
+    match marrow.sim_port_get(sim, k_di) {
+        .Some(v) => assert v.resource_hash == h_hi && v.meta_id == 0u32 && v.amount == 2i64,
+        .None => assert false,
+    }
+    match marrow.sim_port_get(sim, k_df) {
+        .Some(v) => assert v.resource_hash == fh && v.meta_id == 19u32 && v.amount == bkt,
+        .None => assert false,
+    }
+    assert storage.StorageNetwork.get(w2.storage, item_key) == 3i64
+    assert RsPortBusSync.raw_stock_count(sync2) == 1u64
+
+    // Drain h_hi from k_di and step again: remaining h_lo (count 3) exports with its original hash.
+    marrow.sim_set_active_mod_slot(sim, SLOT_EIO)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_extract(0i32, 1i32, 64i32, 73i32, mesh.FACE_NONE, marrow.PORT_DOMAIN_ITEM, h_hi, 0u32, 2i64, false) == 2i64
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let tick: u32 = 0u32
+    while tick < 8u32 {
+        let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w2, mut sync2) }
+        tick += 1u32
+    }
+    match marrow.sim_port_get(sim, k_di) {
+        .Some(v) => assert v.resource_hash == h_lo && v.meta_id == 0u32 && v.amount == 3i64,
+        .None => assert false,
+    }
+    assert RsPortBusSync.raw_stock_count(sync2) == 0u64
+
+    // Validation failures must leave `sync` completely untouched (atomic decode).
+    let before_bytes: Vec<u8> = rs_encode_portbus_raw_stock(sync)?
+    assert (try rs_decode_portbus_raw_stock([1u8, 2u8, 3u8], mut sync)) == .Err(save.SaveError.BadHeader)
+    let truncated: Vec<u8> = saved_raw.clone()
+    let _: u8 = truncated.pop()?
+    assert (try rs_decode_portbus_raw_stock(truncated.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+    let trailing: Vec<u8> = saved_raw.clone()
+    trailing.push(0u8)
+    assert (try rs_decode_portbus_raw_stock(trailing.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+    let over_hdr: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut over_hdr, 0u64, (RS_PORTBUS_RAW_STOCK_MAX_ENTRIES + 1u64).to_u32())
+    assert (try rs_decode_portbus_raw_stock(over_hdr, mut sync)) == .Err(save.SaveError.BadHeader)
+
+    // Invalid domain, zero amount, zero raw_hash, key mismatch, and canonical (non-raw) record.
+    let one_rec: Vec<u8> = Vec.filled<u8>(4u64 + RS_PORTBUS_RAW_STOCK_ENTRY_BYTES, 0u8)
+    wire.put_u32_le(mut one_rec.view_of_mut(), 0u64, 1u32)
+    wire.put_u64_le(mut one_rec.view_of_mut(), 4u64, item_bits)
+    wire.put_u64_le(mut one_rec.view_of_mut(), 12u64, h_lo)
+    wire.put_u32_le(mut one_rec.view_of_mut(), 20u64, 0u32)
+    wire.put_i64_le(mut one_rec.view_of_mut(), 24u64, 1i64)
+    one_rec[32u64] = marrow.PORT_DOMAIN_ENERGY
+    assert (try rs_decode_portbus_raw_stock(one_rec.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+
+    one_rec[32u64] = marrow.PORT_DOMAIN_ITEM
+    wire.put_i64_le(mut one_rec.view_of_mut(), 24u64, 0i64)
+    assert (try rs_decode_portbus_raw_stock(one_rec.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+
+    wire.put_i64_le(mut one_rec.view_of_mut(), 24u64, 1i64)
+    wire.put_u64_le(mut one_rec.view_of_mut(), 12u64, 0u64)
+    assert (try rs_decode_portbus_raw_stock(one_rec.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+
+    wire.put_u64_le(mut one_rec.view_of_mut(), 12u64, h_lo ^ 1u64)
+    assert (try rs_decode_portbus_raw_stock(one_rec.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+
+    wire.put_u64_le(mut one_rec.view_of_mut(), 12u64, item_bits)
+    assert (try rs_decode_portbus_raw_stock(one_rec.view_of(), mut sync)) == .Err(save.SaveError.BadHeader)
+
+    // Duplicate (domain, raw_hash, raw_meta) fails with DuplicateKey.
+    wire.put_u64_le(mut one_rec.view_of_mut(), 12u64, h_lo)
+    let dup_rec: Vec<u8> = Vec.filled<u8>(4u64 + 2u64 * RS_PORTBUS_RAW_STOCK_ENTRY_BYTES, 0u8)
+    wire.put_u32_le(mut dup_rec.view_of_mut(), 0u64, 2u32)
+    let bi: u64 = 0u64
+    while bi < RS_PORTBUS_RAW_STOCK_ENTRY_BYTES {
+        let b: u8 = one_rec[4u64 + bi]
+        dup_rec[4u64 + bi] = b
+        dup_rec[4u64 + RS_PORTBUS_RAW_STOCK_ENTRY_BYTES + bi] = b
+        bi += 1u64
+    }
+    assert (try rs_decode_portbus_raw_stock(dup_rec.view_of(), mut sync)) == .Err(save.SaveError.DuplicateKey)
+
+    // Same raw_hash with distinct raw_meta is allowed (not a duplicate).
+    let .Some(item_bits_m7) = content.canonical_to_resource_key_bits(
+        content.CanonicalKey.new(content.RES_KIND_ITEM, h_lo),
+        7u32,
+    ) else {
+        assert false
+        return
+    }
+    wire.put_u64_le(mut dup_rec.view_of_mut(), 4u64 + RS_PORTBUS_RAW_STOCK_ENTRY_BYTES, item_bits_m7)
+    wire.put_u32_le(mut dup_rec.view_of_mut(), 4u64 + RS_PORTBUS_RAW_STOCK_ENTRY_BYTES + 16u64, 7u32)
+    let distinct_sync: RsPortBusSync = RsPortBusSync.new()
+    assert rs_decode_portbus_raw_stock(dup_rec.view_of(), mut distinct_sync)? == 2u32
+
+    assert rs_encode_portbus_raw_stock(sync)? == before_bytes
+    assert rs_decode_portbus_raw_stock([0u8, 0u8, 0u8, 0u8], mut sync)? == 0u32
+    assert RsPortBusSync.raw_stock_count(sync) == 0u64
+}
