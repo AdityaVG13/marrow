@@ -274,9 +274,12 @@ export function CommandPalette() {
 
   useEffect(() => {
     if (paletteOpen) {
-      wasOpenRef.current = true;
-      prevFocusRef.current =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (!wasOpenRef.current) {
+        wasOpenRef.current = true;
+        const active = document.activeElement;
+        prevFocusRef.current =
+          active instanceof HTMLElement && !dialogRef.current?.contains(active) ? active : null;
+      }
       setQuery("");
       setSelected(0);
       setSymbolsError(false);
@@ -435,7 +438,6 @@ export function CommandPalette() {
           <IconSearch size={14} className="cmd-search-icon" />
           <input
             ref={inputRef}
-            autoFocus
             type="text"
             role="combobox"
             aria-expanded={true}

@@ -21,8 +21,8 @@ const DIFF_MEDIA: SplitMedia = {
 };
 
 function boxZIndex(node: AgentUiTreeNode, isActive: boolean): number {
-  if (isActive) return 4;
-  return node.role === "panel" ? 2 : 3;
+  if (node.role === "panel") return 2;
+  return isActive ? 4 : 3;
 }
 
 function resolveNodeCommand(node: AgentUiTreeNode): string {

@@ -16,6 +16,7 @@ function formatTime(seconds: number): string {
 }
 
 const MARROW_SEED = 0x6d6172726f77;
+const TOUCH_DRAG_THRESHOLD_PX = 8;
 
 function formatSeed(seed: number): string {
   return seed === MARROW_SEED ? "0x6D6172726F77" : String(seed);
@@ -69,7 +70,9 @@ function DemoWipeViewport({
   rightRef: RefObject<HTMLVideoElement | null>;
 }) {
   const [split, setSplit] = useState(50);
-  const [dragging, setDragging] = useState(false);
+  const draggingRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
+  const pendingTouchRef = useRef<{ id: number; startX: number; startY: number } | null>(null);
   const wipeRef = useRef<HTMLDivElement | null>(null);
 
   const updateSplit = useCallback((clientX: number) => {
@@ -80,25 +83,78 @@ function DemoWipeViewport({
     setSplit(Math.max(4, Math.min(96, pct)));
   }, []);
 
+  const startDrag = (target: HTMLDivElement, pointerId: number, clientX: number) => {
+    activePointerIdRef.current = pointerId;
+    try {
+      target.setPointerCapture(pointerId);
+    } catch {
+      // Ignore synthetic events without an active pointer ID.
+    }
+    draggingRef.current = true;
+    updateSplit(clientX);
+  };
+
+  const endDrag = (target: HTMLDivElement, pointerId: number) => {
+    if (!draggingRef.current) return;
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== pointerId) return;
+    draggingRef.current = false;
+    activePointerIdRef.current = null;
+    try {
+      target.releasePointerCapture(pointerId);
+    } catch {
+      // Already released.
+    }
+  };
+
   const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    e.currentTarget.setPointerCapture(e.pointerId);
-    setDragging(true);
-    updateSplit(e.clientX);
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.pointerType === "touch") {
+      if (
+        draggingRef.current ||
+        (pendingTouchRef.current !== null && pendingTouchRef.current.id !== e.pointerId) ||
+        (!e.isPrimary && e.isTrusted)
+      ) {
+        pendingTouchRef.current = null;
+        return;
+      }
+      pendingTouchRef.current = { id: e.pointerId, startX: e.clientX, startY: e.clientY };
+      return;
+    }
+    pendingTouchRef.current = null;
+    startDrag(e.currentTarget, e.pointerId, e.clientX);
   };
 
   const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
+    const pending = pendingTouchRef.current;
+    if (pending && pending.id === e.pointerId) {
+      const dx = Math.abs(e.clientX - pending.startX);
+      const dy = Math.abs(e.clientY - pending.startY);
+      if (dx < TOUCH_DRAG_THRESHOLD_PX && dy < TOUCH_DRAG_THRESHOLD_PX) return;
+      pendingTouchRef.current = null;
+      if (dy >= dx) return;
+      startDrag(e.currentTarget, e.pointerId, e.clientX);
+      return;
+    }
+    if (!draggingRef.current) return;
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) return;
     updateSplit(e.clientX);
   };
 
   const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
-    if (!dragging) return;
-    try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    } catch {
-      // Already released.
+    const pending = pendingTouchRef.current;
+    if (pending && pending.id === e.pointerId) {
+      pendingTouchRef.current = null;
+      updateSplit(e.clientX);
+      return;
     }
-    setDragging(false);
+    endDrag(e.currentTarget, e.pointerId);
+  };
+
+  const onPointerCancel = (e: PointerEvent<HTMLDivElement>) => {
+    if (pendingTouchRef.current?.id === e.pointerId) {
+      pendingTouchRef.current = null;
+    }
+    endDrag(e.currentTarget, e.pointerId);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -133,7 +189,8 @@ function DemoWipeViewport({
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}
-        onPointerCancel={onPointerUp}
+        onPointerCancel={onPointerCancel}
+        onLostPointerCapture={onPointerCancel}
         onKeyDown={onKeyDown}
       >
         {kind === "video" ? (
@@ -280,7 +337,11 @@ function CompareStage({ demo }: { demo: DemoSpec }) {
       }
       Promise.all([a.play(), b.play()])
         .then(() => setPlaying(true))
-        .catch(() => setPlaying(false));
+        .catch(() => {
+          a.pause();
+          b.pause();
+          setPlaying(false);
+        });
     } else {
       a.pause();
       b.pause();

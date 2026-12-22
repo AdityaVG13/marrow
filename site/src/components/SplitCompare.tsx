@@ -10,6 +10,8 @@ import {
 import { IconGrab } from "./Icons";
 import { LazyVideo } from "./LazyVideo";
 
+const TOUCH_DRAG_THRESHOLD_PX = 8;
+
 export interface SplitMedia {
   kind?: "image" | "video";
   src: string;
@@ -140,6 +142,8 @@ export function SplitCompare({
   const [internalSplit, setInternalSplit] = useState(() => clamp(defaultSplit));
   const [dragging, setDragging] = useState(false);
   const draggingRef = useRef(false);
+  const activePointerIdRef = useRef<number | null>(null);
+  const pendingTouchRef = useRef<{ id: number; startX: number; startY: number } | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const isControlled = controlledSplit !== undefined;
@@ -167,33 +171,82 @@ export function SplitCompare({
     [commitSplit]
   );
 
-  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
-    if (!active) return;
-    if (e.pointerType === "mouse" && e.button !== 0) return;
+  const startDrag = (target: HTMLDivElement, pointerId: number, clientX: number) => {
+    activePointerIdRef.current = pointerId;
     try {
-      e.currentTarget.setPointerCapture(e.pointerId);
+      target.setPointerCapture(pointerId);
     } catch {
       // Ignore synthetic events without an active pointer ID.
     }
     draggingRef.current = true;
     setDragging(true);
-    updateFromClientX(e.clientX);
+    updateFromClientX(clientX);
   };
 
-  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current || !active) return;
-    updateFromClientX(e.clientX);
-  };
-
-  const onPointerEnd = (e: PointerEvent<HTMLDivElement>) => {
+  const endDrag = (target: HTMLDivElement, pointerId: number) => {
     if (!draggingRef.current) return;
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== pointerId) return;
     draggingRef.current = false;
+    activePointerIdRef.current = null;
     setDragging(false);
     try {
-      e.currentTarget.releasePointerCapture(e.pointerId);
+      target.releasePointerCapture(pointerId);
     } catch {
       // Already released.
     }
+  };
+
+  const onPointerDown = (e: PointerEvent<HTMLDivElement>) => {
+    if (!active) return;
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    if (e.pointerType === "touch") {
+      if (
+        draggingRef.current ||
+        (pendingTouchRef.current !== null && pendingTouchRef.current.id !== e.pointerId) ||
+        (!e.isPrimary && e.isTrusted)
+      ) {
+        pendingTouchRef.current = null;
+        return;
+      }
+      pendingTouchRef.current = { id: e.pointerId, startX: e.clientX, startY: e.clientY };
+      return;
+    }
+    pendingTouchRef.current = null;
+    startDrag(e.currentTarget, e.pointerId, e.clientX);
+  };
+
+  const onPointerMove = (e: PointerEvent<HTMLDivElement>) => {
+    if (!active) return;
+    const pending = pendingTouchRef.current;
+    if (pending && pending.id === e.pointerId) {
+      const dx = Math.abs(e.clientX - pending.startX);
+      const dy = Math.abs(e.clientY - pending.startY);
+      if (dx < TOUCH_DRAG_THRESHOLD_PX && dy < TOUCH_DRAG_THRESHOLD_PX) return;
+      pendingTouchRef.current = null;
+      if (dy >= dx) return;
+      startDrag(e.currentTarget, e.pointerId, e.clientX);
+      return;
+    }
+    if (!draggingRef.current) return;
+    if (activePointerIdRef.current !== null && activePointerIdRef.current !== e.pointerId) return;
+    updateFromClientX(e.clientX);
+  };
+
+  const onPointerUp = (e: PointerEvent<HTMLDivElement>) => {
+    const pending = pendingTouchRef.current;
+    if (pending && pending.id === e.pointerId) {
+      pendingTouchRef.current = null;
+      if (active) updateFromClientX(e.clientX);
+      return;
+    }
+    endDrag(e.currentTarget, e.pointerId);
+  };
+
+  const onPointerCancel = (e: PointerEvent<HTMLDivElement>) => {
+    if (pendingTouchRef.current?.id === e.pointerId) {
+      pendingTouchRef.current = null;
+    }
+    endDrag(e.currentTarget, e.pointerId);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
@@ -227,7 +280,6 @@ export function SplitCompare({
         width: "100%",
         aspectRatio: `${width} / ${height}`,
         overflow: "hidden",
-        touchAction: "none",
       }}
       role="slider"
       tabIndex={active ? 0 : -1}
@@ -241,9 +293,9 @@ export function SplitCompare({
       aria-valuetext={`${Math.round(split)}% ${leftLabel}, ${100 - Math.round(split)}% ${rightLabel}`}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
-      onPointerUp={onPointerEnd}
-      onPointerCancel={onPointerEnd}
-      onLostPointerCapture={onPointerEnd}
+      onPointerUp={onPointerUp}
+      onPointerCancel={onPointerCancel}
+      onLostPointerCapture={onPointerCancel}
       onKeyDown={onKeyDown}
     >
       {isSplitMedia(left)

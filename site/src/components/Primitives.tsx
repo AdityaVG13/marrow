@@ -209,6 +209,7 @@ export function CodeCompareBlock({
   const [mode, setMode] = useState<"split" | "tabs">(defaultMode);
   const [tabIdx, setTabIdx] = useState<0 | 1>(0);
   const [isNarrow, setIsNarrow] = useState(false);
+  const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => {
     try {
@@ -263,19 +264,25 @@ export function CodeCompareBlock({
               return (
                 <button
                   key={idx}
+                  ref={(el) => {
+                    tabRefs.current[idx] = el;
+                  }}
                   id={`${baseId}-tab-${idx}`}
                   type="button"
                   role="tab"
                   className="code-tab"
+                  tabIndex={selected ? 0 : -1}
                   aria-selected={selected}
                   aria-controls={`${baseId}-panel-${idx}`}
                   data-active={selected}
                   title={meta.title}
                   onClick={() => setTabIdx(idx)}
                   onKeyDown={(e) => {
-                    if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+                    if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
                       e.preventDefault();
-                      setTabIdx(idx === 0 ? 1 : 0);
+                      const nextIdx: 0 | 1 = e.key === "Home" ? 0 : e.key === "End" ? 1 : idx === 0 ? 1 : 0;
+                      setTabIdx(nextIdx);
+                      tabRefs.current[nextIdx]?.focus();
                     }
                   }}
                 >
