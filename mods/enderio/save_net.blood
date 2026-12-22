@@ -1165,6 +1165,7 @@ pub fn decode_eio_mod_save_bounded(
         conduit_view: ConduitGuiView.empty(),
         tx_view: move tx_view,
     }
+    esn_restore_hopper_spatial(mut st)
     eio_sync_spatial(mut st)
     st
 }
@@ -1192,6 +1193,12 @@ priv const ESN_MTLV_SEL_IDX: u16 = 17u16
 priv const ESN_MTLV_TX_VIEW: u16 = 18u16
 priv const ESN_MTLV_EXT_BINDINGS: u16 = 19u16
 priv const ESN_MTLV_TX_STATS: u16 = 20u16
+priv const ESN_MTLV_HOPPER_POS: u16 = 21u16
+priv const ESN_MTLV_COMPONENTS: u16 = 22u16
+priv const ESN_MAX_COMP_REFCOUNT: u32 = 1_048_576u32
+priv const ESN_COMP_SCAN_CAP: u32 = 1_048_576u32
+priv const ESN_COMP_BLOB_HASH: u64 = 0x4549_4F43_4D50_0001u64
+priv const ESN_COMP_BLOB_VER: u32 = 1u32
 
 // Shared SidePort nested tags.
 priv const ESN_MP_FACE: u16 = 1u16
@@ -1216,6 +1223,7 @@ priv const ESN_MC_UNLOADED: u16 = 1u16
 priv const ESN_MC_BUNDLE: u16 = 2u16
 priv const ESN_MC_ENDPOINT: u16 = 3u16
 priv const ESN_MC_FILTER: u16 = 4u16
+priv const ESN_MC_USE_8212: u16 = 5u16
 
 // CapBanks section tags.
 priv const ESN_MB_NEXT_ID: u16 = 1u16
@@ -1829,6 +1837,20 @@ priv fn esn_mtlv_write_conduits(mut w: save.SaveWriter, cw: ConduitWorld, machin
                             w.put_i64(7u16, tp.z.to_i64())
                         }
                     }
+                    let dflags: u8 = cn_ep_dual_flags(cw, cu)
+                    if dflags != 0u8 {
+                        w.put_u8(8u16, dflags)
+                        w.put_u8(9u16, cn_ep_extract_channel(cw, cu, ep))
+                        if cu < cw.endpoint_extract_filter.len() && cw.endpoint_extract_filter[cu] != 0u32 {
+                            w.put_u32(10u16, cw.endpoint_extract_filter[cu])
+                        }
+                        if cu < cw.endpoint_extract_cfilter.len() && cw.endpoint_extract_cfilter[cu] != 0u32 {
+                            w.put_u32(11u16, cw.endpoint_extract_cfilter[cu])
+                        }
+                    }
+                    if cu < cw.endpoint_downgrade.len() && cw.endpoint_downgrade[cu] != 0u8 {
+                        w.put_u8(12u16, cw.endpoint_downgrade[cu])
+                    }
                     w.end_nested()
                 }
                 cur = cw.ep_next[cu]
@@ -1841,6 +1863,9 @@ priv fn esn_mtlv_write_conduits(mut w: save.SaveWriter, cw: ConduitWorld, machin
     while fi < cw.filters.len() {
         esn_mtlv_write_filter(mut w, ESN_MC_FILTER, cw.filters[fi])
         fi += 1u64
+    }
+    if cw.use_8212_rates {
+        w.put_bool(ESN_MC_USE_8212, true)
     }
     w.end_nested()
 }
@@ -1951,6 +1976,11 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
             let tx: i32 = 0i32
             let ty: i32 = 0i32
             let tz: i32 = 0i32
+            let dflags: u8 = 0u8
+            let ext_ch: u8 = 0u8
+            let ext_f: u32 = 0u32
+            let ext_cf: u32 = 0u32
+            let ep_dg: u8 = 0u8
             while er.next_field() is .Some(ef) {
                 if ef.tag == 1u16 {
                     let .Some(bytes) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
@@ -1980,6 +2010,22 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
                     let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
                     let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
                     tz = iv
+                } else if ef.tag == 8u16 {
+                    let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
+                    dflags = v
+                } else if ef.tag == 9u16 {
+                    let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
+                    if v >= 16u8 { fail save.SaveError.BadHeader }
+                    ext_ch = v
+                } else if ef.tag == 10u16 {
+                    let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                    ext_f = v
+                } else if ef.tag == 11u16 {
+                    let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                    ext_cf = v
+                } else if ef.tag == 12u16 {
+                    let .Some(v) = er.read_u8(ef) else { fail save.SaveError.BadHeader }
+                    ep_dg = if v > COND_MAX_SPEED_UPGRADES { COND_MAX_SPEED_UPGRADES } else { v }
                 } else {
                     er.skip_field(ef)
                 }
@@ -2001,7 +2047,21 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
             }
             if !ok { fail save.SaveError.BadHeader }
             if cn_find_endpoint_slot(cw, ep.bundle_idx, ep.face, ep.cond_type) is .Some(eslot) {
-                cw.endpoint_rr_cursor[eslot.to_u64()] = rr
+                let eu: u64 = eslot.to_u64()
+                cw.endpoint_rr_cursor[eu] = rr
+                if dflags != 0u8 {
+                    cn_ensure_dual_slot(mut cw, eu)
+                    cw.endpoint_dual_flags[eu] = dflags
+                    cw.endpoint_extract_channel[eu] = ext_ch
+                    cw.endpoint_extract_filter[eu] = ext_f
+                    cw.endpoint_extract_cfilter[eu] = ext_cf
+                }
+                if ep_dg != 0u8 {
+                    while cw.endpoint_downgrade.len() <= eu {
+                        cw.endpoint_downgrade.push(0u8)
+                    }
+                    cw.endpoint_downgrade[eu] = ep_dg
+                }
             }
         } else if f.tag == ESN_MC_FILTER {
             let .Some(b) = r.read_bytes(f) else { fail save.SaveError.BadHeader }
@@ -2009,6 +2069,9 @@ priv fn esn_mtlv_decode_conduits(mut r: save.SaveReader, machines: world_pool.Wo
             let flt: resource.ResourceFilter = decode_filter(b, mut pos)?
             if pos != b.len() { fail save.SaveError.BadHeader }
             cw.filters.push(move flt)
+        } else if f.tag == ESN_MC_USE_8212 {
+            let .Some(v) = r.read_bool(f) else { fail save.SaveError.BadHeader }
+            cw.use_8212_rates = v
         } else {
             r.skip_field(f)
         }
@@ -2374,11 +2437,346 @@ priv fn esn_mtlv_decode_travel_anchors(mut r: save.SaveReader) -> Vec<TravelAnch
     out
 }
 
+priv fn esn_restore_hopper_spatial(mut st: EnderIoModState) {
+    let hn: u64 = st.obelisks.hoppers.len()
+    let hi: u64 = 0u64
+    while hi < hn {
+        if st.obelisks.hoppers[hi].has_pos {
+            let dp: world_pool.DimPos = world_pool.DimPos.new(
+                st.obelisks.hoppers[hi].dim,
+                st.obelisks.hoppers[hi].x,
+                st.obelisks.hoppers[hi].y,
+                st.obelisks.hoppers[hi].z,
+            )
+            let _ = EnderIoWorld.register_spatial(mut st.world, dp, EIO_SPATIAL_IMPULSE_HOPPER, hi.to_u32())
+        }
+        hi += 1u64
+    }
+}
+
+priv fn esn_mtlv_write_hopper_positions(mut w: save.SaveWriter, st: EnderIoModState) {
+    let hn: u64 = st.obelisks.hoppers.len()
+    if hn == 0u64 {
+        return
+    }
+    let has_any: Vec<bool> = Vec.filled<bool>(hn, false)
+    let dims: Vec<i32> = Vec.filled<i32>(hn, 0i32)
+    let xs: Vec<i32> = Vec.filled<i32>(hn, 0i32)
+    let ys: Vec<i32> = Vec.filled<i32>(hn, 0i32)
+    let zs: Vec<i32> = Vec.filled<i32>(hn, 0i32)
+    let count: u64 = 0u64
+
+    let hi: u64 = 0u64
+    while hi < hn {
+        if st.obelisks.hoppers[hi].has_pos {
+            has_any[hi] = true
+            dims[hi] = st.obelisks.hoppers[hi].dim
+            xs[hi] = st.obelisks.hoppers[hi].x
+            ys[hi] = st.obelisks.hoppers[hi].y
+            zs[hi] = st.obelisks.hoppers[hi].z
+            count += 1u64
+        }
+        hi += 1u64
+    }
+    let sn: u64 = st.world.spatial.dense_kind.len()
+    let si: u64 = 0u64
+    while si < sn {
+        if st.world.spatial.dense_kind[si] == EIO_SPATIAL_IMPULSE_HOPPER && si < st.world.spatial_sub_idx.len() {
+            let idx: u64 = st.world.spatial_sub_idx[si].to_u64()
+            if idx < hn && !has_any[idx] {
+                let dp: world_pool.DimPos = st.world.spatial.dense_pos[si]
+                has_any[idx] = true
+                dims[idx] = dp.dim
+                xs[idx] = dp.x
+                ys[idx] = dp.y
+                zs[idx] = dp.z
+                count += 1u64
+            }
+        }
+        si += 1u64
+    }
+    if count == 0u64 {
+        return
+    }
+    w.begin_nested(ESN_MTLV_HOPPER_POS)
+    hi = 0u64
+    while hi < hn {
+        if has_any[hi] {
+            w.begin_nested(1u16)
+            w.put_u32(1u16, hi.to_u32())
+            w.put_i64(2u16, dims[hi].to_i64())
+            w.put_i64(3u16, xs[hi].to_i64())
+            w.put_i64(4u16, ys[hi].to_i64())
+            w.put_i64(5u16, zs[hi].to_i64())
+            w.end_nested()
+        }
+        hi += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_push_unique_meta_id(
+    components: component.ComponentInternTable,
+    mut ids: Vec<u32>,
+    mid: u32,
+) {
+    if mid == component.META_ID_EMPTY || !component.ComponentInternTable.contains(components, mid) {
+        return
+    }
+    let i: u64 = 0u64
+    while i < ids.len() {
+        if ids[i] == mid {
+            return
+        }
+        i += 1u64
+    }
+    ids.push(mid)
+}
+
+priv fn esn_collect_inv_meta_ids(
+    components: component.ComponentInternTable,
+    inv: resource.Inventory,
+    mut ids: Vec<u32>,
+) {
+    let i: u64 = 0u64
+    while i < inv.keys.len() {
+        let k: u64 = inv.keys[i]
+        if k != 0u64 && inv.amounts[i] > 0i64 {
+            let mid: u32 = resource.key_meta_hash(resource.key_from_bits(k))
+            if mid != component.META_ID_EMPTY {
+                esn_push_unique_meta_id(components, mut ids, mid)
+            }
+        }
+        i += 1u64
+    }
+}
+
+priv fn esn_sort_u32_asc(mut ids: Vec<u32>) {
+    let n: u64 = ids.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: u32 = ids[i]
+        let j: u64 = i
+        while j > 0u64 && ids[j - 1u64] > key {
+            ids[j] = ids[j - 1u64]
+            j -= 1u64
+        }
+        ids[j] = key
+        i += 1u64
+    }
+}
+
+priv fn esn_collect_component_ids_standalone(components: component.ComponentInternTable) -> Vec<u32> {
+    let target: u64 = component.ComponentInternTable.len(components)
+    let ids: Vec<u32> = Vec.with_capacity<u32>(target)
+    if target == 0u64 {
+        return ids
+    }
+    let cap_u64: u64 = component.ComponentInternTable.max_entries(components) * 4u64
+    let scan_cap: u32 = if cap_u64 > ESN_COMP_SCAN_CAP.to_u64() { cap_u64.to_u32() } else { ESN_COMP_SCAN_CAP }
+    let id: u32 = 1u32
+    while ids.len() < target && id <= scan_cap {
+        if component.ComponentInternTable.contains(components, id) {
+            ids.push(id)
+        }
+        if id == scan_cap {
+            break
+        }
+        id += 1u32
+    }
+    ids
+}
+
+priv fn esn_collect_component_ids(st: EnderIoModState, components: component.ComponentInternTable) -> Vec<u32> {
+    let target: u64 = component.ComponentInternTable.len(components)
+    let ids: Vec<u32> = Vec.with_capacity<u32>(target)
+    if target == 0u64 {
+        return ids
+    }
+    esn_collect_inv_meta_ids(components, st.world.machines.in_inv, mut ids)
+    esn_collect_inv_meta_ids(components, st.world.machines.out_inv, mut ids)
+    let ri: u64 = 0u64
+    while ri < st.world.machines.row_ext.len() {
+        let pm: u32 = st.world.machines.row_ext[ri].paint_meta_id
+        if pm != 0u32 {
+            esn_push_unique_meta_id(components, mut ids, pm)
+        }
+        ri += 1u64
+    }
+    let hi: u64 = 0u64
+    while hi < st.obelisks.hoppers.len() {
+        esn_collect_inv_meta_ids(components, st.obelisks.hoppers[hi].input, mut ids)
+        esn_collect_inv_meta_ids(components, st.obelisks.hoppers[hi].output, mut ids)
+        let g: u64 = 0u64
+        while g < IMPULSE_HOPPER_SLOTS {
+            let gs: resource.ResourceStack = st.obelisks.hoppers[hi].ghost[g]
+            if !resource.stack_is_empty(gs) {
+                esn_push_unique_meta_id(components, mut ids, resource.key_meta_hash(gs.key))
+            }
+            g += 1u64
+        }
+        hi += 1u64
+    }
+    let ii: u64 = 0u64
+    while ii < st.conduit_item_invs.len() {
+        esn_collect_inv_meta_ids(components, st.conduit_item_invs[ii], mut ids)
+        ii += 1u64
+    }
+    let fi: u64 = 0u64
+    while fi < st.conduit_fluid_tanks.len() {
+        esn_collect_inv_meta_ids(components, st.conduit_fluid_tanks[fi], mut ids)
+        fi += 1u64
+    }
+    if ids.len() < target {
+        let cap_u64: u64 = component.ComponentInternTable.max_entries(components) * 4u64
+        let scan_cap: u32 = if cap_u64 > ESN_COMP_SCAN_CAP.to_u64() { cap_u64.to_u32() } else { ESN_COMP_SCAN_CAP }
+        let id: u32 = 1u32
+        while ids.len() < target && id <= scan_cap {
+            if component.ComponentInternTable.contains(components, id) {
+                esn_push_unique_meta_id(components, mut ids, id)
+            }
+            if id == scan_cap {
+                break
+            }
+            id += 1u32
+        }
+    }
+    esn_sort_u32_asc(mut ids)
+    ids
+}
+
+priv fn esn_mtlv_write_components_ids(
+    mut w: save.SaveWriter,
+    tag: u16,
+    components: component.ComponentInternTable,
+    ids: [u32],
+) {
+    if ids.len() == 0u64 {
+        return
+    }
+    w.begin_nested(tag)
+    let i: u64 = 0u64
+    while i < ids.len() {
+        let mid: u32 = ids[i]
+        if component.ComponentInternTable.lookup_by_id(components, mid) is .Some(raw) {
+            let rc: u32 = component.ComponentInternTable.refcount(components, mid)
+            let eff_rc: u32 = if rc == 0u32 { 1u32 } else if rc > ESN_MAX_COMP_REFCOUNT { ESN_MAX_COMP_REFCOUNT } else { rc }
+            w.begin_nested(1u16)
+            w.put_u32(1u16, mid)
+            if eff_rc != 1u32 {
+                w.put_u32(2u16, eff_rc)
+            }
+            w.put_bytes(3u16, raw)
+            w.end_nested()
+        }
+        i += 1u64
+    }
+    w.end_nested()
+}
+
+priv fn esn_mtlv_decode_components(mut r: save.SaveReader) -> component.ComponentInternTable fails { save.SaveError } {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    while r.next_field() is .Some(f) {
+        if f.tag == 1u16 {
+            let .Some(er) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            let mid: u32 = 0u32
+            let rc: u32 = 1u32
+            let has_bytes: bool = false
+            let bytes_copy: Vec<u8> = Vec.new<u8>()
+            while er.next_field() is .Some(ef) {
+                if ef.tag == 1u16 {
+                    let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                    mid = v
+                } else if ef.tag == 2u16 {
+                    let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                    if v == 0u32 || v > ESN_MAX_COMP_REFCOUNT { fail save.SaveError.BadHeader }
+                    rc = v
+                } else if ef.tag == 3u16 {
+                    let .Some(b) = er.read_bytes(ef) else { fail save.SaveError.BadHeader }
+                    bytes_copy.clear()
+                    let bi: u64 = 0u64
+                    while bi < b.len() {
+                        bytes_copy.push(b[bi])
+                        bi += 1u64
+                    }
+                    has_bytes = true
+                } else {
+                    er.skip_field(ef)
+                }
+            }
+            if mid == component.META_ID_EMPTY || !has_bytes || bytes_copy.len() == 0u64 {
+                fail save.SaveError.BadHeader
+            }
+            if !component.ComponentInternTable.insert_with_id(mut tbl, mid, bytes_copy.view_of()) {
+                fail save.SaveError.BadHeader
+            }
+            let k: u32 = 1u32
+            while k < rc {
+                let _: bool = component.ComponentInternTable.retain(mut tbl, mid)
+                k += 1u32
+            }
+        } else {
+            r.skip_field(f)
+        }
+    }
+    tbl
+}
+
+/// Encodes all live canonical `MCP1` entries in `components` into a checksummed `save.BlobFrame`.
+pub fn encode_component_intern_table(components: component.ComponentInternTable) -> Vec<u8> fails { save.SaveError } {
+    let ids: Vec<u32> = esn_collect_component_ids_standalone(components)
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(ESN_COMP_BLOB_VER.to_u16(), 128u64)
+    esn_mtlv_write_components_ids(mut w, 1u16, components, ids.view_of())
+    let tlv: Vec<u8> = match w.try_finish() {
+        .Some(bytes) => move bytes,
+        .None => fail save.SaveError.TooLarge,
+    }
+    save.try_encode_blob(ESN_COMP_BLOB_HASH, ESN_COMP_BLOB_VER, tlv.view_of(), true)?
+}
+
+/// Decodes a `ComponentInternTable` snapshot created by `encode_component_intern_table`.
+pub fn decode_component_intern_table(raw: [u8]) -> component.ComponentInternTable fails { save.SaveError } {
+    let blob: save.DecodedBlob = save.decode_blob(raw, EIO_MOD_SAVE_MAX_BYTES)?
+    if blob.schema_hash != ESN_COMP_BLOB_HASH {
+        fail save.SaveError.BadMagic
+    }
+    if blob.schema_version != ESN_COMP_BLOB_VER {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let .Some(r) = save.SaveReader.open(blob.payload.view_of()) else {
+        fail save.SaveError.BadHeader
+    }
+    if r.schema_ver() != ESN_COMP_BLOB_VER.to_u16() {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let out: component.ComponentInternTable = component.ComponentInternTable.new()
+    while r.next_field() is .Some(f) {
+        if f.tag == 1u16 {
+            let .Some(cr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            out = esn_mtlv_decode_components(mut cr)?
+        } else {
+            r.skip_field(f)
+        }
+    }
+    out
+}
+
 /// Encodes `st` into a forward-compatible tagged `MTLV` v1 payload (`save.SaveWriter`,
 /// schema v`EIO_MTLV_SCHEMA_VER`) covering machines, conduit bundles (with orthogonal
 /// `SidePortTable` wrench/redstone flags and generational target coordinates), capacitor bank
 /// clusters + member coordinates, obelisks, transceivers, and travel anchors.
 pub fn encode_eio_mtlv(st: EnderIoModState) -> Vec<u8> fails { save.SaveError } {
+    let empty: component.ComponentInternTable = component.ComponentInternTable.new()
+    encode_eio_mtlv_with_components(st, empty)?
+}
+
+/// Encodes `st` together with `components` (`ComponentInternTable`) as a backward-compatible
+/// tagged `MTLV` payload using optional additive tags for `ImpulseHopper` coordinates and
+/// interned `MCP1` patches.
+pub fn encode_eio_mtlv_with_components(
+    st: EnderIoModState,
+    components: component.ComponentInternTable,
+) -> Vec<u8> fails { save.SaveError } {
     if st.player_xp_points < 0i64
         || st.env.sky_light > ESN_MAX_SKY_LIGHT
         || st.tx_view.active_tab >= EIO_GUI_TX_TAB_COUNT
@@ -2416,7 +2814,7 @@ pub fn encode_eio_mtlv(st: EnderIoModState) -> Vec<u8> fails { save.SaveError } 
     esn_mtlv_write_conduits(mut w, st.conduits, st.world.machines.spatial)
     esn_mtlv_write_capbanks(mut w, st.world.banks)
 
-    let ob_blob: Vec<u8> = encode_obelisk_state_blob(st.obelisks, false)?
+    let ob_blob: Vec<u8> = encode_obelisk_state_blob_impl(st.obelisks, false, false)?
     w.put_bytes(ESN_MTLV_OBELISKS, ob_blob.view_of())
     let tx_blob: Vec<u8> = encode_transceiver_network_blob(st.transceivers, false)?
     w.put_bytes(ESN_MTLV_TRANSCEIVERS, tx_blob.view_of())
@@ -2456,15 +2854,37 @@ pub fn encode_eio_mtlv(st: EnderIoModState) -> Vec<u8> fails { save.SaveError } 
     }
     w.end_nested()
 
+    esn_mtlv_write_hopper_positions(mut w, st)
+    if !component.ComponentInternTable.is_empty(components) {
+        let comp_ids: Vec<u32> = esn_collect_component_ids(st, components)
+        esn_mtlv_write_components_ids(mut w, ESN_MTLV_COMPONENTS, components, comp_ids.view_of())
+    }
+
     match w.try_finish() {
         .Some(bytes) => move bytes,
         .None => fail save.SaveError.TooLarge,
     }
 }
 
-/// Decodes a tagged `MTLV` v1 payload produced by `encode_eio_mtlv`, skipping unknown future tags
+/// Decodes a tagged `MTLV` v1 payload produced by `encode_eio_mtlv` or `encode_eio_mtlv_with_components`,
+/// skipping unknown future tags
 /// cleanly and rebuilding `WorldPool` spatial indices and generational conduit target handles.
 pub fn decode_eio_mtlv(raw: [u8]) -> EnderIoModState fails { save.SaveError } {
+    let (st, _): (EnderIoModState, component.ComponentInternTable) = decode_eio_mtlv_with_components(raw)?
+    st
+}
+
+/// Decodes a tagged `MTLV` payload into `(EnderIoModState, ComponentInternTable)`.
+/// Legacy blobs without `ESN_MTLV_HOPPER_POS` or `ESN_MTLV_COMPONENTS` decode cleanly.
+pub fn decode_eio_mtlv_with_components(
+    raw: [u8],
+) -> (EnderIoModState, component.ComponentInternTable) fails { save.SaveError } {
+    let components: component.ComponentInternTable = component.ComponentInternTable.new()
+    let hp_idx: Vec<u32> = Vec.new<u32>()
+    let hp_dim: Vec<i32> = Vec.new<i32>()
+    let hp_x: Vec<i32> = Vec.new<i32>()
+    let hp_y: Vec<i32> = Vec.new<i32>()
+    let hp_z: Vec<i32> = Vec.new<i32>()
     let .Some(r) = save.SaveReader.open(raw) else {
         fail save.SaveError.BadMagic
     }
@@ -2606,6 +3026,55 @@ pub fn decode_eio_mtlv(raw: [u8]) -> EnderIoModState fails { save.SaveError } {
                     xr.skip_field(xf)
                 }
             }
+        } else if t == ESN_MTLV_HOPPER_POS {
+            let .Some(hr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            while hr.next_field() is .Some(hf) {
+                if hf.tag == 1u16 {
+                    let .Some(er) = hr.read_nested(hf) else { fail save.SaveError.BadHeader }
+                    let hidx: u32 = 0xFFFF_FFFFu32
+                    let hdim: i32 = 0i32
+                    let hx: i32 = 0i32
+                    let hy: i32 = 0i32
+                    let hz: i32 = 0i32
+                    while er.next_field() is .Some(ef) {
+                        if ef.tag == 1u16 {
+                            let .Some(v) = er.read_u32(ef) else { fail save.SaveError.BadHeader }
+                            hidx = v
+                        } else if ef.tag == 2u16 {
+                            let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                            hdim = iv
+                        } else if ef.tag == 3u16 {
+                            let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                            hx = iv
+                        } else if ef.tag == 4u16 {
+                            let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                            hy = iv
+                        } else if ef.tag == 5u16 {
+                            let .Some(v) = er.read_i64(ef) else { fail save.SaveError.BadHeader }
+                            let .Some(iv) = esn_i64_to_i32(v) else { fail save.SaveError.BadHeader }
+                            hz = iv
+                        } else {
+                            er.skip_field(ef)
+                        }
+                    }
+                    if hidx == 0xFFFF_FFFFu32 {
+                        fail save.SaveError.BadHeader
+                    }
+                    hp_idx.push(hidx)
+                    hp_dim.push(hdim)
+                    hp_x.push(hx)
+                    hp_y.push(hy)
+                    hp_z.push(hz)
+                } else {
+                    hr.skip_field(hf)
+                }
+            }
+        } else if t == ESN_MTLV_COMPONENTS {
+            let .Some(cr) = r.read_nested(f) else { fail save.SaveError.BadHeader }
+            components = esn_mtlv_decode_components(mut cr)?
         } else {
             r.skip_field(f)
         }
@@ -2616,8 +3085,18 @@ pub fn decode_eio_mtlv(raw: [u8]) -> EnderIoModState fails { save.SaveError } {
         st.conduits = esn_mtlv_decode_conduits(mut cr, st.world.machines.spatial)?
     }
 
+    let hi: u64 = 0u64
+    while hi < hp_idx.len() {
+        let idx: u64 = hp_idx[hi].to_u64()
+        if idx >= st.obelisks.hoppers.len() {
+            fail save.SaveError.BadHeader
+        }
+        ImpulseHopper.set_pos(mut st.obelisks.hoppers[idx], hp_dim[hi], hp_x[hi], hp_y[hi], hp_z[hi])
+        hi += 1u64
+    }
+    esn_restore_hopper_spatial(mut st)
     eio_sync_spatial(mut st)
-    st
+    (move st, move components)
 }
 
 /// Encodes `st` as a BLAKE3-authenticated `WorldSaveEnvelope` (`data/marrow/enderio.msav`)
@@ -2644,6 +3123,38 @@ pub fn decode_eio_world_save(raw: [u8]) -> EnderIoModState fails { save.SaveErro
         fail save.SaveError.UnsupportedVersion
     }
     decode_eio_mtlv(env.payload.view_of())?
+}
+
+/// Encodes `(st, components)` as a BLAKE3-authenticated `WorldSaveEnvelope` wrapping the
+/// backward-compatible tagged `MTLV` payload produced by `encode_eio_mtlv_with_components`.
+pub fn encode_eio_world_save_with_components(
+    st: EnderIoModState,
+    components: component.ComponentInternTable,
+    compress: bool,
+) -> Vec<u8> fails { save.SaveError } {
+    let tlv: Vec<u8> = encode_eio_mtlv_with_components(st, components)?
+    save.encode_world_save_envelope(
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MTLV_ENVELOPE_VER,
+        st.tick,
+        tlv.view_of(),
+        compress,
+    )?
+}
+
+/// Decodes a `WorldSaveEnvelope` back into `(EnderIoModState, ComponentInternTable)`.
+pub fn decode_eio_world_save_with_components(
+    raw: [u8],
+) -> (EnderIoModState, component.ComponentInternTable) fails { save.SaveError } {
+    let env: save.WorldSaveEnvelope = save.decode_world_save_envelope(
+        raw,
+        EIO_WORLD_SAVE_MOD_ID,
+        EIO_MOD_SAVE_MAX_BYTES.to_u64(),
+    )?
+    if env.schema_version != EIO_MTLV_ENVELOPE_VER {
+        fail save.SaveError.UnsupportedVersion
+    }
+    decode_eio_mtlv_with_components(env.payload.view_of())?
 }
 
 /// Decodes and authenticates a unified `EIOS1` `EnderIoModState` blob using `EIO_MOD_SAVE_MAX_BYTES`.

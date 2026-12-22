@@ -10,6 +10,9 @@ priv const MPBR_DROPLETS_PER_MB: i64 = 81i64
 priv const MPBR_DIRECT_ENERGY_RATE: i64 = 1_000_000i64
 priv const MPBR_DIRECT_FLUID_MB: i64 = 1_000i64
 priv const MPBR_DIRECT_CHEM_MB: i64 = 1_000i64
+priv const MPBR_MB_FLUID_MB: i64 = 32_000i64
+priv const MPBR_MB_CHEM_MB: i64 = 256_000i64
+priv const MPBR_DIRECT_HEAT_RATE: i64 = TX_CONDUCTOR_PULL_MK
 priv const MPBR_DIRECT_ITEMS: i64 = 64i64
 
 priv fn mpbr_tx_tier(grid: TransmitterGrid, node: u32) -> TxTier {
@@ -190,6 +193,293 @@ priv fn mpbr_step_energy(
     }
 }
 
+priv fn mpbr_max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+priv fn mpbr_whole_mb_cap(space_drop: i64, avail_mb: i64) -> i64 {
+    if space_drop < MPBR_DROPLETS_PER_MB || avail_mb <= 0i64 {
+        return 0i64
+    }
+    mpbr_min_i64(avail_mb, space_drop / MPBR_DROPLETS_PER_MB)
+}
+
+priv fn mpbr_probe_fluid_out(
+    st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    alt: bool,
+) -> (u64, i64) {
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && !alt && pu < st.machines.fluid_out_key.len() {
+        (st.machines.fluid_out_key[pu], mpbr_min_i64(st.machines.fluid_out_mb[pu], MPBR_DIRECT_FLUID_MB))
+    } else if bk == .Transmitter && !alt {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.MechanicalPipe) {
+            if TransmitterGrid.cluster_of(st.transmitters, payload) is .Some(cb) {
+                let rate_drop: i64 = tx_pull_rate(.MechanicalPipe, mpbr_tx_tier(st.transmitters, payload))
+                (cb.stored_key.bits, mpbr_min_i64(cb.stored, rate_drop) / MPBR_DROPLETS_PER_MB)
+            } else {
+                (0u64, 0i64)
+            }
+        } else {
+            (0u64, 0i64)
+        }
+    } else if bk == .FluidTank && !alt && pu < st.standalone_tanks.len() {
+        let tk: MekStandaloneTank = st.standalone_tanks[pu]
+        if !tk.is_chemical && tk.content_key != 0u64 && tk.amount_mb > 0i64 {
+            (tk.content_key, mpbr_min_i64(tk.amount_mb, MPBR_DIRECT_FLUID_MB))
+        } else {
+            (0u64, 0i64)
+        }
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return (0u64, 0i64)
+        }
+        match mk {
+            .DynamicTank => if !alt && pidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[pidx]
+                if t.content_kind == TANK_CONTENT_FLUID && t.amount >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .EvapTower => if !alt && pidx < st.multiblocks.evaps.len() {
+                let ev: EvapWrap = st.multiblocks.evaps[pidx]
+                if MbRecord.can_tick(ev.record) && ev.inner.output >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(EvapWrap.output_fluid_id(ev)).bits, mpbr_min_i64(ev.inner.output / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .FissionReactor => if !alt && pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                if MbRecord.can_tick(fis.record) && fis.inner.heated_coolant >= MPBR_DROPLETS_PER_MB {
+                    let out_fid: u16 = if fis.inner.coolant_kind == COOLANT_SODIUM { FLUID_SUPERHEATED_SODIUM } else { FLUID_STEAM }
+                    (fluid_key(out_fid).bits, mpbr_min_i64(fis.inner.heated_coolant / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .Turbine => if !alt && pidx < st.multiblocks.turbines.len() {
+                let tu: TurbineWrap = st.multiblocks.turbines[pidx]
+                if MbRecord.can_tick(tu.record) && tu.inner.condensed_water >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(FLUID_WATER).bits, mpbr_min_i64(tu.inner.condensed_water / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                if !MbRecord.can_tick(b.record) {
+                    (0u64, 0i64)
+                } else if !alt && b.inner.steam >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(FLUID_STEAM).bits, mpbr_min_i64(b.inner.steam / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                } else if alt && b.inner.cooled_sodium >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(FLUID_SODIUM).bits, mpbr_min_i64(b.inner.cooled_sodium / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .FusionReactor => if !alt && pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                if MbRecord.can_tick(fu.record) && fu.steam >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(FLUID_STEAM).bits, mpbr_min_i64(fu.steam / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            _ => (0u64, 0i64),
+        }
+    } else {
+        (0u64, 0i64)
+    }
+}
+
+priv fn mpbr_insert_fluid_in(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    fk: u64,
+    fid: u16,
+    avail_mb: i64,
+) -> i64 {
+    if fid == FLUID_EMPTY || avail_mb <= 0i64 {
+        return 0i64
+    }
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.fluid_in_key.len() {
+        MekMachinePool.insert_fluid_in(mut st.machines, pu, fk, avail_mb)
+    } else if bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.MechanicalPipe) {
+            let rate_mb: i64 = tx_pull_rate(.MechanicalPipe, mpbr_tx_tier(st.transmitters, payload)) / MPBR_DROPLETS_PER_MB
+            let want_mb: i64 = mpbr_min_i64(avail_mb, rate_mb)
+            let acc_drop: i64 = TransmitterGrid.insert(mut st.transmitters, payload, resource.key_from_bits(fk), want_mb * MPBR_DROPLETS_PER_MB, false)
+            let rem_drop: i64 = acc_drop % MPBR_DROPLETS_PER_MB
+            if rem_drop > 0i64 {
+                let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, resource.key_from_bits(fk), rem_drop, false)
+            }
+            acc_drop / MPBR_DROPLETS_PER_MB
+        } else { 0i64 }
+    } else if bk == .FluidTank && pu < st.standalone_tanks.len() {
+        let tk: MekStandaloneTank = st.standalone_tanks[pu]
+        if !tk.is_chemical && (tk.amount_mb == 0i64 || tk.content_key == fk) {
+            let space: i64 = mpbr_max_i64(0i64, tk.capacity_mb - tk.amount_mb)
+            let mv: i64 = mpbr_min_i64(avail_mb, space)
+            if mv > 0i64 {
+                tk.content_key = fk
+                tk.amount_mb = tk.amount_mb + mv
+                st.standalone_tanks[pu] = tk
+            }
+            mv
+        } else { 0i64 }
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return 0i64
+        }
+        match mk {
+            .DynamicTank => if pidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(t.capacity - t.amount, avail_mb)
+                let acc_drop: i64 = DynamicTank.insert_fluid(mut t, fid, want_mb * MPBR_DROPLETS_PER_MB)
+                let rem: i64 = acc_drop % MPBR_DROPLETS_PER_MB
+                if rem > 0i64 {
+                    let _: i64 = DynamicTank.extract_fluid(mut t, fid, rem)
+                }
+                st.multiblocks.tanks[pidx] = t
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            .EvapTower => if pidx < st.multiblocks.evaps.len() {
+                let ev: EvapWrap = st.multiblocks.evaps[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(ev.inner.input_cap - ev.inner.input, avail_mb)
+                let acc_drop: i64 = EvapWrap.insert_input(mut ev, fid, want_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.evaps[pidx] = ev
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                let ok: bool = (fid == FLUID_WATER && fis.inner.coolant_kind == COOLANT_WATER)
+                    || (fid == FLUID_SODIUM && fis.inner.coolant_kind == COOLANT_SODIUM)
+                if ok {
+                    let want_mb: i64 = mpbr_whole_mb_cap(fis.inner.coolant_cap - fis.inner.coolant, avail_mb)
+                    let acc_drop: i64 = FissionWrap.insert_coolant(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.fissions[pidx] = fis
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else { 0i64 }
+            } else { 0i64 },
+            .Turbine => if pidx < st.multiblocks.turbines.len() && fid == FLUID_STEAM {
+                let tu: TurbineWrap = st.multiblocks.turbines[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(tu.inner.steam_cap - tu.inner.steam, avail_mb)
+                let acc_drop: i64 = TurbineWrap.insert_steam(mut tu, want_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.turbines[pidx] = tu
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                if fid == FLUID_WATER {
+                    let want_mb: i64 = mpbr_whole_mb_cap(b.inner.water_cap - b.inner.water, avail_mb)
+                    let acc_drop: i64 = BoilerWrap.insert_water(mut b, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.boilers[pidx] = b
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else if fid == FLUID_SUPERHEATED_SODIUM {
+                    let want_mb: i64 = mpbr_whole_mb_cap(b.inner.heated_sodium_cap - b.inner.superheated_sodium, avail_mb)
+                    let acc_drop: i64 = BoilerWrap.insert_superheated_sodium(mut b, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.boilers[pidx] = b
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else { 0i64 }
+            } else { 0i64 },
+            .FusionReactor => if pidx < st.multiblocks.fusions.len() && fid == FLUID_WATER {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(fu.water_cap - fu.water, avail_mb)
+                let acc_drop: i64 = FusionReactor.insert_water(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.fusions[pidx] = fu
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            _ => 0i64,
+        }
+    } else {
+        0i64
+    }
+}
+
+priv fn mpbr_extract_fluid_out(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    fk: u64,
+    fid: u16,
+    moved_mb: i64,
+    alt: bool,
+) {
+    let pu: u64 = payload.to_u64()
+    let drop: i64 = moved_mb * MPBR_DROPLETS_PER_MB
+    if bk == .Machine && pu < st.machines.fluid_out_key.len() {
+        let _: i64 = MekMachinePool.extract_fluid_out(mut st.machines, pu, moved_mb)
+    } else if bk == .Transmitter {
+        let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, resource.key_from_bits(fk), drop, false)
+    } else if bk == .FluidTank && pu < st.standalone_tanks.len() {
+        let tk: MekStandaloneTank = st.standalone_tanks[pu]
+        let take: i64 = mpbr_min_i64(moved_mb, tk.amount_mb)
+        tk.amount_mb = tk.amount_mb - take
+        if tk.amount_mb == 0i64 { tk.content_key = 0u64 }
+        st.standalone_tanks[pu] = tk
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return
+        }
+        match mk {
+            .DynamicTank => if pidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[pidx]
+                let _: i64 = DynamicTank.extract_fluid(mut t, fid, drop)
+                st.multiblocks.tanks[pidx] = t
+            },
+            .EvapTower => if pidx < st.multiblocks.evaps.len() {
+                let ev: EvapWrap = st.multiblocks.evaps[pidx]
+                let _: i64 = EvapWrap.extract_output(mut ev, drop)
+                st.multiblocks.evaps[pidx] = ev
+            },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                let _: i64 = FissionWrap.extract_heated_coolant(mut fis, drop)
+                st.multiblocks.fissions[pidx] = fis
+            },
+            .Turbine => if pidx < st.multiblocks.turbines.len() {
+                let tu: TurbineWrap = st.multiblocks.turbines[pidx]
+                let _: i64 = TurbineWrap.extract_water(mut tu, drop)
+                st.multiblocks.turbines[pidx] = tu
+            },
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                if alt {
+                    let _: i64 = BoilerWrap.extract_cooled_sodium(mut b, drop)
+                } else {
+                    let _: i64 = BoilerWrap.extract_steam(mut b, drop)
+                }
+                st.multiblocks.boilers[pidx] = b
+            },
+            .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                let _: i64 = FusionReactor.extract_steam(mut fu, drop)
+                st.multiblocks.fusions[pidx] = fu
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn mpbr_try_fluid_pass(
+    mut st: MekModState,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_pos: world_pool.DimPos,
+    dst_bk: MekBlockKind,
+    dst_p: u32,
+    dst_pos: world_pool.DimPos,
+    alt: bool,
+) -> i64 {
+    let (fk, avail_mb): (u64, i64) = mpbr_probe_fluid_out(st, src_bk, src_p, src_pos, alt)
+    if fk == 0u64 || avail_mb <= 0i64 {
+        return 0i64
+    }
+    let fid: u16 = resource.key_id(resource.key_from_bits(fk)).to_u16()
+    let moved_mb: i64 = mpbr_insert_fluid_in(mut st, dst_bk, dst_p, dst_pos, fk, fid, avail_mb)
+    if moved_mb > 0i64 {
+        mpbr_extract_fluid_out(mut st, src_bk, src_p, src_pos, fk, fid, moved_mb, alt)
+    }
+    moved_mb
+}
+
 priv fn mpbr_step_fluid(
     mut st: MekModState,
     src_bk: MekBlockKind,
@@ -199,79 +489,312 @@ priv fn mpbr_step_fluid(
     dst_p: u32,
     dst_pos: world_pool.DimPos,
 ) {
-    let spu: u64 = src_p.to_u64()
-    let dpu: u64 = dst_p.to_u64()
-    // Determine source fluid `(key_bits, avail_mb)`.
-    let (fk, avail_mb): (u64, i64) = if src_bk == .Machine && spu < st.machines.fluid_out_key.len() {
-        (st.machines.fluid_out_key[spu], mpbr_min_i64(st.machines.fluid_out_mb[spu], MPBR_DIRECT_FLUID_MB))
-    } else if src_bk == .Transmitter {
-        if mpbr_tx_kind(st.transmitters, src_p) == .Some(.MechanicalPipe) {
-            if TransmitterGrid.cluster_of(st.transmitters, src_p) is .Some(cb) {
-                let rate_drop: i64 = tx_pull_rate(.MechanicalPipe, mpbr_tx_tier(st.transmitters, src_p))
-                (cb.stored_key.bits, mpbr_min_i64(cb.stored, rate_drop) / MPBR_DROPLETS_PER_MB)
-            } else {
-                (0u64, 0i64)
-            }
+    if mpbr_try_fluid_pass(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos, false) == 0i64 {
+        let _: i64 = mpbr_try_fluid_pass(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos, true)
+    }
+}
+
+priv fn mpbr_probe_chem_out(
+    st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    alt: bool,
+) -> (u64, i64) {
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.chem_out_key.len() {
+        if !alt {
+            (st.machines.chem_out_key[pu], mpbr_min_i64(st.machines.chem_out_mb[pu], MPBR_DIRECT_CHEM_MB))
         } else {
-            (0u64, 0i64)
+            (st.machines.chem_out2_key[pu], mpbr_min_i64(st.machines.chem_out2_mb[pu], MPBR_DIRECT_CHEM_MB))
         }
-    } else if src_bk == .DynamicValve {
-        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
-            if tidx < st.multiblocks.tanks.len() {
-                let t: DynamicTank = st.multiblocks.tanks[tidx]
-                if t.content_kind == TANK_CONTENT_FLUID && t.amount >= MPBR_DROPLETS_PER_MB {
-                    (fluid_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_DIRECT_FLUID_MB))
-                } else { (0u64, 0i64) }
+    } else if bk == .Transmitter && !alt {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.PressurizedTube) {
+            if TransmitterGrid.cluster_of(st.transmitters, payload) is .Some(cb) {
+                let rate_drop: i64 = tx_pull_rate(.PressurizedTube, mpbr_tx_tier(st.transmitters, payload))
+                (cb.stored_key.bits, mpbr_min_i64(cb.stored, rate_drop) / MPBR_DROPLETS_PER_MB)
             } else { (0u64, 0i64) }
         } else { (0u64, 0i64) }
+    } else if bk == .ChemicalTank && !alt && pu < st.standalone_tanks.len() {
+        let tk: MekStandaloneTank = st.standalone_tanks[pu]
+        if tk.is_chemical && tk.content_key != 0u64 && tk.amount_mb > 0i64 {
+            (tk.content_key, mpbr_min_i64(tk.amount_mb, MPBR_DIRECT_CHEM_MB))
+        } else { (0u64, 0i64) }
+    } else if bk == .RadioactiveWasteBarrel && !alt && pu < st.multiblocks.barrels.len() {
+        let br: WasteBarrel = st.multiblocks.barrels[pu]
+        if br.chem_id != CHEM_EMPTY && br.chem_id != CHEM_SPENT_NUCLEAR_WASTE && br.amount >= MPBR_DROPLETS_PER_MB {
+            (chemical_key(br.chem_id).bits, mpbr_min_i64(br.amount / MPBR_DROPLETS_PER_MB, MPBR_DIRECT_CHEM_MB))
+        } else { (0u64, 0i64) }
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return (0u64, 0i64)
+        }
+        match mk {
+            .DynamicTank => if !alt && pidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[pidx]
+                if t.content_kind == TANK_CONTENT_CHEMICAL && t.amount >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                if !MbRecord.can_tick(fis.record) {
+                    (0u64, 0i64)
+                } else if !alt && fis.inner.heated_coolant >= MPBR_DROPLETS_PER_MB {
+                    let out_cid: u16 = if fis.inner.coolant_kind == COOLANT_SODIUM { CHEM_SUPERHEATED_SODIUM } else { CHEM_STEAM }
+                    (chemical_key(out_cid).bits, mpbr_min_i64(fis.inner.heated_coolant / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                } else if alt && fis.inner.waste >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(CHEM_NUCLEAR_WASTE).bits, mpbr_min_i64(fis.inner.waste / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                if !MbRecord.can_tick(b.record) {
+                    (0u64, 0i64)
+                } else if !alt && b.inner.steam >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(CHEM_STEAM).bits, mpbr_min_i64(b.inner.steam / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                } else if alt && b.inner.cooled_sodium >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(CHEM_SODIUM).bits, mpbr_min_i64(b.inner.cooled_sodium / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .FusionReactor => if !alt && pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                if MbRecord.can_tick(fu.record) && fu.steam >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(CHEM_STEAM).bits, mpbr_min_i64(fu.steam / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            .Sps => if !alt && pidx < st.multiblocks.sps_list.len() {
+                let sp: Sps = st.multiblocks.sps_list[pidx]
+                if MbRecord.can_tick(sp.record) && sp.antimatter >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(CHEM_ANTIMATTER).bits, mpbr_min_i64(sp.antimatter / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                } else { (0u64, 0i64) }
+            } else { (0u64, 0i64) },
+            _ => (0u64, 0i64),
+        }
     } else {
         (0u64, 0i64)
     }
-    if fk == 0u64 || avail_mb <= 0i64 {
-        return
+}
+
+priv fn mpbr_insert_chem_in(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    ck: u64,
+    cid: u16,
+    avail_mb: i64,
+) -> i64 {
+    if cid == CHEM_EMPTY || avail_mb <= 0i64 {
+        return 0i64
     }
-    let fid: u16 = resource.key_id(resource.key_from_bits(fk)).to_u16()
-    let moved_mb: i64 = if dst_bk == .Machine && dpu < st.machines.fluid_in_key.len() {
-        MekMachinePool.insert_fluid_in(mut st.machines, dpu, fk, avail_mb)
-    } else if dst_bk == .Transmitter {
-        if mpbr_tx_kind(st.transmitters, dst_p) == .Some(.MechanicalPipe) {
-            let rate_mb: i64 = tx_pull_rate(.MechanicalPipe, mpbr_tx_tier(st.transmitters, dst_p)) / MPBR_DROPLETS_PER_MB
+    let pu: u64 = payload.to_u64()
+    if bk == .Machine && pu < st.machines.chem_in_key.len() {
+        let added: i64 = MekMachinePool.insert_chem_in(mut st.machines, pu, ck, avail_mb)
+        if added == 0i64 && st.machines.kind[pu] == .ChemicalInfuser {
+            MekMachinePool.insert_chem_in2(mut st.machines, pu, ck, avail_mb)
+        } else {
+            added
+        }
+    } else if bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.PressurizedTube) {
+            let rate_mb: i64 = tx_pull_rate(.PressurizedTube, mpbr_tx_tier(st.transmitters, payload)) / MPBR_DROPLETS_PER_MB
             let want_mb: i64 = mpbr_min_i64(avail_mb, rate_mb)
-            let acc_drop: i64 = TransmitterGrid.insert(mut st.transmitters, dst_p, resource.key_from_bits(fk), want_mb * MPBR_DROPLETS_PER_MB, false)
+            let acc_drop: i64 = TransmitterGrid.insert(mut st.transmitters, payload, resource.key_from_bits(ck), want_mb * MPBR_DROPLETS_PER_MB, false)
             let rem_drop: i64 = acc_drop % MPBR_DROPLETS_PER_MB
             if rem_drop > 0i64 {
-                let _: i64 = TransmitterGrid.extract(mut st.transmitters, dst_p, resource.key_from_bits(fk), rem_drop, false)
+                let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, resource.key_from_bits(ck), rem_drop, false)
             }
             acc_drop / MPBR_DROPLETS_PER_MB
         } else { 0i64 }
-    } else if dst_bk == .DynamicValve {
-        if mpbr_lookup_formed_mb(st, dst_pos) is .Some((.DynamicTank, tidx)) {
-            if tidx < st.multiblocks.tanks.len() && fid != FLUID_EMPTY {
-                let t: DynamicTank = st.multiblocks.tanks[tidx]
-                let acc_drop: i64 = DynamicTank.insert_fluid(mut t, fid, avail_mb * MPBR_DROPLETS_PER_MB)
-                st.multiblocks.tanks[tidx] = t
-                acc_drop / MPBR_DROPLETS_PER_MB
-            } else { 0i64 }
+    } else if bk == .ChemicalTank && pu < st.standalone_tanks.len() {
+        let tk: MekStandaloneTank = st.standalone_tanks[pu]
+        if tk.is_chemical && (tk.amount_mb == 0i64 || tk.content_key == ck) {
+            let space: i64 = mpbr_max_i64(0i64, tk.capacity_mb - tk.amount_mb)
+            let mv: i64 = mpbr_min_i64(avail_mb, space)
+            if mv > 0i64 {
+                tk.content_key = ck
+                tk.amount_mb = tk.amount_mb + mv
+                st.standalone_tanks[pu] = tk
+            }
+            mv
         } else { 0i64 }
+    } else if bk == .RadioactiveWasteBarrel && pu < st.multiblocks.barrels.len() {
+        let br: WasteBarrel = st.multiblocks.barrels[pu]
+        let want_mb: i64 = mpbr_whole_mb_cap(br.capacity - br.amount, avail_mb)
+        let acc_drop: i64 = WasteBarrel.insert(mut br, cid, want_mb * MPBR_DROPLETS_PER_MB)
+        st.multiblocks.barrels[pu] = br
+        acc_drop / MPBR_DROPLETS_PER_MB
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return 0i64
+        }
+        match mk {
+            .DynamicTank => if pidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(t.capacity - t.amount, avail_mb)
+                let acc_drop: i64 = DynamicTank.insert_chemical(mut t, cid, want_mb * MPBR_DROPLETS_PER_MB)
+                let rem: i64 = acc_drop % MPBR_DROPLETS_PER_MB
+                if rem > 0i64 {
+                    let _: i64 = DynamicTank.extract_chemical(mut t, cid, rem)
+                }
+                st.multiblocks.tanks[pidx] = t
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                if cid == CHEM_FISSILE_FUEL {
+                    let want_mb: i64 = mpbr_whole_mb_cap(fis.fuel_cap - fis.inner.fuel, avail_mb)
+                    let acc_drop: i64 = FissionWrap.insert_fuel(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.fissions[pidx] = fis
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else if cid == CHEM_SODIUM && fis.inner.coolant_kind == COOLANT_SODIUM {
+                    let want_mb: i64 = mpbr_whole_mb_cap(fis.inner.coolant_cap - fis.inner.coolant, avail_mb)
+                    let acc_drop: i64 = FissionWrap.insert_coolant(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.fissions[pidx] = fis
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else { 0i64 }
+            } else { 0i64 },
+            .Turbine => if pidx < st.multiblocks.turbines.len() && (cid == CHEM_STEAM || cid == CHEM_WATER_VAPOR || cid == CHEM_WATER_VAPOR_ID) {
+                let tu: TurbineWrap = st.multiblocks.turbines[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(tu.inner.steam_cap - tu.inner.steam, avail_mb)
+                let acc_drop: i64 = TurbineWrap.insert_steam(mut tu, want_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.turbines[pidx] = tu
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            .Boiler => if pidx < st.multiblocks.boilers.len() && cid == CHEM_SUPERHEATED_SODIUM {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(b.inner.heated_sodium_cap - b.inner.superheated_sodium, avail_mb)
+                let acc_drop: i64 = BoilerWrap.insert_superheated_sodium(mut b, want_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.boilers[pidx] = b
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                if cid == CHEM_DEUTERIUM {
+                    let want_mb: i64 = mpbr_whole_mb_cap(fu.fuel_cap - fu.deuterium, avail_mb)
+                    let acc_drop: i64 = FusionReactor.insert_deuterium(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.fusions[pidx] = fu
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else if cid == CHEM_TRITIUM {
+                    let want_mb: i64 = mpbr_whole_mb_cap(fu.fuel_cap - fu.tritium, avail_mb)
+                    let acc_drop: i64 = FusionReactor.insert_tritium(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.fusions[pidx] = fu
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else if cid == CHEM_DT_FUEL {
+                    let want_mb: i64 = mpbr_whole_mb_cap(fu.fuel_cap - fu.dt_fuel, avail_mb)
+                    let acc_drop: i64 = FusionReactor.insert_dt_fuel(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
+                    st.multiblocks.fusions[pidx] = fu
+                    acc_drop / MPBR_DROPLETS_PER_MB
+                } else { 0i64 }
+            } else { 0i64 },
+            .Sps => if pidx < st.multiblocks.sps_list.len() && cid == CHEM_POLONIUM {
+                let sp: Sps = st.multiblocks.sps_list[pidx]
+                let want_mb: i64 = mpbr_whole_mb_cap(sp.polonium_cap - sp.polonium, avail_mb)
+                let acc_drop: i64 = Sps.insert_polonium(mut sp, want_mb * MPBR_DROPLETS_PER_MB)
+                st.multiblocks.sps_list[pidx] = sp
+                acc_drop / MPBR_DROPLETS_PER_MB
+            } else { 0i64 },
+            _ => 0i64,
+        }
     } else {
         0i64
     }
-    if moved_mb <= 0i64 {
-        return
-    }
-    if src_bk == .Machine && spu < st.machines.fluid_out_key.len() {
-        let _: i64 = MekMachinePool.extract_fluid_out(mut st.machines, spu, moved_mb)
-    } else if src_bk == .Transmitter {
-        let _: i64 = TransmitterGrid.extract(mut st.transmitters, src_p, resource.key_from_bits(fk), moved_mb * MPBR_DROPLETS_PER_MB, false)
-    } else if src_bk == .DynamicValve {
-        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
-            if tidx < st.multiblocks.tanks.len() {
-                let t: DynamicTank = st.multiblocks.tanks[tidx]
-                let _: i64 = DynamicTank.extract_fluid(mut t, fid, moved_mb * MPBR_DROPLETS_PER_MB)
-                st.multiblocks.tanks[tidx] = t
-            }
+}
+
+priv fn mpbr_extract_chem_out(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    ck: u64,
+    cid: u16,
+    moved_mb: i64,
+    alt: bool,
+) {
+    let pu: u64 = payload.to_u64()
+    let drop: i64 = moved_mb * MPBR_DROPLETS_PER_MB
+    if bk == .Machine && pu < st.machines.chem_out_key.len() {
+        if alt {
+            let _: i64 = MekMachinePool.extract_chem_out2(mut st.machines, pu, moved_mb)
+        } else {
+            let _: i64 = MekMachinePool.extract_chem_out(mut st.machines, pu, moved_mb)
+        }
+    } else if bk == .Transmitter {
+        let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, resource.key_from_bits(ck), drop, false)
+    } else if bk == .ChemicalTank && pu < st.standalone_tanks.len() {
+        let tk: MekStandaloneTank = st.standalone_tanks[pu]
+        let take: i64 = mpbr_min_i64(moved_mb, tk.amount_mb)
+        tk.amount_mb = tk.amount_mb - take
+        if tk.amount_mb == 0i64 { tk.content_key = 0u64 }
+        st.standalone_tanks[pu] = tk
+    } else if bk == .RadioactiveWasteBarrel && pu < st.multiblocks.barrels.len() {
+        let br: WasteBarrel = st.multiblocks.barrels[pu]
+        let _: i64 = WasteBarrel.extract(mut br, drop)
+        st.multiblocks.barrels[pu] = br
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return
+        }
+        match mk {
+            .DynamicTank => if pidx < st.multiblocks.tanks.len() {
+                let t: DynamicTank = st.multiblocks.tanks[pidx]
+                let _: i64 = DynamicTank.extract_chemical(mut t, cid, drop)
+                st.multiblocks.tanks[pidx] = t
+            },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                if alt {
+                    let _: i64 = FissionWrap.extract_waste(mut fis, drop)
+                } else {
+                    let _: i64 = FissionWrap.extract_heated_coolant(mut fis, drop)
+                }
+                st.multiblocks.fissions[pidx] = fis
+            },
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                if alt {
+                    let _: i64 = BoilerWrap.extract_cooled_sodium(mut b, drop)
+                } else {
+                    let _: i64 = BoilerWrap.extract_steam(mut b, drop)
+                }
+                st.multiblocks.boilers[pidx] = b
+            },
+            .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                let _: i64 = FusionReactor.extract_steam(mut fu, drop)
+                st.multiblocks.fusions[pidx] = fu
+            },
+            .Sps => if pidx < st.multiblocks.sps_list.len() {
+                let sp: Sps = st.multiblocks.sps_list[pidx]
+                let _: i64 = Sps.extract_antimatter(mut sp, drop)
+                st.multiblocks.sps_list[pidx] = sp
+            },
+            _ => {},
         }
     }
+}
+
+priv fn mpbr_try_chem_pass(
+    mut st: MekModState,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_pos: world_pool.DimPos,
+    dst_bk: MekBlockKind,
+    dst_p: u32,
+    dst_pos: world_pool.DimPos,
+    alt: bool,
+) -> i64 {
+    let (ck, avail_mb): (u64, i64) = mpbr_probe_chem_out(st, src_bk, src_p, src_pos, alt)
+    if ck == 0u64 || avail_mb <= 0i64 {
+        return 0i64
+    }
+    let cid: u16 = resource.key_id(resource.key_from_bits(ck)).to_u16()
+    let moved_mb: i64 = mpbr_insert_chem_in(mut st, dst_bk, dst_p, dst_pos, ck, cid, avail_mb)
+    if moved_mb > 0i64 {
+        mpbr_extract_chem_out(mut st, src_bk, src_p, src_pos, ck, cid, moved_mb, alt)
+    }
+    moved_mb
 }
 
 priv fn mpbr_step_chemical(
@@ -283,86 +806,225 @@ priv fn mpbr_step_chemical(
     dst_p: u32,
     dst_pos: world_pool.DimPos,
 ) {
-    let spu: u64 = src_p.to_u64()
-    let dpu: u64 = dst_p.to_u64()
-    let (ck, avail_mb, use_out2): (u64, i64, bool) = if src_bk == .Machine && spu < st.machines.chem_out_key.len() {
-        if st.machines.chem_out_key[spu] != 0u64 && st.machines.chem_out_mb[spu] > 0i64 {
-            (st.machines.chem_out_key[spu], mpbr_min_i64(st.machines.chem_out_mb[spu], MPBR_DIRECT_CHEM_MB), false)
-        } else {
-            (st.machines.chem_out2_key[spu], mpbr_min_i64(st.machines.chem_out2_mb[spu], MPBR_DIRECT_CHEM_MB), true)
-        }
-    } else if src_bk == .Transmitter {
-        if mpbr_tx_kind(st.transmitters, src_p) == .Some(.PressurizedTube) {
-            if TransmitterGrid.cluster_of(st.transmitters, src_p) is .Some(cb) {
-                let rate_drop: i64 = tx_pull_rate(.PressurizedTube, mpbr_tx_tier(st.transmitters, src_p))
-                (cb.stored_key.bits, mpbr_min_i64(cb.stored, rate_drop) / MPBR_DROPLETS_PER_MB, false)
-            } else { (0u64, 0i64, false) }
-        } else { (0u64, 0i64, false) }
-    } else if src_bk == .DynamicValve {
-        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
-            if tidx < st.multiblocks.tanks.len() {
-                let t: DynamicTank = st.multiblocks.tanks[tidx]
-                if t.content_kind == TANK_CONTENT_CHEMICAL && t.amount >= MPBR_DROPLETS_PER_MB {
-                    (chemical_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_DIRECT_CHEM_MB), false)
-                } else { (0u64, 0i64, false) }
-            } else { (0u64, 0i64, false) }
-        } else { (0u64, 0i64, false) }
-    } else {
-        (0u64, 0i64, false)
+    if mpbr_try_chem_pass(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos, false) == 0i64 {
+        let _: i64 = mpbr_try_chem_pass(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos, true)
     }
-    if ck == 0u64 || avail_mb <= 0i64 {
-        return
-    }
-    let cid: u16 = resource.key_id(resource.key_from_bits(ck)).to_u16()
-    let moved_mb: i64 = if dst_bk == .Machine && dpu < st.machines.chem_in_key.len() {
-        let added: i64 = MekMachinePool.insert_chem_in(mut st.machines, dpu, ck, avail_mb)
-        if added == 0i64 && st.machines.kind[dpu] == .ChemicalInfuser {
-            MekMachinePool.insert_chem_in2(mut st.machines, dpu, ck, avail_mb)
-        } else {
-            added
-        }
-    } else if dst_bk == .Transmitter {
-        if mpbr_tx_kind(st.transmitters, dst_p) == .Some(.PressurizedTube) {
-            let rate_mb: i64 = tx_pull_rate(.PressurizedTube, mpbr_tx_tier(st.transmitters, dst_p)) / MPBR_DROPLETS_PER_MB
-            let want_mb: i64 = mpbr_min_i64(avail_mb, rate_mb)
-            let acc_drop: i64 = TransmitterGrid.insert(mut st.transmitters, dst_p, resource.key_from_bits(ck), want_mb * MPBR_DROPLETS_PER_MB, false)
-            let rem_drop: i64 = acc_drop % MPBR_DROPLETS_PER_MB
-            if rem_drop > 0i64 {
-                let _: i64 = TransmitterGrid.extract(mut st.transmitters, dst_p, resource.key_from_bits(ck), rem_drop, false)
+}
+
+// Returns (supported, temp_mk, heat_cap_j_per_k, avail_out_j, rate_lim_j).
+priv fn mpbr_probe_heat(
+    st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+) -> (bool, i64, i64, i64, i64) {
+    if bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.ThermodynamicConductor) {
+            if TransmitterGrid.cluster_of(st.transmitters, payload) is .Some(cb) {
+                let stored: i64 = if cb.stored_key == tx_heat_key() && cb.stored > 0i64 { cb.stored } else { 0i64 }
+                let rate: i64 = tx_pull_rate(.ThermodynamicConductor, mpbr_tx_tier(st.transmitters, payload))
+                (true, thermo.clamp_temp_mk(thermo.sat_add_i64(thermo.TEMP_AMBIENT_MK, stored)), 1_000i64, stored, rate)
+            } else {
+                (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64)
             }
-            acc_drop / MPBR_DROPLETS_PER_MB
+        } else {
+            (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64)
+        }
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64)
+        }
+        match mk {
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                if MbRecord.can_tick(b.record) {
+                    let cap: i64 = mpbr_max_i64(1i64, b.inner.heat_capacity)
+                    let avail: i64 = mpbr_max_i64(0i64, b.inner.stored_heat_j)
+                    (true, thermo.clamp_temp_mk(b.inner.temp_mk), cap, avail, MPBR_DIRECT_HEAT_RATE)
+                } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) }
+            } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) },
+            .EvapTower => if pidx < st.multiblocks.evaps.len() {
+                let ev: EvapWrap = st.multiblocks.evaps[pidx]
+                if MbRecord.can_tick(ev.record) {
+                    let cap: i64 = mpbr_max_i64(1_000i64, thermo.sat_mul_i64(ev.inner.height.to_i64(), 1_000i64))
+                    let excess_mk: i64 = mpbr_max_i64(0i64, ev.inner.temp_mk - ev.inner.ambient_mk)
+                    let avail: i64 = thermo.mul_div_i64(excess_mk, cap, 1_000i64)
+                    (true, thermo.clamp_temp_mk(ev.inner.temp_mk), cap, avail, MPBR_DIRECT_HEAT_RATE)
+                } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) }
+            } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) },
+            .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                if MbRecord.can_tick(fu.record) {
+                    let avail: i64 = mpbr_max_i64(0i64, fu.case_temp_mk - thermo.TEMP_AMBIENT_MK)
+                    (true, thermo.clamp_temp_mk(fu.case_temp_mk), 1_000i64, avail, MPBR_DIRECT_HEAT_RATE)
+                } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) }
+            } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                if MbRecord.can_tick(fis.record) {
+                    let cap: i64 = mpbr_max_i64(1i64, fis.inner.heat_capacity)
+                    let excess_mk: i64 = mpbr_max_i64(0i64, fis.inner.temp_mk - thermo.TEMP_AMBIENT_MK)
+                    let avail: i64 = thermo.mul_div_i64(excess_mk, cap, 1_000i64)
+                    (true, thermo.clamp_temp_mk(fis.inner.temp_mk), cap, avail, MPBR_DIRECT_HEAT_RATE)
+                } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) }
+            } else { (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64) },
+            _ => (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64),
+        }
+    } else {
+        (false, thermo.TEMP_AMBIENT_MK, 1_000i64, 0i64, 0i64)
+    }
+}
+
+priv fn mpbr_insert_heat(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    want_j: i64,
+) -> i64 {
+    if want_j <= 0i64 {
+        return 0i64
+    }
+    if bk == .Transmitter {
+        if mpbr_tx_kind(st.transmitters, payload) == .Some(.ThermodynamicConductor) {
+            TransmitterGrid.insert(mut st.transmitters, payload, tx_heat_key(), want_j, false)
         } else { 0i64 }
-    } else if dst_bk == .DynamicValve {
-        if mpbr_lookup_formed_mb(st, dst_pos) is .Some((.DynamicTank, tidx)) {
-            if tidx < st.multiblocks.tanks.len() && cid != CHEM_EMPTY {
-                let t: DynamicTank = st.multiblocks.tanks[tidx]
-                let acc_drop: i64 = DynamicTank.insert_chemical(mut t, cid, avail_mb * MPBR_DROPLETS_PER_MB)
-                st.multiblocks.tanks[tidx] = t
-                acc_drop / MPBR_DROPLETS_PER_MB
-            } else { 0i64 }
-        } else { 0i64 }
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return 0i64
+        }
+        match mk {
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                if !MbRecord.can_tick(b.record) { return 0i64 }
+                let before: i64 = b.inner.stored_heat_j
+                BoilerWrap.inject_heat_j(mut b, want_j)
+                let moved: i64 = mpbr_max_i64(0i64, b.inner.stored_heat_j - before)
+                let cap: i64 = mpbr_max_i64(1i64, b.inner.heat_capacity)
+                b.inner.temp_mk = thermo.clamp_temp_mk(thermo.sat_add_i64(thermo.TEMP_AMBIENT_MK, thermo.mul_div_i64(b.inner.stored_heat_j, 1_000i64, cap)))
+                st.multiblocks.boilers[pidx] = b
+                moved
+            } else { 0i64 },
+            .EvapTower => if pidx < st.multiblocks.evaps.len() {
+                let ev: EvapWrap = st.multiblocks.evaps[pidx]
+                if !MbRecord.can_tick(ev.record) { return 0i64 }
+                let cap: i64 = mpbr_max_i64(1_000i64, thermo.sat_mul_i64(ev.inner.height.to_i64(), 1_000i64))
+                let dt: i64 = thermo.mul_div_i64(want_j, 1_000i64, cap)
+                if dt <= 0i64 { return 0i64 }
+                let next_t: i64 = mpbr_min_i64(EVAP_TEMP_MAX_MK, thermo.sat_add_i64(ev.inner.temp_mk, dt))
+                let act_dt: i64 = mpbr_max_i64(0i64, next_t - ev.inner.temp_mk)
+                if act_dt <= 0i64 { return 0i64 }
+                ev.inner.temp_mk = next_t
+                st.multiblocks.evaps[pidx] = ev
+                mpbr_min_i64(want_j, thermo.mul_div_i64(act_dt, cap, 1_000i64))
+            } else { 0i64 },
+            .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                if !MbRecord.can_tick(fu.record) { return 0i64 }
+                let next_t: i64 = thermo.clamp_temp_mk(thermo.sat_add_i64(fu.case_temp_mk, want_j))
+                let moved: i64 = mpbr_max_i64(0i64, next_t - fu.case_temp_mk)
+                fu.case_temp_mk = next_t
+                st.multiblocks.fusions[pidx] = fu
+                moved
+            } else { 0i64 },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                if !MbRecord.can_tick(fis.record) { return 0i64 }
+                let cap: i64 = mpbr_max_i64(1i64, fis.inner.heat_capacity)
+                let dt: i64 = thermo.mul_div_i64(want_j, 1_000i64, cap)
+                if dt <= 0i64 { return 0i64 }
+                let next_t: i64 = thermo.clamp_temp_mk(thermo.sat_add_i64(fis.inner.temp_mk, dt))
+                let act_dt: i64 = mpbr_max_i64(0i64, next_t - fis.inner.temp_mk)
+                if act_dt <= 0i64 { return 0i64 }
+                fis.inner.temp_mk = next_t
+                st.multiblocks.fissions[pidx] = fis
+                mpbr_min_i64(want_j, mpbr_max_i64(1i64, thermo.mul_div_i64(act_dt, cap, 1_000i64)))
+            } else { 0i64 },
+            _ => 0i64,
+        }
     } else {
         0i64
     }
-    if moved_mb <= 0i64 {
+}
+
+priv fn mpbr_extract_heat(
+    mut st: MekModState,
+    bk: MekBlockKind,
+    payload: u32,
+    pos: world_pool.DimPos,
+    moved_j: i64,
+) {
+    if moved_j <= 0i64 {
         return
     }
-    if src_bk == .Machine && spu < st.machines.chem_out_key.len() {
-        if use_out2 {
-            let _: i64 = MekMachinePool.extract_chem_out2(mut st.machines, spu, moved_mb)
-        } else {
-            let _: i64 = MekMachinePool.extract_chem_out(mut st.machines, spu, moved_mb)
+    if bk == .Transmitter {
+        let _: i64 = TransmitterGrid.extract(mut st.transmitters, payload, tx_heat_key(), moved_j, false)
+    } else if mek_block_is_mb_port(bk) {
+        let .Some((mk, pidx)) = mpbr_lookup_formed_mb(st, pos) else {
+            return
         }
-    } else if src_bk == .Transmitter {
-        let _: i64 = TransmitterGrid.extract(mut st.transmitters, src_p, resource.key_from_bits(ck), moved_mb * MPBR_DROPLETS_PER_MB, false)
-    } else if src_bk == .DynamicValve {
-        if mpbr_lookup_formed_mb(st, src_pos) is .Some((.DynamicTank, tidx)) {
-            if tidx < st.multiblocks.tanks.len() {
-                let t: DynamicTank = st.multiblocks.tanks[tidx]
-                let _: i64 = DynamicTank.extract_chemical(mut t, cid, moved_mb * MPBR_DROPLETS_PER_MB)
-                st.multiblocks.tanks[tidx] = t
-            }
+        match mk {
+            .Boiler => if pidx < st.multiblocks.boilers.len() {
+                let b: BoilerWrap = st.multiblocks.boilers[pidx]
+                let take: i64 = mpbr_min_i64(moved_j, mpbr_max_i64(0i64, b.inner.stored_heat_j))
+                b.inner.stored_heat_j = b.inner.stored_heat_j - take
+                let cap: i64 = mpbr_max_i64(1i64, b.inner.heat_capacity)
+                b.inner.temp_mk = thermo.clamp_temp_mk(thermo.sat_add_i64(thermo.TEMP_AMBIENT_MK, thermo.mul_div_i64(b.inner.stored_heat_j, 1_000i64, cap)))
+                st.multiblocks.boilers[pidx] = b
+            },
+            .EvapTower => if pidx < st.multiblocks.evaps.len() {
+                let ev: EvapWrap = st.multiblocks.evaps[pidx]
+                let cap: i64 = mpbr_max_i64(1_000i64, thermo.sat_mul_i64(ev.inner.height.to_i64(), 1_000i64))
+                let dt: i64 = thermo.mul_div_i64(moved_j, 1_000i64, cap)
+                ev.inner.temp_mk = mpbr_max_i64(ev.inner.ambient_mk, thermo.sat_sub_i64(ev.inner.temp_mk, dt))
+                st.multiblocks.evaps[pidx] = ev
+            },
+            .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                let fu: FusionReactor = st.multiblocks.fusions[pidx]
+                fu.case_temp_mk = mpbr_max_i64(thermo.TEMP_AMBIENT_MK, thermo.sat_sub_i64(fu.case_temp_mk, moved_j))
+                st.multiblocks.fusions[pidx] = fu
+            },
+            .FissionReactor => if pidx < st.multiblocks.fissions.len() {
+                let fis: FissionWrap = st.multiblocks.fissions[pidx]
+                let cap: i64 = mpbr_max_i64(1i64, fis.inner.heat_capacity)
+                let dt: i64 = thermo.mul_div_i64(moved_j, 1_000i64, cap)
+                fis.inner.temp_mk = mpbr_max_i64(thermo.TEMP_AMBIENT_MK, thermo.sat_sub_i64(fis.inner.temp_mk, dt))
+                st.multiblocks.fissions[pidx] = fis
+            },
+            _ => {},
         }
+    }
+}
+
+priv fn mpbr_step_heat(
+    mut st: MekModState,
+    src_bk: MekBlockKind,
+    src_p: u32,
+    src_pos: world_pool.DimPos,
+    dst_bk: MekBlockKind,
+    dst_p: u32,
+    dst_pos: world_pool.DimPos,
+) {
+    let (s_ok, s_temp, s_cap, s_avail, s_rate): (bool, i64, i64, i64, i64) = mpbr_probe_heat(st, src_bk, src_p, src_pos)
+    if !s_ok || s_avail <= 0i64 || s_rate <= 0i64 {
+        return
+    }
+    let (d_ok, d_temp, d_cap, _d_avail, d_rate): (bool, i64, i64, i64, i64) = mpbr_probe_heat(st, dst_bk, dst_p, dst_pos)
+    if !d_ok || d_rate <= 0i64 || s_temp <= d_temp {
+        return
+    }
+    let delta_mk: i64 = thermo.sat_sub_i64(s_temp, d_temp)
+    let min_cap: i64 = mpbr_min_i64(s_cap, d_cap)
+    let eq_j: i64 = thermo.mul_div_i64(delta_mk, min_cap, 2_000i64)
+    let cond_j: i64 = delta_mk / (2i64 * TX_CONDUCTOR_INV_CONDUCTION)
+    let flow_j: i64 = mpbr_min_i64(eq_j, cond_j)
+    if flow_j <= 0i64 {
+        return
+    }
+    let want_j: i64 = mpbr_min_i64(flow_j, mpbr_min_i64(s_avail, mpbr_min_i64(s_rate, d_rate)))
+    let moved_j: i64 = mpbr_insert_heat(mut st, dst_bk, dst_p, dst_pos, want_j)
+    if moved_j > 0i64 {
+        mpbr_extract_heat(mut st, src_bk, src_p, src_pos, moved_j)
     }
 }
 
@@ -537,6 +1199,9 @@ pub fn mek_step_port_transfers(mut st: MekModState) {
                             }
                             if (overlap & MEK_PORT_MASK_CHEMICAL) != 0u8 {
                                 mpbr_step_chemical(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos)
+                            }
+                            if (overlap & MEK_PORT_MASK_HEAT) != 0u8 {
+                                mpbr_step_heat(mut st, src_bk, src_p, src_pos, dst_bk, dst_p, dst_pos)
                             }
                             if (overlap & MEK_PORT_MASK_ITEM) != 0u8 {
                                 if src_bk == .Machine && dst_bk == .Machine {

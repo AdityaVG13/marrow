@@ -26,6 +26,13 @@ pub const OBELISK_SCHEMA_HASH: u64 = 0x4549_4F5F_4F42_4C31u64
 pub const OBELISK_MAX_RAW_BYTES: u32 = 16_777_216u32
 
 priv const OB_MAX_LIST_LEN: u64 = 65_536u64
+priv const OB_EXT_MAGIC: u32 = 0x3158_424Fu32
+priv const OB_EXT_VERSION: u16 = 1u16
+priv const OB_EXT_HDR_BYTES: u64 = 12u64
+priv const OB_EXT_HOPPER_POS_BYTES: u64 = 20u64
+
+/// Default internal Forge Energy capacity used when bridging conduits into an `Obelisk`.
+pub const OBELISK_DEFAULT_ENERGY_CAP: i64 = 100_000i64
 
 /// Functional variant of a placed `Obelisk`.
 @derive(Copy, Eq)
@@ -219,6 +226,16 @@ pub struct ImpulseHopper {
     pub energy_per_batch: i64
     /// When `true`, input keys must match ghost metadata hash exactly; otherwise base key matches.
     pub match_meta: bool
+    /// Dimension identifier of this placed `ImpulseHopper` (valid when `has_pos == true`).
+    pub dim: i32
+    /// Block X coordinate of this placed `ImpulseHopper` (valid when `has_pos == true`).
+    pub x: i32
+    /// Block Y coordinate of this placed `ImpulseHopper` (valid when `has_pos == true`).
+    pub y: i32
+    /// Block Z coordinate of this placed `ImpulseHopper` (valid when `has_pos == true`).
+    pub z: i32
+    /// `true` when `(dim, x, y, z)` carries an explicit world placement coordinate.
+    pub has_pos: bool
 }
 
 /// Constructs an empty `ImpulseHopper` with 6 input/output slots (limit `64`) and default FE limits.
@@ -231,7 +248,32 @@ pub fn ImpulseHopper.new() -> ImpulseHopper {
         energy_cap: IMPULSE_HOPPER_DEFAULT_ENERGY_CAP,
         energy_per_batch: IMPULSE_HOPPER_DEFAULT_FE_PER_BATCH,
         match_meta: true,
+        dim: 0i32,
+        x: 0i32,
+        y: 0i32,
+        z: 0i32,
+        has_pos: false,
     }
+}
+
+/// Constructs an empty `ImpulseHopper` anchored at world coordinate `(dim, x, y, z)`.
+pub fn ImpulseHopper.new_at(dim: i32, x: i32, y: i32, z: i32) -> ImpulseHopper {
+    let h: ImpulseHopper = ImpulseHopper.new()
+    h.dim = dim
+    h.x = x
+    h.y = y
+    h.z = z
+    h.has_pos = true
+    h
+}
+
+/// Assigns the world coordinate `(dim, x, y, z)` on `h` and marks `h.has_pos = true`.
+pub fn ImpulseHopper.set_pos(mut h: ImpulseHopper, dim: i32, x: i32, y: i32, z: i32) {
+    h.dim = dim
+    h.x = x
+    h.y = y
+    h.z = z
+    h.has_pos = true
 }
 
 /// Configures ghost-filter lane `slot` (`0..5`) to require `count` of `key`.
@@ -403,13 +445,200 @@ pub fn SoulVial.release(mut v: SoulVial) -> Option<(u32, f32)> {
     .Some(out)
 }
 
-/// Returns the single-bit `Obelisk.mob_filter_mask` corresponding to `v` when captured and
-/// `entity_id_hash < 64`, or `0` otherwise.
+/// Returns a non-zero single-bit mask for a captured `SoulVial`, never shifting by `>= 64`.
+///
+/// For `entity_id_hash < 64` this is `1 << entity_id_hash` (exact bit); for 28-bit IDs `>= 64`
+/// this returns the folded Bloom bit `1 << (entity_id_hash & 63)`. Use `ObeliskEntityFilter`
+/// for collision-free exact membership on entity IDs `>= 64`.
 pub fn SoulVial.filter_bit(v: SoulVial) -> u64 {
-    if !v.captured || v.entity_id_hash >= 64u32 {
+    if !v.captured || v.entity_id_hash == 0u32 {
         return 0u64
     }
-    1u64 << v.entity_id_hash.to_u64()
+    1u64 << (v.entity_id_hash & 63u32).to_u64()
+}
+
+/// Returns the captured 32-bit entity ID hash of `v`, or `.None` when empty.
+pub fn SoulVial.filter_id(v: SoulVial) -> Option<u32> {
+    if !v.captured || v.entity_id_hash == 0u32 {
+        .None
+    } else {
+        .Some(v.entity_id_hash)
+    }
+}
+
+/// Returns `true` when `v` holds a captured soul whose exact `entity_id_hash` equals `entity_id`.
+pub fn SoulVial.matches_entity_id(v: SoulVial, entity_id: u32) -> bool {
+    v.captured && v.entity_id_hash != 0u32 && v.entity_id_hash == entity_id
+}
+
+/// Collision-free entity filter combining a fast 64-bit Bloom/legacy mask with exact
+/// 32-bit folded IDs (including all 28-bit `canonical_fold_id28` IDs `>= 64`) and optional
+/// full 64-bit `xxh64("ns:entity", 0)` entity hashes.
+@derive(Eq)
+pub struct ObeliskEntityFilter {
+    /// Fast 64-bit mask (`bit (id & 63)` set for each member; exact for legacy IDs `< 64`).
+    pub fast_mask: u64
+    /// Exact non-zero 32-bit entity IDs accepted by this filter (no duplicates).
+    pub exact_ids: Vec<u32>
+    /// Optional exact 64-bit canonical entity hashes accepted by this filter (no duplicates).
+    pub exact_hashes: Vec<u64>
+}
+
+/// Constructs an empty `ObeliskEntityFilter` that matches no entities.
+pub fn ObeliskEntityFilter.new() -> ObeliskEntityFilter {
+    ObeliskEntityFilter {
+        fast_mask: 0u64,
+        exact_ids: Vec.new<u32>(),
+        exact_hashes: Vec.new<u64>(),
+    }
+}
+
+/// Constructs an `ObeliskEntityFilter` initialized from a legacy 64-bit `mob_filter_mask`.
+pub fn ObeliskEntityFilter.from_mask(mask: u64) -> ObeliskEntityFilter {
+    let ids: Vec<u32> = Vec.new<u32>()
+    let bit_i: u32 = 0u32
+    while bit_i < 64u32 {
+        if (mask & (1u64 << bit_i.to_u64())) != 0u64 {
+            ids.push(bit_i)
+        }
+        bit_i += 1u32
+    }
+    ObeliskEntityFilter {
+        fast_mask: mask,
+        exact_ids: move ids,
+        exact_hashes: Vec.new<u64>(),
+    }
+}
+
+/// Adds an exact 32-bit entity ID (including 28-bit IDs `>= 64`) to `f`.
+pub fn ObeliskEntityFilter.add_id(mut f: ObeliskEntityFilter, entity_id: u32) {
+    if entity_id == 0u32 {
+        return
+    }
+    f.fast_mask = f.fast_mask | (1u64 << (entity_id & 63u32).to_u64())
+    let i: u64 = 0u64
+    while i < f.exact_ids.len() {
+        if f.exact_ids[i] == entity_id {
+            return
+        }
+        i += 1u64
+    }
+    f.exact_ids.push(entity_id)
+}
+
+/// Adds the entity captured inside `v` (if non-empty) to `f`.
+pub fn ObeliskEntityFilter.add_vial(mut f: ObeliskEntityFilter, v: SoulVial) {
+    if v.captured && v.entity_id_hash != 0u32 {
+        ObeliskEntityFilter.add_id(mut f, v.entity_id_hash)
+    }
+}
+
+/// Adds a full 64-bit canonical entity hash (`xxh64("ns:entity", 0)`) and its folded 28-bit ID to `f`.
+pub fn ObeliskEntityFilter.add_hash(mut f: ObeliskEntityFilter, entity_hash: u64) {
+    if entity_hash == 0u64 {
+        return
+    }
+    let folded: u32 = content.canonical_fold_id28(entity_hash)
+    ObeliskEntityFilter.add_id(mut f, folded)
+    let i: u64 = 0u64
+    while i < f.exact_hashes.len() {
+        if f.exact_hashes[i] == entity_hash {
+            return
+        }
+        i += 1u64
+    }
+    f.exact_hashes.push(entity_hash)
+}
+
+/// Removes `entity_id` from `f` and recomputes `f.fast_mask`.
+pub fn ObeliskEntityFilter.remove_id(mut f: ObeliskEntityFilter, entity_id: u32) {
+    let i: u64 = 0u64
+    while i < f.exact_ids.len() {
+        if f.exact_ids[i] == entity_id {
+            let _: u32 = try { f.exact_ids.swap_remove(i)? } catch { std.NotFound { .. } => 0u32 }
+            break
+        }
+        i += 1u64
+    }
+    let mask: u64 = 0u64
+    let j: u64 = 0u64
+    while j < f.exact_ids.len() {
+        mask = mask | (1u64 << (f.exact_ids[j] & 63u32).to_u64())
+        j += 1u64
+    }
+    f.fast_mask = mask
+}
+
+/// Returns `true` when `entity_id` (any `u32`, including 28-bit IDs `>= 64`) is matched by `f`.
+/// Zero-allocation with an `O(1)` 64-bit fast-reject mask.
+pub fn ObeliskEntityFilter.matches_id(f: ObeliskEntityFilter, entity_id: u32) -> bool {
+    let bit: u64 = 1u64 << (entity_id & 63u32).to_u64()
+    if (f.fast_mask & bit) == 0u64 {
+        return false
+    }
+    if f.exact_ids.len() == 0u64 {
+        return entity_id < 64u32
+    }
+    let i: u64 = 0u64
+    while i < f.exact_ids.len() {
+        if f.exact_ids[i] == entity_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` when a full 64-bit canonical entity hash is matched by `f`.
+pub fn ObeliskEntityFilter.matches_hash(f: ObeliskEntityFilter, entity_hash: u64) -> bool {
+    if entity_hash == 0u64 {
+        return false
+    }
+    if f.exact_hashes.len() > 0u64 {
+        let i: u64 = 0u64
+        while i < f.exact_hashes.len() {
+            if f.exact_hashes[i] == entity_hash {
+                return true
+            }
+            i += 1u64
+        }
+        return false
+    }
+    ObeliskEntityFilter.matches_id(f, content.canonical_fold_id28(entity_hash))
+}
+
+/// Returns `true` when any active, powered `ObeliskKind.Aversion` obelisk in `obelisks` covers
+/// `(dim, x, y, z)` and matches `mob_type_id` using its parallel `filters[i]` (supporting all
+/// 32-bit/28-bit entity IDs `>= 64`) or falling back to `ob.mob_filter_mask` for `< 64`.
+pub fn is_spawn_blocked_filtered(
+    obelisks: [Obelisk],
+    filters: [ObeliskEntityFilter],
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    mob_type_id: u32,
+) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = obelisks.len()
+    while i < n {
+        let ob: Obelisk = obelisks[i]
+        if ob.active
+            && ob.energy > 0i64
+            && ob.kind == ObeliskKind.Aversion
+            && Obelisk.in_range(ob, dim, x, y, z)
+        {
+            if i < filters.len() {
+                if ObeliskEntityFilter.matches_id(filters[i], mob_type_id) {
+                    return true
+                }
+            } else if mob_type_id < 64u32 && (ob.mob_filter_mask & (1u64 << mob_type_id.to_u64())) != 0u64 {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
 }
 
 /// Bundled persistence state for obelisks, an optional/list of impulse hoppers, and soul vials.
@@ -457,6 +686,14 @@ priv fn ob_read_bool(raw: [u8], mut pos: u64) -> bool fails { save.SaveError } {
 pub fn encode_obelisk_state_blob(
     state: ObeliskState,
     compress: bool,
+) -> Vec<u8> fails { save.SaveError } {
+    encode_obelisk_state_blob_impl(state, compress, true)?
+}
+
+priv fn encode_obelisk_state_blob_impl(
+    state: ObeliskState,
+    compress: bool,
+    include_hopper_pos: bool,
 ) -> Vec<u8> fails { save.SaveError } {
     if state.obelisks.len() > OB_MAX_LIST_LEN
         || state.hoppers.len() > OB_MAX_LIST_LEN
@@ -511,6 +748,31 @@ pub fn encode_obelisk_state_blob(
         ob_push_f32_le(mut out, v.hp)
         out.push_byte(if v.captured { 1u8 } else { 0u8 })
         i += 1u64
+    }
+    let pos_count: u32 = 0u32
+    i = 0u64
+    while i < state.hoppers.len() {
+        if state.hoppers[i].has_pos {
+            pos_count += 1u32
+        }
+        i += 1u64
+    }
+    if include_hopper_pos && pos_count > 0u32 {
+        out.push_u32_le(OB_EXT_MAGIC)
+        out.push_u16_le(OB_EXT_VERSION)
+        out.push_u16_le(0u16)
+        out.push_u32_le(pos_count)
+        i = 0u64
+        while i < state.hoppers.len() {
+            if state.hoppers[i].has_pos {
+                out.push_u32_le(i.to_u32())
+                out.push_u32_le(state.hoppers[i].dim.to_u32())
+                out.push_u32_le(state.hoppers[i].x.to_u32())
+                out.push_u32_le(state.hoppers[i].y.to_u32())
+                out.push_u32_le(state.hoppers[i].z.to_u32())
+            }
+            i += 1u64
+        }
     }
     save.try_encode_blob(OBELISK_SCHEMA_HASH, OBELISK_SCHEMA_VERSION, out.view_of(), compress)?
 }
@@ -611,6 +873,11 @@ pub fn decode_obelisk_state_blob(raw: [u8]) -> ObeliskState fails { save.SaveErr
             energy_cap: if cap < 0i64 { 0i64 } else { cap },
             energy_per_batch: if per < 0i64 { 0i64 } else { per },
             match_meta: mm,
+            dim: 0i32,
+            x: 0i32,
+            y: 0i32,
+            z: 0i32,
+            has_pos: false,
         })
         i += 1u64
     }
@@ -635,7 +902,39 @@ pub fn decode_obelisk_state_blob(raw: [u8]) -> ObeliskState fails { save.SaveErr
     }
 
     if pos != buf.len() {
-        fail save.SaveError.BadHeader
+        if buf.len() - pos < OB_EXT_HDR_BYTES {
+            fail save.SaveError.BadHeader
+        }
+        let magic: u32 = wire.get_u32_le(buf, ob_take(buf.len(), mut pos, 4u64)?)
+        let ver: u16 = wire.get_u16_le(buf, ob_take(buf.len(), mut pos, 2u64)?)
+        let flags: u16 = wire.get_u16_le(buf, ob_take(buf.len(), mut pos, 2u64)?)
+        let pc: u64 = wire.get_u32_le(buf, ob_take(buf.len(), mut pos, 4u64)?).to_u64()
+        let rem: u64 = buf.len() - pos
+        if magic != OB_EXT_MAGIC
+            || ver != OB_EXT_VERSION
+            || flags != 0u16
+            || pc > rem / OB_EXT_HOPPER_POS_BYTES
+            || pc * OB_EXT_HOPPER_POS_BYTES != rem
+        {
+            fail save.SaveError.BadHeader
+        }
+        let pi: u64 = 0u64
+        while pi < pc {
+            let hidx: u64 = wire.get_u32_le(buf, ob_take(buf.len(), mut pos, 4u64)?).to_u64()
+            let hdim: i32 = wire.get_i32_le(buf, ob_take(buf.len(), mut pos, 4u64)?)
+            let hx: i32 = wire.get_i32_le(buf, ob_take(buf.len(), mut pos, 4u64)?)
+            let hy: i32 = wire.get_i32_le(buf, ob_take(buf.len(), mut pos, 4u64)?)
+            let hz: i32 = wire.get_i32_le(buf, ob_take(buf.len(), mut pos, 4u64)?)
+            if hidx >= hoppers.len() {
+                fail save.SaveError.BadHeader
+            }
+            hoppers[hidx].dim = hdim
+            hoppers[hidx].x = hx
+            hoppers[hidx].y = hy
+            hoppers[hidx].z = hz
+            hoppers[hidx].has_pos = true
+            pi += 1u64
+        }
     }
     ObeliskState {
         obelisks: move obelisks,

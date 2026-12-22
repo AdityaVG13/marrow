@@ -605,6 +605,14 @@ pub struct MachinePool {
     pub paint_source_keys: Vec<u64>
     /// Canonical block identifier strings (`"minecraft:stone_bricks"`) parallel to `paint_source_keys`.
     pub paint_source_blocks: Vec<str>
+    /// Registered `craft.RecipeDef.id` values with explicit `EioSagBonusMode` overrides.
+    pub sag_bonus_ids: Vec<u32>
+    /// Encoded `EioSagBonusMode` byte (`0=None`, `1=ChanceOnly`, `2=MultiplyOutput`) parallel to `sag_bonus_ids`.
+    pub sag_bonus_modes: Vec<u8>
+    /// Compiled `craft.TagStore` queried by `step_machines` for tag-based recipe ingredients.
+    pub tags: Option<craft.TagStore>
+    /// `true` when `tags` holds at least one tag (enables fast-path skip when `false`).
+    pub has_tags: bool
 }
 
 priv fn emch_kind_base_use(kind: MachineKind) -> f32 {
@@ -833,6 +841,10 @@ pub fn MachinePool.new(cap: u64) -> MachinePool {
         recipe_xp_reward_milli: Vec.new<i32>(),
         paint_source_keys: Vec.new<u64>(),
         paint_source_blocks: Vec.new<str>(),
+        sag_bonus_ids: Vec.new<u32>(),
+        sag_bonus_modes: Vec.new<u8>(),
+        tags: .Some(craft.TagStore.new()),
+        has_tags: false,
     }
 }
 
@@ -1369,6 +1381,86 @@ pub fn MachinePool.add_fuel(mut pool: MachinePool, key: resource.ResourceKey, bu
     }
     pool.fuel_keys.push(key.bits)
     pool.fuel_ticks.push(burn_ticks)
+}
+
+/// Registers the 10 canonical vanilla solid fuels (`coal`, `charcoal`, `coal_block`,
+/// `blaze_rod`, `lava_bucket`, `dried_kelp_block`, `stick`, `oak_planks`, `oak_log`, `bamboo`)
+/// into `pool.fuel_keys` with standard Minecraft burn durations.
+pub fn register_default_stirling_fuels(mut pool: MachinePool) {
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "coal"), 1_600i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "charcoal"), 1_600i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "coal_block"), 16_000i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "blaze_rod"), 2_400i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "lava_bucket"), 20_000i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "dried_kelp_block"), 4_000i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "stick"), 100i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "oak_planks"), 300i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "oak_log"), 300i32)
+    MachinePool.add_fuel(mut pool, eio_canonical_item_key("minecraft", "bamboo"), 50i32)
+}
+
+/// Method alias for `register_default_stirling_fuels`.
+pub fn MachinePool.register_default_stirling_fuels(mut pool: MachinePool) {
+    register_default_stirling_fuels(mut pool)
+}
+
+/// Installs a compiled `craft.TagStore` on `pool` so `step_machines` matches tag-based recipes
+/// with zero steady-state heap allocations.
+pub fn MachinePool.set_tags(mut pool: MachinePool, move tags: craft.TagStore) {
+    let populated: bool = craft.TagStore.tag_count(tags) > 0u32
+    pool.tags = .Some(move tags)
+    pool.has_tags = populated
+}
+
+priv fn emch_sag_bonus_to_u8(mode: EioSagBonusMode) -> u8 {
+    match mode {
+        .None => 0u8,
+        .ChanceOnly => 1u8,
+        .MultiplyOutput => 2u8,
+    }
+}
+
+priv fn emch_sag_bonus_from_u8(raw: u8) -> EioSagBonusMode {
+    if raw == 0u8 {
+        .None
+    } else if raw == 1u8 {
+        .ChanceOnly
+    } else {
+        .MultiplyOutput
+    }
+}
+
+/// Registers an explicit `EioSagBonusMode` policy for SAG Mill `recipe_id`.
+pub fn MachinePool.set_sag_bonus_mode(mut pool: MachinePool, recipe_id: u32, mode: EioSagBonusMode) {
+    let raw: u8 = emch_sag_bonus_to_u8(mode)
+    let n: u64 = pool.sag_bonus_ids.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.sag_bonus_ids[i] == recipe_id {
+            pool.sag_bonus_modes[i] = raw
+            return
+        }
+        i += 1u64
+    }
+    pool.sag_bonus_ids.push(recipe_id)
+    pool.sag_bonus_modes.push(raw)
+}
+
+/// Bulk-registers `EioSagBonusMode` policies from decoded `EioSagRecipeMeta` rows.
+pub fn MachinePool.register_sag_bonus_modes(mut pool: MachinePool, metas: [EioSagRecipeMeta]) {
+    let i: u64 = 0u64
+    while i < metas.len() {
+        let m: EioSagRecipeMeta = metas[i]
+        if m.bonus_mode != .MultiplyOutput {
+            MachinePool.set_sag_bonus_mode(mut pool, m.recipe_id, m.bonus_mode)
+        }
+        i += 1u64
+    }
+}
+
+/// Returns the active `EioSagBonusMode` for SAG Mill `recipe_id`.
+pub fn MachinePool.get_sag_bonus_mode(pool: MachinePool, recipe_id: u32) -> EioSagBonusMode {
+    emch_lookup_sag_bonus_mode(pool, recipe_id)
 }
 
 /// Registers the XP level cost required for recipe `recipe_id` (used by `SoulBinder` and `Enchanter`).
@@ -2394,6 +2486,24 @@ pub fn MachinePool.xp_level(pool: MachinePool, idx: u64) -> i32 {
 // Internal zero-allocation recipe matching & execution helpers
 // ---------------------------------------------------------------------------
 
+priv fn emch_default_stirling_fuel_ticks(item_bits: u64) -> i32 {
+    if item_bits == 0u64 {
+        return 0i32
+    }
+    let base: u64 = resource.key_base(resource.key_from_bits(item_bits)).bits
+    if base == eio_canonical_item_key("minecraft", "coal").bits { return 1_600i32 }
+    if base == eio_canonical_item_key("minecraft", "charcoal").bits { return 1_600i32 }
+    if base == eio_canonical_item_key("minecraft", "coal_block").bits { return 16_000i32 }
+    if base == eio_canonical_item_key("minecraft", "blaze_rod").bits { return 2_400i32 }
+    if base == eio_canonical_item_key("minecraft", "lava_bucket").bits { return 20_000i32 }
+    if base == eio_canonical_item_key("minecraft", "dried_kelp_block").bits { return 4_000i32 }
+    if base == eio_canonical_item_key("minecraft", "stick").bits { return 100i32 }
+    if base == eio_canonical_item_key("minecraft", "oak_planks").bits { return 300i32 }
+    if base == eio_canonical_item_key("minecraft", "oak_log").bits { return 300i32 }
+    if base == eio_canonical_item_key("minecraft", "bamboo").bits { return 50i32 }
+    0i32
+}
+
 priv fn lookup_fuel_ticks(pool: MachinePool, item_bits: u64) -> i32 {
     let n: u64 = pool.fuel_keys.len()
     let i: u64 = 0u64
@@ -2403,7 +2513,90 @@ priv fn lookup_fuel_ticks(pool: MachinePool, item_bits: u64) -> i32 {
         }
         i += 1u64
     }
-    0i32
+    emch_default_stirling_fuel_ticks(item_bits)
+}
+
+priv fn emch_lookup_sag_bonus_mode(pool: MachinePool, recipe_id: u32) -> EioSagBonusMode {
+    let n: u64 = pool.sag_bonus_ids.len()
+    let i: u64 = 0u64
+    while i < n {
+        if pool.sag_bonus_ids[i] == recipe_id {
+            return emch_sag_bonus_from_u8(pool.sag_bonus_modes[i])
+        }
+        i += 1u64
+    }
+    if recipe_id == EIO_RID_SAG_ENDER_PEARL
+        || recipe_id == EIO_RID_SAG_OBSIDIAN
+        || recipe_id == EIO_RID_SAG_COBBLESTONE
+    {
+        return .None
+    }
+    .MultiplyOutput
+}
+
+priv fn emch_tag_matches_key(
+    tags: craft.TagStore,
+    tag_id: u64,
+    slot_key: resource.ResourceKey,
+    match_meta: bool,
+) -> bool {
+    if tag_id == 0u64 || slot_key.bits == 0u64 {
+        return false
+    }
+    if craft.TagStore.has(tags, tag_id, slot_key.bits) {
+        return true
+    }
+    if match_meta {
+        return false
+    }
+    let base: u64 = resource.key_base(slot_key).bits
+    if base != 0u64 && base != slot_key.bits && craft.TagStore.has(tags, tag_id, base) {
+        return true
+    }
+    // Also match `MTAG` v1 raw 64-bit `xxh64("ns:path", 0)` member hashes folded into `CanonicalKey`.
+    let .Some(ck_kind) = content.canonical_kind_from_resource_kind(resource.key_kind_raw(slot_key)) else {
+        return false
+    }
+    let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, tag_id)
+    let mi: u32 = lo
+    while mi < hi {
+        let mem_h: u64 = craft.TagStore.member_at(tags, mi)
+        if (mem_h & 0xFFFF_FFFFu64) != 0u64 {
+            if content.canonical_to_resource_key_bits(content.CanonicalKey.new(ck_kind, mem_h), 0u32) == .Some(base) {
+                return true
+            }
+        }
+        mi += 1u32
+    }
+    false
+}
+
+priv fn emch_ingredient_matches(
+    ing: craft.Ingredient,
+    slot_key: resource.ResourceKey,
+    tags: craft.TagStore,
+    has_tags: bool,
+) -> bool {
+    if slot_key.bits == 0u64 || ing.key_or_tag == 0u64 {
+        return false
+    }
+    if ing.is_tag {
+        if !has_tags {
+            return false
+        }
+        emch_tag_matches_key(tags, ing.key_or_tag, slot_key, ing.match_meta)
+    } else {
+        resource.key_matches(slot_key, resource.key_from_bits(ing.key_or_tag), ing.match_meta)
+    }
+}
+
+/// Returns `true` when `slot_key` satisfies `ing`, resolving tag ingredients through `tags`.
+pub fn ingredient_matches_with_tags(
+    ing: craft.Ingredient,
+    slot_key: resource.ResourceKey,
+    tags: craft.TagStore,
+) -> bool {
+    emch_ingredient_matches(ing, slot_key, tags, true)
 }
 
 priv fn lookup_recipe_xp(pool: MachinePool, recipe_id: u32, default_levels: i32) -> i32 {
@@ -2424,6 +2617,8 @@ priv fn recipe_inputs_match(
     recipes: craft.RecipeIndex,
     r: craft.RecipeDef,
     slot_limit: u64,
+    tags: craft.TagStore,
+    has_tags: bool,
 ) -> bool {
     if r.in_len == 0u16 {
         return false
@@ -2443,16 +2638,15 @@ priv fn recipe_inputs_match(
     let ii: u64 = i_lo
     while ii < i_hi {
         let ing: craft.Ingredient = recipes.ingredients[ii]
-        if ing.is_tag {
-            return false
-        }
         if ing.count > 0i64 {
-            let want_key: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
+            if ing.is_tag && !has_tags {
+                return false
+            }
             let need: i64 = ing.count
             s = 0u64
             while s < slot_limit && need > 0i64 {
                 if keys[s] != 0u64 && rem[s] > 0i64 {
-                    if resource.key_matches(resource.key_from_bits(keys[s]), want_key, ing.match_meta) {
+                    if emch_ingredient_matches(ing, resource.key_from_bits(keys[s]), tags, has_tags) {
                         let take: i64 = if need < rem[s] { need } else { rem[s] }
                         if !ing.reusable {
                             rem[s] = rem[s] - take
@@ -2538,6 +2732,8 @@ priv fn consume_recipe_inputs(
     recipes: craft.RecipeIndex,
     r: craft.RecipeDef,
     slot_limit: u64,
+    tags: craft.TagStore,
+    has_tags: bool,
 ) -> (bool, u32) {
     let consumed_soul_vial: bool = false
     let consumed_vial_meta: u32 = 0u32
@@ -2548,12 +2744,11 @@ priv fn consume_recipe_inputs(
     while ii < i_hi {
         let ing: craft.Ingredient = recipes.ingredients[ii]
         if !ing.reusable && ing.count > 0i64 {
-            let want_key: resource.ResourceKey = resource.key_from_bits(ing.key_or_tag)
             let need: i64 = ing.count
             let s: u64 = 0u64
             while s < slot_limit && need > 0i64 {
                 let st: resource.ResourceStack = resource.Inventory.get(pool.in_inv, base + s)
-                if !resource.stack_is_empty(st) && resource.key_matches(st.key, want_key, ing.match_meta) {
+                if !resource.stack_is_empty(st) && emch_ingredient_matches(ing, st.key, tags, has_tags) {
                     let take: i64 = if need < st.amount { need } else { st.amount }
                     if emch_is_filled_soul_vial(st.key) {
                         consumed_soul_vial = true
@@ -2576,6 +2771,8 @@ priv fn find_recipe_for_type(
     recipes: craft.RecipeIndex,
     machine_type: u32,
     slot_limit: u64,
+    tags: craft.TagStore,
+    has_tags: bool,
 ) -> i32 {
     let (lo, hi): (u32, u32) = craft.RecipeIndex.recipes_for_machine_range(recipes, machine_type)
     let p: u64 = lo.to_u64()
@@ -2583,7 +2780,7 @@ priv fn find_recipe_for_type(
     while p < end {
         let r_idx: u32 = recipes.machine_recipes[p]
         let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
-        if recipe_inputs_match(pool, idx, recipes, r, slot_limit) {
+        if recipe_inputs_match(pool, idx, recipes, r, slot_limit, tags, has_tags) {
             return r_idx.to_i32()
         }
         p += 1u64
@@ -2669,6 +2866,7 @@ priv fn can_fit_recipe_outputs_meta(
     r: craft.RecipeDef,
     is_sag: bool,
     ball: GrindingBall,
+    sag_bonus: EioSagBonusMode,
     extra_empty_vial: bool,
     meta_override: u32,
     spawner_only: bool,
@@ -2686,6 +2884,8 @@ priv fn can_fit_recipe_outputs_meta(
         s += 1u64
     }
     let ball_on: bool = is_sag && GrindingBall.is_active(ball)
+    let apply_main: bool = ball_on && sag_bonus == .MultiplyOutput
+    let apply_bonus: bool = ball_on && (sag_bonus == .MultiplyOutput || sag_bonus == .ChanceOnly)
     let o_lo: u64 = r.out_off.to_u64()
     let o_hi: u64 = o_lo + r.out_len.to_u64()
     let oi: u64 = o_lo
@@ -2693,15 +2893,15 @@ priv fn can_fit_recipe_outputs_meta(
         let o: craft.Output = recipes.outputs[oi]
         if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
             let eff_key: u64 = emch_apply_out_meta(o.key, meta_override, spawner_only)
-            let worst: i64 = if !ball_on {
-                o.count
-            } else if o.chance_bps >= craft.CHANCE_FULL_BPS && oi == o_lo {
+            let worst: i64 = if o.chance_bps >= craft.CHANCE_FULL_BPS && oi == o_lo && apply_main {
                 ceil_pos_i64(o.count.to_f64() * ball.main_mul.to_f64())
             } else if o.chance_bps >= craft.CHANCE_FULL_BPS {
                 o.count
-            } else {
+            } else if apply_bonus {
                 let p: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * ball.bonus_mul.to_f64()
                 o.count * ceil_pos_i64(p)
+            } else {
+                o.count
             }
             if !sim_add_to_out4(mut keys, mut amts, lims, eff_key, worst) {
                 return false
@@ -2725,12 +2925,15 @@ priv fn emit_recipe_outputs_meta(
     r: craft.RecipeDef,
     is_sag: bool,
     ball: GrindingBall,
+    sag_bonus: EioSagBonusMode,
     extra_empty_vial: bool,
     meta_override: u32,
     spawner_only: bool,
     mut rng: u64,
 ) {
     let ball_on: bool = is_sag && GrindingBall.is_active(ball)
+    let apply_main: bool = ball_on && sag_bonus == .MultiplyOutput
+    let apply_bonus: bool = ball_on && (sag_bonus == .MultiplyOutput || sag_bonus == .ChanceOnly)
     let o_lo: u64 = r.out_off.to_u64()
     let o_hi: u64 = o_lo + r.out_len.to_u64()
     let oi: u64 = o_lo
@@ -2739,7 +2942,7 @@ priv fn emit_recipe_outputs_meta(
         if o.key != 0u64 && o.count > 0i64 && o.chance_bps > 0u16 {
             let emit: i64 = 0i64
             if o.chance_bps >= craft.CHANCE_FULL_BPS {
-                if ball_on && oi == o_lo {
+                if apply_main && oi == o_lo {
                     let expected: f64 = o.count.to_f64() * ball.main_mul.to_f64()
                     let whole_f: f64 = std.f64.floor(expected)
                     let whole: i64 = if whole_f < 0.0f64 { 0i64 } else { whole_f.to_i64() }
@@ -2750,7 +2953,7 @@ priv fn emit_recipe_outputs_meta(
                     emit = o.count
                 }
             } else {
-                let mult: f64 = if ball_on { ball.bonus_mul.to_f64() } else { 1.0f64 }
+                let mult: f64 = if apply_bonus { ball.bonus_mul.to_f64() } else { 1.0f64 }
                 let prob: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * mult
                 if prob > 0.0f64 {
                     let whole_f: f64 = std.f64.floor(prob)
@@ -2778,6 +2981,8 @@ priv fn find_machine_recipe(
     idx: u64,
     recipes: craft.RecipeIndex,
     kind: MachineKind,
+    tags: craft.TagStore,
+    has_tags: bool,
 ) -> i32 {
     let slots: u64 = kind_in_slot_count(kind)
     match kind {
@@ -2787,29 +2992,29 @@ priv fn find_machine_recipe(
                 .None => .All,
             }
             match mode {
-                .AlloysOnly => find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, slots),
-                .FurnaceOnly => find_recipe_for_type(pool, idx, recipes, RECIPE_FURNACE, slots),
+                .AlloysOnly => find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, slots, tags, has_tags),
+                .FurnaceOnly => find_recipe_for_type(pool, idx, recipes, RECIPE_FURNACE, slots, tags, has_tags),
                 .All => {
-                    let alloy: i32 = find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, slots)
+                    let alloy: i32 = find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, slots, tags, has_tags)
                     if alloy != NONE_INDEX {
                         alloy
                     } else {
-                        find_recipe_for_type(pool, idx, recipes, RECIPE_FURNACE, slots)
+                        find_recipe_for_type(pool, idx, recipes, RECIPE_FURNACE, slots, tags, has_tags)
                     }
                 },
             }
         },
-        .SagMill => find_recipe_for_type(pool, idx, recipes, RECIPE_SAG_MILL, slots),
-        .SliceNSplice => find_recipe_for_type(pool, idx, recipes, RECIPE_SLICE_N_SPLICE, slots),
-        .SoulBinder => find_recipe_for_type(pool, idx, recipes, RECIPE_SOUL_BINDER, slots),
-        .Enchanter => find_recipe_for_type(pool, idx, recipes, RECIPE_ENCHANTER, slots),
+        .SagMill => find_recipe_for_type(pool, idx, recipes, RECIPE_SAG_MILL, slots, tags, has_tags),
+        .SliceNSplice => find_recipe_for_type(pool, idx, recipes, RECIPE_SLICE_N_SPLICE, slots, tags, has_tags),
+        .SoulBinder => find_recipe_for_type(pool, idx, recipes, RECIPE_SOUL_BINDER, slots, tags, has_tags),
+        .Enchanter => find_recipe_for_type(pool, idx, recipes, RECIPE_ENCHANTER, slots, tags, has_tags),
         .Crafter => {
             let locked: u32 = pool.aux_u32[idx]
             if locked != 0u32 {
                 match craft.RecipeIndex.find_by_id(recipes, locked) {
                     .Some(ri) => {
                         let r: craft.RecipeDef = recipes.recipes[ri.to_u64()]
-                        if r.machine_type == RECIPE_CRAFTER && recipe_inputs_match(pool, idx, recipes, r, slots) {
+                        if r.machine_type == RECIPE_CRAFTER && recipe_inputs_match(pool, idx, recipes, r, slots, tags, has_tags) {
                             ri.to_i32()
                         } else {
                             NONE_INDEX
@@ -2818,10 +3023,10 @@ priv fn find_machine_recipe(
                     .None => NONE_INDEX,
                 }
             } else {
-                find_recipe_for_type(pool, idx, recipes, RECIPE_CRAFTER, slots)
+                find_recipe_for_type(pool, idx, recipes, RECIPE_CRAFTER, slots, tags, has_tags)
             }
         },
-        .PaintingMachine => find_recipe_for_type(pool, idx, recipes, RECIPE_PAINTING, slots),
+        .PaintingMachine => find_recipe_for_type(pool, idx, recipes, RECIPE_PAINTING, slots, tags, has_tags),
         _ => NONE_INDEX,
     }
 }
@@ -2900,6 +3105,8 @@ priv fn emch_step_recipe_machine_impl(
     kind: MachineKind,
     meta_override: u32,
     spawner_only: bool,
+    tags: craft.TagStore,
+    has_tags: bool,
     mut rng: u64,
 ) {
     let is_enchanter: bool = kind == .Enchanter
@@ -2924,7 +3131,7 @@ priv fn emch_step_recipe_machine_impl(
     let valid_active: bool = false
     if r_idx_i32 >= 0i32 && r_idx_i32.to_u64() < recipes.recipes.len() {
         let cur_r: craft.RecipeDef = recipes.recipes[r_idx_i32.to_u64()]
-        if recipe_inputs_match(pool, idx, recipes, cur_r, slots) {
+        if recipe_inputs_match(pool, idx, recipes, cur_r, slots, tags, has_tags) {
             valid_active = true
         }
     }
@@ -2932,7 +3139,7 @@ priv fn emch_step_recipe_machine_impl(
         pool.progress[idx] = 0i32
         pool.progress_max[idx] = 0i32
         emch_store_progress_frac(mut pool, idx, 0.0f32)
-        r_idx_i32 = find_machine_recipe(pool, idx, recipes, kind)
+        r_idx_i32 = find_machine_recipe(pool, idx, recipes, kind, tags, has_tags)
         pool.active_recipe[idx] = r_idx_i32
     }
     if r_idx_i32 == NONE_INDEX {
@@ -2967,9 +3174,15 @@ priv fn emch_step_recipe_machine_impl(
 
     let speed_mul: f32 = if is_enchanter && total_fe <= 0i64 { 1.0f32 } else { st.speed_mul }
     let use_mul: f32 = if is_enchanter && total_fe <= 0i64 { 0.0f32 } else { st.energy_use_mul }
+    let sag_bonus: EioSagBonusMode = if is_sag {
+        emch_lookup_sag_bonus_mode(pool, r.id)
+    } else {
+        .MultiplyOutput
+    }
+    let use_ball: bool = is_sag && sag_bonus != .None
     let start_ball: GrindingBall = pool.ball[idx]
     let ball: GrindingBall = start_ball
-    let power_mul: f64 = if is_sag && GrindingBall.is_active(ball) { ball.power_mul.to_f64() } else { 1.0f64 }
+    let power_mul: f64 = if use_ball && GrindingBall.is_active(ball) { ball.power_mul.to_f64() } else { 1.0f64 }
 
     let prog: i32 = pool.progress[idx]
     if prog < pmax {
@@ -2994,7 +3207,7 @@ priv fn emch_step_recipe_machine_impl(
         }
         pool.energy[idx] = pool.energy[idx] - fe_this_tick
         emch_store_progress_frac(mut pool, idx, if actual_work < work_step { 0.0f32 } else { next_frac })
-        if is_sag && GrindingBall.is_active(ball) && fe_this_tick > 0i64 {
+        if use_ball && GrindingBall.is_active(ball) && fe_this_tick > 0i64 {
             let wear: i32 = if fe_this_tick >= ball.durability.to_i64() { ball.durability } else { fe_this_tick.to_i32() }
             ball.durability -= wear
             if ball.durability <= 0i32 {
@@ -3027,6 +3240,7 @@ priv fn emch_step_recipe_machine_impl(
         r,
         is_sag,
         active_ball,
+        sag_bonus,
         is_binder,
         meta_override,
         spawner_only,
@@ -3043,7 +3257,7 @@ priv fn emch_step_recipe_machine_impl(
             },
         }
     }
-    let (used_vial, vial_meta): (bool, u32) = consume_recipe_inputs(mut pool, idx, recipes, r, slots)
+    let (used_vial, vial_meta): (bool, u32) = consume_recipe_inputs(mut pool, idx, recipes, r, slots, tags, has_tags)
     if is_binder && used_vial {
         if idx < pool.row_ext.len() {
             pool.row_ext[idx].last_soul_meta = vial_meta
@@ -3063,6 +3277,7 @@ priv fn emch_step_recipe_machine_impl(
         r,
         is_sag,
         active_ball,
+        sag_bonus,
         is_binder && used_vial,
         meta_override,
         spawner_only,
@@ -3083,19 +3298,21 @@ priv fn emch_furnace_recipe_matches_slot(
     slot: u64,
     recipes: craft.RecipeIndex,
     r: craft.RecipeDef,
+    tags: craft.TagStore,
+    has_tags: bool,
 ) -> bool {
     if r.machine_type != RECIPE_FURNACE || r.in_len != 1u16 {
         return false
     }
     let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64()]
-    if ing.is_tag || ing.count <= 0i64 {
+    if ing.count <= 0i64 {
         return false
     }
     let st: resource.ResourceStack = resource.Inventory.get(pool.in_inv, idx * MACHINE_IN_STRIDE + slot)
     if resource.stack_is_empty(st) || st.amount < ing.count {
         return false
     }
-    resource.key_matches(st.key, resource.key_from_bits(ing.key_or_tag), ing.match_meta)
+    emch_ingredient_matches(ing, st.key, tags, has_tags)
 }
 
 priv fn emch_find_furnace_for_slot(
@@ -3103,6 +3320,8 @@ priv fn emch_find_furnace_for_slot(
     idx: u64,
     slot: u64,
     recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    has_tags: bool,
 ) -> i32 {
     let st: resource.ResourceStack = resource.Inventory.get(pool.in_inv, idx * MACHINE_IN_STRIDE + slot)
     if resource.stack_is_empty(st) {
@@ -3114,7 +3333,7 @@ priv fn emch_find_furnace_for_slot(
     while p < end {
         let r_idx: u32 = recipes.machine_recipes[p]
         let r: craft.RecipeDef = recipes.recipes[r_idx.to_u64()]
-        if emch_furnace_recipe_matches_slot(pool, idx, slot, recipes, r) {
+        if emch_furnace_recipe_matches_slot(pool, idx, slot, recipes, r, tags, has_tags) {
             return r_idx.to_i32()
         }
         p += 1u64
@@ -3126,6 +3345,8 @@ priv fn emch_step_alloy_furnace_parallel(
     mut pool: MachinePool,
     idx: u64,
     recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    has_tags: bool,
     mut rng: u64,
 ) {
     let st: CapStats = CapacitorSlot.stats(pool.cap_slot[idx])
@@ -3140,12 +3361,12 @@ priv fn emch_step_alloy_furnace_parallel(
         let ri: i32 = pool.row_ext[idx].furnace_recipe[s]
         let ok: bool = false
         if ri >= 0i32 && ri.to_u64() < recipes.recipes.len() {
-            if emch_furnace_recipe_matches_slot(pool, idx, s, recipes, recipes.recipes[ri.to_u64()]) {
+            if emch_furnace_recipe_matches_slot(pool, idx, s, recipes, recipes.recipes[ri.to_u64()], tags, has_tags) {
                 ok = true
             }
         }
         if !ok {
-            ri = emch_find_furnace_for_slot(pool, idx, s, recipes)
+            ri = emch_find_furnace_for_slot(pool, idx, s, recipes, tags, has_tags)
             pool.row_ext[idx].furnace_recipe[s] = ri
             pool.row_ext[idx].furnace_prog[s] = 0i32
             if ri != NONE_INDEX {
@@ -3207,7 +3428,7 @@ priv fn emch_step_alloy_furnace_parallel(
                 }
             }
             if advanced_or_ready {
-                if can_fit_recipe_outputs_meta(pool, idx, recipes, r, false, none_ball, false, 0u32, false) {
+                if can_fit_recipe_outputs_meta(pool, idx, recipes, r, false, none_ball, .MultiplyOutput, false, 0u32, false) {
                     let ing: craft.Ingredient = recipes.ingredients[r.in_off.to_u64()]
                     if !ing.reusable && ing.count > 0i64 {
                         let _: resource.ResourceStack = resource.Inventory.extract_at(
@@ -3217,7 +3438,7 @@ priv fn emch_step_alloy_furnace_parallel(
                             false,
                         )
                     }
-                    emit_recipe_outputs_meta(mut pool, idx, recipes, r, false, none_ball, false, 0u32, false, mut rng)
+                    emit_recipe_outputs_meta(mut pool, idx, recipes, r, false, none_ball, .MultiplyOutput, false, 0u32, false, mut rng)
                     emch_award_alloy_xp(mut pool, idx, r.id)
                     pool.row_ext[idx].furnace_prog[s] = 0i32
                     pool.row_ext[idx].furnace_pmax[s] = 0i32
@@ -3247,6 +3468,8 @@ priv fn emch_step_alloy_smelter(
     mut pool: MachinePool,
     idx: u64,
     recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    has_tags: bool,
     mut rng: u64,
 ) {
     let mode: AlloyMode = match alloy_mode_from_u8(pool.sub_mode[idx]) {
@@ -3256,10 +3479,10 @@ priv fn emch_step_alloy_smelter(
     match mode {
         .AlloysOnly => {
             emch_clear_furnace_ext(mut pool, idx)
-            emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, mut rng)
+            emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, tags, has_tags, mut rng)
         },
         .FurnaceOnly => {
-            emch_step_alloy_furnace_parallel(mut pool, idx, recipes, mut rng)
+            emch_step_alloy_furnace_parallel(mut pool, idx, recipes, tags, has_tags, mut rng)
         },
         .All => {
             // Prefer alloy recipes whenever no furnace slot is mid-progress; continue an active alloy recipe.
@@ -3267,20 +3490,20 @@ priv fn emch_step_alloy_smelter(
             let cur_ri: i32 = pool.active_recipe[idx]
             if cur_ri >= 0i32 && cur_ri.to_u64() < recipes.recipes.len() {
                 let cr: craft.RecipeDef = recipes.recipes[cur_ri.to_u64()]
-                if cr.machine_type == RECIPE_ALLOY_SMELTER && recipe_inputs_match(pool, idx, recipes, cr, 3u64) {
+                if cr.machine_type == RECIPE_ALLOY_SMELTER && recipe_inputs_match(pool, idx, recipes, cr, 3u64, tags, has_tags) {
                     active_alloy = true
                 }
             }
             if active_alloy {
-                emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, mut rng)
+                emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, tags, has_tags, mut rng)
                 return
             }
-            let alloy_match: i32 = find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, 3u64)
+            let alloy_match: i32 = find_recipe_for_type(pool, idx, recipes, RECIPE_ALLOY_SMELTER, 3u64, tags, has_tags)
             if alloy_match != NONE_INDEX {
                 emch_clear_furnace_ext(mut pool, idx)
-                emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, mut rng)
+                emch_step_recipe_machine_impl(mut pool, idx, recipes, .AlloySmelter, 0u32, false, tags, has_tags, mut rng)
             } else {
-                emch_step_alloy_furnace_parallel(mut pool, idx, recipes, mut rng)
+                emch_step_alloy_furnace_parallel(mut pool, idx, recipes, tags, has_tags, mut rng)
             }
         },
     }
@@ -3291,6 +3514,8 @@ priv fn step_recipe_machine(
     idx: u64,
     recipes: craft.RecipeIndex,
     kind: MachineKind,
+    tags: craft.TagStore,
+    has_tags: bool,
     mut rng: u64,
 ) {
     let paint_meta: u32 = if kind == .PaintingMachine && idx < pool.row_ext.len() {
@@ -3298,7 +3523,7 @@ priv fn step_recipe_machine(
     } else {
         0u32
     }
-    emch_step_recipe_machine_impl(mut pool, idx, recipes, kind, paint_meta, false, mut rng)
+    emch_step_recipe_machine_impl(mut pool, idx, recipes, kind, paint_meta, false, tags, has_tags, mut rng)
 }
 
 priv fn emch_stirling_rate_mul(slot: CapacitorSlot) -> f32 {
@@ -3593,10 +3818,11 @@ priv fn step_wired_charger(mut pool: MachinePool, idx: u64) {
     }
 }
 
-/// Advances every machine in `pool` by one simulation tick with strictly zero heap allocation.
-pub fn step_machines(
+priv fn emch_step_machines_core(
     mut pool: MachinePool,
     recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    has_tags: bool,
     env: StepEnv,
     mut rng: u64,
 ) {
@@ -3609,13 +3835,13 @@ pub fn step_machines(
             pool.active[i] = false
         } else {
             match kind {
-                .AlloySmelter => emch_step_alloy_smelter(mut pool, i, recipes, mut rng),
-                .SagMill => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
-                .SliceNSplice => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
-                .SoulBinder => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
-                .Enchanter => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
-                .Crafter => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
-                .PaintingMachine => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .AlloySmelter => emch_step_alloy_smelter(mut pool, i, recipes, tags, has_tags, mut rng),
+                .SagMill => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
+                .SliceNSplice => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
+                .SoulBinder => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
+                .Enchanter => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
+                .Crafter => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
+                .PaintingMachine => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
                 .StirlingGenerator => step_stirling(mut pool, i),
                 .PhotovoltaicCell => step_photovoltaic(mut pool, i, env),
                 .PoweredSpawner => step_powered_spawner(mut pool, i),
@@ -3636,6 +3862,52 @@ pub fn step_machines(
         }
         i += 1u64
     }
+}
+
+/// Advances every machine in `pool` by one simulation tick with strictly zero heap allocation,
+/// using `pool.tags` when previously installed via `MachinePool.set_tags`.
+pub fn step_machines(
+    mut pool: MachinePool,
+    recipes: craft.RecipeIndex,
+    env: StepEnv,
+    mut rng: u64,
+) {
+    let use_tags: bool = pool.has_tags
+    let saved: Option<craft.TagStore> = std.mem.replace<Option<craft.TagStore>>(mut pool.tags, .None)
+    match move saved {
+        .Some(t) => {
+            emch_step_machines_core(mut pool, recipes, t, use_tags, env, mut rng)
+            pool.tags = .Some(move t)
+        },
+        .None => {
+            let fresh: craft.TagStore = craft.TagStore.new()
+            emch_step_machines_core(mut pool, recipes, fresh, false, env, mut rng)
+            pool.tags = .Some(move fresh)
+        },
+    }
+}
+
+/// Advances every machine in `pool` by one simulation tick using `tags` to match tag-based
+/// recipe ingredients with strictly zero heap allocation.
+pub fn step_machines_with_tags(
+    mut pool: MachinePool,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    env: StepEnv,
+    mut rng: u64,
+) {
+    emch_step_machines_core(mut pool, recipes, tags, true, env, mut rng)
+}
+
+/// Method alias for `step_machines_with_tags`.
+pub fn MachinePool.step_with_tags(
+    mut pool: MachinePool,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    env: StepEnv,
+    mut rng: u64,
+) {
+    emch_step_machines_core(mut pool, recipes, tags, true, env, mut rng)
 }
 
 priv fn emch_lookup_soul_entity(components: component.ComponentInternTable, meta_id: u32) -> Option<str> {
@@ -3728,12 +4000,11 @@ priv fn emch_resolve_paint_meta(
     0u32
 }
 
-/// Advances every machine in `pool` by one simulation tick with full `MCP1` `ComponentInternTable`
-/// support for `SoulBinder` (`SoulVial -> BrokenSpawner` entity preservation), `PaintingMachine`
-/// (`marrow:paint_block` output tagging), and `FluidTank` XP mending of Mending tools.
-pub fn step_machines_with_components(
+priv fn emch_step_machines_with_comp_core(
     mut pool: MachinePool,
     recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    has_tags: bool,
     env: StepEnv,
     mut components: component.ComponentInternTable,
     mut rng: u64,
@@ -3747,18 +4018,18 @@ pub fn step_machines_with_components(
             pool.active[i] = false
         } else {
             match kind {
-                .AlloySmelter => emch_step_alloy_smelter(mut pool, i, recipes, mut rng),
-                .SagMill => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
-                .SliceNSplice => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .AlloySmelter => emch_step_alloy_smelter(mut pool, i, recipes, tags, has_tags, mut rng),
+                .SagMill => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
+                .SliceNSplice => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
                 .SoulBinder => {
                     let bs_meta: u32 = emch_resolve_soul_binder_meta(pool, i, mut components)
-                    emch_step_recipe_machine_impl(mut pool, i, recipes, .SoulBinder, bs_meta, true, mut rng)
+                    emch_step_recipe_machine_impl(mut pool, i, recipes, .SoulBinder, bs_meta, true, tags, has_tags, mut rng)
                 },
-                .Enchanter => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
-                .Crafter => step_recipe_machine(mut pool, i, recipes, kind, mut rng),
+                .Enchanter => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
+                .Crafter => step_recipe_machine(mut pool, i, recipes, kind, tags, has_tags, mut rng),
                 .PaintingMachine => {
                     let pm_meta: u32 = emch_resolve_paint_meta(pool, i, mut components)
-                    emch_step_recipe_machine_impl(mut pool, i, recipes, .PaintingMachine, pm_meta, false, mut rng)
+                    emch_step_recipe_machine_impl(mut pool, i, recipes, .PaintingMachine, pm_meta, false, tags, has_tags, mut rng)
                 },
                 .StirlingGenerator => step_stirling(mut pool, i),
                 .PhotovoltaicCell => step_photovoltaic(mut pool, i, env),
@@ -3782,6 +4053,234 @@ pub fn step_machines_with_components(
         }
         i += 1u64
     }
+}
+
+/// Advances every machine in `pool` by one simulation tick with full `MCP1` `ComponentInternTable`
+/// support for `SoulBinder` (`SoulVial -> BrokenSpawner` entity preservation), `PaintingMachine`
+/// (`marrow:paint_block` output tagging), and `FluidTank` XP mending of Mending tools.
+pub fn step_machines_with_components(
+    mut pool: MachinePool,
+    recipes: craft.RecipeIndex,
+    env: StepEnv,
+    mut components: component.ComponentInternTable,
+    mut rng: u64,
+) {
+    let use_tags: bool = pool.has_tags
+    let saved: Option<craft.TagStore> = std.mem.replace<Option<craft.TagStore>>(mut pool.tags, .None)
+    match move saved {
+        .Some(t) => {
+            emch_step_machines_with_comp_core(mut pool, recipes, t, use_tags, env, mut components, mut rng)
+            pool.tags = .Some(move t)
+        },
+        .None => {
+            let fresh: craft.TagStore = craft.TagStore.new()
+            emch_step_machines_with_comp_core(mut pool, recipes, fresh, false, env, mut components, mut rng)
+            pool.tags = .Some(move fresh)
+        },
+    }
+}
+
+/// Advances every machine in `pool` with both `MCP1` `ComponentInternTable` and `craft.TagStore` support.
+pub fn step_machines_with_components_and_tags(
+    mut pool: MachinePool,
+    recipes: craft.RecipeIndex,
+    tags: craft.TagStore,
+    env: StepEnv,
+    mut components: component.ComponentInternTable,
+    mut rng: u64,
+) {
+    emch_step_machines_with_comp_core(mut pool, recipes, tags, true, env, mut components, mut rng)
+}
+
+/// Advances every machine in `pool` against a decoded `EioRecipeTables` bundle (syncing any
+/// non-default `EioSagBonusMode` rows and matching tag ingredients via `tables.tags`).
+pub fn step_machines_with_tables(
+    mut pool: MachinePool,
+    tables: EioRecipeTables,
+    env: StepEnv,
+    mut components: component.ComponentInternTable,
+    mut rng: u64,
+) {
+    MachinePool.register_sag_bonus_modes(mut pool, tables.sag_meta.view_of())
+    emch_step_machines_with_comp_core(mut pool, tables.index, tables.tags, true, env, mut components, mut rng)
+}
+
+/// Accounting summary returned by `step_machine_auto_io` and `step_machine_auto_io_with_limit`.
+@derive(Copy, Eq)
+pub struct MachineAutoIoStats {
+    /// Total item units moved across active `Push`/`Pull` faces.
+    pub items_moved: i64
+    /// Total fluid millibuckets moved across active `Push`/`Pull` faces.
+    pub fluid_moved: i64
+}
+
+priv fn emch_auto_io_in_slots(kind: MachineKind) -> u64 {
+    if kind == .VacuumChest {
+        MACHINE_IN_STRIDE
+    } else if kind == .FluidTank {
+        2u64
+    } else {
+        kind_in_slot_count(kind)
+    }
+}
+
+priv fn emch_insert_into_machine_in_limited(
+    mut pool: MachinePool,
+    idx: u64,
+    key: resource.ResourceKey,
+    amount: i64,
+    simulate: bool,
+) -> i64 {
+    if amount <= 0i64 || resource.key_is_empty(key) {
+        return 0i64
+    }
+    let slots: u64 = emch_auto_io_in_slots(pool.kind[idx])
+    let rem: i64 = amount
+    let s: u64 = 0u64
+    while s < slots && rem > 0i64 {
+        let cur: resource.ResourceStack = MachinePool.get_input(pool, idx, s)
+        if cur.key.bits == key.bits && cur.amount > 0i64 {
+            let took: i64 = MachinePool.insert_input(mut pool, idx, s, key, rem, simulate)
+            rem -= took
+        }
+        s += 1u64
+    }
+    s = 0u64
+    while s < slots && rem > 0i64 {
+        let cur: resource.ResourceStack = MachinePool.get_input(pool, idx, s)
+        if resource.stack_is_empty(cur) {
+            let took: i64 = MachinePool.insert_input(mut pool, idx, s, key, rem, simulate)
+            rem -= took
+        }
+        s += 1u64
+    }
+    amount - rem
+}
+
+priv fn emch_move_machine_items(
+    mut pool: MachinePool,
+    src: u64,
+    dst: u64,
+    max_items: i64,
+) -> i64 {
+    if src == dst || max_items <= 0i64 {
+        return 0i64
+    }
+    let rem: i64 = max_items
+    let os: u64 = 0u64
+    while os < MACHINE_OUT_STRIDE && rem > 0i64 {
+        let st: resource.ResourceStack = MachinePool.get_output(pool, src, os)
+        if !resource.stack_is_empty(st) {
+            let want: i64 = if st.amount < rem { st.amount } else { rem }
+            let can_fit: i64 = emch_insert_into_machine_in_limited(mut pool, dst, st.key, want, true)
+            if can_fit > 0i64 {
+                let taken: resource.ResourceStack = MachinePool.extract_output(mut pool, src, os, can_fit, false)
+                if taken.amount > 0i64 {
+                    let put: i64 = emch_insert_into_machine_in_limited(mut pool, dst, taken.key, taken.amount, false)
+                    if put < taken.amount {
+                        let _: i64 = insert_into_machine_out(mut pool, src, taken.key, taken.amount - put)
+                    }
+                    rem -= put
+                }
+            }
+        }
+        os += 1u64
+    }
+    max_items - rem
+}
+
+priv fn emch_move_machine_fluid(
+    mut pool: MachinePool,
+    src: u64,
+    dst: u64,
+    max_mb: i64,
+) -> i64 {
+    if src == dst || max_mb <= 0i64 {
+        return 0i64
+    }
+    let fk: u64 = pool.fluid_key[src]
+    let fa: i64 = pool.fluid_amount[src]
+    if fk == 0u64 || fa <= 0i64 {
+        return 0i64
+    }
+    let want: i64 = if fa < max_mb { fa } else { max_mb }
+    let rk: resource.ResourceKey = resource.key_from_bits(fk)
+    let can_fit: i64 = MachinePool.tank_fill(mut pool, dst, rk, want, true)
+    if can_fit <= 0i64 {
+        return 0i64
+    }
+    let drained: resource.ResourceStack = MachinePool.tank_drain(mut pool, src, can_fit, false)
+    if drained.amount <= 0i64 {
+        return 0i64
+    }
+    let put: i64 = MachinePool.tank_fill(mut pool, dst, drained.key, drained.amount, false)
+    if put < drained.amount {
+        let _: i64 = MachinePool.tank_fill(mut pool, src, drained.key, drained.amount - put, false)
+    }
+    put
+}
+
+/// Runs one zero-allocation active per-face `Push`/`Pull` transfer pass across `pool`,
+/// moving up to `max_items_per_face` items and `max_fluid_per_face` mB per configured face.
+///
+/// Honors each machine's `RedstoneMode`, both faces' `SidePortTable` `wrench_disabled` flags,
+/// and the adjacent neighbor's opposite-face `IoMode.Disabled` setting.
+pub fn step_machine_auto_io_with_limit(
+    mut pool: MachinePool,
+    max_items_per_face: i64,
+    max_fluid_per_face: i64,
+) -> MachineAutoIoStats {
+    let items_moved: i64 = 0i64
+    let fluid_moved: i64 = 0i64
+    let n: u64 = pool.kind.len()
+    let i: u64 = 0u64
+    while i < n {
+        if redstone_allows(pool.redstone_mode[i], pool.redstone_powered[i]) {
+            let dim: i32 = pool.dim[i]
+            let px: i32 = pool.pos_x[i]
+            let py: i32 = pool.pos_y[i]
+            let pz: i32 = pool.pos_z[i]
+            let cfg: u32 = pool.io_config[i]
+            let face: u8 = 0u8
+            while face < FACE_COUNT {
+                if !MachinePool.is_face_wrench_disabled(pool, i, face) {
+                    let mode: IoMode = io_config_get(cfg, face)
+                    let do_push: bool = mode == .Push || mode == .PullPush
+                    let do_pull: bool = mode == .Pull || mode == .PullPush
+                    if do_push || do_pull {
+                        let nx: i32 = px + graph.dir_dx(face)
+                        let ny: i32 = py + graph.dir_dy(face)
+                        let nz: i32 = pz + graph.dir_dz(face)
+                        if MachinePool.index_at(pool, dim, nx, ny, nz) is .Some(nb) {
+                            let opp: u8 = graph.dir_opposite(face)
+                            if nb != i
+                                && !MachinePool.is_face_wrench_disabled(pool, nb, opp)
+                                && io_config_get(pool.io_config[nb], opp) != .Disabled
+                            {
+                                if do_push {
+                                    items_moved += emch_move_machine_items(mut pool, i, nb, max_items_per_face)
+                                    fluid_moved += emch_move_machine_fluid(mut pool, i, nb, max_fluid_per_face)
+                                }
+                                if do_pull {
+                                    items_moved += emch_move_machine_items(mut pool, nb, i, max_items_per_face)
+                                    fluid_moved += emch_move_machine_fluid(mut pool, nb, i, max_fluid_per_face)
+                                }
+                            }
+                        }
+                    }
+                }
+                face += 1u8
+            }
+        }
+        i += 1u64
+    }
+    MachineAutoIoStats { items_moved: items_moved, fluid_moved: fluid_moved }
+}
+
+/// Runs one active per-face `Push`/`Pull` pass across `pool` with default limits
+/// (`64` items and `1,000` mB per active face per tick).
+pub fn step_machine_auto_io(mut pool: MachinePool) -> MachineAutoIoStats {
+    step_machine_auto_io_with_limit(mut pool, 64i64, 1_000i64)
 }
 
 // ---------------------------------------------------------------------------
@@ -3851,6 +4350,8 @@ pub struct VatPool {
     pub mult_keys: Vec<u64>
     /// Reagent multiplier parallel to `mult_keys` (defaults to `1.0` when absent).
     pub mult_vals: Vec<f32>
+    /// Preallocated empty/installed `craft.TagStore` so `VatPool.step` stays zero-allocation.
+    pub tags: Option<craft.TagStore>
 }
 
 /// Creates an empty `VatPool` pre-reserved for `cap` Vat / Fermenter rows.
@@ -3878,6 +4379,7 @@ pub fn VatPool.new(cap: u64) -> VatPool {
         reagents: resource.Inventory.new(0u64, MACHINE_SLOT_LIMIT),
         mult_keys: Vec.new<u64>(),
         mult_vals: Vec.new<f32>(),
+        tags: .Some(craft.TagStore.new()),
     }
 }
 
@@ -4124,6 +4626,8 @@ priv fn emch_vat_match_recipe(
     idx: u64,
     recipes: craft.RecipeIndex,
     r: craft.RecipeDef,
+    tags: craft.TagStore,
+    has_tags: bool,
 ) -> (bool, bool, i64, i64, u64) {
     // Returns (matched, swapped_reagents, need_in_mb, prod_out_mb, out_fluid_bits).
     if r.machine_type != RECIPE_VAT || r.in_len != 3u16 || r.out_len == 0u16 {
@@ -4133,9 +4637,6 @@ priv fn emch_vat_match_recipe(
     let ing_f: craft.Ingredient = recipes.ingredients[ioff]
     let ing_a: craft.Ingredient = recipes.ingredients[ioff + 1u64]
     let ing_b: craft.Ingredient = recipes.ingredients[ioff + 2u64]
-    if ing_f.is_tag || ing_a.is_tag || ing_b.is_tag {
-        return (false, false, 0i64, 0i64, 0u64)
-    }
     let out_o: craft.Output = recipes.outputs[r.out_off.to_u64()]
     if out_o.key == 0u64 || out_o.count <= 0i64 {
         return (false, false, 0i64, 0i64, 0u64)
@@ -4145,25 +4646,23 @@ priv fn emch_vat_match_recipe(
     if in_fk == 0u64 || in_fa <= 0i64 {
         return (false, false, 0i64, 0i64, 0u64)
     }
-    if !resource.key_matches(resource.key_from_bits(in_fk), resource.key_from_bits(ing_f.key_or_tag), ing_f.match_meta) {
+    if !emch_ingredient_matches(ing_f, resource.key_from_bits(in_fk), tags, has_tags) {
         return (false, false, 0i64, 0i64, 0u64)
     }
     let s0: resource.ResourceStack = VatPool.get_reagent(pool, idx, 0u64)
     let s1: resource.ResourceStack = VatPool.get_reagent(pool, idx, 1u64)
-    let ka: resource.ResourceKey = resource.key_from_bits(ing_a.key_or_tag)
-    let kb: resource.ResourceKey = resource.key_from_bits(ing_b.key_or_tag)
     let direct: bool = !resource.stack_is_empty(s0)
         && !resource.stack_is_empty(s1)
-        && resource.key_matches(s0.key, ka, ing_a.match_meta)
+        && emch_ingredient_matches(ing_a, s0.key, tags, has_tags)
         && s0.amount >= ing_a.count
-        && resource.key_matches(s1.key, kb, ing_b.match_meta)
+        && emch_ingredient_matches(ing_b, s1.key, tags, has_tags)
         && s1.amount >= ing_b.count
     let swapped: bool = !direct
         && !resource.stack_is_empty(s0)
         && !resource.stack_is_empty(s1)
-        && resource.key_matches(s0.key, kb, ing_b.match_meta)
+        && emch_ingredient_matches(ing_b, s0.key, tags, has_tags)
         && s0.amount >= ing_b.count
-        && resource.key_matches(s1.key, ka, ing_a.match_meta)
+        && emch_ingredient_matches(ing_a, s1.key, tags, has_tags)
         && s1.amount >= ing_a.count
     if !direct && !swapped {
         return (false, false, 0i64, 0i64, 0u64)
@@ -4179,6 +4678,27 @@ priv fn emch_vat_match_recipe(
 
 /// Advances every Vat / Fermenter in `pool` by one simulation tick with strictly zero heap allocation.
 pub fn VatPool.step(mut pool: VatPool, recipes: craft.RecipeIndex) {
+    let saved: Option<craft.TagStore> = std.mem.replace<Option<craft.TagStore>>(mut pool.tags, .None)
+    match move saved {
+        .Some(t) => {
+            let has_t: bool = craft.TagStore.tag_count(t) > 0u32
+            emch_vat_step_core(mut pool, recipes, t, has_t)
+            pool.tags = .Some(move t)
+        },
+        .None => {
+            let fresh: craft.TagStore = craft.TagStore.new()
+            emch_vat_step_core(mut pool, recipes, fresh, false)
+            pool.tags = .Some(move fresh)
+        },
+    }
+}
+
+/// Advances every Vat / Fermenter in `pool` using `tags` to resolve tag-based fluid/reagent ingredients.
+pub fn VatPool.step_with_tags(mut pool: VatPool, recipes: craft.RecipeIndex, tags: craft.TagStore) {
+    emch_vat_step_core(mut pool, recipes, tags, true)
+}
+
+priv fn emch_vat_step_core(mut pool: VatPool, recipes: craft.RecipeIndex, tags: craft.TagStore, has_tags: bool) {
     let n: u64 = pool.cap_slot.len()
     let i: u64 = 0u64
     while i < n {
@@ -4200,7 +4720,7 @@ pub fn VatPool.step(mut pool: VatPool, recipes: craft.RecipeIndex) {
         let prod_out: i64 = 0i64
         let out_fk: u64 = 0u64
         if ri >= 0i32 && ri.to_u64() < recipes.recipes.len() {
-            let (m, sw, ni, po, ok): (bool, bool, i64, i64, u64) = emch_vat_match_recipe(pool, i, recipes, recipes.recipes[ri.to_u64()])
+            let (m, sw, ni, po, ok): (bool, bool, i64, i64, u64) = emch_vat_match_recipe(pool, i, recipes, recipes.recipes[ri.to_u64()], tags, has_tags)
             if m {
                 matched = true
                 swapped = sw
@@ -4218,7 +4738,7 @@ pub fn VatPool.step(mut pool: VatPool, recipes: craft.RecipeIndex) {
             let p: u64 = lo.to_u64()
             while p < hi.to_u64() {
                 let cand: u32 = recipes.machine_recipes[p]
-                let (m, sw, ni, po, ok): (bool, bool, i64, i64, u64) = emch_vat_match_recipe(pool, i, recipes, recipes.recipes[cand.to_u64()])
+                let (m, sw, ni, po, ok): (bool, bool, i64, i64, u64) = emch_vat_match_recipe(pool, i, recipes, recipes.recipes[cand.to_u64()], tags, has_tags)
                 if m {
                     ri = cand.to_i32()
                     matched = true

@@ -297,11 +297,11 @@ pub fn mb_spec_for_kind(kind: MbKind) -> graph.MbSpec {
         }
         .FusionReactor => graph.MbSpec.hollow_framed(5u32, 5u32),
         .EvapTower => {
-            // Accepts 3x3 base (height 4..=18) and upstream 4x4 base (height 4..=18).
-            let s: graph.MbSpec = graph.MbSpec.hollow_framed(3u32, 18u32)
+            // Upstream Mekanism 10.7.19.85 strict 4x4 base, height 3..=18.
+            let s: graph.MbSpec = graph.MbSpec.hollow_framed(4u32, 18u32)
             s.max_x = 4u32
             s.max_z = 4u32
-            s.min_y = 4u32
+            s.min_y = EVAP_MIN_HEIGHT
             s
         }
         .Sps => graph.MbSpec.hollow_framed_interior(7u32, 7u32),
@@ -1330,7 +1330,31 @@ pub fn FissionWrap.step(mut f: FissionWrap, mut rad: thermo.RadiationField) -> F
             FissionReactor.trigger_scram(mut f.inner)
         }
     }
+    let pre_waste_blocked: i64 = if f.inner.active && !f.inner.scram && !f.inner.melted_down && f.inner.damage_bps < DAMAGE_MAX_BPS {
+        let cur_fuel: i64 = mb_max_i64(0i64, f.inner.fuel)
+        let cur_waste: i64 = mb_max_i64(0i64, f.inner.waste)
+        let waste_space: i64 = mb_max_i64(0i64, thermo.sat_sub_i64(f.inner.waste_cap, cur_waste))
+        let target: i64 = mb_max_i64(0i64, f.inner.burn_rate_target)
+        let desired: i64 = mb_min_i64(target, mb_min_i64(FissionReactor.max_burn_rate(f.inner), cur_fuel))
+        if desired > waste_space { desired - waste_space } else { 0i64 }
+    } else {
+        0i64
+    }
     FissionReactor.step(mut f.inner)
+    if pre_waste_blocked > 0i64 && !f.inner.melted_down {
+        let leak_drop: i64 = mb_max_i64(1i64, thermo.mul_div_i64(pre_waste_blocked, 9i64, 10i64))
+        let leak_rad: i64 = mb_chem_rad_usv(CHEM_NUCLEAR_WASTE, leak_drop)
+        if leak_rad > 0i64 {
+            thermo.RadiationField.emit(
+                mut rad,
+                f.record.dim,
+                graph.block_to_chunk(f.record.min_x),
+                graph.block_to_chunk(f.record.min_z),
+                leak_rad,
+            )
+            f.last_rad_emitted_usv_hr = thermo.sat_add_i64(f.last_rad_emitted_usv_hr, leak_rad)
+        }
+    }
     if f.auto_scram_on_logic && !f.inner.scram {
         let post: FissionLogicOut = FissionWrap.logic_outputs(f)
         if post.temperature || post.damage || post.excess_waste {
@@ -1515,7 +1539,7 @@ pub struct EvapWrap {
 /// Constructs an `EvapWrap` for `res` with ambient temperature `ambient_mk` and `mode`.
 pub fn EvapWrap.new(dim: i32, res: graph.MbResult, ambient_mk: i64, mode: EvapRecipeMode) -> EvapWrap {
     let rec: MbRecord = MbRecord.from_result(.EvapTower, dim, res, MB_POOL_NONE, MB_PAYLOAD_NONE)
-    let h: u32 = mb_max_u32(4u32, mb_min_u32(18u32, MbRecord.height(rec)))
+    let h: u32 = mb_max_u32(EVAP_MIN_HEIGHT, mb_min_u32(EVAP_MAX_HEIGHT, MbRecord.height(rec)))
     let inner: EvapTower = EvapTower.new(h, ambient_mk)
     inner.input_cap = mb_max_i64(inner.input_cap, thermo.sat_mul_i64(h.to_i64(), 16_000i64 * MB_DROPLETS_PER_MB))
     inner.output_cap = mb_max_i64(inner.output_cap, 10_000i64 * MB_DROPLETS_PER_MB)
@@ -1736,10 +1760,25 @@ pub fn WasteBarrel.extract(mut b: WasteBarrel, amount: i64) -> i64 {
     moved
 }
 
+/// Returns `true` when `chem_id` is permitted to decay inside a `WasteBarrel`.
+///
+/// Matches upstream `data/mekanism/tags/mekanism/chemical/waste_barrel_decay_blacklist.json`:
+/// `CHEM_PLUTONIUM` and `CHEM_POLONIUM` never decay; `CHEM_NUCLEAR_WASTE` and
+/// `CHEM_SPENT_NUCLEAR_WASTE` decay over time into nothing.
+pub fn waste_barrel_can_decay(chem_id: u16) -> bool {
+    if chem_id == CHEM_PLUTONIUM || chem_id == CHEM_POLONIUM {
+        return false
+    }
+    chem_id == CHEM_NUCLEAR_WASTE || chem_id == CHEM_SPENT_NUCLEAR_WASTE
+}
+
 /// Advances internal radioactive decay by `ticks` without emitting any ambient radiation.
-/// Returns total droplets decayed.
+/// Blacklisted chemicals (`plutonium`, `polonium`) do not decay. Returns total droplets decayed.
 pub fn WasteBarrel.step(mut b: WasteBarrel, ticks: u32) -> i64 {
     if ticks == 0u32 || b.amount <= 0i64 || b.chem_id == CHEM_EMPTY || b.decay_amount <= 0i64 {
+        return 0i64
+    }
+    if !waste_barrel_can_decay(b.chem_id) {
         return 0i64
     }
     let interval: u64 = mb_max_u32(1u32, b.decay_interval).to_u64()
@@ -1851,7 +1890,180 @@ pub fn MekMbPool.new() -> MekMbPool {
     }
 }
 
+priv fn mb_abs_diff_u32(a: u32, b: u32) -> u32 {
+    if a >= b { a - b } else { b - a }
+}
+
+/// Returns the upstream `FusionReactorValidator.ALLOWED_GRID` requirement at local `(dx, dy, dz)`
+/// inside a `5x5x5` bounding box: `0 = IGNORED`, `1 = FRAME`, `2 = OTHER`, `3 = INNER`.
+pub fn mb_fusion_grid_req(dx: u32, dy: u32, dz: u32) -> u8 {
+    if dx >= 5u32 || dy >= 5u32 || dz >= 5u32 {
+        return 0u8
+    }
+    let on_b: bool = dx == 0u32 || dx == 4u32 || dy == 0u32 || dy == 4u32 || dz == 0u32 || dz == 4u32
+    if !on_b {
+        return 3u8
+    }
+    let l1: u32 = mb_abs_diff_u32(dx, 2u32) + mb_abs_diff_u32(dy, 2u32) + mb_abs_diff_u32(dz, 2u32)
+    if l1 > 4u32 {
+        0u8
+    } else if l1 == 4u32 {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+/// Returns the upstream `SPSValidator.ALLOWED_GRID` requirement at local `(dx, dy, dz)`
+/// inside a `7x7x7` bounding box: `0 = IGNORED`, `1 = FRAME`, `2 = OTHER`, `3 = INNER`.
+pub fn mb_sps_grid_req(dx: u32, dy: u32, dz: u32) -> u8 {
+    if dx >= 7u32 || dy >= 7u32 || dz >= 7u32 {
+        return 0u8
+    }
+    let on_b: bool = dx == 0u32 || dx == 6u32 || dy == 0u32 || dy == 6u32 || dz == 0u32 || dz == 6u32
+    if !on_b {
+        return 3u8
+    }
+    let l1: u32 = mb_abs_diff_u32(dx, 3u32) + mb_abs_diff_u32(dy, 3u32) + mb_abs_diff_u32(dz, 3u32)
+    if l1 > 7u32 {
+        0u8
+    } else if l1 == 7u32 {
+        1u8
+    } else {
+        2u8
+    }
+}
+
+/// Validates a `5x5x5` `FusionReactor` or `7x7x7` `Sps` YZX role slice at `[min_x..=max_x]`
+/// against upstream `ALLOWED_GRID`. When `reject_solid_ignored` is `false`, cells marked `0`
+/// follow upstream `StructureRequirement.IGNORED`; when `true`, they must be `ROLE_EMPTY`.
+pub fn mb_validate_chamfered(
+    kind: MbKind,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    size_x: u32,
+    size_y: u32,
+    size_z: u32,
+    roles: [u8],
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    reject_solid_ignored: bool,
+) -> graph.MbResult {
+    let side: u32 = if kind == .FusionReactor {
+        5u32
+    } else if kind == .Sps {
+        7u32
+    } else {
+        return graph.MbResult {
+            valid: false, min_x: min_x, min_y: min_y, min_z: min_z,
+            max_x: min_x, max_y: min_y, max_z: min_z,
+            volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+            err_code: graph.MB_ERR_INVALID_VOLUME, err_x: min_x, err_y: min_y, err_z: min_z,
+        }
+    }
+    let max_x: i32 = min_x + (side - 1u32).to_i32()
+    let max_y: i32 = min_y + (side - 1u32).to_i32()
+    let max_z: i32 = min_z + (side - 1u32).to_i32()
+    if min_x < origin_x || min_y < origin_y || min_z < origin_z {
+        return graph.MbResult {
+            valid: false, min_x: min_x, min_y: min_y, min_z: min_z,
+            max_x: max_x, max_y: max_y, max_z: max_z,
+            volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+            err_code: graph.MB_ERR_INVALID_VOLUME, err_x: min_x, err_y: min_y, err_z: min_z,
+        }
+    }
+    let base_lx: u32 = (min_x - origin_x).to_u32()
+    let base_ly: u32 = (min_y - origin_y).to_u32()
+    let base_lz: u32 = (min_z - origin_z).to_u32()
+    let total: u64 = size_x.to_u64() * size_y.to_u64() * size_z.to_u64()
+    if base_lx + side > size_x || base_ly + side > size_y || base_lz + side > size_z || roles.len() < total {
+        return graph.MbResult {
+            valid: false, min_x: min_x, min_y: min_y, min_z: min_z,
+            max_x: max_x, max_y: max_y, max_z: max_z,
+            volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+            err_code: graph.MB_ERR_INVALID_VOLUME, err_x: min_x, err_y: min_y, err_z: min_z,
+        }
+    }
+    let spec: graph.MbSpec = mb_spec_for_kind(kind)
+    let valves: u32 = 0u32
+    let dy: u32 = 0u32
+    while dy < side {
+        let dz: u32 = 0u32
+        while dz < side {
+            let dx: u32 = 0u32
+            while dx < side {
+                let req: u8 = if kind == .FusionReactor {
+                    mb_fusion_grid_req(dx, dy, dz)
+                } else {
+                    mb_sps_grid_req(dx, dy, dz)
+                }
+                let r: u8 = roles[graph.mb_index(base_lx + dx, base_ly + dy, base_lz + dz, size_x, size_z)]
+                let rb: u8 = graph.role_bit(r)
+                let wx: i32 = min_x + dx.to_i32()
+                let wy: i32 = min_y + dy.to_i32()
+                let wz: i32 = min_z + dz.to_i32()
+                if req == 0u8 {
+                    if reject_solid_ignored && r != graph.ROLE_EMPTY {
+                        return graph.MbResult {
+                            valid: false, min_x: min_x, min_y: min_y, min_z: min_z,
+                            max_x: max_x, max_y: max_y, max_z: max_z,
+                            volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+                            err_code: graph.MB_ERR_BAD_FRAME, err_x: wx, err_y: wy, err_z: wz,
+                        }
+                    }
+                } else if req == 1u8 {
+                    if r != graph.ROLE_FRAME {
+                        return graph.MbResult {
+                            valid: false, min_x: min_x, min_y: min_y, min_z: min_z,
+                            max_x: max_x, max_y: max_y, max_z: max_z,
+                            volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+                            err_code: graph.MB_ERR_BAD_FRAME, err_x: wx, err_y: wy, err_z: wz,
+                        }
+                    }
+                } else if req == 2u8 {
+                    if (rb & spec.wall_mask) == 0u8 {
+                        return graph.MbResult {
+                            valid: false, min_x: min_x, min_y: min_y, min_z: min_z,
+                            max_x: max_x, max_y: max_y, max_z: max_z,
+                            volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+                            err_code: graph.MB_ERR_BAD_WALL, err_x: wx, err_y: wy, err_z: wz,
+                        }
+                    }
+                    if r == graph.ROLE_VALVE {
+                        valves += 1u32
+                    }
+                } else {
+                    if (rb & spec.interior_mask) == 0u8 {
+                        return graph.MbResult {
+                            valid: false, min_x: min_x, min_y: min_y, min_z: min_z,
+                            max_x: max_x, max_y: max_y, max_z: max_z,
+                            volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+                            err_code: graph.MB_ERR_BAD_INTERIOR, err_x: wx, err_y: wy, err_z: wz,
+                        }
+                    }
+                }
+                dx += 1u32
+            }
+            dz += 1u32
+        }
+        dy += 1u32
+    }
+    let vol: u32 = side * side * side
+    let ivol: u32 = (side - 2u32) * (side - 2u32) * (side - 2u32)
+    graph.MbResult {
+        valid: true, min_x: min_x, min_y: min_y, min_z: min_z,
+        max_x: max_x, max_y: max_y, max_z: max_z,
+        volume: vol, interior_vol: ivol, valve_count: valves,
+        err_code: graph.MB_OK, err_x: 0i32, err_y: 0i32, err_z: 0i32,
+    }
+}
+
 /// Validates a 3D YZX block-role volume for `kind` using the pool's reusable `MultiblockSolver`.
+///
+/// Accepts upstream chamfered `ALLOWED_GRID` shells for `FusionReactor` (`5x5x5`) and `Sps`
+/// (`7x7x7`) as well as legacy solid-edged hollow cubes, and enforces odd square footprints for `Turbine`.
 pub fn MekMbPool.validate(
     mut p: MekMbPool,
     kind: MbKind,
@@ -1867,7 +2079,7 @@ pub fn MekMbPool.validate(
     start_z: i32,
 ) -> graph.MbResult {
     let spec: graph.MbSpec = mb_spec_for_kind(kind)
-    graph.MultiblockSolver.validate(
+    let res: graph.MbResult = graph.MultiblockSolver.validate(
         mut p.solver,
         spec,
         origin_x,
@@ -1881,6 +2093,34 @@ pub fn MekMbPool.validate(
         start_y,
         start_z,
     )
+    if res.valid {
+        if kind == .Turbine {
+            let sx: u32 = (res.max_x - res.min_x + 1i32).to_u32()
+            let sz: u32 = (res.max_z - res.min_z + 1i32).to_u32()
+            if sx != sz || (sx % 2u32) == 0u32 {
+                return graph.MbResult {
+                    valid: false, min_x: res.min_x, min_y: res.min_y, min_z: res.min_z,
+                    max_x: res.max_x, max_y: res.max_y, max_z: res.max_z,
+                    volume: 0u32, interior_vol: 0u32, valve_count: 0u32,
+                    err_code: graph.MB_ERR_INVALID_VOLUME, err_x: res.min_x, err_y: res.min_y, err_z: res.min_z,
+                }
+            }
+        }
+        return res
+    }
+    if (kind == .FusionReactor || kind == .Sps) && (res.err_code == graph.MB_ERR_BAD_FRAME || res.err_code == graph.MB_ERR_BAD_WALL) {
+        let want: i32 = if kind == .FusionReactor { 5i32 } else { 7i32 }
+        if res.max_x - res.min_x + 1i32 == want && res.max_y - res.min_y + 1i32 == want && res.max_z - res.min_z + 1i32 == want {
+            let ch: graph.MbResult = mb_validate_chamfered(
+                kind, origin_x, origin_y, origin_z, size_x, size_y, size_z, roles,
+                res.min_x, res.min_y, res.min_z, false,
+            )
+            if ch.valid {
+                return ch
+            }
+        }
+    }
+    res
 }
 
 priv fn mb_pool_mark_spanned_loaded(mut p: MekMbPool, dim: i32, res: graph.MbResult, loaded: bool) {

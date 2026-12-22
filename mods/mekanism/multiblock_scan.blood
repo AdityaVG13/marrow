@@ -339,6 +339,90 @@ priv fn mbs_store_matrix_reserve(mut st: MekModState, mat: InductionMatrix) {
     })
 }
 
+priv fn mbs_find_root_handle(
+    st: MekModState,
+    kind: MbKind,
+    dim: i32,
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    max_x: i32,
+    max_y: i32,
+    max_z: i32,
+) -> Option<world_pool.WorldHandle> {
+    if mbs_kind_at(st, dim, min_x, min_y, min_z) is .Some((h0, bk0, _)) {
+        if mek_block_mb_role(kind, bk0) != graph.ROLE_EMPTY {
+            return .Some(h0)
+        }
+    }
+    let y: i32 = min_y
+    while y <= max_y {
+        let z: i32 = min_z
+        while z <= max_z {
+            let x: i32 = min_x
+            while x <= max_x {
+                if mbs_kind_at(st, dim, x, y, z) is .Some((h, bk, _)) {
+                    if mek_block_mb_role(kind, bk) != graph.ROLE_EMPTY {
+                        return .Some(h)
+                    }
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    .None
+}
+
+priv fn mbs_is_chamfer_ignored(kind: MbKind, dx: u32, dy: u32, dz: u32) -> bool {
+    if kind == .FusionReactor {
+        mb_fusion_grid_req(dx, dy, dz) == 0u8
+    } else if kind == .Sps {
+        mb_sps_grid_req(dx, dy, dz) == 0u8
+    } else {
+        false
+    }
+}
+
+/// Counts placed `RotationalComplex` blocks inside the interior of a validated `Turbine` region.
+pub fn mek_count_turbine_rotational_complex(st: MekModState, dim: i32, res: graph.MbResult) -> u32 {
+    let count: u32 = 0u32
+    let y: i32 = res.min_y + 1i32
+    while y < res.max_y {
+        let z: i32 = res.min_z + 1i32
+        while z < res.max_z {
+            let x: i32 = res.min_x + 1i32
+            while x < res.max_x {
+                if mbs_kind_at(st, dim, x, y, z) is .Some((_, bk, _)) {
+                    if bk == .RotationalComplex {
+                        count += 1u32
+                    }
+                }
+                x += 1i32
+            }
+            z += 1i32
+        }
+        y += 1i32
+    }
+    count
+}
+
+/// Returns `true` when a validated `Turbine` region meets upstream odd-square footprint rules
+/// (`width == depth`, `width % 2 == 1`, `5..=17`) and contains at least one `RotationalComplex`.
+pub fn mek_validate_turbine_upstream(st: MekModState, dim: i32, res: graph.MbResult) -> bool {
+    if !res.valid {
+        return false
+    }
+    let rx: u32 = (res.max_x - res.min_x + 1i32).to_u32()
+    let ry: u32 = (res.max_y - res.min_y + 1i32).to_u32()
+    let rz: u32 = (res.max_z - res.min_z + 1i32).to_u32()
+    if rx != rz || (rx % 2u32) == 0u32 || rx < 5u32 || rx > 17u32 || ry < 5u32 || ry > 18u32 {
+        return false
+    }
+    mek_count_turbine_rotational_complex(st, dim, res) >= 1u32
+}
+
 priv fn mbs_count_controllers(st: MekModState, kind: MbKind, dim: i32, res: graph.MbResult) -> u32 {
     let target: MekBlockKind = match kind {
         .EvapTower => .ThermalEvaporationController,
@@ -541,12 +625,23 @@ priv fn mbs_count_sps_coils(st: MekModState, dim: i32, res: graph.MbResult) -> u
     coils
 }
 
+/// Scans placed blocks around `(dim, x, y, z)` and forms `kind` using strict upstream geometry:
+/// enforces `RotationalComplex >= 1` on `Turbine` and rejects legacy solid-edged non-chamfered
+/// `FusionReactor` / `Sps` shells (requiring exact `ALLOWED_GRID` frame/wall roles).
+pub fn mek_scan_and_form_multiblock_strict(
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: MbKind,
+) -> Option<u32> {
+    mbs_scan_and_form_impl(mut st, dim, x, y, z, kind, true)
+}
+
 /// Scans placed blocks around `(dim, x, y, z)` in `st.world_pool` and runs
-/// `MekMbPool.validate` (`graph.MultiblockSolver.validate`) for multiblock archetype `kind`.
-///
-/// Registers the multiblock, restores any cached reserve at `(dim, min_corner)`, binds valve
-/// ports in `st.ports`, and calls `WorldPool.set_multiblock_root` on every placed member ONLY
-/// when a real `>= 3x3x3` multiblock passes validation. Returns the new `MekMbPool` record ID.
+/// `MekMbPool.validate` for multiblock archetype `kind`, preserving backward compatibility
+/// with existing solid-edged test fixtures for `FusionReactor`, `Sps`, and complex-free `Turbine`.
 pub fn mek_scan_and_form_multiblock(
     mut st: MekModState,
     dim: i32,
@@ -554,6 +649,18 @@ pub fn mek_scan_and_form_multiblock(
     y: i32,
     z: i32,
     kind: MbKind,
+) -> Option<u32> {
+    mbs_scan_and_form_impl(mut st, dim, x, y, z, kind, false)
+}
+
+priv fn mbs_scan_and_form_impl(
+    mut st: MekModState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    kind: MbKind,
+    strict: bool,
 ) -> Option<u32> {
     if MekMbPool.lookup_block(st.mb_pool, dim, x, y, z).is_some() {
         return .None
@@ -607,7 +714,7 @@ pub fn mek_scan_and_form_multiblock(
         ly += 1u32
     }
 
-    // Allow open-top Thermal Evaporation Towers (inner top cells left open to the sky).
+    // Thermal Evaporation Tower: reject closed inner top roof cells and allow open-air top corners.
     if kind == .EvapTower {
         let top_ly: u32 = (max_y - oy).to_u32()
         let iz: i32 = min_z + 1i32
@@ -615,29 +722,44 @@ pub fn mek_scan_and_form_multiblock(
             let ix: i32 = min_x + 1i32
             while ix < max_x {
                 let idx: u64 = graph.mb_index((ix - ox).to_u32(), top_ly, (iz - oz).to_u32(), sx, sz)
-                if st.mb_role_scratch[idx] == graph.ROLE_EMPTY {
-                    st.mb_role_scratch[idx] = graph.ROLE_WALL
+                if st.mb_role_scratch[idx] != graph.ROLE_EMPTY {
+                    return .None
                 }
+                st.mb_role_scratch[idx] = graph.ROLE_WALL
                 ix += 1i32
             }
             iz += 1i32
         }
+        let cxs: [i32; 4] = [min_x, max_x, min_x, max_x]
+        let czs: [i32; 4] = [min_z, min_z, max_z, max_z]
+        let ci: u64 = 0u64
+        while ci < 4u64 {
+            let cidx: u64 = graph.mb_index((cxs[ci] - ox).to_u32(), top_ly, (czs[ci] - oz).to_u32(), sx, sz)
+            if st.mb_role_scratch[cidx] == graph.ROLE_EMPTY {
+                st.mb_role_scratch[cidx] = graph.ROLE_FRAME
+            }
+            ci += 1u64
+        }
     }
 
-    let res: graph.MbResult = MekMbPool.validate(
-        mut st.mb_pool,
-        kind,
-        ox,
-        oy,
-        oz,
-        sx,
-        sy,
-        sz,
-        st.mb_role_scratch.view_of(),
-        x,
-        y,
-        z,
-    )
+    let res: graph.MbResult = if strict && (kind == .FusionReactor || kind == .Sps) {
+        mb_validate_chamfered(kind, ox, oy, oz, sx, sy, sz, st.mb_role_scratch.view_of(), min_x, min_y, min_z, false)
+    } else {
+        MekMbPool.validate(
+            mut st.mb_pool,
+            kind,
+            ox,
+            oy,
+            oz,
+            sx,
+            sy,
+            sz,
+            st.mb_role_scratch.view_of(),
+            x,
+            y,
+            z,
+        )
+    }
     if !res.valid {
         return .None
     }
@@ -648,9 +770,30 @@ pub fn mek_scan_and_form_multiblock(
         return .None
     }
 
+    // Turbine requires an odd square footprint; strict mode also requires RotationalComplex >= 1.
+    if kind == .Turbine {
+        if rx != rz || (rx % 2u32) == 0u32 {
+            return .None
+        }
+        if strict && mek_count_turbine_rotational_complex(st, dim, res) == 0u32 {
+            return .None
+        }
+    }
+
     // Require an exact single controller on Evaporation Towers and Fusion Reactors.
     if kind == .EvapTower || kind == .FusionReactor {
         if mbs_count_controllers(st, kind, dim, res) != 1u32 {
+            return .None
+        }
+    }
+    // Fusion Reactor controller must sit at top-center (min_x + 2, max_y, min_z + 2).
+    if kind == .FusionReactor {
+        let ctrl_ok: bool = if mbs_kind_at(st, dim, res.min_x + 2i32, res.max_y, res.min_z + 2i32) is .Some((_, cbk, _)) {
+            cbk == .FusionReactorController
+        } else {
+            false
+        }
+        if !ctrl_ok {
             return .None
         }
     }
@@ -665,7 +808,13 @@ pub fn mek_scan_and_form_multiblock(
                 if mbs_kind_at(st, dim, cx, cy, cz) is .Some((h, bk, _)) {
                     let allowed_solar: bool = kind == .EvapTower && bk == .AdvancedSolarGenerator && cy == res.max_y
                         && (cx == res.min_x || cx == res.max_x) && (cz == res.min_z || cz == res.max_z)
-                    if mbs_is_owned(st, h) || (mek_block_mb_role(kind, bk) == graph.ROLE_EMPTY && !allowed_solar) {
+                    let allowed_chamfer: bool = mbs_is_chamfer_ignored(
+                        kind,
+                        (cx - res.min_x).to_u32(),
+                        (cy - res.min_y).to_u32(),
+                        (cz - res.min_z).to_u32(),
+                    )
+                    if !allowed_chamfer && (mbs_is_owned(st, h) || (mek_block_mb_role(kind, bk) == graph.ROLE_EMPTY && !allowed_solar)) {
                         return .None
                     }
                 }
@@ -676,7 +825,7 @@ pub fn mek_scan_and_form_multiblock(
         cy += 1i32
     }
 
-    let .Some(root_h) = world_pool.WorldPool.get_at(st.world_pool, world_pool.DimPos.new(dim, res.min_x, res.min_y, res.min_z)) else {
+    let .Some(root_h) = mbs_find_root_handle(st, kind, dim, res.min_x, res.min_y, res.min_z, res.max_x, res.max_y, res.max_z) else {
         return .None
     }
     let min_corner: u64 = graph.pack_pos(res.min_x, res.min_y, res.min_z)
@@ -838,6 +987,38 @@ pub fn mek_try_form_multiblock_at(mut st: MekModState, dim: i32, x: i32, y: i32,
         }
         let _: Option<u32> = mek_scan_and_form_multiblock(mut st, dim, x, y - 1i32, z, .EvapTower)
         return
+    }
+    // EvapTower dynamic expansion and roof-blocking handling: placing a block on top of a
+    // formed tower (y == max_y + 1) unforms it so the taller ring can form; placing inside the
+    // open inner 2x2 roof unforms it cleanly; capping a previously open top corner binds it.
+    if mek_block_mb_role(.EvapTower, bkind) != graph.ROLE_EMPTY {
+        if MekMbPool.lookup_block(st.mb_pool, dim, x, y, z) is .Some(in_id) {
+            if MekMbPool.get(st.mb_pool, in_id) is .Some(rec) {
+                if rec.kind == .EvapTower && y == rec.max_y {
+                    let is_corner: bool = (x == rec.min_x || x == rec.max_x) && (z == rec.min_z || z == rec.max_z)
+                    if is_corner && bkind == .ThermalEvaporationBlock {
+                        if mbs_find_root_handle(st, .EvapTower, dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z) is .Some(rh) {
+                            if world_pool.WorldPool.get_at(st.world_pool, world_pool.DimPos.new(dim, x, y, z)) is .Some(nh) {
+                                let _ok: bool = world_pool.WorldPool.set_multiblock_root(mut st.world_pool, nh, rh)
+                            }
+                        }
+                        return
+                    } else if x > rec.min_x && x < rec.max_x && z > rec.min_z && z < rec.max_z {
+                        mek_unform_multiblock_at(mut st, dim, x, y, z)
+                        return
+                    }
+                }
+            }
+        }
+        if y > prim.BLOCK_POS_Y_MIN {
+            if MekMbPool.lookup_block(st.mb_pool, dim, x, y - 1i32, z) is .Some(bid) {
+                if MekMbPool.get(st.mb_pool, bid) is .Some(brec) {
+                    if brec.kind == .EvapTower && y == brec.max_y + 1i32 {
+                        mek_unform_multiblock_at(mut st, dim, x, y - 1i32, z)
+                    }
+                }
+            }
+        }
     }
     let cand: u8 = mek_block_mb_candidate_mask(bkind)
     let k: u8 = 0u8
@@ -1066,7 +1247,7 @@ priv fn mbs_rebind_record(mut st: MekModState, kind: MbKind, rec: MbRecord, pidx
     let .Some(rec_id) = MekMbPool.register(mut st.mb_pool, kind, rec.dim, res, pidx) else {
         return MB_POOL_NONE
     }
-    if world_pool.WorldPool.get_at(st.world_pool, world_pool.DimPos.new(rec.dim, rec.min_x, rec.min_y, rec.min_z)) is .Some(root_h) {
+    if mbs_find_root_handle(st, kind, rec.dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z) is .Some(root_h) {
         mbs_set_region_roots_and_ports(mut st, kind, rec.dim, rec.min_x, rec.min_y, rec.min_z, rec.max_x, rec.max_y, rec.max_z, root_h, true)
     }
     match MekMbPool.get(st.mb_pool, rec_id) {
