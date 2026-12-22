@@ -2189,6 +2189,162 @@ priv fn cs_solve_jei_equal_demand_matching(
     matched
 }
 
+priv fn cs_solve_jei_unequal_demand_strict(
+    m: u64,
+    amb_need: [i64],
+    pool_avail: [i64],
+    cand_pool: [u64],
+    cand_start: [u64],
+    cand_end: [u64],
+    mut chosen: Vec<u64>,
+) -> bool {
+    let p_count: u64 = pool_avail.len()
+    let ai: u64 = 0u64
+    while ai < m {
+        chosen[ai] = p_count
+        ai += 1u64
+    }
+    let need_overflow: bool = false
+    let total_need: u64 = 0u64
+    let ni: u64 = 0u64
+    while ni < m {
+        let nd: i64 = amb_need[ni]
+        if nd > 0i64 {
+            let nd_u64: u64 = nd.to_u64()
+            if std.u64.MAX - total_need < nd_u64 {
+                need_overflow = true
+                break
+            }
+            total_need += nd_u64
+        }
+        ni += 1u64
+    }
+    if !need_overflow {
+        let rem: u64 = total_need
+        let pi: u64 = 0u64
+        while pi < p_count && rem > 0u64 {
+            let av: i64 = pool_avail[pi]
+            if av > 0i64 {
+                let av_u64: u64 = av.to_u64()
+                rem -= if av_u64 > rem { rem } else { av_u64 }
+            }
+            pi += 1u64
+        }
+        if rem > 0u64 {
+            return false
+        }
+    }
+
+    let avail: Vec<i64> = Vec.with_capacity<i64>(p_count)
+    let ci0: u64 = 0u64
+    while ci0 < p_count {
+        avail.push(pool_avail[ci0])
+        ci0 += 1u64
+    }
+
+    // Iterative backtracking with minimum-remaining-values selection and forward checking.
+    let assigned: Vec<u8> = Vec.filled<u8>(m, 0u8)
+    let stack_var: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let stack_next: Vec<u64> = Vec.filled<u64>(m, 0u64)
+    let stack_has_pick: Vec<u8> = Vec.filled<u8>(m, 0u8)
+    let depth: u64 = 0u64
+    let steps: u64 = 0u64
+    let need_pick_var: bool = true
+
+    while steps < CS_TAG_SOLVE_MAX_STEPS {
+        if need_pick_var {
+            if depth == m {
+                return true
+            }
+            let best_a: u64 = m
+            let best_deg: u64 = std.u64.MAX
+            let dead: bool = false
+            let a: u64 = 0u64
+            while a < m {
+                if assigned[a] == 0u8 {
+                    let deg: u64 = 0u64
+                    let ci: u64 = cand_start[a]
+                    let ce: u64 = cand_end[a]
+                    let nd: i64 = amb_need[a]
+                    while ci < ce {
+                        if avail[cand_pool[ci]] >= nd {
+                            deg += 1u64
+                        }
+                        ci += 1u64
+                    }
+                    if deg == 0u64 {
+                        dead = true
+                        break
+                    }
+                    if deg < best_deg {
+                        best_deg = deg
+                        best_a = a
+                        if deg == 1u64 {
+                            break
+                        }
+                    }
+                }
+                a += 1u64
+            }
+            if dead || best_a == m {
+                if depth == 0u64 {
+                    break
+                }
+                depth -= 1u64
+                need_pick_var = false
+                continue
+            }
+            stack_var[depth] = best_a
+            stack_next[depth] = cand_start[best_a]
+            stack_has_pick[depth] = 0u8
+            need_pick_var = false
+        }
+
+        let var_a: u64 = stack_var[depth]
+        let nd: i64 = amb_need[var_a]
+        if stack_has_pick[depth] != 0u8 {
+            avail[chosen[var_a]] += nd
+            assigned[var_a] = 0u8
+            stack_has_pick[depth] = 0u8
+        }
+        let ci: u64 = stack_next[depth]
+        let ce: u64 = cand_end[var_a]
+        let picked: bool = false
+        while ci < ce {
+            let p: u64 = cand_pool[ci]
+            ci += 1u64
+            if avail[p] >= nd {
+                avail[p] -= nd
+                chosen[var_a] = p
+                assigned[var_a] = 1u8
+                stack_has_pick[depth] = 1u8
+                stack_next[depth] = ci
+                picked = true
+                break
+            }
+        }
+        if picked {
+            steps += 1u64
+            depth += 1u64
+            need_pick_var = true
+        } else {
+            stack_next[depth] = ce
+            if depth == 0u64 {
+                break
+            }
+            depth -= 1u64
+            need_pick_var = false
+        }
+    }
+
+    let ri: u64 = 0u64
+    while ri < m {
+        chosen[ri] = p_count
+        ri += 1u64
+    }
+    false
+}
+
 priv fn cs_solve_jei_unequal_demand_partial(
     m: u64,
     amb_need: [i64],
@@ -2349,8 +2505,9 @@ priv fn cs_solve_jei_overlapping_tags(
     let amb_ri: Vec<u64> = Vec.new<u64>()
     let amb_need: Vec<i64> = Vec.new<i64>()
 
-    // First lock in ghost slots and already-occupied real slots (both exact and tag),
-    // since an occupied slot has a fixed (item_hash, meta_id).
+    // First lock in ghost slots and required occupied real-slot top-ups (both exact and tag).
+    // In partial mode, defer fillable occupied deficits as skippable demands restricted to
+    // their existing (item_hash, meta_id) so one large top-up cannot waste multiple matches.
     let oi: u64 = 0u64
     while oi < order.len() {
         let ri: u64 = order[oi]
@@ -2373,32 +2530,36 @@ priv fn cs_solve_jei_overlapping_tags(
                     let cur_i64: i64 = cur.count.to_i64()
                     if cur_i64 < need {
                         let cap_i64: i64 = cs_slot_cap_with_defs(target_def, cur, item_max_stacks).to_i64()
-                        let occ_ok: bool = if need > cap_i64 {
-                            false
-                        } else {
-                            let extra: i64 = need - cur_i64
-                            if cs_count_player_exact(s, solve_work.view_of(), count, cur.item_hash, cur.meta_id) < extra {
-                                false
-                            } else {
-                                cs_pull_exact_into_target_capped(
-                                    s,
-                                    mut solve_work,
-                                    count,
-                                    tid,
-                                    cur.item_hash,
-                                    cur.meta_id,
-                                    extra,
-                                    item_max_stacks,
-                                    mut inv,
-                                )
-                            }
-                        }
-                        if !occ_ok {
+                        if need > cap_i64 {
                             if !allow_partial {
                                 return .None
                             }
                             solve_miss[ri] = 1u8
                             fixed_miss += 1u64
+                        } else {
+                            let extra: i64 = need - cur_i64
+                            if cs_count_player_exact(s, solve_work.view_of(), count, cur.item_hash, cur.meta_id) < extra {
+                                if !allow_partial {
+                                    return .None
+                                }
+                                solve_miss[ri] = 1u8
+                                fixed_miss += 1u64
+                            } else if allow_partial {
+                                amb_ri.push(ri)
+                                amb_need.push(extra)
+                            } else if !cs_pull_exact_into_target_capped(
+                                s,
+                                mut solve_work,
+                                count,
+                                tid,
+                                cur.item_hash,
+                                cur.meta_id,
+                                extra,
+                                item_max_stacks,
+                                mut inv,
+                            ) {
+                                return .None
+                            }
                         }
                     }
                 }
@@ -2435,46 +2596,64 @@ priv fn cs_solve_jei_overlapping_tags(
         let ri: u64 = amb_ri[a_idx]
         let need: i64 = amb_need[a_idx]
         let (req_hash, _, is_tag): (u64, i32, bool) = required[ri]
-        let target_def: SlotDef = s.defs[target_slots[ri].to_u64()]
+        let tid: u64 = target_slots[ri].to_u64()
+        let target_def: SlotDef = s.defs[tid]
+        let cur: SlotStack = solve_work[tid]
         let start: u64 = cand_pool.len()
 
-        let meta_pass: u8 = 0u8
-        while meta_pass < 2u8 {
-            let kind_pass: u8 = 0u8
-            while kind_pass < 2u8 {
-                let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
-                let i: u64 = 0u64
-                while i < count {
-                    if s.defs[i].kind == want_kind {
-                        let st: SlotStack = solve_work[i]
-                        if !SlotStack.is_empty(st) {
-                            let meta_ok: bool = if meta_pass == 0u8 { st.meta_id == 0u32 } else { st.meta_id != 0u32 }
-                            if meta_ok
-                                && cs_req_matches(s, st.item_hash, req_hash, is_tag)
-                                && cs_slot_accepts_item(s, target_def, st.item_hash)
-                                && need <= cs_slot_cap_with_defs(target_def, st, item_max_stacks).to_i64()
-                            {
-                                let p: u64 = cs_find_or_add_pool(
-                                    s,
-                                    solve_work.view_of(),
-                                    count,
-                                    st.item_hash,
-                                    st.meta_id,
-                                    mut pool_hash,
-                                    mut pool_meta,
-                                    mut pool_avail,
-                                )
-                                if pool_avail[p] >= need && !cs_slice_contains_u64(cand_pool.view_of(), start, p) {
-                                    cand_pool.push(p)
+        if !SlotStack.is_empty(cur) {
+            let p: u64 = cs_find_or_add_pool(
+                s,
+                solve_work.view_of(),
+                count,
+                cur.item_hash,
+                cur.meta_id,
+                mut pool_hash,
+                mut pool_meta,
+                mut pool_avail,
+            )
+            if pool_avail[p] >= need {
+                cand_pool.push(p)
+            }
+        } else {
+            let meta_pass: u8 = 0u8
+            while meta_pass < 2u8 {
+                let kind_pass: u8 = 0u8
+                while kind_pass < 2u8 {
+                    let want_kind: SlotKind = if kind_pass == 0u8 { .PlayerMain } else { .PlayerHotbar }
+                    let i: u64 = 0u64
+                    while i < count {
+                        if s.defs[i].kind == want_kind {
+                            let st: SlotStack = solve_work[i]
+                            if !SlotStack.is_empty(st) {
+                                let meta_ok: bool = if meta_pass == 0u8 { st.meta_id == 0u32 } else { st.meta_id != 0u32 }
+                                if meta_ok
+                                    && cs_req_matches(s, st.item_hash, req_hash, is_tag)
+                                    && cs_slot_accepts_item(s, target_def, st.item_hash)
+                                    && need <= cs_slot_cap_with_defs(target_def, st, item_max_stacks).to_i64()
+                                {
+                                    let p: u64 = cs_find_or_add_pool(
+                                        s,
+                                        solve_work.view_of(),
+                                        count,
+                                        st.item_hash,
+                                        st.meta_id,
+                                        mut pool_hash,
+                                        mut pool_meta,
+                                        mut pool_avail,
+                                    )
+                                    if pool_avail[p] >= need && !cs_slice_contains_u64(cand_pool.view_of(), start, p) {
+                                        cand_pool.push(p)
+                                    }
                                 }
                             }
                         }
+                        i += 1u64
                     }
-                    i += 1u64
+                    kind_pass += 1u8
                 }
-                kind_pass += 1u8
+                meta_pass += 1u8
             }
-            meta_pass += 1u8
         }
 
         let end: u64 = cand_pool.len()
@@ -2522,6 +2701,16 @@ priv fn cs_solve_jei_overlapping_tags(
             allow_partial,
             mut chosen,
         )
+    } else if cs_solve_jei_unequal_demand_strict(
+        m,
+        act_need.view_of(),
+        pool_avail.view_of(),
+        cand_pool.view_of(),
+        cand_start.view_of(),
+        cand_end.view_of(),
+        mut chosen,
+    ) {
+        matched = m
     } else if allow_partial {
         matched = cs_solve_jei_unequal_demand_partial(
             m,
@@ -2532,102 +2721,6 @@ priv fn cs_solve_jei_overlapping_tags(
             cand_end.view_of(),
             mut chosen,
         )
-    } else {
-        // Iterative backtracking with minimum-remaining-values selection and forward checking.
-        let assigned: Vec<u8> = Vec.filled<u8>(m, 0u8)
-        let stack_var: Vec<u64> = Vec.filled<u64>(m, 0u64)
-        let stack_next: Vec<u64> = Vec.filled<u64>(m, 0u64)
-        let stack_has_pick: Vec<u8> = Vec.filled<u8>(m, 0u8)
-        let depth: u64 = 0u64
-        let steps: u64 = 0u64
-        let need_pick_var: bool = true
-
-        while steps < CS_TAG_SOLVE_MAX_STEPS {
-            if need_pick_var {
-                if depth == m {
-                    matched = m
-                    break
-                }
-                let best_a: u64 = m
-                let best_deg: u64 = std.u64.MAX
-                let dead: bool = false
-                let a: u64 = 0u64
-                while a < m {
-                    if assigned[a] == 0u8 {
-                        let deg: u64 = 0u64
-                        let ci: u64 = cand_start[a]
-                        let ce: u64 = cand_end[a]
-                        let nd: i64 = act_need[a]
-                        while ci < ce {
-                            if pool_avail[cand_pool[ci]] >= nd {
-                                deg += 1u64
-                            }
-                            ci += 1u64
-                        }
-                        if deg == 0u64 {
-                            dead = true
-                            break
-                        }
-                        if deg < best_deg {
-                            best_deg = deg
-                            best_a = a
-                            if deg == 1u64 {
-                                break
-                            }
-                        }
-                    }
-                    a += 1u64
-                }
-                if dead || best_a == m {
-                    if depth == 0u64 {
-                        break
-                    }
-                    depth -= 1u64
-                    need_pick_var = false
-                    continue
-                }
-                stack_var[depth] = best_a
-                stack_next[depth] = cand_start[best_a]
-                stack_has_pick[depth] = 0u8
-                need_pick_var = false
-            }
-
-            let var_a: u64 = stack_var[depth]
-            let nd: i64 = act_need[var_a]
-            if stack_has_pick[depth] != 0u8 {
-                pool_avail[chosen[var_a]] += nd
-                assigned[var_a] = 0u8
-                stack_has_pick[depth] = 0u8
-            }
-            let ci: u64 = stack_next[depth]
-            let ce: u64 = cand_end[var_a]
-            let picked: bool = false
-            while ci < ce {
-                let p: u64 = cand_pool[ci]
-                ci += 1u64
-                if pool_avail[p] >= nd {
-                    pool_avail[p] -= nd
-                    chosen[var_a] = p
-                    assigned[var_a] = 1u8
-                    stack_has_pick[depth] = 1u8
-                    stack_next[depth] = ci
-                    picked = true
-                    break
-                }
-            }
-            if picked {
-                steps += 1u64
-                depth += 1u64
-                need_pick_var = true
-            } else {
-                stack_next[depth] = ce
-                if depth == 0u64 {
-                    break
-                }
-                depth -= 1u64
-                need_pick_var = false
-            }
-        }
     }
 
     if (!allow_partial && matched < m) || fixed_miss + (m - matched) >= max_miss_exclusive {
@@ -2813,20 +2906,26 @@ priv fn cs_try_fill_jei_batch_mask(
     }
     if miss_total > 0u64 {
         let has_empty_real: bool = false
+        let short_occ_count: u64 = 0u64
         let ei: u64 = 0u64
         while ei < order.len() {
             let ri: u64 = order[ei]
             let (rh, rc, _): (u64, i32, bool) = required[ri]
             if rc > 0i32 && rh != 0u64 {
                 let tid: u64 = target_slots[ri].to_u64()
-                if s.defs[tid].kind != .GhostFilter && SlotStack.is_empty(base[tid]) {
-                    has_empty_real = true
-                    break
+                if s.defs[tid].kind != .GhostFilter {
+                    let cur: SlotStack = base[tid]
+                    if SlotStack.is_empty(cur) {
+                        has_empty_real = true
+                        break
+                    } else if allow_partial && cur.count.to_i64() < rc.to_i64() * k_i64 {
+                        short_occ_count += 1u64
+                    }
                 }
             }
             ei += 1u64
         }
-        if has_empty_real {
+        if has_empty_real || (allow_partial && miss_total >= 2u64 && short_occ_count >= 2u64) {
             let max_miss_excl: u64 = if allow_partial { miss_total } else { 1u64 }
             if cs_solve_jei_overlapping_tags(
                 s,

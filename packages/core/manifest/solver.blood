@@ -531,6 +531,48 @@ priv struct AmbigReleaseInfo {
     pub second_provider: str
 }
 
+priv fn ambig_drop_before(a: AmbigReleaseInfo, b: AmbigReleaseInfo) -> bool {
+    if a.pkg_id != b.pkg_id {
+        return str_lt(b.pkg_id, a.pkg_id)
+    }
+    semver.compare(a.version, b.version) < 0i32
+}
+
+priv fn build_ambig_probe_catalog(
+    catalog: [semver.PkgRelease],
+    ambig_releases: [semver.PkgRelease],
+    keep: [u8],
+) -> Vec<semver.PkgRelease> {
+    let out: Vec<semver.PkgRelease> = Vec.with_capacity<semver.PkgRelease>(
+        catalog.len() + ambig_releases.len()
+    )
+    let ci: u64 = 0u64
+    while ci < catalog.len() {
+        out.push(semver.clone_pkg_release(catalog[ci]))
+        ci += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < ambig_releases.len() {
+        if keep[ai] != 0u8 {
+            out.push(semver.clone_pkg_release(ambig_releases[ai]))
+        }
+        ai += 1u64
+    }
+    out
+}
+
+priv fn selected_contains_ambig(selected: [semver.PkgRelease], info: AmbigReleaseInfo) -> bool {
+    let si: u64 = 0u64
+    while si < selected.len() {
+        let srel: semver.PkgRelease = selected[si]
+        if info.pkg_id == srel.name && semver.equal_precedence(info.version, srel.version) {
+            return true
+        }
+        si += 1u64
+    }
+    false
+}
+
 priv fn classify_resolve_error(msg: str) -> SolveError {
     if msg.contains("breaks conflict") {
         return SolveError.BreaksConflict { detail: msg.clone() }
@@ -1198,33 +1240,79 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
     let res: semver.ResolveResult = semver.resolve(roots, catalog, semver.DEFAULT_MAX_STEPS)
     if !res.ok {
         if ambig_infos.len() > 0u64 && !res.explanation.contains("step limit") {
-            let probe_catalog: Vec<semver.PkgRelease> = Vec.with_capacity<semver.PkgRelease>(
-                catalog.len() + ambig_releases.len()
+            let ambig_count: u64 = ambig_infos.len()
+            let keep: Vec<u8> = Vec.filled<u8>(ambig_count, 1u8)
+            let probe_catalog: Vec<semver.PkgRelease> = build_ambig_probe_catalog(
+                catalog.view_of(),
+                ambig_releases.view_of(),
+                keep.view_of(),
             )
-            let pci: u64 = 0u64
-            while pci < catalog.len() {
-                probe_catalog.push(semver.clone_pkg_release(catalog[pci]))
-                pci += 1u64
-            }
-            let pai: u64 = 0u64
-            while pai < ambig_releases.len() {
-                probe_catalog.push(semver.clone_pkg_release(ambig_releases[pai]))
-                pai += 1u64
-            }
-            let probe_res: semver.ResolveResult = semver.resolve(roots, probe_catalog, semver.DEFAULT_MAX_STEPS)
-            if probe_res.ok {
+            let best_res: semver.ResolveResult = semver.resolve(roots, probe_catalog, semver.DEFAULT_MAX_STEPS)
+            if best_res.ok {
+                if ambig_count > 1u64 {
+                    // Drop ambiguous releases in canonical (pkg_id desc, version asc) order
+                    // whenever the probe still solves without them, so avoidable aliases are
+                    // pruned before applying ascending pkg_id reporting.
+                    let drop_order: Vec<u64> = Vec.with_capacity<u64>(ambig_count)
+                    let di2: u64 = 0u64
+                    while di2 < ambig_count {
+                        drop_order.push(di2)
+                        di2 += 1u64
+                    }
+                    let si2: u64 = 1u64
+                    while si2 < ambig_count {
+                        let key: u64 = drop_order[si2]
+                        let sj: u64 = si2
+                        while sj > 0u64 && ambig_drop_before(ambig_infos[key], ambig_infos[drop_order[sj - 1u64]]) {
+                            drop_order[sj] = drop_order[sj - 1u64]
+                            sj -= 1u64
+                        }
+                        drop_order[sj] = key
+                        si2 += 1u64
+                    }
+                    let kept_count: u64 = ambig_count
+                    let ti: u64 = 0u64
+                    while ti < ambig_count && kept_count > 1u64 {
+                        let idx: u64 = drop_order[ti]
+                        if !selected_contains_ambig(best_res.selected.view_of(), ambig_infos[idx]) {
+                            keep[idx] = 0u8
+                            kept_count -= 1u64
+                        } else {
+                            keep[idx] = 0u8
+                            let try_catalog: Vec<semver.PkgRelease> = build_ambig_probe_catalog(
+                                catalog.view_of(),
+                                ambig_releases.view_of(),
+                                keep.view_of(),
+                            )
+                            let try_res: semver.ResolveResult = semver.resolve(
+                                roots,
+                                try_catalog,
+                                semver.DEFAULT_MAX_STEPS,
+                            )
+                            if try_res.ok {
+                                best_res = move try_res
+                                kept_count -= 1u64
+                            } else {
+                                keep[idx] = 1u8
+                            }
+                        }
+                        ti += 1u64
+                    }
+                }
                 let best_idx: i32 = -1i32
                 let psi: u64 = 0u64
-                while psi < probe_res.selected.len() {
-                    let srel: semver.PkgRelease = probe_res.selected[psi]
+                while psi < best_res.selected.len() {
+                    let srel: semver.PkgRelease = best_res.selected[psi]
                     let aii: u64 = 0u64
-                    while aii < ambig_infos.len() {
-                        let info: AmbigReleaseInfo = ambig_infos[aii]
-                        if info.pkg_id == srel.name && semver.equal_precedence(info.version, srel.version) {
-                            if best_idx < 0i32 || str_lt(info.pkg_id, ambig_infos[best_idx.to_u64()].pkg_id) {
-                                best_idx = aii.to_i32()
+                    while aii < ambig_count {
+                        if keep[aii] != 0u8 {
+                            let info: AmbigReleaseInfo = ambig_infos[aii]
+                            if info.pkg_id == srel.name && semver.equal_precedence(info.version, srel.version) {
+                                if best_idx < 0i32 || str_lt(info.pkg_id, ambig_infos[best_idx.to_u64()].pkg_id) {
+                                    best_idx = aii.to_i32()
+                                }
+                                break
                             }
-                            break
                         }
                         aii += 1u64
                     }
@@ -1239,7 +1327,7 @@ pub fn solve_pack_v2(mods: Vec<ModManifest>, mc_code: str, allowed_caps_default:
                     })
                 }
             } else {
-                return .Err(classify_resolve_error(probe_res.explanation))
+                return .Err(classify_resolve_error(best_res.explanation))
             }
         }
         return .Err(classify_resolve_error(res.explanation))
