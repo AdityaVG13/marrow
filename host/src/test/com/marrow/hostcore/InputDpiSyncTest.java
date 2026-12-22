@@ -496,6 +496,41 @@ public final class InputDpiSyncTest {
         eqf(sync.getPitch(), 30.0f, "HostFrame freecam pitch");
         eqf(sync.getFovScale(), 4.0f, "HostFrame fovScale clamped to MAX_FOV_SCALE 4.0");
         eqf(sync.getEffectiveFovDeg(), 179.0f, "effective FOV clamped to 179");
+
+        // Unchanged active HostFrame override reuses the existing immutable CameraOverride instance.
+        CameraOverride beforeReuse = sync.getActiveOverride();
+        check(sync.applyOverridesFromHostFrame(frame, 0), "repeated HostFrame override succeeds");
+        check(sync.getActiveOverride() == beforeReuse, "unchanged HostFrame override reuses instance");
+
+        // Already-clamped CameraOverride instance is reused directly by applyCameraOverride.
+        CameraOverride clamped = new CameraOverride(true, 1.0, 2.0, 3.0, 4.0f, 5.0f, 1.5f);
+        check(sync.applyCameraOverride(clamped), "clamped override applied");
+        check(sync.getActiveOverride() == clamped, "already-clamped override reused directly");
+
+        // Deactivating clears override back to CameraOverride.INACTIVE.
+        frame.putInt(RenderFrameSync.HF_OUT_FREECAM_ACTIVE, 0);
+        check(!sync.applyOverridesFromHostFrame(frame, 0), "inactive HostFrame override returns false");
+        check(sync.getActiveOverride() == CameraOverride.INACTIVE, "inactive override returns INACTIVE singleton");
+        check(!sync.isCameraOverrideActive(), "cameraOverrideActive cleared");
+
+        // Overflow-safe bounds checks on HostFrame read/write.
+        ByteBuffer tinyRead = ByteBuffer.allocate(RenderFrameSync.MIN_HOST_FRAME_READ_BYTES - 1);
+        ByteBuffer tinyWrite = ByteBuffer.allocate(RenderFrameSync.MIN_HOST_FRAME_WRITE_BYTES - 1);
+        boolean threw = false;
+        try { sync.applyOverridesFromHostFrame(tinyRead, 0); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "tiny read buffer rejected");
+        threw = false;
+        try { sync.applyOverridesFromHostFrame(frame, -1); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "negative read offset rejected");
+        threw = false;
+        try { sync.applyOverridesFromHostFrame(frame, Integer.MAX_VALUE); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "Integer.MAX_VALUE read offset rejected");
+        threw = false;
+        try { sync.writeToHostFrame(tinyWrite, 0); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "tiny write buffer rejected");
+        threw = false;
+        try { sync.writeToHostFrame(frame, Integer.MAX_VALUE); } catch (IllegalArgumentException e) { threw = true; }
+        check(threw, "Integer.MAX_VALUE write offset rejected");
     }
 
     private static void testSoundCommandQueueClampAndDispatch() {

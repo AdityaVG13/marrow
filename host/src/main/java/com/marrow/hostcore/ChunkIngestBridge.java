@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import java.util.Arrays;
 import java.util.Objects;
 
 /**
@@ -138,6 +139,28 @@ public final class ChunkIngestBridge {
     public static final int MAX_U16 = 0xFFFF;
     public static final int MAX_LIGHT_FILL = 15;
 
+    // Canonical Face6 ordinals and 6x6 symmetric 36-bit cave-visibility bitmask constants
+    // matching prim.Face6 and mods/perf_terrain/occlusion.blood.
+    public static final int FACE_DOWN = 0;
+    public static final int FACE_UP = 1;
+    public static final int FACE_NORTH = 2;
+    public static final int FACE_SOUTH = 3;
+    public static final int FACE_WEST = 4;
+    public static final int FACE_EAST = 5;
+    public static final int FACE_COUNT = 6;
+    public static final int OPAQUE_WORDS = SECTION_VOLUME / 64;
+    /** Minimum opaque full cubes required to disconnect any pair of faces in a 16x16x16 section. */
+    public static final int MIN_CUT_OPAQUE = 256;
+    /** Packed 36-bit visibility mask for a completely opaque section (no open faces). */
+    public static final long VIS_MASK_NONE = 0L;
+    /** Packed 36-bit visibility mask when all 6 faces are open and mutually visible. */
+    public static final long VIS_MASK_ALL = 0xFFFFFFFFFL;
+    /** Compact 21-bit SectionVisMatrix mask matching perf_terrain.VIS_ALL. */
+    public static final int VIS_MATRIX21_ALL = 0x003F7FFF;
+    private static final int VIS_MATRIX21_DIAG_SHIFT = 16;
+    private static final int VIS_ALL_FACES = 0x3F;
+    private static final int[] VIS_PAIR_ROW_OFF = new int[] { 0, 5, 9, 12, 14, 15 };
+
     private static final short[] EMPTY_SHORTS = new short[0];
     private static final long[] EMPTY_LONGS = new long[0];
 
@@ -224,6 +247,58 @@ public final class ChunkIngestBridge {
             return ChunkIngestBridge.blockFill(flags);
         }
 
+        /** Returns {@code true} if this record is {@link #OP_UNLOAD_SECTION} or {@link #OP_UNLOAD_COLUMN}. */
+        public boolean isUnload() {
+            return opMode == OP_UNLOAD_SECTION || opMode == OP_UNLOAD_COLUMN;
+        }
+
+        /**
+         * Zeroes any already-allocated payload backing arrays without releasing them so
+         * reused records never leak stale voxel, light, or biome bytes across unloads.
+         */
+        public void clearPayloads() {
+            if (palette != null && palette.length > 0) {
+                Arrays.fill(palette, (short) 0);
+            }
+            if (longs != null && longs.length > 0) {
+                Arrays.fill(longs, 0L);
+            }
+            if (legacyLsb != null && legacyLsb.length > 0) {
+                Arrays.fill(legacyLsb, (byte) 0);
+            }
+            if (legacyMsb != null && legacyMsb.length > 0) {
+                Arrays.fill(legacyMsb, (byte) 0);
+            }
+            if (legacyMeta != null && legacyMeta.length > 0) {
+                Arrays.fill(legacyMeta, (byte) 0);
+            }
+            if (skyLight != null && skyLight.length > 0) {
+                Arrays.fill(skyLight, (byte) 0);
+            }
+            if (blockLight != null && blockLight.length > 0) {
+                Arrays.fill(blockLight, (byte) 0);
+            }
+            if (biomes != null && biomes.length > 0) {
+                Arrays.fill(biomes, 0);
+            }
+        }
+
+        /** Resets all scalar fields and zeroes retained payload backing arrays. */
+        public void reset() {
+            totalBytes = 0;
+            opMode = 0;
+            bpe = 0;
+            flags = 0;
+            dim = 0;
+            sx = 0;
+            sy = 0;
+            sz = 0;
+            paletteLen = 0;
+            longCount = 0;
+            generation = 0;
+            clearPayloads();
+        }
+
         void ensurePalette(int len) {
             if (palette == null || palette.length < len) {
                 palette = len == 0 ? EMPTY_SHORTS : new short[len];
@@ -270,6 +345,24 @@ public final class ChunkIngestBridge {
             if (biomes == null || biomes.length < BIOME_COUNT) {
                 biomes = new int[BIOME_COUNT];
             }
+        }
+    }
+
+    /**
+     * Reusable caller-owned BFS scratch storage for zero-allocation cave-visibility computation
+     * via {@link #computeCaveVisibilityMask(long[], VisibilityScratch)}. Not thread-safe.
+     */
+    public static final class VisibilityScratch {
+        final short[] queue = new short[SECTION_VOLUME];
+        final long[] visited = new long[OPAQUE_WORDS];
+
+        /** Creates a preallocated reusable scratch buffer. */
+        public VisibilityScratch() {}
+
+        /** Clears the visited bitset and BFS queue buffer. */
+        public void clear() {
+            Arrays.fill(visited, 0L);
+            Arrays.fill(queue, (short) 0);
         }
     }
 
@@ -359,7 +452,9 @@ public final class ChunkIngestBridge {
     /** Returns approximate free bytes remaining in the circular buffer. */
     public static long freeBytes(OffHeapRegion ring) {
         long cap = readValidatedCapacity(ring);
-        long used = ring.loadLongAcquire(RING_OFF_HEAD) - ring.loadLongAcquire(RING_OFF_TAIL);
+        long tail = ring.loadLongAcquire(RING_OFF_TAIL);
+        long head = ring.loadLongAcquire(RING_OFF_HEAD);
+        long used = head - tail;
         return Long.compareUnsigned(used, cap) >= 0 ? 0L : (cap - used);
     }
 
@@ -588,10 +683,10 @@ public final class ChunkIngestBridge {
             blockFill,
             biomes64 != null
         );
-        short[] pal = new short[] { (short) stateIdU16 };
-        return writeSection(
+        return writeRecord(
             ring, OP_UNIFORM, 0, flags, dim, sx, sy, sz, generation,
-            pal, 1, null, 0, skyLight2048, blockLight2048, biomes64
+            null, 1, true, stateIdU16, null, 0, null, null, null,
+            skyLight2048, blockLight2048, biomes64
         );
     }
 
@@ -655,7 +750,7 @@ public final class ChunkIngestBridge {
         }
         return writeRecord(
             ring, OP_LEGACY_1710_SPLIT, 0, flags, dim, sx, sy, sz, generation,
-            null, 0, null, 0, lsb4096, msb2048, meta2048, skyLight2048, blockLight2048, biomes64
+            null, 0, false, 0, null, 0, lsb4096, msb2048, meta2048, skyLight2048, blockLight2048, biomes64
         );
     }
 
@@ -695,7 +790,7 @@ public final class ChunkIngestBridge {
     ) {
         return writeRecord(
             ring, opMode, bpe, flags, dim, sx, sy, sz, generation,
-            palette, paletteLen, longs, longCount, null, null, null,
+            palette, paletteLen, false, 0, longs, longCount, null, null, null,
             skyLight2048, blockLight2048, biomes64
         );
     }
@@ -712,6 +807,8 @@ public final class ChunkIngestBridge {
         int generation,
         short[] palette,
         int paletteLen,
+        boolean useInlineUniform,
+        int inlineUniformState,
         long[] longs,
         int longCount,
         byte[] legacyLsb,
@@ -723,7 +820,7 @@ public final class ChunkIngestBridge {
     ) {
         long cap = readValidatedCapacity(ring);
         validateWriteArgs(
-            opMode, bpe, flags, palette, paletteLen, longs, longCount,
+            opMode, bpe, flags, palette, paletteLen, useInlineUniform, longs, longCount,
             skyLight2048, blockLight2048, biomes64
         );
 
@@ -802,6 +899,11 @@ public final class ChunkIngestBridge {
                 ring.fillZero(cursor, LEGACY_META_BYTES);
             }
             cursor += LEGACY_META_BYTES;
+        } else if (useInlineUniform) {
+            ring.putShort(cursor, (short) inlineUniformState);
+            ring.putShort(cursor + 2L, (short) 0);
+            ring.putInt(cursor + 4L, 0);
+            cursor += 8L;
         } else {
             int palRawBytes = paletteLen * 2;
             int palPadBytes = align8(palRawBytes);
@@ -1000,6 +1102,11 @@ public final class ChunkIngestBridge {
                 cursor += 4L;
             }
         }
+        if (opMode == OP_UNLOAD_SECTION || opMode == OP_UNLOAD_COLUMN) {
+            out.clearPayloads();
+        } else if (isLegacy && !hasLegacyMsb && out.legacyMsb != null && out.legacyMsb.length > 0) {
+            Arrays.fill(out.legacyMsb, (byte) 0);
+        }
 
         out.totalBytes = totalBytes;
         out.opMode = opMode;
@@ -1022,8 +1129,454 @@ public final class ChunkIngestBridge {
      * {@code null} when the ring is empty.
      */
     public static SectionRecord readSection(OffHeapRegion ring) {
+        readValidatedCapacity(ring);
+        long tail = ring.getLong(RING_OFF_TAIL);
+        long head = ring.loadLongAcquire(RING_OFF_HEAD);
+        if (head == tail && (head & 7L) == 0L) {
+            return null;
+        }
         SectionRecord out = new SectionRecord();
         return readSection(ring, out) ? out : null;
+    }
+
+    /**
+     * Returns the canonical {@code YZX} voxel index {@code (y << 8) | (z << 4) | x} in
+     * {@code [0, 4095]} matching Minecraft {@code PalettedContainer}, {@code 1.7.10}
+     * {@code ExtendedBlockStorage}, and {@code chunk.section_idx}.
+     */
+    public static int voxelIndex(int x, int y, int z) {
+        if ((x & ~15) != 0 || (y & ~15) != 0 || (z & ~15) != 0) {
+            throw new IllegalArgumentException("Voxel coordinate out of [0, 15]: (" + x + ", " + y + ", " + z + ")");
+        }
+        return (y << 8) | (z << 4) | x;
+    }
+
+    /**
+     * Unpacks all 4,096 voxels of {@code rec} into {@code outStates4096[0..4095]} in canonical
+     * {@code YZX} order without heap allocations, matching {@code packages/engine/chunk/ingest.blood}.
+     *
+     * <p>Supports {@link #OP_UNIFORM}, {@link #OP_INDIRECT_PALETTED} ({@code 1..8} bpe non-spanning
+     * {@code SimpleBitStorage}, out-of-range palette indices map to {@code 0}),
+     * {@link #OP_DIRECT_GLOBAL} ({@code 9..16} bpe), {@link #OP_LEGACY_1710_SPLIT}
+     * ({@code (msb << 12) | (lsb << 4) | meta}), and {@link #OP_UNLOAD_SECTION} /
+     * {@link #OP_UNLOAD_COLUMN} (zero-fills all 4,096 entries to air).
+     *
+     * @return count of non-zero (non-air) voxel entries ({@code 0..4096})
+     */
+    public static int unpackStates(SectionRecord rec, short[] outStates4096) {
+        Objects.requireNonNull(rec, "rec");
+        if (outStates4096 == null || outStates4096.length < SECTION_VOLUME) {
+            throw new IllegalArgumentException("outStates4096 must have length >= " + SECTION_VOLUME);
+        }
+        if (!isValidRecordHeader(rec.opMode, rec.bpe, rec.flags, rec.paletteLen, rec.longCount)) {
+            throw new IllegalArgumentException(
+                "Invalid SectionRecord header: opMode=" + rec.opMode
+                    + " bpe=" + rec.bpe + " flags=0x" + Integer.toHexString(rec.flags)
+                    + " paletteLen=" + rec.paletteLen + " longCount=" + rec.longCount
+            );
+        }
+        switch (rec.opMode) {
+            case OP_UNLOAD_SECTION:
+            case OP_UNLOAD_COLUMN:
+                Arrays.fill(outStates4096, 0, SECTION_VOLUME, (short) 0);
+                return 0;
+            case OP_UNIFORM: {
+                if (rec.palette == null || rec.palette.length < 1) {
+                    throw new IllegalArgumentException("OP_UNIFORM palette array missing");
+                }
+                short st = rec.palette[0];
+                Arrays.fill(outStates4096, 0, SECTION_VOLUME, st);
+                return st == 0 ? 0 : SECTION_VOLUME;
+            }
+            case OP_INDIRECT_PALETTED: {
+                if (rec.palette == null || rec.palette.length < rec.paletteLen) {
+                    throw new IllegalArgumentException("OP_INDIRECT_PALETTED palette shorter than paletteLen");
+                }
+                if (rec.longs == null || rec.longs.length < rec.longCount) {
+                    throw new IllegalArgumentException("OP_INDIRECT_PALETTED longs shorter than longCount");
+                }
+                int bpe = rec.bpe;
+                int epl = 64 / bpe;
+                long mask = (1L << bpe) - 1L;
+                int palLen = rec.paletteLen;
+                short[] pal = rec.palette;
+                long[] words = rec.longs;
+                int fullLongs = SECTION_VOLUME / epl;
+                int rem = SECTION_VOLUME - fullLongs * epl;
+                int idx = 0;
+                int nonAir = 0;
+                for (int wi = 0; wi < fullLongs; wi++) {
+                    long word = words[wi];
+                    for (int lane = 0; lane < epl; lane++) {
+                        int pi = (int) (word & mask);
+                        short st = pi < palLen ? pal[pi] : (short) 0;
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        word >>>= bpe;
+                    }
+                }
+                if (rem > 0) {
+                    long tail = words[fullLongs];
+                    for (int lane = 0; lane < rem; lane++) {
+                        int pi = (int) (tail & mask);
+                        short st = pi < palLen ? pal[pi] : (short) 0;
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        tail >>>= bpe;
+                    }
+                }
+                return nonAir;
+            }
+            case OP_DIRECT_GLOBAL: {
+                if (rec.longs == null || rec.longs.length < rec.longCount) {
+                    throw new IllegalArgumentException("OP_DIRECT_GLOBAL longs shorter than longCount");
+                }
+                int bpe = rec.bpe;
+                int epl = 64 / bpe;
+                long mask = (1L << bpe) - 1L;
+                long[] words = rec.longs;
+                int fullLongs = SECTION_VOLUME / epl;
+                int rem = SECTION_VOLUME - fullLongs * epl;
+                int idx = 0;
+                int nonAir = 0;
+                for (int wi = 0; wi < fullLongs; wi++) {
+                    long word = words[wi];
+                    for (int lane = 0; lane < epl; lane++) {
+                        short st = (short) (word & mask);
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        word >>>= bpe;
+                    }
+                }
+                if (rem > 0) {
+                    long tail = words[fullLongs];
+                    for (int lane = 0; lane < rem; lane++) {
+                        short st = (short) (tail & mask);
+                        outStates4096[idx++] = st;
+                        if (st != 0) {
+                            nonAir++;
+                        }
+                        tail >>>= bpe;
+                    }
+                }
+                return nonAir;
+            }
+            case OP_LEGACY_1710_SPLIT: {
+                boolean hasMsb = rec.hasLegacyMsb();
+                if (rec.legacyLsb == null || rec.legacyLsb.length < LEGACY_LSB_BYTES) {
+                    throw new IllegalArgumentException("OP_LEGACY_1710_SPLIT legacyLsb missing or short");
+                }
+                if (hasMsb && (rec.legacyMsb == null || rec.legacyMsb.length < LEGACY_MSB_BYTES)) {
+                    throw new IllegalArgumentException("OP_LEGACY_1710_SPLIT legacyMsb missing or short");
+                }
+                if (rec.legacyMeta == null || rec.legacyMeta.length < LEGACY_META_BYTES) {
+                    throw new IllegalArgumentException("OP_LEGACY_1710_SPLIT legacyMeta missing or short");
+                }
+                byte[] lsb = rec.legacyLsb;
+                byte[] msb = hasMsb ? rec.legacyMsb : null;
+                byte[] meta = rec.legacyMeta;
+                int nonAir = 0;
+                for (int pair = 0; pair < LEGACY_META_BYTES; pair++) {
+                    int i0 = pair << 1;
+                    int lsb0 = lsb[i0] & 0xFF;
+                    int lsb1 = lsb[i0 + 1] & 0xFF;
+                    int msbB = msb != null ? (msb[pair] & 0xFF) : 0;
+                    int metaB = meta[pair] & 0xFF;
+                    short s0 = (short) (((msbB & 0x0F) << 12) | (lsb0 << 4) | (metaB & 0x0F));
+                    short s1 = (short) ((((msbB >>> 4) & 0x0F) << 12) | (lsb1 << 4) | ((metaB >>> 4) & 0x0F));
+                    outStates4096[i0] = s0;
+                    outStates4096[i0 + 1] = s1;
+                    if (s0 != 0) {
+                        nonAir++;
+                    }
+                    if (s1 != 0) {
+                        nonAir++;
+                    }
+                }
+                return nonAir;
+            }
+            default:
+                throw new IllegalArgumentException("Unsupported opMode: " + rec.opMode);
+        }
+    }
+
+    /**
+     * Populates a 64-word {@code u64} opaque bitset ({@code YZX} bit index) from unpacked states
+     * without heap allocations, returning the total number of opaque voxels ({@code 0..4096}).
+     */
+    public static int buildOpaqueBits(short[] states4096, boolean[] opaqueByState, long[] outOpaqueBits64) {
+        if (states4096 == null || states4096.length < SECTION_VOLUME) {
+            throw new IllegalArgumentException("states4096 must have length >= " + SECTION_VOLUME);
+        }
+        Objects.requireNonNull(opaqueByState, "opaqueByState");
+        if (outOpaqueBits64 == null || outOpaqueBits64.length < OPAQUE_WORDS) {
+            throw new IllegalArgumentException("outOpaqueBits64 must have length >= " + OPAQUE_WORDS);
+        }
+        int tableLen = opaqueByState.length;
+        int opaqueCount = 0;
+        for (int w = 0; w < OPAQUE_WORDS; w++) {
+            long word = 0L;
+            int base = w << 6;
+            for (int b = 0; b < 64; b++) {
+                int st = states4096[base + b] & 0xFFFF;
+                if (st < tableLen && opaqueByState[st]) {
+                    word |= 1L << b;
+                    opaqueCount++;
+                }
+            }
+            outOpaqueBits64[w] = word;
+        }
+        return opaqueCount;
+    }
+
+    /** Returns the bit mask {@code 1L << (fromFace * 6 + toFace)}, or {@code 0L} if either face is invalid. */
+    public static long visibilityBit(int fromFace, int toFace) {
+        if (fromFace < 0 || fromFace >= FACE_COUNT || toFace < 0 || toFace >= FACE_COUNT) {
+            return 0L;
+        }
+        return 1L << (fromFace * FACE_COUNT + toFace);
+    }
+
+    /** Returns {@code true} when {@code visMask36} connects {@code fromFace} and {@code toFace}. */
+    public static boolean canSeeThrough(long visMask36, int fromFace, int toFace) {
+        long bit = visibilityBit(fromFace, toFace);
+        return bit != 0L && (visMask36 & bit) != 0L;
+    }
+
+    /**
+     * Computes the symmetric 6x6 (36-bit) cave-visibility bitmask ({@code u64}) for a 16x16x16
+     * section using a caller-owned {@link VisibilityScratch} (strictly zero heap allocations).
+     *
+     * <p>Bit {@code fromFace * 6 + toFace} is set when {@code fromFace} and {@code toFace}
+     * share a 6-connected passable component (symmetric for all pairs); diagonal bit
+     * {@code face * 6 + face} is set when {@code face} has at least one passable voxel.
+     * Bit {@code idx} of {@code opaqueBits64} is {@code 1} for opaque full cubes in canonical
+     * {@code YZX} order ({@code (y << 8) | (z << 4) | x}).
+     */
+    public static long computeCaveVisibilityMask(long[] opaqueBits64, VisibilityScratch scratch) {
+        if (opaqueBits64 == null || opaqueBits64.length < OPAQUE_WORDS) {
+            throw new IllegalArgumentException("opaqueBits64 must have length >= " + OPAQUE_WORDS);
+        }
+        Objects.requireNonNull(scratch, "scratch");
+        long[] visited = scratch.visited;
+        int opaqueCount = 0;
+        for (int w = 0; w < OPAQUE_WORDS; w++) {
+            long word = opaqueBits64[w];
+            visited[w] = word;
+            opaqueCount += Long.bitCount(word);
+        }
+        if (opaqueCount < MIN_CUT_OPAQUE) {
+            return VIS_MASK_ALL;
+        }
+        if (opaqueCount >= SECTION_VOLUME) {
+            return VIS_MASK_NONE;
+        }
+        short[] queue = scratch.queue;
+        long vis = VIS_MASK_NONE;
+        for (int z = 0; z < 16; z++) {
+            int rowBase = z << 4;
+            for (int x = 0; x < 16; x++) {
+                int fmDown = floodComponent(rowBase | x, queue, visited);
+                if (fmDown != 0) {
+                    if (fmDown == VIS_ALL_FACES) {
+                        return VIS_MASK_ALL;
+                    }
+                    vis = connectFaceMask(vis, fmDown);
+                    if (vis == VIS_MASK_ALL) {
+                        return VIS_MASK_ALL;
+                    }
+                }
+                int fmUp = floodComponent((15 << 8) | rowBase | x, queue, visited);
+                if (fmUp != 0) {
+                    if (fmUp == VIS_ALL_FACES) {
+                        return VIS_MASK_ALL;
+                    }
+                    vis = connectFaceMask(vis, fmUp);
+                    if (vis == VIS_MASK_ALL) {
+                        return VIS_MASK_ALL;
+                    }
+                }
+            }
+        }
+        for (int y = 1; y < 15; y++) {
+            int yBase = y << 8;
+            for (int x = 0; x < 16; x++) {
+                int fmNorth = floodComponent(yBase | x, queue, visited);
+                if (fmNorth != 0) {
+                    if (fmNorth == VIS_ALL_FACES) {
+                        return VIS_MASK_ALL;
+                    }
+                    vis = connectFaceMask(vis, fmNorth);
+                    if (vis == VIS_MASK_ALL) {
+                        return VIS_MASK_ALL;
+                    }
+                }
+                int fmSouth = floodComponent(yBase | (15 << 4) | x, queue, visited);
+                if (fmSouth != 0) {
+                    if (fmSouth == VIS_ALL_FACES) {
+                        return VIS_MASK_ALL;
+                    }
+                    vis = connectFaceMask(vis, fmSouth);
+                    if (vis == VIS_MASK_ALL) {
+                        return VIS_MASK_ALL;
+                    }
+                }
+            }
+            for (int z = 1; z < 15; z++) {
+                int yzBase = yBase | (z << 4);
+                int fmWest = floodComponent(yzBase, queue, visited);
+                if (fmWest != 0) {
+                    if (fmWest == VIS_ALL_FACES) {
+                        return VIS_MASK_ALL;
+                    }
+                    vis = connectFaceMask(vis, fmWest);
+                    if (vis == VIS_MASK_ALL) {
+                        return VIS_MASK_ALL;
+                    }
+                }
+                int fmEast = floodComponent(yzBase | 15, queue, visited);
+                if (fmEast != 0) {
+                    if (fmEast == VIS_ALL_FACES) {
+                        return VIS_MASK_ALL;
+                    }
+                    vis = connectFaceMask(vis, fmEast);
+                    if (vis == VIS_MASK_ALL) {
+                        return VIS_MASK_ALL;
+                    }
+                }
+            }
+        }
+        return vis;
+    }
+
+    /** Convenience overload allocating a temporary {@link VisibilityScratch}. */
+    public static long computeCaveVisibilityMask(long[] opaqueBits64) {
+        return computeCaveVisibilityMask(opaqueBits64, new VisibilityScratch());
+    }
+
+    /**
+     * Converts a symmetric 36-bit cave-visibility mask into the compact 21-bit
+     * {@code perf_terrain.SectionVisMatrix} layout (bits {@code 0..14} unordered pairs,
+     * bits {@code 16..21} open faces).
+     */
+    public static int packSectionVisMatrix21(long visMask36) {
+        long m = visMask36 & VIS_MASK_ALL;
+        int out = 0;
+        for (int a = 0; a < FACE_COUNT; a++) {
+            if ((m & (1L << (a * FACE_COUNT + a))) != 0L) {
+                out |= 1 << (VIS_MATRIX21_DIAG_SHIFT + a);
+            }
+            for (int b = a + 1; b < FACE_COUNT; b++) {
+                long ab = 1L << (a * FACE_COUNT + b);
+                long ba = 1L << (b * FACE_COUNT + a);
+                if ((m & (ab | ba)) != 0L) {
+                    out |= 1 << (VIS_PAIR_ROW_OFF[a] + (b - a - 1));
+                    out |= 1 << (VIS_MATRIX21_DIAG_SHIFT + a);
+                    out |= 1 << (VIS_MATRIX21_DIAG_SHIFT + b);
+                }
+            }
+        }
+        return out;
+    }
+
+    /** Expands a compact 21-bit {@code perf_terrain.SectionVisMatrix} into a symmetric 36-bit mask. */
+    public static long unpackSectionVisMatrix21(int bits21) {
+        int b = bits21 & VIS_MATRIX21_ALL;
+        long out = 0L;
+        for (int f = 0; f < FACE_COUNT; f++) {
+            if ((b & (1 << (VIS_MATRIX21_DIAG_SHIFT + f))) != 0) {
+                out |= 1L << (f * FACE_COUNT + f);
+            }
+        }
+        for (int a = 0; a < FACE_COUNT; a++) {
+            for (int c = a + 1; c < FACE_COUNT; c++) {
+                if ((b & (1 << (VIS_PAIR_ROW_OFF[a] + (c - a - 1)))) != 0) {
+                    out |= (1L << (a * FACE_COUNT + c)) | (1L << (c * FACE_COUNT + a));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static long connectFaceMask(long vis, int faceMask) {
+        long row = faceMask & VIS_ALL_FACES;
+        long acc = vis;
+        for (int a = 0; a < FACE_COUNT; a++) {
+            if ((faceMask & (1 << a)) != 0) {
+                acc |= row << (a * FACE_COUNT);
+            }
+        }
+        return acc;
+    }
+
+    private static int floodComponent(int startIdx, short[] queue, long[] visited) {
+        int sw = startIdx >>> 6;
+        long sb = 1L << (startIdx & 63);
+        if ((visited[sw] & sb) != 0L) {
+            return 0;
+        }
+        visited[sw] |= sb;
+        queue[0] = (short) startIdx;
+        int head = 0;
+        int tail = 1;
+        int faces = 0;
+        while (head < tail) {
+            int cur = queue[head++] & 0xFFFF;
+            int x = cur & 15;
+            int z = (cur >>> 4) & 15;
+            int y = cur >>> 8;
+
+            if (y == 0) {
+                faces |= 1 << FACE_DOWN;
+            } else {
+                tail = tryEnqueue(cur - 256, queue, visited, tail);
+            }
+            if (y == 15) {
+                faces |= 1 << FACE_UP;
+            } else {
+                tail = tryEnqueue(cur + 256, queue, visited, tail);
+            }
+            if (z == 0) {
+                faces |= 1 << FACE_NORTH;
+            } else {
+                tail = tryEnqueue(cur - 16, queue, visited, tail);
+            }
+            if (z == 15) {
+                faces |= 1 << FACE_SOUTH;
+            } else {
+                tail = tryEnqueue(cur + 16, queue, visited, tail);
+            }
+            if (x == 0) {
+                faces |= 1 << FACE_WEST;
+            } else {
+                tail = tryEnqueue(cur - 1, queue, visited, tail);
+            }
+            if (x == 15) {
+                faces |= 1 << FACE_EAST;
+            } else {
+                tail = tryEnqueue(cur + 1, queue, visited, tail);
+            }
+            if (faces == VIS_ALL_FACES) {
+                return VIS_ALL_FACES;
+            }
+        }
+        return faces;
+    }
+
+    private static int tryEnqueue(int nb, short[] queue, long[] visited, int tail) {
+        int w = nb >>> 6;
+        long bit = 1L << (nb & 63);
+        if ((visited[w] & bit) == 0L) {
+            visited[w] |= bit;
+            queue[tail++] = (short) nb;
+        }
+        return tail;
     }
 
     private static void validateCapacity(long capacity) {
@@ -1056,6 +1609,7 @@ public final class ChunkIngestBridge {
         int flags,
         short[] palette,
         int paletteLen,
+        boolean useInlineUniform,
         long[] longs,
         int longCount,
         byte[] skyLight2048,
@@ -1081,7 +1635,7 @@ public final class ChunkIngestBridge {
                     + " paletteLen=" + paletteLen + " longCount=" + longCount
             );
         }
-        if (paletteLen > 0 && (palette == null || palette.length < paletteLen)) {
+        if (paletteLen > 0 && !useInlineUniform && (palette == null || palette.length < paletteLen)) {
             throw new IllegalArgumentException("palette array is null or shorter than paletteLen=" + paletteLen);
         }
         if (longCount > 0 && (longs == null || longs.length < longCount)) {
@@ -1139,6 +1693,8 @@ public final class ChunkIngestBridge {
 
     private static void incrementDropped(OffHeapRegion ring) {
         long cur = ring.getLong(RING_OFF_DROPPED);
-        ring.putLong(RING_OFF_DROPPED, cur + 1L);
+        if (cur != -1L) {
+            ring.putLong(RING_OFF_DROPPED, cur + 1L);
+        }
     }
 }

@@ -460,14 +460,13 @@ public final class RenderFrameSync {
         this.pitch = clampedPitch;
         this.fovScale = clampedFovScale;
         this.cameraOverrideActive = true;
-        this.activeOverride = new CameraOverride(
-                true,
-                this.camX,
-                this.camY,
-                this.camZ,
-                this.yaw,
-                this.pitch,
-                this.fovScale);
+        if (Float.floatToIntBits(override.pitch) == Float.floatToIntBits(clampedPitch)
+                && Float.floatToIntBits(override.fov) == Float.floatToIntBits(clampedFovScale)) {
+            this.activeOverride = override;
+        } else {
+            this.activeOverride = reuseOrCreateOverride(
+                    this.camX, this.camY, this.camZ, this.yaw, clampedPitch, clampedFovScale);
+        }
         return true;
     }
 
@@ -482,8 +481,54 @@ public final class RenderFrameSync {
         checkReadBuffer(frame, baseOffset);
         float rawFovScale = getFloatLe(frame, baseOffset + HF_OUT_FOV_SCALE);
         applyFovScale(rawFovScale);
-        CameraOverride override = readCameraOverride(frame, baseOffset);
-        return applyCameraOverride(override);
+        int outFlags = getIntLe(frame, baseOffset + HF_OUT_FLAGS);
+        int freecamFlag = getIntLe(frame, baseOffset + HF_OUT_FREECAM_ACTIVE);
+        if (((outFlags & OUT_CAMERA_OVERRIDE) == 0) || (freecamFlag == 0)) {
+            cameraOverrideActive = false;
+            activeOverride = CameraOverride.INACTIVE;
+            return false;
+        }
+        double x = getDoubleLe(frame, baseOffset + HF_OUT_FREECAM_POS);
+        double y = getDoubleLe(frame, baseOffset + HF_OUT_FREECAM_POS + 8);
+        double z = getDoubleLe(frame, baseOffset + HF_OUT_FREECAM_POS + 16);
+        float yawVal = getFloatLe(frame, baseOffset + HF_OUT_FREECAM_YAW_PITCH);
+        float pitchVal = getFloatLe(frame, baseOffset + HF_OUT_FREECAM_YAW_PITCH + 4);
+        if (!Double.isFinite(x)
+                || !Double.isFinite(y)
+                || !Double.isFinite(z)
+                || !Float.isFinite(yawVal)
+                || !Float.isFinite(pitchVal)
+                || !Float.isFinite(rawFovScale)
+                || rawFovScale <= 0.0f) {
+            return false;
+        }
+        float clampedPitch = clampPitch(pitchVal);
+        float clampedFovScale = clampFovScale(rawFovScale);
+        this.camX = x;
+        this.camY = y;
+        this.camZ = z;
+        this.yaw = yawVal;
+        this.pitch = clampedPitch;
+        this.fovScale = clampedFovScale;
+        this.cameraOverrideActive = true;
+        this.activeOverride = reuseOrCreateOverride(x, y, z, yawVal, clampedPitch, clampedFovScale);
+        return true;
+    }
+
+    private CameraOverride reuseOrCreateOverride(
+            double x, double y, double z, float yawVal, float clampedPitch, float clampedFovScale) {
+        CameraOverride cur = this.activeOverride;
+        if (cur != null
+                && cur.active
+                && Double.doubleToLongBits(cur.x) == Double.doubleToLongBits(x)
+                && Double.doubleToLongBits(cur.y) == Double.doubleToLongBits(y)
+                && Double.doubleToLongBits(cur.z) == Double.doubleToLongBits(z)
+                && Float.floatToIntBits(cur.yaw) == Float.floatToIntBits(yawVal)
+                && Float.floatToIntBits(cur.pitch) == Float.floatToIntBits(clampedPitch)
+                && Float.floatToIntBits(cur.fov) == Float.floatToIntBits(clampedFovScale)) {
+            return cur;
+        }
+        return new CameraOverride(true, x, y, z, yawVal, clampedPitch, clampedFovScale);
     }
 
     /** Reads a {@link CameraOverride} snapshot from a {@code HostFrame} buffer. */

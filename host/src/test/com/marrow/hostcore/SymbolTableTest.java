@@ -459,6 +459,15 @@ public final class SymbolTableTest {
             TransformCache cacheMapFlip = new TransformCache(cacheDir, agentHash, mapFlip, diag);
             check(cacheMapFlip.get("aur", orig) == null, "1-bit flip in mappingsBlake3 invalidates");
 
+            // 1-bit flip in ABI_SCHEMA_HASH invalidates cache even with identical agentJar and mappings hashes.
+            checkEq(HostAbi.ABI_SCHEMA_HASH, cache.abiSchemaHash(), "default constructor binds HostAbi.ABI_SCHEMA_HASH");
+            TransformCache cacheAbiFlip = new TransformCache(
+                cacheDir, agentHash, mapHash, HostAbi.ABI_SCHEMA_HASH ^ 1L, diag);
+            check(cacheAbiFlip.get("aur", orig) == null, "1-bit flip in abiSchemaHash invalidates");
+            byte[] kAbi0 = TransformCache.computeKey("aur", orig, agentHash, mapHash, HostAbi.ABI_SCHEMA_HASH);
+            byte[] kAbi1 = TransformCache.computeKey("aur", orig, agentHash, mapHash, HostAbi.ABI_SCHEMA_HASH ^ (1L << 63));
+            check(!Arrays.equals(kAbi0, kAbi1), "computeKey folds high bit of abiSchemaHash");
+
             // Same digests in a fresh instance still hits persistent cache.
             TransformCache cacheReload = new TransformCache(cacheDir, agentHash, mapHash, diag);
             check(Arrays.equals(patched, cacheReload.get("aur", orig)), "fresh instance hits persistent cache");
@@ -498,6 +507,34 @@ public final class SymbolTableTest {
             Files.createDirectory(entryPath);
             check(cache.get("aur", orig) == null, "directory entry rejected");
             check(!Files.exists(entryPath), "empty directory entry evicted");
+
+            // Corrupt entry: oversized file evicted before reading into heap (sparse when supported).
+            try {
+                try (java.nio.channels.SeekableByteChannel ch = Files.newByteChannel(
+                        entryPath,
+                        java.nio.file.StandardOpenOption.CREATE_NEW,
+                        java.nio.file.StandardOpenOption.WRITE,
+                        java.nio.file.StandardOpenOption.SPARSE)) {
+                    ch.position((long) TransformCache.MAX_ENTRY_BYTES + 256L);
+                    ch.write(java.nio.ByteBuffer.wrap(new byte[] { 1 }));
+                }
+                check(cache.get("aur", orig) == null, "oversized entry rejected");
+                check(!Files.exists(entryPath), "oversized entry evicted");
+            } catch (IOException | UnsupportedOperationException ignored) {
+                Files.deleteIfExists(entryPath);
+            }
+
+            // Corrupt entry: symlink in place of cache file is evicted without deleting its target.
+            Path outside = tmp.resolve("outside-target.bin");
+            Files.write(outside, patched);
+            try {
+                Files.createSymbolicLink(entryPath, outside);
+                check(cache.get("aur", orig) == null, "symlink entry rejected");
+                check(!Files.exists(entryPath, java.nio.file.LinkOption.NOFOLLOW_LINKS), "symlink evicted");
+                check(Files.exists(outside), "symlink target preserved");
+            } catch (IOException | UnsupportedOperationException | SecurityException ignored) {
+                Files.deleteIfExists(entryPath);
+            }
 
             // Invalid digest length rejected.
             expectInvalid("short agent digest", () -> new TransformCache(cacheDir, new byte[16], mapHash, diag));

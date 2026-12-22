@@ -6,6 +6,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AccessDeniedException;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -17,31 +18,37 @@ import java.util.concurrent.atomic.AtomicLong;
  * Persistent on-disk cache for transformed JVM class bytes under {@code .marrow/class-cache/}.
  *
  * <p>Entries are keyed strictly by
- * {@code blake3(domain || len(internalName) || internalName || len(origClassBytes) || origClassBytes || agentJarBlake3 || mappingsBlake3)}
- * so a 1-bit change in the class name, original bytecode, agent JAR, or active mappings
- * always invalidates the cache. Files are written via temp-file plus atomic rename and
- * wrapped in a BLAKE3-256 authenticated envelope so corrupt entries are evicted and
- * logged to {@link HostDiagRing}.
+ * {@code blake3(domain || len(internalName) || internalName || len(origClassBytes) || origClassBytes || agentJarBlake3 || mappingsBlake3 || abiSchemaHash || abiSchemaVersion)}
+ * so a 1-bit change in the class name, original bytecode, agent JAR, active mappings, or
+ * {@link HostAbi#ABI_SCHEMA_HASH} always invalidates the cache (including unpacked dev builds
+ * where no agent JAR file is present). Files are written via temp-file plus atomic rename and
+ * wrapped in a BLAKE3-256 authenticated envelope so corrupt, oversized, or symlinked entries
+ * are evicted and logged to {@link HostDiagRing}.
  */
 public final class TransformCache {
     /** File extension for authenticated cache entries. */
     public static final String FILE_EXT = ".mcc";
+    /** Maximum accepted transformed class payload size in bytes (64 MiB). */
+    public static final int MAX_ENTRY_BYTES = 64 * 1024 * 1024;
 
-    private static final byte[] KEY_DOMAIN = {'M', 'R', 'W', 'C', 'K', 0, 0, 1};
+    private static final byte[] KEY_DOMAIN = {'M', 'R', 'W', 'C', 'K', 0, 0, 2};
     private static final byte[] ENTRY_MAGIC = {'M', 'C', 'C', '1'};
     private static final int ENTRY_HEADER_BYTES = 4 + 4 + Blake3.DIGEST_LEN;
     private static final int ENTRY_OVERHEAD_BYTES = ENTRY_HEADER_BYTES + Blake3.DIGEST_LEN;
+    private static final long MAX_ENTRY_FILE_BYTES = (long) MAX_ENTRY_BYTES + ENTRY_OVERHEAD_BYTES;
 
     private final Path cacheDir;
     private final byte[] agentJarBlake3;
     private final byte[] mappingsBlake3;
+    private final long abiSchemaHash;
     private final HostDiagRing diag;
     private final AtomicLong hits = new AtomicLong();
     private final AtomicLong misses = new AtomicLong();
     private final AtomicLong evictions = new AtomicLong();
 
     /**
-     * Creates a persistent transform cache bound to the given agent JAR and mappings digests.
+     * Creates a persistent transform cache bound to the given agent JAR digest, mappings digest,
+     * and the compiled {@link HostAbi#ABI_SCHEMA_HASH}.
      *
      * @param cacheDir       directory storing cached entries (for example {@code gameDir/.marrow/class-cache}).
      * @param agentJarBlake3 32-byte BLAKE3-256 digest of the active host agent JAR.
@@ -49,9 +56,24 @@ public final class TransformCache {
      * @param diag           diagnostic ring receiving corrupt-entry eviction and I/O warnings.
      */
     public TransformCache(Path cacheDir, byte[] agentJarBlake3, byte[] mappingsBlake3, HostDiagRing diag) {
+        this(cacheDir, agentJarBlake3, mappingsBlake3, HostAbi.ABI_SCHEMA_HASH, diag);
+    }
+
+    /**
+     * Creates a persistent transform cache bound to the given agent JAR digest, mappings digest,
+     * and explicit {@code abiSchemaHash}.
+     */
+    public TransformCache(
+        Path cacheDir,
+        byte[] agentJarBlake3,
+        byte[] mappingsBlake3,
+        long abiSchemaHash,
+        HostDiagRing diag
+    ) {
         this.cacheDir = Objects.requireNonNull(cacheDir, "cacheDir");
         this.agentJarBlake3 = requireDigest(agentJarBlake3, "agentJarBlake3").clone();
         this.mappingsBlake3 = requireDigest(mappingsBlake3, "mappingsBlake3").clone();
+        this.abiSchemaHash = abiSchemaHash;
         this.diag = Objects.requireNonNull(diag, "diag");
     }
 
@@ -76,12 +98,23 @@ public final class TransformCache {
         return hasher.digest();
     }
 
-    /** Computes the 32-byte BLAKE3-256 cache key for the four required inputs. */
+    /** Computes the 32-byte BLAKE3-256 cache key bound to {@link HostAbi#ABI_SCHEMA_HASH}. */
     public static byte[] computeKey(
         String internalName,
         byte[] origClassBytes,
         byte[] agentJarBlake3,
         byte[] mappingsBlake3
+    ) {
+        return computeKey(internalName, origClassBytes, agentJarBlake3, mappingsBlake3, HostAbi.ABI_SCHEMA_HASH);
+    }
+
+    /** Computes the 32-byte BLAKE3-256 cache key bound to the supplied {@code abiSchemaHash}. */
+    public static byte[] computeKey(
+        String internalName,
+        byte[] origClassBytes,
+        byte[] agentJarBlake3,
+        byte[] mappingsBlake3,
+        long abiSchemaHash
     ) {
         Objects.requireNonNull(internalName, "internalName");
         Objects.requireNonNull(origClassBytes, "origClassBytes");
@@ -96,12 +129,20 @@ public final class TransformCache {
         h.update(origClassBytes);
         h.update(agentJarBlake3);
         h.update(mappingsBlake3);
+        h.updateIntLe((int) abiSchemaHash);
+        h.updateIntLe((int) (abiSchemaHash >>> 32));
+        h.updateIntLe(HostAbi.ABI_SCHEMA_VERSION);
         return h.digest();
+    }
+
+    /** Returns the {@code ABI_SCHEMA_HASH} bound to this cache instance. */
+    public long abiSchemaHash() {
+        return abiSchemaHash;
     }
 
     /** Returns the 32-byte cache key for {@code (internalName, origClassBytes)} under this cache's digests. */
     public byte[] keyFor(String internalName, byte[] origClassBytes) {
-        return computeKey(internalName, origClassBytes, agentJarBlake3, mappingsBlake3);
+        return computeKey(internalName, origClassBytes, agentJarBlake3, mappingsBlake3, abiSchemaHash);
     }
 
     /** Returns the on-disk path corresponding to {@code (internalName, origClassBytes)}. */
@@ -144,17 +185,28 @@ public final class TransformCache {
     public byte[] get(String internalName, byte[] origClassBytes) {
         byte[] key = keyFor(internalName, origClassBytes);
         Path path = cacheDir.resolve(Blake3.toHex(key) + FILE_EXT);
-        if (!Files.exists(path)) {
+        if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) {
             misses.incrementAndGet();
             return null;
         }
-        if (!Files.isRegularFile(path)) {
+        if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) {
             evict(path, internalName, "cache entry is not a regular file");
             misses.incrementAndGet();
             return null;
         }
         byte[] raw;
         try {
+            long fileSize = Files.size(path);
+            if (fileSize < ENTRY_OVERHEAD_BYTES) {
+                evict(path, internalName, "truncated envelope (" + fileSize + " bytes)");
+                misses.incrementAndGet();
+                return null;
+            }
+            if (fileSize > MAX_ENTRY_FILE_BYTES) {
+                evict(path, internalName, "oversized cache entry (" + fileSize + " bytes)");
+                misses.incrementAndGet();
+                return null;
+            }
             raw = Files.readAllBytes(path);
         } catch (NoSuchFileException e) {
             misses.incrementAndGet();
@@ -184,7 +236,7 @@ public final class TransformCache {
      */
     public boolean put(String internalName, byte[] origClassBytes, byte[] transformedBytes) {
         Objects.requireNonNull(transformedBytes, "transformedBytes");
-        if (transformedBytes.length > Integer.MAX_VALUE - ENTRY_OVERHEAD_BYTES) {
+        if (transformedBytes.length > MAX_ENTRY_BYTES) {
             throw new IllegalArgumentException("transformedBytes too large: " + transformedBytes.length);
         }
         byte[] key = keyFor(internalName, origClassBytes);

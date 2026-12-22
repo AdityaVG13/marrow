@@ -48,6 +48,8 @@ public final class EventAndComponentTest {
         testEnchantedPickaxeRoundTripAndFailClosed();
         testInternBridgeRefcountLruAndBounds();
         testInternBridgeBijectivityAndDeltaSinkRollback();
+        testWorldEventGateServerEventParityAndMasking();
+        testInternBridgeLookupZeroMutationAndEdgeBounds();
 
         testPlayerInvSyncConstantsAndCapacity();
         testPlayerInvSyncSnapshotByteParityAndRoundTrip();
@@ -936,6 +938,134 @@ public final class EventAndComponentTest {
         bridge.release(idA);
         check(bridge.insertWithId(idA, b, 0, b.length), "unreferenced meta_id replaced on peer reuse");
         check(Arrays.equals(bridge.lookupBytes(idA), b), "replaced bytes active");
+    }
+
+    private static void testWorldEventGateServerEventParityAndMasking() {
+        eq(WorldEventGate.EV_BLOCK_BREAK, HostAbi.EV_BLOCK_BREAK, "EV_BLOCK_BREAK");
+        eq(WorldEventGate.EV_BLOCK_PLACE, HostAbi.EV_BLOCK_PLACE, "EV_BLOCK_PLACE");
+        eq(WorldEventGate.EV_CHUNK_LOAD, HostAbi.EV_CHUNK_LOAD, "EV_CHUNK_LOAD");
+        eq(WorldEventGate.EV_CHUNK_UNLOAD, HostAbi.EV_CHUNK_UNLOAD, "EV_CHUNK_UNLOAD");
+        eq(WorldEventGate.EV_BLOCK_INTERACT, HostAbi.EV_BLOCK_INTERACT, "EV_BLOCK_INTERACT");
+        eq(WorldEventGate.EV_NEIGHBOR_CHANGED, HostAbi.EV_NEIGHBOR_CHANGED, "EV_NEIGHBOR_CHANGED");
+        eq(WorldEventGate.EV_INVENTORY_DELTA, HostAbi.EV_INVENTORY_DELTA, "EV_INVENTORY_DELTA");
+        eq(WorldEventGate.HOOK_BLOCK_PLACE, HostAbi.HOOK_BLOCK_PLACE, "HOOK_BLOCK_PLACE");
+        eq(WorldEventGate.HOOK_BLOCK_BREAK, HostAbi.HOOK_BLOCK_BREAK, "HOOK_BLOCK_BREAK");
+        eq(WorldEventGate.HOOK_BLOCK_INTERACT, HostAbi.HOOK_BLOCK_INTERACT, "HOOK_BLOCK_INTERACT");
+        eq(WorldEventGate.HOOK_CHUNK_LOAD, HostAbi.HOOK_CHUNK_LOAD, "HOOK_CHUNK_LOAD");
+        eq(WorldEventGate.HOOK_CHUNK_UNLOAD, HostAbi.HOOK_CHUNK_UNLOAD, "HOOK_CHUNK_UNLOAD");
+
+        eq(WorldEventGate.hookBitForEvent(WorldEventGate.EV_BLOCK_PLACE), WorldEventGate.HOOK_BLOCK_PLACE, "hook place");
+        eq(WorldEventGate.hookBitForEvent(WorldEventGate.EV_BLOCK_BREAK), WorldEventGate.HOOK_BLOCK_BREAK, "hook break");
+        eq(WorldEventGate.hookBitForEvent(WorldEventGate.EV_BLOCK_INTERACT), WorldEventGate.HOOK_BLOCK_INTERACT, "hook interact");
+        eq(WorldEventGate.hookBitForEvent(WorldEventGate.EV_CHUNK_LOAD), WorldEventGate.HOOK_CHUNK_LOAD, "hook chunk load");
+        eq(WorldEventGate.hookBitForEvent(WorldEventGate.EV_CHUNK_UNLOAD), WorldEventGate.HOOK_CHUNK_UNLOAD, "hook chunk unload");
+        eq(WorldEventGate.hookBitForEvent(WorldEventGate.EV_NEIGHBOR_CHANGED), 0L, "hook neighbor == 0");
+        eq(WorldEventGate.hookBitForEvent(WorldEventGate.EV_INVENTORY_DELTA), 0L, "hook inventory == 0");
+
+        // defId upper 12 bits must never bleed into stateMeta (matching rt_decode_server_event).
+        int packed = WorldEventGate.packStatePayload(0xABC12345, 0x05A);
+        eq(packed & 0x000FFFFF, 0x12345, "packStatePayload masks defId to 20 bits");
+        eq((packed >>> 20) & 0x0FFF, 0x05A, "packStatePayload keeps 12-bit stateMeta");
+        int negDef = WorldEventGate.packStatePayload(-1, 7);
+        eq(negDef & 0x000FFFFF, 0x000FFFFF, "packStatePayload negative defId masked");
+        eq((negDef >>> 20) & 0x0FFF, 7, "packStatePayload negative defId does not corrupt meta");
+
+        // EV_NEIGHBOR_CHANGED: redstone:4 | face:4 | neighborDefId:24.
+        int nb = WorldEventGate.packNeighborPayload(0x1F, 0x25, 0xFF123456);
+        eq(nb & 0x0F, 0x0F, "neighbor redstone 4-bit");
+        eq((nb >>> 4) & 0x0F, 0x05, "neighbor face 4-bit");
+        eq((nb >>> 8) & 0x00FFFFFF, 0x123456, "neighbor defId 24-bit");
+
+        // (lo, hi) LE pair split/reconstruct matches rt_i32_pair_to_u64 + rt_unpack_pos64 on negatives.
+        int[][] coords = {
+            { -1, -1, -1 },
+            { -33554432, -2048, -33554432 },
+            { 33554431, 2047, 33554431 },
+            { -17, -64, 99999 },
+            { 123456, 319, -765432 }
+        };
+        for (int i = 0; i < coords.length; i++) {
+            long pos = WorldEventGate.packBlockPos(coords[i][0], coords[i][1], coords[i][2]);
+            int lo = WorldEventGate.packPosLo(pos);
+            int hi = WorldEventGate.packPosHi(pos);
+            long round = WorldEventGate.unpackPos64(lo, hi);
+            eq(round, pos, "pos64 lo/hi round-trip #" + i);
+            eq(WorldEventGate.unpackX(round), coords[i][0], "sign-extended X #" + i);
+            eq(WorldEventGate.unpackY(round), coords[i][1], "sign-extended Y #" + i);
+            eq(WorldEventGate.unpackZ(round), coords[i][2], "sign-extended Z #" + i);
+        }
+    }
+
+    private static void testInternBridgeLookupZeroMutationAndEdgeBounds() {
+        final int[] sinkCalls = { 0 };
+        final int[] lastAssigned = { -1 };
+        final boolean[] accept = { true };
+        ComponentInternBridge bridge = new ComponentInternBridge(2, 4096L, new DeltaSink() {
+            @Override
+            public boolean onDelta(long channelHash, int metaId, byte[] frame, int offset, int length) {
+                sinkCalls[0]++;
+                lastAssigned[0] = metaId;
+                return accept[0];
+            }
+        });
+        byte[] a = makePatch("marrow:za", 1);
+        byte[] b = makePatch("marrow:zb", 2);
+        byte[] c = makePatch("marrow:zc", 3);
+
+        // lookupIdByBytes on absent entry performs zero mutations and never calls deltaSink.
+        eq(bridge.lookupIdByBytes(a, 0, a.length), ComponentInternBridge.META_ID_INVALID, "absent lookup invalid");
+        eq(bridge.size(), 0, "size unchanged after absent lookup");
+        eq(sinkCalls[0], 0, "deltaSink not called on absent lookup");
+
+        int idA = bridge.internCanonical(a);
+        int idB = bridge.internCanonical(b);
+        check(bridge.release(idA), "release A to 0");
+        check(bridge.release(idB), "release B to 0");
+        // Underflow guard: repeated releases return false and keep counts exact.
+        check(!bridge.release(idA), "repeat release A returns false");
+        check(!bridge.release(ComponentInternBridge.META_ID_EMPTY), "release EMPTY returns false");
+        check(!bridge.release(ComponentInternBridge.META_ID_INVALID), "release INVALID returns false");
+        check(!bridge.release(0x70000001), "release unknown returns false");
+        eq(bridge.refCount(idA), 0, "refCount A stays 0");
+        eq(bridge.pinnedCount(), 0, "pinnedCount stays 0");
+        eq(bridge.unreferencedCount(), 2, "unreferencedCount stays 2");
+
+        // lookupIdByBytes on unreferenced A must NOT increment refCount or touch LRU recency.
+        int callsBefore = sinkCalls[0];
+        long bytesBefore = bridge.liveBytes();
+        eq(bridge.lookupIdByBytes(a, 0, a.length), idA, "lookupIdByBytes finds unreferenced A");
+        eq(bridge.refCount(idA), 0, "lookupIdByBytes leaves refCount at 0");
+        eq(bridge.pinnedCount(), 0, "lookupIdByBytes leaves pinnedCount at 0");
+        eq(bridge.unreferencedCount(), 2, "lookupIdByBytes leaves unreferencedCount at 2");
+        eq(bridge.liveBytes(), bytesBefore, "lookupIdByBytes leaves liveBytes unchanged");
+        eq(sinkCalls[0], callsBefore, "lookupIdByBytes does not invoke deltaSink");
+
+        // Inserting C must evict A (still LRU because lookupIdByBytes did not touch it), not B.
+        int idC = bridge.internCanonical(c);
+        check(ComponentInternBridge.isJvmMetaId(idC), "insert C succeeds");
+        check(!bridge.contains(idA), "A evicted first (LRU untouched by lookupIdByBytes)");
+        check(bridge.contains(idB) && bridge.contains(idC), "B and C remain");
+
+        // Rejected deltaSink rolls back nextJvmId so the next accepted intern reuses that ID.
+        accept[0] = false;
+        eq(bridge.internCanonical(a), ComponentInternBridge.META_ID_INVALID, "rejected deltaSink returns INVALID");
+        int rejectedId = lastAssigned[0];
+        accept[0] = true;
+        int retriedId = bridge.internCanonical(a);
+        eq(retriedId, rejectedId, "nextJvmId preserved across deltaSink rejection");
+
+        // Invalid offset with len == 0 must fail closed (META_ID_INVALID), valid offset returns META_ID_EMPTY.
+        eq(bridge.lookupIdByBytes(a, -1, 0), ComponentInternBridge.META_ID_INVALID, "lookup neg off len 0");
+        eq(bridge.lookupIdByBytes(a, a.length + 1, 0), ComponentInternBridge.META_ID_INVALID, "lookup oob off len 0");
+        eq(bridge.lookupIdByBytes(a, a.length, 0), ComponentInternBridge.META_ID_EMPTY, "lookup end off len 0");
+        eq(bridge.internCanonical(a, -1, 0), ComponentInternBridge.META_ID_INVALID, "intern neg off len 0");
+        eq(bridge.internCanonical(a, a.length + 1, 0), ComponentInternBridge.META_ID_INVALID, "intern oob off len 0");
+        eq(bridge.internCanonical(a, a.length, 0), ComponentInternBridge.META_ID_EMPTY, "intern end off len 0");
+
+        // Integer.MAX_VALUE / Long.MAX_VALUE limits do not overflow headroom math.
+        ComponentInternBridge maxBridge = new ComponentInternBridge(Integer.MAX_VALUE, Long.MAX_VALUE);
+        int mid = maxBridge.internCanonical(a);
+        check(ComponentInternBridge.isJvmMetaId(mid), "max-limit bridge interns cleanly");
     }
 
     // -----------------------------------------------------------------------

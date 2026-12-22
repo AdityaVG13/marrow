@@ -301,6 +301,54 @@ public final class ProxyHelpersTest {
         putU16Le(invBox, poolOff + 6, -32);
         resignCrc(invBox);
         check(!Msh2ShapeReader.verify(invBox), "inverted QuarterBox rejected");
+
+        // Empty span past end of box pool (first_box > box_count, count == 0) rejected.
+        byte[] badEmptySpan = golden.clone();
+        putU32Le(badEmptySpan, 16 + 8, 22);
+        putU32Le(badEmptySpan, 16 + 12, 0);
+        resignCrc(badEmptySpan);
+        check(!Msh2ShapeReader.verify(badEmptySpan), "empty span past box_count rejected");
+
+        // Concurrent lookup + clearCache must never throw NPE or return null for an existing entry.
+        final Msh2ShapeReader shared = Msh2ShapeReader.parse(golden);
+        final java.util.concurrent.atomic.AtomicReference<Throwable> boom =
+                new java.util.concurrent.atomic.AtomicReference<Throwable>();
+        final java.util.concurrent.atomic.AtomicBoolean running =
+                new java.util.concurrent.atomic.AtomicBoolean(true);
+        Thread[] workers = new Thread[4];
+        for (int t = 0; t < workers.length; t++) {
+            final boolean isClearer = (t == 0);
+            workers[t] = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        for (int i = 0; i < 4000 && running.get(); i++) {
+                            if (isClearer) {
+                                shared.clearCache();
+                            } else {
+                                double[][] boxes = shared.lookup(7, i % 6, Msh2ShapeReader.OUTLINE);
+                                if (boxes == null || boxes.length != 3) {
+                                    throw new AssertionError("unexpected null/short lookup during clearCache race");
+                                }
+                            }
+                        }
+                    } catch (Throwable ex) {
+                        boom.compareAndSet(null, ex);
+                        running.set(false);
+                    }
+                }
+            });
+            workers[t].start();
+        }
+        for (int t = 0; t < workers.length; t++) {
+            try {
+                workers[t].join();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(ie);
+            }
+        }
+        check(boom.get() == null, "concurrent Msh2ShapeReader lookup/clearCache threw: " + boom.get());
     }
 
     private static void testMsh2FromMcnt() {

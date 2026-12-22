@@ -132,6 +132,12 @@ public final class HostCoreLifecycleStressTest {
                     phase1CacheKeyUniqueness();
                 }
             });
+            runPhase("1b:chunkUnpackVis", new PhaseAction() {
+                @Override
+                public void run() {
+                    phase1bChunkIngestUnpackVisibilityAndUnload(realBackend);
+                }
+            });
             runPhase("2:ensureServerInit", new PhaseAction() {
                 @Override
                 public void run() throws Exception {
@@ -2807,6 +2813,236 @@ public final class HostCoreLifecycleStressTest {
         if (expected == null ? actual != null : !expected.equals(actual)) {
             throw new AssertionError("FAIL: " + msg + " expected=" + expected + " actual=" + actual);
         }
+    }
+
+    private static void phase1bChunkIngestUnpackVisibilityAndUnload(NativeBackend backend) {
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 65_536L);
+        check(ChunkIngestBridge.readSection(ring) == null, "empty ring readSection returns null");
+
+        // Zero-alloc writeUniform round-trip across u16 range, and writeSection still validates null palette.
+        ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+        short[] states = new short[ChunkIngestBridge.SECTION_VOLUME];
+        int[] uniformVals = { 0, 1, 42, 0xFFFF };
+        for (int i = 0; i < uniformVals.length; i++) {
+            int st = uniformVals[i];
+            check(ChunkIngestBridge.writeUniform(ring, 0, i, 2, -3, i + 1, false, st, 15, 0, null, null, null),
+                "writeUniform st=" + st);
+            check(ChunkIngestBridge.readSection(ring, rec), "readUniform st=" + st);
+            int nonAir = ChunkIngestBridge.unpackStates(rec, states);
+            checkEq(st == 0 ? 0 : ChunkIngestBridge.SECTION_VOLUME, nonAir, "uniform nonAir st=" + st);
+            checkEq(st, states[0] & 0xFFFF, "uniform first st=" + st);
+            checkEq(st, states[4095] & 0xFFFF, "uniform last st=" + st);
+        }
+        boolean threwNullPal = false;
+        try {
+            ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_UNIFORM, 0, 0, 0, 0, 0, 0, 1,
+                null, 1, null, 0, null, null, null);
+        } catch (IllegalArgumentException e) {
+            threwNullPal = true;
+        }
+        check(threwNullPal, "writeSection OP_UNIFORM rejects null palette");
+
+        // Indirect paletted unpacking across all bpe = 1..8 (including non-dividing 3, 5, 6, 7 and OOB palette idx).
+        for (int bpe = 1; bpe <= ChunkIngestBridge.MAX_INDIRECT_BPE; bpe++) {
+            int maxEntries = 1 << bpe;
+            int palLen = maxEntries > 2 ? maxEntries - 1 : maxEntries;
+            short[] pal = new short[palLen];
+            for (int p = 0; p < palLen; p++) {
+                pal[p] = (short) ((p * 37 + bpe) & 0xFFFF);
+            }
+            int lc = ChunkIngestBridge.requiredLongCount(bpe);
+            long[] words = new long[lc];
+            int epl = 64 / bpe;
+            long mask = (1L << bpe) - 1L;
+            short[] expected = new short[ChunkIngestBridge.SECTION_VOLUME];
+            int expNonAir = 0;
+            for (int idx = 0; idx < ChunkIngestBridge.SECTION_VOLUME; idx++) {
+                int pi = (idx * 13 + bpe) & (int) mask;
+                words[idx / epl] |= ((long) pi) << ((idx % epl) * bpe);
+                short exp = pi < palLen ? pal[pi] : (short) 0;
+                expected[idx] = exp;
+                if (exp != 0) {
+                    expNonAir++;
+                }
+            }
+            check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe, 0,
+                0, 1, bpe, 2, 100 + bpe, pal, palLen, words, lc, null, null, null), "write indirect bpe=" + bpe);
+            check(ChunkIngestBridge.readSection(ring, rec), "read indirect bpe=" + bpe);
+            checkEq(expNonAir, ChunkIngestBridge.unpackStates(rec, states), "indirect nonAir bpe=" + bpe);
+            check(Arrays.equals(expected, states), "indirect unpack exact bpe=" + bpe);
+        }
+
+        // Direct global unpacking across all bpe = 9..16 (including 15 and 16).
+        for (int bpe = ChunkIngestBridge.MIN_DIRECT_BPE; bpe <= ChunkIngestBridge.MAX_DIRECT_BPE; bpe++) {
+            int lc = ChunkIngestBridge.requiredLongCount(bpe);
+            long[] words = new long[lc];
+            int epl = 64 / bpe;
+            long mask = (1L << bpe) - 1L;
+            short[] expected = new short[ChunkIngestBridge.SECTION_VOLUME];
+            int expNonAir = 0;
+            for (int idx = 0; idx < ChunkIngestBridge.SECTION_VOLUME; idx++) {
+                int st = (idx * 257 + bpe * 17) & (int) mask;
+                words[idx / epl] |= ((long) st) << ((idx % epl) * bpe);
+                expected[idx] = (short) st;
+                if (st != 0) {
+                    expNonAir++;
+                }
+            }
+            check(ChunkIngestBridge.writeSection(ring, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe, 0,
+                0, 2, bpe, 3, 200 + bpe, null, 0, words, lc, null, null, null), "write direct bpe=" + bpe);
+            check(ChunkIngestBridge.readSection(ring, rec), "read direct bpe=" + bpe);
+            checkEq(expNonAir, ChunkIngestBridge.unpackStates(rec, states), "direct nonAir bpe=" + bpe);
+            check(Arrays.equals(expected, states), "direct unpack exact bpe=" + bpe);
+        }
+
+        // Legacy 1.7.10 unpacking (with and without MSB, plus stale MSB clearing on reuse).
+        byte[] lsb = new byte[ChunkIngestBridge.LEGACY_LSB_BYTES];
+        byte[] msb = new byte[ChunkIngestBridge.LEGACY_MSB_BYTES];
+        byte[] meta = new byte[ChunkIngestBridge.LEGACY_META_BYTES];
+        byte[] sky = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+        byte[] blk = new byte[ChunkIngestBridge.LIGHT_ARRAY_BYTES];
+        int[] bio = new int[ChunkIngestBridge.BIOME_COUNT];
+        Arrays.fill(sky, (byte) 0x5A);
+        Arrays.fill(blk, (byte) 0xA5);
+        Arrays.fill(bio, 77);
+        int iEven = ChunkIngestBridge.voxelIndex(4, 3, 9);
+        int iOdd = ChunkIngestBridge.voxelIndex(5, 3, 9);
+        lsb[iEven] = (byte) 0x34;
+        lsb[iOdd] = (byte) 0xBC;
+        msb[iEven >>> 1] = (byte) 0xA1;
+        meta[iEven >>> 1] = (byte) 0xD2;
+        check(ChunkIngestBridge.writeLegacy1710Section(ring, 0, 0, 0, 0, 300, true, lsb, msb, meta, 0, 0, sky, blk, bio),
+            "write legacy with MSB");
+        check(ChunkIngestBridge.readSection(ring, rec), "read legacy with MSB");
+        checkEq(2, ChunkIngestBridge.unpackStates(rec, states), "legacy MSB nonAir");
+        checkEq(0x1342, states[iEven] & 0xFFFF, "legacy even voxel (msb<<12)|(lsb<<4)|meta");
+        checkEq(0xABCD, states[iOdd] & 0xFFFF, "legacy odd voxel (msb<<12)|(lsb<<4)|meta");
+
+        check(ChunkIngestBridge.writeLegacy1710Section(ring, 0, 0, 0, 0, 301, false, lsb, null, meta, 15, 0, null, null, null),
+            "write legacy no MSB");
+        check(ChunkIngestBridge.readSection(ring, rec), "read legacy no MSB");
+        checkEq(2, ChunkIngestBridge.unpackStates(rec, states), "legacy no MSB nonAir");
+        checkEq(0x0342, states[iEven] & 0xFFFF, "legacy no MSB even voxel");
+        checkEq(0x0BCD, states[iOdd] & 0xFFFF, "legacy no MSB odd voxel");
+        checkEq(0, rec.legacyMsb[iEven >>> 1] & 0xFF, "stale legacyMsb cleared on reuse without MSB");
+
+        // Unload clears all retained backing arrays while keeping array references for zero-alloc reuse.
+        short[] palRef = rec.palette;
+        long[] lngRef = rec.longs;
+        byte[] skyRef = rec.skyLight;
+        byte[] blkRef = rec.blockLight;
+        int[] bioRef = rec.biomes;
+        check(ChunkIngestBridge.writeUnloadSection(ring, 0, 0, 0, 0, 302), "write unload section");
+        check(ChunkIngestBridge.readSection(ring, rec), "read unload section");
+        check(rec.isUnload(), "rec.isUnload true");
+        check(rec.palette == palRef && rec.longs == lngRef && rec.skyLight == skyRef
+            && rec.blockLight == blkRef && rec.biomes == bioRef, "unload keeps preallocated array refs");
+        checkEq(0, rec.palette[0], "unload zeroes palette");
+        checkEq(0L, rec.longs[0], "unload zeroes longs");
+        checkEq(0, rec.legacyLsb[iEven], "unload zeroes legacyLsb");
+        checkEq(0, rec.skyLight[0], "unload zeroes skyLight");
+        checkEq(0, rec.blockLight[0], "unload zeroes blockLight");
+        checkEq(0, rec.biomes[0], "unload zeroes biomes");
+        checkEq(0, ChunkIngestBridge.unpackStates(rec, states), "unload unpacks to 0 nonAir");
+        checkEq(0, states[iEven], "unload zeroes unpacked states");
+
+        // 6x6 symmetric 36-bit cave-visibility bitmask + 21-bit SectionVisMatrix round-trip.
+        ChunkIngestBridge.VisibilityScratch scratch = new ChunkIngestBridge.VisibilityScratch();
+        long[] opaque = new long[ChunkIngestBridge.OPAQUE_WORDS];
+        checkEq(ChunkIngestBridge.VIS_MASK_ALL,
+            ChunkIngestBridge.computeCaveVisibilityMask(opaque, scratch), "empty section VIS_MASK_ALL");
+        for (int i = 0; i < 255; i++) {
+            opaque[i >>> 6] |= 1L << (i & 63);
+        }
+        checkEq(ChunkIngestBridge.VIS_MASK_ALL,
+            ChunkIngestBridge.computeCaveVisibilityMask(opaque, scratch), "255 opaque (<256 min cut) VIS_MASK_ALL");
+        Arrays.fill(opaque, -1L);
+        checkEq(ChunkIngestBridge.VIS_MASK_NONE,
+            ChunkIngestBridge.computeCaveVisibilityMask(opaque, scratch), "solid section VIS_MASK_NONE");
+        checkEq(0, ChunkIngestBridge.packSectionVisMatrix21(ChunkIngestBridge.VIS_MASK_NONE), "pack21 none");
+        checkEq(ChunkIngestBridge.VIS_MATRIX21_ALL,
+            ChunkIngestBridge.packSectionVisMatrix21(ChunkIngestBridge.VIS_MASK_ALL), "pack21 all");
+        checkEq(ChunkIngestBridge.VIS_MASK_ALL,
+            ChunkIngestBridge.unpackSectionVisMatrix21(ChunkIngestBridge.VIS_MATRIX21_ALL), "unpack21 all");
+
+        // Hollow 1-block shell -> 0 (no boundary faces open).
+        for (int y = 1; y < 15; y++) {
+            for (int z = 1; z < 15; z++) {
+                for (int x = 1; x < 15; x++) {
+                    int idx = ChunkIngestBridge.voxelIndex(x, y, z);
+                    opaque[idx >>> 6] &= ~(1L << (idx & 63));
+                }
+            }
+        }
+        checkEq(ChunkIngestBridge.VIS_MASK_NONE,
+            ChunkIngestBridge.computeCaveVisibilityMask(opaque, scratch), "sealed hollow shell VIS_MASK_NONE");
+
+        // Single straight tunnel along Z at (8, 8, 0..15) -> only NORTH <-> SOUTH open and connected.
+        Arrays.fill(opaque, -1L);
+        for (int z = 0; z < 16; z++) {
+            int idx = ChunkIngestBridge.voxelIndex(8, 8, z);
+            opaque[idx >>> 6] &= ~(1L << (idx & 63));
+        }
+        long tunnel = ChunkIngestBridge.computeCaveVisibilityMask(opaque, scratch);
+        check(ChunkIngestBridge.canSeeThrough(tunnel, ChunkIngestBridge.FACE_NORTH, ChunkIngestBridge.FACE_SOUTH),
+            "tunnel N->S");
+        check(ChunkIngestBridge.canSeeThrough(tunnel, ChunkIngestBridge.FACE_SOUTH, ChunkIngestBridge.FACE_NORTH),
+            "tunnel S->N");
+        check(!ChunkIngestBridge.canSeeThrough(tunnel, ChunkIngestBridge.FACE_DOWN, ChunkIngestBridge.FACE_UP),
+            "tunnel D!->U");
+        checkEq(4, Long.bitCount(tunnel), "tunnel has exactly 4 set bits (NN, NS, SN, SS)");
+        checkEq(tunnel, ChunkIngestBridge.unpackSectionVisMatrix21(ChunkIngestBridge.packSectionVisMatrix21(tunnel)),
+            "tunnel 21-bit round-trip");
+
+        // Single open corner voxel (0, 0, 0) connects DOWN, NORTH, WEST symmetrically (9 bits).
+        Arrays.fill(opaque, -1L);
+        opaque[0] &= ~1L;
+        long corner = ChunkIngestBridge.computeCaveVisibilityMask(opaque, scratch);
+        checkEq(9, Long.bitCount(corner), "corner has 3x3 = 9 set bits");
+        for (int a = 0; a < ChunkIngestBridge.FACE_COUNT; a++) {
+            for (int b = 0; b < ChunkIngestBridge.FACE_COUNT; b++) {
+                checkEq(ChunkIngestBridge.canSeeThrough(corner, a, b),
+                    ChunkIngestBridge.canSeeThrough(corner, b, a), "corner symmetry " + a + "," + b);
+            }
+        }
+        check(ChunkIngestBridge.canSeeThrough(corner, ChunkIngestBridge.FACE_DOWN, ChunkIngestBridge.FACE_WEST),
+            "corner D<->W");
+        check(!ChunkIngestBridge.canSeeThrough(corner, ChunkIngestBridge.FACE_UP, ChunkIngestBridge.FACE_UP),
+            "corner UP closed");
+        checkEq(corner, ChunkIngestBridge.unpackSectionVisMatrix21(ChunkIngestBridge.packSectionVisMatrix21(corner)),
+            "corner 21-bit round-trip");
+
+        // buildOpaqueBits helper + dividing wall at z = 8 disconnects N<->S when side faces are sealed.
+        Arrays.fill(states, (short) 0);
+        for (int y = 0; y < 16; y++) {
+            for (int x = 0; x < 16; x++) {
+                states[ChunkIngestBridge.voxelIndex(x, y, 8)] = (short) 1;
+            }
+        }
+        boolean[] isOpaque = new boolean[] { false, true };
+        checkEq(256, ChunkIngestBridge.buildOpaqueBits(states, isOpaque, opaque), "buildOpaqueBits wall count");
+        long wallVis = ChunkIngestBridge.computeCaveVisibilityMask(opaque, scratch);
+        check(!ChunkIngestBridge.canSeeThrough(wallVis, ChunkIngestBridge.FACE_NORTH, ChunkIngestBridge.FACE_SOUTH),
+            "wall disconnects N<->S");
+        check(ChunkIngestBridge.canSeeThrough(wallVis, ChunkIngestBridge.FACE_DOWN, ChunkIngestBridge.FACE_UP),
+            "wall keeps D<->U");
+
+        // Saturating u64::MAX drop counter + corrupt unaligned empty ring rejection.
+        OffHeapRegion tiny = ChunkIngestBridge.allocateRing(backend, 64L);
+        tiny.putLong(ChunkIngestBridge.RING_OFF_DROPPED, -1L);
+        check(ChunkIngestBridge.writeUniform(tiny, 0, 0, 0, 0, 1, false, 1, 0, 0, null, null, null), "fill tiny");
+        check(!ChunkIngestBridge.writeUniform(tiny, 0, 0, 0, 0, 2, false, 1, 0, 0, null, null, null), "overflow tiny");
+        checkEq(-1L, ChunkIngestBridge.dropped(tiny), "dropped saturates at u64::MAX");
+        ChunkIngestBridge.resetRing(tiny);
+        tiny.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, 3L);
+        tiny.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, 3L);
+        boolean threwUnaligned = false;
+        try {
+            ChunkIngestBridge.readSection(tiny);
+        } catch (IllegalStateException e) {
+            threwUnaligned = true;
+        }
+        check(threwUnaligned, "unaligned empty ring still throws");
     }
 
     private static void deleteRecursive(Path root) throws IOException {

@@ -672,7 +672,8 @@ public final class Msh2ShapeReader {
         if (entryCache.compareAndSet(idx, null, decoded)) {
             return decoded;
         }
-        return entryCache.get(idx);
+        double[][] raced = entryCache.get(idx);
+        return raced != null ? raced : decoded;
     }
 
     /**

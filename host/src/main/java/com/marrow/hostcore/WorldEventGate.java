@@ -24,10 +24,16 @@ public final class WorldEventGate {
     public static final int EV_BLOCK_BREAK = 5;
     /** Wire event kind for block place ({@code wire.EV_BLOCK_PLACE}). */
     public static final int EV_BLOCK_PLACE = 6;
+    /** Wire event kind for chunk load ({@code wire.EV_CHUNK_LOAD}). */
+    public static final int EV_CHUNK_LOAD = 9;
+    /** Wire event kind for chunk unload ({@code wire.EV_CHUNK_UNLOAD}). */
+    public static final int EV_CHUNK_UNLOAD = 10;
     /** Wire event kind for block interact ({@code wire.EV_BLOCK_INTERACT}). */
     public static final int EV_BLOCK_INTERACT = 11;
     /** Wire event kind for neighbor block change ({@code wire.EV_NEIGHBOR_CHANGED}). */
     public static final int EV_NEIGHBOR_CHANGED = 12;
+    /** Wire event kind for inventory delta doorbell ({@code wire.EV_INVENTORY_DELTA}). */
+    public static final int EV_INVENTORY_DELTA = 13;
 
     /** Hook bit for block placement ({@code wire.HOOK_BLOCK_PLACE}). */
     public static final long HOOK_BLOCK_PLACE = 1L << 20;
@@ -35,6 +41,17 @@ public final class WorldEventGate {
     public static final long HOOK_BLOCK_BREAK = 1L << 21;
     /** Hook bit for block interaction ({@code wire.HOOK_BLOCK_INTERACT}). */
     public static final long HOOK_BLOCK_INTERACT = 1L << 22;
+    /** Hook bit for chunk load ({@code wire.HOOK_CHUNK_LOAD}). */
+    public static final long HOOK_CHUNK_LOAD = 1L << 23;
+    /** Hook bit for chunk unload ({@code wire.HOOK_CHUNK_UNLOAD}). */
+    public static final long HOOK_CHUNK_UNLOAD = 1L << 24;
+
+    /** Bitmask for the 20-bit block {@code defId} field inside {@code EventRecord.c}. */
+    public static final int DEF_ID_MASK = 0x000FFFFF;
+    /** Bitmask for the 12-bit {@code stateMeta} field inside {@code EventRecord.c}. */
+    public static final int STATE_META_MASK = 0x0FFF;
+    /** Bit shift of {@code stateMeta} inside {@code EventRecord.c}. */
+    public static final int STATE_META_SHIFT = 20;
 
     /** Out flag requesting cancellation of the dispatched event ({@code wire.OUT_CANCEL_EVENT}). */
     public static final int OUT_CANCEL_EVENT = 1 << 0;
@@ -355,12 +372,38 @@ public final class WorldEventGate {
         return (face & 7) | ((handOrdinal & 1) << 3) | (sneaking ? (1 << 4) : 0);
     }
 
-    /** Packs {@code (defId, stateMeta)} into the 32-bit event payload slot ({@code 0} for vanilla). */
-    public static int packStatePayload(int defId, int stateMeta) {
-        return defId == 0 ? 0 : (defId | ((stateMeta & 0xFFF) << 20));
+    /** Returns the low 32 bits of {@code pos64} stored in {@code EventRecord.a} (little-endian pair). */
+    public static int packPosLo(long pos64) {
+        return (int) pos64;
     }
 
-    /** Maps a block event kind to its corresponding server hook bit, or {@code 0L}. */
+    /** Returns the high 32 bits of {@code pos64} stored in {@code EventRecord.b} (little-endian pair). */
+    public static int packPosHi(long pos64) {
+        return (int) (pos64 >>> 32);
+    }
+
+    /** Reconstructs a 64-bit packed block position from {@code EventRecord.(a, b)} matching {@code rt_i32_pair_to_u64}. */
+    public static long unpackPos64(int lo, int hi) {
+        return Integer.toUnsignedLong(lo) | (Integer.toUnsignedLong(hi) << 32);
+    }
+
+    /**
+     * Packs {@code (defId, stateMeta)} into the 32-bit event payload slot ({@code 0} for vanilla),
+     * matching {@code rt_decode_server_event} ({@code defId:20 | stateMeta:12}).
+     */
+    public static int packStatePayload(int defId, int stateMeta) {
+        return defId == 0 ? 0 : ((defId & DEF_ID_MASK) | ((stateMeta & STATE_META_MASK) << STATE_META_SHIFT));
+    }
+
+    /**
+     * Packs {@link #EV_NEIGHBOR_CHANGED} payload {@code redstone:4 | face:4 | neighborDefId:24}
+     * matching {@code rt_decode_server_event}.
+     */
+    public static int packNeighborPayload(int redstone, int face, int neighborDefId) {
+        return (redstone & 0x0F) | ((face & 0x0F) << 4) | ((neighborDefId & 0x00FFFFFF) << 8);
+    }
+
+    /** Maps a server event kind to its corresponding server hook bit, or {@code 0L}. */
     public static long hookBitForEvent(int eventKind) {
         if (eventKind == EV_BLOCK_PLACE) {
             return HOOK_BLOCK_PLACE;
@@ -370,6 +413,12 @@ public final class WorldEventGate {
         }
         if (eventKind == EV_BLOCK_INTERACT) {
             return HOOK_BLOCK_INTERACT;
+        }
+        if (eventKind == EV_CHUNK_LOAD) {
+            return HOOK_CHUNK_LOAD;
+        }
+        if (eventKind == EV_CHUNK_UNLOAD) {
+            return HOOK_CHUNK_UNLOAD;
         }
         return 0L;
     }

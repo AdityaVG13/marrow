@@ -637,11 +637,14 @@ public final class ComponentInternBridge {
      * empty slices or the 12-byte empty patch, and {@link #META_ID_INVALID} if absent.
      */
     public int lookupIdByBytes(byte[] canonical, int off, int len) {
-        if (canonical == null || len == 0) {
+        if (canonical == null) {
             return META_ID_EMPTY;
         }
         if (!rangeValid(canonical, off, len)) {
             return META_ID_INVALID;
+        }
+        if (len == 0) {
+            return META_ID_EMPTY;
         }
         if (isEmptyCanonicalPatch(canonical, off, len)) {
             return META_ID_EMPTY;
@@ -671,11 +674,14 @@ public final class ComponentInternBridge {
 
     /** Slice overload of {@link #internCanonical(byte[])}. */
     public int internCanonical(byte[] canonical, int off, int len) {
-        if (canonical == null || len == 0) {
+        if (canonical == null) {
             return META_ID_EMPTY;
         }
         if (!rangeValid(canonical, off, len)) {
             return META_ID_INVALID;
+        }
+        if (len == 0) {
+            return META_ID_EMPTY;
         }
         if (isEmptyCanonicalPatch(canonical, off, len)) {
             return META_ID_EMPTY;
@@ -697,6 +703,7 @@ public final class ComponentInternBridge {
             if (!canMakeRoomLocked(len, 0, 0L)) {
                 return META_ID_INVALID;
             }
+            int savedNextJvmId = nextJvmId;
             int assigned = allocJvmIdLocked();
             if (assigned == META_ID_INVALID) {
                 return META_ID_INVALID;
@@ -705,7 +712,15 @@ public final class ComponentInternBridge {
                 byte[] frame = new byte[DELTA_HEADER_BYTES + len];
                 writeDeltaHeader(frame, 0, assigned, len, hash);
                 System.arraycopy(canonical, off, frame, DELTA_HEADER_BYTES, len);
-                if (!deltaSink.onDelta(INTERN_DELTA_CHANNEL_HASH, assigned, frame, 0, frame.length)) {
+                boolean accepted;
+                try {
+                    accepted = deltaSink.onDelta(INTERN_DELTA_CHANNEL_HASH, assigned, frame, 0, frame.length);
+                } catch (RuntimeException | Error ex) {
+                    nextJvmId = savedNextJvmId;
+                    throw ex;
+                }
+                if (!accepted) {
+                    nextJvmId = savedNextJvmId;
                     return META_ID_INVALID;
                 }
             }
@@ -947,11 +962,11 @@ public final class ComponentInternBridge {
         long remainingUnrefBytes = unreferencedBytes - dropUnrefBytes;
         int minEntries = (byId.size() - dropUnrefCount) - remainingUnref;
         long minBytes = (liveBytes - dropUnrefBytes) - remainingUnrefBytes;
-        return (minEntries + 1 <= maxEntries) && (minBytes + incomingBytes <= maxBytes);
+        return (minEntries < maxEntries) && (maxBytes - minBytes >= incomingBytes);
     }
 
     private void evictToMakeRoomLocked(int incomingBytes) {
-        while ((byId.size() + 1 > maxEntries || liveBytes + incomingBytes > maxBytes) && lruHead != null) {
+        while ((byId.size() >= maxEntries || maxBytes - liveBytes < incomingBytes) && lruHead != null) {
             removeEntryLocked(lruHead, true);
         }
     }
