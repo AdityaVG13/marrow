@@ -9,6 +9,10 @@
  *   --upload-session <session-json> [--dist <dir>] [--out <jwt-file>]
  *   --self-test
  *
+ * Streams and headers:
+ *   JSON modes write pure JSON to stdout and [deploy] progress logs to stderr.
+ *   Root /_headers is omitted from the asset manifest and normalized from CRLF/CR to LF.
+ *
  * Environment variables (for --deploy, and optional account override for --upload-session):
  *   CLOUDFLARE_API_TOKEN    Required for --deploy. Never hardcode or commit.
  *   CLOUDFLARE_ACCOUNT_ID   Defaults to 39c67c75a6dea6b31be9c3b1d026086e.
@@ -115,6 +119,21 @@ interface ScanResult {
   headers: string | null;
 }
 
+interface AssetConfig {
+  not_found_handling: string;
+  _headers?: string;
+}
+
+interface WorkerMetadata {
+  compatibility_date: string;
+  assets: {
+    jwt: string;
+    config: AssetConfig;
+  };
+}
+
+type FetchLike = (url: string, init: RequestInit) => Promise<Response>;
+
 interface MimeCoverageEntry {
   mime: string;
   count: number;
@@ -202,6 +221,12 @@ function usageText(): string {
     "  CLOUDFLARE_API_TOKEN            Required for --deploy (exits 2 if unset).",
     `  CLOUDFLARE_ACCOUNT_ID           Default: ${DEFAULT_ACCOUNT_ID}`,
     `  CLOUDFLARE_WORKER_NAME          Default: ${DEFAULT_WORKER_NAME}`,
+    "",
+    "Notes:",
+    "  JSON modes (--build-manifest, --upload-session, --dry-run --json, --deploy --json)",
+    "  write pure JSON to stdout and [deploy] progress logs to stderr. Pass --out when",
+    "  running in a shell that merges stdout and stderr.",
+    "  Root /_headers is normalized from CRLF/CR to LF for assets.config._headers.",
   ].join("\n");
 }
 
@@ -211,6 +236,38 @@ function formatMiB(bytes: number): string {
 
 function roundMiB(bytes: number): number {
   return Number((bytes / BYTES_PER_MIB).toFixed(4));
+}
+
+function logProgress(message: string): void {
+  process.stderr.write(`${message}\n`);
+}
+
+function writeJsonStdout(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+function normalizeHeaders(raw: string): string {
+  return raw.replace(/\r\n?/g, "\n");
+}
+
+function buildAssetConfig(headers: string | null): AssetConfig {
+  const config: AssetConfig = {
+    not_found_handling: NOT_FOUND_HANDLING,
+  };
+  if (headers !== null) {
+    config._headers = normalizeHeaders(headers);
+  }
+  return config;
+}
+
+function buildWorkerMetadata(completionJwt: string, headers: string | null): WorkerMetadata {
+  return {
+    compatibility_date: COMPATIBILITY_DATE,
+    assets: {
+      jwt: completionJwt,
+      config: buildAssetConfig(headers),
+    },
+  };
 }
 
 function extractExtension(basename: string): string {
@@ -364,7 +421,7 @@ async function scanDist(distDir: string): Promise<ScanResult> {
           violations.push(`Binary NUL byte rejected in ${HEADERS_ASSET_PATH}`);
           continue;
         }
-        headers = buf.toString("utf8").replace(/\r\n?/g, "\n");
+        headers = normalizeHeaders(buf.toString("utf8"));
         continue;
       }
 
@@ -639,6 +696,7 @@ async function uploadBuckets(
   buckets: string[][],
   scan: ScanResult,
   hintManifest?: Record<string, { hash?: string; size?: number }>,
+  fetchImpl: FetchLike = fetch,
 ): Promise<UploadStats> {
   if (buckets.length === 0) {
     return {
@@ -683,7 +741,7 @@ async function uploadBuckets(
       form.append(hash, new File([base64], hash, { type: file.mime }), hash);
     }
 
-    const res = await fetch(uploadUrl, {
+    const res = await fetchImpl(uploadUrl, {
       method: "POST",
       headers: { Authorization: `Bearer ${sessionJwt}` },
       body: form,
@@ -700,7 +758,7 @@ async function uploadBuckets(
 
     filesUploaded += bucket.length;
     bytesUploaded += bucketBytes;
-    console.error(
+    logProgress(
       `[deploy] Bucket ${i + 1}/${buckets.length} OK (${bucket.length} files, ${formatMiB(bucketBytes)} MiB)`,
     );
   }
@@ -738,13 +796,14 @@ async function runBuildManifest(args: CliArgs): Promise<void> {
     mimeCoverage,
     unknownExtensions,
     hasHeaders: scan.headers !== null,
+    headers: scan.headers,
   };
 
   if (!args.outPath) {
     summary.manifest = scan.manifest;
   }
 
-  console.log(JSON.stringify(summary, null, 2));
+  writeJsonStdout(summary);
 }
 
 async function runDryRun(args: CliArgs): Promise<void> {
@@ -754,30 +813,25 @@ async function runDryRun(args: CliArgs): Promise<void> {
   const { mimeCoverage, unknownExtensions } = buildMimeCoverage(scan.files);
 
   if (args.json) {
-    console.log(
-      JSON.stringify(
-        {
-          ok: true,
-          dist: scan.distDir,
-          requiredFiles: [...REQUIRED_DIST_FILES],
-          fileCount: scan.files.length,
-          totalBytes: scan.totalBytes,
-          totalMiB: roundMiB(scan.totalBytes),
-          maxAssetBytes: MAX_ASSET_BYTES,
-          largestFiles: top.map((f) => ({
-            path: f.rel,
-            bytes: f.size,
-            mib: roundMiB(f.size),
-            mime: f.mime,
-          })),
-          mimeCoverage,
-          unknownExtensions,
-          hasHeaders: scan.headers !== null,
-        },
-        null,
-        2,
-      ),
-    );
+    writeJsonStdout({
+      ok: true,
+      dist: scan.distDir,
+      requiredFiles: [...REQUIRED_DIST_FILES],
+      fileCount: scan.files.length,
+      totalBytes: scan.totalBytes,
+      totalMiB: roundMiB(scan.totalBytes),
+      maxAssetBytes: MAX_ASSET_BYTES,
+      largestFiles: top.map((f) => ({
+        path: f.rel,
+        bytes: f.size,
+        mib: roundMiB(f.size),
+        mime: f.mime,
+      })),
+      mimeCoverage,
+      unknownExtensions,
+      hasHeaders: scan.headers !== null,
+      headers: scan.headers,
+    });
     return;
   }
 
@@ -791,14 +845,14 @@ async function runDryRun(args: CliArgs): Promise<void> {
     console.log(`  - ${file.rel} (${formatMiB(file.size)} MiB, ${file.size} B, ${file.mime})`);
   }
   if (scan.headers !== null) {
-    console.log(`[deploy] Headers file: ${HEADERS_ASSET_PATH} (applied via assets.config._headers)`);
+    console.log(`[deploy] Headers file: ${HEADERS_ASSET_PATH} (LF-normalized, applied via assets.config._headers)`);
   }
   if (unknownExtensions.length > 0) {
     console.log(`[deploy] Fallback MIME (${DEFAULT_MIME}) extensions: ${unknownExtensions.join(", ")}`);
   }
 }
 
-async function runUploadSession(args: CliArgs): Promise<void> {
+async function runUploadSession(args: CliArgs, fetchImpl: FetchLike = fetch): Promise<void> {
   const sessionPath = args.sessionPath!;
   let rawText: string;
   try {
@@ -823,6 +877,7 @@ async function runUploadSession(args: CliArgs): Promise<void> {
     session.buckets,
     scan,
     session.manifest,
+    fetchImpl,
   );
 
   if (args.outPath) {
@@ -837,13 +892,15 @@ async function runUploadSession(args: CliArgs): Promise<void> {
     filesUploaded: stats.filesUploaded,
     bytesUploaded: stats.bytesUploaded,
     out: args.outPath ?? null,
+    hasHeaders: scan.headers !== null,
+    headers: scan.headers,
   };
 
   if (!args.outPath) {
     output.jwt = stats.completionJwt;
   }
 
-  console.log(JSON.stringify(output, null, 2));
+  writeJsonStdout(output);
 }
 
 async function runDeploy(args: CliArgs): Promise<void> {
@@ -861,7 +918,7 @@ async function runDeploy(args: CliArgs): Promise<void> {
   const scan = await scanDist(args.distDir);
   assertRequiredFiles(scan);
 
-  console.error(
+  logProgress(
     `[deploy] Creating upload session for ${workerName} (${scan.files.length} files, ${formatMiB(scan.totalBytes)} MiB)...`,
   );
 
@@ -886,25 +943,13 @@ async function runDeploy(args: CliArgs): Promise<void> {
   }
 
   const buckets = parseBuckets(sessionEnvelope.result?.buckets ?? []);
-  console.error(`[deploy] Session ready: ${buckets.length} bucket(s) requested for upload.`);
+  logProgress(`[deploy] Session ready: ${buckets.length} bucket(s) requested for upload.`);
 
   const stats = await uploadBuckets(accountId, sessionJwt, buckets, scan);
-
-  const assetConfig: { not_found_handling: string; _headers?: string } = {
-    not_found_handling: NOT_FOUND_HANDLING,
-  };
-  if (scan.headers !== null) {
-    assetConfig._headers = scan.headers;
-    console.error(`[deploy] Attaching ${HEADERS_ASSET_PATH} rules via assets.config._headers.`);
+  const metadata = buildWorkerMetadata(stats.completionJwt, scan.headers);
+  if (metadata.assets.config._headers !== undefined) {
+    logProgress(`[deploy] Attaching ${HEADERS_ASSET_PATH} rules via assets.config._headers.`);
   }
-
-  const metadata = {
-    compatibility_date: COMPATIBILITY_DATE,
-    assets: {
-      jwt: stats.completionJwt,
-      config: assetConfig,
-    },
-  };
 
   const form = new FormData();
   form.append(
@@ -912,7 +957,7 @@ async function runDeploy(args: CliArgs): Promise<void> {
     new File([JSON.stringify(metadata)], "metadata.json", { type: "application/json" }),
   );
 
-  console.error(`[deploy] Updating Worker ${workerName}...`);
+  logProgress(`[deploy] Updating Worker ${workerName}...`);
   const workerUrl = `${CF_API_BASE}/accounts/${encodeURIComponent(accountId)}/workers/scripts/${encodeURIComponent(workerName)}`;
   const workerRes = await fetch(workerUrl, {
     method: "PUT",
@@ -944,7 +989,7 @@ async function runDeploy(args: CliArgs): Promise<void> {
   };
 
   if (args.json) {
-    console.log(JSON.stringify(result, null, 2));
+    writeJsonStdout(result);
   } else {
     console.log(
       `[deploy] Deployed ${workerName} (${scan.files.length} files, ${stats.bucketsUploaded} bucket(s) uploaded, ${formatMiB(stats.bytesUploaded)} MiB sent).`,
@@ -1125,20 +1170,138 @@ async function runSelfTest(): Promise<void> {
     assert.equal(parsedDirect.accountId, "acc-2");
     assert.equal(parsedDirect.buckets.length, 2);
 
-    // 8. Verify root _headers is captured as LF config and omitted from the asset manifest.
+    // 8. Verify root _headers normalizes CRLF and bare CR to LF across scan, metadata, and JSON outputs.
     assert.equal(scan.headers, null);
+    assert.equal(normalizeHeaders("a\r\nb\rc\nd"), "a\nb\nc\nd");
+    const crlfHeaders =
+      "/fonts/*\r\n  Cache-Control: public, max-age=31536000, immutable\r\n/assets/*\r\n  Cache-Control: public, max-age=31536000, immutable\r\n";
+    const expectedHeaders =
+      "/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n/assets/*\n  Cache-Control: public, max-age=31536000, immutable\n";
     const headersFile = join(dist, "_headers");
-    await writeFile(headersFile, "/fonts/*\r\n  Cache-Control: public, max-age=31536000, immutable\r\n");
+    await writeFile(headersFile, crlfHeaders);
     const headersScan = await scanDist(dist);
-    assert.equal(headersScan.headers, "/fonts/*\n  Cache-Control: public, max-age=31536000, immutable\n");
+    assert.equal(headersScan.headers, expectedHeaders);
+    assert.equal(headersScan.headers?.includes("\r"), false);
     assert.equal(HEADERS_ASSET_PATH in headersScan.manifest, false);
     assert.equal(headersScan.files.length, 6);
     assert.deepEqual(buildMimeCoverage(headersScan.files).unknownExtensions, []);
+
+    const bareCrHeaders = "/fonts/*\r  Cache-Control: max-age=60\r";
+    await writeFile(headersFile, bareCrHeaders);
+    const bareCrScan = await scanDist(dist);
+    assert.equal(bareCrScan.headers, "/fonts/*\n  Cache-Control: max-age=60\n");
+    assert.equal(bareCrScan.headers?.includes("\r"), false);
+
+    const metaWithHeaders = buildWorkerMetadata("jwt-meta", crlfHeaders);
+    assert.equal(metaWithHeaders.compatibility_date, COMPATIBILITY_DATE);
+    assert.equal(metaWithHeaders.assets.jwt, "jwt-meta");
+    assert.equal(metaWithHeaders.assets.config.not_found_handling, NOT_FOUND_HANDLING);
+    assert.equal(metaWithHeaders.assets.config._headers, expectedHeaders);
+    assert.equal(JSON.stringify(metaWithHeaders).includes("\\r"), false);
+
+    const metaWithoutHeaders = buildWorkerMetadata("jwt-plain", null);
+    assert.equal("_headers" in metaWithoutHeaders.assets.config, false);
+
+    // 9. Verify JSON CLI modes emit pure JSON on stdout and [deploy] progress logs strictly on stderr.
+    await writeFile(headersFile, crlfHeaders);
+    const runSubprocess = async (
+      cliArgs: string[],
+    ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+      const proc = Bun.spawn([process.execPath, import.meta.path, ...cliArgs], {
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      return { exitCode, stdout, stderr };
+    };
+
+    const manifestOut = join(tmpRoot, "manifest.json");
+    const manifestRun = await runSubprocess(["--build-manifest", "--dist", dist, "--out", manifestOut]);
+    assert.equal(manifestRun.exitCode, 0, `--build-manifest failed: ${manifestRun.stderr}`);
+    assert.equal(manifestRun.stderr, "");
+    const manifestSummary = JSON.parse(manifestRun.stdout) as Record<string, unknown>;
+    assert.equal(manifestSummary.hasHeaders, true);
+    assert.equal(manifestSummary.headers, expectedHeaders);
+    assert.equal(manifestRun.stdout.includes("\\r"), false);
+    assert.equal(HEADERS_ASSET_PATH in JSON.parse(await readFile(manifestOut, "utf8")), false);
+
+    const dryRun = await runSubprocess(["--dry-run", "--json", "--dist", dist]);
+    assert.equal(dryRun.exitCode, 0, `--dry-run --json failed: ${dryRun.stderr}`);
+    assert.equal(dryRun.stderr, "");
+    const drySummary = JSON.parse(dryRun.stdout) as Record<string, unknown>;
+    assert.equal(drySummary.ok, true);
+    assert.equal(drySummary.hasHeaders, true);
+    assert.equal(drySummary.headers, expectedHeaders);
+
+    const emptySessionPath = join(tmpRoot, "empty-session.json");
+    const jwtOut = join(tmpRoot, "completion.jwt");
+    await writeFile(emptySessionPath, JSON.stringify({ accountId: "acc-test", jwt: "jwt-0", buckets: [] }));
+    const emptyUploadRun = await runSubprocess([
+      "--upload-session",
+      emptySessionPath,
+      "--dist",
+      dist,
+      "--out",
+      jwtOut,
+    ]);
+    assert.equal(emptyUploadRun.exitCode, 0, `--upload-session failed: ${emptyUploadRun.stderr}`);
+    assert.equal(emptyUploadRun.stderr, "");
+    const emptyUploadSummary = JSON.parse(emptyUploadRun.stdout) as Record<string, unknown>;
+    assert.equal(emptyUploadSummary.ok, true);
+    assert.equal("jwt" in emptyUploadSummary, false);
+    assert.equal(emptyUploadSummary.hasHeaders, true);
+    assert.equal(emptyUploadSummary.headers, expectedHeaders);
+    assert.equal(await readFile(jwtOut, "utf8"), "jwt-0");
+
+    const indexHash = headersScan.manifest["/index.html"].hash;
+    const bucketSessionPath = join(tmpRoot, "bucket-session.json");
+    await writeFile(
+      bucketSessionPath,
+      JSON.stringify({ accountId: "acc-test", jwt: "jwt-in", buckets: [[indexHash]] }),
+    );
+    let capturedStdout = "";
+    let capturedStderr = "";
+    const origStdoutWrite = process.stdout.write.bind(process.stdout);
+    const origStderrWrite = process.stderr.write.bind(process.stderr);
+    const captureTo = (sink: (text: string) => void): typeof process.stdout.write =>
+      ((chunk: string | Uint8Array): boolean => {
+        sink(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+        return true;
+      }) as typeof process.stdout.write;
+    process.stdout.write = captureTo((text) => {
+      capturedStdout += text;
+    });
+    process.stderr.write = captureTo((text) => {
+      capturedStderr += text;
+    });
+    try {
+      await runUploadSession(
+        { mode: "upload-session", distDir: dist, sessionPath: bucketSessionPath, json: false },
+        async () => new Response(JSON.stringify({ success: true, result: { jwt: "jwt-done" } }), { status: 200 }),
+      );
+    } finally {
+      process.stdout.write = origStdoutWrite;
+      process.stderr.write = origStderrWrite;
+    }
+    assert.equal(capturedStdout.includes("[deploy]"), false);
+    assert.match(capturedStderr, /^\[deploy\] Bucket 1\/1 OK /);
+    const bucketUploadSummary = JSON.parse(capturedStdout) as Record<string, unknown>;
+    assert.equal(bucketUploadSummary.ok, true);
+    assert.equal(bucketUploadSummary.bucketsUploaded, 1);
+    assert.equal(bucketUploadSummary.filesUploaded, 1);
+    assert.equal(bucketUploadSummary.jwt, "jwt-done");
+    assert.equal(bucketUploadSummary.hasHeaders, true);
+    assert.equal(bucketUploadSummary.headers, expectedHeaders);
+
     await writeFile(headersFile, new Uint8Array([0x2f, 0x00]));
     await expectRejectsWith(() => scanDist(dist), /Binary NUL byte rejected/);
     await rm(headersFile);
 
-    // 9. Verify defaults match project config.
+    // 10. Verify defaults match project config.
     assert.equal(DEFAULT_ACCOUNT_ID, "39c67c75a6dea6b31be9c3b1d026086e");
     assert.equal(DEFAULT_WORKER_NAME, "marrowmc");
     assert.equal(COMPATIBILITY_DATE, "2026-12-01");
@@ -1148,7 +1311,7 @@ async function runSelfTest(): Promise<void> {
   }
 
   console.log(
-    `[deploy] Self-test passed (hash, POSIX paths, 15 MIME types, 25/26 MiB limits, forbidden files, session parser, symlink=${symlinkChecked ? "checked" : "skipped-eperm"}).`,
+    `[deploy] Self-test passed (hash, POSIX paths, 15 MIME types, 25/26 MiB limits, forbidden files, session parser, headers LF normalization, stdout/stderr streams, symlink=${symlinkChecked ? "checked" : "skipped-eperm"}).`,
   );
 }
 
