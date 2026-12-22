@@ -41,7 +41,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -335,6 +337,70 @@ public final class ProxyEntityFactoryTest {
             FakeAttrBuilder b = new FakeAttrBuilder();
             b.values.put("attr:follow_range", Double.valueOf(16.0d));
             return b;
+        }
+    }
+
+    public static final class FakeBootstrapGate {
+        public static final AtomicBoolean attributesBound = new AtomicBoolean(false);
+        public static final AtomicBoolean defaultAttrsClinitRan = new AtomicBoolean(false);
+        public static final AtomicBoolean attrsClinitRan = new AtomicBoolean(false);
+        public static final AtomicInteger mobCreateAttrsCalls = new AtomicInteger(0);
+
+        public static void reset() {
+            attributesBound.set(false);
+            defaultAttrsClinitRan.set(false);
+            attrsClinitRan.set(false);
+            mobCreateAttrsCalls.set(0);
+        }
+    }
+
+    public static final class FakeAttributesGated {
+        public static final Object MAX_HEALTH = "attr:gated_max_health";
+        public static final Object MOVEMENT_SPEED = "attr:gated_movement_speed";
+        public static final Object ATTACK_DAMAGE = "attr:gated_attack_damage";
+        public static final Object ARMOR = "attr:gated_armor";
+
+        static {
+            FakeBootstrapGate.attrsClinitRan.set(true);
+        }
+    }
+
+    public abstract static class FakeRegMobGated extends FakeMob {
+        protected FakeRegMobGated(FakeEntityType type, FakeLevel level) {
+            super(type, level);
+        }
+
+        public static FakeAttrBuilder makeAttrs() {
+            FakeBootstrapGate.mobCreateAttrsCalls.incrementAndGet();
+            if (!FakeBootstrapGate.attributesBound.get()) {
+                throw new IllegalStateException(
+                        "Trying to access unbound value 'ResourceKey[minecraft:attribute / minecraft:max_health]'");
+            }
+            FakeAttrBuilder b = new FakeAttrBuilder();
+            b.values.put("attr:follow_range", Double.valueOf(16.0d));
+            return b;
+        }
+    }
+
+    public static final class FakeDefaultAttributesGated {
+        private static final Map<Object, Object> SUPPLIERS = initSuppliers();
+
+        private static Map<Object, Object> initSuppliers() {
+            if (!FakeBootstrapGate.attributesBound.get()) {
+                throw new IllegalStateException(
+                        "Trying to access unbound value 'ResourceKey[minecraft:attribute / minecraft:max_health]'");
+            }
+            FakeBootstrapGate.defaultAttrsClinitRan.set(true);
+            return Collections.<Object, Object>unmodifiableMap(
+                    Collections.<Object, Object>singletonMap("vanilla:cow", "cow_attrs"));
+        }
+
+        public static Object getSupplier(Object key) {
+            return SUPPLIERS.get(key);
+        }
+
+        public static boolean hasSupplier(Object key) {
+            return SUPPLIERS.containsKey(key);
         }
     }
 
@@ -949,6 +1015,8 @@ public final class ProxyEntityFactoryTest {
         testRegisterEntitiesFinalSuppliers(verifier);
         testDefaultAttributesIsolatedLoaderViaBridge(verifier);
         testStockAgentAutoInstallsDefaultAttributesTransformer();
+        testDefaultAttributesLateCallbackRespectsRestoredWrapper();
+        testRegisterEntitiesModernDefersUntilDefaultAttributesClinitAndFlush();
         testRegisterNoopClientRenderersModern();
         testRegisterMobEffectsModern121And26();
         testEffectWireIdResolutionAndCollisions();
@@ -2347,6 +2415,326 @@ public final class ProxyEntityFactoryTest {
         }
     }
 
+    private static void testDefaultAttributesLateCallbackRespectsRestoredWrapper() throws Exception {
+        final ClassLoader parent = ProxyEntityFactoryTest.class.getClassLoader();
+        final String targetInt = internalName(FakeDefaultAttributesFinalImmutable.class);
+        final byte[] raw = readClassBytes(parent, FakeDefaultAttributesFinalImmutable.class);
+        final SymbolTable sym = buildRegModernSymbols(
+                MC_1_21_1, FakeDefaultAttributesFinalImmutable.class, "SUPPLIERS", false, false);
+        final MarrowBridge.DefaultAttributesWrapper saved = MarrowBridge.defaultAttributesWrapper;
+        final MarrowBridge.DefaultAttributesWrapper sentinel = new MarrowBridge.DefaultAttributesWrapper() {
+            @Override
+            public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
+                return vanillaSuppliers;
+            }
+        };
+        try {
+            // Case 1: Callback pauses during bridge visibility lookup; shutdown restores sentinel wrapper.
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(sentinel);
+            final ClassFileTransformer tx1 = ProxyEntityFactory.createDefaultAttributesTransformer(sym);
+            check(MarrowBridge.defaultAttributesWrapper != sentinel,
+                    "createDefaultAttributesTransformer replaces sentinel wrapper");
+            final CountDownLatch entered1 = new CountDownLatch(1);
+            final CountDownLatch resume1 = new CountDownLatch(1);
+            final AtomicInteger loadCalls1 = new AtomicInteger(0);
+            final ClassLoader pausingLoader1 = new ClassLoader(null) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    loadCalls1.incrementAndGet();
+                    if (MarrowBridge.class.getName().equals(name)) {
+                        entered1.countDown();
+                        try {
+                            resume1.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                        return parent.loadClass(name);
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            final AtomicReference<byte[]> out1 = new AtomicReference<byte[]>(new byte[0]);
+            final AtomicReference<Throwable> err1 = new AtomicReference<Throwable>();
+            Thread t1 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        out1.set(tx1.transform(pausingLoader1, targetInt, null, null, raw));
+                    } catch (Throwable t) {
+                        err1.set(t);
+                    }
+                }
+            });
+            t1.start();
+            check(entered1.await(5L, TimeUnit.SECONDS), "late DefaultAttributes callback reached bridge lookup");
+            MarrowBridge.setDefaultAttributesWrapper(sentinel);
+            resume1.countDown();
+            t1.join(5000L);
+            check(err1.get() == null, "late callback finished without throwing");
+            check(out1.get() == null, "late callback skips patching after sentinel wrapper restored");
+            check(MarrowBridge.defaultAttributesWrapper == sentinel,
+                    "late callback does not overwrite restored sentinel wrapper");
+            check(!hasDiag("PATCH_DEFAULT_ATTRS_NO_BRIDGE"),
+                    "late callback skip does not emit NO_BRIDGE diag");
+            int callsAfterPause = loadCalls1.get();
+            check(tx1.transform(pausingLoader1, targetInt, null, null, raw) == null,
+                    "post-cleanup callback skips patching immediately");
+            eq(callsAfterPause, loadCalls1.get(),
+                    "post-cleanup callback skips bridge lookup once wrapper ownership is lost");
+
+            // Case 2: Callback pauses during lookup; cleanup clears wrapper to null.
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            final ClassFileTransformer tx2 = ProxyEntityFactory.createDefaultAttributesTransformer(sym);
+            final CountDownLatch entered2 = new CountDownLatch(1);
+            final CountDownLatch resume2 = new CountDownLatch(1);
+            final ClassLoader pausingLoader2 = new ClassLoader(null) {
+                @Override
+                protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                    if (MarrowBridge.class.getName().equals(name)) {
+                        entered2.countDown();
+                        try {
+                            resume2.await(5L, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            throw new RuntimeException(e);
+                        }
+                        return parent.loadClass(name);
+                    }
+                    return super.loadClass(name, resolve);
+                }
+            };
+            final AtomicReference<byte[]> out2 = new AtomicReference<byte[]>(new byte[0]);
+            final AtomicReference<Throwable> err2 = new AtomicReference<Throwable>();
+            Thread t2 = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        out2.set(tx2.transform(pausingLoader2, targetInt, null, null, raw));
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        err2.set(t);
+                    }
+                }
+            });
+            t2.start();
+            check(entered2.await(5L, TimeUnit.SECONDS), "second late callback reached bridge lookup");
+            MarrowBridge.setDefaultAttributesWrapper(null);
+            resume2.countDown();
+            t2.join(5000L);
+            check(err2.get() == null, "second late callback finished without throwing");
+            check(out2.get() == null, "late callback skips patching after wrapper cleared to null");
+            check(MarrowBridge.defaultAttributesWrapper == null,
+                    "late callback does not reinstall wrapper after clear to null");
+        } finally {
+            ProxyEntityFactory.resetForTest();
+            MarrowBridge.setDefaultAttributesWrapper(saved);
+        }
+    }
+
+    private static SymbolTable buildGatedModernSymbols(
+            int mcCode, Class<?> defaultAttrsCls, Class<?> attrsCls, boolean useResourceKey) throws IOException {
+        boolean is26 = (mcCode == MC_26_1_2);
+        String idMojang = is26 ? ProxyEntityFactory.MOJANG_IDENTIFIER : ProxyEntityFactory.MOJANG_RESOURCE_LOCATION;
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        addClass(e, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMobGated.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_FACTORY, internalName(FakeEntityFactory.class));
+        addClass(e, ProxyEntityFactory.MOJANG_MOB_CATEGORY, internalName(FakeMobCategory.class));
+        addClass(e, ProxyEntityFactory.MOJANG_LEVEL, internalName(FakeLevel.class));
+        addClass(e, ProxyEntityFactory.MOJANG_REGISTRY, internalName(FakeRegistry.class));
+        addClass(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, internalName(FakeBuiltInRegistries.class));
+        addClass(e, idMojang, internalName(FakeResLoc.class));
+        addClass(e, ProxyEntityFactory.MOJANG_RESOURCE_KEY, internalName(FakeResKey.class));
+        addClass(e, ProxyEntityFactory.MOJANG_REGISTRIES, internalName(FakeRegistries.class));
+        addClass(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, internalName(defaultAttrsCls));
+        addClass(e, ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, internalName(FakeAttrBuilder.class));
+        addClass(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, internalName(attrsCls));
+        addField(e, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, "ENTITY_TYPE", "ENTITIES", "");
+        addField(e, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, "SUPPLIERS", "SUPPLIERS", "Ljava/util/Map;");
+        if (useResourceKey) {
+            addField(e, ProxyEntityFactory.MOJANG_REGISTRIES, "ENTITY_TYPE", "ENTITY_TYPE", "");
+        } else {
+            addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "key",
+                    "()L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";", "regKey", "");
+        }
+        addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "MAX_HEALTH", "MAX_HEALTH", "");
+        addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "MOVEMENT_SPEED", "MOVEMENT_SPEED", "");
+        addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "ATTACK_DAMAGE", "ATTACK_DAMAGE", "");
+        addField(e, ProxyEntityFactory.MOJANG_ATTRIBUTES, "ARMOR", "ARMOR", "");
+        addMethod(e, idMojang, "parse", "(Ljava/lang/String;)L" + idMojang + ";", "parseLoc", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_RESOURCE_KEY, "create",
+                "(L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";L" + idMojang + ";)L"
+                        + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";", "make", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "containsKey", "(L" + idMojang + ";)Z", "hasId", "");
+        if (is26) {
+            addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "register",
+                    "(L" + ProxyEntityFactory.MOJANG_REGISTRY + ";L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY
+                            + ";Ljava/lang/Object;)Ljava/lang/Object;", "putByKey", "");
+            addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "build",
+                    "(L" + ProxyEntityFactory.MOJANG_RESOURCE_KEY + ";)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE + ";",
+                    "buildKey", "");
+        } else {
+            addMethod(e, ProxyEntityFactory.MOJANG_REGISTRY, "register",
+                    "(L" + ProxyEntityFactory.MOJANG_REGISTRY + ";L" + idMojang
+                            + ";Ljava/lang/Object;)Ljava/lang/Object;", "putById", "");
+            addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "build",
+                    "(Ljava/lang/String;)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE + ";", "buildStr", "");
+        }
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "of",
+                "(L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_FACTORY + ";L"
+                        + ProxyEntityFactory.MOJANG_MOB_CATEGORY + ";)L"
+                        + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "createOf", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, "sized",
+                "(FF)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withSize", "");
+        addMethod(e, ProxyEntityFactory.MOJANG_MOB, "createMobAttributes",
+                "()L" + ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";", "makeAttrs", "");
+        return SymbolTable.parse(buildMvmap(mcCode, e));
+    }
+
+    private static void testRegisterEntitiesModernDefersUntilDefaultAttributesClinitAndFlush() throws Exception {
+        final ClassLoader parent = ProxyEntityFactoryTest.class.getClassLoader();
+        final String gatedBin = FakeDefaultAttributesGated.class.getName();
+        final String gatedInt = internalName(FakeDefaultAttributesGated.class);
+        final byte[] rawGated = readClassBytes(parent, FakeDefaultAttributesGated.class);
+        final String attrsBin = FakeAttributesGated.class.getName();
+        final byte[] rawAttrs = readClassBytes(parent, FakeAttributesGated.class);
+        final String immBin = FakeDefaultAttributesFinalImmutable.class.getName();
+        final byte[] rawImm = readClassBytes(parent, FakeDefaultAttributesFinalImmutable.class);
+
+        int[] codes = new int[] { MC_1_21_1, MC_26_1_2 };
+        boolean[] useRk = new boolean[] { false, true };
+        try {
+            for (int v = 0; v < codes.length; v++) {
+                ProxyEntityFactory.resetForTest();
+                FakeBuiltInRegistries.reset();
+                FakeBootstrapGate.reset();
+                SymbolTable sym = buildGatedModernSymbols(
+                        codes[v], FakeDefaultAttributesGated.class, FakeAttributesGated.class, useRk[v]);
+                final ClassFileTransformer tx = ProxyEntityFactory.createDefaultAttributesTransformer(sym);
+                ClassLoader loader = new ClassLoader(parent) {
+                    @Override
+                    protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+                        if (gatedBin.equals(name)) {
+                            Class<?> existing = findLoadedClass(name);
+                            if (existing == null) {
+                                try {
+                                    byte[] next = tx.transform(this, gatedInt, null, null, rawGated);
+                                    byte[] use = next != null ? next : rawGated;
+                                    existing = defineClass(name, use, 0, use.length);
+                                } catch (Exception e) {
+                                    throw new ClassNotFoundException(name, e);
+                                }
+                            }
+                            if (resolve) {
+                                resolveClass(existing);
+                            }
+                            return existing;
+                        }
+                        if (attrsBin.equals(name)) {
+                            Class<?> existing = findLoadedClass(name);
+                            if (existing == null) {
+                                existing = defineClass(name, rawAttrs, 0, rawAttrs.length);
+                            }
+                            if (resolve) {
+                                resolveClass(existing);
+                            }
+                            return existing;
+                        }
+                        return super.loadClass(name, resolve);
+                    }
+                };
+
+                EntityDef robit = new EntityDef(
+                        11, "mekanism:robit", Xxh64.hash("mekanism:robit"), 0, 0,
+                        0.6f, 0.8f, 0.4f, 24.0f, 0.35f, 4.0f, 3.0f, 32, 1, 1, 0, 0);
+                RegisteredEntity[] reg = ProxyEntityFactory.registerEntitiesModern(
+                        codes[v], sym, loader, Collections.singletonList(robit));
+                eq(1, reg.length, "deferred bootstrap registered robit for mc=" + codes[v]);
+                check(reg[0].attributesRegistered, "deferred bootstrap marks attributesRegistered for mc=" + codes[v]);
+                eq(1, FakeBuiltInRegistries.ENTITIES.entries().size(),
+                        "deferred bootstrap immediately registered EntityType for mc=" + codes[v]);
+                check(!FakeBootstrapGate.defaultAttrsClinitRan.get(),
+                        "deferred bootstrap did not trigger DefaultAttributes.<clinit> for mc=" + codes[v]);
+                check(!FakeBootstrapGate.attrsClinitRan.get(),
+                        "deferred bootstrap did not trigger Attributes.<clinit> for mc=" + codes[v]);
+                eq(0, FakeBootstrapGate.mobCreateAttrsCalls.get(),
+                        "deferred bootstrap did not call Mob.createMobAttributes() for mc=" + codes[v]);
+
+                // Bind ATTRIBUTE holders (as BuiltInRegistries.freeze() does), then initialize DefaultAttributes.
+                FakeBootstrapGate.attributesBound.set(true);
+                Class<?> daCls = Class.forName(gatedBin, true, loader);
+                check(FakeBootstrapGate.defaultAttrsClinitRan.get(),
+                        "DefaultAttributes.<clinit> ran cleanly after attributes bound for mc=" + codes[v]);
+                eq("cow_attrs", daCls.getMethod("getSupplier", Object.class).invoke(null, "vanilla:cow"),
+                        "vanilla supplier preserved after deferred wrap for mc=" + codes[v]);
+                check(((Boolean) daCls.getMethod("hasSupplier", Object.class).invoke(null, reg[0].entityType)).booleanValue(),
+                        "custom entity supplier present after deferred wrap for mc=" + codes[v]);
+                FakeAttrSupplier sup = (FakeAttrSupplier) daCls.getMethod("getSupplier", Object.class)
+                        .invoke(null, reg[0].entityType);
+                eq(Double.valueOf(24.0d), sup.values.get(FakeAttributesGated.MAX_HEALTH),
+                        "deferred MAX_HEALTH applied for mc=" + codes[v]);
+                eq(Double.valueOf(0.35f), sup.values.get(FakeAttributesGated.MOVEMENT_SPEED),
+                        "deferred MOVEMENT_SPEED applied for mc=" + codes[v]);
+                eq(Double.valueOf(4.0d), sup.values.get(FakeAttributesGated.ATTACK_DAMAGE),
+                        "deferred ATTACK_DAMAGE applied for mc=" + codes[v]);
+                eq(Double.valueOf(3.0d), sup.values.get(FakeAttributesGated.ARMOR),
+                        "deferred ARMOR applied for mc=" + codes[v]);
+                eq(0, ProxyEntityFactory.flushPendingEntityAttributes(),
+                        "flushPendingEntityAttributes returns 0 after wrap already drained queue for mc=" + codes[v]);
+
+                // A second registration after wrap inserts immediately into the LiveSupplierMap.
+                EntityDef wisp = new EntityDef(
+                        12, "ember:cinder_wisp", Xxh64.hash("ember:cinder_wisp"), 0, 0,
+                        0.5f, 0.5f, 0.25f, 18.0f, 0.3f, 2.0f, 1.0f, 32, 1, 1, 0, 0);
+                RegisteredEntity[] reg2 = ProxyEntityFactory.registerEntitiesModern(
+                        codes[v], sym, loader, Collections.singletonList(wisp));
+                eq(1, reg2.length, "post-wrap registration succeeded for mc=" + codes[v]);
+                FakeAttrSupplier sup2 = (FakeAttrSupplier) daCls.getMethod("getSupplier", Object.class)
+                        .invoke(null, reg2[0].entityType);
+                check(sup2 != null && Double.valueOf(18.0d).equals(sup2.values.get(FakeAttributesGated.MAX_HEALTH)),
+                        "post-wrap registration inserted directly into LiveSupplierMap for mc=" + codes[v]);
+            }
+
+            // Explicit flushPendingEntityAttributes recovers an entry whose wrap ran while attributes were still unbound.
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+            SymbolTable symFlush = buildGatedModernSymbols(
+                    MC_1_21_1, FakeDefaultAttributesFinalImmutable.class, FakeAttributes.class, false);
+            ClassFileTransformer txFlush = ProxyEntityFactory.createDefaultAttributesTransformer(symFlush);
+            TransformingSingleLoader flushLoader = new TransformingSingleLoader(
+                    parent, immBin, rawImm, Collections.singletonList(txFlush));
+            EntityDef flame = new EntityDef(
+                    13, "mekanism:flame", Xxh64.hash("mekanism:flame"), 0, 0,
+                    0.3f, 0.3f, 0.1f, 10.0f, 0.2f, 1.0f, 0.0f, 32, 1, 1, 0, 0);
+            RegisteredEntity[] regFlush = ProxyEntityFactory.registerEntitiesModern(
+                    MC_1_21_1, symFlush, flushLoader, Collections.singletonList(flame));
+            eq(1, regFlush.length, "flush test queued entity");
+            Class<?> immCls = Class.forName(immBin, true, flushLoader);
+            check(!((Boolean) immCls.getMethod("hasSupplier", Object.class).invoke(null, regFlush[0].entityType)).booleanValue(),
+                    "unbound wrap leaves entity deferred without crashing <clinit>");
+            check(hasDiag("REG_ENT_DEFERRED_ATTR_FAIL"), "unbound wrap records REG_ENT_DEFERRED_ATTR_FAIL");
+            eq(0, ProxyEntityFactory.flushPendingEntityAttributes(),
+                    "flushPendingEntityAttributes returns 0 while attributes remain unbound");
+            FakeBootstrapGate.attributesBound.set(true);
+            eq(1, ProxyEntityFactory.flushPendingEntityAttributes(),
+                    "flushPendingEntityAttributes inserts deferred supplier once attributes bind");
+            check(immCls.getMethod("getSupplier", Object.class).invoke(null, regFlush[0].entityType) instanceof FakeAttrSupplier,
+                    "flushed supplier is present in wrapped SUPPLIERS");
+            eq(0, ProxyEntityFactory.flushPendingEntityAttributes(),
+                    "flushPendingEntityAttributes is idempotent");
+        } finally {
+            ProxyEntityFactory.resetForTest();
+            FakeBuiltInRegistries.reset();
+            FakeBootstrapGate.reset();
+        }
+    }
     @SuppressWarnings("unchecked")
     private static void testSortedEffectWireIdsPublishedToActiveAdapters() throws Exception {
         ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();

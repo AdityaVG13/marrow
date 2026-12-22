@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -298,8 +299,16 @@ public final class ProxyEntityFactory {
     private static final Set<Integer> RESERVED_EFFECT_WIRE_IDS = new HashSet<Integer>();
     private static final WeakHashMap<Object, Integer> RESERVED_POTION_SLOTS_17 =
             new WeakHashMap<Object, Integer>();
+    private static final Object NULL_LOADER_KEY = new Object();
     private static final Map<Object, Object> STAGED_DEFAULT_ATTRIBUTES =
             new LinkedHashMap<Object, Object>();
+    private static final WeakHashMap<Object, Set<String>> PATCHED_AWAITING_CLINIT =
+            new WeakHashMap<Object, Set<String>>();
+    private static final Set<String> PATCHED_DIRECT_NAMES_AWAITING_CLINIT =
+            new HashSet<String>();
+    private static final Map<Object, DeferredEntityAttributes> PENDING_DEFERRED_ATTRIBUTES =
+            new LinkedHashMap<Object, DeferredEntityAttributes>();
+    private static volatile boolean hasPendingDeferredAttributes;
     private static final Map<String, RegisteredEnchantment> REGISTERED_ENCHANTS_17_BY_ID =
             new LinkedHashMap<String, RegisteredEnchantment>();
     private static final Set<String> USED_PROXY_CLASS_NAMES_17 = new HashSet<String>();
@@ -778,7 +787,7 @@ public final class ProxyEntityFactory {
      * the {@code SUPPLIERS} map through bootstrap {@link MarrowBridge#wrapDefaultAttributes(Map)}
      * (delegating to {@link #wrapDefaultAttributes(Map)}) before storing the {@code static final}
      * field. Installs the bootstrap callback before returning and skips loaders that cannot resolve
-     * {@link MarrowBridge}.
+     * {@link MarrowBridge} or callbacks invoked after shutdown or cleanup replaced the wrapper.
      */
     public static ClassFileTransformer createDefaultAttributesTransformer(final SymbolTable sym) {
         Objects.requireNonNull(sym, "sym");
@@ -800,13 +809,26 @@ public final class ProxyEntityFactory {
                         || className == null || !targetInternal.equals(className) || classfileBuffer == null) {
                     return null;
                 }
+                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                    return null;
+                }
                 if (!isBridgeVisibleTo(loader)) {
                     recordDiag("PATCH_DEFAULT_ATTRS_NO_BRIDGE",
                             "Skipping DefaultAttributes patch: MarrowBridge not visible to loader " + loader, null);
                     return null;
                 }
-                ensureDefaultAttributesBridgeCallback();
-                return patchDefaultAttributesClass(classfileBuffer, targetInternal, suppliersName);
+                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                    return null;
+                }
+                byte[] patched = patchDefaultAttributesClass(classfileBuffer, targetInternal, suppliersName);
+                if (patched == null) {
+                    return null;
+                }
+                if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+                    return null;
+                }
+                recordPatchedAwaitingClinit(loader, targetInternal);
+                return patched;
             }
         };
     }
@@ -828,7 +850,13 @@ public final class ProxyEntityFactory {
             return null;
         }
         ensureDefaultAttributesBridgeCallback();
-        return patchDefaultAttributesClass(classBytes, targetInternal, suppliersEntry.name());
+        byte[] patched = patchDefaultAttributesClass(classBytes, targetInternal, suppliersEntry.name());
+        if (patched != null) {
+            synchronized (STATE_LOCK) {
+                PATCHED_DIRECT_NAMES_AWAITING_CLINIT.add(targetInternal);
+            }
+        }
+        return patched;
     }
 
     /**
@@ -865,6 +893,8 @@ public final class ProxyEntityFactory {
                 merged.put(e.getKey(), e.getValue());
             }
         }
+        String callerInternal = findClinitCallerInternalName();
+        List<DeferredEntityAttributes> deferredToBuild = null;
         synchronized (STATE_LOCK) {
             if (!STAGED_DEFAULT_ATTRIBUTES.isEmpty()) {
                 for (Map.Entry<Object, Object> e : STAGED_DEFAULT_ATTRIBUTES.entrySet()) {
@@ -874,8 +904,89 @@ public final class ProxyEntityFactory {
                 }
                 STAGED_DEFAULT_ATTRIBUTES.clear();
             }
+            if (!PENDING_DEFERRED_ATTRIBUTES.isEmpty()) {
+                deferredToBuild = drainDeferredMatchingLocked(callerInternal, true);
+            }
+            markDefaultAttributesWrappedLocked(callerInternal);
+            recomputeHasPendingDeferredLocked();
         }
-        return new LiveSupplierMap(merged);
+        if (deferredToBuild != null && !deferredToBuild.isEmpty()) {
+            List<DeferredEntityAttributes> retryLater = null;
+            for (int i = 0; i < deferredToBuild.size(); i++) {
+                DeferredEntityAttributes item = deferredToBuild.get(i);
+                if (merged.containsKey(item.entityType)) {
+                    continue;
+                }
+                DeferredBuildOutcome outcome = buildDeferredSupplier(item);
+                if (outcome.supplier != null) {
+                    merged.put(item.entityType, outcome.supplier);
+                } else if (outcome.retry) {
+                    item.awaitingExplicitFlush = true;
+                    if (retryLater == null) {
+                        retryLater = new ArrayList<DeferredEntityAttributes>(deferredToBuild.size() - i);
+                    }
+                    retryLater.add(item);
+                }
+            }
+            if (retryLater != null && !retryLater.isEmpty()) {
+                requeueDeferred(retryLater);
+            }
+        }
+        return new LiveSupplierMap(merged, callerInternal);
+    }
+
+    /**
+     * Builds and inserts any queued modern entity {@code AttributeSupplier} entries that were
+     * deferred during early bootstrap before {@code DefaultAttributes.<clinit>} ran or before
+     * {@code BuiltInRegistries.ATTRIBUTE} holders were bound.
+     *
+     * <p>Safe to call repeatedly; already-inserted entries are not overwritten and any entry whose
+     * attribute holders remain unbound stays queued for a later flush.
+     *
+     * @return the number of newly inserted {@code AttributeSupplier} entries
+     */
+    public static int flushPendingEntityAttributes() {
+        List<DeferredEntityAttributes> toBuild;
+        synchronized (STATE_LOCK) {
+            if (PENDING_DEFERRED_ATTRIBUTES.isEmpty()) {
+                hasPendingDeferredAttributes = false;
+                return 0;
+            }
+            toBuild = new ArrayList<DeferredEntityAttributes>(PENDING_DEFERRED_ATTRIBUTES.values());
+            PENDING_DEFERRED_ATTRIBUTES.clear();
+            hasPendingDeferredAttributes = false;
+        }
+        int flushed = 0;
+        List<DeferredEntityAttributes> retryLater = null;
+        for (int i = 0; i < toBuild.size(); i++) {
+            DeferredEntityAttributes item = toBuild.get(i);
+            item.awaitingExplicitFlush = false;
+            DeferredBuildOutcome outcome = buildDeferredSupplier(item);
+            if (outcome.supplier != null) {
+                Map<Object, Object> single = Collections.singletonMap(item.entityType, outcome.supplier);
+                MapPutResult putRes = putStaticMapEntries(
+                        item.suppliersField, single, "DefaultAttributes.SUPPLIERS");
+                if (putRes.ok) {
+                    flushed += putRes.added;
+                } else {
+                    item.awaitingExplicitFlush = true;
+                    if (retryLater == null) {
+                        retryLater = new ArrayList<DeferredEntityAttributes>();
+                    }
+                    retryLater.add(item);
+                }
+            } else if (outcome.retry) {
+                item.awaitingExplicitFlush = true;
+                if (retryLater == null) {
+                    retryLater = new ArrayList<DeferredEntityAttributes>();
+                }
+                retryLater.add(item);
+            }
+        }
+        if (retryLater != null && !retryLater.isEmpty()) {
+            requeueDeferred(retryLater);
+        }
+        return flushed;
     }
 
     /** Validates that a 1.7.10 {@code Potion} slot lies in {@code 24..31}. */
@@ -1080,7 +1191,15 @@ public final class ProxyEntityFactory {
                     "Skipping modern entity registration: ENTITY_TYPE registry or SUPPLIERS field absent", null);
             return EMPTY_ENTITIES;
         }
-        if (!canUpdateStaticMapField(suppliersField, "DefaultAttributes.SUPPLIERS")) {
+        // When DefaultAttributes was patched and has not run <clinit> yet (e.g. during
+        // BuiltInRegistries bootstrap before ATTRIBUTE holders are bound), avoid reading
+        // suppliersField or touching Attributes.* / Mob.createMobAttributes(), which would
+        // trigger DefaultAttributes.<clinit> prematurely and poison it with unbound-holder errors.
+        boolean deferAttributes;
+        synchronized (STATE_LOCK) {
+            deferAttributes = shouldDeferDefaultAttributesLocked(defaultAttrsCls, suppliersField);
+        }
+        if (!deferAttributes && !canUpdateStaticMapField(suppliersField, "DefaultAttributes.SUPPLIERS")) {
             return EMPTY_ENTITIES;
         }
 
@@ -1150,25 +1269,9 @@ public final class ProxyEntityFactory {
             recordDiag("REG_ENT_MISSING_ATTR_ADD",
                     "AttributeSupplier$Builder.add absent; custom mob stats will keep vanilla defaults", null);
         }
-        Class<?> attrsCls = mAttrAdd != null ? resolveOptionalClass(sym, effectiveLoader, MOJANG_ATTRIBUTES) : null;
-        Object attrMaxHp = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MAX_HEALTH") : null;
-        Object attrSpeed = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MOVEMENT_SPEED") : null;
-        Object attrDmg = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ATTACK_DAMAGE") : null;
-        Object attrArmor = attrsCls != null ? readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ARMOR") : null;
-        if (attrsCls != null) {
-            if (attrMaxHp == null) {
-                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.MAX_HEALTH absent in SymbolTable", null);
-            }
-            if (attrSpeed == null) {
-                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.MOVEMENT_SPEED absent in SymbolTable", null);
-            }
-            if (attrDmg == null) {
-                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.ATTACK_DAMAGE absent in SymbolTable", null);
-            }
-            if (attrArmor == null) {
-                recordDiag("REG_ENT_MISSING_ATTR", "Attributes.ARMOR absent in SymbolTable", null);
-            }
-        }
+        AttributeHolders attrHolders = (!deferAttributes && mAttrAdd != null)
+                ? resolveAttributeHolders(sym, effectiveLoader)
+                : AttributeHolders.EMPTY;
 
         List<PendingEntity> pending = new ArrayList<PendingEntity>(defs.size());
         Map<Object, Object> pendingAttrs = new LinkedHashMap<Object, Object>(defs.size());
@@ -1230,16 +1333,22 @@ public final class ProxyEntityFactory {
                     recordDiag("REG_ENT_BUILD_NULL", "Skipping entity " + normId + ": Builder.build returned null", null);
                     continue;
                 }
-                Object supplier = buildEntityAttributes(
-                        mCreateMobAttrs, mAttrBuild, mAttrAdd, attrMaxHp, attrSpeed, attrDmg, attrArmor, def);
-                if (supplier == null) {
-                    recordDiag("REG_ENT_ATTR_NULL",
-                            "Skipping entity " + normId + ": attribute supplier builder returned null", null);
-                    continue;
+                Object supplier = null;
+                if (!deferAttributes) {
+                    supplier = buildEntityAttributes(
+                            mCreateMobAttrs, mAttrBuild, mAttrAdd,
+                            attrHolders.maxHp, attrHolders.speed, attrHolders.dmg, attrHolders.armor, def);
+                    if (supplier == null) {
+                        recordDiag("REG_ENT_ATTR_NULL",
+                                "Skipping entity " + normId + ": attribute supplier builder returned null", null);
+                        continue;
+                    }
                 }
                 Object registered = regTarget.register(idObj, resKey, built);
                 Object finalType = registered != null ? registered : built;
-                pendingAttrs.put(finalType, supplier);
+                if (supplier != null) {
+                    pendingAttrs.put(finalType, supplier);
+                }
                 pending.add(new PendingEntity(def, normId, finalType, proxyMobCls, true));
             } catch (InvocationTargetException e) {
                 rethrowIfError(e.getCause());
@@ -1252,11 +1361,64 @@ public final class ProxyEntityFactory {
         if (pending.isEmpty()) {
             return EMPTY_ENTITIES;
         }
-        MapPutResult putRes = putStaticMapEntries(suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
-        if (!putRes.ok) {
-            recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
-                    "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
-            return EMPTY_ENTITIES;
+        if (deferAttributes) {
+            String defaultAttrsInternal = defaultAttrsCls.getName().replace('.', '/');
+            List<DeferredEntityAttributes> deferred =
+                    new ArrayList<DeferredEntityAttributes>(pending.size());
+            for (int i = 0; i < pending.size(); i++) {
+                PendingEntity pe = pending.get(i);
+                deferred.add(new DeferredEntityAttributes(
+                        pe.entityType, pe.def, pe.id, defaultAttrsInternal, suppliersField,
+                        sym, effectiveLoader, mCreateMobAttrs, mAttrBuild, mAttrAdd));
+            }
+            boolean queued;
+            synchronized (STATE_LOCK) {
+                queued = shouldDeferDefaultAttributesLocked(defaultAttrsCls, suppliersField);
+                if (queued) {
+                    for (int i = 0; i < deferred.size(); i++) {
+                        DeferredEntityAttributes item = deferred.get(i);
+                        if (!PENDING_DEFERRED_ATTRIBUTES.containsKey(item.entityType)) {
+                            PENDING_DEFERRED_ATTRIBUTES.put(item.entityType, item);
+                        }
+                    }
+                    recomputeHasPendingDeferredLocked();
+                }
+            }
+            if (!queued) {
+                List<DeferredEntityAttributes> retryLater = null;
+                for (int i = 0; i < deferred.size(); i++) {
+                    DeferredEntityAttributes item = deferred.get(i);
+                    DeferredBuildOutcome outcome = buildDeferredSupplier(item);
+                    if (outcome.supplier != null) {
+                        pendingAttrs.put(item.entityType, outcome.supplier);
+                    } else if (outcome.retry) {
+                        item.awaitingExplicitFlush = true;
+                        if (retryLater == null) {
+                            retryLater = new ArrayList<DeferredEntityAttributes>();
+                        }
+                        retryLater.add(item);
+                    }
+                }
+                if (!pendingAttrs.isEmpty()) {
+                    MapPutResult putRes = putStaticMapEntries(
+                            suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
+                    if (!putRes.ok) {
+                        recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
+                                "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
+                        return EMPTY_ENTITIES;
+                    }
+                }
+                if (retryLater != null && !retryLater.isEmpty()) {
+                    requeueDeferred(retryLater);
+                }
+            }
+        } else {
+            MapPutResult putRes = putStaticMapEntries(suppliersField, pendingAttrs, "DefaultAttributes.SUPPLIERS");
+            if (!putRes.ok) {
+                recordDiag("REG_ENT_SUPPLIERS_UPDATE_FAIL",
+                        "Aborted entity publication: DefaultAttributes.SUPPLIERS could not be updated", null);
+                return EMPTY_ENTITIES;
+            }
         }
 
         RegisteredEntity[] out = new RegisteredEntity[pending.size()];
@@ -1672,6 +1834,10 @@ public final class ProxyEntityFactory {
             RESERVED_EFFECT_WIRE_IDS.clear();
             RESERVED_POTION_SLOTS_17.clear();
             STAGED_DEFAULT_ATTRIBUTES.clear();
+            PATCHED_AWAITING_CLINIT.clear();
+            PATCHED_DIRECT_NAMES_AWAITING_CLINIT.clear();
+            PENDING_DEFERRED_ATTRIBUTES.clear();
+            hasPendingDeferredAttributes = false;
             REGISTERED_ENCHANTS_17_BY_ID.clear();
             USED_PROXY_CLASS_NAMES_17.clear();
             PROXY_CLASS_CACHE.clear();
@@ -4007,6 +4173,277 @@ public final class ProxyEntityFactory {
         }
     }
 
+    private static final class AttributeHolders {
+        static final AttributeHolders EMPTY = new AttributeHolders(null, null, null, null);
+
+        final Object maxHp;
+        final Object speed;
+        final Object dmg;
+        final Object armor;
+
+        AttributeHolders(Object maxHp, Object speed, Object dmg, Object armor) {
+            this.maxHp = maxHp;
+            this.speed = speed;
+            this.dmg = dmg;
+            this.armor = armor;
+        }
+    }
+
+    private static final class DeferredEntityAttributes {
+        final Object entityType;
+        final EntityDef def;
+        final String normId;
+        final String defaultAttrsInternal;
+        final Field suppliersField;
+        final SymbolTable sym;
+        final ClassLoader loader;
+        final Method mCreateMobAttrs;
+        final Method mAttrBuild;
+        final Method mAttrAdd;
+        boolean awaitingExplicitFlush;
+        boolean diagRecorded;
+
+        DeferredEntityAttributes(
+                Object entityType,
+                EntityDef def,
+                String normId,
+                String defaultAttrsInternal,
+                Field suppliersField,
+                SymbolTable sym,
+                ClassLoader loader,
+                Method mCreateMobAttrs,
+                Method mAttrBuild,
+                Method mAttrAdd) {
+            this.entityType = entityType;
+            this.def = def;
+            this.normId = normId;
+            this.defaultAttrsInternal = defaultAttrsInternal;
+            this.suppliersField = suppliersField;
+            this.sym = sym;
+            this.loader = loader;
+            this.mCreateMobAttrs = mCreateMobAttrs;
+            this.mAttrBuild = mAttrBuild;
+            this.mAttrAdd = mAttrAdd;
+        }
+    }
+
+    private static final class DeferredBuildOutcome {
+        static final DeferredBuildOutcome NULL_RESULT = new DeferredBuildOutcome(null, false);
+        static final DeferredBuildOutcome RETRY = new DeferredBuildOutcome(null, true);
+
+        final Object supplier;
+        final boolean retry;
+
+        DeferredBuildOutcome(Object supplier, boolean retry) {
+            this.supplier = supplier;
+            this.retry = retry;
+        }
+    }
+
+    private static AttributeHolders resolveAttributeHolders(SymbolTable sym, ClassLoader loader) {
+        Class<?> attrsCls = resolveOptionalClass(sym, loader, MOJANG_ATTRIBUTES);
+        if (attrsCls == null) {
+            return AttributeHolders.EMPTY;
+        }
+        Object attrMaxHp = readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MAX_HEALTH");
+        Object attrSpeed = readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "MOVEMENT_SPEED");
+        Object attrDmg = readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ATTACK_DAMAGE");
+        Object attrArmor = readOptionalStaticField(sym, attrsCls, MOJANG_ATTRIBUTES, "ARMOR");
+        if (attrMaxHp == null) {
+            recordDiag("REG_ENT_MISSING_ATTR", "Attributes.MAX_HEALTH absent in SymbolTable", null);
+        }
+        if (attrSpeed == null) {
+            recordDiag("REG_ENT_MISSING_ATTR", "Attributes.MOVEMENT_SPEED absent in SymbolTable", null);
+        }
+        if (attrDmg == null) {
+            recordDiag("REG_ENT_MISSING_ATTR", "Attributes.ATTACK_DAMAGE absent in SymbolTable", null);
+        }
+        if (attrArmor == null) {
+            recordDiag("REG_ENT_MISSING_ATTR", "Attributes.ARMOR absent in SymbolTable", null);
+        }
+        return new AttributeHolders(attrMaxHp, attrSpeed, attrDmg, attrArmor);
+    }
+
+    private static DeferredBuildOutcome buildDeferredSupplier(DeferredEntityAttributes item) {
+        try {
+            AttributeHolders holders = item.mAttrAdd != null
+                    ? resolveAttributeHolders(item.sym, item.loader)
+                    : AttributeHolders.EMPTY;
+            Object supplier = buildEntityAttributes(
+                    item.mCreateMobAttrs, item.mAttrBuild, item.mAttrAdd,
+                    holders.maxHp, holders.speed, holders.dmg, holders.armor, item.def);
+            if (supplier == null) {
+                recordDiag("REG_ENT_ATTR_NULL",
+                        "Skipping entity " + item.normId + ": attribute supplier builder returned null", null);
+                return DeferredBuildOutcome.NULL_RESULT;
+            }
+            return new DeferredBuildOutcome(supplier, false);
+        } catch (InvocationTargetException e) {
+            rethrowIfError(e.getCause());
+            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            if (!item.diagRecorded) {
+                item.diagRecorded = true;
+                recordDiag("REG_ENT_DEFERRED_ATTR_FAIL",
+                        "Deferred attribute build failed for " + item.normId, cause);
+            }
+            return DeferredBuildOutcome.RETRY;
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            if (!item.diagRecorded) {
+                item.diagRecorded = true;
+                recordDiag("REG_ENT_DEFERRED_ATTR_FAIL",
+                        "Deferred attribute build failed for " + item.normId, e);
+            }
+            return DeferredBuildOutcome.RETRY;
+        }
+    }
+
+    private static Object loaderKey(ClassLoader loader) {
+        return loader != null ? loader : NULL_LOADER_KEY;
+    }
+
+    private static void recordPatchedAwaitingClinit(ClassLoader loader, String internalName) {
+        if (internalName == null || internalName.isEmpty()) {
+            return;
+        }
+        synchronized (STATE_LOCK) {
+            Object key = loaderKey(loader);
+            Set<String> names = PATCHED_AWAITING_CLINIT.get(key);
+            if (names == null) {
+                names = new HashSet<String>();
+                PATCHED_AWAITING_CLINIT.put(key, names);
+            }
+            names.add(internalName);
+        }
+    }
+
+    private static boolean shouldDeferDefaultAttributesLocked(
+            Class<?> defaultAttrsCls, Field suppliersField) {
+        if (MarrowBridge.defaultAttributesWrapper != DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER) {
+            return false;
+        }
+        String internal = defaultAttrsCls.getName().replace('.', '/');
+        Set<String> names = PATCHED_AWAITING_CLINIT.get(loaderKey(defaultAttrsCls.getClassLoader()));
+        if (names != null && names.contains(internal)) {
+            return true;
+        }
+        return Modifier.isFinal(suppliersField.getModifiers())
+                && PATCHED_DIRECT_NAMES_AWAITING_CLINIT.contains(internal);
+    }
+
+    private static void markDefaultAttributesWrappedLocked(String callerInternal) {
+        if (callerInternal == null) {
+            PATCHED_AWAITING_CLINIT.clear();
+            PATCHED_DIRECT_NAMES_AWAITING_CLINIT.clear();
+            return;
+        }
+        PATCHED_DIRECT_NAMES_AWAITING_CLINIT.remove(callerInternal);
+        Iterator<Map.Entry<Object, Set<String>>> it = PATCHED_AWAITING_CLINIT.entrySet().iterator();
+        while (it.hasNext()) {
+            Set<String> names = it.next().getValue();
+            names.remove(callerInternal);
+            if (names.isEmpty()) {
+                it.remove();
+            }
+        }
+    }
+
+    private static List<DeferredEntityAttributes> drainDeferredMatchingLocked(
+            String callerInternal, boolean includeAwaitingExplicit) {
+        List<DeferredEntityAttributes> out = null;
+        Iterator<Map.Entry<Object, DeferredEntityAttributes>> it =
+                PENDING_DEFERRED_ATTRIBUTES.entrySet().iterator();
+        while (it.hasNext()) {
+            DeferredEntityAttributes item = it.next().getValue();
+            if (!includeAwaitingExplicit && item.awaitingExplicitFlush) {
+                continue;
+            }
+            if (callerInternal != null && !callerInternal.equals(item.defaultAttrsInternal)) {
+                continue;
+            }
+            if (out == null) {
+                out = new ArrayList<DeferredEntityAttributes>();
+            }
+            out.add(item);
+            it.remove();
+        }
+        return out;
+    }
+
+    private static void requeueDeferred(List<DeferredEntityAttributes> items) {
+        synchronized (STATE_LOCK) {
+            for (int i = 0; i < items.size(); i++) {
+                DeferredEntityAttributes item = items.get(i);
+                if (!PENDING_DEFERRED_ATTRIBUTES.containsKey(item.entityType)) {
+                    PENDING_DEFERRED_ATTRIBUTES.put(item.entityType, item);
+                }
+            }
+            recomputeHasPendingDeferredLocked();
+        }
+    }
+
+    private static void recomputeHasPendingDeferredLocked() {
+        for (DeferredEntityAttributes item : PENDING_DEFERRED_ATTRIBUTES.values()) {
+            if (!item.awaitingExplicitFlush) {
+                hasPendingDeferredAttributes = true;
+                return;
+            }
+        }
+        hasPendingDeferredAttributes = false;
+    }
+
+    private static String findClinitCallerInternalName() {
+        StackTraceElement[] trace = Thread.currentThread().getStackTrace();
+        String self = ProxyEntityFactory.class.getName();
+        String bridge = MarrowBridge.class.getName();
+        for (int i = 0; i < trace.length; i++) {
+            StackTraceElement el = trace[i];
+            String cls = el.getClassName();
+            if ("java.lang.Thread".equals(cls)
+                    || cls.equals(self) || cls.startsWith(self + "$")
+                    || cls.equals(bridge) || cls.startsWith(bridge + "$")) {
+                continue;
+            }
+            return "<clinit>".equals(el.getMethodName()) ? cls.replace('.', '/') : null;
+        }
+        return null;
+    }
+
+    private static void flushPendingIntoLiveMap(LiveSupplierMap target) {
+        List<DeferredEntityAttributes> toBuild;
+        synchronized (STATE_LOCK) {
+            if (PENDING_DEFERRED_ATTRIBUTES.isEmpty()) {
+                hasPendingDeferredAttributes = false;
+                return;
+            }
+            toBuild = drainDeferredMatchingLocked(target.ownerInternalName, false);
+            recomputeHasPendingDeferredLocked();
+        }
+        if (toBuild == null || toBuild.isEmpty()) {
+            return;
+        }
+        Map<Object, Object> built = new LinkedHashMap<Object, Object>(toBuild.size());
+        List<DeferredEntityAttributes> retryLater = null;
+        for (int i = 0; i < toBuild.size(); i++) {
+            DeferredEntityAttributes item = toBuild.get(i);
+            DeferredBuildOutcome outcome = buildDeferredSupplier(item);
+            if (outcome.supplier != null) {
+                built.put(item.entityType, outcome.supplier);
+            } else if (outcome.retry) {
+                item.awaitingExplicitFlush = true;
+                if (retryLater == null) {
+                    retryLater = new ArrayList<DeferredEntityAttributes>();
+                }
+                retryLater.add(item);
+            }
+        }
+        if (!built.isEmpty()) {
+            target.mergeIfAbsent(built);
+        }
+        if (retryLater != null && !retryLater.isEmpty()) {
+            requeueDeferred(retryLater);
+        }
+    }
+
     private static void ensureDefaultAttributesBridgeCallback() {
         MarrowBridge.setDefaultAttributesWrapper(DEFAULT_ATTRIBUTES_BRIDGE_WRAPPER);
     }
@@ -4105,56 +4542,65 @@ public final class ProxyEntityFactory {
      * {@code static final} field never hides suppliers added later.
      */
     private static final class LiveSupplierMap extends AbstractMap<Object, Object> {
+        final String ownerInternalName;
         private final Object writeLock = new Object();
         private volatile Map<Object, Object> snapshot;
 
-        LiveSupplierMap(Map<Object, Object> initial) {
+        LiveSupplierMap(Map<Object, Object> initial, String ownerInternalName) {
+            this.ownerInternalName = ownerInternalName;
             this.snapshot = Collections.unmodifiableMap(initial);
+        }
+
+        private Map<Object, Object> currentSnapshot() {
+            if (hasPendingDeferredAttributes) {
+                flushPendingIntoLiveMap(this);
+            }
+            return snapshot;
         }
 
         @Override
         public Object get(Object key) {
-            return snapshot.get(key);
+            return currentSnapshot().get(key);
         }
 
         @Override
         public Object getOrDefault(Object key, Object defaultValue) {
-            return snapshot.getOrDefault(key, defaultValue);
+            return currentSnapshot().getOrDefault(key, defaultValue);
         }
 
         @Override
         public boolean containsKey(Object key) {
-            return snapshot.containsKey(key);
+            return currentSnapshot().containsKey(key);
         }
 
         @Override
         public boolean containsValue(Object value) {
-            return snapshot.containsValue(value);
+            return currentSnapshot().containsValue(value);
         }
 
         @Override
         public int size() {
-            return snapshot.size();
+            return currentSnapshot().size();
         }
 
         @Override
         public boolean isEmpty() {
-            return snapshot.isEmpty();
+            return currentSnapshot().isEmpty();
         }
 
         @Override
         public Set<Entry<Object, Object>> entrySet() {
-            return snapshot.entrySet();
+            return currentSnapshot().entrySet();
         }
 
         @Override
         public Set<Object> keySet() {
-            return snapshot.keySet();
+            return currentSnapshot().keySet();
         }
 
         @Override
         public Collection<Object> values() {
-            return snapshot.values();
+            return currentSnapshot().values();
         }
 
         @Override
