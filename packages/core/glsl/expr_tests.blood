@@ -1,0 +1,915 @@
+namespace glsl
+
+// Unit and integration tests for `expr.blood`: OptiFine/Iris custom uniform and
+// variable expression parser, bytecode compiler, dependency sorter, cycle
+// detector, `@budget(max_heap_allocs: 0)` stack-VM evaluator, and real-world
+// shaderpack expression samples (`MakeUp-UltraFast`, `BSL`, `Complementary`,
+// and `Bliss`).
+
+/// Returns `true` when `a` and `b` are both finite and within `eps`.
+priv fn te_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+/// Parses `src` and asserts success, returning the compiled program.
+priv fn te_must_parse(src: str) -> CustomUniformProgram {
+    match parse_custom_uniform_props(src) {
+        .Ok(p) => move p,
+        .Err(_) => {
+            assert false
+            CustomUniformProgram {
+                ops: Vec.new<ExprOp>(),
+                consts: Vec.new<f32>(),
+                uniforms: Vec.new<CustomUniformMeta>(),
+                uniform_slots: Vec.new<u32>(),
+                decl_count: 0u32,
+                smooth_count: 0u32,
+                max_stack: 0u32,
+            }
+        },
+    }
+}
+
+/// Parses `src`, evaluates one frame against `b`, and returns the populated state.
+priv fn te_eval_once(src: str, b: ExprBuiltins) -> CustomUniformState {
+    let prog: CustomUniformProgram = te_must_parse(src)
+    let st: CustomUniformState = CustomUniformState.new(prog)
+    eval_custom_uniforms(prog, mut st, b)
+    move st
+}
+
+/// Looks up scalar uniform `name` in `st` and asserts it exists.
+priv fn te_get(st: CustomUniformState, name: str) -> EvaluatedUniform {
+    match CustomUniformState.find(st, name) {
+        .Some(u) => u,
+        .None => {
+            assert false
+            EvaluatedUniform { name_hash: 0u64, kind: .Float, value: [0.0f32, 0.0f32, 0.0f32, 0.0f32] }
+        },
+    }
+}
+
+/// Asserts that parsing `src` fails with `ExprError.Syntax`.
+priv fn te_expect_syntax(src: str) {
+    match parse_custom_uniform_props(src) {
+        .Err(.Syntax { .. }) => (),
+        _ => assert false,
+    }
+}
+
+/// Asserts that parsing `src` fails with `ExprError.WrongArity`.
+priv fn te_expect_arity(src: str) {
+    match parse_custom_uniform_props(src) {
+        .Err(.WrongArity { .. }) => (),
+        _ => assert false,
+    }
+}
+
+/// Asserts that parsing `src` fails with `ExprError.InvalidSwizzle`.
+priv fn te_expect_swizzle(src: str) {
+    match parse_custom_uniform_props(src) {
+        .Err(.InvalidSwizzle { .. }) => (),
+        _ => assert false,
+    }
+}
+
+/// Zero-allocation budget probe exercising repeated `eval_custom_uniforms` calls.
+@budget(max_heap_allocs: 0)
+priv fn te_eval_zero_alloc_loop(
+    prog: CustomUniformProgram,
+    mut st: CustomUniformState,
+    b: ExprBuiltins,
+) -> f32 {
+    let i: u32 = 0u32
+    while i < 16u32 {
+        eval_custom_uniforms(prog, mut st, b)
+        i += 1u32
+    }
+    if st.outputs.len() > 0u64 { st.outputs[0u64].value[0u64] } else { 0.0f32 }
+}
+
+test "empty properties, comments, unrelated keys, and mismatched state" {
+    let prog: CustomUniformProgram = te_must_parse("# header comment\n! alt comment\nclouds = fast\nsun = true\n")
+    assert prog.ops.len() == 0u64
+    assert prog.uniforms.len() == 0u64
+    assert prog.decl_count == 0u32
+    assert prog.smooth_count == 0u32
+    assert prog.max_stack == 0u32
+    let st: CustomUniformState = prog.new_state()
+    let b: ExprBuiltins = ExprBuiltins.defaults()
+    eval_custom_uniforms(prog, mut st, b)
+    assert st.outputs.len() == 0u64
+
+    // Evaluating a non-empty program against an undersized state must return safely without trapping.
+    let p2: CustomUniformProgram = te_must_parse("uniform.float.a = smooth(viewWidth, 1.0, 1.0) + 2.0\n")
+    eval_custom_uniforms(p2, mut st, b)
+    assert st.outputs.len() == 0u64
+}
+
+test "literals, types, coercion, hashes, and operator precedence" {
+    let src: str = """
+        uniform.float.prec = 1 + 2 * 3 - 4 / 2
+        uniform.float.paren = (1 + 2) * (3 + 4)
+        uniform.float.unary = -(-5) + +3 - 2
+        uniform.float.rem_pos = 17 % 5
+        uniform.float.rem_neg = -7 % 4
+        uniform.float.hex = 0x10 + 0XFFu
+        uniform.float.sci = 1.5e2 + 2.e1 + .5 + 2.5f + 2.
+        uniform.float.huge = 1000000000000000000
+        uniform.float.pi_val = pi
+        uniform.int.trunc_pos = 3.9
+        uniform.int.trunc_neg = -3.9
+        uniform.bool.bt = true
+        uniform.bool.bf = false
+        uniform.bool.bn1 = !false
+        uniform.bool.bn2 = !5
+        uniform.bool.bn3 = !0.0
+        uniform.bool.cmp_eq = 4 == 4.0
+        uniform.bool.cmp_ne = 4 != 5
+        uniform.bool.cmp_lt = 2 < 3
+        uniform.bool.cmp_le = 3 <= 3
+        uniform.bool.cmp_gt = 5 > 2
+        uniform.bool.cmp_ge = 5 >= 6
+        uniform.bool.log_and = (2 > 1) && (3 < 4) && 7
+        uniform.bool.log_and_f = (2 > 1) && false && true
+        uniform.bool.log_or = false || (1 == 2) || 9
+        uniform.bool.log_or_f = false || (1 == 2)
+        uniform.vec2.splat2 = 3.0
+        uniform.vec3.splat3 = 4.0
+        uniform.vec4.splat4 = 5.0
+    """
+    let prog: CustomUniformProgram = te_must_parse(src)
+    let st: CustomUniformState = prog.new_state()
+    eval_custom_uniforms(prog, mut st, ExprBuiltins.defaults())
+
+    let prec: EvaluatedUniform = te_get(st, "prec")
+    let (ph, pk, pv): (u64, ExprKind, [f32; 4]) = EvaluatedUniform.as_tuple(prec)
+    assert ph == custom_uniform_hash("prec")
+    assert pk == .Float
+    assert pk.to_uniform_type() == .Float
+    assert te_near(pv[0u64], 5.0f32, 1e-5f32)
+    assert te_near(te_get(st, "paren").value[0u64], 21.0f32, 1e-5f32)
+    assert te_near(te_get(st, "unary").value[0u64], 6.0f32, 1e-5f32)
+    assert te_near(te_get(st, "rem_pos").value[0u64], 2.0f32, 1e-5f32)
+    assert te_near(te_get(st, "rem_neg").value[0u64], -3.0f32, 1e-5f32)
+    assert te_near(te_get(st, "hex").value[0u64], 271.0f32, 1e-5f32)
+    assert te_near(te_get(st, "sci").value[0u64], 175.0f32, 1e-4f32)
+    assert te_get(st, "huge").value[0u64] > 1e17f32
+    assert te_near(te_get(st, "pi_val").value[0u64], std.f32.PI, 1e-6f32)
+
+    let tp: EvaluatedUniform = te_get(st, "trunc_pos")
+    assert tp.kind == .Int
+    assert te_near(tp.value[0u64], 3.0f32, 1e-6f32)
+    assert te_near(te_get(st, "trunc_neg").value[0u64], -3.0f32, 1e-6f32)
+
+    assert te_get(st, "bt").kind == .Bool && te_get(st, "bt").value[0u64] == 1.0f32
+    assert te_get(st, "bf").value[0u64] == 0.0f32
+    assert te_get(st, "bn1").value[0u64] == 1.0f32
+    assert te_get(st, "bn2").value[0u64] == 0.0f32
+    assert te_get(st, "bn3").value[0u64] == 1.0f32
+    assert te_get(st, "cmp_eq").value[0u64] == 1.0f32
+    assert te_get(st, "cmp_ne").value[0u64] == 1.0f32
+    assert te_get(st, "cmp_lt").value[0u64] == 1.0f32
+    assert te_get(st, "cmp_le").value[0u64] == 1.0f32
+    assert te_get(st, "cmp_gt").value[0u64] == 1.0f32
+    assert te_get(st, "cmp_ge").value[0u64] == 0.0f32
+    assert te_get(st, "log_and").value[0u64] == 1.0f32
+    assert te_get(st, "log_and_f").value[0u64] == 0.0f32
+    assert te_get(st, "log_or").value[0u64] == 1.0f32
+    assert te_get(st, "log_or_f").value[0u64] == 0.0f32
+
+    let s2: [f32; 4] = te_get(st, "splat2").value
+    assert s2[0u64] == 3.0f32 && s2[1u64] == 3.0f32 && s2[2u64] == 0.0f32
+    let s3: [f32; 4] = te_get(st, "splat3").value
+    assert s3[0u64] == 4.0f32 && s3[1u64] == 4.0f32 && s3[2u64] == 4.0f32 && s3[3u64] == 0.0f32
+    let s4: [f32; 4] = te_get(st, "splat4").value
+    assert s4[0u64] == 5.0f32 && s4[1u64] == 5.0f32 && s4[2u64] == 5.0f32 && s4[3u64] == 5.0f32
+    assert prog.find_uniform_index("splat4") is .Some(_)
+    assert prog.find_uniform_index("missing") is .None
+}
+
+test "vectors, constructors, swizzles, matrix selectors, and componentwise trig" {
+    let src: str = """
+        uniform.vec2.v2 = vec2(2.0, 3.0)
+        uniform.vec2.v2s = vec2(7.0)
+        uniform.vec2.v2t = vec2(vec3(9.0, 8.0, 7.0))
+        uniform.vec3.v3a = vec3(v2, 4.0)
+        uniform.vec3.v3b = vec3(1.0, v2)
+        uniform.vec4.v4a = vec4(v2, vec2(4.0, 5.0))
+        uniform.vec4.v4b = vec4(v3a, 6.0)
+        uniform.vec4.v4c = vec4(1.0, v2, 9.0)
+        uniform.float.sx = v4b.x
+        uniform.float.sy = v4b.y
+        uniform.float.sz = v4b.z
+        uniform.float.sw = v4b.w
+        uniform.float.sr = v4b.r
+        uniform.float.sg = v4b.g
+        uniform.float.sb = v4b.b
+        uniform.float.sa = v4b.a
+        uniform.vec2.sxy = v4b.xy
+        uniform.vec2.syx = v2.yx
+        uniform.vec3.sxyz = v4b.xyz
+        uniform.vec2.chain = v4b.xyz.zy
+        uniform.vec2.st = v4b.st
+        uniform.vec3.bc = vec3(1.0, 2.0, 3.0) * 2.0 + 1.0
+        uniform.vec3.svec = sin(vec3(0.0, pi * 0.5, pi))
+        uniform.vec3.cvec = cos(vec3(0.0, pi * 0.5, pi))
+        uniform.float.vlen = length(vec3(3.0, 4.0, 0.0))
+        uniform.float.vdot = dot(vec3(1.0, 2.0, 3.0), vec3(4.0, -5.0, 6.0))
+        uniform.vec3.vnorm = normalize(vec3(0.0, 3.0, 4.0))
+        uniform.vec3.vmix = mix(vec3(0.0, 10.0, 20.0), vec3(10.0, 20.0, 30.0), 0.25)
+        uniform.vec2.vlerp = lerp(vec2(1.0, 2.0), vec2(5.0, 10.0), vec2(0.5, 0.25))
+        uniform.bool.veq = vec2(1.0, 2.0) == vec2(1.0, 2.0)
+        uniform.bool.vne = vec2(1.0, 2.0) != vec2(1.0, 3.0)
+        uniform.float.m11 = gbufferProjection.1.1
+        uniform.float.m32 = gbufferModelViewInverse.3.2
+        uniform.vec2.mcol = shadowModelView.2.xy
+    """
+    let b: ExprBuiltins = ExprBuiltins.defaults()
+    b.gbufferProjection[5u64] = 1.73205f32
+    b.gbufferModelViewInverse[14u64] = -12.5f32
+    b.shadowModelView[8u64] = 0.25f32
+    b.shadowModelView[9u64] = 0.75f32
+    let st: CustomUniformState = te_eval_once(src, b)
+
+    assert te_get(st, "v2s").value[0u64] == 7.0f32 && te_get(st, "v2s").value[1u64] == 7.0f32
+    assert te_get(st, "v2t").value[0u64] == 9.0f32 && te_get(st, "v2t").value[1u64] == 8.0f32
+    let v3b: [f32; 4] = te_get(st, "v3b").value
+    assert v3b[0u64] == 1.0f32 && v3b[1u64] == 2.0f32 && v3b[2u64] == 3.0f32
+    let v4c: [f32; 4] = te_get(st, "v4c").value
+    assert v4c[0u64] == 1.0f32 && v4c[1u64] == 2.0f32 && v4c[2u64] == 3.0f32 && v4c[3u64] == 9.0f32
+    assert te_get(st, "sx").value[0u64] == 2.0f32 && te_get(st, "sr").value[0u64] == 2.0f32
+    assert te_get(st, "sy").value[0u64] == 3.0f32 && te_get(st, "sg").value[0u64] == 3.0f32
+    assert te_get(st, "sz").value[0u64] == 4.0f32 && te_get(st, "sb").value[0u64] == 4.0f32
+    assert te_get(st, "sw").value[0u64] == 6.0f32 && te_get(st, "sa").value[0u64] == 6.0f32
+    assert te_get(st, "syx").value[0u64] == 3.0f32 && te_get(st, "syx").value[1u64] == 2.0f32
+    assert te_get(st, "chain").value[0u64] == 4.0f32 && te_get(st, "chain").value[1u64] == 3.0f32
+    assert te_get(st, "st").value[0u64] == 2.0f32 && te_get(st, "st").value[1u64] == 3.0f32
+    let bc: [f32; 4] = te_get(st, "bc").value
+    assert bc[0u64] == 3.0f32 && bc[1u64] == 5.0f32 && bc[2u64] == 7.0f32
+    let sv: [f32; 4] = te_get(st, "svec").value
+    assert te_near(sv[0u64], 0.0f32, 1e-5f32) && te_near(sv[1u64], 1.0f32, 1e-5f32) && te_near(sv[2u64], 0.0f32, 1e-5f32)
+    let cv: [f32; 4] = te_get(st, "cvec").value
+    assert te_near(cv[0u64], 1.0f32, 1e-5f32) && te_near(cv[1u64], 0.0f32, 1e-5f32) && te_near(cv[2u64], -1.0f32, 1e-5f32)
+    assert te_near(te_get(st, "vlen").value[0u64], 5.0f32, 1e-5f32)
+    assert te_near(te_get(st, "vdot").value[0u64], 12.0f32, 1e-5f32)
+    let vn: [f32; 4] = te_get(st, "vnorm").value
+    assert te_near(vn[0u64], 0.0f32, 1e-5f32) && te_near(vn[1u64], 0.6f32, 1e-5f32) && te_near(vn[2u64], 0.8f32, 1e-5f32)
+    let vm: [f32; 4] = te_get(st, "vmix").value
+    assert te_near(vm[0u64], 2.5f32, 1e-5f32) && te_near(vm[1u64], 12.5f32, 1e-5f32) && te_near(vm[2u64], 22.5f32, 1e-5f32)
+    let vl: [f32; 4] = te_get(st, "vlerp").value
+    assert te_near(vl[0u64], 3.0f32, 1e-5f32) && te_near(vl[1u64], 4.0f32, 1e-5f32)
+    assert te_get(st, "veq").value[0u64] == 1.0f32
+    assert te_get(st, "vne").value[0u64] == 1.0f32
+    assert te_near(te_get(st, "m11").value[0u64], 1.73205f32, 1e-5f32)
+    assert te_near(te_get(st, "m32").value[0u64], -12.5f32, 1e-5f32)
+    assert te_near(te_get(st, "mcol").value[0u64], 0.25f32, 1e-5f32)
+    assert te_near(te_get(st, "mcol").value[1u64], 0.75f32, 1e-5f32)
+}
+
+test "all math, logic, and control-flow functions" {
+    let src: str = """
+        uniform.float.f_min = min(5.0, -2.0, 9.0, 1.0)
+        uniform.float.f_max = max(5.0, -2.0, 9.0, 1.0)
+        uniform.float.f_clamp_lo = clamp(-3.0, 0.0, 1.0)
+        uniform.float.f_clamp_mid = clamp(0.4, 0.0, 1.0)
+        uniform.float.f_clamp_hi = clamp(5.0, 0.0, 1.0)
+        uniform.float.f_abs = abs(-4.25)
+        uniform.float.f_floor = floor(-1.2)
+        uniform.float.f_ceil = ceil(-1.8)
+        uniform.float.f_exp = exp(0.0)
+        uniform.float.f_exp2 = exp2(3.0)
+        uniform.float.f_frac = frac(2.75)
+        uniform.float.f_frac_neg = fract(-0.25)
+        uniform.float.f_log = log(exp(2.0))
+        uniform.float.f_log2 = log2(8.0)
+        uniform.float.f_log10 = log10(1000.0)
+        uniform.float.f_pow = pow(2.0, 5.0)
+        uniform.float.f_round = round(2.6)
+        uniform.float.f_trunc = trunc(-2.9)
+        uniform.float.f_sig_p = signum(7.0)
+        uniform.float.f_sig_n = sign(-7.0)
+        uniform.float.f_sig_z = signum(0.0)
+        uniform.float.f_sqrt = sqrt(9.0)
+        uniform.float.f_fmod = fmod(-1.0, 4.0)
+        uniform.float.f_sin = sin(pi * 0.5)
+        uniform.float.f_cos = cos(pi)
+        uniform.float.f_asin = asin(0.5)
+        uniform.float.f_acos = acos(0.5)
+        uniform.float.f_tan = tan(pi * 0.25)
+        uniform.float.f_atan = atan(1.0)
+        uniform.float.f_atan2 = atan2(1.0, 1.0)
+        uniform.float.f_torad = torad(180.0)
+        uniform.float.f_todeg = todeg(pi * 0.5)
+        uniform.float.f_if3 = if(2 > 1, 10.0, 20.0)
+        uniform.float.f_if5 = if(false, 1.0, true, 2.0, 3.0)
+        uniform.float.f_if_else = if(false, 1.0, false, 2.0, 99.0)
+        uniform.vec2.f_if_vec = if(true, vec2(1.0, 2.0), vec2(3.0, 4.0))
+        uniform.bool.f_not = not(false)
+        uniform.bool.f_and = and(true, 1, 2 < 3)
+        uniform.bool.f_and_f = and(true, 0, true)
+        uniform.bool.f_or = or(false, 0, 5)
+        uniform.bool.f_or_f = or(false, 0, false)
+        uniform.bool.f_btw_y = between(5.0, 1.0, 5.0)
+        uniform.bool.f_btw_n = between(5.1, 1.0, 5.0)
+        uniform.bool.f_eq_y = equals(1.005, 1.0, 0.01)
+        uniform.bool.f_eq_n = equals(1.05, 1.0, 0.01)
+        uniform.bool.f_in_y = in(7, 1, 3, 5, 7, 9)
+        uniform.bool.f_in_n = in(4, 1, 3, 5, 7, 9)
+    """
+    let st: CustomUniformState = te_eval_once(src, ExprBuiltins.defaults())
+
+    assert te_near(te_get(st, "f_min").value[0u64], -2.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_max").value[0u64], 9.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_clamp_lo").value[0u64], 0.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_clamp_mid").value[0u64], 0.4f32, 1e-5f32)
+    assert te_near(te_get(st, "f_clamp_hi").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_abs").value[0u64], 4.25f32, 1e-5f32)
+    assert te_near(te_get(st, "f_floor").value[0u64], -2.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_ceil").value[0u64], -1.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_exp").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_exp2").value[0u64], 8.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_frac").value[0u64], 0.75f32, 1e-5f32)
+    assert te_near(te_get(st, "f_frac_neg").value[0u64], 0.75f32, 1e-5f32)
+    assert te_near(te_get(st, "f_log").value[0u64], 2.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_log2").value[0u64], 3.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_log10").value[0u64], 3.0f32, 1e-4f32)
+    assert te_near(te_get(st, "f_pow").value[0u64], 32.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_round").value[0u64], 3.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_trunc").value[0u64], -2.0f32, 1e-5f32)
+    assert te_get(st, "f_sig_p").value[0u64] == 1.0f32
+    assert te_get(st, "f_sig_n").value[0u64] == -1.0f32
+    assert te_get(st, "f_sig_z").value[0u64] == 0.0f32
+    assert te_near(te_get(st, "f_sqrt").value[0u64], 3.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_fmod").value[0u64], 3.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_sin").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_cos").value[0u64], -1.0f32, 1e-5f32)
+    assert te_near(te_get(st, "f_asin").value[0u64], std.f32.PI / 6.0f32, 1e-4f32)
+    assert te_near(te_get(st, "f_acos").value[0u64], std.f32.PI / 3.0f32, 1e-4f32)
+    assert te_near(te_get(st, "f_tan").value[0u64], 1.0f32, 1e-4f32)
+    assert te_near(te_get(st, "f_atan").value[0u64], std.f32.PI * 0.25f32, 1e-4f32)
+    assert te_near(te_get(st, "f_atan2").value[0u64], std.f32.PI * 0.25f32, 1e-4f32)
+    assert te_near(te_get(st, "f_torad").value[0u64], std.f32.PI, 1e-5f32)
+    assert te_near(te_get(st, "f_todeg").value[0u64], 90.0f32, 1e-4f32)
+    assert te_get(st, "f_if3").value[0u64] == 10.0f32
+    assert te_get(st, "f_if5").value[0u64] == 2.0f32
+    assert te_get(st, "f_if_else").value[0u64] == 99.0f32
+    assert te_get(st, "f_if_vec").value[0u64] == 1.0f32 && te_get(st, "f_if_vec").value[1u64] == 2.0f32
+    assert te_get(st, "f_not").value[0u64] == 1.0f32
+    assert te_get(st, "f_and").value[0u64] == 1.0f32
+    assert te_get(st, "f_and_f").value[0u64] == 0.0f32
+    assert te_get(st, "f_or").value[0u64] == 1.0f32
+    assert te_get(st, "f_or_f").value[0u64] == 0.0f32
+    assert te_get(st, "f_btw_y").value[0u64] == 1.0f32
+    assert te_get(st, "f_btw_n").value[0u64] == 0.0f32
+    assert te_get(st, "f_eq_y").value[0u64] == 1.0f32
+    assert te_get(st, "f_eq_n").value[0u64] == 0.0f32
+    assert te_get(st, "f_in_y").value[0u64] == 1.0f32
+    assert te_get(st, "f_in_n").value[0u64] == 0.0f32
+}
+
+test "smooth(x, 0.5, 1.0) convergence, 4-arg OptiFine IDs, and reset" {
+    let src: str = """
+        uniform.float.s3 = smooth(rainStrength, 0.5, 1.0)
+        uniform.float.s_snap = smooth(rainStrength, 0.0, 0.0)
+        uniform.float.s1 = smooth(rainStrength)
+        uniform.float.s2 = smooth(rainStrength, 0.25)
+        uniform.float.s4a = smooth(4, rainStrength, 0.5, 0.5)
+        uniform.float.s4b = smooth(4, blindness, 0.5, 0.5)
+        uniform.float.s_lazy = if(is_wet, smooth(rainStrength, 0.5, 0.5), -1.0)
+    """
+    let prog: CustomUniformProgram = te_must_parse(src)
+    assert prog.smooth_count == 7u32
+    let st: CustomUniformState = prog.new_state()
+    let b: ExprBuiltins = ExprBuiltins.defaults()
+    b.frameTime = 0.5f32
+    b.rainStrength = 0.0f32
+    b.blindness = 1.0f32
+    b.is_wet = false
+
+    // Frame 0: snap to initial targets; s4a and s4b share explicit ID 4 yet remain independent.
+    eval_custom_uniforms(prog, mut st, b)
+    assert te_near(te_get(st, "s3").value[0u64], 0.0f32, 1e-6f32)
+    assert te_near(te_get(st, "s4a").value[0u64], 0.0f32, 1e-6f32)
+    assert te_near(te_get(st, "s4b").value[0u64], 1.0f32, 1e-6f32)
+    assert te_near(te_get(st, "s_lazy").value[0u64], -1.0f32, 1e-6f32)
+
+    // Jump rainStrength to 1.0 with dt = 0.5, fadeUp = 0.5 -> 1 - exp(-1) ~= 0.63212.
+    b.rainStrength = 1.0f32
+    eval_custom_uniforms(prog, mut st, b)
+    let up1: f32 = te_get(st, "s3").value[0u64]
+    assert te_near(up1, 1.0f32 - std.f32.exp(-1.0f32), 1e-4f32)
+    assert te_near(te_get(st, "s_snap").value[0u64], 1.0f32, 1e-6f32)
+    assert te_near(te_get(st, "s1").value[0u64], 1.0f32 - std.f32.exp(-0.5f32), 1e-4f32)
+    assert te_near(te_get(st, "s2").value[0u64], 1.0f32 - std.f32.exp(-2.0f32), 1e-4f32)
+    assert te_near(te_get(st, "s4b").value[0u64], 1.0f32, 1e-6f32)
+
+    // dt = 0.0 leaves accumulator unchanged.
+    b.frameTime = 0.0f32
+    eval_custom_uniforms(prog, mut st, b)
+    assert te_near(te_get(st, "s3").value[0u64], up1, 1e-6f32)
+
+    // Converge toward 1.0 over 20 frames.
+    b.frameTime = 0.5f32
+    let k: u32 = 0u32
+    while k < 20u32 {
+        eval_custom_uniforms(prog, mut st, b)
+        k += 1u32
+    }
+    assert te_get(st, "s3").value[0u64] > 0.9999f32
+
+    // Drop to 0.0 with dt = 0.5, fadeDown = 1.0 -> falls slower than rise (exp(-0.5) ~= 0.60653).
+    b.rainStrength = 0.0f32
+    eval_custom_uniforms(prog, mut st, b)
+    let dn1: f32 = te_get(st, "s3").value[0u64]
+    assert te_near(dn1, std.f32.exp(-0.5f32), 1e-3f32)
+    assert (1.0f32 - dn1) < up1
+
+    // First entry into lazy `if` branch snaps directly to current rainStrength (0.0).
+    b.is_wet = true
+    eval_custom_uniforms(prog, mut st, b)
+    assert te_near(te_get(st, "s_lazy").value[0u64], 0.0f32, 1e-6f32)
+
+    // Reset causes next evaluation to snap directly to target 1.0.
+    CustomUniformState.reset(mut st)
+    b.rainStrength = 1.0f32
+    eval_custom_uniforms(prog, mut st, b)
+    assert te_near(te_get(st, "s3").value[0u64], 1.0f32, 1e-6f32)
+}
+
+test "division-by-zero and NaN/Inf safety" {
+    let src: str = """
+        uniform.float.d0 = 1.0 / 0.0
+        uniform.float.d00 = 0.0 / 0.0
+        uniform.float.m0 = 5.0 % 0.0
+        uniform.float.fm0 = fmod(5.0, 0.0)
+        uniform.float.sqn = sqrt(-4.0)
+        uniform.float.lgn = log(-1.0)
+        uniform.float.lg0 = log(0.0)
+        uniform.float.lg2n = log2(-2.0)
+        uniform.float.lg10n = log10(0.0)
+        uniform.float.pown = pow(-2.0, 0.5)
+        uniform.float.pow0n = pow(0.0, -1.0)
+        uniform.float.exp_ov = exp(1000.0)
+        uniform.float.asin_hi = asin(2.0)
+        uniform.float.acos_lo = acos(-2.0)
+        uniform.vec3.nzero = normalize(vec3(0.0, 0.0, 0.0))
+        uniform.float.bad_in = viewWidth + viewHeight
+    """
+    let b: ExprBuiltins = ExprBuiltins.defaults()
+    b.viewWidth = std.f32.NAN
+    b.viewHeight = std.f32.INFINITY
+    let st: CustomUniformState = te_eval_once(src, b)
+
+    let i: u64 = 0u64
+    while i < st.outputs.len() {
+        let v: [f32; 4] = st.outputs[i].value
+        assert std.f32.is_finite(v[0u64])
+        assert std.f32.is_finite(v[1u64])
+        assert std.f32.is_finite(v[2u64])
+        assert std.f32.is_finite(v[3u64])
+        i += 1u64
+    }
+    assert te_get(st, "d0").value[0u64] == 0.0f32
+    assert te_get(st, "d00").value[0u64] == 0.0f32
+    assert te_get(st, "m0").value[0u64] == 0.0f32
+    assert te_get(st, "fm0").value[0u64] == 0.0f32
+    assert te_get(st, "sqn").value[0u64] == 0.0f32
+    assert te_get(st, "lgn").value[0u64] == 0.0f32
+    assert te_get(st, "lg0").value[0u64] == 0.0f32
+    assert te_get(st, "pown").value[0u64] == 0.0f32
+    assert te_get(st, "pow0n").value[0u64] == 0.0f32
+    assert te_get(st, "exp_ov").value[0u64] == 0.0f32
+    assert te_near(te_get(st, "asin_hi").value[0u64], std.f32.PI * 0.5f32, 1e-4f32)
+    assert te_near(te_get(st, "acos_lo").value[0u64], std.f32.PI, 1e-4f32)
+    let nz: [f32; 4] = te_get(st, "nzero").value
+    assert nz[0u64] == 0.0f32 && nz[1u64] == 0.0f32 && nz[2u64] == 0.0f32
+    assert te_get(st, "bad_in").value[0u64] == 0.0f32
+}
+
+test "topological ordering, forward refs, line continuations, and cycle rejection" {
+    let dag: str = """
+        uniform.float.final_out = \\
+            mid_a + \\
+            mid_b
+        variable.float.mid_a = base * 2.0
+        uniform.float.mid_b = base + 5.0
+        variable.float.base = 3.0
+    """
+    let st: CustomUniformState = te_eval_once(dag, ExprBuiltins.defaults())
+    assert te_near(te_get(st, "final_out").value[0u64], 14.0f32, 1e-5f32)
+    assert te_near(te_get(st, "mid_b").value[0u64], 8.0f32, 1e-5f32)
+    assert CustomUniformState.find(st, "base") is .None
+
+    // Last-write-wins for duplicate names.
+    let dup: str = "uniform.float.x = 1.0\nuniform.float.x = 42.0\n"
+    let dup_st: CustomUniformState = te_eval_once(dup, ExprBuiltins.defaults())
+    assert dup_st.outputs.len() == 1u64
+    assert te_near(te_get(dup_st, "x").value[0u64], 42.0f32, 1e-5f32)
+
+    // Self-cycle.
+    match parse_custom_uniform_props("uniform.float.self = self + 1.0\n") {
+        .Err(.Cycle { name }) => assert name == "self",
+        _ => assert false,
+    }
+
+    // Two-node cycle.
+    match parse_custom_uniform_props("variable.float.a = b\nuniform.float.b = a\n") {
+        .Err(.Cycle { name }) => assert name == "a" || name == "b",
+        _ => assert false,
+    }
+
+    // Three-node cycle with an acyclic downstream node `tail` (must report a cycle member, not `tail`).
+    let cyc3: str = """
+        uniform.float.tail = x + 1.0
+        variable.float.x = y
+        variable.float.y = z
+        variable.float.z = x
+    """
+    match parse_custom_uniform_props(cyc3) {
+        .Err(.Cycle { name }) => assert name == "x" || name == "y" || name == "z",
+        _ => assert false,
+    }
+}
+
+test "all 53 built-in parameters and enum constants bind accurately" {
+    let src: str = """
+        uniform.float.sum_a = viewWidth + viewHeight + aspectRatio + frameTime + frameTimeCounter
+        uniform.float.sum_b = frameCounter + worldTime + worldDay + sunAngle + shadowAngle
+        uniform.float.sum_c = rainStrength + wetness + eyeBrightness.x + eyeBrightness.y + eyeBrightnessSmooth.x + eyeBrightnessSmooth.y
+        uniform.float.sum_d = nightVision + blindness + darknessFactor + isEyeInWater + near + far
+        uniform.float.sum_e = cameraPosition.x + previousCameraPosition.y + sunPosition.z + moonPosition.x + shadowLightPosition.y + upPosition.z
+        uniform.float.sum_f = moonPhase + biome + biome_category + biome_precipitation
+        uniform.float.sum_g = if(is_alive, 1, 0) + if(is_burning, 1, 0) + if(is_in_lava, 1, 0) + if(is_in_water, 1, 0) + if(is_invisible, 1, 0)
+        uniform.float.sum_h = if(is_on_ground, 1, 0) + if(is_riding, 1, 0) + if(is_sneaking, 1, 0) + if(is_sprinting, 1, 0) + if(is_wet, 1, 0)
+        uniform.float.sum_i = health + maxHealth + heldItemId + heldBlockLightValue + screenBrightness + renderStage
+        uniform.float.sum_j = if(isRightHanded, 1, 0) + playerMood + fogDensity + centerDepthSmooth + if(hideGUI, 1, 0) + if(firstPersonCamera, 1, 0) + if(isSpectator, 1, 0)
+        uniform.bool.consts_ok = (PPT_SNOW == 2) && (CAT_DESERT == 12) && (STAGE_SKY == 1) && (BIOME_DESERT == 2) && (BIOME_PALE_GARDEN == 186)
+        uniform.bool.mod_biome_miss = biome == BIOME_SULFUR_CAVES
+    """
+    let b: ExprBuiltins = ExprBuiltins.defaults()
+    b.viewWidth = 100.0f32
+    b.viewHeight = 50.0f32
+    b.aspectRatio = 2.0f32
+    b.frameTime = 0.5f32
+    b.frameTimeCounter = 1.5f32
+    b.frameCounter = 10i32
+    b.worldTime = 20i32
+    b.worldDay = 3i32
+    b.sunAngle = 0.25f32
+    b.shadowAngle = 0.75f32
+    b.rainStrength = 0.5f32
+    b.wetness = 0.25f32
+    b.eyeBrightness = [120i32, 240i32]
+    b.eyeBrightnessSmooth = [60i32, 180i32]
+    b.nightVision = 1.0f32
+    b.blindness = 2.0f32
+    b.darknessFactor = 3.0f32
+    b.isEyeInWater = 1i32
+    b.near = 0.5f32
+    b.far = 12.5f32
+    b.cameraPosition = [1.0f32, 0.0f32, 0.0f32]
+    b.previousCameraPosition = [0.0f32, 2.0f32, 0.0f32]
+    b.sunPosition = [0.0f32, 0.0f32, 3.0f32]
+    b.moonPosition = [4.0f32, 0.0f32, 0.0f32]
+    b.shadowLightPosition = [0.0f32, 5.0f32, 0.0f32]
+    b.upPosition = [0.0f32, 0.0f32, 6.0f32]
+    b.moonPhase = 4i32
+    b.biome = 2i32
+    b.biome_category = 12i32
+    b.biome_precipitation = 0i32
+    b.is_alive = true
+    b.is_burning = true
+    b.is_in_lava = false
+    b.is_in_water = true
+    b.is_invisible = false
+    b.is_on_ground = true
+    b.is_riding = false
+    b.is_sneaking = true
+    b.is_sprinting = false
+    b.is_wet = true
+    b.health = 15.0f32
+    b.maxHealth = 20.0f32
+    b.heldItemId = 5i32
+    b.heldBlockLightValue = 14i32
+    b.screenBrightness = 0.5f32
+    b.renderStage = 8i32
+    b.isRightHanded = true
+    b.playerMood = 0.25f32
+    b.fogDensity = 0.5f32
+    b.centerDepthSmooth = 0.25f32
+    b.hideGUI = true
+    b.firstPersonCamera = false
+    b.isSpectator = true
+
+    let st: CustomUniformState = te_eval_once(src, b)
+    assert te_near(te_get(st, "sum_a").value[0u64], 154.0f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_b").value[0u64], 34.0f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_c").value[0u64], 600.75f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_d").value[0u64], 20.0f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_e").value[0u64], 21.0f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_f").value[0u64], 18.0f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_g").value[0u64], 3.0f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_h").value[0u64], 3.0f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_i").value[0u64], 62.5f32, 1e-4f32)
+    assert te_near(te_get(st, "sum_j").value[0u64], 4.0f32, 1e-4f32)
+    assert te_get(st, "consts_ok").value[0u64] == 1.0f32
+    assert te_get(st, "mod_biome_miss").value[0u64] == 0.0f32
+    assert resolve_builtin_biome_id("BIOME_DESERT") == .Some(2i32)
+    assert resolve_builtin_biome_id("BIOME_SULFUR_CAVES") == .Some(UNKNOWN_BIOME_ID)
+    assert resolve_builtin_biome_id("NOT_A_BIOME") == .None
+}
+
+test "malformed declarations, syntax, arity, swizzles, unknown idents, and depth" {
+    match parse_custom_uniform_props("uniform.foo = 1.0\n") {
+        .Err(.InvalidDeclaration { .. }) => (),
+        _ => assert false,
+    }
+    match parse_custom_uniform_props("uniform.mat4.m = 1.0\n") {
+        .Err(.InvalidDeclaration { .. }) => (),
+        _ => assert false,
+    }
+    match parse_custom_uniform_props("uniform.float. = 1.0\n") {
+        .Err(.InvalidDeclaration { .. }) => (),
+        _ => assert false,
+    }
+    match parse_custom_uniform_props("variable.float.1bad = 1.0\n") {
+        .Err(.InvalidDeclaration { .. }) => (),
+        _ => assert false,
+    }
+    match parse_custom_uniform_props("uniform.float.empty =   \n") {
+        .Err(.EmptyExpression { name }) => assert name == "empty",
+        _ => assert false,
+    }
+    match parse_custom_uniform_props("uniform.float.u = bogusFunc(1.0)\n") {
+        .Err(.UnknownFunction { func, .. }) => assert func == "bogusFunc",
+        _ => assert false,
+    }
+    match parse_custom_uniform_props("uniform.float.u = noSuchVar + 1\n") {
+        .Err(.UnknownIdent { ident, .. }) => assert ident == "noSuchVar",
+        _ => assert false,
+    }
+
+    te_expect_syntax("uniform.float.a = 1 +")
+    te_expect_syntax("uniform.float.a = * 2")
+    te_expect_syntax("uniform.float.a = ()")
+    te_expect_syntax("uniform.float.a = (1 + 2")
+    te_expect_syntax("uniform.float.a = 1 + 2 3")
+    te_expect_syntax("uniform.float.a = 0.0;")
+    te_expect_syntax("uniform.float.a = 1e")
+    te_expect_syntax("uniform.float.a = 0x")
+    te_expect_syntax("uniform.float.a = 1..2")
+    te_expect_syntax("uniform.float.a = 1.2.3")
+    te_expect_syntax("uniform.float.a = gbufferProjection + 1")
+    te_expect_syntax("uniform.float.a = gbufferProjection.4.0")
+    te_expect_syntax("uniform.float.a = gbufferProjection.0.9")
+
+    te_expect_arity("uniform.float.a = sin()")
+    te_expect_arity("uniform.float.a = sin(1, 2)")
+    te_expect_arity("uniform.float.a = pow(2)")
+    te_expect_arity("uniform.float.a = clamp(1, 2)")
+    te_expect_arity("uniform.float.a = min(1)")
+    te_expect_arity("uniform.float.a = and(true)")
+    te_expect_arity("uniform.float.a = in(1)")
+    te_expect_arity("uniform.float.a = if(true, 1)")
+    te_expect_arity("uniform.float.a = if(true, 1, false, 2)")
+    te_expect_arity("uniform.float.a = smooth()")
+    te_expect_arity("uniform.float.a = smooth(1, 2, 3, 4, 5)")
+    te_expect_arity("uniform.vec2.a = vec2()")
+    te_expect_arity("uniform.vec3.a = vec3(1, 2)")
+    te_expect_arity("uniform.vec2.a = vec2(1, 2, 3)")
+
+    te_expect_swizzle("uniform.float.a = vec2(1, 2).z")
+    te_expect_swizzle("uniform.float.a = vec2(1, 2).q")
+    te_expect_swizzle("uniform.vec4.a = vec2(1, 2).xxxxx")
+    te_expect_swizzle("uniform.float.a = vec2(1, 2).k")
+    te_expect_swizzle("uniform.float.a = viewWidth.x")
+
+    // Nesting deeper than 64 parentheses must return DepthExceeded.
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_str("uniform.float.d = ")
+    let i: u32 = 0u32
+    while i < 70u32 {
+        deep.push_byte('(')
+        i += 1u32
+    }
+    deep.push_byte('1')
+    i = 0u32
+    while i < 70u32 {
+        deep.push_byte(')')
+        i += 1u32
+    }
+    match parse_custom_uniform_props(bytes_buf_to_str(deep)) {
+        .Err(.DepthExceeded { name }) => assert name == "d",
+        _ => assert false,
+    }
+}
+
+test "real sample expressions: MakeUp-UltraFast, BSL, Complementary, and Bliss" {
+    // MakeUp-UltraFast (9.4c) sample expressions, including 33-arg `if` + line continuations.
+    let makeup: str = """
+        uniform.float.pixelSizeX = 1.0 / viewWidth
+        uniform.float.pixelSizeY = 1.0 / viewHeight
+        uniform.float.aspectRatioInverse = 1.0 / aspectRatio
+        variable.float.hour_world = worldTime * 0.001
+        uniform.float.dayMoment = hour_world * 0.04166666666666667
+        variable.float.moment_aux = dayMoment - 0.25
+        variable.float.moment_aux_2 = moment_aux * moment_aux
+        uniform.float.dayMixer = clamp(-moment_aux_2 * 20.0 + 1.25, 0.0, 1.0)
+        variable.float.light_mix_a = if((worldTime >= 0 && worldTime < 12485) || worldTime >= 23515, 1.0, 0.0)
+        variable.float.light_mix_b = if(worldTime >= 12485 && worldTime < 13085, 1.0 - ((worldTime - 12485) * 0.0016666666666666668), 0.0)
+        uniform.float.dayNightMix = max(light_mix_a, light_mix_b)
+        uniform.int.frameMod = fmod(frameCounter, 16)
+        uniform.vec2.taaOffset = vec2((if( \\
+            frameMod == 0,  0.5, \\
+            frameMod == 1, -0.5, \\
+            frameMod == 2, -0.5, \\
+            frameMod == 3,  0.5, \\
+            0.0)) * pixelSizeX, \\
+            (if( \\
+            frameMod == 0,  0.5, \\
+            frameMod == 1, -0.5, \\
+            frameMod == 2,  0.5, \\
+            frameMod == 3, -0.5, \\
+            0.0)) * pixelSizeY)
+        uniform.float.fovYInverse = 1.0 / atan(1.0 / gbufferProjection.1.1) * 0.5
+        variable.float.softBaseSize = 128.0
+        variable.float.softLodScale = max(1.0, viewHeight / softBaseSize)
+        uniform.float.softLod = max(0.0, log(softLodScale) / 0.69314718)
+    """
+    let bm: ExprBuiltins = ExprBuiltins.defaults()
+    bm.viewWidth = 1000.0f32
+    bm.viewHeight = 512.0f32
+    bm.aspectRatio = 2.0f32
+    bm.worldTime = 6000i32
+    bm.frameCounter = 18i32
+    bm.gbufferProjection[5u64] = 1.0f32
+    let mp: CustomUniformProgram = te_must_parse(makeup)
+    assert mp.max_stack <= 8u32
+    let ms: CustomUniformState = mp.new_state()
+    eval_custom_uniforms(mp, mut ms, bm)
+    assert te_near(te_get(ms, "pixelSizeX").value[0u64], 0.001f32, 1e-6f32)
+    assert te_near(te_get(ms, "dayMoment").value[0u64], 0.25f32, 1e-5f32)
+    assert te_near(te_get(ms, "dayMixer").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(ms, "dayNightMix").value[0u64], 1.0f32, 1e-5f32)
+    assert te_get(ms, "frameMod").value[0u64] == 2.0f32
+    assert te_near(te_get(ms, "taaOffset").value[0u64], -0.0005f32, 1e-6f32)
+    assert te_near(te_get(ms, "taaOffset").value[1u64], 0.5f32 / 512.0f32, 1e-6f32)
+    assert te_near(te_get(ms, "fovYInverse").value[0u64], 2.0f32 / std.f32.PI, 1e-4f32)
+    assert te_near(te_get(ms, "softLod").value[0u64], 2.0f32, 1e-4f32)
+
+    // BSL (v10.1.1) sample expressions, preprocessed through `preprocess_properties_conditionals`.
+    let bsl_raw: str = """
+        uniform.float.timeAngle=worldTime / 24000
+        variable.float.shadowFadeOut1=clamp((worldTime - 12330) / 230, 0.0, 1.0)
+        variable.float.shadowFadeIn1=clamp((worldTime - 13010) / 220, 0.0, 1.0)
+        variable.float.shadowFadeOut2=clamp((worldTime - 22770) / 220, 0.0, 1.0)
+        variable.float.shadowFadeIn2=clamp((worldTime - 23440) / 230, 0.0, 1.0)
+        uniform.float.shadowFade=1.0 - (shadowFadeOut1 - shadowFadeIn1 + shadowFadeOut2 - shadowFadeIn2)
+        uniform.float.timeBrightness=max(sin(timeAngle * 6.28318530718), 0.0)
+        variable.float.blindFactorSqrt=clamp(blindness * 2.0 - 1.0, 0.0, 1.0)
+        uniform.float.blindFactor=blindFactorSqrt * blindFactorSqrt
+        #if MC_VERSION >= 11800
+        variable.float.yCold1=if(cameraPosition.y >= 113.0, 1, 0)
+        uniform.float.isCold=smooth(1, if(in(biome, BIOME_GROVE, BIOME_SNOWY_PLAINS, BIOME_ICE_SPIKES), 1, 0), 10, 10) + \\
+                             smooth(11, if(in(biome, BIOME_WINDSWEPT_HILLS), 1, 0) * yCold1, 10, 10)
+        uniform.float.isDesert=smooth(2, if(in(biome, BIOME_DESERT), 1, 0), 10, 10)
+        uniform.float.isBasalt=smooth(11, if(in(biome, BIOME_BASALT_DELTAS), 1, 0), 10, 10)
+        #else
+        uniform.float.isDesert=smooth(2, if(in(biome, 2), 1, 0), 10, 10)
+        #endif
+        uniform.float.framemod8 = frameCounter % 8
+    """
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("MC_VERSION", "12101")
+    let bsl: str = match preprocess_properties_conditionals(bsl_raw, env) {
+        .Ok(s) => move s,
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+    let bb: ExprBuiltins = ExprBuiltins.defaults()
+    bb.worldTime = 6000i32
+    bb.blindness = 0.75f32
+    bb.biome = 3i32
+    bb.cameraPosition = [0.0f32, 120.0f32, 0.0f32]
+    bb.frameCounter = 13i32
+    let bs: CustomUniformState = te_eval_once(bsl, bb)
+    assert te_near(te_get(bs, "timeAngle").value[0u64], 0.25f32, 1e-5f32)
+    assert te_near(te_get(bs, "shadowFade").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(bs, "timeBrightness").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(bs, "blindFactor").value[0u64], 0.25f32, 1e-5f32)
+    assert te_near(te_get(bs, "isCold").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(bs, "isDesert").value[0u64], 0.0f32, 1e-5f32)
+    assert te_near(te_get(bs, "isBasalt").value[0u64], 0.0f32, 1e-5f32)
+    assert te_near(te_get(bs, "framemod8").value[0u64], 5.0f32, 1e-5f32)
+
+    // ComplementaryReimagined (r5.9.3) sample expressions.
+    let comp: str = """
+        uniform.float.framemod600 = frameCounter % 600
+        uniform.float.isEyeInCave = if(isEyeInWater == 0, 1.0 - smooth(202, if(eyeAltitude < 5.0, eyeBrightness.y / 240.0, 1.0), 6, 12), 0.0)
+        uniform.float.inDry = smooth(101, if(in(biome_precipitation, 0), 1, 0), 20, 10)
+        variable.float.difX = cameraPosition.x - previousCameraPosition.x
+        variable.float.difY = cameraPosition.y - previousCameraPosition.y
+        variable.float.difZ = cameraPosition.z - previousCameraPosition.z
+        variable.float.difSum = abs(difX) + abs(difY) + abs(difZ)
+        variable.float.moving = if(difSum > 0.0 && difSum < 1.0, 1, 0)
+        variable.float.moved = smooth(2, moving, 0, 31536000)
+        uniform.float.starter = smooth(3, moved, 20, 20)
+        uniform.float.eyeBrightnessM = smooth(4, eyeBrightness.y / 240.0, 5, 5)
+        uniform.float.eyeBrightnessM2 = smooth(4, if(eyeBrightness.y > 239.0, 1, 0), 2, 2)
+        uniform.float.inPaleGarden = smooth(55, if(in(biome, BIOME_PALE_GARDEN), 1, 0), 15, 15)
+        uniform.float.inSulfurCaves = smooth(56, if(in(biome, BIOME_SULFUR_CAVES), 1, 0), 15, 15)
+        uniform.float.maxBlindnessDarkness = max(blindness, darknessFactor)
+        variable.float.endFlashFactor0 = min(endFlashIntensity, 0.5) * 2.0
+        variable.float.endFlashFactor1 = smooth(55, endFlashFactor0, 1, 10)
+        uniform.float.endFlashIntensityM = if(endFlashFactor0 > endFlashFactor1, sqrt(endFlashFactor0), endFlashFactor1)
+    """
+    let bc: ExprBuiltins = ExprBuiltins.defaults()
+    bc.frameCounter = 625i32
+    bc.eyeAltitude = -10.0f32
+    bc.eyeBrightness = [0i32, 60i32]
+    bc.biome_precipitation = 0i32
+    bc.cameraPosition = [0.2f32, 0.0f32, 0.0f32]
+    bc.previousCameraPosition = [0.0f32, 0.0f32, 0.0f32]
+    bc.biome = 186i32
+    bc.blindness = 0.2f32
+    bc.darknessFactor = 0.6f32
+    bc.endFlashIntensity = 0.5f32
+    let cs: CustomUniformState = te_eval_once(comp, bc)
+    assert te_near(te_get(cs, "framemod600").value[0u64], 25.0f32, 1e-5f32)
+    assert te_near(te_get(cs, "isEyeInCave").value[0u64], 0.75f32, 1e-5f32)
+    assert te_near(te_get(cs, "inDry").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(cs, "starter").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(cs, "eyeBrightnessM").value[0u64], 0.25f32, 1e-5f32)
+    assert te_near(te_get(cs, "eyeBrightnessM2").value[0u64], 0.0f32, 1e-5f32)
+    assert te_near(te_get(cs, "inPaleGarden").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(cs, "inSulfurCaves").value[0u64], 0.0f32, 1e-5f32)
+    assert te_near(te_get(cs, "maxBlindnessDarkness").value[0u64], 0.6f32, 1e-5f32)
+    assert te_near(te_get(cs, "endFlashIntensityM").value[0u64], 1.0f32, 1e-5f32)
+
+    // Bliss (v2.1.2) sample expressions, including 3-arg `smooth`, trailing `2.`, and 18-item `in`.
+    let bliss: str = """
+        variable.float.lightningFlash = smooth(if(equals(skyColor.r, skyColor.g, 0.01) && skyColor.r > 0.3, 1.0, 0.0), 0.0, 0.0)
+        uniform.vec3.lightningEffect = vec3(77.0 * lightningFlash, 153.0 * lightningFlash, 255.0 * lightningFlash)
+        variable.int.BiomeTransitionTime = 60
+        uniform.float.isSwamps = smooth(if(in(biome, 6, 52, 7), 1, 0), BiomeTransitionTime, BiomeTransitionTime)
+        uniform.float.sandStorm = smooth(if(in(biome, 5, 26, 27, 28), thunderStrength, 0), 15, 30)
+        uniform.float.noPuddleAreas = smooth(if(in(biome, 3, 4, 16, 37, 39, 48, 49, 31, 32, 33, 34, 5, 17, 18, 26, 27, 28), 0, 1), 15, 15)
+        uniform.float.exitWater = smooth(if(isEyeInWater == 1, 1, 0), 0.0, 5.0)
+        variable.float.Currenthealth = currentPlayerHealth * maxPlayerHealth
+        uniform.float.oneHeart = smooth(if(Currenthealth <= 2.0 && currentPlayerHealth > -1.0, 1, 0), 0.0, 1.0)
+        uniform.bool.isDead = !is_alive
+        variable.float.normSunVec = sqrt(sunPosition.x * sunPosition.x + sunPosition.y * sunPosition.y + sunPosition.z * sunPosition.z)
+        variable.float.sunPosX = sunPosition.x / normSunVec
+        variable.float.sunPosY = sunPosition.y / normSunVec
+        variable.float.sunPosZ = sunPosition.z / normSunVec
+        uniform.vec3.sunVec = vec3(sunPosX, sunPosY, sunPosZ)
+        uniform.float.sunElevation = sunPosY
+        uniform.float.lightSign = clamp(sunElevation * 1000000000000000000, 0.0, 1.0) * 2.0 - 1.0
+        variable.float.viewDirX = gbufferModelViewInverse.2.0
+        variable.float.viewDirY = gbufferModelViewInverse.2.1
+        variable.float.viewDirZ = gbufferModelViewInverse.2.2
+        uniform.vec3.shadowCamera = vec3(shadowModelView.3.0 + viewDirX * 2., shadowModelView.3.1 + viewDirY * 2., shadowModelView.3.2 + viewDirZ * 2.0)
+        uniform.float.shadowMaxProj = 150.0 / abs(sunPosY)
+    """
+    let blp: CustomUniformProgram = te_must_parse(bliss)
+    assert blp.max_stack <= 8u32
+    let blb: ExprBuiltins = ExprBuiltins.defaults()
+    blb.skyColor = [0.8f32, 0.805f32, 0.9f32]
+    blb.biome = 6i32
+    blb.currentPlayerHealth = 0.05f32
+    blb.maxPlayerHealth = 20.0f32
+    blb.is_alive = false
+    blb.sunPosition = [0.0f32, -0.5f32, 0.0f32]
+    blb.gbufferModelViewInverse[8u64] = 1.0f32
+    blb.shadowModelView[12u64] = 10.0f32
+    let bls: CustomUniformState = blp.new_state()
+    eval_custom_uniforms(blp, mut bls, blb)
+    assert te_near(te_get(bls, "lightningEffect").value[0u64], 77.0f32, 1e-4f32)
+    assert te_near(te_get(bls, "isSwamps").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(bls, "sandStorm").value[0u64], 0.0f32, 1e-5f32)
+    assert te_near(te_get(bls, "noPuddleAreas").value[0u64], 1.0f32, 1e-5f32)
+    assert te_near(te_get(bls, "oneHeart").value[0u64], 1.0f32, 1e-5f32)
+    assert te_get(bls, "isDead").value[0u64] == 1.0f32
+    assert te_near(te_get(bls, "lightSign").value[0u64], -1.0f32, 1e-5f32)
+    assert te_near(te_get(bls, "shadowCamera").value[0u64], 12.0f32, 1e-5f32)
+    assert te_near(te_get(bls, "shadowMaxProj").value[0u64], 150.0f32, 1e-4f32)
+}
+
+test "eval_custom_uniforms obeys @budget(max_heap_allocs: 0)" {
+    let src: str = """
+        variable.float.t = worldTime / 24000.0
+        uniform.float.s = smooth(sin(t * 2.0 * pi), 0.5, 1.0)
+        uniform.vec3.v = normalize(vec3(sunPosition.x, sunPosition.y, sunPosition.z))
+        uniform.bool.ok = in(biome, BIOME_PLAINS, BIOME_DESERT, BIOME_TAIGA) && between(t, 0.0, 1.0)
+    """
+    let prog: CustomUniformProgram = te_must_parse(src)
+    let st: CustomUniformState = prog.new_state()
+    let b: ExprBuiltins = ExprBuiltins.defaults()
+    b.worldTime = 6000i32
+    let out: f32 = te_eval_zero_alloc_loop(prog, mut st, b)
+    assert te_near(out, 1.0f32, 1e-5f32)
+    assert te_get(st, "ok").value[0u64] == 1.0f32
+}

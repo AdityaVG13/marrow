@@ -1,0 +1,3424 @@
+namespace glsl
+
+// OptiFine/Iris custom uniform and variable math expression parser, compiler,
+// dependency sorter, and zero-allocation flat stack-VM evaluator.
+//
+// Parses `uniform.<type>.<name> = <expr>` and `variable.<type>.<name> = <expr>`
+// directives from `shaders.properties` (including backslash continuations),
+// resolves forward references via deterministic topological sort with strict
+// cycle rejection, and compiles expressions into flat `Vec<ExprOp>` bytecode
+// plus a deduplicated `Vec<f32>` constant pool.
+//
+// Pure Blood (`caps: []`), zero external I/O. All `priv` helpers use the `cu_` /
+// `Cu` / `CU_` prefix to avoid colliding with `uniforms.blood` (`expr_*`).
+
+/// Maximum number of distinct `uniform.*` and `variable.*` declarations accepted.
+pub const MAX_CUSTOM_UNIFORMS: u32 = 4096u32
+
+/// Maximum total bytecode instructions permitted across a compiled program.
+pub const MAX_CUSTOM_EXPR_OPS: u32 = 65_536u32
+
+/// Maximum operand stack depth permitted for a compiled program.
+pub const MAX_CUSTOM_EXPR_STACK: u32 = 256u32
+
+/// Sentinel returned for recognized-prefix modded `BIOME_*` names absent from the built-in table.
+pub const UNKNOWN_BIOME_ID: i32 = -2i32
+
+/// Maximum recursive-descent nesting depth during expression parsing.
+priv const CU_MAX_DEPTH: u32 = 64u32
+
+/// Scalar factor converting degrees to radians (`pi / 180`).
+priv const CU_DEG_TO_RAD: f32 = 0.017453292519943295f32
+
+/// Scalar factor converting radians to degrees (`180 / pi`).
+priv const CU_RAD_TO_DEG: f32 = 57.29577951308232f32
+
+/// Largest float strictly representable inside signed 32-bit integer range.
+priv const CU_MAX_SAFE_I32_F32: f32 = 2147483520.0f32
+
+/// Built-in parameter IDs encoded inside `ExprOp.LoadBuiltin`.
+priv const CU_BI_VIEW_WIDTH: u8 = 0u8
+priv const CU_BI_VIEW_HEIGHT: u8 = 1u8
+priv const CU_BI_ASPECT_RATIO: u8 = 2u8
+priv const CU_BI_FRAME_TIME: u8 = 3u8
+priv const CU_BI_FRAME_TIME_COUNTER: u8 = 4u8
+priv const CU_BI_FRAME_COUNTER: u8 = 5u8
+priv const CU_BI_WORLD_TIME: u8 = 6u8
+priv const CU_BI_WORLD_DAY: u8 = 7u8
+priv const CU_BI_SUN_ANGLE: u8 = 8u8
+priv const CU_BI_SHADOW_ANGLE: u8 = 9u8
+priv const CU_BI_RAIN_STRENGTH: u8 = 10u8
+priv const CU_BI_WETNESS: u8 = 11u8
+priv const CU_BI_EYE_BRIGHTNESS: u8 = 12u8
+priv const CU_BI_EYE_BRIGHTNESS_SMOOTH: u8 = 13u8
+priv const CU_BI_NIGHT_VISION: u8 = 14u8
+priv const CU_BI_BLINDNESS: u8 = 15u8
+priv const CU_BI_DARKNESS_FACTOR: u8 = 16u8
+priv const CU_BI_IS_EYE_IN_WATER: u8 = 17u8
+priv const CU_BI_NEAR: u8 = 18u8
+priv const CU_BI_FAR: u8 = 19u8
+priv const CU_BI_CAMERA_POS: u8 = 20u8
+priv const CU_BI_PREV_CAMERA_POS: u8 = 21u8
+priv const CU_BI_SUN_POS: u8 = 22u8
+priv const CU_BI_MOON_POS: u8 = 23u8
+priv const CU_BI_SHADOW_LIGHT_POS: u8 = 24u8
+priv const CU_BI_UP_POS: u8 = 25u8
+priv const CU_BI_MOON_PHASE: u8 = 26u8
+priv const CU_BI_BIOME: u8 = 27u8
+priv const CU_BI_BIOME_CATEGORY: u8 = 28u8
+priv const CU_BI_BIOME_PRECIPITATION: u8 = 29u8
+priv const CU_BI_IS_ALIVE: u8 = 30u8
+priv const CU_BI_IS_BURNING: u8 = 31u8
+priv const CU_BI_IS_IN_LAVA: u8 = 32u8
+priv const CU_BI_IS_IN_WATER: u8 = 33u8
+priv const CU_BI_IS_INVISIBLE: u8 = 34u8
+priv const CU_BI_IS_ON_GROUND: u8 = 35u8
+priv const CU_BI_IS_RIDING: u8 = 36u8
+priv const CU_BI_IS_SNEAKING: u8 = 37u8
+priv const CU_BI_IS_SPRINTING: u8 = 38u8
+priv const CU_BI_IS_WET: u8 = 39u8
+priv const CU_BI_HEALTH: u8 = 40u8
+priv const CU_BI_MAX_HEALTH: u8 = 41u8
+priv const CU_BI_HELD_ITEM_ID: u8 = 42u8
+priv const CU_BI_HELD_BLOCK_LIGHT: u8 = 43u8
+priv const CU_BI_SCREEN_BRIGHTNESS: u8 = 44u8
+priv const CU_BI_RENDER_STAGE: u8 = 45u8
+priv const CU_BI_IS_RIGHT_HANDED: u8 = 46u8
+priv const CU_BI_PLAYER_MOOD: u8 = 47u8
+priv const CU_BI_FOG_DENSITY: u8 = 48u8
+priv const CU_BI_CENTER_DEPTH_SMOOTH: u8 = 49u8
+priv const CU_BI_HIDE_GUI: u8 = 50u8
+priv const CU_BI_FIRST_PERSON: u8 = 51u8
+priv const CU_BI_IS_SPECTATOR: u8 = 52u8
+priv const CU_BI_EYE_ALTITUDE: u8 = 53u8
+priv const CU_BI_THUNDER_STRENGTH: u8 = 54u8
+priv const CU_BI_END_FLASH_INTENSITY: u8 = 55u8
+priv const CU_BI_CUR_PLAYER_HEALTH: u8 = 56u8
+priv const CU_BI_MAX_PLAYER_HEALTH: u8 = 57u8
+priv const CU_BI_CUR_PLAYER_HUNGER: u8 = 58u8
+priv const CU_BI_CUR_PLAYER_AIR: u8 = 59u8
+priv const CU_BI_IS_HURT: u8 = 60u8
+priv const CU_BI_HAS_SKYLIGHT: u8 = 61u8
+priv const CU_BI_HELD_ITEM_ID2: u8 = 62u8
+priv const CU_BI_HELD_BLOCK_LIGHT2: u8 = 63u8
+priv const CU_BI_FOG_START: u8 = 64u8
+priv const CU_BI_FOG_END: u8 = 65u8
+priv const CU_BI_FOG_MODE: u8 = 66u8
+priv const CU_BI_ALPHA_TEST_REF: u8 = 67u8
+priv const CU_BI_ENTITY_ID: u8 = 68u8
+priv const CU_BI_BLOCK_ENTITY_ID: u8 = 69u8
+priv const CU_BI_ATLAS_SIZE: u8 = 70u8
+priv const CU_BI_SKY_COLOR: u8 = 71u8
+priv const CU_BI_FOG_COLOR: u8 = 72u8
+priv const CU_BI_LIGHTNING_BOLT_POS: u8 = 73u8
+priv const CU_BI_ENTITY_COLOR: u8 = 74u8
+
+/// Built-in 4x4 matrix IDs encoded inside `ExprOp.LoadMatElem` and `ExprOp.LoadMatCol`.
+priv const CU_MAT_GBUF_MV: u8 = 0u8
+priv const CU_MAT_GBUF_MV_INV: u8 = 1u8
+priv const CU_MAT_GBUF_PREV_MV: u8 = 2u8
+priv const CU_MAT_GBUF_PROJ: u8 = 3u8
+priv const CU_MAT_GBUF_PROJ_INV: u8 = 4u8
+priv const CU_MAT_GBUF_PREV_PROJ: u8 = 5u8
+priv const CU_MAT_SHADOW_MV: u8 = 6u8
+priv const CU_MAT_SHADOW_MV_INV: u8 = 7u8
+priv const CU_MAT_SHADOW_PROJ: u8 = 8u8
+priv const CU_MAT_SHADOW_PROJ_INV: u8 = 9u8
+
+// ============================================================================
+// 1. Public Data Model
+// ============================================================================
+
+/// Declared scalar or vector value kind for a custom uniform or variable.
+@derive(Copy, Eq)
+pub enum ExprKind {
+    /// Single-precision floating-point scalar (`float`).
+    Float,
+    /// Signed 32-bit integer scalar (`int`, truncated toward zero on store).
+    Int,
+    /// Boolean scalar (`bool`, stored as `0.0` for `false` and `1.0` for `true`).
+    Bool,
+    /// Two-component floating-point vector (`vec2`).
+    Vec2,
+    /// Three-component floating-point vector (`vec3`).
+    Vec3,
+    /// Four-component floating-point vector (`vec4`).
+    Vec4,
+}
+
+/// Returns the number of active float lanes (`1..=4`) for `kind`.
+pub fn ExprKind.lane_count(kind: ExprKind) -> u8 {
+    match kind {
+        .Float => 1u8,
+        .Int => 1u8,
+        .Bool => 1u8,
+        .Vec2 => 2u8,
+        .Vec3 => 3u8,
+        .Vec4 => 4u8,
+    }
+}
+
+/// Converts `kind` to the corresponding standard `UniformType` from `uniforms.blood`.
+pub fn ExprKind.to_uniform_type(kind: ExprKind) -> UniformType {
+    match kind {
+        .Float => .Float,
+        .Int => .Int,
+        .Bool => .Bool,
+        .Vec2 => .Vec2,
+        .Vec3 => .Vec3,
+        .Vec4 => .Vec4,
+    }
+}
+
+/// Computes the canonical `xxh64(name, 0)` hash used to key evaluated custom uniforms.
+pub fn custom_uniform_hash(name: str) -> u64 {
+    std.hash.xxh64(name, 0u64)
+}
+
+/// Error returned while parsing, compiling, or topologically sorting custom uniform expressions.
+@derive(Eq)
+pub enum ExprError {
+    /// Key began with `uniform.` or `variable.` but had an unsupported type or invalid name.
+    InvalidDeclaration {
+        /// Full property key that failed validation.
+        key: str,
+    },
+    /// Expression right-hand side was empty or whitespace-only.
+    EmptyExpression {
+        /// Name of the uniform or variable being declared.
+        name: str,
+    },
+    /// Unexpected character, token, or malformed construct inside `name`.
+    Syntax {
+        /// Name of the uniform or variable being declared.
+        name: str,
+        /// 0-based byte offset in the trimmed expression text.
+        pos: u64,
+        /// Short human-readable error reason.
+        detail: str,
+    },
+    /// Unrecognized function name called inside `name`.
+    UnknownFunction {
+        /// Name of the uniform or variable being declared.
+        name: str,
+        /// Function identifier as written in the expression.
+        func: str,
+    },
+    /// Function or vector constructor called with an invalid argument or lane count.
+    WrongArity {
+        /// Name of the uniform or variable being declared.
+        name: str,
+        /// Function or constructor identifier.
+        func: str,
+        /// Number of arguments supplied.
+        got: u32,
+    },
+    /// Invalid vector swizzle mask or out-of-range component lane.
+    InvalidSwizzle {
+        /// Name of the uniform or variable being declared.
+        name: str,
+        /// Offending swizzle text following `.`.
+        swizzle: str,
+    },
+    /// Identifier was not a reserved constant, declared binding, or built-in parameter.
+    UnknownIdent {
+        /// Name of the uniform or variable being declared.
+        name: str,
+        /// Unrecognized identifier.
+        ident: str,
+    },
+    /// Cyclic dependency detected among `variable.*` and `uniform.*` declarations.
+    Cycle {
+        /// Name of a binding participating in the cycle.
+        name: str,
+    },
+    /// Expression nesting exceeded the compile-time safety limit.
+    DepthExceeded {
+        /// Name of the uniform or variable being declared.
+        name: str,
+    },
+    /// Program exceeded a fixed safety limit (declaration count, bytecode ops, or stack depth).
+    LimitExceeded {
+        /// Short description of the exceeded limit.
+        detail: str,
+    },
+}
+
+/// Single stack-VM bytecode instruction inside a compiled `CustomUniformProgram`.
+@derive(Copy, Eq)
+pub enum ExprOp {
+    /// Push scalar `f32` constant at `consts[idx]`.
+    PushConst {
+        /// Index into `CustomUniformProgram.consts`.
+        idx: u32,
+    },
+    /// Push scalar boolean (`1.0` when `val` is `true`, else `0.0`).
+    PushBool {
+        /// Boolean constant value.
+        val: bool,
+    },
+    /// Push scalar or vector built-in parameter identified by `id`.
+    LoadBuiltin {
+        /// Internal built-in parameter index.
+        id: u8,
+    },
+    /// Push one scalar element `m[elem]` (`col * 4 + row`) from a column-major built-in `mat4`.
+    LoadMatElem {
+        /// Internal built-in matrix index.
+        id: u8,
+        /// Flat column-major element index (`0..=15`).
+        elem: u8,
+    },
+    /// Push one `vec4` column `col` (`0..=3`) from a column-major built-in `mat4`.
+    LoadMatCol {
+        /// Internal built-in matrix index.
+        id: u8,
+        /// Column index (`0..=3`).
+        col: u8,
+    },
+    /// Push the value previously computed for declaration slot `slot`.
+    LoadSlot {
+        /// Index into `CustomUniformState.slots`.
+        slot: u32,
+    },
+    /// Pop top of stack, coerce to `kind`, and write `CustomUniformState.slots[slot]`.
+    StoreSlot {
+        /// Destination declaration slot index.
+        slot: u32,
+        /// Target declared kind (`Float`, `Int`, `Bool`, `Vec2`, `Vec3`, `Vec4`).
+        kind: ExprKind,
+    },
+    /// Duplicate the value on top of the stack.
+    Dup,
+    /// Pop and discard the value on top of the stack.
+    Pop,
+    /// Unconditionally jump to instruction index `target`.
+    Jump {
+        /// Absolute instruction index inside `CustomUniformProgram.ops`.
+        target: u32,
+    },
+    /// Pop top value and jump to `target` when lane 0 equals `0.0`.
+    JumpIfFalse {
+        /// Absolute instruction index inside `CustomUniformProgram.ops`.
+        target: u32,
+    },
+    /// Pop top value and jump to `target` when lane 0 does not equal `0.0`.
+    JumpIfTrue {
+        /// Absolute instruction index inside `CustomUniformProgram.ops`.
+        target: u32,
+    },
+    /// Componentwise unary negation (`-x`).
+    Neg,
+    /// Logical negation (`!x`: `1.0` if lane 0 is `0.0`, else `0.0`).
+    Not,
+    /// Normalize lane 0 to canonical boolean (`0.0` or `1.0`).
+    ToBool,
+    /// Componentwise addition with scalar-to-vector broadcast (`+`).
+    Add,
+    /// Componentwise subtraction with scalar-to-vector broadcast (`-`).
+    Sub,
+    /// Componentwise multiplication with scalar-to-vector broadcast (`*`).
+    Mul,
+    /// Componentwise division-by-zero-safe division (`/`).
+    Div,
+    /// Componentwise truncated remainder (`%`, zero-safe).
+    Mod,
+    /// Componentwise floored modulus `a - b * floor(a / b)` (`fmod`, zero-safe).
+    Fmod,
+    /// Equality comparison (`==`, returning `1.0` or `0.0`).
+    Eq,
+    /// Inequality comparison (`!=`, returning `1.0` or `0.0`).
+    Ne,
+    /// Less-than comparison (`<`, returning `1.0` or `0.0`).
+    Lt,
+    /// Less-than-or-equal comparison (`<=`, returning `1.0` or `0.0`).
+    Le,
+    /// Greater-than comparison (`>`, returning `1.0` or `0.0`).
+    Gt,
+    /// Greater-than-or-equal comparison (`>=`, returning `1.0` or `0.0`).
+    Ge,
+    /// Extract `len` (`1..=4`) lanes packed two bits each (LSB first) inside `mask`.
+    Swizzle {
+        /// Output lane count (`1..=4`).
+        len: u8,
+        /// Packed 2-bit lane selectors (`l0 | (l1 << 2) | (l2 << 4) | (l3 << 6)`).
+        mask: u8,
+    },
+    /// Construct a `target_lanes`-wide vector (`2..=4`) from `arg_count` stack items.
+    MakeVec {
+        /// Target vector width (`2..=4`).
+        target_lanes: u8,
+        /// Number of pushed constructor arguments to pop.
+        arg_count: u8,
+    },
+    /// Componentwise absolute value (`abs`).
+    Abs,
+    /// Componentwise floor (`floor`).
+    Floor,
+    /// Componentwise ceiling (`ceil`).
+    Ceil,
+    /// Componentwise natural exponential (`exp`).
+    Exp,
+    /// Componentwise fractional part `x - floor(x)` (`frac`).
+    Frac,
+    /// Componentwise natural logarithm (`log`, returns `0.0` when `x <= 0.0`).
+    Log,
+    /// Componentwise base-2 logarithm (`log2`, returns `0.0` when `x <= 0.0`).
+    Log2,
+    /// Componentwise base-10 logarithm (`log10`, returns `0.0` when `x <= 0.0`).
+    Log10,
+    /// Componentwise base-2 exponential (`exp2`).
+    Exp2,
+    /// Componentwise round to nearest integer (`round`).
+    Round,
+    /// Componentwise truncation toward zero (`trunc`).
+    Trunc,
+    /// Componentwise sign (`-1.0`, `0.0`, or `1.0`) (`signum`).
+    Signum,
+    /// Componentwise square root (`sqrt`, returns `0.0` when `x <= 0.0`).
+    Sqrt,
+    /// Componentwise sine in radians (`sin`).
+    Sin,
+    /// Componentwise cosine in radians (`cos`).
+    Cos,
+    /// Componentwise arcsine in radians (`asin`, input clamped to `[-1.0, 1.0]`).
+    Asin,
+    /// Componentwise arccosine in radians (`acos`, input clamped to `[-1.0, 1.0]`).
+    Acos,
+    /// Componentwise tangent in radians (`tan`).
+    Tan,
+    /// Componentwise arctangent in radians (`atan`).
+    Atan,
+    /// Componentwise two-argument arctangent (`atan2(y, x)`).
+    Atan2,
+    /// Componentwise degrees-to-radians conversion (`torad`).
+    ToRad,
+    /// Componentwise radians-to-degrees conversion (`todeg`).
+    ToDeg,
+    /// Componentwise minimum (`min`).
+    Min,
+    /// Componentwise maximum (`max`).
+    Max,
+    /// Componentwise power (`pow`, returns `0.0` on invalid domain or overflow).
+    Pow,
+    /// Componentwise clamp `min(max(x, lo), hi)` (`clamp`).
+    Clamp,
+    /// Componentwise linear interpolation `a + (b - a) * t` (`mix` / `lerp`).
+    Mix,
+    /// Inclusive range check `lo <= x && x <= hi` (`between`).
+    Between,
+    /// Approximate equality `abs(x - y) <= abs(eps)` (`equals`).
+    Equals,
+    /// Euclidean vector length (`length`).
+    Length,
+    /// Vector dot product (`dot`).
+    Dot,
+    /// Zero-safe unit vector normalization (`normalize`).
+    Normalize,
+    /// Pop `(fade_down, fade_up, target)` and update exponential smoother `slot`.
+    Smooth {
+        /// Index into `CustomUniformState.smooth_vals` and `smooth_init`.
+        slot: u32,
+    },
+}
+
+/// Metadata describing one exported `uniform.*` output of a `CustomUniformProgram`.
+@derive(Eq)
+pub struct CustomUniformMeta {
+    /// Declared uniform name (without the `uniform.<type>.` prefix).
+    pub name: str,
+    /// Canonical `xxh64(name, 0)` hash matching `EvaluatedUniform.name_hash`.
+    pub name_hash: u64,
+    /// Declared scalar or vector value kind.
+    pub kind: ExprKind,
+    /// Internal declaration slot index feeding this output.
+    pub slot: u32,
+}
+
+/// Compiled, topologically ordered OptiFine/Iris custom uniform expression program.
+pub struct CustomUniformProgram {
+    /// Flat stack-VM bytecode instructions covering all declarations in topological order.
+    pub ops: Vec<ExprOp>,
+    /// Deduplicated scalar `f32` constant pool indexed by `ExprOp.PushConst`.
+    pub consts: Vec<f32>,
+    /// Exported `uniform.*` metadata entries (one per declared `uniform.*`).
+    pub uniforms: Vec<CustomUniformMeta>,
+    /// Parallel flat slot index table for `uniforms` so `eval_custom_uniforms` never clones `str`.
+    priv uniform_slots: Vec<u32>,
+    /// Total number of `variable.*` and `uniform.*` declaration slots.
+    pub decl_count: u32,
+    /// Number of persistent `smooth(...)` accumulator slots required by `ops`.
+    pub smooth_count: u32,
+    /// Minimum operand stack capacity required by `eval_custom_uniforms`.
+    pub max_stack: u32,
+}
+
+/// Allocates a matching `CustomUniformState` sized for `prog`.
+pub fn CustomUniformProgram.new_state(prog: CustomUniformProgram) -> CustomUniformState {
+    CustomUniformState.new(prog)
+}
+
+/// Returns the index into `prog.uniforms` and `state.outputs` for exact uniform `name`.
+pub fn CustomUniformProgram.find_uniform_index(prog: CustomUniformProgram, name: str) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = prog.uniforms.len()
+    while i < n {
+        if prog.uniforms.get_view(i) is .Some(m) {
+            if m.name == name {
+                return .Some(i)
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Single evaluated `uniform.*` payload ready for upload by `PassGraphRuntime`.
+@derive(Copy, Eq)
+pub struct EvaluatedUniform {
+    /// Canonical `xxh64(name, 0)` hash of the uniform name.
+    pub name_hash: u64,
+    /// Declared scalar or vector value kind.
+    pub kind: ExprKind,
+    /// Evaluated `f32` lanes padded with `0.0` (`bool` as `0.0`/`1.0`, `int` truncated toward zero).
+    pub value: [f32; 4],
+}
+
+/// Unpacks `u` into a `(name_hash, kind, value)` tuple.
+pub fn EvaluatedUniform.as_tuple(u: EvaluatedUniform) -> (u64, ExprKind, [f32; 4]) {
+    (u.name_hash, u.kind, u.value)
+}
+
+/// Internal register storing up to four `f32` lanes and an active lane count (`1..=4`).
+@derive(Copy, Eq)
+priv struct CuSlot {
+    /// Active lane count (`1..=4`).
+    pub lanes: u8,
+    /// Component lanes (`0..4`); unused trailing lanes are zeroed.
+    pub v: [f32; 4],
+}
+
+/// Persistent evaluation buffers and `smooth(...)` accumulators for one `CustomUniformProgram`.
+pub struct CustomUniformState {
+    /// Evaluated `uniform.*` outputs aligned 1:1 with `CustomUniformProgram.uniforms`.
+    pub outputs: Vec<EvaluatedUniform>,
+    /// Per-declaration value slots updated in topological order.
+    priv slots: Vec<CuSlot>,
+    /// Preallocated stack-VM operand buffer sized to `prog.max_stack`.
+    priv stack: Vec<CuSlot>,
+    /// Persistent exponential-smoothing accumulator values.
+    priv smooth_vals: Vec<f32>,
+    /// Flags recording whether each `smooth(...)` slot has been initialized on its first frame.
+    priv smooth_init: Vec<bool>,
+}
+
+/// Allocates a zero-initialized `CustomUniformState` sized to execute `prog` without further allocation.
+pub fn CustomUniformState.new(prog: CustomUniformProgram) -> CustomUniformState {
+    let zero_slot: CuSlot = CuSlot {
+        lanes: 1u8,
+        v: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+    }
+    let ulen: u64 = prog.uniforms.len()
+    let outputs: Vec<EvaluatedUniform> = Vec.with_capacity<EvaluatedUniform>(ulen)
+    let i: u64 = 0u64
+    while i < ulen {
+        if prog.uniforms.get_view(i) is .Some(m) {
+            outputs.push(EvaluatedUniform {
+                name_hash: m.name_hash,
+                kind: m.kind,
+                value: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+            })
+        }
+        i += 1u64
+    }
+    let sc: u64 = prog.smooth_count.to_u64()
+    CustomUniformState {
+        outputs: move outputs,
+        slots: Vec.filled<CuSlot>(prog.decl_count.to_u64(), zero_slot),
+        stack: Vec.filled<CuSlot>(prog.max_stack.to_u64(), zero_slot),
+        smooth_vals: Vec.filled<f32>(sc, 0.0f32),
+        smooth_init: Vec.filled<bool>(sc, false),
+    }
+}
+
+/// Clears persistent `smooth(...)` initialization state so the next frame snaps to target values.
+pub fn CustomUniformState.reset(mut state: CustomUniformState) {
+    let i: u64 = 0u64
+    let n: u64 = state.smooth_init.len()
+    while i < n {
+        state.smooth_init[i] = false
+        state.smooth_vals[i] = 0.0f32
+        i += 1u64
+    }
+}
+
+/// Returns the first evaluated uniform matching `name_hash`, or `.None` if absent.
+pub fn CustomUniformState.find_hash(state: CustomUniformState, name_hash: u64) -> Option<EvaluatedUniform> {
+    let i: u64 = 0u64
+    let n: u64 = state.outputs.len()
+    while i < n {
+        let u: EvaluatedUniform = state.outputs[i]
+        if u.name_hash == name_hash {
+            return .Some(u)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns the evaluated uniform matching `custom_uniform_hash(name)`, or `.None` if absent.
+pub fn CustomUniformState.find(state: CustomUniformState, name: str) -> Option<EvaluatedUniform> {
+    CustomUniformState.find_hash(state, custom_uniform_hash(name))
+}
+
+/// Built-in OptiFine/Iris per-frame parameters bound during `eval_custom_uniforms`.
+///
+/// Field names match canonical OptiFine/Iris expression parameter names. Matrix fields use
+/// column-major layout (`m[col * 4 + row]`) so `mat.c.r` reads `m[c * 4 + r]`.
+pub struct ExprBuiltins {
+    /// Viewport width in pixels (`viewWidth`).
+    pub viewWidth: f32,
+    /// Viewport height in pixels (`viewHeight`).
+    pub viewHeight: f32,
+    /// Viewport aspect ratio `viewWidth / viewHeight` (`aspectRatio`).
+    pub aspectRatio: f32,
+    /// Delta time of the current frame in seconds (`frameTime`).
+    pub frameTime: f32,
+    /// Elapsed accumulated frame time in seconds (`frameTimeCounter`).
+    pub frameTimeCounter: f32,
+    /// Monotonic rendered frame counter (`frameCounter`).
+    pub frameCounter: i32,
+    /// Minecraft time of day in ticks (`worldTime`).
+    pub worldTime: i32,
+    /// Elapsed Minecraft in-game days (`worldDay`).
+    pub worldDay: i32,
+    /// Normalized sun cycle angle (`sunAngle`, typically `[0.0, 1.0)`).
+    pub sunAngle: f32,
+    /// Normalized shadow-caster angle (`shadowAngle`, typically `[0.0, 0.5)`).
+    pub shadowAngle: f32,
+    /// Instantaneous rain strength (`rainStrength`, `[0.0, 1.0]`).
+    pub rainStrength: f32,
+    /// Smoothed wetness factor (`wetness`, `[0.0, 1.0]`).
+    pub wetness: f32,
+    /// Raw `(block, sky)` eye brightness in `0..=240` (`eyeBrightness`).
+    pub eyeBrightness: [i32; 2],
+    /// Smoothed `(block, sky)` eye brightness in `0..=240` (`eyeBrightnessSmooth`).
+    pub eyeBrightnessSmooth: [i32; 2],
+    /// Night-vision potion intensity (`nightVision`, `[0.0, 1.0]`).
+    pub nightVision: f32,
+    /// Blindness potion intensity (`blindness`, `[0.0, 1.0]`).
+    pub blindness: f32,
+    /// Warden darkness intensity (`darknessFactor`, `[0.0, 1.0]`).
+    pub darknessFactor: f32,
+    /// Fluid state at camera eye (`0` air, `1` water, `2` lava, `3` powder snow).
+    pub isEyeInWater: i32,
+    /// Near clip plane distance (`near`).
+    pub near: f32,
+    /// Far clip plane distance (`far`).
+    pub far: f32,
+    /// World-space camera position (`cameraPosition`).
+    pub cameraPosition: [f32; 3],
+    /// Previous-frame world-space camera position (`previousCameraPosition`).
+    pub previousCameraPosition: [f32; 3],
+    /// View-space sun position (`sunPosition`).
+    pub sunPosition: [f32; 3],
+    /// View-space moon position (`moonPosition`).
+    pub moonPosition: [f32; 3],
+    /// View-space active shadow-casting light position (`shadowLightPosition`).
+    pub shadowLightPosition: [f32; 3],
+    /// View-space world up vector (`upPosition`).
+    pub upPosition: [f32; 3],
+    /// Current moon phase index (`0..=7`).
+    pub moonPhase: i32,
+    /// Numeric biome identifier (`biome`).
+    pub biome: i32,
+    /// Numeric biome category ordinal (`biome_category`).
+    pub biome_category: i32,
+    /// Numeric biome precipitation ordinal (`0` none, `1` rain, `2` snow).
+    pub biome_precipitation: i32,
+    /// `true` when the player entity is alive (`is_alive`).
+    pub is_alive: bool,
+    /// `true` when the player entity is on fire (`is_burning`).
+    pub is_burning: bool,
+    /// `true` when the player entity is in lava (`is_in_lava`).
+    pub is_in_lava: bool,
+    /// `true` when the player entity is in water (`is_in_water`).
+    pub is_in_water: bool,
+    /// `true` when the player entity is invisible (`is_invisible`).
+    pub is_invisible: bool,
+    /// `true` when the player entity is touching the ground (`is_on_ground`).
+    pub is_on_ground: bool,
+    /// `true` when the player entity is riding another entity (`is_riding`).
+    pub is_riding: bool,
+    /// `true` when the player entity is sneaking (`is_sneaking`).
+    pub is_sneaking: bool,
+    /// `true` when the player entity is sprinting (`is_sprinting`).
+    pub is_sprinting: bool,
+    /// `true` when the player entity is wet (`is_wet`).
+    pub is_wet: bool,
+    /// Current player health points (`health`).
+    pub health: f32,
+    /// Maximum player health points (`maxHealth`).
+    pub maxHealth: f32,
+    /// Held main-hand item ID (`heldItemId`).
+    pub heldItemId: i32,
+    /// Held main-hand emitted block light level (`heldBlockLightValue`).
+    pub heldBlockLightValue: i32,
+    /// User gamma / brightness slider (`screenBrightness`).
+    pub screenBrightness: f32,
+    /// Active Iris render stage ordinal (`renderStage`).
+    pub renderStage: i32,
+    /// `true` when the player main hand is right (`isRightHanded`).
+    pub isRightHanded: bool,
+    /// Ambient cave mood counter (`playerMood`, `[0.0, 1.0]`).
+    pub playerMood: f32,
+    /// Exponential fog density (`fogDensity`).
+    pub fogDensity: f32,
+    /// Smoothed center-pixel depth sample (`centerDepthSmooth`).
+    pub centerDepthSmooth: f32,
+    /// `true` when the HUD is hidden (`hideGUI`).
+    pub hideGUI: bool,
+    /// `true` when using the first-person camera (`firstPersonCamera`).
+    pub firstPersonCamera: bool,
+    /// `true` when the player is in spectator mode (`isSpectator`).
+    pub isSpectator: bool,
+    /// Camera eye altitude in world blocks (`eyeAltitude`).
+    pub eyeAltitude: f32,
+    /// Instantaneous thunder strength (`thunderStrength`, `[0.0, 1.0]`).
+    pub thunderStrength: f32,
+    /// Iris 1.21.9+ End sky flash intensity (`endFlashIntensity`, `[0.0, 1.0]`).
+    pub endFlashIntensity: f32,
+    /// Iris normalized player health (`currentPlayerHealth`, `[0.0, 1.0]` or `-1.0`).
+    pub currentPlayerHealth: f32,
+    /// Iris maximum player health points (`maxPlayerHealth`).
+    pub maxPlayerHealth: f32,
+    /// Iris normalized player hunger (`currentPlayerHunger`, `[0.0, 1.0]` or `-1.0`).
+    pub currentPlayerHunger: f32,
+    /// Iris normalized remaining player air (`currentPlayerAir`, `[0.0, 1.0]` or `-1.0`).
+    pub currentPlayerAir: f32,
+    /// `true` while the player hurt-flash timer is active (`is_hurt`).
+    pub is_hurt: bool,
+    /// `true` when the active dimension has skylight (`hasSkylight`).
+    pub hasSkylight: bool,
+    /// Held off-hand item ID (`heldItemId2`).
+    pub heldItemId2: i32,
+    /// Held off-hand emitted block light level (`heldBlockLightValue2`).
+    pub heldBlockLightValue2: i32,
+    /// Linear fog start distance (`fogStart`).
+    pub fogStart: f32,
+    /// Linear fog end distance (`fogEnd`).
+    pub fogEnd: f32,
+    /// OpenGL fog mode enum (`fogMode`).
+    pub fogMode: i32,
+    /// Active alpha-test cutoff (`alphaTestRef`).
+    pub alphaTestRef: f32,
+    /// Active rendered entity ID (`entityId`).
+    pub entityId: i32,
+    /// Active rendered block-entity ID (`blockEntityId`).
+    pub blockEntityId: i32,
+    /// Block atlas dimensions in pixels (`atlasSize`).
+    pub atlasSize: [i32; 2],
+    /// Linear sky RGB color (`skyColor`).
+    pub skyColor: [f32; 3],
+    /// Linear fog RGB color (`fogColor`).
+    pub fogColor: [f32; 3],
+    /// Nearest lightning bolt `(x, y, z, active)` (`lightningBoltPosition`).
+    pub lightningBoltPosition: [f32; 4],
+    /// Entity overlay/damage tint RGBA (`entityColor`).
+    pub entityColor: [f32; 4],
+    /// Column-major `gbufferModelView` matrix.
+    pub gbufferModelView: [f32; 16],
+    /// Column-major `gbufferModelViewInverse` matrix.
+    pub gbufferModelViewInverse: [f32; 16],
+    /// Column-major `gbufferPreviousModelView` matrix.
+    pub gbufferPreviousModelView: [f32; 16],
+    /// Column-major `gbufferProjection` matrix.
+    pub gbufferProjection: [f32; 16],
+    /// Column-major `gbufferProjectionInverse` matrix.
+    pub gbufferProjectionInverse: [f32; 16],
+    /// Column-major `gbufferPreviousProjection` matrix.
+    pub gbufferPreviousProjection: [f32; 16],
+    /// Column-major `shadowModelView` matrix.
+    pub shadowModelView: [f32; 16],
+    /// Column-major `shadowModelViewInverse` matrix.
+    pub shadowModelViewInverse: [f32; 16],
+    /// Column-major `shadowProjection` matrix.
+    pub shadowProjection: [f32; 16],
+    /// Column-major `shadowProjectionInverse` matrix.
+    pub shadowProjectionInverse: [f32; 16],
+}
+
+/// Returns a column-major 4x4 identity matrix.
+priv fn cu_mat4_identity() -> [f32; 16] {
+    [
+        1.0f32, 0.0f32, 0.0f32, 0.0f32,
+        0.0f32, 1.0f32, 0.0f32, 0.0f32,
+        0.0f32, 0.0f32, 1.0f32, 0.0f32,
+        0.0f32, 0.0f32, 0.0f32, 1.0f32,
+    ]
+}
+
+/// Returns an `ExprBuiltins` populated with safe identity matrices and typical default frame values.
+pub fn ExprBuiltins.defaults() -> ExprBuiltins {
+    let id: [f32; 16] = cu_mat4_identity()
+    let z3: [f32; 3] = [0.0f32, 0.0f32, 0.0f32]
+    let z4: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    ExprBuiltins {
+        viewWidth: 1920.0f32,
+        viewHeight: 1080.0f32,
+        aspectRatio: 1920.0f32 / 1080.0f32,
+        frameTime: 1.0f32 / 60.0f32,
+        frameTimeCounter: 0.0f32,
+        frameCounter: 0i32,
+        worldTime: 6000i32,
+        worldDay: 0i32,
+        sunAngle: 0.25f32,
+        shadowAngle: 0.25f32,
+        rainStrength: 0.0f32,
+        wetness: 0.0f32,
+        eyeBrightness: [0i32, 240i32],
+        eyeBrightnessSmooth: [0i32, 240i32],
+        nightVision: 0.0f32,
+        blindness: 0.0f32,
+        darknessFactor: 0.0f32,
+        isEyeInWater: 0i32,
+        near: 0.05f32,
+        far: 128.0f32,
+        cameraPosition: z3,
+        previousCameraPosition: z3,
+        sunPosition: [0.0f32, 100.0f32, 0.0f32],
+        moonPosition: [0.0f32, -100.0f32, 0.0f32],
+        shadowLightPosition: [0.0f32, 100.0f32, 0.0f32],
+        upPosition: [0.0f32, 100.0f32, 0.0f32],
+        moonPhase: 0i32,
+        biome: 1i32,
+        biome_category: 5i32,
+        biome_precipitation: 1i32,
+        is_alive: true,
+        is_burning: false,
+        is_in_lava: false,
+        is_in_water: false,
+        is_invisible: false,
+        is_on_ground: true,
+        is_riding: false,
+        is_sneaking: false,
+        is_sprinting: false,
+        is_wet: false,
+        health: 20.0f32,
+        maxHealth: 20.0f32,
+        heldItemId: 0i32,
+        heldBlockLightValue: 0i32,
+        screenBrightness: 0.5f32,
+        renderStage: 0i32,
+        isRightHanded: true,
+        playerMood: 0.0f32,
+        fogDensity: 0.0f32,
+        centerDepthSmooth: 1.0f32,
+        hideGUI: false,
+        firstPersonCamera: true,
+        isSpectator: false,
+        eyeAltitude: 64.0f32,
+        thunderStrength: 0.0f32,
+        endFlashIntensity: 0.0f32,
+        currentPlayerHealth: 1.0f32,
+        maxPlayerHealth: 20.0f32,
+        currentPlayerHunger: 1.0f32,
+        currentPlayerAir: 1.0f32,
+        is_hurt: false,
+        hasSkylight: true,
+        heldItemId2: 0i32,
+        heldBlockLightValue2: 0i32,
+        fogStart: 0.0f32,
+        fogEnd: 128.0f32,
+        fogMode: 9729i32,
+        alphaTestRef: 0.1f32,
+        entityId: -1i32,
+        blockEntityId: -1i32,
+        atlasSize: [1024i32, 1024i32],
+        skyColor: [0.47f32, 0.65f32, 1.0f32],
+        fogColor: [0.75f32, 0.85f32, 1.0f32],
+        lightningBoltPosition: z4,
+        entityColor: z4,
+        gbufferModelView: id,
+        gbufferModelViewInverse: id,
+        gbufferPreviousModelView: id,
+        gbufferProjection: id,
+        gbufferProjectionInverse: id,
+        gbufferPreviousProjection: id,
+        shadowModelView: id,
+        shadowModelViewInverse: id,
+        shadowProjection: id,
+        shadowProjectionInverse: id,
+    }
+}
+
+// ============================================================================
+// 2. Built-in Parameter & Constant Tables
+// ============================================================================
+
+/// Lookup result for a built-in scalar/vector parameter name.
+@derive(Copy, Eq)
+priv struct CuBuiltinRef {
+    /// Internal `CU_BI_*` identifier.
+    pub id: u8,
+    /// Lane width (`1..=4`).
+    pub lanes: u8,
+}
+
+/// Resolves a canonical OptiFine/Iris built-in scalar or vector parameter name.
+priv fn cu_lookup_builtin(raw: [u8]) -> Option<CuBuiltinRef> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let c0: u8 = raw[0u64]
+    if c0 == 'a' {
+        if std.bytes.eq(raw, "aspectRatio") { return .Some(CuBuiltinRef { id: CU_BI_ASPECT_RATIO, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "alphaTestRef") { return .Some(CuBuiltinRef { id: CU_BI_ALPHA_TEST_REF, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "atlasSize") { return .Some(CuBuiltinRef { id: CU_BI_ATLAS_SIZE, lanes: 2u8 }) }
+    } else if c0 == 'b' {
+        if std.bytes.eq(raw, "biome") { return .Some(CuBuiltinRef { id: CU_BI_BIOME, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "biome_category") { return .Some(CuBuiltinRef { id: CU_BI_BIOME_CATEGORY, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "biome_precipitation") { return .Some(CuBuiltinRef { id: CU_BI_BIOME_PRECIPITATION, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "blindness") { return .Some(CuBuiltinRef { id: CU_BI_BLINDNESS, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "blockEntityId") { return .Some(CuBuiltinRef { id: CU_BI_BLOCK_ENTITY_ID, lanes: 1u8 }) }
+    } else if c0 == 'c' {
+        if std.bytes.eq(raw, "cameraPosition") { return .Some(CuBuiltinRef { id: CU_BI_CAMERA_POS, lanes: 3u8 }) }
+        if std.bytes.eq(raw, "centerDepthSmooth") { return .Some(CuBuiltinRef { id: CU_BI_CENTER_DEPTH_SMOOTH, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "currentPlayerHealth") { return .Some(CuBuiltinRef { id: CU_BI_CUR_PLAYER_HEALTH, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "currentPlayerHunger") { return .Some(CuBuiltinRef { id: CU_BI_CUR_PLAYER_HUNGER, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "currentPlayerAir") { return .Some(CuBuiltinRef { id: CU_BI_CUR_PLAYER_AIR, lanes: 1u8 }) }
+    } else if c0 == 'd' {
+        if std.bytes.eq(raw, "darknessFactor") { return .Some(CuBuiltinRef { id: CU_BI_DARKNESS_FACTOR, lanes: 1u8 }) }
+    } else if c0 == 'e' {
+        if std.bytes.eq(raw, "eyeBrightness") { return .Some(CuBuiltinRef { id: CU_BI_EYE_BRIGHTNESS, lanes: 2u8 }) }
+        if std.bytes.eq(raw, "eyeBrightnessSmooth") { return .Some(CuBuiltinRef { id: CU_BI_EYE_BRIGHTNESS_SMOOTH, lanes: 2u8 }) }
+        if std.bytes.eq(raw, "eyeAltitude") { return .Some(CuBuiltinRef { id: CU_BI_EYE_ALTITUDE, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "endFlashIntensity") { return .Some(CuBuiltinRef { id: CU_BI_END_FLASH_INTENSITY, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "entityId") { return .Some(CuBuiltinRef { id: CU_BI_ENTITY_ID, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "entityColor") { return .Some(CuBuiltinRef { id: CU_BI_ENTITY_COLOR, lanes: 4u8 }) }
+    } else if c0 == 'f' {
+        if std.bytes.eq(raw, "frameTime") { return .Some(CuBuiltinRef { id: CU_BI_FRAME_TIME, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "frameTimeCounter") { return .Some(CuBuiltinRef { id: CU_BI_FRAME_TIME_COUNTER, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "frameCounter") { return .Some(CuBuiltinRef { id: CU_BI_FRAME_COUNTER, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "far") { return .Some(CuBuiltinRef { id: CU_BI_FAR, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "fogDensity") { return .Some(CuBuiltinRef { id: CU_BI_FOG_DENSITY, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "fogStart") { return .Some(CuBuiltinRef { id: CU_BI_FOG_START, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "fogEnd") { return .Some(CuBuiltinRef { id: CU_BI_FOG_END, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "fogMode") { return .Some(CuBuiltinRef { id: CU_BI_FOG_MODE, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "fogColor") { return .Some(CuBuiltinRef { id: CU_BI_FOG_COLOR, lanes: 3u8 }) }
+        if std.bytes.eq(raw, "firstPersonCamera") { return .Some(CuBuiltinRef { id: CU_BI_FIRST_PERSON, lanes: 1u8 }) }
+    } else if c0 == 'h' {
+        if std.bytes.eq(raw, "health") { return .Some(CuBuiltinRef { id: CU_BI_HEALTH, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "heldItemId") { return .Some(CuBuiltinRef { id: CU_BI_HELD_ITEM_ID, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "heldBlockLightValue") { return .Some(CuBuiltinRef { id: CU_BI_HELD_BLOCK_LIGHT, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "heldItemId2") { return .Some(CuBuiltinRef { id: CU_BI_HELD_ITEM_ID2, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "heldBlockLightValue2") { return .Some(CuBuiltinRef { id: CU_BI_HELD_BLOCK_LIGHT2, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "hideGUI") { return .Some(CuBuiltinRef { id: CU_BI_HIDE_GUI, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "hasSkylight") { return .Some(CuBuiltinRef { id: CU_BI_HAS_SKYLIGHT, lanes: 1u8 }) }
+    } else if c0 == 'i' {
+        if std.bytes.eq(raw, "isEyeInWater") { return .Some(CuBuiltinRef { id: CU_BI_IS_EYE_IN_WATER, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_alive") { return .Some(CuBuiltinRef { id: CU_BI_IS_ALIVE, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_burning") { return .Some(CuBuiltinRef { id: CU_BI_IS_BURNING, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_in_lava") { return .Some(CuBuiltinRef { id: CU_BI_IS_IN_LAVA, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_in_water") { return .Some(CuBuiltinRef { id: CU_BI_IS_IN_WATER, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_invisible") { return .Some(CuBuiltinRef { id: CU_BI_IS_INVISIBLE, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_on_ground") { return .Some(CuBuiltinRef { id: CU_BI_IS_ON_GROUND, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_riding") { return .Some(CuBuiltinRef { id: CU_BI_IS_RIDING, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_sneaking") { return .Some(CuBuiltinRef { id: CU_BI_IS_SNEAKING, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_sprinting") { return .Some(CuBuiltinRef { id: CU_BI_IS_SPRINTING, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_wet") { return .Some(CuBuiltinRef { id: CU_BI_IS_WET, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "is_hurt") { return .Some(CuBuiltinRef { id: CU_BI_IS_HURT, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "isRightHanded") { return .Some(CuBuiltinRef { id: CU_BI_IS_RIGHT_HANDED, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "isSpectator") { return .Some(CuBuiltinRef { id: CU_BI_IS_SPECTATOR, lanes: 1u8 }) }
+    } else if c0 == 'l' {
+        if std.bytes.eq(raw, "lightningBoltPosition") { return .Some(CuBuiltinRef { id: CU_BI_LIGHTNING_BOLT_POS, lanes: 4u8 }) }
+    } else if c0 == 'm' {
+        if std.bytes.eq(raw, "moonPosition") { return .Some(CuBuiltinRef { id: CU_BI_MOON_POS, lanes: 3u8 }) }
+        if std.bytes.eq(raw, "moonPhase") { return .Some(CuBuiltinRef { id: CU_BI_MOON_PHASE, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "maxHealth") { return .Some(CuBuiltinRef { id: CU_BI_MAX_HEALTH, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "maxPlayerHealth") { return .Some(CuBuiltinRef { id: CU_BI_MAX_PLAYER_HEALTH, lanes: 1u8 }) }
+    } else if c0 == 'n' {
+        if std.bytes.eq(raw, "near") { return .Some(CuBuiltinRef { id: CU_BI_NEAR, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "nightVision") { return .Some(CuBuiltinRef { id: CU_BI_NIGHT_VISION, lanes: 1u8 }) }
+    } else if c0 == 'p' {
+        if std.bytes.eq(raw, "previousCameraPosition") { return .Some(CuBuiltinRef { id: CU_BI_PREV_CAMERA_POS, lanes: 3u8 }) }
+        if std.bytes.eq(raw, "playerMood") { return .Some(CuBuiltinRef { id: CU_BI_PLAYER_MOOD, lanes: 1u8 }) }
+    } else if c0 == 'r' {
+        if std.bytes.eq(raw, "rainStrength") { return .Some(CuBuiltinRef { id: CU_BI_RAIN_STRENGTH, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "renderStage") { return .Some(CuBuiltinRef { id: CU_BI_RENDER_STAGE, lanes: 1u8 }) }
+    } else if c0 == 's' {
+        if std.bytes.eq(raw, "sunAngle") { return .Some(CuBuiltinRef { id: CU_BI_SUN_ANGLE, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "shadowAngle") { return .Some(CuBuiltinRef { id: CU_BI_SHADOW_ANGLE, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "sunPosition") { return .Some(CuBuiltinRef { id: CU_BI_SUN_POS, lanes: 3u8 }) }
+        if std.bytes.eq(raw, "shadowLightPosition") { return .Some(CuBuiltinRef { id: CU_BI_SHADOW_LIGHT_POS, lanes: 3u8 }) }
+        if std.bytes.eq(raw, "screenBrightness") { return .Some(CuBuiltinRef { id: CU_BI_SCREEN_BRIGHTNESS, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "skyColor") { return .Some(CuBuiltinRef { id: CU_BI_SKY_COLOR, lanes: 3u8 }) }
+    } else if c0 == 't' {
+        if std.bytes.eq(raw, "thunderStrength") { return .Some(CuBuiltinRef { id: CU_BI_THUNDER_STRENGTH, lanes: 1u8 }) }
+    } else if c0 == 'u' {
+        if std.bytes.eq(raw, "upPosition") { return .Some(CuBuiltinRef { id: CU_BI_UP_POS, lanes: 3u8 }) }
+    } else if c0 == 'v' {
+        if std.bytes.eq(raw, "viewWidth") { return .Some(CuBuiltinRef { id: CU_BI_VIEW_WIDTH, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "viewHeight") { return .Some(CuBuiltinRef { id: CU_BI_VIEW_HEIGHT, lanes: 1u8 }) }
+    } else if c0 == 'w' {
+        if std.bytes.eq(raw, "worldTime") { return .Some(CuBuiltinRef { id: CU_BI_WORLD_TIME, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "worldDay") { return .Some(CuBuiltinRef { id: CU_BI_WORLD_DAY, lanes: 1u8 }) }
+        if std.bytes.eq(raw, "wetness") { return .Some(CuBuiltinRef { id: CU_BI_WETNESS, lanes: 1u8 }) }
+    }
+    .None
+}
+
+/// Resolves a built-in 4x4 matrix parameter name to its `CU_MAT_*` identifier.
+priv fn cu_lookup_matrix(raw: [u8]) -> Option<u8> {
+    if raw.len() == 0u64 {
+        return .None
+    }
+    let c0: u8 = raw[0u64]
+    if c0 == 'g' {
+        if std.bytes.eq(raw, "gbufferModelView") { return .Some(CU_MAT_GBUF_MV) }
+        if std.bytes.eq(raw, "gbufferModelViewInverse") { return .Some(CU_MAT_GBUF_MV_INV) }
+        if std.bytes.eq(raw, "gbufferPreviousModelView") { return .Some(CU_MAT_GBUF_PREV_MV) }
+        if std.bytes.eq(raw, "gbufferProjection") { return .Some(CU_MAT_GBUF_PROJ) }
+        if std.bytes.eq(raw, "gbufferProjectionInverse") { return .Some(CU_MAT_GBUF_PROJ_INV) }
+        if std.bytes.eq(raw, "gbufferPreviousProjection") { return .Some(CU_MAT_GBUF_PREV_PROJ) }
+    } else if c0 == 's' {
+        if std.bytes.eq(raw, "shadowModelView") { return .Some(CU_MAT_SHADOW_MV) }
+        if std.bytes.eq(raw, "shadowModelViewInverse") { return .Some(CU_MAT_SHADOW_MV_INV) }
+        if std.bytes.eq(raw, "shadowProjection") { return .Some(CU_MAT_SHADOW_PROJ) }
+        if std.bytes.eq(raw, "shadowProjectionInverse") { return .Some(CU_MAT_SHADOW_PROJ_INV) }
+    }
+    .None
+}
+
+/// Resolves a canonical OptiFine/Iris `BIOME_*` constant name (including the `BIOME_` prefix)
+/// to its integer ID. Unknown `BIOME_*` names return `UNKNOWN_BIOME_ID` (`-2`).
+pub fn resolve_builtin_biome_id(name: str) -> Option<i32> {
+    let raw: [u8] = name
+    cu_lookup_biome_bytes(raw)
+}
+
+/// Resolves a `BIOME_*` byte slice to its canonical integer ID (or `UNKNOWN_BIOME_ID`).
+priv fn cu_lookup_biome_bytes(raw: [u8]) -> Option<i32> {
+    if !starts_at(raw, 0u64, "BIOME_") || raw.len() <= 6u64 {
+        return .None
+    }
+    let s: [u8] = raw[6u64..raw.len()]
+    let c0: u8 = s[0u64]
+    if c0 == 'B' {
+        if std.bytes.eq(s, "BADLANDS") { return .Some(37i32) }
+        if std.bytes.eq(s, "BADLANDS_PLATEAU") { return .Some(39i32) }
+        if std.bytes.eq(s, "BAMBOO_JUNGLE") { return .Some(168i32) }
+        if std.bytes.eq(s, "BASALT_DELTAS") { return .Some(173i32) }
+        if std.bytes.eq(s, "BEACH") { return .Some(16i32) }
+        if std.bytes.eq(s, "BIRCH_FOREST") { return .Some(27i32) }
+        if std.bytes.eq(s, "BIRCH_FOREST_HILLS") { return .Some(28i32) }
+    } else if c0 == 'C' {
+        if std.bytes.eq(s, "CHERRY_GROVE") { return .Some(185i32) }
+        if std.bytes.eq(s, "COLD_OCEAN") { return .Some(46i32) }
+        if std.bytes.eq(s, "CRIMSON_FOREST") { return .Some(171i32) }
+    } else if c0 == 'D' {
+        if std.bytes.eq(s, "DARK_FOREST") { return .Some(29i32) }
+        if std.bytes.eq(s, "DEEP_COLD_OCEAN") { return .Some(49i32) }
+        if std.bytes.eq(s, "DEEP_DARK") { return .Some(183i32) }
+        if std.bytes.eq(s, "DEEP_FROZEN_OCEAN") { return .Some(50i32) }
+        if std.bytes.eq(s, "DEEP_LUKEWARM_OCEAN") { return .Some(48i32) }
+        if std.bytes.eq(s, "DEEP_OCEAN") { return .Some(24i32) }
+        if std.bytes.eq(s, "DEEP_WARM_OCEAN") { return .Some(47i32) }
+        if std.bytes.eq(s, "DESERT") { return .Some(2i32) }
+        if std.bytes.eq(s, "DESERT_HILLS") { return .Some(17i32) }
+        if std.bytes.eq(s, "DRIPSTONE_CAVES") { return .Some(174i32) }
+    } else if c0 == 'E' {
+        if std.bytes.eq(s, "END_BARRENS") { return .Some(43i32) }
+        if std.bytes.eq(s, "END_HIGHLANDS") { return .Some(42i32) }
+        if std.bytes.eq(s, "END_MIDLANDS") { return .Some(41i32) }
+        if std.bytes.eq(s, "ERODED_BADLANDS") { return .Some(165i32) }
+        if std.bytes.eq(s, "EXTREME_HILLS") { return .Some(3i32) }
+    } else if c0 == 'F' {
+        if std.bytes.eq(s, "FLOWER_FOREST") { return .Some(132i32) }
+        if std.bytes.eq(s, "FOREST") { return .Some(4i32) }
+        if std.bytes.eq(s, "FROZEN_OCEAN") { return .Some(10i32) }
+        if std.bytes.eq(s, "FROZEN_PEAKS") { return .Some(180i32) }
+        if std.bytes.eq(s, "FROZEN_RIVER") { return .Some(11i32) }
+    } else if c0 == 'G' {
+        if std.bytes.eq(s, "GIANT_SPRUCE_TAIGA") { return .Some(160i32) }
+        if std.bytes.eq(s, "GIANT_TREE_TAIGA") { return .Some(32i32) }
+        if std.bytes.eq(s, "GIANT_TREE_TAIGA_HILLS") { return .Some(33i32) }
+        if std.bytes.eq(s, "GRAVELLY_MOUNTAINS") { return .Some(131i32) }
+        if std.bytes.eq(s, "GROVE") { return .Some(178i32) }
+    } else if c0 == 'H' {
+        if std.bytes.eq(s, "HELL") { return .Some(8i32) }
+    } else if c0 == 'I' {
+        if std.bytes.eq(s, "ICE_PLAINS") { return .Some(12i32) }
+        if std.bytes.eq(s, "ICE_SPIKES") { return .Some(140i32) }
+    } else if c0 == 'J' {
+        if std.bytes.eq(s, "JAGGED_PEAKS") { return .Some(181i32) }
+        if std.bytes.eq(s, "JUNGLE") { return .Some(21i32) }
+        if std.bytes.eq(s, "JUNGLE_EDGE") { return .Some(23i32) }
+        if std.bytes.eq(s, "JUNGLE_HILLS") { return .Some(22i32) }
+    } else if c0 == 'L' {
+        if std.bytes.eq(s, "LUKEWARM_OCEAN") { return .Some(45i32) }
+        if std.bytes.eq(s, "LUSH_CAVES") { return .Some(175i32) }
+    } else if c0 == 'M' {
+        if std.bytes.eq(s, "MANGROVE_SWAMP") { return .Some(184i32) }
+        if std.bytes.eq(s, "MEADOW") { return .Some(177i32) }
+        if std.bytes.eq(s, "MOUNTAIN_EDGE") { return .Some(20i32) }
+        if std.bytes.eq(s, "MOUNTAINS") { return .Some(3i32) }
+        if std.bytes.eq(s, "MUSHROOM_FIELDS") { return .Some(14i32) }
+        if std.bytes.eq(s, "MUSHROOM_FIELD_SHORE") { return .Some(15i32) }
+    } else if c0 == 'N' {
+        if std.bytes.eq(s, "NETHER") { return .Some(8i32) }
+        if std.bytes.eq(s, "NETHER_WASTES") { return .Some(8i32) }
+    } else if c0 == 'O' {
+        if std.bytes.eq(s, "OCEAN") { return .Some(0i32) }
+        if std.bytes.eq(s, "OLD_GROWTH_BIRCH_FOREST") { return .Some(155i32) }
+        if std.bytes.eq(s, "OLD_GROWTH_PINE_TAIGA") { return .Some(32i32) }
+        if std.bytes.eq(s, "OLD_GROWTH_SPRUCE_TAIGA") { return .Some(160i32) }
+    } else if c0 == 'P' {
+        if std.bytes.eq(s, "PALE_GARDEN") { return .Some(186i32) }
+        if std.bytes.eq(s, "PLAINS") { return .Some(1i32) }
+    } else if c0 == 'R' {
+        if std.bytes.eq(s, "RIVER") { return .Some(7i32) }
+    } else if c0 == 'S' {
+        if std.bytes.eq(s, "SAVANNA") { return .Some(35i32) }
+        if std.bytes.eq(s, "SAVANNA_PLATEAU") { return .Some(36i32) }
+        if std.bytes.eq(s, "SHATTERED_SAVANNA") { return .Some(163i32) }
+        if std.bytes.eq(s, "SKY") { return .Some(9i32) }
+        if std.bytes.eq(s, "SMALL_END_ISLANDS") { return .Some(40i32) }
+        if std.bytes.eq(s, "SNOWY_BEACH") { return .Some(26i32) }
+        if std.bytes.eq(s, "SNOWY_MOUNTAINS") { return .Some(13i32) }
+        if std.bytes.eq(s, "SNOWY_PLAINS") { return .Some(12i32) }
+        if std.bytes.eq(s, "SNOWY_SLOPES") { return .Some(179i32) }
+        if std.bytes.eq(s, "SNOWY_TAIGA") { return .Some(30i32) }
+        if std.bytes.eq(s, "SNOWY_TAIGA_HILLS") { return .Some(31i32) }
+        if std.bytes.eq(s, "SNOWY_TUNDRA") { return .Some(12i32) }
+        if std.bytes.eq(s, "SOUL_SAND_VALLEY") { return .Some(170i32) }
+        if std.bytes.eq(s, "SPARSE_JUNGLE") { return .Some(23i32) }
+        if std.bytes.eq(s, "STONE_SHORE") { return .Some(25i32) }
+        if std.bytes.eq(s, "STONY_PEAKS") { return .Some(182i32) }
+        if std.bytes.eq(s, "STONY_SHORE") { return .Some(25i32) }
+        if std.bytes.eq(s, "SUNFLOWER_PLAINS") { return .Some(129i32) }
+        if std.bytes.eq(s, "SWAMP") { return .Some(6i32) }
+        if std.bytes.eq(s, "SWAMPLAND") { return .Some(6i32) }
+    } else if c0 == 'T' {
+        if std.bytes.eq(s, "TAIGA") { return .Some(5i32) }
+        if std.bytes.eq(s, "TAIGA_HILLS") { return .Some(19i32) }
+        if std.bytes.eq(s, "TALL_BIRCH_FOREST") { return .Some(155i32) }
+        if std.bytes.eq(s, "THE_END") { return .Some(9i32) }
+        if std.bytes.eq(s, "THE_VOID") { return .Some(127i32) }
+    } else if c0 == 'W' {
+        if std.bytes.eq(s, "WARM_OCEAN") { return .Some(44i32) }
+        if std.bytes.eq(s, "WARPED_FOREST") { return .Some(172i32) }
+        if std.bytes.eq(s, "WINDSWEPT_FOREST") { return .Some(34i32) }
+        if std.bytes.eq(s, "WINDSWEPT_GRAVELLY_HILLS") { return .Some(131i32) }
+        if std.bytes.eq(s, "WINDSWEPT_HILLS") { return .Some(3i32) }
+        if std.bytes.eq(s, "WINDSWEPT_SAVANNA") { return .Some(163i32) }
+        if std.bytes.eq(s, "WOODED_BADLANDS") { return .Some(38i32) }
+        if std.bytes.eq(s, "WOODED_BADLANDS_PLATEAU") { return .Some(38i32) }
+        if std.bytes.eq(s, "WOODED_HILLS") { return .Some(18i32) }
+        if std.bytes.eq(s, "WOODED_MOUNTAINS") { return .Some(34i32) }
+    }
+    .Some(UNKNOWN_BIOME_ID)
+}
+
+/// Resolves canonical `PPT_*`, `CAT_*`, and `STAGE_*` integer constants.
+priv fn cu_lookup_enum_const(raw: [u8]) -> Option<i32> {
+    if starts_at(raw, 0u64, "PPT_") {
+        let s: [u8] = raw[4u64..raw.len()]
+        if std.bytes.eq(s, "NONE") { return .Some(0i32) }
+        if std.bytes.eq(s, "RAIN") { return .Some(1i32) }
+        if std.bytes.eq(s, "SNOW") { return .Some(2i32) }
+        return .None
+    }
+    if starts_at(raw, 0u64, "CAT_") {
+        let s: [u8] = raw[4u64..raw.len()]
+        if std.bytes.eq(s, "NONE") { return .Some(0i32) }
+        if std.bytes.eq(s, "TAIGA") { return .Some(1i32) }
+        if std.bytes.eq(s, "EXTREME_HILLS") { return .Some(2i32) }
+        if std.bytes.eq(s, "JUNGLE") { return .Some(3i32) }
+        if std.bytes.eq(s, "MESA") { return .Some(4i32) }
+        if std.bytes.eq(s, "PLAINS") { return .Some(5i32) }
+        if std.bytes.eq(s, "SAVANNA") { return .Some(6i32) }
+        if std.bytes.eq(s, "ICY") { return .Some(7i32) }
+        if std.bytes.eq(s, "THE_END") { return .Some(8i32) }
+        if std.bytes.eq(s, "BEACH") { return .Some(9i32) }
+        if std.bytes.eq(s, "FOREST") { return .Some(10i32) }
+        if std.bytes.eq(s, "OCEAN") { return .Some(11i32) }
+        if std.bytes.eq(s, "DESERT") { return .Some(12i32) }
+        if std.bytes.eq(s, "RIVER") { return .Some(13i32) }
+        if std.bytes.eq(s, "SWAMP") { return .Some(14i32) }
+        if std.bytes.eq(s, "MUSHROOM") { return .Some(15i32) }
+        if std.bytes.eq(s, "NETHER") { return .Some(16i32) }
+        if std.bytes.eq(s, "UNDERGROUND") { return .Some(17i32) }
+        if std.bytes.eq(s, "MOUNTAIN") { return .Some(18i32) }
+        return .None
+    }
+    if starts_at(raw, 0u64, "STAGE_") {
+        let s: [u8] = raw[6u64..raw.len()]
+        if std.bytes.eq(s, "NONE") { return .Some(0i32) }
+        if std.bytes.eq(s, "SKY") { return .Some(1i32) }
+        if std.bytes.eq(s, "SUNSET") { return .Some(2i32) }
+        if std.bytes.eq(s, "CUSTOM_SKY") { return .Some(3i32) }
+        if std.bytes.eq(s, "SUN") { return .Some(4i32) }
+        if std.bytes.eq(s, "MOON") { return .Some(5i32) }
+        if std.bytes.eq(s, "STARS") { return .Some(6i32) }
+        if std.bytes.eq(s, "VOID") { return .Some(7i32) }
+        if std.bytes.eq(s, "TERRAIN_SOLID") { return .Some(8i32) }
+        if std.bytes.eq(s, "TERRAIN_CUTOUT_MIPPED") { return .Some(9i32) }
+        if std.bytes.eq(s, "TERRAIN_CUTOUT") { return .Some(10i32) }
+        if std.bytes.eq(s, "ENTITIES") { return .Some(11i32) }
+        if std.bytes.eq(s, "BLOCK_ENTITIES") { return .Some(12i32) }
+        if std.bytes.eq(s, "DESTROY") { return .Some(13i32) }
+        if std.bytes.eq(s, "OUTLINE") { return .Some(14i32) }
+        if std.bytes.eq(s, "DEBUG") { return .Some(15i32) }
+        if std.bytes.eq(s, "HAND_SOLID") { return .Some(16i32) }
+        if std.bytes.eq(s, "TERRAIN_TRANSLUCENT") { return .Some(17i32) }
+        if std.bytes.eq(s, "TRIPWIRE") { return .Some(18i32) }
+        if std.bytes.eq(s, "PARTICLES") { return .Some(19i32) }
+        if std.bytes.eq(s, "CLOUDS") { return .Some(20i32) }
+        if std.bytes.eq(s, "RAIN_SNOW") { return .Some(21i32) }
+        if std.bytes.eq(s, "WORLD_BORDER") { return .Some(22i32) }
+        if std.bytes.eq(s, "HAND_TRANSLUCENT") { return .Some(23i32) }
+        return .None
+    }
+    .None
+}
+
+// ============================================================================
+// 3. Parser & Bytecode Compiler
+// ============================================================================
+
+/// Raw `uniform.*` or `variable.*` declaration extracted prior to compilation.
+priv struct CuRawDecl {
+    /// Binding name without `uniform.<type>.` / `variable.<type>.`.
+    pub name: str,
+    /// Canonical `xxh64(name, 0)` hash.
+    pub name_hash: u64,
+    /// Declared value kind.
+    pub kind: ExprKind,
+    /// `true` for `uniform.*`, `false` for `variable.*`.
+    pub is_uniform: bool,
+    /// Trimmed expression source string.
+    pub expr: str,
+}
+
+/// Shared compiler tables spanning all declarations of a program.
+priv struct CuPool {
+    /// Deduplicated scalar `f32` constant pool.
+    pub consts: Vec<f32>,
+    /// Bit-pattern map (`f32.to_bits() -> const index`) for constant deduplication.
+    pub const_map: Map<u32, u32>,
+    /// Next persistent `smooth(...)` accumulator slot index.
+    pub smooth_count: u32,
+}
+
+/// Mutable state for compiling one declaration expression into a local bytecode chunk.
+priv struct CuCompiler {
+    /// Name of the declaration currently being compiled (used in diagnostics).
+    pub decl_name: str,
+    /// Current 0-based byte cursor inside `raw`.
+    pub pos: u64,
+    /// Current recursive-descent nesting depth.
+    pub depth: u32,
+    /// Local bytecode instructions emitted for this declaration.
+    pub ops: Vec<ExprOp>,
+    /// Distinct declaration indices referenced by this expression.
+    pub deps: Vec<u32>,
+    /// Current simulated operand stack height.
+    pub cur_stack: u32,
+    /// High-water mark of `cur_stack` within this declaration.
+    pub max_stack: u32,
+    /// Cumulative bytecode instruction budget used by previously compiled declarations.
+    pub prev_ops: u64,
+}
+
+/// Parses a declaration header key (`uniform.<type>.<name>` or `variable.<type>.<name>`).
+priv fn cu_parse_decl_key(key: str) -> Result<Option<(bool, ExprKind, str)>, ExprError> {
+    let raw: [u8] = key
+    let is_uniform: bool = false
+    let rest_start: u64 = 0u64
+    if starts_at(raw, 0u64, "uniform.") {
+        is_uniform = true
+        rest_start = 8u64
+    } else if starts_at(raw, 0u64, "variable.") {
+        is_uniform = false
+        rest_start = 9u64
+    } else {
+        return .Ok(.None)
+    }
+    let dot: u64 = std.bytes.find_byte(raw, rest_start, raw.len(), '.')
+    if dot >= raw.len() || dot == rest_start || dot + 1u64 >= raw.len() {
+        return .Err(.InvalidDeclaration { key: key.clone() })
+    }
+    let ty_raw: [u8] = raw[rest_start..dot]
+    let kind: ExprKind = if std.bytes.eq(ty_raw, "float") {
+        .Float
+    } else if std.bytes.eq(ty_raw, "int") {
+        .Int
+    } else if std.bytes.eq(ty_raw, "bool") {
+        .Bool
+    } else if std.bytes.eq(ty_raw, "vec2") {
+        .Vec2
+    } else if std.bytes.eq(ty_raw, "vec3") {
+        .Vec3
+    } else if std.bytes.eq(ty_raw, "vec4") {
+        .Vec4
+    } else {
+        return .Err(.InvalidDeclaration { key: key.clone() })
+    }
+    let name_raw: [u8] = raw[dot + 1u64..raw.len()]
+    if !is_ident_start(name_raw[0u64]) {
+        return .Err(.InvalidDeclaration { key: key.clone() })
+    }
+    let ni: u64 = 1u64
+    while ni < name_raw.len() {
+        if !is_ident_cont(name_raw[ni]) {
+            return .Err(.InvalidDeclaration { key: key.clone() })
+        }
+        ni += 1u64
+    }
+    .Ok(.Some((is_uniform, kind, raw_to_str(name_raw))))
+}
+
+/// Interns `val` into `pool.consts` and returns its constant index.
+priv fn cu_intern_const(mut pool: CuPool, val: f32) -> u32 {
+    let bits: u32 = val.to_bits()
+    let existing: Option<u32> = try {
+        .Some(pool.const_map.get(bits)?)
+    } catch {
+        NotFound { .. } => .None,
+    }
+    if existing is .Some(idx) {
+        return idx
+    }
+    let idx: u32 = pool.consts.len().to_u32()
+    pool.consts.push(val)
+    pool.const_map.insert(bits, idx)
+    idx
+}
+
+/// Advances `c.pos` past ASCII whitespace.
+priv fn cu_skip_ws(raw: [u8], mut c: CuCompiler) {
+    while c.pos < raw.len() && is_ws(raw[c.pos]) {
+        c.pos += 1u64
+    }
+}
+
+/// Returns a `ExprError.Syntax` tagged with the current declaration name.
+priv fn cu_syn(c: CuCompiler, pos: u64, detail: str) -> ExprError {
+    .Syntax {
+        name: c.decl_name.clone(),
+        pos: pos,
+        detail: detail.clone(),
+    }
+}
+
+/// Adjusts the simulated operand stack height by `(pops, pushes)` and checks bounds.
+priv fn cu_stack_delta(mut c: CuCompiler, pops: u32, pushes: u32) -> Result<(), ExprError> {
+    if pops <= c.cur_stack {
+        c.cur_stack -= pops
+    } else {
+        c.cur_stack = 0u32
+    }
+    c.cur_stack += pushes
+    if c.cur_stack > MAX_CUSTOM_EXPR_STACK {
+        return .Err(.LimitExceeded { detail: "expression stack depth exceeded" })
+    }
+    if c.cur_stack > c.max_stack {
+        c.max_stack = c.cur_stack
+    }
+    .Ok(())
+}
+
+/// Appends one `ExprOp` to `c.ops` while enforcing `MAX_CUSTOM_EXPR_OPS`.
+priv fn cu_emit(mut c: CuCompiler, op: ExprOp, pops: u32, pushes: u32) -> Result<u32, ExprError> {
+    if c.prev_ops + c.ops.len() >= MAX_CUSTOM_EXPR_OPS.to_u64() {
+        return .Err(.LimitExceeded { detail: "custom uniform bytecode limit exceeded" })
+    }
+    if cu_stack_delta(mut c, pops, pushes) is .Err(e) {
+        return .Err(e)
+    }
+    let idx: u32 = c.ops.len().to_u32()
+    c.ops.push(op)
+    .Ok(idx)
+}
+
+/// Records `dep_idx` in `c.deps` if not already listed.
+priv fn cu_add_dep(mut c: CuCompiler, dep_idx: u32) {
+    let i: u64 = 0u64
+    let n: u64 = c.deps.len()
+    while i < n {
+        if c.deps[i] == dep_idx {
+            return
+        }
+        i += 1u64
+    }
+    c.deps.push(dep_idx)
+}
+
+/// Returns the combined broadcast lane width for two operands (`1..=4`).
+priv fn cu_broadcast_lanes(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+/// Patches a placeholder `Jump` instruction at `idx` to target `target`.
+priv fn cu_patch_jump(mut c: CuCompiler, idx: u32, target: u32) {
+    let i: u64 = idx.to_u64()
+    if i < c.ops.len() {
+        match c.ops[i] {
+            .Jump { .. } => { c.ops[i] = .Jump { target: target } },
+            .JumpIfFalse { .. } => { c.ops[i] = .JumpIfFalse { target: target } },
+            .JumpIfTrue { .. } => { c.ops[i] = .JumpIfTrue { target: target } },
+            _ => (),
+        }
+    }
+}
+
+/// Parses a numeric literal (decimal integer/float, `0x` hex integer, or scientific notation)
+/// starting at `c.pos`, emitting `PushConst`.
+priv fn cu_parse_number(raw: [u8], mut c: CuCompiler, mut pool: CuPool) -> Result<u8, ExprError> {
+    let start: u64 = c.pos
+    let n: u64 = raw.len()
+    if start + 1u64 < n && raw[start] == '0' && (raw[start + 1u64] == 'x' || raw[start + 1u64] == 'X') {
+        c.pos += 2u64
+        while c.pos < n && uni_hex_val(raw[c.pos]) != 255u8 {
+            c.pos += 1u64
+        }
+        let hex_slice: [u8] = raw[start..c.pos]
+        if c.pos < n && (raw[c.pos] == 'u' || raw[c.pos] == 'U' || raw[c.pos] == 'l' || raw[c.pos] == 'L') {
+            c.pos += 1u64
+        }
+        match parse_unsigned_i64_lit(hex_slice) {
+            .Some(iv) => {
+                let ci: u32 = cu_intern_const(mut pool, iv.to_f32())
+                if cu_emit(mut c, .PushConst { idx: ci }, 0u32, 1u32) is .Err(e) {
+                    return .Err(e)
+                }
+                return .Ok(1u8)
+            },
+            .None => return .Err(cu_syn(c, start, "invalid hexadecimal literal")),
+        }
+    }
+    let has_int: bool = false
+    while c.pos < n && uni_is_digit(raw[c.pos]) {
+        has_int = true
+        c.pos += 1u64
+    }
+    let has_frac: bool = false
+    let has_dot: bool = false
+    if c.pos < n && raw[c.pos] == '.' {
+        has_dot = true
+        c.pos += 1u64
+        while c.pos < n && uni_is_digit(raw[c.pos]) {
+            has_frac = true
+            c.pos += 1u64
+        }
+    }
+    if !has_int && !has_frac {
+        return .Err(cu_syn(c, start, "invalid numeric literal"))
+    }
+    if has_dot && c.pos < n && raw[c.pos] == '.' {
+        return .Err(cu_syn(c, c.pos, "unexpected '.' in numeric literal"))
+    }
+    let core_end: u64 = c.pos
+    let has_exp: bool = false
+    if c.pos < n && (raw[c.pos] == 'e' || raw[c.pos] == 'E') {
+        has_exp = true
+        c.pos += 1u64
+        if c.pos < n && (raw[c.pos] == '+' || raw[c.pos] == '-') {
+            c.pos += 1u64
+        }
+        let exp_start: u64 = c.pos
+        while c.pos < n && uni_is_digit(raw[c.pos]) {
+            c.pos += 1u64
+        }
+        if c.pos == exp_start {
+            return .Err(cu_syn(c, start, "incomplete exponent in numeric literal"))
+        }
+    }
+    let exp_end: u64 = c.pos
+    if c.pos < n {
+        let suf: u8 = raw[c.pos]
+        if suf == 'f' || suf == 'F' || suf == 'd' || suf == 'D' || suf == 'u' || suf == 'U' || suf == 'l' || suf == 'L' {
+            c.pos += 1u64
+        }
+    }
+    let norm: std.bytes.Bytes = std.bytes.Bytes.with_capacity((exp_end - start) + 3u64)
+    if !has_int {
+        norm.push_byte('0')
+    }
+    norm.push_bytes(raw[start..core_end])
+    if has_dot && !has_frac {
+        norm.push_byte('0')
+    }
+    if has_exp {
+        norm.push_bytes(raw[core_end..exp_end])
+    }
+    let fv_opt: Option<f64> = try {
+        .Some(std.num.parse_f64_bytes(norm.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let fv: f32 = match fv_opt {
+        .Some(d) => {
+            let f: f32 = d.to_f32()
+            if !std.f32.is_finite(f) {
+                return .Err(cu_syn(c, start, "numeric literal out of f32 range"))
+            }
+            f
+        },
+        .None => return .Err(cu_syn(c, start, "malformed numeric literal")),
+    }
+    let ci: u32 = cu_intern_const(mut pool, fv)
+    if cu_emit(mut c, .PushConst { idx: ci }, 0u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(1u8)
+}
+
+/// Maps a single GLSL swizzle letter (`xyzw`, `rgba`, `stpq`) to a lane index (`0..=3`).
+priv fn cu_swizzle_lane(b: u8) -> Option<u8> {
+    if b == 'x' || b == 'r' || b == 's' { return .Some(0u8) }
+    if b == 'y' || b == 'g' || b == 't' { return .Some(1u8) }
+    if b == 'z' || b == 'b' || b == 'p' { return .Some(2u8) }
+    if b == 'w' || b == 'a' || b == 'q' { return .Some(3u8) }
+    .None
+}
+
+/// Parses a single `0..=3` matrix index digit following `.`.
+priv fn cu_parse_mat_digit(raw: [u8], mut c: CuCompiler) -> Option<u8> {
+    if c.pos >= raw.len() {
+        return .None
+    }
+    let b: u8 = raw[c.pos]
+    if b < '0' || b > '3' {
+        return .None
+    }
+    if c.pos + 1u64 < raw.len() && (uni_is_digit(raw[c.pos + 1u64]) || is_ident_cont(raw[c.pos + 1u64])) {
+        return .None
+    }
+    c.pos += 1u64
+    .Some(b - '0')
+}
+
+/// Compiles a unary function invocation (taking strictly 1 argument).
+priv fn cu_compile_unary_fn(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+    fname: str,
+    op: ExprOp,
+    scalar_out: bool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 0u32 })
+    }
+    let lanes: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() || raw[c.pos] != ')' {
+        if c.pos < raw.len() && raw[c.pos] == ',' {
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 2u32 })
+        }
+        return .Err(cu_syn(c, c.pos, "expected ')' after function argument"))
+    }
+    c.pos += 1u64
+    if cu_emit(mut c, op, 1u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    if scalar_out { .Ok(1u8) } else { .Ok(lanes) }
+}
+
+/// Compiles a fixed binary function invocation (taking strictly 2 arguments).
+priv fn cu_compile_binary_fn(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+    fname: str,
+    op: ExprOp,
+    scalar_out: bool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 0u32 })
+    }
+    let l1: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() || raw[c.pos] != ',' {
+        if c.pos < raw.len() && raw[c.pos] == ')' {
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 1u32 })
+        }
+        return .Err(cu_syn(c, c.pos, "expected ',' between function arguments"))
+    }
+    c.pos += 1u64
+    let l2: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() || raw[c.pos] != ')' {
+        if c.pos < raw.len() && raw[c.pos] == ',' {
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 3u32 })
+        }
+        return .Err(cu_syn(c, c.pos, "expected ')' after function arguments"))
+    }
+    c.pos += 1u64
+    if cu_emit(mut c, op, 2u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    if scalar_out { .Ok(1u8) } else { .Ok(cu_broadcast_lanes(l1, l2)) }
+}
+
+/// Compiles a fixed ternary function invocation (taking strictly 3 arguments).
+priv fn cu_compile_ternary_fn(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+    fname: str,
+    op: ExprOp,
+    scalar_out: bool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 0u32 })
+    }
+    let l1: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() || raw[c.pos] != ',' {
+        if c.pos < raw.len() && raw[c.pos] == ')' {
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 1u32 })
+        }
+        return .Err(cu_syn(c, c.pos, "expected ',' after first argument"))
+    }
+    c.pos += 1u64
+    let l2: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() || raw[c.pos] != ',' {
+        if c.pos < raw.len() && raw[c.pos] == ')' {
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 2u32 })
+        }
+        return .Err(cu_syn(c, c.pos, "expected ',' after second argument"))
+    }
+    c.pos += 1u64
+    let l3: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() || raw[c.pos] != ')' {
+        if c.pos < raw.len() && raw[c.pos] == ',' {
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 4u32 })
+        }
+        return .Err(cu_syn(c, c.pos, "expected ')' after function arguments"))
+    }
+    c.pos += 1u64
+    if cu_emit(mut c, op, 3u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    if scalar_out {
+        .Ok(1u8)
+    } else {
+        .Ok(cu_broadcast_lanes(cu_broadcast_lanes(l1, l2), l3))
+    }
+}
+
+/// Compiles a variadic left-fold function (`min`, `max`) requiring 2 or more arguments.
+priv fn cu_compile_variadic_fold(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+    fname: str,
+    op: ExprOp,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 0u32 })
+    }
+    let lanes: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let count: u32 = 1u32
+    loop {
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            return .Err(cu_syn(c, c.pos, "unclosed function argument list"))
+        }
+        if raw[c.pos] == ')' {
+            c.pos += 1u64
+            break
+        }
+        if raw[c.pos] != ',' {
+            return .Err(cu_syn(c, c.pos, "expected ',' or ')' in argument list"))
+        }
+        c.pos += 1u64
+        let next_l: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        if cu_emit(mut c, op, 2u32, 1u32) is .Err(e) {
+            return .Err(e)
+        }
+        lanes = cu_broadcast_lanes(lanes, next_l)
+        count += 1u32
+    }
+    if count < 2u32 {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: count })
+    }
+    .Ok(lanes)
+}
+
+/// Compiles short-circuiting variadic `and(a, b, ...)` or `or(a, b, ...)` (2+ arguments).
+priv fn cu_compile_logic_fn(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+    fname: str,
+    is_and: bool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 0u32 })
+    }
+    let base_stack: u32 = c.cur_stack
+    if cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) {
+        return .Err(e)
+    }
+    let jumps: Vec<u32> = Vec.new<u32>()
+    let count: u32 = 1u32
+    loop {
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            return .Err(cu_syn(c, c.pos, "unclosed logical function call"))
+        }
+        if raw[c.pos] == ')' {
+            c.pos += 1u64
+            break
+        }
+        if raw[c.pos] != ',' {
+            return .Err(cu_syn(c, c.pos, "expected ',' or ')' in logical call"))
+        }
+        c.pos += 1u64
+        if cu_emit(mut c, .Dup, 0u32, 1u32) is .Err(e) {
+            return .Err(e)
+        }
+        let jop: ExprOp = if is_and { .JumpIfFalse { target: 0u32 } } else { .JumpIfTrue { target: 0u32 } }
+        let jidx: u32 = match cu_emit(mut c, jop, 1u32, 0u32) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(e),
+        }
+        jumps.push(jidx)
+        if cu_emit(mut c, .Pop, 1u32, 0u32) is .Err(e) {
+            return .Err(e)
+        }
+        if cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) {
+            return .Err(e)
+        }
+        count += 1u32
+    }
+    if count < 2u32 {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: count })
+    }
+    let end_ip: u32 = c.ops.len().to_u32()
+    let ji: u64 = 0u64
+    while ji < jumps.len() {
+        cu_patch_jump(mut c, jumps[ji], end_ip)
+        ji += 1u64
+    }
+    c.cur_stack = base_stack + 1u32
+    if cu_emit(mut c, .ToBool, 1u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(1u8)
+}
+
+/// Compiles multi-branch `if(c1, v1, [c2, v2, ...], else_v)` (odd arity `>= 3`) using jumps.
+priv fn cu_compile_if(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: "if", got: 0u32 })
+    }
+    let base_stack: u32 = c.cur_stack
+    let end_jumps: Vec<u32> = Vec.new<u32>()
+    let out_lanes: u8 = 1u8
+    let args: u32 = 0u32
+    loop {
+        c.cur_stack = base_stack
+        let first_l: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        args += 1u32
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            return .Err(cu_syn(c, c.pos, "unclosed 'if(...)' call"))
+        }
+        if raw[c.pos] == ')' {
+            // Final `else` expression reached.
+            c.pos += 1u64
+            if args < 3u32 {
+                return .Err(.WrongArity { name: c.decl_name.clone(), func: "if", got: args })
+            }
+            out_lanes = cu_broadcast_lanes(out_lanes, first_l)
+            break
+        }
+        if raw[c.pos] != ',' {
+            return .Err(cu_syn(c, c.pos, "expected ',' or ')' inside 'if(...)'"))
+        }
+        c.pos += 1u64
+        let jf: u32 = match cu_emit(mut c, .JumpIfFalse { target: 0u32 }, 1u32, 0u32) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(e),
+        }
+        let val_l: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        args += 1u32
+        out_lanes = cu_broadcast_lanes(out_lanes, val_l)
+        let je: u32 = match cu_emit(mut c, .Jump { target: 0u32 }, 0u32, 0u32) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(e),
+        }
+        end_jumps.push(je)
+        cu_patch_jump(mut c, jf, c.ops.len().to_u32())
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            return .Err(cu_syn(c, c.pos, "unclosed 'if(...)' call"))
+        }
+        if raw[c.pos] == ')' {
+            // Even argument count: missing default `else` branch.
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: "if", got: args })
+        }
+        if raw[c.pos] != ',' {
+            return .Err(cu_syn(c, c.pos, "expected ',' before next 'if' branch"))
+        }
+        c.pos += 1u64
+    }
+    let end_ip: u32 = c.ops.len().to_u32()
+    let ji: u64 = 0u64
+    while ji < end_jumps.len() {
+        cu_patch_jump(mut c, end_jumps[ji], end_ip)
+        ji += 1u64
+    }
+    c.cur_stack = base_stack + 1u32
+    .Ok(out_lanes)
+}
+
+/// Compiles `in(x, a1, a2, ...)` (2+ arguments) with O(1) stack depth and short-circuiting.
+priv fn cu_compile_in(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: "in", got: 0u32 })
+    }
+    let base_stack: u32 = c.cur_stack
+    if cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) {
+        return .Err(e)
+    }
+    let hit_jumps: Vec<u32> = Vec.new<u32>()
+    let count: u32 = 1u32
+    loop {
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            return .Err(cu_syn(c, c.pos, "unclosed 'in(...)' call"))
+        }
+        if raw[c.pos] == ')' {
+            c.pos += 1u64
+            break
+        }
+        if raw[c.pos] != ',' {
+            return .Err(cu_syn(c, c.pos, "expected ',' or ')' inside 'in(...)'"))
+        }
+        c.pos += 1u64
+        if cu_emit(mut c, .Dup, 0u32, 1u32) is .Err(e) {
+            return .Err(e)
+        }
+        if cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) {
+            return .Err(e)
+        }
+        if cu_emit(mut c, .Eq, 2u32, 1u32) is .Err(e) {
+            return .Err(e)
+        }
+        let jh: u32 = match cu_emit(mut c, .JumpIfTrue { target: 0u32 }, 1u32, 0u32) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(e),
+        }
+        hit_jumps.push(jh)
+        count += 1u32
+    }
+    if count < 2u32 {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: "in", got: count })
+    }
+    if cu_emit(mut c, .Pop, 1u32, 0u32) is .Err(e) {
+        return .Err(e)
+    }
+    if cu_emit(mut c, .PushBool { val: false }, 0u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    let jdone: u32 = match cu_emit(mut c, .Jump { target: 0u32 }, 0u32, 0u32) {
+        .Ok(i) => i,
+        .Err(e) => return .Err(e),
+    }
+    let hit_ip: u32 = c.ops.len().to_u32()
+    let ji: u64 = 0u64
+    while ji < hit_jumps.len() {
+        cu_patch_jump(mut c, hit_jumps[ji], hit_ip)
+        ji += 1u64
+    }
+    c.cur_stack = base_stack + 1u32
+    if cu_emit(mut c, .Pop, 1u32, 0u32) is .Err(e) {
+        return .Err(e)
+    }
+    if cu_emit(mut c, .PushBool { val: true }, 0u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    cu_patch_jump(mut c, jdone, c.ops.len().to_u32())
+    c.cur_stack = base_stack + 1u32
+    .Ok(1u8)
+}
+
+/// Compiles `smooth(...)` supporting 1-, 2-, 3-, and 4-argument OptiFine/Iris forms:
+/// - `smooth(val)` -> `fadeUp = 1.0`, `fadeDown = 1.0`
+/// - `smooth(val, fadeTime)` -> `fadeUp = fadeTime`, `fadeDown = fadeTime`
+/// - `smooth(val, fadeUp, fadeDown)` -> Iris auto-slot form
+/// - `smooth(id, val, fadeUp, fadeDown)` -> legacy OptiFine explicit-ID form (`id` ignored; per-call-site slot)
+priv fn cu_compile_smooth(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: "smooth", got: 0u32 })
+    }
+    let count: u32 = 0u32
+    loop {
+        let arg_lanes: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        if count == 0u32 && arg_lanes > 1u8 {
+            if cu_emit(mut c, .Swizzle { len: 1u8, mask: 0u8 }, 1u32, 1u32) is .Err(e) {
+                return .Err(e)
+            }
+        }
+        count += 1u32
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            return .Err(cu_syn(c, c.pos, "unclosed 'smooth(...)' call"))
+        }
+        if raw[c.pos] == ')' {
+            c.pos += 1u64
+            break
+        }
+        if raw[c.pos] != ',' {
+            return .Err(cu_syn(c, c.pos, "expected ',' or ')' inside 'smooth(...)'"))
+        }
+        c.pos += 1u64
+        if count >= 4u32 {
+            return .Err(.WrongArity { name: c.decl_name.clone(), func: "smooth", got: count + 1u32 })
+        }
+    }
+    if count == 1u32 {
+        let one: u32 = cu_intern_const(mut pool, 1.0f32)
+        if cu_emit(mut c, .PushConst { idx: one }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+        if cu_emit(mut c, .PushConst { idx: one }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+    } else if count == 2u32 {
+        if cu_emit(mut c, .Dup, 0u32, 1u32) is .Err(e) { return .Err(e) }
+    } else if count == 3u32 {
+        ()
+    } else if count == 4u32 {
+        // Stack holds `[id, val, fadeUp, fadeDown]`; `id` is dropped right after `Smooth`.
+        ()
+    } else {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: "smooth", got: count })
+    }
+    let slot: u32 = pool.smooth_count
+    pool.smooth_count += 1u32
+    if cu_emit(mut c, .Smooth { slot: slot }, 3u32, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    if count == 4u32 {
+        // Stack currently holds `[id, smoothed]`; retain lane 1 (`smoothed`) and drop `id`.
+        if cu_emit(mut c, .MakeVec { target_lanes: 2u8, arg_count: 2u8 }, 2u32, 1u32) is .Err(e) {
+            return .Err(e)
+        }
+        if cu_emit(mut c, .Swizzle { len: 1u8, mask: 1u8 }, 1u32, 1u32) is .Err(e) {
+            return .Err(e)
+        }
+    }
+    .Ok(1u8)
+}
+
+/// Compiles `vec2(...)`, `vec3(...)`, or `vec4(...)` enforcing GLSL lane packing rules.
+priv fn cu_compile_vec_ctor(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+    fname: str,
+    target_lanes: u8,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos < raw.len() && raw[c.pos] == ')' {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: 0u32 })
+    }
+    let arg_count: u32 = 0u32
+    let total_lanes: u32 = 0u32
+    let prev_lanes: u32 = 0u32
+    loop {
+        let l: u8 = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        prev_lanes = total_lanes
+        total_lanes += l.to_u32()
+        arg_count += 1u32
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            return .Err(cu_syn(c, c.pos, "unclosed vector constructor"))
+        }
+        if raw[c.pos] == ')' {
+            c.pos += 1u64
+            break
+        }
+        if raw[c.pos] != ',' {
+            return .Err(cu_syn(c, c.pos, "expected ',' or ')' in vector constructor"))
+        }
+        c.pos += 1u64
+    }
+    let need: u32 = target_lanes.to_u32()
+    if !(total_lanes == 1u32 || (total_lanes >= need && prev_lanes < need)) {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: arg_count })
+    }
+    if arg_count > 4u32 {
+        return .Err(.WrongArity { name: c.decl_name.clone(), func: fname.clone(), got: arg_count })
+    }
+    if cu_emit(mut c, .MakeVec { target_lanes: target_lanes, arg_count: arg_count.to_u8() }, arg_count, 1u32) is .Err(e) {
+        return .Err(e)
+    }
+    .Ok(target_lanes)
+}
+
+/// Dispatches a function or vector constructor call whose opening `(` has just been consumed.
+priv fn cu_compile_call(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+    fn_bytes: [u8],
+) -> Result<u8, ExprError> {
+    if std.bytes.eq(fn_bytes, "if") { return cu_compile_if(raw, decls, name_to_idx, mut c, mut pool) }
+    if std.bytes.eq(fn_bytes, "in") { return cu_compile_in(raw, decls, name_to_idx, mut c, mut pool) }
+    if std.bytes.eq(fn_bytes, "smooth") { return cu_compile_smooth(raw, decls, name_to_idx, mut c, mut pool) }
+    if std.bytes.eq(fn_bytes, "vec2") { return cu_compile_vec_ctor(raw, decls, name_to_idx, mut c, mut pool, "vec2", 2u8) }
+    if std.bytes.eq(fn_bytes, "vec3") { return cu_compile_vec_ctor(raw, decls, name_to_idx, mut c, mut pool, "vec3", 3u8) }
+    if std.bytes.eq(fn_bytes, "vec4") { return cu_compile_vec_ctor(raw, decls, name_to_idx, mut c, mut pool, "vec4", 4u8) }
+    if std.bytes.eq(fn_bytes, "min") { return cu_compile_variadic_fold(raw, decls, name_to_idx, mut c, mut pool, "min", .Min) }
+    if std.bytes.eq(fn_bytes, "max") { return cu_compile_variadic_fold(raw, decls, name_to_idx, mut c, mut pool, "max", .Max) }
+    if std.bytes.eq(fn_bytes, "and") { return cu_compile_logic_fn(raw, decls, name_to_idx, mut c, mut pool, "and", true) }
+    if std.bytes.eq(fn_bytes, "or") { return cu_compile_logic_fn(raw, decls, name_to_idx, mut c, mut pool, "or", false) }
+    if std.bytes.eq(fn_bytes, "not") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "not", .Not, true) }
+    if std.bytes.eq(fn_bytes, "clamp") { return cu_compile_ternary_fn(raw, decls, name_to_idx, mut c, mut pool, "clamp", .Clamp, false) }
+    if std.bytes.eq(fn_bytes, "mix") { return cu_compile_ternary_fn(raw, decls, name_to_idx, mut c, mut pool, "mix", .Mix, false) }
+    if std.bytes.eq(fn_bytes, "lerp") { return cu_compile_ternary_fn(raw, decls, name_to_idx, mut c, mut pool, "lerp", .Mix, false) }
+    if std.bytes.eq(fn_bytes, "between") { return cu_compile_ternary_fn(raw, decls, name_to_idx, mut c, mut pool, "between", .Between, true) }
+    if std.bytes.eq(fn_bytes, "equals") { return cu_compile_ternary_fn(raw, decls, name_to_idx, mut c, mut pool, "equals", .Equals, true) }
+    if std.bytes.eq(fn_bytes, "abs") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "abs", .Abs, false) }
+    if std.bytes.eq(fn_bytes, "floor") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "floor", .Floor, false) }
+    if std.bytes.eq(fn_bytes, "ceil") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "ceil", .Ceil, false) }
+    if std.bytes.eq(fn_bytes, "exp") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "exp", .Exp, false) }
+    if std.bytes.eq(fn_bytes, "exp2") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "exp2", .Exp2, false) }
+    if std.bytes.eq(fn_bytes, "frac") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "frac", .Frac, false) }
+    if std.bytes.eq(fn_bytes, "fract") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "fract", .Frac, false) }
+    if std.bytes.eq(fn_bytes, "log") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "log", .Log, false) }
+    if std.bytes.eq(fn_bytes, "log2") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "log2", .Log2, false) }
+    if std.bytes.eq(fn_bytes, "log10") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "log10", .Log10, false) }
+    if std.bytes.eq(fn_bytes, "round") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "round", .Round, false) }
+    if std.bytes.eq(fn_bytes, "trunc") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "trunc", .Trunc, false) }
+    if std.bytes.eq(fn_bytes, "signum") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "signum", .Signum, false) }
+    if std.bytes.eq(fn_bytes, "sign") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "sign", .Signum, false) }
+    if std.bytes.eq(fn_bytes, "sqrt") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "sqrt", .Sqrt, false) }
+    if std.bytes.eq(fn_bytes, "sin") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "sin", .Sin, false) }
+    if std.bytes.eq(fn_bytes, "cos") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "cos", .Cos, false) }
+    if std.bytes.eq(fn_bytes, "asin") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "asin", .Asin, false) }
+    if std.bytes.eq(fn_bytes, "acos") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "acos", .Acos, false) }
+    if std.bytes.eq(fn_bytes, "tan") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "tan", .Tan, false) }
+    if std.bytes.eq(fn_bytes, "atan") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "atan", .Atan, false) }
+    if std.bytes.eq(fn_bytes, "atan2") { return cu_compile_binary_fn(raw, decls, name_to_idx, mut c, mut pool, "atan2", .Atan2, false) }
+    if std.bytes.eq(fn_bytes, "torad") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "torad", .ToRad, false) }
+    if std.bytes.eq(fn_bytes, "todeg") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "todeg", .ToDeg, false) }
+    if std.bytes.eq(fn_bytes, "pow") { return cu_compile_binary_fn(raw, decls, name_to_idx, mut c, mut pool, "pow", .Pow, false) }
+    if std.bytes.eq(fn_bytes, "fmod") { return cu_compile_binary_fn(raw, decls, name_to_idx, mut c, mut pool, "fmod", .Fmod, false) }
+    if std.bytes.eq(fn_bytes, "length") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "length", .Length, true) }
+    if std.bytes.eq(fn_bytes, "dot") { return cu_compile_binary_fn(raw, decls, name_to_idx, mut c, mut pool, "dot", .Dot, true) }
+    if std.bytes.eq(fn_bytes, "normalize") { return cu_compile_unary_fn(raw, decls, name_to_idx, mut c, mut pool, "normalize", .Normalize, false) }
+    .Err(.UnknownFunction {
+        name: c.decl_name.clone(),
+        func: raw_to_str(fn_bytes),
+    })
+}
+
+/// Parses a primary expression and any trailing `.swizzle` or `.col.row` matrix selectors.
+priv fn cu_parse_postfix(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() {
+        return .Err(cu_syn(c, c.pos, "unexpected end of expression"))
+    }
+    let ch: u8 = raw[c.pos]
+    let lanes: u8 = 1u8
+    if ch == '(' {
+        if c.depth >= CU_MAX_DEPTH {
+            return .Err(.DepthExceeded { name: c.decl_name.clone() })
+        }
+        let open: u64 = c.pos
+        c.pos += 1u64
+        c.depth += 1u32
+        lanes = match cu_parse_or(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        c.depth -= 1u32
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() || raw[c.pos] != ')' {
+            return .Err(cu_syn(c, open, "unclosed '('"))
+        }
+        c.pos += 1u64
+    } else if uni_is_digit(ch) || (ch == '.' && c.pos + 1u64 < raw.len() && uni_is_digit(raw[c.pos + 1u64])) {
+        lanes = match cu_parse_number(raw, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+    } else if is_ident_start(ch) {
+        let start: u64 = c.pos
+        let end: u64 = scan_ident_end(raw, start, raw.len())
+        c.pos = end
+        let id_bytes: [u8] = raw[start..end]
+        cu_skip_ws(raw, mut c)
+        if c.pos < raw.len() && raw[c.pos] == '(' {
+            if c.depth >= CU_MAX_DEPTH {
+                return .Err(.DepthExceeded { name: c.decl_name.clone() })
+            }
+            c.pos += 1u64
+            c.depth += 1u32
+            lanes = match cu_compile_call(raw, decls, name_to_idx, mut c, mut pool, id_bytes) {
+                .Ok(l) => l,
+                .Err(e) => return .Err(e),
+            }
+            c.depth -= 1u32
+        } else if std.bytes.eq(id_bytes, "true") {
+            if cu_emit(mut c, .PushBool { val: true }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+            lanes = 1u8
+        } else if std.bytes.eq(id_bytes, "false") {
+            if cu_emit(mut c, .PushBool { val: false }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+            lanes = 1u8
+        } else if std.bytes.eq(id_bytes, "pi") {
+            let ci: u32 = cu_intern_const(mut pool, std.f32.PI)
+            if cu_emit(mut c, .PushConst { idx: ci }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+            lanes = 1u8
+        } else if cu_lookup_matrix(id_bytes) is .Some(mat_id) {
+            if c.pos >= raw.len() || raw[c.pos] != '.' {
+                return .Err(cu_syn(c, start, "matrix uniform requires '.col' or '.col.row' selector"))
+            }
+            c.pos += 1u64
+            let col: u8 = match cu_parse_mat_digit(raw, mut c) {
+                .Some(d) => d,
+                .None => return .Err(cu_syn(c, c.pos, "expected matrix column digit 0..3")),
+            }
+            if c.pos < raw.len() && raw[c.pos] == '.' && c.pos + 1u64 < raw.len() && uni_is_digit(raw[c.pos + 1u64]) {
+                c.pos += 1u64
+                let row: u8 = match cu_parse_mat_digit(raw, mut c) {
+                    .Some(d) => d,
+                    .None => return .Err(cu_syn(c, c.pos, "expected matrix row digit 0..3")),
+                }
+                let elem: u8 = col * 4u8 + row
+                if cu_emit(mut c, .LoadMatElem { id: mat_id, elem: elem }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+                lanes = 1u8
+            } else {
+                if cu_emit(mut c, .LoadMatCol { id: mat_id, col: col }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+                lanes = 4u8
+            }
+        } else {
+            let ident_str: str = raw_to_str(id_bytes)
+            if name_to_idx.index_of_str_opt(ident_str) is .Some(mslot) {
+                let vals: [u64] = name_to_idx.values_view()
+                let didx: u64 = vals[mslot]
+                cu_add_dep(mut c, didx.to_u32())
+                if cu_emit(mut c, .LoadSlot { slot: didx.to_u32() }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+                lanes = ExprKind.lane_count(decls[didx].kind)
+            } else if cu_lookup_builtin(id_bytes) is .Some(bi) {
+                if cu_emit(mut c, .LoadBuiltin { id: bi.id }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+                lanes = bi.lanes
+            } else if cu_lookup_biome_bytes(id_bytes) is .Some(bid) {
+                let ci: u32 = cu_intern_const(mut pool, bid.to_f32())
+                if cu_emit(mut c, .PushConst { idx: ci }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+                lanes = 1u8
+            } else if cu_lookup_enum_const(id_bytes) is .Some(ec) {
+                let ci: u32 = cu_intern_const(mut pool, ec.to_f32())
+                if cu_emit(mut c, .PushConst { idx: ci }, 0u32, 1u32) is .Err(e) { return .Err(e) }
+                lanes = 1u8
+            } else {
+                return .Err(.UnknownIdent {
+                    name: c.decl_name.clone(),
+                    ident: move ident_str,
+                })
+            }
+        }
+    } else {
+        return .Err(cu_syn(c, c.pos, "unexpected token"))
+    }
+
+    // Parse zero or more trailing `.swizzle` selectors (e.g. `.x`, `.rgb`, `.xy`).
+    loop {
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() || raw[c.pos] != '.' {
+            break
+        }
+        c.pos += 1u64
+        let sw_start: u64 = c.pos
+        while c.pos < raw.len() && is_ident_cont(raw[c.pos]) {
+            c.pos += 1u64
+        }
+        let sw: [u8] = raw[sw_start..c.pos]
+        if lanes == 1u8 || sw.len() == 0u64 || sw.len() > 4u64 {
+            return .Err(.InvalidSwizzle { name: c.decl_name.clone(), swizzle: raw_to_str(sw) })
+        }
+        let mask: u8 = 0u8
+        let si: u64 = 0u64
+        while si < sw.len() {
+            let lane: u8 = match cu_swizzle_lane(sw[si]) {
+                .Some(l) => l,
+                .None => return .Err(.InvalidSwizzle { name: c.decl_name.clone(), swizzle: raw_to_str(sw) }),
+            }
+            if lane >= lanes {
+                return .Err(.InvalidSwizzle { name: c.decl_name.clone(), swizzle: raw_to_str(sw) })
+            }
+            let shift: u8 = (si.to_u8()) * 2u8
+            mask = mask | (lane << shift)
+            si += 1u64
+        }
+        let out_len: u8 = sw.len().to_u8()
+        if cu_emit(mut c, .Swizzle { len: out_len, mask: mask }, 1u32, 1u32) is .Err(e) {
+            return .Err(e)
+        }
+        lanes = out_len
+    }
+    .Ok(lanes)
+}
+
+/// Parses unary `-`, `+`, and `!` operators.
+priv fn cu_parse_unary(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    cu_skip_ws(raw, mut c)
+    if c.pos >= raw.len() {
+        return .Err(cu_syn(c, c.pos, "unexpected end of expression"))
+    }
+    let ch: u8 = raw[c.pos]
+    if ch == '-' || ch == '+' || ch == '!' {
+        if c.depth >= CU_MAX_DEPTH {
+            return .Err(.DepthExceeded { name: c.decl_name.clone() })
+        }
+        c.pos += 1u64
+        c.depth += 1u32
+        let lanes: u8 = match cu_parse_unary(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        c.depth -= 1u32
+        if ch == '-' {
+            if cu_emit(mut c, .Neg, 1u32, 1u32) is .Err(e) { return .Err(e) }
+            return .Ok(lanes)
+        }
+        if ch == '!' {
+            if cu_emit(mut c, .Not, 1u32, 1u32) is .Err(e) { return .Err(e) }
+            return .Ok(1u8)
+        }
+        return .Ok(lanes)
+    }
+    cu_parse_postfix(raw, decls, name_to_idx, mut c, mut pool)
+}
+
+/// Parses multiplicative `*`, `/`, and `%` expressions.
+priv fn cu_parse_mul(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    let lanes: u8 = match cu_parse_unary(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            break
+        }
+        let ch: u8 = raw[c.pos]
+        let op: ExprOp = if ch == '*' {
+            .Mul
+        } else if ch == '/' {
+            .Div
+        } else if ch == '%' {
+            .Mod
+        } else {
+            break
+        }
+        c.pos += 1u64
+        let rl: u8 = match cu_parse_unary(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        if cu_emit(mut c, op, 2u32, 1u32) is .Err(e) { return .Err(e) }
+        lanes = cu_broadcast_lanes(lanes, rl)
+    }
+    .Ok(lanes)
+}
+
+/// Parses additive `+` and `-` expressions.
+priv fn cu_parse_add(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    let lanes: u8 = match cu_parse_mul(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            break
+        }
+        let ch: u8 = raw[c.pos]
+        let op: ExprOp = if ch == '+' {
+            .Add
+        } else if ch == '-' {
+            .Sub
+        } else {
+            break
+        }
+        c.pos += 1u64
+        let rl: u8 = match cu_parse_mul(raw, decls, name_to_idx, mut c, mut pool) {
+            .Ok(l) => l,
+            .Err(e) => return .Err(e),
+        }
+        if cu_emit(mut c, op, 2u32, 1u32) is .Err(e) { return .Err(e) }
+        lanes = cu_broadcast_lanes(lanes, rl)
+    }
+    .Ok(lanes)
+}
+
+/// Parses relational `<`, `<=`, `>`, and `>=` expressions.
+priv fn cu_parse_rel(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    let lanes: u8 = match cu_parse_add(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        cu_skip_ws(raw, mut c)
+        if c.pos >= raw.len() {
+            break
+        }
+        let op: ExprOp = if starts_at(raw, c.pos, "<=") {
+            c.pos += 2u64
+            .Le
+        } else if starts_at(raw, c.pos, ">=") {
+            c.pos += 2u64
+            .Ge
+        } else if raw[c.pos] == '<' {
+            c.pos += 1u64
+            .Lt
+        } else if raw[c.pos] == '>' {
+            c.pos += 1u64
+            .Gt
+        } else {
+            break
+        }
+        if cu_parse_add(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) { return .Err(e) }
+        if cu_emit(mut c, op, 2u32, 1u32) is .Err(e) { return .Err(e) }
+        lanes = 1u8
+    }
+    .Ok(lanes)
+}
+
+/// Parses equality `==` and `!=` expressions.
+priv fn cu_parse_eq(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    let lanes: u8 = match cu_parse_rel(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    loop {
+        cu_skip_ws(raw, mut c)
+        let op: ExprOp = if starts_at(raw, c.pos, "==") {
+            c.pos += 2u64
+            .Eq
+        } else if starts_at(raw, c.pos, "!=") {
+            c.pos += 2u64
+            .Ne
+        } else {
+            break
+        }
+        if cu_parse_rel(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) { return .Err(e) }
+        if cu_emit(mut c, op, 2u32, 1u32) is .Err(e) { return .Err(e) }
+        lanes = 1u8
+    }
+    .Ok(lanes)
+}
+
+/// Parses short-circuiting logical AND (`&&`) expressions.
+priv fn cu_parse_and(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    let base_stack: u32 = c.cur_stack
+    let lanes: u8 = match cu_parse_eq(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let has_op: bool = false
+    let jumps: Vec<u32> = Vec.new<u32>()
+    loop {
+        cu_skip_ws(raw, mut c)
+        if !starts_at(raw, c.pos, "&&") {
+            break
+        }
+        has_op = true
+        c.pos += 2u64
+        if cu_emit(mut c, .Dup, 0u32, 1u32) is .Err(e) { return .Err(e) }
+        let jf: u32 = match cu_emit(mut c, .JumpIfFalse { target: 0u32 }, 1u32, 0u32) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(e),
+        }
+        jumps.push(jf)
+        if cu_emit(mut c, .Pop, 1u32, 0u32) is .Err(e) { return .Err(e) }
+        if cu_parse_eq(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) { return .Err(e) }
+    }
+    if has_op {
+        let end_ip: u32 = c.ops.len().to_u32()
+        let ji: u64 = 0u64
+        while ji < jumps.len() {
+            cu_patch_jump(mut c, jumps[ji], end_ip)
+            ji += 1u64
+        }
+        c.cur_stack = base_stack + 1u32
+        if cu_emit(mut c, .ToBool, 1u32, 1u32) is .Err(e) { return .Err(e) }
+        return .Ok(1u8)
+    }
+    .Ok(lanes)
+}
+
+/// Parses short-circuiting logical OR (`||`) expressions.
+priv fn cu_parse_or(
+    raw: [u8],
+    decls: [CuRawDecl],
+    name_to_idx: Map<str, u64>,
+    mut c: CuCompiler,
+    mut pool: CuPool,
+) -> Result<u8, ExprError> {
+    let base_stack: u32 = c.cur_stack
+    let lanes: u8 = match cu_parse_and(raw, decls, name_to_idx, mut c, mut pool) {
+        .Ok(l) => l,
+        .Err(e) => return .Err(e),
+    }
+    let has_op: bool = false
+    let jumps: Vec<u32> = Vec.new<u32>()
+    loop {
+        cu_skip_ws(raw, mut c)
+        if !starts_at(raw, c.pos, "||") {
+            break
+        }
+        has_op = true
+        c.pos += 2u64
+        if cu_emit(mut c, .Dup, 0u32, 1u32) is .Err(e) { return .Err(e) }
+        let jt: u32 = match cu_emit(mut c, .JumpIfTrue { target: 0u32 }, 1u32, 0u32) {
+            .Ok(i) => i,
+            .Err(e) => return .Err(e),
+        }
+        jumps.push(jt)
+        if cu_emit(mut c, .Pop, 1u32, 0u32) is .Err(e) { return .Err(e) }
+        if cu_parse_and(raw, decls, name_to_idx, mut c, mut pool) is .Err(e) { return .Err(e) }
+    }
+    if has_op {
+        let end_ip: u32 = c.ops.len().to_u32()
+        let ji: u64 = 0u64
+        while ji < jumps.len() {
+            cu_patch_jump(mut c, jumps[ji], end_ip)
+            ji += 1u64
+        }
+        c.cur_stack = base_stack + 1u32
+        if cu_emit(mut c, .ToBool, 1u32, 1u32) is .Err(e) { return .Err(e) }
+        return .Ok(1u8)
+    }
+    .Ok(lanes)
+}
+
+/// Relocates a single `ExprOp` jump target by `base` when flattening into `prog.ops`.
+priv fn cu_relocate_op(op: ExprOp, base: u32) -> ExprOp {
+    match op {
+        .Jump { target } => .Jump { target: target + base },
+        .JumpIfFalse { target } => .JumpIfFalse { target: target + base },
+        .JumpIfTrue { target } => .JumpIfTrue { target: target + base },
+        _ => op,
+    }
+}
+
+/// Parses and compiles all `uniform.<type>.<name>` and `variable.<type>.<name>` declarations
+/// in `props_src` into a topologically ordered `CustomUniformProgram`.
+///
+/// Supports backslash line continuations, skips unrelated `.properties` lines and `#`/`!`
+/// comments, and applies last-write-wins semantics for duplicate names (run
+/// `preprocess_properties_conditionals` first when evaluating `#if`/`#else` branches).
+pub fn parse_custom_uniform_props(props_src: str) -> Result<CustomUniformProgram, ExprError> {
+    let entries: Vec<PropEntry> = collect_properties_lines(props_src)
+    let decls: Vec<CuRawDecl> = Vec.new<CuRawDecl>()
+    let name_to_idx: Map<str, u64> = Map.new<str, u64>()
+
+    let ei: u64 = 0u64
+    let elen: u64 = entries.len()
+    while ei < elen {
+        let key: str = entries[ei].key.clone()
+        let val: str = entries[ei].value.clone()
+        match cu_parse_decl_key(key) {
+            .Ok(.Some((is_uniform, kind, name))) => {
+                if name_to_idx.index_of_str_opt(name) is .Some(mslot) {
+                    let vals: [u64] = name_to_idx.values_view()
+                    let slot: u64 = vals[mslot]
+                    decls[slot] = CuRawDecl {
+                        name: name.clone(),
+                        name_hash: custom_uniform_hash(name),
+                        kind: kind,
+                        is_uniform: is_uniform,
+                        expr: move val,
+                    }
+                } else {
+                    if decls.len() >= MAX_CUSTOM_UNIFORMS.to_u64() {
+                        return .Err(.LimitExceeded { detail: "custom uniform declaration limit exceeded" })
+                    }
+                    let slot: u64 = decls.len()
+                    let h: u64 = custom_uniform_hash(name)
+                    name_to_idx.insert(name.clone(), slot)
+                    decls.push(CuRawDecl {
+                        name: move name,
+                        name_hash: h,
+                        kind: kind,
+                        is_uniform: is_uniform,
+                        expr: move val,
+                    })
+                }
+            },
+            .Ok(.None) => (),
+            .Err(_) => return .Err(.InvalidDeclaration { key: key.clone() }),
+        }
+        ei += 1u64
+    }
+
+    let dcount: u64 = decls.len()
+    if dcount == 0u64 {
+        return .Ok(CustomUniformProgram {
+            ops: Vec.new<ExprOp>(),
+            consts: Vec.new<f32>(),
+            uniforms: Vec.new<CustomUniformMeta>(),
+            uniform_slots: Vec.new<u32>(),
+            decl_count: 0u32,
+            smooth_count: 0u32,
+            max_stack: 0u32,
+        })
+    }
+
+    let pool: CuPool = CuPool {
+        consts: Vec.new<f32>(),
+        const_map: Map.new<u32, u32>(),
+        smooth_count: 0u32,
+    }
+
+    // Pass 1: Compile each declaration independently and collect CSR dependency slices.
+    let tmp_ops: Vec<ExprOp> = Vec.new<ExprOp>()
+    let chunk_starts: Vec<u32> = Vec.with_capacity<u32>(dcount)
+    let chunk_lens: Vec<u32> = Vec.with_capacity<u32>(dcount)
+    let dep_flat: Vec<u32> = Vec.new<u32>()
+    let dep_starts: Vec<u32> = Vec.with_capacity<u32>(dcount)
+    let dep_lens: Vec<u32> = Vec.with_capacity<u32>(dcount)
+    let in_degree: Vec<u32> = Vec.filled<u32>(dcount, 0u32)
+    let max_stack: u32 = 1u32
+
+    let di: u64 = 0u64
+    while di < dcount {
+        let dname: str = decls[di].name.clone()
+        let dkind: ExprKind = decls[di].kind
+        let dexpr: str = decls[di].expr.clone()
+        let raw: [u8] = dexpr
+        let comp: CuCompiler = CuCompiler {
+            decl_name: dname.clone(),
+            pos: 0u64,
+            depth: 0u32,
+            ops: Vec.new<ExprOp>(),
+            deps: Vec.new<u32>(),
+            cur_stack: 0u32,
+            max_stack: 1u32,
+            prev_ops: tmp_ops.len(),
+        }
+        cu_skip_ws(raw, mut comp)
+        if comp.pos >= raw.len() {
+            return .Err(.EmptyExpression { name: move dname })
+        }
+        if cu_parse_or(raw, decls.view_of(), name_to_idx, mut comp, mut pool) is .Err(e) {
+            return .Err(e)
+        }
+        cu_skip_ws(raw, mut comp)
+        if comp.pos < raw.len() {
+            return .Err(cu_syn(comp, comp.pos, "unexpected trailing token"))
+        }
+        if cu_emit(mut comp, .StoreSlot { slot: di.to_u32(), kind: dkind }, 1u32, 0u32) is .Err(e) {
+            return .Err(e)
+        }
+        if comp.max_stack > max_stack {
+            max_stack = comp.max_stack
+        }
+        chunk_starts.push(tmp_ops.len().to_u32())
+        chunk_lens.push(comp.ops.len().to_u32())
+        let oi: u64 = 0u64
+        while oi < comp.ops.len() {
+            tmp_ops.push(comp.ops[oi])
+            oi += 1u64
+        }
+        dep_starts.push(dep_flat.len().to_u32())
+        dep_lens.push(comp.deps.len().to_u32())
+        in_degree[di] = comp.deps.len().to_u32()
+        let ki: u64 = 0u64
+        while ki < comp.deps.len() {
+            dep_flat.push(comp.deps[ki])
+            ki += 1u64
+        }
+        di += 1u64
+    }
+
+    // Pass 2: Build reverse adjacency (dep -> dependent) CSR for Kahn's topological sort.
+    let out_counts: Vec<u32> = Vec.filled<u32>(dcount, 0u32)
+    let dfi: u64 = 0u64
+    while dfi < dep_flat.len() {
+        let dep: u64 = dep_flat[dfi].to_u64()
+        out_counts[dep] += 1u32
+        dfi += 1u64
+    }
+    let rev_offsets: Vec<u32> = Vec.filled<u32>(dcount + 1u64, 0u32)
+    let ri: u64 = 0u64
+    while ri < dcount {
+        rev_offsets[ri + 1u64] = rev_offsets[ri] + out_counts[ri]
+        ri += 1u64
+    }
+    let rev_cursor: Vec<u32> = Vec.with_capacity<u32>(dcount)
+    ri = 0u64
+    while ri < dcount {
+        rev_cursor.push(rev_offsets[ri])
+        ri += 1u64
+    }
+    let rev_edges: Vec<u32> = Vec.filled<u32>(dep_flat.len(), 0u32)
+    di = 0u64
+    while di < dcount {
+        let ds: u64 = dep_starts[di].to_u64()
+        let dl: u64 = dep_lens[di].to_u64()
+        let ki: u64 = 0u64
+        while ki < dl {
+            let dep: u64 = dep_flat[ds + ki].to_u64()
+            let pos: u64 = rev_cursor[dep].to_u64()
+            rev_edges[pos] = di.to_u32()
+            rev_cursor[dep] += 1u32
+            ki += 1u64
+        }
+        di += 1u64
+    }
+
+    // Deterministic FIFO queue seeded in declaration order.
+    let queue: Vec<u32> = Vec.with_capacity<u32>(dcount)
+    di = 0u64
+    while di < dcount {
+        if in_degree[di] == 0u32 {
+            queue.push(di.to_u32())
+        }
+        di += 1u64
+    }
+    let qhead: u64 = 0u64
+    while qhead < queue.len() {
+        let cur: u64 = queue[qhead].to_u64()
+        qhead += 1u64
+        let rs: u64 = rev_offsets[cur].to_u64()
+        let re: u64 = rev_offsets[cur + 1u64].to_u64()
+        let ei2: u64 = rs
+        while ei2 < re {
+            let nxt: u64 = rev_edges[ei2].to_u64()
+            in_degree[nxt] -= 1u32
+            if in_degree[nxt] == 0u32 {
+                queue.push(nxt.to_u32())
+            }
+            ei2 += 1u64
+        }
+    }
+    if queue.len() < dcount {
+        // Walk upstream dependencies of an unresolved node to report a true cycle member.
+        let cur: u64 = 0u64
+        while cur < dcount && in_degree[cur] == 0u32 {
+            cur += 1u64
+        }
+        let step: u64 = 0u64
+        while step < dcount {
+            let ds: u64 = dep_starts[cur].to_u64()
+            let dl: u64 = dep_lens[cur].to_u64()
+            let ki: u64 = 0u64
+            let moved: bool = false
+            while ki < dl {
+                let dep: u64 = dep_flat[ds + ki].to_u64()
+                if in_degree[dep] > 0u32 {
+                    cur = dep
+                    moved = true
+                    break
+                }
+                ki += 1u64
+            }
+            if !moved {
+                break
+            }
+            step += 1u64
+        }
+        return .Err(.Cycle { name: decls[cur].name.clone() })
+    }
+
+    // Pass 3: Flatten chunks in topological order, relocating local jump targets.
+    let final_ops: Vec<ExprOp> = Vec.with_capacity<ExprOp>(tmp_ops.len())
+    let ti: u64 = 0u64
+    while ti < dcount {
+        let node: u64 = queue[ti].to_u64()
+        let cs: u64 = chunk_starts[node].to_u64()
+        let cl: u64 = chunk_lens[node].to_u64()
+        let base: u32 = final_ops.len().to_u32()
+        let oi: u64 = 0u64
+        while oi < cl {
+            final_ops.push(cu_relocate_op(tmp_ops[cs + oi], base))
+            oi += 1u64
+        }
+        ti += 1u64
+    }
+
+    let uniforms: Vec<CustomUniformMeta> = Vec.new<CustomUniformMeta>()
+    let uniform_slots: Vec<u32> = Vec.new<u32>()
+    di = 0u64
+    while di < dcount {
+        if decls[di].is_uniform {
+            uniforms.push(CustomUniformMeta {
+                name: decls[di].name.clone(),
+                name_hash: decls[di].name_hash,
+                kind: decls[di].kind,
+                slot: di.to_u32(),
+            })
+            uniform_slots.push(di.to_u32())
+        }
+        di += 1u64
+    }
+
+    .Ok(CustomUniformProgram {
+        ops: move final_ops,
+        consts: move pool.consts,
+        uniforms: move uniforms,
+        uniform_slots: move uniform_slots,
+        decl_count: dcount.to_u32(),
+        smooth_count: pool.smooth_count,
+        max_stack: max_stack,
+    })
+}
+
+// ============================================================================
+// 4. Zero-Allocation Stack-VM Evaluator
+// ============================================================================
+
+/// Replaces `NaN` and infinities with `0.0`.
+priv fn cu_safe(x: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { 0.0f32 }
+}
+
+/// Clamps `x` to `[lo, hi]`.
+priv fn cu_clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    std.f32.min(std.f32.max(x, lo), hi)
+}
+
+/// Zero-safe division returning `0.0` on division by zero or non-finite output.
+priv fn cu_div(a: f32, b: f32) -> f32 {
+    if b == 0.0f32 { 0.0f32 } else { cu_safe(a / b) }
+}
+
+/// Zero-safe truncated remainder (`a % b`).
+priv fn cu_mod(a: f32, b: f32) -> f32 {
+    if b == 0.0f32 { 0.0f32 } else { cu_safe(a - b * std.f32.trunc(a / b)) }
+}
+
+/// Zero-safe floored modulus (`a - b * floor(a / b)`).
+priv fn cu_fmod(a: f32, b: f32) -> f32 {
+    if b == 0.0f32 { 0.0f32 } else { cu_safe(a - b * std.f32.floor(a / b)) }
+}
+
+/// Domain-safe exponentiation returning `0.0` on invalid domains or non-finite output.
+priv fn cu_pow(a: f32, b: f32) -> f32 {
+    if b == 0.0f32 {
+        return 1.0f32
+    }
+    if a == 0.0f32 {
+        return 0.0f32
+    }
+    if a < 0.0f32 && b != std.f32.trunc(b) {
+        return 0.0f32
+    }
+    cu_safe(std.f32.pow(a, b))
+}
+
+/// Returns a scalar `CuSlot`.
+priv fn cu_s1(x: f32) -> CuSlot {
+    CuSlot { lanes: 1u8, v: [cu_safe(x), 0.0f32, 0.0f32, 0.0f32] }
+}
+
+/// Returns a `bool`-encoded scalar `CuSlot` (`1.0` or `0.0`).
+priv fn cu_sb(v: bool) -> CuSlot {
+    CuSlot { lanes: 1u8, v: [if v { 1.0f32 } else { 0.0f32 }, 0.0f32, 0.0f32, 0.0f32] }
+}
+
+/// Reads lane `i` of `s`, broadcasting lane 0 when `s` is scalar (`lanes == 1`).
+priv fn cu_lane(s: CuSlot, i: u64) -> f32 {
+    if s.lanes == 1u8 { s.v[0u64] } else { s.v[i] }
+}
+
+/// Reads built-in parameter `id` from `b` into a `CuSlot`.
+priv fn cu_read_builtin(b: ExprBuiltins, id: u8) -> CuSlot {
+    match id {
+        0u8 => cu_s1(b.viewWidth),
+        1u8 => cu_s1(b.viewHeight),
+        2u8 => cu_s1(b.aspectRatio),
+        3u8 => cu_s1(b.frameTime),
+        4u8 => cu_s1(b.frameTimeCounter),
+        5u8 => cu_s1(b.frameCounter.to_f32()),
+        6u8 => cu_s1(b.worldTime.to_f32()),
+        7u8 => cu_s1(b.worldDay.to_f32()),
+        8u8 => cu_s1(b.sunAngle),
+        9u8 => cu_s1(b.shadowAngle),
+        10u8 => cu_s1(b.rainStrength),
+        11u8 => cu_s1(b.wetness),
+        12u8 => CuSlot { lanes: 2u8, v: [b.eyeBrightness[0u64].to_f32(), b.eyeBrightness[1u64].to_f32(), 0.0f32, 0.0f32] },
+        13u8 => CuSlot { lanes: 2u8, v: [b.eyeBrightnessSmooth[0u64].to_f32(), b.eyeBrightnessSmooth[1u64].to_f32(), 0.0f32, 0.0f32] },
+        14u8 => cu_s1(b.nightVision),
+        15u8 => cu_s1(b.blindness),
+        16u8 => cu_s1(b.darknessFactor),
+        17u8 => cu_s1(b.isEyeInWater.to_f32()),
+        18u8 => cu_s1(b.near),
+        19u8 => cu_s1(b.far),
+        20u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.cameraPosition[0u64]), cu_safe(b.cameraPosition[1u64]), cu_safe(b.cameraPosition[2u64]), 0.0f32] },
+        21u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.previousCameraPosition[0u64]), cu_safe(b.previousCameraPosition[1u64]), cu_safe(b.previousCameraPosition[2u64]), 0.0f32] },
+        22u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.sunPosition[0u64]), cu_safe(b.sunPosition[1u64]), cu_safe(b.sunPosition[2u64]), 0.0f32] },
+        23u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.moonPosition[0u64]), cu_safe(b.moonPosition[1u64]), cu_safe(b.moonPosition[2u64]), 0.0f32] },
+        24u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.shadowLightPosition[0u64]), cu_safe(b.shadowLightPosition[1u64]), cu_safe(b.shadowLightPosition[2u64]), 0.0f32] },
+        25u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.upPosition[0u64]), cu_safe(b.upPosition[1u64]), cu_safe(b.upPosition[2u64]), 0.0f32] },
+        26u8 => cu_s1(b.moonPhase.to_f32()),
+        27u8 => cu_s1(b.biome.to_f32()),
+        28u8 => cu_s1(b.biome_category.to_f32()),
+        29u8 => cu_s1(b.biome_precipitation.to_f32()),
+        30u8 => cu_sb(b.is_alive),
+        31u8 => cu_sb(b.is_burning),
+        32u8 => cu_sb(b.is_in_lava),
+        33u8 => cu_sb(b.is_in_water),
+        34u8 => cu_sb(b.is_invisible),
+        35u8 => cu_sb(b.is_on_ground),
+        36u8 => cu_sb(b.is_riding),
+        37u8 => cu_sb(b.is_sneaking),
+        38u8 => cu_sb(b.is_sprinting),
+        39u8 => cu_sb(b.is_wet),
+        40u8 => cu_s1(b.health),
+        41u8 => cu_s1(b.maxHealth),
+        42u8 => cu_s1(b.heldItemId.to_f32()),
+        43u8 => cu_s1(b.heldBlockLightValue.to_f32()),
+        44u8 => cu_s1(b.screenBrightness),
+        45u8 => cu_s1(b.renderStage.to_f32()),
+        46u8 => cu_sb(b.isRightHanded),
+        47u8 => cu_s1(b.playerMood),
+        48u8 => cu_s1(b.fogDensity),
+        49u8 => cu_s1(b.centerDepthSmooth),
+        50u8 => cu_sb(b.hideGUI),
+        51u8 => cu_sb(b.firstPersonCamera),
+        52u8 => cu_sb(b.isSpectator),
+        53u8 => cu_s1(b.eyeAltitude),
+        54u8 => cu_s1(b.thunderStrength),
+        55u8 => cu_s1(b.endFlashIntensity),
+        56u8 => cu_s1(b.currentPlayerHealth),
+        57u8 => cu_s1(b.maxPlayerHealth),
+        58u8 => cu_s1(b.currentPlayerHunger),
+        59u8 => cu_s1(b.currentPlayerAir),
+        60u8 => cu_sb(b.is_hurt),
+        61u8 => cu_sb(b.hasSkylight),
+        62u8 => cu_s1(b.heldItemId2.to_f32()),
+        63u8 => cu_s1(b.heldBlockLightValue2.to_f32()),
+        64u8 => cu_s1(b.fogStart),
+        65u8 => cu_s1(b.fogEnd),
+        66u8 => cu_s1(b.fogMode.to_f32()),
+        67u8 => cu_s1(b.alphaTestRef),
+        68u8 => cu_s1(b.entityId.to_f32()),
+        69u8 => cu_s1(b.blockEntityId.to_f32()),
+        70u8 => CuSlot { lanes: 2u8, v: [b.atlasSize[0u64].to_f32(), b.atlasSize[1u64].to_f32(), 0.0f32, 0.0f32] },
+        71u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.skyColor[0u64]), cu_safe(b.skyColor[1u64]), cu_safe(b.skyColor[2u64]), 0.0f32] },
+        72u8 => CuSlot { lanes: 3u8, v: [cu_safe(b.fogColor[0u64]), cu_safe(b.fogColor[1u64]), cu_safe(b.fogColor[2u64]), 0.0f32] },
+        73u8 => CuSlot { lanes: 4u8, v: [cu_safe(b.lightningBoltPosition[0u64]), cu_safe(b.lightningBoltPosition[1u64]), cu_safe(b.lightningBoltPosition[2u64]), cu_safe(b.lightningBoltPosition[3u64])] },
+        74u8 => CuSlot { lanes: 4u8, v: [cu_safe(b.entityColor[0u64]), cu_safe(b.entityColor[1u64]), cu_safe(b.entityColor[2u64]), cu_safe(b.entityColor[3u64])] },
+        _ => cu_s1(0.0f32),
+    }
+}
+
+/// Reads element `elem` (`0..=15`) from built-in matrix `id` in `b`.
+priv fn cu_read_mat_elem(b: ExprBuiltins, id: u8, elem: u8) -> f32 {
+    if elem >= 16u8 {
+        return 0.0f32
+    }
+    let idx: u64 = elem.to_u64()
+    let v: f32 = match id {
+        0u8 => b.gbufferModelView[idx],
+        1u8 => b.gbufferModelViewInverse[idx],
+        2u8 => b.gbufferPreviousModelView[idx],
+        3u8 => b.gbufferProjection[idx],
+        4u8 => b.gbufferProjectionInverse[idx],
+        5u8 => b.gbufferPreviousProjection[idx],
+        6u8 => b.shadowModelView[idx],
+        7u8 => b.shadowModelViewInverse[idx],
+        8u8 => b.shadowProjection[idx],
+        9u8 => b.shadowProjectionInverse[idx],
+        _ => 0.0f32,
+    }
+    cu_safe(v)
+}
+
+/// Coerces `src` to the declared `kind` when writing a declaration slot.
+priv fn cu_coerce(src: CuSlot, kind: ExprKind) -> CuSlot {
+    match kind {
+        .Float => cu_s1(src.v[0u64]),
+        .Int => {
+            let clamped: f32 = cu_clamp_f32(cu_safe(src.v[0u64]), -CU_MAX_SAFE_I32_F32, CU_MAX_SAFE_I32_F32)
+            cu_s1(std.f32.trunc(clamped))
+        },
+        .Bool => cu_sb(src.v[0u64] != 0.0f32),
+        .Vec2 => CuSlot {
+            lanes: 2u8,
+            v: [cu_safe(cu_lane(src, 0u64)), cu_safe(cu_lane(src, 1u64)), 0.0f32, 0.0f32],
+        },
+        .Vec3 => CuSlot {
+            lanes: 3u8,
+            v: [cu_safe(cu_lane(src, 0u64)), cu_safe(cu_lane(src, 1u64)), cu_safe(cu_lane(src, 2u64)), 0.0f32],
+        },
+        .Vec4 => CuSlot {
+            lanes: 4u8,
+            v: [cu_safe(cu_lane(src, 0u64)), cu_safe(cu_lane(src, 1u64)), cu_safe(cu_lane(src, 2u64)), cu_safe(cu_lane(src, 3u64))],
+        },
+    }
+}
+
+/// Applies a single-lane unary scalar math opcode (`tag`) to `x`.
+priv fn cu_eval_unary_scalar(x: f32, tag: u8) -> f32 {
+    match tag {
+        0u8 => cu_safe(-x),
+        1u8 => cu_safe(std.f32.abs(x)),
+        2u8 => cu_safe(std.f32.floor(x)),
+        3u8 => cu_safe(std.f32.ceil(x)),
+        4u8 => cu_safe(std.f32.exp(x)),
+        5u8 => cu_safe(x - std.f32.floor(x)),
+        6u8 => if x <= 0.0f32 { 0.0f32 } else { cu_safe(std.f32.ln(x)) },
+        7u8 => if x <= 0.0f32 { 0.0f32 } else { cu_safe(std.f32.log2(x)) },
+        8u8 => if x <= 0.0f32 { 0.0f32 } else { cu_safe(std.f32.log10(x)) },
+        9u8 => cu_safe(std.f32.exp2(x)),
+        10u8 => cu_safe(std.f32.round(x)),
+        11u8 => cu_safe(std.f32.trunc(x)),
+        12u8 => if x > 0.0f32 { 1.0f32 } else if x < 0.0f32 { -1.0f32 } else { 0.0f32 },
+        13u8 => if x <= 0.0f32 { 0.0f32 } else { cu_safe(std.f32.sqrt(x)) },
+        14u8 => cu_safe(std.f32.sin(x)),
+        15u8 => cu_safe(std.f32.cos(x)),
+        16u8 => cu_safe(std.f32.asin(cu_clamp_f32(x, -1.0f32, 1.0f32))),
+        17u8 => cu_safe(std.f32.acos(cu_clamp_f32(x, -1.0f32, 1.0f32))),
+        18u8 => cu_safe(std.f32.tan(x)),
+        19u8 => cu_safe(std.f32.atan(x)),
+        20u8 => cu_safe(x * CU_DEG_TO_RAD),
+        21u8 => cu_safe(x * CU_RAD_TO_DEG),
+        _ => x,
+    }
+}
+
+/// Applies unary scalar math `tag` componentwise across all active lanes of `a`.
+priv fn cu_unary_vec(a: CuSlot, tag: u8) -> CuSlot {
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let n: u64 = a.lanes.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        out[i] = cu_eval_unary_scalar(a.v[i], tag)
+        i += 1u64
+    }
+    CuSlot { lanes: a.lanes, v: out }
+}
+
+/// Applies binary scalar math `tag` componentwise with scalar-to-vector broadcast.
+priv fn cu_binary_vec(a: CuSlot, b: CuSlot, tag: u8) -> CuSlot {
+    let lanes: u8 = cu_broadcast_lanes(a.lanes, b.lanes)
+    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let n: u64 = lanes.to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        let x: f32 = cu_lane(a, i)
+        let y: f32 = cu_lane(b, i)
+        out[i] = match tag {
+            0u8 => cu_safe(x + y),
+            1u8 => cu_safe(x - y),
+            2u8 => cu_safe(x * y),
+            3u8 => cu_div(x, y),
+            4u8 => cu_mod(x, y),
+            5u8 => cu_fmod(x, y),
+            6u8 => std.f32.min(x, y),
+            7u8 => std.f32.max(x, y),
+            8u8 => cu_pow(x, y),
+            9u8 => cu_safe(std.f32.atan2(x, y)),
+            _ => 0.0f32,
+        }
+        i += 1u64
+    }
+    CuSlot { lanes: lanes, v: out }
+}
+
+/// Compares `a` and `b` for equality across all broadcast lanes.
+priv fn cu_slots_eq(a: CuSlot, b: CuSlot) -> bool {
+    let n: u64 = cu_broadcast_lanes(a.lanes, b.lanes).to_u64()
+    let i: u64 = 0u64
+    while i < n {
+        if cu_lane(a, i) != cu_lane(b, i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Evaluates `prog` against built-in frame parameters `b`, updating persistent `smooth(...)`
+/// accumulators and writing all evaluated `uniform.*` values into `state.outputs`.
+///
+/// Performs zero heap allocations. Smoothing uses frame-rate-independent exponential decay
+/// `alpha = 1.0 - exp(-frameTime / fade)` (initializing directly to the target on the first
+/// evaluation, and snapping immediately when `fade <= 0.0`).
+///
+/// If `state` was not allocated for `prog` (any buffer shorter than required), returns without
+/// modifying `state`.
+@budget(max_heap_allocs: 0)
+pub fn eval_custom_uniforms(
+    prog: CustomUniformProgram,
+    mut state: CustomUniformState,
+    b: ExprBuiltins,
+) {
+    let ops_len: u64 = prog.ops.len()
+    let const_len: u64 = prog.consts.len()
+    let stack_cap: u64 = state.stack.len()
+    let slot_cap: u64 = state.slots.len()
+    let smooth_cap: u64 = state.smooth_vals.len()
+    let ulen: u64 = prog.uniform_slots.len()
+    if slot_cap < prog.decl_count.to_u64()
+        || stack_cap < prog.max_stack.to_u64()
+        || smooth_cap < prog.smooth_count.to_u64()
+        || state.smooth_init.len() < prog.smooth_count.to_u64()
+        || state.outputs.len() < ulen
+    {
+        return
+    }
+
+    let dt: f32 = cu_safe(b.frameTime)
+    let ip: u64 = 0u64
+    let sp: u64 = 0u64
+    while ip < ops_len {
+        let op: ExprOp = prog.ops[ip]
+        ip += 1u64
+        match op {
+            .PushConst { idx } => {
+                let ci: u64 = idx.to_u64()
+                if sp < stack_cap && ci < const_len {
+                    state.stack[sp] = cu_s1(prog.consts[ci])
+                    sp += 1u64
+                }
+            },
+            .PushBool { val } => {
+                if sp < stack_cap {
+                    state.stack[sp] = cu_sb(val)
+                    sp += 1u64
+                }
+            },
+            .LoadBuiltin { id } => {
+                if sp < stack_cap {
+                    state.stack[sp] = cu_read_builtin(b, id)
+                    sp += 1u64
+                }
+            },
+            .LoadMatElem { id, elem } => {
+                if sp < stack_cap {
+                    state.stack[sp] = cu_s1(cu_read_mat_elem(b, id, elem))
+                    sp += 1u64
+                }
+            },
+            .LoadMatCol { id, col } => {
+                if sp < stack_cap && col < 4u8 {
+                    let base: u8 = col * 4u8
+                    state.stack[sp] = CuSlot {
+                        lanes: 4u8,
+                        v: [
+                            cu_read_mat_elem(b, id, base),
+                            cu_read_mat_elem(b, id, base + 1u8),
+                            cu_read_mat_elem(b, id, base + 2u8),
+                            cu_read_mat_elem(b, id, base + 3u8),
+                        ],
+                    }
+                    sp += 1u64
+                }
+            },
+            .LoadSlot { slot } => {
+                let si: u64 = slot.to_u64()
+                if sp < stack_cap && si < slot_cap {
+                    state.stack[sp] = state.slots[si]
+                    sp += 1u64
+                }
+            },
+            .StoreSlot { slot, kind } => {
+                let si: u64 = slot.to_u64()
+                if sp > 0u64 && si < slot_cap {
+                    sp -= 1u64
+                    state.slots[si] = cu_coerce(state.stack[sp], kind)
+                }
+            },
+            .Dup => {
+                if sp > 0u64 && sp < stack_cap {
+                    state.stack[sp] = state.stack[sp - 1u64]
+                    sp += 1u64
+                }
+            },
+            .Pop => {
+                if sp > 0u64 {
+                    sp -= 1u64
+                }
+            },
+            .Jump { target } => {
+                ip = target.to_u64()
+            },
+            .JumpIfFalse { target } => {
+                if sp > 0u64 {
+                    sp -= 1u64
+                    if state.stack[sp].v[0u64] == 0.0f32 {
+                        ip = target.to_u64()
+                    }
+                }
+            },
+            .JumpIfTrue { target } => {
+                if sp > 0u64 {
+                    sp -= 1u64
+                    if state.stack[sp].v[0u64] != 0.0f32 {
+                        ip = target.to_u64()
+                    }
+                }
+            },
+            .Not => {
+                if sp > 0u64 {
+                    state.stack[sp - 1u64] = cu_sb(state.stack[sp - 1u64].v[0u64] == 0.0f32)
+                }
+            },
+            .ToBool => {
+                if sp > 0u64 {
+                    state.stack[sp - 1u64] = cu_sb(state.stack[sp - 1u64].v[0u64] != 0.0f32)
+                }
+            },
+            .Neg => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 0u8) },
+            .Abs => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 1u8) },
+            .Floor => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 2u8) },
+            .Ceil => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 3u8) },
+            .Exp => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 4u8) },
+            .Frac => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 5u8) },
+            .Log => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 6u8) },
+            .Log2 => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 7u8) },
+            .Log10 => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 8u8) },
+            .Exp2 => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 9u8) },
+            .Round => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 10u8) },
+            .Trunc => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 11u8) },
+            .Signum => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 12u8) },
+            .Sqrt => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 13u8) },
+            .Sin => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 14u8) },
+            .Cos => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 15u8) },
+            .Asin => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 16u8) },
+            .Acos => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 17u8) },
+            .Tan => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 18u8) },
+            .Atan => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 19u8) },
+            .ToRad => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 20u8) },
+            .ToDeg => if sp > 0u64 { state.stack[sp - 1u64] = cu_unary_vec(state.stack[sp - 1u64], 21u8) },
+            .Add => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 0u8) },
+            .Sub => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 1u8) },
+            .Mul => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 2u8) },
+            .Div => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 3u8) },
+            .Mod => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 4u8) },
+            .Fmod => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 5u8) },
+            .Min => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 6u8) },
+            .Max => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 7u8) },
+            .Pow => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 8u8) },
+            .Atan2 => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_binary_vec(state.stack[sp - 1u64], state.stack[sp], 9u8) },
+            .Eq => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_sb(cu_slots_eq(state.stack[sp - 1u64], state.stack[sp])) },
+            .Ne => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_sb(!cu_slots_eq(state.stack[sp - 1u64], state.stack[sp])) },
+            .Lt => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_sb(state.stack[sp - 1u64].v[0u64] < state.stack[sp].v[0u64]) },
+            .Le => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_sb(state.stack[sp - 1u64].v[0u64] <= state.stack[sp].v[0u64]) },
+            .Gt => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_sb(state.stack[sp - 1u64].v[0u64] > state.stack[sp].v[0u64]) },
+            .Ge => if sp >= 2u64 { sp -= 1u64; state.stack[sp - 1u64] = cu_sb(state.stack[sp - 1u64].v[0u64] >= state.stack[sp].v[0u64]) },
+            .Swizzle { len, mask } => {
+                if sp > 0u64 {
+                    let src: CuSlot = state.stack[sp - 1u64]
+                    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    let n: u64 = len.to_u64()
+                    let i: u64 = 0u64
+                    while i < n {
+                        let shift: u8 = (i.to_u8()) * 2u8
+                        let lane: u64 = ((mask >> shift) & 3u8).to_u64()
+                        out[i] = src.v[lane]
+                        i += 1u64
+                    }
+                    state.stack[sp - 1u64] = CuSlot { lanes: len, v: out }
+                }
+            },
+            .MakeVec { target_lanes, arg_count } => {
+                let ac: u64 = arg_count.to_u64()
+                if ac > 0u64 && sp >= ac {
+                    let base: u64 = sp - ac
+                    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    let tl: u64 = target_lanes.to_u64()
+                    if ac == 1u64 && state.stack[base].lanes == 1u8 {
+                        let sv: f32 = state.stack[base].v[0u64]
+                        let k: u64 = 0u64
+                        while k < tl {
+                            out[k] = sv
+                            k += 1u64
+                        }
+                    } else {
+                        let w: u64 = 0u64
+                        let ai: u64 = 0u64
+                        while ai < ac && w < tl {
+                            let arg: CuSlot = state.stack[base + ai]
+                            let al: u64 = arg.lanes.to_u64()
+                            let li: u64 = 0u64
+                            while li < al && w < tl {
+                                out[w] = arg.v[li]
+                                w += 1u64
+                                li += 1u64
+                            }
+                            ai += 1u64
+                        }
+                    }
+                    state.stack[base] = CuSlot { lanes: target_lanes, v: out }
+                    sp = base + 1u64
+                }
+            },
+            .Clamp => {
+                if sp >= 3u64 {
+                    let x: CuSlot = state.stack[sp - 3u64]
+                    let lo: CuSlot = state.stack[sp - 2u64]
+                    let hi: CuSlot = state.stack[sp - 1u64]
+                    sp -= 2u64
+                    let lanes: u8 = cu_broadcast_lanes(cu_broadcast_lanes(x.lanes, lo.lanes), hi.lanes)
+                    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    let i: u64 = 0u64
+                    while i < lanes.to_u64() {
+                        out[i] = cu_clamp_f32(cu_lane(x, i), cu_lane(lo, i), cu_lane(hi, i))
+                        i += 1u64
+                    }
+                    state.stack[sp - 1u64] = CuSlot { lanes: lanes, v: out }
+                }
+            },
+            .Mix => {
+                if sp >= 3u64 {
+                    let a: CuSlot = state.stack[sp - 3u64]
+                    let c2: CuSlot = state.stack[sp - 2u64]
+                    let t: CuSlot = state.stack[sp - 1u64]
+                    sp -= 2u64
+                    let lanes: u8 = cu_broadcast_lanes(cu_broadcast_lanes(a.lanes, c2.lanes), t.lanes)
+                    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    let i: u64 = 0u64
+                    while i < lanes.to_u64() {
+                        let av: f32 = cu_lane(a, i)
+                        let bv: f32 = cu_lane(c2, i)
+                        let tv: f32 = cu_lane(t, i)
+                        out[i] = cu_safe(av + (bv - av) * tv)
+                        i += 1u64
+                    }
+                    state.stack[sp - 1u64] = CuSlot { lanes: lanes, v: out }
+                }
+            },
+            .Between => {
+                if sp >= 3u64 {
+                    let x: f32 = state.stack[sp - 3u64].v[0u64]
+                    let lo: f32 = state.stack[sp - 2u64].v[0u64]
+                    let hi: f32 = state.stack[sp - 1u64].v[0u64]
+                    sp -= 2u64
+                    state.stack[sp - 1u64] = cu_sb(x >= lo && x <= hi)
+                }
+            },
+            .Equals => {
+                if sp >= 3u64 {
+                    let x: f32 = state.stack[sp - 3u64].v[0u64]
+                    let y: f32 = state.stack[sp - 2u64].v[0u64]
+                    let eps: f32 = std.f32.abs(state.stack[sp - 1u64].v[0u64])
+                    sp -= 2u64
+                    state.stack[sp - 1u64] = cu_sb(std.f32.abs(x - y) <= eps)
+                }
+            },
+            .Length => {
+                if sp > 0u64 {
+                    let a: CuSlot = state.stack[sp - 1u64]
+                    let sum: f32 = 0.0f32
+                    let i: u64 = 0u64
+                    while i < a.lanes.to_u64() {
+                        sum += a.v[i] * a.v[i]
+                        i += 1u64
+                    }
+                    state.stack[sp - 1u64] = if sum <= 0.0f32 { cu_s1(0.0f32) } else { cu_s1(std.f32.sqrt(sum)) }
+                }
+            },
+            .Dot => {
+                if sp >= 2u64 {
+                    let a: CuSlot = state.stack[sp - 2u64]
+                    let c2: CuSlot = state.stack[sp - 1u64]
+                    sp -= 1u64
+                    let n: u64 = cu_broadcast_lanes(a.lanes, c2.lanes).to_u64()
+                    let sum: f32 = 0.0f32
+                    let i: u64 = 0u64
+                    while i < n {
+                        sum += cu_lane(a, i) * cu_lane(c2, i)
+                        i += 1u64
+                    }
+                    state.stack[sp - 1u64] = cu_s1(sum)
+                }
+            },
+            .Normalize => {
+                if sp > 0u64 {
+                    let a: CuSlot = state.stack[sp - 1u64]
+                    let n: u64 = a.lanes.to_u64()
+                    let sum: f32 = 0.0f32
+                    let i: u64 = 0u64
+                    while i < n {
+                        sum += a.v[i] * a.v[i]
+                        i += 1u64
+                    }
+                    let out: [f32; 4] = [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+                    if sum > 0.0f32 && std.f32.is_finite(sum) {
+                        let inv: f32 = 1.0f32 / std.f32.sqrt(sum)
+                        if std.f32.is_finite(inv) {
+                            i = 0u64
+                            while i < n {
+                                out[i] = cu_safe(a.v[i] * inv)
+                                i += 1u64
+                            }
+                        }
+                    }
+                    state.stack[sp - 1u64] = CuSlot { lanes: a.lanes, v: out }
+                }
+            },
+            .Smooth { slot } => {
+                let si: u64 = slot.to_u64()
+                if sp >= 3u64 && si < smooth_cap {
+                    let target: f32 = state.stack[sp - 3u64].v[0u64]
+                    let fade_up: f32 = state.stack[sp - 2u64].v[0u64]
+                    let fade_down: f32 = state.stack[sp - 1u64].v[0u64]
+                    sp -= 2u64
+                    let res: f32 = if !state.smooth_init[si] {
+                        state.smooth_init[si] = true
+                        target
+                    } else {
+                        let prev: f32 = state.smooth_vals[si]
+                        let fade: f32 = if target >= prev { fade_up } else { fade_down }
+                        if dt <= 0.0f32 {
+                            prev
+                        } else if fade <= 0.0f32 {
+                            target
+                        } else {
+                            let alpha: f32 = 1.0f32 - std.f32.exp(-dt / fade)
+                            cu_safe(prev + (target - prev) * alpha)
+                        }
+                    }
+                    state.smooth_vals[si] = res
+                    state.stack[sp - 1u64] = cu_s1(res)
+                }
+            },
+        }
+    }
+
+    let ui: u64 = 0u64
+    while ui < ulen {
+        let slot_idx: u64 = prog.uniform_slots[ui].to_u64()
+        if slot_idx < slot_cap {
+            let cur: EvaluatedUniform = state.outputs[ui]
+            state.outputs[ui] = EvaluatedUniform {
+                name_hash: cur.name_hash,
+                kind: cur.kind,
+                value: state.slots[slot_idx].v,
+            }
+        }
+        ui += 1u64
+    }
+}
