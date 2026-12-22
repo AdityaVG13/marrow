@@ -96,6 +96,11 @@ public final class Mc21PatchPlan {
     public static final String MOJANG_STATE_HOLDER = "net/minecraft/world/level/block/state/StateHolder";
     public static final String MOJANG_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String MOJANG_REPOSITORY_SOURCE = "net/minecraft/server/packs/repository/RepositorySource";
+    public static final String MOJANG_PREPARATION_BARRIER =
+        "net/minecraft/server/packs/resources/PreparableReloadListener$PreparationBarrier";
+    public static final String MOJANG_RESOURCE_MANAGER =
+        "net/minecraft/server/packs/resources/ResourceManager";
+    public static final String MOJANG_GL_STATE_MANAGER = "com/mojang/blaze3d/platform/GlStateManager";
 
     private static final String DESC_MINECRAFT_INIT = "(L" + MOJANG_GAME_CONFIG + ";)V";
     private static final String DESC_RENDER_LEVEL =
@@ -129,6 +134,11 @@ public final class Mc21PatchPlan {
         "(L" + MOJANG_BLOCK_PLACE_CONTEXT + ";)L" + MOJANG_INTERACTION_RESULT + ";";
     private static final String DESC_PERFORM_COMMAND =
         "(Lcom/mojang/brigadier/ParseResults;Ljava/lang/String;)V";
+    private static final String DESC_MODEL_RELOAD =
+        "(L" + MOJANG_PREPARATION_BARRIER + ";L" + MOJANG_RESOURCE_MANAGER
+            + ";L" + MOJANG_PROFILER_FILLER + ";L" + MOJANG_PROFILER_FILLER
+            + ";Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)"
+            + "Ljava/util/concurrent/CompletableFuture;";
     private static final String DESC_MODEL_APPLY =
         "(L" + MOJANG_MODEL_MANAGER_RELOAD_STATE + ";L" + MOJANG_PROFILER_FILLER + ";)V";
     private static final String DESC_FOG_SETUP_COLOR =
@@ -503,6 +513,9 @@ public final class Mc21PatchPlan {
         b.tail(false, true, MOJANG_LEVEL_RENDERER, "renderSky", DESC_RENDER_SKY,
             BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
             Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(0));
+        // Vanilla cloud veto ordered strictly before renderClouds gbuffer HEAD so skipped clouds never enter a stage.
+        b.headVeto(false, true, MOJANG_LEVEL_RENDERER, "renderClouds", DESC_RENDER_CLOUDS,
+            BRIDGE_CLASS, "shouldSkipVanillaClouds", "()Z");
         b.head(false, true, MOJANG_LEVEL_RENDERER, "renderClouds", DESC_RENDER_CLOUDS,
             BRIDGE_CLASS, "onGbufferPhase", "(IZ)V",
             Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_CLOUDS), Arg.intConst(1));
@@ -620,9 +633,18 @@ public final class Mc21PatchPlan {
 
         // 13. Vessel AOT hooks: ModelManager (DataFixers and StateHolder belong strictly in MCPT1 / McptLowerer
         // so vessel.mcpt and vanilla-parity profiles control them without double-patching).
+        b.head(false, true, MOJANG_MODEL_MANAGER, "reload", DESC_MODEL_RELOAD,
+            BRIDGE_CLASS, "onModelReloadBegin", "()V");
         b.tail(false, true, MOJANG_MODEL_MANAGER, "apply", DESC_MODEL_APPLY,
             VESSEL_RUNTIME_CLASS, "endReload", "()V");
-        // Wave 13: hook ModelManager.reload HEAD -> VesselRuntime.beginReload() once MVMAP and MinecraftAdapter21Test include reload.
+
+        // 14. Live G-buffer/shadow GL interceptors (verified uncached in 1.21.1 GlStateManager:
+        // both methods assert render thread and forward directly to GL20.glUseProgram / GL30.glBindFramebuffer).
+        // Note: RenderTarget.bindWrite(true) still sets glViewport and ShaderInstance.apply caches its active shader.
+        b.headFilterIntArg0(false, true, MOJANG_GL_STATE_MANAGER, "_glUseProgram", "(I)V",
+            BRIDGE_CLASS, "onGlUseProgram", "(I)I");
+        b.headFilterIntArg1From01(false, true, MOJANG_GL_STATE_MANAGER, "_glBindFramebuffer", "(II)V",
+            BRIDGE_CLASS, "onGlBindFramebuffer", "(II)I");
 
         return b.build(headless);
     }
@@ -1276,6 +1298,37 @@ public final class Mc21PatchPlan {
             if (rm != null) {
                 add(owner, member, desc, rm, required, clientOnly,
                     MethodHook.headVeto(rm.runtimeName, rm.runtimeDesc, targetOwner, targetName, targetDesc, args));
+            }
+        }
+
+        void headFilterIntArg0(
+            boolean required, boolean clientOnly,
+            String owner, String member, String desc,
+            String targetOwner, String targetName, String targetDesc
+        ) {
+            if (skip(clientOnly)) {
+                return;
+            }
+            ResolvedMethod rm = resolveMethod(required, clientOnly, owner, member, desc);
+            if (rm != null) {
+                add(owner, member, desc, rm, required, clientOnly,
+                    MethodHook.headFilterIntArg0(rm.runtimeName, rm.runtimeDesc, targetOwner, targetName, targetDesc));
+            }
+        }
+
+        void headFilterIntArg1From01(
+            boolean required, boolean clientOnly,
+            String owner, String member, String desc,
+            String targetOwner, String targetName, String targetDesc
+        ) {
+            if (skip(clientOnly)) {
+                return;
+            }
+            ResolvedMethod rm = resolveMethod(required, clientOnly, owner, member, desc);
+            if (rm != null) {
+                add(owner, member, desc, rm, required, clientOnly,
+                    MethodHook.headFilterIntArg1From01(
+                        rm.runtimeName, rm.runtimeDesc, targetOwner, targetName, targetDesc));
             }
         }
 

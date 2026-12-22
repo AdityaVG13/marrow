@@ -93,6 +93,7 @@ public final class MinecraftAdapter26Test {
             testV9ShadowPassDisconnectAndCreativeTabSync(tmp);
             testV11WorldActionsDirtyGateAndHideGui(tmp);
             testV13RenderLayersAndJeiTransfer(tmp);
+            testV15CloudsRetargetF1DropsAndHeldItem(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -170,7 +171,14 @@ public final class MinecraftAdapter26Test {
         check(!serverTargets.contains(Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER), "server plan excludes ChunkSectionsToRender");
         check(!serverTargets.contains(Mc26PatchPlan.CLS_SKY_RENDERER), "server plan excludes SkyRenderer");
         check(!serverTargets.contains(Mc26PatchPlan.CLS_CLOUD_RENDERER), "server plan excludes CloudRenderer");
-        checkEq(6, Mc26PatchPlan.gbufferHooks().size(), "Mc26PatchPlan declares 6 client-only gbuffer hooks");
+        checkEq(7, Mc26PatchPlan.gbufferHooks().size(), "Mc26PatchPlan declares 7 client-only gbuffer hooks (incl. cloud veto)");
+        List<MethodHook> cloudHooks = Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_CLOUD_RENDERER, false, false, false);
+        checkEq(3, cloudHooks.size(), "CloudRenderer has HEAD_VETO + 2 gbuffer hooks");
+        check(cloudHooks.get(0).point == Point.HEAD_VETO
+            && "shouldSkipVanillaClouds".equals(cloudHooks.get(0).targetName)
+            && cloudHooks.get(1).point == Point.HEAD
+            && cloudHooks.get(2).point == Point.TAIL,
+            "CloudRenderer shouldSkipVanillaClouds HEAD_VETO ordered before gbuffer HEAD/TAIL");
         List<MethodHook> csrHooks = Mc26PatchPlan.hooksFor(Mc26PatchPlan.CLS_CHUNK_SECTIONS_TO_RENDER, false, false, false);
         checkEq(3, csrHooks.size(), "ChunkSectionsToRender has HEAD_VETO + 2 gbuffer hooks");
         check(csrHooks.get(0).point == Point.HEAD_VETO
@@ -2054,6 +2062,227 @@ public final class MinecraftAdapter26Test {
             VesselPatchHooks.resetForTest();
         }
     }
+    public static final class V15KeyEv26 {
+        public final int key;
+        public V15KeyEv26(int key, int scan, int mods) { this.key = key; }
+    }
+    public static final class V15Kb26 {
+        public final V11Opt26 opt;
+        public final List<String> events = new ArrayList<String>();
+        public V15Kb26(V11Opt26 opt) { this.opt = opt; }
+        public void keyPress(long win, int action, V15KeyEv26 ev) {
+            events.add(win + ":" + ev.key + ":" + action);
+            if (ev.key == 290 && action == InputDpiNormalizer.KEY_ACTION_PRESS) {
+                opt.hideGui = !opt.hideGui;
+            }
+        }
+    }
+    public static final class V15Item26 {}
+    public static final class V15Stack26 {
+        public final V15Item26 item;
+        public final int count;
+        public V15Stack26(V15Item26 item, int count) { this.item = item; this.count = count; }
+        public boolean isEmpty() { return item == null || count <= 0; }
+        public V15Item26 getItem() { return item; }
+        public int getCount() { return count; }
+    }
+    public static final class V15Player26 {
+        public V15Stack26 held;
+        public int getId() { return 26; }
+        public V15Stack26 getMainHandItem() { return held; }
+    }
+    public static final class V15Mc26 {
+        public final V11Opt26 options = new V11Opt26();
+        public final V11Win26 win = new V11Win26();
+        public final V15Kb26 keyboardHandler = new V15Kb26(options);
+        public final V11Level26 level = new V11Level26();
+        public final V15Player26 player = new V15Player26();
+        public V11Win26 getWindow() { return win; }
+    }
+
+    private static void testV15CloudsRetargetF1DropsAndHeldItem(Path tmp) throws Exception {
+        // 1. Mc26PatchPlan.retargetToBridge handles HEAD_FILTER_INT_ARG0 and HEAD_FILTER_INT_ARG1_FROM_01.
+        MethodHook f0 = MethodHook.headFilterIntArg0("_glUseProgram", "(I)V",
+            Mc26PatchPlan.ADAPTER_OWNER, "onGlUseProgram", "(I)I");
+        MethodHook f0b = Mc26PatchPlan.retargetToBridge(f0);
+        check(f0b.point == Point.HEAD_FILTER_INT_ARG0
+            && Mc26PatchPlan.BRIDGE_OWNER.equals(f0b.targetOwner)
+            && "onGlUseProgram".equals(f0b.targetName) && "(I)I".equals(f0b.targetDesc),
+            "retargetToBridge retargets HEAD_FILTER_INT_ARG0");
+        MethodHook f1 = MethodHook.headFilterIntArg1From01("_glBindFramebuffer", "(II)V",
+            Mc26PatchPlan.ADAPTER_OWNER, "onGlBindFramebuffer", "(II)I");
+        MethodHook f1b = Mc26PatchPlan.retargetToBridge(f1);
+        check(f1b.point == Point.HEAD_FILTER_INT_ARG1_FROM_01
+            && Mc26PatchPlan.BRIDGE_OWNER.equals(f1b.targetOwner)
+            && "onGlBindFramebuffer".equals(f1b.targetName) && "(II)I".equals(f1b.targetDesc),
+            "retargetToBridge retargets HEAD_FILTER_INT_ARG1_FROM_01");
+        MethodHook ext = MethodHook.headFilterIntArg0("_glUseProgram", "(I)V",
+            Mc26PatchPlan.BRIDGE_OWNER, "onGlUseProgram", "(I)I");
+        check(Mc26PatchPlan.retargetToBridge(ext) == ext,
+            "retargetToBridge returns non-adapter HEAD_FILTER unchanged");
+
+        // 2. F1 synthetic key tap, hud.hidden retry, composite-only extractShaderEnvironment,
+        //    HOOK_ITEM_ACTION HF_HELD_ITEM_HASH, and pending-drop clear across server change/stop.
+        String[][] cls = {
+            { Mc26PatchPlan.CLS_MINECRAFT, V15Mc26.class.getName().replace('.', '/') },
+            { "net/minecraft/client/Options", V11Opt26.class.getName().replace('.', '/') },
+            { Mc26PatchPlan.CLS_WINDOW, V11Win26.class.getName().replace('.', '/') },
+            { Mc26PatchPlan.CLS_KEYBOARD_HANDLER, V15Kb26.class.getName().replace('.', '/') },
+            { "net/minecraft/client/input/KeyEvent", V15KeyEv26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/level/Level", V11Level26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/level/ServerLevel", V11Level26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/entity/Entity", V15Player26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/entity/LivingEntity", V15Player26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/entity/player/Player", V15Player26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/item/Item", V15Item26.class.getName().replace('.', '/') },
+            { "net/minecraft/world/item/ItemStack", V15Stack26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/MinecraftServer", V11Srv26.class.getName().replace('.', '/') },
+            { "net/minecraft/server/players/PlayerList", V11Plist26.class.getName().replace('.', '/') },
+        };
+        List<Object[]> entries = new ArrayList<Object[]>();
+        for (String[] c : cls) {
+            String k = "C\t" + c[0];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
+        }
+        String lLvl = "L" + V11Level26.class.getName().replace('.', '/') + ";";
+        String lStk = "L" + V15Stack26.class.getName().replace('.', '/') + ";";
+        String lIt = "L" + V15Item26.class.getName().replace('.', '/') + ";";
+        String lWin = "L" + V11Win26.class.getName().replace('.', '/') + ";";
+        String lEv = "L" + V15KeyEv26.class.getName().replace('.', '/') + ";";
+        String[][] mtds = {
+            { "net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I" },
+            { "net/minecraft/server/MinecraftServer", "overworld", "()Lnet/minecraft/server/level/ServerLevel;", "overworld", "()" + lLvl },
+            { "net/minecraft/server/MinecraftServer", "getPlayerList", "()Lnet/minecraft/server/players/PlayerList;", "getPlayerList", "()L" + V11Plist26.class.getName().replace('.', '/') + ";" },
+            { Mc26PatchPlan.CLS_MINECRAFT, "getWindow", "()Lcom/mojang/blaze3d/platform/Window;", "getWindow", "()" + lWin },
+            { Mc26PatchPlan.CLS_WINDOW, "handle", "()J", "handle", "()J" },
+            { Mc26PatchPlan.CLS_KEYBOARD_HANDLER, "keyPress", "(JILnet/minecraft/client/input/KeyEvent;)V", "keyPress", "(JI" + lEv + ")V" },
+            { "net/minecraft/client/input/KeyEvent", "<init>", "(III)V", "<init>", "(III)V" },
+            { "net/minecraft/world/entity/LivingEntity", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", "getMainHandItem", "()" + lStk },
+            { "net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z" },
+            { "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + lIt },
+            { "net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I" },
+        };
+        for (String[] m : mtds) {
+            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
+            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
+        }
+        Collections.sort(entries, new java.util.Comparator<Object[]>() {
+            @Override public int compare(Object[] a, Object[] b) {
+                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = entries.size();
+        int[][] meta = new int[n][6];
+        for (int i = 0; i < n; i++) {
+            Object[] r = entries.get(i);
+            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
+            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
+            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
+            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
+            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
+            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
+        }
+        byte[] pb = pool.toByteArray();
+        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
+        byte[] mvmap = new byte[body + SymbolTable.CHECKSUM_BYTES];
+        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, mvmap, 0, 8);
+        Xxh64.putLe32(mvmap, 8, HostAbi.MC_26_1_2);
+        Xxh64.putLe32(mvmap, 12, cls.length);
+        Xxh64.putLe32(mvmap, 16, 0);
+        Xxh64.putLe32(mvmap, 20, mtds.length);
+        Xxh64.putLe32(mvmap, 24, pb.length);
+        for (int i = 0; i < n; i++) {
+            Object[] r = entries.get(i);
+            long h = ((Long) r[0]).longValue();
+            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            for (int j = 0; j < 8; j++) mvmap[o + j] = (byte) (h >>> (j * 8));
+            Xxh64.putLe32(mvmap, o + 8, meta[i][0]);
+            Xxh64.putLe32(mvmap, o + 12, meta[i][1]);
+            Xxh64.putLe32(mvmap, o + 16, meta[i][2]);
+            Xxh64.putLe32(mvmap, o + 20, meta[i][3]);
+            Xxh64.putLe32(mvmap, o + 24, meta[i][4]);
+            Xxh64.putLe32(mvmap, o + 28, meta[i][5]);
+            Xxh64.putLe32(mvmap, o + 32, ((Integer) r[4]).intValue());
+        }
+        System.arraycopy(pb, 0, mvmap, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
+        byte[] sum = Blake3.hash(Arrays.copyOf(mvmap, body));
+        System.arraycopy(sum, 0, mvmap, body, SymbolTable.CHECKSUM_BYTES);
+
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_ITEM_ACTION;
+        b.failHudHiddenRemaining = 1;
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                return HostAbi.OUT_MOVEMENT_OVERRIDE;
+            }
+        };
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v15-g26"), HostAbi.MC_26_1_2, true, false, false);
+        rt.loadMappings(mvmap);
+        rt.init(0L);
+        MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+        ad.install();
+        try {
+            V15Mc26 mc = new V15Mc26();
+            V15Item26 blade = new V15Item26();
+            ad.registerItem("ember:blade", blade);
+            mc.player.held = new V15Stack26(blade, 1);
+            ad.attachMinecraft(mc);
+
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            check(!b.configs.containsKey("hud.hidden"), "26 rejected hud.hidden does not advance lastHideGui");
+            checkEq(0L, mc.level.sunCalls, "26 extractShaderEnvironment skipped when Off");
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            check("0".equals(b.configs.get("hud.hidden")), "26 rejected hud.hidden retried on next frame");
+
+            rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            check(mc.level.sunCalls >= 1, "26 extractShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
+
+            long expectedHash = Xxh64.hash("ember:blade");
+            rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
+            rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
+            MinecraftAdapter26.onStartUseItem(mc);
+            checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "26 onStartUseItem sets HF_HELD_ITEM_HASH");
+            checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "26 onStartUseItem sets HF_COMBAT_LOOT_HASH");
+            rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
+            rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
+            MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
+            checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "26 onHook(HOOK_ITEM_ACTION) sets HF_HELD_ITEM_HASH");
+
+            // F1 (GLFW 290) tap forwards edge-triggered PRESS + RELEASE.
+            int word = 290 >>> 6;
+            long bit = 1L << (290 & 63);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) word * 8L, bit);
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            checkEq(2L, mc.keyboardHandler.events.size(), "26 F1 tap emits PRESS + RELEASE");
+            check(mc.options.hideGui, "26 F1 tap toggles options.hideGui=true");
+            MinecraftAdapter26.onRunTickHead(mc, true);
+            checkEq(2L, mc.keyboardHandler.events.size(), "26 holding F1 does not re-fire");
+            check("1".equals(b.configs.get("hud.hidden")), "26 F1 tap emits hud.hidden=1 on next frame");
+
+            // Pending drops cleared on server stop and server instance change, preserved on same server.
+            V11Srv26 srvA = new V11Srv26();
+            V11Srv26 srvB = new V11Srv26();
+            ad.attachServer(srvA);
+            long keyBits = HostWorldActions.packItemKey(Xxh64.hash("unknown:unregistered"), 0);
+            byte[] drop = HostWorldActions.encodeDropItems(0, 0, 1, 64, 1, keyBits, 1L);
+            ad.onServerCommand(HostAbi.CMD_DROP_ITEMS, 0, drop, 0, drop.length);
+            ad.onServerTick(srvA);
+            int queued = ad.worldActions().pendingDropCount();
+            check(queued >= 1, "26 unresolved drop stays queued on same server");
+            ad.attachServer(srvB);
+            checkEq(0L, ad.worldActions().pendingDropCount(), "26 pending drops cleared when server changes");
+            ad.onServerCommand(HostAbi.CMD_DROP_ITEMS, 0, drop, 0, drop.length);
+            check(ad.worldActions().pendingDropCount() >= 1, "26 drop queued on srvB");
+            MinecraftAdapter26.onStopServer(srvB);
+            checkEq(0L, ad.worldActions().pendingDropCount(), "26 pending drops cleared on onStopServer");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+        }
+    }
+
     private static void testMathHelpers() {
         float[] a = {
             2, 0, 0, 0,
@@ -2268,7 +2497,7 @@ public final class MinecraftAdapter26Test {
                     gbMatched++;
                 }
             }
-            checkEq(6, gbMatched, "all 6 real 26.1.2 gbuffer hooks matched individually");
+            checkEq(7, gbMatched, "all 7 real 26.1.2 gbuffer hooks matched individually");
 
             // Patch every target class with the full client/combined hook list and verify with ClassFile.of().verify().
             for (Map.Entry<String, byte[]> e : origByOwner.entrySet()) {
@@ -3775,7 +4004,16 @@ public final class MinecraftAdapter26Test {
         @Override public void onResize(long frameAddr, int w, int h) {}
         @Override public long mmapClot(long slot, String clotPath) { return 0L; }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
-        @Override public int setConfig(long flags, String key, String val) { setConfigCalls.incrementAndGet(); configs.put(key, val); return 0; }
+        volatile int failHudHiddenRemaining;
+        @Override public int setConfig(long flags, String key, String val) {
+            setConfigCalls.incrementAndGet();
+            if ("hud.hidden".equals(key) && failHudHiddenRemaining > 0) {
+                failHudHiddenRemaining--;
+                return -1;
+            }
+            configs.put(key, val);
+            return 0;
+        }
         @Override public long query(long kind, long arg, long outAddr, long outCap) {
             if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
                 HeapRegion r = find(outAddr);

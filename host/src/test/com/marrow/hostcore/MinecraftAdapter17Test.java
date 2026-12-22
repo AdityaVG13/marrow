@@ -184,6 +184,7 @@ public final class MinecraftAdapter17Test {
             testMrcpV2Recipes(tmpRoot);
             testTexturesAndCameraOverrideAndCommands(tmpRoot);
             testV13JeiTransferUtilityAndVesselUnload(tmpRoot);
+            testV15CloudsF1LatchAndHideGuiRetry(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -239,9 +240,9 @@ public final class MinecraftAdapter17Test {
         SymbolTable optTable = buildMvmap(HostAbi.MC_1_7_10, optEntries);
         Mc17PatchPlan optPlan = Mc17PatchPlan.resolve(optTable, false, false, new HostDiagRing());
         checkEq(6, optPlan.totalResolvedHooks(), "6 optional overlay hooks resolved (incl. sortAndRender gbuffer head/tail)");
-        checkEq(5, optPlan.optionalUnresolved().size(), "5 optional hooks still unresolved (packet + renderSky/renderClouds gbuffer)");
+        checkEq(6, optPlan.optionalUnresolved().size(), "6 optional hooks still unresolved (packet + renderSky/renderClouds gbuffer + cloud veto)");
 
-        // Real builtin 1.7.10 MVMAP resolves all 6 optional G-buffer hooks on RenderGlobal (client-only).
+        // Real builtin 1.7.10 MVMAP resolves all 6 optional G-buffer hooks plus renderClouds HEAD_VETO on RenderGlobal.
         int gbufferResolved17 = 0;
         for (Mc17PatchPlan.HookSpec s : clientPlan.allSpecs()) {
             if (s.id.startsWith("rg.") && s.id.contains(".gbuffer") && s.isResolved()) {
@@ -249,6 +250,20 @@ public final class MinecraftAdapter17Test {
             }
         }
         checkEq(6, gbufferResolved17, "client plan resolves all 6 RenderGlobal gbuffer hooks");
+        int skipIdx17 = -1;
+        int cloudGbHeadIdx17 = -1;
+        List<Mc17PatchPlan.HookSpec> specs17 = clientPlan.allSpecs();
+        for (int i = 0; i < specs17.size(); i++) {
+            Mc17PatchPlan.HookSpec s = specs17.get(i);
+            if ("rg.renderClouds.skipVanilla".equals(s.id) && s.isResolved()
+                && s.methodHook.point == ClassFilePatcherV2.Point.HEAD_VETO) {
+                skipIdx17 = i;
+            } else if ("rg.renderClouds.gbufferHead".equals(s.id) && s.isResolved()) {
+                cloudGbHeadIdx17 = i;
+            }
+        }
+        check(skipIdx17 >= 0 && cloudGbHeadIdx17 > skipIdx17,
+            "1.7.10 rg.renderClouds.skipVanilla HEAD_VETO ordered strictly before rg.renderClouds.gbufferHead");
         check(!serverPlan.targetsClass(real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL)),
             "dedicated server excludes RenderGlobal gbuffer hooks");
 
@@ -1911,7 +1926,16 @@ public final class MinecraftAdapter17Test {
         @Override public void onResize(long frameAddr, int w, int h) {}
         @Override public long mmapClot(long slot, String path) { mounted.add(path); return 4096L; }
         @Override public int reloadMod(long slot, String dll, String shadow) { return 0; }
-        @Override public int setConfig(long flags, String k, String v) { return 0; }
+        final Map<String, String> configs = new LinkedHashMap<String, String>();
+        volatile int failHudHiddenRemaining;
+        @Override public int setConfig(long flags, String k, String v) {
+            if ("hud.hidden".equals(k) && failHudHiddenRemaining > 0) {
+                failHudHiddenRemaining--;
+                return -1;
+            }
+            if (k != null) { configs.put(k, v); }
+            return 0;
+        }
         @Override public long query(long kind, long arg, long outAddr, long outCap) {
             if (kind == HostCoreRuntime.QUERY_ABI_SCHEMA_HASH) {
                 if (outAddr != 0L && outCap >= 8L) {
@@ -2490,6 +2514,121 @@ public final class MinecraftAdapter17Test {
             ad.uninstall();
             rt.shutdown();
             suite.resetForTest();
+        }
+    }
+
+    public static final class V15Opt17 { public boolean hideGUI; }
+    public static final class V15Player17 { public int getEntityId() { return 7; } }
+    public static final class V15World17 {
+        public int sunCalls;
+        public long getWorldTime() { return 6000L; }
+        public float getRainStrength(float pt) { return 0.0f; }
+        public float getThunderStrength(float pt) { return 0.0f; }
+        public float getCelestialAngleRadians(float pt) { sunCalls++; return 1.5f; }
+    }
+    public static final class V15Mc17 {
+        public final V15Opt17 gameSettings = new V15Opt17();
+        public final V15Player17 thePlayer = new V15Player17();
+        public final V15World17 theWorld = new V15World17();
+        public Object currentScreen;
+        public int displayWidth = 854;
+        public int displayHeight = 480;
+    }
+
+    private static void testV15CloudsF1LatchAndHideGuiRetry(Path tmpRoot) throws Exception {
+        // 1. Corrupt registry_remap.msav: handleWorldLoad stops reconciliation and does not overwrite file.
+        Path corruptWorld = tmpRoot.resolve("v15-corrupt");
+        Path remap = corruptWorld.resolve("data").resolve("marrow").resolve(WorldIdMap17.REMAP_FILE_NAME);
+        Files.createDirectories(remap.getParent());
+        byte[] garbage = new byte[] { 0x58, 0x59, 0x5A, 0x11, 0x22, 0x33 };
+        Files.write(remap, garbage);
+
+        MockBackend bc = new MockBackend();
+        HostCoreRuntime rtc = new HostCoreRuntime(bc, tmpRoot.resolve("v15-g-c"), HostAbi.MC_1_7_10, true, false, true);
+        rtc.init(0L);
+        MinecraftAdapter17 adc = new MinecraftAdapter17(rtc);
+        adc.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+        adc.registerBlockBinding(0, "mymod:furnace", 176, new Object());
+        adc.handleWorldLoad(new Object(), corruptWorld);
+        check(rtc.isWorldIdMapLoadFailed(), "1.7.10 corrupt remap sets worldIdMapLoadFailed");
+        checkEq(-1, rtc.worldIdMap17().blockId("mymod:furnace"), "1.7.10 corrupt remap skips reconciliation");
+        check(Arrays.equals(garbage, Files.readAllBytes(remap)), "1.7.10 corrupt remap file not overwritten on load");
+        adc.handleWorldSave(new Object(), corruptWorld);
+        check(Arrays.equals(garbage, Files.readAllBytes(remap)), "1.7.10 corrupt remap file not overwritten on save");
+        rtc.shutdown();
+
+        // 2. F1 synthetic key tap, hud.hidden retry on -1, and composite-only syncShaderEnvironment.
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        String mcCls = V15Mc17.class.getName().replace('.', '/');
+        String optCls = V15Opt17.class.getName().replace('.', '/');
+        String plCls = V15Player17.class.getName().replace('.', '/');
+        String wCls = V15World17.class.getName().replace('.', '/');
+        addClass(entries, Mc17PatchPlan.MC_MINECRAFT, mcCls);
+        addClass(entries, "net/minecraft/client/settings/GameSettings", optCls);
+        addClass(entries, "net/minecraft/entity/player/EntityPlayer", plCls);
+        addClass(entries, "net/minecraft/entity/Entity", plCls);
+        addClass(entries, "net/minecraft/world/World", wCls);
+        addField(entries, Mc17PatchPlan.MC_MINECRAFT, "gameSettings", "gameSettings", "L" + optCls + ";");
+        addField(entries, Mc17PatchPlan.MC_MINECRAFT, "thePlayer", "thePlayer", "L" + plCls + ";");
+        addField(entries, Mc17PatchPlan.MC_MINECRAFT, "theWorld", "theWorld", "L" + wCls + ";");
+        addField(entries, Mc17PatchPlan.MC_MINECRAFT, "currentScreen", "currentScreen", "Ljava/lang/Object;");
+        addField(entries, Mc17PatchPlan.MC_MINECRAFT, "displayWidth", "displayWidth", "I");
+        addField(entries, Mc17PatchPlan.MC_MINECRAFT, "displayHeight", "displayHeight", "I");
+        addField(entries, "net/minecraft/client/settings/GameSettings", "hideGUI", "hideGUI", "Z");
+        addMethod(entries, "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I");
+        addMethod(entries, "net/minecraft/world/World", "getWorldTime", "()J", "getWorldTime", "()J");
+        addMethod(entries, "net/minecraft/world/World", "getRainStrength", "(F)F", "getRainStrength", "(F)F");
+        addMethod(entries, "net/minecraft/world/World", "getThunderStrength", "(F)F", "getThunderStrength", "(F)F");
+        addMethod(entries, "net/minecraft/world/World", "getCelestialAngleRadians", "(F)F", "getCelestialAngleRadians", "(F)F");
+
+        MockBackend b = new MockBackend();
+        b.failHudHiddenRemaining = 1;
+        b.onDispatch = new MockBackend.DispatchCallback() {
+            @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                return HostAbi.OUT_MOVEMENT_OVERRIDE;
+            }
+        };
+        b.hooksMask = HostAbi.HOOK_FRAME_BEGIN;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v15-g-f1"), HostAbi.MC_1_7_10, true, false, false);
+        rt.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, entries));
+        rt.init(0L);
+        MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        ad.setLwjgl2Backend(new FakeLwjgl2());
+        ad.install();
+        try {
+            V15Mc17 mc = new V15Mc17();
+            ad.bindClassLoader(MinecraftAdapter17Test.class.getClassLoader());
+            ad.onFrameBegin(mc);
+            check(!b.configs.containsKey("hud.hidden"), "1.7.10 rejected hud.hidden does not advance lastHideGui");
+            checkEq(0, mc.theWorld.sunCalls, "1.7.10 syncShaderEnvironment skipped when Off");
+            ad.onFrameBegin(mc);
+            check("0".equals(b.configs.get("hud.hidden")), "1.7.10 rejected hud.hidden retried on next frame");
+
+            // Composite-only active pack ungates syncShaderEnvironment.
+            rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
+            ad.onFrameBegin(mc);
+            check(mc.theWorld.sunCalls >= 1, "1.7.10 syncShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
+
+            // F1 (GLFW 290) tap toggles hideGUI edge-triggered.
+            int word = 290 >>> 6;
+            long bit = 1L << (290 & 63);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + word * 8L, bit);
+            ad.onFrameBegin(mc);
+            check(mc.gameSettings.hideGUI, "1.7.10 F1 tap toggles hideGUI -> true");
+            check("1".equals(b.configs.get("hud.hidden")), "1.7.10 F1 tap emits hud.hidden=1");
+            // Holding F1 does not re-toggle.
+            ad.onFrameBegin(mc);
+            check(mc.gameSettings.hideGUI, "1.7.10 holding F1 does not re-toggle");
+            // Release then tap again -> false.
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + word * 8L, 0L);
+            ad.onFrameBegin(mc);
+            rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + word * 8L, bit);
+            ad.onFrameBegin(mc);
+            check(!mc.gameSettings.hideGUI, "1.7.10 second F1 tap toggles hideGUI -> false");
+            check("0".equals(b.configs.get("hud.hidden")), "1.7.10 second F1 tap emits hud.hidden=0");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
         }
     }
 

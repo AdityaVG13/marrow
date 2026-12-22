@@ -699,11 +699,12 @@ public final class Mc17PatchPlan {
             "(F)V", true, true,
             "onGbufferPhase", "(IZ)V",
             Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(0)));
-        // Wave 13 (clouds = off): RenderGlobal.renderClouds(F)V is already mapped in builtin.blood under
-        // MC_RENDER_GLOBAL (preserving TRACKED_CLASSES == 16). Once MarrowBridge.shouldSkipVanillaClouds()Z
-        // lands, insert an optional HEAD_VETO hook here strictly before rg.renderClouds.gbufferHead so
-        // skipped clouds never enter STAGE_GBUFFERS_CLOUDS, and update MinecraftAdapter17Test's unresolved
-        // optional hook count from 5 to 6.
+        // Optional vanilla cloud veto ordered strictly before rg.renderClouds.gbufferHead so
+        // skipped clouds never enter STAGE_GBUFFERS_CLOUDS (preserving TRACKED_CLASSES == 16).
+        list.add(headVeto(
+            "rg.renderClouds.skipVanilla", MC_RENDER_GLOBAL, "renderClouds",
+            "(F)V", true, true, false,
+            "shouldSkipVanillaClouds", "()Z"));
         list.add(head(
             "rg.renderClouds.gbufferHead", MC_RENDER_GLOBAL, "renderClouds",
             "(F)V", true, true,

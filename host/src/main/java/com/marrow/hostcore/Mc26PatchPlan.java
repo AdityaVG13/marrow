@@ -623,6 +623,12 @@ public final class Mc26PatchPlan {
             "renderSkyDisc", DESC_SKY_RENDER_DISC,
             BRIDGE_OWNER, "onGbufferPhase", "(IZ)V",
             Arg.intConst(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC), Arg.intConst(0));
+        // Vanilla cloud veto ordered strictly before gbCloudsHead so skipped clouds never enter a stage.
+        // Note: 26.1.2 GlStateManager caches readFbo/writeFbo and GlCommandEncoder caches lastProgram,
+        // so GL HEAD_FILTER hooks remain scoped to 1.21.1 until 26.1.2 cache invalidation is wired.
+        MethodHook gbCloudsSkip = MethodHook.headVeto(
+            "render", DESC_CLOUD_RENDER,
+            BRIDGE_OWNER, "shouldSkipVanillaClouds", "()Z");
         MethodHook gbCloudsHead = MethodHook.head(
             "render", DESC_CLOUD_RENDER,
             BRIDGE_OWNER, "onGbufferPhase", "(IZ)V",
@@ -635,19 +641,22 @@ public final class Mc26PatchPlan {
         appendHook(hooksByOwner, CLS_CHUNK_SECTIONS_TO_RENDER, gbRenderGroupTail);
         appendHook(hooksByOwner, CLS_SKY_RENDERER, gbSkyHead);
         appendHook(hooksByOwner, CLS_SKY_RENDERER, gbSkyTail);
+        appendHook(hooksByOwner, CLS_CLOUD_RENDERER, gbCloudsSkip);
         appendHook(hooksByOwner, CLS_CLOUD_RENDERER, gbCloudsHead);
         appendHook(hooksByOwner, CLS_CLOUD_RENDERER, gbCloudsTail);
         appendHook(bridgeHooksByOwner, CLS_CHUNK_SECTIONS_TO_RENDER, gbRenderGroupHead);
         appendHook(bridgeHooksByOwner, CLS_CHUNK_SECTIONS_TO_RENDER, gbRenderGroupTail);
         appendHook(bridgeHooksByOwner, CLS_SKY_RENDERER, gbSkyHead);
         appendHook(bridgeHooksByOwner, CLS_SKY_RENDERER, gbSkyTail);
+        appendHook(bridgeHooksByOwner, CLS_CLOUD_RENDERER, gbCloudsSkip);
         appendHook(bridgeHooksByOwner, CLS_CLOUD_RENDERER, gbCloudsHead);
         appendHook(bridgeHooksByOwner, CLS_CLOUD_RENDERER, gbCloudsTail);
-        List<MethodHook> gbufferList = new ArrayList<MethodHook>(6);
+        List<MethodHook> gbufferList = new ArrayList<MethodHook>(7);
         gbufferList.add(gbRenderGroupHead);
         gbufferList.add(gbRenderGroupTail);
         gbufferList.add(gbSkyHead);
         gbufferList.add(gbSkyTail);
+        gbufferList.add(gbCloudsSkip);
         gbufferList.add(gbCloudsHead);
         gbufferList.add(gbCloudsTail);
         GBUFFER_HOOKS = Collections.unmodifiableList(gbufferList);
@@ -730,7 +739,7 @@ public final class Mc26PatchPlan {
         return Collections.unmodifiableList(out);
     }
 
-    private static MethodHook retargetToBridge(MethodHook h) {
+    static MethodHook retargetToBridge(MethodHook h) {
         if (!ADAPTER_OWNER.equals(h.targetOwner)) {
             return h;
         }
@@ -763,6 +772,14 @@ public final class Mc26PatchPlan {
             return MethodHook.redirectInvoke(
                 h.methodName, h.methodDesc, h.matchOwner, h.matchName, h.matchDesc,
                 BRIDGE_OWNER, h.targetName, h.targetDesc);
+        }
+        if (h.point == Point.HEAD_FILTER_INT_ARG0) {
+            return MethodHook.headFilterIntArg0(
+                h.methodName, h.methodDesc, BRIDGE_OWNER, h.targetName, h.targetDesc);
+        }
+        if (h.point == Point.HEAD_FILTER_INT_ARG1_FROM_01) {
+            return MethodHook.headFilterIntArg1From01(
+                h.methodName, h.methodDesc, BRIDGE_OWNER, h.targetName, h.targetDesc);
         }
         throw new IllegalStateException("Unsupported Mc26PatchPlan hook point: " + h.point);
     }
@@ -850,7 +867,9 @@ public final class Mc26PatchPlan {
     /** Returns {@code true} when {@code hook} is one of the client-only bootstrap G-buffer hooks. */
     public static boolean isGbufferHook(MethodHook hook) {
         return hook != null && BRIDGE_OWNER.equals(hook.targetOwner)
-            && ("onGbufferPhase".equals(hook.targetName) || "onGbufferRenderType".equals(hook.targetName));
+            && ("onGbufferPhase".equals(hook.targetName)
+                || "onGbufferRenderType".equals(hook.targetName)
+                || "shouldSkipVanillaClouds".equals(hook.targetName));
     }
 
     /**

@@ -106,6 +106,7 @@ public final class MinecraftAdapter26
     private static final int GLFW_KEY_PRESS = InputDpiNormalizer.KEY_ACTION_PRESS;
     private static final int GLFW_KEY_REPEAT = InputDpiNormalizer.KEY_ACTION_REPEAT;
     private static final int GLFW_KEY_E = 69;
+    private static final int GLFW_KEY_F1 = 290;
     private static final int GLFW_VISIBLE = 0x00020004;
     private static final int GLFW_FALSE = 0;
     private static final int GLFW_CURSOR = 0x00033001;
@@ -461,6 +462,7 @@ public final class MinecraftAdapter26
     private int mouseButtonsMask;
     private boolean prevSynthKeyE;
     private boolean prevSynthKeyEsc;
+    private boolean prevSynthKeyF1;
     private boolean dispatchingSyntheticKey;
     private boolean clientInitDone;
     private long shaderEnvFrameSeq;
@@ -701,6 +703,7 @@ public final class MinecraftAdapter26
         }
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         dispatchingSyntheticKey = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
@@ -934,8 +937,20 @@ public final class MinecraftAdapter26
     }
 
     /** Sets the active {@code MinecraftServer} instance directly (for tests or early attach). */
+    private void clearPendingDrops() {
+        hasPendingDrops = false;
+        HostWorldActions hwa = this.worldActions;
+        if (hwa != null) {
+            hwa.clearPendingDrops();
+        }
+    }
+
     public void attachServer(Object server) {
         if (server != null) {
+            Object prev = this.serverInstance;
+            if (prev != null && prev != server) {
+                clearPendingDrops();
+            }
             this.serverInstance = server;
             ensureServerHandles(server);
         }
@@ -1776,7 +1791,7 @@ public final class MinecraftAdapter26
         if (mc != null) {
             extractViewportAndTargets(mc);
             syncHideGui(clientHandles, mc);
-            if (runtime.shaderGbufferBridge().isEnabled()) {
+            if (runtime.isShaderPackActive()) {
                 extractShaderEnvironment(mc);
             }
         }
@@ -1828,6 +1843,7 @@ public final class MinecraftAdapter26
         if ((out & HostAbi.OUT_MOVEMENT_OVERRIDE) == 0) {
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
+            prevSynthKeyF1 = false;
         }
         ensureCursorReleasedWhileScreenOpen();
     }
@@ -1896,6 +1912,7 @@ public final class MinecraftAdapter26
         quitRequested = true;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         dispatchingSyntheticKey = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
@@ -1906,11 +1923,7 @@ public final class MinecraftAdapter26
         activeSoundVoices.clear();
         runtime.setSoundPlayer(null);
         requestDestroyShadowResources(true);
-        hasPendingDrops = false;
-        HostWorldActions hwa = this.worldActions;
-        if (hwa != null) {
-            hwa.clearPendingDrops();
-        }
+        clearPendingDrops();
         this.lastHideGui = -1;
         renderThread = null;
         runtime.shutdown();
@@ -1955,8 +1968,9 @@ public final class MinecraftAdapter26
         if (state != this.lastHideGui) {
             NativeBackend backend = runtime.backend();
             if (backend.isBound() && !runtime.isShutdown()) {
-                this.lastHideGui = state;
-                backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0");
+                if (backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0") == 0) {
+                    this.lastHideGui = state;
+                }
             }
         }
     }
@@ -1995,6 +2009,7 @@ public final class MinecraftAdapter26
         if (marrowScreenOpen && !isVanillaScreenOpen()) {
             return true;
         }
+        syncHeldItemForItemAction(mc != null ? mc : minecraftInstance);
         runtime.pushClientEvent(HostAbi.EV_ITEM_USE, runtime.inputNormalizer().getKeyModsMask(), 0, 0, 0);
         int out = runtime.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
         runtime.syncClientOutputs(out);
@@ -2568,9 +2583,12 @@ public final class MinecraftAdapter26
         if (camera != null) {
             updateEyeInWaterFromCamera(ch, camera);
         }
-        if (renderDistanceChunks > 0 && runtime.renderFrameSync().getDepthFar() <= RenderFrameSync.DEFAULT_DEPTH_NEAR) {
-            float computed = RenderFrameSync.computeDepthFarFromRenderDistance(renderDistanceChunks);
-            runtime.renderFrameSync().setDepthRange(RenderFrameSync.DEFAULT_DEPTH_NEAR, computed);
+        if (renderDistanceChunks > 0) {
+            runtime.hostFrame().putFloat(HostAbi.HF_RENDER_DISTANCE, (float) renderDistanceChunks * 16.0f);
+            if (runtime.renderFrameSync().getDepthFar() <= RenderFrameSync.DEFAULT_DEPTH_NEAR) {
+                float computed = RenderFrameSync.computeDepthFarFromRenderDistance(renderDistanceChunks);
+                runtime.renderFrameSync().setDepthRange(RenderFrameSync.DEFAULT_DEPTH_NEAR, computed);
+            }
         }
         runtime.flushRenderToHostFrame();
     }
@@ -2582,10 +2600,18 @@ public final class MinecraftAdapter26
     private void handleServerLoadLevel(Object server) throws Throwable {
         requestDestroyShadowResources(false);
         ensureServerRuntimeInit();
+        Object prevServer = this.serverInstance;
+        Path prevWorldDir = runtime.worldDir();
         if (server != null) {
+            if (prevServer != null && prevServer != server) {
+                clearPendingDrops();
+            }
             this.serverInstance = server;
             ServerHandles sh = ensureServerHandles(server);
             Path worldPath = resolveWorldRoot(sh, server);
+            if (worldPath != null && prevWorldDir != null && !worldPath.equals(prevWorldDir)) {
+                clearPendingDrops();
+            }
             refreshServerLevels(sh, server);
             runtime.onWorldLoad(worldPath);
             publishVanillaRegistryCatalogIfNeeded(server.getClass().getClassLoader());
@@ -2604,6 +2630,10 @@ public final class MinecraftAdapter26
             gate.exitPlayerDestroy();
         }
         if (server != null) {
+            Object prevServer = this.serverInstance;
+            if (prevServer != null && prevServer != server) {
+                clearPendingDrops();
+            }
             this.serverInstance = server;
             ServerHandles sh = ensureServerHandles(server);
             syncAllServerPlayers(sh, server);
@@ -2632,6 +2662,7 @@ public final class MinecraftAdapter26
             this.serverInstance = server;
         }
         runtime.onWorldSave();
+        clearPendingDrops();
         serverPlayers.clear();
         serverLevelsByDim.clear();
         runtime.playerInvSync().clearAll();
@@ -2934,7 +2965,8 @@ public final class MinecraftAdapter26
             jeiMenuRevisions.put(menu, Integer.valueOf(res.newRev));
             if (resolved != null && sh != null && authPid != 0L) {
                 try {
-                    syncSinglePlayer(sh, resolved, authPid);
+                    boolean invChanged = syncSinglePlayer(sh, resolved, authPid);
+                    publishPrimaryPlayerInv(runtime.playerInvSync(), authPid, invChanged);
                 } catch (Throwable t) {
                     reportHookError("executeJeiTransfer26.syncPlayer", t);
                 }
@@ -4779,11 +4811,13 @@ public final class MinecraftAdapter26
         if (marrowScreenOpen) {
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
+            prevSynthKeyF1 = false;
             return;
         }
         boolean synthE = synthKey(GLFW_KEY_E);
         boolean synthEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
-        if (mc != null && (synthE || synthEsc)) {
+        boolean synthF1 = synthKey(GLFW_KEY_F1);
+        if (mc != null && (synthE || synthEsc || synthF1)) {
             ClientHandles ch = ensureClientHandles(mc);
             if (ch != null) {
                 try {
@@ -4793,6 +4827,9 @@ public final class MinecraftAdapter26
                     if (synthEsc && !prevSynthKeyEsc) {
                         dispatchSyntheticKeyTap(ch, mc, InputDpiNormalizer.KEY_ESCAPE);
                     }
+                    if (synthF1 && !prevSynthKeyF1) {
+                        dispatchSyntheticKeyTap(ch, mc, GLFW_KEY_F1);
+                    }
                 } catch (Throwable t) {
                     reportHookError("keyboard.synthKey", t);
                 }
@@ -4800,6 +4837,7 @@ public final class MinecraftAdapter26
         }
         prevSynthKeyE = synthE;
         prevSynthKeyEsc = synthEsc;
+        prevSynthKeyF1 = synthF1;
     }
 
     private void dispatchSyntheticKeyTap(ClientHandles ch, Object mc, int key) throws Throwable {
@@ -5789,7 +5827,7 @@ public final class MinecraftAdapter26
     }
 
     private void extractShaderEnvironment(Object mc) {
-        if (mc == null || !runtime.shaderGbufferBridge().isEnabled()
+        if (mc == null || !runtime.isShaderPackActive()
             || (shaderEnvFrameSeq != 0L && lastShaderEnvFrame == shaderEnvFrameSeq)) {
             return;
         }
@@ -6011,6 +6049,88 @@ public final class MinecraftAdapter26
             if (food != null) {
                 frame.putInt(HostAbi.HF_PLAYER_FOOD, (int) ch.foodGetFoodLevel.invokeExact(food));
             }
+        }
+        syncHeldItem(sh, player, frame);
+    }
+
+    private long syncHeldItem(ServerHandles sh, Object player, OffHeapRegion frame) {
+        if (sh == null || player == null || frame == null || frame.address() == 0L) {
+            return 0L;
+        }
+        int slot = 0;
+        long hash = 0L;
+        int count = 0;
+        try {
+            Object inv = sh.playerGetInventory != null ? sh.playerGetInventory.invokeExact(player) : null;
+            if (inv != null && sh.invGetSelectedSlot != null) {
+                int s = (int) sh.invGetSelectedSlot.invokeExact(inv);
+                if (s >= 0 && s <= 8) {
+                    slot = s;
+                }
+            }
+            Object stack = sh.livingGetMainHandItem != null ? sh.livingGetMainHandItem.invokeExact(player) : null;
+            if (stack == null && inv != null && sh.invGetItem != null) {
+                stack = sh.invGetItem.invokeExact(inv, slot);
+            }
+            if (stack != null && sh.itemStackGetItem != null) {
+                boolean empty = sh.itemStackIsEmpty != null && (boolean) sh.itemStackIsEmpty.invokeExact(stack);
+                if (!empty) {
+                    int rawCount = sh.itemStackGetCount != null ? (int) sh.itemStackGetCount.invokeExact(stack) : 1;
+                    if (rawCount > 0) {
+                        Object item = sh.itemStackGetItem.invokeExact(stack);
+                        if (item != null) {
+                            long h = resolveItemHash(sh, item);
+                            if (h != 0L) {
+                                hash = h;
+                                count = rawCount;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            reportHookError("syncHeldItem", t);
+            return 0L;
+        }
+        frame.putLong(HostAbi.HF_HELD_ITEM_HASH, hash);
+        frame.putInt(HostAbi.HF_HELD_ITEM_COUNT, count);
+        frame.putInt(HostAbi.HF_HELD_SLOT_FLAGS, slot);
+        return hash;
+    }
+
+    private void syncHeldItemForItemAction(Object mc) {
+        OffHeapRegion frame = runtime.hostFrame();
+        if (frame == null || frame.address() == 0L) {
+            return;
+        }
+        Object player = null;
+        Thread rt = this.renderThread;
+        if (mc != null && (rt == null || rt == Thread.currentThread())) {
+            ClientHandles ch = ensureClientHandles(mc);
+            if (ch != null && ch.mcPlayer != null) {
+                try {
+                    player = ch.mcPlayer.invokeExact(mc);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    reportHookError("syncHeldItemForItemAction.player", t);
+                }
+            }
+        }
+        if (player == null && serverPlayers.size() == 1) {
+            player = serverPlayers.values().iterator().next();
+        }
+        if (player == null) {
+            return;
+        }
+        ServerHandles sh = ensureServerHandles(player);
+        long hash = syncHeldItem(sh, player, frame);
+        if (hash != 0L && frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH) == 0L) {
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, hash);
         }
     }
 
@@ -6318,7 +6438,15 @@ public final class MinecraftAdapter26
     // -------------------------------------------------------------------------
 
     @Override
+    public void onModelReloadBegin() {
+        runtime.beginResourceReload();
+    }
+
+    @Override
     public int onHook(long hookBit) {
+        if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+            syncHeldItemForItemAction(minecraftInstance);
+        }
         int out = runtime.dispatchIfActive(hookBit);
         if ((hookBit & HostAbi.HOOK_DOMAIN_CLIENT_MASK) != 0L) {
             applyClientControlOutputs(minecraftInstance, out);
@@ -8949,6 +9077,7 @@ public final class MinecraftAdapter26
         final MethodHandle entityGetXRot;
         final MethodHandle entityIsShiftKeyDown;
 
+        final MethodHandle livingGetMainHandItem;
         final MethodHandle playerGetInventory;
         final MethodHandle playerContainerMenu;
         final MethodHandle playerInventoryMenu;
@@ -9103,6 +9232,8 @@ public final class MinecraftAdapter26
             entityGetXRot = bindMethod(sym, cl, pub, diag, ent, "getXRot", "()F", false, MT_F_O, false);
             entityIsShiftKeyDown = bindMethod(sym, cl, pub, diag, ent, "isShiftKeyDown", "()Z", false, MT_Z_O, false);
 
+            livingGetMainHandItem = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
+                "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", false, MT_O_O, false);
             String pl = "net/minecraft/world/entity/player/Player";
             playerGetInventory = bindMethod(sym, cl, pub, diag, pl, "getInventory",
                 "()Lnet/minecraft/world/entity/player/Inventory;", false, MT_O_O, false);

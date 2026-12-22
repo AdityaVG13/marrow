@@ -1204,12 +1204,47 @@ public final class HostCoreRuntime {
         if (name == null || !name.startsWith("marrow.")) {
             return false;
         }
+        // Keep legacy top-level flags required by runtime/integration contract.
         if ("marrow.agent".equals(name) || "marrow.headless".equals(name) || "marrow.world_dir".equals(name)) {
             return true;
         }
-        return (name.startsWith("marrow.perf.") && name.length() > "marrow.perf.".length())
-            || (name.startsWith("marrow.bloodstream.") && name.length() > "marrow.bloodstream.".length())
-            || (name.startsWith("marrow.vessel.") && name.length() > "marrow.vessel.".length());
+        int nsStart = "marrow.".length();
+        int dot = name.indexOf('.', nsStart);
+        if (dot <= nsStart || dot + 1 >= name.length() || name.charAt(dot + 1) == '.' || name.endsWith(".")) {
+            return false;
+        }
+        for (int i = nsStart; i < dot; i++) {
+            char c = name.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                || (c >= '0' && c <= '9') || c == '_' || c == '-';
+            if (!ok) {
+                return false;
+            }
+        }
+        String ns = name.substring(nsStart, dot);
+        return !isHostOnlyPropertyNamespace(ns);
+    }
+
+    private static boolean isHostOnlyPropertyNamespace(String ns) {
+        return "agent".equals(ns)
+            || "clot".equals(ns)
+            || "dll".equals(ns)
+            || "mvmap".equals(ns)
+            || "mcpt".equals(ns)
+            || "headless".equals(ns)
+            || "token".equals(ns)
+            || "mc".equals(ns)
+            || "backend".equals(ns)
+            || "abi".equals(ns)
+            || "server".equals(ns)
+            || "gamedir".equals(ns)
+            || "game_dir".equals(ns)
+            || "world_dir".equals(ns)
+            || "cache_dir".equals(ns)
+            || "cache".equals(ns)
+            || "host".equals(ns)
+            || "bridge".equals(ns)
+            || "java".equals(ns);
     }
 
     /**
@@ -3002,15 +3037,8 @@ public final class HostCoreRuntime {
         Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : this.worldDir;
         if (dir != null) {
             this.worldDir = dir;
-            if (worldIdMapLoadFailed) {
-                diagRing.warn("WORLD_ID_MAP_SAVE_SKIPPED", "Refusing to overwrite remap file after load failure in " + dir);
-            } else if (mcVersion == HostAbi.MC_1_7_10 || hasWorldIdMapEntries(worldIdMap17)) {
-                Path remapPath = Paths.get(WorldIdMap17.buildRemapPath(dir.toString()));
-                try {
-                    worldIdMap17.writeFile(remapPath);
-                } catch (IOException e) {
-                    diagRing.error("WORLD_ID_MAP_SAVE_FAIL", "Failed saving " + remapPath + ": " + e.getMessage());
-                }
+            if (worldIdMapLoadFailed || mcVersion == HostAbi.MC_1_7_10 || hasWorldIdMapEntries(worldIdMap17)) {
+                saveWorldIdMap(dir);
             }
         }
         int out = dispatchIfActive(HostAbi.HOOK_WORLD_SAVE);
@@ -3023,6 +3051,34 @@ public final class HostCoreRuntime {
         return onWorldSave(this.worldDir);
     }
 
+    /** Returns {@code true} if the most recent {@link WorldIdMap17} load failed and overwrite is latched off. */
+    public boolean isWorldIdMapLoadFailed() {
+        return worldIdMapLoadFailed;
+    }
+
+    /**
+     * Persists {@link WorldIdMap17} to {@code <dir>/data/marrow/registry_remap.msav} unless the
+     * load-failure overwrite latch is set. Returns {@code true} when the file was written.
+     */
+    public boolean saveWorldIdMap(Path targetWorldDir) {
+        Path dir = targetWorldDir != null ? targetWorldDir.toAbsolutePath() : this.worldDir;
+        if (dir == null) {
+            return false;
+        }
+        if (worldIdMapLoadFailed) {
+            diagRing.warn("WORLD_ID_MAP_SAVE_SKIPPED", "Refusing to overwrite remap file after load failure in " + dir);
+            return false;
+        }
+        Path remapPath = Paths.get(WorldIdMap17.buildRemapPath(dir.toString()));
+        try {
+            worldIdMap17.writeFile(remapPath);
+            return true;
+        } catch (IOException e) {
+            diagRing.error("WORLD_ID_MAP_SAVE_FAIL", "Failed saving " + remapPath + ": " + e.getMessage());
+            return false;
+        }
+    }
+
     private static boolean hasWorldIdMapEntries(WorldIdMap17 map) {
         if (map == null) {
             return false;
@@ -3033,6 +3089,11 @@ public final class HostCoreRuntime {
             }
         }
         return false;
+    }
+
+    /** Returns {@code true} while a resource-reload deduplication window is currently open. */
+    public boolean isVesselReloadActive() {
+        return vesselReloadActive;
     }
 
     /** Opens a resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator} and {@link VesselRuntime}. */
@@ -3998,6 +4059,29 @@ public final class HostCoreRuntime {
         }
         gbufferBridge.setEnabled(true);
         syncGbufferBridgeListener(true);
+        syncGbufferInterceptActive();
+    }
+
+    /**
+     * Returns {@code true} when any shader pack is active, including composite-only packs where
+     * {@link #shaderGbufferBridge()} remains disabled, and {@code false} when off or shut down.
+     */
+    public boolean isShaderPackActive() {
+        if (shutdownDone) {
+            return false;
+        }
+        if (gbufferBridge.isEnabled()) {
+            return true;
+        }
+        NativeShaderBridge nsb = this.nativeShaderBridge;
+        if (nsb != null && (nsb.isShaderEnabled() || nsb.shouldSuppressVanillaClouds())) {
+            return true;
+        }
+        if (bridgeInstalled && BridgeAdapter.isSuppressVanillaClouds()) {
+            return true;
+        }
+        OffHeapRegion hf = this.hostFrame;
+        return hf != null && hf.address() != 0L && hf.getInt(HostAbi.HF_ACTIVE_PACK_IDX) != 0;
     }
 
     /** Returns the lazily created {@link NativeShaderBridge}, or {@code null} after {@link #shutdown()}. */
@@ -4065,11 +4149,13 @@ public final class HostCoreRuntime {
         }
         if (shutdownDone) {
             BridgeAdapter.setSuppressVanillaClouds(false);
+            syncGbufferInterceptActive();
             return;
         }
         NativeShaderBridge curNsb = nsb != null ? nsb : this.nativeShaderBridge;
         BridgeAdapter.setSuppressVanillaClouds(curNsb != null && curNsb.shouldSuppressVanillaClouds());
         if (!gbufferBridge.isEnabled()) {
+            syncGbufferInterceptActive();
             return;
         }
         float dtSec = 0.0f;
@@ -4092,19 +4178,24 @@ public final class HostCoreRuntime {
             if (shutdownDone || !gbufferBridge.isEnabled() || this.pendingShaderDisable) {
                 BridgeAdapter.setSuppressVanillaClouds(
                     !shutdownDone && curNsb != null && curNsb.shouldSuppressVanillaClouds());
+                syncGbufferInterceptActive();
                 return;
             }
             this.shaderRenderThread = Thread.currentThread();
             this.worldGbufferDispatchedThisFrame = false;
-            if (dtSec > 0.0f) {
-                gbufferBridge.beginFrame(dtSec);
-            } else {
-                gbufferBridge.beginFrame();
-            }
-            if (syncThisCall && nsb != null && !shutdownDone && gbufferBridge.isEnabled()) {
-                if (this.nativeShaderBridge == nsb) {
-                    nsb.pushUniforms(this);
+            try {
+                if (dtSec > 0.0f) {
+                    gbufferBridge.beginFrame(dtSec);
+                } else {
+                    gbufferBridge.beginFrame();
                 }
+                if (syncThisCall && nsb != null && !shutdownDone && gbufferBridge.isEnabled()) {
+                    if (this.nativeShaderBridge == nsb) {
+                        nsb.pushUniforms(this);
+                    }
+                }
+            } finally {
+                syncGbufferInterceptActive();
             }
         }
     }
@@ -4112,6 +4203,7 @@ public final class HostCoreRuntime {
     /** Ends the active shader-wrapped frame on {@link ShaderGbufferBridge}. Fast no-op when disabled. */
     public void onShaderFrameEnd() {
         if (!gbufferBridge.isEnabled() && !gbufferBridge.isInFrame() && !this.pendingShaderDisable) {
+            syncGbufferInterceptActive();
             return;
         }
         this.worldGbufferDispatchedThisFrame = false;
@@ -4125,6 +4217,7 @@ public final class HostCoreRuntime {
             } else {
                 this.shaderRenderThread = null;
             }
+            syncGbufferInterceptActive();
         }
     }
 
@@ -4149,20 +4242,51 @@ public final class HostCoreRuntime {
      */
     public void onShaderGbufferStage(int stage) {
         if (shutdownDone || !gbufferBridge.isEnabled()) {
+            syncGbufferInterceptActive();
             return;
         }
-        if (stage == ShaderGbufferBridge.STAGE_NONE) {
-            gbufferBridge.endStage();
-        } else {
-            if (!worldGbufferDispatchedThisFrame
-                && stage >= ShaderGbufferBridge.STAGE_GBUFFERS_BASIC
-                && stage <= ShaderGbufferBridge.MAX_STAGE_ID
-                && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
-                worldGbufferDispatchedThisFrame = true;
-                dispatch(HostAbi.HOOK_WORLD_GBUFFER);
+        try {
+            if (stage == ShaderGbufferBridge.STAGE_NONE) {
+                gbufferBridge.endStage();
+            } else {
+                if (!worldGbufferDispatchedThisFrame
+                    && stage >= ShaderGbufferBridge.STAGE_GBUFFERS_BASIC
+                    && stage <= ShaderGbufferBridge.MAX_STAGE_ID
+                    && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
+                    worldGbufferDispatchedThisFrame = true;
+                    dispatch(HostAbi.HOOK_WORLD_GBUFFER);
+                }
+                gbufferBridge.beginStage(stage);
             }
-            gbufferBridge.beginStage(stage);
+        } finally {
+            syncGbufferInterceptActive();
         }
+    }
+
+    /** Delegates a patched {@code glUseProgram} call to {@link ShaderGbufferBridge#interceptUseProgram(int)}. */
+    public int onGlUseProgram(int program) {
+        if (shutdownDone) {
+            return program;
+        }
+        return gbufferBridge.interceptUseProgram(program);
+    }
+
+    /** Delegates a patched {@code glBindFramebuffer} call to {@link ShaderGbufferBridge#interceptBindFramebuffer(int, int)}. */
+    public int onGlBindFramebuffer(int target, int fbo) {
+        if (shutdownDone) {
+            return fbo;
+        }
+        return gbufferBridge.interceptBindFramebuffer(target, fbo);
+    }
+
+    /** Syncs {@code MarrowBridge.gbufferInterceptActive} strictly to active in-stage/shadow state. */
+    void syncGbufferInterceptActive() {
+        boolean active = bridgeInstalled
+            && !shutdownDone
+            && !pendingShaderDisable
+            && gbufferBridge.isEnabled()
+            && gbufferBridge.isInterceptActive();
+        BridgeAdapter.setGbufferInterceptActive(active);
     }
 
     interface ShadowPass121Hook {
@@ -4739,7 +4863,14 @@ public final class HostCoreRuntime {
         long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
         long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
         long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
-        for (int guard = 0; guard < 4 && r != w && r + HostAbi.PACKET_HEADER_BYTES <= dataBytes; guard++) {
+        for (int guard = 0; guard < 4 && r != w; guard++) {
+            if (Long.compareUnsigned(r, dataBytes) >= 0 || Long.compareUnsigned(w, dataBytes) >= 0) {
+                return 0L;
+            }
+            if (r + HostAbi.PACKET_HEADER_BYTES > dataBytes) {
+                r = 0L;
+                continue;
+            }
             long base = halfOff + HostAbi.RING_DATA_OFF + r;
             int plen = arena.getInt(base + 12L);
             if (plen == HostAbi.PACKET_WRAP_LEN) {
@@ -4755,7 +4886,14 @@ public final class HostCoreRuntime {
         long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
         long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
         long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
-        for (int guard = 0; guard < 4 && r != w && r + HostAbi.PACKET_HEADER_BYTES <= dataBytes; guard++) {
+        for (int guard = 0; guard < 4 && r != w; guard++) {
+            if (Long.compareUnsigned(r, dataBytes) >= 0 || Long.compareUnsigned(w, dataBytes) >= 0) {
+                return null;
+            }
+            if (r + HostAbi.PACKET_HEADER_BYTES > dataBytes) {
+                r = 0L;
+                continue;
+            }
             long base = halfOff + HostAbi.RING_DATA_OFF + r;
             int plen = arena.getInt(base + 12L);
             if (plen == HostAbi.PACKET_WRAP_LEN) {
@@ -5358,17 +5496,24 @@ public final class HostCoreRuntime {
             if (rt.gbufferBridge.isEnabled()) {
                 MarrowBridge.setGbufferListener(this);
             }
+            setGbufferInterceptActive(
+                !rt.shutdownDone && !rt.pendingShaderDisable
+                    && rt.gbufferBridge.isEnabled() && rt.gbufferBridge.isInterceptActive());
         }
 
         void setGbufferEnabled(boolean enabled) {
             if (enabled) {
                 MarrowBridge.setGbufferListener(this);
-            } else if (MarrowBridge.gbufferListener == this) {
-                MarrowBridge.setGbufferListener(null);
+            } else {
+                setGbufferInterceptActive(false);
+                if (MarrowBridge.gbufferListener == this) {
+                    MarrowBridge.setGbufferListener(null);
+                }
             }
         }
 
         void uninstall() {
+            MarrowBridge.gbufferInterceptActive = false;
             if (MarrowBridge.gbufferListener == this) {
                 MarrowBridge.setGbufferListener(null);
             }
@@ -5389,6 +5534,16 @@ public final class HostCoreRuntime {
         static void setSuppressVanillaClouds(boolean suppress) {
             if (MarrowBridge.suppressVanillaClouds != suppress) {
                 MarrowBridge.suppressVanillaClouds = suppress;
+            }
+        }
+
+        static boolean isSuppressVanillaClouds() {
+            return MarrowBridge.suppressVanillaClouds;
+        }
+
+        static void setGbufferInterceptActive(boolean active) {
+            if (MarrowBridge.gbufferInterceptActive != active) {
+                MarrowBridge.gbufferInterceptActive = active;
             }
         }
 
@@ -5421,8 +5576,35 @@ public final class HostCoreRuntime {
         ) {
             ShadowPass121Hook hook = rt.shadowPass121Hook;
             if (hook != null) {
-                hook.onBeforeTerrainDraw(levelRenderer, renderType, camX, camY, camZ, modelView, projection);
+                boolean enableForShadow = rt.bridgeInstalled
+                    && !rt.shutdownDone
+                    && !rt.pendingShaderDisable
+                    && rt.gbufferBridge.isEnabled()
+                    && ShaderShadowPassDriver.hasShadowProgram(rt.gbufferBridge);
+                if (enableForShadow) {
+                    setGbufferInterceptActive(true);
+                }
+                try {
+                    hook.onBeforeTerrainDraw(levelRenderer, renderType, camX, camY, camZ, modelView, projection);
+                } finally {
+                    rt.syncGbufferInterceptActive();
+                }
             }
+        }
+
+        @Override
+        public int onGlUseProgram(int program) {
+            return rt.onGlUseProgram(program);
+        }
+
+        @Override
+        public int onGlBindFramebuffer(int target, int fbo) {
+            return rt.onGlBindFramebuffer(target, fbo);
+        }
+
+        @Override
+        public void onModelReloadBegin() {
+            rt.beginResourceReload();
         }
 
         static void publishAddresses(

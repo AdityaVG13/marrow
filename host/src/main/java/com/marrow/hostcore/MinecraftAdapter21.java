@@ -201,6 +201,7 @@ public final class MinecraftAdapter21
     private static final int MOVE_USE = 1 << 12;
     private static final int MOVE_SET_ANGLES = 1 << 13;
     private static final int GLFW_KEY_E = 69;
+    private static final int GLFW_KEY_F1 = 290;
 
     // CMD_STORAGE_TRANSFER wire header & flags live on VanillaPortBusBridge.
 
@@ -254,6 +255,7 @@ public final class MinecraftAdapter21
     private boolean prevBotUse;
     private boolean prevSynthKeyE;
     private boolean prevSynthKeyEsc;
+    private boolean prevSynthKeyF1;
     private boolean dispatchingSyntheticKey;
 
     // Thread-confined server scratch buffers.
@@ -495,7 +497,13 @@ public final class MinecraftAdapter21
     }
 
     public void setMinecraft(Object mc) { this.minecraftInstance = mc; }
-    public void setServer(Object server) { this.serverInstance = server; }
+    public void setServer(Object server) {
+        Object prev = this.serverInstance;
+        if (server != null && prev != null && prev != server) {
+            clearPendingDrops();
+        }
+        this.serverInstance = server;
+    }
     public void setStateMetaMapper(StateMetaMapper mapper) { this.stateMetaMapper = mapper; }
     public void setBlockStateResolver(BlockStateResolver resolver) { this.blockStateResolver = resolver; }
     public void setComponentMetaCodec(ComponentMetaCodec codec) { this.componentMetaCodec = codec; }
@@ -621,6 +629,7 @@ public final class MinecraftAdapter21
         prevBotUse = false;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         dispatchingSyntheticKey = false;
         Arrays.fill(prevKeys, 0L);
         marrowScreenOpen = false;
@@ -702,7 +711,15 @@ public final class MinecraftAdapter21
     }
 
     @Override
+    public void onModelReloadBegin() {
+        runtime.beginResourceReload();
+    }
+
+    @Override
     public int onHook(long hookBit) {
+        if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+            syncHeldItemForItemAction();
+        }
         return runtime.dispatchIfActive(hookBit);
     }
 
@@ -799,6 +816,7 @@ public final class MinecraftAdapter21
             }
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
+            prevSynthKeyF1 = false;
         }
         ensureCursorReleasedWhileScreenOpen();
     }
@@ -812,6 +830,7 @@ public final class MinecraftAdapter21
         prevBotUse = false;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         dispatchingSyntheticKey = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
@@ -825,11 +844,7 @@ public final class MinecraftAdapter21
         playersById.clear();
         runtime.playerInvSync().clearAll();
         requestDestroyShadowResources(true);
-        hasPendingDrops = false;
-        HostWorldActions hwa = this.worldActions;
-        if (hwa != null) {
-            hwa.clearPendingDrops();
-        }
+        clearPendingDrops();
         this.lastHideGui = -1;
         renderThread = null;
         runtime.shutdown();
@@ -1415,10 +1430,22 @@ public final class MinecraftAdapter21
     // Server lifecycle, multi-player PlayerInvSync, networking, world events
     // -------------------------------------------------------------------------
 
+    private void clearPendingDrops() {
+        hasPendingDrops = false;
+        HostWorldActions hwa = this.worldActions;
+        if (hwa != null) {
+            hwa.clearPendingDrops();
+        }
+    }
+
     @Override
     public void onServerTick(Object server) {
         ensureServerRuntimeInit();
         if (server != null) {
+            Object prev = this.serverInstance;
+            if (prev != null && prev != server) {
+                clearPendingDrops();
+            }
             this.serverInstance = server;
             Handles hnd = ensureHandles(server);
             if (hnd != null) {
@@ -1458,13 +1485,21 @@ public final class MinecraftAdapter21
     @Override
     public void onWorldEvent(int hookBitIdx, Object server, int tag) {
         ensureServerRuntimeInit();
+        Object prevServer = this.serverInstance;
         if (server != null) {
+            if (prevServer != null && prevServer != server) {
+                clearPendingDrops();
+            }
             this.serverInstance = server;
         }
         Object srv = server != null ? server : this.serverInstance;
         if (hookBitIdx == HOOK_BIT_WORLD_LOAD) {
             requestDestroyShadowResources(false);
+            Path prevWorldDir = runtime.worldDir();
             Path worldDir = resolveWorldRoot(srv);
+            if (worldDir != null && prevWorldDir != null && !worldDir.equals(prevWorldDir)) {
+                clearPendingDrops();
+            }
             if (worldDir != null) {
                 runtime.onWorldLoad(worldDir);
             } else {
@@ -1784,7 +1819,8 @@ public final class MinecraftAdapter21
         if (res != null && res.changed && menu != null) {
             jeiMenuRevisions.put(menu, Integer.valueOf(res.newRev));
             if (resolved != null && hnd != null && authPid != 0L) {
-                syncSinglePlayer(hnd, authPid, resolved);
+                boolean invChanged = syncSinglePlayer(hnd, authPid, resolved);
+                publishPrimaryPlayerInv(runtime.playerInvSync(), authPid, invChanged);
             }
         }
         return res;
@@ -1922,6 +1958,9 @@ public final class MinecraftAdapter21
         }
         int handOrd = enumOrdinal(hand) & 1;
         boolean sneaking = readSneaking(hnd, player);
+        if (player != null) {
+            syncHeldItem(hnd, player, stack, runtime.hostFrame());
+        }
         return runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_INTERACT, playerId, dim,
             WorldEventGate.unpackX(pos64), WorldEventGate.unpackY(pos64), WorldEventGate.unpackZ(pos64),
             face, state, handOrd, sneaking, stack);
@@ -2690,10 +2729,124 @@ public final class MinecraftAdapter21
                 Object inv = hnd.mPlayerGetInv.invoke(player);
                 if (inv != null) {
                     hnd.sInvSelected.invoke(inv, slot);
+                    syncHeldItem(hnd, player, null, runtime.hostFrame());
                 }
             }
         } catch (Throwable t) {
             handleInvokeError("Inventory.selected", t);
+        }
+    }
+
+    private long readStackItemHash(Handles hnd, Object stack) throws Throwable {
+        if (stack == null || hnd == null || hnd.mStackGetItem == null) {
+            return 0L;
+        }
+        if (hnd.mStackEmpty != null && (boolean) hnd.mStackEmpty.invoke(stack)) {
+            return 0L;
+        }
+        if (hnd.mStackGetCount != null && (int) hnd.mStackGetCount.invoke(stack) <= 0) {
+            return 0L;
+        }
+        Object item = hnd.mStackGetItem.invoke(stack);
+        return item != null ? resolveItemHash(hnd, item) : 0L;
+    }
+
+    private long syncHeldItem(Handles hnd, Object player, Object explicitStack, OffHeapRegion frame) {
+        if (frame == null || frame.address() == 0L || hnd == null || player == null) {
+            return 0L;
+        }
+        int slot = 0;
+        long hash = 0L;
+        int count = 0;
+        try {
+            Object inv = hnd.mPlayerGetInv != null ? hnd.mPlayerGetInv.invoke(player) : null;
+            if (inv != null && hnd.gInvSelected != null) {
+                int s = (int) hnd.gInvSelected.invoke(inv);
+                if (s >= 0 && s <= MAX_HOTBAR_SLOT) {
+                    slot = s;
+                }
+            }
+            Object stack = explicitStack;
+            if (stack == null && hnd.mLivingMainHand != null) {
+                stack = hnd.mLivingMainHand.invoke(player);
+            }
+            if (stack == null && inv != null && hnd.mInvGetItem != null) {
+                stack = hnd.mInvGetItem.invoke(inv, slot);
+            }
+            if (stack != null && hnd.mStackGetItem != null) {
+                boolean empty = hnd.mStackEmpty != null && (boolean) hnd.mStackEmpty.invoke(stack);
+                if (!empty) {
+                    int rawCount = hnd.mStackGetCount != null ? (int) hnd.mStackGetCount.invoke(stack) : 1;
+                    if (rawCount > 0) {
+                        Object item = hnd.mStackGetItem.invoke(stack);
+                        if (item != null) {
+                            long h = resolveItemHash(hnd, item);
+                            if (h != 0L) {
+                                hash = h;
+                                count = rawCount;
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            handleInvokeError("syncHeldItem", t);
+            return 0L;
+        }
+        frame.putLong(HostAbi.HF_HELD_ITEM_HASH, hash);
+        frame.putInt(HostAbi.HF_HELD_ITEM_COUNT, count);
+        frame.putInt(HostAbi.HF_HELD_SLOT_FLAGS, slot);
+        return hash;
+    }
+
+    private void syncHeldItemForItemAction() {
+        OffHeapRegion frame = runtime.hostFrame();
+        if (frame == null || frame.address() == 0L) {
+            return;
+        }
+        Object player = null;
+        Handles hnd = null;
+        Thread rt = this.renderThread;
+        Object mc = this.minecraftInstance;
+        if (mc != null && (rt == null || rt == Thread.currentThread())) {
+            hnd = ensureHandles(mc);
+            if (hnd != null && hnd.gMcPlayer != null) {
+                try {
+                    player = hnd.gMcPlayer.invoke(mc);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    handleInvokeError("syncHeldItemForItemAction.player", t);
+                }
+            }
+        }
+        if (player == null && playersById.size() == 1) {
+            Object candidate = playersById.values().iterator().next();
+            if (candidate != null) {
+                player = candidate;
+                hnd = ensureHandles(candidate);
+            }
+        }
+        if (player == null || hnd == null) {
+            return;
+        }
+        long hash = syncHeldItem(hnd, player, null, frame);
+        if (hash == 0L && hnd.mLivingOffhand != null) {
+            try {
+                hash = readStackItemHash(hnd, hnd.mLivingOffhand.invoke(player));
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                handleInvokeError("syncHeldItemForItemAction.offhand", t);
+            }
+        }
+        if (hash != 0L && frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH) == 0L) {
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, hash);
         }
     }
 
@@ -2744,8 +2897,9 @@ public final class MinecraftAdapter21
                     if (state != this.lastHideGui) {
                         NativeBackend backend = runtime.backend();
                         if (backend.isBound() && !runtime.isShutdown()) {
-                            this.lastHideGui = state;
-                            backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0");
+                            if (backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0") == 0) {
+                                this.lastHideGui = state;
+                            }
                         }
                     }
                 }
@@ -2889,6 +3043,7 @@ public final class MinecraftAdapter21
                 if (hnd.mLivingHealth != null) {
                     frame.putFloat(HostAbi.HF_PLAYER_HEALTH, (float) hnd.mLivingHealth.invoke(player));
                 }
+                syncHeldItem(hnd, player, null, frame);
             }
             boolean hasCamPos = false;
             Object gr = (mc != null && hnd.gMcGameRenderer != null) ? hnd.gMcGameRenderer.invokeExact(mc) : null;
@@ -2896,16 +3051,21 @@ public final class MinecraftAdapter21
                 gr = hookTarget;
             }
             if (gr != null) {
+                float rdBlocks = 0.0f;
+                if (hnd.mGrRenderDistance != null) {
+                    float rd = (float) hnd.mGrRenderDistance.invoke(gr);
+                    if (Float.isFinite(rd) && rd > 0.0f) {
+                        rdBlocks = rd;
+                        frame.putFloat(HostAbi.HF_RENDER_DISTANCE, rd);
+                    }
+                }
                 if (hnd.mGrDepthFar != null) {
                     float df = (float) hnd.mGrDepthFar.invoke(gr);
                     if (df > DEFAULT_NEAR_PLANE) {
                         rfs.setDepthRange(DEFAULT_NEAR_PLANE, df);
                     }
-                } else if (hnd.mGrRenderDistance != null) {
-                    float rd = (float) hnd.mGrRenderDistance.invoke(gr);
-                    if (rd > DEFAULT_NEAR_PLANE) {
-                        rfs.setDepthRange(DEFAULT_NEAR_PLANE, rd * 4.0f);
-                    }
+                } else if (rdBlocks > DEFAULT_NEAR_PLANE) {
+                    rfs.setDepthRange(DEFAULT_NEAR_PLANE, rdBlocks * 4.0f);
                 }
                 if (hnd.mGrMainCamera != null) {
                     Object cam = hnd.mGrMainCamera.invoke(gr);
@@ -2914,7 +3074,7 @@ public final class MinecraftAdapter21
                     }
                 }
             }
-            if (force && lvl != null && player != null && runtime.shaderGbufferBridge().isEnabled()) {
+            if (force && lvl != null && player != null && runtime.isShaderPackActive()) {
                 syncShaderEnvironment(hnd, lvl, player, worldTime, hasWorldTime, partialTick, hasCamPos, frame);
             }
         } catch (Throwable t) {
@@ -3204,6 +3364,7 @@ public final class MinecraftAdapter21
             }
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
+            prevSynthKeyF1 = false;
             return;
         }
         OffHeapRegion frame = runtime.hostFrame();
@@ -3256,14 +3417,19 @@ public final class MinecraftAdapter21
             }
             boolean synthE = synthKey(GLFW_KEY_E);
             boolean synthEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+            boolean synthF1 = synthKey(GLFW_KEY_F1);
             if (synthE && !prevSynthKeyE) {
                 dispatchSyntheticKeyTap(hnd, mc, GLFW_KEY_E, pl);
             }
             if (synthEsc && !prevSynthKeyEsc) {
                 dispatchSyntheticKeyTap(hnd, mc, InputDpiNormalizer.KEY_ESCAPE, pl);
             }
+            if (synthF1 && !prevSynthKeyF1) {
+                dispatchSyntheticKeyTap(hnd, mc, GLFW_KEY_F1, pl);
+            }
             prevSynthKeyE = synthE;
             prevSynthKeyEsc = synthEsc;
+            prevSynthKeyF1 = synthF1;
         } catch (Throwable t) {
             handleInvokeError("applyVirtualMovement", t);
         }
@@ -3338,6 +3504,7 @@ public final class MinecraftAdapter21
         prevBotUse = false;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         releaseHeldGameKeys();
         OffHeapRegion frame = runtime.hostFrame();
         for (int i = 0; i < 8; i++) {
@@ -4234,7 +4401,9 @@ public final class MinecraftAdapter21
             if (overlay != null) {
                 if (!reloadOverlayActive) {
                     reloadOverlayActive = true;
-                    runtime.beginResourceReload();
+                    if (!runtime.isVesselReloadActive()) {
+                        runtime.beginResourceReload();
+                    }
                 }
                 return;
             }

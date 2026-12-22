@@ -157,6 +157,7 @@ public final class MinecraftAdapter17 implements
     public static final int MOVE_USE = 1 << 12;
     public static final int MOVE_SET_ANGLES = 1 << 13;
     private static final int GLFW_KEY_E = 69;
+    private static final int GLFW_KEY_F1 = 290;
     private static final int DIK_ESCAPE = 0x01;
     private static final int DIK_E = 0x12;
 
@@ -540,6 +541,7 @@ public final class MinecraftAdapter17 implements
     private boolean prevBotUse;
     private boolean prevSynthKeyE;
     private boolean prevSynthKeyEsc;
+    private boolean prevSynthKeyF1;
     private boolean camOverrideApplied;
     private Object camOverrideEntity;
     private double savedCamX;
@@ -925,6 +927,7 @@ public final class MinecraftAdapter17 implements
         prevBotUse = false;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
         activeScreenId = 0;
@@ -965,6 +968,16 @@ public final class MinecraftAdapter17 implements
             if ((rt.activeHooksMask() & HostAbi.HOOK_INPUT) == 0L) {
                 return 0;
             }
+        } else if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+            Object inst = this.mc;
+            SymHandles sh = this.h;
+            Thread ct = this.clientThread;
+            if (inst != null && sh != null && sh.mcThePlayer != null && (ct == null || ct == Thread.currentThread())) {
+                Object pl = readObjField(sh.mcThePlayer, inst);
+                if (pl != null) {
+                    syncHeldItem(pl, null);
+                }
+            }
         }
         int out = rt.dispatchIfActive(hookBit);
         if ((hookBit & HostAbi.HOOK_DOMAIN_SERVER_MASK) != 0L
@@ -972,6 +985,11 @@ public final class MinecraftAdapter17 implements
             return applyServerOut(out);
         }
         return applyOut(out);
+    }
+
+    @Override
+    public void onModelReloadBegin() {
+        rt.beginResourceReload();
     }
 
     @Override
@@ -1067,6 +1085,7 @@ public final class MinecraftAdapter17 implements
             }
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
+            prevSynthKeyF1 = false;
         }
     }
 
@@ -1080,11 +1099,7 @@ public final class MinecraftAdapter17 implements
             }
         }
         requestDestroyShadowResources(true);
-        hasPendingDrops = false;
-        HostWorldActions hwa = this.worldActions;
-        if (hwa != null) {
-            hwa.clearPendingDrops();
-        }
+        clearPendingDrops();
         this.lastHideGui = -1;
         rt.shutdown();
         rt.hostFrame().putLong(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
@@ -1095,6 +1110,7 @@ public final class MinecraftAdapter17 implements
         prevBotUse = false;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         marrowScreenOpen = false;
         marrowScreenId = 0;
         activeScreenId = 0;
@@ -1151,7 +1167,7 @@ public final class MinecraftAdapter17 implements
             HostAbi.HF_MC_SCREEN_OPEN,
             ((curScr != null && curScr != cursorScreen) || isMarrowScreenOpen()) ? 1 : 0);
         syncHideGui(activeMc);
-        if (rt.shaderGbufferBridge().isEnabled()) {
+        if (rt.isShaderPackActive()) {
             syncShaderEnvironment(activeMc, pt >= 0.0f ? pt : 0.0f);
         }
         if (shadowDriver != null && activeMc != null && this.h != null && this.h.mcTheWorld != null
@@ -1227,8 +1243,9 @@ public final class MinecraftAdapter17 implements
         if (state != this.lastHideGui) {
             NativeBackend backend = rt.backend();
             if (backend.isBound() && !rt.isShutdown()) {
-                this.lastHideGui = state;
-                backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0");
+                if (backend.setConfig(0L, "hud.hidden", hidden ? "1" : "0") == 0) {
+                    this.lastHideGui = state;
+                }
             }
         }
     }
@@ -2099,6 +2116,7 @@ public final class MinecraftAdapter17 implements
                     rfs.setDepthRange(
                         RenderFrameSync.DEFAULT_DEPTH_NEAR,
                         RenderFrameSync.computeDepthFarFromRenderDistance(rd));
+                    rt.hostFrame().putFloat(HostAbi.HF_RENDER_DISTANCE, (float) rd * 16.0f);
                 }
             }
 
@@ -2214,13 +2232,13 @@ public final class MinecraftAdapter17 implements
             }
             syncHeldItem(player, null);
         }
-        if (player != null && rt.shaderGbufferBridge().isEnabled()) {
+        if (player != null && rt.isShaderPackActive()) {
             syncShaderEnvironmentForWorld(world, player, view, inst, pt, worldTime, h.worldGetTime != null);
         }
     }
 
     private void syncShaderEnvironment(Object mcInst, float pt) {
-        if (mcInst == null || !rt.shaderGbufferBridge().isEnabled()
+        if (mcInst == null || !rt.isShaderPackActive()
             || (frameSeq != 0L && lastShaderEnvFrame == frameSeq)) {
             return;
         }
@@ -2875,6 +2893,7 @@ public final class MinecraftAdapter17 implements
             }
             prevSynthKeyE = false;
             prevSynthKeyEsc = false;
+            prevSynthKeyF1 = false;
             lastMoveFlags = 0;
             return;
         }
@@ -2930,14 +2949,19 @@ public final class MinecraftAdapter17 implements
         }
         boolean synthE = synthKey(GLFW_KEY_E);
         boolean synthEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+        boolean synthF1 = synthKey(GLFW_KEY_F1);
         if (synthE && !prevSynthKeyE) {
             dispatchSyntheticKeyTap(GLFW_KEY_E, pl);
         }
         if (synthEsc && !prevSynthKeyEsc) {
             dispatchSyntheticKeyTap(InputDpiNormalizer.KEY_ESCAPE, pl);
         }
+        if (synthF1 && !prevSynthKeyF1) {
+            dispatchSyntheticKeyTap(GLFW_KEY_F1, pl);
+        }
         prevSynthKeyE = synthE;
         prevSynthKeyEsc = synthEsc;
+        prevSynthKeyF1 = synthF1;
     }
 
     private void dispatchSyntheticKeyTap(int glfw, Object pl) {
@@ -2990,6 +3014,17 @@ public final class MinecraftAdapter17 implements
             } else if (cur == null && pl != null && sh.mcDisplayInGameMenu != null) {
                 invokeVoid0(sh.mcDisplayInGameMenu, inst, "mcDisplayInGameMenu");
             }
+        } else if (glfw == GLFW_KEY_F1) {
+            // 1.7.10 handles DIK_F1 (59) inside Minecraft.runTick when no screen is open by toggling hideGUI.
+            if ((cur == null || cur == cursorScreen) && pl != null
+                && sh.mcGameSettings != null && sh.optHideGui != null && sh.optHideGuiSet != null) {
+                Object opt = readObjField(sh.mcGameSettings, inst);
+                if (opt != null) {
+                    boolean curHidden = readBoolField(sh.optHideGui, opt, false);
+                    writeBoolField(sh.optHideGuiSet, opt, !curHidden);
+                    syncHideGui(inst);
+                }
+            }
         }
     }
 
@@ -3026,6 +3061,7 @@ public final class MinecraftAdapter17 implements
         virtualInputActive = false;
         prevSynthKeyE = false;
         prevSynthKeyEsc = false;
+        prevSynthKeyF1 = false;
         setBotKeys(0, null);
         OffHeapRegion frame = rt.hostFrame();
         for (int i = 0; i < 8; i++) {
@@ -3186,8 +3222,20 @@ public final class MinecraftAdapter17 implements
     // Server lifecycle, chunks, players, PlayerInvSync (42 slots), WorldEventGate
     // -----------------------------------------------------------------------
 
+    private void clearPendingDrops() {
+        hasPendingDrops = false;
+        HostWorldActions hwa = this.worldActions;
+        if (hwa != null) {
+            hwa.clearPendingDrops();
+        }
+    }
+
     private void ensureDedicatedServerInitialized(Object server) {
         if (server != null) {
+            Object prev = this.serverRef;
+            if (prev != null && prev != server) {
+                clearPendingDrops();
+            }
             this.serverRef = server;
             ClassLoader scl = server.getClass().getClassLoader();
             if (this.loader == null) {
@@ -4268,7 +4316,9 @@ public final class MinecraftAdapter17 implements
             Path normDir = dir.toAbsolutePath().normalize();
             handleWorldLoad(srv, normDir);
             this.lastPreLoadedWorldDir = normDir;
-            diag.info("MC17_WORLD_RECONCILED_PRE_CHUNK", "Reconciled WorldIdMap17 before chunks load: " + normDir);
+            if (!rt.isWorldIdMapLoadFailed()) {
+                diag.info("MC17_WORLD_RECONCILED_PRE_CHUNK", "Reconciled WorldIdMap17 before chunks load: " + normDir);
+            }
         }
     }
 
@@ -4304,11 +4354,30 @@ public final class MinecraftAdapter17 implements
      */
     public int handleWorldLoad(Object server, Path explicitWorldDir) {
         requestDestroyShadowResources(false);
+        Object prevServer = this.serverRef;
+        Path prevDir = this.lastLoadedWorldDir;
         if (server != null) {
+            if (prevServer != null && prevServer != server) {
+                clearPendingDrops();
+            }
             this.serverRef = server;
         }
         Path dir = explicitWorldDir != null ? explicitWorldDir.toAbsolutePath() : rt.worldDir();
+        if (dir != null && prevDir != null && !dir.equals(prevDir)) {
+            clearPendingDrops();
+        }
         int out = rt.onWorldLoad(dir);
+        if (rt.isWorldIdMapLoadFailed()) {
+            diag.warn("MC17_REMAP_RECONCILE_SKIPPED",
+                "Skipping WorldIdMap17 reconciliation and write after load failure in " + dir);
+            this.lastLoadedWorldDir = dir;
+            this.worldLoadBookkeepingDone = true;
+            this.worldSaveBookkeepingDone = false;
+            this.appliedPortGenerations.clear();
+            registerMrcpRecipesFromClot();
+            publishVanillaRegistryCatalogIfNeeded(server != null ? server.getClass().getClassLoader() : this.loader);
+            return applyServerOut(out);
+        }
         WorldIdMap17 map = rt.worldIdMap17();
 
         boolean changed = false;
@@ -4385,11 +4454,7 @@ public final class MinecraftAdapter17 implements
         if (dir != null) {
             Path remapPath = java.nio.file.Paths.get(WorldIdMap17.buildRemapPath(dir.toString()));
             if (changed || !Files.isRegularFile(remapPath)) {
-                try {
-                    map.writeFile(remapPath);
-                } catch (IOException e) {
-                    diag.error("MC17_REMAP_SAVE_FAIL", "Failed writing " + remapPath + ": " + e.getMessage());
-                }
+                rt.saveWorldIdMap(dir);
             }
         }
 
@@ -4498,7 +4563,7 @@ public final class MinecraftAdapter17 implements
     }
 
     private void reconcilePendingBindings(WorldIdMap17 map) {
-        if (map == null) {
+        if (map == null || rt.isWorldIdMapLoadFailed()) {
             return;
         }
         if (!blockBindings.isEmpty()) {
@@ -8232,7 +8297,7 @@ public final class MinecraftAdapter17 implements
         MethodHandle erGetNightVisionBrightness;
         MethodHandle texGetGlId, texGlIdField;
 
-        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance, optKeyInventory, optHideGui;
+        MethodHandle optPauseSet, optFov, optGuiScale, optRenderDistance, optKeyInventory, optHideGui, optHideGuiSet;
         final MethodHandle[] botKeyGetters = new MethodHandle[BOT_KEY_FIELDS.length];
         MethodHandle kbPressedSet, kbUnpressAll, kbSetState, kbOnTick, kbGetKeyCode;
 
@@ -8419,6 +8484,8 @@ public final class MinecraftAdapter17 implements
             optKeyInventory = fieldGet(cl, MC_GAME_SETTINGS, "keyBindInventory", false);
             MethodHandle hg = fieldGet(cl, MC_GAME_SETTINGS, "hideGUI", false);
             optHideGui = hg != null ? hg : fieldGet(cl, MC_GAME_SETTINGS, "hideGui", false);
+            MethodHandle hgs = fieldSet(cl, MC_GAME_SETTINGS, "hideGUI", false);
+            optHideGuiSet = hgs != null ? hgs : fieldSet(cl, MC_GAME_SETTINGS, "hideGui", false);
             for (int i = 0; i < BOT_KEY_FIELDS.length; i++) {
                 botKeyGetters[i] = fieldGet(cl, MC_GAME_SETTINGS, BOT_KEY_FIELDS[i], false);
             }

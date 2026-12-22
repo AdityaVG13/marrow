@@ -59,6 +59,7 @@ public final class HostCoreRuntimeTest {
             testV11Adapter17ActionsDirtyGateAndHideGui(tmp);
             testV13VesselSuiteGbufferHookFontsAndPacketArena(tmp);
             testV13MidFrameShaderDisableAndPreBindRingMigration(tmp);
+            testV15GbufferInterceptPropsAndPacketArena(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -1986,6 +1987,236 @@ public final class HostCoreRuntimeTest {
         } finally {
             rtMig.shutdown();
             VesselSuite.getInstance().resetForTest();
+        }
+    }
+
+    private static void testV15GbufferInterceptPropsAndPacketArena(Path tmp) throws Exception {
+        MarrowBridge.GbufferListener prevGb = MarrowBridge.gbufferListener;
+        boolean prevIntercept = MarrowBridge.gbufferInterceptActive;
+        boolean prevClouds = MarrowBridge.suppressVanillaClouds;
+        MarrowBridge.resetErrorsForTest();
+        try {
+            // Fast-path passthrough when disabled and with null listener even if flag forced true.
+            MarrowBridge.setGbufferListener(null);
+            check(!MarrowBridge.gbufferInterceptActive, "setGbufferListener(null) clears gbufferInterceptActive");
+            checkEq(7, MarrowBridge.onGlUseProgram(7), "onGlUseProgram passthrough when inactive");
+            checkEq(9, MarrowBridge.onGlBindFramebuffer(0x8D40, 9), "onGlBindFramebuffer passthrough when inactive");
+            MarrowBridge.gbufferInterceptActive = true;
+            checkEq(7, MarrowBridge.onGlUseProgram(7), "onGlUseProgram passthrough when listener is null");
+            checkEq(9, MarrowBridge.onGlBindFramebuffer(0x8D40, 9), "onGlBindFramebuffer passthrough when listener is null");
+            MarrowBridge.gbufferInterceptActive = false;
+
+            // Listener exception reported without breaking passthrough; VirtualMachineError rethrown.
+            MarrowBridge.setGbufferListener(new MarrowBridge.GbufferListener() {
+                @Override public int onGlUseProgram(int program) { throw new IllegalStateException("boom-prog"); }
+                @Override public int onGlBindFramebuffer(int target, int fbo) { throw new IllegalStateException("boom-fbo"); }
+            });
+            MarrowBridge.gbufferInterceptActive = true;
+            checkEq(13, MarrowBridge.onGlUseProgram(13), "onGlUseProgram returns input on RuntimeException");
+            checkEq(17, MarrowBridge.onGlBindFramebuffer(0x8D40, 17), "onGlBindFramebuffer returns input on RuntimeException");
+            checkEq(2L, MarrowBridge.errorCount(), "GL interceptor RuntimeExceptions recorded");
+            MarrowBridge.setGbufferListener(new MarrowBridge.GbufferListener() {
+                @Override public int onGlUseProgram(int program) { throw new InternalError("fatal-gl"); }
+            });
+            MarrowBridge.gbufferInterceptActive = true;
+            boolean vmThrown = false;
+            try {
+                MarrowBridge.onGlUseProgram(1);
+            } catch (InternalError expected) {
+                vmThrown = true;
+            }
+            check(vmThrown, "onGlUseProgram rethrows VirtualMachineError");
+            MarrowBridge.setGbufferListener(null);
+            check(!MarrowBridge.gbufferInterceptActive, "flag reset after setGbufferListener(null)");
+
+            // Runtime-synced intercept lifecycle, composite-only mode, and shutdown/uninstall.
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v15-gbuf"), HostAbi.MC_1_21_1, true, false, false);
+            StubGl gl = new StubGl();
+            gl.drawFbo = 3;
+            gl.readFbo = 3;
+            try {
+                rt.setGbufferGlCallbacksForTest(gl);
+                rt.installIntoBridge();
+                rt.init(0x1234L);
+                long addr = rt.hostFrame().address();
+
+                check(!rt.isShaderPackActive(), "isShaderPackActive false when Off");
+                check(!MarrowBridge.gbufferInterceptActive, "gbufferInterceptActive false when Off");
+
+                // 0-arg MarrowBridge.onModelReloadBegin() opens runtime reload window.
+                check(!rt.isVesselReloadActive(), "vesselReloadActive starts false");
+                MarrowBridge.onModelReloadBegin();
+                check(rt.isVesselReloadActive(), "onModelReloadBegin() sets vesselReloadActive=true");
+                rt.endResourceReload();
+                check(!rt.isVesselReloadActive(), "endResourceReload() clears vesselReloadActive");
+
+                // Composite-only mode (flags == SUPPRESS_CLOUDS): pack active, clouds skipped, intercept false.
+                int[] emptyProgs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                byte[] compOnly = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+                NativeShaderBridge.ShaderState.encode(
+                    true, HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS, 1024, 0, 0, 0, emptyProgs, compOnly, 0);
+                b.shaderStateResponse = compOnly;
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                check(!rt.shaderGbufferBridge().isEnabled(), "comp_only keeps gbufferBridge disabled");
+                check(rt.isShaderPackActive(), "comp_only reports isShaderPackActive=true");
+                check(MarrowBridge.shouldSkipVanillaClouds(), "comp_only suppresses vanilla clouds");
+                check(!MarrowBridge.gbufferInterceptActive, "comp_only keeps gbufferInterceptActive=false");
+                checkEq(5, MarrowBridge.onGlUseProgram(5), "comp_only passes glUseProgram through");
+                rt.onShaderFrameEnd();
+
+                // Active G-buffer pack: true strictly while in-stage, false outside stage/frame.
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 42;
+                byte[] gbufState = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+                NativeShaderBridge.ShaderState.encode(
+                    true, HostAbi.SHADER_STATE_FLAG_GBUFFERS, 1024, 10, 0, 0, progs, gbufState, 0);
+                b.shaderStateResponse = gbufState;
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                check(rt.shaderGbufferBridge().isEnabled(), "gbuffers pack enables gbufferBridge");
+                check(!MarrowBridge.gbufferInterceptActive, "gbufferInterceptActive false before stage entry");
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+                check(MarrowBridge.gbufferInterceptActive, "gbufferInterceptActive true inside terrain stage");
+                checkEq(42, MarrowBridge.onGlUseProgram(7), "glUseProgram redirected to terrain program 42");
+                checkEq(10, MarrowBridge.onGlBindFramebuffer(0x8D40, 3), "GL_FRAMEBUFFER main FBO redirected to 10");
+                checkEq(99, MarrowBridge.onGlBindFramebuffer(0x8D40, 99), "unrelated scratch FBO passes through");
+                checkEq(3, MarrowBridge.onGlBindFramebuffer(0x8CA8, 3), "GL_READ_FRAMEBUFFER passes through");
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_NONE);
+                check(!MarrowBridge.gbufferInterceptActive, "gbufferInterceptActive false after STAGE_NONE");
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+                check(MarrowBridge.gbufferInterceptActive, "gbufferInterceptActive true before onShaderFrameEnd");
+                rt.onShaderFrameEnd();
+                check(!MarrowBridge.gbufferInterceptActive, "gbufferInterceptActive false after onShaderFrameEnd");
+
+                // Active shadow pass via onShadowPass121 enables intercept inside hook and restores afterward.
+                int[] shProgs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                shProgs[ShaderGbufferBridge.STAGE_SHADOW] = 77;
+                shProgs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 42;
+                byte[] shState = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+                NativeShaderBridge.ShaderState.encode(
+                    true, HostAbi.SHADER_STATE_FLAG_SHADOW | HostAbi.SHADER_STATE_FLAG_GBUFFERS, 1024, 10, 20, 0, shProgs, shState, 0);
+                b.shaderStateResponse = shState;
+                final boolean[] sawFlagInShadow = new boolean[] { false };
+                rt.setShadowPass121Hook(new HostCoreRuntime.ShadowPass121Hook() {
+                    @Override public void onBeforeTerrainDraw(
+                        Object lr, Object rtObj, double cx, double cy, double cz, Object mv, Object proj
+                    ) {
+                        sawFlagInShadow[0] = MarrowBridge.gbufferInterceptActive;
+                    }
+                });
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                MarrowBridge.onTerrainDraw(null, null, 0.0, 0.0, 0.0, null, null, HostAbi.MC_1_21_1);
+                check(sawFlagInShadow[0], "onShadowPass121 enables gbufferInterceptActive for shadow draw");
+                check(!MarrowBridge.gbufferInterceptActive, "onShadowPass121 restores gbufferInterceptActive afterward");
+                rt.onShaderFrameEnd();
+
+                // Active pack index in hostFrame also marks isShaderPackActive when gbufferBridge is off.
+                b.shaderStateResponse = null;
+                rt.onFrameBegin(null);
+                rt.onShaderFrameBegin(addr);
+                check(!rt.isShaderPackActive(), "isShaderPackActive false after native disable");
+                rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
+                check(rt.isShaderPackActive(), "isShaderPackActive true when HF_ACTIVE_PACK_IDX == 1000");
+                rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 0);
+                rt.onShaderFrameEnd();
+
+                // System property forwarding: allow mod namespaces, block host-only namespaces.
+                java.util.Properties props = new java.util.Properties();
+                props.setProperty("marrow.ember.slash_color", "ff5500");
+                props.setProperty("marrow.jei.cheat_mode", "false");
+                props.setProperty("marrow.rs.grid", "1");
+                props.setProperty("marrow.enderio.conduit", "true");
+                props.setProperty("marrow.laserio.rate", "8");
+                props.setProperty("marrow.mekanism.tier", "basic");
+                props.setProperty("marrow.vitals.hud", "1");
+                props.setProperty("marrow.perf.fps", "60");
+                props.setProperty("marrow.bloodstream.pack", "0");
+                props.setProperty("marrow.vessel.profile", "off");
+                props.setProperty("marrow.agent.token", "secret");
+                props.setProperty("marrow.clot", "a.clot");
+                props.setProperty("marrow.clot.extra", "b.clot");
+                props.setProperty("marrow.dll", "marrow.dll");
+                props.setProperty("marrow.mvmap", "a.mvmap");
+                props.setProperty("marrow.headless.foo", "bar");
+                props.setProperty("marrow.token", "secret2");
+                props.setProperty("marrow.token.x", "secret3");
+                props.setProperty("marrow.mc", "1.21.1");
+                props.setProperty("marrow.backend", "jni");
+                props.setProperty("marrow.abi.strict", "1");
+                props.setProperty("marrow.untracked", "skip");
+                props.setProperty("marrow.bad.", "skip");
+                props.setProperty("marrow..bad", "skip");
+                b.configs.clear();
+                rt.forwardSystemProperties(props);
+                checkEq("ff5500", b.configs.get("ember.slash_color"), "forwards marrow.ember.*");
+                checkEq("false", b.configs.get("jei.cheat_mode"), "forwards marrow.jei.*");
+                checkEq("1", b.configs.get("rs.grid"), "forwards marrow.rs.*");
+                checkEq("true", b.configs.get("enderio.conduit"), "forwards marrow.enderio.*");
+                checkEq("8", b.configs.get("laserio.rate"), "forwards marrow.laserio.*");
+                checkEq("basic", b.configs.get("mekanism.tier"), "forwards marrow.mekanism.*");
+                checkEq("1", b.configs.get("vitals.hud"), "forwards marrow.vitals.*");
+                check(!b.configs.containsKey("agent.token"), "blocks marrow.agent.*");
+                check(!b.configs.containsKey("clot"), "blocks marrow.clot");
+                check(!b.configs.containsKey("clot.extra"), "blocks marrow.clot.*");
+                check(!b.configs.containsKey("dll"), "blocks marrow.dll");
+                check(!b.configs.containsKey("mvmap"), "blocks marrow.mvmap");
+                check(!b.configs.containsKey("headless.foo"), "blocks marrow.headless.*");
+                check(!b.configs.containsKey("token"), "blocks marrow.token");
+                check(!b.configs.containsKey("token.x"), "blocks marrow.token.*");
+                check(!b.configs.containsKey("mc"), "blocks marrow.mc");
+                check(!b.configs.containsKey("backend"), "blocks marrow.backend");
+                check(!b.configs.containsKey("abi.strict"), "blocks marrow.abi.*");
+                check(!b.configs.containsKey("untracked"), "blocks marrow.untracked");
+                check(!b.configs.containsKey("bad."), "blocks trailing dot");
+                check(!b.configs.containsKey(".bad"), "blocks empty namespace");
+
+                // PacketArena 8-byte implicit tail wrap (130808 of 130816) without sentinel.
+                OffHeapRegion arena = rt.packetArena();
+                long tail = HostAbi.PACKET_RING_DATA_BYTES - 8L;
+                arena.storeLongRelease(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF, tail);
+                arena.storeLongRelease(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF, tail);
+                final List<Integer> wrappedLens = new ArrayList<Integer>();
+                rt.setJeiPayloadHandler(new HostCoreRuntime.JeiPayloadHandler() {
+                    @Override public boolean onJeiPayload(long senderId, String channel, byte[] payload, int off, int len) {
+                        wrappedLens.add(Integer.valueOf(len));
+                        return true;
+                    }
+                });
+                byte[] pkt = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+                check(rt.pushNetC2s(9L, VanillaJeiTransferBridge.UTILITY_CHANNEL, pkt, 0, pkt.length),
+                    "PacketArena C2S push succeeded at 8-byte tail");
+                checkEq(1, rt.drainJeiC2sPackets(), "PacketArena C2S drain skipped 8-byte implicit tail");
+                checkEq(1, wrappedLens.size(), "JEI handler saw wrapped packet");
+                checkEq(8, wrappedLens.get(0).intValue(), "wrapped packet len preserved");
+
+                // Same 8-byte implicit tail wrap on S2C peek/pop.
+                arena.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_WRITE_OFF, tail);
+                arena.storeLongRelease(HostAbi.PACKET_S2C_OFF + HostAbi.RING_READ_OFF, tail);
+                check(rt.sendNetS2c(9L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, pkt),
+                    "PacketArena S2C push succeeded at 8-byte tail");
+                byte[] s2cOut = rt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+                check(s2cOut != null && s2cOut.length == 8 && s2cOut[7] == 8,
+                    "PacketArena S2C pop skipped 8-byte implicit tail");
+
+                // Shutdown clears gbufferInterceptActive even if called mid-stage.
+                rt.setGbufferShaderPrograms(true, progs, 10, 0, 1024, 0, 0, 0);
+                rt.onShaderFrameBegin(addr);
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+                check(MarrowBridge.gbufferInterceptActive, "flag true before shutdown");
+                rt.shutdown();
+                check(!MarrowBridge.gbufferInterceptActive, "flag cleared on shutdown");
+                check(!rt.isShaderPackActive(), "isShaderPackActive false after shutdown");
+            } finally {
+                rt.shutdown();
+            }
+        } finally {
+            MarrowBridge.setGbufferListener(prevGb);
+            MarrowBridge.gbufferInterceptActive = prevIntercept;
+            MarrowBridge.suppressVanillaClouds = prevClouds;
+            MarrowBridge.resetErrorsForTest();
         }
     }
 

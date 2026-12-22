@@ -47,6 +47,7 @@ public final class MarrowBridge {
     public static volatile int fogOverrideRgba;
     public static volatile boolean hasRenderLayers;
     public static volatile boolean suppressVanillaClouds = false;
+    public static volatile boolean gbufferInterceptActive = false;
 
     private static final ThreadLocal<int[]> ACTIVE_RENDER_LAYER = new ThreadLocal<int[]>() {
         @Override
@@ -130,6 +131,9 @@ public final class MarrowBridge {
         default int getBlockRenderLayer(Object block) {
             return 0;
         }
+
+        /** Called at {@code ModelManager.reload} entry to open the reload deduplication window. */
+        default void onModelReloadBegin() {}
     }
 
     /**
@@ -276,6 +280,16 @@ public final class MarrowBridge {
             Object modelView,
             Object projection
         ) {}
+
+        /** Intercepts a vanilla {@code glUseProgram(program)} call while an intercept window is active. */
+        default int onGlUseProgram(int program) {
+            return program;
+        }
+
+        /** Intercepts a vanilla {@code glBindFramebuffer(target, fbo)} call while an intercept window is active. */
+        default int onGlBindFramebuffer(int target, int fbo) {
+            return fbo;
+        }
     }
 
     private MarrowBridge() {}
@@ -304,7 +318,64 @@ public final class MarrowBridge {
 
     /** Installs or clears the optional {@link GbufferListener} (leave {@code null} when shaders are off). */
     public static void setGbufferListener(GbufferListener listener) {
+        if (listener == null) {
+            gbufferInterceptActive = false;
+        }
         gbufferListener = listener;
+    }
+
+    /**
+     * Fast-path interceptor for patched {@code glUseProgram(int)} calls.
+     * Exits on a single volatile read (13 bytes) when inactive so HotSpot inlines it.
+     */
+    public static int onGlUseProgram(int program) {
+        if (!gbufferInterceptActive) {
+            return program;
+        }
+        return onGlUseProgramSlow(program);
+    }
+
+    private static int onGlUseProgramSlow(int program) {
+        GbufferListener l = gbufferListener;
+        if (l == null) {
+            return program;
+        }
+        try {
+            return l.onGlUseProgram(program);
+        } catch (Throwable t) {
+            reportError("onGlUseProgram", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return program;
+        }
+    }
+
+    /**
+     * Fast-path interceptor for patched {@code glBindFramebuffer(int, int)} calls.
+     * Exits on a single volatile read (14 bytes) when inactive so HotSpot inlines it.
+     */
+    public static int onGlBindFramebuffer(int target, int fbo) {
+        if (!gbufferInterceptActive) {
+            return fbo;
+        }
+        return onGlBindFramebufferSlow(target, fbo);
+    }
+
+    private static int onGlBindFramebufferSlow(int target, int fbo) {
+        GbufferListener l = gbufferListener;
+        if (l == null) {
+            return fbo;
+        }
+        try {
+            return l.onGlBindFramebuffer(target, fbo);
+        } catch (Throwable t) {
+            reportError("onGlBindFramebuffer", t);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            return fbo;
+        }
     }
 
     /** Bootstrap trampoline for canonical G-buffer and shadow stage transitions. */
@@ -1097,6 +1168,30 @@ public final class MarrowBridge {
             b.onRegisterContentHook();
         } catch (Throwable t) {
             reportBridge26Error("onRegisterContentHook", t);
+        }
+    }
+
+    /** Bootstrap trampoline for 0-arg {@code ModelManager.reload} entry (opens reload deduplication). */
+    public static void onModelReloadBegin() {
+        Dispatcher d = dispatcher;
+        if (d != null) {
+            try {
+                d.onModelReloadBegin();
+            } catch (Throwable t) {
+                reportError("onModelReloadBegin", t);
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+            return;
+        }
+        Bridge26 b = bridge26;
+        if (b != null) {
+            try {
+                b.onModelReloadBegin(null);
+            } catch (Throwable t) {
+                reportBridge26Error("onModelReloadBegin", t);
+            }
         }
     }
 

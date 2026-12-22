@@ -99,6 +99,7 @@ public final class MinecraftAdapter21Test {
         testV9ShadowPassAndCreativeTabSync();
         testV11WorldActionsDirtyGateAndHideGui();
         testV13RenderLayersAndJeiTransfer();
+        testV15GbufReloadF1HeldItemAndHideGuiRetry();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -1580,6 +1581,8 @@ public final class MinecraftAdapter21Test {
         if (lrPlan != null) {
             int vetoIdx = -1;
             int gbHeadIdx = -1;
+            int cloudSkipIdx = -1;
+            int cloudGbHeadIdx = -1;
             int gbCount = 0;
             List<Mc21PatchPlan.ResolvedHook> lrHooks = lrPlan.hooks();
             for (int i = 0; i < lrHooks.size(); i++) {
@@ -1587,6 +1590,9 @@ public final class MinecraftAdapter21Test {
                 String tn = rh.hook().targetName;
                 if ("onTerrainDraw".equals(tn) && rh.hook().point == ClassFilePatcherV2.Point.HEAD_VETO) {
                     vetoIdx = i;
+                } else if ("shouldSkipVanillaClouds".equals(tn)
+                    && rh.hook().point == ClassFilePatcherV2.Point.HEAD_VETO) {
+                    cloudSkipIdx = i;
                 } else if ("onGbufferRenderType".equals(tn)) {
                     gbCount++;
                     if (rh.hook().point == ClassFilePatcherV2.Point.HEAD) {
@@ -1594,18 +1600,55 @@ public final class MinecraftAdapter21Test {
                     }
                 } else if ("onGbufferPhase".equals(tn)) {
                     gbCount++;
+                    if ("renderClouds".equals(rh.mojangMember())
+                        && rh.hook().point == ClassFilePatcherV2.Point.HEAD) {
+                        cloudGbHeadIdx = i;
+                    }
                 }
             }
             checkEq(6, gbCount, "LevelRenderer has 6 gbuffer hooks (renderSectionLayer/renderSky/renderClouds)");
             check(vetoIdx >= 0 && gbHeadIdx > vetoIdx,
                 "renderSectionLayer gbuffer HEAD ordered after HEAD_VETO");
+            check(cloudSkipIdx >= 0 && cloudGbHeadIdx > cloudSkipIdx,
+                "renderClouds shouldSkipVanillaClouds HEAD_VETO ordered before gbuffer HEAD");
         }
+        Mc21PatchPlan.ClassPlan mmPlan = fullPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_MODEL_MANAGER);
+        boolean hasReloadHead = false;
+        if (mmPlan != null) {
+            for (Mc21PatchPlan.ResolvedHook rh : mmPlan.hooks()) {
+                if ("reload".equals(rh.mojangMember())
+                    && rh.hook().point == ClassFilePatcherV2.Point.HEAD
+                    && "onModelReloadBegin".equals(rh.hook().targetName)
+                    && "()V".equals(rh.hook().targetDesc)) {
+                    hasReloadHead = true;
+                }
+            }
+        }
+        check(hasReloadHead, "1.21.1 ModelManager.reload HEAD -> MarrowBridge.onModelReloadBegin()V");
+        Mc21PatchPlan.ClassPlan glPlan = fullPlan.classPlanByMojang(Mc21PatchPlan.MOJANG_GL_STATE_MANAGER);
+        boolean hasUseProg = false;
+        boolean hasBindFbo = false;
+        if (glPlan != null) {
+            for (Mc21PatchPlan.ResolvedHook rh : glPlan.hooks()) {
+                if ("_glUseProgram".equals(rh.mojangMember())
+                    && rh.hook().point == ClassFilePatcherV2.Point.HEAD_FILTER_INT_ARG0
+                    && "onGlUseProgram".equals(rh.hook().targetName)) {
+                    hasUseProg = true;
+                } else if ("_glBindFramebuffer".equals(rh.mojangMember())
+                    && rh.hook().point == ClassFilePatcherV2.Point.HEAD_FILTER_INT_ARG1_FROM_01
+                    && "onGlBindFramebuffer".equals(rh.hook().targetName)) {
+                    hasBindFbo = true;
+                }
+            }
+        }
+        check(hasUseProg, "1.21.1 GlStateManager._glUseProgram HEAD_FILTER_INT_ARG0 -> onGlUseProgram");
+        check(hasBindFbo, "1.21.1 GlStateManager._glBindFramebuffer HEAD_FILTER_INT_ARG1_FROM_01 -> onGlBindFramebuffer");
 
         String[] expectedRuntimeClasses = {
             "fgo", "gex", "ges", "ezv", "fhy", "fod", "fgn", "fgp", "fam", "ger",
             "net/minecraft/server/MinecraftServer", "aqu", "fzf",
             "aur", "arr", "aqw", "cso", "eu", "lt", "atp",
-            "gst"
+            "gst", "com/mojang/blaze3d/platform/GlStateManager"
         };
         for (String cls : expectedRuntimeClasses) {
             check(fullPlan.targetsClass(cls), "full plan targets " + cls);
@@ -1862,13 +1905,26 @@ public final class MinecraftAdapter21Test {
         List<RawEntry> out = new ArrayList<RawEntry>();
         out.add(rawClass(Mc21PatchPlan.MOJANG_MODEL_MANAGER, "gst"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_MODEL_MANAGER_RELOAD_STATE, "gst$a"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_PREPARATION_BARRIER, "aty$a"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_RESOURCE_MANAGER, "aue"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_PROFILER_FILLER, "bnf"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_MODEL_MANAGER,
+            "reload",
+            "(Lnet/minecraft/server/packs/resources/PreparableReloadListener$PreparationBarrier;Lnet/minecraft/server/packs/resources/ResourceManager;Lnet/minecraft/util/profiling/ProfilerFiller;Lnet/minecraft/util/profiling/ProfilerFiller;Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;",
+            "a",
+            "(Laty$a;Laue;Lbnf;Lbnf;Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;"));
         out.add(rawMethod(
             Mc21PatchPlan.MOJANG_MODEL_MANAGER,
             "apply",
             "(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;Lnet/minecraft/util/profiling/ProfilerFiller;)V",
             "a",
             "(Lgst$a;Lbnf;)V"));
+        out.add(rawClass(Mc21PatchPlan.MOJANG_GL_STATE_MANAGER, "com/mojang/blaze3d/platform/GlStateManager"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_GL_STATE_MANAGER, "_glUseProgram", "(I)V", "_glUseProgram", "(I)V"));
+        out.add(rawMethod(
+            Mc21PatchPlan.MOJANG_GL_STATE_MANAGER, "_glBindFramebuffer", "(II)V", "_glBindFramebuffer", "(II)V"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_DATA_FIXERS, "azx"));
         out.add(rawMethod(
             Mc21PatchPlan.MOJANG_DATA_FIXERS,
@@ -3446,8 +3502,13 @@ public final class MinecraftAdapter21Test {
         @Override public void onResize(long frameAddr, int width, int height) {}
         @Override public long mmapClot(long slot, String clotPath) { mountedClots.add(clotPath); return 4096L; }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+        volatile int failHudHiddenRemaining;
         @Override public int setConfig(long flags, String key, String val) {
             setConfigCalls.incrementAndGet();
+            if ("hud.hidden".equals(key) && failHudHiddenRemaining > 0) {
+                failHudHiddenRemaining--;
+                return -1;
+            }
             if (key != null) {
                 configs.put(key, val != null ? val : "");
             }
@@ -3876,6 +3937,159 @@ public final class MinecraftAdapter21Test {
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
             VesselSuite.getInstance().resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class V15Kb21 {
+        public final V11Opt21 opt;
+        public final List<String> events = new ArrayList<String>();
+        public V15Kb21(V11Opt21 opt) { this.opt = opt; }
+        public void keyPress(long win, int key, int scan, int action, int mods) {
+            events.add(win + ":" + key + ":" + action);
+            if (key == 290 && action == InputDpiNormalizer.KEY_ACTION_PRESS) {
+                opt.hideGui = !opt.hideGui;
+            }
+        }
+    }
+    public static final class V15Item21 {
+        public final String id;
+        public V15Item21(String id) { this.id = id; }
+    }
+    public static final class V15Stack21 {
+        public final V15Item21 item;
+        public final int count;
+        public V15Stack21(V15Item21 item, int count) { this.item = item; this.count = count; }
+        public boolean isEmpty() { return item == null || count <= 0; }
+        public V15Item21 getItem() { return item; }
+        public int getCount() { return count; }
+    }
+    public static final class V15Reg21 {
+        public static final V15Reg21 ITEM = new V15Reg21();
+        public Object getKey(Object item) { return (item instanceof V15Item21) ? ((V15Item21) item).id : null; }
+    }
+    public static final class V15Player21 {
+        public V15Stack21 held;
+        public int getId() { return 42; }
+        public V15Stack21 getMainHandItem() { return held; }
+    }
+    public static final class V15Level21 {
+        public int sunCalls;
+        public long getDayTime() { return 1000L; }
+        public float getSunAngle(float pt) { sunCalls++; return 0.75f; }
+    }
+    public static final class V15Mc21 {
+        public final V11Opt21 options = new V11Opt21();
+        public final V11Win21 win = new V11Win21();
+        public final V15Kb21 keyboardHandler = new V15Kb21(options);
+        public final V15Level21 level = new V15Level21();
+        public final V15Player21 player = new V15Player21();
+        public V11Win21 getWindow() { return win; }
+    }
+
+    private static void testV15GbufReloadF1HeldItemAndHideGuiRetry() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-ad21-v15-");
+        try {
+            List<RawEntry> e = new ArrayList<RawEntry>();
+            e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, V15Mc21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/client/Options", V11Opt21.class.getName().replace('.', '/')));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW, V11Win21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/client/KeyboardHandler", V15Kb21.class.getName().replace('.', '/')));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, V15Level21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/world/entity/Entity", V15Player21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/world/entity/LivingEntity", V15Player21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/world/entity/player/Player", V15Player21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/world/item/Item", V15Item21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/world/item/ItemStack", V15Stack21.class.getName().replace('.', '/')));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, V15Reg21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/core/DefaultedRegistry", V15Reg21.class.getName().replace('.', '/')));
+            e.add(rawClass("net/minecraft/core/Registry", V15Reg21.class.getName().replace('.', '/')));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "options", "options", ldesc(V11Opt21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "keyboardHandler", "keyboardHandler", ldesc(V15Kb21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "level", ldesc(V15Level21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "player", "player", ldesc(V15Player21.class)));
+            e.add(rawField("net/minecraft/client/Options", "hideGui", "hideGui", "Z"));
+            e.add(rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "ITEM", "ITEM", ldesc(V15Reg21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getWindow", "()L" + Mc21PatchPlan.MOJANG_WINDOW + ";", "getWindow", "()" + ldesc(V11Win21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getWindow", "()J", "getWindow", "()J"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getWidth", "()I", "getWidth", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getHeight", "()I", "getHeight", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getScreenWidth", "()I", "getScreenWidth", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getScreenHeight", "()I", "getScreenHeight", "()I"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_WINDOW, "getGuiScale", "()D", "getGuiScale", "()D"));
+            e.add(rawMethod("net/minecraft/client/KeyboardHandler", "keyPress", "(JIIII)V", "keyPress", "(JIIII)V"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getDayTime", "()J", "getDayTime", "()J"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getSunAngle", "(F)F", "getSunAngle", "(F)F"));
+            e.add(rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"));
+            e.add(rawMethod("net/minecraft/world/entity/LivingEntity", "getMainHandItem", "()Lnet/minecraft/world/item/ItemStack;", "getMainHandItem", "()" + ldesc(V15Stack21.class)));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z"));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + ldesc(V15Item21.class)));
+            e.add(rawMethod("net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I"));
+            e.add(rawMethod("net/minecraft/core/DefaultedRegistry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+            e.add(rawMethod("net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)Ljava/lang/Object;"));
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_ITEM_ACTION;
+            b.nextOutFlags = HostAbi.OUT_MOVEMENT_OVERRIDE;
+            b.failHudHiddenRemaining = 1;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("g"), HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.init(0L);
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            ad.install();
+            try {
+                // ModelManager.reload HEAD -> MarrowBridge.onModelReloadBegin() -> beginResourceReload().
+                check(!rt.isVesselReloadActive(), "21 vesselReloadActive starts false");
+                MarrowBridge.onModelReloadBegin();
+                check(rt.isVesselReloadActive(), "21 onModelReloadBegin() opens runtime reload window");
+                rt.endResourceReload();
+
+                V15Mc21 mc = new V15Mc21();
+                mc.player.held = new V15Stack21(new V15Item21("ember:blade"), 1);
+                ad.setMinecraft(mc);
+
+                // hud.hidden retries when first setConfig returns -1; syncShaderEnvironment skipped when Off.
+                ad.onFrameBegin(mc);
+                check(!b.configs.containsKey("hud.hidden"), "21 rejected hud.hidden does not advance lastHideGui");
+                checkEq(0, mc.level.sunCalls, "21 syncShaderEnvironment skipped when Off");
+                ad.onFrameBegin(mc);
+                checkEq("0", b.configs.get("hud.hidden"), "21 rejected hud.hidden retried on next frame");
+
+                // Composite-only active pack ungates syncShaderEnvironment.
+                rt.hostFrame().putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
+                ad.onFrameBegin(mc);
+                check(mc.level.sunCalls >= 1, "21 syncShaderEnvironment runs when HF_ACTIVE_PACK_IDX == 1000");
+
+                // HOOK_ITEM_ACTION populates HF_HELD_ITEM_HASH and HF_COMBAT_LOOT_HASH from active held stack.
+                long expectedHash = Xxh64.hash("ember:blade");
+                rt.hostFrame().putLong(HostAbi.HF_HELD_ITEM_HASH, 0L);
+                rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
+                MarrowBridge.onHook(HostAbi.HOOK_ITEM_ACTION);
+                checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_HELD_ITEM_HASH), "21 HOOK_ITEM_ACTION sets HF_HELD_ITEM_HASH");
+                checkEq(expectedHash, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_HASH), "21 HOOK_ITEM_ACTION sets HF_COMBAT_LOOT_HASH");
+                checkEq(1, rt.hostFrame().getInt(HostAbi.HF_HELD_ITEM_COUNT), "21 HOOK_ITEM_ACTION sets HF_HELD_ITEM_COUNT");
+
+                // F1 (GLFW 290) synthetic key tap forwards to KeyboardHandler.keyPress edge-triggered.
+                int word = 290 >>> 6;
+                long bit = 1L << (290 & 63);
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) word * 8L, bit);
+                ad.onFrameBegin(mc);
+                checkEq(2, mc.keyboardHandler.events.size(), "21 F1 tap emits PRESS + RELEASE");
+                check(mc.options.hideGui, "21 F1 tap toggles options.hideGui=true");
+                ad.onFrameBegin(mc);
+                checkEq(2, mc.keyboardHandler.events.size(), "21 holding F1 does not re-fire");
+                checkEq("1", b.configs.get("hud.hidden"), "21 F1 tap emits hud.hidden=1 on next frame");
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) word * 8L, 0L);
+                ad.onFrameBegin(mc);
+                rt.hostFrame().putLong(HostAbi.HF_KEY_BITMAP + (long) word * 8L, bit);
+                ad.onFrameBegin(mc);
+                checkEq(4, mc.keyboardHandler.events.size(), "21 second F1 tap emits PRESS + RELEASE");
+                check(!mc.options.hideGui, "21 second F1 tap toggles options.hideGui=false");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
             deleteRecursive(tmp);
         }
     }
