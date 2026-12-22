@@ -167,6 +167,7 @@ pub struct BloodstreamState {
     priv last_host_zip_cfg: str
     priv last_host_zip_prof_cfg: str
     priv last_host_gbuffers_cfg: u8
+    priv last_host_pack_cfg: i32
     priv pending_gbuffer_sync: bool
     priv last_failed_zip_hash: u64
     priv has_failed_zip_hash: bool
@@ -248,6 +249,7 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         last_host_zip_cfg: "",
         last_host_zip_prof_cfg: "",
         last_host_gbuffers_cfg: 0u8,
+        last_host_pack_cfg: -1i32,
         pending_gbuffer_sync: false,
         last_failed_zip_hash: 0u64,
         has_failed_zip_hash: false,
@@ -930,7 +932,29 @@ priv fn bs_sync_gbuffers_cfg_str(mut st: BloodstreamState, raw: str) {
     }
 }
 
-priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+priv fn bs_has_ascii_ctrl(s: str) -> bool {
+    let raw: [u8] = s
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        if c < 0x20u8 || c == 0x7Fu8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Synchronizes host configuration keys (`bloodstream.zip_pack`, `bloodstream.zip_profile`,
+/// `bloodstream.gbuffers_enabled`, and `bloodstream.pack`) into `st`, clears stale
+/// `bloodstream.zip_pack` entries after a pack activation error, and keeps
+/// `bloodstream.source_kind` consistent via `marrow.Host.set_cfg`.
+/// Rejects `bloodstream.zip_pack` values containing ASCII control bytes (`< 0x20` or
+/// `0x7F`) before trimming so control-only values retain the active pack.
+/// Queues a deferred `<gameDir>/shaderpacks/` rescan when a newly configured `.zip` pack
+/// is not yet registered, without performing filesystem I/O or touching drawer keys.
+pub fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+    let zip_error_cleared: bool = false
     if st.pending_host_zip_error_clear {
         st.pending_host_zip_error_clear = false
         if st.active_zip_pack.is_none()
@@ -946,11 +970,14 @@ priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
             marrow.Host.set_cfg("bloodstream.zip_pack", "")
             marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_after))
             st.last_host_zip_cfg = ""
+            zip_error_cleared = true
         }
     }
     let raw_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "")
+    let raw_zip_has_ctrl: bool = bs_has_ascii_ctrl(raw_zip)
     let cfg_zip: str = raw_zip.trim()
-    if cfg_zip != st.last_host_zip_cfg {
+    let zip_cleared: bool = false
+    if !raw_zip_has_ctrl && cfg_zip != st.last_host_zip_cfg {
         st.last_host_zip_cfg = cfg_zip.clone()
         if !cfg_zip.is_empty() && bs_matches_failed_zip_query(st, cfg_zip) {
             if !st.pending_zip_pack_id.is_empty() && bs_matches_failed_zip_query(st, st.pending_zip_pack_id) {
@@ -960,11 +987,45 @@ priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
             bs_clear_failed_zip_hash(mut st)
             let changed: bool = bs_as_apply_zip_config_dedup(mut st, cfg_zip)
             if changed && cfg_zip.is_empty() {
+                zip_cleared = true
+                st.last_host_pack_cfg = -1i32
                 st.dirty_config = true
                 let kind_now: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
                 marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_now))
             } else if changed && !cfg_zip.is_empty() {
                 marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(.ExternalZipPack))
+                if st.active_zip_pack.is_none() && !st.pending_zip_pack_id.is_empty() {
+                    bs_refresh_host_game_dir(mut st)
+                    bs_as_schedule_rescan_host(mut st, true)
+                }
+            }
+        }
+    }
+    let has_zip_intent: bool = st.active_zip_pack.is_some()
+        || !st.pending_zip_pack_id.is_empty()
+        || (!raw_zip_has_ctrl && !cfg_zip.is_empty())
+    let raw_pack: str = marrow.Host.cfg("bloodstream.pack", "")
+    let cfg_pack: str = raw_pack.trim()
+    if cfg_pack.is_empty() {
+        st.last_host_pack_cfg = -1i32
+    } else if !has_zip_intent {
+        if parse_u64_opt(cfg_pack) is .Some(v) {
+            let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
+            let pidx_i32: i32 = pidx.to_i32()
+            if zip_error_cleared {
+                st.last_host_pack_cfg = pidx_i32
+            } else if pidx_i32 != st.last_host_pack_cfg || zip_cleared {
+                st.last_host_pack_cfg = pidx_i32
+                if st.active_pack != pidx
+                    || st.committed_pack != pidx
+                    || st.active_zip_pack.is_some()
+                    || st.committed_zip_pack.is_some()
+                {
+                    select_pack_logical(mut st, pidx, true, true)
+                    st.prev_pack = pidx
+                    let kind_pack: PackSourceKind = if pidx == 0u32 { .Off } else { .BuiltinLdrPreset }
+                    marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_pack))
+                }
             }
         }
     }
@@ -975,14 +1036,10 @@ priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
             marrow.Host.set_cfg("bloodstream.source_kind", want_kind)
         }
     }
-    if st.drawer_open
-        || st.active_zip_pack.is_some()
-        || !st.pending_zip_pack_id.is_empty()
-        || !cfg_zip.is_empty()
-    {
+    if st.drawer_open || has_zip_intent {
         let raw_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "")
         let cfg_prof: str = raw_prof.trim()
-        if cfg_prof != st.last_host_zip_prof_cfg {
+        if !bs_has_ascii_ctrl(raw_prof) && cfg_prof != st.last_host_zip_prof_cfg {
             st.last_host_zip_prof_cfg = cfg_prof.clone()
             if !cfg_prof.is_empty() && cfg_prof != st.zip_options.profile && is_safe_cfg_token(cfg_prof) {
                 ShaderPackOptions.set_profile(mut st.zip_options, cfg_prof)
@@ -2027,11 +2084,7 @@ priv fn bs_refresh_host_game_dir(mut st: BloodstreamState) needs { marrow.Host }
     }
 }
 
-/// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
-/// reversion on close, cursor grab synchronization, `<gameDir>/shaderpacks/` auto-scan
-/// (on boot and throttled to at most once per 2 s on drawer open), host zip-pack
-/// config sync, active transition stepping, and host diagnostic log flushing.
-pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+priv fn bs_host_tick_inner(mut st: BloodstreamState, handle_drawer_keys: bool) needs { marrow.Host } {
     if !std.f32.is_finite(st.last_scan_elapsed_sec) || st.last_scan_elapsed_sec < 0.0f32 {
         st.last_scan_elapsed_sec = 0.0f32
     }
@@ -2048,21 +2101,23 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
         bs_as_schedule_rescan_host(mut st, true)
     }
     sync_host_zip_config(mut st)
-    if marrow.Host.tapped(marrow.KEY_B) {
-        st.drawer_open = !st.drawer_open
-        st.scroll_offset = 0i32
-        if st.drawer_open {
-            bs_refresh_host_game_dir(mut st)
-            bs_as_schedule_rescan_host(mut st, false)
-        } else {
+    if handle_drawer_keys {
+        if marrow.Host.tapped(marrow.KEY_B) {
+            st.drawer_open = !st.drawer_open
+            st.scroll_offset = 0i32
+            if st.drawer_open {
+                bs_refresh_host_game_dir(mut st)
+                bs_as_schedule_rescan_host(mut st, false)
+            } else {
+                clear_hover_and_revert(mut st)
+            }
+            marrow.Host.cursor(!st.drawer_open)
+        } else if st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+            st.drawer_open = false
+            st.scroll_offset = 0i32
             clear_hover_and_revert(mut st)
+            marrow.Host.cursor(true)
         }
-        marrow.Host.cursor(!st.drawer_open)
-    } else if st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
-        st.drawer_open = false
-        st.scroll_offset = 0i32
-        clear_hover_and_revert(mut st)
-        marrow.Host.cursor(true)
     }
 
     if st.transition.active {
@@ -2086,6 +2141,24 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
     if needs_log_flush {
         bs_as_flush_host_logs(mut st)
     }
+}
+
+/// Synchronizes host shader config (`bloodstream.zip_pack`, `bloodstream.zip_profile`,
+/// `bloodstream.gbuffers_enabled`, and `bloodstream.pack`), schedules deferred
+/// `<gameDir>/shaderpacks/` scans (on boot and when a newly configured `.zip` pack is
+/// unresolved), advances scan throttle timing and active transitions, and flushes pending
+/// host diagnostic logs. Leaves `st.drawer_open` and cursor grab untouched and does not
+/// poll `KEY_B` or `KEY_ESCAPE`.
+pub fn bs_sync_host_shader_tick(mut st: BloodstreamState) needs { marrow.Host } {
+    bs_host_tick_inner(mut st, false)
+}
+
+/// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
+/// reversion on close, cursor grab synchronization, `<gameDir>/shaderpacks/` auto-scan
+/// (on boot and throttled to at most once per 2 s on drawer open), host shader
+/// config sync, active transition stepping, and host diagnostic log flushing.
+pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+    bs_host_tick_inner(mut st, true)
 }
 
 priv fn upload_capture_ubo(
@@ -2765,6 +2838,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
                 select_pack_logical(mut st, entry_idx, true, false)
                 persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
                 st.last_host_zip_cfg = ""
+                st.last_host_pack_cfg = entry_idx.to_i32()
                 st.hover_pack = entry_idx.to_i32()
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = entry_idx.to_i32()
@@ -2784,6 +2858,7 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
+                st.last_host_pack_cfg = 0i32
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = -1i32
@@ -3121,6 +3196,8 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
             if target != st.active_pack || st.active_zip_pack.is_some() {
                 select_pack_logical(mut st, target, false, false)
                 persist_pack_cfg(target, st.transition_mode == TRANS_INSTANT)
+                st.last_host_zip_cfg = ""
+                st.last_host_pack_cfg = target.to_i32()
             }
         }
     } else {
@@ -3311,6 +3388,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                 select_pack_logical(mut st, entry_idx, true, false)
                 persist_pack_cfg(entry_idx, st.transition_mode == TRANS_INSTANT)
                 st.last_host_zip_cfg = ""
+                st.last_host_pack_cfg = entry_idx.to_i32()
                 st.hover_pack = entry_idx.to_i32()
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = entry_idx.to_i32()
@@ -3342,6 +3420,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
+                st.last_host_pack_cfg = 0i32
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
                 st.last_hover_preview = -1i32
@@ -3737,6 +3816,7 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     st.last_host_zip_cfg = ""
     st.last_host_zip_prof_cfg = ""
     st.last_host_gbuffers_cfg = 0u8
+    st.last_host_pack_cfg = -1i32
     st.pending_gbuffer_sync = false
     bs_clear_failed_zip_hash(mut st)
     st.pending_host_zip_error_clear = false
@@ -3990,8 +4070,9 @@ priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
     let raw_gb_owned: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
     bs_sync_gbuffers_cfg_str(mut st, raw_gb_owned)
     let raw_zip_owned: str = marrow.Core.cfg_get_str("bloodstream.zip_pack", "")
+    let raw_zip_has_ctrl: bool = bs_has_ascii_ctrl(raw_zip_owned)
     let raw_zip: str = raw_zip_owned.trim()
-    if !raw_zip.is_empty() && is_safe_cfg_path(raw_zip) {
+    if !raw_zip_has_ctrl && !raw_zip.is_empty() && is_safe_cfg_path(raw_zip) {
         if raw_zip != st.last_host_zip_cfg {
             st.last_host_zip_cfg = raw_zip.clone()
             if !bs_matches_failed_zip_query(st, raw_zip) {
@@ -4006,12 +4087,12 @@ priv fn bs_v2_apply_config(mut st: BloodstreamState) needs { marrow.Core } {
             st.pending_zip_pack_id = ""
         }
     } else {
-        if raw_zip.is_empty() && !st.last_host_zip_cfg.is_empty() {
+        if !raw_zip_has_ctrl && raw_zip.is_empty() && !st.last_host_zip_cfg.is_empty() {
             st.last_host_zip_cfg = ""
             bs_clear_failed_zip_hash(mut st)
             let _: bool = apply_host_zip_config(mut st, "")
         }
-        let allow_pack: bool = raw_zip.is_empty()
+        let allow_pack: bool = (!raw_zip_has_ctrl && raw_zip.is_empty())
             || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty())
         if allow_pack {
             let raw_bs_pack_owned: str = marrow.Core.cfg_get_str("bloodstream.pack", "")
@@ -4194,14 +4275,10 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
 }
 
 /// Stateful SDK v2 `.Hud2d` handler: draws a crisp integer-grid Minecraft-native
-/// Bloodstream status plate via `marrow.UiV2` when `st.bs.drawer_open` is `true`.
+/// Bloodstream status plate via `marrow.UiV2` when `st.bs.drawer_open` is `true`
+/// and cached `st.hud_hidden` (updated by `init_v2` and `config_reload_v2`) is `false`.
 pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if !st.bs.drawer_open {
-        return
-    }
-    let hidden: bool = v2_hud_suppressed()
-    st.hud_hidden = hidden
-    if hidden {
+    if !st.bs.drawer_open || st.hud_hidden {
         return
     }
     marrow.UiV2.push_layer(marrow.UiLayer.Popover)
@@ -4733,11 +4810,8 @@ pub fn on_world_post() -> u64 needs { marrow.Core } {
 
 /// Standalone 0-argument `.Hud2d` entrypoint matching `mods/bloodstream/marrow.blood`.
 /// Renders the integer-grid Bloodstream status plate when the anchored drawer is open
-/// and `hud.hidden` is not truthy.
+/// and cached `hud_hidden` (updated by `on_init` and `on_config_reload`) is `false`.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if v2_hud_suppressed() {
-        return
-    }
     let _: bool = hud_2d_v2_box(marrow.Core.state_handle_get())
 }
 
