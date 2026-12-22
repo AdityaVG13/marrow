@@ -919,9 +919,10 @@ test "compat stage layouts emit exact locations, ivec2 UV1/UV2, and avoid mc_Ent
     // Non-block entity stage must not add chunkOffset to gl_Vertex.
     assert re.source.contains("marrow_mvp * vec4(aPosition, 1.0)")
     assert !re.source.contains("chunkOffset")
-    // gl_NormalMatrix derives from active marrow_ModelViewMatrix (never dead zero uniform mat3).
+    // gl_NormalMatrix inlines the derived expression from marrow_ModelViewMatrix (no macro or dead uniform).
     assert re.source.contains("uniform mat4 marrow_ModelViewMatrix;")
-    assert re.source.contains("#define marrow_NormalMatrix transpose(inverse(mat3(marrow_ModelViewMatrix)))")
+    assert re.source.contains("normalize(transpose(inverse(mat3(marrow_ModelViewMatrix))) * aNormal)")
+    assert !re.source.contains("#define marrow_NormalMatrix")
     assert !re.source.contains("uniform mat3 marrow_NormalMatrix;")
     assert !upgrade_to_core_for_stage(re.source, "gbuffers_entities", .Vertex, opts).changed
 
@@ -1044,4 +1045,284 @@ test "compat chunkOffset: gl_Vertex adds it in Block, vaPosition never double-ad
     assert !rfs.source.contains("aPosition")
     assert !rfs.source.contains("aLightmap")
     assert rfs.source.contains("(marrow_mvp * vec4(marrow_QuadPos, 0.0, 1.0))")
+}
+
+test "compat review finding 1 and 2: terrain and shadow chunkOffset vs entity stage layouts" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+    let legacy_pos: str = "#version 120\nvoid main() { vec4 v = gl_ModelViewMatrix * gl_Vertex; gl_Position = ftransform() + v * 0.0; }\n"
+
+    // All terrain and shadow section stages use Block and add chunkOffset once to gl_Vertex/ftransform().
+    let block_stages: [str; 9] = [
+        "shadow",
+        "shadow_solid",
+        "shadow_cutout",
+        "shadow_water",
+        "gbuffers_terrain",
+        "gbuffers_terrain_solid",
+        "gbuffers_terrain_cutout",
+        "gbuffers_terrain_cutout_mip",
+        "gbuffers_water",
+    ]
+    let bi: u64 = 0u64
+    while bi < 9u64 {
+        let s: str = block_stages[bi]
+        assert gbuffer_vertex_layout_for_stage(s) == .Block
+        assert gbuffer_vertex_layout_uses_chunk_offset(.Block)
+        let r: UpgradeResult = upgrade_to_core_for_stage(legacy_pos, s, .Vertex, opts)
+        assert tc_count_substr(r.source, "uniform vec3 chunkOffset;") == 1u64
+        assert r.source.contains("vec4(aPosition + chunkOffset, 1.0)")
+        assert r.source.contains("(marrow_mvp * vec4(aPosition + chunkOffset, 1.0))")
+        assert !upgrade_to_core_for_stage(r.source, s, .Vertex, opts).changed
+        bi += 1u64
+    }
+
+    // Shadow pass using vaPosition + chunkOffset keeps vaPosition raw (no double-offset).
+    let iris_shadow: str = "#version 150\nin vec3 vaPosition;\nvoid main() { gl_Position = vec4(vaPosition + chunkOffset, 1.0); }\n"
+    let rsh: UpgradeResult = upgrade_to_core_for_stage(iris_shadow, "shadow", .Vertex, opts)
+    assert tc_count_substr(rsh.source, "uniform vec3 chunkOffset;") == 1u64
+    assert rsh.source.contains("vec4(vaPosition + chunkOffset, 1.0)")
+    assert !rsh.source.contains("chunkOffset + chunkOffset")
+
+    // Non-section stages never add chunkOffset to gl_Vertex or ftransform().
+    let non_block_stages: [str; 12] = [
+        "shadow_entities",
+        "shadow_block",
+        "gbuffers_entities",
+        "gbuffers_entities_glowing",
+        "gbuffers_entities_translucent",
+        "gbuffers_block",
+        "gbuffers_hand",
+        "gbuffers_item",
+        "gbuffers_damagedblock",
+        "gbuffers_text",
+        "gbuffers_particles",
+        "gbuffers_line",
+    ]
+    let ni: u64 = 0u64
+    while ni < 12u64 {
+        let s: str = non_block_stages[ni]
+        assert !gbuffer_vertex_layout_uses_chunk_offset(gbuffer_vertex_layout_for_stage(s))
+        let r: UpgradeResult = upgrade_to_core_for_stage(legacy_pos, s, .Vertex, opts)
+        assert !r.source.contains("chunkOffset")
+        assert r.source.contains("vec4(aPosition, 1.0)")
+        assert r.source.contains("(marrow_mvp * vec4(aPosition, 1.0))")
+        ni += 1u64
+    }
+
+    // gbuffers_entities binds UV1 at 3, UV2 at 4, normal at 5, mc_Entity at 9, and raw positions.
+    let bsl_ent: str = "#version 120\nattribute vec4 mc_Entity;\nvoid main() {\n    vec2 lm = gl_MultiTexCoord1.xy;\n    vec3 n = gl_Normal + mc_Entity.xyz;\n    gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex + vec4(lm, n.xy) * 0.0;\n}\n"
+    let rent: UpgradeResult = upgrade_to_core_for_stage(bsl_ent, "gbuffers_entities", .Vertex, opts)
+    assert rent.source.contains("layout(location = 0) in vec3 aPosition;")
+    assert rent.source.contains("layout(location = 4) in ivec2 aLightmap;")
+    assert rent.source.contains("layout(location = 5) in vec3 aNormal;")
+    assert rent.source.contains("layout(location = 9) in vec4 mc_Entity;")
+    assert rent.source.contains("marrow_mvp * vec4(aPosition, 1.0)")
+    assert !rent.source.contains("chunkOffset")
+
+    // Explicit layout variants distinguish shared bridge stages (text vs particles, lines vs basic).
+    let shared_src: str = "#version 120\nvoid main() { gl_Position = gl_Vertex + gl_Color + vec4(gl_MultiTexCoord0.xy, gl_MultiTexCoord1.xy); }\n"
+    let r_part: UpgradeResult = upgrade_to_core_with_layout(shared_src, .Vertex, opts, .Particle)
+    let r_text: UpgradeResult = upgrade_to_core_with_layout(shared_src, .Vertex, opts, .PositionColorTexLightmap)
+    assert r_part.source.contains("layout(location = 1) in vec2 aUv;")
+    assert r_part.source.contains("layout(location = 2) in vec4 aColor;")
+    assert r_text.source.contains("layout(location = 1) in vec4 aColor;")
+    assert r_text.source.contains("layout(location = 2) in vec2 aUv;")
+    assert !r_part.source.contains("chunkOffset")
+    assert !r_text.source.contains("chunkOffset")
+}
+
+test "compat review finding 3: float UV1/UV2 declarations bind one ivec2 and convert at uses" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Exact repro: float vaUV2 alongside gl_MultiTexCoord1 binds one ivec2 at slot 3.
+    let repro: str = "#version 150\nin vec2 vaUV2;\nvoid main() { gl_Position = vec4(vaUV2, gl_MultiTexCoord1.xy); }\n"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(repro, .Vertex, opts, .Block)
+    assert tc_count_substr(r1.source, "layout(location = 3)") == 1u64
+    assert r1.source.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert !r1.source.contains("in vec2 vaUV2;")
+    assert r1.source.contains("vec4(vec2(aLightmap), vec4(vec2(aLightmap), 0.0, 1.0).xy)")
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Standalone float vaUV2 (without gl_MultiTexCoord1) also converts to ivec2 aLightmap.
+    let solo: str = "#version 150\nin highp vec2 vaUV2;\nvoid main() { gl_Position = vec4(vaUV2 / 240.0, 0.0, 1.0); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(solo, .Vertex, opts, .Block)
+    assert tc_count_substr(r2.source, "layout(location = 3)") == 1u64
+    assert r2.source.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert !r2.source.contains("vaUV2;")
+    assert r2.source.contains("vec2(aLightmap) / 240.0")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Explicit layout(location = N) and vec4 vaUV2 are elided without dangling layout qualifiers.
+    let expl: str = "#version 330 core\nlayout(location = 3) in vec4 vaUV2;\nvoid main() { gl_Position = vaUV2; }\n"
+    let r3: UpgradeResult = upgrade_to_core_with_layout(expl, .Vertex, opts, .Block)
+    assert tc_count_substr(r3.source, "layout(location = 3)") == 1u64
+    assert r3.source.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert !r3.source.contains("in vec4 vaUV2;")
+    assert r3.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+    assert !upgrade_to_core_with_layout(r3.source, .Vertex, opts, .Block).changed
+
+    // 4. NewEntity: float vaUV1 converts to vec2(aOverlay) at slot 3 while declared ivec2 vaUV2 stays integer at slot 4.
+    let ent: str = "#version 150\nin vec2 vaUV1;\nin ivec2 vaUV2;\nvoid main() { ivec2 lm = vaUV2; vec2 ov = vaUV1; gl_Position = vec4(ov, vec2(lm)); }\n"
+    let r4: UpgradeResult = upgrade_to_core_for_stage(ent, "gbuffers_entities", .Vertex, opts)
+    assert tc_count_substr(r4.source, "layout(location = 3)") == 1u64
+    assert tc_count_substr(r4.source, "layout(location = 4)") == 1u64
+    assert r4.source.contains("layout(location = 3) in ivec2 aOverlay;")
+    assert r4.source.contains("layout(location = 4) in ivec2 vaUV2;")
+    assert !r4.source.contains("in vec2 vaUV1;")
+    assert r4.source.contains("ivec2 lm = vaUV2;")
+    assert r4.source.contains("vec2 ov = vec2(aOverlay);")
+    assert !upgrade_to_core_for_stage(r4.source, "gbuffers_entities", .Vertex, opts).changed
+
+    // 5. NewEntity: declared ivec2 vaUV1 stays integer without float conversion.
+    let ent_int: str = "#version 150\nin ivec2 vaUV1;\nvoid main() { ivec2 ov = vaUV1; gl_Position = vec4(vec2(ov), 0.0, 1.0); }\n"
+    let r5: UpgradeResult = upgrade_to_core_for_stage(ent_int, "gbuffers_entities", .Vertex, opts)
+    assert r5.source.contains("layout(location = 3) in ivec2 vaUV1;")
+    assert r5.source.contains("ivec2 ov = vaUV1;")
+    assert !r5.source.contains("aOverlay")
+    assert !upgrade_to_core_for_stage(r5.source, "gbuffers_entities", .Vertex, opts).changed
+
+    // 6. Float aLightmap / aOverlay and marrow_MultiTexCoord1 share one ivec2 input each.
+    let raw_f: str = "#version 150\nin vec2 aLightmap;\nin vec2 aOverlay;\nvoid main() { gl_Position = vec4(aOverlay, aLightmap); }\n"
+    let r6: UpgradeResult = upgrade_to_core_with_layout(raw_f, .Vertex, opts, .NewEntity)
+    assert tc_count_substr(r6.source, "layout(location = 3)") == 1u64
+    assert tc_count_substr(r6.source, "layout(location = 4)") == 1u64
+    assert r6.source.contains("layout(location = 3) in ivec2 aOverlay;")
+    assert r6.source.contains("layout(location = 4) in ivec2 aLightmap;")
+    assert !r6.source.contains("in vec2 aLightmap;")
+    assert !r6.source.contains("in vec2 aOverlay;")
+    assert r6.source.contains("vec4(vec2(aOverlay), vec2(aLightmap))")
+    assert !upgrade_to_core_with_layout(r6.source, .Vertex, opts, .NewEntity).changed
+
+    let muv: str = "#version 150\nin vec4 marrow_MultiTexCoord1;\nvoid main() { gl_Position = marrow_MultiTexCoord1; }\n"
+    let r7: UpgradeResult = upgrade_to_core_with_layout(muv, .Vertex, opts, .Block)
+    assert tc_count_substr(r7.source, "layout(location = 3)") == 1u64
+    assert r7.source.contains("layout(location = 3) in ivec2 aLightmap;")
+    assert r7.source.contains("gl_Position = vec4(vec2(aLightmap), 0.0, 1.0);")
+    assert !upgrade_to_core_with_layout(r7.source, .Vertex, opts, .Block).changed
+
+    // 7. Existing ivec2 aLightmap alongside float vaUV2 does not duplicate aLightmap.
+    let mixed: str = "#version 150\nin ivec2 aLightmap;\nin vec2 vaUV2;\nvoid main() { gl_Position = vec4(vec2(aLightmap), vaUV2); }\n"
+    let r8: UpgradeResult = upgrade_to_core_with_layout(mixed, .Vertex, opts, .Block)
+    assert tc_count_substr(r8.source, "layout(location = 3)") == 1u64
+    assert tc_count_substr(r8.source, "in ivec2 aLightmap;") == 1u64
+    assert r8.source.contains("vec4(vec2(aLightmap), vec2(aLightmap))")
+    assert !upgrade_to_core_with_layout(r8.source, .Vertex, opts, .Block).changed
+
+    // 8. Local parameter named vaUV2 inside a helper is preserved while main() converts global vaUV2.
+    let shadow_p: str = "#version 150\nin vec2 vaUV2;\nvec2 scaleLm(vec2 vaUV2) { return vaUV2 * 0.5; }\nvoid main() { gl_Position = vec4(scaleLm(vaUV2), 0.0, 1.0); }\n"
+    let r9: UpgradeResult = upgrade_to_core_with_layout(shadow_p, .Vertex, opts, .Block)
+    assert r9.source.contains("vec2 scaleLm(vec2 vaUV2) { return vaUV2 * 0.5; }")
+    assert r9.source.contains("scaleLm(vec2(aLightmap))")
+
+    // 9. Fragment shader varying `in vec2 vaUV2;` is untouched.
+    let frag_uv: str = "#version 330 core\nin vec2 vaUV2;\nout vec4 fragColor;\nvoid main() { fragColor = vec4(vaUV2, 0.0, 1.0); }\n"
+    let r10: UpgradeResult = upgrade_to_core_with_layout(frag_uv, .Fragment, opts, .Block)
+    assert !r10.changed
+}
+
+test "compat review finding 4: struct, UBO members, and locals never hide global chunkOffset" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Struct member chunkOffset does not suppress global uniform vec3 chunkOffset.
+    let st_src: str = "#version 150\nstruct S { vec3 chunkOffset; };\nvoid main() { S s; s.chunkOffset = vec3(0.0); gl_Position = gl_Vertex + vec4(s.chunkOffset, 0.0); }\n"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(st_src, .Vertex, opts, .Block)
+    assert tc_count_substr(r1.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r1.source.contains("struct S { vec3 chunkOffset; };")
+    assert r1.source.contains("s.chunkOffset = vec3(0.0);")
+    assert r1.source.contains("vec4(aPosition + chunkOffset, 1.0)")
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Named interface block member chunkOffset does not suppress global uniform vec3 chunkOffset.
+    let ubo_src: str = "#version 150\nuniform U { vec3 chunkOffset; } u;\nvoid main() { gl_Position = gl_Vertex + vec4(u.chunkOffset, 0.0); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(ubo_src, .Vertex, opts, .Block)
+    assert tc_count_substr(r2.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r2.source.contains("uniform U { vec3 chunkOffset; } u;")
+    assert r2.source.contains("vec4(aPosition + chunkOffset, 1.0)")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Unnamed interface block puts chunkOffset in global scope, so no duplicate uniform is emitted.
+    let anon_ubo: str = "#version 150\nlayout(std140) uniform U { vec3 chunkOffset; };\nvoid main() { gl_Position = gl_Vertex; }\n"
+    let r3: UpgradeResult = upgrade_to_core_with_layout(anon_ubo, .Vertex, opts, .Block)
+    assert !r3.source.contains("uniform vec3 chunkOffset;")
+    assert r3.source.contains("vec4(aPosition + chunkOffset, 1.0)")
+
+    // 4. Global uniform with initializer or multi-declarator is not duplicated.
+    let init_src: str = "#version 150\nuniform vec3 chunkOffset = vec3(0.0);\nvoid main() { gl_Position = gl_Vertex; }\n"
+    let r4: UpgradeResult = upgrade_to_core_with_layout(init_src, .Vertex, opts, .Block)
+    assert !r4.source.contains("uniform vec3 chunkOffset;")
+    let multi_src: str = "#version 150\nuniform vec3 a = vec3(0.0), chunkOffset = vec3(1.0);\nvoid main() { gl_Position = gl_Vertex; }\n"
+    let r5: UpgradeResult = upgrade_to_core_with_layout(multi_src, .Vertex, opts, .Block)
+    assert !r5.source.contains("uniform vec3 chunkOffset;")
+
+    // 5. Helper parameter named chunkOffset does not suppress global uniform in main().
+    let param_src: str = "#version 150\nvec3 shift(vec3 chunkOffset) { return chunkOffset; }\nvoid main() { gl_Position = vec4(vaPosition + chunkOffset, 1.0); }\n"
+    let r6: UpgradeResult = upgrade_to_core_with_layout(param_src, .Vertex, opts, .Block)
+    assert tc_count_substr(r6.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r6.source.contains("vec3 shift(vec3 chunkOffset) { return chunkOffset; }")
+    assert !r6.source.contains("vaPosition")
+    assert r6.source.contains("vec4(aPosition + chunkOffset, 1.0)")
+
+    // 6. Local chunkOffset in main() does not suppress global uniform or shadow gl_Vertex.
+    let local_src: str = "#version 150\nvoid main() { vec3 chunkOffset = vec3(1.0); gl_Position = gl_Vertex + vec4(chunkOffset, 0.0); }\n"
+    let r7: UpgradeResult = upgrade_to_core_with_layout(local_src, .Vertex, opts, .Block)
+    assert tc_count_substr(r7.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r7.source.contains("vec3 marrow_read_chunk_offset() { return chunkOffset; }")
+    assert r7.source.contains("vec4(aPosition + marrow_read_chunk_offset(), 1.0)")
+    assert r7.source.contains("vec3 chunkOffset = vec3(1.0);")
+    assert !upgrade_to_core_with_layout(r7.source, .Vertex, opts, .Block).changed
+
+    // 7. Struct declared inside main() is treated as a member block, not a local variable.
+    let fn_st: str = "#version 150\nvoid main() { struct S { vec3 chunkOffset; }; S s; s.chunkOffset = vec3(0.0); gl_Position = gl_Vertex; }\n"
+    let r8: UpgradeResult = upgrade_to_core_with_layout(fn_st, .Vertex, opts, .Block)
+    assert tc_count_substr(r8.source, "uniform vec3 chunkOffset;") == 1u64
+    assert r8.source.contains("vec4(aPosition + chunkOffset, 1.0)")
+    assert !r8.source.contains("marrow_read_chunk_offset")
+
+    // 8. Struct members with other tracked names are neither rewritten nor counted as globals.
+    let other_st: str = "#version 150\nstruct S { mat4 projectionMatrix; int entityId; float alphaTestRef; };\nvoid main() { S s; gl_Position = projectionMatrix * s.projectionMatrix[0]; }\n"
+    let r9: UpgradeResult = upgrade_to_core_with_layout(other_st, .Vertex, opts, .Block)
+    assert r9.source.contains("struct S { mat4 projectionMatrix; int entityId; float alphaTestRef; };")
+    assert r9.source.contains("uniform mat4 marrow_ProjectionMatrix;")
+    assert r9.source.contains("marrow_ProjectionMatrix * s.projectionMatrix[0]")
+    assert !r9.source.contains("uniform int entityId;")
+    assert !r9.source.contains("uniform float alphaTestRef;")
+
+    // 9. inject_alpha_test still injects global alphaTestRef when only a struct member exists.
+    let frag_st: str = "#version 330 core\nstruct S { float alphaTestRef; };\nlayout(location = 0) out vec4 fragColor;\nvoid main() { S s; s.alphaTestRef = 0.2; fragColor = vec4(1.0); }\n"
+    let at_spec: PassAlphaTest = PassAlphaTest { pass: "gbuffers_terrain", func: .Greater, reference: 0.1f32 }
+    let frag_out: str = inject_alpha_test(frag_st, at_spec)
+    assert tc_count_substr(frag_out, "uniform float alphaTestRef;") == 1u64
+}
+
+test "compat review finding 5: inlined derived normal matrix avoids marrow_NormalMatrix collision" {
+    let opts: UpgradeOpts = tc_opts(330u16, true, false)
+
+    // 1. Exact repro: existing uniform mat3 marrow_NormalMatrix is untouched when reading gl_NormalMatrix[0].
+    let repro: str = "#version 150\nuniform mat3 marrow_NormalMatrix;\nvoid main() { vec3 r = gl_NormalMatrix[0] + marrow_NormalMatrix[0]; gl_Position = vec4(r, 1.0); }\n"
+    let r1: UpgradeResult = upgrade_to_core_with_layout(repro, .Vertex, opts, .Block)
+    assert r1.source.contains("uniform mat3 marrow_NormalMatrix;")
+    assert r1.source.contains("uniform mat4 marrow_ModelViewMatrix;")
+    assert !r1.source.contains("#define marrow_NormalMatrix")
+    assert r1.source.contains("transpose(inverse(mat3(marrow_ModelViewMatrix)))[0] + marrow_NormalMatrix[0]")
+    assert !upgrade_to_core_with_layout(r1.source, .Vertex, opts, .Block).changed
+
+    // 2. Undeclared Iris normalMatrix inlines the same expression without emitting a macro.
+    let iris_nm: str = "#version 150\nvoid main() { vec3 n = normalMatrix * gl_Normal; gl_Position = vec4(n, 1.0); }\n"
+    let r2: UpgradeResult = upgrade_to_core_with_layout(iris_nm, .Vertex, opts, .Block)
+    assert r2.source.contains("uniform mat4 marrow_ModelViewMatrix;")
+    assert !r2.source.contains("#define marrow_NormalMatrix")
+    assert r2.source.contains("transpose(inverse(mat3(marrow_ModelViewMatrix))) * aNormal")
+    assert !upgrade_to_core_with_layout(r2.source, .Vertex, opts, .Block).changed
+
+    // 3. Explicit uniform mat3 normalMatrix stays untouched; struct member normalMatrix does not block bare normalMatrix.
+    let decl_nm: str = "#version 150\nuniform mat3 normalMatrix;\nvoid main() { gl_Position = vec4(normalMatrix[0], 1.0); }\n"
+    let r3: UpgradeResult = upgrade_to_core_with_layout(decl_nm, .Vertex, opts, .Block)
+    assert r3.source.contains("uniform mat3 normalMatrix;")
+    assert r3.source.contains("vec4(normalMatrix[0], 1.0)")
+    assert !r3.source.contains("marrow_ModelViewMatrix")
+
+    let st_nm: str = "#version 150\nstruct S { mat3 normalMatrix; };\nvoid main() { S s; gl_Position = vec4(normalMatrix[0] + s.normalMatrix[0], 1.0); }\n"
+    let r4: UpgradeResult = upgrade_to_core_with_layout(st_nm, .Vertex, opts, .Block)
+    assert r4.source.contains("struct S { mat3 normalMatrix; };")
+    assert r4.source.contains("transpose(inverse(mat3(marrow_ModelViewMatrix)))[0] + s.normalMatrix[0]")
 }

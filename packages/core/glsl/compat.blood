@@ -43,6 +43,9 @@ priv const CC_MAX_U32: u64 = 4_294_967_295u64
 priv const CC_MAX_FRAG_SLOTS: u64 = 16u64
 /// Standard OpenGL MRT draw-buffer slot count (`draw_buffers` array length).
 priv const CC_DRAW_BUFFER_SLOTS: u64 = 8u64
+/// Derived GLSL 330+ normal-matrix expression inlined directly at `gl_NormalMatrix` and
+/// undeclared `normalMatrix` sites so no macro can corrupt a declared `marrow_NormalMatrix`.
+priv const CC_DERIVED_NORMAL_MAT: str = "transpose(inverse(mat3(marrow_ModelViewMatrix)))"
 
 /// Canonical vertex attribute location for position (`aPosition`, `gl_Vertex`, `marrow_Vertex`, `vaPosition`).
 pub const GLSL_ATTR_LOC_POSITION: u32 = 0u32
@@ -532,7 +535,9 @@ priv struct CompatState {
     priv rename_texture_to: str,
     priv uses_legacy_attr_mask: u16,
     priv alias_attr_to_synth_mask: u16,
-    priv declared_ident_mask: u32,
+    priv global_decl_mask: u32,
+    priv local_decl_mask: u32,
+    priv uv_decl: CompatUvDecl,
     priv mc_macro_emit_mask: u16,
     priv in_block_comment: bool,
     priv saw_version: bool,
@@ -543,6 +548,13 @@ priv struct CompatState {
     priv insert_at: u64,
     priv paren_depth: u32,
     priv brace_depth: u32,
+    priv pending_brace_kind: u8,
+    priv member_block_depth: u32,
+    priv in_type_decl: bool,
+    priv just_saw_type: bool,
+    priv in_init: bool,
+    priv stmt_type_tag: u8,
+    priv cur_fn_local_mask: u32,
     priv wrap_close_depths: Vec<u32>,
     priv prev_was_dot: bool,
     priv prev_was_interp: bool,
@@ -564,13 +576,13 @@ priv struct CompatState {
     priv need_block_entity_id: bool,
     priv need_current_item_id: bool,
     priv need_chunk_offset: bool,
+    priv need_chunk_offset_reader: bool,
     priv need_mvp: bool,
     priv need_mvp_inv: bool,
     priv need_mv: bool,
     priv need_proj: bool,
     priv need_mv_inv: bool,
     priv need_proj_inv: bool,
-    priv need_normal_mat: bool,
     priv need_tex_mat: bool,
     priv need_fog: bool,
     priv need_fog_frag_coord: bool,
@@ -866,7 +878,7 @@ priv fn compat_scan_block_comment_state(raw: [u8], start: u64, end: u64, initial
     in_blk
 }
 
-/// Bitmask indices for tracked built-in identifiers in `CompatPrescan.declared_ident_mask`.
+/// Bitmask indices for tracked built-in identifiers in `CompatPrescan` declaration masks.
 priv const CD_ALPHA_TEST_REF: u32 = 1u32 << 0u32
 priv const CD_MODEL_VIEW_MAT: u32 = 1u32 << 1u32
 priv const CD_PROJECTION_MAT: u32 = 1u32 << 2u32
@@ -889,6 +901,8 @@ priv const CD_BLOCK_ENTITY_ID: u32 = 1u32 << 18u32
 priv const CD_CURRENT_ITEM_ID: u32 = 1u32 << 19u32
 priv const CD_CHUNK_OFFSET: u32 = 1u32 << 20u32
 priv const CD_MARROW_CHUNK_OFFSET: u32 = 1u32 << 21u32
+priv const CD_A_LIGHTMAP: u32 = 1u32 << 22u32
+priv const CD_A_OVERLAY: u32 = 1u32 << 23u32
 
 /// Bitmask indices for tracked `MC_*` preprocessor macros in `CompatPrescan`.
 priv const CM_VERSION: u16 = 1u16 << 0u16
@@ -901,12 +915,42 @@ priv const CM_NORMAL_MAP: u16 = 1u16 << 6u16
 priv const CM_SPECULAR_MAP: u16 = 1u16 << 7u16
 priv const CM_RENDER_STAGE: u16 = 1u16 << 8u16
 
+/// Top-level vertex-input float and integer declaration summary for UV1/UV2 channels.
+/// Float fields store `compat_glsl_type_tag` (`0` = absent, `1` = `vec3`, `2` = `vec2`, `3` = `vec4`).
+@derive(Copy, Eq)
+priv struct CompatUvDecl {
+    priv vauv2_float: u8,
+    priv vauv1_float: u8,
+    priv alightmap_float: u8,
+    priv aoverlay_float: u8,
+    priv muv1_float: u8,
+    priv muv2_float: u8,
+    priv alightmap_int: bool,
+    priv aoverlay_int: bool,
+}
+
+/// Returns an empty `CompatUvDecl` with no float or integer UV declarations recorded.
+priv fn compat_uv_decl_empty() -> CompatUvDecl {
+    CompatUvDecl {
+        vauv2_float: 0u8,
+        vauv1_float: 0u8,
+        alightmap_float: 0u8,
+        aoverlay_float: 0u8,
+        muv1_float: 0u8,
+        muv2_float: 0u8,
+        alightmap_int: false,
+        aoverlay_int: false,
+    }
+}
+
 /// Summary collected during the single-pass pre-scan before `upgrade_to_core` rewrites tokens.
 priv struct CompatPrescan {
     priv rename_texture_to: str,
     priv uses_legacy_attr_mask: u16,
     priv alias_attr_to_synth_mask: u16,
-    priv declared_ident_mask: u32,
+    priv global_decl_mask: u32,
+    priv local_decl_mask: u32,
+    priv uv_decl: CompatUvDecl,
     priv mc_macro_emit_mask: u16,
 }
 
@@ -1015,6 +1059,10 @@ priv fn compat_tracked_decl_bit(id: [u8]) -> u32 {
         CD_CHUNK_OFFSET
     } else if compat_bytes_eq(id, "marrow_chunk_offset") {
         CD_MARROW_CHUNK_OFFSET
+    } else if compat_bytes_eq(id, "aLightmap") {
+        CD_A_LIGHTMAP
+    } else if compat_bytes_eq(id, "aOverlay") {
+        CD_A_OVERLAY
     } else {
         0u32
     }
@@ -1070,8 +1118,10 @@ priv fn compat_scan_directive_mc_refs(raw: [u8], start: u64, end: u64, mut ref_m
 /// Single-pass pre-scan over `raw` (ignoring comments and string literals) collecting:
 /// 1. Legacy `uniform sampler* texture;` rename target (`"gtexture"`, `"marrow_texture"`, or `""`).
 /// 2. Legacy vertex built-ins referenced (`gl_Vertex`/`ftransform`, `gl_MultiTexCoord*`, `gl_Color`, `gl_Normal`).
-/// 3. Tracked identifiers explicitly declared as uniforms, attributes, locals, or parameters.
-/// 4. Exact-type `va*` declarations that collide with a referenced legacy built-in attribute.
+/// 3. Global bindings (including unnamed interface-block members) separate from locals/parameters
+///    and struct or named interface-block members.
+/// 4. Exact-type `va*` declarations colliding with a legacy built-in attribute, plus float/integer
+///    UV1/UV2 vertex inputs that must share one `ivec2` attribute on integer-UV layouts.
 /// 5. Referenced `MC_*` compatibility macros that lack a top-level `#ifndef`/`#define` guard.
 priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPrescan {
     let n: u64 = raw.len()
@@ -1087,12 +1137,24 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
     let has_texture_uni: bool = false
     let has_gtexture: bool = false
     let in_type_decl: bool = false
+    let just_saw_type: bool = false
+    let in_init: bool = false
     let cur_type_tag: u8 = 0u8
+    let stmt_type_tag: u8 = 0u8
+    let decl_name_count: u32 = 0u32
     let saw_top_attr_kw: bool = false
+    let pending_brace_kind: u8 = 0u8
+    let member_block_depth: u32 = 0u32
+    let member_is_iface: bool = false
+    let iface_decl_idents: u32 = 0u32
     let prev_was_dot: bool = false
     let uses_legacy: u16 = 0u16
+    let uses_muv1: bool = false
+    let uses_muv2: bool = false
     let decl_va_exact: u16 = 0u16
-    let decl_idents: u32 = 0u32
+    let global_decl_idents: u32 = 0u32
+    let local_decl_idents: u32 = 0u32
+    let uv_decl: CompatUvDecl = compat_uv_decl_empty()
     let mc_refs: u16 = 0u16
     let mc_guarded: u16 = 0u16
     let is_vert: bool = stage is .Vertex
@@ -1190,23 +1252,35 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                 if mbit != 0u16 {
                     mc_refs = mc_refs | mbit
                 }
-                if is_vert {
+                if is_vert && member_block_depth == 0u32 {
                     if compat_bytes_eq(id, "gl_Vertex") || compat_bytes_eq(id, "ftransform") {
                         uses_legacy = uses_legacy | (1u16 << 0u16)
                     } else if compat_bytes_eq(id, "gl_MultiTexCoord0") {
                         uses_legacy = uses_legacy | (1u16 << 1u16)
                     } else if compat_bytes_eq(id, "gl_MultiTexCoord1") || compat_bytes_eq(id, "gl_MultiTexCoord2") {
                         uses_legacy = uses_legacy | (1u16 << 2u16)
+                    } else if compat_bytes_eq(id, "marrow_MultiTexCoord1") && !in_type_decl {
+                        uses_muv1 = true
+                    } else if compat_bytes_eq(id, "marrow_MultiTexCoord2") && !in_type_decl {
+                        uses_muv2 = true
                     } else if compat_bytes_eq(id, "gl_Color") {
                         uses_legacy = uses_legacy | (1u16 << 3u16)
                     } else if compat_bytes_eq(id, "gl_Normal") {
                         uses_legacy = uses_legacy | (1u16 << 4u16)
                     }
                 }
+                if paren_depth == 0u32 && member_block_depth == 0u32 {
+                    if compat_bytes_eq(id, "struct") {
+                        pending_brace_kind = 1u8
+                    }
+                }
                 if paren_depth == 0u32 && brace_depth == 0u32 {
                     if compat_bytes_eq(id, "uniform") {
                         seen_uniform = true
                         seen_sampler = false
+                        pending_brace_kind = 2u8
+                    } else if compat_bytes_eq(id, "buffer") || compat_bytes_eq(id, "out") {
+                        pending_brace_kind = 2u8
                     } else if seen_uniform && !seen_sampler {
                         if compat_is_sampler_type(id) {
                             seen_sampler = true
@@ -1220,33 +1294,82 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
                     }
                     if compat_bytes_eq(id, "attribute") || compat_bytes_eq(id, "in") {
                         saw_top_attr_kw = true
+                        if compat_bytes_eq(id, "in") {
+                            pending_brace_kind = 2u8
+                        }
                     }
                 }
                 let ttag: u8 = compat_glsl_type_tag(id)
-                if ttag != 0u8 {
+                if ttag != 0u8 && !in_init {
                     in_type_decl = true
+                    just_saw_type = true
                     cur_type_tag = ttag
+                    if paren_depth == 0u32 {
+                        stmt_type_tag = ttag
+                    }
                 } else if in_type_decl {
+                    just_saw_type = false
                     let dbit: u32 = compat_tracked_decl_bit(id)
                     if dbit != 0u32 {
-                        decl_idents = decl_idents | dbit
-                    }
-                    if is_vert && saw_top_attr_kw && paren_depth == 0u32 && brace_depth == 0u32 {
-                        if compat_bytes_eq(id, "vaPosition") && cur_type_tag == 1u8 {
-                            decl_va_exact = decl_va_exact | (1u16 << 0u16)
-                        } else if compat_bytes_eq(id, "vaUV0") && cur_type_tag == 2u8 {
-                            decl_va_exact = decl_va_exact | (1u16 << 1u16)
-                        } else if compat_bytes_eq(id, "vaUV2") && ((int_uv && cur_type_tag == 4u8) || (!int_uv && cur_type_tag == 2u8)) {
-                            decl_va_exact = decl_va_exact | (1u16 << 2u16)
-                        } else if compat_bytes_eq(id, "vaColor") && cur_type_tag == 3u8 {
-                            decl_va_exact = decl_va_exact | (1u16 << 3u16)
-                        } else if compat_bytes_eq(id, "vaNormal") && cur_type_tag == 1u8 {
-                            decl_va_exact = decl_va_exact | (1u16 << 4u16)
+                        if member_block_depth != 0u32 {
+                            if member_is_iface && brace_depth == member_block_depth {
+                                iface_decl_idents = iface_decl_idents | dbit
+                            }
+                        } else if paren_depth == 0u32 && brace_depth == 0u32 {
+                            global_decl_idents = global_decl_idents | dbit
+                        } else {
+                            local_decl_idents = local_decl_idents | dbit
                         }
                     }
-                } else if !compat_is_decl_qualifier(id) && !compat_is_interp_qual(id) && !compat_bytes_eq(id, "attribute") && !compat_bytes_eq(id, "in") && !compat_bytes_eq(id, "layout") {
-                    if paren_depth == 0u32 && brace_depth == 0u32 {
-                        saw_top_attr_kw = false
+                    if is_vert && saw_top_attr_kw && paren_depth == 0u32 && brace_depth == 0u32 && decl_name_count == 0u32 {
+                        let semi_p: u64 = compat_skip_ws_comments(raw, ie, n)
+                        if semi_p < n && raw[semi_p] == CC_SEMI {
+                            if compat_bytes_eq(id, "vaPosition") && cur_type_tag == 1u8 {
+                                decl_va_exact = decl_va_exact | (1u16 << 0u16)
+                            } else if compat_bytes_eq(id, "vaUV0") && cur_type_tag == 2u8 {
+                                decl_va_exact = decl_va_exact | (1u16 << 1u16)
+                            } else if compat_bytes_eq(id, "vaUV2") && ((int_uv && cur_type_tag == 4u8) || (!int_uv && cur_type_tag == 2u8)) {
+                                decl_va_exact = decl_va_exact | (1u16 << 2u16)
+                            } else if compat_bytes_eq(id, "vaColor") && cur_type_tag == 3u8 {
+                                decl_va_exact = decl_va_exact | (1u16 << 3u16)
+                            } else if compat_bytes_eq(id, "vaNormal") && cur_type_tag == 1u8 {
+                                decl_va_exact = decl_va_exact | (1u16 << 4u16)
+                            } else if int_uv && compat_bytes_eq(id, "vaUV1") && cur_type_tag == 4u8 {
+                                decl_va_exact = decl_va_exact | (1u16 << 5u16)
+                            }
+                            if int_uv {
+                                let is_fvec: bool = cur_type_tag == 1u8 || cur_type_tag == 2u8 || cur_type_tag == 3u8
+                                if is_fvec {
+                                    if compat_bytes_eq(id, "vaUV2") {
+                                        uv_decl.vauv2_float = cur_type_tag
+                                    } else if compat_bytes_eq(id, "vaUV1") {
+                                        uv_decl.vauv1_float = cur_type_tag
+                                    } else if compat_bytes_eq(id, "aLightmap") {
+                                        uv_decl.alightmap_float = cur_type_tag
+                                    } else if compat_bytes_eq(id, "aOverlay") {
+                                        uv_decl.aoverlay_float = cur_type_tag
+                                    } else if compat_bytes_eq(id, "marrow_MultiTexCoord1") {
+                                        uv_decl.muv1_float = cur_type_tag
+                                    } else if compat_bytes_eq(id, "marrow_MultiTexCoord2") {
+                                        uv_decl.muv2_float = cur_type_tag
+                                    }
+                                } else if cur_type_tag == 4u8 {
+                                    if compat_bytes_eq(id, "aLightmap") {
+                                        uv_decl.alightmap_int = true
+                                    } else if compat_bytes_eq(id, "aOverlay") {
+                                        uv_decl.aoverlay_int = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    decl_name_count += 1u32
+                } else {
+                    just_saw_type = false
+                    if !compat_is_decl_qualifier(id) && !compat_is_interp_qual(id) && !compat_bytes_eq(id, "attribute") && !compat_bytes_eq(id, "in") && !compat_bytes_eq(id, "layout") {
+                        if paren_depth == 0u32 && brace_depth == 0u32 {
+                            saw_top_attr_kw = false
+                        }
                     }
                 }
             }
@@ -1260,51 +1383,124 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
             }
             at_line_start = false
             prev_was_dot = false
+            just_saw_type = false
         } else {
             pending_ifndef = 0u16
             let c: u8 = raw[p]
             if c == CC_LPAREN {
+                if just_saw_type && paren_depth == 0u32 {
+                    stmt_type_tag = 0u8
+                }
+                if pending_brace_kind == 1u8 && paren_depth == 0u32 {
+                    pending_brace_kind = 0u8
+                }
                 paren_depth += 1u32
                 in_type_decl = false
+                just_saw_type = false
                 cur_type_tag = 0u8
             } else if c == CC_RPAREN && paren_depth > 0u32 {
                 paren_depth -= 1u32
                 in_type_decl = false
+                just_saw_type = false
                 cur_type_tag = 0u8
             } else if c == CC_LBRACE {
                 brace_depth += 1u32
+                if member_block_depth == 0u32 && pending_brace_kind != 0u8 {
+                    member_block_depth = brace_depth
+                    member_is_iface = pending_brace_kind == 2u8
+                    iface_decl_idents = 0u32
+                }
+                pending_brace_kind = 0u8
                 seen_uniform = false
                 seen_sampler = false
                 in_type_decl = false
+                just_saw_type = false
+                in_init = false
                 cur_type_tag = 0u8
+                stmt_type_tag = 0u8
+                decl_name_count = 0u32
                 saw_top_attr_kw = false
             } else if c == CC_RBRACE {
                 if brace_depth > 0u32 {
                     brace_depth -= 1u32
                 }
+                if member_block_depth != 0u32 && brace_depth < member_block_depth {
+                    let was_iface: bool = member_is_iface
+                    let closed_iface: u32 = iface_decl_idents
+                    member_block_depth = 0u32
+                    member_is_iface = false
+                    iface_decl_idents = 0u32
+                    let ns: u64 = compat_skip_ws_comments(raw, p + 1u64, n)
+                    if ns < n && raw[ns] == CC_SEMI {
+                        if was_iface {
+                            global_decl_idents = global_decl_idents | closed_iface
+                        }
+                    } else if ns < n && is_ident_start(raw[ns]) && brace_depth == 0u32 && paren_depth == 0u32 {
+                        let ne: u64 = scan_ident_end(raw, ns, n)
+                        global_decl_idents = global_decl_idents | compat_tracked_decl_bit(raw[ns..ne])
+                    }
+                }
+                pending_brace_kind = 0u8
                 seen_uniform = false
                 seen_sampler = false
                 in_type_decl = false
+                just_saw_type = false
+                in_init = false
                 cur_type_tag = 0u8
+                stmt_type_tag = 0u8
+                decl_name_count = 0u32
                 saw_top_attr_kw = false
             } else if c == CC_SEMI {
+                pending_brace_kind = 0u8
                 seen_uniform = false
                 seen_sampler = false
                 in_type_decl = false
+                just_saw_type = false
+                in_init = false
                 cur_type_tag = 0u8
+                stmt_type_tag = 0u8
+                decl_name_count = 0u32
                 saw_top_attr_kw = false
             } else if c == CC_EQ {
                 in_type_decl = false
+                just_saw_type = false
+                if paren_depth == 0u32 {
+                    in_init = true
+                }
+            } else if c == CC_LBRACK {
+                in_type_decl = false
+                just_saw_type = false
             } else if c == CC_COMMA {
+                just_saw_type = false
                 if paren_depth > 0u32 {
                     in_type_decl = false
                     cur_type_tag = 0u8
+                } else {
+                    in_init = false
+                    if stmt_type_tag != 0u8 {
+                        in_type_decl = true
+                        cur_type_tag = stmt_type_tag
+                    }
                 }
+            } else {
+                just_saw_type = false
             }
             prev_was_dot = c == CC_DOT
             p += 1u64
             at_line_start = false
         }
+    }
+
+    if (uses_muv1 && (global_decl_idents & CD_MARROW_UV1) == 0u32)
+        || (uses_muv2 && (global_decl_idents & CD_MARROW_UV2) == 0u32)
+        || uv_decl.alightmap_float != 0u8
+        || uv_decl.muv1_float != 0u8
+        || uv_decl.muv2_float != 0u8
+    {
+        uses_legacy = uses_legacy | (1u16 << 2u16)
+    }
+    if uv_decl.aoverlay_float != 0u8 {
+        uses_legacy = uses_legacy | (1u16 << 5u16)
     }
 
     let rename: str = if !has_texture_uni {
@@ -1318,7 +1514,9 @@ priv fn compat_prescan(raw: [u8], stage: GlslStage, int_uv: bool) -> CompatPresc
         rename_texture_to: move rename,
         uses_legacy_attr_mask: uses_legacy,
         alias_attr_to_synth_mask: decl_va_exact & uses_legacy,
-        declared_ident_mask: decl_idents,
+        global_decl_mask: global_decl_idents,
+        local_decl_mask: local_decl_idents,
+        uv_decl: uv_decl,
         mc_macro_emit_mask: mc_refs & (0xFFFFu16 ^ mc_guarded),
     }
 }
@@ -1569,6 +1767,13 @@ priv fn compat_process_define(
 
     let saved_paren: u32 = st.paren_depth
     let saved_brace: u32 = st.brace_depth
+    let saved_pending_brace: u8 = st.pending_brace_kind
+    let saved_member_depth: u32 = st.member_block_depth
+    let saved_in_type: bool = st.in_type_decl
+    let saved_just_type: bool = st.just_saw_type
+    let saved_in_init: bool = st.in_init
+    let saved_stmt_type: u8 = st.stmt_type_tag
+    let saved_fn_local: u32 = st.cur_fn_local_mask
     let saved_wrap_len: u64 = st.wrap_close_depths.len()
     let saved_saw_code: bool = st.saw_code
     let saved_prev_dot: bool = st.prev_was_dot
@@ -1578,6 +1783,13 @@ priv fn compat_process_define(
 
     st.paren_depth = 0u32
     st.brace_depth = 0u32
+    st.pending_brace_kind = 0u8
+    st.member_block_depth = 0u32
+    st.in_type_decl = false
+    st.just_saw_type = false
+    st.in_init = false
+    st.stmt_type_tag = 0u8
+    st.cur_fn_local_mask = 0u32
     st.prev_was_dot = false
     st.prev_was_interp = false
     st.saw_layout_location = false
@@ -1590,6 +1802,13 @@ priv fn compat_process_define(
     }
     st.paren_depth = saved_paren
     st.brace_depth = saved_brace
+    st.pending_brace_kind = saved_pending_brace
+    st.member_block_depth = saved_member_depth
+    st.in_type_decl = saved_in_type
+    st.just_saw_type = saved_just_type
+    st.in_init = saved_in_init
+    st.stmt_type_tag = saved_stmt_type
+    st.cur_fn_local_mask = saved_fn_local
     st.saw_code = saved_saw_code
     st.prev_was_dot = saved_prev_dot
     st.prev_was_interp = saved_prev_interp
@@ -1935,6 +2154,7 @@ priv fn compat_try_rewrite_ftransform(
     raw: [u8],
     ident_end: u64,
     full_end: u64,
+    allow_layout: bool,
     mut st: CompatState,
 ) -> Option<u64> {
     let lp: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
@@ -1952,8 +2172,9 @@ priv fn compat_try_rewrite_ftransform(
     } else {
         st.need_pos = true
         if st.slots.uses_chunk_offset {
-            st.need_chunk_offset = true
-            st.body.push_str("(marrow_mvp * vec4(aPosition + chunkOffset, 1.0))")
+            st.body.push_str("(marrow_mvp * vec4(aPosition + ")
+            compat_push_chunk_offset_ref(allow_layout, mut st)
+            st.body.push_str(", 1.0))")
         } else {
             st.body.push_str("(marrow_mvp * vec4(aPosition, 1.0))")
         }
@@ -2086,9 +2307,8 @@ priv fn compat_try_rewrite_builtin_uniform(id: [u8], mut st: CompatState) -> boo
         st.body.push_str("marrow_ProjectionMatrixInverse")
         true
     } else if compat_bytes_eq(id, "gl_NormalMatrix") {
-        st.need_normal_mat = true
         st.need_mv = true
-        st.body.push_str("marrow_NormalMatrix")
+        st.body.push_str(CC_DERIVED_NORMAL_MAT)
         true
     } else if compat_bytes_eq(id, "gl_TextureMatrix") {
         st.need_tex_mat = true
@@ -2148,13 +2368,100 @@ priv fn compat_layout_has_location(raw: [u8], ident_end: u64, full_end: u64) -> 
     false
 }
 
+/// Appends a reference to the global `chunkOffset` uniform into `st.body`, routing through
+/// `marrow_read_chunk_offset()` when a local variable or parameter in the current function
+/// shadows `chunkOffset` and the uniform is synthesized by `compat_build_decls`.
+priv fn compat_push_chunk_offset_ref(allow_layout: bool, mut st: CompatState) {
+    st.need_chunk_offset = true
+    let shadowed: bool = (st.cur_fn_local_mask & CD_CHUNK_OFFSET) != 0u32
+        || (!allow_layout && (st.local_decl_mask & CD_CHUNK_OFFSET) != 0u32)
+    if (st.global_decl_mask & CD_CHUNK_OFFSET) == 0u32 && shadowed {
+        st.need_chunk_offset_reader = true
+        st.body.push_str("marrow_read_chunk_offset()")
+    } else {
+        st.body.push_str("chunkOffset")
+    }
+}
+
+/// Returns `true` when tracked identifier bit `bit` has no global binding, no shadowing local or
+/// parameter in the active function, and (inside `#define` bodies) no local declaration anywhere.
+priv fn compat_is_undeclared(st: CompatState, allow_layout: bool, bit: u32) -> bool {
+    (st.global_decl_mask & bit) == 0u32
+        && (st.cur_fn_local_mask & bit) == 0u32
+        && (allow_layout || (st.local_decl_mask & bit) == 0u32)
+}
+
+/// Appends a float conversion expression reading the integer `ivec2` attribute `name` at a use
+/// site originally declared with `compat_glsl_type_tag` `kind` (`1`=`vec3`, `2`=`vec2`, `3`=`vec4`).
+priv fn compat_push_uv_float_expr(kind: u8, name: str, mut body: std.bytes.Bytes) {
+    if kind == 1u8 {
+        body.push_str("vec3(vec2(")
+        body.push_str(name)
+        body.push_str("), 0.0)")
+    } else if kind == 3u8 {
+        body.push_str("vec4(vec2(")
+        body.push_str(name)
+        body.push_str("), 0.0, 1.0)")
+    } else {
+        body.push_str("vec2(")
+        body.push_str(name)
+        body.push_str(")")
+    }
+}
+
+/// Resets per-statement declaration tracking fields on `st` after consuming a full statement.
+priv fn compat_reset_stmt_decl(mut st: CompatState) {
+    st.pending_brace_kind = 0u8
+    st.in_type_decl = false
+    st.just_saw_type = false
+    st.in_init = false
+    st.stmt_type_tag = 0u8
+    st.saw_layout_location = false
+}
+
+/// Returns `true` when a top-level vertex attribute `ty_id var_id;` must be elided and aliased
+/// onto the single canonical synthesized attribute for its slot.
+priv fn compat_should_elide_vertex_attr(st: CompatState, var_id: [u8], ty_id: [u8]) -> bool {
+    if st.is_fullscreen_pass {
+        return false
+    }
+    let int_uv: bool = st.slots.int_uv
+    if int_uv {
+        let ttag: u8 = compat_glsl_type_tag(ty_id)
+        if ttag == 1u8 || ttag == 2u8 || ttag == 3u8 {
+            if (compat_bytes_eq(var_id, "vaUV2") && st.uv_decl.vauv2_float == ttag)
+                || (compat_bytes_eq(var_id, "vaUV1") && st.uv_decl.vauv1_float == ttag)
+                || (compat_bytes_eq(var_id, "aLightmap") && st.uv_decl.alightmap_float == ttag)
+                || (compat_bytes_eq(var_id, "aOverlay") && st.uv_decl.aoverlay_float == ttag)
+                || (compat_bytes_eq(var_id, "marrow_MultiTexCoord1") && st.uv_decl.muv1_float == ttag)
+                || (compat_bytes_eq(var_id, "marrow_MultiTexCoord2") && st.uv_decl.muv2_float == ttag)
+            {
+                return true
+            }
+        }
+        if compat_bytes_eq(var_id, "vaUV1")
+            && compat_bytes_eq(ty_id, "ivec2")
+            && (st.alias_attr_to_synth_mask & (1u16 << 5u16)) != 0u16
+        {
+            return true
+        }
+    }
+    (compat_bytes_eq(var_id, "vaPosition") && compat_bytes_eq(ty_id, "vec3") && (st.alias_attr_to_synth_mask & (1u16 << 0u16)) != 0u16)
+        || (compat_bytes_eq(var_id, "vaUV0") && compat_bytes_eq(ty_id, "vec2") && (st.alias_attr_to_synth_mask & (1u16 << 1u16)) != 0u16)
+        || (compat_bytes_eq(var_id, "vaUV2") && ((int_uv && compat_bytes_eq(ty_id, "ivec2")) || (!int_uv && compat_bytes_eq(ty_id, "vec2"))) && (st.alias_attr_to_synth_mask & (1u16 << 2u16)) != 0u16)
+        || (compat_bytes_eq(var_id, "vaColor") && compat_bytes_eq(ty_id, "vec4") && (st.alias_attr_to_synth_mask & (1u16 << 3u16)) != 0u16)
+        || (compat_bytes_eq(var_id, "vaNormal") && compat_bytes_eq(ty_id, "vec3") && (st.alias_attr_to_synth_mask & (1u16 << 4u16)) != 0u16)
+}
+
 /// Attempts to annotate a top-level vertex `attribute` or `in` declaration (starting right after
 /// the keyword at `ident_end`) with its canonical `layout(location = N)` qualifier, or elide a
-/// `va*` declaration whose slot is aliased to a synthesized legacy built-in attribute.
+/// `va*` / float UV declaration aliased to a canonical synthesized attribute. When `elide_only`
+/// is `true`, returns `.None` without emitting anything unless the declaration is elided.
 priv fn compat_try_decorate_vertex_attr(
     raw: [u8],
     ident_end: u64,
     full_end: u64,
+    elide_only: bool,
     mut st: CompatState,
 ) -> Option<u64> {
     let q: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
@@ -2186,29 +2493,21 @@ priv fn compat_try_decorate_vertex_attr(
     let var_id: [u8] = raw[vs..ve]
     let loc: u32 = compat_vertex_attr_loc_in(st.slots, var_id)?
 
-    // When a shader declares both `attribute vec3 vaPosition;` (etc.) and uses `gl_Vertex`
-    // in the same vertex shader, alias it onto the synthesized `aPosition` to avoid duplicate
-    // `layout(location = N)` declarations on strict Core-profile drivers.
-    if !st.is_fullscreen_pass {
-        let int_uv: bool = st.slots.int_uv
-        let aliased: bool = (compat_bytes_eq(var_id, "vaPosition") && compat_bytes_eq(ty_id, "vec3") && (st.alias_attr_to_synth_mask & (1u16 << 0u16)) != 0u16)
-            || (compat_bytes_eq(var_id, "vaUV0") && compat_bytes_eq(ty_id, "vec2") && (st.alias_attr_to_synth_mask & (1u16 << 1u16)) != 0u16)
-            || (compat_bytes_eq(var_id, "vaUV2") && ((int_uv && compat_bytes_eq(ty_id, "ivec2")) || (!int_uv && compat_bytes_eq(ty_id, "vec2"))) && (st.alias_attr_to_synth_mask & (1u16 << 2u16)) != 0u16)
-            || (compat_bytes_eq(var_id, "vaColor") && compat_bytes_eq(ty_id, "vec4") && (st.alias_attr_to_synth_mask & (1u16 << 3u16)) != 0u16)
-            || (compat_bytes_eq(var_id, "vaNormal") && compat_bytes_eq(ty_id, "vec3") && (st.alias_attr_to_synth_mask & (1u16 << 4u16)) != 0u16)
-        if aliased {
-            st.body.push_byte(CH_SLASH)
-            st.body.push_byte(CH_STAR)
-            st.body.push_str(" marrow-compat: aliased ")
-            st.body.push_bytes(var_id)
-            st.body.push_str(" to canonical location ")
-            st.body.push_u64(loc.to_u64())
-            st.body.push_str(" ")
-            st.body.push_byte(CH_STAR)
-            st.body.push_byte(CH_SLASH)
-            st.saw_layout_location = false
-            return .Some(semi + 1u64)
-        }
+    if compat_should_elide_vertex_attr(st, var_id, ty_id) {
+        st.body.push_byte(CH_SLASH)
+        st.body.push_byte(CH_STAR)
+        st.body.push_str(" marrow-compat: aliased ")
+        st.body.push_bytes(var_id)
+        st.body.push_str(" to canonical location ")
+        st.body.push_u64(loc.to_u64())
+        st.body.push_str(" ")
+        st.body.push_byte(CH_STAR)
+        st.body.push_byte(CH_SLASH)
+        compat_reset_stmt_decl(mut st)
+        return .Some(semi + 1u64)
+    }
+    if elide_only {
+        return .None
     }
 
     st.body.push_str("layout(location = ")
@@ -2216,6 +2515,39 @@ priv fn compat_try_decorate_vertex_attr(
     st.body.push_str(") in")
     st.saw_layout_location = false
     .Some(ident_end)
+}
+
+/// When a top-level vertex `layout(...)` clause immediately precedes a single-declarator `in` or
+/// `attribute` declaration that must be elided, elides both the `layout(...)` prefix and the
+/// declaration and returns the byte offset immediately after the trailing `;`.
+priv fn compat_try_elide_layout_vertex_attr(
+    raw: [u8],
+    ident_end: u64,
+    full_end: u64,
+    mut st: CompatState,
+) -> Option<u64> {
+    let lp: u64 = compat_skip_ws_comments(raw, ident_end, full_end)
+    if lp >= full_end || raw[lp] != CC_LPAREN {
+        return .None
+    }
+    let rp: u64 = compat_find_matching_rparen(raw, lp, full_end)?
+    let q: u64 = compat_skip_ws_comments(raw, rp + 1u64, full_end)
+    while q < full_end {
+        let qe: u64 = scan_ident_end(raw, q, full_end)
+        if qe == q {
+            break
+        }
+        if compat_is_decl_qualifier(raw[q..qe]) {
+            q = compat_skip_ws_comments(raw, qe, full_end)
+        } else {
+            break
+        }
+    }
+    let kw_end: u64 = scan_ident_end(raw, q, full_end)
+    if kw_end == q || (!compat_bytes_eq(raw[q..kw_end], "in") && !compat_bytes_eq(raw[q..kw_end], "attribute")) {
+        return .None
+    }
+    compat_try_decorate_vertex_attr(raw, kw_end, full_end, true, mut st)
 }
 
 /// Rewrites a single identifier token `raw[start..ident_end]` and returns the next byte offset.
@@ -2229,7 +2561,7 @@ priv fn compat_rewrite_ident(
 ) -> u64 {
     let id: [u8] = raw[start..ident_end]
 
-    if st.prev_was_dot {
+    if st.prev_was_dot || (allow_layout && st.member_block_depth != 0u32) {
         st.body.push_bytes(id)
         return ident_end
     }
@@ -2241,6 +2573,11 @@ priv fn compat_rewrite_ident(
     }
 
     if allow_layout && compat_bytes_eq(id, "layout") {
+        if st.stage is .Vertex && st.paren_depth == 0u32 && st.brace_depth == 0u32 && !st.is_fullscreen_pass {
+            if compat_try_elide_layout_vertex_attr(raw, ident_end, full_end, mut st) is .Some(next_p) {
+                return next_p
+            }
+        }
         if st.strip_layout_binding {
             if compat_try_strip_layout(raw, ident_end, full_end, mut st) is .Some(next_p) {
                 if st.stage is .Vertex && st.paren_depth == 0u32 && st.brace_depth == 0u32 {
@@ -2305,23 +2642,23 @@ priv fn compat_rewrite_ident(
         st.body.push_str("alphaTestRef")
         return ident_end
     }
-    if (st.stage is .Fragment) && compat_bytes_eq(id, "alphaTestRef") && (st.declared_ident_mask & CD_ALPHA_TEST_REF) == 0u32 {
+    if (st.stage is .Fragment) && compat_bytes_eq(id, "alphaTestRef") && compat_is_undeclared(st, allow_layout, CD_ALPHA_TEST_REF) {
         st.need_alpha_test_ref = true
         st.body.push_bytes(id)
         return ident_end
     }
     if !compat_next_is_lparen(raw, ident_end, full_end) {
-        if compat_bytes_eq(id, "entityId") && (st.declared_ident_mask & CD_ENTITY_ID) == 0u32 {
+        if compat_bytes_eq(id, "entityId") && compat_is_undeclared(st, allow_layout, CD_ENTITY_ID) {
             st.need_entity_id = true
             st.body.push_bytes(id)
             return ident_end
         }
-        if compat_bytes_eq(id, "blockEntityId") && (st.declared_ident_mask & CD_BLOCK_ENTITY_ID) == 0u32 {
+        if compat_bytes_eq(id, "blockEntityId") && compat_is_undeclared(st, allow_layout, CD_BLOCK_ENTITY_ID) {
             st.need_block_entity_id = true
             st.body.push_bytes(id)
             return ident_end
         }
-        if compat_bytes_eq(id, "currentRenderedItemId") && (st.declared_ident_mask & CD_CURRENT_ITEM_ID) == 0u32 {
+        if compat_bytes_eq(id, "currentRenderedItemId") && compat_is_undeclared(st, allow_layout, CD_CURRENT_ITEM_ID) {
             st.need_current_item_id = true
             st.body.push_bytes(id)
             return ident_end
@@ -2330,35 +2667,33 @@ priv fn compat_rewrite_ident(
 
     // Undeclared Iris Core-profile geometry matrix aliases (skipped when locally or explicitly declared).
     if (st.stage is .Vertex) && !st.is_fullscreen_pass && !compat_next_is_lparen(raw, ident_end, full_end) {
-        if compat_bytes_eq(id, "modelViewMatrix") && (st.declared_ident_mask & CD_MODEL_VIEW_MAT) == 0u32 {
+        if compat_bytes_eq(id, "modelViewMatrix") && compat_is_undeclared(st, allow_layout, CD_MODEL_VIEW_MAT) {
             st.need_mv = true
             st.body.push_str("marrow_ModelViewMatrix")
             return ident_end
         }
-        if compat_bytes_eq(id, "projectionMatrix") && (st.declared_ident_mask & CD_PROJECTION_MAT) == 0u32 {
+        if compat_bytes_eq(id, "projectionMatrix") && compat_is_undeclared(st, allow_layout, CD_PROJECTION_MAT) {
             st.need_proj = true
             st.body.push_str("marrow_ProjectionMatrix")
             return ident_end
         }
-        if compat_bytes_eq(id, "normalMatrix") && (st.declared_ident_mask & CD_NORMAL_MAT) == 0u32 {
-            st.need_normal_mat = true
+        if compat_bytes_eq(id, "normalMatrix") && compat_is_undeclared(st, allow_layout, CD_NORMAL_MAT) {
             st.need_mv = true
-            st.body.push_str("marrow_NormalMatrix")
+            st.body.push_str(CC_DERIVED_NORMAL_MAT)
             return ident_end
         }
-        if compat_bytes_eq(id, "textureMatrix") && (st.declared_ident_mask & CD_TEXTURE_MAT) == 0u32 {
+        if compat_bytes_eq(id, "textureMatrix") && compat_is_undeclared(st, allow_layout, CD_TEXTURE_MAT) {
             st.need_tex_mat = true
             st.body.push_str("marrow_TextureMatrix[0]")
             return ident_end
         }
-        if compat_bytes_eq(id, "chunkOffset") && (st.declared_ident_mask & CD_CHUNK_OFFSET) == 0u32 {
+        if compat_bytes_eq(id, "chunkOffset") && compat_is_undeclared(st, allow_layout, CD_CHUNK_OFFSET) {
             st.need_chunk_offset = true
             st.body.push_bytes(id)
             return ident_end
         }
-        if compat_bytes_eq(id, "marrow_chunk_offset") && (st.declared_ident_mask & CD_MARROW_CHUNK_OFFSET) == 0u32 {
-            st.need_chunk_offset = true
-            st.body.push_str("chunkOffset")
+        if compat_bytes_eq(id, "marrow_chunk_offset") && compat_is_undeclared(st, allow_layout, CD_MARROW_CHUNK_OFFSET) {
+            compat_push_chunk_offset_ref(allow_layout, mut st)
             return ident_end
         }
     }
@@ -2369,7 +2704,7 @@ priv fn compat_rewrite_ident(
             if compat_bytes_eq(id, "attribute") || (allow_layout && compat_bytes_eq(id, "in")) {
                 let is_attr: bool = compat_bytes_eq(id, "attribute")
                 if allow_layout && st.paren_depth == 0u32 && st.brace_depth == 0u32 && !st.prev_was_interp && !st.saw_layout_location {
-                    if compat_try_decorate_vertex_attr(raw, ident_end, full_end, mut st) is .Some(np) {
+                    if compat_try_decorate_vertex_attr(raw, ident_end, full_end, false, mut st) is .Some(np) {
                         return np
                     }
                 }
@@ -2388,7 +2723,7 @@ priv fn compat_rewrite_ident(
                 st.saw_layout_location = false
             }
             if compat_bytes_eq(id, "gl_Vertex")
-                || (compat_bytes_eq(id, "marrow_Vertex") && (st.declared_ident_mask & CD_MARROW_VERTEX) == 0u32)
+                || (compat_bytes_eq(id, "marrow_Vertex") && compat_is_undeclared(st, allow_layout, CD_MARROW_VERTEX))
             {
                 if st.is_fullscreen_pass {
                     st.need_quad_pos = true
@@ -2396,8 +2731,9 @@ priv fn compat_rewrite_ident(
                 } else {
                     st.need_pos = true
                     if st.slots.uses_chunk_offset {
-                        st.need_chunk_offset = true
-                        st.body.push_str("vec4(aPosition + chunkOffset, 1.0)")
+                        st.body.push_str("vec4(aPosition + ")
+                        compat_push_chunk_offset_ref(allow_layout, mut st)
+                        st.body.push_str(", 1.0)")
                     } else {
                         st.body.push_str("vec4(aPosition, 1.0)")
                     }
@@ -2405,8 +2741,8 @@ priv fn compat_rewrite_ident(
                 return ident_end
             }
             if compat_bytes_eq(id, "vaPosition")
-                && ((st.declared_ident_mask & CD_VA_POSITION) == 0u32
-                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 0u16)) != 0u16))
+                && (compat_is_undeclared(st, allow_layout, CD_VA_POSITION)
+                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 0u16)) != 0u16 && (st.cur_fn_local_mask & CD_VA_POSITION) == 0u32))
             {
                 if st.is_fullscreen_pass {
                     st.need_quad_pos = true
@@ -2418,7 +2754,7 @@ priv fn compat_rewrite_ident(
                 return ident_end
             }
             if compat_bytes_eq(id, "gl_MultiTexCoord0")
-                || (compat_bytes_eq(id, "marrow_MultiTexCoord0") && (st.declared_ident_mask & CD_MARROW_UV0) == 0u32)
+                || (compat_bytes_eq(id, "marrow_MultiTexCoord0") && compat_is_undeclared(st, allow_layout, CD_MARROW_UV0))
             {
                 if st.is_fullscreen_pass {
                     st.need_quad_pos = true
@@ -2430,8 +2766,8 @@ priv fn compat_rewrite_ident(
                 return ident_end
             }
             if compat_bytes_eq(id, "vaUV0")
-                && ((st.declared_ident_mask & CD_VA_UV0) == 0u32
-                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 1u16)) != 0u16))
+                && (compat_is_undeclared(st, allow_layout, CD_VA_UV0)
+                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 1u16)) != 0u16 && (st.cur_fn_local_mask & CD_VA_UV0) == 0u32))
             {
                 if st.is_fullscreen_pass {
                     st.need_quad_pos = true
@@ -2442,10 +2778,32 @@ priv fn compat_rewrite_ident(
                 }
                 return ident_end
             }
+            if !st.is_fullscreen_pass && st.slots.int_uv {
+                if compat_bytes_eq(id, "marrow_MultiTexCoord1") && st.uv_decl.muv1_float != 0u8 && (st.cur_fn_local_mask & CD_MARROW_UV1) == 0u32 {
+                    st.need_lightmap = true
+                    compat_push_uv_float_expr(st.uv_decl.muv1_float, "aLightmap", mut st.body)
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "marrow_MultiTexCoord2") && st.uv_decl.muv2_float != 0u8 && (st.cur_fn_local_mask & CD_MARROW_UV2) == 0u32 {
+                    st.need_lightmap = true
+                    compat_push_uv_float_expr(st.uv_decl.muv2_float, "aLightmap", mut st.body)
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "aLightmap") && st.uv_decl.alightmap_float != 0u8 && (st.cur_fn_local_mask & CD_A_LIGHTMAP) == 0u32 {
+                    st.need_lightmap = true
+                    compat_push_uv_float_expr(st.uv_decl.alightmap_float, "aLightmap", mut st.body)
+                    return ident_end
+                }
+                if compat_bytes_eq(id, "aOverlay") && st.uv_decl.aoverlay_float != 0u8 && (st.cur_fn_local_mask & CD_A_OVERLAY) == 0u32 {
+                    st.need_overlay = true
+                    compat_push_uv_float_expr(st.uv_decl.aoverlay_float, "aOverlay", mut st.body)
+                    return ident_end
+                }
+            }
             if compat_bytes_eq(id, "gl_MultiTexCoord1")
                 || compat_bytes_eq(id, "gl_MultiTexCoord2")
-                || (compat_bytes_eq(id, "marrow_MultiTexCoord1") && (st.declared_ident_mask & CD_MARROW_UV1) == 0u32)
-                || (compat_bytes_eq(id, "marrow_MultiTexCoord2") && (st.declared_ident_mask & CD_MARROW_UV2) == 0u32)
+                || (compat_bytes_eq(id, "marrow_MultiTexCoord1") && compat_is_undeclared(st, allow_layout, CD_MARROW_UV1))
+                || (compat_bytes_eq(id, "marrow_MultiTexCoord2") && compat_is_undeclared(st, allow_layout, CD_MARROW_UV2))
             {
                 st.need_lightmap = true
                 if st.slots.int_uv {
@@ -2455,32 +2813,47 @@ priv fn compat_rewrite_ident(
                 }
                 return ident_end
             }
-            if compat_bytes_eq(id, "vaUV2")
-                && ((st.declared_ident_mask & CD_VA_UV2) == 0u32
-                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 2u16)) != 0u16))
-            {
-                st.need_lightmap = true
-                if st.slots.int_uv || (st.declared_ident_mask & CD_VA_UV2) != 0u32 {
-                    st.body.push_str("aLightmap")
-                } else {
-                    st.body.push_str("ivec2(aLightmap)")
+            if compat_bytes_eq(id, "vaUV2") {
+                if !st.is_fullscreen_pass && st.slots.int_uv && st.uv_decl.vauv2_float != 0u8 && (st.cur_fn_local_mask & CD_VA_UV2) == 0u32 {
+                    st.need_lightmap = true
+                    compat_push_uv_float_expr(st.uv_decl.vauv2_float, "aLightmap", mut st.body)
+                    return ident_end
                 }
-                return ident_end
+                if compat_is_undeclared(st, allow_layout, CD_VA_UV2)
+                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 2u16)) != 0u16 && (st.cur_fn_local_mask & CD_VA_UV2) == 0u32)
+                {
+                    st.need_lightmap = true
+                    if st.slots.int_uv || (st.global_decl_mask & CD_VA_UV2) != 0u32 {
+                        st.body.push_str("aLightmap")
+                    } else {
+                        st.body.push_str("ivec2(aLightmap)")
+                    }
+                    return ident_end
+                }
             }
-            if compat_bytes_eq(id, "vaUV1") && (st.declared_ident_mask & CD_VA_UV1) == 0u32 {
-                st.need_overlay = true
-                if st.slots.int_uv {
-                    st.body.push_str("aOverlay")
-                } else {
-                    st.body.push_str("ivec2(aOverlay)")
+            if compat_bytes_eq(id, "vaUV1") {
+                if !st.is_fullscreen_pass && st.slots.int_uv && st.uv_decl.vauv1_float != 0u8 && (st.cur_fn_local_mask & CD_VA_UV1) == 0u32 {
+                    st.need_overlay = true
+                    compat_push_uv_float_expr(st.uv_decl.vauv1_float, "aOverlay", mut st.body)
+                    return ident_end
                 }
-                return ident_end
+                if compat_is_undeclared(st, allow_layout, CD_VA_UV1)
+                    || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 5u16)) != 0u16 && (st.cur_fn_local_mask & CD_VA_UV1) == 0u32)
+                {
+                    st.need_overlay = true
+                    if st.slots.int_uv {
+                        st.body.push_str("aOverlay")
+                    } else {
+                        st.body.push_str("ivec2(aOverlay)")
+                    }
+                    return ident_end
+                }
             }
             if compat_bytes_eq(id, "gl_Color")
-                || (compat_bytes_eq(id, "marrow_Color") && (st.declared_ident_mask & CD_MARROW_COLOR) == 0u32)
+                || (compat_bytes_eq(id, "marrow_Color") && compat_is_undeclared(st, allow_layout, CD_MARROW_COLOR))
                 || (compat_bytes_eq(id, "vaColor")
-                    && ((st.declared_ident_mask & CD_VA_COLOR) == 0u32
-                        || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 3u16)) != 0u16)))
+                    && (compat_is_undeclared(st, allow_layout, CD_VA_COLOR)
+                        || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 3u16)) != 0u16 && (st.cur_fn_local_mask & CD_VA_COLOR) == 0u32)))
             {
                 if st.is_fullscreen_pass {
                     st.body.push_str("vec4(1.0)")
@@ -2491,17 +2864,17 @@ priv fn compat_rewrite_ident(
                 return ident_end
             }
             if compat_bytes_eq(id, "gl_Normal")
-                || (compat_bytes_eq(id, "marrow_Normal") && (st.declared_ident_mask & CD_MARROW_NORMAL) == 0u32)
+                || (compat_bytes_eq(id, "marrow_Normal") && compat_is_undeclared(st, allow_layout, CD_MARROW_NORMAL))
                 || (compat_bytes_eq(id, "vaNormal")
-                    && ((st.declared_ident_mask & CD_VA_NORMAL) == 0u32
-                        || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 4u16)) != 0u16)))
+                    && (compat_is_undeclared(st, allow_layout, CD_VA_NORMAL)
+                        || (!st.is_fullscreen_pass && (st.alias_attr_to_synth_mask & (1u16 << 4u16)) != 0u16 && (st.cur_fn_local_mask & CD_VA_NORMAL) == 0u32)))
             {
                 st.need_normal = true
                 st.body.push_str("aNormal")
                 return ident_end
             }
             if compat_bytes_eq(id, "ftransform") {
-                if compat_try_rewrite_ftransform(raw, ident_end, full_end, mut st) is .Some(np) {
+                if compat_try_rewrite_ftransform(raw, ident_end, full_end, allow_layout, mut st) is .Some(np) {
                     return np
                 }
             }
@@ -2652,8 +3025,36 @@ priv fn compat_emit_tokens(
         } else if is_ident_start(raw[p]) {
             compat_mark_code(mut st)
             let ie: u64 = scan_ident_end(raw, p, limit)
-            let was_interp: bool = !st.prev_was_dot && compat_is_interp_qual(raw[p..ie])
-            let was_decl_qual: bool = !st.prev_was_dot && compat_is_decl_qualifier(raw[p..ie])
+            let tok: [u8] = raw[p..ie]
+            if allow_layout && !st.prev_was_dot && st.member_block_depth == 0u32 {
+                if st.paren_depth == 0u32 && compat_bytes_eq(tok, "struct") {
+                    st.pending_brace_kind = 1u8
+                } else if st.paren_depth == 0u32 && st.brace_depth == 0u32
+                    && (compat_bytes_eq(tok, "uniform") || compat_bytes_eq(tok, "buffer") || compat_bytes_eq(tok, "in") || compat_bytes_eq(tok, "out"))
+                {
+                    st.pending_brace_kind = 2u8
+                }
+                let ttag: u8 = compat_glsl_type_tag(tok)
+                if ttag != 0u8 && !st.in_init {
+                    st.in_type_decl = true
+                    st.just_saw_type = true
+                    if st.paren_depth == 0u32 {
+                        st.stmt_type_tag = ttag
+                    }
+                } else if st.in_type_decl {
+                    st.just_saw_type = false
+                    if st.brace_depth > 0u32 || st.paren_depth > 0u32 {
+                        let dbit: u32 = compat_tracked_decl_bit(tok)
+                        if dbit != 0u32 {
+                            st.cur_fn_local_mask = st.cur_fn_local_mask | dbit
+                        }
+                    }
+                } else {
+                    st.just_saw_type = false
+                }
+            }
+            let was_interp: bool = !st.prev_was_dot && compat_is_interp_qual(tok)
+            let was_decl_qual: bool = !st.prev_was_dot && compat_is_decl_qualifier(tok)
             p = compat_rewrite_ident(raw, p, ie, full_end, allow_layout, mut st)
             if was_interp {
                 st.prev_was_interp = true
@@ -2671,15 +3072,26 @@ priv fn compat_emit_tokens(
             st.body.push_bytes(raw[ns..p])
             st.prev_was_dot = false
             st.prev_was_interp = false
+            st.just_saw_type = false
             at_line_start = false
         } else {
             let c: u8 = raw[p]
             compat_mark_code(mut st)
             st.body.push_byte(c)
             if c == CC_LPAREN {
+                if st.just_saw_type && st.paren_depth == 0u32 {
+                    st.stmt_type_tag = 0u8
+                }
+                if st.pending_brace_kind == 1u8 && st.paren_depth == 0u32 {
+                    st.pending_brace_kind = 0u8
+                }
                 st.paren_depth += 1u32
+                st.in_type_decl = false
+                st.just_saw_type = false
             } else if c == CC_RPAREN && st.paren_depth > 0u32 {
                 st.paren_depth -= 1u32
+                st.in_type_decl = false
+                st.just_saw_type = false
                 while st.wrap_close_depths.len() > 0u64 {
                     let top_idx: u64 = st.wrap_close_depths.len() - 1u64
                     if st.wrap_close_depths[top_idx] == st.paren_depth {
@@ -2691,17 +3103,50 @@ priv fn compat_emit_tokens(
                 }
             } else if c == CC_LBRACE {
                 st.brace_depth += 1u32
+                if allow_layout && st.member_block_depth == 0u32 && st.pending_brace_kind != 0u8 {
+                    st.member_block_depth = st.brace_depth
+                }
                 st.in_uniform_decl = false
-                st.saw_layout_location = false
+                compat_reset_stmt_decl(mut st)
             } else if c == CC_RBRACE {
                 if st.brace_depth > 0u32 {
                     st.brace_depth -= 1u32
                 }
+                if st.member_block_depth != 0u32 && st.brace_depth < st.member_block_depth {
+                    st.member_block_depth = 0u32
+                }
+                if st.brace_depth == 0u32 && st.paren_depth == 0u32 {
+                    st.cur_fn_local_mask = 0u32
+                }
                 st.in_uniform_decl = false
-                st.saw_layout_location = false
+                compat_reset_stmt_decl(mut st)
             } else if c == CC_SEMI {
+                if st.brace_depth == 0u32 && st.paren_depth == 0u32 {
+                    st.cur_fn_local_mask = 0u32
+                }
                 st.in_uniform_decl = false
-                st.saw_layout_location = false
+                compat_reset_stmt_decl(mut st)
+            } else if c == CC_EQ {
+                st.in_type_decl = false
+                st.just_saw_type = false
+                if st.paren_depth == 0u32 {
+                    st.in_init = true
+                }
+            } else if c == CC_LBRACK {
+                st.in_type_decl = false
+                st.just_saw_type = false
+            } else if c == CC_COMMA {
+                st.just_saw_type = false
+                if st.paren_depth > 0u32 {
+                    st.in_type_decl = false
+                } else {
+                    st.in_init = false
+                    if st.stmt_type_tag != 0u8 {
+                        st.in_type_decl = true
+                    }
+                }
+            } else {
+                st.just_saw_type = false
             }
             st.prev_was_dot = c == CC_DOT
             st.prev_was_interp = false
@@ -2801,7 +3246,7 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
         if st.need_uv {
             compat_push_attr_decl(mut d, st.slots.uv0, "vec2", "aUv")
         }
-        if st.need_lightmap {
+        if st.need_lightmap && !st.uv_decl.alightmap_int {
             compat_push_attr_decl(mut d, st.slots.lightmap, uv_int_ty, "aLightmap")
         }
         if st.need_color {
@@ -2810,7 +3255,7 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
         if st.need_normal {
             compat_push_attr_decl(mut d, st.slots.normal, "vec3", "aNormal")
         }
-        if st.need_overlay {
+        if st.need_overlay && !st.uv_decl.aoverlay_int {
             compat_push_attr_decl(mut d, st.slots.uv1, uv_int_ty, "aOverlay")
         }
         if st.need_fog_coord {
@@ -2830,20 +3275,23 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
             d.push_str("in vec4 marrow_FrontColor;\n")
         }
     }
-    if st.need_alpha_test_ref && (st.declared_ident_mask & CD_ALPHA_TEST_REF) == 0u32 {
+    if st.need_alpha_test_ref && (st.global_decl_mask & CD_ALPHA_TEST_REF) == 0u32 {
         d.push_str("uniform float alphaTestRef;\n")
     }
-    if st.need_entity_id && (st.declared_ident_mask & CD_ENTITY_ID) == 0u32 {
+    if st.need_entity_id && (st.global_decl_mask & CD_ENTITY_ID) == 0u32 {
         d.push_str("uniform int entityId;\n")
     }
-    if st.need_block_entity_id && (st.declared_ident_mask & CD_BLOCK_ENTITY_ID) == 0u32 {
+    if st.need_block_entity_id && (st.global_decl_mask & CD_BLOCK_ENTITY_ID) == 0u32 {
         d.push_str("uniform int blockEntityId;\n")
     }
-    if st.need_current_item_id && (st.declared_ident_mask & CD_CURRENT_ITEM_ID) == 0u32 {
+    if st.need_current_item_id && (st.global_decl_mask & CD_CURRENT_ITEM_ID) == 0u32 {
         d.push_str("uniform int currentRenderedItemId;\n")
     }
-    if st.need_chunk_offset && (st.declared_ident_mask & CD_CHUNK_OFFSET) == 0u32 {
+    if st.need_chunk_offset && (st.global_decl_mask & CD_CHUNK_OFFSET) == 0u32 {
         d.push_str("uniform vec3 chunkOffset;\n")
+        if st.need_chunk_offset_reader {
+            d.push_str("vec3 marrow_read_chunk_offset() { return chunkOffset; }\n")
+        }
     }
 
     if st.need_mvp {
@@ -2863,9 +3311,6 @@ priv fn compat_build_decls(st: CompatState) -> std.bytes.Bytes {
     }
     if st.need_proj_inv {
         d.push_str("uniform mat4 marrow_ProjectionMatrixInverse;\n")
-    }
-    if st.need_normal_mat {
-        d.push_str("#define marrow_NormalMatrix transpose(inverse(mat3(marrow_ModelViewMatrix)))\n")
     }
     if st.need_tex_mat {
         if st.stage is .Vertex && st.is_fullscreen_pass {
@@ -2934,7 +3379,9 @@ pub fn upgrade_to_core_with_layout(
         rename_texture_to: move scan.rename_texture_to,
         uses_legacy_attr_mask: scan.uses_legacy_attr_mask,
         alias_attr_to_synth_mask: scan.alias_attr_to_synth_mask,
-        declared_ident_mask: scan.declared_ident_mask,
+        global_decl_mask: scan.global_decl_mask,
+        local_decl_mask: scan.local_decl_mask,
+        uv_decl: scan.uv_decl,
         mc_macro_emit_mask: scan.mc_macro_emit_mask,
         in_block_comment: false,
         saw_version: false,
@@ -2945,6 +3392,13 @@ pub fn upgrade_to_core_with_layout(
         insert_at: 0u64,
         paren_depth: 0u32,
         brace_depth: 0u32,
+        pending_brace_kind: 0u8,
+        member_block_depth: 0u32,
+        in_type_decl: false,
+        just_saw_type: false,
+        in_init: false,
+        stmt_type_tag: 0u8,
+        cur_fn_local_mask: 0u32,
         wrap_close_depths: Vec.new<u32>(),
         prev_was_dot: false,
         prev_was_interp: false,
@@ -2966,13 +3420,13 @@ pub fn upgrade_to_core_with_layout(
         need_block_entity_id: false,
         need_current_item_id: false,
         need_chunk_offset: false,
+        need_chunk_offset_reader: false,
         need_mvp: false,
         need_mvp_inv: false,
         need_mv: false,
         need_proj: false,
         need_mv_inv: false,
         need_proj_inv: false,
-        need_normal_mat: false,
         need_tex_mat: false,
         need_fog: false,
         need_fog_frag_coord: false,
@@ -3039,11 +3493,12 @@ pub fn upgrade_to_core_for_stage(
 
 /// Upgrades a preprocessed GLSL shader `src` for `stage` to OpenGL Core profile (`330` or `410`).
 ///
-/// Uses `GbufferVertexLayout.Block` (matching vanilla `DefaultVertexFormat.BLOCK`: `0=Position`,
-/// `1=Color`, `2=UV0`, `3=ivec2 UV2`, `4=Normal`, with `chunkOffset` added to legacy `gl_Vertex`
-/// and `ftransform()`) for geometry vertex passes. Pass `upgrade_to_core_with_layout` or
-/// `upgrade_to_core_for_stage` when targeting another vanilla vertex format such as `NewEntity`,
-/// `Particle`, `Clouds`, `SkyBasic`, `SkyTextured`, `Lines`, or `LegacyGl`.
+/// Compatibility entrypoint that defaults to `GbufferVertexLayout.Block` (matching vanilla
+/// `DefaultVertexFormat.BLOCK`: `0=Position`, `1=Color`, `2=UV0`, `3=ivec2 UV2`, `4=Normal`,
+/// with `chunkOffset` added to legacy `gl_Vertex` and `ftransform()`). Callers with a known pass
+/// stage must call `upgrade_to_core_for_stage`, and callers sharing one shader across distinct
+/// draw formats (such as `text` vs `particles` or `lines` vs `basic`) must compile variants via
+/// `upgrade_to_core_with_layout`.
 pub fn upgrade_to_core(src: str, stage: GlslStage, opts: UpgradeOpts) -> UpgradeResult {
     upgrade_to_core_with_layout(src, stage, opts, .Block)
 }
@@ -3240,7 +3695,7 @@ pub fn inject_alpha_test(src: str, alpha_test: PassAlphaTest) -> str {
     }
 
     let scan: CompatPrescan = compat_prescan(raw, .Fragment, false)
-    let need_uni: bool = !is_never && (scan.declared_ident_mask & CD_ALPHA_TEST_REF) == 0u32
+    let need_uni: bool = !is_never && (scan.global_decl_mask & CD_ALPHA_TEST_REF) == 0u32
     let ins: u64 = if need_uni { compat_find_header_insert_pos(raw) } else { 0u64 }
 
     let renamed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 160u64)
