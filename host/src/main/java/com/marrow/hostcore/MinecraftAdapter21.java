@@ -30,6 +30,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -356,6 +357,76 @@ public final class MinecraftAdapter21
     };
     private volatile boolean contentRegistered;
     private volatile boolean renderLayersApplied;
+    private final Set<Integer> appliedRenderLayerDefs = new HashSet<Integer>();
+    private final Map<Object, Integer> jeiMenuRevisions =
+        Collections.synchronizedMap(new WeakHashMap<Object, Integer>());
+    private final HostCoreRuntime.JeiPayloadHandler jeiPayloadHandler21 =
+        new HostCoreRuntime.JeiPayloadHandler() {
+            @Override
+            public boolean onJeiPayload(long senderPlayerId, String channel, byte[] payload, int off, int len) {
+                Object player = resolveJeiPlayer21(senderPlayerId, channel);
+                return handleJeiCustomPayload(player, channel, payload, off, len);
+            }
+        };
+    private final VanillaJeiTransferBridge.ItemIdentityResolver jeiItemResolver21 =
+        new VanillaJeiTransferBridge.ItemIdentityResolver() {
+            @Override
+            public long itemHash(Object hostStack) {
+                if (hostStack == null) {
+                    return 0L;
+                }
+                Handles hnd = ensureHandles(hostStack);
+                if (hnd == null || hnd.mStackGetItem == null) {
+                    return 0L;
+                }
+                try {
+                    if (hnd.mStackEmpty != null && (boolean) hnd.mStackEmpty.invoke(hostStack)) {
+                        return 0L;
+                    }
+                    Object item = hnd.mStackGetItem.invoke(hostStack);
+                    return item != null ? resolveItemHash(hnd, item) : 0L;
+                } catch (Throwable t) {
+                    handleInvokeError("jeiItemResolver21.itemHash", t);
+                    return 0L;
+                }
+            }
+
+            @Override
+            public int metaId(Object hostStack) {
+                if (hostStack == null) {
+                    return ComponentInternBridge.META_ID_EMPTY;
+                }
+                Handles hnd = ensureHandles(hostStack);
+                if (hnd == null || hnd.mStackPatch == null) {
+                    return ComponentInternBridge.META_ID_EMPTY;
+                }
+                try {
+                    Object patch = hnd.mStackPatch.invoke(hostStack);
+                    if (patch == null || (hnd.mPatchEmpty != null && (boolean) hnd.mPatchEmpty.invoke(patch))) {
+                        return ComponentInternBridge.META_ID_EMPTY;
+                    }
+                    int id = internComponentPatch(patch);
+                    return id == ComponentInternBridge.META_ID_INVALID ? ComponentInternBridge.META_ID_EMPTY : id;
+                } catch (Throwable t) {
+                    handleInvokeError("jeiItemResolver21.metaId", t);
+                    return ComponentInternBridge.META_ID_EMPTY;
+                }
+            }
+
+            @Override
+            public Object createStack(long itemHash, int count, int metaId) {
+                Handles hnd = ensureHandles(activeServerOrMc());
+                if (hnd == null || itemHash == 0L || count <= 0) {
+                    return null;
+                }
+                try {
+                    return buildItemStack(hnd, itemHash, count, metaId);
+                } catch (Throwable t) {
+                    handleInvokeError("jeiItemResolver21.createStack", t);
+                    return null;
+                }
+            }
+        };
     private volatile ProxyBlockFactory.ProxyChildClassLoader proxyClassLoader;
     private volatile Class<?> proxyBlockClass;
     private volatile Class<?> proxyBlockWaterloggedClass;
@@ -453,6 +524,11 @@ public final class MinecraftAdapter21
             this.worldActionsResolver = null;
             this.hasPendingDrops = false;
         }
+        synchronized (this) {
+            this.renderLayersApplied = false;
+            this.appliedRenderLayerDefs.clear();
+        }
+        this.jeiMenuRevisions.clear();
         this.lastHideGui = -1;
     }
 
@@ -522,6 +598,7 @@ public final class MinecraftAdapter21
         MarrowBridge.hooks17 = fogHooks;
         runtime.setServerCommandListener(this);
         runtime.setClientCommandListener(this);
+        runtime.setJeiPayloadHandler(jeiPayloadHandler21);
         runtime.setShaderDisableListener(shadowDisableCallback);
         runtime.setShadowPass121Hook(shadowPass121Hook);
         runtime.setSoundPlayer(soundPlayer);
@@ -568,6 +645,10 @@ public final class MinecraftAdapter21
         }
         runtime.setServerCommandListener(null);
         runtime.setClientCommandListener(null);
+        if (runtime.jeiPayloadHandler() == jeiPayloadHandler21) {
+            runtime.setJeiPayloadHandler(null);
+        }
+        jeiMenuRevisions.clear();
         runtime.setShaderDisableListener(null);
         runtime.setShadowPass121Hook(null);
         requestDestroyShadowResources(true);
@@ -905,8 +986,9 @@ public final class MinecraftAdapter21
     /** Releases any managed shadow framebuffer target and notifies Vessel on world unload. */
     public void onWorldUnload() {
         requestDestroyShadowResources(false);
+        jeiMenuRevisions.clear();
         OffHeapRegion frame = runtime.hostFrame();
-        VesselPatchHooks.onWorldUnload(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0);
+        runtime.onWorldUnload(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0);
     }
 
     private void forwardVesselBeginFrame(OffHeapRegion frame) {
@@ -1546,8 +1628,192 @@ public final class MinecraftAdapter21
     public void onNetC2S(Object packet) {
         netC2sCount++;
         lastNetPacket = packet;
+        if (packet != null) {
+            Handles hnd = ensureHandles(packet);
+            if (hnd != null && hnd.mPktCustomPayload != null
+                && hnd.mPktCustomPayload.type().parameterType(0).isInstance(packet)
+                && hnd.mCustomPayloadType != null && hnd.mCustomPayloadTypeId != null) {
+                try {
+                    Object payload = hnd.mPktCustomPayload.invoke(packet);
+                    if (payload != null) {
+                        Object typeObj = hnd.mCustomPayloadType.invoke(payload);
+                        Object idObj = typeObj != null ? hnd.mCustomPayloadTypeId.invoke(typeObj) : null;
+                        String channel = idObj != null ? idObj.toString() : null;
+                        if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channel)
+                            || VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
+                            byte[] raw = extractPayloadBytes21(hnd, payload);
+                            if (raw != null) {
+                                Object player = resolveJeiPlayer21(0L, channel);
+                                handleJeiCustomPayload(player, channel, raw, 0, raw.length);
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    handleInvokeError("onNetC2S.jei", t);
+                }
+            }
+        }
         runtime.dispatchIfActive(HostAbi.HOOK_NET_C2S);
         runtime.drainServerCommands();
+        runtime.drainJeiC2sPackets();
+    }
+
+    private byte[] extractPayloadBytes21(Handles hnd, Object payload) {
+        byte[] direct = HostCoreRuntime.extractRawPayloadBytes(payload);
+        if (direct != null) {
+            return direct;
+        }
+        if (hnd != null && hnd.mDiscardedPayloadData != null
+            && hnd.mDiscardedPayloadData.type().parameterType(0).isInstance(payload)) {
+            try {
+                return HostCoreRuntime.extractRawPayloadBytes(hnd.mDiscardedPayloadData.invoke(payload));
+            } catch (Throwable t) {
+                handleInvokeError("DiscardedPayload.data", t);
+            }
+        }
+        return null;
+    }
+
+    /** Routes a decoded vanilla JEI custom payload for {@code player} on the server thread. */
+    public boolean handleJeiCustomPayload(Object player, String channel, byte[] payload, int off, int len) {
+        if (payload == null) {
+            return false;
+        }
+        if (VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL.equals(channel)) {
+            handleJeiTransferPayload(player, payload, off, len);
+            return true;
+        }
+        if (VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel)) {
+            handleJeiUtilityPayload(player, payload, off, len);
+            return true;
+        }
+        return false;
+    }
+
+    /** Executes a v1/v2 JEI recipe transfer payload on the server thread (defers if called off-thread). */
+    public VanillaJeiTransferBridge.TransferResult handleJeiTransferPayload(
+        final Object player, byte[] payload, int off, int len
+    ) {
+        if (payload == null) {
+            return null;
+        }
+        Handles hnd = ensureHandles(player != null ? player : activeServerOrMc());
+        Object srv = activeServer(hnd);
+        if (srv != null && !isSameServerThread(hnd, srv) && srv instanceof Executor) {
+            if (off < 0 || len < 0 || off > payload.length - len) {
+                return null;
+            }
+            final byte[] copy = Arrays.copyOfRange(payload, off, off + len);
+            runOnServer(hnd, srv, new Runnable() {
+                @Override
+                public void run() {
+                    executeJeiTransfer21(player, copy, 0, copy.length);
+                }
+            });
+            return null;
+        }
+        return executeJeiTransfer21(player, payload, off, len);
+    }
+
+    /** Executes a {@code JUT1}/{@code JUP1} JEI utility payload on the server thread (defers if called off-thread). */
+    public VanillaJeiTransferBridge.UtilityResult handleJeiUtilityPayload(
+        final Object player, byte[] payload, int off, int len
+    ) {
+        if (payload == null) {
+            return null;
+        }
+        Handles hnd = ensureHandles(player != null ? player : activeServerOrMc());
+        Object srv = activeServer(hnd);
+        if (srv != null && !isSameServerThread(hnd, srv) && srv instanceof Executor) {
+            if (off < 0 || len < 0 || off > payload.length - len) {
+                return null;
+            }
+            final byte[] copy = Arrays.copyOfRange(payload, off, off + len);
+            runOnServer(hnd, srv, new Runnable() {
+                @Override
+                public void run() {
+                    executeJeiUtility21(player, copy, 0, copy.length);
+                }
+            });
+            return null;
+        }
+        return executeJeiUtility21(player, payload, off, len);
+    }
+
+    private VanillaJeiTransferBridge.TransferResult executeJeiTransfer21(Object player, byte[] payload, int off, int len) {
+        Object resolved = player;
+        if (resolved == null && off >= 0 && len >= VanillaJeiTransferBridge.SCREEN_PKT_HEADER_BYTES
+            && off <= payload.length - len) {
+            try {
+                VanillaJeiTransferBridge.JeiTransferC2sV2 pkt =
+                    VanillaJeiTransferBridge.JeiTransferC2sV2.decodeCompat(payload, off, len);
+                resolved = resolveJeiPlayer21(pkt.playerEntityId, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+            } catch (IllegalArgumentException ignored) {
+                // dispatchJeiTransfer logs JEI_TRANSFER_BAD_PAYLOAD and returns INVALID_REQUEST.
+            }
+        }
+        ClassLoader cl = resolved != null ? resolved.getClass().getClassLoader() : resolveGameClassLoader();
+        Handles hnd = ensureHandles(resolved != null ? resolved : activeServerOrMc());
+        long authPid = resolved != null ? readEntityId(hnd, resolved) : 0L;
+        Object invMenu = null;
+        Object menu = null;
+        boolean canReach = false;
+        if (resolved != null && hnd != null) {
+            try {
+                invMenu = hnd.gPlayerInvMenu != null ? hnd.gPlayerInvMenu.invoke(resolved) : null;
+                menu = activeMenu(hnd, resolved);
+                if (menu != null) {
+                    if (menu == invMenu) {
+                        canReach = true;
+                    } else if (hnd.mMenuStillValid != null) {
+                        canReach = (boolean) hnd.mMenuStillValid.invoke(menu, resolved);
+                    } else {
+                        logOnceInfo("MC21_JEI_STILL_VALID_UNMAPPED",
+                            "AbstractContainerMenu.stillValid unmapped; failing closed for JEI transfer");
+                    }
+                }
+            } catch (Throwable t) {
+                handleInvokeError("executeJeiTransfer21.menu", t);
+            }
+        }
+        Integer revObj = menu != null ? jeiMenuRevisions.get(menu) : null;
+        int curRev = revObj != null ? revObj.intValue() : 0;
+        VanillaJeiTransferBridge.TransferResult res = runtime.dispatchJeiTransfer(
+            payload, off, len, resolved, authPid, menu, jeiItemResolver21, curRev, canReach, cl
+        );
+        if (res != null && res.changed && menu != null) {
+            jeiMenuRevisions.put(menu, Integer.valueOf(res.newRev));
+            if (resolved != null && hnd != null && authPid != 0L) {
+                syncSinglePlayer(hnd, authPid, resolved);
+            }
+        }
+        return res;
+    }
+
+    private VanillaJeiTransferBridge.UtilityResult executeJeiUtility21(Object player, byte[] payload, int off, int len) {
+        ClassLoader cl = player != null ? player.getClass().getClassLoader() : resolveGameClassLoader();
+        Handles hnd = ensureHandles(player != null ? player : activeServerOrMc());
+        Object menu = null;
+        if (player != null && hnd != null) {
+            try {
+                menu = activeMenu(hnd, player);
+            } catch (Throwable t) {
+                handleInvokeError("executeJeiUtility21.menu", t);
+            }
+        }
+        return runtime.dispatchJeiUtility(payload, off, len, player, menu, jeiItemResolver21, cl);
+    }
+
+    private Object resolveJeiPlayer21(long entityId, String channel) {
+        if (entityId != 0L) {
+            return playersById.get(Long.valueOf(entityId));
+        }
+        if (VanillaJeiTransferBridge.UTILITY_CHANNEL.equals(channel) && !runtime.isDedicatedServer()) {
+            if (playersById.size() == 1) {
+                return playersById.values().iterator().next();
+            }
+        }
+        return null;
     }
 
     @Override
@@ -4145,13 +4411,14 @@ public final class MinecraftAdapter21
         }
         int sb = normalizeStateBits(b.stateBits
             | ((b.flags & ProxyBlockFactory.BLK_WATERLOGGABLE) != 0 ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
-        if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null && (sb != 0 || b.flags != 0)) {
+        if (ProxyBlockFactory.getBlockStateSpec(b.defId) == null
+            && (sb != 0 || b.flags != 0 || b.renderLayer != ProxyBlockFactory.RENDER_SOLID || !b.id.isEmpty())) {
             ProxyBlockFactory.StatePropDef[] propsArr =
                 (stateTable != null && localIdx >= 0 && localIdx < stateTable.blockCount())
                     ? stateTable.propertiesForBlock(localIdx)
                     : new ProxyBlockFactory.StatePropDef[0];
             ProxyBlockFactory.registerBlockState(
-                new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr));
+                new ProxyBlockFactory.BlockStateSpec(b.defId, sb, b.flags, propsArr, b.id, b.renderLayer));
         }
     }
 
@@ -4473,7 +4740,8 @@ public final class MinecraftAdapter21
                     }
                     int sb = normalizeStateBits(b.stateBits
                         | (waterlogged ? ProxyBlockFactory.STATE_WATERLOGGED : 0));
-                    boolean nonSolid = b.renderLayer == RENDER_CUTOUT || b.renderLayer == RENDER_TRANSLUCENT;
+                    int effectiveLayer = ProxyBlockFactory.resolveClientRenderLayer(b.renderLayer, b.id);
+                    boolean nonSolid = effectiveLayer == RENDER_CUTOUT || effectiveLayer == RENDER_TRANSLUCENT;
                     if (b.lightLevel > 0 && mBpLight != null) {
                         final int lv = Math.min(15, b.lightLevel);
                         ToIntFunction<Object> fn;
@@ -4557,7 +4825,7 @@ public final class MinecraftAdapter21
                         }
                     }
                     if (nonSolid) {
-                        blockRenderLayers.put(blk, Integer.valueOf(b.renderLayer));
+                        blockRenderLayers.put(blk, Integer.valueOf(effectiveLayer));
                     }
                     registeredBlocksByDef.put(Integer.valueOf(b.defId), blk);
                     registeredBlocksById.put(b.id, blk);
@@ -4574,7 +4842,7 @@ public final class MinecraftAdapter21
                     }
                 }
             }
-            if (!blockRenderLayers.isEmpty()) {
+            if (nBlk > 0 && !runtime.isDedicatedServer()) {
                 applyClientRenderLayersIfNeeded(cl);
             }
 
@@ -4823,9 +5091,28 @@ public final class MinecraftAdapter21
         }
     }
 
-    @SuppressWarnings("unchecked")
+    /**
+     * Applies client render layers for a single late-registered dynamic proxy block via
+     * {@link ProxyBlockFactory#applyClientRenderLayer}. No-op on dedicated servers.
+     */
+    public synchronized boolean applyClientRenderLayer(Object block, int defId, ClassLoader cl) {
+        if (runtime.isDedicatedServer() || block == null) {
+            return false;
+        }
+        ClassLoader use = cl != null ? cl : resolveGameClassLoader();
+        SymbolTable sym = runtime.symbolTable();
+        if (use == null || sym == null) {
+            return false;
+        }
+        boolean applied = ProxyBlockFactory.applyClientRenderLayer(block, defId, HostAbi.MC_1_21_1, sym, use, diag);
+        if (applied || ProxyBlockFactory.resolveClientRenderLayer(defId) == ProxyBlockFactory.RENDER_SOLID) {
+            appliedRenderLayerDefs.add(Integer.valueOf(defId));
+        }
+        return applied;
+    }
+
     private synchronized void applyClientRenderLayersIfNeeded(ClassLoader cl) {
-        if (renderLayersApplied || blockRenderLayers.isEmpty() || runtime.isDedicatedServer()) {
+        if (runtime.isDedicatedServer() || registeredBlocksByDef.isEmpty()) {
             return;
         }
         ClassLoader use = cl != null ? cl : resolveGameClassLoader();
@@ -4833,42 +5120,32 @@ public final class MinecraftAdapter21
         if (use == null || sym == null) {
             return;
         }
-        try {
-            Object rawMap = readStaticField(use, sym, "net/minecraft/client/renderer/ItemBlockRenderTypes", "TYPE_BY_BLOCK");
-            if (!(rawMap instanceof Map<?, ?>)) {
-                return;
+        if (!renderLayersApplied) {
+            boolean hasNonSolid = hasNonSolidRegisteredBlock21();
+            int applied = ProxyBlockFactory.applyAllClientRenderLayers(
+                registeredBlocksByDef, HostAbi.MC_1_21_1, sym, use, diag);
+            if (!hasNonSolid || applied > 0) {
+                renderLayersApplied = true;
+                appliedRenderLayerDefs.addAll(registeredBlocksByDef.keySet());
             }
-            String rtCls = "net/minecraft/client/renderer/RenderType";
-            MethodHandle mCut = bindMethod(use, sym, rtCls, "cutout", "()L" + rtCls + ";", true);
-            MethodHandle mTrans = bindMethod(use, sym, rtCls, "translucent", "()L" + rtCls + ";", true);
-            if (mCut == null && mTrans == null) {
-                return;
-            }
-            Map<Object, Object> map = (Map<Object, Object>) rawMap;
-            Object cut = null;
-            Object trans = null;
-            synchronized (blockRenderLayers) {
-                for (Map.Entry<Object, Integer> e : blockRenderLayers.entrySet()) {
-                    if (e.getValue().intValue() == RENDER_TRANSLUCENT && mTrans != null) {
-                        if (trans == null) {
-                            trans = mTrans.invoke();
-                        }
-                        map.put(e.getKey(), trans);
-                    } else if (mCut != null) {
-                        if (cut == null) {
-                            cut = mCut.invoke();
-                        }
-                        map.put(e.getKey(), cut);
-                    }
-                }
-            }
-            renderLayersApplied = true;
-        } catch (Throwable t) {
-            if (t instanceof VirtualMachineError) {
-                throw (VirtualMachineError) t;
-            }
-            logOnceInfo("MC21_RENDER_LAYER_ERR", "ItemBlockRenderTypes registration skipped: " + t.getMessage());
+            return;
         }
+        for (Map.Entry<Integer, Object> e : registeredBlocksByDef.entrySet()) {
+            Integer defId = e.getKey();
+            Object blk = e.getValue();
+            if (defId != null && blk != null && !appliedRenderLayerDefs.contains(defId)) {
+                applyClientRenderLayer(blk, defId.intValue(), use);
+            }
+        }
+    }
+
+    private boolean hasNonSolidRegisteredBlock21() {
+        for (Integer defId : registeredBlocksByDef.keySet()) {
+            if (defId != null && ProxyBlockFactory.resolveClientRenderLayer(defId.intValue()) != ProxyBlockFactory.RENDER_SOLID) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private Map<?, ?> resolveItemByBlockMap(ClassLoader cl, SymbolTable sym, Class<?> itmCls) {
@@ -7171,6 +7448,11 @@ public final class MinecraftAdapter21
         final MethodHandle mMenuGetCarried;
         final MethodHandle mMenuSetCarried;
         final MethodHandle mMenuBroadcast;
+        final MethodHandle mMenuStillValid;
+        final MethodHandle mPktCustomPayload;
+        final MethodHandle mCustomPayloadType;
+        final MethodHandle mCustomPayloadTypeId;
+        final MethodHandle mDiscardedPayloadData;
         final MethodHandle gStackEmpty;
         final MethodHandle cItemStack;
         final MethodHandle mStackEmpty;
@@ -7559,6 +7841,19 @@ public final class MinecraftAdapter21
             mMenuSetCarried = a.bindMethod(cl, s, MOJANG_ABSTRACT_MENU, "setCarried",
                 "(L" + Mc21PatchPlan.MOJANG_ITEM_STACK + ";)V", false);
             mMenuBroadcast = a.bindMethod(cl, s, MOJANG_ABSTRACT_MENU, "broadcastChanges", "()V", false);
+            mMenuStillValid = a.bindMethod(cl, s, MOJANG_ABSTRACT_MENU, "stillValid",
+                "(L" + MOJANG_PLAYER + ";)Z", false);
+            String clsCpp = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
+            mPktCustomPayload = a.bindMethod(cl, s,
+                "net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket", "payload",
+                "()L" + clsCpp + ";", false);
+            mCustomPayloadType = a.bindMethod(cl, s, clsCpp, "type", "()L" + clsCpp + "$Type;", false);
+            mCustomPayloadTypeId = a.bindMethod(cl, s, clsCpp + "$Type", "id",
+                "()L" + MOJANG_RESOURCE_LOCATION + ";", false);
+            MethodHandle discData = a.bindMethod(cl, s,
+                "net/minecraft/network/protocol/common/custom/DiscardedPayload", "data",
+                "()[B", false);
+            mDiscardedPayloadData = discData;
 
             gStackEmpty = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_ITEM_STACK, "EMPTY", true);
             cItemStack = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_ITEM_STACK, "<init>",

@@ -70,6 +70,20 @@ public final class HostCoreRuntime {
     /** Native config key carrying lowercase hex of {@code assets/minecraft/font/default.json}. */
     public static final String CFG_MC_FONT_DEFAULT_JSON_HEX = "ui.mc_font_default_json_hex";
 
+    /** Native config key carrying lowercase hex of {@code assets/minecraft/font/include/default.json}. */
+    public static final String CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX = "ui.mc_font_include_default_json_hex";
+
+    /** Native config key toggling server-side JEI cheat/utility actions (fail-closed {@code false}). */
+    public static final String CFG_JEI_CHEAT_MODE = "jei.cheat_mode";
+
+    /** Canonical XXH64 channel hash for {@link VanillaJeiTransferBridge#RECIPE_TRANSFER_CHANNEL}. */
+    public static final long CHANNEL_HASH_RECIPE_TRANSFER =
+        Xxh64.hash(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+
+    /** Canonical XXH64 channel hash for {@link VanillaJeiTransferBridge#UTILITY_CHANNEL}. */
+    public static final long CHANNEL_HASH_JEI_UTILITY =
+        Xxh64.hash(VanillaJeiTransferBridge.UTILITY_CHANNEL);
+
     /** Native config key carrying the absolute path of the running {@code minecraft-*.jar}. */
     public static final String CFG_MC_JAR_PATH = "ui.mc_jar_path";
 
@@ -77,6 +91,7 @@ public final class HostCoreRuntime {
     private static final String FONT_ASCII_FULL_PATH = "assets/minecraft/" + FONT_ASCII_REL_PATH;
     private static final String FONT_NONLATIN_REL_PATH = "textures/font/nonlatin_european.png";
     private static final String FONT_DEFAULT_JSON_REL_PATH = "font/default.json";
+    private static final String FONT_INCLUDE_DEFAULT_JSON_REL_PATH = "font/include/default.json";
     private static final String MOJANG_MINECRAFT = "net/minecraft/client/Minecraft";
     private static final String MOJANG_IDENTIFIER = "net/minecraft/resources/Identifier";
     private static final String MOJANG_RESOURCE_LOCATION = "net/minecraft/resources/ResourceLocation";
@@ -218,6 +233,38 @@ public final class HostCoreRuntime {
         boolean onClientCommand(int opcode, int flags, byte[] payload, int offset, int length);
     }
 
+    /** Server-authoritative recipe ingredient list and grid dimensions for a vanilla JEI transfer. */
+    public static final class ResolvedJeiRecipe {
+        public final VanillaJeiTransferBridge.RecipeSlot[] slots;
+        public final int width;
+        public final int height;
+
+        public ResolvedJeiRecipe(VanillaJeiTransferBridge.RecipeSlot[] slots, int width, int height) {
+            this.slots = slots != null ? slots.clone() : new VanillaJeiTransferBridge.RecipeSlot[0];
+            this.width = width;
+            this.height = height;
+        }
+    }
+
+    /** Resolves a server-authoritative recipe for a vanilla JEI {@code [+]} transfer request. */
+    public interface JeiRecipeResolver {
+        ResolvedJeiRecipe resolveRecipe(
+            int recipeId,
+            long categoryHash,
+            VanillaJeiTransferBridge.VanillaMenuLayout layout
+        );
+    }
+
+    /** Handles decoded JEI custom-payload bytes routed from {@code PacketArena} C2S on the server thread. */
+    public interface JeiPayloadHandler {
+        boolean onJeiPayload(long senderPlayerId, String channel, byte[] payload, int off, int len);
+    }
+
+    /** Host-side transport delivering server-to-client custom payloads to a connected player. */
+    public interface NetS2cSender {
+        boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len);
+    }
+
     private final NativeBackend backend;
     private final Path gameDir;
     private final int mcVersion;
@@ -229,7 +276,11 @@ public final class HostCoreRuntime {
     private final long cmdRingCap;
     private final long diagRingCap;
     private volatile OffHeapRegion hostFrame;
+    private final Object ringRebindLock = new Object();
     private volatile DualSpscRing.DualDomainRings rings;
+    private final Object packetArenaLock = new Object();
+    private volatile OffHeapRegion packetArena;
+    private volatile boolean pendingS2cNotify;
     private final Object queryLock = new Object();
     private volatile OffHeapRegion queryBuf;
     private volatile boolean offHeapAddressesReady;
@@ -250,6 +301,11 @@ public final class HostCoreRuntime {
     private volatile int gbufferDepthTex1;
     private volatile NativeShaderBridge nativeShaderBridge;
     private long lastNativeShaderSyncFrame = Long.MIN_VALUE;
+    private volatile Thread shaderRenderThread;
+    private volatile boolean pendingShaderDisable;
+    private volatile boolean pendingShaderDisableResetGl;
+    private volatile boolean pendingShaderDisableClearFrame;
+    private volatile boolean worldGbufferDispatchedThisFrame;
     private volatile Runnable shaderDisableListener;
     private volatile ShadowPass121Hook shadowPass121Hook;
     private final SoundCommandQueue soundQueue;
@@ -307,6 +363,7 @@ public final class HostCoreRuntime {
     private volatile boolean schemaHashVerified;
     private volatile boolean vesselReloadActive;
     private volatile boolean vesselSysPropsApplied;
+    private volatile boolean vesselSuiteOwned;
     private volatile boolean bridgeInstalled;
     private volatile long clientTickCount;
     private volatile long serverTickCount;
@@ -333,6 +390,8 @@ public final class HostCoreRuntime {
     private long lastNonlatinFontHash;
     private boolean hasDefaultFontJsonHash;
     private long lastDefaultFontJsonHash;
+    private boolean hasIncludeDefaultFontJsonHash;
+    private long lastIncludeDefaultFontJsonHash;
     private String lastMcJarPathSent;
     private final Object vcatPublishLock = new Object();
     private boolean hasPublishedVcat;
@@ -342,6 +401,14 @@ public final class HostCoreRuntime {
     private volatile VanillaPortBusBridge portBusBridge;
     private volatile SymbolTable portBusBoundSymbols;
     private volatile ClassLoader portBusBoundLoader;
+    private final Object jeiHandlesLock = new Object();
+    private volatile VanillaJeiTransferBridge.ReflectiveHandles jeiTransferHandles;
+    private volatile SymbolTable jeiHandlesBoundSymbols;
+    private volatile ClassLoader jeiHandlesBoundLoader;
+    private volatile JeiRecipeResolver jeiRecipeResolver;
+    private volatile JeiPayloadHandler jeiPayloadHandler;
+    private volatile NetS2cSender netS2cSender;
+    private volatile boolean jeiCheatEnabled;
 
     private volatile int activeScreenPlayer;
     private volatile int activeScreenId;
@@ -383,7 +450,7 @@ public final class HostCoreRuntime {
             int hi = (int) (blockPos64 >>> 32);
             int payload = WorldEventGate.packStatePayload(defId, stateMeta);
             encodeEventRecord(serverEventScratch, 0, eventKind, mods, lo, hi, payload);
-            if (!rings.serverEvent.tryPush(serverEventScratch, 0, serverEventScratch.length)) {
+            if (!tryPushEventRing(false, serverEventScratch, 0, serverEventScratch.length)) {
                 diagRing.warn(
                     "SERVER_EVENT_RING_FULL",
                     "Dropped server event kind=" + eventKind + " pos64=0x" + Long.toHexString(blockPos64)
@@ -613,6 +680,46 @@ public final class HostCoreRuntime {
         this.clientCommandListener = listener;
     }
 
+    /** Sets the server-authoritative recipe resolver for vanilla JEI transfers. */
+    public void setJeiRecipeResolver(JeiRecipeResolver resolver) {
+        this.jeiRecipeResolver = resolver;
+    }
+
+    /** Returns the installed vanilla JEI recipe resolver, or {@code null} when unset. */
+    public JeiRecipeResolver jeiRecipeResolver() {
+        return jeiRecipeResolver;
+    }
+
+    /** Sets the server-thread handler invoked for inbound JEI payloads in {@code PacketArena}. */
+    public void setJeiPayloadHandler(JeiPayloadHandler handler) {
+        this.jeiPayloadHandler = handler;
+    }
+
+    /** Returns the installed JEI payload handler, or {@code null} when unset. */
+    public JeiPayloadHandler jeiPayloadHandler() {
+        return jeiPayloadHandler;
+    }
+
+    /** Sets the host-side S2C transport for custom-payload responses (for example 48 B JEI results). */
+    public void setNetS2cSender(NetS2cSender sender) {
+        this.netS2cSender = sender;
+    }
+
+    /** Returns the installed host-side S2C transport, or {@code null} when unset. */
+    public NetS2cSender netS2cSender() {
+        return netS2cSender;
+    }
+
+    /** Enables or disables server-side JEI utility/cheat actions (defaults to {@code false}). */
+    public void setJeiCheatEnabled(boolean enabled) {
+        this.jeiCheatEnabled = enabled;
+    }
+
+    /** Returns {@code true} when server-side JEI utility/cheat mode is enabled. */
+    public boolean isJeiCheatEnabled() {
+        return jeiCheatEnabled;
+    }
+
     /** Sets the sound player invoked when draining {@link SoundCommandQueue} on client ticks. */
     public void setSoundPlayer(SoundCommandQueue.SoundPlayer player) {
         SoundCommandQueue.MinecraftSoundDispatcher toShutdown = null;
@@ -728,11 +835,42 @@ public final class HostCoreRuntime {
                 backend, eventRingCap, cmdRingCap, diagRingCap
             );
             if (!hasZeroRingAddress(freshRings)) {
-                this.rings = freshRings;
-                curRings = freshRings;
-                reboundAny = true;
+                synchronized (ringRebindLock) {
+                    DualSpscRing.DualDomainRings oldRings = this.rings;
+                    if (hasZeroRingAddress(oldRings)) {
+                        migrateRingRecords(oldRings.clientEvent, freshRings.clientEvent);
+                        migrateRingRecords(oldRings.serverEvent, freshRings.serverEvent);
+                        migrateRingRecords(oldRings.clientCmd, freshRings.clientCmd);
+                        migrateRingRecords(oldRings.serverCmd, freshRings.serverCmd);
+                        migrateRingRecords(oldRings.diag, freshRings.diag);
+                        this.rings = freshRings;
+                        curRings = freshRings;
+                        reboundAny = true;
+                    } else {
+                        curRings = oldRings;
+                    }
+                }
             } else {
                 allNonZero = false;
+            }
+        }
+
+        synchronized (packetArenaLock) {
+            OffHeapRegion curArena = this.packetArena;
+            if (curArena != null && curArena.address() == 0L) {
+                OffHeapRegion freshArena = backend.allocAligned(HostAbi.PACKET_ARENA_BYTES, HostAbi.ALIGNMENT);
+                if (freshArena.address() != 0L) {
+                    byte[] copy = new byte[(int) HostAbi.PACKET_ARENA_BYTES];
+                    curArena.getBytes(0L, copy, 0, copy.length);
+                    freshArena.putBytes(0L, copy, 0, copy.length);
+                    this.packetArena = freshArena;
+                    reboundAny = true;
+                } else {
+                    allNonZero = false;
+                }
+            }
+            if (reboundAny) {
+                curFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, packetArenaAddress());
             }
         }
 
@@ -769,6 +907,54 @@ public final class HostCoreRuntime {
             offHeapAddressesReady = true;
         } else {
             offHeapRebindFailed = true;
+        }
+    }
+
+    private void migrateRingRecords(DualSpscRing src, DualSpscRing dst) {
+        if (src == null || dst == null || src == dst) {
+            return;
+        }
+        long srcDropped = src.dropped();
+        byte[] scratch = null;
+        int migrated = 0;
+        try {
+            while (src.usedBytes() > 0L) {
+                int len = src.peekLength();
+                if (len < 0) {
+                    break;
+                }
+                if (scratch == null || scratch.length < len) {
+                    scratch = new byte[Math.max(len, 64)];
+                }
+                int got = src.tryPop(scratch, 0, len);
+                if (got != len) {
+                    break;
+                }
+                if (dst.tryPush(scratch, 0, len)) {
+                    migrated++;
+                } else {
+                    srcDropped++;
+                }
+            }
+        } catch (IllegalStateException e) {
+            diagRing.warn("RING_MIGRATE_CORRUPT", "Stopped migrating pre-bind ring after corrupt record: " + e.getMessage());
+        }
+        if (srcDropped > 0L) {
+            dst.region().storeLongRelease(DualSpscRing.RING_OFF_DROPPED, dst.dropped() + srcDropped);
+        }
+        if (migrated > 0) {
+            diagRing.info("RING_MIGRATED", "Migrated " + migrated + " pre-bind ring record(s) after native bind");
+        }
+    }
+
+    private boolean tryPushEventRing(boolean client, byte[] buf, int off, int len) {
+        if (offHeapAddressesReady || offHeapRebindFailed) {
+            DualSpscRing.DualDomainRings cur = this.rings;
+            return (client ? cur.clientEvent : cur.serverEvent).tryPush(buf, off, len);
+        }
+        synchronized (ringRebindLock) {
+            DualSpscRing.DualDomainRings cur = this.rings;
+            return (client ? cur.clientEvent : cur.serverEvent).tryPush(buf, off, len);
         }
     }
 
@@ -900,6 +1086,7 @@ public final class HostCoreRuntime {
         verifyNativeAbi();
         composeHostFlagsAndCaps();
         rings.bindToHostFrame(hostFrame);
+        ensurePacketArena();
         synchronized (chunkIngestLock) {
             hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, chunkIngestRingAddress());
         }
@@ -918,7 +1105,24 @@ public final class HostCoreRuntime {
         this.lastInitGlLoaderAddr = glLoaderAddr;
         if (!vesselSysPropsApplied) {
             vesselSysPropsApplied = true;
-            VesselConfigBridge.applySystemProperties();
+            boolean suiteInitialized = false;
+            try {
+                VesselSuite suite = VesselSuite.getInstance();
+                if (suite != null && !suite.isInitialized()) {
+                    suiteInitialized = suite.initialize(mcVersion, false);
+                    if (suiteInitialized) {
+                        vesselSuiteOwned = true;
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.warn("VESSEL_SUITE_INIT_FAIL", "VesselSuite.initialize failed: " + t);
+            }
+            if (!suiteInitialized) {
+                VesselConfigBridge.applySystemProperties();
+            }
         }
         initialized = true;
         if (!hasContentDefs) {
@@ -1023,8 +1227,11 @@ public final class HostCoreRuntime {
     public int setConfig(long flags, String key, String value) {
         Objects.requireNonNull(key, "key");
         String safeVal = value != null ? value : "";
+        if (CFG_JEI_CHEAT_MODE.equals(key)) {
+            this.jeiCheatEnabled = parseBoolConfig(safeVal);
+        }
         boolean isVessel = key.startsWith(VesselConfigBridge.PREFIX);
-        boolean vesselApplied = isVessel && VesselConfigBridge.applyConfig(key, safeVal);
+        boolean vesselApplied = isVessel && applyVesselConfigSafely(key, safeVal);
         if (!backend.isBound()) {
             return (isVessel && vesselApplied) ? 0 : -1;
         }
@@ -1036,8 +1243,11 @@ public final class HostCoreRuntime {
     }
 
     private boolean sendConfig(long flags, String key, String val) {
+        if (CFG_JEI_CHEAT_MODE.equals(key)) {
+            this.jeiCheatEnabled = parseBoolConfig(val);
+        }
         if (key != null && key.startsWith(VesselConfigBridge.PREFIX)) {
-            VesselConfigBridge.applyConfig(key, val);
+            applyVesselConfigSafely(key, val);
         }
         int rc = backend.setConfig(flags, key, val);
         if (rc < 0) {
@@ -1046,6 +1256,29 @@ public final class HostCoreRuntime {
         }
         forwardedConfigKeys.add(key);
         return true;
+    }
+
+    private boolean applyVesselConfigSafely(String key, String value) {
+        try {
+            VesselSuite suite = VesselSuite.getInstance();
+            if (suite != null) {
+                return suite.applyConfig(key, value);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diagRing.warn("VESSEL_SUITE_CONFIG_FAIL", "VesselSuite.applyConfig failed for key='" + key + "': " + t);
+        }
+        return VesselConfigBridge.applyConfig(key, value);
+    }
+
+    private static boolean parseBoolConfig(String value) {
+        if (value == null) {
+            return false;
+        }
+        String trimmed = value.trim();
+        return "true".equalsIgnoreCase(trimmed) || "1".equals(trimmed);
     }
 
     /** Returns an immutable list of config keys successfully forwarded via {@link #forwardSystemProperties}. */
@@ -1172,7 +1405,11 @@ public final class HostCoreRuntime {
      * packs override vanilla fonts), then falls back to {@code loader}, the system
      * {@link ClassLoader}, and {@code mcJarPath}. Deduplicates uploads by content {@link Xxh64}.
      *
-     * @return number of config entries uploaded on this call
+     * <p>When {@code default.json} references {@code minecraft:include/default} or
+     * {@code minecraft:include/space}, also streams {@code assets/minecraft/font/include/default.json}
+     * additively before {@code default.json} without altering the returned count.
+     *
+     * @return number of primary config entries uploaded on this call
      */
     public int streamMinecraftFonts(ClassLoader loader, Object resourceManager, Path mcJarPath) {
         return streamMinecraftFontsInternal(loader, resourceManager, mcJarPath, shouldLogMissingAsciiFont(null));
@@ -1274,6 +1511,35 @@ public final class HostCoreRuntime {
                 loader, resourceManager, resolvedJar, FONT_DEFAULT_JSON_REL_PATH, MAX_FONT_JSON_BYTES
             );
             if (defJson != null) {
+                if (referencesIncludeDefaultOrSpace(defJson)) {
+                    byte[] incJson = readMinecraftAsset(
+                        loader, resourceManager, resolvedJar, FONT_INCLUDE_DEFAULT_JSON_REL_PATH, MAX_FONT_JSON_BYTES
+                    );
+                    if (incJson != null) {
+                        long ih = Xxh64.hash(incJson, 0, incJson.length, 0L);
+                        if (!hasIncludeDefaultFontJsonHash || ih != lastIncludeDefaultFontJsonHash) {
+                            int rc = backend.setConfig(0L, CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX, toLowerHex(incJson));
+                            if (rc == 0) {
+                                lastIncludeDefaultFontJsonHash = ih;
+                                hasIncludeDefaultFontJsonHash = true;
+                            } else if (rc < 0) {
+                                diagRing.warn(
+                                    "MC_FONT_CONFIG_REJECTED",
+                                    "setConfig rejected key='" + CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX
+                                        + "' len=" + incJson.length + " rc=" + rc
+                                );
+                            }
+                        }
+                    } else if (hasIncludeDefaultFontJsonHash) {
+                        hasIncludeDefaultFontJsonHash = false;
+                        lastIncludeDefaultFontJsonHash = 0L;
+                        clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
+                    }
+                } else if (hasIncludeDefaultFontJsonHash) {
+                    hasIncludeDefaultFontJsonHash = false;
+                    lastIncludeDefaultFontJsonHash = 0L;
+                    clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
+                }
                 long h = Xxh64.hash(defJson, 0, defJson.length, 0L);
                 if (!hasDefaultFontJsonHash || h != lastDefaultFontJsonHash) {
                     int rc = backend.setConfig(0L, CFG_MC_FONT_DEFAULT_JSON_HEX, toLowerHex(defJson));
@@ -1288,17 +1554,24 @@ public final class HostCoreRuntime {
                         );
                     }
                 }
-            } else if (hasDefaultFontJsonHash) {
-                hasDefaultFontJsonHash = false;
-                lastDefaultFontJsonHash = 0L;
-                if (clearFontConfigKey(CFG_MC_FONT_DEFAULT_JSON_HEX)) {
-                    sent++;
+            } else {
+                if (hasIncludeDefaultFontJsonHash) {
+                    hasIncludeDefaultFontJsonHash = false;
+                    lastIncludeDefaultFontJsonHash = 0L;
+                    clearFontConfigKey(CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
                 }
-                diagRing.warn(
-                    "MC_FONT_MISSING",
-                    "Previously loaded assets/minecraft/" + FONT_DEFAULT_JSON_REL_PATH
-                        + " is now missing; cleared stale font hash and config"
-                );
+                if (hasDefaultFontJsonHash) {
+                    hasDefaultFontJsonHash = false;
+                    lastDefaultFontJsonHash = 0L;
+                    if (clearFontConfigKey(CFG_MC_FONT_DEFAULT_JSON_HEX)) {
+                        sent++;
+                    }
+                    diagRing.warn(
+                        "MC_FONT_MISSING",
+                        "Previously loaded assets/minecraft/" + FONT_DEFAULT_JSON_REL_PATH
+                            + " is now missing; cleared stale font hash and config"
+                    );
+                }
             }
 
             if (resolvedJar != null && Files.isRegularFile(resolvedJar)) {
@@ -1318,6 +1591,14 @@ public final class HostCoreRuntime {
             }
             return sent;
         }
+    }
+
+    private static boolean referencesIncludeDefaultOrSpace(byte[] defJson) {
+        String text = new String(defJson, StandardCharsets.UTF_8);
+        return text.indexOf("\"minecraft:include/default\"") >= 0
+            || text.indexOf("\"include/default\"") >= 0
+            || text.indexOf("\"minecraft:include/space\"") >= 0
+            || text.indexOf("\"include/space\"") >= 0;
     }
 
     private boolean clearFontConfigKey(String key) {
@@ -2480,6 +2761,10 @@ public final class HostCoreRuntime {
             }
             syncHooksMask();
         }
+        if (pendingS2cNotify) {
+            pendingS2cNotify = false;
+            dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
+        }
         drainClientCommands();
         drainSoundQueueIfPlayerAttached(mc);
         drainNativeDiag();
@@ -2501,6 +2786,7 @@ public final class HostCoreRuntime {
         hostFrame.putLong(HostAbi.HF_SERVER_TICK, tick);
         int out = dispatchIfActive(HostAbi.HOOK_SERVER_TICK);
         drainServerCommands();
+        drainJeiC2sPackets();
         if (dedicatedServer) {
             drainNativeDiag();
         }
@@ -2531,6 +2817,10 @@ public final class HostCoreRuntime {
         flushRenderToHostFrame();
         int out = dispatchClientHookWithDimension(HostAbi.HOOK_FRAME_BEGIN);
         syncClientOutputs(out);
+        if (pendingS2cNotify) {
+            pendingS2cNotify = false;
+            dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
+        }
         drainClientCommands();
         drainSoundQueueIfPlayerAttached(mc);
         return out;
@@ -2758,7 +3048,22 @@ public final class HostCoreRuntime {
         startupDeduplicator.endReload();
         vesselReloadActive = false;
         BridgeAdapter.endVesselReload();
-        VesselPatchHooks.onResourceReload();
+        boolean suiteReloaded = false;
+        try {
+            VesselSuite suite = VesselSuite.getInstance();
+            if (suite != null && suite.isInitialized()) {
+                suite.onResourceReload();
+                suiteReloaded = true;
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diagRing.warn("VESSEL_SUITE_RELOAD_FAIL", "VesselSuite.onResourceReload failed: " + t);
+        }
+        if (!suiteReloaded) {
+            VesselPatchHooks.onResourceReload();
+        }
         SoundCommandQueue.MinecraftSoundDispatcher dispatcher = ownedDefaultSoundDispatcher;
         if (dispatcher != null) {
             dispatcher.indexVirtualPack(virtualPack);
@@ -2779,6 +3084,32 @@ public final class HostCoreRuntime {
         endResourceReload();
     }
 
+    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that the current dimension unloaded. */
+    public void onWorldUnload() {
+        OffHeapRegion frame = this.hostFrame;
+        onWorldUnload(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0);
+    }
+
+    /** Notifies {@link VesselSuite} (or {@link VesselPatchHooks} when uninitialized) that dimension {@code dim} unloaded. */
+    public void onWorldUnload(int dim) {
+        boolean suiteNotified = false;
+        try {
+            VesselSuite suite = VesselSuite.getInstance();
+            if (suite != null && suite.isInitialized()) {
+                suite.onWorldUnload(dim);
+                suiteNotified = true;
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diagRing.warn("VESSEL_SUITE_WORLD_UNLOAD_FAIL", "VesselSuite.onWorldUnload failed: " + t);
+        }
+        if (!suiteNotified) {
+            VesselPatchHooks.onWorldUnload(dim);
+        }
+    }
+
     /** Shuts down the runtime cleanly (idempotent). */
     public synchronized void shutdown() {
         if (shutdownDone) {
@@ -2791,15 +3122,45 @@ public final class HostCoreRuntime {
             this.nativeShaderBridge = null;
         }
         this.lastNativeShaderSyncFrame = Long.MIN_VALUE;
-        this.shaderDisableListener = null;
+        if (!this.pendingShaderDisable) {
+            this.shaderDisableListener = null;
+        }
         this.shadowPass121Hook = null;
         startupDeduplicator.endReload();
         if (vesselReloadActive) {
             vesselReloadActive = false;
             BridgeAdapter.endVesselReload();
         }
-        VesselPatchHooks.onShutdown();
+        boolean suiteShutDown = false;
+        boolean ownsSuite = this.vesselSuiteOwned;
+        this.vesselSuiteOwned = false;
+        if (ownsSuite || initialized) {
+            try {
+                VesselSuite suite = VesselSuite.getInstance();
+                if (suite != null && suite.isInitialized()) {
+                    suite.shutdown();
+                    suiteShutDown = true;
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.warn("VESSEL_SUITE_SHUTDOWN_FAIL", "VesselSuite.shutdown failed: " + t);
+            }
+        }
+        if (!suiteShutDown) {
+            VesselPatchHooks.onShutdown();
+        }
         virtualPack.clear();
+        synchronized (packetArenaLock) {
+            hostFrame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, 0L);
+            if (packetArena != null) {
+                packetArena.fillZero(HostAbi.PACKET_C2S_OFF, HostAbi.RING_DATA_OFF);
+                packetArena.fillZero(HostAbi.PACKET_S2C_OFF, HostAbi.RING_DATA_OFF);
+                packetArena = null;
+            }
+            pendingS2cNotify = false;
+        }
         synchronized (chunkIngestLock) {
             hostFrame.storeLongRelease(HostAbi.HF_MAIN_CHUNK_BUF_ADDR, 0L);
             if (chunkIngestRing != null) {
@@ -2836,6 +3197,8 @@ public final class HostCoreRuntime {
             lastNonlatinFontHash = 0L;
             hasDefaultFontJsonHash = false;
             lastDefaultFontJsonHash = 0L;
+            hasIncludeDefaultFontJsonHash = false;
+            lastIncludeDefaultFontJsonHash = 0L;
             lastMcJarPathSent = null;
         }
         synchronized (vcatPublishLock) {
@@ -2847,6 +3210,11 @@ public final class HostCoreRuntime {
             portBusBridge = null;
             portBusBoundSymbols = null;
             portBusBoundLoader = null;
+        }
+        synchronized (jeiHandlesLock) {
+            jeiTransferHandles = null;
+            jeiHandlesBoundSymbols = null;
+            jeiHandlesBoundLoader = null;
         }
         SoundCommandQueue.MinecraftSoundDispatcher extraOwned;
         synchronized (soundPlayerLock) {
@@ -2882,6 +3250,9 @@ public final class HostCoreRuntime {
         if (!initialized) {
             return 0;
         }
+        if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
+            worldGbufferDispatchedThisFrame = true;
+        }
         int out = backend.dispatch(hostFrame.address(), hookBit);
         if (out < 0) {
             int trap = backend.lastTrap();
@@ -2911,7 +3282,7 @@ public final class HostCoreRuntime {
     public boolean pushClientEvent(int kind, int mods, int a, int b, int c) {
         byte[] rec = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
         encodeEventRecord(rec, 0, kind, mods, a, b, c);
-        if (!rings.clientEvent.tryPush(rec, 0, rec.length)) {
+        if (!tryPushEventRing(true, rec, 0, rec.length)) {
             diagRing.warn("CLIENT_EVENT_RING_FULL", "Dropped client event kind=" + kind);
             return false;
         }
@@ -2924,7 +3295,7 @@ public final class HostCoreRuntime {
             diagRing.warn("CLIENT_EVENT_BAD_LEN", "Expected 16-byte EventRecord, got " + len);
             return false;
         }
-        if (!rings.clientEvent.tryPush(record, off, len)) {
+        if (!tryPushEventRing(true, record, off, len)) {
             diagRing.warn("CLIENT_EVENT_RING_FULL", "Dropped client event record");
             return false;
         }
@@ -3012,6 +3383,14 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_PORT_MIRROR_SYNC:
                     handlePortMirrorSyncCommand(flags, buf, payloadOff, payloadLen);
                     break;
+                case HostAbi.CMD_NET_SEND: {
+                    int drained = drainJeiC2sPackets();
+                    ServerCommandListener netListener = serverCommandListener;
+                    if (netListener != null && drained == 0) {
+                        netListener.onServerCommand(opcode, flags, buf, payloadOff, payloadLen);
+                    }
+                    break;
+                }
                 case HostAbi.CMD_SOUND:
                 case HostAbi.CMD_PLAY_SOUND_OGG:
                     diagRing.warn(
@@ -3196,6 +3575,13 @@ public final class HostCoreRuntime {
                 case HostAbi.CMD_OPEN_SCREEN:
                     handleOpenScreenCommand(flags, buf, payloadOff, payloadLen);
                     break;
+                case HostAbi.CMD_NET_SEND: {
+                    ClientCommandListener netListener = clientCommandListener;
+                    if (netListener != null) {
+                        netListener.onClientCommand(opcode, flags, buf, payloadOff, payloadLen);
+                    }
+                    break;
+                }
                 case HostAbi.CMD_SET_PLAYER_SLOT:
                 case HostAbi.CMD_SET_CARRIED:
                 case HostAbi.CMD_DROP_ITEM:
@@ -3533,7 +3919,7 @@ public final class HostCoreRuntime {
 
     private void publishBridgeAddresses() {
         if (bridgeInstalled) {
-            BridgeAdapter.publishAddresses(hostFrame.address(), rings, activeHooksMask);
+            BridgeAdapter.publishAddresses(hostFrame.address(), rings, packetArenaAddress(), activeHooksMask);
         }
     }
 
@@ -3581,6 +3967,9 @@ public final class HostCoreRuntime {
             disableGbufferBridgeLocked(false, !shutdownDone);
             return;
         }
+        this.pendingShaderDisable = false;
+        this.pendingShaderDisableResetGl = false;
+        this.pendingShaderDisableClearFrame = false;
         gbufferGl.ensureBound(this.lastClientInstance);
         int resolvedGbufferFbo = Math.max(0, gbufferFbo);
         int resolvedShadowFbo = Math.max(0, shadowFbo);
@@ -3650,6 +4039,9 @@ public final class HostCoreRuntime {
         if (shutdownDone) {
             return;
         }
+        if (this.pendingShaderDisable && !gbufferBridge.isInFrame()) {
+            finishPendingShaderDisableIfNeeded();
+        }
         NativeShaderBridge nsb = null;
         boolean syncThisCall = false;
         if (!gbufferBridge.isInFrame() && canSyncNativeShaderState()) {
@@ -3696,14 +4088,21 @@ public final class HostCoreRuntime {
         if (!gbufferGl.isBoundFor(mc)) {
             gbufferGl.ensureBound(mc);
         }
-        if (dtSec > 0.0f) {
-            gbufferBridge.beginFrame(dtSec);
-        } else {
-            gbufferBridge.beginFrame();
-        }
-        if (syncThisCall && nsb != null && !shutdownDone && gbufferBridge.isEnabled()) {
-            synchronized (this) {
-                if (!shutdownDone && this.nativeShaderBridge == nsb && gbufferBridge.isEnabled()) {
+        synchronized (this) {
+            if (shutdownDone || !gbufferBridge.isEnabled() || this.pendingShaderDisable) {
+                BridgeAdapter.setSuppressVanillaClouds(
+                    !shutdownDone && curNsb != null && curNsb.shouldSuppressVanillaClouds());
+                return;
+            }
+            this.shaderRenderThread = Thread.currentThread();
+            this.worldGbufferDispatchedThisFrame = false;
+            if (dtSec > 0.0f) {
+                gbufferBridge.beginFrame(dtSec);
+            } else {
+                gbufferBridge.beginFrame();
+            }
+            if (syncThisCall && nsb != null && !shutdownDone && gbufferBridge.isEnabled()) {
+                if (this.nativeShaderBridge == nsb) {
                     nsb.pushUniforms(this);
                 }
             }
@@ -3712,15 +4111,41 @@ public final class HostCoreRuntime {
 
     /** Ends the active shader-wrapped frame on {@link ShaderGbufferBridge}. Fast no-op when disabled. */
     public void onShaderFrameEnd() {
-        if (!gbufferBridge.isEnabled()) {
+        if (!gbufferBridge.isEnabled() && !gbufferBridge.isInFrame() && !this.pendingShaderDisable) {
             return;
         }
-        gbufferBridge.endFrame();
+        this.worldGbufferDispatchedThisFrame = false;
+        try {
+            if (gbufferBridge.isInFrame()) {
+                gbufferBridge.endFrame();
+            }
+        } finally {
+            if (this.pendingShaderDisable) {
+                finishPendingShaderDisableIfNeeded();
+            } else {
+                this.shaderRenderThread = null;
+            }
+        }
+    }
+
+    private void finishPendingShaderDisableIfNeeded() {
+        synchronized (this) {
+            if (!this.pendingShaderDisable) {
+                return;
+            }
+            boolean rg = this.pendingShaderDisableResetGl;
+            boolean cf = this.pendingShaderDisableClearFrame;
+            this.pendingShaderDisable = false;
+            this.pendingShaderDisableResetGl = false;
+            this.pendingShaderDisableClearFrame = false;
+            disableGbufferBridgeLocked(rg, cf);
+        }
     }
 
     /**
      * Enters {@code stage} on {@link ShaderGbufferBridge}, or exits the active stage when
-     * {@code stage == ShaderGbufferBridge.STAGE_NONE}. Fast no-op when disabled.
+     * {@code stage == ShaderGbufferBridge.STAGE_NONE}. Dispatches {@link HostAbi#HOOK_WORLD_GBUFFER}
+     * once per frame on the first G-buffer geometry stage when active and enabled. Fast no-op when disabled.
      */
     public void onShaderGbufferStage(int stage) {
         if (shutdownDone || !gbufferBridge.isEnabled()) {
@@ -3729,6 +4154,13 @@ public final class HostCoreRuntime {
         if (stage == ShaderGbufferBridge.STAGE_NONE) {
             gbufferBridge.endStage();
         } else {
+            if (!worldGbufferDispatchedThisFrame
+                && stage >= ShaderGbufferBridge.STAGE_GBUFFERS_BASIC
+                && stage <= ShaderGbufferBridge.MAX_STAGE_ID
+                && (activeHooksMask & HostAbi.HOOK_WORLD_GBUFFER) != 0L) {
+                worldGbufferDispatchedThisFrame = true;
+                dispatch(HostAbi.HOOK_WORLD_GBUFFER);
+            }
             gbufferBridge.beginStage(stage);
         }
     }
@@ -3762,6 +4194,30 @@ public final class HostCoreRuntime {
     }
 
     private void disableGbufferBridgeLocked(boolean resetGl, boolean clearFrame) {
+        if (gbufferBridge.isInFrame()) {
+            Thread rtThread = this.shaderRenderThread;
+            if (rtThread != null && rtThread != Thread.currentThread()) {
+                this.pendingShaderDisable = true;
+                this.pendingShaderDisableResetGl = this.pendingShaderDisableResetGl || resetGl;
+                this.pendingShaderDisableClearFrame = this.pendingShaderDisableClearFrame || clearFrame;
+                BridgeAdapter.setSuppressVanillaClouds(false);
+                syncGbufferBridgeListener(false);
+                return;
+            }
+            try {
+                gbufferBridge.endFrame();
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.warn("SHADER_END_FRAME_FAIL", "endFrame before disable threw: " + t);
+            }
+        }
+        this.pendingShaderDisable = false;
+        this.pendingShaderDisableResetGl = false;
+        this.pendingShaderDisableClearFrame = false;
+        this.worldGbufferDispatchedThisFrame = false;
+        this.shaderRenderThread = null;
         gbufferBridge.setEnabled(false);
         gbufferBridge.clearStagePrograms();
         gbufferBridge.releaseGlResources();
@@ -3791,6 +4247,9 @@ public final class HostCoreRuntime {
                 }
                 diagRing.warn("SHADER_DISABLE_LISTENER_FAIL", "Shader disable listener threw: " + t);
             }
+        }
+        if (shutdownDone) {
+            this.shaderDisableListener = null;
         }
     }
 
@@ -4004,6 +4463,517 @@ public final class HostCoreRuntime {
             return created;
         }
     }
+
+    /**
+     * Returns the lazily bound {@link VanillaJeiTransferBridge.ReflectiveHandles} for the active
+     * {@link SymbolTable} and default client {@link ClassLoader} (zero startup/idle cost).
+     */
+    public VanillaJeiTransferBridge.ReflectiveHandles jeiTransferHandles() {
+        return jeiTransferHandles(null);
+    }
+
+    /**
+     * Returns the lazily bound {@link VanillaJeiTransferBridge.ReflectiveHandles} for the active
+     * {@link SymbolTable} and {@code loader}, re-binding whenever either changes.
+     */
+    public VanillaJeiTransferBridge.ReflectiveHandles jeiTransferHandles(ClassLoader loader) {
+        SymbolTable syms = this.symbolTable;
+        ClassLoader cl = loader != null ? loader : resolveClientClassLoader(this.lastClientInstance);
+        if (syms == null || cl == null) {
+            return null;
+        }
+        VanillaJeiTransferBridge.ReflectiveHandles existing = this.jeiTransferHandles;
+        if (existing != null && this.jeiHandlesBoundSymbols == syms && this.jeiHandlesBoundLoader == cl) {
+            return existing;
+        }
+        synchronized (jeiHandlesLock) {
+            syms = this.symbolTable;
+            cl = loader != null ? loader : resolveClientClassLoader(this.lastClientInstance);
+            if (syms == null || cl == null) {
+                return null;
+            }
+            existing = this.jeiTransferHandles;
+            if (existing != null && this.jeiHandlesBoundSymbols == syms && this.jeiHandlesBoundLoader == cl) {
+                return existing;
+            }
+            VanillaJeiTransferBridge.ReflectiveHandles created;
+            try {
+                created = VanillaJeiTransferBridge.ReflectiveHandles.bind(
+                    syms, cl, MethodHandles.publicLookup(), diagRing);
+            } catch (TypeNotPresentException e) {
+                diagRing.warn("JEI_HANDLES_BIND_FAIL", "Missing type binding VanillaJeiTransferBridge: " + e.getMessage());
+                return null;
+            }
+            this.jeiHandlesBoundSymbols = syms;
+            this.jeiHandlesBoundLoader = cl;
+            this.jeiTransferHandles = created;
+            return created;
+        }
+    }
+
+    /** Returns the lazily allocated 256 KiB {@code PacketArena}, or {@code null} after {@link #shutdown()}. */
+    public OffHeapRegion packetArena() {
+        return ensurePacketArena();
+    }
+
+    /** Returns the current native address of {@code PacketArena}, or {@code 0L} when not allocated. */
+    public long packetArenaAddress() {
+        OffHeapRegion arena = this.packetArena;
+        return arena != null ? arena.address() : 0L;
+    }
+
+    private OffHeapRegion ensurePacketArena() {
+        if (shutdownDone) {
+            return null;
+        }
+        OffHeapRegion existing = this.packetArena;
+        if (existing != null) {
+            return existing;
+        }
+        synchronized (packetArenaLock) {
+            if (shutdownDone) {
+                return null;
+            }
+            existing = this.packetArena;
+            if (existing != null) {
+                return existing;
+            }
+            OffHeapRegion created = backend.allocAligned(HostAbi.PACKET_ARENA_BYTES, HostAbi.ALIGNMENT);
+            created.fillZero(HostAbi.PACKET_C2S_OFF, HostAbi.RING_DATA_OFF);
+            created.fillZero(HostAbi.PACKET_S2C_OFF, HostAbi.RING_DATA_OFF);
+            this.packetArena = created;
+            OffHeapRegion frame = this.hostFrame;
+            if (frame != null) {
+                frame.storeLongRelease(HostAbi.HF_PACKET_ARENA_ADDR, created.address());
+            }
+            if (bridgeInstalled) {
+                publishBridgeAddresses();
+            }
+            return created;
+        }
+    }
+
+    /** Delivers a server-to-client custom payload over the installed {@link NetS2cSender} and S2C {@code PacketArena}. */
+    public boolean sendNetS2c(long playerEntityId, String channel, byte[] payload) {
+        if (payload == null) {
+            return false;
+        }
+        return sendNetS2c(playerEntityId, channel, payload, 0, payload.length);
+    }
+
+    /** Delivers a server-to-client custom payload slice over the installed {@link NetS2cSender} and S2C {@code PacketArena}. */
+    public boolean sendNetS2c(long playerEntityId, String channel, byte[] payload, int off, int len) {
+        if (shutdownDone || channel == null || channel.isEmpty() || payload == null) {
+            return false;
+        }
+        if (off < 0 || len < 0 || off > payload.length - len || (long) len > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+            diagRing.warn("NET_S2C_BAD_SLICE", "Rejected S2C slice channel='" + channel + "' len=" + len);
+            return false;
+        }
+        boolean delivered = false;
+        NetS2cSender sender = this.netS2cSender;
+        if (sender != null) {
+            try {
+                delivered = sender.sendS2c(playerEntityId, channel, payload, off, len);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.warn("NET_S2C_SENDER_FAIL", "NetS2cSender threw for channel='" + channel + "': " + t);
+            }
+        }
+        if (!dedicatedServer) {
+            OffHeapRegion arena = ensurePacketArena();
+            if (arena != null) {
+                long chanHash = Xxh64.hash(channel);
+                boolean pushed;
+                synchronized (packetArenaLock) {
+                    pushed = tryPushPacketArena(
+                        arena, HostAbi.PACKET_S2C_OFF, chanHash, (int) playerEntityId, payload, off, len);
+                }
+                if (pushed) {
+                    this.pendingS2cNotify = true;
+                    delivered = true;
+                } else {
+                    diagRing.warn("NET_S2C_RING_FULL", "Dropped S2C packet channel='" + channel + "' len=" + len);
+                }
+            }
+        }
+        return delivered;
+    }
+
+    /** Enqueues a client-to-server custom payload slice into the C2S {@code PacketArena} half-ring. */
+    public boolean pushNetC2s(long senderPlayerId, String channel, byte[] payload, int off, int len) {
+        if (shutdownDone || channel == null || channel.isEmpty() || payload == null) {
+            return false;
+        }
+        if (off < 0 || len < 0 || off > payload.length - len || (long) len > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+            return false;
+        }
+        OffHeapRegion arena = ensurePacketArena();
+        if (arena == null) {
+            return false;
+        }
+        long chanHash = Xxh64.hash(channel);
+        synchronized (packetArenaLock) {
+            return tryPushPacketArena(arena, HostAbi.PACKET_C2S_OFF, chanHash, (int) senderPlayerId, payload, off, len);
+        }
+    }
+
+    /** Pops the head S2C {@code PacketArena} record when its channel matches {@code channel}, or returns {@code null}. */
+    public byte[] popNetS2c(String channel) {
+        if (channel == null || channel.isEmpty()) {
+            return null;
+        }
+        OffHeapRegion arena = this.packetArena;
+        if (arena == null) {
+            return null;
+        }
+        long wantHash = Xxh64.hash(channel);
+        synchronized (packetArenaLock) {
+            return tryPopPacketArena(arena, HostAbi.PACKET_S2C_OFF, wantHash, null);
+        }
+    }
+
+    /**
+     * Drains contiguous head-of-line JEI C2S packets ({@code marrow:recipe_transfer} and
+     * {@code marrow:jei_utility}) from {@code PacketArena} into the installed {@link JeiPayloadHandler}.
+     * Leaves unrelated channels untouched at the head of the queue.
+     */
+    public int drainJeiC2sPackets() {
+        OffHeapRegion arena = this.packetArena;
+        JeiPayloadHandler handler = this.jeiPayloadHandler;
+        if (arena == null || handler == null || shutdownDone) {
+            return 0;
+        }
+        long r = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_READ_OFF);
+        long w = arena.loadLongAcquire(HostAbi.PACKET_C2S_OFF + HostAbi.RING_WRITE_OFF);
+        if (r == w) {
+            return 0;
+        }
+        int drained = 0;
+        long[] meta = new long[2];
+        while (drained < MAX_DRAIN_PER_CALL && !shutdownDone) {
+            byte[] payload = null;
+            String channel = null;
+            long senderId = 0L;
+            synchronized (packetArenaLock) {
+                OffHeapRegion cur = this.packetArena;
+                if (cur == null) {
+                    break;
+                }
+                long headChan = peekPacketArenaChannel(cur, HostAbi.PACKET_C2S_OFF);
+                if (headChan == CHANNEL_HASH_RECIPE_TRANSFER) {
+                    payload = tryPopPacketArena(cur, HostAbi.PACKET_C2S_OFF, CHANNEL_HASH_RECIPE_TRANSFER, meta);
+                    channel = VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL;
+                    senderId = Integer.toUnsignedLong((int) meta[0]);
+                } else if (headChan == CHANNEL_HASH_JEI_UTILITY) {
+                    payload = tryPopPacketArena(cur, HostAbi.PACKET_C2S_OFF, CHANNEL_HASH_JEI_UTILITY, meta);
+                    channel = VanillaJeiTransferBridge.UTILITY_CHANNEL;
+                    senderId = Integer.toUnsignedLong((int) meta[0]);
+                } else {
+                    break;
+                }
+            }
+            if (payload == null) {
+                break;
+            }
+            drained++;
+            try {
+                handler.onJeiPayload(senderId, channel, payload, 0, payload.length);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                diagRing.error("JEI_PAYLOAD_HANDLER_FAIL", "JeiPayloadHandler failed channel='" + channel + "': " + t);
+            }
+        }
+        return drained;
+    }
+
+    private static boolean tryPushPacketArena(
+        OffHeapRegion arena, long halfOff, long chanHash, int senderId, byte[] payload, int off, int len
+    ) {
+        if (len < 0 || (long) len > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+            return false;
+        }
+        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
+        long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
+        long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
+        if (Long.compareUnsigned(w, dataBytes) >= 0 || Long.compareUnsigned(r, dataBytes) >= 0) {
+            return false;
+        }
+        long step = HostAbi.PACKET_HEADER_BYTES + ((((long) len) + 7L) & ~7L);
+        if (w < r) {
+            if (w + step >= r) {
+                return false;
+            }
+        } else if (w + step > dataBytes) {
+            if (r == 0L || step >= r) {
+                return false;
+            }
+            if (w + HostAbi.PACKET_HEADER_BYTES <= dataBytes) {
+                long wrapBase = halfOff + HostAbi.RING_DATA_OFF + w;
+                arena.putLong(wrapBase, 0L);
+                arena.putInt(wrapBase + 8L, 0);
+                arena.putInt(wrapBase + 12L, HostAbi.PACKET_WRAP_LEN);
+            }
+            w = 0L;
+        }
+        long nextW = (w + step >= dataBytes) ? 0L : (w + step);
+        if (nextW == r) {
+            return false;
+        }
+        long base = halfOff + HostAbi.RING_DATA_OFF + w;
+        arena.putLong(base, chanHash);
+        arena.putInt(base + 8L, senderId);
+        arena.putInt(base + 12L, len);
+        if (len > 0) {
+            arena.putBytes(base + HostAbi.PACKET_HEADER_BYTES, payload, off, len);
+        }
+        arena.storeLongRelease(halfOff + HostAbi.RING_WRITE_OFF, nextW);
+        return true;
+    }
+
+    private static long peekPacketArenaChannel(OffHeapRegion arena, long halfOff) {
+        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
+        long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
+        long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
+        for (int guard = 0; guard < 4 && r != w && r + HostAbi.PACKET_HEADER_BYTES <= dataBytes; guard++) {
+            long base = halfOff + HostAbi.RING_DATA_OFF + r;
+            int plen = arena.getInt(base + 12L);
+            if (plen == HostAbi.PACKET_WRAP_LEN) {
+                r = 0L;
+                continue;
+            }
+            return arena.getLong(base);
+        }
+        return 0L;
+    }
+
+    private static byte[] tryPopPacketArena(OffHeapRegion arena, long halfOff, long wantChanHash, long[] metaOut) {
+        long dataBytes = HostAbi.PACKET_RING_DATA_BYTES;
+        long r = arena.loadLongAcquire(halfOff + HostAbi.RING_READ_OFF);
+        long w = arena.loadLongAcquire(halfOff + HostAbi.RING_WRITE_OFF);
+        for (int guard = 0; guard < 4 && r != w && r + HostAbi.PACKET_HEADER_BYTES <= dataBytes; guard++) {
+            long base = halfOff + HostAbi.RING_DATA_OFF + r;
+            int plen = arena.getInt(base + 12L);
+            if (plen == HostAbi.PACKET_WRAP_LEN) {
+                r = 0L;
+                continue;
+            }
+            long ch = arena.getLong(base);
+            long plenU = Integer.toUnsignedLong(plen);
+            if (r + HostAbi.PACKET_HEADER_BYTES + plenU > dataBytes) {
+                return null;
+            }
+            if (ch != wantChanHash) {
+                return null;
+            }
+            int sender = arena.getInt(base + 8L);
+            byte[] out = new byte[plen];
+            if (plen > 0) {
+                arena.getBytes(base + HostAbi.PACKET_HEADER_BYTES, out, 0, plen);
+            }
+            long step = HostAbi.PACKET_HEADER_BYTES + ((plenU + 7L) & ~7L);
+            long nextR = (r + step >= dataBytes) ? 0L : (r + step);
+            arena.storeLongRelease(halfOff + HostAbi.RING_READ_OFF, nextR);
+            if (metaOut != null && metaOut.length >= 2) {
+                metaOut[0] = sender;
+                metaOut[1] = plenU;
+            }
+            return out;
+        }
+        return null;
+    }
+
+    /**
+     * Decodes a v1/v2 vanilla JEI transfer payload ({@code decodeCompat}), executes it through
+     * {@link VanillaJeiTransferBridge#executeTransfer}, and sends the encoded 48-byte
+     * {@link VanillaJeiTransferBridge.JeiTransferResultS2c} back via {@link #sendNetS2c}.
+     */
+    public VanillaJeiTransferBridge.TransferResult dispatchJeiTransfer(
+        byte[] payload,
+        int off,
+        int len,
+        Object player,
+        long authoritativePlayerId,
+        Object menu,
+        VanillaJeiTransferBridge.ItemIdentityResolver itemResolver,
+        int currentRevision,
+        boolean canReach,
+        ClassLoader loader
+    ) {
+        final VanillaJeiTransferBridge.JeiTransferC2sV2 pkt;
+        try {
+            pkt = VanillaJeiTransferBridge.JeiTransferC2sV2.decodeCompat(payload, off, len);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+            diagRing.warn("JEI_TRANSFER_BAD_PAYLOAD", "Rejected JEI transfer payload: " + e.getMessage());
+            return new VanillaJeiTransferBridge.TransferResult(
+                VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST,
+                VanillaJeiTransferBridge.TransferMode.CRAFT_ONE,
+                false, 0, 0, -1, 0L, 0L, 0, currentRevision
+            );
+        }
+        long targetPid = authoritativePlayerId != 0L ? authoritativePlayerId : pkt.playerEntityId;
+        if (player == null) {
+            return failAndSendJeiTransfer(
+                targetPid, pkt, VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST, currentRevision);
+        }
+        if (authoritativePlayerId != 0L && pkt.playerEntityId != 0L && pkt.playerEntityId != authoritativePlayerId) {
+            diagRing.warn(
+                "JEI_TRANSFER_PLAYER_MISMATCH",
+                "Rejected JEI transfer player mismatch: pkt=" + pkt.playerEntityId + " auth=" + authoritativePlayerId
+            );
+            return failAndSendJeiTransfer(
+                authoritativePlayerId, pkt, VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST, currentRevision);
+        }
+        SymbolTable syms = this.symbolTable;
+        VanillaJeiTransferBridge.VanillaMenuLayout layout =
+            VanillaJeiTransferBridge.VanillaMenuLayout.classify(menu, syms);
+        if (layout == null) {
+            return failAndSendJeiTransfer(
+                targetPid, pkt, VanillaJeiTransferBridge.JeiTransferStatus.INVALID_TARGET, currentRevision);
+        }
+        JeiRecipeResolver resolver = this.jeiRecipeResolver;
+        ResolvedJeiRecipe recipe = resolver != null
+            ? resolver.resolveRecipe(pkt.recipeId, pkt.categoryHash, layout)
+            : null;
+        if (recipe == null) {
+            return failAndSendJeiTransfer(
+                targetPid, pkt, VanillaJeiTransferBridge.JeiTransferStatus.INVALID_REQUEST, currentRevision);
+        }
+        ClassLoader useCl = loader != null ? loader : player.getClass().getClassLoader();
+        VanillaJeiTransferBridge.ReflectiveHandles handles = jeiTransferHandles(useCl);
+        if (handles == null || !handles.isMenuReady() || itemResolver == null) {
+            diagRing.warn("JEI_TRANSFER_UNBOUND", "VanillaJeiTransferBridge menu handles or itemResolver unavailable");
+            return failAndSendJeiTransfer(
+                targetPid, pkt, VanillaJeiTransferBridge.JeiTransferStatus.INVALID_TARGET, currentRevision);
+        }
+        VanillaJeiTransferBridge.ReflectiveMenuOps ops = new VanillaJeiTransferBridge.ReflectiveMenuOps(
+            handles, menu, player, itemResolver, currentRevision, diagRing
+        );
+        VanillaJeiTransferBridge.TransferRequest req = new VanillaJeiTransferBridge.TransferRequest(
+            targetPid, pkt.screenId, true, pkt.screenRev, pkt.recipeId, pkt.categoryHash,
+            pkt.mode, pkt.allowPartialGhost, canReach, recipe.width, recipe.height
+        );
+        VanillaJeiTransferBridge.TransferResult result =
+            VanillaJeiTransferBridge.executeTransfer(ops, layout, req, recipe.slots, diagRing);
+        byte[] s2c = result.toPacket(targetPid, pkt.screenId, pkt.recipeId).encode();
+        sendNetS2c(targetPid, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, s2c, 0, s2c.length);
+        return result;
+    }
+
+    private VanillaJeiTransferBridge.TransferResult failAndSendJeiTransfer(
+        long targetPid,
+        VanillaJeiTransferBridge.JeiTransferC2sV2 pkt,
+        VanillaJeiTransferBridge.JeiTransferStatus status,
+        int currentRevision
+    ) {
+        VanillaJeiTransferBridge.TransferResult res = new VanillaJeiTransferBridge.TransferResult(
+            status, pkt.mode, false, 0, 0, -1, 0L, 0L, 0, currentRevision
+        );
+        byte[] s2c = res.toPacket(targetPid, pkt.screenId, pkt.recipeId).encode();
+        sendNetS2c(targetPid, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, s2c, 0, s2c.length);
+        return res;
+    }
+
+    /**
+     * Decodes a {@code JUT1} (24 B) or {@code JUP1} (36 B) JEI utility payload and executes it through
+     * {@link VanillaJeiTransferBridge#executeUtility} respecting {@link #isJeiCheatEnabled()} and the
+     * fail-closed OP level 2 / Creative gate.
+     */
+    public VanillaJeiTransferBridge.UtilityResult dispatchJeiUtility(
+        byte[] payload,
+        int off,
+        int len,
+        Object player,
+        Object menu,
+        VanillaJeiTransferBridge.ItemIdentityResolver itemResolver,
+        ClassLoader loader
+    ) {
+        final VanillaJeiTransferBridge.UtilityRequest req;
+        try {
+            if (len == VanillaJeiTransferBridge.UTILITY_PKT_BYTES) {
+                req = VanillaJeiTransferBridge.UtilityEnvelope.decode(payload, off, len).request;
+            } else if (len == VanillaJeiTransferBridge.UTILITY_PACKET_BYTES) {
+                req = VanillaJeiTransferBridge.UtilityRequest.decodeJut1(payload, off, len);
+            } else {
+                diagRing.warn("JEI_UTILITY_BAD_PAYLOAD", "Invalid JEI utility payload length: " + len);
+                return new VanillaJeiTransferBridge.UtilityResult(
+                    VanillaJeiTransferBridge.UTILITY_STATUS_BAD_REQUEST,
+                    null,
+                    "Invalid utility payload length: " + len
+                );
+            }
+        } catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+            diagRing.warn("JEI_UTILITY_BAD_PAYLOAD", "Rejected JEI utility payload: " + e.getMessage());
+            return new VanillaJeiTransferBridge.UtilityResult(
+                VanillaJeiTransferBridge.UTILITY_STATUS_BAD_REQUEST, null, e.getMessage()
+            );
+        }
+        if (player == null) {
+            diagRing.warn("JEI_UTILITY_NO_PLAYER", "Rejected JEI utility action=" + req.action + ": player is null");
+            return new VanillaJeiTransferBridge.UtilityResult(
+                VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE, req.action, "Player unavailable"
+            );
+        }
+        ClassLoader useCl = loader != null ? loader : player.getClass().getClassLoader();
+        VanillaJeiTransferBridge.ReflectiveHandles handles = jeiTransferHandles(useCl);
+        if (handles == null) {
+            return new VanillaJeiTransferBridge.UtilityResult(
+                VanillaJeiTransferBridge.UTILITY_STATUS_UNAVAILABLE, req.action, "Utility handles unavailable"
+            );
+        }
+        VanillaJeiTransferBridge.ReflectiveUtilityOps ops = new VanillaJeiTransferBridge.ReflectiveUtilityOps(
+            handles, player, menu, itemResolver, diagRing
+        );
+        VanillaJeiTransferBridge.UtilityResult res =
+            VanillaJeiTransferBridge.executeUtility(ops, req, this.jeiCheatEnabled);
+        if (res.statusCode == VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN) {
+            diagRing.warn("JEI_UTILITY_DENIED", "Denied JEI utility action=" + req.action + ": " + res.message);
+        }
+        return res;
+    }
+
+    /** Extracts raw bytes from a custom payload object ({@code byte[]}, {@code ByteBuffer}, or Netty {@code ByteBuf}). */
+    static byte[] extractRawPayloadBytes(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof byte[]) {
+            return (byte[]) raw;
+        }
+        if (raw instanceof ByteBuffer) {
+            ByteBuffer bb = ((ByteBuffer) raw).duplicate();
+            byte[] out = new byte[bb.remaining()];
+            bb.get(out);
+            return out;
+        }
+        Class<?> cls = raw.getClass();
+        String name = cls.getName();
+        if (name.startsWith("io.netty.buffer.")) {
+            try {
+                Method mReadable = cls.getMethod("readableBytes");
+                Method mReaderIdx = cls.getMethod("readerIndex");
+                Method mGetBytes = cls.getMethod("getBytes", int.class, byte[].class);
+                int n = ((Integer) mReadable.invoke(raw)).intValue();
+                if (n < 0 || (long) n > HostAbi.PACKET_MAX_PAYLOAD_BYTES) {
+                    return null;
+                }
+                int idx = ((Integer) mReaderIdx.invoke(raw)).intValue();
+                byte[] out = new byte[n];
+                if (n > 0) {
+                    mGetBytes.invoke(raw, Integer.valueOf(idx), out);
+                }
+                return out;
+            } catch (Exception | LinkageError e) {
+                return null;
+            }
+        }
+        return null;
+    }
+
     public SoundCommandQueue soundQueue() { return soundQueue; }
     public SoundCommandQueue.SoundPlayer soundPlayer() { return soundPlayer; }
     public int activeScreenPlayer() { return activeScreenPlayer; }
@@ -4411,6 +5381,7 @@ public final class HostCoreRuntime {
             if (MarrowBridge.errorSink == this) {
                 MarrowBridge.errorSink = null;
             }
+            MarrowBridge.packetArenaAddr = 0L;
             MarrowBridge.activeHooksMask = 0L;
             MarrowBridge.suppressVanillaClouds = false;
         }
@@ -4423,11 +5394,7 @@ public final class HostCoreRuntime {
 
         @Override
         public void onGbufferPhase(int stage, boolean enter) {
-            if (enter) {
-                rt.gbufferBridge.beginStage(stage);
-            } else {
-                rt.gbufferBridge.endStage();
-            }
+            rt.onShaderGbufferStage(enter ? stage : ShaderGbufferBridge.STAGE_NONE);
         }
 
         @Override
@@ -4439,11 +5406,7 @@ public final class HostCoreRuntime {
             if (stage == ShaderGbufferBridge.STAGE_NONE) {
                 return;
             }
-            if (enter) {
-                rt.gbufferBridge.beginStage(stage);
-            } else {
-                rt.gbufferBridge.endStage();
-            }
+            rt.onShaderGbufferStage(enter ? stage : ShaderGbufferBridge.STAGE_NONE);
         }
 
         @Override
@@ -4462,7 +5425,9 @@ public final class HostCoreRuntime {
             }
         }
 
-        static void publishAddresses(long frameAddr, DualSpscRing.DualDomainRings rings, long activeMask) {
+        static void publishAddresses(
+            long frameAddr, DualSpscRing.DualDomainRings rings, long packetArenaAddr, long activeMask
+        ) {
             MarrowBridge.frameAddr = frameAddr;
             MarrowBridge.eventRingAddr = 0L;
             MarrowBridge.cmdRingAddr = 0L;
@@ -4471,6 +5436,7 @@ public final class HostCoreRuntime {
             MarrowBridge.clientCmdRingAddr = rings.clientCmd.address();
             MarrowBridge.serverCmdRingAddr = rings.serverCmd.address();
             MarrowBridge.diagRingAddr = rings.diag.address();
+            MarrowBridge.packetArenaAddr = packetArenaAddr;
             MarrowBridge.activeHooksMask = activeMask;
         }
 

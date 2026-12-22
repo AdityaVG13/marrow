@@ -35,6 +35,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -97,6 +98,7 @@ public final class MinecraftAdapter21Test {
         testW8HostV3Fixes();
         testV9ShadowPassAndCreativeTabSync();
         testV11WorldActionsDirtyGateAndHideGui();
+        testV13RenderLayersAndJeiTransfer();
         testPackRepositoryWrapExecution();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
@@ -3511,6 +3513,372 @@ public final class MinecraftAdapter21Test {
     // -------------------------------------------------------------------------
     // Assertions
     // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // V13: ProxyBlockFactory client render layers + VanillaJeiTransferBridge
+    // -------------------------------------------------------------------------
+
+    public static final class V13Rt21 {
+        public static final V13Rt21 CUTOUT = new V13Rt21("cutout");
+        public static final V13Rt21 TRANSLUCENT = new V13Rt21("translucent");
+        public final String name;
+        public V13Rt21(String name) { this.name = name; }
+        public static V13Rt21 cutout() { return CUTOUT; }
+        public static V13Rt21 translucent() { return TRANSLUCENT; }
+    }
+    public static final class V13Ibrt21 {
+        public static final Map<W8Blk21, V13Rt21> TYPE_BY_BLOCK = new LinkedHashMap<W8Blk21, V13Rt21>();
+        public static void setRenderLayer(W8Blk21 blk, V13Rt21 rt) { TYPE_BY_BLOCK.put(blk, rt); }
+        static void reset() { TYPE_BY_BLOCK.clear(); }
+    }
+    public static final class V13Item21 {
+        public final String id;
+        public V13Item21(String id) { this.id = id; }
+    }
+    public static final class V13Stack21 {
+        public static final V13Stack21 EMPTY = new V13Stack21(new V13Item21("minecraft:air"), 0);
+        public final V13Item21 item;
+        public int count;
+        public V13Stack21(V13Item21 item, int count) { this.item = item; this.count = count; }
+        public boolean isEmpty() { return count <= 0 || this == EMPTY; }
+        public V13Item21 getItem() { return item; }
+        public int getCount() { return count; }
+        public void setCount(int c) { this.count = c; }
+        public int getMaxStackSize() { return 64; }
+        public V13Stack21 copy() { return new V13Stack21(item, count); }
+        public static boolean isSameItemSameComponents(V13Stack21 a, V13Stack21 b) { return a.item == b.item; }
+    }
+    public static final class V13Slot21 {
+        public V13Stack21 stack = V13Stack21.EMPTY;
+        public V13Stack21 getItem() { return stack; }
+        public void set(V13Stack21 s) { this.stack = s; }
+        public void setChanged() {}
+        public int getMaxStackSize() { return 64; }
+        public boolean mayPlace(V13Stack21 s) { return true; }
+        public boolean mayPickup(V13Player21 p) { return true; }
+    }
+    public static final class V13Menu21 {
+        public final List<V13Slot21> slots = new ArrayList<V13Slot21>();
+        public V13Stack21 carried = V13Stack21.EMPTY;
+        public boolean valid = true;
+        public int broadcasts;
+        public V13Menu21(int n) {
+            for (int i = 0; i < n; i++) {
+                slots.add(new V13Slot21());
+            }
+        }
+        public V13Stack21 getCarried() { return carried; }
+        public void setCarried(V13Stack21 s) { this.carried = s; }
+        public void broadcastChanges() { broadcasts++; }
+        public boolean stillValid(V13Player21 p) { return valid; }
+    }
+    public static final class V13Player21 {
+        public int entityId;
+        public int permLevel;
+        public boolean creative;
+        public float health = 6.0f;
+        public V13Menu21 containerMenu;
+        public V13Menu21 inventoryMenu;
+        public V13Player21(int entityId) { this.entityId = entityId; }
+        public int getId() { return entityId; }
+        public boolean hasPermissions(int lvl) { return permLevel >= lvl; }
+        public boolean isCreative() { return creative; }
+        public float getMaxHealth() { return 20.0f; }
+        public void setHealth(float h) { this.health = h; }
+    }
+    public static final class V13CppType21 {
+        private final W8Rl21 id;
+        public V13CppType21(String s) { this.id = new W8Rl21(s); }
+        public W8Rl21 id() { return id; }
+    }
+    public static final class V13Disc21 {
+        private final V13CppType21 t;
+        private final byte[] d;
+        public V13Disc21(String ch, byte[] d) { this.t = new V13CppType21(ch); this.d = d; }
+        public V13CppType21 type() { return t; }
+        public byte[] data() { return d; }
+    }
+    public static final class V13SbPkt21 {
+        private final V13Disc21 p;
+        public V13SbPkt21(V13Disc21 p) { this.p = p; }
+        public V13Disc21 payload() { return p; }
+    }
+
+    private static void testV13RenderLayersAndJeiTransfer() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-v13-ad21-");
+        VesselSuite.getInstance().resetForTest();
+        try {
+            // A. Client applies ProxyBlockFactory.applyAllClientRenderLayers on registration + late applyClientRenderLayer.
+            ProxyBlockFactory.resetRuntimeStateForTest();
+            W8Reg21.reset();
+            W8Rl21.failFlaky = false;
+            V13Ibrt21.reset();
+            byte[] mcnt = buildMcntV1(
+                new String[] { "demo:stone", "mekanism:fluid_tank", "demo:glass", "laserio:laser_node", "enderio:conduit", "demo:cable" },
+                new String[0], new int[0], new int[0], new int[0]);
+            Path clot = writeClotWithMcnt(tmp.resolve("rl21.clot"), mcnt);
+            byte[] baseMv = buildW8Reg21Mvmap();
+            String cIbrt = iname(V13Ibrt21.class);
+            String cRt = iname(V13Rt21.class);
+            String cBlk = iname(W8Blk21.class);
+            byte[] rlMv = overlayMissingEntries(baseMv, Arrays.asList(
+                rawClass("net/minecraft/client/renderer/ItemBlockRenderTypes", cIbrt),
+                rawClass("net/minecraft/client/renderer/RenderType", cRt),
+                rawField("net/minecraft/client/renderer/ItemBlockRenderTypes", "TYPE_BY_BLOCK", "TYPE_BY_BLOCK", "Ljava/util/Map;"),
+                rawMethod("net/minecraft/client/renderer/ItemBlockRenderTypes", "setRenderLayer",
+                    "(Lnet/minecraft/world/level/block/Block;Lnet/minecraft/client/renderer/RenderType;)V",
+                    "setRenderLayer", "(L" + cBlk + ";L" + cRt + ";)V"),
+                rawMethod("net/minecraft/client/renderer/RenderType", "cutout",
+                    "()Lnet/minecraft/client/renderer/RenderType;", "cutout", "()L" + cRt + ";"),
+                rawMethod("net/minecraft/client/renderer/RenderType", "translucent",
+                    "()Lnet/minecraft/client/renderer/RenderType;", "translucent", "()L" + cRt + ";")
+            ));
+
+            ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
+            Field fPcl = MinecraftAdapter21.class.getDeclaredField("proxyClassLoader");
+            Field fPbc = MinecraftAdapter21.class.getDeclaredField("proxyBlockClass");
+            fPcl.setAccessible(true); fPbc.setAccessible(true);
+
+            // Dedicated server MUST NOT touch ItemBlockRenderTypes.
+            HostCoreRuntime rtSrv = new HostCoreRuntime(new MockBackend(), tmp.resolve("rl21-srv"), HostAbi.MC_1_21_1, true, false, true);
+            rtSrv.loadMappings(rlMv);
+            rtSrv.mountClots(Collections.singletonList(clot));
+            MinecraftAdapter21 adSrv = new MinecraftAdapter21(rtSrv);
+            adSrv.install();
+            try {
+                fPcl.set(adSrv, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+                fPbc.set(adSrv, W8ProxyBlk21.class);
+                adSrv.onRegisterContent(0);
+                checkEq(0, V13Ibrt21.TYPE_BY_BLOCK.size(), "1.21.1 dedicated server skips applyAllClientRenderLayers");
+                W8ProxyBlk21 lateSrv = new W8ProxyBlk21(new W8Bp21(), 901);
+                ProxyBlockFactory.registerBlockState(new ProxyBlockFactory.BlockStateSpec(
+                    901, 0, 0, new ProxyBlockFactory.StatePropDef[0], "demo:late_glass", ProxyBlockFactory.RENDER_SOLID));
+                check(!adSrv.applyClientRenderLayer(lateSrv, 901, tcl), "1.21.1 server skips late applyClientRenderLayer");
+            } finally {
+                adSrv.uninstall();
+                rtSrv.shutdown();
+            }
+
+            // Client applies CUTOUT/TRANSLUCENT for all 5 transparent blocks and skips solid stone.
+            ProxyBlockFactory.resetRuntimeStateForTest();
+            W8Reg21.reset();
+            V13Ibrt21.reset();
+            HostCoreRuntime rtCli = new HostCoreRuntime(new MockBackend(), tmp.resolve("rl21-cli"), HostAbi.MC_1_21_1, true, false, false);
+            rtCli.loadMappings(rlMv);
+            rtCli.mountClots(Collections.singletonList(clot));
+            MinecraftAdapter21 adCli = new MinecraftAdapter21(rtCli);
+            adCli.install();
+            try {
+                fPcl.set(adCli, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
+                fPbc.set(adCli, W8ProxyBlk21.class);
+                adCli.onRegisterContent(0);
+                checkEq(5, V13Ibrt21.TYPE_BY_BLOCK.size(), "1.21.1 client applied 5 non-solid render layers");
+                check(V13Ibrt21.TYPE_BY_BLOCK.get(W8Reg21.BLOCK.byId.get("demo:stone")) == null, "solid block left unset");
+                checkEq("cutout", V13Ibrt21.TYPE_BY_BLOCK.get(W8Reg21.BLOCK.byId.get("mekanism:fluid_tank")).name, "fluid_tank -> cutout");
+                checkEq("translucent", V13Ibrt21.TYPE_BY_BLOCK.get(W8Reg21.BLOCK.byId.get("demo:glass")).name, "glass -> translucent");
+                checkEq("cutout", V13Ibrt21.TYPE_BY_BLOCK.get(W8Reg21.BLOCK.byId.get("laserio:laser_node")).name, "laser_node -> cutout");
+                checkEq("cutout", V13Ibrt21.TYPE_BY_BLOCK.get(W8Reg21.BLOCK.byId.get("enderio:conduit")).name, "conduit -> cutout");
+                checkEq("cutout", V13Ibrt21.TYPE_BY_BLOCK.get(W8Reg21.BLOCK.byId.get("demo:cable")).name, "cable -> cutout");
+                // Late dynamic block.
+                W8ProxyBlk21 lateCli = new W8ProxyBlk21(new W8Bp21(), 902);
+                ProxyBlockFactory.registerBlockState(new ProxyBlockFactory.BlockStateSpec(
+                    902, 0, 0, new ProxyBlockFactory.StatePropDef[0], "demo:late_glass", ProxyBlockFactory.RENDER_SOLID));
+                check(adCli.applyClientRenderLayer(lateCli, 902, tcl), "1.21.1 client applies late dynamic block render layer");
+                checkEq("translucent", V13Ibrt21.TYPE_BY_BLOCK.get(lateCli).name, "late_glass -> translucent");
+            } finally {
+                adCli.uninstall();
+                rtCli.shutdown();
+            }
+
+            // B. VanillaJeiTransferBridge routing on 1.21.1 + HOOK_WORLD_GBUFFER via onGbufferRenderType.
+            String cIt = iname(V13Item21.class);
+            String cStk = iname(V13Stack21.class);
+            String cSl = iname(V13Slot21.class);
+            String cMn = iname(V13Menu21.class);
+            String cPl = iname(V13Player21.class);
+            String cPkt = iname(V13SbPkt21.class);
+            String cDisc = iname(V13Disc21.class);
+            String cTyp = iname(V13CppType21.class);
+            String cRl = iname(W8Rl21.class);
+            W8Reg21.reset();
+            V13Item21 iron = new V13Item21("minecraft:iron_ingot");
+            W8Reg21.register(W8Reg21.ITEM, new W8Rl21("minecraft:iron_ingot"), iron);
+            final long ironHash = Xxh64.hash("minecraft:iron_ingot");
+            String cReg = iname(W8Reg21.class);
+            byte[] jeiMv = buildMvmap(HostAbi.MC_1_21_1, Arrays.asList(
+                rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, cReg),
+                rawClass("net/minecraft/core/Registry", cReg),
+                rawClass("net/minecraft/resources/ResourceLocation", cRl),
+                rawField(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, "ITEM", "ITEM", "L" + cReg + ";"),
+                rawMethod("net/minecraft/core/Registry", "getKey", "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)L" + cRl + ";"),
+                rawClass("net/minecraft/world/item/Item", cIt),
+                rawClass("net/minecraft/world/item/ItemStack", cStk),
+                rawClass("net/minecraft/world/inventory/Slot", cSl),
+                rawClass("net/minecraft/world/inventory/AbstractContainerMenu", cMn),
+                rawClass("net/minecraft/world/inventory/CraftingMenu", cMn),
+                rawClass("net/minecraft/world/entity/Entity", cPl),
+                rawClass("net/minecraft/world/entity/LivingEntity", cPl),
+                rawClass("net/minecraft/world/entity/player/Player", cPl),
+                rawClass("net/minecraft/server/level/ServerPlayer", cPl),
+                rawClass("net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket", cPkt),
+                rawClass("net/minecraft/network/protocol/common/custom/CustomPacketPayload", cDisc),
+                rawClass("net/minecraft/network/protocol/common/custom/DiscardedPayload", cDisc),
+                rawClass("net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type", cTyp),
+                rawField("net/minecraft/world/inventory/AbstractContainerMenu", "slots", "slots", "Ljava/util/List;"),
+                rawField("net/minecraft/world/item/ItemStack", "EMPTY", "EMPTY", "L" + cStk + ";"),
+                rawField("net/minecraft/world/entity/player/Player", "containerMenu", "containerMenu", "L" + cMn + ";"),
+                rawField("net/minecraft/world/entity/player/Player", "inventoryMenu", "inventoryMenu", "L" + cMn + ";"),
+                rawMethod("net/minecraft/world/inventory/AbstractContainerMenu", "broadcastChanges", "()V", "broadcastChanges", "()V"),
+                rawMethod("net/minecraft/world/inventory/AbstractContainerMenu", "getCarried", "()Lnet/minecraft/world/item/ItemStack;", "getCarried", "()L" + cStk + ";"),
+                rawMethod("net/minecraft/world/inventory/AbstractContainerMenu", "setCarried", "(Lnet/minecraft/world/item/ItemStack;)V", "setCarried", "(L" + cStk + ";)V"),
+                rawMethod("net/minecraft/world/inventory/AbstractContainerMenu", "stillValid", "(Lnet/minecraft/world/entity/player/Player;)Z", "stillValid", "(L" + cPl + ";)Z"),
+                rawMethod("net/minecraft/world/inventory/Slot", "getItem", "()Lnet/minecraft/world/item/ItemStack;", "getItem", "()L" + cStk + ";"),
+                rawMethod("net/minecraft/world/inventory/Slot", "set", "(Lnet/minecraft/world/item/ItemStack;)V", "set", "(L" + cStk + ";)V"),
+                rawMethod("net/minecraft/world/inventory/Slot", "setChanged", "()V", "setChanged", "()V"),
+                rawMethod("net/minecraft/world/inventory/Slot", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+                rawMethod("net/minecraft/world/inventory/Slot", "mayPlace", "(Lnet/minecraft/world/item/ItemStack;)Z", "mayPlace", "(L" + cStk + ";)Z"),
+                rawMethod("net/minecraft/world/inventory/Slot", "mayPickup", "(Lnet/minecraft/world/entity/player/Player;)Z", "mayPickup", "(L" + cPl + ";)Z"),
+                rawMethod("net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "isEmpty", "()Z"),
+                rawMethod("net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()L" + cIt + ";"),
+                rawMethod("net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I"),
+                rawMethod("net/minecraft/world/item/ItemStack", "setCount", "(I)V", "setCount", "(I)V"),
+                rawMethod("net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I"),
+                rawMethod("net/minecraft/world/item/ItemStack", "copy", "()Lnet/minecraft/world/item/ItemStack;", "copy", "()L" + cStk + ";"),
+                rawMethod("net/minecraft/world/item/ItemStack", "isSameItemSameComponents", "(Lnet/minecraft/world/item/ItemStack;Lnet/minecraft/world/item/ItemStack;)Z", "isSameItemSameComponents", "(L" + cStk + ";L" + cStk + ";)Z"),
+                rawMethod("net/minecraft/world/entity/Entity", "getId", "()I", "getId", "()I"),
+                rawMethod("net/minecraft/world/entity/Entity", "hasPermissions", "(I)Z", "hasPermissions", "(I)Z"),
+                rawMethod("net/minecraft/world/entity/player/Player", "isCreative", "()Z", "isCreative", "()Z"),
+                rawMethod("net/minecraft/world/entity/LivingEntity", "getMaxHealth", "()F", "getMaxHealth", "()F"),
+                rawMethod("net/minecraft/world/entity/LivingEntity", "setHealth", "(F)V", "setHealth", "(F)V"),
+                rawMethod("net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket", "payload", "()Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload;", "payload", "()L" + cDisc + ";"),
+                rawMethod("net/minecraft/network/protocol/common/custom/CustomPacketPayload", "type", "()Lnet/minecraft/network/protocol/common/custom/CustomPacketPayload$Type;", "type", "()L" + cTyp + ";"),
+                rawMethod("net/minecraft/network/protocol/common/custom/CustomPacketPayload$Type", "id", "()Lnet/minecraft/resources/ResourceLocation;", "id", "()L" + cRl + ";"),
+                rawMethod("net/minecraft/network/protocol/common/custom/DiscardedPayload", "data", "()[B", "data", "()[B")
+            ));
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_WORLD_GBUFFER | HostAbi.HOOK_NET_C2S;
+            final AtomicInteger gbufDispatches = new AtomicInteger();
+            b.onDispatch = new MockBackend.DispatchCallback() {
+                @Override public int onDispatch(OffHeapRegion frame, long hookBit) {
+                    if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
+                        gbufDispatches.incrementAndGet();
+                    }
+                    return 0;
+                }
+            };
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("jei21"), HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(jeiMv);
+            rt.setJeiRecipeResolver(new HostCoreRuntime.JeiRecipeResolver() {
+                @Override
+                public HostCoreRuntime.ResolvedJeiRecipe resolveRecipe(
+                    int recipeId, long categoryHash, VanillaJeiTransferBridge.VanillaMenuLayout layout
+                ) {
+                    return recipeId == 9
+                        ? new HostCoreRuntime.ResolvedJeiRecipe(
+                            new VanillaJeiTransferBridge.RecipeSlot[] {
+                                VanillaJeiTransferBridge.RecipeSlot.exact(0, ironHash, 3)
+                            }, 1, 1)
+                        : null;
+                }
+            });
+            final AtomicReference<byte[]> lastS2c = new AtomicReference<byte[]>();
+            rt.setNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+                @Override public boolean sendS2c(long pid, String ch, byte[] p, int o, int l) {
+                    lastS2c.set(Arrays.copyOfRange(p, o, o + l));
+                    return true;
+                }
+            });
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            ad.install();
+            try {
+                check(rt.init(0L), "1.21.1 jei rt init");
+                V13Player21 p = new V13Player21(21);
+                V13Menu21 menu = new V13Menu21(46);
+                menu.slots.get(10).stack = new V13Stack21(iron, 5);
+                p.containerMenu = menu;
+                ad.onPlayerJoin(p);
+
+                // Transfer via ServerboundCustomPayloadPacket onNetC2S.
+                byte[] c2s = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                    21L, 2, 0, 9, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+                ad.onNetC2S(new V13SbPkt21(new V13Disc21(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, c2s)));
+                checkEq(3, menu.slots.get(1).stack.count, "1.21.1 grid slot 1 received 3 iron");
+                checkEq(2, menu.slots.get(10).stack.count, "1.21.1 inv slot 10 left with 2 iron");
+                check(lastS2c.get() != null && lastS2c.get().length == 48, "1.21.1 sent 48 B S2C result");
+                check(VanillaJeiTransferBridge.JeiTransferResultS2c.decode(lastS2c.get()).isOk(), "1.21.1 S2C OK");
+
+                // stillValid=false -> OUT_OF_REACH.
+                menu.valid = false;
+                byte[] c2s2 = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                    21L, 2, 1, 9, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+                VanillaJeiTransferBridge.TransferResult oor = ad.handleJeiTransferPayload(p, c2s2, 0, c2s2.length);
+                checkEq(VanillaJeiTransferBridge.JeiTransferStatus.OUT_OF_REACH, oor.status, "1.21.1 out of reach");
+
+                // JUP1 utility: 403 non-OP survival, 200 Creative TRASH_CURSOR, 200 OP HEAL.
+                byte[] trashJup = new byte[VanillaJeiTransferBridge.UTILITY_PKT_BYTES];
+                Xxh64.putLe32(trashJup, 0, VanillaJeiTransferBridge.UTILITY_PKT_MAGIC);
+                trashJup[4] = 1;
+                Xxh64.putLe32(trashJup, 8, 1);
+                Xxh64.putLe32(trashJup, 12, VanillaJeiTransferBridge.UTILITY_MAGIC);
+                trashJup[16] = 1;
+                trashJup[18] = 10; // TRASH_CURSOR
+                menu.carried = new V13Stack21(iron, 1);
+                rt.setJeiCheatEnabled(true);
+                checkEq(403, ad.handleJeiUtilityPayload(p, trashJup, 0, trashJup.length).statusCode,
+                    "1.21.1 JUP1 TRASH_CURSOR 403 for non-OP survival");
+                p.creative = true;
+                checkEq(200, ad.handleJeiUtilityPayload(p, trashJup, 0, trashJup.length).statusCode,
+                    "1.21.1 JUP1 TRASH_CURSOR 200 for Creative");
+                check(menu.carried.isEmpty(), "1.21.1 TRASH_CURSOR cleared carried stack");
+
+                // PacketArena C2S round-trip on server tick.
+                byte[] healJut = new byte[VanillaJeiTransferBridge.UTILITY_PACKET_BYTES];
+                Xxh64.putLe32(healJut, 0, VanillaJeiTransferBridge.UTILITY_MAGIC);
+                healJut[4] = 1;
+                healJut[6] = 5; // HEAL
+                p.permLevel = 2;
+                check(rt.pushNetC2s(21L, VanillaJeiTransferBridge.UTILITY_CHANNEL, healJut, 0, healJut.length),
+                    "1.21.1 pushNetC2s accepted");
+                rt.onServerTick(null);
+                check(p.health == 20.0f, "1.21.1 PacketArena C2S HEAL executed on server tick");
+
+                // HOOK_WORLD_GBUFFER gated on shaderGbufferBridge.isEnabled().
+                MarrowBridge.onGbufferRenderType("OPAQUE", true);
+                checkEq(0, gbufDispatches.get(), "1.21.1 disabled shaders skip HOOK_WORLD_GBUFFER");
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 11;
+                rt.setGbufferGlCallbacksForTest(new ShaderGbufferBridge.GlCallbacks() {
+                    @Override public void bindFramebuffer(int t, int f) {}
+                    @Override public void drawBuffers(int[] bufs) {}
+                    @Override public void useProgram(int pr) {}
+                    @Override public void viewport(int x, int y, int w, int h) {}
+                    @Override public void activeTexture(int u) {}
+                    @Override public void bindTexture2D(int tex) {}
+                    @Override public void blitDepth(int s, int d, int sw, int sh, int dw, int dh) {}
+                    @Override public int getBoundFramebuffer() { return 0; }
+                    @Override public int getBoundProgram() { return 0; }
+                    @Override public boolean getViewport(int[] out4) { return false; }
+                });
+                rt.setGbufferShaderPrograms(true, progs, 1, 0, 1024, 0, 0, 0);
+                rt.onShaderFrameBegin(rt.hostFrame().address());
+                MarrowBridge.onGbufferRenderType("OPAQUE", true);
+                MarrowBridge.onGbufferRenderType("OPAQUE", false);
+                MarrowBridge.onGbufferRenderType("TRANSLUCENT", true);
+                MarrowBridge.onGbufferRenderType("TRANSLUCENT", false);
+                checkEq(1, gbufDispatches.get(), "1.21.1 enabled shaders dispatch HOOK_WORLD_GBUFFER once per frame");
+                rt.onShaderFrameEnd();
+                rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
+            ProxyBlockFactory.resetRuntimeStateForTest();
+            VesselSuite.getInstance().resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
 
     private static void check(boolean cond, String msg) {
         if (cond) {

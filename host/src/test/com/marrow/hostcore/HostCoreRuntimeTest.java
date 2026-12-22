@@ -26,7 +26,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Pure Java 8 unit tests for {@link HostCoreRuntime}, {@link ItemDef88}, and
@@ -53,6 +57,8 @@ public final class HostCoreRuntimeTest {
             testJava21PostBindOffHeapRebindAndLazyUniforms(tmp);
             testV11VesselConfigLastTrapWorldIdLatchAndClouds(tmp);
             testV11Adapter17ActionsDirtyGateAndHideGui(tmp);
+            testV13VesselSuiteGbufferHookFontsAndPacketArena(tmp);
+            testV13MidFrameShaderDisableAndPreBindRingMigration(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -693,6 +699,7 @@ public final class HostCoreRuntimeTest {
 
         @Override
         public void bindFramebuffer(int target, int framebuffer) {
+            recordGlThread();
             if (target == ShaderGbufferBridge.GL_READ_FRAMEBUFFER) {
                 readFbo = framebuffer;
             } else if (target == ShaderGbufferBridge.GL_DRAW_FRAMEBUFFER) {
@@ -703,7 +710,7 @@ public final class HostCoreRuntimeTest {
             }
         }
         @Override public void drawBuffers(int[] buffers) {}
-        @Override public void useProgram(int program) { prog = program; }
+        @Override public void useProgram(int program) { recordGlThread(); prog = program; }
         @Override public void viewport(int x, int y, int width, int height) {}
         @Override public void activeTexture(int textureUnit) {}
         @Override public void bindTexture2D(int texture) {}
@@ -716,7 +723,15 @@ public final class HostCoreRuntimeTest {
         @Override public int getBoundReadFramebuffer() { return readFbo; }
         @Override public int getBoundProgram() { return prog; }
         @Override public int genFramebuffer() { genFboCount++; return nextGenFbo++; }
-        @Override public void deleteFramebuffer(int fbo) { deletedFbos.add(Integer.valueOf(fbo)); }
+        @Override public void deleteFramebuffer(int fbo) { recordGlThread(); deletedFbos.add(Integer.valueOf(fbo)); }
+        volatile Thread wrongThreadGlCaller;
+        volatile Thread expectedGlThread;
+        private void recordGlThread() {
+            Thread exp = expectedGlThread;
+            if (exp != null && Thread.currentThread() != exp) {
+                wrongThreadGlCaller = Thread.currentThread();
+            }
+        }
         int uniformLocCalls;
         int uniformMat4Calls;
         int uniform1iCalls;
@@ -1412,6 +1427,8 @@ public final class HostCoreRuntimeTest {
         private long nextAddr = 0x20000000L;
         private final Map<Long, HeapRegion> regions = new LinkedHashMap<Long, HeapRegion>();
         final Map<String, String> configs = Collections.synchronizedMap(new LinkedHashMap<String, String>());
+        final List<String> configOrder = new CopyOnWriteArrayList<String>();
+        final List<Long> dispatchedHooks = new CopyOnWriteArrayList<Long>();
         final AtomicInteger setConfigCalls = new AtomicInteger();
         final AtomicInteger lastTrapCalls = new AtomicInteger();
         volatile int nextDispatchRc;
@@ -1443,13 +1460,17 @@ public final class HostCoreRuntimeTest {
             return 0;
         }
         @Override public void shutdown() {}
-        @Override public int dispatch(long frameAddr, long hookBit) { return nextDispatchRc; }
+        @Override public int dispatch(long frameAddr, long hookBit) {
+            dispatchedHooks.add(Long.valueOf(hookBit));
+            return nextDispatchRc;
+        }
         @Override public int pollControl(long frameAddr) { return 0; }
         @Override public void onResize(long frameAddr, int width, int height) {}
         @Override public long mmapClot(long slot, String clotPath) { return 4096L; }
         @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
         @Override public int setConfig(long flags, String key, String val) {
             setConfigCalls.incrementAndGet();
+            configOrder.add(key);
             configs.put(key, val);
             return 0;
         }
@@ -1536,6 +1557,436 @@ public final class HostCoreRuntimeTest {
             throw new AssertionError("FAIL: " + msg + " expected='" + expected + "' actual='" + actual + "'");
         }
         passed++;
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. V13: VesselSuite lifecycle, HOOK_WORLD_GBUFFER, font include, JEI & PacketArena
+    // -------------------------------------------------------------------------
+
+    private static int countHook(MockBackend b, long hookBit) {
+        int n = 0;
+        for (int i = 0; i < b.dispatchedHooks.size(); i++) {
+            if (b.dispatchedHooks.get(i).longValue() == hookBit) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private static byte[] buildJut1Packet(int op) {
+        byte[] raw = new byte[VanillaJeiTransferBridge.UTILITY_PACKET_BYTES];
+        Xxh64.putLe32(raw, 0, VanillaJeiTransferBridge.UTILITY_MAGIC);
+        raw[4] = (byte) VanillaJeiTransferBridge.UTILITY_VERSION;
+        raw[5] = 0;
+        raw[6] = (byte) (op & 0xFF);
+        raw[7] = 0;
+        return raw;
+    }
+
+    private static byte[] buildJup1Packet(int seq, int op) {
+        byte[] env = new byte[VanillaJeiTransferBridge.UTILITY_PKT_BYTES];
+        Xxh64.putLe32(env, 0, VanillaJeiTransferBridge.UTILITY_PKT_MAGIC);
+        env[4] = (byte) VanillaJeiTransferBridge.UTILITY_PKT_VERSION;
+        env[5] = 0;
+        Xxh64.putLe32(env, 8, seq);
+        byte[] inner = buildJut1Packet(op);
+        System.arraycopy(inner, 0, env, 12, inner.length);
+        return env;
+    }
+
+    private static void testV13VesselSuiteGbufferHookFontsAndPacketArena(Path tmp) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        VesselPatchHooks.resetForTest();
+        VesselConfigBridge.applyConfig("vessel.profile", "off");
+        try {
+            // 10a. VesselSuite lifecycle forwarding (init, setConfig, reload, worldUnload, shutdown).
+            final AtomicInteger cfgEvents = new AtomicInteger();
+            final AtomicInteger reloadEvents = new AtomicInteger();
+            final AtomicInteger unloadEvents = new AtomicInteger();
+            final AtomicInteger lastUnloadDim = new AtomicInteger(Integer.MIN_VALUE);
+            final AtomicInteger shutdownEvents = new AtomicInteger();
+            suite.registerSubsystem("v13-probe", new VesselSuite.LifecycleListener() {
+                @Override
+                public void onConfigChanged(String k, String v, boolean bench, boolean mdi, boolean srv) {
+                    if ("vessel.benchmark_mode".equals(k)) {
+                        cfgEvents.incrementAndGet();
+                    }
+                }
+                @Override public void onResourceReload() { reloadEvents.incrementAndGet(); }
+                @Override public void onWorldUnload(int dim) {
+                    unloadEvents.incrementAndGet();
+                    lastUnloadDim.set(dim);
+                }
+                @Override public void onShutdown() { shutdownEvents.incrementAndGet(); }
+            });
+            check(!suite.isInitialized(), "VesselSuite starts uninitialized");
+
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_WORLD_GBUFFER | HostAbi.HOOK_NET_S2C;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v13-rt"), HostAbi.MC_1_21_1, true, false, false);
+            rt.installIntoBridge();
+            try {
+                check(rt.init(0L), "v13 rt.init succeeded");
+                check(suite.isInitialized(), "initInternal initialized VesselSuite");
+                checkEq(HostAbi.MC_1_21_1, suite.mcVersion(), "VesselSuite mcVersion matches runtime");
+                check(suite.chunkIoPool() == null, "initInternal leaves VesselChunkIoPool lazy (not started)");
+
+                // Uninitialized sibling runtime shutdown must not kill the active VesselSuite.
+                HostCoreRuntime uninit = new HostCoreRuntime(
+                    new MockBackend(), tmp.resolve("v13-uninit"), HostAbi.MC_1_21_1, true, false, false);
+                uninit.shutdown();
+                check(suite.isInitialized(), "uninitialized sibling shutdown preserves VesselSuite");
+                checkEq(0, shutdownEvents.get(), "uninitialized sibling did not fire VesselSuite.onShutdown");
+
+                rt.setConfig("vessel.benchmark_mode", "true");
+                checkEq(1, cfgEvents.get(), "setConfig forwarded vessel.* to VesselSuite");
+
+                rt.endResourceReload();
+                checkEq(1, reloadEvents.get(), "endResourceReload forwarded to VesselSuite");
+
+                rt.onWorldUnload(-1);
+                checkEq(1, unloadEvents.get(), "onWorldUnload forwarded to VesselSuite");
+                checkEq(-1, lastUnloadDim.get(), "onWorldUnload forwarded dimension -1");
+
+                // 10b. HOOK_WORLD_GBUFFER dispatch gated on shaderGbufferBridge.isEnabled() and activeHooksMask.
+                StubGl gl = new StubGl();
+                rt.setGbufferGlCallbacksForTest(gl);
+                b.dispatchedHooks.clear();
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+                MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, true);
+                checkEq(0, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "disabled shaders never dispatch HOOK_WORLD_GBUFFER");
+
+                int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 17;
+                progs[ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES] = 18;
+                rt.setGbufferShaderPrograms(true, progs, 10, 0, 1024, 0, 0, 0);
+                rt.onShaderFrameBegin(rt.hostFrame().address());
+                // Shadow stages must not trigger HOOK_WORLD_GBUFFER.
+                rt.onShaderGbufferStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID);
+                checkEq(0, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "shadow stage does not dispatch HOOK_WORLD_GBUFFER");
+                // First gbuffer geometry stage dispatches once; subsequent stages in same frame do not.
+                MarrowBridge.onGbufferRenderType("OPAQUE", true);
+                checkEq(1, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "first geometry stage dispatches HOOK_WORLD_GBUFFER");
+                MarrowBridge.onGbufferRenderType("OPAQUE", false);
+                MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, true);
+                MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, false);
+                checkEq(1, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "HOOK_WORLD_GBUFFER fires at most once per frame");
+                rt.onShaderFrameEnd();
+
+                // Next frame dispatches once again.
+                rt.onShaderFrameBegin(rt.hostFrame().address());
+                MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, true);
+                checkEq(2, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "next frame dispatches HOOK_WORLD_GBUFFER again");
+                rt.onShaderFrameEnd();
+
+                // Disabled again -> 0 extra dispatches.
+                rt.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                MarrowBridge.onGbufferPhase(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, true);
+                checkEq(2, countHook(b, HostAbi.HOOK_WORLD_GBUFFER), "disabling shaders stops HOOK_WORLD_GBUFFER");
+
+                // 10c. HOOK_WORLD_GBUFFER skipped when bit is absent from activeHooksMask even if shaders enabled.
+                MockBackend bNoHook = new MockBackend();
+                bNoHook.hooksMask = 0L;
+                HostCoreRuntime rtNoHook = new HostCoreRuntime(
+                    bNoHook, tmp.resolve("v13-nohook"), HostAbi.MC_1_21_1, true, false, false);
+                rtNoHook.setGbufferGlCallbacksForTest(new StubGl());
+                rtNoHook.init(0L);
+                rtNoHook.setGbufferShaderPrograms(true, progs, 10, 0, 1024, 0, 0, 0);
+                rtNoHook.onShaderFrameBegin(rtNoHook.hostFrame().address());
+                rtNoHook.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+                rtNoHook.onShaderFrameEnd();
+                checkEq(0, countHook(bNoHook, HostAbi.HOOK_WORLD_GBUFFER), "inactive hook mask skips HOOK_WORLD_GBUFFER");
+                rtNoHook.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                // Re-init singleton state for main rt shutdown assertion below.
+                rtNoHook.shutdown();
+                suite.resetForTest();
+                suite.registerSubsystem("v13-probe-2", new VesselSuite.LifecycleListener() {
+                    @Override public void onShutdown() { shutdownEvents.incrementAndGet(); }
+                });
+                suite.initialize(HostAbi.MC_1_21_1, false);
+
+                // 10d. Lazy VanillaJeiTransferBridge.ReflectiveHandles cache + rebind on loadMappings.
+                check(!rt.isJeiCheatEnabled(), "jei.cheat_mode defaults to false (fail-closed)");
+                rt.setConfig(HostCoreRuntime.CFG_JEI_CHEAT_MODE, "true");
+                check(rt.isJeiCheatEnabled(), "setConfig jei.cheat_mode=true enables cheat mode");
+                rt.setConfig(HostCoreRuntime.CFG_JEI_CHEAT_MODE, "false");
+                check(!rt.isJeiCheatEnabled(), "setConfig jei.cheat_mode=false disables cheat mode");
+                ClassLoader tcl = HostCoreRuntimeTest.class.getClassLoader();
+                VanillaJeiTransferBridge.ReflectiveHandles h1 = rt.jeiTransferHandles(tcl);
+                VanillaJeiTransferBridge.ReflectiveHandles h2 = rt.jeiTransferHandles(tcl);
+                check(h1 != null && h1 == h2, "jeiTransferHandles cached for same SymbolTable and ClassLoader");
+                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]));
+                VanillaJeiTransferBridge.ReflectiveHandles h3 = rt.jeiTransferHandles(tcl);
+                check(h3 != null && h3 != h1, "jeiTransferHandles rebinds after loadMappings");
+
+                // 10e. PacketArena C2S/S2C routing + HOOK_NET_S2C notification + unrelated channel preserved.
+                check(rt.packetArenaAddress() != 0L, "packetArena allocated on init");
+                checkEq(rt.packetArenaAddress(), rt.hostFrame().getLong(HostAbi.HF_PACKET_ARENA_ADDR),
+                    "HF_PACKET_ARENA_ADDR published");
+                checkEq(rt.packetArenaAddress(), MarrowBridge.packetArenaAddr, "MarrowBridge.packetArenaAddr published");
+
+                final AtomicReference<String> seenS2cChan = new AtomicReference<String>();
+                final AtomicReference<byte[]> seenS2cBytes = new AtomicReference<byte[]>();
+                rt.setNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+                    @Override
+                    public boolean sendS2c(long playerEntityId, String channel, byte[] payload, int off, int len) {
+                        seenS2cChan.set(channel);
+                        seenS2cBytes.set(Arrays.copyOfRange(payload, off, off + len));
+                        return true;
+                    }
+                });
+                final List<String> seenC2s = new ArrayList<String>();
+                rt.setJeiPayloadHandler(new HostCoreRuntime.JeiPayloadHandler() {
+                    @Override
+                    public boolean onJeiPayload(long senderPlayerId, String channel, byte[] payload, int off, int len) {
+                        seenC2s.add(channel + ":" + senderPlayerId + ":" + len);
+                        return true;
+                    }
+                });
+                byte[] jut = buildJut1Packet(5); // HEAL
+                check(rt.pushNetC2s(77L, VanillaJeiTransferBridge.UTILITY_CHANNEL, jut, 0, jut.length),
+                    "pushNetC2s accepted JUT1");
+                byte[] other = new byte[] { 1, 2, 3 };
+                check(rt.pushNetC2s(77L, "marrow:other_mod", other, 0, other.length),
+                    "pushNetC2s accepted unrelated channel");
+                rt.onServerTick(null);
+                checkEq(1, seenC2s.size(), "drainJeiC2sPackets drained only JEI channel");
+                checkEq(VanillaJeiTransferBridge.UTILITY_CHANNEL + ":77:24", seenC2s.get(0),
+                    "JEI payload handler saw expected channel/sender/len");
+                checkEq(0, rt.drainJeiC2sPackets(), "unrelated head-of-line channel left untouched");
+
+                byte[] s2cPayload = new byte[VanillaJeiTransferBridge.JEI_TRANSFER_RESULT_S2C_BYTES];
+                s2cPayload[0] = (byte) VanillaJeiTransferBridge.PKT_JEI_TRANSFER_RESULT_S2C;
+                b.dispatchedHooks.clear();
+                check(rt.sendNetS2c(77L, VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, s2cPayload),
+                    "sendNetS2c returned true");
+                checkEq(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, seenS2cChan.get(), "NetS2cSender saw channel");
+                checkEq(48, seenS2cBytes.get().length, "NetS2cSender saw 48 B payload");
+                byte[] popped = rt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
+                check(popped != null && popped.length == 48, "PacketArena S2C popped 48 B payload");
+                checkEq(0, countHook(b, HostAbi.HOOK_NET_S2C), "HOOK_NET_S2C deferred until client tick");
+                rt.onClientTick(null, HostAbi.MC_1_21_1);
+                checkEq(1, countHook(b, HostAbi.HOOK_NET_S2C), "HOOK_NET_S2C dispatched on client tick");
+
+                // 10f. Utility dispatch fail-closed 403 when cheatEnabled=false and 400 on bad length.
+                VanillaJeiTransferBridge.UtilityResult badLen = rt.dispatchJeiUtility(
+                    new byte[] { 1, 2 }, 0, 2, new Object(), null, null, tcl);
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_BAD_REQUEST, badLen.statusCode,
+                    "bad utility length returns 400");
+                VanillaJeiTransferBridge.UtilityResult deniedOff = rt.dispatchJeiUtility(
+                    buildJup1Packet(1, 5), 0, VanillaJeiTransferBridge.UTILITY_PKT_BYTES, new Object(), null, null, tcl);
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, deniedOff.statusCode,
+                    "JUP1 returns 403 when jei.cheat_mode is false");
+                rt.setJeiCheatEnabled(true);
+                VanillaJeiTransferBridge.UtilityResult deniedNoPerm = rt.dispatchJeiUtility(
+                    jut, 0, jut.length, new Object(), null, null, tcl);
+                checkEq(VanillaJeiTransferBridge.UTILITY_STATUS_FORBIDDEN, deniedNoPerm.statusCode,
+                    "JUT1 returns 403 when player lacks OP level 2 / unmapped permissions");
+            } finally {
+                rt.shutdown();
+            }
+            check(!suite.isInitialized(), "rt.shutdown shut down VesselSuite");
+            check(shutdownEvents.get() >= 1, "VesselSuite.onShutdown fired on rt.shutdown");
+            checkEq(0L, MarrowBridge.packetArenaAddr, "MarrowBridge.packetArenaAddr cleared on shutdown");
+
+            // 10g. streamMinecraftFonts streams include/default.json before default.json when referenced.
+            String base = "com/marrow/hostcore/HostCoreRuntimeTest$";
+            byte[] fontMvmap = buildMvmap(
+                HostAbi.MC_26_1_2,
+                new String[][] {
+                    { "net/minecraft/resources/Identifier", base + "FakeFontId" },
+                    { "net/minecraft/server/packs/resources/Resource", base + "FakeFontResource" },
+                    { "net/minecraft/server/packs/resources/ResourceManager", base + "FakeFontResourceManager" }
+                },
+                new String[0][],
+                new String[0][]
+            );
+            MockBackend bf = new MockBackend();
+            HostCoreRuntime rtf = new HostCoreRuntime(bf, tmp.resolve("v13-font"), HostAbi.MC_26_1_2, true, false, false);
+            try {
+                rtf.loadMappings(fontMvmap);
+                rtf.init(0L);
+                FakeFontResourceManager rm = new FakeFontResourceManager();
+                byte[] refDef = "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/default\"}]}"
+                    .getBytes(StandardCharsets.UTF_8);
+                byte[] incDef = "{\"providers\":[{\"type\":\"bitmap\",\"file\":\"minecraft:font/ascii.png\"}]}"
+                    .getBytes(StandardCharsets.UTF_8);
+                rm.entries.put("minecraft:font/default.json", refDef);
+                rm.entries.put("minecraft:font/include/default.json", incDef);
+                bf.configOrder.clear();
+                rtf.setClientInstance(new FakeMcClient(rm));
+                int idxInc = bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX);
+                int idxDef = bf.configOrder.indexOf(HostCoreRuntime.CFG_MC_FONT_DEFAULT_JSON_HEX);
+                check(idxInc >= 0, "include/default.json streamed when referenced by default.json");
+                check(idxDef > idxInc, "include/default.json streamed before default.json");
+                // Deduplicated on repeat reload.
+                int writes = bf.setConfigCalls.get();
+                rtf.onResourceReloadComplete();
+                checkEq(writes, bf.setConfigCalls.get(), "identical include/default.json deduplicated");
+                // Cleared when default.json stops referencing include/default or include/space.
+                rm.entries.put("minecraft:font/default.json", "{\"providers\":[]}".getBytes(StandardCharsets.UTF_8));
+                rtf.onResourceReloadComplete();
+                checkEq("", bf.configs.get(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX),
+                    "include/default.json cleared when no longer referenced");
+                // Also triggered by minecraft:include/space reference.
+                rm.entries.put("minecraft:font/default.json",
+                    "{\"providers\":[{\"type\":\"reference\",\"id\":\"minecraft:include/space\"}]}"
+                        .getBytes(StandardCharsets.UTF_8));
+                rtf.onResourceReloadComplete();
+                check(!bf.configs.get(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX).isEmpty(),
+                    "include/default.json streamed when default.json references minecraft:include/space");
+                // Missing include/default.json stays additive (no extra MC_FONT_MISSING).
+                rm.entries.remove("minecraft:font/include/default.json");
+                rtf.onResourceReloadComplete();
+                checkEq("", bf.configs.get(HostCoreRuntime.CFG_MC_FONT_INCLUDE_DEFAULT_JSON_HEX),
+                    "include/default.json cleared when removed");
+            } finally {
+                rtf.shutdown();
+            }
+        } finally {
+            suite.resetForTest();
+            VesselPatchHooks.resetForTest();
+            VesselConfigBridge.applyConfig("vessel.profile", "off");
+        }
+    }
+
+    private static void testV13MidFrameShaderDisableAndPreBindRingMigration(Path tmp) throws Exception {
+        // 11a. Finding #4: same-thread mid-frame shader disable calls endFrame() before setEnabled(false).
+        MockBackend b1 = new MockBackend();
+        HostCoreRuntime rt1 = new HostCoreRuntime(b1, tmp.resolve("v13-gb-same"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            StubGl gl = new StubGl();
+            gl.drawFbo = 3;
+            gl.readFbo = 14;
+            gl.prog = 7;
+            rt1.setGbufferGlCallbacksForTest(gl);
+            rt1.init(0L);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 42;
+            rt1.setGbufferShaderPrograms(true, progs, 10, 0, 1024, 0, 0, 0);
+            rt1.onShaderFrameBegin(rt1.hostFrame().address());
+            rt1.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+            check(rt1.gbufferBridge().isInFrame(), "entered frame before mid-frame disable");
+            checkEq(10, gl.drawFbo, "draw FBO bound to gbuffer FBO 10");
+            checkEq(42, gl.prog, "program bound to terrain shader 42");
+            rt1.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+            check(!rt1.gbufferBridge().isEnabled(), "same-thread disable clears enabled");
+            check(!rt1.gbufferBridge().isInFrame(), "same-thread disable ends active frame");
+            checkEq(3, gl.drawFbo, "same-thread mid-frame disable restored draw FBO 3");
+            checkEq(14, gl.readFbo, "same-thread mid-frame disable restored read FBO 14");
+            checkEq(7, gl.prog, "same-thread mid-frame disable restored program 7");
+        } finally {
+            rt1.shutdown();
+        }
+
+        // 11b. Finding #4: off-thread mid-frame shader disable defers GL restore/disable to onShaderFrameEnd on render thread.
+        MockBackend b2 = new MockBackend();
+        final HostCoreRuntime rt2 = new HostCoreRuntime(b2, tmp.resolve("v13-gb-off"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            StubGl gl = new StubGl();
+            gl.expectedGlThread = Thread.currentThread();
+            gl.drawFbo = 5;
+            gl.readFbo = 6;
+            gl.prog = 9;
+            rt2.setGbufferGlCallbacksForTest(gl);
+            rt2.init(0L);
+            int[] progs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 55;
+            rt2.setGbufferShaderPrograms(true, progs, 12, 0, 1024, 0, 0, 0);
+            rt2.onShaderFrameBegin(rt2.hostFrame().address());
+            rt2.onShaderGbufferStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+
+            final CountDownLatch disabledDone = new CountDownLatch(1);
+            Thread other = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    rt2.setGbufferShaderPrograms(false, null, 0, 0, 0, 0, 0, 0);
+                    disabledDone.countDown();
+                }
+            }, "v13-shader-disable-worker");
+            other.start();
+            check(disabledDone.await(5L, TimeUnit.SECONDS), "off-thread disable returned without blocking");
+            check(gl.wrongThreadGlCaller == null, "off-thread disable made zero GL calls on worker thread");
+            check(rt2.gbufferBridge().isInFrame(), "active frame stays open until render thread onShaderFrameEnd");
+
+            rt2.onShaderFrameEnd();
+            check(gl.wrongThreadGlCaller == null, "onShaderFrameEnd ran GL restore on render thread");
+            check(!rt2.gbufferBridge().isEnabled(), "deferred disable finalized after onShaderFrameEnd");
+            check(!rt2.gbufferBridge().isInFrame(), "frame exited on render thread");
+            checkEq(5, gl.drawFbo, "deferred disable restored draw FBO 5 on render thread");
+            checkEq(6, gl.readFbo, "deferred disable restored read FBO 6 on render thread");
+            checkEq(9, gl.prog, "deferred disable restored program 9 on render thread");
+        } finally {
+            rt2.shutdown();
+        }
+
+        // 11c. Finding #5: pre-bind client events pushed when address==0 are migrated on ensureOffHeapAddressesBound().
+        final boolean[] loaded = new boolean[] { false };
+        final long[] next = new long[] { 0x50000000L };
+        NativeBackend deferred = new NativeBackend() {
+            @Override public String backendName() { return "mock-j21-mig"; }
+            @Override public long hostCapBit() { return HostAbi.HCAP_JNI_8; }
+            @Override public boolean bind(String absDllPath) { loaded[0] = true; return true; }
+            @Override public boolean isBound() { return loaded[0]; }
+            @Override public synchronized OffHeapRegion allocAligned(long bytes, long align) {
+                if (!loaded[0]) {
+                    return new HeapRegion(0L, (int) bytes);
+                }
+                long rem = next[0] % align;
+                if (rem != 0L) next[0] += (align - rem);
+                long addr = next[0];
+                next[0] += ((bytes + align - 1L) / align) * align;
+                return new HeapRegion(addr, (int) bytes);
+            }
+            @Override public int abiVersion() { return HostAbi.ABI_VERSION; }
+            @Override public int init(long frameAddr, long glLoaderAddr) { return frameAddr != 0L ? 0 : -1; }
+            @Override public void shutdown() { loaded[0] = false; }
+            @Override public int dispatch(long frameAddr, long hookBit) { return 0; }
+            @Override public int pollControl(long frameAddr) { return 0; }
+            @Override public void onResize(long frameAddr, int width, int height) {}
+            @Override public long mmapClot(long slot, String clotPath) { return 0L; }
+            @Override public int reloadMod(long slot, String dllPath, String shadowDir) { return 0; }
+            @Override public int setConfig(long flags, String key, String val) { return 0; }
+            @Override public long query(long kind, long arg, long outAddr, long outCap) { return -1L; }
+            @Override public int threadEnter() { return 0; }
+            @Override public void threadLeave() {}
+            @Override public int lastTrap() { return 0; }
+            @Override public void releaseFence() {}
+            @Override public void acquireFence() {}
+            @Override public long loadLongAcquire(long addr) { return 0L; }
+            @Override public void storeLongRelease(long addr, long value) {}
+        };
+        HostCoreRuntime rtMig = new HostCoreRuntime(deferred, tmp.resolve("v13-mig"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            DualSpscRing oldClientRing = rtMig.rings().clientEvent;
+            checkEq(0L, oldClientRing.address(), "pre-bind clientEvent ring address is 0");
+            check(rtMig.pushClientEvent(10, 1, 100, 200, 300), "pre-bind pushClientEvent #1");
+            check(rtMig.pushClientEvent(20, 2, 400, 500, 600), "pre-bind pushClientEvent #2");
+            byte[] rawRec = new byte[(int) HostAbi.EVENT_RECORD_BYTES];
+            HostCoreRuntime.encodeEventRecord(rawRec, 0, 30, 3, 700, 800, 900);
+            check(rtMig.pushClientEventBytes(rawRec, 0, rawRec.length), "pre-bind pushClientEventBytes #3");
+
+            check(deferred.bind("marrow.dll"), "bind deferred backend");
+            rtMig.ensureOffHeapAddressesBound();
+
+            DualSpscRing newClientRing = rtMig.rings().clientEvent;
+            check(newClientRing != oldClientRing, "clientEvent ring replaced after bind");
+            check(newClientRing.address() != 0L, "new clientEvent ring has non-zero address");
+            checkEq(0L, oldClientRing.usedBytes(), "old clientEvent ring drained during migration");
+
+            byte[] r1 = newClientRing.tryPop();
+            byte[] r2 = newClientRing.tryPop();
+            byte[] r3 = newClientRing.tryPop();
+            check(r1 != null && r2 != null && r3 != null, "all 3 pre-bind events preserved in new ring");
+            check(newClientRing.tryPop() == null, "no extra events created");
+            checkEq(100, Xxh64.le32(r1, 4), "event #1 field a preserved in FIFO order");
+            checkEq(400, Xxh64.le32(r2, 4), "event #2 field a preserved in FIFO order");
+            checkEq(700, Xxh64.le32(r3, 4), "event #3 field a preserved in FIFO order");
+        } finally {
+            rtMig.shutdown();
+            VesselSuite.getInstance().resetForTest();
+        }
     }
 
     private static void deleteRecursive(Path root) throws IOException {

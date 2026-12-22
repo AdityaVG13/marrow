@@ -39,6 +39,7 @@ import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
@@ -182,6 +183,7 @@ public final class MinecraftAdapter17Test {
             testWorldEventGate(tmpRoot);
             testMrcpV2Recipes(tmpRoot);
             testTexturesAndCameraOverrideAndCommands(tmpRoot);
+            testV13JeiTransferUtilityAndVesselUnload(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -2211,6 +2213,284 @@ public final class MinecraftAdapter17Test {
             }
         };
         return cl.loadClass(binaryName);
+    }
+
+    // -------------------------------------------------------------------------
+    // V13: VanillaJeiTransferBridge routing (C17 + PacketArena) & VesselSuite unload
+    // -------------------------------------------------------------------------
+
+    public static final class V13Item17 {
+        public final String id;
+        public V13Item17(String id) { this.id = id; }
+    }
+    public static final class V13Stack17 {
+        public final V13Item17 item;
+        public int stackSize;
+        public V13Stack17(V13Item17 item, int stackSize) { this.item = item; this.stackSize = stackSize; }
+        public V13Item17 getItem() { return item; }
+        public int getMaxStackSize() { return 64; }
+        public V13Stack17 copy() { return new V13Stack17(item, stackSize); }
+        public boolean isItemEqual(V13Stack17 o) { return o != null && item == o.item; }
+        public static boolean areItemStackTagsEqual(V13Stack17 a, V13Stack17 b) { return true; }
+    }
+    public static final class V13Slot17 {
+        public V13Stack17 stack;
+        public V13Stack17 getStack() { return stack; }
+        public void putStack(V13Stack17 s) { this.stack = s; }
+        public void onSlotChanged() {}
+        public int getSlotStackLimit() { return 64; }
+        public boolean isItemValid(V13Stack17 s) { return true; }
+        public boolean canTakeStack(V13Player17 p) { return true; }
+    }
+    public static final class V13Container17 {
+        public final List<V13Slot17> inventorySlots = new ArrayList<V13Slot17>();
+        public boolean reachable = true;
+        public int detected;
+        public V13Container17(int n) {
+            for (int i = 0; i < n; i++) {
+                inventorySlots.add(new V13Slot17());
+            }
+        }
+        public void detectAndSendChanges() { detected++; }
+        public boolean canInteractWith(V13Player17 p) { return reachable; }
+    }
+    public static final class V13Caps17 { public boolean isCreativeMode; }
+    public static final class V13Inv17 {
+        public V13Stack17 cursor;
+        public void setItemStack(V13Stack17 s) { this.cursor = s; }
+        public boolean addItemStackToInventory(V13Stack17 s) { return true; }
+    }
+    public static final class V13Player17 {
+        public int entityId;
+        public int opLevel;
+        public float health = 4.0f;
+        public final V13Caps17 capabilities = new V13Caps17();
+        public final V13Inv17 inventory = new V13Inv17();
+        public V13Container17 openContainer;
+        public V13Container17 inventoryContainer;
+        public V13Player17(int entityId) { this.entityId = entityId; }
+        public int getEntityId() { return entityId; }
+        public boolean canCommandSenderUseCommand(int lvl, String cmd) { return opLevel >= lvl; }
+        public float getMaxHealth() { return 20.0f; }
+        public void setHealth(float h) { this.health = h; }
+    }
+    public static final class V13C17Pkt {
+        private final String ch;
+        private final byte[] data;
+        public V13C17Pkt(String ch, byte[] data) { this.ch = ch; this.data = data; }
+        public String func_149559_c() { return ch; }
+        public byte[] func_149558_e() { return data; }
+    }
+
+    private static byte[] buildV13Mvmap17(String[][] cls, String[][] flds, String[][] mtds) throws IOException {
+        List<Object[]> recs = new ArrayList<Object[]>();
+        for (String[] c : cls) {
+            byte[] k = ("C\t" + c[0]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Object[] { Long.valueOf(Xxh64.hash(k, 0L)), k, c[1].getBytes(StandardCharsets.UTF_8), new byte[0], Integer.valueOf(SymbolTable.KIND_CLASS) });
+        }
+        for (String[] f : flds) {
+            byte[] k = ("F\t" + f[0] + "\t" + f[1]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Object[] { Long.valueOf(Xxh64.hash(k, 0L)), k, f[2].getBytes(StandardCharsets.UTF_8), f[3].getBytes(StandardCharsets.UTF_8), Integer.valueOf(SymbolTable.KIND_FIELD) });
+        }
+        for (String[] m : mtds) {
+            byte[] k = ("M\t" + m[0] + "\t" + m[1] + "\t" + m[2]).getBytes(StandardCharsets.UTF_8);
+            recs.add(new Object[] { Long.valueOf(Xxh64.hash(k, 0L)), k, m[3].getBytes(StandardCharsets.UTF_8), m[4].getBytes(StandardCharsets.UTF_8), Integer.valueOf(SymbolTable.KIND_METHOD) });
+        }
+        Collections.sort(recs, new Comparator<Object[]>() {
+            @Override public int compare(Object[] a, Object[] b) {
+                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
+            }
+        });
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int n = recs.size();
+        int[] ko = new int[n], no = new int[n], dof = new int[n];
+        for (int i = 0; i < n; i++) {
+            byte[] kb = (byte[]) recs.get(i)[1];
+            byte[] nb = (byte[]) recs.get(i)[2];
+            byte[] db = (byte[]) recs.get(i)[3];
+            ko[i] = pool.size(); pool.write(kb);
+            no[i] = pool.size(); pool.write(nb);
+            dof[i] = db.length == 0 ? 0 : pool.size(); pool.write(db);
+        }
+        byte[] pb = pool.toByteArray();
+        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
+        byte[] out = new byte[body + SymbolTable.CHECKSUM_BYTES];
+        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, out, 0, 8);
+        Xxh64.putLe32(out, 8, HostAbi.MC_1_7_10);
+        Xxh64.putLe32(out, 12, cls.length);
+        Xxh64.putLe32(out, 16, flds.length);
+        Xxh64.putLe32(out, 20, mtds.length);
+        Xxh64.putLe32(out, 24, pb.length);
+        for (int i = 0; i < n; i++) {
+            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
+            HostCoreRuntime.putLe64(out, o, ((Long) recs.get(i)[0]).longValue());
+            Xxh64.putLe32(out, o + 8, ko[i]);
+            Xxh64.putLe32(out, o + 12, ((byte[]) recs.get(i)[1]).length);
+            Xxh64.putLe32(out, o + 16, no[i]);
+            Xxh64.putLe32(out, o + 20, ((byte[]) recs.get(i)[2]).length);
+            Xxh64.putLe32(out, o + 24, dof[i]);
+            Xxh64.putLe32(out, o + 28, ((byte[]) recs.get(i)[3]).length);
+            Xxh64.putLe32(out, o + 32, ((Integer) recs.get(i)[4]).intValue());
+        }
+        System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
+        System.arraycopy(Blake3.hash(out, 0, body), 0, out, body, SymbolTable.CHECKSUM_BYTES);
+        return out;
+    }
+
+    private static void testV13JeiTransferUtilityAndVesselUnload(Path tmp) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        String cIt = V13Item17.class.getName().replace('.', '/');
+        String cStk = V13Stack17.class.getName().replace('.', '/');
+        String cSl = V13Slot17.class.getName().replace('.', '/');
+        String cCt = V13Container17.class.getName().replace('.', '/');
+        String cCap = V13Caps17.class.getName().replace('.', '/');
+        String cInv = V13Inv17.class.getName().replace('.', '/');
+        String cPl = V13Player17.class.getName().replace('.', '/');
+        String cPkt = V13C17Pkt.class.getName().replace('.', '/');
+        byte[] mvmap = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/item/Item", cIt },
+                { "net/minecraft/item/ItemStack", cStk },
+                { "net/minecraft/inventory/Slot", cSl },
+                { "net/minecraft/inventory/Container", cCt },
+                { "net/minecraft/inventory/ContainerWorkbench", cCt },
+                { "net/minecraft/entity/player/PlayerCapabilities", cCap },
+                { "net/minecraft/entity/player/InventoryPlayer", cInv },
+                { "net/minecraft/entity/Entity", cPl },
+                { "net/minecraft/entity/EntityLivingBase", cPl },
+                { "net/minecraft/entity/player/EntityPlayer", cPl },
+                { "net/minecraft/entity/player/EntityPlayerMP", cPl },
+                { "net/minecraft/network/play/client/C17PacketCustomPayload", cPkt },
+            },
+            new String[][] {
+                { "net/minecraft/inventory/Container", "inventorySlots", "inventorySlots", "Ljava/util/List;" },
+                { "net/minecraft/item/ItemStack", "stackSize", "stackSize", "I" },
+                { "net/minecraft/entity/player/EntityPlayer", "inventory", "inventory", "L" + cInv + ";" },
+                { "net/minecraft/entity/player/EntityPlayer", "capabilities", "capabilities", "L" + cCap + ";" },
+                { "net/minecraft/entity/player/EntityPlayer", "openContainer", "openContainer", "L" + cCt + ";" },
+                { "net/minecraft/entity/player/EntityPlayer", "inventoryContainer", "inventoryContainer", "L" + cCt + ";" },
+                { "net/minecraft/entity/player/PlayerCapabilities", "isCreativeMode", "isCreativeMode", "Z" },
+            },
+            new String[][] {
+                { "net/minecraft/item/ItemStack", "getItem", "()Lnet/minecraft/item/Item;", "getItem", "()L" + cIt + ";" },
+                { "net/minecraft/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I" },
+                { "net/minecraft/item/ItemStack", "copy", "()Lnet/minecraft/item/ItemStack;", "copy", "()L" + cStk + ";" },
+                { "net/minecraft/item/ItemStack", "isItemEqual", "(Lnet/minecraft/item/ItemStack;)Z", "isItemEqual", "(L" + cStk + ";)Z" },
+                { "net/minecraft/item/ItemStack", "areItemStackTagsEqual", "(Lnet/minecraft/item/ItemStack;Lnet/minecraft/item/ItemStack;)Z", "areItemStackTagsEqual", "(L" + cStk + ";L" + cStk + ";)Z" },
+                { "net/minecraft/inventory/Slot", "getStack", "()Lnet/minecraft/item/ItemStack;", "getStack", "()L" + cStk + ";" },
+                { "net/minecraft/inventory/Slot", "putStack", "(Lnet/minecraft/item/ItemStack;)V", "putStack", "(L" + cStk + ";)V" },
+                { "net/minecraft/inventory/Slot", "onSlotChanged", "()V", "onSlotChanged", "()V" },
+                { "net/minecraft/inventory/Slot", "getSlotStackLimit", "()I", "getSlotStackLimit", "()I" },
+                { "net/minecraft/inventory/Slot", "isItemValid", "(Lnet/minecraft/item/ItemStack;)Z", "isItemValid", "(L" + cStk + ";)Z" },
+                { "net/minecraft/inventory/Slot", "canTakeStack", "(Lnet/minecraft/entity/player/EntityPlayer;)Z", "canTakeStack", "(L" + cPl + ";)Z" },
+                { "net/minecraft/inventory/Container", "detectAndSendChanges", "()V", "detectAndSendChanges", "()V" },
+                { "net/minecraft/inventory/Container", "canInteractWith", "(Lnet/minecraft/entity/player/EntityPlayer;)Z", "canInteractWith", "(L" + cPl + ";)Z" },
+                { "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I" },
+                { "net/minecraft/entity/EntityLivingBase", "getMaxHealth", "()F", "getMaxHealth", "()F" },
+                { "net/minecraft/entity/EntityLivingBase", "setHealth", "(F)V", "setHealth", "(F)V" },
+                { "net/minecraft/entity/player/EntityPlayerMP", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z", "canCommandSenderUseCommand", "(ILjava/lang/String;)Z" },
+                { "net/minecraft/entity/player/InventoryPlayer", "setItemStack", "(Lnet/minecraft/item/ItemStack;)V", "setItemStack", "(L" + cStk + ";)V" },
+                { "net/minecraft/entity/player/InventoryPlayer", "addItemStackToInventory", "(Lnet/minecraft/item/ItemStack;)Z", "addItemStackToInventory", "(L" + cStk + ";)Z" },
+                { "net/minecraft/network/play/client/C17PacketCustomPayload", "func_149559_c", "()Ljava/lang/String;", "func_149559_c", "()Ljava/lang/String;" },
+                { "net/minecraft/network/play/client/C17PacketCustomPayload", "func_149558_e", "()[B", "func_149558_e", "()[B" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v13-ad17"), HostAbi.MC_1_7_10, true, false, false);
+        rt.loadMappings(mvmap);
+        final MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+        final V13Item17 plank = new V13Item17("minecraft:planks");
+        final long plankHash = Xxh64.hash("minecraft:planks");
+        ad.setItemIdLookup(new MinecraftAdapter17.ItemIdLookup() {
+            @Override public String idOf(Object item) { return item instanceof V13Item17 ? ((V13Item17) item).id : null; }
+        });
+        rt.setJeiRecipeResolver(new HostCoreRuntime.JeiRecipeResolver() {
+            @Override
+            public HostCoreRuntime.ResolvedJeiRecipe resolveRecipe(
+                int recipeId, long categoryHash, VanillaJeiTransferBridge.VanillaMenuLayout layout
+            ) {
+                if (recipeId == 77) {
+                    return new HostCoreRuntime.ResolvedJeiRecipe(
+                        new VanillaJeiTransferBridge.RecipeSlot[] {
+                            VanillaJeiTransferBridge.RecipeSlot.exact(0, plankHash, 2)
+                        }, 1, 1);
+                }
+                return null;
+            }
+        });
+        final AtomicReference<byte[]> lastS2c = new AtomicReference<byte[]>();
+        rt.setNetS2cSender(new HostCoreRuntime.NetS2cSender() {
+            @Override public boolean sendS2c(long pid, String ch, byte[] p, int o, int l) {
+                lastS2c.set(Arrays.copyOfRange(p, o, o + l));
+                return true;
+            }
+        });
+        final AtomicInteger unloads = new AtomicInteger();
+        suite.registerSubsystem("v13-ad17-u", new VesselSuite.LifecycleListener() {
+            @Override public void onWorldUnload(int dim) { unloads.incrementAndGet(); }
+        });
+        ad.install();
+        try {
+            check(rt.init(0L), "v13 ad17 init");
+            final V13Player17 p = new V13Player17(11);
+            V13Container17 wb = new V13Container17(46);
+            wb.inventorySlots.get(10).stack = new V13Stack17(plank, 8);
+            p.openContainer = wb;
+            ad.onPlayerJoin(p);
+
+            // C17 custom payload transfer (v1 compat 22 B) moves 2 planks into grid slot 1 and emits 48 B S2C.
+            byte[] c2sV1 = new VanillaJeiTransferBridge.JeiTransferC2s(11L, 1, 0, 77, false).encode();
+            ad.onNetC2S(new V13C17Pkt(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL, c2sV1));
+            check(wb.inventorySlots.get(1).stack != null, "1.7.10 grid slot 1 filled");
+            checkEq(2, wb.inventorySlots.get(1).stack.stackSize, "1.7.10 grid slot 1 count == 2");
+            checkEq(6, wb.inventorySlots.get(10).stack.stackSize, "1.7.10 inv slot 10 decremented to 6");
+            check(wb.detected >= 1, "1.7.10 detectAndSendChanges called");
+            check(lastS2c.get() != null && lastS2c.get().length == 48, "1.7.10 sent 48 B JeiTransferResultS2c");
+            VanillaJeiTransferBridge.JeiTransferResultS2c dec =
+                VanillaJeiTransferBridge.JeiTransferResultS2c.decode(lastS2c.get());
+            check(dec.isOk(), "1.7.10 S2C status OK");
+
+            // JUT1 HEAL utility: 403 for non-OP survival even when cheat_mode=true, 200 for OP level 2.
+            byte[] healJut = new byte[VanillaJeiTransferBridge.UTILITY_PACKET_BYTES];
+            Xxh64.putLe32(healJut, 0, VanillaJeiTransferBridge.UTILITY_MAGIC);
+            healJut[4] = 1;
+            healJut[6] = 5; // HEAL
+            checkEq(403, ad.handleJeiUtilityPayload(p, healJut, 0, healJut.length).statusCode,
+                "1.7.10 JUT1 denied 403 when cheat_mode off");
+            rt.setJeiCheatEnabled(true);
+            checkEq(403, ad.handleJeiUtilityPayload(p, healJut, 0, healJut.length).statusCode,
+                "1.7.10 JUT1 denied 403 for non-OP survival");
+            p.opLevel = 2;
+            checkEq(200, ad.handleJeiUtilityPayload(p, healJut, 0, healJut.length).statusCode,
+                "1.7.10 JUT1 allowed 200 for OP level 2");
+            check(p.health == 20.0f, "1.7.10 OP heal restored health to 20.0");
+
+            // Off-thread transfer defers until onServerTick on server thread.
+            ad.onServerTick(new Object());
+            final byte[] c2sV2 = new VanillaJeiTransferBridge.JeiTransferC2sV2(
+                11L, 1, 1, 77, 0L, VanillaJeiTransferBridge.TransferMode.CRAFT_ONE, false).encode();
+            final AtomicReference<VanillaJeiTransferBridge.TransferResult> offRes =
+                new AtomicReference<VanillaJeiTransferBridge.TransferResult>();
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() {
+                    offRes.set(ad.handleJeiTransferPayload(p, c2sV2, 0, c2sV2.length));
+                }
+            }, "v13-ad17-netty");
+            t.start();
+            t.join(5000L);
+            check(offRes.get() == null, "1.7.10 off-thread transfer deferred");
+            ad.onServerTick(new Object());
+            check(wb.detected >= 2, "1.7.10 deferred transfer executed on server tick");
+
+            // onWorldUnload forwards to VesselSuite.
+            ad.onWorldUnload();
+            checkEq(1, unloads.get(), "1.7.10 onWorldUnload forwarded to VesselSuite");
+        } finally {
+            ad.uninstall();
+            rt.shutdown();
+            suite.resetForTest();
+        }
     }
 
     private static int u16(byte[] b, int o) { return ((b[o] & 0xFF) << 8) | (b[o + 1] & 0xFF); }
