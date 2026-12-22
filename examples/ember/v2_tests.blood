@@ -3893,3 +3893,123 @@ test "ember_v2_deferred_escape_and_world_load_respect_host_screen_owner_and_retr
     let calls_cancel: u64 = std.sync.Shared.with_mutex<V2tCloseGate, u64>(gate, |mut g: V2tCloseGate| -> u64 { g.close_calls })
     assert calls_cancel == 1u64
 }
+
+@budget(max_heap_allocs: 0)
+priv fn v2t_budget_on_combat_damage() -> bool needs { marrow.Core, marrow.WorldWrite } {
+    on_combat_damage()
+}
+
+priv fn v2t_seed_combat_player(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    player_id: u32,
+    entity_bits: u64,
+) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| {
+        let pos: marrow.Vec3d = marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }
+        st.players.push(marrow.SimPlayer.new(player_id, 0i32, pos, ai.EntityId { bits: entity_bits }))
+    })
+}
+
+priv fn v2t_combat_info(attacker_id: u64, target_id: u64, flags: u32) -> marrow.CombatEventInfo {
+    marrow.CombatEventInfo {
+        attacker_id
+        target_id
+        weapon_hash: blade_id()
+        damage_in: BLADE_ATTACK_DMG
+        flags
+    }
+}
+
+test "ember_v2_on_combat_damage_applies_ashen_burn_to_victim_without_cancel" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    v2t_seed_combat_player(sim, 10u32, 10u64)
+    v2t_seed_combat_player(sim, 20u32, 20u64)
+    let burn_hash: u64 = ashen_burn_id()
+    assert burn_hash != 0u64
+
+    // 1. Outside HOOK_COMBAT_DAMAGE (zeroed CombatEventInfo): no effect, no cancel, zero allocs.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_combat_info(sim, marrow.combat_event_info_empty())
+    provide { marrow.SimHostV2(sim) } {
+        assert !v2t_budget_on_combat_damage()
+    }
+    assert marrow.sim_player_effect_get(sim, 10u64, burn_hash).is_none()
+    assert marrow.sim_player_effect_get(sim, 20u64, burn_hash).is_none()
+    assert !marrow.sim_event_cancelled(sim)
+
+    // 2. scorching_lvl == 0 (including upper flags set above bit 15): no effect, no cancel, zero allocs.
+    let zero_flags: [u32; 2] = [0u32, 0x0003_0000u32]
+    let zi: u64 = 0u64
+    while zi < 2u64 {
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_combat_info(sim, v2t_combat_info(10u64, 20u64, zero_flags[zi]))
+        provide { marrow.SimHostV2(sim) } {
+            assert !v2t_budget_on_combat_damage()
+        }
+        assert marrow.sim_player_effect_get(sim, 10u64, burn_hash).is_none()
+        assert marrow.sim_player_effect_get(sim, 20u64, burn_hash).is_none()
+        assert !marrow.sim_event_cancelled(sim)
+        zi += 1u64
+    }
+
+    // 3. Self-hit, target_id == 0, and attacker_id == 0: no effect, no cancel, zero allocs.
+    let invalid: [(u64, u64); 3] = [(10u64, 10u64), (10u64, 0u64), (0u64, 20u64)]
+    let ii: u64 = 0u64
+    while ii < 3u64 {
+        let pair: (u64, u64) = invalid[ii]
+        marrow.sim_set_event_cancelled(sim, false)
+        marrow.sim_set_combat_info(sim, v2t_combat_info(pair.0, pair.1, 2u32))
+        provide { marrow.SimHostV2(sim) } {
+            assert !v2t_budget_on_combat_damage()
+        }
+        assert marrow.sim_player_effect_get(sim, 10u64, burn_hash).is_none()
+        assert marrow.sim_player_effect_get(sim, 20u64, burn_hash).is_none()
+        assert !marrow.sim_event_cancelled(sim)
+        ii += 1u64
+    }
+
+    // 4. scorching_lvl == 2, attacker 10 -> target 20: applies 120 ticks to victim 20 only, no cancel.
+    marrow.sim_set_event_cancelled(sim, false)
+    marrow.sim_set_combat_info(sim, v2t_combat_info(10u64, 20u64, 2u32))
+    provide { marrow.SimHostV2(sim) } {
+        assert on_combat_damage()
+    }
+    assert marrow.sim_player_effect_get(sim, 10u64, burn_hash).is_none()
+    let .Some(eff2) = marrow.sim_player_effect_get(sim, 20u64, burn_hash) else { assert false; return }
+    assert eff2.player_entity_id == 20u64
+    assert eff2.effect_hash == burn_hash
+    assert eff2.duration_ticks == 120i32
+    assert eff2.amplifier == BURN_AMPLIFIER
+    assert !eff2.ambient
+    assert eff2.show_particles
+    assert !marrow.sim_event_cancelled(sim)
+
+    // 5. Upper 16 flag bits are ignored and scorching_lvl above 1000 clamps to EN_MAX_SCORCH_LEVEL (60000 ticks).
+    // Steady-state overwrite on target 20 also runs with zero heap allocations.
+    marrow.sim_set_combat_info(sim, v2t_combat_info(10u64, 20u64, 0x0007_0001u32))
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_combat_damage()
+    }
+    let .Some(eff1) = marrow.sim_player_effect_get(sim, 20u64, burn_hash) else { assert false; return }
+    assert eff1.duration_ticks == BURN_DURATION_PER_LVL
+    assert eff1.amplifier == BURN_AMPLIFIER
+    assert !eff1.ambient && eff1.show_particles
+
+    marrow.sim_set_combat_info(sim, v2t_combat_info(10u64, 20u64, 0xFFFFu32))
+    provide { marrow.SimHostV2(sim) } {
+        assert v2t_budget_on_combat_damage()
+    }
+    let .Some(eff_max) = marrow.sim_player_effect_get(sim, 20u64, burn_hash) else { assert false; return }
+    assert eff_max.duration_ticks == EN_MAX_SCORCH_LEVEL.to_i32() * BURN_DURATION_PER_LVL
+    assert eff_max.duration_ticks == 60_000i32
+    assert marrow.sim_player_effect_get(sim, 10u64, burn_hash).is_none()
+    assert !marrow.sim_event_cancelled(sim)
+
+    // 6. Total applied effect count stays strictly 1 (never added to attacker or duplicate entry).
+    let eff_count: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut st: marrow.SimState| -> u64 {
+        st.player_effects.len()
+    })
+    assert eff_count == 1u64
+}
