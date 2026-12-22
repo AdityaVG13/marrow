@@ -113,10 +113,42 @@ public final class NativeShaderBridge {
      */
     public static final int FLAG_SUPPRESS_CLOUDS = HostAbi.SHADER_STATE_FLAG_SUPPRESS_CLOUDS;
 
+    /**
+     * Minimum readable {@code HostFrame} byte length required by
+     * {@link #populateUniformsFromHostFrame(OffHeapRegion, ShaderFrameUniforms)}
+     * (covers through {@link HostAbi#HF_GBUFFER_PROJ} inclusive).
+     */
+    public static final long MIN_HOST_FRAME_UNIFORM_BYTES = HostAbi.HF_GBUFFER_PROJ + 64L;
+
+    private static final float MATRIX_IDENTITY_EPS = 1.0e-5f;
+    private static final double MATRIX_INVERSE_TOL = 1.0e-2d;
+    private static final float MAX_DEPTH_FAR = 1_000_000.0f;
+    private static final float MAX_RENDER_DISTANCE_BLOCKS = 4096.0f;
+    private static final float SUN_ANGLE_UNSET_EPS = 1.0e-5f;
+    private static final long TICKS_PER_DAY = 24000L;
+    private static final double FRAME_TIME_COUNTER_WRAP_SEC = 3600.0d;
+    private static final int MAX_EYE_LIGHT = 240;
+
     private static final char[] HEX_LOWER = new char[] {
         '0', '1', '2', '3', '4', '5', '6', '7',
         '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
     };
+
+    private static final class HostFrameScratch {
+        final float[] proj = new float[16];
+        final float[] mv = new float[16];
+        final float[] inv = new float[16];
+        final double[] invert32 = new double[32];
+        final float[] nearFar = new float[2];
+    }
+
+    private static final ThreadLocal<HostFrameScratch> STATIC_HOST_FRAME_SCRATCH =
+            new ThreadLocal<HostFrameScratch>() {
+                @Override
+                protected HostFrameScratch initialValue() {
+                    return new HostFrameScratch();
+                }
+            };
 
     // -----------------------------------------------------------------------
     // Callback interfaces
@@ -421,12 +453,20 @@ public final class NativeShaderBridge {
     private OffHeapRegion offHeapMsfu;
     private OffHeapRegion offHeapQuery;
 
+    private final HostFrameScratch hostFrameScratch = new HostFrameScratch();
+    private final float[] lastAutoPopulatedMv = new float[16];
+    private final float[] lastAutoPopulatedProj = new float[16];
+
     private String configKey = CFG_SHADER_MSFU_HEX;
     private long queryKind = QUERY_SHADER_STATE;
     private boolean deduplicateUniforms = true;
+    private boolean requirePopulatedProjection;
     private MsfuSink msfuSink;
 
     private boolean hasLastSentMsfu;
+    private boolean hasLastAutoPopulated;
+    private boolean warnedInvalidMatrix;
+    private boolean warnedIdentityProjection;
     private boolean hasAppliedState;
     private long uniformPushCount;
     private long uniformSkipCount;
@@ -477,6 +517,23 @@ public final class NativeShaderBridge {
         return deduplicateUniforms;
     }
 
+    /**
+     * Controls whether {@link #pushUniforms} skips uploading {@code MSFU} snapshots whose
+     * {@code gbufferProjection} is still the identity matrix (default {@code false} for
+     * compatibility with callers transmitting default {@link ShaderFrameUniforms}). Zero and
+     * non-finite G-buffer matrices are always skipped regardless of this flag.
+     */
+    public void setRequirePopulatedProjection(boolean requirePopulatedProjection) {
+        this.requirePopulatedProjection = requirePopulatedProjection;
+        if (!requirePopulatedProjection) {
+            this.warnedIdentityProjection = false;
+        }
+    }
+
+    public boolean isRequirePopulatedProjection() {
+        return requirePopulatedProjection;
+    }
+
     /** Installs an optional zero-copy {@link MsfuSink}, or {@code null} to use {@code setConfig} hex. */
     public void setMsfuSink(MsfuSink msfuSink) {
         this.msfuSink = msfuSink;
@@ -485,6 +542,9 @@ public final class NativeShaderBridge {
     /** Forces the next enabled {@link #pushUniforms} call to transmit even if bytes are unchanged. */
     public void invalidateUniformCache() {
         this.hasLastSentMsfu = false;
+        this.hasLastAutoPopulated = false;
+        this.warnedInvalidMatrix = false;
+        this.warnedIdentityProjection = false;
     }
 
     /** Clears the cached shader state so the next {@link #syncShaderState} re-evaluates cleanly. */
@@ -524,12 +584,53 @@ public final class NativeShaderBridge {
     /**
      * Packs {@code runtime.gbufferBridge().getUniforms()} into the reusable 992-byte {@code MSFU}
      * buffers and transfers it to {@code runtime.backend()} only when enabled.
+     *
+     * <p>When {@code runtime.hostFrame()} carries a valid invertible non-identity projection and
+     * the bridge's uniforms are still unpopulated (or unchanged from the previous auto-population
+     * by this bridge), copies the current frame from {@code HostFrame} via
+     * {@link #populateUniformsFromHostFrame(OffHeapRegion, ShaderFrameUniforms)} before packing so
+     * default identity matrices cannot overwrite valid native {@code HostFrame} transforms.
      */
     public boolean pushUniforms(HostCoreRuntime runtime) {
         if (runtime == null) {
             return false;
         }
-        return pushUniforms(runtime.gbufferBridge(), runtime.backend());
+        ShaderGbufferBridge bridge = runtime.gbufferBridge();
+        NativeBackend backend = runtime.backend();
+        if (bridge == null || !bridge.isEnabled() || (hasAppliedState && !appliedPipelineActive)) {
+            return false;
+        }
+        if (this.msfuSink == null && (backend == null || !backend.isBound())) {
+            return false;
+        }
+        OffHeapRegion hf = runtime.hostFrame();
+        ShaderFrameUniforms uniforms = bridge.getUniforms();
+        if (hf != null && shouldAutoPopulateFromHostFrame(uniforms)) {
+            if (populateUniformsFromHostFrame(hf, uniforms, hostFrameScratch)) {
+                System.arraycopy(uniforms.gbufferModelView, 0, lastAutoPopulatedMv, 0, 16);
+                System.arraycopy(uniforms.gbufferProjection, 0, lastAutoPopulatedProj, 0, 16);
+                hasLastAutoPopulated = true;
+            }
+        }
+        return pushUniforms(bridge, backend);
+    }
+
+    private boolean shouldAutoPopulateFromHostFrame(ShaderFrameUniforms uniforms) {
+        if (uniforms == null) {
+            return false;
+        }
+        if (!hasPopulatedProjection(uniforms)) {
+            return true;
+        }
+        if (hasLastAutoPopulated) {
+            if (Arrays.equals(uniforms.gbufferModelView, lastAutoPopulatedMv)
+                    && Arrays.equals(uniforms.gbufferProjection, lastAutoPopulatedProj)) {
+                return true;
+            }
+            // Caller explicitly updated matrices; stop overriding them from HostFrame.
+            hasLastAutoPopulated = false;
+        }
+        return false;
     }
 
     /**
@@ -537,9 +638,11 @@ public final class NativeShaderBridge {
      * transfers it to {@link #setMsfuSink} (if configured) or {@code backend.setConfig} (hex).
      *
      * <p>Immediately returns {@code false} without serializing when {@code bridge == null} or
-     * {@code !bridge.isEnabled()}. When {@link #isDeduplicateUniforms()} is {@code true} and the
-     * packed bytes match the previous successfully transmitted packet, skips transmission with
-     * zero heap allocation and returns {@code false}.
+     * {@code !bridge.isEnabled()}. Rejects all-zero or non-finite G-buffer matrices, and skips
+     * identity {@code gbufferProjection} when {@link #isRequirePopulatedProjection()} is
+     * {@code true}. When {@link #isDeduplicateUniforms()} is {@code true} and the packed bytes
+     * match the previous successfully transmitted packet, skips transmission with zero heap
+     * allocation and returns {@code false}.
      *
      * @return {@code true} when a packet was transmitted and accepted.
      */
@@ -552,7 +655,31 @@ public final class NativeShaderBridge {
             return false;
         }
 
-        bridge.getUniforms().serializeToLittleEndian(scratchMsfu, 0);
+        ShaderFrameUniforms uniforms = bridge.getUniforms();
+        if (uniforms == null
+                || !isFiniteNonZeroMatrix(uniforms.gbufferProjection)
+                || !isFiniteNonZeroMatrix(uniforms.gbufferModelView)) {
+            uniformSkipCount++;
+            if (!warnedInvalidMatrix) {
+                warnedInvalidMatrix = true;
+                logWarn(diag, "SHADER_MSFU_INVALID_MATRIX",
+                        "Skipped MSFU upload: gbufferModelView or gbufferProjection is zero or non-finite");
+            }
+            return false;
+        }
+        warnedInvalidMatrix = false;
+        if (requirePopulatedProjection && isIdentityMatrix(uniforms.gbufferProjection)) {
+            uniformSkipCount++;
+            if (!warnedIdentityProjection) {
+                warnedIdentityProjection = true;
+                logWarn(diag, "SHADER_MSFU_IDENTITY_PROJECTION",
+                        "Skipped MSFU upload: gbufferProjection is identity while requirePopulatedProjection is enabled");
+            }
+            return false;
+        }
+        warnedIdentityProjection = false;
+
+        uniforms.serializeToLittleEndian(scratchMsfu, 0);
         if (deduplicateUniforms && hasLastSentMsfu && Arrays.equals(scratchMsfu, lastSentMsfu)) {
             uniformSkipCount++;
             return false;
@@ -791,7 +918,7 @@ public final class NativeShaderBridge {
             if (!wasPipeline) {
                 return false;
             }
-            hasLastSentMsfu = false;
+            invalidateUniformCache();
             stateApplyCount++;
             target.apply(false, null, 0, 0, 0, 0, 0, 0);
             return true;
@@ -805,7 +932,7 @@ public final class NativeShaderBridge {
         boolean wasPipeline = (hasAppliedState && appliedPipelineActive) || fallbackEnabled;
         if (!wasPipeline) {
             // Re-enabling shaders must re-upload the MSFU packet even if uniforms match an earlier run.
-            hasLastSentMsfu = false;
+            invalidateUniformCache();
         }
         appliedState.copyFrom(parsedState);
         appliedFlags = rawFlags;
@@ -854,7 +981,7 @@ public final class NativeShaderBridge {
         if (!currentlyEnabled) {
             return false;
         }
-        hasLastSentMsfu = false;
+        invalidateUniformCache();
         stateApplyCount++;
         target.apply(false, null, 0, 0, 0, 0, 0, 0);
         return true;
@@ -986,6 +1113,318 @@ public final class NativeShaderBridge {
         }
         System.arraycopy(lastSentMsfu, 0, dst, offset, MSFU_BYTES);
         return true;
+    }
+
+    // -----------------------------------------------------------------------
+    // HostFrame -> ShaderFrameUniforms synchronization helpers
+    // -----------------------------------------------------------------------
+
+    /**
+     * Returns {@code true} when {@code uniforms} carries a finite, non-zero, non-identity
+     * {@code gbufferProjection} matrix (using the same {@code 1e-5} identity tolerance as
+     * {@code pr_is_identity_mat4} in {@code mods/bloodstream/pass_runner.blood}).
+     */
+    public static boolean hasPopulatedProjection(ShaderFrameUniforms uniforms) {
+        return uniforms != null
+                && isFiniteNonZeroMatrix(uniforms.gbufferProjection)
+                && !isIdentityMatrix(uniforms.gbufferProjection);
+    }
+
+    /**
+     * Returns {@code true} when {@code uniforms} has a populated non-identity projection and a
+     * finite, non-zero {@code gbufferModelView} matrix (identity model-view is permitted for a
+     * level forward camera).
+     */
+    public static boolean hasPopulatedMatrices(ShaderFrameUniforms uniforms) {
+        return hasPopulatedProjection(uniforms)
+                && isFiniteNonZeroMatrix(uniforms.gbufferModelView);
+    }
+
+    /**
+     * Returns {@code true} when {@code hostFrame} covers {@link HostAbi#HF_GBUFFER_PROJ} and holds
+     * a finite, non-zero, non-identity, invertible 4x4 projection matrix. Performs zero heap
+     * allocations in steady state.
+     */
+    public static boolean hasValidHostFrameProjection(OffHeapRegion hostFrame) {
+        if (hostFrame == null || hostFrame.byteSize() < MIN_HOST_FRAME_UNIFORM_BYTES) {
+            return false;
+        }
+        HostFrameScratch s = STATIC_HOST_FRAME_SCRATCH.get();
+        readMat4(hostFrame, HostAbi.HF_GBUFFER_PROJ, s.proj);
+        return isFiniteNonZeroMatrix(s.proj)
+                && !isIdentityMatrix(s.proj)
+                && ShaderGbufferBridge.invert4x4(s.proj, s.inv, s.invert32);
+    }
+
+    /**
+     * Copies the active camera matrices, clip/fog distances, viewport, double-precision camera
+     * positions, world time, celestial vectors, timing counters, weather, eye brightness, and held
+     * light from a little-endian {@code HostFrame} region into {@code dst}, matching
+     * {@code build_iris_uniforms_from_frame} in {@code mods/bloodstream/pass_runner.blood}.
+     *
+     * <p>Fail-closed: returns {@code false} without mutating {@code dst} if {@code hostFrame} or
+     * {@code dst} is {@code null}, if {@code hostFrame} is shorter than
+     * {@link #MIN_HOST_FRAME_UNIFORM_BYTES}, or if {@link HostAbi#HF_GBUFFER_PROJ} is zero,
+     * non-finite, identity, or singular. Leaves shadow matrices untouched. Performs zero heap
+     * allocations in steady state.
+     *
+     * @return {@code true} when {@code hostFrame} held a valid projection and {@code dst} was updated.
+     */
+    public static boolean populateUniformsFromHostFrame(
+            OffHeapRegion hostFrame, ShaderFrameUniforms dst) {
+        return populateUniformsFromHostFrame(hostFrame, dst, STATIC_HOST_FRAME_SCRATCH.get());
+    }
+
+    private static boolean populateUniformsFromHostFrame(
+            OffHeapRegion hf, ShaderFrameUniforms dst, HostFrameScratch s) {
+        if (hf == null || dst == null) {
+            return false;
+        }
+        long byteSize = hf.byteSize();
+        if (byteSize < MIN_HOST_FRAME_UNIFORM_BYTES) {
+            return false;
+        }
+        readMat4(hf, HostAbi.HF_GBUFFER_PROJ, s.proj);
+        if (!isFiniteNonZeroMatrix(s.proj) || isIdentityMatrix(s.proj)) {
+            return false;
+        }
+        if (!ShaderGbufferBridge.invert4x4(s.proj, s.inv, s.invert32)) {
+            return false;
+        }
+
+        int fbW = hf.getInt(HostAbi.HF_FB_WIDTH);
+        int fbH = hf.getInt(HostAbi.HF_FB_HEIGHT);
+        if (fbW > 0 && fbH > 0) {
+            dst.setViewport((float) fbW, (float) fbH);
+        }
+
+        // Model-view matrix: identity is valid (level forward view); ignore zero, non-finite, or singular.
+        readMat4(hf, HostAbi.HF_GBUFFER_MV, s.mv);
+        if (isFiniteNonZeroMatrix(s.mv) && ShaderGbufferBridge.invert4x4(s.mv, s.inv, s.invert32)) {
+            dst.setGbufferModelView(s.mv);
+            if (byteSize >= HostAbi.HF_GBUFFER_MV_INV + 64L) {
+                readMat4(hf, HostAbi.HF_GBUFFER_MV_INV, s.inv);
+                if (isFiniteNonZeroMatrix(s.inv) && isApproxInverse(s.mv, s.inv)) {
+                    System.arraycopy(s.inv, 0, dst.gbufferModelViewInverse, 0, 16);
+                }
+            }
+        } else if (!isFiniteNonZeroMatrix(dst.gbufferModelView)) {
+            ShaderGbufferBridge.setIdentity4x4(s.mv);
+            dst.setGbufferModelView(s.mv);
+        }
+
+        // Projection matrix and inverse (prefer a consistent precomputed inverse when present).
+        dst.setGbufferProjection(s.proj);
+        if (byteSize >= HostAbi.HF_GBUFFER_PROJ_INV + 64L) {
+            readMat4(hf, HostAbi.HF_GBUFFER_PROJ_INV, s.inv);
+            if (isFiniteNonZeroMatrix(s.inv) && isApproxInverse(s.proj, s.inv)) {
+                System.arraycopy(s.inv, 0, dst.gbufferProjectionInverse, 0, 16);
+            }
+        }
+
+        // Clip planes and fog bounds matching build_iris_uniforms_from_frame.
+        if (extractPerspectiveNearFar(s.proj, s.nearFar)) {
+            dst.near = s.nearFar[0];
+            dst.far = s.nearFar[1];
+            dst.fogEnd = s.nearFar[1];
+            dst.fogStart = s.nearFar[1] * 0.75f;
+        } else {
+            if (!Float.isFinite(dst.near) || dst.near <= 0.0f) {
+                dst.near = RenderFrameSync.DEFAULT_DEPTH_NEAR;
+            }
+            float depthFar = hf.getFloat(HostAbi.HF_DEPTH_FAR);
+            if (Float.isFinite(depthFar) && depthFar > dst.near && depthFar <= MAX_DEPTH_FAR) {
+                dst.far = depthFar;
+                dst.fogEnd = depthFar;
+                dst.fogStart = depthFar * 0.75f;
+            } else if (!Float.isFinite(dst.far) || dst.far <= dst.near) {
+                float safeFar = Math.max(RenderFrameSync.DEFAULT_DEPTH_FAR, dst.near + 1.0f);
+                dst.far = safeFar;
+                dst.fogEnd = safeFar;
+                dst.fogStart = safeFar * 0.75f;
+            }
+        }
+        // Prefer OptiFine/Iris chunk render distance (stored in blocks, chunks * 16.0) when set.
+        float renderDist = hf.getFloat(HostAbi.HF_RENDER_DISTANCE);
+        if (Float.isFinite(renderDist) && renderDist > 0.0f
+                && renderDist > dst.near && renderDist <= MAX_RENDER_DISTANCE_BLOCKS) {
+            dst.far = renderDist;
+            dst.fogEnd = renderDist;
+            dst.fogStart = renderDist * 0.75f;
+        }
+
+        double camX = hf.getDouble(HostAbi.HF_CAM_POS);
+        double camY = hf.getDouble(HostAbi.HF_CAM_POS + 8L);
+        double camZ = hf.getDouble(HostAbi.HF_CAM_POS + 16L);
+        dst.setCameraPosition(camX, camY, camZ);
+        double prevX = hf.getDouble(HostAbi.HF_PREV_CAM_POS);
+        double prevY = hf.getDouble(HostAbi.HF_PREV_CAM_POS + 8L);
+        double prevZ = hf.getDouble(HostAbi.HF_PREV_CAM_POS + 16L);
+        dst.previousCameraPosition[0] = Double.isFinite(prevX) ? prevX : dst.cameraPosition[0];
+        dst.previousCameraPosition[1] = Double.isFinite(prevY) ? prevY : dst.cameraPosition[1];
+        dst.previousCameraPosition[2] = Double.isFinite(prevZ) ? prevZ : dst.cameraPosition[2];
+
+        long ticks = hf.getLong(HostAbi.HF_WORLD_TIME_TICKS);
+        long dayRem = ((ticks % TICKS_PER_DAY) + TICKS_PER_DAY) % TICKS_PER_DAY;
+        dst.worldTime = (int) dayRem;
+        long dayNum = ticks >= 0L ? (ticks / TICKS_PER_DAY) : 0L;
+        dst.worldDay = (int) (dayNum % 2147483647L);
+        dst.moonPhase = (int) (dayNum % 8L);
+
+        // HF_SUN_ANGLE_RAD uses vanilla radians (0 = noon, pi/2 = sunset, pi = midnight, 3pi/2 = sunrise).
+        // Treat exact/near-zero as unset (matching mods/bloodstream/lib.blood) and derive from worldTime.
+        float sunRad = hf.getFloat(HostAbi.HF_SUN_ANGLE_RAD);
+        float irisSunAngle;
+        if (Float.isFinite(sunRad) && Math.abs(sunRad) > SUN_ANGLE_UNSET_EPS) {
+            irisSunAngle = (float) (((double) sunRad / (2.0d * Math.PI)) + 0.25d);
+        } else {
+            irisSunAngle = (float) ((double) dayRem / (double) TICKS_PER_DAY);
+        }
+        dst.computeCelestialPositions(irisSunAngle, 0.0f);
+
+        long rawFrameIdx = hf.getLong(HostAbi.HF_FRAME_INDEX);
+        dst.frameCounter = (int) Long.remainderUnsigned(rawFrameIdx, 2147483647L);
+        float dtSec = hf.getFloat(HostAbi.HF_DT_SEC);
+        if (Float.isFinite(dtSec) && dtSec > 0.0f) {
+            dst.frameTime = dtSec;
+        }
+        long timeNs = 0L;
+        if (byteSize >= HostAbi.HF_VIRTUAL_TIME_NS + 8L) {
+            timeNs = hf.getLong(HostAbi.HF_VIRTUAL_TIME_NS);
+        }
+        if (timeNs == 0L) {
+            timeNs = hf.getLong(HostAbi.HF_WALL_TIME_NS);
+        }
+        if (timeNs != 0L) {
+            double secs = unsignedLongToDouble(timeNs) * 1.0e-9d;
+            double wrapped = secs - Math.floor(secs / FRAME_TIME_COUNTER_WRAP_SEC) * FRAME_TIME_COUNTER_WRAP_SEC;
+            float ftc = (float) wrapped;
+            dst.frameTimeCounter = (Float.isFinite(ftc) && ftc >= 0.0f
+                    && ftc < (float) FRAME_TIME_COUNTER_WRAP_SEC) ? ftc : 0.0f;
+        }
+
+        float rain = clamp01(hf.getFloat(HostAbi.HF_RAIN_STRENGTH));
+        dst.rainStrength = rain;
+        dst.wetness = rain;
+        dst.nightVision = clamp01(hf.getFloat(HostAbi.HF_NIGHT_VISION));
+        int eyeWater = hf.getInt(HostAbi.HF_EYE_IN_WATER);
+        dst.isEyeInWater = (eyeWater >= RenderFrameSync.EYE_IN_AIR
+                && eyeWater <= RenderFrameSync.EYE_IN_POWDER_SNOW)
+                ? eyeWater
+                : RenderFrameSync.EYE_IN_AIR;
+        dst.dimensionId = hf.getInt(HostAbi.HF_DIMENSION_ID);
+
+        int blockLight = clampEyeLight(hf.getInt(HostAbi.HF_EYE_BLOCK_LIGHT));
+        int skyLight = clampEyeLight(hf.getInt(HostAbi.HF_EYE_SKY_LIGHT));
+        dst.eyeBrightness[0] = blockLight;
+        dst.eyeBrightness[1] = skyLight;
+        dst.eyeBrightnessSmooth[0] = blockLight;
+        dst.eyeBrightnessSmooth[1] = skyLight;
+
+        float heldLight = clamp01(hf.getFloat(HostAbi.HF_HELD_LIGHT));
+        dst.heldBlockLightValue = Math.round(heldLight * 15.0f);
+        return true;
+    }
+
+    private static void readMat4(OffHeapRegion hf, long baseOffset, float[] dst) {
+        for (int i = 0; i < 16; i++) {
+            dst[i] = hf.getFloat(baseOffset + (long) i * 4L);
+        }
+    }
+
+    private static boolean isFiniteNonZeroMatrix(float[] m) {
+        if (m == null || m.length < 16) {
+            return false;
+        }
+        boolean anyNonZero = false;
+        for (int i = 0; i < 16; i++) {
+            float v = m[i];
+            if (!Float.isFinite(v)) {
+                return false;
+            }
+            if (v != 0.0f) {
+                anyNonZero = true;
+            }
+        }
+        return anyNonZero;
+    }
+
+    private static boolean isIdentityMatrix(float[] m) {
+        if (m == null || m.length < 16) {
+            return false;
+        }
+        for (int i = 0; i < 16; i++) {
+            float v = m[i];
+            if (!Float.isFinite(v)) {
+                return false;
+            }
+            float expected = (i % 5 == 0) ? 1.0f : 0.0f;
+            if (Math.abs(v - expected) > MATRIX_IDENTITY_EPS) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isApproxInverse(float[] a, float[] b) {
+        for (int col = 0; col < 4; col++) {
+            int bCol = col * 4;
+            for (int row = 0; row < 4; row++) {
+                double sum = 0.0d;
+                for (int k = 0; k < 4; k++) {
+                    sum += (double) a[k * 4 + row] * (double) b[bCol + k];
+                }
+                double expected = (row == col) ? 1.0d : 0.0d;
+                if (!Double.isFinite(sum) || Math.abs(sum - expected) > MATRIX_INVERSE_TOL) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean extractPerspectiveNearFar(float[] proj, float[] outNearFar) {
+        float m11 = proj[11];
+        if (!Float.isFinite(m11) || Math.abs(m11 + 1.0f) > 0.01f) {
+            return false;
+        }
+        float m10 = proj[10];
+        float m14 = proj[14];
+        float dn = m10 - 1.0f;
+        float df = m10 + 1.0f;
+        if (Math.abs(dn) < 1.0e-6f || Math.abs(df) < 1.0e-6f) {
+            return false;
+        }
+        float nearP = m14 / dn;
+        float farP = m14 / df;
+        if (Float.isFinite(nearP) && Float.isFinite(farP)
+                && nearP > 0.0f && farP > nearP && farP <= MAX_DEPTH_FAR) {
+            outNearFar[0] = nearP;
+            outNearFar[1] = farP;
+            return true;
+        }
+        return false;
+    }
+
+    private static float clamp01(float v) {
+        if (!Float.isFinite(v) || v <= 0.0f) {
+            return 0.0f;
+        }
+        return v >= 1.0f ? 1.0f : v;
+    }
+
+    private static int clampEyeLight(int v) {
+        if (v <= 0) {
+            return 0;
+        }
+        return v >= MAX_EYE_LIGHT ? MAX_EYE_LIGHT : v;
+    }
+
+    private static double unsignedLongToDouble(long v) {
+        if (v >= 0L) {
+            return (double) v;
+        }
+        return ((double) (v >>> 1)) * 2.0d + (double) (v & 1L);
     }
 
     // -----------------------------------------------------------------------

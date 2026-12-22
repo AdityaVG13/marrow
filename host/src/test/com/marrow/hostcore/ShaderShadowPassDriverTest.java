@@ -71,6 +71,8 @@ public final class ShaderShadowPassDriverTest {
         testExecuteShadowPassClearStateRestoreAndSuppressedExceptions();
         testShadowPassManagedGlStateSyncMc26Restore();
         testNativeShaderBridgeMixedFlagFiltering();
+        testNativeShaderBridgePopulateUniformsFromHostFrame();
+        testNativeShaderBridgePushUniformsGuardsAndAutoPopulate();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
 
@@ -1818,6 +1820,426 @@ public final class ShaderShadowPassDriverTest {
                     "runtime hasShadowProgram true for flags=7");
             checkEq(30, rt.hostFrame().getInt(HostAbi.HF_DEPTHTEX1), "runtime HF_DEPTHTEX1 == 30 for flags=7");
             checkEq(77, rt.gbufferBridge().getDepthtex1Fbo(), "runtime depthtex1Fbo == 77 for flags=7");
+        } finally {
+            if (rt != null) {
+                rt.shutdown();
+            }
+            Files.deleteIfExists(tmp);
+        }
+    }
+
+    private static float[] makePerspective(float fovYDeg, float aspect, float near, float far) {
+        float f = (float) (1.0d / Math.tan(Math.toRadians(fovYDeg) * 0.5d));
+        float[] m = new float[16];
+        m[0] = f / aspect;
+        m[5] = f;
+        m[10] = (far + near) / (near - far);
+        m[11] = -1.0f;
+        m[14] = (2.0f * far * near) / (near - far);
+        return m;
+    }
+
+    private static float[] makeYawRotation(float deg) {
+        double r = Math.toRadians(deg);
+        float c = (float) Math.cos(r);
+        float s = (float) Math.sin(r);
+        float[] m = new float[16];
+        ShaderGbufferBridge.setIdentity4x4(m);
+        m[0] = c;
+        m[2] = -s;
+        m[8] = s;
+        m[10] = c;
+        return m;
+    }
+
+    private static void writeMat4(OffHeapRegion hf, long offset, float[] m) {
+        for (int i = 0; i < 16; i++) {
+            hf.putFloat(offset + (long) i * 4L, m[i]);
+        }
+    }
+
+    private static void testNativeShaderBridgePopulateUniformsFromHostFrame() {
+        checkEq(HostAbi.HF_GBUFFER_PROJ + 64L, NativeShaderBridge.MIN_HOST_FRAME_UNIFORM_BYTES,
+                "MIN_HOST_FRAME_UNIFORM_BYTES matches HF_GBUFFER_PROJ + 64");
+
+        // Predicate checks on ShaderFrameUniforms.
+        ShaderFrameUniforms sentinel = new ShaderFrameUniforms();
+        sentinel.worldTime = 7777;
+        sentinel.dimensionId = 1;
+        sentinel.setViewport(800.0f, 600.0f);
+        check(!NativeShaderBridge.hasPopulatedProjection(null), "null uniforms -> hasPopulatedProjection false");
+        check(!NativeShaderBridge.hasPopulatedProjection(sentinel), "identity proj -> false");
+        check(!NativeShaderBridge.hasPopulatedMatrices(sentinel), "identity proj -> hasPopulatedMatrices false");
+
+        float[] nearId = new float[16];
+        ShaderGbufferBridge.setIdentity4x4(nearId);
+        nearId[0] = 1.0f + 5.0e-6f;
+        System.arraycopy(nearId, 0, sentinel.gbufferProjection, 0, 16);
+        check(!NativeShaderBridge.hasPopulatedProjection(sentinel), "near-identity proj within 1e-5 -> false");
+
+        Arrays.fill(sentinel.gbufferProjection, 0.0f);
+        check(!NativeShaderBridge.hasPopulatedProjection(sentinel), "zero proj -> false");
+        sentinel.gbufferProjection[0] = Float.NaN;
+        check(!NativeShaderBridge.hasPopulatedProjection(sentinel), "NaN proj -> false");
+        ShaderGbufferBridge.setIdentity4x4(sentinel.gbufferProjection);
+
+        // Fail-closed HostFrame rejections must never mutate dst.
+        check(!NativeShaderBridge.hasValidHostFrameProjection(null), "null HostFrame -> false");
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(null, sentinel), "null HostFrame populate -> false");
+        HeapRegion shortHf = new HeapRegion(0L, (int) NativeShaderBridge.MIN_HOST_FRAME_UNIFORM_BYTES - 4);
+        check(!NativeShaderBridge.hasValidHostFrameProjection(shortHf), "short HostFrame -> false");
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(shortHf, sentinel), "short HostFrame populate -> false");
+
+        HeapRegion hf = new HeapRegion(0L, (int) HostAbi.HOST_FRAME_BYTES);
+        hf.putLong(HostAbi.HF_WORLD_TIME_TICKS, 12345L);
+        hf.putInt(HostAbi.HF_DIMENSION_ID, -1);
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(null, null), "null/null -> false");
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(hf, null), "null dst -> false");
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(hf, sentinel), "zero proj rejected");
+
+        float[] id = new float[16];
+        ShaderGbufferBridge.setIdentity4x4(id);
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, id);
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(hf, sentinel), "identity proj rejected");
+
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, nearId);
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(hf, sentinel), "near-identity proj rejected");
+
+        float[] nanProj = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        nanProj[5] = Float.NaN;
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, nanProj);
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(hf, sentinel), "NaN proj rejected");
+
+        float[] infProj = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        infProj[14] = Float.POSITIVE_INFINITY;
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, infProj);
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(hf, sentinel), "Inf proj rejected");
+
+        float[] singular = new float[16];
+        Arrays.fill(singular, 1.0f);
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, singular);
+        check(!NativeShaderBridge.hasValidHostFrameProjection(hf), "singular proj -> hasValid false");
+        check(!NativeShaderBridge.populateUniformsFromHostFrame(hf, sentinel), "singular proj rejected");
+        checkEq(7777, sentinel.worldTime, "rejected populate preserves worldTime");
+        checkEq(1, sentinel.dimensionId, "rejected populate preserves dimensionId");
+        checkNear(800.0f, sentinel.viewWidth, 0.0f, "rejected populate preserves viewWidth");
+
+        // Full valid HostFrame copy (including zero-address region and HF_RENDER_DISTANCE override).
+        hf.clear();
+        float[] proj = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        float[] mv = makeYawRotation(90.0f);
+        float[] projInv = new float[16];
+        float[] mvInv = new float[16];
+        check(ShaderGbufferBridge.invert4x4(proj, projInv), "invert proj");
+        check(ShaderGbufferBridge.invert4x4(mv, mvInv), "invert mv");
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, proj);
+        writeMat4(hf, HostAbi.HF_GBUFFER_MV, mv);
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ_INV, projInv);
+        writeMat4(hf, HostAbi.HF_GBUFFER_MV_INV, mvInv);
+        hf.putInt(HostAbi.HF_FB_WIDTH, 1920);
+        hf.putInt(HostAbi.HF_FB_HEIGHT, 1080);
+        hf.putFloat(HostAbi.HF_DEPTH_FAR, 512.0f);
+        hf.putFloat(HostAbi.HF_RENDER_DISTANCE, 192.0f);
+        hf.putDouble(HostAbi.HF_CAM_POS, 1000000.125d);
+        hf.putDouble(HostAbi.HF_CAM_POS + 8L, 72.5d);
+        hf.putDouble(HostAbi.HF_CAM_POS + 16L, -999999.875d);
+        hf.putDouble(HostAbi.HF_PREV_CAM_POS, 999999.875d);
+        hf.putDouble(HostAbi.HF_PREV_CAM_POS + 8L, 72.25d);
+        hf.putDouble(HostAbi.HF_PREV_CAM_POS + 16L, -1000000.125d);
+        hf.putLong(HostAbi.HF_WORLD_TIME_TICKS, 24000L * 10L + 18000L);
+        hf.putFloat(HostAbi.HF_SUN_ANGLE_RAD, 0.0f); // unset -> derive from worldTime (18000 = 0.75)
+        hf.putLong(HostAbi.HF_FRAME_INDEX, 42L);
+        hf.putFloat(HostAbi.HF_DT_SEC, 0.0125f);
+        hf.putLong(HostAbi.HF_WALL_TIME_NS, 10_000_000_000L);
+        hf.putLong(HostAbi.HF_VIRTUAL_TIME_NS, 3_605_250_000_000L); // wraps mod 3600s -> 5.25s
+        hf.putFloat(HostAbi.HF_RAIN_STRENGTH, 1.5f);
+        hf.putFloat(HostAbi.HF_NIGHT_VISION, -0.25f);
+        hf.putInt(HostAbi.HF_EYE_IN_WATER, RenderFrameSync.EYE_IN_LAVA);
+        hf.putInt(HostAbi.HF_DIMENSION_ID, -1);
+        hf.putInt(HostAbi.HF_EYE_BLOCK_LIGHT, 192);
+        hf.putInt(HostAbi.HF_EYE_SKY_LIGHT, 300); // clamp to 240
+        hf.putFloat(HostAbi.HF_HELD_LIGHT, 14.0f / 15.0f);
+
+        ShaderFrameUniforms u = new ShaderFrameUniforms();
+        u.computeShadowMatrices(0.3f, -20.0f, 160.0f, 2.0f);
+        float[] savedShadowMv = u.shadowModelView.clone();
+        float[] savedShadowProj = u.shadowProjection.clone();
+
+        check(NativeShaderBridge.hasValidHostFrameProjection(hf), "valid HostFrame proj -> true");
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "populate succeeds");
+        check(NativeShaderBridge.hasPopulatedProjection(u), "populated proj -> true");
+        check(NativeShaderBridge.hasPopulatedMatrices(u), "populated matrices -> true");
+        check(Arrays.equals(proj, u.gbufferProjection), "gbufferProjection copied");
+        check(Arrays.equals(mv, u.gbufferModelView), "gbufferModelView copied");
+        check(Arrays.equals(projInv, u.gbufferProjectionInverse), "matching gbufferProjectionInverse copied");
+        check(Arrays.equals(mvInv, u.gbufferModelViewInverse), "matching gbufferModelViewInverse copied");
+        check(Arrays.equals(proj, u.gbufferPreviousProjection), "previous projection seeded before commit");
+        check(Arrays.equals(mv, u.gbufferPreviousModelView), "previous MV seeded before commit");
+        check(Arrays.equals(savedShadowMv, u.shadowModelView), "shadowModelView preserved");
+        check(Arrays.equals(savedShadowProj, u.shadowProjection), "shadowProjection preserved");
+        checkNear(1920.0f, u.viewWidth, 0.0f, "viewWidth 1920");
+        checkNear(1080.0f, u.viewHeight, 0.0f, "viewHeight 1080");
+        checkNear(16.0f / 9.0f, u.aspectRatio, 1.0e-5f, "aspectRatio 16/9");
+        checkNear(0.05f, u.near, 1.0e-4f, "near extracted from perspective proj");
+        checkNear(192.0f, u.far, 1.0e-4f, "HF_RENDER_DISTANCE overrides far (192 blocks)");
+        checkNear(192.0f, u.fogEnd, 1.0e-4f, "fogEnd == far");
+        checkNear(144.0f, u.fogStart, 1.0e-4f, "fogStart == 0.75 * far");
+        checkNear(1000000.125d, u.cameraPosition[0], 0.0d, "camX f64");
+        checkNear(72.5d, u.cameraPosition[1], 0.0d, "camY f64");
+        checkNear(-999999.875d, u.cameraPosition[2], 0.0d, "camZ f64");
+        checkNear(999999.875d, u.previousCameraPosition[0], 0.0d, "prevCamX f64");
+        checkNear(72.25d, u.previousCameraPosition[1], 0.0d, "prevCamY f64");
+        checkNear(-1000000.125d, u.previousCameraPosition[2], 0.0d, "prevCamZ f64");
+        checkEq(18000, u.worldTime, "worldTime 18000");
+        checkEq(10, u.worldDay, "worldDay 10");
+        checkEq(2, u.moonPhase, "moonPhase 2 (10 % 8)");
+        checkNear(0.75f, u.sunAngle, 1.0e-5f, "sunAngle derived from worldTime 18000");
+        checkNear(0.25f, u.shadowAngle, 1.0e-5f, "shadowAngle derived from sunAngle 0.75");
+        checkEq(42, u.frameCounter, "frameCounter 42");
+        checkNear(0.0125f, u.frameTime, 1.0e-6f, "frameTime 0.0125");
+        checkNear(5.25f, u.frameTimeCounter, 1.0e-4f, "frameTimeCounter prefers wrapped virtual time");
+        checkNear(1.0f, u.rainStrength, 0.0f, "rainStrength clamped to 1");
+        checkNear(1.0f, u.wetness, 0.0f, "wetness matches rainStrength");
+        checkNear(0.0f, u.nightVision, 0.0f, "nightVision clamped to 0");
+        checkEq(RenderFrameSync.EYE_IN_LAVA, u.isEyeInWater, "isEyeInWater preserves LAVA (2)");
+        checkEq(-1, u.dimensionId, "dimensionId -1");
+        checkEq(192, u.eyeBrightness[0], "eyeBrightness block 192");
+        checkEq(240, u.eyeBrightness[1], "eyeBrightness sky clamped 240");
+        checkEq(192, u.eyeBrightnessSmooth[0], "eyeBrightnessSmooth block synced");
+        checkEq(240, u.eyeBrightnessSmooth[1], "eyeBrightnessSmooth sky synced");
+        checkEq(14, u.heldBlockLightValue, "heldBlockLightValue 14");
+
+        // Explicit HF_SUN_ANGLE_RAD conversion (0 = noon, pi/2 = sunset, 3pi/2 = sunrise).
+        writeMat4(hf, HostAbi.HF_GBUFFER_MV, id);
+        writeMat4(hf, HostAbi.HF_GBUFFER_MV_INV, id);
+        hf.putFloat(HostAbi.HF_SUN_ANGLE_RAD, (float) (Math.PI * 0.5d));
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "sunset populate");
+        checkNear(0.5f, u.sunAngle, 1.0e-5f, "pi/2 rad -> sunAngle 0.5 (sunset)");
+        checkNear(0.0f, u.shadowAngle, 1.0e-5f, "sunset shadowAngle 0.0");
+        checkNear(-100.0f, u.sunPosition[0], 1.0e-3f, "sunset sun at -X");
+        checkNear(0.0f, u.sunPosition[1], 1.0e-3f, "sunset sun at horizon");
+
+        hf.putFloat(HostAbi.HF_SUN_ANGLE_RAD, (float) (Math.PI * 1.5d));
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "sunrise populate");
+        checkNear(0.0f, u.sunAngle, 1.0e-5f, "3pi/2 rad -> sunAngle 0.0 (sunrise)");
+        checkNear(100.0f, u.sunPosition[0], 1.0e-3f, "sunrise sun at +X");
+
+        // NaN sun angle falls back to worldTime; negative ticks wrap mod 24000 with day 0.
+        hf.putLong(HostAbi.HF_WORLD_TIME_TICKS, -100L);
+        hf.putFloat(HostAbi.HF_SUN_ANGLE_RAD, Float.NaN);
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "negative ticks populate");
+        checkEq(23900, u.worldTime, "negative ticks wrap to 23900");
+        checkEq(0, u.worldDay, "negative ticks worldDay 0");
+        checkEq(0, u.moonPhase, "negative ticks moonPhase 0");
+        checkNear(23900.0f / 24000.0f, u.sunAngle, 1.0e-5f, "NaN sunAngle falls back to worldTime");
+
+        // Stale/mismatched HF_GBUFFER_PROJ_INV and HF_GBUFFER_MV_INV are replaced by fresh invert4x4.
+        float[] proj2 = makePerspective(90.0f, 4.0f / 3.0f, 0.1f, 256.0f);
+        float[] mv2 = makeYawRotation(45.0f);
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, proj2);
+        writeMat4(hf, HostAbi.HF_GBUFFER_MV, mv2);
+        // Leave stale projInv/mvInv from earlier frame in place.
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ_INV, projInv);
+        writeMat4(hf, HostAbi.HF_GBUFFER_MV_INV, mvInv);
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "stale inv populate");
+        check(!Arrays.equals(projInv, u.gbufferProjectionInverse), "stale projInv rejected");
+        check(!Arrays.equals(mvInv, u.gbufferModelViewInverse), "stale mvInv rejected");
+        float[] expectProj2Inv = new float[16];
+        ShaderGbufferBridge.invert4x4(proj2, expectProj2Inv);
+        checkNear(expectProj2Inv[0], u.gbufferProjectionInverse[0], 1.0e-5f, "fresh proj2Inv[0]");
+        checkNear(expectProj2Inv[11], u.gbufferProjectionInverse[11], 1.0e-4f, "fresh proj2Inv[11]");
+
+        // Invalid HF_RENDER_DISTANCE values preserve projection-derived far (matching float32 pass_graph_rt).
+        float expectedProj2Far = proj2[14] / (proj2[10] + 1.0f);
+        float[] badRds = new float[] { 0.0f, -16.0f, 0.05f, Float.NaN, Float.POSITIVE_INFINITY, 4097.0f };
+        for (int i = 0; i < badRds.length; i++) {
+            hf.putFloat(HostAbi.HF_RENDER_DISTANCE, badRds[i]);
+            check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "bad rd ignored idx=" + i);
+            checkNear(expectedProj2Far, u.far, 0.0f, "far stays exact proj2 far when rd invalid idx=" + i);
+        }
+
+        // Non-perspective projection uses HF_DEPTH_FAR, then HF_RENDER_DISTANCE.
+        float[] ortho = new float[16];
+        ShaderGbufferBridge.setIdentity4x4(ortho);
+        ortho[0] = 2.0f;
+        writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, ortho);
+        hf.putFloat(HostAbi.HF_DEPTH_FAR, 640.0f);
+        hf.putFloat(HostAbi.HF_RENDER_DISTANCE, 0.0f);
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "ortho populate");
+        checkNear(640.0f, u.far, 1.0e-4f, "ortho uses HF_DEPTH_FAR");
+        hf.putFloat(HostAbi.HF_RENDER_DISTANCE, 128.0f);
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "ortho rd override");
+        checkNear(128.0f, u.far, 1.0e-4f, "ortho prefers HF_RENDER_DISTANCE");
+
+        // Corrupt zero MV in HostFrame recovers a corrupt zero dst MV to identity.
+        hf.fillZero(HostAbi.HF_GBUFFER_MV, 64L);
+        Arrays.fill(u.gbufferModelView, 0.0f);
+        check(!NativeShaderBridge.hasPopulatedMatrices(u), "zero MV -> hasPopulatedMatrices false");
+        check(NativeShaderBridge.populateUniformsFromHostFrame(hf, u), "recover zero MV");
+        check(Arrays.equals(id, u.gbufferModelView), "zero dst MV reset to identity");
+
+        // Minimal 0x280 HostFrame (no _INV slots, no HF_VIRTUAL_TIME_NS), non-finite cam, out-of-range fields.
+        HeapRegion minHf = new HeapRegion(0L, (int) NativeShaderBridge.MIN_HOST_FRAME_UNIFORM_BYTES);
+        writeMat4(minHf, HostAbi.HF_GBUFFER_PROJ, proj);
+        writeMat4(minHf, HostAbi.HF_GBUFFER_MV, mv);
+        minHf.putInt(HostAbi.HF_FB_WIDTH, 0);
+        minHf.putInt(HostAbi.HF_FB_HEIGHT, 0);
+        minHf.putFloat(HostAbi.HF_DT_SEC, Float.NaN);
+        minHf.putLong(HostAbi.HF_WALL_TIME_NS, 7_500_000_000L);
+        minHf.putLong(HostAbi.HF_FRAME_INDEX, -1L); // unsigned max u64
+        minHf.putDouble(HostAbi.HF_CAM_POS, Double.NaN);
+        minHf.putDouble(HostAbi.HF_CAM_POS + 8L, 12.0d);
+        minHf.putDouble(HostAbi.HF_CAM_POS + 16L, Double.NEGATIVE_INFINITY);
+        minHf.putDouble(HostAbi.HF_PREV_CAM_POS, Double.POSITIVE_INFINITY);
+        minHf.putDouble(HostAbi.HF_PREV_CAM_POS + 8L, Double.NaN);
+        minHf.putDouble(HostAbi.HF_PREV_CAM_POS + 16L, 5.0d);
+        minHf.putInt(HostAbi.HF_EYE_IN_WATER, 99);
+        minHf.putInt(HostAbi.HF_EYE_BLOCK_LIGHT, -10);
+        minHf.putFloat(HostAbi.HF_RAIN_STRENGTH, Float.NaN);
+        check(NativeShaderBridge.populateUniformsFromHostFrame(minHf, u), "minimal 0x280 HostFrame populate");
+        checkNear(1920.0f, u.viewWidth, 0.0f, "zero viewport preserves viewWidth");
+        checkNear(0.0125f, u.frameTime, 1.0e-6f, "NaN dt preserves frameTime");
+        checkNear(7.5f, u.frameTimeCounter, 1.0e-4f, "wall time used when virtual slot absent");
+        check(u.frameCounter >= 0, "unsigned u64 frame index stays non-negative");
+        checkNear(0.0d, u.cameraPosition[0], 0.0d, "NaN camX sanitized to 0");
+        checkNear(12.0d, u.cameraPosition[1], 0.0d, "finite camY kept");
+        checkNear(0.0d, u.cameraPosition[2], 0.0d, "Inf camZ sanitized to 0");
+        checkNear(0.0d, u.previousCameraPosition[0], 0.0d, "Inf prevCamX falls back to camX");
+        checkNear(12.0d, u.previousCameraPosition[1], 0.0d, "NaN prevCamY falls back to camY");
+        checkNear(5.0d, u.previousCameraPosition[2], 0.0d, "finite prevCamZ kept");
+        checkEq(0, u.isEyeInWater, "out-of-range eyeInWater clamped to 0");
+        checkEq(0, u.eyeBrightness[0], "negative block light clamped to 0");
+        checkNear(0.0f, u.rainStrength, 0.0f, "NaN rainStrength clamped to 0");
+    }
+
+    private static void testNativeShaderBridgePushUniformsGuardsAndAutoPopulate() throws IOException {
+        // 1. 2-arg pushUniforms guards: zero/NaN matrices always rejected; identity gated by flag.
+        ShaderGbufferBridge gb = new ShaderGbufferBridge(new FakeShadowGl());
+        gb.setEnabled(true);
+        MockBackend backend = new MockBackend();
+        HostDiagRing diag = new HostDiagRing(64, 0L);
+        NativeShaderBridge nsb = new NativeShaderBridge(diag);
+
+        check(!nsb.isRequirePopulatedProjection(), "requirePopulatedProjection defaults false");
+        ShaderFrameUniforms u = gb.getUniforms();
+        Arrays.fill(u.gbufferProjection, 0.0f);
+        check(!nsb.pushUniforms(gb, backend), "zero projection skipped");
+        checkEq(0, backend.setConfigCalls, "zero proj emits 0 setConfig");
+        checkEq(1L, nsb.uniformSkipCount(), "zero proj increments skipCount");
+        long diagAfterFirst = diag.totalRecorded();
+        check(diagAfterFirst >= 1L, "zero proj logs warning");
+        // Second consecutive invalid frame skips without spamming diagnostic ring.
+        check(!nsb.pushUniforms(gb, backend), "repeat zero projection skipped");
+        checkEq(diagAfterFirst, diag.totalRecorded(), "invalid matrix warning throttled per streak");
+
+        ShaderGbufferBridge.setIdentity4x4(u.gbufferProjection);
+        u.gbufferModelView[0] = Float.NaN;
+        check(!nsb.pushUniforms(gb, backend), "NaN modelView skipped");
+        ShaderGbufferBridge.setIdentity4x4(u.gbufferModelView);
+
+        // requirePopulatedProjection blocks identity projection on 2-arg pushUniforms.
+        nsb.setRequirePopulatedProjection(true);
+        check(nsb.isRequirePopulatedProjection(), "requirePopulatedProjection enabled");
+        check(!nsb.pushUniforms(gb, backend), "identity projection skipped when flag set");
+        checkEq(0, backend.setConfigCalls, "identity proj emits 0 setConfig when flag set");
+        long diagAfterId = diag.totalRecorded();
+        check(diagAfterId > diagAfterFirst, "identity proj logs warning once");
+        check(!nsb.pushUniforms(gb, backend), "repeat identity proj skipped");
+        checkEq(diagAfterId, diag.totalRecorded(), "identity proj warning throttled per streak");
+
+        // Providing a real perspective projection lets push succeed.
+        float[] proj = makePerspective(70.0f, 16.0f / 9.0f, 0.05f, 512.0f);
+        u.setGbufferProjection(proj);
+        check(nsb.pushUniforms(gb, backend), "populated projection succeeds with flag set");
+        checkEq(1, backend.setConfigCalls, "1 setConfig after populating projection");
+
+        // reset() preserves requirePopulatedProjection while clearing caches and warning latches.
+        ShaderGbufferBridge.setIdentity4x4(u.gbufferProjection);
+        check(!nsb.pushUniforms(gb, backend), "identity blocked after valid push");
+        long diagBeforeReset = diag.totalRecorded();
+        check(diagBeforeReset > diagAfterId, "valid push cleared identity warning latch");
+        check(!nsb.pushUniforms(gb, backend), "repeat identity stays throttled before reset");
+        checkEq(diagBeforeReset, diag.totalRecorded(), "no duplicate warning before reset");
+        nsb.reset();
+        check(nsb.isRequirePopulatedProjection(), "reset preserves requirePopulatedProjection");
+        check(!nsb.pushUniforms(gb, backend), "identity blocked again after reset");
+        checkEq(diagBeforeReset + 1L, diag.totalRecorded(), "reset cleared identity warning latch");
+
+        // 2. HostCoreRuntime pushUniforms auto-populates from HostFrame (RC-1) and refreshes per frame.
+        Path tmp = Files.createTempDirectory("marrow-nsb-autopop");
+        MockBackend rtBackend = new MockBackend();
+        HostCoreRuntime rt = null;
+        try {
+            rt = new HostCoreRuntime(rtBackend, tmp, HostAbi.MC_1_21_1, true, false, false);
+            rt.setGbufferGlCallbacksForTest(new FakeShadowGl());
+            NativeShaderBridge rtNsb = new NativeShaderBridge(rt.diagnostics());
+            rtNsb.setRequirePopulatedProjection(true);
+
+            int[] progs = new int[NativeShaderBridge.SHADER_STATE_STAGE_COUNT];
+            progs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+            byte[] gbufPkt = new byte[NativeShaderBridge.SHADER_STATE_BYTES];
+            ShaderState.encode(true, NativeShaderBridge.FLAG_GBUFFERS, 1024, 10, 0, 0, progs, gbufPkt, 0);
+            check(rtNsb.syncShaderState(gbufPkt, rt), "runtime gbuffers enabled");
+
+            // Empty/zero HostFrame + identity uniforms + requirePopulatedProjection -> skipped (no clobber).
+            check(!rtNsb.pushUniforms(rt), "unpopulated runtime skipped when flag set");
+            checkEq(0, rtBackend.setConfigCalls, "0 setConfig when HostFrame also unpopulated");
+
+            // Populate HostFrame with real perspective projection, MV, camera, time, renderDistance, eye light.
+            OffHeapRegion hf = rt.hostFrame();
+            float[] mv1 = makeYawRotation(30.0f);
+            writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, proj);
+            writeMat4(hf, HostAbi.HF_GBUFFER_MV, mv1);
+            hf.putDouble(HostAbi.HF_CAM_POS, 16.5d);
+            hf.putDouble(HostAbi.HF_CAM_POS + 8L, 85.62d);
+            hf.putDouble(HostAbi.HF_CAM_POS + 16L, -95.5d);
+            hf.putLong(HostAbi.HF_WORLD_TIME_TICKS, 6000L);
+            hf.putFloat(HostAbi.HF_RENDER_DISTANCE, 192.0f);
+            hf.putInt(HostAbi.HF_EYE_BLOCK_LIGHT, 64);
+            hf.putInt(HostAbi.HF_EYE_SKY_LIGHT, 240);
+
+            check(rtNsb.pushUniforms(rt), "pushUniforms(rt) auto-populates from HostFrame");
+            checkEq(1, rtBackend.setConfigCalls, "1 setConfig after auto-populate");
+            ShaderFrameUniforms decoded = new ShaderFrameUniforms();
+            decoded.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(rtBackend.lastConfigVal), 0);
+            check(Arrays.equals(proj, decoded.gbufferProjection), "transmitted MSFU has real HostFrame proj");
+            check(Arrays.equals(mv1, decoded.gbufferModelView), "transmitted MSFU has real HostFrame mv1");
+            checkNear(16.5d, decoded.cameraPosition[0], 0.0d, "transmitted MSFU has camX");
+            checkNear(192.0f, decoded.far, 1.0e-3f, "transmitted MSFU has far=192");
+            checkEq(64, decoded.eyeBrightness[0], "transmitted MSFU has eyeBrightness block=64");
+            checkEq(240, decoded.eyeBrightness[1], "transmitted MSFU has eyeBrightness sky=240");
+
+            // Frame 2: HostFrame updates MV and worldTime -> bridge refreshes automatically.
+            float[] mv2 = makeYawRotation(120.0f);
+            writeMat4(hf, HostAbi.HF_GBUFFER_MV, mv2);
+            hf.putLong(HostAbi.HF_WORLD_TIME_TICKS, 13000L);
+            check(rtNsb.pushUniforms(rt), "frame 2 auto-refreshes from HostFrame");
+            checkEq(2, rtBackend.setConfigCalls, "2 setConfig on frame 2");
+            decoded.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(rtBackend.lastConfigVal), 0);
+            check(Arrays.equals(mv2, decoded.gbufferModelView), "frame 2 MSFU has mv2");
+            checkEq(13000, decoded.worldTime, "frame 2 MSFU has worldTime 13000");
+
+            // If HostFrame drops back to zero/identity, previous valid uniforms are retained and deduped.
+            hf.fillZero(HostAbi.HF_GBUFFER_PROJ, 64L);
+            check(!rtNsb.pushUniforms(rt), "zeroed HostFrame does not overwrite valid uniforms");
+            checkEq(2, rtBackend.setConfigCalls, "no extra setConfig when HostFrame cleared");
+            check(Arrays.equals(proj, rt.gbufferBridge().getUniforms().gbufferProjection), "proj retained");
+
+            // Restore HostFrame; once caller explicitly sets a custom projection, bridge stops overwriting it.
+            writeMat4(hf, HostAbi.HF_GBUFFER_PROJ, proj);
+            float[] customProj = makePerspective(45.0f, 1.0f, 0.2f, 128.0f);
+            rt.gbufferBridge().getUniforms().setGbufferProjection(customProj);
+            rt.gbufferBridge().getUniforms().worldTime = 2222;
+            check(rtNsb.pushUniforms(rt), "explicit custom proj pushed");
+            decoded.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(rtBackend.lastConfigVal), 0);
+            check(Arrays.equals(customProj, decoded.gbufferProjection), "explicit custom proj not overwritten");
+            checkEq(2222, decoded.worldTime, "explicit worldTime preserved when caller took over");
+
+            // Recover corrupt zero projection in uniforms when HostFrame holds a valid projection.
+            Arrays.fill(rt.gbufferBridge().getUniforms().gbufferProjection, 0.0f);
+            check(rtNsb.pushUniforms(rt), "corrupt zero u.proj recovered from HostFrame");
+            decoded.deserializeFromLittleEndian(NativeShaderBridge.decodeHex(rtBackend.lastConfigVal), 0);
+            check(Arrays.equals(proj, decoded.gbufferProjection), "recovered proj matches HostFrame");
         } finally {
             if (rt != null) {
                 rt.shutdown();
