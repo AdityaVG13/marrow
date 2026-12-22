@@ -398,3 +398,371 @@ test "pack_loader layout variant caching skips identical outputs and supports on
     assert upgrade_geometry_vertex_for_layout(cp2, fin_i, "final", .Block) is .Err(_)
     assert upgrade_geometry_vertex_for_layout(cp2, 999u32, "gbuffers_terrain", .Block) is .Err(_)
 }
+
+priv fn pll_block_comment(inner: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(inner.len() + 6u64)
+    b.push_byte(47u8)
+    b.push_byte(42u8)
+    b.push_byte(32u8)
+    b.push_str(inner)
+    b.push_byte(32u8)
+    b.push_byte(42u8)
+    b.push_byte(47u8)
+    std.text.from_utf8_lossy(b.view_of())
+}
+
+priv fn pll_find_subslice(hay: str, needle: str) -> u64 {
+    let hb: [u8] = hay
+    let nb: [u8] = needle
+    let hn: u64 = hb.len()
+    let nn: u64 = nb.len()
+    if nn == 0u64 || nn > hn {
+        return hn
+    }
+    let i: u64 = 0u64
+    let limit: u64 = hn - nn
+    while i <= limit {
+        let j: u64 = 0u64
+        let matched: bool = true
+        while j < nn {
+            if hb[i + j] != nb[j] {
+                matched = false
+                break
+            }
+            j += 1u64
+        }
+        if matched {
+            return i
+        }
+        i += 1u64
+    }
+    hn
+}
+
+priv fn pll_build_env_pack_zip() -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let props: std.bytes.Bytes = std.bytes.Bytes.new()
+    props.push_str("#ifdef MC_OS_MAC\n")
+    props.push_str("#define COLORED_LIGHTING 0\n")
+    props.push_str("shadowMapResolution = 512\n")
+    props.push_str("#else\n")
+    props.push_str("#define COLORED_LIGHTING 1\n")
+    props.push_str("shadowMapResolution = 2048\n")
+    props.push_str("#endif\n")
+    props.push_str("#if COLORED_LIGHTING == 0\n")
+    props.push_str("if.colored_lighting_off = true\n")
+    props.push_str("#else\n")
+    props.push_str("if.colored_lighting_off = false\n")
+    props.push_str("#endif\n")
+    props.push_str("#if MC_VERSION >= 260100\n")
+    props.push_str("if.is_mc26 = true\n")
+    props.push_str("#else\n")
+    props.push_str("if.is_mc26 = false\n")
+    props.push_str("#endif\n")
+    props.push_str("if.is_mac_env = defined(MC_OS_MAC)\n")
+    pll_add_text(mut w, "shaders/shaders.properties", std.text.from_utf8_lossy(props.view_of()))
+
+    let comp_fsh: std.bytes.Bytes = std.bytes.Bytes.new()
+    comp_fsh.push_str("#version 120\n")
+    comp_fsh.push_str("#if MC_VERSION >= 260100\n")
+    comp_fsh.push_str("const float shadowDistance = 260.0;\n")
+    comp_fsh.push_str("#else\n")
+    comp_fsh.push_str("const float shadowDistance = 121.0;\n")
+    comp_fsh.push_str("#endif\n")
+    comp_fsh.push_str("void main() {\n")
+    comp_fsh.push_str("#ifdef MC_OS_MAC\n")
+    comp_fsh.push_str(pll_block_comment("DRAWBUFFERS:02"))
+    comp_fsh.push_str("\n#else\n")
+    comp_fsh.push_str(pll_block_comment("DRAWBUFFERS:012"))
+    comp_fsh.push_str("\n#endif\n")
+    comp_fsh.push_str("gl_FragData[0] = vec4(1.0);\n")
+    comp_fsh.push_str("}\n")
+
+    let fs_vsh: str = "#version 120\nvoid main() { gl_Position = ftransform(); }\n"
+    let min_fsh: str = "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n"
+    let geom_vsh: str = "#version 120\nvoid main() { gl_Position = ftransform() + gl_Color * 0.0 + gl_MultiTexCoord0 * 0.0; }\n"
+
+    pll_add_text(mut w, "shaders/composite.vsh", fs_vsh)
+    pll_add_text(mut w, "shaders/composite.fsh", std.text.from_utf8_lossy(comp_fsh.view_of()))
+    pll_add_text(mut w, "shaders/gbuffers_textured_lit.vsh", geom_vsh)
+    pll_add_text(mut w, "shaders/gbuffers_textured_lit.fsh", min_fsh)
+    pll_add_text(mut w, "shaders/gbuffers_terrain.vsh", geom_vsh)
+    pll_add_text(mut w, "shaders/gbuffers_terrain.fsh", min_fsh)
+    pll_add_text(mut w, "shaders/final.vsh", fs_vsh)
+    pll_add_text(mut w, "shaders/final.fsh", min_fsh)
+    w.finish()
+}
+
+test "pl_seed_builtin_pp_macros_with_env forwards mc_version and os_tag and normalizes zero" {
+    let mac_env: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros_with_env(mut mac_env, 330u16, 260102u32, .Mac)
+    assert mac_env.get_cloned_str("MC_VERSION") == .Some("260102")
+    assert mac_env.get_cloned_str("MC_OS_MAC") == .Some("1")
+    assert mac_env.get_cloned_str("MC_OS_WINDOWS").is_none()
+    assert mac_env.get_cloned_str("MC_OS_LINUX").is_none()
+    assert mac_env.get_cloned_str("MC_OS_OTHER").is_none()
+
+    let win_env: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros_with_env(mut win_env, 410u16, 10710u32, .Windows)
+    assert win_env.get_cloned_str("MC_VERSION") == .Some("10710")
+    assert win_env.get_cloned_str("MC_GL_VERSION") == .Some("410")
+    assert win_env.get_cloned_str("MC_OS_WINDOWS") == .Some("1")
+    assert win_env.get_cloned_str("MC_OS_MAC").is_none()
+
+    let lin_env: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros_with_env(mut lin_env, 330u16, 12101u32, .Linux)
+    assert lin_env.get_cloned_str("MC_OS_LINUX") == .Some("1")
+
+    let oth_env: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros_with_env(mut oth_env, 330u16, 12101u32, .Other)
+    assert oth_env.get_cloned_str("MC_OS_OTHER") == .Some("1")
+
+    let zero_env: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros_with_env(mut zero_env, 330u16, 0u32, .None)
+    assert zero_env.get_cloned_str("MC_VERSION") == .Some("12101")
+    assert zero_env.get_cloned_str("MC_OS_MAC").is_none()
+    assert zero_env.get_cloned_str("MC_OS_WINDOWS").is_none()
+    assert zero_env.get_cloned_str("MC_OS_LINUX").is_none()
+    assert zero_env.get_cloned_str("MC_OS_OTHER").is_none()
+
+    let def_env: Map<str, str> = Map.new<str, str>()
+    pl_seed_builtin_pp_macros(mut def_env, 330u16)
+    assert def_env.get_cloned_str("MC_VERSION") == .Some("12101")
+    assert def_env.get_cloned_str("MC_OS_MAC").is_none()
+    assert def_env.get_cloned_str("MC_OS_WINDOWS").is_none()
+
+    // Existing caller entries remain preserved (seed-if-absent).
+    let keep_env: Map<str, str> = Map.new<str, str>()
+    keep_env.insert("MC_VERSION", "11605")
+    pl_seed_builtin_pp_macros_with_env(mut keep_env, 330u16, 260102u32, .Mac)
+    assert keep_env.get_cloned_str("MC_VERSION") == .Some("11605")
+    assert keep_env.get_cloned_str("MC_OS_MAC") == .Some("1")
+
+    // pl_filter_active_glsl_with_env evaluates MC_VERSION and MC_OS_* while legacy wrapper keeps defaults.
+    let snippet: str = "#if MC_VERSION >= 260100 && defined(MC_OS_MAC)\nMAC26\n#else\nLEGACY\n#endif\n"
+    let active_mac: str = pl_filter_active_glsl_with_env(snippet, 330u16, 260102u32, .Mac)
+    assert active_mac.contains("MAC26") && !active_mac.contains("LEGACY")
+    let active_def: str = pl_filter_active_glsl(snippet, 330u16)
+    assert active_def.contains("LEGACY") && !active_def.contains("MAC26")
+
+    // pl_inject_glsl_env_macros places env defines after #version (including after leading comments).
+    let lead_src: str = "// banner\n#version 410 core\nvoid main() {}\n"
+    let lead_out: str = pl_inject_glsl_env_macros(lead_src, 260102u32, .Mac)
+    assert pll_find_subslice(lead_out, "#version 410 core") < pll_find_subslice(lead_out, "#define MC_VERSION 260102")
+    assert pll_find_subslice(lead_out, "#define MC_VERSION 260102") < pll_find_subslice(lead_out, "#define MC_OS_MAC 1")
+    let nover_out: str = pl_inject_glsl_env_macros("void main() {}\n", 260102u32, .None)
+    assert nover_out.starts_with("#ifndef MC_VERSION\n#define MC_VERSION 260102\n#endif\n")
+}
+
+test "compile_zip_pack_with_env propagates MC_VERSION and MC_OS_* to properties and GLSL" {
+    let raw: Vec<u8> = pll_build_env_pack_zip()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+
+    let cp_mac: CompiledZipPack = match compile_zip_pack_with_env(
+        "EnvPack",
+        "shaderpacks/EnvPack.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        260102u32,
+        .Mac,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_mac.mc_version == 260102u32
+    assert cp_mac.os_tag == .Mac
+    assert cp_mac.prop_conditions.get_cloned_str("colored_lighting_off") == .Some(true)
+    assert cp_mac.prop_conditions.get_cloned_str("is_mc26") == .Some(true)
+    assert cp_mac.prop_conditions.get_cloned_str("is_mac_env") == .Some(true)
+    assert cp_mac.meta.shadow_map_resolution == 512i32
+    assert cp_mac.meta.shadow_distance > 259.0f32 && cp_mac.meta.shadow_distance < 261.0f32
+
+    let mac_ci: u64 = pll_find_pass_idx(cp_mac, "composite")
+    assert cp_mac.passes[mac_ci].draw_buffer_count == 2u8
+    assert cp_mac.passes[mac_ci].draw_buffers[0] == 0i8
+    assert cp_mac.passes[mac_ci].draw_buffers[1] == 2i8
+
+    let mac_fsrc: str = cp_mac.passes[mac_ci].fragment.source
+    let mac_vsrc: str = cp_mac.passes[mac_ci].vertex.source
+    assert mac_fsrc.contains("#ifndef MC_VERSION\n#define MC_VERSION 260102\n#endif\n")
+    assert mac_fsrc.contains("#ifndef MC_OS_MAC\n#define MC_OS_MAC 1\n#endif\n")
+    assert !mac_fsrc.contains("#define MC_OS_WINDOWS") && !mac_fsrc.contains("#define MC_OS_LINUX")
+    assert pll_find_subslice(mac_fsrc, "#version ") < pll_find_subslice(mac_fsrc, "#define MC_VERSION 260102")
+    assert pll_find_subslice(mac_fsrc, "#define MC_VERSION 260102") < pll_find_subslice(mac_fsrc, "#define MC_VERSION 12101")
+    assert mac_vsrc.contains("#define MC_VERSION 260102\n")
+    assert mac_vsrc.contains("#define MC_OS_MAC 1\n")
+
+    // On-demand layout upgrade preserves the pack's mc_version and os_tag.
+    let lit_i: u32 = pll_find_pass_idx(cp_mac, "gbuffers_textured_lit").to_u32()
+    match upgrade_geometry_vertex_for_layout(cp_mac, lit_i, "gbuffers_terrain", .Block) {
+        .Ok(up) => {
+            assert up.source.contains("#define MC_VERSION 260102\n")
+            assert up.source.contains("#define MC_OS_MAC 1\n")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Legacy compile_zip_pack stays on 12101 and .None.
+    let cp_def: CompiledZipPack = match compile_zip_pack(
+        "EnvPack",
+        "shaderpacks/EnvPack.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_def.mc_version == 12101u32
+    assert cp_def.os_tag == .None
+    assert cp_def.prop_conditions.get_cloned_str("colored_lighting_off") == .Some(false)
+    assert cp_def.prop_conditions.get_cloned_str("is_mc26") == .Some(false)
+    assert cp_def.prop_conditions.get_cloned_str("is_mac_env") == .Some(false)
+    assert cp_def.meta.shadow_map_resolution == 2048i32
+    assert cp_def.meta.shadow_distance > 120.0f32 && cp_def.meta.shadow_distance < 122.0f32
+
+    let def_ci: u64 = pll_find_pass_idx(cp_def, "composite")
+    assert cp_def.passes[def_ci].draw_buffer_count == 3u8
+    let def_fsrc: str = cp_def.passes[def_ci].fragment.source
+    assert def_fsrc.contains("#define MC_VERSION 12101\n")
+    assert !def_fsrc.contains("#define MC_VERSION 260102")
+    assert !def_fsrc.contains("#ifndef MC_OS_") && !def_fsrc.contains("#define MC_OS_")
+
+    // Zero mc_version with .None matches legacy compile_zip_pack output byte-for-byte.
+    let cp_zero: CompiledZipPack = match compile_zip_pack_with_env(
+        "EnvPack",
+        "shaderpacks/EnvPack.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        0u32,
+        .None,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_zero.mc_version == 12101u32 && cp_zero.os_tag == .None
+    assert cp_zero.passes[pll_find_pass_idx(cp_zero, "composite")].fragment.source == def_fsrc
+
+    // Zero mc_version with .Mac normalizes MC_VERSION to 12101 while emitting MC_OS_MAC 1.
+    let cp_zmac: CompiledZipPack = match compile_zip_pack_with_env(
+        "EnvPack",
+        "shaderpacks/EnvPack.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        0u32,
+        .Mac,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_zmac.mc_version == 12101u32 && cp_zmac.os_tag == .Mac
+    assert cp_zmac.prop_conditions.get_cloned_str("is_mac_env") == .Some(true)
+    assert cp_zmac.prop_conditions.get_cloned_str("is_mc26") == .Some(false)
+    let zmac_fsrc: str = cp_zmac.passes[pll_find_pass_idx(cp_zmac, "composite")].fragment.source
+    assert zmac_fsrc.contains("#define MC_VERSION 12101\n")
+    assert zmac_fsrc.contains("#define MC_OS_MAC 1\n")
+
+    // Older 1.7.10 pack with Windows tag emits MC_VERSION 10710 and MC_OS_WINDOWS 1.
+    let cp_win: CompiledZipPack = match compile_zip_pack_with_env(
+        "EnvPack",
+        "shaderpacks/EnvPack.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        cfg,
+        10710u32,
+        .Windows,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cp_win.mc_version == 10710u32 && cp_win.os_tag == .Windows
+    let win_fsrc: str = cp_win.passes[pll_find_pass_idx(cp_win, "composite")].fragment.source
+    assert win_fsrc.contains("#define MC_VERSION 10710\n")
+    assert win_fsrc.contains("#define MC_OS_WINDOWS 1\n")
+
+    // load_and_select_zip_pack_with_env and legacy load_and_select_zip_pack match compile results.
+    let st_mac: BloodstreamState = BloodstreamState.new()
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    assert load_and_select_zip_pack_with_env(mut st_mac, "EnvPack", "shaderpacks/EnvPack.zip", raw.view_of(), 0i32, opts, cfg, 260102u32, .Mac) == .Ok(0u32)
+    assert st_mac.zip_packs[0].shadow_map_resolution == 512i32
+
+    let st_def: BloodstreamState = BloodstreamState.new()
+    let opts2: ShaderPackOptions = ShaderPackOptions.new()
+    assert load_and_select_zip_pack(mut st_def, "EnvPack", "shaderpacks/EnvPack.zip", raw.view_of(), 0i32, opts2, cfg) == .Ok(0u32)
+    assert st_def.zip_packs[0].shadow_map_resolution == 2048i32
+
+}
+
+test "compile_folder_pack_with_env and compile_shaderpack_path_with_env forward env via MemFs" {
+    let raw: Vec<u8> = pll_build_env_pack_zip()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("game/shaderpacks/EnvDir/shaders")?
+        std.sys.Fs.write_atomic("game/shaderpacks/EnvPack.zip", raw.view_of())?
+        std.sys.Fs.write_atomic(
+            "game/shaderpacks/EnvDir/shaders/shaders.properties",
+            "#if MC_VERSION >= 260100 && defined(MC_OS_MAC)\nif.mac26 = true\n#else\nif.mac26 = false\n#endif\n",
+        )?
+        std.sys.Fs.write_atomic("game/shaderpacks/EnvDir/shaders/final.vsh", "#version 120\nvoid main() { gl_Position = ftransform(); }\n")?
+        std.sys.Fs.write_atomic("game/shaderpacks/EnvDir/shaders/final.fsh", "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")?
+
+        let no_ov2: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+        let dir_mac: CompiledZipPack = match compile_folder_pack_with_env("EnvDir", "game/shaderpacks/EnvDir", 0i32, "", no_ov2.view_of(), cfg, 260102u32, .Mac) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert dir_mac.prop_conditions.get_cloned_str("mac26") == .Some(true)
+        assert dir_mac.passes[0].fragment.source.contains("#define MC_VERSION 260102\n")
+        assert dir_mac.passes[0].fragment.source.contains("#define MC_OS_MAC 1\n")
+
+        let path_mac: CompiledZipPack = match compile_shaderpack_path_with_env("EnvPack", "game/shaderpacks/EnvPack.zip", 0i32, "", no_ov2.view_of(), cfg, 260102u32, .Mac) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert path_mac.prop_conditions.get_cloned_str("is_mc26") == .Some(true)
+
+        let path_def: CompiledZipPack = match compile_shaderpack_path("EnvDir", "game/shaderpacks/EnvDir", 0i32, "", no_ov2.view_of(), cfg) {
+            .Ok(c) => move c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert path_def.prop_conditions.get_cloned_str("mac26") == .Some(false)
+    }
+}

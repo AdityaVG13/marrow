@@ -13,6 +13,8 @@ pub const CORE_GLSL_DEFAULT_VERSION: u16 = 330u16
 /// Target OpenGL Core GLSL version for macOS OpenGL 4.1 Core contexts (`410`).
 pub const CORE_GLSL_MACOS_VERSION: u16 = 410u16
 
+priv const PL_DEFAULT_MC_VERSION: u32 = 12101u32
+
 /// Rendering source backing the currently active or committed Bloodstream selection.
 @derive(Copy, Eq)
 pub enum PackSourceKind {
@@ -421,6 +423,10 @@ pub struct CompiledZipPack {
     pub buffer_objects: Vec<gpu.BufferObjectSpec>
     /// Parsed `scale.<pass> = <sx> [<sy>]` viewport scale overrides from `shaders.properties`.
     pub pass_scales: Vec<gpu.PassScaleSpec>
+    /// Normalized packed Minecraft version used to seed `MC_VERSION` (`12101` when omitted or `0`).
+    pub mc_version: u32
+    /// Host operating system tag used to seed `MC_OS_*` (`.None` when omitted).
+    pub os_tag: glsl.BuiltinOsTag
 }
 
 /// Binary payload and optional `.mcmeta` sampling flags extracted for one custom shaderpack texture.
@@ -1223,6 +1229,8 @@ priv fn upgrade_one_stage(
     opts: glsl.UpgradeOpts,
     use_stage_layout: bool,
     layout: glsl.GbufferVertexLayout,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
     mut all_warnings: Vec<StageDiagnostic>,
 ) -> Result<UpgradedStage, StageDiagnostic> {
     let res: glsl.UpgradeResult = if use_stage_layout {
@@ -1246,12 +1254,13 @@ priv fn upgrade_one_stage(
         push_stage_warning(mut all_warnings, pass_stage, shader_kind, 0u32, file_path, move wmsg)
         wi += 1u64
     }
-    let finalized: str = gpu.finalize_upgraded_glsl_core(
+    let finalized_base: str = gpu.finalize_upgraded_glsl_core(
         res.source,
         stage,
         opts.is_fullscreen_pass,
         opts.target_version,
     )
+    let finalized: str = pl_inject_glsl_env_macros(finalized_base, mc_version, os_tag)
     .Ok(UpgradedStage {
         stage: stage,
         file_path: file_path.clone(),
@@ -2248,9 +2257,139 @@ priv fn pl_strip_directive_comments(raw: [u8]) -> (str, bool) {
     (std.text.from_utf8_lossy(std.bytes.trim_ascii(out.view_of())), in_block)
 }
 
-priv fn pl_seed_builtin_pp_macros(mut env: Map<str, str>, eff_ver: u16) {
+priv fn pl_normalize_mc_version(mc_version: u32) -> u32 {
+    if mc_version == 0u32 { PL_DEFAULT_MC_VERSION } else { mc_version }
+}
+
+priv fn pl_os_tag_macro_name(os_tag: glsl.BuiltinOsTag) -> str {
+    match os_tag {
+        .None => "",
+        .Windows => "MC_OS_WINDOWS",
+        .Mac => "MC_OS_MAC",
+        .Linux => "MC_OS_LINUX",
+        .Other => "MC_OS_OTHER",
+    }
+}
+
+priv fn pl_seed_builtin_pp_macros_with_env(
+    mut env: Map<str, str>,
+    eff_ver: u16,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) {
     let ver_u: u16 = if eff_ver < CORE_GLSL_DEFAULT_VERSION { CORE_GLSL_DEFAULT_VERSION } else { eff_ver }
-    glsl.seed_builtin_macros(mut env, glsl.BuiltinMacroConfig.defaults(12101u32, ver_u.to_u32()))
+    let cfg: glsl.BuiltinMacroConfig = glsl.BuiltinMacroConfig.defaults(
+        pl_normalize_mc_version(mc_version),
+        ver_u.to_u32(),
+    )
+    cfg.os = os_tag
+    glsl.seed_builtin_macros(mut env, cfg)
+}
+
+priv fn pl_seed_builtin_pp_macros(mut env: Map<str, str>, eff_ver: u16) {
+    pl_seed_builtin_pp_macros_with_env(mut env, eff_ver, PL_DEFAULT_MC_VERSION, .None)
+}
+
+priv fn pl_find_version_line_end(raw: [u8]) -> u64 {
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let in_block: bool = false
+    while pos < n {
+        let nl: u64 = std.bytes.find_byte(raw, pos, n, 10u8)
+        let line_end: u64 = if nl > pos && raw[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        let line: [u8] = raw[pos..line_end]
+        let ln: u64 = line.len()
+        let cur: u64 = 0u64
+        if in_block {
+            while cur + 1u64 < ln {
+                if pl_is_block_close(line, cur, ln) {
+                    in_block = false
+                    cur += 2u64
+                    break
+                }
+                cur += 1u64
+            }
+            if in_block {
+                cur = ln
+            }
+        }
+        while !in_block {
+            cur = pl_skip_hspace(line, cur, ln)
+            if cur < ln && pl_is_block_open(line, cur, ln) {
+                let close: u64 = cur + 2u64
+                let closed: bool = false
+                while close + 1u64 < ln {
+                    if pl_is_block_close(line, close, ln) {
+                        cur = close + 2u64
+                        closed = true
+                        break
+                    }
+                    close += 1u64
+                }
+                if !closed {
+                    in_block = true
+                    break
+                }
+            } else {
+                break
+            }
+        }
+        if !in_block && cur < ln {
+            if line[cur] == '#' {
+                let kw_s: u64 = pl_skip_hspace(line, cur + 1u64, ln)
+                let kw_e: u64 = pl_scan_ident_end(line, kw_s, ln)
+                if bytes_match_str(line, kw_s, kw_e, "version") {
+                    return if nl < n { nl + 1u64 } else { n }
+                }
+                return 0u64
+            }
+            if !pl_is_line_comment(line, cur, ln) {
+                return 0u64
+            }
+        }
+        if nl >= n {
+            break
+        }
+        pos = nl + 1u64
+    }
+    0u64
+}
+
+priv fn pl_inject_glsl_env_macros(src: str, mc_version: u32, os_tag: glsl.BuiltinOsTag) -> str {
+    let eff_mc: u32 = pl_normalize_mc_version(mc_version)
+    let os_macro: str = pl_os_tag_macro_name(os_tag)
+    if eff_mc == PL_DEFAULT_MC_VERSION && os_macro.is_empty() {
+        return src.clone()
+    }
+    let raw: [u8] = src
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return ""
+    }
+    let insert_at: u64 = pl_find_version_line_end(raw)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 128u64)
+    if insert_at > 0u64 {
+        out.push_bytes(raw[0u64..insert_at])
+        if raw[insert_at - 1u64] != 10u8 {
+            out.push_byte(10u8)
+        }
+    }
+    if eff_mc != PL_DEFAULT_MC_VERSION {
+        out.push_str("#ifndef MC_VERSION\n#define MC_VERSION ")
+        out.push_u64(eff_mc.to_u64())
+        out.push_str("\n#endif\n")
+    }
+    if !os_macro.is_empty() {
+        out.push_str("#ifndef ")
+        out.push_str(os_macro)
+        out.push_str("\n#define ")
+        out.push_str(os_macro)
+        out.push_str(" 1\n#endif\n")
+    }
+    if insert_at < n {
+        out.push_bytes(raw[insert_at..n])
+    }
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn pl_is_simple_numeric_or_bool(val: str) -> bool {
@@ -2433,17 +2572,22 @@ priv fn pl_macro_is_defined(macros: Map<str, str>, name: str) -> bool {
 }
 
 /// Filters `src` to only lines belonging to active GLSL preprocessor branches under the
-/// built-in `MC_*` environment for `eff_ver`, tracking `#define` and `#undef` sequentially.
-/// Block comments (`DRAWBUFFERS`, `RENDERTARGETS`, `const int colortex*Format`) in active
-/// branches are preserved untouched.
-priv fn pl_filter_active_glsl(src: str, eff_ver: u16) -> str {
+/// built-in `MC_*` environment for `eff_ver`, `mc_version`, and `os_tag`, tracking
+/// `#define` and `#undef` sequentially. Block comments (`DRAWBUFFERS`, `RENDERTARGETS`,
+/// `const int colortex*Format`) in active branches are preserved untouched.
+priv fn pl_filter_active_glsl_with_env(
+    src: str,
+    eff_ver: u16,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) -> str {
     let raw: [u8] = src
     let n: u64 = raw.len()
     if n == 0u64 {
         return ""
     }
     let macros: Map<str, str> = Map.with_capacity<str, str>(64u64)
-    pl_seed_builtin_pp_macros(mut macros, eff_ver)
+    pl_seed_builtin_pp_macros_with_env(mut macros, eff_ver, mc_version, os_tag)
 
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
     let stack: Vec<PlCondFrame> = Vec.with_capacity<PlCondFrame>(16u64)
@@ -2628,6 +2772,12 @@ priv fn pl_filter_active_glsl(src: str, eff_ver: u16) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Filters `src` to active GLSL preprocessor branches under the default `MC_VERSION`
+/// (`12101`) and unset `MC_OS_*` tag for `eff_ver`.
+priv fn pl_filter_active_glsl(src: str, eff_ver: u16) -> str {
+    pl_filter_active_glsl_with_env(src, eff_ver, PL_DEFAULT_MC_VERSION, .None)
+}
+
 priv fn pl_compute_flip_mask_for_pass(
     flips: [glsl.FlipOverride],
     dim_id: i32,
@@ -2658,7 +2808,12 @@ priv fn pl_compute_flip_mask_for_pass(
 /// Re-scans `const` directives and `DRAWBUFFERS`/`RENDERTARGETS` on active preprocessor
 /// branches only, refreshing `graph.consts`, `graph.colortex_formats`, per-pass
 /// `draw_buffers`, `write_colortex_mask`, `flip_mask`, `flip_state_*`, and aggregate masks.
-priv fn pl_refresh_graph_active_directives(mut graph: glsl.CompiledPassGraph, eff_ver: u16) {
+priv fn pl_refresh_graph_active_directives(
+    mut graph: glsl.CompiledPassGraph,
+    eff_ver: u16,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) {
     let new_consts: glsl.ConstDirectives = glsl.ConstDirectives.defaults()
     let used_colortex: u16 = 0u16
     let any_flipped: u16 = 0u16
@@ -2667,12 +2822,12 @@ priv fn pl_refresh_graph_active_directives(mut graph: glsl.CompiledPassGraph, ef
 
     let pi: u64 = 0u64
     while pi < graph.passes.len() {
-        let active_v: str = pl_filter_active_glsl(graph.passes[pi].vertex_src, eff_ver)
-        let active_f: str = pl_filter_active_glsl(graph.passes[pi].fragment_src, eff_ver)
+        let active_v: str = pl_filter_active_glsl_with_env(graph.passes[pi].vertex_src, eff_ver, mc_version, os_tag)
+        let active_f: str = pl_filter_active_glsl_with_env(graph.passes[pi].fragment_src, eff_ver, mc_version, os_tag)
         glsl.scan_const_directives(active_v, mut new_consts)
         glsl.scan_const_directives(active_f, mut new_consts)
         if graph.passes[pi].geometry_src is .Some(gs) {
-            let active_g: str = pl_filter_active_glsl(gs, eff_ver)
+            let active_g: str = pl_filter_active_glsl_with_env(gs, eff_ver, mc_version, os_tag)
             glsl.scan_const_directives(active_g, mut new_consts)
         }
 
@@ -2764,6 +2919,8 @@ priv fn compile_source_map_pack(
     profile: str,
     overrides: [glsl.OptionOverride],
     upgrade_cfg: CoreUpgradeConfig,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
 ) -> Result<CompiledZipPack, StageDiagnostic> {
     let req_profile: str = profile.trim().clone()
     let block_index: glsl.FastBlockIdIndex = match files.get("shaders/block.properties") {
@@ -2786,9 +2943,10 @@ priv fn compile_source_map_pack(
         .None => glsl.ShaderProps.new(),
     }
 
+    let eff_mc: u32 = pl_normalize_mc_version(mc_version)
     let env: Map<str, str> = Map.new<str, str>()
     pl_seed_props_env_from_sources(files, mut env)
-    pl_seed_builtin_pp_macros(mut env, eff_ver)
+    pl_seed_builtin_pp_macros_with_env(mut env, eff_ver, eff_mc, os_tag)
     let merged_overrides: Vec<glsl.OptionOverride> = Vec.with_capacity<glsl.OptionOverride>(overrides.len())
     if !req_profile.is_empty() {
         let pmap: Map<str, str> = match glsl.resolve_profile_map(props_raw, req_profile) {
@@ -2857,6 +3015,8 @@ priv fn compile_source_map_pack(
         req_profile,
         overrides,
         upgrade_cfg,
+        eff_mc,
+        os_tag,
         move prop_conditions,
         move custom_textures,
         Vec.new<PackTextureAsset>(),
@@ -2864,6 +3024,35 @@ priv fn compile_source_map_pack(
         move item_index,
         move entity_index,
     )
+}
+
+/// Compiles, upgrades, and extracts validated custom texture payloads from a `.zip` shaderpack
+/// using explicit `MC_VERSION` (`mc_version`, defaulting to `12101` when `0`) and `MC_OS_*`
+/// (`os_tag`) preprocessor environment macros for both `shaders.properties` and GLSL stages.
+pub fn compile_zip_pack_with_env(
+    name: str,
+    path: str,
+    zip_bytes: [u8],
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+    upgrade_cfg: CoreUpgradeConfig,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) -> Result<CompiledZipPack, StageDiagnostic> {
+    let eff_mc: u32 = pl_normalize_mc_version(mc_version)
+    let files: glsl.SourceMap = match glsl.SourceMap.from_zip(zip_bytes) {
+        .Ok(m) => move m,
+        .Err(err) => return .Err(glsl_err_to_diagnostic(err, path)),
+    }
+    let compiled: CompiledZipPack = match compile_source_map_pack(name, path, mut files, dim_id, profile, overrides, upgrade_cfg, eff_mc, os_tag) {
+        .Ok(c) => move c,
+        .Err(d) => return .Err(move d),
+    }
+    if compiled.custom_textures.len() > 0u64 {
+        compiled.texture_assets = extract_zip_texture_assets(zip_bytes, compiled.custom_textures.view_of())
+    }
+    .Ok(move compiled)
 }
 
 /// Compiles, upgrades, and extracts validated custom texture payloads from a `.zip` shaderpack.
@@ -2876,18 +3065,7 @@ pub fn compile_zip_pack(
     overrides: [glsl.OptionOverride],
     upgrade_cfg: CoreUpgradeConfig,
 ) -> Result<CompiledZipPack, StageDiagnostic> {
-    let files: glsl.SourceMap = match glsl.SourceMap.from_zip(zip_bytes) {
-        .Ok(m) => move m,
-        .Err(err) => return .Err(glsl_err_to_diagnostic(err, path)),
-    }
-    let compiled: CompiledZipPack = match compile_source_map_pack(name, path, mut files, dim_id, profile, overrides, upgrade_cfg) {
-        .Ok(c) => move c,
-        .Err(d) => return .Err(move d),
-    }
-    if compiled.custom_textures.len() > 0u64 {
-        compiled.texture_assets = extract_zip_texture_assets(zip_bytes, compiled.custom_textures.view_of())
-    }
-    .Ok(move compiled)
+    compile_zip_pack_with_env(name, path, zip_bytes, dim_id, profile, overrides, upgrade_cfg, PL_DEFAULT_MC_VERSION, .None)
 }
 
 /// Returns `true` when `path` is an unpacked directory containing a `shaders/` subdirectory.
@@ -2920,6 +3098,35 @@ pub fn load_folder_source_map(pack_dir: str) -> Result<glsl.SourceMap, StageDiag
 }
 
 /// Compiles, upgrades, and extracts validated custom texture payloads from an unpacked
+/// shaderpack directory (`<pack_dir>/shaders/...`) using explicit `MC_VERSION` (`mc_version`,
+/// defaulting to `12101` when `0`) and `MC_OS_*` (`os_tag`) preprocessor macros.
+pub fn compile_folder_pack_with_env(
+    name: str,
+    pack_dir: str,
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+    upgrade_cfg: CoreUpgradeConfig,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) -> Result<CompiledZipPack, StageDiagnostic> needs { std.sys.Fs } {
+    let eff_mc: u32 = pl_normalize_mc_version(mc_version)
+    let clean: str = pl_strip_trailing_seps(pack_dir)
+    let files: glsl.SourceMap = match load_folder_source_map(clean) {
+        .Ok(m) => move m,
+        .Err(d) => return .Err(move d),
+    }
+    let compiled: CompiledZipPack = match compile_source_map_pack(name, clean, mut files, dim_id, profile, overrides, upgrade_cfg, eff_mc, os_tag) {
+        .Ok(c) => move c,
+        .Err(d) => return .Err(move d),
+    }
+    if compiled.custom_textures.len() > 0u64 {
+        compiled.texture_assets = load_folder_texture_assets(clean, compiled.custom_textures.view_of())
+    }
+    .Ok(move compiled)
+}
+
+/// Compiles, upgrades, and extracts validated custom texture payloads from an unpacked
 /// shaderpack directory (`<pack_dir>/shaders/...`).
 pub fn compile_folder_pack(
     name: str,
@@ -2929,19 +3136,37 @@ pub fn compile_folder_pack(
     overrides: [glsl.OptionOverride],
     upgrade_cfg: CoreUpgradeConfig,
 ) -> Result<CompiledZipPack, StageDiagnostic> needs { std.sys.Fs } {
-    let clean: str = pl_strip_trailing_seps(pack_dir)
-    let files: glsl.SourceMap = match load_folder_source_map(clean) {
-        .Ok(m) => move m,
-        .Err(d) => return .Err(move d),
+    compile_folder_pack_with_env(name, pack_dir, dim_id, profile, overrides, upgrade_cfg, PL_DEFAULT_MC_VERSION, .None)
+}
+
+/// Compiles a shaderpack from either an unpacked directory (`<path>/shaders/`) or a `.zip` archive
+/// using explicit `MC_VERSION` (`mc_version`, defaulting to `12101` when `0`) and `MC_OS_*`
+/// (`os_tag`) preprocessor macros.
+pub fn compile_shaderpack_path_with_env(
+    name: str,
+    path: str,
+    dim_id: i32,
+    profile: str,
+    overrides: [glsl.OptionOverride],
+    upgrade_cfg: CoreUpgradeConfig,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
+) -> Result<CompiledZipPack, StageDiagnostic> needs { std.sys.Fs } {
+    let eff_mc: u32 = pl_normalize_mc_version(mc_version)
+    let clean: str = pl_strip_trailing_seps(path.trim())
+    if is_shaderpack_folder(clean) {
+        return compile_folder_pack_with_env(name, clean, dim_id, profile, overrides, upgrade_cfg, eff_mc, os_tag)
     }
-    let compiled: CompiledZipPack = match compile_source_map_pack(name, clean, mut files, dim_id, profile, overrides, upgrade_cfg) {
-        .Ok(c) => move c,
-        .Err(d) => return .Err(move d),
+    match pl_fs_read_regular(clean, glsl.MAX_ZIP_TOTAL_BYTES) {
+        .Some(zbytes) if zbytes.len() > 0u64 => compile_zip_pack_with_env(name, clean, zbytes.view_of(), dim_id, profile, overrides, upgrade_cfg, eff_mc, os_tag),
+        _ => .Err(StageDiagnostic {
+            stage: "",
+            shader_kind: "archive",
+            file: clean,
+            line: 0u32,
+            message: "failed to read shaderpack archive or folder",
+        }),
     }
-    if compiled.custom_textures.len() > 0u64 {
-        compiled.texture_assets = load_folder_texture_assets(clean, compiled.custom_textures.view_of())
-    }
-    .Ok(move compiled)
 }
 
 /// Compiles a shaderpack from either an unpacked directory (`<path>/shaders/`) or a `.zip` archive.
@@ -2953,20 +3178,7 @@ pub fn compile_shaderpack_path(
     overrides: [glsl.OptionOverride],
     upgrade_cfg: CoreUpgradeConfig,
 ) -> Result<CompiledZipPack, StageDiagnostic> needs { std.sys.Fs } {
-    let clean: str = pl_strip_trailing_seps(path.trim())
-    if is_shaderpack_folder(clean) {
-        return compile_folder_pack(name, clean, dim_id, profile, overrides, upgrade_cfg)
-    }
-    match pl_fs_read_regular(clean, glsl.MAX_ZIP_TOTAL_BYTES) {
-        .Some(zbytes) if zbytes.len() > 0u64 => compile_zip_pack(name, clean, zbytes.view_of(), dim_id, profile, overrides, upgrade_cfg),
-        _ => .Err(StageDiagnostic {
-            stage: "",
-            shader_kind: "archive",
-            file: clean,
-            line: 0u32,
-            message: "failed to read shaderpack archive or folder",
-        }),
-    }
+    compile_shaderpack_path_with_env(name, path, dim_id, profile, overrides, upgrade_cfg, PL_DEFAULT_MC_VERSION, .None)
 }
 
 /// Scans `<game_dir>/shaderpacks/` via `std.sys.Fs` for regular `.zip` archives and
@@ -3091,6 +3303,8 @@ priv fn upgrade_compiled_graph(
     req_profile: str,
     overrides: [glsl.OptionOverride],
     upgrade_cfg: CoreUpgradeConfig,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
     move prop_conditions: Map<str, bool>,
     move custom_textures: Vec<glsl.CustomTextureDesc>,
     move texture_assets: Vec<PackTextureAsset>,
@@ -3098,6 +3312,7 @@ priv fn upgrade_compiled_graph(
     move item_index: glsl.FastBlockIdIndex,
     move entity_index: glsl.FastBlockIdIndex,
 ) -> Result<CompiledZipPack, StageDiagnostic> {
+    let eff_mc: u32 = pl_normalize_mc_version(mc_version)
     let eff_cfg: CoreUpgradeConfig = CoreUpgradeConfig {
         target_version: if upgrade_cfg.target_version == 0u16 { CORE_GLSL_DEFAULT_VERSION } else { upgrade_cfg.target_version },
         strip_layout_binding: upgrade_cfg.strip_layout_binding,
@@ -3138,7 +3353,7 @@ priv fn upgrade_compiled_graph(
         }
     }
 
-    pl_refresh_graph_active_directives(mut graph, eff_cfg.target_version)
+    pl_refresh_graph_active_directives(mut graph, eff_cfg.target_version, eff_mc, os_tag)
     let resolved_bindings: Vec<gpu.PassBindingPlan> = gpu.resolve_graph_bindings(graph)
     let raw_passes: u64 = graph.passes.len()
     let upgraded_passes: Vec<UpgradedPass> = Vec.with_capacity<UpgradedPass>(raw_passes)
@@ -3185,6 +3400,8 @@ priv fn upgrade_compiled_graph(
             v_opts,
             use_stage_layout,
             pass_layout,
+            eff_mc,
+            os_tag,
             mut warnings,
         ) {
             .Ok(u) => move u,
@@ -3202,6 +3419,8 @@ priv fn upgrade_compiled_graph(
             f_opts,
             use_stage_layout,
             pass_layout,
+            eff_mc,
+            os_tag,
             mut warnings,
         ) {
             .Ok(u) => move u,
@@ -3234,6 +3453,8 @@ priv fn upgrade_compiled_graph(
                 g_opts,
                 use_stage_layout,
                 pass_layout,
+                eff_mc,
+                os_tag,
                 mut warnings,
             ) {
                 .Ok(u) => move u,
@@ -3346,6 +3567,8 @@ priv fn upgrade_compiled_graph(
                     var_opts,
                     true,
                     req_layout,
+                    eff_mc,
+                    os_tag,
                     mut variant_warnings,
                 ) {
                     .Ok(u) => move u,
@@ -3432,6 +3655,8 @@ priv fn upgrade_compiled_graph(
         texture_assets: move texture_assets,
         buffer_objects: move buffer_objects,
         pass_scales: move pass_scales,
+        mc_version: eff_mc,
+        os_tag: os_tag,
     })
 }
 
@@ -3615,6 +3840,8 @@ pub fn upgrade_geometry_vertex_for_layout(
         v_opts,
         true,
         layout,
+        pack.mc_version,
+        pack.os_tag,
         mut scratch_warnings,
     )
 }
@@ -3685,6 +3912,8 @@ pub fn inspect_zip_pack(
         req_profile,
         overrides,
         CoreUpgradeConfig.default_330(),
+        PL_DEFAULT_MC_VERSION,
+        .None,
         Map.new<str, bool>(),
         Vec.new<glsl.CustomTextureDesc>(),
         Vec.new<PackTextureAsset>(),
@@ -3849,9 +4078,11 @@ pub fn quarantine_to_off(mut st: BloodstreamState, reason: str) {
 /// Compiles and upgrades `zip_bytes` (without touching OpenGL handles), updates `st.zip_packs`,
 /// activates the pack, and retains its compiled pass graph on `st`.
 ///
-/// On any archive, `#include`, profile, or upgrade failure, quarantines `st` cleanly back to `Off`
-/// with the exact diagnostic stored in `st.last_pack_error` and returns `.Err(diag)`.
-pub fn load_and_select_zip_pack(
+/// Uses explicit `MC_VERSION` (`mc_version`, defaulting to `12101` when `0`) and `MC_OS_*`
+/// (`os_tag`) preprocessor macros. On any archive, `#include`, profile, or upgrade failure,
+/// quarantines `st` cleanly back to `Off` with the exact diagnostic stored in `st.last_pack_error`
+/// and returns `.Err(diag)`.
+pub fn load_and_select_zip_pack_with_env(
     mut st: BloodstreamState,
     name: str,
     path: str,
@@ -3859,8 +4090,10 @@ pub fn load_and_select_zip_pack(
     dim_id: i32,
     opts: ShaderPackOptions,
     upgrade_cfg: CoreUpgradeConfig,
+    mc_version: u32,
+    os_tag: glsl.BuiltinOsTag,
 ) -> Result<u32, StageDiagnostic> {
-    let compiled: CompiledZipPack = match compile_zip_pack(
+    let compiled: CompiledZipPack = match compile_zip_pack_with_env(
         name,
         path,
         zip_bytes,
@@ -3868,6 +4101,8 @@ pub fn load_and_select_zip_pack(
         opts.profile,
         opts.overrides.view_of(),
         upgrade_cfg,
+        mc_version,
+        os_tag,
     ) {
         .Ok(c) => move c,
         .Err(diag) => {
@@ -3886,6 +4121,20 @@ pub fn load_and_select_zip_pack(
     st.active_compiled_pack = .Some(move compiled)
     let _ok: bool = select_zip_pack(mut st, slot, true)
     .Ok(slot)
+}
+
+/// Compiles, registers, activates, and retains a `.zip` shaderpack on `st` using the default
+/// `MC_VERSION` (`12101`) and unset `MC_OS_*` tag.
+pub fn load_and_select_zip_pack(
+    mut st: BloodstreamState,
+    name: str,
+    path: str,
+    zip_bytes: [u8],
+    dim_id: i32,
+    opts: ShaderPackOptions,
+    upgrade_cfg: CoreUpgradeConfig,
+) -> Result<u32, StageDiagnostic> {
+    load_and_select_zip_pack_with_env(mut st, name, path, zip_bytes, dim_id, opts, upgrade_cfg, PL_DEFAULT_MC_VERSION, .None)
 }
 
 /// Selects discovered `.zip` shaderpack `zip_idx` cleanly alongside the built-in presets.
