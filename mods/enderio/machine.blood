@@ -2836,11 +2836,29 @@ priv fn sim_add_to_out4(
 }
 
 priv fn ceil_pos_i64(x: f64) -> i64 {
-    if !(x > 0.0f64) || !std.f64.is_finite(x) {
+    if !(x > 0.0f64) {
         return 0i64
     }
     let c: f64 = std.f64.ceil(x)
-    if c >= 1.0e12f64 { 1_000_000_000_000i64 } else { c.to_i64() }
+    if !std.f64.is_finite(c) || c >= 9223372036854774784.0f64 { resource.I64_MAX } else { c.to_i64() }
+}
+
+priv fn floor_pos_i64(x: f64) -> i64 {
+    if !(x > 0.0f64) {
+        return 0i64
+    }
+    let f: f64 = std.f64.floor(x)
+    if !std.f64.is_finite(f) || f >= 9223372036854774784.0f64 { resource.I64_MAX } else { f.to_i64() }
+}
+
+priv fn emch_clamp_duration_i32(dur: u32) -> i32 {
+    if dur == 0u32 {
+        1i32
+    } else if dur > 0x7FFF_FFFFu32 {
+        2_147_483_647i32
+    } else {
+        dur.to_i32()
+    }
 }
 
 priv fn emch_recipe_outputs_have_empty_vial(recipes: craft.RecipeIndex, r: craft.RecipeDef) -> bool {
@@ -2899,7 +2917,7 @@ priv fn can_fit_recipe_outputs_meta(
                 o.count
             } else if apply_bonus {
                 let p: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * ball.bonus_mul.to_f64()
-                o.count * ceil_pos_i64(p)
+                resource.sat_mul_i64(o.count, ceil_pos_i64(p))
             } else {
                 o.count
             }
@@ -2945,10 +2963,10 @@ priv fn emit_recipe_outputs_meta(
                 if apply_main && oi == o_lo {
                     let expected: f64 = o.count.to_f64() * ball.main_mul.to_f64()
                     let whole_f: f64 = std.f64.floor(expected)
-                    let whole: i64 = if whole_f < 0.0f64 { 0i64 } else { whole_f.to_i64() }
+                    let whole: i64 = floor_pos_i64(expected)
                     let frac: f64 = expected - whole_f
-                    let extra: i64 = if frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
-                    emit = whole + extra
+                    let extra: i64 = if std.f64.is_finite(frac) && frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
+                    emit = resource.sat_add_i64(whole, extra)
                 } else {
                     emit = o.count
                 }
@@ -2957,10 +2975,10 @@ priv fn emit_recipe_outputs_meta(
                 let prob: f64 = (o.chance_bps.to_f64() / CHANCE_FULL_F64) * mult
                 if prob > 0.0f64 {
                     let whole_f: f64 = std.f64.floor(prob)
-                    let whole: i64 = if whole_f < 0.0f64 { 0i64 } else { whole_f.to_i64() }
+                    let whole: i64 = floor_pos_i64(prob)
                     let frac: f64 = prob - whole_f
-                    let extra: i64 = if frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
-                    emit = o.count * (whole + extra)
+                    let extra: i64 = if std.f64.is_finite(frac) && frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
+                    emit = resource.sat_mul_i64(o.count, resource.sat_add_i64(whole, extra))
                 }
             }
             if emit > 0i64 {
@@ -3064,11 +3082,11 @@ priv fn emch_award_alloy_xp(mut pool: MachinePool, idx: u64, recipe_id: u32) {
         return
     }
     let prev: i32 = if idx < pool.row_ext.len() { pool.row_ext[idx].xp_frac_milli } else { 0i32 }
-    let total: i32 = prev + milli
-    let whole: i32 = total / 1_000i32
-    let rem: i32 = total % 1_000i32
-    if whole > 0i32 {
-        let _: i64 = MachinePool.xp_store_points(mut pool, idx, whole.to_i64())
+    let total: i64 = prev.to_i64() + milli.to_i64()
+    let whole: i64 = total / 1_000i64
+    let rem: i32 = (total % 1_000i64).to_i32()
+    if whole > 0i64 {
+        let _: i64 = MachinePool.xp_store_points(mut pool, idx, whole)
     }
     if idx < pool.row_ext.len() {
         pool.row_ext[idx].xp_frac_milli = rem
@@ -3159,7 +3177,7 @@ priv fn emch_step_recipe_machine_impl(
         return
     }
 
-    let pmax: i32 = if r.duration_ticks > 0u32 { r.duration_ticks.to_i32() } else { 1i32 }
+    let pmax: i32 = emch_clamp_duration_i32(r.duration_ticks)
     pool.progress_max[idx] = pmax
     let total_fe: i64 = if is_crafter && r.energy_cost <= 0i64 { CRAFTER_DEFAULT_FE } else { r.energy_cost }
     if is_enchanter && total_fe > 0i64 && st.base_level <= 0.0f32 {
@@ -3371,7 +3389,7 @@ priv fn emch_step_alloy_furnace_parallel(
             pool.row_ext[idx].furnace_prog[s] = 0i32
             if ri != NONE_INDEX {
                 let dur: u32 = recipes.recipes[ri.to_u64()].duration_ticks
-                pool.row_ext[idx].furnace_pmax[s] = if dur > 0u32 { dur.to_i32() } else { 1i32 }
+                pool.row_ext[idx].furnace_pmax[s] = emch_clamp_duration_i32(dur)
             } else {
                 pool.row_ext[idx].furnace_pmax[s] = 0i32
             }
@@ -3402,7 +3420,7 @@ priv fn emch_step_alloy_furnace_parallel(
         let ri: i32 = pool.row_ext[idx].furnace_recipe[s]
         if ri != NONE_INDEX {
             let r: craft.RecipeDef = recipes.recipes[ri.to_u64()]
-            let pmax: i32 = if r.duration_ticks > 0u32 { r.duration_ticks.to_i32() } else { 1i32 }
+            let pmax: i32 = emch_clamp_duration_i32(r.duration_ticks)
             pool.row_ext[idx].furnace_pmax[s] = pmax
             let prog: i32 = pool.row_ext[idx].furnace_prog[s]
             let advanced_or_ready: bool = prog >= pmax
@@ -4759,13 +4777,13 @@ priv fn emch_vat_step_core(mut pool: VatPool, recipes: craft.RecipeIndex, tags: 
         }
         let cur_out_k: u64 = pool.out_fluid_key[i]
         let cur_out_a: i64 = pool.out_fluid_amt[i]
-        if (cur_out_a > 0i64 && cur_out_k != out_fk) || cur_out_a + prod_out > pool.out_fluid_cap[i] {
+        if (cur_out_a > 0i64 && cur_out_k != out_fk) || cur_out_a > pool.out_fluid_cap[i] || prod_out > resource.sat_sub_i64(pool.out_fluid_cap[i], cur_out_a) {
             pool.active[i] = false
             i += 1u64
             continue
         }
         let r: craft.RecipeDef = recipes.recipes[ri.to_u64()]
-        let pmax: i32 = if r.duration_ticks > 0u32 { r.duration_ticks.to_i32() } else { 1i32 }
+        let pmax: i32 = emch_clamp_duration_i32(r.duration_ticks)
         pool.progress_max[i] = pmax
         let prog: i32 = pool.progress[i]
         if prog < pmax {
@@ -5121,10 +5139,12 @@ pub fn step_vacuums(
                                     }
                                 }
                             } else if is_xp_vac && def == ID_ENTITY_XP_ORB && amt > 0i64 {
-                                let stored: i64 = MachinePool.xp_store_points(mut pool, i, amt)
-                                if stored == amt {
-                                    collected_out[written] = eid
-                                    written += 1u64
+                                if pool.xp_points[i] >= 0i64 && resource.I64_MAX - pool.xp_points[i] >= amt {
+                                    let stored: i64 = MachinePool.xp_store_points(mut pool, i, amt)
+                                    if stored == amt {
+                                        collected_out[written] = eid
+                                        written += 1u64
+                                    }
                                 }
                             }
                         }

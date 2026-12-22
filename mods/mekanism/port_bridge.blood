@@ -47,6 +47,9 @@ priv fn mpbr_lookup_formed_mb(st: MekModState, pos: world_pool.DimPos) -> Option
     let .Some(rec) = MekMbPool.get(st.mb_pool, rec_id) else {
         return .None
     }
+    if !MbRecord.can_tick(rec) {
+        return .None
+    }
     .Some((rec.kind, rec.payload_idx.to_u64()))
 }
 
@@ -75,12 +78,20 @@ priv fn mpbr_probe_energy_out(st: MekModState, bk: MekBlockKind, payload: u32, p
     } else if mek_block_is_mb_port(bk) {
         if mpbr_lookup_formed_mb(st, pos) is .Some((mk, pidx)) {
             match mk {
-                .Turbine => if pidx < st.multiblocks.turbines.len() { st.multiblocks.turbines[pidx].stored_energy } else { 0i64 },
-                .FusionReactor => if pidx < st.multiblocks.fusions.len() { st.multiblocks.fusions[pidx].energy } else { 0i64 },
+                .Turbine => if pidx < st.multiblocks.turbines.len() {
+                    let t: TurbineWrap = st.multiblocks.turbines[pidx]
+                    if MbRecord.can_tick(t.record) { mpbr_max_i64(0i64, t.stored_energy) } else { 0i64 }
+                } else { 0i64 },
+                .FusionReactor => if pidx < st.multiblocks.fusions.len() {
+                    let f: FusionReactor = st.multiblocks.fusions[pidx]
+                    if MbRecord.can_tick(f.record) { mpbr_max_i64(0i64, f.energy) } else { 0i64 }
+                } else { 0i64 },
                 .InductionMatrix => if pidx < st.multiblocks.matrices.len() {
                     let m: InductionMatrix = st.multiblocks.matrices[pidx]
-                    let rem: i64 = if m.transfer_cap > m.last_output { m.transfer_cap - m.last_output } else { 0i64 }
-                    mpbr_min_i64(m.energy, rem)
+                    if MbRecord.can_tick(m.record) {
+                        let rem: i64 = mpbr_max_i64(0i64, thermo.sat_sub_i64(m.transfer_cap, m.last_output))
+                        mpbr_min_i64(mpbr_max_i64(0i64, m.energy), rem)
+                    } else { 0i64 }
                 } else { 0i64 },
                 _ => 0i64,
             }
@@ -110,8 +121,7 @@ priv fn mpbr_extract_energy_out(mut st: MekModState, bk: MekBlockKind, payload: 
             match mk {
                 .Turbine => if pidx < st.multiblocks.turbines.len() {
                     let t: TurbineWrap = st.multiblocks.turbines[pidx]
-                    let take: i64 = mpbr_min_i64(amount, t.stored_energy)
-                    t.stored_energy -= take
+                    let _: i64 = TurbineWrap.extract_energy(mut t, amount)
                     st.multiblocks.turbines[pidx] = t
                 },
                 .FusionReactor => if pidx < st.multiblocks.fusions.len() {
@@ -197,6 +207,36 @@ priv fn mpbr_max_i64(a: i64, b: i64) -> i64 {
     if a > b { a } else { b }
 }
 
+priv fn mpbr_mul_div_ceil_i64(a: i64, b: i64, d: i64) -> i64 {
+    if a <= 0i64 || b <= 0i64 || d <= 0i64 {
+        return 0i64
+    }
+    let prod: prim.U128 = prim.U128.mul_u64(a.to_u64(), b.to_u64())
+    match prim.U128.div_rem_u64(prod, d.to_u64()) {
+        .None => resource.I64_MAX,
+        .Some((q, r)) => {
+            let max_u: u64 = resource.I64_MAX.to_u64()
+            let base: u64 = match prim.U128.to_u64(q) {
+                .Some(v) => if v > max_u { max_u } else { v },
+                .None => max_u,
+            }
+            let out: u64 = if r > 0u64 && base < max_u { base + 1u64 } else { base }
+            out.to_i64()
+        },
+    }
+}
+
+priv fn mpbr_tank_extractable_drop(t: DynamicTank) -> i64 {
+    if !MbRecord.can_tick(t.record) || t.record.valve_count == 0u32 || t.amount <= 0i64 {
+        return 0i64
+    }
+    if t.valve_rate > 0i64 {
+        mpbr_min_i64(t.amount, t.valve_rate)
+    } else {
+        t.amount
+    }
+}
+
 priv fn mpbr_whole_mb_cap(space_drop: i64, avail_mb: i64) -> i64 {
     if space_drop < MPBR_DROPLETS_PER_MB || avail_mb <= 0i64 {
         return 0i64
@@ -239,8 +279,9 @@ priv fn mpbr_probe_fluid_out(
         match mk {
             .DynamicTank => if !alt && pidx < st.multiblocks.tanks.len() {
                 let t: DynamicTank = st.multiblocks.tanks[pidx]
-                if t.content_kind == TANK_CONTENT_FLUID && t.amount >= MPBR_DROPLETS_PER_MB {
-                    (fluid_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
+                let avail_drop: i64 = mpbr_tank_extractable_drop(t)
+                if t.content_kind == TANK_CONTENT_FLUID && avail_drop >= MPBR_DROPLETS_PER_MB {
+                    (fluid_key(t.content_id).bits, mpbr_min_i64(avail_drop / MPBR_DROPLETS_PER_MB, MPBR_MB_FLUID_MB))
                 } else { (0u64, 0i64) }
             } else { (0u64, 0i64) },
             .EvapTower => if !alt && pidx < st.multiblocks.evaps.len() {
@@ -314,7 +355,7 @@ priv fn mpbr_insert_fluid_in(
     } else if bk == .FluidTank && pu < st.standalone_tanks.len() {
         let tk: MekStandaloneTank = st.standalone_tanks[pu]
         if !tk.is_chemical && (tk.amount_mb == 0i64 || tk.content_key == fk) {
-            let space: i64 = mpbr_max_i64(0i64, tk.capacity_mb - tk.amount_mb)
+            let space: i64 = mpbr_max_i64(0i64, thermo.sat_sub_i64(tk.capacity_mb, tk.amount_mb))
             let mv: i64 = mpbr_min_i64(avail_mb, space)
             if mv > 0i64 {
                 tk.content_key = fk
@@ -330,7 +371,7 @@ priv fn mpbr_insert_fluid_in(
         match mk {
             .DynamicTank => if pidx < st.multiblocks.tanks.len() {
                 let t: DynamicTank = st.multiblocks.tanks[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(t.capacity - t.amount, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(t.capacity, t.amount), avail_mb)
                 let acc_drop: i64 = DynamicTank.insert_fluid(mut t, fid, want_mb * MPBR_DROPLETS_PER_MB)
                 let rem: i64 = acc_drop % MPBR_DROPLETS_PER_MB
                 if rem > 0i64 {
@@ -341,7 +382,7 @@ priv fn mpbr_insert_fluid_in(
             } else { 0i64 },
             .EvapTower => if pidx < st.multiblocks.evaps.len() {
                 let ev: EvapWrap = st.multiblocks.evaps[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(ev.inner.input_cap - ev.inner.input, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(ev.inner.input_cap, ev.inner.input), avail_mb)
                 let acc_drop: i64 = EvapWrap.insert_input(mut ev, fid, want_mb * MPBR_DROPLETS_PER_MB)
                 st.multiblocks.evaps[pidx] = ev
                 acc_drop / MPBR_DROPLETS_PER_MB
@@ -351,7 +392,7 @@ priv fn mpbr_insert_fluid_in(
                 let ok: bool = (fid == FLUID_WATER && fis.inner.coolant_kind == COOLANT_WATER)
                     || (fid == FLUID_SODIUM && fis.inner.coolant_kind == COOLANT_SODIUM)
                 if ok {
-                    let want_mb: i64 = mpbr_whole_mb_cap(fis.inner.coolant_cap - fis.inner.coolant, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fis.inner.coolant_cap, fis.inner.coolant), avail_mb)
                     let acc_drop: i64 = FissionWrap.insert_coolant(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fissions[pidx] = fis
                     acc_drop / MPBR_DROPLETS_PER_MB
@@ -359,7 +400,7 @@ priv fn mpbr_insert_fluid_in(
             } else { 0i64 },
             .Turbine => if pidx < st.multiblocks.turbines.len() && fid == FLUID_STEAM {
                 let tu: TurbineWrap = st.multiblocks.turbines[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(tu.inner.steam_cap - tu.inner.steam, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(tu.inner.steam_cap, tu.inner.steam), avail_mb)
                 let acc_drop: i64 = TurbineWrap.insert_steam(mut tu, want_mb * MPBR_DROPLETS_PER_MB)
                 st.multiblocks.turbines[pidx] = tu
                 acc_drop / MPBR_DROPLETS_PER_MB
@@ -367,12 +408,12 @@ priv fn mpbr_insert_fluid_in(
             .Boiler => if pidx < st.multiblocks.boilers.len() {
                 let b: BoilerWrap = st.multiblocks.boilers[pidx]
                 if fid == FLUID_WATER {
-                    let want_mb: i64 = mpbr_whole_mb_cap(b.inner.water_cap - b.inner.water, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(b.inner.water_cap, b.inner.water), avail_mb)
                     let acc_drop: i64 = BoilerWrap.insert_water(mut b, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.boilers[pidx] = b
                     acc_drop / MPBR_DROPLETS_PER_MB
                 } else if fid == FLUID_SUPERHEATED_SODIUM {
-                    let want_mb: i64 = mpbr_whole_mb_cap(b.inner.heated_sodium_cap - b.inner.superheated_sodium, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(b.inner.heated_sodium_cap, b.inner.superheated_sodium), avail_mb)
                     let acc_drop: i64 = BoilerWrap.insert_superheated_sodium(mut b, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.boilers[pidx] = b
                     acc_drop / MPBR_DROPLETS_PER_MB
@@ -380,7 +421,7 @@ priv fn mpbr_insert_fluid_in(
             } else { 0i64 },
             .FusionReactor => if pidx < st.multiblocks.fusions.len() && fid == FLUID_WATER {
                 let fu: FusionReactor = st.multiblocks.fusions[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(fu.water_cap - fu.water, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fu.water_cap, fu.water), avail_mb)
                 let acc_drop: i64 = FusionReactor.insert_water(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
                 st.multiblocks.fusions[pidx] = fu
                 acc_drop / MPBR_DROPLETS_PER_MB
@@ -532,8 +573,9 @@ priv fn mpbr_probe_chem_out(
         match mk {
             .DynamicTank => if !alt && pidx < st.multiblocks.tanks.len() {
                 let t: DynamicTank = st.multiblocks.tanks[pidx]
-                if t.content_kind == TANK_CONTENT_CHEMICAL && t.amount >= MPBR_DROPLETS_PER_MB {
-                    (chemical_key(t.content_id).bits, mpbr_min_i64(t.amount / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
+                let avail_drop: i64 = mpbr_tank_extractable_drop(t)
+                if t.content_kind == TANK_CONTENT_CHEMICAL && avail_drop >= MPBR_DROPLETS_PER_MB {
+                    (chemical_key(t.content_id).bits, mpbr_min_i64(avail_drop / MPBR_DROPLETS_PER_MB, MPBR_MB_CHEM_MB))
                 } else { (0u64, 0i64) }
             } else { (0u64, 0i64) },
             .FissionReactor => if pidx < st.multiblocks.fissions.len() {
@@ -610,7 +652,7 @@ priv fn mpbr_insert_chem_in(
     } else if bk == .ChemicalTank && pu < st.standalone_tanks.len() {
         let tk: MekStandaloneTank = st.standalone_tanks[pu]
         if tk.is_chemical && (tk.amount_mb == 0i64 || tk.content_key == ck) {
-            let space: i64 = mpbr_max_i64(0i64, tk.capacity_mb - tk.amount_mb)
+            let space: i64 = mpbr_max_i64(0i64, thermo.sat_sub_i64(tk.capacity_mb, tk.amount_mb))
             let mv: i64 = mpbr_min_i64(avail_mb, space)
             if mv > 0i64 {
                 tk.content_key = ck
@@ -621,7 +663,7 @@ priv fn mpbr_insert_chem_in(
         } else { 0i64 }
     } else if bk == .RadioactiveWasteBarrel && pu < st.multiblocks.barrels.len() {
         let br: WasteBarrel = st.multiblocks.barrels[pu]
-        let want_mb: i64 = mpbr_whole_mb_cap(br.capacity - br.amount, avail_mb)
+        let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(br.capacity, br.amount), avail_mb)
         let acc_drop: i64 = WasteBarrel.insert(mut br, cid, want_mb * MPBR_DROPLETS_PER_MB)
         st.multiblocks.barrels[pu] = br
         acc_drop / MPBR_DROPLETS_PER_MB
@@ -632,7 +674,7 @@ priv fn mpbr_insert_chem_in(
         match mk {
             .DynamicTank => if pidx < st.multiblocks.tanks.len() {
                 let t: DynamicTank = st.multiblocks.tanks[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(t.capacity - t.amount, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(t.capacity, t.amount), avail_mb)
                 let acc_drop: i64 = DynamicTank.insert_chemical(mut t, cid, want_mb * MPBR_DROPLETS_PER_MB)
                 let rem: i64 = acc_drop % MPBR_DROPLETS_PER_MB
                 if rem > 0i64 {
@@ -644,12 +686,12 @@ priv fn mpbr_insert_chem_in(
             .FissionReactor => if pidx < st.multiblocks.fissions.len() {
                 let fis: FissionWrap = st.multiblocks.fissions[pidx]
                 if cid == CHEM_FISSILE_FUEL {
-                    let want_mb: i64 = mpbr_whole_mb_cap(fis.fuel_cap - fis.inner.fuel, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fis.fuel_cap, fis.inner.fuel), avail_mb)
                     let acc_drop: i64 = FissionWrap.insert_fuel(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fissions[pidx] = fis
                     acc_drop / MPBR_DROPLETS_PER_MB
                 } else if cid == CHEM_SODIUM && fis.inner.coolant_kind == COOLANT_SODIUM {
-                    let want_mb: i64 = mpbr_whole_mb_cap(fis.inner.coolant_cap - fis.inner.coolant, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fis.inner.coolant_cap, fis.inner.coolant), avail_mb)
                     let acc_drop: i64 = FissionWrap.insert_coolant(mut fis, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fissions[pidx] = fis
                     acc_drop / MPBR_DROPLETS_PER_MB
@@ -657,14 +699,14 @@ priv fn mpbr_insert_chem_in(
             } else { 0i64 },
             .Turbine => if pidx < st.multiblocks.turbines.len() && (cid == CHEM_STEAM || cid == CHEM_WATER_VAPOR || cid == CHEM_WATER_VAPOR_ID) {
                 let tu: TurbineWrap = st.multiblocks.turbines[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(tu.inner.steam_cap - tu.inner.steam, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(tu.inner.steam_cap, tu.inner.steam), avail_mb)
                 let acc_drop: i64 = TurbineWrap.insert_steam(mut tu, want_mb * MPBR_DROPLETS_PER_MB)
                 st.multiblocks.turbines[pidx] = tu
                 acc_drop / MPBR_DROPLETS_PER_MB
             } else { 0i64 },
             .Boiler => if pidx < st.multiblocks.boilers.len() && cid == CHEM_SUPERHEATED_SODIUM {
                 let b: BoilerWrap = st.multiblocks.boilers[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(b.inner.heated_sodium_cap - b.inner.superheated_sodium, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(b.inner.heated_sodium_cap, b.inner.superheated_sodium), avail_mb)
                 let acc_drop: i64 = BoilerWrap.insert_superheated_sodium(mut b, want_mb * MPBR_DROPLETS_PER_MB)
                 st.multiblocks.boilers[pidx] = b
                 acc_drop / MPBR_DROPLETS_PER_MB
@@ -672,17 +714,17 @@ priv fn mpbr_insert_chem_in(
             .FusionReactor => if pidx < st.multiblocks.fusions.len() {
                 let fu: FusionReactor = st.multiblocks.fusions[pidx]
                 if cid == CHEM_DEUTERIUM {
-                    let want_mb: i64 = mpbr_whole_mb_cap(fu.fuel_cap - fu.deuterium, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fu.fuel_cap, fu.deuterium), avail_mb)
                     let acc_drop: i64 = FusionReactor.insert_deuterium(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fusions[pidx] = fu
                     acc_drop / MPBR_DROPLETS_PER_MB
                 } else if cid == CHEM_TRITIUM {
-                    let want_mb: i64 = mpbr_whole_mb_cap(fu.fuel_cap - fu.tritium, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fu.fuel_cap, fu.tritium), avail_mb)
                     let acc_drop: i64 = FusionReactor.insert_tritium(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fusions[pidx] = fu
                     acc_drop / MPBR_DROPLETS_PER_MB
                 } else if cid == CHEM_DT_FUEL {
-                    let want_mb: i64 = mpbr_whole_mb_cap(fu.fuel_cap - fu.dt_fuel, avail_mb)
+                    let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(fu.fuel_cap, fu.dt_fuel), avail_mb)
                     let acc_drop: i64 = FusionReactor.insert_dt_fuel(mut fu, want_mb * MPBR_DROPLETS_PER_MB)
                     st.multiblocks.fusions[pidx] = fu
                     acc_drop / MPBR_DROPLETS_PER_MB
@@ -690,7 +732,7 @@ priv fn mpbr_insert_chem_in(
             } else { 0i64 },
             .Sps => if pidx < st.multiblocks.sps_list.len() && cid == CHEM_POLONIUM {
                 let sp: Sps = st.multiblocks.sps_list[pidx]
-                let want_mb: i64 = mpbr_whole_mb_cap(sp.polonium_cap - sp.polonium, avail_mb)
+                let want_mb: i64 = mpbr_whole_mb_cap(thermo.sat_sub_i64(sp.polonium_cap, sp.polonium), avail_mb)
                 let acc_drop: i64 = Sps.insert_polonium(mut sp, want_mb * MPBR_DROPLETS_PER_MB)
                 st.multiblocks.sps_list[pidx] = sp
                 acc_drop / MPBR_DROPLETS_PER_MB
@@ -916,7 +958,7 @@ priv fn mpbr_insert_heat(
                 if act_dt <= 0i64 { return 0i64 }
                 ev.inner.temp_mk = next_t
                 st.multiblocks.evaps[pidx] = ev
-                mpbr_min_i64(want_j, thermo.mul_div_i64(act_dt, cap, 1_000i64))
+                mpbr_min_i64(want_j, mpbr_mul_div_ceil_i64(act_dt, cap, 1_000i64))
             } else { 0i64 },
             .FusionReactor => if pidx < st.multiblocks.fusions.len() {
                 let fu: FusionReactor = st.multiblocks.fusions[pidx]
@@ -938,7 +980,7 @@ priv fn mpbr_insert_heat(
                 if act_dt <= 0i64 { return 0i64 }
                 fis.inner.temp_mk = next_t
                 st.multiblocks.fissions[pidx] = fis
-                mpbr_min_i64(want_j, mpbr_max_i64(1i64, thermo.mul_div_i64(act_dt, cap, 1_000i64)))
+                mpbr_min_i64(want_j, mpbr_max_i64(1i64, mpbr_mul_div_ceil_i64(act_dt, cap, 1_000i64)))
             } else { 0i64 },
             _ => 0i64,
         }
@@ -975,7 +1017,7 @@ priv fn mpbr_extract_heat(
             .EvapTower => if pidx < st.multiblocks.evaps.len() {
                 let ev: EvapWrap = st.multiblocks.evaps[pidx]
                 let cap: i64 = mpbr_max_i64(1_000i64, thermo.sat_mul_i64(ev.inner.height.to_i64(), 1_000i64))
-                let dt: i64 = thermo.mul_div_i64(moved_j, 1_000i64, cap)
+                let dt: i64 = mpbr_mul_div_ceil_i64(moved_j, 1_000i64, cap)
                 ev.inner.temp_mk = mpbr_max_i64(ev.inner.ambient_mk, thermo.sat_sub_i64(ev.inner.temp_mk, dt))
                 st.multiblocks.evaps[pidx] = ev
             },
@@ -987,7 +1029,7 @@ priv fn mpbr_extract_heat(
             .FissionReactor => if pidx < st.multiblocks.fissions.len() {
                 let fis: FissionWrap = st.multiblocks.fissions[pidx]
                 let cap: i64 = mpbr_max_i64(1i64, fis.inner.heat_capacity)
-                let dt: i64 = thermo.mul_div_i64(moved_j, 1_000i64, cap)
+                let dt: i64 = mpbr_mul_div_ceil_i64(moved_j, 1_000i64, cap)
                 fis.inner.temp_mk = mpbr_max_i64(thermo.TEMP_AMBIENT_MK, thermo.sat_sub_i64(fis.inner.temp_mk, dt))
                 st.multiblocks.fissions[pidx] = fis
             },
@@ -1022,6 +1064,17 @@ priv fn mpbr_step_heat(
         return
     }
     let want_j: i64 = mpbr_min_i64(flow_j, mpbr_min_i64(s_avail, mpbr_min_i64(s_rate, d_rate)))
+    if mek_block_is_mb_port(src_bk) && s_cap > 1_000i64 {
+        if mpbr_lookup_formed_mb(st, src_pos) is .Some((smk, _)) {
+            if smk == .EvapTower || smk == .FissionReactor {
+                let src_dt: i64 = thermo.mul_div_i64(want_j, 1_000i64, s_cap)
+                if src_dt <= 0i64 {
+                    return
+                }
+                want_j = thermo.mul_div_i64(src_dt, s_cap, 1_000i64)
+            }
+        }
+    }
     let moved_j: i64 = mpbr_insert_heat(mut st, dst_bk, dst_p, dst_pos, want_j)
     if moved_j > 0i64 {
         mpbr_extract_heat(mut st, src_bk, src_p, src_pos, moved_j)

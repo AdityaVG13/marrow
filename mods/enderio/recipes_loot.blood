@@ -1541,8 +1541,8 @@ pub fn sag_scale_output(out: craft.Output, is_main_slot: bool, ball: GrindingBal
             key: out.key,
             base_count: out.count,
             expected_count: out.count.to_f64() * prob,
-            min_count: out.count * min_rolls,
-            max_count: out.count * max_rolls,
+            min_count: resource.sat_mul_i64(out.count, min_rolls),
+            max_count: resource.sat_mul_i64(out.count, max_rolls),
             scaled_chance_bps: bps_u32,
             is_bonus: true,
         }
@@ -1592,8 +1592,8 @@ pub fn sag_roll_output(out: craft.Output, is_main_slot: bool, ball: GrindingBall
         let whole_f: f64 = std.f64.floor(expected)
         let whole: i64 = erl_floor_nonneg_i64(expected)
         let frac: f64 = expected - whole_f
-        let extra: i64 = if frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
-        whole + extra
+        let extra: i64 = if std.f64.is_finite(frac) && frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
+        resource.sat_add_i64(whole, extra)
     } else {
         let prob: f64 = (out.chance_bps.to_f64() / ERL_CHANCE_FULL_F64) * bonus_mul.to_f64()
         if !(prob > 0.0f64) || !std.f64.is_finite(prob) {
@@ -1602,8 +1602,8 @@ pub fn sag_roll_output(out: craft.Output, is_main_slot: bool, ball: GrindingBall
         let whole_f: f64 = std.f64.floor(prob)
         let whole: i64 = erl_floor_nonneg_i64(prob)
         let frac: f64 = prob - whole_f
-        let extra: i64 = if frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
-        out.count * (whole + extra)
+        let extra: i64 = if std.f64.is_finite(frac) && frac > 0.0f64 && splitmix64_unit_f64(mut rng) < frac { 1i64 } else { 0i64 }
+        resource.sat_mul_i64(out.count, resource.sat_add_i64(whole, extra))
     }
 }
 
@@ -1616,10 +1616,10 @@ pub fn sag_scale_energy(base_energy: i64, ball: GrindingBall) -> i64 {
     }
     let (_main_mul, _bonus_mul, power_mul): (f32, f32, f32) = sag_grinding_ball_multipliers(ball)
     let scaled: f64 = std.f64.round(base_energy.to_f64() * power_mul.to_f64())
-    if !std.f64.is_finite(scaled) || scaled <= 1.0f64 {
-        1i64
-    } else if scaled >= 9.0e18f64 {
+    if scaled > 0.0f64 && (!std.f64.is_finite(scaled) || scaled >= 9223372036854774784.0f64) {
         resource.I64_MAX
+    } else if !std.f64.is_finite(scaled) || scaled <= 1.0f64 {
+        1i64
     } else {
         scaled.to_i64()
     }
@@ -2209,11 +2209,16 @@ priv fn erl_resolve_tag_first_key(tags: craft.TagStore, tag_h: u64, is_fluid: bo
         return 0u64
     }
     let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, tag_h)
-    if lo >= hi {
-        return 0u64
+    let mi: u32 = lo
+    while mi < hi {
+        let mem_h: u64 = craft.TagStore.member_at(tags, mi)
+        let bits: u64 = if is_fluid { erl_hash_to_fluid_bits(mem_h) } else { erl_hash_to_item_bits(mem_h) }
+        if bits != 0u64 {
+            return bits
+        }
+        mi += 1u32
     }
-    let mem_h: u64 = craft.TagStore.member_at(tags, lo)
-    if is_fluid { erl_hash_to_fluid_bits(mem_h) } else { erl_hash_to_item_bits(mem_h) }
+    0u64
 }
 
 priv fn erl_strip_tag_hash(s: str) -> u64 {
@@ -2552,8 +2557,8 @@ priv fn erl_energy_to_ticks(energy: i64, duration_ticks: u32) -> u32 {
     if energy <= 0i64 {
         return 1u32
     }
-    let t: i64 = (energy + ERL_DEFAULT_FE_PER_TICK - 1i64) / ERL_DEFAULT_FE_PER_TICK
-    if t <= 0i64 { 1u32 } else if t > 0xFFFF_FFFFi64 { 0xFFFF_FFFFu32 } else { t.to_u32() }
+    let t: i64 = (energy - 1i64) / ERL_DEFAULT_FE_PER_TICK + 1i64
+    if t <= 0i64 { 1u32 } else if t > 0x7FFF_FFFFi64 { 0x7FFF_FFFFu32 } else { t.to_u32() }
 }
 
 priv fn erl_record_typed_recipe(
@@ -3241,15 +3246,22 @@ pub fn load_enderio_mtag_into(mtag_raw: [u8], mut store: craft.TagStore) -> Opti
     let mem_base: u64 = ERL_MTAG_HEADER_BYTES + tag_n * ERL_MTAG_DEF_BYTES
     if mem_n > (n - mem_base) / 8u64 || mem_n * 8u64 != (n - mem_base) { return .None }
 
+    let vi: u64 = 0u64
+    while vi < tag_n {
+        let doff: u64 = ERL_MTAG_HEADER_BYTES + vi * ERL_MTAG_DEF_BYTES
+        let moff: u64 = std.bytes.load_u32_le(mtag_raw, doff + 8u64).to_u64()
+        let mlen: u64 = std.bytes.load_u32_le(mtag_raw, doff + 12u64).to_u64()
+        if moff > mem_n || mlen > mem_n - moff {
+            return .None
+        }
+        vi += 1u64
+    }
     let di: u64 = 0u64
     while di < tag_n {
         let doff: u64 = ERL_MTAG_HEADER_BYTES + di * ERL_MTAG_DEF_BYTES
         let th: u64 = std.bytes.load_u64_le(mtag_raw, doff)
         let moff: u64 = std.bytes.load_u32_le(mtag_raw, doff + 8u64).to_u64()
         let mlen: u64 = std.bytes.load_u32_le(mtag_raw, doff + 12u64).to_u64()
-        if moff > mem_n || mlen > mem_n - moff {
-            return .None
-        }
         craft.TagStore.add_tag(mut store, th)
         let mi: u64 = 0u64
         while mi < mlen {
@@ -3287,7 +3299,14 @@ pub fn parse_eio_soul_json(raw: [u8], kind: u8) -> Option<EioSoulDef> {
     }
     if power < 0i64 {
         let pf: f64 = erl_json_opt_f64(root, "power", 0.0f64)
-        power = if pf > 0.0f64 { (pf * 1000.0f64 + 0.5f64).to_i64() } else { 0i64 }
+        let raw_p: f64 = pf * 1000.0f64 + 0.5f64
+        power = if !(raw_p > 0.0f64) {
+            0i64
+        } else if !std.f64.is_finite(raw_p) || raw_p >= 9223372036854774784.0f64 {
+            resource.I64_MAX
+        } else {
+            raw_p.to_i64()
+        }
     }
     .Some(EioSoulDef {
         entity_hash: ent_h,

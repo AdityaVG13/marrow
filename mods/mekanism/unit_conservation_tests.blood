@@ -1,0 +1,357 @@
+namespace mekanism
+
+// Unit-consistency, conservation, multiblock lifecycle, and i64 overflow regression tests
+// for Mekanism internal simulation modules (port_bridge, multiblock_scan, multiblocks,
+// fusion_sps_matrix, transmitters, qio, factory, recipes_pack, mekatool, mekasuit).
+//
+// All private helpers use the `muct_` prefix. Zero em dashes.
+
+priv fn muct_mb_res(
+    min_x: i32,
+    min_y: i32,
+    min_z: i32,
+    sx: u32,
+    sy: u32,
+    sz: u32,
+    valves: u32,
+) -> graph.MbResult {
+    let vol: u32 = sx * sy * sz
+    let ivol: u32 = if sx >= 2u32 && sy >= 2u32 && sz >= 2u32 {
+        (sx - 2u32) * (sy - 2u32) * (sz - 2u32)
+    } else {
+        0u32
+    }
+    graph.MbResult {
+        valid: true,
+        min_x: min_x,
+        min_y: min_y,
+        min_z: min_z,
+        max_x: min_x + (sx - 1u32).to_i32(),
+        max_y: min_y + (sy - 1u32).to_i32(),
+        max_z: min_z + (sz - 1u32).to_i32(),
+        volume: vol,
+        interior_vol: ivol,
+        valve_count: valves,
+        err_code: graph.MB_OK,
+        err_x: 0i32,
+        err_y: 0i32,
+        err_z: 0i32,
+    }
+}
+
+priv fn muct_build_cube(
+    mut st: MekModState,
+    x0: i32,
+    y0: i32,
+    z0: i32,
+    sx: i32,
+    sy: i32,
+    sz: i32,
+    frame_id: str,
+    wall_id: str,
+    valve_id: str,
+) {
+    let dy: i32 = 0i32
+    while dy < sy {
+        let dz: i32 = 0i32
+        while dz < sz {
+            let dx: i32 = 0i32
+            while dx < sx {
+                let on_x: i32 = if dx == 0i32 || dx == sx - 1i32 { 1i32 } else { 0i32 }
+                let on_y: i32 = if dy == 0i32 || dy == sy - 1i32 { 1i32 } else { 0i32 }
+                let on_z: i32 = if dz == 0i32 || dz == sz - 1i32 { 1i32 } else { 0i32 }
+                let b: i32 = on_x + on_y + on_z
+                if b >= 2i32 {
+                    assert mek_on_block_place(mut st, frame_id, 0i32, x0 + dx, y0 + dy, z0 + dz)
+                } else if b == 1i32 {
+                    let is_valve: bool = dy == 1i32 && dz == 0i32 && dx == 1i32 && valve_id.len() > 0u64
+                    assert mek_on_block_place(mut st, if is_valve { valve_id } else { wall_id }, 0i32, x0 + dx, y0 + dy, z0 + dz)
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+}
+
+test "muct_port_bridge_frozen_and_valve_rate_no_dupe" {
+    let st: MekModState = MekModState.new()
+
+    // 1. DynamicTank with valve_rate < amount and frozen wrapper must never dupe fluid.
+    muct_build_cube(mut st, 0i32, 64i32, 0i32, 3i32, 3i32, 3i32, "dynamic_tank", "structural_glass", "dynamic_valve")
+    assert st.multiblocks.tanks.len() == 1u64
+    let tk: DynamicTank = st.multiblocks.tanks[0u64]
+    assert DynamicTank.insert_fluid(mut tk, FLUID_WATER, 1_000i64 * 81i64) == 1_000i64 * 81i64
+    // Set valve_rate to 250 droplets (3 whole mB = 243 droplets, remainder 7).
+    tk.valve_rate = 250i64
+    st.multiblocks.tanks[0u64] = tk
+    assert set_block_port_mode(mut st, 0i32, 1i32, 65i32, 0i32, world_pool.FACE_NORTH, MEK_PORT_MASK_FLUID, .Output)
+    assert mek_on_block_place(mut st, "ultimate_mechanical_pipe", 0i32, 1i32, 65i32, -1i32)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    let .Some(pipe_n) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(1i32, 65i32, -1i32)) else { assert false; return }
+
+    let before_drop: i64 = st.multiblocks.tanks[0u64].amount
+    mek_step_port_transfers(mut st)
+    let .Some(cb_p) = TransmitterGrid.cluster_of(st.transmitters, pipe_n) else { assert false; return }
+    assert cb_p.stored == 3i64 * 81i64
+    assert st.multiblocks.tanks[0u64].amount + cb_p.stored == before_drop
+
+    // Freeze wrapper copy while pool stays registered -> must transfer 0 (no dupe!).
+    let tk_f: DynamicTank = st.multiblocks.tanks[0u64]
+    MbRecord.set_frozen(mut tk_f.record, true)
+    tk_f.valve_rate = 0i64
+    st.multiblocks.tanks[0u64] = tk_f
+    let amt_before_frozen: i64 = st.multiblocks.tanks[0u64].amount
+    mek_step_port_transfers(mut st)
+    let .Some(cb_p2) = TransmitterGrid.cluster_of(st.transmitters, pipe_n) else { assert false; return }
+    assert cb_p2.stored == 3i64 * 81i64
+    assert st.multiblocks.tanks[0u64].amount == amt_before_frozen
+
+    // 2. InductionMatrix frozen wrapper must never dupe energy into adjacent UniversalCable.
+    assert mek_on_block_place(mut st, "basic_induction_cell", 0i32, 21i32, 65i32, 1i32)
+    assert mek_on_block_place(mut st, "basic_induction_provider", 0i32, 21i32, 66i32, 1i32)
+    muct_build_cube(mut st, 20i32, 64i32, 0i32, 3i32, 4i32, 3i32, "induction_casing", "structural_glass", "induction_port")
+    assert st.multiblocks.matrices.len() == 1u64
+    let mat: InductionMatrix = st.multiblocks.matrices[0u64]
+    assert InductionMatrix.insert(mut mat, 50_000i64) == 50_000i64
+    MbRecord.set_frozen(mut mat.record, true)
+    st.multiblocks.matrices[0u64] = mat
+    assert set_block_port_mode(mut st, 0i32, 21i32, 65i32, 0i32, world_pool.FACE_NORTH, MEK_PORT_MASK_ENERGY, .Output)
+    assert mek_on_block_place(mut st, "ultimate_universal_cable", 0i32, 21i32, 65i32, -1i32)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    let .Some(cab_n) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(21i32, 65i32, -1i32)) else { assert false; return }
+
+    mek_step_port_transfers(mut st)
+    let .Some(cb_c) = TransmitterGrid.cluster_of(st.transmitters, cab_n) else { assert false; return }
+    assert cb_c.stored == 0i64
+    assert st.multiblocks.matrices[0u64].energy == 50_000i64
+}
+
+test "muct_port_bridge_heat_no_duplication_and_exact_quantum" {
+    let st: MekModState = MekModState.new()
+    // Build a 4x3x4 EvapTower at x=0 (heat_cap = 3,000 J/K = 3 J/mK).
+    let dy: i32 = 0i32
+    while dy < 3i32 {
+        let dz: i32 = 0i32
+        while dz < 4i32 {
+            let dx: i32 = 0i32
+            while dx < 4i32 {
+                let on_x: i32 = if dx == 0i32 || dx == 3i32 { 1i32 } else { 0i32 }
+                let on_y: i32 = if dy == 0i32 || dy == 2i32 { 1i32 } else { 0i32 }
+                let on_z: i32 = if dz == 0i32 || dz == 3i32 { 1i32 } else { 0i32 }
+                let b: i32 = on_x + on_y + on_z
+                let top_inner: bool = dy == 2i32 && on_x == 0i32 && on_z == 0i32
+                let top_corner: bool = dy == 2i32 && on_x == 1i32 && on_z == 1i32
+                if !top_inner && !top_corner && b >= 1i32 {
+                    let bid: str = if dx == 1i32 && dy == 1i32 && dz == 0i32 {
+                        "thermal_evaporation_valve"
+                    } else if dx == 2i32 && dy == 1i32 && dz == 0i32 {
+                        "thermal_evaporation_controller"
+                    } else {
+                        "thermal_evaporation_block"
+                    }
+                    assert mek_on_block_place(mut st, bid, 0i32, dx, 64i32 + dy, dz)
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+    assert st.multiblocks.evaps.len() == 1u64
+    let ev: EvapWrap = st.multiblocks.evaps[0u64]
+    ev.inner.temp_mk = thermo.TEMP_AMBIENT_MK + 20i64
+    st.multiblocks.evaps[0u64] = ev
+    assert set_block_port_mode(mut st, 0i32, 1i32, 65i32, 0i32, world_pool.FACE_NORTH, MEK_PORT_MASK_HEAT, .Output)
+    assert mek_on_block_place(mut st, "ultimate_thermodynamic_conductor", 0i32, 1i32, 65i32, -1i32)
+    let _ = TransmitterGrid.rebuild_if_dirty(mut st.transmitters)
+    let .Some(cond_n) = TransmitterGrid.node_at(st.transmitters, 0i32, graph.pack_pos(1i32, 65i32, -1i32)) else { assert false; return }
+
+    // Sub-quantum step: delta_mk = 20, cond_j = 2 < 3 J/mK -> must not leak free heat.
+    let total_j_before: i64 = (st.multiblocks.evaps[0u64].inner.temp_mk - thermo.TEMP_AMBIENT_MK) * 3i64
+    mek_step_port_transfers(mut st)
+    let .Some(cb0) = TransmitterGrid.cluster_of(st.transmitters, cond_n) else { assert false; return }
+    let total_j_after0: i64 = (st.multiblocks.evaps[0u64].inner.temp_mk - thermo.TEMP_AMBIENT_MK) * 3i64 + cb0.stored
+    assert total_j_after0 <= total_j_before && cb0.stored == 0i64
+
+    // Multi-quantum step: delta_mk = 50 -> cond_j = 5 -> snaps to 1 mK (3 J), exact conservation.
+    let ev2: EvapWrap = st.multiblocks.evaps[0u64]
+    ev2.inner.temp_mk = thermo.TEMP_AMBIENT_MK + 50i64
+    st.multiblocks.evaps[0u64] = ev2
+    let before1: i64 = 50i64 * 3i64
+    mek_step_port_transfers(mut st)
+    let .Some(cb1) = TransmitterGrid.cluster_of(st.transmitters, cond_n) else { assert false; return }
+    let after1: i64 = (st.multiblocks.evaps[0u64].inner.temp_mk - thermo.TEMP_AMBIENT_MK) * 3i64 + cb1.stored
+    assert after1 == before1
+}
+
+test "muct_dynamic_tank_reform_preserves_fluid_without_valve_or_invalid" {
+    let st: MekModState = MekModState.new()
+    muct_build_cube(mut st, 0i32, 64i32, 0i32, 3i32, 3i32, 3i32, "dynamic_tank", "structural_glass", "dynamic_valve")
+    assert st.multiblocks.tanks.len() == 1u64
+    let tk: DynamicTank = st.multiblocks.tanks[0u64]
+    assert DynamicTank.insert_fluid(mut tk, FLUID_WATER, 12_345i64 * 81i64) == 12_345i64 * 81i64
+    st.multiblocks.tanks[0u64] = tk
+
+    // Break the sole valve and replace it with structural_glass (0 valves!).
+    let _ = mek_on_block_break(mut st, 0i32, 1i32, 65i32, 0i32)
+    assert st.multiblocks.tanks.len() == 0u64
+    assert mek_on_block_place(mut st, "structural_glass", 0i32, 1i32, 65i32, 0i32)
+    assert st.multiblocks.tanks.len() == 1u64
+    assert st.multiblocks.tanks[0u64].content_kind == TANK_CONTENT_FLUID
+    assert st.multiblocks.tanks[0u64].content_id == FLUID_WATER
+    assert st.multiblocks.tanks[0u64].amount == 12_345i64 * 81i64
+
+    // Direct DynamicTank.reform with an invalid MbResult must not wipe contents.
+    let direct: DynamicTank = DynamicTank.new(0i32, muct_mb_res(0i32, 0i32, 0i32, 3u32, 3u32, 3u32, 1u32))
+    assert DynamicTank.insert_chemical(mut direct, CHEM_HYDROGEN, 5_000i64) == 5_000i64
+    let bad: graph.MbResult = graph.MbResult {
+        valid: false, min_x: 0i32, min_y: 0i32, min_z: 0i32, max_x: 0i32, max_y: 0i32, max_z: 0i32,
+        volume: 0u32, interior_vol: 0u32, valve_count: 0u32, err_code: graph.MB_ERR_INVALID_VOLUME,
+        err_x: 0i32, err_y: 0i32, err_z: 0i32,
+    }
+    DynamicTank.reform(mut direct, 0i32, bad)
+    assert !MbRecord.is_formed(direct.record)
+    assert direct.amount == 5_000i64 && direct.content_id == CHEM_HYDROGEN
+}
+
+test "muct_multiblock_save_validation_and_height_and_sync_aba" {
+    // MbRecord.height saturates at u32::MAX on i32::MIN..=i32::MAX instead of wrapping to 0.
+    let rec: MbRecord = MbRecord {
+        kind: .DynamicTank, flags: MB_FLAG_FORMED, dim: 0i32,
+        min_x: 0i32, min_y: -2_147_483_647i32 - 1i32, min_z: 0i32,
+        max_x: 2i32, max_y: 2_147_483_647i32, max_z: 2i32,
+        min_corner: 0u64, pool_id: MB_POOL_NONE, payload_idx: 0u32,
+        volume: 27u32, interior_vol: 1u32, valve_count: 1u32,
+    }
+    assert MbRecord.height(rec) == std.u32.MAX
+
+    // InductionMatrix recompute_totals saturates cleanly on extreme u32 Ultimate cell counts.
+    let mat: InductionMatrix = InductionMatrix.new(0i32, muct_mb_res(0i32, 0i32, 0i32, 3u32, 3u32, 3u32, 1u32))
+    mat.cells = [0u32, 0u32, 0u32, std.u32.MAX]
+    InductionMatrix.recompute_totals(mut mat)
+    assert mat.energy_cap == resource.I64_MAX
+
+    // Deserializing a matrix whose cells exceed interior_vol is rejected.
+    let snap: MultiblockSnapshot = MultiblockSnapshot.new()
+    snap.matrices.push(mat)
+    let raw_m: Vec<u8> = encode_all_multiblocks(snap, false)
+    let dec_m = try decode_all_multiblocks(raw_m.view_of(), 1_048_576u32)
+    assert dec_m is .Err(_)
+
+    // Negative capacity in FusionReactor blob is rejected instead of trapping on insert_water.
+    let fus: FusionReactor = FusionReactor.new(0i32, muct_mb_res(0i32, 0i32, 0i32, 5u32, 5u32, 5u32, 1u32))
+    fus.water_cap = resource.I64_MIN
+    fus.water = 1i64
+    let raw_f: Vec<u8> = FusionReactor.encode_blob(fus, false)
+    let dec_f = try FusionReactor.decode_blob(raw_f.view_of(), 65_536u32)
+    assert dec_f is .Err(_)
+
+    // Direct insert_water on negative cap uses sat_sub_i64 (no underflow trap).
+    assert FusionReactor.insert_water(mut fus, 81i64) == 0i64
+
+    // Negative capacity in Sps is rejected on decode.
+    let snap_s: MultiblockSnapshot = MultiblockSnapshot.new()
+    let sps: Sps = Sps.new(0i32, muct_mb_res(0i32, 0i32, 0i32, 7u32, 7u32, 7u32, 1u32), 1u32)
+    sps.polonium_cap = -1i64
+    snap_s.sps_list.push(sps)
+    let raw_s: Vec<u8> = encode_all_multiblocks(snap_s, false)
+    let dec_s = try decode_all_multiblocks(raw_s.view_of(), 1_048_576u32)
+    assert dec_s is .Err(_)
+
+    // MekMbPool.sync_record ABA guard: recycled slot for a different multiblock clears formed.
+    let pool: MekMbPool = MekMbPool.new()
+    let r_a: graph.MbResult = muct_mb_res(0i32, 0i32, 0i32, 3u32, 3u32, 3u32, 1u32)
+    let r_b: graph.MbResult = muct_mb_res(20i32, 0i32, 20i32, 3u32, 3u32, 3u32, 1u32)
+    let .Some(id_a) = MekMbPool.register(mut pool, .DynamicTank, 0i32, r_a, 0u32) else { assert false; return }
+    let .Some(rec_a) = MekMbPool.get(pool, id_a) else { assert false; return }
+    let _ = MekMbPool.on_block_broken(mut pool, 0i32, 0i32, 0i32, 0i32)
+    let .Some(id_b) = MekMbPool.register(mut pool, .DynamicTank, 0i32, r_b, 0u32) else { assert false; return }
+    assert id_a == id_b
+    MekMbPool.sync_record(pool, id_a, mut rec_a)
+    assert !MbRecord.is_formed(rec_a) && rec_a.pool_id == MB_POOL_NONE
+
+    // mb_validate_chamfered handles extreme i32/u32 inputs without overflow trap.
+    let empty_roles: [u8; 0] = []
+    let ov: graph.MbResult = mb_validate_chamfered(.FusionReactor, -2_147_483_647i32 - 1i32, 0i32, 0i32, 4_194_304u32, 4_194_304u32, 4_194_304u32, empty_roles, 2_147_483_646i32, 0i32, 0i32, false)
+    assert !ov.valid
+}
+
+test "muct_transmitter_sub_mb_rad_and_diversion_and_qio_overflow" {
+    // Breaking a PressurizedTube holding sub-mB radioactive plutonium (40 droplets < 81) emits > 0 rad.
+    let pg: TransmitterGrid = TransmitterGrid.new(2u64)
+    let .Some(pn) = TransmitterGrid.place_transmitter(mut pg, 0i32, graph.pack_pos(0i32, 0i32, 0i32), .PressurizedTube, .Basic) else { assert false; return }
+    let _ = TransmitterGrid.rebuild_if_dirty(mut pg)
+    assert TransmitterGrid.insert(mut pg, pn, chemical_key(CHEM_PLUTONIUM), 40i64, false) == 40i64
+    let rad: thermo.RadiationField = thermo.RadiationField.new()
+    let (ok_rm, emitted): (bool, i64) = TransmitterGrid.remove_transmitter_with_rad(mut pg, pn, mut rad)
+    assert ok_rm && emitted > 0i64
+
+    // cycle_diversion_face_mode returns cur on dead node / invalid dir instead of next.
+    assert TransmitterGrid.cycle_diversion_face_mode(mut pg, pn, 0u8) == TX_DIVERSION_DISABLED
+
+    // tx_distribute_proportional conserves exactly even if caps exceed saturated total_cap.
+    let caps: [i64; 2] = [resource.I64_MAX, resource.I64_MAX]
+    let shares: Vec<i64> = Vec.new<i64>()
+    let spill1: i64 = tx_distribute_proportional(resource.I64_MAX, caps, resource.I64_MAX, mut shares)
+    assert shares.len() == 2u64 && shares[0u64] == resource.I64_MAX && shares[1u64] == 0i64 && spill1 == 0i64
+    let spill2: i64 = tx_distribute_proportional(resource.I64_MAX - 10i64, caps, resource.I64_MAX, mut shares)
+    assert resource.sat_add_i64(shares[0u64], shares[1u64]) + spill2 == resource.I64_MAX - 10i64
+
+    // QioDriveArray: 12 Supermassive drives (12 * 16B = 192B) fit cleanly without overflow.
+    let mgr: QioManager = QioManager.new()
+    let fk: QioFreqKey = QioFreqKey.public(99_001u64)
+    let arr: QioDriveArray = QioDriveArray.new(1u32, 0i32, 0i32, 0i32, 0i32)
+    assert QioManager.bind_drive_array(mut mgr, mut arr, fk)
+    let d: u64 = 0u64
+    while d < QIO_DRIVE_SLOTS {
+        assert QioManager.array_insert_drive(mut mgr, mut arr, d, .Supermassive, qio_new_drive(.Supermassive, 1u64, d + 1u64))
+        d += 1u64
+    }
+    let stone: resource.ResourceKey = resource.key_new(.Item, 1u32, 0u32)
+    assert QioManager.insert(mut mgr, fk, stone, 192_000_000_000i64, false) == 192_000_000_000i64
+    assert QioManager.total_items(mgr, fk) == 192_000_000_000i64
+    assert QioManager.extract(mut mgr, fk, stone, 192_000_000_000i64, false) == 192_000_000_000i64
+
+    // array_remove_drive preserves slot metadata when queried against a manager missing the drive.
+    let other_mgr: QioManager = QioManager.new()
+    assert QioManager.array_remove_drive(mut other_mgr, mut arr, 0u64).is_none()
+    assert arr.slot_occupied[0u64]
+
+    // unbind_drive_array clears ghost slots when old_freq was already deleted.
+    d = 0u64
+    while d < QIO_DRIVE_SLOTS {
+        let _ = QioManager.unmount_drive(mut mgr, fk, 1u64, d + 1u64)
+        d += 1u64
+    }
+    assert QioManager.remove_freq(mut mgr, fk)
+    QioManager.unbind_drive_array(mut mgr, mut arr)
+    assert QioDriveArray.drive_count(arr) == 0u8 && arr.freq.is_none()
+}
+
+test "muct_tools_and_fission_scram_overflow_safety" {
+    // AtomicDisassembler mine_blocks rejects huge finite hardness without f64->i64 overflow.
+    let ad: AtomicDisassemblerState = AtomicDisassemblerState.new()
+    let _ = AtomicDisassemblerState.charge(mut ad, ATOMIC_DISASSEMBLER_CAP_FE)
+    let (mined_n, cost_fe): (u32, i64) = AtomicDisassemblerState.mine_blocks(mut ad, 1.0e30f32, 1u32)
+    assert mined_n == 0u32 && cost_fe == 0i64 && ad.energy == ATOMIC_DISASSEMBLER_CAP_FE
+
+    // FreeRunners absorb_fall_damage stays overflow-safe at I64_MAX energy.
+    let fr: FreeRunnersState = FreeRunnersState.new(false)
+    fr.energy = resource.I64_MAX
+    let (_rem_d, used_fe): (f32, i64) = FreeRunnersState.absorb_fall_damage(mut fr, 1.0e30f32)
+    assert used_fe == resource.I64_MAX && fr.energy == 0i64
+
+    // FissionWrap.step does not emit waste-blocked radiation when pre-step scram_temp_mk trips.
+    let fis: FissionWrap = FissionWrap.new(0i32, muct_mb_res(0i32, 0i32, 0i32, 3u32, 4u32, 3u32, 1u32), 1u32, 1u32, COOLANT_WATER)
+    assert FissionWrap.insert_fuel(mut fis, 1_000i64) == 1_000i64
+    fis.inner.waste = fis.inner.waste_cap
+    FissionWrap.set_burn_rate(mut fis, 100i64)
+    FissionWrap.set_scram_temp_mk(mut fis, 500_000i64)
+    fis.inner.temp_mk = 600_000i64
+    assert FissionWrap.set_active(mut fis, true)
+    let rad: thermo.RadiationField = thermo.RadiationField.new()
+    let _ = FissionWrap.step(mut fis, mut rad)
+    assert fis.inner.scram && fis.last_rad_emitted_usv_hr == 0i64
+}
