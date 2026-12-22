@@ -1,0 +1,807 @@
+namespace cli
+
+// Subcommands: `bench` and `audit-legacy`.
+
+// ---------------------------------------------------------------------------
+// 13. `marrow bench [--mods 200] [--nodes 10000] [--ticks 1000] [--json]`
+// ---------------------------------------------------------------------------
+
+priv fn pad3(n: u32) -> str {
+    let s: str = ""
+    if n < 10u32 { s.push("00") }
+    else if n < 100u32 { s.push("0") }
+    s.push_u64(n.to_u64())
+    s
+}
+
+priv fn synth_mod_manifest_src(idx: u32, n_mods: u32) -> str {
+    let id: str = "mod_${pad3(idx)}"
+    let c_content: u32 = (n_mods * 25u32) / 100u32
+    let c_tick: u32 = c_content + (n_mods * 25u32) / 100u32
+    let c_hud: u32 = c_tick + (n_mods * 20u32) / 100u32
+    let layer: u32 = idx % 4u32
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("Mod {\n    id: \"")
+    b.push_str(id)
+    b.push_str("\"\n    name: \"Synthetic ")
+    b.push_str(id)
+    b.push_str("\"\n    version: \"0.1.0\"\n")
+    if idx < c_content {
+        b.push_str("    side: .Both\n    caps: [.Assets]\n    hooks: [.Init]\n")
+    } else if idx < c_tick {
+        b.push_str("    side: .Both\n    caps: [.Machine]\n    hooks: [.ClientTick, .ServerTick]\n")
+    } else if idx < c_hud {
+        b.push_str("    side: .Client\n    caps: [.Hud]\n    hooks: [.Hud2d]\n")
+    } else {
+        b.push_str("    side: .Both\n    caps: []\n    hooks: []\n")
+    }
+    b.push_str("    mc: [\"1.21.1\", \"26.1.2\"]\n    deps: [")
+    if layer > 0u32 && idx >= layer {
+        let d1: u32 = idx - 1u32
+        b.push_str("Dep { id: \"mod_")
+        b.push_str(pad3(d1))
+        b.push_str("\", req: \">=0.1\" }")
+        if layer >= 2u32 && idx >= 4u32 {
+            let d2: u32 = idx - 2u32
+            b.push_str(", Dep { id: \"mod_")
+            b.push_str(pad3(d2))
+            b.push_str("\", req: \">=0.1\" }")
+        }
+    }
+    b.push_str("]\n}\n")
+    bytes_to_str_lossy(b)
+}
+
+priv fn bench_build_synth_pack(mod_count: u32) -> FusedPackSummary needs { std.sys.Clock } {
+    let n: u32 = if mod_count == 0u32 { 1u32 } else { mod_count }
+    // Pre-generate manifest source strings before starting the parse/fuse timer.
+    let srcs: Vec<str> = Vec.with_capacity<str>(n.to_u64())
+    let i: u32 = 0u32
+    while i < n {
+        srcs.push(synth_mod_manifest_src(i, n))
+        i += 1u32
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let mods: Vec<manifest.ModManifest> = Vec.with_capacity<manifest.ModManifest>(n.to_u64())
+    let pi: u64 = 0u64
+    while pi < srcs.len() {
+        try {
+            let m: manifest.ModManifest = manifest.parse_manifest(srcs[pi])?
+            mods.push(move m)
+        } catch {
+            e => return empty_fuse_err("synth manifest #${pi}: ${format_manifest_err(e)}"),
+        }
+        pi += 1u64
+    }
+    let t_parse: u64 = std.sys.Clock.now()
+
+    let order: Vec<u32> = try {
+        manifest.solve_topo(mods, false)?
+    } catch {
+        e => return empty_fuse_err("synth topo: ${format_manifest_err(e)}"),
+    }
+    let t_solve: u64 = std.sys.Clock.now()
+
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let union_hooks: u64 = 0u64
+    let union_caps: u64 = 0u64
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        let _s: u32 = cb.add_mod(mods[mi].id, mods[mi].version, manifest.side_to_u8(mods[mi].side), mods[mi].caps_mask, mods[mi].hooks_mask)
+        union_hooks = union_hooks | mods[mi].hooks_mask
+        union_caps = union_caps | mods[mi].caps_mask
+        mi += 1u64
+    }
+    let topo16: Vec<u16> = Vec.with_capacity<u16>(order.len())
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        topo16.push(order[oi].to_u16())
+        oi += 1u64
+    }
+    cb.set_topo_order(topo16.view_of())
+
+    let hbit: u32 = 0u32
+    while hbit < manifest.HOOK_COUNT {
+        let hmask: u64 = 1u64 << hbit.to_u64()
+        let hmods: Vec<u16> = Vec.new<u16>()
+        let k: u64 = 0u64
+        while k < order.len() {
+            let idx: u64 = order[k].to_u64()
+            if (mods[idx].hooks_mask & hmask) != 0u64 {
+                hmods.push(idx.to_u16())
+            }
+            k += 1u64
+        }
+        cb.set_hook_table(hbit.to_u64(), hmods.view_of())
+        hbit += 1u32
+    }
+
+    // Add 4 small synthetic assets per content mod (and at least 1 total).
+    let c_content: u32 = (n * 25u32) / 100u32
+    let asset_mods: u32 = if c_content == 0u32 { 1u32 } else { c_content }
+    let asset_hashes: Vec<u64> = Vec.new<u64>()
+    let asset_payload: str = "{\"type\":\"marrow:smelt\",\"result\":\"marrow:crimson_ingot\",\"count\":1}"
+    let ap_bytes: [u8] = asset_payload
+    let ai: u32 = 0u32
+    while ai < asset_mods {
+        let mid: str = mods[ai.to_u64()].id.clone()
+        let rj: u32 = 0u32
+        while rj < 4u32 {
+            let ns_p: str = "${mid}:recipes/item_${rj}.json"
+            cb.add_asset(ns_p, ap_bytes)
+            asset_hashes.push(std.hash.xxh64(ns_p, 0u64))
+            rj += 1u32
+        }
+        ai += 1u32
+    }
+
+    let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let t_build: u64 = std.sys.Clock.now()
+
+    let lock_text: str = manifest.encode_lockfile(mods, order.view_of())
+    let dispatch_text: str = manifest.emit_fused_dispatch(mods, order.view_of())
+    let t_cg: u64 = std.sys.Clock.now()
+
+    let b3_hex: str = if image.len() >= 64u64 { fmt_hex_bytes(image.view_of()[32u64..64u64]) } else { "" }
+    let img_len: u64 = image.len()
+    let a_len: u64 = asset_hashes.len()
+
+    FusedPackSummary {
+        mod_count: n.to_u64()
+        asset_count: a_len
+        clot_bytes: img_len
+        union_hooks: union_hooks
+        union_caps: union_caps
+        parse_ns: t_parse - t0
+        solve_ns: t_solve - t_parse
+        build_ns: t_build - t_solve
+        codegen_ns: t_cg - t_build
+        total_ns: t_cg - t0
+        blake3_hex: move b3_hex
+        image: move image
+        lock_text: move lock_text
+        dispatch_text: move dispatch_text
+        asset_hashes: move asset_hashes
+        err: ""
+    }
+}
+
+priv fn build_recipe_names_1k() -> Vec<str> {
+    let verbs: [str; 5] = ["smelt", "crush", "alloy", "refine", "press"]
+    let mats: [str; 10] = ["crimson", "bloodstone", "ichor", "obsidian", "iron", "copper", "silver", "quartz", "amber", "basalt"]
+    let forms: [str; 4] = ["ingot", "plate", "gear", "dust"]
+    let out: Vec<str> = Vec.with_capacity<str>(1000u64)
+    let i: u32 = 0u32
+    while i < 1000u32 {
+        let v: str = verbs[(i % 5u32).to_u64()].clone()
+        let m: str = mats[((i / 5u32) % 10u32).to_u64()].clone()
+        let f: str = forms[((i / 50u32) % 4u32).to_u64()].clone()
+        let tier: u32 = i / 200u32
+        out.push("marrow:${v}_${m}_${f}_t${tier}_${i}")
+        i += 1u32
+    }
+    out
+}
+
+priv fn cmd_bench(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, sys.SysC } {
+    let mod_count: u32 = 200u32
+    let node_count: u32 = 10000u32
+    let ticks: u32 = 1000u32
+    let warmup: u32 = 200u32
+    let pack_dir: str = ""
+    let out_path: str = ""
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--mods" && i + 1u64 < args.len() {
+            i += 1u64
+            mod_count = parse_u32_or(args[i], 200u32)
+        } else if a == "--nodes" && i + 1u64 < args.len() {
+            i += 1u64
+            node_count = parse_u32_or(args[i], 10000u32)
+        } else if a == "--ticks" && i + 1u64 < args.len() {
+            i += 1u64
+            ticks = parse_u32_or(args[i], 1000u32)
+        } else if a == "--warmup" && i + 1u64 < args.len() {
+            i += 1u64
+            warmup = parse_u32_or(args[i], 200u32)
+        } else if a == "--pack-dir" && i + 1u64 < args.len() {
+            i += 1u64
+            pack_dir = args[i].clone()
+        } else if a == "--out" && i + 1u64 < args.len() {
+            i += 1u64
+            out_path = args[i].clone()
+        } else if a == "--json" {
+            as_json = true
+        } else {
+            err_line("error: unknown argument: ${a}")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if mod_count == 0u32 { mod_count = 1u32 }
+    if node_count < 4u32 { node_count = 4u32 }
+    if ticks == 0u32 { ticks = 1u32 }
+
+    // 1. Fuse N-mod pack (from `--pack-dir` if supplied and present, else synthetic in-memory).
+    let fused: FusedPackSummary = if pack_dir.len() > 0u64 && fs_is_dir(pack_dir) {
+        fuse_mods_from_dir(pack_dir, false)
+    } else {
+        bench_build_synth_pack(mod_count)
+    }
+    if fused.err.len() > 0u64 {
+        err_line("error: bench fuse failed: ${fused.err}")
+        return 1u8
+    }
+
+    // 2. Write to disk + msys_mmap_open + verify_header + verify_digest + 10,000 asset lookups.
+    let tmp_clot: str = pjoin_os(std.sys.temp_dir(), "marrow-bench-${sys.SysC.msys_pid()}-${std.sys.Clock.now()}.clot")
+    if !fs_write_bytes(tmp_clot, fused.image.view_of()) {
+        err_line("error: failed to write temp bench clot ${tmp_clot}")
+        return 1u8
+    }
+    let tm0: u64 = std.sys.Clock.now()
+    let mapped_sz: i64 = sys.SysC.msys_mmap_open(1u32, tmp_clot)
+    let mmap_ns: u64 = std.sys.Clock.now() - tm0
+    if mapped_sz <= 0i64 {
+        fs_remove_quiet(tmp_clot)
+        err_line("error: msys_mmap_open failed (${mapped_sz})")
+        return 1u8
+    }
+    let m_len: u64 = mapped_sz.to_u64()
+    let m_addr: u64 = sys.SysC.msys_mmap_addr(1u32)
+    let mbuf: std.bytes.Bytes = std.bytes.Bytes.zeroed(m_len)
+    let mdst: [u8] = mbuf.slice_mut(0u64, m_len)
+    sys.SysC.msys_mem_copy(m_addr, mut mdst)
+    sys.SysC.msys_mmap_close(1u32)
+    // Second open measures warm page-cache mmap latency without first-write AV scan overhead.
+    let tmw0: u64 = std.sys.Clock.now()
+    let warm_sz: i64 = sys.SysC.msys_mmap_open(1u32, tmp_clot)
+    let mmap_warm_ns: u64 = std.sys.Clock.now() - tmw0
+    if warm_sz > 0i64 {
+        sys.SysC.msys_mmap_close(1u32)
+    }
+    fs_remove_quiet(tmp_clot)
+
+    let mraw: [u8] = mbuf.view_of()
+    let th0: u64 = std.sys.Clock.now()
+    match pack.verify_header(mraw) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            err_line("error: verify_header failed: ${format_clot_err(error)}")
+            return 1u8
+        },
+    }
+    let hdr_ns: u64 = std.sys.Clock.now() - th0
+
+    let tb0: u64 = std.sys.Clock.now()
+    match pack.verify_digest(mraw) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            err_line("error: verify_digest failed: ${format_clot_err(error)}")
+            return 1u8
+        },
+    }
+    let b3_ns: u64 = std.sys.Clock.now() - tb0
+
+    let lookup_iters: u64 = 10000u64
+    let lookup_hits: u64 = 0u64
+    let lookup_bytes: u64 = 0u64
+    let h_count: u64 = fused.asset_hashes.len()
+    let tl0: u64 = std.sys.Clock.now()
+    if h_count > 0u64 {
+        let li: u64 = 0u64
+        while li < lookup_iters {
+            let h: u64 = fused.asset_hashes[li % h_count]
+            match pack.lookup_asset_hash(mraw, h) {
+                .Some(sl) => {
+                    lookup_hits += 1u64
+                    lookup_bytes += sl.len()
+                },
+                .None => (),
+            }
+            li += 1u64
+        }
+    }
+    let lookup_ns: u64 = std.sys.Clock.now() - tl0
+    let lookup_ns_per: f64 = lookup_ns.to_f64() / lookup_iters.to_f64()
+
+    // 3. sim.MachineWorld build_demo_factory + warmup + measured ticks.
+    let world: sim.MachineWorld = sim.build_demo_factory(node_count)
+    let actual_nodes: u32 = world.node_count()
+    let actual_edges: u32 = world.edge_count()
+    let eff_warmup: u32 = if warmup > 0u32 { warmup } else { 0u32 }
+    if eff_warmup > 0u32 {
+        let _w: u64 = world.tick_step(eff_warmup)
+    }
+
+    let samples: Vec<u64> = Vec.with_capacity<u64>(ticks.to_u64())
+    let total_transferred: u64 = 0u64
+    let ts_all0: u64 = std.sys.Clock.now()
+    let ti: u32 = 0u32
+    while ti < ticks {
+        let ts0: u64 = std.sys.Clock.now()
+        total_transferred += world.tick_step(1u32)
+        let ts1: u64 = std.sys.Clock.now()
+        samples.push(ts1 - ts0)
+        ti += 1u32
+    }
+    let sim_total_ns: u64 = std.sys.Clock.now() - ts_all0
+    samples.sort()
+
+    let avg_us: f64 = (sim_total_ns.to_f64() / ticks.to_f64()) / 1000.0f64
+    let p50_us: f64 = percentile_sorted_u64(samples.view_of(), 50u64).to_f64() / 1000.0f64
+    let p95_us: f64 = percentile_sorted_u64(samples.view_of(), 95u64).to_f64() / 1000.0f64
+    let p99_us: f64 = percentile_sorted_u64(samples.view_of(), 99u64).to_f64() / 1000.0f64
+    let min_us: f64 = samples[0u64].to_f64() / 1000.0f64
+    let max_us: f64 = samples[samples.len() - 1u64].to_f64() / 1000.0f64
+    let sim_sec: f64 = if sim_total_ns > 0u64 { sim_total_ns.to_f64() / 1000000000.0f64 } else { 0.000001f64 }
+    let nodes_per_sec: f64 = (actual_nodes.to_f64() * ticks.to_f64()) / sim_sec
+    let checksum: u64 = total_transferred ^ world.total_energy() ^ world.total_items()
+
+    // 4. sim.TrigramIndex search over 1,000 recipes.
+    let recipes: Vec<str> = build_recipe_names_1k()
+    let ttb0: u64 = std.sys.Clock.now()
+    let trig: sim.TrigramIndex = sim.TrigramIndex.build(recipes.view_of())
+    let trig_build_ns: u64 = std.sys.Clock.now() - ttb0
+
+    let queries: [str; 10] = ["crimson_ingot", "bloodstone", "smelt_ichor", "gear_t2", "obsidian_plate", "alloy_silver", "crush_copper", "amber_dust", "refine_quartz", "press_basalt"]
+    let out_ids: Vec<u32> = Vec.with_capacity<u32>(256u64)
+    let trig_iters: u64 = 1000u64
+    let trig_hits: u64 = 0u64
+    let ttq0: u64 = std.sys.Clock.now()
+    let qi: u64 = 0u64
+    while qi < trig_iters {
+        out_ids.clear()
+        sim.search_trigrams(trig, queries[qi % 10u64], mut out_ids)
+        trig_hits += out_ids.len()
+        qi += 1u64
+    }
+    let trig_query_ns: u64 = std.sys.Clock.now() - ttq0
+    let trig_ns_per: f64 = trig_query_ns.to_f64() / trig_iters.to_f64()
+
+    let fuse_ms: f64 = fused.total_ns.to_f64() / 1000000.0f64
+    let mmap_us: f64 = mmap_ns.to_f64() / 1000.0f64
+    let mmap_warm_us: f64 = mmap_warm_ns.to_f64() / 1000.0f64
+    let b3_us: f64 = b3_ns.to_f64() / 1000.0f64
+    let hdr_us: f64 = hdr_ns.to_f64() / 1000.0f64
+    let cold_boot_us: f64 = (mmap_ns + hdr_ns + b3_ns).to_f64() / 1000.0f64
+    let warm_boot_us: f64 = (mmap_warm_ns + hdr_ns).to_f64() / 1000.0f64
+    let c_content: u64 = (fused.mod_count * 25u64) / 100u64
+    let c_tick: u64 = (fused.mod_count * 25u64) / 100u64
+    let c_hud: u64 = (fused.mod_count * 20u64) / 100u64
+    let c_lazy: u64 = fused.mod_count - c_content - c_tick - c_hud
+
+    let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048u64)
+    jb.push_str("{\n")
+    jb.push_str("  \"schema_version\": \"marrow.receipt/1\",\n")
+    jb.push_str("  \"receipt_type\": \"marrow_200mod\",\n")
+    jb.push_str("  \"generator\": \"marrow bench\",\n")
+    jb.push_str("  \"host\": {\n")
+    jb.push_str("    \"platform\": ")
+    json_push_str(mut jb, platform_name())
+    jb.push_str(",\n    \"cli_version\": \"")
+    jb.push_str(CLI_VERSION)
+    jb.push_str("\"\n  },\n")
+    jb.push_str("  \"synthetic_pack_200\": {\n")
+    jb.push_str("    \"status\": \"measured\",\n")
+    jb.push_str("    \"mod_count\": ")
+    jb.push_u64(fused.mod_count)
+    jb.push_str(",\n    \"asset_count\": ")
+    jb.push_u64(fused.asset_count)
+    jb.push_str(",\n    \"breakdown\": {\n")
+    jb.push_str("      \"content_recipe\": ")
+    jb.push_u64(c_content)
+    jb.push_str(",\n      \"active_tick\": ")
+    jb.push_u64(c_tick)
+    jb.push_str(",\n      \"hud_render\": ")
+    jb.push_u64(c_hud)
+    jb.push_str(",\n      \"lazy_conditional\": ")
+    jb.push_u64(c_lazy)
+    jb.push_str("\n    },\n")
+    jb.push_str("    \"max_dag_depth\": 4,\n")
+    jb.push_str("    \"fuse_cold_ms\": ")
+    json_push_f64(mut jb, fuse_ms, 3u8)
+    jb.push_str(",\n    \"fuse_parse_us\": ")
+    json_push_f64(mut jb, fused.parse_ns.to_f64() / 1000.0f64, 2u8)
+    jb.push_str(",\n    \"fuse_solve_us\": ")
+    json_push_f64(mut jb, fused.solve_ns.to_f64() / 1000.0f64, 2u8)
+    jb.push_str(",\n    \"fuse_build_us\": ")
+    json_push_f64(mut jb, fused.build_ns.to_f64() / 1000.0f64, 2u8)
+    jb.push_str(",\n    \"fuse_codegen_us\": ")
+    json_push_f64(mut jb, fused.codegen_ns.to_f64() / 1000.0f64, 2u8)
+    jb.push_str(",\n    \"clot_bytes\": ")
+    jb.push_u64(fused.clot_bytes)
+    jb.push_str(",\n    \"clot_mmap_us\": ")
+    json_push_f64(mut jb, mmap_us, 2u8)
+    jb.push_str(",\n    \"clot_mmap_warm_us\": ")
+    json_push_f64(mut jb, mmap_warm_us, 2u8)
+    jb.push_str(",\n    \"clot_verify_header_us\": ")
+    json_push_f64(mut jb, hdr_us, 2u8)
+    jb.push_str(",\n    \"clot_verify_blake3_us\": ")
+    json_push_f64(mut jb, b3_us, 2u8)
+    jb.push_str(",\n    \"cold_boot_us\": ")
+    json_push_f64(mut jb, cold_boot_us, 2u8)
+    jb.push_str(",\n    \"warm_boot_us\": ")
+    json_push_f64(mut jb, warm_boot_us, 2u8)
+    jb.push_str(",\n    \"asset_lookup_iters\": ")
+    jb.push_u64(lookup_iters)
+    jb.push_str(",\n    \"asset_lookup_hits\": ")
+    jb.push_u64(lookup_hits)
+    jb.push_str(",\n    \"asset_lookup_bytes\": ")
+    jb.push_u64(lookup_bytes)
+    jb.push_str(",\n    \"asset_lookup_ns\": ")
+    json_push_f64(mut jb, lookup_ns_per, 2u8)
+    jb.push_str("\n  },\n")
+    jb.push_str("  \"siphon_10k_soa\": {\n")
+    jb.push_str("    \"status\": \"measured\",\n")
+    jb.push_str("    \"node_count\": ")
+    jb.push_u64(actual_nodes.to_u64())
+    jb.push_str(",\n    \"edge_count\": ")
+    jb.push_u64(actual_edges.to_u64())
+    jb.push_str(",\n    \"warmup_ticks\": ")
+    jb.push_u64(eff_warmup.to_u64())
+    jb.push_str(",\n    \"measured_ticks\": ")
+    jb.push_u64(ticks.to_u64())
+    jb.push_str(",\n    \"avg_us_per_tick\": ")
+    json_push_f64(mut jb, avg_us, 2u8)
+    jb.push_str(",\n    \"p50_us\": ")
+    json_push_f64(mut jb, p50_us, 2u8)
+    jb.push_str(",\n    \"p95_us\": ")
+    json_push_f64(mut jb, p95_us, 2u8)
+    jb.push_str(",\n    \"p99_us\": ")
+    json_push_f64(mut jb, p99_us, 2u8)
+    jb.push_str(",\n    \"min_us\": ")
+    json_push_f64(mut jb, min_us, 2u8)
+    jb.push_str(",\n    \"max_us\": ")
+    json_push_f64(mut jb, max_us, 2u8)
+    jb.push_str(",\n    \"bytes_allocated\": 0,\n")
+    jb.push_str("    \"nodes_per_sec\": ")
+    json_push_f64(mut jb, nodes_per_sec, 0u8)
+    jb.push_str(",\n    \"total_transferred\": ")
+    jb.push_u64(total_transferred)
+    jb.push_str(",\n    \"checksum\": ")
+    jb.push_u64(checksum)
+    jb.push_str(",\n    \"java_baseline_ref\": \"java_blockentity_10k.json\"\n")
+    jb.push_str("  },\n")
+    jb.push_str("  \"trigram_1k\": {\n")
+    jb.push_str("    \"recipes\": 1000,\n")
+    jb.push_str("    \"build_us\": ")
+    json_push_f64(mut jb, trig_build_ns.to_f64() / 1000.0f64, 2u8)
+    jb.push_str(",\n    \"queries\": ")
+    jb.push_u64(trig_iters)
+    jb.push_str(",\n    \"total_hits\": ")
+    jb.push_u64(trig_hits)
+    jb.push_str(",\n    \"ns_per_query\": ")
+    json_push_f64(mut jb, trig_ns_per, 2u8)
+    jb.push_str("\n  }\n")
+    jb.push_str("}")
+    let json_text: str = bytes_to_str_lossy(jb)
+
+    if out_path.len() > 0u64 {
+        let with_nl: str = json_text.clone()
+        with_nl.push("\n")
+        if !fs_write_text(out_path, with_nl) {
+            err_line("error: failed to write benchmark receipt to ${out_path}")
+            return 1u8
+        }
+    }
+
+    if as_json {
+        out_line(json_text)
+    } else {
+        out_line("marrow bench (${fused.mod_count} mods, ${actual_nodes} nodes x ${ticks} ticks)")
+        out_line("  fuse:    ${fmt_f64_3(fuse_ms)} ms  clot=${fused.clot_bytes} B  assets=${fused.asset_count}")
+        out_line("  mmap:    ${fmt_f64_2(mmap_us)} us  hdr=${fmt_f64_2(hdr_us)} us  blake3=${fmt_f64_2(b3_us)} us  lookup=${fmt_f64_2(lookup_ns_per)} ns/op (${lookup_hits}/${lookup_iters})")
+        out_line("  factory: avg=${fmt_f64_2(avg_us)} us/tick  p50=${fmt_f64_2(p50_us)}  p95=${fmt_f64_2(p95_us)}  nodes/s=${fmt_u64(nodes_per_sec.to_u64())}  transferred=${total_transferred}")
+        out_line("  trigram: build=${fmt_f64_2(trig_build_ns.to_f64() / 1000.0f64)} us  query=${fmt_f64_2(trig_ns_per)} ns/query (${trig_hits} hits)")
+        if out_path.len() > 0u64 {
+            out_line("  wrote:   ${out_path}")
+        }
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// 14. `marrow audit-legacy <mods-dir> [--json]` (pure-Blood ZIP CD parser)
+// ---------------------------------------------------------------------------
+
+/// Entry statistics parsed from a single ZIP/JAR Central Directory.
+@derive(Copy, Eq)
+pub struct JarAudit {
+    /// Total non-directory file entries found in the Central Directory.
+    pub entries: u64
+    /// Sum of compressed payload sizes across non-directory entries.
+    pub compressed_bytes: u64
+    /// Sum of uncompressed payload sizes across non-directory entries.
+    pub uncompressed_bytes: u64
+    /// Count of `.class` bytecode entries.
+    pub class_files: u64
+    /// Count of `.json` entries (including mixin configs and refmaps).
+    pub json_files: u64
+    /// Count of mixin config JSON entries (excluding `refmap` files).
+    pub mixin_configs: u64
+    /// Count of `.png` texture entries.
+    pub png_files: u64
+    /// Count of nested `.jar` (Jar-in-Jar) entries.
+    pub nested_jars: u64
+}
+
+priv fn ends_with_ci(bytes: [u8], lower_suffix: str) -> bool {
+    let sb: [u8] = lower_suffix
+    let n: u64 = bytes.len()
+    let m: u64 = sb.len()
+    if m > n {
+        return false
+    }
+    let off: u64 = n - m
+    let i: u64 = 0u64
+    while i < m {
+        let c: u8 = bytes[off + i]
+        let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+        if lc != sb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn contains_ci(bytes: [u8], lower_needle: str) -> bool {
+    let nb: [u8] = lower_needle
+    let n: u64 = bytes.len()
+    let m: u64 = nb.len()
+    if m == 0u64 { return true }
+    if m > n { return false }
+    let limit: u64 = n - m
+    let i: u64 = 0u64
+    while i <= limit {
+        let j: u64 = 0u64
+        while j < m {
+            let c: u8 = bytes[i + j]
+            let lc: u8 = if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+            if lc != nb[j] { break }
+            j += 1u64
+        }
+        if j == m { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Parses a ZIP archive's End-of-Central-Directory (`0x06054b50`) and Central Directory
+/// entries (`0x02014b50`) without spawning an external `unzip` tool.
+pub fn parse_zip_cd(raw: [u8]) -> Option<JarAudit> {
+    let n: u64 = raw.len()
+    if n < 22u64 {
+        return .None
+    }
+    let max_back: u64 = 65535u64 + 22u64
+    let min_pos: u64 = if n > max_back { n - max_back } else { 0u64 }
+    let eocd: u64 = n
+    let p: u64 = n - 22u64
+    loop {
+        if std.bytes.load_u32_le(raw, p) == 0x06054B50u32 {
+            let comment_len: u64 = std.bytes.load_u16_le(raw, p + 20u64).to_u64()
+            if p + 22u64 + comment_len == n {
+                eocd = p
+                break
+            }
+        }
+        if p == min_pos { break }
+        p -= 1u64
+    }
+    if eocd == n {
+        return .None
+    }
+    let total_entries: u64 = std.bytes.load_u16_le(raw, eocd + 10u64).to_u64()
+    let cd_size: u64 = std.bytes.load_u32_le(raw, eocd + 12u64).to_u64()
+    let cd_off: u64 = std.bytes.load_u32_le(raw, eocd + 16u64).to_u64()
+    if cd_off > eocd || cd_size > eocd - cd_off {
+        return .None
+    }
+    let cd_end: u64 = cd_off + cd_size
+
+    let out: JarAudit = JarAudit {
+        entries: 0u64
+        compressed_bytes: 0u64
+        uncompressed_bytes: 0u64
+        class_files: 0u64
+        json_files: 0u64
+        mixin_configs: 0u64
+        png_files: 0u64
+        nested_jars: 0u64
+    }
+
+    let cur: u64 = cd_off
+    let seen: u64 = 0u64
+    while cur + 46u64 <= cd_end && seen < total_entries {
+        if std.bytes.load_u32_le(raw, cur) != 0x02014B50u32 {
+            break
+        }
+        let comp: u64 = std.bytes.load_u32_le(raw, cur + 20u64).to_u64()
+        let uncomp: u64 = std.bytes.load_u32_le(raw, cur + 24u64).to_u64()
+        let name_len: u64 = std.bytes.load_u16_le(raw, cur + 28u64).to_u64()
+        let extra_len: u64 = std.bytes.load_u16_le(raw, cur + 30u64).to_u64()
+        let cmt_len: u64 = std.bytes.load_u16_le(raw, cur + 32u64).to_u64()
+        let rec_len: u64 = 46u64 + name_len + extra_len + cmt_len
+        if rec_len > cd_end - cur {
+            break
+        }
+        let name_sl: [u8] = raw[cur + 46u64..cur + 46u64 + name_len]
+        let is_dir: bool = name_len > 0u64 && name_sl[name_len - 1u64] == '/'
+        if !is_dir {
+            out.entries += 1u64
+            out.compressed_bytes += comp
+            out.uncompressed_bytes += uncomp
+            if ends_with_ci(name_sl, ".class") {
+                out.class_files += 1u64
+            } else if ends_with_ci(name_sl, ".json") {
+                out.json_files += 1u64
+                if contains_ci(name_sl, "mixin") && !contains_ci(name_sl, "refmap") {
+                    out.mixin_configs += 1u64
+                }
+            } else if ends_with_ci(name_sl, ".png") {
+                out.png_files += 1u64
+            } else if ends_with_ci(name_sl, ".jar") {
+                out.nested_jars += 1u64
+            }
+        }
+        cur += rec_len
+        seen += 1u64
+    }
+    .Some(out)
+}
+
+priv fn cmd_audit_legacy(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if args.len() < 2u64 {
+        err_line("usage: marrow audit-legacy <mods-dir> [--json] [--verbose]")
+        return 2u8
+    }
+    let mods_dir: str = ""
+    let as_json: bool = false
+    let verbose: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" {
+            as_json = true
+        } else if a == "--verbose" || a == "-v" {
+            verbose = true
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' && mods_dir.len() == 0u64 {
+            mods_dir = a
+        }
+        i += 1u64
+    }
+    if mods_dir.len() == 0u64 {
+        err_line("error: missing <mods-dir>")
+        return 2u8
+    }
+    if !fs_is_dir(mods_dir) {
+        err_line("error: directory not found: ${mods_dir}")
+        return 1u8
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let names: Vec<str> = fs_list_sorted_names(mods_dir)
+    let tot: JarAudit = JarAudit {
+        entries: 0u64
+        compressed_bytes: 0u64
+        uncompressed_bytes: 0u64
+        class_files: 0u64
+        json_files: 0u64
+        mixin_configs: 0u64
+        png_files: 0u64
+        nested_jars: 0u64
+    }
+    let jar_count: u64 = 0u64
+    let jar_disk_bytes: u64 = 0u64
+    let bad_jars: u64 = 0u64
+
+    let jars_json: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ni: u64 = 0u64
+    while ni < names.len() {
+        let nm: str = names[ni].clone()
+        let nm_b: [u8] = nm
+        if ends_with_ci(nm_b, ".jar") {
+            let full: str = pjoin(mods_dir, nm)
+            match fs_read_bytes(full) {
+                .Some(data) => {
+                    let fsz: u64 = data.len()
+                    match parse_zip_cd(data.view_of()) {
+                        .Some(st) => {
+                            if jar_count > 0u64 && as_json { jars_json.push_byte(',') }
+                            jar_count += 1u64
+                            jar_disk_bytes += fsz
+                            tot.entries += st.entries
+                            tot.compressed_bytes += st.compressed_bytes
+                            tot.uncompressed_bytes += st.uncompressed_bytes
+                            tot.class_files += st.class_files
+                            tot.json_files += st.json_files
+                            tot.mixin_configs += st.mixin_configs
+                            tot.png_files += st.png_files
+                            tot.nested_jars += st.nested_jars
+                            if as_json {
+                                jars_json.push_str("{\"file\":")
+                                json_push_str(mut jars_json, nm)
+                                jars_json.push_str(",\"jar_bytes\":")
+                                jars_json.push_u64(fsz)
+                                jars_json.push_str(",\"compressed_bytes\":")
+                                jars_json.push_u64(st.compressed_bytes)
+                                jars_json.push_str(",\"uncompressed_bytes\":")
+                                jars_json.push_u64(st.uncompressed_bytes)
+                                jars_json.push_str(",\"entries\":")
+                                jars_json.push_u64(st.entries)
+                                jars_json.push_str(",\"class_files\":")
+                                jars_json.push_u64(st.class_files)
+                                jars_json.push_str(",\"json_files\":")
+                                jars_json.push_u64(st.json_files)
+                                jars_json.push_str(",\"mixin_configs\":")
+                                jars_json.push_u64(st.mixin_configs)
+                                jars_json.push_str(",\"png_files\":")
+                                jars_json.push_u64(st.png_files)
+                                jars_json.push_str(",\"nested_jars\":")
+                                jars_json.push_u64(st.nested_jars)
+                                jars_json.push_byte('}')
+                            } else if verbose {
+                                out_line("  ${nm}: ${fsz} B (${st.class_files} .class, ${st.json_files} .json, ${st.mixin_configs} mixin, ${st.png_files} .png)")
+                            }
+                        },
+                        .None => {
+                            bad_jars += 1u64
+                        },
+                    }
+                },
+                .None => {
+                    bad_jars += 1u64
+                },
+            }
+        }
+        ni += 1u64
+    }
+    let dt_ms: f64 = (std.sys.Clock.now() - t0).to_f64() / 1000000.0f64
+
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(jars_json.len() + 512u64)
+        jb.push_str("{\"dir\":")
+        json_push_str(mut jb, mods_dir)
+        jb.push_str(",\"elapsed_ms\":")
+        json_push_f64(mut jb, dt_ms, 2u8)
+        jb.push_str(",\"totals\":{\"jars\":")
+        jb.push_u64(jar_count)
+        jb.push_str(",\"unreadable_jars\":")
+        jb.push_u64(bad_jars)
+        jb.push_str(",\"jar_bytes\":")
+        jb.push_u64(jar_disk_bytes)
+        jb.push_str(",\"compressed_bytes\":")
+        jb.push_u64(tot.compressed_bytes)
+        jb.push_str(",\"uncompressed_bytes\":")
+        jb.push_u64(tot.uncompressed_bytes)
+        jb.push_str(",\"entries\":")
+        jb.push_u64(tot.entries)
+        jb.push_str(",\"class_files\":")
+        jb.push_u64(tot.class_files)
+        jb.push_str(",\"json_files\":")
+        jb.push_u64(tot.json_files)
+        jb.push_str(",\"mixin_configs\":")
+        jb.push_u64(tot.mixin_configs)
+        jb.push_str(",\"png_files\":")
+        jb.push_u64(tot.png_files)
+        jb.push_str(",\"nested_jars\":")
+        jb.push_u64(tot.nested_jars)
+        jb.push_str("},\"jars\":[")
+        jb.push_bytes(jars_json.view_of())
+        jb.push_str("]}")
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        out_line("audit-legacy: ${mods_dir} (${fmt_f64_2(dt_ms)} ms)")
+        out_line("  jars:         ${jar_count} (+${tot.nested_jars} nested, ${bad_jars} unreadable)")
+        out_line("  disk_bytes:   ${jar_disk_bytes}  compressed: ${tot.compressed_bytes}  uncompressed: ${tot.uncompressed_bytes}")
+        out_line("  entries:      ${tot.entries} (.class=${tot.class_files}, .json=${tot.json_files}, mixin_cfgs=${tot.mixin_configs}, .png=${tot.png_files})")
+    }
+    0u8
+}

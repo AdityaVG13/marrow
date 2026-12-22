@@ -1,0 +1,1469 @@
+namespace ui
+
+// Immediate-mode, single-draw-call 2D GPU UI and HUD kit implementing the oc-2
+// dark charcoal token palette (zero #000 voids inside #161616 panels) while
+// recording a live semantic UI tree JSON for automated tooling and agents.
+
+// ---------------------------------------------------------------------------
+// oc-2 Dark Charcoal Design Tokens (canonical 0xRRGGBBAA)
+// ---------------------------------------------------------------------------
+
+/// Translucent dark charcoal panel canvas (`#161616`, alpha `0xF0`).
+pub const COLOR_CANVAS: u32 = 0x161616F0u32
+
+/// Primary recessed control surface (`#242424`).
+pub const COLOR_SURF1: u32 = 0x242424FFu32
+
+/// Elevated / hovered control surface (`#2E2E2E`).
+pub const COLOR_SURF2: u32 = 0x2E2E2EFFu32
+
+/// Pressed / active control surface (`#3A3A3A`).
+pub const COLOR_SURF3: u32 = 0x3A3A3AFFu32
+
+/// Standard subtle 1px hairline border (`#FFFFFF`, ~10% alpha).
+pub const COLOR_BORDER: u32 = 0xFFFFFF1Au32
+
+/// Soft divider hairline border (`#FFFFFF`, ~8% alpha).
+pub const COLOR_BORDER_WEAK: u32 = 0xFFFFFF14u32
+
+/// Primary high-contrast foreground text (`#FAFAFA`).
+pub const COLOR_TEXT: u32 = 0xFAFAFAFFu32
+
+/// Secondary label text (`#AEAEAE`).
+pub const COLOR_TEXT_SEC: u32 = 0xAEAEAEFFu32
+
+/// Muted metadata or placeholder text (`#808080`).
+pub const COLOR_TEXT_MUTED: u32 = 0x808080FFu32
+
+/// Marrow crimson accent for active indicators and toggles (`#DC1F3A`).
+pub const COLOR_CRIMSON: u32 = 0xDC1F3AFFu32
+
+/// Indigo accent for interactive focus rings (`#3B5CF6`).
+pub const COLOR_INDIGO: u32 = 0x3B5CF6FFu32
+
+/// Healthy / nominal status indicator (`#6BD586`).
+pub const COLOR_HEALTHY: u32 = 0x6BD586FFu32
+
+/// Warning status indicator (`#F2CF76`).
+pub const COLOR_WARN: u32 = 0xF2CF76FFu32
+
+/// Fault / trapped mod status indicator (`#F17471`).
+pub const COLOR_TRAP: u32 = 0xF17471FFu32
+
+/// Small corner radius in logical pixels (inputs, wells, tabs).
+pub const RADIUS_1: u8 = 4u8
+
+/// Medium corner radius in logical pixels (buttons, pills).
+pub const RADIUS_2: u8 = 6u8
+
+/// Large corner radius in logical pixels (panels, drawers).
+pub const RADIUS_3: u8 = 8u8
+
+/// Standard single-row control height in logical pixels.
+pub const ROW_H: f32 = 28.0f32
+
+/// Exact serialized byte stride of a single `UiInstance`.
+pub const UI_INSTANCE_BYTES: u64 = 32u64
+
+/// Instance flag bit 0: sample textured bitmap glyph from `uFont`.
+pub const FLAG_GLYPH: u8 = 1u8
+
+/// Instance flag bit 1: draw hairline border ring only.
+pub const FLAG_BORDER: u8 = 2u8
+
+/// Maximum number of scissor clip slots per frame (`uClips[16]`).
+pub const MAX_CLIPS: u64 = 16u64
+
+/// Maximum UTF-8 byte length of any single string emitted in `encode_tree_json`.
+pub const MAX_TREE_STR_BYTES: u64 = 512u64
+
+// OpenGL constants used with `sys.SysC`.
+priv const GL_RGBA8: u32 = 0x8058u32
+priv const GL_RGBA: u32 = 0x1908u32
+priv const GL_UNSIGNED_BYTE: u32 = 0x1401u32
+priv const GL_NEAREST: i32 = 0x2600i32
+priv const GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+priv const GL_STREAM_DRAW: u32 = 0x88E0u32
+priv const UI_INITIAL_VBO_BYTES: u64 = 65536u64
+priv const MAX_PLOT_BARS: u64 = 512u64
+
+// ---------------------------------------------------------------------------
+// 32-byte GPU Instance Record
+// ---------------------------------------------------------------------------
+
+/// 32-byte GPU instanced quad record matching `msys_gl_create_ui_vao` 1:1.
+///
+/// `rgba` is packed in little-endian `u8[4]` byte order (`0xAABBGGRR`) so bytes
+/// `24..28` store `[r, g, b, a]` for OpenGL `GL_UNSIGNED_BYTE` normalized attribute
+/// location 2. Use `pack_rgba_le` to convert from canonical `0xRRGGBBAA` tokens.
+@repr(C) @derive(Copy)
+pub struct UiInstance {
+    /// Left edge in logical GUI pixels (offset 0).
+    pub x: f32
+    /// Top edge in logical GUI pixels (offset 4).
+    pub y: f32
+    /// Width in logical GUI pixels (offset 8).
+    pub w: f32
+    /// Height in logical GUI pixels (offset 12).
+    pub h: f32
+    /// Normalized left atlas UV in `0..65535` (offset 16).
+    pub u0: u16
+    /// Normalized top atlas UV in `0..65535` (offset 18).
+    pub v0: u16
+    /// Normalized right atlas UV in `0..65535` (offset 20).
+    pub u1: u16
+    /// Normalized bottom atlas UV in `0..65535` (offset 22).
+    pub v1: u16
+    /// Packed LE `u8[4]` color (`0xAABBGGRR`; offset 24).
+    pub rgba: u32
+    /// Corner radius in logical pixels (offset 28).
+    pub radius_px: u8
+    /// Border thickness in logical pixels when `FLAG_BORDER` is set (offset 29).
+    pub border_px: u8
+    /// Index into the 16-entry `uClips` scissor table (offset 30).
+    pub clip_idx: u8
+    /// Rendering flags (`FLAG_GLYPH` bit 0, `FLAG_BORDER` bit 1; offset 31).
+    pub flags: u8
+}
+
+/// Converts a canonical `0xRRGGBBAA` color token into little-endian `u8[4]` order
+/// (`0xAABBGGRR`) so writing it with `push_u32_le` yields bytes `[r, g, b, a]`.
+pub fn pack_rgba_le(rgba: u32) -> u32 {
+    let r: u32 = (rgba >> 24u32) & 0xFFu32
+    let g: u32 = (rgba >> 16u32) & 0xFFu32
+    let b: u32 = (rgba >> 8u32) & 0xFFu32
+    let a: u32 = rgba & 0xFFu32
+    r | (g << 8u32) | (b << 16u32) | (a << 24u32)
+}
+
+/// Converts a little-endian `u8[4]` packed color (`0xAABBGGRR`) back to canonical `0xRRGGBBAA`.
+pub fn unpack_rgba_le(le: u32) -> u32 {
+    let r: u32 = le & 0xFFu32
+    let g: u32 = (le >> 8u32) & 0xFFu32
+    let b: u32 = (le >> 16u32) & 0xFFu32
+    let a: u32 = (le >> 24u32) & 0xFFu32
+    (r << 24u32) | (g << 16u32) | (b << 8u32) | a
+}
+
+/// Appends `inst` as exactly 32 little-endian bytes onto `buf`.
+pub fn push_instance(mut buf: std.bytes.Bytes, inst: UiInstance) {
+    buf.push_u32_le(inst.x.to_bits())
+    buf.push_u32_le(inst.y.to_bits())
+    buf.push_u32_le(inst.w.to_bits())
+    buf.push_u32_le(inst.h.to_bits())
+    buf.push_u16_le(inst.u0)
+    buf.push_u16_le(inst.v0)
+    buf.push_u16_le(inst.u1)
+    buf.push_u16_le(inst.v1)
+    buf.push_u32_le(inst.rgba)
+    buf.push_byte(inst.radius_px)
+    buf.push_byte(inst.border_px)
+    buf.push_byte(inst.clip_idx)
+    buf.push_byte(inst.flags)
+}
+
+// ---------------------------------------------------------------------------
+// Semantic UI Tree Node & Immediate-Mode Context
+// ---------------------------------------------------------------------------
+
+/// Semantic widget node emitted for every widget call during a frame.
+pub struct UiNode {
+    /// Qualified widget ID (`mod:<owner>/<id>` when `owner_mod` is non-empty).
+    pub id: str
+    /// Semantic widget role.
+    pub role: marrow.UiRole
+    /// Owning mod ID, or empty string for unscoped core UI.
+    pub owner_mod: str
+    /// Visible label, title, text content, or input string.
+    pub label: str
+    /// Current numeric value (slider value, toggle `0.0`/`1.0`, or latest plot sample).
+    pub value: f32
+    /// Active, selected, clicked, or toggled state.
+    pub checked: bool
+    /// Whether the widget is currently interactive.
+    pub enabled: bool
+    /// Whether the widget currently holds keyboard focus or active drag capture.
+    pub focused: bool
+    /// Whether the widget has positive area intersecting the active scissor clip.
+    pub visible: bool
+    /// Logical GUI bounds occupied by the widget.
+    pub bounds: marrow.Rect
+}
+
+/// Immediate-mode UI batch builder, input state, scissor table, GPU handle set,
+/// and semantic UI tree collector for one active UI context.
+pub struct UiContext {
+    /// Logical GUI viewport width in pixels.
+    pub width: i32
+    /// Logical GUI viewport height in pixels.
+    pub height: i32
+    /// Display DPI scale factor (clamped to `>= 1.0` on upload).
+    pub gui_scale: f32
+    /// Current pointer X position in logical GUI pixels.
+    pub mouse_x: f32
+    /// Current pointer Y position in logical GUI pixels.
+    pub mouse_y: f32
+    /// Whether the primary mouse button is held down this frame.
+    pub mouse_down: bool
+    /// Whether the primary mouse button transitioned down on this frame.
+    pub mouse_clicked: bool
+    /// Accumulated vertical scroll delta for this frame.
+    pub scroll_y: f32
+    /// Active owning mod identifier used to prefix emitted node IDs.
+    pub owner_mod: str
+    /// Qualified ID of the currently focused input widget, or empty string.
+    pub focused_id: str
+    /// Qualified ID of the widget currently capturing an active drag, or empty string.
+    pub active_id: str
+    /// Packed 32-byte `UiInstance` byte stream for the current frame.
+    pub inst_bytes: std.bytes.Bytes
+    /// Number of 32-byte instances written into `inst_bytes` this frame.
+    pub inst_count: u32
+    /// Semantic `UiNode` records emitted during the current frame.
+    pub nodes: Vec<UiNode>
+    /// `true` once shader program, VAO, VBO, and font texture are initialized.
+    pub gpu_ready: bool
+    /// Linked OpenGL UI shader program handle.
+    pub prog: u32
+    /// Instanced OpenGL VAO handle created by `msys_gl_create_ui_vao`.
+    pub vao: u32
+    /// Streaming OpenGL VBO handle for `UiInstance` records.
+    pub vbo: u32
+    /// OpenGL `GL_TEXTURE_2D` handle for the 128x64 RGBA8 font atlas.
+    pub font_tex: u32
+    priv clips: [marrow.Rect; 16]
+    priv clip_count: u8
+    priv clip_stack: [u8; 16]
+    priv clip_depth: u8
+    priv current_clip: u8
+    priv pending_clicks: Set<str>
+    priv pending_sliders: Map<str, f32>
+    priv pending_text: Map<str, str>
+    priv capture_mouse: bool
+}
+
+/// Allocates an empty, CPU-ready `UiContext` with `gpu_ready = false`.
+pub fn UiContext.new() -> UiContext {
+    let default_clip: marrow.Rect = marrow.Rect {
+        x: 0.0f32
+        y: 0.0f32
+        w: 0.0f32
+        h: 0.0f32
+    }
+    UiContext {
+        width: 0i32
+        height: 0i32
+        gui_scale: 1.0f32
+        mouse_x: 0.0f32
+        mouse_y: 0.0f32
+        mouse_down: false
+        mouse_clicked: false
+        scroll_y: 0.0f32
+        owner_mod: ""
+        focused_id: ""
+        active_id: ""
+        inst_bytes: std.bytes.Bytes.with_capacity(UI_INITIAL_VBO_BYTES)
+        inst_count: 0u32
+        nodes: Vec.new<UiNode>()
+        gpu_ready: false
+        prog: 0u32
+        vao: 0u32
+        vbo: 0u32
+        font_tex: 0u32
+        clips: [default_clip; 16]
+        clip_count: 1u8
+        clip_stack: [0u8; 16]
+        clip_depth: 1u8
+        current_clip: 0u8
+        pending_clicks: Set.new<str>()
+        pending_sliders: Map.new<str, f32>()
+        pending_text: Map.new<str, str>()
+        capture_mouse: false
+    }
+}
+
+/// Compiles the SDF UI shader, creates the instanced VAO/VBO, and uploads the
+/// embedded 128x64 RGBA8 bitmap font atlas. Safe no-op when already initialized
+/// or when no OpenGL context is current (leaves `ctx.gpu_ready == false`).
+pub fn init_gpu(mut ctx: UiContext) needs { sys.SysC } {
+    if ctx.gpu_ready {
+        return
+    }
+    let err_buf: [u8; 512] = [0u8; 512]
+    let prog: u32 = sys.SysC.msys_gl_compile_program(UI_VSH, UI_FSH, mut err_buf)
+    if prog == 0u32 {
+        return
+    }
+    let vbo: u32 = sys.SysC.msys_gl_create_buffer(UI_INITIAL_VBO_BYTES, GL_STREAM_DRAW)
+    let vao: u32 = sys.SysC.msys_gl_create_ui_vao(vbo)
+    let tex: u32 = sys.SysC.msys_gl_create_tex2d(
+        FONT_ATLAS_W,
+        FONT_ATLAS_H,
+        GL_RGBA8,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        GL_NEAREST,
+        GL_CLAMP_TO_EDGE,
+    )
+    if vbo == 0u32 || vao == 0u32 || tex == 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(tex)
+        sys.SysC.msys_gl_delete_vao(vao)
+        sys.SysC.msys_gl_delete_buffer(vbo)
+        sys.SysC.msys_gl_delete_program(prog)
+        return
+    }
+    let pixels: Vec<u8> = build_font_atlas_rgba8()
+    sys.SysC.msys_gl_upload_tex2d(
+        tex,
+        FONT_ATLAS_W,
+        FONT_ATLAS_H,
+        GL_RGBA,
+        GL_UNSIGNED_BYTE,
+        std.Vec.view_of(pixels),
+    )
+    sys.SysC.msys_gl_uniform1i(prog, "uFont", 0i32)
+    ctx.prog = prog
+    ctx.vbo = vbo
+    ctx.vao = vao
+    ctx.font_tex = tex
+    ctx.gpu_ready = true
+}
+
+/// Releases all OpenGL resources owned by `ctx` and resets `ctx.gpu_ready`.
+pub fn destroy_gpu(mut ctx: UiContext) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_tex2d(ctx.font_tex)
+    sys.SysC.msys_gl_delete_vao(ctx.vao)
+    sys.SysC.msys_gl_delete_buffer(ctx.vbo)
+    sys.SysC.msys_gl_delete_program(ctx.prog)
+    ctx.font_tex = 0u32
+    ctx.vao = 0u32
+    ctx.vbo = 0u32
+    ctx.prog = 0u32
+    ctx.gpu_ready = false
+}
+
+/// Starts a new immediate-mode UI frame, clearing buffered instances, semantic
+/// nodes, and the per-frame clip table while preserving queued synthetic agent
+/// overrides until consumed by their target widgets.
+pub fn begin_frame(
+    mut ctx: UiContext,
+    w: i32,
+    h: i32,
+    gui_scale: f32,
+    mx: f32,
+    my: f32,
+    mdown: bool,
+    mclicked: bool,
+    scroll_y: f32,
+) {
+    let safe_w: i32 = if w > 0i32 { w } else { 0i32 }
+    let safe_h: i32 = if h > 0i32 { h } else { 0i32 }
+    let safe_scale: f32 = if gui_scale > 0.0f32 && std.f32.is_finite(gui_scale) {
+        gui_scale
+    } else {
+        1.0f32
+    }
+    ctx.width = safe_w
+    ctx.height = safe_h
+    ctx.gui_scale = safe_scale
+    ctx.mouse_x = mx
+    ctx.mouse_y = my
+    ctx.mouse_down = mdown
+    ctx.mouse_clicked = mclicked
+    ctx.scroll_y = scroll_y
+    ctx.owner_mod = ""
+    if !mdown {
+        ctx.active_id = ""
+    }
+    ctx.inst_bytes.clear()
+    ctx.inst_count = 0u32
+    ctx.nodes.clear()
+    ctx.capture_mouse = false
+
+    let root_clip: marrow.Rect = marrow.Rect {
+        x: 0.0f32
+        y: 0.0f32
+        w: safe_w.to_f32()
+        h: safe_h.to_f32()
+    }
+    let i: u64 = 0u64
+    while i < MAX_CLIPS {
+        ctx.clips[i] = root_clip
+        ctx.clip_stack[i] = 0u8
+        i += 1u64
+    }
+    ctx.clip_count = 1u8
+    ctx.clip_depth = 1u8
+    ctx.current_clip = 0u8
+}
+
+/// Sets the owning mod identifier for subsequent widgets in the current frame.
+/// Non-empty `mod_id` prefixes every emitted node ID as `mod:<mod_id>/<id>`.
+pub fn set_owner_mod(mut ctx: UiContext, mod_id: str) {
+    ctx.owner_mod = mod_id.clone()
+}
+
+/// Intersects `r` with the active clip rectangle, allocates a new monotonic slot
+/// in the 16-entry per-frame clip table (so popped clips stay valid for already
+/// queued instances in the single draw call), and returns its clip index.
+pub fn push_clip(mut ctx: UiContext, r: marrow.Rect) -> u8 {
+    let cur: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
+    let clipped: marrow.Rect = intersect_rect(cur, r)
+    let next_idx: u8 = if ctx.clip_count.to_u64() < MAX_CLIPS {
+        let idx: u8 = ctx.clip_count
+        ctx.clips[idx.to_u64()] = clipped
+        ctx.clip_count += 1u8
+        idx
+    } else {
+        ctx.current_clip
+    }
+    if ctx.clip_depth.to_u64() < MAX_CLIPS {
+        ctx.clip_stack[ctx.clip_depth.to_u64()] = next_idx
+        ctx.clip_depth += 1u8
+    }
+    ctx.current_clip = next_idx
+    next_idx
+}
+
+/// Restores the previous scissor clip rectangle. Popping the root clip is a no-op.
+pub fn pop_clip(mut ctx: UiContext) {
+    if ctx.clip_depth > 1u8 {
+        ctx.clip_depth -= 1u8
+        ctx.current_clip = ctx.clip_stack[(ctx.clip_depth - 1u8).to_u64()]
+    }
+}
+
+/// Returns `true` when the pointer hovers any panel/control emitted this frame
+/// or while a slider drag is actively captured.
+pub fn want_capture_mouse(ctx: UiContext) -> bool {
+    ctx.capture_mouse || ctx.active_id.len() > 0u64
+}
+
+/// Queues a synthetic one-shot click for the widget with qualified identifier `id`.
+pub fn inject_click(mut ctx: UiContext, id: str) {
+    let _: bool = ctx.pending_clicks.insert(id.clone())
+}
+
+/// Queues a synthetic one-shot slider value override for qualified identifier `id`.
+pub fn inject_slider(mut ctx: UiContext, id: str, val: f32) {
+    ctx.pending_sliders.insert(id.clone(), val)
+}
+
+/// Queues a synthetic one-shot text input override for qualified identifier `id`.
+pub fn inject_text(mut ctx: UiContext, id: str, s: str) {
+    ctx.pending_text.insert(id.clone(), s.clone())
+}
+
+/// Looks up the logical GUI bounds of the first emitted node with exact ID `id`.
+pub fn find_node_bounds(ctx: UiContext, id: str) -> Option<marrow.Rect> {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        if ctx.nodes[i].id == id {
+            return .Some(ctx.nodes[i].bounds)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when the pointer lies inside `r` and inside the active clip rect.
+pub fn is_hovered(ctx: UiContext, r: marrow.Rect) -> bool {
+    let active: marrow.Rect = intersect_rect(r, ctx.clips[ctx.current_clip.to_u64()])
+    if active.w <= 0.0f32 || active.h <= 0.0f32 {
+        return false
+    }
+    ctx.mouse_x >= active.x
+        && ctx.mouse_x < active.x + active.w
+        && ctx.mouse_y >= active.y
+        && ctx.mouse_y < active.y + active.h
+}
+
+/// Emits a filled rounded rectangle instance using canonical `0xRRGGBBAA` color `rgba`.
+pub fn rect_fill(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: r.x
+            y: r.y
+            w: r.w
+            h: r.h
+            u0: 0u16
+            v0: 0u16
+            u1: 0u16
+            v1: 0u16
+            rgba: pack_rgba_le(rgba)
+            radius_px
+            border_px: 0u8
+            clip_idx: ctx.current_clip
+            flags: 0u8
+        },
+    )
+}
+
+/// Emits a hairline rounded border instance using canonical `0xRRGGBBAA` color `rgba`.
+pub fn rect_border(mut ctx: UiContext, r: marrow.Rect, rgba: u32, radius_px: u8, border_px: u8) {
+    if !(r.w > 0.0f32) || !(r.h > 0.0f32) || border_px == 0u8 || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    emit_inst(
+        mut ctx,
+        UiInstance {
+            x: r.x
+            y: r.y
+            w: r.w
+            h: r.h
+            u0: 0u16
+            v0: 0u16
+            u1: 0u16
+            v1: 0u16
+            rgba: pack_rgba_le(rgba)
+            radius_px
+            border_px
+            clip_idx: ctx.current_clip
+            flags: FLAG_BORDER
+        },
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Internal geometry, formatting, and state helpers
+// ---------------------------------------------------------------------------
+
+priv fn max_f32(a: f32, b: f32) -> f32 {
+    if a >= b { a } else { b }
+}
+
+priv fn min_f32(a: f32, b: f32) -> f32 {
+    if a <= b { a } else { b }
+}
+
+priv fn intersect_rect(a: marrow.Rect, b: marrow.Rect) -> marrow.Rect {
+    let x0: f32 = max_f32(a.x, b.x)
+    let y0: f32 = max_f32(a.y, b.y)
+    let x1: f32 = min_f32(a.x + max_f32(a.w, 0.0f32), b.x + max_f32(b.w, 0.0f32))
+    let y1: f32 = min_f32(a.y + max_f32(a.h, 0.0f32), b.y + max_f32(b.h, 0.0f32))
+    marrow.Rect {
+        x: x0
+        y: y0
+        w: max_f32(x1 - x0, 0.0f32)
+        h: max_f32(y1 - y0, 0.0f32)
+    }
+}
+
+priv fn rect_visible(ctx: UiContext, r: marrow.Rect) -> bool {
+    let inter: marrow.Rect = intersect_rect(r, ctx.clips[ctx.current_clip.to_u64()])
+    inter.w > 0.0f32 && inter.h > 0.0f32
+}
+
+priv fn emit_inst(mut ctx: UiContext, inst: UiInstance) {
+    push_instance(mut ctx.inst_bytes, inst)
+    ctx.inst_count += 1u32
+}
+
+priv fn finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+priv fn qualify_id(owner_mod: str, id: str) -> str {
+    if owner_mod.len() == 0u64 {
+        return id.clone()
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(owner_mod.len() + id.len() + 5u64)
+    b.push_str("mod:")
+    b.push_str(owner_mod)
+    b.push_byte('/')
+    b.push_str(id)
+    finish_utf8(b)
+}
+
+priv fn record_node(
+    mut ctx: UiContext,
+    full_id: str,
+    role: marrow.UiRole,
+    label: str,
+    value: f32,
+    checked: bool,
+    focused: bool,
+    bounds: marrow.Rect,
+) {
+    let vis: bool = rect_visible(ctx, bounds)
+    let safe_val: f32 = if std.f32.is_finite(value) { value } else { 0.0f32 }
+    ctx.nodes.push(UiNode {
+        id: full_id.clone()
+        role
+        owner_mod: ctx.owner_mod.clone()
+        label: label.clone()
+        value: safe_val
+        checked
+        enabled: true
+        focused
+        visible: vis
+        bounds
+    })
+}
+
+priv fn consume_click(mut ctx: UiContext, full_id: str) -> bool {
+    ctx.pending_clicks.remove(full_id)
+}
+
+priv fn consume_slider(mut ctx: UiContext, full_id: str) -> Option<f32> {
+    ctx.pending_sliders.remove(full_id)
+}
+
+priv fn consume_text(mut ctx: UiContext, full_id: str) -> Option<str> {
+    ctx.pending_text.remove(full_id)
+}
+
+priv fn draw_text_raw(mut ctx: UiContext, content: str, x: f32, y: f32, scale: f32, rgba: u32) {
+    if !(scale > 0.0f32) || (rgba & 0xFFu32) == 0u32 {
+        return
+    }
+    let packed: u32 = pack_rgba_le(rgba)
+    let adv_x: f32 = FONT_ADVANCE_X * scale
+    let line_h: f32 = FONT_LINE_H * scale
+    let cell_w: f32 = FONT_CELL_W.to_f32() * scale
+    let cell_h: f32 = FONT_CELL_H.to_f32() * scale
+    let pen_x: f32 = x
+    let pen_y: f32 = y
+    let raw: [u8] = content
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 10u8 {
+            pen_x = x
+            pen_y += line_h
+        } else if b == 13u8 || (b & 0xC0u8) == 0x80u8 {
+            // Skip CR and UTF-8 continuation bytes.
+        } else if b == 32u8 {
+            pen_x += adv_x
+        } else {
+            let ch: u8 = if b >= FONT_FIRST_CHAR && b <= FONT_LAST_CHAR { b } else { 63u8 }
+            let (u0, v0, u1, v1): (u16, u16, u16, u16) = glyph_uv(ch)
+            emit_inst(
+                mut ctx,
+                UiInstance {
+                    x: pen_x
+                    y: pen_y
+                    w: cell_w
+                    h: cell_h
+                    u0
+                    v0
+                    u1
+                    v1
+                    rgba: packed
+                    radius_px: 0u8
+                    border_px: 0u8
+                    clip_idx: ctx.current_clip
+                    flags: FLAG_GLYPH
+                },
+            )
+            pen_x += adv_x
+        }
+        i += 1u64
+    }
+}
+
+priv fn push_dec_u64(mut b: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        b.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur: u64 = val
+    while cur > 0u64 {
+        digits[n] = (48u64 + (cur % 10u64)).to_u8()
+        cur /= 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        b.push_byte(digits[n])
+    }
+}
+
+priv fn push_dec_i32(mut b: std.bytes.Bytes, val: i32) {
+    if val < 0i32 {
+        b.push_byte('-')
+        let mag: u64 = (0i64 - val.to_i64()).to_u64()
+        push_dec_u64(mut b, mag)
+    } else {
+        push_dec_u64(mut b, val.to_u64())
+    }
+}
+
+priv fn push_fixed_f32(mut b: std.bytes.Bytes, val: f32, trim_zeros: bool) {
+    if !std.f32.is_finite(val) || val == 0.0f32 {
+        if trim_zeros {
+            b.push_byte('0')
+        } else {
+            b.push_str("0.00")
+        }
+        return
+    }
+    let neg: bool = val < 0.0f32
+    let mag: f64 = if neg { 0.0f64 - val.to_f64() } else { val.to_f64() }
+    if mag >= 1.0e12f64 {
+        if neg {
+            b.push_byte('-')
+        }
+        b.push_str("1000000000000")
+        return
+    }
+    if trim_zeros {
+        let scaled: u64 = std.f64.floor(mag * 10000.0f64 + 0.5f64).to_u64()
+        if scaled == 0u64 {
+            b.push_byte('0')
+            return
+        }
+        if neg {
+            b.push_byte('-')
+        }
+        let whole: u64 = scaled / 10000u64
+        let frac: u64 = scaled % 10000u64
+        push_dec_u64(mut b, whole)
+        if frac > 0u64 {
+            b.push_byte('.')
+            let d0: u8 = (48u64 + (frac / 1000u64)).to_u8()
+            let d1: u8 = (48u64 + ((frac / 100u64) % 10u64)).to_u8()
+            let d2: u8 = (48u64 + ((frac / 10u64) % 10u64)).to_u8()
+            let d3: u8 = (48u64 + (frac % 10u64)).to_u8()
+            b.push_byte(d0)
+            if d3 != '0' || d2 != '0' || d1 != '0' {
+                b.push_byte(d1)
+            }
+            if d3 != '0' || d2 != '0' {
+                b.push_byte(d2)
+            }
+            if d3 != '0' {
+                b.push_byte(d3)
+            }
+        }
+    } else {
+        let scaled: u64 = std.f64.floor(mag * 100.0f64 + 0.5f64).to_u64()
+        if neg && scaled > 0u64 {
+            b.push_byte('-')
+        }
+        let whole: u64 = scaled / 100u64
+        let frac: u64 = scaled % 100u64
+        push_dec_u64(mut b, whole)
+        b.push_byte('.')
+        b.push_byte((48u64 + (frac / 10u64)).to_u8())
+        b.push_byte((48u64 + (frac % 10u64)).to_u8())
+    }
+}
+
+priv fn format_slider_value(val: f32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    push_fixed_f32(mut b, val, false)
+    finish_utf8(b)
+}
+
+// ---------------------------------------------------------------------------
+// Eight Orthogonal Widget Implementations (also backing `LiveUi`)
+// ---------------------------------------------------------------------------
+
+priv fn panel_impl(mut ctx: UiContext, id: str, title: str, r: marrow.Rect) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    if is_hovered(ctx, r) {
+        ctx.capture_mouse = true
+    }
+    rect_fill(mut ctx, r, COLOR_CANVAS, RADIUS_3)
+    rect_border(mut ctx, r, COLOR_BORDER, RADIUS_3, 1u8)
+    if title.len() > 0u64 && r.h >= 20.0f32 {
+        let header_h: f32 = min_f32(ROW_H, r.h)
+        let ty: f32 = r.y + (header_h - FONT_LINE_H) * 0.5f32
+        draw_text_raw(mut ctx, title, r.x + 12.0f32, ty, 1.0f32, COLOR_TEXT)
+        if r.w > 2.0f32 && r.h > header_h {
+            rect_fill(
+                mut ctx,
+                marrow.Rect {
+                    x: r.x + 1.0f32
+                    y: r.y + header_h
+                    w: r.w - 2.0f32
+                    h: 1.0f32
+                },
+                COLOR_BORDER_WEAK,
+                0u8,
+            )
+        }
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Panel, title, 0.0f32, true, false, r)
+    true
+}
+
+priv fn tab_impl(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, r)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    if active {
+        rect_fill(mut ctx, r, COLOR_SURF2, RADIUS_1)
+        rect_border(mut ctx, r, COLOR_BORDER, RADIUS_1, 1u8)
+        if r.w > 12.0f32 && r.h >= 4.0f32 {
+            rect_fill(
+                mut ctx,
+                marrow.Rect {
+                    x: r.x + 6.0f32
+                    y: r.y + r.h - 2.0f32
+                    w: r.w - 12.0f32
+                    h: 2.0f32
+                },
+                COLOR_CRIMSON,
+                1u8,
+            )
+        }
+    } else if hovered {
+        rect_fill(mut ctx, r, COLOR_SURF1, RADIUS_1)
+    }
+    if label.len() > 0u64 {
+        let tw: f32 = measure_text(label, 1.0f32)
+        let tx: f32 = max_f32(r.x + 6.0f32, r.x + (r.w - tw) * 0.5f32)
+        let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
+        let col: u32 = if active { COLOR_TEXT } else { COLOR_TEXT_SEC }
+        draw_text_raw(mut ctx, label, tx, ty, 1.0f32, col)
+    }
+    record_node(
+        mut ctx,
+        full_id,
+        marrow.UiRole.Tab,
+        label,
+        0.0f32,
+        active || clicked,
+        false,
+        r,
+    )
+    clicked
+}
+
+priv fn button_impl(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, r)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let pressed: bool = hovered && ctx.mouse_down
+    let bg: u32 = if pressed {
+        COLOR_SURF3
+    } else if hovered {
+        COLOR_SURF2
+    } else {
+        COLOR_SURF1
+    }
+    rect_fill(mut ctx, r, bg, RADIUS_2)
+    rect_border(mut ctx, r, COLOR_BORDER, RADIUS_2, 1u8)
+    if label.len() > 0u64 {
+        let tw: f32 = measure_text(label, 1.0f32)
+        let tx: f32 = max_f32(r.x + 8.0f32, r.x + (r.w - tw) * 0.5f32)
+        let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
+        draw_text_raw(mut ctx, label, tx, ty, 1.0f32, COLOR_TEXT)
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Button, label, 0.0f32, clicked, false, r)
+    clicked
+}
+
+priv fn slider_impl(
+    mut ctx: UiContext,
+    id: str,
+    label: str,
+    val: f32,
+    lo: f32,
+    hi: f32,
+    r: marrow.Rect,
+) -> f32 {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let min_v: f32 = if lo <= hi { lo } else { hi }
+    let max_v: f32 = if lo <= hi { hi } else { lo }
+    let hovered: bool = is_hovered(ctx, r)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    if hovered && ctx.mouse_clicked {
+        ctx.active_id = full_id.clone()
+    }
+    let dragging: bool = ctx.active_id == full_id && ctx.mouse_down
+    let next: f32 = if consume_slider(mut ctx, full_id) is .Some(ov) {
+        math.clamp_f32(ov, min_v, max_v)
+    } else if dragging {
+        let t: f32 = if r.w > 0.0f32 {
+            math.clamp01((ctx.mouse_x - r.x) / r.w)
+        } else {
+            0.0f32
+        }
+        math.clamp_f32(min_v + (max_v - min_v) * t, min_v, max_v)
+    } else {
+        math.clamp_f32(val, min_v, max_v)
+    }
+
+    let span: f32 = max_v - min_v
+    let norm: f32 = if span > 0.0f32 {
+        math.clamp01((next - min_v) / span)
+    } else {
+        0.0f32
+    }
+
+    let track_h: f32 = 6.0f32
+    let track_y: f32 = if r.h >= 20.0f32 {
+        if label.len() > 0u64 {
+            draw_text_raw(mut ctx, label, r.x + 2.0f32, r.y + 3.0f32, 1.0f32, COLOR_TEXT_SEC)
+        }
+        let val_str: str = format_slider_value(next)
+        let vw: f32 = measure_text(val_str, 1.0f32)
+        draw_text_raw(
+            mut ctx,
+            val_str,
+            max_f32(r.x + 2.0f32, r.x + r.w - vw - 2.0f32),
+            r.y + 3.0f32,
+            1.0f32,
+            COLOR_TEXT,
+        )
+        r.y + r.h - track_h - 4.0f32
+    } else {
+        r.y + (r.h - track_h) * 0.5f32
+    }
+
+    let track: marrow.Rect = marrow.Rect { x: r.x, y: track_y, w: r.w, h: track_h }
+    rect_fill(mut ctx, track, if hovered || dragging { COLOR_SURF2 } else { COLOR_SURF1 }, 3u8)
+    rect_border(mut ctx, track, COLOR_BORDER_WEAK, 3u8, 1u8)
+
+    let fill_w: f32 = r.w * norm
+    if fill_w > 0.0f32 {
+        rect_fill(
+            mut ctx,
+            marrow.Rect { x: r.x, y: track_y, w: fill_w, h: track_h },
+            COLOR_CRIMSON,
+            3u8,
+        )
+    }
+
+    let thumb_w: f32 = 10.0f32
+    let thumb_h: f32 = 12.0f32
+    let thumb_x: f32 = math.clamp_f32(
+        r.x + fill_w - thumb_w * 0.5f32,
+        r.x,
+        max_f32(r.x, r.x + r.w - thumb_w),
+    )
+    let thumb_y: f32 = track_y + (track_h - thumb_h) * 0.5f32
+    rect_fill(
+        mut ctx,
+        marrow.Rect { x: thumb_x, y: thumb_y, w: thumb_w, h: thumb_h },
+        COLOR_TEXT,
+        3u8,
+    )
+
+    record_node(
+        mut ctx,
+        full_id,
+        marrow.UiRole.Slider,
+        label,
+        next,
+        false,
+        dragging,
+        r,
+    )
+    next
+}
+
+priv fn toggle_impl(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow.Rect) -> bool {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, r)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    let next: bool = if clicked { !on } else { on }
+
+    if hovered {
+        rect_fill(mut ctx, r, COLOR_SURF1, RADIUS_1)
+    }
+    if label.len() > 0u64 {
+        let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
+        let col: u32 = if next { COLOR_TEXT } else { COLOR_TEXT_SEC }
+        draw_text_raw(mut ctx, label, r.x + 2.0f32, ty, 1.0f32, col)
+    }
+
+    let sw: f32 = min_f32(30.0f32, max_f32(r.w, 0.0f32))
+    let sh: f32 = min_f32(16.0f32, max_f32(r.h, 0.0f32))
+    let sx: f32 = r.x + r.w - sw
+    let sy: f32 = r.y + (r.h - sh) * 0.5f32
+    let pill: marrow.Rect = marrow.Rect { x: sx, y: sy, w: sw, h: sh }
+    rect_fill(mut ctx, pill, if next { COLOR_CRIMSON } else { COLOR_SURF2 }, 8u8)
+    rect_border(mut ctx, pill, COLOR_BORDER, 8u8, 1u8)
+
+    let knob_d: f32 = max_f32(sh - 4.0f32, 0.0f32)
+    if knob_d > 0.0f32 && sw >= knob_d + 4.0f32 {
+        let kx: f32 = if next { sx + sw - knob_d - 2.0f32 } else { sx + 2.0f32 }
+        let ky: f32 = sy + 2.0f32
+        rect_fill(
+            mut ctx,
+            marrow.Rect { x: kx, y: ky, w: knob_d, h: knob_d },
+            COLOR_TEXT,
+            6u8,
+        )
+    }
+
+    record_node(
+        mut ctx,
+        full_id,
+        marrow.UiRole.Toggle,
+        label,
+        if next { 1.0f32 } else { 0.0f32 },
+        next,
+        false,
+        r,
+    )
+    next
+}
+
+priv fn text_impl(mut ctx: UiContext, id: str, content: str, x: f32, y: f32, rgba: u32) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let tw: f32 = measure_text(content, 1.0f32)
+    let bounds: marrow.Rect = marrow.Rect { x, y, w: tw, h: FONT_LINE_H }
+    draw_text_raw(mut ctx, content, x, y, 1.0f32, rgba)
+    let vis: bool = if tw > 0.0f32 {
+        rect_visible(ctx, bounds)
+    } else {
+        let c: marrow.Rect = ctx.clips[ctx.current_clip.to_u64()]
+        c.w > 0.0f32 && c.h > 0.0f32 && x >= c.x && x <= c.x + c.w && y >= c.y && y <= c.y + c.h
+    }
+    ctx.nodes.push(UiNode {
+        id: full_id
+        role: marrow.UiRole.Text
+        owner_mod: ctx.owner_mod.clone()
+        label: content.clone()
+        value: 0.0f32
+        checked: false
+        enabled: true
+        focused: false
+        visible: vis
+        bounds
+    })
+}
+
+priv fn input_impl(mut ctx: UiContext, id: str, val: str, r: marrow.Rect) -> str {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    let hovered: bool = is_hovered(ctx, r)
+    if hovered {
+        ctx.capture_mouse = true
+    }
+    let clicked: bool = (hovered && ctx.mouse_clicked) || consume_click(mut ctx, full_id)
+    if clicked {
+        ctx.focused_id = full_id.clone()
+    } else if ctx.mouse_clicked && !hovered && ctx.focused_id == full_id {
+        ctx.focused_id = ""
+    }
+    let next: str = if consume_text(mut ctx, full_id) is .Some(ov) {
+        ctx.focused_id = full_id.clone()
+        ov
+    } else {
+        val.clone()
+    }
+    let focused: bool = ctx.focused_id == full_id
+
+    rect_fill(mut ctx, r, if hovered && !focused { COLOR_SURF2 } else { COLOR_SURF1 }, RADIUS_1)
+    rect_border(mut ctx, r, if focused { COLOR_INDIGO } else { COLOR_BORDER }, RADIUS_1, 1u8)
+
+    let inner: marrow.Rect = marrow.Rect {
+        x: r.x + 6.0f32
+        y: r.y + 2.0f32
+        w: max_f32(r.w - 12.0f32, 0.0f32)
+        h: max_f32(r.h - 4.0f32, 0.0f32)
+    }
+    let _: u8 = push_clip(mut ctx, inner)
+    let tx: f32 = r.x + 8.0f32
+    let ty: f32 = r.y + (r.h - FONT_LINE_H) * 0.5f32
+    draw_text_raw(mut ctx, next, tx, ty, 1.0f32, COLOR_TEXT)
+    if focused {
+        let caret_x: f32 = tx + measure_text(next, 1.0f32)
+        rect_fill(
+            mut ctx,
+            marrow.Rect {
+                x: caret_x
+                y: ty - 1.0f32
+                w: 1.0f32
+                h: FONT_LINE_H + 2.0f32
+            },
+            COLOR_TEXT,
+            0u8,
+        )
+    }
+    pop_clip(mut ctx)
+
+    record_node(mut ctx, full_id, marrow.UiRole.Input, next, 0.0f32, false, focused, r)
+    next
+}
+
+priv fn plot_impl(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
+    let full_id: str = qualify_id(ctx.owner_mod, id)
+    if is_hovered(ctx, r) {
+        ctx.capture_mouse = true
+    }
+    rect_fill(mut ctx, r, COLOR_SURF1, RADIUS_1)
+    rect_border(mut ctx, r, COLOR_BORDER_WEAK, RADIUS_1, 1u8)
+
+    let n: u64 = samples.len()
+    let has_finite: bool = false
+    let min_v: f32 = 0.0f32
+    let max_v: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let s: f32 = samples[i]
+        if std.f32.is_finite(s) {
+            if !has_finite {
+                min_v = s
+                max_v = s
+                has_finite = true
+            } else {
+                if s < min_v {
+                    min_v = s
+                }
+                if s > max_v {
+                    max_v = s
+                }
+            }
+        }
+        i += 1u64
+    }
+
+    let ix: f32 = r.x + 4.0f32
+    let iy: f32 = r.y + 4.0f32
+    let iw: f32 = max_f32(r.w - 8.0f32, 0.0f32)
+    let ih: f32 = max_f32(r.h - 8.0f32, 0.0f32)
+    if has_finite && iw > 0.0f32 && ih > 0.0f32 {
+        let span: f32 = max_v - min_v
+        let bars: u64 = if n <= MAX_PLOT_BARS { n } else { MAX_PLOT_BARS }
+        let bars_f: f32 = bars.to_f32()
+        let slot_w: f32 = iw / bars_f
+        let bar_w: f32 = max_f32(slot_w - 1.0f32, 1.0f32)
+        let bi: u64 = 0u64
+        while bi < bars {
+            let si: u64 = (bi * n) / bars
+            let raw_v: f32 = samples[si]
+            let v: f32 = if std.f32.is_finite(raw_v) { raw_v } else { min_v }
+            let t: f32 = if span > 1.0e-6f32 {
+                math.clamp01((v - min_v) / span)
+            } else {
+                0.5f32
+            }
+            let bh: f32 = max_f32(t * ih, 1.0f32)
+            let bx: f32 = ix + bi.to_f32() * slot_w
+            let by: f32 = iy + ih - bh
+            rect_fill(mut ctx, marrow.Rect { x: bx, y: by, w: bar_w, h: bh }, rgba, 0u8)
+            bi += 1u64
+        }
+    }
+
+    let latest: f32 = if n > 0u64 {
+        let last: f32 = samples[n - 1u64]
+        if std.f32.is_finite(last) { last } else { 0.0f32 }
+    } else {
+        0.0f32
+    }
+    record_node(mut ctx, full_id, marrow.UiRole.Plot, "", latest, false, false, r)
+}
+
+/// Draws a titled oc-2 panel container at `r` and returns `true` while open.
+pub fn panel(mut ctx: UiContext, id: str, title: str, r: marrow.Rect) -> bool {
+    panel_impl(mut ctx, id, title, r)
+}
+
+/// Draws a selectable navigation tab at `r` and returns `true` on the frame clicked.
+pub fn tab(mut ctx: UiContext, id: str, label: str, active: bool, r: marrow.Rect) -> bool {
+    tab_impl(mut ctx, id, label, active, r)
+}
+
+/// Draws a push button at `r` and returns `true` on the frame clicked.
+pub fn button(mut ctx: UiContext, id: str, label: str, r: marrow.Rect) -> bool {
+    button_impl(mut ctx, id, label, r)
+}
+
+/// Draws a bounded numeric slider clamped to `[lo, hi]` and returns its updated value.
+pub fn slider(
+    mut ctx: UiContext,
+    id: str,
+    label: str,
+    val: f32,
+    lo: f32,
+    hi: f32,
+    r: marrow.Rect,
+) -> f32 {
+    slider_impl(mut ctx, id, label, val, lo, hi, r)
+}
+
+/// Draws a boolean toggle switch at `r` and returns its updated `on` state.
+pub fn toggle(mut ctx: UiContext, id: str, label: str, on: bool, r: marrow.Rect) -> bool {
+    toggle_impl(mut ctx, id, label, on, r)
+}
+
+/// Draws a bitmap text label at `(x, y)` tinted with canonical `0xRRGGBBAA` `rgba`.
+pub fn text(mut ctx: UiContext, id: str, content: str, x: f32, y: f32, rgba: u32) {
+    text_impl(mut ctx, id, content, x, y, rgba)
+}
+
+/// Draws a single-line text input at `r` and returns its updated string value.
+pub fn input(mut ctx: UiContext, id: str, val: str, r: marrow.Rect) -> str {
+    input_impl(mut ctx, id, val, r)
+}
+
+/// Draws a sparkline bar plot of `samples` inside `r` using `0xRRGGBBAA` `rgba`.
+pub fn plot(mut ctx: UiContext, id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
+    plot_impl(mut ctx, id, samples, r, rgba)
+}
+
+// ---------------------------------------------------------------------------
+// Single-Draw-Call GPU Flush
+// ---------------------------------------------------------------------------
+
+priv fn clip_uniform_name(idx: u64) -> str {
+    if idx == 0u64 {
+        "uClips[0]"
+    } else if idx == 1u64 {
+        "uClips[1]"
+    } else if idx == 2u64 {
+        "uClips[2]"
+    } else if idx == 3u64 {
+        "uClips[3]"
+    } else if idx == 4u64 {
+        "uClips[4]"
+    } else if idx == 5u64 {
+        "uClips[5]"
+    } else if idx == 6u64 {
+        "uClips[6]"
+    } else if idx == 7u64 {
+        "uClips[7]"
+    } else if idx == 8u64 {
+        "uClips[8]"
+    } else if idx == 9u64 {
+        "uClips[9]"
+    } else if idx == 10u64 {
+        "uClips[10]"
+    } else if idx == 11u64 {
+        "uClips[11]"
+    } else if idx == 12u64 {
+        "uClips[12]"
+    } else if idx == 13u64 {
+        "uClips[13]"
+    } else if idx == 14u64 {
+        "uClips[14]"
+    } else {
+        "uClips[15]"
+    }
+}
+
+/// Saves OpenGL state, binds the UI program, font atlas, viewport, and active
+/// `uClips` table, submits all queued quads in one `msys_gl_draw_ui_instanced`
+/// call, and restores the prior OpenGL state.
+pub fn flush_gpu(mut ctx: UiContext) needs { sys.SysC } {
+    if !ctx.gpu_ready || ctx.inst_count == 0u32 {
+        return
+    }
+    sys.SysC.msys_gl_save_state()
+    sys.SysC.msys_gl_use_program(ctx.prog)
+    sys.SysC.msys_gl_bind_tex_unit(0u32, ctx.font_tex)
+    sys.SysC.msys_gl_uniform1i(ctx.prog, "uFont", 0i32)
+
+    let vw: f32 = if ctx.width > 0i32 { ctx.width.to_f32() } else { 1.0f32 }
+    let vh: f32 = if ctx.height > 0i32 { ctx.height.to_f32() } else { 1.0f32 }
+    let gs: f32 = if ctx.gui_scale > 0.0f32 { ctx.gui_scale } else { 1.0f32 }
+    sys.SysC.msys_gl_uniform4f(ctx.prog, "uViewport", vw, vh, gs, 0.0f32)
+
+    let n_clips: u64 = ctx.clip_count.to_u64()
+    let ci: u64 = 0u64
+    while ci < n_clips && ci < MAX_CLIPS {
+        let c: marrow.Rect = ctx.clips[ci]
+        sys.SysC.msys_gl_uniform4f(ctx.prog, clip_uniform_name(ci), c.x, c.y, c.w, c.h)
+        ci += 1u64
+    }
+
+    sys.SysC.msys_gl_draw_ui_instanced(
+        ctx.vao,
+        ctx.vbo,
+        ctx.inst_bytes.view_of(),
+        ctx.inst_count.to_i32(),
+    )
+    sys.SysC.msys_gl_restore_state()
+}
+
+// ---------------------------------------------------------------------------
+// Semantic UI Tree JSON Encoder (RFC 8259, UTF-8-safe 512-byte cap)
+// ---------------------------------------------------------------------------
+
+priv fn role_name(role: marrow.UiRole) -> str {
+    match role {
+        .Panel => "panel",
+        .Tab => "tab",
+        .Button => "button",
+        .Slider => "slider",
+        .Toggle => "toggle",
+        .Text => "text",
+        .Input => "input",
+        .Plot => "plot",
+    }
+}
+
+priv fn hex_digit_lower(nib: u8) -> u8 {
+    let v: u8 = nib & 0x0Fu8
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+priv fn utf8_floor(raw: [u8], max_len: u64) -> u64 {
+    if raw.len() <= max_len {
+        return raw.len()
+    }
+    let end: u64 = max_len
+    while end > 0u64 && (raw[end] & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    end
+}
+
+priv fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let raw: [u8] = s
+    let limit: u64 = utf8_floor(raw, MAX_TREE_STR_BYTES)
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = raw[i]
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b == 10u8 {
+            out.push_str("\\n")
+        } else if b == 13u8 {
+            out.push_str("\\r")
+        } else if b == 9u8 {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit_lower(b >> 4u8))
+            out.push_byte(hex_digit_lower(b))
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.push_byte('"')
+}
+
+/// Encodes the live semantic UI tree of `ctx` as compact, RFC 8259 valid JSON:
+/// `{"gui_size":[w,h],"gui_scale":s,"focused_id":...,"nodes":[...]}`.
+/// Escapes quotes, backslashes, and control bytes, and caps untrusted strings at
+/// `MAX_TREE_STR_BYTES` (512 bytes) without splitting UTF-8 code points.
+pub fn encode_tree_json(ctx: UiContext) -> str {
+    let n: u64 = ctx.nodes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(96u64 + n * 160u64)
+    out.push_str("{\"gui_size\":[")
+    push_dec_i32(mut out, ctx.width)
+    out.push_byte(',')
+    push_dec_i32(mut out, ctx.height)
+    out.push_str("],\"gui_scale\":")
+    push_fixed_f32(mut out, ctx.gui_scale, true)
+    out.push_str(",\"focused_id\":")
+    if ctx.focused_id.len() == 0u64 {
+        out.push_str("null")
+    } else {
+        push_json_str(mut out, ctx.focused_id)
+    }
+    out.push_str(",\"nodes\":[")
+    let i: u64 = 0u64
+    while i < n {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        let node: UiNode = ctx.nodes[i]
+        out.push_str("{\"id\":")
+        push_json_str(mut out, node.id)
+        out.push_str(",\"role\":\"")
+        out.push_str(role_name(node.role))
+        out.push_str("\",\"owner_mod\":")
+        push_json_str(mut out, node.owner_mod)
+        out.push_str(",\"label\":")
+        push_json_str(mut out, node.label)
+        out.push_str(",\"value\":")
+        push_fixed_f32(mut out, node.value, true)
+        out.push_str(",\"checked\":")
+        out.push_str(if node.checked { "true" } else { "false" })
+        out.push_str(",\"enabled\":")
+        out.push_str(if node.enabled { "true" } else { "false" })
+        out.push_str(",\"focused\":")
+        out.push_str(if node.focused { "true" } else { "false" })
+        out.push_str(",\"visible\":")
+        out.push_str(if node.visible { "true" } else { "false" })
+        out.push_str(",\"bounds\":{\"x\":")
+        push_fixed_f32(mut out, node.bounds.x, true)
+        out.push_str(",\"y\":")
+        push_fixed_f32(mut out, node.bounds.y, true)
+        out.push_str(",\"w\":")
+        push_fixed_f32(mut out, node.bounds.w, true)
+        out.push_str(",\"h\":")
+        push_fixed_f32(mut out, node.bounds.h, true)
+        out.push_str("}}")
+        i += 1u64
+    }
+    out.push_str("]}")
+    finish_utf8(out)
+}
+
+// ---------------------------------------------------------------------------
+// Live `marrow.Ui` Service Layer
+// ---------------------------------------------------------------------------
+
+/// Service layer bridging a shared mutex-protected `UiContext` directly into
+/// any mod's `provide { ui.LiveUi(ctx_shared) } { ... }` block.
+pub layer LiveUi(s: std.sync.Shared<std.sync.Mutex<UiContext>>): marrow.Ui {
+    fn panel(id: str, title: str, r: marrow.Rect) -> bool {
+        std.sync.Shared.with_mutex<UiContext, bool>(s, |mut ctx: UiContext| -> bool {
+            panel_impl(mut ctx, id, title, r)
+        })
+    }
+    fn tab(id: str, label: str, active: bool, r: marrow.Rect) -> bool {
+        std.sync.Shared.with_mutex<UiContext, bool>(s, |mut ctx: UiContext| -> bool {
+            tab_impl(mut ctx, id, label, active, r)
+        })
+    }
+    fn button(id: str, label: str, r: marrow.Rect) -> bool {
+        std.sync.Shared.with_mutex<UiContext, bool>(s, |mut ctx: UiContext| -> bool {
+            button_impl(mut ctx, id, label, r)
+        })
+    }
+    fn slider(id: str, label: str, val: f32, lo: f32, hi: f32, r: marrow.Rect) -> f32 {
+        std.sync.Shared.with_mutex<UiContext, f32>(s, |mut ctx: UiContext| -> f32 {
+            slider_impl(mut ctx, id, label, val, lo, hi, r)
+        })
+    }
+    fn toggle(id: str, label: str, on: bool, r: marrow.Rect) -> bool {
+        std.sync.Shared.with_mutex<UiContext, bool>(s, |mut ctx: UiContext| -> bool {
+            toggle_impl(mut ctx, id, label, on, r)
+        })
+    }
+    fn text(id: str, content: str, x: f32, y: f32, rgba: u32) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            text_impl(mut ctx, id, content, x, y, rgba)
+        })
+    }
+    fn input(id: str, val: str, r: marrow.Rect) -> str {
+        std.sync.Shared.with_mutex<UiContext, str>(s, |mut ctx: UiContext| -> str {
+            input_impl(mut ctx, id, val, r)
+        })
+    }
+    fn plot(id: str, samples: [f32], r: marrow.Rect, rgba: u32) {
+        std.sync.Shared.with_mutex<UiContext, ()>(s, |mut ctx: UiContext| {
+            plot_impl(mut ctx, id, samples, r, rgba)
+        })
+    }
+}

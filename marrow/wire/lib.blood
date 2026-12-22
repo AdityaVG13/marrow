@@ -1,0 +1,1820 @@
+namespace wire
+
+// Binary wire ABI for Marrow: HostFrame (4,096 B), EventRing (64 KiB),
+// CmdRing (64 KiB), PacketArena (256 KiB = c2s + s2c 128 KiB halves),
+// BloodUbo std140 offsets, hook/flag constants, little-endian slice helpers,
+// and zero-allocation SPSC ring codecs.
+
+// ---------------------------------------------------------------------------
+// Core ABI versions, magic, sizes, and sentinel constants
+// ---------------------------------------------------------------------------
+
+/// Wire ABI version returned by `marrow_abi_version` and `BMOD_OP_ABI_VER`.
+pub const ABI_VERSION: i32 = 1i32
+
+/// `HostFrame` magic word (`"MRW1"`, written little-endian at offset `0x000`).
+pub const FRAME_MAGIC: u32 = 0x4D525731u32
+
+/// Total byte size of a 128-byte-aligned `HostFrame`.
+pub const HOST_FRAME_BYTES: u64 = 4096u64
+
+/// Total byte size of an `EventRing` (`256 B` cursors + `4,080 x 16 B` records).
+pub const EVENT_RING_BYTES: u64 = 65536u64
+
+/// Total byte size of a `CmdRing` (`256 B` cursors + `65,280 B` stream).
+pub const CMD_RING_BYTES: u64 = 65536u64
+
+/// Total byte size of a `PacketArena` (`128 KiB` `c2s` + `128 KiB` `s2c`).
+pub const PACKET_ARENA_BYTES: u64 = 262144u64
+
+/// Byte offset of the embedded `std140` `BloodUbo` inside `HostFrame`.
+pub const UBO_OFFSET: u64 = 0x600u64
+
+/// Total byte size of `BloodUbo` (`448 x f32` = `112 x vec4`).
+pub const UBO_BYTES: u64 = 1792u64
+
+/// Minecraft `1.7.10` version identifier stored at `HF_MC_VERSION_ID`.
+pub const MC_1_7_10: u32 = 10710u32
+
+/// Minecraft `1.21.1` version identifier stored at `HF_MC_VERSION_ID`.
+pub const MC_1_21_1: u32 = 12101u32
+
+/// Minecraft `26.1.2` version identifier stored at `HF_MC_VERSION_ID`.
+pub const MC_26_1_2: u32 = 260102u32
+
+/// Number of key bits stored in `HostFrame.key_bitmap` (`8 x u64`).
+pub const KEY_COUNT: u32 = 512u32
+
+/// Maximum UTF-8 byte length of the `HostFrame` scratch status buffer.
+pub const STATUS_MAX_BYTES: u64 = 764u64
+
+/// Byte size of `HostFrame.key_bitmap` (`[u64; 8]`).
+pub const HF_KEY_BITMAP_BYTES: u64 = 64u64
+
+/// Byte offset of the producer write cursor (128-byte-padded) in every SPSC ring.
+pub const RING_WRITE_OFF: u64 = 0u64
+
+/// Byte offset of the consumer read cursor (128-byte-padded) in every SPSC ring.
+pub const RING_READ_OFF: u64 = 128u64
+
+/// Byte offset where the data region starts in every SPSC ring.
+pub const RING_DATA_OFF: u64 = 256u64
+
+/// Byte size of one serialized `EventRecord`.
+pub const EVENT_RECORD_BYTES: u64 = 16u64
+
+/// Maximum number of queued records in an `EventRing`.
+pub const EVENT_RING_CAP: u64 = 4080u64
+
+/// Byte size of one serialized `CmdHeader`.
+pub const CMD_HEADER_BYTES: u64 = 8u64
+
+/// Byte capacity of the `CmdRing` 8-byte-aligned stream region.
+pub const CMD_RING_DATA_BYTES: u64 = 65280u64
+
+/// Maximum payload length accepted by `cmd_push`.
+pub const CMD_MAX_PAYLOAD_BYTES: u64 = 65272u64
+
+/// Byte size of one unidirectional `PacketArena` half-ring (`c2s` or `s2c`).
+pub const PACKET_HALF_BYTES: u64 = 131072u64
+
+/// Byte offset of the client-to-server half-ring inside `PacketArena`.
+pub const PACKET_C2S_OFF: u64 = 0u64
+
+/// Byte offset of the server-to-client half-ring inside `PacketArena`.
+pub const PACKET_S2C_OFF: u64 = 131072u64
+
+/// Byte size of one framed packet header (`channel_hash: u64`, `sender_id: u32`, `len: u32`).
+pub const PACKET_HEADER_BYTES: u64 = 16u64
+
+/// Byte capacity of a `PacketArena` half-ring stream region.
+pub const PACKET_RING_DATA_BYTES: u64 = 130816u64
+
+/// Maximum payload length accepted by `packet_push`.
+pub const PACKET_MAX_PAYLOAD_BYTES: u64 = 130800u64
+
+/// Sentinel `len` written in a packet header when wrapping with `tail >= 16` bytes.
+pub const PACKET_WRAP_LEN: u32 = 0xFFFFFFFFu32
+
+/// `HF_CLOCK_MODE` value for normal wall-clock time.
+pub const CLOCK_MODE_WALL: u32 = 0u32
+
+/// `HF_CLOCK_MODE` value for deterministic agent-stepped virtual time.
+pub const CLOCK_MODE_STEP: u32 = 1u32
+
+// ---------------------------------------------------------------------------
+// HostFrame byte offsets (Control Granule 0: 0x000..0x07F)
+// ---------------------------------------------------------------------------
+
+/// `magic: u32` (`FRAME_MAGIC`).
+pub const HF_MAGIC: u64 = 0x000u64
+
+/// `abi_version: u32` (`ABI_VERSION`).
+pub const HF_ABI_VERSION: u64 = 0x004u64
+
+/// `mc_version_id: u32` (`MC_1_7_10`, `MC_1_21_1`, or `MC_26_1_2`).
+pub const HF_MC_VERSION_ID: u64 = 0x008u64
+
+/// `host_flags: u32` (`HOST_FLAG_*` bitmask).
+pub const HF_HOST_FLAGS: u64 = 0x00Cu64
+
+/// `active_hooks_mask: u64` (`HOOK_*` bitmask written by runtime for fast-gate skips).
+pub const HF_ACTIVE_HOOKS_MASK: u64 = 0x010u64
+
+/// `out_flags: u32` (`OUT_*` bitmask returned from native to host).
+pub const HF_OUT_FLAGS: u64 = 0x018u64
+
+/// `trap_count: u32` (cumulative trapped mod invocations).
+pub const HF_TRAP_COUNT: u64 = 0x01Cu64
+
+/// `frame_index: u64` (monotonic client frame counter).
+pub const HF_FRAME_INDEX: u64 = 0x020u64
+
+/// `server_tick: u64` (monotonic server tick counter).
+pub const HF_SERVER_TICK: u64 = 0x028u64
+
+/// `wall_time_ns: u64` (monotonic host wall clock in nanoseconds).
+pub const HF_WALL_TIME_NS: u64 = 0x030u64
+
+/// `dt_sec: f32` (frame delta time in seconds).
+pub const HF_DT_SEC: u64 = 0x038u64
+
+/// `partial_tick: f32` (sub-tick interpolation factor in `[0, 1]`).
+pub const HF_PARTIAL_TICK: u64 = 0x03Cu64
+
+/// `fb_width: i32` (main framebuffer width in physical pixels).
+pub const HF_FB_WIDTH: u64 = 0x040u64
+
+/// `fb_height: i32` (main framebuffer height in physical pixels).
+pub const HF_FB_HEIGHT: u64 = 0x044u64
+
+/// `win_width: i32` (window width in logical screen coordinates).
+pub const HF_WIN_WIDTH: u64 = 0x048u64
+
+/// `win_height: i32` (window height in logical screen coordinates).
+pub const HF_WIN_HEIGHT: u64 = 0x04Cu64
+
+/// `gui_scale: f32` (Minecraft GUI scale factor).
+pub const HF_GUI_SCALE: u64 = 0x050u64
+
+/// `fov_deg: f32` (vertical field of view in degrees).
+pub const HF_FOV_DEG: u64 = 0x054u64
+
+/// `main_fbo_id: u32` (OpenGL framebuffer object name for main scene target).
+pub const HF_MAIN_FBO_ID: u64 = 0x058u64
+
+/// `main_color_tex: u32` (OpenGL color attachment texture name).
+pub const HF_MAIN_COLOR_TEX: u64 = 0x05Cu64
+
+/// `main_depth_tex: u32` (OpenGL depth attachment texture or renderbuffer name).
+pub const HF_MAIN_DEPTH_TEX: u64 = 0x060u64
+
+/// `depth_is_rbo: u32` (`1` when `main_depth_tex` is a renderbuffer needing blit, e.g. `1.7.10`).
+pub const HF_DEPTH_IS_RBO: u64 = 0x064u64
+
+/// `event_ring_addr: u64` (native address of the `64 KiB` `EventRing`).
+pub const HF_EVENT_RING_ADDR: u64 = 0x068u64
+
+/// `cmd_ring_addr: u64` (native address of the `64 KiB` `CmdRing`).
+pub const HF_CMD_RING_ADDR: u64 = 0x070u64
+
+/// `packet_arena_addr: u64` (native address of the `256 KiB` `PacketArena`).
+pub const HF_PACKET_ARENA_ADDR: u64 = 0x078u64
+
+// ---------------------------------------------------------------------------
+// HostFrame byte offsets (Control Granule 1: 0x080..0x0FF)
+// ---------------------------------------------------------------------------
+
+/// `sodium_gbuffer_fbo: u32` (Tier B Sodium G-buffer FBO).
+pub const HF_SODIUM_GBUFFER_FBO: u64 = 0x080u64
+
+/// `sodium_colortex0: u32` (Tier B Sodium albedo/color texture 0).
+pub const HF_SODIUM_COLORTEX0: u64 = 0x084u64
+
+/// `sodium_colortex1: u32` (Tier B Sodium normal/color texture 1).
+pub const HF_SODIUM_COLORTEX1: u64 = 0x088u64
+
+/// `sodium_colortex2: u32` (Tier B Sodium light/material texture 2).
+pub const HF_SODIUM_COLORTEX2: u64 = 0x08Cu64
+
+/// `sodium_depthtex1: u32` (Tier B Sodium opaque depth texture).
+pub const HF_SODIUM_DEPTHTEX1: u64 = 0x090u64
+
+/// `sodium_shadow_fbo: u32` (Tier B Sodium shadow pass FBO).
+pub const HF_SODIUM_SHADOW_FBO: u64 = 0x094u64
+
+/// `sodium_shadow_tex: u32` (Tier B Sodium shadow map texture).
+pub const HF_SODIUM_SHADOW_TEX: u64 = 0x098u64
+
+/// `sodium_hdr_copy_tex: u32` (Tier B Sodium HDR copy texture for refraction).
+pub const HF_SODIUM_HDR_COPY_TEX: u64 = 0x09Cu64
+
+/// `active_pack_idx: u32` (currently active shader pack index).
+pub const HF_ACTIVE_PACK_IDX: u64 = 0x0A0u64
+
+/// `drawer_open: u32` (`1` when the native `B` drawer is open).
+pub const HF_DRAWER_OPEN: u64 = 0x0A4u64
+
+// ---------------------------------------------------------------------------
+// HostFrame byte offsets (World, Player & Input Snapshot: 0x100..0x1FF)
+// ---------------------------------------------------------------------------
+
+/// `cam_pos: [f64; 3]` (world-space camera position `(x, y, z)`).
+pub const HF_CAM_POS: u64 = 0x100u64
+
+/// `prev_cam_pos: [f64; 3]` (previous frame world-space camera position `(x, y, z)`).
+pub const HF_PREV_CAM_POS: u64 = 0x118u64
+
+/// `cam_yaw: f32` (camera yaw angle in degrees).
+pub const HF_CAM_YAW: u64 = 0x130u64
+
+/// `cam_pitch: f32` (camera pitch angle in degrees).
+pub const HF_CAM_PITCH: u64 = 0x134u64
+
+/// `cam_roll: f32` (camera roll angle in degrees).
+pub const HF_CAM_ROLL: u64 = 0x138u64
+
+/// `sun_angle_rad: f32` (celestial sun angle in radians).
+pub const HF_SUN_ANGLE_RAD: u64 = 0x13Cu64
+
+/// `world_time_ticks: i64` (world time in game ticks).
+pub const HF_WORLD_TIME_TICKS: u64 = 0x140u64
+
+/// `rain_strength: f32` (rain intensity in `[0, 1]`).
+pub const HF_RAIN_STRENGTH: u64 = 0x148u64
+
+/// `thunder_strength: f32` (thunder intensity in `[0, 1]`).
+pub const HF_THUNDER_STRENGTH: u64 = 0x14Cu64
+
+/// `dimension_id: i32` (`0` Overworld, `-1` Nether, `1` End).
+pub const HF_DIMENSION_ID: u64 = 0x150u64
+
+/// `eye_in_water: u32` (non-zero when the camera eye is submerged in fluid).
+pub const HF_EYE_IN_WATER: u64 = 0x154u64
+
+/// `eye_block_light: u32` (block light level at camera eye).
+pub const HF_EYE_BLOCK_LIGHT: u64 = 0x158u64
+
+/// `eye_sky_light: u32` (sky light level at camera eye).
+pub const HF_EYE_SKY_LIGHT: u64 = 0x15Cu64
+
+/// `night_vision: f32` (night vision effect strength in `[0, 1]`).
+pub const HF_NIGHT_VISION: u64 = 0x160u64
+
+/// `held_light: f32` (held item dynamic light emission in `[0, 1]`).
+pub const HF_HELD_LIGHT: u64 = 0x164u64
+
+/// `player_health: f32` (local player health points).
+pub const HF_PLAYER_HEALTH: u64 = 0x168u64
+
+/// `player_food: i32` (local player food/hunger level).
+pub const HF_PLAYER_FOOD: u64 = 0x16Cu64
+
+/// `mouse_x: f32` (cursor X position in logical window coordinates).
+pub const HF_MOUSE_X: u64 = 0x170u64
+
+/// `mouse_y: f32` (cursor Y position in logical window coordinates).
+pub const HF_MOUSE_Y: u64 = 0x174u64
+
+/// `scroll_dx: f32` (horizontal scroll delta accumulated since last frame).
+pub const HF_SCROLL_DX: u64 = 0x178u64
+
+/// `scroll_dy: f32` (vertical scroll delta accumulated since last frame).
+pub const HF_SCROLL_DY: u64 = 0x17Cu64
+
+/// `mouse_buttons: u32` (bitmask of currently depressed mouse buttons).
+pub const HF_MOUSE_BUTTONS: u64 = 0x180u64
+
+/// `cursor_grabbed: u32` (`1` when Minecraft currently grabs the mouse cursor).
+pub const HF_CURSOR_GRABBED: u64 = 0x184u64
+
+/// `mc_screen_open: u32` (`1` when a Minecraft GUI screen is open).
+pub const HF_MC_SCREEN_OPEN: u64 = 0x188u64
+
+/// `chunk_dirty: u32` (non-zero when chunks rebuilt since the previous frame).
+pub const HF_CHUNK_DIRTY: u64 = 0x18Cu64
+
+/// `key_bitmap: [u64; 8]` (512-bit pressed-key bitmap).
+pub const HF_KEY_BITMAP: u64 = 0x190u64
+
+/// `player_block_pos: [i32; 3]` (local player integer block coordinates `(x, y, z)`).
+pub const HF_PLAYER_BLOCK_POS: u64 = 0x1D0u64
+
+/// `target_block_id: u32` (block state ID under the player's crosshair).
+pub const HF_TARGET_BLOCK_ID: u64 = 0x1DCu64
+
+// ---------------------------------------------------------------------------
+// HostFrame byte offsets (Matrices & Camera Overrides: 0x200..0x3FF)
+// ---------------------------------------------------------------------------
+
+/// `gbuffer_mv: [f32; 16]` (column-major model-view matrix).
+pub const HF_GBUFFER_MV: u64 = 0x200u64
+
+/// `gbuffer_proj: [f32; 16]` (column-major projection matrix).
+pub const HF_GBUFFER_PROJ: u64 = 0x240u64
+
+/// `gbuffer_mv_inv: [f32; 16]` (inverse model-view matrix).
+pub const HF_GBUFFER_MV_INV: u64 = 0x280u64
+
+/// `gbuffer_proj_inv: [f32; 16]` (inverse projection matrix).
+pub const HF_GBUFFER_PROJ_INV: u64 = 0x2C0u64
+
+/// `frustum_planes: [f32; 24]` (six `(a, b, c, d)` view-frustum planes).
+pub const HF_FRUSTUM_PLANES: u64 = 0x300u64
+
+/// `out_fov_scale: f32` (multiplicative FOV override written by mods; default `1.0`).
+pub const HF_OUT_FOV_SCALE: u64 = 0x360u64
+
+/// `out_freecam_active: u32` (`1` when freecam camera override is active).
+pub const HF_OUT_FREECAM_ACTIVE: u64 = 0x364u64
+
+/// `out_freecam_pos: [f64; 3]` (detached freecam world-space position `(x, y, z)`).
+pub const HF_OUT_FREECAM_POS: u64 = 0x368u64
+
+/// `out_freecam_yaw_pitch: [f32; 2]` (detached freecam `(yaw, pitch)` in degrees).
+pub const HF_OUT_FREECAM_YAW_PITCH: u64 = 0x380u64
+
+// ---------------------------------------------------------------------------
+// HostFrame byte offsets (Telemetry & Control: 0x400..0x5FF)
+// ---------------------------------------------------------------------------
+
+/// `boot_us: u64` (total loader bootstrap time in microseconds).
+pub const HF_BOOT_US: u64 = 0x400u64
+
+/// `clot_mmap_us: u64` (`.clot` pack image memory-map duration in microseconds).
+pub const HF_CLOT_MMAP_US: u64 = 0x408u64
+
+/// `dispatch_ns: u64` (most recent hook dispatch duration in nanoseconds).
+pub const HF_DISPATCH_NS: u64 = 0x410u64
+
+/// `gpu_pass_ns: u64` (most recent GPU pass duration in nanoseconds).
+pub const HF_GPU_PASS_NS: u64 = 0x418u64
+
+/// `mod_count: u32` (number of loaded mods).
+pub const HF_MOD_COUNT: u64 = 0x420u64
+
+/// `quarantined_count: u32` (number of mods quarantined after repeated traps).
+pub const HF_QUARANTINED_COUNT: u64 = 0x424u64
+
+/// `clock_mode: u32` (`CLOCK_MODE_WALL` or `CLOCK_MODE_STEP`).
+pub const HF_CLOCK_MODE: u64 = 0x428u64
+
+/// `step_remaining: u32` (remaining frames to advance in `CLOCK_MODE_STEP`).
+pub const HF_STEP_REMAINING: u64 = 0x42Cu64
+
+/// `virtual_time_ns: u64` (virtual clock timestamp in nanoseconds when stepping).
+pub const HF_VIRTUAL_TIME_NS: u64 = 0x430u64
+
+/// `control_port: u32` (bound loopback HTTP port for the agent control server).
+pub const HF_CONTROL_PORT: u64 = 0x438u64
+
+/// `fps_ewma: f32` (exponentially weighted moving average FPS).
+pub const HF_FPS_EWMA: u64 = 0x43Cu64
+
+/// `per_mod_us_top32: [u32; 64]` (top-32 mod `(slot, microseconds)` telemetry pairs).
+pub const HF_PER_MOD_US_TOP32: u64 = 0x440u64
+
+// ---------------------------------------------------------------------------
+// HostFrame byte offsets (Embedded UBO & Scratch Exchange: 0x600..0xFFF)
+// ---------------------------------------------------------------------------
+
+/// `ubo: [u8; 1792]` (embedded `std140` `BloodUbo`, equals `UBO_OFFSET`).
+pub const HF_UBO: u64 = 0x600u64
+
+/// `status_len: u32` (valid UTF-8 byte count at `HF_STATUS_DATA`).
+pub const HF_STATUS_LEN: u64 = 0xD00u64
+
+/// `status_data: [u8; 764]` (UTF-8 status/overlay scratch buffer).
+pub const HF_STATUS_DATA: u64 = 0xD04u64
+
+// ---------------------------------------------------------------------------
+// Embedded BloodUbo relative byte offsets (std140, 1,792 B)
+// ---------------------------------------------------------------------------
+
+/// `mat4 gbufferModelView` relative offset inside `BloodUbo`.
+pub const UBO_GBUFFER_MV: u64 = 0u64
+
+/// `mat4 gbufferModelViewInverse` relative offset inside `BloodUbo`.
+pub const UBO_GBUFFER_MV_INV: u64 = 64u64
+
+/// `mat4 gbufferProjection` relative offset inside `BloodUbo`.
+pub const UBO_GBUFFER_PROJ: u64 = 128u64
+
+/// `mat4 gbufferProjectionInverse` relative offset inside `BloodUbo`.
+pub const UBO_GBUFFER_PROJ_INV: u64 = 192u64
+
+/// `mat4 shadowModelView` relative offset inside `BloodUbo`.
+pub const UBO_SHADOW_MV: u64 = 256u64
+
+/// `mat4 shadowProjection` relative offset inside `BloodUbo`.
+pub const UBO_SHADOW_PROJ: u64 = 320u64
+
+/// `mat4 shadowMatrix` relative offset inside `BloodUbo`.
+pub const UBO_SHADOW_MATRIX: u64 = 384u64
+
+/// `mat4 shadowMatrixInverse` relative offset inside `BloodUbo`.
+pub const UBO_SHADOW_MATRIX_INV: u64 = 448u64
+
+/// `vec4 cameraPos` relative offset inside `BloodUbo`.
+pub const UBO_CAMERA_POS: u64 = 512u64
+
+/// `vec4 prevCameraPos` relative offset inside `BloodUbo`.
+pub const UBO_PREV_CAMERA_POS: u64 = 528u64
+
+/// `vec4 screenSize` relative offset inside `BloodUbo`.
+pub const UBO_SCREEN_SIZE: u64 = 544u64
+
+/// `vec4 clipPlanes` relative offset inside `BloodUbo`.
+pub const UBO_CLIP_PLANES: u64 = 560u64
+
+/// `vec4 sunDirWorld` relative offset inside `BloodUbo`.
+pub const UBO_SUN_DIR_WORLD: u64 = 576u64
+
+/// `vec4 shadowLightDirWorld` relative offset inside `BloodUbo`.
+pub const UBO_SHADOW_LIGHT_DIR_WORLD: u64 = 592u64
+
+/// `vec4 sunScreen` relative offset inside `BloodUbo`.
+pub const UBO_SUN_SCREEN: u64 = 608u64
+
+/// `vec4 worldState` relative offset inside `BloodUbo`.
+pub const UBO_WORLD_STATE: u64 = 624u64
+
+/// `vec4 playerState` relative offset inside `BloodUbo`.
+pub const UBO_PLAYER_STATE: u64 = 640u64
+
+/// `vec4 shadowParams` relative offset inside `BloodUbo`.
+pub const UBO_SHADOW_PARAMS: u64 = 656u64
+
+/// `vec4 shadowParams2` relative offset inside `BloodUbo`.
+pub const UBO_SHADOW_PARAMS2: u64 = 672u64
+
+/// `vec4 ctrl` relative offset inside `BloodUbo`.
+pub const UBO_CTRL: u64 = 688u64
+
+/// `vec4 split` relative offset inside `BloodUbo`.
+pub const UBO_SPLIT: u64 = 704u64
+
+/// `vec4 trans` relative offset inside `BloodUbo`.
+pub const UBO_TRANS: u64 = 720u64
+
+/// `vec4 transRim` relative offset inside `BloodUbo`.
+pub const UBO_TRANS_RIM: u64 = 736u64
+
+/// `vec4 fx` relative offset inside `BloodUbo`.
+pub const UBO_FX: u64 = 752u64
+
+/// `vec4 frame[16]` relative offset inside `BloodUbo`.
+pub const UBO_FRAME: u64 = 768u64
+
+/// `vec4 prevFrame[16]` relative offset inside `BloodUbo`.
+pub const UBO_PREV_FRAME: u64 = 1024u64
+
+/// `vec4 style[4]` relative offset inside `BloodUbo`.
+pub const UBO_STYLE: u64 = 1280u64
+
+/// `vec4 prevStyle[4]` relative offset inside `BloodUbo`.
+pub const UBO_PREV_STYLE: u64 = 1344u64
+
+/// `vec4 extra[24]` relative offset inside `BloodUbo`.
+pub const UBO_EXTRA: u64 = 1408u64
+
+// ---------------------------------------------------------------------------
+// Host flags (HF_HOST_FLAGS)
+// ---------------------------------------------------------------------------
+
+/// Host is running with a hidden/headless window (`--headless`).
+pub const HOST_FLAG_HEADLESS: u32 = 1u32 << 0u32
+
+/// Host enabled the loopback agent control server (`--agent`).
+pub const HOST_FLAG_AGENT: u32 = 1u32 << 1u32
+
+/// Host detected Sodium and will invoke `HOOK_SODIUM_*` passes.
+pub const HOST_FLAG_SODIUM: u32 = 1u32 << 2u32
+
+/// Host is a dedicated server with no OpenGL context.
+pub const HOST_FLAG_SERVER: u32 = 1u32 << 3u32
+
+/// Host is running on macOS.
+pub const HOST_FLAG_MACOS: u32 = 1u32 << 4u32
+
+/// Host is using a strict OpenGL Core profile (e.g. macOS 4.1 or MC `26.1.2`).
+pub const HOST_FLAG_CORE_GL: u32 = 1u32 << 5u32
+
+// ---------------------------------------------------------------------------
+// Output flags (HF_OUT_FLAGS and marrow_dispatch return value)
+// ---------------------------------------------------------------------------
+
+/// Request that the host cancel the current dispatchable event.
+pub const OUT_CANCEL_EVENT: u32 = 1u32 << 0u32
+
+/// Request that the host grab the mouse cursor.
+pub const OUT_GRAB_CURSOR: u32 = 1u32 << 1u32
+
+/// Request that the host release the mouse cursor for UI interaction.
+pub const OUT_UNGRAB_CURSOR: u32 = 1u32 << 2u32
+
+/// Signal that world chunk meshes should be rebuilt.
+pub const OUT_DIRTY_CHUNKS: u32 = 1u32 << 3u32
+
+/// Signal that a requested PBO screenshot has finished writing.
+pub const OUT_SCREENSHOT_READY: u32 = 1u32 << 4u32
+
+/// Request an orderly host shutdown.
+pub const OUT_QUIT: u32 = 1u32 << 5u32
+
+/// Signal that the host should apply `out_fov_scale` / `out_freecam_*` overrides.
+pub const OUT_CAMERA_OVERRIDE: u32 = 1u32 << 6u32
+
+// ---------------------------------------------------------------------------
+// Hook mask bits (HF_ACTIVE_HOOKS_MASK, bits 0..18)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle hook fired once after runtime initialization.
+pub const HOOK_INIT: u64 = 1u64 << 0u64
+
+/// Lifecycle hook fired once before runtime shutdown.
+pub const HOOK_SHUTDOWN: u64 = 1u64 << 1u64
+
+/// Fixed-rate client game tick hook.
+pub const HOOK_CLIENT_TICK: u64 = 1u64 << 2u64
+
+/// Fixed-rate integrated or dedicated server tick hook.
+pub const HOOK_SERVER_TICK: u64 = 1u64 << 3u64
+
+/// Render hook fired at the start of each client frame.
+pub const HOOK_FRAME_BEGIN: u64 = 1u64 << 4u64
+
+/// Render hook fired after world rendering (before hand depth clear on `1.7.10`).
+pub const HOOK_WORLD_POST: u64 = 1u64 << 5u64
+
+/// Render hook fired after Minecraft's 2D HUD pass.
+pub const HOOK_HUD_2D: u64 = 1u64 << 6u64
+
+/// Render hook fired at the end of each client frame.
+pub const HOOK_FRAME_END: u64 = 1u64 << 7u64
+
+/// Input hook fired when draining host events from `EventRing`.
+pub const HOOK_INPUT: u64 = 1u64 << 8u64
+
+/// Window/framebuffer resize hook.
+pub const HOOK_RESIZE: u64 = 1u64 << 9u64
+
+/// World generation hook fired per chunk.
+pub const HOOK_CHUNK_GEN: u64 = 1u64 << 10u64
+
+/// Server hook fired when a player joins.
+pub const HOOK_PLAYER_JOIN: u64 = 1u64 << 11u64
+
+/// Server hook fired when a player disconnects.
+pub const HOOK_PLAYER_LEAVE: u64 = 1u64 << 12u64
+
+/// Network hook fired for inbound client-to-server packets.
+pub const HOOK_NET_C2S: u64 = 1u64 << 13u64
+
+/// Network hook fired for inbound server-to-client packets.
+pub const HOOK_NET_S2C: u64 = 1u64 << 14u64
+
+/// Tier B Sodium shadow pass hook.
+pub const HOOK_SODIUM_SHADOW: u64 = 1u64 << 15u64
+
+/// Tier B Sodium opaque G-buffer pass hook.
+pub const HOOK_SODIUM_GBUFFER: u64 = 1u64 << 16u64
+
+/// Tier B Sodium deferred lighting pass hook.
+pub const HOOK_SODIUM_DEFERRED: u64 = 1u64 << 17u64
+
+/// Tier B Sodium translucent water pass hook.
+pub const HOOK_SODIUM_WATER: u64 = 1u64 << 18u64
+
+// ---------------------------------------------------------------------------
+// EventRecord.kind discriminants (EventRing)
+// ---------------------------------------------------------------------------
+
+/// Keyboard key press, release, or repeat event.
+pub const EV_KEY: u16 = 1u16
+
+/// Unicode character typed event.
+pub const EV_CHAR: u16 = 2u16
+
+/// Mouse button press or release event.
+pub const EV_MOUSE_BTN: u16 = 3u16
+
+/// Mouse scroll wheel event.
+pub const EV_SCROLL: u16 = 4u16
+
+/// Block break event.
+pub const EV_BLOCK_BREAK: u16 = 5u16
+
+/// Block placement event.
+pub const EV_BLOCK_PLACE: u16 = 6u16
+
+/// Player join event.
+pub const EV_PLAYER_JOIN: u16 = 7u16
+
+/// Player leave event.
+pub const EV_PLAYER_LEAVE: u16 = 8u16
+
+/// Chunk loaded event.
+pub const EV_CHUNK_LOAD: u16 = 9u16
+
+// ---------------------------------------------------------------------------
+// CmdHeader.opcode discriminants (CmdRing)
+// ---------------------------------------------------------------------------
+
+/// Set a block state at `(x, y, z)`.
+pub const CMD_SET_BLOCK: u16 = 1u16
+
+/// Send a UTF-8 chat message.
+pub const CMD_CHAT: u16 = 2u16
+
+/// Play a sound effect.
+pub const CMD_SOUND: u16 = 3u16
+
+/// Teleport an entity or the local player.
+pub const CMD_TELEPORT: u16 = 4u16
+
+/// Execute a Minecraft command string.
+pub const CMD_EXEC: u16 = 5u16
+
+/// Update host cursor grab state.
+pub const CMD_CURSOR: u16 = 6u16
+
+/// Flush or transmit a `blood:raw` network packet.
+pub const CMD_NET_SEND: u16 = 7u16
+
+/// Internal wrap-pad sentinel indicating remaining tail bytes are skipped to offset `0`.
+pub const CMD_WRAP: u16 = 0xFFFFu16
+
+// ---------------------------------------------------------------------------
+// Hot-reload child cdylib opcodes (bmod_entry)
+// ---------------------------------------------------------------------------
+
+/// Query the child mod's wire ABI version (returns `ABI_VERSION`).
+pub const BMOD_OP_ABI_VER: u64 = 0u64
+
+/// Initialize the child mod with `a0 = frame_addr`.
+pub const BMOD_OP_INIT: u64 = 1u64
+
+/// Shut down the child mod cleanly before parking its module handle.
+pub const BMOD_OP_SHUTDOWN: u64 = 2u64
+
+/// Dispatch a hook with `a0 = frame_addr`, `a1 = hook_bit` (returns `out_flags`).
+pub const BMOD_OP_DISPATCH: u64 = 3u64
+
+/// Serialize mod state into `a0 = buf_addr`, `a1 = cap` (returns bytes written).
+pub const BMOD_OP_SERIALIZE: u64 = 4u64
+
+/// Deserialize mod state from `a0 = buf_addr`, `a1 = len`.
+pub const BMOD_OP_DESERIALIZE: u64 = 5u64
+
+/// Query the child mod's `HOOK_*` bitmask.
+pub const BMOD_OP_HOOKS_MASK: u64 = 6u64
+
+// ---------------------------------------------------------------------------
+// marrow_query kind constants
+// ---------------------------------------------------------------------------
+
+/// Query bootstrap duration in microseconds.
+pub const QUERY_BOOT_US: u64 = 1u64
+
+/// Query the last recorded error message (UTF-8).
+pub const QUERY_LAST_ERROR: u64 = 2u64
+
+/// Query the loaded mod list encoded as JSON.
+pub const QUERY_MOD_LIST_JSON: u64 = 3u64
+
+/// Query a pre-patched `.class` blob keyed by `XXH64` of its internal JVM name.
+pub const QUERY_CLASS_PATCH: u64 = 4u64
+
+/// Query raw asset bytes keyed by `XXH64` of `namespace:path`.
+pub const QUERY_ASSET_BYTES: u64 = 5u64
+
+/// Query the live semantic UI tree encoded as JSON.
+pub const QUERY_UI_TREE_JSON: u64 = 6u64
+
+// ---------------------------------------------------------------------------
+// Wire ABI structs
+// ---------------------------------------------------------------------------
+
+/// Raw 4,096-byte shared frame shared between the Java host and native runtime.
+@repr(C) @derive(Copy)
+pub struct HostFrame {
+    /// Backing little-endian byte buffer indexed by `HF_*` offsets.
+    pub bytes: [u8; 4096]
+}
+
+/// Fixed 16-byte host-to-native event entry stored inside `EventRing`.
+@repr(C) @derive(Copy, Eq)
+pub struct EventRecord {
+    /// Event discriminant (`EV_*`).
+    pub kind: u16
+    /// Modifier bitmask or auxiliary 16-bit flags.
+    pub mods: u16
+    /// First signed 32-bit payload argument (e.g. key code, X coordinate).
+    pub a: i32
+    /// Second signed 32-bit payload argument (e.g. action, Y coordinate).
+    pub b: i32
+    /// Third unsigned 32-bit payload argument (e.g. scancode, Z/block ID).
+    pub c: u32
+}
+
+/// Fixed 8-byte header preceding each 8-byte-aligned command payload in `CmdRing`.
+@repr(C) @derive(Copy, Eq)
+pub struct CmdHeader {
+    /// Command opcode (`CMD_*`, or `CMD_WRAP` for internal tail padding).
+    pub opcode: u16
+    /// Command-specific flag bits.
+    pub flags: u16
+    /// Exact unpadded payload byte length following this header.
+    pub payload_len: u32
+}
+
+// ---------------------------------------------------------------------------
+// Little-endian slice accessors
+// ---------------------------------------------------------------------------
+
+/// Read a little-endian `u16` at byte offset `at`. Traps on out-of-bounds access.
+pub fn get_u16_le(b: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_le(b, at)
+}
+
+/// Read a little-endian `u32` at byte offset `at`. Traps on out-of-bounds access.
+pub fn get_u32_le(b: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_le(b, at)
+}
+
+/// Read a little-endian `u64` at byte offset `at`. Traps on out-of-bounds access.
+pub fn get_u64_le(b: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_le(b, at)
+}
+
+/// Read a little-endian two's-complement `i32` at byte offset `at`. Traps on out-of-bounds access.
+pub fn get_i32_le(b: [u8], at: u64) -> i32 {
+    std.bytes.load_u32_le(b, at).to_i32()
+}
+
+/// Read a little-endian two's-complement `i64` at byte offset `at`. Traps on out-of-bounds access.
+pub fn get_i64_le(b: [u8], at: u64) -> i64 {
+    std.bytes.load_u64_le(b, at).to_i64()
+}
+
+/// Read an IEEE-754 little-endian `f32` at byte offset `at`, preserving exact bit patterns.
+pub fn get_f32_le(b: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(b, at))
+}
+
+/// Read an IEEE-754 little-endian `f64` at byte offset `at`, preserving exact bit patterns.
+pub fn get_f64_le(b: [u8], at: u64) -> f64 {
+    std.f64.from_bits(std.bytes.load_u64_le(b, at))
+}
+
+/// Write a little-endian `u16` at byte offset `at`. Traps on out-of-bounds access.
+pub fn put_u16_le(mut b: [u8], at: u64, v: u16) {
+    std.bytes.store_u16_le_slice(mut b, at, v)
+}
+
+/// Write a little-endian `u32` at byte offset `at`. Traps on out-of-bounds access.
+pub fn put_u32_le(mut b: [u8], at: u64, v: u32) {
+    std.bytes.store_u32_le_slice(mut b, at, v)
+}
+
+/// Write a little-endian `u64` at byte offset `at`. Traps on out-of-bounds access.
+pub fn put_u64_le(mut b: [u8], at: u64, v: u64) {
+    std.bytes.store_u64_le_slice(mut b, at, v)
+}
+
+/// Write a little-endian two's-complement `i32` at byte offset `at`. Traps on out-of-bounds access.
+pub fn put_i32_le(mut b: [u8], at: u64, v: i32) {
+    std.bytes.store_u32_le_slice(mut b, at, v.to_u32())
+}
+
+/// Write a little-endian two's-complement `i64` at byte offset `at`. Traps on out-of-bounds access.
+pub fn put_i64_le(mut b: [u8], at: u64, v: i64) {
+    std.bytes.store_u64_le_slice(mut b, at, v.to_u64())
+}
+
+/// Write an IEEE-754 little-endian `f32` at byte offset `at`, preserving exact bit patterns.
+pub fn put_f32_le(mut b: [u8], at: u64, v: f32) {
+    std.bytes.store_u32_le_slice(mut b, at, v.to_bits())
+}
+
+/// Write an IEEE-754 little-endian `f64` at byte offset `at`, preserving exact bit patterns.
+pub fn put_f64_le(mut b: [u8], at: u64, v: f64) {
+    std.bytes.store_u64_le_slice(mut b, at, v.to_bits())
+}
+
+// ---------------------------------------------------------------------------
+// HostFrame helpers
+// ---------------------------------------------------------------------------
+
+/// Zero the first `HOST_FRAME_BYTES` of `b` and write the canonical header and defaults
+/// (`magic = FRAME_MAGIC`, `abi_version = ABI_VERSION`, `mc_version_id`, `host_flags`,
+/// and `out_fov_scale = 1.0`). Traps if `b.len() < HOST_FRAME_BYTES`.
+pub fn host_frame_init(mut b: [u8], mc_ver: u32, flags: u32) {
+    for i in 0..HOST_FRAME_BYTES {
+        b[i] = 0u8
+    }
+    put_u32_le(mut b, HF_MAGIC, FRAME_MAGIC)
+    put_u32_le(mut b, HF_ABI_VERSION, ABI_VERSION.to_u32())
+    put_u32_le(mut b, HF_MC_VERSION_ID, mc_ver)
+    put_u32_le(mut b, HF_HOST_FLAGS, flags)
+    put_f32_le(mut b, HF_OUT_FOV_SCALE, 1.0f32)
+}
+
+/// Set or clear bit `key` (`0..KEY_COUNT`) in `HostFrame.key_bitmap`.
+/// Out-of-range key indices (`>= KEY_COUNT`) are ignored.
+pub fn key_bitmap_set(mut b: [u8], key: u32, down: bool) {
+    if key >= KEY_COUNT {
+        return
+    }
+    let word: u64 = (key >> 6u32).to_u64()
+    let bit: u64 = (key & 63u32).to_u64()
+    let off: u64 = HF_KEY_BITMAP + word * 8u64
+    let mask: u64 = 1u64 << bit
+    let cur: u64 = get_u64_le(b, off)
+    let next: u64 = if down { cur | mask } else { cur & (~mask) }
+    put_u64_le(mut b, off, next)
+}
+
+/// Read bit `key` (`0..KEY_COUNT`) from `HostFrame.key_bitmap`.
+/// Returns `false` for out-of-range key indices (`>= KEY_COUNT`).
+pub fn key_bitmap_get(b: [u8], key: u32) -> bool {
+    if key >= KEY_COUNT {
+        return false
+    }
+    let word: u64 = (key >> 6u32).to_u64()
+    let bit: u64 = (key & 63u32).to_u64()
+    let off: u64 = HF_KEY_BITMAP + word * 8u64
+    (get_u64_le(b, off) & (1u64 << bit)) != 0u64
+}
+
+priv fn utf8_truncate_len(msg: [u8], max_len: u64) -> u64 {
+    if msg.len() <= max_len {
+        return msg.len()
+    }
+    if max_len == 0u64 {
+        return 0u64
+    }
+    if (msg[max_len] & 0xC0u8) != 0x80u8 {
+        return max_len
+    }
+    let back: u64 = 1u64
+    while back < 4u64 && back < max_len && (msg[max_len - back] & 0xC0u8) == 0x80u8 {
+        back += 1u64
+    }
+    let lead_pos: u64 = max_len - back
+    let lead: u8 = msg[lead_pos]
+    if (lead & 0xE0u8) == 0xC0u8 && back < 2u64 {
+        return lead_pos
+    }
+    if (lead & 0xF0u8) == 0xE0u8 && back < 3u64 {
+        return lead_pos
+    }
+    if (lead & 0xF8u8) == 0xF0u8 && back < 4u64 {
+        return lead_pos
+    }
+    max_len
+}
+
+/// Write a UTF-8 status message into `HostFrame`'s `764 B` scratch buffer at `HF_STATUS_DATA`
+/// and store its byte length at `HF_STATUS_LEN`. Truncates on a UTF-8 codepoint boundary if
+/// `msg.len() > STATUS_MAX_BYTES`. Returns the number of bytes written (`0` if `b` is too small).
+pub fn host_status_write(mut b: [u8], msg: [u8]) -> u32 {
+    if b.len() < HOST_FRAME_BYTES {
+        return 0u32
+    }
+    let n: u64 = utf8_truncate_len(msg, STATUS_MAX_BYTES)
+    copy_bytes(mut b, HF_STATUS_DATA, msg, 0u64, n)
+    put_u32_le(mut b, HF_STATUS_LEN, n.to_u32())
+    n.to_u32()
+}
+
+/// Borrow the valid UTF-8 status bytes currently stored in `HostFrame`'s scratch buffer.
+/// Clamps `HF_STATUS_LEN` to `STATUS_MAX_BYTES` and returns an empty slice if `b` is too small.
+pub fn host_status_read(b: [u8]) -> [u8] {
+    if b.len() < HOST_FRAME_BYTES {
+        return b[0..0]
+    }
+    let raw_len: u64 = get_u32_le(b, HF_STATUS_LEN).to_u64()
+    let n: u64 = if raw_len > STATUS_MAX_BYTES { STATUS_MAX_BYTES } else { raw_len }
+    b[HF_STATUS_DATA..(HF_STATUS_DATA + n)]
+}
+
+// ---------------------------------------------------------------------------
+// Internal ring helpers
+// ---------------------------------------------------------------------------
+
+priv fn align8(n: u64) -> u64 {
+    (n + 7u64) & (~7u64)
+}
+
+priv fn copy_bytes(mut dst: [u8], dst_off: u64, src: [u8], src_off: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+priv fn zero_bytes(mut dst: [u8], dst_off: u64, len: u64) {
+    let i: u64 = 0u64
+    while i < len {
+        dst[dst_off + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lock-free SPSC ring codecs
+// ---------------------------------------------------------------------------
+
+/// Push one `EventRecord` into a `64 KiB` `EventRing` (`EVENT_RING_CAP = 4,080` slots).
+/// Cursors are monotonic `u64` record sequence numbers. Writes the 16-byte record before
+/// advancing `write_seq`. Returns `false` if the ring is full, undersized, or has invalid cursors.
+pub fn event_push(mut ring: [u8], ev: EventRecord) -> bool {
+    if ring.len() < EVENT_RING_BYTES {
+        return false
+    }
+    let w: u64 = get_u64_le(ring, RING_WRITE_OFF)
+    let r: u64 = get_u64_le(ring, RING_READ_OFF)
+    if w < r || (w - r) >= EVENT_RING_CAP {
+        return false
+    }
+    let slot: u64 = w % EVENT_RING_CAP
+    let off: u64 = RING_DATA_OFF + slot * EVENT_RECORD_BYTES
+    put_u16_le(mut ring, off, ev.kind)
+    put_u16_le(mut ring, off + 2u64, ev.mods)
+    put_i32_le(mut ring, off + 4u64, ev.a)
+    put_i32_le(mut ring, off + 8u64, ev.b)
+    put_u32_le(mut ring, off + 12u64, ev.c)
+    put_u64_le(mut ring, RING_WRITE_OFF, w + 1u64)
+    true
+}
+
+/// Pop one `EventRecord` from a `64 KiB` `EventRing`.
+/// Reads the 16-byte record before advancing `read_seq`. Returns `.None` if empty or undersized.
+pub fn event_pop(mut ring: [u8]) -> Option<EventRecord> {
+    if ring.len() < EVENT_RING_BYTES {
+        return .None
+    }
+    let w: u64 = get_u64_le(ring, RING_WRITE_OFF)
+    let r: u64 = get_u64_le(ring, RING_READ_OFF)
+    if w <= r || (w - r) > EVENT_RING_CAP {
+        return .None
+    }
+    let slot: u64 = r % EVENT_RING_CAP
+    let off: u64 = RING_DATA_OFF + slot * EVENT_RECORD_BYTES
+    let ev: EventRecord = EventRecord {
+        kind: get_u16_le(ring, off),
+        mods: get_u16_le(ring, off + 2u64),
+        a: get_i32_le(ring, off + 4u64),
+        b: get_i32_le(ring, off + 8u64),
+        c: get_u32_le(ring, off + 12u64)
+    }
+    put_u64_le(mut ring, RING_READ_OFF, r + 1u64)
+    .Some(ev)
+}
+
+/// Push a framed command into a `64 KiB` `CmdRing`.
+/// Cursors are monotonic 8-byte-aligned `u64` byte offsets (physical offset `off % 65280`).
+/// When the record does not fit in the contiguous tail, writes an internal `CMD_WRAP` pad header
+/// across the tail and places the command at data offset `0` before advancing `write_off`.
+/// Returns `false` without mutating the ring if `opcode == CMD_WRAP`, `payload` exceeds
+/// `CMD_MAX_PAYLOAD_BYTES`, `ring` is undersized, cursors are invalid, or free space is insufficient.
+pub fn cmd_push(mut ring: [u8], opcode: u16, flags: u16, payload: [u8]) -> bool {
+    if ring.len() < CMD_RING_BYTES || opcode == CMD_WRAP {
+        return false
+    }
+    let plen: u64 = payload.len()
+    if plen > CMD_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let w: u64 = get_u64_le(ring, RING_WRITE_OFF)
+    let r: u64 = get_u64_le(ring, RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return false
+    }
+    let used: u64 = w - r
+    if used > CMD_RING_DATA_BYTES {
+        return false
+    }
+    let free: u64 = CMD_RING_DATA_BYTES - used
+    let padded: u64 = align8(plen)
+    let rec_bytes: u64 = CMD_HEADER_BYTES + padded
+    let w_pos: u64 = w % CMD_RING_DATA_BYTES
+    let tail: u64 = CMD_RING_DATA_BYTES - w_pos
+    let write_pos: u64 = w_pos
+    let advance: u64 = rec_bytes
+    if rec_bytes > tail {
+        let total: u64 = tail + rec_bytes
+        if total > free {
+            return false
+        }
+        let wrap_off: u64 = RING_DATA_OFF + w_pos
+        put_u16_le(mut ring, wrap_off, CMD_WRAP)
+        put_u16_le(mut ring, wrap_off + 2u64, 0u16)
+        put_u32_le(mut ring, wrap_off + 4u64, (tail - CMD_HEADER_BYTES).to_u32())
+        write_pos = 0u64
+        advance = total
+    } else if rec_bytes > free {
+        return false
+    }
+    let off: u64 = RING_DATA_OFF + write_pos
+    put_u16_le(mut ring, off, opcode)
+    put_u16_le(mut ring, off + 2u64, flags)
+    put_u32_le(mut ring, off + 4u64, plen.to_u32())
+    copy_bytes(mut ring, off + CMD_HEADER_BYTES, payload, 0u64, plen)
+    zero_bytes(mut ring, off + CMD_HEADER_BYTES + plen, padded - plen)
+    put_u64_le(mut ring, RING_WRITE_OFF, w + advance)
+    true
+}
+
+/// Pop the next framed command from a `64 KiB` `CmdRing`, skipping any `CMD_WRAP` pad header.
+/// Copies `min(header.payload_len, payload_out.len())` bytes into `payload_out`, advances
+/// `read_off` past the full record (preventing head-of-line deadlock), and returns the header
+/// with the exact original `payload_len` so callers can detect truncation.
+pub fn cmd_pop_into(mut ring: [u8], mut payload_out: [u8]) -> Option<CmdHeader> {
+    if ring.len() < CMD_RING_BYTES {
+        return .None
+    }
+    let w: u64 = get_u64_le(ring, RING_WRITE_OFF)
+    let r0: u64 = get_u64_le(ring, RING_READ_OFF)
+    if w < r0 || (w & 7u64) != 0u64 || (r0 & 7u64) != 0u64 {
+        return .None
+    }
+    if (w - r0) > CMD_RING_DATA_BYTES {
+        return .None
+    }
+    let r: u64 = r0
+    let step: u64 = 0u64
+    while step < 2u64 {
+        if w == r {
+            if r != r0 {
+                put_u64_le(mut ring, RING_READ_OFF, r)
+            }
+            return .None
+        }
+        let avail: u64 = w - r
+        if avail < CMD_HEADER_BYTES {
+            return .None
+        }
+        let r_pos: u64 = r % CMD_RING_DATA_BYTES
+        let tail: u64 = CMD_RING_DATA_BYTES - r_pos
+        let off: u64 = RING_DATA_OFF + r_pos
+        let opcode: u16 = get_u16_le(ring, off)
+        let flags: u16 = get_u16_le(ring, off + 2u64)
+        let plen_u32: u32 = get_u32_le(ring, off + 4u64)
+        if opcode == CMD_WRAP {
+            if avail < tail {
+                return .None
+            }
+            r += tail
+            step += 1u64
+            continue
+        }
+        let plen: u64 = plen_u32.to_u64()
+        if plen > CMD_MAX_PAYLOAD_BYTES {
+            return .None
+        }
+        let rec_bytes: u64 = CMD_HEADER_BYTES + align8(plen)
+        if rec_bytes > tail || rec_bytes > avail {
+            return .None
+        }
+        let out_cap: u64 = payload_out.len()
+        let copy_len: u64 = if plen < out_cap { plen } else { out_cap }
+        copy_bytes(mut payload_out, 0u64, ring, off + CMD_HEADER_BYTES, copy_len)
+        put_u64_le(mut ring, RING_READ_OFF, r + rec_bytes)
+        return .Some(CmdHeader { opcode: opcode, flags: flags, payload_len: plen_u32 })
+    }
+    .None
+}
+
+/// Push a framed packet (`channel_hash: u64`, `sender: u32`, `len: u32`, 8-byte-padded payload)
+/// into a `128 KiB` `PacketArena` half-ring (`c2s` or `s2c`).
+/// Cursors are monotonic 8-byte-aligned `u64` byte offsets (physical offset `off % 130816`).
+/// When wrapping with `tail >= 16`, writes a sentinel header with `len = PACKET_WRAP_LEN` (leaving
+/// all `u64` channel hashes and `u32` sender IDs unrestricted); when wrapping with `tail == 8`,
+/// zeroes the implicit 8-byte tail pad since no 16-byte header can start there.
+pub fn packet_push(mut half_ring: [u8], chan_hash: u64, sender: u32, payload: [u8]) -> bool {
+    if half_ring.len() < PACKET_HALF_BYTES {
+        return false
+    }
+    let plen: u64 = payload.len()
+    if plen > PACKET_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let w: u64 = get_u64_le(half_ring, RING_WRITE_OFF)
+    let r: u64 = get_u64_le(half_ring, RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return false
+    }
+    let used: u64 = w - r
+    if used > PACKET_RING_DATA_BYTES {
+        return false
+    }
+    let free: u64 = PACKET_RING_DATA_BYTES - used
+    let padded: u64 = align8(plen)
+    let rec_bytes: u64 = PACKET_HEADER_BYTES + padded
+    let w_pos: u64 = w % PACKET_RING_DATA_BYTES
+    let tail: u64 = PACKET_RING_DATA_BYTES - w_pos
+    let write_pos: u64 = w_pos
+    let advance: u64 = rec_bytes
+    if rec_bytes > tail {
+        let total: u64 = tail + rec_bytes
+        if total > free {
+            return false
+        }
+        let wrap_off: u64 = RING_DATA_OFF + w_pos
+        if tail >= PACKET_HEADER_BYTES {
+            put_u64_le(mut half_ring, wrap_off, 0u64)
+            put_u32_le(mut half_ring, wrap_off + 8u64, 0u32)
+            put_u32_le(mut half_ring, wrap_off + 12u64, PACKET_WRAP_LEN)
+        } else {
+            zero_bytes(mut half_ring, wrap_off, tail)
+        }
+        write_pos = 0u64
+        advance = total
+    } else if rec_bytes > free {
+        return false
+    }
+    let off: u64 = RING_DATA_OFF + write_pos
+    put_u64_le(mut half_ring, off, chan_hash)
+    put_u32_le(mut half_ring, off + 8u64, sender)
+    put_u32_le(mut half_ring, off + 12u64, plen.to_u32())
+    copy_bytes(mut half_ring, off + PACKET_HEADER_BYTES, payload, 0u64, plen)
+    zero_bytes(mut half_ring, off + PACKET_HEADER_BYTES + plen, padded - plen)
+    put_u64_le(mut half_ring, RING_WRITE_OFF, w + advance)
+    true
+}
+
+/// Pop the next framed packet from a `128 KiB` `PacketArena` half-ring, skipping any wrap pad.
+/// Copies `min(len, out.len())` bytes into `out`, advances `read_off` past the full packet,
+/// and returns `.Some((channel_hash, sender_id, len))` with the exact original `len`.
+pub fn packet_pop_into(mut half_ring: [u8], mut out: [u8]) -> Option<(u64, u32, u32)> {
+    if half_ring.len() < PACKET_HALF_BYTES {
+        return .None
+    }
+    let w: u64 = get_u64_le(half_ring, RING_WRITE_OFF)
+    let r0: u64 = get_u64_le(half_ring, RING_READ_OFF)
+    if w < r0 || (w & 7u64) != 0u64 || (r0 & 7u64) != 0u64 {
+        return .None
+    }
+    if (w - r0) > PACKET_RING_DATA_BYTES {
+        return .None
+    }
+    let r: u64 = r0
+    let step: u64 = 0u64
+    while step < 2u64 {
+        if w == r {
+            if r != r0 {
+                put_u64_le(mut half_ring, RING_READ_OFF, r)
+            }
+            return .None
+        }
+        let avail: u64 = w - r
+        let r_pos: u64 = r % PACKET_RING_DATA_BYTES
+        let tail: u64 = PACKET_RING_DATA_BYTES - r_pos
+        if tail < PACKET_HEADER_BYTES {
+            if avail < tail {
+                return .None
+            }
+            r += tail
+            step += 1u64
+            continue
+        }
+        if avail < PACKET_HEADER_BYTES {
+            return .None
+        }
+        let off: u64 = RING_DATA_OFF + r_pos
+        let chan_hash: u64 = get_u64_le(half_ring, off)
+        let sender: u32 = get_u32_le(half_ring, off + 8u64)
+        let plen_u32: u32 = get_u32_le(half_ring, off + 12u64)
+        if plen_u32 == PACKET_WRAP_LEN {
+            if avail < tail {
+                return .None
+            }
+            r += tail
+            step += 1u64
+            continue
+        }
+        let plen: u64 = plen_u32.to_u64()
+        if plen > PACKET_MAX_PAYLOAD_BYTES {
+            return .None
+        }
+        let rec_bytes: u64 = PACKET_HEADER_BYTES + align8(plen)
+        if rec_bytes > tail || rec_bytes > avail {
+            return .None
+        }
+        let out_cap: u64 = out.len()
+        let copy_len: u64 = if plen < out_cap { plen } else { out_cap }
+        copy_bytes(mut out, 0u64, half_ring, off + PACKET_HEADER_BYTES, copy_len)
+        put_u64_le(mut half_ring, RING_READ_OFF, r + rec_bytes)
+        return .Some((chan_hash, sender, plen_u32))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Inline unit tests
+// ---------------------------------------------------------------------------
+
+test "checks core ABI constants and HostFrame layout" {
+    assert ABI_VERSION == 1i32
+    assert FRAME_MAGIC == 0x4D525731u32
+    assert HOST_FRAME_BYTES == 4096u64
+    assert EVENT_RING_BYTES == 65536u64
+    assert CMD_RING_BYTES == 65536u64
+    assert PACKET_ARENA_BYTES == 262144u64
+    assert UBO_OFFSET == 0x600u64
+    assert UBO_BYTES == 1792u64
+    assert MC_1_7_10 == 10710u32
+    assert MC_1_21_1 == 12101u32
+    assert MC_26_1_2 == 260102u32
+    assert KEY_COUNT == 512u32
+    assert RING_DATA_OFF + EVENT_RING_CAP * EVENT_RECORD_BYTES == EVENT_RING_BYTES
+    assert RING_DATA_OFF + CMD_RING_DATA_BYTES == CMD_RING_BYTES
+    assert RING_DATA_OFF + PACKET_RING_DATA_BYTES == PACKET_HALF_BYTES
+    assert PACKET_HALF_BYTES * 2u64 == PACKET_ARENA_BYTES
+    assert HF_PACKET_ARENA_ADDR + 8u64 == HF_SODIUM_GBUFFER_FBO
+    assert HF_DRAWER_OPEN + 4u64 == 0x0A8u64
+    assert HF_CAM_POS + 24u64 == HF_PREV_CAM_POS
+    assert HF_PREV_CAM_POS + 24u64 == HF_CAM_YAW
+    assert HF_KEY_BITMAP + HF_KEY_BITMAP_BYTES == HF_PLAYER_BLOCK_POS
+    assert HF_PLAYER_BLOCK_POS + 12u64 == HF_TARGET_BLOCK_ID
+    assert HF_FRUSTUM_PLANES + 96u64 == HF_OUT_FOV_SCALE
+    assert HF_OUT_FREECAM_POS + 24u64 == HF_OUT_FREECAM_YAW_PITCH
+    assert HF_PER_MOD_US_TOP32 + 256u64 == 0x540u64
+    assert HF_UBO == UBO_OFFSET
+    assert HF_UBO + UBO_BYTES == HF_STATUS_LEN
+    assert HF_STATUS_LEN + 4u64 == HF_STATUS_DATA
+    assert HF_STATUS_DATA + STATUS_MAX_BYTES == HOST_FRAME_BYTES
+    assert UBO_EXTRA + 24u64 * 16u64 == UBO_BYTES
+    assert HOST_FLAG_HEADLESS == 1u32
+    assert HOST_FLAG_AGENT == 2u32
+    assert HOST_FLAG_SODIUM == 4u32
+    assert HOST_FLAG_SERVER == 8u32
+    assert HOST_FLAG_MACOS == 16u32
+    assert HOST_FLAG_CORE_GL == 32u32
+    assert OUT_CANCEL_EVENT == 1u32
+    assert OUT_GRAB_CURSOR == 2u32
+    assert OUT_UNGRAB_CURSOR == 4u32
+    assert OUT_DIRTY_CHUNKS == 8u32
+    assert OUT_SCREENSHOT_READY == 16u32
+    assert OUT_QUIT == 32u32
+    assert OUT_CAMERA_OVERRIDE == 64u32
+    assert HOOK_INIT == 1u64
+    assert HOOK_SODIUM_WATER == (1u64 << 18u64)
+    let all_hooks: u64 = HOOK_INIT | HOOK_SHUTDOWN | HOOK_CLIENT_TICK | HOOK_SERVER_TICK
+        | HOOK_FRAME_BEGIN | HOOK_WORLD_POST | HOOK_HUD_2D | HOOK_FRAME_END
+        | HOOK_INPUT | HOOK_RESIZE | HOOK_CHUNK_GEN | HOOK_PLAYER_JOIN
+        | HOOK_PLAYER_LEAVE | HOOK_NET_C2S | HOOK_NET_S2C
+        | HOOK_SODIUM_SHADOW | HOOK_SODIUM_GBUFFER | HOOK_SODIUM_DEFERRED | HOOK_SODIUM_WATER
+    assert all_hooks == ((1u64 << 19u64) - 1u64)
+    assert EV_KEY == 1u16 && EV_CHUNK_LOAD == 9u16
+    assert CMD_SET_BLOCK == 1u16 && CMD_NET_SEND == 7u16 && CMD_WRAP == 0xFFFFu16
+    assert BMOD_OP_ABI_VER == 0u64 && BMOD_OP_HOOKS_MASK == 6u64
+    assert QUERY_BOOT_US == 1u64 && QUERY_UI_TREE_JSON == 6u64
+}
+
+test "checks little-endian slice helpers and float bit fidelity" {
+    let buf: [u8; 64] = [0u8; 64]
+    put_u16_le(mut buf, 1u64, 0xBEEFu16)
+    assert buf[1] == 0xEFu8 && buf[2] == 0xBEu8
+    assert get_u16_le(buf, 1u64) == 0xBEEFu16
+
+    put_u32_le(mut buf, 3u64, FRAME_MAGIC)
+    assert buf[3] == 0x31u8 && buf[4] == 0x57u8 && buf[5] == 0x52u8 && buf[6] == 0x4Du8
+    assert get_u32_le(buf, 3u64) == FRAME_MAGIC
+
+    put_u64_le(mut buf, 7u64, 0x0123456789ABCDEFu64)
+    assert buf[7] == 0xEFu8 && buf[14] == 0x01u8
+    assert get_u64_le(buf, 7u64) == 0x0123456789ABCDEFu64
+
+    put_i32_le(mut buf, 16u64, -1i32)
+    assert get_u32_le(buf, 16u64) == 0xFFFFFFFFu32
+    assert get_i32_le(buf, 16u64) == -1i32
+    put_i32_le(mut buf, 20u64, -2147483648i32)
+    assert get_i32_le(buf, 20u64) == -2147483648i32
+
+    put_i64_le(mut buf, 24u64, -42i64)
+    assert get_i64_le(buf, 24u64) == -42i64
+    put_i64_le(mut buf, 32u64, std.i64.MIN)
+    assert get_i64_le(buf, 32u64) == std.i64.MIN
+
+    put_f32_le(mut buf, 40u64, 1.0f32)
+    assert get_u32_le(buf, 40u64) == 0x3F800000u32
+    assert get_f32_le(buf, 40u64) == 1.0f32
+    let nan32: f32 = std.f32.from_bits(0x7FC12345u32)
+    put_f32_le(mut buf, 44u64, nan32)
+    assert get_f32_le(buf, 44u64).to_bits() == 0x7FC12345u32
+    put_f32_le(mut buf, 44u64, -0.0f32)
+    assert get_f32_le(buf, 44u64).to_bits() == 0x80000000u32
+
+    put_f64_le(mut buf, 48u64, -3.25f64)
+    assert get_f64_le(buf, 48u64) == -3.25f64
+    let nan64: f64 = std.f64.from_bits(0x7FF80000CAFEBABEu64)
+    put_f64_le(mut buf, 56u64, nan64)
+    assert get_f64_le(buf, 56u64).to_bits() == 0x7FF80000CAFEBABEu64
+}
+
+test "checks host_frame_init defaults and dirty zeroing" {
+    let slab: Vec<u8> = Vec.filled<u8>(HOST_FRAME_BYTES + 8u64, 0xA5u8)
+    host_frame_init(mut slab.view_of_mut(), MC_1_21_1, HOST_FLAG_AGENT | HOST_FLAG_SODIUM)
+    let raw: [u8] = slab.view_of()
+    assert get_u32_le(raw, HF_MAGIC) == FRAME_MAGIC
+    assert get_u32_le(raw, HF_ABI_VERSION) == 1u32
+    assert get_u32_le(raw, HF_MC_VERSION_ID) == MC_1_21_1
+    assert get_u32_le(raw, HF_HOST_FLAGS) == (HOST_FLAG_AGENT | HOST_FLAG_SODIUM)
+    assert get_f32_le(raw, HF_OUT_FOV_SCALE) == 1.0f32
+    assert get_u64_le(raw, HF_ACTIVE_HOOKS_MASK) == 0u64
+    assert get_u32_le(raw, HF_OUT_FLAGS) == 0u32
+    assert get_u32_le(raw, HF_STATUS_LEN) == 0u32
+    assert raw[0x0FF] == 0u8
+    assert raw[0x35F] == 0u8
+    assert raw[0x364] == 0u8
+    assert raw[0xFFF] == 0u8
+    // Bytes past HOST_FRAME_BYTES must remain untouched.
+    assert raw[HOST_FRAME_BYTES] == 0xA5u8
+    assert raw[HOST_FRAME_BYTES + 7u64] == 0xA5u8
+
+    let hf: HostFrame = HostFrame { bytes: [0xFFu8; 4096] }
+    host_frame_init(mut hf.bytes, MC_26_1_2, HOST_FLAG_HEADLESS | HOST_FLAG_CORE_GL)
+    assert get_u32_le(hf.bytes, HF_MC_VERSION_ID) == MC_26_1_2
+    assert get_f32_le(hf.bytes, HF_OUT_FOV_SCALE) == 1.0f32
+}
+
+test "checks key_bitmap_set and key_bitmap_get boundaries" {
+    let hf: HostFrame = HostFrame { bytes: [0u8; 4096] }
+    host_frame_init(mut hf.bytes, MC_1_7_10, 0u32)
+    let keys: [u32; 8] = [0u32, 1u32, 63u32, 64u32, 65u32, 127u32, 256u32, 511u32]
+    for k in keys {
+        assert !key_bitmap_get(hf.bytes, k)
+        key_bitmap_set(mut hf.bytes, k, true)
+        assert key_bitmap_get(hf.bytes, k)
+    }
+    assert !key_bitmap_get(hf.bytes, 2u32)
+    assert !key_bitmap_get(hf.bytes, 510u32)
+    assert get_u64_le(hf.bytes, HF_KEY_BITMAP) == (1u64 | 2u64 | (1u64 << 63u64))
+    assert get_u64_le(hf.bytes, HF_KEY_BITMAP + 56u64) == (1u64 << 63u64)
+    key_bitmap_set(mut hf.bytes, 63u32, false)
+    assert !key_bitmap_get(hf.bytes, 63u32)
+    assert key_bitmap_get(hf.bytes, 0u32)
+    assert key_bitmap_get(hf.bytes, 1u32)
+    assert key_bitmap_get(hf.bytes, 64u32)
+    // Out-of-range keys are ignored without touching adjacent fields.
+    key_bitmap_set(mut hf.bytes, 512u32, true)
+    key_bitmap_set(mut hf.bytes, 0xFFFFFFFFu32, true)
+    assert !key_bitmap_get(hf.bytes, 512u32)
+    assert !key_bitmap_get(hf.bytes, 0xFFFFFFFFu32)
+    assert get_i32_le(hf.bytes, HF_PLAYER_BLOCK_POS) == 0i32
+}
+
+test "checks host_status_write and host_status_read" {
+    let hf: HostFrame = HostFrame { bytes: [0u8; 4096] }
+    host_frame_init(mut hf.bytes, MC_1_21_1, 0u32)
+    assert host_status_read(hf.bytes).len() == 0u64
+
+    let n1: u32 = host_status_write(mut hf.bytes, "marrow ready")
+    assert n1 == 12u32
+    assert std.bytes.eq(host_status_read(hf.bytes), "marrow ready")
+
+    let n2: u32 = host_status_write(mut hf.bytes, "ok")
+    assert n2 == 2u32
+    assert std.bytes.eq(host_status_read(hf.bytes), "ok")
+
+    // Exact capacity ASCII write.
+    let exact: Vec<u8> = Vec.filled<u8>(STATUS_MAX_BYTES, 'x')
+    assert host_status_write(mut hf.bytes, exact) == STATUS_MAX_BYTES.to_u32()
+    assert host_status_read(hf.bytes).len() == STATUS_MAX_BYTES
+
+    // Truncation at a 3-byte UTF-8 character boundary (0xE2 0x82 0xAC at indices 762..764).
+    let utf3: Vec<u8> = Vec.filled<u8>(765u64, 'a')
+    utf3[762] = 0xE2u8
+    utf3[763] = 0x82u8
+    utf3[764] = 0xACu8
+    assert host_status_write(mut hf.bytes, utf3) == 762u32
+    assert std.bytes.is_valid_utf8(host_status_read(hf.bytes))
+
+    // Truncation at a 2-byte UTF-8 character boundary (0xC3 0xA9 at indices 763..764).
+    let utf2: Vec<u8> = Vec.filled<u8>(765u64, 'c')
+    utf2[763] = 0xC3u8
+    utf2[764] = 0xA9u8
+    assert host_status_write(mut hf.bytes, utf2) == 763u32
+    assert std.bytes.is_valid_utf8(host_status_read(hf.bytes))
+
+    // Truncation at a 4-byte UTF-8 character boundary (0xF0 0x9F 0x98 0x80 at indices 761..764).
+    let utf4: Vec<u8> = Vec.filled<u8>(765u64, 'b')
+    utf4[761] = 0xF0u8
+    utf4[762] = 0x9Fu8
+    utf4[763] = 0x98u8
+    utf4[764] = 0x80u8
+    assert host_status_write(mut hf.bytes, utf4) == 761u32
+    assert std.bytes.is_valid_utf8(host_status_read(hf.bytes))
+
+    // Corrupted status_len is clamped to STATUS_MAX_BYTES.
+    put_u32_le(mut hf.bytes, HF_STATUS_LEN, 0xFFFFFFFFu32)
+    assert host_status_read(hf.bytes).len() == STATUS_MAX_BYTES
+
+    // Undersized slice is rejected cleanly.
+    let tiny: [u8; 16] = [0u8; 16]
+    assert host_status_write(mut tiny, "hi") == 0u32
+    assert host_status_read(tiny).len() == 0u64
+}
+
+test "checks EventRing FIFO, capacity, wrap-around, and guards" {
+    let ring: Vec<u8> = Vec.filled<u8>(EVENT_RING_BYTES, 0u8)
+    let none_ev: Option<EventRecord> = event_pop(mut ring.view_of_mut())
+    assert none_ev is .None
+
+    // Fill to exact capacity (4,080).
+    let i: u64 = 0u64
+    while i < EVENT_RING_CAP {
+        let ev: EventRecord = EventRecord {
+            kind: ((i % 9u64) + 1u64).to_u16(),
+            mods: (i & 0xFFu64).to_u16(),
+            a: -(i.to_i32()),
+            b: (i * 3u64).to_i32(),
+            c: (i * 7u64).to_u32()
+        }
+        assert event_push(mut ring.view_of_mut(), ev)
+        i += 1u64
+    }
+    // 4,081st push fails without overwriting.
+    let extra: EventRecord = EventRecord { kind: EV_KEY, mods: 0u16, a: 99i32, b: 1i32, c: 2u32 }
+    assert !event_push(mut ring.view_of_mut(), extra)
+    assert get_u64_le(ring.view_of(), RING_WRITE_OFF) == EVENT_RING_CAP
+
+    // Drain and verify every record.
+    let j: u64 = 0u64
+    while j < EVENT_RING_CAP {
+        let got: Option<EventRecord> = event_pop(mut ring.view_of_mut())
+        match got {
+            .Some(ev) => {
+                assert ev.kind == ((j % 9u64) + 1u64).to_u16()
+                assert ev.mods == (j & 0xFFu64).to_u16()
+                assert ev.a == -(j.to_i32())
+                assert ev.b == (j * 3u64).to_i32()
+                assert ev.c == (j * 7u64).to_u32()
+            }
+            .None => assert false
+        }
+        j += 1u64
+    }
+    assert event_pop(mut ring.view_of_mut()) is .None
+
+    // Multi-cycle wrap-around across >3 full ring capacities.
+    let k: u64 = 0u64
+    while k < 13000u64 {
+        let ev: EventRecord = EventRecord {
+            kind: EV_SCROLL,
+            mods: 1u16,
+            a: k.to_i32(),
+            b: -1i32,
+            c: k.to_u32()
+        }
+        assert event_push(mut ring.view_of_mut(), ev)
+        let popped: Option<EventRecord> = event_pop(mut ring.view_of_mut())
+        match popped {
+            .Some(got) => assert got == ev
+            .None => assert false
+        }
+        k += 1u64
+    }
+
+    // Undersized buffer and corrupted cursors.
+    let small: [u8; 256] = [0u8; 256]
+    assert !event_push(mut small, extra)
+    assert event_pop(mut small) is .None
+    put_u64_le(mut ring.view_of_mut(), RING_WRITE_OFF, 10u64)
+    put_u64_le(mut ring.view_of_mut(), RING_READ_OFF, 20u64)
+    assert !event_push(mut ring.view_of_mut(), extra)
+    assert event_pop(mut ring.view_of_mut()) is .None
+}
+
+test "checks CmdRing alignment, max payload, CMD_WRAP boundaries, and truncation" {
+    let ring: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0u8)
+    let out: Vec<u8> = Vec.filled<u8>(CMD_MAX_PAYLOAD_BYTES, 0u8)
+    assert cmd_pop_into(mut ring.view_of_mut(), mut out.view_of_mut()) is .None
+
+    // Reject spoofed CMD_WRAP and oversized payload.
+    assert !cmd_push(mut ring.view_of_mut(), CMD_WRAP, 0u16, "bad")
+    let too_big: Vec<u8> = Vec.filled<u8>(CMD_MAX_PAYLOAD_BYTES + 1u64, 1u8)
+    assert !cmd_push(mut ring.view_of_mut(), CMD_CHAT, 0u16, too_big)
+
+    // Exact max payload fills entire 65,280-byte data region.
+    let max_p: Vec<u8> = Vec.filled<u8>(CMD_MAX_PAYLOAD_BYTES, 0x5Au8)
+    max_p[0] = 0x11u8
+    max_p[CMD_MAX_PAYLOAD_BYTES - 1u64] = 0x22u8
+    assert cmd_push(mut ring.view_of_mut(), CMD_EXEC, 3u16, max_p)
+    assert !cmd_push(mut ring.view_of_mut(), CMD_CHAT, 0u16, "")
+    match cmd_pop_into(mut ring.view_of_mut(), mut out.view_of_mut()) {
+        .Some(hdr) => {
+            assert hdr.opcode == CMD_EXEC && hdr.flags == 3u16
+            assert hdr.payload_len == CMD_MAX_PAYLOAD_BYTES.to_u32()
+            assert out[0] == 0x11u8 && out[CMD_MAX_PAYLOAD_BYTES - 1u64] == 0x22u8
+        }
+        .None => assert false
+    }
+
+    // Position write_off so tail == 8 bytes exactly (65,272), with head free at r = 64.
+    let ring2: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0xEEu8)
+    put_u64_le(mut ring2.view_of_mut(), RING_WRITE_OFF, 65272u64)
+    put_u64_le(mut ring2.view_of_mut(), RING_READ_OFF, 65272u64)
+    // A 1-byte payload needs 16 bytes, exceeding tail == 8 -> emits 8-byte CMD_WRAP at 65272.
+    let one: [u8; 1] = [0x7Fu8]
+    assert cmd_push(mut ring2.view_of_mut(), CMD_CURSOR, 9u16, one)
+    assert get_u16_le(ring2.view_of(), RING_DATA_OFF + 65272u64) == CMD_WRAP
+    assert get_u32_le(ring2.view_of(), RING_DATA_OFF + 65276u64) == 0u32
+    assert get_u64_le(ring2.view_of(), RING_WRITE_OFF) == 65280u64 + 16u64
+    // Padding bytes after the 1-byte payload must be zeroed.
+    assert ring2[RING_DATA_OFF + 9u64] == 0u8
+    assert ring2[RING_DATA_OFF + 15u64] == 0u8
+    match cmd_pop_into(mut ring2.view_of_mut(), mut out.view_of_mut()) {
+        .Some(hdr) => {
+            assert hdr == CmdHeader { opcode: CMD_CURSOR, flags: 9u16, payload_len: 1u32 }
+            assert out[0] == 0x7Fu8
+        }
+        .None => assert false
+    }
+
+    // When tail == 8 and payload is empty (rec_bytes == 8), it fits WITHOUT CMD_WRAP.
+    put_u64_le(mut ring2.view_of_mut(), RING_WRITE_OFF, 65272u64)
+    put_u64_le(mut ring2.view_of_mut(), RING_READ_OFF, 65272u64)
+    assert cmd_push(mut ring2.view_of_mut(), CMD_SOUND, 5u16, "")
+    assert get_u16_le(ring2.view_of(), RING_DATA_OFF + 65272u64) == CMD_SOUND
+    assert get_u64_le(ring2.view_of(), RING_WRITE_OFF) == 65280u64
+    match cmd_pop_into(mut ring2.view_of_mut(), mut out.view_of_mut()) {
+        .Some(hdr) => assert hdr == CmdHeader { opcode: CMD_SOUND, flags: 5u16, payload_len: 0u32 }
+        .None => assert false
+    }
+
+    // Tail wrap rejection when head lacks room leaves write_off and unread data untouched.
+    put_u64_le(mut ring2.view_of_mut(), RING_WRITE_OFF, 65264u64)
+    put_u64_le(mut ring2.view_of_mut(), RING_READ_OFF, 24u64)
+    // free = 65280 - (65264 - 24) = 40; tail = 16; 24B payload needs 16 + 32 = 48 > 40.
+    let sentinel_head: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    copy_bytes(mut ring2.view_of_mut(), RING_DATA_OFF, sentinel_head, 0u64, 4u64)
+    let p24: [u8; 24] = [0x33u8; 24]
+    assert !cmd_push(mut ring2.view_of_mut(), CMD_NET_SEND, 0u16, p24)
+    assert get_u64_le(ring2.view_of(), RING_WRITE_OFF) == 65264u64
+    assert ring2[RING_DATA_OFF] == 0xDEu8
+    // Unaligned cursor is rejected cleanly without mutation.
+    put_u64_le(mut ring2.view_of_mut(), RING_WRITE_OFF, 65265u64)
+    assert !cmd_push(mut ring2.view_of_mut(), CMD_NET_SEND, 0u16, p24)
+    assert cmd_pop_into(mut ring2.view_of_mut(), mut out.view_of_mut()) is .None
+    put_u64_le(mut ring2.view_of_mut(), RING_WRITE_OFF, 65264u64)
+
+    // Exact fit: 16B payload needs 16 + 24 = 40 == free.
+    let p16: [u8; 16] = [0x44u8; 16]
+    assert cmd_push(mut ring2.view_of_mut(), CMD_NET_SEND, 1u16, p16)
+    assert get_u64_le(ring2.view_of(), RING_WRITE_OFF) == 65280u64 + 24u64
+
+    // Short payload_out truncates copy, reports true length, and does not stall the ring.
+    let ring3: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0u8)
+    assert cmd_push(mut ring3.view_of_mut(), CMD_CHAT, 0u16, "hello world")
+    assert cmd_push(mut ring3.view_of_mut(), CMD_CHAT, 1u16, "next")
+    let tiny_out: [u8; 5] = [0u8; 5]
+    match cmd_pop_into(mut ring3.view_of_mut(), mut tiny_out) {
+        .Some(hdr) => {
+            assert hdr.payload_len == 11u32
+            assert std.bytes.eq(tiny_out, "hello")
+        }
+        .None => assert false
+    }
+    match cmd_pop_into(mut ring3.view_of_mut(), mut tiny_out) {
+        .Some(hdr) => {
+            assert hdr.payload_len == 4u32 && hdr.flags == 1u16
+            assert std.bytes.eq(tiny_out[0..4], "next")
+        }
+        .None => assert false
+    }
+}
+
+test "checks PacketArena c2s/s2c halves, explicit wrap, and tail==8 implicit wrap" {
+    let arena: Vec<u8> = Vec.filled<u8>(PACKET_ARENA_BYTES, 0u8)
+    let out: Vec<u8> = Vec.filled<u8>(PACKET_MAX_PAYLOAD_BYTES, 0u8)
+    let all_ones: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+    // Push into s2c sentinel and confirm c2s isolation.
+    assert packet_push(mut arena.slice_mut(PACKET_S2C_OFF, PACKET_ARENA_BYTES), all_ones, 0xFFFFFFFFu32, "server-msg")
+    assert packet_pop_into(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), mut out.view_of_mut()) is .None
+    assert packet_push(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), 0u64, 0u32, "client-msg")
+    match packet_pop_into(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), mut out.view_of_mut()) {
+        .Some((h, s, n)) => {
+            assert h == 0u64 && s == 0u32 && n == 10u32
+            assert std.bytes.eq(out[0..10], "client-msg")
+        }
+        .None => assert false
+    }
+
+    // Position c2s at w_pos = 130808 (tail == 8) to exercise implicit 8-byte tail wrap.
+    let target: u64 = PACKET_RING_DATA_BYTES - 8u64
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_WRITE_OFF, target)
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_READ_OFF, target)
+    assert packet_push(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), all_ones, 7u32, "wrap8")
+    assert get_u64_le(arena.view_of(), PACKET_C2S_OFF + RING_DATA_OFF + target) == 0u64
+    assert get_u64_le(arena.view_of(), PACKET_C2S_OFF + RING_WRITE_OFF) == PACKET_RING_DATA_BYTES + 24u64
+    match packet_pop_into(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), mut out.view_of_mut()) {
+        .Some((h, s, n)) => {
+            assert h == all_ones && s == 7u32 && n == 5u32
+            assert std.bytes.eq(out[0..5], "wrap8")
+        }
+        .None => assert false
+    }
+
+    // Exact-fit 0-byte packet at tail == 16 does NOT wrap.
+    let target16: u64 = PACKET_RING_DATA_BYTES - 16u64
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_WRITE_OFF, target16)
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_READ_OFF, target16)
+    assert packet_push(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), 0x55u64, 1u32, "")
+    assert get_u32_le(arena.view_of(), PACKET_C2S_OFF + RING_DATA_OFF + target16 + 12u64) == 0u32
+    assert get_u64_le(arena.view_of(), PACKET_C2S_OFF + RING_WRITE_OFF) == PACKET_RING_DATA_BYTES
+    match packet_pop_into(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), mut out.view_of_mut()) {
+        .Some((h, s, n)) => assert h == 0x55u64 && s == 1u32 && n == 0u32
+        .None => assert false
+    }
+
+    // Explicit PACKET_WRAP_LEN when tail == 16 and payload needs 24 bytes.
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_WRITE_OFF, target16)
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_READ_OFF, target16)
+    assert packet_push(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), 0x1234u64, 42u32, "wrap16!")
+    assert get_u32_le(arena.view_of(), PACKET_C2S_OFF + RING_DATA_OFF + target16 + 12u64) == PACKET_WRAP_LEN
+    match packet_pop_into(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), mut out.view_of_mut()) {
+        .Some((h, s, n)) => {
+            assert h == 0x1234u64 && s == 42u32 && n == 7u32
+            assert std.bytes.eq(out[0..7], "wrap16!")
+        }
+        .None => assert false
+    }
+
+    // Wrap rejection when head lacks space.
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_WRITE_OFF, target)
+    put_u64_le(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), RING_READ_OFF, 16u64)
+    // free = 24; tail = 8; 1-byte payload needs 8 + 24 = 32 > 24.
+    assert !packet_push(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), 9u64, 1u32, "x")
+    // 0-byte payload needs 8 + 16 = 24 == free (exact fit).
+    assert packet_push(mut arena.slice_mut(PACKET_C2S_OFF, PACKET_HALF_BYTES), 9u64, 1u32, "")
+    assert get_u64_le(arena.view_of(), PACKET_C2S_OFF + RING_WRITE_OFF) == PACKET_RING_DATA_BYTES + 16u64
+
+    // Verify s2c half was completely untouched by c2s wrap writes.
+    match packet_pop_into(mut arena.slice_mut(PACKET_S2C_OFF, PACKET_ARENA_BYTES), mut out.view_of_mut()) {
+        .Some((h, s, n)) => {
+            assert h == all_ones && s == 0xFFFFFFFFu32 && n == 10u32
+            assert std.bytes.eq(out[0..10], "server-msg")
+        }
+        .None => assert false
+    }
+
+    // Max payload, oversized rejection, short output truncation, and undersized buffer.
+    let half: Vec<u8> = Vec.filled<u8>(PACKET_HALF_BYTES, 0u8)
+    let big: Vec<u8> = Vec.filled<u8>(PACKET_MAX_PAYLOAD_BYTES + 1u64, 2u8)
+    assert !packet_push(mut half.view_of_mut(), 1u64, 1u32, big)
+    let exact: Vec<u8> = Vec.filled<u8>(PACKET_MAX_PAYLOAD_BYTES, 0xABu8)
+    assert packet_push(mut half.view_of_mut(), 55u64, 3u32, exact)
+    let short_out: [u8; 4] = [0u8; 4]
+    match packet_pop_into(mut half.view_of_mut(), mut short_out) {
+        .Some((h, s, n)) => {
+            assert h == 55u64 && s == 3u32 && n == PACKET_MAX_PAYLOAD_BYTES.to_u32()
+            assert short_out[0] == 0xABu8 && short_out[3] == 0xABu8
+        }
+        .None => assert false
+    }
+    let tiny: [u8; 256] = [0u8; 256]
+    assert !packet_push(mut tiny, 1u64, 1u32, "a")
+    assert packet_pop_into(mut tiny, mut short_out) is .None
+}
+
+test "checks sustained multi-lap CmdRing and PacketArena wrap-around" {
+    let cmd_ring: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0u8)
+    let pkt_ring: Vec<u8> = Vec.filled<u8>(PACKET_HALF_BYTES, 0u8)
+    let payload_buf: [u8; 64] = [0u8; 64]
+    let out_buf: [u8; 64] = [0u8; 64]
+
+    let i: u64 = 0u64
+    while i < 6000u64 {
+        let sz: u64 = (i * 13u64) % 61u64
+        let tag: u8 = (i & 0xFFu64).to_u8()
+        let p: u64 = 0u64
+        while p < sz {
+            payload_buf[p] = tag ^ p.to_u8()
+            p += 1u64
+        }
+        assert cmd_push(mut cmd_ring.view_of_mut(), CMD_SET_BLOCK, sz.to_u16(), payload_buf[0..sz])
+        match cmd_pop_into(mut cmd_ring.view_of_mut(), mut out_buf) {
+            .Some(hdr) => {
+                assert hdr.opcode == CMD_SET_BLOCK && hdr.payload_len == sz.to_u32()
+                if sz > 0u64 {
+                    assert out_buf[0] == tag && out_buf[sz - 1u64] == (tag ^ (sz - 1u64).to_u8())
+                }
+            }
+            .None => assert false
+        }
+        assert packet_push(mut pkt_ring.view_of_mut(), (i * 0x9E3779B9u64 + 1u64), i.to_u32(), payload_buf[0..sz])
+        match packet_pop_into(mut pkt_ring.view_of_mut(), mut out_buf) {
+            .Some((h, s, n)) => {
+                assert h == (i * 0x9E3779B9u64 + 1u64)
+                assert s == i.to_u32() && n == sz.to_u32()
+                if sz > 0u64 {
+                    assert out_buf[0] == tag
+                }
+            }
+            .None => assert false
+        }
+        i += 1u64
+    }
+    assert get_u64_le(cmd_ring.view_of(), RING_WRITE_OFF) > CMD_RING_DATA_BYTES * 2u64
+    assert get_u64_le(pkt_ring.view_of(), RING_WRITE_OFF) > PACKET_RING_DATA_BYTES * 2u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_codec_check(
+    mut frame: [u8],
+    mut ev_ring: [u8],
+    mut cmd_ring: [u8],
+    mut pkt_ring: [u8],
+    mut out: [u8]
+) -> bool {
+    host_frame_init(mut frame, MC_26_1_2, HOST_FLAG_AGENT)
+    put_i64_le(mut frame, HF_WORLD_TIME_TICKS, -12345i64)
+    put_f64_le(mut frame, HF_CAM_POS, 128.5f64)
+    key_bitmap_set(mut frame, 300u32, true)
+    if !key_bitmap_get(frame, 300u32) {
+        return false
+    }
+    let _sn: u32 = host_status_write(mut frame, "zero-alloc-status-message-longer-than-23-bytes")
+    if host_status_read(frame).len() != 46u64 {
+        return false
+    }
+
+    let ev: EventRecord = EventRecord { kind: EV_KEY, mods: 2u16, a: 87i32, b: 1i32, c: 17u32 }
+    if !event_push(mut ev_ring, ev) {
+        return false
+    }
+    let ev_ok: bool = match event_pop(mut ev_ring) {
+        .Some(got) => got == ev
+        .None => false
+    }
+    if !ev_ok {
+        return false
+    }
+
+    // Exercise CmdRing both normal and across wrap boundary.
+    if !cmd_push(mut cmd_ring, CMD_CHAT, 0u16, "ping") {
+        return false
+    }
+    let c1_ok: bool = match cmd_pop_into(mut cmd_ring, mut out) {
+        .Some(hdr) => hdr.opcode == CMD_CHAT && hdr.payload_len == 4u32
+        .None => false
+    }
+    if !c1_ok {
+        return false
+    }
+    put_u64_le(mut cmd_ring, RING_WRITE_OFF, CMD_RING_DATA_BYTES - 8u64)
+    put_u64_le(mut cmd_ring, RING_READ_OFF, CMD_RING_DATA_BYTES - 8u64)
+    if !cmd_push(mut cmd_ring, CMD_EXEC, 1u16, "wrap-cmd") {
+        return false
+    }
+    let c2_ok: bool = match cmd_pop_into(mut cmd_ring, mut out) {
+        .Some(hdr) => hdr.opcode == CMD_EXEC && hdr.payload_len == 8u32
+        .None => false
+    }
+    if !c2_ok {
+        return false
+    }
+
+    // Exercise PacketArena both normal and across implicit tail==8 wrap boundary.
+    if !packet_push(mut pkt_ring, 0xCAFEu64, 3u32, "pkt") {
+        return false
+    }
+    let p1_ok: bool = match packet_pop_into(mut pkt_ring, mut out) {
+        .Some((h, s, n)) => h == 0xCAFEu64 && s == 3u32 && n == 3u32
+        .None => false
+    }
+    if !p1_ok {
+        return false
+    }
+    put_u64_le(mut pkt_ring, RING_WRITE_OFF, PACKET_RING_DATA_BYTES - 8u64)
+    put_u64_le(mut pkt_ring, RING_READ_OFF, PACKET_RING_DATA_BYTES - 8u64)
+    if !packet_push(mut pkt_ring, 0xBEEFu64, 4u32, "wrap-pkt") {
+        return false
+    }
+    match packet_pop_into(mut pkt_ring, mut out) {
+        .Some((h, s, n)) => h == 0xBEEFu64 && s == 4u32 && n == 8u32
+        .None => false
+    }
+}
+
+test "checks zero heap allocations across all ring and frame codecs" {
+    let frame: Vec<u8> = Vec.filled<u8>(HOST_FRAME_BYTES, 0u8)
+    let ev_ring: Vec<u8> = Vec.filled<u8>(EVENT_RING_BYTES, 0u8)
+    let cmd_ring: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0u8)
+    let pkt_ring: Vec<u8> = Vec.filled<u8>(PACKET_HALF_BYTES, 0u8)
+    let out: [u8; 64] = [0u8; 64]
+    assert zero_alloc_codec_check(
+        mut frame.view_of_mut(),
+        mut ev_ring.view_of_mut(),
+        mut cmd_ring.view_of_mut(),
+        mut pkt_ring.view_of_mut(),
+        mut out
+    )
+}

@@ -1,0 +1,448 @@
+namespace cli
+
+// Native Marrow CLI entrypoint (`marrow` / `marrow.exe`).
+
+/// Entry point providing the seven standard OS services plus `sys.SysC`.
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemStdio,
+        std.sys.SystemFs,
+        std.sys.SystemEnv,
+        std.sys.SystemClock,
+        std.sys.SystemProcess,
+        std.sys.SystemNet,
+        std.sys.SystemRandom,
+        sys.SysC,
+    } {
+        run_cli()
+    }
+}
+
+priv fn print_usage() needs { std.sys.Stdio } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("marrow ")
+    b.push_str(CLI_VERSION)
+    b.push_str(" — native Minecraft mod loader & agent CLI\n\n")
+    b.push_str("usage: marrow <command> [options]\n\n")
+    b.push_str("commands:\n")
+    b.push_str("  new <mod-id> [--dir <p>] [--ui|--gpu|--sim]   scaffold a starter Blood mod\n")
+    b.push_str("  check [workspace-root] [--blood] [--json]     verify strict Tier(dep) < Tier(pkg) DAG\n")
+    b.push_str("  test [mod-dir] [args...]                      run `blood test` with isolated --db\n")
+    b.push_str("  build <mod-dir> [--dev|--release] [-o <out>]  build hot-reloadable --cdylib mod\n")
+    b.push_str("  fuse <mods-dir> -o <out.clot> [opts]          pack manifests + assets into .clot\n")
+    b.push_str("  inspect <file.clot> [--json]                  mmap, verify BLAKE3-256, print sections/mods\n")
+    b.push_str("  dev <mod-dir> [--game-dir <d>] [--slot 0]     watch, rebuild, and hot-reload via /act\n")
+    b.push_str("  install --prism <1.7.10|1.21.1|26.1.2>        write PrismLauncher agent patch safely\n")
+    b.push_str("  drive <state|tree|act|wait|shot|bench|logs>   control a running --agent instance\n")
+    b.push_str("  mcp [--game-dir <dir>]                        JSON-RPC 2.0 stdio MCP server (7 tools)\n")
+    b.push_str("  skill                                         print self-contained SKILL.md for agents\n")
+    b.push_str("  bench [--mods 200] [--nodes 10000] [--json]   run native fuse/mmap/SoA/trigram benchmark\n")
+    b.push_str("  audit-legacy <mods-dir> [--json]              pure-Blood ZIP Central Directory JAR audit\n\n")
+    b.push_str("flags: -V, --version, -h, --help\n")
+    out_bytes(b.view_of())
+}
+
+priv fn run_cli() -> u8 needs {
+    std.sys.Stdio,
+    std.sys.Fs,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Process,
+    std.sys.Net,
+    std.sys.Random,
+    sys.SysC,
+} {
+    let args: Vec<str> = std.os.args()
+    if args.len() == 0u64 {
+        print_usage()
+        return 0u8
+    }
+    let cmd: str = args[0u64].clone()
+    if cmd == "--version" || cmd == "-V" || cmd == "version" {
+        out_line("marrow ${CLI_VERSION}")
+        return 0u8
+    }
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_usage()
+        return 0u8
+    }
+    if cmd == "new" {
+        return cmd_new(args)
+    } else if cmd == "check" {
+        return cmd_check(args)
+    } else if cmd == "test" {
+        return cmd_test(args)
+    } else if cmd == "build" {
+        return cmd_build(args)
+    } else if cmd == "fuse" {
+        return cmd_fuse(args)
+    } else if cmd == "inspect" {
+        return cmd_inspect(args)
+    } else if cmd == "dev" {
+        return cmd_dev(args)
+    } else if cmd == "install" {
+        return cmd_install(args)
+    } else if cmd == "drive" {
+        return cmd_drive(args)
+    } else if cmd == "mcp" {
+        return cmd_mcp(args)
+    } else if cmd == "skill" {
+        return cmd_skill()
+    } else if cmd == "bench" {
+        return cmd_bench(args)
+    } else if cmd == "audit-legacy" {
+        return cmd_audit_legacy(args)
+    }
+    err_line("error: unknown command '${cmd}' (run `marrow --help`)")
+    2u8
+}
+
+// ---------------------------------------------------------------------------
+// Inline unit tests
+// ---------------------------------------------------------------------------
+
+test "cli_new_generation_and_progressive_disclosure" {
+    let pkg: str = gen_new_package("hello_world", false)
+    assert pkg.contains("name: \"hello_world\"")
+    assert pkg.contains("caps: []")
+    assert pkg.contains("name: \"marrow\"")
+    assert !pkg.contains("name: \"sim\"")
+
+    let pkg_sim: str = gen_new_package("factory", true)
+    assert pkg_sim.contains("name: \"sim\"")
+
+    let man_src: str = gen_new_manifest("hello-world", false, false, false)
+    let parsed: manifest.ModManifest = try {
+        manifest.parse_manifest(man_src)?
+    } catch {
+        _ => {
+            assert false
+            manifest.ModManifest {
+                id: "", name: "", version: "", side: manifest.Side.Client,
+                mc: [], caps_mask: 0u64, hooks_mask: 0u64, deps: [],
+            }
+        },
+    }
+    assert parsed.id == "hello-world"
+    assert parsed.caps_mask == 0u64
+    assert parsed.hooks_mask == manifest.HOOK_CLIENT_TICK
+
+    let lib_min: str = gen_new_lib("hello_world", false, false, false)
+    assert lib_min.contains("needs { marrow.Host }")
+    assert !lib_min.contains("marrow.Ui")
+    assert !lib_min.contains("marrow.Gpu")
+    assert !lib_min.contains("marrow.Sim")
+    let line_count: u64 = std.text.count(lib_min, "\n")
+    assert line_count == 12u64
+
+    let lib_full: str = gen_new_lib("full_mod", true, true, true)
+    assert lib_full.contains("marrow.Ui")
+    assert lib_full.contains("marrow.Gpu")
+    assert lib_full.contains("marrow.Sim")
+
+    let tst: str = gen_new_tests("hello_world", false, false, false)
+    assert tst.contains("@budget(max_heap_allocs: 0)")
+    assert tst.contains("marrow.SimHost(s)")
+}
+
+test "cli_parse_control_json" {
+    let ok: Option<ControlInfo> = parse_control_json("{\"port\": 48123, \"token\": \"deadbeef0123\", \"pid\": 99}")
+    assert ok is .Some(_)
+    match ok {
+        .Some(ci) => {
+            assert ci.port == 48123u32
+            assert ci.token == "deadbeef0123"
+        },
+        .None => assert false,
+    }
+    assert parse_control_json("{\"port\": 0, \"token\": \"abc\"}") is .None
+    assert parse_control_json("{\"port\": 70000, \"token\": \"abc\"}") is .None
+    assert parse_control_json("{\"port\": 8080, \"token\": \"\"}") is .None
+    assert parse_control_json("{not valid json") is .None
+}
+
+test "cli_mcp_protocol_framing" {
+    let init_req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}"
+    match mcp_handle_protocol(init_req) {
+        .Some(.Some(resp)) => {
+            assert resp.contains("\"jsonrpc\":\"2.0\"")
+            assert resp.contains("\"id\":1")
+            assert resp.contains("\"name\":\"marrow\"")
+            assert resp.contains("\"tools\":{}")
+        },
+        _ => assert false,
+    }
+
+    // Notifications must emit no response.
+    let notif: str = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    match mcp_handle_protocol(notif) {
+        .Some(.None) => (),
+        _ => assert false,
+    }
+
+    // tools/list returns all 7 tools with string ID echoed verbatim.
+    let list_req: str = "{\"jsonrpc\":\"2.0\",\"id\":\"req-2\",\"method\":\"tools/list\"}"
+    match mcp_handle_protocol(list_req) {
+        .Some(.Some(resp)) => {
+            assert resp.contains("\"id\":\"req-2\"")
+            assert resp.contains("\"mc_state\"")
+            assert resp.contains("\"mc_tree\"")
+            assert resp.contains("\"mc_act\"")
+            assert resp.contains("\"mc_wait\"")
+            assert resp.contains("\"mc_bench\"")
+            assert resp.contains("\"mc_logs\"")
+            assert resp.contains("\"mc_screenshot\"")
+        },
+        _ => assert false,
+    }
+
+    // Unknown method returns -32601; bad JSON returns -32700.
+    match mcp_handle_protocol("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}") {
+        .Some(.Some(resp)) => assert resp.contains("-32601"),
+        _ => assert false,
+    }
+    match mcp_handle_protocol("{broken") {
+        .Some(.Some(resp)) => assert resp.contains("-32700"),
+        _ => assert false,
+    }
+}
+
+test "cli_dag_check_repo_tier_table" {
+    let names: Vec<str> = [
+        "bshader_core", "wire", "pack", "manifest", "math", "image", "sim",
+        "marrow", "sys",
+        "gpu", "ui", "agent",
+        "runtime", "cli",
+        "bloodstream", "vitals", "optic", "probe", "siphon",
+    ]
+    let tiers: [u32; 19] = [
+        0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+        1u32, 1u32,
+        2u32, 2u32, 2u32,
+        3u32, 3u32,
+        4u32, 4u32, 4u32, 4u32, 4u32,
+    ]
+    // Verify canonical tier lookup matches the table.
+    let i: u64 = 0u64
+    while i < names.len() {
+        let got: Option<u32> = package_tier(names[i], false)
+        assert got == .Some(tiers[i])
+        i += 1u64
+    }
+    // Valid strictly-downward edges matching the workspace contract.
+    let edges: Vec<(u32, u32)> = [
+        (7u32, 1u32), (7u32, 6u32),
+        (13u32, 2u32), (13u32, 3u32), (13u32, 6u32), (13u32, 8u32),
+        (12u32, 7u32), (12u32, 8u32), (12u32, 9u32), (12u32, 10u32), (12u32, 11u32),
+        (14u32, 0u32), (14u32, 7u32), (18u32, 6u32), (18u32, 7u32),
+    ]
+    assert manifest.check_package_dag(names, tiers, edges)
+
+    // Injecting an upward edge (wire -> cli) must be rejected with that exact edge.
+    edges.push((1u32, 13u32))
+    assert !manifest.check_package_dag(names, tiers, edges)
+    assert manifest.find_dag_violation(names, tiers, edges) == .Some((1u32, 13u32))
+
+    // Verify package.blood parser extracts name and deps while ignoring nested ffi block.
+    let sample_pkg: str = "Package {\n    name: \"cli\"\n    ffi: Ffi { symbols: [\"x\"] }\n    deps: [\n        Dep { name: \"pack\", caps: [] },\n        Dep { name: \"sys\", allow_ffi: true, caps: [] },\n    ]\n}\n"
+    let parsed: ParsedPkg = parse_package_blood(sample_pkg)
+    assert parsed.name == "cli"
+    assert parsed.deps.len() == 2u64
+    assert parsed.deps[0u64] == "pack"
+    assert parsed.deps[1u64] == "sys"
+}
+
+test "cli_zip_eocd_parser_synthetic" {
+    // Build a minimal valid 3-entry ZIP Central Directory + EOCD in memory.
+    let z: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cd_off: u32 = 0u32
+
+    // Entry 1: "a/Main.class" (comp=10, uncomp=25)
+    let e1: str = "a/Main.class"
+    z.push_u32_le(0x02014B50u32)
+    z.push_u16_le(20u16)
+    z.push_u16_le(20u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(8u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u32_le(0u32)
+    z.push_u32_le(10u32)
+    z.push_u32_le(25u32)
+    z.push_u16_le(e1.len().to_u16())
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u32_le(0u32)
+    z.push_u32_le(0u32)
+    z.push_str(e1)
+
+    // Entry 2: "foo.mixins.json" (comp=30, uncomp=80)
+    let e2: str = "foo.mixins.json"
+    z.push_u32_le(0x02014B50u32)
+    z.push_u16_le(20u16)
+    z.push_u16_le(20u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(8u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u32_le(0u32)
+    z.push_u32_le(30u32)
+    z.push_u32_le(80u32)
+    z.push_u16_le(e2.len().to_u16())
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u32_le(0u32)
+    z.push_u32_le(0u32)
+    z.push_str(e2)
+
+    // Entry 3: "assets/icon.png" (comp=50, uncomp=50)
+    let e3: str = "assets/icon.png"
+    z.push_u32_le(0x02014B50u32)
+    z.push_u16_le(20u16)
+    z.push_u16_le(20u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u32_le(0u32)
+    z.push_u32_le(50u32)
+    z.push_u32_le(50u32)
+    z.push_u16_le(e3.len().to_u16())
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u32_le(0u32)
+    z.push_u32_le(0u32)
+    z.push_str(e3)
+
+    let cd_size: u32 = z.len().to_u32()
+    // EOCD (22 bytes)
+    z.push_u32_le(0x06054B50u32)
+    z.push_u16_le(0u16)
+    z.push_u16_le(0u16)
+    z.push_u16_le(3u16)
+    z.push_u16_le(3u16)
+    z.push_u32_le(cd_size)
+    z.push_u32_le(cd_off)
+    z.push_u16_le(0u16)
+
+    match parse_zip_cd(z.view_of()) {
+        .Some(a) => {
+            assert a.entries == 3u64
+            assert a.compressed_bytes == 90u64
+            assert a.uncompressed_bytes == 155u64
+            assert a.class_files == 1u64
+            assert a.json_files == 1u64
+            assert a.mixin_configs == 1u64
+            assert a.png_files == 1u64
+        },
+        .None => assert false,
+    }
+    assert parse_zip_cd("not a zip") is .None
+}
+
+test "cli_base64_prism_and_skill" {
+    assert base64_encode("") == ""
+    assert base64_encode("f") == "Zg=="
+    assert base64_encode("fo") == "Zm8="
+    assert base64_encode("foo") == "Zm9v"
+    assert base64_encode("foobar") == "Zm9vYmFy"
+
+    let patch: str = gen_prism_patch_json("26.1.2", "C:/marrow/agent.jar", "C:/marrow/marrow.dll")
+    assert patch.contains("--enable-native-access=ALL-UNNAMED")
+    assert patch.contains("-javaagent:C:/marrow/agent.jar")
+    assert patch.contains("-Dmarrow.native=C:/marrow/marrow.dll")
+
+    let fresh: str = merge_mmc_pack_json("", "1.21.1")
+    assert fresh.contains("\"com.marrow.agent\"")
+    assert fresh.contains("\"1.21.1\"")
+    // Merging into an already-patched mmc-pack.json must be a no-op.
+    assert merge_mmc_pack_json(fresh, "1.21.1") == fresh
+
+    let sk: str = skill_markdown()
+    let sk_lines: u64 = std.text.count(sk, "\n")
+    assert sk_lines > 40u64 && sk_lines < 160u64
+    assert sk.contains("marrow.Host")
+    assert sk.contains("SimHost")
+    assert sk.contains("mc_screenshot")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zip_cd_zero_alloc_check(raw: [u8]) -> u64 {
+    match parse_zip_cd(raw) {
+        .Some(a) => a.entries + a.class_files + a.mixin_configs,
+        .None => 0u64,
+    }
+}
+
+test "cli_parsers_edge_cases_and_zero_alloc" {
+    // Empty valid ZIP (0 entries, 4-byte trailing comment) parses with 0 heap allocations.
+    let empty_zip: [u8; 26] = [
+        0x50u8, 0x4Bu8, 0x05u8, 0x06u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        4u8, 0u8,
+        't', 'e', 's', 't',
+    ]
+    assert parse_zip_cd(empty_zip) is .Some(_)
+    assert zip_cd_zero_alloc_check(empty_zip) == 0u64
+
+    // Corrupt comment length or out-of-bounds cd_off returns .None.
+    let bad_zip: [u8; 22] = [
+        0x50u8, 0x4Bu8, 0x05u8, 0x06u8,
+        0u8, 0u8, 0u8, 0u8,
+        1u8, 0u8, 1u8, 0u8,
+        99u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8,
+    ]
+    assert parse_zip_cd(bad_zip) is .None
+
+    // Refmap JSON files must not be double-counted as mixin configs.
+    let rname: [u8] = "foo.refmap.json"
+    let mname: [u8] = "mixins.foo.json"
+    assert contains_ci(rname, "refmap")
+    assert contains_ci(mname, "mixin") && !contains_ci(mname, "refmap")
+
+    // Merge com.marrow.agent into an existing multi-component PrismLauncher mmc-pack.json.
+    let existing: str = "{\n    \"components\": [\n        {\n            \"uid\": \"net.minecraft\",\n            \"version\": \"1.21.1\"\n        }\n    ],\n    \"formatVersion\": 1\n}\n"
+    let merged: str = merge_mmc_pack_json(existing, "1.21.1")
+    assert merged.contains("\"net.minecraft\"")
+    assert merged.contains("\"com.marrow.agent\"")
+    let mc: std.json.Cursor = std.json.Cursor.new(merged)
+    let valid_json: bool = try {
+        let _r: [u8] = mc.raw()?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    assert valid_json
+    assert merge_mmc_pack_json(merged, "1.21.1") == merged
+
+    // Action shorthands and HTTP response parsing edge cases.
+    let click_args: Vec<str> = ["click", "btn_ok"]
+    match build_act_payload(click_args) {
+        .Ok { value } => assert value == "{\"type\":\"click\",\"id\":\"btn_ok\"}",
+        .Err { .. } => assert false,
+    }
+    let reload_args: Vec<str> = ["reload", "2", "C:\\dev\\m.dll"]
+    match build_act_payload(reload_args) {
+        .Ok { value } => assert value.contains("\"slot\":2") && value.contains("m.dll"),
+        .Err { .. } => assert false,
+    }
+    assert parse_http_status("HTTP/1.1 200 OK") == 200u32
+    assert parse_http_status("HTTP/1.1 403 Forbidden") == 403u32
+    assert parse_http_status("garbage") == 0u32
+
+    // MCP text wrapping prefixes untrusted mod data warning.
+    let wrapped: str = mcp_tool_text_result("{\"fps\":120}", false, true)
+    assert wrapped.contains("<untrusted_mod_data>")
+    assert wrapped.contains("</untrusted_mod_data>")
+}

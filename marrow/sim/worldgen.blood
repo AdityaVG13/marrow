@@ -1,0 +1,376 @@
+namespace sim
+
+/// Biome ID for temperate rolling plains.
+pub const BIOME_PLAINS: u16 = 0u16
+/// Biome ID for elevated crimson highlands.
+pub const BIOME_CRIMSON_HIGHLANDS: u16 = 1u16
+/// Biome ID for steep volcanic basalt ridges.
+pub const BIOME_BASALT_RIDGE: u16 = 2u16
+/// Biome ID for low, humid ichor marshes.
+pub const BIOME_ICHOR_MARSH: u16 = 3u16
+/// Biome ID for cold high-altitude snow peaks.
+pub const BIOME_SNOW_PEAK: u16 = 4u16
+/// Biome ID for low-lying ocean basins.
+pub const BIOME_OCEAN_BASIN: u16 = 5u16
+
+/// Ore ID indicating no ore vein at the queried block.
+pub const ORE_NONE: u16 = 0u16
+/// Ore ID for deep bloodstone veins.
+pub const ORE_BLOODSTONE: u16 = 1u16
+/// Ore ID for mid-deep ichor crystal veins.
+pub const ORE_ICHOR_CRYSTAL: u16 = 2u16
+/// Ore ID for wide-band marrow iron veins.
+pub const ORE_MARROW_IRON: u16 = 3u16
+
+priv const F2: f32 = 0.366025403f32
+priv const G2: f32 = 0.211324865f32
+priv const F3: f32 = 0.333333343f32
+priv const G3: f32 = 0.166666672f32
+
+/// Deterministic 64-bit SplitMix64 mixing hash with full-word avalanche.
+@overflow(wrap)
+pub fn hash_u64(x: u64) -> u64 {
+    let z: u64 = x + 0x9E3779B97F4A7C15u64
+    let z2: u64 = (z ^ (z >> 30u64)) * 0xBF58476D1CE4E5B9u64
+    let z3: u64 = (z2 ^ (z2 >> 27u64)) * 0x94D049BB133111EBu64
+    z3 ^ (z3 >> 31u64)
+}
+
+priv fn mix_seed(seed: u64, salt: u64) -> u64 {
+    hash_u64(seed ^ salt)
+}
+
+@overflow(wrap)
+priv fn mix_octave(seed: u64, octave: u32) -> u64 {
+    hash_u64(seed ^ ((octave.to_u64() + 1u64) * 0x9E3779B97F4A7C15u64))
+}
+
+@overflow(wrap)
+priv fn hash_2d(seed: u64, ix: i32, iz: i32) -> u64 {
+    let ux: u64 = ix.to_i64().to_u64()
+    let uz: u64 = iz.to_i64().to_u64()
+    let h: u64 = seed ^ (ux * 0x9E3779B185EBCA87u64) ^ (uz * 0xC2B2AE3D27D4EB4Fu64)
+    hash_u64(h)
+}
+
+@overflow(wrap)
+priv fn hash_3d(seed: u64, ix: i32, iy: i32, iz: i32) -> u64 {
+    let ux: u64 = ix.to_i64().to_u64()
+    let uy: u64 = iy.to_i64().to_u64()
+    let uz: u64 = iz.to_i64().to_u64()
+    let h: u64 = seed
+        ^ (ux * 0x9E3779B185EBCA87u64)
+        ^ (uy * 0xC2B2AE3D27D4EB4Fu64)
+        ^ (uz * 0x165667B19E3779F9u64)
+    hash_u64(h)
+}
+
+priv fn hash_to_signed(h: u64) -> f32 {
+    let u: f32 = ((h >> 40u64) & 0xFFFFFFu64).to_f32() * (1.0f32 / 16777216.0f32)
+    u * 2.0f32 - 1.0f32
+}
+
+priv fn fade(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+priv fn lerp_f32(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+priv fn grad2(h: u64, x: f32, y: f32) -> f32 {
+    let g: u64 = h & 7u64
+    if g == 0u64 { x + y }
+    else if g == 1u64 { -x + y }
+    else if g == 2u64 { x - y }
+    else if g == 3u64 { -x - y }
+    else if g == 4u64 { x }
+    else if g == 5u64 { -x }
+    else if g == 6u64 { y }
+    else { -y }
+}
+
+priv fn grad3(h: u64, x: f32, y: f32, z: f32) -> f32 {
+    let g: u64 = h % 12u64
+    if g == 0u64 { x + y }
+    else if g == 1u64 { -x + y }
+    else if g == 2u64 { x - y }
+    else if g == 3u64 { -x - y }
+    else if g == 4u64 { x + z }
+    else if g == 5u64 { -x + z }
+    else if g == 6u64 { x - z }
+    else if g == 7u64 { -x - z }
+    else if g == 8u64 { y + z }
+    else if g == 9u64 { -y + z }
+    else if g == 10u64 { y - z }
+    else { -y - z }
+}
+
+/// Evaluates deterministic 2D quintic-interpolated value noise in `[-1.0, 1.0]`.
+pub fn value_noise_2d(seed: u64, x: f32, z: f32) -> f32 {
+    let fx: f32 = std.f32.floor(x)
+    let fz: f32 = std.f32.floor(z)
+    let ix: i32 = fx.to_i32()
+    let iz: i32 = fz.to_i32()
+    let tx: f32 = fade(x - fx)
+    let tz: f32 = fade(z - fz)
+
+    let v00: f32 = hash_to_signed(hash_2d(seed, ix, iz))
+    let v10: f32 = hash_to_signed(hash_2d(seed, ix + 1i32, iz))
+    let v01: f32 = hash_to_signed(hash_2d(seed, ix, iz + 1i32))
+    let v11: f32 = hash_to_signed(hash_2d(seed, ix + 1i32, iz + 1i32))
+
+    let nx0: f32 = lerp_f32(v00, v10, tx)
+    let nx1: f32 = lerp_f32(v01, v11, tx)
+    std.num.clamp<f32>(lerp_f32(nx0, nx1, tz), -1.0f32, 1.0f32)
+}
+
+/// Evaluates deterministic 2D simplex gradient noise in `[-1.0, 1.0]`.
+pub fn simplex_2d(seed: u64, x: f32, z: f32) -> f32 {
+    let s: f32 = (x + z) * F2
+    let i: i32 = std.f32.floor(x + s).to_i32()
+    let j: i32 = std.f32.floor(z + s).to_i32()
+    let t: f32 = (i + j).to_f32() * G2
+    let x0: f32 = x - (i.to_f32() - t)
+    let y0: f32 = z - (j.to_f32() - t)
+
+    let i1: i32 = if x0 > y0 { 1i32 } else { 0i32 }
+    let j1: i32 = if x0 > y0 { 0i32 } else { 1i32 }
+
+    let x1: f32 = x0 - i1.to_f32() + G2
+    let y1: f32 = y0 - j1.to_f32() + G2
+    let x2: f32 = x0 - 1.0f32 + 2.0f32 * G2
+    let y2: f32 = y0 - 1.0f32 + 2.0f32 * G2
+
+    let t0: f32 = 0.5f32 - x0 * x0 - y0 * y0
+    let n0: f32 = if t0 <= 0.0f32 {
+        0.0f32
+    } else {
+        let t02: f32 = t0 * t0
+        t02 * t02 * grad2(hash_2d(seed, i, j), x0, y0)
+    }
+
+    let t1: f32 = 0.5f32 - x1 * x1 - y1 * y1
+    let n1: f32 = if t1 <= 0.0f32 {
+        0.0f32
+    } else {
+        let t12: f32 = t1 * t1
+        t12 * t12 * grad2(hash_2d(seed, i + i1, j + j1), x1, y1)
+    }
+
+    let t2: f32 = 0.5f32 - x2 * x2 - y2 * y2
+    let n2: f32 = if t2 <= 0.0f32 {
+        0.0f32
+    } else {
+        let t22: f32 = t2 * t2
+        t22 * t22 * grad2(hash_2d(seed, i + 1i32, j + 1i32), x2, y2)
+    }
+
+    std.num.clamp<f32>(70.0f32 * (n0 + n1 + n2), -1.0f32, 1.0f32)
+}
+
+/// Evaluates deterministic 3D simplex gradient noise in `[-1.0, 1.0]`.
+pub fn simplex_3d(seed: u64, x: f32, y: f32, z: f32) -> f32 {
+    let s: f32 = (x + y + z) * F3
+    let i: i32 = std.f32.floor(x + s).to_i32()
+    let j: i32 = std.f32.floor(y + s).to_i32()
+    let k: i32 = std.f32.floor(z + s).to_i32()
+    let t: f32 = (i + j + k).to_f32() * G3
+    let x0: f32 = x - (i.to_f32() - t)
+    let y0: f32 = y - (j.to_f32() - t)
+    let z0: f32 = z - (k.to_f32() - t)
+
+    let i1: i32 = 0i32
+    let j1: i32 = 0i32
+    let k1: i32 = 0i32
+    let i2: i32 = 0i32
+    let j2: i32 = 0i32
+    let k2: i32 = 0i32
+    if x0 >= y0 {
+        if y0 >= z0 {
+            i1 = 1i32; j1 = 0i32; k1 = 0i32
+            i2 = 1i32; j2 = 1i32; k2 = 0i32
+        } else if x0 >= z0 {
+            i1 = 1i32; j1 = 0i32; k1 = 0i32
+            i2 = 1i32; j2 = 0i32; k2 = 1i32
+        } else {
+            i1 = 0i32; j1 = 0i32; k1 = 1i32
+            i2 = 1i32; j2 = 0i32; k2 = 1i32
+        }
+    } else {
+        if y0 < z0 {
+            i1 = 0i32; j1 = 0i32; k1 = 1i32
+            i2 = 0i32; j2 = 1i32; k2 = 1i32
+        } else if x0 < z0 {
+            i1 = 0i32; j1 = 1i32; k1 = 0i32
+            i2 = 0i32; j2 = 1i32; k2 = 1i32
+        } else {
+            i1 = 0i32; j1 = 1i32; k1 = 0i32
+            i2 = 1i32; j2 = 1i32; k2 = 0i32
+        }
+    }
+
+    let x1: f32 = x0 - i1.to_f32() + G3
+    let y1: f32 = y0 - j1.to_f32() + G3
+    let z1: f32 = z0 - k1.to_f32() + G3
+    let x2: f32 = x0 - i2.to_f32() + 2.0f32 * G3
+    let y2: f32 = y0 - j2.to_f32() + 2.0f32 * G3
+    let z2: f32 = z0 - k2.to_f32() + 2.0f32 * G3
+    let x3: f32 = x0 - 1.0f32 + 3.0f32 * G3
+    let y3: f32 = y0 - 1.0f32 + 3.0f32 * G3
+    let z3: f32 = z0 - 1.0f32 + 3.0f32 * G3
+
+    let t0: f32 = 0.6f32 - x0 * x0 - y0 * y0 - z0 * z0
+    let n0: f32 = if t0 <= 0.0f32 {
+        0.0f32
+    } else {
+        let t02: f32 = t0 * t0
+        t02 * t02 * grad3(hash_3d(seed, i, j, k), x0, y0, z0)
+    }
+
+    let t1: f32 = 0.6f32 - x1 * x1 - y1 * y1 - z1 * z1
+    let n1: f32 = if t1 <= 0.0f32 {
+        0.0f32
+    } else {
+        let t12: f32 = t1 * t1
+        t12 * t12 * grad3(hash_3d(seed, i + i1, j + j1, k + k1), x1, y1, z1)
+    }
+
+    let t2: f32 = 0.6f32 - x2 * x2 - y2 * y2 - z2 * z2
+    let n2: f32 = if t2 <= 0.0f32 {
+        0.0f32
+    } else {
+        let t22: f32 = t2 * t2
+        t22 * t22 * grad3(hash_3d(seed, i + i2, j + j2, k + k2), x2, y2, z2)
+    }
+
+    let t3: f32 = 0.6f32 - x3 * x3 - y3 * y3 - z3 * z3
+    let n3: f32 = if t3 <= 0.0f32 {
+        0.0f32
+    } else {
+        let t32: f32 = t3 * t3
+        t32 * t32 * grad3(hash_3d(seed, i + 1i32, j + 1i32, k + 1i32), x3, y3, z3)
+    }
+
+    std.num.clamp<f32>(32.0f32 * (n0 + n1 + n2 + n3), -1.0f32, 1.0f32)
+}
+
+/// Evaluates normalized 2D fractal Brownian motion (fBM) over `simplex_2d` in `[-1.0, 1.0]`.
+/// Octave counts above `12` are clamped; `0` returns `0.0`.
+pub fn fbm_2d(seed: u64, x: f32, z: f32, octaves: u32) -> f32 {
+    if octaves == 0u32 {
+        return 0.0f32
+    }
+    let count: u32 = if octaves > 12u32 { 12u32 } else { octaves }
+    let sum: f32 = 0.0f32
+    let norm: f32 = 0.0f32
+    let freq: f32 = 1.0f32
+    let amp: f32 = 1.0f32
+    let o: u32 = 0u32
+    while o < count {
+        let os: u64 = mix_octave(seed, o)
+        sum += amp * simplex_2d(os, x * freq, z * freq)
+        norm += amp
+        freq *= 2.0f32
+        amp *= 0.5f32
+        o += 1u32
+    }
+    std.num.clamp<f32>(sum / norm, -1.0f32, 1.0f32)
+}
+
+/// Evaluates surface height `y` in `48..=148` and biome ID in `0..=5` at world block `(bx, bz)`.
+///
+/// Biome IDs: `0` plains, `1` crimson_highlands, `2` basalt_ridge, `3` ichor_marsh,
+/// `4` snow_peak, `5` ocean_basin.
+pub fn eval_height_biome(seed: u64, bx: i32, bz: i32) -> (i32, u16) {
+    let fx: f32 = bx.to_f32()
+    let fz: f32 = bz.to_f32()
+
+    let cont: f32 = fbm_2d(mix_seed(seed, 0xA0761D6478BD642Fu64), fx * 0.0022f32, fz * 0.0022f32, 4u32)
+    let temp: f32 = fbm_2d(mix_seed(seed, 0xE7037ED1A0B428DBu64), fx * 0.0018f32 + 137.0f32, fz * 0.0018f32 - 89.0f32, 3u32)
+    let humid: f32 = fbm_2d(mix_seed(seed, 0x8EBC6AF09C88C6E3u64), fx * 0.0019f32 - 211.0f32, fz * 0.0019f32 + 53.0f32, 3u32)
+    let detail: f32 = fbm_2d(mix_seed(seed, 0x589965CC75374CC3u64), fx * 0.011f32, fz * 0.011f32, 3u32)
+
+    let biome: u16 = if cont < -0.18f32 {
+        BIOME_OCEAN_BASIN
+    } else if cont > 0.22f32 {
+        if temp < -0.04f32 { BIOME_SNOW_PEAK } else { BIOME_BASALT_RIDGE }
+    } else if humid > 0.16f32 && cont < 0.08f32 {
+        BIOME_ICHOR_MARSH
+    } else if temp > 0.16f32 && cont >= 0.0f32 {
+        BIOME_CRIMSON_HIGHLANDS
+    } else {
+        BIOME_PLAINS
+    }
+
+    let ridge: f32 = if cont > 0.18f32 {
+        (cont - 0.18f32) * 70.0f32 + std.f32.abs(detail) * 16.0f32
+    } else {
+        0.0f32
+    }
+    let raw_h: f32 = 80.0f32 + cont * 48.0f32 + detail * 14.0f32 + ridge
+    let y: i32 = std.f32.floor(std.num.clamp<f32>(raw_h, 48.0f32, 148.0f32) + 0.5f32).to_i32()
+    let clamped_y: i32 = if y < 48i32 { 48i32 } else if y > 148i32 { 148i32 } else { y }
+    (clamped_y, biome)
+}
+
+/// Evaluates whether an ore vein occupies block `(bx, by, bz)`.
+/// Returns `0` (none), `1` (bloodstone), `2` (ichor_crystal), or `3` (marrow_iron).
+pub fn eval_ore_vein(seed: u64, bx: i32, by: i32, bz: i32) -> u16 {
+    let fx: f32 = bx.to_f32()
+    let fy: f32 = by.to_f32()
+    let fz: f32 = bz.to_f32()
+
+    if by >= -64i32 && by <= 24i32 {
+        let v: f32 = simplex_3d(mix_seed(seed, 0x1D8E4E27C47D124Fu64), fx * 0.09f32, fy * 0.11f32, fz * 0.09f32)
+        if v > 0.52f32 {
+            return ORE_BLOODSTONE
+        }
+    }
+    if by >= -32i32 && by <= 48i32 {
+        let v: f32 = simplex_3d(
+            mix_seed(seed, 0x243F6A8885A308D3u64),
+            fx * 0.10f32 + 41.0f32,
+            fy * 0.12f32,
+            fz * 0.10f32 - 29.0f32,
+        )
+        if v > 0.50f32 {
+            return ORE_ICHOR_CRYSTAL
+        }
+    }
+    if by >= -48i32 && by <= 96i32 {
+        let v: f32 = simplex_3d(
+            mix_seed(seed, 0x13198A2E03707344u64),
+            fx * 0.08f32 - 73.0f32,
+            fy * 0.09f32,
+            fz * 0.08f32 + 61.0f32,
+        )
+        if v > 0.46f32 {
+            return ORE_MARROW_IRON
+        }
+    }
+    ORE_NONE
+}
+
+/// Fills up to 256 columns (`idx = lz * 16 + lx`) for the 16x16 chunk `(cx, cz)` with zero heap allocation.
+pub fn eval_chunk_heights(seed: u64, cx: i32, cz: i32, mut out_y: [i32], mut out_biome: [u16]) {
+    let base_x: i32 = cx * 16i32
+    let base_z: i32 = cz * 16i32
+    let lim_y: u64 = out_y.len()
+    let lim_b: u64 = out_biome.len()
+    let limit: u64 = if lim_y < lim_b { lim_y } else { lim_b }
+    let lz: i32 = 0i32
+    while lz < 16i32 {
+        let lx: i32 = 0i32
+        while lx < 16i32 {
+            let idx: u64 = (lz * 16i32 + lx).to_u64()
+            if idx < limit {
+                let (h, b): (i32, u16) = eval_height_biome(seed, base_x + lx, base_z + lz)
+                out_y[idx] = h
+                out_biome[idx] = b
+            }
+            lx += 1i32
+        }
+        lz += 1i32
+    }
+}

@@ -1,0 +1,193 @@
+namespace manifest
+
+priv fn heap_less(mods: Vec<ModManifest>, a_idx: u32, b_idx: u32) -> bool {
+    str_lt(mods[a_idx.to_u64()].id, mods[b_idx.to_u64()].id)
+}
+
+priv fn heap_push(mut heap: Vec<u32>, mods: Vec<ModManifest>, val: u32) {
+    let idx: u64 = heap.len()
+    heap.push(val)
+    while idx > 0u64 {
+        let parent: u64 = (idx - 1u64) / 2u64
+        if heap_less(mods, heap[idx], heap[parent]) {
+            let tmp: u32 = heap[parent]
+            heap[parent] = heap[idx]
+            heap[idx] = tmp
+            idx = parent
+        } else {
+            break
+        }
+    }
+}
+
+priv fn heap_pop(mut heap: Vec<u32>, mods: Vec<ModManifest>) -> Option<u32> {
+    let n: u64 = heap.len()
+    if n == 0u64 {
+        return .None
+    }
+    let top: u32 = heap[0u64]
+    let last: u32 = try {
+        heap.pop()?
+    } catch {
+        std.NotFound { .. } => return .None,
+    }
+    let rem: u64 = heap.len()
+    if rem > 0u64 {
+        heap[0u64] = last
+        let idx: u64 = 0u64
+        loop {
+            let left: u64 = idx * 2u64 + 1u64
+            let right: u64 = left + 1u64
+            let smallest: u64 = idx
+            if left < rem && heap_less(mods, heap[left], heap[smallest]) {
+                smallest = left
+            }
+            if right < rem && heap_less(mods, heap[right], heap[smallest]) {
+                smallest = right
+            }
+            if smallest == idx {
+                break
+            }
+            let tmp: u32 = heap[idx]
+            heap[idx] = heap[smallest]
+            heap[smallest] = tmp
+            idx = smallest
+        }
+    }
+    .Some(top)
+}
+
+/// Computes a deterministic lexicographic Kahn topological ordering of `mods`.
+///
+/// Dependencies always precede the mods that require them, and ties among ready
+/// mods are always broken by ascending `id` so `.clot` builds are byte-identical.
+/// Fails on duplicate mod IDs, missing dependencies, dependency cycles, or
+/// privileged host capabilities when `allow_host_caps` is `false`.
+pub fn solve_topo(mods: Vec<ModManifest>, allow_host_caps: bool) -> Vec<u32> fails { ManifestError } {
+    let n: u64 = mods.len()
+    let id_to_idx: Map<str, u32> = Map.new<str, u32>()
+
+    let i: u64 = 0u64
+    while i < n {
+        let existing: Option<u32> = id_to_idx.lookup(mods[i].id)
+        if existing.is_some() {
+            fail ManifestError.DuplicateId { mod_idx: i.to_u32() }
+        }
+        id_to_idx.insert(mods[i].id.clone(), i.to_u32())
+        i += 1u64
+    }
+
+    if !allow_host_caps {
+        let c: u64 = 0u64
+        while c < n {
+            if has_host_caps(mods[c].caps_mask) {
+                fail ManifestError.HostCapDenied { mod_idx: c.to_u32() }
+            }
+            c += 1u64
+        }
+    }
+
+    let in_degree: Vec<u32> = Vec.filled<u32>(n, 0u32)
+    let dependents: Vec<Vec<u32>> = Vec.with_capacity<Vec<u32>>(n)
+    let a: u64 = 0u64
+    while a < n {
+        dependents.push(Vec.new<u32>())
+        a += 1u64
+    }
+
+    let m_idx: u64 = 0u64
+    while m_idx < n {
+        let dep_count: u64 = mods[m_idx].deps.len()
+        let d: u64 = 0u64
+        while d < dep_count {
+            let target_opt: Option<u32> = id_to_idx.lookup(mods[m_idx].deps[d].id)
+            if target_opt is .Some(dep_u32) {
+                let dep_idx: u64 = dep_u32.to_u64()
+                dependents[dep_idx].push(m_idx.to_u32())
+                in_degree[m_idx] = in_degree[m_idx] + 1u32
+            } else {
+                fail ManifestError.MissingDep { mod_idx: m_idx.to_u32() }
+            }
+            d += 1u64
+        }
+        m_idx += 1u64
+    }
+
+    let ready: Vec<u32> = Vec.with_capacity<u32>(n)
+    let r: u64 = 0u64
+    while r < n {
+        if in_degree[r] == 0u32 {
+            heap_push(mut ready, mods, r.to_u32())
+        }
+        r += 1u64
+    }
+
+    let order: Vec<u32> = Vec.with_capacity<u32>(n)
+    loop {
+        let next_opt: Option<u32> = heap_pop(mut ready, mods)
+        if next_opt is .Some(cur) {
+            order.push(cur)
+            let cur_u64: u64 = cur.to_u64()
+            let adj_len: u64 = dependents[cur_u64].len()
+            let k: u64 = 0u64
+            while k < adj_len {
+                let nxt: u64 = dependents[cur_u64][k].to_u64()
+                let updated: u32 = in_degree[nxt] - 1u32
+                in_degree[nxt] = updated
+                if updated == 0u32 {
+                    heap_push(mut ready, mods, nxt.to_u32())
+                }
+                k += 1u64
+            }
+        } else {
+            break
+        }
+    }
+
+    if order.len() < n {
+        let v: u64 = 0u64
+        while v < n {
+            if in_degree[v] > 0u32 {
+                fail ManifestError.Cycle { mod_idx: v.to_u32() }
+            }
+            v += 1u64
+        }
+        fail ManifestError.Cycle { mod_idx: 0u32 }
+    }
+
+    order
+}
+
+/// Returns the first dependency edge `(pkg, dep)` that is out of bounds or violates
+/// `tiers[dep] < tiers[pkg]`, where `dep_edges` lists `(pkg, dep)` meaning package
+/// `pkg` depends on `dep`.
+pub fn find_dag_violation(names: Vec<str>, tiers: [u32], dep_edges: Vec<(u32, u32)>) -> Option<(u32, u32)> {
+    let n_names: u64 = names.len()
+    let n_tiers: u64 = tiers.len()
+    let n: u64 = if n_names < n_tiers { n_names } else { n_tiers }
+    let e_len: u64 = dep_edges.len()
+    let i: u64 = 0u64
+    while i < e_len {
+        let edge: (u32, u32) = dep_edges[i]
+        let pkg: u64 = edge.0.to_u64()
+        let dep: u64 = edge.1.to_u64()
+        if pkg >= n || dep >= n {
+            return .Some(edge)
+        }
+        if !(tiers[dep] < tiers[pkg]) {
+            return .Some(edge)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` when `names.len() == tiers.len()` and every edge `(pkg, dep)` in
+/// `dep_edges` (meaning `pkg` depends on `dep`) is in bounds and satisfies
+/// `tiers[dep] < tiers[pkg]`.
+pub fn check_package_dag(names: Vec<str>, tiers: [u32], dep_edges: Vec<(u32, u32)>) -> bool {
+    if names.len() != tiers.len() {
+        return false
+    }
+    find_dag_violation(names, tiers, dep_edges).is_none()
+}

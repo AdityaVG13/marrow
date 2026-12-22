@@ -1,0 +1,109 @@
+namespace ui
+
+// Analytical-SDF OpenGL 3.3 Core single-draw-call UI shader pair.
+// Matches the 32-byte instanced VAO layout configured by `msys_gl_create_ui_vao`:
+//   loc 0: vec4 (x, y, w, h) logical GUI pixels (top-left origin)
+//   loc 1: vec4 normalized u16 (u0, v0, u1, v1) font atlas UVs
+//   loc 2: vec4 normalized u8 (r, g, b, a) LE color bytes
+//   loc 3: vec4 unnormalized u8 (radius_px, border_px, clip_idx, flags)
+
+/// OpenGL 3.3 Core vertex shader for instanced UI quad rendering.
+pub const UI_VSH: str = """
+#version 330 core
+layout(location = 0) in vec4 aRect;
+layout(location = 1) in vec4 aUv;
+layout(location = 2) in vec4 aColor;
+layout(location = 3) in vec4 aStyle;
+
+uniform vec4 uViewport;
+uniform vec4 uClips[16];
+
+out vec2 vLocal;
+out vec2 vPos;
+out vec2 vUv;
+flat out vec2 vSize;
+flat out vec4 vColor;
+flat out vec4 vStyle;
+flat out vec4 vClip;
+
+void main() {
+    vec2 corner = vec2(float(gl_VertexID & 1), float((gl_VertexID >> 1) & 1));
+    vec2 size = max(aRect.zw, vec2(0.0));
+    vec2 pos = aRect.xy + corner * size;
+    vec2 vp = max(uViewport.xy, vec2(1.0));
+    vec2 ndc = (pos / vp) * 2.0 - 1.0;
+    ndc.y = -ndc.y;
+    gl_Position = vec4(ndc, 0.0, 1.0);
+
+    vLocal = corner * size;
+    vPos = pos;
+    vUv = mix(aUv.xy, aUv.zw, corner);
+    vSize = size;
+    vColor = aColor;
+    vStyle = aStyle;
+
+    int ci = clamp(int(aStyle.z + 0.5), 0, 15);
+    vClip = uClips[ci];
+}
+"""
+
+/// OpenGL 3.3 Core fragment shader rendering SDF rounded rects, hairline borders,
+/// textured bitmap glyphs, and 16-slot scissor clipping in one instanced draw.
+pub const UI_FSH: str = """
+#version 330 core
+uniform sampler2D uFont;
+uniform vec4 uViewport;
+
+in vec2 vLocal;
+in vec2 vPos;
+in vec2 vUv;
+flat in vec2 vSize;
+flat in vec4 vColor;
+flat in vec4 vStyle;
+flat in vec4 vClip;
+
+out vec4 FragColor;
+
+float sdRoundedBox(vec2 p, vec2 b, float r) {
+    vec2 q = abs(p) - b + vec2(r);
+    return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+}
+
+void main() {
+    float px = max(max(abs(dFdx(vLocal.x)), abs(dFdy(vLocal.y))), 0.5 / max(uViewport.z, 1.0));
+    if (vPos.x < vClip.x || vPos.y < vClip.y ||
+        vPos.x > vClip.x + vClip.z || vPos.y > vClip.y + vClip.w) {
+        discard;
+    }
+
+    int flags = int(vStyle.w + 0.5);
+    if ((flags & 1) != 0) {
+        float ga = texture(uFont, vUv).a;
+        if (ga <= 0.001) {
+            discard;
+        }
+        FragColor = vec4(vColor.rgb, vColor.a * ga);
+        return;
+    }
+
+    vec2 halfSize = vSize * 0.5;
+    float radius = min(vStyle.x, min(halfSize.x, halfSize.y));
+    float d = sdRoundedBox(vLocal - halfSize, halfSize, radius);
+    float aa = max(0.75 * px, 0.25);
+
+    float cov;
+    if ((flags & 2) != 0) {
+        float bw = max(vStyle.y, 1.0);
+        float outerCov = 1.0 - smoothstep(-aa, aa, d);
+        float innerCov = 1.0 - smoothstep(-aa, aa, d + bw);
+        cov = clamp(outerCov - innerCov, 0.0, 1.0);
+    } else {
+        cov = 1.0 - smoothstep(-aa, aa, d);
+    }
+
+    if (cov <= 0.001) {
+        discard;
+    }
+    FragColor = vec4(vColor.rgb, vColor.a * cov);
+}
+"""

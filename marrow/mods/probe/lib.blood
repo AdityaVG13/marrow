@@ -1,0 +1,369 @@
+namespace probe
+
+// Live unpaused mod inspector, capability firewall auditor, trap counter,
+// and 1-click hot-reload / enable-disable drawer (`F8` or Bloodstream `Mods` tab).
+
+// `oc-2` palette tokens (`0xRRGGBBAA`).
+priv const COL_TEXT: u32 = 0xFAFAFAFFu32
+priv const COL_TEXT_SEC: u32 = 0xAEAEAEFFu32
+priv const COL_TEXT_MUTED: u32 = 0x808080FFu32
+priv const COL_HEALTHY: u32 = 0x6BD586FFu32
+priv const COL_WARN: u32 = 0xF2CF76FFu32
+priv const COL_TRAP: u32 = 0xF17471FFu32
+
+// Compact `oc-2` layout constants in logical GUI points.
+priv const PANEL_W: f32 = 308.0f32
+priv const PANEL_MARGIN: f32 = 12.0f32
+priv const PANEL_HEADER_H: f32 = 32.0f32
+priv const DEFAULT_VIEW_W: f32 = 1280.0f32
+priv const DEFAULT_VIEW_H: f32 = 720.0f32
+priv const PAD: f32 = 8.0f32
+priv const ROW_H: f32 = 28.0f32
+priv const DOT_W: f32 = 12.0f32
+priv const US_W: f32 = 54.0f32
+priv const TOGGLE_W: f32 = 34.0f32
+priv const RELOAD_W: f32 = 50.0f32
+priv const CTRL_GAP: f32 = 6.0f32
+
+/// Mutable client state for the Probe mod inspector drawer and embedded tab.
+pub struct ProbeState {
+    /// Whether the standalone `F8` Probe drawer is currently visible.
+    pub open: bool
+    /// Most recently interacted mod slot index, or `-1` when none is selected.
+    pub selected_slot: i32
+    /// Cumulative number of accepted hot-reload requests triggered by the user.
+    pub reloads_triggered: u32
+    /// Current filter query entered in the mod search input.
+    pub search: str
+}
+
+/// Creates a closed `ProbeState` with no selection, zero reloads, and an empty query.
+pub fn ProbeState.new() -> ProbeState {
+    ProbeState { open: false, selected_slot: -1i32, reloads_triggered: 0u32, search: "" }
+}
+
+priv fn to_ascii_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32u8 } else { c }
+}
+
+priv fn contains_ascii_icase(haystack: str, needle: str) -> bool {
+    let hb: [u8] = haystack
+    let nb: [u8] = needle
+    let nlen: u64 = nb.len()
+    if nlen == 0u64 { return true }
+    if nlen > hb.len() { return false }
+    let start: u64 = 0u64
+    let limit: u64 = hb.len() - nlen
+    while start <= limit {
+        let j: u64 = 0u64
+        while j < nlen && to_ascii_lower(hb[start + j]) == to_ascii_lower(nb[j]) { j += 1u64 }
+        if j == nlen { return true }
+        start += 1u64
+    }
+    false
+}
+
+priv fn status_dot(info: marrow.ModInfo) -> str {
+    if info.traps > 0u32 { "!" } else if info.enabled { "●" } else { "○" }
+}
+
+priv fn status_color(info: marrow.ModInfo) -> u32 {
+    if info.traps > 0u32 { COL_TRAP } else if info.enabled { COL_HEALTHY } else { COL_TEXT_MUTED }
+}
+
+priv fn caps_label(caps_mask: u64) -> str {
+    if caps_mask == 0u64 { "pure" } else { manifest.format_caps(caps_mask) }
+}
+
+priv fn caps_color(caps_mask: u64) -> u32 {
+    if manifest.has_host_caps(caps_mask) { COL_WARN } else if caps_mask == 0u64 { COL_TEXT_MUTED } else { COL_TEXT_SEC }
+}
+
+/// Handles `F8` toggle and `Escape` dismissal, updating host cursor grab state.
+pub fn on_tick(mut st: ProbeState) needs { marrow.Host } {
+    if marrow.Host.tapped(marrow.KEY_F8) {
+        st.open = !st.open
+        marrow.Host.cursor(!st.open)
+    } else if st.open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+        st.open = false
+        marrow.Host.cursor(true)
+    }
+}
+
+/// Renders the mod inspector body inside `area` (reusable in Bloodstream's `Mods` tab).
+pub fn render_mods_tab(mut st: ProbeState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    let count: u32 = marrow.Host.mod_count()
+    let host_caps: u32 = 0u32
+    let traps: u32 = 0u32
+    let i: u32 = 0u32
+    while i < count {
+        let info: marrow.ModInfo = marrow.Host.mod_info(i)
+        if manifest.has_host_caps(info.caps_mask) { host_caps += 1u32 }
+        traps += info.traps
+        i += 1u32
+    }
+
+    let x: f32 = area.x + PAD
+    let y: f32 = area.y + 4.0f32
+    let w: f32 = if area.w > PAD * 2.0f32 { area.w - PAD * 2.0f32 } else { area.w }
+
+    marrow.Ui.text("probe.summary", "${count} loaded · ${host_caps} host caps · ${traps} traps", x, y, COL_TEXT_SEC)
+    y += 22.0f32
+    let next_search: str = marrow.Ui.input("probe.search", st.search, marrow.rect(x, y, w, 24.0f32))
+    st.search = next_search
+    let query: str = st.search.trim()
+    y += 32.0f32
+
+    let bottom: f32 = area.y + area.h
+    let shown: u32 = 0u32
+    let slot: u32 = 0u32
+    while slot < count {
+        let id: str = marrow.Host.mod_id(slot)
+        if contains_ascii_icase(id, query) {
+            if area.h > 0.0f32 && y + ROW_H > bottom { break }
+            let info: marrow.ModInfo = marrow.Host.mod_info(slot)
+            let reload_x: f32 = x + w - RELOAD_W
+            let toggle_x: f32 = reload_x - CTRL_GAP - TOGGLE_W
+            let name_col: u32 = if info.enabled { COL_TEXT } else { COL_TEXT_MUTED }
+            let timing_col: u32 = if info.traps > 0u32 { COL_TRAP } else { COL_TEXT_MUTED }
+            let timing: str = if info.traps > 0u32 { "${info.traps}t · ${info.last_us}us" } else { "${info.last_us}us" }
+
+            marrow.Ui.text("probe.mod.${id}.dot", status_dot(info), x, y + 3.0f32, status_color(info))
+            marrow.Ui.text("probe.mod.${id}.id", id, x + DOT_W, y + 3.0f32, name_col)
+            marrow.Ui.text("probe.mod.${id}.caps", caps_label(info.caps_mask), x + DOT_W, y + 15.0f32, caps_color(info.caps_mask))
+            marrow.Ui.text("probe.mod.${id}.us", timing, toggle_x - US_W, y + 3.0f32, timing_col)
+
+            let next_on: bool = marrow.Ui.toggle("probe.mod.${id}.toggle", "", info.enabled, marrow.rect(toggle_x, y + 4.0f32, TOGGLE_W, 20.0f32))
+            if next_on != info.enabled {
+                marrow.Host.mod_toggle(slot, next_on)
+                st.selected_slot = slot.to_i32()
+            }
+            if marrow.Ui.button("probe.mod.${id}.reload", "Reload", marrow.rect(reload_x, y + 4.0f32, RELOAD_W, 20.0f32)) {
+                if marrow.Host.mod_reload(slot) {
+                    st.reloads_triggered += 1u32
+                    st.selected_slot = slot.to_i32()
+                }
+            }
+            y += ROW_H
+            shown += 1u32
+        }
+        slot += 1u32
+    }
+
+    if shown == 0u32 {
+        let empty: str = if count == 0u32 { "No mods loaded" } else { "No matching mods" }
+        marrow.Ui.text("probe.empty", empty, x, y + 4.0f32, COL_TEXT_MUTED)
+    }
+}
+
+/// Renders the standalone right-docked `308pt` Probe drawer while `st.open` is `true`.
+pub fn on_hud(mut st: ProbeState) needs { marrow.Host, marrow.Ui } {
+    if !st.open { return }
+    // Probe omits `.Render` and cannot call `Gpu.viewport()`; read optional logical bounds.
+    let vw: f32 = marrow.cfg_f32("ui.viewport_w", DEFAULT_VIEW_W)
+    let vh: f32 = marrow.cfg_f32("ui.viewport_h", DEFAULT_VIEW_H)
+    let px: f32 = if vw > PANEL_W + PANEL_MARGIN * 2.0f32 { vw - PANEL_W - PANEL_MARGIN } else { PANEL_MARGIN }
+    let ph: f32 = if vh > 160.0f32 { vh - PANEL_MARGIN * 2.0f32 } else { 160.0f32 }
+    if marrow.Ui.panel("probe.drawer", "Probe", marrow.rect(px, PANEL_MARGIN, PANEL_W, ph)) {
+        render_mods_tab(mut st, marrow.rect(px + 4.0f32, PANEL_MARGIN + PANEL_HEADER_H, PANEL_W - 8.0f32, ph - PANEL_HEADER_H - 4.0f32))
+    } else {
+        st.open = false
+        marrow.Host.cursor(true)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn seed_sample_mods(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.cursor_grabbed = true
+        s.mods.push(marrow.ModInfo { slot: 0u32, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, last_us: 4u32 })
+        s.mod_ids.push("pure_recipes")
+        s.mods.push(marrow.ModInfo { slot: 1u32, caps_mask: manifest.CAP_HUD, hooks_mask: manifest.HOOK_HUD_2D, traps: 0u32, enabled: true, last_us: 18u32 })
+        s.mod_ids.push("vitals")
+        s.mods.push(marrow.ModInfo { slot: 2u32, caps_mask: manifest.CAP_FS | manifest.CAP_HOST, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 9u32 })
+        s.mod_ids.push("disk_tool")
+        s.mods.push(marrow.ModInfo { slot: 3u32, caps_mask: manifest.CAP_RENDER, hooks_mask: 0u64, traps: 2u32, enabled: false, last_us: 42u32 })
+        s.mod_ids.push("faulty")
+    })
+}
+
+priv fn tree_has_id(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: str) -> bool {
+    std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == target { return true }
+            i += 1u64
+        }
+        false
+    })
+}
+
+priv fn tree_label(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: str) -> str {
+    std.sync.Shared.with_mutex<marrow.SimState, str>(sim, |mut s: marrow.SimState| -> str {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == target { return s.tree[i].label.clone() }
+            i += 1u64
+        }
+        ""
+    })
+}
+
+priv fn tree_y(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, target: str) -> f32 {
+    std.sync.Shared.with_mutex<marrow.SimState, f32>(sim, |mut s: marrow.SimState| -> f32 {
+        let i: u64 = 0u64
+        while i < s.tree.len() {
+            if s.tree[i].id == target { return s.tree[i].bounds.y }
+            i += 1u64
+        }
+        -1.0f32
+    })
+}
+
+test "probe_f8_toggle_and_escape_cursor" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    seed_sample_mods(sim)
+    let st: ProbeState = ProbeState.new()
+    assert !st.open && st.selected_slot == -1i32 && st.reloads_triggered == 0u32 && st.search == ""
+
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim) } {
+        on_tick(mut st)
+        on_hud(mut st)
+    }
+    assert !st.open
+    let closed_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.cursor_grabbed && s.tree.len() == 0u64
+    })
+    assert closed_ok
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_F8)
+    provide { marrow.SimHost(sim) } {
+        on_tick(mut st)
+        on_hud(mut st)
+    }
+    assert st.open
+    let opened_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        !s.cursor_grabbed
+            && s.tree.len() > 0u64
+            && s.tree[0u64].id == "probe.drawer"
+            && s.tree[0u64].bounds.w == 308.0f32
+            && s.tree[0u64].bounds.x == 960.0f32
+            && s.tree[0u64].bounds.h == 696.0f32
+    })
+    assert opened_ok
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_F8)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert !st.open
+    let grabbed1: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool { s.cursor_grabbed })
+    assert grabbed1
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_F8)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert st.open
+    marrow.sim_advance_frame(sim)
+    marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert !st.open
+    let grabbed2: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool { s.cursor_grabbed })
+    assert grabbed2
+    marrow.sim_close(move sim)
+}
+
+test "probe_reload_and_toggle_actions" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    seed_sample_mods(sim)
+    let st: ProbeState = ProbeState.new()
+    let area: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 300.0f32, 400.0f32)
+
+    marrow.sim_click(sim, "probe.mod.vitals.reload")
+    marrow.sim_click(sim, "probe.mod.vitals.toggle")
+    provide { marrow.SimHost(sim) } {
+        render_mods_tab(mut st, area)
+        assert !marrow.Host.mod_info(1u32).enabled
+    }
+    assert st.reloads_triggered == 1u32
+    assert st.selected_slot == 1i32
+    assert tree_label(sim, "probe.summary") == "4 loaded · 1 host caps · 2 traps"
+    assert tree_label(sim, "probe.mod.vitals.reload") == "Reload"
+    assert tree_y(sim, "probe.mod.vitals.reload") - tree_y(sim, "probe.mod.pure_recipes.reload") == 28.0f32
+
+    let reloaded_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.reloaded_slots.len() == 1u64 && s.reloaded_slots[0u64] == 1u32
+    })
+    assert reloaded_ok
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "probe.mod.vitals.toggle")
+    provide { marrow.SimHost(sim) } {
+        render_mods_tab(mut st, area)
+        assert marrow.Host.mod_info(1u32).enabled
+    }
+    marrow.sim_close(move sim)
+}
+
+test "probe_search_filters_nodes" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    seed_sample_mods(sim)
+    let st: ProbeState = ProbeState.new()
+    let area: marrow.Rect = marrow.rect(0.0f32, 0.0f32, 300.0f32, 400.0f32)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.input_values.insert("probe.search", "VIT")
+    })
+    provide { marrow.SimHost(sim) } { render_mods_tab(mut st, area) }
+    assert st.search == "VIT"
+    assert tree_has_id(sim, "probe.mod.vitals.id")
+    assert !tree_has_id(sim, "probe.mod.pure_recipes.id")
+    assert !tree_has_id(sim, "probe.mod.disk_tool.id")
+    assert !tree_has_id(sim, "probe.empty")
+
+    marrow.sim_advance_frame(sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.input_values.insert("probe.search", "zzz")
+    })
+    provide { marrow.SimHost(sim) } { render_mods_tab(mut st, area) }
+    assert tree_label(sim, "probe.empty") == "No matching mods"
+    marrow.sim_close(move sim)
+}
+
+test "probe_host_caps_and_status_badges" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    seed_sample_mods(sim)
+    let st: ProbeState = ProbeState.new()
+
+    provide { marrow.SimHost(sim) } {
+        render_mods_tab(mut st, marrow.rect(0.0f32, 0.0f32, 300.0f32, 400.0f32))
+    }
+    assert tree_label(sim, "probe.mod.pure_recipes.caps") == "pure"
+    assert tree_label(sim, "probe.mod.vitals.caps") == "[.Hud]"
+    assert tree_label(sim, "probe.mod.disk_tool.caps") == "[.Host, .Fs]"
+    assert tree_label(sim, "probe.mod.vitals.us") == "18us"
+    assert tree_label(sim, "probe.mod.faulty.us") == "2t · 42us"
+    assert tree_label(sim, "probe.mod.vitals.dot") == "●"
+    assert tree_label(sim, "probe.mod.disk_tool.dot") == "○"
+    assert tree_label(sim, "probe.mod.faulty.dot") == "!"
+    marrow.sim_close(move sim)
+
+    assert !manifest.has_host_caps(manifest.CAP_HOST | manifest.CAP_HUD | manifest.CAP_INPUT)
+    assert manifest.has_host_caps(manifest.CAP_FS)
+    assert manifest.has_host_caps(manifest.CAP_NET_RAW)
+    assert manifest.has_host_caps(manifest.CAP_PROCESS)
+    assert caps_color(0u64) == COL_TEXT_MUTED
+    assert caps_color(manifest.CAP_HUD) == COL_TEXT_SEC
+    assert caps_color(manifest.CAP_FS) == COL_WARN
+    assert status_color(marrow.ModInfo { slot: 0u32, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, last_us: 1u32 }) == COL_HEALTHY
+    assert status_color(marrow.ModInfo { slot: 0u32, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 1u32 }) == COL_TEXT_MUTED
+    assert status_color(marrow.ModInfo { slot: 0u32, caps_mask: 0u64, hooks_mask: 0u64, traps: 1u32, enabled: true, last_us: 1u32 }) == COL_TRAP
+
+    let m: manifest.ModManifest = manifest.parse_manifest("Mod { id: \"probe\", name: \"Probe\", version: \"0.1.0\", side: .Client, mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"], caps: [.Host, .Hud, .Input], hooks: [.ClientTick, .Hud2d], deps: [] }")?
+    assert m.id == "probe" && m.caps_mask == (manifest.CAP_HOST | manifest.CAP_HUD | manifest.CAP_INPUT)
+    assert m.hooks_mask == (manifest.HOOK_CLIENT_TICK | manifest.HOOK_HUD_2D)
+}

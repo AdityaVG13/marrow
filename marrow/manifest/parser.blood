@@ -1,0 +1,480 @@
+namespace manifest
+
+priv fn is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn is_ident_cont(c: u8) -> bool {
+    is_ident_start(c) || (c >= '0' && c <= '9')
+}
+
+priv fn skip_trivia(src: str, mut pos: u64, mut line: u32) {
+    let n: u64 = src.len()
+    loop {
+        if pos >= n {
+            return
+        }
+        let c: u8 = src.byte(pos)
+        if c == ' ' || c == '\t' {
+            pos += 1u64
+        } else if c == '\n' {
+            pos += 1u64
+            line += 1u32
+        } else if c == '\r' {
+            pos += 1u64
+            if pos < n && src.byte(pos) == '\n' {
+                pos += 1u64
+            }
+            line += 1u32
+        } else if c == '/' && pos + 1u64 < n && src.byte(pos + 1u64) == '/' {
+            pos += 2u64
+            while pos < n && src.byte(pos) != '\n' && src.byte(pos) != '\r' {
+                pos += 1u64
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn expect_byte(src: str, mut pos: u64, line: u32, want: u8) fails { ManifestError } {
+    if pos >= src.len() || src.byte(pos) != want {
+        fail ManifestError.Syntax { line: line }
+    }
+    pos += 1u64
+}
+
+priv fn read_ident(src: str, mut pos: u64) -> str {
+    let n: u64 = src.len()
+    if pos >= n || !is_ident_start(src.byte(pos)) {
+        return ""
+    }
+    let start: u64 = pos
+    pos += 1u64
+    while pos < n && is_ident_cont(src.byte(pos)) {
+        pos += 1u64
+    }
+    src[start..pos].clone()
+}
+
+priv fn read_dot_variant(src: str, mut pos: u64, line: u32) -> str fails { ManifestError } {
+    expect_byte(src, mut pos, line, '.')?
+    let name: str = read_ident(src, mut pos)
+    if name.len() == 0u64 {
+        fail ManifestError.Syntax { line: line }
+    }
+    name
+}
+
+priv fn read_string(src: str, mut pos: u64, line: u32) -> str fails { ManifestError } {
+    let n: u64 = src.len()
+    expect_byte(src, mut pos, line, '"')?
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    loop {
+        if pos >= n {
+            fail ManifestError.Syntax { line: line }
+        }
+        let c: u8 = src.byte(pos)
+        if c == '"' {
+            pos += 1u64
+            break
+        } else if c == '\n' || c == '\r' {
+            fail ManifestError.Syntax { line: line }
+        } else if c == '\\' {
+            pos += 1u64
+            if pos >= n {
+                fail ManifestError.Syntax { line: line }
+            }
+            let esc: u8 = src.byte(pos)
+            pos += 1u64
+            if esc == '"' {
+                b.push_byte('"')
+            } else if esc == '\\' {
+                b.push_byte('\\')
+            } else if esc == 'n' {
+                b.push_byte('\n')
+            } else if esc == 'r' {
+                b.push_byte('\r')
+            } else if esc == 't' {
+                b.push_byte('\t')
+            } else if esc == '0' {
+                b.push_byte(0u8)
+            } else {
+                fail ManifestError.Syntax { line: line }
+            }
+        } else {
+            b.push_byte(c)
+            pos += 1u64
+        }
+    }
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => fail ManifestError.Syntax { line: line },
+    }
+}
+
+priv fn consume_opt_comma(src: str, mut pos: u64, mut line: u32) {
+    skip_trivia(src, mut pos, mut line)
+    if pos < src.len() && src.byte(pos) == ',' {
+        pos += 1u64
+    }
+}
+
+priv fn parse_side(src: str, mut pos: u64, line: u32) -> Side fails { ManifestError } {
+    let variant: str = read_dot_variant(src, mut pos, line)?
+    if variant == "Client" {
+        Side.Client
+    } else if variant == "Server" {
+        Side.Server
+    } else if variant == "Both" {
+        Side.Both
+    } else {
+        fail ManifestError.Syntax { line: line }
+    }
+}
+
+priv fn parse_str_list(src: str, mut pos: u64, mut line: u32) -> Vec<str> fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let out: Vec<str> = []
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() {
+            fail ManifestError.Syntax { line: line }
+        }
+        if src.byte(pos) == ']' {
+            pos += 1u64
+            break
+        }
+        let item: str = read_string(src, mut pos, line)?
+        out.push(move item)
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    out
+}
+
+priv fn parse_caps_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let mask: u64 = 0u64
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() {
+            fail ManifestError.Syntax { line: line }
+        }
+        if src.byte(pos) == ']' {
+            pos += 1u64
+            break
+        }
+        let item_line: u32 = line
+        let variant: str = read_dot_variant(src, mut pos, item_line)?
+        let bit_opt: Option<u64> = cap_from_name(variant)
+        if bit_opt is .Some(bit) {
+            mask = mask | bit
+        } else {
+            fail ManifestError.UnknownCap { line: item_line }
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    mask
+}
+
+priv fn parse_hooks_list(src: str, mut pos: u64, mut line: u32) -> u64 fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let mask: u64 = 0u64
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() {
+            fail ManifestError.Syntax { line: line }
+        }
+        if src.byte(pos) == ']' {
+            pos += 1u64
+            break
+        }
+        let item_line: u32 = line
+        let variant: str = read_dot_variant(src, mut pos, item_line)?
+        let bit_opt: Option<u64> = hook_from_name(variant)
+        if bit_opt is .Some(bit) {
+            mask = mask | bit
+        } else {
+            fail ManifestError.Syntax { line: item_line }
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    mask
+}
+
+priv fn parse_dep_struct(src: str, mut pos: u64, mut line: u32) -> DepSpec fails { ManifestError } {
+    let dep_line: u32 = line
+    let head: str = read_ident(src, mut pos)
+    if head != "Dep" {
+        fail ManifestError.Syntax { line: dep_line }
+    }
+    skip_trivia(src, mut pos, mut line)
+    expect_byte(src, mut pos, line, '{')?
+    let dep_id: str = ""
+    let dep_req: str = "*"
+    let has_id: bool = false
+    let has_req: bool = false
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() {
+            fail ManifestError.Syntax { line: line }
+        }
+        if src.byte(pos) == '}' {
+            pos += 1u64
+            break
+        }
+        let key_line: u32 = line
+        let key: str = read_ident(src, mut pos)
+        if key.len() == 0u64 {
+            fail ManifestError.Syntax { line: key_line }
+        }
+        skip_trivia(src, mut pos, mut line)
+        expect_byte(src, mut pos, line, ':')?
+        skip_trivia(src, mut pos, mut line)
+        if key == "id" {
+            if has_id {
+                fail ManifestError.Syntax { line: key_line }
+            }
+            dep_id = read_string(src, mut pos, line)?
+            has_id = true
+        } else if key == "req" {
+            if has_req {
+                fail ManifestError.Syntax { line: key_line }
+            }
+            dep_req = read_string(src, mut pos, line)?
+            has_req = true
+        } else {
+            fail ManifestError.Syntax { line: key_line }
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    if !has_id || dep_id.len() == 0u64 {
+        fail ManifestError.MissingField { line: dep_line }
+    }
+    if dep_req.len() == 0u64 {
+        dep_req = "*"
+    }
+    DepSpec { id: dep_id, req: dep_req }
+}
+
+priv fn parse_deps_list(src: str, mut pos: u64, mut line: u32) -> Vec<DepSpec> fails { ManifestError } {
+    expect_byte(src, mut pos, line, '[')?
+    let out: Vec<DepSpec> = []
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() {
+            fail ManifestError.Syntax { line: line }
+        }
+        let c: u8 = src.byte(pos)
+        if c == ']' {
+            pos += 1u64
+            break
+        } else if c == '"' {
+            let item_line: u32 = line
+            let dep_id: str = read_string(src, mut pos, item_line)?
+            if dep_id.len() == 0u64 {
+                fail ManifestError.MissingField { line: item_line }
+            }
+            out.push(DepSpec { id: dep_id, req: "*" })
+        } else {
+            let spec: DepSpec = parse_dep_struct(src, mut pos, mut line)?
+            out.push(move spec)
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+    out
+}
+
+/// Parses a `marrow.blood` manifest data literal into a `ModManifest`.
+///
+/// Accepts `//` comments, optional commas, arbitrary whitespace, LF/CRLF line
+/// endings, and an optional leading UTF-8 BOM. `id` and `version` are required;
+/// `name` defaults to `id`, `side` defaults to `Side.Both`, and `caps`, `hooks`,
+/// `mc`, and `deps` default to empty.
+pub fn parse_manifest(src: str) -> ModManifest fails { ManifestError } {
+    let pos: u64 = 0u64
+    let line: u32 = 1u32
+    if src.len() >= 3u64 && src.byte(0u64) == 0xEFu8 && src.byte(1u64) == 0xBBu8 && src.byte(2u64) == 0xBFu8 {
+        pos = 3u64
+    }
+    skip_trivia(src, mut pos, mut line)
+    let start_line: u32 = line
+    let head: str = read_ident(src, mut pos)
+    if head != "Mod" {
+        fail ManifestError.Syntax { line: start_line }
+    }
+    skip_trivia(src, mut pos, mut line)
+    expect_byte(src, mut pos, line, '{')?
+
+    let id: str = ""
+    let name: str = ""
+    let version: str = ""
+    let side: Side = Side.Both
+    let mc: Vec<str> = []
+    let caps_mask: u64 = 0u64
+    let hooks_mask: u64 = 0u64
+    let deps: Vec<DepSpec> = []
+
+    let has_id: bool = false
+    let has_name: bool = false
+    let has_version: bool = false
+    let has_side: bool = false
+    let has_mc: bool = false
+    let has_caps: bool = false
+    let has_hooks: bool = false
+    let has_deps: bool = false
+
+    loop {
+        skip_trivia(src, mut pos, mut line)
+        if pos >= src.len() {
+            fail ManifestError.Syntax { line: line }
+        }
+        if src.byte(pos) == '}' {
+            pos += 1u64
+            break
+        }
+        let field_line: u32 = line
+        let key: str = read_ident(src, mut pos)
+        if key.len() == 0u64 {
+            fail ManifestError.Syntax { line: field_line }
+        }
+        skip_trivia(src, mut pos, mut line)
+        expect_byte(src, mut pos, line, ':')?
+        skip_trivia(src, mut pos, mut line)
+
+        if key == "id" {
+            if has_id {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            id = read_string(src, mut pos, line)?
+            has_id = true
+        } else if key == "name" {
+            if has_name {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            name = read_string(src, mut pos, line)?
+            has_name = true
+        } else if key == "version" {
+            if has_version {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            version = read_string(src, mut pos, line)?
+            has_version = true
+        } else if key == "side" {
+            if has_side {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            side = parse_side(src, mut pos, line)?
+            has_side = true
+        } else if key == "mc" {
+            if has_mc {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            mc = parse_str_list(src, mut pos, mut line)?
+            has_mc = true
+        } else if key == "caps" {
+            if has_caps {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            caps_mask = parse_caps_list(src, mut pos, mut line)?
+            has_caps = true
+        } else if key == "hooks" {
+            if has_hooks {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            hooks_mask = parse_hooks_list(src, mut pos, mut line)?
+            has_hooks = true
+        } else if key == "deps" {
+            if has_deps {
+                fail ManifestError.Syntax { line: field_line }
+            }
+            deps = parse_deps_list(src, mut pos, mut line)?
+            has_deps = true
+        } else {
+            fail ManifestError.Syntax { line: field_line }
+        }
+        consume_opt_comma(src, mut pos, mut line)
+    }
+
+    skip_trivia(src, mut pos, mut line)
+    if pos < src.len() {
+        fail ManifestError.Syntax { line: line }
+    }
+    if !has_id || id.len() == 0u64 {
+        fail ManifestError.MissingField { line: start_line }
+    }
+    let id_i: u64 = 0u64
+    while id_i < id.len() {
+        let ch: u8 = id.byte(id_i)
+        if ch <= 0x20u8 || ch == 0x7Fu8 {
+            fail ManifestError.Syntax { line: start_line }
+        }
+        id_i += 1u64
+    }
+    if !has_version || version.len() == 0u64 {
+        fail ManifestError.MissingField { line: start_line }
+    }
+    if !has_name {
+        name = id.clone()
+    }
+
+    ModManifest {
+        id: id
+        name: name
+        version: version
+        side: side
+        mc: move mc
+        caps_mask: caps_mask
+        hooks_mask: hooks_mask
+        deps: move deps
+    }
+}
+
+/// Formats a `ModManifest` as a canonical `marrow.blood` data literal suitable for round-tripping.
+pub fn format_manifest(m: ModManifest) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Mod {\n    id: ")
+    push_quoted_str(mut b, m.id)
+    b.push_str("\n    name: ")
+    push_quoted_str(mut b, m.name)
+    b.push_str("\n    version: ")
+    push_quoted_str(mut b, m.version)
+    b.push_str("\n    side: .")
+    b.push_str(side_name(m.side))
+
+    b.push_str("\n    mc: [")
+    let i: u64 = 0u64
+    while i < m.mc.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        push_quoted_str(mut b, m.mc[i])
+        i += 1u64
+    }
+    b.push_str("]\n    caps: ")
+    b.push_str(format_caps(m.caps_mask))
+    b.push_str("\n    hooks: ")
+    b.push_str(format_hooks(m.hooks_mask))
+
+    b.push_str("\n    deps: [")
+    let j: u64 = 0u64
+    while j < m.deps.len() {
+        if j > 0u64 {
+            b.push_str(", ")
+        }
+        let dep: DepSpec = clone_dep(m.deps[j])
+        if dep.req.len() == 0u64 || dep.req == "*" {
+            push_quoted_str(mut b, dep.id)
+        } else {
+            b.push_str("Dep { id: ")
+            push_quoted_str(mut b, dep.id)
+            b.push_str(", req: ")
+            push_quoted_str(mut b, dep.req)
+            b.push_str(" }")
+        }
+        j += 1u64
+    }
+    b.push_str("]\n}\n")
+    finish_utf8(b)
+}

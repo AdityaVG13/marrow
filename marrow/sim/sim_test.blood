@@ -1,0 +1,350 @@
+namespace sim
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_tick(mut w: MachineWorld, ticks: u32) -> u64 {
+    MachineWorld.tick_step(mut w, ticks)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_chunk(seed: u64, cx: i32, cz: i32, mut out_y: [i32], mut out_biome: [u16]) {
+    eval_chunk_heights(seed, cx, cz, mut out_y, mut out_biome)
+}
+
+test "machine_kind_roundtrip" {
+    assert machine_kind_to_u8(MachineKind.Extractor) == 0u8
+    assert machine_kind_to_u8(MachineKind.Smelter) == 1u8
+    assert machine_kind_to_u8(MachineKind.Conduit) == 2u8
+    assert machine_kind_to_u8(MachineKind.Tank) == 3u8
+    assert machine_kind_from_u8(0u8) is .Some(MachineKind.Extractor)
+    assert machine_kind_from_u8(1u8) is .Some(MachineKind.Smelter)
+    assert machine_kind_from_u8(2u8) is .Some(MachineKind.Conduit)
+    assert machine_kind_from_u8(3u8) is .Some(MachineKind.Tank)
+    assert machine_kind_from_u8(4u8).is_none()
+    assert machine_kind_from_u8(255u8).is_none()
+}
+
+test "factory_flow_and_smelting" {
+    let w: MachineWorld = MachineWorld.new(4u64)
+    let ext: u32 = MachineWorld.add_node(mut w, MachineKind.Extractor, 0i32, 64i32, 0i32, 10u16)
+    let cond: u32 = MachineWorld.add_node(mut w, MachineKind.Conduit, 1i32, 64i32, 0i32, 10u16)
+    let sm: u32 = MachineWorld.add_node(mut w, MachineKind.Smelter, 2i32, 64i32, 0i32, 20u16)
+    let tank: u32 = MachineWorld.add_node(mut w, MachineKind.Tank, 3i32, 64i32, 0i32, 10u16)
+
+    MachineWorld.set_recipe(mut w, ext, 0u16, 7u16)
+    MachineWorld.set_recipe(mut w, sm, 7u16, 42u16)
+    MachineWorld.connect(mut w, ext, cond, 16u16)
+    MachineWorld.connect(mut w, cond, sm, 16u16)
+    MachineWorld.connect(mut w, sm, tank, 16u16)
+    // Invalid edges must be ignored.
+    MachineWorld.connect(mut w, ext, ext, 10u16)
+    MachineWorld.connect(mut w, ext, 99u32, 10u16)
+
+    assert MachineWorld.node_count(w) == 4u32
+    assert MachineWorld.edge_count(w) == 3u32
+
+    let moved: u64 = MachineWorld.tick_step(mut w, 25u32)
+    assert moved > 0u64
+    assert w.out_qty[tank.to_u64()] > 0u16
+    assert w.out_item[tank.to_u64()] == 42u16
+    assert MachineWorld.total_energy(w) > 0u64
+}
+
+test "factory_conservation_and_determinism" {
+    // Passive network without extractors or smelters conserves energy and items exactly.
+    let w1: MachineWorld = MachineWorld.new(3u64)
+    let c0: u32 = MachineWorld.add_node(mut w1, MachineKind.Conduit, 0i32, 0i32, 0i32, 0u16)
+    let c1: u32 = MachineWorld.add_node(mut w1, MachineKind.Conduit, 1i32, 0i32, 0i32, 0u16)
+    let tk: u32 = MachineWorld.add_node(mut w1, MachineKind.Tank, 2i32, 0i32, 0i32, 0u16)
+    MachineWorld.connect(mut w1, c0, c1, 13u16)
+    MachineWorld.connect(mut w1, c1, tk, 7u16)
+    w1.energy[0u64] = 500u32
+    w1.out_item[0u64] = 9u16
+    w1.out_qty[0u64] = 120u16
+
+    let _: u64 = MachineWorld.tick_step(mut w1, 100u32)
+    assert MachineWorld.total_energy(w1) == 500u64
+    assert MachineWorld.total_items(w1) == 120u64
+    assert w1.energy[2u64] == 500u32
+    assert w1.out_qty[2u64] == 120u16
+    assert w1.out_item[2u64] == 9u16
+
+    // Smelter converts 1 raw item + 1 energy -> 1 refined item with zero loss.
+    let ws: MachineWorld = MachineWorld.new(3u64)
+    let src: u32 = MachineWorld.add_node(mut ws, MachineKind.Conduit, 0i32, 0i32, 0i32, 0u16)
+    let sm: u32 = MachineWorld.add_node(mut ws, MachineKind.Smelter, 1i32, 0i32, 0i32, 10u16)
+    let dst: u32 = MachineWorld.add_node(mut ws, MachineKind.Tank, 2i32, 0i32, 0i32, 0u16)
+    MachineWorld.connect(mut ws, src, sm, 5u16)
+    MachineWorld.connect(mut ws, sm, dst, 5u16)
+    ws.energy[0u64] = 60u32
+    ws.out_item[0u64] = 1u16
+    ws.out_qty[0u64] = 25u16
+
+    let _: u64 = MachineWorld.tick_step(mut ws, 60u32)
+    assert MachineWorld.total_items(ws) == 25u64
+    assert ws.out_qty[2u64] == 25u16
+    assert ws.out_item[2u64] == DEFAULT_REFINED_ITEM
+    assert MachineWorld.total_energy(ws) == 35u64
+
+    // Determinism across identical demo factories.
+    let a: MachineWorld = build_demo_factory(400u32)
+    let b: MachineWorld = build_demo_factory(400u32)
+    let ma: u64 = MachineWorld.tick_step(mut a, 20u32)
+    let mb: u64 = MachineWorld.tick_step(mut b, 20u32)
+    assert ma == mb
+    assert MachineWorld.total_energy(a) == MachineWorld.total_energy(b)
+    assert MachineWorld.total_items(a) == MachineWorld.total_items(b)
+}
+
+test "factory_zero_alloc_and_10k_scale" {
+    let w1k: MachineWorld = build_demo_factory(1024u32)
+    let moved1k: u64 = zero_alloc_tick(mut w1k, 10u32)
+    assert moved1k > 0u64
+    assert MachineWorld.node_count(w1k) == 1024u32
+    assert MachineWorld.edge_count(w1k) == 768u32
+
+    let w10k: MachineWorld = build_demo_factory(10000u32)
+    let moved10k: u64 = MachineWorld.tick_step(mut w10k, 4u32)
+    assert MachineWorld.node_count(w10k) == 10000u32
+    assert moved10k > 0u64
+}
+
+test "trigram_search_500_entries" {
+    let entries: Vec<str> = Vec.with_capacity<str>(500u64)
+    let i: u64 = 0u64
+    while i < 500u64 {
+        if i == 0u64 {
+            entries.push("Bloodstone_Ingot_Alpha")
+        } else if i == 1u64 {
+            entries.push("abcdef_bcdefg_false_positive_guard")
+        } else if i == 2u64 {
+            entries.push("banana_cabana_smelter")
+        } else if i == 499u64 {
+            entries.push("Ichor_Crystal_Conduit_Omega")
+        } else if i % 10u64 == 0u64 {
+            entries.push("Marrow_Iron_Plate_${i}")
+        } else {
+            entries.push("Basalt_Conduit_Segment_${i}")
+        }
+        i += 1u64
+    }
+
+    let idx: TrigramIndex = TrigramIndex.build(entries.view_of())
+    assert idx.entry_count == 500u32
+
+    let out: Vec<u32> = Vec.with_capacity<u32>(512u64)
+
+    // Case-insensitive exact hit.
+    search_trigrams(idx, "BLOODSTONE_INGOT", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 0u32
+
+    // Repeated trigrams inside entry deduplicated.
+    search_trigrams(idx, "ANA", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 2u32
+
+    // Trigram false-positive guard: "abcdefg" shares every trigram with "abcdef_bcdefg" but is not contiguous.
+    search_trigrams(idx, "abcdefg", mut out)
+    assert out.len() == 0u64
+
+    // Multi-match accuracy.
+    search_trigrams(idx, "marrow_iron", mut out)
+    assert out.len() == 49u64
+
+    // Short (< 3 byte) query fallback.
+    search_trigrams(idx, "om", mut out)
+    assert out.len() == 1u64
+    assert out[0u64] == 499u32
+
+    // Empty query returns all entries.
+    search_trigrams(idx, "", mut out)
+    assert out.len() == 500u64
+
+    // Missing query returns empty.
+    search_trigrams(idx, "zzzz_nonexistent", mut out)
+    assert out.len() == 0u64
+}
+
+test "recipe_binary_roundtrip" {
+    let list: Vec<Recipe> = Vec.new<Recipe>()
+    list.push(Recipe { id: 1u32, in_item: 10u16, in_qty: 2u16, out_item: 20u16, out_qty: 1u16, cost_ticks: 40u16 })
+    list.push(Recipe { id: 999999u32, in_item: 65535u16, in_qty: 16u16, out_item: 3u16, out_qty: 64u16, cost_ticks: 200u16 })
+
+    let raw: Vec<u8> = encode_recipes(list.view_of())
+    let view: [u8] = raw.view_of()
+    assert recipe_count(view) == 2u32
+    assert view.len() == RECIPE_HEADER_BYTES + 2u64 * RECIPE_STRIDE_BYTES
+
+    let r0: Recipe = decode_recipe_at(view, 0u32) ?? Recipe { id: 0u32, in_item: 0u16, in_qty: 0u16, out_item: 0u16, out_qty: 0u16, cost_ticks: 0u16 }
+    let r1: Recipe = decode_recipe_at(view, 1u32) ?? Recipe { id: 0u32, in_item: 0u16, in_qty: 0u16, out_item: 0u16, out_qty: 0u16, cost_ticks: 0u16 }
+    assert r0 == list[0u64]
+    assert r1 == list[1u64]
+    assert decode_recipe_at(view, 2u32).is_none()
+
+    // Truncated & corrupted buffers safely return .None.
+    assert decode_recipe_at([], 0u32).is_none()
+    assert decode_recipe_at(view[0u64..RECIPE_HEADER_BYTES + 4u64], 0u32).is_none()
+    raw[0u64] = 0u8
+    assert recipe_count(raw.view_of()) == 0u32
+    assert decode_recipe_at(raw.view_of(), 0u32).is_none()
+}
+
+test "worldgen_determinism_ranges_and_zero_alloc" {
+    assert hash_u64(0u64) == hash_u64(0u64)
+    assert hash_u64(0u64) != hash_u64(1u64)
+
+    let s1: u64 = 0xCAFEBABE12345678u64
+    let s2: u64 = 0xDEADBEEF87654321u64
+    assert value_noise_2d(s1, -12.3f32, 45.6f32) == value_noise_2d(s1, -12.3f32, 45.6f32)
+    assert simplex_2d(s1, -12.3f32, 45.6f32) == simplex_2d(s1, -12.3f32, 45.6f32)
+    assert simplex_3d(s1, -3.5f32, 12.25f32, -88.75f32) == simplex_3d(s1, -3.5f32, 12.25f32, -88.75f32)
+    assert fbm_2d(s1, 1.5f32, -2.5f32, 0u32) == 0.0f32
+
+    let seen_biome: [bool; 6] = [false; 6]
+    let diff_seeds: u32 = 0u32
+    let gz: i32 = -20i32
+    while gz < 20i32 {
+        let gx: i32 = -20i32
+        while gx < 20i32 {
+            let bx: i32 = gx * 64i32
+            let bz: i32 = gz * 64i32
+            let vn: f32 = value_noise_2d(s1, bx.to_f32() * 0.03f32, bz.to_f32() * 0.03f32)
+            let sn: f32 = simplex_2d(s1, bx.to_f32() * 0.03f32, bz.to_f32() * 0.03f32)
+            assert vn >= -1.0f32 && vn <= 1.0f32
+            assert sn >= -1.0f32 && sn <= 1.0f32
+
+            let (y1, b1): (i32, u16) = eval_height_biome(s1, bx, bz)
+            let (y2, b2): (i32, u16) = eval_height_biome(s2, bx, bz)
+            assert y1 >= 48i32 && y1 <= 148i32
+            assert b1 <= 5u16
+            seen_biome[b1.to_u64()] = true
+            if y1 != y2 || b1 != b2 {
+                diff_seeds += 1u32
+            }
+            gx += 1i32
+        }
+        gz += 1i32
+    }
+    assert diff_seeds > 100u32
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        assert seen_biome[bi]
+        bi += 1u64
+    }
+
+    // Ore vein diversity & range.
+    let seen_ore: [u32; 4] = [0u32; 4]
+    let oy: i32 = -48i32
+    while oy <= 48i32 {
+        let oz: i32 = 0i32
+        while oz < 24i32 {
+            let ox: i32 = 0i32
+            while ox < 24i32 {
+                let ore: u16 = eval_ore_vein(s1, ox, oy, oz)
+                assert ore <= 3u16
+                seen_ore[ore.to_u64()] += 1u32
+                ox += 1i32
+            }
+            oz += 1i32
+        }
+        oy += 4i32
+    }
+    assert seen_ore[0u64] > seen_ore[1u64]
+    assert seen_ore[1u64] > 0u32
+    assert seen_ore[2u64] > 0u32
+    assert seen_ore[3u64] > 0u32
+
+    // Zero-allocation chunk height evaluator matches per-column evaluation.
+    let out_y: [i32; 256] = [0i32; 256]
+    let out_b: [u16; 256] = [0u16; 256]
+    zero_alloc_chunk(s1, -3i32, 7i32, mut out_y, mut out_b)
+    let lz: i32 = 0i32
+    while lz < 16i32 {
+        let lx: i32 = 0i32
+        while lx < 16i32 {
+            let idx: u64 = (lz * 16i32 + lx).to_u64()
+            let (ey, eb): (i32, u16) = eval_height_biome(s1, -48i32 + lx, 112i32 + lz)
+            assert out_y[idx] == ey
+            assert out_b[idx] == eb
+            lx += 1i32
+        }
+        lz += 1i32
+    }
+}
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_search(idx: TrigramIndex, query: str, mut out_ids: Vec<u32>) {
+    search_trigrams(idx, query, mut out_ids)
+}
+
+test "factory_edge_cases" {
+    // Non-multiple-of-4 demo factory sizes.
+    let w0: MachineWorld = build_demo_factory(0u32)
+    assert MachineWorld.node_count(w0) == 0u32
+    assert MachineWorld.edge_count(w0) == 0u32
+    assert MachineWorld.tick_step(mut w0, 5u32) == 0u64
+
+    let w5: MachineWorld = build_demo_factory(5u32)
+    assert MachineWorld.node_count(w5) == 5u32
+    assert MachineWorld.edge_count(w5) == 3u32
+
+    // Smelter rejects incompatible items when a recipe is configured.
+    let wf: MachineWorld = MachineWorld.new(2u64)
+    let c: u32 = MachineWorld.add_node(mut wf, MachineKind.Conduit, 0i32, 0i32, 0i32, 0u16)
+    let s: u32 = MachineWorld.add_node(mut wf, MachineKind.Smelter, 1i32, 0i32, 0i32, 10u16)
+    MachineWorld.set_recipe(mut wf, s, 7u16, 8u16)
+    MachineWorld.connect(mut wf, c, s, 10u16)
+    wf.out_item[0u64] = 99u16
+    wf.out_qty[0u64] = 10u16
+    let _: u64 = MachineWorld.tick_step(mut wf, 5u32)
+    assert wf.out_qty[0u64] == 10u16
+    assert wf.in_qty[1u64] == 0u16
+
+    // Out-of-bounds set_recipe is ignored.
+    MachineWorld.set_recipe(mut wf, 99u32, 1u16, 2u16)
+
+    // Large cap does not overflow u16 out_qty on extractor.
+    let wc: MachineWorld = MachineWorld.new(1u64)
+    let ex: u32 = MachineWorld.add_node(mut wc, MachineKind.Extractor, 0i32, 0i32, 0i32, 50000u16)
+    wc.cap[ex.to_u64()] = 200000u32
+    let _: u64 = MachineWorld.tick_step(mut wc, 3u32)
+    assert wc.energy[ex.to_u64()] == 150000u32
+    assert wc.out_qty[ex.to_u64()] == 65535u16
+}
+
+test "trigram_edge_cases_and_zero_alloc_query" {
+    let empty_entries: Vec<str> = Vec.new<str>()
+    let empty_idx: TrigramIndex = TrigramIndex.build(empty_entries.view_of())
+    let out: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    out.push(123u32)
+    search_trigrams(empty_idx, "abc", mut out)
+    assert out.len() == 0u64
+
+    let short_entries: Vec<str> = Vec.new<str>()
+    short_entries.push("a")
+    short_entries.push("ab")
+    short_entries.push("Iron_Ore")
+    short_entries.push("iron_ore")
+    let sidx: TrigramIndex = TrigramIndex.build(short_entries.view_of())
+    search_trigrams(sidx, "A", mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 0u32
+    assert out[1u64] == 1u32
+
+    zero_alloc_search(sidx, "IRON", mut out)
+    assert out.len() == 2u64
+    assert out[0u64] == 2u32
+    assert out[1u64] == 3u32
+}
+
+test "worldgen_ore_bands_and_short_chunk_slice" {
+    let seed: u64 = 42u64
+    assert eval_ore_vein(seed, 10i32, 97i32, 10i32) == ORE_NONE
+    assert eval_ore_vein(seed, 10i32, -65i32, 10i32) == ORE_NONE
+    assert eval_ore_vein(seed, -15i32, 0i32, 23i32) == eval_ore_vein(seed, -15i32, 0i32, 23i32)
+
+    let sy: [i32; 8] = [0i32; 8]
+    let sb: [u16; 8] = [0u16; 8]
+    eval_chunk_heights(seed, 0i32, 0i32, mut sy, mut sb)
+    assert sy[0u64] >= 48i32 && sy[0u64] <= 148i32
+    assert sb[7u64] <= 5u16
+}

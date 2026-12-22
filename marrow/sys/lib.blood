@@ -1,0 +1,426 @@
+namespace sys
+
+// Cross-platform C11 platform shim (OpenGL 3.3/4.1/4.6 dispatch & state
+// firewall, 256-slot hot-reload loader, 16-slot read-only mmap table,
+// loopback-only non-blocking IPC, and zero-JDK JNI callback bridge).
+//
+// Zero Blood dependencies and `caps: []` so this package compiles in parallel
+// with Tier 0. Helpers declare `needs { sys.SysC }`; only program roots
+// (`main`, `test`, needs-free `@export`) `provide { sys.SysC }`.
+
+/// Low-level C11 platform shim operations backed by `marrow/sys/c/*.c`.
+///
+/// Slice arguments (`[u8]`, `mut [u8]`, `[f32]`) cross the C ABI as
+/// `(ptr, len)` pairs; every C entry point bounds-checks and null-terminates
+/// paths and GLSL identifiers into stack buffers before calling OS or GL APIs.
+pub shareable extern service SysC {
+    // -----------------------------------------------------------------------
+    // OpenGL 3.3 / 4.1 / 4.6 dispatch & cross-version state firewall
+    // -----------------------------------------------------------------------
+
+    /// Resolves OpenGL entry points using `loader_fn` when non-zero, or the
+    /// platform loader otherwise (GLFW -> WGL -> opengl32 on Windows, dlsym on
+    /// macOS, glXGetProcAddressARB -> dlsym on Linux).
+    ///
+    /// Safe to call with no current GL context: returns `0` on success, `-1`
+    /// when no context is current, and `-2` when required core GL functions are
+    /// missing.
+    fn msys_gl_init(loader_fn: u64) -> i32 = "msys_gl_init"
+
+    /// Pushes and saves the caller's OpenGL state (texture units `0..12+` exact
+    /// 2D bindings and sampler bindings, indexed UBOs `0..7` with ranges,
+    /// generic UBO, VAO, array buffer, pixel unpack buffer, program, draw/read
+    /// FBOs, viewport, scissor, blend, depth, cull, color mask, sRGB, and
+    /// compatibility `GL_ALPHA_TEST`), unbinds samplers, and resets to a clean
+    /// post-processing baseline.
+    fn msys_gl_save_state() = "msys_gl_save_state"
+
+    /// Pops and restores the exact OpenGL state captured by `msys_gl_save_state`.
+    fn msys_gl_restore_state() = "msys_gl_restore_state"
+
+    /// Writes `"<vendor> | <renderer> | <version>"` into `out` (truncated to
+    /// capacity) and returns the full byte length needed, or `-1` if GL is not
+    /// initialized. Pass an empty slice to probe the required length.
+    fn msys_gl_vendor_info(mut out: [u8]) -> i32 = "msys_gl_vendor_info"
+
+    /// Compiles and links a vertex + fragment GLSL program. Returns the program
+    /// handle on success, or `0` on failure after writing a NUL-terminated info
+    /// log into `err_out`. Sets `GL_PROGRAM_BINARY_RETRIEVABLE_HINT` before
+    /// linking when program binaries are supported.
+    fn msys_gl_compile_program(vsh: [u8], fsh: [u8], mut err_out: [u8]) -> u32 = "msys_gl_compile_program"
+
+    /// Extracts a linked program binary (gated on
+    /// `GL_NUM_PROGRAM_BINARY_FORMATS > 0` for macOS GL 4.1 safety). Writes the
+    /// 4-byte little-endian format enum into `fmt_out` when `fmt_out.len() >= 4`.
+    /// Returns `0` if unsupported or empty, `-1` on GL error, or the required
+    /// byte length (call with an empty `bin_out` first to probe the size).
+    fn msys_gl_get_prog_binary(prog: u32, mut fmt_out: [u8], mut bin_out: [u8]) -> i64 = "msys_gl_get_prog_binary"
+
+    /// Creates and links a program from a cached binary blob and format enum.
+    /// Returns the program handle, or `0` if unsupported or rejected.
+    fn msys_gl_load_prog_binary(fmt: u32, bin: [u8]) -> u32 = "msys_gl_load_prog_binary"
+
+    /// Deletes a GL program handle (no-op if `0` or GL is not initialized).
+    fn msys_gl_delete_program(prog: u32) = "msys_gl_delete_program"
+
+    /// Binds `prog` as the active GL shader program (`0` unbinds).
+    fn msys_gl_use_program(prog: u32) = "msys_gl_use_program"
+
+    /// Assigns uniform block `name` in `prog` to binding point `binding`.
+    fn msys_gl_bind_ubo_block(prog: u32, name: [u8], binding: u32) = "msys_gl_bind_ubo_block"
+
+    /// Sets an `int` / sampler uniform `name` on `prog` without clobbering
+    /// `GL_CURRENT_PROGRAM`.
+    fn msys_gl_uniform1i(prog: u32, name: [u8], val: i32) = "msys_gl_uniform1i"
+
+    /// Sets a `vec4` uniform `name` on `prog` without clobbering
+    /// `GL_CURRENT_PROGRAM`.
+    fn msys_gl_uniform4f(prog: u32, name: [u8], x: f32, y: f32, z: f32, w: f32) = "msys_gl_uniform4f"
+
+    /// Sets a `mat4` uniform `name` on `prog` from at least 16 floats in
+    /// `vals` without clobbering `GL_CURRENT_PROGRAM`.
+    fn msys_gl_uniform_mat4(prog: u32, name: [u8], transpose: bool, vals: [f32]) = "msys_gl_uniform_mat4"
+
+    /// Allocates an uninitialized GL buffer of `size` bytes with `usage`
+    /// (defaults to `GL_DYNAMIC_DRAW` when `0`).
+    fn msys_gl_create_buffer(size: u64, usage: u32) -> u32 = "msys_gl_create_buffer"
+
+    /// Deletes a GL buffer object (no-op if `0` or GL is not initialized).
+    fn msys_gl_delete_buffer(buf: u32) = "msys_gl_delete_buffer"
+
+    /// Uploads `data` into `buf` at byte offset `off` on `target` (defaults to
+    /// `GL_ARRAY_BUFFER` when `0`).
+    fn msys_gl_update_buffer(buf: u32, target: u32, off: u64, data: [u8]) = "msys_gl_update_buffer"
+
+    /// Binds uniform buffer `buf` to indexed slot `binding`. Uses
+    /// `glBindBufferRange` when `size > 0`, otherwise `glBindBufferBase`.
+    fn msys_gl_bind_ubo_base(binding: u32, buf: u32, off: u64, size: u64) = "msys_gl_bind_ubo_base"
+
+    /// Creates a 2D texture while saving, resetting, and restoring
+    /// `GL_PIXEL_UNPACK_BUFFER_BINDING` and all 6 `GL_UNPACK_*` parameters.
+    fn msys_gl_create_tex2d(w: i32, h: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 = "msys_gl_create_tex2d"
+
+    /// Deletes a 2D texture object (no-op if `0` or GL is not initialized).
+    fn msys_gl_delete_tex2d(tex: u32) = "msys_gl_delete_tex2d"
+
+    /// Uploads `pixels` into existing texture `tex` while saving, resetting,
+    /// and restoring `GL_PIXEL_UNPACK_BUFFER_BINDING` and all 6 `GL_UNPACK_*`
+    /// parameters to guard against driver out-of-bounds reads.
+    fn msys_gl_upload_tex2d(tex: u32, w: i32, h: i32, fmt: u32, ty: u32, pixels: [u8]) = "msys_gl_upload_tex2d"
+
+    /// Activates texture `unit` and binds `tex` to `GL_TEXTURE_2D`.
+    fn msys_gl_bind_tex_unit(unit: u32, tex: u32) = "msys_gl_bind_tex_unit"
+
+    /// Creates a framebuffer attaching non-zero `color0..color2` textures and
+    /// optional `depth` (texture or renderbuffer). Returns `0` if incomplete.
+    fn msys_gl_create_fbo(color0: u32, color1: u32, color2: u32, depth: u32) -> u32 = "msys_gl_create_fbo"
+
+    /// Deletes a framebuffer object (no-op if `0` or GL is not initialized).
+    fn msys_gl_delete_fbo(fbo: u32) = "msys_gl_delete_fbo"
+
+    /// Binds `fbo` and sets the viewport to `(0, 0, w, h)` when `w > 0 && h > 0`.
+    fn msys_gl_bind_fbo(fbo: u32, w: i32, h: i32) = "msys_gl_bind_fbo"
+
+    /// Blits `GL_DEPTH_BUFFER_BIT` with `GL_NEAREST` from `src_fbo` to `dst_fbo`
+    /// (supports legacy `GL_RENDERBUFFER` depth targets).
+    fn msys_gl_blit_depth(src_fbo: u32, dst_fbo: u32, w: i32, h: i32) = "msys_gl_blit_depth"
+
+    /// Blits `GL_COLOR_BUFFER_BIT` from `src_fbo` `(sw, sh)` to `dst_fbo`
+    /// `(dw, dh)` using `GL_LINEAR` when `linear != 0` else `GL_NEAREST`.
+    fn msys_gl_blit_color(src_fbo: u32, dst_fbo: u32, sw: i32, sh: i32, dw: i32, dh: i32, linear: i32) = "msys_gl_blit_color"
+
+    /// Generates an empty vertex array object.
+    fn msys_gl_create_vao() -> u32 = "msys_gl_create_vao"
+
+    /// Deletes a vertex array object (no-op if `0` or GL is not initialized).
+    fn msys_gl_delete_vao(vao: u32) = "msys_gl_delete_vao"
+
+    /// Draws a 3-vertex fullscreen triangle using `vao` (or an internal empty
+    /// VAO when `vao == 0` so Core profile contexts stay valid).
+    fn msys_gl_draw_fullscreen(vao: u32) = "msys_gl_draw_fullscreen"
+
+    /// Creates an instanced UI VAO bound to `vbo` for 32-byte `UiInstance`
+    /// records (all divisor 1): loc 0 `vec4` `(x,y,w,h)` @0, loc 1 normalized
+    /// `u16[4]` `(u0,v0,u1,v1)` @16, loc 2 normalized `u8[4]` `rgba` LE @24,
+    /// loc 3 unnormalized `u8[4]` `(radius_px,border_px,clip_idx,flags)` @28.
+    fn msys_gl_create_ui_vao(vbo: u32) -> u32 = "msys_gl_create_ui_vao"
+
+    /// Streams `count` 32-byte UI instances into `vbo`, enables standard alpha
+    /// blending, and draws instanced 4-vertex triangle strips via `vao`.
+    fn msys_gl_draw_ui_instanced(vao: u32, vbo: u32, instances: [u8], count: i32) = "msys_gl_draw_ui_instanced"
+
+    /// Reads `(x, y, w, h)` RGBA8 pixels from `fbo` into `out` while resetting
+    /// and restoring `GL_PIXEL_PACK_BUFFER` and `GL_PACK_*` state. Returns byte
+    /// count written (`w * h * 4`), or `-1` on error or undersized buffer.
+    fn msys_gl_read_pbo_rgba8(fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 = "msys_gl_read_pbo_rgba8"
+
+    /// Clears the bound framebuffer's color buffer to `(r, g, b, a)` while
+    /// preserving the caller's `GL_COLOR_CLEAR_VALUE`.
+    fn msys_gl_clear_color(r: f32, g: f32, b: f32, a: f32) = "msys_gl_clear_color"
+
+    /// Begins a double-buffered `GL_TIME_ELAPSED` GPU timer query.
+    fn msys_gl_timer_begin() = "msys_gl_timer_begin"
+
+    /// Ends the active GPU timer query and returns the most recently completed
+    /// elapsed duration in nanoseconds without stalling the pipeline.
+    fn msys_gl_timer_end_ns() -> u64 = "msys_gl_timer_end_ns"
+
+    // -----------------------------------------------------------------------
+    // 256-slot hot-reload dynamic library loader (never calls FreeLibrary)
+    // -----------------------------------------------------------------------
+
+    /// Removes stale `bmod_s*_g*.{dll,dylib,so}` shadow copies in `shadow_dir`.
+    fn msys_dyn_sweep_stale(shadow_dir: [u8]) = "msys_dyn_sweep_stale"
+
+    /// Shadow-copies `dll_path` into `shadow_dir/bmod_s<slot>_g<gen>.<ext>`,
+    /// loads it, resolves `bmod_*` entry points, and retires any prior library
+    /// in `slot` without calling `FreeLibrary`. Returns `0` or `< 0` on error.
+    fn msys_dyn_load_slot(slot: u32, dll_path: [u8], shadow_dir: [u8]) -> i32 = "msys_dyn_load_slot"
+
+    /// Invokes `bmod_entry(op, a0, a1)` on `slot`, lazily calling
+    /// `bmod_thread_enter` once per thread per generation. If a trap occurred,
+    /// writes the NUL-terminated message into `trap_out`; otherwise sets
+    /// `trap_out[0] = 0`.
+    fn msys_dyn_call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 = "msys_dyn_call"
+
+    /// Shuts down (`BMOD_OP_SHUTDOWN`), invokes `bmod_thread_leave`, and parks
+    /// the handle for `slot` in the retired ring (never calls `FreeLibrary`).
+    fn msys_dyn_retire_slot(slot: u32) = "msys_dyn_retire_slot"
+
+    /// Returns `1` if `slot` currently holds a loaded module, else `0`.
+    fn msys_dyn_is_loaded(slot: u32) -> i32 = "msys_dyn_is_loaded"
+
+    /// Returns the monotonic generation counter for `slot` (`0` if never loaded).
+    fn msys_dyn_gen(slot: u32) -> u32 = "msys_dyn_gen"
+
+    // -----------------------------------------------------------------------
+    // 16-slot read-only mmap table & raw memory helpers
+    // -----------------------------------------------------------------------
+
+    /// Maps `path` read-only into `slot` (`0..15`). Returns mapped byte length
+    /// (`>= 0`), or `< 0` on error.
+    fn msys_mmap_open(slot: u32, path: [u8]) -> i64 = "msys_mmap_open"
+
+    /// Returns the base address of `slot`, or `0` if closed or empty.
+    fn msys_mmap_addr(slot: u32) -> u64 = "msys_mmap_addr"
+
+    /// Returns the mapped byte length of `slot`, or `0` if closed or empty.
+    fn msys_mmap_len(slot: u32) -> u64 = "msys_mmap_len"
+
+    /// Unmaps and closes `slot` (no-op if already closed or out of range).
+    fn msys_mmap_close(slot: u32) = "msys_mmap_close"
+
+    /// Copies `dst.len()` bytes from raw address `src_addr` into `dst` (no-op
+    /// when `src_addr == 0` or `dst` is empty).
+    fn msys_mem_copy(src_addr: u64, mut dst: [u8]) = "msys_mem_copy"
+
+    /// Copies `src` into raw address `dst_addr` (no-op when `dst_addr == 0` or
+    /// `src` is empty).
+    fn msys_mem_write(dst_addr: u64, src: [u8]) = "msys_mem_write"
+
+    // -----------------------------------------------------------------------
+    // Loopback-only non-blocking IPC server & local HTTP client
+    // -----------------------------------------------------------------------
+
+    /// Binds a non-blocking TCP listener strictly on `127.0.0.1:requested_port`
+    /// (`0` requests an ephemeral port). Returns the bound port, or `< 0` on error.
+    fn msys_ipc_listen(requested_port: u32) -> i32 = "msys_ipc_listen"
+
+    /// Accepts pending loopback clients and drains sockets. Returns `0` when no
+    /// complete HTTP request is ready, `> 0` bytes copied into `req_out` (with
+    /// the 4-byte little-endian client ID in `client_id_out`), or `-1` on error.
+    fn msys_ipc_poll_req(mut client_id_out: [u8], mut req_out: [u8]) -> i32 = "msys_ipc_poll_req"
+
+    /// Sends `resp` to `client_id` and closes the connection. Returns bytes sent
+    /// or `-1` on error.
+    fn msys_ipc_send_resp(client_id: i32, resp: [u8]) -> i32 = "msys_ipc_send_resp"
+
+    /// Closes all active IPC clients and the listener socket.
+    fn msys_ipc_close() = "msys_ipc_close"
+
+    /// Sends raw HTTP request `req` to `127.0.0.1:port` and reads the response
+    /// into `resp_out` within `timeout_ms`. Returns bytes read (`>= 0`), or `< 0`
+    /// on error (`-1` args, `-2` connect, `-3` send, `-4` timeout).
+    fn msys_http_get_local(port: u32, req: [u8], mut resp_out: [u8], timeout_ms: u32) -> i32 = "msys_http_get_local"
+
+    /// Returns the current operating system process ID.
+    fn msys_pid() -> u64 = "msys_pid"
+
+    // -----------------------------------------------------------------------
+    // JNI callback bridge registration
+    // -----------------------------------------------------------------------
+
+    /// Registers native function-pointer addresses for the
+    /// `Java_com_marrow_bridge_MarrowNative_*` forwarders. Optional: when unset,
+    /// the bridge lazily resolves `marrow_*` and `blood_*` from its own module.
+    fn msys_register_jni_cbs(
+        abi_version: u64,
+        init: u64,
+        shutdown: u64,
+        dispatch: u64,
+        on_resize: u64,
+        poll_control: u64,
+        query: u64,
+        thread_enter: u64,
+        thread_leave: u64,
+        last_trap: u64,
+    ) = "msys_register_jni_cbs"
+}
+
+test "pid and gl init without context" {
+    provide { SysC } {
+        let pid = SysC.msys_pid()
+        assert pid > 0u64
+
+        // Calling GL init with no current context must return cleanly (< 0).
+        let gl_rc = SysC.msys_gl_init(0u64)
+        assert gl_rc < 0i32
+
+        // Every GL helper must link cleanly and no-op safely without a context.
+        SysC.msys_gl_save_state()
+        SysC.msys_gl_restore_state()
+        let info_buf: [u8; 64] = [0u8; 64]
+        let err_buf: [u8; 64] = [0u8; 64]
+        let fmt_buf: [u8; 4] = [0u8; 4]
+        let bin_buf: [u8; 16] = [0u8; 16]
+        let mat: [f32; 16] = [0.0f32; 16]
+        let px: [u8; 16] = [0u8; 16]
+        let inst: [u8; 32] = [0u8; 32]
+        assert SysC.msys_gl_vendor_info(mut info_buf) == -1i32
+        assert SysC.msys_gl_compile_program("v", "f", mut err_buf) == 0u32
+        assert SysC.msys_gl_get_prog_binary(1u32, mut fmt_buf, mut bin_buf) == 0i64
+        assert SysC.msys_gl_load_prog_binary(1u32, bin_buf) == 0u32
+        SysC.msys_gl_delete_program(0u32)
+        SysC.msys_gl_use_program(0u32)
+        SysC.msys_gl_bind_ubo_block(0u32, "BloodUbo", 0u32)
+        SysC.msys_gl_uniform1i(0u32, "uTex", 0i32)
+        SysC.msys_gl_uniform4f(0u32, "uCol", 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        SysC.msys_gl_uniform_mat4(0u32, "uMvp", false, mat)
+        assert SysC.msys_gl_create_buffer(64u64, 0u32) == 0u32
+        SysC.msys_gl_delete_buffer(0u32)
+        SysC.msys_gl_update_buffer(0u32, 0u32, 0u64, bin_buf)
+        SysC.msys_gl_bind_ubo_base(0u32, 0u32, 0u64, 64u64)
+        assert SysC.msys_gl_create_tex2d(4i32, 4i32, 0x8058u32, 0x1908u32, 0x1401u32, 0x2601i32, 0x812Fi32) == 0u32
+        SysC.msys_gl_delete_tex2d(0u32)
+        SysC.msys_gl_upload_tex2d(0u32, 2i32, 2i32, 0x1908u32, 0x1401u32, px)
+        SysC.msys_gl_bind_tex_unit(0u32, 0u32)
+        assert SysC.msys_gl_create_fbo(0u32, 0u32, 0u32, 0u32) == 0u32
+        SysC.msys_gl_delete_fbo(0u32)
+        SysC.msys_gl_bind_fbo(0u32, 0i32, 0i32)
+        SysC.msys_gl_blit_depth(0u32, 0u32, 4i32, 4i32)
+        SysC.msys_gl_blit_color(0u32, 0u32, 4i32, 4i32, 4i32, 4i32, 1i32)
+        assert SysC.msys_gl_create_vao() == 0u32
+        SysC.msys_gl_delete_vao(0u32)
+        SysC.msys_gl_draw_fullscreen(0u32)
+        assert SysC.msys_gl_create_ui_vao(1u32) == 0u32
+        SysC.msys_gl_draw_ui_instanced(1u32, 1u32, inst, 1i32)
+        assert SysC.msys_gl_read_pbo_rgba8(0u32, 0i32, 0i32, 2i32, 2i32, mut px) == -1i32
+        SysC.msys_gl_clear_color(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        SysC.msys_gl_timer_begin()
+        assert SysC.msys_gl_timer_end_ns() == 0u64
+
+        // JNI callback registration links cleanly with zero pointers.
+        SysC.msys_register_jni_cbs(0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64)
+    }
+}
+
+test "dynload empty slot bounds" {
+    provide { SysC } {
+        assert SysC.msys_dyn_is_loaded(0u32) == 0i32
+        assert SysC.msys_dyn_is_loaded(999u32) == 0i32
+        assert SysC.msys_dyn_gen(0u32) == 0u32
+        let trap: [u8; 64] = [0u8; 64]
+        assert SysC.msys_dyn_call(0u32, 0u64, 0u64, 0u64, mut trap) == -1i64
+        assert SysC.msys_dyn_load_slot(300u32, "a", "b") == -1i32
+        SysC.msys_dyn_sweep_stale("C:\\nonexistent_marrow_shadow_dir_12345")
+        SysC.msys_dyn_retire_slot(0u32)
+    }
+}
+
+test "mmap read package manifest and null mem guard" {
+    provide { SysC } {
+        // Null address guards must be safe no-ops.
+        let scratch: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        SysC.msys_mem_copy(0u64, mut scratch)
+        SysC.msys_mem_write(0u64, scratch)
+        assert scratch[0] == 1u8
+
+        // Map marrow/sys/package.blood read-only and verify prefix "Package".
+        let sz = SysC.msys_mmap_open(0u32, "marrow/sys/package.blood")
+        assert sz > 16i64
+        let addr = SysC.msys_mmap_addr(0u32)
+        let len = SysC.msys_mmap_len(0u32)
+        assert addr != 0u64
+        assert len == sz.to_u64()
+
+        let head: [u8; 7] = [0u8; 7]
+        SysC.msys_mem_copy(addr, mut head)
+        assert head[0] == 80u8
+        assert head[1] == 97u8
+        assert head[2] == 99u8
+        assert head[3] == 107u8
+        assert head[4] == 97u8
+        assert head[5] == 103u8
+        assert head[6] == 101u8
+
+        SysC.msys_mmap_close(0u32)
+        assert SysC.msys_mmap_addr(0u32) == 0u64
+        assert SysC.msys_mmap_len(0u32) == 0u64
+        assert SysC.msys_mmap_open(99u32, "marrow/sys/package.blood") == -1i64
+    }
+}
+
+test "ipc loopback listen poll and timeout" {
+    provide { SysC } {
+        let port = SysC.msys_ipc_listen(0u32)
+        assert port > 0i32
+        assert port <= 65535i32
+
+        let cid: [u8; 4] = [0u8; 4]
+        let req_buf: [u8; 256] = [0u8; 256]
+        assert SysC.msys_ipc_poll_req(mut cid, mut req_buf) == 0i32
+
+        // Local client connecting with short timeout sends request cleanly;
+        // without a concurrent reader it times out (-4) and delivers the request.
+        let resp: [u8; 256] = [0u8; 256]
+        let rc = SysC.msys_http_get_local(
+            port.to_u32(),
+            "GET /state HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            mut resp,
+            60u32,
+        )
+        assert rc == -4i32
+
+        // Drain the queued request on the server side.
+        let got = SysC.msys_ipc_poll_req(mut cid, mut req_buf)
+        assert got > 0i32
+        assert req_buf[0] == 71u8
+        assert req_buf[1] == 69u8
+        assert req_buf[2] == 84u8
+
+        let client_id: i32 = cid[0].to_i32()
+            | (cid[1].to_i32() << 8i32)
+            | (cid[2].to_i32() << 16i32)
+            | (cid[3].to_i32() << 24i32)
+        assert client_id >= 0i32
+        assert client_id < 8i32
+
+        // Send response (peer already closed, must close slot cleanly without crash).
+        let _sent = SysC.msys_ipc_send_resp(client_id, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+
+        // Verify POST with Content-Length is buffered completely.
+        let _rc2 = SysC.msys_http_get_local(
+            port.to_u32(),
+            "POST /act HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\r\nhello",
+            mut resp,
+            40u32,
+        )
+        let got2 = SysC.msys_ipc_poll_req(mut cid, mut req_buf)
+        assert got2 == 63i32
+        assert req_buf[58] == 104u8
+        assert req_buf[62] == 111u8
+
+        SysC.msys_ipc_close()
+        assert SysC.msys_ipc_poll_req(mut cid, mut req_buf) == -1i32
+    }
+}

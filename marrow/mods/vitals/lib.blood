@@ -1,0 +1,319 @@
+namespace vitals
+
+// Quiet FPS, frame-time sparkline, boot time, and per-mod telemetry HUD.
+// Press F6 to toggle visibility; click More to expand the 120-frame card.
+
+/// Rolling frame-time ring capacity.
+pub const WINDOW_FRAMES: u32 = 120u32
+/// Exact serialized byte length of `VitalsState` for live hot reload.
+pub const SERIALIZED_BYTES: u32 = 516u32
+
+priv const STATE_MAGIC: u32 = 0x56544C31u32
+priv const COL_TEXT: u32 = 0xFAFAFAFFu32
+priv const COL_TEXT_SEC: u32 = 0xAEAEAEFFu32
+priv const COL_TEXT_MUTED: u32 = 0x808080FFu32
+priv const COL_HEALTHY: u32 = 0x6BD586FFu32
+priv const COL_WARN: u32 = 0xF2CF76FFu32
+priv const COL_TRAP: u32 = 0xF17471FFu32
+
+/// Persistent client state for the Vitals telemetry HUD.
+pub struct VitalsState {
+    pub visible: bool
+    pub expanded: bool
+    pub samples_ms: [f32; 120]
+    pub sample_head: u32
+    pub sample_count: u32
+    pub fps_ewma: f32
+    pub p95_ms: f32
+    pub p1_low_fps: f32
+    pub boot_us: u64
+}
+
+/// Creates a visible, collapsed `VitalsState` with an empty sample ring.
+pub fn VitalsState.new() -> VitalsState {
+    VitalsState {
+        visible: true, expanded: false, samples_ms: [0.0f32; 120],
+        sample_head: 0u32, sample_count: 0u32, fps_ewma: 0.0f32,
+        p95_ms: 0.0f32, p1_low_fps: 0.0f32, boot_us: 0u64,
+    }
+}
+
+priv fn clamp_count(c: u32) -> u32 {
+    if c > WINDOW_FRAMES { WINDOW_FRAMES } else { c }
+}
+
+priv fn pct_index(n: u64, pct: u64) -> u64 {
+    let rank: u64 = (n * pct + 99u64) / 100u64
+    if rank == 0u64 { 0u64 } else if rank >= n { n - 1u64 } else { rank - 1u64 }
+}
+
+/// Records one frame duration in seconds and updates `fps_ewma`, `p95_ms`, and `p1_low_fps`.
+/// Performs zero heap allocations and ignores non-positive or non-finite values.
+pub fn record_frame(mut st: VitalsState, dt_sec: f32) {
+    if !(dt_sec > 0.0f32) || !std.f32.is_finite(dt_sec) { return }
+    let ms: f32 = math.clamp_f32(dt_sec * 1000.0f32, 0.01f32, 10000.0f32)
+    let head: u32 = st.sample_head % WINDOW_FRAMES
+    st.samples_ms[head.to_u64()] = ms
+    st.sample_head = (head + 1u32) % WINDOW_FRAMES
+    st.sample_count = clamp_count(st.sample_count + 1u32)
+
+    let inst_fps: f32 = 1000.0f32 / ms
+    st.fps_ewma = if st.sample_count == 1u32 || !(st.fps_ewma > 0.0f32) {
+        inst_fps
+    } else {
+        math.damp_exp(st.fps_ewma, inst_fps, 8.0f32, dt_sec)
+    }
+
+    let n: u64 = st.sample_count.to_u64()
+    let sorted: [f32; 120] = [0.0f32; 120]
+    for i in 0u64..n {
+        let key: f32 = st.samples_ms[i]
+        let j: u64 = i
+        while j > 0u64 && sorted[j - 1u64] > key {
+            sorted[j] = sorted[j - 1u64]
+            j -= 1u64
+        }
+        sorted[j] = key
+    }
+    st.p95_ms = sorted[pct_index(n, 95u64)]
+    let p99_ms: f32 = sorted[pct_index(n, 99u64)]
+    st.p1_low_fps = if p99_ms > 0.0f32 { 1000.0f32 / p99_ms } else { 0.0f32 }
+}
+
+/// Handles `F6` visibility toggling and records the current frame `dt`.
+pub fn on_tick(mut st: VitalsState) needs { marrow.Host } {
+    if marrow.Host.tapped(marrow.KEY_F6) { st.visible = !st.visible }
+    record_frame(mut st, marrow.Host.dt())
+}
+
+priv fn round_u32(v: f32) -> u32 {
+    if !(v > 0.0f32) || !std.f32.is_finite(v) { 0u32 } else { (math.clamp_f32(v, 0.0f32, 999999.0f32) + 0.5f32).to_u32() }
+}
+
+priv fn fmt_tenths(v: f32) -> str {
+    let t: u32 = (math.clamp_f32(v, 0.0f32, 99999.9f32) * 10.0f32 + 0.5f32).to_u32()
+    "${t / 10u32}.${t % 10u32}"
+}
+
+/// Draws the quiet top-left `24pt` capsule and optional expanded `oc-2` card.
+pub fn on_hud(mut st: VitalsState) needs { marrow.Host, marrow.Ui } {
+    if !st.visible { return }
+    let mods: u32 = marrow.Host.mod_count()
+    let ms_avg: f32 = if st.fps_ewma > 0.0f32 { 1000.0f32 / st.fps_ewma } else { 0.0f32 }
+    let unit: str = if mods == 1u32 { "mod" } else { "mods" }
+    let summary: str = "${round_u32(st.fps_ewma)} FPS · ${fmt_tenths(ms_avg)} ms · ${mods} ${unit}"
+
+    let _: bool = marrow.Ui.panel("vitals.capsule", "", marrow.rect(8.0f32, 8.0f32, 240.0f32, 24.0f32))
+    marrow.Ui.text("vitals.summary", summary, 16.0f32, 14.0f32, COL_TEXT)
+    st.expanded = marrow.Ui.toggle("vitals.more", if st.expanded { "Less" } else { "More" }, st.expanded, marrow.rect(204.0f32, 10.0f32, 40.0f32, 20.0f32))
+    if !st.expanded { return }
+
+    let top_slot: [u32; 4] = [0u32; 4]
+    let top_us: [u32; 4] = [0u32; 4]
+    let top_n: u64 = 0u64
+    for s in 0u32..mods {
+        let us: u32 = marrow.Host.mod_info(s).last_us
+        let pos: u64 = top_n
+        while pos > 0u64 && us > top_us[pos - 1u64] {
+            if pos < 4u64 {
+                top_slot[pos] = top_slot[pos - 1u64]
+                top_us[pos] = top_us[pos - 1u64]
+            }
+            pos -= 1u64
+        }
+        if pos < 4u64 {
+            top_slot[pos] = s
+            top_us[pos] = us
+            if top_n < 4u64 { top_n += 1u64 }
+        }
+    }
+
+    let _: bool = marrow.Ui.panel("vitals.card", "", marrow.rect(8.0f32, 36.0f32, 240.0f32, 88.0f32 + top_n.to_f32() * 16.0f32))
+    let n: u64 = clamp_count(st.sample_count).to_u64()
+    let start: u64 = if n < WINDOW_FRAMES.to_u64() { 0u64 } else { (st.sample_head % WINDOW_FRAMES).to_u64() }
+    let ordered: [f32; 120] = [0.0f32; 120]
+    for k in 0u64..n { ordered[k] = st.samples_ms[(start + k) % WINDOW_FRAMES.to_u64()] }
+    let plot_col: u32 = if n == 0u64 || st.fps_ewma >= 60.0f32 { COL_HEALTHY } else if st.fps_ewma >= 30.0f32 { COL_WARN } else { COL_TRAP }
+    marrow.Ui.plot("vitals.spark", ordered[0u64..n], marrow.rect(16.0f32, 44.0f32, 224.0f32, 40.0f32), plot_col)
+
+    let boot: str = if st.boot_us >= 1000u64 { "${fmt_tenths(st.boot_us.to_f32() / 1000.0f32)} ms" } else { "${st.boot_us} us" }
+    marrow.Ui.text("vitals.stats", "p95 ${fmt_tenths(st.p95_ms)} ms · 1% ${round_u32(st.p1_low_fps)} fps · boot ${boot}", 16.0f32, 92.0f32, COL_TEXT_SEC)
+    for r in 0u64..top_n {
+        let id: str = marrow.Host.mod_id(top_slot[r])
+        let label: str = if id.is_empty() { "slot ${top_slot[r]}" } else { id }
+        marrow.Ui.text("vitals.mod.${r}", "${label} · ${top_us[r]} us", 16.0f32, 114.0f32 + r.to_f32() * 16.0f32, if r == 0u64 { COL_TEXT_SEC } else { COL_TEXT_MUTED })
+    }
+}
+
+priv fn finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+/// Encodes `st` as 516 little-endian bytes for state-preserving hot reload.
+/// Returns `SERIALIZED_BYTES` on success, or `0` if `out` is too small.
+pub fn serialize(st: VitalsState, mut out: [u8]) -> u32 {
+    if out.len() < SERIALIZED_BYTES.to_u64() { return 0u32 }
+    let flags: u32 = (if st.visible { 1u32 } else { 0u32 }) | (if st.expanded { 2u32 } else { 0u32 })
+    std.bytes.store_u32_le_slice(mut out, 0u64, STATE_MAGIC)
+    std.bytes.store_u32_le_slice(mut out, 4u64, flags)
+    std.bytes.store_u32_le_slice(mut out, 8u64, st.sample_head % WINDOW_FRAMES)
+    std.bytes.store_u32_le_slice(mut out, 12u64, clamp_count(st.sample_count))
+    std.bytes.store_u32_le_slice(mut out, 16u64, st.fps_ewma.to_bits())
+    std.bytes.store_u32_le_slice(mut out, 20u64, st.p95_ms.to_bits())
+    std.bytes.store_u32_le_slice(mut out, 24u64, st.p1_low_fps.to_bits())
+    std.bytes.store_u64_le_slice(mut out, 28u64, st.boot_us)
+    for i in 0u64..120u64 { std.bytes.store_u32_le_slice(mut out, 36u64 + i * 4u64, st.samples_ms[i].to_bits()) }
+    SERIALIZED_BYTES
+}
+
+/// Restores `st` from bytes produced by `serialize`. Ignores truncated or mismatched payloads.
+pub fn deserialize(mut st: VitalsState, data: [u8]) {
+    if data.len() < SERIALIZED_BYTES.to_u64() || std.bytes.load_u32_le(data, 0u64) != STATE_MAGIC { return }
+    let flags: u32 = std.bytes.load_u32_le(data, 4u64)
+    st.visible = (flags & 1u32) != 0u32
+    st.expanded = (flags & 2u32) != 0u32
+    st.sample_head = std.bytes.load_u32_le(data, 8u64) % WINDOW_FRAMES
+    st.sample_count = clamp_count(std.bytes.load_u32_le(data, 12u64))
+    st.fps_ewma = finite_or_zero(std.f32.from_bits(std.bytes.load_u32_le(data, 16u64)))
+    st.p95_ms = finite_or_zero(std.f32.from_bits(std.bytes.load_u32_le(data, 20u64)))
+    st.p1_low_fps = finite_or_zero(std.f32.from_bits(std.bytes.load_u32_le(data, 24u64)))
+    st.boot_us = std.bytes.load_u64_le(data, 28u64)
+    for i in 0u64..120u64 {
+        let v: f32 = finite_or_zero(std.f32.from_bits(std.bytes.load_u32_le(data, 36u64 + i * 4u64)))
+        st.samples_ms[i] = if v >= 0.0f32 { v } else { 0.0f32 }
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_hot_step(mut st: VitalsState) needs { marrow.Host } {
+    record_frame(mut st, 0.008f32)
+    on_tick(mut st)
+}
+
+test "vitals_f6_toggle" {
+    let sim = marrow.sim_new()
+    let st: VitalsState = VitalsState.new()
+    assert st.visible && !st.expanded
+
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
+    provide { marrow.SimHost(sim) } { on_tick(mut st); on_hud(mut st) }
+    assert !st.visible && st.sample_count == 1u32
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() }) == 0u64
+
+    marrow.sim_advance_frame(sim)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert !st.visible
+
+    marrow.sim_tap_key(sim, marrow.KEY_F6)
+    provide { marrow.SimHost(sim) } { on_tick(mut st) }
+    assert st.visible
+    marrow.sim_close(move sim)
+}
+
+test "vitals_percentiles_and_wrap" {
+    let st: VitalsState = VitalsState.new()
+    for _ in 0u32..30u32 { record_frame(mut st, 0.099f32) }
+    for _ in 0u32..100u32 { record_frame(mut st, 0.005f32) }
+    for _ in 0u32..18u32 { record_frame(mut st, 0.010f32) }
+    record_frame(mut st, 0.025f32)
+    record_frame(mut st, 0.025f32)
+    record_frame(mut st, 0.0f32)
+    record_frame(mut st, -0.016f32)
+    record_frame(mut st, std.f32.from_bits(0x7FC00000u32))
+
+    assert st.sample_count == 120u32 && st.sample_head == 30u32
+    assert std.f32.abs(st.p95_ms - 10.0f32) < 0.01f32
+    assert std.f32.abs(st.p1_low_fps - 40.0f32) < 0.05f32
+    assert std.f32.abs(st.fps_ewma - 95.55f32) < 1.0f32
+}
+
+test "vitals_hud_semantic_tree" {
+    let sim = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        let times: [u32; 5] = [80u32, 420u32, 15u32, 910u32, 260u32]
+        let names: [str; 5] = ["vitals", "optic", "probe", "bloodstream", "siphon"]
+        for k in 0u64..5u64 {
+            s.mods.push(marrow.ModInfo { slot: k.to_u32(), caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: true, last_us: times[k] })
+            s.mod_ids.push(names[k].clone())
+        }
+    })
+    let st: VitalsState = VitalsState.new()
+    st.boot_us = 1450u64
+    record_frame(mut st, 1.0f32 / 164.0f32)
+
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.tree.len() == 3u64
+            && s.tree[0u64].role == marrow.UiRole.Panel && s.tree[0u64].bounds.h == 24.0f32
+            && s.tree[1u64].label == "164 FPS · 6.1 ms · 5 mods"
+            && s.tree[2u64].role == marrow.UiRole.Toggle && s.tree[2u64].label == "More" && !s.tree[2u64].checked
+    })
+
+    marrow.sim_advance_frame(sim)
+    record_frame(mut st, 0.0125f32)
+    marrow.sim_click(sim, "vitals.more")
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert st.expanded
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.tree.len() == 10u64 && s.tree[2u64].checked
+            && s.tree[3u64].id == "vitals.card" && s.tree[3u64].role == marrow.UiRole.Panel
+            && s.tree[4u64].id == "vitals.spark" && s.tree[4u64].role == marrow.UiRole.Plot
+            && std.f32.abs(s.tree[4u64].value - 12.5f32) < 0.01f32
+            && s.tree[5u64].label == "p95 12.5 ms · 1% 80 fps · boot 1.5 ms"
+            && s.tree[6u64].label == "bloodstream · 910 us"
+            && s.tree[7u64].label == "optic · 420 us"
+            && s.tree[8u64].label == "siphon · 260 us"
+            && s.tree[9u64].label == "vitals · 80 us"
+    })
+
+    marrow.sim_advance_frame(sim)
+    for _ in 0u32..125u32 { record_frame(mut st, 0.004f32) }
+    record_frame(mut st, 0.019f32)
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.tree[2u64].label == "Less" && std.f32.abs(s.tree[4u64].value - 19.0f32) < 0.01f32
+    })
+
+    marrow.sim_advance_frame(sim)
+    marrow.sim_click(sim, "vitals.more")
+    provide { marrow.SimHost(sim) } { on_hud(mut st) }
+    assert !st.expanded
+    marrow.sim_close(move sim)
+}
+
+test "vitals_serialize_roundtrip" {
+    let src: VitalsState = VitalsState.new()
+    src.visible = false
+    src.expanded = true
+    src.boot_us = 48210u64
+    for i in 0u32..137u32 { record_frame(mut src, 0.004f32 + (i % 11u32).to_f32() * 0.001f32) }
+
+    let tiny: [u8; 32] = [0u8; 32]
+    assert serialize(src, mut tiny) == 0u32
+    let buf: [u8; 516] = [0u8; 516]
+    assert serialize(src, mut buf) == SERIALIZED_BYTES
+
+    let dst: VitalsState = VitalsState.new()
+    deserialize(mut dst, buf)
+    assert dst.visible == src.visible && dst.expanded == src.expanded
+    assert dst.sample_head == src.sample_head && dst.sample_count == src.sample_count && dst.boot_us == src.boot_us
+    assert dst.fps_ewma.to_bits() == src.fps_ewma.to_bits()
+    assert dst.p95_ms.to_bits() == src.p95_ms.to_bits()
+    assert dst.p1_low_fps.to_bits() == src.p1_low_fps.to_bits()
+    for k in 0u64..120u64 { assert dst.samples_ms[k].to_bits() == src.samples_ms[k].to_bits() }
+
+    buf[0u64] = 0u8
+    let untouched: VitalsState = VitalsState.new()
+    deserialize(mut untouched, buf)
+    deserialize(mut untouched, tiny)
+    assert untouched.visible && untouched.sample_count == 0u32
+}
+
+test "vitals_zero_alloc_hot_path" {
+    let sim = marrow.sim_new()
+    let st: VitalsState = VitalsState.new()
+    for i in 0u32..125u32 { record_frame(mut st, 0.006f32 + (i % 5u32).to_f32() * 0.001f32) }
+    provide { marrow.SimHost(sim) } { zero_alloc_hot_step(mut st) }
+    assert st.sample_count == 120u32
+    marrow.sim_close(move sim)
+}

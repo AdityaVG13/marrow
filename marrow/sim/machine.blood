@@ -1,0 +1,373 @@
+namespace sim
+
+/// Discriminant tag for `MachineKind.Extractor`.
+pub const KIND_EXTRACTOR: u8 = 0u8
+/// Discriminant tag for `MachineKind.Smelter`.
+pub const KIND_SMELTER: u8 = 1u8
+/// Discriminant tag for `MachineKind.Conduit`.
+pub const KIND_CONDUIT: u8 = 2u8
+/// Discriminant tag for `MachineKind.Tank`.
+pub const KIND_TANK: u8 = 3u8
+
+/// Default raw item ID emitted by a newly added `Extractor`.
+pub const DEFAULT_RAW_ITEM: u16 = 1u16
+/// Default smelted item ID emitted by a newly added `Smelter`.
+pub const DEFAULT_REFINED_ITEM: u16 = 2u16
+/// Work units of `progress` required for a `Smelter` to refine one item.
+pub const SMELT_WORK: u16 = 10u16
+
+/// Default energy/item buffer capacity for each machine kind.
+priv const CAP_EXTRACTOR: u32 = 10000u32
+priv const CAP_SMELTER: u32 = 4000u32
+priv const CAP_CONDUIT: u32 = 2000u32
+priv const CAP_TANK: u32 = 65000u32
+priv const MAX_ITEM_QTY: u32 = 65535u32
+
+/// Node role inside a `MachineWorld` logistics and processing graph.
+@derive(Copy, Eq)
+pub enum MachineKind {
+    Extractor
+    Smelter
+    Conduit
+    Tank
+}
+
+/// Converts a `MachineKind` into its compact `u8` SoA column discriminant.
+pub fn machine_kind_to_u8(kind: MachineKind) -> u8 {
+    match kind {
+        MachineKind.Extractor => KIND_EXTRACTOR
+        MachineKind.Smelter => KIND_SMELTER
+        MachineKind.Conduit => KIND_CONDUIT
+        MachineKind.Tank => KIND_TANK
+    }
+}
+
+/// Converts a raw `u8` discriminant back into a `MachineKind`, or `.None` if out of range.
+pub fn machine_kind_from_u8(raw: u8) -> Option<MachineKind> {
+    if raw == KIND_EXTRACTOR {
+        .Some(MachineKind.Extractor)
+    } else if raw == KIND_SMELTER {
+        .Some(MachineKind.Smelter)
+    } else if raw == KIND_CONDUIT {
+        .Some(MachineKind.Conduit)
+    } else if raw == KIND_TANK {
+        .Some(MachineKind.Tank)
+    } else {
+        .None
+    }
+}
+
+/// Contiguous Structure-of-Arrays (SoA) factory and tech-mod simulation graph.
+///
+/// `Extractor`, `Conduit`, and `Tank` nodes store items in `out_qty` / `out_item`
+/// so conduits and tanks act as single-slot passthrough or storage buffers.
+/// `Smelter` nodes receive raw items into `in_qty` / `in_item` and emit processed
+/// items into `out_qty` / `out_item`, keeping energy locally instead of forwarding it.
+pub struct MachineWorld {
+    /// Machine kind tag (`KIND_*`) per node.
+    pub kind: Vec<u8>
+    /// Stored energy per node.
+    pub energy: Vec<u32>
+    /// Maximum energy (and item count, clamped to `65535`) per node.
+    pub cap: Vec<u32>
+    /// Accumulated processing work units per node.
+    pub progress: Vec<u16>
+    /// Per-tick generation or processing rate per node.
+    pub rate: Vec<u16>
+    /// Input item filter (`0` accepts any item) per node.
+    pub in_item: Vec<u16>
+    /// Buffered input item quantity per node.
+    pub in_qty: Vec<u16>
+    /// Output item ID per node.
+    pub out_item: Vec<u16>
+    /// Buffered output item quantity per node.
+    pub out_qty: Vec<u16>
+    /// World X coordinate per node.
+    pub x: Vec<i32>
+    /// World Y coordinate per node.
+    pub y: Vec<i32>
+    /// World Z coordinate per node.
+    pub z: Vec<i32>
+    /// Source node index per directed transfer edge.
+    pub edge_src: Vec<u32>
+    /// Destination node index per directed transfer edge.
+    pub edge_dst: Vec<u32>
+    /// Maximum energy and item units transferred per tick per edge.
+    pub edge_rate: Vec<u16>
+}
+
+priv fn min_u32(a: u32, b: u32) -> u32 {
+    if a < b { a } else { b }
+}
+
+priv fn default_cap(kind: MachineKind) -> u32 {
+    match kind {
+        MachineKind.Extractor => CAP_EXTRACTOR
+        MachineKind.Smelter => CAP_SMELTER
+        MachineKind.Conduit => CAP_CONDUIT
+        MachineKind.Tank => CAP_TANK
+    }
+}
+
+/// Allocates an empty `MachineWorld` with column capacity pre-reserved for `cap_nodes` nodes.
+pub fn MachineWorld.new(cap_nodes: u64) -> MachineWorld {
+    let cap_edges: u64 = cap_nodes * 2u64
+    MachineWorld {
+        kind: Vec.with_capacity<u8>(cap_nodes)
+        energy: Vec.with_capacity<u32>(cap_nodes)
+        cap: Vec.with_capacity<u32>(cap_nodes)
+        progress: Vec.with_capacity<u16>(cap_nodes)
+        rate: Vec.with_capacity<u16>(cap_nodes)
+        in_item: Vec.with_capacity<u16>(cap_nodes)
+        in_qty: Vec.with_capacity<u16>(cap_nodes)
+        out_item: Vec.with_capacity<u16>(cap_nodes)
+        out_qty: Vec.with_capacity<u16>(cap_nodes)
+        x: Vec.with_capacity<i32>(cap_nodes)
+        y: Vec.with_capacity<i32>(cap_nodes)
+        z: Vec.with_capacity<i32>(cap_nodes)
+        edge_src: Vec.with_capacity<u32>(cap_edges)
+        edge_dst: Vec.with_capacity<u32>(cap_edges)
+        edge_rate: Vec.with_capacity<u16>(cap_edges)
+    }
+}
+
+/// Appends a machine node to `w` and returns its zero-based node index.
+pub fn MachineWorld.add_node(
+    mut w: MachineWorld,
+    kind: MachineKind,
+    x: i32,
+    y: i32,
+    z: i32,
+    rate: u16,
+) -> u32 {
+    let id: u32 = w.kind.len().to_u32()
+    let tag: u8 = machine_kind_to_u8(kind)
+    let in_id: u16 = if tag == KIND_SMELTER { DEFAULT_RAW_ITEM } else { 0u16 }
+    let out_id: u16 = if tag == KIND_EXTRACTOR {
+        DEFAULT_RAW_ITEM
+    } else if tag == KIND_SMELTER {
+        DEFAULT_REFINED_ITEM
+    } else {
+        0u16
+    }
+    w.kind.push(tag)
+    w.energy.push(0u32)
+    w.cap.push(default_cap(kind))
+    w.progress.push(0u16)
+    w.rate.push(rate)
+    w.in_item.push(in_id)
+    w.in_qty.push(0u16)
+    w.out_item.push(out_id)
+    w.out_qty.push(0u16)
+    w.x.push(x)
+    w.y.push(y)
+    w.z.push(z)
+    id
+}
+
+/// Adds a directed transfer edge `src -> dst` transferring up to `rate` energy and `rate` items per tick.
+/// Out-of-bounds indices and self-loops are ignored.
+pub fn MachineWorld.connect(mut w: MachineWorld, src: u32, dst: u32, rate: u16) {
+    let n: u32 = w.kind.len().to_u32()
+    if src < n && dst < n && src != dst {
+        w.edge_src.push(src)
+        w.edge_dst.push(dst)
+        w.edge_rate.push(rate)
+    }
+}
+
+/// Configures the input and output item IDs for `node`. Out-of-bounds indices are ignored.
+pub fn MachineWorld.set_recipe(mut w: MachineWorld, node: u32, in_item: u16, out_item: u16) {
+    let idx: u64 = node.to_u64()
+    if idx < w.in_item.len() {
+        w.in_item[idx] = in_item
+        w.out_item[idx] = out_item
+    }
+}
+
+/// Returns the number of machine nodes in `w`.
+pub fn MachineWorld.node_count(w: MachineWorld) -> u32 {
+    w.kind.len().to_u32()
+}
+
+/// Returns the number of directed transfer edges in `w`.
+pub fn MachineWorld.edge_count(w: MachineWorld) -> u32 {
+    w.edge_src.len().to_u32()
+}
+
+/// Returns the sum of stored energy across all nodes in `w`.
+pub fn MachineWorld.total_energy(w: MachineWorld) -> u64 {
+    let n: u64 = w.energy.len()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        sum += w.energy[i].to_u64()
+        i += 1u64
+    }
+    sum
+}
+
+/// Returns the sum of buffered input and output items across all nodes in `w`.
+pub fn MachineWorld.total_items(w: MachineWorld) -> u64 {
+    let n: u64 = w.in_qty.len()
+    let sum: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        sum += w.in_qty[i].to_u64() + w.out_qty[i].to_u64()
+        i += 1u64
+    }
+    sum
+}
+
+/// Advances the factory simulation by `ticks` deterministic ticks with zero heap allocation.
+///
+/// Each tick executes three phases:
+/// 1. `Extractor` nodes generate up to `rate` output items and `rate` energy, clamped to `cap`.
+/// 2. Directed edges move up to `edge_rate` energy (except out of `Smelter` sinks) and up to
+///    `edge_rate` compatible items from `src` to `dst`, clamped to destination capacity.
+/// 3. `Smelter` nodes with available input, energy, and output room advance `progress += rate`,
+///    consuming 1 input item and 1 energy per `SMELT_WORK` units to emit 1 output item.
+///
+/// Returns the total number of energy and item units transferred across edges.
+pub fn MachineWorld.tick_step(mut w: MachineWorld, ticks: u32) -> u64 {
+    let n: u64 = w.kind.len()
+    let m: u64 = w.edge_src.len()
+    let work: u32 = SMELT_WORK.to_u32()
+    let transferred: u64 = 0u64
+    let t: u32 = 0u32
+    while t < ticks {
+        // Phase 1: Extractors generate out_qty and energy.
+        let i: u64 = 0u64
+        while i < n {
+            if w.kind[i] == KIND_EXTRACTOR {
+                let r: u32 = w.rate[i].to_u32()
+                let c: u32 = w.cap[i]
+                let e: u32 = w.energy[i]
+                let space_e: u32 = if c > e { c - e } else { 0u32 }
+                w.energy[i] = e + min_u32(r, space_e)
+
+                let icap: u32 = min_u32(c, MAX_ITEM_QTY)
+                let oq: u32 = w.out_qty[i].to_u32()
+                let space_i: u32 = if icap > oq { icap - oq } else { 0u32 }
+                w.out_qty[i] = (oq + min_u32(r, space_i)).to_u16()
+            }
+            i += 1u64
+        }
+
+        // Phase 2: Edges transfer energy and compatible items src -> dst.
+        let eidx: u64 = 0u64
+        while eidx < m {
+            let s: u64 = w.edge_src[eidx].to_u64()
+            let d: u64 = w.edge_dst[eidx].to_u64()
+            if s < n && d < n && s != d {
+                let er: u32 = w.edge_rate[eidx].to_u32()
+                let sk: u8 = w.kind[s]
+                let dk: u8 = w.kind[d]
+                let dc: u32 = w.cap[d]
+
+                // Energy transfer (Smelters retain energy for processing).
+                let se: u32 = w.energy[s]
+                let de: u32 = w.energy[d]
+                let dspace_e: u32 = if dc > de { dc - de } else { 0u32 }
+                let allow_e: u32 = if sk == KIND_SMELTER { 0u32 } else { 1u32 }
+                let move_e: u32 = min_u32(min_u32(se, er), dspace_e) * allow_e
+                w.energy[s] = se - move_e
+                w.energy[d] = de + move_e
+
+                // Item transfer.
+                let sq: u32 = w.out_qty[s].to_u32()
+                let s_item: u16 = w.out_item[s]
+                let dicap: u32 = min_u32(dc, MAX_ITEM_QTY)
+                let move_i: u32 = 0u32
+                if sq > 0u32 {
+                    if dk == KIND_SMELTER {
+                        let d_item: u16 = w.in_item[d]
+                        if d_item == 0u16 || d_item == s_item {
+                            let dq: u32 = w.in_qty[d].to_u32()
+                            let dspace_i: u32 = if dicap > dq { dicap - dq } else { 0u32 }
+                            move_i = min_u32(min_u32(sq, er), dspace_i)
+                            w.out_qty[s] = (sq - move_i).to_u16()
+                            w.in_qty[d] = (dq + move_i).to_u16()
+                        }
+                    } else {
+                        let dq: u32 = w.out_qty[d].to_u32()
+                        let d_item: u16 = w.out_item[d]
+                        if dq == 0u32 || d_item == 0u16 || d_item == s_item {
+                            let dspace_i: u32 = if dicap > dq { dicap - dq } else { 0u32 }
+                            move_i = min_u32(min_u32(sq, er), dspace_i)
+                            if move_i > 0u32 {
+                                w.out_qty[s] = (sq - move_i).to_u16()
+                                w.out_qty[d] = (dq + move_i).to_u16()
+                                if dq == 0u32 && s_item != 0u16 {
+                                    w.out_item[d] = s_item
+                                }
+                            }
+                        }
+                    }
+                }
+                transferred += move_e.to_u64() + move_i.to_u64()
+            }
+            eidx += 1u64
+        }
+
+        // Phase 3: Smelters consume input items and energy to emit output items.
+        let j: u64 = 0u64
+        while j < n {
+            if w.kind[j] == KIND_SMELTER {
+                let iq: u32 = w.in_qty[j].to_u32()
+                let en: u32 = w.energy[j]
+                let oq: u32 = w.out_qty[j].to_u32()
+                let icap: u32 = min_u32(w.cap[j], MAX_ITEM_QTY)
+                let space_o: u32 = if icap > oq { icap - oq } else { 0u32 }
+                let max_ops: u32 = min_u32(min_u32(iq, en), space_o)
+                if max_ops > 0u32 {
+                    let next_p: u32 = w.progress[j].to_u32() + w.rate[j].to_u32()
+                    let ready: u32 = next_p / work
+                    let did: u32 = min_u32(ready, max_ops)
+                    let rem: u32 = next_p - did * work
+                    w.in_qty[j] = (iq - did).to_u16()
+                    w.energy[j] = en - did
+                    w.out_qty[j] = (oq + did).to_u16()
+                    w.progress[j] = min_u32(rem, work - 1u32).to_u16()
+                }
+            }
+            j += 1u64
+        }
+
+        t += 1u32
+    }
+    transferred
+}
+
+/// Builds a deterministic factory of `node_count` machines arranged as repeating
+/// `Extractor -> Conduit -> Smelter -> Tank` lines across a compact grid.
+pub fn build_demo_factory(node_count: u32) -> MachineWorld {
+    let w: MachineWorld = MachineWorld.new(node_count.to_u64())
+    let i: u32 = 0u32
+    while i < node_count {
+        let lane: u32 = i / 4u32
+        let stage: u32 = i % 4u32
+        let gx: i32 = ((lane % 64u32) * 5u32 + stage).to_i32()
+        let gz: i32 = ((lane / 64u32) * 2u32).to_i32()
+        let gy: i32 = 64i32
+        if stage == 0u32 {
+            let _: u32 = MachineWorld.add_node(mut w, MachineKind.Extractor, gx, gy, gz, 8u16)
+        } else if stage == 1u32 {
+            let _: u32 = MachineWorld.add_node(mut w, MachineKind.Conduit, gx, gy, gz, 16u16)
+        } else if stage == 2u32 {
+            let _: u32 = MachineWorld.add_node(mut w, MachineKind.Smelter, gx, gy, gz, 20u16)
+        } else {
+            let _: u32 = MachineWorld.add_node(mut w, MachineKind.Tank, gx, gy, gz, 16u16)
+        }
+        i += 1u32
+    }
+    let j: u32 = 0u32
+    while j < node_count {
+        let stage: u32 = j % 4u32
+        if stage < 3u32 && j + 1u32 < node_count {
+            MachineWorld.connect(mut w, j, j + 1u32, 16u16)
+        }
+        j += 1u32
+    }
+    w
+}

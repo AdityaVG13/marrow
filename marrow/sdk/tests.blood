@@ -1,0 +1,371 @@
+namespace marrow
+
+// ---------------------------------------------------------------------------
+// 1. Minimal 12-line starter mod (needs only `Host`)
+// ---------------------------------------------------------------------------
+
+priv fn hello_mod_tick() -> bool needs { Host } {
+    if !Host.tapped(KEY_F6) {
+        return false
+    }
+    let p: Vec3d = Host.pos()
+    let (yaw, _pitch): (f32, f32) = Host.angles()
+    Host.log(LogLevel.Info, "ping frame=${Host.frame()} dim=${Host.dim()} y=${p.y} yaw=${yaw}")
+    Host.cmd("/say hello from marrow")
+    true
+}
+
+test "sdk_host_only_starter_mod" {
+    assert SDK_VERSION == 1u32
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pos = Vec3d { x: 10.0f64, y: 64.0f64, z: -5.0f64 }
+        st.yaw = 90.0f32
+        st.pitch = -15.0f32
+        st.dim = -1i32
+        st.pointer_x = 320.0f32
+        st.pointer_y = 180.0f32
+        st.mouse_buttons = 1u32
+        st.scroll = 2.5f32
+        st.mods.push(ModInfo { slot: 0u32, caps_mask: 3u64, hooks_mask: 4u64, traps: 0u32, enabled: true, last_us: 12u32 })
+        st.mod_ids.push("hello")
+        let blob: Vec<u8> = std.bytes.of_str("marrow-asset")
+        st.assets.insert(channel_hash("hello:banner.txt"), move blob)
+    })
+
+    provide { SimHost(s) } {
+        assert Host.mc_version() == 12101u32
+        assert Host.frame() == 0u64
+        assert Host.dt() > 0.016f32 && Host.dt() < 0.017f32
+        assert !hello_mod_tick()
+        let (mx, my): (f32, f32) = Host.pointer()
+        assert mx == 320.0f32 && my == 180.0f32
+        assert Host.mouse_down(0u32)
+        assert !Host.mouse_down(1u32)
+        assert Host.scroll() == 2.5f32
+        Host.cursor(true)
+        assert Host.mod_count() == 1u32
+        assert Host.mod_id(0u32) == "hello"
+        assert Host.mod_id(9u32) == ""
+        assert Host.mod_info(0u32).last_us == 12u32
+        assert !Host.mod_info(9u32).enabled
+        Host.mod_toggle(0u32, false)
+        assert !Host.mod_info(0u32).enabled
+        assert Host.mod_reload(0u32)
+        assert !Host.mod_reload(9u32)
+
+        let abuf: [u8; 6] = [0u8; 6]
+        let alen: i64 = Host.asset(channel_hash("hello:banner.txt"), mut abuf)
+        assert alen == 12i64
+        assert abuf[0u64] == 109u8 && abuf[5u64] == 119u8
+        assert Host.asset(channel_hash("missing"), mut abuf) == -1i64
+    }
+
+    sim_tap_key(s, KEY_F6)
+    provide { SimHost(s) } {
+        assert hello_mod_tick()
+    }
+
+    sim_advance_frame(s)
+    provide { SimHost(s) } {
+        assert Host.frame() == 1u64
+        assert Host.time_ns() > 16000000u64
+        assert Host.scroll() == 0.0f32
+        assert !Host.tapped(KEY_F6)
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.cursor_grabbed
+            && st.logs.len() == 1u64
+            && st.logs[0u64].0 == LogLevel.Info
+            && st.commands.len() == 1u64
+            && st.commands[0u64] == "/say hello from marrow"
+            && st.reloaded_slots.len() == 1u64
+            && st.reloaded_slots[0u64] == 0u32
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 2. Interactive `Host + Ui` drawer mod and semantic `UiNode` tree
+// ---------------------------------------------------------------------------
+
+priv fn ui_mod_draw(exposure: f32, enabled: bool) -> (bool, bool, f32, bool, str) needs { Host, Ui } {
+    let open: bool = Ui.panel("drawer", "Marrow", rect(16.0f32, 16.0f32, 280.0f32, 240.0f32))
+    let tab_hit: bool = Ui.tab("tab_fx", "Effects", true, rect(24.0f32, 48.0f32, 90.0f32, 24.0f32))
+    let btn_hit: bool = Ui.button("btn_reset", "Reset", rect(24.0f32, 80.0f32, 100.0f32, 28.0f32))
+    let next_exp: f32 = Ui.slider("sld_exp", "Exposure", exposure, 0.25f32, 2.0f32, rect(24.0f32, 116.0f32, 200.0f32, 20.0f32))
+    let next_on: bool = Ui.toggle("tgl_bloom", "Bloom", enabled, rect(24.0f32, 144.0f32, 120.0f32, 20.0f32))
+    Ui.text("lbl_ver", "MC ${Host.mc_version()}", 24.0f32, 172.0f32, 0xFFFFFFFFu32)
+    let search: str = Ui.input("inp_find", "", rect(24.0f32, 196.0f32, 180.0f32, 22.0f32))
+    let samples: [f32; 3] = [14.0f32, 16.0f32, 12.5f32]
+    Ui.plot("plt_ms", samples, rect(24.0f32, 224.0f32, 180.0f32, 24.0f32), 0xDC1F3AFFu32)
+    if btn_hit {
+        Host.log(LogLevel.Info, "reset")
+    }
+    (open, tab_hit || btn_hit, next_exp, next_on, move search)
+}
+
+test "sdk_host_ui_widgets_and_tree" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    sim_click(s, "btn_reset")
+    sim_click(s, "tgl_bloom")
+    sim_set_slider(s, "sld_exp", 5.0f32)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.input_values.insert("inp_find", "crimson")
+    })
+
+    provide { SimHost(s) } {
+        let (open, hit, exp, on, query): (bool, bool, f32, bool, str) = ui_mod_draw(1.0f32, false)
+        assert open
+        assert hit
+        assert exp == 2.0f32
+        assert on
+        assert query == "crimson"
+    }
+
+    let tree_ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.tree.len() == 8u64
+            && st.tree[0u64].role == UiRole.Panel
+            && st.tree[1u64].role == UiRole.Tab
+            && st.tree[2u64].role == UiRole.Button && st.tree[2u64].checked
+            && st.tree[3u64].role == UiRole.Slider && st.tree[3u64].value == 2.0f32
+            && st.tree[4u64].role == UiRole.Toggle && st.tree[4u64].checked
+            && st.tree[5u64].role == UiRole.Text && st.tree[5u64].label == "MC 12101"
+            && st.tree[6u64].role == UiRole.Input && st.tree[6u64].label == "crimson"
+            && st.tree[7u64].role == UiRole.Plot && st.tree[7u64].value == 12.5f32
+    })
+    assert tree_ok
+
+    // Advance frame clears clicks and UI tree; toggle override returns exact value.
+    sim_advance_frame(s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.toggle_values.insert("tgl_bloom", false)
+    })
+    sim_set_slider(s, "sld_exp", -1.0f32)
+    provide { SimHost(s) } {
+        let (_open, hit, exp, on, _query): (bool, bool, f32, bool, str) = ui_mod_draw(1.0f32, true)
+        assert !hit
+        assert exp == 0.25f32
+        assert !on
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 3. `Gpu` zoom / freecam / shader pack mod
+// ---------------------------------------------------------------------------
+
+priv fn optic_mod_tick(zooming: bool, freecam: bool) needs { Host, Gpu } {
+    if zooming {
+        Gpu.set_fov(0.25f32)
+    } else {
+        Gpu.set_fov(1.0f32)
+    }
+    let p: Vec3d = Host.pos()
+    let (yaw, pitch): (f32, f32) = Host.angles()
+    Gpu.set_camera(freecam, p.x, p.y + 4.0f64, p.z, yaw, pitch)
+    if Gpu.rain() > 0.5f32 {
+        Gpu.set_pack(3u32, true)
+        Gpu.set_knob("wetness", 0.9f32)
+    }
+}
+
+test "sdk_gpu_zoom_freecam_shader" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pos = Vec3d { x: 1.0f64, y: 70.0f64, z: 2.0f64 }
+        st.yaw = 45.0f32
+        st.pitch = 10.0f32
+        st.rain = 0.8f32
+        st.world_time = 6000i64
+    })
+
+    provide { SimHost(s) } {
+        let (vw, vh): (i32, i32) = Gpu.viewport()
+        assert vw == 1920i32 && vh == 1080i32
+        assert Gpu.time01() > 0.249f32 && Gpu.time01() < 0.251f32
+        optic_mod_tick(true, true)
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        let wet: f32 = st.knobs.lookup("wetness") ?? 0.0f32
+        st.fov_scale == 0.25f32
+            && st.camera_active
+            && st.camera_pos.y == 74.0f64
+            && st.camera_yaw == 45.0f32
+            && st.active_pack == 3u32
+            && st.active_pack_instant
+            && wet > 0.89f32 && wet < 0.91f32
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 4. `Sim` worldgen + 100-node `MachineWorld` factory mod
+// ---------------------------------------------------------------------------
+
+test "sdk_sim_worldgen_and_factory_100_nodes" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.seed = 0xCAFEBABEu64
+    })
+
+    provide { SimHost(s) } {
+        assert Sim.seed() == 0xCAFEBABEu64
+        assert Sim.get_block(-12i32, -64i32, 340i32) == 0u32
+        Sim.set_block(-12i32, -64i32, 340i32, 77u32)
+        assert Sim.get_block(-12i32, -64i32, 340i32) == 77u32
+        Sim.emit_column(2i32, -3i32, 4u32, 5u32, 88i32, sim.BIOME_CRIMSON_HIGHLANDS)
+        Sim.emit_ore(36i32, 12i32, -43i32, sim.ORE_BLOODSTONE)
+
+        let ext: u32 = Sim.node_add(sim.MachineKind.Extractor, 0i32, 64i32, 0i32, 50u16)
+        let prev: u32 = ext
+        let i: u32 = 1u32
+        while i < 99u32 {
+            let c: u32 = Sim.node_add(sim.MachineKind.Conduit, i.to_i32(), 64i32, 0i32, 50u16)
+            Sim.node_link(prev, c, 50u16)
+            prev = c
+            i += 1u32
+        }
+        let tank: u32 = Sim.node_add(sim.MachineKind.Tank, 99i32, 64i32, 0i32, 50u16)
+        Sim.node_link(prev, tank, 50u16)
+
+        assert Sim.node_count() == 100u32
+        let moved: u64 = Sim.node_step(20u32)
+        assert moved > 0u64
+        assert Sim.node_energy(tank) > 0u32
+        assert Sim.node_energy(999u32) == 0u32
+    }
+
+    let ok: bool = std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+        st.columns.len() == 1u64
+            && st.columns[0u64].4 == 88i32
+            && st.ores.len() == 1u64
+            && st.ores[0u64].3 == sim.ORE_BLOODSTONE
+    })
+    assert ok
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 5. `send` / `recv` loopback & channel filtering
+// ---------------------------------------------------------------------------
+
+test "sdk_channel_send_recv_loopback" {
+    let ch_a: u64 = channel_hash("siphon:sync")
+    let ch_b: u64 = channel_hash("siphon:ping")
+    assert ch_a != ch_b
+    assert ch_a == std.hash.xxh64("siphon:sync", 0u64)
+
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.loopback = true
+    })
+    sim_push_packet(s, ch_b, 7u32, [9u8, 8u8])
+
+    provide { SimHost(s) } {
+        let p1: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        assert Host.send(ch_a, p1)
+        let p2: [u8; 2] = [5u8, 6u8]
+        assert Host.send(ch_a, p2)
+
+        // Read channel A in FIFO order without disturbing channel B.
+        let buf: [u8; 8] = [0u8; 8]
+        let r1: Option<(u32, u32)> = Host.recv(ch_a, mut buf)
+        assert r1 is .Some((0u32, 4u32))
+        assert buf[0u64] == 1u8 && buf[3u64] == 4u8
+
+        let small: [u8; 1] = [0u8; 1]
+        let r2: Option<(u32, u32)> = Host.recv(ch_a, mut small)
+        assert r2 is .Some((0u32, 2u32))
+        assert small[0u64] == 5u8
+
+        assert Host.recv(ch_a, mut buf) is .None
+
+        // Channel B packet from sender 7 is still intact.
+        let rb: Option<(u32, u32)> = Host.recv(ch_b, mut buf)
+        assert rb is .Some((7u32, 2u32))
+        assert buf[0u64] == 9u8 && buf[1u64] == 8u8
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 6. `cfg_f32` and `cfg_bool` helpers
+// ---------------------------------------------------------------------------
+
+test "sdk_cfg_helpers" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        assert cfg_f32("missing_f", 1.5f32) == 1.5f32
+        assert cfg_bool("missing_b", true)
+        assert !cfg_bool("missing_b", false)
+
+        Host.set_cfg("zoom", " 0.35 ")
+        Host.set_cfg("bad_num", "nope")
+        Host.set_cfg("flag_t1", "TRUE")
+        Host.set_cfg("flag_t2", "yes")
+        Host.set_cfg("flag_t3", "1")
+        Host.set_cfg("flag_t4", "On")
+        Host.set_cfg("flag_f1", "False")
+        Host.set_cfg("flag_f2", "no")
+        Host.set_cfg("flag_f3", "0")
+        Host.set_cfg("flag_f4", "OFF")
+        Host.set_cfg("flag_bad", "maybe")
+
+        let z: f32 = cfg_f32("zoom", 1.0f32)
+        assert z > 0.349f32 && z < 0.351f32
+        assert cfg_f32("bad_num", 2.25f32) == 2.25f32
+        assert cfg_bool("flag_t1", false)
+        assert cfg_bool("flag_t2", false)
+        assert cfg_bool("flag_t3", false)
+        assert cfg_bool("flag_t4", false)
+        assert !cfg_bool("flag_f1", true)
+        assert !cfg_bool("flag_f2", true)
+        assert !cfg_bool("flag_f3", true)
+        assert !cfg_bool("flag_f4", true)
+        assert cfg_bool("flag_bad", true)
+        assert !cfg_bool("flag_bad", false)
+    }
+    sim_close(move s)
+}
+
+// ---------------------------------------------------------------------------
+// 7. Zero-allocation steady-state tick check
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_steady_tick() -> u64 needs { Host, Gpu, Sim } {
+    let f: u64 = Host.frame()
+    let _dt: f32 = Host.dt()
+    let p: Vec3d = Host.pos()
+    let (yaw, pitch): (f32, f32) = Host.angles()
+    if Host.key(KEY_C) {
+        Gpu.set_fov(0.3f32)
+    } else {
+        Gpu.set_fov(1.0f32)
+    }
+    Gpu.set_camera(Host.tapped(KEY_F7), p.x, p.y, p.z, yaw, pitch)
+    let _r: f32 = Gpu.rain()
+    let _t: f32 = Gpu.time01()
+    let _blk: u32 = Sim.get_block(0i32, 64i32, 0i32)
+    let moved: u64 = Sim.node_step(1u32)
+    let _e: u32 = Sim.node_energy(0u32)
+    f + moved
+}
+
+test "sdk_zero_alloc_steady_tick" {
+    let s: std.sync.Shared<std.sync.Mutex<SimState>> = sim_new()
+    provide { SimHost(s) } {
+        let a: u32 = Sim.node_add(sim.MachineKind.Extractor, 0i32, 0i32, 0i32, 10u16)
+        let b: u32 = Sim.node_add(sim.MachineKind.Tank, 1i32, 0i32, 0i32, 10u16)
+        Sim.node_link(a, b, 10u16)
+        Sim.set_block(0i32, 64i32, 0i32, 42u32)
+        let total: u64 = zero_alloc_steady_tick()
+        assert total > 0u64
+    }
+    sim_close(move s)
+}

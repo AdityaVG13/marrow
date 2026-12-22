@@ -1,0 +1,482 @@
+namespace cli
+
+// Subcommands: `fuse` and `inspect` (plus reusable `fuse_mods_dir`).
+
+priv struct FusedPackSummary {
+    pub mod_count: u64
+    pub asset_count: u64
+    pub clot_bytes: u64
+    pub union_hooks: u64
+    pub union_caps: u64
+    pub parse_ns: u64
+    pub solve_ns: u64
+    pub build_ns: u64
+    pub codegen_ns: u64
+    pub total_ns: u64
+    pub blake3_hex: str
+    pub image: Vec<u8>
+    pub lock_text: str
+    pub dispatch_text: str
+    pub asset_hashes: Vec<u64>
+    pub err: str
+}
+
+priv fn empty_fuse_err(msg: str) -> FusedPackSummary {
+    FusedPackSummary {
+        mod_count: 0u64
+        asset_count: 0u64
+        clot_bytes: 0u64
+        union_hooks: 0u64
+        union_caps: 0u64
+        parse_ns: 0u64
+        solve_ns: 0u64
+        build_ns: 0u64
+        codegen_ns: 0u64
+        total_ns: 0u64
+        blake3_hex: ""
+        image: Vec.new<u8>()
+        lock_text: ""
+        dispatch_text: ""
+        asset_hashes: Vec.new<u64>()
+        err: msg.clone()
+    }
+}
+
+priv fn make_asset_ns_path(mod_id: str, rel_path: str) -> str {
+    let slash: u64 = try {
+        rel_path.find("/")?
+    } catch {
+        std.NotFound { .. } => rel_path.len(),
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(mod_id.len() + rel_path.len() + 2u64)
+    if slash > 0u64 && slash + 1u64 < rel_path.len() {
+        b.push_str(rel_path[0u64..slash])
+        b.push_byte(':')
+        b.push_str(rel_path[slash + 1u64..rel_path.len()])
+    } else {
+        b.push_str(mod_id)
+        b.push_byte(':')
+        b.push_str(rel_path)
+    }
+    bytes_to_str_lossy(b)
+}
+
+priv fn fuse_mods_from_dir(mods_dir: str, allow_host_caps: bool) -> FusedPackSummary needs { std.sys.Fs, std.sys.Clock } {
+    if !fs_is_dir(mods_dir) {
+        return empty_fuse_err("mods directory not found: ${mods_dir}")
+    }
+    let t_start: u64 = std.sys.Clock.now()
+    let subdirs: Vec<str> = fs_list_subdirs_sorted(mods_dir)
+    let mods: Vec<manifest.ModManifest> = Vec.new<manifest.ModManifest>()
+    let mod_dirs: Vec<str> = Vec.new<str>()
+
+    let t_parse0: u64 = std.sys.Clock.now()
+    let i: u64 = 0u64
+    while i < subdirs.len() {
+        let mdir: str = pjoin(mods_dir, subdirs[i])
+        let mp: str = pjoin(mdir, "marrow.blood")
+        if fs_exists(mp) {
+            match fs_read_text(mp) {
+                .Some(src) => {
+                    try {
+                        let parsed: manifest.ModManifest = manifest.parse_manifest(src)?
+                        mods.push(move parsed)
+                        mod_dirs.push(move mdir)
+                    } catch {
+                        e => return empty_fuse_err("${mp}: ${format_manifest_err(e)}"),
+                    }
+                },
+                .None => return empty_fuse_err("cannot read ${mp}"),
+            }
+        }
+        i += 1u64
+    }
+    let parse_ns: u64 = std.sys.Clock.now() - t_parse0
+
+    if mods.len() == 0u64 {
+        return empty_fuse_err("no subdirectories containing marrow.blood found in ${mods_dir}")
+    }
+
+    let t_solve0: u64 = std.sys.Clock.now()
+    let order: Vec<u32> = try {
+        manifest.solve_topo(mods, allow_host_caps)?
+    } catch {
+        e => return empty_fuse_err("dependency solve failed: ${format_manifest_err(e)}"),
+    }
+    let solve_ns: u64 = std.sys.Clock.now() - t_solve0
+
+    let t_build0: u64 = std.sys.Clock.now()
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let union_hooks: u64 = 0u64
+    let union_caps: u64 = 0u64
+
+    let mi: u64 = 0u64
+    while mi < mods.len() {
+        let m_side: u8 = manifest.side_to_u8(mods[mi].side)
+        let _slot: u32 = cb.add_mod(mods[mi].id, mods[mi].version, m_side, mods[mi].caps_mask, mods[mi].hooks_mask)
+        union_hooks = union_hooks | mods[mi].hooks_mask
+        union_caps = union_caps | mods[mi].caps_mask
+        mi += 1u64
+    }
+
+    let topo16: Vec<u16> = Vec.with_capacity<u16>(order.len())
+    let oi: u64 = 0u64
+    while oi < order.len() {
+        topo16.push(order[oi].to_u16())
+        oi += 1u64
+    }
+    cb.set_topo_order(topo16.view_of())
+
+    let hbit: u32 = 0u32
+    while hbit < manifest.HOOK_COUNT {
+        let hmask: u64 = 1u64 << hbit.to_u64()
+        let hmods: Vec<u16> = Vec.new<u16>()
+        let k: u64 = 0u64
+        while k < order.len() {
+            let idx: u64 = order[k].to_u64()
+            if (mods[idx].hooks_mask & hmask) != 0u64 {
+                hmods.push(idx.to_u16())
+            }
+            k += 1u64
+        }
+        cb.set_hook_table(hbit.to_u64(), hmods.view_of())
+        hbit += 1u32
+    }
+
+    let asset_count: u64 = 0u64
+    let asset_hashes: Vec<u64> = Vec.new<u64>()
+    let ai: u64 = 0u64
+    while ai < mod_dirs.len() {
+        let adir: str = pjoin(mod_dirs[ai], "assets")
+        if fs_is_dir(adir) {
+            let rels: Vec<str> = Vec.new<str>()
+            collect_files_rec(adir, "", mut rels)
+            let ri: u64 = 0u64
+            while ri < rels.len() {
+                let full: str = pjoin(adir, rels[ri])
+                match fs_read_bytes(full) {
+                    .Some(data) => {
+                        let ns_path: str = make_asset_ns_path(mods[ai].id, rels[ri])
+                        let h: u64 = std.hash.xxh64(ns_path, 0u64)
+                        cb.add_asset(ns_path, data.view_of())
+                        asset_hashes.push(h)
+                        asset_count += 1u64
+                    },
+                    .None => (),
+                }
+                ri += 1u64
+            }
+        }
+        ai += 1u64
+    }
+
+    let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
+    let build_ns: u64 = std.sys.Clock.now() - t_build0
+
+    let t_cg0: u64 = std.sys.Clock.now()
+    let lock_text: str = manifest.encode_lockfile(mods, order.view_of())
+    let dispatch_text: str = manifest.emit_fused_dispatch(mods, order.view_of())
+    let codegen_ns: u64 = std.sys.Clock.now() - t_cg0
+    let total_ns: u64 = std.sys.Clock.now() - t_start
+
+    let b3_hex: str = if image.len() >= 64u64 { fmt_hex_bytes(image.view_of()[32u64..64u64]) } else { "" }
+    let img_len: u64 = image.len()
+    let m_len: u64 = mods.len()
+
+    FusedPackSummary {
+        mod_count: m_len
+        asset_count: asset_count
+        clot_bytes: img_len
+        union_hooks: union_hooks
+        union_caps: union_caps
+        parse_ns: parse_ns
+        solve_ns: solve_ns
+        build_ns: build_ns
+        codegen_ns: codegen_ns
+        total_ns: total_ns
+        blake3_hex: move b3_hex
+        image: move image
+        lock_text: move lock_text
+        dispatch_text: move dispatch_text
+        asset_hashes: move asset_hashes
+        err: ""
+    }
+}
+
+priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    if args.len() < 2u64 {
+        err_line("usage: marrow fuse <mods-dir> -o <out.clot> [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--allow-host-caps] [--json]")
+        return 2u8
+    }
+    let mods_dir: str = ""
+    let out_clot: str = ""
+    let lock_path: str = ""
+    let dispatch_path: str = ""
+    let allow_host: bool = false
+    let as_json: bool = false
+
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "-o" && i + 1u64 < args.len() {
+            i += 1u64
+            out_clot = args[i].clone()
+        } else if a == "--lock" && i + 1u64 < args.len() {
+            i += 1u64
+            lock_path = args[i].clone()
+        } else if a == "--dispatch" && i + 1u64 < args.len() {
+            i += 1u64
+            dispatch_path = args[i].clone()
+        } else if a == "--allow-host-caps" {
+            allow_host = true
+        } else if a == "--json" {
+            as_json = true
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' && mods_dir.len() == 0u64 {
+            mods_dir = a
+        } else {
+            err_line("error: unknown argument: ${a}")
+            return 2u8
+        }
+        i += 1u64
+    }
+    if mods_dir.len() == 0u64 || out_clot.len() == 0u64 {
+        err_line("error: both <mods-dir> and -o <out.clot> are required")
+        return 2u8
+    }
+    let out_dir: str = pparent(out_clot)
+    if lock_path.len() == 0u64 {
+        lock_path = pjoin_os(out_dir, "marrow.lock")
+    }
+    if dispatch_path.len() == 0u64 {
+        dispatch_path = pjoin_os(out_dir, "generated_dispatch.blood")
+    }
+
+    let res: FusedPackSummary = fuse_mods_from_dir(mods_dir, allow_host)
+    if res.err.len() > 0u64 {
+        err_line("error: ${res.err}")
+        return 1u8
+    }
+    if !fs_write_bytes(out_clot, res.image.view_of()) {
+        err_line("error: failed to write ${out_clot}")
+        return 1u8
+    }
+    if !fs_write_text(lock_path, res.lock_text) {
+        err_line("error: failed to write ${lock_path}")
+        return 1u8
+    }
+    if !fs_write_text(dispatch_path, res.dispatch_text) {
+        err_line("error: failed to write ${dispatch_path}")
+        return 1u8
+    }
+
+    let total_us: f64 = res.total_ns.to_f64() / 1000.0f64
+    let total_ms: f64 = total_us / 1000.0f64
+    let hooks_hex: str = "0x"
+    hooks_hex.push_hex_u64(res.union_hooks, 16u64)
+    let caps_hex: str = "0x"
+    caps_hex.push_hex_u64(res.union_caps, 16u64)
+
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"out\":")
+        json_push_str(mut jb, out_clot)
+        jb.push_str(",\"lock\":")
+        json_push_str(mut jb, lock_path)
+        jb.push_str(",\"dispatch\":")
+        json_push_str(mut jb, dispatch_path)
+        jb.push_str(",\"mods\":")
+        jb.push_u64(res.mod_count)
+        jb.push_str(",\"assets\":")
+        jb.push_u64(res.asset_count)
+        jb.push_str(",\"bytes\":")
+        jb.push_u64(res.clot_bytes)
+        jb.push_str(",\"blake3\":")
+        json_push_str(mut jb, res.blake3_hex)
+        jb.push_str(",\"union_hooks_mask\":")
+        jb.push_u64(res.union_hooks)
+        jb.push_str(",\"union_caps_mask\":")
+        jb.push_u64(res.union_caps)
+        jb.push_str(",\"total_us\":")
+        json_push_f64(mut jb, total_us, 2u8)
+        jb.push_str(",\"total_ms\":")
+        json_push_f64(mut jb, total_ms, 3u8)
+        jb.push_str("}")
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        let short_b3: str = if res.blake3_hex.len() >= 16u64 { res.blake3_hex[0u64..16u64].clone() } else { res.blake3_hex.clone() }
+        out_line("fused ${res.mod_count} mods, ${res.asset_count} assets -> ${out_clot} (${res.clot_bytes} B, blake3 ${short_b3}..)")
+        out_line("  time:     ${fmt_f64_3(total_ms)} ms (${fmt_f64_2(total_us)} us)")
+        out_line("  hooks:    ${hooks_hex}  caps: ${caps_hex}")
+        out_line("  lock:     ${lock_path}")
+        out_line("  dispatch: ${dispatch_path}")
+    }
+    0u8
+}
+
+// ---------------------------------------------------------------------------
+// 7. `marrow inspect <file.clot> [--json]`
+// ---------------------------------------------------------------------------
+
+priv fn cmd_inspect(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Clock, sys.SysC } {
+    if args.len() < 2u64 {
+        err_line("usage: marrow inspect <file.clot> [--json]")
+        return 2u8
+    }
+    let path: str = ""
+    let as_json: bool = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a: str = args[i].clone()
+        if a == "--json" {
+            as_json = true
+        } else if a.len() > 0u64 && a.byte(0u64) != '-' && path.len() == 0u64 {
+            path = a
+        }
+        i += 1u64
+    }
+    if path.len() == 0u64 {
+        err_line("error: missing <file.clot>")
+        return 2u8
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let sz: i64 = sys.SysC.msys_mmap_open(0u32, path)
+    let mmap_ns: u64 = std.sys.Clock.now() - t0
+    if sz < 0i64 {
+        err_line("error: failed to mmap ${path} (code ${sz})")
+        return 1u8
+    }
+    let n: u64 = sz.to_u64()
+    if n < 320u64 {
+        sys.SysC.msys_mmap_close(0u32)
+        err_line("error: ${path} is too small (${n} B) to be a valid .clot image")
+        return 1u8
+    }
+    let addr: u64 = sys.SysC.msys_mmap_addr(0u32)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(n)
+    let dst: [u8] = buf.slice_mut(0u64, n)
+    sys.SysC.msys_mem_copy(addr, mut dst)
+    sys.SysC.msys_mmap_close(0u32)
+
+    let raw: [u8] = buf.view_of()
+    match pack.verify_header(raw) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            err_line("error: invalid .clot header: ${format_clot_err(error)}")
+            return 1u8
+        },
+    }
+    let tv0: u64 = std.sys.Clock.now()
+    let digest_ok: bool = true
+    let digest_err: str = ""
+    match pack.verify_digest(raw) {
+        .Ok { .. } => (),
+        .Err { error } => {
+            digest_ok = false
+            digest_err = format_clot_err(error)
+        },
+    }
+    let verify_ns: u64 = std.sys.Clock.now() - tv0
+
+    let total: u64 = pack.total_bytes(raw)
+    let mcount: u32 = pack.mod_count(raw)
+    let b3_hex: str = fmt_hex_bytes(raw[32u64..64u64])
+    let mmap_us: f64 = mmap_ns.to_f64() / 1000.0f64
+    let verify_us: f64 = verify_ns.to_f64() / 1000.0f64
+
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":")
+        jb.push_str(if digest_ok { "true" } else { "false" })
+        jb.push_str(",\"path\":")
+        json_push_str(mut jb, path)
+        jb.push_str(",\"mmap_us\":")
+        json_push_f64(mut jb, mmap_us, 2u8)
+        jb.push_str(",\"verify_blake3_us\":")
+        json_push_f64(mut jb, verify_us, 2u8)
+        jb.push_str(",\"digest_ok\":")
+        jb.push_str(if digest_ok { "true" } else { "false" })
+        jb.push_str(",\"blake3\":")
+        json_push_str(mut jb, b3_hex)
+        jb.push_str(",\"total_bytes\":")
+        jb.push_u64(total)
+        jb.push_str(",\"mod_count\":")
+        jb.push_u64(mcount.to_u64())
+        jb.push_str(",\"sections\":[")
+        let s: u64 = 0u64
+        while s < 10u64 {
+            if s > 0u64 { jb.push_byte(',') }
+            let base: u64 = 64u64 + s * 16u64
+            let off: u64 = std.bytes.load_u32_le(raw, base).to_u64() << 6u64
+            let elems: u32 = std.bytes.load_u32_le(raw, base + 4u64)
+            let blen: u64 = std.bytes.load_u64_le(raw, base + 8u64)
+            jb.push_str("{\"index\":")
+            jb.push_u64(s)
+            jb.push_str(",\"name\":")
+            json_push_str(mut jb, section_name(s))
+            jb.push_str(",\"offset\":")
+            jb.push_u64(off)
+            jb.push_str(",\"elems\":")
+            jb.push_u64(elems.to_u64())
+            jb.push_str(",\"bytes\":")
+            jb.push_u64(blen)
+            jb.push_byte('}')
+            s += 1u64
+        }
+        jb.push_str("],\"mods\":[")
+        let m: u32 = 0u32
+        while m < mcount {
+            if m > 0u32 { jb.push_byte(',') }
+            let ev: pack.ModEntryView = pack.mod_entry(raw, m)
+            let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
+            let mver: str = slice_to_str_lossy(pack.mod_ver_slice(raw, m))
+            jb.push_str("{\"id\":")
+            json_push_str(mut jb, mid)
+            jb.push_str(",\"version\":")
+            json_push_str(mut jb, mver)
+            jb.push_str(",\"side\":")
+            json_push_str(mut jb, side_u8_name(ev.side))
+            jb.push_str(",\"caps_mask\":")
+            jb.push_u64(ev.caps_mask)
+            jb.push_str(",\"caps\":")
+            json_push_str(mut jb, manifest.format_caps(ev.caps_mask))
+            jb.push_str(",\"hooks_mask\":")
+            jb.push_u64(ev.hooks_mask)
+            jb.push_str(",\"hooks\":")
+            json_push_str(mut jb, manifest.format_hooks(ev.hooks_mask))
+            jb.push_byte('}')
+            m += 1u32
+        }
+        jb.push_str("]}")
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        let status: str = if digest_ok { "ok (BLAKE3-256 verified)" } else { "FAILED (${digest_err})" }
+        out_line("clot: ${path} — ${status}")
+        out_line("  mmap_us: ${fmt_f64_2(mmap_us)}  verify_us: ${fmt_f64_2(verify_us)}  bytes: ${total}  mods: ${mcount}")
+        out_line("  blake3:  ${b3_hex}")
+        out_line("sections:")
+        let s: u64 = 0u64
+        while s < 10u64 {
+            let base: u64 = 64u64 + s * 16u64
+            let off: u64 = std.bytes.load_u32_le(raw, base).to_u64() << 6u64
+            let elems: u32 = std.bytes.load_u32_le(raw, base + 4u64)
+            let blen: u64 = std.bytes.load_u64_le(raw, base + 8u64)
+            if blen > 0u64 || elems > 0u32 {
+                out_line("  [${s}] ${section_name(s)}  off=${off}  elems=${elems}  bytes=${blen}")
+            }
+            s += 1u64
+        }
+        out_line("mods (${mcount}):")
+        let m: u32 = 0u32
+        while m < mcount {
+            let ev: pack.ModEntryView = pack.mod_entry(raw, m)
+            let mid: str = slice_to_str_lossy(pack.mod_id_slice(raw, m))
+            let mver: str = slice_to_str_lossy(pack.mod_ver_slice(raw, m))
+            let caps_s: str = manifest.format_caps(ev.caps_mask)
+            let hooks_s: str = manifest.format_hooks(ev.hooks_mask)
+            out_line("  - ${mid} ${mver} (${side_u8_name(ev.side)}) caps=${caps_s} hooks=${hooks_s}")
+            m += 1u32
+        }
+    }
+    if digest_ok { 0u8 } else { 1u8 }
+}

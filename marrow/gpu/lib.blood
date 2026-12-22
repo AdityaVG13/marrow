@@ -1,0 +1,1057 @@
+namespace gpu
+
+// Reusable OpenGL 3.3-4.6 post-processing pipeline, program binary cache,
+// texture upload/readback, and pack-transition state for Marrow.
+//
+// Hides Minecraft host version differences behind one minimal API:
+// - MC 26.1.2 `GlTexture` (bare color/depth texture IDs with `main_fbo == 0`)
+// - MC 1.7.10 `GL_RENDERBUFFER` depth targets (blitted into a sampleable texture)
+// - Color snapshot copy to avoid framebuffer feedback loops during composite
+// - Six-level Karis Kawase bloom pyramid (1/2..1/64) and hairline transitions
+//
+// Package declares `caps: []`; all helpers declare `needs { sys.SysC }` (and
+// `std.sys.Fs` only for on-disk program binary caching) without calling `provide`.
+
+/// Primary uniform buffer binding slot for legacy `BloodUbo` shaders.
+pub const BLOOD_UBO_SLOT: u32 = 0u32
+
+/// Alternate uniform buffer binding slot clear of Minecraft 1.21.1/26.1.2 slots `0..5`.
+pub const BLOOD_UBO_ALT_SLOT: u32 = 7u32
+
+/// Number of mip levels in the Karis Kawase bloom pyramid (`1/2` through `1/64`).
+pub const BLOOM_LEVELS: u64 = 6u64
+
+priv const GL_NEAREST: i32 = 0x2600i32
+priv const GL_LINEAR: i32 = 0x2601i32
+priv const GL_REPEAT: i32 = 0x2901i32
+priv const GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+
+priv const GL_UNSIGNED_BYTE: u32 = 0x1401u32
+priv const GL_UNSIGNED_INT: u32 = 0x1405u32
+priv const GL_FLOAT: u32 = 0x1406u32
+priv const GL_HALF_FLOAT: u32 = 0x140Bu32
+
+priv const GL_DEPTH_COMPONENT: u32 = 0x1902u32
+priv const GL_RGB: u32 = 0x1907u32
+priv const GL_RGBA: u32 = 0x1908u32
+priv const GL_RGBA8: u32 = 0x8058u32
+priv const GL_DEPTH_COMPONENT24: u32 = 0x81A6u32
+priv const GL_RGBA16F: u32 = 0x881Au32
+priv const GL_R11F_G11F_B10F: u32 = 0x8C3Au32
+
+priv const GL_DYNAMIC_DRAW: u32 = 0x88E8u32
+priv const GL_UNIFORM_BUFFER: u32 = 0x8A11u32
+
+priv const MAX_TEX_DIM: i32 = 16384i32
+priv const MAX_CAPTURE_BYTES: u64 = 256_000_000u64
+priv const MAX_PROG_BINARY_BYTES: i64 = 67_108_864i64
+priv const MAX_TAG_BYTES: u64 = 48u64
+priv const CACHE_HEADER_BYTES: u64 = 20u64
+priv const CACHE_VERSION: u32 = 1u32
+
+priv const HEX_LOWER: [u8; 16] = b"0123456789abcdef"
+
+/// Reusable OpenGL 3.3-4.6 pipeline state and owned offscreen render targets.
+pub struct GpuPipeline {
+    /// True after `init_gpu` resolves a live OpenGL context.
+    pub ready: bool,
+    /// `xxh64` hash of the active `"<vendor> | <renderer> | <version>"` string.
+    pub vendor_hash: u64,
+    /// Directory used to persist `GL_ARB_get_program_binary` cache files.
+    pub cache_dir: str,
+    /// Allocated render-target width in pixels (`0` before `ensure_targets`).
+    pub width: i32,
+    /// Allocated render-target height in pixels (`0` before `ensure_targets`).
+    pub height: i32,
+    /// True when the host depth target is a `GL_RENDERBUFFER` (such as MC 1.7.10).
+    pub depth_is_rbo: bool,
+    /// Empty vertex array object for attributeless fullscreen triangle draws.
+    pub fs_vao: u32,
+    /// Dynamic uniform buffer holding the `1,792`-byte `std140` `BloodUbo`.
+    pub ubo_buf: u32,
+    /// Wrapper framebuffer around host `GlTexture` IDs when `main_fbo == 0` (MC 26.1.2).
+    pub wrap_fbo: u32,
+    /// Host-owned color texture attached to `wrap_fbo` (never deleted by `gpu`).
+    pub wrap_color: u32,
+    /// Host-owned depth texture or RBO attached to `wrap_fbo` (never deleted by `gpu`).
+    pub wrap_depth: u32,
+    /// Sampleable depth texture populated by blitting a `GL_RENDERBUFFER` depth target.
+    pub depth_tex: u32,
+    /// Depth-only framebuffer wrapping `depth_tex`.
+    pub depth_fbo: u32,
+    /// Full-resolution `GL_RGBA16F` linear HDR target (`.a` may carry raw depth).
+    pub hdr_tex: u32,
+    /// Framebuffer wrapping `hdr_tex`.
+    pub hdr_fbo: u32,
+    /// Full-resolution `GL_RGBA8` snapshot of the host color target to avoid feedback loops.
+    pub snapshot_tex: u32,
+    /// Framebuffer wrapping `snapshot_tex`.
+    pub snapshot_fbo: u32,
+    /// Six-level Karis Kawase bloom textures at `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, and `1/64`.
+    pub bloom_tex: [u32; 6],
+    /// Framebuffers corresponding 1:1 with `bloom_tex`.
+    pub bloom_fbo: [u32; 6],
+    /// Frozen outgoing `GL_RGBA8` frame sampled as `uPrevFrame` during transitions.
+    pub trans_prev_tex: u32,
+    /// Framebuffer wrapping `trans_prev_tex`.
+    pub trans_prev_fbo: u32,
+    /// Incoming and composited `GL_RGBA8` frame sampled as `uCurFrame` and reused on retarget.
+    pub trans_cur_tex: u32,
+    /// Framebuffer wrapping `trans_cur_tex`.
+    pub trans_cur_fbo: u32,
+    /// Most recent shader compile, link, readback, or target allocation error message.
+    pub last_error: str,
+    /// Most recently completed GPU pass duration in nanoseconds (non-stalling timer query).
+    pub last_gpu_ns: u64,
+    /// Count of shader programs loaded from the on-disk binary cache.
+    pub programs_cached: u32,
+    /// Count of shader programs compiled and linked from GLSL source.
+    pub programs_compiled: u32,
+    /// True when `trans_prev_tex` holds a valid captured frame at `(width, height)`.
+    priv trans_prev_valid: bool,
+    /// True when `trans_cur_tex` holds a composited mid-sweep frame ready to swap on retarget.
+    priv trans_cur_valid: bool,
+}
+
+/// Pack-to-pack transition timing and mode state.
+@derive(Copy, Eq)
+pub struct TransitionState {
+    /// True while a transition is advancing toward `1.0`.
+    pub active: bool,
+    /// Elapsed transition time in seconds.
+    pub elapsed: f32,
+    /// Total transition duration in seconds.
+    pub duration: f32,
+    /// Transition mode (`0` = instant, `1..5` = wipe, diagonal, iris, curtain, fade).
+    pub mode: u32,
+    /// Outgoing shader pack index.
+    pub from_pack: u32,
+    /// Incoming shader pack index.
+    pub to_pack: u32,
+}
+
+/// Creates an idle, zeroed `TransitionState`.
+pub fn TransitionState.new() -> TransitionState {
+    TransitionState {
+        active: false,
+        elapsed: 0.0f32,
+        duration: 0.0f32,
+        mode: 0u32,
+        from_pack: 0u32,
+        to_pack: 0u32,
+    }
+}
+
+/// Starts a transition from `from_pack` to `to_pack` over `duration` seconds.
+/// Mode `0` or non-positive/non-finite durations finish immediately (`active = false`).
+pub fn start_transition(
+    mut tr: TransitionState,
+    from_pack: u32,
+    to_pack: u32,
+    duration: f32,
+    mode: u32,
+) {
+    tr.from_pack = from_pack
+    tr.to_pack = to_pack
+    tr.mode = mode
+    tr.elapsed = 0.0f32
+    if mode == 0u32 || !(duration > 0.0f32) || !std.f32.is_finite(duration) {
+        tr.duration = 0.0f32
+        tr.active = false
+    } else {
+        tr.duration = duration
+        tr.active = true
+    }
+}
+
+/// Retargets a transition toward `new_pack` for seamless mid-sweep hover scrubbing.
+/// When a transition is active and `trans_cur` holds a composited frame from the last
+/// pass, swaps `trans_prev` and `trans_cur` texture/FBO handles so the new sweep starts
+/// from the currently visible image without an extra blit or black flash.
+pub fn retarget_transition(
+    mut tr: TransitionState,
+    mut gpu: GpuPipeline,
+    new_pack: u32,
+    duration: f32,
+    mode: u32,
+) needs { sys.SysC } {
+    if tr.active && new_pack == tr.to_pack && mode == tr.mode {
+        return
+    }
+    let prev_pack: u32 = tr.to_pack
+    let has_handles: bool = gpu.trans_prev_tex != 0u32
+        && gpu.trans_cur_tex != 0u32
+        && gpu.trans_prev_fbo != 0u32
+        && gpu.trans_cur_fbo != 0u32
+    let will_animate: bool = mode != 0u32 && duration > 0.0f32 && std.f32.is_finite(duration)
+    if tr.active && will_animate && gpu.trans_cur_valid && has_handles {
+        let tmp_tex: u32 = gpu.trans_prev_tex
+        gpu.trans_prev_tex = gpu.trans_cur_tex
+        gpu.trans_cur_tex = tmp_tex
+        let tmp_fbo: u32 = gpu.trans_prev_fbo
+        gpu.trans_prev_fbo = gpu.trans_cur_fbo
+        gpu.trans_cur_fbo = tmp_fbo
+        gpu.trans_prev_valid = true
+        gpu.trans_cur_valid = false
+    }
+    start_transition(mut tr, prev_pack, new_pack, duration, mode)
+}
+
+/// Advances `tr` by `dt_sec` and returns eased progress in `[0.0, 1.0]`.
+/// Uses cubic-out easing (`1 - (1 - t)^3`). Returns `1.0` and clears `active` when idle,
+/// in instant mode (`0`), or once elapsed reaches `duration`. Non-positive or non-finite
+/// deltas leave `elapsed` unchanged.
+pub fn step_transition(mut tr: TransitionState, dt_sec: f32) -> f32 {
+    if !tr.active || tr.mode == 0u32 || !(tr.duration > 0.0f32) || !std.f32.is_finite(tr.duration) {
+        tr.active = false
+        return 1.0f32
+    }
+    if dt_sec > 0.0f32 && std.f32.is_finite(dt_sec) {
+        tr.elapsed = tr.elapsed + dt_sec
+    }
+    if tr.elapsed >= tr.duration {
+        tr.elapsed = tr.duration
+        tr.active = false
+        return 1.0f32
+    }
+    let t: f32 = math.clamp01(tr.elapsed / tr.duration)
+    let inv: f32 = 1.0f32 - t
+    1.0f32 - inv * inv * inv
+}
+
+priv fn empty_pipeline(cache_dir: str) -> GpuPipeline {
+    GpuPipeline {
+        ready: false,
+        vendor_hash: 0u64,
+        cache_dir: cache_dir.clone(),
+        width: 0i32,
+        height: 0i32,
+        depth_is_rbo: false,
+        fs_vao: 0u32,
+        ubo_buf: 0u32,
+        wrap_fbo: 0u32,
+        wrap_color: 0u32,
+        wrap_depth: 0u32,
+        depth_tex: 0u32,
+        depth_fbo: 0u32,
+        hdr_tex: 0u32,
+        hdr_fbo: 0u32,
+        snapshot_tex: 0u32,
+        snapshot_fbo: 0u32,
+        bloom_tex: [0u32; 6],
+        bloom_fbo: [0u32; 6],
+        trans_prev_tex: 0u32,
+        trans_prev_fbo: 0u32,
+        trans_cur_tex: 0u32,
+        trans_cur_fbo: 0u32,
+        last_error: "",
+        last_gpu_ns: 0u64,
+        programs_cached: 0u32,
+        programs_compiled: 0u32,
+        trans_prev_valid: false,
+        trans_cur_valid: false,
+    }
+}
+
+/// Initializes OpenGL dispatch using `gl_loader` (or the platform loader when `0`),
+/// hashes the active vendor string with `xxh64`, and allocates the fullscreen VAO and
+/// `1,792`-byte `BloodUbo` buffer. Returns a non-ready pipeline with `last_error` set
+/// when no OpenGL context is current or required entry points are missing.
+pub fn init_gpu(gl_loader: u64, cache_dir: str) -> GpuPipeline needs { sys.SysC } {
+    let gpu: GpuPipeline = empty_pipeline(cache_dir)
+    let rc: i32 = sys.SysC.msys_gl_init(gl_loader)
+    if rc != 0i32 {
+        gpu.last_error = if rc == -1i32 {
+            "no current OpenGL context"
+        } else {
+            "missing required OpenGL core functions"
+        }
+        return gpu
+    }
+
+    let info_buf: [u8; 512] = [0u8; 512]
+    let info_len: i32 = sys.SysC.msys_gl_vendor_info(mut info_buf)
+    gpu.vendor_hash = if info_len > 512i32 {
+        let big: Vec<u8> = Vec.filled<u8>(info_len.to_u64(), 0u8)
+        let got: i32 = sys.SysC.msys_gl_vendor_info(mut big.view_of_mut())
+        if got > 0i32 {
+            let n: u64 = std.num.min<u64>(got.to_u64(), big.len())
+            std.hash.xxh64(big.view_of()[0u64..n], 0u64)
+        } else {
+            std.hash.xxh64("unknown", 0u64)
+        }
+    } else if info_len >= 0i32 {
+        std.hash.xxh64(info_buf[0u64..info_len.to_u64()], 0u64)
+    } else {
+        std.hash.xxh64("unknown", 0u64)
+    }
+
+    gpu.fs_vao = sys.SysC.msys_gl_create_vao()
+    gpu.ubo_buf = sys.SysC.msys_gl_create_buffer(wire.UBO_BYTES, GL_DYNAMIC_DRAW)
+    gpu.ready = true
+    gpu
+}
+
+priv fn push_hex_u8(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(b & 0x0Fu8).to_u64()])
+}
+
+priv fn push_hex_u64_be(mut out: std.bytes.Bytes, x: u64) {
+    let shift: u64 = 56u64
+    for _ in 0..8u64 {
+        let byte_val: u8 = ((x >> shift) & 0xFFu64).to_u8()
+        push_hex_u8(mut out, byte_val)
+        if shift >= 8u64 {
+            shift -= 8u64
+        }
+    }
+}
+
+priv fn push_sanitized_tag(mut out: std.bytes.Bytes, tag: str) {
+    let raw: [u8] = tag
+    let limit: u64 = std.num.min<u64>(raw.len(), MAX_TAG_BYTES)
+    let wrote: u64 = 0u64
+    for i in 0..limit {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '-'
+            || c == '_'
+        if ok {
+            out.push_byte(c)
+        } else {
+            out.push_byte('_')
+        }
+        wrote += 1u64
+    }
+    if wrote == 0u64 {
+        out.push_str("prog")
+    }
+}
+
+priv fn hash_u64_le(mut h: std.hash.Blake3, v: u64) {
+    let buf: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut buf, 0u64, v)
+    h.update(buf)
+}
+
+/// Computes a deterministic cache file path for a compiled shader program using the
+/// driver `vendor_hash`, a sanitized `tag`, and a 128-bit BLAKE3 prefix over length-framed
+/// inputs. Returns a bare filename when `cache_dir` is empty.
+pub fn program_cache_path(
+    cache_dir: str,
+    vendor_hash: u64,
+    tag: str,
+    vsh: str,
+    fsh: str,
+) -> str {
+    let h: std.hash.Blake3 = std.hash.Blake3.new()
+    h.update("marrow.gpu.prog.v1\0")
+    hash_u64_le(mut h, vendor_hash)
+    hash_u64_le(mut h, tag.len())
+    h.update(tag)
+    hash_u64_le(mut h, vsh.len())
+    h.update(vsh)
+    hash_u64_le(mut h, fsh.len())
+    h.update(fsh)
+    let digest: [u8; 32] = h.finish()
+
+    let name: std.bytes.Bytes = std.bytes.Bytes.with_capacity(104u64)
+    push_sanitized_tag(mut name, tag)
+    name.push_byte('-')
+    push_hex_u64_be(mut name, vendor_hash)
+    name.push_byte('-')
+    for i in 0..16u64 {
+        push_hex_u8(mut name, digest[i])
+    }
+    name.push_str(".bin")
+    let file_name: str = std.text.from_utf8_lossy(name.view_of())
+    if cache_dir.is_empty() {
+        file_name
+    } else {
+        std.path.join(cache_dir, file_name)
+    }
+}
+
+priv fn cstr_to_str(buf: [u8]) -> str {
+    let end: u64 = buf.len()
+    for i in 0..buf.len() {
+        if buf[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    std.text.from_utf8_lossy(buf[0u64..end])
+}
+
+priv fn bind_program_defaults(prog: u32) needs { sys.SysC } {
+    if prog == 0u32 {
+        return
+    }
+    // OpenGL allows one indexed binding point per uniform block per program, so
+    // bind BloodUbo to slot 7 to stay clear of Minecraft 1.21.1/26.1.2 slots 0..5.
+    // `upload_blood_ubo` (for slot 0) and `run_tier_a_composite` keep both slots
+    // 0 and 7 populated so shaders expecting either binding read the live UBO.
+    sys.SysC.msys_gl_bind_ubo_block(prog, "BloodUbo", BLOOD_UBO_ALT_SLOT)
+    // Default `uReproj` to identity once at load/link time so transition shaders
+    // never evaluate against an all-zero matrix when callers skip reprojection.
+    let ident: math.M4 = math.m4_identity()
+    sys.SysC.msys_gl_uniform_mat4(prog, "uReproj", false, ident.m)
+}
+
+/// Compiles and links a vertex and fragment GLSL program without reading or writing
+/// the disk binary cache. Returns the program handle, or `0` on failure with the
+/// compiler/linker log recorded in `gpu.last_error`.
+pub fn compile_program_uncached(
+    mut gpu: GpuPipeline,
+    vsh: str,
+    fsh: str,
+) -> u32 needs { sys.SysC } {
+    if !gpu.ready {
+        gpu.last_error = "OpenGL pipeline is not initialized"
+        return 0u32
+    }
+    let err_buf: [u8; 2048] = [0u8; 2048]
+    let prog: u32 = sys.SysC.msys_gl_compile_program(vsh, fsh, mut err_buf)
+    if prog == 0u32 {
+        let msg: str = cstr_to_str(err_buf)
+        gpu.last_error = if msg.is_empty() {
+            "shader compilation or link failed"
+        } else {
+            msg
+        }
+        return 0u32
+    }
+    bind_program_defaults(prog)
+    gpu.programs_compiled += 1u32
+    gpu.last_error = ""
+    prog
+}
+
+priv fn encode_program_cache_blob(fmt_bytes: [u8], payload: [u8]) -> std.bytes.Bytes {
+    let n: u64 = payload.len()
+    let crc: u32 = std.hash.crc32(payload)
+    let blob: std.bytes.Bytes = std.bytes.Bytes.with_capacity(CACHE_HEADER_BYTES + n)
+    blob.push_str("MGPB")
+    blob.push_u32_le(CACHE_VERSION)
+    blob.push_bytes(fmt_bytes[0u64..4u64])
+    blob.push_u32_le(n.to_u32())
+    blob.push_u32_le(crc)
+    blob.push_bytes(payload)
+    blob
+}
+
+priv fn validate_program_cache_blob(bytes: [u8]) -> Option<u32> {
+    if bytes.len() < CACHE_HEADER_BYTES {
+        return .None
+    }
+    if bytes[0] != 'M' || bytes[1] != 'G' || bytes[2] != 'P' || bytes[3] != 'B' {
+        return .None
+    }
+    if wire.get_u32_le(bytes, 4u64) != CACHE_VERSION {
+        return .None
+    }
+    let fmt: u32 = wire.get_u32_le(bytes, 8u64)
+    let bin_len: u64 = wire.get_u32_le(bytes, 12u64).to_u64()
+    let expected_crc: u32 = wire.get_u32_le(bytes, 16u64)
+    if bin_len == 0u64 || CACHE_HEADER_BYTES + bin_len != bytes.len() {
+        return .None
+    }
+    let payload: [u8] = bytes[CACHE_HEADER_BYTES..bytes.len()]
+    if std.hash.crc32(payload) != expected_crc {
+        return .None
+    }
+    .Some(fmt)
+}
+
+priv fn try_load_cached_program(path: str) -> u32 needs { sys.SysC, std.sys.Fs } {
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return 0u32,
+    }
+    let bytes: [u8] = raw.view_of()
+    let .Some(fmt) = validate_program_cache_blob(bytes) else {
+        return 0u32
+    }
+    sys.SysC.msys_gl_load_prog_binary(fmt, bytes[CACHE_HEADER_BYTES..bytes.len()])
+}
+
+priv fn try_save_cached_program(
+    cache_dir: str,
+    path: str,
+    prog: u32,
+) -> bool needs { sys.SysC, std.sys.Fs } {
+    let fmt_buf: [u8; 4] = [0u8; 4]
+    let empty_probe: Vec<u8> = Vec.new()
+    let need: i64 = sys.SysC.msys_gl_get_prog_binary(prog, mut fmt_buf, mut empty_probe.view_of_mut())
+    if need <= 0i64 || need > MAX_PROG_BINARY_BYTES {
+        return false
+    }
+    let bin: Vec<u8> = Vec.filled<u8>(need.to_u64(), 0u8)
+    let written: i64 = sys.SysC.msys_gl_get_prog_binary(prog, mut fmt_buf, mut bin.view_of_mut())
+    if written <= 0i64 || written > need {
+        return false
+    }
+    let payload: [u8] = bin.view_of()[0u64..written.to_u64()]
+    let blob: std.bytes.Bytes = encode_program_cache_blob(fmt_buf, payload)
+    try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+        std.sys.Fs.write_atomic(path, blob.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Loads a compiled shader program from `gpu.cache_dir` when present and accepted by the
+/// active OpenGL driver, or compiles from GLSL and persists its `GL_ARB_get_program_binary`
+/// blob on a cache miss (skipped cleanly when `cache_dir` is empty or the driver exposes
+/// zero binary formats, such as macOS OpenGL 4.1 Core).
+pub fn load_or_compile_program(
+    mut gpu: GpuPipeline,
+    tag: str,
+    vsh: str,
+    fsh: str,
+) -> u32 needs { sys.SysC, std.sys.Fs } {
+    if !gpu.ready {
+        gpu.last_error = "OpenGL pipeline is not initialized"
+        return 0u32
+    }
+    if gpu.cache_dir.is_empty() {
+        return compile_program_uncached(mut gpu, vsh, fsh)
+    }
+    let path: str = program_cache_path(gpu.cache_dir, gpu.vendor_hash, tag, vsh, fsh)
+    let cached: u32 = try_load_cached_program(path)
+    if cached != 0u32 {
+        bind_program_defaults(cached)
+        gpu.programs_cached += 1u32
+        gpu.last_error = ""
+        return cached
+    }
+    let prog: u32 = compile_program_uncached(mut gpu, vsh, fsh)
+    if prog != 0u32 {
+        // Cache persistence is best-effort; the compiled program remains valid on I/O failure.
+        if !try_save_cached_program(gpu.cache_dir, path, prog) {
+            gpu.last_error = ""
+        }
+    }
+    prog
+}
+
+/// Creates a 2D `GL_RGBA8` texture and uploads tightly packed row-major `rgba` pixels.
+/// Returns the texture handle, or `0` when dimensions are invalid, `rgba` is shorter than
+/// `w * h * 4` bytes, or OpenGL is not initialized.
+pub fn upload_rgba8(
+    w: u32,
+    h: u32,
+    linear: bool,
+    repeat: bool,
+    rgba: [u8],
+) -> u32 needs { sys.SysC } {
+    let max_u: u32 = MAX_TEX_DIM.to_u32()
+    if w == 0u32 || h == 0u32 || w > max_u || h > max_u {
+        return 0u32
+    }
+    let need: u64 = w.to_u64() * h.to_u64() * 4u64
+    if rgba.len() < need {
+        return 0u32
+    }
+    let filter: i32 = if linear { GL_LINEAR } else { GL_NEAREST }
+    let wrap: i32 = if repeat { GL_REPEAT } else { GL_CLAMP_TO_EDGE }
+    let wi: i32 = w.to_i32()
+    let hi: i32 = h.to_i32()
+    let tex: u32 = sys.SysC.msys_gl_create_tex2d(wi, hi, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, filter, wrap)
+    if tex == 0u32 {
+        return 0u32
+    }
+    sys.SysC.msys_gl_upload_tex2d(tex, wi, hi, GL_RGBA, GL_UNSIGNED_BYTE, rgba[0u64..need])
+    tex
+}
+
+/// Decodes a PNG image via `image.decode_png_rgba8` and uploads it as a `GL_RGBA8`
+/// texture, returning `(texture_id, width, height)`. Fails with `std.Malformed` if the
+/// PNG is invalid; returns `texture_id == 0` when OpenGL is not initialized.
+pub fn upload_png(
+    png: [u8],
+    linear: bool,
+    repeat: bool,
+) -> (u32, u32, u32) needs { sys.SysC } fails { std.Malformed } {
+    let img: image.RgbaImage = image.decode_png_rgba8(png)?
+    let tex: u32 = upload_rgba8(img.width, img.height, linear, repeat, img.pixels.view_of())
+    (tex, img.width, img.height)
+}
+
+priv fn bloom_dim(base: i32, level: u64) -> i32 {
+    let shift: i32 = (level + 1u64).to_i32()
+    let scaled: i32 = base >> shift
+    if scaled < 1i32 { 1i32 } else { scaled }
+}
+
+priv fn create_color_target(
+    w: i32,
+    h: i32,
+    internal_fmt: u32,
+    fmt: u32,
+    ty: u32,
+) -> (u32, u32) needs { sys.SysC } {
+    let tex: u32 = sys.SysC.msys_gl_create_tex2d(w, h, internal_fmt, fmt, ty, GL_LINEAR, GL_CLAMP_TO_EDGE)
+    if tex == 0u32 {
+        return (0u32, 0u32)
+    }
+    let fbo: u32 = sys.SysC.msys_gl_create_fbo(tex, 0u32, 0u32, 0u32)
+    if fbo == 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(tex)
+        return (0u32, 0u32)
+    }
+    (tex, fbo)
+}
+
+priv fn create_depth_target(w: i32, h: i32) -> (u32, u32) needs { sys.SysC } {
+    let tex: u32 = sys.SysC.msys_gl_create_tex2d(
+        w,
+        h,
+        GL_DEPTH_COMPONENT24,
+        GL_DEPTH_COMPONENT,
+        GL_UNSIGNED_INT,
+        GL_NEAREST,
+        GL_CLAMP_TO_EDGE,
+    )
+    if tex != 0u32 {
+        let fbo: u32 = sys.SysC.msys_gl_create_fbo(0u32, 0u32, 0u32, tex)
+        if fbo != 0u32 {
+            return (tex, fbo)
+        }
+        sys.SysC.msys_gl_delete_tex2d(tex)
+    }
+    let fb_tex: u32 = sys.SysC.msys_gl_create_tex2d(
+        w,
+        h,
+        GL_DEPTH_COMPONENT,
+        GL_DEPTH_COMPONENT,
+        GL_FLOAT,
+        GL_NEAREST,
+        GL_CLAMP_TO_EDGE,
+    )
+    if fb_tex == 0u32 {
+        return (0u32, 0u32)
+    }
+    let fb_fbo: u32 = sys.SysC.msys_gl_create_fbo(0u32, 0u32, 0u32, fb_tex)
+    if fb_fbo == 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(fb_tex)
+        return (0u32, 0u32)
+    }
+    (fb_tex, fb_fbo)
+}
+
+priv fn destroy_sized_targets(mut gpu: GpuPipeline) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_fbo(gpu.hdr_fbo)
+    sys.SysC.msys_gl_delete_tex2d(gpu.hdr_tex)
+    gpu.hdr_fbo = 0u32
+    gpu.hdr_tex = 0u32
+
+    sys.SysC.msys_gl_delete_fbo(gpu.snapshot_fbo)
+    sys.SysC.msys_gl_delete_tex2d(gpu.snapshot_tex)
+    gpu.snapshot_fbo = 0u32
+    gpu.snapshot_tex = 0u32
+
+    for i in 0..BLOOM_LEVELS {
+        sys.SysC.msys_gl_delete_fbo(gpu.bloom_fbo[i])
+        sys.SysC.msys_gl_delete_tex2d(gpu.bloom_tex[i])
+        gpu.bloom_fbo[i] = 0u32
+        gpu.bloom_tex[i] = 0u32
+    }
+
+    sys.SysC.msys_gl_delete_fbo(gpu.trans_prev_fbo)
+    sys.SysC.msys_gl_delete_tex2d(gpu.trans_prev_tex)
+    gpu.trans_prev_fbo = 0u32
+    gpu.trans_prev_tex = 0u32
+
+    sys.SysC.msys_gl_delete_fbo(gpu.trans_cur_fbo)
+    sys.SysC.msys_gl_delete_tex2d(gpu.trans_cur_tex)
+    gpu.trans_cur_fbo = 0u32
+    gpu.trans_cur_tex = 0u32
+
+    gpu.trans_prev_valid = false
+    gpu.trans_cur_valid = false
+}
+
+priv fn destroy_depth_target(mut gpu: GpuPipeline) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_fbo(gpu.depth_fbo)
+    sys.SysC.msys_gl_delete_tex2d(gpu.depth_tex)
+    gpu.depth_fbo = 0u32
+    gpu.depth_tex = 0u32
+}
+
+priv fn destroy_wrap_target(mut gpu: GpuPipeline) needs { sys.SysC } {
+    // Only delete the wrapper FBO; `wrap_color` and `wrap_depth` belong to the host.
+    sys.SysC.msys_gl_delete_fbo(gpu.wrap_fbo)
+    gpu.wrap_fbo = 0u32
+    gpu.wrap_color = 0u32
+    gpu.wrap_depth = 0u32
+}
+
+priv fn ensure_wrap_target(
+    mut gpu: GpuPipeline,
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+) needs { sys.SysC } {
+    if main_fbo == 0u32 && main_color != 0u32 {
+        if gpu.wrap_fbo == 0u32 || gpu.wrap_color != main_color || gpu.wrap_depth != main_depth {
+            destroy_wrap_target(mut gpu)
+            let wf: u32 = sys.SysC.msys_gl_create_fbo(main_color, 0u32, 0u32, main_depth)
+            let final_wf: u32 = if wf == 0u32 && main_depth != 0u32 {
+                sys.SysC.msys_gl_create_fbo(main_color, 0u32, 0u32, 0u32)
+            } else {
+                wf
+            }
+            if final_wf != 0u32 {
+                gpu.wrap_fbo = final_wf
+                gpu.wrap_color = main_color
+                gpu.wrap_depth = main_depth
+            } else {
+                gpu.last_error = "failed to create wrapper framebuffer for host color texture"
+            }
+        }
+    } else if gpu.wrap_fbo != 0u32 {
+        destroy_wrap_target(mut gpu)
+    }
+}
+
+/// Creates or resizes all offscreen render targets to `(w, h)` and updates the optional
+/// `wrap_fbo` (when `main_fbo == 0 && main_color != 0`) and `depth_fbo` (when `depth_is_rbo`).
+/// Preserves the caller's bound framebuffer and viewport. No-op when not ready or dims `<= 0`.
+pub fn ensure_targets(
+    mut gpu: GpuPipeline,
+    w: i32,
+    h: i32,
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+    depth_is_rbo: bool,
+) needs { sys.SysC } {
+    if !gpu.ready || w <= 0i32 || h <= 0i32 || w > MAX_TEX_DIM || h > MAX_TEX_DIM {
+        return
+    }
+
+    ensure_wrap_target(mut gpu, main_fbo, main_color, main_depth)
+
+    let resized: bool = gpu.width != w || gpu.height != h
+    if resized {
+        destroy_sized_targets(mut gpu)
+
+        let hdr: (u32, u32) = create_color_target(w, h, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT)
+        gpu.hdr_tex = hdr.0
+        gpu.hdr_fbo = hdr.1
+        if gpu.hdr_fbo == 0u32 {
+            gpu.last_error = "failed to create HDR framebuffer"
+        }
+
+        let snap: (u32, u32) = create_color_target(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)
+        gpu.snapshot_tex = snap.0
+        gpu.snapshot_fbo = snap.1
+
+        for i in 0..BLOOM_LEVELS {
+            let bw: i32 = bloom_dim(w, i)
+            let bh: i32 = bloom_dim(h, i)
+            let b: (u32, u32) = create_color_target(bw, bh, GL_R11F_G11F_B10F, GL_RGB, GL_FLOAT)
+            let chosen: (u32, u32) = if b.1 == 0u32 {
+                create_color_target(bw, bh, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT)
+            } else {
+                b
+            }
+            gpu.bloom_tex[i] = chosen.0
+            gpu.bloom_fbo[i] = chosen.1
+        }
+
+        let prev: (u32, u32) = create_color_target(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)
+        gpu.trans_prev_tex = prev.0
+        gpu.trans_prev_fbo = prev.1
+
+        let cur: (u32, u32) = create_color_target(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)
+        gpu.trans_cur_tex = cur.0
+        gpu.trans_cur_fbo = cur.1
+
+        gpu.width = w
+        gpu.height = h
+    }
+
+    if depth_is_rbo {
+        if resized || gpu.depth_fbo == 0u32 || gpu.depth_tex == 0u32 {
+            destroy_depth_target(mut gpu)
+            let dt: (u32, u32) = create_depth_target(w, h)
+            gpu.depth_tex = dt.0
+            gpu.depth_fbo = dt.1
+            if gpu.depth_fbo == 0u32 {
+                gpu.last_error = "failed to create depth blit framebuffer"
+            }
+        }
+    } else if gpu.depth_fbo != 0u32 || gpu.depth_tex != 0u32 {
+        destroy_depth_target(mut gpu)
+    }
+    gpu.depth_is_rbo = depth_is_rbo
+}
+
+/// Uploads up to `wire.UBO_BYTES` (`1,792`) bytes into `gpu.ubo_buf` and binds the full
+/// buffer range to `binding`. When `binding == 0`, also binds slot `7` (unused by
+/// Minecraft `1.21.1`/`26.1.2`) so programs linked against `BLOOD_UBO_ALT_SLOT` read the
+/// updated data without disturbing slot `0` when callers explicitly select slot `7`.
+pub fn upload_blood_ubo(
+    mut gpu: GpuPipeline,
+    ubo_bytes: [u8],
+    binding: u32,
+) needs { sys.SysC } {
+    if !gpu.ready || gpu.ubo_buf == 0u32 || ubo_bytes.is_empty() {
+        return
+    }
+    let n: u64 = std.num.min<u64>(ubo_bytes.len(), wire.UBO_BYTES)
+    sys.SysC.msys_gl_update_buffer(gpu.ubo_buf, GL_UNIFORM_BUFFER, 0u64, ubo_bytes[0u64..n])
+    sys.SysC.msys_gl_bind_ubo_base(binding, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+    if binding == BLOOD_UBO_SLOT {
+        sys.SysC.msys_gl_bind_ubo_base(BLOOD_UBO_ALT_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+    }
+}
+
+priv fn run_bloom_pyramid(
+    gpu: GpuPipeline,
+    bloom_down_prog: u32,
+    bloom_up_prog: u32,
+) -> u32 needs { sys.SysC } {
+    if bloom_down_prog == 0u32 || bloom_up_prog == 0u32 || gpu.bloom_fbo[0] == 0u32 {
+        return 0u32
+    }
+
+    sys.SysC.msys_gl_uniform1i(bloom_down_prog, "uHdr", 0i32)
+    sys.SysC.msys_gl_uniform1i(bloom_down_prog, "uColor", 0i32)
+    sys.SysC.msys_gl_use_program(bloom_down_prog)
+
+    let top_level: u64 = 0u64
+    let built: bool = false
+    for i in 0..BLOOM_LEVELS {
+        if gpu.bloom_fbo[i] == 0u32 || gpu.bloom_tex[i] == 0u32 {
+            break
+        }
+        let src_tex: u32 = if i == 0u64 { gpu.hdr_tex } else { gpu.bloom_tex[i - 1u64] }
+        let src_w: i32 = if i == 0u64 { gpu.width } else { bloom_dim(gpu.width, i - 1u64) }
+        let src_h: i32 = if i == 0u64 { gpu.height } else { bloom_dim(gpu.height, i - 1u64) }
+        let dst_w: i32 = bloom_dim(gpu.width, i)
+        let dst_h: i32 = bloom_dim(gpu.height, i)
+        let is_first: f32 = if i == 0u64 { 1.0f32 } else { 0.0f32 }
+
+        sys.SysC.msys_gl_bind_fbo(gpu.bloom_fbo[i], dst_w, dst_h)
+        sys.SysC.msys_gl_bind_tex_unit(0u32, src_tex)
+        sys.SysC.msys_gl_uniform4f(
+            bloom_down_prog,
+            "uBloomParams",
+            1.0f32 / src_w.to_f32(),
+            1.0f32 / src_h.to_f32(),
+            0.0f32,
+            is_first,
+        )
+        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+        top_level = i
+        built = true
+    }
+    sys.SysC.msys_gl_bind_tex_unit(0u32, 0u32)
+    if !built {
+        return 0u32
+    }
+
+    // `msys_gl_save_state` disables `GL_BLEND` (no additive blend entry point in `SysC`),
+    // so use unit weight (`1.0`) for an energy-preserving tent upsample back to level 0.
+    sys.SysC.msys_gl_uniform1i(bloom_up_prog, "uBloom", 4i32)
+    sys.SysC.msys_gl_use_program(bloom_up_prog)
+    let lvl: u64 = top_level
+    while lvl > 0u64 {
+        let dst: u64 = lvl - 1u64
+        let src_w: i32 = bloom_dim(gpu.width, lvl)
+        let src_h: i32 = bloom_dim(gpu.height, lvl)
+        let dst_w: i32 = bloom_dim(gpu.width, dst)
+        let dst_h: i32 = bloom_dim(gpu.height, dst)
+
+        sys.SysC.msys_gl_bind_fbo(gpu.bloom_fbo[dst], dst_w, dst_h)
+        sys.SysC.msys_gl_bind_tex_unit(4u32, gpu.bloom_tex[lvl])
+        sys.SysC.msys_gl_uniform4f(
+            bloom_up_prog,
+            "uBloomParams",
+            1.0f32 / src_w.to_f32(),
+            1.0f32 / src_h.to_f32(),
+            0.0f32,
+            1.0f32,
+        )
+        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+        lvl = dst
+    }
+    sys.SysC.msys_gl_bind_tex_unit(4u32, 0u32)
+    gpu.bloom_tex[0]
+}
+
+/// Runs the Tier A universal post-processing chain inside a full `msys_gl_save_state` /
+/// `msys_gl_restore_state` firewall: optional depth-RBO blit, color snapshot copy,
+/// composite into `hdr_fbo`, six-level Kawase bloom down/up, final tone-map pass, and
+/// optional hairline transition overlay (or idle `trans_prev` capture).
+///
+/// Returns the most recently completed non-stalling GPU timer duration in nanoseconds.
+pub fn run_tier_a_composite(
+    mut gpu: GpuPipeline,
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+    composite_prog: u32,
+    bloom_down_prog: u32,
+    bloom_up_prog: u32,
+    final_prog: u32,
+    trans_prog: u32,
+    trans_progress: f32,
+) -> u64 needs { sys.SysC } {
+    if !gpu.ready || gpu.width <= 0i32 || gpu.height <= 0i32 || gpu.hdr_fbo == 0u32 {
+        return gpu.last_gpu_ns
+    }
+    let uses_wrap: bool = main_fbo == 0u32 && main_color != 0u32
+    if uses_wrap {
+        ensure_wrap_target(mut gpu, main_fbo, main_color, main_depth)
+        if gpu.wrap_fbo == 0u32 {
+            return gpu.last_gpu_ns
+        }
+    }
+    let target_fbo: u32 = if uses_wrap { gpu.wrap_fbo } else { main_fbo }
+    let w: i32 = gpu.width
+    let h: i32 = gpu.height
+
+    sys.SysC.msys_gl_save_state()
+    sys.SysC.msys_gl_timer_begin()
+
+    if gpu.ubo_buf != 0u32 {
+        sys.SysC.msys_gl_bind_ubo_base(BLOOD_UBO_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+        sys.SysC.msys_gl_bind_ubo_base(BLOOD_UBO_ALT_SLOT, gpu.ubo_buf, 0u64, wire.UBO_BYTES)
+    }
+
+    let sample_depth: u32 = if gpu.depth_is_rbo && gpu.depth_fbo != 0u32 && gpu.depth_tex != 0u32 {
+        sys.SysC.msys_gl_blit_depth(target_fbo, gpu.depth_fbo, w, h)
+        gpu.depth_tex
+    } else {
+        main_depth
+    }
+
+    let sample_color: u32 = if gpu.snapshot_fbo != 0u32 && gpu.snapshot_tex != 0u32 {
+        sys.SysC.msys_gl_blit_color(target_fbo, gpu.snapshot_fbo, w, h, w, h, 0i32)
+        gpu.snapshot_tex
+    } else {
+        main_color
+    }
+
+    if composite_prog != 0u32 {
+        sys.SysC.msys_gl_bind_fbo(gpu.hdr_fbo, w, h)
+        sys.SysC.msys_gl_bind_tex_unit(0u32, sample_color)
+        sys.SysC.msys_gl_bind_tex_unit(1u32, sample_depth)
+        sys.SysC.msys_gl_uniform1i(composite_prog, "uColor", 0i32)
+        sys.SysC.msys_gl_uniform1i(composite_prog, "uHdr", 0i32)
+        sys.SysC.msys_gl_uniform1i(composite_prog, "uDepth", 1i32)
+        sys.SysC.msys_gl_use_program(composite_prog)
+        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+    } else if gpu.snapshot_fbo != 0u32 {
+        sys.SysC.msys_gl_blit_color(gpu.snapshot_fbo, gpu.hdr_fbo, w, h, w, h, 0i32)
+    } else {
+        sys.SysC.msys_gl_blit_color(target_fbo, gpu.hdr_fbo, w, h, w, h, 0i32)
+    }
+
+    // Unbind depth before drawing back into `target_fbo` to avoid attachment feedback loops.
+    sys.SysC.msys_gl_bind_tex_unit(1u32, 0u32)
+
+    let bloom_tex: u32 = run_bloom_pyramid(gpu, bloom_down_prog, bloom_up_prog)
+
+    if final_prog != 0u32 {
+        sys.SysC.msys_gl_bind_fbo(target_fbo, w, h)
+        sys.SysC.msys_gl_bind_tex_unit(0u32, gpu.hdr_tex)
+        sys.SysC.msys_gl_bind_tex_unit(4u32, bloom_tex)
+        sys.SysC.msys_gl_uniform1i(final_prog, "uHdr", 0i32)
+        sys.SysC.msys_gl_uniform1i(final_prog, "uColor", 0i32)
+        sys.SysC.msys_gl_uniform1i(final_prog, "uBloom", 4i32)
+        sys.SysC.msys_gl_use_program(final_prog)
+        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+    } else {
+        sys.SysC.msys_gl_blit_color(gpu.hdr_fbo, target_fbo, w, h, w, h, 0i32)
+    }
+
+    let p: f32 = math.clamp01(trans_progress)
+    let trans_ready: bool = gpu.trans_prev_fbo != 0u32
+        && gpu.trans_prev_tex != 0u32
+        && gpu.trans_cur_fbo != 0u32
+        && gpu.trans_cur_tex != 0u32
+    if trans_prog != 0u32 && p < 0.999f32 && trans_ready && gpu.trans_prev_valid {
+        sys.SysC.msys_gl_blit_color(target_fbo, gpu.trans_cur_fbo, w, h, w, h, 0i32)
+        sys.SysC.msys_gl_bind_fbo(target_fbo, w, h)
+        sys.SysC.msys_gl_bind_tex_unit(0u32, gpu.trans_prev_tex)
+        sys.SysC.msys_gl_bind_tex_unit(1u32, gpu.trans_cur_tex)
+        sys.SysC.msys_gl_uniform1i(trans_prog, "uPrevFrame", 0i32)
+        sys.SysC.msys_gl_uniform1i(trans_prog, "uCurFrame", 1i32)
+        sys.SysC.msys_gl_use_program(trans_prog)
+        sys.SysC.msys_gl_draw_fullscreen(gpu.fs_vao)
+        sys.SysC.msys_gl_bind_tex_unit(0u32, 0u32)
+        sys.SysC.msys_gl_bind_tex_unit(1u32, 0u32)
+        // Store the composited mid-sweep frame so `retarget_transition` can swap cleanly.
+        sys.SysC.msys_gl_blit_color(target_fbo, gpu.trans_cur_fbo, w, h, w, h, 0i32)
+        gpu.trans_cur_valid = true
+    } else if gpu.trans_prev_fbo != 0u32 {
+        sys.SysC.msys_gl_blit_color(target_fbo, gpu.trans_prev_fbo, w, h, w, h, 0i32)
+        gpu.trans_prev_valid = true
+        gpu.trans_cur_valid = false
+    }
+
+    let elapsed_ns: u64 = sys.SysC.msys_gl_timer_end_ns()
+    sys.SysC.msys_gl_restore_state()
+    gpu.last_gpu_ns = elapsed_ns
+    elapsed_ns
+}
+
+/// Reads rectangle `(rx, ry, rw, rh)` from `stage_fbo` as RGBA8 pixels and encodes a
+/// vertically flipped PNG. Returns an empty `Vec` when not ready, when dimensions or
+/// origin are invalid, or when readback fails.
+pub fn capture_png(
+    mut gpu: GpuPipeline,
+    stage_fbo: u32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+) -> Vec<u8> needs { sys.SysC } {
+    if !gpu.ready || rx < 0i32 || ry < 0i32 || rw <= 0i32 || rh <= 0i32 || rw > MAX_TEX_DIM || rh > MAX_TEX_DIM {
+        return Vec.new()
+    }
+    let byte_len: u64 = rw.to_u64() * rh.to_u64() * 4u64
+    if byte_len == 0u64 || byte_len > MAX_CAPTURE_BYTES {
+        return Vec.new()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(byte_len, 0u8)
+    let got: i32 = sys.SysC.msys_gl_read_pbo_rgba8(stage_fbo, rx, ry, rw, rh, mut buf.view_of_mut())
+    if got < 0i32 || got.to_u64() != byte_len {
+        gpu.last_error = "framebuffer RGBA8 readback failed"
+        return Vec.new()
+    }
+    image.encode_png_rgba8(rw.to_u32(), rh.to_u32(), buf.view_of(), true)
+}
+
+/// Releases all OpenGL objects owned by `gpu` and resets handles to zero.
+/// Host-owned `wrap_color` and `wrap_depth` handles are cleared without deleting them.
+/// Safe to call multiple times or on a non-ready pipeline.
+pub fn destroy_gpu(mut gpu: GpuPipeline) needs { sys.SysC } {
+    destroy_wrap_target(mut gpu)
+    destroy_depth_target(mut gpu)
+    destroy_sized_targets(mut gpu)
+
+    sys.SysC.msys_gl_delete_buffer(gpu.ubo_buf)
+    gpu.ubo_buf = 0u32
+    sys.SysC.msys_gl_delete_vao(gpu.fs_vao)
+    gpu.fs_vao = 0u32
+
+    gpu.width = 0i32
+    gpu.height = 0i32
+    gpu.depth_is_rbo = false
+    gpu.ready = false
+    gpu.vendor_hash = 0u64
+    gpu.last_gpu_ns = 0u64
+    gpu.last_error = ""
+}

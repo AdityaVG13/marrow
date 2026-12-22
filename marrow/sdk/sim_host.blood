@@ -1,0 +1,684 @@
+namespace marrow
+
+// Deterministic in-memory `SimHost` layer for fast, zero-JVM mod testing.
+//
+// Usage:
+//     let s = marrow.sim_new()
+//     provide { marrow.SimHost(s) } {
+//         my_mod_tick()
+//     }
+//     marrow.sim_close(move s)
+
+/// Packs integer world block coordinates `(x, y, z)` into a single `u64` map key
+/// matching Minecraft's 26-bit X, 26-bit Z, 12-bit Y `BlockPos` bit layout.
+pub fn pack_block_pos(x: i32, y: i32, z: i32) -> u64 {
+    let px: u64 = (x.to_i64().to_u64() & 0x3FFFFFFu64) << 38u64
+    let pz: u64 = (z.to_i64().to_u64() & 0x3FFFFFFu64) << 12u64
+    let py: u64 = y.to_i64().to_u64() & 0xFFFu64
+    px | pz | py
+}
+
+priv fn key_bit_get(bits: [u64; 8], code: u32) -> bool {
+    if code >= 512u32 {
+        return false
+    }
+    let word: u64 = (code >> 6u32).to_u64()
+    let mask: u64 = 1u64 << (code & 63u32).to_u64()
+    (bits[word] & mask) != 0u64
+}
+
+priv fn key_bit_set(mut bits: [u64; 8], code: u32, down: bool) -> [u64; 8] {
+    if code >= 512u32 {
+        return bits
+    }
+    let word: u64 = (code >> 6u32).to_u64()
+    let mask: u64 = 1u64 << (code & 63u32).to_u64()
+    if down {
+        bits[word] = bits[word] | mask
+    } else {
+        bits[word] = bits[word] & (~mask)
+    }
+    bits
+}
+
+priv fn copy_slice_to_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn copy_bytes_into(src: [u8], mut dst: [u8]) -> u64 {
+    let n: u64 = if src.len() < dst.len() { src.len() } else { dst.len() }
+    let i: u64 = 0u64
+    while i < n {
+        dst[i] = src[i]
+        i += 1u64
+    }
+    n
+}
+
+priv fn world_time_to_day01(ticks: i64) -> f32 {
+    let rem: i64 = ((ticks % 24000i64) + 24000i64) % 24000i64
+    rem.to_f32() / 24000.0f32
+}
+
+/// Complete mutable state backing a deterministic in-memory `SimHost` session.
+pub struct SimState {
+    /// Simulated Minecraft packed version integer (defaults to `wire.MC_1_21_1`).
+    pub mc_version: u32
+    /// Current simulated frame counter.
+    pub frame: u64
+    /// Simulated frame delta time in seconds (defaults to `1.0 / 60.0`).
+    pub dt: f32
+    /// Simulated virtual clock timestamp in nanoseconds.
+    pub time_ns: u64
+    /// Simulated Minecraft world time in ticks (`24000` ticks per day).
+    pub world_time: i64
+    /// Simulated player or camera world-space position.
+    pub pos: Vec3d
+    /// Simulated camera yaw angle in degrees.
+    pub yaw: f32
+    /// Simulated camera pitch angle in degrees.
+    pub pitch: f32
+    /// Simulated active dimension ID (`0` Overworld, `-1` Nether, `1` End).
+    pub dim: i32
+    /// 512-bit bitmap of currently held GLFW-compatible keys.
+    pub keys_down: [u64; 8]
+    /// 512-bit bitmap of keys tapped on the current frame (cleared by `sim_advance_frame`).
+    pub keys_tapped: [u64; 8]
+    /// Simulated pointer X position in logical GUI coordinates.
+    pub pointer_x: f32
+    /// Simulated pointer Y position in logical GUI coordinates.
+    pub pointer_y: f32
+    /// Bitmask of currently held mouse buttons.
+    pub mouse_buttons: u32
+    /// Vertical scroll delta for the current frame (reset to `0.0` by `sim_advance_frame`).
+    pub scroll: f32
+    /// Whether the mouse cursor is currently grabbed.
+    pub cursor_grabbed: bool
+    /// Recorded log entries emitted via `Host.log`.
+    pub logs: Vec<(LogLevel, str)>
+    /// Recorded commands or chat lines submitted via `Host.cmd`.
+    pub commands: Vec<str>
+    /// Recorded outbound packets `(channel, sender_id, payload)` sent via `Host.send`.
+    pub sent: Vec<(u64, u32, Vec<u8>)>
+    /// Queued inbound packets `(channel, sender_id, payload)` read via `Host.recv`.
+    pub inbox: Vec<(u64, u32, Vec<u8>)>
+    /// When `true`, `Host.send` also echoes packets into `inbox` with sender ID `0`.
+    pub loopback: bool
+    /// Simulated key-value string configuration store.
+    pub config: Map<str, str>
+    /// Simulated read-only pack asset store keyed by `xxh64` path hash.
+    pub assets: Map<u64, Vec<u8>>
+    /// Simulated loaded mod slot metadata entries.
+    pub mods: Vec<ModInfo>
+    /// Simulated loaded mod string identifiers aligned with `mods`.
+    pub mod_ids: Vec<str>
+    /// Recorded mod slot indices passed to `Host.mod_reload`.
+    pub reloaded_slots: Vec<u32>
+    /// Synthetic widget IDs queued to fire as clicked on the current frame.
+    pub clicks: Set<str>
+    /// Synthetic override values for `Ui.slider` keyed by widget ID.
+    pub slider_values: Map<str, f32>
+    /// Synthetic override states for `Ui.toggle` keyed by widget ID.
+    pub toggle_values: Map<str, bool>
+    /// Synthetic override strings for `Ui.input` keyed by widget ID.
+    pub input_values: Map<str, str>
+    /// Semantic UI nodes emitted during the current frame (cleared by `sim_advance_frame`).
+    pub tree: Vec<UiNode>
+    /// Simulated framebuffer width in pixels (defaults to `1920`).
+    pub viewport_w: i32
+    /// Simulated framebuffer height in pixels (defaults to `1080`).
+    pub viewport_h: i32
+    /// Last FOV scale set via `Gpu.set_fov` (defaults to `1.0`).
+    pub fov_scale: f32
+    /// Whether detached camera override is currently active.
+    pub camera_active: bool
+    /// Last detached camera world-space position set via `Gpu.set_camera`.
+    pub camera_pos: Vec3d
+    /// Last detached camera yaw set via `Gpu.set_camera`.
+    pub camera_yaw: f32
+    /// Last detached camera pitch set via `Gpu.set_camera`.
+    pub camera_pitch: f32
+    /// Last active shader pack index set via `Gpu.set_pack`.
+    pub active_pack: u32
+    /// Whether the most recent `Gpu.set_pack` requested an instant transition.
+    pub active_pack_instant: bool
+    /// Last floating-point shader knob values set via `Gpu.set_knob`.
+    pub knobs: Map<str, f32>
+    /// Simulated rain intensity in `[0.0, 1.0]`.
+    pub rain: f32
+    /// Simulated world generation seed.
+    pub seed: u64
+    /// Sparse block state store keyed by `pack_block_pos(x, y, z)`.
+    pub blocks: Map<u64, u32>
+    /// Recorded worldgen column emissions `(cx, cz, lx, lz, height, biome)`.
+    pub columns: Vec<(i32, i32, u32, u32, i32, u16)>
+    /// Recorded worldgen ore emissions `(bx, by, bz, block_id)`.
+    pub ores: Vec<(i32, i32, i32, u16)>
+    /// In-memory SoA factory simulation world backing `Sim.node_*`.
+    pub machines: sim.MachineWorld
+}
+
+/// Creates a fresh `SimState` with clean defaults (`mc_version = 12101`, `dt = 1/60`,
+/// `viewport = 1920x1080`, `fov_scale = 1.0`, and `MachineWorld` pre-reserved for 64 nodes).
+pub fn SimState.new() -> SimState {
+    SimState {
+        mc_version: wire.MC_1_21_1
+        frame: 0u64
+        dt: 1.0f32 / 60.0f32
+        time_ns: 0u64
+        world_time: 0i64
+        pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        yaw: 0.0f32
+        pitch: 0.0f32
+        dim: 0i32
+        keys_down: [0u64; 8]
+        keys_tapped: [0u64; 8]
+        pointer_x: 0.0f32
+        pointer_y: 0.0f32
+        mouse_buttons: 0u32
+        scroll: 0.0f32
+        cursor_grabbed: false
+        logs: Vec.new<(LogLevel, str)>()
+        commands: Vec.new<str>()
+        sent: Vec.new<(u64, u32, Vec<u8>)>()
+        inbox: Vec.new<(u64, u32, Vec<u8>)>()
+        loopback: false
+        config: Map.new<str, str>()
+        assets: Map.new<u64, Vec<u8>>()
+        mods: Vec.new<ModInfo>()
+        mod_ids: Vec.new<str>()
+        reloaded_slots: Vec.new<u32>()
+        clicks: Set.new<str>()
+        slider_values: Map.new<str, f32>()
+        toggle_values: Map.new<str, bool>()
+        input_values: Map.new<str, str>()
+        tree: Vec.new<UiNode>()
+        viewport_w: 1920i32
+        viewport_h: 1080i32
+        fov_scale: 1.0f32
+        camera_active: false
+        camera_pos: Vec3d { x: 0.0f64, y: 0.0f64, z: 0.0f64 }
+        camera_yaw: 0.0f32
+        camera_pitch: 0.0f32
+        active_pack: 0u32
+        active_pack_instant: false
+        knobs: Map.new<str, f32>()
+        rain: 0.0f32
+        seed: 0u64
+        blocks: Map.new<u64, u32>()
+        columns: Vec.new<(i32, i32, u32, u32, i32, u16)>()
+        ores: Vec.new<(i32, i32, i32, u16)>()
+        machines: sim.MachineWorld.new(64u64)
+    }
+}
+
+priv fn sim_recv_locked(mut st: SimState, channel: u64) -> Option<(u32, Vec<u8>)> {
+    let n: u64 = st.inbox.len()
+    let found: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if st.inbox[i].0 == channel {
+            found = i
+            break
+        }
+        i += 1u64
+    }
+    if found == n {
+        return .None
+    }
+    let old: Vec<(u64, u32, Vec<u8>)> = std.mem.replace(mut st.inbox, Vec.with_capacity<(u64, u32, Vec<u8>)>(n - 1u64))
+    let rev: Vec<(u64, u32, Vec<u8>)> = Vec.with_capacity<(u64, u32, Vec<u8>)>(n)
+    let hit: Option<(u32, Vec<u8>)> = .None
+    let idx: u64 = n
+    while idx > 0u64 {
+        idx -= 1u64
+        let item_opt: Option<(u64, u32, Vec<u8>)> = try { .Some(old.pop()?) } catch { std.NotFound { .. } => .None }
+        if item_opt is .Some(pkt) {
+            if idx == found {
+                hit = .Some((pkt.1, move pkt.2))
+            } else {
+                rev.push(move pkt)
+            }
+        }
+    }
+    while rev.len() > 0u64 {
+        let item_opt: Option<(u64, u32, Vec<u8>)> = try { .Some(rev.pop()?) } catch { std.NotFound { .. } => .None }
+        if item_opt is .Some(pkt) {
+            st.inbox.push(move pkt)
+        }
+    }
+    hit
+}
+
+/// Deterministic in-memory test layer providing all four Marrow services
+/// (`Host`, `Ui`, `Gpu`, and `Sim`) from one shared `SimState` handle with zero JVM.
+///
+/// Provide it once around any mod test:
+/// `provide { marrow.SimHost(sim) } { ... }`
+pub layer SimHost(s: std.sync.Shared<std.sync.Mutex<SimState>>): Host, Ui, Gpu, Sim {
+    // --- Host ---
+    fn mc_version() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.mc_version })
+    }
+    fn frame() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.frame })
+    }
+    fn dt() -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { st.dt })
+    }
+    fn time_ns() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.time_ns })
+    }
+    fn world_time() -> i64 {
+        std.sync.Shared.with_mutex<SimState, i64>(s, |mut st: SimState| -> i64 { st.world_time })
+    }
+    fn pos() -> Vec3d {
+        std.sync.Shared.with_mutex<SimState, Vec3d>(s, |mut st: SimState| -> Vec3d { st.pos })
+    }
+    fn angles() -> (f32, f32) {
+        std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) { (st.yaw, st.pitch) })
+    }
+    fn dim() -> i32 {
+        std.sync.Shared.with_mutex<SimState, i32>(s, |mut st: SimState| -> i32 { st.dim })
+    }
+    fn key(code: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { key_bit_get(st.keys_down, code) })
+    }
+    fn tapped(code: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { key_bit_get(st.keys_tapped, code) })
+    }
+    fn pointer() -> (f32, f32) {
+        std.sync.Shared.with_mutex<SimState, (f32, f32)>(s, |mut st: SimState| -> (f32, f32) { (st.pointer_x, st.pointer_y) })
+    }
+    fn mouse_down(btn: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            btn < 32u32 && (st.mouse_buttons & (1u32 << btn)) != 0u32
+        })
+    }
+    fn scroll() -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { st.scroll })
+    }
+    fn cursor(grabbed: bool) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.cursor_grabbed = grabbed })
+    }
+    fn cmd(text: str) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.commands.push(text.clone()) })
+    }
+    fn send(channel: u64, payload: [u8]) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let copy: Vec<u8> = copy_slice_to_vec(payload)
+            st.sent.push((channel, 0u32, move copy))
+            if st.loopback {
+                let echo: Vec<u8> = copy_slice_to_vec(payload)
+                st.inbox.push((channel, 0u32, move echo))
+            }
+            true
+        })
+    }
+    fn recv(channel: u64, mut out: [u8]) -> Option<(u32, u32)> {
+        let hit: Option<(u32, Vec<u8>)> = std.sync.Shared.with_mutex<SimState, Option<(u32, Vec<u8>)>>(s, |mut st: SimState| -> Option<(u32, Vec<u8>)> {
+            sim_recv_locked(mut st, channel)
+        })
+        if hit is .Some(pkt) {
+            let plen: u32 = pkt.1.len().to_u32()
+            let _: u64 = copy_bytes_into(pkt.1.view_of(), mut out)
+            .Some((pkt.0, plen))
+        } else {
+            .None
+        }
+    }
+    fn asset(path_hash: u64, mut out: [u8]) -> i64 {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex<SimState, Option<Vec<u8>>>(s, |mut st: SimState| -> Option<Vec<u8>> {
+            if st.assets.get_view(path_hash) is .Some(data) {
+                .Some(copy_slice_to_vec(data.view_of()))
+            } else {
+                .None
+            }
+        })
+        if found is .Some(data) {
+            let total: i64 = data.len().to_i64()
+            let _: u64 = copy_bytes_into(data.view_of(), mut out)
+            total
+        } else {
+            -1i64
+        }
+    }
+    fn cfg(key: str, fallback: str) -> str {
+        std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
+            st.config.lookup(key) ?? fallback.clone()
+        })
+    }
+    fn set_cfg(key: str, val: str) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.config.insert(key.clone(), val.clone())
+        })
+    }
+    fn log(level: LogLevel, msg: str) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.logs.push((level, msg.clone()))
+        })
+    }
+    fn mod_count() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 { st.mods.len().to_u32() })
+    }
+    fn mod_info(slot: u32) -> ModInfo {
+        std.sync.Shared.with_mutex<SimState, ModInfo>(s, |mut st: SimState| -> ModInfo {
+            let idx: u64 = slot.to_u64()
+            if idx < st.mods.len() {
+                st.mods[idx]
+            } else {
+                ModInfo { slot, caps_mask: 0u64, hooks_mask: 0u64, traps: 0u32, enabled: false, last_us: 0u32 }
+            }
+        })
+    }
+    fn mod_id(slot: u32) -> str {
+        std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
+            let idx: u64 = slot.to_u64()
+            if idx < st.mod_ids.len() {
+                st.mod_ids[idx].clone()
+            } else {
+                ""
+            }
+        })
+    }
+    fn mod_toggle(slot: u32, on: bool) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let idx: u64 = slot.to_u64()
+            if idx < st.mods.len() {
+                let info: ModInfo = st.mods[idx]
+                st.mods[idx] = ModInfo {
+                    slot: info.slot
+                    caps_mask: info.caps_mask
+                    hooks_mask: info.hooks_mask
+                    traps: info.traps
+                    enabled: on
+                    last_us: info.last_us
+                }
+            }
+        })
+    }
+    fn mod_reload(slot: u32) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let idx: u64 = slot.to_u64()
+            if idx < st.mods.len() {
+                st.reloaded_slots.push(slot)
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    // --- Ui ---
+    fn panel(id: str, title: str, r: Rect) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Panel
+                label: title.clone()
+                value: 0.0f32
+                checked: true
+                bounds: r
+            })
+            true
+        })
+    }
+    fn tab(id: str, label: str, active: bool, r: Rect) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let clicked: bool = st.clicks.remove(id)
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Tab
+                label: label.clone()
+                value: 0.0f32
+                checked: active || clicked
+                bounds: r
+            })
+            clicked
+        })
+    }
+    fn button(id: str, label: str, r: Rect) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let clicked: bool = st.clicks.remove(id)
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Button
+                label: label.clone()
+                value: 0.0f32
+                checked: clicked
+                bounds: r
+            })
+            clicked
+        })
+    }
+    fn slider(id: str, label: str, val: f32, lo: f32, hi: f32, r: Rect) -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 {
+            let raw: f32 = st.slider_values.lookup(id) ?? val
+            let min_v: f32 = if lo <= hi { lo } else { hi }
+            let max_v: f32 = if lo <= hi { hi } else { lo }
+            let next: f32 = math.clamp_f32(raw, min_v, max_v)
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Slider
+                label: label.clone()
+                value: next
+                checked: false
+                bounds: r
+            })
+            next
+        })
+    }
+    fn toggle(id: str, label: str, on: bool, r: Rect) -> bool {
+        std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool {
+            let next: bool = if st.toggle_values.lookup(id) is .Some(v) {
+                v
+            } else if st.clicks.remove(id) {
+                !on
+            } else {
+                on
+            }
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Toggle
+                label: label.clone()
+                value: if next { 1.0f32 } else { 0.0f32 }
+                checked: next
+                bounds: r
+            })
+            next
+        })
+    }
+    fn text(id: str, content: str, x: f32, y: f32, _rgba: u32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Text
+                label: content.clone()
+                value: 0.0f32
+                checked: false
+                bounds: Rect { x, y, w: 0.0f32, h: 0.0f32 }
+            })
+        })
+    }
+    fn input(id: str, val: str, r: Rect) -> str {
+        std.sync.Shared.with_mutex<SimState, str>(s, |mut st: SimState| -> str {
+            let next: str = st.input_values.lookup(id) ?? val.clone()
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Input
+                label: next.clone()
+                value: 0.0f32
+                checked: false
+                bounds: r
+            })
+            next
+        })
+    }
+    fn plot(id: str, samples: [f32], r: Rect, _rgba: u32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            let latest: f32 = if samples.len() > 0u64 { samples[samples.len() - 1u64] } else { 0.0f32 }
+            st.tree.push(UiNode {
+                id: id.clone()
+                role: UiRole.Plot
+                label: ""
+                value: latest
+                checked: false
+                bounds: r
+            })
+        })
+    }
+
+    // --- Gpu ---
+    fn viewport() -> (i32, i32) {
+        std.sync.Shared.with_mutex<SimState, (i32, i32)>(s, |mut st: SimState| -> (i32, i32) { (st.viewport_w, st.viewport_h) })
+    }
+    fn set_fov(scale: f32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.fov_scale = scale })
+    }
+    fn set_camera(active: bool, x: f64, y: f64, z: f64, yaw: f32, pitch: f32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.camera_active = active
+            st.camera_pos = Vec3d { x, y, z }
+            st.camera_yaw = yaw
+            st.camera_pitch = pitch
+        })
+    }
+    fn set_pack(idx: u32, instant: bool) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.active_pack = idx
+            st.active_pack_instant = instant
+        })
+    }
+    fn set_knob(name: str, val: f32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.knobs.insert(name.clone(), val)
+        })
+    }
+    fn rain() -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { st.rain })
+    }
+    fn time01() -> f32 {
+        std.sync.Shared.with_mutex<SimState, f32>(s, |mut st: SimState| -> f32 { world_time_to_day01(st.world_time) })
+    }
+
+    // --- Sim ---
+    fn seed() -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.seed })
+    }
+    fn get_block(x: i32, y: i32, z: i32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            st.blocks.lookup(pack_block_pos(x, y, z)) ?? 0u32
+        })
+    }
+    fn set_block(x: i32, y: i32, z: i32, state_id: u32) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.blocks.insert(pack_block_pos(x, y, z), state_id)
+        })
+    }
+    fn emit_column(cx: i32, cz: i32, lx: u32, lz: u32, height: i32, biome: u16) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.columns.push((cx, cz, lx, lz, height, biome))
+        })
+    }
+    fn emit_ore(bx: i32, by: i32, bz: i32, block_id: u16) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            st.ores.push((bx, by, bz, block_id))
+        })
+    }
+    fn node_add(kind: sim.MachineKind, x: i32, y: i32, z: i32, rate: u16) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim.MachineWorld.add_node(mut st.machines, kind, x, y, z, rate)
+        })
+    }
+    fn node_link(src: u32, dst: u32, rate: u16) {
+        std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+            sim.MachineWorld.connect(mut st.machines, src, dst, rate)
+        })
+    }
+    fn node_step(ticks: u32) -> u64 {
+        std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 {
+            sim.MachineWorld.tick_step(mut st.machines, ticks)
+        })
+    }
+    fn node_count() -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            sim.MachineWorld.node_count(st.machines)
+        })
+    }
+    fn node_energy(id: u32) -> u32 {
+        std.sync.Shared.with_mutex<SimState, u32>(s, |mut st: SimState| -> u32 {
+            let idx: u64 = id.to_u64()
+            if idx < st.machines.energy.len() {
+                st.machines.energy[idx]
+            } else {
+                0u32
+            }
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test harness convenience helpers
+// ---------------------------------------------------------------------------
+
+/// Allocates a new shared, mutex-protected `SimState` ready to pass to `SimHost`.
+/// Release it with `sim_close(move s)` when the test finishes.
+pub fn sim_new() -> std.sync.Shared<std.sync.Mutex<SimState>> {
+    std.sync.Shared.new_mutex<SimState>(SimState.new())
+}
+
+/// Releases a shared `SimState` handle created by `sim_new`.
+pub fn sim_close(move s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.release_mutex<SimState>(move s)
+}
+
+/// Marks key `code` as tapped on the current frame (cleared on `sim_advance_frame`).
+pub fn sim_tap_key(s: std.sync.Shared<std.sync.Mutex<SimState>>, code: u32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.keys_tapped = key_bit_set(mut st.keys_tapped, code, true)
+    })
+}
+
+/// Queues a synthetic click on the widget with identifier `id` for the current frame.
+pub fn sim_click(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _: bool = st.clicks.insert(id.clone())
+    })
+}
+
+/// Sets a synthetic slider value override for the widget with identifier `id`.
+pub fn sim_set_slider(s: std.sync.Shared<std.sync.Mutex<SimState>>, id: str, val: f32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.slider_values.insert(id.clone(), val)
+    })
+}
+
+/// Enqueues a synthetic inbound packet onto `SimState.inbox` for `Host.recv`.
+pub fn sim_push_packet(s: std.sync.Shared<std.sync.Mutex<SimState>>, channel: u64, sender_id: u32, payload: [u8]) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let copy: Vec<u8> = copy_slice_to_vec(payload)
+        st.inbox.push((channel, sender_id, move copy))
+    })
+}
+
+/// Advances the simulation by one frame: increments `frame`, advances `time_ns` by `dt`,
+/// clears single-frame taps, pending clicks, and emitted UI nodes, and resets `scroll` to `0.0`.
+pub fn sim_advance_frame(s: std.sync.Shared<std.sync.Mutex<SimState>>) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.frame += 1u64
+        if st.dt > 0.0f32 {
+            let step_ns: f64 = st.dt.to_f64() * 1000000000.0f64
+            st.time_ns += step_ns.to_u64()
+        }
+        st.keys_tapped = [0u64; 8]
+        st.clicks = Set.new<str>()
+        st.tree.clear()
+        st.scroll = 0.0f32
+    })
+}

@@ -1,0 +1,298 @@
+namespace gpu
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+test "transition default, instant mode, and zero-duration clamp" {
+    let tr: TransitionState = TransitionState.new()
+    assert !tr.active
+    assert tr.elapsed == 0.0f32
+    assert tr.duration == 0.0f32
+    assert tr.mode == 0u32
+    assert step_transition(mut tr, 0.016f32) == 1.0f32
+    assert !tr.active
+
+    // Mode 0 is instant even with a positive duration.
+    start_transition(mut tr, 1u32, 2u32, 0.5f32, 0u32)
+    assert !tr.active
+    assert tr.from_pack == 1u32
+    assert tr.to_pack == 2u32
+    assert step_transition(mut tr, 0.016f32) == 1.0f32
+
+    // Zero, negative, and NaN durations finish immediately without stalling.
+    start_transition(mut tr, 2u32, 3u32, 0.0f32, 1u32)
+    assert !tr.active
+    assert step_transition(mut tr, 0.016f32) == 1.0f32
+
+    start_transition(mut tr, 3u32, 4u32, -0.25f32, 2u32)
+    assert !tr.active
+    assert step_transition(mut tr, 0.016f32) == 1.0f32
+
+    let nan: f32 = std.f32.NAN
+    start_transition(mut tr, 4u32, 5u32, nan, 3u32)
+    assert !tr.active
+    assert step_transition(mut tr, 0.016f32) == 1.0f32
+}
+
+test "transition cubic-out easing and completion" {
+    let tr: TransitionState = TransitionState.new()
+    start_transition(mut tr, 0u32, 7u32, 1.0f32, 1u32)
+    assert tr.active
+    assert tr.from_pack == 0u32
+    assert tr.to_pack == 7u32
+
+    // Non-positive and NaN dt leave elapsed unchanged.
+    assert step_transition(mut tr, 0.0f32) == 0.0f32
+    assert step_transition(mut tr, -0.1f32) == 0.0f32
+    assert step_transition(mut tr, std.f32.NAN) == 0.0f32
+    assert tr.elapsed == 0.0f32
+    assert tr.active
+
+    // At t = 0.25: 1 - 0.75^3 = 0.578125.
+    let p1: f32 = step_transition(mut tr, 0.25f32)
+    assert approx_eq(p1, 0.578125f32, 0.0001f32)
+    assert tr.active
+
+    // At t = 0.50: 1 - 0.5^3 = 0.875.
+    let p2: f32 = step_transition(mut tr, 0.25f32)
+    assert approx_eq(p2, 0.875f32, 0.0001f32)
+    assert tr.active
+
+    // Overshooting clamps elapsed and clears active.
+    let p3: f32 = step_transition(mut tr, 0.9f32)
+    assert p3 == 1.0f32
+    assert !tr.active
+    assert tr.elapsed == 1.0f32
+
+    // Subsequent idle steps remain 1.0.
+    assert step_transition(mut tr, 0.5f32) == 1.0f32
+}
+
+test "retarget_transition swaps handles mid-sweep without stale double swap" {
+    provide { sys.SysC } {
+        let g: GpuPipeline = init_gpu(0u64, "")
+        g.trans_prev_tex = 10u32
+        g.trans_prev_fbo = 11u32
+        g.trans_cur_tex = 20u32
+        g.trans_cur_fbo = 21u32
+        g.trans_prev_valid = true
+        g.trans_cur_valid = false
+
+        let tr: TransitionState = TransitionState.new()
+        // Retargeting while idle starts a fresh transition without swapping stale `cur`.
+        retarget_transition(mut tr, mut g, 2u32, 0.4f32, 1u32)
+        assert tr.active
+        assert tr.from_pack == 0u32
+        assert tr.to_pack == 2u32
+        assert g.trans_prev_tex == 10u32
+        assert g.trans_cur_tex == 20u32
+
+        // Re-requesting the exact same active pack/mode does not reset progress.
+        let _ = step_transition(mut tr, 0.1f32)
+        g.trans_cur_valid = true
+        retarget_transition(mut tr, mut g, 2u32, 0.4f32, 1u32)
+        assert approx_eq(tr.elapsed, 0.1f32, 0.0001f32)
+        assert g.trans_prev_tex == 10u32
+
+        // Retargeting to a new pack mid-sweep swaps prev <-> cur and resets elapsed.
+        retarget_transition(mut tr, mut g, 5u32, 0.3f32, 2u32)
+        assert tr.active
+        assert tr.from_pack == 2u32
+        assert tr.to_pack == 5u32
+        assert tr.elapsed == 0.0f32
+        assert tr.mode == 2u32
+        assert g.trans_prev_tex == 20u32
+        assert g.trans_prev_fbo == 21u32
+        assert g.trans_cur_tex == 10u32
+        assert g.trans_cur_fbo == 11u32
+        assert !g.trans_cur_valid
+
+        // A second retarget before a new frame renders must not swap back the stale handle.
+        retarget_transition(mut tr, mut g, 8u32, 0.3f32, 2u32)
+        assert tr.from_pack == 5u32
+        assert tr.to_pack == 8u32
+        assert g.trans_prev_tex == 20u32
+        assert g.trans_cur_tex == 10u32
+
+        // Instant retarget (mode 0) completes without swapping handles.
+        g.trans_cur_valid = true
+        retarget_transition(mut tr, mut g, 9u32, 0.3f32, 0u32)
+        assert !tr.active
+        assert tr.to_pack == 9u32
+        assert g.trans_prev_tex == 20u32
+        assert g.trans_cur_tex == 10u32
+    }
+}
+
+test "program_cache_path determinism, sensitivity, and tag sanitization" {
+    let p1: str = program_cache_path("cache/gl", 0x1122_3344_5566_7788u64, "final", "vsh", "fsh")
+    let p2: str = program_cache_path("cache/gl", 0x1122_3344_5566_7788u64, "final", "vsh", "fsh")
+    assert p1 == p2
+    assert p1.ends_with(".bin")
+    assert p1.contains("final-1122334455667788-")
+
+    // Vendor hash, tag, vertex source, and fragment source all affect the path.
+    let p_vendor: str = program_cache_path("cache/gl", 0x1122_3344_5566_7789u64, "final", "vsh", "fsh")
+    let p_tag: str = program_cache_path("cache/gl", 0x1122_3344_5566_7788u64, "comp", "vsh", "fsh")
+    let p_vsh: str = program_cache_path("cache/gl", 0x1122_3344_5566_7788u64, "final", "vsh2", "fsh")
+    let p_fsh: str = program_cache_path("cache/gl", 0x1122_3344_5566_7788u64, "final", "vsh", "fsh2")
+    assert p1 != p_vendor
+    assert p1 != p_tag
+    assert p1 != p_vsh
+    assert p1 != p_fsh
+
+    // Length framing prevents boundary collisions between vsh and fsh.
+    let split_a: str = program_cache_path("", 1u64, "t", "ab", "c")
+    let split_b: str = program_cache_path("", 1u64, "t", "a", "bc")
+    assert split_a != split_b
+
+    // Path separators and traversal sequences in tag are sanitized.
+    let dirty: str = program_cache_path("", 1u64, "../bad:tag/name", "v", "f")
+    assert !dirty.contains("/")
+    assert !dirty.contains("\\")
+    assert !dirty.contains("..")
+    assert !dirty.contains(":")
+
+    // Empty tag falls back to "prog".
+    let empty_tag: str = program_cache_path("", 1u64, "", "v", "f")
+    assert empty_tag.starts_with("prog-")
+}
+
+test "init_gpu fails safely without GL context and guards no-op cleanly" {
+    provide { sys.SysC } {
+        let g: GpuPipeline = init_gpu(0u64, "")
+        assert !g.ready
+        assert g.vendor_hash == 0u64
+        assert g.fs_vao == 0u32
+        assert g.ubo_buf == 0u32
+        assert !g.last_error.is_empty()
+
+        // Compilation, target sizing, UBO upload, and composite must stay safe.
+        assert compile_program_uncached(mut g, "v", "f") == 0u32
+        ensure_targets(mut g, 1280i32, 720i32, 0u32, 5u32, 6u32, true)
+        assert g.width == 0i32
+        assert g.height == 0i32
+        assert g.wrap_fbo == 0u32
+
+        let ubo: [u8; 16] = [0u8; 16]
+        upload_blood_ubo(mut g, ubo, 0u32)
+        assert run_tier_a_composite(mut g, 0u32, 0u32, 0u32, 1u32, 2u32, 3u32, 4u32, 5u32, 0.5f32) == 0u64
+
+        // Texture uploads reject invalid dims/short buffers and return 0 without GL.
+        let px: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+        assert upload_rgba8(0u32, 1u32, true, false, px) == 0u32
+        assert upload_rgba8(2u32, 2u32, true, false, px) == 0u32
+        assert upload_rgba8(1u32, 1u32, true, false, px) == 0u32
+
+        // Valid PNG decodes dimensions even without a GL context; invalid PNG fails Malformed.
+        let valid_png: Vec<u8> = image.encode_png_rgba8(1u32, 1u32, px, false)
+        let uploaded: (u32, u32, u32) = try {
+            upload_png(valid_png.view_of(), true, false)?
+        } catch {
+            std.Malformed { .. } => (99u32, 0u32, 0u32),
+        }
+        assert uploaded.0 == 0u32
+        assert uploaded.1 == 1u32
+        assert uploaded.2 == 1u32
+
+        let bad_png: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        let saw_malformed: bool = try {
+            let _ = upload_png(bad_png, false, false)?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+        }
+        assert saw_malformed
+
+        destroy_gpu(mut g)
+        destroy_gpu(mut g)
+        assert !g.ready
+    }
+}
+
+test "capture_png guards invalid dims and non-ready pipeline" {
+    provide { sys.SysC } {
+        let g: GpuPipeline = init_gpu(0u64, "")
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 0i32, 0i32).is_empty()
+        assert capture_png(mut g, 0u32, 0i32, 0i32, -4i32, 16i32).is_empty()
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 16i32, -4i32).is_empty()
+        assert capture_png(mut g, 0u32, -1i32, 0i32, 4i32, 4i32).is_empty()
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 4i32, 4i32).is_empty()
+
+        // Even with `ready` forced true, invalid dims return empty without calling GL.
+        g.ready = true
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 0i32, 10i32).is_empty()
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 10i32, 0i32).is_empty()
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 20000i32, 1i32).is_empty()
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 16384i32, 16384i32).is_empty()
+        // Valid dims fail cleanly because GL shim is uninitialized and record `last_error`.
+        assert capture_png(mut g, 0u32, 0i32, 0i32, 2i32, 2i32).is_empty()
+        assert !g.last_error.is_empty()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_step_transition_kernel() -> f32 {
+    let tr: TransitionState = TransitionState.new()
+    start_transition(mut tr, 0u32, 3u32, 0.4f32, 1u32)
+    let acc: f32 = 0.0f32
+    for _ in 0..10u64 {
+        acc = acc + step_transition(mut tr, 0.05f32)
+    }
+    acc
+}
+
+test "step_transition performs zero heap allocations" {
+    let total: f32 = zero_alloc_step_transition_kernel()
+    assert total > 0.0f32
+}
+
+test "program cache blob validates header, length, and CRC-32" {
+    let fmt: [u8; 4] = [0x34u8, 0x12u8, 0x00u8, 0x00u8]
+    let payload: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let blob: std.bytes.Bytes = encode_program_cache_blob(fmt, payload)
+    let ok_fmt: u32 = match validate_program_cache_blob(blob.view_of()) {
+        .Some(v) => v,
+        .None => 0u32,
+    }
+    assert ok_fmt == 0x1234u32
+
+    // Flipping a payload byte fails CRC validation.
+    let bad_crc: Vec<u8> = Vec.new()
+    for b in blob.view_of() {
+        bad_crc.push(b)
+    }
+    bad_crc[22u64] = bad_crc[22u64] ^ 0xFFu8
+    assert validate_program_cache_blob(bad_crc.view_of()) is .None
+
+    // Truncated header, bad magic, bad version, and empty payload are rejected.
+    let short: [u8; 4] = [0u8; 4]
+    assert validate_program_cache_blob(short) is .None
+    let bad_magic: Vec<u8> = Vec.new()
+    for b in blob.view_of() {
+        bad_magic.push(b)
+    }
+    bad_magic[0u64] = 'X'
+    assert validate_program_cache_blob(bad_magic.view_of()) is .None
+    let bad_ver: Vec<u8> = Vec.new()
+    for b in blob.view_of() {
+        bad_ver.push(b)
+    }
+    bad_ver[4u64] = 9u8
+    assert validate_program_cache_blob(bad_ver.view_of()) is .None
+    let empty_payload: [u8; 0] = []
+    let empty_blob: std.bytes.Bytes = encode_program_cache_blob(fmt, empty_payload)
+    assert validate_program_cache_blob(empty_blob.view_of()) is .None
+}
+
+test "bloom_dim scales 1/2..1/64 and clamps at 1" {
+    assert bloom_dim(1280i32, 0u64) == 640i32
+    assert bloom_dim(1280i32, 1u64) == 320i32
+    assert bloom_dim(1280i32, 2u64) == 160i32
+    assert bloom_dim(1280i32, 3u64) == 80i32
+    assert bloom_dim(1280i32, 4u64) == 40i32
+    assert bloom_dim(1280i32, 5u64) == 20i32
+    assert bloom_dim(1i32, 0u64) == 1i32
+    assert bloom_dim(3i32, 5u64) == 1i32
+}

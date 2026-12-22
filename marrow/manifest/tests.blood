@@ -1,0 +1,417 @@
+namespace manifest
+
+priv fn make_mod(id: str, caps: u64, hooks: u64, deps: Vec<str>) -> ModManifest {
+    let dep_specs: Vec<DepSpec> = Vec.with_capacity<DepSpec>(deps.len())
+    let i: u64 = 0u64
+    while i < deps.len() {
+        dep_specs.push(DepSpec { id: deps[i].clone(), req: "*" })
+        i += 1u64
+    }
+    ModManifest {
+        id: id.clone()
+        name: id.clone()
+        version: "0.1.0"
+        side: Side.Both
+        mc: ["1.21.1"]
+        caps_mask: caps
+        hooks_mask: hooks
+        deps: move dep_specs
+    }
+}
+
+priv fn fmt_mod_id(idx: u32) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("mod_")
+    if idx < 100u32 {
+        b.push_byte('0')
+    }
+    if idx < 10u32 {
+        b.push_byte('0')
+    }
+    push_dec_u64(mut b, idx.to_u64())
+    finish_utf8(b)
+}
+
+priv fn parse_err_of(src: str) -> Option<ManifestError> {
+    try {
+        let _m: ModManifest = parse_manifest(src)?
+        .None
+    } catch {
+        ManifestError.Syntax { line } => .Some(ManifestError.Syntax { line: line }),
+        ManifestError.UnknownCap { line } => .Some(ManifestError.UnknownCap { line: line }),
+        ManifestError.MissingField { line } => .Some(ManifestError.MissingField { line: line }),
+        ManifestError.MissingDep { mod_idx } => .Some(ManifestError.MissingDep { mod_idx: mod_idx }),
+        ManifestError.DuplicateId { mod_idx } => .Some(ManifestError.DuplicateId { mod_idx: mod_idx }),
+        ManifestError.Cycle { mod_idx } => .Some(ManifestError.Cycle { mod_idx: mod_idx }),
+        ManifestError.HostCapDenied { mod_idx } => .Some(ManifestError.HostCapDenied { mod_idx: mod_idx }),
+    }
+}
+
+priv fn topo_err_of(mods: Vec<ModManifest>, allow_host: bool) -> Option<ManifestError> {
+    try {
+        let _o: Vec<u32> = solve_topo(mods, allow_host)?
+        .None
+    } catch {
+        ManifestError.Syntax { line } => .Some(ManifestError.Syntax { line: line }),
+        ManifestError.UnknownCap { line } => .Some(ManifestError.UnknownCap { line: line }),
+        ManifestError.MissingField { line } => .Some(ManifestError.MissingField { line: line }),
+        ManifestError.MissingDep { mod_idx } => .Some(ManifestError.MissingDep { mod_idx: mod_idx }),
+        ManifestError.DuplicateId { mod_idx } => .Some(ManifestError.DuplicateId { mod_idx: mod_idx }),
+        ManifestError.Cycle { mod_idx } => .Some(ManifestError.Cycle { mod_idx: mod_idx }),
+        ManifestError.HostCapDenied { mod_idx } => .Some(ManifestError.HostCapDenied { mod_idx: mod_idx }),
+    }
+}
+
+test "capability bits and helpers" {
+    assert CAP_RENDER == 0x0000_0001u64
+    assert CAP_WORLD_READ == 0x0000_0002u64
+    assert CAP_WORLD_WRITE == 0x0000_0004u64
+    assert CAP_INPUT == 0x0000_0008u64
+    assert CAP_HUD == 0x0000_0010u64
+    assert CAP_ASSETS == 0x0000_0020u64
+    assert CAP_NET == 0x0000_0040u64
+    assert CAP_GEN == 0x0000_0080u64
+    assert CAP_MACHINE == 0x0000_0100u64
+    assert CAP_HOST == 0x0000_0200u64
+    assert CAP_FS == 0x0001_0000u64
+    assert CAP_NET_RAW == 0x0002_0000u64
+    assert CAP_PROCESS == 0x0004_0000u64
+    assert CAP_HOST_MASK == 0x0007_0000u64
+    assert (CAP_FS | CAP_NET_RAW | CAP_PROCESS) == CAP_HOST_MASK
+
+    assert cap_from_name("Render") == .Some(CAP_RENDER)
+    assert cap_from_name(".Render") == .Some(CAP_RENDER)
+    assert cap_from_name("WorldRead") == .Some(CAP_WORLD_READ)
+    assert cap_from_name("WorldWrite") == .Some(CAP_WORLD_WRITE)
+    assert cap_from_name("Input") == .Some(CAP_INPUT)
+    assert cap_from_name("Hud") == .Some(CAP_HUD)
+    assert cap_from_name("Assets") == .Some(CAP_ASSETS)
+    assert cap_from_name("Net") == .Some(CAP_NET)
+    assert cap_from_name("Gen") == .Some(CAP_GEN)
+    assert cap_from_name("Machine") == .Some(CAP_MACHINE)
+    assert cap_from_name("Host") == .Some(CAP_HOST)
+    assert cap_from_name("Fs") == .Some(CAP_FS)
+    assert cap_from_name(".NetRaw") == .Some(CAP_NET_RAW)
+    assert cap_from_name("Process") == .Some(CAP_PROCESS)
+    assert cap_from_name("..Render") == .None
+    assert cap_from_name("") == .None
+    assert cap_from_name("Bogus") == .None
+
+    assert cap_name(0u32) == "Render"
+    assert cap_name(9u32) == "Host"
+    assert cap_name(10u32) == ""
+    assert cap_name(16u32) == "Fs"
+    assert cap_name(17u32) == "NetRaw"
+    assert cap_name(18u32) == "Process"
+    assert cap_name(19u32) == ""
+
+    assert format_caps(0u64) == "[]"
+    assert format_caps(CAP_HUD) == "[.Hud]"
+    assert format_caps(CAP_NET | CAP_RENDER | CAP_FS) == "[.Render, .Net, .Fs]"
+
+    assert !has_host_caps(0u64)
+    assert !has_host_caps(CAP_ENGINE_MASK)
+    assert has_host_caps(CAP_FS)
+    assert has_host_caps(CAP_HUD | CAP_NET_RAW)
+    assert has_host_caps(CAP_PROCESS)
+}
+
+test "hook name helpers cover all 19 hooks" {
+    let names: [str; 19] = [
+        ".Init", ".Shutdown", ".ClientTick", ".ServerTick",
+        ".FrameBegin", ".WorldPost", ".Hud2d", ".FrameEnd",
+        ".Input", ".Resize", ".ChunkGen", ".PlayerJoin",
+        ".PlayerLeave", ".NetC2s", ".NetS2c", ".SodiumShadow",
+        ".SodiumGbuffer", ".SodiumDeferred", ".SodiumWater",
+    ]
+    let i: u32 = 0u32
+    while i < 19u32 {
+        assert hook_from_name(names[i.to_u64()]) == .Some(1u64 << i)
+        assert hook_from_name(hook_name(i)) == .Some(1u64 << i)
+        assert hook_fn_name(i).starts_with("on_")
+        assert hook_const_name(i).starts_with("HOOK_")
+        i += 1u32
+    }
+    assert hook_from_name(".Unknown") == .None
+    assert hook_from_name("") == .None
+    assert hook_name(19u32) == ""
+    assert hook_fn_name(19u32) == ""
+    assert format_hooks(0u64) == "[]"
+    assert format_hooks(HOOK_HUD_2D | HOOK_INIT) == "[.Init, .Hud2d]"
+}
+
+test "parse valid manifest with comments crlf and optional commas" {
+    let src: str = "// leading comment\r\nMod {\r\n    id: \"siphon\",\r\n    name: \"Siphon Logistics\" // inline\r\n    version: \"0.2.1\"\r\n    side: .Both,\r\n    mc: [\"1.7.10\", \"1.21.1\" \"26.1.2\",]\r\n    caps: [.Gen, .Machine .Hud, .Net]\r\n    hooks: [.ClientTick, .Hud2d, .ChunkGen]\r\n    deps: [\"other\", Dep { id: \"foo\", req: \">=0.1\" } Dep { id: \"bar\" },]\r\n}\r\n// trailing\r\n"
+    let m: ModManifest = parse_manifest(src)?
+    assert m.id == "siphon"
+    assert m.name == "Siphon Logistics"
+    assert m.version == "0.2.1"
+    assert m.side == Side.Both
+    assert m.mc.len() == 3u64
+    assert m.mc[0u64] == "1.7.10"
+    assert m.mc[2u64] == "26.1.2"
+    assert m.caps_mask == (CAP_GEN | CAP_MACHINE | CAP_HUD | CAP_NET)
+    assert m.hooks_mask == (HOOK_CLIENT_TICK | HOOK_HUD_2D | HOOK_CHUNK_GEN)
+    assert m.deps.len() == 3u64
+    assert m.deps[0u64].id == "other"
+    assert m.deps[0u64].req == "*"
+    assert m.deps[1u64].id == "foo"
+    assert m.deps[1u64].req == ">=0.1"
+    assert m.deps[2u64].id == "bar"
+    assert m.deps[2u64].req == "*"
+
+    let formatted: str = format_manifest(m)
+    let round: ModManifest = parse_manifest(formatted)?
+    assert round.id == m.id
+    assert round.name == m.name
+    assert round.version == m.version
+    assert round.side == m.side
+    assert round.mc.len() == 3u64
+    assert round.caps_mask == m.caps_mask
+    assert round.hooks_mask == m.hooks_mask
+    assert round.deps.len() == 3u64
+    assert round.deps[1u64].req == ">=0.1"
+    assert format_manifest(round) == formatted
+}
+
+test "parse manifest defaults bom and escaped strings" {
+    let m: ModManifest = parse_manifest("Mod { id: \"minimal\" version: \"1.0.0\" }")?
+    assert m.id == "minimal"
+    assert m.name == "minimal"
+    assert m.side == Side.Both
+    assert m.mc.len() == 0u64
+    assert m.caps_mask == 0u64
+    assert m.hooks_mask == 0u64
+    assert m.deps.len() == 0u64
+
+    let esc: ModManifest = parse_manifest("Mod { id: \"q\", name: \"A \\\"quoted\\\"\\\\name\\n\", version: \"1\", side: .Server }")?
+    assert esc.side == Side.Server
+    assert esc.name.contains("\"quoted\"")
+    let rt: ModManifest = parse_manifest(format_manifest(esc))?
+    assert rt.name == esc.name
+
+    let bom_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_b.push_byte(0xEFu8)
+    bom_b.push_byte(0xBBu8)
+    bom_b.push_byte(0xBFu8)
+    bom_b.push_str("Mod { id: \"bom_mod\", version: \"1.0\", side: .Client }")
+    let bom_m: ModManifest = parse_manifest(bom_b.to_str()?)?
+    assert bom_m.id == "bom_mod"
+    assert bom_m.side == Side.Client
+}
+
+test "parse invalid manifests report accurate errors and lines" {
+    assert parse_err_of("Mod {\n    id: \"x\"\n    version: \"1\"\n    caps: [.Hud, .Laser]\n}") == .Some(ManifestError.UnknownCap { line: 4u32 })
+    assert parse_err_of("\n\nMod {\n    version: \"1.0\"\n}") == .Some(ManifestError.MissingField { line: 3u32 })
+    assert parse_err_of("Mod { id: \"only\" }") == .Some(ManifestError.MissingField { line: 1u32 })
+    assert parse_err_of("Mod {\n    id: \"x\"\n    version: \"1\"\n    hooks: [\n        .NoSuchHook\n    ]\n}") == .Some(ManifestError.Syntax { line: 5u32 })
+    assert parse_err_of("Mod { id: \"x\" version: \"1\" }\nextra") == .Some(ManifestError.Syntax { line: 2u32 })
+    assert parse_err_of("Mod {\n    id: \"a\"\n    id: \"b\"\n    version: \"1\"\n}") == .Some(ManifestError.Syntax { line: 3u32 })
+    assert parse_err_of("Mod { id: \"a\", version: \"1\", side: .Proxy }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Mod { id: \"a\\nb\", version: \"1\" }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Mod { id: \"a b\", version: \"1\" }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Mod {\n    id: \"oops\n    version: \"1\"\n}") == .Some(ManifestError.Syntax { line: 2u32 })
+    assert parse_err_of("Mod {\n    id: \"ok\"\n    version: \"1\"\n") == .Some(ManifestError.Syntax { line: 4u32 })
+    assert parse_err_of("Mod { id: \"ok\", name: \"\\q\", version: \"1\" }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("/* nope */\nMod { id: \"ok\", version: \"1\" }") == .Some(ManifestError.Syntax { line: 1u32 })
+    assert parse_err_of("Mod {\n    id: \"ok\"\n    version: \"1\"\n    deps: [Dep { req: \">=1\" }]\n}") == .Some(ManifestError.MissingField { line: 4u32 })
+    assert parse_err_of("Mod { id: \"ok\", version: \"1\", deps: [\"\"] }") == .Some(ManifestError.MissingField { line: 1u32 })
+}
+
+test "solve_topo deterministic lexicographic tie breaking" {
+    let mods: Vec<ModManifest> = [
+        make_mod("zebra", 0u64, 0u64, []),
+        make_mod("delta", 0u64, 0u64, ["alpha", "charlie"]),
+        make_mod("charlie", 0u64, 0u64, ["alpha"]),
+        make_mod("alpha", 0u64, 0u64, []),
+        make_mod("bravo", 0u64, 0u64, []),
+    ]
+    let order: Vec<u32> = solve_topo(mods, false)?
+    assert order.len() == 5u64
+    // Ready initially: alpha(3), bravo(4), zebra(0) -> alpha(3)
+    // Unlocks charlie(2); ready: bravo(4), charlie(2), zebra(0) -> bravo(4)
+    // Ready: charlie(2), zebra(0) -> charlie(2)
+    // Unlocks delta(1); ready: delta(1), zebra(0) -> delta(1), zebra(0)
+    assert order[0u64] == 3u32
+    assert order[1u64] == 4u32
+    assert order[2u64] == 2u32
+    assert order[3u64] == 1u32
+    assert order[4u64] == 0u32
+}
+
+test "solve_topo rejects duplicate missing cycles and denied host caps" {
+    let dup: Vec<ModManifest> = [
+        make_mod("a", 0u64, 0u64, []),
+        make_mod("b", 0u64, 0u64, []),
+        make_mod("a", 0u64, 0u64, []),
+    ]
+    assert topo_err_of(dup, false) == .Some(ManifestError.DuplicateId { mod_idx: 2u32 })
+
+    let miss: Vec<ModManifest> = [
+        make_mod("a", 0u64, 0u64, []),
+        make_mod("b", 0u64, 0u64, ["ghost"]),
+    ]
+    assert topo_err_of(miss, false) == .Some(ManifestError.MissingDep { mod_idx: 1u32 })
+
+    let cyc: Vec<ModManifest> = [
+        make_mod("ok", 0u64, 0u64, []),
+        make_mod("c1", 0u64, 0u64, ["c3"]),
+        make_mod("c2", 0u64, 0u64, ["c1"]),
+        make_mod("c3", 0u64, 0u64, ["c2"]),
+    ]
+    assert topo_err_of(cyc, false) == .Some(ManifestError.Cycle { mod_idx: 1u32 })
+
+    let self_cyc: Vec<ModManifest> = [make_mod("solo", 0u64, 0u64, ["solo"])]
+    assert topo_err_of(self_cyc, false) == .Some(ManifestError.Cycle { mod_idx: 0u32 })
+
+    let dup_dep: Vec<ModManifest> = [
+        make_mod("b", 0u64, 0u64, ["a", "a"]),
+        make_mod("a", 0u64, 0u64, []),
+    ]
+    let dd_order: Vec<u32> = solve_topo(dup_dep, false)?
+    assert dd_order.len() == 2u64
+    assert dd_order[0u64] == 1u32
+    assert dd_order[1u64] == 0u32
+
+    let fs_mods: Vec<ModManifest> = [
+        make_mod("safe", CAP_HUD, 0u64, []),
+        make_mod("priv_mod", CAP_FS | CAP_HUD, 0u64, ["safe"]),
+    ]
+    assert topo_err_of(fs_mods, false) == .Some(ManifestError.HostCapDenied { mod_idx: 1u32 })
+    let allowed: Vec<u32> = solve_topo(fs_mods, true)?
+    assert allowed.len() == 2u64
+    assert allowed[0u64] == 0u32
+    assert allowed[1u64] == 1u32
+
+    assert topo_err_of([make_mod("n", CAP_NET_RAW, 0u64, [])], false) == .Some(ManifestError.HostCapDenied { mod_idx: 0u32 })
+    assert topo_err_of([make_mod("p", CAP_PROCESS, 0u64, [])], false) == .Some(ManifestError.HostCapDenied { mod_idx: 0u32 })
+    assert solve_topo([make_mod("p", CAP_PROCESS, 0u64, [])], true)?.len() == 1u64
+}
+
+test "lockfile and fused dispatch codegen for empty and small packs" {
+    let empty_mods: Vec<ModManifest> = []
+    let empty_order: Vec<u32> = solve_topo(empty_mods, false)?
+    let empty_lock: str = encode_lockfile(empty_mods, empty_order.view_of())
+    assert parse_lockfile_count(empty_lock) == 0u32
+    assert empty_lock.contains("union_hooks_mask: 0x0000000000000000u64")
+    assert empty_lock.contains("union_caps_mask: 0x0000000000000000u64")
+    let empty_gen: str = emit_fused_dispatch(empty_mods, empty_order.view_of())
+    assert empty_gen.contains("pub const MOD_COUNT: u32 = 0u32")
+    assert empty_gen.contains("pub fn dispatch_hook(hook_bit: u64, frame_addr: u64, hot_slots: [u64]) -> u32")
+
+    let mods: Vec<ModManifest> = [
+        make_mod("beta-ui", CAP_HUD, HOOK_HUD_2D | HOOK_CLIENT_TICK, ["alpha"]),
+        make_mod("alpha", CAP_RENDER, HOOK_INIT | HOOK_CLIENT_TICK, []),
+    ]
+    let order: Vec<u32> = solve_topo(mods, false)?
+    let lock: str = encode_lockfile(mods, order.view_of())
+    assert parse_lockfile_count(lock) == 2u32
+    assert lock.contains("union_hooks_mask: 0x0000000000000045u64")
+    assert lock.contains("union_caps_mask: 0x0000000000000011u64")
+    assert parse_lockfile_count("// mod_count: 99\nLock { label: \"mod_count: 77\", mod_count: 42 }") == 42u32
+    assert parse_lockfile_count("Lock { mod_count: 1_024u32 }") == 1024u32
+    assert parse_lockfile_count("Lock {}") == 0u32
+
+    let code: str = emit_fused_dispatch(mods, order.view_of())
+    assert code.contains("pub const MOD_COUNT: u32 = 2u32")
+    assert code.contains("pub const UNION_HOOKS_MASK: u64 = 0x0000000000000045u64")
+    assert code.contains("pub const UNION_CAPS_MASK: u64 = 0x0000000000000011u64")
+    assert code.contains("pub const STATE_ARENA_BYTES: u64 = 128u64")
+    assert code.contains("pub const MOD_0_OFF: u64 = 0u64")
+    assert code.contains("pub const MOD_1_OFF: u64 = 64u64")
+    assert code.contains("pub const MOD_CAPS: [u64; 2] = [")
+    assert code.contains("pub const MOD_HOOKS: [u64; 2] = [")
+    assert code.contains("0u32 => \"alpha\"")
+    assert code.contains("1u32 => \"beta-ui\"")
+    assert code.contains("dispatch_hot_slot(0u32, frame_addr, hook_bit)")
+    assert code.contains("alpha.on_client_tick(frame_addr)")
+    assert code.contains("beta_ui.on_client_tick(frame_addr)")
+    assert code.contains("beta_ui.on_hud_2d(frame_addr)")
+    assert !code.contains("let mut")
+    assert !code.contains("/*")
+    assert code.find("alpha.on_client_tick")? < code.find("beta_ui.on_client_tick")?
+}
+
+test "codegen sanitizes digit-prefixed ids and matches side helpers" {
+    assert side_to_u8(Side.Client) == 0u8
+    assert side_to_u8(Side.Server) == 1u8
+    assert side_to_u8(Side.Both) == 2u8
+    assert side_name(Side.Client) == "Client"
+    assert side_name(Side.Server) == "Server"
+    assert side_name(Side.Both) == "Both"
+
+    let m: ModManifest = make_mod("2fast-mod", CAP_INPUT, HOOK_INPUT, [])
+    let m2: ModManifest = clone_manifest(m)
+    assert m2.id == "2fast-mod"
+    let mods: Vec<ModManifest> = [move m2]
+    let order: [u32; 1] = [0u32]
+    let code: str = emit_fused_dispatch(mods, order)
+    assert code.contains("0u32 => \"2fast-mod\"")
+    assert code.contains("m_2fast_mod.on_input(frame_addr)")
+}
+
+test "200-mod topo sort lockfile and codegen" {
+    let mods: Vec<ModManifest> = Vec.with_capacity<ModManifest>(200u64)
+    let rev: u32 = 200u32
+    while rev > 0u32 {
+        rev -= 1u32
+        let deps: Vec<str> = []
+        if rev > 0u32 {
+            deps.push(fmt_mod_id(rev - 1u32))
+        }
+        if rev > 3u32 {
+            deps.push(fmt_mod_id(rev / 2u32))
+        }
+        let hooks: u64 = if (rev % 2u32) == 0u32 { HOOK_CLIENT_TICK } else { HOOK_HUD_2D }
+        let caps: u64 = if (rev % 5u32) == 0u32 { CAP_HUD } else { CAP_RENDER }
+        mods.push(make_mod(fmt_mod_id(rev), caps, hooks, deps))
+    }
+
+    let order: Vec<u32> = solve_topo(mods, false)?
+    assert order.len() == 200u64
+    let i: u64 = 0u64
+    while i < 200u64 {
+        let m_idx: u64 = order[i].to_u64()
+        assert mods[m_idx].id == fmt_mod_id(i.to_u32())
+        i += 1u64
+    }
+
+    let lock: str = encode_lockfile(mods, order.view_of())
+    assert parse_lockfile_count(lock) == 200u32
+    let code: str = emit_fused_dispatch(mods, order.view_of())
+    assert code.contains("pub const MOD_COUNT: u32 = 200u32")
+    assert code.contains("pub const STATE_ARENA_BYTES: u64 = 12800u64")
+    assert code.contains("199u32 => \"mod_199\"")
+    assert code.contains("mod_000.on_client_tick(frame_addr)")
+    assert code.contains("mod_199.on_hud_2d(frame_addr)")
+}
+
+test "package DAG checker enforces strict tier ordering" {
+    let names: Vec<str> = ["wire", "manifest", "sdk", "ui", "runtime", "vitals"]
+    let tiers: [u32; 6] = [0u32, 0u32, 1u32, 2u32, 3u32, 4u32]
+    let ok_edges: Vec<(u32, u32)> = [
+        (2u32, 0u32),
+        (3u32, 2u32),
+        (4u32, 1u32),
+        (4u32, 3u32),
+        (5u32, 2u32),
+        (5u32, 3u32),
+    ]
+    assert check_package_dag(names, tiers, ok_edges)
+    assert find_dag_violation(names, tiers, ok_edges) == .None
+
+    let bad_same: Vec<(u32, u32)> = [(2u32, 0u32), (1u32, 0u32)]
+    assert !check_package_dag(names, tiers, bad_same)
+    assert find_dag_violation(names, tiers, bad_same) == .Some((1u32, 0u32))
+
+    let bad_up: Vec<(u32, u32)> = [(2u32, 3u32), (0u32, 4u32)]
+    assert !check_package_dag(names, tiers, bad_up)
+    assert find_dag_violation(names, tiers, bad_up) == .Some((2u32, 3u32))
+
+    let bad_oob: Vec<(u32, u32)> = [(9u32, 0u32)]
+    assert !check_package_dag(names, tiers, bad_oob)
+    assert find_dag_violation(names, tiers, bad_oob) == .Some((9u32, 0u32))
+
+    let short_tiers: [u32; 2] = [0u32, 0u32]
+    assert !check_package_dag(names, short_tiers, [])
+}

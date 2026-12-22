@@ -1,0 +1,230 @@
+namespace manifest
+
+/// Execution side targeted by a Marrow mod.
+@derive(Copy, Eq)
+pub enum Side {
+    /// Runs only on the Minecraft client.
+    Client
+    /// Runs only on the Minecraft server (dedicated or integrated).
+    Server
+    /// Runs on both client and server.
+    Both
+}
+
+/// Dependency entry declared in a `marrow.blood` manifest.
+/// Bare string entries such as `"other"` decode with `req: "*"`.
+pub struct DepSpec {
+    /// Unique identifier of the required mod.
+    pub id: str
+    /// Version requirement string (for example `">=0.1"` or `"*"`).
+    pub req: str
+}
+
+/// Parsed representation of a `marrow.blood` mod manifest.
+pub struct ModManifest {
+    /// Unique mod identifier.
+    pub id: str
+    /// Human-readable display name (defaults to `id` if omitted).
+    pub name: str
+    /// Mod version string.
+    pub version: str
+    /// Execution side (defaults to `Side.Both` if omitted).
+    pub side: Side
+    /// Supported Minecraft version strings.
+    pub mc: Vec<str>
+    /// Declared engine and host capability bitmask (`0` is deny-by-default).
+    pub caps_mask: u64
+    /// Declared lifecycle/frame hook subscription bitmask.
+    pub hooks_mask: u64
+    /// Required mod dependencies in declaration order.
+    pub deps: Vec<DepSpec>
+}
+
+/// Errors produced while parsing or resolving Marrow mod manifests.
+@derive(Copy, Eq)
+pub enum ManifestError {
+    /// Malformed syntax, unknown field/hook, or invalid token at `line` (1-based).
+    Syntax { line: u32 }
+    /// Unrecognized capability variant at `line` (1-based).
+    UnknownCap { line: u32 }
+    /// Required field (`id` or `version`) is missing or empty at `line` (1-based).
+    MissingField { line: u32 }
+    /// Mod at `mod_idx` declares a dependency whose `id` is not present in the pack.
+    MissingDep { mod_idx: u32 }
+    /// Mod at `mod_idx` shares its `id` with an earlier mod in the list.
+    DuplicateId { mod_idx: u32 }
+    /// Mod at `mod_idx` participates in (or is blocked by) a dependency cycle.
+    Cycle { mod_idx: u32 }
+    /// Mod at `mod_idx` requests a host capability when host capabilities are disallowed.
+    HostCapDenied { mod_idx: u32 }
+}
+
+/// Returns the canonical dot-free variant name for a `Side`.
+pub fn side_name(side: Side) -> str {
+    match side {
+        Side.Client => "Client",
+        Side.Server => "Server",
+        Side.Both => "Both",
+    }
+}
+
+/// Encodes a `Side` to its canonical wire/clot byte (`0` Client, `1` Server, `2` Both).
+pub fn side_to_u8(side: Side) -> u8 {
+    match side {
+        Side.Client => 0u8,
+        Side.Server => 1u8,
+        Side.Both => 2u8,
+    }
+}
+
+/// Produces a deep copy of a `DepSpec`.
+pub fn clone_dep(dep: DepSpec) -> DepSpec {
+    DepSpec { id: dep.id.clone(), req: dep.req.clone() }
+}
+
+/// Produces a deep copy of a `ModManifest`.
+pub fn clone_manifest(m: ModManifest) -> ModManifest {
+    let mc: Vec<str> = Vec.with_capacity<str>(m.mc.len())
+    let i: u64 = 0u64
+    while i < m.mc.len() {
+        mc.push(m.mc[i].clone())
+        i += 1u64
+    }
+    let deps: Vec<DepSpec> = Vec.with_capacity<DepSpec>(m.deps.len())
+    let j: u64 = 0u64
+    while j < m.deps.len() {
+        deps.push(clone_dep(m.deps[j]))
+        j += 1u64
+    }
+    ModManifest {
+        id: m.id.clone()
+        name: m.name.clone()
+        version: m.version.clone()
+        side: m.side
+        mc: move mc
+        caps_mask: m.caps_mask
+        hooks_mask: m.hooks_mask
+        deps: move deps
+    }
+}
+
+/// Strips a single optional leading `.` from an enum variant name.
+priv fn strip_leading_dot(name: str) -> str {
+    if name.len() > 0u64 && name.byte(0u64) == '.' {
+        name[1u64..].clone()
+    } else {
+        name.clone()
+    }
+}
+
+/// Returns `true` if `a` is strictly less than `b` in unsigned UTF-8 byte order.
+priv fn str_lt(a: str, b: str) -> bool {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    let limit: u64 = if la < lb { la } else { lb }
+    let i: u64 = 0u64
+    while i < limit {
+        let ba: u8 = a.byte(i)
+        let bb: u8 = b.byte(i)
+        if ba != bb {
+            return ba < bb
+        }
+        i += 1u64
+    }
+    la < lb
+}
+
+/// Converts a `std.bytes.Bytes` buffer known to hold valid UTF-8 into an owned `str`.
+priv fn finish_utf8(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "<invalid-utf8>",
+    }
+}
+
+/// Appends an unsigned 64-bit integer in ASCII decimal to `b`.
+priv fn push_dec_u64(mut b: std.bytes.Bytes, val: u64) {
+    if val == 0u64 {
+        b.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let count: u64 = 0u64
+    let v: u64 = val
+    while v > 0u64 {
+        digits[count] = '0' + (v % 10u64).to_u8()
+        v = v / 10u64
+        count += 1u64
+    }
+    while count > 0u64 {
+        count -= 1u64
+        b.push_byte(digits[count])
+    }
+}
+
+/// Appends an unsigned 64-bit integer formatted as `0x` plus 16 lowercase hex digits.
+priv fn push_hex_u64(mut b: std.bytes.Bytes, val: u64) {
+    b.push_str("0x")
+    let shift: u32 = 60u32
+    loop {
+        let nibble: u8 = ((val >> shift) & 0xFu64).to_u8()
+        let ch: u8 = if nibble < 10u8 { '0' + nibble } else { 'a' + (nibble - 10u8) }
+        b.push_byte(ch)
+        if shift == 0u32 {
+            break
+        }
+        shift -= 4u32
+    }
+}
+
+/// Appends a double-quoted, Blood-escaped string literal to `b`.
+priv fn push_quoted_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte('"')
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c == '"' {
+            b.push_str("\\\"")
+        } else if c == '\\' {
+            b.push_str("\\\\")
+        } else if c == '\n' {
+            b.push_str("\\n")
+        } else if c == '\r' {
+            b.push_str("\\r")
+        } else if c == '\t' {
+            b.push_str("\\t")
+        } else if c == 0u8 {
+            b.push_str("\\0")
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.push_byte('"')
+}
+
+/// Appends a sanitized Blood identifier derived from a mod `id` (replacing `-` and non-ident bytes with `_`).
+priv fn push_ident(mut b: std.bytes.Bytes, id: str) {
+    let n: u64 = id.len()
+    if n == 0u64 {
+        b.push_str("mod_empty")
+        return
+    }
+    let first: u8 = id.byte(0u64)
+    if first >= '0' && first <= '9' {
+        b.push_str("m_")
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let c: u8 = id.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if ok {
+            b.push_byte(c)
+        } else {
+            b.push_byte('_')
+        }
+        i += 1u64
+    }
+}

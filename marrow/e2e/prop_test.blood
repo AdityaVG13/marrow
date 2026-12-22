@@ -1,0 +1,715 @@
+namespace e2e_prop
+
+// Deterministic seeded property-based tests spanning all 6 Tier-0 Marrow packages:
+// wire, pack, manifest, math, image, and sim.
+//
+// `prop_suite.ts` substitutes the `PROP_*` constants below inside an isolated
+// temporary workspace copy so `--seed` and `--cases` control every run without
+// mutating this file or the root `workspace.blood`.
+
+priv const PROP_SEED: u64 = 20261222u64
+priv const PROP_CASES_WIRE: u64 = 60u64
+priv const PROP_CASES_PACK: u64 = 60u64
+priv const PROP_CASES_MANIFEST: u64 = 50u64
+priv const PROP_CASES_MATH: u64 = 40u64
+priv const PROP_CASES_IMAGE: u64 = 25u64
+priv const PROP_CASES_SIM: u64 = 25u64
+
+priv struct Rng {
+    pub state: u64
+}
+
+@overflow(wrap)
+priv fn rng_new(seed: u64, stream: u64) -> Rng {
+    let r: Rng = Rng { state: seed ^ (stream * 0x9E37_79B9_7F4A_7C15u64) }
+    let _warm: u64 = rng_next(mut r)
+    r
+}
+
+@overflow(wrap)
+priv fn rng_next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15u64
+    let z: u64 = r.state
+    z = (z ^ (z >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+priv fn rng_range(mut r: Rng, lo: u64, hi_excl: u64) -> u64 {
+    if hi_excl <= lo {
+        return lo
+    }
+    lo + (rng_next(mut r) % (hi_excl - lo))
+}
+
+priv fn rng_f32(mut r: Rng, lo: f32, hi: f32) -> f32 {
+    let unit: f32 = (rng_next(mut r) & 0x00FF_FFFFu64).to_f32() / 16777215.0f32
+    lo + (hi - lo) * unit
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    try {
+        b.to_str()?
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn slice_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn push_dec(mut b: std.bytes.Bytes, v: u64) {
+    if v == 0u64 {
+        b.push_byte('0')
+        return
+    }
+    let digits: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let cur: u64 = v
+    while cur > 0u64 {
+        digits[n] = (48u64 + (cur % 10u64)).to_u8()
+        cur = cur / 10u64
+        n += 1u64
+    }
+    while n > 0u64 {
+        n -= 1u64
+        b.push_byte(digits[n])
+    }
+}
+
+priv fn fmt_id(prefix: str, idx: u64) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(prefix)
+    b.push_byte('_')
+    if idx < 100u64 {
+        b.push_byte('0')
+    }
+    if idx < 10u64 {
+        b.push_byte('0')
+    }
+    push_dec(mut b, idx)
+    bytes_to_str(b)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Wire ABI codecs, key bitmap, status scratch, EventRing, CmdRing, PacketArena
+// ---------------------------------------------------------------------------
+
+test "prop_wire_codecs_and_rings" {
+    let r: Rng = rng_new(PROP_SEED, 1u64)
+    let frame: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.HOST_FRAME_BYTES)
+    let ev_ring: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.EVENT_RING_BYTES)
+    let cmd_ring: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.CMD_RING_BYTES)
+    let pkt_arena: std.bytes.Bytes = std.bytes.Bytes.zeroed(wire.PACKET_ARENA_BYTES)
+    let scratch: std.bytes.Bytes = std.bytes.Bytes.zeroed(256u64)
+
+    let fslice: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+    wire.host_frame_init(mut fslice, wire.MC_26_1_2, wire.HOST_FLAG_HEADLESS | wire.HOST_FLAG_AGENT)
+    assert wire.get_u32_le(frame.view_of(), wire.HF_MAGIC) == wire.FRAME_MAGIC
+    assert wire.get_u32_le(frame.view_of(), wire.HF_ABI_VERSION) == wire.ABI_VERSION.to_u32()
+
+    let case_idx: u64 = 0u64
+    while case_idx < PROP_CASES_WIRE {
+        // LE scalar round-trips into safe scratch region (0xD00..0xFFF)
+        let off: u64 = 0xD10u64 + rng_range(mut r, 0u64, 512u64)
+        let v16: u16 = (rng_next(mut r) & 0xFFFFu64).to_u16()
+        let v32: u32 = (rng_next(mut r) & 0xFFFF_FFFFu64).to_u32()
+        let v64: u64 = rng_next(mut r)
+        let fs: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+        wire.put_u16_le(mut fs, off, v16)
+        assert wire.get_u16_le(frame.view_of(), off) == v16
+        let fs2: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+        wire.put_u32_le(mut fs2, off, v32)
+        assert wire.get_u32_le(frame.view_of(), off) == v32
+        let fs3: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+        wire.put_u64_le(mut fs3, off, v64)
+        assert wire.get_u64_le(frame.view_of(), off) == v64
+
+        // Key bitmap toggle isolation across 0..511
+        let k: u32 = rng_range(mut r, 0u64, wire.KEY_COUNT.to_u64()).to_u32()
+        let down: bool = (rng_next(mut r) & 1u64) == 1u64
+        let fsk: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+        wire.key_bitmap_set(mut fsk, k, down)
+        assert wire.key_bitmap_get(frame.view_of(), k) == down
+
+        // Status scratch write/read round-trip (up to STATUS_MAX_BYTES)
+        let slen: u64 = rng_range(mut r, 0u64, 180u64)
+        let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen)
+        let si: u64 = 0u64
+        while si < slen {
+            sb.push_byte((32u64 + (rng_next(mut r) % 94u64)).to_u8())
+            si += 1u64
+        }
+        let svec: Vec<u8> = sb.into_vec()
+        let fss: [u8] = frame.slice_mut(0u64, wire.HOST_FRAME_BYTES)
+        let written: u32 = wire.host_status_write(mut fss, svec)
+        assert written.to_u64() == slen
+        let read_back: [u8] = wire.host_status_read(frame.view_of())
+        assert slice_eq(read_back, svec)
+
+        // EventRing FIFO push/pop batch (exercises wraparound across all cases)
+        let batch: u64 = rng_range(mut r, 1u64, 96u64)
+        let expected_a: Vec<i32> = Vec.with_capacity<i32>(batch)
+        let bi: u64 = 0u64
+        while bi < batch {
+            let av: i32 = (rng_next(mut r) & 0x7FFF_FFFFu64).to_i32()
+            expected_a.push(av)
+            let ev: wire.EventRecord = wire.EventRecord {
+                kind: (1u64 + (bi % 9u64)).to_u16()
+                mods: (bi & 7u64).to_u16()
+                a: av
+                b: (case_idx.to_i32())
+                c: (bi.to_u32())
+            }
+            let ers: [u8] = ev_ring.slice_mut(0u64, wire.EVENT_RING_BYTES)
+            assert wire.event_push(mut ers, ev)
+            bi += 1u64
+        }
+        let pi: u64 = 0u64
+        while pi < batch {
+            let ers2: [u8] = ev_ring.slice_mut(0u64, wire.EVENT_RING_BYTES)
+            match wire.event_pop(mut ers2) {
+                .Some(got) => {
+                    assert got.a == expected_a[pi]
+                    assert got.b == case_idx.to_i32()
+                    assert got.c == pi.to_u32()
+                },
+                .None => assert false,
+            }
+            pi += 1u64
+        }
+
+        // CmdRing framed variable-length push/pop round-trip
+        let clen: u64 = rng_range(mut r, 0u64, 200u64)
+        let cb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(clen)
+        let ci: u64 = 0u64
+        while ci < clen {
+            cb.push_byte((rng_next(mut r) & 0xFFu64).to_u8())
+            ci += 1u64
+        }
+        let cvec: Vec<u8> = cb.into_vec()
+        let opcode: u16 = (1u64 + (case_idx % 7u64)).to_u16()
+        let crs: [u8] = cmd_ring.slice_mut(0u64, wire.CMD_RING_BYTES)
+        assert wire.cmd_push(mut crs, opcode, 3u16, cvec)
+        let crs2: [u8] = cmd_ring.slice_mut(0u64, wire.CMD_RING_BYTES)
+        let out_c: [u8] = scratch.slice_mut(0u64, 256u64)
+        match wire.cmd_pop_into(mut crs2, mut out_c) {
+            .Some(hdr) => {
+                assert hdr.opcode == opcode
+                assert hdr.flags == 3u16
+                assert hdr.payload_len.to_u64() == clen
+                assert slice_eq(scratch.view_of()[0u64..clen], cvec)
+            },
+            .None => assert false,
+        }
+
+        // PacketArena c2s/s2c push/pop round-trip
+        let half_off: u64 = if (case_idx & 1u64) == 0u64 { wire.PACKET_C2S_OFF } else { wire.PACKET_S2C_OFF }
+        let chan: u64 = rng_next(mut r)
+        let sender: u32 = (rng_next(mut r) & 0xFFFFu64).to_u32()
+        let ph: [u8] = pkt_arena.slice_mut(half_off, half_off + wire.PACKET_HALF_BYTES)
+        assert wire.packet_push(mut ph, chan, sender, cvec)
+        let ph2: [u8] = pkt_arena.slice_mut(half_off, half_off + wire.PACKET_HALF_BYTES)
+        let out_p: [u8] = scratch.slice_mut(0u64, 256u64)
+        match wire.packet_pop_into(mut ph2, mut out_p) {
+            .Some((gc, gs, gl)) => {
+                assert gc == chan
+                assert gs == sender
+                assert gl.to_u64() == clen
+                assert slice_eq(scratch.view_of()[0u64..clen], cvec)
+            },
+            .None => assert false,
+        }
+
+        case_idx += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Pack (.clot) determinism, lookups, 64B alignment, and bit-flip rejection
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn build_random_clot(seed: u64, n_mods: u64, n_assets: u64) -> Vec<u8> {
+    let r: Rng = rng_new(seed, 200u64)
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    let mi: u64 = 0u64
+    while mi < n_mods {
+        let id: str = fmt_id("pmod", mi)
+        let side: u8 = (rng_next(mut r) % 3u64).to_u8()
+        let caps: u64 = rng_next(mut r) & manifest.CAP_ENGINE_MASK
+        let hooks: u64 = rng_next(mut r) & 0x0007_FFFFu64
+        let _slot: u32 = pack.ClotBuilder.add_mod(mut cb, id, "0.1.0", side, caps, hooks)
+        mi += 1u64
+    }
+    let ai: u64 = 0u64
+    while ai < n_assets {
+        let key: str = fmt_id("ns:asset", ai)
+        let alen: u64 = rng_range(mut r, 1u64, 96u64)
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(alen)
+        let bi: u64 = 0u64
+        while bi < alen {
+            ab.push_byte(((ai * 31u64 + bi * 17u64 + seed) & 0xFFu64).to_u8())
+            bi += 1u64
+        }
+        let avec: Vec<u8> = ab.into_vec()
+        pack.ClotBuilder.add_asset(mut cb, key, avec)
+        ai += 1u64
+    }
+    if n_mods > 0u64 {
+        let pdata: [u8; 8] = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8, 0u8, 0u8, 0u8, 69u8]
+        pack.ClotBuilder.add_class_patch(mut cb, "net/minecraft/client/Minecraft", seed, pdata)
+        let sdata: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        pack.ClotBuilder.add_shader_blob(mut cb, "pack_default", sdata)
+    }
+    pack.ClotBuilder.finish(move cb)
+}
+
+test "prop_pack_determinism_and_bitflip_rejection" {
+    let r: Rng = rng_new(PROP_SEED, 2u64)
+    let c: u64 = 0u64
+    while c < PROP_CASES_PACK {
+        let sub_seed: u64 = rng_next(mut r)
+        let n_mods: u64 = rng_range(mut r, 1u64, 14u64)
+        let n_assets: u64 = rng_range(mut r, 0u64, 10u64)
+
+        let img1: Vec<u8> = build_random_clot(sub_seed, n_mods, n_assets)
+        let img2: Vec<u8> = build_random_clot(sub_seed, n_mods, n_assets)
+
+        // Exact determinism
+        assert slice_eq(img1, img2)
+        // 64-byte alignment + header + digest validity
+        assert (img1.len() & 63u64) == 0u64
+        assert pack.total_bytes(img1) == img1.len()
+        assert pack.verify_header(img1).is_ok()
+        assert pack.verify_digest(img1).is_ok()
+        assert pack.mod_count(img1).to_u64() == n_mods
+        assert pack.asset_count(img1).to_u64() == n_assets
+
+        // Verify asset lookup + content bytes
+        let ai: u64 = 0u64
+        while ai < n_assets {
+            let key: str = fmt_id("ns:asset", ai)
+            match pack.lookup_asset(img1, key) {
+                .Some(got) => {
+                    assert got.len() >= 1u64 && got.len() < 96u64
+                    assert got[0] == (((ai * 31u64) & 0xFFu64) + (sub_seed & 0xFFu64) & 0xFFu64).to_u8()
+                },
+                .None => assert false,
+            }
+            ai += 1u64
+        }
+
+        // Verify class patch lookup by XXH64 and shader blob lookup
+        let cls_hash: u64 = std.hash.xxh64("net/minecraft/client/Minecraft", 0u64)
+        match pack.lookup_class_patch_hash(img1, cls_hash) {
+            .Some(pb) => assert pb.len() == 8u64 && pb[0] == 0xCAu8 && pb[7] == 69u8,
+            .None => assert false,
+        }
+        match pack.lookup_shader_blob(img1, "pack_default") {
+            .Some(sb) => assert sb.len() == 4u64 && sb[3] == 4u8,
+            .None => assert false,
+        }
+
+        // Random single-bit flip MUST be rejected by verify_header or verify_digest
+        let flips: u64 = 0u64
+        while flips < 3u64 {
+            let pos: u64 = rng_range(mut r, 0u64, img1.len())
+            let bit: u8 = (1u64 << (rng_next(mut r) & 7u64)).to_u8()
+            let orig: u8 = img1[pos]
+            img1[pos] = orig ^ bit
+            let rejected: bool = pack.verify_header(img1).is_err() || pack.verify_digest(img1).is_err()
+            assert rejected
+            img1[pos] = orig
+            flips += 1u64
+        }
+
+        // Truncation MUST be rejected
+        if img1.len() > 16u64 {
+            let trunc_len: u64 = rng_range(mut r, 1u64, img1.len())
+            assert pack.verify_header(img1[0u64..trunc_len]).is_err() || pack.verify_digest(img1[0u64..trunc_len]).is_err()
+        }
+
+        c += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Manifest parser round-trip, Kahn DAG topo order, cycle & host-cap rejection
+// ---------------------------------------------------------------------------
+
+priv fn render_manifest_src(id: str, deps: [str], extra_host_cap: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Mod {\n    id: \"")
+    b.push_str(id)
+    b.push_str("\"\n    name: \"")
+    b.push_str(id)
+    b.push_str("\"\n    version: \"0.1.0\"\n    side: .Both\n    mc: [\"1.7.10\", \"1.21.1\", \"26.1.2\"]\n    caps: [.Hud")
+    if extra_host_cap.len() > 0u64 {
+        b.push_str(", .")
+        b.push_str(extra_host_cap)
+    }
+    b.push_str("]\n    hooks: [.ClientTick]\n    deps: [")
+    let i: u64 = 0u64
+    while i < deps.len() {
+        if i > 0u64 {
+            b.push_str(", ")
+        }
+        b.push_str("Dep { id: \"")
+        b.push_str(deps[i])
+        b.push_str("\", req: \"*\" }")
+        i += 1u64
+    }
+    b.push_str("]\n}\n")
+    bytes_to_str(b)
+}
+
+priv fn solve_is_cycle(mods: Vec<manifest.ModManifest>) -> bool {
+    try {
+        let _o: Vec<u32> = manifest.solve_topo(mods, false)?
+        false
+    } catch {
+        manifest.ManifestError.Cycle { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn solve_is_host_cap_denied(mods: Vec<manifest.ModManifest>) -> bool {
+    try {
+        let _o: Vec<u32> = manifest.solve_topo(mods, false)?
+        false
+    } catch {
+        manifest.ManifestError.HostCapDenied { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn find_pos(order: [u32], target: u32) -> u64 {
+    let i: u64 = 0u64
+    while i < order.len() {
+        if order[i] == target {
+            return i
+        }
+        i += 1u64
+    }
+    order.len()
+}
+
+test "prop_manifest_dag_cycles_and_host_caps" {
+    let r: Rng = rng_new(PROP_SEED, 3u64)
+    let c: u64 = 0u64
+    while c < PROP_CASES_MANIFEST {
+        let n: u64 = rng_range(mut r, 2u64, 16u64)
+        let mods: Vec<manifest.ModManifest> = Vec.with_capacity<manifest.ModManifest>(n)
+        let i: u64 = 0u64
+        while i < n {
+            let deps: Vec<str> = Vec.new<str>()
+            let j: u64 = 0u64
+            while j < i {
+                if (rng_next(mut r) % 4u64) == 0u64 {
+                    deps.push(fmt_id("m", j))
+                }
+                j += 1u64
+            }
+            let src: str = render_manifest_src(fmt_id("m", i), deps, "")
+            let parsed: manifest.ModManifest = try {
+                manifest.parse_manifest(src)?
+            } catch {
+                _ => {
+                    assert false
+                    return
+                },
+            }
+            assert parsed.id == fmt_id("m", i)
+            assert parsed.caps_mask == manifest.CAP_HUD
+            assert parsed.hooks_mask == manifest.HOOK_CLIENT_TICK
+            mods.push(move parsed)
+            i += 1u64
+        }
+
+        let order: Vec<u32> = try {
+            manifest.solve_topo(mods, false)?
+        } catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert order.len() == n
+
+        // Verify permutation & every edge dep -> mod appears in order
+        let k: u64 = 0u64
+        while k < n {
+            let pk: u64 = find_pos(order, k.to_u32())
+            assert pk < n
+            let d: u64 = 0u64
+            while d < mods[k].deps.len() {
+                let dep_id: str = mods[k].deps[d].id
+                let found: u64 = n
+                let s: u64 = 0u64
+                while s < n {
+                    if mods[s].id == dep_id {
+                        found = s
+                    }
+                    s += 1u64
+                }
+                assert found < n
+                assert find_pos(order, found.to_u32()) < pk
+                d += 1u64
+            }
+            k += 1u64
+        }
+
+        // Inject a cycle back-edge (m_0 -> m_{n-1} -> ... -> m_0) and assert Cycle error
+        let cyc_mods: Vec<manifest.ModManifest> = Vec.with_capacity<manifest.ModManifest>(n)
+        let ci: u64 = 0u64
+        while ci < n {
+            let next_i: u64 = if ci + 1u64 < n { ci + 1u64 } else { 0u64 }
+            let dvec: Vec<str> = [fmt_id("m", next_i)]
+            let csrc: str = render_manifest_src(fmt_id("m", ci), dvec, "")
+            let cp: manifest.ModManifest = try {
+                manifest.parse_manifest(csrc)?
+            } catch {
+                _ => {
+                    assert false
+                    return
+                },
+            }
+            cyc_mods.push(move cp)
+            ci += 1u64
+        }
+        assert solve_is_cycle(cyc_mods)
+
+        // Host capability denial unless allow_host_caps == true
+        let hcap: str = match c % 3u64 {
+            0u64 => "Fs",
+            1u64 => "NetRaw",
+            _ => "Process",
+        }
+        let empty_deps: Vec<str> = []
+        let hsrc: str = render_manifest_src("priv_mod", empty_deps, hcap)
+        let hm: manifest.ModManifest = try {
+            manifest.parse_manifest(hsrc)?
+        } catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert manifest.has_host_caps(hm.caps_mask)
+        let hm2: manifest.ModManifest = manifest.clone_manifest(hm)
+        let denied_list: Vec<manifest.ModManifest> = [move hm]
+        assert solve_is_host_cap_denied(denied_list)
+        let allowed_list: Vec<manifest.ModManifest> = [move hm2]
+        let allowed_ok: bool = try {
+            let ao: Vec<u32> = manifest.solve_topo(allowed_list, true)?
+            ao.len() == 1u64
+        } catch {
+            _ => false,
+        }
+        assert allowed_ok
+
+        c += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Math invariants (clamps, smoothstep, cross orthogonality, M4 invert & LE)
+// ---------------------------------------------------------------------------
+
+test "prop_math_invariants" {
+    let r: Rng = rng_new(PROP_SEED, 4u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.zeroed(64u64)
+    let c: u64 = 0u64
+    while c < PROP_CASES_MATH {
+        let lo: f32 = rng_f32(mut r, -100.0f32, 0.0f32)
+        let hi: f32 = rng_f32(mut r, 0.5f32, 100.0f32)
+        let x: f32 = rng_f32(mut r, -200.0f32, 200.0f32)
+        let cl: f32 = math.clamp_f32(x, lo, hi)
+        assert cl >= lo && cl <= hi
+
+        let s0: f32 = math.smoothstep(lo, hi, x)
+        let s1: f32 = math.smoothstep(lo, hi, x + 1.0f32)
+        assert s0 >= 0.0f32 && s0 <= 1.0f32
+        assert s1 >= s0 - 1e-6f32
+
+        let a: math.V3 = math.v3(rng_f32(mut r, -5.0f32, 5.0f32), rng_f32(mut r, -5.0f32, 5.0f32), rng_f32(mut r, -5.0f32, 5.0f32))
+        let b: math.V3 = math.v3(rng_f32(mut r, -5.0f32, 5.0f32), rng_f32(mut r, -5.0f32, 5.0f32), rng_f32(mut r, -5.0f32, 5.0f32))
+        let cr: math.V3 = math.v3_cross(a, b)
+        assert std.f32.abs(math.v3_dot(cr, a)) < 1e-3f32
+        assert std.f32.abs(math.v3_dot(cr, b)) < 1e-3f32
+
+        // Invertible TRS matrix: M * M^-1 ~= I and LE round-trip is exact
+        let t: math.M4 = math.m4_translate(math.v3(rng_f32(mut r, -20.0f32, 20.0f32), rng_f32(mut r, -20.0f32, 20.0f32), rng_f32(mut r, -20.0f32, 20.0f32)))
+        let rot: math.M4 = math.m4_mul(math.m4_rotate_y(rng_f32(mut r, -3.0f32, 3.0f32)), math.m4_rotate_x(rng_f32(mut r, -1.5f32, 1.5f32)))
+        let sc: math.M4 = math.m4_scale(math.v3(rng_f32(mut r, 0.5f32, 3.0f32), rng_f32(mut r, 0.5f32, 3.0f32), rng_f32(mut r, 0.5f32, 3.0f32)))
+        let m: math.M4 = math.m4_mul(math.m4_mul(t, rot), sc)
+        let inv: math.M4 = math.m4_invert(m)
+        let prod: math.M4 = math.m4_mul(m, inv)
+        let idx: u64 = 0u64
+        while idx < 16u64 {
+            let expected: f32 = if (idx % 5u64) == 0u64 { 1.0f32 } else { 0.0f32 }
+            assert std.f32.abs(prod.m[idx] - expected) < 1e-3f32
+            idx += 1u64
+        }
+
+        let bs: [u8] = buf.slice_mut(0u64, 64u64)
+        math.m4_write_le(m, mut bs, 0u64)
+        let m2: math.M4 = math.m4_read_le(buf.view_of(), 0u64)
+        let mi: u64 = 0u64
+        while mi < 16u64 {
+            assert m2.m[mi] == m.m[mi]
+            mi += 1u64
+        }
+
+        c += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Image PNG encode/decode round-trip, flip_y, truncation, downsample
+// ---------------------------------------------------------------------------
+
+test "prop_image_png_roundtrip" {
+    let r: Rng = rng_new(PROP_SEED, 5u64)
+    let c: u64 = 0u64
+    while c < PROP_CASES_IMAGE {
+        let w: u32 = rng_range(mut r, 1u64, 17u64).to_u32()
+        let h: u32 = rng_range(mut r, 1u64, 17u64).to_u32()
+        let flip: bool = (c & 1u64) == 1u64
+        let nbytes: u64 = w.to_u64() * h.to_u64() * 4u64
+        let pb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(nbytes)
+        let i: u64 = 0u64
+        while i < nbytes {
+            pb.push_byte((rng_next(mut r) & 0xFFu64).to_u8())
+            i += 1u64
+        }
+        let pixels: Vec<u8> = pb.into_vec()
+        let png: Vec<u8> = image.encode_png_rgba8(w, h, pixels, flip)
+        let dec: image.RgbaImage = try {
+            image.decode_png_rgba8(png)?
+        } catch {
+            std.Malformed { .. } => {
+                assert false
+                return
+            },
+        }
+        assert dec.width == w && dec.height == h
+        let y: u32 = 0u32
+        while y < h {
+            let sy: u32 = if flip { h - 1u32 - y } else { y }
+            let row_bytes: u64 = w.to_u64() * 4u64
+            let x: u64 = 0u64
+            while x < row_bytes {
+                assert dec.pixels[y.to_u64() * row_bytes + x] == pixels[sy.to_u64() * row_bytes + x]
+                x += 1u64
+            }
+            y += 1u32
+        }
+
+        // Truncated PNG must fail decoding
+        let trunc_ok: bool = try {
+            let _bad: image.RgbaImage = image.decode_png_rgba8(png[0u64..(png.len() / 2u64)])?
+            false
+        } catch {
+            std.Malformed { .. } => true,
+        }
+        assert trunc_ok
+
+        // Box 2x downsample output bounds
+        let ds: image.RgbaImage = image.downsample_box2x_rgba8(w, h, pixels)
+        let ew: u32 = if w > 1u32 { w / 2u32 } else { 1u32 }
+        let eh: u32 = if h > 1u32 { h / 2u32 } else { 1u32 }
+        assert ds.width == ew && ds.height == eh
+        assert ds.pixels.len() == ew.to_u64() * eh.to_u64() * 4u64
+
+        c += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Sim recipes, trigram recall, worldgen determinism, MachineWorld ticking
+// ---------------------------------------------------------------------------
+
+test "prop_sim_recipes_noise_and_machines" {
+    let r: Rng = rng_new(PROP_SEED, 6u64)
+    let c: u64 = 0u64
+    while c < PROP_CASES_SIM {
+        let count: u64 = rng_range(mut r, 1u64, 24u64)
+        let recs: Vec<sim.Recipe> = Vec.with_capacity<sim.Recipe>(count)
+        let names: Vec<str> = Vec.with_capacity<str>(count)
+        let i: u64 = 0u64
+        while i < count {
+            recs.push(sim.Recipe {
+                id: i.to_u32()
+                in_item: (rng_next(mut r) & 0xFFFFu64).to_u16()
+                in_qty: (1u64 + (rng_next(mut r) % 64u64)).to_u16()
+                out_item: (rng_next(mut r) & 0xFFFFu64).to_u16()
+                out_qty: (1u64 + (rng_next(mut r) % 64u64)).to_u16()
+                cost_ticks: (1u64 + (rng_next(mut r) % 200u64)).to_u16()
+            })
+            names.push(fmt_id("ingot", i))
+            i += 1u64
+        }
+
+        let raw: Vec<u8> = sim.encode_recipes(recs)
+        assert sim.recipe_count(raw).to_u64() == count
+        let j: u64 = 0u64
+        while j < count {
+            match sim.decode_recipe_at(raw, j.to_u32()) {
+                .Some(got) => assert got == recs[j],
+                .None => assert false,
+            }
+            j += 1u64
+        }
+
+        // Trigram recall: querying any indexed entry's exact name finds it
+        let idx: sim.TrigramIndex = sim.TrigramIndex.build(names)
+        let pick: u64 = rng_range(mut r, 0u64, count)
+        let hits: Vec<u32> = Vec.new<u32>()
+        sim.search_trigrams(idx, fmt_id("ingot", pick), mut hits)
+        let found: bool = false
+        let hi: u64 = 0u64
+        while hi < hits.len() {
+            if hits[hi].to_u64() == pick {
+                found = true
+            }
+            hi += 1u64
+        }
+        assert found
+
+        // Worldgen determinism
+        let wseed: u64 = rng_next(mut r)
+        let bx: i32 = (rng_range(mut r, 0u64, 10000u64)).to_i32() - 5000i32
+        let bz: i32 = (rng_range(mut r, 0u64, 10000u64)).to_i32() - 5000i32
+        let (h1, b1) = sim.eval_height_biome(wseed, bx, bz)
+        let (h2, b2) = sim.eval_height_biome(wseed, bx, bz)
+        assert h1 == h2 && b1 == b2
+        let n1: f32 = sim.fbm_2d(wseed, bx.to_f32() * 0.01f32, bz.to_f32() * 0.01f32, 3u32)
+        let n2: f32 = sim.fbm_2d(wseed, bx.to_f32() * 0.01f32, bz.to_f32() * 0.01f32, 3u32)
+        assert n1 == n2
+
+        // MachineWorld determinism on random chain length
+        let mw1: sim.MachineWorld = sim.build_demo_factory((4u64 + (c % 12u64)).to_u32())
+        let mw2: sim.MachineWorld = sim.build_demo_factory((4u64 + (c % 12u64)).to_u32())
+        let ticks: u32 = rng_range(mut r, 1u64, 25u64).to_u32()
+        let m1: u64 = sim.MachineWorld.tick_step(mut mw1, ticks)
+        let m2: u64 = sim.MachineWorld.tick_step(mut mw2, ticks)
+        assert m1 == m2
+        assert sim.MachineWorld.total_energy(mw1) == sim.MachineWorld.total_energy(mw2)
+        assert sim.MachineWorld.total_items(mw1) == sim.MachineWorld.total_items(mw2)
+
+        c += 1u64
+    }
+}
