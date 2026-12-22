@@ -5,6 +5,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.Arrays;
 import java.util.Objects;
@@ -92,6 +93,44 @@ public final class ShaderGbufferBridge {
     public static final int STAGE_TABLE_SIZE = MAX_STAGE_ID + 1;
 
     // -----------------------------------------------------------------------
+    // Canonical vertex attribute locations (matches glsl/compat.blood 1:1)
+    // -----------------------------------------------------------------------
+
+    /** Vertex attribute location for position ({@code aPosition}, {@code gl_Vertex}, {@code vaPosition}). */
+    public static final int ATTR_LOC_POSITION = 0;
+    /** Vertex attribute location for primary UV ({@code aUv}, {@code gl_MultiTexCoord0}, {@code vaUV0}). */
+    public static final int ATTR_LOC_UV0 = 1;
+    /** Vertex attribute location for lightmap UV ({@code aLightmap}, {@code gl_MultiTexCoord1}, {@code gl_MultiTexCoord2}, {@code vaUV2}). */
+    public static final int ATTR_LOC_LIGHTMAP = 2;
+    /** Vertex attribute location for vertex color ({@code aColor}, {@code gl_Color}, {@code vaColor}). */
+    public static final int ATTR_LOC_COLOR = 3;
+    /** Vertex attribute location for vertex normal ({@code aNormal}, {@code gl_Normal}, {@code vaNormal}). */
+    public static final int ATTR_LOC_NORMAL = 4;
+    /** Vertex attribute location for OptiFine/Iris block or entity ID ({@code mc_Entity}). */
+    public static final int ATTR_LOC_MC_ENTITY = 5;
+    /** Vertex attribute location for OptiFine/Iris sprite midpoint UV ({@code mc_midTexCoord}). */
+    public static final int ATTR_LOC_MC_MID_TEX_COORD = 6;
+    /** Vertex attribute location for OptiFine/Iris surface tangent ({@code at_tangent}). */
+    public static final int ATTR_LOC_AT_TANGENT = 7;
+    /** Vertex attribute location for Iris block-center offset ({@code at_midBlock}). */
+    public static final int ATTR_LOC_AT_MID_BLOCK = 8;
+    /** Vertex attribute location for entity overlay UV ({@code aOverlay}, {@code vaUV1}). */
+    public static final int ATTR_LOC_UV1 = 9;
+    /** Vertex attribute location for legacy fog coordinate ({@code aFogCoord}, {@code gl_FogCoord}). */
+    public static final int ATTR_LOC_FOG_COORD = 10;
+    /** Total number of canonical vertex attribute slots ({@code 0..10}). */
+    public static final int ATTR_LOC_COUNT = 11;
+
+    /** Number of {@code mat4} entries in {@code marrow_TextureMatrix[8]}. */
+    public static final int TEXTURE_MATRIX_COUNT = 8;
+    /** Total float count of {@code marrow_TextureMatrix[8]} ({@code 8 * 16 = 128}). */
+    public static final int TEXTURE_MATRIX_FLOATS = TEXTURE_MATRIX_COUNT * 16;
+    /** Default {@code alphaTestRef} cutoff for non-mipped cutout terrain and entities. */
+    public static final float DEFAULT_ALPHA_TEST_REF_CUTOUT = 0.1f;
+    /** Default {@code alphaTestRef} cutoff for mipped cutout terrain layers. */
+    public static final float DEFAULT_ALPHA_TEST_REF_CUTOUT_MIPPED = 0.5f;
+
+    // -----------------------------------------------------------------------
     // OpenGL constants (used across GlCallbacks and reflective bindings)
     // -----------------------------------------------------------------------
 
@@ -162,6 +201,8 @@ public final class ShaderGbufferBridge {
     private static final double LN2 = Math.log(2.0);
     private static final float FRAME_TIME_COUNTER_WRAP = 3600.0f;
     private static final int MAX_EYE_LIGHT = 240;
+    private static final int UNIFORM_CACHE_SLOTS = 64;
+    private static final int UNIFORM_CACHE_MASK = UNIFORM_CACHE_SLOTS - 1;
 
     private static final ThreadLocal<double[]> STATIC_INVERT_SCRATCH = new ThreadLocal<double[]>() {
         @Override
@@ -182,7 +223,19 @@ public final class ShaderGbufferBridge {
 
     private final int[] stagePrograms = new int[STAGE_TABLE_SIZE];
     private final int[][] stageDrawBuffers = new int[STAGE_TABLE_SIZE][];
+    private final float[] stageAlphaTestRef = new float[STAGE_TABLE_SIZE];
     private int[] defaultDrawBuffers;
+
+    private final float[] textureMatrices = new float[TEXTURE_MATRIX_FLOATS];
+    private final float[] chunkOffset = new float[3];
+    private int entityId = -1;
+
+    private final int[] cachedProgId = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] cachedLocTexMatrix = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] cachedLocChunkOffset = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] cachedLocAlphaTestRef = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] cachedLocEntityColor = new int[UNIFORM_CACHE_SLOTS];
+    private final int[] cachedLocEntityId = new int[UNIFORM_CACHE_SLOTS];
 
     private int gbufferFbo;
     private int depthtex1Fbo;
@@ -246,6 +299,8 @@ public final class ShaderGbufferBridge {
         this.gl = Objects.requireNonNull(gl, "gl");
         this.uniforms = Objects.requireNonNull(uniforms, "uniforms");
         this.diag = diag;
+        Arrays.fill(this.stageAlphaTestRef, Float.NaN);
+        resetTextureMatrices();
     }
 
     // -----------------------------------------------------------------------
@@ -417,6 +472,74 @@ public final class ShaderGbufferBridge {
      */
     public static int classifyRenderTypeName(String name) {
         return classifyRenderTypeName(name, false);
+    }
+
+    /**
+     * Returns the canonical vanilla {@code alphaTestRef} cutoff for a Minecraft
+     * {@code RenderType}, {@code RenderPipeline}, or OptiFine/Iris cutout stage
+     * name: {@code 0.5} for mipped cutout ({@code cutout_mipped},
+     * {@code gbuffers_terrain_cutout_mip}), {@code 0.1} for non-mipped cutout
+     * ({@code cutout}, {@code gbuffers_terrain_cutout}, {@code entity_cutout*}),
+     * and {@code 0.0} otherwise. Performs zero heap allocations.
+     */
+    public static float defaultAlphaTestRef(String name) {
+        if (name == null) {
+            return 0.0f;
+        }
+        int start = 0;
+        int end = name.length();
+        while (start < end && name.charAt(start) <= ' ') {
+            start++;
+        }
+        while (end > start && name.charAt(end - 1) <= ' ') {
+            end--;
+        }
+        if (start >= end) {
+            return 0.0f;
+        }
+        if (startsWithAscii(name, start, end, "rendertype[")) {
+            start += "rendertype[".length();
+            for (int i = start; i < end; i++) {
+                char c = name.charAt(i);
+                if (c == ':' || c == ',' || c == ']') {
+                    end = i;
+                    break;
+                }
+            }
+        } else {
+            int colon = name.indexOf(':', start);
+            if (colon >= start && colon < end) {
+                start = colon + 1;
+            }
+        }
+        int slash = name.lastIndexOf('/', end - 1);
+        if (slash >= start && slash < end) {
+            start = slash + 1;
+        }
+        if (startsWithAscii(name, start, end, "rendertype_")) {
+            start += "rendertype_".length();
+        }
+        if (startsWithAscii(name, start, end, "gbuffers_")) {
+            start += "gbuffers_".length();
+        }
+        if (eqAscii(name, start, end, "cutout_mipped")
+                || eqAscii(name, start, end, "cutout_mipped_all")
+                || eqAscii(name, start, end, "terrain_cutout_mip")
+                || eqAscii(name, start, end, "terrain_cutout_mipped")) {
+            return DEFAULT_ALPHA_TEST_REF_CUTOUT_MIPPED;
+        }
+        if (eqAscii(name, start, end, "cutout")
+                || eqAscii(name, start, end, "cutout_terrain")
+                || eqAscii(name, start, end, "terrain_cutout")
+                || startsWithAscii(name, start, end, "entity_cutout")
+                || eqAscii(name, start, end, "crumbling")
+                || eqAscii(name, start, end, "damagedblock")
+                || eqAscii(name, start, end, "damaged_block")
+                || eqAscii(name, start, end, "tripwire")
+                || eqAscii(name, start, end, "tripwire_terrain")) {
+            return DEFAULT_ALPHA_TEST_REF_CUTOUT;
+        }
+        return 0.0f;
     }
 
     /**
@@ -758,6 +881,7 @@ public final class ShaderGbufferBridge {
         ownedDepthScratchFbo = 0;
         ownedDepthScratchAttachedTex = 0;
         depthScratchFboFailed = false;
+        invalidateUniformLocationCache();
         if (scratch > 0) {
             try {
                 gl.deleteFramebuffer(scratch);
@@ -827,13 +951,16 @@ public final class ShaderGbufferBridge {
         if (programId < 0) {
             throw new IllegalArgumentException("programId must be non-negative: " + programId);
         }
-        this.stagePrograms[stage] = programId;
+        if (this.stagePrograms[stage] != programId) {
+            this.stagePrograms[stage] = programId;
+            invalidateUniformLocationCache();
+        }
     }
 
     /** Replaces the entire stage-to-program table (or clears all entries when {@code null}). */
     public void setStagePrograms(int[] programs) {
-        Arrays.fill(this.stagePrograms, 0);
         if (programs == null) {
+            clearStagePrograms();
             return;
         }
         int limit = Math.min(programs.length, STAGE_TABLE_SIZE);
@@ -842,15 +969,177 @@ public final class ShaderGbufferBridge {
             if (p < 0) {
                 throw new IllegalArgumentException("programId at stage " + i + " must be non-negative: " + p);
             }
-            if (isValidStage(i)) {
-                this.stagePrograms[i] = p;
+        }
+        boolean changed = false;
+        for (int i = 0; i < STAGE_TABLE_SIZE; i++) {
+            int next = (i < limit && isValidStage(i)) ? programs[i] : 0;
+            if (this.stagePrograms[i] != next) {
+                this.stagePrograms[i] = next;
+                changed = true;
+            }
+        }
+        if (changed) {
+            invalidateUniformLocationCache();
+        }
+    }
+
+    /** Clears all registered stage programs and invalidates cached uniform locations. */
+    public void clearStagePrograms() {
+        Arrays.fill(this.stagePrograms, 0);
+        invalidateUniformLocationCache();
+    }
+
+    /**
+     * Clears cached uniform locations so subsequent stage binds re-query them
+     * via {@link GlCallbacks#getUniformLocation(int, String)} (for example after
+     * re-linking a shaderpack that reuses OpenGL program names).
+     */
+    public void invalidateUniformLocationCache() {
+        Arrays.fill(this.cachedProgId, 0);
+    }
+
+    /**
+     * Sets an optional per-stage {@code alphaTestRef} override for a canonical
+     * stage. Passing a negative or non-finite value (such as {@link Float#NaN})
+     * clears the override so {@link ShaderFrameUniforms#alphaTestRef} is used.
+     */
+    public void setStageAlphaTestRef(int stage, float ref) {
+        if (!isValidStage(stage)) {
+            throw new IllegalArgumentException("Invalid stage ID: " + stage);
+        }
+        this.stageAlphaTestRef[stage] = (Float.isFinite(ref) && ref >= 0.0f) ? ref : Float.NaN;
+    }
+
+    /**
+     * Sets one column-major 4x4 entry ({@code 0..7}) of {@code marrow_TextureMatrix[8]}
+     * and uploads it immediately when a {@code gbuffers_*} stage program is bound.
+     */
+    public void setTextureMatrix(int slot, float[] mat16) {
+        if (slot < 0 || slot >= TEXTURE_MATRIX_COUNT) {
+            throw new IllegalArgumentException("texture matrix slot out of range [0..7]: " + slot);
+        }
+        validateMatrix(mat16, "mat16");
+        System.arraycopy(mat16, 0, this.textureMatrices, slot * 16, 16);
+        uploadTextureMatricesIfActive();
+    }
+
+    /** Copies one column-major 4x4 entry ({@code 0..7}) of {@code marrow_TextureMatrix[8]} into {@code out16}. */
+    public void getTextureMatrix(int slot, float[] out16) {
+        if (slot < 0 || slot >= TEXTURE_MATRIX_COUNT) {
+            throw new IllegalArgumentException("texture matrix slot out of range [0..7]: " + slot);
+        }
+        validateMatrix(out16, "out16");
+        System.arraycopy(this.textureMatrices, slot * 16, out16, 0, 16);
+    }
+
+    /**
+     * Resets {@code marrow_TextureMatrix[8]} to canonical defaults (slot 0 identity,
+     * slot 1 vanilla lightmap matrix via {@link #computeVanillaLightmapTextureMatrix},
+     * slots 2..7 identity) and uploads when a {@code gbuffers_*} program is active.
+     */
+    public void resetTextureMatrices() {
+        for (int i = 0; i < TEXTURE_MATRIX_COUNT; i++) {
+            if (i == 1) {
+                computeVanillaLightmapTextureMatrix(this.textureMatrices, 16);
+            } else {
+                setIdentity4x4At(this.textureMatrices, i * 16);
+            }
+        }
+        uploadTextureMatricesIfActive();
+    }
+
+    /**
+     * Updates the per-chunk {@code chunkOffset} ({@code vec3}) uniform and uploads
+     * it immediately when a {@code gbuffers_*} stage program is active.
+     */
+    public void setChunkOffset(float x, float y, float z) {
+        float sx = sanitizeFinite(x);
+        float sy = sanitizeFinite(y);
+        float sz = sanitizeFinite(z);
+        this.chunkOffset[0] = sx;
+        this.chunkOffset[1] = sy;
+        this.chunkOffset[2] = sz;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+            int slot = resolveUniformCacheSlot(currentProgram);
+            int loc = cachedLocChunkOffset[slot];
+            if (loc >= 0) {
+                gl.uniform3f(loc, sx, sy, sz);
             }
         }
     }
 
-    /** Clears all registered stage programs. */
-    public void clearStagePrograms() {
-        Arrays.fill(this.stagePrograms, 0);
+    /** Copies the current {@code chunkOffset} {@code [x, y, z]} into {@code out3}. */
+    public void getChunkOffset(float[] out3) {
+        if (out3 == null || out3.length < 3) {
+            throw new IllegalArgumentException("out3 must have length >= 3");
+        }
+        out3[0] = this.chunkOffset[0];
+        out3[1] = this.chunkOffset[1];
+        out3[2] = this.chunkOffset[2];
+    }
+
+    /**
+     * Updates {@link ShaderFrameUniforms#alphaTestRef} and uploads it via
+     * {@link GlCallbacks#uniform1f(int, float)} when a {@code gbuffers_*} stage
+     * program is active.
+     */
+    public void setAlphaTestRef(float ref) {
+        float safe = sanitizeFinite(ref);
+        this.uniforms.alphaTestRef = safe;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+            int slot = resolveUniformCacheSlot(currentProgram);
+            int loc = cachedLocAlphaTestRef[slot];
+            if (loc >= 0) {
+                gl.uniform1f(loc, safe);
+            }
+        }
+    }
+
+    /** Returns the current {@link ShaderFrameUniforms#alphaTestRef}. */
+    public float getAlphaTestRef() {
+        return this.uniforms.alphaTestRef;
+    }
+
+    /**
+     * Updates {@link ShaderFrameUniforms#entityColor} (hurt/overlay RGBA tint)
+     * and uploads it immediately when a {@code gbuffers_*} stage program is active.
+     */
+    public void setEntityColor(float r, float g, float b, float a) {
+        float sr = sanitizeFinite(r);
+        float sg = sanitizeFinite(g);
+        float sb = sanitizeFinite(b);
+        float sa = sanitizeFinite(a);
+        this.uniforms.entityColor[0] = sr;
+        this.uniforms.entityColor[1] = sg;
+        this.uniforms.entityColor[2] = sb;
+        this.uniforms.entityColor[3] = sa;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+            int slot = resolveUniformCacheSlot(currentProgram);
+            int loc = cachedLocEntityColor[slot];
+            if (loc >= 0) {
+                gl.uniform4f(loc, sr, sg, sb, sa);
+            }
+        }
+    }
+
+    /**
+     * Updates the active per-draw {@code entityId} ({@code -1} when none) and
+     * uploads it immediately when a {@code gbuffers_*} stage program is active.
+     */
+    public void setEntityId(int entityId) {
+        this.entityId = entityId;
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+            int slot = resolveUniformCacheSlot(currentProgram);
+            int loc = cachedLocEntityId[slot];
+            if (loc >= 0) {
+                gl.uniform1i(loc, entityId);
+            }
+        }
+    }
+
+    /** Returns the active per-draw {@code entityId} ({@code -1} when unset). */
+    public int getEntityId() {
+        return this.entityId;
     }
 
     /** Resolves the effective program ID for {@code stage} using the current stage table. */
@@ -1140,6 +1429,11 @@ public final class ShaderGbufferBridge {
             currentProgram = prog;
         }
 
+        currentStage = stage;
+        if (prog > 0 && isGbufferStage(stage)) {
+            uploadGbufferUniforms(prog, stage, resolvedStage);
+        }
+
         int[] bufs = stageDrawBuffers[stage];
         if (bufs == null && resolvedStage > STAGE_NONE) {
             bufs = stageDrawBuffers[resolvedStage];
@@ -1148,7 +1442,6 @@ public final class ShaderGbufferBridge {
             gl.drawBuffers(bufs);
         }
 
-        currentStage = stage;
         if (!inShadowPass && isOpaqueGbufferStage(stage)) {
             sawOpaqueStageThisFrame = true;
         }
@@ -1342,11 +1635,126 @@ public final class ShaderGbufferBridge {
     /** Writes the 4x4 identity matrix into column-major {@code dst[0..15]}. */
     public static void setIdentity4x4(float[] dst) {
         validateMatrix(dst, "dst");
-        Arrays.fill(dst, 0.0f);
-        dst[0] = 1.0f;
-        dst[5] = 1.0f;
-        dst[10] = 1.0f;
-        dst[15] = 1.0f;
+        setIdentity4x4At(dst, 0);
+    }
+
+    /**
+     * Writes the vanilla Minecraft {@code LightTexture} column-major 4x4 texture
+     * matrix into {@code out16[offset .. offset + 15]}.
+     *
+     * <p>Scales X and Y by {@code 1/256} and adds a {@code +1/32} half-texel bias
+     * so integer lightmap coordinates in {@code [0, 240]} map to the exact texel
+     * centers of the 16x16 lightmap ({@code (0, 0) -> (0.03125, 0.03125)} and
+     * {@code (240, 240) -> (0.96875, 0.96875)}), matching vanilla Minecraft
+     * 1.7.10, 1.21.1, and 26.1.2.
+     */
+    public static void computeVanillaLightmapTextureMatrix(float[] out16, int offset) {
+        if (out16 == null) {
+            throw new IllegalArgumentException("out16 must not be null");
+        }
+        if (offset < 0 || offset > out16.length - 16) {
+            throw new IllegalArgumentException(
+                    "out16 slice [" + offset + ", " + offset + "+16) exceeds length " + out16.length);
+        }
+        Arrays.fill(out16, offset, offset + 16, 0.0f);
+        out16[offset] = 1.0f / 256.0f;
+        out16[offset + 5] = 1.0f / 256.0f;
+        out16[offset + 10] = 1.0f;
+        out16[offset + 12] = 1.0f / 32.0f;
+        out16[offset + 13] = 1.0f / 32.0f;
+        out16[offset + 15] = 1.0f;
+    }
+
+    private static void setIdentity4x4At(float[] dst, int offset) {
+        Arrays.fill(dst, offset, offset + 16, 0.0f);
+        dst[offset] = 1.0f;
+        dst[offset + 5] = 1.0f;
+        dst[offset + 10] = 1.0f;
+        dst[offset + 15] = 1.0f;
+    }
+
+    private void uploadTextureMatricesIfActive() {
+        if (enabled && currentProgram > 0 && isGbufferStage(currentStage)) {
+            int slot = resolveUniformCacheSlot(currentProgram);
+            int loc = cachedLocTexMatrix[slot];
+            if (loc >= 0) {
+                gl.uniformMatrix4fv(loc, TEXTURE_MATRIX_COUNT, false, this.textureMatrices);
+            }
+        }
+    }
+
+    private void uploadGbufferUniforms(int program, int stage, int resolvedStage) {
+        int slot = resolveUniformCacheSlot(program);
+        int locTex = cachedLocTexMatrix[slot];
+        if (locTex >= 0) {
+            gl.uniformMatrix4fv(locTex, TEXTURE_MATRIX_COUNT, false, this.textureMatrices);
+        }
+        int locChunk = cachedLocChunkOffset[slot];
+        if (locChunk >= 0) {
+            gl.uniform3f(locChunk, this.chunkOffset[0], this.chunkOffset[1], this.chunkOffset[2]);
+        }
+        int locAlpha = cachedLocAlphaTestRef[slot];
+        if (locAlpha >= 0) {
+            gl.uniform1f(locAlpha, resolveAlphaTestRef(stage, resolvedStage));
+        }
+        int locEntityColor = cachedLocEntityColor[slot];
+        if (locEntityColor >= 0) {
+            gl.uniform4f(
+                    locEntityColor,
+                    sanitizeFinite(this.uniforms.entityColor[0]),
+                    sanitizeFinite(this.uniforms.entityColor[1]),
+                    sanitizeFinite(this.uniforms.entityColor[2]),
+                    sanitizeFinite(this.uniforms.entityColor[3]));
+        }
+        int locEntityId = cachedLocEntityId[slot];
+        if (locEntityId >= 0) {
+            gl.uniform1i(locEntityId, this.entityId);
+        }
+    }
+
+    private float resolveAlphaTestRef(int stage, int resolvedStage) {
+        float s = this.stageAlphaTestRef[stage];
+        if (Float.isFinite(s)) {
+            return s;
+        }
+        if (resolvedStage > STAGE_NONE) {
+            float r = this.stageAlphaTestRef[resolvedStage];
+            if (Float.isFinite(r)) {
+                return r;
+            }
+        }
+        return sanitizeFinite(this.uniforms.alphaTestRef);
+    }
+
+    private int resolveUniformCacheSlot(int program) {
+        int start = (program * 0x9E3779B9) & UNIFORM_CACHE_MASK;
+        for (int i = 0; i < UNIFORM_CACHE_SLOTS; i++) {
+            int slot = (start + i) & UNIFORM_CACHE_MASK;
+            int cached = this.cachedProgId[slot];
+            if (cached == program) {
+                return slot;
+            }
+            if (cached == 0) {
+                populateUniformCacheSlot(slot, program);
+                return slot;
+            }
+        }
+        populateUniformCacheSlot(start, program);
+        return start;
+    }
+
+    private void populateUniformCacheSlot(int slot, int program) {
+        this.cachedProgId[slot] = 0;
+        int locTex = gl.getUniformLocation(program, "marrow_TextureMatrix");
+        if (locTex < 0) {
+            locTex = gl.getUniformLocation(program, "marrow_TextureMatrix[0]");
+        }
+        this.cachedLocTexMatrix[slot] = locTex;
+        this.cachedLocChunkOffset[slot] = gl.getUniformLocation(program, "chunkOffset");
+        this.cachedLocAlphaTestRef[slot] = gl.getUniformLocation(program, "alphaTestRef");
+        this.cachedLocEntityColor[slot] = gl.getUniformLocation(program, "entityColor");
+        this.cachedLocEntityId[slot] = gl.getUniformLocation(program, "entityId");
+        this.cachedProgId[slot] = program;
     }
 
     /**
@@ -2293,6 +2701,38 @@ public final class ShaderGbufferBridge {
         default boolean getViewport(int[] out4) {
             return false;
         }
+
+        /**
+         * Returns the uniform location of {@code name} in {@code program}, or
+         * {@code -1} when absent or unsupported.
+         */
+        default int getUniformLocation(int program, String name) {
+            return -1;
+        }
+
+        /**
+         * Uploads {@code count} column-major 4x4 matrices from {@code matrices}
+         * (length {@code >= count * 16}) to uniform {@code location}
+         * ({@code glUniformMatrix4fv}).
+         */
+        default void uniformMatrix4fv(int location, int count, boolean transpose, float[] matrices) {
+        }
+
+        /** Uploads a scalar {@code int} uniform ({@code glUniform1i}). */
+        default void uniform1i(int location, int value) {
+        }
+
+        /** Uploads a scalar {@code float} uniform ({@code glUniform1f}). */
+        default void uniform1f(int location, float value) {
+        }
+
+        /** Uploads a {@code vec3} uniform ({@code glUniform3f}). */
+        default void uniform3f(int location, float x, float y, float z) {
+        }
+
+        /** Uploads a {@code vec4} uniform ({@code glUniform4f}). */
+        default void uniform4f(int location, float x, float y, float z, float w) {
+        }
     }
 
     /**
@@ -2315,6 +2755,12 @@ public final class ShaderGbufferBridge {
         private final MethodHandle glGenFramebuffers;
         private final MethodHandle glDeleteFramebuffers;
         private final MethodHandle glFramebufferTexture2D;
+        private final MethodHandle glGetUniformLocation;
+        private final MethodHandle glUniformMatrix4fv;
+        private final MethodHandle glUniform1i;
+        private final MethodHandle glUniform1f;
+        private final MethodHandle glUniform3f;
+        private final MethodHandle glUniform4f;
         private final HostDiagRing diag;
 
         private Lwjgl3GlCallbacks(
@@ -2330,6 +2776,12 @@ public final class ShaderGbufferBridge {
                 MethodHandle glGenFramebuffers,
                 MethodHandle glDeleteFramebuffers,
                 MethodHandle glFramebufferTexture2D,
+                MethodHandle glGetUniformLocation,
+                MethodHandle glUniformMatrix4fv,
+                MethodHandle glUniform1i,
+                MethodHandle glUniform1f,
+                MethodHandle glUniform3f,
+                MethodHandle glUniform4f,
                 HostDiagRing diag) {
             this.glBindFramebuffer = glBindFramebuffer;
             this.glBlitFramebuffer = glBlitFramebuffer;
@@ -2343,6 +2795,12 @@ public final class ShaderGbufferBridge {
             this.glGenFramebuffers = glGenFramebuffers;
             this.glDeleteFramebuffers = glDeleteFramebuffers;
             this.glFramebufferTexture2D = glFramebufferTexture2D;
+            this.glGetUniformLocation = glGetUniformLocation;
+            this.glUniformMatrix4fv = glUniformMatrix4fv;
+            this.glUniform1i = glUniform1i;
+            this.glUniform1f = glUniform1f;
+            this.glUniform3f = glUniform3f;
+            this.glUniform4f = glUniform4f;
             this.diag = diag;
         }
 
@@ -2403,9 +2861,28 @@ public final class ShaderGbufferBridge {
                 MethodHandle fboTex2D = findStaticOptional(
                         pub, gl30, "glFramebufferTexture2D",
                         MethodType.methodType(void.class, int.class, int.class, int.class, int.class, int.class));
+                MethodHandle getUniLoc = findStaticOptional(
+                        pub, gl20, "glGetUniformLocation",
+                        MethodType.methodType(int.class, int.class, CharSequence.class));
+                MethodHandle uniMat4 = findStaticOptional(
+                        pub, gl20, "glUniformMatrix4fv",
+                        MethodType.methodType(void.class, int.class, boolean.class, float[].class));
+                MethodHandle uni1i = findStaticOptional(
+                        pub, gl20, "glUniform1i",
+                        MethodType.methodType(void.class, int.class, int.class));
+                MethodHandle uni1f = findStaticOptional(
+                        pub, gl20, "glUniform1f",
+                        MethodType.methodType(void.class, int.class, float.class));
+                MethodHandle uni3f = findStaticOptional(
+                        pub, gl20, "glUniform3f",
+                        MethodType.methodType(void.class, int.class, float.class, float.class, float.class));
+                MethodHandle uni4f = findStaticOptional(
+                        pub, gl20, "glUniform4f",
+                        MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
                 return new Lwjgl3GlCallbacks(
                         bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntv,
-                        genFbo, delFbo, fboTex2D, diag);
+                        genFbo, delFbo, fboTex2D,
+                        getUniLoc, uniMat4, uni1i, uni1f, uni3f, uni4f, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL3_BIND_FAILED", "LWJGL 3 OpenGL method binding failed: " + e);
                 return null;
@@ -2552,6 +3029,87 @@ public final class ShaderGbufferBridge {
             }
         }
 
+        @Override
+        public int getUniformLocation(int program, String name) {
+            if (glGetUniformLocation == null || program <= 0 || name == null) {
+                return -1;
+            }
+            try {
+                return (int) glGetUniformLocation.invokeExact(program, (CharSequence) name);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glGetUniformLocation", t);
+            }
+        }
+
+        @Override
+        public void uniformMatrix4fv(int location, int count, boolean transpose, float[] matrices) {
+            if (glUniformMatrix4fv == null || location < 0 || count <= 0 || matrices == null) {
+                return;
+            }
+            if (count > Integer.MAX_VALUE / 16) {
+                throw new IllegalArgumentException("Matrix count overflow: " + count);
+            }
+            int needed = count * 16;
+            if (matrices.length < needed) {
+                throw new IllegalArgumentException(
+                        "matrices length " + matrices.length + " < count * 16 (" + needed + ")");
+            }
+            float[] arg = matrices.length == needed ? matrices : Arrays.copyOf(matrices, needed);
+            try {
+                glUniformMatrix4fv.invokeExact(location, transpose, arg);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glUniformMatrix4fv", t);
+            }
+        }
+
+        @Override
+        public void uniform1i(int location, int value) {
+            if (glUniform1i == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform1i.invokeExact(location, value);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glUniform1i", t);
+            }
+        }
+
+        @Override
+        public void uniform1f(int location, float value) {
+            if (glUniform1f == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform1f.invokeExact(location, value);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glUniform1f", t);
+            }
+        }
+
+        @Override
+        public void uniform3f(int location, float x, float y, float z) {
+            if (glUniform3f == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform3f.invokeExact(location, x, y, z);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glUniform3f", t);
+            }
+        }
+
+        @Override
+        public void uniform4f(int location, float x, float y, float z, float w) {
+            if (glUniform4f == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform4f.invokeExact(location, x, y, z, w);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL3.glUniform4f", t);
+            }
+        }
+
         private int getInteger(int pname) {
             try {
                 return (int) glGetInteger.invokeExact(pname);
@@ -2585,8 +3143,15 @@ public final class ShaderGbufferBridge {
         private final MethodHandle glGenFramebuffers;
         private final MethodHandle glDeleteFramebuffers;
         private final MethodHandle glFramebufferTexture2D;
+        private final MethodHandle glGetUniformLocation;
+        private final MethodHandle glUniformMatrix4;
+        private final MethodHandle glUniform1i;
+        private final MethodHandle glUniform1f;
+        private final MethodHandle glUniform3f;
+        private final MethodHandle glUniform4f;
         private final IntBuffer drawBuffersBuf;
         private final IntBuffer intScratchBuf;
+        private FloatBuffer matScratchBuf;
         private final HostDiagRing diag;
 
         private Lwjgl2GlCallbacks(
@@ -2602,6 +3167,12 @@ public final class ShaderGbufferBridge {
                 MethodHandle glGenFramebuffers,
                 MethodHandle glDeleteFramebuffers,
                 MethodHandle glFramebufferTexture2D,
+                MethodHandle glGetUniformLocation,
+                MethodHandle glUniformMatrix4,
+                MethodHandle glUniform1i,
+                MethodHandle glUniform1f,
+                MethodHandle glUniform3f,
+                MethodHandle glUniform4f,
                 HostDiagRing diag) {
             this.glBindFramebuffer = glBindFramebuffer;
             this.glBlitFramebuffer = glBlitFramebuffer;
@@ -2615,12 +3186,21 @@ public final class ShaderGbufferBridge {
             this.glGenFramebuffers = glGenFramebuffers;
             this.glDeleteFramebuffers = glDeleteFramebuffers;
             this.glFramebufferTexture2D = glFramebufferTexture2D;
+            this.glGetUniformLocation = glGetUniformLocation;
+            this.glUniformMatrix4 = glUniformMatrix4;
+            this.glUniform1i = glUniform1i;
+            this.glUniform1f = glUniform1f;
+            this.glUniform3f = glUniform3f;
+            this.glUniform4f = glUniform4f;
             this.drawBuffersBuf = ByteBuffer.allocateDirect(SCRATCH_INTS * 4)
                     .order(ByteOrder.nativeOrder())
                     .asIntBuffer();
             this.intScratchBuf = ByteBuffer.allocateDirect(SCRATCH_INTS * 4)
                     .order(ByteOrder.nativeOrder())
                     .asIntBuffer();
+            this.matScratchBuf = ByteBuffer.allocateDirect(TEXTURE_MATRIX_FLOATS * 4)
+                    .order(ByteOrder.nativeOrder())
+                    .asFloatBuffer();
             this.diag = diag;
         }
 
@@ -2716,9 +3296,28 @@ public final class ShaderGbufferBridge {
                 if (fboTex2D == null && extFbo != null) {
                     fboTex2D = findStaticOptional(pub, extFbo, "glFramebufferTexture2DEXT", fboTexType);
                 }
+                MethodHandle getUniLoc = findStaticOptional(
+                        pub, gl20, "glGetUniformLocation",
+                        MethodType.methodType(int.class, int.class, CharSequence.class));
+                MethodHandle uniMat4 = findStaticOptional(
+                        pub, gl20, "glUniformMatrix4",
+                        MethodType.methodType(void.class, int.class, boolean.class, FloatBuffer.class));
+                MethodHandle uni1i = findStaticOptional(
+                        pub, gl20, "glUniform1i",
+                        MethodType.methodType(void.class, int.class, int.class));
+                MethodHandle uni1f = findStaticOptional(
+                        pub, gl20, "glUniform1f",
+                        MethodType.methodType(void.class, int.class, float.class));
+                MethodHandle uni3f = findStaticOptional(
+                        pub, gl20, "glUniform3f",
+                        MethodType.methodType(void.class, int.class, float.class, float.class, float.class));
+                MethodHandle uni4f = findStaticOptional(
+                        pub, gl20, "glUniform4f",
+                        MethodType.methodType(void.class, int.class, float.class, float.class, float.class, float.class));
                 return new Lwjgl2GlCallbacks(
                         bindFbo, blitFbo, drawBufs, useProg, viewport, activeTex, bindTex, getInt, getIntBuf,
-                        genFbo, delFbo, fboTex2D, diag);
+                        genFbo, delFbo, fboTex2D,
+                        getUniLoc, uniMat4, uni1i, uni1f, uni3f, uni4f, diag);
             } catch (NoSuchMethodException | IllegalAccessException | LinkageError e) {
                 logInfo(diag, "GBUFFER_LWJGL2_BIND_FAILED", "LWJGL 2 OpenGL method binding failed: " + e);
                 return null;
@@ -2876,6 +3475,96 @@ public final class ShaderGbufferBridge {
             return true;
         }
 
+        @Override
+        public int getUniformLocation(int program, String name) {
+            if (glGetUniformLocation == null || program <= 0 || name == null) {
+                return -1;
+            }
+            try {
+                return (int) glGetUniformLocation.invokeExact(program, (CharSequence) name);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glGetUniformLocation", t);
+            }
+        }
+
+        @Override
+        public void uniformMatrix4fv(int location, int count, boolean transpose, float[] matrices) {
+            if (glUniformMatrix4 == null || location < 0 || count <= 0 || matrices == null) {
+                return;
+            }
+            if (count > Integer.MAX_VALUE / 64) {
+                throw new IllegalArgumentException("Matrix count overflow: " + count);
+            }
+            int needed = count * 16;
+            if (matrices.length < needed) {
+                throw new IllegalArgumentException(
+                        "matrices length " + matrices.length + " < count * 16 (" + needed + ")");
+            }
+            FloatBuffer buf = matScratchBuf;
+            if (buf.capacity() < needed) {
+                buf = ByteBuffer.allocateDirect(needed * 4)
+                        .order(ByteOrder.nativeOrder())
+                        .asFloatBuffer();
+                matScratchBuf = buf;
+            }
+            buf.clear();
+            buf.put(matrices, 0, needed);
+            buf.flip();
+            try {
+                glUniformMatrix4.invokeExact(location, transpose, buf);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glUniformMatrix4", t);
+            }
+        }
+
+        @Override
+        public void uniform1i(int location, int value) {
+            if (glUniform1i == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform1i.invokeExact(location, value);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glUniform1i", t);
+            }
+        }
+
+        @Override
+        public void uniform1f(int location, float value) {
+            if (glUniform1f == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform1f.invokeExact(location, value);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glUniform1f", t);
+            }
+        }
+
+        @Override
+        public void uniform3f(int location, float x, float y, float z) {
+            if (glUniform3f == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform3f.invokeExact(location, x, y, z);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glUniform3f", t);
+            }
+        }
+
+        @Override
+        public void uniform4f(int location, float x, float y, float z, float w) {
+            if (glUniform4f == null || location < 0) {
+                return;
+            }
+            try {
+                glUniform4f.invokeExact(location, x, y, z, w);
+            } catch (Throwable t) {
+                throw wrapGlFailure(diag, "LWJGL2.glUniform4f", t);
+            }
+        }
+
         private int getInteger(int pname) {
             try {
                 return (int) glGetInteger.invokeExact(pname);
@@ -2982,6 +3671,10 @@ public final class ShaderGbufferBridge {
             return r + interval;
         }
         return r;
+    }
+
+    private static float sanitizeFinite(float v) {
+        return Float.isFinite(v) ? v : 0.0f;
     }
 
     private static float clamp01(float v) {

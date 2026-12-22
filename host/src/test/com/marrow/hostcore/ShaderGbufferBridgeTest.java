@@ -6,10 +6,13 @@ import com.marrow.hostcore.ShaderGbufferBridge.Lwjgl3GlCallbacks;
 import com.marrow.hostcore.ShaderGbufferBridge.ShaderFrameUniforms;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.FloatBuffer;
 import java.nio.IntBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Pure Java 8 standalone test suite for {@link ShaderGbufferBridge},
@@ -39,6 +42,8 @@ public final class ShaderGbufferBridgeTest {
         testDistinctReadDrawFramebufferRestore();
         testDepthScratchFboLazyCreateAndRelease();
         testFailedDepthBlitRetryBoundedAndLoggedOnce();
+        testVertexAttrLocationsAndLightmapMatrix();
+        testGbufferUniformUploadsAndCaching();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -955,6 +960,11 @@ public final class ShaderGbufferBridgeTest {
     private static void runFullCycle(ShaderGbufferBridge bridge) {
         bridge.beginFrame();
         bridge.beginFrame(0.016f);
+        bridge.setChunkOffset(16.0f, 32.0f, -48.0f);
+        bridge.setAlphaTestRef(0.5f);
+        bridge.setEntityColor(1.0f, 0.0f, 0.0f, 0.3f);
+        bridge.setEntityId(42);
+        bridge.resetTextureMatrices();
         check(!bridge.beginShadowPass(), "beginShadowPass returns false when disabled");
         checkEq(0, bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN), "beginStage returns 0 when disabled");
         bridge.endStage();
@@ -1000,6 +1010,26 @@ public final class ShaderGbufferBridgeTest {
         checkEq(1, FakeLwjgl3.blits, "LWJGL3 blit called");
         checkEq(8, FakeLwjgl3.readFbo, "LWJGL3 readFbo restored");
         checkEq(9, FakeLwjgl3.drawFbo, "LWJGL3 drawFbo restored");
+        checkEq(7, cb3.getUniformLocation(12, "marrow_TextureMatrix"), "LWJGL3 getUniformLocation");
+        float[] mats3 = new float[ShaderGbufferBridge.TEXTURE_MATRIX_FLOATS];
+        ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(mats3, 16);
+        cb3.uniformMatrix4fv(7, 8, false, mats3);
+        checkEq(7, FakeLwjgl3.lastMatLoc, "LWJGL3 mat4 loc");
+        check(!FakeLwjgl3.lastMatTranspose, "LWJGL3 mat4 transpose=false");
+        checkEq(128, FakeLwjgl3.lastMatLen, "LWJGL3 mat4 length 128");
+        checkNear(0.03125f, FakeLwjgl3.lastMat12Slot1, 1.0e-7f, "LWJGL3 mat4 slot1 bias");
+        cb3.uniformMatrix4fv(7, 2, true, mats3);
+        checkEq(32, FakeLwjgl3.lastMatLen, "LWJGL3 mat4 sliced length 32");
+        check(FakeLwjgl3.lastMatTranspose, "LWJGL3 mat4 transpose=true");
+        cb3.uniform1i(11, 10042);
+        checkEq(10042, FakeLwjgl3.last1i, "LWJGL3 uniform1i");
+        cb3.uniform1f(12, 0.5f);
+        checkNear(0.5f, FakeLwjgl3.last1f, 1.0e-7f, "LWJGL3 uniform1f");
+        cb3.uniform3f(13, 16.0f, -8.0f, 32.0f);
+        checkNear(-8.0f, FakeLwjgl3.last3fY, 1.0e-7f, "LWJGL3 uniform3f");
+        cb3.uniform4f(14, 1.0f, 0.2f, 0.3f, 0.4f);
+        checkNear(0.4f, FakeLwjgl3.last4fW, 1.0e-7f, "LWJGL3 uniform4f");
+        expectIllegalArg(() -> cb3.uniformMatrix4fv(7, 9, false, mats3), "LWJGL3 mat4 short array");
 
         FakeLwjgl2.reset();
         Lwjgl2GlCallbacks cb2 = Lwjgl2GlCallbacks.bindFromClasses(
@@ -1025,6 +1055,230 @@ public final class ShaderGbufferBridgeTest {
         checkEq(1, FakeLwjgl2Ext.blits, "LWJGL2 EXT blit called");
         checkEq(13, FakeLwjgl2.readFbo, "LWJGL2 readFbo restored");
         checkEq(15, FakeLwjgl2.drawFbo, "LWJGL2 drawFbo restored");
+        checkEq(9, cb2.getUniformLocation(14, "marrow_TextureMatrix"), "LWJGL2 getUniformLocation");
+        cb2.uniformMatrix4fv(9, 8, false, mats3);
+        checkEq(9, FakeLwjgl2.lastMatLoc, "LWJGL2 mat4 loc");
+        check(FakeLwjgl2.lastMatBufDirect, "LWJGL2 mat4 FloatBuffer direct");
+        checkEq(128, FakeLwjgl2.lastMatRemaining, "LWJGL2 mat4 remaining 128");
+        checkNear(0.03125f, FakeLwjgl2.lastMat12Slot1, 1.0e-7f, "LWJGL2 mat4 slot1 bias");
+        cb2.uniform1i(21, 77);
+        checkEq(77, FakeLwjgl2.last1i, "LWJGL2 uniform1i");
+        cb2.uniform1f(22, 0.1f);
+        checkNear(0.1f, FakeLwjgl2.last1f, 1.0e-7f, "LWJGL2 uniform1f");
+        cb2.uniform3f(23, 3.0f, 4.0f, 5.0f);
+        checkNear(5.0f, FakeLwjgl2.last3fZ, 1.0e-7f, "LWJGL2 uniform3f");
+        cb2.uniform4f(24, 0.5f, 0.6f, 0.7f, 0.8f);
+        checkNear(0.8f, FakeLwjgl2.last4fW, 1.0e-7f, "LWJGL2 uniform4f");
+        expectIllegalArg(() -> cb2.uniformMatrix4fv(9, 9, false, mats3), "LWJGL2 mat4 short array");
+    }
+
+    private static void testVertexAttrLocationsAndLightmapMatrix() {
+        checkEq(0, ShaderGbufferBridge.ATTR_LOC_POSITION, "ATTR_LOC_POSITION");
+        checkEq(1, ShaderGbufferBridge.ATTR_LOC_UV0, "ATTR_LOC_UV0");
+        checkEq(2, ShaderGbufferBridge.ATTR_LOC_LIGHTMAP, "ATTR_LOC_LIGHTMAP");
+        checkEq(3, ShaderGbufferBridge.ATTR_LOC_COLOR, "ATTR_LOC_COLOR");
+        checkEq(4, ShaderGbufferBridge.ATTR_LOC_NORMAL, "ATTR_LOC_NORMAL");
+        checkEq(5, ShaderGbufferBridge.ATTR_LOC_MC_ENTITY, "ATTR_LOC_MC_ENTITY");
+        checkEq(6, ShaderGbufferBridge.ATTR_LOC_MC_MID_TEX_COORD, "ATTR_LOC_MC_MID_TEX_COORD");
+        checkEq(7, ShaderGbufferBridge.ATTR_LOC_AT_TANGENT, "ATTR_LOC_AT_TANGENT");
+        checkEq(8, ShaderGbufferBridge.ATTR_LOC_AT_MID_BLOCK, "ATTR_LOC_AT_MID_BLOCK");
+        checkEq(9, ShaderGbufferBridge.ATTR_LOC_UV1, "ATTR_LOC_UV1");
+        checkEq(10, ShaderGbufferBridge.ATTR_LOC_FOG_COORD, "ATTR_LOC_FOG_COORD");
+        checkEq(11, ShaderGbufferBridge.ATTR_LOC_COUNT, "ATTR_LOC_COUNT");
+        checkEq(27, ShaderGbufferBridge.STAGE_TABLE_SIZE, "STAGE_TABLE_SIZE == 27");
+        checkEq(8, ShaderGbufferBridge.TEXTURE_MATRIX_COUNT, "TEXTURE_MATRIX_COUNT");
+        checkEq(128, ShaderGbufferBridge.TEXTURE_MATRIX_FLOATS, "TEXTURE_MATRIX_FLOATS");
+
+        float[] lm = new float[16];
+        Arrays.fill(lm, 99.0f);
+        ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(lm, 0);
+        checkNear(1.0f / 256.0f, lm[0], 0.0f, "lm m00");
+        checkNear(1.0f / 256.0f, lm[5], 0.0f, "lm m11");
+        checkNear(1.0f, lm[10], 0.0f, "lm m22");
+        checkNear(0.03125f, lm[12], 0.0f, "lm m03");
+        checkNear(0.03125f, lm[13], 0.0f, "lm m13");
+        checkNear(0.0f, lm[14], 0.0f, "lm m23");
+        checkNear(1.0f, lm[15], 0.0f, "lm m33");
+
+        // Column-major transform of (0, 0, 0, 1) and (240, 240, 0, 1) plus all 16x16 texel centers.
+        float u0 = lm[0] * 0.0f + lm[4] * 0.0f + lm[12];
+        float v0 = lm[1] * 0.0f + lm[5] * 0.0f + lm[13];
+        checkNear(0.03125f, u0, 0.0f, "(0,0) -> u=0.03125");
+        checkNear(0.03125f, v0, 0.0f, "(0,0) -> v=0.03125");
+        float uMax = lm[0] * 240.0f + lm[4] * 240.0f + lm[12];
+        float vMax = lm[1] * 240.0f + lm[5] * 240.0f + lm[13];
+        checkNear(0.96875f, uMax, 0.0f, "(240,240) -> u=0.96875");
+        checkNear(0.96875f, vMax, 0.0f, "(240,240) -> v=0.96875");
+        for (int bx = 0; bx < 16; bx++) {
+            float want = (bx + 0.5f) / 16.0f;
+            float got = lm[0] * (bx * 16.0f) + lm[12];
+            checkNear(want, got, 1.0e-7f, "texel center level " + bx);
+        }
+
+        // Non-zero offset writes exactly [16..31] without touching sentinels.
+        float[] padded = new float[40];
+        Arrays.fill(padded, -7.0f);
+        ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(padded, 16);
+        checkNear(-7.0f, padded[15], 0.0f, "sentinel before");
+        checkNear(0.03125f, padded[28], 0.0f, "padded m03");
+        checkNear(1.0f, padded[31], 0.0f, "padded m33");
+        checkNear(-7.0f, padded[32], 0.0f, "sentinel after");
+
+        expectIllegalArg(() -> ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(null, 0), "null out16");
+        expectIllegalArg(() -> ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(lm, -1), "neg offset");
+        expectIllegalArg(() -> ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(lm, 1), "short out16");
+        expectIllegalArg(() -> ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(lm, Integer.MAX_VALUE), "max offset");
+        expectIllegalArg(() -> ShaderGbufferBridge.computeVanillaLightmapTextureMatrix(new float[15], 0), "len 15");
+
+        // Canonical cutout alphaTestRef helper.
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("gbuffers_terrain_cutout"), 0.0f, "gbuffers_terrain_cutout");
+        checkNear(0.5f, ShaderGbufferBridge.defaultAlphaTestRef("gbuffers_terrain_cutout_mip"), 0.0f, "gbuffers_terrain_cutout_mip");
+        checkNear(0.5f, ShaderGbufferBridge.defaultAlphaTestRef("minecraft:pipeline/cutout_mipped"), 0.0f, "cutout_mipped");
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("RenderType[cutout:composite(x)]"), 0.0f, "RenderType cutout");
+        checkNear(0.1f, ShaderGbufferBridge.defaultAlphaTestRef("entity_cutout_no_cull"), 0.0f, "entity_cutout_no_cull");
+        checkNear(0.0f, ShaderGbufferBridge.defaultAlphaTestRef("solid"), 0.0f, "solid");
+        checkNear(0.0f, ShaderGbufferBridge.defaultAlphaTestRef(null), 0.0f, "null");
+    }
+
+    private static void testGbufferUniformUploadsAndCaching() {
+        FakeGl gl = new FakeGl();
+        gl.setUniformLocation(104, "marrow_TextureMatrix", 1);
+        gl.setUniformLocation(104, "chunkOffset", 2);
+        gl.setUniformLocation(104, "alphaTestRef", 3);
+        gl.setUniformLocation(104, "entityColor", 4);
+        gl.setUniformLocation(104, "entityId", 5);
+        // Program 105 uses array element [0] name and exposes only marrow_TextureMatrix[0] + entityId.
+        gl.setUniformLocation(105, "marrow_TextureMatrix[0]", 10);
+        gl.setUniformLocation(105, "entityId", 11);
+        // Shadow program 50 should not trigger gbuffer uniform uploads on bind.
+        gl.setUniformLocation(50, "marrow_TextureMatrix", 20);
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setShadowFbo(30);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 50);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 104);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES, 105);
+        bridge.setEnabled(true);
+
+        checkEq(-1, bridge.getEntityId(), "default entityId -1");
+        checkNear(0.1f, bridge.getAlphaTestRef(), 0.0f, "default alphaTestRef 0.1");
+
+        bridge.beginFrame();
+        check(bridge.beginShadowPass(), "shadow entered");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_SHADOW_SOLID);
+        checkEq(0, gl.mat4UploadCount, "no marrow_TextureMatrix upload during shadow");
+        bridge.endStage();
+        bridge.endShadowPass();
+
+        // Bind gbuffers_terrain: uploads marrow_TextureMatrix[8], chunkOffset, alphaTestRef, entityColor, entityId.
+        bridge.setChunkOffset(16.0f, 64.0f, -32.0f);
+        bridge.setEntityColor(1.0f, 0.0f, 0.0f, 0.35f);
+        bridge.setEntityId(1001);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(1, gl.mat4UploadCount, "mat4 uploaded once on terrain bind");
+        checkEq(1, gl.lastMat4Loc, "mat4 loc 1");
+        checkEq(8, gl.lastMat4Count, "mat4 count 8");
+        check(!gl.lastMat4Transpose, "mat4 transpose false");
+        checkNearIdentity(Arrays.copyOfRange(gl.lastMat4Data, 0, 16), 0.0f, "slot 0 identity");
+        checkNear(1.0f / 256.0f, gl.lastMat4Data[16], 0.0f, "slot 1 m00");
+        checkNear(0.03125f, gl.lastMat4Data[28], 0.0f, "slot 1 m03");
+        checkNear(0.03125f, gl.lastMat4Data[29], 0.0f, "slot 1 m13");
+        for (int s = 2; s < 8; s++) {
+            checkNearIdentity(Arrays.copyOfRange(gl.lastMat4Data, s * 16, (s + 1) * 16), 0.0f, "slot " + s + " identity");
+        }
+        checkEq(2, gl.lastVec3Loc, "chunkOffset loc");
+        checkNear(16.0f, gl.lastVec3[0], 0.0f, "chunkOffset x");
+        checkNear(64.0f, gl.lastVec3[1], 0.0f, "chunkOffset y");
+        checkNear(-32.0f, gl.lastVec3[2], 0.0f, "chunkOffset z");
+        checkEq(3, gl.lastFloatLoc, "alphaTestRef loc");
+        checkNear(0.1f, gl.lastFloatVal, 0.0f, "alphaTestRef 0.1");
+        checkEq(4, gl.lastVec4Loc, "entityColor loc");
+        checkNear(1.0f, gl.lastVec4[0], 0.0f, "entityColor r");
+        checkNear(0.35f, gl.lastVec4[3], 1.0e-7f, "entityColor a");
+        checkEq(5, gl.lastIntLoc, "entityId loc");
+        checkEq(1001, gl.lastIntVal, "entityId 1001");
+
+        // Live per-draw updates while terrain is active upload immediately with 0 extra lookups.
+        int lookupsAfterFirstBind = gl.uniformLookupCount;
+        checkEq(5, lookupsAfterFirstBind, "5 uniform lookups on first bind of prog 104");
+        bridge.setChunkOffset(Float.NaN, 12.0f, Float.POSITIVE_INFINITY);
+        checkNear(0.0f, gl.lastVec3[0], 0.0f, "NaN chunkOffset x -> 0");
+        checkNear(12.0f, gl.lastVec3[1], 0.0f, "live chunkOffset y");
+        checkNear(0.0f, gl.lastVec3[2], 0.0f, "Inf chunkOffset z -> 0");
+        float[] co = new float[3];
+        bridge.getChunkOffset(co);
+        checkNear(12.0f, co[1], 0.0f, "getChunkOffset y");
+
+        bridge.setAlphaTestRef(0.5f);
+        checkNear(0.5f, gl.lastFloatVal, 0.0f, "live alphaTestRef 0.5");
+        bridge.setEntityColor(0.2f, 0.4f, 0.6f, 0.8f);
+        checkNear(0.6f, gl.lastVec4[2], 1.0e-7f, "live entityColor b");
+        bridge.setEntityId(2026);
+        checkEq(2026, gl.lastIntVal, "live entityId 2026");
+
+        float[] customTex0 = new float[16];
+        ShaderGbufferBridge.setIdentity4x4(customTex0);
+        customTex0[12] = 0.25f;
+        bridge.setTextureMatrix(0, customTex0);
+        checkNear(0.25f, gl.lastMat4Data[12], 0.0f, "live tex0 matrix m03");
+        float[] readBack = new float[16];
+        bridge.getTextureMatrix(0, readBack);
+        checkNear(0.25f, readBack[12], 0.0f, "getTextureMatrix slot 0");
+        bridge.resetTextureMatrices();
+        checkNear(0.0f, gl.lastMat4Data[12], 0.0f, "resetTextureMatrices restores slot 0");
+        checkNear(0.03125f, gl.lastMat4Data[28], 0.0f, "resetTextureMatrices keeps slot 1 lightmap");
+        checkEq(lookupsAfterFirstBind, gl.uniformLookupCount, "0 extra lookups on live updates");
+        bridge.endStage();
+
+        // Per-stage alphaTestRef override and cache hit on re-bind.
+        bridge.setStageAlphaTestRef(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 0.5f);
+        bridge.setAlphaTestRef(0.1f);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkNear(0.5f, gl.lastFloatVal, 0.0f, "stage alphaTestRef override 0.5");
+        checkEq(lookupsAfterFirstBind, gl.uniformLookupCount, "0 extra lookups on re-bind");
+        bridge.endStage();
+        bridge.setStageAlphaTestRef(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, Float.NaN);
+
+        // Unchanged setStagePrograms keeps cache intact; invalidateUniformLocationCache forces re-query.
+        int[] sameProgs = new int[ShaderGbufferBridge.STAGE_TABLE_SIZE];
+        sameProgs[ShaderGbufferBridge.STAGE_SHADOW] = 50;
+        sameProgs[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 104;
+        sameProgs[ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES] = 105;
+        bridge.setStagePrograms(sameProgs);
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkNear(0.1f, gl.lastFloatVal, 0.0f, "cleared stage override falls back to 0.1");
+        checkEq(lookupsAfterFirstBind, gl.uniformLookupCount, "unchanged setStagePrograms keeps cache");
+        bridge.endStage();
+
+        bridge.invalidateUniformLocationCache();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        checkEq(lookupsAfterFirstBind + 5, gl.uniformLookupCount, "invalidate forces re-query");
+        bridge.endStage();
+
+        // Program 105 resolves marrow_TextureMatrix[0] fallback and entityId=2026.
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_ENTITIES);
+        checkEq(10, gl.lastMat4Loc, "prog 105 marrow_TextureMatrix[0] fallback loc");
+        checkEq(11, gl.lastIntLoc, "prog 105 entityId loc");
+        checkEq(2026, gl.lastIntVal, "prog 105 entityId 2026");
+        bridge.endStage();
+        bridge.endFrame();
+
+        // MinimalFakeGl (default no-op GlCallbacks) stays compatible.
+        ShaderGbufferBridge minBridge = new ShaderGbufferBridge(new MinimalFakeGl());
+        minBridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 1);
+        minBridge.setEnabled(true);
+        minBridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        minBridge.setChunkOffset(1.0f, 2.0f, 3.0f);
+        minBridge.setAlphaTestRef(0.5f);
+        minBridge.setEntityColor(1.0f, 0.0f, 0.0f, 1.0f);
+        minBridge.setEntityId(9);
+        minBridge.endStage();
+
+        expectIllegalArg(() -> bridge.setTextureMatrix(-1, customTex0), "slot -1");
+        expectIllegalArg(() -> bridge.setTextureMatrix(8, customTex0), "slot 8");
+        expectIllegalArg(() -> bridge.getTextureMatrix(8, readBack), "get slot 8");
+        expectIllegalArg(() -> bridge.getChunkOffset(new float[2]), "out3 short");
+        expectIllegalArg(() -> bridge.setStageAlphaTestRef(0, 0.5f), "invalid stage alphaTestRef");
     }
 
     private static void testDistinctReadDrawFramebufferRestore() {
@@ -1271,6 +1525,25 @@ public final class ShaderGbufferBridgeTest {
         int throwOnUseProgram = -1;
         int throwOnBindFbo = -1;
         final List<String> log = new ArrayList<String>();
+        final Map<String, Integer> uniformLocations = new HashMap<String, Integer>();
+        int uniformLookupCount;
+        int mat4UploadCount;
+        int lastMat4Loc = -1;
+        int lastMat4Count;
+        boolean lastMat4Transpose;
+        float[] lastMat4Data;
+        int lastIntLoc = -1;
+        int lastIntVal;
+        int lastFloatLoc = -1;
+        float lastFloatVal;
+        int lastVec3Loc = -1;
+        final float[] lastVec3 = new float[3];
+        int lastVec4Loc = -1;
+        final float[] lastVec4 = new float[4];
+
+        void setUniformLocation(int program, String name, int location) {
+            uniformLocations.put(program + ":" + name, Integer.valueOf(location));
+        }
 
         @Override
         public void bindFramebuffer(int target, int framebuffer) {
@@ -1391,6 +1664,57 @@ public final class ShaderGbufferBridgeTest {
             out4[3] = viewportH;
             return true;
         }
+
+        @Override
+        public int getUniformLocation(int program, String name) {
+            totalCalls++;
+            uniformLookupCount++;
+            Integer loc = uniformLocations.get(program + ":" + name);
+            return loc != null ? loc.intValue() : -1;
+        }
+
+        @Override
+        public void uniformMatrix4fv(int location, int count, boolean transpose, float[] matrices) {
+            totalCalls++;
+            mat4UploadCount++;
+            lastMat4Loc = location;
+            lastMat4Count = count;
+            lastMat4Transpose = transpose;
+            lastMat4Data = matrices != null ? matrices.clone() : null;
+        }
+
+        @Override
+        public void uniform1i(int location, int value) {
+            totalCalls++;
+            lastIntLoc = location;
+            lastIntVal = value;
+        }
+
+        @Override
+        public void uniform1f(int location, float value) {
+            totalCalls++;
+            lastFloatLoc = location;
+            lastFloatVal = value;
+        }
+
+        @Override
+        public void uniform3f(int location, float x, float y, float z) {
+            totalCalls++;
+            lastVec3Loc = location;
+            lastVec3[0] = x;
+            lastVec3[1] = y;
+            lastVec3[2] = z;
+        }
+
+        @Override
+        public void uniform4f(int location, float x, float y, float z, float w) {
+            totalCalls++;
+            lastVec4Loc = location;
+            lastVec4[0] = x;
+            lastVec4[1] = y;
+            lastVec4[2] = z;
+            lastVec4[3] = w;
+        }
     }
 
     private static final class MinimalFakeGl implements GlCallbacks {
@@ -1420,11 +1744,21 @@ public final class ShaderGbufferBridgeTest {
         static int boundTex2D;
         static int[] drawBufs;
         static int blits;
+        static int lastMatLoc;
+        static boolean lastMatTranspose;
+        static int lastMatLen;
+        static float lastMat12Slot1;
+        static int last1i;
+        static float last1f;
+        static float last3fY;
+        static float last4fW;
 
         static void reset() {
             readFbo = 0; drawFbo = 0; prog = 0;
             vx = 0; vy = 0; vw = 0; vh = 0;
             activeTex = 0; boundTex2D = 0; drawBufs = null; blits = 0;
+            lastMatLoc = -1; lastMatTranspose = false; lastMatLen = 0; lastMat12Slot1 = 0.0f;
+            last1i = 0; last1f = 0.0f; last3fY = 0.0f; last4fW = 0.0f;
         }
 
         public static void glBindFramebuffer(int target, int fbo) {
@@ -1459,6 +1793,22 @@ public final class ShaderGbufferBridgeTest {
         public static void glGetIntegerv(int pname, int[] out) {
             out[0] = vx; out[1] = vy; out[2] = vw; out[3] = vh;
         }
+
+        public static int glGetUniformLocation(int program, CharSequence name) {
+            return (program == 12 && "marrow_TextureMatrix".contentEquals(name)) ? 7 : -1;
+        }
+
+        public static void glUniformMatrix4fv(int location, boolean transpose, float[] value) {
+            lastMatLoc = location;
+            lastMatTranspose = transpose;
+            lastMatLen = value.length;
+            lastMat12Slot1 = value.length > 28 ? value[28] : 0.0f;
+        }
+
+        public static void glUniform1i(int location, int v0) { last1i = v0; }
+        public static void glUniform1f(int location, float v0) { last1f = v0; }
+        public static void glUniform3f(int location, float x, float y, float z) { last3fY = y; }
+        public static void glUniform4f(int location, float x, float y, float z, float w) { last4fW = w; }
     }
 
     /** Public static fake matching LWJGL 2 GL11/GL13/GL20 signatures. */
@@ -1470,11 +1820,21 @@ public final class ShaderGbufferBridgeTest {
         static int boundTex2D;
         static int lastDrawBuf0;
         static boolean lastIntBufWasDirectAnd16;
+        static int lastMatLoc;
+        static boolean lastMatBufDirect;
+        static int lastMatRemaining;
+        static float lastMat12Slot1;
+        static int last1i;
+        static float last1f;
+        static float last3fZ;
+        static float last4fW;
 
         static void reset() {
             readFbo = 0; drawFbo = 0; prog = 0;
             vx = 0; vy = 0; vw = 0; vh = 0;
             boundTex2D = 0; lastDrawBuf0 = -1; lastIntBufWasDirectAnd16 = false;
+            lastMatLoc = -1; lastMatBufDirect = false; lastMatRemaining = 0; lastMat12Slot1 = 0.0f;
+            last1i = 0; last1f = 0.0f; last3fZ = 0.0f; last4fW = 0.0f;
         }
 
         public static void glDrawBuffers(IntBuffer bufs) { lastDrawBuf0 = bufs.get(bufs.position()); }
@@ -1494,6 +1854,22 @@ public final class ShaderGbufferBridgeTest {
             lastIntBufWasDirectAnd16 = out.isDirect() && out.capacity() >= 16;
             out.put(0, vx); out.put(1, vy); out.put(2, vw); out.put(3, vh);
         }
+
+        public static int glGetUniformLocation(int program, CharSequence name) {
+            return (program == 14 && "marrow_TextureMatrix".contentEquals(name)) ? 9 : -1;
+        }
+
+        public static void glUniformMatrix4(int location, boolean transpose, FloatBuffer matrices) {
+            lastMatLoc = location;
+            lastMatBufDirect = matrices.isDirect();
+            lastMatRemaining = matrices.remaining();
+            lastMat12Slot1 = matrices.remaining() > 28 ? matrices.get(matrices.position() + 28) : 0.0f;
+        }
+
+        public static void glUniform1i(int location, int v0) { last1i = v0; }
+        public static void glUniform1f(int location, float v0) { last1f = v0; }
+        public static void glUniform3f(int location, float x, float y, float z) { last3fZ = z; }
+        public static void glUniform4f(int location, float x, float y, float z, float w) { last4fW = w; }
     }
 
     /** Public static fake matching LWJGL 2 EXT framebuffer signatures. */

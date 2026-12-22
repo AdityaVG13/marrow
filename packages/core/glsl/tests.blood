@@ -805,3 +805,96 @@ test "glsl compile handles bufferFlip gbuffers_line shadow_entities and shadow2D
         assert false
     }
 }
+
+/// Zero-allocation budget probe for `parse_alpha_func`, `parse_flip_bool`, and `parse_colortex_index`.
+@budget(max_heap_allocs: 0)
+priv fn t_props_alpha_flip_tokens_zero_alloc() -> u64 {
+    let acc: u64 = 0u64
+    if parse_alpha_func("false") == .Some(.Off) { acc += 1u64 }
+    if parse_alpha_func("FALSE") == .Some(.Off) { acc += 2u64 }
+    if parse_alpha_func("off") == .Some(.Off) { acc += 4u64 }
+    if parse_alpha_func("GREATER") == .Some(.Greater) { acc += 8u64 }
+    if parse_alpha_func("GL_GEQUAL") == .Some(.Gequal) { acc += 16u64 }
+    if parse_alpha_func("GL_FALSE") is .None { acc += 32u64 }
+    if parse_flip_bool("true") == .Some(true) { acc += 64u64 }
+    if parse_flip_bool("FALSE") == .Some(false) { acc += 128u64 }
+    if parse_flip_bool("maybe") is .None { acc += 256u64 }
+    if parse_colortex_index("colortex2") == .Some(2u8) { acc += 512u64 }
+    if parse_colortex_index("gaux1") == .Some(4u8) { acc += 1024u64 }
+    if parse_colortex_index("colortex99") is .None { acc += 2048u64 }
+    acc
+}
+
+/// Zero-allocation budget probe for `parse_shader_properties` on empty input and `parse_flip_entry` on invalid keys.
+@budget(max_heap_allocs: 0)
+priv fn t_props_empty_and_invalid_flip_zero_alloc() -> u64 {
+    let empty: ShaderProps = parse_shader_properties("")
+    let flips: Vec<FlipOverride> = Vec.new<FlipOverride>()
+    parse_flip_entry("nodot", "false", mut flips)
+    parse_flip_entry("composite.colortex99", "false", mut flips)
+    parse_flip_entry("composite.colortex2", "maybe", mut flips)
+    empty.alpha_tests.len() + empty.flips.len() + empty.extras.len() + flips.len()
+}
+
+test "glsl parse_shader_properties normalizes alphaTest false and bufferFlip" {
+    let pb: std.bytes.Bytes = std.bytes.Bytes.new()
+    pb.push_str("alphaTest.gbuffers_terrain = GREATER 0.5\n")
+    pb.push_str("alphaTest.gbuffers_terrain = false\n")
+    pb.push_str("alphaTest.gbuffers_weather = FALSE 0.25\n")
+    pb.push_str("alphaTest.gbuffers_entities = GREATER 0.1\n")
+    pb.push_str("alphaTest.gbuffers_basic = GL_FALSE\n")
+    pb.push_str("bufferFlip.composite.colortex2 = false\n")
+    pb.push_str("flip.composite.colortex1 = true\n")
+    pb.push_str("bufferFlip.composite1.gaux1 = TRUE\n")
+    pb.push_str("bufferFlip.composite.colortex99 = false\n")
+    pb.push_str("bufferFlip.nodot = false\n")
+    pb.push_str("bufferFlip.composite.colortex3 = maybe\n")
+    let doc: str = bytes_buf_to_str(pb)
+    let props: ShaderProps = parse_shader_properties(doc)
+
+    // alphaTest entries: false normalizes to .Off with reference 0.0 and overwrites earlier rule.
+    assert props.alpha_tests.len() == 3u64
+    assert props.alpha_tests[0u64].pass == "gbuffers_terrain"
+    assert props.alpha_tests[0u64].func == .Off
+    assert t_near(props.alpha_tests[0u64].reference, 0.0f32, 0.0001f32)
+    assert props.alpha_tests[1u64].pass == "gbuffers_weather"
+    assert props.alpha_tests[1u64].func == .Off
+    assert t_near(props.alpha_tests[1u64].reference, 0.0f32, 0.0001f32)
+    assert props.alpha_tests[2u64].pass == "gbuffers_entities"
+    assert props.alpha_tests[2u64].func == .Greater
+    assert t_near(props.alpha_tests[2u64].reference, 0.1f32, 0.0001f32)
+
+    // flip and bufferFlip entries: bufferFlip applied after flip matching parse_shader_properties_env.
+    assert props.flips.len() == 3u64
+    assert props.flips[0u64].pass == "composite" && props.flips[0u64].buffer == 1u8 && props.flips[0u64].flip
+    assert props.flips[1u64].pass == "composite" && props.flips[1u64].buffer == 2u8 && !props.flips[1u64].flip
+    assert props.flips[2u64].pass == "composite1" && props.flips[2u64].buffer == 4u8 && props.flips[2u64].flip
+
+    // Neither alphaTest.* nor bufferFlip.* leaks into extras.
+    assert props.extras.len() == 0u64
+
+    // Exact parity with parse_shader_properties_env when no conditionals are present.
+    let env: Map<str, str> = Map.new<str, str>()
+    match parse_shader_properties_env(doc, env) {
+        .Ok(env_props) => {
+            assert env_props.alpha_tests.len() == props.alpha_tests.len()
+            assert env_props.flips.len() == props.flips.len()
+            assert env_props.extras.len() == 0u64
+            let ai: u64 = 0u64
+            while ai < props.alpha_tests.len() {
+                assert env_props.alpha_tests[ai] == props.alpha_tests[ai]
+                ai += 1u64
+            }
+            let fi: u64 = 0u64
+            while fi < props.flips.len() {
+                assert env_props.flips[fi] == props.flips[fi]
+                fi += 1u64
+            }
+        },
+        .Err(_) => assert false,
+    }
+
+    // Zero-allocation probes.
+    assert t_props_alpha_flip_tokens_zero_alloc() == 4095u64
+    assert t_props_empty_and_invalid_flip_zero_alloc() == 0u64
+}

@@ -64,7 +64,7 @@ pub enum CloudsMode {
 /// Alpha-test comparison function from `alphaTest.<pass>`.
 @derive(Copy, Eq)
 pub enum AlphaFunc {
-    /// Alpha test disabled (`off`).
+    /// Alpha test disabled (`off` or `false`).
     Off,
     /// Never passes (`NEVER`).
     Never,
@@ -145,7 +145,7 @@ pub struct PassBlend {
     pub dst_alpha: u16,
 }
 
-/// Explicit ping-pong flip override from `flip.<pass>.colortexN = true/false`.
+/// Explicit ping-pong flip override from `flip.<pass>.<buf>` or `bufferFlip.<pass>.<buf>`.
 @derive(Eq)
 pub struct FlipOverride {
     /// Pass name (for example `"composite1"`).
@@ -198,7 +198,7 @@ pub struct ShaderProps {
     pub alpha_tests: Vec<PassAlphaTest>,
     /// Blend mode overrides from `blend.<pass>[.colortexN]`.
     pub blends: Vec<PassBlend>,
-    /// Ping-pong flip overrides from `flip.<pass>.colortexN`.
+    /// Ping-pong flip overrides from `flip.<pass>.<buf>` and `bufferFlip.<pass>.<buf>`.
     pub flips: Vec<FlipOverride>,
     /// Buffer sizing overrides from `size.buffer.colortexN`.
     pub buffer_sizes: Vec<BufferSizeSpec>,
@@ -468,7 +468,7 @@ pub fn parse_blend_factor(tok: str) -> Option<u16> {
     }
 }
 
-/// Parses an `AlphaFunc` keyword (with or without `"GL_"` prefix).
+/// Parses an `AlphaFunc` keyword (with or without `"GL_"` prefix), plus `"false"` as `.Off`.
 priv fn parse_alpha_func(tok: str) -> Option<AlphaFunc> {
     let raw: [u8] = std.bytes.trim_ascii(tok)
     let core: [u8] = if raw.len() > 3u64 && ascii_eq_ci(raw[0u64..3u64], "GL_") {
@@ -476,7 +476,7 @@ priv fn parse_alpha_func(tok: str) -> Option<AlphaFunc> {
     } else {
         raw
     }
-    if ascii_eq_ci(core, "OFF") {
+    if ascii_eq_ci(core, "OFF") || ascii_eq_ci(raw, "FALSE") {
         .Some(.Off)
     } else if ascii_eq_ci(core, "NEVER") {
         .Some(.Never)
@@ -731,6 +731,30 @@ priv fn upsert_subscreen(mut subs: Vec<NamedTokens>, name: str, move tokens: Vec
     subs.push(NamedTokens { name: name.clone(), tokens: move tokens })
 }
 
+/// Parses a `flip.` or `bufferFlip.` boolean token (`"true"` or `"false"`, ASCII case-insensitive).
+priv fn parse_flip_bool(val: str) -> Option<bool> {
+    if str_eq_ci(val, "true") {
+        .Some(true)
+    } else if str_eq_ci(val, "false") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parses a `<pass>.<buf>` suffix and boolean value into `flips` (last-write-wins).
+priv fn parse_flip_entry(rest: [u8], val: str, mut flips: Vec<FlipOverride>) {
+    let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '.')
+    if dot > 0u64 && dot + 1u64 < rest.len() {
+        if parse_colortex_index_bytes(rest[dot + 1u64..rest.len()]) is .Some(buf_idx) {
+            if parse_flip_bool(val) is .Some(flip) {
+                let pass: str = raw_to_str(rest[0u64..dot])
+                upsert_flip(mut flips, pass, buf_idx, flip)
+            }
+        }
+    }
+}
+
 /// Inserts or updates a `FlipOverride` keyed by `(pass, buffer)`.
 priv fn upsert_flip(mut flips: Vec<FlipOverride>, pass: str, buffer: u8, flip: bool) {
     let i: u64 = 0u64
@@ -803,6 +827,7 @@ priv fn is_float_size_token(tok: str) -> bool {
 pub fn parse_shader_properties(src: str) -> ShaderProps {
     let props: ShaderProps = ShaderProps.new()
     let entries: Vec<PropEntry> = collect_properties_lines(src)
+    let has_buffer_flip: bool = false
     let i: u64 = 0u64
     while i < entries.len() {
         let key: str = entries[i].key.clone()
@@ -842,7 +867,9 @@ pub fn parse_shader_properties(src: str) -> ShaderProps {
             let toks: Vec<str> = split_ws_tokens(val)
             if toks.len() >= 1u64 {
                 if parse_alpha_func(toks[0u64]) is .Some(func) {
-                    let ref_val: f32 = if toks.len() >= 2u64 {
+                    let ref_val: f32 = if func == .Off {
+                        0.0f32
+                    } else if toks.len() >= 2u64 {
                         match parse_glsl_f32(toks[1u64]) {
                             .Some(rv) => rv,
                             .None => 0.0f32,
@@ -860,18 +887,9 @@ pub fn parse_shader_properties(src: str) -> ShaderProps {
         } else if starts_at(kb, 0u64, "blend.") && kb.len() > 6u64 {
             parse_blend_entry(kb[6u64..kb.len()], val, mut props.blends)
         } else if starts_at(kb, 0u64, "flip.") && kb.len() > 5u64 {
-            let rest: [u8] = kb[5u64..kb.len()]
-            let dot: u64 = std.bytes.find_byte(rest, 0u64, rest.len(), '.')
-            if dot > 0u64 && dot + 1u64 < rest.len() {
-                let pass: str = raw_to_str(rest[0u64..dot])
-                if parse_colortex_index_bytes(rest[dot + 1u64..rest.len()]) is .Some(buf_idx) {
-                    if str_eq_ci(val, "true") {
-                        upsert_flip(mut props.flips, pass, buf_idx, true)
-                    } else if str_eq_ci(val, "false") {
-                        upsert_flip(mut props.flips, pass, buf_idx, false)
-                    }
-                }
-            }
+            parse_flip_entry(kb[5u64..kb.len()], val, mut props.flips)
+        } else if starts_at(kb, 0u64, "bufferFlip.") && kb.len() > 11u64 {
+            has_buffer_flip = true
         } else if starts_at(kb, 0u64, "size.buffer.") && kb.len() > 12u64 {
             if parse_colortex_index_bytes(kb[12u64..kb.len()]) is .Some(buf_idx) {
                 let toks: Vec<str> = split_ws_tokens(val)
@@ -941,6 +959,18 @@ pub fn parse_shader_properties(src: str) -> ShaderProps {
             props.extras.push(PropEntry { key: move key, value: move val })
         }
         i += 1u64
+    }
+    // Apply `bufferFlip.<pass>.<buf>` after `flip.` entries to match
+    // `parse_shader_properties_env` ordering and precedence without leaking into `extras`.
+    if has_buffer_flip {
+        let bi: u64 = 0u64
+        while bi < entries.len() {
+            let bkb: [u8] = entries[bi].key
+            if starts_at(bkb, 0u64, "bufferFlip.") && bkb.len() > 11u64 {
+                parse_flip_entry(bkb[11u64..bkb.len()], entries[bi].value, mut props.flips)
+            }
+            bi += 1u64
+        }
     }
     props
 }
