@@ -521,35 +521,38 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     }
 
     private void setCursorGrab(boolean grab) {
+        if (mc == null) return;
         try {
             Object cur = getObj(fScreen, mc);
             if (!grab) {
-                if (cur == null) {
+                if (cur == null && (fLevel == null || getObj(fLevel, mc) != null)) {
                     if (cursorScreen == null) cursorScreen = buildCursorScreen();
                     if (cursorScreen != null && mSetScreen != null) { mSetScreen.invoke(mc, cursorScreen); return; }
                 }
                 if (glfwReady && winHandle != 0L) mGlfwSetMode.invoke(null, winHandle, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-            } else if (cursorScreen != null && cur == cursorScreen && mSetScreen != null) {
-                mSetScreen.invoke(mc, (Object) null);
-            } else if (cur == null && glfwReady && winHandle != 0L) {
-                mGlfwSetMode.invoke(null, winHandle, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
-            }
+            } else if (cursorScreen != null && cur == cursorScreen && mSetScreen != null) mSetScreen.invoke(mc, (Object) null);
+            else if (cur == null && glfwReady && winHandle != 0L) mGlfwSetMode.invoke(null, winHandle, GLFW_CURSOR, GLFW_CURSOR_DISABLED);
         } catch (Throwable ignored) {}
     }
 
     public static byte[] generateCursorScreen(boolean v121) {
-        ClassDesc cdSup = ClassDesc.ofInternalName(v121 ? "fod" : "net/minecraft/client/gui/screens/Screen");
-        ClassDesc cdSelf = ClassDesc.of("com.marrow.host.MarrowCursorScreen");
-        ClassDesc cdGfx = ClassDesc.ofInternalName(v121 ? "fhz" : "net/minecraft/client/gui/GuiGraphicsExtractor");
+        ClassDesc cdSup = ClassDesc.ofInternalName(v121 ? "fod" : "net/minecraft/client/gui/screens/Screen"), cdSelf = ClassDesc.of("com.marrow.host.MarrowCursorScreen");
+        ClassDesc cdMc = ClassDesc.ofInternalName(v121 ? "fgo" : "net/minecraft/client/Minecraft"), cdGfx = ClassDesc.ofInternalName(v121 ? "fhz" : "net/minecraft/client/gui/GuiGraphicsExtractor");
         MethodTypeDesc ctorD = MethodTypeDesc.of(CD_void, ClassDesc.ofInternalName(v121 ? "wz" : "net/minecraft/network/chat/Component"));
-        MethodTypeDesc bgD = MethodTypeDesc.of(CD_void, cdGfx, CD_int, CD_int, CD_float);
-        MethodTypeDesc blurD = v121 ? MethodTypeDesc.of(CD_void, CD_float) : MethodTypeDesc.of(CD_void, cdGfx);
+        MethodTypeDesc bgD = MethodTypeDesc.of(CD_void, cdGfx, CD_int, CD_int, CD_float), blurD = v121 ? MethodTypeDesc.of(CD_void, CD_float) : MethodTypeDesc.of(CD_void, cdGfx);
+        String closeN = v121 ? "d" : "onClose";
         return ClassFile.of().build(cdSelf, cb -> {
             cb.withSuperclass(cdSup).withFlags(ClassFile.ACC_PUBLIC | ClassFile.ACC_FINAL);
             cb.withMethodBody("<init>", ctorD, ClassFile.ACC_PUBLIC, b -> b.aload(0).aload(1).invokespecial(cdSup, "<init>", ctorD).return_());
             cb.withMethodBody(v121 ? "k" : "isPauseScreen", MethodTypeDesc.of(CD_boolean), ClassFile.ACC_PUBLIC, b -> b.iconst_0().ireturn());
             cb.withMethodBody(v121 ? "b" : "extractBackground", bgD, ClassFile.ACC_PUBLIC, b -> b.return_());
             cb.withMethodBody(v121 ? "a" : "extractBlurredBackground", blurD, ClassFile.ACC_PROTECTED, b -> b.return_());
+            cb.withMethodBody(v121 ? "c" : "repositionElements", MTD_void, ClassFile.ACC_PROTECTED, b -> b.return_());
+            cb.withMethodBody(v121 ? "aI_" : "setInitialFocus", MTD_void, ClassFile.ACC_PROTECTED, b -> b.return_());
+            cb.withMethodBody(closeN, MTD_void, ClassFile.ACC_PUBLIC, b -> {
+                var end = b.newLabel();
+                b.aload(0).getfield(cdSelf, v121 ? "l" : "minecraft", cdMc).ifnull(end).aload(0).invokespecial(cdSup, closeN, MTD_void).labelBinding(end).return_();
+            });
         });
     }
 
@@ -565,14 +568,8 @@ public final class AdapterRegistry implements MarrowBridge.Dispatcher {
     private static Method findMethod(Class<?> c, String n) { try { Method m = c.getMethod(n); m.setAccessible(true); return m; } catch (Throwable ignored) { return null; } }
     private static Method findDeclaredMethod(Class<?> c, String n) { for (Class<?> k = c; k != null; k = k.getSuperclass()) { try { Method m = k.getDeclaredMethod(n); m.setAccessible(true); return m; } catch (NoSuchMethodException ignored) {} } return null; }
     private static Method findMethodF(Class<?> c, String n) { try { Method m = c.getMethod(n, float.class); m.setAccessible(true); return m; } catch (Throwable ignored) { return null; } }
-    private static Method findMethod1(Class<?> c, String n, String p) {
-        for (Method m : c.getMethods()) if (m.getName().equals(n) && m.getParameterCount() == 1 && m.getParameterTypes()[0].getName().equals(p)) { m.setAccessible(true); return m; }
-        return null;
-    }
-    private static Field findField(Class<?> c, String n) {
-        for (Class<?> k = c; k != null; k = k.getSuperclass()) { try { Field f = k.getDeclaredField(n); f.setAccessible(true); return f; } catch (NoSuchFieldException ignored) {} }
-        return null;
-    }
+    private static Method findMethod1(Class<?> c, String n, String p) { for (Method m : c.getMethods()) if (m.getName().equals(n) && m.getParameterCount() == 1 && m.getParameterTypes()[0].getName().equals(p)) { m.setAccessible(true); return m; } return null; }
+    private static Field findField(Class<?> c, String n) { for (Class<?> k = c; k != null; k = k.getSuperclass()) { try { Field f = k.getDeclaredField(n); f.setAccessible(true); return f; } catch (NoSuchFieldException ignored) {} } return null; }
     private static int getInt(Field f, Object o) throws Throwable { return f != null ? f.getInt(o) : 0; }
     private static Object getObj(Field f, Object o) throws Throwable { return (f != null && o != null) ? f.get(o) : null; }
     private static int callInt(Method m, Object o) throws Throwable { return m != null ? (int) m.invoke(o) : 0; }

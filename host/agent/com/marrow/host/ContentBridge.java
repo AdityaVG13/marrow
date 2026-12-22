@@ -301,7 +301,7 @@ public final class ContentBridge {
     }
 
     public void handleCommand(int op, int flags, byte[] p, Object mc, Object srv, boolean is121, long win) {
-        commandsHandled++; lastCmdOp = op;
+        commandsHandled++; lastCmdOp = op; if (p == null) p = new byte[0];
         Object sp = singleplayerServer(mc, is121), server = sp != null ? sp : srv;
         switch (op) {
             case CMD_SET_BLOCK -> {

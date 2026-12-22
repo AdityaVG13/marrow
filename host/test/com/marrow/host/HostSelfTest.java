@@ -46,6 +46,7 @@ public final class HostSelfTest {
             testBytecodeTransformsAndCache(tmp);
             testGeneratedProxiesAndNewHooks();
             testRealDllFfmCriticalFalse();
+            testHostBlockAudit(tmp);
             System.out.println("[HostSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
             try (var s = Files.walk(tmp)) {
@@ -2207,16 +2208,16 @@ public final class HostSelfTest {
             eq(gs.size(), 1, "121 VirtualPack SERVER_DATA");
             check("a".equals(String.valueOf(gc.get(0).getClass().getMethod("pt").invoke(gc.get(0)))), "121 pack type ass.a");
             check("b".equals(String.valueOf(gs.get(0).getClass().getMethod("pt").invoke(gs.get(0)))), "121 pack type ass.b");
-            // Deferred 1.21.1 order: registerContent (freeze) runs before onInit (Minecraft.<init>)
-            geuMap.clear();
+            // Deferred 1.21.1 order: registerContent (freeze) runs before onInit (Minecraft.<init>), preserving vanilla geu.a entries
+            geuMap.clear(); Object vanGlass = new Object(); geuMap.put(vanGlass, cGfh.getField("CUTOUT").get(null));
             byte[] mDef = buildContentMcnt(new String[] { "ember:glass_deferred" }, new int[] { 0 }, new int[] { ClotContentReader.BLK_OPAQUE }, new int[] { 0 }, new int[] { ClotContentReader.RENDER_TRANSLUCENT },
                 new String[0], new int[0], new int[0], new int[0], new int[0], new int[0]);
             ContentBridge cbDef = new ContentBridge(mockClotRuntime(tmp, mDef));
             cbDef.registerContent(true, cl);
-            check(geuMap.isEmpty(), "121 geu.a untouched before client init");
+            check(geuMap.size() == 1 && geuMap.get(vanGlass) == cGfh.getField("CUTOUT").get(null), "121 geu.a untouched before client init");
             cbDef.applyClientRenderLayers(true, cl);
             Object glassDef = reg.getClass().getMethod("a", cAkr).invoke(reg, mAkr.invoke(null, "ember:glass_deferred"));
-            check(geuMap.get(glassDef) == cGfh.getField("TRANS").get(null), "121 deferred applyClientRenderLayers populated geu.a");
+            check(geuMap.get(glassDef) == cGfh.getField("TRANS").get(null) && geuMap.get(vanGlass) == cGfh.getField("CUTOUT").get(null) && geuMap.size() == 2, "121 deferred applyClientRenderLayers preserves vanilla geu.a");
             // Dedicated server (no geu class): graceful no-op
             Map<String, String> srvOnly = new LinkedHashMap<>(s); srvOnly.remove("geu.java"); srvOnly.remove("gfh.java");
             try (var scl = compileStubs(tmp.resolve("w8-121-srv"), srvOnly)) {
@@ -2226,6 +2227,348 @@ public final class HostSelfTest {
                 check(cbSrv.blockRenderLayer(scl.loadClass("lt").getField("e").get(null).getClass().getMethod("a", scl.loadClass("akr")).invoke(scl.loadClass("lt").getField("e").get(null), scl.loadClass("akr").getMethod("c", String.class).invoke(null, "ember:glass_deferred"))) == 2, "121 dedicated server without geu does not throw");
             }
         }
+    }
+
+    private static long mockMmap(long[] last, long ret, long slot, MemorySegment p, long len) { last[0] = slot; last[1] = p.address(); last[2] = len; last[3]++; return ret; }
+    private static int mock2Str(long[] last, int ret, long a0, MemorySegment p1, long l1, MemorySegment p2, long l2) { last[0] = a0; last[1] = p1.address(); last[2] = l1; last[3] = p2.address(); last[4] = l2; last[5]++; return ret; }
+
+    private static void testHostBlockAudit(Path tmp) throws Throwable {
+        // 1. VirtualPack: traversal, empty ns/path, invalid UTF-8, 26.1.2 equipment/, proxy equals/null, reload race
+        Map<Long, byte[]> store = new HashMap<>();
+        byte[] eqJson = "{\"layers\":{\"humanoid\":[{\"texture\":\"ember:ember\"}]}}".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] eqPng = { (byte) 0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4 }, dotOk = { 7 }, leg = { 9 }, sub = { 5 };
+        store.put(xxh64("assets/ember/equipment/ember.json"), eqJson);
+        store.put(xxh64("assets/ember/textures/entity/equipment/humanoid/ember.png"), eqPng);
+        store.put(xxh64("assets/ember/equipment_extra/x.json"), new byte[] { 1 });
+        store.put(xxh64("assets/ember/equipment"), new byte[] { 2 });
+        store.put(xxh64("assets/ember/a..b/c.png"), dotOk);
+        store.put(xxh64("assets/ember/empty.bin"), new byte[0]);
+        store.put(xxh64("ember:empty.bin"), leg);
+        store.put(xxh64("sub/ok.txt"), sub);
+        store.put(xxh64("assets/secret/x.png"), new byte[] { 42 });
+        ByteArrayOutputStream rawIdx = new ByteArrayOutputStream();
+        String[] entries = {
+            "assets/ember/equipment/ember.json", "assets/ember/textures/entity/equipment/humanoid/ember.png",
+            "assets/ember/equipment_extra/x.json", "assets/ember/equipment", "assets/ember/a..b/c.png",
+            "assets/../evil/x.png", "assets/ember/../../secret/x.png", "assets/ember/a\\b.png",
+            "assets/ember//dup.png", "assets/ember/", "assets//nonamespace.png", ":x.png", "ember:",
+            "ember:/lead.png", "assets/a:b/c.png", "pack.mcmeta"
+        };
+        for (String e : entries) { rawIdx.writeBytes(e.getBytes(java.nio.charset.StandardCharsets.UTF_8)); rawIdx.write(0); }
+        rawIdx.writeBytes(new byte[] { 'a','s','s','e','t','s','/', (byte) 0xFF, '/', 'x', 0, 'a','s','s','e','t','s','/','e','m','b','e','r','/', (byte) 0xC2, 0, 'a','s','s','e','t','s','/','e','m','b','e','r','/', (byte) 0xC0, (byte) 0xAF, 0 });
+        byte[] rawIdxBytes = rawIdx.toByteArray();
+        VirtualPack vp = new VirtualPack(store::get, () -> rawIdxBytes, () -> Set.of("", ".", "..", "a/b", "a\\b", "a:b", "a\0b", "\uD800", "extra"));
+        check(vp.namespaces(false).equals(Set.of("extra", "ember")), "vp bad utf8/traversal namespaces filtered: " + vp.namespaces(false));
+        for (String badNs : new String[] { null, "", ".", "..", "a/b", "ember/equipment", "a\\b", "a:b", "a\0b", "\uD800" }) {
+            check(vp.getAssetBytes(false, badNs, "equipment/ember.json") == null, "vp rejects bad ns");
+            check(vp.listPaths(false, badNs, null).isEmpty(), "vp listPaths rejects bad ns");
+        }
+        for (String badP : new String[] { null, "", "/", "/equipment/ember.json", "equipment/", ".", "..", "../secret/x.png", "equipment/../secret/x.png", "equipment/..", "equipment/./ember.json", "equipment//ember.json", "equipment\\ember.json", "equipment/ember.json\0", "equipment/\uD800.json" })
+            check(vp.getAssetBytes(false, "ember", badP) == null, "vp rejects bad path");
+        for (String badPfx : new String[] { "/", "/equipment", "equipment//", ".", "..", "../secret", "equipment/../secret", "equipment\\a", "equipment\0", "equipment/\uD800" })
+            check(vp.listPaths(false, "ember", badPfx).isEmpty(), "vp listPaths rejects bad prefix");
+        check(vp.getRootBytes(null) == null && vp.getRootBytes(new String[0]) == null, "vp root null/empty");
+        for (String badSeg : new String[] { null, "", ".", "..", "a/b", "a\\b", "/pack.mcmeta", "pack.mcmeta\0", "\uD800" })
+            check(vp.getRootBytes(new String[] { badSeg }) == null && vp.getRootBytes(new String[] { "ok", badSeg }) == null, "vp root rejects bad segment");
+        check(Arrays.equals(vp.getRootBytes(new String[] { "sub", "ok.txt" }), sub), "vp root multi-segment ok");
+        check(Arrays.equals(vp.getAssetBytes(false, "ember", "equipment/ember.json"), eqJson), "vp ember equipment json");
+        check(Arrays.equals(vp.getAssetBytes(false, "ember", "textures/entity/equipment/humanoid/ember.png"), eqPng), "vp ember armor png");
+        check(Arrays.equals(vp.getAssetBytes(false, "ember", "a..b/c.png"), dotOk), "vp dot-dot inside filename ok");
+        check(Arrays.equals(vp.getAssetBytes(false, "ember", "empty.bin"), leg), "vp 0-byte falls back to ns:path");
+        check(vp.listPaths(false, "ember", "equipment").equals(List.of("equipment", "equipment/ember.json")), "vp listPaths equipment");
+        check(vp.listPaths(false, "ember", "equipment/").equals(List.of("equipment/ember.json")), "vp listPaths equipment/ excludes exact file & sibling");
+
+        // 26.1.2 PackResources proxy: equipment/ resolution, Object.equals safety, null args, concurrent reload
+        Map<String, String> ps = new LinkedHashMap<>();
+        ps.put("net/minecraft/resources/Identifier.java", "package net.minecraft.resources; public record Identifier(String ns, String p) { public static Identifier fromNamespaceAndPath(String n, String p) { return new Identifier(n, p); } public String getNamespace() { return ns; } public String getPath() { return p; } @Override public String toString() { return ns + ':' + p; } }");
+        ps.put("net/minecraft/server/packs/PackType.java", "package net.minecraft.server.packs; public enum PackType { CLIENT_RESOURCES(\"assets\"), SERVER_DATA(\"data\"); final String d; PackType(String d) { this.d = d; } public String getDirectory() { return d; } }");
+        ps.put("net/minecraft/server/packs/resources/IoSupplier.java", "package net.minecraft.server.packs.resources; public interface IoSupplier<T> { T get() throws java.io.IOException; }");
+        ps.put("net/minecraft/server/packs/PackResources.java", "package net.minecraft.server.packs; import java.io.*; import java.util.*; import java.util.function.BiConsumer; import net.minecraft.resources.Identifier; import net.minecraft.server.packs.resources.IoSupplier; public interface PackResources extends AutoCloseable { interface ResourceOutput extends BiConsumer<Identifier, IoSupplier<InputStream>> {} IoSupplier<InputStream> getRootResource(String... n); IoSupplier<InputStream> getResource(PackType t, Identifier id); void listResources(PackType t, String ns, String pfx, ResourceOutput out); Set<String> getNamespaces(PackType t); Object location(); String packId(); Optional<?> knownPackInfo(); void close(); }");
+        ps.put("net/minecraft/server/packs/repository/RepositorySource.java", "package net.minecraft.server.packs.repository; import java.util.function.Consumer; public interface RepositorySource { void loadPacks(Consumer<Object> out); }");
+        ps.put("net/minecraft/network/chat/Component.java", "package net.minecraft.network.chat; public record Component(String s) { public static Component literal(String s) { return new Component(s); } public static Component empty() { return new Component(\"\"); } }");
+        ps.put("net/minecraft/server/packs/repository/PackSource.java", "package net.minecraft.server.packs.repository; public enum PackSource { BUILT_IN }");
+        ps.put("net/minecraft/server/packs/PackLocationInfo.java", "package net.minecraft.server.packs; import java.util.Optional; import net.minecraft.network.chat.Component; import net.minecraft.server.packs.repository.PackSource; public record PackLocationInfo(String id, Component t, PackSource s, Optional<?> k) {}");
+        ps.put("net/minecraft/server/packs/PackSelectionConfig.java", "package net.minecraft.server.packs; import net.minecraft.server.packs.repository.Pack; public record PackSelectionConfig(boolean r, Pack.Position p, boolean f) {}");
+        ps.put("net/minecraft/server/packs/repository/Pack.java", "package net.minecraft.server.packs.repository; import net.minecraft.server.packs.*; public record Pack(ResourcesSupplier sup) { public enum Position { TOP } public interface ResourcesSupplier { PackResources openPrimary(PackLocationInfo l); } public static Pack readMetaAndCreate(PackLocationInfo l, ResourcesSupplier s, PackType pt, PackSelectionConfig sel) { return new Pack(s); } }");
+        try (var cl = compileStubs(tmp.resolve("audit-vp"), ps)) {
+            Class<?> cPr = cl.loadClass("net.minecraft.server.packs.PackResources"), cPt = cl.loadClass("net.minecraft.server.packs.PackType");
+            Class<?> cId = cl.loadClass("net.minecraft.resources.Identifier"), cIo = cl.loadClass("net.minecraft.server.packs.resources.IoSupplier");
+            Class<?> cOut = cl.loadClass("net.minecraft.server.packs.PackResources$ResourceOutput"), cSrc = cl.loadClass("net.minecraft.server.packs.repository.RepositorySource");
+            Object ptC = cPt.getField("CLIENT_RESOURCES").get(null);
+            Object pr = vp.buildPackResources(cl, false, "loc", "title", ptC);
+            check(pr.equals(pr) && !pr.equals(new Object()), "vp PackResources proxy Object.equals");
+            check(cPr.getMethod("getResource", cPt, cId).invoke(pr, null, null) == null, "vp proxy null getResource");
+            check(((Set<?>) cPr.getMethod("getNamespaces", cPt).invoke(pr, (Object) null)).isEmpty(), "vp proxy null getNamespaces");
+            Map<String, byte[]> gotEq = new LinkedHashMap<>();
+            Object outP = java.lang.reflect.Proxy.newProxyInstance(cl, new Class<?>[] { cOut }, (p0, m0, a0) -> {
+                if ("accept".equals(m0.getName())) try { gotEq.put(a0[0].toString(), ((InputStream) cIo.getMethod("get").invoke(a0[1])).readAllBytes()); } catch (Throwable t) { throw new RuntimeException(t); }
+                return null;
+            });
+            cPr.getMethod("listResources", cPt, String.class, String.class, cOut).invoke(pr, null, "ember", "equipment", outP);
+            cPr.getMethod("listResources", cPt, String.class, String.class, cOut).invoke(pr, ptC, "ember", "equipment", outP);
+            check(Arrays.equals(gotEq.get("ember:equipment/ember.json"), eqJson), "26 proxy lists ember:equipment/ember.json");
+            Object pngIo = cPr.getMethod("getResource", cPt, cId).invoke(pr, ptC, cId.getMethod("fromNamespaceAndPath", String.class, String.class).invoke(null, "ember", "textures/entity/equipment/humanoid/ember.png"));
+            check(pngIo != null && Arrays.equals(((InputStream) cIo.getMethod("get").invoke(pngIo)).readAllBytes(), eqPng), "26 proxy serves ember armor png");
+            // Concurrent reload race + ResourcesSupplier.equals
+            var gen = new java.util.concurrent.atomic.AtomicInteger(0);
+            VirtualPack rvp = new VirtualPack(h -> eqJson, () -> (gen.get() % 2 == 0 ? "assets/a/x.json" : "assets/b/y.json").getBytes(java.nio.charset.StandardCharsets.UTF_8), Set::of);
+            Object[] wrapped = rvp.wrapSources((Object[]) java.lang.reflect.Array.newInstance(cSrc, 0), false);
+            var mLoad = cSrc.getMethod("loadPacks", java.util.function.Consumer.class);
+            List<Object> pks = new ArrayList<>();
+            mLoad.invoke(wrapped[0], (java.util.function.Consumer<Object>) pks::add);
+            Object sup = pks.get(0).getClass().getMethod("sup").invoke(pks.get(0));
+            check(sup.equals(sup) && !sup.equals(new Object()), "vp ResourcesSupplier proxy Object.equals");
+            var stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+            var err = new java.util.concurrent.atomic.AtomicReference<Throwable>();
+            Thread[] readers = new Thread[4];
+            for (int t = 0; t < readers.length; t++) {
+                readers[t] = new Thread(() -> {
+                    try {
+                        while (!stop.get()) {
+                            Set<String> ns = rvp.namespaces(false);
+                            if (ns.size() != 1) throw new AssertionError("torn ns: " + ns);
+                            rvp.listPaths(false, "a", ""); rvp.listPaths(false, "b", "");
+                        }
+                    } catch (Throwable ex) { err.compareAndSet(null, ex); }
+                });
+                readers[t].start();
+            }
+            for (int i = 0; i < 600; i++) { gen.incrementAndGet(); mLoad.invoke(wrapped[0], (java.util.function.Consumer<Object>) o -> {}); }
+            stop.set(true);
+            for (Thread t : readers) t.join();
+            check(err.get() == null, "vp concurrent reload race-free: " + err.get());
+        }
+
+        // 2. NativeRuntime: Arena.global(), CmdRing wrap/corruption, EventRing, slot 0..15 / 0..255, null/0-len slices
+        NativeRuntime rt = new NativeRuntime(tmp, tmp, null, null, false, true);
+        check(rt.frame.scope() == Arena.global().scope() && rt.eventRing.scope() == Arena.global().scope()
+            && rt.cmdRing.scope() == Arena.global().scope() && rt.packetArena.scope() == Arena.global().scope(), "segments in Arena.global()");
+        // Flush-at-tail without CMD_WRAP (r = data-8, w = 16 with follow-up at 0)
+        long tail8 = CMD_DATA_BYTES - 8L, tail16 = CMD_DATA_BYTES - 16L;
+        rt.cmdRing.fill((byte) 0);
+        rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + tail8, (short) CMD_CHAT); rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + tail8 + 2L, (short) 9);
+        rt.cmdRing.set(SHORT_LE, RING_DATA_OFF, (short) CMD_CURSOR); rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + 2L, (short) 1); rt.cmdRing.set(INT_LE, RING_DATA_OFF + 4L, 4);
+        rt.cmdRing.set(LONG_LE, RING_READ_OFF, tail8); rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, 16L);
+        List<String> drained = new ArrayList<>();
+        rt.drainCommands((op, fl, p) -> drained.add(op + ":" + fl + ":" + p.length));
+        check(drained.equals(List.of(CMD_CHAT + ":9:0", CMD_CURSOR + ":1:4")) && rt.cmdRing.get(LONG_LE, RING_READ_OFF) == 16L, "flush-at-tail + follow-up");
+        // Wrap at tail16 with flags=0, payload_len=0
+        drained.clear(); rt.cmdRing.fill((byte) 0);
+        rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + tail16, (short) CMD_WRAP);
+        rt.cmdRing.set(SHORT_LE, RING_DATA_OFF, (short) CMD_CHAT); rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + 2L, (short) 3); rt.cmdRing.set(INT_LE, RING_DATA_OFF + 4L, 10);
+        rt.cmdRing.set(LONG_LE, RING_READ_OFF, tail16); rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, 24L);
+        rt.drainCommands((op, fl, p) -> drained.add(op + ":" + fl + ":" + p.length));
+        check(drained.equals(List.of(CMD_CHAT + ":3:10")) && rt.cmdRing.get(LONG_LE, RING_READ_OFF) == 24L, "CMD_WRAP at tail16");
+        // Corrupt CMD_WRAP cases (flags!=0, len!=0, r==0, unwrapped w>=r) & record crossing w & negative/huge len
+        long[][] badWrap = { { tail16, 24L, 1, 0 }, { tail16, 24L, 0, 8 }, { 0L, 16L, 0, 0 }, { 16L, 32L, 0, 0 } };
+        for (long[] bw : badWrap) {
+            drained.clear(); rt.cmdRing.fill((byte) 0);
+            rt.cmdRing.set(SHORT_LE, RING_DATA_OFF, (short) CMD_CHAT);
+            rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + bw[0], (short) CMD_WRAP);
+            rt.cmdRing.set(SHORT_LE, RING_DATA_OFF + bw[0] + 2L, (short) bw[2]);
+            rt.cmdRing.set(INT_LE, RING_DATA_OFF + bw[0] + 4L, (int) bw[3]);
+            rt.cmdRing.set(LONG_LE, RING_READ_OFF, bw[0]); rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, bw[1]);
+            rt.drainCommands((op, fl, p) -> drained.add("bad"));
+            check(drained.isEmpty() && rt.cmdRing.get(LONG_LE, RING_READ_OFF) == bw[1], "corrupt CMD_WRAP rejected");
+        }
+        for (int badLen : new int[] { 16, -1, Integer.MAX_VALUE }) {
+            drained.clear(); rt.cmdRing.fill((byte) 0);
+            rt.cmdRing.set(SHORT_LE, RING_DATA_OFF, (short) CMD_CHAT); rt.cmdRing.set(INT_LE, RING_DATA_OFF + 4L, badLen);
+            rt.cmdRing.set(LONG_LE, RING_READ_OFF, 0L); rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, 8L);
+            rt.drainCommands((op, fl, p) -> drained.add("bad"));
+            check(drained.isEmpty() && rt.cmdRing.get(LONG_LE, RING_READ_OFF) == 8L, "corrupt cmd len rejected: " + badLen);
+        }
+        // Out-of-range / unaligned cursors leave RING_READ_OFF untouched; null handler leaves untouched
+        long[][] badCur = { { 0L, CMD_DATA_BYTES }, { 0L, -8L }, { CMD_DATA_BYTES, 0L }, { 4L, 16L }, { 0L, 4L } };
+        for (long[] bc : badCur) {
+            drained.clear(); rt.cmdRing.set(LONG_LE, RING_READ_OFF, bc[0]); rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, bc[1]);
+            rt.drainCommands((op, fl, p) -> drained.add("bad"));
+            check(drained.isEmpty() && rt.cmdRing.get(LONG_LE, RING_READ_OFF) == bc[0], "bad cursor untouched");
+        }
+        rt.cmdRing.set(LONG_LE, RING_READ_OFF, 0L); rt.cmdRing.set(LONG_LE, RING_WRITE_OFF, 8L);
+        rt.drainCommands(null);
+        eq(rt.cmdRing.get(LONG_LE, RING_READ_OFF), 0L, "null handler does not consume");
+        // EventRing corrupt r > w and full ring
+        rt.eventRing.set(LONG_LE, RING_WRITE_OFF, 5L); rt.eventRing.set(LONG_LE, RING_READ_OFF, 6L);
+        check(!rt.pushEvent(EV_KEY, 0, 1, 1, 0), "pushEvent rejects r > w");
+        rt.eventRing.set(LONG_LE, RING_WRITE_OFF, EVENT_CAP + 3L); rt.eventRing.set(LONG_LE, RING_READ_OFF, 3L);
+        check(!rt.pushEvent(EV_KEY, 0, 1, 1, 0), "pushEvent rejects full ring");
+        // Mock FFM handles for slot bounds & null/0-len slices
+        NativeRuntime mrt = mockClotRuntime(tmp, new byte[] { 1, 2, 3 });
+        var fClot = NativeRuntime.class.getDeclaredField("clotLoaded"); fClot.setAccessible(true); fClot.setBoolean(mrt, false);
+        long[] mLast = new long[4], rLast = new long[6], cLast = new long[6];
+        var lk = java.lang.invoke.MethodHandles.lookup();
+        var fMmap = NativeRuntime.class.getDeclaredField("fnMmap"); fMmap.setAccessible(true);
+        fMmap.set(mrt, java.lang.invoke.MethodHandles.insertArguments(lk.findStatic(HostSelfTest.class, "mockMmap", java.lang.invoke.MethodType.methodType(long.class, long[].class, long.class, long.class, MemorySegment.class, long.class)), 0, mLast, 128L));
+        var fRel = NativeRuntime.class.getDeclaredField("fnReload"); fRel.setAccessible(true);
+        fRel.set(mrt, java.lang.invoke.MethodHandles.insertArguments(lk.findStatic(HostSelfTest.class, "mock2Str", java.lang.invoke.MethodType.methodType(int.class, long[].class, int.class, long.class, MemorySegment.class, long.class, MemorySegment.class, long.class)), 0, rLast, 0));
+        var fCfg = NativeRuntime.class.getDeclaredField("fnSetCfg"); fCfg.setAccessible(true);
+        fCfg.set(mrt, java.lang.invoke.MethodHandles.insertArguments(lk.findStatic(HostSelfTest.class, "mock2Str", java.lang.invoke.MethodType.methodType(int.class, long[].class, int.class, long.class, MemorySegment.class, long.class, MemorySegment.class, long.class)), 0, cLast, 0));
+        check(mrt.mmapClot(-1, "a") == -1L && mrt.mmapClot(16, "a") == -1L && mrt.mmapClot(Long.MIN_VALUE, "a") == -1L && mrt.mmapClot(Long.MAX_VALUE, "a") == -1L && mrt.mmapClot(0, null) == -1L && mrt.mmapClot(0, "") == -1L, "mmapClot rejects oob/null/empty");
+        eq(mLast[3], 0L, "mmapClot did not invoke native on invalid args");
+        check(mrt.mmapClot(0, "a.clot") == 128L && mrt.hasClot() && mrt.mmapClot(15, "b.clot") == 128L && mLast[0] == 15L && mLast[3] == 2L, "mmapClot accepts 0..15 and sets clotLoaded");
+        check(mrt.reloadMod(-1, "m.dll", null) == -1 && mrt.reloadMod(256, "m.dll", null) == -1 && mrt.reloadMod(0, null, null) == -1 && mrt.reloadMod(0, "", "") == -1 && rLast[5] == 0L, "reloadMod rejects oob/null/empty dll");
+        check(mrt.reloadMod(255, "m.dll", null) == 0 && rLast[0] == 255L && rLast[3] == 0L && rLast[4] == 0L, "reloadMod null shadowDir passes (NULL,0)");
+        check(mrt.reloadMod(0, "m.dll", "") == 0 && rLast[3] == 0L && rLast[4] == 0L, "reloadMod empty shadowDir passes (NULL,0)");
+        check(mrt.setConfig(0, null, "v") == -1 && mrt.setConfig(0, "", "v") == -1 && cLast[5] == 0L, "setConfig rejects null/empty key");
+        check(mrt.setConfig(0, "k", null) == 0 && cLast[3] == 0L && cLast[4] == 0L && mrt.setConfig(0, "k", "") == 0 && cLast[3] == 0L && cLast[4] == 0L, "setConfig null/empty val passes (NULL,0)");
+        check(mrt.queryBytes(QUERY_CLOT_SECTION, -1) == null && mrt.queryBytes(QUERY_CLOT_SECTION, 16) == null, "queryBytes rejects section oob");
+
+        // 3. MarrowCursorScreen Escape/resize/null-mc, AdapterRegistry null-mc/null-level, fog finite/alpha, hotbar bounds
+        Map<String, String> cs26 = new LinkedHashMap<>();
+        cs26.put("net/minecraft/network/chat/Component.java", "package net.minecraft.network.chat; public record Component(String s) { public static Component empty() { return new Component(\"\"); } }");
+        cs26.put("net/minecraft/client/gui/GuiGraphicsExtractor.java", "package net.minecraft.client.gui; public class GuiGraphicsExtractor {}");
+        cs26.put("net/minecraft/client/Minecraft.java", "package net.minecraft.client; import net.minecraft.client.gui.screens.Screen; public class Minecraft { public Screen screen; public int setCalls; public Object level; public void setScreen(Screen s) { screen = s; setCalls++; } public String getLastInputType() { throw new AssertionError(\"should not touch\"); } }");
+        cs26.put("net/minecraft/client/gui/screens/Screen.java", "package net.minecraft.client.gui.screens; import net.minecraft.client.Minecraft; import net.minecraft.client.gui.GuiGraphicsExtractor; import net.minecraft.network.chat.Component; public class Screen { public static Minecraft nextMc; protected final Minecraft minecraft = nextMc; public int width, height; public Screen(Component c) {} public boolean isPauseScreen() { return true; } public boolean shouldCloseOnEsc() { return true; } public void onClose() { minecraft.setScreen(null); } public boolean esc() { if (shouldCloseOnEsc()) { onClose(); return true; } return false; } protected void setInitialFocus() { minecraft.getLastInputType(); } protected void repositionElements() { setInitialFocus(); } public void init(int w, int h) { width = w; height = h; setInitialFocus(); } public void resize(int w, int h) { width = w; height = h; repositionElements(); } public void extractBackground(GuiGraphicsExtractor g, int a, int b, float c) {} protected void extractBlurredBackground(GuiGraphicsExtractor g) {} }");
+        try (var cl = compileStubs(tmp.resolve("audit-cs26"), cs26)) {
+            byte[] b26 = AdapterRegistry.generateCursorScreen(false);
+            Class<?> cCur = new ClassLoader(cl) { Class<?> d() { return defineClass("com.marrow.host.MarrowCursorScreen", b26, 0, b26.length); } }.d();
+            Class<?> cMc = cl.loadClass("net.minecraft.client.Minecraft"), cScr = cl.loadClass("net.minecraft.client.gui.screens.Screen"), cCmp = cl.loadClass("net.minecraft.network.chat.Component");
+            cScr.getField("nextMc").set(null, null);
+            Object sNull = cCur.getConstructor(cCmp).newInstance(cCmp.getMethod("empty").invoke(null));
+            cScr.getMethod("init", int.class, int.class).invoke(sNull, 320, 240);
+            cScr.getMethod("resize", int.class, int.class).invoke(sNull, 640, 480);
+            check(cScr.getField("width").getInt(sNull) == 640 && cScr.getField("height").getInt(sNull) == 480, "26 CursorScreen resize updates dims safely");
+            cScr.getMethod("esc").invoke(sNull); // must not NPE when minecraft == null
+            Object mc = cMc.getConstructor().newInstance();
+            cScr.getField("nextMc").set(null, mc);
+            Object sLive = cCur.getConstructor(cCmp).newInstance(cCmp.getMethod("empty").invoke(null));
+            cMc.getField("screen").set(mc, sLive);
+            cScr.getMethod("esc").invoke(sLive);
+            check(cMc.getField("screen").get(mc) == null && cMc.getField("setCalls").getInt(mc) == 1, "26 CursorScreen esc closes when minecraft != null");
+            // AdapterRegistry cursor safety: null mc, null level, vanilla screen, both flags
+            AdapterRegistry arNull = new AdapterRegistry(rt);
+            arNull.applyOut(OUT_UNGRAB_CURSOR | OUT_SET_ANGLES); arNull.applyOut(OUT_GRAB_CURSOR);
+            AdapterRegistry ar = new AdapterRegistry(rt); ar.onInit(mc, MC_26_1_2);
+            ar.applyOut(OUT_UNGRAB_CURSOR);
+            check(cMc.getField("screen").get(mc) == null, "OUT_UNGRAB_CURSOR skips cursorScreen when level == null");
+            cMc.getField("level").set(mc, new Object());
+            Object van = cScr.getConstructor(cCmp).newInstance(cCmp.getMethod("empty").invoke(null));
+            cMc.getField("screen").set(mc, van);
+            ar.applyOut(OUT_UNGRAB_CURSOR); ar.applyOut(OUT_GRAB_CURSOR);
+            check(cMc.getField("screen").get(mc) == van, "cursor flags preserve vanilla screen");
+            cMc.getField("screen").set(mc, null);
+            ar.applyOut(OUT_UNGRAB_CURSOR | OUT_GRAB_CURSOR);
+            check(cMc.getField("screen").get(mc) != null, "OUT_UNGRAB_CURSOR wins over OUT_GRAB_CURSOR");
+            ar.applyOut(OUT_GRAB_CURSOR);
+            check(cMc.getField("screen").get(mc) == null, "OUT_GRAB_CURSOR closes cursorScreen");
+            // OUT_SET_ANGLES finite + clamp
+            rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH, 10f); rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH + 4L, -150f);
+            ar.applyOut(OUT_SET_ANGLES);
+            check(ar.lastBotYaw == 10f && ar.lastBotPitch == -90f, "OUT_SET_ANGLES clamps -150 to -90");
+            rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH, Float.POSITIVE_INFINITY);
+            ar.applyOut(OUT_SET_ANGLES);
+            rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH, 20f); rt.frame.set(FLOAT_LE, OFF_OUT_FREECAM_YAW_PITCH + 4L, Float.NEGATIVE_INFINITY);
+            ar.applyOut(OUT_SET_ANGLES);
+            check(ar.lastBotYaw == 10f && ar.lastBotPitch == -90f, "OUT_SET_ANGLES ignores +/-Inf");
+        }
+        Map<String, String> cs121 = new LinkedHashMap<>();
+        cs121.put("wz.java", "public record wz(String s) { public static wz i() { return new wz(\"\"); } }");
+        cs121.put("fhz.java", "public class fhz {}");
+        cs121.put("fgo.java", "public class fgo { public fod y; public int calls; public void a(fod s) { y = s; calls++; } public String aU() { throw new AssertionError(\"should not touch\"); } }");
+        cs121.put("fod.java", "public class fod { protected fgo l; public int m, n; public fod(wz c) {} public boolean k() { return true; } public boolean aJ_() { return true; } public void d() { l.a(null); } public boolean a(int key, int sc, int md) { if (key == 256 && aJ_()) { d(); return true; } return false; } protected void aI_() { l.aU(); } protected void c() { aI_(); } public void b(fgo mc, int w, int h) { l = mc; m = w; n = h; aI_(); } public void a(fgo mc, int w, int h) { m = w; n = h; c(); } public void b(fhz g, int a, int b, float c) {} protected void a(float f) {} }");
+        try (var cl = compileStubs(tmp.resolve("audit-cs121"), cs121)) {
+            byte[] b121 = AdapterRegistry.generateCursorScreen(true);
+            Class<?> cCur = new ClassLoader(cl) { Class<?> d() { return defineClass("com.marrow.host.MarrowCursorScreen", b121, 0, b121.length); } }.d();
+            Class<?> cFgo = cl.loadClass("fgo"), cFod = cl.loadClass("fod"), cWz = cl.loadClass("wz");
+            Object scr = cCur.getConstructor(cWz).newInstance(cWz.getMethod("i").invoke(null));
+            cFod.getMethod("a", cFgo, int.class, int.class).invoke(scr, null, 800, 600);
+            cFod.getMethod("a", int.class, int.class, int.class).invoke(scr, 256, 0, 0); // null l safe
+            check(cFod.getField("m").getInt(scr) == 800 && cFod.getField("n").getInt(scr) == 600, "121 CursorScreen resize safe with null l");
+            Object fgo = cFgo.getConstructor().newInstance();
+            cFod.getMethod("b", cFgo, int.class, int.class).invoke(scr, fgo, 800, 600);
+            cFgo.getField("y").set(fgo, scr);
+            cFod.getMethod("a", int.class, int.class, int.class).invoke(scr, 256, 0, 0);
+            check(cFgo.getField("y").get(fgo) == null && cFgo.getField("calls").getInt(fgo) == 1, "121 CursorScreen esc closes when l != null");
+        }
+        // Fog finite/alpha
+        for (float nf : new float[] { Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY }) {
+            check(Math.abs(MarrowBridge.blendFog(nf, 0x8F2D1AFF, 24) - 0x8F / 255f) < 1e-6f, "blendFog full alpha overrides non-finite");
+            check(Float.isFinite(MarrowBridge.blendFog(nf, 0xFF000080, 24)), "blendFog half alpha finite on non-finite");
+            check(MarrowBridge.blendFog(nf, 0xFF000000, 24) == 0f, "blendFog zero alpha finite on non-finite");
+        }
+        check(Math.abs(MarrowBridge.blendFog(0.2f, 0xFF000000, 24) - 0.2f) < 1e-6f, "blendFog zero alpha preserves finite base");
+        // CMD_SELECT_HOTBAR bounds + null payload
+        ContentBridge hcb = new ContentBridge(rt);
+        hcb.handleCommand(CMD_SELECT_HOTBAR, 4, null, null, null, false, 0L); eq(hcb.lastHotbarSlot, 4, "hotbar null payload uses flags");
+        hcb.handleCommand(CMD_SELECT_HOTBAR, 0, new byte[0], null, null, false, 0L); eq(hcb.lastHotbarSlot, 0, "hotbar 0 ok");
+        hcb.handleCommand(CMD_SELECT_HOTBAR, 8, new byte[0], null, null, false, 0L); eq(hcb.lastHotbarSlot, 8, "hotbar 8 ok");
+        for (int bad : new int[] { -1, 9, Integer.MIN_VALUE, Integer.MAX_VALUE })
+            hcb.handleCommand(CMD_SELECT_HOTBAR, 0, java.nio.ByteBuffer.allocate(4).order(java.nio.ByteOrder.LITTLE_ENDIAN).putInt(bad).array(), null, null, false, 0L);
+        hcb.handleCommand(CMD_SELECT_HOTBAR, 9, new byte[0], null, null, false, 0L);
+        hcb.handleCommand(CMD_SELECT_HOTBAR, 0, new byte[] { (byte) 0xFF }, null, null, false, 0L);
+        eq(hcb.lastHotbarSlot, 8, "hotbar out-of-range values ignored");
+        check(!ContentBridge.selectHotbar(null, 0, false) && !ContentBridge.selectHotbar(new Object(), -1, false) && !ContentBridge.selectHotbar(new Object(), 9, true), "selectHotbar bounds/null");
+
+        // 4. MarrowAgent: SectionCompiler non-MarrowProxyBlock zero overhead/regression + ClassFile.verify rejection
+        Map<String, String> scs = new LinkedHashMap<>();
+        scs.put("net/minecraft/core/SectionPos.java", "package net.minecraft.core; public class SectionPos {}");
+        scs.put("net/minecraft/core/BlockPos.java", "package net.minecraft.core; public class BlockPos {}");
+        scs.put("com/mojang/blaze3d/vertex/VertexSorting.java", "package com.mojang.blaze3d.vertex; public class VertexSorting {}");
+        scs.put("com/mojang/blaze3d/vertex/QuadInstance.java", "package com.mojang.blaze3d.vertex; public class QuadInstance {}");
+        scs.put("net/minecraft/client/renderer/SectionBufferBuilderPack.java", "package net.minecraft.client.renderer; public class SectionBufferBuilderPack {}");
+        scs.put("net/minecraft/client/renderer/chunk/ChunkSectionLayer.java", "package net.minecraft.client.renderer.chunk; public enum ChunkSectionLayer { SOLID, CUTOUT, TRANSLUCENT }");
+        scs.put("net/minecraft/world/level/block/Block.java", "package net.minecraft.world.level.block; import net.minecraft.client.renderer.chunk.ChunkSectionLayer; public class Block { public final ChunkSectionLayer q; public final boolean fail; public Block(ChunkSectionLayer q, boolean f) { this.q = q; this.fail = f; } }");
+        scs.put("net/minecraft/world/level/block/state/BlockState.java", "package net.minecraft.world.level.block.state; import net.minecraft.world.level.block.Block; public class BlockState { public final Block b; public BlockState(Block b) { this.b = b; } public Block getBlock() { return b; } }");
+        scs.put("net/minecraft/client/resources/model/geometry/BakedQuad.java", "package net.minecraft.client.resources.model.geometry; import net.minecraft.client.renderer.chunk.ChunkSectionLayer; public record BakedQuad(MaterialInfo materialInfo) { public record MaterialInfo(ChunkSectionLayer layer) {} }");
+        scs.put("net/minecraft/world/level/BlockAndTintGetter.java", "package net.minecraft.world.level; public interface BlockAndTintGetter {}");
+        scs.put("net/minecraft/client/renderer/chunk/RenderSectionRegion.java", "package net.minecraft.client.renderer.chunk; import net.minecraft.world.level.BlockAndTintGetter; import net.minecraft.world.level.block.state.BlockState; public record RenderSectionRegion(BlockState[] states) implements BlockAndTintGetter {}");
+        scs.put("net/minecraft/client/renderer/block/dispatch/BlockStateModel.java", "package net.minecraft.client.renderer.block.dispatch; public class BlockStateModel {}");
+        scs.put("net/minecraft/client/renderer/block/BlockQuadOutput.java", "package net.minecraft.client.renderer.block; import com.mojang.blaze3d.vertex.QuadInstance; import net.minecraft.client.resources.model.geometry.BakedQuad; public interface BlockQuadOutput { void put(float x, float y, float z, BakedQuad q, QuadInstance qi); }");
+        scs.put("net/minecraft/CrashReport.java", "package net.minecraft; public class CrashReport { public static CrashReport forThrowable(Throwable t, String s) { return new CrashReport(); } }");
+        scs.put("net/minecraft/client/renderer/block/ModelBlockRenderer.java", "package net.minecraft.client.renderer.block; import net.minecraft.client.renderer.block.dispatch.BlockStateModel; import net.minecraft.client.resources.model.geometry.BakedQuad; import net.minecraft.core.BlockPos; import net.minecraft.world.level.BlockAndTintGetter; import net.minecraft.world.level.block.state.BlockState; public class ModelBlockRenderer { public static boolean forceOpaque(boolean c, BlockState s) { return false; } public void tesselateBlock(BlockQuadOutput o, float x, float y, float z, BlockAndTintGetter r, BlockPos p, BlockState s, BlockStateModel m, long seed) { if (s.b.fail) throw new RuntimeException(\"boom\"); o.put(0,0,0,new BakedQuad(new BakedQuad.MaterialInfo(s.b.q)),null); } }");
+        scs.put("net/minecraft/client/renderer/chunk/SectionCompiler.java", "package net.minecraft.client.renderer.chunk; import java.util.*; import com.mojang.blaze3d.vertex.*; import net.minecraft.CrashReport; import net.minecraft.client.renderer.SectionBufferBuilderPack; import net.minecraft.client.renderer.block.*; import net.minecraft.client.resources.model.geometry.BakedQuad; import net.minecraft.core.*; import net.minecraft.world.level.block.state.BlockState; public class SectionCompiler { public static class Results { public final List<ChunkSectionLayer> seen = new ArrayList<>(); } private Results cur; public Results compile(SectionPos sp, RenderSectionRegion r, VertexSorting vs, SectionBufferBuilderPack pk) { cur = new Results(); var mbr = new ModelBlockRenderer(); BlockQuadOutput o = (x,y,z,q,qi) -> lambda$compile$0(null,pk,x,y,z,q,qi); for (BlockState st : r.states()) { try { ModelBlockRenderer.forceOpaque(true, st); mbr.tesselateBlock(o,0,0,0,r,null,st,null,0L); } catch (Throwable t) { CrashReport.forThrowable(t, \"x\"); throw new RuntimeException(t); } } return cur; } private void lambda$compile$0(Map<?,?> m, SectionBufferBuilderPack pk, float x, float y, float z, BakedQuad q, QuadInstance qi) { cur.seen.add(q.materialInfo().layer()); } }");
+        var prevDisp = MarrowBridge.dispatcher; boolean prevHas = MarrowBridge.hasRenderLayers;
+        try (var cl = compileStubs(tmp.resolve("audit-sc"), scs)) {
+            byte[] raw = Files.readAllBytes(tmp.resolve("audit-sc/net/minecraft/client/renderer/chunk/SectionCompiler.class"));
+            byte[] tx = new MarrowAgent.Transformer(null, null, null, false).transform(null, cl, "net/minecraft/client/renderer/chunk/SectionCompiler", null, null, raw);
+            check(tx != null, "audit SectionCompiler transformed");
+            Class<?> cSc = new ClassLoader(cl) { Class<?> d() { return defineClass("net.minecraft.client.renderer.chunk.SectionCompiler", tx, 0, tx.length); } }.d();
+            Class<?> cBlk = cl.loadClass("net.minecraft.world.level.block.Block"), cBs = cl.loadClass("net.minecraft.world.level.block.state.BlockState");
+            Class<?> cCsl = cl.loadClass("net.minecraft.client.renderer.chunk.ChunkSectionLayer"), cRsr = cl.loadClass("net.minecraft.client.renderer.chunk.RenderSectionRegion");
+            Object lS = cCsl.getField("SOLID").get(null), lC = cCsl.getField("CUTOUT").get(null), lT = cCsl.getField("TRANSLUCENT").get(null);
+            Object vS = cBlk.getConstructor(cCsl, boolean.class).newInstance(lS, false), vC = cBlk.getConstructor(cCsl, boolean.class).newInstance(lC, false), vT = cBlk.getConstructor(cCsl, boolean.class).newInstance(lT, false);
+            Object mC = cBlk.getConstructor(cCsl, boolean.class).newInstance(lS, false), mT = cBlk.getConstructor(cCsl, boolean.class).newInstance(lS, false), mFail = cBlk.getConstructor(cCsl, boolean.class).newInstance(lS, true);
+            int[] lookups = { 0 };
+            MarrowBridge.dispatcher = new MarrowBridge.Dispatcher() {
+                @Override public int onHook(long b) { return 0; }
+                @Override public void onInit(Object m, int t) {} @Override public void onTick(Object m, int t) {} @Override public void onShutdown(Object m) {}
+                @Override public void onResize(Object g, int w, int h) {} @Override public void onFrameBegin(Object m) {} @Override public void onFrameEnd(Object m) {}
+                @Override public void onWorldPost(Object g, Object mv, Object p, int t) {} @Override public void onHud(Object g, float pt, int t) {}
+                @Override public void onServerTick(Object sv) {} @Override public void onPlayerJoin(Object p) {} @Override public void onPlayerLeave(Object p) {} @Override public void onNetC2S(Object p) {}
+                @Override public int getBlockRenderLayer(Object b) { lookups[0]++; return b == mC ? 1 : (b == mT || b == mFail ? 2 : 0); }
+            };
+            Object sc = cSc.getConstructor().newInstance();
+            var mComp = cSc.getMethod("compile", cl.loadClass("net.minecraft.core.SectionPos"), cRsr, cl.loadClass("com.mojang.blaze3d.vertex.VertexSorting"), cl.loadClass("net/minecraft/client/renderer/SectionBufferBuilderPack".replace('/', '.')));
+            java.util.function.Function<Object[], Object> run = blks -> {
+                try {
+                    Object arr = java.lang.reflect.Array.newInstance(cBs, blks.length);
+                    for (int i = 0; i < blks.length; i++) java.lang.reflect.Array.set(arr, i, cBs.getConstructor(cBlk).newInstance(blks[i]));
+                    Object r = mComp.invoke(sc, null, cRsr.getConstructor(arr.getClass()).newInstance(arr), null, null); return r.getClass().getField("seen").get(r);
+                } catch (Throwable t) { throw new RuntimeException(t); }
+            };
+            MarrowBridge.hasRenderLayers = false; lookups[0] = 0;
+            check("[SOLID, CUTOUT, TRANSLUCENT]".equals(String.valueOf(run.apply(new Object[] { vS, vC, vT }))), "vanilla layers preserved when hasRenderLayers=false");
+            eq(lookups[0], 0, "zero getBlockRenderLayer calls when hasRenderLayers=false");
+            MarrowBridge.hasRenderLayers = true;
+            check("[CUTOUT, SOLID, CUTOUT, TRANSLUCENT, TRANSLUCENT, SOLID]".equals(String.valueOf(run.apply(new Object[] { mC, vS, vC, vT, mT, vS }))), "interleaved vanilla layers untouched");
+            try { run.apply(new Object[] { mFail }); check(false, "expected boom"); } catch (RuntimeException expected) { passed++; }
+            check("[SOLID]".equals(String.valueOf(run.apply(new Object[] { vS }))), "vanilla block after throw keeps SOLID");
+        } finally { MarrowBridge.dispatcher = prevDisp; MarrowBridge.hasRenderLayers = prevHas; }
+        // ClassFile.verify rejects broken transformed bytecode & skips class-cache write
+        Path badCache = tmp.resolve("bad-cache");
+        MarrowAgent.Transformer badTr = new MarrowAgent.Transformer(null, null, badCache, false);
+        ClassDesc cdBad = ClassDesc.ofInternalName("net/minecraft/client/renderer/chunk/SectionCompiler");
+        ClassDesc cdMi = ClassDesc.ofInternalName("net/minecraft/client/resources/model/geometry/BakedQuad$MaterialInfo");
+        ClassDesc cdCsl = ClassDesc.ofInternalName("net/minecraft/client/renderer/chunk/ChunkSectionLayer");
+        byte[] badSc = ClassFile.of().build(cdBad, cb -> {
+            cb.withFlags(ClassFile.ACC_PUBLIC);
+            cb.withMethodBody("sink", MethodTypeDesc.of(CD_void, cdCsl), ClassFile.ACC_PRIVATE | ClassFile.ACC_STATIC, CodeBuilder::return_);
+            cb.withMethodBody("lambda$compile$0", MethodTypeDesc.ofDescriptor("(Ljava/util/Map;Lnet/minecraft/client/renderer/SectionBufferBuilderPack;FFFLnet/minecraft/client/resources/model/geometry/BakedQuad;Lcom/mojang/blaze3d/vertex/QuadInstance;)V"),
+                ClassFile.ACC_PRIVATE, b -> b.aconst_null().invokevirtual(cdMi, "layer", MethodTypeDesc.of(CD_String)).invokestatic(cdBad, "sink", MethodTypeDesc.of(CD_void, cdCsl)).return_());
+        });
+        check(badTr.transform(null, null, "net/minecraft/client/renderer/chunk/SectionCompiler", null, null, badSc) == null, "ClassFile.verify rejects invalid transform");
+        check(!Files.exists(badCache), "rejected transform not written to class-cache");
     }
 
     private static boolean keyDown(Object opt, String field) throws Throwable {

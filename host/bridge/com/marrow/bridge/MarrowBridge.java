@@ -125,6 +125,6 @@ public final class MarrowBridge {
     public static void clearActiveRenderLayer(int layer) { if (layer != 0) activeRenderLayer.get()[0] = 0; }
     public static int activeRenderLayer() { return hasRenderLayers ? activeRenderLayer.get()[0] : 0; }
     public static void setFogOverride(int rgba) { fogOverrideRgba = rgba; }
-    public static float blendFog(float base, int rgba, int shift) { float a = (rgba & 0xFF) / 255f; return base * (1f - a) + (((rgba >>> shift) & 0xFF) / 255f) * a; }
+    public static float blendFog(float base, int rgba, int shift) { float a = (rgba & 0xFF) / 255f; return (Float.isFinite(base) ? base : 0f) * (1f - a) + (((rgba >>> shift) & 0xFF) / 255f) * a; }
     private static void logOnce(Throwable t) { if (!errorLogged) { errorLogged = true; System.err.println("[Marrow] hook error: " + t); } }
 }

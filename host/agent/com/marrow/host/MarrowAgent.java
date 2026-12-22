@@ -68,8 +68,7 @@ public final class MarrowAgent {
         private static final ClassDesc CD_BRIDGE = ClassDesc.of("com.marrow.bridge.MarrowBridge");
         private static final ClassDesc CD_GLFW = ClassDesc.of("org.lwjgl.glfw.GLFW");
         private static final MethodTypeDesc MTD_I = MethodTypeDesc.of(CD_void, CD_int), MTD_VI = MethodTypeDesc.of(CD_int);
-        private static final MethodTypeDesc MTD_O = MethodTypeDesc.of(CD_void, CD_Object), MTD_OI_R = MethodTypeDesc.of(CD_int, CD_Object);
-        private static final MethodTypeDesc MTD_OI = MethodTypeDesc.of(CD_void, CD_Object, CD_int);
+        private static final MethodTypeDesc MTD_O = MethodTypeDesc.of(CD_void, CD_Object), MTD_OI_R = MethodTypeDesc.of(CD_int, CD_Object), MTD_OI = MethodTypeDesc.of(CD_void, CD_Object, CD_int);
         private static final MethodTypeDesc MTD_IOI = MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_int);
         private static final MethodTypeDesc MTD_IOOI = MethodTypeDesc.of(CD_void, CD_int, CD_Object, CD_Object, CD_int);
         private static final MethodTypeDesc MTD_OII = MethodTypeDesc.of(CD_void, CD_Object, CD_int, CD_int);
@@ -84,10 +83,7 @@ public final class MarrowAgent {
         private static final MethodTypeDesc MTD_FOG = MethodTypeDesc.of(CD_float, CD_float, CD_int, CD_int);
         private static final MethodTypeDesc MTD_FFFF = MethodTypeDesc.of(CD_void, CD_float, CD_float, CD_float, CD_float);
 
-        private final Instrumentation inst;
-        private final NativeRuntime rt;
-        private final Path cacheDir;
-        private final boolean headless;
+        private final Instrumentation inst; private final NativeRuntime rt; private final Path cacheDir; private final boolean headless;
         private final Set<Module> opened = ConcurrentHashMap.newKeySet();
         public final AtomicInteger transformCount = new AtomicInteger();
 
@@ -152,8 +148,7 @@ public final class MarrowAgent {
         private byte[] applyTransform(String cls, byte[] orig, ClassLoader loader) {
             ClassHierarchyResolver chr = ClassHierarchyResolver.defaultResolver();
             if (loader != null) chr = ClassHierarchyResolver.ofResourceParsing(loader).orElse(chr);
-            ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(
-                chr.orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object))));
+            ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr.orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(CD_Object))));
             boolean[] touched = { false };
             byte[] out = cf.transformClass(cf.parse(orig), (cb, ce) -> {
                 if (ce instanceof MethodModel mm) {
@@ -162,7 +157,10 @@ public final class MarrowAgent {
                 }
                 cb.with(ce);
             });
-            return touched[0] ? out : null;
+            if (!touched[0]) return null;
+            var errs = cf.verify(out);
+            if (!errs.isEmpty()) { System.err.println("[Marrow] verify failed for " + cls + ": " + errs.get(0)); return null; }
+            return out;
         }
 
         private CodeTransform hookFor(String cls, String m, String d) {
@@ -267,8 +265,10 @@ public final class MarrowAgent {
                 @Override public void accept(CodeBuilder b, CodeElement e) {
                     if (e instanceof InvokeInstruction i) {
                         String own = i.owner().asInternalName(), nm = i.name().stringValue();
-                        if ("net/minecraft/client/renderer/block/ModelBlockRenderer".equals(own) && "forceOpaque".equals(nm))
-                            b.dup().invokevirtual(bs, "getBlock", mBlk).invokestatic(CD_BRIDGE, "setActiveRenderLayer", MTD_OI_R).istore(lv);
+                        if ("net/minecraft/client/renderer/block/ModelBlockRenderer".equals(own) && "forceOpaque".equals(nm) && "(ZLnet/minecraft/world/level/block/state/BlockState;)Z".equals(i.type().stringValue())) {
+                            Label sk = b.newLabel();
+                            b.getstatic(CD_BRIDGE, "hasRenderLayers", CD_boolean).ifeq(sk).dup().invokevirtual(bs, "getBlock", mBlk).invokestatic(CD_BRIDGE, "setActiveRenderLayer", MTD_OI_R).istore(lv).labelBinding(sk);
+                        }
                         else if ("net/minecraft/CrashReport".equals(own) && "forThrowable".equals(nm))
                             b.iload(lv).invokestatic(CD_BRIDGE, "clearActiveRenderLayer", MTD_I).iconst_0().istore(lv);
                         b.with(e);
