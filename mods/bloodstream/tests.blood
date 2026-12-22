@@ -1140,7 +1140,7 @@ test "v2 zero-arg entrypoints persist via Core.state_handle, toggle drawer, and 
         let surf_open: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
         assert surf_open >= 2u64
         assert sim_v2_glyph_content(sim, "bloodstream.v2.active") == "Active: Off"
-        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta") == "off | 0 zip | unscanned"
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta") == "off \u{00B7} 0 zip \u{00B7} unscanned"
 
         // KEY_ESCAPE dismisses the drawer and HUD goes silent again.
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
@@ -1357,7 +1357,7 @@ test "v2 initial pack config via Core.cfg_get_str and autoscan status with activ
         let _ = on_client_tick()
         on_hud_2d()
         assert sim_v2_glyph_content(sim, "bloodstream.v2.active") == "Pending: AlphaPack.zip"
-        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta") == "off | 0 zip | unscanned"
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta") == "off \u{00B7} 0 zip \u{00B7} unscanned"
 
         // Populate shaderpacks/ in MemFs and trigger autoscan via on_autoscan_shaderpacks_v2.
         std.sys.Fs.make_dir_all("mc_game/shaderpacks")?
@@ -1377,7 +1377,7 @@ test "v2 initial pack config via Core.cfg_get_str and autoscan status with activ
         std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.glyphs.clear() })
         on_hud_2d()
         assert sim_v2_glyph_content(sim, "bloodstream.v2.active") == "Active: ${expected_id}"
-        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta").contains("2 zip | scanned")
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta").contains("2 zip \u{00B7} scanned")
 
         // Second autoscan deduplicates already-registered packs.
         let added2: u32 = on_autoscan_shaderpacks_v2()
@@ -3009,4 +3009,434 @@ test "runtime bloodstream.gbuffers_enabled toggle in SDK v2 client_tick_v2 and h
         on_tick(mut st_h)
         assert !st_h.pass_rt.gbuffers_enabled
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_suppressed_bs_host_hud(
+    mut st: BloodstreamState,
+    mut ctx: ui.UiContext,
+) -> bool needs { marrow.Host, marrow.Ui, marrow.Gpu } {
+    on_hud(mut st)
+    on_hud_ui(mut st, mut ctx).is_none()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_suppressed_bs_v2_hud(
+    mut st: BloodstreamV2State,
+) needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    hud_2d_v2(mut st)
+    on_hud_2d()
+}
+
+test "hud.hidden hides legacy and v2 drawer with zero draws and zero heap allocations" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    let st: BloodstreamState = BloodstreamState.new()
+    st.drawer_open = true
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let v2: BloodstreamV2State = BloodstreamV2State.new()
+    v2.bs.drawer_open = true
+
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        let _ = on_client_tick()
+        assert live_state_snapshot().drawer_open
+    }
+
+    let truthy: [str; 8] = ["1", "true", "TRUE", "True", "on", "ON", "yes", "  YeS\t "]
+    let ti: u64 = 0u64
+    while ti < truthy.len() {
+        let val: str = truthy[ti]
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), val.clone())
+            s.tree.clear()
+            s.surfaces.clear()
+            s.glyphs.clear()
+        })
+        ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "bloodstream")
+        let none_ok: bool = provide { marrow.SimHost(sim) } {
+            zero_alloc_suppressed_bs_host_hud(mut st, mut ctx)
+        }
+        assert none_ok
+        ui.assemble_layers_48(mut ctx)
+        assert st.drawer_open && ctx.nodes.len() == 0u64 && ctx.inst_count_48 == 0u32
+        assert ui.exclusions(ctx).count == 0u32 && ctx.popover_rects.len() == 0u64
+
+        provide { marrow.SimHostV2(sim) } {
+            zero_alloc_suppressed_bs_v2_hud(mut v2)
+        }
+        assert v2.bs.drawer_open
+        let (t_len, s_len, g_len): (u64, u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(
+            sim,
+            |mut s: marrow.SimState| -> (u64, u64, u64) { (s.tree.len(), s.surfaces.len(), s.glyphs.len()) },
+        )
+        assert t_len == 0u64 && s_len == 0u64 && g_len == 0u64
+        ti += 1u64
+    }
+
+    // Falsy or unknown values restore drawing cleanly.
+    let falsy: [str; 5] = ["0", "false", "off", "no", "maybe"]
+    let fi: u64 = 0u64
+    while fi < falsy.len() {
+        let val: str = falsy[fi]
+        marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.config.insert(HUD_HIDDEN_CFG_KEY.clone(), val.clone())
+            s.tree.clear()
+            s.surfaces.clear()
+            s.glyphs.clear()
+        })
+        ui.begin_frame(mut ctx, 1280i32, 720i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "bloodstream")
+        let _ = provide { marrow.SimHost(sim) } {
+            on_hud(mut st)
+            on_hud_ui(mut st, mut ctx)
+        }
+        assert ctx.nodes.len() > 0u64 && ui.exclusions(ctx).count == 1u32
+        provide { marrow.SimHostV2(sim) } {
+            on_hud_2d()
+        }
+        let (t_len, s_len, g_len): (u64, u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64, u64)>(
+            sim,
+            |mut s: marrow.SimState| -> (u64, u64, u64) { (s.tree.len(), s.surfaces.len(), s.glyphs.len()) },
+        )
+        assert t_len > 0u64 && s_len >= 2u64 && g_len >= 4u64
+        let meta_txt: str = sim_v2_glyph_content(sim, "bloodstream.v2.meta")
+        assert !meta_txt.contains("|") && meta_txt.contains("\u{00B7}")
+        fi += 1u64
+    }
+
+    provide { marrow.SimHostV2(sim) } {
+        on_shutdown()
+    }
+    assert pack_name(7u32) == "MakeUp - Ultra Fast"
+}
+
+test "non-finite drawer, scroll, knob, camera, UBO, and uniform values are sanitized" {
+    let nan32: f32 = std.f32.NAN
+    let inf32: f32 = std.f32.INFINITY
+    let ninf32: f32 = std.f32.NEG_INFINITY
+    let nan64: f64 = std.f64.NAN
+    let inf64: f64 = std.f64.INFINITY
+
+    assert !knob_changed(nan32, 1.0f32)
+    assert !knob_changed(inf32, 1.0f32)
+    assert !knob_changed(ninf32, 1.0f32)
+    assert knob_changed(1.0f32, nan32)
+    assert knob_changed(1.0f32, inf32)
+    assert !pt_in_rect(nan32, 10.0f32, marrow.rect(0.0f32, 0.0f32, 50.0f32, 50.0f32))
+    assert !pt_in_rect(inf32, 10.0f32, marrow.rect(0.0f32, 0.0f32, inf32, 50.0f32))
+    assert !pt_in_rect(10.0f32, 10.0f32, marrow.rect(0.0f32, 0.0f32, nan32, 50.0f32))
+    assert pr_sanitize_f64_to_f32(1.0e300f64, 0.0f32) == 0.0f32
+    assert pr_sanitize_f64_to_f32(-1.0e300f64, 0.0f32) == 0.0f32
+    assert pr_sanitize_f64_to_f32(nan64, 7.0f32) == 7.0f32
+    assert pr_sanitize_f64_to_f32(inf64, 7.0f32) == 7.0f32
+    assert std.f32.is_finite(pr_smooth_toward(0.0f32, 1.0f32, 1.0e38f32, 1.0e-3f32))
+    assert std.f32.is_finite(pr_smooth_toward(nan32, inf32, 0.016f32, 1.0f32))
+
+    // pack_ubo strips NaN/Inf/huge-f64 from UBO_OFFSET copy, matrices, camera, and knobs.
+    let st: BloodstreamState = BloodstreamState.new()
+    st.active_pack = 1u32
+    st.exposure_mul = nan32
+    st.bloom_mul = inf32
+    st.sat_mul = ninf32
+    st.fog_mul = 1.0e38f32
+    st.clouds_mul = nan32
+    st.ao_mul = inf32
+    st.transition_ms = nan32
+    select_pack_logical(mut st, 2u32, true, false)
+    assert std.f32.is_finite(st.transition.duration) && st.transition.duration > 0.0f32
+
+    let frame: [u8; 4096] = [0u8; 4096]
+    let uo: u64 = 0u64
+    while uo < wire.UBO_BYTES {
+        wire.put_f32_le(mut frame, wire.UBO_OFFSET + uo, if (uo % 8u64) == 0u64 { nan32 } else { inf32 })
+        uo += 4u64
+    }
+    wire.put_f32_le(mut frame, wire.HF_GBUFFER_MV, nan32)
+    wire.put_f32_le(mut frame, wire.HF_GBUFFER_MV + 4u64, 1.0f32)
+    wire.put_f32_le(mut frame, wire.HF_GBUFFER_PROJ, inf32)
+    wire.put_f64_le(mut frame, wire.HF_CAM_POS, nan64)
+    wire.put_f64_le(mut frame, wire.HF_CAM_POS + 8u64, 1.0e300f64)
+    wire.put_f64_le(mut frame, wire.HF_CAM_POS + 16u64, inf64)
+    wire.put_f64_le(mut frame, wire.HF_PREV_CAM_POS, -1.0e300f64)
+    wire.put_f64_le(mut frame, wire.HF_PREV_CAM_POS + 8u64, nan64)
+    wire.put_f64_le(mut frame, wire.HF_PREV_CAM_POS + 16u64, inf64)
+    wire.put_f32_le(mut frame, wire.HF_DT_SEC, nan32)
+    wire.put_f32_le(mut frame, wire.HF_SUN_ANGLE_RAD, inf32)
+    wire.put_f32_le(mut frame, wire.HF_RAIN_STRENGTH, nan32)
+    wire.put_f32_le(mut frame, wire.HF_THUNDER_STRENGTH, inf32)
+    wire.put_f32_le(mut frame, wire.HF_NIGHT_VISION, ninf32)
+    wire.put_f32_le(mut frame, wire.HF_HELD_LIGHT, nan32)
+
+    pack_ubo(mut st, frame)
+    let off: u64 = 0u64
+    while off < wire.UBO_BYTES {
+        assert std.f32.is_finite(wire.get_f32_le(st.ubo_buf, off))
+        off += 4u64
+    }
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_CAMERA_POS) == 0.0f32
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_CAMERA_POS + 4u64) == 64.0f32
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_CAMERA_POS + 8u64) == 0.0f32
+
+    // build_iris_uniforms_from_frame and pr_sanitize_std_frame sanitize matrices, vectors, and f64 camera.
+    let iris: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame, 0u32, 0u32)
+    assert pr_m4_is_finite(iris.gbuffer_model_view)
+    assert pr_m4_is_finite(iris.gbuffer_model_view_inverse)
+    assert pr_m4_is_finite(iris.gbuffer_projection)
+    assert pr_m4_is_finite(iris.gbuffer_projection_inverse)
+    assert std.f32.is_finite(iris.camera_position.x) && std.f32.is_finite(iris.camera_position.y) && std.f32.is_finite(iris.camera_position.z)
+    assert std.f32.is_finite(iris.previous_camera_position.x) && std.f32.is_finite(iris.previous_camera_position.y) && std.f32.is_finite(iris.previous_camera_position.z)
+    assert std.f32.is_finite(iris.eye_altitude) && std.f32.is_finite(iris.view_width) && std.f32.is_finite(iris.view_height)
+
+    let sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+    sf.gbuffer_model_view.m[0u64] = nan32
+    sf.camera_position = math.v3(nan32, inf32, ninf32)
+    sf.previous_camera_position = math.v3(inf32, nan32, 1.0f32)
+    sf.entity_color = math.v4(nan32, 0.0f32, 0.0f32, inf32)
+    sf.fog_color = math.v3(nan32, nan32, nan32)
+    sf.sky_color = math.v3(inf32, ninf32, 0.5f32)
+    sf.camera_position_f64 = [nan64, inf64, 12.0f64]
+    sf.sun_angle = nan32
+    sf.shadow_angle = inf32
+    sf.fog_start = nan32
+    sf.fog_end = inf32
+    sf.view_width = 1.0e38f32
+    sf.view_height = 1.0e-38f32
+    sf.aspect_ratio = nan32
+    pr_sanitize_std_frame(mut sf, 1280u32, 720u32)
+    assert pr_m4_is_finite(sf.gbuffer_model_view)
+    assert std.f32.is_finite(sf.camera_position.x) && std.f32.is_finite(sf.camera_position.y) && std.f32.is_finite(sf.camera_position.z)
+    assert std.f32.is_finite(sf.entity_color.x) && std.f32.is_finite(sf.entity_color.w)
+    assert std.f32.is_finite(sf.aspect_ratio) && sf.aspect_ratio > 0.0f32
+    assert std.f64.is_finite(sf.camera_position_f64[0]) && std.f64.is_finite(sf.camera_position_f64[1]) && sf.camera_position_f64[2] == 12.0f64
+
+    // Non-finite scroll does not shift scroll_offset; non-finite knobs stay finite after drawer render.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+        s.dt = inf32
+    })
+    let ctx: ui.UiContext = ui.UiContext.new()
+    st.drawer_open = true
+    st.tab = DrawerTab.Packs
+    st.scroll_offset = 3i32
+    st.hover_dwell_sec = nan32
+    let bad_scrolls: [f32; 3] = [nan32, inf32, ninf32]
+    let si: u64 = 0u64
+    while si < bad_scrolls.len() {
+        let bs: f32 = bad_scrolls[si]
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.scroll = bs
+        })
+        ui.begin_frame(mut ctx, 1280i32, 260i32, nan32, 0.0f32, 0.0f32, false, false, bs)
+        ui.set_owner_mod(mut ctx, "bloodstream")
+        let _ = provide { marrow.SimHost(sim) } {
+            on_hud(mut st)
+            on_hud_ui(mut st, mut ctx)
+        }
+        assert st.scroll_offset == 3i32
+        assert std.f32.is_finite(st.hover_dwell_sec)
+        si += 1u64
+    }
+
+    st.tab = DrawerTab.Knobs
+    st.exposure_mul = nan32
+    st.bloom_mul = inf32
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert std.f32.is_finite(st.exposure_mul) && std.f32.is_finite(st.bloom_mul)
+
+    st.tab = DrawerTab.Fx
+    st.transition_ms = nan32
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } { on_hud_ui(mut st, mut ctx) }
+    assert std.f32.is_finite(st.transition_ms)
+}
+
+test "drawer node IDs are non-empty and unique across all tabs and pathological ZIP slugs" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 2048i32
+    })
+    let st: BloodstreamState = BloodstreamState.new()
+    st.drawer_open = true
+    let slugs: [str; 7] = ["", "slot-0", "slot-0-2", "dup", "dup", "dup-2", "   "]
+    let i: u64 = 0u64
+    while i < slugs.len() {
+        let m: ZipPackMeta = bs_t_make_zip_meta(slugs[i])
+        m.path = "shaderpacks/p-${i}.zip"
+        st.zip_packs.push(move m)
+        i += 1u64
+    }
+    // Also seed pathological option names (empty + duplicates) on zip pack 0.
+    st.zip_packs[0u64].options.push(glsl.ShaderOption { name: "", kind: .Toggle, enabled: true, default_value: "", values: Vec.new<str>() })
+    st.zip_packs[0u64].options.push(glsl.ShaderOption { name: "BLOOM", kind: .Toggle, enabled: true, default_value: "", values: Vec.new<str>() })
+    st.zip_packs[0u64].options.push(glsl.ShaderOption { name: "BLOOM", kind: .Toggle, enabled: false, default_value: "", values: Vec.new<str>() })
+    st.zip_packs[0u64].options.push(glsl.ShaderOption { name: "BLOOM-2", kind: .Toggle, enabled: true, default_value: "", values: Vec.new<str>() })
+    st.zip_packs[0u64].options.push(glsl.ShaderOption { name: "   ", kind: .Toggle, enabled: true, default_value: "", values: Vec.new<str>() })
+
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let tabs: [DrawerTab; 4] = [DrawerTab.Packs, DrawerTab.Knobs, DrawerTab.Fx, DrawerTab.Mods]
+    let ti: u64 = 0u64
+    while ti < tabs.len() {
+        st.tab = tabs[ti]
+        marrow.sim_advance_frame(sim)
+        ui.begin_frame(mut ctx, 1280i32, 2048i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+        ui.set_owner_mod(mut ctx, "bloodstream")
+        let _ = provide { marrow.SimHost(sim) } {
+            on_hud(mut st)
+            on_hud_ui(mut st, mut ctx)
+        }
+        let a: u64 = 0u64
+        while a < ctx.nodes.len() {
+            assert !ctx.nodes[a].id.is_empty()
+            let b: u64 = a + 1u64
+            while b < ctx.nodes.len() {
+                assert ctx.nodes[a].id != ctx.nodes[b].id
+                b += 1u64
+            }
+            a += 1u64
+        }
+        let host_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            let x: u64 = 0u64
+            while x < s.tree.len() {
+                if s.tree[x].id.is_empty() {
+                    return false
+                }
+                let y: u64 = x + 1u64
+                while y < s.tree.len() {
+                    if s.tree[x].id == s.tree[y].id {
+                        return false
+                    }
+                    y += 1u64
+                }
+                x += 1u64
+            }
+            true
+        })
+        assert host_ok
+        ti += 1u64
+    }
+
+    // Activate zip pack 0 and verify ZIP options tab IDs are also non-empty and unique.
+    st.active_zip_pack = .Some(0u32)
+    st.committed_zip_pack = .Some(0u32)
+    st.tab = DrawerTab.Knobs
+    marrow.sim_advance_frame(sim)
+    ui.begin_frame(mut ctx, 1280i32, 720i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    ui.set_owner_mod(mut ctx, "bloodstream")
+    let _ = provide { marrow.SimHost(sim) } {
+        on_hud(mut st)
+        on_hud_ui(mut st, mut ctx)
+    }
+    let za: u64 = 0u64
+    while za < ctx.nodes.len() {
+        assert !ctx.nodes[za].id.is_empty()
+        let zb: u64 = za + 1u64
+        while zb < ctx.nodes.len() {
+            assert ctx.nodes[za].id != ctx.nodes[zb].id
+            zb += 1u64
+        }
+        za += 1u64
+    }
+
+    // Verify all 31 built-in pack IDs are non-empty, unique, and never collide with zip. prefix.
+    let p0: u32 = 0u32
+    while p0 < PACK_COUNT {
+        let id0: str = pack_id(p0)
+        assert !id0.is_empty() && !id0.starts_with("zip.")
+        let p1: u32 = p0 + 1u32
+        while p1 < PACK_COUNT {
+            assert id0 != pack_id(p1)
+            p1 += 1u32
+        }
+        p0 += 1u32
+    }
+
+    // Verify merge_shader_options skips empty scanned option names and deduplicates.
+    let dup_opts: Vec<glsl.ShaderOption> = Vec.new<glsl.ShaderOption>()
+    dup_opts.push(glsl.ShaderOption { name: "", kind: .Toggle, enabled: true, default_value: "", values: Vec.new<str>() })
+    dup_opts.push(glsl.ShaderOption { name: "FOG", kind: .Toggle, enabled: true, default_value: "", values: Vec.new<str>() })
+    dup_opts.push(glsl.ShaderOption { name: "FOG", kind: .Toggle, enabled: false, default_value: "", values: Vec.new<str>() })
+    let merged: Vec<glsl.ShaderOption> = merge_shader_options(dup_opts.view_of(), glsl.ShaderProps.new())
+    assert merged.len() == 1u64 && merged[0u64].name == "FOG"
+}
+
+test "switching ZIP A to ZIP B and enabling gbuffers in same tick never exports A handles" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.dt = 0.016f32
+        s.viewport_w = 640i32
+        s.viewport_h = 360i32
+    })
+    let raw_a: Vec<u8> = bs_t_make_geom_zip(false)
+    let raw_b: Vec<u8> = bs_t_make_geom_zip(false)
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let st: BloodstreamState = BloodstreamState.new()
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+
+    provide { marrow.SimHost(sim), std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("sw_mc/shaderpacks")?
+        std.sys.Fs.write_atomic("sw_mc/shaderpacks/PackA.zip", raw_a.view_of())?
+        std.sys.Fs.write_atomic("sw_mc/shaderpacks/PackB.zip", raw_b.view_of())?
+        sim_v2_set_cfg(sim, "game_dir", "sw_mc")
+
+        assert activate_zip_pack_gpu(mut st, "PackA", "sw_mc/shaderpacks/PackA.zip", raw_a.view_of(), 0i32, opts, cfg, 640u32, 360u32) == .Ok(0u32)
+        assert register_zip_pack(mut st, "PackB", "sw_mc/shaderpacks/PackB.zip", raw_b.view_of(), 0i32, "", no_ov.view_of()) == .Ok(1u32)
+        assert st.pass_rt.ready && st.pass_rt.pack_id == "packa"
+        assert !st.pass_rt.gbuffers_enabled && !st.pass_rt.gbuffer_ready
+        st.did_boot_scan = true
+        st.has_scanned_once = true
+        st.last_host_zip_cfg = "packa"
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "packb")
+        sim_v2_set_cfg(sim, "bloodstream.gbuffers_enabled", "true")
+
+        // Same-tick switch + enable must keep A's geometry handles unexported before B initializes.
+        on_tick(mut st)
+        assert st.active_zip_pack == .Some(1u32)
+        assert st.pass_rt.gbuffers_enabled
+        assert !st.pass_rt.gbuffer_ready
+        assert !st.pending_gbuffer_sync
+        assert st.pass_rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] == 0u32
+        bs_t_assert_all_zero_124(zero_alloc_export_shader_state_wire(st))
+
+        // Even if a caller directly syncs pass_rt while pack_id mismatches, wire export stays all zero.
+        pr_set_gbuffers_enabled(mut st.pass_rt, true)
+        bs_t_assert_all_zero_124(zero_alloc_export_shader_state_wire(st))
+
+        // Once on_world_post initializes PackB, B's handles are exported cleanly.
+        let _: u64 = on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready && st.pass_rt.pack_id == "packb"
+        assert st.pass_rt.gbuffer_ready
+        let wb: [u8; 124] = zero_alloc_export_shader_state_wire(st)
+        assert wb[0u64] == 1u8
+        assert (wb[1u64] & wire.SHADER_STATE_FLAG_GBUFFERS) != 0u8
+        assert wire.get_i32_le(wb, 16u64 + glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64() * 4u64) > 0i32
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
 }

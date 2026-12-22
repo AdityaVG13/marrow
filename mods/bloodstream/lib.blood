@@ -19,6 +19,10 @@ pub const VISIBLE_PACK_ROWS: i32 = 14i32
 /// so active external packs report a distinct non-zero positive `u32` above built-in presets.
 pub const BS_ZIP_PACK_ID_BASE: u32 = 1000u32
 
+/// Configuration key hiding the drawer and HUD overlay when Minecraft `hideGui` (`F1`)
+/// is active (`"1"` / `"true"` / `"on"` / `"yes"`, ASCII case-insensitive, trimmed).
+pub const HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+
 /// Transition mode: instant 1-frame snap with no sweep.
 pub const TRANS_INSTANT: u8 = 0u8
 /// Transition mode: crisp vertical left-to-right hairline wipe.
@@ -332,7 +336,7 @@ pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, ins
     st.prev_pack = prev
     st.active_pack = target
     let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
-    let dur: f32 = st.transition_ms / 1000.0f32
+    let dur: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
     let was_active: bool = st.transition.active
     if was_active && mode != 0u32 && dur > 0.0f32 {
         st.prev_to_pack = st.transition.to_pack
@@ -390,7 +394,7 @@ pub fn select_pack(
     st.prev_pack = prev
     st.active_pack = target
     let mode: u32 = if instant { 0u32 } else { st.transition_mode.to_u32() }
-    let dur: f32 = st.transition_ms / 1000.0f32
+    let dur: f32 = clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)) / 1000.0f32
     let was_active: bool = st.transition.active
     st.pending_gpu_retarget = false
     if was_active {
@@ -445,10 +449,10 @@ pub fn set_knob(mut st: BloodstreamState, name: str, val: f32) -> bool {
 }
 
 priv fn put_vec4(mut buf: [u8], off: u64, x: f32, y: f32, z: f32, w: f32) {
-    wire.put_f32_le(mut buf, off, x)
-    wire.put_f32_le(mut buf, off + 4u64, y)
-    wire.put_f32_le(mut buf, off + 8u64, z)
-    wire.put_f32_le(mut buf, off + 12u64, w)
+    wire.put_f32_le(mut buf, off, pr_sanitize_finite_f32(x, 0.0f32))
+    wire.put_f32_le(mut buf, off + 4u64, pr_sanitize_finite_f32(y, 0.0f32))
+    wire.put_f32_le(mut buf, off + 8u64, pr_sanitize_finite_f32(z, 0.0f32))
+    wire.put_f32_le(mut buf, off + 12u64, pr_sanitize_finite_f32(w, 0.0f32))
 }
 
 priv fn mat4_nonzero(src: [u8], off: u64) -> bool {
@@ -462,8 +466,19 @@ priv fn mat4_nonzero(src: [u8], off: u64) -> bool {
     false
 }
 
+priv fn mat4_is_finite(src: [u8], off: u64) -> bool {
+    let i: u64 = 0u64
+    while i < 64u64 {
+        if !std.f32.is_finite(wire.get_f32_le(src, off + i)) {
+            return false
+        }
+        i += 4u64
+    }
+    true
+}
+
 priv fn copy_mat4_if_nonzero(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64) {
-    if mat4_nonzero(src, src_off) {
+    if mat4_nonzero(src, src_off) && mat4_is_finite(src, src_off) {
         let i: u64 = 0u64
         while i < 64u64 {
             dst[dst_off + i] = src[src_off + i]
@@ -518,8 +533,9 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     if flen >= wire.UBO_OFFSET + wire.UBO_BYTES {
         let i: u64 = 0u64
         while i < wire.UBO_BYTES {
-            st.ubo_buf[i] = frame_bytes[wire.UBO_OFFSET + i]
-            i += 1u64
+            let v: f32 = wire.get_f32_le(frame_bytes, wire.UBO_OFFSET + i)
+            wire.put_f32_le(mut st.ubo_buf, i, if std.f32.is_finite(v) { v } else { 0.0f32 })
+            i += 4u64
         }
     } else {
         let i: u64 = 0u64
@@ -540,10 +556,10 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     let hf_proj_set: bool = false
     let hf_proj_inv_set: bool = false
     if flen >= wire.HF_GBUFFER_PROJ_INV + 64u64 {
-        hf_mv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV)
-        hf_mv_inv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV)
-        hf_proj_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ)
-        hf_proj_inv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV)
+        hf_mv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_MV)
+        hf_mv_inv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_MV_INV)
+        hf_proj_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_PROJ)
+        hf_proj_inv_set = mat4_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV) && mat4_is_finite(frame_bytes, wire.HF_GBUFFER_PROJ_INV)
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV, mut st.ubo_buf, wire.UBO_GBUFFER_MV)
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_MV_INV, mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ)
@@ -554,12 +570,12 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     let has_mv: bool = mat3_energy(st.ubo_buf, wire.UBO_GBUFFER_MV) > 0.5f32
     if has_mv && ((hf_mv_set && !hf_mv_inv_set) || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)) {
         let mv_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
-        math.m4_write_le(math.m4_invert(mv_m), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
+        math.m4_write_le(pr_sanitize_m4(math.m4_invert(mv_m)), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
     }
     let has_proj: bool = mat4_is_perspective(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
     if has_proj && ((hf_proj_set && !hf_proj_inv_set) || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)) {
         let proj_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-        math.m4_write_le(math.m4_invert(proj_m), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+        math.m4_write_le(pr_sanitize_m4(math.m4_invert(proj_m)), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
     }
 
     let fb_w: f32 = if flen >= wire.HF_FB_WIDTH + 4u64 {
@@ -599,12 +615,12 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     }
     let time_sec: f32 = ((time_ns % 86_400_000_000_000u64).to_f64() * 1.0e-9f64).to_f32()
 
-    let cam_x: f32 = if flen >= wire.HF_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_CAM_POS).to_f32() } else { 0.0f32 }
-    let cam_y: f32 = if flen >= wire.HF_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 8u64).to_f32() } else { 64.0f32 }
-    let cam_z: f32 = if flen >= wire.HF_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 16u64).to_f32() } else { 0.0f32 }
-    let pcam_x: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS).to_f32() } else { cam_x }
-    let pcam_y: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 8u64).to_f32() } else { cam_y }
-    let pcam_z: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 16u64).to_f32() } else { cam_z }
+    let cam_x: f32 = if flen >= wire.HF_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_CAM_POS), 0.0f32) } else { 0.0f32 }
+    let cam_y: f32 = if flen >= wire.HF_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 8u64), 64.0f32) } else { 64.0f32 }
+    let cam_z: f32 = if flen >= wire.HF_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 16u64), 0.0f32) } else { 0.0f32 }
+    let pcam_x: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS), cam_x) } else { cam_x }
+    let pcam_y: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 8u64), cam_y) } else { cam_y }
+    let pcam_z: f32 = if flen >= wire.HF_PREV_CAM_POS + 24u64 { pr_sanitize_f64_to_f32(wire.get_f64_le(frame_bytes, wire.HF_PREV_CAM_POS + 16u64), cam_z) } else { cam_z }
 
     let world_ticks: i64 = if flen >= wire.HF_WORLD_TIME_TICKS + 8u64 { wire.get_i64_le(frame_bytes, wire.HF_WORLD_TIME_TICKS) } else { 6000i64 }
     let day_rem: i64 = ((world_ticks % 24000i64) + 24000i64) % 24000i64
@@ -671,12 +687,16 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
         let vz: f32 = mv2 * sx + mv6 * sy + mv10 * sz
         if vz < -0.05f32 && sy > -0.14f32 {
             let cw: f32 = -vz
-            sun_u = ((p0 * vx) / cw) * 0.5f32 + 0.5f32
-            sun_v = ((p5 * vy) / cw) * 0.5f32 + 0.5f32
-            let du: f32 = sun_u - 0.5f32
-            let dv: f32 = sun_v - 0.5f32
-            let edge_fade: f32 = 1.0f32 - math.smoothstep(0.65f32, 1.35f32, std.f32.sqrt(du * du + dv * dv))
-            sun_vis = math.clamp01(-vz) * math.smoothstep(-0.14f32, 0.08f32, sy) * edge_fade
+            let cand_u: f32 = ((p0 * vx) / cw) * 0.5f32 + 0.5f32
+            let cand_v: f32 = ((p5 * vy) / cw) * 0.5f32 + 0.5f32
+            if std.f32.is_finite(cand_u) && std.f32.is_finite(cand_v) {
+                sun_u = cand_u
+                sun_v = cand_v
+                let du: f32 = sun_u - 0.5f32
+                let dv: f32 = sun_v - 0.5f32
+                let edge_fade: f32 = 1.0f32 - math.smoothstep(0.65f32, 1.35f32, std.f32.sqrt(du * du + dv * dv))
+                sun_vis = pr_sanitize_finite_f32(math.clamp01(-vz) * math.smoothstep(-0.14f32, 0.08f32, sy) * edge_fade, 0.0f32)
+            }
         }
     }
 
@@ -712,12 +732,12 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     )
 
     let p: PackParams = pack_params(st.active_pack)
-    let eff_exposure: f32 = p.exposure * st.exposure_mul
-    let eff_bloom: f32 = p.bloom_strength * st.bloom_mul
-    let eff_sat: f32 = p.sat * st.sat_mul
-    let eff_fog: f32 = p.fog_density * st.fog_mul
-    let eff_clouds: f32 = p.cloud_density * st.clouds_mul
-    let eff_ao: f32 = p.ao_strength * st.ao_mul
+    let eff_exposure: f32 = pr_sanitize_finite_f32(p.exposure * pr_sanitize_finite_f32(st.exposure_mul, 1.0f32), p.exposure)
+    let eff_bloom: f32 = pr_sanitize_finite_f32(p.bloom_strength * pr_sanitize_finite_f32(st.bloom_mul, 1.0f32), p.bloom_strength)
+    let eff_sat: f32 = pr_sanitize_finite_f32(p.sat * pr_sanitize_finite_f32(st.sat_mul, 1.0f32), p.sat)
+    let eff_fog: f32 = pr_sanitize_finite_f32(p.fog_density * pr_sanitize_finite_f32(st.fog_mul, 1.0f32), p.fog_density)
+    let eff_clouds: f32 = pr_sanitize_finite_f32(p.cloud_density * pr_sanitize_finite_f32(st.clouds_mul, 1.0f32), p.cloud_density)
+    let eff_ao: f32 = pr_sanitize_finite_f32(p.ao_strength * pr_sanitize_finite_f32(st.ao_mul, 1.0f32), p.ao_strength)
 
     put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 0u64 * 16u64, p.sun_r, p.sun_g, p.sun_b, 1.0f32)
     put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 1u64 * 16u64, 0.66f32, 0.77f32, 1.0f32, 0.42f32)
@@ -811,8 +831,25 @@ priv fn bs_matches_failed_zip_query(st: BloodstreamState, query: str) -> bool {
     bs_zip_query_hash(trimmed) == st.last_failed_zip_hash
 }
 
+priv fn bs_pass_rt_pack_mismatch(st: BloodstreamState) -> bool {
+    if st.pass_rt.pack_id.is_empty() {
+        return false
+    }
+    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        st.pass_rt.pack_id != st.zip_packs[zidx.to_u64()].id
+    } else {
+        true
+    }
+}
+
 priv fn bs_apply_gbuffers_enabled(mut st: BloodstreamState, enabled: bool) {
     let changed: bool = st.pass_rt.gbuffers_enabled != enabled
+    if enabled && bs_pass_rt_pack_mismatch(st) {
+        st.pass_rt.gbuffers_enabled = true
+        pr_clear_geometry_exports(mut st.pass_rt)
+        st.pending_gbuffer_sync = false
+        return
+    }
     pr_set_gbuffers_enabled(mut st.pass_rt, enabled)
     if changed && st.pass_rt.ready {
         st.pending_gbuffer_sync = true
@@ -1939,11 +1976,14 @@ priv fn bs_refresh_host_game_dir(mut st: BloodstreamState) needs { marrow.Host }
 /// (on boot and throttled to at most once per 2 s on drawer open), host zip-pack
 /// config sync, active transition stepping, and host diagnostic log flushing.
 pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
+    if !std.f32.is_finite(st.last_scan_elapsed_sec) || st.last_scan_elapsed_sec < 0.0f32 {
+        st.last_scan_elapsed_sec = 0.0f32
+    }
     let needs_scan_dt: bool = st.has_scanned_once && st.last_scan_elapsed_sec < 10.0f32
     let needs_dt: bool = needs_scan_dt || st.transition.active
     let dt: f32 = if needs_dt { marrow.Host.dt() } else { 0.0f32 }
     if needs_scan_dt {
-        let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
+        let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { math.clamp_f32(dt, 0.0f32, 10.0f32) } else { 0.0f32 }
         st.last_scan_elapsed_sec += step_dt
     }
     if !st.did_boot_scan {
@@ -1973,7 +2013,7 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
         let frame_id: u64 = marrow.Host.frame()
         if st.last_stepped_frame != frame_id {
             let trans_dt: f32 = if needs_dt { dt } else { marrow.Host.dt() }
-            st.trans_progress = gpu.step_transition(mut st.transition, trans_dt)
+            st.trans_progress = math.clamp01(gpu.step_transition(mut st.transition, trans_dt))
             st.last_stepped_frame = frame_id
         }
     } else {
@@ -2057,7 +2097,7 @@ pub fn on_world_post(
         st.pending_gpu_retarget = false
         if st.transition.active {
             let target: u32 = st.transition.to_pack
-            let dur: f32 = st.transition.duration
+            let dur: f32 = pr_sanitize_pos_f32(st.transition.duration, 0.420f32)
             let mode: u32 = st.transition.mode
             if st.prev_to_pack != target {
                 st.transition.to_pack = st.prev_to_pack
@@ -2189,7 +2229,7 @@ pub fn on_world_post(
     }
     if st.transition.active {
         if !has_frame_id || st.last_stepped_frame != frame_id {
-            st.trans_progress = gpu.step_transition(mut st.transition, dt)
+            st.trans_progress = math.clamp01(gpu.step_transition(mut st.transition, dt))
             if has_frame_id {
                 st.last_stepped_frame = frame_id
             }
@@ -2287,7 +2327,7 @@ pub fn on_world_post(
         st.prog_bloom_up,
         st.prog_final,
         st.prog_trans,
-        st.trans_progress,
+        math.clamp01(st.trans_progress),
     )
     let ran_transition: bool = st.prog_trans != 0u32 && math.clamp01(st.trans_progress) < 0.999f32
     if ran_transition && g.ready && g.width > 0i32 && g.height > 0i32 && g.hdr_fbo != 0u32 && g.trans_prev_fbo != 0u32 && (!uses_wrap || g.wrap_fbo != 0u32) {
@@ -2323,8 +2363,144 @@ priv fn contains_icase(haystack: str, needle: str) -> bool {
     false
 }
 
+priv fn bs_rect_is_finite(r: marrow.Rect) -> bool {
+    std.f32.is_finite(r.x) && std.f32.is_finite(r.y) && std.f32.is_finite(r.w) && std.f32.is_finite(r.h)
+}
+
+priv fn parse_hud_hidden_cfg(raw: str) -> bool {
+    bcfg.parse_bool_scalar(raw) == .Some(true)
+}
+
+priv fn host_hud_suppressed() -> bool needs { marrow.Host } {
+    parse_hud_hidden_cfg(marrow.Host.cfg(HUD_HIDDEN_CFG_KEY, ""))
+}
+
+priv fn v2_hud_suppressed() -> bool needs { marrow.Core } {
+    parse_hud_hidden_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, ""))
+}
+
+priv fn bs_zip_has_any_empty_or_dup(st: BloodstreamState) -> bool {
+    let n: u64 = st.zip_packs.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a: str = st.zip_packs[i].id.trim()
+        if a.is_empty() {
+            return true
+        }
+        let j: u64 = i + 1u64
+        while j < n {
+            if st.zip_packs[j].id.trim() == a {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bs_zip_raw_exists_after(st: BloodstreamState, after: u64, cand: str) -> bool {
+    let j: u64 = after + 1u64
+    while j < st.zip_packs.len() {
+        if st.zip_packs[j].id.trim() == cand {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn bs_zip_row_node_id(st: BloodstreamState, zidx: u32) -> str {
+    let target: u64 = zidx.to_u64()
+    if target >= st.zip_packs.len() {
+        return "bloodstream.pack.zip.slot-${target}"
+    }
+    let raw: str = st.zip_packs[target].id.trim()
+    if !raw.is_empty() && !bs_zip_has_any_empty_or_dup(st) {
+        return "bloodstream.pack.zip.${raw}"
+    }
+    let assigned: Vec<str> = Vec.with_capacity<str>(target + 1u64)
+    let i: u64 = 0u64
+    while i <= target {
+        let ri: str = st.zip_packs[i].id.trim()
+        let base: str = if ri.is_empty() { "slot-${i}" } else { ri.clone() }
+        let cand: str = base.clone()
+        let suffix: u64 = 2u64
+        while bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && bs_zip_raw_exists_after(st, i, cand)) {
+            cand = "${base}-${suffix}"
+            suffix += 1u64
+        }
+        if i == target {
+            return "bloodstream.pack.zip.${cand}"
+        }
+        assigned.push(move cand)
+        i += 1u64
+    }
+    "bloodstream.pack.zip.slot-${target}"
+}
+
+priv fn bs_opt_has_any_empty_or_dup(options: [glsl.ShaderOption]) -> bool {
+    let n: u64 = options.len()
+    let i: u64 = 0u64
+    while i < n {
+        let a: str = options[i].name.trim()
+        if a.is_empty() {
+            return true
+        }
+        let j: u64 = i + 1u64
+        while j < n {
+            if options[j].name.trim() == a {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn bs_opt_raw_exists_after(options: [glsl.ShaderOption], after: u64, cand: str) -> bool {
+    let j: u64 = after + 1u64
+    while j < options.len() {
+        if options[j].name.trim() == cand {
+            return true
+        }
+        j += 1u64
+    }
+    false
+}
+
+priv fn bs_zip_opt_node_id(options: [glsl.ShaderOption], target: u64) -> str {
+    if target >= options.len() {
+        return "bloodstream.zip.opt.slot-${target}"
+    }
+    let raw: str = options[target].name.trim()
+    if !raw.is_empty() && !bs_opt_has_any_empty_or_dup(options) {
+        return "bloodstream.zip.opt.${raw}"
+    }
+    let assigned: Vec<str> = Vec.with_capacity<str>(target + 1u64)
+    let i: u64 = 0u64
+    while i <= target {
+        let ri: str = options[i].name.trim()
+        let base: str = if ri.is_empty() { "slot-${i}" } else { ri.clone() }
+        let cand: str = base.clone()
+        let suffix: u64 = 2u64
+        while bs_as_str_vec_contains(assigned, cand) || (suffix > 2u64 && bs_opt_raw_exists_after(options, i, cand)) {
+            cand = "${base}-${suffix}"
+            suffix += 1u64
+        }
+        if i == target {
+            return "bloodstream.zip.opt.${cand}"
+        }
+        assigned.push(move cand)
+        i += 1u64
+    }
+    "bloodstream.zip.opt.slot-${target}"
+}
+
 priv fn pt_in_rect(px: f32, py: f32, r: marrow.Rect) -> bool {
-    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+    std.f32.is_finite(px) && std.f32.is_finite(py) && bs_rect_is_finite(r)
+        && px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
 }
 
 priv fn persist_pack_cfg(idx: u32, instant: bool) needs { marrow.Host } {
@@ -2466,6 +2642,9 @@ priv fn bs_as_collect_ordered_pack_rows(
 }
 
 priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    if !bs_rect_is_finite(area) {
+        return
+    }
     let x: f32 = area.x
     let y: f32 = area.y
     let w: f32 = area.w
@@ -2484,10 +2663,12 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let row_count: i32 = rows.len().to_i32()
 
     let scroll: f32 = marrow.Host.scroll()
-    if scroll > 0.01f32 {
-        st.scroll_offset -= 1i32
-    } else if scroll < -0.01f32 {
-        st.scroll_offset += 1i32
+    if std.f32.is_finite(scroll) {
+        if scroll > 0.01f32 {
+            st.scroll_offset -= 1i32
+        } else if scroll < -0.01f32 {
+            st.scroll_offset += 1i32
+        }
     }
     let max_scroll: i32 = if row_count > VISIBLE_PACK_ROWS { row_count - VISIBLE_PACK_ROWS } else { 0i32 }
     if st.scroll_offset < 0i32 {
@@ -2538,11 +2719,12 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
             let prefix: str = if is_committed { "● " } else if is_active { "◐ " } else { "  " }
             let zlabel: str = bs_as_zip_display_label(st.zip_packs[zidx.to_u64()])
             let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
-            if marrow.Ui.button("bloodstream.pack.zip.${zslug}", "${prefix}[ZIP] ${zlabel}", row_rect) {
+            let zrow_id: str = bs_zip_row_node_id(st, zidx)
+            if marrow.Ui.button(zrow_id, "${prefix}[ZIP] ${zlabel}", row_rect) {
                 bs_clear_failed_zip_hash(mut st)
                 let _: bool = bs_select_zip_pack_dedup(mut st, zidx)
                 persist_zip_cfg(st, zidx)
-                st.last_host_zip_cfg = zslug.clone()
+                st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
@@ -2579,10 +2761,13 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
 }
 
 priv fn knob_changed(a: f32, b: f32) -> bool {
-    std.f32.abs(a - b) > 0.0001f32
+    std.f32.is_finite(a) && (!std.f32.is_finite(b) || std.f32.abs(a - b) > 0.0001f32)
 }
 
 priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    if !bs_rect_is_finite(area) {
+        return
+    }
     let x: f32 = area.x
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
@@ -2616,6 +2801,8 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
     let max_rows: u64 = 8u64
     while shown < meta.options.len() && shown < max_rows {
         let oname: str = meta.options[shown].name.clone()
+        let opt_id: str = bs_zip_opt_node_id(meta.options.view_of(), shown)
+        let opt_lbl: str = if oname.trim().is_empty() { "opt-${shown}" } else { oname.clone() }
         let okind: glsl.OptionKind = meta.options[shown].kind
         let row_r: marrow.Rect = marrow.rect(x, y, w, ui.ROW_H - 4.0f32)
         if okind == .Toggle {
@@ -2623,7 +2810,7 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
                 .Some(bv) => bv,
                 .None => meta.options[shown].enabled,
             }
-            let next_on: bool = marrow.Ui.toggle("bloodstream.zip.opt.${oname}", oname, cur_on, row_r)
+            let next_on: bool = marrow.Ui.toggle(opt_id, opt_lbl, cur_on, row_r)
             if next_on != cur_on {
                 ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
                 st.pending_zip_recompile = true
@@ -2634,7 +2821,7 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
                 .Some(sv) => move sv,
                 .None => meta.options[shown].default_value.clone(),
             }
-            if marrow.Ui.button("bloodstream.zip.opt.${oname}", "${oname}: ${cur_v}", row_r) {
+            if marrow.Ui.button(opt_id, "${opt_lbl}: ${cur_v}", row_r) {
                 let _ov: Option<glsl.OptionOverride> = toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
                 st.pending_zip_recompile = true
                 st.dirty_config = true
@@ -2649,6 +2836,9 @@ priv fn render_zip_options_tab(mut st: BloodstreamState, zidx: u32, area: marrow
 }
 
 priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    if !bs_rect_is_finite(area) {
+        return
+    }
     if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         render_zip_options_tab(mut st, zidx, area)
         return
@@ -2657,7 +2847,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
 
-    let exp: f32 = marrow.Ui.slider("bloodstream.knob.exposure", "Exposure", st.exposure_mul, 0.25f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let exp: f32 = marrow.Ui.slider("bloodstream.knob.exposure", "Exposure", clamp_exposure(pr_sanitize_finite_f32(st.exposure_mul, 1.0f32)), 0.25f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(exp, st.exposure_mul) {
         st.exposure_mul = clamp_exposure(exp)
         st.dirty_config = true
@@ -2665,7 +2855,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     }
     y += ui.ROW_H + 4.0f32
 
-    let bloom: f32 = marrow.Ui.slider("bloodstream.knob.bloom", "Bloom", st.bloom_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let bloom: f32 = marrow.Ui.slider("bloodstream.knob.bloom", "Bloom", clamp_bloom(pr_sanitize_finite_f32(st.bloom_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(bloom, st.bloom_mul) {
         st.bloom_mul = clamp_bloom(bloom)
         st.dirty_config = true
@@ -2673,7 +2863,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     }
     y += ui.ROW_H + 4.0f32
 
-    let sat: f32 = marrow.Ui.slider("bloodstream.knob.saturation", "Saturation", st.sat_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let sat: f32 = marrow.Ui.slider("bloodstream.knob.saturation", "Saturation", clamp_sat(pr_sanitize_finite_f32(st.sat_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(sat, st.sat_mul) {
         st.sat_mul = clamp_sat(sat)
         st.dirty_config = true
@@ -2681,7 +2871,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     }
     y += ui.ROW_H + 4.0f32
 
-    let fog: f32 = marrow.Ui.slider("bloodstream.knob.fog", "Fog", st.fog_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let fog: f32 = marrow.Ui.slider("bloodstream.knob.fog", "Fog", clamp_fog(pr_sanitize_finite_f32(st.fog_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(fog, st.fog_mul) {
         st.fog_mul = clamp_fog(fog)
         st.dirty_config = true
@@ -2689,7 +2879,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     }
     y += ui.ROW_H + 4.0f32
 
-    let clouds: f32 = marrow.Ui.slider("bloodstream.knob.clouds", "Clouds", st.clouds_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let clouds: f32 = marrow.Ui.slider("bloodstream.knob.clouds", "Clouds", clamp_clouds(pr_sanitize_finite_f32(st.clouds_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(clouds, st.clouds_mul) {
         st.clouds_mul = clamp_clouds(clouds)
         st.dirty_config = true
@@ -2697,7 +2887,7 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
     }
     y += ui.ROW_H + 4.0f32
 
-    let ao: f32 = marrow.Ui.slider("bloodstream.knob.ao", "AO", st.ao_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let ao: f32 = marrow.Ui.slider("bloodstream.knob.ao", "AO", clamp_ao(pr_sanitize_finite_f32(st.ao_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(ao, st.ao_mul) {
         st.ao_mul = clamp_ao(ao)
         st.dirty_config = true
@@ -2723,6 +2913,9 @@ priv fn render_knobs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
 }
 
 priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marrow.Host, marrow.Ui } {
+    if !bs_rect_is_finite(area) {
+        return
+    }
     let x: f32 = area.x
     let y: f32 = area.y + 4.0f32
     let w: f32 = area.w
@@ -2761,7 +2954,7 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
     }
     y += ui.ROW_H + 6.0f32
 
-    let ms: f32 = marrow.Ui.slider("bloodstream.fx.speed", "Speed (ms)", st.transition_ms, 150.0f32, 900.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
+    let ms: f32 = marrow.Ui.slider("bloodstream.fx.speed", "Speed (ms)", clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)), 150.0f32, 900.0f32, marrow.rect(x, y, w, ui.ROW_H - 4.0f32))
     if knob_changed(ms, st.transition_ms) {
         st.transition_ms = clamp_transition_ms(ms)
         st.dirty_config = true
@@ -2772,7 +2965,7 @@ priv fn render_fx_tab(mut st: BloodstreamState, area: marrow.Rect) needs { marro
 /// Renders the unified right-docked `B` drawer (`Packs` · `Knobs` ·
 /// `FX` · `Mods`) via `marrow.Ui` while `st.drawer_open` is `true`.
 pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.Gpu } {
-    if !st.drawer_open {
+    if !st.drawer_open || host_hud_suppressed() {
         return
     }
     marrow.Ui.push_layer(marrow.UiLayer.Popover)
@@ -2852,11 +3045,14 @@ priv fn step_hover_dwell(mut st: BloodstreamState, hovered_idx: i32, clicked_any
     if !st.hover_preview || clicked_any {
         return
     }
+    if !std.f32.is_finite(st.hover_dwell_sec) || st.hover_dwell_sec < 0.0f32 {
+        st.hover_dwell_sec = 0.0f32
+    }
     let dt: f32 = marrow.Host.dt()
-    let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { dt } else { 0.0f32 }
+    let step_dt: f32 = if dt > 0.0f32 && std.f32.is_finite(dt) { math.clamp_f32(dt, 0.0f32, 10.0f32) } else { 0.0f32 }
     if hovered_idx >= 0i32 {
         if hovered_idx == st.hover_pack {
-            st.hover_dwell_sec += step_dt
+            st.hover_dwell_sec = math.clamp_f32(st.hover_dwell_sec + step_dt, 0.0f32, 10.0f32)
         } else {
             st.hover_pack = hovered_idx
             st.hover_dwell_sec = step_dt
@@ -2886,6 +3082,9 @@ priv fn draw_pack_row(
     r: marrow.Rect,
     s: f32,
 ) -> (bool, bool) {
+    if !bs_rect_is_finite(r) {
+        return (false, false)
+    }
     let sr: marrow.Rect = marrow.rect(
         std.f32.floor(r.x),
         std.f32.floor(r.y),
@@ -2928,7 +3127,10 @@ priv fn draw_pack_row(
 }
 
 priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
-    let s: f32 = ui.ui_scale(ctx)
+    if !bs_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y
     let w: f32 = area.w
@@ -2977,14 +3179,16 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
     let sb_x: f32 = x + w - inset_x - sb_w
     let row_w: f32 = if sb_x > row_x + s { sb_x - row_x - s } else { 0.0f32 }
     let row_h: f32 = 13.0f32 * s
-    let cap_raw: i32 = if row_h > 0.0f32 { std.f32.floor(inner_h / row_h).to_i32() } else { 1i32 }
+    let cap_raw: i32 = if std.f32.is_finite(inner_h) && std.f32.is_finite(row_h) && row_h > 0.0f32 { math.clamp_f32(std.f32.floor(inner_h / row_h), 1.0f32, 128.0f32).to_i32() } else { 1i32 }
     let visible_cap: i32 = if cap_raw < 1i32 { 1i32 } else if cap_raw > 128i32 { 128i32 } else { cap_raw }
 
     let scroll: f32 = marrow.Host.scroll()
-    if scroll > 0.01f32 {
-        st.scroll_offset -= 1i32
-    } else if scroll < -0.01f32 {
-        st.scroll_offset += 1i32
+    if std.f32.is_finite(scroll) {
+        if scroll > 0.01f32 {
+            st.scroll_offset -= 1i32
+        } else if scroll < -0.01f32 {
+            st.scroll_offset += 1i32
+        }
     }
     let max_scroll: i32 = if row_count > visible_cap { row_count - visible_cap } else { 0i32 }
     if st.scroll_offset < 0i32 {
@@ -3063,9 +3267,10 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
             let zlabel: str = bs_as_zip_display_label(st.zip_packs[zidx.to_u64()])
             let ztagged: str = "[ZIP] ${zlabel}"
             let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
+            let zrow_id: str = bs_zip_row_node_id(st, zidx)
             let (clicked, _hovered): (bool, bool) = draw_pack_row(
                 mut ctx,
-                "bloodstream.pack.zip.${zslug}",
+                zrow_id,
                 ztagged,
                 ztagged,
                 selected,
@@ -3077,7 +3282,7 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                 bs_clear_failed_zip_hash(mut st)
                 let _: bool = bs_select_zip_pack_dedup(mut st, zidx)
                 persist_zip_cfg(st, zidx)
-                st.last_host_zip_cfg = zslug.clone()
+                st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
                 st.hover_pack = -1i32
                 st.hover_dwell_sec = 0.0f32
@@ -3118,7 +3323,10 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
 }
 
 priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
-    let s: f32 = ui.ui_scale(ctx)
+    if !bs_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
@@ -3156,13 +3364,15 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
     let max_rows: u64 = 8u64
     while shown < meta.options.len() && shown < max_rows {
         let oname: str = meta.options[shown].name.clone()
+        let opt_id: str = bs_zip_opt_node_id(meta.options.view_of(), shown)
+        let opt_lbl: str = if oname.trim().is_empty() { "opt-${shown}" } else { oname.clone() }
         let okind: glsl.OptionKind = meta.options[shown].kind
         if okind == .Toggle {
             let cur_on: bool = match effective_option_enabled(meta.options.view_of(), props, st.zip_options, oname) {
                 .Some(bv) => bv,
                 .None => meta.options[shown].enabled,
             }
-            let next_on: bool = ui.toggle(mut ctx, "bloodstream.zip.opt.${oname}", oname, cur_on, marrow.rect(x, y, w, row_h))
+            let next_on: bool = ui.toggle(mut ctx, opt_id, opt_lbl, cur_on, marrow.rect(x, y, w, row_h))
             if next_on != cur_on {
                 ShaderPackOptions.set_toggle(mut st.zip_options, oname, next_on)
                 st.pending_zip_recompile = true
@@ -3174,8 +3384,8 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
                 .Some(sv) => move sv,
                 .None => meta.options[shown].default_value.clone(),
             }
-            let lbl: str = ui.truncate_text("${oname}: ${cur_v}", if w > s * 6.0f32 { w - s * 6.0f32 } else { 0.0f32 }, s)
-            if ui.button(mut ctx, "bloodstream.zip.opt.${oname}", lbl, marrow.rect(x, y, w, ctrl_h)) {
+            let lbl: str = ui.truncate_text("${opt_lbl}: ${cur_v}", if w > s * 6.0f32 { w - s * 6.0f32 } else { 0.0f32 }, s)
+            if ui.button(mut ctx, opt_id, lbl, marrow.rect(x, y, w, ctrl_h)) {
                 let _ov: Option<glsl.OptionOverride> = toggle_shader_option(mut st.zip_options, meta.options.view_of(), props, oname)
                 st.pending_zip_recompile = true
                 st.dirty_config = true
@@ -3190,38 +3400,41 @@ priv fn render_zip_options_tab_ui(mut st: BloodstreamState, zidx: u32, mut ctx: 
 }
 
 priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
+    if !bs_rect_is_finite(area) {
+        return
+    }
     if active_source_kind(st) == .ExternalZipPack && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
         render_zip_options_tab_ui(mut st, zidx, mut ctx, area)
         return
     }
-    let s: f32 = ui.ui_scale(ctx)
+    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
     let ctrl_h: f32 = if s >= 2.0f32 { 28.0f32 } else { 15.0f32 }
     let step: f32 = ctrl_h + s * 3.0f32
 
-    let exp: f32 = ui.slider(mut ctx, "bloodstream.knob.exposure", "Exposure", st.exposure_mul, 0.25f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    let exp: f32 = ui.slider(mut ctx, "bloodstream.knob.exposure", "Exposure", clamp_exposure(pr_sanitize_finite_f32(st.exposure_mul, 1.0f32)), 0.25f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(exp, st.exposure_mul) { st.exposure_mul = clamp_exposure(exp); st.dirty_config = true; persist_knob_cfg("exposure", st.exposure_mul) }
     y += step
 
-    let bloom: f32 = ui.slider(mut ctx, "bloodstream.knob.bloom", "Bloom", st.bloom_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    let bloom: f32 = ui.slider(mut ctx, "bloodstream.knob.bloom", "Bloom", clamp_bloom(pr_sanitize_finite_f32(st.bloom_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(bloom, st.bloom_mul) { st.bloom_mul = clamp_bloom(bloom); st.dirty_config = true; persist_knob_cfg("bloom", st.bloom_mul) }
     y += step
 
-    let sat: f32 = ui.slider(mut ctx, "bloodstream.knob.saturation", "Saturation", st.sat_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    let sat: f32 = ui.slider(mut ctx, "bloodstream.knob.saturation", "Saturation", clamp_sat(pr_sanitize_finite_f32(st.sat_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(sat, st.sat_mul) { st.sat_mul = clamp_sat(sat); st.dirty_config = true; persist_knob_cfg("saturation", st.sat_mul) }
     y += step
 
-    let fog: f32 = ui.slider(mut ctx, "bloodstream.knob.fog", "Fog", st.fog_mul, 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
+    let fog: f32 = ui.slider(mut ctx, "bloodstream.knob.fog", "Fog", clamp_fog(pr_sanitize_finite_f32(st.fog_mul, 1.0f32)), 0.0f32, 3.0f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(fog, st.fog_mul) { st.fog_mul = clamp_fog(fog); st.dirty_config = true; persist_knob_cfg("fog", st.fog_mul) }
     y += step
 
-    let clouds: f32 = ui.slider(mut ctx, "bloodstream.knob.clouds", "Clouds", st.clouds_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    let clouds: f32 = ui.slider(mut ctx, "bloodstream.knob.clouds", "Clouds", clamp_clouds(pr_sanitize_finite_f32(st.clouds_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(clouds, st.clouds_mul) { st.clouds_mul = clamp_clouds(clouds); st.dirty_config = true; persist_knob_cfg("clouds", st.clouds_mul) }
     y += step
 
-    let ao: f32 = ui.slider(mut ctx, "bloodstream.knob.ao", "AO", st.ao_mul, 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
+    let ao: f32 = ui.slider(mut ctx, "bloodstream.knob.ao", "AO", clamp_ao(pr_sanitize_finite_f32(st.ao_mul, 1.0f32)), 0.0f32, 2.5f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(ao, st.ao_mul) { st.ao_mul = clamp_ao(ao); st.dirty_config = true; persist_knob_cfg("ao", st.ao_mul) }
     y += step + s * 3.0f32
 
@@ -3243,7 +3456,10 @@ priv fn render_knobs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
 }
 
 priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: marrow.Rect) needs { marrow.Host } {
-    let s: f32 = ui.ui_scale(ctx)
+    if !bs_rect_is_finite(area) {
+        return
+    }
+    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let x: f32 = area.x
     let y: f32 = area.y + s
     let w: f32 = area.w
@@ -3283,7 +3499,7 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
     }
     y += ctrl_h + s * 3.0f32
 
-    let ms: f32 = ui.slider(mut ctx, "bloodstream.fx.speed", "Speed (ms)", st.transition_ms, 150.0f32, 900.0f32, marrow.rect(x, y, w, ctrl_h))
+    let ms: f32 = ui.slider(mut ctx, "bloodstream.fx.speed", "Speed (ms)", clamp_transition_ms(pr_sanitize_finite_f32(st.transition_ms, 420.0f32)), 150.0f32, 900.0f32, marrow.rect(x, y, w, ctrl_h))
     if knob_changed(ms, st.transition_ms) {
         st.transition_ms = clamp_transition_ms(ms)
         st.dirty_config = true
@@ -3297,10 +3513,10 @@ priv fn render_fx_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, area: 
 /// Renders the embedded `Mods` tab directly via `probe.render_mods_tab_ui` and
 /// returns `None` (reserved for external `marrow.Ui` fallback callers).
 pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marrow.Rect> needs { marrow.Host, marrow.Gpu } {
-    if !st.drawer_open {
+    if !st.drawer_open || host_hud_suppressed() {
         return .None
     }
-    let s: f32 = ui.ui_scale(ctx)
+    let s: f32 = math.clamp_f32(pr_sanitize_pos_f32(ui.ui_scale(ctx), 1.0f32), 1.0f32, 4.0f32)
     let vp: (i32, i32) = marrow.Gpu.viewport()
     let vw: f32 = if ctx.width > 0i32 {
         ctx.width.to_f32()
@@ -3512,10 +3728,12 @@ priv fn bs_u32_to_gl_i32(v: u32) -> i32 {
 /// when `enabled == 0` and gates `isSuppressVanillaClouds()` on `isShaderEnabled()` separately
 /// from `flags` bits `0..1`). When `gbuffers_enabled` or `gbuffer_ready` is `false`, bits `0..2`,
 /// framebuffer/depth handles, and `stage_programs[0..26]` stay `0` while preserving
-/// `BS_SHADER_FLAG_SUPPRESS_CLOUDS`. Performs zero heap allocations.
+/// `BS_SHADER_FLAG_SUPPRESS_CLOUDS`. Returns all zeros when a populated `pass_rt.pack_id`
+/// does not match the currently selected external `.zip` pack ID (preventing stale GL handles
+/// during a pack switch before the new pack initializes). Performs zero heap allocations.
 pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
     let out: [u8; 124] = [0u8; 124]
-    if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready {
+    if active_source_kind(st) != .ExternalZipPack || !st.pass_rt.ready || bs_pass_rt_pack_mismatch(st) {
         return out
     }
     let suppress_clouds: bool = bs_wants_vanilla_clouds_suppressed(st)
@@ -3762,8 +3980,8 @@ pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
 /// any cached transition frame capture so wipes do not sample stale dimensions.
 pub fn resize_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2 } {
     let vp: (f32, f32) = marrow.UiV2.viewport()
-    let w: u32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { std.f32.floor(vp.0).to_u32() } else { 0u32 }
-    let h: u32 = if std.f32.is_finite(vp.1) && vp.1 > 0.0f32 { std.f32.floor(vp.1).to_u32() } else { 0u32 }
+    let w: u32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { math.clamp_f32(std.f32.floor(vp.0), 0.0f32, 4_294_967_040.0f32).to_u32() } else { 0u32 }
+    let h: u32 = if std.f32.is_finite(vp.1) && vp.1 > 0.0f32 { math.clamp_f32(std.f32.floor(vp.1), 0.0f32, 4_294_967_040.0f32).to_u32() } else { 0u32 }
     if w != st.last_view_w || h != st.last_view_h {
         st.last_view_w = w
         st.last_view_h = h
@@ -3813,7 +4031,7 @@ pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
     let dt: f32 = marrow.Core.dt()
     let tick: u64 = marrow.Core.tick()
     if st.bs.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && st.bs.last_stepped_frame != tick {
-        st.bs.trans_progress = gpu.step_transition(mut st.bs.transition, dt)
+        st.bs.trans_progress = math.clamp01(gpu.step_transition(mut st.bs.transition, dt))
         st.bs.last_stepped_frame = tick
     }
     st.bs.pass_rt.host_gbuffers_bound = false
@@ -3849,7 +4067,7 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
     let dt: f32 = marrow.Core.dt()
     let tick: u64 = marrow.Core.tick()
     if st.bs.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && st.bs.last_stepped_frame != tick {
-        st.bs.trans_progress = gpu.step_transition(mut st.bs.transition, dt)
+        st.bs.trans_progress = math.clamp01(gpu.step_transition(mut st.bs.transition, dt))
         st.bs.last_stepped_frame = tick
     }
     bs_as_flush_core_logs(mut st.bs)
@@ -3860,14 +4078,14 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
 /// Stateful SDK v2 `.Hud2d` handler: draws a crisp integer-grid Minecraft-native
 /// Bloodstream status plate via `marrow.UiV2` when `st.bs.drawer_open` is `true`.
 pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if !st.bs.drawer_open {
+    if !st.bs.drawer_open || v2_hud_suppressed() {
         return
     }
     marrow.UiV2.push_layer(marrow.UiLayer.Popover)
     defer marrow.UiV2.pop_layer()
     bs_v2_sync_status(mut st)
     let vp: (f32, f32) = marrow.UiV2.viewport()
-    let vw: f32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { vp.0 } else { DEFAULT_VIEW_W }
+    let vw: f32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 && vp.0 <= 4_294_967_040.0f32 { vp.0 } else { DEFAULT_VIEW_W }
     let pw: f32 = 184.0f32
     let ph: f32 = 64.0f32
     let px: f32 = if vw > pw + 10.0f32 { std.f32.floor(vw - pw - 10.0f32) } else { 10.0f32 }
@@ -3889,7 +4107,7 @@ pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, m
     marrow.UiV2.glyph_run("bloodstream.v2.title", "Bloodstream", px + 8.0f32, py + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
     marrow.UiV2.glyph_run("bloodstream.v2.hint", "B", px + pw - 14.0f32, py + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
     marrow.UiV2.glyph_run("bloodstream.v2.active", active_lbl, px + 8.0f32, py + 24.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
-    marrow.UiV2.glyph_run("bloodstream.v2.meta", "${kind_lbl} | ${st.scanned_zip_count} zip | ${scan_lbl}", px + 8.0f32, py + 40.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("bloodstream.v2.meta", "${kind_lbl} \u{00B7} ${st.scanned_zip_count} zip \u{00B7} ${scan_lbl}", px + 8.0f32, py + 40.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
     let _ = marrow.Core.tick()
     marrow.UiV2.r#region("bloodstream.v2.drawer", panel_r, true)
     bs_as_flush_core_logs(mut st.bs)
@@ -4362,15 +4580,23 @@ pub fn on_world_gbuffer() needs { marrow.Core } {
     let _: bool = world_gbuffer_v2_box(marrow.Core.state_handle_get())
 }
 
-/// Standalone 0-argument `.WorldPost` body for SDK v2 (rename to `on_world_post` once
-/// `packages/runtime` no longer calls legacy `on_world_post(mut st, mut g, ...)`).
+/// Standalone 0-argument `.WorldPost` body for SDK v2.
+///
+/// `BLK-022` / `BLD-038`: `marrow fuse --compile mods/bloodstream` binds `.WorldPost`
+/// to `bloodstream.on_world_post()` and fails `service_wiring` (missing `std.sys.Fs`)
+/// until `packages/runtime` stops calling the legacy 6-arg `on_world_post(...)` so this
+/// entrypoint can be renamed without colliding on the function name.
 pub fn on_world_post_v2() -> u64 needs { marrow.Core } {
     world_post_v2_box(marrow.Core.state_handle_get())
 }
 
 /// Standalone 0-argument `.Hud2d` entrypoint matching `mods/bloodstream/marrow.blood`.
-/// Renders the integer-grid Bloodstream status plate when the anchored drawer is open.
+/// Renders the integer-grid Bloodstream status plate when the anchored drawer is open
+/// and `hud.hidden` is not truthy.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
+    if v2_hud_suppressed() {
+        return
+    }
     let _: bool = hud_2d_v2_box(marrow.Core.state_handle_get())
 }
 
