@@ -579,7 +579,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert core_shut.clot_addr == 0u64 && core_shut.clot_len == 0u64
         let csi: u64 = 0u64
         while csi < MAX_MMAP_SLOTS.to_u64() {
-            assert core_shut.clot_addrs[csi] == 0u64 && core_shut.clot_lens[csi] == 0u64
+            assert core_shut.clot_addrs[csi] == 0u64 && core_shut.clot_lens[csi] == 0u64 && core_shut.clot_gens[csi] == 0u64
             csi += 1u64
         }
         std.hot.box_put<RuntimeCore>(core_h, move core_shut)
@@ -588,7 +588,7 @@ test "headless_lifecycle_clot_rings_bcfg_and_agent" {
         assert b_shut.extra_content_packs.len() == 0u64
         let bsi: u64 = 0u64
         while bsi < MAX_MMAP_SLOTS.to_u64() {
-            assert b_shut.clot_addrs[bsi] == 0u64 && b_shut.clot_lens[bsi] == 0u64
+            assert b_shut.clot_addrs[bsi] == 0u64 && b_shut.clot_lens[bsi] == 0u64 && b_shut.clot_gens[bsi] == 0u64 && b_shut.cached_clot_gens[bsi] == 0u64
             bsi += 1u64
         }
         std.hot.box_put<HostBridge>(bh, move b_shut)
@@ -3634,6 +3634,7 @@ test "mvid_one_frame_cold_pbo_drains_without_dropping_and_preserves_frame_idx" {
 
 priv struct MockDynState {
     priv loaded: bool
+    priv gen: u32
     priv ser_rc: i64
     priv ser_trap: str
     priv load_rc: i32
@@ -3645,13 +3646,16 @@ priv struct MockDynState {
     priv hmask_trap: str
     priv load_calls: u32
     priv retire_calls: u32
+    priv last_expected_abi: i64
     priv last_init_op: u64
+    priv last_init_a0: u64
     priv last_init_a1: u64
 }
 
 priv fn mock_dyn_state_new() -> MockDynState {
     MockDynState {
         loaded: false,
+        gen: 0u32,
         ser_rc: 0i64,
         ser_trap: "",
         load_rc: 0i32,
@@ -3663,7 +3667,9 @@ priv fn mock_dyn_state_new() -> MockDynState {
         hmask_trap: "",
         load_calls: 0u32,
         retire_calls: 0u32,
+        last_expected_abi: 0i64,
         last_init_op: 0u64,
+        last_init_a0: 0u64,
         last_init_a1: 0u64,
     }
 }
@@ -3689,30 +3695,46 @@ priv layer MockReloadDyn(h: u64): ReloadDyn {
         defer std.hot.box_put<MockDynState>(h, move st)
         if st.loaded { 1i32 } else { 0i32 }
     }
-    fn load_slot(_slot: u32, _dll_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        expected_abi: i64,
+        init_op: u64,
+        init_a0: u64,
+        init_a1: u64,
+        mut trap_out: [u8],
+    ) -> i32 {
         let st: MockDynState = std.hot.box_take<MockDynState>(h)
         defer std.hot.box_put<MockDynState>(h, move st)
+        mock_write_trap(mut trap_out, "")
         st.load_calls += 1u32
-        if st.load_rc == 0i32 {
-            st.loaded = true
+        st.last_expected_abi = expected_abi
+        st.last_init_op = init_op
+        st.last_init_a0 = init_a0
+        st.last_init_a1 = init_a1
+        if st.load_rc != 0i32 {
+            return st.load_rc
         }
-        st.load_rc
+        if expected_abi != 0i64 && (st.abi_trap.len() > 0u64 || st.abi_rc != expected_abi) {
+            mock_write_trap(mut trap_out, st.abi_trap)
+            return -6i32
+        }
+        if init_op != 0u64 && (st.init_trap.len() > 0u64 || st.init_rc != 0i64) {
+            mock_write_trap(mut trap_out, st.init_trap)
+            return -7i32
+        }
+        st.loaded = true
+        st.gen += 1u32
+        0i32
     }
-    fn call(_slot: u32, op: u64, _a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
+    fn call(_slot: u32, op: u64, _a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
         let st: MockDynState = std.hot.box_take<MockDynState>(h)
         defer std.hot.box_put<MockDynState>(h, move st)
         mock_write_trap(mut trap_out, "")
         if op == wire.BMOD_OP_SERIALIZE {
             mock_write_trap(mut trap_out, st.ser_trap)
             st.ser_rc
-        } else if op == wire.BMOD_OP_ABI_VER {
-            mock_write_trap(mut trap_out, st.abi_trap)
-            st.abi_rc
-        } else if op == wire.BMOD_OP_INIT || op == wire.BMOD_OP_DESERIALIZE {
-            st.last_init_op = op
-            st.last_init_a1 = a1
-            mock_write_trap(mut trap_out, st.init_trap)
-            st.init_rc
         } else if op == wire.BMOD_OP_HOOKS_MASK {
             mock_write_trap(mut trap_out, st.hmask_trap)
             st.hmask_rc
@@ -3787,7 +3809,8 @@ test "reload_slot_validates_serialize_abi_init_hooks_and_clears_failed_metadata"
         assert core.agent.mod_enabled[12u64]
 
         let s5: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s5.last_init_op == wire.BMOD_OP_INIT
+        assert s5.last_expected_abi == wire.ABI_VERSION.to_i64()
+        assert s5.last_init_op == wire.BMOD_OP_INIT && s5.last_init_a0 == f_addr && s5.gen == 1u32
         s5.ser_rc = 64i64
         s5.hmask_rc = 0i64
         std.hot.box_put<MockDynState>(mh, move s5)
@@ -3798,10 +3821,10 @@ test "reload_slot_validates_serialize_abi_init_hooks_and_clears_failed_metadata"
         assert core.agent.mod_enabled[12u64]
 
         let s6: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s6.last_init_op == wire.BMOD_OP_DESERIALIZE && s6.last_init_a1 == 64u64
+        assert s6.last_init_op == wire.BMOD_OP_DESERIALIZE && s6.last_init_a1 == 64u64 && s6.gen == 2u32
 
-        // 3. Post-load failures (ABI mismatch/trap, init/deserialize non-zero/trap, hooks_mask trap/neg)
-        //    retire the slot, clear dyn_hooks/dyn_paths/metadata, and return negative error codes.
+        // 3. Staged load_slot_ex failures (ABI mismatch/trap, init/deserialize failure/trap)
+        //    roll back atomically without retiring the live module or altering slot generation/metadata.
         let b_prep: HostBridge = std.hot.box_take<HostBridge>(bh)
         let saved_mods: Vec<ModMeta> = std.mem.replace<Vec<ModMeta>>(mut b_prep.mods, default_mod_metas())
         b_prep.dyn_paths.clear()
@@ -3812,76 +3835,94 @@ test "reload_slot_validates_serialize_abi_init_hooks_and_clears_failed_metadata"
         std.hot.box_put<HostBridge>(bh, move b_prep)
         core.dyn_hooks[12u64] = wire.HOOK_CLIENT_TICK
         core.dyn_hooks[0u64] = wire.HOOK_HUD_2D
+        core.agent.mod_enabled[12u64] = true
 
         let s_abi: MockDynState = mock_dyn_state_new()
+        s_abi.loaded = true
+        s_abi.gen = 5u32
         s_abi.abi_rc = 99i64
         std.hot.box_put<MockDynState>(mh, move s_abi)
         provide { MockReloadDyn(mh) } {
             assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -6i32
         }
         let s_abi_after: MockDynState = std.hot.box_take<MockDynState>(mh)
-        assert s_abi_after.retire_calls == 1u32 && !s_abi_after.loaded
-        assert core.dyn_hooks[12u64] == 0u64 && !core.agent.mod_enabled[12u64]
+        assert s_abi_after.retire_calls == 0u32 && s_abi_after.loaded && s_abi_after.gen == 5u32
+        assert core.dyn_hooks[12u64] == wire.HOOK_CLIENT_TICK && core.agent.mod_enabled[12u64]
         let b_chk: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b_chk.dyn_paths.lookup(12u32) is .None
-        assert b_chk.mods[12u64].hooks_mask == 0u64
-        let builtin0_mask: u64 = b_chk.mods[0u64].hooks_mask
+        assert b_chk.dyn_paths.lookup(12u32) == .Some("old.dll")
+        assert b_chk.mods[12u64].hooks_mask == wire.HOOK_CLIENT_TICK
         std.hot.box_put<HostBridge>(bh, move b_chk)
 
-        // Built-in slot 0 ABI trap clears override metadata and restores built-in fallback mask.
+        // Built-in slot 0 ABI trap also preserves the active live override and generation.
         let s_abi0: MockDynState = mock_dyn_state_new()
+        s_abi0.loaded = true
+        s_abi0.gen = 5u32
         s_abi0.abi_trap = "abi trap"
         std.hot.box_put<MockDynState>(mh, move s_abi0)
         provide { MockReloadDyn(mh) } {
             assert reload_slot_with_dyn(mut core, 0u32, dll, sdir) == -6i32
         }
-        assert core.dyn_hooks[0u64] == 0u64
-        assert (core.active_hooks_mask & builtin0_mask) == builtin0_mask
-        assert raw_read_u64(f_addr + wire.HF_ACTIVE_HOOKS_MASK) == core.active_hooks_mask
+        let s_abi0_after: MockDynState = std.hot.box_take<MockDynState>(mh)
+        assert s_abi0_after.retire_calls == 0u32 && s_abi0_after.loaded && s_abi0_after.gen == 5u32
+        assert core.last_error == "abi trap" && core.dyn_hooks[0u64] == wire.HOOK_HUD_2D
         let b_chk0: HostBridge = std.hot.box_take<HostBridge>(bh)
-        assert b_chk0.dyn_paths.lookup(0u32) is .None
-        assert b_chk0.mods[0u64].hooks_mask == builtin0_mask
+        assert b_chk0.dyn_paths.lookup(0u32) == .Some("override.dll")
         std.hot.box_put<HostBridge>(bh, move b_chk0)
 
-        // Init non-zero and deserialize trap -> -7.
-        let _drop_ini: MockDynState = std.hot.box_take<MockDynState>(mh)
+        // Init non-zero on an empty slot -> -7, remains unloaded with gen 0.
         let s_ini: MockDynState = mock_dyn_state_new()
         s_ini.init_rc = -2i64
         std.hot.box_put<MockDynState>(mh, move s_ini)
         provide { MockReloadDyn(mh) } {
             assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -7i32
         }
-        assert !core.agent.mod_enabled[12u64] && core.dyn_hooks[12u64] == 0u64
+        let s_ini_after: MockDynState = std.hot.box_take<MockDynState>(mh)
+        assert s_ini_after.retire_calls == 0u32 && !s_ini_after.loaded && s_ini_after.gen == 0u32
+        assert core.last_error.contains("init failed")
 
-        let _drop_des: MockDynState = std.hot.box_take<MockDynState>(mh)
+        // Deserialize trap on a live slot -> -7, live module and metadata stay untouched.
         let s_des: MockDynState = mock_dyn_state_new()
         s_des.loaded = true
+        s_des.gen = 7u32
         s_des.ser_rc = 16i64
         s_des.init_trap = "des trap"
         std.hot.box_put<MockDynState>(mh, move s_des)
         provide { MockReloadDyn(mh) } {
             assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -7i32
         }
-        assert !core.agent.mod_enabled[12u64] && core.last_error.contains("deserialize trap")
+        let s_des_after: MockDynState = std.hot.box_take<MockDynState>(mh)
+        assert s_des_after.retire_calls == 0u32 && s_des_after.loaded && s_des_after.gen == 7u32
+        assert core.agent.mod_enabled[12u64] && core.dyn_hooks[12u64] == wire.HOOK_CLIENT_TICK
+        assert core.last_error.contains("deserialize trap")
 
-        // Hooks mask negative and trap -> -11.
-        let _drop_hm: MockDynState = std.hot.box_take<MockDynState>(mh)
+        // 4. Hooks mask negative and trap happen AFTER promotion -> retire slot and return -11.
         let s_hm: MockDynState = mock_dyn_state_new()
         s_hm.hmask_rc = -1i64
         std.hot.box_put<MockDynState>(mh, move s_hm)
         provide { MockReloadDyn(mh) } {
             assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -11i32
         }
+        let s_hm_after: MockDynState = std.hot.box_take<MockDynState>(mh)
+        assert s_hm_after.retire_calls == 1u32 && !s_hm_after.loaded
         assert !core.agent.mod_enabled[12u64] && core.dyn_hooks[12u64] == 0u64
 
-        let _drop_hmt: MockDynState = std.hot.box_take<MockDynState>(mh)
         let s_hmt: MockDynState = mock_dyn_state_new()
         s_hmt.hmask_trap = "mask trap"
         std.hot.box_put<MockDynState>(mh, move s_hmt)
         provide { MockReloadDyn(mh) } {
             assert reload_slot_with_dyn(mut core, 12u32, dll, sdir) == -11i32
         }
+        let s_hmt_after: MockDynState = std.hot.box_take<MockDynState>(mh)
+        assert s_hmt_after.retire_calls == 1u32 && !s_hmt_after.loaded
         assert !core.agent.mod_enabled[12u64] && core.last_error.contains("hooks_mask trap")
+        std.hot.box_put<MockDynState>(mh, mock_dyn_state_new())
+
+        // 5. Live msys_dyn_load_slot_ex via reload_slot_inner leaves unloaded slot gen untouched on missing file.
+        let missing_dll: [u8] = "nonexistent_marrow_reload_xyz.dll"
+        let gen_before: u32 = sys.SysC.msys_dyn_gen(200u32)
+        assert reload_slot_inner(mut core, 200u32, missing_dll, sdir) < 0i32
+        assert sys.SysC.msys_dyn_gen(200u32) == gen_before
+        assert sys.SysC.msys_dyn_is_loaded(200u32) == 0i32
 
         // Restore singleton bridge state and free mock state handle.
         let _done_mock: MockDynState = std.hot.box_take<MockDynState>(mh)
@@ -3967,7 +4008,7 @@ test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
         assert ctx_u6.icon_slots.len() == 0u64
         std.hot.box_put<ui.UiContext>(uh, move ctx_u6)
 
-        // 3. Equal-size, same-address remount via set_clot_slot invalidates cached content pack.
+        // 3. Equal-size remount tracks msys_mmap_gen without zeroing cached (addr, len) or churning.
         let cb_a: pack.ClotBuilder = pack.ClotBuilder.new()
         cb_a.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, "PACK-AAAA")
         let ca: Vec<u8> = cb_a.finish()
@@ -3975,33 +4016,68 @@ test "failed_remount_invalidates_ui_icons_and_equal_size_remount_refreshes" {
         cb_b.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, "PACK-BBBB")
         let cb: Vec<u8> = cb_b.finish()
         assert ca.len() == cb.len()
-        let buf_addr: u64 = test_alloc_copy(ca.view_of())
-        defer RtC.mrt_free(buf_addr)
+        let clot_p: str = path_join(dir, "gen_remount.clot")
+        std.sys.Fs.write_atomic(clot_p, ca.view_of())?
+        let cp_b: [u8] = clot_p
 
         let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
         let prev_addrs: [u64; 16] = b0.clot_addrs
         let prev_lens: [u64; 16] = b0.clot_lens
+        let prev_gens: [u64; 16] = b0.clot_gens
         b0.clot_addrs = [0u64; 16]
         b0.clot_lens = [0u64; 16]
+        b0.clot_gens = [0u64; 16]
         b0.cached_clot_addrs = [0u64; 16]
         b0.cached_clot_lens = [0u64; 16]
+        b0.cached_clot_gens = [0u64; 16]
         std.hot.box_put<HostBridge>(bh, move b0)
 
-        set_clot_slot(mut core, 0u32, buf_addr, ca.len())
+        assert mount_clot_core(mut core, 6u32, cp_b) == ca.len().to_i64()
+        let addr_a: u64 = core.clot_addrs[6u64]
+        let gen_a: u64 = core.clot_gens[6u64]
+        assert addr_a != 0u64 && gen_a != 0u64 && gen_a == sys.SysC.msys_mmap_gen(6u32)
         let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b1.cached_clot_addrs[6u64] == addr_a
+        assert b1.cached_clot_lens[6u64] == ca.len()
+        assert b1.cached_clot_gens[6u64] == gen_a
         assert bytes_to_str(b1.sim.content_pack.view_of()) == "PACK-AAAA"
+        // Sentinel byte confirms repeated set_clot_slot with unchanged (addr, len, gen) does not churn.
+        b1.sim.content_pack[0u64] = 'Z'
         std.hot.box_put<HostBridge>(bh, move b1)
 
-        sys.SysC.msys_mem_write(buf_addr, cb.view_of())
-        set_clot_slot(mut core, 0u32, buf_addr, cb.len())
+        set_clot_slot(mut core, 6u32, addr_a, ca.len())
+        let b1_same: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b1_same.sim.content_pack[0u64] == 'Z'
+        // Same-address, equal-size mismatch on cached_clot_gens forces refresh via msys_mmap_copy.
+        b1_same.cached_clot_gens[6u64] = gen_a - 1u64
+        sync_bridge_content_pack(mut b1_same)
+        assert b1_same.cached_clot_gens[6u64] == gen_a
+        assert bytes_to_str(b1_same.sim.content_pack.view_of()) == "PACK-AAAA"
+        std.hot.box_put<HostBridge>(bh, move b1_same)
+
+        // Remount equal-size replacement: msys_mmap_gen advances and content refreshes.
+        std.sys.Fs.write_atomic(clot_p, cb.view_of())?
+        assert mount_clot_core(mut core, 6u32, cp_b) == cb.len().to_i64()
+        let gen_b: u64 = core.clot_gens[6u64]
+        assert gen_b != 0u64 && gen_b != gen_a && gen_b == sys.SysC.msys_mmap_gen(6u32)
         let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        assert b2.cached_clot_gens[6u64] == gen_b
         assert bytes_to_str(b2.sim.content_pack.view_of()) == "PACK-BBBB"
-        b2.clot_addrs = prev_addrs
-        b2.clot_lens = prev_lens
-        b2.cached_clot_addrs = [0u64; 16]
-        b2.cached_clot_lens = [0u64; 16]
-        sync_bridge_content_pack(mut b2)
         std.hot.box_put<HostBridge>(bh, move b2)
+
+        sys.SysC.msys_mmap_close(6u32)
+        clear_clot_slot_state(mut core, 6u32)
+        assert core.clot_gens[6u64] == 0u64 && sys.SysC.msys_mmap_gen(6u32) == 0u64
+
+        let b_rest: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b_rest.clot_addrs = prev_addrs
+        b_rest.clot_lens = prev_lens
+        b_rest.clot_gens = prev_gens
+        b_rest.cached_clot_addrs = [0u64; 16]
+        b_rest.cached_clot_lens = [0u64; 16]
+        b_rest.cached_clot_gens = [0u64; 16]
+        sync_bridge_content_pack(mut b_rest)
+        std.hot.box_put<HostBridge>(bh, move b_rest)
     }
 }
 
@@ -4198,4 +4274,506 @@ test "is_safe_snbt_enforces_grammar_and_rejects_malformed_tokens" {
     // Depth 16 passes, depth 17 fails.
     assert is_safe_snbt("{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:1}}}}}}}}}}}}}}}}", false)
     assert !is_safe_snbt("{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:{a:1}}}}}}}}}}}}}}}}}", false)
+}
+
+@derive(Copy)
+priv struct MockPboRingState {
+    priv next_handle: u64
+    priv active_handle: u64
+    priv creates: u32
+    priv destroys: u32
+    priv resets: u32
+    priv enqueues: u32
+    priv polls: u32
+    priv enq_rc: i32
+    priv poll_ready: bool
+    priv poll_byte: u8
+}
+
+priv fn mock_pbo_ring_new() -> MockPboRingState {
+    MockPboRingState {
+        next_handle: 101u64,
+        active_handle: 0u64,
+        creates: 0u32,
+        destroys: 0u32,
+        resets: 0u32,
+        enqueues: 0u32,
+        polls: 0u32,
+        enq_rc: 1i32,
+        poll_ready: false,
+        poll_byte: 0u8,
+    }
+}
+
+priv layer MockMvidPboRing(h: u64): MvidPboRing {
+    fn create() -> u64 {
+        let st: MockPboRingState = std.hot.box_take<MockPboRingState>(h)
+        defer std.hot.box_put<MockPboRingState>(h, move st)
+        st.creates += 1u32
+        let handle: u64 = st.next_handle
+        st.next_handle += 1u64
+        st.active_handle = handle
+        handle
+    }
+    fn destroy(handle: u64) {
+        let st: MockPboRingState = std.hot.box_take<MockPboRingState>(h)
+        defer std.hot.box_put<MockPboRingState>(h, move st)
+        st.destroys += 1u32
+        if st.active_handle == handle {
+            st.active_handle = 0u64
+        }
+    }
+    fn reset(_handle: u64) {
+        let st: MockPboRingState = std.hot.box_take<MockPboRingState>(h)
+        defer std.hot.box_put<MockPboRingState>(h, move st)
+        st.resets += 1u32
+    }
+    fn enqueue(_handle: u64, _fbo: u32, _x: i32, _y: i32, _w: i32, _h: i32) -> i32 {
+        let st: MockPboRingState = std.hot.box_take<MockPboRingState>(h)
+        defer std.hot.box_put<MockPboRingState>(h, move st)
+        st.enqueues += 1u32
+        st.enq_rc
+    }
+    fn poll(_handle: u64, _fbo: u32, _x: i32, _y: i32, _w: i32, _h: i32, mut out: [u8]) -> i32 {
+        let st: MockPboRingState = std.hot.box_take<MockPboRingState>(h)
+        defer std.hot.box_put<MockPboRingState>(h, move st)
+        st.polls += 1u32
+        if !st.poll_ready {
+            return 0i32
+        }
+        let i: u64 = 0u64
+        while i < out.len() {
+            out[i] = if (i & 3u64) == 3u64 { 0u8 } else { st.poll_byte }
+            i += 1u64
+        }
+        out.len().to_i32()
+    }
+}
+
+test "mvid_dedicated_pbo_ring_lifecycle_and_draining" {
+    provide { sys.SysC, std.sys.SystemFs, std.sys.SystemEnv } {
+        let out_dir: str = test_temp_subdir("mvid-ring")
+        std.sys.Fs.make_dir_all(out_dir)?
+        let out_path: str = path_join(out_dir, "ring.mvid")
+        let rh: u64 = std.hot.box_new<MockPboRingState>(mock_pbo_ring_new())
+
+        let core: RuntimeCore = RuntimeCore.new()
+        core.game_dir = out_dir.clone()
+        core.gl_ready = true
+        let cfg: video.RecordConfig = video.RecordConfig {
+            width: 1u32,
+            height: 1u32,
+            fps: 60u32,
+            crf: 18u8,
+            max_frames: 2u64,
+            pbo_depth: 2u8,
+            pace: video.PaceMode.FixedStep,
+            codec: video.RecordCodec.MvidRle,
+            flip_y: false,
+            stage: video.STAGE_FINAL,
+        }
+        core.agent.rec = video.RecordSession.start(cfg, out_path, 1_000_000u64)
+
+        // Frame 1: creates dedicated ring and enqueues slot 0 without polling.
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 10u64)
+        provide { MockMvidPboRing(rh) } {
+            mvid_capture_gl_frame_with_ring(mut core, 1i32, 1i32)
+        }
+        assert core.mvid.active && core.mvid.pbo_ring == 101u64 && core.mvid.pending_count == 1u8
+
+        // Frame 2: poll returns 0 (pending); enqueues slot 1 and enters Draining.
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 11u64)
+        provide { MockMvidPboRing(rh) } {
+            mvid_capture_gl_frame_with_ring(mut core, 1i32, 1i32)
+        }
+        assert core.mvid.pending_count == 2u8 && core.agent.rec.state == video.RecordState.Draining
+
+        // Frame 3: Draining polls without enqueuing new work; commits frame 10 (byte 42).
+        let st3: MockPboRingState = std.hot.box_take<MockPboRingState>(rh)
+        assert st3.creates == 1u32 && st3.polls == 1u32 && st3.enqueues == 2u32 && st3.destroys == 0u32
+        st3.poll_ready = true
+        st3.poll_byte = 42u8
+        std.hot.box_put<MockPboRingState>(rh, move st3)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 12u64)
+        provide { MockMvidPboRing(rh) } {
+            mvid_capture_gl_frame_with_ring(mut core, 1i32, 1i32)
+        }
+        assert core.mvid.active && core.mvid.pending_count == 1u8 && core.mvid.frame_count == 1u32
+
+        // Frame 4: Draining commits frame 11 (byte 99), finalizes file, and destroys ring.
+        let st4: MockPboRingState = std.hot.box_take<MockPboRingState>(rh)
+        assert st4.enqueues == 2u32 && st4.polls == 2u32 && st4.destroys == 0u32
+        st4.poll_byte = 99u8
+        std.hot.box_put<MockPboRingState>(rh, move st4)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 13u64)
+        provide { MockMvidPboRing(rh) } {
+            mvid_capture_gl_frame_with_ring(mut core, 1i32, 1i32)
+        }
+        assert !core.mvid.active && core.mvid.pbo_ring == 0u64
+
+        let st_done: MockPboRingState = std.hot.box_take<MockPboRingState>(rh)
+        assert st_done.creates == 1u32 && st_done.enqueues == 2u32 && st_done.polls == 3u32
+        assert st_done.destroys == 1u32 && st_done.active_handle == 0u64
+        std.hot.box_put<MockPboRingState>(rh, move st_done)
+
+        let raw: Vec<u8> = std.sys.Fs.read(out_path)?
+        let stream: video.MvidStream = video.decode_mvid_stream(raw.view_of(), 64u64, 16u32)?
+        assert stream.header.frame_count == 2u32
+        assert stream.frames[0u64].frame_idx == 10u64 && stream.frames[0u64].pixels[0u64] == 42u8
+        assert stream.frames[1u64].frame_idx == 11u64 && stream.frames[1u64].pixels[0u64] == 99u8
+        assert stream.frames[1u64].pixels[3u64] == 255u8
+
+        // 1-frame recording: 100 consecutive zero-byte polls NEVER discard the pending slot,
+        // and draining succeeds even after the viewport shrinks below capture dimensions (0x0 / 1x1).
+        let cfg1: video.RecordConfig = video.RecordConfig {
+            width: 4u32,
+            height: 4u32,
+            fps: 60u32,
+            crf: 18u8,
+            max_frames: 1u64,
+            pbo_depth: 2u8,
+            pace: video.PaceMode.FixedStep,
+            codec: video.RecordCodec.MvidRle,
+            flip_y: false,
+            stage: video.STAGE_FINAL,
+        }
+        let st_w: MockPboRingState = std.hot.box_take<MockPboRingState>(rh)
+        st_w.poll_ready = false
+        st_w.poll_byte = 77u8
+        std.hot.box_put<MockPboRingState>(rh, move st_w)
+        core.agent.rec = video.RecordSession.start(cfg1, "", 1_500_000u64)
+        wire.put_u64_le(mut core.frame.bytes, wire.HF_FRAME_INDEX, 20u64)
+        provide { MockMvidPboRing(rh) } {
+            mvid_capture_gl_frame_with_ring(mut core, 4i32, 4i32)
+            assert core.mvid.active && core.mvid.pending_count == 1u8 && core.agent.rec.state == video.RecordState.Draining
+            let pi: u32 = 0u32
+            while pi < 100u32 {
+                // Viewport shrunk to 2x2 (< 4x4) during 100 unsignaled polls: still polling, never dropping, never enqueuing.
+                mvid_capture_gl_frame_with_ring(mut core, 2i32, 2i32)
+                assert core.mvid.active && core.mvid.pending_count == 1u8
+                assert core.agent.rec.ring.dropped_frames == 0u64
+                pi += 1u32
+            }
+            let st_r: MockPboRingState = std.hot.box_take<MockPboRingState>(rh)
+            assert st_r.enqueues == 3u32 && st_r.polls == 103u32 && st_r.destroys == 1u32
+            st_r.poll_ready = true
+            std.hot.box_put<MockPboRingState>(rh, move st_r)
+            // Viewport minimized to 0x0: pending 4x4 PBO still drains cleanly and destroys ring.
+            mvid_capture_gl_frame_with_ring(mut core, 0i32, 0i32)
+        }
+        assert !core.mvid.active && core.mvid.pbo_ring == 0u64
+        assert core.agent.rec.encoded_frames == 1u64 && core.agent.rec.ring.dropped_frames == 0u64
+
+        // Enqueue error on empty ring triggers reset; finalize destroys ring.
+        let st_err: MockPboRingState = std.hot.box_take<MockPboRingState>(rh)
+        st_err.enq_rc = -1i32
+        std.hot.box_put<MockPboRingState>(rh, move st_err)
+        core.agent.rec = video.RecordSession.start(cfg, "", 2_000_000u64)
+        provide { MockMvidPboRing(rh) } {
+            mvid_capture_gl_frame_with_ring(mut core, 1i32, 1i32)
+            mvid_finalize_with_ring(mut core)
+        }
+        let st_end: MockPboRingState = std.hot.box_take<MockPboRingState>(rh)
+        assert st_end.creates == 3u32 && st_end.resets == 1u32 && st_end.destroys == 3u32
+        assert core.mvid.pbo_ring == 0u64
+    }
+}
+
+priv fn test_encode_item_rect_req(id: str, stack: marrow.ItemView, r: marrow.Rect) -> Vec<u8> {
+    let id_b: [u8] = id
+    let iv_b: Vec<u8> = marrow.encode_item_view(stack)
+    let r_buf: [u8; 16] = [0u8; 16]
+    assert marrow.encode_rect(mut r_buf, r)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64 + id_b.len() + iv_b.len() + 16u64)
+    let len_buf: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut len_buf, 0u64, id_b.len().to_u32())
+    let i0: u64 = 0u64
+    while i0 < 4u64 { out.push_byte(len_buf[i0]); i0 += 1u64 }
+    let i1: u64 = 0u64
+    while i1 < id_b.len() { out.push_byte(id_b[i1]); i1 += 1u64 }
+    let i2: u64 = 0u64
+    while i2 < iv_b.len() { out.push_byte(iv_b[i2]); i2 += 1u64 }
+    let i3: u64 = 0u64
+    while i3 < 16u64 { out.push_byte(r_buf[i3]); i3 += 1u64 }
+    out.into_vec()
+}
+
+test "vtable_dispatch_ui_v2_and_core_mod_meta_is_builtin" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        let uh: u64 = ui_handle()
+        let bh: u64 = bridge_handle()
+        let prev_ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+        defer {
+            let _drop: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            std.hot.box_put<ui.UiContext>(uh, move prev_ctx)
+        }
+        let granted: u64 = abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_UI
+        RtC.mrt_slot_caps_set(3u32, granted, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(3u32, 0u64, 0u32)
+
+        let in_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        let out_addr: u64 = RtC.mrt_alloc_zero(256u64)
+        defer RtC.mrt_free(in_addr)
+        defer RtC.mrt_free(out_addr)
+
+        // 1. build_mod_info and OP_CORE_MOD_META set is_builtin == (slot < BUILTIN_MOD_COUNT).
+        let b_snap: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let mi0: marrow.ModInfo = build_mod_info(b_snap.mods.view_of(), 0u32)
+        let mi7: marrow.ModInfo = build_mod_info(b_snap.mods.view_of(), BUILTIN_MOD_COUNT - 1u32)
+        let mi8: marrow.ModInfo = build_mod_info(b_snap.mods.view_of(), BUILTIN_MOD_COUNT)
+        std.hot.box_put<HostBridge>(bh, move b_snap)
+        assert mi0.is_builtin && mi7.is_builtin && !mi8.is_builtin
+
+        let slot_req: [u8; 4] = [0u8; 4]
+        wire.put_u32_le(mut slot_req, 0u64, 0u32)
+        sys.SysC.msys_mem_write(in_addr, slot_req)
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, marrow.OP_CORE_MOD_META, in_addr, 3u32, out_addr, 32u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, marrow.OP_CORE_MOD_META, in_addr, 4u32, out_addr, 31u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, marrow.OP_CORE_MOD_META, in_addr, 4u32, out_addr, 32u32) == 32i32
+        let mi_wire0: [u8; 32] = [0u8; 32]
+        sys.SysC.msys_mem_copy(out_addr, mut mi_wire0)
+        let .Some(dec0) = marrow.decode_mod_info(mi_wire0) else { assert false; return }
+        assert dec0.slot == 0u32 && dec0.is_builtin
+
+        wire.put_u32_le(mut slot_req, 0u64, 42u32)
+        sys.SysC.msys_mem_write(in_addr, slot_req)
+        assert mrt_svc_dispatch(abi_vtable.SVC_CORE, 0u64, 3u32, marrow.OP_CORE_MOD_META, in_addr, 4u32, out_addr, 32u32) == 32i32
+        sys.SysC.msys_mem_copy(out_addr, mut mi_wire0)
+        let .Some(dec42) = marrow.decode_mod_info(mi_wire0) else { assert false; return }
+        assert dec42.slot == 42u32 && !dec42.is_builtin
+
+        // 2. OP_UI_SET_SCROLL_OFFSET, OP_UI_SCROLL_OFFSET, and OP_UI_CAPTURE_MOUSE.
+        let ctx_f: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut ctx_f, 320i32, 240i32, 1.0f32, 20.0f32, 20.0f32, false, false, -1.0f32)
+        assert !ui.want_capture_mouse(ctx_f)
+        std.hot.box_put<ui.UiContext>(uh, move ctx_f)
+
+        let set_req: Vec<u8> = marrow.encode_ui_set_scroll_offset_req("list", 40.0f32)
+        sys.SysC.msys_mem_write(in_addr, set_req.view_of())
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_SET_SCROLL_OFFSET, in_addr, set_req.len().to_u32(), 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+
+        let area: marrow.Rect = marrow.Rect { x: 0.0f32, y: 0.0f32, w: 100.0f32, h: 100.0f32 }
+        let get_req: Vec<u8> = marrow.encode_ui_scroll_offset_req("list", area, 300.0f32, 100.0f32, 20.0f32)
+        sys.SysC.msys_mem_write(in_addr, get_req.view_of())
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_SCROLL_OFFSET, in_addr, get_req.len().to_u32(), out_addr, 2u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_SCROLL_OFFSET, in_addr, 2u32, out_addr, 4u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_SCROLL_OFFSET, in_addr, get_req.len().to_u32(), out_addr, 4u32) == 4i32
+        let f_buf: [u8; 4] = [0u8; 4]
+        sys.SysC.msys_mem_copy(out_addr, mut f_buf)
+        let .Some(scroll_y) = marrow.decode_f32_resp(f_buf) else { assert false; return }
+        assert scroll_y > 59.9f32 && scroll_y < 60.1f32
+
+        // Reset scroll frame without mouse capture, then test OP_UI_CAPTURE_MOUSE.
+        let ctx_c: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        ui.begin_frame_logical(mut ctx_c, 320i32, 240i32, 1.0f32, 20.0f32, 20.0f32, false, false, 0.0f32)
+        assert !ui.want_capture_mouse(ctx_c)
+        std.hot.box_put<ui.UiContext>(uh, move ctx_c)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_CAPTURE_MOUSE, in_addr, 1u32, 0u64, 0u32) == abi_vtable.SVC_ERR_BAD_ARG
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_CAPTURE_MOUSE, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        let ctx_c2: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ui.want_capture_mouse(ctx_c2)
+        let inst_before: u32 = ctx_c2.inst_count
+        std.hot.box_put<ui.UiContext>(uh, move ctx_c2)
+
+        // 3. OP_UI_SURFACE preserves SURF_FLAG_BORDER_ONLY (4 crisp strokes, no fill).
+        let s_req: [u8; 40] = [0u8; 40]
+        assert marrow.encode_rect(mut s_req[0u64..16u64], marrow.Rect { x: 4.0f32, y: 4.0f32, w: 30.0f32, h: 30.0f32 })
+        let bstyle: marrow.SurfaceStyle = marrow.SurfaceStyle {
+            mode: marrow.SURF_SOLID_RECT,
+            rgba0: 0xFF00_00FFu32,
+            rgba1: 0x00FF_00FFu32,
+            radius_px: 0u8,
+            border_half_px: 4u8,
+            uv: (0u16, 0u16, 0u16, 0u16),
+            aux: (0u8, 0u8, 0u8, 0u8),
+            flags: marrow.SURF_FLAG_BORDER | marrow.SURF_FLAG_BORDER_ONLY,
+        }
+        assert marrow.encode_surface_style(mut s_req[16u64..40u64], bstyle)
+        sys.SysC.msys_mem_write(in_addr, s_req)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_SURFACE, in_addr, 40u32, 0u64, 0u32) == abi_vtable.SVC_ERR_OK
+        let ctx_s: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_s.inst_count - inst_before == 4u32
+        std.hot.box_put<ui.UiContext>(uh, move ctx_s)
+
+        // 4. OP_UI_SLOT + OP_UI_HOVERED_INGREDIENT round-trip ItemView.key and count_i64.
+        assert marrow.encode_item_view(marrow.item_view_empty()).len() == SVC_ITEM_VIEW_FIXED_BYTES
+        let gem: marrow.ItemView = marrow.ItemView {
+            id: "minecraft:diamond",
+            nbt_hash: 77u64,
+            count: 64u32,
+            max_damage: 0u32,
+            damage: 0u32,
+            cooldown01: 0.0f32,
+            glint: true,
+            is_fluid: false,
+            key: 0xCAFE_BABE_1234_5678u64,
+            count_i64: 9_000_000_001i64,
+        }
+        let slot_ui_req: Vec<u8> = test_encode_item_rect_req("gem_slot", gem, marrow.Rect { x: 10.0f32, y: 10.0f32, w: 20.0f32, h: 20.0f32 })
+        sys.SysC.msys_mem_write(in_addr, slot_ui_req.view_of())
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_SLOT, in_addr, slot_ui_req.len().to_u32(), out_addr, 4u32) == 4i32
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_HOVERED_INGREDIENT, 0u64, 0u32, out_addr, 4u32) == abi_vtable.SVC_ERR_TOO_SMALL
+        let got_n: i32 = mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_HOVERED_INGREDIENT, 0u64, 0u32, out_addr, 256u32)
+        assert got_n > 0i32
+        let hov_buf: Vec<u8> = Vec.filled<u8>(got_n.to_u64(), 0u8)
+        sys.SysC.msys_mem_copy(out_addr, mut hov_buf.view_of_mut())
+        let .Some(hov_opt) = marrow.decode_opt_item_view_resp(hov_buf.view_of()) else { assert false; return }
+        let .Some(hov) = hov_opt else { assert false; return }
+        assert hov.id == "minecraft:diamond" && hov.nbt_hash == 77u64 && hov.glint
+        assert hov.key == 0xCAFE_BABE_1234_5678u64 && hov.count_i64 == 9_000_000_001i64
+
+        // Missing SVC_UI capability denies OP_UI_CAPTURE_MOUSE.
+        RtC.mrt_slot_caps_set(3u32, abi_vtable.SVC_BIT_CORE, BMOD_SLOT_FLAG_ACTIVE)
+        assert mrt_svc_dispatch(abi_vtable.SVC_UI, 0u64, 3u32, marrow.OP_UI_CAPTURE_MOUSE, 0u64, 0u32, 0u64, 0u32) == abi_vtable.SVC_ERR_DENIED
+    }
+}
+
+test "prim_hex_nibble_parity_and_mc_default_font_json" {
+    // 1. Exhaustive 0..=255 parity for prim.hex_nibble plus parse_hex_rgba / decode_hex_strict.
+    let b: u32 = 0u32
+    while b < 256u32 {
+        let c: u8 = b.to_u8()
+        let expected: Option<u8> = if c >= '0' && c <= '9' {
+            .Some(c - '0')
+        } else if c >= 'a' && c <= 'f' {
+            .Some(c - 'a' + 10u8)
+        } else if c >= 'A' && c <= 'F' {
+            .Some(c - 'A' + 10u8)
+        } else {
+            .None
+        }
+        assert prim.hex_nibble(c) == expected
+        b += 1u32
+    }
+    assert parse_hex_rgba("#DeAdBeEf") == .Some(0xDEAD_BEEFu32)
+    assert parse_hex_rgba("0x01020304") == .Some(0x0102_0304u32)
+    assert parse_hex_rgba("0") == .Some(0u32)
+    assert parse_hex_rgba("#1234567g") is .None
+    let .Some(dec_hex) = decode_hex_strict("0aFF", 8u64) else { assert false; return }
+    assert dec_hex.len() == 2u64 && dec_hex[0u64] == 0x0Au8 && dec_hex[1u64] == 0xFFu8
+    assert decode_hex_strict("0aF", 8u64) is .None
+
+    // 2. ui.mc_font_default_json via rt_set_config and .clot VFS, falling back to ascii.png on bad/absent.
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let uh: u64 = ui_handle()
+        let prev_ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+        let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let prev_json: Vec<u8> = std.mem.replace<Vec<u8>>(mut core.mc_font_default_json, Vec.new<u8>())
+        let mods: BuiltinMods = BuiltinMods.new()
+
+        let valid_json: str = "{\"providers\":[{\"type\":\"space\",\"advances\":{\" \":4}}]}"
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", "{bad") == -2i32
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json_hex", "zz") == -2i32
+        let ctx_bad: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !ctx_bad.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, move ctx_bad)
+
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json", valid_json.clone()) == 0i32
+        let ctx_ok: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_ok.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        // apply_pending_mc_fonts reapplies staged default.json to a fresh UiContext.
+        apply_pending_mc_fonts(core)
+        let ctx_re: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_re.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        // Hex-encoded default.json also loads cleanly.
+        let vj_b: [u8] = valid_json
+        assert apply_config_inner(mut core, mut mods, 0u64, "ui.mc_font_default_json_hex", test_encode_hex(vj_b, false)) == 0i32
+        let ctx_hx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_hx.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, ui.UiContext.new())
+
+        // .clot VFS assets/minecraft/font/default.json loads when no explicit config JSON is staged.
+        core.mc_font_default_json = Vec.new<u8>()
+        let vfs_core: RuntimeCore = RuntimeCore.new()
+        apply_pending_mc_fonts(vfs_core)
+        let ctx_abs: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert !ctx_abs.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, move ctx_abs)
+
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        pack.ClotBuilder.add_asset(mut cb, MC_FONT_DEFAULT_VFS_PATH, vj_b)
+        let clot_raw: Vec<u8> = cb.finish()
+        let clot_addr: u64 = test_alloc_copy(clot_raw.view_of())
+        defer RtC.mrt_free(clot_addr)
+        vfs_core.clot_addrs[0u64] = clot_addr
+        vfs_core.clot_lens[0u64] = clot_raw.len()
+        apply_pending_mc_fonts(vfs_core)
+        let ctx_vfs: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        assert ctx_vfs.use_unicode_atlas
+        std.hot.box_put<ui.UiContext>(uh, move prev_ctx)
+
+        core.mc_font_default_json = move prev_json
+        std.hot.box_put<RuntimeCore>(ch, move core)
+    }
+}
+
+test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
+    provide { sys.SysC, RtC } {
+        assert MAX_MERGED_BLOCK_PROP_LINKS == 65_535u64
+        let sp: content.StatePropSpec = content.StatePropSpec {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+            values_off: 0u32, values_len: 0u32,
+            kind: 0u8, bit_width: 1u8, value_count: 2u16, min_val: 0i16, default_val: 0u16,
+        }
+        let p0: u64 = content.id_hash("demo", "lit")
+        let p1: u64 = content.id_hash("demo", "powered")
+
+        let b0: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        b0.add_state_prop("demo", "lit", "false,true", sp)
+        b0.add_state_prop("demo", "powered", "false,true", sp)
+        b0.add_block("demo", "lamp_a", test_make_block_def(1.0f32, 0u32))
+        let h0: [u64; 2] = [p0, p1]
+        assert b0.set_block_state_props("demo", "lamp_a", h0)
+        let m0: Vec<u8> = b0.finish()
+        let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb0.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m0.view_of())
+        let c0: Vec<u8> = cb0.finish()
+
+        let b1: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        b1.add_state_prop("demo", "lit", "false,true", sp)
+        b1.add_state_prop("demo", "powered", "false,true", sp)
+        // Duplicate block lamp_a is skipped (does not double-count links); lamp_b adds 2 new distinct links.
+        b1.add_block("demo", "lamp_a", test_make_block_def(2.0f32, 0u32))
+        assert b1.set_block_state_props("demo", "lamp_a", h0)
+        b1.add_block("demo", "lamp_b", test_make_block_def(1.0f32, 0u32))
+        assert b1.set_block_state_props("demo", "lamp_b", h0)
+        let m1: Vec<u8> = b1.finish()
+        let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m1.view_of())
+        let c1: Vec<u8> = cb1.finish()
+
+        let a0: u64 = test_alloc_copy(c0.view_of())
+        let a1: u64 = test_alloc_copy(c1.view_of())
+        defer RtC.mrt_free(a0)
+        defer RtC.mrt_free(a1)
+        let addrs: [u64; 16] = [0u64; 16]
+        let lens: [u64; 16] = [0u64; 16]
+        let gens: [u64; 16] = [0u64; 16]
+        addrs[0u64] = a0
+        lens[0u64] = c0.len()
+        addrs[1u64] = a1
+        lens[1u64] = c1.len()
+
+        // Combined distinct links = 4 (2 on lamp_a + 2 on lamp_b): limit 4 succeeds, limit 3 fails with TOO_LARGE.
+        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 4u64) > 0i64
+        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 3u64) == QUERY_STATUS_TOO_LARGE
+
+        // Stale non-zero mmap generation fails closed with QUERY_STATUS_UNAVAILABLE instead of raw copy.
+        gens[0u64] = 0xDEAD_BEEF_CAFE_0001u64
+        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 64u64) == QUERY_STATUS_UNAVAILABLE
+    }
 }

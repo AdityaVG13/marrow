@@ -57,6 +57,8 @@ priv const BMOD_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
 priv const BMOD_CACHE_LEAF: str = ".marrow/cache"
 priv const BMOD_MODS_LEAF: str = "mods"
 priv const BMOD_SVC_CORE_OP_VERSION: u32 = 0u32
+priv const SVC_MAX_IN_BYTES: u32 = 65_536u32
+priv const SVC_ITEM_VIEW_FIXED_BYTES: u64 = 46u64
 priv const BMOD_OS_LINUX: u8 = 0u8
 priv const BMOD_OS_MACOS: u8 = 1u8
 priv const BMOD_OS_WINDOWS: u8 = 2u8
@@ -929,23 +931,16 @@ pub fn extract_and_load_clot_bmod(
     load_bmod_file(mut ldr, cached_path, frame_addr, allowed_caps, host_caps_mask, mc_code)
 }
 
-/// Pure capability-checked core of `mrt_svc_dispatch` using `abi_vtable.op_is_allowed`.
-///
-/// Verifies slot bounds, active/quarantine state, capability authorization, and
-/// non-null input/output buffers before dispatching `(svc_id, op)`.
-pub fn svc_dispatch_checked(
+priv fn svc_validate_call(
     svc_id: u32,
     granted_caps: u64,
     slot_flags: u32,
-    host_ctx: u64,
     mod_slot: u32,
-    op: u32,
     in_ptr: u64,
     in_len: u32,
     out_ptr: u64,
     out_cap: u32,
-) -> i32 needs { sys.SysC } {
-    let _ctx: u64 = host_ctx
+) -> i32 {
     if mod_slot >= MAX_MOD_SLOTS {
         return abi_vtable.SVC_ERR_BAD_ARG
     }
@@ -960,18 +955,242 @@ pub fn svc_dispatch_checked(
     if (in_len > 0u32 && in_ptr == 0u64) || (out_cap > 0u32 && out_ptr == 0u64) {
         return abi_vtable.SVC_ERR_BAD_ARG
     }
-    if svc_id == abi_vtable.SVC_CORE && op == BMOD_SVC_CORE_OP_VERSION {
-        if out_cap > 0u32 && out_cap < 4u32 {
+    abi_vtable.SVC_ERR_OK
+}
+
+priv fn svc_decode_item_rect_req(src: [u8]) -> Option<(str, marrow.ItemView, marrow.Rect)> {
+    if !prim.has_range(src.len(), 0u64, 4u64) {
+        return .None
+    }
+    let id_len: u64 = wire.get_u32_le(src, 0u64).to_u64()
+    if !prim.has_range(src.len(), 4u64, id_len) {
+        return .None
+    }
+    let id_slice: [u8] = src[4u64..4u64 + id_len]
+    if !std.bytes.is_valid_utf8(id_slice) {
+        return .None
+    }
+    let id: str = bytes_to_str(id_slice)
+    let item_off: u64 = 4u64 + id_len
+    if !prim.has_range(src.len(), item_off, 4u64) {
+        return .None
+    }
+    let sid_len: u64 = wire.get_u32_le(src, item_off).to_u64()
+    let item_bytes: u64 = SVC_ITEM_VIEW_FIXED_BYTES + sid_len
+    if !prim.has_range(src.len(), item_off, item_bytes) {
+        return .None
+    }
+    let .Some(stack) = marrow.decode_item_view(src[item_off..item_off + item_bytes]) else {
+        return .None
+    }
+    let rect_off: u64 = item_off + item_bytes
+    if src.len() - rect_off != marrow.RECT_WIRE_BYTES {
+        return .None
+    }
+    let .Some(r) = marrow.decode_rect(src[rect_off..src.len()]) else {
+        return .None
+    }
+    .Some((move id, move stack, r))
+}
+
+priv fn svc_is_handled_ui_op(op: u32) -> bool {
+    op == marrow.OP_UI_SURFACE
+        || op == marrow.OP_UI_ITEM
+        || op == marrow.OP_UI_SLOT
+        || op == marrow.OP_UI_HOVERED_INGREDIENT
+        || op == marrow.OP_UI_SCROLL_OFFSET
+        || op == marrow.OP_UI_SET_SCROLL_OFFSET
+        || op == marrow.OP_UI_CAPTURE_MOUSE
+}
+
+priv fn svc_dispatch_ui_bytes(
+    mut ctx: ui.UiContext,
+    op: u32,
+    in_bytes: [u8],
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    if op == marrow.OP_UI_SCROLL_OFFSET {
+        let .Some((id, area, content_h, view_h, step_px)) = marrow.decode_ui_scroll_offset_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < 4u32 {
             return abi_vtable.SVC_ERR_TOO_SMALL
         }
-        if out_cap >= 4u32 {
-            let ver_buf: [u8; 4] = [0u8; 4]
-            wire.put_u32_le(mut ver_buf, 0u64, abi_vtable.ABI_VTABLE_VERSION)
-            sys.SysC.msys_mem_write(out_ptr, ver_buf)
+        let y: f32 = ui.update_scroll_offset(mut ctx, id, area, content_h, view_h, step_px)
+        let out_buf: [u8; 4] = [0u8; 4]
+        if !marrow.encode_f32_resp(mut out_buf, y) {
+            return abi_vtable.SVC_ERR_BAD_ARG
         }
-        return abi_vtable.SVC_ERR_OK
+        sys.SysC.msys_mem_write(out_ptr, out_buf)
+        4i32
+    } else if op == marrow.OP_UI_SET_SCROLL_OFFSET {
+        let .Some((id, y)) = marrow.decode_ui_set_scroll_offset_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        ui.set_scroll_offset(mut ctx, id, y)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_CAPTURE_MOUSE {
+        if in_bytes.len() != 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        ui.set_capture_mouse(mut ctx, true)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_SURFACE {
+        let need: u64 = marrow.RECT_WIRE_BYTES + marrow.SURFACE_STYLE_WIRE_BYTES
+        if in_bytes.len() != need {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let .Some(r) = marrow.decode_rect(in_bytes[0u64..marrow.RECT_WIRE_BYTES]) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let .Some(style) = marrow.decode_surface_style(in_bytes[marrow.RECT_WIRE_BYTES..need]) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        ui.surface(mut ctx, r, style)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_ITEM {
+        let .Some((id, stack, r)) = svc_decode_item_rect_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        ui.item(mut ctx, id, stack, r)
+        abi_vtable.SVC_ERR_OK
+    } else if op == marrow.OP_UI_SLOT {
+        let .Some((id, stack, r)) = svc_decode_item_rect_req(in_bytes) else {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if out_cap < marrow.SLOT_ACTION_WIRE_BYTES.to_u32() {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        let act: marrow.SlotAction = ui.slot(mut ctx, id, stack, r)
+        let out_buf: [u8; 4] = [0u8; 4]
+        if !marrow.encode_slot_action(mut out_buf, act) {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        sys.SysC.msys_mem_write(out_ptr, out_buf)
+        marrow.SLOT_ACTION_WIRE_BYTES.to_i32()
+    } else if op == marrow.OP_UI_HOVERED_INGREDIENT {
+        if in_bytes.len() != 0u64 {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        let resp: Vec<u8> = marrow.encode_opt_item_view_resp(ui.hovered_ingredient(ctx))
+        if out_cap.to_u64() < resp.len() {
+            return abi_vtable.SVC_ERR_TOO_SMALL
+        }
+        sys.SysC.msys_mem_write(out_ptr, resp.view_of())
+        resp.len().to_i32()
+    } else {
+        abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+}
+
+priv fn svc_dispatch_with_handles(
+    svc_id: u32,
+    granted_caps: u64,
+    slot_flags: u32,
+    host_ctx: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+    uh: u64,
+    bh: u64,
+) -> i32 needs { sys.SysC } {
+    let _ctx: u64 = host_ctx
+    let vrc: i32 = svc_validate_call(svc_id, granted_caps, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
+    if vrc != abi_vtable.SVC_ERR_OK {
+        return vrc
+    }
+    if svc_id == abi_vtable.SVC_CORE {
+        if op == BMOD_SVC_CORE_OP_VERSION {
+            if out_cap > 0u32 && out_cap < 4u32 {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            if out_cap >= 4u32 {
+                let ver_buf: [u8; 4] = [0u8; 4]
+                wire.put_u32_le(mut ver_buf, 0u64, abi_vtable.ABI_VTABLE_VERSION)
+                sys.SysC.msys_mem_write(out_ptr, ver_buf)
+            }
+            return abi_vtable.SVC_ERR_OK
+        }
+        if op == marrow.OP_CORE_MOD_META {
+            if in_len != 4u32 {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            if out_cap < marrow.MOD_INFO_WIRE_BYTES.to_u32() {
+                return abi_vtable.SVC_ERR_TOO_SMALL
+            }
+            if bh == 0u64 {
+                return abi_vtable.SVC_ERR_UNSUPPORTED
+            }
+            let in_buf: [u8; 4] = [0u8; 4]
+            sys.SysC.msys_mem_copy(in_ptr, mut in_buf)
+            let .Some(target_slot) = marrow.decode_u32_resp(in_buf) else {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            let info: marrow.ModInfo = build_mod_info(b.mods.view_of(), target_slot)
+            std.hot.box_put<HostBridge>(bh, move b)
+            let out_buf: [u8; 32] = [0u8; 32]
+            if !marrow.encode_mod_info(mut out_buf, info) {
+                return abi_vtable.SVC_ERR_BAD_ARG
+            }
+            sys.SysC.msys_mem_write(out_ptr, out_buf)
+            return marrow.MOD_INFO_WIRE_BYTES.to_i32()
+        }
+        return abi_vtable.SVC_ERR_UNKNOWN_OP
+    }
+    if svc_id == abi_vtable.SVC_UI && svc_is_handled_ui_op(op) {
+        if in_len > SVC_MAX_IN_BYTES {
+            return abi_vtable.SVC_ERR_BAD_ARG
+        }
+        if uh == 0u64 {
+            return abi_vtable.SVC_ERR_UNSUPPORTED
+        }
+        let ctx: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+        defer std.hot.box_put<ui.UiContext>(uh, move ctx)
+        if in_len == 0u32 {
+            let empty: [u8; 0] = []
+            return svc_dispatch_ui_bytes(mut ctx, op, empty, out_ptr, out_cap)
+        }
+        let req: Vec<u8> = read_abi_bytes(in_ptr, in_len.to_u64())
+        return svc_dispatch_ui_bytes(mut ctx, op, req.view_of(), out_ptr, out_cap)
     }
     abi_vtable.SVC_ERR_UNKNOWN_OP
+}
+
+/// Pure capability-checked core of `mrt_svc_dispatch` using `abi_vtable.op_is_allowed`.
+///
+/// Verifies slot bounds, active/quarantine state, capability authorization, and
+/// non-null input/output buffers before dispatching stateless `(svc_id, op)` calls.
+pub fn svc_dispatch_checked(
+    svc_id: u32,
+    granted_caps: u64,
+    slot_flags: u32,
+    host_ctx: u64,
+    mod_slot: u32,
+    op: u32,
+    in_ptr: u64,
+    in_len: u32,
+    out_ptr: u64,
+    out_cap: u32,
+) -> i32 needs { sys.SysC } {
+    svc_dispatch_with_handles(
+        svc_id,
+        granted_caps,
+        slot_flags,
+        host_ctx,
+        mod_slot,
+        op,
+        in_ptr,
+        in_len,
+        out_ptr,
+        out_cap,
+        0u64,
+        0u64,
+    )
 }
 
 /// Exported C-ABI service dispatch hub invoked by the 11 per-service vtable trampolines.
@@ -993,7 +1212,7 @@ pub fn mrt_svc_dispatch(
     provide { sys.SysC, RtC } {
         let granted: u64 = RtC.mrt_slot_caps_get(mod_slot)
         let flags: u32 = RtC.mrt_slot_flags_get(mod_slot)
-        svc_dispatch_checked(
+        svc_dispatch_with_handles(
             svc_id,
             granted,
             flags,
@@ -1004,6 +1223,8 @@ pub fn mrt_svc_dispatch(
             in_len,
             out_ptr,
             out_cap,
+            ui_handle(),
+            bridge_handle(),
         )
     }
 }

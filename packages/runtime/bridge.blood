@@ -248,18 +248,6 @@ priv fn parse_u32_strict(s: str) -> Option<u32> {
     .Some(v.to_u32())
 }
 
-priv fn hex_nibble(c: u8) -> i32 {
-    if c >= '0' && c <= '9' {
-        (c - '0').to_i32()
-    } else if c >= 'a' && c <= 'f' {
-        (c - 'a').to_i32() + 10i32
-    } else if c >= 'A' && c <= 'F' {
-        (c - 'A').to_i32() + 10i32
-    } else {
-        -1i32
-    }
-}
-
 /// Parses `"0"` or an 8-hex-digit RGBA string with optional `"0x"` or `"#"` prefix
 /// into canonical `0xRRGGBBAA` form. Returns `.None` on malformed input.
 pub fn parse_hex_rgba(val: str) -> Option<u32> {
@@ -281,8 +269,7 @@ pub fn parse_hex_rgba(val: str) -> Option<u32> {
     let acc: u32 = 0u32
     let i: u64 = 0u64
     while i < 8u64 {
-        let nib: i32 = hex_nibble(raw[start + i])
-        if nib < 0i32 {
+        let .Some(nib) = prim.hex_nibble(raw[start + i]) else {
             return .None
         }
         acc = (acc << 4u32) | nib.to_u32()
@@ -850,10 +837,51 @@ priv fn mvid_drain_ring_to_idle(mut rec: video.RecordSession) {
     }
 }
 
-/// Patches the 32-byte `MVID1` header `frame_count`, flushes the buffered `.mvid`
-/// stream atomically to disk when `out_path` is non-empty, and resets `core.mvid`.
-pub fn mvid_finalize(mut core: RuntimeCore) needs { std.sys.Fs } {
+priv service MvidPboRing {
+    fn create() -> u64
+    fn destroy(handle: u64)
+    fn reset(handle: u64)
+    fn enqueue(handle: u64, fbo: u32, x: i32, y: i32, w: i32, h: i32) -> i32
+    fn poll(handle: u64, fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32
+}
+
+priv layer LiveMvidPboRing: MvidPboRing needs { sys.SysC } {
+    fn create() -> u64 {
+        sys.SysC.msys_gl_pbo_ring_create()
+    }
+    fn destroy(handle: u64) {
+        sys.SysC.msys_gl_pbo_ring_destroy(handle)
+    }
+    fn reset(handle: u64) {
+        sys.SysC.msys_gl_pbo_ring_reset(handle)
+    }
+    fn enqueue(handle: u64, fbo: u32, x: i32, y: i32, w: i32, h: i32) -> i32 {
+        sys.SysC.msys_gl_pbo_ring_enqueue(handle, fbo, x, y, w, h)
+    }
+    fn poll(handle: u64, fbo: u32, x: i32, y: i32, w: i32, h: i32, mut out: [u8]) -> i32 {
+        sys.SysC.msys_gl_pbo_ring_poll(handle, fbo, x, y, w, h, mut out)
+    }
+}
+
+priv fn mvid_destroy_pbo_ring(mut core: RuntimeCore) needs { MvidPboRing } {
+    if core.mvid.pbo_ring != 0u64 {
+        if core.gl_ready {
+            MvidPboRing.destroy(core.mvid.pbo_ring)
+        }
+        core.mvid.pbo_ring = 0u64
+    }
+}
+
+/// Destroys any dedicated recorder PBO ring handle held by `core.mvid` on the owning GL context.
+pub fn mvid_release_pbo_ring(mut core: RuntimeCore) needs { sys.SysC } {
+    provide { LiveMvidPboRing } {
+        mvid_destroy_pbo_ring(mut core)
+    }
+}
+
+priv fn mvid_finalize_with_ring(mut core: RuntimeCore) needs { std.sys.Fs, MvidPboRing } {
     mvid_drain_ring_to_idle(mut core.agent.rec)
+    mvid_destroy_pbo_ring(mut core)
     if !core.mvid.active {
         return
     }
@@ -925,14 +953,23 @@ pub fn mvid_finalize(mut core: RuntimeCore) needs { std.sys.Fs } {
     }
 }
 
-priv fn mvid_sync_state(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { std.sys.Fs } {
+/// Patches the 32-byte `MVID1` header `frame_count`, flushes the buffered `.mvid`
+/// stream atomically to disk when `out_path` is non-empty, destroys the dedicated
+/// recorder PBO ring handle, and resets `core.mvid`.
+pub fn mvid_finalize(mut core: RuntimeCore) needs { sys.SysC, std.sys.Fs } {
+    provide { LiveMvidPboRing } {
+        mvid_finalize_with_ring(mut core)
+    }
+}
+
+priv fn mvid_sync_state_inner(mut core: RuntimeCore, fbw: i32, fbh: i32, use_gl: bool) needs { std.sys.Fs, MvidPboRing } {
     if core.mvid.active {
         let stopped: bool = core.agent.rec.state == video.RecordState.Idle
         let restarted: bool = core.agent.rec.started_at_ns != core.mvid.session_started_ns
             || core.agent.rec.out_path != core.mvid.out_path
             || (core.agent.rec.ring.captured_frames == 0u64 && core.mvid.frame_count > 0u32)
         if stopped || restarted {
-            mvid_finalize(mut core)
+            mvid_finalize_with_ring(mut core)
         }
     }
     if !core.mvid.active
@@ -1009,11 +1046,24 @@ priv fn mvid_sync_state(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { std.s
         if core.mvid.scratch_rgba.len() != need_bytes {
             core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
         }
+        if use_gl && core.gl_ready {
+            if core.mvid.pbo_ring != 0u64 {
+                MvidPboRing.reset(core.mvid.pbo_ring)
+            } else {
+                core.mvid.pbo_ring = MvidPboRing.create()
+            }
+        }
         if core.agent.rec.bytes_written <= std.u64.MAX - video.MVID_HEADER_BYTES {
             core.agent.rec.bytes_written += video.MVID_HEADER_BYTES
         } else {
             core.agent.rec.bytes_written = std.u64.MAX
         }
+    }
+}
+
+priv fn mvid_sync_state(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { sys.SysC, std.sys.Fs } {
+    provide { LiveMvidPboRing } {
+        mvid_sync_state_inner(mut core, fbw, fbh, false)
     }
 }
 
@@ -1024,7 +1074,6 @@ priv fn mvid_inc_dropped(mut rec: video.RecordSession) {
 }
 
 priv const MVID_SLOT_DISCARD: u8 = 0xFFu8
-priv const MVID_MAX_DRAIN_MISSES: u8 = 64u8
 
 priv fn mvid_pending_push(mut m: MvidRecorder, slot: u8) {
     if m.pending_count >= 4u8 {
@@ -1045,12 +1094,12 @@ priv fn mvid_pending_pop(mut m: MvidRecorder) -> Option<u8> {
     .Some(slot)
 }
 
-priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8, frame_idx: u64) -> bool needs { std.sys.Fs } {
+priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8, frame_idx: u64) -> bool needs { std.sys.Fs, MvidPboRing } {
     if core.mvid.buf.len() >= MAX_MVID_BYTES {
         video.PboRing.release(mut core.agent.rec.ring, slot)
         mvid_inc_dropped(mut core.agent.rec)
         video.RecordSession.request_stop(mut core.agent.rec)
-        mvid_finalize(mut core)
+        mvid_finalize_with_ring(mut core)
         core.last_error = "mvid buffer reached 512 MiB limit; recording finalized"
         return false
     }
@@ -1090,42 +1139,32 @@ priv fn mvid_commit_scratch_slot(mut core: RuntimeCore, slot: u8, frame_idx: u64
     let _mr: bool = video.PboRing.mark_ready(mut core.agent.rec.ring, slot)
     video.RecordSession.finish_slot(mut core.agent.rec, slot, written)
     if core.agent.rec.state == video.RecordState.Idle {
-        mvid_finalize(mut core)
+        mvid_finalize_with_ring(mut core)
     } else if core.mvid.buf.len() >= MAX_MVID_BYTES {
         video.RecordSession.request_stop(mut core.agent.rec)
-        mvid_finalize(mut core)
+        mvid_finalize_with_ring(mut core)
         core.last_error = "mvid buffer reached 512 MiB limit; recording finalized"
     }
     true
 }
 
-priv fn mvid_gl_handle_read_result(
+priv fn mvid_gl_handle_read_result_with_ring(
     mut core: RuntimeCore,
     new_slot_opt: Option<u8>,
     was_full: bool,
     need_bytes: u64,
     got: i32,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs, MvidPboRing } {
     if got == 0i32 {
         // Non-blocking priming or GPU DMA still in flight: keep slots queued without dropping.
         if new_slot_opt is .Some(ns) {
             mvid_pending_push(mut core.mvid, ns)
         }
+        // Never discard pending slots on unsignaled fence polls (got == 0);
+        // only an explicit poll error (got < 0) or shutdown drops in-flight work.
         if core.agent.rec.state == video.RecordState.Draining && core.mvid.pending_count > 0u8 {
-            core.mvid.drain_misses = if core.mvid.drain_misses < MVID_MAX_DRAIN_MISSES {
-                core.mvid.drain_misses + 1u8
-            } else {
-                MVID_MAX_DRAIN_MISSES
-            }
-            if core.mvid.drain_misses >= MVID_MAX_DRAIN_MISSES {
-                if mvid_pending_pop(mut core.mvid) is .Some(stuck) && stuck != MVID_SLOT_DISCARD {
-                    video.PboRing.release(mut core.agent.rec.ring, stuck)
-                    mvid_inc_dropped(mut core.agent.rec)
-                }
-                core.mvid.drain_misses = 0u8
-                if core.mvid.pending_count == 0u8 {
-                    mvid_finalize(mut core)
-                }
+            if core.mvid.drain_misses < 255u8 {
+                core.mvid.drain_misses += 1u8
             }
         } else {
             core.mvid.drain_misses = 0u8
@@ -1142,7 +1181,7 @@ priv fn mvid_gl_handle_read_result(
         }
         if core.agent.rec.state == video.RecordState.Draining && core.agent.rec.ring.in_flight == 0u8 {
             core.agent.rec.state = video.RecordState.Idle
-            mvid_finalize(mut core)
+            mvid_finalize_with_ring(mut core)
         }
         return
     }
@@ -1167,7 +1206,7 @@ priv fn mvid_gl_handle_read_result(
     }
     if done_slot == MVID_SLOT_DISCARD {
         if core.agent.rec.state == video.RecordState.Draining && core.mvid.pending_count == 0u8 {
-            mvid_finalize(mut core)
+            mvid_finalize_with_ring(mut core)
         }
         return
     }
@@ -1175,11 +1214,20 @@ priv fn mvid_gl_handle_read_result(
     let _ok: bool = mvid_commit_scratch_slot(mut core, done_slot, done_frame_idx)
 }
 
-/// Captures one lossless RGBA8 frame from framebuffer `0` into `core.mvid` when
-/// `core.agent.rec` is active and its pacer (`FixedStep` or `Realtime`) triggers,
-/// and polls in-flight asynchronous PBO reads through `Draining` before finalizing.
-pub fn mvid_capture_gl_frame(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { gl_api.GlDispatch, std.sys.Fs } {
-    mvid_sync_state(mut core, fbw, fbh)
+priv fn mvid_gl_handle_read_result(
+    mut core: RuntimeCore,
+    new_slot_opt: Option<u8>,
+    was_full: bool,
+    need_bytes: u64,
+    got: i32,
+) needs { sys.SysC, std.sys.Fs } {
+    provide { LiveMvidPboRing } {
+        mvid_gl_handle_read_result_with_ring(mut core, new_slot_opt, was_full, need_bytes, got)
+    }
+}
+
+priv fn mvid_capture_gl_frame_with_ring(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { std.sys.Fs, MvidPboRing } {
+    mvid_sync_state_inner(mut core, fbw, fbh, true)
     if !core.mvid.active {
         return
     }
@@ -1189,29 +1237,83 @@ pub fn mvid_capture_gl_frame(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { 
         return
     }
     if is_draining && core.mvid.pending_count == 0u8 {
-        mvid_finalize(mut core)
+        mvid_finalize_with_ring(mut core)
         return
     }
     let rw: i32 = core.mvid.width.to_i32()
     let rh: i32 = core.mvid.height.to_i32()
-    if fbw <= 0i32 || fbh <= 0i32 || fbw < rw || fbh < rh {
-        return
-    }
-    let was_full: bool = core.mvid.pending_count >= 2u8
-    let new_slot_opt: Option<u8> = if is_recording && !was_full {
-        video.RecordSession.try_begin_from_host_frame(mut core.agent.rec, core.frame.bytes)
-    } else {
-        .None
-    }
-    if new_slot_opt is .None && ((!is_draining && !was_full) || core.mvid.pending_count == 0u8) {
-        return
-    }
+    let viewport_fits: bool = fbw > 0i32 && fbh > 0i32 && fbw >= rw && fbh >= rh
     let need_bytes: u64 = core.mvid.width.to_u64() * core.mvid.height.to_u64() * 4u64
-    if core.mvid.scratch_rgba.len() != need_bytes {
-        core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
+
+    // Poll already-enqueued PBO readbacks even if the viewport shrank below (rw, rh);
+    // polling only waits on sync fences and maps existing PBO storage.
+    if core.mvid.pending_count > 0u8 && core.mvid.pbo_ring != 0u64 {
+        if core.mvid.scratch_rgba.len() != need_bytes {
+            core.mvid.scratch_rgba = Vec.filled<u8>(need_bytes, 0u8)
+        }
+        let got: i32 = MvidPboRing.poll(
+            core.mvid.pbo_ring,
+            0u32,
+            0i32,
+            0i32,
+            rw,
+            rh,
+            mut core.mvid.scratch_rgba.view_of_mut(),
+        )
+        mvid_gl_handle_read_result_with_ring(mut core, .None, false, need_bytes, got)
+        if got < 0i32 && core.mvid.active && core.mvid.pbo_ring != 0u64 && core.mvid.pending_count == 0u8 {
+            MvidPboRing.reset(core.mvid.pbo_ring)
+        }
+        if !core.mvid.active {
+            return
+        }
+        if core.agent.rec.state == video.RecordState.Draining && core.mvid.pending_count == 0u8 {
+            mvid_finalize_with_ring(mut core)
+            return
+        }
     }
-    let got: i32 = gl_api.GlDispatch.read_pbo_rgba8(0u32, 0i32, 0i32, rw, rh, mut core.mvid.scratch_rgba.view_of_mut())
-    mvid_gl_handle_read_result(mut core, new_slot_opt, was_full, need_bytes, got)
+    if core.agent.rec.state != video.RecordState.Recording {
+        if core.agent.rec.state == video.RecordState.Draining && core.mvid.pbo_ring == 0u64 {
+            mvid_finalize_with_ring(mut core)
+        }
+        return
+    }
+    if !viewport_fits {
+        return
+    }
+    if core.mvid.pbo_ring == 0u64 && core.gl_ready {
+        core.mvid.pbo_ring = MvidPboRing.create()
+    }
+    if core.mvid.pbo_ring == 0u64 {
+        return
+    }
+    if core.mvid.pending_count < 2u8 {
+        if video.RecordSession.try_begin_from_host_frame(mut core.agent.rec, core.frame.bytes) is .Some(ns) {
+            let enq: i32 = MvidPboRing.enqueue(core.mvid.pbo_ring, 0u32, 0i32, 0i32, rw, rh)
+            if enq == 1i32 {
+                mvid_pending_push(mut core.mvid, ns)
+            } else {
+                video.PboRing.release(mut core.agent.rec.ring, ns)
+                mvid_inc_dropped(mut core.agent.rec)
+                if enq <= 0i32 && core.mvid.pending_count == 0u8 && core.mvid.pbo_ring != 0u64 {
+                    MvidPboRing.reset(core.mvid.pbo_ring)
+                }
+                if core.agent.rec.state == video.RecordState.Draining && core.mvid.pending_count == 0u8 {
+                    mvid_finalize_with_ring(mut core)
+                }
+            }
+        }
+    }
+}
+
+/// Captures one lossless RGBA8 frame from framebuffer `0` into `core.mvid` using a
+/// dedicated caller-owned `msys_gl_pbo_ring_*` handle when `core.agent.rec` is active
+/// and its pacer (`FixedStep` or `Realtime`) triggers, and polls in-flight reads
+/// through `Draining` without enqueuing new work before finalizing.
+pub fn mvid_capture_gl_frame(mut core: RuntimeCore, fbw: i32, fbh: i32) needs { sys.SysC, std.sys.Fs } {
+    provide { LiveMvidPboRing } {
+        mvid_capture_gl_frame_with_ring(mut core, fbw, fbh)
+    }
 }
 
 /// Captures one caller-supplied RGBA8 frame through the live `.mvid` pacing,
@@ -1221,7 +1323,7 @@ pub fn mvid_capture_rgba_frame(
     w: i32,
     h: i32,
     rgba: [u8],
-) -> bool needs { std.sys.Fs } {
+) -> bool needs { sys.SysC, std.sys.Fs } {
     mvid_sync_state(mut core, w, h)
     if !core.mvid.active || core.agent.rec.state != video.RecordState.Recording {
         return false
@@ -1245,7 +1347,9 @@ pub fn mvid_capture_rgba_frame(
         i += 1u64
     }
     let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
-    mvid_commit_scratch_slot(mut core, slot, frame_idx)
+    provide { LiveMvidPboRing } {
+        mvid_commit_scratch_slot(mut core, slot, frame_idx)
+    }
 }
 
 // ---------------------------------------------------------------------------
