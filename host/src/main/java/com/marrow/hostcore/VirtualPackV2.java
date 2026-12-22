@@ -131,6 +131,12 @@ public final class VirtualPackV2 {
     private static final int SD_KIND_RECIPE = 1;
     private static final int SD_KIND_ADVANCEMENT = 2;
     private static final int SD_KIND_LOOT_TABLE = 3;
+    private static final int WG_KIND_NONE = 0;
+    private static final int WG_KIND_CONFIGURED = 1;
+    private static final int WG_KIND_PLACED = 2;
+    private static final int WORLDGEN_MIN_Y = -2032;
+    private static final int WORLDGEN_MAX_Y = 2031;
+    private static final int MAX_MCNT_BLOCKS = 1_000_000;
     private static final String PFX_TEXTURES = "textures/";
     private static final String PFX_BLOCKSTATES = "blockstates/";
     private static final String PFX_MODELS = "models/";
@@ -531,8 +537,13 @@ public final class VirtualPackV2 {
      * codecs/effect keys, and no {@code neoforge:}/{@code forge:} keys), plus any
      * {@code minecraft:} {@code RegistryDataLoader} JSON that is valid UTF-8/JSON without
      * non-{@code minecraft:} codec/serializer types (and, for {@code enchantment/*.json}, the same
-     * identifier and schema requirements). Standard {@code tags}, {@code loot_table},
-     * {@code recipe}, {@code advancement}, and {@code marrow_recipe} entries return {@code true}.
+     * identifier and schema requirements). Non-loader
+     * {@code worldgen/configured_feature/*.json} (vanilla {@code ore}, {@code scattered_ore},
+     * {@code disk}, {@code replace_single_block}, {@code netherrack_replace_blobs}, and
+     * {@code simple_block}) and {@code worldgen/placed_feature/*.json} entries are also permitted
+     * when strictly matching vanilla schemas with zero loader-prefixed or custom codec keys.
+     * Standard {@code tags}, {@code loot_table}, {@code recipe}, {@code advancement}, and
+     * {@code marrow_recipe} entries return {@code true}.
      */
     public static boolean isSafeVanillaServerData(String path, byte[] bytes) {
         if (path == null || path.isEmpty()) {
@@ -552,10 +563,14 @@ public final class VirtualPackV2 {
         }
         if (isRegistryDataLoaderPath(rel)) {
             boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
+            int wgKind = worldgenFeatureKind(rel);
             if (isEnchantment && !isValidEnchantmentJson(ns, rel)) {
                 return false;
             }
-            RegistryJsonScan scan = scanRegistryJson(bytes, isEnchantment, 0);
+            if (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel)) {
+                return false;
+            }
+            RegistryJsonScan scan = scanRegistryJson(bytes, isEnchantment, wgKind, !NS_MINECRAFT.equals(ns), 0, null);
             return !scan.invalid && !scan.hasCustomCodec;
         }
         int kind = classifyServerDataEntry(ns, rel);
@@ -644,16 +659,17 @@ public final class VirtualPackV2 {
         SectionSpan arenaSpan = sectionSpan(clotBytes, total, SECT_DATA_ARENA);
         byte[] mcnt = readMcntFromBytes(clotBytes, total);
         Set<String> contentItems = extractContentItemIds(mcnt);
+        Set<String> contentBlocks = extractContentBlockIds(mcnt);
         ProxyEntityFactory.EnchantmentDef[] contentEnchantments =
             isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
         if (vfsSpan == null) {
-            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentEnchantments));
+            installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments));
             return;
         }
         validateVfsAndArenaSpans(vfsSpan, arenaSpan);
         byte[] vfs = Arrays.copyOfRange(clotBytes, (int) vfsSpan.offset, (int) (vfsSpan.offset + vfsSpan.byteLen));
         byte[] arena = Arrays.copyOfRange(clotBytes, (int) arenaSpan.offset, (int) (arenaSpan.offset + arenaSpan.byteLen));
-        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentEnchantments);
+        Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments);
         mounted.verifySortedHashes();
         installSlot(slot, mounted);
     }
@@ -697,16 +713,17 @@ public final class VirtualPackV2 {
             SectionSpan arenaSpan = sectionSpan(hdr, total, SECT_DATA_ARENA);
             byte[] mcnt = readMcntFromFile(raf, hdr, total);
             Set<String> contentItems = extractContentItemIds(mcnt);
+            Set<String> contentBlocks = extractContentBlockIds(mcnt);
             ProxyEntityFactory.EnchantmentDef[] contentEnchantments =
                 isModernMcVersion(mcVersion) ? extractContentEnchantments(mcnt) : null;
             if (vfsSpan == null) {
-                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentEnchantments));
+                installSlot(slot, new ByteArraySlot(EMPTY_BYTES, EMPTY_BYTES, 0, contentItems, contentBlocks, contentEnchantments));
                 return;
             }
             validateVfsAndArenaSpans(vfsSpan, arenaSpan);
             byte[] vfs = readFullyAt(raf, vfsSpan.offset, (int) vfsSpan.byteLen);
             byte[] arena = readFullyAt(raf, arenaSpan.offset, (int) arenaSpan.byteLen);
-            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentEnchantments);
+            Slot mounted = new ByteArraySlot(vfs, arena, (int) vfsSpan.elemCount, contentItems, contentBlocks, contentEnchantments);
             mounted.verifySortedHashes();
             installSlot(slot, mounted);
         }
@@ -1178,9 +1195,10 @@ public final class VirtualPackV2 {
     /**
      * Returns the number of unique {@code SERVER_DATA} entries deferred to native Marrow hooks
      * (loader-only namespaces/paths, non-{@code minecraft:} {@code RegistryDataLoader} entries
-     * other than vanilla-compatible {@code enchantment/*.json}, custom-codec
-     * {@code RegistryDataLoader} JSONs, and
-     * {@code placed_feature} JSONs referencing excluded {@code configured_feature} entries).
+     * other than vanilla-compatible {@code enchantment/*.json} and validated
+     * {@code worldgen/{configured,placed}_feature/*.json}, custom-codec or schema-invalid
+     * {@code RegistryDataLoader} JSONs, and {@code placed_feature} JSONs referencing excluded or
+     * absent non-{@code minecraft:} {@code configured_feature} entries).
      */
     public int deferredServerDataCount() {
         return ensureIndex().deferredServerDataEntries;
@@ -1220,6 +1238,7 @@ public final class VirtualPackV2 {
                 }
             }
             Set<String> excludedServerKeys = new HashSet<String>();
+            Set<String> allowedConfiguredFeatures = new HashSet<String>();
             Set<String> excludedConfiguredFeatures = new HashSet<String>();
             List<PlacedFeatureRef> keptPlacedFeatures = new ArrayList<PlacedFeatureRef>();
             Set<String> excludedAdvancements = new HashSet<String>();
@@ -1238,9 +1257,13 @@ public final class VirtualPackV2 {
             boolean allowCustomEnchantments = isModernMcVersion(mcVersion);
             Set<String> knownItemIds = null;
             Set<String> knownItemNamespaces = null;
+            Set<String> knownBlockIds = null;
             for (int si = 0; si < MAX_SLOTS; si++) {
                 Slot s = snap[si];
-                if (s != null && s.contentItemIds != null && !s.contentItemIds.isEmpty()) {
+                if (s == null) {
+                    continue;
+                }
+                if (s.contentItemIds != null && !s.contentItemIds.isEmpty()) {
                     if (knownItemIds == null) {
                         knownItemIds = new HashSet<String>(s.contentItemIds.size() * 2);
                         knownItemNamespaces = new HashSet<String>();
@@ -1252,6 +1275,12 @@ public final class VirtualPackV2 {
                             knownItemNamespaces.add(itemId.substring(0, colon));
                         }
                     }
+                }
+                if (s.contentBlockIds != null) {
+                    if (knownBlockIds == null) {
+                        knownBlockIds = new HashSet<String>(Math.max(16, s.contentBlockIds.size() * 2));
+                    }
+                    knownBlockIds.addAll(s.contentBlockIds);
                 }
             }
 
@@ -1358,23 +1387,40 @@ public final class VirtualPackV2 {
                     }
                     String fullKey = PFX_DATA + ns + "/" + rel;
                     boolean isEnchantment = rel.startsWith(PFX_ENCHANTMENT);
-                    if (isEnchantment && !isValidEnchantmentJson(ns, rel)) {
+                    int wgKind = worldgenFeatureKind(rel);
+                    if ((isEnchantment && !isValidEnchantmentJson(ns, rel))
+                        || (wgKind != WG_KIND_NONE && !isValidWorldgenFeatureJson(ns, rel))) {
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
                         deferredRegistry++;
+                        if (wgKind == WG_KIND_CONFIGURED) {
+                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                            if (cfgId != null) {
+                                excludedConfiguredFeatures.add(cfgId);
+                            }
+                        }
                         continue;
                     }
                     byte[] payload = lookupExactAcrossSlots(snap, fullKey);
-                    RegistryJsonScan scan = scanRegistryJson(payload, isEnchantment, mcVersion);
+                    RegistryJsonScan scan = scanRegistryJson(
+                        payload, isEnchantment, wgKind, !NS_MINECRAFT.equals(ns), mcVersion, knownBlockIds
+                    );
                     if (scan.invalid || scan.hasCustomCodec) {
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
                         deferredCodec++;
+                        if (wgKind == WG_KIND_CONFIGURED) {
+                            String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
+                            if (cfgId != null) {
+                                excludedConfiguredFeatures.add(cfgId);
+                            }
+                        }
+                    } else if (wgKind == WG_KIND_CONFIGURED) {
                         String cfgId = extractRegistryId(ns, rel, PFX_WG_CONFIGURED);
                         if (cfgId != null) {
-                            excludedConfiguredFeatures.add(cfgId);
+                            allowedConfiguredFeatures.add(cfgId);
                         }
-                    } else if (rel.startsWith(PFX_WG_PLACED) && scan.topLevelFeature != null) {
+                    } else if (wgKind == WG_KIND_PLACED && scan.topLevelFeature != null) {
                         String targetId = normalizeResourceId(scan.topLevelFeature);
                         if (targetId != null) {
                             keptPlacedFeatures.add(new PlacedFeatureRef(ns, rel, fullKey, targetId));
@@ -1386,11 +1432,14 @@ public final class VirtualPackV2 {
                 }
             }
 
-            // Transitively exclude placed_feature entries whose configured_feature was excluded.
-            if (!excludedConfiguredFeatures.isEmpty() && !keptPlacedFeatures.isEmpty()) {
+            // Transitively exclude placed_feature entries whose configured_feature was excluded,
+            // or whose non-minecraft configured_feature is not mounted and allowed in this pack.
+            if (!keptPlacedFeatures.isEmpty()) {
                 for (int i = 0; i < keptPlacedFeatures.size(); i++) {
                     PlacedFeatureRef ref = keptPlacedFeatures.get(i);
-                    if (excludedConfiguredFeatures.contains(ref.featureId)) {
+                    boolean isMinecraftTarget = ref.featureId.startsWith(NS_MINECRAFT + ":");
+                    if (excludedConfiguredFeatures.contains(ref.featureId)
+                        || (!isMinecraftTarget && !allowedConfiguredFeatures.contains(ref.featureId))) {
                         TreeSet<String> rels = serverMap.get(ref.namespace);
                         if (rels != null && rels.remove(ref.rel) && rels.isEmpty()) {
                             serverMap.remove(ref.namespace);
@@ -1514,6 +1563,17 @@ public final class VirtualPackV2 {
                     byte[] payload = lookupExactAcrossSlots(snap, fullKey);
                     String[] outAdvParent = kind == SD_KIND_ADVANCEMENT ? new String[1] : null;
                     if (shouldDeferServerDataEntry(kind, payload, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, outAdvParent)) {
+                        if (kind == SD_KIND_RECIPE && allowCustomEnchantments && rel.startsWith(PFX_RECIPE)) {
+                            byte[] synthesized = VanillaRecipeSynthesizer.trySynthesizeVanilla(fullKey, payload, mcVersion);
+                            if (synthesized != null
+                                && !shouldDeferServerDataEntry(SD_KIND_RECIPE, synthesized, mcVersion, knownItemIds, knownItemNamespaces, vfsItemTags, null)) {
+                                if (synthesizedServerData == null) {
+                                    synthesizedServerData = new HashMap<String, byte[]>();
+                                }
+                                synthesizedServerData.put(fullKey, synthesized.clone());
+                                continue;
+                            }
+                        }
                         relIt.remove();
                         excludedServerKeys.add(fullKey);
                         if (kind == SD_KIND_RECIPE) {
@@ -2009,15 +2069,55 @@ public final class VirtualPackV2 {
         }
     }
 
+    private static int worldgenFeatureKind(String rel) {
+        if (rel == null) {
+            return WG_KIND_NONE;
+        }
+        if (rel.startsWith(PFX_WG_CONFIGURED)) {
+            return WG_KIND_CONFIGURED;
+        }
+        if (rel.startsWith(PFX_WG_PLACED)) {
+            return WG_KIND_PLACED;
+        }
+        return WG_KIND_NONE;
+    }
+
+    private static boolean isValidWorldgenFeatureJson(String namespace, String rel) {
+        if (namespace == null || rel == null || !rel.endsWith(SFX_JSON)) {
+            return false;
+        }
+        int kind = worldgenFeatureKind(rel);
+        if (kind == WG_KIND_NONE) {
+            return false;
+        }
+        String pfx = kind == WG_KIND_CONFIGURED ? PFX_WG_CONFIGURED : PFX_WG_PLACED;
+        if (namespace.length() > MAX_PATH_BYTES
+            || rel.length() > MAX_PATH_BYTES
+            || PFX_DATA.length() + namespace.length() + 1 + rel.length() > MAX_PATH_BYTES) {
+            return false;
+        }
+        int stemEnd = rel.length() - SFX_JSON.length();
+        if (stemEnd <= pfx.length()) {
+            return false;
+        }
+        String stem = rel.substring(pfx.length(), stemEnd);
+        if (!isValidMcNamespace(namespace) || !isValidMcPath(stem)) {
+            return false;
+        }
+        String id = namespace + ":" + stem;
+        return isSafePath(rel) && isSafeResourceRef(id);
+    }
+
     private static boolean isNonMinecraftRegistryData(
         String namespace,
         String rel,
-        boolean allowCustomEnchantments
+        boolean allowModernCustomRegistry
     ) {
         if (NS_MINECRAFT.equals(namespace) || !isRegistryDataLoaderDir(rel)) {
             return false;
         }
-        return !(allowCustomEnchantments && isValidEnchantmentJson(namespace, rel));
+        return !(allowModernCustomRegistry
+            && (isValidEnchantmentJson(namespace, rel) || isValidWorldgenFeatureJson(namespace, rel)));
     }
 
     private static boolean isRegistryDataLoaderPath(String rel) {
@@ -2098,6 +2198,85 @@ public final class VirtualPackV2 {
             }
         }
         return ids.isEmpty() ? null : Collections.unmodifiableSet(ids);
+    }
+
+    private static Set<String> extractContentBlockIds(byte[] mcnt) {
+        if (mcnt == null) {
+            return null;
+        }
+        if (mcnt.length < ItemDef88.MCNT_HEADER_AND_DIR_BYTES
+            || Xxh64.le32(mcnt, 0) != ItemDef88.MCNT_MAGIC
+            || Xxh64.le32(mcnt, 4) != ItemDef88.MCNT_VERSION
+            || Xxh64.le32(mcnt, 12) != ItemDef88.MCNT_TABLE_COUNT) {
+            warnMalformedMcntBlockTable("invalid header");
+            return Collections.emptySet();
+        }
+        long total = Xxh64.le64(mcnt, 16);
+        if (total < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || total > mcnt.length) {
+            warnMalformedMcntBlockTable("bad total length " + total);
+            return Collections.emptySet();
+        }
+        long poolOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, 24));
+        long poolLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, 28));
+        boolean poolValid = poolLen == 0L
+            ? (poolOff == 0L || (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total))
+            : (poolOff >= ItemDef88.MCNT_HEADER_AND_DIR_BYTES && poolOff <= total && poolLen <= total - poolOff);
+        if (!poolValid) {
+            warnMalformedMcntBlockTable("string pool out of bounds");
+            return Collections.emptySet();
+        }
+        int dirBase = ItemDef88.MCNT_HEADER_BYTES
+            + ProxyBlockFactory.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        long blkOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, dirBase));
+        long blkCnt = Integer.toUnsignedLong(Xxh64.le32(mcnt, dirBase + 4));
+        int stride = Xxh64.le32(mcnt, dirBase + 8);
+        if (blkCnt == 0L) {
+            if (stride != 0 && stride != ProxyBlockFactory.STRIDE_BLOCK) {
+                warnMalformedMcntBlockTable("bad TBL_BLOCK stride " + stride);
+            }
+            return Collections.emptySet();
+        }
+        if (stride != ProxyBlockFactory.STRIDE_BLOCK || blkCnt > MAX_MCNT_BLOCKS) {
+            warnMalformedMcntBlockTable("bad TBL_BLOCK stride/count " + stride + "/" + blkCnt);
+            return Collections.emptySet();
+        }
+        long byteLen = blkCnt * ProxyBlockFactory.STRIDE_BLOCK;
+        if (blkOff < ItemDef88.MCNT_HEADER_AND_DIR_BYTES || blkOff > total || byteLen > total - blkOff) {
+            warnMalformedMcntBlockTable("TBL_BLOCK out of bounds");
+            return Collections.emptySet();
+        }
+        int count = (int) blkCnt;
+        int base = (int) blkOff;
+        int po = (int) poolOff;
+        CharsetDecoder decoder = StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT);
+        HashSet<String> ids = new HashSet<String>(Math.max(16, count * 2));
+        for (int i = 0; i < count; i++) {
+            int at = base + i * ProxyBlockFactory.STRIDE_BLOCK;
+            long nameOff = Integer.toUnsignedLong(Xxh64.le32(mcnt, at + 8));
+            long nameLen = Integer.toUnsignedLong(Xxh64.le32(mcnt, at + 12));
+            if (nameLen == 0L || nameOff > poolLen || nameLen > poolLen - nameOff) {
+                continue;
+            }
+            String id;
+            try {
+                id = decoder.reset().decode(ByteBuffer.wrap(mcnt, po + (int) nameOff, (int) nameLen)).toString();
+            } catch (CharacterCodingException e) {
+                continue;
+            }
+            if (id.indexOf(':') > 0 && isValidMcResourceLocation(id)) {
+                ids.add(id);
+            }
+        }
+        return ids.isEmpty() ? Collections.<String>emptySet() : Collections.unmodifiableSet(ids);
+    }
+
+    private static void warnMalformedMcntBlockTable(String reason) {
+        PrintStream out = System.out;
+        if (out != null) {
+            out.println("[Marrow] [WARN] VirtualPackV2: ignoring malformed MCNT block table: " + reason);
+        }
     }
 
     private static Set<String> collectVfsItemTags(Map<String, TreeSet<String>> serverMap) {
@@ -2632,18 +2811,41 @@ public final class VirtualPackV2 {
         }
     }
 
-    private static RegistryJsonScan scanRegistryJson(byte[] bytes, boolean checkEnchantmentMaps, int mcVersion) {
+    private static RegistryJsonScan scanRegistryJson(
+        byte[] bytes,
+        boolean checkEnchantmentMaps,
+        int wgKind,
+        boolean strictWorldgenAllowlist,
+        int mcVersion,
+        Set<String> knownBlockIds
+    ) {
         RegistryJsonScan out = new RegistryJsonScan();
         String text = decodeStrictUtf8(bytes);
         if (text == null) {
             out.invalid = true;
             return out;
         }
-        new JsonCodecScanner(text, checkEnchantmentMaps, out).scan();
-        if (checkEnchantmentMaps && !out.invalid && !out.hasCustomCodec) {
+        boolean checkLoaderKeys = checkEnchantmentMaps || wgKind != WG_KIND_NONE;
+        new JsonCodecScanner(text, checkEnchantmentMaps, checkLoaderKeys, out).scan();
+        if (checkLoaderKeys && !out.invalid && !out.hasCustomCodec) {
             JsonVal parsed = new StrictJsonParser(text, MAX_REGISTRY_JSON_DEPTH).parse();
-            if (!(parsed instanceof JsonObj) || !isValidVanillaEnchantment((JsonObj) parsed, mcVersion)) {
+            if (!(parsed instanceof JsonObj)) {
                 out.invalid = true;
+                return out;
+            }
+            JsonObj root = (JsonObj) parsed;
+            if (checkEnchantmentMaps) {
+                if (!isValidVanillaEnchantment(root, mcVersion)) {
+                    out.invalid = true;
+                }
+            } else if (wgKind == WG_KIND_CONFIGURED) {
+                if (!isValidVanillaConfiguredFeature(root, mcVersion, knownBlockIds, strictWorldgenAllowlist)) {
+                    out.invalid = true;
+                }
+            } else if (wgKind == WG_KIND_PLACED) {
+                if (!isValidVanillaPlacedFeature(root, mcVersion, knownBlockIds)) {
+                    out.invalid = true;
+                }
             }
         }
         return out;
@@ -3030,7 +3232,7 @@ public final class VirtualPackV2 {
                 JsonVal rbPred = obj.get("predicate");
                 return isOptionalVec3i(obj, "offset")
                     && (rbPred == null || isValidBlockPredicate(rbPred, depth + 1))
-                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion)
+                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion, null, depth + 1)
                     && isOptionalResourceLocation(obj, "trigger_game_event");
             case "replace_disk":
                 JsonVal rdPred = obj.get("predicate");
@@ -3038,7 +3240,7 @@ public final class VirtualPackV2 {
                     && isValidLevelBasedValue(obj.get("height"), mcVersion, depth + 1)
                     && isOptionalVec3i(obj, "offset")
                     && (rdPred == null || isValidBlockPredicate(rdPred, depth + 1))
-                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion)
+                    && isValidBlockStateProvider(obj.get("block_state"), mcVersion, null, depth + 1)
                     && isOptionalResourceLocation(obj, "trigger_game_event");
             case "run_function":
                 return isValidMcResourceLocation(obj.getString("function"));
@@ -3336,28 +3538,143 @@ public final class VirtualPackV2 {
         return true;
     }
 
-    private static boolean isValidBlockStateProvider(JsonVal val, int mcVersion) {
-        if (!(val instanceof JsonObj)) {
+    private static boolean isValidBlockStateProvider(
+        JsonVal val,
+        int mcVersion,
+        Set<String> knownBlockIds,
+        int depth
+    ) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
             return false;
         }
-        String type = vanillaRegistryPath(((JsonObj) val).getString("type"));
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
         if (type == null) {
             return false;
         }
         switch (type) {
             case "simple_state_provider":
-            case "weighted_state_provider":
-            case "noise_threshold_provider":
-            case "noise_provider":
-            case "dual_noise_provider":
             case "rotated_block_provider":
+                return isValidWorldgenBlockState(obj.get("state"), knownBlockIds);
+            case "weighted_state_provider":
+                JsonVal entriesVal = obj.get("entries");
+                if (!(entriesVal instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr entries = (JsonArr) entriesVal;
+                if (entries.items.isEmpty()) {
+                    return false;
+                }
+                long totalWeight = 0L;
+                int[] w = new int[1];
+                for (int i = 0; i < entries.items.size(); i++) {
+                    JsonVal item = entries.items.get(i);
+                    if (!(item instanceof JsonObj)) {
+                        return false;
+                    }
+                    JsonObj entry = (JsonObj) item;
+                    if (!isValidWorldgenBlockState(entry.get("data"), knownBlockIds)
+                        || !parseJsonInt(entry.get("weight"), w, 0)
+                        || w[0] < 0) {
+                        return false;
+                    }
+                    totalWeight += w[0];
+                    if (totalWeight > Integer.MAX_VALUE) {
+                        return false;
+                    }
+                }
+                return totalWeight > 0L;
             case "randomized_int_state_provider":
-                return true;
+                String prop = obj.getString("property");
+                return prop != null && !prop.isEmpty()
+                    && isValidBlockStateProvider(obj.get("source"), mcVersion, knownBlockIds, depth + 1)
+                    && isValidIntProvider(obj.get("values"), 0, 0, false, mcVersion, depth + 1, null);
+            case "noise_provider":
+                return isValidNoiseProviderBase(obj)
+                    && isValidNonEmptyBlockStateList(obj.get("states"), knownBlockIds);
+            case "dual_noise_provider":
+                return isValidNoiseProviderBase(obj)
+                    && isValidNonEmptyBlockStateList(obj.get("states"), knownBlockIds)
+                    && isValidInclusiveIntRange(obj.get("variety"), 1, 64)
+                    && isValidNoiseParameters(obj.get("slow_noise"))
+                    && isPositiveJsonFloat(obj.get("slow_scale"));
+            case "noise_threshold_provider":
+                return isValidNoiseProviderBase(obj)
+                    && isJsonFloatInRange(obj.get("threshold"), -1.0f, 1.0f)
+                    && isJsonFloatInRange(obj.get("high_chance"), 0.0f, 1.0f)
+                    && isValidWorldgenBlockState(obj.get("default_state"), knownBlockIds)
+                    && isValidNonEmptyBlockStateList(obj.get("low_states"), knownBlockIds)
+                    && isValidNonEmptyBlockStateList(obj.get("high_states"), knownBlockIds);
             case "rule_based_state_provider":
-                return allowsMc26EnchantmentCodec(mcVersion);
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidRuleBasedBlockStateProvider(obj, mcVersion, knownBlockIds, depth + 1);
             default:
                 return false;
         }
+    }
+
+    private static boolean isValidNoiseProviderBase(JsonObj obj) {
+        return isJsonLong(obj.get("seed"))
+            && isValidNoiseParameters(obj.get("noise"))
+            && isPositiveJsonFloat(obj.get("scale"));
+    }
+
+    private static boolean isValidNoiseParameters(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (!isJsonIntInRange(obj.get("firstOctave"), Integer.MIN_VALUE, Integer.MAX_VALUE)) {
+            return false;
+        }
+        JsonVal ampsVal = obj.get("amplitudes");
+        if (!(ampsVal instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr amps = (JsonArr) ampsVal;
+        for (int i = 0; i < amps.items.size(); i++) {
+            if (!isJsonDouble(amps.items.get(i))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidNonEmptyBlockStateList(JsonVal val, Set<String> knownBlockIds) {
+        if (!(val instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr arr = (JsonArr) val;
+        if (arr.items.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < arr.items.size(); i++) {
+            if (!isValidWorldgenBlockState(arr.items.get(i), knownBlockIds)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidInclusiveIntRange(JsonVal val, int minBound, int maxBound) {
+        int[] bounds = new int[2];
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            if (arr.items.size() != 2
+                || !parseJsonInt(arr.items.get(0), bounds, 0)
+                || !parseJsonInt(arr.items.get(1), bounds, 1)) {
+                return false;
+            }
+        } else if (val instanceof JsonObj) {
+            JsonObj obj = (JsonObj) val;
+            if (!parseJsonInt(obj.get("min_inclusive"), bounds, 0)
+                || !parseJsonInt(obj.get("max_inclusive"), bounds, 1)) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        return bounds[0] >= minBound && bounds[1] <= maxBound && bounds[1] >= bounds[0];
     }
 
     private static boolean isValidBlockPredicate(JsonVal val, int depth) {
@@ -3446,6 +3763,7 @@ public final class VirtualPackV2 {
             case "environment_attribute_check":
                 return allowsMc26EnchantmentCodec(mcVersion);
             case "random_chance":
+                return isValidNumberProvider(obj.get("chance"), mcVersion, depth + 1);
             case "random_chance_with_enchanted_bonus":
             case "entity_properties":
             case "killed_by_player":
@@ -3460,6 +3778,95 @@ public final class VirtualPackV2 {
             case "time_check":
             case "value_check":
                 return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidLootEntityTarget(String target, int mcVersion) {
+        if ("this".equals(target) || "attacker".equals(target)
+            || "direct_attacker".equals(target) || "attacking_player".equals(target)) {
+            return true;
+        }
+        return allowsMc26EnchantmentCodec(mcVersion)
+            && ("target_entity".equals(target) || "interacting_entity".equals(target));
+    }
+
+    private static boolean isValidScoreboardNameProvider(JsonVal val, int mcVersion) {
+        if (val instanceof JsonStr) {
+            return isValidLootEntityTarget(((JsonStr) val).value, mcVersion);
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if ("fixed".equals(type)) {
+            return obj.get("name") instanceof JsonStr;
+        }
+        if ("context".equals(type)) {
+            return isValidLootEntityTarget(obj.getString("target"), mcVersion);
+        }
+        return false;
+    }
+
+    private static boolean isValidNumberProvider(JsonVal val, int mcVersion, int depth) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        if (val instanceof JsonNum) {
+            return isJsonFloat(val);
+        }
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (obj.get("type") == null) {
+            return isValidNumberProvider(obj.get("min"), mcVersion, depth + 1)
+                && isValidNumberProvider(obj.get("max"), mcVersion, depth + 1);
+        }
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "constant":
+                return isJsonFloat(obj.get("value"));
+            case "uniform":
+                return isValidNumberProvider(obj.get("min"), mcVersion, depth + 1)
+                    && isValidNumberProvider(obj.get("max"), mcVersion, depth + 1);
+            case "binomial":
+                return isValidNumberProvider(obj.get("n"), mcVersion, depth + 1)
+                    && isValidNumberProvider(obj.get("p"), mcVersion, depth + 1);
+            case "score":
+                JsonVal scale = obj.get("scale");
+                return isValidScoreboardNameProvider(obj.get("target"), mcVersion)
+                    && obj.get("score") instanceof JsonStr
+                    && (scale == null || isJsonFloat(scale));
+            case "storage":
+                String path = obj.getString("path");
+                return isValidMcResourceLocation(obj.getString("storage"))
+                    && path != null && !path.isEmpty();
+            case "sum":
+                if (!allowsMc26EnchantmentCodec(mcVersion)) {
+                    return false;
+                }
+                JsonVal summandsVal = obj.get("summands");
+                if (!(summandsVal instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr summands = (JsonArr) summandsVal;
+                for (int i = 0; i < summands.items.size(); i++) {
+                    if (!isValidNumberProvider(summands.items.get(i), mcVersion, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            case "enchantment_level":
+                return isValidLevelBasedValue(obj.get("amount"), mcVersion, depth + 1);
+            case "environment_attribute":
+                return allowsMc26EnchantmentCodec(mcVersion)
+                    && isValidMcResourceLocation(obj.getString("attribute"));
             default:
                 return false;
         }
@@ -3616,7 +4023,7 @@ public final class VirtualPackV2 {
         return false;
     }
 
-    private static boolean isJsonIntInRange(JsonVal val, int min, int max) {
+    private static boolean parseJsonInt(JsonVal val, int[] out, int idx) {
         if (!(val instanceof JsonNum)) {
             return false;
         }
@@ -3635,13 +4042,672 @@ public final class VirtualPackV2 {
                 return false;
             }
         }
-        int parsed;
         try {
-            parsed = Integer.parseInt(raw);
+            out[idx] = Integer.parseInt(raw);
+            return true;
         } catch (NumberFormatException e) {
             return false;
         }
-        return parsed >= min && parsed <= max;
+    }
+
+    private static boolean isJsonIntInRange(JsonVal val, int min, int max) {
+        int[] parsed = new int[1];
+        return parseJsonInt(val, parsed, 0) && parsed[0] >= min && parsed[0] <= max;
+    }
+
+    private static boolean isOptionalJsonInt(JsonObj obj, String key) {
+        JsonVal val = obj.get(key);
+        return val == null || isJsonIntInRange(val, Integer.MIN_VALUE, Integer.MAX_VALUE);
+    }
+
+    private static boolean isJsonLong(JsonVal val) {
+        if (!(val instanceof JsonNum)) {
+            return false;
+        }
+        String raw = ((JsonNum) val).raw;
+        int len = raw.length();
+        if (len == 0) {
+            return false;
+        }
+        int start = raw.charAt(0) == '-' ? 1 : 0;
+        if (start == len) {
+            return false;
+        }
+        for (int i = start; i < len; i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return false;
+            }
+        }
+        try {
+            Long.parseLong(raw);
+            return true;
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean isPositiveJsonFloat(JsonVal val) {
+        float[] out = new float[1];
+        return parseJsonFloat(val, out, 0) && out[0] > 0.0f;
+    }
+
+    private static boolean isJsonFloatInRange(JsonVal val, float min, float max) {
+        float[] out = new float[1];
+        return parseJsonFloat(val, out, 0) && out[0] >= min && out[0] <= max;
+    }
+
+    private static boolean isJsonDouble(JsonVal val) {
+        if (!(val instanceof JsonNum)) {
+            return false;
+        }
+        try {
+            return Double.isFinite(Double.parseDouble(((JsonNum) val).raw));
+        } catch (NumberFormatException e) {
+            return false;
+        }
+    }
+
+    private static boolean isValidNonLoaderResourceLocation(String raw) {
+        if (!isValidMcResourceLocation(raw)) {
+            return false;
+        }
+        int colon = raw.indexOf(':');
+        return colon < 0 || !isExcludedServerNamespace(raw.substring(0, colon));
+    }
+
+    private static boolean isAllowedWorldgenBlockId(String raw, Set<String> knownBlockIds) {
+        if (!isValidMcResourceLocation(raw)) {
+            return false;
+        }
+        int colon = raw.indexOf(':');
+        if (colon < 0) {
+            return true;
+        }
+        String ns = raw.substring(0, colon);
+        if (NS_MINECRAFT.equals(ns)) {
+            return true;
+        }
+        if (isExcludedServerNamespace(ns)) {
+            return false;
+        }
+        return knownBlockIds == null || knownBlockIds.contains(raw);
+    }
+
+    private static boolean isValidWorldgenBlockState(JsonVal val, Set<String> knownBlockIds) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (!isAllowedWorldgenBlockId(obj.getString("Name"), knownBlockIds)) {
+            return false;
+        }
+        JsonVal props = obj.get("Properties");
+        return props == null || isValidBlockStatePropertiesMap(props);
+    }
+
+    private static boolean isValidWorldgenBlockHolderSet(JsonVal val, Set<String> knownBlockIds) {
+        if (val instanceof JsonStr) {
+            String raw = ((JsonStr) val).value;
+            if (raw.isEmpty()) {
+                return false;
+            }
+            if (raw.charAt(0) == '#') {
+                return raw.length() > 1 && isValidNonLoaderResourceLocation(raw.substring(1));
+            }
+            return isAllowedWorldgenBlockId(raw, knownBlockIds);
+        }
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size(); i++) {
+                JsonVal item = arr.items.get(i);
+                if (!(item instanceof JsonStr)) {
+                    return false;
+                }
+                String raw = ((JsonStr) item).value;
+                if (raw.isEmpty() || raw.charAt(0) == '#' || !isAllowedWorldgenBlockId(raw, knownBlockIds)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isValidWorldgenFluidHolderSet(JsonVal val) {
+        if (val instanceof JsonStr) {
+            String raw = ((JsonStr) val).value;
+            if (raw.isEmpty()) {
+                return false;
+            }
+            if (raw.charAt(0) == '#') {
+                return raw.length() > 1 && isValidNonLoaderResourceLocation(raw.substring(1));
+            }
+            return vanillaRegistryPath(raw) != null;
+        }
+        if (val instanceof JsonArr) {
+            JsonArr arr = (JsonArr) val;
+            for (int i = 0; i < arr.items.size(); i++) {
+                JsonVal item = arr.items.get(i);
+                if (!(item instanceof JsonStr) || vanillaRegistryPath(((JsonStr) item).value) == null) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean isOptionalOffsetVec3i(JsonObj obj, String key, int maxAbs) {
+        JsonVal val = obj.get(key);
+        if (val == null) {
+            return true;
+        }
+        if (!(val instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr arr = (JsonArr) val;
+        if (arr.items.size() != 3) {
+            return false;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (!isJsonIntInRange(arr.items.get(i), -maxAbs, maxAbs)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidDirection(String dir) {
+        return "down".equals(dir) || "up".equals(dir)
+            || "north".equals(dir) || "south".equals(dir)
+            || "west".equals(dir) || "east".equals(dir);
+    }
+
+    private static boolean isValidHeightmapType(String hm) {
+        return "WORLD_SURFACE_WG".equals(hm) || "WORLD_SURFACE".equals(hm)
+            || "OCEAN_FLOOR_WG".equals(hm) || "OCEAN_FLOOR".equals(hm)
+            || "MOTION_BLOCKING".equals(hm) || "MOTION_BLOCKING_NO_LEAVES".equals(hm);
+    }
+
+    private static boolean isValidRuleTest(JsonVal val, Set<String> knownBlockIds) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("predicate_type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "always_true":
+                return true;
+            case "block_match":
+                return isAllowedWorldgenBlockId(obj.getString("block"), knownBlockIds);
+            case "blockstate_match":
+                return isValidWorldgenBlockState(obj.get("block_state"), knownBlockIds);
+            case "tag_match":
+                return isValidNonLoaderResourceLocation(obj.getString("tag"));
+            case "random_block_match":
+                return isAllowedWorldgenBlockId(obj.getString("block"), knownBlockIds)
+                    && isJsonFloat(obj.get("probability"));
+            case "random_blockstate_match":
+                return isValidWorldgenBlockState(obj.get("block_state"), knownBlockIds)
+                    && isJsonFloat(obj.get("probability"));
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidTargetBlockStateList(JsonVal val, Set<String> knownBlockIds) {
+        if (!(val instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr arr = (JsonArr) val;
+        for (int i = 0; i < arr.items.size(); i++) {
+            JsonVal item = arr.items.get(i);
+            if (!(item instanceof JsonObj)) {
+                return false;
+            }
+            JsonObj entry = (JsonObj) item;
+            if (!isValidRuleTest(entry.get("target"), knownBlockIds)
+                || !isValidWorldgenBlockState(entry.get("state"), knownBlockIds)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidWorldgenBlockPredicate(JsonVal val, Set<String> knownBlockIds, int depth) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "matching_blocks":
+                return isOptionalOffsetVec3i(obj, "offset", 16)
+                    && isValidWorldgenBlockHolderSet(obj.get("blocks"), knownBlockIds);
+            case "matching_block_tag":
+                return isOptionalOffsetVec3i(obj, "offset", 16)
+                    && isValidNonLoaderResourceLocation(obj.getString("tag"));
+            case "matching_fluids":
+                return isOptionalOffsetVec3i(obj, "offset", 16)
+                    && isValidWorldgenFluidHolderSet(obj.get("fluids"));
+            case "has_sturdy_face":
+                return isOptionalOffsetVec3i(obj, "offset", 16)
+                    && isValidDirection(obj.getString("direction"));
+            case "would_survive":
+                return isOptionalOffsetVec3i(obj, "offset", 16)
+                    && isValidWorldgenBlockState(obj.get("state"), knownBlockIds);
+            case "solid":
+            case "replaceable":
+            case "inside_world_bounds":
+            case "unobstructed":
+                return isOptionalOffsetVec3i(obj, "offset", 16);
+            case "not":
+                return isValidWorldgenBlockPredicate(obj.get("predicate"), knownBlockIds, depth + 1);
+            case "any_of":
+            case "all_of":
+                JsonVal preds = obj.get("predicates");
+                if (!(preds instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr arr = (JsonArr) preds;
+                for (int i = 0; i < arr.items.size(); i++) {
+                    if (!isValidWorldgenBlockPredicate(arr.items.get(i), knownBlockIds, depth + 1)) {
+                        return false;
+                    }
+                }
+                return true;
+            case "true":
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidRuleBasedBlockStateProvider(
+        JsonObj obj,
+        int mcVersion,
+        Set<String> knownBlockIds,
+        int depth
+    ) {
+        if (depth > MAX_REGISTRY_JSON_DEPTH
+            || !isValidBlockStateProvider(obj.get("fallback"), mcVersion, knownBlockIds, depth + 1)) {
+            return false;
+        }
+        JsonVal rulesVal = obj.get("rules");
+        if (!(rulesVal instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr rules = (JsonArr) rulesVal;
+        for (int i = 0; i < rules.items.size(); i++) {
+            JsonVal item = rules.items.get(i);
+            if (!(item instanceof JsonObj)) {
+                return false;
+            }
+            JsonObj rule = (JsonObj) item;
+            if (!isValidWorldgenBlockPredicate(rule.get("if_true"), knownBlockIds, depth + 1)
+                || !isValidBlockStateProvider(rule.get("then"), mcVersion, knownBlockIds, depth + 1)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean isValidIntProvider(
+        JsonVal val,
+        int minBound,
+        int maxBound,
+        boolean bounded,
+        int mcVersion,
+        int depth,
+        int[] outRange
+    ) {
+        if (val == null || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        int[] tmp = new int[3];
+        int pMin;
+        int pMax;
+        if (val instanceof JsonNum) {
+            if (!parseJsonInt(val, tmp, 0)) {
+                return false;
+            }
+            pMin = tmp[0];
+            pMax = tmp[0];
+        } else if (val instanceof JsonObj) {
+            JsonObj obj = (JsonObj) val;
+            String type = vanillaRegistryPath(obj.getString("type"));
+            if (type == null) {
+                return false;
+            }
+            switch (type) {
+                case "constant":
+                    if (!parseJsonInt(obj.get("value"), tmp, 0)) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[0];
+                    break;
+                case "uniform":
+                case "biased_to_bottom":
+                    if (!parseJsonInt(obj.get("min_inclusive"), tmp, 0)
+                        || !parseJsonInt(obj.get("max_inclusive"), tmp, 1)
+                        || tmp[1] < tmp[0]) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[1];
+                    break;
+                case "clamped":
+                    if (!parseJsonInt(obj.get("min_inclusive"), tmp, 0)
+                        || !parseJsonInt(obj.get("max_inclusive"), tmp, 1)
+                        || tmp[1] < tmp[0]
+                        || !isValidIntProvider(obj.get("source"), 0, 0, false, mcVersion, depth + 1, null)) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[1];
+                    break;
+                case "clamped_normal":
+                    if (!isJsonFloat(obj.get("mean"))
+                        || !isJsonFloat(obj.get("deviation"))
+                        || !parseJsonInt(obj.get("min_inclusive"), tmp, 0)
+                        || !parseJsonInt(obj.get("max_inclusive"), tmp, 1)
+                        || tmp[1] < tmp[0]) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[1];
+                    break;
+                case "weighted_list":
+                    JsonVal distVal = obj.get("distribution");
+                    if (!(distVal instanceof JsonArr)) {
+                        return false;
+                    }
+                    JsonArr dist = (JsonArr) distVal;
+                    if (dist.items.isEmpty()) {
+                        return false;
+                    }
+                    int lo = Integer.MAX_VALUE;
+                    int hi = Integer.MIN_VALUE;
+                    long totalWeight = 0L;
+                    int[] childRange = new int[2];
+                    for (int i = 0; i < dist.items.size(); i++) {
+                        JsonVal item = dist.items.get(i);
+                        if (!(item instanceof JsonObj)) {
+                            return false;
+                        }
+                        JsonObj entry = (JsonObj) item;
+                        if (!parseJsonInt(entry.get("weight"), tmp, 0) || tmp[0] < 0
+                            || !isValidIntProvider(entry.get("data"), 0, 0, false, mcVersion, depth + 1, childRange)) {
+                            return false;
+                        }
+                        totalWeight += tmp[0];
+                        if (totalWeight > Integer.MAX_VALUE) {
+                            return false;
+                        }
+                        if (childRange[0] < lo) {
+                            lo = childRange[0];
+                        }
+                        if (childRange[1] > hi) {
+                            hi = childRange[1];
+                        }
+                    }
+                    if (totalWeight <= 0L) {
+                        return false;
+                    }
+                    pMin = lo;
+                    pMax = hi;
+                    break;
+                case "trapezoid":
+                    if (!allowsMc26EnchantmentCodec(mcVersion)
+                        || !parseJsonInt(obj.get("min"), tmp, 0)
+                        || !parseJsonInt(obj.get("max"), tmp, 1)
+                        || !parseJsonInt(obj.get("plateau"), tmp, 2)
+                        || tmp[1] < tmp[0]
+                        || (long) tmp[2] > (long) tmp[1] - (long) tmp[0]) {
+                        return false;
+                    }
+                    pMin = tmp[0];
+                    pMax = tmp[1];
+                    break;
+                default:
+                    return false;
+            }
+        } else {
+            return false;
+        }
+        if (outRange != null) {
+            outRange[0] = pMin;
+            outRange[1] = pMax;
+        }
+        return !bounded || (pMin >= minBound && pMax <= maxBound);
+    }
+
+    private static boolean isValidVerticalAnchor(JsonVal val) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        JsonVal abs = obj.get("absolute");
+        JsonVal ab = obj.get("above_bottom");
+        JsonVal bt = obj.get("below_top");
+        int present = (abs != null ? 1 : 0) + (ab != null ? 1 : 0) + (bt != null ? 1 : 0);
+        if (present != 1) {
+            return false;
+        }
+        JsonVal chosen = abs != null ? abs : (ab != null ? ab : bt);
+        return isJsonIntInRange(chosen, WORLDGEN_MIN_Y, WORLDGEN_MAX_Y);
+    }
+
+    private static boolean isValidHeightProvider(JsonVal val, int depth) {
+        if (!(val instanceof JsonObj) || depth > MAX_REGISTRY_JSON_DEPTH) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        if (obj.get("type") == null) {
+            return isValidVerticalAnchor(obj);
+        }
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "constant":
+                return isValidVerticalAnchor(obj.get("value"));
+            case "uniform":
+                return isValidVerticalAnchor(obj.get("min_inclusive"))
+                    && isValidVerticalAnchor(obj.get("max_inclusive"));
+            case "biased_to_bottom":
+            case "very_biased_to_bottom":
+                JsonVal inner = obj.get("inner");
+                return isValidVerticalAnchor(obj.get("min_inclusive"))
+                    && isValidVerticalAnchor(obj.get("max_inclusive"))
+                    && (inner == null || isJsonIntInRange(inner, 1, Integer.MAX_VALUE));
+            case "trapezoid":
+                return isValidVerticalAnchor(obj.get("min_inclusive"))
+                    && isValidVerticalAnchor(obj.get("max_inclusive"))
+                    && isOptionalJsonInt(obj, "plateau");
+            case "weighted_list":
+                JsonVal distVal = obj.get("distribution");
+                if (!(distVal instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr dist = (JsonArr) distVal;
+                if (dist.items.isEmpty()) {
+                    return false;
+                }
+                long totalWeight = 0L;
+                int[] w = new int[1];
+                for (int i = 0; i < dist.items.size(); i++) {
+                    JsonVal item = dist.items.get(i);
+                    if (!(item instanceof JsonObj)) {
+                        return false;
+                    }
+                    JsonObj entry = (JsonObj) item;
+                    if (!parseJsonInt(entry.get("weight"), w, 0) || w[0] < 0
+                        || !isValidHeightProvider(entry.get("data"), depth + 1)) {
+                        return false;
+                    }
+                    totalWeight += w[0];
+                    if (totalWeight > Integer.MAX_VALUE) {
+                        return false;
+                    }
+                }
+                return totalWeight > 0L;
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidOreConfig(JsonObj config, Set<String> knownBlockIds) {
+        float[] discard = new float[1];
+        return isValidTargetBlockStateList(config.get("targets"), knownBlockIds)
+            && isJsonIntInRange(config.get("size"), 0, 64)
+            && parseJsonFloat(config.get("discard_chance_on_air_exposure"), discard, 0)
+            && discard[0] >= 0.0f && discard[0] <= 1.0f;
+    }
+
+    private static boolean isValidDiskConfig(JsonObj config, int mcVersion, Set<String> knownBlockIds) {
+        JsonObj sp = config.getObject("state_provider");
+        if (sp == null) {
+            return false;
+        }
+        boolean allowLegacyRule = allowsMc21EnchantmentCodec(mcVersion);
+        boolean allowTyped = allowsMc26EnchantmentCodec(mcVersion);
+        boolean spOk = (allowLegacyRule && sp.get("type") == null
+                && isValidRuleBasedBlockStateProvider(sp, mcVersion, knownBlockIds, 0))
+            || (allowTyped && isValidBlockStateProvider(sp, mcVersion, knownBlockIds, 0));
+        return spOk
+            && isValidWorldgenBlockPredicate(config.get("target"), knownBlockIds, 0)
+            && isValidIntProvider(config.get("radius"), 0, 8, true, mcVersion, 0, null)
+            && isJsonIntInRange(config.get("half_height"), 0, 4);
+    }
+
+    private static boolean isValidVanillaConfiguredFeature(
+        JsonObj root,
+        int mcVersion,
+        Set<String> knownBlockIds,
+        boolean strictAllowlist
+    ) {
+        String type = vanillaRegistryPath(root.getString("type"));
+        JsonObj config = root.getObject("config");
+        if (type == null || config == null) {
+            return false;
+        }
+        switch (type) {
+            case "ore":
+            case "scattered_ore":
+                return isValidOreConfig(config, knownBlockIds);
+            case "replace_single_block":
+                return isValidTargetBlockStateList(config.get("targets"), knownBlockIds);
+            case "disk":
+                return isValidDiskConfig(config, mcVersion, knownBlockIds);
+            case "netherrack_replace_blobs":
+                return isValidWorldgenBlockState(config.get("target"), knownBlockIds)
+                    && isValidWorldgenBlockState(config.get("state"), knownBlockIds)
+                    && isValidIntProvider(config.get("radius"), 0, 12, true, mcVersion, 0, null);
+            case "simple_block":
+                return isOptionalBool(config, "schedule_tick")
+                    && isValidBlockStateProvider(config.get("to_place"), mcVersion, knownBlockIds, 0);
+            default:
+                return !strictAllowlist;
+        }
+    }
+
+    private static boolean isValidPlacementModifier(JsonVal val, int mcVersion, Set<String> knownBlockIds) {
+        if (!(val instanceof JsonObj)) {
+            return false;
+        }
+        JsonObj obj = (JsonObj) val;
+        String type = vanillaRegistryPath(obj.getString("type"));
+        if (type == null) {
+            return false;
+        }
+        switch (type) {
+            case "biome":
+            case "in_square":
+                return true;
+            case "count":
+                int maxCount = allowsMc26EnchantmentCodec(mcVersion) ? 4096 : 256;
+                return isValidIntProvider(obj.get("count"), 0, maxCount, true, mcVersion, 0, null);
+            case "count_on_every_layer":
+                return isValidIntProvider(obj.get("count"), 0, 256, true, mcVersion, 0, null);
+            case "rarity_filter":
+                return isJsonIntInRange(obj.get("chance"), 1, Integer.MAX_VALUE);
+            case "height_range":
+                return isValidHeightProvider(obj.get("height"), 0);
+            case "heightmap":
+                return isValidHeightmapType(obj.getString("heightmap"));
+            case "block_predicate_filter":
+                return isValidWorldgenBlockPredicate(obj.get("predicate"), knownBlockIds, 0);
+            case "random_offset":
+                return isValidIntProvider(obj.get("xz_spread"), -16, 16, true, mcVersion, 0, null)
+                    && isValidIntProvider(obj.get("y_spread"), -16, 16, true, mcVersion, 0, null);
+            case "surface_water_depth_filter":
+                return isJsonIntInRange(obj.get("max_water_depth"), Integer.MIN_VALUE, Integer.MAX_VALUE);
+            case "surface_relative_threshold_filter":
+                return isValidHeightmapType(obj.getString("heightmap"))
+                    && isOptionalJsonInt(obj, "min_inclusive")
+                    && isOptionalJsonInt(obj, "max_inclusive");
+            case "environment_scan":
+                String dir = obj.getString("direction_of_search");
+                JsonVal allowed = obj.get("allowed_search_condition");
+                return ("up".equals(dir) || "down".equals(dir))
+                    && isJsonIntInRange(obj.get("max_steps"), 1, 32)
+                    && isValidWorldgenBlockPredicate(obj.get("target_condition"), knownBlockIds, 0)
+                    && (allowed == null || isValidWorldgenBlockPredicate(allowed, knownBlockIds, 0));
+            case "noise_based_count":
+                JsonVal offset = obj.get("noise_offset");
+                return isJsonIntInRange(obj.get("noise_to_count_ratio"), Integer.MIN_VALUE, Integer.MAX_VALUE)
+                    && isJsonDouble(obj.get("noise_factor"))
+                    && (offset == null || isJsonDouble(offset));
+            case "noise_threshold_count":
+                return isJsonDouble(obj.get("noise_level"))
+                    && isJsonIntInRange(obj.get("below_noise"), Integer.MIN_VALUE, Integer.MAX_VALUE)
+                    && isJsonIntInRange(obj.get("above_noise"), Integer.MIN_VALUE, Integer.MAX_VALUE);
+            case "fixed_placement":
+                JsonVal positionsVal = obj.get("positions");
+                if (!(positionsVal instanceof JsonArr)) {
+                    return false;
+                }
+                JsonArr positions = (JsonArr) positionsVal;
+                for (int i = 0; i < positions.items.size(); i++) {
+                    if (!isValidVec3i(positions.items.get(i))) {
+                        return false;
+                    }
+                }
+                return true;
+            case "carving_mask":
+                String step = obj.getString("step");
+                return allowsMc21EnchantmentCodec(mcVersion)
+                    && ("air".equals(step) || "liquid".equals(step));
+            default:
+                return false;
+        }
+    }
+
+    private static boolean isValidVanillaPlacedFeature(JsonObj root, int mcVersion, Set<String> knownBlockIds) {
+        if (!isValidNonLoaderResourceLocation(root.getString("feature"))) {
+            return false;
+        }
+        JsonVal placementVal = root.get("placement");
+        if (!(placementVal instanceof JsonArr)) {
+            return false;
+        }
+        JsonArr placement = (JsonArr) placementVal;
+        for (int i = 0; i < placement.items.size(); i++) {
+            if (!isValidPlacementModifier(placement.items.get(i), mcVersion, knownBlockIds)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private static boolean isValidEnchantmentCost(JsonVal val) {
@@ -3710,13 +4776,15 @@ public final class VirtualPackV2 {
         private final String s;
         private final int len;
         private final boolean checkEnchantmentMaps;
+        private final boolean checkLoaderKeys;
         private final RegistryJsonScan out;
         private int pos;
 
-        JsonCodecScanner(String s, boolean checkEnchantmentMaps, RegistryJsonScan out) {
+        JsonCodecScanner(String s, boolean checkEnchantmentMaps, boolean checkLoaderKeys, RegistryJsonScan out) {
             this.s = s;
             this.len = s.length();
             this.checkEnchantmentMaps = checkEnchantmentMaps;
+            this.checkLoaderKeys = checkLoaderKeys;
             this.out = out;
         }
 
@@ -3726,7 +4794,7 @@ public final class VirtualPackV2 {
                 out.invalid = true;
                 return;
             }
-            if (checkEnchantmentMaps && s.charAt(pos) != '{') {
+            if ((checkEnchantmentMaps || checkLoaderKeys) && s.charAt(pos) != '{') {
                 out.invalid = true;
                 return;
             }
@@ -3740,10 +4808,10 @@ public final class VirtualPackV2 {
             }
         }
 
-        private void parseValue(String memberKey, int depth) {
+        private String parseValue(String memberKey, int depth) {
             if (depth > MAX_REGISTRY_JSON_DEPTH || pos >= len) {
                 out.invalid = true;
-                return;
+                return null;
             }
             char c = s.charAt(pos);
             if (c == '{') {
@@ -3754,16 +4822,19 @@ public final class VirtualPackV2 {
                 String val = readString();
                 if (val == null) {
                     out.invalid = true;
-                    return;
+                    return null;
                 }
                 if (memberKey != null) {
                     if (depth == 1 && "feature".equals(memberKey)) {
                         out.topLevelFeature = val;
                     }
-                    if (isCodecTypeKey(memberKey) && isNonMinecraftNamespaced(val)) {
+                    if (isCodecTypeKey(memberKey)
+                        && !(checkEnchantmentMaps && "function".equals(memberKey))
+                        && isNonMinecraftNamespaced(val)) {
                         out.hasCustomCodec = true;
                     }
                 }
+                return val;
             } else if (c == 't') {
                 expectLiteral("true");
             } else if (c == 'f') {
@@ -3775,6 +4846,7 @@ public final class VirtualPackV2 {
             } else {
                 out.invalid = true;
             }
+            return null;
         }
 
         private void parseObject(String parentKey, int depth) {
@@ -3786,6 +4858,9 @@ public final class VirtualPackV2 {
             }
             boolean inspectMapKeys = checkEnchantmentMaps
                 && ("effects".equals(parentKey) || "predicates".equals(parentKey));
+            String objType = null;
+            boolean sawNonMcFunction = false;
+            boolean sawCondition = false;
             while (pos < len) {
                 if (s.charAt(pos) != '"') {
                     out.invalid = true;
@@ -3796,7 +4871,7 @@ public final class VirtualPackV2 {
                     out.invalid = true;
                     return;
                 }
-                if ((checkEnchantmentMaps && isLoaderPrefixedKey(key))
+                if ((checkLoaderKeys && isLoaderPrefixedKey(key))
                     || (inspectMapKeys && isNonMinecraftNamespaced(key))) {
                     out.hasCustomCodec = true;
                     return;
@@ -3808,9 +4883,18 @@ public final class VirtualPackV2 {
                 }
                 pos++;
                 skipWs();
-                parseValue(key, depth + 1);
+                String strVal = parseValue(key, depth + 1);
                 if (out.invalid || out.hasCustomCodec) {
                     return;
+                }
+                if (checkEnchantmentMaps) {
+                    if ("type".equals(key)) {
+                        objType = strVal;
+                    } else if ("function".equals(key) && isNonMinecraftNamespaced(strVal)) {
+                        sawNonMcFunction = true;
+                    } else if ("condition".equals(key)) {
+                        sawCondition = true;
+                    }
                 }
                 skipWs();
                 if (pos >= len) {
@@ -3823,6 +4907,10 @@ public final class VirtualPackV2 {
                     skipWs();
                 } else if (c == '}') {
                     pos++;
+                    if (sawNonMcFunction
+                        && (sawCondition || !"run_function".equals(vanillaRegistryPath(objType)))) {
+                        out.hasCustomCodec = true;
+                    }
                     return;
                 } else {
                     out.invalid = true;
@@ -7908,11 +8996,13 @@ public final class VirtualPackV2 {
         final long dataOffBase;
         final long dataLenBase;
         final Set<String> contentItemIds;
+        final Set<String> contentBlockIds;
         final ProxyEntityFactory.EnchantmentDef[] contentEnchantments;
 
         Slot(
             int count,
             Set<String> contentItemIds,
+            Set<String> contentBlockIds,
             ProxyEntityFactory.EnchantmentDef[] contentEnchantments
         ) {
             this.count = count;
@@ -7922,6 +9012,7 @@ public final class VirtualPackV2 {
             this.dataOffBase = 16L * n;
             this.dataLenBase = 24L * n;
             this.contentItemIds = contentItemIds;
+            this.contentBlockIds = contentBlockIds;
             this.contentEnchantments = contentEnchantments;
         }
 
@@ -8019,7 +9110,7 @@ public final class VirtualPackV2 {
         private final byte[] arena;
 
         ByteArraySlot(byte[] vfs, byte[] arena, int count) {
-            this(vfs, arena, count, null, null);
+            this(vfs, arena, count, null, null, null);
         }
 
         ByteArraySlot(
@@ -8027,9 +9118,10 @@ public final class VirtualPackV2 {
             byte[] arena,
             int count,
             Set<String> contentItemIds,
+            Set<String> contentBlockIds,
             ProxyEntityFactory.EnchantmentDef[] contentEnchantments
         ) {
-            super(count, contentItemIds, contentEnchantments);
+            super(count, contentItemIds, contentBlockIds, contentEnchantments);
             this.vfs = vfs;
             this.arena = arena;
         }
@@ -8089,7 +9181,7 @@ public final class VirtualPackV2 {
         private final OffHeapRegion arena;
 
         OffHeapSlot(OffHeapRegion vfs, OffHeapRegion arena, int count) {
-            super(count, null, null);
+            super(count, null, null, null);
             this.vfs = vfs;
             this.arena = arena;
         }

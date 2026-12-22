@@ -62,6 +62,8 @@ public final class VirtualPackV2Test {
             testAuditV36PaintedBlockMountedCycle();
             testProxyBlockNoOcclusion();
             testEnchantmentSynthesisAndExplicitAllowlist();
+            testWorldgenFeatureValidationAndTags();
+            testVanillaRecipeSynthesisIntegration();
 
             testChunkIngestHeaderAndLayout(backend);
             testChunkIngestRoundTripAllModes(backend);
@@ -965,8 +967,8 @@ public final class VirtualPackV2Test {
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/broken.json", "{not-json".getBytes(StandardCharsets.UTF_8)), "malformed registry json rejected");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/null.json", null), "null registry json bytes rejected");
         // Non-minecraft: dynamic RegistryDataLoader entries are ALL deferred (avoid Lifecycle.experimental()).
-        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/ore_tin_vanilla.json", vanillaConfiguredTin.getBytes(StandardCharsets.UTF_8)), "non-mc worldgen configured deferred");
-        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/placed_feature/ore_tin_vanilla.json", vanillaPlacedTin.getBytes(StandardCharsets.UTF_8)), "non-mc worldgen placed deferred");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/ore_tin_vanilla.json", vanillaConfiguredTin.getBytes(StandardCharsets.UTF_8)), "non-mc vanilla worldgen configured allowed");
+        check(VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/placed_feature/ore_tin_vanilla.json", vanillaPlacedTin.getBytes(StandardCharsets.UTF_8)), "non-mc vanilla worldgen placed allowed");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/radiation.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type radiation deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/flamethrower.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type flamethrower deferred");
         check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/damage_type/laser.json", vanillaDamage.getBytes(StandardCharsets.UTF_8)), "non-mc damage_type laser deferred");
@@ -1025,17 +1027,22 @@ public final class VirtualPackV2Test {
         );
         vp.mountSlot(0, slot0.vfs, slot0.arena);
 
-        // (a) Non-minecraft dynamic registry entries (worldgen, damage_type, ...) stay excluded; vanilla-schema enchantment JSON is allowed on modern versions.
+        // (a) Non-minecraft dynamic registry entries stay excluded except strictly validated vanilla enchantment and worldgen feature JSONs on modern versions.
         check(vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json") == null, "ore_lead_normal configured excluded");
         check(!vp.resourceExists(true, "mekanism", "worldgen/configured_feature/ore_lead_normal.json"), "ore_lead_normal configured resourceExists false");
-        check(vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin_vanilla.json") == null, "non-mc vanilla-schema worldgen deferred");
-        check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin_vanilla.json") == null, "non-mc vanilla-schema placed deferred");
+        check(vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_lead_dangling.json") == null, "ore_lead_dangling placed transitively excluded");
+        checkStr(vanillaConfiguredTin, vp.getResource(true, "mekanism", "worldgen/configured_feature/ore_tin_vanilla.json"), "non-mc vanilla-schema worldgen configured allowed");
+        checkStr(vanillaPlacedTin, vp.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin_vanilla.json"), "non-mc vanilla-schema worldgen placed allowed");
         check(vp.getResource(true, "mekanism", "damage_type/radiation.json") == null, "mekanism damage_type radiation deferred");
         check(vp.getResource(true, "mekanismgenerators", "damage_type/fusion.json") == null, "mekanismgenerators damage_type fusion deferred");
         checkStr(vanillaEnchant, vp.getResource(true, "mekanism", "enchantment/sharp.json"), "non-mc vanilla enchantment allowed");
         check(vp.getResource(true, "minecraft", "worldgen/placed_feature/dangling_mek.json") == null, "mc placed_feature referencing deferred non-mc configured_feature excluded");
         check(vp.getResource(true, "minecraft", "enchantment/bad.json") == null, "mc custom enchantment excluded");
-        checkEq(Collections.emptyList(), vp.listPaths(true, "mekanism", "worldgen"), "mekanism worldgen listing empty");
+        checkEq(
+            Arrays.asList("worldgen/configured_feature/ore_tin_vanilla.json", "worldgen/placed_feature/ore_tin_vanilla.json"),
+            vp.listPaths(true, "mekanism", "worldgen"),
+            "mekanism worldgen listing keeps only valid vanilla ore pair"
+        );
         checkEq(Collections.emptyList(), vp.listPaths(true, "mekanism", "damage_type"), "mekanism damage_type listing empty");
         checkEq(Collections.emptyList(), vp.listPaths(true, "mekanismgenerators", "damage_type"), "mekanismgenerators damage_type listing empty");
         checkEq(Collections.emptyList(), vp.listPaths(true, "other", "worldgen"), "cross-ns listPaths empty");
@@ -1060,7 +1067,7 @@ public final class VirtualPackV2Test {
         check(vp.getResource(true, "mekanism", "neoforge/biome_modifier/lead.json") == null, "data/mekanism/neoforge excluded");
         checkEq(Collections.emptyList(), vp.listPaths(true, "neoforge", ""), "neoforge server listing empty");
         checkEq(setOf("c", "mekanism", "minecraft"), vp.getNamespaces(true), "server namespaces drop neoforge, forge, mekanismgenerators, and emptied other");
-        checkEq(14, vp.deferredServerDataCount(), "deferred count = 4 loader + 8 non-mc registry + 1 mc custom codec + 1 transitive");
+        checkEq(12, vp.deferredServerDataCount(), "deferred count = 4 loader + 2 non-mc registry + 3 custom codec + 3 transitive");
 
         // (e) getRaw() stays completely untouched for Blood hooks.
         checkStr(marrowRecipe, vp.getRaw("data/mekanism/marrow_recipe/enriching/lead.json"), "marrow_recipe accessible via getRaw");
@@ -2487,7 +2494,7 @@ public final class VirtualPackV2Test {
         String exponentLbv = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":{\"type\":\"minecraft:exponent\",\"base\":2,\"power\":1}}}]}");
         String playSoundList = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:play_sound\",\"sound\":[\"minecraft:entity.experience_orb.pickup\"],\"volume\":1,\"pitch\":1}}]}");
         String envAttrCond = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:environment_attribute_check\"}}]}");
-        String ruleStateProv = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:rule_based_state_provider\"}}}]}");
+        String ruleStateProv = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:rule_based_state_provider\",\"fallback\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:stone\"}},\"rules\":[]}}}]}");
         String explodeBadBlockParticles = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
             "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:explode\",\"radius\":2,\"block_interaction\":\"none\","
                 + "\"small_particle\":{\"type\":\"minecraft:cloud\"},\"large_particle\":{\"type\":\"minecraft:cloud\"},"
@@ -2698,6 +2705,563 @@ public final class VirtualPackV2Test {
         vpMaskSuppressed26.mountClotImage(0, buildClotImageWithMcnt(vfsValidOverrideRecipe.vfs, vfsValidOverrideRecipe.count, vfsValidOverrideRecipe.arena, mcntCombo), true);
         check(!vpMaskSuppressed26.resourceExists(true, "marrow", comboTagRel), "26.1.2 valid explicit override suppresses unused mask_21 tag");
         check(vpMaskSuppressed26.getResource(true, "ember", "recipe/test.json") == null, "26.1.2 recipe using unsynthesized mask_21 deferred when explicit override won");
+
+        // 14. random_chance requires a valid chance number provider; BlockStateProvider requires valid payload;
+        //     run_function permits namespaced function IDs independent of JSON key order.
+        String bareRandomChance = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\"}}]}");
+        String bareSimpleState = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:simple_state_provider\"}}}]}");
+        String runFnCustom = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:run_function\",\"function\":\"ember:pulse\"}}]}");
+        String runFnReversed = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:tick\":[{\"effect\":{\"function\":\"ember:pulse\",\"type\":\"minecraft:run_function\"}}]}");
+        String runFnUnprefixed = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:all_of\",\"effects\":[{\"function\":\"ember:pulse\",\"type\":\"run_function\"}]}}]}");
+        String synthCombo26 = ProxyEntityFactory.synthesizeEnchantmentJson(combo, HostAbi.MC_26_1_2, "ember:combo");
+        String synthCombo21 = ProxyEntityFactory.synthesizeEnchantmentJson(combo, HostAbi.MC_1_21_1, "ember:combo");
+
+        VfsSection vfsBareRc = buildVfs(entry("data/ember/enchantment/combo.json", bareRandomChance));
+        VirtualPackV2 vpBareRc26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpBareRc26.mountClotImage(0, buildClotImageWithMcnt(vfsBareRc.vfs, vfsBareRc.count, vfsBareRc.arena, mcntCombo), true);
+        checkStr(synthCombo26, vpBareRc26.getResource(true, "ember", "enchantment/combo.json"), "26.1.2 bare random_chance defers to MCNT synthesis");
+        VirtualPackV2 vpBareRc21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpBareRc21.mountClotImage(0, buildClotImageWithMcnt(vfsBareRc.vfs, vfsBareRc.count, vfsBareRc.arena, mcntCombo), true);
+        checkStr(synthCombo21, vpBareRc21.getResource(true, "ember", "enchantment/combo.json"), "1.21.1 bare random_chance defers to MCNT synthesis");
+
+        VfsSection vfsBareSp = buildVfs(entry("data/ember/enchantment/combo.json", bareSimpleState));
+        VirtualPackV2 vpBareSp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpBareSp26.mountClotImage(0, buildClotImageWithMcnt(vfsBareSp.vfs, vfsBareSp.count, vfsBareSp.arena, mcntCombo), true);
+        checkStr(synthCombo26, vpBareSp26.getResource(true, "ember", "enchantment/combo.json"), "26.1.2 bare simple_state_provider defers to MCNT synthesis");
+
+        String[] validRunFns = { runFnCustom, runFnReversed, runFnUnprefixed };
+        for (int i = 0; i < validRunFns.length; i++) {
+            VfsSection vfsRf = buildVfs(
+                entry("data/ember/enchantment/combo.json", validRunFns[i]),
+                entry("data/ember/function/pulse.mcfunction", "say pulse")
+            );
+            VirtualPackV2 vpRf26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+            vpRf26.mountClotImage(0, buildClotImageWithMcnt(vfsRf.vfs, vfsRf.count, vfsRf.arena, mcntCombo), true);
+            checkStr(validRunFns[i], vpRf26.getResource(true, "ember", "enchantment/combo.json"), "26.1.2 run_function override retained variant " + i);
+            checkStr("say pulse", vpRf26.getResource(true, "ember", "function/pulse.mcfunction"), "mcfunction retained variant " + i);
+            VirtualPackV2 vpRf21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+            vpRf21.mountSlot(0, vfsRf.vfs, vfsRf.arena);
+            checkStr(validRunFns[i], vpRf21.getResource(true, "ember", "enchantment/combo.json"), "1.21.1 run_function without MCNT retained variant " + i);
+        }
+
+        String[][] extraValidFx = {
+            {"random_chance float", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":0.35}}]}"},
+            {"random_chance constant", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:constant\",\"value\":0.5}}}]}"},
+            {"random_chance shorthand uniform", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"min\":0.1,\"max\":0.5}}}]}"},
+            {"random_chance typed uniform", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:uniform\",\"min\":0.0,\"max\":1.0}}}]}"},
+            {"random_chance binomial", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:binomial\",\"n\":1,\"p\":0.25}}}]}"},
+            {"random_chance score inline", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:score\",\"target\":\"this\",\"score\":\"luck\"}}}]}"},
+            {"random_chance score fixed", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:score\",\"target\":{\"type\":\"minecraft:fixed\",\"name\":\"#cfg\"},\"score\":\"luck\",\"scale\":0.01}}}]}"},
+            {"random_chance storage", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:storage\",\"storage\":\"ember:cfg\",\"path\":\"proc\"}}}]}"},
+            {"random_chance enchantment_level", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:enchantment_level\",\"amount\":{\"type\":\"minecraft:linear\",\"base\":0.1,\"per_level_above_first\":0.1}}}}]}"},
+            {"random_chance sum", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:sum\",\"summands\":[0.1,0.2]}}}]}"},
+            {"random_chance env_attr", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:environment_attribute\",\"attribute\":\"minecraft:gameplay/snow_golem_melts\"}}}]}"},
+            {"simple_state_provider full", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:frosted_ice\",\"Properties\":{\"age\":\"0\"}}}}}]}"},
+            {"rotated_block_provider", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:rotated_block_provider\",\"state\":{\"Name\":\"minecraft:oak_log\"}}}}]}"},
+            {"weighted_state_provider", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:weighted_state_provider\",\"entries\":[{\"data\":{\"Name\":\"minecraft:stone\"},\"weight\":3}]}}}]}"},
+            {"randomized_int_state_provider", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:randomized_int_state_provider\",\"property\":\"age\",\"source\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:wheat\"}},\"values\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":0,\"max_inclusive\":3}}}}]}"},
+            {"noise_provider", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:noise_provider\",\"seed\":2345,\"noise\":{\"firstOctave\":0,\"amplitudes\":[1.0]},\"scale\":0.02,\"states\":[{\"Name\":\"minecraft:dandelion\"}]}}}]}"},
+            {"dual_noise_provider", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:dual_noise_provider\",\"seed\":2345,\"noise\":{\"firstOctave\":0,\"amplitudes\":[1.0]},\"scale\":0.02,\"variety\":[1,3],\"slow_noise\":{\"firstOctave\":-4,\"amplitudes\":[1.0]},\"slow_scale\":0.01,\"states\":[{\"Name\":\"minecraft:poppy\"}]}}}]}"},
+            {"noise_threshold_provider", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:noise_threshold_provider\",\"seed\":2345,\"noise\":{\"firstOctave\":0,\"amplitudes\":[1.0]},\"scale\":0.02,\"threshold\":-0.5,\"high_chance\":0.3,\"default_state\":{\"Name\":\"minecraft:dandelion\"},\"low_states\":[{\"Name\":\"minecraft:poppy\"}],\"high_states\":[{\"Name\":\"minecraft:oxeye_daisy\"}]}}}]}"}
+        };
+        for (int i = 0; i < extraValidFx.length; i++) {
+            String json = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":" + extraValidFx[i][1]);
+            check(
+                VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/extra_ok_" + i + ".json", json.getBytes(StandardCharsets.UTF_8)),
+                "extra valid enchantment accepted: " + extraValidFx[i][0]
+            );
+        }
+
+        String[][] extraInvalidFx = {
+            {"random_chance missing chance", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\"}}]}"},
+            {"random_chance string chance", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":\"0.5\"}}]}"},
+            {"random_chance empty object", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{}}}]}"},
+            {"random_chance incomplete uniform", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:uniform\",\"min\":0.1}}}]}"},
+            {"random_chance bogus provider", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:bogus\"}}}]}"},
+            {"random_chance score bad target", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:score\",\"target\":\"bogus\",\"score\":\"s\"}}}]}"},
+            {"simple_state_provider missing state", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:simple_state_provider\"}}}]}"},
+            {"simple_state_provider missing Name", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{}}}}]}"},
+            {"simple_state_provider bad Properties", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:stone\",\"Properties\":{\"age\":0}}}}}]}"},
+            {"replace_disk missing state", "{\"minecraft:location_changed\":[{\"effect\":{\"type\":\"minecraft:replace_disk\",\"radius\":1,\"height\":1,\"block_state\":{\"type\":\"minecraft:simple_state_provider\"}}}]}"},
+            {"rotated_block_provider missing state", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:rotated_block_provider\"}}}]}"},
+            {"weighted_state_provider empty", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:weighted_state_provider\",\"entries\":[]}}}]}"},
+            {"weighted_state_provider zero weight", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:weighted_state_provider\",\"entries\":[{\"data\":{\"Name\":\"minecraft:stone\"},\"weight\":0}]}}}]}"},
+            {"randomized_int_state_provider missing prop", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:randomized_int_state_provider\",\"source\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:stone\"}},\"values\":1}}}]}"},
+            {"noise_provider empty states", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:noise_provider\",\"seed\":1,\"noise\":{\"firstOctave\":0,\"amplitudes\":[1]},\"scale\":0.1,\"states\":[]}}}]}"},
+            {"noise_provider non-positive scale", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:noise_provider\",\"seed\":1,\"noise\":{\"firstOctave\":0,\"amplitudes\":[1]},\"scale\":0,\"states\":[{\"Name\":\"minecraft:stone\"}]}}}]}"},
+            {"dual_noise_provider missing variety", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:dual_noise_provider\",\"seed\":1,\"noise\":{\"firstOctave\":0,\"amplitudes\":[1]},\"scale\":0.1,\"slow_noise\":{\"firstOctave\":0,\"amplitudes\":[1]},\"slow_scale\":0.1,\"states\":[{\"Name\":\"minecraft:stone\"}]}}}]}"},
+            {"noise_threshold_provider bad threshold", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:noise_threshold_provider\",\"seed\":1,\"noise\":{\"firstOctave\":0,\"amplitudes\":[1]},\"scale\":0.1,\"threshold\":1.5,\"high_chance\":0.2,\"default_state\":{\"Name\":\"minecraft:stone\"},\"low_states\":[{\"Name\":\"minecraft:stone\"}],\"high_states\":[{\"Name\":\"minecraft:stone\"}]}}}]}"},
+            {"rule_based_state_provider missing fallback", "{\"minecraft:hit_block\":[{\"effect\":{\"type\":\"minecraft:replace_block\",\"block_state\":{\"type\":\"minecraft:rule_based_state_provider\"}}}]}"},
+            {"function without run_function type", "{\"minecraft:tick\":[{\"effect\":{\"function\":\"ember:pulse\"}}]}"},
+            {"function on ignite effect", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:ignite\",\"duration\":2,\"function\":\"ember:pulse\"}}]}"},
+            {"function with duplicate overriding type", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:run_function\",\"function\":\"ember:pulse\",\"type\":\"minecraft:ignite\",\"duration\":2}}]}"},
+            {"function on loot condition masquerading as run_function", "{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:killed_by_player\",\"type\":\"minecraft:run_function\",\"function\":\"ember:pulse\"}}]}"},
+            {"nested custom function inside run_function", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:run_function\",\"function\":\"ember:pulse\",\"extra\":{\"function\":\"ember:evil\"}}}]}"},
+            {"run_function bad identifier", "{\"minecraft:tick\":[{\"effect\":{\"type\":\"minecraft:run_function\",\"function\":\"Ember:Pulse\"}}]}"}
+        };
+        for (int i = 0; i < extraInvalidFx.length; i++) {
+            String json = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots, "\"effects\":" + extraInvalidFx[i][1]);
+            check(
+                !VirtualPackV2.isSafeVanillaServerData("data/ember/enchantment/extra_bad_" + i + ".json", json.getBytes(StandardCharsets.UTF_8)),
+                "extra invalid enchantment rejected: " + extraInvalidFx[i][0]
+            );
+        }
+        check(
+            !VirtualPackV2.isSafeVanillaServerData("data/minecraft/damage_type/fn.json", "{\"type\":\"minecraft:run_function\",\"function\":\"ember:pulse\"}".getBytes(StandardCharsets.UTF_8)),
+            "run_function exemption does not apply outside enchantment JSON"
+        );
+
+        // Version-gated NumberProviders (sum, environment_attribute) pass on 26.1.2 and reject on 1.21.1.
+        String rcSum = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:sum\",\"summands\":[0.1,0.2]}}}]}");
+        String rcEnv = buildEnchantJson(baseDesc, baseItems, "5", "2", baseMinCost, baseMaxCost, "2", baseSlots,
+            "\"effects\":{\"minecraft:damage\":[{\"effect\":{\"type\":\"minecraft:add\",\"value\":1},\"requirements\":{\"condition\":\"minecraft:random_chance\",\"chance\":{\"type\":\"minecraft:environment_attribute\",\"attribute\":\"minecraft:gameplay/snow_golem_melts\"}}}]}");
+        VfsSection vfsNp = buildVfs(
+            entry("data/ember/enchantment/rc_sum.json", rcSum),
+            entry("data/ember/enchantment/rc_env.json", rcEnv)
+        );
+        VirtualPackV2 vpNp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpNp21.mountSlot(0, vfsNp.vfs, vfsNp.arena);
+        check(!vpNp21.resourceExists(true, "ember", "enchantment/rc_sum.json"), "1.21.1 rejects sum number provider");
+        check(!vpNp21.resourceExists(true, "ember", "enchantment/rc_env.json"), "1.21.1 rejects environment_attribute number provider");
+        VirtualPackV2 vpNp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vpNp26.mountSlot(0, vfsNp.vfs, vfsNp.arena);
+        check(vpNp26.resourceExists(true, "ember", "enchantment/rc_sum.json"), "26.1.2 accepts sum number provider");
+        check(vpNp26.resourceExists(true, "ember", "enchantment/rc_env.json"), "26.1.2 accepts environment_attribute number provider");
+    }
+
+    private static byte[] buildMcntWithBlocks(String... blockIds) {
+        ByteArrayOutputStream pool = new ByteArrayOutputStream();
+        int[] offs = new int[blockIds.length];
+        int[] lens = new int[blockIds.length];
+        for (int i = 0; i < blockIds.length; i++) {
+            byte[] b = blockIds[i].getBytes(StandardCharsets.UTF_8);
+            offs[i] = pool.size();
+            lens[i] = b.length;
+            pool.write(b, 0, b.length);
+        }
+        byte[] poolBytes = pool.toByteArray();
+        int blkOff = ItemDef88.MCNT_HEADER_AND_DIR_BYTES;
+        int blkBytes = blockIds.length * ProxyBlockFactory.STRIDE_BLOCK;
+        int poolOff = blkOff + blkBytes;
+        int total = poolOff + poolBytes.length;
+        byte[] mcnt = new byte[total];
+        Xxh64.putLe32(mcnt, 0, ItemDef88.MCNT_MAGIC);
+        Xxh64.putLe32(mcnt, 4, ItemDef88.MCNT_VERSION);
+        Xxh64.putLe32(mcnt, 12, ItemDef88.MCNT_TABLE_COUNT);
+        HostCoreRuntime.putLe64(mcnt, 16, total);
+        Xxh64.putLe32(mcnt, 24, poolOff);
+        Xxh64.putLe32(mcnt, 28, poolBytes.length);
+        int blkDir = ItemDef88.MCNT_HEADER_BYTES + ProxyBlockFactory.TBL_BLOCK * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, blkDir, blockIds.length == 0 ? 0 : blkOff);
+        Xxh64.putLe32(mcnt, blkDir + 4, blockIds.length);
+        Xxh64.putLe32(mcnt, blkDir + 8, ProxyBlockFactory.STRIDE_BLOCK);
+        int itemDir = ItemDef88.MCNT_HEADER_BYTES + ItemDef88.TBL_ITEM * ItemDef88.MCNT_DIR_ENTRY_BYTES;
+        Xxh64.putLe32(mcnt, itemDir + 8, ItemDef88.STRIDE);
+        for (int i = 0; i < blockIds.length; i++) {
+            int rec = blkOff + i * ProxyBlockFactory.STRIDE_BLOCK;
+            HostCoreRuntime.putLe64(mcnt, rec, Xxh64.hash(blockIds[i]));
+            Xxh64.putLe32(mcnt, rec + 8, offs[i]);
+            Xxh64.putLe32(mcnt, rec + 12, lens[i]);
+        }
+        System.arraycopy(poolBytes, 0, mcnt, poolOff, poolBytes.length);
+        return mcnt;
+    }
+
+    private static void testWorldgenFeatureValidationAndTags() throws IOException {
+        String oreTin = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":9,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:stone_ore_replaceables\"},"
+            + "\"state\":{\"Name\":\"mekanism:tin_ore\"}},"
+            + "{\"target\":{\"predicate_type\":\"minecraft:block_match\",\"block\":\"minecraft:deepslate\"},"
+            + "\"state\":{\"Name\":\"mekanism:deepslate_tin_ore\"}}]}}";
+        String oreScattered = "{\"type\":\"minecraft:scattered_ore\",\"config\":{\"size\":3,\"discard_chance_on_air_exposure\":1.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:tag_match\",\"tag\":\"minecraft:base_stone_nether\"},"
+            + "\"state\":{\"Name\":\"minecraft:ancient_debris\"}}]}}";
+        String oreMissingBlock = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:always_true\"},"
+            + "\"state\":{\"Name\":\"mekanism:unmounted_ore\"}}]}}";
+        String oreOtherMod = "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":0.0,"
+            + "\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:always_true\"},"
+            + "\"state\":{\"Name\":\"othermod:ghost_ore\"}}]}}";
+        String disk21 = "{\"type\":\"minecraft:disk\",\"config\":{\"half_height\":1,"
+            + "\"radius\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":2,\"max_inclusive\":3},"
+            + "\"state_provider\":{\"fallback\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"mekanism:block_salt\"}},\"rules\":[]},"
+            + "\"target\":{\"type\":\"minecraft:matching_blocks\",\"blocks\":[\"minecraft:dirt\",\"minecraft:clay\"]}}}";
+        String disk26 = "{\"type\":\"minecraft:disk\",\"config\":{\"half_height\":1,"
+            + "\"radius\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":2,\"max_inclusive\":3},"
+            + "\"state_provider\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"mekanism:block_salt\"}},"
+            + "\"target\":{\"type\":\"minecraft:matching_blocks\",\"blocks\":[\"minecraft:dirt\",\"minecraft:clay\"]}}}";
+        String replaceSingle = "{\"type\":\"minecraft:replace_single_block\",\"config\":{\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:random_block_match\",\"block\":\"minecraft:stone\",\"probability\":0.25},\"state\":{\"Name\":\"mekanism:tin_ore\"}}]}}";
+        String replaceBlobs = "{\"type\":\"minecraft:netherrack_replace_blobs\",\"config\":{\"target\":{\"Name\":\"minecraft:netherrack\"},\"state\":{\"Name\":\"minecraft:magma_block\"},\"radius\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":3,\"max_inclusive\":7}}}";
+        String simpleBlock = "{\"type\":\"minecraft:simple_block\",\"config\":{\"to_place\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:iron_ore\"}},\"schedule_tick\":false}}";
+
+        String placedTin = "{\"feature\":\"mekanism:overworld/ore_tin\",\"placement\":["
+            + "{\"type\":\"minecraft:count\",\"count\":14},"
+            + "{\"type\":\"minecraft:in_square\"},"
+            + "{\"type\":\"minecraft:height_range\",\"height\":{\"type\":\"minecraft:trapezoid\",\"min_inclusive\":{\"absolute\":-20},\"max_inclusive\":{\"absolute\":94},\"plateau\":10}},"
+            + "{\"type\":\"minecraft:rarity_filter\",\"chance\":2},"
+            + "{\"type\":\"minecraft:biome\"}]}";
+        String placedSalt = "{\"feature\":\"mekanism:salt\",\"placement\":["
+            + "{\"type\":\"minecraft:count\",\"count\":2},"
+            + "{\"type\":\"minecraft:in_square\"},"
+            + "{\"type\":\"minecraft:heightmap\",\"heightmap\":\"OCEAN_FLOOR_WG\"},"
+            + "{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:matching_fluids\",\"fluids\":\"minecraft:water\"}},"
+            + "{\"type\":\"minecraft:biome\"}]}";
+        String placedMissing = "{\"feature\":\"mekanism:ore_missing\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}";
+        String placedOrphan = "{\"feature\":\"mekanism:never_defined\",\"placement\":[{\"type\":\"minecraft:in_square\"}]}";
+        String placedMcRef = "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:count\",\"count\":4},{\"type\":\"minecraft:in_square\"}]}";
+        String placedCarving21 = "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:carving_mask\",\"step\":\"liquid\"}]}";
+        String placedHighCount26 = "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:count\",\"count\":512}]}";
+        String placedTrapezoid26 = "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:random_offset\",\"xz_spread\":{\"type\":\"minecraft:trapezoid\",\"min\":-4,\"max\":4,\"plateau\":0},\"y_spread\":0}]}";
+
+        String customOre = "{\"type\":\"mekanism:custom_ore\",\"config\":{}}";
+        String nfCondOre = "{\"neoforge:conditions\":[{\"type\":\"neoforge:mod_loaded\",\"modid\":\"mekanism\"}]," + oreScattered.substring(1);
+        String forgeCondOre = "{\"forge:conditions\":[]," + oreScattered.substring(1);
+
+        // 1. Direct static schema checks (version-agnostic, no MCNT catalog).
+        String[] goodCfs = { oreTin, oreScattered, disk21, disk26, replaceSingle, replaceBlobs, simpleBlock };
+        for (int i = 0; i < goodCfs.length; i++) {
+            check(
+                VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/ok_" + i + ".json", goodCfs[i].getBytes(StandardCharsets.UTF_8)),
+                "valid configured_feature accepted #" + i
+            );
+        }
+        String[][] badCfs = {
+            {"custom ore", customOre},
+            {"neoforge conditions", nfCondOre},
+            {"forge conditions", forgeCondOre},
+            {"unallowlisted vanilla tree", "{\"type\":\"minecraft:tree\",\"config\":{}}"},
+            {"empty object", "{}"},
+            {"array root", "[]"},
+            {"malformed json", "{bad"},
+            {"ore missing size", "{\"type\":\"minecraft:ore\",\"config\":{\"discard_chance_on_air_exposure\":0.0,\"targets\":[]}}"},
+            {"ore size 65", "{\"type\":\"minecraft:ore\",\"config\":{\"size\":65,\"discard_chance_on_air_exposure\":0.0,\"targets\":[]}}"},
+            {"ore size -1", "{\"type\":\"minecraft:ore\",\"config\":{\"size\":-1,\"discard_chance_on_air_exposure\":0.0,\"targets\":[]}}"},
+            {"ore discard 1.5", "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":1.5,\"targets\":[]}}"},
+            {"ore missing targets", "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":0.0}}"},
+            {"ore bad rule test", "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":0.0,\"targets\":[{\"target\":{\"predicate_type\":\"unknown_rule\"},\"state\":{\"Name\":\"minecraft:stone\"}}]}}"},
+            {"ore loader block", "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":0.0,\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:always_true\"},\"state\":{\"Name\":\"neoforge:ore\"}}]}}"},
+            {"ore missing state Name", "{\"type\":\"minecraft:ore\",\"config\":{\"size\":4,\"discard_chance_on_air_exposure\":0.0,\"targets\":[{\"target\":{\"predicate_type\":\"minecraft:always_true\"},\"state\":{}}]}}"},
+            {"disk half_height 5", "{\"type\":\"minecraft:disk\",\"config\":{\"half_height\":5,\"radius\":2,\"state_provider\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:clay\"}},\"target\":{\"type\":\"minecraft:true\"}}}"},
+            {"disk radius 9", "{\"type\":\"minecraft:disk\",\"config\":{\"half_height\":1,\"radius\":9,\"state_provider\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:clay\"}},\"target\":{\"type\":\"minecraft:true\"}}}"},
+            {"disk missing target", "{\"type\":\"minecraft:disk\",\"config\":{\"half_height\":1,\"radius\":2,\"state_provider\":{\"type\":\"minecraft:simple_state_provider\",\"state\":{\"Name\":\"minecraft:clay\"}}}}"}
+        };
+        for (int i = 0; i < badCfs.length; i++) {
+            check(
+                !VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/bad_" + i + ".json", badCfs[i][1].getBytes(StandardCharsets.UTF_8)),
+                "invalid configured_feature rejected: " + badCfs[i][0]
+            );
+        }
+        String[][] badPfs = {
+            {"missing feature", "{\"placement\":[]}"},
+            {"tag feature", "{\"feature\":\"#minecraft:ore_iron\",\"placement\":[]}"},
+            {"neoforge feature", "{\"feature\":\"neoforge:ore\",\"placement\":[]}"},
+            {"missing placement", "{\"feature\":\"minecraft:ore_iron\"}"},
+            {"neoforge condition", "{\"neoforge:conditions\":[],\"feature\":\"minecraft:ore_iron\",\"placement\":[]}"},
+            {"unknown modifier", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:bogus\"}]}"},
+            {"rarity zero", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:rarity_filter\",\"chance\":0}]}"},
+            {"anchor two keys", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:height_range\",\"height\":{\"absolute\":0,\"above_bottom\":0}}]}"},
+            {"anchor out of range", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:height_range\",\"height\":{\"absolute\":2032}}]}"},
+            {"custom fluid id", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:matching_fluids\",\"fluids\":\"mekanism:brine\"}}]}"},
+            {"bad direction", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:has_sturdy_face\",\"direction\":\"sideways\"}}]}"},
+            {"offset out of range", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:block_predicate_filter\",\"predicate\":{\"type\":\"minecraft:solid\",\"offset\":[17,0,0]}}]}"},
+            {"env scan horizontal", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:environment_scan\",\"direction_of_search\":\"north\",\"max_steps\":4,\"target_condition\":{\"type\":\"minecraft:true\"}}]}"},
+            {"env scan max_steps 33", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:environment_scan\",\"direction_of_search\":\"up\",\"max_steps\":33,\"target_condition\":{\"type\":\"minecraft:true\"}}]}"},
+            {"bad carving step", "{\"feature\":\"minecraft:ore_iron\",\"placement\":[{\"type\":\"minecraft:carving_mask\",\"step\":\"lava\"}]}"}
+        };
+        for (int i = 0; i < badPfs.length; i++) {
+            check(
+                !VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/placed_feature/bad_" + i + ".json", badPfs[i][1].getBytes(StandardCharsets.UTF_8)),
+                "invalid placed_feature rejected: " + badPfs[i][0]
+            );
+        }
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/.json", oreScattered.getBytes(StandardCharsets.UTF_8)), "empty stem configured_feature rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/note.txt", oreScattered.getBytes(StandardCharsets.UTF_8)), "non-json configured_feature rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/Bad.json", oreScattered.getBytes(StandardCharsets.UTF_8)), "uppercase configured_feature rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/biome/bad.json", "{}".getBytes(StandardCharsets.UTF_8)), "non-mc worldgen/biome stays rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/neoforge/worldgen/configured_feature/ore.json", oreScattered.getBytes(StandardCharsets.UTF_8)), "neoforge namespace worldgen rejected");
+        check(!VirtualPackV2.isSafeVanillaServerData("data/forge/worldgen/configured_feature/ore.json", oreScattered.getBytes(StandardCharsets.UTF_8)), "forge namespace worldgen rejected");
+        check(VirtualPackV2.isSafeVanillaServerData("data/minecraft/worldgen/configured_feature/oak.json", "{\"type\":\"minecraft:tree\",\"config\":{}}".getBytes(StandardCharsets.UTF_8)), "minecraft namespace tree override kept");
+        StringBuilder longStem = new StringBuilder();
+        for (int i = 0; i < VirtualPackV2.MAX_PATH_BYTES; i++) {
+            longStem.append('a');
+        }
+        check(!VirtualPackV2.isSafeVanillaServerData("data/mekanism/worldgen/configured_feature/" + longStem + ".json", oreScattered.getBytes(StandardCharsets.UTF_8)), "oversized worldgen path rejected");
+
+        // 2. MCNT TBL_BLOCK filtering, version gating, transitive exclusion, and tags passthrough (1.21.1 + 26.1.2).
+        String cItemTag = "{\"values\":[\"mekanism:ingot_tin\"]}";
+        String cBlockTag = "{\"values\":[\"mekanism:tin_ore\"]}";
+        String mcMineableTag = "{\"values\":[\"mekanism:tin_ore\",\"mekanism:deepslate_tin_ore\"]}";
+        String biomeTag = "{\"values\":[\"#minecraft:is_overworld\",\"#c:is_overworld\"]}";
+        VfsSection wgVfs = buildVfs(
+            entry("data/mekanism/worldgen/configured_feature/overworld/ore_tin.json", oreTin),
+            entry("data/mekanism/worldgen/configured_feature/ore_missing.json", oreMissingBlock),
+            entry("data/mekanism/worldgen/configured_feature/ore_other.json", oreOtherMod),
+            entry("data/mekanism/worldgen/configured_feature/salt.json", disk21),
+            entry("data/mekanism/worldgen/configured_feature/salt_26.json", disk26),
+            entry("data/mekanism/worldgen/configured_feature/custom.json", customOre),
+            entry("data/mekanism/worldgen/placed_feature/ore_tin.json", placedTin),
+            entry("data/mekanism/worldgen/placed_feature/salt.json", placedSalt),
+            entry("data/mekanism/worldgen/placed_feature/ore_missing.json", placedMissing),
+            entry("data/mekanism/worldgen/placed_feature/orphan.json", placedOrphan),
+            entry("data/mekanism/worldgen/placed_feature/extra_iron.json", placedMcRef),
+            entry("data/mekanism/worldgen/placed_feature/carving.json", placedCarving21),
+            entry("data/mekanism/worldgen/placed_feature/high_count.json", placedHighCount26),
+            entry("data/mekanism/worldgen/placed_feature/trapezoid.json", placedTrapezoid26),
+            entry("data/c/tags/item/ingots/tin.json", cItemTag),
+            entry("data/c/tags/block/ores/tin.json", cBlockTag),
+            entry("data/minecraft/tags/block/mineable/pickaxe.json", mcMineableTag),
+            entry("data/mekanism/tags/worldgen/biome/spawn_ores.json", biomeTag)
+        );
+        byte[] mcntMek = buildMcntWithBlocks("mekanism:tin_ore", "mekanism:deepslate_tin_ore", "mekanism:block_salt");
+        byte[] clotMek = buildClotImageWithMcnt(wgVfs.vfs, wgVfs.count, wgVfs.arena, mcntMek);
+
+        Path tmpClot = Files.createTempFile("vp_wg_", ".clot");
+        try {
+            Files.write(tmpClot, clotMek);
+            VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+            vp21.mountClotFile(0, tmpClot);
+            checkStr(oreTin, vp21.getResource(true, "mekanism", "worldgen/configured_feature/overworld/ore_tin.json"), "1.21.1 mounted MCNT ore_tin accepted");
+            checkStr(placedTin, vp21.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin.json"), "1.21.1 mounted placed ore_tin accepted");
+            checkStr(disk21, vp21.getResource(true, "mekanism", "worldgen/configured_feature/salt.json"), "1.21.1 disk21 accepted");
+            checkStr(placedSalt, vp21.getResource(true, "mekanism", "worldgen/placed_feature/salt.json"), "1.21.1 placed salt accepted");
+            check(vp21.getResource(true, "mekanism", "worldgen/configured_feature/salt_26.json") == null, "1.21.1 rejects 26.1.2 typed disk");
+            check(vp21.getResource(true, "mekanism", "worldgen/configured_feature/ore_missing.json") == null, "1.21.1 rejects unmounted MCNT block");
+            check(vp21.getResource(true, "mekanism", "worldgen/placed_feature/ore_missing.json") == null, "1.21.1 transitively excludes placed_feature for unmounted block");
+            check(vp21.getResource(true, "mekanism", "worldgen/configured_feature/ore_other.json") == null, "1.21.1 rejects unmounted other-mod block");
+            check(vp21.getResource(true, "mekanism", "worldgen/placed_feature/orphan.json") == null, "1.21.1 excludes orphan non-mc placed_feature");
+            checkStr(placedMcRef, vp21.getResource(true, "mekanism", "worldgen/placed_feature/extra_iron.json"), "1.21.1 accepts placed_feature referencing built-in minecraft feature");
+            checkStr(placedCarving21, vp21.getResource(true, "mekanism", "worldgen/placed_feature/carving.json"), "1.21.1 accepts carving_mask");
+            check(vp21.getResource(true, "mekanism", "worldgen/placed_feature/high_count.json") == null, "1.21.1 rejects count > 256");
+            check(vp21.getResource(true, "mekanism", "worldgen/placed_feature/trapezoid.json") == null, "1.21.1 rejects trapezoid int provider");
+            checkStr(customOre, vp21.getRaw("data/mekanism/worldgen/configured_feature/custom.json"), "getRaw keeps deferred custom ore");
+            // Tag passthrough checks.
+            checkStr(cItemTag, vp21.getResource(true, "c", "tags/item/ingots/tin.json"), "data/c/tags/item passes through");
+            checkStr(cBlockTag, vp21.getResource(true, "c", "tags/block/ores/tin.json"), "data/c/tags/block passes through");
+            checkStr(mcMineableTag, vp21.getResource(true, "minecraft", "tags/block/mineable/pickaxe.json"), "data/minecraft/tags/block/mineable passes through");
+            checkStr(biomeTag, vp21.getResource(true, "mekanism", "tags/worldgen/biome/spawn_ores.json"), "biome tag passes through");
+            check(VirtualPackV2.isSafeVanillaServerData("data/c/tags/block/ores/tin.json", cBlockTag.getBytes(StandardCharsets.UTF_8)), "isSafeVanillaServerData keeps c block tags");
+            check(VirtualPackV2.isSafeVanillaServerData("data/minecraft/tags/block/mineable/pickaxe.json", mcMineableTag.getBytes(StandardCharsets.UTF_8)), "isSafeVanillaServerData keeps mineable tags");
+
+            // Mounting a second clot with othermod:ghost_ore unlocks ore_other.
+            vp21.mountClotImage(1, buildMcntOnlyClotImage(buildMcntWithBlocks("othermod:ghost_ore")), true);
+            checkStr(oreOtherMod, vp21.getResource(true, "mekanism", "worldgen/configured_feature/ore_other.json"), "cross-slot MCNT block unlocks configured_feature");
+
+            VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+            vp26.mountClotFile(0, tmpClot);
+            checkStr(oreTin, vp26.getResource(true, "mekanism", "worldgen/configured_feature/overworld/ore_tin.json"), "26.1.2 mounted MCNT ore_tin accepted");
+            check(vp26.getResource(true, "mekanism", "worldgen/configured_feature/salt.json") == null, "26.1.2 rejects 1.21.1 untyped disk");
+            check(vp26.getResource(true, "mekanism", "worldgen/placed_feature/salt.json") == null, "26.1.2 transitively excludes placed salt when untyped disk rejected");
+            checkStr(disk26, vp26.getResource(true, "mekanism", "worldgen/configured_feature/salt_26.json"), "26.1.2 accepts typed disk");
+            check(vp26.getResource(true, "mekanism", "worldgen/placed_feature/carving.json") == null, "26.1.2 rejects carving_mask");
+            checkStr(placedHighCount26, vp26.getResource(true, "mekanism", "worldgen/placed_feature/high_count.json"), "26.1.2 accepts count 512");
+            checkStr(placedTrapezoid26, vp26.getResource(true, "mekanism", "worldgen/placed_feature/trapezoid.json"), "26.1.2 accepts trapezoid int provider");
+
+            // 3. 1.7.10 no-op: non-minecraft worldgen features remain excluded while getRaw keeps them.
+            VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+            vp17.mountClotFile(0, tmpClot);
+            check(vp17.getResource(true, "mekanism", "worldgen/configured_feature/overworld/ore_tin.json") == null, "1.7.10 excludes non-mc configured_feature");
+            check(!vp17.resourceExists(true, "mekanism", "worldgen/configured_feature/overworld/ore_tin.json"), "1.7.10 resourceExists false for configured_feature");
+            check(vp17.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin.json") == null, "1.7.10 excludes non-mc placed_feature");
+            checkEq(Collections.emptyList(), vp17.listPaths(true, "mekanism", "worldgen"), "1.7.10 worldgen listing empty");
+            checkStr(oreTin, vp17.getRaw("data/mekanism/worldgen/configured_feature/overworld/ore_tin.json"), "1.7.10 getRaw retains configured_feature");
+        } finally {
+            Files.deleteIfExists(tmpClot);
+        }
+
+        // Empty-block MCNT and malformed MCNT block table fail closed for modded blocks while allowing minecraft: blocks.
+        VfsSection mixVfs = buildVfs(
+            entry("data/mekanism/worldgen/configured_feature/overworld/ore_tin.json", oreTin),
+            entry("data/mekanism/worldgen/configured_feature/ore_mc.json", oreScattered)
+        );
+        VirtualPackV2 vpEmpty = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpEmpty.mountClotImage(0, buildClotImageWithMcnt(mixVfs.vfs, mixVfs.count, mixVfs.arena, buildMcntWithBlocks()), true);
+        check(vpEmpty.getResource(true, "mekanism", "worldgen/configured_feature/overworld/ore_tin.json") == null, "empty-block MCNT rejects modded block");
+        checkStr(oreScattered, vpEmpty.getResource(true, "mekanism", "worldgen/configured_feature/ore_mc.json"), "empty-block MCNT allows minecraft block");
+
+        byte[] badMcnt = buildMcntWithBlocks("mekanism:tin_ore");
+        Xxh64.putLe32(badMcnt, ItemDef88.MCNT_HEADER_BYTES + 8, 999);
+        VirtualPackV2 vpBadMcnt = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpBadMcnt.mountClotImage(0, buildClotImageWithMcnt(mixVfs.vfs, mixVfs.count, mixVfs.arena, badMcnt), true);
+        check(vpBadMcnt.getResource(true, "mekanism", "worldgen/configured_feature/overworld/ore_tin.json") == null, "malformed MCNT block table fails closed for modded block");
+        checkStr(oreScattered, vpBadMcnt.getResource(true, "mekanism", "worldgen/configured_feature/ore_mc.json"), "malformed MCNT block table still allows minecraft block");
+
+        // Slot-0 precedence for non-minecraft worldgen.
+        VfsSection lowSlot = buildVfs(
+            entry("data/mekanism/worldgen/configured_feature/overworld/ore_tin.json", customOre),
+            entry("data/mekanism/worldgen/placed_feature/ore_tin.json", placedTin)
+        );
+        VfsSection highSlot = buildVfs(
+            entry("data/mekanism/worldgen/configured_feature/overworld/ore_tin.json", oreTin)
+        );
+        VirtualPackV2 vpPrec = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vpPrec.mountSlot(1, lowSlot.vfs, lowSlot.arena);
+        check(vpPrec.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin.json") == null, "low slot custom ore transitively excludes placed_feature");
+        vpPrec.mountSlot(0, highSlot.vfs, highSlot.arena);
+        checkStr(oreTin, vpPrec.getResource(true, "mekanism", "worldgen/configured_feature/overworld/ore_tin.json"), "slot 0 valid ore overrides custom ore");
+        checkStr(placedTin, vpPrec.getResource(true, "mekanism", "worldgen/placed_feature/ore_tin.json"), "slot 0 valid ore restores dependent placed_feature");
+        checkEq(0, vpPrec.deferredServerDataCount(), "slot 0 override drops deferred count to 0");
+
+        // 4. Real vanilla 1.21.1 and 26.1.2 worldgen configured_feature and placed_feature corpus checks when JARs exist.
+        verifyVanillaWorldgenCorpus("1.21.1", HostAbi.MC_1_21_1, 196, 233, HostAbi.MC_26_1_2, "configured_feature/disk_clay.json", "placed_feature/seagrass_simple.json");
+        verifyVanillaWorldgenCorpus("26.1.2", HostAbi.MC_26_1_2, 221, 258, HostAbi.MC_1_21_1, "configured_feature/disk_clay.json", "placed_feature/ore_iron_small.json");
+    }
+
+    private static void verifyVanillaWorldgenCorpus(
+        String mcLabel,
+        int targetVersion,
+        int expectedCf,
+        int expectedPf,
+        int otherVersion,
+        String expectedRejectedCfOnOther,
+        String probePfOnOther
+    ) throws IOException {
+        Path prismDir = locatePrismDir();
+        if (prismDir == null) {
+            return;
+        }
+        Path jarPath = prismDir.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
+            .resolve(mcLabel).resolve("minecraft-" + mcLabel + "-client.jar");
+        if (!Files.isRegularFile(jarPath)) {
+            return;
+        }
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<String> cfRels = new ArrayList<String>();
+        List<String> pfRels = new ArrayList<String>();
+        List<String> demoOreRels = new ArrayList<String>();
+        try (ZipFile zip = new ZipFile(jarPath.toFile(), StandardCharsets.UTF_8)) {
+            Enumeration<? extends ZipEntry> en = zip.entries();
+            while (en.hasMoreElements()) {
+                ZipEntry ze = en.nextElement();
+                String name = ze.getName();
+                if (ze.isDirectory() || !name.endsWith(".json")) {
+                    continue;
+                }
+                boolean isCf = name.startsWith("data/minecraft/worldgen/configured_feature/");
+                boolean isPf = name.startsWith("data/minecraft/worldgen/placed_feature/");
+                if (!isCf && !isPf) {
+                    continue;
+                }
+                byte[] raw;
+                try (InputStream in = zip.getInputStream(ze)) {
+                    raw = readAllStream(in);
+                }
+                String text = new String(raw, StandardCharsets.UTF_8);
+                String rel = name.substring("data/minecraft/".length());
+                check(
+                    VirtualPackV2.isSafeVanillaServerData(name, raw),
+                    "version-agnostic check accepts vanilla " + mcLabel + " " + rel
+                );
+                entries.add(entry(name, text));
+                if (isCf) {
+                    cfRels.add(rel);
+                    if (text.contains("\"minecraft:ore\"") || text.contains("\"minecraft:scattered_ore\"") || text.contains("\"minecraft:disk\"")) {
+                        entries.add(entry("data/demo/" + rel, text));
+                        demoOreRels.add(rel);
+                    }
+                } else {
+                    pfRels.add(rel);
+                }
+            }
+        }
+        checkEq(expectedCf, cfRels.size(), "vanilla " + mcLabel + " configured_feature count");
+        checkEq(expectedPf, pfRels.size(), "vanilla " + mcLabel + " placed_feature count");
+        VfsSection vfs = buildVfs(entries.toArray(new RawEntry[0]));
+        VirtualPackV2 vpTarget = new VirtualPackV2(targetVersion);
+        vpTarget.mountSlot(0, vfs.vfs, vfs.arena);
+        VirtualPackV2 vpOther = new VirtualPackV2(otherVersion);
+        vpOther.mountSlot(0, vfs.vfs, vfs.arena);
+        for (int i = 0; i < cfRels.size(); i++) {
+            String rel = cfRels.get(i);
+            check(vpTarget.resourceExists(true, "minecraft", rel), "target " + mcLabel + " accepts " + rel);
+        }
+        for (int i = 0; i < pfRels.size(); i++) {
+            String rel = pfRels.get(i);
+            check(vpTarget.resourceExists(true, "minecraft", rel), "target " + mcLabel + " accepts " + rel);
+        }
+        for (int i = 0; i < demoOreRels.size(); i++) {
+            String rel = demoOreRels.get(i);
+            check(vpTarget.resourceExists(true, "demo", rel), "target " + mcLabel + " accepts non-mc demo " + rel);
+        }
+        check(!vpOther.resourceExists(true, "demo", "worldgen/" + expectedRejectedCfOnOther), "other version rejects " + mcLabel + " demo " + expectedRejectedCfOnOther);
+        if ("placed_feature/seagrass_simple.json".equals(probePfOnOther)) {
+            check(!vpOther.resourceExists(true, "minecraft", "worldgen/" + probePfOnOther), "26.1.2 rejects 1.21.1 seagrass_simple carving_mask");
+        }
+        System.out.println("[VirtualPackV2Test] vanilla " + mcLabel + " worldgen: cf=" + cfRels.size() + "/" + expectedCf + " pf=" + pfRels.size() + "/" + expectedPf + " demo_ore_disk=" + demoOreRels.size());
+    }
+
+    private static void testVanillaRecipeSynthesisIntegration() {
+        String mekShaped = "{\"type\":\"mekanism:mek_data\",\"category\":\"misc\","
+            + "\"key\":{\"S\":{\"tag\":\"c:ingots/steel\"},\"C\":{\"item\":\"mekanism:steel_casing\"}},"
+            + "\"pattern\":[\"SSS\",\"SCS\",\"SSS\"],"
+            + "\"result\":{\"count\":1,\"id\":\"mekanism:basic_energy_cube\"}}";
+        String mekMissingItem = "{\"type\":\"mekanism:mek_data\",\"category\":\"misc\","
+            + "\"key\":{\"A\":{\"item\":\"mekanism:unregistered_part\"}},"
+            + "\"pattern\":[\"A\"],"
+            + "\"result\":{\"count\":1,\"id\":\"mekanism:basic_energy_cube\"}}";
+        String mekMissingTag = "{\"type\":\"mekanism:mek_data\",\"category\":\"misc\","
+            + "\"key\":{\"A\":{\"tag\":\"c:ingots/missing_tag\"}},"
+            + "\"pattern\":[\"A\"],"
+            + "\"result\":{\"count\":1,\"id\":\"mekanism:basic_energy_cube\"}}";
+        String laserClear = "{\"type\":\"laserio:cardclear\",\"category\":\"misc\","
+            + "\"ingredients\":[{\"item\":\"laserio:card_item\"}],"
+            + "\"result\":{\"count\":1,\"id\":\"laserio:card_item\"}}";
+        String mekCrushing = "{\"type\":\"mekanism:crushing\",\"input\":{\"item\":\"mekanism:steel_casing\"},"
+            + "\"output\":{\"count\":1,\"id\":\"mekanism:basic_energy_cube\"}}";
+        String steelTag = "{\"values\":[\"mekanism:steel_casing\"]}";
+
+        VfsSection vfs = buildVfs(
+            entry("data/c/tags/item/ingots/steel.json", steelTag),
+            entry("data/mekanism/recipe/basic_energy_cube.json", mekShaped),
+            entry("data/mekanism/recipe/missing_item.json", mekMissingItem),
+            entry("data/mekanism/recipe/missing_tag.json", mekMissingTag),
+            entry("data/laserio/recipe/card_item_clear.json", laserClear),
+            entry("data/mekanism/recipe/crushing.json", mekCrushing)
+        );
+        byte[] mcnt = buildMinimalMcnt("mekanism:steel_casing", "mekanism:basic_energy_cube", "laserio:card_item");
+        byte[] clot = buildClotImageWithMcnt(vfs.vfs, vfs.count, vfs.arena, mcnt);
+
+        // 1.21.1: synthesizes mek_data & cardclear with object ingredients, defers missing_item & crushing.
+        VirtualPackV2 vp21 = new VirtualPackV2(HostAbi.MC_1_21_1);
+        vp21.mountClotImage(0, clot, true);
+        byte[] cube21 = vp21.getResource(true, "mekanism", "recipe/basic_energy_cube.json");
+        check(cube21 != null, "1.21.1 synthesizes mekanism:mek_data recipe");
+        String cube21Str = new String(cube21, StandardCharsets.UTF_8);
+        check(cube21Str.contains("\"minecraft:crafting_shaped\""), "1.21.1 synthesized recipe uses crafting_shaped");
+        check(cube21Str.contains("\"tag\":\"c:ingots/steel\""), "1.21.1 synthesized recipe uses object tag ingredient");
+        cube21[0] = 'X';
+        checkStr(cube21Str, vp21.getResource(true, "mekanism", "recipe/basic_energy_cube.json"), "1.21.1 synthesized recipe returns defensive copy");
+        checkStr(mekShaped, vp21.getRaw("data/mekanism/recipe/basic_energy_cube.json"), "1.21.1 getRaw retains original mek_data recipe");
+        check(vp21.resourceExists(true, "laserio", "recipe/card_item_clear.json"), "1.21.1 synthesizes laserio:cardclear recipe");
+        check(vp21.getResource(true, "mekanism", "recipe/missing_item.json") == null, "1.21.1 defers synthesized recipe with unknown MCNT item");
+        check(vp21.getResource(true, "mekanism", "recipe/crushing.json") == null, "1.21.1 defers unsupported crushing recipe");
+        checkEq(2, vp21.deferredServerDataCount(), "1.21.1 deferred count = missing_item + crushing");
+
+        // 26.1.2: synthesizes with inline string ingredients and defers missing_tag post-synthesis.
+        VirtualPackV2 vp26 = new VirtualPackV2(HostAbi.MC_26_1_2);
+        vp26.mountClotImage(0, clot, true);
+        byte[] cube26 = vp26.getResource(true, "mekanism", "recipe/basic_energy_cube.json");
+        check(cube26 != null, "26.1.2 synthesizes mekanism:mek_data recipe");
+        String cube26Str = new String(cube26, StandardCharsets.UTF_8);
+        check(cube26Str.contains("\"minecraft:crafting_shaped\""), "26.1.2 synthesized recipe uses crafting_shaped");
+        check(cube26Str.contains("\"#c:ingots/steel\""), "26.1.2 synthesized recipe uses inline string tag ingredient");
+        check(vp26.getResource(true, "mekanism", "recipe/missing_tag.json") == null, "26.1.2 defers synthesized recipe referencing missing tag");
+        check(vp26.getResource(true, "mekanism", "recipe/missing_item.json") == null, "26.1.2 defers synthesized recipe with unknown MCNT item");
+        check(vp26.resourceExists(true, "laserio", "recipe/card_item_clear.json"), "26.1.2 synthesizes laserio:cardclear recipe");
+        checkStr(mekShaped, vp26.getRaw("data/mekanism/recipe/basic_energy_cube.json"), "26.1.2 getRaw retains original mek_data recipe");
+        checkEq(3, vp26.deferredServerDataCount(), "26.1.2 deferred count = missing_item + missing_tag + crushing");
+
+        // 1.7.10: no synthesis; custom recipe stays deferred and getRaw stays untouched.
+        VirtualPackV2 vp17 = new VirtualPackV2(HostAbi.MC_1_7_10);
+        vp17.mountClotImage(0, clot, true);
+        check(vp17.getResource(true, "mekanism", "recipe/basic_energy_cube.json") == null, "1.7.10 does not synthesize mek_data recipe");
+        check(vp17.getResource(true, "laserio", "recipe/card_item_clear.json") == null, "1.7.10 does not synthesize cardclear recipe");
+        checkStr(mekShaped, vp17.getRaw("data/mekanism/recipe/basic_energy_cube.json"), "1.7.10 getRaw retains original mek_data recipe");
     }
 
     private static void verifyVanillaEnchantmentCorpus(
