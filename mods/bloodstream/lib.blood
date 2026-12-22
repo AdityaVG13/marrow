@@ -2855,8 +2855,8 @@ priv fn v2_bs_surface(fill: u32, border: u32) -> marrow.SurfaceStyle {
     }
 }
 
-/// Explicit state bundle pairing `BloodstreamState` with SDK v2 edge-detection and
-/// lifecycle counters (zero global mutable state).
+/// Explicit state bundle pairing `BloodstreamState` with SDK v2 edge-detection,
+/// lifecycle counters, and shaderpack scan status (zero global mutable state).
 pub struct BloodstreamV2State {
     /// Core Bloodstream preset, external `.zip` catalog, and drawer state.
     pub bs: BloodstreamState
@@ -2876,6 +2876,14 @@ pub struct BloodstreamV2State {
     pub frame_count: u64
     /// Total world-post hooks observed in `world_post_v2`.
     pub world_posts: u64
+    /// `true` once `<game_dir>/shaderpacks/` has been scanned at least once.
+    pub shaderpacks_scanned: bool
+    /// Total external `.zip` shaderpacks currently registered in `bs.zip_packs`.
+    pub scanned_zip_count: u32
+    /// Number of newly registered packs added by the most recent autoscan.
+    pub last_scan_added: u32
+    /// Canonical ID of `bs.active_zip_pack`, or `""` when no `.zip` pack is active.
+    pub active_zip_pack_id: str
 }
 
 /// Creates a fresh `BloodstreamV2State` initialized to `Off` with a closed drawer.
@@ -2890,11 +2898,73 @@ pub fn BloodstreamV2State.new() -> BloodstreamV2State {
         last_tick: 0u64,
         frame_count: 0u64,
         world_posts: 0u64,
+        shaderpacks_scanned: false,
+        scanned_zip_count: 0u32,
+        last_scan_added: 0u32,
+        active_zip_pack_id: "",
     }
 }
 
-/// Stateful SDK v2 `.Init` handler: marks `st` initialized and logs the active Minecraft version.
+priv fn bs_v2_active_zip_id(st: BloodstreamState) -> str {
+    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        st.zip_packs[zidx.to_u64()].id.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn bs_v2_sync_status(mut st: BloodstreamV2State) {
+    st.shaderpacks_scanned = st.bs.has_scanned_once
+    st.scanned_zip_count = zip_pack_count(st.bs)
+    let next_id: str = bs_v2_active_zip_id(st.bs)
+    if st.active_zip_pack_id != next_id {
+        st.active_zip_pack_id = move next_id
+    }
+}
+
+priv fn bs_v2_apply_initial_config(mut st: BloodstreamState) needs { marrow.Core } {
+    let was_dirty: bool = st.dirty_config
+    let raw_zip: str = marrow.Core.cfg_get_str("bloodstream.zip_pack", "").trim().clone()
+    let raw_pack: str = marrow.Core.cfg_get_str("pack", "0").trim().clone()
+    if !raw_zip.is_empty() && is_safe_cfg_path(raw_zip) {
+        st.last_host_zip_cfg = raw_zip.clone()
+        let _: bool = apply_host_zip_config(mut st, raw_zip)
+    } else {
+        if !st.last_host_zip_cfg.is_empty() {
+            st.last_host_zip_cfg = ""
+            let _: bool = apply_host_zip_config(mut st, "")
+        }
+        if parse_u64_opt(raw_pack) is .Some(v) {
+            let pidx: u32 = if v >= PACK_COUNT.to_u64() { PACK_COUNT - 1u32 } else { v.to_u32() }
+            if pidx != 0u32 || (st.active_zip_pack.is_none() && st.pending_zip_pack_id.is_empty()) {
+                select_pack_logical(mut st, pidx, true, true)
+                st.prev_pack = pidx
+            }
+        }
+    }
+    st.dirty_config = was_dirty
+}
+
+/// Scans `<game_dir>/shaderpacks/` via `bs_autoscan_shaderpacks_dir`, updates `st`'s
+/// scan counters and `active_zip_pack_id`, and returns the newly added pack count.
+pub fn autoscan_shaderpacks_v2(mut st: BloodstreamV2State, game_dir: str) -> u32 needs { std.sys.Fs } {
+    let trimmed: str = game_dir.trim().clone()
+    st.bs.cached_game_dir = trimmed.clone()
+    st.bs.pending_shaderpacks_scan = false
+    st.bs.did_boot_scan = true
+    let added: u32 = bs_autoscan_shaderpacks_dir(mut st.bs, trimmed)
+    st.bs.has_scanned_once = true
+    st.bs.last_scan_elapsed_sec = 0.0f32
+    st.last_scan_added = added
+    bs_v2_sync_status(mut st)
+    added
+}
+
+/// Stateful SDK v2 `.Init` handler: reads initial pack config via `marrow.Core.cfg_get_str`,
+/// syncs status, marks `st` initialized, and logs the active Minecraft version.
 pub fn init_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
+    bs_v2_apply_initial_config(mut st.bs)
+    bs_v2_sync_status(mut st)
     st.initialized = true
     st.last_tick = marrow.Core.tick()
     let mc: u32 = marrow.Core.mc_code()
@@ -2903,10 +2973,11 @@ pub fn init_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
 }
 
 /// Stateful SDK v2 `.Shutdown` handler: closes the drawer, reverts uncommitted hover
-/// preview, and clears `initialized`.
+/// preview, syncs status, and clears `initialized`.
 pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     st.bs.drawer_open = false
     clear_hover_and_revert(mut st.bs)
+    bs_v2_sync_status(mut st)
     st.initialized = false
     bs_as_flush_core_logs(mut st.bs)
     marrow.Core.log(.Info, "bloodstream: shutdown")
@@ -2959,10 +3030,12 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
         st.bs.drawer_open = !st.bs.drawer_open
         if !st.bs.drawer_open {
             clear_hover_and_revert(mut st.bs)
+            bs_v2_sync_status(mut st)
         }
     } else if st.bs.drawer_open && esc_tapped {
         st.bs.drawer_open = false
         clear_hover_and_revert(mut st.bs)
+        bs_v2_sync_status(mut st)
     }
     let dt: f32 = marrow.Core.dt()
     let tick: u64 = marrow.Core.tick()
@@ -2981,6 +3054,7 @@ pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, m
     if !st.bs.drawer_open {
         return
     }
+    bs_v2_sync_status(mut st)
     let vp: (f32, f32) = marrow.UiV2.viewport()
     let vw: f32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { vp.0 } else { DEFAULT_VIEW_W }
     let pw: f32 = 184.0f32
@@ -2992,18 +3066,25 @@ pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, m
     marrow.UiV2.surface(panel_r, v2_bs_surface(V2_COL_PANEL_BG, V2_COL_PANEL_BORDER))
     marrow.UiV2.surface(marrow.rect(px, py, pw, 2.0f32), v2_bs_surface(V2_COL_ACCENT, 0u32))
     let summary: BloodstreamPackSummary = pack_summary(st.bs)
-    let zcount: u32 = zip_pack_count(st.bs)
     let kind_lbl: str = pack_source_kind_label(summary.source_kind)
+    let active_lbl: str = if !st.active_zip_pack_id.is_empty() {
+        "Active: ${st.active_zip_pack_id}"
+    } else if !st.bs.pending_zip_pack_id.is_empty() && st.bs.active_pack == 0u32 {
+        "Pending: ${st.bs.pending_zip_pack_id}"
+    } else {
+        "Active: ${summary.name}"
+    }
+    let scan_lbl: str = if st.shaderpacks_scanned { "scanned" } else { "unscanned" }
     marrow.UiV2.glyph_run("bloodstream.v2.title", "Bloodstream", px + 8.0f32, py + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
     marrow.UiV2.glyph_run("bloodstream.v2.hint", "B", px + pw - 14.0f32, py + 8.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
-    marrow.UiV2.glyph_run("bloodstream.v2.active", "Active: ${summary.name}", px + 8.0f32, py + 24.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
-    marrow.UiV2.glyph_run("bloodstream.v2.meta", "${kind_lbl} | ${zcount} zip", px + 8.0f32, py + 40.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("bloodstream.v2.active", active_lbl, px + 8.0f32, py + 24.0f32, 0u8, 1.0f32, V2_COL_TEXT, marrow.GLYPH_FLAG_SHADOW)
+    marrow.UiV2.glyph_run("bloodstream.v2.meta", "${kind_lbl} | ${st.scanned_zip_count} zip | ${scan_lbl}", px + 8.0f32, py + 40.0f32, 0u8, 1.0f32, V2_COL_TEXT_SEC, marrow.GLYPH_FLAG_SHADOW)
     let _ = marrow.Core.tick()
     marrow.UiV2.r#region("bloodstream.v2.drawer", panel_r, true)
     bs_as_flush_core_logs(mut st.bs)
 }
 
-/// Read-only diagnostic snapshot of a `std.hot`-boxed `BloodstreamV2State`.
+/// Read-only scalar diagnostic snapshot of a `std.hot`-boxed `BloodstreamV2State`.
 @derive(Copy, Eq)
 pub struct BloodstreamLiveSnapshot {
     /// `true` when the `std.hot` handle resolved to an idle live box.
@@ -3026,6 +3107,41 @@ pub struct BloodstreamLiveSnapshot {
     pub frame_count: u64
     /// Total world-post hooks observed in `world_post_v2`.
     pub world_posts: u64
+    /// Currently active built-in shader preset index (`0` for `Off` or an active `.zip` pack).
+    pub active_pack: u32
+    /// Index of the currently active external `.zip` shaderpack, or `.None`.
+    pub active_zip_pack: Option<u32>
+    /// `true` once `<game_dir>/shaderpacks/` has been scanned at least once.
+    pub shaderpacks_scanned: bool
+    /// Total external `.zip` shaderpacks currently registered in `bs.zip_packs`.
+    pub scanned_zip_count: u32
+    /// Number of newly registered packs added by the most recent autoscan.
+    pub last_scan_added: u32
+}
+
+/// Read-only status snapshot of `BloodstreamV2State`, including shaderpack
+/// autoscan counts and active or pending external `.zip` pack IDs.
+pub struct BloodstreamV2Status {
+    /// `true` when the backing `std.hot` box resolved (always `true` for `v2_status`).
+    pub present: bool
+    /// `true` between `init_v2` and `shutdown_v2`.
+    pub initialized: bool
+    /// Currently active built-in shader preset index (`0` for `Off` or an active `.zip` pack).
+    pub active_pack: u32
+    /// Human-readable active pack name (`"Off"`, built-in preset name, or `.zip` name).
+    pub active_pack_name: str
+    /// Active pipeline source kind label (`"off"`, `"builtin"`, or `"zip"`).
+    pub source_kind: str
+    /// Canonical ID of `bs.active_zip_pack`, or `""` when no `.zip` pack is active.
+    pub active_zip_pack_id: str
+    /// Deferred `.zip` pack ID or path from `bloodstream.zip_pack` awaiting scan or activation.
+    pub pending_zip_pack_id: str
+    /// `true` once `<game_dir>/shaderpacks/` has been scanned at least once.
+    pub shaderpacks_scanned: bool
+    /// Total external `.zip` shaderpacks currently registered in `bs.zip_packs`.
+    pub zip_pack_count: u32
+    /// Number of newly registered packs added by the most recent autoscan.
+    pub last_scan_added: u32
 }
 
 priv fn bs_v2_empty_snapshot() -> BloodstreamLiveSnapshot {
@@ -3040,6 +3156,11 @@ priv fn bs_v2_empty_snapshot() -> BloodstreamLiveSnapshot {
         last_tick: 0u64
         frame_count: 0u64
         world_posts: 0u64
+        active_pack: 0u32
+        active_zip_pack: .None
+        shaderpacks_scanned: false
+        scanned_zip_count: 0u32
+        last_scan_added: 0u32
     }
 }
 
@@ -3055,7 +3176,49 @@ priv fn bs_v2_snapshot_of(st: BloodstreamV2State, present: bool) -> BloodstreamL
         last_tick: st.last_tick
         frame_count: st.frame_count
         world_posts: st.world_posts
+        active_pack: st.bs.active_pack
+        active_zip_pack: st.bs.active_zip_pack
+        shaderpacks_scanned: st.bs.has_scanned_once
+        scanned_zip_count: zip_pack_count(st.bs)
+        last_scan_added: st.last_scan_added
     }
+}
+
+priv fn bs_v2_empty_status() -> BloodstreamV2Status {
+    BloodstreamV2Status {
+        present: false
+        initialized: false
+        active_pack: 0u32
+        active_pack_name: ""
+        source_kind: ""
+        active_zip_pack_id: ""
+        pending_zip_pack_id: ""
+        shaderpacks_scanned: false
+        zip_pack_count: 0u32
+        last_scan_added: 0u32
+    }
+}
+
+priv fn bs_v2_status_of(st: BloodstreamV2State, present: bool) -> BloodstreamV2Status {
+    let summary: BloodstreamPackSummary = pack_summary(st.bs)
+    BloodstreamV2Status {
+        present: present
+        initialized: st.initialized
+        active_pack: st.bs.active_pack
+        active_pack_name: summary.name.clone()
+        source_kind: pack_source_kind_label(summary.source_kind).clone()
+        active_zip_pack_id: bs_v2_active_zip_id(st.bs)
+        pending_zip_pack_id: st.bs.pending_zip_pack_id.clone()
+        shaderpacks_scanned: st.bs.has_scanned_once
+        zip_pack_count: zip_pack_count(st.bs)
+        last_scan_added: st.last_scan_added
+    }
+}
+
+/// Returns a read-only `BloodstreamV2Status` snapshot describing `st`'s active pack,
+/// external `.zip` pack ID, and shaderpack autoscan status.
+pub fn v2_status(st: BloodstreamV2State) -> BloodstreamV2Status {
+    bs_v2_status_of(st, true)
 }
 
 priv fn bs_v2_release_box(handle: u64, move st: BloodstreamV2State) {
@@ -3096,6 +3259,51 @@ pub fn live_box_snapshot(handle: u64) -> BloodstreamLiveSnapshot {
         }
         .Busy => bs_v2_empty_snapshot(),
         .Invalid => bs_v2_empty_snapshot(),
+    }
+}
+
+/// Returns a read-only `BloodstreamV2Status` for `handle`, or an empty status
+/// (`present == false`) when `handle` is `0`, busy, or invalid.
+pub fn live_box_status(handle: u64) -> BloodstreamV2Status {
+    if handle == 0u64 {
+        return bs_v2_empty_status()
+    }
+    match std.hot.try_box_claim<BloodstreamV2State>(handle) {
+        .Claimed { value } => {
+            let status: BloodstreamV2Status = bs_v2_status_of(value, true)
+            let _: Option<BloodstreamV2State> = std.hot.try_box_put<BloodstreamV2State>(handle, move value)
+            status
+        }
+        .Busy => bs_v2_empty_status(),
+        .Invalid => bs_v2_empty_status(),
+    }
+}
+
+/// Returns a read-only `BloodstreamLiveSnapshot` for the current mod slot's anchored
+/// `marrow.Core.state_handle_get()` box, or an empty snapshot when unset or unclaimable.
+pub fn live_state_snapshot() -> BloodstreamLiveSnapshot needs { marrow.Core } {
+    live_box_snapshot(marrow.Core.state_handle_get())
+}
+
+/// Returns a read-only `BloodstreamV2Status` for the current mod slot's anchored
+/// `marrow.Core.state_handle_get()` box, or an empty status when unset or unclaimable.
+pub fn live_state_status() -> BloodstreamV2Status needs { marrow.Core } {
+    live_box_status(marrow.Core.state_handle_get())
+}
+
+/// Claims `handle` from `std.hot` and runs `autoscan_shaderpacks_v2`. Returns `0` if unclaimable.
+pub fn autoscan_shaderpacks_v2_box(handle: u64, game_dir: str) -> u32 needs { std.sys.Fs } {
+    if handle == 0u64 {
+        return 0u32
+    }
+    match std.hot.try_box_claim<BloodstreamV2State>(handle) {
+        .Claimed { value } => {
+            let st: BloodstreamV2State = move value
+            defer bs_v2_release_box(handle, move st)
+            autoscan_shaderpacks_v2(mut st, game_dir)
+        }
+        .Busy => 0u32,
+        .Invalid => 0u32,
     }
 }
 
@@ -3216,55 +3424,104 @@ pub fn hud_2d_v2_box(handle: u64) -> bool needs { marrow.Core, marrow.UiV2, marr
     }
 }
 
-// Note: `mods/bloodstream/marrow.blood` declares `caps: [.Render, .WorldRead, .Input, .Hud]`
-// (no `.WorldWrite` / `marrow.Save`). These 0-argument entrypoints stay stateless until
-// `W6-SDK-PORTBUS` exposes a per-mod `u64` state handle slot without adding `marrow.Save`,
-// at which point each hook can delegate directly to `*_v2_box(handle)`.
+priv fn bs_v2_ensure_live_handle() -> u64 needs { marrow.Core } {
+    let cur: u64 = marrow.Core.state_handle_get()
+    if cur != 0u64 {
+        match std.hot.try_box_claim<BloodstreamV2State>(cur) {
+            .Claimed { value } => {
+                bs_v2_release_box(cur, move value)
+                return cur
+            }
+            .Busy => return 0u64,
+            .Invalid => {
+                marrow.Core.state_handle_set(0u64)
+            }
+        }
+    }
+    let fresh: u64 = live_box_new()
+    if fresh == 0u64 {
+        return 0u64
+    }
+    marrow.Core.state_handle_set(fresh)
+    if marrow.Core.state_handle_get() != fresh {
+        let _: bool = reset_live_box(fresh)
+        return 0u64
+    }
+    fresh
+}
+
+/// Reads `game_dir` from `marrow.Core.cfg_get_str("game_dir", "")`, runs
+/// `autoscan_shaderpacks_v2` against the current mod slot's anchored `std.hot` box,
+/// flushes queued scan logs through `marrow.Core.log`, and returns the added count.
+pub fn on_autoscan_shaderpacks_v2() -> u32 needs { marrow.Core, std.sys.Fs } {
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return 0u32
+    }
+    let gdir: str = marrow.Core.cfg_get_str("game_dir", "")
+    match std.hot.try_box_claim<BloodstreamV2State>(h) {
+        .Claimed { value } => {
+            let st: BloodstreamV2State = move value
+            defer bs_v2_release_box(h, move st)
+            let added: u32 = autoscan_shaderpacks_v2(mut st, gdir)
+            st.bs.last_scan_time_ns = marrow.Core.wall_time_ns()
+            bs_as_flush_core_logs(mut st.bs)
+            added
+        }
+        .Busy => 0u32,
+        .Invalid => 0u32,
+    }
+}
+
+// These 0-argument SDK v2 entrypoints anchor their resident `std.hot` `BloodstreamV2State`
+// box in the per-mod-slot `marrow.Core.state_handle_get()` / `state_handle_set(h)` slot
+// (no `.WorldWrite` / `marrow.Save` needed). `on_init` allocates lazily, the per-frame and
+// per-tick hooks fail closed when unset, and `on_shutdown` drops the box and stores `0`.
 
 /// Standalone 0-argument `.Init` entrypoint matching `mods/bloodstream/marrow.blood`.
+/// Lazily allocates and anchors a `std.hot` `BloodstreamV2State` box in `marrow.Core`.
 pub fn on_init() needs { marrow.Core } {
-    let st: BloodstreamV2State = BloodstreamV2State.new()
-    init_v2(mut st)
+    let h: u64 = bs_v2_ensure_live_handle()
+    if h != 0u64 {
+        let _: bool = init_v2_box(h)
+    }
 }
 
 /// Standalone 0-argument `.Shutdown` entrypoint matching `mods/bloodstream/marrow.blood`.
+/// Runs `shutdown_v2_box`, drops the anchored `std.hot` box, and clears the handle to `0`.
 pub fn on_shutdown() needs { marrow.Core } {
-    let st: BloodstreamV2State = BloodstreamV2State.new()
-    shutdown_v2(mut st)
+    let h: u64 = marrow.Core.state_handle_get()
+    if h == 0u64 {
+        return
+    }
+    let _: bool = shutdown_v2_box(h)
+    let _: bool = reset_live_box(h)
+    marrow.Core.state_handle_set(0u64)
 }
 
 /// Standalone 0-argument `.Resize` entrypoint matching `mods/bloodstream/marrow.blood`.
 pub fn on_resize() needs { marrow.Core, marrow.UiV2 } {
-    let st: BloodstreamV2State = BloodstreamV2State.new()
-    resize_v2(mut st)
+    let _: bool = resize_v2_box(marrow.Core.state_handle_get())
 }
 
 /// Standalone 0-argument `.FrameBegin` entrypoint matching `mods/bloodstream/marrow.blood`.
 pub fn on_frame_begin() needs { marrow.Core, marrow.Input } {
-    let st: BloodstreamV2State = BloodstreamV2State.new()
-    frame_begin_v2(mut st)
+    let _: bool = frame_begin_v2_box(marrow.Core.state_handle_get())
 }
 
 /// Standalone 0-argument `.WorldPost` body for SDK v2 (rename to `on_world_post` once
 /// `packages/runtime` no longer calls legacy `on_world_post(mut st, mut g, ...)`).
 pub fn on_world_post_v2() -> u64 needs { marrow.Core } {
-    let st: BloodstreamV2State = BloodstreamV2State.new()
-    world_post_v2(mut st)
+    world_post_v2_box(marrow.Core.state_handle_get())
 }
 
 /// Standalone 0-argument `.Hud2d` entrypoint matching `mods/bloodstream/marrow.blood`.
-/// Renders the integer-grid Bloodstream status plate while `KEY_B` is held.
+/// Renders the integer-grid Bloodstream status plate when the anchored drawer is open.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if !marrow.Input.key_down(marrow.KEY_B) {
-        return
-    }
-    let st: BloodstreamV2State = BloodstreamV2State.new()
-    st.bs.drawer_open = true
-    hud_2d_v2(mut st)
+    let _: bool = hud_2d_v2_box(marrow.Core.state_handle_get())
 }
 
 /// Standalone 0-argument `.ClientTick` entrypoint matching `mods/bloodstream/marrow.blood`.
 pub fn on_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
-    let st: BloodstreamV2State = BloodstreamV2State.new()
-    client_tick_v2(mut st)
+    client_tick_v2_box(marrow.Core.state_handle_get())
 }

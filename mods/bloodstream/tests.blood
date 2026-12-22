@@ -792,6 +792,71 @@ priv fn assert_snapshot_empty(snap: BloodstreamLiveSnapshot) {
     assert snap.last_tick == 0u64
     assert snap.frame_count == 0u64
     assert snap.world_posts == 0u64
+    assert snap.active_pack == 0u32
+    assert snap.active_zip_pack is .None
+    assert !snap.shaderpacks_scanned
+    assert snap.scanned_zip_count == 0u32
+    assert snap.last_scan_added == 0u32
+}
+
+priv fn assert_status_empty(st: BloodstreamV2Status) {
+    assert !st.present
+    assert !st.initialized
+    assert st.active_pack == 0u32
+    assert st.active_pack_name.is_empty()
+    assert st.source_kind.is_empty()
+    assert st.active_zip_pack_id.is_empty()
+    assert st.pending_zip_pack_id.is_empty()
+    assert !st.shaderpacks_scanned
+    assert st.zip_pack_count == 0u32
+    assert st.last_scan_added == 0u32
+}
+
+priv fn sim_v2_glyph_content(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> str {
+    std.sync.Shared.with_mutex<marrow.SimState, str>(sim, |mut s: marrow.SimState| -> str {
+        let i: u64 = 0u64
+        while i < s.glyphs.len() {
+            if s.glyphs[i].id == id {
+                return s.glyphs[i].content.clone()
+            }
+            i += 1u64
+        }
+        ""
+    })
+}
+
+priv fn sim_v2_set_cfg(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, key: str, val: str) {
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.config.insert(key.clone(), val.clone())
+    })
+}
+
+priv fn bs_v2_test_pack_zip() -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: [u8] = "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n"
+    let fsh: [u8] = "#version 330 core\nout vec4 o0;\nvoid main() { o0 = vec4(1.0); }\n"
+    try {
+        w.add_file("shaders/final.vsh", vsh, false)?
+        w.add_file("shaders/final.fsh", fsh, false)?
+    } catch {
+        _e => assert false,
+    }
+    w.finish()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_v2_hook_budget_frame_begin() needs { marrow.Core, marrow.Input } {
+    on_frame_begin()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_v2_hook_budget_world_post() -> u64 needs { marrow.Core } {
+    on_world_post_v2()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn bs_v2_hook_budget_client_tick() -> u64 needs { marrow.Core, marrow.Input } {
+    on_client_tick()
 }
 
 priv fn assert_v2_box_fail_closed(handle: u64) needs { marrow.Core, marrow.UiV2, marrow.Input } {
@@ -997,5 +1062,338 @@ test "v2_box zero, invalid, busy, and dropped handles fail closed without leaks"
         assert_v2_box_fail_closed(h)
         assert reset_live_box(h2)
         assert_v2_box_fail_closed(h2)
+    }
+}
+
+test "v2 zero-arg entrypoints persist via Core.state_handle, toggle drawer, and clear on shutdown" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 100u64
+        s.dt = 0.016f32
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        // Before on_init, handle is 0 and all non-init zero-arg hooks fail closed without allocating.
+        assert marrow.Core.state_handle_get() == 0u64
+        assert_snapshot_empty(live_state_snapshot())
+        assert_status_empty(live_state_status())
+        on_resize()
+        on_frame_begin()
+        assert on_world_post_v2() == 0u64
+        assert on_client_tick() == 0u64
+        on_hud_2d()
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // on_init lazily creates and anchors the std.hot box; a second on_init reuses it.
+        on_init()
+        let h: u64 = marrow.Core.state_handle_get()
+        assert h != 0u64
+        let s0: BloodstreamLiveSnapshot = live_state_snapshot()
+        assert s0.present && s0.initialized && s0.last_tick == 100u64 && !s0.drawer_open
+        on_init()
+        assert marrow.Core.state_handle_get() == h
+
+        // Resize, frame_begin, and world_post_v2 persist state across calls (steady-state 0 alloc).
+        on_resize()
+        assert live_state_snapshot().last_view_w == 1280u32 && live_state_snapshot().last_view_h == 720u32
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 1920i32
+            s.viewport_h = 1080i32
+        })
+        on_resize()
+        assert live_state_snapshot().last_view_w == 1920u32 && live_state_snapshot().last_view_h == 1080u32
+
+        bs_v2_hook_budget_frame_begin()
+        bs_v2_hook_budget_frame_begin()
+        assert bs_v2_hook_budget_world_post() == 1u64
+        assert bs_v2_hook_budget_world_post() == 2u64
+        assert live_state_snapshot().frame_count == 2u64
+        assert live_state_snapshot().world_posts == 2u64
+
+        // HUD stays silent while drawer is closed.
+        on_hud_2d()
+        let surf_closed: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
+        assert surf_closed == 0u64
+
+        // Rising edge on KEY_B opens the drawer; holding and releasing KEY_B keeps it open.
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 101u64 })
+        assert bs_v2_hook_budget_client_tick() == 101u64
+        assert live_state_snapshot().drawer_open && live_state_snapshot().prev_key_b
+
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 102u64 })
+        assert bs_v2_hook_budget_client_tick() == 102u64
+        assert live_state_snapshot().drawer_open
+
+        marrow.sim_set_key(sim, marrow.KEY_B, false)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 103u64 })
+        assert bs_v2_hook_budget_client_tick() == 103u64
+        assert live_state_snapshot().drawer_open && !live_state_snapshot().prev_key_b
+
+        // HUD draws even after KEY_B is released because drawer_open persists in the anchored box.
+        on_hud_2d()
+        let surf_open: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
+        assert surf_open >= 2u64
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.active") == "Active: Off"
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta") == "off | 0 zip | unscanned"
+
+        // KEY_ESCAPE dismisses the drawer and HUD goes silent again.
+        marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.frame = 104u64 })
+        assert bs_v2_hook_budget_client_tick() == 104u64
+        assert !live_state_snapshot().drawer_open && live_state_snapshot().last_tick == 104u64
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.surfaces.clear() })
+        on_hud_2d()
+        let surf_after: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.surfaces.len() })
+        assert surf_after == 0u64
+
+        // on_shutdown drops the anchored box, clears handle to 0, and is idempotent.
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert_snapshot_empty(live_box_snapshot(h))
+        assert_snapshot_empty(live_state_snapshot())
+        assert_status_empty(live_state_status())
+        assert !reset_live_box(h)
+        assert on_world_post_v2() == 0u64
+        assert on_client_tick() == 0u64
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        let saw_shutdown_log: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            let i: u64 = 0u64
+            while i < s.logs.len() {
+                if s.logs[i].1 == "bloodstream: shutdown" {
+                    return true
+                }
+                i += 1u64
+            }
+            false
+        })
+        assert saw_shutdown_log
+
+        // Re-initializing allocates a fresh distinct generation handle with clean counters.
+        on_init()
+        let h2: u64 = marrow.Core.state_handle_get()
+        assert h2 != 0u64 && h2 != h
+        let s_fresh: BloodstreamLiveSnapshot = live_state_snapshot()
+        assert s_fresh.present && s_fresh.initialized && s_fresh.frame_count == 0u64 && s_fresh.world_posts == 0u64
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+}
+
+test "v2 zero-arg entrypoints isolate anchored state across distinct SimHostV2 mod slots" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.frame = 10u64
+        s.dt = 0.016f32
+    })
+
+    // Initialize and advance slot 1 (2 frames, 1 world post, drawer open).
+    marrow.sim_set_active_mod_slot(sim, 1u16)
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        on_frame_begin()
+        on_frame_begin()
+        assert on_world_post_v2() == 1u64
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        assert on_client_tick() == 10u64
+        assert live_state_snapshot().drawer_open
+    }
+    let h1: u64 = provide { marrow.SimHostV2(sim) } { marrow.Core.state_handle_get() }
+    assert h1 != 0u64
+
+    // Slot 2 starts empty, gets its own distinct handle, and tracks independent counters.
+    marrow.sim_set_key(sim, marrow.KEY_B, false)
+    marrow.sim_set_active_mod_slot(sim, 2u16)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == 0u64
+        assert_snapshot_empty(live_state_snapshot())
+        on_init()
+        assert on_world_post_v2() == 1u64
+        assert on_world_post_v2() == 2u64
+        assert on_world_post_v2() == 3u64
+        let s2: BloodstreamLiveSnapshot = live_state_snapshot()
+        assert s2.present && s2.initialized && s2.frame_count == 0u64 && s2.world_posts == 3u64 && !s2.drawer_open
+    }
+    let h2: u64 = provide { marrow.SimHostV2(sim) } { marrow.Core.state_handle_get() }
+    assert h2 != 0u64 && h2 != h1
+
+    // Switching back to slot 1 preserves its state; shutting down slot 1 leaves slot 2 intact.
+    marrow.sim_set_active_mod_slot(sim, 1u16)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == h1
+        let s1: BloodstreamLiveSnapshot = live_state_snapshot()
+        assert s1.frame_count == 2u64 && s1.world_posts == 1u64 && s1.drawer_open
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert_snapshot_empty(live_box_snapshot(h1))
+    }
+
+    marrow.sim_set_active_mod_slot(sim, 2u16)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.Core.state_handle_get() == h2
+        let s2_after: BloodstreamLiveSnapshot = live_state_snapshot()
+        assert s2_after.present && s2_after.initialized && s2_after.world_posts == 3u64 && !s2_after.drawer_open
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+        assert_snapshot_empty(live_box_snapshot(h2))
+    }
+    marrow.sim_set_active_mod_slot(sim, 0u16)
+}
+
+test "v2 zero-arg lifecycle handles corrupt, foreign, and busy state handles safely" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    let foreign_h: u64 = match std.hot.try_box_new_shared<u64>(777u64) {
+        .Ok(h) => h,
+        .Err(_) => 0u64,
+    }
+    assert foreign_h != 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        // Corrupt handle is replaced cleanly by on_init.
+        marrow.Core.state_handle_set(0x00000000deadbeefu64)
+        on_init()
+        let h_ok: u64 = marrow.Core.state_handle_get()
+        assert h_ok != 0u64 && h_ok != 0x00000000deadbeefu64
+        assert live_state_snapshot().initialized
+
+        // Busy handle causes on_init to fail closed without clobbering the slot.
+        match std.hot.try_box_claim<BloodstreamV2State>(h_ok) {
+            .Claimed { value } => {
+                on_init()
+                assert marrow.Core.state_handle_get() == h_ok
+                let put_err: Option<BloodstreamV2State> = std.hot.try_box_put<BloodstreamV2State>(h_ok, move value)
+                assert put_err is .None
+            }
+            .Busy => assert false,
+            .Invalid => assert false,
+        }
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+
+        // Foreign std.hot handle of another type is replaced on init and cleared on shutdown without dropping it.
+        marrow.Core.state_handle_set(foreign_h)
+        on_init()
+        let h_rep: u64 = marrow.Core.state_handle_get()
+        assert h_rep != 0u64 && h_rep != foreign_h
+        on_shutdown()
+        marrow.Core.state_handle_set(foreign_h)
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
+    }
+
+    assert std.hot.try_box_into_inner<u64>(foreign_h) == .Some(777u64)
+}
+
+test "v2 initial pack config via Core.cfg_get_str and autoscan status with active_zip_pack ID" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    // 1. Built-in pack config parsing, clamping, and invalid-value safety.
+    sim_v2_set_cfg(sim, "pack", "4")
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        let st4: BloodstreamV2Status = live_state_status()
+        assert st4.present && st4.initialized && st4.active_pack == 4u32
+        assert st4.active_zip_pack_id.is_empty() && st4.pending_zip_pack_id.is_empty()
+        assert live_state_snapshot().active_pack == 4u32
+        on_shutdown()
+    }
+
+    sim_v2_set_cfg(sim, "pack", "999")
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert live_state_snapshot().active_pack == PACK_COUNT - 1u32
+        on_shutdown()
+    }
+
+    sim_v2_set_cfg(sim, "pack", "not_a_number")
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        assert live_state_snapshot().active_pack == 0u32
+        on_shutdown()
+    }
+
+    // Unsafe bloodstream.zip_pack containing a control byte is ignored and falls back to pack.
+    sim_v2_set_cfg(sim, "pack", "3")
+    sim_v2_set_cfg(sim, "bloodstream.zip_pack", "bad\npack.zip")
+    provide { marrow.SimHostV2(sim) } {
+        on_init()
+        let st_fb: BloodstreamV2Status = live_state_status()
+        assert st_fb.active_pack == 3u32 && st_fb.pending_zip_pack_id.is_empty()
+        on_shutdown()
+    }
+
+    // 2. bloodstream.zip_pack overrides pack, records pending ID, then activates on autoscan.
+    let raw_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let expected_id: str = normalize_pack_slug("AlphaPack.zip")
+    sim_v2_set_cfg(sim, "pack", "5")
+    sim_v2_set_cfg(sim, "bloodstream.zip_pack", "AlphaPack.zip")
+    sim_v2_set_cfg(sim, "game_dir", "mc_game")
+
+    provide { marrow.SimHostV2(sim), std.sys.MemFs() } {
+        assert on_autoscan_shaderpacks_v2() == 0u32
+        assert autoscan_shaderpacks_v2_box(0u64, "mc_game") == 0u32
+
+        on_init()
+        let st_pend: BloodstreamV2Status = live_state_status()
+        assert st_pend.present && st_pend.active_pack == 0u32
+        assert st_pend.active_zip_pack_id.is_empty()
+        assert st_pend.pending_zip_pack_id == "AlphaPack.zip"
+        assert !st_pend.shaderpacks_scanned && st_pend.zip_pack_count == 0u32 && st_pend.last_scan_added == 0u32
+
+        // Open drawer and confirm HUD surfaces pending pack ID before scan.
+        marrow.sim_set_key(sim, marrow.KEY_B, true)
+        let _ = on_client_tick()
+        on_hud_2d()
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.active") == "Pending: AlphaPack.zip"
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta") == "off | 0 zip | unscanned"
+
+        // Populate shaderpacks/ in MemFs and trigger autoscan via on_autoscan_shaderpacks_v2.
+        std.sys.Fs.make_dir_all("mc_game/shaderpacks")?
+        std.sys.Fs.write_atomic("mc_game/shaderpacks/AlphaPack.zip", raw_zip.view_of())?
+        std.sys.Fs.write_atomic("mc_game/shaderpacks/BetaPack.zip", raw_zip.view_of())?
+
+        let added1: u32 = on_autoscan_shaderpacks_v2()
+        assert added1 == 2u32
+        let st_scan: BloodstreamV2Status = live_state_status()
+        assert st_scan.present && st_scan.shaderpacks_scanned
+        assert st_scan.zip_pack_count == 2u32 && st_scan.last_scan_added == 2u32
+        assert !st_scan.active_zip_pack_id.is_empty() && st_scan.active_zip_pack_id == expected_id
+        assert live_state_snapshot().active_zip_pack == .Some(0u32)
+        assert live_state_snapshot().shaderpacks_scanned && live_state_snapshot().scanned_zip_count == 2u32
+
+        // HUD now displays the resolved active_zip_pack ID and scanned count.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| { s.glyphs.clear() })
+        on_hud_2d()
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.active") == "Active: ${expected_id}"
+        assert sim_v2_glyph_content(sim, "bloodstream.v2.meta").contains("2 zip | scanned")
+
+        // Second autoscan deduplicates already-registered packs.
+        let added2: u32 = on_autoscan_shaderpacks_v2()
+        assert added2 == 0u32
+        let st_rescan: BloodstreamV2Status = live_state_status()
+        assert st_rescan.zip_pack_count == 2u32 && st_rescan.last_scan_added == 0u32
+        assert st_rescan.active_zip_pack_id == expected_id
+
+        // Clearing bloodstream.zip_pack and re-initializing falls back to pack config.
+        sim_v2_set_cfg(sim, "bloodstream.zip_pack", "")
+        sim_v2_set_cfg(sim, "pack", "2")
+        on_init()
+        let st_clr: BloodstreamV2Status = live_state_status()
+        assert st_clr.active_pack == 2u32 && st_clr.active_zip_pack_id.is_empty()
+
+        on_shutdown()
+        assert marrow.Core.state_handle_get() == 0u64
     }
 }

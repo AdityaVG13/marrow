@@ -447,6 +447,10 @@ priv struct FuseExtraOptions {
     pub assets_dirs: Vec<str>
     /// Repeatable `--assets-from` / `--include-upstream <dir>` inputs holding upstream JAR/ZIP archives.
     pub upstream_dirs: Vec<str>
+    /// Auto-exported content `.clot` files ingested after explicit and upstream inputs.
+    pub auto_clots: Vec<str>
+    /// When true (`--no-export-content`), skips auto-exporting mod content-clot builders.
+    pub no_export_content: bool
 }
 
 priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
@@ -454,6 +458,8 @@ priv fn fuse_extra_opts_empty() -> FuseExtraOptions {
         merge_clots: Vec.new<str>()
         assets_dirs: Vec.new<str>()
         upstream_dirs: Vec.new<str>()
+        auto_clots: Vec.new<str>()
+        no_export_content: false
     }
 }
 
@@ -461,6 +467,7 @@ priv fn fuse_extra_opts_is_empty(extra: FuseExtraOptions) -> bool {
     extra.merge_clots.len() == 0u64
         && extra.assets_dirs.len() == 0u64
         && extra.upstream_dirs.len() == 0u64
+        && extra.auto_clots.len() == 0u64
 }
 
 priv fn fuse_has_control_chars(s: str) -> bool {
@@ -510,6 +517,17 @@ priv fn validate_fuse_extra_opts(extra: FuseExtraOptions) -> Result<(), str> nee
         }
         i += 1u64
     }
+    i = 0u64
+    while i < extra.auto_clots.len() {
+        let p: str = extra.auto_clots[i]
+        if p.len() == 0u64 || fuse_has_control_chars(p) {
+            return .Err("invalid auto-exported content .clot path")
+        }
+        if !fs_exists(p) || fs_is_dir(p) {
+            return .Err("auto-exported content .clot file not found: ${p}")
+        }
+        i += 1u64
+    }
     .Ok(())
 }
 
@@ -518,7 +536,7 @@ priv struct FuseRunResult {
     pub summary: FusedPackSummary
     /// Number of embedded conventional `c:*` tag entries (`0` or `datapack.C_TAG_COUNT`).
     pub c_tag_count: u64
-    /// Number of external `.clot` images merged via `--merge-clot`, `--assets-dir`, or upstream import.
+    /// Number of external `.clot` images merged via `--merge-clot`, `--assets-dir`, upstream import, or auto-export.
     pub merged_clot_count: u64
     /// Human-readable descriptions of upstream archives imported via `import.bcfg`.
     pub upstream_imported: Vec<str>
@@ -526,6 +544,8 @@ priv struct FuseRunResult {
     pub upstream_skipped: Vec<str>
     /// Basenames of archives in `--assets-from` / `--include-upstream` matched by no mod policy.
     pub upstream_unmatched_jars: Vec<str>
+    /// Mod identifiers whose canonical content-clot builder was auto-exported and merged.
+    pub auto_exported_mcnt_mods: Vec<str>
 }
 
 priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
@@ -536,6 +556,7 @@ priv fn empty_fuse_run_err(msg: str) -> FuseRunResult {
         upstream_imported: Vec.new<str>()
         upstream_skipped: Vec.new<str>()
         upstream_unmatched_jars: Vec.new<str>()
+        auto_exported_mcnt_mods: Vec.new<str>()
     }
 }
 
@@ -934,6 +955,7 @@ priv fn fuse_mods_from_dir_with_opts(
         upstream_imported: move fin.upstream_imported
         upstream_skipped: move fin.upstream_skipped
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
+        auto_exported_mcnt_mods: Vec.new<str>()
     }
 }
 
@@ -974,6 +996,7 @@ priv fn build_c_tags_only_clot() -> FuseRunResult needs { std.sys.Clock } {
         upstream_imported: Vec.new<str>()
         upstream_skipped: Vec.new<str>()
         upstream_unmatched_jars: Vec.new<str>()
+        auto_exported_mcnt_mods: Vec.new<str>()
     }
 }
 
@@ -2893,6 +2916,17 @@ priv fn fuse_stage_ingest_clot_file(
     }
 }
 
+priv fn fuse_stage_ingest_auto_clot_file(
+    mut st: FuseAssetStage,
+    mut cb: pack.ClotBuilder,
+    path: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    match fs_read_bytes(path) {
+        .Some(bytes) => fuse_stage_ingest_clot_bytes(mut st, mut cb, path, bytes.view_of(), true),
+        .None => .Err("cannot read auto-exported content .clot file: ${path}"),
+    }
+}
+
 priv fn fuse_stage_ingest_mod_dir(
     mut st: FuseAssetStage,
     mut cb: pack.ClotBuilder,
@@ -3237,7 +3271,19 @@ priv fn fuse_stage_ingest_extra(
         }
         i += 1u64
     }
-    fuse_stage_ingest_upstream(mut st, mut cb, mod_dirs, order, extra.upstream_dirs, mc_ver)
+    match fuse_stage_ingest_upstream(mut st, mut cb, mod_dirs, order, extra.upstream_dirs, mc_ver) {
+        .Ok { .. } => (),
+        .Err { error } => return .Err(move error),
+    }
+    i = 0u64
+    while i < extra.auto_clots.len() {
+        match fuse_stage_ingest_auto_clot_file(mut st, mut cb, extra.auto_clots[i]) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(move error),
+        }
+        i += 1u64
+    }
+    .Ok(())
 }
 
 priv fn fuse_collect_loaded_mods(
@@ -3447,6 +3493,471 @@ priv fn gen_fused_pack_package(mod_pkg_names: Vec<str>) -> str {
     bytes_to_str_lossy(b)
 }
 
+priv const FUSE_CONTENT_EXPORTER_PKG: str = "marrow_content_exporter"
+
+priv struct FuseContentBuilderHit {
+    /// Declared 0-arg builder function name.
+    pub fn_name: str
+    /// Blood namespace declared by the file containing `fn_name`.
+    pub file_ns: str
+    /// Match priority (`1` = `build_<mod>_mcnt_clot`, `2` = `build_<mod>_companion_clot`, `3` = `build_content_clot`, `4` = `build_mod_clot`).
+    pub rank: u8
+}
+
+priv struct FuseContentBuilderSpec {
+    /// Resolved manifest mod identifier.
+    pub mod_id: str
+    /// Declared Blood package name from `package.blood`.
+    pub pkg_name: str
+    /// Blood namespace containing the builder function.
+    pub file_ns: str
+    /// Unqualified builder function name.
+    pub fn_name: str
+}
+
+priv struct FusedBuildOutput {
+    /// Compiled host `.bmod` shared-library bytes.
+    pub bmod_bytes: Vec<u8>
+    /// Mod identifiers whose canonical content-clot builder succeeded and passed verification.
+    pub exported_mods: Vec<str>
+    /// Absolute paths to validated `auto-mcnt-<slug>.clot` files written under `export_dir`.
+    pub exported_clot_paths: Vec<str>
+}
+
+priv fn fuse_cex_is_ident_start(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn fuse_cex_builder_rank(fn_name: str, mod_slug: str, pkg_slug: str) -> u8 {
+    let mcnt_mod: str = "build_${mod_slug}_mcnt_clot"
+    if fn_name == mcnt_mod {
+        return 1u8
+    }
+    if pkg_slug != mod_slug && fn_name == "build_${pkg_slug}_mcnt_clot" {
+        return 1u8
+    }
+    let comp_mod: str = "build_${mod_slug}_companion_clot"
+    if fn_name == comp_mod {
+        return 2u8
+    }
+    if pkg_slug != mod_slug && fn_name == "build_${pkg_slug}_companion_clot" {
+        return 2u8
+    }
+    if fn_name == "build_content_clot" {
+        return 3u8
+    }
+    if fn_name == "build_mod_clot" {
+        return 4u8
+    }
+    0u8
+}
+
+priv fn fuse_cex_skip_raw_str(src: str, mut pos: u64) -> bool {
+    let n: u64 = src.len()
+    let cur: u64 = pos
+    let hashes: u64 = 0u64
+    while cur < n && src.byte(cur) == '#' {
+        hashes += 1u64
+        cur += 1u64
+    }
+    if cur >= n || src.byte(cur) != '"' {
+        return false
+    }
+    cur += 1u64
+    while cur < n {
+        if src.byte(cur) == '"' {
+            cur += 1u64
+            let h: u64 = 0u64
+            while h < hashes && cur < n && src.byte(cur) == '#' {
+                h += 1u64
+                cur += 1u64
+            }
+            if h == hashes {
+                pos = cur
+                return true
+            }
+        } else {
+            cur += 1u64
+        }
+    }
+    pos = n
+    true
+}
+
+priv fn fuse_cex_skip_str_or_block(src: str, mut pos: u64) {
+    let n: u64 = src.len()
+    if pos + 2u64 < n && src.byte(pos + 1u64) == '"' && src.byte(pos + 2u64) == '"' {
+        pos += 3u64
+        while pos < n {
+            let c: u8 = src.byte(pos)
+            if c == '\\' && pos + 1u64 < n {
+                pos += 2u64
+            } else if c == '"' && pos + 2u64 < n && src.byte(pos + 1u64) == '"' && src.byte(pos + 2u64) == '"' {
+                pos += 3u64
+                return
+            } else {
+                pos += 1u64
+            }
+        }
+        return
+    }
+    let _ = pkg_read_str(src, mut pos)
+}
+
+priv fn fuse_cex_skip_char_lit(src: str, mut pos: u64) {
+    let n: u64 = src.len()
+    pos += 1u64
+    if pos < n && src.byte(pos) == '\\' {
+        pos += if pos + 1u64 < n { 2u64 } else { 1u64 }
+    } else if pos < n {
+        pos += 1u64
+    }
+    if pos < n && src.byte(pos) == '\'' {
+        pos += 1u64
+    }
+}
+
+priv fn fuse_cex_read_dotted_ns(src: str, start: u64) -> str {
+    let n: u64 = src.len()
+    let cur: u64 = start
+    pkg_skip_trivia(src, mut cur)
+    let first: str = pkg_read_ident(src, mut cur)
+    if first.len() == 0u64 {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str(first)
+    while cur < n {
+        pkg_skip_trivia(src, mut cur)
+        if cur >= n || src.byte(cur) != '.' {
+            break
+        }
+        cur += 1u64
+        pkg_skip_trivia(src, mut cur)
+        let seg: str = pkg_read_ident(src, mut cur)
+        if seg.len() == 0u64 {
+            return ""
+        }
+        out.push_byte('.')
+        out.push_str(seg)
+    }
+    bytes_to_str_lossy(out)
+}
+
+priv fn fuse_cex_match_pub_fn(
+    src: str,
+    after_pub: u64,
+    mod_slug: str,
+    pkg_slug: str,
+    file_ns: str,
+) -> Option<FuseContentBuilderHit> {
+    let n: u64 = src.len()
+    let cur: u64 = after_pub
+    pkg_skip_trivia(src, mut cur)
+    if pkg_read_ident(src, mut cur) != "fn" {
+        return .None
+    }
+    pkg_skip_trivia(src, mut cur)
+    let fname: str = pkg_read_ident(src, mut cur)
+    let rank: u8 = fuse_cex_builder_rank(fname, mod_slug, pkg_slug)
+    if rank == 0u8 {
+        return .None
+    }
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || src.byte(cur) != '(' {
+        return .None
+    }
+    cur += 1u64
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || src.byte(cur) != ')' {
+        return .None
+    }
+    cur += 1u64
+    pkg_skip_trivia(src, mut cur)
+    if cur + 1u64 >= n || src.byte(cur) != '-' || src.byte(cur + 1u64) != '>' {
+        return .None
+    }
+    cur += 2u64
+    pkg_skip_trivia(src, mut cur)
+    let rty: str = pkg_read_ident(src, mut cur)
+    if rty == "std" {
+        pkg_skip_trivia(src, mut cur)
+        if cur >= n || src.byte(cur) != '.' {
+            return .None
+        }
+        cur += 1u64
+        pkg_skip_trivia(src, mut cur)
+        rty = pkg_read_ident(src, mut cur)
+    }
+    if rty != "Vec" {
+        return .None
+    }
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || src.byte(cur) != '<' {
+        return .None
+    }
+    cur += 1u64
+    pkg_skip_trivia(src, mut cur)
+    if pkg_read_ident(src, mut cur) != "u8" {
+        return .None
+    }
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || src.byte(cur) != '>' {
+        return .None
+    }
+    cur += 1u64
+    pkg_skip_trivia(src, mut cur)
+    if cur >= n || src.byte(cur) != '{' {
+        return .None
+    }
+    .Some(FuseContentBuilderHit {
+        fn_name: move fname
+        file_ns: file_ns.clone()
+        rank: rank
+    })
+}
+
+priv fn fuse_cex_scan_source(src: str, mod_id: str, pkg_name: str) -> Option<FuseContentBuilderHit> {
+    let clean: str = strip_utf8_bom(src)
+    let n: u64 = clean.len()
+    let mod_slug: str = sanitize_ident(mod_id)
+    let pkg_slug: str = sanitize_ident(if pkg_name.len() > 0u64 { pkg_name } else { mod_id })
+    let file_ns: str = if pkg_name.len() > 0u64 { pkg_name.clone() } else { mod_slug.clone() }
+    let best: Option<FuseContentBuilderHit> = .None
+    let best_rank: u8 = 255u8
+    let depth: u32 = 0u32
+    let pos: u64 = 0u64
+    while pos < n {
+        pkg_skip_trivia(clean, mut pos)
+        if pos >= n {
+            break
+        }
+        let c: u8 = clean.byte(pos)
+        if c == '"' {
+            fuse_cex_skip_str_or_block(clean, mut pos)
+        } else if c == '\'' {
+            fuse_cex_skip_char_lit(clean, mut pos)
+        } else if c == '{' {
+            depth += 1u32
+            pos += 1u64
+        } else if c == '}' {
+            if depth > 0u32 {
+                depth -= 1u32
+            }
+            pos += 1u64
+        } else if fuse_cex_is_ident_start(c) {
+            let tok: str = pkg_read_ident(clean, mut pos)
+            if tok == "r" && pos < n && (clean.byte(pos) == '"' || clean.byte(pos) == '#') {
+                let _ = fuse_cex_skip_raw_str(clean, mut pos)
+            } else if depth == 0u32 && tok == "namespace" {
+                let parsed_ns: str = fuse_cex_read_dotted_ns(clean, pos)
+                if parsed_ns.len() > 0u64 {
+                    file_ns = move parsed_ns
+                }
+            } else if depth == 0u32 && tok == "pub" {
+                if fuse_cex_match_pub_fn(clean, pos, mod_slug, pkg_slug, file_ns) is .Some(hit) {
+                    if hit.rank < best_rank {
+                        best_rank = hit.rank
+                        best = .Some(move hit)
+                    }
+                }
+            }
+        } else if c >= '0' && c <= '9' {
+            while pos < n && stage_is_ident_char(clean.byte(pos)) {
+                pos += 1u64
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    best
+}
+
+priv fn fuse_cex_parse_unloaded(pkg_src: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let clean: str = strip_utf8_bom(pkg_src)
+    let n: u64 = clean.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        pkg_skip_trivia(clean, mut pos)
+        if pos >= n {
+            break
+        }
+        let c: u8 = clean.byte(pos)
+        if c == '"' {
+            let _ = pkg_read_str(clean, mut pos)
+        } else if fuse_cex_is_ident_start(c) {
+            let tok: str = pkg_read_ident(clean, mut pos)
+            if tok == "unloaded" {
+                pkg_skip_trivia(clean, mut pos)
+                if pos < n && clean.byte(pos) == ':' {
+                    pos += 1u64
+                    pkg_skip_trivia(clean, mut pos)
+                    if pos < n && clean.byte(pos) == '[' {
+                        pos += 1u64
+                        while pos < n {
+                            pkg_skip_trivia(clean, mut pos)
+                            if pos >= n {
+                                break
+                            }
+                            let ec: u8 = clean.byte(pos)
+                            if ec == ']' {
+                                pos += 1u64
+                                break
+                            } else if ec == '"' {
+                                let item: str = doc_normalize_path(pkg_read_str(clean, mut pos))
+                                if item.len() > 0u64 {
+                                    out.push(move item)
+                                }
+                            } else {
+                                pos += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    out
+}
+
+priv fn fuse_cex_is_unloaded_rel(rel_norm: str, unloaded: Vec<str>) -> bool {
+    let suffix: str = "/${rel_norm}"
+    let i: u64 = 0u64
+    while i < unloaded.len() {
+        let u: str = unloaded[i]
+        if u == rel_norm || u.ends_with(suffix) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn fuse_cex_scan_mod_dir(
+    mod_dir: str,
+    mod_id: str,
+    pkg_name: str,
+) -> Option<FuseContentBuilderHit> needs { std.sys.Fs } {
+    if !fs_is_dir(mod_dir) {
+        return .None
+    }
+    let unloaded: Vec<str> = match fs_read_text(pjoin(mod_dir, "package.blood")) {
+        .Some(psrc) => fuse_cex_parse_unloaded(psrc),
+        .None => Vec.new<str>(),
+    }
+    let files: Vec<str> = Vec.new<str>()
+    collect_files_rec(mod_dir, "", mut files)
+    let best: Option<FuseContentBuilderHit> = .None
+    let best_rank: u8 = 255u8
+    let i: u64 = 0u64
+    while i < files.len() {
+        let rel: str = doc_normalize_path(files[i])
+        let base: str = pbase(rel)
+        let skip: bool = !rel.ends_with(".blood")
+            || rel == "package.blood"
+            || rel == "marrow.blood"
+            || base == "package.blood"
+            || rel.starts_with("build/")
+            || rel.starts_with("target/")
+            || is_sdk_test_file(rel)
+            || fuse_cex_is_unloaded_rel(rel, unloaded)
+        if !skip {
+            if fs_read_text(pjoin(mod_dir, files[i])) is .Some(src) {
+                if fuse_cex_scan_source(src, mod_id, pkg_name) is .Some(hit) {
+                    if hit.rank < best_rank {
+                        best_rank = hit.rank
+                        best = .Some(move hit)
+                        if best_rank == 1u8 {
+                            return best
+                        }
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+priv fn gen_content_exporter_package(builders: Vec<FuseContentBuilderSpec>) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("Package {\n")
+    b.push_str("    name: ")
+    json_push_str(mut b, FUSE_CONTENT_EXPORTER_PKG)
+    b.push_str("\n")
+    b.push_str("    caps: [.Fs, .Stdio]\n")
+    b.push_str("    deps: [\n")
+    let seen: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < builders.len() {
+        let nm: str = builders[i].pkg_name
+        if nm.len() > 0u64 && !str_vec_contains(seen, nm) {
+            seen.push(nm.clone())
+            b.push_str("        Dep { name: ")
+            json_push_str(mut b, nm)
+            b.push_str(", caps: [] },\n")
+        }
+        i += 1u64
+    }
+    b.push_str("    ]\n")
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
+priv fn gen_content_exporter_source(
+    builders: Vec<FuseContentBuilderSpec>,
+    out_files: Vec<str>,
+) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str("namespace ")
+    b.push_str(FUSE_CONTENT_EXPORTER_PKG)
+    b.push_str("\n\n")
+    b.push_str("priv fn write_clot(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Stdio } {\n")
+    b.push_str("    try {\n")
+    b.push_str("        std.sys.Fs.write_atomic(path, data.view_of())?\n")
+    b.push_str("        true\n")
+    b.push_str("    } catch {\n")
+    b.push_str("        std.sys.IoError { .. } => {\n")
+    b.push_str("            try {\n")
+    b.push_str("                std.sys.Fs.write(path, data)?\n")
+    b.push_str("                true\n")
+    b.push_str("            } catch {\n")
+    b.push_str("                std.sys.IoError { .. } => {\n")
+    b.push_str("                    std.sys.Stdio.eprintln(path)\n")
+    b.push_str("                    false\n")
+    b.push_str("                },\n")
+    b.push_str("            }\n")
+    b.push_str("        },\n")
+    b.push_str("    }\n")
+    b.push_str("}\n\n")
+    b.push_str("/// Writes each detected canonical mod content .clot image into the working directory.\n")
+    b.push_str("pub fn main() -> u8 {\n")
+    b.push_str("    provide { std.sys.SystemFs, std.sys.SystemStdio } {\n")
+    let i: u64 = 0u64
+    while i < builders.len() && i < out_files.len() {
+        b.push_str("        if !write_clot(")
+        json_push_str(mut b, out_files[i])
+        b.push_str(", ")
+        b.push_str(builders[i].file_ns)
+        b.push_str(".")
+        b.push_str(builders[i].fn_name)
+        b.push_str("()) {\n")
+        b.push_str("            return ")
+        let code: u64 = if i + 1u64 < 255u64 { i + 1u64 } else { 255u64 }
+        b.push_u64(code)
+        b.push_str("u8\n")
+        b.push_str("        }\n")
+        i += 1u64
+    }
+    b.push_str("        0u8\n")
+    b.push_str("    }\n")
+    b.push_str("}\n")
+    bytes_to_str_lossy(b)
+}
+
 priv fn emit_and_build_fused_bmod(
     ws_dir: str,
     sdk_root: str,
@@ -3457,7 +3968,9 @@ priv fn emit_and_build_fused_bmod(
     stage_mod_orig_idx: Vec<u64>,
     dispatch_v2: str,
     release: bool,
-) -> Result<Vec<u8>, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    export_dir: str,
+    no_export_content: bool,
+) -> Result<FusedBuildOutput, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     fs_remove_tree_quiet(ws_dir)
     let ws_cleanup: str = ws_dir.clone()
     defer fs_remove_tree_quiet(ws_cleanup)
@@ -3481,19 +3994,71 @@ priv fn emit_and_build_fused_bmod(
         si += 1u64
     }
 
+    let builders: Vec<FuseContentBuilderSpec> = Vec.new<FuseContentBuilderSpec>()
+    let out_files: Vec<str> = Vec.new<str>()
+    if !no_export_content {
+        let used_slugs: Vec<str> = Vec.new<str>()
+        let bi: u64 = 0u64
+        while bi < staged.mods.len() {
+            if bi < stage_mod_orig_idx.len() {
+                let orig_idx: u64 = stage_mod_orig_idx[bi]
+                if orig_idx < mods.len() {
+                    let mid: str = mods[orig_idx].id.clone()
+                    let pname: str = staged.mods[bi].pkg_name.clone()
+                    let sdir: str = staged.mods[bi].staged_dir.clone()
+                    if fuse_cex_scan_mod_dir(sdir, mid, pname) is .Some(hit) {
+                        let base_slug: str = sanitize_ident(mid)
+                        let slug: str = base_slug.clone()
+                        if str_vec_contains(used_slugs, slug) {
+                            slug = "${base_slug}_${bi}"
+                        }
+                        used_slugs.push(slug.clone())
+                        out_files.push("auto-mcnt-${slug}.clot")
+                        builders.push(FuseContentBuilderSpec {
+                            mod_id: move mid
+                            pkg_name: move pname
+                            file_ns: move hit.file_ns
+                            fn_name: move hit.fn_name
+                        })
+                    }
+                }
+            }
+            bi += 1u64
+        }
+    }
+    let want_export: bool = builders.len() > 0u64
+    if want_export && str_vec_contains(mod_pkg_names, FUSE_CONTENT_EXPORTER_PKG) {
+        return .Err("mod package name '${FUSE_CONTENT_EXPORTER_PKG}' collides with the generated content exporter package")
+    }
+
     let pkg_dir: str = pjoin_os(ws_dir, "fused_pack")
     let c_dir: str = pjoin_os(pkg_dir, "c")
     if !fs_mkdir_all(c_dir) {
         return .Err("failed to create fused build workspace '${pkg_dir}'")
     }
 
-    let all_members: Vec<str> = Vec.with_capacity<str>(staged.members.len() + 1u64)
+    let extra_members: u64 = if want_export { 2u64 } else { 1u64 }
+    let all_members: Vec<str> = Vec.with_capacity<str>(staged.members.len() + extra_members)
     let mi: u64 = 0u64
     while mi < staged.members.len() {
         all_members.push(staged.members[mi].clone())
         mi += 1u64
     }
     all_members.push("fused_pack")
+    if want_export {
+        let exp_pkg_dir: str = pjoin_os(ws_dir, FUSE_CONTENT_EXPORTER_PKG)
+        if !fs_mkdir_all(exp_pkg_dir) {
+            return .Err("failed to create content exporter workspace '${exp_pkg_dir}'")
+        }
+        let exp_pkg_src: str = gen_content_exporter_package(builders)
+        let exp_main_src: str = gen_content_exporter_source(builders, out_files)
+        if !fs_write_text(pjoin_os(exp_pkg_dir, "package.blood"), exp_pkg_src)
+            || !fs_write_text(pjoin_os(exp_pkg_dir, "content_exporter.blood"), exp_main_src)
+        {
+            return .Err("failed to emit content exporter sources under '${exp_pkg_dir}'")
+        }
+        all_members.push(FUSE_CONTENT_EXPORTER_PKG.clone())
+    }
 
     let pkg_src: str = gen_fused_pack_package(mod_pkg_names)
     let shim_src: str = manifest.emit_fused_bmod_shim("fused_pack", pack_id, mods, order, mod_namespaces)
@@ -3522,7 +4087,7 @@ priv fn emit_and_build_fused_bmod(
     let bargs: Vec<str> = Vec.new<str>()
     bargs.push("--no-color")
     bargs.push("--db")
-    bargs.push(move db)
+    bargs.push(db.clone())
     bargs.push("build")
     bargs.push("fused_pack")
     bargs.push("--cdylib")
@@ -3542,16 +4107,78 @@ priv fn emit_and_build_fused_bmod(
         let detail: str = if res.stderr.trim().len() > 0u64 { res.stderr.trim() } else { res.stdout.trim() }
         return .Err("blood build fused_pack --cdylib failed (exit ${res.code}): ${detail}")
     }
-    match fs_read_bytes(abs_out) {
+    let bmod_bytes: Vec<u8> = match fs_read_bytes(abs_out) {
         .Some(bytes) => {
             if bytes.len() == 0u64 {
-                .Err("compiled fused .bmod artifact is empty: ${abs_out}")
-            } else {
-                .Ok(move bytes)
+                return .Err("compiled fused .bmod artifact is empty: ${abs_out}")
             }
+            move bytes
         },
-        .None => .Err("failed to read compiled fused .bmod artifact: ${abs_out}"),
+        .None => return .Err("failed to read compiled fused .bmod artifact: ${abs_out}"),
     }
+
+    let exported_mods: Vec<str> = Vec.new<str>()
+    let exported_clot_paths: Vec<str> = Vec.new<str>()
+    if want_export {
+        let exp_bin_name: str = if is_win() { "content_exporter.exe" } else { "content_exporter" }
+        let abs_exp_bin: str = pjoin_os(abs_ws, exp_bin_name)
+        let eargs: Vec<str> = Vec.new<str>()
+        eargs.push("--no-color")
+        eargs.push("--db")
+        eargs.push(move db)
+        eargs.push("build")
+        eargs.push("${FUSE_CONTENT_EXPORTER_PKG}.main")
+        eargs.push("--dev")
+        eargs.push("-o")
+        eargs.push(abs_exp_bin.clone())
+
+        let eres: CmdResult = run_cmd_capture(abs_blood, eargs, abs_ws)
+        if eres.code != 0u8 {
+            let detail: str = if eres.stderr.trim().len() > 0u64 { eres.stderr.trim() } else { eres.stdout.trim() }
+            return .Err("blood build ${FUSE_CONTENT_EXPORTER_PKG}.main failed (exit ${eres.code}): ${detail}")
+        }
+
+        fs_remove_tree_quiet(export_dir)
+        if !fs_mkdir_all(export_dir) {
+            return .Err("failed to create content export output directory '${export_dir}'")
+        }
+        let abs_exp_dir: str = resolve_abs_path(export_dir)
+        let xres: CmdResult = run_cmd_capture(abs_exp_bin, Vec.new<str>(), abs_exp_dir)
+        if xres.code != 0u8 {
+            let detail: str = if xres.stderr.trim().len() > 0u64 { xres.stderr.trim() } else { xres.stdout.trim() }
+            return .Err("content_exporter failed (exit ${xres.code}): ${detail}")
+        }
+
+        let vi: u64 = 0u64
+        while vi < builders.len() {
+            let cpath: str = pjoin_os(abs_exp_dir, out_files[vi])
+            let mid: str = builders[vi].mod_id
+            let .Some(cbytes) = fs_read_bytes(cpath) else {
+                return .Err("content_exporter did not produce '${out_files[vi]}' for mod '${mid}'")
+            }
+            let craw: [u8] = cbytes.view_of()
+            if craw.len() == 0u64 {
+                return .Err("auto-exported content .clot for mod '${mid}' is empty")
+            }
+            match pack.verify_header(craw) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err("auto-exported content .clot for mod '${mid}' failed header verification: ${format_clot_err(error)}"),
+            }
+            match pack.verify_digest(craw) {
+                .Ok { .. } => (),
+                .Err { error } => return .Err("auto-exported content .clot for mod '${mid}' failed digest verification: ${format_clot_err(error)}"),
+            }
+            exported_mods.push(mid.clone())
+            exported_clot_paths.push(move cpath)
+            vi += 1u64
+        }
+    }
+
+    .Ok(FusedBuildOutput {
+        bmod_bytes: move bmod_bytes
+        exported_mods: move exported_mods
+        exported_clot_paths: move exported_clot_paths
+    })
 }
 
 /// Assembles a compiled, self-contained `.clot` image from resolved manifests,
@@ -3765,6 +4392,7 @@ priv fn assemble_compiled_clot_with_opts(
         upstream_imported: move fin.upstream_imported
         upstream_skipped: move fin.upstream_skipped
         upstream_unmatched_jars: move fin.upstream_unmatched_jars
+        auto_exported_mcnt_mods: Vec.new<str>()
     })
 }
 
@@ -3848,8 +4476,11 @@ priv fn fuse_compile_mods_dir_opts(
 
     let dispatch_v2: str = manifest.emit_fused_dispatch_v2_ordered(mods, solved.order.view_of())
     let ws_dir: str = fuse_workspace_dir(solved.lockfile, mc_ver, t_fuse0)
+    let export_dir: str = temp_stage_dir("fuse-mcnt", std.hash.xxh64(ws_dir, prim.CANONICAL_SEED) ^ t_fuse0)
+    let export_cleanup: str = export_dir.clone()
+    defer fs_remove_tree_quiet(export_cleanup)
     let t_compile0: u64 = std.sys.Clock.now()
-    let bmod_bytes: Vec<u8> = match emit_and_build_fused_bmod(
+    let build_out: FusedBuildOutput = match emit_and_build_fused_bmod(
         ws_dir,
         sdk_root,
         pack_id,
@@ -3859,16 +4490,32 @@ priv fn fuse_compile_mods_dir_opts(
         stage_mod_orig_idx,
         dispatch_v2,
         release,
+        export_dir,
+        extra.no_export_content,
     ) {
         .Ok { value } => move value,
         .Err { error } => return empty_fuse_run_err(error),
     }
     let compile_ns: u64 = std.sys.Clock.now() - t_compile0
-    match assemble_compiled_clot_with_opts(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, bmod_bytes.view_of(), extra) {
+    let merged_auto: Vec<str> = extra.auto_clots.clone()
+    let ai: u64 = 0u64
+    while ai < build_out.exported_clot_paths.len() {
+        merged_auto.push(build_out.exported_clot_paths[ai].clone())
+        ai += 1u64
+    }
+    let merged_extra: FuseExtraOptions = FuseExtraOptions {
+        merge_clots: extra.merge_clots.clone()
+        assets_dirs: extra.assets_dirs.clone()
+        upstream_dirs: extra.upstream_dirs.clone()
+        auto_clots: move merged_auto
+        no_export_content: extra.no_export_content
+    }
+    match assemble_compiled_clot_with_opts(mods_dir, mc_ver, sdk_root, allow_host_caps, include_c_tags, build_out.bmod_bytes.view_of(), merged_extra) {
         .Ok { value } => {
             let out_res: FuseRunResult = move value
             out_res.summary.build_ns += compile_ns
             out_res.summary.total_ns = std.sys.Clock.now() - t_fuse0
+            out_res.auto_exported_mcnt_mods = move build_out.exported_mods
             out_res
         },
         .Err { error } => empty_fuse_run_err(error),
@@ -3886,6 +4533,8 @@ priv struct FuseUpstreamSummary {
     pub skipped: Vec<str>
     /// Basenames of upstream archives matched by no mod policy.
     pub unmatched_jars: Vec<str>
+    /// Mod identifiers whose canonical content-clot builder was auto-exported and merged.
+    pub auto_exported_mcnt_mods: Vec<str>
 }
 
 priv fn fuse_build_profile_args(release: bool) -> Vec<str> {
@@ -3961,6 +4610,7 @@ priv fn format_fuse_json(
         imported: Vec.new<str>()
         skipped: Vec.new<str>()
         unmatched_jars: Vec.new<str>()
+        auto_exported_mcnt_mods: Vec.new<str>()
     }
     format_fuse_json_with_upstream(out_clot, lock_path, dispatch_path, res, c_tag_count, c_tags_only, total_us, total_ms, empty_up)
 }
@@ -4027,6 +4677,8 @@ priv fn format_fuse_json_with_upstream(
     fuse_json_push_str_array(mut jb, upstream.skipped)
     jb.push_str(",\"upstream_unmatched_jars\":")
     fuse_json_push_str_array(mut jb, upstream.unmatched_jars)
+    jb.push_str(",\"auto_exported_mcnt_mods\":")
+    fuse_json_push_str_array(mut jb, upstream.auto_exported_mcnt_mods)
     jb.push_str(",\"total_ms\":")
     json_push_f64(mut jb, total_ms, 3u8)
     jb.push_str("}")
@@ -4060,7 +4712,7 @@ priv fn fuse_take_flag_val(args: Vec<str>, mut i: u64, flag: str) -> Result<str,
 
 priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if args.len() < 2u64 {
-        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
+        err_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json] | marrow fuse --c-tags-only -o <out.clot> [--json]")
         return 2u8
     }
     let mods_dir: str = ""
@@ -4081,7 +4733,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
     while i < args.len() {
         let a: str = args[i].clone()
         if a == "-h" || a == "--help" {
-            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]")
+            out_line("usage: marrow fuse [--compile] <mod-or-mods-dir> -o <out.clot> [--mc 1.7.10|1.21.1|26.1.2] [--sdk <dir>] [--merge-clot <path>]... [--assets-dir <dir>]... [--assets-from <dir>|--include-upstream <dir>]... [--no-export-content] [--lock <marrow.lock>] [--dispatch <generated_dispatch.blood>] [--release|--dev] [--opt=0|2] [--allow-host-caps] [--include-c-tags] [--json]")
             return 0u8
         } else if a == "-o" && i + 1u64 < args.len() {
             i += 1u64
@@ -4166,6 +4818,8 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             extra.upstream_dirs.push(move v)
         } else if a == "--compile" {
             compile_mode = true
+        } else if a == "--no-export-content" {
+            extra.no_export_content = true
         } else if a == "--release" || a == "--dev" || a == "--opt" || a.starts_with("--opt=") {
             match fuse_apply_profile_arg(args, mut i, mut release_mode) {
                 .Ok { .. } => (),
@@ -4260,6 +4914,7 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
         imported: move run.upstream_imported
         skipped: move run.upstream_skipped
         unmatched_jars: move run.upstream_unmatched_jars
+        auto_exported_mcnt_mods: move run.auto_exported_mcnt_mods
     }
     if res.err.len() > 0u64 {
         err_line("error: ${res.err}")
@@ -4319,6 +4974,9 @@ priv fn cmd_fuse(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sy
             }
             if upstream_summary.merged_clot_count > 0u64 {
                 out_line("  merged:   ${upstream_summary.merged_clot_count} .clot image(s)")
+            }
+            if upstream_summary.auto_exported_mcnt_mods.len() > 0u64 {
+                out_line("  auto-mcnt: ${fuse_join_csv(upstream_summary.auto_exported_mcnt_mods)}")
             }
             if upstream_summary.imported.len() > 0u64 {
                 out_line("  upstream imported: ${fuse_join_csv(upstream_summary.imported)}")
@@ -5466,6 +6124,8 @@ test "cli_fuse_merge_clot_vfs_loc_bwin_and_precedence" {
             merge_clots: [clot_a_path, clot_b_path]
             assets_dirs: Vec.new<str>()
             upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
         }
         let fresh_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0xAAu8, 0xBBu8]
         match assemble_compiled_clot_with_opts(mod_dir, "1.21.1", "", false, true, fresh_bmod, extra) {
@@ -5560,6 +6220,8 @@ test "cli_fuse_assets_dir_and_upstream_bcfg" {
             merge_clots: Vec.new<str>()
             assets_dirs: [adir.clone()]
             upstream_dirs: [jars_dir.clone()]
+            auto_clots: Vec.new<str>()
+            no_export_content: false
         }
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x11u8, 0x22u8]
         match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
@@ -5618,6 +6280,8 @@ test "cli_fuse_assets_dir_and_upstream_bcfg" {
             merge_clots: Vec.new<str>()
             assets_dirs: Vec.new<str>()
             upstream_dirs: [jars_dir]
+            auto_clots: Vec.new<str>()
+            no_export_content: false
         }
         assert assemble_compiled_clot_with_opts(gpl_dir, "1.21.1", "", false, false, fake_bmod, gpl_extra) is .Err { .. }
     }
@@ -5903,6 +6567,8 @@ test "cli_fuse_release_default_cross_mod_recipes_and_upstream_json" {
             merge_clots: Vec.new<str>()
             assets_dirs: Vec.new<str>()
             upstream_dirs: [jars_dir]
+            auto_clots: Vec.new<str>()
+            no_export_content: false
         }
         let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x01u8, 0x02u8]
         match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
@@ -5925,6 +6591,7 @@ test "cli_fuse_release_default_cross_mod_recipes_and_upstream_json" {
                     imported: move value.upstream_imported
                     skipped: move value.upstream_skipped
                     unmatched_jars: move value.upstream_unmatched_jars
+                    auto_exported_mcnt_mods: move value.auto_exported_mcnt_mods
                 }
                 let js: str = format_fuse_json_with_upstream("out.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64, up)
                 assert_valid_json_str(js)
@@ -5940,5 +6607,206 @@ test "cli_fuse_release_default_cross_mod_recipes_and_upstream_json" {
             },
         }
         assert cmd_fuse(["fuse", "--opt=9", pack_dir.clone(), "-o", pjoin(base, "bad.clot")]) == 2u8
+    }
+}
+
+test "cli_fuse_content_clot_scanner_and_upstream_precedence" {
+    // 1. Canonical 0-arg builder detection (mcnt, companion, content, mod, std.Vec<u8>).
+    let src_foo: str = "namespace foo\n// pub fn build_foo_mcnt_clot() -> Vec<u8> { Vec.new<u8>() }\n/// pub fn build_content_clot() -> Vec<u8> { Vec.new<u8>() }\npub fn build_foo_mcnt_clot() -> Vec<u8> { Vec.new<u8>() }\n"
+    match fuse_cex_scan_source(src_foo, "foo", "foo") {
+        .Some(h) => assert h.fn_name == "build_foo_mcnt_clot" && h.file_ns == "foo" && h.rank == 1u8,
+        .None => assert false,
+    }
+    let src_bar: str = "namespace bar\npub fn build_bar_companion_clot() -> Vec<u8> { Vec.new<u8>() }\n"
+    match fuse_cex_scan_source(src_bar, "bar", "bar") {
+        .Some(h) => assert h.fn_name == "build_bar_companion_clot" && h.file_ns == "bar" && h.rank == 2u8,
+        .None => assert false,
+    }
+    let src_content: str = "namespace baz\npub fn build_content_clot() -> std.Vec<u8> { Vec.new<u8>() }\n"
+    match fuse_cex_scan_source(src_content, "baz", "baz") {
+        .Some(h) => assert h.fn_name == "build_content_clot" && h.file_ns == "baz" && h.rank == 3u8,
+        .None => assert false,
+    }
+    let src_mod: str = "namespace qux\npub fn build_mod_clot() -> Vec<u8> { Vec.new<u8>() }\n"
+    match fuse_cex_scan_source(src_mod, "qux", "qux") {
+        .Some(h) => assert h.fn_name == "build_mod_clot" && h.file_ns == "qux" && h.rank == 4u8,
+        .None => assert false,
+    }
+
+    // 2. Priority ranking: mcnt > companion > content > mod, and hyphenated mod id slugification.
+    let src_prio: str = "namespace my_mod\npub fn build_mod_clot() -> Vec<u8> {}\npub fn build_content_clot() -> Vec<u8> {}\npub fn build_my_mod_companion_clot() -> Vec<u8> {}\npub fn build_my_mod_mcnt_clot() -> Vec<u8> {}\n"
+    match fuse_cex_scan_source(src_prio, "my-mod", "my_mod") {
+        .Some(h) => assert h.fn_name == "build_my_mod_mcnt_clot" && h.rank == 1u8,
+        .None => assert false,
+    }
+
+    // 3. Reject commented-out, private, bare, parameterized, generic, wrong return, effectful, nested, string-quoted, and non-canonical functions.
+    let src_bad: str = "namespace foo\n"
+        // line and doc comments
+    let bad_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_buf.push_str(src_bad)
+    bad_buf.push_str("// pub fn build_foo_mcnt_clot() -> Vec<u8> {}\n")
+    bad_buf.push_str("/// pub fn build_bar_companion_clot() -> Vec<u8> {}\n")
+    bad_buf.push_str("priv fn build_foo_mcnt_clot() -> Vec<u8> {}\n")
+    bad_buf.push_str("fn build_mod_clot() -> Vec<u8> {}\n")
+    bad_buf.push_str("pub fn build_foo_mcnt_clot(x: u32) -> Vec<u8> {}\n")
+    bad_buf.push_str("pub fn build_foo_mcnt_clot_with_recipes(r: [u8]) -> Vec<u8> {}\n")
+    bad_buf.push_str("pub fn build_foo_mcnt_clot<T>() -> Vec<u8> {}\n")
+    bad_buf.push_str("pub fn build_foo_mcnt_clot() -> str {}\n")
+    bad_buf.push_str("pub fn build_foo_mcnt_clot() -> Vec<u32> {}\n")
+    bad_buf.push_str("pub fn build_foo_mcnt_clot() -> Vec<u8> needs { std.sys.Fs } {}\n")
+    bad_buf.push_str("pub fn build_foo_clot() -> Vec<u8> {}\n")
+    bad_buf.push_str("pub fn build_demo_clot() -> Vec<u8> {}\n")
+    bad_buf.push_str("pub fn build_other_mcnt_clot() -> Vec<u8> {}\n")
+    bad_buf.push_str("priv const S1: str = \"pub fn build_mod_clot() -> Vec<u8> {}\"\n")
+    bad_buf.push_str("priv const S2: str = r#\"pub fn build_content_clot() -> Vec<u8> {}\"#\n")
+    bad_buf.push_str("pub fn outer() {\n    pub fn build_foo_mcnt_clot() -> Vec<u8> {}\n}\n")
+    assert fuse_cex_scan_source(bytes_to_str_lossy(bad_buf), "foo", "foo") is .None
+
+    // 4. Directory scan skips tests, marrow.blood, package.blood, and unloaded files; preserves sub-namespace.
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemClock, std.sys.SystemProcess } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-cex-unit-tmp")
+        fs_remove_tree_quiet(base)
+        let base_cleanup: str = base.clone()
+        defer fs_remove_tree_quiet(base_cleanup)
+
+        let pack_dir: str = pjoin(base, "mods")
+        let foo_dir: str = pjoin(pack_dir, "foo")
+        let foo_sub: str = pjoin(foo_dir, "sub")
+        assert fs_mkdir_all(foo_sub)
+        assert fs_write_text(
+            pjoin(foo_dir, "package.blood"),
+            "Package {\n    name: \"foo\"\n    caps: []\n    unloaded: [\"mods/foo/marrow.blood\", \"mods/foo/draft.blood\"]\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(foo_dir, "marrow.blood"),
+            "Mod {\n    id: \"foo\"\n    name: \"Foo\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+        assert fs_write_text(
+            pjoin(foo_dir, "foo_tests.blood"),
+            "namespace foo\npub fn build_foo_mcnt_clot() -> Vec<u8> { Vec.new<u8>() }\n",
+        )
+        assert fs_write_text(
+            pjoin(foo_dir, "draft.blood"),
+            "namespace foo\npub fn build_foo_mcnt_clot() -> Vec<u8> { Vec.new<u8>() }\n",
+        )
+        assert fs_write_text(
+            pjoin(foo_sub, "pack_builder.blood"),
+            "namespace foo.sub\npub fn build_foo_companion_clot() -> Vec<u8> { Vec.new<u8>() }\n",
+        )
+        match fuse_cex_scan_mod_dir(foo_dir, "foo", "foo") {
+            .Some(h) => assert h.fn_name == "build_foo_companion_clot" && h.file_ns == "foo.sub" && h.rank == 2u8,
+            .None => assert false,
+        }
+
+        // Exporter codegen emits expected package and call sites.
+        let specs: Vec<FuseContentBuilderSpec> = [
+            FuseContentBuilderSpec {
+                mod_id: "foo"
+                pkg_name: "foo"
+                file_ns: "foo.sub"
+                fn_name: "build_foo_companion_clot"
+            },
+        ]
+        let epkg: str = gen_content_exporter_package(specs)
+        assert epkg.contains("Dep { name: \"foo\", caps: [] }")
+        let esrc: str = gen_content_exporter_source(specs, ["auto-mcnt-foo.clot"])
+        assert esrc.contains("write_clot(\"auto-mcnt-foo.clot\", foo.sub.build_foo_companion_clot())")
+
+        // 5. Upstream --assets-from wins VFS precedence over fallback pack_builder auto-exported .clot;
+        //    MCNT + MSHP merges cleanly into slot 10 and MTAG stays in slot 5.
+        assert fs_write_text(
+            pjoin(foo_dir, "import.bcfg"),
+            "mod_id = foo\ndisplay_name = Foo\nlicense = MIT\nupstream_repo = example/foo\nupstream_sha = 0000000\nupstream_mc = 1.21.1\nauthors = Copyright Example\nallowed_asset_ns = foo\nallowed_data_ns = foo\ninclude_c_tags = false\nnormalize_recipes_26 = false\nsynthesize_26_items = false\n",
+        )
+        let jars_dir: str = pjoin(base, "jars")
+        assert fs_mkdir_all(jars_dir)
+        let zw: zip.ZipWriter = zip.ZipWriter.new()
+        let zip_ok: bool = try {
+            zw.add_file("assets/foo/models/item/chip.json", "{\"parent\":\"minecraft:item/generated\",\"from\":\"upstream\"}", false)?
+            zw.add_file("data/foo/tags/item/chips.json", "{\"replace\":false,\"values\":[\"foo:chip\"]}", false)?
+            true
+        } catch {
+            e => { err_line(format_zip_err(e)); false },
+        }
+        assert zip_ok
+        assert fs_write_bytes(pjoin(jars_dir, "foo-1.21.1-1.0.0.jar"), zip.ZipWriter.finish(move zw).view_of())
+
+        let cp: content.ContentPackBuilder = content.ContentPackBuilder.new()
+        cp.add_block("foo", "node", fuse_test_block_def())
+        cp.add_item("foo", "chip", fuse_test_item_def(64u16))
+        let mcnt_bytes: Vec<u8> = content.ContentPackBuilder.finish(move cp)
+        let acb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let _ = acb.add_mod("foo", "1.0.0", 2u8, 0u64, 0u64)
+        let topo: [u16; 1] = [0u16]
+        acb.set_topo_order(topo)
+        acb.add_asset("assets/foo/models/item/chip.json", "{\"from\":\"fallback\"}")
+        acb.add_asset("assets/foo/items/chip.json", "{\"model\":{\"type\":\"minecraft:model\"}}")
+        acb.set_section_bytes(pack.SECT_CONTENT_DEFS, 2u32, mcnt_bytes.view_of())
+        let auto_clot_bytes: Vec<u8> = pack.ClotBuilder.finish(move acb)
+        let auto_clot_path: str = pjoin(base, "auto-mcnt-foo.clot")
+        assert fs_write_bytes(auto_clot_path, auto_clot_bytes.view_of())
+
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: [jars_dir.clone()]
+            auto_clots: [auto_clot_path.clone()]
+            no_export_content: false
+        }
+        let fake_bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0x01u8, 0x02u8]
+        match assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, extra) {
+            .Ok { value } => {
+                let raw: [u8] = value.summary.image.view_of()
+                assert pack.verify_header(raw) is .Ok { .. }
+                assert pack.verify_digest(raw) is .Ok { .. }
+                assert_vfs_hashes_strictly_sorted(raw)
+                // Upstream model wins over fallback auto-clot model.
+                assert pack.lookup_asset(raw, "assets/foo/models/item/chip.json") is .Some(v)
+                    && std.bytes.eq(v, "{\"parent\":\"minecraft:item/generated\",\"from\":\"upstream\"}")
+                // Non-colliding auto-clot entry is retained.
+                assert pack.lookup_asset(raw, "assets/foo/items/chip.json") is .Some(v)
+                    && std.bytes.eq(v, "{\"model\":{\"type\":\"minecraft:model\"}}")
+                // Slot 10 holds MCNT; slot 5 holds MTAG.
+                let s10: [u8] = pack.section_slice(raw, pack.SECT_CONTENT_DEFS)
+                assert s10.len() >= 4u64 && std.bytes.load_u32_le(s10, 0u64) == content.CONTENT_MAGIC
+                assert content.count_of(s10, content.TBL_BLOCK) == 1u32
+                assert content.count_of(s10, content.TBL_ITEM) == 1u32
+                let s5: [u8] = pack.section_slice(raw, pack.SECT_BIN_TABLES)
+                assert lookup_bin_subtable(s5, datapack.MTAG_MAGIC).is_some()
+                // JSON reports auto_exported_mcnt_mods.
+                let up: FuseUpstreamSummary = FuseUpstreamSummary {
+                    merged_clot_count: value.merged_clot_count
+                    imported: move value.upstream_imported
+                    skipped: move value.upstream_skipped
+                    unmatched_jars: move value.upstream_unmatched_jars
+                    auto_exported_mcnt_mods: ["foo"]
+                }
+                let js: str = format_fuse_json_with_upstream("out.clot", "marrow.lock", "", value.summary, value.c_tag_count, false, 1.0f64, 0.001f64, up)
+                assert_valid_json_str(js)
+                assert js.contains("\"auto_exported_mcnt_mods\":[\"foo\"]")
+                assert js.contains("\"mcnt\":2")
+            },
+            .Err { error } => {
+                err_line(error)
+                assert false
+            },
+        }
+
+        // 6. Tampered auto-exported .clot is rejected by header/digest verification.
+        let bad_bytes: Vec<u8> = auto_clot_bytes.clone()
+        let last_i: u64 = bad_bytes.len() - 1u64
+        bad_bytes[last_i] = bad_bytes[last_i] ^ 0xFFu8
+        let bad_path: str = pjoin(base, "auto-mcnt-bad.clot")
+        assert fs_write_bytes(bad_path, bad_bytes.view_of())
+        let bad_extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: Vec.new<str>()
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: Vec.new<str>()
+            auto_clots: [bad_path]
+            no_export_content: false
+        }
+        assert assemble_compiled_clot_with_opts(pack_dir, "1.21.1", "", false, false, fake_bmod, bad_extra) is .Err { .. }
+        assert cmd_fuse(["fuse", "--help"]) == 0u8
     }
 }
