@@ -920,21 +920,6 @@ priv fn rgs_begin_panel(
     panel_r
 }
 
-priv fn rgs_known_canonical_id(key_bits: u64) -> str {
-    if key_bits == 0u64 {
-        return ""
-    }
-    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
-    let id28: u32 = resource.key_id(rk)
-    if rs_block_from_id28(id28) is .Some((bid, col)) {
-        let path: str = rs_block_path(bid, col)
-        if path.len() > 0u64 {
-            return "refinedstorage:${path}"
-        }
-    }
-    ""
-}
-
 priv fn rgs_known_canonical_id_hash(id_hash: u64) -> str {
     if id_hash == 0u64 {
         return ""
@@ -945,12 +930,60 @@ priv fn rgs_known_canonical_id_hash(id_hash: u64) -> str {
             return "refinedstorage:${path}"
         }
     }
+    let id: u32 = RS_ITEM_DISK_1K
+    while id <= RS_HOLLOW_COVER {
+        let path: str = rs_item_path(id)
+        if path.len() > 0u64 && content.id_hash(RS_MOD_ID, path) == id_hash {
+            return "refinedstorage:${path}"
+        }
+        id += 1u32
+    }
     ""
 }
 
-priv fn rgs_item_view(
+priv fn rgs_known_canonical_id_by_id28(key_bits: u64) -> str {
+    if key_bits == 0u64 {
+        return ""
+    }
+    let rk: resource.ResourceKey = resource.key_from_bits(key_bits)
+    if resource.key_kind(rk) != .Some(resource.ResourceKind.Item) {
+        return ""
+    }
+    let id28: u32 = resource.key_id(rk)
+    if id28 == 0u32 {
+        return ""
+    }
+    if rs_block_from_id28(id28) is .Some((bid, col)) {
+        let path: str = rs_block_path(bid, col)
+        if path.len() > 0u64 {
+            return "refinedstorage:${path}"
+        }
+    }
+    let id: u32 = RS_ITEM_DISK_1K
+    while id <= RS_HOLLOW_COVER {
+        let path: str = rs_item_path(id)
+        if path.len() > 0u64 && content.canonical_fold_id28(content.id_hash(RS_MOD_ID, path)) == id28 {
+            return "refinedstorage:${path}"
+        }
+        id += 1u32
+    }
+    ""
+}
+
+priv fn rgs_known_canonical_id(key_bits: u64) -> str {
+    if key_bits == 0u64 {
+        return ""
+    }
+    let by_hash: str = rgs_known_canonical_id_hash(key_bits)
+    if by_hash.len() > 0u64 {
+        return by_hash
+    }
+    rgs_known_canonical_id_by_id28(key_bits)
+}
+
+priv fn rgs_build_item_view(
     key: u64,
-    canonical_id: str,
+    resolved_id: str,
     meta_id: u32,
     amount: i64,
     is_fluid: bool,
@@ -965,14 +998,23 @@ priv fn rgs_item_view(
     } else {
         clamped_amt.to_u32()
     }
-    let resolved_id: str = if canonical_id.len() > 0u64 {
-        canonical_id.clone()
+    // Expand folded 28-bit `ResourceKey` bits back to their full 64-bit canonical `xxh64`
+    // because the UI icon atlas indexes strictly by `xxh64("namespace:path", 0)`.
+    let resolved_key: u64 = if resolved_id.len() > 0u64 {
+        let full_hash: u64 = content.canonical_parse_hash(resolved_id)
+        if full_hash != 0u64
+            && full_hash != key
+            && content.canonical_from_resource_key_resolved(key, full_hash).is_some()
+        {
+            full_hash
+        } else {
+            key
+        }
     } else {
-        let by_key: str = rgs_known_canonical_id(key)
-        if by_key.len() > 0u64 { by_key } else { rgs_known_canonical_id_hash(key) }
+        key
     }
     marrow.ItemView {
-        id: resolved_id
+        id: resolved_id.clone()
         nbt_hash: meta_id.to_u64()
         count: cnt_u32
         max_damage: 0u32
@@ -980,14 +1022,63 @@ priv fn rgs_item_view(
         cooldown01: 0.0f32
         glint: meta_id != 0u32 && !is_fluid
         is_fluid: is_fluid
-        key: key
+        key: resolved_key
         count_i64: clamped_amt
     }
 }
 
+priv fn rgs_item_view(
+    key: u64,
+    canonical_id: str,
+    meta_id: u32,
+    amount: i64,
+    is_fluid: bool,
+    allow_zero: bool,
+) -> marrow.ItemView {
+    if key == 0u64 || (!allow_zero && amount <= 0i64) {
+        return marrow.item_view_empty()
+    }
+    let resolved_id: str = if canonical_id.len() > 0u64 {
+        canonical_id.clone()
+    } else if !is_fluid {
+        rgs_known_canonical_id(key)
+    } else {
+        ""
+    }
+    rgs_build_item_view(key, resolved_id, meta_id, amount, is_fluid, allow_zero)
+}
+
+priv fn rgs_item_view_with_meta(
+    meta: RsGridMetaTable,
+    key: u64,
+    canonical_id: str,
+    meta_id: u32,
+    amount: i64,
+    is_fluid: bool,
+    allow_zero: bool,
+) -> marrow.ItemView {
+    if key == 0u64 || (!allow_zero && amount <= 0i64) {
+        return marrow.item_view_empty()
+    }
+    if canonical_id.len() == 0u64 && RsGridMetaTable.len(meta) > 0u64 {
+        if RsGridMetaTable.resolve_id_by_hash(meta, key) is .Some(fid) {
+            return rgs_build_item_view(key, fid, meta_id, amount, is_fluid, allow_zero)
+        }
+        if is_fluid || resource.key_kind(resource.key_from_bits(key)) == .Some(resource.ResourceKind.Item) {
+            if RsGridMetaTable.resolve_by_key_bits(meta, key) is .Some(rec) {
+                let use_key: u64 = if rec.key.id_hash != 0u64 { rec.key.id_hash } else { key }
+                return rgs_build_item_view(use_key, rec.full_id, meta_id, amount, is_fluid, allow_zero)
+            }
+        }
+    }
+    rgs_item_view(key, canonical_id, meta_id, amount, is_fluid, allow_zero)
+}
+
 /// Builds an `marrow.ItemView` carrying real `key`, `nbt_hash` (`meta_id`), and `count_i64`.
 ///
-/// Returns `marrow.item_view_empty()` when `key == 0` or `amount <= 0`. Never emits synthetic
+/// Expands folded 28-bit `ResourceKey` values back to their full 64-bit canonical `xxh64` when
+/// `canonical_id` or a registered Refined Storage block/item matches. Returns
+/// `marrow.item_view_empty()` when `key == 0` or `amount <= 0`. Never emits synthetic
 /// `"item:${hash}"` or `"fluid:${hash}"` strings that break icon lookup.
 pub fn rs_gui_sdk_item_view(
     key: u64,
@@ -1010,27 +1101,55 @@ pub fn rs_gui_sdk_craftable_view(
     rgs_item_view(key, canonical_id, meta_id, 0i64, is_fluid, true)
 }
 
-priv fn rgs_stack_to_view(stack: resource.ResourceStack) -> marrow.ItemView {
+priv fn rgs_stack_to_view_with_meta(
+    meta: RsGridMetaTable,
+    stack: resource.ResourceStack,
+    force_item: bool,
+) -> marrow.ItemView {
     if resource.key_is_empty(stack.key) || stack.amount <= 0i64 {
         return marrow.item_view_empty()
     }
-    let is_fl: bool = resource.key_kind(stack.key) == .Some(resource.ResourceKind.Fluid)
-    rgs_item_view(
-        stack.key.bits,
-        "",
-        resource.key_meta_hash(stack.key),
-        stack.amount,
-        is_fl,
-        false,
-    )
+    let bits: u64 = stack.key.bits
+    let is_fl: bool = if force_item {
+        false
+    } else {
+        resource.key_kind(stack.key) == .Some(resource.ResourceKind.Fluid)
+    }
+    // Exact 64-bit canonical hashes carry hash bits in the low 32 bits, not `meta_id`.
+    if RsGridMetaTable.len(meta) > 0u64 {
+        if RsGridMetaTable.resolve_id_by_hash(meta, bits) is .Some(fid) {
+            return rgs_build_item_view(bits, fid, 0u32, stack.amount, is_fl, false)
+        }
+    }
+    if !is_fl {
+        let rs_exact: str = rgs_known_canonical_id_hash(bits)
+        if rs_exact.len() > 0u64 {
+            return rgs_build_item_view(bits, rs_exact, 0u32, stack.amount, false, false)
+        }
+    }
+    let meta_id: u32 = resource.key_meta_hash(stack.key)
+    if RsGridMetaTable.len(meta) > 0u64 {
+        if !force_item || resource.key_kind(stack.key) == .Some(resource.ResourceKind.Item) {
+            if RsGridMetaTable.resolve_by_key_bits(meta, bits) is .Some(rec) {
+                let use_key: u64 = if rec.key.id_hash != 0u64 { rec.key.id_hash } else { bits }
+                return rgs_build_item_view(use_key, rec.full_id, meta_id, stack.amount, is_fl, false)
+            }
+        }
+    }
+    let rs_folded: str = if !is_fl { rgs_known_canonical_id_by_id28(bits) } else { "" }
+    rgs_build_item_view(bits, rs_folded, meta_id, stack.amount, is_fl, false)
 }
 
-priv fn rgs_slot_stack_to_view(stack: storage.SlotStack, is_ghost: bool) -> marrow.ItemView {
+priv fn rgs_slot_stack_to_view_with_meta(
+    meta: RsGridMetaTable,
+    stack: storage.SlotStack,
+    is_ghost: bool,
+) -> marrow.ItemView {
     if stack.item_hash == 0u64 || (!is_ghost && stack.count <= 0i32) {
         return marrow.item_view_empty()
     }
     let amt: i64 = if stack.count > 0i32 { stack.count.to_i64() } else if is_ghost { 1i64 } else { 0i64 }
-    rgs_item_view(stack.item_hash, "", stack.meta_id, amt, false, is_ghost)
+    rgs_item_view_with_meta(meta, stack.item_hash, "", stack.meta_id, amt, false, is_ghost)
 }
 
 priv fn rgs_encode_slot_action(act: marrow.SlotAction) -> u8 {
@@ -1099,6 +1218,7 @@ priv fn rgs_slot(
 
 priv fn rgs_draw_player_inv(
     dark: bool,
+    meta: RsGridMetaTable,
     inv: resource.Inventory,
     ox: f32,
     oy: f32,
@@ -1120,7 +1240,7 @@ priv fn rgs_draw_player_inv(
             kit_vanilla.SLOT_SIZE,
         )
         let iv: marrow.ItemView = if i < total {
-            rgs_stack_to_view(resource.Inventory.get(inv, i))
+            rgs_stack_to_view_with_meta(meta, resource.Inventory.get(inv, i), true)
         } else {
             marrow.item_view_empty()
         }
@@ -1144,7 +1264,7 @@ priv fn rgs_draw_player_inv(
             kit_vanilla.SLOT_SIZE,
         )
         let iv: marrow.ItemView = if idx < total {
-            rgs_stack_to_view(resource.Inventory.get(inv, idx))
+            rgs_stack_to_view_with_meta(meta, resource.Inventory.get(inv, idx), true)
         } else {
             marrow.item_view_empty()
         }
@@ -1163,13 +1283,13 @@ priv fn rgs_session_slot_view(st: RsLiveState, slot_id: u16, ghost: bool) -> mar
     if st.active_core_binding is .Some(b) {
         let idx: u64 = slot_id.to_u64()
         if idx < b.session.slots.len() {
-            return rgs_slot_stack_to_view(b.session.slots[idx], ghost)
+            return rgs_slot_stack_to_view_with_meta(st.grid.meta, b.session.slots[idx], ghost)
         }
     }
     if st.active_device_binding is .Some(db) {
         let idx: u64 = slot_id.to_u64()
         if idx < db.session.slots.len() {
-            return rgs_slot_stack_to_view(db.session.slots[idx], ghost)
+            return rgs_slot_stack_to_view_with_meta(st.grid.meta, db.session.slots[idx], ghost)
         }
     }
     marrow.item_view_empty()
@@ -1821,7 +1941,7 @@ priv fn rgs_render_grid_screen(
             let c: RgsGridCell = cells[iu]
             kb = c.key_bits
             is_craftable_zero = c.craftable && c.amount == 0i64
-            rgs_item_view(c.key_bits, c.canonical_id, c.meta_id, c.amount, c.is_fluid, c.craftable)
+            rgs_item_view_with_meta(st.grid.meta, c.key_bits, c.canonical_id, c.meta_id, c.amount, c.is_fluid, c.craftable)
         } else {
             marrow.item_view_empty()
         }
@@ -2036,7 +2156,7 @@ priv fn rgs_render_grid_screen(
 
     // All 36 player inventory slots (27 main + 9 hotbar).
     let inv_y: f32 = py + ph.to_f32() - 83.0f32
-    let (pslot, pcode): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 7.0f32, inv_y, mut ui_st)
+    let (pslot, pcode): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 7.0f32, inv_y, mut ui_st)
     if pslot >= 0i32 {
         rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, pslot, 0u64, 0i64, pcode, 0u8)
     }
@@ -2575,7 +2695,7 @@ priv fn rgs_render_disk_drive(
     }
 
     // 36 player inventory slots.
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 140.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 140.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -2654,7 +2774,7 @@ priv fn rgs_render_disk_interface(
     rgs_draw_upgrade_col_4(dark, "disk_iface_upg_", px + 186.0f32, py + 20.0f32, UpgradeSet.empty(), mut ui_st, mut act, 42i32)
 
     // 36 player slots.
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 128.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 128.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -2721,7 +2841,7 @@ priv fn rgs_render_storage_block(
         rgs_set_action(mut act, RsGuiSdkActionKind.AdjustPriority, 0i32, 0u64, 1i64, 0u8, 0u8)
     }
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 117.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 117.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -2803,7 +2923,7 @@ priv fn rgs_render_io(
         while i < 9u64 {
             let exp_iv: marrow.ItemView = if iface_pi_opt is .Some(pi) {
                 if st.world.nodes.iface_export_cfg[pi][i] is .Some(stk) {
-                    rgs_stack_to_view(stk)
+                    rgs_stack_to_view_with_meta(st.grid.meta, stk, false)
                 } else {
                     marrow.item_view_empty()
                 }
@@ -2823,7 +2943,7 @@ priv fn rgs_render_io(
         let j: u64 = 0u64
         while j < 9u64 {
             let imp_iv: marrow.ItemView = if iface_pi_opt is .Some(pi) && pi < st.world.nodes.iface_buffer.len() {
-                rgs_stack_to_view(resource.Inventory.get(st.world.nodes.iface_buffer[pi], 9u64 + j))
+                rgs_stack_to_view_with_meta(st.grid.meta, resource.Inventory.get(st.world.nodes.iface_buffer[pi], 9u64 + j), false)
             } else {
                 marrow.item_view_empty()
             }
@@ -2833,7 +2953,7 @@ priv fn rgs_render_io(
             j += 1u64
         }
         rgs_draw_upgrade_col_4(dark, "iface_upg_", px + 186.0f32, py + 20.0f32, upgrades, mut ui_st, mut act, 54i32)
-        let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 99.0f32, mut ui_st)
+        let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 99.0f32, mut ui_st)
         if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
         return
     }
@@ -2863,7 +2983,7 @@ priv fn rgs_render_io(
     }
 
     rgs_draw_upgrade_col_4(dark, "io_upg_", px + 186.0f32, py + 20.0f32, upgrades, mut ui_st, mut act, 45i32)
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 67.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 67.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -2913,7 +3033,7 @@ priv fn rgs_render_external_storage(
     }
 
     rgs_draw_upgrade_col_4(dark, "ext_upg_", px + 186.0f32, py + 20.0f32, UpgradeSet.empty(), mut ui_st, mut act, 9i32)
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 99.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 99.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -2957,7 +3077,7 @@ priv fn rgs_render_constructor(
         rgs_set_action(mut act, RsGuiSdkActionKind.CycleDeviceMode, 2i32, 0u64, 0i64, if ndrop { 1u8 } else { 0u8 }, 0u8)
     }
     rgs_draw_upgrade_col_4(dark, "con_upg_", px + 186.0f32, py + 20.0f32, UpgradeSet.empty(), mut ui_st, mut act, 9i32)
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 69.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 69.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3004,7 +3124,7 @@ priv fn rgs_render_destructor(
         rgs_set_action(mut act, RsGuiSdkActionKind.CycleDeviceMode, 1i32, 0u64, 0i64, if npick { 1u8 } else { 0u8 }, 0u8)
     }
     rgs_draw_upgrade_col_4(dark, "des_upg_", px + 186.0f32, py + 20.0f32, UpgradeSet.empty(), mut ui_st, mut act, 9i32)
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 69.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 69.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3068,7 +3188,7 @@ priv fn rgs_render_detector(
     rgs_solid(marrow.rect(px + 162.0f32, py + 27.0f32, 8.0f32, 8.0f32), led_col)
     rgs_label("det_count", "Have: ${rs_gui_sdk_format_compact(ds.net_count)}", px + 10.0f32, py + 43.0f32, dark)
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3109,7 +3229,7 @@ priv fn rgs_render_relay(
 
     rgs_label("relay_status", if rs_st.active { "Active" } else { "Inactive" }, px + 104.0f32, py + 56.0f32, dark)
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 95.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 95.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3167,7 +3287,7 @@ priv fn rgs_render_security_manager(
     }
 
     // 36 player inventory slots.
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 91.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 91.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3203,7 +3323,7 @@ priv fn rgs_render_security_card(
         rgs_set_action(mut act, RsGuiSdkActionKind.CloseOverlay, 0i32, 0u64, 0i64, 0u8, 0u8)
     }
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 95.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 95.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3257,7 +3377,7 @@ priv fn rgs_render_regulator_upgrade(
         i += 1u8
     }
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 115.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 115.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3318,7 +3438,7 @@ priv fn rgs_render_network_transmitter(
     }
     rgs_label("net_tx_dist", dist_txt, px + 10.0f32, py + 43.0f32, dark)
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3347,7 +3467,7 @@ priv fn rgs_render_wireless_transmitter(
     upg.creative_range = wts.unlimited
     rgs_draw_upgrade_col_4(dark, "wtx_upg_", px + 186.0f32, py + 20.0f32, upg, mut ui_st, mut act, 0i32)
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3395,7 +3515,7 @@ priv fn rgs_render_autocrafter(
     }
 
     rgs_draw_upgrade_col_4(dark, "crf_upg_", px + 186.0f32, py + 20.0f32, UpgradeSet.empty(), mut ui_st, mut act, 9i32)
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 90.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 90.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3457,7 +3577,7 @@ priv fn rgs_render_autocrafter_manager(
                 rgs_label("acm_grp_${gi}_name", if grp.name.len() > 0u64 { grp.name } else { "Autocrafter #${grp.node_id}" }, well_r.x + 3.0f32, gy, true)
                 let si: u64 = 0u64
                 while si < 9u64 {
-                    let iv: marrow.ItemView = rgs_slot_stack_to_view(grp.patterns[si], false)
+                    let iv: marrow.ItemView = rgs_slot_stack_to_view_with_meta(st.grid.meta, grp.patterns[si], false)
                     let (sa, _): (marrow.SlotAction, u64) = rgs_slot(dark, "acm_grp_${gi}_slot_${si}", iv, marrow.rect(well_r.x + 2.0f32 + si.to_f32() * 18.0f32, gy + 10.0f32, 18.0f32, 18.0f32), false, mut ui_st)
                     let code: u8 = rgs_encode_slot_action(sa)
                     if code != 0u8 { rgs_set_action(mut act, RsGuiSdkActionKind.ContainerSlotClick, (gi * 9u64 + si).to_i32(), grp.patterns[si].item_hash, 0i64, code, 0u8) }
@@ -3472,7 +3592,7 @@ priv fn rgs_render_autocrafter_manager(
     }
     marrow.UiV2.pop_clip()
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 137.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 137.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 
@@ -3523,7 +3643,7 @@ priv fn rgs_render_storage_monitor(
     let cnt_s: str = if is_fl { rs_gui_sdk_format_fluid(amount) } else { rs_gui_sdk_format_compact(amount) }
     rgs_label("smon_count", cnt_s, px + 138.0f32, py + 28.0f32, dark)
 
-    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
+    let (ps, pc): (i32, u8) = rgs_draw_player_inv(dark, st.grid.meta, st.player_inv, px + 8.0f32, py + 54.0f32, mut ui_st)
     if ps >= 0i32 { rgs_set_action(mut act, RsGuiSdkActionKind.PlayerSlotClick, ps, 0u64, 0i64, pc, 0u8) }
 }
 

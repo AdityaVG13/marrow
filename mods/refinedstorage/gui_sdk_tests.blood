@@ -1122,3 +1122,129 @@ test "rs_hud_hidden_gui_sdk_acm_click_and_nan_guards" {
     rgst_assert_nonzero_and_sharp(tiny, "grid_panel")
     assert std.f32.is_finite(ui_st.last_panel_rect.x) && std.f32.is_finite(ui_st.last_panel_rect.y)
 }
+
+priv fn rgst_find_item_draw(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    slot_id: str,
+) -> Option<marrow.ItemView> {
+    std.sync.Shared.with_mutex<marrow.SimState, Option<marrow.ItemView>>(sim, |mut s: marrow.SimState| -> Option<marrow.ItemView> {
+        let i: u64 = 0u64
+        while i < s.item_draws.len() {
+            if s.item_draws[i].id == slot_id {
+                return .Some(marrow.item_view_clone(s.item_draws[i].stack))
+            }
+            i += 1u64
+        }
+        Option<marrow.ItemView>.None
+    })
+}
+
+test "rs_gui_sdk_unfolds_canonical_item_view_keys_and_preserves_player_hotbar_slots" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let st: RsLiveState = RsLiveState.new()
+    let ui_st: RsGuiSdkUiState = RsGuiSdkUiState.new()
+    st.active_screen = RsActiveScreen.Grid
+    st.grid_kind = RsGridKind.Crafting
+    st.grid_visible_rows = 4u32
+
+    // RS2 blocks and pure items whose xxh64 top nibble is >= 8 (folded to id28 by Inventory.set):
+    // crafting_grid (0xf...), wireless_grid (0x8..., ID 158 > 157), wrench (0xd...).
+    let cgrid_ck: content.CanonicalKey = rs_canonical_block_item_key(RS_CRAFTING_GRID, RS_COLOR_DEFAULT_NETWORK)
+    let wgrid_ck: content.CanonicalKey = rs_canonical_item_key(RS_WIRELESS_GRID)
+    let wrench_ck: content.CanonicalKey = rs_canonical_item_key(RS_WRENCH)
+    let grid_ck: content.CanonicalKey = rs_canonical_block_item_key(RS_GRID, RS_COLOR_DEFAULT_NETWORK)
+    assert (cgrid_ck.id_hash >> 60u64) >= 8u64
+    assert (wgrid_ck.id_hash >> 60u64) >= 8u64
+    assert (wrench_ck.id_hash >> 60u64) >= 8u64
+    assert (grid_ck.id_hash >> 60u64) == 1u64
+
+    let cgrid_folded: resource.ResourceKey = rs_canonical_to_resource_key(cgrid_ck, 0u32)
+    let cgrid_meta_folded: resource.ResourceKey = rs_canonical_to_resource_key(cgrid_ck, 42u32)
+    let wgrid_folded: resource.ResourceKey = rs_canonical_to_resource_key(wgrid_ck, 0u32)
+    let wrench_folded: resource.ResourceKey = rs_canonical_to_resource_key(wrench_ck, 0u32)
+
+    // Direct rs_gui_sdk_item_view expands folded RS2 block/item keys to full 64-bit xxh64
+    // while keeping explicit metadata and synthetic test keys intact.
+    let iv_cg: marrow.ItemView = rs_gui_sdk_item_view(cgrid_meta_folded.bits, "", 42u32, 1i64, false)
+    assert iv_cg.id == "refinedstorage:crafting_grid"
+    assert iv_cg.key == cgrid_ck.id_hash
+    assert iv_cg.nbt_hash == 42u64
+    assert iv_cg.glint
+    assert !iv_cg.is_fluid
+
+    let iv_wg: marrow.ItemView = rs_gui_sdk_item_view(wgrid_folded.bits, "", 0u32, 1i64, false)
+    assert iv_wg.id == "refinedstorage:wireless_grid"
+    assert iv_wg.key == wgrid_ck.id_hash
+
+    let iv_wr: marrow.ItemView = rs_gui_sdk_item_view(wrench_folded.bits, "", 0u32, 1i64, false)
+    assert iv_wr.id == "refinedstorage:wrench"
+    assert iv_wr.key == wrench_ck.id_hash
+
+    // Unrelated synthetic key with explicit canonical_id must stay untouched.
+    let synth_key: resource.ResourceKey = rgst_ikey(901u32)
+    let iv_synth: marrow.ItemView = rs_gui_sdk_item_view(synth_key.bits, "minecraft:diamond_pickaxe", 0u32, 1i64, false)
+    assert iv_synth.key == synth_key.bits
+    assert iv_synth.id == "minecraft:diamond_pickaxe"
+
+    // Non-RS2 folded keys unfold to full 64-bit xxh64 when indexed in st.grid.meta.
+    let head_ck: content.CanonicalKey = content.CanonicalKey.item("enderio", "enderman_head")
+    let trap_ck: content.CanonicalKey = content.CanonicalKey.item("minecraft", "spruce_trapdoor")
+    let dis_ck: content.CanonicalKey = content.CanonicalKey.item("mekanism", "atomic_disassembler")
+    let log_ck: content.CanonicalKey = content.CanonicalKey.item("minecraft", "oak_log")
+    assert (head_ck.id_hash >> 60u64) >= 8u64
+    assert (trap_ck.id_hash >> 60u64) >= 8u64
+    assert (dis_ck.id_hash >> 60u64) == 1u64
+    let empty_tags: [str; 0] = []
+    let _: u32 = RsGridMetaTable.upsert(mut st.grid.meta, head_ck, "enderio:enderman_head", "Enderman Head", "enderio", empty_tags, "")
+    let _: u32 = RsGridMetaTable.upsert(mut st.grid.meta, trap_ck, "minecraft:spruce_trapdoor", "Spruce Trapdoor", "minecraft", empty_tags, "")
+
+    // Populate hotbar slots 27..=35 (MC hotbar 0..=8):
+    // 27 (hotbar 0): folded enderman_head (in grid.meta)
+    // 28 (hotbar 1): raw atomic_disassembler (top nibble 1, must NOT become is_fluid)
+    // 29 (hotbar 2): raw oak_log x4
+    // 31 (hotbar 4): raw refinedstorage:grid (top nibble 1, exact hash match clears bogus nbt_hash/glint/is_fluid)
+    // 32 (hotbar 5): folded refinedstorage:crafting_grid (NOT in grid.meta, resolved via RS defs)
+    // 33 (hotbar 6): folded refinedstorage:wireless_grid (ID 158, NOT in grid.meta)
+    // 35 (hotbar 8): folded spruce_trapdoor (in grid.meta)
+    resource.Inventory.set(mut st.player_inv, 27u64, resource.stack_new(rs_canonical_to_resource_key(head_ck, 0u32), 1i64))
+    resource.Inventory.set(mut st.player_inv, 28u64, resource.stack_new(resource.key_from_bits(dis_ck.id_hash), 1i64))
+    resource.Inventory.set(mut st.player_inv, 29u64, resource.stack_new(resource.key_from_bits(log_ck.id_hash), 4i64))
+    resource.Inventory.set(mut st.player_inv, 31u64, resource.stack_new(resource.key_from_bits(grid_ck.id_hash), 1i64))
+    resource.Inventory.set(mut st.player_inv, 32u64, resource.stack_new(cgrid_folded, 1i64))
+    resource.Inventory.set(mut st.player_inv, 33u64, resource.stack_new(wgrid_folded, 1i64))
+    resource.Inventory.set(mut st.player_inv, 35u64, resource.stack_new(rs_canonical_to_resource_key(trap_ck, 0u32), 1i64))
+
+    rgst_clear_frame(sim)
+    provide { marrow.SimHostV2(sim) } {
+        let act: RsGuiSdkAction = rs_gui_sdk_render(st, mut ui_st)
+        assert rs_gui_sdk_action_rendered(act)
+    }
+
+    let .Some(s27) = rgst_find_item_draw(sim, "inv_27") else { assert false; return }
+    assert s27.id == "enderio:enderman_head" && s27.key == head_ck.id_hash && s27.count == 1u32 && !s27.is_fluid
+
+    let .Some(s28) = rgst_find_item_draw(sim, "inv_28") else { assert false; return }
+    assert s28.key == dis_ck.id_hash && s28.count == 1u32 && !s28.is_fluid
+
+    let .Some(s29) = rgst_find_item_draw(sim, "inv_29") else { assert false; return }
+    assert s29.key == log_ck.id_hash && s29.count == 4u32 && s29.count_i64 == 4i64 && !s29.is_fluid
+
+    let .Some(s31) = rgst_find_item_draw(sim, "inv_31") else { assert false; return }
+    assert s31.id == "refinedstorage:grid" && s31.key == grid_ck.id_hash && s31.nbt_hash == 0u64 && !s31.glint && !s31.is_fluid
+
+    let .Some(s32) = rgst_find_item_draw(sim, "inv_32") else { assert false; return }
+    assert s32.id == "refinedstorage:crafting_grid" && s32.key == cgrid_ck.id_hash && s32.count == 1u32 && !s32.is_fluid
+
+    let .Some(s33) = rgst_find_item_draw(sim, "inv_33") else { assert false; return }
+    assert s33.id == "refinedstorage:wireless_grid" && s33.key == wgrid_ck.id_hash && s33.count == 1u32 && !s33.is_fluid
+
+    let .Some(s35) = rgst_find_item_draw(sim, "inv_35") else { assert false; return }
+    assert s35.id == "minecraft:spruce_trapdoor" && s35.key == trap_ck.id_hash && s35.count == 1u32 && !s35.is_fluid
+
+    // Stored Crafting Grid panel stays on default UiLayer.Base (never pushed to Popover/Tooltip).
+    let on_base: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        s.current_layer == marrow.UiLayer.Base
+    })
+    assert on_base
+}
