@@ -2710,7 +2710,7 @@ priv fn pl_build_three_source_geom_zip(include_final: bool) -> Vec<u8> {
     w.finish()
 }
 
-test "geometry stage fallback chain, 10-to-3 program deduplication, metadata, and alphaTest injection" {
+test "geometry stage fallback chain, layout-aware 10-to-6 program deduplication, metadata, and alphaTest injection" {
     let raw: Vec<u8> = pl_build_three_source_geom_zip(false)
     let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
     let cp: CompiledZipPack = match compile_zip_pack("ThreeGeom", "shaderpacks/ThreeGeom.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
@@ -2760,8 +2760,11 @@ test "geometry stage fallback chain, 10-to-3 program deduplication, metadata, an
     provide { gl_api.MockGlDispatch(s) } {
         assert PassGraphRuntime.init(mut rt, cp, 640u32, 360u32) is .Ok(_)
         assert rt.passes.len() == 10u64
-        // 10 stages mapping to 3 source files -> exactly 3 compile_program calls!
-        assert pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgram) == 3u64
+        // 10 stages mapping to 3 source files across distinct GbufferVertexLayout keys:
+        // shadow (Block) shares with shadow_solid/shadow_cutout; shadow_entities (NewEntity) is distinct;
+        // gbuffers_terrain (Block) shares with cutout/cutout_mip; gbuffers_block (NewEntity) is distinct;
+        // gbuffers_basic (SkyBasic) and gbuffers_line (Lines) are distinct -> 6 unique programs.
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.CompileProgram) == 6u64
         assert rt.gbuffer_ready
         assert (rt.gbuffer_flags & PR_FLAG_GBUFFER_READY) != 0u8
         assert (rt.gbuffer_flags & PR_FLAG_SHADOW_READY) != 0u8
@@ -2784,26 +2787,32 @@ test "geometry stage fallback chain, 10-to-3 program deduplication, metadata, an
         assert rt.stage_programs[glsl.STAGE_ID_SHADOW_SOLID.to_u64()] == prog_shadow
         assert rt.stage_programs[glsl.STAGE_ID_SHADOW_CUTOUT.to_u64()] == prog_shadow
         assert rt.stage_programs[glsl.STAGE_ID_SHADOW_WATER.to_u64()] == prog_shadow
-        assert rt.stage_programs[glsl.STAGE_ID_SHADOW_ENTITIES.to_u64()] == prog_shadow
+        let prog_shadow_ent: u32 = rt.stage_programs[glsl.STAGE_ID_SHADOW_ENTITIES.to_u64()]
+        let prog_block: u32 = rt.stage_programs[glsl.STAGE_ID_GBUFFERS_BLOCK.to_u64()]
+        let prog_line: u32 = pr_resolve_stage_program(rt, "gbuffers_line")
+        assert prog_shadow_ent != 0u32 && prog_shadow_ent != prog_shadow
+        assert prog_block != 0u32 && prog_block != prog_terrain
+        assert prog_line != 0u32 && prog_line != prog_basic
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_SKYBASIC.to_u64()] == prog_basic
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TEXTURED.to_u64()] == prog_basic
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_TEXTURED_LIT.to_u64()] == prog_basic
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_ARMOR_GLINT.to_u64()] == prog_basic
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_DAMAGEDBLOCK.to_u64()] == prog_terrain
-        assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_BLOCK.to_u64()] == prog_terrain
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_WATER.to_u64()] == prog_terrain
         assert rt.stage_programs[glsl.STAGE_ID_GBUFFERS_HAND_WATER.to_u64()] == prog_terrain
         assert pr_resolve_stage_program(rt, "gbuffers_terrain_cutout_mip") == prog_terrain
-        assert pr_resolve_stage_program(rt, "gbuffers_line") == prog_basic
+        assert rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] != 0u32
+        assert rt.stage_fbos[glsl.STAGE_ID_SHADOW.to_u64()] == rt.shadow_fbo
 
-        // Destroy deletes all 3 unique programs exactly once (zero double-delete, zero leaks).
+        // Destroy deletes all 6 unique programs exactly once (zero double-delete, zero leaks).
         PassGraphRuntime.destroy(mut rt)
-        assert pl_count_gl_calls(s, gl_api.GlCallTag.DeleteProgram) == 3u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DeleteProgram) == 6u64
         assert !rt.gbuffer_ready && rt.gbuffer_fbo == 0u32 && rt.depthtex1 == 0u32
+        assert rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()] == 0u32
         assert rt.gbuffers_enabled
         // Repeated destroy is a safe no-op.
         PassGraphRuntime.destroy(mut rt)
-        assert pl_count_gl_calls(s, gl_api.GlCallTag.DeleteProgram) == 3u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DeleteProgram) == 6u64
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
@@ -3243,6 +3252,341 @@ test "apply_host_zip_config defers to legacy_on_world_post and zip path ignores 
 
         destroy(mut v2.bs)
         shutdown_v2(mut v2)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "PassGraphRuntime initializes tex_matrices[1] to vanilla lightmap and preserves overrides" {
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    let lm: math.M4 = pr_vanilla_lightmap_texture_matrix()
+    bs_t_assert_m4_near(rt.tex_matrices[1u64], lm, 1.0e-7f32)
+    assert std.f32.abs(lm.m[0u64] - (1.0f32 / 256.0f32)) < 1.0e-7f32
+    assert std.f32.abs(lm.m[5u64] - (1.0f32 / 256.0f32)) < 1.0e-7f32
+    assert lm.m[10u64] == 1.0f32 && lm.m[15u64] == 1.0f32
+    assert std.f32.abs(lm.m[12u64] - (1.0f32 / 32.0f32)) < 1.0e-7f32
+    assert std.f32.abs(lm.m[13u64] - (1.0f32 / 32.0f32)) < 1.0e-7f32
+    // Verify exact texel centers for [0, 240] lightmap coordinates.
+    assert std.f32.abs(0.0f32 * lm.m[0u64] + lm.m[12u64] - 0.03125f32) < 1.0e-7f32
+    assert std.f32.abs(240.0f32 * lm.m[0u64] + lm.m[12u64] - 0.96875f32) < 1.0e-7f32
+    bs_t_assert_m4_identity(rt.tex_matrices[0u64])
+    bs_t_assert_m4_identity(rt.tex_matrices[2u64])
+    bs_t_assert_m4_identity(rt.tex_matrices[7u64])
+
+    let raw: Vec<u8> = pl_build_three_source_geom_zip(true)
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("LmPack", "shaderpacks/LmPack.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let pid: u32 = 1u32
+    while pid <= 128u32 {
+        gl_api.mock_gl_set_uniform_loc(s, pid, "marrow_TextureMatrix", 20i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "modelViewMatrix", 31i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "projectionMatrix", 32i32)
+        pid += 1u32
+    }
+    pr_set_gbuffers_enabled(mut rt, true)
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        // Init preserves default vanilla lightmap matrix at slot 1 and populates modelViewMatrix/projectionMatrix aliases.
+        bs_t_assert_m4_near(rt.tex_matrices[1u64], lm, 1.0e-7f32)
+        let ter_i: u64 = 0u64
+        while ter_i < rt.passes.len() && rt.passes[ter_i].stage != "gbuffers_terrain" {
+            ter_i += 1u64
+        }
+        assert ter_i < rt.passes.len()
+        assert rt.passes[ter_i].uniform_locs.loc_model_view_matrix == 31i32
+        assert rt.passes[ter_i].uniform_locs.loc_projection_matrix == 32i32
+
+        let sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf.gbuffer_model_view = math.m4_translate(math.v3(2.0f32, 3.0f32, 4.0f32))
+        sf.gbuffer_projection = math.m4_perspective(1.1f32, 1.777f32, 0.05f32, 256.0f32)
+        let pkt: [u8; 992] = pl_build_msfu_packet(sf)
+        assert pr_apply_msfu_bytes_gpu(mut rt, pkt)
+        let saw_lm_and_aliases: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            let saw_lm: bool = false
+            let saw_mv: bool = false
+            let saw_proj: bool = false
+            let i: u64 = 0u64
+            while i < ms.uniform_uploads.len() {
+                let up: gl_api.MockUniformUpload = ms.uniform_uploads[i]
+                if up.loc == 20i32 && up.floats.len() == 128u64 {
+                    if std.f32.abs(up.floats[16u64] - (1.0f32 / 256.0f32)) < 1.0e-7f32
+                        && std.f32.abs(up.floats[21u64] - (1.0f32 / 256.0f32)) < 1.0e-7f32
+                        && std.f32.abs(up.floats[28u64] - (1.0f32 / 32.0f32)) < 1.0e-7f32
+                        && std.f32.abs(up.floats[29u64] - (1.0f32 / 32.0f32)) < 1.0e-7f32
+                    {
+                        saw_lm = true
+                    }
+                } else if up.loc == 31i32 && up.floats.len() == 16u64 && std.f32.abs(up.floats[12u64] - 2.0f32) < 1.0e-5f32 {
+                    saw_mv = true
+                } else if up.loc == 32i32 && up.floats.len() == 16u64 && std.f32.abs(up.floats[5u64] - sf.gbuffer_projection.m[5u64]) < 1.0e-5f32 {
+                    saw_proj = true
+                }
+                i += 1u64
+            }
+            saw_lm && saw_mv && saw_proj
+        })
+        assert saw_lm_and_aliases
+
+        // Explicit pr_set_texture_matrices override survives init and upload without reverting to vanilla lightmap.
+        let custom: [math.M4; 8] = [math.m4_identity(); 8]
+        custom[1u64].m[0u64] = 0.5f32
+        custom[1u64].m[12u64] = 0.125f32
+        pr_set_texture_matrices(mut rt, custom)
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        bs_t_assert_m4_near(rt.tex_matrices[1u64], custom[1u64], 1.0e-7f32)
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "bind_stage_pass uploads MSFU before draws, runs prepare pre-gbuffer, snapshots depthtex1, and skips post-draw clear" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let v_id: str = "#version 120\nvoid main() { gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n"
+    let db01: str = pl_block_comment("DRAWBUFFERS:01")
+    let db12: str = pl_block_comment("DRAWBUFFERS:12")
+    let db1: str = pl_block_comment("DRAWBUFFERS:1")
+    let db0: str = pl_block_comment("DRAWBUFFERS:0")
+    pl_add_text(mut w, "shaders/shaders.properties", "colortex2Clear = false\n", true)
+    pl_add_text(mut w, "shaders/shadow.vsh", v_id, false)
+    pl_add_text(mut w, "shaders/shadow.fsh", "#version 120\nvoid main() { gl_FragData[0] = vec4(1.0); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_terrain.vsh", v_id, false)
+    pl_add_text(mut w, "shaders/gbuffers_terrain.fsh", "#version 120\n${db01}\nvoid main() { gl_FragData[0] = vec4(1.0); gl_FragData[1] = vec4(0.5); }\n", false)
+    pl_add_text(mut w, "shaders/gbuffers_water.vsh", v_id, false)
+    pl_add_text(mut w, "shaders/gbuffers_water.fsh", "#version 120\n${db12}\nvoid main() { gl_FragData[0] = vec4(0.2); gl_FragData[1] = vec4(0.3); }\n", false)
+    pl_add_text(mut w, "shaders/prepare.vsh", v_id, false)
+    pl_add_text(mut w, "shaders/prepare.fsh", "#version 120\n${db1}\nvoid main() { gl_FragData[0] = vec4(0.4); }\n", false)
+    pl_add_text(mut w, "shaders/deferred.vsh", v_id, false)
+    pl_add_text(mut w, "shaders/deferred.fsh", "#version 120\nuniform sampler2D colortex1;\nuniform sampler2D colortex2;\nuniform sampler2D depthtex0;\nuniform sampler2D depthtex1;\n${db0}\nvoid main() { gl_FragData[0] = texture2D(colortex1, vec2(0.5)) + texture2D(colortex2, vec2(0.5)); }\n", false)
+    pl_add_text(mut w, "shaders/composite.vsh", v_id, false)
+    pl_add_text(mut w, "shaders/composite.fsh", "#version 120\nuniform sampler2D colortex0;\n${db0}\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)); }\n", false)
+    pl_add_text(mut w, "shaders/final.vsh", v_id, false)
+    pl_add_text(mut w, "shaders/final.fsh", "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.5)); }\n", false)
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("PhasePack", "shaderpacks/PhasePack.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let pid: u32 = 1u32
+    while pid <= 256u32 {
+        gl_api.mock_gl_set_uniform_loc(s, pid, "marrow_ModelViewMatrix", 10i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "modelViewMatrix", 11i32)
+        gl_api.mock_gl_set_uniform_loc(s, pid, "worldTime", 12i32)
+        pid += 1u32
+    }
+
+    // 1. comp_only path remains unchanged: all 4 fullscreen passes (prepare, deferred, composite, final) execute.
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        assert !rt.aux_cleared_once
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor) == 0u64
+        let u0: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        assert PassGraphRuntime.execute_with_targets(mut rt, u0, 1u32, 100u32, 101u32, false)
+        assert rt.last_passes_executed == 4u32
+        assert rt.aux_cleared_once
+        PassGraphRuntime.destroy(mut rt)
+
+        // 2. gbuf path: init runs one-time initial clear (including colortex2Clear = false) + depth clear.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.call_log.clear() })
+        pr_set_gbuffers_enabled(mut rt, true)
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        assert rt.aux_cleared_once
+        // 1 shadowtex0 clear + 2 scene depth clears (depthtex0, depthtex1).
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 3u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor) >= 3u64
+        let fbo_ter: u32 = rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()]
+        let fbo_wat: u32 = rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_WATER.to_u64()]
+        assert fbo_ter != 0u32 && fbo_wat != 0u32 && fbo_ter != fbo_wat
+
+        // Stage MSFU without GL upload (simulating bs_apply_msfu_config_hex via c_set_config).
+        let sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        sf.world_time = 9000i32
+        sf.gbuffer_model_view = math.m4_translate(math.v3(5.0f32, 6.0f32, 7.0f32))
+        sf.gbuffer_projection = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+        assert pr_apply_msfu_bytes(mut rt, pl_build_msfu_packet(sf))
+        assert !rt.msfu_geom_uploaded
+
+        // Binding shadow uploads MSFU (including dual marrow_ModelViewMatrix + modelViewMatrix alias) before shadow draws,
+        // without running prepare or clearing color/depth yet.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.call_log.clear()
+            ms.uniform_uploads.clear()
+        })
+        assert PassGraphRuntime.bind_stage_pass(rt, "shadow")
+        PassGraphRuntime.mark_shadow_bound(mut rt)
+        assert rt.msfu_geom_uploaded
+        let sh_mat4: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.UniformMat4fv)
+        assert sh_mat4 >= 6u64
+        let saw_dual: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            let saw10: bool = false
+            let saw11: bool = false
+            let ui: u64 = 0u64
+            while ui < ms.uniform_uploads.len() {
+                if ms.uniform_uploads[ui].loc == 10i32 { saw10 = true }
+                if ms.uniform_uploads[ui].loc == 11i32 { saw11 = true }
+                ui += 1u64
+            }
+            saw10 && saw11
+        })
+        assert saw_dual
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) == 0u64
+
+        // Binding gbuffers_terrain does NOT duplicate MSFU upload, clears depth/color (skipping colortex2Clear=false),
+        // runs prepare (1 fullscreen draw), and leaves gbuffers_terrain FBO bound.
+        let cc_before_ter: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor)
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_terrain")
+        PassGraphRuntime.mark_gbuffers_bound(mut rt)
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.UniformMat4fv) == sh_mat4
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 2u64
+        let cc_ter: u64 = pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor) - cc_before_ter
+        assert cc_ter >= 2u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) == 0u64
+        let bound_after_ter: u32 = std.sync.Shared.with_mutex<gl_api.MockGlState, u32>(s, |mut ms: gl_api.MockGlState| -> u32 { ms.bound_fbo })
+        assert bound_after_ter == fbo_ter
+
+        // Entering gbuffers_water copies depthtex0 -> depthtex1 once, does not re-run prepare, and binds water's MRT FBO.
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_water")
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) == 1u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        let bound_after_wat: u32 = std.sync.Shared.with_mutex<gl_api.MockGlState, u32>(s, |mut ms: gl_api.MockGlState| -> u32 { ms.bound_fbo })
+        assert bound_after_wat == fbo_wat
+        // Second translucent bind in the same frame does not copy depthtex1 again.
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_hand_water")
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) == 1u64
+
+        // execute_with_targets (geom_done = true) skips prepare (runs deferred + composite + final = 3),
+        // skips ClearColor/ClearDepth (never wipes post-draw outputs), and skips redundant geometry mat4 upload.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.call_log.clear() })
+        assert PassGraphRuntime.execute_with_targets(mut rt, u0, 1u32, 0u32, 0u32, true)
+        assert rt.last_passes_executed == 3u32
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 0u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.UniformMat4fv) == 0u64
+
+        // Frame 2 resets per-frame gate: prepare and depthtex1 snapshot run once again.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.call_log.clear() })
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_terrain")
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.DrawFullscreen) == 1u64
+        assert PassGraphRuntime.bind_stage_pass(rt, "gbuffers_water")
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.BlitDepth) == 1u64
+        assert PassGraphRuntime.execute_with_targets(mut rt, u0, 1u32, 0u32, 0u32, true)
+        assert rt.last_passes_executed == 3u32
+
+        // Resize resets aux_cleared_once and runs initial clear + depth clear again.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.call_log.clear() })
+        assert PassGraphRuntime.init(mut rt, cp, 640u32, 360u32) is .Ok(_)
+        assert rt.aux_cleared_once
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 3u64
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearColor) > cc_ter
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "pr_ensure_gbuffer_targets rebuilds Gbuffers FBOs on live toggle when depthtex0 was absent" {
+    let raw: Vec<u8> = pl_build_three_source_geom_zip(true)
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("ToggleFbo", "shaderpacks/ToggleFbo.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 320u32, 180u32) is .Ok(_)
+        assert rt.pool.depthtex[0u64] == 0u32
+        let old_ter_fbo: u32 = rt.resolved_stage_fbos[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()]
+        let old_bas_fbo: u32 = rt.resolved_stage_fbos[glsl.STAGE_ID_GBUFFERS_BASIC.to_u64()]
+        assert old_ter_fbo != 0u32 && old_bas_fbo != 0u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| { ms.call_log.clear() })
+        pr_set_gbuffers_enabled(mut rt, true)
+        assert pr_ensure_gbuffer_targets(mut rt)
+        assert rt.pool.depthtex[0u64] != 0u32 && rt.pool.depthtex[1u64] != 0u32
+        let new_ter_fbo: u32 = rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_TERRAIN.to_u64()]
+        let new_bas_fbo: u32 = rt.stage_fbos[glsl.STAGE_ID_GBUFFERS_BASIC.to_u64()]
+        assert new_ter_fbo != 0u32 && new_ter_fbo != old_ter_fbo
+        assert new_bas_fbo != 0u32 && new_bas_fbo != old_bas_fbo
+        assert rt.gbuffer_fbo == new_ter_fbo
+        assert rt.aux_cleared_once
+        assert pl_count_gl_calls(s, gl_api.GlCallTag.ClearDepth) == 2u64
+        let want_d0: u32 = rt.pool.depthtex[0u64]
+        let fbo_depth_ok: bool = std.sync.Shared.with_mutex<gl_api.MockGlState, bool>(s, |mut ms: gl_api.MockGlState| -> bool {
+            let old_no_d: bool = false
+            let new_has_d: bool = false
+            let fi: u64 = 0u64
+            while fi < ms.mrt_fbos.len() {
+                if ms.mrt_fbos[fi].fbo == old_ter_fbo && ms.mrt_fbos[fi].depth_tex == 0u32 { old_no_d = true }
+                if ms.mrt_fbos[fi].fbo == new_ter_fbo && ms.mrt_fbos[fi].depth_tex == want_d0 { new_has_d = true }
+                fi += 1u64
+            }
+            old_no_d && new_has_d
+        })
+        assert fbo_depth_ok
+        PassGraphRuntime.destroy(mut rt)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "unpopulated identity MSFU does not clobber valid HostFrame matrices, worldTime, or eyeBrightness" {
+    let raw: Vec<u8> = pl_build_three_source_geom_zip(true)
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack("IdMsfu", "shaderpacks/IdMsfu.zip", raw.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return },
+    }
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    let rt: PassGraphRuntime = PassGraphRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    provide { gl_api.MockGlDispatch(s) } {
+        assert PassGraphRuntime.init(mut rt, cp, 640u32, 360u32) is .Ok(_)
+        // Identity MSFU arriving before any valid perspective HostFrame skips immediate GPU upload.
+        let id_sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+        id_sf.gbuffer_model_view = math.m4_identity()
+        id_sf.gbuffer_projection = math.m4_identity()
+        id_sf.world_time = 0i32
+        id_sf.eye_brightness = [0i32, 0i32]
+        id_sf.eye_brightness_smooth = [0i32, 0i32]
+        id_sf.dimension_id = 1i32
+        let id_pkt: [u8; 992] = pl_build_msfu_packet(id_sf)
+        assert pr_apply_msfu_bytes_gpu(mut rt, id_pkt)
+        assert rt.msfu_pending && !rt.msfu_geom_uploaded && rt.dimension_id == 1i32
+
+        let host_u: gpu.IrisUniformBlock = gpu.IrisUniformBlock.defaults()
+        host_u.gbuffer_model_view = math.m4_translate(math.v3(10.0f32, 20.0f32, 30.0f32))
+        host_u.gbuffer_model_view_inverse = math.m4_invert(host_u.gbuffer_model_view)
+        host_u.gbuffer_projection = math.m4_perspective(1.22f32, 1.777f32, 0.05f32, 256.0f32)
+        host_u.gbuffer_projection_inverse = math.m4_invert(host_u.gbuffer_projection)
+        host_u.world_time = 6000i32
+        host_u.eye_brightness = [16i32, 240i32]
+        host_u.eye_brightness_smooth = [16i32, 240i32]
+        assert PassGraphRuntime.execute_with_targets(mut rt, host_u, 0u32, 0u32, 0u32, false)
+        let ubo: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(got) = gpu.unpack_iris_uniforms_std140(ubo.view_of()) else { assert false; return }
+        bs_t_assert_m4_near(got.gbuffer_model_view, host_u.gbuffer_model_view, 1.0e-5f32)
+        bs_t_assert_m4_near(got.gbuffer_projection, host_u.gbuffer_projection, 1.0e-5f32)
+        assert got.world_time == 6000i32
+        assert got.eye_brightness[0] == 16i32 && got.eye_brightness[1] == 240i32
+        assert rt.dimension_id == 1i32
+
+        // On frame 2, pr_apply_msfu_bytes_gpu merges the cached valid HostFrame over the identity MSFU.
+        assert pr_apply_msfu_bytes_gpu(mut rt, id_pkt)
+        assert rt.msfu_geom_uploaded
+        let ubo2: Vec<u8> = gl_api.mock_gl_read_buffer(s, rt.pool.iris_ubo, 0u64, gpu.IRIS_UBO_BYTES)
+        let .Some(got2) = gpu.unpack_iris_uniforms_std140(ubo2.view_of()) else { assert false; return }
+        bs_t_assert_m4_near(got2.gbuffer_projection, host_u.gbuffer_projection, 1.0e-5f32)
+        assert got2.world_time == 6000i32
+        PassGraphRuntime.destroy(mut rt)
     }
     assert gl_api.mock_gl_is_clean(s)
 }

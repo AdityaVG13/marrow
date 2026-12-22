@@ -614,7 +614,10 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
         || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
     if ubo_mv_invalid && !hf_mv_set {
         math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
-    } else if (has_mv && need_mv_inv) || (ubo_mv_inv_invalid && !hf_mv_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV)) {
+    } else if (has_mv && need_mv_inv)
+        || (hf_mv_set && !hf_mv_inv_set)
+        || (ubo_mv_inv_invalid && !hf_mv_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV))
+    {
         let mv_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
         math.m4_write_le(pr_sanitize_m4(math.m4_invert(mv_m)), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
     }
@@ -2244,7 +2247,9 @@ pub fn legacy_on_world_post(
             st.pending_gbuffer_sync = false
         }
         if bs_has_pending_msfu(st) {
-            let _: bool = pr_apply_msfu_bytes(mut st.pass_rt, st.pending_msfu_bytes)
+            if !st.pass_rt.msfu_pending {
+                let _: bool = pr_apply_msfu_bytes(mut st.pass_rt, st.pending_msfu_bytes)
+            }
             st.has_pending_msfu = false
         }
         let uniforms: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame_bytes, st.pass_rt.view_w, st.pass_rt.view_h)
@@ -3820,6 +3825,21 @@ pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
     out
 }
 
+priv fn bs_decode_msfu_hex(hex: str, mut out: [u8; 992]) -> bool {
+    let raw: [u8] = hex
+    if raw.len() != gpu.MSFU_TOTAL_BYTES * 2u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < gpu.MSFU_TOTAL_BYTES {
+        let .Some(hi) = std.enc.hex_nibble(raw[i * 2u64]) else { return false }
+        let .Some(lo) = std.enc.hex_nibble(raw[i * 2u64 + 1u64]) else { return false }
+        out[i] = (hi << 4u8) | lo
+        i += 1u64
+    }
+    true
+}
+
 /// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 shader-frame uniform packet
 /// (`1,984` hexadecimal ASCII characters), stages it onto `st.pass_rt` via
 /// `pr_apply_msfu_bytes`, and retains the decoded bytes on `st` so `legacy_on_world_post`
@@ -3828,19 +3848,29 @@ pub fn bs_export_shader_state_wire(st: BloodstreamState) -> [u8; 124] {
 /// wrong length, contains a non-hex byte, or fails `gpu.parse_msfu_uniforms`
 /// header/payload validation. Performs zero heap allocations.
 pub fn bs_apply_msfu_config_hex(mut st: BloodstreamState, hex: str) -> bool {
-    let raw: [u8] = hex
-    if raw.len() != gpu.MSFU_TOTAL_BYTES * 2u64 {
+    let decoded: [u8; 992] = [0u8; 992]
+    if !bs_decode_msfu_hex(hex, mut decoded) {
         return false
     }
-    let decoded: [u8; 992] = [0u8; 992]
-    let i: u64 = 0u64
-    while i < gpu.MSFU_TOTAL_BYTES {
-        let .Some(hi) = std.enc.hex_nibble(raw[i * 2u64]) else { return false }
-        let .Some(lo) = std.enc.hex_nibble(raw[i * 2u64 + 1u64]) else { return false }
-        decoded[i] = (hi << 4u8) | lo
-        i += 1u64
-    }
     if !pr_apply_msfu_bytes(mut st.pass_rt, decoded) {
+        return false
+    }
+    st.pending_msfu_bytes = decoded
+    st.has_pending_msfu = true
+    true
+}
+
+/// Decodes and validates a hex-encoded `992`-byte `MSFU` v1 packet, stages it via
+/// `pr_apply_msfu_bytes_gpu` (uploading immediately to UBOs and active geometry
+/// programs when `st.pass_rt` and `GlDispatch` are ready), and retains the bytes
+/// on `st` for replay across init or resize. Returns `false` without mutating `st`
+/// on invalid input. Performs zero heap allocations.
+pub fn bs_apply_msfu_config_hex_gpu(mut st: BloodstreamState, hex: str) -> bool needs { gl_api.GlDispatch } {
+    let decoded: [u8; 992] = [0u8; 992]
+    if !bs_decode_msfu_hex(hex, mut decoded) {
+        return false
+    }
+    if !pr_apply_msfu_bytes_gpu(mut st.pass_rt, decoded) {
         return false
     }
     st.pending_msfu_bytes = decoded
@@ -4036,6 +4066,9 @@ pub fn resize_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2 } 
     let w: u32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { math.clamp_f32(std.f32.floor(vp.0), 0.0f32, 4_294_967_040.0f32).to_u32() } else { 0u32 }
     let h: u32 = if std.f32.is_finite(vp.1) && vp.1 > 0.0f32 { math.clamp_f32(std.f32.floor(vp.1), 0.0f32, 4_294_967_040.0f32).to_u32() } else { 0u32 }
     if w != st.last_view_w || h != st.last_view_h {
+        if st.last_view_w != 0u32 || st.last_view_h != 0u32 {
+            pr_reset_aux_cleared(mut st.bs.pass_rt)
+        }
         st.last_view_w = w
         st.last_view_h = h
         st.bs.has_valid_trans_prev = false
@@ -4089,6 +4122,7 @@ pub fn world_post_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core } {
     }
     st.bs.pass_rt.host_gbuffers_bound = false
     st.bs.pass_rt.host_shadow_bound = false
+    pr_reset_gate_per_frame(st.bs.pass_rt.stage_gate_handle)
     st.world_posts
 }
 

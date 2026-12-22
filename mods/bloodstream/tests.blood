@@ -3786,3 +3786,99 @@ test "build_iris_uniforms_from_frame requires valid host forwards before accepti
     bs_t_assert_m4_near(u4.gbuffer_projection, proj, 1.0e-5f32)
     bs_t_assert_m4_near(u4.gbuffer_projection_inverse, proj_inv, 1.0e-4f32)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_apply_msfu_config_hex_gpu(mut st: BloodstreamState, hex: str) -> bool needs { gl_api.GlDispatch } {
+    bs_apply_msfu_config_hex_gpu(mut st, hex)
+}
+
+test "pack_ubo rebuilds small-scale host model-view inverse matching build_iris_uniforms_from_frame" {
+    let st: BloodstreamState = BloodstreamState.new()
+    let ident: math.M4 = math.m4_identity()
+    let proj: math.M4 = math.m4_perspective(70.0f32 * math.DEG_TO_RAD, 16.0f32 / 9.0f32, 0.05f32, 512.0f32)
+    let small_mv: math.M4 = math.m4_scale(math.v3(0.125f32, 0.125f32, 0.125f32))
+    let want_inv: math.M4 = math.m4_scale(math.v3(8.0f32, 8.0f32, 8.0f32))
+
+    // 3x3 energy is 0.375 (< 0.5), HF_GBUFFER_MV_INV is zero, raw UBO inverse is identity.
+    let f1: [u8; 4096] = [0u8; 4096]
+    wire.put_i64_le(mut f1, wire.HF_WORLD_TIME_TICKS, 6000i64)
+    math.m4_write_le(ident, mut f1, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV)
+    math.m4_write_le(ident, mut f1, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV_INV)
+    math.m4_write_le(small_mv, mut f1, wire.HF_GBUFFER_MV)
+    math.m4_write_le(proj, mut f1, wire.HF_GBUFFER_PROJ)
+    pack_ubo(mut st, f1)
+    let iris1: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(f1, 1280u32, 720u32)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV), small_mv, 1.0e-6f32)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV_INV), want_inv, 1.0e-4f32)
+    bs_t_assert_m4_near(iris1.gbuffer_model_view_inverse, want_inv, 1.0e-4f32)
+    // Sun visibility still requires mat3_energy > 0.5.
+    assert wire.get_f32_le(st.ubo_buf, wire.UBO_SUN_SCREEN + 8u64) == 0.0f32
+
+    // Singular small-scale MV without inverse produces identity on both paths.
+    let sing_mv: math.M4 = math.m4_scale(math.v3(0.125f32, 0.0f32, 0.0f32))
+    math.m4_write_le(sing_mv, mut f1, wire.HF_GBUFFER_MV)
+    pack_ubo(mut st, f1)
+    let iris2: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(f1, 1280u32, 720u32)
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV_INV))
+    bs_t_assert_m4_identity(iris2.gbuffer_model_view_inverse)
+
+    // Explicit valid HF_GBUFFER_MV_INV is preserved on both paths.
+    let explicit_inv: math.M4 = math.m4_translate(math.v3(1.0f32, 2.0f32, 3.0f32))
+    math.m4_write_le(small_mv, mut f1, wire.HF_GBUFFER_MV)
+    math.m4_write_le(explicit_inv, mut f1, wire.HF_GBUFFER_MV_INV)
+    pack_ubo(mut st, f1)
+    let iris3: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(f1, 1280u32, 720u32)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV_INV), explicit_inv, 1.0e-5f32)
+    bs_t_assert_m4_near(iris3.gbuffer_model_view_inverse, explicit_inv, 1.0e-5f32)
+}
+
+test "bs_apply_msfu_config_hex_gpu uploads immediately when ready and stages safely when unready" {
+    let raw_zip: Vec<u8> = bs_t_make_geom_zip(false)
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let st: BloodstreamState = BloodstreamState.new()
+    pr_set_gbuffers_enabled(mut st.pass_rt, true)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 320i32
+    g.height = 180i32
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 320i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 180i32)
+
+    let sf: gpu.StdUniformFrame = gpu.StdUniformFrame.defaults()
+    sf.gbuffer_model_view = math.m4_translate(math.v3(3.0f32, 4.0f32, 5.0f32))
+    sf.gbuffer_projection = math.m4_perspective(1.2f32, 1.777f32, 0.05f32, 256.0f32)
+    sf.dimension_id = -1i32
+    let pkt: [u8; 992] = [0u8; 992]
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_MAGIC, gpu.MSFU_MAGIC)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_VERSION, gpu.MSFU_VERSION)
+    wire.put_u16_le(mut pkt, gpu.MSFU_OFF_FIELD_COUNT, gpu.MSFU_FIELD_COUNT)
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_TOTAL_BYTES, gpu.MSFU_TOTAL_BYTES.to_u32())
+    wire.put_u32_le(mut pkt, gpu.MSFU_OFF_FLAGS, gpu.MSFU_FLAG_HAS_PREVIOUS)
+    assert gpu.pack_std_uniform_frame_std140(sf, mut pkt[gpu.MSFU_OFF_STD_UBO..gpu.MSFU_OFF_EXT_BASE])
+    wire.put_i32_le(mut pkt, gpu.MSFU_OFF_EXT_DIMENSION_ID, -1i32)
+    let hex_pkt: str = std.enc.hex_str(pkt)
+
+    provide { gl_api.MockGlDispatch(mock), std.sys.MemFs() } {
+        let opts: ShaderPackOptions = ShaderPackOptions.new()
+        assert activate_zip_pack_gpu(mut st, "MsfuGpu", "shaderpacks/MsfuGpu.zip", raw_zip.view_of(), 0i32, opts, CoreUpgradeConfig.default_330(), 320u32, 180u32) is .Ok(_)
+        assert st.pass_rt.gbuffer_ready
+        assert !zero_alloc_apply_msfu_config_hex_gpu(mut st, "bad")
+        assert !bs_has_pending_msfu(st)
+
+        // When GlDispatch is not ready, stages without uploading.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(mock, |mut ms: gl_api.MockGlState| { ms.is_ready = false })
+        assert zero_alloc_apply_msfu_config_hex_gpu(mut st, hex_pkt)
+        assert bs_has_pending_msfu(st) && st.pass_rt.msfu_pending && !st.pass_rt.msfu_geom_uploaded
+
+        // When GlDispatch is ready, uploads immediately before geometry draws.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(mock, |mut ms: gl_api.MockGlState| { ms.is_ready = true })
+        assert zero_alloc_apply_msfu_config_hex_gpu(mut st, hex_pkt)
+        assert st.pass_rt.msfu_pending && st.pass_rt.msfu_geom_uploaded && st.pass_rt.dimension_id == -1i32
+
+        let _: u64 = legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert !bs_has_pending_msfu(st) && !st.pass_rt.msfu_pending && !st.pass_rt.msfu_geom_uploaded
+        destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+}
