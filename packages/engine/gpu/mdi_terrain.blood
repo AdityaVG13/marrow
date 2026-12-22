@@ -1,18 +1,26 @@
 namespace gpu
 
 // OpenGL 4.3+ Multi-Draw Indirect (MDI) terrain submission pipeline with
-// automatic GL 4.1 Core fallback (for example macOS) and triple-buffered
-// `GLsync` fence tracking.
+// OpenGL 3.2/4.1 `glMultiDrawElementsBaseVertex` preparation, automatic
+// GL 4.1 Core array fallback (for example macOS), and true triple-buffered
+// disjoint slot regions with `GLsync` fence tracking.
 //
 // Consumes tightly packed 16-byte little-endian `DrawArraysIndirectCommand`
 // streams matching `perf_terrain.MdiCommand` (`count`, `instance_count`,
-// `first`, `base_instance`) and connects directly to `sys.SysC` Phase-1 GL
-// helpers (`msys_gl_caps_mask`, `msys_gl_create_indirect_buffer`,
-// `msys_gl_update_indirect_buffer`, `msys_gl_multi_draw_arrays_indirect`,
-// `msys_gl_multi_draw_arrays_fallback`, and `msys_gl_fence_*`).
+// `first`, `base_instance`) and allocates `max_cmds * 16 * 3` bytes inside a
+// single `GL_DRAW_INDIRECT_BUFFER` partitioned into 3 disjoint slot slices
+// `[slot * stride_bytes .. (slot + 1) * stride_bytes)`. Call `begin_frame()`
+// once before submitting Solid, Cutout, and Translucent passes (each appended
+// at `slot_cmd_cursor` without overlapping earlier passes), then call
+// `end_frame()` once to insert the slot fence and advance `frame_idx` mod `3`.
 //
-// `msys_gl_create_storage_buffer` is intentionally left unused until
-// persistent `glMapBufferRange` helpers are exposed in `sys.SysC`.
+// Note: `msys_gl_update_indirect_buffer` always uploads at byte offset `0`, so
+// `submit_pass` uploads into `GL_DRAW_INDIRECT_BUFFER` (`0x8F3F`) at the active
+// disjoint slot offset via `msys_gl_update_buffer`. Because `msys_gl_update_buffer`
+// does not restore `GL_DRAW_INDIRECT_BUFFER_BINDING`, the binding remains on
+// `indirect_buf` (vanilla Minecraft never binds `GL_DRAW_INDIRECT_BUFFER`, and
+// `msys_gl_multi_draw_arrays_indirect` preserves whatever was bound before it).
+//
 // Package declares `caps: []`; GPU entry points declare `needs { sys.SysC }`
 // and never call `provide`.
 
@@ -34,24 +42,27 @@ pub const MSYS_GL_CAP_MULTI_DRAW_ARRAYS: u32 = 1u32 << 4u32
 /// Exact byte size of one OpenGL `DrawArraysIndirectCommand` (`4 x u32` little-endian).
 pub const MDI_COMMAND_BYTES: u64 = 16u64
 
-/// Number of triple-buffered fence sync slots tracked by `MdiTerrainPipeline`.
+/// Number of triple-buffered disjoint slot regions and fence slots tracked by `MdiTerrainPipeline`.
 pub const MDI_FRAME_SLOTS: u8 = 3u8
 
-/// Maximum `16`-byte draw commands accepted per `MdiTerrainPipeline` (`256 MiB`).
+/// Maximum `16`-byte draw commands accepted per frame slot (`256 MiB` per slot, `768 MiB` across `3` slots).
 pub const MDI_MAX_COMMANDS: u32 = 16_777_216u32
 
 /// Default fence wait timeout in nanoseconds (`1` second) to bound GPU stall recovery.
 pub const MDI_DEFAULT_FENCE_TIMEOUT_NS: u64 = 1_000_000_000u64
 
 priv const MT_COMMAND_STRIDE_I32: i32 = 16i32
+priv const MT_GL_DRAW_INDIRECT_BUFFER: u32 = 0x8F3Fu32
 
 /// Terrain indirect draw backend chosen from OpenGL capability bits and caller preference.
 @derive(Copy, Eq)
 pub enum MdiBackend {
-    /// Picks `Indirect43` when `MSYS_GL_CAP_MDI` is set, otherwise `MultiDrawFallback41`.
+    /// Picks `Indirect43` when `MSYS_GL_CAP_MDI` is set, else `ElementsBaseVertex32` when supported, else `MultiDrawFallback41`.
     Auto,
-    /// OpenGL 4.3+ `glMultiDrawArraysIndirect` backed by a `GL_DRAW_INDIRECT_BUFFER`.
+    /// OpenGL 4.3+ `glMultiDrawArraysIndirect` backed by a triple-buffered `GL_DRAW_INDIRECT_BUFFER`.
     Indirect43,
+    /// OpenGL 3.2+/4.1 Core `glMultiDrawElementsBaseVertex` (`GL_UNSIGNED_INT` indices) for macOS/legacy Core contexts.
+    ElementsBaseVertex32,
     /// OpenGL 4.1 Core compatible fallback via `msys_gl_multi_draw_arrays_fallback`.
     MultiDrawFallback41,
     /// Disables MDI terrain submission so all draw calls become no-ops returning `0`.
@@ -95,13 +106,15 @@ pub fn MdiPass.from_u32(raw: u32) -> Option<MdiPass> {
 /// Cumulative draw submission counters and active backend recorded by `MdiTerrainPipeline`.
 @derive(Copy, Eq)
 pub struct MdiTerrainStats {
-    /// Total completed non-empty terrain pass submissions (saturating).
+    /// Total completed frames finalized by `end_frame` (or single-pass auto-framed submits, saturating).
     pub frames_drawn: u64,
     /// Total `msys_gl_multi_draw_arrays_indirect` calls that drew at least one command (saturating).
     pub indirect_calls: u64,
+    /// Total `msys_gl_multi_draw_elements_base_vertex` calls that drew at least one command (saturating).
+    pub elements_calls: u64,
     /// Total `msys_gl_multi_draw_arrays_fallback` calls that drew at least one command (saturating).
     pub fallback_calls: u64,
-    /// Total draw commands submitted across both backends (saturating).
+    /// Total draw commands submitted across all backends (saturating).
     pub total_draw_items: u64,
     /// Total prior fence sync objects waited on before reusing a triple-buffer slot (saturating).
     pub fence_waits: u64,
@@ -114,6 +127,7 @@ pub fn MdiTerrainStats.new() -> MdiTerrainStats {
     MdiTerrainStats {
         frames_drawn: 0u64,
         indirect_calls: 0u64,
+        elements_calls: 0u64,
         fallback_calls: 0u64,
         total_draw_items: 0u64,
         fence_waits: 0u64,
@@ -121,8 +135,8 @@ pub fn MdiTerrainStats.new() -> MdiTerrainStats {
     }
 }
 
-/// Stateful OpenGL terrain indirect draw pipeline owning one `GL_DRAW_INDIRECT_BUFFER`
-/// and three triple-buffered `GLsync` fence sync slots.
+/// Stateful OpenGL terrain indirect draw pipeline owning one triple-buffered
+/// `GL_DRAW_INDIRECT_BUFFER` (`max_cmds * 16 * 3` bytes) and three `GLsync` fence slots.
 pub struct MdiTerrainPipeline {
     /// True after `init_gpu` succeeds against an active OpenGL context.
     pub ready: bool,
@@ -132,15 +146,19 @@ pub struct MdiTerrainPipeline {
     pub backend: MdiBackend,
     /// Capability bitmask returned by `sys.SysC.msys_gl_caps_mask` during `init_gpu`.
     pub caps_mask: u32,
-    /// Owned `GL_DRAW_INDIRECT_BUFFER` handle (`0` on fallback or when unready).
+    /// Owned `GL_DRAW_INDIRECT_BUFFER` handle (`0` when not on `.Indirect43` or unready).
     pub indirect_buf: u32,
-    /// Allocated byte size of `indirect_buf` (`0` when no indirect buffer is owned).
+    /// Total allocated byte size of `indirect_buf` (`max_cmds * 16 * 3` on `.Indirect43`, else `0`).
     pub indirect_cap_bytes: u64,
-    /// Maximum `16`-byte draw commands accepted per `submit_pass` call (`0` when unready).
+    /// Maximum `16`-byte draw commands accepted per frame slot across all passes (`0` when unready).
     pub max_cmds: u32,
+    /// Number of `16`-byte draw commands already written into the active slot during the current frame.
+    pub slot_cmd_cursor: u32,
+    /// True between `begin_frame` and `end_frame` so multiple passes share the active triple-buffer slot.
+    pub in_frame: bool,
     /// Three triple-buffered opaque `GLsync` fence handles (`0` when empty or retired).
     pub fences: [u64; 3],
-    /// Next triple-buffer fence slot index in `0..3`.
+    /// Active triple-buffer slot index in `0..3`, rotated once per `end_frame`.
     pub frame_idx: u8,
     /// Wait timeout in nanoseconds applied when retiring an in-flight fence slot.
     pub fence_timeout_ns: u64,
@@ -163,6 +181,8 @@ pub fn MdiTerrainPipeline.with_backend(preferred: MdiBackend) -> MdiTerrainPipel
         indirect_buf: 0u32,
         indirect_cap_bytes: 0u64,
         max_cmds: 0u32,
+        slot_cmd_cursor: 0u32,
+        in_frame: false,
         fences: [0u64, 0u64, 0u64],
         frame_idx: 0u8,
         fence_timeout_ns: MDI_DEFAULT_FENCE_TIMEOUT_NS,
@@ -173,17 +193,66 @@ pub fn MdiTerrainPipeline.with_backend(preferred: MdiBackend) -> MdiTerrainPipel
 /// Selects the effective `MdiBackend` for caller preference `pref` and OpenGL capability
 /// mask `caps_mask`.
 ///
-/// Returns `.Indirect43` only when `pref` is `.Auto` or `.Indirect43` and
-/// `(caps_mask & MSYS_GL_CAP_MDI) != 0`. Returns `.Disabled` when `pref` is `.Disabled`,
-/// and `.MultiDrawFallback41` in all other cases (including macOS GL 4.1 Core contexts).
+/// For `.Auto` and `.Indirect43`, returns `.Indirect43` when `MSYS_GL_CAP_MDI` is set,
+/// otherwise `.ElementsBaseVertex32` when `MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX`
+/// is set (for example macOS GL 4.1 Core), otherwise `.MultiDrawFallback41`.
+/// For `.ElementsBaseVertex32`, returns `.ElementsBaseVertex32` when supported else
+/// `.MultiDrawFallback41`. `.MultiDrawFallback41` and `.Disabled` are returned verbatim.
 pub fn select_mdi_backend(pref: MdiBackend, caps_mask: u32) -> MdiBackend {
     let has_mdi: bool = (caps_mask & MSYS_GL_CAP_MDI) != 0u32
+    let has_mdebv: bool = (caps_mask & MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) != 0u32
     match pref {
-        .Auto => if has_mdi { .Indirect43 } else { .MultiDrawFallback41 },
-        .Indirect43 => if has_mdi { .Indirect43 } else { .MultiDrawFallback41 },
+        .Auto => if has_mdi {
+            .Indirect43
+        } else if has_mdebv {
+            .ElementsBaseVertex32
+        } else {
+            .MultiDrawFallback41
+        },
+        .Indirect43 => if has_mdi {
+            .Indirect43
+        } else if has_mdebv {
+            .ElementsBaseVertex32
+        } else {
+            .MultiDrawFallback41
+        },
+        .ElementsBaseVertex32 => if has_mdebv {
+            .ElementsBaseVertex32
+        } else {
+            .MultiDrawFallback41
+        },
         .MultiDrawFallback41 => .MultiDrawFallback41,
         .Disabled => .Disabled,
     }
+}
+
+/// Returns the byte stride of one triple-buffer slot (`max_cmds * MDI_COMMAND_BYTES`).
+pub fn mdi_slot_stride_bytes(max_cmds: u32) -> u64 {
+    max_cmds.to_u64() * MDI_COMMAND_BYTES
+}
+
+/// Returns the total byte size of all `3` triple-buffered slots (`max_cmds * 16 * 3`).
+pub fn mdi_total_buffer_bytes(max_cmds: u32) -> u64 {
+    mdi_slot_stride_bytes(max_cmds) * MDI_FRAME_SLOTS.to_u64()
+}
+
+/// Returns the byte offset inside the triple-buffered `GL_DRAW_INDIRECT_BUFFER` for
+/// command `cursor` inside slot `slot % 3`, where each slot spans `max_cmds * 16`
+/// disjoint bytes: `((slot % 3) * max_cmds + cursor) * 16`.
+///
+/// Computed in `u64` without overflow for all `(u8, u32, u32)` inputs.
+pub fn mdi_slot_byte_offset(slot: u8, max_cmds: u32, cursor: u32) -> u64 {
+    let s: u64 = (slot % MDI_FRAME_SLOTS).to_u64()
+    (s * max_cmds.to_u64() + cursor.to_u64()) * MDI_COMMAND_BYTES
+}
+
+/// Returns `true` when `draw_count > 0` commands fit inside the active slot starting
+/// at `cursor` without exceeding `max_cmds`.
+pub fn mdi_slot_can_fit(max_cmds: u32, cursor: u32, draw_count: i32) -> bool {
+    if draw_count <= 0i32 || cursor > max_cmds {
+        return false
+    }
+    draw_count.to_u32() <= max_cmds - cursor
 }
 
 /// Returns the next triple-buffer slot index in `0..3` after `frame_idx` without overflow.
@@ -200,11 +269,30 @@ pub fn MdiTerrainPipeline.current_slot(p: MdiTerrainPipeline) -> u8 {
     p.frame_idx % MDI_FRAME_SLOTS
 }
 
-/// Advances `p.frame_idx` to the next triple-buffer slot in `0..3` and returns it.
+/// Advances `p.frame_idx` to the next triple-buffer slot in `0..3`, resets
+/// `p.slot_cmd_cursor` to `0`, and returns the new slot index.
 pub fn MdiTerrainPipeline.advance_slot(mut p: MdiTerrainPipeline) -> u8 {
     let next: u8 = next_mdi_frame_slot(p.frame_idx)
     p.frame_idx = next
+    p.slot_cmd_cursor = 0u32
     next
+}
+
+/// Reserves `draw_count` contiguous `16`-byte command entries at `p.slot_cmd_cursor`
+/// inside the active triple-buffer slot, advancing `p.slot_cmd_cursor` and returning
+/// the starting byte offset inside `GL_DRAW_INDIRECT_BUFFER`.
+///
+/// Returns `.None` without mutating `p` when `draw_count <= 0` or `cursor + draw_count > max_cmds`.
+pub fn MdiTerrainPipeline.reserve_slot_slice(
+    mut p: MdiTerrainPipeline,
+    draw_count: i32,
+) -> Option<u64> {
+    if !mdi_slot_can_fit(p.max_cmds, p.slot_cmd_cursor, draw_count) {
+        return .None
+    }
+    let off: u64 = mdi_slot_byte_offset(p.frame_idx, p.max_cmds, p.slot_cmd_cursor)
+    p.slot_cmd_cursor = p.slot_cmd_cursor + draw_count.to_u32()
+    .Some(off)
 }
 
 /// Serializes one `16`-byte little-endian OpenGL `DrawArraysIndirectCommand`
@@ -251,7 +339,7 @@ pub fn decode_mdi_cmd_le(data: [u8], off: u64) -> Option<(u32, u32, u32, u32)> {
 ///
 /// Requires `draw_count >= 0`, `cmds_16b.len()` to be a multiple of `16`, and
 /// `draw_count * 16 <= cmds_16b.len()`. Trailing whole `16`-byte slots in a reusable
-/// scratch slice are allowed. On `MultiDrawFallback41`, `msys_gl_multi_draw_arrays_fallback`
+/// scratch slice are allowed. On array fallback paths, `msys_gl_multi_draw_arrays_fallback`
 /// additionally enforces `count`, `instance_count`, and `first <= INT32_MAX` per command.
 pub fn validate_mdi_cmd_stream(cmds_16b: [u8], draw_count: i32) -> bool {
     if draw_count < 0i32 {
@@ -262,6 +350,20 @@ pub fn validate_mdi_cmd_stream(cmds_16b: [u8], draw_count: i32) -> bool {
     }
     let available_cmds: u64 = cmds_16b.len() / MDI_COMMAND_BYTES
     draw_count.to_u64() <= available_cmds
+}
+
+/// Validates indexed multi-draw slice lengths for `submit_elements_pass`.
+pub fn validate_mdi_elements_slices(
+    counts: [i32],
+    indices_u32: [u64],
+    base_verts: [i32],
+    draw_count: i32,
+) -> bool {
+    if draw_count < 0i32 {
+        return false
+    }
+    let n: u64 = draw_count.to_u64()
+    counts.len() >= n && indices_u32.len() >= n && base_verts.len() >= n
 }
 
 priv fn mt_retire_fence(mut p: MdiTerrainPipeline, slot: u64) needs { sys.SysC } {
@@ -291,15 +393,17 @@ priv fn mt_release_handles(mut p: MdiTerrainPipeline) needs { sys.SysC } {
     }
     p.indirect_cap_bytes = 0u64
     p.max_cmds = 0u32
+    p.slot_cmd_cursor = 0u32
+    p.in_frame = false
     p.caps_mask = 0u32
     p.frame_idx = 0u8
     p.backend = .Disabled
     p.ready = false
 }
 
-/// Probes active OpenGL capabilities, selects `Indirect43` iff `MSYS_GL_CAP_MDI` is
-/// present (else `MultiDrawFallback41`), and allocates the `GL_DRAW_INDIRECT_BUFFER`
-/// sized for `max_cmds` packed `16`-byte commands when using `Indirect43`.
+/// Probes active OpenGL capabilities via `select_mdi_backend` and allocates a
+/// triple-buffered `GL_DRAW_INDIRECT_BUFFER` of `max_cmds * 16 * 3` bytes when
+/// using `.Indirect43` (three disjoint per-frame slots).
 ///
 /// Releases any previously owned GPU resources first while preserving `p.preferred`
 /// and `p.fence_timeout_ns`, and resets `p.stats`. Returns `false` when `max_cmds` is
@@ -319,7 +423,7 @@ pub fn MdiTerrainPipeline.init_gpu(mut p: MdiTerrainPipeline, max_cmds: u32) -> 
     let selected: MdiBackend = select_mdi_backend(p.preferred, caps)
     match selected {
         .Indirect43 => {
-            let cap_bytes: u64 = max_cmds.to_u64() * MDI_COMMAND_BYTES
+            let cap_bytes: u64 = mdi_total_buffer_bytes(max_cmds)
             let buf: u32 = sys.SysC.msys_gl_create_indirect_buffer(cap_bytes)
             if buf == 0u32 {
                 return false
@@ -328,8 +432,22 @@ pub fn MdiTerrainPipeline.init_gpu(mut p: MdiTerrainPipeline, max_cmds: u32) -> 
             p.indirect_buf = buf
             p.indirect_cap_bytes = cap_bytes
             p.max_cmds = max_cmds
+            p.slot_cmd_cursor = 0u32
+            p.in_frame = false
             p.backend = .Indirect43
             p.stats.backend_used = .Indirect43
+            p.ready = true
+            true
+        },
+        .ElementsBaseVertex32 => {
+            p.caps_mask = caps
+            p.indirect_buf = 0u32
+            p.indirect_cap_bytes = 0u64
+            p.max_cmds = max_cmds
+            p.slot_cmd_cursor = 0u32
+            p.in_frame = false
+            p.backend = .ElementsBaseVertex32
+            p.stats.backend_used = .ElementsBaseVertex32
             p.ready = true
             true
         },
@@ -338,6 +456,8 @@ pub fn MdiTerrainPipeline.init_gpu(mut p: MdiTerrainPipeline, max_cmds: u32) -> 
             p.indirect_buf = 0u32
             p.indirect_cap_bytes = 0u64
             p.max_cmds = max_cmds
+            p.slot_cmd_cursor = 0u32
+            p.in_frame = false
             p.backend = .MultiDrawFallback41
             p.stats.backend_used = .MultiDrawFallback41
             p.ready = true
@@ -348,20 +468,78 @@ pub fn MdiTerrainPipeline.init_gpu(mut p: MdiTerrainPipeline, max_cmds: u32) -> 
     }
 }
 
+/// Begins a new terrain frame on the active triple-buffer slot (`p.frame_idx % 3`),
+/// waits on and deletes any prior `GLsync` fence guarding that slot, resets
+/// `p.slot_cmd_cursor` to `0`, and returns the active slot index.
+///
+/// If called while a previous frame is still open, closes that frame via `end_frame`
+/// first so commands already queued cannot be overwritten. Returns the sanitized slot
+/// index without touching GL when `p` is not ready.
+pub fn MdiTerrainPipeline.begin_frame(mut p: MdiTerrainPipeline) -> u8 needs { sys.SysC } {
+    if !p.ready {
+        return MdiTerrainPipeline.current_slot(p)
+    }
+    if p.in_frame {
+        let _ = MdiTerrainPipeline.end_frame(mut p)
+    }
+    let slot: u8 = MdiTerrainPipeline.current_slot(p)
+    if p.backend == .Indirect43 {
+        mt_retire_fence(mut p, slot.to_u64())
+    }
+    p.slot_cmd_cursor = 0u32
+    p.in_frame = true
+    slot
+}
+
+/// Finalizes the active terrain frame opened by `begin_frame`.
+///
+/// On `.Indirect43`, inserts a fresh `GLsync` fence for the active slot when at least
+/// one command was written (`slot_cmd_cursor > 0`) and `MSYS_GL_CAP_SYNC_OBJECTS` is set.
+/// Advances `p.frame_idx` mod `3`, resets `p.slot_cmd_cursor` to `0`, clears `in_frame`,
+/// increments `stats.frames_drawn`, and returns the next slot index. No-op when `p` is
+/// not ready or no frame is active.
+pub fn MdiTerrainPipeline.end_frame(mut p: MdiTerrainPipeline) -> u8 needs { sys.SysC } {
+    if !p.ready || !p.in_frame {
+        p.in_frame = false
+        p.slot_cmd_cursor = 0u32
+        return MdiTerrainPipeline.current_slot(p)
+    }
+    let slot: u64 = mt_slot_index(p.frame_idx)
+    if p.backend == .Indirect43
+        && p.slot_cmd_cursor > 0u32
+        && (p.caps_mask & MSYS_GL_CAP_SYNC_OBJECTS) != 0u32
+    {
+        if p.fences[slot] != 0u64 {
+            sys.SysC.msys_gl_fence_delete(p.fences[slot])
+        }
+        p.fences[slot] = sys.SysC.msys_gl_fence_create()
+    }
+    let next: u8 = MdiTerrainPipeline.advance_slot(mut p)
+    p.in_frame = false
+    p.stats.frames_drawn = std.u64.saturating_add(p.stats.frames_drawn, 1u64)
+    next
+}
+
 /// Uploads and submits `draw_count` packed `16`-byte indirect draw commands from
 /// `cmds_16b` against `vao` using primitive `mode` (`GL_TRIANGLES`, `GL_TRIANGLE_STRIP`,
 /// etc.).
 ///
-/// On `Indirect43`, waits on and deletes any prior fence in the active triple-buffer
-/// slot, uploads `cmds_16b[0 .. draw_count * 16]` via `msys_gl_update_indirect_buffer`,
-/// calls `msys_gl_multi_draw_arrays_indirect` with stride `16`, inserts a fresh fence
-/// when `MSYS_GL_CAP_SYNC_OBJECTS` is set, and rotates `frame_idx` mod `3`.
-/// On `MultiDrawFallback41`, delegates directly to `msys_gl_multi_draw_arrays_fallback`
-/// and rotates `frame_idx` mod `3`.
+/// Call inside `begin_frame` / `end_frame` so Solid, Cutout, and Translucent passes
+/// occupy non-overlapping slices of the active triple-buffer slot without advancing
+/// `frame_idx` mid-frame. If called outside an active frame, wraps this single call in
+/// `begin_frame` and `end_frame` automatically so prior fenced slots stay protected.
 ///
-/// Returns `0` when unready, `vao == 0`, `draw_count <= 0`, `draw_count > p.max_cmds`,
-/// `cmds_16b` fails `validate_mdi_cmd_stream`, or the GL call draws nothing; otherwise
-/// returns the submitted command count (`drawn`).
+/// On `.Indirect43`, uploads `cmds_16b[0 .. draw_count * 16]` at
+/// `mdi_slot_byte_offset(frame_idx, max_cmds, slot_cmd_cursor)` and invokes
+/// `msys_gl_multi_draw_arrays_indirect` at that exact byte offset with stride `16`,
+/// advancing `slot_cmd_cursor` by `draw_count` on success.
+/// On `.ElementsBaseVertex32` and `.MultiDrawFallback41`, delegates array-command
+/// streams to `msys_gl_multi_draw_arrays_fallback` (use `submit_elements_pass` for
+/// indexed `glMultiDrawElementsBaseVertex` draws).
+///
+/// Returns `0` when unready, `vao == 0`, `draw_count <= 0`, `draw_count` overflows the
+/// remaining capacity of the active slot, `cmds_16b` fails `validate_mdi_cmd_stream`,
+/// or the GL call draws nothing; otherwise returns the submitted command count (`drawn`).
 pub fn MdiTerrainPipeline.submit_pass(
     mut p: MdiTerrainPipeline,
     vao: u32,
@@ -369,7 +547,7 @@ pub fn MdiTerrainPipeline.submit_pass(
     cmds_16b: [u8],
     draw_count: i32,
 ) -> i32 needs { sys.SysC } {
-    if !p.ready || vao == 0u32 || draw_count <= 0i32 {
+    if !p.ready || vao == 0u32 || draw_count <= 0i32 || p.backend == .Disabled || p.backend == .Auto {
         return 0i32
     }
     if draw_count.to_u32() > p.max_cmds {
@@ -378,57 +556,137 @@ pub fn MdiTerrainPipeline.submit_pass(
     if !validate_mdi_cmd_stream(cmds_16b, draw_count) {
         return 0i32
     }
+    let auto_frame: bool = !p.in_frame
+    if auto_frame {
+        let _ = MdiTerrainPipeline.begin_frame(mut p)
+    }
     let byte_len: u64 = draw_count.to_u64() * MDI_COMMAND_BYTES
     let active_cmds: [u8] = cmds_16b[0u64..byte_len]
-    match p.backend {
+    let drawn: i32 = match p.backend {
         .Indirect43 => {
-            if p.indirect_buf == 0u32 || byte_len > p.indirect_cap_bytes {
-                return 0i32
+            if p.indirect_buf == 0u32 || !mdi_slot_can_fit(p.max_cmds, p.slot_cmd_cursor, draw_count) {
+                0i32
+            } else {
+                let offset_bytes: u64 = mdi_slot_byte_offset(p.frame_idx, p.max_cmds, p.slot_cmd_cursor)
+                if offset_bytes > p.indirect_cap_bytes || p.indirect_cap_bytes - offset_bytes < byte_len {
+                    0i32
+                } else {
+                    sys.SysC.msys_gl_update_buffer(
+                        p.indirect_buf,
+                        MT_GL_DRAW_INDIRECT_BUFFER,
+                        offset_bytes,
+                        active_cmds,
+                    )
+                    let rc: i32 = sys.SysC.msys_gl_multi_draw_arrays_indirect(
+                        vao,
+                        p.indirect_buf,
+                        mode,
+                        offset_bytes,
+                        draw_count,
+                        MT_COMMAND_STRIDE_I32,
+                    )
+                    if rc > 0i32 {
+                        let _ = MdiTerrainPipeline.reserve_slot_slice(mut p, draw_count)
+                        p.stats.indirect_calls = std.u64.saturating_add(p.stats.indirect_calls, 1u64)
+                        p.stats.total_draw_items = std.u64.saturating_add(p.stats.total_draw_items, rc.to_u64())
+                        p.stats.backend_used = .Indirect43
+                    }
+                    rc
+                }
             }
-            let slot: u64 = mt_slot_index(p.frame_idx)
-            mt_retire_fence(mut p, slot)
-            sys.SysC.msys_gl_update_indirect_buffer(p.indirect_buf, active_cmds)
-            let drawn: i32 = sys.SysC.msys_gl_multi_draw_arrays_indirect(
-                vao,
-                p.indirect_buf,
-                mode,
-                0u64,
-                draw_count,
-                MT_COMMAND_STRIDE_I32,
-            )
-            if drawn <= 0i32 {
-                return 0i32
-            }
-            if (p.caps_mask & MSYS_GL_CAP_SYNC_OBJECTS) != 0u32 {
-                p.fences[slot] = sys.SysC.msys_gl_fence_create()
-            }
-            p.frame_idx = next_mdi_frame_slot(p.frame_idx)
-            p.stats.frames_drawn = std.u64.saturating_add(p.stats.frames_drawn, 1u64)
-            p.stats.indirect_calls = std.u64.saturating_add(p.stats.indirect_calls, 1u64)
-            p.stats.total_draw_items = std.u64.saturating_add(p.stats.total_draw_items, drawn.to_u64())
-            p.stats.backend_used = .Indirect43
-            drawn
         },
-        .MultiDrawFallback41 => {
-            let drawn: i32 = sys.SysC.msys_gl_multi_draw_arrays_fallback(
+        .ElementsBaseVertex32 => {
+            let rc: i32 = sys.SysC.msys_gl_multi_draw_arrays_fallback(
                 vao,
                 mode,
                 active_cmds,
                 draw_count,
             )
-            if drawn <= 0i32 {
-                return 0i32
+            if rc > 0i32 {
+                p.stats.fallback_calls = std.u64.saturating_add(p.stats.fallback_calls, 1u64)
+                p.stats.total_draw_items = std.u64.saturating_add(p.stats.total_draw_items, rc.to_u64())
+                p.stats.backend_used = .ElementsBaseVertex32
             }
-            p.frame_idx = next_mdi_frame_slot(p.frame_idx)
-            p.stats.frames_drawn = std.u64.saturating_add(p.stats.frames_drawn, 1u64)
-            p.stats.fallback_calls = std.u64.saturating_add(p.stats.fallback_calls, 1u64)
-            p.stats.total_draw_items = std.u64.saturating_add(p.stats.total_draw_items, drawn.to_u64())
-            p.stats.backend_used = .MultiDrawFallback41
-            drawn
+            rc
+        },
+        .MultiDrawFallback41 => {
+            let rc: i32 = sys.SysC.msys_gl_multi_draw_arrays_fallback(
+                vao,
+                mode,
+                active_cmds,
+                draw_count,
+            )
+            if rc > 0i32 {
+                p.stats.fallback_calls = std.u64.saturating_add(p.stats.fallback_calls, 1u64)
+                p.stats.total_draw_items = std.u64.saturating_add(p.stats.total_draw_items, rc.to_u64())
+                p.stats.backend_used = .MultiDrawFallback41
+            }
+            rc
         },
         .Auto => 0i32,
         .Disabled => 0i32,
     }
+    if auto_frame {
+        if drawn > 0i32 {
+            let _ = MdiTerrainPipeline.end_frame(mut p)
+        } else {
+            p.in_frame = false
+            p.slot_cmd_cursor = 0u32
+        }
+    }
+    drawn
+}
+
+/// Submits `draw_count` indexed `GL_UNSIGNED_INT` multi-draws via
+/// `glMultiDrawElementsBaseVertex` (OpenGL 3.2+ / macOS 4.1 Core).
+///
+/// Requires `MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX`, an active non-disabled
+/// pipeline, non-zero `vao` and `ebo`, `1 <= draw_count <= p.max_cmds`, and all three
+/// slices at least `draw_count` elements long. `indices_u32` stores per-draw byte
+/// offsets into `ebo`. Returns the submitted command count, or `0` on rejection.
+pub fn MdiTerrainPipeline.submit_elements_pass(
+    mut p: MdiTerrainPipeline,
+    vao: u32,
+    ebo: u32,
+    mode: u32,
+    counts: [i32],
+    indices_u32: [u64],
+    base_verts: [i32],
+    draw_count: i32,
+) -> i32 needs { sys.SysC } {
+    if !p.ready || vao == 0u32 || ebo == 0u32 || draw_count <= 0i32 {
+        return 0i32
+    }
+    if p.backend == .Disabled || p.backend == .Auto {
+        return 0i32
+    }
+    if (p.caps_mask & MSYS_GL_CAP_MULTI_DRAW_ELEMENTS_BASE_VERTEX) == 0u32 {
+        return 0i32
+    }
+    if draw_count.to_u32() > p.max_cmds {
+        return 0i32
+    }
+    if !validate_mdi_elements_slices(counts, indices_u32, base_verts, draw_count) {
+        return 0i32
+    }
+    let drawn: i32 = sys.SysC.msys_gl_multi_draw_elements_base_vertex(
+        vao,
+        ebo,
+        mode,
+        counts,
+        indices_u32,
+        base_verts,
+        draw_count,
+    )
+    if drawn > 0i32 {
+        p.stats.elements_calls = std.u64.saturating_add(p.stats.elements_calls, 1u64)
+        p.stats.total_draw_items = std.u64.saturating_add(p.stats.total_draw_items, drawn.to_u64())
+        p.stats.backend_used = .ElementsBaseVertex32
+        if !p.in_frame {
+            p.stats.frames_drawn = std.u64.saturating_add(p.stats.frames_drawn, 1u64)
+        }
+    }
+    drawn
 }
 
 /// Deletes the owned indirect draw buffer and any live triple-buffered fence sync

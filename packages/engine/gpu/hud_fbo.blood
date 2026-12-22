@@ -1,29 +1,20 @@
 namespace gpu
 
-// Offscreen `GL_RGBA8` framebuffer + depth target and `#version 330 core`
-// fullscreen-triangle composite pass backing `mods/hudcache` (cached 2D HUD
-// rendering across Minecraft `1.7.10`, `1.21.1`, and `26.1.2`).
+// Offscreen `GL_RGBA8` framebuffer + `GL_DEPTH24_STENCIL8` renderbuffer target
+// and `#version 330 core` fullscreen-triangle composite pass backing
+// `mods/hudcache` (cached 2D HUD rendering across Minecraft `1.7.10`, `1.21.1`,
+// and `26.1.2`).
 //
 // Safe on macOS OpenGL 4.1 Core and Windows/Linux OpenGL 3.3-4.6:
 // - Zero `layout(binding = N)` qualifiers (GL 4.2+)
 // - Zero SSBOs, compute, or VBO vertex attributes (empty-VAO 3-vertex triangle)
 // - Sampler `uHudTex` assigned to texture unit `0` via `msys_gl_uniform1i`
+// - Uses real `GL_DEPTH24_STENCIL8` renderbuffer on `GL_DEPTH_STENCIL_ATTACHMENT`
+// - Uses Porter-Duff premultiplied separate blend during capture and
+//   `GL_ONE, GL_ONE_MINUS_SRC_ALPHA` during fullscreen compositing
 //
 // Package declares `caps: []`; GPU-touching methods declare `needs { sys.SysC }`
 // without calling `provide`.
-//
-// Known `sys.SysC` gaps tracked for follow-up in `packages/engine/sys`:
-// - No standalone blend-state setter (`msys_gl_save_state` disables `GL_BLEND`),
-//   so `blit_to_screen` cannot yet enable `GL_ONE, GL_ONE_MINUS_SRC_ALPHA` and
-//   `begin_capture` cannot yet set separate capture blend
-//   `(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`.
-//   Fully transparent pixels (`alpha <= 0.001`) are discarded in `FSH_HUD_BLIT`;
-//   semi-transparent HUD pixels need `msys_gl_set_blend` (or a blended fullscreen
-//   draw entry point) for exact Porter-Duff compositing.
-// - No `GL_DEPTH_BUFFER_BIT` clear entry point (`msys_gl_clear_color` clears
-//   color only) and no `GL_DEPTH24_STENCIL8` renderbuffer helper, so `depth_rbo`
-//   stores a `GL_DEPTH_COMPONENT24` texture attached to `GL_DEPTH_ATTACHMENT` via
-//   `msys_gl_create_fbo` and deleted with `msys_gl_delete_tex2d`.
 
 /// Minimum valid width or height in pixels for a `HudFbo` render target.
 pub const HUD_FBO_MIN_DIM: i32 = 1i32
@@ -33,6 +24,15 @@ pub const HUD_FBO_MAX_DIM: i32 = 16384i32
 
 /// Maximum allowed total pixel count (`width * height`) for a `HudFbo` target (`64,000,000`).
 pub const HUD_FBO_MAX_PIXELS: u64 = 64_000_000u64
+
+/// OpenGL `GL_ONE` (`0x0001`) blend factor used for premultiplied HUD capture and compositing.
+pub const HUD_BLEND_ONE: u32 = 0x0001u32
+
+/// OpenGL `GL_SRC_ALPHA` (`0x0302`) blend factor used for RGB premultiplication during capture.
+pub const HUD_BLEND_SRC_ALPHA: u32 = 0x0302u32
+
+/// OpenGL `GL_ONE_MINUS_SRC_ALPHA` (`0x0303`) blend factor used for Porter-Duff source-over blending.
+pub const HUD_BLEND_ONE_MINUS_SRC_ALPHA: u32 = 0x0303u32
 
 /// `#version 330 core` attributeless fullscreen-triangle vertex shader (`3` vertices,
 /// zero VBO, empty VAO). Emits a CCW triangle covering NDC `[-1, 1]^2` with UV
@@ -71,23 +71,20 @@ void main() {
 priv const HF_GL_NEAREST: i32 = 0x2600i32
 priv const HF_GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
 priv const HF_GL_UNSIGNED_BYTE: u32 = 0x1401u32
-priv const HF_GL_UNSIGNED_INT: u32 = 0x1405u32
-priv const HF_GL_DEPTH_COMPONENT: u32 = 0x1902u32
 priv const HF_GL_RGBA: u32 = 0x1908u32
 priv const HF_GL_RGBA8: u32 = 0x8058u32
-priv const HF_GL_DEPTH_COMPONENT24: u32 = 0x81A6u32
 priv const HF_SAMPLER_HUD_UNIT: i32 = 0i32
 priv const HF_SAMPLER_HUD_UNIT_U32: u32 = 0u32
 
-/// Owned offscreen `GL_RGBA8` HUD framebuffer, depth attachment, linked composite
-/// shader program, dimensions, validity flag, and lifetime frame counters.
+/// Owned offscreen `GL_RGBA8` HUD framebuffer, `GL_DEPTH24_STENCIL8` renderbuffer,
+/// linked composite shader program, dimensions, validity flag, and lifetime counters.
 @derive(Copy, Eq)
 pub struct HudFbo {
     /// OpenGL framebuffer handle owning `color_tex` and `depth_rbo` (`0` when unallocated).
     pub fbo: u32,
     /// OpenGL `GL_RGBA8` color texture handle (`GL_NEAREST`, `GL_CLAMP_TO_EDGE`, `0` when unallocated).
     pub color_tex: u32,
-    /// OpenGL depth attachment handle (`GL_DEPTH_COMPONENT24` texture until `SysC` exposes RBO creation).
+    /// OpenGL `GL_DEPTH24_STENCIL8` renderbuffer attached to `GL_DEPTH_STENCIL_ATTACHMENT` (`0` when unallocated).
     pub depth_rbo: u32,
     /// Linked OpenGL program compiled from `VSH_HUD_BLIT` and `FSH_HUD_BLIT` (`0` when uncompiled).
     pub prog: u32,
@@ -95,7 +92,7 @@ pub struct HudFbo {
     pub width: i32,
     /// Allocated offscreen framebuffer height in physical pixels (`0` when unallocated).
     pub height: i32,
-    /// True when the framebuffer, color texture, depth attachment, and blit program are live.
+    /// True when the framebuffer, color texture, depth-stencil RBO, and blit program are live.
     pub ready: bool,
     /// True after a completed `begin_capture` / `end_capture` pass until invalidated, recaptured, or resized.
     pub valid_contents: bool,
@@ -124,7 +121,7 @@ priv fn hf_destroy_attachments(mut h: HudFbo) needs { sys.SysC } {
     h.fbo = 0u32
     sys.SysC.msys_gl_delete_tex2d(h.color_tex)
     h.color_tex = 0u32
-    sys.SysC.msys_gl_delete_tex2d(h.depth_rbo)
+    sys.SysC.msys_gl_delete_rbo(h.depth_rbo)
     h.depth_rbo = 0u32
 }
 
@@ -168,6 +165,30 @@ pub fn hud_fbo_needs_recreate(
     cur_w != req_w || cur_h != req_h
 }
 
+/// Returns the `(src_rgb, dst_rgb, src_alpha, dst_alpha)` Porter-Duff premultiplied
+/// capture blend factors applied by `HudFbo.begin_capture`:
+/// `(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`.
+pub fn hud_fbo_capture_blend() -> (u32, u32, u32, u32) {
+    (
+        HUD_BLEND_SRC_ALPHA,
+        HUD_BLEND_ONE_MINUS_SRC_ALPHA,
+        HUD_BLEND_ONE,
+        HUD_BLEND_ONE_MINUS_SRC_ALPHA,
+    )
+}
+
+/// Returns the `(src_rgb, dst_rgb, src_alpha, dst_alpha)` premultiplied composite
+/// blend factors applied by `HudFbo.blit_to_screen`:
+/// `(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`.
+pub fn hud_fbo_composite_blend() -> (u32, u32, u32, u32) {
+    (
+        HUD_BLEND_ONE,
+        HUD_BLEND_ONE_MINUS_SRC_ALPHA,
+        HUD_BLEND_ONE,
+        HUD_BLEND_ONE_MINUS_SRC_ALPHA,
+    )
+}
+
 /// Creates a zeroed, non-ready `HudFbo` without touching OpenGL or requiring `sys.SysC`.
 pub fn HudFbo.new() -> HudFbo {
     HudFbo {
@@ -185,8 +206,8 @@ pub fn HudFbo.new() -> HudFbo {
     }
 }
 
-/// Ensures the offscreen `GL_RGBA8` framebuffer and blit program are allocated for
-/// `(w, h_px)` after clamping each axis into `1..=16384`.
+/// Ensures the offscreen `GL_RGBA8` framebuffer, `GL_DEPTH24_STENCIL8` renderbuffer,
+/// and blit program are allocated for `(w, h_px)` after clamping each axis into `1..=16384`.
 ///
 /// Returns `false` without mutating existing targets if the clamped pixel count
 /// exceeds `HUD_FBO_MAX_PIXELS` (`64,000,000`). Returns `true` immediately without
@@ -245,16 +266,8 @@ pub fn HudFbo.ensure_size(mut h: HudFbo, w: i32, h_px: i32) -> bool needs { sys.
         return false
     }
 
-    let depth_tex: u32 = sys.SysC.msys_gl_create_tex2d(
-        cw,
-        ch,
-        HF_GL_DEPTH_COMPONENT24,
-        HF_GL_DEPTH_COMPONENT,
-        HF_GL_UNSIGNED_INT,
-        HF_GL_NEAREST,
-        HF_GL_CLAMP_TO_EDGE,
-    )
-    if depth_tex == 0u32 {
+    let depth_rbo: u32 = sys.SysC.msys_gl_create_depth_rbo(cw, ch)
+    if depth_rbo == 0u32 {
         sys.SysC.msys_gl_delete_tex2d(color_tex)
         if compiled_here {
             sys.SysC.msys_gl_delete_program(prog)
@@ -262,9 +275,20 @@ pub fn HudFbo.ensure_size(mut h: HudFbo, w: i32, h_px: i32) -> bool needs { sys.
         return false
     }
 
-    let fbo: u32 = sys.SysC.msys_gl_create_fbo(color_tex, 0u32, 0u32, depth_tex)
+    let fbo: u32 = sys.SysC.msys_gl_create_fbo(color_tex, 0u32, 0u32, 0u32)
     if fbo == 0u32 {
-        sys.SysC.msys_gl_delete_tex2d(depth_tex)
+        sys.SysC.msys_gl_delete_rbo(depth_rbo)
+        sys.SysC.msys_gl_delete_tex2d(color_tex)
+        if compiled_here {
+            sys.SysC.msys_gl_delete_program(prog)
+        }
+        return false
+    }
+
+    let attached: i32 = sys.SysC.msys_gl_attach_fbo_depth_stencil_rbo(fbo, depth_rbo)
+    if attached == 0i32 {
+        sys.SysC.msys_gl_delete_fbo(fbo)
+        sys.SysC.msys_gl_delete_rbo(depth_rbo)
         sys.SysC.msys_gl_delete_tex2d(color_tex)
         if compiled_here {
             sys.SysC.msys_gl_delete_program(prog)
@@ -274,7 +298,7 @@ pub fn HudFbo.ensure_size(mut h: HudFbo, w: i32, h_px: i32) -> bool needs { sys.
 
     h.fbo = fbo
     h.color_tex = color_tex
-    h.depth_rbo = depth_tex
+    h.depth_rbo = depth_rbo
     h.prog = prog
     h.width = cw
     h.height = ch
@@ -284,22 +308,32 @@ pub fn HudFbo.ensure_size(mut h: HudFbo, w: i32, h_px: i32) -> bool needs { sys.
     true
 }
 
-/// Binds the offscreen framebuffer at `(h.width, h.height)` and clears its color
-/// attachment to transparent black `(0.0, 0.0, 0.0, 0.0)` with scissor disabled and
-/// full RGBA write mask enabled (restoring the caller's prior GL state afterwards
-/// while keeping `h.fbo` and its viewport bound).
+/// Binds the offscreen framebuffer at `(h.width, h.height)`, clears its color
+/// attachment to transparent black `(0.0, 0.0, 0.0, 0.0)` and its depth buffer to
+/// `1.0` inside `msys_gl_save_state` / `msys_gl_restore_state` (with scissor disabled
+/// and full write masks), then enables Porter-Duff premultiplied capture blending
+/// `(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA)` for the
+/// subsequent HUD draw calls while keeping `h.fbo` and its viewport bound.
 ///
 /// Marks `valid_contents = false` until `end_capture` completes. Returns `false`
 /// without changing GL state when `h` is not ready.
 pub fn HudFbo.begin_capture(mut h: HudFbo) -> bool needs { sys.SysC } {
-    if !h.ready || h.fbo == 0u32 || h.color_tex == 0u32 || !hud_fbo_dims_valid(h.width, h.height) {
+    if !h.ready
+        || h.fbo == 0u32
+        || h.color_tex == 0u32
+        || h.depth_rbo == 0u32
+        || !hud_fbo_dims_valid(h.width, h.height)
+    {
         return false
     }
     h.valid_contents = false
     sys.SysC.msys_gl_bind_fbo(h.fbo, h.width, h.height)
     sys.SysC.msys_gl_save_state()
     sys.SysC.msys_gl_clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    sys.SysC.msys_gl_clear_depth(1.0f32)
     sys.SysC.msys_gl_restore_state()
+    let cap: (u32, u32, u32, u32) = hud_fbo_capture_blend()
+    sys.SysC.msys_gl_set_blend(1i32, cap.0, cap.1, cap.2, cap.3)
     true
 }
 
@@ -327,14 +361,13 @@ pub fn HudFbo.end_capture(
 }
 
 /// Composites `h.color_tex` onto `main_fbo` `(main_w, main_h)` via a single empty-VAO
-/// 3-vertex fullscreen triangle (`VSH_HUD_BLIT` / `FSH_HUD_BLIT`) inside the
+/// 3-vertex fullscreen triangle (`VSH_HUD_BLIT` / `FSH_HUD_BLIT`) blended with
+/// `GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA` inside the
 /// `msys_gl_save_state` / `msys_gl_restore_state` firewall, incrementing `blits`.
 ///
 /// Rejects self-blits (`main_fbo == h.fbo`), invalid output dimensions, and invalid or
-/// unready FBO states. Because `sys.SysC` does not yet expose a blend-state setter and
-/// `msys_gl_save_state` disables `GL_BLEND`, fully transparent texels (`alpha <= 0.001`)
-/// are discarded in `FSH_HUD_BLIT` while true `GL_ONE, GL_ONE_MINUS_SRC_ALPHA` hardware
-/// blending for semi-transparent HUD texels awaits `msys_gl_set_blend` in `sys`.
+/// unready FBO states. Premultiplied Porter-Duff blending preserves semi-transparent
+/// HUD backgrounds (chat, tooltips, dark scrims) without double-alpha dark halos.
 pub fn HudFbo.blit_to_screen(
     mut h: HudFbo,
     main_fbo: u32,
@@ -347,12 +380,13 @@ pub fn HudFbo.blit_to_screen(
     if main_fbo == h.fbo || !hud_fbo_dims_valid(main_w, main_h) {
         return false
     }
+    let comp: (u32, u32, u32, u32) = hud_fbo_composite_blend()
     sys.SysC.msys_gl_save_state()
     sys.SysC.msys_gl_bind_fbo(main_fbo, main_w, main_h)
     sys.SysC.msys_gl_use_program(h.prog)
     sys.SysC.msys_gl_bind_tex_unit(HF_SAMPLER_HUD_UNIT_U32, h.color_tex)
     sys.SysC.msys_gl_uniform1i(h.prog, "uHudTex", HF_SAMPLER_HUD_UNIT)
-    sys.SysC.msys_gl_draw_fullscreen(0u32)
+    sys.SysC.msys_gl_draw_fullscreen_blended(0u32, comp.0, comp.1, comp.2, comp.3)
     sys.SysC.msys_gl_bind_tex_unit(HF_SAMPLER_HUD_UNIT_U32, 0u32)
     sys.SysC.msys_gl_restore_state()
     h.blits = hf_inc_u64(h.blits)
@@ -365,9 +399,9 @@ pub fn HudFbo.invalidate(mut h: HudFbo) {
     h.valid_contents = false
 }
 
-/// Deletes the framebuffer, color texture, depth attachment, and shader program
-/// owned by `h`, resetting handles, dimensions, and readiness flags to zero/false
-/// while preserving lifetime counters (`recreates`, `blits`, `redraws`).
+/// Deletes the framebuffer, color texture, `GL_DEPTH24_STENCIL8` renderbuffer, and
+/// shader program owned by `h`, resetting handles, dimensions, and readiness flags
+/// to zero/false while preserving lifetime counters (`recreates`, `blits`, `redraws`).
 ///
 /// Safe to call multiple times or on a fresh `HudFbo.new()`.
 pub fn HudFbo.destroy_gpu(mut h: HudFbo) needs { sys.SysC } {

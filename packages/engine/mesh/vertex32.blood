@@ -1,0 +1,1046 @@
+namespace mesh
+
+// Canonical 32-byte little-endian `MeshVertex` layout, octahedral normal/tangent
+// SNORM16 codec, normalized texture-atlas UV rects, streaming zero-repack
+// `Vertex32Builder` (quads, pixel-space boxes, auto-UV boxes, 6-way tubes,
+// `BakedMesh` conversion), and 47-tile CTM lookup.
+//
+// Byte layout matches `VSH_INSTANCED_MESH` in `packages/engine/gpu/shaders3d.blood`,
+// `gpu.MeshVertex` in `packages/engine/gpu/batch3d.blood`, and
+// `msys_gl_create_mesh_vao` in `packages/engine/sys/c/gl_dispatch.c`:
+// - offset  0 (12 B): `pos: [f32; 3]` (`loc 0`, `vec3 aPos`, `GL_FLOAT`)
+// - offset 12 ( 8 B): `oct_norm_tan: [i16; 4]` (`loc 1`, `vec4 aOctNormTan`, norm `GL_SHORT`)
+// - offset 20 ( 4 B): `uv: [u16; 2]` (`loc 2`, `vec2 aUv`, norm `GL_UNSIGNED_SHORT`)
+// - offset 24 ( 4 B): `joints: [u8; 4]` (`loc 3`, `uvec4 aJoints`, `GL_UNSIGNED_BYTE` IPointer)
+// - offset 28 ( 4 B): `weights: [u8; 4]` (`loc 4`, `vec4 aWeights`, norm `GL_UNSIGNED_BYTE`)
+
+/// Exact serialized byte stride of one canonical `MeshVertex` record (`32` bytes).
+pub const VERTEX32_BYTES: u64 = 32u64
+
+/// Exact serialized byte size of one `u32` triangle index (`4` bytes).
+pub const VERTEX32_INDEX_BYTES: u64 = 4u64
+
+/// Byte offset of `pos: [f32; 3]` inside a packed 32-byte vertex record.
+pub const VERTEX32_POS_OFFSET: u64 = 0u64
+
+/// Byte offset of `oct_norm_tan: [i16; 4]` inside a packed 32-byte vertex record.
+pub const VERTEX32_OCT_OFFSET: u64 = 12u64
+
+/// Byte offset of `uv: [u16; 2]` inside a packed 32-byte vertex record.
+pub const VERTEX32_UV_OFFSET: u64 = 20u64
+
+/// Byte offset of `joints: [u8; 4]` inside a packed 32-byte vertex record.
+pub const VERTEX32_JOINTS_OFFSET: u64 = 24u64
+
+/// Byte offset of `weights: [u8; 4]` inside a packed 32-byte vertex record.
+pub const VERTEX32_WEIGHTS_OFFSET: u64 = 28u64
+
+/// Face mask bit for `FACE_DOWN` (`-Y`, bit `0`).
+pub const FACE_MASK_DOWN: u8 = 1u8
+
+/// Face mask bit for `FACE_UP` (`+Y`, bit `1`).
+pub const FACE_MASK_UP: u8 = 2u8
+
+/// Face mask bit for `FACE_NORTH` (`-Z`, bit `2`).
+pub const FACE_MASK_NORTH: u8 = 4u8
+
+/// Face mask bit for `FACE_SOUTH` (`+Z`, bit `3`).
+pub const FACE_MASK_SOUTH: u8 = 8u8
+
+/// Face mask bit for `FACE_WEST` (`-X`, bit `4`).
+pub const FACE_MASK_WEST: u8 = 16u8
+
+/// Face mask bit for `FACE_EAST` (`+X`, bit `5`).
+pub const FACE_MASK_EAST: u8 = 32u8
+
+/// Face mask enabling all six cardinal faces (`0x3F`).
+pub const FACE_MASK_ALL: u8 = 0x3Fu8
+
+/// North (up) coplanar neighbor bit (`1`) for 47-tile CTM lookup.
+pub const CTM_N: u8 = 1u8
+
+/// North-east (up-right) coplanar neighbor bit (`2`, active only when `CTM_N` and `CTM_E` are set).
+pub const CTM_NE: u8 = 2u8
+
+/// East (right) coplanar neighbor bit (`4`) for 47-tile CTM lookup.
+pub const CTM_E: u8 = 4u8
+
+/// South-east (down-right) coplanar neighbor bit (`8`, active only when `CTM_S` and `CTM_E` are set).
+pub const CTM_SE: u8 = 8u8
+
+/// South (down) coplanar neighbor bit (`16`) for 47-tile CTM lookup.
+pub const CTM_S: u8 = 16u8
+
+/// South-west (down-left) coplanar neighbor bit (`32`, active only when `CTM_S` and `CTM_W` are set).
+pub const CTM_SW: u8 = 32u8
+
+/// West (left) coplanar neighbor bit (`64`) for 47-tile CTM lookup.
+pub const CTM_W: u8 = 64u8
+
+/// North-west (up-left) coplanar neighbor bit (`128`, active only when `CTM_N` and `CTM_W` are set).
+pub const CTM_NW: u8 = 128u8
+
+/// Total number of distinct connected-texture tiles (`0..=46`).
+pub const CTM_TILE_COUNT: u8 = 47u8
+
+/// Pre-masked 256-byte lookup table mapping any 8-neighbor coplanar bitmask
+/// (`N=1, NE=2, E=4, SE=8, S=16, SW=32, W=64, NW=128`) to the standard 12x4
+/// OptiFine/CTM 47-tile index (`0..=46`), matching `chunk.CTM_LUT_256`.
+pub const CTM_LUT_256: [u8; 256] = [
+     0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,  0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,
+    12u8, 24u8, 12u8, 24u8,  4u8, 29u8,  4u8, 20u8, 12u8, 24u8, 12u8, 24u8, 13u8,  8u8, 13u8, 25u8,
+     0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,  0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,
+    12u8, 24u8, 12u8, 24u8,  4u8, 29u8,  4u8, 20u8, 12u8, 24u8, 12u8, 24u8, 13u8,  8u8, 13u8, 25u8,
+     3u8, 17u8,  3u8, 17u8,  2u8, 40u8,  2u8, 18u8,  3u8, 17u8,  3u8, 17u8,  2u8, 40u8,  2u8, 18u8,
+     5u8, 41u8,  5u8, 41u8, 28u8, 46u8, 28u8, 22u8,  5u8, 41u8,  5u8, 41u8,  6u8, 10u8,  6u8, 31u8,
+     3u8, 17u8,  3u8, 17u8,  2u8, 40u8,  2u8, 18u8,  3u8, 17u8,  3u8, 17u8,  2u8, 40u8,  2u8, 18u8,
+    15u8,  9u8, 15u8,  9u8,  7u8, 11u8,  7u8, 35u8, 15u8,  9u8, 15u8,  9u8, 14u8, 42u8, 14u8, 45u8,
+     0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,  0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,
+    12u8, 24u8, 12u8, 24u8,  4u8, 29u8,  4u8, 20u8, 12u8, 24u8, 12u8, 24u8, 13u8,  8u8, 13u8, 25u8,
+     0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,  0u8, 36u8,  0u8, 36u8,  1u8, 16u8,  1u8, 37u8,
+    12u8, 24u8, 12u8, 24u8,  4u8, 29u8,  4u8, 20u8, 12u8, 24u8, 12u8, 24u8, 13u8,  8u8, 13u8, 25u8,
+     3u8, 39u8,  3u8, 39u8,  2u8, 19u8,  2u8, 38u8,  3u8, 39u8,  3u8, 39u8,  2u8, 19u8,  2u8, 38u8,
+     5u8, 21u8,  5u8, 21u8, 28u8, 23u8, 28u8, 43u8,  5u8, 21u8,  5u8, 21u8,  6u8, 34u8,  6u8, 33u8,
+     3u8, 39u8,  3u8, 39u8,  2u8, 19u8,  2u8, 38u8,  3u8, 39u8,  3u8, 39u8,  2u8, 19u8,  2u8, 38u8,
+    15u8, 27u8, 15u8, 27u8,  7u8, 30u8,  7u8, 32u8, 15u8, 27u8, 15u8, 27u8, 14u8, 44u8, 14u8, 26u8,
+]
+
+priv const V32_INV16: f32 = 0.0625f32
+priv const V32_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
+
+/// Canonical 32-byte static or skeletal mesh vertex matching `gpu.MeshVertex` byte-for-byte.
+@repr(C)
+@derive(Copy)
+pub struct Vertex32 {
+    /// Model-space position in block units (`loc 0`, offset `0`, `12 B`).
+    pub pos: [f32; 3],
+    /// Octahedral normal `(nx, ny)` and tangent `(tx, ty)` (`loc 1`, norm `i16x4`, offset `12`, `8 B`).
+    pub oct_norm_tan: [i16; 4],
+    /// Normalized `[0..65535]` texture-atlas UV (`loc 2`, norm `u16x2`, offset `20`, `4 B`).
+    pub uv: [u16; 2],
+    /// Four bone palette indices (`loc 3`, `u8x4` IPointer, offset `24`, `4 B`).
+    /// For rigid vertices (`weights = [255, 0, 0, 0]`), slot `0` stores `bone_id` and
+    /// slot `1` carries `mat_id` (ignored by skeletal skinning while `weights[1] == 0`).
+    pub joints: [u8; 4],
+    /// Four normalized bone weights summing to `255` (`loc 4`, norm `u8x4`, offset `28`, `4 B`).
+    pub weights: [u8; 4],
+}
+
+/// Normalized texture-atlas sub-rectangle (`[0.0, 1.0]`) mapped onto a quad or block face.
+/// Use real stitched `SECT_TEX_ATLAS` or `HF_TERRAIN_ATLAS_TEX` sub-rects rather than flat color strips.
+@derive(Copy)
+pub struct SpriteUv {
+    /// Left U coordinate in `[0.0, 1.0]`.
+    pub u0: f32,
+    /// Top V coordinate in `[0.0, 1.0]`.
+    pub v0: f32,
+    /// Right U coordinate in `[0.0, 1.0]`.
+    pub u1: f32,
+    /// Bottom V coordinate in `[0.0, 1.0]`.
+    pub v1: f32,
+}
+
+/// Constructs a `SpriteUv` from normalized atlas coordinates.
+pub fn SpriteUv.new(u0: f32, v0: f32, u1: f32, v1: f32) -> SpriteUv {
+    SpriteUv { u0: u0, v0: v0, u1: u1, v1: v1 }
+}
+
+/// Returns the full-texture UV rectangle `(0.0, 0.0) .. (1.0, 1.0)`.
+pub fn SpriteUv.full() -> SpriteUv {
+    SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: 1.0f32, v1: 1.0f32 }
+}
+
+/// Converts a packed `AtlasRect` into its normalized `SpriteUv`.
+pub fn SpriteUv.from_atlas_rect(r: AtlasRect) -> SpriteUv {
+    SpriteUv { u0: r.u0, v0: r.v0, u1: r.u1, v1: r.v1 }
+}
+
+/// Converts a pixel rectangle `(x, y, w, h)` inside an `atlas_w x atlas_h` texture
+/// into a normalized `SpriteUv`. Returns a zero rect when either atlas dimension is `0`.
+pub fn SpriteUv.from_px(x: u32, y: u32, w: u32, h: u32, atlas_w: u32, atlas_h: u32) -> SpriteUv {
+    if atlas_w == 0u32 || atlas_h == 0u32 {
+        return SpriteUv { u0: 0.0f32, v0: 0.0f32, u1: 0.0f32, v1: 0.0f32 }
+    }
+    let inv_w: f32 = 1.0f32 / atlas_w.to_f32()
+    let inv_h: f32 = 1.0f32 / atlas_h.to_f32()
+    let x1: f32 = (x.to_u64() + w.to_u64()).to_f32()
+    let y1: f32 = (y.to_u64() + h.to_u64()).to_f32()
+    SpriteUv {
+        u0: math.clamp01(x.to_f32() * inv_w),
+        v0: math.clamp01(y.to_f32() * inv_h),
+        u1: math.clamp01(x1 * inv_w),
+        v1: math.clamp01(y1 * inv_h),
+    }
+}
+
+/// Samples a `0..16` texel sub-rectangle inside `uv`, clamping interpolation factors to `[0.0, 1.0]`
+/// so projected box UVs cannot bleed into neighboring atlas sprites.
+pub fn SpriteUv.sub_px(uv: SpriteUv, u0_px: f32, v0_px: f32, u1_px: f32, v1_px: f32) -> SpriteUv {
+    let tu0: f32 = math.clamp01(u0_px * V32_INV16)
+    let tv0: f32 = math.clamp01(v0_px * V32_INV16)
+    let tu1: f32 = math.clamp01(u1_px * V32_INV16)
+    let tv1: f32 = math.clamp01(v1_px * V32_INV16)
+    let du: f32 = uv.u1 - uv.u0
+    let dv: f32 = uv.v1 - uv.v0
+    SpriteUv {
+        u0: uv.u0 + du * tu0,
+        v0: uv.v0 + dv * tv0,
+        u1: uv.u0 + du * tu1,
+        v1: uv.v0 + dv * tv1,
+    }
+}
+
+/// Returns `true` when `uv` has zero width and zero height (or contains a non-finite coordinate).
+pub fn SpriteUv.is_empty(uv: SpriteUv) -> bool {
+    if !std.f32.is_finite(uv.u0) || !std.f32.is_finite(uv.v0)
+        || !std.f32.is_finite(uv.u1) || !std.f32.is_finite(uv.v1)
+    {
+        return true
+    }
+    uv.u0 == uv.u1 && uv.v0 == uv.v1
+}
+
+/// Per-face `SpriteUv` table indexed by canonical `FACE_DOWN..=FACE_EAST` (`0..=5`).
+pub struct FaceUvs {
+    /// Six face UV sub-rectangles ordered `[down, up, north, south, west, east]`.
+    pub faces: [SpriteUv; 6],
+}
+
+/// Creates a `FaceUvs` applying `uv` to all six faces.
+pub fn FaceUvs.uniform(uv: SpriteUv) -> FaceUvs {
+    FaceUvs { faces: [uv, uv, uv, uv, uv, uv] }
+}
+
+/// Creates a `FaceUvs` with distinct `top` (`+Y`), `bottom` (`-Y`), and `side` (`N/S/W/E`) UVs.
+pub fn FaceUvs.top_bottom_side(top: SpriteUv, bottom: SpriteUv, side: SpriteUv) -> FaceUvs {
+    FaceUvs { faces: [bottom, top, side, side, side, side] }
+}
+
+/// Returns a copy of `uvs` with canonical `face` (`0..=5`) replaced by `uv`.
+/// Leaves `uvs` unchanged when `face >= 6`.
+pub fn FaceUvs.with_face(uvs: FaceUvs, face: u8, uv: SpriteUv) -> FaceUvs {
+    if face >= 6u8 {
+        return uvs
+    }
+    let next: [SpriteUv; 6] = uvs.faces
+    next[face.to_u64()] = uv
+    FaceUvs { faces: next }
+}
+
+/// Streaming zero-repack builder emitting packed `32 B` little-endian `MeshVertex` bytes
+/// and `u32` CCW triangle indices for `gpu.MeshRenderer.upload_mesh`.
+pub struct Vertex32Builder {
+    /// Packed `32 B` little-endian vertex records (length is a multiple of `32`).
+    pub verts: Vec<u8>,
+    /// Packed `u32` CCW triangle indices (length is a multiple of `3`).
+    pub indices: Vec<u32>,
+}
+
+/// Creates an empty `Vertex32Builder`.
+pub fn Vertex32Builder.new() -> Vertex32Builder {
+    Vertex32Builder {
+        verts: Vec.new<u8>(),
+        indices: Vec.new<u32>(),
+    }
+}
+
+/// Creates an empty `Vertex32Builder` pre-sized for `vert_cap` vertices and `index_cap` indices.
+pub fn Vertex32Builder.with_capacity(vert_cap: u64, index_cap: u64) -> Vertex32Builder {
+    let byte_cap: u64 = if vert_cap <= std.u64.MAX / VERTEX32_BYTES {
+        vert_cap * VERTEX32_BYTES
+    } else {
+        0u64
+    }
+    Vertex32Builder {
+        verts: Vec.with_capacity<u8>(byte_cap),
+        indices: Vec.with_capacity<u32>(index_cap),
+    }
+}
+
+/// Clears all emitted vertices and indices while keeping allocated capacity for reuse.
+pub fn Vertex32Builder.clear(mut b: Vertex32Builder) {
+    b.verts.clear()
+    b.indices.clear()
+}
+
+/// Returns the number of packed 32-byte vertices currently stored in `b`.
+pub fn Vertex32Builder.vertex_count(b: Vertex32Builder) -> u64 {
+    b.verts.len() / VERTEX32_BYTES
+}
+
+/// Returns the number of `u32` triangle indices currently stored in `b`.
+pub fn Vertex32Builder.index_count(b: Vertex32Builder) -> u64 {
+    b.indices.len()
+}
+
+/// Serializes `b.indices` into contiguous little-endian `u32` bytes matching
+/// `gpu.MeshRenderer.upload_mesh`'s `indices: [u8]` parameter.
+pub fn Vertex32Builder.indices_bytes_le(b: Vertex32Builder) -> Vec<u8> {
+    let n: u64 = b.indices.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * VERTEX32_INDEX_BYTES)
+    for i in 0..n {
+        out.push_u32_le(b.indices[i])
+    }
+    out.into_vec()
+}
+
+/// Returns the single-bit mask `1 << face` for `face in 0..6`, or `0` when out of range.
+pub fn face_bit(face: u8) -> u8 {
+    if face < 6u8 { 1u8 << face } else { 0u8 }
+}
+
+/// Clears any diagonal neighbor bit whose two adjacent cardinal bits are not both set.
+pub fn ctm_canonical_mask(neighbor_mask_8: u8) -> u8 {
+    let card: u8 = neighbor_mask_8 & (CTM_N | CTM_E | CTM_S | CTM_W)
+    let diag_ok: u8 = 0u8
+    if (card & (CTM_N | CTM_E)) == (CTM_N | CTM_E) { diag_ok = diag_ok | CTM_NE }
+    if (card & (CTM_S | CTM_E)) == (CTM_S | CTM_E) { diag_ok = diag_ok | CTM_SE }
+    if (card & (CTM_S | CTM_W)) == (CTM_S | CTM_W) { diag_ok = diag_ok | CTM_SW }
+    if (card & (CTM_N | CTM_W)) == (CTM_N | CTM_W) { diag_ok = diag_ok | CTM_NW }
+    card | (neighbor_mask_8 & diag_ok)
+}
+
+/// Maps an 8-neighbor coplanar bitmask (`N=1, NE=2, E=4, SE=8, S=16, SW=32, W=64, NW=128`)
+/// to its canonical 47-tile OptiFine/CTM index in `0..=46`, ignoring diagonals unless both
+/// adjacent cardinals connect. Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn ctm_47_tile_index(neighbor_mask_8: u8) -> u8 {
+    let masked: u8 = ctm_canonical_mask(neighbor_mask_8)
+    CTM_LUT_256[masked.to_u64()]
+}
+
+priv fn v32_sign_not_zero(v: f32) -> f32 {
+    if v >= 0.0f32 { 1.0f32 } else { -1.0f32 }
+}
+
+priv fn v32_f32_to_snorm16(v: f32) -> i16 {
+    let c: f32 = math.clamp_f32(v, -1.0f32, 1.0f32)
+    let scaled: f32 = if c >= 0.0f32 {
+        std.f32.floor(c * 32767.0f32 + 0.5f32)
+    } else {
+        std.f32.ceil(c * 32767.0f32 - 0.5f32)
+    }
+    math.clamp_f32(scaled, -32767.0f32, 32767.0f32).to_i32().to_i16()
+}
+
+priv fn v32_f32_to_unorm16(v: f32) -> u16 {
+    let c: f32 = math.clamp01(v)
+    let scaled: f32 = std.f32.floor(c * 65535.0f32 + 0.5f32)
+    math.clamp_f32(scaled, 0.0f32, 65535.0f32).to_u32().to_u16()
+}
+
+priv fn v32_finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_finite(v) { v } else { 0.0f32 }
+}
+
+/// Encodes a 3D direction vector into signed-normalized `i16x2` octahedral coordinates,
+/// matching the exact inverse of `octDecode` in `packages/engine/gpu/shaders3d.blood`.
+/// Zero, near-zero, and non-finite inputs fall back to `(0, 1, 0)` (`(0, 32767)`).
+/// Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn oct_encode_snorm16(nx: f32, ny: f32, nz: f32) -> (i16, i16) {
+    if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
+        return (0i16, 32767i16)
+    }
+    let sx: f32 = nx
+    let sy: f32 = ny
+    let sz: f32 = nz
+    let l1: f32 = std.f32.abs(sx) + std.f32.abs(sy) + std.f32.abs(sz)
+    if !std.f32.is_finite(l1) {
+        sx = sx * 0.25f32
+        sy = sy * 0.25f32
+        sz = sz * 0.25f32
+        l1 = std.f32.abs(sx) + std.f32.abs(sy) + std.f32.abs(sz)
+    }
+    if !(l1 > 1.0e-30f32) || !std.f32.is_finite(l1) {
+        return (0i16, 32767i16)
+    }
+    let ex: f32 = sx / l1
+    let ey: f32 = sy / l1
+    if sz < 0.0f32 {
+        let fx: f32 = (1.0f32 - std.f32.abs(ey)) * v32_sign_not_zero(ex)
+        let fy: f32 = (1.0f32 - std.f32.abs(ex)) * v32_sign_not_zero(ey)
+        return (v32_f32_to_snorm16(fx), v32_f32_to_snorm16(fy))
+    }
+    (v32_f32_to_snorm16(ex), v32_f32_to_snorm16(ey))
+}
+
+/// Decodes signed-normalized `i16x2` octahedral coordinates back into a unit 3D vector,
+/// mirroring OpenGL `GL_SHORT` normalization (`max(c / 32767.0, -1.0)`) and `octDecode`
+/// in `packages/engine/gpu/shaders3d.blood`. Performs zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn oct_decode_snorm16(ox: i16, oy: i16) -> (f32, f32, f32) {
+    let ex: f32 = math.clamp_f32(ox.to_i32().to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let ey: f32 = math.clamp_f32(oy.to_i32().to_f32() / 32767.0f32, -1.0f32, 1.0f32)
+    let vx: f32 = ex
+    let vy: f32 = ey
+    let vz: f32 = 1.0f32 - std.f32.abs(ex) - std.f32.abs(ey)
+    if vz < 0.0f32 {
+        let fx: f32 = (1.0f32 - std.f32.abs(vy)) * v32_sign_not_zero(vx)
+        let fy: f32 = (1.0f32 - std.f32.abs(vx)) * v32_sign_not_zero(vy)
+        vx = fx
+        vy = fy
+    }
+    let len_sq: f32 = vx * vx + vy * vy + vz * vz
+    if !(len_sq > 1.0e-8f32) || !std.f32.is_finite(len_sq) {
+        return (0.0f32, 1.0f32, 0.0f32)
+    }
+    let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+    (vx * inv, vy * inv, vz * inv)
+}
+
+/// Serializes one `Vertex32` (`32 B`) in exact little-endian layout into `out[off .. off + 32]`.
+/// Returns `false` without writing if `out` does not hold `32` bytes starting at `off`.
+pub fn write_vertex32_le(mut out: [u8], off: u64, v: Vertex32) -> bool {
+    if off > out.len() || out.len() - off < VERTEX32_BYTES {
+        return false
+    }
+    std.bytes.store_u32_le_slice(mut out, off + 0u64, v.pos[0].to_bits())
+    std.bytes.store_u32_le_slice(mut out, off + 4u64, v.pos[1].to_bits())
+    std.bytes.store_u32_le_slice(mut out, off + 8u64, v.pos[2].to_bits())
+    std.bytes.store_u16_le_slice(mut out, off + 12u64, v.oct_norm_tan[0].to_u16())
+    std.bytes.store_u16_le_slice(mut out, off + 14u64, v.oct_norm_tan[1].to_u16())
+    std.bytes.store_u16_le_slice(mut out, off + 16u64, v.oct_norm_tan[2].to_u16())
+    std.bytes.store_u16_le_slice(mut out, off + 18u64, v.oct_norm_tan[3].to_u16())
+    std.bytes.store_u16_le_slice(mut out, off + 20u64, v.uv[0])
+    std.bytes.store_u16_le_slice(mut out, off + 22u64, v.uv[1])
+    out[off + 24u64] = v.joints[0]
+    out[off + 25u64] = v.joints[1]
+    out[off + 26u64] = v.joints[2]
+    out[off + 27u64] = v.joints[3]
+    out[off + 28u64] = v.weights[0]
+    out[off + 29u64] = v.weights[1]
+    out[off + 30u64] = v.weights[2]
+    out[off + 31u64] = v.weights[3]
+    true
+}
+
+/// Reads one `Vertex32` (`32 B`) in exact little-endian layout from `bytes[off .. off + 32]`,
+/// returning `.None` if `bytes` is truncated at `off`.
+pub fn read_vertex32_le(bytes: [u8], off: u64) -> Option<Vertex32> {
+    if off > bytes.len() || bytes.len() - off < VERTEX32_BYTES {
+        return .None
+    }
+    .Some(Vertex32 {
+        pos: [
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 0u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 4u64)),
+            std.f32.from_bits(std.bytes.load_u32_le(bytes, off + 8u64)),
+        ],
+        oct_norm_tan: [
+            std.bytes.load_u16_le(bytes, off + 12u64).to_i16(),
+            std.bytes.load_u16_le(bytes, off + 14u64).to_i16(),
+            std.bytes.load_u16_le(bytes, off + 16u64).to_i16(),
+            std.bytes.load_u16_le(bytes, off + 18u64).to_i16(),
+        ],
+        uv: [
+            std.bytes.load_u16_le(bytes, off + 20u64),
+            std.bytes.load_u16_le(bytes, off + 22u64),
+        ],
+        joints: [
+            bytes[off + 24u64],
+            bytes[off + 25u64],
+            bytes[off + 26u64],
+            bytes[off + 27u64],
+        ],
+        weights: [
+            bytes[off + 28u64],
+            bytes[off + 29u64],
+            bytes[off + 30u64],
+            bytes[off + 31u64],
+        ],
+    })
+}
+
+priv fn v32_push_u16_le(mut out: Vec<u8>, v: u16) {
+    out.push((v & 0xFFu16).to_u8())
+    out.push(((v >> 8u16) & 0xFFu16).to_u8())
+}
+
+priv fn v32_push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+priv fn v32_norm3(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        return (0.0f32, 1.0f32, 0.0f32)
+    }
+    let sx: f32 = x
+    let sy: f32 = y
+    let sz: f32 = z
+    let len_sq: f32 = sx * sx + sy * sy + sz * sz
+    if !std.f32.is_finite(len_sq) {
+        let m: f32 = std.f32.max(std.f32.abs(sx), std.f32.max(std.f32.abs(sy), std.f32.abs(sz)))
+        if !(m > 0.0f32) {
+            return (0.0f32, 1.0f32, 0.0f32)
+        }
+        sx = sx / m
+        sy = sy / m
+        sz = sz / m
+        len_sq = sx * sx + sy * sy + sz * sz
+    }
+    if !(len_sq > 1.0e-12f32) {
+        return (0.0f32, 1.0f32, 0.0f32)
+    }
+    let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+    (sx * inv, sy * inv, sz * inv)
+}
+
+priv fn v32_ortho_tangent(nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
+    let rx: f32 = if std.f32.abs(ny) < 0.99f32 { 0.0f32 } else { 1.0f32 }
+    let ry: f32 = if std.f32.abs(ny) < 0.99f32 { 1.0f32 } else { 0.0f32 }
+    let cx: f32 = ry * nz
+    let cy: f32 = 0.0f32 - rx * nz
+    let cz: f32 = rx * ny - ry * nx
+    let len_sq: f32 = cx * cx + cy * cy + cz * cz
+    if len_sq > 1.0e-12f32 && std.f32.is_finite(len_sq) {
+        let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+        (cx * inv, cy * inv, cz * inv)
+    } else {
+        (1.0f32, 0.0f32, 0.0f32)
+    }
+}
+
+priv fn v32_quad_tangent(p0: [f32; 3], p3: [f32; 3], nx: f32, ny: f32, nz: f32) -> (f32, f32, f32) {
+    let ex: f32 = p3[0] - p0[0]
+    let ey: f32 = p3[1] - p0[1]
+    let ez: f32 = p3[2] - p0[2]
+    let dot_n: f32 = ex * nx + ey * ny + ez * nz
+    let tx: f32 = ex - nx * dot_n
+    let ty: f32 = ey - ny * dot_n
+    let tz: f32 = ez - nz * dot_n
+    let len_sq: f32 = tx * tx + ty * ty + tz * tz
+    if len_sq > 1.0e-12f32 && std.f32.is_finite(len_sq) {
+        let inv: f32 = 1.0f32 / std.f32.sqrt(len_sq)
+        (tx * inv, ty * inv, tz * inv)
+    } else {
+        v32_ortho_tangent(nx, ny, nz)
+    }
+}
+
+priv fn v32_can_append_verts(b: Vertex32Builder, count: u64) -> bool {
+    if b.verts.len() % VERTEX32_BYTES != 0u64 {
+        return false
+    }
+    let existing: u64 = b.verts.len() / VERTEX32_BYTES
+    existing <= V32_U32_MAX_U64 && count <= V32_U32_MAX_U64 - existing
+}
+
+priv fn v32_push_raw(
+    mut b: Vertex32Builder,
+    px: f32,
+    py: f32,
+    pz: f32,
+    on: (i16, i16),
+    ot: (i16, i16),
+    u: u16,
+    v: u16,
+    joints: [u8; 4],
+    weights: [u8; 4],
+) {
+    v32_push_u32_le(mut b.verts, px.to_bits())
+    v32_push_u32_le(mut b.verts, py.to_bits())
+    v32_push_u32_le(mut b.verts, pz.to_bits())
+    v32_push_u16_le(mut b.verts, on.0.to_u16())
+    v32_push_u16_le(mut b.verts, on.1.to_u16())
+    v32_push_u16_le(mut b.verts, ot.0.to_u16())
+    v32_push_u16_le(mut b.verts, ot.1.to_u16())
+    v32_push_u16_le(mut b.verts, u)
+    v32_push_u16_le(mut b.verts, v)
+    b.verts.push(joints[0])
+    b.verts.push(joints[1])
+    b.verts.push(joints[2])
+    b.verts.push(joints[3])
+    b.verts.push(weights[0])
+    b.verts.push(weights[1])
+    b.verts.push(weights[2])
+    b.verts.push(weights[3])
+}
+
+/// Appends one pre-packed `Vertex32` record into `b.verts` and returns its vertex index,
+/// or `.None` without mutating `b` if `b.verts` is unaligned or would overflow `u32` indices.
+pub fn Vertex32Builder.push_vertex32(mut b: Vertex32Builder, v: Vertex32) -> Option<u32> {
+    if !v32_can_append_verts(b, 1u64) {
+        return .None
+    }
+    let idx: u32 = (b.verts.len() / VERTEX32_BYTES).to_u32()
+    v32_push_raw(
+        mut b,
+        v.pos[0],
+        v.pos[1],
+        v.pos[2],
+        (v.oct_norm_tan[0], v.oct_norm_tan[1]),
+        (v.oct_norm_tan[2], v.oct_norm_tan[3]),
+        v.uv[0],
+        v.uv[1],
+        v.joints,
+        v.weights,
+    )
+    .Some(idx)
+}
+
+/// Appends one rigid-tagged vertex into `b.verts`, packing `normal` and `tangent` via
+/// `oct_encode_snorm16`, clamping `u`/`v` to `[0, 1]` unorm16, and setting
+/// `joints = [bone_id, mat_id, 0, 0]` and `weights = [255, 0, 0, 0]`.
+/// Returns its vertex index, or `.None` if `b.verts` is unaligned or full.
+pub fn Vertex32Builder.push_vertex(
+    mut b: Vertex32Builder,
+    pos: [f32; 3],
+    normal: [f32; 3],
+    tangent: [f32; 3],
+    u: f32,
+    v: f32,
+    mat_id: u8,
+    bone_id: u8,
+) -> Option<u32> {
+    if !v32_can_append_verts(b, 1u64) {
+        return .None
+    }
+    let idx: u32 = (b.verts.len() / VERTEX32_BYTES).to_u32()
+    let on: (i16, i16) = oct_encode_snorm16(normal[0], normal[1], normal[2])
+    let ot: (i16, i16) = oct_encode_snorm16(tangent[0], tangent[1], tangent[2])
+    v32_push_raw(
+        mut b,
+        v32_finite_or_zero(pos[0]),
+        v32_finite_or_zero(pos[1]),
+        v32_finite_or_zero(pos[2]),
+        on,
+        ot,
+        v32_f32_to_unorm16(u),
+        v32_f32_to_unorm16(v),
+        [bone_id, mat_id, 0u8, 0u8],
+        [255u8, 0u8, 0u8, 0u8],
+    )
+    .Some(idx)
+}
+
+/// Appends one outward-facing CCW quad with corners `[p0, p1, p2, p3]` ordered
+/// `[TL, BL, BR, TR]`, mapping `uv` as `p0=(u0, v0)`, `p1=(u0, v1)`, `p2=(u1, v1)`,
+/// `p3=(u1, v0)` and emitting triangles `(0, 1, 2)` and `(0, 2, 3)`.
+///
+/// The vertex tangent is derived from `p3 - p0` orthogonalized against `normal`.
+/// Returns `1` on success, or `0` without mutating `b` if `b.verts` is unaligned or full.
+pub fn Vertex32Builder.emit_quad(
+    mut b: Vertex32Builder,
+    p0: [f32; 3],
+    p1: [f32; 3],
+    p2: [f32; 3],
+    p3: [f32; 3],
+    normal: [f32; 3],
+    uv: SpriteUv,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    if !v32_can_append_verts(b, 4u64) {
+        return 0u32
+    }
+    let (unx, uny, unz): (f32, f32, f32) = v32_norm3(normal[0], normal[1], normal[2])
+    let on: (i16, i16) = oct_encode_snorm16(unx, uny, unz)
+    let (tx, ty, tz): (f32, f32, f32) = v32_quad_tangent(p0, p3, unx, uny, unz)
+    let ot: (i16, i16) = oct_encode_snorm16(tx, ty, tz)
+    let u0: u16 = v32_f32_to_unorm16(uv.u0)
+    let v0: u16 = v32_f32_to_unorm16(uv.v0)
+    let u1: u16 = v32_f32_to_unorm16(uv.u1)
+    let v1: u16 = v32_f32_to_unorm16(uv.v1)
+    let joints: [u8; 4] = [bone_id, mat_id, 0u8, 0u8]
+    let weights: [u8; 4] = [255u8, 0u8, 0u8, 0u8]
+    let base: u32 = (b.verts.len() / VERTEX32_BYTES).to_u32()
+
+    b.verts.reserve(128u64)
+    v32_push_raw(mut b, v32_finite_or_zero(p0[0]), v32_finite_or_zero(p0[1]), v32_finite_or_zero(p0[2]), on, ot, u0, v0, joints, weights)
+    v32_push_raw(mut b, v32_finite_or_zero(p1[0]), v32_finite_or_zero(p1[1]), v32_finite_or_zero(p1[2]), on, ot, u0, v1, joints, weights)
+    v32_push_raw(mut b, v32_finite_or_zero(p2[0]), v32_finite_or_zero(p2[1]), v32_finite_or_zero(p2[2]), on, ot, u1, v1, joints, weights)
+    v32_push_raw(mut b, v32_finite_or_zero(p3[0]), v32_finite_or_zero(p3[1]), v32_finite_or_zero(p3[2]), on, ot, u1, v0, joints, weights)
+
+    b.indices.reserve(6u64)
+    b.indices.push(base)
+    b.indices.push(base + 1u32)
+    b.indices.push(base + 2u32)
+    b.indices.push(base)
+    b.indices.push(base + 2u32)
+    b.indices.push(base + 3u32)
+    1u32
+}
+
+priv fn v32_auto_face_uv(
+    base: SpriteUv,
+    face: u8,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+) -> SpriteUv {
+    if face == FACE_DOWN {
+        SpriteUv.sub_px(base, x0, 16.0f32 - z1, x1, 16.0f32 - z0)
+    } else if face == FACE_UP {
+        SpriteUv.sub_px(base, x0, z0, x1, z1)
+    } else if face == FACE_NORTH {
+        SpriteUv.sub_px(base, 16.0f32 - x1, 16.0f32 - y1, 16.0f32 - x0, 16.0f32 - y0)
+    } else if face == FACE_SOUTH {
+        SpriteUv.sub_px(base, x0, 16.0f32 - y1, x1, 16.0f32 - y0)
+    } else if face == FACE_WEST {
+        SpriteUv.sub_px(base, z0, 16.0f32 - y1, z1, 16.0f32 - y0)
+    } else {
+        SpriteUv.sub_px(base, 16.0f32 - z1, 16.0f32 - y1, 16.0f32 - z0, 16.0f32 - y0)
+    }
+}
+
+priv fn v32_popcount_6(mask: u8) -> u64 {
+    let m: u64 = (mask & FACE_MASK_ALL).to_u64()
+    (m & 1u64)
+        + ((m >> 1u64) & 1u64)
+        + ((m >> 2u64) & 1u64)
+        + ((m >> 3u64) & 1u64)
+        + ((m >> 4u64) & 1u64)
+        + ((m >> 5u64) & 1u64)
+}
+
+priv fn v32_emit_box_px_inner(
+    mut b: Vertex32Builder,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    face_uvs: FaceUvs,
+    face_mask: u8,
+    mat_id: u8,
+    bone_id: u8,
+    auto_uv: bool,
+) -> u32 {
+    if !std.f32.is_finite(x0) || !std.f32.is_finite(y0) || !std.f32.is_finite(z0)
+        || !std.f32.is_finite(x1) || !std.f32.is_finite(y1) || !std.f32.is_finite(z1)
+    {
+        return 0u32
+    }
+    if !(x1 > x0 && y1 > y0 && z1 > z0) {
+        return 0u32
+    }
+    let mask: u8 = face_mask & FACE_MASK_ALL
+    if mask == 0u8 {
+        return 0u32
+    }
+    let face_count: u64 = v32_popcount_6(mask)
+    if !v32_can_append_verts(b, face_count * 4u64) {
+        return 0u32
+    }
+
+    let bx0: f32 = x0 * V32_INV16
+    let by0: f32 = y0 * V32_INV16
+    let bz0: f32 = z0 * V32_INV16
+    let bx1: f32 = x1 * V32_INV16
+    let by1: f32 = y1 * V32_INV16
+    let bz1: f32 = z1 * V32_INV16
+    let emitted: u32 = 0u32
+
+    if (mask & FACE_MASK_DOWN) != 0u8 {
+        let uv: SpriteUv = if auto_uv {
+            v32_auto_face_uv(face_uvs.faces[0u64], FACE_DOWN, x0, y0, z0, x1, y1, z1)
+        } else {
+            face_uvs.faces[0u64]
+        }
+        emitted += b.emit_quad(
+            [bx0, by0, bz1], [bx0, by0, bz0], [bx1, by0, bz0], [bx1, by0, bz1],
+            [0.0f32, -1.0f32, 0.0f32], uv, mat_id, bone_id,
+        )
+    }
+    if (mask & FACE_MASK_UP) != 0u8 {
+        let uv: SpriteUv = if auto_uv {
+            v32_auto_face_uv(face_uvs.faces[1u64], FACE_UP, x0, y0, z0, x1, y1, z1)
+        } else {
+            face_uvs.faces[1u64]
+        }
+        emitted += b.emit_quad(
+            [bx0, by1, bz0], [bx0, by1, bz1], [bx1, by1, bz1], [bx1, by1, bz0],
+            [0.0f32, 1.0f32, 0.0f32], uv, mat_id, bone_id,
+        )
+    }
+    if (mask & FACE_MASK_NORTH) != 0u8 {
+        let uv: SpriteUv = if auto_uv {
+            v32_auto_face_uv(face_uvs.faces[2u64], FACE_NORTH, x0, y0, z0, x1, y1, z1)
+        } else {
+            face_uvs.faces[2u64]
+        }
+        emitted += b.emit_quad(
+            [bx1, by1, bz0], [bx1, by0, bz0], [bx0, by0, bz0], [bx0, by1, bz0],
+            [0.0f32, 0.0f32, -1.0f32], uv, mat_id, bone_id,
+        )
+    }
+    if (mask & FACE_MASK_SOUTH) != 0u8 {
+        let uv: SpriteUv = if auto_uv {
+            v32_auto_face_uv(face_uvs.faces[3u64], FACE_SOUTH, x0, y0, z0, x1, y1, z1)
+        } else {
+            face_uvs.faces[3u64]
+        }
+        emitted += b.emit_quad(
+            [bx0, by1, bz1], [bx0, by0, bz1], [bx1, by0, bz1], [bx1, by1, bz1],
+            [0.0f32, 0.0f32, 1.0f32], uv, mat_id, bone_id,
+        )
+    }
+    if (mask & FACE_MASK_WEST) != 0u8 {
+        let uv: SpriteUv = if auto_uv {
+            v32_auto_face_uv(face_uvs.faces[4u64], FACE_WEST, x0, y0, z0, x1, y1, z1)
+        } else {
+            face_uvs.faces[4u64]
+        }
+        emitted += b.emit_quad(
+            [bx0, by1, bz0], [bx0, by0, bz0], [bx0, by0, bz1], [bx0, by1, bz1],
+            [-1.0f32, 0.0f32, 0.0f32], uv, mat_id, bone_id,
+        )
+    }
+    if (mask & FACE_MASK_EAST) != 0u8 {
+        let uv: SpriteUv = if auto_uv {
+            v32_auto_face_uv(face_uvs.faces[5u64], FACE_EAST, x0, y0, z0, x1, y1, z1)
+        } else {
+            face_uvs.faces[5u64]
+        }
+        emitted += b.emit_quad(
+            [bx1, by1, bz1], [bx1, by0, bz1], [bx1, by0, bz0], [bx1, by1, bz0],
+            [1.0f32, 0.0f32, 0.0f32], uv, mat_id, bone_id,
+        )
+    }
+    emitted
+}
+
+/// Appends an axis-aligned box specified in Minecraft model pixel units (`0..16` per block,
+/// scaled by `1/16` into block-space coordinates) with outward CCW winding on every emitted face.
+///
+/// Each bit `f` (`0..=5`, `FACE_DOWN..=FACE_EAST`) in `face_mask` enables emitting face `f`;
+/// clear bits to omit hidden internal faces. Maps each face's full `face_uvs.faces[f]` rect.
+/// Returns the number of quads emitted (`0..=6`), or `0` on degenerate, non-finite, or full input.
+pub fn Vertex32Builder.emit_box_px(
+    mut b: Vertex32Builder,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    face_uvs: FaceUvs,
+    face_mask: u8,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    v32_emit_box_px_inner(mut b, x0, y0, z0, x1, y1, z1, face_uvs, face_mask, mat_id, bone_id, false)
+}
+
+/// Same as `emit_box_px`, except each emitted face's UV sub-rectangle is automatically projected
+/// proportionally to its pixel-space dimensions (matching Minecraft's default block-model UV rules)
+/// inside `face_uvs.faces[f]`.
+pub fn Vertex32Builder.emit_box_px_auto_uv(
+    mut b: Vertex32Builder,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    x1: f32,
+    y1: f32,
+    z1: f32,
+    face_uvs: FaceUvs,
+    face_mask: u8,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    v32_emit_box_px_inner(mut b, x0, y0, z0, x1, y1, z1, face_uvs, face_mask, mat_id, bone_id, true)
+}
+
+priv fn v32_emit_axis_box_px(
+    mut b: Vertex32Builder,
+    dir: u8,
+    dist0: f32,
+    dist1: f32,
+    radius: f32,
+    face_uvs: FaceUvs,
+    face_mask: u8,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    let lo: f32 = 8.0f32 - radius
+    let hi: f32 = 8.0f32 + radius
+    if dir == FACE_DOWN {
+        b.emit_box_px_auto_uv(lo, 8.0f32 - dist1, lo, hi, 8.0f32 - dist0, hi, face_uvs, face_mask, mat_id, bone_id)
+    } else if dir == FACE_UP {
+        b.emit_box_px_auto_uv(lo, 8.0f32 + dist0, lo, hi, 8.0f32 + dist1, hi, face_uvs, face_mask, mat_id, bone_id)
+    } else if dir == FACE_NORTH {
+        b.emit_box_px_auto_uv(lo, lo, 8.0f32 - dist1, hi, hi, 8.0f32 - dist0, face_uvs, face_mask, mat_id, bone_id)
+    } else if dir == FACE_SOUTH {
+        b.emit_box_px_auto_uv(lo, lo, 8.0f32 + dist0, hi, hi, 8.0f32 + dist1, face_uvs, face_mask, mat_id, bone_id)
+    } else if dir == FACE_WEST {
+        b.emit_box_px_auto_uv(8.0f32 - dist1, lo, lo, 8.0f32 - dist0, hi, hi, face_uvs, face_mask, mat_id, bone_id)
+    } else {
+        b.emit_box_px_auto_uv(8.0f32 + dist0, lo, lo, 8.0f32 + dist1, hi, hi, face_uvs, face_mask, mat_id, bone_id)
+    }
+}
+
+/// Emits a centered 6-way conduit, cable, pipe, or transmitter mesh in `[0, 16]^3` pixel space
+/// (scaled to `[0.0, 1.0]^3` block space) with automatic proportional UVs and explicit `mat_id`/`bone_id`.
+///
+/// Only the low 6 bits of `conn_mask_6` (`FACE_DOWN..=FACE_EAST`) are used. Pass an empty
+/// `collar_uv` (`u0 == u1 && v0 == v1`) to omit hub-to-arm collar sleeves. Internal touching
+/// faces between the hub, collar, and arm are culled automatically. Returns total quads emitted.
+pub fn Vertex32Builder.emit_tube_6way_px_tagged(
+    mut b: Vertex32Builder,
+    center_radius: f32,
+    arm_radius: f32,
+    conn_mask_6: u8,
+    hub_uv: SpriteUv,
+    arm_uv: SpriteUv,
+    cap_uv: SpriteUv,
+    collar_uv: SpriteUv,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    if !std.f32.is_finite(center_radius) || !(center_radius > 0.0f32) {
+        return 0u32
+    }
+    let cr: f32 = math.clamp_f32(center_radius, 0.0f32, 8.0f32)
+    let ar: f32 = if std.f32.is_finite(arm_radius) && arm_radius > 0.0f32 {
+        math.clamp_f32(arm_radius, 0.0f32, 8.0f32)
+    } else {
+        0.0f32
+    }
+    let mask: u8 = conn_mask_6 & FACE_MASK_ALL
+    let arm_len: f32 = 8.0f32 - cr
+    let has_arms: bool = ar > 0.0f32 && arm_len > 0.0f32
+    let has_collar: bool = has_arms && !collar_uv.is_empty()
+    let collar_len: f32 = if has_collar {
+        if arm_len >= 2.0f32 { 1.0f32 } else { arm_len * 0.5f32 }
+    } else {
+        0.0f32
+    }
+    let collar_r: f32 = if ar < cr {
+        math.clamp_f32(ar + 0.5f32, ar, cr)
+    } else {
+        ar
+    }
+    let first_r: f32 = if has_collar { collar_r } else { ar }
+    let hub_mask: u8 = if has_arms && first_r >= cr {
+        FACE_MASK_ALL ^ mask
+    } else {
+        FACE_MASK_ALL
+    }
+
+    let hub_lo: f32 = 8.0f32 - cr
+    let hub_hi: f32 = 8.0f32 + cr
+    let emitted: u32 = b.emit_box_px_auto_uv(
+        hub_lo, hub_lo, hub_lo, hub_hi, hub_hi, hub_hi,
+        FaceUvs.uniform(hub_uv), hub_mask, mat_id, bone_id,
+    )
+    if !has_arms || mask == 0u8 {
+        return emitted
+    }
+
+    let collar_faces: FaceUvs = FaceUvs.uniform(collar_uv)
+    let arm_base_faces: FaceUvs = FaceUvs.uniform(arm_uv)
+    for dir in 0u8..6u8 {
+        let out_bit: u8 = face_bit(dir)
+        if (mask & out_bit) == 0u8 {
+            continue
+        }
+        let opp_bit: u8 = face_bit(face_opposite(dir))
+        if has_collar {
+            let collar_mask: u8 = if collar_r > ar {
+                FACE_MASK_ALL ^ opp_bit
+            } else {
+                FACE_MASK_ALL ^ opp_bit ^ out_bit
+            }
+            emitted += v32_emit_axis_box_px(
+                mut b, dir, cr, cr + collar_len, collar_r,
+                collar_faces, collar_mask, mat_id, bone_id,
+            )
+        }
+        let arm_faces: FaceUvs = FaceUvs.with_face(arm_base_faces, dir, cap_uv)
+        let arm_mask: u8 = FACE_MASK_ALL ^ opp_bit
+        emitted += v32_emit_axis_box_px(
+            mut b, dir, cr + collar_len, 8.0f32, ar,
+            arm_faces, arm_mask, mat_id, bone_id,
+        )
+    }
+    emitted
+}
+
+/// Emits a centered 6-way conduit, cable, pipe, or transmitter mesh in pixel units with
+/// `mat_id = 0` and `bone_id = 0`. See `emit_tube_6way_px_tagged` for full geometry rules.
+pub fn Vertex32Builder.emit_tube_6way_px(
+    mut b: Vertex32Builder,
+    center_radius: f32,
+    arm_radius: f32,
+    conn_mask_6: u8,
+    hub_uv: SpriteUv,
+    arm_uv: SpriteUv,
+    cap_uv: SpriteUv,
+    collar_uv: SpriteUv,
+) -> u32 {
+    b.emit_tube_6way_px_tagged(
+        center_radius, arm_radius, conn_mask_6,
+        hub_uv, arm_uv, cap_uv, collar_uv, 0u8, 0u8,
+    )
+}
+
+/// Appends a `BakedMesh` (`40 B` `BakedVertex` records and `u32` triangle indices) into `b`.
+/// Encodes each normal and an orthogonal unit tangent via `oct_encode_snorm16`, tags rigid
+/// vertices with `joints = [bone_id, mat_id, 0, 0]` and `weights = [255, 0, 0, 0]`, and skips
+/// any triangle containing an out-of-range vertex index. Returns the number of vertices appended.
+pub fn Vertex32Builder.emit_baked_mesh(
+    mut b: Vertex32Builder,
+    m: BakedMesh,
+    mat_id: u8,
+    bone_id: u8,
+) -> u32 {
+    let vcount: u64 = m.verts.len()
+    if vcount == 0u64 || !v32_can_append_verts(b, vcount) {
+        return 0u32
+    }
+    let base: u32 = (b.verts.len() / VERTEX32_BYTES).to_u32()
+    let joints: [u8; 4] = [bone_id, mat_id, 0u8, 0u8]
+    let weights: [u8; 4] = [255u8, 0u8, 0u8, 0u8]
+    b.verts.reserve(vcount * VERTEX32_BYTES)
+    for i in 0..vcount {
+        let bv: BakedVertex = m.verts[i]
+        let (unx, uny, unz): (f32, f32, f32) = v32_norm3(bv.nx, bv.ny, bv.nz)
+        let on: (i16, i16) = oct_encode_snorm16(unx, uny, unz)
+        let (tx, ty, tz): (f32, f32, f32) = v32_ortho_tangent(unx, uny, unz)
+        let ot: (i16, i16) = oct_encode_snorm16(tx, ty, tz)
+        v32_push_raw(
+            mut b,
+            v32_finite_or_zero(bv.x),
+            v32_finite_or_zero(bv.y),
+            v32_finite_or_zero(bv.z),
+            on,
+            ot,
+            v32_f32_to_unorm16(bv.u),
+            v32_f32_to_unorm16(bv.v),
+            joints,
+            weights,
+        )
+    }
+
+    let icount: u64 = m.indices.len()
+    let tri_count: u64 = icount / 3u64
+    b.indices.reserve(tri_count * 3u64)
+    for t in 0..tri_count {
+        let k: u64 = t * 3u64
+        let i0: u32 = m.indices[k]
+        let i1: u32 = m.indices[k + 1u64]
+        let i2: u32 = m.indices[k + 2u64]
+        if i0.to_u64() < vcount && i1.to_u64() < vcount && i2.to_u64() < vcount {
+            b.indices.push(base + i0)
+            b.indices.push(base + i1)
+            b.indices.push(base + i2)
+        }
+    }
+    vcount.to_u32()
+}
+
+/// Converts a `BakedMesh` (`40 B` `MMSH` `BakedVertex`) into a fresh `Vertex32Builder`
+/// containing packed `32 B` `MeshVertex` bytes and `u32` triangle indices.
+pub fn convert_baked_mesh_to_v32(m: BakedMesh, mat_id: u8, bone_id: u8) -> Vertex32Builder {
+    let b: Vertex32Builder = Vertex32Builder.with_capacity(m.verts.len(), m.indices.len())
+    let _added: u32 = b.emit_baked_mesh(m, mat_id, bone_id)
+    b
+}

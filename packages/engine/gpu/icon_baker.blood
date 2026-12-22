@@ -1,0 +1,818 @@
+namespace gpu
+
+// Native offscreen `64x64` isometric 3D block and flat 2D item icon baker
+// (`#version 330 core`) backing `uItemSheet` (`BLK-019`).
+//
+// Safe on macOS OpenGL 4.1 Core and Windows/Linux OpenGL 3.3-4.6:
+// - Zero `layout(binding = N)` qualifiers (GL 4.2+)
+// - Reuses `MeshVertex` (`32 B`) / `msys_gl_create_mesh_vao` and
+//   `msys_gl_draw_meshes_instanced` (real `GL_DEPTH_TEST` `GL_LEQUAL`,
+//   `GL_DEPTH_MASK = GL_TRUE`, `GL_CULL_FACE = GL_TRUE`, `GL_BLEND = GL_FALSE`)
+// - Uses `GL_DEPTH24_STENCIL8` renderbuffer on `GL_DEPTH_STENCIL_ATTACHMENT`
+// - Canonical Minecraft GUI orthographic projection (`yaw = 45 deg`,
+//   `pitch = 30 deg`, `0.625` scale on a `[-1, 1]^3` cube) with vanilla
+//   directional top/left/right shading `1.0 / 0.8 / 0.6`
+//
+// Package declares `caps: []`; GPU-touching methods declare `needs { sys.SysC }`
+// without calling `provide`.
+
+/// Width and height in pixels of one baked offscreen icon tile (`64x64`, matching `ICON_TILE_SIZE`).
+pub const ICON_BAKE_SIZE: i32 = 64i32
+
+/// Exact byte length of one `64x64` `RGBA8` baked icon tile (`64 * 64 * 4 = 16,384`).
+pub const ICON_BAKE_BYTES: u64 = 16_384u64
+
+/// Canonical Minecraft GUI isometric yaw rotation in degrees around `+Y`.
+pub const ICON_BAKE_YAW_DEG: f32 = 45.0f32
+
+/// Canonical Minecraft GUI isometric pitch rotation in degrees around `+X`.
+pub const ICON_BAKE_PITCH_DEG: f32 = 30.0f32
+
+/// Canonical Minecraft GUI uniform block scale so a `[-1, 1]^3` cube fills a `16x16` slot.
+pub const ICON_BAKE_SCALE: f32 = 0.625f32
+
+/// Cube face index `0`: bottom (`-Y`), matching Minecraft `Direction.DOWN`.
+pub const ICON_BAKE_FACE_DOWN: u64 = 0u64
+
+/// Cube face index `1`: top (`+Y`), matching Minecraft `Direction.UP`.
+pub const ICON_BAKE_FACE_UP: u64 = 1u64
+
+/// Cube face index `2`: north (`-Z`), matching Minecraft `Direction.NORTH`.
+pub const ICON_BAKE_FACE_NORTH: u64 = 2u64
+
+/// Cube face index `3`: south (`+Z`), matching Minecraft `Direction.SOUTH` (visible right face).
+pub const ICON_BAKE_FACE_SOUTH: u64 = 3u64
+
+/// Cube face index `4`: west (`-X`), matching Minecraft `Direction.WEST` (visible left face).
+pub const ICON_BAKE_FACE_WEST: u64 = 4u64
+
+/// Cube face index `5`: east (`+X`), matching Minecraft `Direction.EAST`.
+pub const ICON_BAKE_FACE_EAST: u64 = 5u64
+
+/// Directional shade multiplier for the top (`+Y`) cube face.
+pub const ICON_BAKE_SHADE_TOP: f32 = 1.0f32
+
+/// Directional shade multiplier for the visible left (`-X`, and opposite `+X`) cube face.
+pub const ICON_BAKE_SHADE_LEFT: f32 = 0.8f32
+
+/// Directional shade multiplier for the visible right (`+Z`, and opposite `-Z`) cube face.
+pub const ICON_BAKE_SHADE_RIGHT: f32 = 0.6f32
+
+/// Directional shade multiplier for the bottom (`-Y`) cube face.
+pub const ICON_BAKE_SHADE_BOTTOM: f32 = 0.5f32
+
+/// `#version 330 core` vertex shader for `IconBaker` reading `MeshVertex` slots
+/// `loc 0` (`aPos`), `loc 2` (`aUv`), and `loc 3` (`aJoints.x` = face index `0..5`).
+///
+/// When `uFlat2d != 0`, keeps only face `3` (`+Z` CCW full-slot quad in `[-1, 1]^2`)
+/// sampling `uFaceUv[0]` at shade `1.0`, collapsing the other 5 faces off-clip.
+pub const VSH_ICON_BAKE: str = """
+#version 330 core
+layout(location = 0) in vec3 aPos;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in uvec4 aJoints;
+
+uniform mat4 uMvp;
+uniform vec4 uFaceUv[6];
+uniform int uFlat2d;
+
+out vec2 vUv;
+flat out float vShade;
+
+const float FACE_SHADE[6] = float[6](0.5, 1.0, 0.6, 0.6, 0.8, 0.8);
+
+void main() {
+    uint face = min(aJoints.x, 5u);
+    if (uFlat2d != 0) {
+        if (face != 3u) {
+            gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+            vUv = vec2(0.0);
+            vShade = 1.0;
+            return;
+        }
+        vec4 rect = uFaceUv[0];
+        vUv = mix(rect.xy, rect.zw, aUv);
+        vShade = 1.0;
+        gl_Position = vec4(aPos.xy, 0.0, 1.0);
+        return;
+    }
+    vec4 rect = uFaceUv[int(face)];
+    vUv = mix(rect.xy, rect.zw, aUv);
+    vShade = FACE_SHADE[int(face)];
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+"""
+
+/// `#version 330 core` fragment shader for `IconBaker`.
+///
+/// Samples `uAtlas` (bound to texture unit `0`), multiplies by `uTint` and directional
+/// `vShade`, and discards texels whose output alpha would round to `0` in `RGBA8`.
+pub const FSH_ICON_BAKE: str = """
+#version 330 core
+in vec2 vUv;
+flat in float vShade;
+
+uniform sampler2D uAtlas;
+uniform vec4 uTint;
+
+out vec4 fragColor;
+
+void main() {
+    vec4 texel = texture(uAtlas, vUv);
+    float outAlpha = texel.a * uTint.a;
+    if (outAlpha <= 0.004) {
+        discard;
+    }
+    fragColor = vec4(texel.rgb * uTint.rgb * vShade, outAlpha);
+}
+"""
+
+priv const IB_GL_NEAREST: i32 = 0x2600i32
+priv const IB_GL_CLAMP_TO_EDGE: i32 = 0x812Fi32
+priv const IB_GL_UNSIGNED_BYTE: u32 = 0x1401u32
+priv const IB_GL_RGBA: u32 = 0x1908u32
+priv const IB_GL_RGBA8: u32 = 0x8058u32
+priv const IB_GL_ARRAY_BUFFER: u32 = 0x8892u32
+priv const IB_GL_STREAM_DRAW: u32 = 0x88E0u32
+priv const IB_GL_STATIC_DRAW: u32 = 0x88E4u32
+
+priv const IB_CUBE_INDICES: u32 = 36u32
+priv const IB_CUBE_VBO_BYTES: u64 = 768u64
+priv const IB_CUBE_EBO_BYTES: u64 = 144u64
+priv const IB_ROW_BYTES: u64 = 256u64
+priv const IB_ORTHO_DEPTH: f32 = 2.0f32
+
+/// Descriptor for one `64x64` offscreen isometric block or flat 2D item icon bake.
+pub struct IconBakeJob {
+    /// Numeric block or item definition identifier associated with this bake.
+    pub def_id: u32,
+    /// When `true`, renders a flat full-slot 2D sprite using `face_uvs[0]` at shade `1.0`.
+    pub is_flat_2d: bool,
+    /// Per-face normalized atlas UV rectangles `[u0, v0, u1, v1]` ordered `[Down, Up, North, South, West, East]`.
+    pub face_uvs: [[f32; 4]; 6],
+    /// Canonical `0xRRGGBBAA` tint multiplier applied to sampled texels (`0xFFFF_FFFF` for neutral white).
+    pub tint_rgba: u32,
+}
+
+/// Creates a 3D isometric cube `IconBakeJob` with per-face UV rectangles and `0xRRGGBBAA` tint.
+pub fn IconBakeJob.cube(def_id: u32, face_uvs: [[f32; 4]; 6], tint_rgba: u32) -> IconBakeJob {
+    IconBakeJob {
+        def_id: def_id,
+        is_flat_2d: false,
+        face_uvs: face_uvs,
+        tint_rgba: tint_rgba,
+    }
+}
+
+/// Creates a 3D isometric cube `IconBakeJob` sharing one `[u0, v0, u1, v1]` UV rect across all 6 faces.
+pub fn IconBakeJob.uniform_cube(def_id: u32, uv: [f32; 4], tint_rgba: u32) -> IconBakeJob {
+    IconBakeJob {
+        def_id: def_id,
+        is_flat_2d: false,
+        face_uvs: [uv, uv, uv, uv, uv, uv],
+        tint_rgba: tint_rgba,
+    }
+}
+
+/// Creates a flat 2D sprite `IconBakeJob` sampling `uv` across the full `64x64` slot.
+pub fn IconBakeJob.flat(def_id: u32, uv: [f32; 4], tint_rgba: u32) -> IconBakeJob {
+    IconBakeJob {
+        def_id: def_id,
+        is_flat_2d: true,
+        face_uvs: [uv, uv, uv, uv, uv, uv],
+        tint_rgba: tint_rgba,
+    }
+}
+
+/// Owned offscreen `64x64` OpenGL framebuffer, `GL_DEPTH24_STENCIL8` renderbuffer,
+/// static cube mesh buffers/VAO, linked shader program, and reusable readback scratch
+/// buffers for zero-allocation-per-bake icon generation.
+pub struct IconBaker {
+    /// Offscreen `64x64` framebuffer owning `color_tex` and `depth_rbo` (`0` when unallocated).
+    pub fbo: u32,
+    /// Offscreen `64x64` `GL_RGBA8` color texture (`GL_NEAREST`, `GL_CLAMP_TO_EDGE`, `0` when unallocated).
+    pub color_tex: u32,
+    /// Offscreen `64x64` `GL_DEPTH24_STENCIL8` renderbuffer (`0` when unallocated).
+    pub depth_rbo: u32,
+    /// Linked OpenGL program compiled from `VSH_ICON_BAKE` and `FSH_ICON_BAKE` (`0` when uncompiled).
+    pub prog: u32,
+    /// Mesh VAO wrapping the static 24-vertex cube `vbo`, 36-index `ebo`, and `inst_vbo`.
+    pub vao: u32,
+    /// Static vertex buffer holding 24 `MeshVertex` records (`768` bytes) for `[-1, 1]^3`.
+    pub vbo: u32,
+    /// Static element buffer holding 36 `u32` CCW triangle indices (`144` bytes).
+    pub ebo: u32,
+    /// Single-instance `64`-byte `MeshInstance` buffer required by `msys_gl_create_mesh_vao`.
+    pub inst_vbo: u32,
+    /// Reusable `64x64` `RGBA8` readback scratch buffer (`16,384` bytes once initialized).
+    priv read_buf: Vec<u8>,
+    /// Reusable `64x64` `RGBA8` vertically flipped upload buffer (`16,384` bytes once initialized).
+    priv flip_buf: Vec<u8>,
+    /// True when all GPU resources and the baker shader program are live.
+    pub ready: bool,
+    /// Cumulative number of completed offscreen icon bakes (saturating).
+    pub baked_count: u64,
+}
+
+/// Creates a zeroed, uninitialized `IconBaker` without touching OpenGL or allocating heap memory.
+pub fn IconBaker.new() -> IconBaker {
+    IconBaker {
+        fbo: 0u32,
+        color_tex: 0u32,
+        depth_rbo: 0u32,
+        prog: 0u32,
+        vao: 0u32,
+        vbo: 0u32,
+        ebo: 0u32,
+        inst_vbo: 0u32,
+        read_buf: Vec.new<u8>(),
+        flip_buf: Vec.new<u8>(),
+        ready: false,
+        baked_count: 0u64,
+    }
+}
+
+/// Returns the canonical directional GUI shading factor for cube face index `face`
+/// (`0` Down = `0.5`, `1` Up = `1.0`, `2` North = `0.6`, `3` South = `0.6`,
+/// `4` West = `0.8`, `5` East = `0.8`). Returns `1.0` for indices outside `0..6`.
+pub fn icon_face_shade(face: u64) -> f32 {
+    if face == ICON_BAKE_FACE_DOWN {
+        ICON_BAKE_SHADE_BOTTOM
+    } else if face == ICON_BAKE_FACE_UP {
+        ICON_BAKE_SHADE_TOP
+    } else if face == ICON_BAKE_FACE_WEST || face == ICON_BAKE_FACE_EAST {
+        ICON_BAKE_SHADE_LEFT
+    } else if face == ICON_BAKE_FACE_SOUTH || face == ICON_BAKE_FACE_NORTH {
+        ICON_BAKE_SHADE_RIGHT
+    } else {
+        1.0f32
+    }
+}
+
+/// Unpacks a canonical `0xRRGGBBAA` packed color into normalized `[0.0, 1.0]` floats `(r, g, b, a)`.
+pub fn icon_unpack_rgba_f32(rgba: u32) -> (f32, f32, f32, f32) {
+    let inv: f32 = 1.0f32 / 255.0f32
+    let r: f32 = ((rgba >> 24u32) & 0xFFu32).to_f32() * inv
+    let g: f32 = ((rgba >> 16u32) & 0xFFu32).to_f32() * inv
+    let b: f32 = ((rgba >> 8u32) & 0xFFu32).to_f32() * inv
+    let a: f32 = (rgba & 0xFFu32).to_f32() * inv
+    (r, g, b, a)
+}
+
+/// Builds the canonical column-major OpenGL orthographic MVP matrix for baking a
+/// `[-1, 1]^3` cube at `yaw = 45` degrees (`+Y`), `pitch = 30` degrees (`+X`), and
+/// `0.625` uniform scale with depth planes `[-2, 2]` (no corner clipping).
+///
+/// Projected bounds for all 8 corners of `[-1, 1]^3` are strictly inside `[-1, 1]^3`:
+/// `|x| <= 0.625 * sqrt(2) ~= 0.8839`, `|y| <= 0.625 * (cos 30 + sin 30 * sqrt(2)) ~= 0.9832`,
+/// and `|z| <= 0.5413`.
+pub fn build_isometric_mvp() -> [f32; 16] {
+    let yaw: f32 = ICON_BAKE_YAW_DEG * math.DEG_TO_RAD
+    let pitch: f32 = ICON_BAKE_PITCH_DEG * math.DEG_TO_RAD
+    let ry: math.M4 = math.m4_rotate_y(yaw)
+    let rx: math.M4 = math.m4_rotate_x(pitch)
+    let sc: math.M4 = math.m4_scale(math.v3(ICON_BAKE_SCALE, ICON_BAKE_SCALE, ICON_BAKE_SCALE))
+    let proj: math.M4 = math.m4_ortho(
+        -1.0f32,
+        1.0f32,
+        -1.0f32,
+        1.0f32,
+        -IB_ORTHO_DEPTH,
+        IB_ORTHO_DEPTH,
+    )
+    let rot: math.M4 = math.m4_mul(rx, ry)
+    let model: math.M4 = math.m4_mul(sc, rot)
+    math.m4_mul(proj, model).m
+}
+
+priv fn ib_finite_or_zero(v: f32) -> f32 {
+    if std.f32.is_finite(v) {
+        v
+    } else {
+        0.0f32
+    }
+}
+
+priv fn ib_cube_corner_pos(face: u64, corner: u64) -> (f32, f32, f32) {
+    // Outward CCW winding when viewed from outside each face, triangles (0, 1, 2) and (0, 2, 3).
+    if face == ICON_BAKE_FACE_DOWN {
+        if corner == 0u64 {
+            (-1.0f32, -1.0f32, -1.0f32)
+        } else if corner == 1u64 {
+            (1.0f32, -1.0f32, -1.0f32)
+        } else if corner == 2u64 {
+            (1.0f32, -1.0f32, 1.0f32)
+        } else {
+            (-1.0f32, -1.0f32, 1.0f32)
+        }
+    } else if face == ICON_BAKE_FACE_UP {
+        if corner == 0u64 {
+            (-1.0f32, 1.0f32, 1.0f32)
+        } else if corner == 1u64 {
+            (1.0f32, 1.0f32, 1.0f32)
+        } else if corner == 2u64 {
+            (1.0f32, 1.0f32, -1.0f32)
+        } else {
+            (-1.0f32, 1.0f32, -1.0f32)
+        }
+    } else if face == ICON_BAKE_FACE_NORTH {
+        if corner == 0u64 {
+            (1.0f32, -1.0f32, -1.0f32)
+        } else if corner == 1u64 {
+            (-1.0f32, -1.0f32, -1.0f32)
+        } else if corner == 2u64 {
+            (-1.0f32, 1.0f32, -1.0f32)
+        } else {
+            (1.0f32, 1.0f32, -1.0f32)
+        }
+    } else if face == ICON_BAKE_FACE_SOUTH {
+        if corner == 0u64 {
+            (-1.0f32, -1.0f32, 1.0f32)
+        } else if corner == 1u64 {
+            (1.0f32, -1.0f32, 1.0f32)
+        } else if corner == 2u64 {
+            (1.0f32, 1.0f32, 1.0f32)
+        } else {
+            (-1.0f32, 1.0f32, 1.0f32)
+        }
+    } else if face == ICON_BAKE_FACE_WEST {
+        if corner == 0u64 {
+            (-1.0f32, -1.0f32, -1.0f32)
+        } else if corner == 1u64 {
+            (-1.0f32, -1.0f32, 1.0f32)
+        } else if corner == 2u64 {
+            (-1.0f32, 1.0f32, 1.0f32)
+        } else {
+            (-1.0f32, 1.0f32, -1.0f32)
+        }
+    } else {
+        if corner == 0u64 {
+            (1.0f32, -1.0f32, 1.0f32)
+        } else if corner == 1u64 {
+            (1.0f32, -1.0f32, -1.0f32)
+        } else if corner == 2u64 {
+            (1.0f32, 1.0f32, -1.0f32)
+        } else {
+            (1.0f32, 1.0f32, 1.0f32)
+        }
+    }
+}
+
+priv fn ib_cube_corner_uv(corner: u64) -> [u16; 2] {
+    // Top-down atlas UV order: v = 0 at top edge (+Y), v = 1 at bottom edge (-Y).
+    if corner == 0u64 {
+        [0u16, 65535u16]
+    } else if corner == 1u64 {
+        [65535u16, 65535u16]
+    } else if corner == 2u64 {
+        [65535u16, 0u16]
+    } else {
+        [0u16, 0u16]
+    }
+}
+
+priv fn ib_fill_cube_buffers(mut verts_out: [u8], mut idx_out: [u8]) {
+    let face: u64 = 0u64
+    let v_idx: u64 = 0u64
+    let i_off: u64 = 0u64
+    while face < 6u64 {
+        let base: u32 = v_idx.to_u32()
+        let corner: u64 = 0u64
+        while corner < 4u64 {
+            let p: (f32, f32, f32) = ib_cube_corner_pos(face, corner)
+            let uv: [u16; 2] = ib_cube_corner_uv(corner)
+            let mv: MeshVertex = MeshVertex {
+                pos: [p.0, p.1, p.2],
+                oct_norm_tan: [0i16, 0i16, 0i16, 0i16],
+                uv: uv,
+                joints: [face.to_u8(), 0u8, 0u8, 0u8],
+                weights: [255u8, 0u8, 0u8, 0u8],
+            }
+            write_mesh_vertex_le(mut verts_out, v_idx * MESH_VERTEX_BYTES, mv)
+            v_idx += 1u64
+            corner += 1u64
+        }
+        wire.put_u32_le(mut idx_out, i_off + 0u64, base + 0u32)
+        wire.put_u32_le(mut idx_out, i_off + 4u64, base + 1u32)
+        wire.put_u32_le(mut idx_out, i_off + 8u64, base + 2u32)
+        wire.put_u32_le(mut idx_out, i_off + 12u64, base + 0u32)
+        wire.put_u32_le(mut idx_out, i_off + 16u64, base + 2u32)
+        wire.put_u32_le(mut idx_out, i_off + 20u64, base + 3u32)
+        i_off += 24u64
+        face += 1u64
+    }
+}
+
+priv fn ib_transform_point(m: [f32; 16], p: (f32, f32, f32)) -> (f32, f32, f32) {
+    let x: f32 = m[0] * p.0 + m[4] * p.1 + m[8] * p.2 + m[12]
+    let y: f32 = m[1] * p.0 + m[5] * p.1 + m[9] * p.2 + m[13]
+    let z: f32 = m[2] * p.0 + m[6] * p.1 + m[10] * p.2 + m[14]
+    (x, y, z)
+}
+
+priv fn ib_shade_channel(ch: u32, shade: f32) -> u8 {
+    let scaled: f32 = std.num.clamp<f32>(ch.to_f32() * shade, 0.0f32, 255.0f32)
+    std.f32.floor(scaled + 0.5f32).to_u8()
+}
+
+priv fn ib_edge2d(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+/// Vertically flips a `64x64` `RGBA8` image from bottom-up `glReadPixels` order into
+/// top-down `uItemSheet` / PNG row order (or vice versa). Returns `false` if either
+/// slice is shorter than `ICON_BAKE_BYTES` (`16,384`).
+pub fn icon_flip_rows_rgba8(src: [u8], mut dst: [u8]) -> bool {
+    if src.len() < ICON_BAKE_BYTES || dst.len() < ICON_BAKE_BYTES {
+        return false
+    }
+    let y: u64 = 0u64
+    let h: u64 = ICON_BAKE_SIZE.to_u64()
+    while y < h {
+        let src_row: u64 = (h - 1u64 - y) * IB_ROW_BYTES
+        let dst_row: u64 = y * IB_ROW_BYTES
+        let x: u64 = 0u64
+        while x < IB_ROW_BYTES {
+            dst[dst_row + x] = src[src_row + x]
+            x += 1u64
+        }
+        y += 1u64
+    }
+    true
+}
+
+/// Pure CPU software oracle rasterizing a solid-colored isometric `[-1, 1]^3` cube
+/// into `out_64x64` (`16,384` bytes, top-down `RGBA8`, row `0` = top) using the exact
+/// `build_isometric_mvp()`, CCW face winding, and `icon_face_shade()` shading ratios
+/// (`1.0 / 0.8 / 0.6`) as the GPU `IconBaker`.
+///
+/// `face_colors` stores six canonical `0xRRGGBBAA` colors ordered
+/// `[Down, Up, North, South, West, East]`. Background pixels outside the cube are
+/// cleared to transparent black `(0, 0, 0, 0)`. Performs zero heap allocations and
+/// returns `false` if `out_64x64.len() < ICON_BAKE_BYTES`.
+pub fn bake_cube_software_rgba8(face_colors: [u32; 6], mut out_64x64: [u8]) -> bool {
+    if out_64x64.len() < ICON_BAKE_BYTES {
+        return false
+    }
+    let mvp: [f32; 16] = build_isometric_mvp()
+
+    // Pre-project all 6 quads (24 corners) and precompute shaded RGBA8 per face.
+    let px_arr: [f32; 24] = [0.0f32; 24]
+    let py_arr: [f32; 24] = [0.0f32; 24]
+    let pz_arr: [f32; 24] = [0.0f32; 24]
+    let sr: [u8; 6] = [0u8; 6]
+    let sg: [u8; 6] = [0u8; 6]
+    let sb: [u8; 6] = [0u8; 6]
+    let sa: [u8; 6] = [0u8; 6]
+    let front: [bool; 6] = [false; 6]
+
+    let f: u64 = 0u64
+    while f < 6u64 {
+        let base: u64 = f * 4u64
+        let c: u64 = 0u64
+        while c < 4u64 {
+            let pt: (f32, f32, f32) = ib_transform_point(mvp, ib_cube_corner_pos(f, c))
+            px_arr[base + c] = pt.0
+            py_arr[base + c] = pt.1
+            pz_arr[base + c] = pt.2
+            c += 1u64
+        }
+        let area: f32 = ib_edge2d(
+            px_arr[base],
+            py_arr[base],
+            px_arr[base + 1u64],
+            py_arr[base + 1u64],
+            px_arr[base + 2u64],
+            py_arr[base + 2u64],
+        )
+        let col: u32 = face_colors[f]
+        let alpha: u8 = (col & 0xFFu32).to_u8()
+        front[f] = area > 0.0f32 && alpha > 0u8
+        let shade: f32 = icon_face_shade(f)
+        sr[f] = ib_shade_channel((col >> 24u32) & 0xFFu32, shade)
+        sg[f] = ib_shade_channel((col >> 16u32) & 0xFFu32, shade)
+        sb[f] = ib_shade_channel((col >> 8u32) & 0xFFu32, shade)
+        sa[f] = alpha
+        f += 1u64
+    }
+
+    let size_u: u64 = ICON_BAKE_SIZE.to_u64()
+    let inv_half: f32 = 2.0f32 / ICON_BAKE_SIZE.to_f32()
+    let eps: f32 = -1.0e-5f32
+    let iy: u64 = 0u64
+    while iy < size_u {
+        let ndc_y: f32 = 1.0f32 - (iy.to_f32() + 0.5f32) * inv_half
+        let row_off: u64 = iy * IB_ROW_BYTES
+        let ix: u64 = 0u64
+        while ix < size_u {
+            let ndc_x: f32 = -1.0f32 + (ix.to_f32() + 0.5f32) * inv_half
+            let best_z: f32 = 2.0f32
+            let best_f: u64 = 6u64
+            let fi: u64 = 0u64
+            while fi < 6u64 {
+                if front[fi] {
+                    let b0: u64 = fi * 4u64
+                    let x0: f32 = px_arr[b0]
+                    let y0: f32 = py_arr[b0]
+                    let z0: f32 = pz_arr[b0]
+                    let x1: f32 = px_arr[b0 + 1u64]
+                    let y1: f32 = py_arr[b0 + 1u64]
+                    let z1: f32 = pz_arr[b0 + 1u64]
+                    let x2: f32 = px_arr[b0 + 2u64]
+                    let y2: f32 = py_arr[b0 + 2u64]
+                    let z2: f32 = pz_arr[b0 + 2u64]
+                    let x3: f32 = px_arr[b0 + 3u64]
+                    let y3: f32 = py_arr[b0 + 3u64]
+                    let z3: f32 = pz_arr[b0 + 3u64]
+
+                    // Triangle 0: (0, 1, 2)
+                    let a0: f32 = ib_edge2d(x0, y0, x1, y1, x2, y2)
+                    let e0: f32 = ib_edge2d(x1, y1, x2, y2, ndc_x, ndc_y)
+                    let e1: f32 = ib_edge2d(x2, y2, x0, y0, ndc_x, ndc_y)
+                    let e2: f32 = ib_edge2d(x0, y0, x1, y1, ndc_x, ndc_y)
+                    if a0 > 0.0f32 && e0 >= eps && e1 >= eps && e2 >= eps {
+                        let z: f32 = (e0 * z0 + e1 * z1 + e2 * z2) / a0
+                        if z < best_z {
+                            best_z = z
+                            best_f = fi
+                        }
+                    } else {
+                        // Triangle 1: (0, 2, 3)
+                        let a1: f32 = ib_edge2d(x0, y0, x2, y2, x3, y3)
+                        let f0: f32 = ib_edge2d(x2, y2, x3, y3, ndc_x, ndc_y)
+                        let f1: f32 = ib_edge2d(x3, y3, x0, y0, ndc_x, ndc_y)
+                        let f2: f32 = ib_edge2d(x0, y0, x2, y2, ndc_x, ndc_y)
+                        if a1 > 0.0f32 && f0 >= eps && f1 >= eps && f2 >= eps {
+                            let z: f32 = (f0 * z0 + f1 * z2 + f2 * z3) / a1
+                            if z < best_z {
+                                best_z = z
+                                best_f = fi
+                            }
+                        }
+                    }
+                }
+                fi += 1u64
+            }
+            let off: u64 = row_off + ix * 4u64
+            if best_f < 6u64 {
+                out_64x64[off + 0u64] = sr[best_f]
+                out_64x64[off + 1u64] = sg[best_f]
+                out_64x64[off + 2u64] = sb[best_f]
+                out_64x64[off + 3u64] = sa[best_f]
+            } else {
+                out_64x64[off + 0u64] = 0u8
+                out_64x64[off + 1u64] = 0u8
+                out_64x64[off + 2u64] = 0u8
+                out_64x64[off + 3u64] = 0u8
+            }
+            ix += 1u64
+        }
+        iy += 1u64
+    }
+    true
+}
+
+priv fn ib_set_face_uv(prog: u32, name: str, uv: [f32; 4]) needs { sys.SysC } {
+    sys.SysC.msys_gl_uniform4f(
+        prog,
+        name,
+        ib_finite_or_zero(uv[0]),
+        ib_finite_or_zero(uv[1]),
+        ib_finite_or_zero(uv[2]),
+        ib_finite_or_zero(uv[3]),
+    )
+}
+
+/// Allocates the `64x64` offscreen framebuffer (`GL_RGBA8` color texture +
+/// `GL_DEPTH24_STENCIL8` renderbuffer), links `VSH_ICON_BAKE` / `FSH_ICON_BAKE`,
+/// uploads the static `24`-vertex / `36`-index unit cube mesh, and preallocates the
+/// two `16,384`-byte readback scratch buffers.
+///
+/// Destroys any previously owned handles first (idempotent) and cleans up all partial
+/// allocations on failure. Returns `false` when no OpenGL context is current or any
+/// allocation/compile step fails.
+pub fn IconBaker.init_gpu(mut b: IconBaker) -> bool needs { sys.SysC } {
+    IconBaker.destroy_gpu(mut b)
+
+    let color_tex: u32 = sys.SysC.msys_gl_create_tex2d(
+        ICON_BAKE_SIZE,
+        ICON_BAKE_SIZE,
+        IB_GL_RGBA8,
+        IB_GL_RGBA,
+        IB_GL_UNSIGNED_BYTE,
+        IB_GL_NEAREST,
+        IB_GL_CLAMP_TO_EDGE,
+    )
+    if color_tex == 0u32 {
+        return false
+    }
+
+    let depth_rbo: u32 = sys.SysC.msys_gl_create_depth_rbo(ICON_BAKE_SIZE, ICON_BAKE_SIZE)
+    if depth_rbo == 0u32 {
+        sys.SysC.msys_gl_delete_tex2d(color_tex)
+        return false
+    }
+
+    let fbo: u32 = sys.SysC.msys_gl_create_fbo(color_tex, 0u32, 0u32, 0u32)
+    if fbo == 0u32 {
+        sys.SysC.msys_gl_delete_rbo(depth_rbo)
+        sys.SysC.msys_gl_delete_tex2d(color_tex)
+        return false
+    }
+
+    let attached: i32 = sys.SysC.msys_gl_attach_fbo_depth_stencil_rbo(fbo, depth_rbo)
+    if attached == 0i32 {
+        sys.SysC.msys_gl_delete_fbo(fbo)
+        sys.SysC.msys_gl_delete_rbo(depth_rbo)
+        sys.SysC.msys_gl_delete_tex2d(color_tex)
+        return false
+    }
+
+    b.fbo = fbo
+    b.color_tex = color_tex
+    b.depth_rbo = depth_rbo
+
+    let err_buf: [u8; 1024] = [0u8; 1024]
+    let prog: u32 = sys.SysC.msys_gl_compile_program(VSH_ICON_BAKE, FSH_ICON_BAKE, mut err_buf)
+    if prog == 0u32 {
+        IconBaker.destroy_gpu(mut b)
+        return false
+    }
+    b.prog = prog
+    sys.SysC.msys_gl_uniform1i(prog, "uAtlas", 0i32)
+    let mvp: [f32; 16] = build_isometric_mvp()
+    sys.SysC.msys_gl_uniform_mat4(prog, "uMvp", false, mvp)
+
+    let vbo: u32 = sys.SysC.msys_gl_create_buffer(IB_CUBE_VBO_BYTES, IB_GL_STATIC_DRAW)
+    let ebo: u32 = sys.SysC.msys_gl_create_buffer(IB_CUBE_EBO_BYTES, IB_GL_STATIC_DRAW)
+    let inst_vbo: u32 = sys.SysC.msys_gl_create_buffer(MESH_INSTANCE_BYTES, IB_GL_STREAM_DRAW)
+    b.vbo = vbo
+    b.ebo = ebo
+    b.inst_vbo = inst_vbo
+    if vbo == 0u32 || ebo == 0u32 || inst_vbo == 0u32 {
+        IconBaker.destroy_gpu(mut b)
+        return false
+    }
+
+    let verts: [u8; 768] = [0u8; 768]
+    let indices: [u8; 144] = [0u8; 144]
+    ib_fill_cube_buffers(mut verts, mut indices)
+
+    // Upload both buffers via GL_ARRAY_BUFFER inside save/restore so we never bind
+    // GL_ELEMENT_ARRAY_BUFFER while VAO 0 is active on OpenGL Core profiles.
+    sys.SysC.msys_gl_save_state()
+    sys.SysC.msys_gl_update_buffer(vbo, IB_GL_ARRAY_BUFFER, 0u64, verts)
+    sys.SysC.msys_gl_update_buffer(ebo, IB_GL_ARRAY_BUFFER, 0u64, indices)
+    sys.SysC.msys_gl_restore_state()
+
+    let vao: u32 = sys.SysC.msys_gl_create_mesh_vao(vbo, ebo, inst_vbo)
+    if vao == 0u32 {
+        IconBaker.destroy_gpu(mut b)
+        return false
+    }
+    b.vao = vao
+
+    if b.read_buf.len() != ICON_BAKE_BYTES {
+        b.read_buf = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    }
+    if b.flip_buf.len() != ICON_BAKE_BYTES {
+        b.flip_buf = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    }
+    b.ready = true
+    true
+}
+
+/// Renders `job` (3D isometric cube or flat 2D sprite) sampling `src_atlas_tex` into
+/// the baker's owned `64x64` offscreen framebuffer (`b.color_tex`).
+///
+/// Preserves the caller's OpenGL state via `msys_gl_save_state` / `msys_gl_restore_state`,
+/// clears color to transparent black and depth to `1.0`, draws with depth test and
+/// back-face culling enabled, and increments `b.baked_count`. Returns `false` when
+/// `b` is not ready or `src_atlas_tex == 0`.
+pub fn IconBaker.bake_cube_icon(
+    mut b: IconBaker,
+    job: IconBakeJob,
+    src_atlas_tex: u32,
+) -> bool needs { sys.SysC } {
+    if !b.ready
+        || b.fbo == 0u32
+        || b.color_tex == 0u32
+        || b.depth_rbo == 0u32
+        || b.prog == 0u32
+        || b.vao == 0u32
+        || b.inst_vbo == 0u32
+        || src_atlas_tex == 0u32
+    {
+        return false
+    }
+    let mvp: [f32; 16] = build_isometric_mvp()
+    let tint: (f32, f32, f32, f32) = icon_unpack_rgba_f32(job.tint_rgba)
+    let flat_flag: i32 = if job.is_flat_2d { 1i32 } else { 0i32 }
+    let inst_bytes: [u8; 64] = [0u8; 64]
+    write_mesh_instance_rel_le(mut inst_bytes, 0u64, MeshInstance.identity())
+
+    sys.SysC.msys_gl_save_state()
+    sys.SysC.msys_gl_bind_fbo(b.fbo, ICON_BAKE_SIZE, ICON_BAKE_SIZE)
+    sys.SysC.msys_gl_clear_color(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    sys.SysC.msys_gl_clear_depth(1.0f32)
+
+    sys.SysC.msys_gl_uniform_mat4(b.prog, "uMvp", false, mvp)
+    sys.SysC.msys_gl_uniform1i(b.prog, "uFlat2d", flat_flag)
+    sys.SysC.msys_gl_uniform1i(b.prog, "uAtlas", 0i32)
+    sys.SysC.msys_gl_uniform4f(b.prog, "uTint", tint.0, tint.1, tint.2, tint.3)
+    ib_set_face_uv(b.prog, "uFaceUv[0]", job.face_uvs[0])
+    ib_set_face_uv(b.prog, "uFaceUv[1]", job.face_uvs[1])
+    ib_set_face_uv(b.prog, "uFaceUv[2]", job.face_uvs[2])
+    ib_set_face_uv(b.prog, "uFaceUv[3]", job.face_uvs[3])
+    ib_set_face_uv(b.prog, "uFaceUv[4]", job.face_uvs[4])
+    ib_set_face_uv(b.prog, "uFaceUv[5]", job.face_uvs[5])
+
+    sys.SysC.msys_gl_draw_meshes_instanced(
+        b.prog,
+        b.vao,
+        IB_CUBE_INDICES,
+        b.inst_vbo,
+        inst_bytes,
+        1u32,
+        0u32,
+        0u32,
+        src_atlas_tex,
+        0u32,
+        0u32,
+    )
+    sys.SysC.msys_gl_restore_state()
+
+    let _ = job.def_id
+    b.baked_count = std.u64.saturating_add(b.baked_count, 1u64)
+    true
+}
+
+/// Bakes `job` sampling `src_atlas_tex` and uploads the vertically flipped top-down
+/// `64x64` `RGBA8` tile into `dst_atlas_tex` (`uItemSheet`, `1024x1024`) at `slot`
+/// (`0..255`, resolved via `icon_slot_rect_px`).
+///
+/// Reuses `b.read_buf` and `b.flip_buf` (zero heap allocations after `init_gpu`).
+/// Returns `false` when `b` is not ready, either texture handle is `0`, or readback fails.
+pub fn IconBaker.bake_into_atlas_slot(
+    mut b: IconBaker,
+    job: IconBakeJob,
+    src_atlas_tex: u32,
+    dst_atlas_tex: u32,
+    slot: u8,
+) -> bool needs { sys.SysC } {
+    if dst_atlas_tex == 0u32
+        || b.read_buf.len() < ICON_BAKE_BYTES
+        || b.flip_buf.len() < ICON_BAKE_BYTES
+    {
+        return false
+    }
+    if !IconBaker.bake_cube_icon(mut b, job, src_atlas_tex) {
+        return false
+    }
+    let got: i32 = sys.SysC.msys_gl_read_pbo_rgba8(
+        b.fbo,
+        0i32,
+        0i32,
+        ICON_BAKE_SIZE,
+        ICON_BAKE_SIZE,
+        mut b.read_buf.view_of_mut(),
+    )
+    if got < 0i32 || got.to_u64() != ICON_BAKE_BYTES {
+        return false
+    }
+    if !icon_flip_rows_rgba8(b.read_buf.view_of(), mut b.flip_buf.view_of_mut()) {
+        return false
+    }
+    let rect: (i32, i32, i32, i32) = icon_slot_rect_px(slot)
+    sys.SysC.msys_gl_upload_sub_tex2d(
+        dst_atlas_tex,
+        rect.0,
+        rect.1,
+        rect.2,
+        rect.3,
+        b.flip_buf.view_of(),
+    )
+    true
+}
+
+/// Deletes all OpenGL objects owned by `b` and clears handles and `ready` while
+/// preserving `baked_count`. Safe to call repeatedly or on a fresh `IconBaker.new()`.
+pub fn IconBaker.destroy_gpu(mut b: IconBaker) needs { sys.SysC } {
+    sys.SysC.msys_gl_delete_vao(b.vao)
+    b.vao = 0u32
+    sys.SysC.msys_gl_delete_buffer(b.vbo)
+    b.vbo = 0u32
+    sys.SysC.msys_gl_delete_buffer(b.ebo)
+    b.ebo = 0u32
+    sys.SysC.msys_gl_delete_buffer(b.inst_vbo)
+    b.inst_vbo = 0u32
+    sys.SysC.msys_gl_delete_fbo(b.fbo)
+    b.fbo = 0u32
+    sys.SysC.msys_gl_delete_tex2d(b.color_tex)
+    b.color_tex = 0u32
+    sys.SysC.msys_gl_delete_rbo(b.depth_rbo)
+    b.depth_rbo = 0u32
+    sys.SysC.msys_gl_delete_program(b.prog)
+    b.prog = 0u32
+    b.ready = false
+}

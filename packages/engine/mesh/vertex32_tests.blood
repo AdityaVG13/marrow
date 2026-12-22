@@ -1,0 +1,407 @@
+namespace mesh
+
+// Unit and property tests for `packages/engine/mesh/vertex32.blood`.
+
+priv fn vt_approx(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.is_finite(a) && std.f32.is_finite(b) && std.f32.abs(a - b) <= eps
+}
+
+priv fn vt_sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+priv fn vt_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+priv fn vt_dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+priv fn vt_len(a: [f32; 3]) -> f32 {
+    std.f32.sqrt(vt_dot(a, a))
+}
+
+priv fn vt_popcount_6(m: u8) -> u32 {
+    let x: u32 = (m & 0x3Fu8).to_u32()
+    (x & 1u32) + ((x >> 1u32) & 1u32) + ((x >> 2u32) & 1u32)
+        + ((x >> 3u32) & 1u32) + ((x >> 4u32) & 1u32) + ((x >> 5u32) & 1u32)
+}
+
+test "vertex32 layout is exact 32 bytes and round-trips at non-zero offset" {
+    assert VERTEX32_BYTES == 32u64
+    assert std.mem.size_of<Vertex32>() == 32u64
+
+    let v: Vertex32 = Vertex32 {
+        pos: [0.25f32, -1.5f32, 0.75f32],
+        oct_norm_tan: [-32767i16, 12345i16, 0i16, -1i16],
+        uv: [1024u16, 65000u16],
+        joints: [7u8, 42u8, 3u8, 9u8],
+        weights: [200u8, 30u8, 20u8, 5u8],
+    }
+    let buf: [u8; 40] = [0xAAu8; 40]
+    assert !write_vertex32_le(mut buf, 9u64, v)
+    assert read_vertex32_le(buf, 9u64) is .None
+    assert write_vertex32_le(mut buf, 8u64, v)
+
+    // Verify exact byte offsets matching VSH_INSTANCED_MESH / msys_gl_create_mesh_vao.
+    assert std.f32.from_bits(std.bytes.load_u32_le(buf, 8u64 + VERTEX32_POS_OFFSET)) == 0.25f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(buf, 8u64 + VERTEX32_POS_OFFSET + 4u64)) == -1.5f32
+    assert std.f32.from_bits(std.bytes.load_u32_le(buf, 8u64 + VERTEX32_POS_OFFSET + 8u64)) == 0.75f32
+    assert std.bytes.load_u16_le(buf, 8u64 + VERTEX32_OCT_OFFSET).to_i16() == -32767i16
+    assert std.bytes.load_u16_le(buf, 8u64 + VERTEX32_OCT_OFFSET + 2u64).to_i16() == 12345i16
+    assert std.bytes.load_u16_le(buf, 8u64 + VERTEX32_OCT_OFFSET + 4u64).to_i16() == 0i16
+    assert std.bytes.load_u16_le(buf, 8u64 + VERTEX32_OCT_OFFSET + 6u64).to_i16() == -1i16
+    assert std.bytes.load_u16_le(buf, 8u64 + VERTEX32_UV_OFFSET) == 1024u16
+    assert std.bytes.load_u16_le(buf, 8u64 + VERTEX32_UV_OFFSET + 2u64) == 65000u16
+    assert buf[8u64 + VERTEX32_JOINTS_OFFSET] == 7u8
+    assert buf[8u64 + VERTEX32_JOINTS_OFFSET + 1u64] == 42u8
+    assert buf[8u64 + VERTEX32_WEIGHTS_OFFSET] == 200u8
+    assert buf[8u64 + VERTEX32_WEIGHTS_OFFSET + 3u64] == 5u8
+
+    let .Some(rt) = read_vertex32_le(buf, 8u64) else {
+        assert false
+        return
+    }
+    assert rt.pos[0] == v.pos[0] && rt.pos[1] == v.pos[1] && rt.pos[2] == v.pos[2]
+    assert rt.oct_norm_tan[0] == -32767i16 && rt.oct_norm_tan[3] == -1i16
+    assert rt.uv[0] == 1024u16 && rt.uv[1] == 65000u16
+    assert rt.joints[0] == 7u8 && rt.joints[1] == 42u8
+    assert rt.weights[0] == 200u8 && rt.weights[3] == 5u8
+}
+
+test "oct_encode_snorm16 and oct_decode_snorm16 match cardinals, sphere, and edge inputs" {
+    let e_up: (i16, i16) = oct_encode_snorm16(0.0f32, 1.0f32, 0.0f32)
+    assert e_up.0 == 0i16 && e_up.1 == 32767i16
+    let e_dn: (i16, i16) = oct_encode_snorm16(0.0f32, -1.0f32, 0.0f32)
+    assert e_dn.0 == 0i16 && e_dn.1 == -32767i16
+    let e_e: (i16, i16) = oct_encode_snorm16(1.0f32, 0.0f32, 0.0f32)
+    assert e_e.0 == 32767i16 && e_e.1 == 0i16
+    let e_w: (i16, i16) = oct_encode_snorm16(-1.0f32, 0.0f32, 0.0f32)
+    assert e_w.0 == -32767i16 && e_w.1 == 0i16
+    let e_s: (i16, i16) = oct_encode_snorm16(0.0f32, 0.0f32, 1.0f32)
+    assert e_s.0 == 0i16 && e_s.1 == 0i16
+    let e_n: (i16, i16) = oct_encode_snorm16(0.0f32, 0.0f32, -1.0f32)
+    assert e_n.0 == 32767i16 && e_n.1 == 32767i16
+
+    // Dense 2,048-point Fibonacci sphere sweep covering both hemispheres and seams.
+    let count: u64 = 2048u64
+    let golden: f32 = 2.39996323f32
+    let max_err: f32 = 0.0f32
+    for i in 0..count {
+        let t: f32 = (i.to_f32() + 0.5f32) / count.to_f32()
+        let y: f32 = 1.0f32 - 2.0f32 * t
+        let r_sq: f32 = std.f32.max(0.0f32, 1.0f32 - y * y)
+        let r: f32 = std.f32.sqrt(r_sq)
+        let phi: f32 = golden * i.to_f32()
+        let x: f32 = std.f32.cos(phi) * r
+        let z: f32 = std.f32.sin(phi) * r
+        let enc: (i16, i16) = oct_encode_snorm16(x, y, z)
+        let dec: (f32, f32, f32) = oct_decode_snorm16(enc.0, enc.1)
+        let err: f32 = vt_len([dec.0 - x, dec.1 - y, dec.2 - z])
+        if err > max_err {
+            max_err = err
+        }
+        assert vt_approx(vt_len([dec.0, dec.1, dec.2]), 1.0f32, 1.0e-5f32)
+    }
+    assert max_err < 0.001f32
+
+    // Edge cases: zero, NaN, Inf, overflow-scale, tiny-scale, negative zero, and i16::MIN.
+    let nan32: f32 = 0.0f32 / 0.0f32
+    let inf32: f32 = 1.0f32 / 0.0f32
+    let ez: (i16, i16) = oct_encode_snorm16(0.0f32, 0.0f32, 0.0f32)
+    assert ez.0 == 0i16 && ez.1 == 32767i16
+    let enan: (i16, i16) = oct_encode_snorm16(nan32, 0.0f32, 1.0f32)
+    assert enan.0 == 0i16 && enan.1 == 32767i16
+    let einf: (i16, i16) = oct_encode_snorm16(inf32, 0.0f32, 0.0f32)
+    assert einf.0 == 0i16 && einf.1 == 32767i16
+    let ehuge: (i16, i16) = oct_encode_snorm16(3.0e38f32, 3.0e38f32, 3.0e38f32)
+    let dhuge: (f32, f32, f32) = oct_decode_snorm16(ehuge.0, ehuge.1)
+    let inv_s3: f32 = 1.0f32 / std.f32.sqrt(3.0f32)
+    assert vt_len([dhuge.0 - inv_s3, dhuge.1 - inv_s3, dhuge.2 - inv_s3]) < 0.001f32
+    let etiny: (i16, i16) = oct_encode_snorm16(1.0e-20f32, 0.0f32, 0.0f32)
+    assert etiny.0 == 32767i16 && etiny.1 == 0i16
+    let eneg0: (i16, i16) = oct_encode_snorm16(-0.0f32, -0.0f32, -1.0f32)
+    let dneg0: (f32, f32, f32) = oct_decode_snorm16(eneg0.0, eneg0.1)
+    assert vt_approx(dneg0.2, -1.0f32, 1.0e-5f32)
+    let min_i16: i16 = -32767i16 - 1i16
+    let dmin: (f32, f32, f32) = oct_decode_snorm16(min_i16, 0i16)
+    assert vt_approx(dmin.0, -1.0f32, 1.0e-5f32)
+    assert vt_approx(dmin.1, 0.0f32, 1.0e-5f32)
+    assert vt_approx(dmin.2, 0.0f32, 1.0e-5f32)
+}
+
+test "emit_box_px enforces CCW outward winding on all 6 faces, face_mask, and 32 B stride" {
+    let expected_normals: [[f32; 3]; 6] = [
+        [0.0f32, -1.0f32, 0.0f32],
+        [0.0f32, 1.0f32, 0.0f32],
+        [0.0f32, 0.0f32, -1.0f32],
+        [0.0f32, 0.0f32, 1.0f32],
+        [-1.0f32, 0.0f32, 0.0f32],
+        [1.0f32, 0.0f32, 0.0f32],
+    ]
+    let sprite: SpriteUv = SpriteUv.from_px(16u32, 32u32, 16u32, 16u32, 256u32, 256u32)
+    let uvs: FaceUvs = FaceUvs.uniform(sprite)
+
+    for f in 0u8..6u8 {
+        let b: Vertex32Builder = Vertex32Builder.new()
+        let q: u32 = b.emit_box_px(2.0f32, 3.0f32, 4.0f32, 14.0f32, 12.0f32, 15.0f32, uvs, face_bit(f), 11u8, 5u8)
+        assert q == 1u32
+        assert b.verts.len() == 4u64 * VERTEX32_BYTES
+        assert b.indices.len() == 6u64
+        let raw: [u8] = b.verts.view_of()
+        let .Some(v0) = read_vertex32_le(raw, 0u64) else { assert false; return }
+        let .Some(v1) = read_vertex32_le(raw, 32u64) else { assert false; return }
+        let .Some(v2) = read_vertex32_le(raw, 64u64) else { assert false; return }
+        let .Some(v3) = read_vertex32_le(raw, 96u64) else { assert false; return }
+
+        let en: [f32; 3] = expected_normals[f.to_u64()]
+        let c0: [f32; 3] = vt_cross(vt_sub(v1.pos, v0.pos), vt_sub(v2.pos, v0.pos))
+        let c1: [f32; 3] = vt_cross(vt_sub(v2.pos, v0.pos), vt_sub(v3.pos, v0.pos))
+        assert vt_dot(c0, en) > 0.0f32
+        assert vt_dot(c1, en) > 0.0f32
+
+        let dn: (f32, f32, f32) = oct_decode_snorm16(v0.oct_norm_tan[0], v0.oct_norm_tan[1])
+        let dt: (f32, f32, f32) = oct_decode_snorm16(v0.oct_norm_tan[2], v0.oct_norm_tan[3])
+        assert vt_len([dn.0 - en[0], dn.1 - en[1], dn.2 - en[2]]) < 0.001f32
+        assert vt_approx(vt_len([dt.0, dt.1, dt.2]), 1.0f32, 1.0e-5f32)
+        assert std.f32.abs(vt_dot([dn.0, dn.1, dn.2], [dt.0, dt.1, dt.2])) < 0.002f32
+
+        assert v0.joints[0] == 5u8 && v0.joints[1] == 11u8
+        assert v0.weights[0] == 255u8 && v0.weights[1] == 0u8
+    }
+
+    // All 64 face_mask combinations emit exact popcount(mask) quads.
+    for m in 0u8..64u8 {
+        let b: Vertex32Builder = Vertex32Builder.new()
+        let q: u32 = b.emit_box_px(0.0f32, 0.0f32, 0.0f32, 16.0f32, 16.0f32, 16.0f32, uvs, m, 0u8, 0u8)
+        assert q == vt_popcount_6(m)
+        assert b.vertex_count() == q.to_u64() * 4u64
+        assert b.index_count() == q.to_u64() * 6u64
+    }
+
+    // Auto-UV projection maps a [4, 0, 8]..[12, 8, 16] slab's UP face proportionally into [0, 1]^2.
+    let ab: Vertex32Builder = Vertex32Builder.new()
+    let aq: u32 = ab.emit_box_px_auto_uv(
+        4.0f32, 0.0f32, 8.0f32, 12.0f32, 8.0f32, 16.0f32,
+        FaceUvs.uniform(SpriteUv.full()), FACE_MASK_UP, 0u8, 0u8,
+    )
+    assert aq == 1u32
+    let .Some(av0) = read_vertex32_le(ab.verts.view_of(), 0u64) else { assert false; return }
+    let .Some(av2) = read_vertex32_le(ab.verts.view_of(), 64u64) else { assert false; return }
+    // u: 4/16=0.25 -> 12/16=0.75, v: 8/16=0.5 -> 16/16=1.0
+    assert av0.uv[0] == 16384u16 && av0.uv[1] == 32768u16
+    assert av2.uv[0] == 49151u16 && av2.uv[1] == 65535u16
+
+    // Degenerate and NaN boxes emit nothing; clear and indices_bytes_le work.
+    let nan32: f32 = 0.0f32 / 0.0f32
+    assert ab.emit_box_px(4.0f32, 4.0f32, 4.0f32, 4.0f32, 8.0f32, 8.0f32, uvs, FACE_MASK_ALL, 0u8, 0u8) == 0u32
+    assert ab.emit_box_px(8.0f32, 4.0f32, 4.0f32, 4.0f32, 8.0f32, 8.0f32, uvs, FACE_MASK_ALL, 0u8, 0u8) == 0u32
+    assert ab.emit_box_px(nan32, 0.0f32, 0.0f32, 16.0f32, 16.0f32, 16.0f32, uvs, FACE_MASK_ALL, 0u8, 0u8) == 0u32
+    let idx_bytes: Vec<u8> = ab.indices_bytes_le()
+    assert idx_bytes.len() == 24u64
+    assert std.bytes.load_u32_le(idx_bytes.view_of(), 0u64) == 0u32
+    assert std.bytes.load_u32_le(idx_bytes.view_of(), 8u64) == 2u32
+    assert std.bytes.load_u32_le(idx_bytes.view_of(), 20u64) == 3u32
+    ab.clear()
+    assert ab.vertex_count() == 0u64 && ab.index_count() == 0u64
+}
+
+test "emit_tube_6way_px handles all 64 conn_mask_6 states across collar and flush modes" {
+    let hub_uv: SpriteUv = SpriteUv.new(0.0f32, 0.0f32, 0.25f32, 0.25f32)
+    let arm_uv: SpriteUv = SpriteUv.new(0.25f32, 0.0f32, 0.5f32, 0.25f32)
+    let cap_uv: SpriteUv = SpriteUv.new(0.5f32, 0.0f32, 0.75f32, 0.25f32)
+    let collar_uv: SpriteUv = SpriteUv.new(0.75f32, 0.0f32, 1.0f32, 0.25f32)
+    let no_collar: SpriteUv = SpriteUv.new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+
+    for m in 0u8..64u8 {
+        let k: u32 = vt_popcount_6(m)
+
+        // Mode A: flush radius (2, 2) with collar -> 6 + 8 * k quads.
+        let b_flush: Vertex32Builder = Vertex32Builder.new()
+        let q_flush: u32 = b_flush.emit_tube_6way_px(2.0f32, 2.0f32, m, hub_uv, arm_uv, cap_uv, collar_uv)
+        assert q_flush == 6u32 + 8u32 * k
+        assert b_flush.verts.len() == q_flush.to_u64() * 4u64 * VERTEX32_BYTES
+        assert b_flush.indices.len() == q_flush.to_u64() * 6u64
+
+        // High bits above bit 5 are ignored and yield identical output.
+        let b_hi: Vertex32Builder = Vertex32Builder.new()
+        let q_hi: u32 = b_hi.emit_tube_6way_px(2.0f32, 2.0f32, m | 0xC0u8, hub_uv, arm_uv, cap_uv, collar_uv)
+        assert q_hi == q_flush
+        assert std.bytes.eq(b_flush.verts.view_of(), b_hi.verts.view_of())
+
+        // Verify all triangles are in-bounds, inside [0, 1]^3, and outward CCW.
+        let raw: [u8] = b_flush.verts.view_of()
+        let vcount: u32 = b_flush.vertex_count().to_u32()
+        let min_x: f32 = 2.0f32
+        let min_y: f32 = 2.0f32
+        let min_z: f32 = 2.0f32
+        let max_x: f32 = -2.0f32
+        let max_y: f32 = -2.0f32
+        let max_z: f32 = -2.0f32
+        for vi in 0..vcount {
+            let .Some(v) = read_vertex32_le(raw, vi.to_u64() * VERTEX32_BYTES) else { assert false; return }
+            assert v.pos[0] >= 0.0f32 && v.pos[0] <= 1.0f32
+            assert v.pos[1] >= 0.0f32 && v.pos[1] <= 1.0f32
+            assert v.pos[2] >= 0.0f32 && v.pos[2] <= 1.0f32
+            if v.pos[0] < min_x { min_x = v.pos[0] }
+            if v.pos[1] < min_y { min_y = v.pos[1] }
+            if v.pos[2] < min_z { min_z = v.pos[2] }
+            if v.pos[0] > max_x { max_x = v.pos[0] }
+            if v.pos[1] > max_y { max_y = v.pos[1] }
+            if v.pos[2] > max_z { max_z = v.pos[2] }
+        }
+        assert vt_approx(min_y, if (m & FACE_MASK_DOWN) != 0u8 { 0.0f32 } else { 0.375f32 }, 1.0e-5f32)
+        assert vt_approx(max_y, if (m & FACE_MASK_UP) != 0u8 { 1.0f32 } else { 0.625f32 }, 1.0e-5f32)
+        assert vt_approx(min_z, if (m & FACE_MASK_NORTH) != 0u8 { 0.0f32 } else { 0.375f32 }, 1.0e-5f32)
+        assert vt_approx(max_z, if (m & FACE_MASK_SOUTH) != 0u8 { 1.0f32 } else { 0.625f32 }, 1.0e-5f32)
+        assert vt_approx(min_x, if (m & FACE_MASK_WEST) != 0u8 { 0.0f32 } else { 0.375f32 }, 1.0e-5f32)
+        assert vt_approx(max_x, if (m & FACE_MASK_EAST) != 0u8 { 1.0f32 } else { 0.625f32 }, 1.0e-5f32)
+
+        let tri_count: u64 = b_flush.indices.len() / 3u64
+        for t in 0..tri_count {
+            let i0: u32 = b_flush.indices[t * 3u64]
+            let i1: u32 = b_flush.indices[t * 3u64 + 1u64]
+            let i2: u32 = b_flush.indices[t * 3u64 + 2u64]
+            assert i0 < vcount && i1 < vcount && i2 < vcount
+            let .Some(p0) = read_vertex32_le(raw, i0.to_u64() * VERTEX32_BYTES) else { assert false; return }
+            let .Some(p1) = read_vertex32_le(raw, i1.to_u64() * VERTEX32_BYTES) else { assert false; return }
+            let .Some(p2) = read_vertex32_le(raw, i2.to_u64() * VERTEX32_BYTES) else { assert false; return }
+            let dn: (f32, f32, f32) = oct_decode_snorm16(p0.oct_norm_tan[0], p0.oct_norm_tan[1])
+            let cr: [f32; 3] = vt_cross(vt_sub(p1.pos, p0.pos), vt_sub(p2.pos, p0.pos))
+            assert vt_dot(cr, [dn.0, dn.1, dn.2]) > 0.0f32
+        }
+
+        // Mode B: flush radius (2, 2) without collar -> 6 + 4 * k quads.
+        let b_plain: Vertex32Builder = Vertex32Builder.new()
+        assert b_plain.emit_tube_6way_px(2.0f32, 2.0f32, m, hub_uv, arm_uv, cap_uv, no_collar) == 6u32 + 4u32 * k
+
+        // Mode C: stepped radius (3, 2) with collar (collar_r = 2.5) -> 6 + 10 * k quads.
+        let b_step: Vertex32Builder = Vertex32Builder.new()
+        assert b_step.emit_tube_6way_px(3.0f32, 2.0f32, m, hub_uv, arm_uv, cap_uv, collar_uv) == 6u32 + 10u32 * k
+    }
+
+    // Verify SpriteUv.sub_px clamps to sprite bounds and FaceUvs helpers update exact faces.
+    let sub: SpriteUv = SpriteUv.sub_px(arm_uv, -4.0f32, 8.0f32, 32.0f32, 16.0f32)
+    assert vt_approx(sub.u0, arm_uv.u0, 1.0e-6f32)
+    assert vt_approx(sub.v0, 0.125f32, 1.0e-6f32)
+    assert vt_approx(sub.u1, arm_uv.u1, 1.0e-6f32)
+    assert vt_approx(sub.v1, arm_uv.v1, 1.0e-6f32)
+    let custom: FaceUvs = FaceUvs.with_face(FaceUvs.top_bottom_side(hub_uv, cap_uv, arm_uv), FACE_NORTH, collar_uv)
+    assert vt_approx(custom.faces[FACE_UP.to_u64()].u0, hub_uv.u0, 1.0e-6f32)
+    assert vt_approx(custom.faces[FACE_DOWN.to_u64()].u0, cap_uv.u0, 1.0e-6f32)
+    assert vt_approx(custom.faces[FACE_NORTH.to_u64()].u0, collar_uv.u0, 1.0e-6f32)
+    assert vt_approx(custom.faces[FACE_SOUTH.to_u64()].u0, arm_uv.u0, 1.0e-6f32)
+    let rect: AtlasRect = AtlasRect { id: 1u32, x: 0u32, y: 0u32, w: 16u32, h: 16u32, u0: 0.1f32, v0: 0.2f32, u1: 0.3f32, v1: 0.4f32 }
+    let from_r: SpriteUv = SpriteUv.from_atlas_rect(rect)
+    assert vt_approx(from_r.u0, 0.1f32, 1.0e-6f32) && vt_approx(from_r.v1, 0.4f32, 1.0e-6f32)
+    assert SpriteUv.from_px(0u32, 0u32, 16u32, 16u32, 0u32, 256u32).is_empty()
+
+    // Zero/invalid center radius emits nothing.
+    let b_bad: Vertex32Builder = Vertex32Builder.new()
+    assert b_bad.emit_tube_6way_px(0.0f32, 2.0f32, 0x3Fu8, hub_uv, arm_uv, cap_uv, collar_uv) == 0u32
+    assert b_bad.emit_tube_6way_px(-1.0f32, 2.0f32, 0x3Fu8, hub_uv, arm_uv, cap_uv, collar_uv) == 0u32
+}
+
+test "ctm_47_tile_index maps all 256 neighbor masks onto 47 canonical tiles" {
+    let seen: [u8; 47] = [0u8; 47]
+    for m in 0u64..256u64 {
+        let mb: u8 = m.to_u8()
+        let tile: u8 = ctm_47_tile_index(mb)
+        assert tile < CTM_TILE_COUNT
+        assert tile == CTM_LUT_256[m]
+        let canon: u8 = ctm_canonical_mask(mb)
+        assert ctm_47_tile_index(canon) == tile
+        if (mb & (CTM_N | CTM_E)) != (CTM_N | CTM_E) {
+            assert ctm_47_tile_index(mb | CTM_NE) == tile
+        }
+        if (mb & (CTM_S | CTM_E)) != (CTM_S | CTM_E) {
+            assert ctm_47_tile_index(mb | CTM_SE) == tile
+        }
+        if (mb & (CTM_S | CTM_W)) != (CTM_S | CTM_W) {
+            assert ctm_47_tile_index(mb | CTM_SW) == tile
+        }
+        if (mb & (CTM_N | CTM_W)) != (CTM_N | CTM_W) {
+            assert ctm_47_tile_index(mb | CTM_NW) == tile
+        }
+        seen[tile.to_u64()] = 1u8
+    }
+    for t in 0u64..47u64 {
+        assert seen[t] == 1u8
+    }
+    assert ctm_47_tile_index(0u8) == 0u8
+    assert ctm_47_tile_index(CTM_NE | CTM_SE | CTM_SW | CTM_NW) == 0u8
+    assert ctm_47_tile_index(CTM_E) == 1u8
+    assert ctm_47_tile_index(CTM_W) == 3u8
+    assert ctm_47_tile_index(CTM_S) == 12u8
+    assert ctm_47_tile_index(CTM_N) == 36u8
+    assert ctm_47_tile_index(CTM_N | CTM_E | CTM_S | CTM_W) == 46u8
+    assert ctm_47_tile_index(0xFFu8) == 26u8
+}
+
+test "convert_baked_mesh_to_v32 converts 40 B BakedVertex meshes and skips bad triangles" {
+    let bm: BakedMesh = empty_mesh()
+    bm.verts.push(BakedVertex { x: 0.0f32, y: 0.0f32, z: 0.0f32, u: 0.0f32, v: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, rgba: 0xFFFFFFFFu32, tint: -1i16, face: FACE_SOUTH, shade: 1u8 })
+    bm.verts.push(BakedVertex { x: 1.0f32, y: 0.0f32, z: 0.0f32, u: 1.0f32, v: 0.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, rgba: 0xFFFFFFFFu32, tint: -1i16, face: FACE_SOUTH, shade: 1u8 })
+    bm.verts.push(BakedVertex { x: 0.5f32, y: 1.0f32, z: 0.0f32, u: 0.5f32, v: 1.0f32, nx: 0.0f32, ny: 0.0f32, nz: 1.0f32, rgba: 0xFFFFFFFFu32, tint: -1i16, face: FACE_SOUTH, shade: 1u8 })
+    bm.indices.push(0u32)
+    bm.indices.push(1u32)
+    bm.indices.push(2u32)
+    // Out-of-range triangle must be skipped completely.
+    bm.indices.push(0u32)
+    bm.indices.push(99u32)
+    bm.indices.push(2u32)
+    recompute_bounds(mut bm)
+
+    let v32: Vertex32Builder = convert_baked_mesh_to_v32(bm, 19u8, 4u8)
+    assert v32.vertex_count() == 3u64
+    assert v32.verts.len() == 96u64
+    assert v32.index_count() == 3u64
+    assert v32.indices[0] == 0u32 && v32.indices[1] == 1u32 && v32.indices[2] == 2u32
+
+    let .Some(rv2) = read_vertex32_le(v32.verts.view_of(), 64u64) else { assert false; return }
+    assert vt_approx(rv2.pos[0], 0.5f32, 1.0e-6f32)
+    assert vt_approx(rv2.pos[1], 1.0f32, 1.0e-6f32)
+    assert rv2.uv[0] == 32768u16 && rv2.uv[1] == 65535u16
+    assert rv2.oct_norm_tan[0] == 0i16 && rv2.oct_norm_tan[1] == 0i16
+    assert rv2.joints[0] == 4u8 && rv2.joints[1] == 19u8
+    assert rv2.weights[0] == 255u8
+
+    // Appending a second copy rebases indices cleanly.
+    let added: u32 = v32.emit_baked_mesh(bm, 20u8, 6u8)
+    assert added == 3u32
+    assert v32.vertex_count() == 6u64
+    assert v32.index_count() == 6u64
+    assert v32.indices[3] == 3u32 && v32.indices[4] == 4u32 && v32.indices[5] == 5u32
+
+    // Also round-trip via MMSH binary codec.
+    bm.indices.truncate(3u64)
+    let encoded: Vec<u8> = encode_mesh(bm)
+    let decoded: BakedMesh = decode_mesh(encoded.view_of())?
+    let v32_rt: Vertex32Builder = convert_baked_mesh_to_v32(decoded, 19u8, 4u8)
+    assert v32_rt.vertex_count() == 3u64
+    assert std.bytes.eq(v32.verts.view_of()[0..96u64], v32_rt.verts.view_of())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vt_zero_alloc_hot_paths() -> i64 {
+    let acc: i64 = 0i64
+    for m in 0u64..256u64 {
+        acc += ctm_47_tile_index(m.to_u8()).to_i64()
+        let f: f32 = m.to_f32() * 0.01f32 - 1.28f32
+        let enc: (i16, i16) = oct_encode_snorm16(f, 1.0f32 - std.f32.abs(f), -0.5f32)
+        let dec: (f32, f32, f32) = oct_decode_snorm16(enc.0, enc.1)
+        acc += enc.0.to_i64() + enc.1.to_i64() + (dec.0 * 100.0f32).to_i64()
+    }
+    acc
+}
+
+test "oct_encode_snorm16, oct_decode_snorm16, and ctm_47_tile_index allocate zero heap bytes" {
+    let a: i64 = vt_zero_alloc_hot_paths()
+    let b: i64 = vt_zero_alloc_hot_paths()
+    assert a == b
+}

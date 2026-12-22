@@ -1,0 +1,238 @@
+namespace gpu
+
+// Pure CPU-side unit tests for `icon_baker.blood`.
+// Zero `sys.SysC` references so this file runs cleanly under `caps: []` (BLK-001).
+
+priv fn ib_test_near(a: f32, b: f32, eps: f32) -> bool {
+    std.f32.abs(a - b) <= eps
+}
+
+priv fn ib_test_pixel_off(x: u64, y: u64) -> u64 {
+    (y * ICON_BAKE_SIZE.to_u64() + x) * 4u64
+}
+
+test "IconBaker.new and IconBakeJob constructors initialize clean defaults" {
+    let b: IconBaker = IconBaker.new()
+    assert !b.ready
+    assert b.fbo == 0u32
+    assert b.color_tex == 0u32
+    assert b.depth_rbo == 0u32
+    assert b.prog == 0u32
+    assert b.vao == 0u32
+    assert b.vbo == 0u32
+    assert b.ebo == 0u32
+    assert b.inst_vbo == 0u32
+    assert b.baked_count == 0u64
+
+    assert ICON_BAKE_SIZE == 64i32
+    assert ICON_BAKE_BYTES == 16_384u64
+    assert ICON_BAKE_SIZE.to_u32() == ICON_TILE_SIZE
+
+    let uv: [f32; 4] = [0.0f32, 0.0f32, 0.0625f32, 0.0625f32]
+    let j_cube: IconBakeJob = IconBakeJob.uniform_cube(42u32, uv, 0xFFFF_FFFFu32)
+    assert j_cube.def_id == 42u32
+    assert !j_cube.is_flat_2d
+    assert j_cube.tint_rgba == 0xFFFF_FFFFu32
+    let f: u64 = 0u64
+    while f < 6u64 {
+        assert j_cube.face_uvs[f][2] == 0.0625f32
+        f += 1u64
+    }
+
+    let j_flat: IconBakeJob = IconBakeJob.flat(99u32, [0.25f32, 0.5f32, 0.5f32, 0.75f32], 0x80FF_40CCu32)
+    assert j_flat.def_id == 99u32
+    assert j_flat.is_flat_2d
+    assert j_flat.face_uvs[0][0] == 0.25f32
+    assert j_flat.face_uvs[0][3] == 0.75f32
+
+    let rgba: (f32, f32, f32, f32) = icon_unpack_rgba_f32(0xFF80_00CCu32)
+    assert ib_test_near(rgba.0, 1.0f32, 1.0e-5f32)
+    assert ib_test_near(rgba.1, 128.0f32 / 255.0f32, 1.0e-5f32)
+    assert ib_test_near(rgba.2, 0.0f32, 1.0e-5f32)
+    assert ib_test_near(rgba.3, 204.0f32 / 255.0f32, 1.0e-5f32)
+}
+
+test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners" {
+    let m: [f32; 16] = build_isometric_mvp()
+
+    // Pure orthographic: bottom row is (0, 0, 0, 1) and translation is (0, 0, 0).
+    assert ib_test_near(m[3], 0.0f32, 1.0e-6f32)
+    assert ib_test_near(m[7], 0.0f32, 1.0e-6f32)
+    assert ib_test_near(m[11], 0.0f32, 1.0e-6f32)
+    assert ib_test_near(m[15], 1.0f32, 1.0e-6f32)
+    assert ib_test_near(m[12], 0.0f32, 1.0e-6f32)
+    assert ib_test_near(m[13], 0.0f32, 1.0e-6f32)
+    assert ib_test_near(m[14], 0.0f32, 1.0e-6f32)
+
+    // Upper-3x3 rows (column-major: row r is [m[r], m[4+r], m[8+r]]).
+    let r0_len: f32 = std.f32.sqrt(m[0] * m[0] + m[4] * m[4] + m[8] * m[8])
+    let r1_len: f32 = std.f32.sqrt(m[1] * m[1] + m[5] * m[5] + m[9] * m[9])
+    let r2_len: f32 = std.f32.sqrt(m[2] * m[2] + m[6] * m[6] + m[10] * m[10])
+    assert ib_test_near(r0_len, 0.625f32, 1.0e-5f32)
+    assert ib_test_near(r1_len, 0.625f32, 1.0e-5f32)
+    assert ib_test_near(r2_len, 0.3125f32, 1.0e-5f32)
+
+    let dot01: f32 = m[0] * m[1] + m[4] * m[5] + m[8] * m[9]
+    let dot02: f32 = m[0] * m[2] + m[4] * m[6] + m[8] * m[10]
+    let dot12: f32 = m[1] * m[2] + m[5] * m[6] + m[9] * m[10]
+    assert ib_test_near(dot01, 0.0f32, 1.0e-5f32)
+    assert ib_test_near(dot02, 0.0f32, 1.0e-5f32)
+    assert ib_test_near(dot12, 0.0f32, 1.0e-5f32)
+
+    // Unscaled rotation matrix R has determinant +1 (ortho flips Z by -1/2).
+    let a00: f32 = m[0] / 0.625f32
+    let a01: f32 = m[4] / 0.625f32
+    let a02: f32 = m[8] / 0.625f32
+    let a10: f32 = m[1] / 0.625f32
+    let a11: f32 = m[5] / 0.625f32
+    let a12: f32 = m[9] / 0.625f32
+    let a20: f32 = -m[2] / 0.3125f32
+    let a21: f32 = -m[6] / 0.3125f32
+    let a22: f32 = -m[10] / 0.3125f32
+    let det_r: f32 = a00 * (a11 * a22 - a12 * a21)
+        - a01 * (a10 * a22 - a12 * a20)
+        + a02 * (a10 * a21 - a11 * a20)
+    assert ib_test_near(det_r, 1.0f32, 1.0e-5f32)
+
+    // All 8 corners of [-1, 1]^3 project strictly inside NDC [-1, 1]^3 with vanilla slot extent.
+    let max_x: f32 = 0.0f32
+    let max_y: f32 = 0.0f32
+    let max_z: f32 = 0.0f32
+    let mask: u32 = 0u32
+    while mask < 8u32 {
+        let sx: f32 = if (mask & 1u32) != 0u32 { 1.0f32 } else { -1.0f32 }
+        let sy: f32 = if (mask & 2u32) != 0u32 { 1.0f32 } else { -1.0f32 }
+        let sz: f32 = if (mask & 4u32) != 0u32 { 1.0f32 } else { -1.0f32 }
+        let pt: (f32, f32, f32) = ib_transform_point(m, (sx, sy, sz))
+        let ax: f32 = std.f32.abs(pt.0)
+        let ay: f32 = std.f32.abs(pt.1)
+        let az: f32 = std.f32.abs(pt.2)
+        assert ax < 1.0f32
+        assert ay < 1.0f32
+        assert az < 1.0f32
+        if ax > max_x { max_x = ax }
+        if ay > max_y { max_y = ay }
+        if az > max_z { max_z = az }
+        mask += 1u32
+    }
+    // Exact vanilla 0.625 extents: 0.625*sqrt(2) ~= 0.8839, 0.625*(cos30+sin30*sqrt(2)) ~= 0.9832.
+    assert ib_test_near(max_x, 0.8838835f32, 1.0e-4f32)
+    assert ib_test_near(max_y, 0.9832076f32, 1.0e-4f32)
+    assert ib_test_near(max_z, 0.5389827f32, 1.0e-4f32)
+}
+
+test "cube winding exposes only Up, South, and West with 1.0 / 0.8 / 0.6 shading" {
+    assert icon_face_shade(ICON_BAKE_FACE_UP) == 1.0f32
+    assert icon_face_shade(ICON_BAKE_FACE_WEST) == 0.8f32
+    assert icon_face_shade(ICON_BAKE_FACE_SOUTH) == 0.6f32
+    assert icon_face_shade(ICON_BAKE_FACE_DOWN) == 0.5f32
+    assert icon_face_shade(99u64) == 1.0f32
+
+    let m: [f32; 16] = build_isometric_mvp()
+    let f: u64 = 0u64
+    let visible_count: u64 = 0u64
+    while f < 6u64 {
+        let p0: (f32, f32, f32) = ib_transform_point(m, ib_cube_corner_pos(f, 0u64))
+        let p1: (f32, f32, f32) = ib_transform_point(m, ib_cube_corner_pos(f, 1u64))
+        let p2: (f32, f32, f32) = ib_transform_point(m, ib_cube_corner_pos(f, 2u64))
+        let area: f32 = ib_edge2d(p0.0, p0.1, p1.0, p1.1, p2.0, p2.1)
+        let expect_vis: bool = f == ICON_BAKE_FACE_UP
+            || f == ICON_BAKE_FACE_SOUTH
+            || f == ICON_BAKE_FACE_WEST
+        if expect_vis {
+            assert area > 0.1f32
+            visible_count += 1u64
+        } else {
+            assert area < -0.1f32
+        }
+        f += 1u64
+    }
+    assert visible_count == 3u64
+}
+
+test "bake_cube_software_rgba8 rasterizes isometric cube with exact shading ratios" {
+    let short_buf: Vec<u8> = Vec.filled<u8>(16_383u64, 0u8)
+    let white: [u32; 6] = [0xFFFF_FFFFu32; 6]
+    assert !bake_cube_software_rgba8(white, mut short_buf.view_of_mut())
+
+    let pixels: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0xAAu8)
+    assert bake_cube_software_rgba8(white, mut pixels.view_of_mut())
+
+    // All 4 outer corners must be cleared transparent black.
+    let corners: [u64; 4] = [
+        ib_test_pixel_off(0u64, 0u64),
+        ib_test_pixel_off(63u64, 0u64),
+        ib_test_pixel_off(0u64, 63u64),
+        ib_test_pixel_off(63u64, 63u64),
+    ]
+    let ci: u64 = 0u64
+    while ci < 4u64 {
+        let o: u64 = corners[ci]
+        assert pixels[o] == 0u8 && pixels[o + 1u64] == 0u8 && pixels[o + 2u64] == 0u8 && pixels[o + 3u64] == 0u8
+        ci += 1u64
+    }
+
+    // Top face (Up, 1.0 -> 255), left face (West, 0.8 -> 204), right face (South, 0.6 -> 153).
+    let top_o: u64 = ib_test_pixel_off(32u64, 16u64)
+    let left_o: u64 = ib_test_pixel_off(18u64, 42u64)
+    let right_o: u64 = ib_test_pixel_off(46u64, 42u64)
+    assert pixels[top_o] == 255u8 && pixels[top_o + 1u64] == 255u8 && pixels[top_o + 2u64] == 255u8 && pixels[top_o + 3u64] == 255u8
+    assert pixels[left_o] == 204u8 && pixels[left_o + 1u64] == 204u8 && pixels[left_o + 2u64] == 204u8 && pixels[left_o + 3u64] == 255u8
+    assert pixels[right_o] == 153u8 && pixels[right_o + 1u64] == 153u8 && pixels[right_o + 2u64] == 153u8 && pixels[right_o + 3u64] == 255u8
+
+    // Distinct per-face colors map to the exact expected faces (Up=green, West=red, South=blue).
+    let rgb_faces: [u32; 6] = [
+        0x0000_00FFu32,
+        0x00FF_00FFu32,
+        0x0000_00FFu32,
+        0x0000_FFFFu32,
+        0xFF00_00FFu32,
+        0x0000_00FFu32,
+    ]
+    assert bake_cube_software_rgba8(rgb_faces, mut pixels.view_of_mut())
+    assert pixels[top_o] == 0u8 && pixels[top_o + 1u64] == 255u8 && pixels[top_o + 2u64] == 0u8
+    assert pixels[left_o] == 204u8 && pixels[left_o + 1u64] == 0u8 && pixels[left_o + 2u64] == 0u8
+    assert pixels[right_o] == 0u8 && pixels[right_o + 1u64] == 0u8 && pixels[right_o + 2u64] == 153u8
+
+    // Vertical flip helper rejects short slices and reverses row order cleanly.
+    let flipped: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    assert !icon_flip_rows_rgba8(short_buf.view_of(), mut flipped.view_of_mut())
+    assert !icon_flip_rows_rgba8(pixels.view_of(), mut short_buf.view_of_mut())
+    assert icon_flip_rows_rgba8(pixels.view_of(), mut flipped.view_of_mut())
+    let flipped_top_o: u64 = ib_test_pixel_off(32u64, 63u64 - 16u64)
+    assert flipped[flipped_top_o + 1u64] == 255u8
+}
+
+test "VSH_ICON_BAKE and FSH_ICON_BAKE satisfy GLSL 330 core markers" {
+    let shaders: [str; 2] = [VSH_ICON_BAKE, FSH_ICON_BAKE]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let src: str = shaders[i]
+        assert src.starts_with("#version 330 core")
+        assert !src.contains("layout(binding")
+        assert !src.contains("/*")
+        assert !src.contains("*/")
+        assert !src.contains("buffer ")
+        i += 1u64
+    }
+    assert VSH_ICON_BAKE.contains("uniform mat4 uMvp;")
+    assert VSH_ICON_BAKE.contains("uniform vec4 uFaceUv[6];")
+    assert VSH_ICON_BAKE.contains("uniform int uFlat2d;")
+    assert VSH_ICON_BAKE.contains("FACE_SHADE")
+    assert FSH_ICON_BAKE.contains("uniform sampler2D uAtlas;")
+    assert FSH_ICON_BAKE.contains("uniform vec4 uTint;")
+    assert FSH_ICON_BAKE.contains("discard;")
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ib_zero_alloc_kernel(mut out_buf: [u8]) -> u8 {
+    let colors: [u32; 6] = [0xFFFF_FFFFu32; 6]
+    let _ = build_isometric_mvp()
+    let _ = bake_cube_software_rgba8(colors, mut out_buf)
+    out_buf[ib_test_pixel_off(32u64, 16u64)]
+}
+
+test "icon baker software rasterizer performs zero heap allocations" {
+    let buf: Vec<u8> = Vec.filled<u8>(ICON_BAKE_BYTES, 0u8)
+    assert ib_zero_alloc_kernel(mut buf.view_of_mut()) == 255u8
+}

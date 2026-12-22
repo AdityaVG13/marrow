@@ -1,0 +1,541 @@
+namespace audio
+
+// Unit tests for `packages/engine/audio/ogg_vorbis.blood`.
+
+priv fn ot_clone(raw: [u8]) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_bytes(raw)
+    out.into_vec()
+}
+
+priv fn ot_sample_ident() -> VorbisIdent {
+    VorbisIdent {
+        version: 0u32
+        channels: 1u8
+        sample_rate: 44100u32
+        bitrate_max: 0i32
+        bitrate_nom: 64000i32
+        bitrate_min: 0i32
+        blocksize_0: 256u16
+        blocksize_1: 2048u16
+    }
+}
+
+priv fn ot_make_setup_stub() -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    out.push_byte(VORBIS_PACKET_SETUP)
+    out.push_str("vorbis")
+    out.push_byte(0x00u8)
+    out.push_byte(0x42u8)
+    out.push_byte(0x01u8)
+    out.into_vec()
+}
+
+priv fn ot_make_valid_vorbis_stream(serial: u32, ident: VorbisIdent) -> Vec<u8> fails { OggError } {
+    let p_ident: Vec<u8> = encode_vorbis_ident(ident)?
+    let p_comment: Vec<u8> = encode_vorbis_comment("marrow-test")?
+    let p_setup: Vec<u8> = ot_make_setup_stub()
+    let w: OggWriter = OggWriter.new(serial)
+    w.write_packet(p_ident.view_of(), 0i64, OGG_FLAG_BOS)
+    w.write_packet(p_comment.view_of(), 0i64, 0u8)
+    w.write_packet(p_setup.view_of(), 0i64, 0u8)
+    let audio_pkt: [u8; 4] = [0x00u8, 0x10u8, 0x20u8, 0x30u8]
+    w.write_packet(audio_pkt, 1024i64, OGG_FLAG_EOS)
+    OggWriter.finish(move w)
+}
+
+priv fn ot_verify_err(raw: [u8]) -> Option<OggError> {
+    try {
+        let _id: VorbisIdent = ogg_vorbis_verify(raw)?
+        .None
+    } catch {
+        OggError.Truncated => .Some(OggError.Truncated),
+        OggError.BadMagic => .Some(OggError.BadMagic),
+        OggError.BadFlags => .Some(OggError.BadFlags),
+        OggError.BadChecksum => .Some(OggError.BadChecksum),
+        OggError.BadSequence => .Some(OggError.BadSequence),
+        OggError.InvalidVorbisIdent => .Some(OggError.InvalidVorbisIdent),
+        OggError.UnsupportedCodec => .Some(OggError.UnsupportedCodec),
+        OggError.WavNotSupportedByMinecraft => .Some(OggError.WavNotSupportedByMinecraft),
+        OggError.InvalidPath => .Some(OggError.InvalidPath),
+        OggError.InvalidInput => .Some(OggError.InvalidInput),
+    }
+}
+
+priv fn ot_ident_err(raw: [u8]) -> Option<OggError> {
+    try {
+        let _id: VorbisIdent = parse_vorbis_ident(raw)?
+        .None
+    } catch {
+        OggError.Truncated => .Some(OggError.Truncated),
+        OggError.BadMagic => .Some(OggError.BadMagic),
+        OggError.BadFlags => .Some(OggError.BadFlags),
+        OggError.BadChecksum => .Some(OggError.BadChecksum),
+        OggError.BadSequence => .Some(OggError.BadSequence),
+        OggError.InvalidVorbisIdent => .Some(OggError.InvalidVorbisIdent),
+        OggError.UnsupportedCodec => .Some(OggError.UnsupportedCodec),
+        OggError.WavNotSupportedByMinecraft => .Some(OggError.WavNotSupportedByMinecraft),
+        OggError.InvalidPath => .Some(OggError.InvalidPath),
+        OggError.InvalidInput => .Some(OggError.InvalidInput),
+    }
+}
+
+priv fn ot_bundle_err(ns: str, clips: [OggSoundSpec]) -> Option<OggError> {
+    try {
+        let _pack: Vec<SoundPackAsset> = ogg_passthrough_sound_pack(ns, clips)?
+        .None
+    } catch {
+        OggError.Truncated => .Some(OggError.Truncated),
+        OggError.BadMagic => .Some(OggError.BadMagic),
+        OggError.BadFlags => .Some(OggError.BadFlags),
+        OggError.BadChecksum => .Some(OggError.BadChecksum),
+        OggError.BadSequence => .Some(OggError.BadSequence),
+        OggError.InvalidVorbisIdent => .Some(OggError.InvalidVorbisIdent),
+        OggError.UnsupportedCodec => .Some(OggError.UnsupportedCodec),
+        OggError.WavNotSupportedByMinecraft => .Some(OggError.WavNotSupportedByMinecraft),
+        OggError.InvalidPath => .Some(OggError.InvalidPath),
+        OggError.InvalidInput => .Some(OggError.InvalidInput),
+    }
+}
+
+test "ogg_crc32 matches exact RFC 3533 unreflected CRC-32 vectors" {
+    let empty: [u8; 0] = []
+    assert ogg_crc32(empty) == 0x00000000u32
+    assert ogg_crc32("123456789") == 0x89A1897Fu32
+    assert ogg_crc32("OggS") == 0x5FB0A94Fu32
+
+    // Streaming split update must match one-shot computation across every split point.
+    let msg: [u8] = "123456789"
+    for split in 0u64..10u64 {
+        let c0: u32 = ogg_crc32_update(0u32, msg[0..split])
+        let c1: u32 = ogg_crc32_update(c0, msg[split..9u64])
+        assert c1 == 0x89A1897Fu32
+    }
+
+    // Known Ogg page checksum vectors (serial 42, BOS|EOS, body "test").
+    let w: OggWriter = OggWriter.new(42u32)
+    w.write_packet("test", 0i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+    let page: Vec<u8> = OggWriter.finish(move w)
+    let hdr: OggPageHeader = ogg_read_page_header(page.view_of(), 0u64)?
+    assert hdr.checksum == 0x4D5E6512u32
+    assert ogg_verify_stream(page.view_of())
+
+    // Empty 0-segment BOS page checksum vector (serial 1).
+    let w0: OggWriter = OggWriter.new(1u32)
+    let no_lace: [u8; 0] = []
+    let no_body: [u8; 0] = []
+    assert w0.write_page(OGG_FLAG_BOS, 0i64, no_lace, no_body)
+    let p0: Vec<u8> = OggWriter.finish(move w0)
+    assert p0.len() == OGG_PAGE_HEADER_MIN_BYTES
+    let h0: OggPageHeader = ogg_read_page_header(p0.view_of(), 0u64)?
+    assert h0.checksum == 0x95C18147u32
+
+    // 30-byte Vorbis ident page checksum vector (serial 0x12345678).
+    let ident_pkt: Vec<u8> = encode_vorbis_ident(ot_sample_ident())?
+    let wv: OggWriter = OggWriter.new(0x12345678u32)
+    wv.write_packet(ident_pkt.view_of(), 0i64, OGG_FLAG_BOS)
+    let pv: Vec<u8> = OggWriter.finish(move wv)
+    let hv: OggPageHeader = ogg_read_page_header(pv.view_of(), 0u64)?
+    assert hv.checksum == 0x1780A377u32
+}
+
+test "OggWriter handles lacing boundaries and multi-page continued packets" {
+    let sizes: [u64; 5] = [0u64, 254u64, 255u64, 256u64, 510u64]
+    let want_segs: [u8; 5] = [1u8, 1u8, 2u8, 2u8, 3u8]
+    for i in 0u64..5u64 {
+        let pkt: Vec<u8> = Vec.filled<u8>(sizes[i], (i + 1u64).to_u8())
+        let w: OggWriter = OggWriter.new(100u32 + i.to_u32())
+        w.write_packet(pkt.view_of(), 500i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+        let raw: Vec<u8> = OggWriter.finish(move w)
+        assert ogg_verify_stream(raw.view_of())
+        let hdr: OggPageHeader = ogg_read_page_header(raw.view_of(), 0u64)?
+        assert hdr.page_segments == want_segs[i]
+        assert hdr.body_len == sizes[i]
+        assert hdr.granule_pos == 500i64
+    }
+
+    // Exact 65,025-byte packet (255 * 255) must spill a terminating [0] segment onto page 1.
+    let exact: Vec<u8> = Vec.filled<u8>(OGG_MAX_PAGE_BODY_BYTES, 0x5Au8)
+    let we: OggWriter = OggWriter.new(777u32)
+    we.write_packet(exact.view_of(), 12345i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+    let re: Vec<u8> = OggWriter.finish(move we)
+    assert ogg_verify_stream(re.view_of())
+    let eh0: OggPageHeader = ogg_read_page_header(re.view_of(), 0u64)?
+    assert eh0.page_segments == 255u8 && eh0.body_len == OGG_MAX_PAGE_BODY_BYTES
+    assert eh0.flags == OGG_FLAG_BOS && eh0.granule_pos == -1i64
+    let eh1: OggPageHeader = ogg_read_page_header(re.view_of(), eh0.page_len)?
+    assert eh1.page_segments == 1u8 && eh1.body_len == 0u64
+    assert eh1.flags == (OGG_FLAG_CONTINUED | OGG_FLAG_EOS)
+    assert eh1.granule_pos == 12345i64 && eh1.page_seq == 1u32
+    assert eh0.page_len + eh1.page_len == re.len()
+
+    // 131,000-byte packet spans 3 pages: 65025 + 65025 + 950.
+    let big: Vec<u8> = Vec.filled<u8>(131000u64, 0x33u8)
+    let wb: OggWriter = OggWriter.new(888u32)
+    wb.write_packet(big.view_of(), 99999i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+    let rb: Vec<u8> = OggWriter.finish(move wb)
+    assert ogg_verify_stream(rb.view_of())
+    let bh0: OggPageHeader = ogg_read_page_header(rb.view_of(), 0u64)?
+    let bh1: OggPageHeader = ogg_read_page_header(rb.view_of(), bh0.page_len)?
+    let bh2: OggPageHeader = ogg_read_page_header(rb.view_of(), bh0.page_len + bh1.page_len)?
+    assert bh0.flags == OGG_FLAG_BOS && bh0.granule_pos == -1i64
+    assert bh1.flags == OGG_FLAG_CONTINUED && bh1.granule_pos == -1i64
+    assert bh2.flags == (OGG_FLAG_CONTINUED | OGG_FLAG_EOS) && bh2.granule_pos == 99999i64
+    assert bh2.body_len == 950u64 && bh2.page_seq == 2u32
+}
+
+test "ogg verification rejects every single-byte flip, truncation, trailing data, and bad flags" {
+    let stream: Vec<u8> = ot_make_valid_vorbis_stream(0xCAFEBABEu32, ot_sample_ident())?
+    assert ogg_verify_stream(stream.view_of())
+    assert ogg_is_vorbis_or_opus(stream.view_of())
+    assert vorbis_ident_verify(stream.view_of())
+    assert ot_verify_err(stream.view_of()) is .None
+
+    // Single-bit flip at every byte offset must fail verification.
+    let n: u64 = stream.len()
+    for i in 0..n {
+        let mutated: Vec<u8> = ot_clone(stream.view_of())
+        mutated[i] = mutated[i] ^ 0x01u8
+        assert !ogg_verify_stream(mutated.view_of())
+        assert !(ot_verify_err(mutated.view_of()) is .None)
+    }
+
+    // Truncation at every shorter length fails.
+    for len in 0..n {
+        assert !ogg_verify_stream(stream.view_of()[0..len])
+    }
+
+    // Trailing byte after EOS fails.
+    let extra: Vec<u8> = ot_clone(stream.view_of())
+    extra.push(0x00u8)
+    assert ot_verify_err(extra.view_of()) is .Some(OggError.BadSequence)
+
+    // Reserved flag bit fails even with recomputed CRC.
+    let bad_flag: Vec<u8> = ot_clone(stream.view_of())
+    bad_flag[5] = bad_flag[5] | 0x08u8
+    assert ot_verify_err(bad_flag.view_of()) is .Some(OggError.BadFlags)
+
+    // Missing BOS fails.
+    let w_nobos: OggWriter = OggWriter.new(1u32)
+    w_nobos.write_packet("hello", 0i64, OGG_FLAG_EOS)
+    let r_nobos: Vec<u8> = OggWriter.finish(move w_nobos)
+    assert !ogg_verify_stream(r_nobos.view_of())
+    assert ot_verify_err(r_nobos.view_of()) is .Some(OggError.BadSequence)
+
+    // Missing EOS fails.
+    let w_noeos: OggWriter = OggWriter.new(1u32)
+    w_noeos.write_packet("hello", 0i64, OGG_FLAG_BOS)
+    let r_noeos: Vec<u8> = OggWriter.finish(move w_noeos)
+    assert !ogg_verify_stream(r_noeos.view_of())
+    assert ot_verify_err(r_noeos.view_of()) is .Some(OggError.Truncated)
+
+    // Duplicate BOS on page 1 fails.
+    let w_dup: OggWriter = OggWriter.new(1u32)
+    w_dup.write_packet("a", 0i64, OGG_FLAG_BOS)
+    w_dup.write_packet("b", 0i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+    let r_dup: Vec<u8> = OggWriter.finish(move w_dup)
+    assert ot_verify_err(r_dup.view_of()) is .Some(OggError.BadSequence)
+
+    // Mismatched serial between pages fails.
+    let w_s0: OggWriter = OggWriter.new(1u32)
+    w_s0.write_packet("a", 0i64, OGG_FLAG_BOS)
+    let w_s1: OggWriter = OggWriter.new(2u32)
+    w_s1.next_seq = 1u32
+    w_s1.write_packet("b", 0i64, OGG_FLAG_EOS)
+    let combined: Vec<u8> = OggWriter.finish(move w_s0)
+    let part1: Vec<u8> = OggWriter.finish(move w_s1)
+    for i in 0..part1.len() {
+        combined.push(part1[i])
+    }
+    assert ot_verify_err(combined.view_of()) is .Some(OggError.BadSequence)
+
+    // Unfinished packet ending at EOS (trailing 255 lace) fails.
+    let w_unf: OggWriter = OggWriter.new(5u32)
+    let lace_255: [u8; 1] = [255u8]
+    let body_255: Vec<u8> = Vec.filled<u8>(255u64, 0u8)
+    assert w_unf.write_page(OGG_FLAG_BOS | OGG_FLAG_EOS, 0i64, lace_255, body_255.view_of())
+    let r_unf: Vec<u8> = OggWriter.finish(move w_unf)
+    assert ot_verify_err(r_unf.view_of()) is .Some(OggError.Truncated)
+}
+
+test "parse_vorbis_ident parses fields and rejects malformed headers" {
+    let want: VorbisIdent = VorbisIdent {
+        version: 0u32
+        channels: 2u8
+        sample_rate: 48000u32
+        bitrate_max: 192000i32
+        bitrate_nom: 128000i32
+        bitrate_min: 64000i32
+        blocksize_0: 512u16
+        blocksize_1: 4096u16
+    }
+    let pkt: Vec<u8> = encode_vorbis_ident(want)?
+    assert pkt.len() == VORBIS_IDENT_BYTES
+    let got: VorbisIdent = parse_vorbis_ident(pkt.view_of())?
+    assert got == want
+
+    // Too short / too long.
+    assert ot_ident_err(pkt.view_of()[0..29u64]) is .Some(OggError.Truncated)
+    let long_pkt: Vec<u8> = ot_clone(pkt.view_of())
+    long_pkt.push(0u8)
+    assert ot_ident_err(long_pkt.view_of()) is .Some(OggError.InvalidVorbisIdent)
+
+    // Wrong tag byte, version, channels, sample_rate, blocksize, and framing flag.
+    let bad_tag: Vec<u8> = ot_clone(pkt.view_of())
+    bad_tag[0] = VORBIS_PACKET_COMMENT
+    assert ot_ident_err(bad_tag.view_of()) is .Some(OggError.InvalidVorbisIdent)
+
+    let bad_ver: Vec<u8> = ot_clone(pkt.view_of())
+    bad_ver[7] = 1u8
+    assert ot_ident_err(bad_ver.view_of()) is .Some(OggError.InvalidVorbisIdent)
+
+    let bad_ch: Vec<u8> = ot_clone(pkt.view_of())
+    bad_ch[11] = 0u8
+    assert ot_ident_err(bad_ch.view_of()) is .Some(OggError.InvalidVorbisIdent)
+
+    let bad_sr: Vec<u8> = ot_clone(pkt.view_of())
+    bad_sr[12] = 0u8
+    bad_sr[13] = 0u8
+    bad_sr[14] = 0u8
+    bad_sr[15] = 0u8
+    assert ot_ident_err(bad_sr.view_of()) is .Some(OggError.InvalidVorbisIdent)
+
+    let bad_bs: Vec<u8> = ot_clone(pkt.view_of())
+    bad_bs[28] = 0x79u8
+    assert ot_ident_err(bad_bs.view_of()) is .Some(OggError.InvalidVorbisIdent)
+
+    let bad_bs_lo: Vec<u8> = ot_clone(pkt.view_of())
+    bad_bs_lo[28] = 0x85u8
+    assert ot_ident_err(bad_bs_lo.view_of()) is .Some(OggError.InvalidVorbisIdent)
+
+    let bad_frame: Vec<u8> = ot_clone(pkt.view_of())
+    bad_frame[29] = 0u8
+    assert ot_ident_err(bad_frame.view_of()) is .Some(OggError.InvalidVorbisIdent)
+}
+
+test "ogg_is_vorbis_or_opus detects Opus and ogg_vorbis_verify accepts combined header pages" {
+    let opus_head: [u8; 19] = [
+        'O', 'p', 'u', 's', 'H', 'e', 'a', 'd',
+        1u8, 2u8, 0x38u8, 0x01u8, 0x80u8, 0xBBu8, 0x00u8, 0x00u8, 0u8, 0u8, 0u8,
+    ]
+    let wo: OggWriter = OggWriter.new(9u32)
+    wo.write_packet(opus_head, 0i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+    let ro: Vec<u8> = OggWriter.finish(move wo)
+    assert ogg_verify_stream(ro.view_of())
+    assert ogg_is_vorbis_or_opus(ro.view_of())
+    assert !vorbis_ident_verify(ro.view_of())
+    assert ot_verify_err(ro.view_of()) is .Some(OggError.UnsupportedCodec)
+
+    // Unknown codec inside valid Ogg page.
+    let wu: OggWriter = OggWriter.new(10u32)
+    wu.write_packet("fLaCxxxx", 0i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+    let ru: Vec<u8> = OggWriter.finish(move wu)
+    assert ogg_verify_stream(ru.view_of())
+    assert !ogg_is_vorbis_or_opus(ru.view_of())
+
+    // Comment + setup packed together on page 1 (standard oggenc layout) succeeds.
+    let ident: VorbisIdent = ot_sample_ident()
+    let p_id: Vec<u8> = encode_vorbis_ident(ident)?
+    let p_cm: Vec<u8> = encode_vorbis_comment("vendor")?
+    let p_su: Vec<u8> = ot_make_setup_stub()
+    let wc: OggWriter = OggWriter.new(11u32)
+    wc.write_packet(p_id.view_of(), 0i64, OGG_FLAG_BOS)
+    let lace: [u8; 2] = [p_cm.len().to_u8(), p_su.len().to_u8()]
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_bytes(p_cm.view_of())
+    body.push_bytes(p_su.view_of())
+    let body_vec: Vec<u8> = body.into_vec()
+    assert wc.write_page(OGG_FLAG_EOS, 0i64, lace, body_vec.view_of())
+    let rc: Vec<u8> = OggWriter.finish(move wc)
+    let parsed: VorbisIdent = ogg_vorbis_verify(rc.view_of())?
+    assert parsed == ident
+
+    // Multi-page comment header (65,100 bytes) with a user comment verifies across page boundary.
+    let big_cm_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65120u64)
+    big_cm_buf.push_byte(VORBIS_PACKET_COMMENT)
+    big_cm_buf.push_str("vorbis")
+    big_cm_buf.push_u32_le(65080u32)
+    let pad: Vec<u8> = Vec.filled<u8>(65080u64, 'x')
+    big_cm_buf.push_bytes(pad.view_of())
+    big_cm_buf.push_u32_le(1u32)
+    big_cm_buf.push_u32_le(5u32)
+    big_cm_buf.push_str("A=123")
+    big_cm_buf.push_byte(1u8)
+    let big_cm: Vec<u8> = big_cm_buf.into_vec()
+    let wm: OggWriter = OggWriter.new(13u32)
+    wm.write_packet(p_id.view_of(), 0i64, OGG_FLAG_BOS)
+    wm.write_packet(big_cm.view_of(), 0i64, 0u8)
+    wm.write_packet(p_su.view_of(), 0i64, OGG_FLAG_EOS)
+    let rm: Vec<u8> = OggWriter.finish(move wm)
+    assert ogg_vorbis_verify(rm.view_of())? == ident
+
+    // Ident-only Ogg stream passes vorbis_ident_verify, fails full ogg_vorbis_verify (Truncated).
+    let wi: OggWriter = OggWriter.new(12u32)
+    wi.write_packet(p_id.view_of(), 0i64, OGG_FLAG_BOS | OGG_FLAG_EOS)
+    let ri: Vec<u8> = OggWriter.finish(move wi)
+    assert vorbis_ident_verify(ri.view_of())
+    assert ot_verify_err(ri.view_of()) is .Some(OggError.Truncated)
+}
+
+test "ogg_passthrough_sound_pack bundles verified ogg streams and rejects wav" {
+    assert ogg_sound_asset_path("enderio", "enderio:machine/sag_mill") == "assets/enderio/sounds/machine/sag_mill.ogg"
+    assert ogg_sound_asset_path("enderio", "machine/sag_mill.ogg") == "assets/enderio/sounds/machine/sag_mill.ogg"
+    assert ogg_sound_asset_path("enderio", "machine/sag_mill.wav") == ""
+    assert ogg_sound_asset_path("enderio", "../escape") == ""
+
+    let ogg1: Vec<u8> = ot_make_valid_vorbis_stream(1u32, ot_sample_ident())?
+    let ogg2: Vec<u8> = ot_make_valid_vorbis_stream(2u32, ot_sample_ident())?
+
+    let clips_a: Vec<OggSoundSpec> = Vec.new()
+    clips_a.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "machine.zap"
+            sound_id: "enderio:machine/zap"
+            volume: 0.9f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: "subtitles.enderio.zap"
+        }
+        ogg_data: ot_clone(ogg1.view_of())
+    })
+    clips_a.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "item.click"
+            sound_id: "item/click.ogg"
+            volume: 0.7f32
+            pitch: 1.1f32
+            stream: false
+            subtitle_key: ""
+        }
+        ogg_data: ot_clone(ogg2.view_of())
+    })
+    // Duplicate sound_id deduplicates the emitted .ogg entry.
+    clips_a.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "machine.zap_alt"
+            sound_id: "enderio:machine/zap"
+            volume: 0.5f32
+            pitch: 0.8f32
+            stream: false
+            subtitle_key: ""
+        }
+        ogg_data: ot_clone(ogg1.view_of())
+    })
+
+    let pack: Vec<SoundPackAsset> = ogg_passthrough_sound_pack("enderio", clips_a.view_of())?
+    assert pack.len() == 3u64
+    assert pack[0].path == "assets/enderio/sounds.json"
+    assert pack[1].path == "assets/enderio/sounds/item/click.ogg"
+    assert pack[2].path == "assets/enderio/sounds/machine/zap.ogg"
+    assert std.bytes.eq(pack[1].data.view_of(), ogg2.view_of())
+    assert std.bytes.eq(pack[2].data.view_of(), ogg1.view_of())
+
+    // Reversed input order emits byte-identical sorted virtual-pack assets.
+    let clips_b: Vec<OggSoundSpec> = Vec.new()
+    clips_b.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "machine.zap_alt"
+            sound_id: "enderio:machine/zap"
+            volume: 0.5f32
+            pitch: 0.8f32
+            stream: false
+            subtitle_key: ""
+        }
+        ogg_data: ot_clone(ogg1.view_of())
+    })
+    clips_b.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "item.click"
+            sound_id: "item/click.ogg"
+            volume: 0.7f32
+            pitch: 1.1f32
+            stream: false
+            subtitle_key: ""
+        }
+        ogg_data: ot_clone(ogg2.view_of())
+    })
+    clips_b.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "machine.zap"
+            sound_id: "enderio:machine/zap"
+            volume: 0.9f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: "subtitles.enderio.zap"
+        }
+        ogg_data: ot_clone(ogg1.view_of())
+    })
+    let pack_b: Vec<SoundPackAsset> = ogg_passthrough_sound_pack("enderio", clips_b.view_of())?
+    assert pack_b.len() == pack.len()
+    for i in 0..pack.len() {
+        assert pack_b[i].path == pack[i].path
+        assert std.bytes.eq(pack_b[i].data.view_of(), pack[i].data.view_of())
+    }
+
+    // Raw RIFF/WAVE payload is rejected even when sound_id omits .wav.
+    let wav_bytes: Vec<u8> = encode_wav_pcm16_i16(DEFAULT_SAMPLE_RATE, 1u16, [0i16, 1000i16, -1000i16])
+    assert ogg_is_riff_wave(wav_bytes.view_of())
+    assert ot_verify_err(wav_bytes.view_of()) is .Some(OggError.WavNotSupportedByMinecraft)
+    let bad_wav: Vec<OggSoundSpec> = Vec.new()
+    bad_wav.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "bad.wav"
+            sound_id: "enderio:machine/fake_ogg"
+            volume: 1.0f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: ""
+        }
+        ogg_data: move wav_bytes
+    })
+    assert ot_bundle_err("enderio", bad_wav.view_of()) is .Some(OggError.WavNotSupportedByMinecraft)
+
+    // .WAV suffix is rejected even when payload bytes are valid Ogg Vorbis.
+    let bad_ext: Vec<OggSoundSpec> = Vec.new()
+    bad_ext.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "bad.ext"
+            sound_id: "enderio:machine/clip.WAV"
+            volume: 1.0f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: ""
+        }
+        ogg_data: ot_clone(ogg1.view_of())
+    })
+    assert ot_bundle_err("enderio", bad_ext.view_of()) is .Some(OggError.WavNotSupportedByMinecraft)
+
+    // Unsafe namespace and traversal paths are rejected with InvalidPath.
+    let empty_clips: Vec<OggSoundSpec> = Vec.new()
+    assert ot_bundle_err("../evil", empty_clips.view_of()) is .Some(OggError.InvalidPath)
+    let bad_path: Vec<OggSoundSpec> = Vec.new()
+    bad_path.push(OggSoundSpec {
+        event: SoundEventSpec {
+            event_name: "bad.path"
+            sound_id: "enderio:../outside"
+            volume: 1.0f32
+            pitch: 1.0f32
+            stream: false
+            subtitle_key: ""
+        }
+        ogg_data: ot_clone(ogg1.view_of())
+    })
+    assert ot_bundle_err("enderio", bad_path.view_of()) is .Some(OggError.InvalidPath)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn ot_zero_alloc_verify(stream: [u8], ident_pkt: [u8]) -> u32 {
+    let c: u32 = ogg_crc32(stream)
+    let ok0: bool = ogg_verify_stream(stream)
+    let ok1: bool = ogg_is_vorbis_or_opus(stream)
+    let ok2: bool = vorbis_ident_verify(stream)
+    let ok3: bool = ot_ident_err(ident_pkt) is .None
+    if ok0 && ok1 && ok2 && ok3 { c } else { 0u32 }
+}
+
+test "ogg crc32 and verification helpers allocate zero heap bytes" {
+    let stream: Vec<u8> = ot_make_valid_vorbis_stream(77u32, ot_sample_ident())?
+    let ident_pkt: Vec<u8> = encode_vorbis_ident(ot_sample_ident())?
+    let r: u32 = ot_zero_alloc_verify(stream.view_of(), ident_pkt.view_of())
+    assert r == ogg_crc32(stream.view_of())
+}
