@@ -1050,6 +1050,14 @@ test "miat_returned_item_spill_position_persistence_and_drop_once" {
     let d0: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
     assert d0 == 0u64
 
+    // Unloaded chunk retains pending_spilled across on_server_tick until the chunk loads.
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+    }
+    let d_unloaded: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.dropped_items.len() })
+    assert d_unloaded == 0u64
+
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
     provide { marrow.SimHostV2(sim) } {
         let _: u64 = on_server_tick()
     }
@@ -1215,4 +1223,111 @@ test "miat_oversized_spilled_stack_bounded_to_one_unit_per_drop" {
             },
         )
     assert cnt_all == 768u64 && max_chunk == 1i64 && tail_ok
+}
+
+test "miat_unloaded_dimension_spill_257_retained_until_loaded" {
+    let k_item: resource.ResourceKey = item_key(801u32)
+    let k_other: resource.ResourceKey = item_key(802u32)
+    let p_unloaded: world_pool.DimPos = world_pool.DimPos.new(1i32, -1i32, 64i32, -17i32)
+    let p_loaded: world_pool.DimPos = world_pool.DimPos.new(0i32, 5i32, 64i32, 5i32)
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+
+    // Retaining unloaded entries leaves live.dirty unchanged.
+    let probe: MekLiveState = MekLiveState.new()
+    probe.dirty = false
+    TransmitterGrid.push_spilled(mut probe.state.transmitters, resource.stack_new(k_item, 257i64), p_unloaded)
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.flush_pending_spilled_loaded(mut probe) == 0u32
+    }
+    assert !probe.dirty
+    assert probe.state.transmitters.pending_spilled.len() == 1u64
+    assert probe.state.transmitters.pending_spilled[0u64].amount == 257i64
+
+    // Persist 257 units in unloaded dim 1, an invalid energy entry, and 2 units in loaded dim 0.
+    let seed: MekLiveState = MekLiveState.new()
+    TransmitterGrid.push_spilled(mut seed.state.transmitters, resource.stack_new(k_item, 257i64), p_unloaded)
+    TransmitterGrid.push_spilled(mut seed.state.transmitters, resource.stack_new(tx_energy_key(), 500i64), p_unloaded)
+    TransmitterGrid.push_spilled(mut seed.state.transmitters, resource.stack_new(k_other, 2i64), p_loaded)
+
+    provide { marrow.SimHostV2(sim) } {
+        assert MekLiveState.save_world(mut seed)
+        mek_reset_live_state()
+        on_init()
+        assert on_world_load()
+
+        // Tick 1: loaded dim 0 flushes without head-of-line blocking; unloaded dim 1 stays retained.
+        let _: u64 = on_server_tick()
+        // Ticks 2-3: repeated ticks while dim 1 remains unloaded still emit zero dim 1 drops.
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+        assert on_world_save()
+        mek_reset_live_state()
+        assert on_world_load()
+    }
+    let (u_item, u_other): (i64, i64) =
+        std.sync.Shared.with_mutex<marrow.SimState, (i64, i64)>(sim, |mut s: marrow.SimState| -> (i64, i64) {
+            let a: i64 = 0i64
+            let b: i64 = 0i64
+            let i: u64 = 0u64
+            while i < s.dropped_items.len() {
+                let it = s.dropped_items[i]
+                if it.stack.key.bits == k_item.bits { a += it.stack.amount }
+                if it.stack.key.bits == k_other.bits { b += it.stack.amount }
+                i += 1u64
+            }
+            (a, b)
+        })
+    assert u_item == 0i64 && u_other == 2i64
+
+    // Loading chunk (-1, -2) in dim 1 delivers all 257 units across two ticks (256 + 1) at exact coords.
+    marrow.sim_set_chunk_loaded(sim, 1i32, -1i32, -2i32, true)
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+    }
+    let after_t4: i64 = std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut s: marrow.SimState| -> i64 {
+        let a: i64 = 0i64
+        let i: u64 = 0u64
+        while i < s.dropped_items.len() {
+            if s.dropped_items[i].stack.key.bits == k_item.bits { a += s.dropped_items[i].stack.amount }
+            i += 1u64
+        }
+        a
+    })
+    assert after_t4 == 256i64
+
+    provide { marrow.SimHostV2(sim) } {
+        let _: u64 = on_server_tick()
+        let _: u64 = on_server_tick()
+        on_shutdown()
+    }
+    let (f_item, f_other, f_ok): (i64, i64, bool) =
+        std.sync.Shared.with_mutex<marrow.SimState, (i64, i64, bool)>(sim, |mut s: marrow.SimState| -> (i64, i64, bool) {
+            let a: i64 = 0i64
+            let b: i64 = 0i64
+            let ok: bool = true
+            let i: u64 = 0u64
+            while i < s.dropped_items.len() {
+                let it = s.dropped_items[i]
+                if it.stack.amount != 1i64 { ok = false }
+                if it.stack.key.bits == k_item.bits {
+                    if it.dim != 1i32 || it.pos.x != -0.5f64 || it.pos.y != 64.5f64 || it.pos.z != -16.5f64 {
+                        ok = false
+                    }
+                    a += it.stack.amount
+                } else if it.stack.key.bits == k_other.bits {
+                    if it.dim != 0i32 || it.pos.x != 5.5f64 || it.pos.y != 64.5f64 || it.pos.z != 5.5f64 {
+                        ok = false
+                    }
+                    b += it.stack.amount
+                } else {
+                    ok = false
+                }
+                i += 1u64
+            }
+            (a, b, ok)
+        })
+    assert f_item == 257i64 && f_other == 2i64 && f_ok
 }
