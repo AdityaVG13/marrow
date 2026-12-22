@@ -487,6 +487,20 @@ priv fn copy_mat4_if_nonzero(src: [u8], src_off: u64, mut dst: [u8], dst_off: u6
     }
 }
 
+priv fn copy_ubo_mat4_or_identity(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64) -> bool {
+    if mat4_is_finite(src, src_off) {
+        let i: u64 = 0u64
+        while i < 64u64 {
+            dst[dst_off + i] = src[src_off + i]
+            i += 1u64
+        }
+        true
+    } else {
+        math.m4_write_le(math.m4_identity(), mut dst, dst_off)
+        false
+    }
+}
+
 priv fn mat3_energy(buf: [u8], off: u64) -> f32 {
     let sum: f32 = 0.0f32
     let col: u64 = 0u64
@@ -530,8 +544,27 @@ priv fn mc_sun_angle_rad(time01: f32) -> f32 {
 /// user knob overrides. Performs zero heap allocations.
 pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
     let flen: u64 = frame_bytes.len()
+    let ubo_mv_invalid: bool = false
+    let ubo_mv_inv_invalid: bool = false
+    let ubo_proj_invalid: bool = false
+    let ubo_proj_inv_invalid: bool = false
     if flen >= wire.UBO_OFFSET + wire.UBO_BYTES {
-        let i: u64 = 0u64
+        // Validate each 64-byte matrix as a single unit so one NaN/Inf never leaves a singular matrix.
+        ubo_mv_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV, mut st.ubo_buf, wire.UBO_GBUFFER_MV)
+        ubo_mv_inv_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV_INV, mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
+        ubo_proj_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        ubo_proj_inv_invalid = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ_INV, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+        let _: bool = copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MV, mut st.ubo_buf, wire.UBO_SHADOW_MV)
+        let _: bool = copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_PROJ, mut st.ubo_buf, wire.UBO_SHADOW_PROJ)
+        let ubo_sm_invalid: bool = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX, mut st.ubo_buf, wire.UBO_SHADOW_MATRIX)
+        let ubo_sm_inv_invalid: bool = !copy_ubo_mat4_or_identity(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX_INV, mut st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV)
+        if ubo_sm_invalid {
+            math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV)
+        } else if ubo_sm_inv_invalid && mat4_nonzero(st.ubo_buf, wire.UBO_SHADOW_MATRIX) {
+            let sm_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_MATRIX)
+            math.m4_write_le(pr_sanitize_m4(math.m4_invert(sm_m)), mut st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV)
+        }
+        let i: u64 = wire.UBO_CAMERA_POS
         while i < wire.UBO_BYTES {
             let v: f32 = wire.get_f32_le(frame_bytes, wire.UBO_OFFSET + i)
             wire.put_f32_le(mut st.ubo_buf, i, if std.f32.is_finite(v) { v } else { 0.0f32 })
@@ -566,14 +599,24 @@ pub fn pack_ubo(mut st: BloodstreamState, frame_bytes: [u8]) {
         copy_mat4_if_nonzero(frame_bytes, wire.HF_GBUFFER_PROJ_INV, mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
     }
 
-    // Compute inverse view and perspective matrices when the host supplied only forward matrices.
+    // Compute inverse view and perspective matrices when only forward matrices were supplied
+    // or when a raw UBO matrix was sanitized to identity.
     let has_mv: bool = mat3_energy(st.ubo_buf, wire.UBO_GBUFFER_MV) > 0.5f32
-    if has_mv && ((hf_mv_set && !hf_mv_inv_set) || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)) {
+    let need_mv_inv: bool = ((hf_mv_set || ubo_mv_invalid || ubo_mv_inv_invalid) && !hf_mv_inv_set)
+        || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
+    if (has_mv && need_mv_inv) || (ubo_mv_inv_invalid && !hf_mv_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_MV)) {
         let mv_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
         math.m4_write_le(pr_sanitize_m4(math.m4_invert(mv_m)), mut st.ubo_buf, wire.UBO_GBUFFER_MV_INV)
     }
     let has_proj: bool = mat4_is_perspective(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
-    if has_proj && ((hf_proj_set && !hf_proj_inv_set) || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)) {
+    let need_proj_inv: bool = ((hf_proj_set || ubo_proj_invalid || ubo_proj_inv_invalid) && !hf_proj_inv_set)
+        || !mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+    if has_proj && need_proj_inv {
+        let proj_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        math.m4_write_le(pr_sanitize_m4(math.m4_invert(proj_m)), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+    } else if ubo_proj_invalid && !hf_proj_set && !hf_proj_inv_set {
+        math.m4_write_le(math.m4_identity(), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
+    } else if ubo_proj_inv_invalid && !hf_proj_inv_set && mat4_nonzero(st.ubo_buf, wire.UBO_GBUFFER_PROJ) {
         let proj_m: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
         math.m4_write_le(pr_sanitize_m4(math.m4_invert(proj_m)), mut st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV)
     }

@@ -3440,3 +3440,158 @@ test "switching ZIP A to ZIP B and enabling gbuffers in same tick never exports 
     }
     assert gl_api.mock_gl_is_clean(mock)
 }
+
+priv fn bs_t_assert_m4_identity(m: math.M4) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let expected: f32 = if i == 0u64 || i == 5u64 || i == 10u64 || i == 15u64 { 1.0f32 } else { 0.0f32 }
+        assert m.m[i] == expected
+        i += 1u64
+    }
+}
+
+priv fn bs_t_assert_m4_near(a: math.M4, b: math.M4, eps: f32) {
+    let i: u64 = 0u64
+    while i < 16u64 {
+        assert near_f32(a.m[i], b.m[i], eps)
+        i += 1u64
+    }
+}
+
+test "build_iris_uniforms_from_frame prefers HF_RENDER_DISTANCE over depth far" {
+    let nan32: f32 = std.f32.NAN
+    let inf32: f32 = std.f32.INFINITY
+
+    // 1. No perspective projection: HF_RENDER_DISTANCE overrides HF_DEPTH_FAR; invalid values fall back to 512.0.
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_f32_le(mut frame, wire.HF_DEPTH_FAR, 512.0f32)
+    wire.put_f32_le(mut frame, wire.HF_RENDER_DISTANCE, 128.0f32)
+    let u_rd: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame, 1280u32, 720u32)
+    assert u_rd.far == 128.0f32
+    assert u_rd.fog_end == 128.0f32
+    assert near_f32(u_rd.fog_start, 96.0f32, 1.0e-4f32)
+
+    wire.put_f32_le(mut frame, wire.HF_RENDER_DISTANCE, 4096.0f32)
+    assert build_iris_uniforms_from_frame(frame, 1280u32, 720u32).far == 4096.0f32
+
+    let bad_rds: [f32; 6] = [0.0f32, nan32, inf32, -16.0f32, 0.01f32, 4097.0f32]
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        wire.put_f32_le(mut frame, wire.HF_RENDER_DISTANCE, bad_rds[bi])
+        let u_fb: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame, 1280u32, 720u32)
+        assert u_fb.far == 512.0f32
+        assert u_fb.fog_end == 512.0f32
+        bi += 1u64
+    }
+
+    // 2. Perspective projection with far=512.0: HF_RENDER_DISTANCE=128.0 overrides far while preserving near.
+    let proj: math.M4 = math.m4_perspective(70.0f32 * math.DEG_TO_RAD, 16.0f32 / 9.0f32, 0.05f32, 512.0f32)
+    math.m4_write_le(proj, mut frame, wire.HF_GBUFFER_PROJ)
+    wire.put_f32_le(mut frame, wire.HF_DEPTH_FAR, 0.0f32)
+    wire.put_f32_le(mut frame, wire.HF_RENDER_DISTANCE, 128.0f32)
+    let u_proj_rd: gpu.IrisUniformBlock = build_iris_uniforms_from_frame(frame, 1280u32, 720u32)
+    assert u_proj_rd.far == 128.0f32
+    assert near_f32(u_proj_rd.near, 0.05f32, 0.002f32)
+
+    wire.put_f32_le(mut frame, wire.HF_RENDER_DISTANCE, 0.0f32)
+    assert near_f32(build_iris_uniforms_from_frame(frame, 1280u32, 720u32).far, 512.0f32, 1.0f32)
+    wire.put_f32_le(mut frame, wire.HF_RENDER_DISTANCE, nan32)
+    assert near_f32(build_iris_uniforms_from_frame(frame, 1280u32, 720u32).far, 512.0f32, 1.0f32)
+
+    // 3. pack_ubo keeps UBO_CLIP_PLANES.y as the projection clip far plane (512.0), not render distance (128.0).
+    let st: BloodstreamState = BloodstreamState.new()
+    wire.put_f32_le(mut frame, wire.HF_RENDER_DISTANCE, 128.0f32)
+    pack_ubo(mut st, frame)
+    assert near_f32(wire.get_f32_le(st.ubo_buf, wire.UBO_CLIP_PLANES + 4u64), 512.0f32, 1.0f32)
+
+    // 4. Short frame covering HF_RENDER_DISTANCE (0x1F8) without HF_GBUFFER_PROJ_INV.
+    let short_frame: [u8; 512] = [0u8; 512]
+    wire.put_f32_le(mut short_frame, wire.HF_DEPTH_FAR, 512.0f32)
+    wire.put_f32_le(mut short_frame, wire.HF_RENDER_DISTANCE, 128.0f32)
+    assert build_iris_uniforms_from_frame(short_frame, 1280u32, 720u32).far == 128.0f32
+    wire.put_f32_le(mut short_frame, wire.HF_RENDER_DISTANCE, 0.0f32)
+    assert build_iris_uniforms_from_frame(short_frame, 1280u32, 720u32).far == 512.0f32
+
+    // 5. Unset projection, depth far, and render distance keep default 256.0.
+    wire.put_f32_le(mut short_frame, wire.HF_DEPTH_FAR, nan32)
+    assert build_iris_uniforms_from_frame(short_frame, 1280u32, 720u32).far == 256.0f32
+}
+
+test "pack_ubo sanitizes corrupt raw UBO matrices as whole units and recomputes inverses" {
+    assert wire.UBO_SHADOW_MATRIX_INV + 64u64 == wire.UBO_CAMERA_POS
+    let nan32: f32 = std.f32.NAN
+    let inf32: f32 = std.f32.INFINITY
+    let ninf32: f32 = std.f32.NEG_INFINITY
+
+    let mv: math.M4 = math.m4_look_at(math.v3(0.0f32, 0.0f32, 0.0f32), math.v3(-1.0f32, 0.0f32, 0.0f32), math.v3(0.0f32, 1.0f32, 0.0f32))
+    let mv_inv: math.M4 = math.m4_invert(mv)
+    let proj: math.M4 = math.m4_perspective(70.0f32 * math.DEG_TO_RAD, 16.0f32 / 9.0f32, 0.05f32, 512.0f32)
+    let proj_inv: math.M4 = math.m4_invert(proj)
+    let st: BloodstreamState = BloodstreamState.new()
+
+    // 1. Identity with m[0] = NaN in UBO_GBUFFER_MV (HF_GBUFFER_MV unset) yields full identity, not diag(0,1,1,1).
+    let f1: [u8; 4096] = [0u8; 4096]
+    let bad_id: math.M4 = math.m4_identity()
+    bad_id.m[0u64] = nan32
+    math.m4_write_le(bad_id, mut f1, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV)
+    math.m4_write_le(mv_inv, mut f1, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV_INV)
+    pack_ubo(mut st, f1)
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV))
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV_INV))
+
+    // 2. Valid UBO_GBUFFER_MV with corrupt UBO_GBUFFER_MV_INV recomputes the inverse from MV.
+    let f2: [u8; 4096] = [0u8; 4096]
+    let bad_inv: math.M4 = math.m4_identity()
+    bad_inv.m[0u64] = inf32
+    math.m4_write_le(mv, mut f2, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV)
+    math.m4_write_le(bad_inv, mut f2, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV_INV)
+    pack_ubo(mut st, f2)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV), mv, 1.0e-5f32)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV_INV), mv_inv, 1.0e-4f32)
+
+    // 3. Corrupt UBO_GBUFFER_PROJ resets both PROJ and stale PROJ_INV coherently to identity.
+    let f3: [u8; 4096] = [0u8; 4096]
+    let bad_proj: math.M4 = proj
+    bad_proj.m[0u64] = nan32
+    math.m4_write_le(bad_proj, mut f3, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ)
+    math.m4_write_le(proj_inv, mut f3, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ_INV)
+    pack_ubo(mut st, f3)
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ))
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV))
+
+    // 4. Valid UBO_GBUFFER_PROJ with corrupt UBO_GBUFFER_PROJ_INV recomputes PROJ_INV.
+    let f4: [u8; 4096] = [0u8; 4096]
+    let bad_proj_inv: math.M4 = math.m4_identity()
+    bad_proj_inv.m[15u64] = ninf32
+    math.m4_write_le(proj, mut f4, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ)
+    math.m4_write_le(bad_proj_inv, mut f4, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ_INV)
+    pack_ubo(mut st, f4)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ), proj, 1.0e-5f32)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ_INV), proj_inv, 1.0e-4f32)
+
+    // 5. Corrupt raw UBO_GBUFFER_MV overridden by valid HF_GBUFFER_MV recomputes MV_INV from HF_GBUFFER_MV.
+    let f5: [u8; 4096] = [0u8; 4096]
+    math.m4_write_le(bad_id, mut f5, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV)
+    math.m4_write_le(mv, mut f5, wire.HF_GBUFFER_MV)
+    pack_ubo(mut st, f5)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV), mv, 1.0e-5f32)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV_INV), mv_inv, 1.0e-4f32)
+
+    // 6. Shadow matrices are also sanitized coherently as whole units.
+    let f6: [u8; 4096] = [0u8; 4096]
+    math.m4_write_le(bad_id, mut f6, wire.UBO_OFFSET + wire.UBO_SHADOW_MV)
+    math.m4_write_le(bad_id, mut f6, wire.UBO_OFFSET + wire.UBO_SHADOW_PROJ)
+    math.m4_write_le(bad_id, mut f6, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX)
+    math.m4_write_le(mv_inv, mut f6, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX_INV)
+    pack_ubo(mut st, f6)
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_MV))
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_PROJ))
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_MATRIX))
+    bs_t_assert_m4_identity(math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV))
+
+    math.m4_write_le(mv, mut f6, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX)
+    math.m4_write_le(bad_inv, mut f6, wire.UBO_OFFSET + wire.UBO_SHADOW_MATRIX_INV)
+    pack_ubo(mut st, f6)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_MATRIX), mv, 1.0e-5f32)
+    bs_t_assert_m4_near(math.m4_read_le(st.ubo_buf, wire.UBO_SHADOW_MATRIX_INV), mv_inv, 1.0e-4f32)
+}
