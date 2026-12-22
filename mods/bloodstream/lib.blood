@@ -15,6 +15,10 @@ pub const HOVER_DWELL_SEC: f32 = 0.120f32
 /// Maximum number of pack rows rendered simultaneously in the `Packs` tab.
 pub const VISIBLE_PACK_ROWS: i32 = 14i32
 
+/// Offset added to a zero-based external `.zip` shaderpack index by `bs_active_pack_effective`
+/// so active external packs report a distinct non-zero positive `u32` above built-in presets.
+pub const BS_ZIP_PACK_ID_BASE: u32 = 1000u32
+
 /// Transition mode: instant 1-frame snap with no sweep.
 pub const TRANS_INSTANT: u8 = 0u8
 /// Transition mode: crisp vertical left-to-right hairline wipe.
@@ -158,6 +162,10 @@ pub struct BloodstreamState {
     priv last_trans_h: i32
     priv last_host_zip_cfg: str
     priv last_host_zip_prof_cfg: str
+    priv last_failed_zip_hash: u64
+    priv has_failed_zip_hash: bool
+    priv pending_host_zip_error_clear: bool
+    priv zip_activation_count: u64
     priv did_boot_scan: bool
     priv has_scanned_once: bool
     priv pending_shaderpacks_scan: bool
@@ -233,6 +241,10 @@ pub fn BloodstreamState.new() -> BloodstreamState {
         last_trans_h: 0i32,
         last_host_zip_cfg: "",
         last_host_zip_prof_cfg: "",
+        last_failed_zip_hash: 0u64,
+        has_failed_zip_hash: false,
+        pending_host_zip_error_clear: false,
+        zip_activation_count: 0u64,
         did_boot_scan: false,
         has_scanned_once: false,
         pending_shaderpacks_scan: false,
@@ -267,6 +279,24 @@ pub fn transition_mode_name(mode: u8) -> str {
     }
 }
 
+/// Returns the effective active shaderpack index for runtime telemetry:
+/// `BS_ZIP_PACK_ID_BASE + idx` (`1000 + idx`, saturating at `u32.MAX`) when external
+/// `.zip` pack `idx` is active, `st.active_pack` when a built-in LDR preset is active,
+/// and `0` when Off. Performs zero heap allocations.
+pub fn bs_active_pack_effective(st: BloodstreamState) -> u32 {
+    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        if zidx > 0xFFFF_FFFFu32 - BS_ZIP_PACK_ID_BASE {
+            0xFFFF_FFFFu32
+        } else {
+            BS_ZIP_PACK_ID_BASE + zidx
+        }
+    } else if st.active_pack > 0u32 {
+        st.active_pack
+    } else {
+        0u32
+    }
+}
+
 /// Switches the active shader preset in pure logic without touching OpenGL handles.
 /// Zero heap allocations; safe to call from `on_hud` and `SimHost` tests.
 pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, instant: bool) {
@@ -280,6 +310,10 @@ pub fn select_pack_logical(mut st: BloodstreamState, idx: u32, commit: bool, ins
         if !st.pending_zip_pack_id.is_empty() {
             st.pending_zip_pack_id = ""
         }
+        st.pending_zip_recompile = false
+        st.last_failed_zip_hash = 0u64
+        st.has_failed_zip_hash = false
+        st.pending_host_zip_error_clear = false
     }
     st.active_zip_pack = .None
     if target > 0u32 && !st.last_pack_error.is_empty() {
@@ -332,6 +366,10 @@ pub fn select_pack(
         if !st.pending_zip_pack_id.is_empty() {
             st.pending_zip_pack_id = ""
         }
+        st.pending_zip_recompile = false
+        st.last_failed_zip_hash = 0u64
+        st.has_failed_zip_hash = false
+        st.pending_host_zip_error_clear = false
     }
     st.active_zip_pack = .None
     if target > 0u32 && !st.last_pack_error.is_empty() {
@@ -730,28 +768,77 @@ priv fn clear_hover_and_revert(mut st: BloodstreamState) {
     }
 }
 
-priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
-    if st.active_zip_pack.is_none()
-        && st.committed_zip_pack.is_none()
-        && st.pending_zip_pack_id.is_empty()
-        && !st.last_host_zip_cfg.is_empty()
-        && !st.last_pack_error.is_empty()
-    {
-        let kind_after: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
-        marrow.Host.set_cfg("bloodstream.zip_pack", "")
-        marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_after))
-        st.last_host_zip_cfg = ""
+priv fn bs_zip_query_hash(raw: str) -> u64 {
+    let trimmed: str = raw.trim()
+    let slug: str = bs_as_norm_slug(trimmed)
+    if !slug.is_empty() {
+        std.hash.fnv1a(slug)
+    } else {
+        std.hash.fnv1a(trimmed)
     }
-    let cfg_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "").trim().clone()
+}
+
+priv fn bs_record_failed_zip_query(mut st: BloodstreamState, query: str) {
+    let trimmed: str = query.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    st.last_failed_zip_hash = bs_zip_query_hash(trimmed)
+    st.has_failed_zip_hash = true
+}
+
+priv fn bs_clear_failed_zip_hash(mut st: BloodstreamState) {
+    st.last_failed_zip_hash = 0u64
+    st.has_failed_zip_hash = false
+}
+
+priv fn bs_matches_failed_zip_query(st: BloodstreamState, query: str) -> bool {
+    if !st.has_failed_zip_hash {
+        return false
+    }
+    let trimmed: str = query.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    bs_zip_query_hash(trimmed) == st.last_failed_zip_hash
+}
+
+priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
+    if st.pending_host_zip_error_clear {
+        st.pending_host_zip_error_clear = false
+        if st.active_zip_pack.is_none()
+            && st.committed_zip_pack.is_none()
+            && st.pending_zip_pack_id.is_empty()
+            && !st.last_host_zip_cfg.is_empty()
+            && !st.last_pack_error.is_empty()
+        {
+            if !st.has_failed_zip_hash {
+                bs_record_failed_zip_query(mut st, st.last_host_zip_cfg)
+            }
+            let kind_after: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
+            marrow.Host.set_cfg("bloodstream.zip_pack", "")
+            marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_after))
+            st.last_host_zip_cfg = ""
+        }
+    }
+    let raw_zip: str = marrow.Host.cfg("bloodstream.zip_pack", "")
+    let cfg_zip: str = raw_zip.trim()
     if cfg_zip != st.last_host_zip_cfg {
         st.last_host_zip_cfg = cfg_zip.clone()
-        let changed: bool = bs_as_apply_zip_config_dedup(mut st, cfg_zip)
-        if changed && cfg_zip.is_empty() {
-            st.dirty_config = true
-            let kind_now: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
-            marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_now))
-        } else if changed && !cfg_zip.is_empty() {
-            marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(.ExternalZipPack))
+        if !cfg_zip.is_empty() && bs_matches_failed_zip_query(st, cfg_zip) {
+            if !st.pending_zip_pack_id.is_empty() && bs_matches_failed_zip_query(st, st.pending_zip_pack_id) {
+                st.pending_zip_pack_id = ""
+            }
+        } else {
+            bs_clear_failed_zip_hash(mut st)
+            let changed: bool = bs_as_apply_zip_config_dedup(mut st, cfg_zip)
+            if changed && cfg_zip.is_empty() {
+                st.dirty_config = true
+                let kind_now: PackSourceKind = if st.active_pack == 0u32 { .Off } else { .BuiltinLdrPreset }
+                marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(kind_now))
+            } else if changed && !cfg_zip.is_empty() {
+                marrow.Host.set_cfg("bloodstream.source_kind", pack_source_kind_label(.ExternalZipPack))
+            }
         }
     }
     if st.active_zip_pack is .Some(zidx) && st.committed_zip_pack == .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
@@ -761,11 +848,13 @@ priv fn sync_host_zip_config(mut st: BloodstreamState) needs { marrow.Host } {
             marrow.Host.set_cfg("bloodstream.source_kind", want_kind)
         }
     }
-    let cfg_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "").trim().clone()
+    let raw_prof: str = marrow.Host.cfg("bloodstream.zip_profile", "")
+    let cfg_prof: str = raw_prof.trim()
     if cfg_prof != st.last_host_zip_prof_cfg {
         st.last_host_zip_prof_cfg = cfg_prof.clone()
         if !cfg_prof.is_empty() && cfg_prof != st.zip_options.profile && is_safe_cfg_token(cfg_prof) {
             ShaderPackOptions.set_profile(mut st.zip_options, cfg_prof)
+            bs_clear_failed_zip_hash(mut st)
             if st.active_zip_pack.is_some() {
                 st.pending_zip_recompile = true
             }
@@ -1040,6 +1129,25 @@ priv fn bs_as_find_zip_pack(st: BloodstreamState, id_or_path: str) -> Option<u32
     .None
 }
 
+priv fn bs_select_zip_pack_dedup(mut st: BloodstreamState, zidx: u32) -> bool {
+    if zidx.to_u64() >= st.zip_packs.len() {
+        return false
+    }
+    if st.active_zip_pack == .Some(zidx) {
+        if !st.pending_zip_pack_id.is_empty() {
+            st.pending_zip_pack_id = ""
+        }
+        if st.committed_zip_pack != .Some(zidx) || st.committed_pack != 0u32 {
+            st.committed_zip_pack = .Some(zidx)
+            st.committed_pack = 0u32
+            st.dirty_config = true
+            return true
+        }
+        return false
+    }
+    select_zip_pack(mut st, zidx, true)
+}
+
 priv fn bs_as_apply_zip_config_dedup(mut st: BloodstreamState, raw_zip_cfg: str) -> bool {
     let trimmed: str = raw_zip_cfg.trim().clone()
     if !trimmed.is_empty() && is_safe_cfg_path(trimmed) {
@@ -1051,13 +1159,7 @@ priv fn bs_as_apply_zip_config_dedup(mut st: BloodstreamState, raw_zip_cfg: str)
             {
                 st.zip_packs[zi].path = trimmed.clone()
             }
-            if st.active_zip_pack == .Some(zidx) && st.committed_zip_pack == .Some(zidx) {
-                if !st.pending_zip_pack_id.is_empty() {
-                    st.pending_zip_pack_id = ""
-                }
-                return false
-            }
-            return select_zip_pack(mut st, zidx, true)
+            return bs_select_zip_pack_dedup(mut st, zidx)
         }
     }
     apply_host_zip_config(mut st, trimmed)
@@ -1294,10 +1396,13 @@ pub fn bs_autoscan_shaderpacks_dir(mut st: BloodstreamState, game_dir: str) -> u
                         st.zip_packs[sidx].path = full_path.clone()
                     }
                     if !st.pending_zip_pack_id.is_empty()
-                        && st.active_zip_pack.is_none()
                         && bs_as_zip_matches_query(st.zip_packs[sidx], st.pending_zip_pack_id)
                     {
-                        let _: bool = select_zip_pack(mut st, slot, true)
+                        if st.active_zip_pack == .Some(slot) {
+                            st.pending_zip_pack_id = ""
+                        } else if st.active_zip_pack.is_none() {
+                            let _: bool = select_zip_pack(mut st, slot, true)
+                        }
                     }
                 }
             },
@@ -1339,6 +1444,9 @@ pub fn bs_autoscan_shaderpacks_dir(mut st: BloodstreamState, game_dir: str) -> u
         ci += 1u64
     }
     st.last_pack_error = move prev_err
+    if added > 0u32 {
+        st.scroll_offset = 0i32
+    }
     let total_zips: u32 = zip_pack_count(st)
     if added > 0u32 || !st.has_scanned_once {
         bs_as_push_log(
@@ -1464,9 +1572,59 @@ priv fn bs_as_flush_core_logs(mut st: BloodstreamState) needs { marrow.Core } {
 priv fn bs_as_log_quarantine(mut st: BloodstreamState, reason: str) needs { gl_api.GlDispatch } {
     let msg: str = reason.clone()
     quarantine_to_off_gpu(mut st, msg)
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    st.pending_host_zip_error_clear = true
     st.last_logged_error = st.last_pack_error.clone()
     st.last_logged_active_zip_key = ""
     bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: zip pack quarantined -> Off: ${msg}")
+}
+
+priv fn bs_teardown_pass_rt(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
+    if st.pass_rt.ready
+        || st.pass_rt.passes.len() > 0u64
+        || !st.pass_rt.pack_id.is_empty()
+        || st.pass_rt.fs_vao != 0u32
+        || st.pass_rt.std_ubo != 0u32
+        || st.pass_rt.noise_tex != 0u32
+        || st.pass_rt.custom_textures.len() > 0u64
+        || st.pass_rt.shadow_sampler_pcf != 0u32
+        || st.pass_rt.shadow_sampler_raw != 0u32
+    {
+        PassGraphRuntime.destroy(mut st.pass_rt)
+    }
+    if st.active_compiled_pack.is_some() {
+        st.active_compiled_pack = .None
+    }
+}
+
+priv fn bs_sync_pass_rt_pack_id(mut st: BloodstreamState, slot: u32) {
+    let si: u64 = slot.to_u64()
+    if si >= st.zip_packs.len() {
+        return
+    }
+    let canonical_id: str = st.zip_packs[si].id.clone()
+    if st.pass_rt.pack_id != canonical_id {
+        st.pass_rt.pack_id = canonical_id.clone()
+    }
+    let cur: Option<CompiledZipPack> = std.mem.replace<Option<CompiledZipPack>>(mut st.active_compiled_pack, .None)
+    match move cur {
+        .Some(cp) => {
+            if cp.meta.id != canonical_id {
+                cp.meta.id = canonical_id
+            }
+            st.active_compiled_pack = .Some(move cp)
+        },
+        .None => {},
+    }
+}
+
+priv fn bs_is_active_zip_ready(st: BloodstreamState) -> bool {
+    if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+        st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == st.zip_packs[zidx.to_u64()].id
+    } else {
+        false
+    }
 }
 
 priv fn bs_as_log_zip_activated(mut st: BloodstreamState, slot: u32) {
@@ -1500,16 +1658,76 @@ priv fn bs_as_activate_and_log(
     cfg: CoreUpgradeConfig,
     vw: u32,
     vh: u32,
+    fail_query: str,
 ) needs { gl_api.GlDispatch } {
-    match activate_zip_pack_gpu(mut st, name, path, zip_bytes, dim_id, opts, cfg, vw, vh) {
-        .Ok(slot) => bs_as_log_zip_activated(mut st, slot),
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    st.zip_activation_count += 1u64
+    let res: Result<u32, StageDiagnostic> = activate_zip_pack_gpu(mut st, name, path, zip_bytes, dim_id, opts, cfg, vw, vh)
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    match res {
+        .Ok(slot) => {
+            bs_sync_pass_rt_pack_id(mut st, slot)
+            bs_clear_failed_zip_hash(mut st)
+            st.pending_host_zip_error_clear = false
+            bs_as_log_zip_activated(mut st, slot)
+        },
         .Err(diag) => {
             let reason: str = format_stage_diagnostic(diag)
+            let q: str = if !fail_query.trim().is_empty() {
+                fail_query
+            } else if !path.trim().is_empty() {
+                path
+            } else {
+                name
+            }
+            bs_record_failed_zip_query(mut st, q)
+            st.pending_host_zip_error_clear = true
             st.last_logged_error = st.last_pack_error.clone()
             st.last_logged_active_zip_key = ""
             bs_as_push_log(mut st, BS_AS_LOG_ERROR, "bloodstream: zip pack failed '${path}': ${reason}")
         },
     }
+}
+
+priv fn bs_try_reuse_compiled_pack(
+    mut st: BloodstreamState,
+    zidx: u32,
+    target_id: str,
+    vw: u32,
+    vh: u32,
+    fail_query: str,
+) -> bool needs { gl_api.GlDispatch } {
+    let can_reuse: bool = !st.pending_zip_recompile
+        && match st.active_compiled_pack {
+            .Some(cp) => cp.meta.id == target_id,
+            .None => false,
+        }
+    if !can_reuse {
+        return false
+    }
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    st.zip_activation_count += 1u64
+    let init_err: Option<str> = .None
+    if st.active_compiled_pack is .Some(cp) {
+        if PassGraphRuntime.init(mut st.pass_rt, cp, vw, vh) is .Err(diag) {
+            init_err = .Some(format_stage_diagnostic(diag))
+        }
+    }
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
+    if init_err is .Some(msg) {
+        bs_record_failed_zip_query(mut st, fail_query)
+        bs_as_log_quarantine(mut st, msg)
+    } else {
+        bs_sync_pass_rt_pack_id(mut st, zidx)
+        bs_clear_failed_zip_hash(mut st)
+        st.pending_host_zip_error_clear = false
+        bs_as_log_zip_activated(mut st, zidx)
+    }
+    true
 }
 
 priv fn maybe_activate_pending_zip_gpu(
@@ -1518,53 +1736,72 @@ priv fn maybe_activate_pending_zip_gpu(
     vw: u32,
     vh: u32,
 ) needs { gl_api.GlDispatch, std.sys.Fs } {
-    if !gl_api.GlDispatch.ready() {
-        return
-    }
-    let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
-    let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
-    let target_ver: u16 = clamp_target_version(st.zip_target_version)
-    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
-    let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
-
     if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
-        let target_id: str = st.zip_packs[zidx.to_u64()].id.clone()
-        let target_name: str = st.zip_packs[zidx.to_u64()].name.clone()
-        let target_path: str = st.zip_packs[zidx.to_u64()].path.clone()
-        let pack_dim: i32 = st.zip_packs[zidx.to_u64()].dim_id
-        let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { pack_dim }
-        let needs_init: bool = !st.pass_rt.ready || st.pass_rt.pack_id != target_id || st.pending_zip_recompile
+        let zi: u64 = zidx.to_u64()
+        let needs_init: bool = !st.pass_rt.ready || st.pass_rt.pack_id != st.zip_packs[zi].id || st.pending_zip_recompile
         if !needs_init {
-            return
-        }
-        if !st.pending_zip_recompile && st.active_compiled_pack is .Some(cp) && cp.meta.id == target_id {
-            if PassGraphRuntime.init(mut st.pass_rt, cp, vw, vh) is .Err(diag) {
-                bs_as_log_quarantine(mut st, format_stage_diagnostic(diag))
-            } else {
-                bs_as_log_zip_activated(mut st, zidx)
+            if !st.pending_zip_pack_id.is_empty() && bs_as_zip_matches_query(st.zip_packs[zi], st.pending_zip_pack_id) {
+                let p_trim: str = st.pending_zip_pack_id.trim().clone()
+                if bs_as_looks_like_pack_path(p_trim) && bs_as_should_replace_zip_path(st.zip_packs[zi].path, p_trim) {
+                    st.zip_packs[zi].path = p_trim
+                }
+                st.pending_zip_pack_id = ""
             }
             return
         }
+        if !gl_api.GlDispatch.ready() {
+            return
+        }
+        let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
+        let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
+        let target_ver: u16 = clamp_target_version(st.zip_target_version)
+        let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
+        let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
+        let target_id: str = st.zip_packs[zi].id.clone()
+        let target_name: str = st.zip_packs[zi].name.clone()
+        let target_path: str = st.zip_packs[zi].path.clone()
+        let pack_dim: i32 = st.zip_packs[zi].dim_id
+        let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { pack_dim }
+        let fail_q: str = if !st.pending_zip_pack_id.is_empty() {
+            std.mem.replace<str>(mut st.pending_zip_pack_id, "")
+        } else if !target_path.is_empty() {
+            target_path.clone()
+        } else {
+            target_id.clone()
+        }
+        if bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, fail_q) {
+            return
+        }
+        // Destroy any outgoing GPU runtime before loading or compiling a replacement pack.
+        bs_teardown_pass_rt(mut st)
         if target_path.is_empty() {
+            bs_record_failed_zip_query(mut st, fail_q)
             bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
             return
         }
         match bs_as_read_pack_source_bounded(target_path) {
             .Some(zbytes) => {
-                bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh, fail_q)
             },
             .None => {
+                bs_record_failed_zip_query(mut st, fail_q)
                 bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
             },
         }
         return
     }
 
+    if !gl_api.GlDispatch.ready() {
+        return
+    }
     if st.active_zip_pack.is_none() && st.active_pack == 0u32 && !st.pending_zip_pack_id.is_empty() {
         let pid: str = st.pending_zip_pack_id.clone()
-        if bs_as_find_zip_pack(st, pid) is .Some(zidx) {
+        let pid_trimmed: str = pid.trim().clone()
+        let has_dim: bool = frame_bytes.len() >= wire.HF_DIMENSION_ID + 4u64
+        let frame_dim: i32 = if has_dim { wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID) } else { 0i32 }
+        if bs_as_find_zip_pack(st, pid_trimmed) is .Some(zidx) {
+            st.pending_zip_pack_id = ""
             let zi: u64 = zidx.to_u64()
-            let pid_trimmed: str = pid.trim().clone()
             if zi < st.zip_packs.len()
                 && bs_as_looks_like_pack_path(pid_trimmed)
                 && bs_as_should_replace_zip_path(st.zip_packs[zi].path, pid_trimmed)
@@ -1572,41 +1809,67 @@ priv fn maybe_activate_pending_zip_gpu(
                 st.zip_packs[zi].path = pid_trimmed.clone()
             }
             let _: bool = select_zip_pack(mut st, zidx, true)
+            let target_id: str = st.zip_packs[zi].id.clone()
+            if st.pass_rt.ready && !st.pending_zip_recompile && st.pass_rt.pack_id == target_id {
+                return
+            }
+            if bs_try_reuse_compiled_pack(mut st, zidx, target_id, vw, vh, pid_trimmed) {
+                return
+            }
+            bs_teardown_pass_rt(mut st)
+            let target_ver: u16 = clamp_target_version(st.zip_target_version)
+            let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
+            let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
             let target_name: str = st.zip_packs[zi].name.clone()
             let target_path: str = st.zip_packs[zi].path.clone()
             let dim_id: i32 = if has_dim && frame_dim != 0i32 { frame_dim } else { st.zip_packs[zi].dim_id }
             if !target_path.is_empty() {
                 match bs_as_read_pack_source_bounded(target_path) {
                     .Some(zbytes) => {
-                        bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                        bs_as_activate_and_log(mut st, target_name, target_path, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
                     },
                     .None => {
                         if bs_as_looks_like_pack_path(pid_trimmed) && pid_trimmed != target_path {
                             match bs_as_read_pack_source_bounded(pid_trimmed) {
                                 .Some(zbytes) => {
                                     st.zip_packs[zi].path = pid_trimmed.clone()
-                                    bs_as_activate_and_log(mut st, target_name, pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                                    bs_as_activate_and_log(mut st, target_name, pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
                                 },
                                 .None => {
+                                    bs_record_failed_zip_query(mut st, pid_trimmed)
                                     bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
                                 },
                             }
                         } else {
+                            bs_record_failed_zip_query(mut st, pid_trimmed)
                             bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${target_path}")
                         }
                     },
                 }
+            } else {
+                bs_record_failed_zip_query(mut st, pid_trimmed)
+                bs_as_log_quarantine(mut st, "external shaderpack has no archive path: ${target_id}")
             }
-        } else if has_zip_extension(pid) || bs_as_dir_has_final_fsh(pid) {
+        } else if has_zip_extension(pid_trimmed) || bs_as_dir_has_final_fsh(pid_trimmed) {
+            st.pending_zip_pack_id = ""
+            bs_teardown_pass_rt(mut st)
+            let target_ver: u16 = clamp_target_version(st.zip_target_version)
+            let cfg: CoreUpgradeConfig = CoreUpgradeConfig.for_version(target_ver)
+            let opts: ShaderPackOptions = ShaderPackOptions.cloned(st.zip_options)
             let dim_id: i32 = if has_dim { frame_dim } else { 0i32 }
-            match bs_as_read_pack_source_bounded(pid) {
+            match bs_as_read_pack_source_bounded(pid_trimmed) {
                 .Some(zbytes) => {
-                    bs_as_activate_and_log(mut st, "", pid, zbytes.view_of(), dim_id, opts, cfg, vw, vh)
+                    bs_as_activate_and_log(mut st, "", pid_trimmed, zbytes.view_of(), dim_id, opts, cfg, vw, vh, pid_trimmed)
                 },
                 .None => {
-                    bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${pid}")
+                    bs_record_failed_zip_query(mut st, pid_trimmed)
+                    bs_as_log_quarantine(mut st, "failed to read shaderpack archive: ${pid_trimmed}")
                 },
             }
+        } else if st.has_scanned_once {
+            st.pending_zip_pack_id = ""
+            bs_record_failed_zip_query(mut st, pid_trimmed)
+            bs_as_log_quarantine(mut st, "shaderpack not found: ${pid_trimmed}")
         }
     }
 }
@@ -1621,9 +1884,10 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
     if st.has_scanned_once && st.last_scan_elapsed_sec < 10.0f32 {
         st.last_scan_elapsed_sec += step_dt
     }
-    let host_gdir: str = marrow.Host.cfg("game_dir", "").trim().clone()
+    let host_gdir_owned: str = marrow.Host.cfg("game_dir", "")
+    let host_gdir: str = host_gdir_owned.trim()
     if !host_gdir.is_empty() && host_gdir != st.cached_game_dir {
-        st.cached_game_dir = host_gdir
+        st.cached_game_dir = host_gdir.clone()
         if st.did_boot_scan {
             bs_as_schedule_rescan_host(mut st, true)
         }
@@ -1635,6 +1899,7 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
     sync_host_zip_config(mut st)
     if marrow.Host.tapped(marrow.KEY_B) {
         st.drawer_open = !st.drawer_open
+        st.scroll_offset = 0i32
         if st.drawer_open {
             bs_as_schedule_rescan_host(mut st, false)
         } else {
@@ -1643,6 +1908,7 @@ pub fn on_tick(mut st: BloodstreamState) needs { marrow.Host } {
         marrow.Host.cursor(!st.drawer_open)
     } else if st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
         st.drawer_open = false
+        st.scroll_offset = 0i32
         clear_hover_and_revert(mut st)
         marrow.Host.cursor(true)
     }
@@ -1733,9 +1999,11 @@ pub fn on_world_post(
         }
     }
 
-    if st.active_zip_pack.is_none() && st.committed_zip_pack.is_none() && st.pass_rt.ready {
-        PassGraphRuntime.destroy(mut st.pass_rt)
-        st.active_compiled_pack = .None
+    if st.active_zip_pack.is_none()
+        && st.committed_zip_pack.is_none()
+        && st.pending_zip_pack_id.is_empty()
+    {
+        bs_teardown_pass_rt(mut st)
     }
 
     let fb_w: u32 = if g.width > 0i32 {
@@ -1752,25 +2020,43 @@ pub fn on_world_post(
     } else {
         720u32
     }
-    if st.active_zip_pack.is_some() || !st.pending_zip_pack_id.is_empty() {
+    let needs_zip_sync: bool = if !st.pending_zip_pack_id.is_empty() {
+        true
+    } else if st.active_zip_pack.is_some() {
+        !bs_is_active_zip_ready(st)
+    } else {
+        false
+    }
+    if needs_zip_sync {
         maybe_activate_pending_zip_gpu(mut st, frame_bytes, fb_w, fb_h)
+        if st.active_zip_pack.is_none() && st.committed_zip_pack.is_none() {
+            bs_teardown_pass_rt(mut st)
+        }
     }
 
     if active_source_kind(st) == .ExternalZipPack && st.pass_rt.ready {
         st.trans_needs_capture = false
         if g.width > 0i32 && g.height > 0i32 {
-            let gw: u32 = g.width.to_u32()
-            let gh: u32 = g.height.to_u32()
+            let gw_raw: u32 = g.width.to_u32()
+            let gh_raw: u32 = g.height.to_u32()
+            let gw: u32 = if gw_raw > gpu.MAX_PASS_TARGET_DIM { gpu.MAX_PASS_TARGET_DIM } else { gw_raw }
+            let gh: u32 = if gh_raw > gpu.MAX_PASS_TARGET_DIM { gpu.MAX_PASS_TARGET_DIM } else { gh_raw }
             if gw != st.pass_rt.view_w || gh != st.pass_rt.view_h {
                 let resize_err: Option<str> = .None
+                let resized_ok: bool = false
                 if st.active_compiled_pack is .Some(cp) {
                     if PassGraphRuntime.init(mut st.pass_rt, cp, gw, gh) is .Err(diag) {
                         resize_err = .Some(format_stage_diagnostic(diag))
+                    } else {
+                        resized_ok = true
                     }
                 }
                 if resize_err is .Some(msg) {
                     bs_as_log_quarantine(mut st, msg)
                     return g.last_gpu_ns
+                }
+                if resized_ok && st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
+                    st.pass_rt.pack_id = st.zip_packs[zidx.to_u64()].id.clone()
                 }
             }
         }
@@ -2154,7 +2440,8 @@ priv fn render_packs_tab(mut st: BloodstreamState, area: marrow.Rect) needs { ma
             let zlabel: str = bs_as_zip_display_label(st.zip_packs[zidx.to_u64()])
             let zslug: str = st.zip_packs[zidx.to_u64()].id.clone()
             if marrow.Ui.button("bloodstream.pack.zip.${zslug}", "${prefix}[ZIP] ${zlabel}", row_rect) {
-                let _: bool = select_zip_pack(mut st, zidx, true)
+                bs_clear_failed_zip_hash(mut st)
+                let _: bool = bs_select_zip_pack_dedup(mut st, zidx)
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug.clone()
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
@@ -2390,6 +2677,8 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
     if !st.drawer_open {
         return
     }
+    marrow.Ui.push_layer(marrow.UiLayer.Popover)
+    defer marrow.Ui.pop_layer()
     let vp: (i32, i32) = marrow.Gpu.viewport()
     let vw: f32 = if vp.0 > 0i32 { vp.0.to_f32() } else { DEFAULT_VIEW_W }
     let vh: f32 = if vp.1 > 0i32 { vp.1.to_f32() } else { DEFAULT_VIEW_H }
@@ -2402,6 +2691,7 @@ pub fn on_hud(mut st: BloodstreamState) needs { marrow.Host, marrow.Ui, marrow.G
 
     if !marrow.Ui.panel("bloodstream.drawer", "Bloodstream", marrow.rect(px, DRAWER_MARGIN, DRAWER_WIDTH, ph)) {
         st.drawer_open = false
+        st.scroll_offset = 0i32
         clear_hover_and_revert(mut st)
         marrow.Host.cursor(true)
         return
@@ -2686,7 +2976,8 @@ priv fn render_packs_tab_ui(mut st: BloodstreamState, mut ctx: ui.UiContext, are
                 s,
             )
             if clicked {
-                let _: bool = select_zip_pack(mut st, zidx, true)
+                bs_clear_failed_zip_hash(mut st)
+                let _: bool = bs_select_zip_pack_dedup(mut st, zidx)
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug.clone()
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
@@ -2943,12 +3234,17 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
         min_ph
     }
 
-    if !ui.panel(mut ctx, "bloodstream.drawer", "Bloodstream", marrow.rect(px, margin, drawer_w, ph)) {
+    let drawer_r: marrow.Rect = marrow.rect(px, margin, drawer_w, ph)
+    ui.push_layer(mut ctx, ui.LAYER_POPOVER)
+    if !ui.panel(mut ctx, "bloodstream.drawer", "Bloodstream", drawer_r) {
+        ui.pop_layer(mut ctx)
         st.drawer_open = false
+        st.scroll_offset = 0i32
         clear_hover_and_revert(mut st)
         marrow.Host.cursor(true)
         return .None
     }
+    ui.push_popover_rect(mut ctx, drawer_r)
 
     let inner_x: f32 = px + s * 5.0f32
     let inner_w: f32 = drawer_w - s * 10.0f32
@@ -3040,6 +3336,7 @@ pub fn on_hud_ui(mut st: BloodstreamState, mut ctx: ui.UiContext) -> Option<marr
         DrawerTab.Fx => render_fx_tab_ui(mut st, mut ctx, content_area),
         DrawerTab.Mods => probe.render_mods_tab_ui(mut st.probe_state, mut ctx, content_area),
     }
+    ui.pop_layer(mut ctx)
     bs_as_flush_host_logs(mut st)
     .None
 }
@@ -3067,6 +3364,10 @@ pub fn destroy(mut st: BloodstreamState) needs { gl_api.GlDispatch } {
     st.last_trans_h = 0i32
     st.last_host_zip_cfg = ""
     st.last_host_zip_prof_cfg = ""
+    bs_clear_failed_zip_hash(mut st)
+    st.pending_host_zip_error_clear = false
+    st.pending_zip_pack_id = ""
+    st.pending_zip_recompile = false
     st.pending_msfu_bytes = [0u8; 992]
     st.has_pending_msfu = false
 }
@@ -3298,14 +3599,28 @@ priv fn bs_v2_sync_status(mut st: BloodstreamV2State) {
 
 priv fn bs_v2_apply_initial_config(mut st: BloodstreamState) needs { marrow.Core } {
     let was_dirty: bool = st.dirty_config
-    let raw_zip: str = marrow.Core.cfg_get_str("bloodstream.zip_pack", "").trim().clone()
-    let raw_pack: str = marrow.Core.cfg_get_str("pack", "0").trim().clone()
+    let raw_zip_owned: str = marrow.Core.cfg_get_str("bloodstream.zip_pack", "")
+    let raw_zip: str = raw_zip_owned.trim()
+    let raw_pack_owned: str = marrow.Core.cfg_get_str("pack", "0")
+    let raw_pack: str = raw_pack_owned.trim()
     if !raw_zip.is_empty() && is_safe_cfg_path(raw_zip) {
-        st.last_host_zip_cfg = raw_zip.clone()
-        let _: bool = bs_as_apply_zip_config_dedup(mut st, raw_zip)
+        if raw_zip != st.last_host_zip_cfg {
+            st.last_host_zip_cfg = raw_zip.clone()
+            if !bs_matches_failed_zip_query(st, raw_zip) {
+                bs_clear_failed_zip_hash(mut st)
+                let _: bool = bs_as_apply_zip_config_dedup(mut st, raw_zip)
+            }
+        } else if st.active_zip_pack is .Some(zidx)
+            && zidx.to_u64() < st.zip_packs.len()
+            && !st.pending_zip_pack_id.is_empty()
+            && bs_as_zip_matches_query(st.zip_packs[zidx.to_u64()], raw_zip)
+        {
+            st.pending_zip_pack_id = ""
+        }
     } else {
         if !st.last_host_zip_cfg.is_empty() {
             st.last_host_zip_cfg = ""
+            bs_clear_failed_zip_hash(mut st)
             let _: bool = apply_host_zip_config(mut st, "")
         }
         if parse_u64_opt(raw_pack) is .Some(v) {
@@ -3402,12 +3717,14 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
     st.prev_key_esc = esc_down
     if b_tapped {
         st.bs.drawer_open = !st.bs.drawer_open
+        st.bs.scroll_offset = 0i32
         if !st.bs.drawer_open {
             clear_hover_and_revert(mut st.bs)
             bs_v2_sync_status(mut st)
         }
     } else if st.bs.drawer_open && esc_tapped {
         st.bs.drawer_open = false
+        st.bs.scroll_offset = 0i32
         clear_hover_and_revert(mut st.bs)
         bs_v2_sync_status(mut st)
     }
@@ -3428,6 +3745,8 @@ pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, m
     if !st.bs.drawer_open {
         return
     }
+    marrow.UiV2.push_layer(marrow.UiLayer.Popover)
+    defer marrow.UiV2.pop_layer()
     bs_v2_sync_status(mut st)
     let vp: (f32, f32) = marrow.UiV2.viewport()
     let vw: f32 = if std.f32.is_finite(vp.0) && vp.0 > 0.0f32 { vp.0 } else { DEFAULT_VIEW_W }
