@@ -3922,3 +3922,306 @@ test "v38_rtw_player_effect_mcnt_resolution_and_mob_targets" {
         assert wire.get_u16_le(buf, 4u64) == 1000u16 + expected_extra_idx
     }
 }
+
+priv fn lt_fill_status_tail(tail: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = Vec.filled<u8>(wire.STATUS_MAX_BYTES, 'a')
+    let start: u64 = wire.STATUS_MAX_BYTES - tail.len()
+    let i: u64 = 0u64
+    while i < tail.len() {
+        buf[start + i] = tail[i]
+        i += 1u64
+    }
+    buf
+}
+
+test "svc_utf8_clamped_len_strict_rfc3629_and_truncation" {
+    let max_n: u64 = wire.STATUS_MAX_BYTES
+    let empty: [u8; 0] = []
+    assert svc_utf8_clamped_len(empty, false) == 0u64
+    assert svc_utf8_clamped_len(empty, true) == 0u64
+
+    // Exact 764-byte valid buffers: all ASCII, trailing 3-byte euro, trailing U+10FFFF.
+    let all_ascii: Vec<u8> = Vec.filled<u8>(max_n, 'a')
+    assert svc_utf8_clamped_len(all_ascii.view_of(), false) == max_n
+    assert svc_utf8_clamped_len(all_ascii.view_of(), true) == max_n
+
+    let euro_ok: Vec<u8> = lt_fill_status_tail([0xE2u8, 0x82u8, 0xACu8])
+    assert svc_utf8_clamped_len(euro_ok.view_of(), false) == max_n
+    assert svc_utf8_clamped_len(euro_ok.view_of(), true) == max_n
+
+    let max_scalar: Vec<u8> = lt_fill_status_tail([0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8])
+    assert svc_utf8_clamped_len(max_scalar.view_of(), false) == max_n
+    assert svc_utf8_clamped_len(max_scalar.view_of(), true) == max_n
+
+    // Exhaustive single trailing byte at index 763 (untruncated vs truncated).
+    let single_buf: Vec<u8> = Vec.filled<u8>(max_n, 'a')
+    let b_u32: u32 = 0u32
+    while b_u32 < 256u32 {
+        let b: u8 = b_u32.to_u8()
+        single_buf[max_n - 1u64] = b
+        let is_ascii: bool = b < 0x80u8
+        let is_lead: bool = (b >= 0xC2u8 && b <= 0xDFu8)
+            || (b >= 0xE0u8 && b <= 0xEFu8)
+            || (b >= 0xF0u8 && b <= 0xF4u8)
+        let exp_untrunc: u64 = if is_ascii { max_n } else { 0u64 }
+        let exp_trunc: u64 = if is_ascii {
+            max_n
+        } else if is_lead {
+            max_n - 1u64
+        } else {
+            0u64
+        }
+        assert svc_utf8_clamped_len(single_buf.view_of(), false) == exp_untrunc
+        assert svc_utf8_clamped_len(single_buf.view_of(), true) == exp_trunc
+        b_u32 += 1u32
+    }
+
+    // Exhaustive second-byte range rules for 0xE0, 0xE2, 0xED, 0xF0, 0xF1, 0xF4 when truncated.
+    let leads: [u8; 6] = [0xE0u8, 0xE2u8, 0xEDu8, 0xF0u8, 0xF1u8, 0xF4u8]
+    let b1_lo: [u8; 6] = [0xA0u8, 0x80u8, 0x80u8, 0x90u8, 0x80u8, 0x80u8]
+    let b1_hi: [u8; 6] = [0xBFu8, 0xBFu8, 0x9Fu8, 0xBFu8, 0xBFu8, 0x8Fu8]
+    let pair_buf: Vec<u8> = Vec.filled<u8>(max_n, 'a')
+    let li: u64 = 0u64
+    while li < 6u64 {
+        pair_buf[max_n - 2u64] = leads[li]
+        let s_u32: u32 = 0u32
+        while s_u32 < 256u32 {
+            let s: u8 = s_u32.to_u8()
+            pair_buf[max_n - 1u64] = s
+            let valid_b1: bool = s >= b1_lo[li] && s <= b1_hi[li]
+            assert svc_utf8_clamped_len(pair_buf.view_of(), false) == 0u64
+            let exp_pair: u64 = if valid_b1 { max_n - 2u64 } else { 0u64 }
+            assert svc_utf8_clamped_len(pair_buf.view_of(), true) == exp_pair
+            s_u32 += 1u32
+        }
+        li += 1u64
+    }
+
+    // Valid and invalid 3-byte prefixes of 4-byte codepoints at tail.
+    let emoji_3: Vec<u8> = lt_fill_status_tail([0xF0u8, 0x9Fu8, 0x98u8])
+    assert svc_utf8_clamped_len(emoji_3.view_of(), false) == 0u64
+    assert svc_utf8_clamped_len(emoji_3.view_of(), true) == max_n - 3u64
+
+    let emoji_bad_b2: Vec<u8> = lt_fill_status_tail([0xF0u8, 0x9Fu8, 0x20u8])
+    assert svc_utf8_clamped_len(emoji_bad_b2.view_of(), false) == 0u64
+    assert svc_utf8_clamped_len(emoji_bad_b2.view_of(), true) == 0u64
+
+    // Complete invalid sequences (overlong, surrogate, > U+10FFFF) are rejected even when truncated.
+    let overlong_2: Vec<u8> = lt_fill_status_tail([0xC0u8, 0xAFu8])
+    assert svc_utf8_clamped_len(overlong_2.view_of(), false) == 0u64
+    assert svc_utf8_clamped_len(overlong_2.view_of(), true) == 0u64
+
+    let overlong_3: Vec<u8> = lt_fill_status_tail([0xE0u8, 0x9Fu8, 0xBFu8])
+    assert svc_utf8_clamped_len(overlong_3.view_of(), false) == 0u64
+    assert svc_utf8_clamped_len(overlong_3.view_of(), true) == 0u64
+
+    let surrogate_3: Vec<u8> = lt_fill_status_tail([0xEDu8, 0xA0u8, 0x80u8])
+    assert svc_utf8_clamped_len(surrogate_3.view_of(), false) == 0u64
+    assert svc_utf8_clamped_len(surrogate_3.view_of(), true) == 0u64
+
+    let overlong_4: Vec<u8> = lt_fill_status_tail([0xF0u8, 0x8Fu8, 0xBFu8, 0xBFu8])
+    assert svc_utf8_clamped_len(overlong_4.view_of(), false) == 0u64
+    assert svc_utf8_clamped_len(overlong_4.view_of(), true) == 0u64
+
+    let above_max_4: Vec<u8> = lt_fill_status_tail([0xF4u8, 0x90u8, 0x80u8, 0x80u8])
+    assert svc_utf8_clamped_len(above_max_4.view_of(), false) == 0u64
+    assert svc_utf8_clamped_len(above_max_4.view_of(), true) == 0u64
+
+    // Invalid interior byte is rejected even when the tail is a valid truncated prefix.
+    let bad_mid: Vec<u8> = lt_fill_status_tail([0xE2u8, 0x82u8])
+    bad_mid[12u64] = 0xFFu8
+    assert svc_utf8_clamped_len(bad_mid.view_of(), true) == 0u64
+
+    // Short slice consisting solely of an incomplete prefix trims to 0.
+    let only_prefix: [u8; 2] = [0xE2u8, 0x82u8]
+    assert svc_utf8_clamped_len(only_prefix, true) == 0u64
+    assert svc_utf8_clamped_len(only_prefix, false) == 0u64
+}
+
+test "op_core_command_text_utf8_truncation_matrix" {
+    provide { sys.SysC, RtC } {
+        ensure_slots()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let frame_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        defer RtC.mrt_free(frame_addr)
+
+        let slot: u32 = BUILTIN_MOD_COUNT + 6u32
+        let nb: HostBridge = HostBridge.new()
+        nb.frame_addr = frame_addr
+        std.hot.box_put<HostBridge>(bh, move nb)
+        defer {
+            let _drop_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+
+        RtC.mrt_slot_caps_set(slot, abi_vtable.SVC_ALL_MASK, BMOD_SLOT_FLAG_ACTIVE)
+        defer RtC.mrt_slot_caps_set(slot, 0u64, 0u32)
+
+        let seen: std.sync.Shared<std.sync.Mutex<Vec<u32>>> = std.sync.Shared.new_mutex<Vec<u32>>(Vec.new<u32>())
+        defer std.sync.Shared.release_mutex<Vec<u32>>(move seen)
+        let vctx: marrow.VtableCallCtx = marrow.VtableCallCtx {
+            vtable_addr: 0x1000_0000u64, host_ctx: 0u64, mod_slot: slot, granted_caps: abi_vtable.SVC_ALL_MASK,
+        }
+
+        let max_n: u64 = wire.STATUS_MAX_BYTES
+
+        // 763 ASCII + 0xFF with raw_len=765 -> empty (0xFF cannot start a UTF-8 sequence).
+        let c_ff: Vec<u8> = lt_fill_status_tail([0xFFu8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_ff.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        // 763 ASCII + 0xE2 with raw_len=764 (untruncated) -> empty.
+        let c_e2: Vec<u8> = lt_fill_status_tail([0xE2u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_e2.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, max_n.to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        // 763 ASCII + 0xE2 with raw_len=766 (truncated) -> 763.
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 2u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got_763: str = marrow.Core.command_text()
+                assert got_763.len() == max_n - 1u64
+            }
+        }
+
+        // 762 ASCII + 0xED 0xA0 (surrogate prefix) with raw_len=765 -> empty.
+        let c_sur: Vec<u8> = lt_fill_status_tail([0xEDu8, 0xA0u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_sur.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        // 762 ASCII + 0xE2 0x82 (valid incomplete prefix) with raw_len=765 -> 762.
+        let c_e282: Vec<u8> = lt_fill_status_tail([0xE2u8, 0x82u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_e282.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got_762: str = marrow.Core.command_text()
+                assert got_762.len() == max_n - 2u64
+            }
+        }
+
+        // 761 ASCII + 0xF0 0x9F 0x98 (valid 4-byte prefix) with raw_len=765 -> 761; raw_len=764 -> empty.
+        let c_f0: Vec<u8> = lt_fill_status_tail([0xF0u8, 0x9Fu8, 0x98u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_f0.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got_761: str = marrow.Core.command_text()
+                assert got_761.len() == max_n - 3u64
+            }
+        }
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, max_n.to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        // Valid 764 ASCII -> 764 (both raw_len=764 and raw_len=780).
+        let c_ok: Vec<u8> = Vec.filled<u8>(max_n, 'a')
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_ok.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, max_n.to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got_764: str = marrow.Core.command_text()
+                assert got_764.len() == max_n
+            }
+        }
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 16u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got_764_t: str = marrow.Core.command_text()
+                assert got_764_t.len() == max_n
+            }
+        }
+
+        // 761 ASCII + 3-byte euro (0xE2 0x82 0xAC) -> 764 (both raw_len=764 and raw_len=765).
+        let c_euro: Vec<u8> = lt_fill_status_tail([0xE2u8, 0x82u8, 0xACu8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_euro.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, max_n.to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got_euro: str = marrow.Core.command_text()
+                assert got_euro.len() == max_n
+            }
+        }
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                let got_euro_t: str = marrow.Core.command_text()
+                assert got_euro_t.len() == max_n
+            }
+        }
+
+        // Overlong / out-of-range 2-byte prefixes and stray continuation/0xC0/0xF5 stay rejected when truncated.
+        let c_e09f: Vec<u8> = lt_fill_status_tail([0xE0u8, 0x9Fu8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_e09f.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        let c_f08f: Vec<u8> = lt_fill_status_tail([0xF0u8, 0x8Fu8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_f08f.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 2u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        let c_f490: Vec<u8> = lt_fill_status_tail([0xF4u8, 0x90u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_f490.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 2u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        let c_c0: Vec<u8> = lt_fill_status_tail([0xC0u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_c0.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        let c_cont: Vec<u8> = lt_fill_status_tail([0x80u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_cont.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 1u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+
+        let c_f5: Vec<u8> = lt_fill_status_tail([0xF5u8])
+        sys.SysC.msys_mem_write(frame_addr + wire.HF_STATUS_DATA, c_f5.view_of())
+        raw_write_u32(frame_addr + wire.HF_STATUS_LEN, (max_n + 3u64).to_u32())
+        provide { LiveMrtInvoker(seen) } {
+            provide { marrow.BmodCoreLayer(vctx) } {
+                assert marrow.Core.command_text() == ""
+            }
+        }
+    }
+}

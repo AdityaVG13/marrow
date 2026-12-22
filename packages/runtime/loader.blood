@@ -2322,26 +2322,80 @@ priv fn svc_dispatch_core(
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn svc_utf8_is_cont(b: u8) -> bool {
+    (b & 0xC0u8) == 0x80u8
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_utf8_seq_len(b0: u8) -> u64 {
+    if b0 < 0x80u8 {
+        1u64
+    } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+        2u64
+    } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+        3u64
+    } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn svc_utf8_valid_b1(b0: u8, b1: u8) -> bool {
+    if b0 == 0xE0u8 {
+        b1 >= 0xA0u8 && b1 <= 0xBFu8
+    } else if b0 == 0xEDu8 {
+        b1 >= 0x80u8 && b1 <= 0x9Fu8
+    } else if b0 == 0xF0u8 {
+        b1 >= 0x90u8 && b1 <= 0xBFu8
+    } else if b0 == 0xF4u8 {
+        b1 >= 0x80u8 && b1 <= 0x8Fu8
+    } else {
+        svc_utf8_is_cont(b1)
+    }
+}
+
+// Validate `data` against strict RFC 3629 UTF-8 in a single zero-alloc pass.
+// Only when `was_truncated` is true and the final 1..3 bytes form a valid
+// incomplete codepoint prefix, trim back to the last complete boundary.
+// Reject any invalid byte, overlong form, surrogate, out-of-range scalar, or
+// unexpected trailing incomplete sequence by returning 0.
+@budget(max_heap_allocs: 0)
 priv fn svc_utf8_clamped_len(data: [u8], was_truncated: bool) -> u64 {
     let end: u64 = data.len()
-    if end == 0u64 {
-        return 0u64
-    }
-    if std.bytes.is_valid_utf8(data) {
-        return end
-    }
-    if !was_truncated {
-        return 0u64
-    }
-    let trim: u64 = 1u64
-    while trim <= 3u64 && trim < end {
-        let cand: u64 = end - trim
-        if std.bytes.is_valid_utf8(data[0u64..cand]) {
-            return cand
+    let i: u64 = 0u64
+    while i < end {
+        let b0: u8 = data[i]
+        let need: u64 = svc_utf8_seq_len(b0)
+        if need == 0u64 {
+            return 0u64
         }
-        trim += 1u64
+        let rem: u64 = end - i
+        if need == 1u64 {
+            i += 1u64
+        } else if rem < 2u64 {
+            return if was_truncated { i } else { 0u64 }
+        } else if !svc_utf8_valid_b1(b0, data[i + 1u64]) {
+            return 0u64
+        } else if need == 2u64 {
+            i += 2u64
+        } else if rem < 3u64 {
+            return if was_truncated { i } else { 0u64 }
+        } else if !svc_utf8_is_cont(data[i + 2u64]) {
+            return 0u64
+        } else if need == 3u64 {
+            i += 3u64
+        } else if rem < 4u64 {
+            return if was_truncated { i } else { 0u64 }
+        } else if !svc_utf8_is_cont(data[i + 3u64]) {
+            return 0u64
+        } else {
+            i += 4u64
+        }
     }
-    0u64
+    end
 }
 
 priv fn svc_dispatch_input(
