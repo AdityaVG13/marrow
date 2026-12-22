@@ -149,9 +149,13 @@ export const CANONICAL_OPTIONS_REQUIRED_KEYS: readonly string[] = [
   "biomeBlendRadius",
   "entityShadows",
   "pauseOnLostFocus",
+  "fboEnable",
   "soundCategory_master",
+  "soundCategory_music",
   "tutorialStep",
   "narrator",
+  "onboardAccessibility",
+  "inactivityFpsLimit",
 ] as const;
 
 export const MEDIAN_METRIC_KEYS = [
@@ -777,6 +781,9 @@ export interface LaunchPlan {
   shaderPack: string | null;
   width: number;
   height: number;
+  logicalWidth: number;
+  logicalHeight: number;
+  displayScale: number;
   fullscreen: boolean;
   renderDistance: number;
   simulationDistance: number;
@@ -786,6 +793,7 @@ export interface LaunchPlan {
   gc: GcMode;
   worldName: string;
   worldSource: string;
+  shaderpacksDir: string;
   prismRoot: string;
   tempRoot: string;
   gameDir: string;
@@ -858,8 +866,12 @@ export function parseMachineId(raw: string): MachineId {
   throw new Error(`Unknown machine "${raw}" (expected one of: ${ALL_MACHINES.join(", ")})`);
 }
 
-export function detectLocalMachine(): MachineId | null {
-  const h = hostname().trim().toLowerCase().replace(/\.local$/, "");
+export function detectLocalMachine(rawHostname: string = hostname()): MachineId | null {
+  const h = rawHostname
+    .trim()
+    .toLowerCase()
+    .replace(/\.$/, "")
+    .replace(/\.(localdomain|local)$/, "");
   if (h.includes("adais")) return "adais";
   if (h.includes("blade")) return "blade";
   if (h === "air" || h.includes("macbook-air") || h.endsWith("-air")) return "air";
@@ -1039,22 +1051,48 @@ export function renderOptionsTxt(opts: {
     "biomeBlendRadius:2",
     "entityShadows:true",
     "pauseOnLostFocus:false",
+    "fboEnable:true",
     "soundCategory_master:0.0",
+    "soundCategory_music:0.0",
     "tutorialStep:none",
-    "narrator:0",
-    ""
+    "narrator:0"
   );
+  if (opts.mcVersion !== "1.7.10") {
+    lines.push("onboardAccessibility:false", "inactivityFpsLimit:minimized");
+  }
+  lines.push("");
   return lines.join("\n");
 }
 
-/** Build the trial environment, unconditionally forcing `ALSOFT_DRIVERS=null`. */
-export function buildTrialEnv(baseEnv: Record<string, string | undefined> = {}): Record<string, string> {
+export const WINDOWS_DGPU_SHIM_MCCOMPAT = "0x800000001" as const;
+
+export interface BuildTrialEnvOptions {
+  platform?: NodeJS.Platform;
+  noDgpu?: boolean;
+}
+
+/**
+ * Build the trial environment, unconditionally forcing `ALSOFT_DRIVERS=null`.
+ * On `win32`, sets `SHIM_MCCOMPAT=0x800000001` when unset (unless `noDgpu` is true)
+ * so Optimus laptops bind the discrete GPU without registry edits.
+ */
+export function buildTrialEnv(
+  baseEnv: Record<string, string | undefined> = {},
+  opts: BuildTrialEnvOptions = {}
+): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(baseEnv)) {
     if (typeof v === "string") out[k] = v;
   }
   out.ALSOFT_DRIVERS = "null";
   out.MARROW_BENCH_AB = "1";
+  const plat = opts.platform ?? process.platform;
+  if (plat === "win32" && !opts.noDgpu) {
+    const existingKey = Object.keys(out).find((k) => k.toLowerCase() === "shim_mccompat");
+    if (!existingKey || out[existingKey] === "") {
+      out[existingKey ?? "SHIM_MCCOMPAT"] = WINDOWS_DGPU_SHIM_MCCOMPAT;
+    }
+  }
   return out;
 }
 
@@ -1229,7 +1267,7 @@ function javaPathForSlot(
   return pJoin("win32", prismRoot, "java", runtimeDir, "bin", "java.exe");
 }
 
-interface PrismRule {
+export interface PrismRule {
   action?: string;
   os?: { name?: string; arch?: string };
 }
@@ -1238,8 +1276,8 @@ interface PrismLibrary {
   name?: string;
   rules?: PrismRule[];
   downloads?: {
-    artifact?: { path?: string };
-    classifiers?: Record<string, { path?: string }>;
+    artifact?: { path?: string; size?: number; url?: string };
+    classifiers?: Record<string, { path?: string; size?: number; url?: string }>;
   };
   natives?: Record<string, string>;
 }
@@ -1252,28 +1290,46 @@ interface PrismMeta {
   libraries?: PrismLibrary[];
 }
 
-function ruleAllowsProfile(rules: PrismRule[] | undefined, profile: MachineProfile): boolean {
+function profileOsNames(profile: Pick<MachineProfile, "platform" | "arch">): readonly string[] {
+  if (profile.platform === "darwin") {
+    return profile.arch === "arm64" ? ["osx", "osx-arm64"] : ["osx", "osx-x64"];
+  }
+  return profile.arch === "arm64" ? ["windows", "windows-arm64"] : ["windows", "windows-x64"];
+}
+
+export function ruleAllowsProfile(
+  rules: PrismRule[] | undefined,
+  profile: Pick<MachineProfile, "platform" | "arch">
+): boolean {
   if (!rules || rules.length === 0) return true;
-  const osName = profile.platform === "win32" ? "windows" : "osx";
+  const osNames = profileOsNames(profile);
   const archNames = profile.arch === "arm64" ? ["arm64", "aarch64"] : ["x86_64", "amd64", "x64"];
   let allowed = false;
   for (const r of rules) {
     let matches = true;
-    if (r.os?.name && r.os.name !== osName) matches = false;
+    if (r.os?.name && !osNames.includes(r.os.name.toLowerCase())) matches = false;
     if (matches && r.os?.arch && !archNames.includes(r.os.arch.toLowerCase())) matches = false;
     if (matches) allowed = r.action === "allow";
   }
   return allowed;
 }
 
-function isWrongArchNative(text: string, profile: MachineProfile): boolean {
+function isWrongArchNative(text: string, profile: Pick<MachineProfile, "platform" | "arch">): boolean {
   const low = text.toLowerCase();
   if (profile.platform === "win32") {
     if (low.includes("natives-linux") || low.includes("natives-macos") || low.includes("natives-osx")) return true;
-    if (low.includes("natives-windows-x86") || low.includes("natives-windows-arm64")) return true;
+    if (profile.arch === "arm64") {
+      if (low.includes("natives-windows") && !low.includes("arm64")) return true;
+    } else if (low.includes("natives-windows-x86") || low.includes("natives-windows-arm64")) {
+      return true;
+    }
   } else {
     if (low.includes("natives-linux") || low.includes("natives-windows")) return true;
-    if (profile.arch === "arm64" && low.includes("natives-macos") && !low.includes("arm64")) return true;
+    if (profile.arch === "arm64") {
+      if ((low.includes("natives-macos") || low.includes("natives-osx")) && !low.includes("arm64")) return true;
+    } else if (low.includes("natives-macos-arm64") || low.includes("natives-osx-arm64")) {
+      return true;
+    }
   }
   return false;
 }
@@ -1311,10 +1367,19 @@ function readJsonReadOnly<T>(filePath: string): T {
   return JSON.parse(readFileSync(filePath, "utf8")) as T;
 }
 
+function mavenRelPathWithClassifier(coord: string, classifier: string): string {
+  const atIdx = coord.lastIndexOf("@");
+  const clean = atIdx >= 0 ? coord.slice(0, atIdx) : coord;
+  const ext = atIdx >= 0 ? coord.slice(atIdx) : "";
+  const parts = clean.split(":");
+  const base = parts.slice(0, 3).join(":");
+  return mavenRelPath(`${base}:${classifier}${ext}`);
+}
+
 function collectClasspathLocal(
   prismRoot: string,
   metaFiles: string[],
-  profile: MachineProfile,
+  profile: Pick<MachineProfile, "platform" | "arch">,
   includeMainJar: boolean
 ): { classpath: string[]; nativeJars: string[]; missingJars: string[]; mainClass: string | null; assetIndex: string | null } {
   const libsDir = join(prismRoot, "libraries");
@@ -1355,15 +1420,47 @@ function collectClasspathLocal(
       if (!ruleAllowsProfile(lib.rules, profile)) continue;
       const ident = lib.downloads?.artifact?.path ?? lib.name ?? "";
       if (isWrongArchNative(ident, profile)) continue;
-      const rel = lib.downloads?.artifact?.path ?? (lib.name ? mavenRelPath(lib.name) : null);
-      if (rel) {
-        addFile(join(libsDir, ...rel.split("/")), dedupeKey(lib));
+      const hasNatives = Boolean(lib.natives && Object.keys(lib.natives).length > 0);
+      const classifiers = lib.downloads?.classifiers;
+      const hasClassifiers = Boolean(classifiers && Object.keys(classifiers).length > 0);
+      // PrismLauncher 1.7.10/LWJGL 2 native-only entries omit downloads.artifact (e.g. jinput-platform,
+      // twitch-platform) or list only a 22-byte empty zip without .path (lwjgl-platform); do not count
+      // the un-classified coordinate as a missing classpath JAR.
+      const isNativeOnly = hasNatives
+        ? !lib.downloads?.artifact?.path && (lib.downloads?.artifact?.size === undefined || lib.downloads.artifact.size <= 22)
+        : hasClassifiers && !lib.downloads?.artifact;
+      if (!isNativeOnly) {
+        const rel = lib.downloads?.artifact?.path ?? (lib.name ? mavenRelPath(lib.name) : null);
+        if (rel) {
+          addFile(join(libsDir, ...rel.split("/")), dedupeKey(lib));
+        }
       }
-      const osKey = profile.platform === "win32" ? "windows" : "osx";
-      const classifier = lib.natives?.[osKey]?.replace("${arch}", "64");
-      const clsPath = classifier ? lib.downloads?.classifiers?.[classifier]?.path : undefined;
-      if (clsPath) {
-        addFile(join(libsDir, ...clsPath.split("/")), `${dedupeKey(lib) ?? clsPath}:native`);
+      const osKeyOrder =
+        profile.platform === "darwin"
+          ? profile.arch === "arm64"
+            ? ["osx-arm64", "osx"]
+            : ["osx-x64", "osx"]
+          : profile.arch === "arm64"
+            ? ["windows-arm64", "windows"]
+            : ["windows-x64", "windows"];
+      let classifier: string | undefined;
+      for (const k of osKeyOrder) {
+        const raw = lib.natives?.[k];
+        if (raw) {
+          classifier = raw.replace("${arch}", "64");
+          break;
+        }
+      }
+      if (classifier) {
+        const clsEntry = classifiers?.[classifier];
+        const clsPath =
+          clsEntry?.path ??
+          (lib.name && (clsEntry !== undefined || !classifiers)
+            ? mavenRelPathWithClassifier(lib.name, classifier)
+            : undefined);
+        if (clsPath) {
+          addFile(join(libsDir, ...clsPath.split("/")), `${dedupeKey(lib) ?? clsPath}:${classifier}`);
+        }
       }
     }
 
@@ -1381,6 +1478,8 @@ export interface BuildPlanOptions {
   arm: ArmId;
   width: number;
   height: number;
+  displayScale?: number;
+  noDgpu?: boolean;
   renderDistance?: number;
   simulationDistance?: number;
   warmupFrames?: number;
@@ -1388,6 +1487,7 @@ export interface BuildPlanOptions {
   heapMb?: number;
   fullscreen?: boolean;
   shaderPack?: string | null;
+  shaderpacksDir?: string | null;
   prismRoot?: string | null;
   tempRoot?: string | null;
   worldSource?: string | null;
@@ -1397,6 +1497,42 @@ export interface BuildPlanOptions {
   clotPath?: string | null;
   agentJar?: string | null;
   probeJar?: string | null;
+}
+
+export function defaultDisplayScale(machine: MachineId): number {
+  return machine === "air" ? 2 : 1;
+}
+
+function assertSafeShaderPackName(name: string): void {
+  if (!name || name.includes("\0") || name.includes("/") || name.includes("\\") || name === "." || name === ".." || name.includes("..")) {
+    throw new Error(`Unsafe shader pack filename: ${JSON.stringify(name)}`);
+  }
+}
+
+export function stageShaderPackIfNeeded(opts: {
+  armId: ArmId;
+  shaderPack: string | null;
+  shaderpacksDir: string;
+  gameDir: string;
+}): { staged: string | null; warning: string | null } {
+  const { armId, shaderPack, shaderpacksDir, gameDir } = opts;
+  if (armId !== "F" && armId !== "E") return { staged: null, warning: null };
+  if (!shaderPack || !shaderPack.toLowerCase().endsWith(".zip")) {
+    return { staged: null, warning: null };
+  }
+  assertSafeShaderPackName(shaderPack);
+  const src = join(shaderpacksDir, shaderPack);
+  if (!existsSync(src)) {
+    return {
+      staged: null,
+      warning: `Shader pack archive not found for Arm ${armId}: ${src} (pass --shaderpacks-dir to override)`,
+    };
+  }
+  const dstDir = join(gameDir, "shaderpacks");
+  mkdirSync(dstDir, { recursive: true });
+  const dst = join(dstDir, shaderPack);
+  copyFileSync(src, dst);
+  return { staged: dst, warning: null };
 }
 
 function defaultMainClassForArm(arm: ArmSpec): string {
@@ -1464,6 +1600,13 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
       : isLocalOs && (detectedLocal === null || detectedLocal === opts.machine);
   const localBenchRoot = isSameMachine ? join(REPO_ROOT, "bench") : "";
 
+  const displayScale = opts.displayScale ?? defaultDisplayScale(opts.machine);
+  if (!Number.isFinite(displayScale) || displayScale <= 0) {
+    throw new Error(`Invalid display scale: ${String(opts.displayScale)} (expected positive number)`);
+  }
+  const logicalWidth = Math.max(1, Math.round(opts.width / displayScale));
+  const logicalHeight = Math.max(1, Math.round(opts.height / displayScale));
+
   const rd = opts.renderDistance ?? PROTOCOL_DEFAULTS.render_distance;
   const sd = opts.simulationDistance ?? PROTOCOL_DEFAULTS.simulation_distance;
   const warmup = opts.warmupFrames ?? PROTOCOL_DEFAULTS.warmup_frames;
@@ -1480,6 +1623,7 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
       : arm.shaderPacks.length > 0
         ? arm.shaderPacks[0]!
         : null;
+  const shaderpacksDir = opts.shaderpacksDir ?? pJoin(plat, benchRoot, "mc-run", "shaderpacks");
 
   const worldName = arm.world;
   assertSafeWorldName(worldName);
@@ -1512,6 +1656,11 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
   const clotPath = opts.clotPath ?? defaultClot;
 
   const warnings: string[] = [];
+  if (Math.round(logicalWidth * displayScale) !== opts.width || Math.round(logicalHeight * displayScale) !== opts.height) {
+    warnings.push(
+      `Requested ${opts.width}x${opts.height} is not evenly divisible by display-scale ${displayScale}; rounded logical size to ${logicalWidth}x${logicalHeight}.`
+    );
+  }
   if (arm.blocker) {
     warnings.push(`Arm ${arm.id} is gated on ${arm.blocker} (pure vanilla 1.7.10 standalone host without Forge/LWJGL3ify).`);
   }
@@ -1654,8 +1803,8 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     "--accessToken", "0",
     "--userType", "msa",
     "--versionType", "release",
-    "--width", String(opts.width),
-    "--height", String(opts.height),
+    "--width", String(logicalWidth),
+    "--height", String(logicalHeight),
   ];
 
   if (arm.mcVersion !== "1.7.10") {
@@ -1706,22 +1855,31 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     if (missingJars.length > 0) {
       warnings.push(`Missing ${missingJars.length} classpath/meta entry(s), first: ${basename(missingJars[0]!)}`);
     }
+    if ((arm.id === "F" || arm.id === "E") && shaderPack && shaderPack.toLowerCase().endsWith(".zip")) {
+      assertSafeShaderPackName(shaderPack);
+      const spSrc = pJoin(plat, shaderpacksDir, shaderPack);
+      if (!existsSync(spSrc)) {
+        warnings.push(`Shader pack archive not found for Arm ${arm.id}: ${spSrc} (pass --shaderpacks-dir to override)`);
+      }
+    }
   }
 
   const optionsTxt = renderOptionsTxt({
     mcVersion: arm.mcVersion,
-    width: opts.width,
-    height: opts.height,
+    width: logicalWidth,
+    height: logicalHeight,
     fullscreen,
     renderDistance: rd,
     simulationDistance: sd,
   });
 
-  const env = buildTrialEnv({});
+  const env = buildTrialEnv({}, { platform: plat, noDgpu: opts.noDgpu });
   const command = [javaExe, ...jvmArgs, "-cp", classpath.join(profile.cpSep), mainClass, ...gameArgs];
   const envPrefix =
     plat === "win32"
-      ? '$env:ALSOFT_DRIVERS="null"; & '
+      ? env.SHIM_MCCOMPAT
+        ? `$env:ALSOFT_DRIVERS="null"; $env:SHIM_MCCOMPAT="${env.SHIM_MCCOMPAT}"; & `
+        : '$env:ALSOFT_DRIVERS="null"; & '
       : "ALSOFT_DRIVERS=null ";
   const commandString = envPrefix + command.map((a) => quoteArg(a, plat)).join(" ");
 
@@ -1734,6 +1892,9 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     shaderPack,
     width: opts.width,
     height: opts.height,
+    logicalWidth,
+    logicalHeight,
+    displayScale,
     fullscreen,
     renderDistance: rd,
     simulationDistance: sd,
@@ -1743,6 +1904,7 @@ export function buildLaunchPlan(opts: BuildPlanOptions): LaunchPlan {
     gc: arm.gc,
     worldName,
     worldSource,
+    shaderpacksDir,
     prismRoot,
     tempRoot,
     gameDir,
@@ -2433,7 +2595,7 @@ function agentHttp(port: number, token: string, method: "GET" | "POST", reqPath:
       rej(new Error(`Agent HTTP ${method} ${reqPath} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     sock.on("connect", () => sock.write(req));
-    sock.on("data", (d) => chunks.push(d));
+    sock.on("data", (d) => chunks.push(typeof d === "string" ? Buffer.from(d) : d));
     sock.on("error", (err) => {
       clearTimeout(timer);
       rej(err);
@@ -2543,6 +2705,8 @@ interface RunOptions {
   runs: number;
   warmupFrames: number;
   measuredFrames: number;
+  displayScale?: number;
+  noDgpu: boolean;
   renderDistance: number;
   heapMb: number;
   timeoutSec: number;
@@ -2553,6 +2717,7 @@ interface RunOptions {
   prismRoot: string | null;
   tempRoot: string | null;
   worldSource: string | null;
+  shaderpacksDir: string | null;
   javaExe: string | null;
   marrowDll: string | null;
   clotPath: string | null;
@@ -2569,7 +2734,7 @@ async function runSingleTrial(
   armAVerifyPngByRes: Map<string, string>,
   archiveDir: string,
   idle: IdleSample
-): Promise<{ trial: TrialRecord; modsSha256: Record<string, string>; verifyPngArchive: string | null }> {
+): Promise<{ trial: TrialRecord; modsSha256: Record<string, string>; verifyPngArchive: string | null; warnings: string[] }> {
   const profile = MACHINE_PROFILES[opts.machine];
   const arm = ARMS[item.arm];
   const tempRoot = opts.tempRoot ?? profile.tempRoot;
@@ -2582,12 +2747,15 @@ async function runSingleTrial(
     arm: item.arm,
     width: item.width,
     height: item.height,
+    displayScale: opts.displayScale,
+    noDgpu: opts.noDgpu,
     renderDistance: opts.renderDistance,
     simulationDistance: opts.renderDistance,
     warmupFrames: opts.warmupFrames,
     measuredFrames: opts.measuredFrames,
     heapMb: opts.heapMb,
     shaderPack: item.shaderPack,
+    shaderpacksDir: opts.shaderpacksDir,
     prismRoot: opts.prismRoot,
     tempRoot,
     worldSource: opts.worldSource,
@@ -2605,6 +2773,7 @@ async function runSingleTrial(
 
   const tStartMs = performance.now();
   const modsSha256: Record<string, string> = {};
+  const trialWarnings: string[] = [];
   let proc: Bun.Subprocess | null = null;
   let verifyPngArchive: string | null = null;
 
@@ -2677,10 +2846,22 @@ async function runSingleTrial(
         "ascii"
       );
     }
+    if (arm.id === "F" || arm.id === "E") {
+      const spRes = stageShaderPackIfNeeded({
+        armId: arm.id,
+        shaderPack: item.shaderPack,
+        shaderpacksDir: plan.shaderpacksDir,
+        gameDir,
+      });
+      if (spRes.warning) {
+        trialWarnings.push(spRes.warning);
+        console.warn(`[bench-ab] WARN: ${spRes.warning}`);
+      }
+    }
 
     const stdoutLog = join(gameDir, "stdout.log");
     const stderrLog = join(gameDir, "stderr.log");
-    const env = buildTrialEnv(process.env);
+    const env = buildTrialEnv(process.env, { platform: plat, noDgpu: opts.noDgpu });
     const tSpawnNs = Bun.nanoseconds();
     proc = Bun.spawn(plan.command, {
       cwd: gameDir,
@@ -2754,7 +2935,11 @@ async function runSingleTrial(
         nativeActive = bootUs > 0 && traps === 0 && st.native_active !== false;
       }
       if (actualGlRes !== item.resolution) {
-        throw new Error(`invalid_resolution: actual ${actualGlRes} != requested ${item.resolution}`);
+        const scaleHint =
+          plan.displayScale !== 1
+            ? ` (logical ${plan.logicalWidth}x${plan.logicalHeight} @ display-scale ${plan.displayScale}; adjust with --display-scale)`
+            : "";
+        throw new Error(`invalid_resolution: actual ${actualGlRes} != requested ${item.resolution}${scaleHint}`);
       }
 
       // Warmup
@@ -2825,7 +3010,11 @@ async function runSingleTrial(
         actualGlRes = `${probe.gl_width}x${probe.gl_height}`;
       }
       if (actualGlRes !== item.resolution) {
-        throw new Error(`invalid_resolution: actual ${actualGlRes} != requested ${item.resolution}`);
+        const scaleHint =
+          plan.displayScale !== 1
+            ? ` (logical ${plan.logicalWidth}x${plan.logicalHeight} @ display-scale ${plan.displayScale}; adjust with --display-scale)`
+            : "";
+        throw new Error(`invalid_resolution: actual ${actualGlRes} != requested ${item.resolution}${scaleHint}`);
       }
       if (typeof probe.cold_startup_ms === "number" && Number.isFinite(probe.cold_startup_ms)) {
         coldStartupMs = probe.cold_startup_ms;
@@ -2903,6 +3092,7 @@ async function runSingleTrial(
       },
       modsSha256,
       verifyPngArchive,
+      warnings: trialWarnings,
     };
   } catch (err) {
     return {
@@ -2938,6 +3128,7 @@ async function runSingleTrial(
       },
       modsSha256,
       verifyPngArchive,
+      warnings: trialWarnings,
     };
   } finally {
     if (proc !== null) {
@@ -2966,6 +3157,7 @@ async function executeRun(opts: RunOptions): Promise<number> {
   const archiveDir = join(tempRoot, runId, "verify");
   const armAVerifyPngByRes = new Map<string, string>();
   const cellMap = new Map<string, { item: TrialScheduleItem; trials: TrialRecord[]; modsSha256: Record<string, string> }>();
+  const runWarnings = new Set<string>();
 
   let lastTrialEndMs = 0;
   for (const item of schedule) {
@@ -2989,6 +3181,7 @@ async function executeRun(opts: RunOptions): Promise<number> {
     console.log(`[bench-ab] [${item.scheduleIndex + 1}/${schedule.length}] Running ${item.tag}...`);
     const res = await runSingleTrial(item, opts, runId, armAVerifyPngByRes, archiveDir, idle);
     lastTrialEndMs = Date.now();
+    for (const w of res.warnings) runWarnings.add(w);
 
     const cellKey = `${item.arm}|${item.resolution}|${item.shaderPack ?? ""}`;
     const existing = cellMap.get(cellKey) ?? { item, trials: [], modsSha256: {} };
@@ -3039,6 +3232,7 @@ async function executeRun(opts: RunOptions): Promise<number> {
     repo_head: git.head,
     repo_dirty: git.dirty,
     status: allComplete ? "complete" : "invalid",
+    ...(runWarnings.size > 0 ? { notes: [...runWarnings] } : {}),
     protocol: {
       world: opts.arms.length === 1 ? ARMS[opts.arms[0]!].world : PROTOCOL_DEFAULTS.world,
       camera: [...PROTOCOL_DEFAULTS.camera],
@@ -3096,9 +3290,9 @@ function runSelfTest(): number {
       results.push({ name, ok: false, detail: err instanceof Error ? err.message : String(err) });
     }
   };
-  const assert = (cond: unknown, msg: string): asserts cond => {
+  function assert(cond: unknown, msg: string): asserts cond {
     if (!cond) throw new Error(msg);
-  };
+  }
   const assertClose = (a: number, b: number, eps: number, label: string) => {
     if (Math.abs(a - b) > eps) throw new Error(`${label}: got ${a}, expected ${b} (+/- ${eps})`);
   };
@@ -3197,6 +3391,7 @@ function runSelfTest(): number {
   check("options_txt_and_silent_audio_env", () => {
     const opt121 = renderOptionsTxt({ mcVersion: "1.21.1", width: 1920, height: 1080, fullscreen: false });
     const lines121 = opt121.trim().split("\n");
+    assert(CANONICAL_OPTIONS_REQUIRED_KEYS.length === 26, `Expected 26 canonical keys, got ${CANONICAL_OPTIONS_REQUIRED_KEYS.length}`);
     assert(lines121.length === CANONICAL_OPTIONS_REQUIRED_KEYS.length, `Expected ${CANONICAL_OPTIONS_REQUIRED_KEYS.length} lines, got ${lines121.length}`);
     const map121 = new Map(lines121.map((l) => {
       const i = l.indexOf(":");
@@ -3211,20 +3406,153 @@ function runSelfTest(): number {
     assert(map121.get("renderDistance") === "12", "renderDistance must be 12");
     assert(map121.get("simulationDistance") === "12", "simulationDistance must be 12");
     assert(map121.get("pauseOnLostFocus") === "false", "pauseOnLostFocus must be false");
+    assert(map121.get("fboEnable") === "true", "fboEnable must be true");
     assert(map121.get("soundCategory_master") === "0.0", "soundCategory_master must be 0.0");
+    assert(map121.get("soundCategory_music") === "0.0", "soundCategory_music must be 0.0");
     assert(map121.get("tutorialStep") === "none", "tutorialStep must be none");
     assert(map121.get("narrator") === "0", "narrator must be 0");
+    assert(map121.get("onboardAccessibility") === "false", "onboardAccessibility must be false");
+    assert(map121.get("inactivityFpsLimit") === "minimized", "inactivityFpsLimit must be minimized");
 
     const opt26 = renderOptionsTxt({ mcVersion: "26.1.2", width: 3440, height: 1440, fullscreen: true });
+    assert(opt26.trim().split("\n").length === CANONICAL_OPTIONS_REQUIRED_KEYS.length, "26.1.2 options.txt line count mismatch");
     assert(opt26.includes("version:4790\n"), "26.1.2 version must be 4790");
     assert(opt26.includes("fullscreen:true\n"), "fullscreen:true expected for 3440x1440");
+    assert(opt26.includes("onboardAccessibility:false\n"), "26.1.2 missing onboardAccessibility:false");
+    assert(opt26.includes("inactivityFpsLimit:minimized\n"), "26.1.2 missing inactivityFpsLimit:minimized");
 
     const opt17 = renderOptionsTxt({ mcVersion: "1.7.10", width: 1920, height: 1080, fullscreen: false });
-    assert(opt17.trim().split("\n").length >= 21, "1.7.10 options.txt should include >= 21 pinned keys");
+    const lines17 = opt17.trim().split("\n");
+    assert(lines17.length === 23, `Expected 23 lines for 1.7.10 options.txt, got ${lines17.length}`);
+    assert(opt17.includes("fboEnable:true\n"), "1.7.10 missing fboEnable:true");
+    assert(opt17.includes("soundCategory_music:0.0\n"), "1.7.10 missing soundCategory_music:0.0");
+    assert(!opt17.includes("version:"), "1.7.10 should omit version key");
+    assert(!opt17.includes("onboardAccessibility:"), "1.7.10 should omit onboardAccessibility");
+    assert(!opt17.includes("inactivityFpsLimit:"), "1.7.10 should omit inactivityFpsLimit");
 
-    const env = buildTrialEnv({ ALSOFT_DRIVERS: "wasapi", FOO: "bar" });
-    assert(env.ALSOFT_DRIVERS === "null", "buildTrialEnv must override ALSOFT_DRIVERS to null");
-    return `${lines121.length} pinned keys + ALSOFT_DRIVERS=null override verified`;
+    const envWin = buildTrialEnv({ ALSOFT_DRIVERS: "wasapi", FOO: "bar" }, { platform: "win32" });
+    assert(envWin.ALSOFT_DRIVERS === "null", "buildTrialEnv must override ALSOFT_DRIVERS to null");
+    assert(envWin.SHIM_MCCOMPAT === WINDOWS_DGPU_SHIM_MCCOMPAT, "buildTrialEnv must default SHIM_MCCOMPAT=0x800000001 on win32");
+    const envWinCustom = buildTrialEnv({ SHIM_MCCOMPAT: "0x0" }, { platform: "win32" });
+    assert(envWinCustom.SHIM_MCCOMPAT === "0x0", "buildTrialEnv must preserve explicit SHIM_MCCOMPAT on win32");
+    const envWinNoDgpu = buildTrialEnv({}, { platform: "win32", noDgpu: true });
+    assert(envWinNoDgpu.SHIM_MCCOMPAT === undefined, "buildTrialEnv must omit SHIM_MCCOMPAT when noDgpu is true");
+    assert(envWinNoDgpu.ALSOFT_DRIVERS === "null", "buildTrialEnv must keep ALSOFT_DRIVERS=null when noDgpu is true");
+    const envMac = buildTrialEnv({ ALSOFT_DRIVERS: "coreaudio" }, { platform: "darwin" });
+    assert(envMac.ALSOFT_DRIVERS === "null", "buildTrialEnv must override ALSOFT_DRIVERS on darwin");
+    assert(envMac.SHIM_MCCOMPAT === undefined, "buildTrialEnv must not set SHIM_MCCOMPAT on darwin");
+
+    return `${lines121.length} pinned keys (1.21.1/26.1.2) + ${lines17.length} (1.7.10) + ALSOFT_DRIVERS/SHIM_MCCOMPAT verified`;
+  });
+
+  check("hostname_rules_retina_classifiers_and_shaderpacks", () => {
+    // Hostname normalization (.localdomain and .local)
+    assert(detectLocalMachine("Lukes-Air.localdomain") === "air", "Lukes-Air.localdomain must map to air");
+    assert(detectLocalMachine("Lukes-Air.local") === "air", "Lukes-Air.local must map to air");
+    assert(detectLocalMachine("Lukes-Air.localdomain.") === "air", "Lukes-Air.localdomain. must map to air");
+    assert(detectLocalMachine("MacBook-Air") === "air", "MacBook-Air must map to air");
+    assert(detectLocalMachine("BLADE.localdomain") === "blade", "BLADE.localdomain must map to blade");
+    assert(detectLocalMachine("adais.local") === "adais", "adais.local must map to adais");
+    assert(detectLocalMachine("unknown-host.localdomain") === null, "unknown host must map to null");
+
+    // Prism OS/arch rule matching (LWJGL 3.4.1 osx-arm64, osx-x64, windows-arm64, windows-x64)
+    const macArm = { platform: "darwin" as const, arch: "arm64" as const };
+    const macX64 = { platform: "darwin" as const, arch: "x64" as const };
+    const winArm = { platform: "win32" as const, arch: "arm64" as const };
+    const winX64 = { platform: "win32" as const, arch: "x64" as const };
+    assert(ruleAllowsProfile([{ action: "allow", os: { name: "osx-arm64" } }], macArm), "darwin/arm64 must allow osx-arm64");
+    assert(ruleAllowsProfile([{ action: "allow", os: { name: "osx" } }], macArm), "darwin/arm64 must allow osx");
+    assert(!ruleAllowsProfile([{ action: "allow", os: { name: "osx-x64" } }], macArm), "darwin/arm64 must reject osx-x64");
+    assert(ruleAllowsProfile([{ action: "allow", os: { name: "osx-x64" } }], macX64), "darwin/x64 must allow osx-x64");
+    assert(!ruleAllowsProfile([{ action: "allow", os: { name: "osx-arm64" } }], macX64), "darwin/x64 must reject osx-arm64");
+    assert(ruleAllowsProfile([{ action: "allow", os: { name: "windows-arm64" } }], winArm), "win32/arm64 must allow windows-arm64");
+    assert(!ruleAllowsProfile([{ action: "allow", os: { name: "windows-x64" } }], winArm), "win32/arm64 must reject windows-x64");
+    assert(ruleAllowsProfile([{ action: "allow", os: { name: "windows-x64" } }], winX64), "win32/x64 must allow windows-x64");
+    assert(ruleAllowsProfile([{ action: "allow", os: { name: "windows" } }], winX64), "win32/x64 must allow windows");
+    assert(!ruleAllowsProfile([{ action: "allow", os: { name: "windows-arm64" } }], winX64), "win32/x64 must reject windows-arm64");
+
+    // Retina scaleFactor = 2 on air (1920x1080 physical -> 960x540 logical)
+    const airPlan = buildLaunchPlan({ machine: "air", arm: "A", width: 1920, height: 1080 });
+    assert(airPlan.displayScale === 2, `air default displayScale must be 2, got ${airPlan.displayScale}`);
+    assert(airPlan.width === 1920 && airPlan.height === 1080, "air physical plan width/height must remain 1920x1080");
+    assert(airPlan.logicalWidth === 960 && airPlan.logicalHeight === 540, `air logical size must be 960x540, got ${airPlan.logicalWidth}x${airPlan.logicalHeight}`);
+    const wIdx = airPlan.gameArgs.indexOf("--width");
+    const hIdx = airPlan.gameArgs.indexOf("--height");
+    assert(wIdx >= 0 && airPlan.gameArgs[wIdx + 1] === "960", `air --width must be 960, got ${airPlan.gameArgs[wIdx + 1]}`);
+    assert(hIdx >= 0 && airPlan.gameArgs[hIdx + 1] === "540", `air --height must be 540, got ${airPlan.gameArgs[hIdx + 1]}`);
+    assert(airPlan.optionsTxt.includes("overrideWidth:960\n"), "air options.txt must set overrideWidth:960");
+    assert(airPlan.optionsTxt.includes("overrideHeight:540\n"), "air options.txt must set overrideHeight:540");
+    assert(airPlan.env.SHIM_MCCOMPAT === undefined, "air plan must not set SHIM_MCCOMPAT");
+
+    const air1x = buildLaunchPlan({ machine: "air", arm: "A", width: 1920, height: 1080, displayScale: 1 });
+    assert(air1x.logicalWidth === 1920 && air1x.logicalHeight === 1080, "air displayScale=1 must keep 1920x1080 logical");
+    assert(air1x.gameArgs[air1x.gameArgs.indexOf("--width") + 1] === "1920", "air displayScale=1 --width must be 1920");
+
+    const bladePlan = buildLaunchPlan({ machine: "blade", arm: "A", width: 1920, height: 1080 });
+    assert(bladePlan.displayScale === 1 && bladePlan.logicalWidth === 1920 && bladePlan.logicalHeight === 1080, "blade default displayScale must be 1");
+    assert(bladePlan.env.SHIM_MCCOMPAT === WINDOWS_DGPU_SHIM_MCCOMPAT, "blade plan must default SHIM_MCCOMPAT=0x800000001");
+    const bladeNoDgpu = buildLaunchPlan({ machine: "blade", arm: "A", width: 1920, height: 1080, noDgpu: true });
+    assert(bladeNoDgpu.env.SHIM_MCCOMPAT === undefined, "blade noDgpu plan must omit SHIM_MCCOMPAT");
+
+    // 1.7.10 native-only classifier libraries (no .downloads.artifact.path) + Arm F/E shaderpack staging
+    const scratch = mkdtempSync(join(tmpdir(), "marrow-bench-selftest-"));
+    try {
+      const metaDir = join(scratch, "meta", "org.lwjgl");
+      const libsDir = join(scratch, "libraries");
+      mkdirSync(metaDir, { recursive: true });
+      const jarRel = "org/lwjgl/lwjgl/lwjgl/2.9.4-nightly-20150209/lwjgl-2.9.4-nightly-20150209.jar";
+      const lwjglNatRel = "org/lwjgl/lwjgl/lwjgl-platform/2.9.4-nightly-20150209/lwjgl-platform-2.9.4-nightly-20150209-natives-windows.jar";
+      const jinputNatRel = "net/java/jinput/jinput-platform/2.0.5/jinput-platform-2.0.5-natives-windows.jar";
+      for (const rel of [jarRel, lwjglNatRel, jinputNatRel]) {
+        const full = join(libsDir, ...rel.split("/"));
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, "PK\x05\x06" + "\x00".repeat(18), "binary");
+      }
+      writeFileSync(
+        join(metaDir, "2.9.4-nightly-20150209.json"),
+        JSON.stringify({
+          libraries: [
+            { name: "org.lwjgl.lwjgl:lwjgl:2.9.4-nightly-20150209", downloads: { artifact: { size: 1000, url: "https://example.invalid/lwjgl.jar" } } },
+            {
+              name: "org.lwjgl.lwjgl:lwjgl-platform:2.9.4-nightly-20150209",
+              natives: { windows: "natives-windows", "osx-arm64": "natives-osx-arm64" },
+              downloads: {
+                artifact: { size: 22, url: "https://example.invalid/empty.jar" },
+                classifiers: { "natives-windows": { size: 100 }, "natives-osx-arm64": { size: 100 } },
+              },
+            },
+            {
+              name: "net.java.jinput:jinput-platform:2.0.5",
+              natives: { windows: "natives-windows", "osx-arm64": "natives-osx-arm64" },
+              downloads: { classifiers: { "natives-windows": { size: 100 }, "natives-osx-arm64": { size: 100 } } },
+            },
+          ],
+        }),
+        "utf8"
+      );
+      const col = collectClasspathLocal(scratch, ["org.lwjgl/2.9.4-nightly-20150209.json"], winX64, false);
+      assert(col.missingJars.length === 0, `1.7.10 native-only classifiers falsely missing: ${col.missingJars.join(", ")}`);
+      assert(col.nativeJars.length === 2, `Expected 2 resolved 1.7.10 native JARs, got ${col.nativeJars.length}`);
+      assert(col.classpath.length === 3, `Expected 3 classpath entries, got ${col.classpath.length}`);
+
+      const spSrcDir = join(scratch, "sp-src");
+      const spGameDir = join(scratch, "game");
+      mkdirSync(spSrcDir, { recursive: true });
+      mkdirSync(spGameDir, { recursive: true });
+      writeFileSync(join(spSrcDir, "BSL_v10.1.1.zip"), "zip-bytes", "utf8");
+      const stagedF = stageShaderPackIfNeeded({ armId: "F", shaderPack: "BSL_v10.1.1.zip", shaderpacksDir: spSrcDir, gameDir: spGameDir });
+      assert(stagedF.warning === null && stagedF.staged !== null && existsSync(join(spGameDir, "shaderpacks", "BSL_v10.1.1.zip")), "Arm F shaderpack zip was not staged");
+      const missingF = stageShaderPackIfNeeded({ armId: "F", shaderPack: "Missing_v1.zip", shaderpacksDir: spSrcDir, gameDir: spGameDir });
+      assert(missingF.staged === null && Boolean(missingF.warning?.includes("Missing_v1.zip")), "Missing Arm F shaderpack must produce a warning");
+      const stagedEZip = stageShaderPackIfNeeded({ armId: "E", shaderPack: "BSL_v10.1.1.zip", shaderpacksDir: spSrcDir, gameDir: spGameDir });
+      assert(stagedEZip.warning === null && stagedEZip.staged !== null, "Arm E external zip shaderpack was not staged");
+      const presetE = stageShaderPackIfNeeded({ armId: "E", shaderPack: "BSL", shaderpacksDir: spSrcDir, gameDir: spGameDir });
+      assert(presetE.staged === null && presetE.warning === null, "Arm E built-in preset must not warn or copy");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+
+    return "hostname, osx-arm64 rules, Retina 2x scaling, 1.7.10 classifiers, and shaderpack staging verified";
   });
 
   check("path_safety_and_mod_isolation", () => {
@@ -3424,7 +3752,9 @@ function printDryRun(plan: LaunchPlan, asJson: boolean): void {
   console.log(`=== Dry Run: Arm ${plan.arm} (${plan.label}) on ${plan.machine} ===`);
   console.log(`MC Version:     ${plan.mcVersion} (assetIndex=${plan.assetIndex})`);
   console.log(`Loader:         ${plan.loader}`);
-  console.log(`Resolution:     ${plan.width}x${plan.height} (fullscreen=${plan.fullscreen})`);
+  console.log(
+    `Resolution:     ${plan.width}x${plan.height}${plan.displayScale !== 1 ? ` (logical ${plan.logicalWidth}x${plan.logicalHeight} @ ${plan.displayScale}x)` : ""} (fullscreen=${plan.fullscreen})`
+  );
   console.log(`Heap / GC:      -Xms${plan.heapMb}M -Xmx${plan.heapMb}M (${plan.gc})`);
   console.log(`Protocol:       rd=${plan.renderDistance}, sd=${plan.simulationDistance}, warmup=${plan.warmupFrames}, frames=${plan.measuredFrames}, runs=${PROTOCOL_DEFAULTS.runs_per_cell} (interleaved)`);
   console.log(`Camera / Time:  [${PROTOCOL_DEFAULTS.camera.map((v) => v.toFixed(1)).join(", ")}], time=${PROTOCOL_DEFAULTS.world_time_ticks}`);
@@ -3434,7 +3764,9 @@ function printDryRun(plan: LaunchPlan, asJson: boolean): void {
   console.log(`World (RO):     ${plan.worldSource}`);
   console.log(`Temp gameDir:   ${plan.gameDir}`);
   console.log(`Classpath:      ${plan.classpath.length} entry(s), ${plan.nativeJars.length} native jar(s), ${plan.missingJars.length} missing`);
-  console.log(`Env:            ALSOFT_DRIVERS=${plan.env.ALSOFT_DRIVERS}`);
+  console.log(
+    `Env:            ALSOFT_DRIVERS=${plan.env.ALSOFT_DRIVERS}${plan.env.SHIM_MCCOMPAT ? ` SHIM_MCCOMPAT=${plan.env.SHIM_MCCOMPAT}` : ""}`
+  );
   if (plan.stagedMods.length > 0) {
     console.log(`Staged Mods (${plan.stagedMods.length}):`);
     for (const m of plan.stagedMods) {
@@ -3465,11 +3797,11 @@ function nextArg(argv: string[], idx: number, flag: string): string {
 function printUsage(): void {
   console.log(`Usage:
   bun tests/bench/bench_ab.ts --list-arms [--json]
-  bun tests/bench/bench_ab.ts --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--rd 12] [--pack <name>] [--fullscreen] [--json]
+  bun tests/bench/bench_ab.ts --dry-run --arm <A..K> --machine <adais|blade|air> [--width 1920 --height 1080] [--display-scale <n>] [--rd 12] [--pack <name>] [--shaderpacks-dir <dir>] [--no-dgpu] [--fullscreen] [--json]
   bun tests/bench/bench_ab.ts --check-idle [--sample-ms 5000] [--max-cpu 10] [--max-gpu 5] [--strict] [--json]
   bun tests/bench/bench_ab.ts --summarize <receipt.json> [--all]
   bun tests/bench/bench_ab.ts --self-test
-  bun tests/bench/bench_ab.ts --run --arms A,B,C,D --runs 3 --out <receipt.json> [--machine <adais|blade|air>] [--res 1920x1080] [--warmup 120] [--frames 300] [--rd 12] [--force] [--allow-busy]`);
+  bun tests/bench/bench_ab.ts --run --arms A,B,C,D --runs 3 --out <receipt.json> [--machine <adais|blade|air>] [--res 1920x1080] [--display-scale <n>] [--warmup 120] [--frames 300] [--rd 12] [--shaderpacks-dir <dir>] [--no-dgpu] [--force] [--allow-busy]`);
 }
 
 async function main(argv: string[]): Promise<number> {
@@ -3484,12 +3816,14 @@ async function main(argv: string[]): Promise<number> {
   let machineRaw: string | null = null;
   let width = 1920;
   let height = 1080;
+  let displayScale: number | undefined = undefined;
+  let noDgpu = false;
   let resRaw: string | null = null;
-  let rd = PROTOCOL_DEFAULTS.render_distance;
-  let warmup = PROTOCOL_DEFAULTS.warmup_frames;
-  let frames = PROTOCOL_DEFAULTS.measured_frames;
-  let runs = PROTOCOL_DEFAULTS.runs_per_cell;
-  let heapMb = PROTOCOL_DEFAULTS.heap_mb;
+  let rd: number = PROTOCOL_DEFAULTS.render_distance;
+  let warmup: number = PROTOCOL_DEFAULTS.warmup_frames;
+  let frames: number = PROTOCOL_DEFAULTS.measured_frames;
+  let runs: number = PROTOCOL_DEFAULTS.runs_per_cell;
+  let heapMb: number = PROTOCOL_DEFAULTS.heap_mb;
   let fullscreen: boolean | undefined = undefined;
   let packFilter: string | null = null;
   let outPath: string | null = null;
@@ -3497,6 +3831,7 @@ async function main(argv: string[]): Promise<number> {
   let prismRoot: string | null = null;
   let tempRoot: string | null = null;
   let worldSource: string | null = null;
+  let shaderpacksDir: string | null = null;
   let javaExe: string | null = null;
   let marrowDll: string | null = null;
   let clotPath: string | null = null;
@@ -3532,6 +3867,8 @@ async function main(argv: string[]): Promise<number> {
     else if (a === "--machine") machineRaw = nextArg(argv, i++, a);
     else if (a === "--width") width = Number(nextArg(argv, i++, a));
     else if (a === "--height") height = Number(nextArg(argv, i++, a));
+    else if (a === "--display-scale") displayScale = Number(nextArg(argv, i++, a));
+    else if (a === "--no-dgpu") noDgpu = true;
     else if (a === "--res") resRaw = nextArg(argv, i++, a);
     else if (a === "--rd") rd = Number(nextArg(argv, i++, a));
     else if (a === "--warmup") warmup = Number(nextArg(argv, i++, a));
@@ -3545,6 +3882,7 @@ async function main(argv: string[]): Promise<number> {
     else if (a === "--prism") prismRoot = nextArg(argv, i++, a);
     else if (a === "--temp-root") tempRoot = nextArg(argv, i++, a);
     else if (a === "--world") worldSource = nextArg(argv, i++, a);
+    else if (a === "--shaderpacks-dir") shaderpacksDir = nextArg(argv, i++, a);
     else if (a === "--java") javaExe = nextArg(argv, i++, a);
     else if (a === "--dll") marrowDll = nextArg(argv, i++, a);
     else if (a === "--clot") clotPath = nextArg(argv, i++, a);
@@ -3632,6 +3970,8 @@ async function main(argv: string[]): Promise<number> {
           arm,
           width: parsed.width,
           height: parsed.height,
+          displayScale,
+          noDgpu,
           renderDistance: rd,
           simulationDistance: rd,
           warmupFrames: warmup,
@@ -3639,6 +3979,7 @@ async function main(argv: string[]): Promise<number> {
           heapMb,
           fullscreen,
           shaderPack: packFilter ?? undefined,
+          shaderpacksDir,
           prismRoot,
           tempRoot,
           worldSource,
@@ -3672,6 +4013,8 @@ async function main(argv: string[]): Promise<number> {
     runs,
     warmupFrames: warmup,
     measuredFrames: frames,
+    displayScale,
+    noDgpu,
     renderDistance: rd,
     heapMb,
     timeoutSec,
@@ -3682,6 +4025,7 @@ async function main(argv: string[]): Promise<number> {
     prismRoot,
     tempRoot,
     worldSource,
+    shaderpacksDir,
     javaExe,
     marrowDll,
     clotPath,
