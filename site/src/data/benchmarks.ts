@@ -17,6 +17,9 @@ export interface FpsGroup {
   sourceNote: string;
 }
 
+export const FPS_BASELINE_NOTE =
+  "Bloodstream vs Iris on the same NeoForge 1.21.1 + Sodium, ImmediatelyFast, FerriteCore, and ModernFix stack (blood_bench, rd=12), not standalone Marrow without Sodium. Standalone Marrow + native performance-mod A/B parity benchmarks are next.";
+
 export const FPS_GROUPS: FpsGroup[] = [
   {
     id: "m4-1080",
@@ -38,7 +41,7 @@ export const FPS_GROUPS: FpsGroup[] = [
         caveat: true,
       },
     ],
-    sourceNote: "Fanless M4 Air, macOS OpenGL 4.1. Prototype baseline pending standalone Marrow re-run.",
+    sourceNote: `Fanless M4 Air, macOS OpenGL 4.1 (cool idle). ${FPS_BASELINE_NOTE}`,
   },
   {
     id: "rtx-1080",
@@ -52,7 +55,7 @@ export const FPS_GROUPS: FpsGroup[] = [
       { pack: "BSL", marrow: 807.2, iris: 441.6, ratio: 1.83 },
       { pack: "MakeUp UltraFast", marrow: 1212.3, iris: 750.9, ratio: 1.61 },
     ],
-    sourceNote: "Windows 11, Minecraft 1.21.1, vs Iris. Prototype baseline pending standalone Marrow re-run.",
+    sourceNote: `Windows 11, OpenGL 4.6. ${FPS_BASELINE_NOTE}`,
   },
   {
     id: "rtx-1440",
@@ -66,7 +69,7 @@ export const FPS_GROUPS: FpsGroup[] = [
       { pack: "BSL", marrow: 430.8, iris: 196.2, ratio: 2.2 },
       { pack: "MakeUp UltraFast", marrow: 665.7, iris: 271.4, ratio: 2.45 },
     ],
-    sourceNote: "Windowed ultrawide clamped to 3440×1421 on both runners. Prototype baseline.",
+    sourceNote: `Windows 11, windowed, clamped to 3440×1421 on both. ${FPS_BASELINE_NOTE}`,
   },
 ];
 

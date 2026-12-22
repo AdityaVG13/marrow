@@ -32,7 +32,7 @@ export function BenchPanel() {
     <div className="bench-layout">
       <article className="bench-card bench-hero">
         <div className="bench-card-top">
-          <span className="bench-kicker">Frame rate</span>
+          <span className="bench-kicker">Frame rate · Prior Bloodstream 1.21.1 baseline</span>
           <div className="whispers bench-hw-tabs" role="group" aria-label="Hardware">
             {FPS_GROUPS.map((g) => (
               <button
@@ -71,7 +71,30 @@ export function BenchPanel() {
               </div>
             </div>
 
-            <p className="bench-card-foot">{group.meta} · Prototype baseline</p>
+            <div style={{ display: "grid", minWidth: 0 }}>
+              {FPS_GROUPS.map((g) => {
+                const isActive = g.id === group.id;
+                return (
+                  <p
+                    key={g.id}
+                    className="bench-card-foot"
+                    aria-hidden={!isActive || undefined}
+                    style={{
+                      gridArea: "1 / 1",
+                      minWidth: 0,
+                      alignSelf: "end",
+                      visibility: isActive ? "visible" : "hidden",
+                      pointerEvents: isActive ? undefined : "none",
+                      userSelect: isActive ? undefined : "none",
+                    }}
+                  >
+                    {g.meta}
+                    <br />
+                    {g.sourceNote}
+                  </p>
+                );
+              })}
+            </div>
           </div>
 
           <div className="bench-bars-col">
@@ -86,7 +109,7 @@ export function BenchPanel() {
               </span>
             </div>
 
-            <div className="bench-bar-list" role="listbox" aria-label="Shader packs">
+            <div className="bench-bar-list" role="listbox" aria-label="Shader packs (Bloodstream vs Iris)">
               {group.rows.map((row) => {
                 const isSelected = row.pack === activeRow.pack;
                 const marrowPct = Math.max(3, (row.marrow / maxFps) * 100);
@@ -182,7 +205,7 @@ export function BenchPanel() {
             <span className="bench-stat-unit">/ 30</span>
           </div>
           <p className="bench-card-desc">
-            All 30 top shader packs run on Apple Silicon OpenGL 4.1, compared to 15 of 30 on Iris.
+            All 30 top shader packs ran on Bloodstream (Apple Silicon OpenGL 4.1), vs 15 of 30 on Iris.
           </p>
 
           <div className="bench-viz bench-slots" aria-label="30 of 30 packs run on Bloodstream versus 15 of 30 on Iris">
@@ -210,7 +233,7 @@ export function BenchPanel() {
             </div>
           </div>
 
-          <p className="bench-card-foot">Apple M4 MacBook Air · Prototype baseline</p>
+          <p className="bench-card-foot">Apple M4 MacBook Air · Prior Bloodstream 1.21.1 baseline</p>
         </article>
 
         <article className="bench-card">
@@ -252,9 +275,11 @@ export function BenchPanel() {
       </div>
 
       <p className="bench-footnote">
-        Frame rate and macOS shader compatibility are from the pre-Marrow Bloodstream prototype and will be re-run on
-        standalone Marrow before release. Startup and reload comparisons stay hidden until measured head-to-head on
-        the same modpack.
+        Frame rate numbers are from the prior Bloodstream 1.21.1 baseline (same NeoForge 1.21.1 + Sodium,
+        ImmediatelyFast, FerriteCore, and ModernFix stack; blood_bench, rd=12), not standalone Marrow without Sodium.
+        The 30-pack macOS test is from that same prior Bloodstream 1.21.1 stack. Standalone Marrow + native
+        performance-mod A/B parity benchmarks are next. Startup and reload comparisons stay hidden until measured
+        side by side on the same modpack.
       </p>
     </div>
   );
