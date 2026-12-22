@@ -1571,12 +1571,82 @@ test "recipe_nested_output_depth_cap" {
     open.push_bytes(close.view_of())
     let deep_cur: std.json.Cursor = std.json.Cursor.new(open.view_of())
     let deep_out: Vec<RecipeOutput> = Vec.new<RecipeOutput>()
-    let _ = rc_parse_output_one(deep_cur, mut deep_out)
+    assert rc_parse_output_one(deep_cur, mut deep_out) is .DepthExceeded
     assert deep_out.len() == 0u64
 
     let shallow: str = "{\"result\":{\"result\":{\"id\":\"minecraft:diamond\",\"count\":2}}}"
     let sh_cur: std.json.Cursor = std.json.Cursor.new(shallow)
     let sh_out: Vec<RecipeOutput> = Vec.new<RecipeOutput>()
-    let _ = rc_parse_output_one(sh_cur, mut sh_out)
+    assert rc_parse_output_one(sh_cur, mut sh_out) is .Plain
     assert sh_out.len() == 1u64 && sh_out[0u64].count == 2u32
+
+    // 16 nested `{"result": ...}` wrappers put the leaf at depth 16: add_json must warn
+    // and skip the recipe instead of staging out_len = 0 or replacing a prior valid recipe.
+    let empty_mods: [u64; 0] = []
+    let empty_mtag: [u8; 0] = []
+    let w16: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c16: std.bytes.Bytes = std.bytes.Bytes.new()
+    w16.push_str("{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],\"result\":")
+    let d: u64 = 0u64
+    while d < 16u64 {
+        w16.push_str("{\"result\":")
+        c16.push_byte('}')
+        d += 1u64
+    }
+    w16.push_str("{\"id\":\"minecraft:diamond\"}")
+    w16.push_bytes(c16.view_of())
+    w16.push_byte('}')
+
+    let rc_fresh: RecipeCompiler = RecipeCompiler.new(wire.MC_1_21_1)
+    let warns_fresh: Vec<str> = Vec.new<str>()
+    assert !rc_fresh.add_json("demo:deep", w16.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns_fresh)
+    assert warns_fresh.len() == 1u64
+    let mrcp_fresh: Vec<u8> = rc_fresh.finish()
+    assert mrcp2_recipe_count(mrcp_fresh.view_of()) == 0u32
+
+    let rc_keep: RecipeCompiler = RecipeCompiler.new(wire.MC_1_21_1)
+    let warns_keep: Vec<str> = Vec.new<str>()
+    let ok_json: str = "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],\"result\":{\"id\":\"minecraft:diamond\"}}"
+    assert rc_keep.add_json("demo:keep", ok_json, empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns_keep)
+    assert !rc_keep.add_json("demo:keep", w16.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns_keep)
+    assert warns_keep.len() == 1u64
+
+    // 15 wrappers reach depth 15 (< 16) and still compile cleanly.
+    let w15: std.bytes.Bytes = std.bytes.Bytes.new()
+    let c15: std.bytes.Bytes = std.bytes.Bytes.new()
+    w15.push_str("{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:stone\"],\"result\":")
+    d = 0u64
+    while d < 15u64 {
+        w15.push_str("{\"result\":")
+        c15.push_byte('}')
+        d += 1u64
+    }
+    w15.push_str("{\"id\":\"minecraft:diamond\"}")
+    w15.push_bytes(c15.view_of())
+    w15.push_byte('}')
+    assert rc_keep.add_json("demo:ok15", w15.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns_keep)
+    assert warns_keep.len() == 1u64
+
+    // Custom recipe with an over-nested output is also skipped without bumping custom_count.
+    let cust: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cc16: std.bytes.Bytes = std.bytes.Bytes.new()
+    cust.push_str("{\"type\":\"demo:crusher\",\"outputs\":[{\"id\":\"minecraft:iron_ingot\"},")
+    d = 0u64
+    while d < 16u64 {
+        cust.push_str("{\"result\":")
+        cc16.push_byte('}')
+        d += 1u64
+    }
+    cust.push_str("{\"id\":\"minecraft:diamond\"}")
+    cust.push_bytes(cc16.view_of())
+    cust.push_str("]}")
+    assert !rc_keep.add_json("demo:bad_custom", cust.view_of(), empty_mods[0u64..0u64], empty_mtag[0u64..0u64], mut warns_keep)
+    assert rc_keep.custom_count() == 0u32
+    assert warns_keep.len() == 2u64
+
+    let mrcp_keep: Vec<u8> = rc_keep.finish()
+    let rvk: [u8] = mrcp_keep.view_of()
+    assert mrcp2_recipe_count(rvk) == 2u32
+    assert t_find_rec(rvk, "demo:keep").out_len == 1u8
+    assert t_find_rec(rvk, "demo:ok15").out_len == 1u8
 }

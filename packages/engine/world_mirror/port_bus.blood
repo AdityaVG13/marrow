@@ -443,6 +443,24 @@ priv fn pb_empty_index_slot() -> PortBusIndexSlot {
     }
 }
 
+@derive(Copy, Eq)
+priv struct PortBusDirtySlot {
+    /// Queued key stored in this bucket when `occupied != 0`.
+    pub key: PortEndpointKey
+    /// Occupancy flag (`0` empty, `1` occupied).
+    pub occupied: u8
+    /// Number of queued copies of `key` currently present in `dirty_keys`.
+    pub count: u32
+}
+
+priv fn pb_empty_dirty_slot() -> PortBusDirtySlot {
+    PortBusDirtySlot {
+        key: pb_empty_key(),
+        occupied: 0u8,
+        count: 0u32,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PortBus (open-addressed directory, backward-shift delete, dirty ring)
 // ---------------------------------------------------------------------------
@@ -471,6 +489,10 @@ pub struct PortBus {
     priv dirty_head: u64
     /// Number of queued entries currently held in `dirty_keys`.
     priv dirty_len: u64
+    /// Open-addressed `PortEndpointKey -> queued count` table (length `dirty_keys.len() * 2`).
+    priv dirty_index: Vec<PortBusDirtySlot>
+    /// Bitmask `dirty_index.len() - 1`.
+    priv dirty_index_mask: u64
     /// Set to `true` if a dirty notification arrived while `dirty_keys` was full.
     priv dirty_overflowed: bool
     /// Monotonic global generation counter (never `0` once incremented).
@@ -487,6 +509,7 @@ pub fn PortBus.new() -> PortBus {
 pub fn PortBus.with_capacity(min_ports: u64) -> PortBus {
     let pc: u64 = wm_clamp_u64(min_ports, PB_MIN_CAP, MAX_PORT_BUS_ENDPOINTS)
     let ic: u64 = wm_next_pow2(pc * 2u64, PB_MIN_CAP * 2u64, MAX_PORT_BUS_ENDPOINTS * 2u64)
+    let dic: u64 = ic * 2u64
     PortBus {
         endpoints: Vec.filled<PortEndpointRecord>(pc, pb_empty_record()),
         count: 0u64,
@@ -496,6 +519,8 @@ pub fn PortBus.with_capacity(min_ports: u64) -> PortBus {
         dirty_mask: ic - 1u64,
         dirty_head: 0u64,
         dirty_len: 0u64,
+        dirty_index: Vec.filled<PortBusDirtySlot>(dic, pb_empty_dirty_slot()),
+        dirty_index_mask: dic - 1u64,
         dirty_overflowed: false,
         next_gen: 0u64,
     }
@@ -600,7 +625,115 @@ priv fn pb_ensure_endpoint_cap(mut bus: PortBus) {
     if want_dirty > bus.dirty_keys.len() {
         let new_dc: u64 = wm_next_pow2(want_dirty, PB_MIN_CAP * 2u64, MAX_PORT_BUS_ENDPOINTS * 2u64)
         pb_grow_dirty_ring(mut bus, new_dc)
+        pb_rehash_dirty_index(mut bus, new_dc * 2u64)
     }
+}
+
+priv fn pb_rehash_dirty_index(mut bus: PortBus, new_cap: u64) {
+    let new_mask: u64 = new_cap - 1u64
+    let next: Vec<PortBusDirtySlot> = Vec.filled<PortBusDirtySlot>(new_cap, pb_empty_dirty_slot())
+    let old_cap: u64 = bus.dirty_index.len()
+    let i: u64 = 0u64
+    while i < old_cap {
+        let slot: PortBusDirtySlot = bus.dirty_index[i]
+        if slot.occupied != 0u8 {
+            let idx: u64 = PortEndpointKey.hash(slot.key) & new_mask
+            while next[idx].occupied != 0u8 {
+                idx = (idx + 1u64) & new_mask
+            }
+            next[idx] = slot
+        }
+        i += 1u64
+    }
+    bus.dirty_index = move next
+    bus.dirty_index_mask = new_mask
+}
+
+priv fn pb_find_dirty_index(bus: PortBus, key: PortEndpointKey) -> Option<u64> {
+    let cap: u64 = bus.dirty_index.len()
+    let mask: u64 = bus.dirty_index_mask
+    let idx: u64 = PortEndpointKey.hash(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        let slot: PortBusDirtySlot = bus.dirty_index[idx]
+        if slot.occupied == 0u8 {
+            return .None
+        }
+        if slot.key == key {
+            return .Some(idx)
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    .None
+}
+
+priv fn pb_dirty_index_inc(mut bus: PortBus, key: PortEndpointKey) {
+    let cap: u64 = bus.dirty_index.len()
+    let mask: u64 = bus.dirty_index_mask
+    let idx: u64 = PortEndpointKey.hash(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if bus.dirty_index[idx].occupied == 0u8 {
+            bus.dirty_index[idx] = PortBusDirtySlot {
+                key: key,
+                occupied: 1u8,
+                count: 1u32,
+            }
+            return
+        }
+        if bus.dirty_index[idx].key == key {
+            bus.dirty_index[idx].count += 1u32
+            return
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+}
+
+priv fn pb_remove_dirty_index_at(mut bus: PortBus, hole: u64) {
+    let cap: u64 = bus.dirty_index.len()
+    let mask: u64 = bus.dirty_index_mask
+    let cur: u64 = hole
+    let next: u64 = (cur + 1u64) & mask
+    while bus.dirty_index[next].occupied != 0u8 {
+        let slot: PortBusDirtySlot = bus.dirty_index[next]
+        let home: u64 = PortEndpointKey.hash(slot.key) & mask
+        if wm_cyclic_dist(cur, home, cap, mask) < wm_cyclic_dist(next, home, cap, mask) {
+            bus.dirty_index[cur] = slot
+            cur = next
+        }
+        next = (next + 1u64) & mask
+    }
+    bus.dirty_index[cur] = pb_empty_dirty_slot()
+}
+
+priv fn pb_dirty_index_dec(mut bus: PortBus, key: PortEndpointKey) -> u32 {
+    let cap: u64 = bus.dirty_index.len()
+    let mask: u64 = bus.dirty_index_mask
+    let idx: u64 = PortEndpointKey.hash(key) & mask
+    let probes: u64 = 0u64
+    while probes < cap {
+        if bus.dirty_index[idx].occupied == 0u8 {
+            return 0u32
+        }
+        if bus.dirty_index[idx].key == key {
+            let rem: u32 = if bus.dirty_index[idx].count > 1u32 {
+                bus.dirty_index[idx].count - 1u32
+            } else {
+                0u32
+            }
+            if rem == 0u32 {
+                pb_remove_dirty_index_at(mut bus, idx)
+            } else {
+                bus.dirty_index[idx].count = rem
+            }
+            return rem
+        }
+        idx = (idx + 1u64) & mask
+        probes += 1u64
+    }
+    0u32
 }
 
 priv fn pb_remove_index_at(mut bus: PortBus, hole: u64) {
@@ -628,6 +761,7 @@ priv fn pb_push_dirty_key(mut bus: PortBus, key: PortEndpointKey) -> bool {
     let tail: u64 = (bus.dirty_head + bus.dirty_len) & bus.dirty_mask
     bus.dirty_keys[tail] = key
     bus.dirty_len += 1u64
+    pb_dirty_index_inc(mut bus, key)
     true
 }
 
@@ -1031,7 +1165,8 @@ pub fn PortBus.transfer(
 /// and returning the number of keys written.
 ///
 /// For each drained key, callers look up `PortBus.get_port`: `.Some(view)` carries the
-/// latest state, while `.None` signals removal (`PORT_SYNC_FLAG_REMOVE`).
+/// latest state, while `.None` signals removal (`PORT_SYNC_FLAG_REMOVE`). Each absent key
+/// is emitted at most once, when its last queued entry leaves the ring.
 @budget(max_heap_allocs: 0)
 pub fn PortBus.drain_dirty_endpoints(mut bus: PortBus, mut out: [PortEndpointKey]) -> u64 {
     let wrote: u64 = 0u64
@@ -1039,6 +1174,7 @@ pub fn PortBus.drain_dirty_endpoints(mut bus: PortBus, mut out: [PortEndpointKey
         let k: PortEndpointKey = bus.dirty_keys[bus.dirty_head]
         bus.dirty_head = (bus.dirty_head + 1u64) & bus.dirty_mask
         bus.dirty_len -= 1u64
+        let rem_queued: u32 = pb_dirty_index_dec(mut bus, k)
         let emit: bool = if pb_find_index(bus, k) is .Some(ii) {
             let du: u64 = bus.index[ii].dense_idx.to_u64()
             if (bus.endpoints[du].flags & PB_FLAG_DIRTY) == 0u32 {
@@ -1048,7 +1184,7 @@ pub fn PortBus.drain_dirty_endpoints(mut bus: PortBus, mut out: [PortEndpointKey
                 true
             }
         } else {
-            true
+            rem_queued == 0u32
         }
         if emit {
             out[wrote] = k
@@ -1090,6 +1226,11 @@ pub fn PortBus.clear(mut bus: PortBus) {
         j += 1u64
     }
     bus.count = 0u64
+    let di: u64 = 0u64
+    while di < bus.dirty_index.len() {
+        bus.dirty_index[di] = pb_empty_dirty_slot()
+        di += 1u64
+    }
     bus.dirty_head = 0u64
     bus.dirty_len = 0u64
     bus.dirty_overflowed = false
@@ -1105,7 +1246,32 @@ priv fn pb_check_invariants(bus: PortBus) -> bool {
     if dcap == 0u64 || (dcap & (dcap - 1u64)) != 0u64 || bus.dirty_mask != dcap - 1u64 {
         return false
     }
+    let dicap: u64 = bus.dirty_index.len()
+    if dicap != dcap * 2u64 || bus.dirty_index_mask != dicap - 1u64 {
+        return false
+    }
     if bus.dirty_head >= dcap || bus.dirty_len > dcap {
+        return false
+    }
+    let dirty_total: u64 = 0u64
+    let di: u64 = 0u64
+    while di < dicap {
+        let dslot: PortBusDirtySlot = bus.dirty_index[di]
+        if dslot.occupied != 0u8 {
+            if dslot.count == 0u32 {
+                return false
+            }
+            let .Some(dfound) = pb_find_dirty_index(bus, dslot.key) else {
+                return false
+            }
+            if dfound != di {
+                return false
+            }
+            dirty_total += dslot.count.to_u64()
+        }
+        di += 1u64
+    }
+    if dirty_total != bus.dirty_len {
         return false
     }
     if bus.count > bus.endpoints.len() || bus.count * 2u64 > icap {
@@ -1146,6 +1312,9 @@ priv fn pb_check_invariants(bus: PortBus) -> bool {
                 return false
             }
             if (r.flags & PB_FLAG_DIRTY) != 0u32 {
+                if pb_find_dirty_index(bus, r.key) is .None {
+                    return false
+                }
                 dirty_live += 1u64
             }
             seen += 1u64

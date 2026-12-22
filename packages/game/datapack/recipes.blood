@@ -1223,17 +1223,40 @@ priv fn rc_chance_to_q16(c: std.json.Cursor) -> u16 {
     }
 }
 
-priv fn rc_parse_output_one(cur: std.json.Cursor, mut out: Vec<RecipeOutput>) -> bool {
+@derive(Copy, Eq)
+priv enum RcOutputParse {
+    /// Parsed without encountering `components` or `nbt` fields.
+    Plain,
+    /// Parsed and encountered a `components` or `nbt` field.
+    HasComponents,
+    /// Nested output wrapper depth reached `RC_MAX_ING_DEPTH`.
+    DepthExceeded,
+}
+
+priv fn rc_parse_output_one(cur: std.json.Cursor, mut out: Vec<RecipeOutput>) -> RcOutputParse {
     rc_parse_output_one_depth(cur, 0u64, mut out)
 }
 
-priv fn rc_parse_output_one_depth(cur: std.json.Cursor, depth: u64, mut out: Vec<RecipeOutput>) -> bool {
-    if depth >= RC_MAX_ING_DEPTH {
-        return false
+priv fn rc_parse_output_into(
+    cur: std.json.Cursor,
+    mut out: Vec<RecipeOutput>,
+    mut need_payload: bool,
+    mut depth_exceeded: bool,
+) {
+    match rc_parse_output_one(cur, mut out) {
+        .Plain => {},
+        .HasComponents => { need_payload = true },
+        .DepthExceeded => { depth_exceeded = true },
     }
-    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+}
+
+priv fn rc_parse_output_one_depth(cur: std.json.Cursor, depth: u64, mut out: Vec<RecipeOutput>) -> RcOutputParse {
+    if depth >= RC_MAX_ING_DEPTH {
+        return .DepthExceeded
+    }
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Plain }
     if kind is .Str {
-        let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return false }
+        let s: str = try { cur.as_str()? } catch { std.json.Bad { .. } => return .Plain }
         if s.len() > 0u64 {
             out.push(RecipeOutput {
                 id_hash: dp_hash_norm_id(s),
@@ -1243,10 +1266,10 @@ priv fn rc_parse_output_one_depth(cur: std.json.Cursor, depth: u64, mut out: Vec
                 flags: 0u8,
             })
         }
-        return false
+        return .Plain
     }
     if !(kind is .Object) {
-        return false
+        return .Plain
     }
     let it: std.json.Cursor = cur
     let id_s: str = ""
@@ -1298,7 +1321,7 @@ priv fn rc_parse_output_one_depth(cur: std.json.Cursor, depth: u64, mut out: Vec
             kind: okind,
             flags: 0u8,
         })
-        return has_components
+        return if has_components { .HasComponents } else { .Plain }
     }
     if has_nested_result {
         let inner_opt: Option<std.json.Cursor> = match (try { cur.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) {
@@ -1310,7 +1333,10 @@ priv fn rc_parse_output_one_depth(cur: std.json.Cursor, depth: u64, mut out: Vec
         }
         if inner_opt is .Some(inner) {
             let before: u64 = out.len()
-            let hc: bool = rc_parse_output_one_depth(inner, depth + 1u64, mut out)
+            let sub: RcOutputParse = rc_parse_output_one_depth(inner, depth + 1u64, mut out)
+            if sub is .DepthExceeded {
+                return .DepthExceeded
+            }
             let oi: u64 = before
             while oi < out.len() {
                 if out[oi].chance_q16 == CHANCE_FULL_Q16 && chance != CHANCE_FULL_Q16 {
@@ -1318,14 +1344,14 @@ priv fn rc_parse_output_one_depth(cur: std.json.Cursor, depth: u64, mut out: Vec
                 }
                 oi += 1u64
             }
-            return hc || has_components
+            return if (sub is .HasComponents) || has_components { .HasComponents } else { .Plain }
         }
     }
-    has_components
+    if has_components { .HasComponents } else { .Plain }
 }
 
-priv fn rc_parse_outputs_any(cur: std.json.Cursor, mut out: Vec<RecipeOutput>) -> bool {
-    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return false }
+priv fn rc_parse_outputs_any(cur: std.json.Cursor, mut out: Vec<RecipeOutput>) -> RcOutputParse {
+    let kind: std.json.Kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Plain }
     if kind is .Array {
         let it: std.json.Cursor = cur
         let hc: bool = false
@@ -1334,11 +1360,15 @@ priv fn rc_parse_outputs_any(cur: std.json.Cursor, mut out: Vec<RecipeOutput>) -
             match el_opt {
                 .None => break,
                 .Some(el) => {
-                    if rc_parse_output_one(el, mut out) { hc = true }
+                    match rc_parse_output_one(el, mut out) {
+                        .Plain => {},
+                        .HasComponents => { hc = true },
+                        .DepthExceeded => return .DepthExceeded,
+                    }
                 },
             }
         }
-        hc
+        if hc { .HasComponents } else { .Plain }
     } else {
         rc_parse_output_one(cur, mut out)
     }
@@ -1934,10 +1964,13 @@ pub fn RecipeCompiler.add_json(
     }
 
     let in_off: u32 = c.slots.len().to_u32()
+    let atoms_off: u64 = c.atoms.len()
     let out_off: u32 = c.outputs.len().to_u32()
+    let shaped_off: u64 = c.shaped.len()
     let shaped_idx: u32 = NO_SHAPED_PATTERN
     let has_custom_ing: bool = false
     let need_payload: bool = rkind == .Custom
+    let output_depth_exceeded: bool = false
     let payload_extra: std.bytes.Bytes = std.bytes.Bytes.new()
 
     let rs_upg_kind: u8 = rc_rs2_storage_upgrade_kind(ty_norm)
@@ -1966,7 +1999,7 @@ pub fn RecipeCompiler.add_json(
             return false
         }
         if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-            let _ = rc_parse_output_one(rc, mut c.outputs)
+            rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
         }
     } else if rs_upg_kind != 0u8 {
         handled_rs2 = true
@@ -2016,7 +2049,7 @@ pub fn RecipeCompiler.add_json(
             return false
         }
         if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-            let _ = rc_parse_output_one(rc, mut c.outputs)
+            rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
         } else if rs_upg_kind <= 4u8 && tier_idx > 0u64 {
             let suffix: str = rc_rs2_storage_container_suffix(rs_upg_kind)
             let out_id: str = rc_rs2_tier_suffix_id(rc_rs2_storage_tier_name(is_fluid, tier_idx), suffix)
@@ -2078,7 +2111,7 @@ pub fn RecipeCompiler.add_json(
             })
         }
         if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-            let _ = rc_parse_output_one(rc, mut c.outputs)
+            rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
         }
         let has_lvl: bool = (try { root.opt_field("level")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }).is_some()
         if !has_lvl {
@@ -2104,7 +2137,7 @@ pub fn RecipeCompiler.add_json(
             }
             shaped_idx = idx
             if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
             }
         },
         .CraftingShapeless => {
@@ -2129,7 +2162,7 @@ pub fn RecipeCompiler.add_json(
                 }
             }
             if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
             }
         },
         .Smelting | .Blasting | .Smoking | .CampfireCooking => {
@@ -2138,7 +2171,7 @@ pub fn RecipeCompiler.add_json(
                 if res.1 { has_custom_ing = true; need_payload = true }
             }
             if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
             }
         },
         .Stonecutting => {
@@ -2148,7 +2181,7 @@ pub fn RecipeCompiler.add_json(
             }
             let out_before: u64 = c.outputs.len()
             if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
             }
             // Support `1.20` stonecutting top-level `count` when `result` was a bare string.
             if c.outputs.len() > out_before {
@@ -2174,7 +2207,7 @@ pub fn RecipeCompiler.add_json(
                 if res.1 { has_custom_ing = true; need_payload = true }
             }
             if (try { root.opt_field("result")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(rc) {
-                if rc_parse_output_one(rc, mut c.outputs) { need_payload = true }
+                rc_parse_output_into(rc, mut c.outputs, mut need_payload, mut output_depth_exceeded)
             }
             if rkind == .SmithingTrim {
                 if (try { root.opt_field("pattern")? } catch { std.json.Bad { .. } => Option<std.json.Cursor>.None }) is .Some(_) {
@@ -2277,14 +2310,28 @@ pub fn RecipeCompiler.add_json(
                                 }
                             }
                         } else if rc_is_custom_output_key(k) {
-                            let _ = rc_parse_outputs_any(f.value, mut c.outputs)
+                            if rc_parse_outputs_any(f.value, mut c.outputs) is .DepthExceeded {
+                                output_depth_exceeded = true
+                                break
+                            }
                         }
                     },
                 }
             }
-            c.custom_n += 1u32
+            if !output_depth_exceeded {
+                c.custom_n += 1u32
+            }
         },
     }
+    }
+
+    if output_depth_exceeded {
+        c.slots.truncate(in_off.to_u64())
+        c.atoms.truncate(atoms_off)
+        c.outputs.truncate(out_off.to_u64())
+        c.shaped.truncate(shaped_off)
+        warnings.push(dp_concat("recipe output depth exceeded in ", recipe_id))
+        return false
     }
 
     let in_len: u64 = c.slots.len() - in_off.to_u64()
