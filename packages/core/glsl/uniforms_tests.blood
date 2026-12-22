@@ -1,0 +1,716 @@
+namespace glsl
+
+// Unit and integration tests for `uniforms.blood`: standard OptiFine/Iris
+// uniform catalog, strict profile inheritance & cycle detection, conditional
+// expression evaluator & `.properties` preprocessor, hash-indexed
+// `block`/`item`/`entity.properties` lookup, and custom texture descriptors.
+
+/// Convenience helper constructing a `BlockPropFilter`.
+priv fn tu_prop(k: str, v: str) -> BlockPropFilter {
+    BlockPropFilter { key: k.clone(), value: v.clone() }
+}
+
+/// Asserts that parsing `spec` fails with `TextureErr.UnsafePath`.
+priv fn tu_assert_unsafe_path(spec: str) {
+    match parse_texture_descriptor("deferred", "bad", spec) {
+        .Err(.UnsafePath { .. }) => (),
+        .Err(_) => assert false,
+        .Ok(_) => assert false,
+    }
+}
+
+/// Zero-allocation budget probe for `lookup_std_uniform`.
+@budget(max_heap_allocs: 0)
+priv fn tu_lookup_uniform_zero_alloc() -> u64 {
+    let acc: u64 = 0u64
+    if lookup_std_uniform("viewWidth") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("gbufferModelViewInverse") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("colortex15") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("gcolor") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("gaux4") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("watershadow") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("noisetex") is .Some(id) { acc += id.to_u64() }
+    if lookup_std_uniform("doesNotExist") is .Some(id) { acc += id.to_u64() }
+    acc
+}
+
+/// Zero-allocation budget probe for `FastBlockIdIndex.lookup` with namespaced IDs.
+@budget(max_heap_allocs: 0)
+priv fn tu_fast_lookup_zero_alloc(idx: FastBlockIdIndex, props: [BlockPropFilter]) -> i32 {
+    let acc: i32 = 0i32
+    if idx.lookup("minecraft:water", []) is .Some(v) { acc += v }
+    if idx.lookup("minecraft:oak_leaves", props) is .Some(v) { acc += v }
+    if idx.lookup("minecraft:stone", []) is .Some(v) { acc += v }
+    acc
+}
+
+test "uniform catalog has unique dense ids, unique names, and full round-trip" {
+    let cat: [StdUniformSpec; 98] = std_uniform_catalog()
+    assert cat.len() == STD_UNIFORM_COUNT.to_u64()
+    assert cat.len() >= 85u64
+
+    let seen_id: Vec<bool> = Vec.filled<bool>(cat.len(), false)
+    let seen_name: Map<str, u16> = Map.with_capacity<str, u16>(cat.len())
+    let i: u64 = 0u64
+    while i < cat.len() {
+        let id: u16 = cat[i].id
+        let name: str = cat[i].name.clone()
+        assert id.to_u64() == i
+        assert !seen_id[i]
+        seen_id[i] = true
+        assert name.len() > 0u64
+        assert !seen_name.contains_str(name)
+        seen_name.insert(name.clone(), id)
+
+        assert lookup_std_uniform(name) == .Some(id)
+        assert canonical_uniform_name(name) == .Some(name.clone())
+        match std_uniform_by_id(id) {
+            .Some(spec) => {
+                assert spec.id == id
+                assert spec.name == name
+                assert spec.ty == cat[i].ty
+                assert spec.scope == cat[i].scope
+            },
+            .None => assert false,
+        }
+        i += 1u64
+    }
+    assert std_uniform_by_id(STD_UNIFORM_COUNT) is .None
+    assert std_uniform_by_id(65535u16) is .None
+}
+
+test "uniform catalog types, scopes, and glsl_name" {
+    assert UniformType.Bool.glsl_name() == "bool"
+    assert UniformType.Int.glsl_name() == "int"
+    assert UniformType.Float.glsl_name() == "float"
+    assert UniformType.Vec2.glsl_name() == "vec2"
+    assert UniformType.Vec3.glsl_name() == "vec3"
+    assert UniformType.Vec4.glsl_name() == "vec4"
+    assert UniformType.IVec2.glsl_name() == "ivec2"
+    assert UniformType.IVec3.glsl_name() == "ivec3"
+    assert UniformType.Mat3.glsl_name() == "mat3"
+    assert UniformType.Mat4.glsl_name() == "mat4"
+    assert UniformType.Sampler2D.glsl_name() == "sampler2D"
+    assert UniformType.Sampler2DShadow.glsl_name() == "sampler2DShadow"
+    assert UniformType.Sampler3D.glsl_name() == "sampler3D"
+
+    let cat: [StdUniformSpec; 98] = std_uniform_catalog()
+    let check_spec_view: Option<u16> = lookup_std_uniform("viewWidth")
+    assert check_spec_view is .Some(0u16)
+    assert cat[0u64].ty == .Float && cat[0u64].scope == .PerFrame
+
+    assert lookup_std_uniform("eyeBrightness") is .Some(33u16)
+    assert cat[33u64].ty == .IVec2 && cat[33u64].scope == .PerFrame
+    assert lookup_std_uniform("eyeBrightnessSmooth") is .Some(34u16)
+    assert cat[34u64].ty == .IVec2
+    assert lookup_std_uniform("isEyeInWater") is .Some(36u16)
+    assert cat[36u64].ty == .Int
+    assert lookup_std_uniform("hideGUI") is .Some(41u16)
+    assert cat[41u64].ty == .Bool
+    assert lookup_std_uniform("entityColor") is .Some(52u16)
+    assert cat[52u64].ty == .Vec4 && cat[52u64].scope == .PerPass
+    assert lookup_std_uniform("atlasSize") is .Some(56u16)
+    assert cat[56u64].ty == .IVec2 && cat[56u64].scope == .PerPass
+    assert lookup_std_uniform("gbufferPreviousProjection") is .Some(22u16)
+    assert cat[22u64].ty == .Mat4
+    assert lookup_std_uniform("shadowProjectionInverse") is .Some(26u16)
+    assert cat[26u64].ty == .Mat4
+    assert lookup_std_uniform("hasSkylight") is .Some(69u16)
+    assert cat[69u64].ty == .Bool && cat[69u64].scope == .PerWorld
+    assert lookup_std_uniform("biome_category") is .Some(67u16)
+    assert cat[67u64].ty == .Int && cat[67u64].scope == .PerWorld
+    assert lookup_std_uniform("biome_precipitation") is .Some(68u16)
+    assert cat[68u64].ty == .Int && cat[68u64].scope == .PerWorld
+    assert lookup_std_uniform("shadowtex0") is .Some(89u16)
+    assert cat[89u64].ty == .Sampler2DShadow && cat[89u64].scope == .Sampler
+    assert lookup_std_uniform("shadowtex1") is .Some(90u16)
+    assert cat[90u64].ty == .Sampler2DShadow
+    assert lookup_std_uniform("noisetex") == .Some(STD_UID_NOISETEX)
+    assert lookup_std_uniform("gtexture") == .Some(STD_UID_GTEXTURE)
+    assert lookup_std_uniform("fogMode") is .Some(46u16)
+    assert cat[46u64].scope == .PerPass
+    assert lookup_std_uniform("fogShape") is .Some(50u16)
+    assert cat[50u64].scope == .PerPass
+    assert lookup_std_uniform("alphaTestRef") is .Some(55u16)
+    assert cat[55u64].ty == .Float && cat[55u64].scope == .PerPass
+
+    // Spot check player & world uniforms.
+    let expected_names: [str; 16] = [
+        "aspectRatio", "frameTime", "frameTimeCounter", "frameCounter",
+        "worldTime", "worldDay", "moonPhase", "sunAngle",
+        "shadowAngle", "sunPosition", "moonPosition", "shadowLightPosition",
+        "is_sneaking", "is_sprinting", "currentPlayerHealth", "currentPlayerAir",
+    ]
+    let k: u64 = 0u64
+    while k < expected_names.len() {
+        assert lookup_std_uniform(expected_names[k]) is .Some(_)
+        k += 1u64
+    }
+    let _ = tu_lookup_uniform_zero_alloc()
+}
+
+test "uniform legacy sampler aliases map to canonical ids" {
+    assert lookup_std_uniform("gcolor") == lookup_std_uniform("colortex0")
+    assert lookup_std_uniform("gdepth") == lookup_std_uniform("colortex1")
+    assert lookup_std_uniform("gnormal") == lookup_std_uniform("colortex2")
+    assert lookup_std_uniform("composite") == lookup_std_uniform("colortex3")
+    assert lookup_std_uniform("gaux1") == lookup_std_uniform("colortex4")
+    assert lookup_std_uniform("gaux2") == lookup_std_uniform("colortex5")
+    assert lookup_std_uniform("gaux3") == lookup_std_uniform("colortex6")
+    assert lookup_std_uniform("gaux4") == lookup_std_uniform("colortex7")
+    assert lookup_std_uniform("shadow") == lookup_std_uniform("shadowtex0")
+    assert lookup_std_uniform("watershadow") == lookup_std_uniform("shadowtex0")
+    assert lookup_std_uniform("shadowcolor") == lookup_std_uniform("shadowcolor0")
+    assert lookup_std_uniform("texture") == lookup_std_uniform("gtexture")
+    assert lookup_std_uniform("tex") == lookup_std_uniform("gtexture")
+
+    assert canonical_uniform_name("gcolor") == .Some("colortex0")
+    assert canonical_uniform_name("gaux1") == .Some("colortex4")
+    assert canonical_uniform_name("gaux4") == .Some("colortex7")
+    assert canonical_uniform_name("shadow") == .Some("shadowtex0")
+    assert canonical_uniform_name("shadowcolor") == .Some("shadowcolor0")
+    assert canonical_uniform_name("texture") == .Some("gtexture")
+
+    // Unknown and out-of-range names.
+    assert lookup_std_uniform("") is .None
+    assert lookup_std_uniform("colortex16") is .None
+    assert lookup_std_uniform("colortex-1") is .None
+    assert lookup_std_uniform("depthtex3") is .None
+    assert lookup_std_uniform("gaux0") is .None
+    assert lookup_std_uniform("gaux5") is .None
+    assert lookup_std_uniform("viewwidth") is .None
+    assert lookup_std_uniform("customSampler") is .None
+    assert canonical_uniform_name("customSampler") is .None
+}
+
+test "profile inheritance chain, overrides, presets, and active matching" {
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str("profile.POTATO = !SHADOWS !BLOOM !VL SHADOW_MAP_RESOLUTION=512 WATER_MODE=0\n")
+    src.push_str("profile.LOW = profile.POTATO SHADOWS SHADOW_MAP_RESOLUTION=1024\n")
+    src.push_str("profile.MEDIUM = profile.LOW BLOOM WATER_MODE=1\n")
+    src.push_str("profile.HIGH = profile.MEDIUM VL SHADOW_MAP_RESOLUTION=2048\n")
+    src.push_str("profile.ULTRA = profile.HIGH SHADOW_MAP_RESOLUTION=4096 WATER_MODE=2 !FAST_CLOUDS\n")
+    let props: ShaderProps = parse_shader_properties(bytes_buf_to_str(src))
+
+    assert classify_profile_preset("POTATO") == .Potato
+    assert classify_profile_preset("low") == .Low
+    assert classify_profile_preset("MEDIUM") == .Medium
+    assert classify_profile_preset("med") == .Medium
+    assert classify_profile_preset("High") == .High
+    assert classify_profile_preset("ULTRA") == .Ultra
+    assert classify_profile_preset("CUSTOM") == .Custom
+    assert classify_profile_preset("") == .Custom
+    assert classify_profile_preset("EXTREME") == .Named
+
+    let ultra: Map<str, str> = match resolve_profile_map(props, "ULTRA") {
+        .Ok(m) => m,
+        .Err(_) => {
+            assert false
+            Map.new<str, str>()
+        },
+    }
+    assert ultra.get_cloned_str("SHADOWS") == .Some("true")
+    assert ultra.get_cloned_str("BLOOM") == .Some("true")
+    assert ultra.get_cloned_str("VL") == .Some("true")
+    assert ultra.get_cloned_str("FAST_CLOUDS") == .Some("false")
+    assert ultra.get_cloned_str("SHADOW_MAP_RESOLUTION") == .Some("4096")
+    assert ultra.get_cloned_str("WATER_MODE") == .Some("2")
+    assert ultra.len() == 6u64
+
+    // Active profile matcher picks ULTRA over HIGH/MEDIUM, and CUSTOM when modified.
+    assert match_active_profile(props, ultra) == "ULTRA"
+    ultra.insert("WATER_MODE", "99")
+    assert match_active_profile(props, ultra) == "CUSTOM"
+    ultra.insert("WATER_MODE", "1")
+    ultra.insert("SHADOW_MAP_RESOLUTION", "2048")
+    assert match_active_profile(props, ultra) == "HIGH"
+    ultra.insert("BLOOM", "false")
+    assert match_active_profile(props, ultra) == "CUSTOM"
+
+    // Implicit CUSTOM resolves to empty map.
+    let cust: Map<str, str> = match resolve_profile_map(props, "CUSTOM") {
+        .Ok(m) => m,
+        .Err(_) => {
+            assert false
+            Map.new<str, str>()
+        },
+    }
+    assert cust.is_empty()
+
+    // Case-insensitive lookup and conversion to OptionOverride.
+    match resolve_profile_checked(props, "medium") {
+        .Ok(rp) => {
+            assert rp.name == "MEDIUM"
+            assert rp.preset == .Medium
+            assert rp.overrides.get_cloned_str("BLOOM") == .Some("true")
+            assert rp.overrides.get_cloned_str("VL") == .Some("false")
+            let ovs: Vec<OptionOverride> = profile_map_to_overrides(rp.overrides)
+            assert ovs.len() == rp.overrides.len()
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "profile cycle detection, diamond DAG, depth limit 16, and malformed tokens" {
+    let cyc_src: std.bytes.Bytes = std.bytes.Bytes.new()
+    cyc_src.push_str("profile.SELF = profile.SELF A\n")
+    cyc_src.push_str("profile.A = profile.b X=1\n")
+    cyc_src.push_str("profile.B = profile.a X=2\n")
+    cyc_src.push_str("profile.BASE = K=1 P\n")
+    cyc_src.push_str("profile.LEFT = profile.BASE K=2\n")
+    cyc_src.push_str("profile.RIGHT = profile.BASE K=3\n")
+    cyc_src.push_str("profile.DIAMOND = profile.LEFT profile.RIGHT\n")
+    cyc_src.push_str("profile.MISS = profile.NOPE\n")
+    cyc_src.push_str("profile.BAD_BANG = !\n")
+    cyc_src.push_str("profile.BAD_PROF = profile.\n")
+    cyc_src.push_str("profile.BAD_EQ1 = =val\n")
+    cyc_src.push_str("profile.BAD_EQ2 = KEY=\n")
+    let props: ShaderProps = parse_shader_properties(bytes_buf_to_str(cyc_src))
+
+    assert resolve_profile_map(props, "SELF") is .Err(.Cycle { .. })
+    assert resolve_profile_map(props, "A") is .Err(.Cycle { .. })
+    assert resolve_profile_map(props, "MISSING") is .Err(.NotFound { .. })
+    assert resolve_profile_map(props, "MISS") is .Err(.NotFound { .. })
+    assert resolve_profile_map(props, "BAD_BANG") is .Err(.MalformedToken { .. })
+    assert resolve_profile_map(props, "BAD_PROF") is .Err(.MalformedToken { .. })
+    assert resolve_profile_map(props, "BAD_EQ1") is .Err(.MalformedToken { .. })
+    assert resolve_profile_map(props, "BAD_EQ2") is .Err(.MalformedToken { .. })
+
+    // Diamond inheritance is a DAG, not a cycle; RIGHT wins over LEFT.
+    match resolve_profile_map(props, "DIAMOND") {
+        .Ok(dm) => {
+            assert dm.get_cloned_str("K") == .Some("3")
+            assert dm.get_cloned_str("P") == .Some("true")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Chain of 16 profiles (depths 0..15) succeeds; 17 (depth 16) fails DepthExceeded.
+    let ok_chain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 15u64 {
+        ok_chain.push_str(concat_str_u64("profile.P", i))
+        ok_chain.push_str(concat_str_u64(" = profile.P", i + 1u64))
+        ok_chain.push_byte(10u8)
+        i += 1u64
+    }
+    ok_chain.push_str("profile.P15 = ROOT=16\n")
+    let ok_props: ShaderProps = parse_shader_properties(bytes_buf_to_str(ok_chain))
+    match resolve_profile_map(ok_props, "P0") {
+        .Ok(m) => assert m.get_cloned_str("ROOT") == .Some("16"),
+        .Err(_) => assert false,
+    }
+
+    let deep_chain: std.bytes.Bytes = std.bytes.Bytes.new()
+    i = 0u64
+    while i < 16u64 {
+        deep_chain.push_str(concat_str_u64("profile.P", i))
+        deep_chain.push_str(concat_str_u64(" = profile.P", i + 1u64))
+        deep_chain.push_byte(10u8)
+        i += 1u64
+    }
+    deep_chain.push_str("profile.P16 = ROOT=17\n")
+    let deep_props: ShaderProps = parse_shader_properties(bytes_buf_to_str(deep_chain))
+    assert resolve_profile_map(deep_props, "P0") is .Err(.DepthExceeded { .. })
+}
+
+test "conditional expression evaluator operators, precedence, defined, and errors" {
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("MC_VERSION", "12101")
+    env.insert("BLOOM", "true")
+    env.insert("DISABLED_OPT", "false")
+    env.insert("ZERO_VAL", "0")
+    env.insert("SHADOW_QUALITY", "3")
+    env.insert("EXPOSURE", "1.5")
+    env.insert("HEX_FLAG", "0x10")
+
+    assert eval_prop_expr("true", env) == .Ok(true)
+    assert eval_prop_expr("false", env) == .Ok(false)
+    assert eval_prop_expr("!false", env) == .Ok(true)
+    assert eval_prop_expr("!!BLOOM", env) == .Ok(true)
+    assert eval_prop_expr("MC_VERSION >= 11900 && MC_VERSION < 20000", env) == .Ok(true)
+    assert eval_prop_expr("MC_VERSION <= 12101 && MC_VERSION > 12100", env) == .Ok(true)
+    assert eval_prop_expr("SHADOW_QUALITY == 3 && SHADOW_QUALITY != 2", env) == .Ok(true)
+    assert eval_prop_expr("false && false || true", env) == .Ok(true)
+    assert eval_prop_expr("true || false && false", env) == .Ok(true)
+    assert eval_prop_expr("(true || false) && false", env) == .Ok(false)
+    assert eval_prop_expr("!ZERO_VAL && defined(ZERO_VAL)", env) == .Ok(true)
+    assert eval_prop_expr("defined(BLOOM) && defined BLOOM", env) == .Ok(true)
+    assert eval_prop_expr("!defined(DISABLED_OPT) && !defined(UNKNOWN_SYM)", env) == .Ok(true)
+    assert eval_prop_expr("UNKNOWN_SYM == 0 && DISABLED_OPT == false", env) == .Ok(true)
+    assert eval_prop_expr("HEX_FLAG == 16 && 0xFF == 255", env) == .Ok(true)
+    assert eval_prop_expr("-5 < 0 && -5 == -(5) && +7 == 7", env) == .Ok(true)
+    assert eval_prop_expr("EXPOSURE >= 1.5 && EXPOSURE < 2.0f", env) == .Ok(true)
+    assert eval_prop_expr_i64("SHADOW_QUALITY", env) == .Ok(3i64)
+    assert eval_prop_expr_i64("-42", env) == .Ok(-42i64)
+    assert eval_prop_expr_i64("1 < 2", env) == .Ok(1i64)
+
+    // Errors.
+    assert eval_prop_expr("", env) is .Err(.Empty)
+    assert eval_prop_expr("   \t  ", env) is .Err(.Empty)
+    assert eval_prop_expr("(BLOOM && true", env) is .Err(.UnclosedParen { .. })
+    assert eval_prop_expr("1 2", env) is .Err(.TrailingTokens { .. })
+    assert eval_prop_expr("1 & 2", env) is .Err(.TrailingTokens { .. })
+    assert eval_prop_expr("defined()", env) is .Err(.InvalidDefined { .. })
+    assert eval_prop_expr("defined(123)", env) is .Err(.InvalidDefined { .. })
+    assert eval_prop_expr("999999999999999999999", env) is .Err(.IntOverflow { .. })
+    assert eval_prop_expr("0x", env) is .Err(.UnexpectedToken { .. })
+    assert eval_prop_expr("@", env) is .Err(.UnexpectedChar { .. })
+
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < 70u64 {
+        deep.push_byte('(')
+        i += 1u64
+    }
+    deep.push_byte('1')
+    i = 0u64
+    while i < 70u64 {
+        deep.push_byte(')')
+        i += 1u64
+    }
+    assert eval_prop_expr(bytes_buf_to_str(deep), env) is .Err(.DepthExceeded)
+}
+
+test "properties preprocessor handles #if/#elif/#else/#endif and if.<cond> UI directives" {
+    let src: std.bytes.Bytes = std.bytes.Bytes.new()
+    src.push_str("# Regular comment stays harmless\n")
+    src.push_str("sliders = EXPOSURE\n")
+    src.push_str("if.is_modern = MC_VERSION >= 11900 && defined(BLOOM)\n")
+    src.push_str("if.is_modern.sliders = BLOOM_STRENGTH\n")
+    src.push_str("if.is_modern.screen.LIGHTING = BLOOM_STRENGTH SHADOW_QUALITY\n")
+    src.push_str("#if MC_VERSION >= 12100 // modern pack\n")
+    src.push_str("screen.WATER = WATER_REFLECT WATER_CAUSTICS\n")
+    src.push_str("#elif MC_VERSION >= 11600\n")
+    src.push_str("screen.WATER = WATER_REFLECT\n")
+    src.push_str("#else\n")
+    src.push_str("screen.WATER = WATER_SIMPLE\n")
+    src.push_str("#endif\n")
+    src.push_str("#ifdef BLOOM\n")
+    src.push_str("clouds = fancy\n")
+    src.push_str("#endif\n")
+    src.push_str("#ifndef OLD_GPU\n")
+    src.push_str("separateAo = true\n")
+    src.push_str("#endif\n")
+    let doc: str = bytes_buf_to_str(src)
+
+    let env: Map<str, str> = Map.new<str, str>()
+    env.insert("MC_VERSION", "12101")
+    env.insert("BLOOM", "true")
+    env.insert("OLD_GPU", "false")
+
+    match parse_shader_properties_env(doc, env) {
+        .Ok(props) => {
+            assert props.clouds == .Fancy
+            assert props.separate_ao == .True
+            assert props.sliders.len() == 2u64
+            assert props.sliders[0u64] == "EXPOSURE"
+            assert props.sliders[1u64] == "BLOOM_STRENGTH"
+            assert props.subscreens.len() == 2u64
+            assert props.subscreens[0u64].name == "WATER"
+            assert props.subscreens[0u64].tokens.len() == 2u64
+            assert props.subscreens[1u64].name == "LIGHTING"
+        },
+        .Err(_) => assert false,
+    }
+
+    // Legacy environment selects #elif branch and disables if.is_modern.
+    let old_env: Map<str, str> = Map.new<str, str>()
+    old_env.insert("MC_VERSION", "11605")
+    old_env.insert("OLD_GPU", "true")
+    match parse_shader_properties_env(doc, old_env) {
+        .Ok(props) => {
+            assert props.clouds == .Default
+            assert props.separate_ao == .Default
+            assert props.sliders.len() == 1u64
+            assert props.subscreens.len() == 1u64
+            assert props.subscreens[0u64].tokens.len() == 1u64
+            assert props.subscreens[0u64].tokens[0u64] == "WATER_REFLECT"
+        },
+        .Err(_) => assert false,
+    }
+
+    // Malformed directives.
+    assert preprocess_properties_conditionals("#else\n", env) is .Err(.UnexpectedElse { .. })
+    assert preprocess_properties_conditionals("#elif 1\n", env) is .Err(.UnexpectedElif { .. })
+    assert preprocess_properties_conditionals("#endif\n", env) is .Err(.UnexpectedEndif { .. })
+    assert preprocess_properties_conditionals("#if 1\n", env) is .Err(.UnclosedIf { depth: 1u32 })
+    assert preprocess_properties_conditionals("#if 1\n#else\n#else\n#endif\n", env) is .Err(.UnexpectedElse { .. })
+    assert preprocess_properties_conditionals("#if 1\n#else\n#elif 1\n#endif\n", env) is .Err(.UnexpectedElif { .. })
+    assert preprocess_properties_conditionals("#ifdef\n#endif\n", env) is .Err(.MissingIdent { .. })
+    assert preprocess_properties_conditionals("#if (\n#endif\n", env) is .Err(.Expr { line: 1u32, .. })
+}
+
+test "block/item/entity properties colon and bracket subset matching and O(1) index" {
+    let bsrc: std.bytes.Bytes = std.bytes.Bytes.new()
+    bsrc.push_str("# Water and foliage\n")
+    bsrc.push_str("block.10008 = minecraft:water \\\n")
+    bsrc.push_str("  minecraft:flowing_water\n")
+    bsrc.push_str("block.10004 = minecraft:oak_leaves\n")
+    bsrc.push_str("block.10005 = minecraft:oak_leaves:persistent=false\n")
+    bsrc.push_str("block.10006 = minecraft:oak_leaves:persistent=false:distance=1\n")
+    bsrc.push_str("block.10007 = oak_stairs[waterlogged=true,half=top]\n")
+    bsrc.push_str("block.10009 = birch_leaves:persistent=false\n")
+    bsrc.push_str("block.20001 = minecraft:tall_grass:half=lower\n")
+    bsrc.push_str("block.20002 = minecraft:tall_grass:half=upper\n")
+    bsrc.push_str("block.30001 = minecraft:torch\n")
+    bsrc.push_str("block.30002 = minecraft:torch\n")
+    let doc: str = bytes_buf_to_str(bsrc)
+
+    let tbl: BlockIdTable = parse_block_properties_ext(doc)
+    let idx: FastBlockIdIndex = FastBlockIdIndex.from_table(tbl)
+    assert idx.rule_count() == tbl.len()
+    assert idx.rule_count() == 11u64
+
+    assert idx.lookup("minecraft:water", []) == .Some(10008i32)
+    assert idx.lookup("water", []) == .Some(10008i32)
+    assert idx.lookup("minecraft:flowing_water", []) == .Some(10008i32)
+    assert idx.lookup("minecraft:stone", []) is .None
+
+    // Subset matching & descending specificity.
+    let p_wild: [BlockPropFilter; 2] = [tu_prop("persistent", "true"), tu_prop("distance", "2")]
+    let p_nat: [BlockPropFilter; 2] = [tu_prop("persistent", "false"), tu_prop("distance", "4")]
+    let p_near: [BlockPropFilter; 3] = [
+        tu_prop("persistent", "false"),
+        tu_prop("distance", "1"),
+        tu_prop("waterlogged", "false"),
+    ]
+    assert idx.lookup("minecraft:oak_leaves", p_wild) == .Some(10004i32)
+    assert idx.lookup("minecraft:oak_leaves", p_nat) == .Some(10005i32)
+    assert idx.lookup("minecraft:oak_leaves", p_near) == .Some(10006i32)
+    assert idx.lookup("minecraft:oak_leaves", []) == .Some(10004i32)
+
+    // Matches BlockIdTable.lookup identically on every case.
+    assert tbl.lookup("minecraft:oak_leaves", p_wild) == .Some(10004i32)
+    assert tbl.lookup("minecraft:oak_leaves", p_nat) == .Some(10005i32)
+    assert tbl.lookup("minecraft:oak_leaves", p_near) == .Some(10006i32)
+
+    // Bare block name with colon filter & bracket filter.
+    assert idx.lookup_state_str("minecraft:birch_leaves[persistent=false,distance=3]") == .Some(10009i32)
+    assert idx.lookup_state_str("minecraft:birch_leaves:persistent=true") is .None
+    assert idx.lookup_state_str("minecraft:oak_stairs[half=top,waterlogged=true,facing=north]") == .Some(10007i32)
+    assert idx.lookup_state_str("minecraft:oak_stairs[half=bottom,waterlogged=true]") is .None
+    assert idx.lookup_state_str("minecraft:tall_grass:half=lower") == .Some(20001i32)
+    assert idx.lookup_state_str("minecraft:tall_grass[half=upper]") == .Some(20002i32)
+
+    // Tie broken by first match.
+    assert idx.lookup("minecraft:torch", []) == .Some(30001i32)
+
+    // Zero-alloc lookup check.
+    assert tu_fast_lookup_zero_alloc(idx, p_nat) == 20013i32
+
+    // Flat state LUT for BakedModelChunkMesher.
+    let states: [str; 4] = [
+        "minecraft:air",
+        "minecraft:water",
+        "minecraft:oak_leaves:persistent=false",
+        "minecraft:tall_grass[half=upper]",
+    ]
+    let lut: Vec<i32> = idx.bake_state_lut(states, -1i32)
+    assert lut.len() == 4u64
+    assert lut[0u64] == -1i32
+    assert lut[1u64] == 10008i32
+    assert lut[2u64] == 10005i32
+    assert lut[3u64] == 20002i32
+
+    // item.properties and entity.properties.
+    let items: FastBlockIdIndex = FastBlockIdIndex.from_item_properties("item.1 = minecraft:torch lantern\n")
+    assert items.lookup("minecraft:torch", []) == .Some(1i32)
+    assert items.lookup("minecraft:lantern", []) == .Some(1i32)
+    let ents: FastBlockIdIndex = FastBlockIdIndex.from_entity_properties("entity.500 = minecraft:creeper zombie\n")
+    assert ents.lookup("minecraft:creeper", []) == .Some(500i32)
+    assert ents.lookup("minecraft:zombie", []) == .Some(500i32)
+}
+
+test "FastBlockIdIndex large bucket preserves stable descending specificity" {
+    let tbl: BlockIdTable = BlockIdTable.new()
+    let i: u64 = 0u64
+    while i < 80u64 {
+        let props: Vec<BlockPropFilter> = Vec.new<BlockPropFilter>()
+        if i == 50u64 || i == 70u64 {
+            props.push(tu_prop("lit", "true"))
+        }
+        if i == 65u64 {
+            props.push(tu_prop("lit", "true"))
+            props.push(tu_prop("facing", "north"))
+        }
+        tbl.mappings.push(BlockMapping {
+            block_id: "minecraft:furnace",
+            entity_id: i.to_i32(),
+            properties: move props,
+        })
+        i += 1u64
+    }
+    let idx: FastBlockIdIndex = FastBlockIdIndex.from_table(tbl)
+    assert idx.lookup("minecraft:furnace", []) == .Some(0i32)
+    assert idx.lookup("minecraft:furnace", [tu_prop("lit", "true")]) == .Some(50i32)
+    assert idx.lookup("minecraft:furnace", [tu_prop("lit", "true"), tu_prop("facing", "north")]) == .Some(65i32)
+}
+
+test "custom texture descriptor parser and strict path traversal rejection" {
+    match parse_texture_descriptor("deferred", "myTex", "textures/noise.png") {
+        .Ok(d) => {
+            assert d.stage == "deferred"
+            assert d.sampler == "myTex"
+            assert d.path == "textures/noise.png"
+            assert d.kind == .Image2D
+            assert d.width == 0u32 && d.height == 0u32 && d.depth == 1u32
+            assert d.internal_format == 0u16
+            assert !d.linear_filter && !d.clamp_edge
+        },
+        .Err(_) => assert false,
+    }
+    match parse_texture_descriptor("noise", "noisetex", "textures/blue_noise.png blur clamp") {
+        .Ok(d) => {
+            assert d.linear_filter && d.clamp_edge
+            assert is_known_texture_stage(d.stage)
+        },
+        .Err(_) => assert false,
+    }
+    match parse_texture_descriptor("deferred", "rawNoise", "raw:64:64:RGBA8:textures/noise.raw") {
+        .Ok(d) => {
+            assert d.kind == .Raw2D
+            assert d.width == 64u32 && d.height == 64u32 && d.depth == 1u32
+            assert d.internal_format == FMT_RGBA8
+            assert d.path == "textures/noise.raw"
+        },
+        .Err(_) => assert false,
+    }
+    match parse_texture_descriptor("composite", "volLut", "raw:32:32:32:RGBA16F:textures/lut.bin linear clamp") {
+        .Ok(d) => {
+            assert d.kind == .Raw3D
+            assert d.width == 32u32 && d.height == 32u32 && d.depth == 32u32
+            assert d.internal_format == FMT_RGBA16F
+            assert d.linear_filter && d.clamp_edge
+        },
+        .Err(_) => assert false,
+    }
+    match parse_texture_descriptor("composite", "cloudLut", "textures/cloud.dat TEXTURE_3D R8 16 16 16 RED UNSIGNED_BYTE") {
+        .Ok(d) => {
+            assert d.kind == .Raw3D
+            assert d.width == 16u32 && d.height == 16u32 && d.depth == 16u32
+            assert d.internal_format == FMT_R8
+        },
+        .Err(_) => assert false,
+    }
+    match parse_texture_descriptor("prepare", "curve", "textures/curve.dat TEXTURE_1D R16F 256 RED HALF_FLOAT") {
+        .Ok(d) => {
+            assert d.kind == .Raw1D
+            assert d.width == 256u32 && d.height == 1u32 && d.depth == 1u32
+            assert d.internal_format == FMT_R16F
+        },
+        .Err(_) => assert false,
+    }
+
+    // Reject unsafe paths (traversal, absolute, Windows drive, backslash, colon, dir, reserved).
+    tu_assert_unsafe_path("../secret.png")
+    tu_assert_unsafe_path("textures/../../evil.png")
+    tu_assert_unsafe_path("/etc/passwd")
+    tu_assert_unsafe_path("C:/Windows/win.ini")
+    tu_assert_unsafe_path("C:\\win\\x.png")
+    tu_assert_unsafe_path("textures\\noise.png")
+    tu_assert_unsafe_path("textures//noise.png")
+    tu_assert_unsafe_path("./textures/noise.png")
+    tu_assert_unsafe_path("textures/")
+    tu_assert_unsafe_path("CON.png")
+    tu_assert_unsafe_path("file.png:ads")
+    tu_assert_unsafe_path("..")
+    tu_assert_unsafe_path("raw:64:64:RGBA8:../evil.raw")
+    tu_assert_unsafe_path("raw:64:64:RGBA8:/abs.raw")
+    tu_assert_unsafe_path("raw:64:64:RGBA8:C:/evil.raw")
+    tu_assert_unsafe_path("raw:32:32:32:RGBA8:a/../b.raw")
+
+    // Invalid specs, formats, dimensions, targets, and identifiers.
+    assert parse_texture_descriptor("deferred", "x", "") is .Err(.EmptySpec)
+    assert parse_texture_descriptor("deferred", "x", "raw:64:64:RGBA8:") is .Err(.InvalidRawSpec { .. })
+    assert parse_texture_descriptor("deferred", "x", "raw:64:64:NOPE:textures/a.raw") is .Err(.InvalidFormat { .. })
+    assert parse_texture_descriptor("deferred", "x", "raw:0:64:RGBA8:textures/a.raw") is .Err(.InvalidDimensions { .. })
+    assert parse_texture_descriptor("deferred", "x", "raw:16384:16384:16384:RGBA8:textures/a.raw") is .Err(.InvalidDimensions { .. })
+    assert parse_texture_descriptor("deferred", "x", "textures/a.dat TEXTURE_CUBE RGBA8 16") is .Err(.InvalidTarget { .. })
+    assert parse_texture_descriptor("", "x", "textures/a.png") is .Err(.InvalidStage { .. })
+    assert parse_texture_descriptor("deferred", "1bad", "textures/a.png") is .Err(.InvalidSampler { .. })
+}
+
+test "BSL/Complementary-styled shaders.properties and block.properties end-to-end" {
+    let sp: std.bytes.Bytes = std.bytes.Bytes.new()
+    sp.push_str("# Clean-room shaderpack properties styled after BSL/Complementary\n")
+    sp.push_str("profile.POTATO = !SHADOWS !VL !BLOOM !AO SHADOW_RES=512 CLOUDS=0\n")
+    sp.push_str("profile.LOW = profile.POTATO SHADOWS SHADOW_RES=1024 CLOUDS=1\n")
+    sp.push_str("profile.MEDIUM = profile.LOW AO BLOOM SHADOW_RES=1536\n")
+    sp.push_str("profile.HIGH = profile.MEDIUM VL SHADOW_RES=2048 CLOUDS=2\n")
+    sp.push_str("profile.ULTRA = profile.HIGH SHADOW_RES=4096 REFLECTION_MODE=2\n")
+    sp.push_str("sliders = EXPOSURE BLOOM_STRENGTH SHADOW_DISTANCE\n")
+    sp.push_str("screen = <profile> [LIGHTING] [ATMOSPHERE] [WATER] <empty>\n")
+    sp.push_str("if.has_iris_fog = MC_VERSION >= 11802 && !defined(COMPAT_MODE)\n")
+    sp.push_str("if.has_iris_fog.screen.ATMOSPHERE = CLOUDS VL BORDER_FOG\n")
+    sp.push_str("#if MC_VERSION >= 11900 && SHADOW_RES >= 2048\n")
+    sp.push_str("texture.deferred.blueNoise = textures/blue_noise.png blur\n")
+    sp.push_str("texture.composite.colorLut = raw:32:32:32:RGBA8:textures/lut32.raw clamp\n")
+    sp.push_str("texture.noise = textures/perlin.png\n")
+    sp.push_str("#endif\n")
+    sp.push_str("clouds = off\n")
+    sp.push_str("separateAo = true\n")
+    let sp_str: str = bytes_buf_to_str(sp)
+
+    // First parse base properties and resolve ULTRA profile.
+    let base_props: ShaderProps = parse_shader_properties(sp_str)
+    let env: Map<str, str> = match resolve_profile_map(base_props, "ULTRA") {
+        .Ok(m) => m,
+        .Err(_) => {
+            assert false
+            Map.new<str, str>()
+        },
+    }
+    env.insert("MC_VERSION", "12101")
+
+    // Re-parse with conditional preprocessing using the resolved ULTRA profile environment.
+    let props: ShaderProps = match parse_shader_properties_env(sp_str, env) {
+        .Ok(p) => p,
+        .Err(_) => {
+            assert false
+            ShaderProps.new()
+        },
+    }
+    assert props.clouds == .Off
+    assert props.separate_ao == .True
+    assert props.subscreens.len() == 1u64
+    assert props.subscreens[0u64].name == "ATMOSPHERE"
+    assert props.subscreens[0u64].tokens.len() == 3u64
+
+    let textures: Vec<CustomTextureDesc> = match parse_custom_textures(props) {
+        .Ok(ts) => ts,
+        .Err(_) => {
+            assert false
+            Vec.new<CustomTextureDesc>()
+        },
+    }
+    assert textures.len() == 3u64
+    assert textures[0u64].sampler == "blueNoise" && textures[0u64].linear_filter
+    assert textures[1u64].sampler == "colorLut" && textures[1u64].kind == .Raw3D && textures[1u64].clamp_edge
+    assert textures[2u64].sampler == "noisetex" && textures[2u64].path == "textures/perlin.png"
+
+    // Direct source parser preserves `texture.noise` and `noisetex` without `parse_shader_properties_env`.
+    match parse_custom_textures_src("texture.noise = textures/perlin.png blur\ntexture.deferred.t = raw:16:16:R8:textures/r.raw\n") {
+        .Ok(direct) => {
+            assert direct.len() == 2u64
+            assert direct[0u64].sampler == "noisetex" && direct[0u64].linear_filter
+            assert direct[1u64].kind == .Raw2D && direct[1u64].internal_format == FMT_R8
+        },
+        .Err(_) => assert false,
+    }
+
+    // Matching block.properties (clean-room BSL/Complementary-style ID groups).
+    let bp: std.bytes.Bytes = std.bytes.Bytes.new()
+    bp.push_str("block.10008 = minecraft:water minecraft:flowing_water\n")
+    bp.push_str("block.10009 = minecraft:lava minecraft:flowing_lava\n")
+    bp.push_str("block.10010 = minecraft:oak_leaves:persistent=false \\\n")
+    bp.push_str("  minecraft:spruce_leaves:persistent=false\n")
+    bp.push_str("block.10011 = minecraft:oak_leaves:persistent=true\n")
+    bp.push_str("block.10024 = minecraft:redstone_lamp:lit=true\n")
+    let bidx: FastBlockIdIndex = FastBlockIdIndex.from_block_properties(bytes_buf_to_str(bp))
+    assert bidx.lookup_state_str("minecraft:water[level=0]") == .Some(10008i32)
+    assert bidx.lookup_state_str("minecraft:spruce_leaves[persistent=false,distance=2]") == .Some(10010i32)
+    assert bidx.lookup_state_str("minecraft:oak_leaves[persistent=true,distance=7]") == .Some(10011i32)
+    assert bidx.lookup_state_str("minecraft:redstone_lamp[lit=true]") == .Some(10024i32)
+    assert bidx.lookup_state_str("minecraft:redstone_lamp[lit=false]") is .None
+}
