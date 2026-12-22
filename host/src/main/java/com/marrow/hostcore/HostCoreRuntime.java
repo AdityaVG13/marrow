@@ -94,6 +94,12 @@ public final class HostCoreRuntime {
     /** Native config key reporting whether draw-scoped G-buffer geometry rendered this frame. */
     public static final String CFG_BLOODSTREAM_GEOM_DRAWN = "bloodstream.geom_drawn";
 
+    /** Native config key toggling vanilla directional block shading bypass ({@code "1"} = disabled). */
+    public static final String CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED = "bloodstream.old_lighting_disabled";
+
+    /** Native config key publishing the retained off-heap {@code MMD2} model pack region descriptor. */
+    public static final String CFG_VESSEL_MMDL2_REGION = "vessel.mmdl2_region";
+
     private static final String FONT_ASCII_REL_PATH = "textures/font/ascii.png";
     private static final String FONT_ASCII_FULL_PATH = "assets/minecraft/" + FONT_ASCII_REL_PATH;
     private static final String FONT_NONLATIN_REL_PATH = "textures/font/nonlatin_european.png";
@@ -195,6 +201,13 @@ public final class HostCoreRuntime {
     private static final int CLOT_PATCH_STRIDE = 28;
     private static final int CLOT_FORMAT_VERSION = 1;
     private static final int CLOT_MAX_BIN_ENTRIES = 1024;
+
+    /** Resolves the full 32-bit interned {@code meta_id} for a host item stack ({@code 0} when null or empty). */
+    @FunctionalInterface
+    public interface HeldStackMetaResolver {
+        /** Returns the interned {@code meta_id} for {@code stack}, or {@code 0} when null or without metadata. */
+        int resolveStackMetaId(Object stack);
+    }
 
     /** Observer receiving validated inventory mutations and host-executed server commands. */
     public interface ServerCommandListener {
@@ -371,12 +384,23 @@ public final class HostCoreRuntime {
     /** EventRecord.mods bit 6 (after EV_MOD_CREATIVE) for committed EV_BLOCK_BREAK. */
     static final int EV_MOD_COMMITTED = 1 << 6;
 
+    private static final Object OLD_LIGHTING_LOCK = new Object();
+    private static int oldLightingDisableOwners;
+
     private final Object eventContextLock = new Object();
     private volatile int clientDimensionId;
     private volatile boolean clientDimensionSet;
     private volatile int serverDimensionId;
     private boolean serverDimensionDispatchActive;
+    private Thread itemActionTargetThread;
     private boolean syncingNativeShaderState;
+    private volatile boolean oldLightingDisabled;
+    private final Object vesselMmdl2Lock = new Object();
+    private OffHeapRegion vesselMmdl2Region;
+    private int vesselMmdl2LastCrc;
+    private int vesselMmdl2LastLen;
+    private boolean vesselMmdl2Published;
+    private volatile boolean[] vesselOpaqueByState;
 
     private volatile long lastHudPollNanos;
     private volatile boolean hudActive;
@@ -409,6 +433,7 @@ public final class HostCoreRuntime {
     private volatile int lastOutFlags;
 
     private volatile WorldEventGate.DefIdResolver blockDefIdResolver;
+    private volatile HeldStackMetaResolver heldStackMetaResolver;
     private volatile PlayerInvSync.ItemMaxStackResolver itemMaxStackResolverOverride;
     private volatile ServerCommandListener serverCommandListener;
     private volatile ClientCommandListener clientCommandListener;
@@ -541,18 +566,35 @@ public final class HostCoreRuntime {
                 ensureServerInitialized();
             }
             if (hookBit != 0L) {
+                boolean carryStackMeta = eventKind == HostAbi.EV_BLOCK_PLACE
+                    || eventKind == HostAbi.EV_BLOCK_INTERACT
+                    || eventKind == HostAbi.EV_BLOCK_BREAK;
+                int stackMetaId = carryStackMeta ? resolveHeldStackMeta(heldStack) : 0;
                 int out;
                 synchronized (eventContextLock) {
                     serverDimensionId = dimId;
                     boolean prevActive = serverDimensionDispatchActive;
                     int prevDim = hostFrame.getInt(HostAbi.HF_DIMENSION_ID);
+                    long prevPos64 = carryStackMeta ? hostFrame.getLong(HostAbi.HF_COMBAT_LOOT_POS64) : 0L;
                     serverDimensionDispatchActive = true;
                     try {
                         hostFrame.putInt(HostAbi.HF_DIMENSION_ID, dimId);
                         hostFrame.putInt(HostAbi.HF_CLICKED_FACE, face);
                         hostFrame.putInt(HostAbi.HF_INTERACT_FLAGS, interactFlags);
+                        if (carryStackMeta) {
+                            hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, blockPos64);
+                            hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, stackMetaId != 0 ? (byte) 1 : (byte) 0);
+                            hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, stackMetaId);
+                            hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, stateMeta & 0x0FFF);
+                        }
                         out = dispatchIfActive(hookBit);
                     } finally {
+                        if (carryStackMeta) {
+                            hostFrame.putByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT, (byte) 0);
+                            hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS, 0);
+                            hostFrame.putInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L, 0);
+                            hostFrame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, prevPos64);
+                        }
                         serverDimensionDispatchActive = prevActive;
                         if (prevActive || !dedicatedServer) {
                             int restoreDim = (!prevActive && clientDimensionSet) ? clientDimensionId : prevDim;
@@ -747,6 +789,36 @@ public final class HostCoreRuntime {
 
     WorldEventGate.DefIdResolver blockDefIdResolver() {
         return this.blockDefIdResolver;
+    }
+
+    /** Sets the optional held-stack 32-bit {@code meta_id} resolver used on block events. */
+    public void setHeldStackMetaResolver(HeldStackMetaResolver resolver) {
+        this.heldStackMetaResolver = resolver;
+    }
+
+    HeldStackMetaResolver heldStackMetaResolver() {
+        return this.heldStackMetaResolver;
+    }
+
+    private int resolveHeldStackMeta(Object heldStack) {
+        if (heldStack == null) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        HeldStackMetaResolver resolver = this.heldStackMetaResolver;
+        if (resolver == null) {
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
+        try {
+            int resolved = resolver.resolveStackMetaId(heldStack);
+            return resolved == ComponentInternBridge.META_ID_INVALID
+                ? ComponentInternBridge.META_ID_EMPTY : resolved;
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            diagRing.warn("HELD_STACK_META_FAIL", "HeldStackMetaResolver failed: " + t);
+            return ComponentInternBridge.META_ID_EMPTY;
+        }
     }
 
     /** Overrides per-item max stack size resolution for {@link PlayerInvSync} command validation. */
@@ -1403,8 +1475,10 @@ public final class HostCoreRuntime {
         String safeVal = value != null ? value : "";
         if (CFG_JEI_CHEAT_MODE.equals(key)) {
             this.jeiCheatEnabled = parseBoolConfig(safeVal);
+        } else if (CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED.equals(key)) {
+            applyOldLightingConfig("1".equals(safeVal));
         }
-        boolean isVessel = key.startsWith(VesselConfigBridge.PREFIX);
+        boolean isVessel = key.startsWith(VesselConfigBridge.PREFIX) && !CFG_VESSEL_MMDL2_REGION.equals(key);
         boolean vesselApplied = isVessel && applyVesselConfigSafely(key, safeVal);
         if (!backend.isBound()) {
             return (isVessel && vesselApplied) ? 0 : -1;
@@ -1419,8 +1493,10 @@ public final class HostCoreRuntime {
     private boolean sendConfig(long flags, String key, String val) {
         if (CFG_JEI_CHEAT_MODE.equals(key)) {
             this.jeiCheatEnabled = parseBoolConfig(val);
+        } else if (CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED.equals(key)) {
+            applyOldLightingConfig("1".equals(val));
         }
-        if (key != null && key.startsWith(VesselConfigBridge.PREFIX)) {
+        if (key != null && key.startsWith(VesselConfigBridge.PREFIX) && !CFG_VESSEL_MMDL2_REGION.equals(key)) {
             applyVesselConfigSafely(key, val);
         }
         int rc = backend.setConfig(flags, key, val);
@@ -1445,6 +1521,51 @@ public final class HostCoreRuntime {
             diagRing.warn("VESSEL_SUITE_CONFIG_FAIL", "VesselSuite.applyConfig failed for key='" + key + "': " + t);
         }
         return VesselConfigBridge.applyConfig(key, value);
+    }
+
+    private void applyOldLightingConfig(boolean disable) {
+        if (shutdownDone && disable) {
+            return;
+        }
+        synchronized (OLD_LIGHTING_LOCK) {
+            if (disable) {
+                if (shutdownDone) {
+                    return;
+                }
+                if (!this.oldLightingDisabled) {
+                    this.oldLightingDisabled = true;
+                    oldLightingDisableOwners++;
+                }
+                BridgeAdapter.setShaderDisableOldLighting(true);
+            } else {
+                if (this.oldLightingDisabled) {
+                    this.oldLightingDisabled = false;
+                    if (oldLightingDisableOwners > 0) {
+                        oldLightingDisableOwners--;
+                    }
+                }
+                if (oldLightingDisableOwners == 0) {
+                    BridgeAdapter.setShaderDisableOldLighting(false);
+                }
+            }
+        }
+    }
+
+    private void clearOldLightingOwnership() {
+        if (!this.oldLightingDisabled) {
+            return;
+        }
+        synchronized (OLD_LIGHTING_LOCK) {
+            if (this.oldLightingDisabled) {
+                this.oldLightingDisabled = false;
+                if (oldLightingDisableOwners > 0) {
+                    oldLightingDisableOwners--;
+                }
+                if (oldLightingDisableOwners == 0) {
+                    BridgeAdapter.setShaderDisableOldLighting(false);
+                }
+            }
+        }
     }
 
     private static boolean parseBoolConfig(String value) {
@@ -3610,6 +3731,350 @@ public final class HostCoreRuntime {
     }
 
     /**
+     * Resolves {@link VesselHudCacheBridge.HudGl#bindAuto} and attaches it to {@code suite}
+     * without clobbering a caller-owned backend, cleanly releasing {@code previousOwned} when
+     * replaced or detached.
+     */
+    static VesselHudCacheBridge.HudGl attachVesselHudGl(
+        int mcVersion,
+        ClassLoader loader,
+        VesselSuite suite,
+        VesselHudCacheBridge.HudGl previousOwned,
+        HostDiagRing diag
+    ) {
+        if (suite == null) {
+            return previousOwned;
+        }
+        VesselHudCacheBridge.HudGl existing = suite.hudGl();
+        if (existing != null && existing != previousOwned) {
+            return previousOwned;
+        }
+        VesselHudCacheBridge.HudGl bound;
+        try {
+            bound = VesselHudCacheBridge.HudGl.bindAuto(mcVersion, loader, diag);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_HUD_GL_BIND_FAIL", "HudGl.bindAuto failed: " + t);
+            }
+            return previousOwned;
+        }
+        if (bound == null) {
+            detachVesselHudGl(suite, previousOwned, diag);
+            return null;
+        }
+        if (bound == previousOwned) {
+            if (suite.hudGl() != bound) {
+                suite.setHudGl(bound);
+            }
+            return bound;
+        }
+        if (previousOwned != null) {
+            detachVesselHudGl(suite, previousOwned, diag);
+        }
+        suite.setHudGl(bound);
+        return bound;
+    }
+
+    /** Detaches {@code owned} from {@code suite} (if currently attached) and releases its GL resources. */
+    static void detachVesselHudGl(
+        VesselSuite suite,
+        VesselHudCacheBridge.HudGl owned,
+        HostDiagRing diag
+    ) {
+        if (owned == null) {
+            return;
+        }
+        boolean wasAttached = false;
+        if (suite != null && suite.hudGl() == owned) {
+            suite.setHudGl(null);
+            wasAttached = true;
+        }
+        try {
+            VesselHudCacheBridge cache = (wasAttached && suite != null) ? suite.hudCacheBridge() : null;
+            if (cache != null) {
+                cache.destroy(owned);
+            } else {
+                owned.releaseResources();
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_HUD_GL_CLOSE_FAIL", "Failed releasing HudGl resources: " + t);
+            }
+        }
+    }
+
+    /**
+     * Resolves {@link VesselImmediateBatcher.StreamingVboFlushSink#bindAuto} and attaches it to
+     * {@code suite} without clobbering a caller-owned sink, closing {@code previousOwned} when
+     * replaced or detached.
+     */
+    static VesselImmediateBatcher.StreamingVboFlushSink attachVesselImmediateBatchSink(
+        ClassLoader loader,
+        VesselSuite suite,
+        VesselImmediateBatcher.StreamingVboFlushSink previousOwned,
+        HostDiagRing diag
+    ) {
+        if (suite == null) {
+            return previousOwned;
+        }
+        VesselImmediateBatcher.BatchFlushSink existing = suite.immediateBatchSink();
+        if (existing != null && existing != previousOwned) {
+            return previousOwned;
+        }
+        VesselImmediateBatcher.StreamingVboFlushSink bound;
+        try {
+            bound = VesselImmediateBatcher.StreamingVboFlushSink.bindAuto(
+                loader,
+                VesselImmediateBatcher.StreamingVboFlushSink.DEFAULT_RING_CAPACITY_BYTES,
+                VesselImmediateBatcher.StreamingVboFlushSink.GL_TRIANGLES,
+                null,
+                diag
+            );
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_BATCH_SINK_BIND_FAIL", "StreamingVboFlushSink.bindAuto failed: " + t);
+            }
+            return previousOwned;
+        }
+        if (bound == null) {
+            detachVesselImmediateBatchSink(suite, previousOwned, diag);
+            return null;
+        }
+        if (bound == previousOwned) {
+            if (suite.immediateBatchSink() != bound) {
+                suite.setImmediateBatchSink(bound);
+            }
+            return bound;
+        }
+        suite.setImmediateBatchSink(bound);
+        if (previousOwned != null) {
+            closeVesselImmediateBatchSinkSafely(previousOwned, diag);
+        }
+        return bound;
+    }
+
+    /** Detaches {@code owned} from {@code suite} (if currently attached) and closes its GL buffers. */
+    static void detachVesselImmediateBatchSink(
+        VesselSuite suite,
+        VesselImmediateBatcher.StreamingVboFlushSink owned,
+        HostDiagRing diag
+    ) {
+        if (owned == null) {
+            return;
+        }
+        if (suite != null && suite.immediateBatchSink() == owned) {
+            suite.setImmediateBatchSink(null);
+        }
+        closeVesselImmediateBatchSinkSafely(owned, diag);
+    }
+
+    private static void closeVesselImmediateBatchSinkSafely(
+        VesselImmediateBatcher.StreamingVboFlushSink sink,
+        HostDiagRing diag
+    ) {
+        try {
+            sink.close();
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("VESSEL_BATCH_SINK_CLOSE_FAIL", "StreamingVboFlushSink.close failed: " + t);
+            }
+        }
+    }
+
+    /**
+     * Exports baked block-state models into a retained aligned {@link OffHeapRegion} when
+     * {@link VesselSuite} is initialized and {@code sym} satisfies all required reflective
+     * bindings, then publishes {@code addr:len:crc32} under {@value #CFG_VESSEL_MMDL2_REGION}.
+     * Fails closed when inactive, unbound, or missing symbols.
+     */
+    boolean exportAndPublishVesselMmdl2(
+        int targetMcVersion,
+        SymbolTable sym,
+        ClassLoader loader,
+        Object modelManager,
+        HostDiagRing diag
+    ) {
+        if (shutdownDone || dedicatedServer || !initialized || sym == null) {
+            return false;
+        }
+        NativeBackend b = this.backend;
+        if (b == null || !b.isBound()) {
+            return false;
+        }
+        VesselSuite suite = VesselSuite.getInstance();
+        if (suite == null || !suite.isInitialized()) {
+            return false;
+        }
+        HostDiagRing log = diag != null ? diag : this.diagRing;
+        synchronized (vesselMmdl2Lock) {
+            if (shutdownDone || !initialized || !b.isBound()) {
+                return false;
+            }
+            try {
+                VesselMmdl2Exporter.ReflectiveModelExportSource src =
+                    VesselMmdl2Exporter.ReflectiveModelExportSource.createIfReady(
+                        targetMcVersion, sym, loader, modelManager, Collections.emptyList(), log
+                    );
+                if (src == null || !src.hasRequiredBindings() || src.stateCount() <= 0) {
+                    return false;
+                }
+                VesselMmdl2Exporter.ExportResult res = suite.exportMmdl2(src, true);
+                if (res == null || res.stats().stateCount() <= 0 || res.byteLength() <= 0) {
+                    return false;
+                }
+                boolean trustOpacity = hasOpacitySymbol(targetMcVersion, sym);
+                boolean[] opaque = trustOpacity ? extractOpaqueByState(res) : null;
+                int len = res.byteLength();
+                int crc = res.crc32();
+                if (vesselMmdl2Published
+                    && vesselMmdl2Region != null
+                    && vesselMmdl2LastLen == len
+                    && vesselMmdl2LastCrc == crc) {
+                    this.vesselOpaqueByState = opaque;
+                    return true;
+                }
+                OffHeapRegion region = vesselMmdl2Region;
+                if (region != null && region.address() != 0L && region.byteSize() >= len) {
+                    res.writeTo(region, 0L);
+                } else {
+                    OffHeapRegion prev = region;
+                    OffHeapRegion allocated = res.toOffHeap(b);
+                    if (allocated == null || allocated.address() == 0L || allocated.byteSize() < len) {
+                        if (allocated != null && allocated != prev) {
+                            retireMmdl2Region(allocated, log);
+                        }
+                        if (log != null) {
+                            log.warn("MMDL2_REGION_ALLOC_FAIL", "Failed allocating off-heap MMD2 region len=" + len);
+                        }
+                        return false;
+                    }
+                    region = allocated;
+                    vesselMmdl2Region = region;
+                    retireMmdl2Region(prev, log);
+                }
+                b.releaseFence();
+                String descriptor = region.address() + ":" + len + ":" + Integer.toUnsignedLong(crc);
+                int rc = setConfig(0L, CFG_VESSEL_MMDL2_REGION, descriptor);
+                if (rc < 0) {
+                    return false;
+                }
+                vesselMmdl2LastLen = len;
+                vesselMmdl2LastCrc = crc;
+                vesselMmdl2Published = true;
+                this.vesselOpaqueByState = opaque;
+                return true;
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                if (log != null) {
+                    log.warn("MMDL2_PUBLISH_FAIL", "Failed exporting/publishing MMD2 region: " + t);
+                }
+                return false;
+            }
+        }
+    }
+
+    /** Retires the retained {@code MMD2} region and optionally clears {@value #CFG_VESSEL_MMDL2_REGION}. */
+    void clearVesselMmdl2Region(boolean clearNativeConfig) {
+        synchronized (vesselMmdl2Lock) {
+            OffHeapRegion prev = vesselMmdl2Region;
+            vesselMmdl2Region = null;
+            boolean wasPublished = vesselMmdl2Published;
+            vesselMmdl2Published = false;
+            vesselMmdl2LastLen = 0;
+            vesselMmdl2LastCrc = 0;
+            this.vesselOpaqueByState = null;
+            retireMmdl2Region(prev, this.diagRing);
+            if (clearNativeConfig && wasPublished && backend != null && backend.isBound()) {
+                try {
+                    backend.setConfig(0L, CFG_VESSEL_MMDL2_REGION, "");
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    diagRing.warn("MMDL2_CLEAR_CONFIG_FAIL", "Failed clearing " + CFG_VESSEL_MMDL2_REGION + ": " + t);
+                }
+            }
+        }
+    }
+
+    OffHeapRegion vesselMmdl2RegionForTest() {
+        synchronized (vesselMmdl2Lock) {
+            return vesselMmdl2Region;
+        }
+    }
+
+    boolean[] vesselOpaqueByState() {
+        return this.vesselOpaqueByState;
+    }
+
+    private static boolean hasOpacitySymbol(int targetMcVersion, SymbolTable sym) {
+        if (sym == null) {
+            return false;
+        }
+        if (targetMcVersion == HostAbi.MC_1_7_10) {
+            return sym.findMethod("net/minecraft/block/Block", "isOpaqueCube", "()Z") != null;
+        }
+        return sym.findMethod("net/minecraft/world/level/block/state/BlockBehaviour$BlockStateBase", "canOcclude", "()Z") != null
+            || sym.findMethod("net/minecraft/world/level/block/state/BlockState", "canOcclude", "()Z") != null;
+    }
+
+    private static boolean[] extractOpaqueByState(VesselMmdl2Exporter.ExportResult res) {
+        int states = res.stats().stateCount();
+        if (states <= 0) {
+            return null;
+        }
+        byte[] raw = res.bytes();
+        int statesOff = VesselMmdl2Exporter.HEADER_BYTES;
+        int stride = VesselMmdl2Exporter.STATE_ENTRY_BYTES;
+        if (raw.length < statesOff + (long) states * stride) {
+            return null;
+        }
+        boolean[] out = new boolean[states];
+        for (int i = 0; i < states; i++) {
+            int flags = raw[statesOff + i * stride + 7] & 0xFF;
+            out[i] = (flags & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL) != 0;
+        }
+        return out;
+    }
+
+    private static void retireMmdl2Region(OffHeapRegion region, HostDiagRing diag) {
+        if (region == null) {
+            return;
+        }
+        try {
+            VesselMmdl2Exporter.clearReloadGuard(region);
+            long sz = region.byteSize();
+            if (sz > 0L) {
+                region.fillZero(0L, Math.min(sz, VesselMmdl2Exporter.HEADER_BYTES));
+            }
+            if (region instanceof AutoCloseable) {
+                ((AutoCloseable) region).close();
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            if (diag != null) {
+                diag.warn("MMDL2_REGION_RETIRE_FAIL", "Failed retiring MMD2 off-heap region: " + t);
+            }
+        }
+    }
+
+    /**
      * Registers {@link VesselRuntime} renderer-cache member names resolved strictly from {@code sym}
      * (never using hardcoded obfuscated literals). Returns {@code true} when at least one non-null
      * symbol override was resolved and registered.
@@ -3669,6 +4134,11 @@ public final class HostCoreRuntime {
         }
         shutdownDone = true;
         disableGbufferBridgeLocked(true, true);
+        clearOldLightingOwnership();
+        clearVesselMmdl2Region(true);
+        synchronized (eventContextLock) {
+            this.itemActionTargetThread = null;
+        }
         if (this.nativeShaderBridge != null) {
             this.nativeShaderBridge.reset();
             this.nativeShaderBridge = null;
@@ -3797,6 +4267,22 @@ public final class HostCoreRuntime {
 
     /** Dispatches one hook bit directly if the runtime is initialized. */
     public int dispatch(long hookBit) {
+        if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+            synchronized (eventContextLock) {
+                OffHeapRegion frame = this.hostFrame;
+                boolean prepared = (this.itemActionTargetThread == Thread.currentThread());
+                if (prepared) {
+                    this.itemActionTargetThread = null;
+                } else if (frame != null) {
+                    clearUntargetedItemActionMailboxLocked(frame);
+                }
+                return dispatchCore(hookBit);
+            }
+        }
+        return dispatchCore(hookBit);
+    }
+
+    private int dispatchCore(long hookBit) {
         if (!initialized) {
             return 0;
         }
@@ -3825,7 +4311,17 @@ public final class HostCoreRuntime {
                 ensureServerInitialized();
             }
         }
-        return (activeHooksMask & hookBit) == 0L ? 0 : dispatch(hookBit);
+        if ((activeHooksMask & hookBit) == 0L) {
+            if (hookBit == HostAbi.HOOK_ITEM_ACTION) {
+                synchronized (eventContextLock) {
+                    if (this.itemActionTargetThread == Thread.currentThread()) {
+                        this.itemActionTargetThread = null;
+                    }
+                }
+            }
+            return 0;
+        }
+        return dispatch(hookBit);
     }
 
     /**
@@ -3965,19 +4461,36 @@ public final class HostCoreRuntime {
             if (frame == null) {
                 return;
             }
-            if (actorId != 0L) {
-                frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, actorId);
-            }
-            if (itemHash != 0L) {
-                frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, itemHash);
-            }
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, actorId);
+            frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, itemHash);
             frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, pos64);
             frame.putInt(HostAbi.HF_CLICKED_FACE, clampedFace);
             frame.putInt(HostAbi.HF_INTERACT_FLAGS, clampedFlags);
             frame.putLong(HostAbi.HF_HELD_STACK, itemHash);
             frame.putInt(HostAbi.HF_HELD_STACK + 8L, Math.max(0, count));
             frame.putInt(HostAbi.HF_HELD_STACK + 12L, metaId);
+            this.itemActionTargetThread = Thread.currentThread();
         }
+    }
+
+    /**
+     * Publishes an untargeted item-action snapshot into {@code HostFrame} right before
+     * {@link HostAbi#HOOK_ITEM_ACTION}, overwriting actor/hash (including {@code 0L}) and clearing
+     * stale block-hit fields ({@code pos64}, {@code clickedFace}, {@code interactFlags}).
+     */
+    void writeUntargetedItemAction(long actorId, long itemHash, int count, int metaId) {
+        writeUseOnTarget(actorId, itemHash, 0L, -1, 0, count, metaId);
+    }
+
+    private static void clearUntargetedItemActionMailboxLocked(OffHeapRegion frame) {
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_ACTOR, 0L);
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_HASH, 0L);
+        frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, 0L);
+        frame.putInt(HostAbi.HF_CLICKED_FACE, -1);
+        frame.putInt(HostAbi.HF_INTERACT_FLAGS, 0);
+        frame.putLong(HostAbi.HF_HELD_STACK, 0L);
+        frame.putInt(HostAbi.HF_HELD_STACK + 8L, 0);
+        frame.putInt(HostAbi.HF_HELD_STACK + 12L, ComponentInternBridge.META_ID_EMPTY);
     }
 
     /** Returns the largest byte prefix length {@code <= maxLen} ending on a complete UTF-8 codepoint boundary. */
@@ -5392,6 +5905,7 @@ public final class HostCoreRuntime {
                 this.pendingShaderDisableResetGl = this.pendingShaderDisableResetGl || resetGl;
                 this.pendingShaderDisableClearFrame = this.pendingShaderDisableClearFrame || clearFrame;
                 BridgeAdapter.setSuppressVanillaClouds(false);
+                clearOldLightingOwnership();
                 syncGbufferBridgeListener(false);
                 return;
             }
@@ -5429,6 +5943,7 @@ public final class HostCoreRuntime {
             hostFrame.putInt(HostAbi.HF_DEPTHTEX1, 0);
         }
         BridgeAdapter.setSuppressVanillaClouds(false);
+        clearOldLightingOwnership();
         syncGbufferBridgeListener(false);
         Runnable disableListener = this.shaderDisableListener;
         if (disableListener != null) {
@@ -5483,7 +5998,7 @@ public final class HostCoreRuntime {
     }
 
     private static boolean isKnownCommandOpcode(int opcode) {
-        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_SYNTH_MOUSE;
+        return opcode >= HostAbi.CMD_SET_BLOCK && opcode <= HostAbi.CMD_CHUNK_FORCE;
     }
 
     /** Encodes one 8-byte {@code CmdHeader} followed by its raw payload bytes for {@link DualSpscRing}. */
@@ -7600,6 +8115,12 @@ public final class HostCoreRuntime {
         static void setSuppressVanillaClouds(boolean suppress) {
             if (MarrowBridge.suppressVanillaClouds != suppress) {
                 MarrowBridge.suppressVanillaClouds = suppress;
+            }
+        }
+
+        static void setShaderDisableOldLighting(boolean disable) {
+            if (MarrowBridge.isShaderDisableOldLighting() != disable) {
+                MarrowBridge.setShaderDisableOldLighting(disable);
             }
         }
 

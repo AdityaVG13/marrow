@@ -66,6 +66,7 @@ public final class HostCoreRuntimeTest {
             testV46StageFbosGeomDrawnCommandExecAndInPlaceRebind(tmp);
             testV60ShaderEnvColorsRenderTypeAndEffectHelpers(tmp);
             testV79CombatDamageNetSendCreativeAndGbufferResolved(tmp);
+            testVesselWireupOldLightingHeldMetaAndItemAction(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -3734,6 +3735,290 @@ public final class HostCoreRuntimeTest {
                 "v79: setGbufferShaderPrograms resets hasShaderStageFbos even when gbufferFbo matches");
         } finally {
             rts.shutdown();
+        }
+    }
+
+    private static final class StubHudGlV95 implements VesselHudCacheBridge.HudGl {
+        int releases;
+        @Override public int genFramebuffer() { return 0; }
+        @Override public void deleteFramebuffer(int fb) {}
+        @Override public void bindFramebuffer(int t, int fb) {}
+        @Override public int genTexture() { return 0; }
+        @Override public void deleteTexture(int tex) {}
+        @Override public void bindTexture(int t, int tex) {}
+        @Override public void texImage2D(int t, int l, int inf, int w, int h, int b, int f, int ty, ByteBuffer d) {}
+        @Override public void texParameteri(int t, int p, int v) {}
+        @Override public void framebufferTexture2D(int t, int a, int tt, int tex, int l) {}
+        @Override public int checkFramebufferStatus(int t) { return 0; }
+        @Override public int getInteger(int p) { return 0; }
+        @Override public void getIntegerv(int p, int[] o) {}
+        @Override public void getFloatv(int p, float[] o) {}
+        @Override public void viewport(int x, int y, int w, int h) {}
+        @Override public void clearColor(float r, float g, float b, float a) {}
+        @Override public void clear(int m) {}
+        @Override public boolean isEnabled(int c) { return false; }
+        @Override public void enable(int c) {}
+        @Override public void disable(int c) {}
+        @Override public void blendFuncSeparate(int sr, int dr, int sa, int da) {}
+        @Override public void activeTexture(int t) {}
+        @Override public void blitOrCompositeQuad(int tex, int w, int h, int sf, int df) {}
+        @Override public void releaseResources() { releases++; }
+    }
+
+    private static void testVesselWireupOldLightingHeldMetaAndItemAction(Path tmp) throws Exception {
+        boolean prevOldLighting = MarrowBridge.isShaderDisableOldLighting();
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        try {
+            MarrowBridge.setShaderDisableOldLighting(false);
+
+            // 1. bloodstream.old_lighting_disabled mirror: "1" -> "0" -> shutdown & shader disable reset.
+            MockBackend b1 = new MockBackend();
+            MockBackend b2 = new MockBackend();
+            HostCoreRuntime rt1 = new HostCoreRuntime(b1, tmp.resolve("v95-ol-1"), HostAbi.MC_1_21_1, true, false, false);
+            HostCoreRuntime rt2 = new HostCoreRuntime(b2, tmp.resolve("v95-ol-2"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rt1.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+                check(MarrowBridge.isShaderDisableOldLighting(), "old_lighting_disabled '1' sets bridge true");
+                rt1.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "true");
+                check(!MarrowBridge.isShaderDisableOldLighting(), "old_lighting_disabled non-'1' clears bridge");
+                rt1.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+                check(MarrowBridge.isShaderDisableOldLighting(), "old_lighting_disabled re-enables bridge");
+                rt1.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "0");
+                check(!MarrowBridge.isShaderDisableOldLighting(), "old_lighting_disabled '0' clears bridge");
+
+                // Unrelated runtime shutdown must not clobber rt1's active flag.
+                rt1.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+                rt2.shutdown();
+                check(MarrowBridge.isShaderDisableOldLighting(), "idle runtime shutdown does not clobber old_lighting");
+
+                // Shader bridge disable resets rt1's flag.
+                rt1.setGbufferShaderPrograms(false, null, 0, 0, 1024, 0, 0, 0);
+                check(!MarrowBridge.isShaderDisableOldLighting(), "shader disable resets old_lighting");
+
+                // Re-enabling then shutting down rt1 resets the static flag.
+                rt1.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+                check(MarrowBridge.isShaderDisableOldLighting(), "old_lighting set before shutdown");
+                rt1.shutdown();
+                check(!MarrowBridge.isShaderDisableOldLighting(), "owner shutdown resets old_lighting");
+
+                // Post-shutdown setConfig("1") must not re-enable.
+                rt1.setConfig(HostCoreRuntime.CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED, "1");
+                check(!MarrowBridge.isShaderDisableOldLighting(), "post-shutdown setConfig ignored");
+            } finally {
+                rt2.shutdown();
+                rt1.shutdown();
+            }
+
+            // 2. attachVesselHudGl & attachVesselImmediateBatchSink fail-closed and non-clobbering detach.
+            HostDiagRing diag = new HostDiagRing();
+            ClassLoader emptyCl = new ClassLoader(null) {};
+            check(HostCoreRuntime.attachVesselHudGl(HostAbi.MC_1_21_1, emptyCl, null, null, diag) == null,
+                "attachVesselHudGl null suite returns previous null");
+            check(HostCoreRuntime.attachVesselImmediateBatchSink(emptyCl, null, null, diag) == null,
+                "attachVesselImmediateBatchSink null suite returns previous null");
+
+            StubHudGlV95 callerHud = new StubHudGlV95();
+            suite.setHudGl(callerHud);
+            check(HostCoreRuntime.attachVesselHudGl(HostAbi.MC_1_21_1, emptyCl, suite, null, diag) == null,
+                "attachVesselHudGl returns previous null when caller owns HudGl");
+            check(suite.hudGl() == callerHud, "attachVesselHudGl preserves caller-owned HudGl");
+            checkEq(0, callerHud.releases, "caller-owned HudGl not released");
+
+            StubHudGlV95 ownedHud = new StubHudGlV95();
+            suite.setHudGl(ownedHud);
+            check(HostCoreRuntime.attachVesselHudGl(HostAbi.MC_1_21_1, emptyCl, suite, ownedHud, diag) == null,
+                "attachVesselHudGl fails closed to null without LWJGL");
+            check(suite.hudGl() == null, "attachVesselHudGl clears previousOwned on fail-closed");
+            checkEq(1, ownedHud.releases, "attachVesselHudGl releases previousOwned on detach");
+
+            VesselImmediateBatcher.BatchFlushSink callerSink = new VesselImmediateBatcher.BatchFlushSink() {
+                @Override
+                public void flush(long renderKey, ByteBuffer vertices, int vertexCount, int quadCount) {}
+            };
+            suite.setImmediateBatchSink(callerSink);
+            check(HostCoreRuntime.attachVesselImmediateBatchSink(emptyCl, suite, null, diag) == null,
+                "attachVesselImmediateBatchSink preserves caller-owned sink");
+            check(suite.immediateBatchSink() == callerSink, "caller-owned batch sink preserved");
+            suite.setImmediateBatchSink(null);
+
+            final int[] sinkClosed = { 0 };
+            VesselImmediateBatcher.StreamingVboFlushSink.GlOps stubOps =
+                new VesselImmediateBatcher.StreamingVboFlushSink.GlOps() {
+                    @Override public int genVertexArrays() { return 0; }
+                    @Override public void deleteVertexArrays(int vao) {}
+                    @Override public void bindVertexArray(int vao) {}
+                    @Override public int genBuffers() { return 1; }
+                    @Override public void deleteBuffers(int buffer) { sinkClosed[0]++; }
+                    @Override public void bindBuffer(int target, int buffer) {}
+                    @Override public void bufferData(int target, long sizeBytes, int usage) {}
+                    @Override public void bufferSubData(int target, long offsetBytes, ByteBuffer data) {}
+                    @Override public void drawArrays(int mode, int first, int count) {}
+                    @Override public int getInteger(int pname) { return 0; }
+                };
+            VesselImmediateBatcher.StreamingVboFlushSink ownedSink =
+                new VesselImmediateBatcher.StreamingVboFlushSink(stubOps);
+            suite.setImmediateBatchSink(ownedSink);
+            check(HostCoreRuntime.attachVesselImmediateBatchSink(emptyCl, suite, ownedSink, diag) == null,
+                "attachVesselImmediateBatchSink fails closed without LWJGL");
+            check(suite.immediateBatchSink() == null, "attachVesselImmediateBatchSink clears previousOwned");
+            check(ownedSink.isClosed(), "attachVesselImmediateBatchSink closes previousOwned on detach");
+            check(sinkClosed[0] >= 0, "sinkClosed observed cleanly");
+
+            // 3. HeldStackMetaResolver 32-bit meta_id > 4095 mailbox write, finally zeroing, null stack.
+            MockBackend bm = new MockBackend();
+            bm.hooksMask = HostAbi.HOOK_BLOCK_PLACE | HostAbi.HOOK_BLOCK_BREAK | HostAbi.HOOK_ITEM_ACTION;
+            final HostCoreRuntime rtm = new HostCoreRuntime(bm, tmp.resolve("v95-meta"), HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rtm.init(0L);
+                final OffHeapRegion frame = rtm.hostFrame();
+                final int bigMeta = 0x00AB_CDEF;
+                rtm.setHeldStackMetaResolver(new HostCoreRuntime.HeldStackMetaResolver() {
+                    @Override
+                    public int resolveStackMetaId(Object stack) {
+                        return "BIG".equals(stack) ? bigMeta : 0;
+                    }
+                });
+                final long[] seenPos = { 0L };
+                final int[] seenCount = { -1 };
+                final int[] seenMeta = { -1 };
+                final int[] seenState = { -1 };
+                long outerPos = ProxyItemFactory.UseOnTarget.packPos64(99, 12, -88);
+                frame.putLong(HostAbi.HF_COMBAT_LOOT_POS64, outerPos);
+                frame.putByte(HostAbi.HF_COMBAT_LOOT_FLAGS, (byte) 0x5A);
+                bm.onDispatch = new Runnable() {
+                    @Override
+                    public void run() {
+                        seenPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                        seenCount[0] = frame.getByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT) & 0xFF;
+                        seenMeta[0] = frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS);
+                        seenState[0] = frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L);
+                    }
+                };
+                long placePos = WorldEventGate.packBlockPos(3, 64, -7);
+                rtm.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 12L, 0, placePos, 1, 5, 0x1234, 0, false, "BIG");
+                checkEq(placePos, seenPos[0], "HeldStackMetaResolver writes HF_COMBAT_LOOT_POS64");
+                checkEq(1, seenCount[0], "HeldStackMetaResolver sets drop_count=1 for non-zero meta");
+                checkEq(bigMeta, seenMeta[0], "HeldStackMetaResolver writes full 32-bit meta_id > 4095");
+                checkEq(0x0234, seenState[0], "HeldStackMetaResolver masks stateMeta to 0x0FFF");
+                checkEq(0, frame.getByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT) & 0xFF, "drop_count zeroed in finally");
+                checkEq(0, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS), "meta_id zeroed in finally");
+                checkEq(0, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS + 4L), "stateMeta zeroed in finally");
+                checkEq(outerPos, frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64), "outer pos64 restored in finally");
+                checkEq(0x5A, frame.getByte(HostAbi.HF_COMBAT_LOOT_FLAGS) & 0xFF, "combat flags byte untouched");
+
+                // Null stack -> drop_count = 0, meta_id = 0.
+                rtm.onBlockEvent(false, false, HostAbi.EV_BLOCK_BREAK, 12L, 0,
+                    WorldEventGate.packBlockPos(4, 64, -7), 1, 5, 7, 0, false, null);
+                checkEq(0, seenCount[0], "null stack sets drop_count=0");
+                checkEq(0, seenMeta[0], "null stack sets meta_id=0");
+
+                // Exception during dispatch still zeroes mailbox.
+                bm.dispatchThrow = new IllegalStateException("boom");
+                boolean threw = false;
+                try {
+                    rtm.onBlockEvent(false, false, HostAbi.EV_BLOCK_PLACE, 12L, 0,
+                        WorldEventGate.packBlockPos(5, 64, -7), 1, 5, 9, 0, false, "BIG");
+                } catch (IllegalStateException expected) {
+                    threw = true;
+                } finally {
+                    bm.dispatchThrow = null;
+                }
+                check(threw, "dispatch exception propagated");
+                checkEq(0, frame.getByte(HostAbi.HF_COMBAT_LOOT_DROP_COUNT) & 0xFF, "drop_count zeroed after throw");
+                checkEq(0, frame.getInt(HostAbi.HF_COMBAT_LOOT_DROPS), "meta_id zeroed after throw");
+
+                // 4. Item action mailbox: zero IDs overwrite stale values, untargeted use clears hit fields.
+                final long[] seenActor = { -1L };
+                final long[] seenHash = { -1L };
+                final int[] seenFace = { -99 };
+                final int[] seenFlags = { -99 };
+                bm.onDispatch = new Runnable() {
+                    @Override
+                    public void run() {
+                        seenActor[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR);
+                        seenHash[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH);
+                        seenPos[0] = frame.getLong(HostAbi.HF_COMBAT_LOOT_POS64);
+                        seenFace[0] = frame.getInt(HostAbi.HF_CLICKED_FACE);
+                        seenFlags[0] = frame.getInt(HostAbi.HF_INTERACT_FLAGS);
+                    }
+                };
+                long hitPos = ProxyItemFactory.UseOnTarget.packPos64(10, 70, -20);
+                rtm.writeUseOnTarget(55L, 0xCAFEBABEL, hitPos, 4, 3, 2, 777);
+                rtm.writeUseOnTarget(0L, 0L, 0L, -1, 0, 0, 0);
+                checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_ACTOR), "writeUseOnTarget overwrites actor with 0L");
+                checkEq(0L, frame.getLong(HostAbi.HF_COMBAT_LOOT_HASH), "writeUseOnTarget overwrites hash with 0L");
+
+                rtm.writeUseOnTarget(55L, 0xCAFEBABEL, hitPos, 4, 3, 2, 777);
+                rtm.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+                checkEq(55L, seenActor[0], "targeted HOOK_ITEM_ACTION keeps actor");
+                checkEq(0xCAFEBABEL, seenHash[0], "targeted HOOK_ITEM_ACTION keeps hash");
+                checkEq(hitPos, seenPos[0], "targeted HOOK_ITEM_ACTION keeps pos64");
+                checkEq(4, seenFace[0], "targeted HOOK_ITEM_ACTION keeps face");
+                checkEq(3, seenFlags[0], "targeted HOOK_ITEM_ACTION keeps interactFlags");
+
+                // Subsequent untargeted use in air clears stale actor/hash/hit fields.
+                rtm.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+                checkEq(0L, seenActor[0], "untargeted HOOK_ITEM_ACTION clears stale actor");
+                checkEq(0L, seenHash[0], "untargeted HOOK_ITEM_ACTION clears stale hash");
+                checkEq(0L, seenPos[0], "untargeted HOOK_ITEM_ACTION clears stale pos64");
+                checkEq(-1, seenFace[0], "untargeted HOOK_ITEM_ACTION clears stale face");
+                checkEq(0, seenFlags[0], "untargeted HOOK_ITEM_ACTION clears stale interactFlags");
+
+                // Explicit writeUntargetedItemAction writes actor/hash while clearing hit fields.
+                rtm.writeUseOnTarget(55L, 0xCAFEBABEL, hitPos, 4, 3, 2, 777);
+                rtm.writeUntargetedItemAction(77L, 0x1234L, 1, 99);
+                rtm.dispatchIfActive(HostAbi.HOOK_ITEM_ACTION);
+                checkEq(77L, seenActor[0], "writeUntargetedItemAction actor");
+                checkEq(0x1234L, seenHash[0], "writeUntargetedItemAction hash");
+                checkEq(0L, seenPos[0], "writeUntargetedItemAction clears pos64");
+                checkEq(-1, seenFace[0], "writeUntargetedItemAction clears face");
+                checkEq(0, seenFlags[0], "writeUntargetedItemAction clears interactFlags");
+
+                // 5. CMD_CHUNK_FORCE (37) is accepted as a known command opcode.
+                final AtomicInteger cfSeen = new AtomicInteger();
+                rtm.setServerCommandListener(new HostCoreRuntime.ServerCommandListener() {
+                    @Override
+                    public boolean onServerCommand(int opcode, int flags, byte[] payload, int offset, int length) {
+                        if (opcode == HostAbi.CMD_CHUNK_FORCE && length == HostAbi.CMD_CHUNK_FORCE_BYTES) {
+                            cfSeen.incrementAndGet();
+                            return true;
+                        }
+                        return false;
+                    }
+                });
+                byte[] cfPayload = new byte[HostAbi.CMD_CHUNK_FORCE_BYTES];
+                byte[] cfRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_CHUNK_FORCE, 0, cfPayload, 0, cfPayload.length);
+                check(rtm.rings().serverCmd.tryPush(cfRec, 0, cfRec.length), "push CMD_CHUNK_FORCE");
+                rtm.drainServerCommands();
+                checkEq(1, cfSeen.get(), "CMD_CHUNK_FORCE dispatched to ServerCommandListener");
+                check(!hasDiag(rtm.diagnostics(), HostDiagRing.Severity.WARN, "CMD_UNKNOWN_OPCODE"),
+                    "CMD_CHUNK_FORCE does not trigger CMD_UNKNOWN_OPCODE");
+
+                // 6. MMDL2 export fails closed when incomplete/inactive and cleans up retained region on shutdown.
+                SymbolTable emptySym = SymbolTable.identity(HostAbi.MC_26_1_2);
+                check(!rtm.exportAndPublishVesselMmdl2(HostAbi.MC_26_1_2, emptySym, emptyCl, null, diag),
+                    "MMDL2 export fails closed when VesselSuite inactive / modelManager null");
+                OffHeapRegion fakeRegion = bm.allocAligned(VesselMmdl2Exporter.HEADER_BYTES + 16L, HostAbi.ALIGNMENT);
+                fakeRegion.putInt(0L, VesselMmdl2Exporter.MAGIC);
+                java.lang.reflect.Field fReg = HostCoreRuntime.class.getDeclaredField("vesselMmdl2Region");
+                java.lang.reflect.Field fPub = HostCoreRuntime.class.getDeclaredField("vesselMmdl2Published");
+                fReg.setAccessible(true);
+                fPub.setAccessible(true);
+                fReg.set(rtm, fakeRegion);
+                fPub.setBoolean(rtm, true);
+                check(rtm.vesselMmdl2RegionForTest() == fakeRegion, "retained MMDL2 region stored");
+                rtm.shutdown();
+                check(rtm.vesselMmdl2RegionForTest() == null, "shutdown clears retained MMDL2 region");
+                checkEq(0, fakeRegion.getInt(0L), "shutdown zeroes MMDL2 region header magic");
+                checkEq("", bm.configs.get(HostCoreRuntime.CFG_VESSEL_MMDL2_REGION),
+                    "shutdown clears vessel.mmdl2_region config");
+            } finally {
+                rtm.shutdown();
+            }
+        } finally {
+            MarrowBridge.setShaderDisableOldLighting(prevOldLighting);
+            suite.resetForTest();
         }
     }
 

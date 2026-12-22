@@ -99,6 +99,7 @@ public final class MinecraftAdapter26Test {
             testV46DefaultsKnownPackCommandExecAndEffectSync(tmp);
             testV60FogSkyEffectsAndBlockInteractDefId(tmp);
             testV79CommandVetoCombatUseOnAndCreative(tmp);
+            testVesselWireupHeldMetaAndCommittedBreak26(tmp);
         } finally {
             deleteRecursive(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -5363,12 +5364,15 @@ public final class MinecraftAdapter26Test {
                     rt.hostFrame().getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_CREATIVE,
                     "v79-26: creative break sets HF_INTERACT_FLAGS creative bit (4)");
 
-                // 5. Uninstall clears UseOnTargetListener
+                // 5. Uninstall clears UseOnTargetListener (subsequent HOOK_ITEM_ACTION is untargeted and clears stale pos64)
                 ad.uninstall();
+                useOnPos[0] = -1L;
                 long sentinel = ProxyItemFactory.UseOnTarget.packPos64(5, 6, 7);
                 rt.hostFrame().putLong(HostAbi.HF_COMBAT_LOOT_POS64, sentinel);
                 ProxyItemFactory.dispatchItemUseOn(0, uoc, HostAbi.MC_26_1_2, Object.class);
-                checkEq(sentinel, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_POS64),
+                checkEq(0L, useOnPos[0],
+                    "v79-26: uninstall cleared UseOnTargetListener and cleared stale pos64 on dispatch");
+                checkEq(0L, rt.hostFrame().getLong(HostAbi.HF_COMBAT_LOOT_POS64),
                     "v79-26: uninstall cleared UseOnTargetListener");
             } finally {
                 ad.uninstall();
@@ -5376,6 +5380,87 @@ public final class MinecraftAdapter26Test {
         } finally {
             ProxyItemFactory.setUseOnTargetListener(null);
             rt.shutdown();
+        }
+    }
+
+    public static final class V95LightmapState26 {
+        public float skyFactor = 1.0f;
+        public float blockFactor = 0.5f;
+    }
+
+    private static void testVesselWireupHeldMetaAndCommittedBreak26(Path tmp) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        String cLm = V95LightmapState26.class.getName().replace('.', '/');
+        String cLvl = V79Level26.class.getName().replace('.', '/');
+        String cPos = V79Pos26.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap26(
+            new String[][] {
+                { VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, cLm },
+                { Mc26PatchPlan.CLS_LEVEL, cLvl },
+                { Mc26PatchPlan.CLS_SERVER_LEVEL, cLvl },
+                { "net/minecraft/core/BlockPos", cPos },
+            },
+            new String[0][],
+            new String[][] {
+                { Mc26PatchPlan.CLS_LEVEL, "isClientSide", "()Z", "isClientSide", "()Z" },
+                { "net/minecraft/core/BlockPos", "asLong", "()J", "asLong", "()J" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v95-26"), HostAbi.MC_26_1_2, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            MinecraftAdapter26 ad = new MinecraftAdapter26(rt);
+            ad.install();
+            try {
+                HostCoreRuntime.HeldStackMetaResolver res = rt.heldStackMetaResolver();
+                check(res != null, "v95-26: HeldStackMetaResolver installed");
+                checkEq(0, res.resolveStackMetaId(null), "v95-26: null stack meta_id == 0");
+                checkEq(0, res.resolveStackMetaId(McComponentSerializers.ModernStack.empty(1L, 0)),
+                    "v95-26: empty ModernStack meta_id == 0");
+
+                ad.onInit(new V95LightmapState26(), HostAbi.MC_26_1_2);
+                java.util.function.ToLongFunction<Object> lmProv = suite.lightmapRenderStateKeyProvider();
+                check(lmProv != null, "v95-26: VesselLiveReaders attached lightmapRenderStateKeyProvider");
+                V95LightmapState26 s = new V95LightmapState26();
+                long k0 = lmProv.applyAsLong(s);
+                s.skyFactor = 0.25f;
+                long k1 = lmProv.applyAsLong(s);
+                check(k0 != k1, "v95-26: lightmapRenderStateKeyProvider hashes field changes");
+                check(suite.hudGl() == null, "v95-26: HudGl fails closed without LWJGL");
+                check(suite.immediateBatchSink() == null, "v95-26: BatchSink fails closed without LWJGL");
+                check(suite.hotLoopGateDelegate() == null,
+                    "v95-26: unbound VesselSectionCompileDelegate does not occupy hotLoopGateDelegate");
+
+                // onBlockBreak (/setblock / affectNeighborsAfterRemoval) sets EV_FLAG_COMMITTED.
+                V79Level26 lvl = new V79Level26(false);
+                ad.onBlockBreak(1, new Object(), lvl, new V79Pos26(WorldEventGate.packBlockPos(8, 64, 9)), false, HostAbi.MC_26_1_2);
+                byte[] ev = rt.rings().serverEvent.tryPop();
+                check(ev != null, "v95-26: onBlockBreak emitted EV_BLOCK_BREAK");
+                int mods = (ev[2] & 0xFF) | ((ev[3] & 0xFF) << 8);
+                checkEq(HostCoreRuntime.EV_MOD_COMMITTED, mods & HostCoreRuntime.EV_MOD_COMMITTED,
+                    "v95-26: onBlockBreak sets EV_MOD_COMMITTED");
+                checkEq(WorldEventGate.EV_FLAG_COMMITTED,
+                    rt.hostFrame().getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_COMMITTED,
+                    "v95-26: onBlockBreak sets EV_FLAG_COMMITTED");
+
+                ad.onWorldUnload();
+                MinecraftAdapter26.onModelApplyTail(null, null);
+                check(rt.vesselMmdl2RegionForTest() == null, "v95-26: null modelManager MMDL2 fails closed");
+
+                ad.uninstall();
+                check(suite.lightmapRenderStateKeyProvider() == null,
+                    "v95-26: uninstall clears lightmapRenderStateKeyProvider");
+                check(rt.heldStackMetaResolver() == null, "v95-26: uninstall clears HeldStackMetaResolver");
+            } finally {
+                ad.uninstall();
+            }
+        } finally {
+            rt.shutdown();
+            suite.resetForTest();
         }
     }
 

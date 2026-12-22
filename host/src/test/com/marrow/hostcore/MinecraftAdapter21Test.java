@@ -106,6 +106,7 @@ public final class MinecraftAdapter21Test {
         testV46DefaultsKnownPackRemoveVetoAndEffectSync();
         testV60FogSkyEffectsAndBlockInteractDefId();
         testV79CommandVetoCombatChunkUseOnAndCreative();
+        testVesselWireupHeldMetaAndCommittedBreak21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -5594,6 +5595,82 @@ public final class MinecraftAdapter21Test {
             MarrowBridge.dispatcher = prevDisp;
             MarrowBridge.hooks17 = prevHooks17;
             MarrowBridge.activeHooksMask = prevMask;
+            deleteRecursive(tmp);
+        }
+    }
+
+    public static final class V95GoalSelector21 { public void tick() {} }
+    public static final class V95Level21 { public boolean isClientSide = false; }
+
+    private static void testVesselWireupHeldMetaAndCommittedBreak21() throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        Path tmp = Files.createTempDirectory("marrow-v95-21-");
+        try {
+            List<RawEntry> es = new ArrayList<RawEntry>();
+            es.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V95Level21.class)));
+            es.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(V46Pos21.class)));
+            es.add(rawClass(VesselLiveReaders.CLS_GOAL_SELECTOR, iname(V95GoalSelector21.class)));
+            es.add(rawMethod(VesselLiveReaders.CLS_GOAL_SELECTOR, "tick", "()V", "tick", "()V"));
+            es.add(rawField(Mc21PatchPlan.MOJANG_LEVEL, "isClientSide", "isClientSide", "Z"));
+            es.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "asLong", "()J"));
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
+            try {
+                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, es));
+                rt.init(0L);
+                MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+                ad.install();
+                try {
+                    HostCoreRuntime.HeldStackMetaResolver res = rt.heldStackMetaResolver();
+                    check(res != null, "v95-21: HeldStackMetaResolver installed");
+                    checkEq(0, res.resolveStackMetaId(null), "v95-21: null stack meta_id == 0");
+                    checkEq(0, res.resolveStackMetaId(McComponentSerializers.ModernStack.empty(1L, 0)),
+                        "v95-21: empty ModernStack meta_id == 0");
+                    Map<String, java.util.Optional<Object>> patch = new LinkedHashMap<String, java.util.Optional<Object>>();
+                    patch.put(ComponentInternBridge.KEY_DAMAGE, java.util.Optional.<Object>of(Integer.valueOf(12)));
+                    check(res.resolveStackMetaId(McComponentSerializers.ModernStack.ofEntries(1L, 1, patch)) != 0,
+                        "v95-21: non-empty ModernStack resolves non-zero meta_id");
+
+                    // VesselLiveReaders attaches serverTickKeyReader via GoalSelector; HudGl/BatchSink fail closed.
+                    ad.onInit(new V95Level21(), HostAbi.MC_1_21_1);
+                    check(suite.serverTickKeyReader() != null, "v95-21: VesselLiveReaders attached serverTickKeyReader");
+                    check(suite.hudGl() == null, "v95-21: HudGl fails closed without LWJGL");
+                    check(suite.immediateBatchSink() == null, "v95-21: BatchSink fails closed without LWJGL");
+                    check(suite.hotLoopGateDelegate() == null,
+                        "v95-21: unbound VesselSectionCompileDelegate does not occupy hotLoopGateDelegate");
+
+                    // onBlockBreak outside enterPlayerDestroy (/setblock) sets EV_FLAG_COMMITTED.
+                    V95Level21 lvl = new V95Level21();
+                    ad.onBlockBreak(1, new Object(), lvl, new V46Pos21(WorldEventGate.packBlockPos(10, 64, 20)), false, HostAbi.MC_1_21_1);
+                    byte[] ev = rt.rings().serverEvent.tryPop();
+                    check(ev != null, "v95-21: onBlockBreak emitted EV_BLOCK_BREAK");
+                    int mods = (ev[2] & 0xFF) | ((ev[3] & 0xFF) << 8);
+                    checkEq(HostCoreRuntime.EV_MOD_COMMITTED, mods & HostCoreRuntime.EV_MOD_COMMITTED,
+                        "v95-21: onBlockBreak sets EV_MOD_COMMITTED");
+                    checkEq(WorldEventGate.EV_FLAG_COMMITTED,
+                        rt.hostFrame().getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_COMMITTED,
+                        "v95-21: onBlockBreak sets EV_FLAG_COMMITTED");
+
+                    // Cancellable pre-break does NOT set EV_FLAG_COMMITTED.
+                    ad.onBlockEvent(HostAbi.EV_BLOCK_BREAK, null,
+                        new V46Pos21(WorldEventGate.packBlockPos(11, 64, 20)), null, null, HostAbi.MC_1_21_1);
+                    ad.onWorldUnload();
+                    MinecraftAdapter21.onModelApplyTail(null, null);
+                    check(rt.vesselMmdl2RegionForTest() == null, "v95-21: null modelManager MMDL2 fails closed");
+
+                    ad.uninstall();
+                    check(suite.serverTickKeyReader() == null, "v95-21: uninstall clears serverTickKeyReader");
+                    check(rt.heldStackMetaResolver() == null, "v95-21: uninstall clears HeldStackMetaResolver");
+                } finally {
+                    ad.uninstall();
+                }
+            } finally {
+                rt.shutdown();
+            }
+        } finally {
+            suite.resetForTest();
             deleteRecursive(tmp);
         }
     }

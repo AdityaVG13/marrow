@@ -56,6 +56,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntSupplier;
+import java.util.function.LongSupplier;
 
 /**
  * Pure Java 8 {@link SymbolTable}-driven {@link MethodHandle} adapter wiring unmodified vanilla
@@ -387,6 +388,7 @@ public final class MinecraftAdapter17 implements
     private final Object serverEventLock = new Object();
     private final Object chunkIngestWriteLock = new Object();
     private final int[] biomeScratch64 = new int[ChunkIngestBridge.BIOME_COUNT];
+    private final short[] uniformPaletteScratch1 = new short[1];
     private final AtomicInteger chunkIngestGen = new AtomicInteger();
     private final AtomicInteger pendingClientOutFlags = new AtomicInteger();
 
@@ -536,6 +538,11 @@ public final class MinecraftAdapter17 implements
     private VesselSuite.BlockEntityPosReader vesselBeReader;
     private VesselSuite.LightmapKeyProvider vesselLightmapProvider;
     private VesselChunkRenderDriver.TerrainGl vesselTerrainGl;
+    private VesselHudCacheBridge.HudGl vesselHudGl;
+    private VesselImmediateBatcher.StreamingVboFlushSink vesselBatchSink;
+    private VesselSuite.ServerTickKeyReader vesselServerTickKeyReader;
+    private volatile VesselCullBridge.ChunkIngestOpacityLookup vesselOpacityLookup;
+    private VesselCullBridge vesselOpacityLookupOwner;
     private boolean vesselRendererNamesRegistered;
     private boolean tooltip17WidthRegistered;
     private volatile boolean portChangeListenerInstalled;
@@ -658,6 +665,29 @@ public final class MinecraftAdapter17 implements
             }
         };
 
+    private final HostCoreRuntime.HeldStackMetaResolver heldStackMetaResolver17 =
+        new HostCoreRuntime.HeldStackMetaResolver() {
+            @Override
+            public int resolveStackMetaId(Object stack) {
+                if (stack == null) {
+                    return ComponentInternBridge.META_ID_EMPTY;
+                }
+                if (stack instanceof LegacyStack) {
+                    LegacyStack ls = (LegacyStack) stack;
+                    if (ls.count() <= 0) {
+                        return ComponentInternBridge.META_ID_EMPTY;
+                    }
+                    int id = rt.internLegacyStack(ls);
+                    return id == ComponentInternBridge.META_ID_INVALID ? ComponentInternBridge.META_ID_EMPTY : id;
+                }
+                SymHandles sh = ensureHandles(stack.getClass().getClassLoader());
+                if (sh != null && sh.stackSize != null && readIntField(sh.stackSize, stack, 0) <= 0) {
+                    return ComponentInternBridge.META_ID_EMPTY;
+                }
+                return jeiItemResolver17.metaId(stack);
+            }
+        };
+
     private final WorldEventGate.DefIdResolver blockDefIdResolver = new WorldEventGate.DefIdResolver() {
         @Override
         public int resolveDefId(Object blockObj) {
@@ -695,7 +725,7 @@ public final class MinecraftAdapter17 implements
             public int onUseOn(
                 int defId, long idHash, ProxyItemFactory.UseOnTarget target, Object useOnContext, int versionTag
             ) {
-                if (versionTag != HostAbi.MC_1_7_10 || target == null || !target.hasHitPos) {
+                if (versionTag != HostAbi.MC_1_7_10 || target == null) {
                     return 0;
                 }
                 long actorId = 0L;
@@ -715,9 +745,13 @@ public final class MinecraftAdapter17 implements
                     }
                     metaId = jeiItemResolver17.metaId(stack);
                 }
-                rt.writeUseOnTarget(
-                    actorId, itemHash, target.pos64(), target.face, target.interactFlags(), count, metaId
-                );
+                if (target.hasHitPos) {
+                    rt.writeUseOnTarget(
+                        actorId, itemHash, target.pos64(), target.face, target.interactFlags(), count, metaId
+                    );
+                } else {
+                    rt.writeUntargetedItemAction(actorId, itemHash, count, metaId);
+                }
                 return 0;
             }
         };
@@ -961,6 +995,7 @@ public final class MinecraftAdapter17 implements
     /** Wires this adapter into {@link HostCoreRuntime} and the bootstrap {@link MarrowBridge}. */
     public synchronized void install() {
         rt.setBlockDefIdResolver(blockDefIdResolver);
+        rt.setHeldStackMetaResolver(heldStackMetaResolver17);
         rt.setServerCommandListener(this);
         rt.setClientCommandListener(this);
         rt.setJeiPayloadHandler(jeiPayloadHandler17);
@@ -1035,6 +1070,9 @@ public final class MinecraftAdapter17 implements
         }
         rt.setServerCommandListener(null);
         rt.setClientCommandListener(null);
+        if (rt.heldStackMetaResolver() == heldStackMetaResolver17) {
+            rt.setHeldStackMetaResolver(null);
+        }
         if (rt.jeiPayloadHandler() == jeiPayloadHandler17) {
             rt.setJeiPayloadHandler(null);
         }
@@ -1312,7 +1350,12 @@ public final class MinecraftAdapter17 implements
         requestDestroyShadowResources(false);
         jeiMenuRevisions.clear();
         OffHeapRegion frame = rt.hostFrame();
-        rt.onWorldUnload(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0);
+        int dim = frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0;
+        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
+        if (opLookup != null) {
+            opLookup.unloadWorld(dim);
+        }
+        rt.onWorldUnload(dim);
     }
 
     private void forwardVesselBeginFrame(OffHeapRegion frame) {
@@ -1360,8 +1403,47 @@ public final class MinecraftAdapter17 implements
                 vesselLightmapProvider = nextLm;
             }
             if (suite != null) {
+                boolean hadEntity = suite.entityAabbReader() != null;
+                boolean hadBe = suite.blockEntityPosReader() != null;
+                boolean hadSrvTick = suite.serverTickKeyReader() != null;
+                LongSupplier tickSupplier = new LongSupplier() {
+                    @Override
+                    public long getAsLong() {
+                        return rt.serverTickCount();
+                    }
+                };
+                try {
+                    VesselLiveReaders.attachAllIfReady(
+                        HostAbi.MC_1_7_10, symbols, cl, suite, null, tickSupplier, diag);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    diag.warn("VESSEL_LIVE_READERS_FAIL", "VesselLiveReaders.attachAllIfReady failed: " + t);
+                }
+                if (!hadEntity && suite.entityAabbReader() != null) {
+                    vesselEntityReader = suite.entityAabbReader();
+                }
+                if (!hadBe && suite.blockEntityPosReader() != null) {
+                    vesselBeReader = suite.blockEntityPosReader();
+                }
+                if (!hadSrvTick && suite.serverTickKeyReader() != null) {
+                    vesselServerTickKeyReader = suite.serverTickKeyReader();
+                }
                 vesselTerrainGl = HostCoreRuntime.attachVesselTerrainGl(
                     HostAbi.MC_1_7_10, cl, suite, vesselTerrainGl, diag);
+                vesselHudGl = HostCoreRuntime.attachVesselHudGl(
+                    HostAbi.MC_1_7_10, cl, suite, vesselHudGl, diag);
+                vesselBatchSink = HostCoreRuntime.attachVesselImmediateBatchSink(
+                    cl, suite, vesselBatchSink, diag);
+                VesselCullBridge cull = suite.cullBridge();
+                if (cull != null && (vesselOpacityLookup == null || vesselOpacityLookupOwner != cull)) {
+                    VesselCullBridge.ChunkIngestOpacityLookup nextLookup =
+                        new VesselCullBridge.ChunkIngestOpacityLookup();
+                    cull.setOpacityLookup(nextLookup);
+                    vesselOpacityLookup = nextLookup;
+                    vesselOpacityLookupOwner = cull;
+                }
             }
             if (HostCoreRuntime.registerVesselRendererMemberNames(
                 symbols,
@@ -1390,14 +1472,33 @@ public final class MinecraftAdapter17 implements
                 if (vesselLightmapProvider != null && suite.lightmapKeyProvider() == vesselLightmapProvider) {
                     suite.setLightmapKeyProvider(null);
                 }
+                if (vesselServerTickKeyReader != null
+                    && suite.serverTickKeyReader() == vesselServerTickKeyReader) {
+                    suite.setServerTickKeyReader(null);
+                }
                 if (vesselTerrainGl != null && suite.terrainGl() == vesselTerrainGl) {
                     suite.setTerrainGl(null);
                 }
             }
+            HostCoreRuntime.detachVesselHudGl(suite, vesselHudGl, diag);
+            HostCoreRuntime.detachVesselImmediateBatchSink(suite, vesselBatchSink, diag);
+            if (vesselOpacityLookupOwner != null) {
+                vesselOpacityLookupOwner.setOpacityLookup(null);
+                vesselOpacityLookupOwner = null;
+            }
+            VesselCullBridge.ChunkIngestOpacityLookup prevLookup = vesselOpacityLookup;
+            vesselOpacityLookup = null;
+            if (prevLookup != null) {
+                prevLookup.clear();
+            }
             vesselEntityReader = null;
             vesselBeReader = null;
             vesselLightmapProvider = null;
+            vesselServerTickKeyReader = null;
             vesselTerrainGl = null;
+            vesselHudGl = null;
+            vesselBatchSink = null;
+            rt.clearVesselMmdl2Region(true);
             if (vesselRendererNamesRegistered) {
                 vesselRendererNamesRegistered = false;
                 HostCoreRuntime.resetVesselRendererMemberNames();
@@ -2017,9 +2118,22 @@ public final class MinecraftAdapter17 implements
             }
         } finally {
             rt.endResourceReload();
-            publishVanillaRegistryCatalogIfNeeded(this.loader != null
+            ClassLoader reloadCl = this.loader != null
                 ? this.loader
-                : (resourceManager != null ? resourceManager.getClass().getClassLoader() : null));
+                : (resourceManager != null ? resourceManager.getClass().getClassLoader() : null);
+            exportVesselMmdl2IfReady(reloadCl);
+            publishVanillaRegistryCatalogIfNeeded(reloadCl);
+        }
+    }
+
+    private void exportVesselMmdl2IfReady(ClassLoader cl) {
+        boolean[] prevOpaque = rt.vesselOpaqueByState();
+        if (rt.exportAndPublishVesselMmdl2(HostAbi.MC_1_7_10, symbols, cl, null, diag)) {
+            boolean[] nextOpaque = rt.vesselOpaqueByState();
+            VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
+            if (opLookup != null && prevOpaque != nextOpaque) {
+                opLookup.clear();
+            }
         }
     }
 
@@ -2065,6 +2179,7 @@ public final class MinecraftAdapter17 implements
                             && method.getReturnType() == void.class) {
                             creativeTabsSyncedWorld = null;
                             rt.endResourceReload();
+                            exportVesselMmdl2IfReady(MinecraftAdapter17.this.loader);
                         }
                         return null;
                     }
@@ -4653,6 +4768,10 @@ public final class MinecraftAdapter17 implements
                 }
             } else {
                 rt.onChunkUnload(dim, cx, cz);
+                VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
+                if (opLookup != null) {
+                    opLookup.unloadColumn(dim, cx, cz);
+                }
                 OffHeapRegion ring = rt.chunkIngestRingIfAllocated();
                 if (ring != null) {
                     synchronized (chunkIngestWriteLock) {
@@ -4777,6 +4896,7 @@ public final class MinecraftAdapter17 implements
                 ok = ChunkIngestBridge.writeUniform(
                     ring, dim, cx, sy, cz, chunkIngestGen.incrementAndGet(),
                     playerEdit, 0, sky != null ? 0 : skyFill, 0, sky, blk, biomes64);
+                recordUniformOpacity17Locked(dim, cx, sy, cz, 0);
             }
             if (ok) {
                 sectionsIngestedCount++;
@@ -4849,6 +4969,7 @@ public final class MinecraftAdapter17 implements
             ok = ChunkIngestBridge.writeLegacy1710Section(
                 ring, dim, sx, sy, sz, chunkIngestGen.incrementAndGet(),
                 playerEdit, lsb, msb, meta, skyFill, 0, skyLight, blockLight, biomes64);
+            recordLegacyOpacity17Locked(dim, sx, sy, sz, lsb, msb, meta);
         }
         if (ok) {
             sectionsIngestedCount++;
@@ -4856,6 +4977,36 @@ public final class MinecraftAdapter17 implements
             logOnce("chunkIngestFull", "ChunkIngestRing full; dropped legacy section (" + sx + "," + sy + "," + sz + ")");
         }
         return ok;
+    }
+
+    private void recordUniformOpacity17Locked(int dim, int sx, int sy, int sz, int stateId) {
+        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
+        if (opLookup == null) {
+            return;
+        }
+        boolean[] opaque = rt.vesselOpaqueByState();
+        if (opaque != null) {
+            uniformPaletteScratch1[0] = (short) stateId;
+            opLookup.recordSection(dim, sx, sy, sz, ChunkIngestBridge.OP_UNIFORM, 0,
+                uniformPaletteScratch1, 1, null, 0, opaque);
+        } else if (opLookup.loadedSectionCount() > 0) {
+            opLookup.unloadSection(dim, sx, sy, sz);
+        }
+    }
+
+    private void recordLegacyOpacity17Locked(
+        int dim, int sx, int sy, int sz, byte[] lsb, byte[] msb, byte[] meta
+    ) {
+        VesselCullBridge.ChunkIngestOpacityLookup opLookup = this.vesselOpacityLookup;
+        if (opLookup == null) {
+            return;
+        }
+        boolean[] opaque = rt.vesselOpaqueByState();
+        if (opaque != null) {
+            opLookup.recordLegacy1710Section(dim, sx, sy, sz, lsb, msb, meta, opaque);
+        } else if (opLookup.loadedSectionCount() > 0) {
+            opLookup.unloadSection(dim, sx, sy, sz);
+        }
     }
 
     private Object[] readChunkStorageArrays(SymHandles sh, Object chunk) {
@@ -5587,7 +5738,8 @@ public final class MinecraftAdapter17 implements
             0,
             0,
             false,
-            null);
+            null,
+            WorldEventGate.EV_FLAG_COMMITTED);
         if (!isClient && level != null && this.h.worldGetChunkFromChunkCoords != null) {
             ingestChunkSection(level, xyz[0] >> 4, xyz[1] >> 4, xyz[2] >> 4, true);
         }

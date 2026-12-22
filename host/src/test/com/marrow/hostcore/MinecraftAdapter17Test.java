@@ -191,6 +191,7 @@ public final class MinecraftAdapter17Test {
             testV46CommandExecAndEffectSync(tmpRoot);
             testV60FogSkyEffectsAndBlockInteractDefId(tmpRoot);
             testV79CommandVetoCombatPayloadsUseOnAndPotionBounds(tmpRoot);
+            testVesselWireupHeldMetaMmdl2AndCommittedBreak(tmpRoot);
 
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
@@ -3872,6 +3873,125 @@ public final class MinecraftAdapter17Test {
             MarrowBridge.dispatcher = prevDisp;
             MarrowBridge.hooks17 = prevHooks17;
             MarrowBridge.activeHooksMask = prevMask;
+        }
+    }
+
+    public static final class V95Icon17 {
+        public float getMinU() { return 0.0f; }
+        public float getMaxU() { return 0.25f; }
+        public float getMinV() { return 0.0f; }
+        public float getMaxV() { return 0.25f; }
+    }
+
+    public static final class V95Block17 {
+        public static V95Block17[] byId = new V95Block17[2];
+        private final boolean opaque;
+        private final V95Icon17 icon = new V95Icon17();
+        public V95Block17(boolean opaque) { this.opaque = opaque; }
+        public static V95Block17 getBlockById(int id) { return (id >= 0 && id < byId.length) ? byId[id] : null; }
+        public V95Icon17 getIcon(int side, int meta) { return icon; }
+        public boolean isOpaqueCube() { return opaque; }
+    }
+
+    private static void testVesselWireupHeldMetaMmdl2AndCommittedBreak(Path tmpRoot) throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        V95Block17.byId = new V95Block17[] { null, new V95Block17(true) };
+        String cMc = V29Mc17.class.getName().replace('.', '/');
+        String cW = V79World17.class.getName().replace('.', '/');
+        String cBlk = V95Block17.class.getName().replace('.', '/');
+        String cIcon = V95Icon17.class.getName().replace('.', '/');
+        byte[] mv = buildV13Mvmap17(
+            new String[][] {
+                { "net/minecraft/client/Minecraft", cMc },
+                { "net/minecraft/world/World", cW },
+                { "net/minecraft/block/Block", cBlk },
+                { "net/minecraft/util/IIcon", cIcon },
+            },
+            new String[][] {
+                { "net/minecraft/world/World", "isRemote", "isRemote", "Z" },
+            },
+            new String[][] {
+                { "net/minecraft/block/Block", "getBlockById", "(I)Lnet/minecraft/block/Block;",
+                    "getBlockById", "(I)L" + cBlk + ";" },
+                { "net/minecraft/block/Block", "getIcon", "(II)Lnet/minecraft/util/IIcon;",
+                    "getIcon", "(II)L" + cIcon + ";" },
+                { "net/minecraft/block/Block", "isOpaqueCube", "()Z", "isOpaqueCube", "()Z" },
+                { "net/minecraft/util/IIcon", "getMinU", "()F", "getMinU", "()F" },
+                { "net/minecraft/util/IIcon", "getMaxU", "()F", "getMaxU", "()F" },
+                { "net/minecraft/util/IIcon", "getMinV", "()F", "getMinV", "()F" },
+                { "net/minecraft/util/IIcon", "getMaxV", "()F", "getMaxV", "()F" },
+            }
+        );
+        MockBackend b = new MockBackend();
+        b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v95-17"), HostAbi.MC_1_7_10, true, false, false);
+        try {
+            rt.loadMappings(mv);
+            rt.init(0L);
+            MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
+            ad.install();
+            try {
+                // HeldStackMetaResolver wired on install and handles null/empty/non-empty LegacyStack.
+                HostCoreRuntime.HeldStackMetaResolver res = rt.heldStackMetaResolver();
+                check(res != null, "v95-17: HeldStackMetaResolver installed");
+                checkEq(0, res.resolveStackMetaId(null), "v95-17: null stack meta_id == 0");
+                checkEq(0, res.resolveStackMetaId(McComponentSerializers.LegacyStack.of(1L, 0, 5, null)),
+                    "v95-17: empty count LegacyStack meta_id == 0");
+                int meta = res.resolveStackMetaId(McComponentSerializers.LegacyStack.of(1L, 1, 7, null));
+                check(meta != 0, "v95-17: damaged LegacyStack resolves non-zero meta_id");
+
+                // onInit attaches VesselLiveReaders / fails closed on absent LWJGL HudGl & BatchSink.
+                ad.onInit(new V29Mc17(), HostAbi.MC_1_7_10);
+                check(suite.hudGl() == null, "v95-17: HudGl fails closed without LWJGL");
+                check(suite.immediateBatchSink() == null, "v95-17: BatchSink fails closed without LWJGL");
+
+                // Committed Block.breakBlock (onBlockBreak outside onPlayerBlockBreak) sets EV_FLAG_COMMITTED.
+                V79World17 srvWorld = new V79World17(false);
+                ad.onBlockBreak(1, null, srvWorld, new int[] { 2, 64, 3 }, false, HostAbi.MC_1_7_10);
+                byte[] ev = rt.rings().serverEvent.tryPop();
+                check(ev != null, "v95-17: onBlockBreak emitted EV_BLOCK_BREAK");
+                int mods = (ev[2] & 0xFF) | ((ev[3] & 0xFF) << 8);
+                checkEq(HostCoreRuntime.EV_MOD_COMMITTED, mods & HostCoreRuntime.EV_MOD_COMMITTED,
+                    "v95-17: onBlockBreak sets EV_MOD_COMMITTED");
+                checkEq(WorldEventGate.EV_FLAG_COMMITTED,
+                    rt.hostFrame().getInt(HostAbi.HF_INTERACT_FLAGS) & WorldEventGate.EV_FLAG_COMMITTED,
+                    "v95-17: onBlockBreak sets EV_FLAG_COMMITTED");
+
+                // Cancellable onPlayerBlockBreak does NOT set EV_FLAG_COMMITTED.
+                ad.onPlayerBlockBreak(null, srvWorld, 3, 64, 3, 1);
+                ad.exitPlayerBlockBreak();
+                byte[] pev = rt.rings().serverEvent.tryPop();
+                check(pev != null, "v95-17: onPlayerBlockBreak emitted EV_BLOCK_BREAK");
+                int pmods = (pev[2] & 0xFF) | ((pev[3] & 0xFF) << 8);
+                checkEq(0, pmods & HostCoreRuntime.EV_MOD_COMMITTED,
+                    "v95-17: onPlayerBlockBreak does not set EV_MOD_COMMITTED");
+
+                // Reload exports MMDL2 region when VesselSuite is active, without rejecting in VesselConfigBridge.
+                long rejBefore = VesselConfigBridge.rejectedConfigs();
+                ad.onReloadResources(new Object(), null);
+                String desc = b.configs.get(HostCoreRuntime.CFG_VESSEL_MMDL2_REGION);
+                check(desc != null && desc.split(":").length == 3, "v95-17: vessel.mmdl2_region published");
+                checkEq(rejBefore, VesselConfigBridge.rejectedConfigs(),
+                    "v95-17: vessel.mmdl2_region does not bump rejectedConfigs");
+                OffHeapRegion reg = rt.vesselMmdl2RegionForTest();
+                check(reg != null && reg.getInt(0L) == VesselMmdl2Exporter.MAGIC, "v95-17: MMD2 magic written");
+                boolean[] opaque = rt.vesselOpaqueByState();
+                check(opaque != null && opaque.length >= 32 && !opaque[0] && opaque[16],
+                    "v95-17: vesselOpaqueByState reflects isOpaqueCube");
+
+                // Shutdown retires MMDL2 region cleanly.
+                ad.onShutdown(null);
+                check(rt.vesselMmdl2RegionForTest() == null, "v95-17: shutdown clears retained MMDL2 region");
+                checkEq(0, reg.getInt(0L), "v95-17: shutdown zeroes MMDL2 header");
+            } finally {
+                ad.uninstall();
+                check(rt.heldStackMetaResolver() == null, "v95-17: uninstall clears HeldStackMetaResolver");
+            }
+        } finally {
+            rt.shutdown();
+            suite.resetForTest();
+            V95Block17.byId = new V95Block17[0];
         }
     }
 
