@@ -136,8 +136,8 @@ export function HomePage() {
             <h2 className="sec-title">Instant shader presets.</h2>
             <p className="sec-sub">
               Built-in LDR grading presets render live with no reload pause. External shaderpack
-              v9 runs passed 4/4 on vanilla 1.21.1 with 0 GL errors; v10 live verification
-              for the remaining visual defects is running now.
+              v10 runs exited 0 (4/4) on vanilla 1.21.1 with 0 GL/GLSL errors; remaining visual
+              defects are tracked for v11.
             </p>
           </div>
           <ShaderWipeBeat />
@@ -162,7 +162,7 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
             <p className="sec-sub">
-              One multi-release host JAR and 2,920 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
+              One multi-release host JAR and 2,990 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
             </p>
           </div>
           <ErasBeat />

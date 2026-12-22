@@ -13,11 +13,12 @@ export function GlslCompilerBeat() {
           Across 5 external OptiFine and Iris shaderpacks and 3 dimensions (including BSL,
           Complementary Reimagined, MakeUp-UltraFast, and Bliss),{" "}
           <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages, 0 failed at
-          GLSL 330/410 Core) pass <span className="mono">glslangValidator</span>. In v9 live runs on unmodified vanilla 1.21.1, <strong>4/4</strong> passed with 0 GL
-          errors, 0 GLSL compile/link errors, and 0 traps: BSL sky is fixed, fused{" "}
-          <span className="mono">bloodstream</span> (<span className="mono">bs-v9.clot</span>)
-          matches built-in BSL, and Complementary Reimagined gained shaded 3D clouds and blue water.
-          v10 fixes have landed and live shader verification is running now.
+          GLSL 330/410 Core) pass <span className="mono">glslangValidator</span>. In v10 live runs
+          (<span className="mono">4109d78</span>) on unmodified vanilla 1.21.1,{" "}
+          <strong>4/4</strong> exited 0 with 0 GL/GLSL errors and 0 traps: MakeUp-UltraFast upper
+          sky dome (26.37% to 5.68% black), BSL frame-1 <span className="mono">smooth_eye_sky</span>{" "}
+          (toggle MAE 30.50 to 4.06), and Bliss cold-start (6.84% to 0.16%) are fixed. Remaining
+          visual follow-ups stay active for v11.
         </span>
         <span className="home-shader-note-actions">
           <button

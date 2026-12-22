@@ -77,9 +77,9 @@ export const SITE_COUNTS = {
   workspaceEdges: 410,
   hooks: 45,
   sdkV2Opcodes: 118,
-  mvmapEntries: 2920,
+  mvmapEntries: 2990,
   mcptTargets: 34,
-  hostCoreSuites: 40,
+  hostCoreSuites: 41,
   crossLangWireChecks: 952,
   clotSections: 16,
   gradingPresets: 30,
@@ -495,57 +495,58 @@ export interface GlslVerifiedPack {
 
 // External OptiFine/Iris shaderpacks: 1,200/1,200 pass pairs (2,400/2,400 stages) pass
 // glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core. Built-in LDR grading
-// presets render live. In v9 live runs on unmodified vanilla 1.21.1, 4/4 passed with 0 GL errors,
-// 0 GLSL compile/link errors, and 0 traps; v10 fixes have landed and live verification is running.
-// Uncontrolled dev-machine FPS numbers are omitted; full 3-trial idle bench-ab receipts stay pending.
+// presets render live. In v10 live runs (4109d78) on unmodified vanilla 1.21.1, 4/4 exited 0 with
+// 0 GL/GLSL errors and 0 traps; pre-water deferred + depthtex1 copy (057bfc8/6a56c03), shadow-space
+// Matrix4f reuse (0ffc181), and oldLighting flags (1f9aa007/cfc5057a) have since landed for v11.
+// Uncontrolled dev-machine FPS numbers are omitted; full 3-trial idle bench-ab receipts stay in progress.
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
     name: "BSL",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v9 live vanilla 1.21.1 runs (0 GL errors), BSL sky is fixed and fused bloodstream (bs-v9.clot) matches built-in BSL; the lower-horizon band is tracked for v10.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v10 live vanilla 1.21.1 runs (4109d78, 0 GL/GLSL errors), frame-1 smooth_eye_sky is fixed (toggle MAE 30.50 -> 4.06, +2f vs +81f 0.93, fused vs built-in 0.824); the lower-horizon band stays open for v11.",
     highlights: [
-      "Sky fixed; fused bloodstream (bs-v9.clot) matches built-in BSL",
-      "v9 live run passed with 0 GL errors; lower-horizon band tracked for v10",
+      "Frame-1 smooth_eye_sky fixed (toggle MAE 30.50 -> 4.06, +2f vs +81f 0.93)",
+      "v10 live run exited 0 with 0 GL/GLSL errors; lower-horizon band open for v11",
       "#line-accurate #include expansion",
     ],
-    status: "v9 live (sky fixed); v10 defects open",
+    status: "v10 live (frame-1 fixed); v11 open",
   },
   {
     id: "comp-reimagined",
     name: "Complementary Reimagined",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v9 live vanilla 1.21.1 runs (0 GL errors), shaded 3D clouds and blue water render; geometry-stage terrain sampler binding and pre-water deferred pass are tracked for v10.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). v10 live vanilla 1.21.1 run (4109d78) exited 0 with 0 GL/GLSL errors; flat gray terrain and a v10 water-surface regression stay open for v11 (pre-water deferred + depthtex1 copy have since landed).",
     highlights: [
-      "Shaded 3D clouds and blue water in v9 live runs (0 GL errors)",
-      "Geometry-stage terrain sampler binding and pre-water deferred pass tracked for v10",
+      "v10 live run exited 0 with 0 GL/GLSL errors; shaded 3D clouds render",
+      "Flat gray terrain and v10 water-surface regression open for v11",
       "Conditional DRAWBUFFERS and RENDERTARGETS",
     ],
-    status: "v9 live (clouds/water); v10 defects open",
+    status: "v10 live (0 GL errors); v11 open",
   },
   {
     id: "makeup-ultrafast",
     name: "MakeUp-UltraFast",
     shadowResPx: 840,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (840px shadow map config). v9 live vanilla 1.21.1 run passed with 0 GL errors; geometry-stage sky sampler binding is tracked for v10.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (840px shadow map config). In v10 live vanilla 1.21.1 runs (4109d78, 0 GL/GLSL errors), the upper sky dome is fixed (26.37% -> 5.68% black, blue sky and clouds); vertical dark faces stay open for v11.",
     highlights: [
-      "Conditional shadowMapResolution (840px config)",
-      "v9 live run passed with 0 GL errors; sky sampler binding tracked for v10",
+      "Upper sky dome fixed (26.37% -> 5.68% black, blue sky and clouds)",
+      "v10 live run exited 0 with 0 GL/GLSL errors; vertical dark faces open for v11",
       "Custom RPN uniform evaluation",
     ],
-    status: "v9 live (0 GL errors); v10 defects open",
+    status: "v10 live (sky fixed); v11 open",
   },
   {
     id: "bliss",
     name: "Bliss",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). v9 live vanilla 1.21.1 run passed with 0 GL errors; remaining v10 visual parity checks and controlled A/B FPS runs are pending.",
+    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v10 live vanilla 1.21.1 runs (4109d78, 0 GL/GLSL errors), cold-start is fixed (6.84% -> 0.16% black, fused vs solo 11.97 -> 3.934); MakeUp -> Bliss whiteout stays open for v11.",
     highlights: [
-      "R11F_G11F_B10F colortex targets",
-      "v9 live run passed with 0 GL errors; v10 parity and A/B FPS pending",
+      "Cold-start fixed (6.84% -> 0.16%, fused vs solo 11.97 -> 3.934)",
+      "v10 live run exited 0 with 0 GL/GLSL errors; MakeUp -> Bliss whiteout open for v11",
       "Phase-scoped texture overrides",
     ],
-    status: "v9 live (0 GL errors); v10 checks open",
+    status: "v10 live (cold-start fixed); v11 open",
   },
 ];
 
@@ -1269,7 +1270,7 @@ export interface EraComparison {
 }
 
 // Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,920 javap-verified MVMAP entries total: 645 + 1,095 + 1,180; 402,269 B; 0 JAR errors, 9f149c6).
+// (2,990 javap-verified MVMAP entries total: 650 + 1,123 + 1,217; 412,510 B; 0 JAR errors, 4a361d74).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1278,10 +1279,10 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (--release 8)",
     status: "10/10 captures live",
     tone: "live",
-    mappings: { classes: 128, fields: 187, methods: 330 },
+    mappings: { classes: 128, fields: 188, methods: 334 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
-    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, clean exit 0 in 6.16 s) plus live world entry with 17 mods, 0 traps, and 0 missing-texture FileNotFoundException entries (down from 666).",
+    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, clean exit 0 in 6.16 s) plus live world entry with 17 mods, 0 traps, and 34/34 newly added Ender IO block fallback textures resolved in VirtualPackV2 (a1d67353; live all18-v7 re-verification running).",
   },
   {
     version: "1.21.1",
@@ -1290,7 +1291,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 268, fields: 211, methods: 616 },
+    mappings: { classes: 271, fields: 221, methods: 631 },
     note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
   },
   {
@@ -1300,7 +1301,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     adapter: "host-core (versions/25)",
     status: "Runtime live",
     tone: "live",
-    mappings: { classes: 320, fields: 226, methods: 634 },
+    mappings: { classes: 326, fields: 241, methods: 650 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
     note: "Unobfuscated vanilla host with native FFM fast-path; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",

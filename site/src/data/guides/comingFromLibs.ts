@@ -847,7 +847,7 @@ pub fn search_and_save_profile(
         type: "callout",
         tone: "status",
         title: "Honest current status",
-        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while full 3-trial idle `bench-ab` runs (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) remain **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). For external OptiFine/Iris shaderpacks, `packages/core/glsl` verifies `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) across 5 packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`) via `glslangValidator`; `v9` live runs on unmodified vanilla `1.21.1` passed `4/4` with `0` GL errors, `0` GLSL compile/link errors, and `0` traps (`BSL` sky fixed, fused `bloodstream` matches built-in `BSL`, and `Complementary Reimagined` gained shaded 3D clouds and blue water), and `v10` fixes have landed with live verification running now for the remaining `v9` visual defects (geometry-stage sampler binding for `MakeUp-UltraFast` sky and `Complementary Reimagined` terrain, `BSL` lower-horizon band, and pre-water deferred pass). Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
+        text: "**Vessel** is in active build: all `10` modules compile and pass unit tests today, while full 3-trial idle `bench-ab` runs (Vanilla vs. NeoForge + Sodium vs. Marrow + Vessel across Adais RTX 5070 Ti, Blade RTX 3080 Ti Laptop, and MacBook Air Apple M4) remain **pending** in `tests/bench/receipts/vessel_ab_parity.json`. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). For external OptiFine/Iris shaderpacks, `packages/core/glsl` verifies `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) across 5 packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`) via `glslangValidator`; `v10` live runs (`4109d78`) on unmodified vanilla `1.21.1` exited `0` (`4/4`) with `0` GL/GLSL errors and `0` traps (`MakeUp-UltraFast` upper sky dome `26.37% -> 5.68%` black, `BSL` frame-1 `smooth_eye_sky` toggle MAE `30.50 -> 4.06`, and `Bliss` cold-start `6.84% -> 0.16%` fixed); follow-ups for `MakeUp -> Bliss` whiteout, `Complementary Reimagined` flat gray terrain and `v10` water-surface regression, `MakeUp` vertical dark faces, and `BSL` lower-horizon band stay active for `v11` (pre-water deferred + `depthtex1` copy `057bfc8`/`6a56c03`, shadow-space `Matrix4f` reuse `0ffc181`, and `oldLighting` flags `1f9aa007`/`cfc5057a` have since landed). Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
       },
       { type: "h2", id: "si-map", text: "1. Performance stack to Vessel (10 modules)" },
       {
@@ -937,7 +937,7 @@ pub fn search_and_save_profile(
           [
             "Custom external shaderpacks",
             "Loads arbitrary OptiFine/Iris `.zip` packs with custom `.fsh`/`.vsh` programs.",
-            "Built-in LDR presets render live. External `.zip` packs compile via `packages/core/glsl` (`v9` live `4/4` on vanilla `1.21.1`, `0` GL errors; `v10` live verification running now). See **Honest current status** above for full validation counts.",
+            "Built-in LDR presets render live. External `.zip` packs compile via `packages/core/glsl` (`v10` live `4/4` exit `0` on vanilla `1.21.1`, `4109d78`, `0` GL/GLSL errors; `v11` follow-ups active). See **Honest current status** above for full validation counts.",
           ],
         ],
       },
@@ -1045,7 +1045,7 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
           },
           {
             title: "Keep third-party shader expectations clear",
-            text: "Built-in Bloodstream LDR grading presets (`Off` plus `30`) render live today. For external OptiFine/Iris `.zip` packs, `v9` passed `4/4` live runs on vanilla `1.21.1` with `0` GL errors and `v10` live verification for the remaining visual defects is running now (see **Honest current status** above for verified counts).",
+            text: "Built-in Bloodstream LDR grading presets (`Off` plus `30`) render live today. For external OptiFine/Iris `.zip` packs, `v10` (`4109d78`) exited `0` (`4/4`) on vanilla `1.21.1` with `0` GL/GLSL errors, and follow-ups for the remaining visual defects remain active for `v11` (see **Honest current status** above for verified counts).",
           },
         ],
       },

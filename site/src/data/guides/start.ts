@@ -11,7 +11,7 @@ export const START_GUIDES: DocPage[] = [
     blocks: [
       {
         type: "p",
-        text: "Marrow attaches straight to vanilla Minecraft `1.7.10`, `1.21.1`, and `26.1.2` (no other mod loader, Gradle wrapper, or mapping cache). All 3 versions enter a real world live with 17 mods and `0` traps (including `1.7.10` on Java 8 with `10/10` cold-start `200 OK` captures, `fboEnable:true`, zero Forge, and missing textures cut from `666` to `26`), while full mod parity continues expanding. You need Git, Java 25 (plus Java 8 for `1.7.10`), and Blood (`0.0.12` or `0.0.13`).",
+        text: "Marrow attaches straight to vanilla Minecraft `1.7.10`, `1.21.1`, and `26.1.2` (no other mod loader, Gradle wrapper, or mapping cache). All 3 versions enter a real world live with 17 mods and `0` traps (including `1.7.10` on Java 8 with `10/10` cold-start `200 OK` captures, `fboEnable:true`, zero Forge, and `34/34` newly added Ender IO block fallback textures resolved in `VirtualPackV2` via `a1d67353`; live `all18-v7` re-verification running), while full mod parity continues expanding. You need Git, Java 25 (plus Java 8 for `1.7.10`), and Blood (`0.0.12` or `0.0.13`).",
       },
       { type: "h2", id: "install-cli", text: "1. Install the CLI" },
       {
@@ -137,7 +137,7 @@ marrow inspect pack.clot --json`,
           ["marrow test [dir]", "Runs `blood test` with an isolated `--db` and auto-stages the SDK (`--sdk` / `MARROW_SDK`)."],
           ["marrow prop", "Runs all 8 deterministic property-based test suites (`800/800` checks across `pack`, `manifest`, `image`, `video`, `launcher`, `zip`, `wire`, `text`; `--seed`, `--cases`, `--json`)."],
           ["marrow abi-gen", "Emits or `--check`s Blood and Java ABI files from `wire` schema (`--out-blood`, `--out-java`, `--out-manifest`)."],
-          ["marrow build-host", "Builds unified `host-core` Java host JARs (`--out-dir`, `--root`; verified by `40/40` registered `build-core` suites (`20c4a5f`) with `0` unregistered `*Test.java`, including `ProxyEntityFactoryTest` `183/183` (`8` classfiles verified), `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, and `CrossLangWireTest --require-real` `952/952` on JDK 25 FFM, forced JNI, and JRE 8)."],
+          ["marrow build-host", "Builds unified `host-core` Java host JARs (`--out-dir`, `--root`; verified by `41/41` registered `build-core` suites (`cfc5057a`) with `0` unregistered `*Test.java` and `0` warnings, including `NativeShaderBridgeTest` (`315` checks), `ProxyEntityFactoryTest` `183/183`, `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, and `CrossLangWireTest --require-real` `952/952` on JDK 25 FFM, forced JNI, and JRE 8)."],
           ["marrow build <dir>", "Compiles one mod into a hot-reloadable `--cdylib` `.bmod` (`--dev|--release`, `-o`, `--rt-prefix`)."],
           ["marrow fuse <dir>", "Packs or `--compile`s a single mod or parent mods folder into `.clot` plus `marrow.lock` v2 and `generated_dispatch.blood`. Defaults to `--release`, auto-harvests `MCNT` (`--no-export-content` to skip), supports `--no-vessel-patches` (emit an empty 24-byte `MCPT1` table with `0` Vessel patches; reports `vessel_patches_embedded` in `--json`), and accepts `--assets-from`, `--merge-clot`, `--mc`, `--sdk`, `--dev|--release`, `--opt=0|2`, `--allow-host-caps`, `--include-c-tags`, `--json`."],
           ["marrow inspect <file>", "Maps a `.clot` file, verifies BLAKE3-256, and prints sections, `bin_tables`, `class_patches`, and mods (`--json`)."],
