@@ -359,6 +359,23 @@ public final class InputDpiSyncTest {
         check(!sync.setDepthRange(0.05f, Float.NaN), "Reject NaN depthFar");
         eqf(sync.getDepthFar(), 768.0f, "depthFar unchanged after invalid call");
 
+        eq(RenderFrameSync.HF_RENDER_DISTANCE, 0x1F8, "HF_RENDER_DISTANCE offset == 0x1F8");
+        eq(RenderFrameSync.HF_RENDER_DISTANCE, (int) HostAbi.HF_RENDER_DISTANCE,
+                "HF_RENDER_DISTANCE matches HostAbi");
+        eqf(sync.getRenderDistanceBlocks(), 0.0f, "renderDistanceBlocks default == 0");
+        sync.setRenderDistanceBlocks(192.0f);
+        eqf(sync.getRenderDistanceBlocks(), 192.0f, "renderDistanceBlocks positive value");
+        float[] badRenderDistances = new float[] {
+            Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY, 0.0f, -0.0f, -16.0f
+        };
+        for (int i = 0; i < badRenderDistances.length; i++) {
+            sync.setRenderDistanceBlocks(192.0f);
+            sync.setRenderDistanceBlocks(badRenderDistances[i]);
+            eq(Float.floatToRawIntBits(sync.getRenderDistanceBlocks()), 0,
+                    "renderDistanceBlocks sanitized to +0.0f for index " + i);
+        }
+        sync.setRenderDistanceBlocks(192.0f);
+
         sync.setEyeInWater(RenderFrameSync.EYE_IN_WATER);
         check(sync.isEyeInWater(), "eyeInWater nonzero");
         eq(sync.getEyeInWater(), 1, "eyeInWater == 1");
@@ -401,6 +418,7 @@ public final class InputDpiSyncTest {
         Snapshot snap = sync.toImmutableSnapshot();
         sync.setTargets(99, 99, 99);
         eq(snap.terrainAtlasTexId, 17, "Snapshot is immutable");
+        eqf(snap.renderDistanceBlocks, 192.0f, "Snapshot preserves renderDistanceBlocks");
         eqf(snap.getViewProjCopy()[15], 48.0f, "Snapshot preserves viewProj");
 
         sync.setTargets(3, 17, 29);
@@ -417,13 +435,19 @@ public final class InputDpiSyncTest {
         eqf(frame.getFloat(RenderFrameSync.HF_CAM_PITCH), 90.0f, "HF_CAM_PITCH");
         eq(frame.getInt(RenderFrameSync.HF_EYE_IN_WATER), RenderFrameSync.EYE_IN_LAVA, "HF_EYE_IN_WATER");
         eqf(frame.getFloat(RenderFrameSync.HF_DEPTH_FAR), 768.0f, "HF_DEPTH_FAR");
+        eqf(frame.getFloat(RenderFrameSync.HF_RENDER_DISTANCE), 192.0f, "HF_RENDER_DISTANCE");
         eqf(frame.getFloat(RenderFrameSync.HF_GBUFFER_MV), 1.0f, "HF_GBUFFER_MV[0]");
         eqf(frame.getFloat(RenderFrameSync.HF_GBUFFER_PROJ + 60), 32.0f, "HF_GBUFFER_PROJ[15]");
         eqf(frame.getFloat(RenderFrameSync.UBO_CAM_POS), 11.5f, "UBO_CAM_POS.x");
         eqf(frame.getFloat(RenderFrameSync.UBO_NEAR_PLANE), 0.05f, "UBO_NEAR_PLANE");
         eqf(frame.getFloat(RenderFrameSync.UBO_FAR_PLANE), 768.0f, "UBO_FAR_PLANE");
 
+        sync.setRenderDistanceBlocks(Float.NaN);
+        sync.writeToHostFrame(frame, 0);
+        eq(frame.getInt(RenderFrameSync.HF_RENDER_DISTANCE), 0, "HF_RENDER_DISTANCE sanitized NaN -> +0.0f");
+        sync.setRenderDistanceBlocks(256.0f);
         sync.reset();
+        eqf(sync.getRenderDistanceBlocks(), 0.0f, "reset clears renderDistanceBlocks");
         eq(sync.getTerrainAtlasTexId(), 0, "reset clears terrainAtlasTexId");
         eqf(sync.getModelViewCopy()[0], 1.0f, "reset restores identity");
     }

@@ -141,7 +141,8 @@ public final class MinecraftAdapter26Test {
             Mc26PatchPlan.CLS_FOG_RENDERER,
             Mc26PatchPlan.CLS_SKY_RENDERER,
             Mc26PatchPlan.CLS_CLOUD_RENDERER,
-            Mc26PatchPlan.CLS_PACK_REPOSITORY
+            Mc26PatchPlan.CLS_PACK_REPOSITORY,
+            Mc26PatchPlan.CLS_COMMANDS
         ));
         check(Mc26PatchPlan.targetClasses().containsAll(expectedOwners), "all expected vanilla 26.1.2 owners present");
 
@@ -191,6 +192,15 @@ public final class MinecraftAdapter26Test {
         check(serverTargets.contains(Mc26PatchPlan.CLS_LEVEL), "server plan includes Level");
         check(serverTargets.contains(Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES), "server plan includes BuiltInRegistries");
         check(serverTargets.contains(Mc26PatchPlan.CLS_PACK_REPOSITORY), "server plan includes PackRepository");
+        check(serverTargets.contains(Mc26PatchPlan.CLS_COMMANDS), "server plan includes Commands");
+        MethodHook cmdHook = Mc26PatchPlan.commandsHook();
+        check(cmdHook.point == Point.HEAD
+            && "performPrefixedCommand".equals(cmdHook.methodName)
+            && Mc26PatchPlan.DESC_PERFORM_PREFIXED_COMMAND.equals(cmdHook.methodDesc)
+            && Mc26PatchPlan.BRIDGE_OWNER.equals(cmdHook.targetOwner)
+            && "onCommandExec".equals(cmdHook.targetName)
+            && "(Ljava/lang/Object;Ljava/lang/String;I)V".equals(cmdHook.targetDesc),
+            "commandsHook targets MarrowBridge.onCommandExec(Object, String, int)");
         check(Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_MINECRAFT), "isTargetClass client");
         check(!Mc26PatchPlan.isTargetClass(Mc26PatchPlan.CLS_MINECRAFT, true), "isTargetClass server false for Minecraft");
         check(!Mc26PatchPlan.isTargetClass(null), "isTargetClass null false");
@@ -328,10 +338,11 @@ public final class MinecraftAdapter26Test {
                         if (Mc26PatchPlan.GLFW_CLASS.equals(dh.targetOwner)) {
                             check(Mc26PatchPlan.GLFW_CLASS.equals(bh.targetOwner),
                                 "GLFW headlessWindowHook preserved in bridge mode");
-                        } else if (Mc26PatchPlan.CLS_PACK_REPOSITORY.equals(owner)) {
+                        } else if (Mc26PatchPlan.CLS_PACK_REPOSITORY.equals(owner)
+                            || Mc26PatchPlan.CLS_COMMANDS.equals(owner)) {
                             check(Mc26PatchPlan.BRIDGE_OWNER.equals(dh.targetOwner)
                                 && Mc26PatchPlan.BRIDGE_OWNER.equals(bh.targetOwner),
-                                "PackRepository hook targets bootstrap MarrowBridge in both modes");
+                                owner + " hook targets bootstrap MarrowBridge in both modes");
                         } else if (Mc26PatchPlan.isGbufferHook(dh)) {
                             check(Mc26PatchPlan.isGbufferHook(bh),
                                 "G-buffer hook targets bootstrap MarrowBridge in both modes: " + dh.targetName);

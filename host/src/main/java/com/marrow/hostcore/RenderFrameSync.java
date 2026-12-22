@@ -10,8 +10,8 @@ import java.util.Objects;
  * {@link CameraOverride} application for {@code OUT_CAMERA_OVERRIDE}.
  *
  * <p>Populates {@code HF_TERRAIN_ATLAS_TEX}, {@code HF_LIGHTMAP_TEX_ID},
- * {@code HF_EYE_IN_WATER}, true {@code HF_DEPTH_FAR}, camera transforms, and
- * {@code BloodUbo} clip/camera fields. Pure Java 8 with zero external
+ * {@code HF_EYE_IN_WATER}, true {@code HF_DEPTH_FAR}, {@code HF_RENDER_DISTANCE},
+ * camera transforms, and {@code BloodUbo} clip/camera fields. Pure Java 8 with zero external
  * dependencies; wire offsets match {@code packages/core/wire/abi_schema.blood}.
  */
 public final class RenderFrameSync {
@@ -29,6 +29,7 @@ public final class RenderFrameSync {
     public static final int HF_CAM_PITCH = 0x134;
     public static final int HF_EYE_IN_WATER = 0x154;
     public static final int HF_DEPTH_FAR = 0x1F4;
+    public static final int HF_RENDER_DISTANCE = 0x1F8;
     public static final int HF_GBUFFER_MV = 0x200;
     public static final int HF_GBUFFER_PROJ = 0x240;
     public static final int HF_OUT_FOV_SCALE = 0x360;
@@ -168,6 +169,7 @@ public final class RenderFrameSync {
         public final int lightmapTexId;
         public final float depthNear;
         public final float depthFar;
+        public final float renderDistanceBlocks;
         public final int eyeInWater;
         public final double camX;
         public final double camY;
@@ -191,6 +193,7 @@ public final class RenderFrameSync {
             this.lightmapTexId = src.lightmapTexId;
             this.depthNear = src.depthNear;
             this.depthFar = src.depthFar;
+            this.renderDistanceBlocks = src.renderDistanceBlocks;
             this.eyeInWater = src.eyeInWater;
             this.camX = src.camX;
             this.camY = src.camY;
@@ -230,6 +233,7 @@ public final class RenderFrameSync {
     private int lightmapTexId;
     private float depthNear = DEFAULT_DEPTH_NEAR;
     private float depthFar = DEFAULT_DEPTH_FAR;
+    private float renderDistanceBlocks;
     private int eyeInWater = EYE_IN_AIR;
     private final float[] viewProj = new float[MATRIX_FLOATS];
     private final float[] modelView = new float[MATRIX_FLOATS];
@@ -263,6 +267,7 @@ public final class RenderFrameSync {
         lightmapTexId = 0;
         depthNear = DEFAULT_DEPTH_NEAR;
         depthFar = DEFAULT_DEPTH_FAR;
+        renderDistanceBlocks = 0.0f;
         eyeInWater = EYE_IN_AIR;
         setIdentity(viewProj);
         setIdentity(modelView);
@@ -334,6 +339,18 @@ public final class RenderFrameSync {
     public static float computeDepthFarFromRenderDistance(int renderDistanceChunks) {
         int chunks = Math.max(1, renderDistanceChunks);
         return (float) chunks * 16.0f * 4.0f;
+    }
+
+    /**
+     * Sets the chunk render distance in blocks ({@code chunks * 16.0f}) written to
+     * {@link #HF_RENDER_DISTANCE}. Non-finite ({@code NaN} or infinite) or non-positive
+     * values are sanitized to {@code 0.0f}.
+     */
+    public void setRenderDistanceBlocks(float renderDistanceBlocks) {
+        this.renderDistanceBlocks =
+                (Float.isFinite(renderDistanceBlocks) && renderDistanceBlocks > 0.0f)
+                        ? renderDistanceBlocks
+                        : 0.0f;
     }
 
     /** Sets the eye fluid submersion code ({@code 0 = air}, clamped {@code >= 0}). */
@@ -573,6 +590,7 @@ public final class RenderFrameSync {
         putFloatLe(frame, baseOffset + HF_CAM_PITCH, pitch);
         putIntLe(frame, baseOffset + HF_EYE_IN_WATER, eyeInWater);
         putFloatLe(frame, baseOffset + HF_DEPTH_FAR, depthFar);
+        putFloatLe(frame, baseOffset + HF_RENDER_DISTANCE, renderDistanceBlocks);
         writeMatrixLe(frame, baseOffset + HF_GBUFFER_MV, modelView);
         writeMatrixLe(frame, baseOffset + HF_GBUFFER_PROJ, projection);
         putFloatLe(frame, baseOffset + UBO_CAM_POS, (float) camX);
@@ -627,6 +645,11 @@ public final class RenderFrameSync {
     /** Returns the far clip plane distance. */
     public float getDepthFar() {
         return depthFar;
+    }
+
+    /** Returns the chunk render distance in blocks ({@code 0.0f} when unset or invalid). */
+    public float getRenderDistanceBlocks() {
+        return renderDistanceBlocks;
     }
 
     /** Returns the eye fluid submersion code ({@code 0 = air}). */

@@ -82,6 +82,7 @@ public final class Mc26PatchPlan {
     public static final String CLS_RENDER_SYSTEM = "com/mojang/blaze3d/systems/RenderSystem";
     public static final String CLS_PACK_REPOSITORY = "net/minecraft/server/packs/repository/PackRepository";
     public static final String CLS_REPOSITORY_SOURCE = "net/minecraft/server/packs/repository/RepositorySource";
+    public static final String CLS_COMMANDS = "net/minecraft/commands/Commands";
 
     // Commonly referenced vanilla 26.1.2 method descriptors.
     public static final String DESC_MC_INIT = "(Lnet/minecraft/client/main/GameConfig;)V";
@@ -162,6 +163,8 @@ public final class Mc26PatchPlan {
             + "Lnet/minecraft/client/renderer/fog/FogData;";
     public static final String DESC_PACK_REPOSITORY_INIT =
         "([L" + CLS_REPOSITORY_SOURCE + ";)V";
+    public static final String DESC_PERFORM_PREFIXED_COMMAND =
+        "(Lnet/minecraft/commands/CommandSourceStack;Ljava/lang/String;)V";
 
     /** Runtime side where a hook is installed. */
     public enum Domain {
@@ -236,6 +239,7 @@ public final class Mc26PatchPlan {
     private static final MethodHook HEADLESS_WINDOW_HOOK;
     private static final MethodHook PACK_REPOSITORY_HOOK;
     private static final List<MethodHook> PACK_REPOSITORY_HOOKS;
+    private static final MethodHook COMMANDS_HOOK;
     private static final List<MethodHook> GBUFFER_HOOKS;
     private static final List<MethodHook> CLIENT_WINDOW_HEADLESS_HOOKS;
     private static final List<MethodHook> BRIDGE_CLIENT_WINDOW_HEADLESS_HOOKS;
@@ -661,6 +665,22 @@ public final class Mc26PatchPlan {
         gbufferList.add(gbCloudsTail);
         GBUFFER_HOOKS = Collections.unmodifiableList(gbufferList);
 
+        // Shared bootstrap command dispatch hook on Commands.performPrefixedCommand (verified against
+        // minecraft-26.1.2-client.jar), reusing the existing MarrowBridge.onCommandExec callback
+        // shared with 1.7.10 and 1.21.1. Kept outside ALL_SPECS so ALL_SPECS stays 1-to-1 with Bridge26.
+        // Client tooltip width clamp HEAD_FILTER hooks (DefaultTooltipPositioner and MenuTooltipPositioner
+        // positionTooltip(IIIIII)Lorg/joml/Vector2ic; -> MarrowBridge.clampTooltipScreenWidth(I)I) wait
+        // on W25-GBUF-LIVE-TERRAIN adding MarrowBridge.clampTooltipScreenWidth to avoid NoSuchMethodError
+        // at runtime (mappings landed in 9f0ecad).
+        COMMANDS_HOOK = MethodHook.head(
+            "performPrefixedCommand", DESC_PERFORM_PREFIXED_COMMAND,
+            BRIDGE_OWNER, "onCommandExec", "(Ljava/lang/Object;Ljava/lang/String;I)V",
+            Arg.ALOAD_1, Arg.ALOAD_2, Arg.intConst(HostAbi.MC_26_1_2));
+        appendHook(hooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
+        appendHook(serverHooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
+        appendHook(bridgeHooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
+        appendHook(bridgeServerHooksByOwner, CLS_COMMANDS, COMMANDS_HOOK);
+
         Map<String, List<MethodHook>> frozenHooks = freezeHookMap(hooksByOwner);
         Map<String, List<MethodHook>> frozenServerHooks = freezeHookMap(serverHooksByOwner);
         Map<String, List<MethodHook>> frozenBridgeHooks = freezeHookMap(bridgeHooksByOwner);
@@ -857,6 +877,11 @@ public final class Mc26PatchPlan {
     /** Returns the bootstrap {@code PackRepository.<init>} argument-wrap hook descriptor. */
     public static MethodHook packRepositoryHook() {
         return PACK_REPOSITORY_HOOK;
+    }
+
+    /** Returns the bootstrap {@code Commands.performPrefixedCommand} hook descriptor. */
+    public static MethodHook commandsHook() {
+        return COMMANDS_HOOK;
     }
 
     /** Returns the client-only bootstrap {@code MarrowBridge} G-buffer hooks (kept outside {@link #allSpecs()}). */
