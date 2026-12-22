@@ -253,6 +253,8 @@ pub struct ShaderHostState {
     priv block_map_gate_handle: u64
     /// Active external `.zip` slot index seen when cached block-entity metadata was refreshed.
     priv block_map_zip_slot: u32
+    /// Deterministic 64-bit `XXH64` digest of `active_compiled_pack.graph.blocks` when cached.
+    priv block_map_hash: u64
     /// `true` when `block_entity_lut` must be rebaked against the current `block_index`.
     priv block_entity_lut_dirty: bool
 }
@@ -353,6 +355,7 @@ pub fn ShaderHostState.new() -> ShaderHostState {
         has_block_map_cache: false,
         block_map_gate_handle: 0u64,
         block_map_zip_slot: 0xFFFF_FFFFu32,
+        block_map_hash: 0u64,
         block_entity_lut_dirty: false,
     }
 }
@@ -1062,16 +1065,88 @@ priv fn sh_lookup_bare_block_entity_u16(idx: glsl.FastBlockIdIndex, block_id: st
     }
 }
 
+priv const SH_BLOCK_MAP_HASH_SEED: u64 = 0x5348_424D_4150_5631u64
+
+@budget(max_heap_allocs: 0)
+priv fn sh_hash_u32_le(mut h: std.hash.Xxh64, v: u32) {
+    let buf: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut buf, 0u64, v)
+    std.hash.Xxh64.update(mut h, buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_hash_u64_le(mut h: std.hash.Xxh64, v: u64) {
+    let buf: [u8; 8] = [0u8; 8]
+    wire.put_u64_le(mut buf, 0u64, v)
+    std.hash.Xxh64.update(mut h, buf)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_hash_str_lp(mut h: std.hash.Xxh64, s: str) {
+    let raw: [u8] = s
+    sh_hash_u64_le(mut h, raw.len())
+    std.hash.Xxh64.update(mut h, raw)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_hash_block_id_table(table: glsl.BlockIdTable) -> u64 {
+    let h: std.hash.Xxh64 = std.hash.Xxh64.new(SH_BLOCK_MAP_HASH_SEED)
+    let n: u64 = table.mappings.len()
+    sh_hash_u64_le(mut h, n)
+    let i: u64 = 0u64
+    while i < n {
+        if table.mappings.get_view(i) is .Some(m) {
+            let biased_id: u32 = (m.entity_id.to_i64() + 2147483648i64).to_u32()
+            sh_hash_u32_le(mut h, biased_id)
+            sh_hash_str_lp(mut h, m.block_id)
+            let pn: u64 = m.properties.len()
+            sh_hash_u64_le(mut h, pn)
+            let j: u64 = 0u64
+            while j < pn {
+                if m.properties.get_view(j) is .Some(p) {
+                    sh_hash_str_lp(mut h, p.key)
+                    sh_hash_str_lp(mut h, p.value)
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    std.hash.Xxh64.finish(h)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_compiled_pack_matches_entry(cp: CompiledZipPack, entry: ZipPackMeta) -> bool {
+    // Match upsert_zip_meta identity: compare path when either side has one, so duplicate
+    // display names with disambiguated slugs stay distinct even before GPU activation.
+    if !entry.path.is_empty() || !cp.meta.path.is_empty() {
+        return cp.meta.path == entry.path
+    }
+    !entry.id.is_empty() && cp.meta.id == entry.id
+}
+
 @budget(max_heap_allocs: 0)
 priv fn sh_is_zip_block_map_active(st: ShaderHostState) -> bool {
     let .Some(zidx) = st.active_zip_pack else { return false }
-    if zidx.to_u64() >= st.zip_packs.len() || st.pending_zip_recompile {
+    let zi: u64 = zidx.to_u64()
+    if zi >= st.zip_packs.len() || st.pending_zip_recompile {
         return false
     }
     if st.pass_rt.ready && bs_pass_rt_pack_mismatch(st) {
         return false
     }
-    st.active_compiled_pack.is_some()
+    match st.active_compiled_pack {
+        .Some(cp) => match st.zip_packs.get_view(zi) {
+            .Some(entry) => sh_compiled_pack_matches_entry(cp, entry),
+            .None => false,
+        },
+        .None => false,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_active_gate_handle(st: ShaderHostState) -> u64 {
+    if st.pass_rt.ready { st.pass_rt.stage_gate_handle } else { 0u64 }
 }
 
 @budget(max_heap_allocs: 0)
@@ -1098,6 +1173,7 @@ priv fn sh_clear_block_map_cache(mut st: ShaderHostState, reset_gate: bool) {
     st.pack_water_entity_id = wire.MC_ENTITY_UNMAPPED
     st.pack_lava_entity_id = wire.MC_ENTITY_UNMAPPED
     st.pack_block_rule_count = 0u32
+    st.block_map_hash = 0u64
     st.block_map_zip_slot = 0xFFFF_FFFFu32
     if reset_gate {
         st.block_map_gate_handle = 0u64
@@ -1123,17 +1199,19 @@ pub fn sh_sync_block_map_meta(mut st: ShaderHostState) -> bool {
         return was_cached
     }
     let .Some(zidx) = st.active_zip_pack else { return false }
-    let gh: u64 = st.pass_rt.stage_gate_handle
+    let gh: u64 = sh_active_gate_handle(st)
     if st.has_block_map_cache && st.block_map_zip_slot == zidx && gh != 0u64 && st.block_map_gate_handle == gh {
         return false
     }
     let water: u16 = wire.MC_ENTITY_UNMAPPED
     let lava: u16 = wire.MC_ENTITY_UNMAPPED
     let rules: u32 = 0u32
+    let digest: u64 = 0u64
     if st.active_compiled_pack is .Some(cp) {
         water = sh_lookup_bare_block_entity_u16(cp.block_index, "minecraft:water")
         lava = sh_lookup_bare_block_entity_u16(cp.block_index, "minecraft:lava")
         rules = sh_clamp_u32(cp.block_index.rule_count())
+        digest = sh_hash_block_id_table(cp.graph.blocks)
     }
     if st.has_block_map_cache
         && st.block_map_zip_slot == zidx
@@ -1142,12 +1220,14 @@ pub fn sh_sync_block_map_meta(mut st: ShaderHostState) -> bool {
         && st.pack_water_entity_id == water
         && st.pack_lava_entity_id == lava
         && st.pack_block_rule_count == rules
+        && st.block_map_hash == digest
     {
         return false
     }
     st.pack_water_entity_id = water
     st.pack_lava_entity_id = lava
     st.pack_block_rule_count = rules
+    st.block_map_hash = digest
     st.has_block_map_cache = true
     st.block_map_zip_slot = zidx
     st.block_map_gate_handle = gh
@@ -1163,6 +1243,7 @@ pub fn sh_sync_block_map_meta(mut st: ShaderHostState) -> bool {
 pub fn sh_notify_block_map_changed(mut st: ShaderHostState) -> u32 {
     st.has_block_map_cache = false
     st.block_map_gate_handle = 0u64
+    st.block_map_hash = 0u64
     let changed: bool = sh_sync_block_map_meta(mut st)
     if !changed {
         sh_bump_block_map_epoch(mut st)
@@ -1242,20 +1323,54 @@ pub fn sh_clear_block_state_registry(mut st: ShaderHostState) {
     st.block_entity_lut_dirty = false
 }
 
-/// Returns `true` when `st.block_entity_lut` is stale relative to `st.block_map_epoch` or
-/// `st.block_state_registry` and should be refreshed with `sh_rebake_block_entity_lut`.
 @budget(max_heap_allocs: 0)
-pub fn sh_block_entity_lut_needs_rebake(st: ShaderHostState) -> bool {
+priv fn sh_lut_fields_dirty(st: ShaderHostState) -> bool {
     st.block_entity_lut_dirty
         || st.block_entity_lut_epoch != st.block_map_epoch
         || st.block_entity_lut.len() != st.block_state_registry.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sh_block_map_cache_stale(st: ShaderHostState) -> bool {
+    if !sh_is_zip_block_map_active(st) {
+        return st.has_block_map_cache
+    }
+    if !st.has_block_map_cache {
+        return true
+    }
+    let .Some(zidx) = st.active_zip_pack else { return true }
+    if st.block_map_zip_slot != zidx {
+        return true
+    }
+    let gh: u64 = sh_active_gate_handle(st)
+    if gh != 0u64 {
+        return st.block_map_gate_handle != gh
+    }
+    if st.block_map_gate_handle != 0u64 {
+        return true
+    }
+    match st.active_compiled_pack {
+        .Some(cp) => sh_clamp_u32(cp.block_index.rule_count()) != st.pack_block_rule_count
+            || sh_lookup_bare_block_entity_u16(cp.block_index, "minecraft:water") != st.pack_water_entity_id
+            || sh_lookup_bare_block_entity_u16(cp.block_index, "minecraft:lava") != st.pack_lava_entity_id
+            || sh_hash_block_id_table(cp.graph.blocks) != st.block_map_hash,
+        .None => true,
+    }
+}
+
+/// Returns `true` when `st.block_entity_lut` is stale relative to the active block-entity
+/// mapping, `st.block_map_epoch`, or `st.block_state_registry` and should be refreshed with
+/// `sh_rebake_block_entity_lut`.
+@budget(max_heap_allocs: 0)
+pub fn sh_block_entity_lut_needs_rebake(st: ShaderHostState) -> bool {
+    sh_lut_fields_dirty(st) || sh_block_map_cache_stale(st)
 }
 
 /// Rebakes `st.block_entity_lut` from the active shaderpack's `block_index` and registered
 /// block-state strings whenever stale. Returns `true` if the LUT was rebuilt.
 pub fn sh_rebake_block_entity_lut(mut st: ShaderHostState) -> bool {
     let _: bool = sh_sync_block_map_meta(mut st)
-    if !sh_block_entity_lut_needs_rebake(st) {
+    if !sh_lut_fields_dirty(st) {
         return false
     }
     let n: u64 = st.block_state_registry.len()
@@ -2361,7 +2476,11 @@ pub fn sh_world_post_run_zip(
                     if st.active_zip_pack is .Some(zidx) && zidx.to_u64() < st.zip_packs.len() {
                         st.pass_rt.pack_id = st.zip_packs[zidx.to_u64()].id.clone()
                     }
-                    let keep_bm_gate: bool = st.has_block_map_cache && st.block_map_gate_handle != 0u64
+                    let same_map: bool = match st.active_compiled_pack {
+                        .Some(cp_now) => sh_hash_block_id_table(cp_now.graph.blocks) == st.block_map_hash,
+                        .None => false,
+                    }
+                    let keep_bm_gate: bool = st.has_block_map_cache && st.block_map_gate_handle != 0u64 && same_map
                     bs_reset_gpu_lighting_flags(mut st)
                     if keep_bm_gate && st.has_block_map_cache {
                         st.block_map_gate_handle = st.pass_rt.stage_gate_handle

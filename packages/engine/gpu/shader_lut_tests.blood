@@ -239,3 +239,127 @@ test "shader_host tracks block_map_epoch, bakes u16 LUT, and exports meta/LUT wi
         destroy(mut st)
     }
 }
+
+test "shader_host requires compiled pack to match selected entry when GPU runtime is idle" {
+    let states: [str; 2] = ["minecraft:water", "minecraft:stone"]
+    let zip_a: Vec<u8> = slt_build_pack_zip("block.32000=minecraft:water\nblock.7=minecraft:stone\n")
+    let zip_b: Vec<u8> = slt_build_pack_zip("block.20000=minecraft:water\nblock.11=minecraft:stone\n")
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    let st: ShaderHostState = ShaderHostState.new()
+    let .Ok(slot_a) = load_and_select_zip_pack(mut st, "PackA", "pack_a.zip", zip_a.view_of(), 0i32, opts, cfg) else { assert false; return }
+    assert slot_a == 0u32
+    sh_set_block_state_registry(mut st, states)
+    let ep_a: u32 = st.block_map_epoch
+    assert ep_a == 1u32
+    assert st.pack_water_entity_id == 32000u16
+    assert st.block_entity_lut[0] == 32000u16 && st.block_entity_lut[1] == 7u16
+
+    // Register PackB without compiling it as active_compiled_pack, then select PackB.
+    let .Ok(slot_b) = register_zip_pack(mut st, "PackB", "pack_b.zip", zip_b.view_of(), 0i32, "", no_ov.view_of()) else { assert false; return }
+    assert slot_b == 1u32
+    assert select_zip_pack(mut st, slot_b, true)
+
+    // Exports and direct bakes must immediately report unmapped (0) instead of PackA's IDs.
+    assert sh_pack_water_entity_id(st) == 0u16
+    let .Some(mb) = wire.decode_shader_pack_meta_wire(sh_export_shader_pack_meta_wire(st)) else { assert false; return }
+    assert mb.water_entity_id == 0i32 && mb.lava_entity_id == 0i32 && mb.block_rule_count == 0u32
+    let direct_b: Vec<u16> = bake_mc_block_entity_lut_u16(st, states)
+    assert direct_b[0] == 0u16 && direct_b[1] == 0u16
+    let out_b: [u8; 4] = [0xFFu8; 4]
+    assert sh_export_block_entity_lut_bytes(st, mut out_b) == 4u64
+    assert out_b[0] == 0u8 && out_b[1] == 0u8 && out_b[2] == 0u8 && out_b[3] == 0u8
+    assert sh_block_entity_lut_needs_rebake(st)
+
+    // Syncing clears the cache, zeroes the LUT, and advances the epoch monotonically.
+    assert sh_sync_block_map_meta(mut st)
+    let ep_b: u32 = st.block_map_epoch
+    assert ep_b > ep_a
+    assert st.pack_water_entity_id == 0u16
+    assert st.pack_block_rule_count == 0u32
+    assert st.block_entity_lut[0] == 0u16 && st.block_entity_lut[1] == 0u16
+    assert !sh_sync_block_map_meta(mut st)
+
+    // Selecting PackA again re-exposes PackA's compiled map and bumps the epoch.
+    assert select_zip_pack(mut st, slot_a, true)
+    assert sh_rebake_block_entity_lut(mut st)
+    assert st.block_map_epoch > ep_b
+    assert st.block_entity_lut[0] == 32000u16 && st.block_entity_lut[1] == 7u16
+
+    // Duplicate display names at distinct paths stay isolated even before GPU activation.
+    let dup: ShaderHostState = ShaderHostState.new()
+    let .Ok(d0) = register_zip_pack(mut dup, "Same", "dir1/same.zip", zip_a.view_of(), 0i32, "", no_ov.view_of()) else { assert false; return }
+    let .Ok(d1) = load_and_select_zip_pack(mut dup, "Same", "dir2/same.zip", zip_b.view_of(), 0i32, opts, cfg) else { assert false; return }
+    assert d0 == 0u32 && d1 == 1u32
+    assert sh_sync_block_map_meta(mut dup)
+    assert dup.pack_water_entity_id == 20000u16
+    assert select_zip_pack(mut dup, d0, true)
+    assert sh_sync_block_map_meta(mut dup)
+    assert dup.pack_water_entity_id == 0u16
+
+    // Empty-path packs match strictly by id.
+    let emp: ShaderHostState = ShaderHostState.new()
+    assert load_and_select_zip_pack(mut emp, "Alpha", "", zip_a.view_of(), 0i32, opts, cfg) is .Ok(0u32)
+    assert sh_sync_block_map_meta(mut emp)
+    assert emp.pack_water_entity_id == 32000u16
+    let .Ok(e1) = register_zip_pack(mut emp, "Beta", "", zip_b.view_of(), 0i32, "", no_ov.view_of()) else { assert false; return }
+    assert select_zip_pack(mut emp, e1, true)
+    assert sh_sync_block_map_meta(mut emp)
+    assert emp.pack_water_entity_id == 0u16
+}
+
+test "shader_host detects same-path CPU reload changes with equal water, lava, and rule count" {
+    let states: [str; 3] = [
+        "minecraft:stone",
+        "minecraft:oak_leaves[persistent=false]",
+        "minecraft:oak_leaves[persistent=true]",
+    ]
+    let zip7: Vec<u8> = slt_build_pack_zip("block.7=minecraft:stone\n")
+    let zip9: Vec<u8> = slt_build_pack_zip("block.9=minecraft:stone\n")
+    let zip_leaf_f: Vec<u8> = slt_build_pack_zip("block.12=minecraft:oak_leaves:persistent=false\n")
+    let zip_leaf_t: Vec<u8> = slt_build_pack_zip("block.12=minecraft:oak_leaves:persistent=true\n")
+    let opts: ShaderPackOptions = ShaderPackOptions.new()
+    let cfg: CoreUpgradeConfig = CoreUpgradeConfig.default_330()
+
+    let st: ShaderHostState = ShaderHostState.new()
+    assert load_and_select_zip_pack(mut st, "Stone", "stone.zip", zip7.view_of(), 0i32, opts, cfg) is .Ok(0u32)
+    sh_set_block_state_registry(mut st, states)
+    let ep1: u32 = st.block_map_epoch
+    assert ep1 == 1u32
+    assert st.block_entity_lut[0] == 7u16 && st.block_entity_lut[1] == 0u16 && st.block_entity_lut[2] == 0u16
+
+    // Steady-state CPU sync and exports run with zero heap allocations.
+    let buf: [u8; 6] = [0u8; 6]
+    let _: u64 = slt_zero_alloc_exports(mut st, mut buf)
+    assert st.block_map_epoch == ep1
+
+    // Reloading identical rules keeps the epoch unchanged.
+    assert load_and_select_zip_pack(mut st, "Stone", "stone.zip", zip7.view_of(), 0i32, opts, cfg) is .Ok(0u32)
+    assert !sh_block_entity_lut_needs_rebake(st)
+    assert !sh_rebake_block_entity_lut(mut st)
+    assert st.block_map_epoch == ep1
+
+    // Reloading the same path with block.9 instead of block.7 bumps epoch and updates LUT.
+    assert load_and_select_zip_pack(mut st, "Stone", "stone.zip", zip9.view_of(), 0i32, opts, cfg) is .Ok(0u32)
+    assert sh_block_entity_lut_needs_rebake(st)
+    assert sh_rebake_block_entity_lut(mut st)
+    let ep2: u32 = st.block_map_epoch
+    assert ep2 > ep1
+    assert st.block_entity_lut_epoch == ep2
+    assert st.block_entity_lut[0] == 9u16
+    assert !sh_block_entity_lut_needs_rebake(st)
+
+    // Changing only a property filter with the same rule count and entity ID also rebakes.
+    assert load_and_select_zip_pack(mut st, "Stone", "stone.zip", zip_leaf_f.view_of(), 0i32, opts, cfg) is .Ok(0u32)
+    assert sh_rebake_block_entity_lut(mut st)
+    let ep3: u32 = st.block_map_epoch
+    assert ep3 > ep2
+    assert st.block_entity_lut[0] == 0u16 && st.block_entity_lut[1] == 12u16 && st.block_entity_lut[2] == 0u16
+
+    assert load_and_select_zip_pack(mut st, "Stone", "stone.zip", zip_leaf_t.view_of(), 0i32, opts, cfg) is .Ok(0u32)
+    assert sh_rebake_block_entity_lut(mut st)
+    assert st.block_map_epoch > ep3
+    assert st.block_entity_lut[0] == 0u16 && st.block_entity_lut[1] == 0u16 && st.block_entity_lut[2] == 12u16
+}

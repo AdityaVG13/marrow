@@ -1162,3 +1162,106 @@ test "mmdl2 emits parallel mc_Entity sidecar while keeping pad_or_chunk_id and F
     assert hv.pad_or_chunk_id == 99u16
     assert (hv.material_bits & FAST_MAT_POS_BIASED) != 0u8
 }
+
+@budget(max_heap_allocs: 0)
+priv fn m2t_budget_mid_batch_enable(
+    pack: Mmdl2Pack,
+    raw: [u8],
+    lay: Mmdl2Layout,
+    sec: PaddedSection18,
+    biome: Mmdl2BiomeColor,
+    mut s_pack: MesherScratch,
+    mut s_raw: MesherScratch,
+    mut s_toggle: MesherScratch,
+) -> u32 {
+    let q0: u32 = emit_mmdl2_state_quads(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut s_pack)
+    let q1: u32 = emit_mmdl2_state_quads_with_entity(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, 9u16, mut s_pack)
+
+    let r0: u32 = emit_mmdl2_raw_state_quads(raw, lay, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut s_raw)
+    let r1: u32 = emit_mmdl2_raw_state_quads_with_entity(raw, lay, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, 9u16, mut s_raw)
+
+    let t0: u32 = emit_mmdl2_state_quads(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut s_toggle)
+    s_toggle.set_emit_mc_entity(true)
+    let t1: u32 = emit_mmdl2_state_quads_with_entity(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, 9u16, mut s_toggle)
+    s_toggle.set_emit_mc_entity(false)
+    let t2: u32 = emit_mmdl2_state_quads(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, mut s_toggle)
+    s_toggle.set_emit_mc_entity(true)
+    let t3: u32 = emit_mmdl2_state_quads_with_entity(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, biome, 1u16, 11u16, mut s_toggle)
+    q0 + q1 + r0 + r1 + t0 + t1 + t2 + t3
+}
+
+test "mmdl2 enabling mc_Entity emission mid-batch zero-pads earlier quads without shifting IDs" {
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    pack.quads.push(Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 1.0f32, 0u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 1.0f32, 65535u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 0.0f32, 65535u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    })
+    pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1u16, 0u8))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_CUTOUT, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    let raw: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let .Ok(lay) = mmdl2_validate(raw.view_of()) else { assert false; return }
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(0i32, 0i32, 0i32, 1u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CUTOUT, 0u8, TINT_WHITE)
+    let biome: Mmdl2BiomeColor = Mmdl2BiomeColor.white()
+    let b: u64 = fast_bucket_index(FAST_PASS_CUTOUT, FACE_UP)
+
+    let s_pack: MesherScratch = MesherScratch.with_quad_capacity(4u64)
+    let s_raw: MesherScratch = MesherScratch.with_quad_capacity(4u64)
+    let s_toggle: MesherScratch = MesherScratch.with_quad_capacity(8u64)
+    s_pack.reserve_entity_bucket(FAST_PASS_CUTOUT, FACE_UP, 4u64)
+    s_raw.reserve_entity_bucket(FAST_PASS_CUTOUT, FACE_UP, 4u64)
+    s_toggle.reserve_entity_bucket(FAST_PASS_CUTOUT, FACE_UP, 8u64)
+
+    assert m2t_budget_mid_batch_enable(pack, raw.view_of(), lay, sec, biome, mut s_pack, mut s_raw, mut s_toggle) == 8u32
+    assert s_pack.total_entity_vertices() == 8u32
+    assert s_raw.total_entity_vertices() == 8u32
+    assert s_pack.entity_buckets[b].len() == 8u64
+    assert s_raw.entity_buckets[b].len() == 8u64
+
+    let packed_p: [u16; 8] = [0xFFFFu16; 8]
+    let packed_r: [u16; 8] = [0xFFFFu16; 8]
+    let packed_le: [u8; 16] = [0xAAu8; 16]
+    assert s_pack.pack_entities_into(mut packed_p) == 8u64
+    assert s_raw.pack_entities_into(mut packed_r) == 8u64
+    assert s_pack.pack_entities_le_into(mut packed_le) == 16u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let want: u16 = if i < 4u64 { 0u16 } else { 9u16 }
+        assert packed_p[i] == want
+        assert packed_r[i] == want
+        assert prim.read_u16_le(packed_le, i * 2u64) == .Some(want)
+        i += 1u64
+    }
+
+    assert s_toggle.total_entity_vertices() == 16u32
+    let packed_t: [u16; 16] = [0xFFFFu16; 16]
+    assert s_toggle.pack_entities_into(mut packed_t) == 16u64
+    let ti: u64 = 0u64
+    while ti < 16u64 {
+        let want: u16 = if ti < 4u64 {
+            0u16
+        } else if ti < 8u64 {
+            9u16
+        } else if ti < 12u64 {
+            0u16
+        } else {
+            11u16
+        }
+        assert packed_t[ti] == want
+        ti += 1u64
+    }
+}
