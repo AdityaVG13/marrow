@@ -190,7 +190,7 @@ test "ember_v2_forge_gui_fluid_tank_tooltip_and_39_slots" {
         render_forge_gui_v2(mut screen, mut forge, th, opts)
     }
     assert !drawn_closed
-    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() }) == 0u64
+    assert std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 { s.tree.len() + s.surfaces.len() }) == 0u64
 
     // Opening at a non-forge block returns false; opening on a matching ember:forge block opens.
     provide { marrow.SimHostV2(sim) } {
@@ -220,6 +220,15 @@ test "ember_v2_forge_gui_fluid_tank_tooltip_and_39_slots" {
     assert drawn_open
 
     let gui_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+        let saw_backdrop: bool = s.surfaces.len() > 0u64
+            && s.surfaces[0u64].0 == marrow.UiLayer.Base
+            && s.surfaces[0u64].1.x == 0.0f32
+            && s.surfaces[0u64].1.y == 0.0f32
+            && s.surfaces[0u64].1.w == s.viewport_w.to_f32()
+            && s.surfaces[0u64].1.h == s.viewport_h.to_f32()
+            && s.surfaces[0u64].2.mode == marrow.SURF_SOLID_RECT
+            && s.surfaces[0u64].2.rgba0 == 0x101010C0u32
+            && s.surfaces[0u64].2.radius_px == 0u8
         let saw_fluid_tint: bool = false
         let saw_tooltip_bg: bool = false
         let i: u64 = 0u64
@@ -278,6 +287,7 @@ test "ember_v2_forge_gui_fluid_tank_tooltip_and_39_slots" {
             && saw_fuel
             && saw_output
             && inv_slots == 36u64
+            && saw_backdrop
             && saw_fluid_tint
             && saw_tooltip_bg
     })
@@ -1438,28 +1448,29 @@ test "ember_v2_pedestal_relic_showcase_and_smelting_forge_sparks" {
     ev.z = 3i32
     ev.block_hash = pedestal_id()
     marrow.sim_set_event_context(sim, ev)
-    provide { marrow.SimHostV2(sim) } {
+    let ped_shell_mid: u32 = provide { marrow.SimHostV2(sim) } {
         on_init()
         assert on_block_place()
-        assert on_world_render_instanced() == 2u32
+        assert on_world_render_instanced() == 1u32
+        live_state_snapshot().pedestal_mesh_id
     }
     let ped_relic_mid: u32 = std.sync.Shared.with_mutex<marrow.SimState, u32>(sim, |mut s: marrow.SimState| -> u32 {
-        if s.mesh_draws.len() == 2u64 && s.bone_uploads.len() == 1u64 {
-            s.mesh_draws[1u64].mesh_id
+        if s.mesh_draws.len() == 1u64 && s.bone_uploads.len() == 1u64 {
+            s.mesh_draws[0u64].mesh_id
         } else {
             0u32
         }
     })
-    assert ped_relic_mid != 0u32
+    assert ped_relic_mid != 0u32 && ped_relic_mid != ped_shell_mid
 
-    // Interacting toggles the floating relic off and releases its mesh handle.
+    // Interacting toggles the floating relic off and releases its mesh handle without drawing an opaque pedestal shell.
     let ev_use: marrow.EventContext = ev
     ev_use.hook_id = 22u16
     marrow.sim_set_event_context(sim, ev_use)
     marrow.sim_advance_frame(sim)
     provide { marrow.SimHostV2(sim) } {
         assert on_block_interact()
-        assert on_world_render_instanced() == 1u32
+        assert on_world_render_instanced() == 0u32
         assert !marrow.GpuV2.mesh_unregister(ped_relic_mid)
     }
 
@@ -1978,7 +1989,7 @@ test "ember_v2_light_mat_normalized_and_idle_render_budget" {
         assert v2t_budget_on_world_render_idle() == 0u32
     }
 
-    // Placed pedestal and pedestal-mounted relic both emit [240, 240, 0, 255].
+    // Placed pedestal leaves the textured vanilla block model uncovered; only the floating relic emits [240, 240, 0, 255].
     let ev_ped: marrow.EventContext = marrow.event_context_empty()
     ev_ped.hook_id = 20u16
     ev_ped.dim = 0i32
@@ -1987,16 +1998,16 @@ test "ember_v2_light_mat_normalized_and_idle_render_budget" {
     ev_ped.z = 3i32
     ev_ped.block_hash = pedestal_id()
     marrow.sim_set_event_context(sim, ev_ped)
-    provide { marrow.SimHostV2(sim) } {
+    let ped_mesh_id: u32 = provide { marrow.SimHostV2(sim) } {
         assert on_block_place_v2()
-        assert on_world_render_instanced() == 2u32
+        assert on_world_render_instanced() == 1u32
+        live_state_snapshot().pedestal_mesh_id
     }
     let ped_lm_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
-        s.mesh_draws.len() == 2u64
+        s.mesh_draws.len() == 1u64
+            && s.mesh_draws[0u64].mesh_id != ped_mesh_id
             && s.mesh_draws[0u64].instances.len() == 1u64
-            && s.mesh_draws[1u64].instances.len() == 1u64
             && v2t_lm_eq(s.mesh_draws[0u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
-            && v2t_lm_eq(s.mesh_draws[1u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
     })
     assert ped_lm_ok
 
@@ -2144,14 +2155,15 @@ test "ember_v2_setblock_interact_lazy_registers_forge_and_pedestal" {
     ev_p.z = 9i32
     ev_p.block_hash = pedestal_id()
     marrow.sim_set_event_context(sim, ev_p)
-    provide { marrow.SimHostV2(sim) } {
+    let sb_ped_mid: u32 = provide { marrow.SimHostV2(sim) } {
         assert on_block_interact_v2()
-        assert on_world_render_instanced() == 2u32
+        assert on_world_render_instanced() == 1u32
+        live_state_snapshot().pedestal_mesh_id
     }
     let sb_ped_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
-        s.mesh_draws.len() == 2u64
+        s.mesh_draws.len() == 1u64
+            && s.mesh_draws[0u64].mesh_id != sb_ped_mid
             && v2t_lm_eq(s.mesh_draws[0u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
-            && v2t_lm_eq(s.mesh_draws[1u64].instances[0u64].light_mat, 240u8, 240u8, 0u8, 255u8)
     })
     assert sb_ped_ok
 
@@ -2159,9 +2171,9 @@ test "ember_v2_setblock_interact_lazy_registers_forge_and_pedestal" {
     marrow.sim_advance_frame(sim)
     provide { marrow.SimHostV2(sim) } {
         assert on_block_interact_v2()
-        assert on_world_render_instanced() == 1u32
+        assert on_world_render_instanced() == 0u32
         assert on_block_interact_v2()
-        assert on_world_render_instanced() == 2u32
+        assert on_world_render_instanced() == 1u32
     }
     let ev_pbrk: marrow.EventContext = ev_p
     ev_pbrk.hook_id = 21u16
