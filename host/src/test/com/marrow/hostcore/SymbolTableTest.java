@@ -107,6 +107,7 @@ public final class SymbolTableTest {
         testSymbolTableBinding();
         testTransformCache();
         testHostDiagRing();
+        testSymbolTableScratchAndUtf8Lookups();
         if (mvmapDir != null) {
             testRealBloodMvmaps(mvmapDir);
         } else {
@@ -649,6 +650,82 @@ public final class SymbolTableTest {
         checkEq(0, errors.get(), "no concurrent exceptions");
         checkEq((long) threads * perThread, conc.totalRecorded(), "all concurrent writes counted");
         checkEq(256, conc.size(), "concurrent ring bounded at 256");
+
+        // Null code/message, null appendJsonString, oversized code, and surrogate-pair truncation boundary.
+        HostDiagRing edge = new HostDiagRing(8, 0L, () -> 100L, () -> 100L);
+        check(edge.record(HostDiagRing.Severity.INFO, null, 0, null), "null code/message accepted");
+        HostDiagRing.Entry ne = edge.snapshot().get(0);
+        checkEq("", ne.code(), "null code normalized to empty");
+        checkEq("", ne.message(), "null message normalized to empty");
+
+        StringBuilder sbNull = new StringBuilder();
+        HostDiagRing.appendJsonString(sbNull, null);
+        checkEq("null", sbNull.toString(), "appendJsonString(null) emits JSON null");
+
+        StringBuilder longMsg = new StringBuilder(4100);
+        for (int i = 0; i < 4092; i++) {
+            longMsg.append('a');
+        }
+        longMsg.append("\uD83D\uDE00").append("tail");
+        edge.info("SURR_CUT", longMsg.toString());
+        String truncated = edge.snapshot().get(1).message();
+        check(truncated.endsWith("..."), "truncated message ends with ellipsis");
+        char beforeEllipsis = truncated.charAt(truncated.length() - 4);
+        check(!Character.isHighSurrogate(beforeEllipsis), "truncation does not split surrogate pair");
+
+        StringBuilder longCode = new StringBuilder(5000);
+        for (int i = 0; i < 5000; i++) {
+            longCode.append('X');
+        }
+        edge.warn(longCode.toString(), "bounded");
+        check(edge.snapshot().get(2).code().length() <= 4096, "oversized code truncated");
+    }
+
+    private static void testSymbolTableScratchAndUtf8Lookups() throws Exception {
+        StringBuilder longPkg = new StringBuilder();
+        for (int i = 0; i < 60; i++) {
+            longPkg.append("pkg").append(i).append('/');
+        }
+        longPkg.append("VeryLongClassName");
+        String longCls = longPkg.toString();
+        String longDesc = "(L" + longCls + ";L" + longCls + ";)V";
+
+        List<RawEntry> entries = new ArrayList<RawEntry>();
+        entries.add(new RawEntry("C\tpkg/Caff\u00e9", "obf2", "", SymbolTable.KIND_CLASS));
+        entries.add(new RawEntry("C\tpkg/\u4e2d\u6587", "obf3", "", SymbolTable.KIND_CLASS));
+        entries.add(new RawEntry("C\tpkg/\uD83D\uDE00", "obf4", "", SymbolTable.KIND_CLASS));
+        entries.add(new RawEntry("C\t" + longCls, "obfLong", "", SymbolTable.KIND_CLASS));
+        entries.add(new RawEntry("M\t" + longCls + "\tm\t" + longDesc, "om", "()V", SymbolTable.KIND_METHOD));
+        SymbolTable st = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+
+        checkEq("obf2", st.findClass("pkg/Caff\u00e9"), "2-byte UTF-8 lookup");
+        checkEq("obf3", st.findClass("pkg/\u4e2d\u6587"), "3-byte UTF-8 lookup");
+        checkEq("obf4", st.findClass("pkg/\uD83D\uDE00"), "4-byte surrogate UTF-8 lookup");
+        checkEq("obfLong", st.findClass(longCls), "long class > 512B fallback lookup");
+        SymbolTable.Entry lm = st.findMethod(longCls, "m", longDesc);
+        check(lm != null && "om".equals(lm.name()), "long method > 512B fallback lookup");
+
+        // Invalid query tokens return null.
+        check(st.findClassExact("") == null, "empty query -> null");
+        check(st.findClassExact("a\0b") == null, "NUL query -> null");
+        check(st.findClassExact("a\tb") == null, "TAB query -> null");
+        check(st.findClassExact("a\nb") == null, "LF query -> null");
+        check(st.findClassExact("a\rb") == null, "CR query -> null");
+        check(st.findClassExact("a\uD800b") == null, "lone high surrogate -> null");
+        check(st.findClassExact("a\uDC00b") == null, "lone low surrogate -> null");
+        check(st.findFieldExact("pkg/Caff\u00e9", "") == null, "empty field name -> null");
+
+        // Identity table (26.1.2) early-return still enforces null checks and passes through.
+        SymbolTable id = SymbolTable.identity(SymbolTable.MC_26_1_2);
+        check(id.findClassExact("net/minecraft/world/item/Item") == null, "identity exact miss");
+        checkEq("net/minecraft/world/item/Item", id.findClass("net/minecraft/world/item/Item"), "identity pass-through");
+        boolean npe = false;
+        try {
+            id.findClass(null);
+        } catch (NullPointerException expected) {
+            npe = true;
+        }
+        check(npe, "identity findClass(null) throws NPE");
     }
 
     private static void testRealBloodMvmaps(Path mvmapDir) throws Exception {

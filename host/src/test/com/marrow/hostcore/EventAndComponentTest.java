@@ -324,9 +324,9 @@ public final class EventAndComponentTest {
         eq(WorldEventGate.packStatePayload(42, 3), 42 | (3 << 20), "packStatePayload proxy");
         eq(WorldEventGate.hookBitForEvent(999), 0L, "unknown event hookBit == 0");
 
-        int[] xs = { 0, -12, -12345, 33554431, -33554432 };
-        int[] ys = { 0, -64, 319, 2047, -2048 };
-        int[] zs = { 0, 340, 987654, -33554432, 33554431 };
+        int[] xs = { 0, -1, -1, -12, -12345, 33554431, -33554432 };
+        int[] ys = { 0, -64, -1, -64, 319, 2047, -2048 };
+        int[] zs = { 0, -1, -1, 340, 987654, -33554432, 33554431 };
         for (int i = 0; i < xs.length; i++) {
             long p = WorldEventGate.packBlockPos(xs[i], ys[i], zs[i]);
             eq(WorldEventGate.unpackX(p), xs[i], "unpackX #" + i);
@@ -349,6 +349,25 @@ public final class EventAndComponentTest {
         byte[] padded = ("XXX" + rep + "YYY").getBytes(StandardCharsets.UTF_8);
         eq(ComponentInternBridge.xxh64(padded, 3, rep.length(), 0L), 0xFBCEA83C8A378BF1L, "xxh64 slice parity");
         check(ComponentInternBridge.xxh64(padded, 3, rep.length(), 1L) != 0xFBCEA83C8A378BF1L, "xxh64 seed alters hash");
+
+        // Bounds checks on xxh64 slice overload (prevent signed int overflow).
+        boolean threwNpe = false;
+        try {
+            ComponentInternBridge.xxh64(null, 0, 0, 0L);
+        } catch (NullPointerException expected) {
+            threwNpe = true;
+        }
+        check(threwNpe, "xxh64(null, ...) throws NPE");
+        int[][] badSlices = { { Integer.MAX_VALUE, 1 }, { -1, 1 }, { 0, -1 }, { padded.length + 1, 0 }, { padded.length, 1 } };
+        for (int i = 0; i < badSlices.length; i++) {
+            boolean threwOob = false;
+            try {
+                ComponentInternBridge.xxh64(padded, badSlices[i][0], badSlices[i][1], 0L);
+            } catch (IndexOutOfBoundsException expected) {
+                threwOob = true;
+            }
+            check(threwOob, "xxh64 rejects bad slice (" + badSlices[i][0] + "," + badSlices[i][1] + ")");
+        }
     }
 
     private static void testMcp1EmptyAndByteParity() {

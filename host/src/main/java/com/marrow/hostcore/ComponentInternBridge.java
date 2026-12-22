@@ -1566,6 +1566,10 @@ public final class ComponentInternBridge {
 
     /** Computes standard 64-bit {@code XXH64} over {@code data[off..off+len)} without allocating. */
     public static long xxh64(byte[] data, int off, int len, long seed) {
+        Objects.requireNonNull(data, "data");
+        if (!rangeValid(data, off, len)) {
+            throw new IndexOutOfBoundsException("off=" + off + ", len=" + len + ", arrayLen=" + data.length);
+        }
         int i = off;
         int end = off + len;
         long h;

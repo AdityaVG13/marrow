@@ -66,6 +66,7 @@ public final class VanillaPortBusBridgeTest {
         testStorageTransferRequestCodec();
         testRandomConservation1500Ops();
         testN10SimulateLootChestAndInternBridgeReadOnly();
+        testHardeningAndAntiDupeRollback();
 
         System.out.println("[VanillaPortBusBridgeTest] passed=" + passed + " failed=" + failed);
         if (failed > 0) {
@@ -2121,5 +2122,159 @@ public final class VanillaPortBusBridgeTest {
             }
         }
         check(ok && conserved, "1,500 random insert/extract ops conserved every (itemId, metaId) exactly");
+    }
+
+    public static final class FailingObfChest implements ObfCont {
+        final ObfStack[] slots;
+        int failSlot = -1;
+        int changed;
+        FailingObfChest(int n) {
+            slots = new ObfStack[n];
+            Arrays.fill(slots, ObfStack.NONE);
+        }
+        @Override public int mSz() { return slots.length; }
+        @Override public ObfStack mGet(int s) { return slots[s]; }
+        @Override public void mSet(int s, ObfStack st) {
+            if (s == failSlot) {
+                throw new RuntimeException("simulated setItem failure on slot " + s);
+            }
+            slots[s] = st != null ? st : ObfStack.NONE;
+        }
+        @Override public int mMax() { return 64; }
+        @Override public boolean mCanPlace(int s, ObfStack st) { return true; }
+        @Override public void mChanged() { changed++; }
+    }
+
+    private static void testHardeningAndAntiDupeRollback() throws Throwable {
+        // 1. StorageTransferRequest.decode rejects truncated idLen > avail and invalid UTF-8.
+        byte[] trunc = new byte[44];
+        trunc[16] = (byte) VanillaPortBusBridge.FACE_UP;
+        trunc[18] = 10; // declares 10 bytes, only 4 available
+        trunc[19] = 0;
+        check(StorageTransferRequest.decode(trunc, 0, trunc.length, 0) == null,
+            "StorageTransferRequest.decode rejects idLen > avail");
+
+        byte[] badUtf8 = new byte[42];
+        badUtf8[16] = (byte) VanillaPortBusBridge.FACE_UP;
+        badUtf8[18] = 2;
+        badUtf8[19] = 0;
+        badUtf8[40] = (byte) 0xFF;
+        badUtf8[41] = (byte) 0xFE;
+        check(StorageTransferRequest.decode(badUtf8, 0, badUtf8.length, 0) == null,
+            "StorageTransferRequest.decode rejects invalid UTF-8");
+
+        // 2. Negative amounts rejected cleanly on insertItem and extractItem.
+        MockOps mockOps = new MockOps();
+        VanillaPortBusBridge mockBridge = newMockBridge(mockOps, new ComponentInternBridge(), new HostDiagRing());
+        SimpleMockContainer simple = new SimpleMockContainer(4);
+        simple.putRaw(0, new MockStack("minecraft:stone", 16, 64, null));
+        TransferResult negIn = mockBridge.insertItem(simple, VanillaPortBusBridge.FACE_UP, "minecraft:stone", 0, -5L, false, true);
+        eq(0L, negIn.moved, "negative insert moved == 0");
+        eq(RejectReason.ZERO_AMOUNT, negIn.rejectReason, "negative insert rejectReason == ZERO_AMOUNT");
+        TransferResult negOut = mockBridge.extractItem(simple, VanillaPortBusBridge.FACE_DOWN, "minecraft:stone", 0, Long.MIN_VALUE, false, true);
+        eq(0L, negOut.moved, "Long.MIN_VALUE extractItem moved == 0");
+        eq(RejectReason.ZERO_AMOUNT, negOut.rejectReason, "Long.MIN_VALUE extractItem rejectReason == ZERO_AMOUNT");
+        eq(16L, mockBridge.querySummary(simple, VanillaPortBusBridge.FACE_NONE).totalItemCount, "negative ops do not mutate");
+
+        // 3. Unbound ReflectiveContainerOps.setItem throws instead of silently no-oping.
+        ReflectiveContainerOps unbound = VanillaPortBusBridge.bindReflective(
+            HostAbi.MC_26_1_2, SymbolTable.identity(HostAbi.MC_26_1_2),
+            VanillaPortBusBridgeTest.class.getClassLoader(), null, new HostDiagRing());
+        boolean threwUnbound = false;
+        try {
+            unbound.setItem(new Object(), 0, null);
+        } catch (IllegalStateException expected) {
+            threwUnbound = true;
+        }
+        check(threwUnbound, "unbound ReflectiveContainerOps.setItem throws IllegalStateException");
+
+        // 4. ReflectiveContainerOps.setItem failure propagates so partial insert does not void
+        //    and partial extract does not dupe.
+        List<RawSym> syms = new ArrayList<RawSym>();
+        addClass(syms, "net/minecraft/world/Container", ObfCont.class);
+        addClass(syms, "net/minecraft/world/item/ItemStack", ObfStack.class);
+        addClass(syms, "net/minecraft/world/item/Item", ObfItem.class);
+        addMethod(syms, "net/minecraft/world/Container", "getContainerSize", "()I", "mSz", "()I");
+        addMethod(syms, "net/minecraft/world/Container", "getItem", "(I)Lnet/minecraft/world/item/ItemStack;", "mGet", "(I)" + desc(ObfStack.class));
+        addMethod(syms, "net/minecraft/world/Container", "setItem", "(ILnet/minecraft/world/item/ItemStack;)V", "mSet", "(I" + desc(ObfStack.class) + ")V");
+        addMethod(syms, "net/minecraft/world/Container", "getMaxStackSize", "()I", "mMax", "()I");
+        addMethod(syms, "net/minecraft/world/Container", "canPlaceItem", "(ILnet/minecraft/world/item/ItemStack;)Z", "mCanPlace", "(I" + desc(ObfStack.class) + ")Z");
+        addMethod(syms, "net/minecraft/world/Container", "setChanged", "()V", "mChanged", "()V");
+        addField(syms, "net/minecraft/world/item/ItemStack", "EMPTY", "NONE", desc(ObfStack.class));
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "isEmpty", "()Z", "mEmpty", "()Z");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "getCount", "()I", "mCnt", "()I");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "setCount", "(I)V", "mSetCnt", "(I)V");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "copy", "()Lnet/minecraft/world/item/ItemStack;", "mCopy", "()" + desc(ObfStack.class));
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "mMax", "()I");
+        addMethod(syms, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "mItem", "()" + desc(ObfItem.class));
+
+        final ObfItem iron = new ObfItem("minecraft:iron_ingot", 64);
+        ItemResolver res = new ItemResolver() {
+            @Override public String getItemId(Object item) { return ((ObfItem) item).id; }
+            @Override public Object resolveItem(String id) { return "minecraft:iron_ingot".equals(id) ? iron : null; }
+        };
+        VanillaPortBusBridge refBridge = VanillaPortBusBridge.createReflective(
+            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
+            VanillaPortBusBridgeTest.class.getClassLoader(), res, null, null, new HostDiagRing());
+
+        FailingObfChest chest = new FailingObfChest(2);
+        chest.failSlot = 1;
+        TransferResult partIn = refBridge.insertItem(chest, VanillaPortBusBridge.FACE_UP, "minecraft:iron_ingot", 0, 100L, false, true);
+        eq(64L, partIn.moved, "partial insert reports only slot 0 (no void)");
+        eq(64, chest.slots[0].count, "slot 0 filled to 64");
+        check(chest.slots[1] == ObfStack.NONE, "slot 1 untouched after setItem failure");
+        check(refBridge.errorCount() > 0L, "insert setItem failure recorded in errorCount");
+
+        chest.slots[1] = new ObfStack(iron, 30);
+        TransferResult partOut = refBridge.extractItem(chest, VanillaPortBusBridge.FACE_DOWN, "minecraft:iron_ingot", 0, 80L, false, true);
+        eq(64L, partOut.moved, "partial extract reports only slot 0 (no dupe)");
+        check(chest.slots[0] == ObfStack.NONE, "slot 0 drained");
+        eq(30, chest.slots[1].count, "slot 1 intact after setItem failure (no dupe)");
+
+        // 5. In-place copyStackWithCount (updated == cur) rolls back count if setItem throws.
+        final ObfItem stone = new ObfItem("minecraft:stone", 64);
+        final ObfStack shared = new ObfStack(stone, 10);
+        ContainerOps inPlaceOps = new ContainerOps() {
+            @Override public boolean isProxy(Object o) { return false; }
+            @Override public Object resolveContainer(Object l, int x, int y, int z) { return null; }
+            @Override public boolean isSided(Object c) { return false; }
+            @Override public int getContainerSize(Object c) { return 1; }
+            @Override public int[] getSlotsForFace(Object c, int f) { return null; }
+            @Override public Object getItem(Object c, int s) { return shared; }
+            @Override public void setItem(Object c, int s, Object st) { throw new IllegalStateException("boom"); }
+            @Override public int getMaxStackSize(Object c) { return 64; }
+            @Override public boolean canPlaceItem(Object c, int s, Object st) { return true; }
+            @Override public boolean canPlaceItemThroughFace(Object c, int s, Object st, int f) { return true; }
+            @Override public boolean canTakeItemThroughFace(Object c, int s, Object st, int f) { return true; }
+            @Override public void setChanged(Object c) {}
+            @Override public boolean isStackEmpty(Object s) { return s == null || ((ObfStack) s).count <= 0; }
+            @Override public int getStackCount(Object s) { return s == null ? 0 : ((ObfStack) s).count; }
+            @Override public int getStackMaxSize(Object s) { return 64; }
+            @Override public Object copyStackWithCount(Object s, int n) {
+                ObfStack os = (ObfStack) s;
+                os.count = n;
+                return os;
+            }
+            @Override public String getStackItemId(Object s) { return s == null ? null : ((ObfStack) s).item.id; }
+            @Override public Object emptyStack() { return ObfStack.NONE; }
+            @Override public Object createStack(String id, int n, int m, byte[] p) { return new ObfStack(stone, n); }
+        };
+        VanillaPortBusBridge ipBridge = new VanillaPortBusBridge(inPlaceOps);
+        Object ipChest = new Object();
+        TransferResult ipIn = ipBridge.insertItem(ipChest, VanillaPortBusBridge.FACE_UP, "minecraft:stone", 0, 5L, false, true);
+        eq(0L, ipIn.moved, "in-place failed merge moved == 0");
+        eq(10, shared.count, "in-place failed merge rolled back count to 10");
+        TransferResult ipOut = ipBridge.extractItem(ipChest, VanillaPortBusBridge.FACE_DOWN, "minecraft:stone", 0, 4L, false, true);
+        eq(0L, ipOut.moved, "in-place failed shrink moved == 0");
+        eq(10, shared.count, "in-place failed shrink rolled back count to 10");
+
+        // 6. Real !exactMeta extract skips stack whose metadata fails to intern (full bridge).
+        ComponentInternBridge fullCib = new ComponentInternBridge(0, 0L);
+        VanillaPortBusBridge fullBridge = newMockBridge(mockOps, fullCib, new HostDiagRing());
+        SimpleMockContainer metaChest = new SimpleMockContainer(1);
+        metaChest.putRaw(0, new MockStack("minecraft:paper", 3, 64, makePatch("Uninternable", 9)));
+        TransferResult skipRes = fullBridge.extractItem(metaChest, VanillaPortBusBridge.FACE_DOWN, "minecraft:paper", 0, 3L, false, false);
+        eq(0L, skipRes.moved, "un-internable stack skipped on real !exactMeta extract");
+        eq(3, metaChest.get(0).count, "un-internable stack remains intact in chest");
     }
 }

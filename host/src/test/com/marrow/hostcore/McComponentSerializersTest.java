@@ -1206,6 +1206,7 @@ public final class McComponentSerializersTest {
         FakeCompType tOminous = reg21.register("minecraft:ominous_bottle_amplifier");
         FakeCompType tGlint = reg21.register("minecraft:enchantment_glint_override");
         FakeCompType tMinCharge = reg21.register("minecraft:minimum_attack_charge");
+        reg21.register("minecraft:potion_duration_scale");
         FakeCompType tCustomData = reg21.register(ComponentInternBridge.KEY_CUSTOM_DATA);
         FakeCompType tRarity = reg21.register("minecraft:rarity");
 
@@ -1289,6 +1290,88 @@ public final class McComponentSerializersTest {
                 ComponentEntry.present("minecraft:rarity", JavaNbtMutf8.writeTagged(StringTag.of("rare"), true))));
         check(ser21.decodeStack(PICKAXE_HASH, 1, 3, rarityMcp) == null, "N1 rarity without DFU fails closed");
         check(tCustomData != null && tRarity != null, "N1 fake non-scalar types registered");
+
+        // Out-of-range and non-finite host scalars fail closed on the host-patch boundary.
+        byte[][] badScalars = new byte[][] {
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(-1)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:repair_cost", JavaNbtMutf8.writeTagged(IntTag.of(-1), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present(ComponentInternBridge.KEY_MAX_DAMAGE, JavaNbtMutf8.writeTagged(IntTag.of(0), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:max_stack_size", JavaNbtMutf8.writeTagged(IntTag.of(0), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:max_stack_size", JavaNbtMutf8.writeTagged(IntTag.of(100), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:ominous_bottle_amplifier", JavaNbtMutf8.writeTagged(IntTag.of(5), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:minimum_attack_charge", JavaNbtMutf8.writeTagged(FloatTag.of(Float.NaN), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:minimum_attack_charge", JavaNbtMutf8.writeTagged(FloatTag.of(1.5f), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:potion_duration_scale", JavaNbtMutf8.writeTagged(FloatTag.of(Float.POSITIVE_INFINITY), true)))),
+                ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                        ComponentEntry.present("minecraft:potion_duration_scale", JavaNbtMutf8.writeTagged(FloatTag.of(-0.1f), true))))
+        };
+        for (int i = 0; i < badScalars.length; i++) {
+            check(ser21.decodeStack(PICKAXE_HASH, 1, i + 10, badScalars[i]) == null,
+                    "bad host scalar #" + i + " rejected fail-closed");
+        }
+
+        // Exponential shared-reference DAG list rejected via node-count cap (no OOM).
+        ModernComponentSerializer unbound = new ModernComponentSerializer(NbtOpsCodec.DEFAULT, null, diag);
+        List<Object> dag = Collections.<Object>singletonList(Integer.valueOf(1));
+        for (int i = 0; i < 24; i++) {
+            dag = Arrays.<Object>asList(dag, dag);
+        }
+        boolean threwDag = false;
+        try {
+            unbound.encodeEntries(Collections.singletonMap("mymod:dag", Optional.<Object>of(dag)));
+        } catch (IllegalArgumentException expected) {
+            threwDag = true;
+        }
+        check(threwDag, "exponential DAG list rejected by node cap");
+
+        // Oversized entry map fails fast before encoding.
+        Map<String, Optional<Object>> tooMany = new LinkedHashMap<String, Optional<Object>>(1030);
+        for (int i = 0; i <= ComponentInternBridge.MAX_PATCH_ENTRIES; i++) {
+            tooMany.put("mymod:k" + i, Optional.<Object>empty());
+        }
+        boolean threwCap = false;
+        try {
+            unbound.encodeEntries(tooMany);
+        } catch (IllegalArgumentException expected) {
+            threwCap = true;
+        }
+        check(threwCap, "encodeEntries rejects > MAX_PATCH_ENTRIES");
+
+        // Oversized enchantment list (virtual nCopies) fails closed without huge allocation.
+        boolean threwEnch = false;
+        try {
+            List<EnchantmentEntry> hugeEnch = Collections.nCopies(
+                    ComponentInternBridge.MAX_ENCHANTMENTS + 1, EnchantmentEntry.named("minecraft:sharpness", 1));
+            unbound.encodeEntries(Collections.singletonMap(
+                    ComponentInternBridge.KEY_ENCHANTMENTS, Optional.<Object>of(hugeEnch)));
+        } catch (IllegalArgumentException expected) {
+            threwEnch = true;
+        }
+        check(threwEnch, "oversized enchantment list rejected");
+
+        // ModernStack equals/hashCode agreement for array values.
+        ModernStack sa = ModernStack.ofEntries(PICKAXE_HASH, 1,
+                Collections.singletonMap("mymod:raw", Optional.<Object>of(new byte[] { 1, 2, 3 })));
+        ModernStack sb = ModernStack.ofEntries(PICKAXE_HASH, 1,
+                Collections.singletonMap("mymod:raw", Optional.<Object>of(new byte[] { 1, 2, 3 })));
+        check(sa.equals(sb) && sa.hashCode() == sb.hashCode(), "ModernStack equals/hashCode match for byte[]");
+
+        // Without HostPatchBridge, decodeStack populates patchEntries and leaves host objects null.
+        byte[] okDmg = ComponentInternBridge.encodePatchChecked(Collections.singletonList(
+                ComponentEntry.present(ComponentInternBridge.KEY_DAMAGE, ComponentInternBridge.encodeI32Payload(5))));
+        ModernStack dataOnly = unbound.decodeStack(PICKAXE_HASH, 1, 1, okDmg);
+        check(dataOnly != null && dataOnly.hostPatch() == null && dataOnly.hostStack() == null
+                && dataOnly.isPresent(ComponentInternBridge.KEY_DAMAGE),
+                "unbound ModernComponentSerializer decodes entries with null host objects");
     }
 
     // 10. Failure paths and fail-closed behavior

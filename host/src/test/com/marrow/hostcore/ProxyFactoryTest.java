@@ -883,6 +883,21 @@ public final class ProxyFactoryTest {
         eq(1, bd.effectiveMaxStack, "durable item forces stack=1");
         eq(0, bd.attributes.size(), "NaN/Inf attack stats omitted");
 
+        // maxStack clamping boundaries (0 -> 64, 1 -> 1, 200 -> 99 on 1.21.1/26.1.2, 64 on 1.7.10)
+        // and food effectiveSaturation finite clamp on Float.MAX_VALUE * nutrition * 2.
+        ItemDef88 zeroStack = new ItemDef88(2, "marrow:z", 2L, 0, 0, 0, 0, 0, 0,
+                ItemDef88.ITEM_PLAIN, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f,
+                0, 0, 0f, 0, 0L, 0, 0, 0, 0);
+        eq(64, ProxyItemFactory.bindSpec(zeroStack, MC_26_1_2).effectiveMaxStack, "maxStack 0 defaults to 64");
+        ItemDef88 overStack = new ItemDef88(3, "marrow:big", 3L, 0, 0, 200, 0, 0, 0,
+                ItemDef88.ITEM_FOOD, 0, 0, 0f, 0f, 0f, 0f, 0f, 0f,
+                10, 0, Float.MAX_VALUE, 0, 0L, 0, 0, 0, 0);
+        BoundItemSpec bo26 = ProxyItemFactory.bindSpec(overStack, MC_26_1_2);
+        eq(99, bo26.effectiveMaxStack, "26.1.2 maxStack 200 clamped to 99");
+        eq(99, ProxyItemFactory.bindSpec(overStack, MC_1_21_1).effectiveMaxStack, "1.21.1 maxStack 200 clamped to 99");
+        eq(64, ProxyItemFactory.bindSpec(overStack, MC_1_7_10).effectiveMaxStack, "1.7.10 maxStack 200 clamped to 64");
+        check(bo26.food != null && Float.isFinite(bo26.food.effectiveSaturation), "food effectiveSaturation stays finite");
+
         // applyPropertiesToTarget delivers every section
         final List<String> log = new ArrayList<String>();
         ProxyItemFactory.applyPropertiesToTarget(new PropertiesTarget() {

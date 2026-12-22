@@ -566,9 +566,14 @@ public final class ProxyItemFactory {
                 : null;
 
         boolean hasFood = (def.category == ItemDef88.ITEM_FOOD) || def.nutrition > 0 || satMod > 0.0f;
-        FoodSpec food = hasFood
-                ? new FoodSpec(def.nutrition, satMod, def.nutrition * satMod * 2.0f, false)
-                : null;
+        FoodSpec food = null;
+        if (hasFood) {
+            float effSat = def.nutrition * satMod * 2.0f;
+            if (!Float.isFinite(effSat)) {
+                effSat = Float.MAX_VALUE;
+            }
+            food = new FoodSpec(def.nutrition, satMod, effSat, false);
+        }
 
         boolean usesEquippable = (validArmorSlot != ItemDef88.ARMOR_NONE) && (mcCode == MC_26_1_2);
         boolean usesArmorSubclass = (validArmorSlot != ItemDef88.ARMOR_NONE) && (mcCode != MC_26_1_2);

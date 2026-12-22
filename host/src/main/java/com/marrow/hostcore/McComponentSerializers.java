@@ -837,8 +837,16 @@ public final class McComponentSerializers {
         }
 
         static Tag javaValueToTag(Object value, int depth) throws NbtFormatException {
+            return javaValueToTag(value, depth, new int[1]);
+        }
+
+        static Tag javaValueToTag(Object value, int depth, int[] nodes) throws NbtFormatException {
             if (value == null) {
                 return null;
+            }
+            if (++nodes[0] > JavaNbtMutf8.DEFAULT_MAX_NODES) {
+                throw new NbtFormatException(
+                        "Component value exceeds max node count " + JavaNbtMutf8.DEFAULT_MAX_NODES);
             }
             if (value instanceof Tag) {
                 return (Tag) value;
@@ -889,7 +897,7 @@ public final class McComponentSerializers {
                 }
                 ListTag out = ListTag.empty(JavaNbtMutf8.TAG_END);
                 for (int i = 0; i < src.size(); i++) {
-                    Tag elem = javaValueToTag(src.get(i), depth + 1);
+                    Tag elem = javaValueToTag(src.get(i), depth + 1, nodes);
                     if (elem == null || elem.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
@@ -910,7 +918,7 @@ public final class McComponentSerializers {
                     if (!(e.getKey() instanceof String)) {
                         return null;
                     }
-                    Tag child = javaValueToTag(e.getValue(), depth + 1);
+                    Tag child = javaValueToTag(e.getValue(), depth + 1, nodes);
                     if (child == null || child.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
@@ -1464,7 +1472,7 @@ public final class McComponentSerializers {
             if (componentType == null || tag == null) {
                 return null;
             }
-            Object javaInput = tagToJavaForDfu(keyId, tag, 0);
+            Object javaInput = tagToJavaForDfu(keyId, tag, 0, new int[1]);
             if (javaInput == null) {
                 return null;
             }
@@ -1502,7 +1510,7 @@ public final class McComponentSerializers {
                 if (opt == null || !opt.isPresent()) {
                     return null;
                 }
-                return dfuJavaToTag(opt.get(), 0);
+                return dfuJavaToTag(opt.get(), 0, new int[1]);
             } catch (Error err) {
                 throw err;
             } catch (Throwable t) {
@@ -1521,8 +1529,9 @@ public final class McComponentSerializers {
                     || "minecraft:fire_resistant".equals(keyId);
         }
 
-        private static Object tagToJavaForDfu(String keyId, Tag tag, int depth) {
-            if (tag == null || depth > JavaNbtMutf8.DEFAULT_MAX_DEPTH) {
+        private static Object tagToJavaForDfu(String keyId, Tag tag, int depth, int[] nodes) {
+            if (tag == null || depth > JavaNbtMutf8.DEFAULT_MAX_DEPTH
+                    || ++nodes[0] > JavaNbtMutf8.DEFAULT_MAX_NODES) {
                 return null;
             }
             if (depth == 0) {
@@ -1572,7 +1581,7 @@ public final class McComponentSerializers {
                     ListTag lt = (ListTag) tag;
                     List<Object> out = new ArrayList<Object>(lt.size());
                     for (int i = 0; i < lt.size(); i++) {
-                        Object elem = tagToJavaForDfu(null, lt.get(i), depth + 1);
+                        Object elem = tagToJavaForDfu(null, lt.get(i), depth + 1, nodes);
                         if (elem == null) {
                             return null;
                         }
@@ -1592,7 +1601,7 @@ public final class McComponentSerializers {
                                 && "show_in_tooltip".equals(k) && v instanceof ByteTag) {
                             child = Boolean.valueOf(((ByteTag) v).value() != 0);
                         } else {
-                            child = tagToJavaForDfu(null, v, depth + 1);
+                            child = tagToJavaForDfu(null, v, depth + 1, nodes);
                         }
                         if (child == null) {
                             return null;
@@ -1606,27 +1615,39 @@ public final class McComponentSerializers {
             }
         }
 
-        private static Tag dfuJavaToTag(Object value, int depth) throws NbtFormatException {
-            if (value == null || depth > JavaNbtMutf8.DEFAULT_MAX_DEPTH) {
+        private static Tag dfuJavaToTag(Object value, int depth, int[] nodes) throws NbtFormatException {
+            if (value == null || depth > JavaNbtMutf8.DEFAULT_MAX_DEPTH
+                    || nodes[0] >= JavaNbtMutf8.DEFAULT_MAX_NODES) {
                 return null;
             }
             if (value instanceof ByteBuffer) {
+                nodes[0]++;
                 ByteBuffer dup = ((ByteBuffer) value).slice();
+                if (dup.remaining() > ComponentInternBridge.MAX_PATCH_BYTES) {
+                    return null;
+                }
                 byte[] copy = new byte[dup.remaining()];
                 dup.get(copy);
                 return ByteArrayTag.of(copy);
             }
             if (value instanceof IntStream) {
-                return IntArrayTag.of(((IntStream) value).toArray());
+                nodes[0]++;
+                int maxInts = ComponentInternBridge.MAX_PATCH_BYTES / 4;
+                int[] arr = ((IntStream) value).limit((long) maxInts + 1L).toArray();
+                return arr.length > maxInts ? null : IntArrayTag.of(arr);
             }
             if (value instanceof LongStream) {
-                return LongArrayTag.of(((LongStream) value).toArray());
+                nodes[0]++;
+                int maxLongs = ComponentInternBridge.MAX_PATCH_BYTES / 8;
+                long[] arr = ((LongStream) value).limit((long) maxLongs + 1L).toArray();
+                return arr.length > maxLongs ? null : LongArrayTag.of(arr);
             }
             if (value instanceof List<?>) {
+                nodes[0]++;
                 List<?> src = (List<?>) value;
                 ListTag out = ListTag.empty(JavaNbtMutf8.TAG_END);
                 for (int i = 0; i < src.size(); i++) {
-                    Tag elem = dfuJavaToTag(src.get(i), depth + 1);
+                    Tag elem = dfuJavaToTag(src.get(i), depth + 1, nodes);
                     if (elem == null || elem.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
@@ -1638,13 +1659,14 @@ public final class McComponentSerializers {
                 return out;
             }
             if (value instanceof Map<?, ?>) {
+                nodes[0]++;
                 Map<?, ?> src = (Map<?, ?>) value;
                 CompoundTag out = new CompoundTag();
                 for (Map.Entry<?, ?> e : src.entrySet()) {
                     if (!(e.getKey() instanceof String)) {
                         return null;
                     }
-                    Tag child = dfuJavaToTag(e.getValue(), depth + 1);
+                    Tag child = dfuJavaToTag(e.getValue(), depth + 1, nodes);
                     if (child == null || child.tagId() == JavaNbtMutf8.TAG_END) {
                         return null;
                     }
@@ -1652,7 +1674,7 @@ public final class McComponentSerializers {
                 }
                 return out;
             }
-            return DefaultNbtOpsCodec.javaValueToTag(value, depth);
+            return DefaultNbtOpsCodec.javaValueToTag(value, depth, nodes);
         }
     }
 
@@ -1704,6 +1726,11 @@ public final class McComponentSerializers {
                 throw handleInvokeFailure(diag, "comp.nbtops.encode", t);
             }
             if (tagged == null || tagged.length == 0) {
+                return null;
+            }
+            if (tagged.length > ComponentInternBridge.MAX_PATCH_BYTES) {
+                warn(diag, "comp.nbtops.size",
+                        "Encoded tagged NBT for '" + keyId + "' exceeds MAX_PATCH_BYTES: " + tagged.length);
                 return null;
             }
             return JavaNbtMutf8.readTagged(
@@ -1909,10 +1936,29 @@ public final class McComponentSerializers {
             int h = Long.hashCode(itemHash);
             h = 31 * h + count;
             h = 31 * h + (entriesLoaded ? 1 : 0);
-            h = 31 * h + patchEntries.hashCode();
+            int entriesHash = 0;
+            for (Map.Entry<String, Optional<Object>> e : patchEntries.entrySet()) {
+                Optional<Object> opt = e.getValue();
+                int vh = (opt != null && opt.isPresent()) ? deepValueHashCode(opt.get()) : 0;
+                entriesHash += e.getKey().hashCode() ^ vh;
+            }
+            h = 31 * h + entriesHash;
             h = 31 * h + Objects.hashCode(hostPatch);
             h = 31 * h + Objects.hashCode(hostStack);
             return h;
+        }
+
+        private static int deepValueHashCode(Object v) {
+            if (v instanceof byte[]) return Arrays.hashCode((byte[]) v);
+            if (v instanceof short[]) return Arrays.hashCode((short[]) v);
+            if (v instanceof int[]) return Arrays.hashCode((int[]) v);
+            if (v instanceof long[]) return Arrays.hashCode((long[]) v);
+            if (v instanceof char[]) return Arrays.hashCode((char[]) v);
+            if (v instanceof float[]) return Arrays.hashCode((float[]) v);
+            if (v instanceof double[]) return Arrays.hashCode((double[]) v);
+            if (v instanceof boolean[]) return Arrays.hashCode((boolean[]) v);
+            if (v instanceof Object[]) return Arrays.deepHashCode((Object[]) v);
+            return Objects.hashCode(v);
         }
 
         @Override
@@ -1967,6 +2013,10 @@ public final class McComponentSerializers {
         public byte[] encodeEntries(Map<String, Optional<Object>> entries) {
             if (entries == null || entries.isEmpty()) {
                 return ComponentInternBridge.emptyPatchBytes();
+            }
+            if (entries.size() > ComponentInternBridge.MAX_PATCH_ENTRIES) {
+                throw new IllegalArgumentException(
+                        "Modern component patch exceeds MAX_PATCH_ENTRIES: " + entries.size());
             }
             List<ComponentEntry> out = new ArrayList<ComponentEntry>(entries.size());
             for (Map.Entry<String, Optional<Object>> e : entries.entrySet()) {
@@ -2306,23 +2356,53 @@ public final class McComponentSerializers {
 
         private static Object decodeKnownScalarForHost(String keyId, Tag tag, boolean allowOminousBottleInt) {
             if (ComponentInternBridge.KEY_DAMAGE.equals(keyId)
-                    || ComponentInternBridge.KEY_MAX_DAMAGE.equals(keyId)
-                    || "minecraft:max_stack_size".equals(keyId)
-                    || "minecraft:repair_cost".equals(keyId)
-                    || "minecraft:additional_trade_cost".equals(keyId)) {
+                    || "minecraft:repair_cost".equals(keyId)) {
+                if (!(tag instanceof IntTag)) {
+                    return null;
+                }
+                int v = ((IntTag) tag).value();
+                return v >= 0 ? Integer.valueOf(v) : null;
+            }
+            if (ComponentInternBridge.KEY_MAX_DAMAGE.equals(keyId)) {
+                if (!(tag instanceof IntTag)) {
+                    return null;
+                }
+                int v = ((IntTag) tag).value();
+                return v >= 1 ? Integer.valueOf(v) : null;
+            }
+            if ("minecraft:max_stack_size".equals(keyId)) {
+                if (!(tag instanceof IntTag)) {
+                    return null;
+                }
+                int v = ((IntTag) tag).value();
+                return (v >= 1 && v <= 99) ? Integer.valueOf(v) : null;
+            }
+            if ("minecraft:additional_trade_cost".equals(keyId)) {
                 return (tag instanceof IntTag) ? Integer.valueOf(((IntTag) tag).value()) : null;
             }
             if ("minecraft:ominous_bottle_amplifier".equals(keyId)) {
-                return (allowOminousBottleInt && tag instanceof IntTag)
-                        ? Integer.valueOf(((IntTag) tag).value())
-                        : null;
+                if (!allowOminousBottleInt || !(tag instanceof IntTag)) {
+                    return null;
+                }
+                int v = ((IntTag) tag).value();
+                return (v >= 0 && v <= 4) ? Integer.valueOf(v) : null;
             }
             if ("minecraft:enchantment_glint_override".equals(keyId)) {
                 return (tag instanceof ByteTag) ? Boolean.valueOf(((ByteTag) tag).value() != 0) : null;
             }
-            if ("minecraft:minimum_attack_charge".equals(keyId)
-                    || "minecraft:potion_duration_scale".equals(keyId)) {
-                return (tag instanceof FloatTag) ? Float.valueOf(((FloatTag) tag).value()) : null;
+            if ("minecraft:minimum_attack_charge".equals(keyId)) {
+                if (!(tag instanceof FloatTag)) {
+                    return null;
+                }
+                float v = ((FloatTag) tag).value();
+                return (Float.isFinite(v) && v >= 0.0f && v <= 1.0f) ? Float.valueOf(v) : null;
+            }
+            if ("minecraft:potion_duration_scale".equals(keyId)) {
+                if (!(tag instanceof FloatTag)) {
+                    return null;
+                }
+                float v = ((FloatTag) tag).value();
+                return (Float.isFinite(v) && v >= 0.0f) ? Float.valueOf(v) : null;
             }
             return null;
         }
@@ -2360,6 +2440,9 @@ public final class McComponentSerializers {
             if (list.isEmpty()) {
                 return ComponentInternBridge.encodeEnchantmentsPayload(
                         Collections.<EnchantmentEntry>emptyList());
+            }
+            if (list.size() > ComponentInternBridge.MAX_ENCHANTMENTS) {
+                return null;
             }
             List<EnchantmentEntry> typed = new ArrayList<EnchantmentEntry>(list.size());
             for (int i = 0; i < list.size(); i++) {

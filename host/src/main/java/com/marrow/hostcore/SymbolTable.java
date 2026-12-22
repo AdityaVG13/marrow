@@ -57,6 +57,11 @@ public final class SymbolTable {
     private static final long U32_MAX = 0xFFFFFFFFL;
     private static final byte SEP = (byte) '\t';
     private static final byte[] MAGIC = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
+    private static final int KEY_SCRATCH_BYTES = 512;
+    private static final int KEY_INVALID = -1;
+    private static final int KEY_TOO_LONG = -2;
+    private static final ThreadLocal<byte[]> KEY_SCRATCH =
+        ThreadLocal.withInitial(() -> new byte[KEY_SCRATCH_BYTES]);
 
     /** Resolved symbol entry returned by field, method, and exact lookups. */
     public static final class Entry {
@@ -457,16 +462,14 @@ public final class SymbolTable {
     /** Raw table lookup for a class entry without identity pass-through. */
     public Entry findClassExact(String mojang) {
         Objects.requireNonNull(mojang, "mojang");
-        byte[] key = encodeKey((byte) 'C', mojang, null, null);
-        return key == null ? null : findByKey(KIND_CLASS, key);
+        return findExact(KIND_CLASS, (byte) 'C', mojang, null, null);
     }
 
     /** Raw table lookup for a field entry without identity pass-through. */
     public Entry findFieldExact(String owner, String name) {
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(name, "name");
-        byte[] key = encodeKey((byte) 'F', owner, name, null);
-        return key == null ? null : findByKey(KIND_FIELD, key);
+        return findExact(KIND_FIELD, (byte) 'F', owner, name, null);
     }
 
     /** Raw table lookup for a method entry without identity pass-through. */
@@ -474,8 +477,23 @@ public final class SymbolTable {
         Objects.requireNonNull(owner, "owner");
         Objects.requireNonNull(name, "name");
         Objects.requireNonNull(desc, "desc");
-        byte[] key = encodeKey((byte) 'M', owner, name, desc);
-        return key == null ? null : findByKey(KIND_METHOD, key);
+        return findExact(KIND_METHOD, (byte) 'M', owner, name, desc);
+    }
+
+    private Entry findExact(int kind, byte tag, String p0, String p1, String p2) {
+        if (entryCount == 0) {
+            return null;
+        }
+        byte[] scratch = KEY_SCRATCH.get();
+        int keyLen = encodeKeyInto(tag, p0, p1, p2, scratch);
+        if (keyLen >= 0) {
+            return findByKey(kind, scratch, keyLen);
+        }
+        if (keyLen == KEY_INVALID) {
+            return null;
+        }
+        byte[] key = encodeKey(tag, p0, p1, p2);
+        return key == null ? null : findByKey(kind, key, key.length);
     }
 
     /**
@@ -692,11 +710,11 @@ public final class SymbolTable {
         return null;
     }
 
-    private Entry findByKey(int kind, byte[] key) {
+    private Entry findByKey(int kind, byte[] key, int keyLen) {
         if (entryCount == 0) {
             return null;
         }
-        long target = Xxh64.hash(key, 0L);
+        long target = Xxh64.hash(key, 0, keyLen, 0L);
         int lo = 0;
         int hi = entryCount;
         while (lo < hi) {
@@ -718,7 +736,7 @@ public final class SymbolTable {
             if ((flags & KIND_MASK) == kind) {
                 int ko = Xxh64.le32(data, off + 8);
                 int kl = Xxh64.le32(data, off + 12);
-                if (kl == key.length && bytesEqual(data, poolStart + ko, key, 0, kl)) {
+                if (kl == keyLen && bytesEqual(data, poolStart + ko, key, 0, kl)) {
                     int no = Xxh64.le32(data, off + 16);
                     int nl = Xxh64.le32(data, off + 20);
                     int doff = Xxh64.le32(data, off + 24);
@@ -731,6 +749,92 @@ public final class SymbolTable {
             pos++;
         }
         return null;
+    }
+
+    private static int encodeKeyInto(byte tag, String p0, String p1, String p2, byte[] buf) {
+        if (buf.length < 3) {
+            return KEY_TOO_LONG;
+        }
+        buf[0] = tag;
+        buf[1] = SEP;
+        int pos = appendUtf8Token(p0, buf, 2);
+        if (pos < 0) {
+            return pos;
+        }
+        if (p1 != null) {
+            if (pos >= buf.length) {
+                return KEY_TOO_LONG;
+            }
+            buf[pos++] = SEP;
+            pos = appendUtf8Token(p1, buf, pos);
+            if (pos < 0) {
+                return pos;
+            }
+        }
+        if (p2 != null) {
+            if (pos >= buf.length) {
+                return KEY_TOO_LONG;
+            }
+            buf[pos++] = SEP;
+            pos = appendUtf8Token(p2, buf, pos);
+            if (pos < 0) {
+                return pos;
+            }
+        }
+        return pos;
+    }
+
+    private static int appendUtf8Token(String s, byte[] buf, int pos) {
+        int len = s.length();
+        if (len == 0) {
+            return KEY_INVALID;
+        }
+        int cap = buf.length;
+        for (int i = 0; i < len; i++) {
+            char c = s.charAt(i);
+            if (c < 0x80) {
+                if (c == '\0' || c == '\t' || c == '\n' || c == '\r') {
+                    return KEY_INVALID;
+                }
+                if (pos >= cap) {
+                    return KEY_TOO_LONG;
+                }
+                buf[pos++] = (byte) c;
+            } else if (c < 0x800) {
+                if (cap - pos < 2) {
+                    return KEY_TOO_LONG;
+                }
+                buf[pos++] = (byte) (0xC0 | (c >>> 6));
+                buf[pos++] = (byte) (0x80 | (c & 0x3F));
+            } else if (Character.isHighSurrogate(c)) {
+                if (i + 1 >= len) {
+                    return KEY_INVALID;
+                }
+                char lo = s.charAt(i + 1);
+                if (!Character.isLowSurrogate(lo)) {
+                    return KEY_INVALID;
+                }
+                i++;
+                int cp = Character.toCodePoint(c, lo);
+                if (cap - pos < 4) {
+                    return KEY_TOO_LONG;
+                }
+                buf[pos++] = (byte) (0xF0 | (cp >>> 18));
+                buf[pos++] = (byte) (0x80 | ((cp >>> 12) & 0x3F));
+                buf[pos++] = (byte) (0x80 | ((cp >>> 6) & 0x3F));
+                buf[pos++] = (byte) (0x80 | (cp & 0x3F));
+            } else if (Character.isLowSurrogate(c)) {
+                return KEY_INVALID;
+            } else {
+                if (cap - pos < 3) {
+                    return KEY_TOO_LONG;
+                }
+                buf[pos++] = (byte) (0xE0 | (c >>> 12));
+                buf[pos++] = (byte) (0x80 | ((c >>> 6) & 0x3F));
+                buf[pos++] = (byte) (0x80 | (c & 0x3F));
+            }
+        }
+        return pos;
     }
 
     private static byte[] encodeKey(byte tag, String p0, String p1, String p2) {

@@ -196,7 +196,7 @@ public final class HostDiagRing {
         this.dedupeWindowNs = TimeUnit.MILLISECONDS.toNanos(dedupeWindowMs);
         this.wallClockMs = Objects.requireNonNull(wallClockMs, "wallClockMs");
         this.monoClockNs = Objects.requireNonNull(monoClockNs, "monoClockNs");
-        final int maxKeys = Math.max(capacity * 4, 1024);
+        final int maxKeys = (int) Math.min(Integer.MAX_VALUE, Math.max((long) capacity * 4L, 1024L));
         this.dedupe = new LinkedHashMap<DedupeKey, DedupeState>(64, 0.75f, true) {
             private static final long serialVersionUID = 1L;
 
@@ -245,14 +245,14 @@ public final class HostDiagRing {
      */
     public boolean record(Severity severity, String code, int modSlot, String message) {
         Objects.requireNonNull(severity, "severity");
-        String safeCode = code == null ? "" : code;
+        String safeCode = truncateMessage(code == null ? "" : code);
         String safeMsg = truncateMessage(message == null ? "" : message);
-        long nowNs = monoClockNs.getAsLong();
-        long nowMs = wallClockMs.getAsLong();
 
         boolean inserted;
         boolean echoStderr = false;
         synchronized (this) {
+            long nowNs = monoClockNs.getAsLong();
+            long nowMs = wallClockMs.getAsLong();
             DedupeKey key = dedupeWindowNs > 0L ? new DedupeKey(safeCode, safeMsg) : null;
             DedupeState st = key != null ? dedupe.get(key) : null;
             if (st != null && (nowNs - st.windowStartNs) < dedupeWindowNs) {
@@ -302,7 +302,7 @@ public final class HostDiagRing {
         if (echoStderr) {
             PrintStream err = System.err;
             if (err != null) {
-                err.println("[Marrow ERROR] " + safeCode + ": " + toSingleLine(safeMsg));
+                err.println("[Marrow ERROR] " + toSingleLine(safeCode) + ": " + toSingleLine(safeMsg));
             }
         }
         return inserted;
@@ -370,7 +370,11 @@ public final class HostDiagRing {
         List<Entry> out = new ArrayList<Entry>(count);
         int start = count < slots.length ? 0 : head;
         for (int i = 0; i < count; i++) {
-            Slot s = slots[(start + i) % slots.length];
+            int idx = start + i;
+            if (idx >= slots.length) {
+                idx -= slots.length;
+            }
+            Slot s = slots[idx];
             if (s.seq >= sinceSeq) {
                 out.add(new Entry(s.seq, s.timestampMs, s.severity, s.code, s.modSlot, s.message, s.suppressed));
             }
@@ -396,7 +400,11 @@ public final class HostDiagRing {
         int start = count < slots.length ? 0 : head;
         int emitted = 0;
         for (int i = 0; i < count; i++) {
-            Slot s = slots[(start + i) % slots.length];
+            int idx = start + i;
+            if (idx >= slots.length) {
+                idx -= slots.length;
+            }
+            Slot s = slots[idx];
             if (s.seq < sinceSeq) {
                 continue;
             }
@@ -423,7 +431,11 @@ public final class HostDiagRing {
         if (s.length() <= MAX_MESSAGE_CHARS) {
             return s;
         }
-        return s.substring(0, MAX_MESSAGE_CHARS - 3) + "...";
+        int cut = MAX_MESSAGE_CHARS - 3;
+        if (Character.isHighSurrogate(s.charAt(cut - 1))) {
+            cut--;
+        }
+        return s.substring(0, cut) + "...";
     }
 
     private static String toSingleLine(String s) {
@@ -449,6 +461,10 @@ public final class HostDiagRing {
     }
 
     static void appendJsonString(StringBuilder sb, String s) {
+        if (s == null) {
+            sb.append("null");
+            return;
+        }
         sb.append('"');
         int len = s.length();
         for (int i = 0; i < len; i++) {

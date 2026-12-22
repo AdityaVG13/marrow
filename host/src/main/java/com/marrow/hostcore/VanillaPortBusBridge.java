@@ -264,7 +264,18 @@ public final class VanillaPortBusBridge {
             if (updated == null) {
                 return 0;
             }
-            setItem(container, slot, updated);
+            try {
+                setItem(container, slot, updated);
+            } catch (RuntimeException setErr) {
+                if (updated == currentStack) {
+                    try {
+                        copyStackWithCount(currentStack, have);
+                    } catch (RuntimeException restoreErr) {
+                        setErr.addSuppressed(restoreErr);
+                    }
+                }
+                throw setErr;
+            }
             return take;
         }
 
@@ -535,7 +546,7 @@ public final class VanillaPortBusBridge {
                 if (exactMeta && s.metaId != metaId) {
                     continue;
                 }
-                total += s.count;
+                total = satAdd(total, s.count);
             }
             return total;
         }
@@ -820,15 +831,21 @@ public final class VanillaPortBusBridge {
             long delta = Xxh64.le64(payload, offset + 24);
             long playerEntityId = Xxh64.le64(payload, offset + 32);
             int avail = length - CMD_STORAGE_TRANSFER_HEADER_BYTES;
-            int useLen = (idLen > 0 && idLen <= avail) ? idLen : avail;
+            if (idLen > avail) {
+                return null;
+            }
+            int useLen = idLen > 0 ? idLen : avail;
             String itemId = "";
             if (useLen > 0) {
-                int end = offset + CMD_STORAGE_TRANSFER_HEADER_BYTES + useLen;
                 int start = offset + CMD_STORAGE_TRANSFER_HEADER_BYTES;
+                int end = start + useLen;
                 while (end > start && payload[end - 1] == 0) {
                     end--;
                 }
                 if (end > start) {
+                    if (!ComponentInternBridge.isValidUtf8(payload, start, end - start)) {
+                        return null;
+                    }
                     itemId = new String(payload, start, end - start, StandardCharsets.UTF_8);
                 }
             }
@@ -1144,10 +1161,10 @@ public final class VanillaPortBusBridge {
                     }
                     int limit = Math.min(probeLimit, Math.max(0, ops.getStackMaxSize(cur)));
                     int have = ops.getStackCount(cur);
-                    int space = limit - have;
-                    if (space <= 0) {
+                    if (have <= 0 || have >= limit) {
                         continue;
                     }
+                    int space = limit - have;
                     if (!isInsertAllowed(container, slot, probe, face, sidedFace)) {
                         continue;
                     }
@@ -1159,9 +1176,20 @@ public final class VanillaPortBusBridge {
                                 "Could not copy stack for merge into slot " + slot + " (" + normId + ")");
                             continue;
                         }
-                        ops.setItem(container, slot, updated);
+                        try {
+                            ops.setItem(container, slot, updated);
+                        } catch (RuntimeException setErr) {
+                            if (updated == cur) {
+                                try {
+                                    ops.copyStackWithCount(cur, have);
+                                } catch (RuntimeException restoreErr) {
+                                    setErr.addSuppressed(restoreErr);
+                                }
+                            }
+                            throw setErr;
+                        }
                     }
-                    moved += add;
+                    moved = satAdd(moved, add);
                     rem -= add;
                     slotsTouched++;
                 }
@@ -1189,7 +1217,7 @@ public final class VanillaPortBusBridge {
                         }
                         ops.setItem(container, slot, created);
                     }
-                    moved += add;
+                    moved = satAdd(moved, add);
                     rem -= add;
                     slotsTouched++;
                 }
@@ -1318,6 +1346,9 @@ public final class VanillaPortBusBridge {
                     continue;
                 }
                 int curMeta = resolveStackMeta(cur, simulate);
+                if (!simulate && curMeta == ComponentInternBridge.META_ID_INVALID) {
+                    continue;
+                }
                 if (exactMeta && (curMeta == ComponentInternBridge.META_ID_INVALID || curMeta != metaId)) {
                     continue;
                 }
@@ -1343,8 +1374,8 @@ public final class VanillaPortBusBridge {
                     hasFirstMeta = true;
                 }
                 accumulateExtracted(extracted, lockedId, lockedHash, curMeta, taken);
-                moved += taken;
-                rem -= taken;
+                moved = satAdd(moved, taken);
+                rem = taken >= rem ? 0L : (rem - taken);
                 slotsTouched++;
             }
 
@@ -1491,7 +1522,7 @@ public final class VanillaPortBusBridge {
                 list.add(new SlotSnapshot(slot, curId, curHash, curMeta, count, maxStack, canInsert, canExtract));
                 if (count > 0 && curHash != 0L) {
                     nonEmpty++;
-                    totalItems += count;
+                    totalItems = satAdd(totalItems, count);
                 }
                 if (canInsert) {
                     anyInsert = true;
@@ -1851,7 +1882,7 @@ public final class VanillaPortBusBridge {
         for (int i = 0; i < list.size(); i++) {
             StackEntry e = list.get(i);
             if (e.itemHash == itemHash && e.metaId == metaId && e.itemId.equals(itemId)) {
-                list.set(i, new StackEntry(itemId, itemHash, metaId, e.count + count));
+                list.set(i, new StackEntry(itemId, itemHash, metaId, satAdd(e.count, count)));
                 return;
             }
         }
@@ -1875,6 +1906,13 @@ public final class VanillaPortBusBridge {
             Xxh64.putLe32(buf, off + 20, s.maxStack);
         }
         return Xxh64.hash(buf, 0, buf.length, 0L);
+    }
+
+    private static long satAdd(long a, long b) {
+        if (b <= 0L) {
+            return a;
+        }
+        return (a > Long.MAX_VALUE - b) ? Long.MAX_VALUE : (a + b);
     }
 
     private static void putLe64(byte[] dst, int off, long v) {
@@ -2851,14 +2889,18 @@ public final class VanillaPortBusBridge {
         public void setItem(Object container, int slot, Object stack) {
             MethodHandle mh = legacy17 ? mInvSetSlot17 : mContSetItem;
             if (container == null || mh == null) {
-                return;
+                String msg = "setItem(" + slot + ") failed: container or setItem handle is unavailable";
+                warn(DIAG_INVOKE_ERROR, msg);
+                throw new IllegalStateException(msg);
             }
             Object value = (stack == null && !legacy17) ? modernEmptyStack : stack;
             try {
                 mh.invoke(container, slot, value);
             } catch (Throwable t) {
                 rethrowIfFatal(t);
-                warn(DIAG_INVOKE_ERROR, "setItem(" + slot + ") failed: " + t);
+                String msg = "setItem(" + slot + ") failed: " + t;
+                warn(DIAG_INVOKE_ERROR, msg);
+                throw new IllegalStateException(msg, t);
             }
         }
 
