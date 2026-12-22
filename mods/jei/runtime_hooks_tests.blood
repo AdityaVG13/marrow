@@ -3,7 +3,7 @@ namespace jei
 // Tests for `mods/jei/runtime_hooks.blood` covering `JeiRuntimeState.new()`,
 // `on_client_tick` under `marrow.SimHost` (`R`, `U`, `A`, `Ctrl+O`, `Escape`),
 // `on_hud_2d` in light and dark modes (`radius_px == 0`, utility bar hidden by
-// default emitting 0 instances), `on_hud_2d_sdk` via `SimHost`, search highlight
+// default emitting 0 instances), `on_hud_2d_with_host` via `SimHost`, search highlight
 // toggle, and `set_search_query` with `CollapseRegistry` + `SubsetStore`.
 //
 // All private helpers use the `jh_` prefix (`JH_` for constants).
@@ -413,53 +413,41 @@ test "jei_runtime_search_query_collapse_and_subsets" {
     assert st.visible_rows.len() == 0u64
 }
 
-test "jei_runtime_on_hud_2d_sdk_simhost" {
+test "jei_runtime_on_hud_2d_with_host_direct_ctx" {
     let st: JeiRuntimeState = JeiRuntimeState.new()
     jh_test_populate_state(mut st)
     set_search_query(mut st, "")
 
     let sim_h = marrow.sim_new()
-    provide { marrow.SimHost(sim_h) } {
-        on_hud_2d_sdk(mut st)
-    }
-
-    let ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim_h, |mut s: marrow.SimState| -> bool {
-        if s.surfaces.len() == 0u64 || s.tree.len() == 0u64 {
-            return false
-        }
-        let i: u64 = 0u64
-        while i < s.surfaces.len() {
-            if s.surfaces[i].2.radius_px != 0u8 {
-                return false
-            }
-            i += 1u64
-        }
-        let saw_overlay: bool = false
-        let saw_util: bool = false
-        let ti: u64 = 0u64
-        while ti < s.tree.len() {
-            if s.tree[ti].id == "jei.overlay" {
-                saw_overlay = true
-            }
-            if s.tree[ti].id.starts_with("jei.util") {
-                saw_util = true
-            }
-            ti += 1u64
-        }
-        saw_overlay && !saw_util
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_h, |mut s: marrow.SimState| {
+        s.hovered_ingredient = .Some(marrow.ItemView {
+            id: "minecraft:iron_ingot"
+            nbt_hash: 0u64
+            count: 1u32
+            max_damage: 0u32
+            damage: 0u32
+            cooldown01: 0.0f32
+            glint: false
+            is_fluid: false
+        })
     })
-    assert ok
+    let ctx: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
+    provide { marrow.SimHost(sim_h) } {
+        on_hud_2d_with_host(mut st, mut ctx)
+    }
+    assert jh_test_assert_all_sharp(mut ctx) > 0u32
+    assert jh_test_has_node_prefix(ctx, "mod:jei/jei.overlay")
+    assert !jh_test_has_node_substr(ctx, "jei.util")
+    assert st.state.hovered_key == content.CanonicalKey.item("minecraft", "iron_ingot").id_hash
 
-    // Hidden overlay + hidden utility emits 0 surfaces and 0 tree nodes
-    marrow.sim_advance_frame(sim_h)
+    // Hidden overlay + hidden utility emits 0 instances and 0 nodes directly on ctx.
     st.state.visible = false
+    let ctx_h: ui.UiContext = jh_test_begin_ctx(640i32, 360i32)
     provide { marrow.SimHost(sim_h) } {
-        on_hud_2d_sdk(mut st)
+        on_hud_2d_with_host(mut st, mut ctx_h)
     }
-    let empty_ok: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim_h, |mut s: marrow.SimState| -> bool {
-        s.surfaces.len() == 0u64 && s.tree.len() == 0u64
-    })
-    assert empty_ok
+    assert jh_test_assert_all_sharp(mut ctx_h) == 0u32
+    assert ctx_h.nodes.len() == 0u64
 
     marrow.sim_close(move sim_h)
 }
@@ -815,7 +803,7 @@ test "jei_catalog_batch_and_788_recipe_merge" {
     assert st.recipes.recipes[788u64].id == 0xFFFF_FFFFu32
 }
 
-test "jei_mcnt_populate_and_build_jei_mcnt_clot" {
+test "jei_mcnt_populate_and_build_jei_clot" {
     // 1. Import signed MCNT v1 blob with items, deduplicated block item, fluid, and chemical.
     let mcnt: Vec<u8> = jh_test_build_sample_mcnt()
     let st: JeiRuntimeState = JeiRuntimeState.new()
@@ -824,14 +812,19 @@ test "jei_mcnt_populate_and_build_jei_mcnt_clot" {
     assert JeiCatalog.len(st.catalog) == 5u32
     assert st.visible_rows.len() == 5u64
 
-    let k_osm: u64 = jei_mcnt_resource_key(.Item, std.hash.xxh64("mekanism:osmium_ingot", 0u64))
-    let k_node: u64 = jei_mcnt_resource_key(.Item, std.hash.xxh64("laserio:laser_node", 0u64))
-    let k_conn: u64 = jei_mcnt_resource_key(.Item, std.hash.xxh64("laserio:laser_connector", 0u64))
-    let k_nutr: u64 = jei_mcnt_resource_key(.Fluid, std.hash.xxh64("enderio:nutrient_distillation", 0u64))
-    let k_acid: u64 = jei_mcnt_resource_key(.Chemical, std.hash.xxh64("mekanism:sulfuric_acid", 0u64))
+    let k_osm: u64 = content.CanonicalKey.item("mekanism", "osmium_ingot").id_hash
+    let k_node: u64 = content.CanonicalKey.item("laserio", "laser_node").id_hash
+    let k_conn: u64 = content.CanonicalKey.block("laserio", "laser_connector").id_hash
+    let k_nutr: u64 = content.CanonicalKey.fluid("enderio", "nutrient_distillation").id_hash
+    let k_acid: u64 = content.CanonicalKey.chemical("mekanism", "sulfuric_acid").id_hash
     let .Some(i_osm) = JeiCatalog.find_by_key(st.catalog, k_osm) else { assert false; return }
     assert st.catalog.entries[i_osm.to_u64()].name == "Osmium Ingot"
     assert st.catalog.entries[i_osm.to_u64()].mod_id == "mekanism"
+    assert jei_catalog_kind(st, k_osm) == content.RES_KIND_ITEM
+    assert jei_catalog_kind(st, k_node) == content.RES_KIND_ITEM
+    assert jei_catalog_kind(st, k_conn) == content.RES_KIND_BLOCK
+    assert jei_catalog_kind(st, k_nutr) == content.RES_KIND_FLUID
+    assert jei_catalog_kind(st, k_acid) == content.RES_KIND_CHEMICAL
     assert JeiCatalog.find_by_key(st.catalog, k_node) is .Some(_)
     assert JeiCatalog.find_by_key(st.catalog, k_conn) is .Some(_)
     assert JeiCatalog.find_by_key(st.catalog, k_nutr) is .Some(_)
@@ -854,34 +847,24 @@ test "jei_mcnt_populate_and_build_jei_mcnt_clot" {
     assert jei_populate_catalog_from_mcnt(mut st, bad_digest.view_of()) == 0u32
     assert JeiCatalog.len(st.catalog) == 5u32
 
-    // 2. Verify build_jei_mcnt_clot() determinism, CLOTIMG1 header/dir/BLAKE3, and inner MCNT v1.
-    let clot_a: Vec<u8> = build_jei_mcnt_clot()
-    let clot_b: Vec<u8> = build_jei_mcnt_clot()
+    // 2. Verify canonical build_jei_clot() determinism, pack.ClotBuilder header/BLAKE3, VFS, and inner MCNT v1.
+    let clot_a: Vec<u8> = build_jei_clot()
+    let clot_b: Vec<u8> = build_jei_companion_clot()
     assert std.bytes.eq(clot_a.view_of(), clot_b.view_of())
     let raw: [u8] = clot_a.view_of()
-    assert raw.len() >= 320u64
-    assert (raw.len() & 63u64) == 0u64
-    assert std.bytes.eq(raw[0u64..8u64], "CLOTIMG1")
-    assert std.bytes.load_u32_le(raw, 8u64) == 1u32
-    assert std.bytes.load_u32_le(raw, 12u64) == 1u32
-    assert std.bytes.load_u64_le(raw, 16u64) == raw.len()
-    assert std.bytes.load_u32_le(raw, 24u64) == 1u32
+    assert pack.verify_header(raw) is .Ok(_)
+    assert pack.verify_digest(raw) is .Ok(_)
     assert std.bytes.load_u32_le(raw, 28u64) == 11u32
     assert jh_test_verify_digest(raw, 64u64, raw.len())
+    assert pack.lookup_asset(raw, JEI_PACK_MCMETA_PATH) is .Some(_)
+    assert pack.lookup_asset(raw, JEI_SPRITE_MANIFEST_PATH) is .Some(_)
 
-    // Section 0 (MOD_TABLE) & Section 9 (DATA_ARENA)
-    let mod_off: u64 = std.bytes.load_u32_le(raw, 64u64).to_u64() << 6u64
-    assert std.bytes.load_u32_le(raw, 68u64) == 1u32
-    assert std.bytes.load_u64_le(raw, 72u64) == 32u64
-    let arena_base: u64 = 64u64 + 9u64 * 16u64
-    let arena_off: u64 = std.bytes.load_u32_le(raw, arena_base).to_u64() << 6u64
-    let arena_len: u64 = std.bytes.load_u64_le(raw, arena_base + 8u64)
-    assert (arena_len & 63u64) == 0u64
-    assert std.bytes.eq(raw[arena_off..arena_off + 3u64], "jei")
-    assert std.bytes.eq(raw[arena_off + 3u64..arena_off + 8u64], "0.1.0")
-    assert raw[mod_off + 6u64] == 0u8
-    assert std.bytes.load_u64_le(raw, mod_off + 16u64) == ((1u64 << 3u64) | (1u64 << 4u64) | (1u64 << 6u64))
-    assert std.bytes.load_u64_le(raw, mod_off + 24u64) == ((1u64 << 2u64) | (1u64 << 6u64))
+    let me: pack.ModEntryView = pack.mod_entry(raw, 0u32)
+    assert std.bytes.eq(pack.mod_id_slice(raw, 0u32), "jei")
+    assert std.bytes.eq(pack.mod_ver_slice(raw, 0u32), "0.1.0")
+    assert me.side == JEI_MOD_SIDE
+    assert me.caps_mask == JEI_MOD_CAPS_MASK
+    assert me.hooks_mask == JEI_MOD_HOOKS_MASK
 
     // Section 10 (SECT_CONTENT_DEFS): 5 sorted KeybindDefs + valid inner MCNT BLAKE3 digest.
     let s10_base: u64 = 64u64 + 10u64 * 16u64

@@ -1,24 +1,26 @@
 namespace jei
 
 // Canonical live runtime lifecycle adapters for JEI (`mods/jei`), matching
-// `mods/jei/marrow.blood` (`hooks: [.ClientTick, .Hud2d]`, `caps: [.Hud, .Input, .Net]`)
-// and `manifest.hook_fn_name` (`on_client_tick`, `on_hud_2d`).
+// `mods/jei/marrow.blood` (`side: .Both`, hooks `Init`, `ClientTick`, `Hud2d`,
+// `NetC2s`, `NetS2c`, `WorldLoad`, `WorldSave`, `WorldRenderInstanced`).
 //
-// Wires `JeiState`, `gui.blood` (all five Minecraft-native 9-slice screens), and
-// clean-room NEI Track 7A/7B/7C modules (`groups_search`, `favorites`, `highlight`,
-// `overlays`, `utility`) together behind a single `JeiRuntimeState` without modifying
-// existing `on_tick` or `on_hud` entrypoints in `state.blood`.
+// Populates `JeiCatalog`, tags, localization, and recipes strictly from canonical
+// binary `.clot` sections (`content.ContentPackView` `MCNT`, `craft.MrcpView` `MRC2` v2,
+// `datapack` `MTAG` CSR, `text.Mloc2Reader` `MLC2` v2) keyed by `content.CanonicalKey`
+// (`xxh64("namespace:path", 0)`). Delegates pack building to `pack_builder.blood`
+// (`pack.ClotBuilder` + `content.ContentPackBuilder`), `[+]` recipe transfer to
+// `storage.apply_jei_recipe_transfer` + `net.encode_jei_transfer_c2s`, ghost-ingredient
+// dragging to `ui.DragPayload` + `net.encode_ghost_set_c2s`, live Unicode search to
+// `input.TextEditController` + `text.TrigramIndex`, and persistence to
+// `save.SaveWriter` / `save.SaveReader` (`MTLV`).
 //
 // All private items use the `jh_` prefix (`JH_` for constants) to avoid sibling
 // collisions inside `namespace jei`.
 
 priv const JH_OWNER_MOD: str = "jei"
-priv const JH_OWNER_PREFIX: str = "mod:jei/"
-priv const JH_OWNER_PREFIX_LEN: u64 = 8u64
 priv const JH_SEARCH_NODE_ID: str = "jei.search"
 priv const JH_SEARCH_NODE_QUALIFIED: str = "mod:jei/jei.search"
 priv const JH_MAX_DT_SEC: f32 = 60.0f32
-priv const JH_MAX_VIEWPORT_PX: f32 = 16384.0f32
 priv const JH_FULL_COPY_LIMIT: u64 = 4096u64
 priv const JH_PANEL_INSET: f32 = 5.0f32
 priv const JH_BAR_H: f32 = 20.0f32
@@ -30,45 +32,42 @@ priv const JH_DEFAULT_LEFT_W: f32 = 176.0f32
 priv const JH_DEFAULT_MARGIN: f32 = 6.0f32
 priv const JH_ALL_CATEGORIES_MASK: u8 = 0x7Fu8
 priv const JH_CMD_MOD_MASK: u8 = input.MOD_CTRL | input.MOD_ALT | input.MOD_SUPER
-priv const JH_MOD_VERSION: str = "0.1.0"
-priv const JH_SIDE_CLIENT: u8 = 0u8
-priv const JH_CAPS_MASK: u64 = (1u64 << 3u64) | (1u64 << 4u64) | (1u64 << 6u64)
-priv const JH_HOOKS_MASK: u64 = (1u64 << 2u64) | (1u64 << 6u64)
-priv const JH_CLOT_MAGIC: str = "CLOTIMG1"
-priv const JH_CLOT_VERSION: u32 = 1u32
-priv const JH_CLOT_FLAGS_LE_ALIGN64: u32 = 1u32
-priv const JH_CLOT_SECT_COUNT: u32 = 11u32
-priv const JH_CLOT_HDR_AND_DIR: u64 = 320u64
-priv const JH_CLOT_HDR_BYTES: u64 = 64u64
-priv const JH_CLOT_DIR_BYTES: u64 = 16u64
-priv const JH_MCNT_MAGIC: u32 = 0x4D434E54u32
-priv const JH_MCNT_VERSION: u32 = 1u32
-priv const JH_MCNT_FLAG_BLAKE3: u32 = 1u32
-priv const JH_MCNT_TABLE_COUNT: u64 = 16u64
-priv const JH_MCNT_HDR_BYTES: u64 = 64u64
-priv const JH_MCNT_HDR_AND_DIR: u64 = 320u64
-priv const JH_MCNT_DIGEST_OFF: u64 = 32u64
-priv const JH_MCNT_DIGEST_LEN: u64 = 32u64
-priv const JH_MCNT_TBL_BLOCK: u64 = 0u64
-priv const JH_MCNT_TBL_ITEM: u64 = 1u64
-priv const JH_MCNT_TBL_FLUID: u64 = 2u64
-priv const JH_MCNT_TBL_CHEMICAL: u64 = 3u64
-priv const JH_MCNT_TBL_KEYBIND: u64 = 13u64
-priv const JH_KEYCTX_GUI: u8 = 1u8
-priv const JH_KEYCTX_ANY: u8 = 3u8
-priv const JH_KEY_ID_MASK: u64 = 0x0FFF_FFFFu64
 priv const JH_U32_MAX: u32 = 0xFFFF_FFFFu32
+priv const JH_SEARCH_MAX_BYTES: u32 = 256u32
+priv const JH_SEARCH_MAX_CHARS: u32 = 128u32
+priv const JH_SPAWN_SCAN_RADIUS: i32 = 16i32
+priv const JH_SPAWN_SCAN_DY: i32 = 4i32
+priv const JH_SPAWN_LINE_CAP: u64 = 4096u64
+priv const JH_CHUNK_LINE_CAP: u64 = 2048u64
+priv const JH_MAX_SUBTABLE_BYTES: i64 = 67_108_864i64
+priv const JH_KEY_HOME: u32 = 268u32
+priv const JH_KEY_END: u32 = 269u32
+priv const JH_KEY_KP_ENTER: u32 = 335u32
 
-/// Combined live client runtime state for JEI and NEI Track 7A/7B/7C features.
+/// Combined live runtime state for JEI and NEI Track 7A/7B/7C features.
 pub struct JeiRuntimeState {
     /// Core overlay state (visibility, keybinds, bookmarks, active modal, pagination, exclusions).
     pub state: JeiState
-    /// Indexed ingredient catalog searched by `set_search_query` and rendered in the right overlay.
+    /// Indexed ingredient catalog keyed by `content.CanonicalKey.id_hash` (`xxh64("ns:path", 0)`).
     pub catalog: JeiCatalog
+    /// Canonical `(kind, id_hash)` keys aligned index-for-index with `catalog.entries`.
+    pub catalog_keys: Vec<content.CanonicalKey>
+    /// Raw `"namespace:path"` identifiers aligned index-for-index with `catalog.entries`.
+    pub catalog_ids: Vec<str>
     /// Optional color labels parallel to `catalog.entries` for `^color` extended queries.
     pub catalog_colors: Vec<str>
     /// Indexed crafting and machine recipe graph queried by `R` and `U` keybinds.
     pub recipes: craft.RecipeIndex
+    /// Optional `ShapedPattern` descriptors aligned index-for-index with `recipes.recipes`.
+    pub recipe_patterns: Vec<Option<craft.ShapedPattern>>
+    /// Most recently loaded validated `MRC2` v2 recipe graph bytes.
+    pub mrcp_raw: Vec<u8>
+    /// Most recently loaded validated `MTAG` v1 CSR tag table bytes.
+    pub mtag_raw: Vec<u8>
+    /// Most recently loaded validated `MLOC` v2 localization table bytes.
+    pub mloc_raw: Vec<u8>
+    /// Active lowercase locale tag used when resolving `MLOC` v2 display names (default `"en_us"`).
+    pub locale: str
     /// Tag membership store consulted by `U` (uses) and `SubsetStore` hidden-tag checks.
     pub tags: craft.TagStore
     /// Named, collapsible bookmark groups (NEI Track 7A).
@@ -79,6 +78,10 @@ pub struct JeiRuntimeState {
     pub subsets: SubsetStore
     /// Pinned favorite recipe overrides keyed by output item key (NEI Track 7B).
     pub favorites: FavoriteRecipes
+    /// Live Unicode text edit controller backing the JEI search box.
+    pub search_edit: input.TextEditController
+    /// Set when `Esc` or `Ctrl+O` blurs search focus outside `on_hud_2d` so `ctx.focused_id` clears.
+    pub pending_blur_search: bool
     /// Compiled extended search query (`|`, `-`, `@`, `#`, `$`, `^`, quotes, regex) (NEI Track 7A).
     pub query: ExtQuery
     /// Cached post-query, post-subset, post-collapse catalog rows shown in the ingredient overlay.
@@ -115,14 +118,26 @@ pub struct JeiRuntimeState {
     pub highlight_active: bool
     /// Current keyboard focus target suppressing single-key binds while typing in the search box.
     pub key_focus: KeyFocus
-    /// Most recent host timestamp in milliseconds, updated on `on_client_tick` and `on_hud_2d_sdk`.
+    /// Most recent host timestamp in milliseconds, updated on `on_client_tick`.
     pub last_now_ms: u64
     /// Most recent utility toolbar button triggered during `on_hud_2d`.
     pub last_utility_action: JeiUtilityKind
-    /// Previous frame primary mouse button state used for rising-edge clicks in `on_hud_2d_sdk`.
-    pub prev_mouse_left: bool
-    /// Previous frame secondary mouse button state used for rising-edge clicks in `on_hud_2d_sdk`.
-    pub prev_mouse_right: bool
+    /// Active player entity ID attached to outbound `ScreenSession` packets.
+    pub active_player_id: u64
+    /// Active open container screen identifier for `[+]` transfer and ghost-filter packets.
+    pub active_screen_id: u32
+    /// Active open container screen monotonic revision for `[+]` transfer and ghost-filter packets.
+    pub active_screen_rev: u32
+    /// Queued `[+]` recipe-transfer packet emitted when the player clicks `[+]`.
+    pub pending_transfer: Option<net.JeiTransferC2s>
+    /// Queued ghost-filter slot assignment packet emitted when dropping a dragged ingredient.
+    pub pending_ghost: Option<net.GhostSetC2s>
+    /// Queued sequenced `UtilityPacket`s from cheat-mode give clicks and the utility toolbar.
+    pub pending_utility: Vec<UtilityPacket>
+    /// Monotonic sequence counter assigned to newly queued `UtilityPacket`s.
+    pub next_utility_seq: u32
+    /// Current gamemode cycle index (`0` survival, `1` creative, `2` adventure) for `CycleMode`.
+    pub active_gamemode: u8
 }
 
 /// Creates a new `JeiRuntimeState` with empty indices, hidden modals, and the opt-in
@@ -135,13 +150,22 @@ pub fn JeiRuntimeState.new() -> JeiRuntimeState {
     JeiRuntimeState {
         state: JeiState.new()
         catalog: JeiCatalog.new()
+        catalog_keys: Vec.new<content.CanonicalKey>()
+        catalog_ids: Vec.new<str>()
         catalog_colors: Vec.new<str>()
         recipes: craft.RecipeIndex.new()
+        recipe_patterns: Vec.new<Option<craft.ShapedPattern>>()
+        mrcp_raw: Vec.new<u8>()
+        mtag_raw: Vec.new<u8>()
+        mloc_raw: Vec.new<u8>()
+        locale: text.MLOC2_DEFAULT_LOCALE
         tags: craft.TagStore.new()
         bookmark_groups: BookmarkGroupBook.new()
         collapses: CollapseRegistry.new()
         subsets: SubsetStore.new()
         favorites: FavoriteRecipes.new()
+        search_edit: input.TextEditController.with_limits(JH_SEARCH_MAX_BYTES, JH_SEARCH_MAX_CHARS, true)
+        pending_blur_search: false
         query: ExtQuery.parse("")
         visible_rows: Vec.new<VisibleCatalogRow>()
         recipe_modal: move rm
@@ -162,8 +186,43 @@ pub fn JeiRuntimeState.new() -> JeiRuntimeState {
         key_focus: KeyFocus.Overlay
         last_now_ms: 0u64
         last_utility_action: JeiUtilityKind.None
-        prev_mouse_left: false
-        prev_mouse_right: false
+        active_player_id: 0u64
+        active_screen_id: 0u32
+        active_screen_rev: 0u32
+        pending_transfer: .None
+        pending_ghost: .None
+        pending_utility: Vec.new<UtilityPacket>()
+        next_utility_seq: 1u32
+        active_gamemode: 0u8
+    }
+}
+
+/// Constructs a canonical `content.CanonicalKey` for `(kind, ns, path)` (`xxh64("ns:path", 0)`).
+pub fn jei_canonical_key(kind: u8, ns: str, path: str) -> content.CanonicalKey {
+    content.CanonicalKey.from_parts(kind, ns, path)
+}
+
+/// Returns the canonical 64-bit wire identifier `xxh64("ns:path", 0)` for `(ns, path)`.
+pub fn jei_canonical_id(ns: str, path: str) -> u64 {
+    content.canonical_item_hash(ns, path)
+}
+
+/// Returns the `content.RES_KIND_*` discriminant recorded for canonical `id_hash`,
+/// defaulting to `content.RES_KIND_ITEM` when absent.
+pub fn jei_catalog_kind(st: JeiRuntimeState, id_hash: u64) -> u8 {
+    if id_hash == 0u64 {
+        return content.RES_KIND_ITEM
+    }
+    match JeiCatalog.find_by_key(st.catalog, id_hash) {
+        .Some(idx) => {
+            let iu: u64 = idx.to_u64()
+            if iu < st.catalog_keys.len() {
+                st.catalog_keys[iu].kind
+            } else {
+                content.RES_KIND_ITEM
+            }
+        }
+        .None => content.RES_KIND_ITEM,
     }
 }
 
@@ -187,23 +246,22 @@ priv fn jh_nonneg_or(v: f32, fallback: f32) -> f32 {
     if v >= 0.0f32 && std.f32.is_finite(v) { v } else { fallback }
 }
 
-priv fn jh_clamp_vp_dim(v: f32, fallback: f32) -> i32 {
-    let raw: f32 = if v > 0.0f32 && std.f32.is_finite(v) {
-        v
-    } else if fallback > 0.0f32 && std.f32.is_finite(fallback) {
-        fallback
-    } else {
-        0.0f32
-    }
-    let clamped: f32 = if raw > JH_MAX_VIEWPORT_PX { JH_MAX_VIEWPORT_PX } else { raw }
-    clamped.to_i32()
-}
-
 priv fn jh_fit_count(avail: f32, cell: f32) -> u32 {
     if !(avail >= cell) || !(cell > 0.0f32) {
         return 0u32
     }
     std.f32.floor(avail / cell).to_u32()
+}
+
+priv fn jh_copy_bytes(raw: [u8]) -> Vec<u8> {
+    let n: u64 = raw.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(raw[i])
+        i += 1u64
+    }
+    out
 }
 
 priv fn jh_item_label(cat: JeiCatalog, key: u64) -> str {
@@ -342,6 +400,19 @@ priv fn jh_sync_bookmark_list_from_groups(mut st: JeiRuntimeState) {
     }
 }
 
+priv fn jh_active_recipe_id(st: JeiRuntimeState) -> Option<u32> {
+    if st.state.active_modal is .Some(v) {
+        let pu: u64 = st.state.recipe_page.to_u64()
+        if pu < v.recipe_ids.len() {
+            let ridx: u64 = v.recipe_ids[pu].to_u64()
+            if ridx < st.recipes.recipes.len() {
+                return .Some(st.recipes.recipes[ridx].id)
+            }
+        }
+    }
+    .None
+}
+
 priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
     let has_view: bool = st.state.active_modal is .Some(_)
     if !has_view {
@@ -418,6 +489,7 @@ priv fn jh_sync_recipe_modal(mut st: JeiRuntimeState) {
         st.recipe_modal.active_category = jh_recipe_kind_to_gui_cat(def.kind)
         st.recipe_modal.process_ticks = def.duration_ticks
         st.recipe_modal.energy_cost = def.energy_cost
+        st.recipe_modal.transfer_enabled = def.in_len > 0u16
         st.recipe_modal.is_favorite = match FavoriteRecipes.get(st.favorites, target_key) {
             .Some(fav_id) => fav_id == def.id
             .None => false
@@ -507,6 +579,47 @@ priv fn jh_toggle_active_favorite(mut st: JeiRuntimeState) {
     }
 }
 
+priv fn jh_queue_utility(mut st: JeiRuntimeState, action: UtilityAction) {
+    let seq: u32 = st.next_utility_seq
+    st.next_utility_seq = if seq == JH_U32_MAX { 1u32 } else { seq + 1u32 }
+    st.pending_utility.push(UtilityPacket.new(seq, action))
+}
+
+priv fn jh_cheat_enabled(st: JeiRuntimeState) -> bool {
+    st.state.cheat_mode || st.utility_state.cheat_mode
+}
+
+priv fn jh_utility_kind_to_action(mut st: JeiRuntimeState, kind: JeiUtilityKind) -> Option<UtilityAction> {
+    match kind {
+        .None => .None
+        .TimeDawn => .Some(.TimeDawn)
+        .TimeNoon => .Some(.TimeNoon)
+        .TimeDusk => .Some(.TimeDusk)
+        .TimeMidnight => .Some(.TimeMidnight)
+        .ToggleRain => .Some(.ToggleRain)
+        .Heal => .Some(.Heal)
+        .CycleMode => {
+            let next: u8 = (st.active_gamemode + 1u8) % 3u8
+            st.active_gamemode = next
+            if next == 1u8 {
+                st.utility.gamemode_label = "C"
+                .Some(.ModeCreative)
+            } else if next == 2u8 {
+                st.utility.gamemode_label = "A"
+                .Some(.ModeAdventure)
+            } else {
+                st.utility.gamemode_label = "S"
+                .Some(.ModeSurvival)
+            }
+        }
+        .ToggleMagnet => .Some(.MagnetToggle)
+        .Trash => .Some(.TrashCursor)
+        .SaveSlot { slot, save } => {
+            if save { .None } else { .Some(.LoadSaveSlot(slot)) }
+        }
+    }
+}
+
 priv fn jh_host_mods() -> u8 needs { marrow.Host } {
     let m: u8 = marrow.Host.key_mods()
     if marrow.Host.key(marrow.KEY_LEFT_CONTROL) || marrow.Host.key(marrow.KEY_RIGHT_CONTROL) {
@@ -529,8 +642,6 @@ priv fn jh_poll_key(
     text_focused: bool,
     now_ms: u64,
 ) needs { marrow.Host } {
-    // Release any prior latched down state before applying a fresh single-frame tap
-    // so consecutive synthetic `sim_tap_key` frames without `key == true` each fire.
     if !marrow.Host.key(code) && input.KeybindRegistry.is_down(kb, bind_idx) {
         input.KeybindRegistry.on_key_event(mut kb, code, mods, false, false, input.KeyContext.Gui, now_ms)
     }
@@ -568,8 +679,9 @@ pub fn toggle_search_highlight(mut st: JeiRuntimeState) {
     st.highlight.last_click_ms = HIGHLIGHT_NO_CLICK_MS
 }
 
-/// Recomputes `st.state.filtered` and `st.visible_rows` by applying the compiled `st.query`,
-/// filtering out entries hidden by `st.subsets`, and folding variants via `st.collapses`.
+/// Recomputes `st.state.filtered` and `st.visible_rows` by applying the compiled `st.query`
+/// (seeded by `text.TrigramIndex` when built), filtering out entries hidden by `st.subsets`,
+/// and folding variants via `st.collapses`.
 pub fn refresh_visible_rows(mut st: JeiRuntimeState) {
     if !st.collapses.built && st.collapses.groups.len() > 0u64 {
         CollapseRegistry.build(mut st.collapses)
@@ -603,14 +715,99 @@ pub fn refresh_visible_rows(mut st: JeiRuntimeState) {
     flatten_visible_indices(st.catalog, st.state.filtered.view_of(), st.collapses, mut st.visible_rows)
 }
 
-/// Compiles `q` into `st.query` via `ExtQuery.parse`, stores it on `st.state.query`,
-/// resets pagination to page `0`, and refreshes filtered and collapsed `st.visible_rows`.
-pub fn set_search_query(mut st: JeiRuntimeState, q: str) {
+priv fn jh_apply_query_string(mut st: JeiRuntimeState, q: str, sync_controller: bool) {
+    if sync_controller {
+        let cur: str = input.TextEditController.text(st.search_edit)
+        if !std.bytes.eq(cur, q) {
+            input.TextEditController.set_text(mut st.search_edit, q)
+        }
+    }
     st.state.query = q.clone()
     st.state.page = 0u32
     st.state.scroll_y = 0.0f32
     st.query = ExtQuery.parse(q)
     refresh_visible_rows(mut st)
+}
+
+/// Compiles `q` into `st.query` via `ExtQuery.parse`, stores it on `st.state.query` and
+/// synchronizes `st.search_edit`, resets pagination to page `0`, and refreshes `st.visible_rows`.
+pub fn set_search_query(mut st: JeiRuntimeState, q: str) {
+    jh_apply_query_string(mut st, q, true)
+}
+
+/// Feeds one typed Unicode scalar value `codepoint` into `st.search_edit` when the overlay
+/// is visible and `st.key_focus == KeyFocus.TextInput`, updating the live search results.
+pub fn jei_handle_char(mut st: JeiRuntimeState, codepoint: u32) -> bool {
+    if !st.state.visible || st.key_focus != KeyFocus.TextInput {
+        return false
+    }
+    if codepoint < 32u32 || codepoint == 127u32 {
+        return false
+    }
+    if input.TextEditController.on_char(mut st.search_edit, codepoint) {
+        let next: str = input.TextEditController.text(st.search_edit)
+        jh_apply_query_string(mut st, next, false)
+        true
+    } else {
+        false
+    }
+}
+
+priv fn jh_is_text_edit_key(key: u32, mods: u8) -> bool {
+    let ctrl: bool = (mods & input.MOD_CTRL) != 0u8
+    if ctrl {
+        return key == input.KEY_A
+            || key == input.KEY_C
+            || key == input.KEY_X
+            || key == input.KEY_V
+            || key == input.KEY_Z
+            || key == input.KEY_Y
+            || key == input.KEY_BACKSPACE
+            || key == input.KEY_DELETE
+            || key == input.KEY_LEFT
+            || key == input.KEY_RIGHT
+    }
+    key == input.KEY_BACKSPACE
+        || key == input.KEY_DELETE
+        || key == input.KEY_LEFT
+        || key == input.KEY_RIGHT
+        || key == JH_KEY_HOME
+        || key == JH_KEY_END
+        || key == input.KEY_ENTER
+        || key == JH_KEY_KP_ENTER
+}
+
+priv fn jh_blur_search(mut st: JeiRuntimeState) {
+    let _: input.TextEditAction = input.TextEditController.on_key(mut st.search_edit, input.KEY_ESCAPE, 0u8)
+    st.key_focus = KeyFocus.Overlay
+    st.pending_blur_search = true
+}
+
+priv fn jh_apply_text_edit_key(mut st: JeiRuntimeState, key: u32, mods: u8) -> bool {
+    let act: input.TextEditAction = input.TextEditController.on_key(mut st.search_edit, key, mods)
+    match act {
+        .Changed => {
+            let next: str = input.TextEditController.text(st.search_edit)
+            jh_apply_query_string(mut st, next, false)
+            true
+        }
+        .Submit => {
+            jh_blur_search(mut st)
+            true
+        }
+        .Cancel => {
+            jh_blur_search(mut st)
+            true
+        }
+        .Cut(_) => {
+            let next: str = input.TextEditController.text(st.search_edit)
+            jh_apply_query_string(mut st, next, false)
+            true
+        }
+        .Copy(_) => true
+        .RequestPaste => true
+        .None => false
+    }
 }
 
 priv fn jh_cmd_mods(mods: u8) -> u8 {
@@ -637,7 +834,7 @@ priv fn jh_dispatch_registered_binds(mut st: JeiRuntimeState, mods: u8, hovered_
     let consumed: bool = false
     if jh_bind_tapped_exact(mut st.state.keybinds, st.state.bind_toggle_overlay, mods) {
         if !toggle_overlay(mut st.state) && st.key_focus == KeyFocus.TextInput {
-            st.key_focus = KeyFocus.Overlay
+            jh_blur_search(mut st)
         }
         consumed = true
     }
@@ -673,16 +870,15 @@ priv fn jh_dispatch_registered_binds(mut st: JeiRuntimeState, mods: u8, hovered_
 ///
 /// Keybind behavior:
 /// - `pressed == false` releases any held matching binding in `st.state.keybinds` and returns `false`.
-/// - `Escape` (`256`) closes an open recipe or DAG modal first, resets `st.key_focus` to
-///   `KeyFocus.Overlay`, and returns `true` before letting the underlying screen close.
+/// - `Escape` (`256`) closes an open recipe or DAG modal first (returning `true`), then clears
+///   `KeyFocus.TextInput` search focus on the next press (returning `true`), before letting the
+///   underlying container screen close (`false`).
 /// - `Ctrl+O` (`79`, `MOD_CTRL`) toggles `st.state.visible` (including while the search input is
 ///   focused) and returns `true`.
-/// - `R` (`82`) opens `RecipesGui` recipes for `hovered_item_key` only when `screen_open` and
-///   `st.key_focus != KeyFocus.TextInput`, returning `true` when at least one recipe opened.
-/// - `U` (`85`) opens `RecipesGui` uses for `hovered_item_key` under the same guard.
-/// - `A` (`65`) toggles `hovered_item_key` in both `st.state.bookmarks` and `st.bookmark_groups`
-///   under the same guard, returning `true` when `hovered_item_key != 0`.
-/// - `Backspace` (`259`) steps backward in recipe navigation history when a modal is open.
+/// - While `st.key_focus == KeyFocus.TextInput`, single-key binds (`R`, `U`, `A`, `Backspace`)
+///   are suppressed and editing keys are routed through `st.search_edit` (`input.TextEditController`).
+/// - `R` (`82`) opens recipes for `hovered_item_key`; `U` (`85`) opens uses; `A` (`65`) toggles
+///   bookmarks; `Backspace` (`259`) steps backward in recipe navigation history.
 pub fn jei_handle_key(
     mut st: JeiRuntimeState,
     key: u32,
@@ -706,12 +902,15 @@ pub fn jei_handle_key(
         return false
     }
     if key == input.KEY_ESCAPE && jh_cmd_mods(mods) == 0u8 {
-        let had_modal: bool = jh_any_modal_open(st)
-        if had_modal {
+        if jh_any_modal_open(st) {
             close_active_modal(mut st)
+            return true
         }
-        st.key_focus = KeyFocus.Overlay
-        return had_modal
+        if st.key_focus == KeyFocus.TextInput {
+            jh_blur_search(mut st)
+            return true
+        }
+        return false
     }
     if st.key_focus == KeyFocus.TextInput {
         input.KeybindRegistry.on_key_event_text_focused(
@@ -722,31 +921,33 @@ pub fn jei_handle_key(
             true,
             now_ms,
         )
-    } else {
-        let active_ctx: input.KeyContext = if screen_open {
-            input.KeyContext.Gui
-        } else {
-            input.KeyContext.InGame
+        if jh_dispatch_registered_binds(mut st, mods, hovered_item_key) {
+            return true
         }
-        input.KeybindRegistry.on_key_event(
-            mut st.state.keybinds,
-            key,
-            mods,
-            false,
-            true,
-            active_ctx,
-            now_ms,
-        )
+        if jh_is_text_edit_key(key, mods) {
+            return jh_apply_text_edit_key(mut st, key, mods)
+        }
+        return false
     }
+    let active_ctx: input.KeyContext = if screen_open {
+        input.KeyContext.Gui
+    } else {
+        input.KeyContext.InGame
+    }
+    input.KeybindRegistry.on_key_event(
+        mut st.state.keybinds,
+        key,
+        mods,
+        false,
+        true,
+        active_ctx,
+        now_ms,
+    )
     jh_dispatch_registered_binds(mut st, mods, hovered_item_key)
 }
 
-/// Canonical `.ClientTick` hook polling `marrow.Host` keybind taps without panicking.
-///
-/// Handles `R` (recipes for hovered item), `U` (uses for hovered item), `A` (toggle bookmark
-/// in both legacy list and active bookmark group), `Ctrl+O` (toggle overlay visibility),
-/// `Backspace` (recipe history back), `Escape` (close active recipe or DAG modal), plus
-/// `F7` (spawn overlay) and `F9` (chunk overlay mode).
+/// Canonical `.ClientTick` hook polling `marrow.Host` keybind taps, Unicode character input
+/// (`input.TextEditController`), `F7` spawn overlay, `F9` chunk overlay, and `Escape` priority.
 pub fn on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
     let dt_sec: f32 = marrow.Host.dt()
     let dt_ms: u32 = if dt_sec > 0.0f32 && std.f32.is_finite(dt_sec) {
@@ -761,6 +962,41 @@ pub fn on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
     let mods: u8 = jh_host_mods()
     let text_focused: bool = st.key_focus == KeyFocus.TextInput
 
+    if st.state.visible && text_focused {
+        let cbuf: [u32; 32] = [0u32; 32]
+        let cn: u32 = marrow.Host.chars(mut cbuf)
+        let ci: u64 = 0u64
+        while ci < cn.to_u64() {
+            let _: bool = jei_handle_char(mut st, cbuf[ci])
+            ci += 1u64
+        }
+        let edit_keys: [u32; 14] = [
+            input.KEY_BACKSPACE,
+            input.KEY_DELETE,
+            input.KEY_LEFT,
+            input.KEY_RIGHT,
+            JH_KEY_HOME,
+            JH_KEY_END,
+            input.KEY_ENTER,
+            JH_KEY_KP_ENTER,
+            input.KEY_A,
+            input.KEY_C,
+            input.KEY_X,
+            input.KEY_V,
+            input.KEY_Z,
+            input.KEY_Y,
+        ]
+        let ei: u64 = 0u64
+        while ei < 14u64 {
+            let ek: u32 = edit_keys[ei]
+            if marrow.Host.tapped(ek) && jh_is_text_edit_key(ek, mods) {
+                let _: bool = jh_apply_text_edit_key(mut st, ek, mods)
+            }
+            ei += 1u64
+        }
+    }
+
+    text_focused = st.key_focus == KeyFocus.TextInput
     input.KeybindRegistry.begin_frame(mut st.state.keybinds, dt_ms, now_ms)
     jh_poll_key(mut st.state.keybinds, marrow.KEY_O, st.state.bind_toggle_overlay, mods, text_focused, now_ms)
     jh_poll_key(mut st.state.keybinds, marrow.KEY_R, st.state.bind_recipes, mods, text_focused, now_ms)
@@ -778,11 +1014,12 @@ pub fn on_client_tick(mut st: JeiRuntimeState) needs { marrow.Host } {
             st.chunk_overlay = next_chunk_overlay_mode(st.chunk_overlay)
         }
     }
-    if marrow.Host.tapped(marrow.KEY_ESCAPE) {
+    if marrow.Host.tapped(marrow.KEY_ESCAPE) && jh_cmd_mods(mods) == 0u8 {
         if jh_any_modal_open(st) {
             close_active_modal(mut st)
+        } else if st.key_focus == KeyFocus.TextInput {
+            jh_blur_search(mut st)
         }
-        st.key_focus = KeyFocus.Overlay
     }
 }
 
@@ -981,27 +1218,110 @@ priv fn jh_is_search_focused(focused_id: str) -> bool {
     focused_id == JH_SEARCH_NODE_ID || focused_id == JH_SEARCH_NODE_QUALIFIED
 }
 
-priv fn jh_strip_owner_prefix(id: str) -> str {
-    if !id.starts_with(JH_OWNER_PREFIX) {
-        return id.clone()
+priv fn jh_drain_ctx_text_input(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
+    if ctx.char_count == 0u8 && ctx.key_count == 0u8 {
+        return
     }
-    let raw: [u8] = id
-    let n: u64 = raw.len()
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n - JH_OWNER_PREFIX_LEN)
-    let i: u64 = JH_OWNER_PREFIX_LEN
-    while i < n {
-        b.push_byte(raw[i])
-        i += 1u64
+    let mods: u8 = 0u8
+    if ctx.ctrl_down { mods = mods | input.MOD_CTRL }
+    if ctx.shift_down { mods = mods | input.MOD_SHIFT }
+    if ctx.alt_down { mods = mods | input.MOD_ALT }
+
+    let chars: Vec<u32> = ui.drain_chars(mut ctx)
+    let ci: u64 = 0u64
+    while ci < chars.len() {
+        let _: bool = jei_handle_char(mut st, chars[ci])
+        ci += 1u64
     }
-    jh_utf8(b)
+
+    let keys: Vec<u32> = ui.drain_keys(mut ctx)
+    let ki: u64 = 0u64
+    while ki < keys.len() {
+        let kc: u32 = keys[ki]
+        if kc == input.KEY_ESCAPE && jh_cmd_mods(mods) == 0u8 {
+            jh_blur_search(mut st)
+            ctx.focused_id = ""
+        } else if jh_is_text_edit_key(kc, mods) {
+            let _: bool = jh_apply_text_edit_key(mut st, kc, mods)
+            if st.key_focus != KeyFocus.TextInput {
+                ctx.focused_id = ""
+            }
+        } else {
+            ui.push_key_input(mut ctx, kc)
+        }
+        ki += 1u64
+    }
+}
+
+/// Begins a ghost-ingredient drag on `ctx` carrying the canonical `item_hash` and `meta_id`,
+/// selecting `ui.DRAG_KIND_FLUID` for fluid catalog entries and `ui.DRAG_KIND_ITEM` otherwise.
+pub fn jei_begin_ghost_drag(
+    st: JeiRuntimeState,
+    mut ctx: ui.UiContext,
+    item_hash: u64,
+    meta_id: u32,
+    amount: i32,
+) -> ui.DragPayload {
+    if item_hash == 0u64 {
+        let empty: ui.DragPayload = ui.DragPayload.empty()
+        ui.clear_drag_payload(mut ctx)
+        return empty
+    }
+    let kind: u8 = if jei_catalog_kind(st, item_hash) == content.RES_KIND_FLUID {
+        ui.DRAG_KIND_FLUID
+    } else {
+        ui.DRAG_KIND_ITEM
+    }
+    let payload: ui.DragPayload = ui.DragPayload {
+        active: true
+        kind: kind
+        item_key: item_hash
+        amount: if amount > 0i32 { amount } else { 1i32 }
+        meta_hash: meta_id.to_u64()
+        label_hash: 0u64
+    }
+    ui.set_drag_payload(mut ctx, payload)
+    payload
+}
+
+/// Evaluates `ui.ghost_drop_target` at `r` and, when a matching drag payload is dropped,
+/// constructs and queues `net.GhostSetC2s` for `slot_id` preserving canonical `item_hash`
+/// and lossless 32-bit `meta_id`.
+pub fn jei_try_ghost_drop(
+    mut st: JeiRuntimeState,
+    mut ctx: ui.UiContext,
+    id: str,
+    r: marrow.Rect,
+    slot_id: u16,
+    accept_kind: u8,
+) -> Option<net.GhostSetC2s> {
+    let .Some(payload) = ui.ghost_drop_target(mut ctx, id, r, accept_kind) else {
+        return .None
+    }
+    if payload.item_key == 0u64 {
+        return .None
+    }
+    let pkt: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: st.active_player_id,
+        screen_id: st.active_screen_id,
+        screen_rev: st.active_screen_rev,
+        slot_id: slot_id,
+        item_hash: payload.item_key,
+        count: if payload.amount > 0i32 { payload.amount } else { 1i32 },
+        meta_id: (payload.meta_hash & 0xFFFF_FFFFu64).to_u32(),
+    }
+    st.pending_ghost = .Some(pkt)
+    .Some(pkt)
 }
 
 /// Canonical `.Hud2d` hook rendering all five `gui.blood` screens directly onto `ctx`
 /// (`render_ingredient_overlay`, `render_bookmark_overlay`, `render_recipe_modal`,
 /// `render_dag_modal`, and `render_utility_bar`) using `st.dark` theme polarity.
 ///
-/// The opt-in utility toolbar emits strictly zero GPU instances and zero semantic `UiNode`s
-/// while `st.utility.visible` is `false`.
+/// Wires ghost-ingredient drag payloads (`ui.DragPayload`), cross-mod `ctx.hovered_ingredient`,
+/// `[+]` recipe-transfer queueing (`net.JeiTransferC2s`), cheat-mode give, and utility toolbar
+/// packet queueing (`UtilityPacket`). The opt-in utility toolbar emits strictly zero GPU
+/// instances and zero semantic `UiNode`s while `st.utility.visible` is `false`.
 pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
     if ctx.owner_mod.len() == 0u64 {
         ui.set_owner_mod(mut ctx, JH_OWNER_MOD)
@@ -1013,6 +1333,17 @@ pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
         st.state.screen_h = ctx.height.to_f32()
     }
     st.highlight.active = st.highlight_active
+
+    if st.pending_blur_search {
+        if jh_is_search_focused(ctx.focused_id) {
+            ctx.focused_id = ""
+        }
+        st.pending_blur_search = false
+    }
+    if st.state.visible && jh_is_search_focused(ctx.focused_id) {
+        st.key_focus = KeyFocus.TextInput
+        jh_drain_ctx_text_input(mut st, mut ctx)
+    }
 
     let th: kit_vanilla.VanillaTheme = if st.dark {
         kit_vanilla.VanillaTheme.dark()
@@ -1054,6 +1385,9 @@ pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
         if ov_act.hovered_key != 0u64 {
             st.state.hovered_key = ov_act.hovered_key
         }
+        if ov_act.drag_started_key != 0u64 {
+            let _: ui.DragPayload = jei_begin_ghost_drag(st, mut ctx, ov_act.drag_started_key, 0u32, 1i32)
+        }
         if ov_act.toggled_group_index is .Some(idx) {
             if idx < st.visible_rows.len() {
                 let gi: u32 = st.visible_rows[idx].group_index
@@ -1066,11 +1400,22 @@ pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
             }
         } else if ov_act.clicked_index is .Some(idx) {
             if idx < st.visible_rows.len() {
-                let _: bool = jh_open_recipes(mut st, st.visible_rows[idx].key)
+                let key: u64 = st.visible_rows[idx].key
+                if jh_cheat_enabled(st) {
+                    let amt: i64 = if ov_act.shift_clicked { 64i64 } else { 1i64 }
+                    jh_queue_utility(mut st, UtilityAction.GiveItem(key, amt))
+                } else {
+                    let _: bool = jh_open_recipes(mut st, key)
+                }
             }
         } else if ov_act.right_clicked_index is .Some(idx) {
             if idx < st.visible_rows.len() {
-                let _: bool = jh_open_uses(mut st, st.visible_rows[idx].key)
+                let key: u64 = st.visible_rows[idx].key
+                if jh_cheat_enabled(st) {
+                    jh_queue_utility(mut st, UtilityAction.GiveItem(key, 64i64))
+                } else {
+                    let _: bool = jh_open_uses(mut st, key)
+                }
             }
         }
     } else if st.key_focus == KeyFocus.TextInput {
@@ -1106,6 +1451,9 @@ pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
                 let _: bool = jh_open_recipes(mut st, key)
             }
         }
+    }
+    if bm_act.drag_started_key != 0u64 && !ctx.drag_payload.active {
+        let _: ui.DragPayload = jei_begin_ghost_drag(st, mut ctx, bm_act.drag_started_key, 0u32, 1i32)
     }
     if bm_act.hovered_key != 0u64 {
         st.state.hovered_key = bm_act.hovered_key
@@ -1147,9 +1495,34 @@ pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
         if rec_act.favorite_toggled {
             jh_toggle_active_favorite(mut st)
         }
+        if rec_act.transfer_clicked {
+            if jh_active_recipe_id(st) is .Some(rid) {
+                st.pending_transfer = .Some(net.JeiTransferC2s {
+                    player_entity_id: st.active_player_id,
+                    screen_id: st.active_screen_id,
+                    screen_rev: st.active_screen_rev,
+                    recipe_id: rid,
+                    max_transfer: rec_act.transfer_shift,
+                })
+            }
+        }
         if rec_act.hovered_key != 0u64 {
             st.state.hovered_key = rec_act.hovered_key
         }
+    }
+
+    // Cross-mod hover: when no JEI surface is hovered, adopt `ctx.hovered_ingredient`.
+    if ov_act.hovered_key == 0u64
+        && bm_act.hovered_key == 0u64
+        && rec_act.hovered_key == 0u64
+        && ctx.hovered_ingredient != 0u64
+    {
+        st.state.hovered_key = ctx.hovered_ingredient
+    }
+
+    // Clear stale drag payloads once the pointer is completely idle (not down or releasing).
+    if ctx.drag_payload.active && !ctx.mouse_down && !ctx.mouse_released {
+        ui.clear_drag_payload(mut ctx)
     }
 
     // 4. Centered layered-DAG recipe tree modal
@@ -1169,168 +1542,533 @@ pub fn on_hud_2d(mut st: JeiRuntimeState, mut ctx: ui.UiContext) {
     // 5. Opt-in top-left utility toolbar (0 instances when `!st.utility.visible`)
     let util_act: JeiUtilityAction = render_utility_bar(mut ctx, th, st.utility)
     st.last_utility_action = util_act.triggered
-}
-
-priv fn jh_read_u16_le(raw: [u8], off: u64) -> u16 {
-    raw[off].to_u16() | (raw[off + 1u64].to_u16() << 8u16)
-}
-
-priv fn jh_read_u32_le(raw: [u8], off: u64) -> u32 {
-    raw[off].to_u32()
-        | (raw[off + 1u64].to_u32() << 8u32)
-        | (raw[off + 2u64].to_u32() << 16u32)
-        | (raw[off + 3u64].to_u32() << 24u32)
-}
-
-priv fn jh_read_f32_le(raw: [u8], off: u64) -> f32 {
-    std.f32.from_bits(jh_read_u32_le(raw, off))
-}
-
-priv fn jh_emit_instance_to_sdk(raw: [u8], idx: u64) needs { marrow.Ui } {
-    let base: u64 = idx * ui.UI_INSTANCE_BYTES
-    let r: marrow.Rect = marrow.rect(
-        jh_read_f32_le(raw, base),
-        jh_read_f32_le(raw, base + 4u64),
-        jh_read_f32_le(raw, base + 8u64),
-        jh_read_f32_le(raw, base + 12u64),
-    )
-    let u0: u16 = jh_read_u16_le(raw, base + 16u64)
-    let v0: u16 = jh_read_u16_le(raw, base + 18u64)
-    let u1: u16 = jh_read_u16_le(raw, base + 20u64)
-    let v1: u16 = jh_read_u16_le(raw, base + 22u64)
-    let col0: u32 = ui.unpack_rgba_le(jh_read_u32_le(raw, base + 24u64))
-    let radius_px: u8 = raw[base + 28u64]
-    let border_px: u8 = raw[base + 29u64]
-    let flags: u8 = raw[base + 31u64]
-    let col1: u32 = ui.unpack_rgba_le(jh_read_u32_le(raw, base + 32u64))
-    let aux: (u8, u8, u8, u8) = (raw[base + 36u64], raw[base + 37u64], raw[base + 38u64], raw[base + 39u64])
-
-    let border_half: u8 = if border_px > 127u8 { 255u8 } else { border_px * 2u8 }
-    let sflags: u8 = if (flags & ui.FLAG_BORDER) != 0u8 { marrow.SURF_FLAG_BORDER } else { 0u8 }
-
-    let mode: u8 = if (flags & ui.FLAG_GLYPH) != 0u8 {
-        marrow.SURF_GLYPH
-    } else if (flags & ui.FLAG_KIT_TEX) != 0u8 {
-        if (flags & ui.FLAG_TILED) != 0u8 {
-            sflags = sflags | marrow.SURF_FLAG_TILE_CENTER
-        }
-        marrow.SURF_NINE_SLICE
-    } else if (flags & ui.FLAG_ITEM_TEX) != 0u8 {
-        marrow.SURF_ITEM_ICON
-    } else if (flags & ui.FLAG_COOLDOWN) != 0u8 {
-        marrow.SURF_COOLDOWN_SWEEP
-    } else if (flags & ui.FLAG_SHADOW) != 0u8 {
-        marrow.SURF_SHADOW
-    } else {
-        marrow.SURF_SOLID_RECT
+    if jh_utility_kind_to_action(mut st, util_act.triggered) is .Some(uact) {
+        jh_queue_utility(mut st, uact)
     }
-
-    let out_c0: u32 = col0
-    let out_c1: u32 = col1
-    if mode == marrow.SURF_SOLID_RECT && (flags & ui.FLAG_BORDER) != 0u8 {
-        out_c0 = 0u32
-        out_c1 = col0
-    }
-
-    marrow.Ui.surface(
-        r,
-        marrow.SurfaceStyle {
-            mode
-            rgba0: out_c0
-            rgba1: out_c1
-            radius_px
-            border_half_px: border_half
-            uv: (u0, v0, u1, v1)
-            aux
-            flags: sflags
-        },
-    )
 }
 
-/// SDK-only `.Hud2d` hook bridging `marrow.Host` and `marrow.Ui` directly through `on_hud_2d`
-/// and all five `gui.blood` renderers.
-///
-/// Renders into a scratch `ui.UiContext`, then forwards every assembled 40-byte instance via
-/// `marrow.Ui.surface` and every semantic `UiNode` via `marrow.Ui.sense`.
-pub fn on_hud_2d_sdk(mut st: JeiRuntimeState) needs { marrow.Host, marrow.Ui } {
+/// Renders JEI directly onto the live shared `ctx` via `on_hud_2d` (zero scratch `UiContext`
+/// allocation), reads cross-mod `marrow.Ui.hovered_ingredient()` when idle, and flushes all
+/// queued transfer, ghost-set, and utility packets over `marrow.Host.send_server`.
+pub fn on_hud_2d_with_host(
+    mut st: JeiRuntimeState,
+    mut ctx: ui.UiContext,
+) needs { marrow.Host, marrow.Ui } {
     st.last_now_ms = marrow.Host.time_ns() / 1_000_000u64
-    let vw: f32 = marrow.cfg_f32("ui.viewport_w", st.state.screen_w)
-    let vh: f32 = marrow.cfg_f32("ui.viewport_h", st.state.screen_h)
-    let iw: i32 = jh_clamp_vp_dim(vw, st.state.screen_w)
-    let ih: i32 = jh_clamp_vp_dim(vh, st.state.screen_h)
-    let (mx, my): (f32, f32) = marrow.Host.pointer()
-    let left_down: bool = marrow.Host.mouse_down(0u32)
-    let right_down: bool = marrow.Host.mouse_down(1u32)
-    let left_clicked: bool = left_down && !st.prev_mouse_left
-    let right_clicked: bool = right_down && !st.prev_mouse_right
-    st.prev_mouse_left = left_down
-    st.prev_mouse_right = right_down
-    let scroll_y: f32 = marrow.Host.scroll()
-    let shift_down: bool = (marrow.Host.key_mods() & marrow.MOD_SHIFT) != 0u8
-        || marrow.Host.key(marrow.KEY_LEFT_SHIFT)
-        || marrow.Host.key(marrow.KEY_RIGHT_SHIFT)
-
-    let ctx: ui.UiContext = ui.UiContext.new()
-    ui.begin_frame(mut ctx, iw, ih, 1.0f32, mx, my, left_down, left_clicked, scroll_y)
-    ui.set_right_click(mut ctx, right_clicked)
-    ui.set_shift_down(mut ctx, shift_down)
-    ui.set_owner_mod(mut ctx, JH_OWNER_MOD)
-
     on_hud_2d(mut st, mut ctx)
+    if st.state.hovered_key == 0u64 {
+        if marrow.Ui.hovered_ingredient() is .Some(iv) {
+            let h: u64 = content.canonical_parse_hash(iv.id)
+            if h != 0u64 {
+                st.state.hovered_key = h
+            }
+        }
+    }
+    let _: u32 = jei_flush_outbound_packets(mut st)
+}
 
-    ui.assemble_layers(mut ctx)
-    let raw: [u8] = ctx.inst_bytes.view_of()
-    let n: u64 = ctx.inst_count.to_u64()
-    if raw.len() >= n * ui.UI_INSTANCE_BYTES {
-        let i: u64 = 0u64
-        while i < n {
-            jh_emit_instance_to_sdk(raw, i)
-            i += 1u64
+// ---------------------------------------------------------------------------
+// `[+]` recipe transfer, ghost-set, and utility C2S networking
+// ---------------------------------------------------------------------------
+
+/// Encodes `pkt` (`PKT_JEI_TRANSFER_C2S`) via `net.encode_jei_transfer_c2s`.
+pub fn jei_encode_transfer_packet(pkt: net.JeiTransferC2s) -> Vec<u8> {
+    let w: net.BitWriter = net.BitWriter.with_capacity(24u64)
+    net.encode_jei_transfer_c2s(pkt, mut w)
+    net.BitWriter.finish(move w)
+}
+
+/// Encodes `pkt` (`PKT_GHOST_SET_C2S`) via `net.encode_ghost_set_c2s`, preserving `meta_id`.
+pub fn jei_encode_ghost_set_packet(pkt: net.GhostSetC2s) -> Result<Vec<u8>, net.NetError> {
+    let w: net.BitWriter = net.BitWriter.with_capacity(40u64)
+    let res: Result<(), net.NetError> = try net.encode_ghost_set_c2s(pkt, mut w)
+    match res {
+        .Ok(_) => .Ok(net.BitWriter.finish(move w))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Sends all queued transfer, ghost-set, and utility packets to the server via `marrow.Host`,
+/// clearing each queue slot once submitted. Returns the number of packets accepted.
+pub fn jei_flush_outbound_packets(mut st: JeiRuntimeState) -> u32 needs { marrow.Host } {
+    let sent: u32 = 0u32
+    if st.pending_transfer is .Some(tpkt) {
+        st.pending_transfer = .None
+        let raw: Vec<u8> = jei_encode_transfer_packet(tpkt)
+        if marrow.Host.send_server(marrow.channel_hash(RECIPE_TRANSFER_CHANNEL), raw.view_of()) {
+            sent += 1u32
+        }
+    }
+    if st.pending_ghost is .Some(gpkt) {
+        st.pending_ghost = .None
+        match jei_encode_ghost_set_packet(gpkt) {
+            .Ok(raw) => {
+                if marrow.Host.send_server(marrow.channel_hash(GHOST_SET_CHANNEL), raw.view_of()) {
+                    sent += 1u32
+                }
+            }
+            .Err(_) => ()
+        }
+    }
+    let i: u64 = 0u64
+    let n: u64 = st.pending_utility.len()
+    while i < n {
+        if UtilityPacket.send(st.pending_utility[i]) {
+            sent += 1u32
+        }
+        i += 1u64
+    }
+    st.pending_utility.clear()
+    sent
+}
+
+/// Copies every `(member_hash, tag_id)` pair from `st.tags` into `session` so
+/// `storage.apply_jei_recipe_transfer` can satisfy tag-based recipe ingredients.
+pub fn jei_sync_tags_to_session(st: JeiRuntimeState, mut session: storage.ContainerSession) {
+    let tcount: u64 = st.tags.tag_ids.len()
+    let t: u64 = 0u64
+    while t < tcount {
+        let tid: u64 = st.tags.tag_ids[t]
+        let (lo, hi): (u32, u32) = craft.TagStore.members_range(st.tags, tid)
+        let m: u32 = lo
+        while m < hi {
+            let member: u64 = craft.TagStore.member_at(st.tags, m)
+            storage.ContainerSession.add_item_tag(mut session, member, tid)
+            m += 1u32
+        }
+        t += 1u64
+    }
+}
+
+priv fn jh_find_recipe_index(recipes: craft.RecipeIndex, recipe_id: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    let n: u64 = recipes.recipes.len()
+    while i < n {
+        if recipes.recipes[i].id == recipe_id {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn jh_transfer_invalid(rev: u32) -> storage.TransferResult {
+    storage.TransferResult {
+        status: storage.TransferStatus.InvalidRequest,
+        changed: false,
+        craft_count: 0u32,
+        dirty_count: 0u32,
+        missing_index: -1i32,
+        new_rev: rev,
+    }
+}
+
+/// Executes a `net.JeiTransferC2s` request atomically against `session` by delegating
+/// directly to `storage.apply_jei_recipe_transfer`.
+///
+/// Preserves `ShapedPattern` `3x3`/`2x2` slot layout when present in `st.recipe_patterns`;
+/// otherwise maps ingredients sequentially across `grid_slots`. Any missing ingredient,
+/// stale revision, full inventory, or out-of-reach check leaves `session` untouched.
+pub fn jei_apply_transfer_to_session(
+    st: JeiRuntimeState,
+    mut session: storage.ContainerSession,
+    pkt: net.JeiTransferC2s,
+    grid_slots: [u16],
+    can_reach: bool,
+) -> storage.TransferResult {
+    if !can_reach {
+        return storage.TransferResult {
+            status: storage.TransferStatus.OutOfReach,
+            changed: false,
+            craft_count: 0u32,
+            dirty_count: 0u32,
+            missing_index: -1i32,
+            new_rev: session.screen_rev,
+        }
+    }
+    if pkt.screen_id != session.screen_id {
+        return jh_transfer_invalid(session.screen_rev)
+    }
+    let glen: u64 = grid_slots.len()
+    if glen == 0u64 {
+        return jh_transfer_invalid(session.screen_rev)
+    }
+    let .Some(ridx) = jh_find_recipe_index(st.recipes, pkt.recipe_id) else {
+        return jh_transfer_invalid(session.screen_rev)
+    }
+    let def: craft.RecipeDef = st.recipes.recipes[ridx]
+    let required: Vec<(u64, i32, bool)> = Vec.filled<(u64, i32, bool)>(glen, (0u64, 0i32, false))
+
+    let has_pat: bool = false
+    if ridx < st.recipe_patterns.len() {
+        if st.recipe_patterns[ridx] is .Some(pat) {
+            if craft.ShapedPattern.is_valid(pat) {
+                has_pat = true
+                let gw: u8 = if glen == 9u64 {
+                    3u8
+                } else if glen == 4u64 {
+                    2u8
+                } else {
+                    pat.grid_w
+                }
+                let gh: u8 = if glen == 9u64 {
+                    3u8
+                } else if glen == 4u64 {
+                    2u8
+                } else {
+                    pat.grid_h
+                }
+                if pat.grid_w > gw || pat.grid_h > gh || (gw.to_u64() * gh.to_u64()) > glen {
+                    return jh_transfer_invalid(session.screen_rev)
+                }
+                let py: u8 = 0u8
+                while py < pat.grid_h {
+                    let px: u8 = 0u8
+                    while px < pat.grid_w {
+                        let cell_key: u64 = craft.ShapedPattern.cell_at(pat, px, py)
+                        if cell_key != craft.SHAPED_EMPTY_CELL {
+                            let dst_i: u64 = py.to_u64() * gw.to_u64() + px.to_u64()
+                            let is_tag: bool = craft.ShapedPattern.is_tag_at(pat, px, py)
+                            required[dst_i] = (cell_key, 1i32, is_tag)
+                        }
+                        px += 1u8
+                    }
+                    py += 1u8
+                }
+            }
         }
     }
 
-    let ni: u64 = 0u64
-    let nn: u64 = ctx.nodes.len()
-    while ni < nn {
-        let local_id: str = jh_strip_owner_prefix(ctx.nodes[ni].id)
-        let _: marrow.Interaction = marrow.Ui.sense(
-            local_id,
-            ctx.nodes[ni].role,
-            ctx.nodes[ni].label,
-            ctx.nodes[ni].bounds,
-        )
-        ni += 1u64
+    if !has_pat {
+        let in_len: u64 = def.in_len.to_u64()
+        let in_lo: u64 = def.in_off.to_u64()
+        if in_len == 0u64 || in_len > glen || in_lo + in_len > st.recipes.ingredients.len() {
+            return jh_transfer_invalid(session.screen_rev)
+        }
+        let ii: u64 = 0u64
+        while ii < in_len {
+            let ing: craft.Ingredient = st.recipes.ingredients[in_lo + ii]
+            if ing.count <= 0i64 || ing.count > 2_147_483_647i64 {
+                return jh_transfer_invalid(session.screen_rev)
+            }
+            required[ii] = (ing.key_or_tag, ing.count.to_i32(), ing.is_tag)
+            ii += 1u64
+        }
+    }
+
+    storage.apply_jei_recipe_transfer(
+        mut session,
+        pkt.screen_rev,
+        required.view_of(),
+        grid_slots,
+        pkt.max_transfer,
+        can_reach,
+    )
+}
+
+/// Decodes a raw `PKT_JEI_TRANSFER_C2S` payload via `net.decode_jei_transfer_c2s` and
+/// executes it atomically against `session`. Returns `.None` on malformed packets.
+pub fn on_net_c2s_transfer(
+    st: JeiRuntimeState,
+    raw: [u8],
+    mut session: storage.ContainerSession,
+    grid_slots: [u16],
+    can_reach: bool,
+) -> Option<storage.TransferResult> {
+    let r: net.BitReader = net.BitReader.new(raw)
+    let res: Result<net.JeiTransferC2s, net.NetError> = try net.decode_jei_transfer_c2s(mut r)
+    match res {
+        .Ok(pkt) => .Some(jei_apply_transfer_to_session(st, mut session, pkt, grid_slots, can_reach))
+        .Err(_) => .None
     }
 }
 
-// ---------------------------------------------------------------------------
-// Unified `JEIP01` profile save/load helpers on `JeiRuntimeState`
-// ---------------------------------------------------------------------------
-
-/// Encodes `st.bookmark_groups`, `st.subsets`, and `st.inv_saves` into a single authenticated
-/// `JEIP01` (`MSAV1`) profile blob without mutating `st`.
-pub fn jei_save_profile(st: JeiRuntimeState) -> Vec<u8> {
-    encode_jei_profile(st.bookmark_groups, st.subsets, st.inv_saves)
+/// Decodes a raw `PKT_GHOST_SET_C2S` payload via `net.decode_ghost_set_c2s` and applies it
+/// to a `GhostFilter` slot in `session` when reach, screen ID, and revision match.
+pub fn on_net_c2s_ghost(
+    raw: [u8],
+    mut session: storage.ContainerSession,
+    can_reach: bool,
+) -> Option<net.GhostSetC2s> {
+    if !can_reach {
+        return .None
+    }
+    let r: net.BitReader = net.BitReader.new(raw)
+    let res: Result<net.GhostSetC2s, net.NetError> = try net.decode_ghost_set_c2s(mut r)
+    let .Ok(pkt) = res else {
+        return .None
+    }
+    if pkt.screen_id != session.screen_id || pkt.screen_rev != session.screen_rev {
+        return .None
+    }
+    let si: u64 = pkt.slot_id.to_u64()
+    if si >= session.defs.len() || session.defs[si].kind != storage.SlotKind.GhostFilter {
+        return .None
+    }
+    let stack: storage.SlotStack = if pkt.item_hash == 0u64 || pkt.count <= 0i32 {
+        storage.SlotStack.empty()
+    } else {
+        storage.SlotStack.new(pkt.item_hash, pkt.count, 64i32, pkt.meta_id)
+    }
+    if storage.ContainerSession.set_slot(mut session, pkt.slot_id, stack) {
+        .Some(pkt)
+    } else {
+        .None
+    }
 }
 
-/// Decodes and verifies an authenticated `JEIP01` (`MSAV1`) profile blob, atomically replacing
-/// `st.bookmark_groups`, `st.subsets`, and `st.inv_saves`, resynchronizing `st.state.bookmarks`
-/// and `st.utility.save_occupied`, and refreshing `st.visible_rows`.
+/// Server-side reach and permission flags evaluated by `on_net_c2s`.
+@derive(Copy, Eq)
+pub struct JeiNetAuth {
+    /// `true` when the sender is within container reach of `session`.
+    pub can_reach: bool
+    /// `true` when the sender holds server operator permission (`perm_level >= 2`).
+    pub sender_is_op: bool
+    /// `true` when server-side cheat mode is enabled for the sender.
+    pub cheat_enabled: bool
+}
+
+/// Drains one queued packet from each JEI C2S channel (`RECIPE_TRANSFER_CHANNEL`,
+/// `GHOST_SET_CHANNEL`, `UTILITY_CHANNEL`), validates reach and OP permissions via
+/// `UtilityPacket.validate`, executes `GiveItem` via `marrow.World.player_inv_transfer`,
+/// and returns `(transfer_result, authorized_utility_action)`.
+pub fn on_net_c2s(
+    st: JeiRuntimeState,
+    mut session: storage.ContainerSession,
+    grid_slots: [u16],
+    auth: JeiNetAuth,
+) -> (Option<storage.TransferResult>, Option<UtilityAction>) needs { marrow.Host, marrow.World } {
+    let xfer_out: Option<storage.TransferResult> = .None
+    let util_out: Option<UtilityAction> = .None
+    let buf: [u8; 64] = [0u8; 64]
+
+    if marrow.Host.recv(marrow.channel_hash(RECIPE_TRANSFER_CHANNEL), mut buf) is .Some((_sid, plen)) {
+        if plen.to_u64() <= 64u64 {
+            xfer_out = on_net_c2s_transfer(st, buf[0u64..plen.to_u64()], mut session, grid_slots, auth.can_reach)
+        }
+    }
+
+    if marrow.Host.recv(marrow.channel_hash(GHOST_SET_CHANNEL), mut buf) is .Some((_sid, plen)) {
+        if plen.to_u64() <= 64u64 {
+            let _: Option<net.GhostSetC2s> = on_net_c2s_ghost(buf[0u64..plen.to_u64()], mut session, auth.can_reach)
+        }
+    }
+
+    if marrow.Host.recv(marrow.channel_hash(UTILITY_CHANNEL), mut buf) is .Some((sender_id, plen)) {
+        if plen.to_u64() == UTILITY_PKT_BYTES {
+            let (status, pkt_opt): (u16, Option<UtilityPacket>) =
+                UtilityPacket.validate(buf[0u64..UTILITY_PKT_BYTES], auth.sender_is_op, auth.cheat_enabled)
+            if status == UTILITY_STATUS_OK {
+                if pkt_opt is .Some(pkt) {
+                    if pkt.action is .GiveItem(key, count) {
+                        let rk_kind: u8 = jei_catalog_kind(st, key)
+                        let bridged_kind: u8 = if rk_kind == content.RES_KIND_BLOCK {
+                            content.RES_KIND_ITEM
+                        } else {
+                            rk_kind
+                        }
+                        if content.canonical_to_resource_key_bits(content.CanonicalKey.new(bridged_kind, key), 0u32) is .Some(bits) {
+                            let rkey: resource.ResourceKey = resource.key_from_bits(bits)
+                            let rem: i64 = count
+                            let slot: u16 = 0u16
+                            while slot < 36u16 && rem > 0i64 {
+                                let tr: marrow.TransferResult =
+                                    marrow.World.player_inv_transfer(sender_id, slot, rkey, rem, false)
+                                if tr.moved > 0i64 {
+                                    rem -= tr.moved
+                                }
+                                slot += 1u16
+                            }
+                        }
+                    }
+                    util_out = .Some(pkt.action)
+                }
+            }
+        }
+    }
+
+    (xfer_out, util_out)
+}
+
+// ---------------------------------------------------------------------------
+// `F7` spawn light and `F9` chunk boundary world render hook
+// ---------------------------------------------------------------------------
+
+priv fn jh_floor_f64_i32(v: f64) -> i32 {
+    std.f64.floor(v).to_i32()
+}
+
+priv fn jh_submit_overlay_lines(
+    lines: [OverlayLine],
+    count: u64,
+    cam: marrow.Vec3d,
+    mut segs: Vec<marrow.BeamSegment>,
+) needs { marrow.Gpu } {
+    segs.clear()
+    let i: u64 = 0u64
+    while i < count {
+        let ln: OverlayLine = lines[i]
+        segs.push(marrow.BeamSegment {
+            rel_start: [
+                (ln.x0.to_f64() - cam.x).to_f32(),
+                (ln.y0.to_f64() - cam.y).to_f32(),
+                (ln.z0.to_f64() - cam.z).to_f32(),
+            ],
+            width: 0.02f32,
+            rel_end: [
+                (ln.x1.to_f64() - cam.x).to_f32(),
+                (ln.y1.to_f64() - cam.y).to_f32(),
+                (ln.z1.to_f64() - cam.z).to_f32(),
+            ],
+            glow_or_dash: 0.0f32,
+            rgba_start: ln.rgba,
+            rgba_end: ln.rgba,
+            uv_flags: [0u16, 0u16, 0u16, 0u16],
+        })
+        i += 1u64
+    }
+    if segs.len() > 0u64 {
+        marrow.Gpu.line_draw(segs.view_of(), false)
+    }
+}
+
+/// Canonical `.WorldRenderInstanced` hook submitting `F7` mob-spawn light-level `X` markers
+/// and `F9` chunk-boundary grid lines via `marrow.Gpu.line_draw`.
 ///
-/// Preserves `st.utility.visible` (never exposes the opt-in utility bar on load) and leaves `st`
-/// completely untouched when verification or decoding fails.
+/// Emits zero GPU calls and returns `0` when both overlays are off.
+pub fn on_world_render_instanced(
+    st: JeiRuntimeState,
+) -> u32 needs { marrow.Host, marrow.World, marrow.Gpu } {
+    if !st.spawn_overlay && st.chunk_overlay == ChunkOverlayMode.Off {
+        return 0u32
+    }
+    let cam: marrow.Vec3d = marrow.Host.pos()
+    let dim: i32 = marrow.Host.dim()
+    let is_modern: bool = marrow.Host.mc_version() >= 11800u32
+    let bx0: i32 = jh_floor_f64_i32(cam.x)
+    let by0: i32 = jh_floor_f64_i32(cam.y)
+    let bz0: i32 = jh_floor_f64_i32(cam.z)
+    let total: u64 = 0u64
+    let segs: Vec<marrow.BeamSegment> = Vec.with_capacity<marrow.BeamSegment>(256u64)
+
+    if st.spawn_overlay {
+        let sbuf: Vec<OverlayLine> = Vec.filled<OverlayLine>(JH_SPAWN_LINE_CAP, OverlayLine.zero())
+        let off: u64 = 0u64
+        let dz: i32 = -JH_SPAWN_SCAN_RADIUS
+        while dz <= JH_SPAWN_SCAN_RADIUS && off < JH_SPAWN_LINE_CAP {
+            let dx: i32 = -JH_SPAWN_SCAN_RADIUS
+            while dx <= JH_SPAWN_SCAN_RADIUS && off < JH_SPAWN_LINE_CAP {
+                let x: i32 = bx0 + dx
+                let z: i32 = bz0 + dz
+                let dy: i32 = -JH_SPAWN_SCAN_DY
+                while dy <= JH_SPAWN_SCAN_DY && off < JH_SPAWN_LINE_CAP {
+                    let y: i32 = by0 + dy
+                    if marrow.World.get_block(dim, x, y, z) == 0u32
+                        && marrow.World.get_block(dim, x, y - 1i32, z) != 0u32
+                    {
+                        let (bl, sl): (u8, u8) = marrow.World.light_at(dim, x, y, z)
+                        let risk: SpawnRisk = eval_spawn_risk(bl, sl, is_modern)
+                        off = emit_spawn_x_lines(x, y, z, risk, mut sbuf.view_of_mut(), off)
+                    }
+                    dy += 1i32
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        jh_submit_overlay_lines(sbuf.view_of(), off, cam, mut segs)
+        total += off
+    }
+
+    if st.chunk_overlay != ChunkOverlayMode.Off {
+        let cbuf: Vec<OverlayLine> = Vec.filled<OverlayLine>(JH_CHUNK_LINE_CAP, OverlayLine.zero())
+        let cx: i32 = prim.floor_div_i32(bx0, 16i32)
+        let cz: i32 = prim.floor_div_i32(bz0, 16i32)
+        let min_y: i32 = if is_modern { -64i32 } else { 0i32 }
+        let max_y: i32 = if is_modern { 320i32 } else { 256i32 }
+        let coff: u64 = emit_chunk_grid_lines(
+            cx,
+            cz,
+            min_y,
+            max_y,
+            st.chunk_overlay,
+            mut cbuf.view_of_mut(),
+            0u64,
+        )
+        jh_submit_overlay_lines(cbuf.view_of(), coff, cam, mut segs)
+        total += coff
+    }
+
+    total.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// `MTLV` profile save/load helpers on `JeiRuntimeState`
+// ---------------------------------------------------------------------------
+
+/// Encodes `st`'s bookmarks, bookmark groups, subsets, inventory saves, favorite recipes,
+/// recipe lookup history, and display flags into a compressed `save.SaveWriter` (`MTLV`)
+/// world-save envelope without mutating `st`.
+pub fn jei_save_profile(st: JeiRuntimeState) -> Vec<u8> {
+    encode_jei_state_envelope(
+        st.state.bookmarks,
+        st.bookmark_groups,
+        st.subsets,
+        st.inv_saves,
+        st.favorites,
+        st.state.history,
+        JeiDisplayFlags { bookmarks_visible: st.bookmarks_visible, dark: st.dark },
+        st.last_now_ms,
+    )
+}
+
+/// Decodes and verifies a JEI `MTLV` world-save envelope (or legacy `JEIP01` profile blob),
+/// atomically replacing bookmarks, bookmark groups, subsets, inventory saves, favorites,
+/// and recipe history, resynchronizing `st.utility.save_occupied`, and refreshing `visible_rows`.
+///
+/// Preserves `st.utility.visible` and leaves `st` untouched when verification fails.
 pub fn jei_load_profile(mut st: JeiRuntimeState, raw: [u8]) fails { save.SaveError } {
-    let prof: JeiProfile = decode_jei_profile(raw)?
-    let bm: BookmarkGroupBook = move prof.bookmarks
+    let saved: JeiSavedState = decode_jei_state_envelope(raw)?
+    let bm: BookmarkGroupBook = move saved.groups
     if bm.groups.len() > 0u64 && bm.active_group.to_u64() >= bm.groups.len() {
         bm.active_group = 0u32
     }
     st.bookmark_groups = move bm
-    st.subsets = move prof.subsets
-    st.inv_saves = move prof.inv_saves
+    st.subsets = move saved.subsets
+    st.inv_saves = move saved.inv_saves
+    st.favorites = move saved.favorites
+    st.state.history = move saved.history
+    st.bookmarks_visible = saved.bookmarks_visible
+    st.dark = saved.dark
     st.utility.save_occupied = st.inv_saves.occupied
-    jh_sync_bookmark_list_from_groups(mut st)
+    st.state.bookmarks = move saved.bookmarks
+    if BookmarkList.is_empty(st.state.bookmarks) && jh_has_any_bookmark(st) {
+        jh_sync_bookmark_list_from_groups(mut st)
+    }
     refresh_visible_rows(mut st)
+}
+
+/// Canonical `.WorldSave` hook writing `jei_save_profile(st)` under `save.world_save_schema_hash("jei")`.
+pub fn on_world_save(st: JeiRuntimeState) -> bool needs { marrow.World } {
+    let blob: Vec<u8> = jei_save_profile(st)
+    marrow.World.save_blob(save.world_save_schema_hash(JH_OWNER_MOD), blob.view_of())
+}
+
+/// Canonical `.WorldLoad` hook restoring `st` from `marrow.World.load_blob` if present and valid.
+pub fn on_world_load(mut st: JeiRuntimeState) -> bool needs { marrow.World } {
+    let key: u64 = save.world_save_schema_hash(JH_OWNER_MOD)
+    let probe: [u8; 0] = []
+    let needed: i64 = marrow.World.load_blob(key, mut probe)
+    if needed <= 0i64 || needed.to_u64() > MAX_JEI_STATE_TLV_BYTES {
+        return false
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(needed.to_u64(), 0u8)
+    let got: i64 = marrow.World.load_blob(key, mut buf.view_of_mut())
+    if got != needed {
+        return false
+    }
+    let res: Result<(), save.SaveError> = try jei_load_profile(mut st, buf.view_of())
+    res is .Ok(_)
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,13 +2077,13 @@ pub fn jei_load_profile(mut st: JeiRuntimeState, raw: [u8]) fails { save.SaveErr
 
 /// Input record for batch-registering an ingredient into `JeiRuntimeState.catalog`.
 pub struct JeiCatalogEntryInput {
-    /// Packed `resource.ResourceKey` bits (entries with `key == 0` are skipped by batch helpers).
+    /// Canonical 64-bit `content.CanonicalKey.id_hash` (`xxh64("ns:path", 0)`); `0` entries are skipped.
     pub key: u64
     /// Human-readable display name indexed for substring and trigram search.
     pub name: str
     /// Owning mod namespace (for example `"minecraft"`, `"mekanism"`, `"enderio"`).
     pub mod_id: str
-    /// Optional tooltip line matched by `$tooltip` extended search terms.
+    /// Optional tooltip line matched by tooltip search predicates.
     pub tooltip: str
     /// Optional color label matched by `^color` extended search terms (empty when unused).
     pub color: str
@@ -1353,12 +2091,29 @@ pub struct JeiCatalogEntryInput {
     pub hidden: bool
 }
 
-/// Folds a 64-bit `MCNT` `xxh64("ns:path", 0)` identifier hash into a canonical non-zero packed
-/// `resource.ResourceKey.bits` value (`meta_hash == 0`).
-pub fn jei_mcnt_resource_key(kind: resource.ResourceKind, id_hash: u64) -> u64 {
-    let raw_id: u32 = ((id_hash ^ (id_hash >> 28u64)) & JH_KEY_ID_MASK).to_u32()
-    let id: u32 = if raw_id == 0u32 { 1u32 } else { raw_id }
-    resource.key_new(kind, id, 0u32).bits
+priv fn jh_push_catalog_meta(
+    mut st: JeiRuntimeState,
+    entry_idx: u32,
+    ck: content.CanonicalKey,
+    full_id: str,
+) {
+    let target: u64 = entry_idx.to_u64()
+    while st.catalog_keys.len() < target {
+        st.catalog_keys.push(content.CanonicalKey.empty())
+    }
+    if st.catalog_keys.len() == target {
+        st.catalog_keys.push(ck)
+    } else {
+        st.catalog_keys[target] = ck
+    }
+    while st.catalog_ids.len() < target {
+        st.catalog_ids.push("")
+    }
+    if st.catalog_ids.len() == target {
+        st.catalog_ids.push(full_id.clone())
+    } else {
+        st.catalog_ids[target] = full_id.clone()
+    }
 }
 
 priv fn jh_push_catalog_color(mut st: JeiRuntimeState, entry_idx: u32, color: str) {
@@ -1376,6 +2131,13 @@ priv fn jh_push_catalog_color(mut st: JeiRuntimeState, entry_idx: u32, color: st
     }
 }
 
+priv fn jh_sync_recipe_patterns_len(mut st: JeiRuntimeState) {
+    let want: u64 = st.recipes.recipes.len()
+    while st.recipe_patterns.len() < want {
+        st.recipe_patterns.push(.None)
+    }
+}
+
 /// Appends a single visible ingredient entry (with optional `tags` and `color` label) into
 /// `st.catalog` without rebuilding indices, returning its assigned catalog index.
 ///
@@ -1390,12 +2152,42 @@ pub fn jei_register_catalog_entry(
     color: str,
 ) -> u32 {
     let idx: u32 = JeiCatalog.add(mut st.catalog, key, name, mod_id, tooltip, tags)
+    jh_push_catalog_meta(mut st, idx, content.CanonicalKey.new(content.RES_KIND_ITEM, key), tooltip)
     jh_push_catalog_color(mut st, idx, color)
     idx
 }
 
+/// Named metadata record passed to `jei_register_canonical_entry`.
+pub struct JeiCanonicalEntry {
+    /// Canonical `(kind, id_hash)` resource key (`xxh64("namespace:path", 0)`).
+    pub key: content.CanonicalKey
+    /// Raw `"namespace:path"` identifier used for localization reloads.
+    pub full_id: str
+    /// Display name indexed by `text.TrigramIndex`.
+    pub name: str
+    /// Owning mod namespace.
+    pub mod_id: str
+    /// Secondary tooltip text.
+    pub tooltip: str
+    /// Optional color label for `^color` queries.
+    pub color: str
+}
+
+/// Appends a single visible ingredient entry keyed by an explicit `content.CanonicalKey`.
+pub fn jei_register_canonical_entry(
+    mut st: JeiRuntimeState,
+    entry: JeiCanonicalEntry,
+    tags: [str],
+) -> u32 {
+    let wire_id: u64 = content.canonical_to_u64_id(entry.key)
+    let idx: u32 = JeiCatalog.add(mut st.catalog, wire_id, entry.name, entry.mod_id, entry.tooltip, tags)
+    jh_push_catalog_meta(mut st, idx, entry.key, entry.full_id)
+    jh_push_catalog_color(mut st, idx, entry.color)
+    idx
+}
+
 /// Appends a batch of `JeiCatalogEntryInput` records into `st.catalog`, skipping zero-key
-/// entries and keeping `st.catalog_colors` aligned. Returns the number of entries added.
+/// entries and keeping `st.catalog_colors` and `st.catalog_keys` aligned.
 ///
 /// Call `jei_rebuild_catalog(mut st)` once after finishing all batch calls.
 pub fn jei_register_catalog_batch(
@@ -1418,6 +2210,7 @@ pub fn jei_register_catalog_batch(
                 empty_tags,
                 e.hidden,
             )
+            jh_push_catalog_meta(mut st, idx, content.CanonicalKey.new(content.RES_KIND_ITEM, e.key), e.tooltip)
             jh_push_catalog_color(mut st, idx, e.color)
             added += 1u32
         }
@@ -1427,9 +2220,8 @@ pub fn jei_register_catalog_batch(
 }
 
 /// Copies every valid recipe from `src` into `st.recipes`, shifting each `RecipeDef.id` upward
-/// by `recipe_id_offset` (saturating at `u32` max) so independent mod recipe indices (for example
-/// 290 Mekanism, 53 Ender IO, 415 Refined Storage 2, and 30 LaserIO recipes) compose cleanly
-/// without `id` collisions or cross-mod package dependencies.
+/// by `recipe_id_offset` (saturating at `u32` max) so independent mod recipe indices compose
+/// cleanly without `id` collisions or cross-mod package dependencies.
 ///
 /// Returns the number of recipes appended. Call `jei_rebuild_catalog(mut st)` once finished.
 pub fn jei_merge_recipe_index(
@@ -1437,6 +2229,7 @@ pub fn jei_merge_recipe_index(
     src: craft.RecipeIndex,
     recipe_id_offset: u32,
 ) -> u32 {
+    jh_sync_recipe_patterns_len(mut st)
     let all_ins: [craft.Ingredient] = src.ingredients.view_of()
     let all_outs: [craft.Output] = src.outputs.view_of()
     let in_total: u64 = all_ins.len()
@@ -1470,6 +2263,7 @@ pub fn jei_merge_recipe_index(
                 all_outs[out_lo..out_lo + out_len],
                 rname,
             )
+            st.recipe_patterns.push(.None)
             added += 1u32
         }
         i += 1u64
@@ -1485,57 +2279,13 @@ pub fn jei_rebuild_catalog(mut st: JeiRuntimeState) {
     }
     craft.TagStore.build(mut st.tags)
     craft.RecipeIndex.build(mut st.recipes)
+    jh_sync_recipe_patterns_len(mut st)
     refresh_visible_rows(mut st)
 }
 
 // ---------------------------------------------------------------------------
-// `MCNT` v1 catalog importer and canonical `build_jei_mcnt_clot`
+// Canonical `.clot` `MCNT` / `MRC2` / `MTAG` / `MLOC2` loaders (`PM-11`)
 // ---------------------------------------------------------------------------
-
-priv fn jh_mcnt_expected_stride(table_idx: u64) -> u32 {
-    if table_idx == 0u64 { 48u32 }
-    else if table_idx == 1u64 { 88u32 }
-    else if table_idx == 2u64 { 56u32 }
-    else if table_idx == 3u64 { 48u32 }
-    else if table_idx == 4u64 { 56u32 }
-    else if table_idx == 5u64 { 40u32 }
-    else if table_idx == 6u64 { 32u32 }
-    else if table_idx == 7u64 { 32u32 }
-    else if table_idx == 8u64 { 40u32 }
-    else if table_idx == 9u64 { 40u32 }
-    else if table_idx == 10u64 { 64u32 }
-    else if table_idx == 11u64 { 48u32 }
-    else if table_idx == 12u64 { 32u32 }
-    else if table_idx == 13u64 { 32u32 }
-    else if table_idx == 14u64 { 56u32 }
-    else if table_idx == 15u64 { 32u32 }
-    else { 0u32 }
-}
-
-priv fn jh_blake3_header_body(raw: [u8], hdr_bytes: u64, total: u64) -> [u8; 32] {
-    let hasher = std.hash.Blake3.new()
-    hasher.update(raw[0u64..JH_MCNT_DIGEST_OFF])
-    hasher.update(raw[hdr_bytes..total])
-    hasher.finish()
-}
-
-priv fn jh_mcnt_has_hash(raw: [u8], off: u64, cnt: u64, stride: u64, target: u64) -> bool {
-    let lo: u64 = 0u64
-    let hi: u64 = cnt
-    while lo < hi {
-        let mid: u64 = lo + ((hi - lo) >> 1u64)
-        let h: u64 = std.bytes.load_u64_le(raw, off + mid * stride)
-        if h == target {
-            return true
-        }
-        if h < target {
-            lo = mid + 1u64
-        } else {
-            hi = mid
-        }
-    }
-    false
-}
 
 priv fn jh_format_path_title(path: [u8]) -> str {
     let n: u64 = path.len()
@@ -1559,7 +2309,7 @@ priv fn jh_format_path_title(path: [u8]) -> str {
     jh_utf8(b)
 }
 
-priv fn jh_split_mcnt_name(full: [u8]) -> (str, str, str) {
+priv fn jh_split_ns_path(full: [u8]) -> (str, str, str) {
     let n: u64 = full.len()
     let colon: u64 = n
     let i: u64 = 0u64
@@ -1571,407 +2321,545 @@ priv fn jh_split_mcnt_name(full: [u8]) -> (str, str, str) {
         i += 1u64
     }
     let full_s: str = std.text.from_utf8_lossy(full)
-    if colon < n {
-        let mod_s: str = std.text.from_utf8_lossy(full[0u64..colon])
-        let disp: str = jh_format_path_title(full[colon + 1u64..n])
-        (move disp, move mod_s, move full_s)
+    if colon < n && colon > 0u64 {
+        let ns_s: str = std.text.from_utf8_lossy(full[0u64..colon])
+        let path_s: str = std.text.from_utf8_lossy(full[colon + 1u64..n])
+        (move ns_s, move path_s, move full_s)
+    } else if colon == 0u64 && n > 1u64 {
+        let path_s: str = std.text.from_utf8_lossy(full[1u64..n])
+        ("minecraft", move path_s, move full_s)
     } else {
-        let disp: str = jh_format_path_title(full)
-        (move disp, "minecraft", move full_s)
+        let path_s: str = std.text.from_utf8_lossy(full)
+        ("minecraft", move path_s, move full_s)
     }
 }
 
-priv fn jh_import_mcnt_table(
+priv fn jh_lang_key(prefix: str, ns: str, path: str) -> str {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(prefix.len() + ns.len() + path.len() + 2u64)
+    b.push_str(prefix)
+    b.push_byte('.')
+    b.push_str(ns)
+    b.push_byte('.')
+    b.push_str(path)
+    jh_utf8(b)
+}
+
+priv fn jh_lookup_mloc_key(
+    reader_opt: Option<text.Mloc2Reader>,
+    mloc_raw: [u8],
+    is_dp_mloc: bool,
+    locale: str,
+    key: str,
+) -> Option<str> {
+    if reader_opt is .Some(rd) {
+        if text.Mloc2Reader.get_str(rd, locale, key) is .Some(s) {
+            if s.len() > 0u64 {
+                return .Some(s)
+            }
+        }
+    }
+    if is_dp_mloc {
+        if datapack.mloc2_get(mloc_raw, locale, key) is .Some(raw) {
+            if raw.len() > 0u64 && std.bytes.is_valid_utf8(raw) {
+                return .Some(std.text.from_utf8_lossy(raw))
+            }
+        }
+    }
+    .None
+}
+
+priv fn jh_resolve_localized_name(
+    reader_opt: Option<text.Mloc2Reader>,
+    mloc_raw: [u8],
+    is_dp_mloc: bool,
+    locale: str,
+    kind: u8,
+    ns: str,
+    path: str,
+) -> str {
+    let primary: str = if kind == content.RES_KIND_BLOCK {
+        "block"
+    } else if kind == content.RES_KIND_FLUID {
+        "fluid_type"
+    } else if kind == content.RES_KIND_CHEMICAL {
+        "chemical"
+    } else {
+        "item"
+    }
+    let k1: str = jh_lang_key(primary, ns, path)
+    if jh_lookup_mloc_key(reader_opt, mloc_raw, is_dp_mloc, locale, k1) is .Some(s) {
+        return s
+    }
+    if kind == content.RES_KIND_BLOCK {
+        let k2: str = jh_lang_key("item", ns, path)
+        if jh_lookup_mloc_key(reader_opt, mloc_raw, is_dp_mloc, locale, k2) is .Some(s) {
+            return s
+        }
+    } else if kind == content.RES_KIND_ITEM {
+        let k2: str = jh_lang_key("block", ns, path)
+        if jh_lookup_mloc_key(reader_opt, mloc_raw, is_dp_mloc, locale, k2) is .Some(s) {
+            return s
+        }
+    } else if kind == content.RES_KIND_FLUID {
+        let k2: str = jh_lang_key("block", ns, path)
+        if jh_lookup_mloc_key(reader_opt, mloc_raw, is_dp_mloc, locale, k2) is .Some(s) {
+            return s
+        }
+    } else if kind == content.RES_KIND_CHEMICAL {
+        let k2: str = jh_lang_key("gas", ns, path)
+        if jh_lookup_mloc_key(reader_opt, mloc_raw, is_dp_mloc, locale, k2) is .Some(s) {
+            return s
+        }
+    }
+    jh_format_path_title(path)
+}
+
+/// Validates an `MCNT` v1 blob via `content.ContentPackView.open` and appends every item,
+/// deduplicated block, fluid, and chemical definition into `st.catalog` keyed strictly by
+/// `content.CanonicalKey` (`xxh64("namespace:path", 0)`).
+///
+/// Resolves display names through `text.Mloc2Reader` (or `datapack.mloc2_get`) using `locale`
+/// before falling back to title-casing the resource path. Fails closed returning `0` on invalid
+/// `MCNT` input. Call `jei_rebuild_catalog(mut st)` after loading all packs.
+pub fn jei_populate_catalog_from_mcnt_with_mloc(
     mut st: JeiRuntimeState,
-    raw: [u8],
-    pool_off: u64,
-    pool_len: u64,
-    off: u64,
-    cnt: u64,
-    stride: u64,
-    kind: resource.ResourceKind,
-    dedup_off: u64,
-    dedup_cnt: u64,
-    dedup_stride: u64,
+    mcnt_raw: [u8],
+    mloc_raw: [u8],
+    locale: str,
 ) -> u32 {
+    let view: content.ContentPackView = match content.ContentPackView.open(mcnt_raw) {
+        .Ok(v) => v
+        .Err(_) => return 0u32
+    }
+    let reader_opt: Option<text.Mloc2Reader> = if mloc_raw.len() > 0u64 {
+        text.Mloc2Reader.open(mloc_raw)
+    } else {
+        .None
+    }
+    let is_dp_mloc: bool = (reader_opt is .None) && mloc_raw.len() > 0u64 && datapack.verify_mloc2(mloc_raw)
+    let eff_locale: str = if locale.len() > 0u64 { locale } else { text.MLOC2_DEFAULT_LOCALE }
     let empty_tags: [str; 0] = []
     let added: u32 = 0u32
-    let i: u64 = 0u64
-    while i < cnt {
-        let at: u64 = off + i * stride
-        let id_hash: u64 = std.bytes.load_u64_le(raw, at)
-        let skip: bool = dedup_cnt > 0u64 && jh_mcnt_has_hash(raw, dedup_off, dedup_cnt, dedup_stride, id_hash)
-        if !skip {
-            let noff: u64 = std.bytes.load_u32_le(raw, at + 8u64).to_u64()
-            let nlen: u64 = std.bytes.load_u32_le(raw, at + 12u64).to_u64()
-            if nlen > 0u64 && noff <= pool_len && nlen <= pool_len - noff {
-                let slice: [u8] = raw[pool_off + noff..pool_off + noff + nlen]
-                if std.bytes.is_valid_utf8(slice) {
-                    let (disp, mod_s, full_s): (str, str, str) = jh_split_mcnt_name(slice)
-                    let key: u64 = jei_mcnt_resource_key(kind, id_hash)
-                    let _: u32 = jei_register_catalog_entry(mut st, key, disp, mod_s, full_s, empty_tags, "")
+
+    // 1. Items (`TBL_ITEM`)
+    let item_n: u32 = content.ContentPackView.count(view, content.TBL_ITEM)
+    let i: u32 = 0u32
+    while i < item_n {
+        if content.item_at(mcnt_raw, i) is .Some(def) {
+            if def.id_hash != 0u64 {
+                let raw_name: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+                if raw_name.len() > 0u64 && std.bytes.is_valid_utf8(raw_name) {
+                    let (ns, path, full_s): (str, str, str) = jh_split_ns_path(raw_name)
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_ITEM, def.id_hash)
+                    let disp: str = jh_resolve_localized_name(
+                        reader_opt, mloc_raw, is_dp_mloc, eff_locale, content.RES_KIND_ITEM, ns, path,
+                    )
+                    let _: u32 = jei_register_canonical_entry(
+                        mut st,
+                        JeiCanonicalEntry {
+                            key: ck,
+                            full_id: full_s.clone(),
+                            name: move disp,
+                            mod_id: move ns,
+                            tooltip: move full_s,
+                            color: "",
+                        },
+                        empty_tags,
+                    )
                     added += 1u32
                 }
             }
         }
+        i += 1u32
+    }
+
+    // 2. Blocks (`TBL_BLOCK`), skipping blocks that already have an `ItemDef` with the same `id_hash`.
+    let blk_n: u32 = content.ContentPackView.count(view, content.TBL_BLOCK)
+    i = 0u32
+    while i < blk_n {
+        if content.block_at(mcnt_raw, i) is .Some(def) {
+            if def.id_hash != 0u64 && (content.find_item(mcnt_raw, def.id_hash) is .None) {
+                let raw_name: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+                if raw_name.len() > 0u64 && std.bytes.is_valid_utf8(raw_name) {
+                    let (ns, path, full_s): (str, str, str) = jh_split_ns_path(raw_name)
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_BLOCK, def.id_hash)
+                    let disp: str = jh_resolve_localized_name(
+                        reader_opt, mloc_raw, is_dp_mloc, eff_locale, content.RES_KIND_BLOCK, ns, path,
+                    )
+                    let _: u32 = jei_register_canonical_entry(
+                        mut st,
+                        JeiCanonicalEntry {
+                            key: ck,
+                            full_id: full_s.clone(),
+                            name: move disp,
+                            mod_id: move ns,
+                            tooltip: move full_s,
+                            color: "",
+                        },
+                        empty_tags,
+                    )
+                    added += 1u32
+                }
+            }
+        }
+        i += 1u32
+    }
+
+    // 3. Fluids (`TBL_FLUID`)
+    let fld_n: u32 = content.ContentPackView.count(view, content.TBL_FLUID)
+    i = 0u32
+    while i < fld_n {
+        if content.fluid_at(mcnt_raw, i) is .Some(def) {
+            if def.id_hash != 0u64 {
+                let raw_name: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+                if raw_name.len() > 0u64 && std.bytes.is_valid_utf8(raw_name) {
+                    let (ns, path, full_s): (str, str, str) = jh_split_ns_path(raw_name)
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_FLUID, def.id_hash)
+                    let disp: str = jh_resolve_localized_name(
+                        reader_opt, mloc_raw, is_dp_mloc, eff_locale, content.RES_KIND_FLUID, ns, path,
+                    )
+                    let _: u32 = jei_register_canonical_entry(
+                        mut st,
+                        JeiCanonicalEntry {
+                            key: ck,
+                            full_id: full_s.clone(),
+                            name: move disp,
+                            mod_id: move ns,
+                            tooltip: move full_s,
+                            color: "",
+                        },
+                        empty_tags,
+                    )
+                    added += 1u32
+                }
+            }
+        }
+        i += 1u32
+    }
+
+    // 4. Chemicals (`TBL_CHEMICAL`)
+    let chm_n: u32 = content.ContentPackView.count(view, content.TBL_CHEMICAL)
+    i = 0u32
+    while i < chm_n {
+        if content.chemical_at(mcnt_raw, i) is .Some(def) {
+            if def.id_hash != 0u64 {
+                let raw_name: [u8] = content.ContentPackView.read_str(view, mcnt_raw, def.name_off, def.name_len)
+                if raw_name.len() > 0u64 && std.bytes.is_valid_utf8(raw_name) {
+                    let (ns, path, full_s): (str, str, str) = jh_split_ns_path(raw_name)
+                    let ck: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_CHEMICAL, def.id_hash)
+                    let disp: str = jh_resolve_localized_name(
+                        reader_opt, mloc_raw, is_dp_mloc, eff_locale, content.RES_KIND_CHEMICAL, ns, path,
+                    )
+                    let _: u32 = jei_register_canonical_entry(
+                        mut st,
+                        JeiCanonicalEntry {
+                            key: ck,
+                            full_id: full_s.clone(),
+                            name: move disp,
+                            mod_id: move ns,
+                            tooltip: move full_s,
+                            color: "",
+                        },
+                        empty_tags,
+                    )
+                    added += 1u32
+                }
+            }
+        }
+        i += 1u32
+    }
+
+    added
+}
+
+/// Validates an `MCNT` v1 blob via `content.ContentPackView.open` and appends entries keyed
+/// strictly by `content.CanonicalKey`, applying `st.mloc_raw` and `st.locale` when loaded.
+pub fn jei_populate_catalog_from_mcnt(mut st: JeiRuntimeState, mcnt_raw: [u8]) -> u32 {
+    let mloc_copy: Vec<u8> = jh_copy_bytes(st.mloc_raw.view_of())
+    let loc: str = st.locale.clone()
+    jei_populate_catalog_from_mcnt_with_mloc(mut st, mcnt_raw, mloc_copy.view_of(), loc)
+}
+
+/// Loads and validates an `MRC2` v2 recipe graph via `craft.mrcp_load_into`, preserving
+/// every recipe's `craft.ShapedPattern` in `st.recipe_patterns` for `[+]` transfer layout.
+pub fn jei_load_mrcp(mut st: JeiRuntimeState, mrcp_raw: [u8]) -> Result<u32, craft.MrcpError> {
+    jh_sync_recipe_patterns_len(mut st)
+    let view: craft.MrcpView = match craft.mrcp_load_into(mrcp_raw, mut st.recipes) {
+        .Ok(v) => v
+        .Err(e) => return .Err(e)
+    }
+    let cnt: u32 = craft.MrcpView.recipe_count(view)
+    let ri: u32 = 0u32
+    while ri < cnt {
+        st.recipe_patterns.push(craft.MrcpView.recipe_pattern(view, mrcp_raw, ri))
+        ri += 1u32
+    }
+    st.mrcp_raw = jh_copy_bytes(mrcp_raw)
+    .Ok(cnt)
+}
+
+/// Attaches readable `tag_names` to matching `st.catalog` entries using `st.tags` (and
+/// `st.mtag_raw` via `datapack.tag_member_count` / `tag_member_at`) for tag-filtered search.
+pub fn jei_attach_tag_names(mut st: JeiRuntimeState, tag_names: [str]) -> u32 {
+    if !st.catalog.built {
+        JeiCatalog.build(mut st.catalog)
+    }
+    let attached: u32 = 0u32
+    let kinds: [datapack.TagRegistryKind; 3] = [
+        datapack.TagRegistryKind.Item,
+        datapack.TagRegistryKind.Block,
+        datapack.TagRegistryKind.Fluid,
+    ]
+    let mtag_ok: bool = st.mtag_raw.len() > 0u64 && datapack.verify_mtag(st.mtag_raw.view_of())
+    let ti: u64 = 0u64
+    while ti < tag_names.len() {
+        let tname: str = tag_names[ti]
+        let thash: u64 = datapack.id_hash(tname)
+        let (lo, hi): (u32, u32) = craft.TagStore.members_range(st.tags, thash)
+        let mi: u32 = lo
+        while mi < hi {
+            let member: u64 = craft.TagStore.member_at(st.tags, mi)
+            if JeiCatalog.find_by_key(st.catalog, member) is .Some(cidx) {
+                if JeiCatalog.append_tag(mut st.catalog, cidx, tname) {
+                    attached += 1u32
+                }
+            }
+            mi += 1u32
+        }
+        if mtag_ok && lo == hi {
+            let ki: u64 = 0u64
+            while ki < 3u64 {
+                let kcnt: u32 = datapack.tag_member_count(st.mtag_raw.view_of(), kinds[ki], thash)
+                let km: u32 = 0u32
+                while km < kcnt {
+                    if datapack.tag_member_at(st.mtag_raw.view_of(), kinds[ki], thash, km) is .Some(member) {
+                        if JeiCatalog.find_by_key(st.catalog, member) is .Some(cidx) {
+                            if JeiCatalog.append_tag(mut st.catalog, cidx, tname) {
+                                attached += 1u32
+                            }
+                        }
+                    }
+                    km += 1u32
+                }
+                ki += 1u64
+            }
+        }
+        ti += 1u64
+    }
+    attached
+}
+
+/// Validates a `datapack` `MTAG` v1 CSR table via `datapack.verify_mtag`, inserts all
+/// block, item, and fluid tag memberships into `st.tags`, rebuilds `st.tags`, and attaches
+/// any supplied human-readable `tag_names` onto matching catalog entries.
+///
+/// Returns the number of tag definitions loaded (`0` on invalid input).
+pub fn jei_load_mtag(mut st: JeiRuntimeState, mtag_raw: [u8], tag_names: [str]) -> u32 {
+    if !datapack.verify_mtag(mtag_raw) {
+        return 0u32
+    }
+    let tag_n: u64 = std.bytes.load_u32_le(mtag_raw, 8u64).to_u64()
+    let mem_base: u64 = datapack.MTAG_HEADER_BYTES + tag_n * datapack.MTAG_DEF_BYTES
+    let start: u64 = std.bytes.load_u32_le(mtag_raw, 16u64).to_u64()
+    let end: u64 = std.bytes.load_u32_le(mtag_raw, 28u64).to_u64()
+    let loaded: u32 = 0u32
+    let i: u64 = start
+    while i < end && i < tag_n {
+        let off: u64 = datapack.MTAG_HEADER_BYTES + i * datapack.MTAG_DEF_BYTES
+        let thash: u64 = std.bytes.load_u64_le(mtag_raw, off)
+        let m_off: u64 = std.bytes.load_u32_le(mtag_raw, off + 8u64).to_u64()
+        let m_len: u64 = std.bytes.load_u32_le(mtag_raw, off + 12u64).to_u64()
+        craft.TagStore.add_tag(mut st.tags, thash)
+        let mi: u64 = 0u64
+        while mi < m_len {
+            let member: u64 = std.bytes.load_u64_le(mtag_raw, mem_base + (m_off + mi) * 8u64)
+            craft.TagStore.add_member(mut st.tags, thash, member)
+            mi += 1u64
+        }
+        loaded += 1u32
         i += 1u64
     }
-    added
+    craft.TagStore.build(mut st.tags)
+    st.mtag_raw = jh_copy_bytes(mtag_raw)
+    if tag_names.len() > 0u64 {
+        let _: u32 = jei_attach_tag_names(mut st, tag_names)
+    }
+    loaded
 }
 
-/// Validates a raw `MCNT` v1 content blob (from `.clot` `SECT_CONTENT_DEFS`) and appends all
-/// item, deduplicated block, fluid, and chemical definitions into `st.catalog` without adding a
-/// `content` or cross-mod dependency.
+/// Validates and installs an `MLOC` v2 localization table via `text.Mloc2Reader.open`
+/// (or `datapack.verify_mloc2`), updates `st.locale`, and re-localizes existing catalog
+/// entries using their recorded `"namespace:path"` identifiers.
+pub fn jei_load_mloc2(mut st: JeiRuntimeState, mloc_raw: [u8], locale: str) -> bool {
+    let reader_opt: Option<text.Mloc2Reader> = text.Mloc2Reader.open(mloc_raw)
+    let is_dp_mloc: bool = (reader_opt is .None) && datapack.verify_mloc2(mloc_raw)
+    if (reader_opt is .None) && !is_dp_mloc {
+        return false
+    }
+    let eff_locale: str = if locale.len() > 0u64 { locale } else { text.MLOC2_DEFAULT_LOCALE }
+    st.mloc_raw = jh_copy_bytes(mloc_raw)
+    st.locale = eff_locale.clone()
+
+    let n: u64 = st.catalog.entries.len()
+    let i: u64 = 0u64
+    while i < n {
+        if i < st.catalog_ids.len() && st.catalog_ids[i].len() > 0u64 {
+            let (ns, path, _): (str, str, str) = jh_split_ns_path(st.catalog_ids[i])
+            let kind: u8 = if i < st.catalog_keys.len() {
+                st.catalog_keys[i].kind
+            } else {
+                content.RES_KIND_ITEM
+            }
+            let disp: str = jh_resolve_localized_name(
+                reader_opt, mloc_raw, is_dp_mloc, eff_locale, kind, ns, path,
+            )
+            if !std.bytes.eq(st.catalog.entries[i].name, disp) {
+                st.catalog.entries[i].name = move disp
+                st.catalog.built = false
+            }
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Verifies a `.clot` image via `pack.verify_header` and `pack.verify_digest`, loads its
+/// `SECT_LOCALIZATION` (`MLOC2`), `SECT_CONTENT_DEFS` (`MCNT` or `MTAG`), `SECT_RECIPE_GRAPH`
+/// (`MRC2`), and optional `MTAG` in `SECT_BIN_TABLES`, then rebuilds `st.catalog` and `st.recipes`.
 ///
-/// Verifies the header, canonical strides, disjoint bounds, and BLAKE3-256 integrity digest
-/// (when `CONTENT_FLAG_BLAKE3` is set), failing closed by returning `0` on any invalid blob.
-/// Block definitions sharing an `id_hash` with an `ItemDef` are skipped so block items are not
-/// duplicated. Call `jei_rebuild_catalog(mut st)` after importing all content blobs.
-pub fn jei_populate_catalog_from_mcnt(mut st: JeiRuntimeState, mcnt_raw: [u8]) -> u32 {
-    if mcnt_raw.len() < JH_MCNT_HDR_AND_DIR {
-        return 0u32
+/// Returns `.Ok((items_added, recipes_added))`.
+pub fn jei_load_from_clot(
+    mut st: JeiRuntimeState,
+    clot_raw: [u8],
+    locale: str,
+    tag_names: [str],
+) -> Result<(u32, u32), pack.ClotError> {
+    let hdr_res: Result<(), pack.ClotError> = pack.verify_header(clot_raw)
+    if hdr_res is .Err(e) {
+        return .Err(e)
     }
-    if std.bytes.load_u32_le(mcnt_raw, 0u64) != JH_MCNT_MAGIC {
-        return 0u32
+    let dig_res: Result<(), pack.ClotError> = pack.verify_digest(clot_raw)
+    if dig_res is .Err(e) {
+        return .Err(e)
     }
-    if std.bytes.load_u32_le(mcnt_raw, 4u64) != JH_MCNT_VERSION {
-        return 0u32
+    let loc_slice: [u8] = pack.section_slice(clot_raw, pack.SECT_LOCALIZATION)
+    if loc_slice.len() > 0u64 {
+        let _: bool = jei_load_mloc2(mut st, loc_slice, locale)
     }
-    let flags: u32 = std.bytes.load_u32_le(mcnt_raw, 8u64)
-    if std.bytes.load_u32_le(mcnt_raw, 12u64).to_u64() != JH_MCNT_TABLE_COUNT {
-        return 0u32
-    }
-    let total: u64 = std.bytes.load_u64_le(mcnt_raw, 16u64)
-    if total < JH_MCNT_HDR_AND_DIR || total > mcnt_raw.len() {
-        return 0u32
-    }
-    let pool_off: u64 = std.bytes.load_u32_le(mcnt_raw, 24u64).to_u64()
-    let pool_len: u64 = std.bytes.load_u32_le(mcnt_raw, 28u64).to_u64()
-
-    let starts: [u64; 17] = [0u64; 17]
-    let ends: [u64; 17] = [0u64; 17]
-    let n_spans: u64 = 0u64
-    if pool_len > 0u64 {
-        if pool_off < JH_MCNT_HDR_AND_DIR || pool_off > total || pool_len > total - pool_off {
-            return 0u32
-        }
-        starts[0u64] = pool_off
-        ends[0u64] = pool_off + pool_len
-        n_spans = 1u64
-    } else if pool_off != 0u64 && (pool_off < JH_MCNT_HDR_AND_DIR || pool_off > total) {
-        return 0u32
-    }
-
-    let tab_off: [u64; 16] = [0u64; 16]
-    let tab_cnt: [u64; 16] = [0u64; 16]
-    let tab_stride: [u64; 16] = [0u64; 16]
-    let t: u64 = 0u64
-    while t < JH_MCNT_TABLE_COUNT {
-        let base: u64 = JH_MCNT_HDR_BYTES + t * 16u64
-        let off: u64 = std.bytes.load_u32_le(mcnt_raw, base).to_u64()
-        let cnt: u64 = std.bytes.load_u32_le(mcnt_raw, base + 4u64).to_u64()
-        let stride: u32 = std.bytes.load_u32_le(mcnt_raw, base + 8u64)
-        let want: u32 = jh_mcnt_expected_stride(t)
-        if want == 0u32 || stride != want {
-            return 0u32
-        }
-        let s64: u64 = stride.to_u64()
-        if cnt > 0u64 {
-            if off < JH_MCNT_HDR_AND_DIR || off > total || cnt > (total - off) / s64 {
-                return 0u32
-            }
-            let end: u64 = off + cnt * s64
-            let k: u64 = 0u64
-            while k < n_spans {
-                if off < ends[k] && starts[k] < end {
-                    return 0u32
-                }
-                k += 1u64
-            }
-            starts[n_spans] = off
-            ends[n_spans] = end
-            n_spans += 1u64
-        } else if off != 0u64 && (off < JH_MCNT_HDR_AND_DIR || off > total) {
-            return 0u32
-        }
-        tab_off[t] = off
-        tab_cnt[t] = cnt
-        tab_stride[t] = s64
-        t += 1u64
-    }
-
-    if (flags & JH_MCNT_FLAG_BLAKE3) != 0u32 {
-        let digest: [u8; 32] = jh_blake3_header_body(mcnt_raw, JH_MCNT_HDR_BYTES, total)
-        let diff: u8 = 0u8
-        let di: u64 = 0u64
-        while di < JH_MCNT_DIGEST_LEN {
-            diff = diff | (digest[di] ^ mcnt_raw[JH_MCNT_DIGEST_OFF + di])
-            di += 1u64
-        }
-        if diff != 0u8 {
-            return 0u32
+    let items_added: u32 = 0u32
+    let s10: [u8] = pack.section_slice(clot_raw, pack.SECT_CONTENT_DEFS)
+    if s10.len() >= 4u64 {
+        let magic: u32 = std.bytes.load_u32_le(s10, 0u64)
+        if magic == content.CONTENT_MAGIC {
+            items_added = jei_populate_catalog_from_mcnt_with_mloc(mut st, s10, loc_slice, locale)
+        } else if magic == datapack.MTAG_MAGIC {
+            let _: u32 = jei_load_mtag(mut st, s10, tag_names)
         }
     }
-
-    let item_off: u64 = tab_off[JH_MCNT_TBL_ITEM]
-    let item_cnt: u64 = tab_cnt[JH_MCNT_TBL_ITEM]
-    let item_stride: u64 = tab_stride[JH_MCNT_TBL_ITEM]
-    let added: u32 = 0u32
-    added += jh_import_mcnt_table(
-        mut st,
-        mcnt_raw,
-        pool_off,
-        pool_len,
-        item_off,
-        item_cnt,
-        item_stride,
-        resource.ResourceKind.Item,
-        0u64,
-        0u64,
-        0u64,
-    )
-    added += jh_import_mcnt_table(
-        mut st,
-        mcnt_raw,
-        pool_off,
-        pool_len,
-        tab_off[JH_MCNT_TBL_BLOCK],
-        tab_cnt[JH_MCNT_TBL_BLOCK],
-        tab_stride[JH_MCNT_TBL_BLOCK],
-        resource.ResourceKind.Item,
-        item_off,
-        item_cnt,
-        item_stride,
-    )
-    added += jh_import_mcnt_table(
-        mut st,
-        mcnt_raw,
-        pool_off,
-        pool_len,
-        tab_off[JH_MCNT_TBL_FLUID],
-        tab_cnt[JH_MCNT_TBL_FLUID],
-        tab_stride[JH_MCNT_TBL_FLUID],
-        resource.ResourceKind.Fluid,
-        0u64,
-        0u64,
-        0u64,
-    )
-    added += jh_import_mcnt_table(
-        mut st,
-        mcnt_raw,
-        pool_off,
-        pool_len,
-        tab_off[JH_MCNT_TBL_CHEMICAL],
-        tab_cnt[JH_MCNT_TBL_CHEMICAL],
-        tab_stride[JH_MCNT_TBL_CHEMICAL],
-        resource.ResourceKind.Chemical,
-        0u64,
-        0u64,
-        0u64,
-    )
-    added
+    let s5: [u8] = pack.section_slice(clot_raw, pack.SECT_BIN_TABLES)
+    if s5.len() >= 4u64 && std.bytes.load_u32_le(s5, 0u64) == datapack.MTAG_MAGIC {
+        let _: u32 = jei_load_mtag(mut st, s5, tag_names)
+    }
+    let recipes_added: u32 = 0u32
+    let s11: [u8] = pack.section_slice(clot_raw, pack.SECT_RECIPE_GRAPH)
+    if s11.len() > 0u64 {
+        if jei_load_mrcp(mut st, s11) is .Ok(rc) {
+            recipes_added = rc
+        }
+    }
+    if tag_names.len() > 0u64 && st.mtag_raw.len() > 0u64 {
+        let _: u32 = jei_attach_tag_names(mut st, tag_names)
+    }
+    jei_rebuild_catalog(mut st)
+    .Ok((items_added, recipes_added))
 }
 
-priv fn jh_pad_zero(mut out: std.bytes.Bytes, align: u64) {
-    let rem: u64 = out.len() & (align - 1u64)
-    if rem != 0u64 {
-        let pad: u64 = align - rem
+priv fn jh_read_subtable(fourcc: u32) -> Vec<u8> needs { marrow.Data } {
+    let probe: [u8; 0] = []
+    let needed: i64 = marrow.Data.read_bin_subtable(fourcc, mut probe)
+    if needed <= 0i64 || needed > JH_MAX_SUBTABLE_BYTES {
+        return Vec.new<u8>()
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(needed.to_u64(), 0u8)
+    let got: i64 = marrow.Data.read_bin_subtable(fourcc, mut buf.view_of_mut())
+    if got != needed {
+        return Vec.new<u8>()
+    }
+    buf
+}
+
+priv fn jh_data_localize_key(key: str) -> Option<str> needs { marrow.Data } {
+    let kh: u64 = content.id_hash_full(key)
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u32 = marrow.Data.localize(kh, mut buf)
+    if n == 0u32 {
+        return .None
+    }
+    let cap: u64 = if n.to_u64() > 256u64 { 256u64 } else { n.to_u64() }
+    if std.bytes.is_valid_utf8(buf[0u64..cap]) {
+        .Some(std.text.from_utf8_lossy(buf[0u64..cap]))
+    } else {
+        .None
+    }
+}
+
+/// Canonical `.Init` hook populating `st` from mounted `marrow.Data` binary subtables
+/// (`MLC2`/`MLOC`, `MCNT`, `MTAG`, `MRC2`) keyed strictly by `content.CanonicalKey`,
+/// falling back to `marrow.Data.localize` when a key is not present in `MLOC2`.
+pub fn on_init(mut st: JeiRuntimeState) needs { marrow.Data } {
+    let mloc_buf: Vec<u8> = jh_read_subtable(text.MLOC2_MAGIC)
+    if mloc_buf.len() == 0u64 {
+        mloc_buf = jh_read_subtable(datapack.MLOC2_MAGIC)
+    }
+    let loc: str = st.locale.clone()
+    if mloc_buf.len() > 0u64 {
+        let _: bool = jei_load_mloc2(mut st, mloc_buf.view_of(), loc)
+    }
+
+    let mcnt_buf: Vec<u8> = jh_read_subtable(content.CONTENT_MAGIC)
+    if mcnt_buf.len() > 0u64 {
+        let _: u32 = jei_populate_catalog_from_mcnt_with_mloc(mut st, mcnt_buf.view_of(), mloc_buf.view_of(), loc)
+    }
+
+    if mloc_buf.len() == 0u64 {
         let i: u64 = 0u64
-        while i < pad {
-            out.push_byte(0u8)
+        let n: u64 = st.catalog.entries.len()
+        while i < n {
+            if i < st.catalog_ids.len() && st.catalog_ids[i].len() > 0u64 {
+                let (ns, path, _): (str, str, str) = jh_split_ns_path(st.catalog_ids[i])
+                let kind: u8 = if i < st.catalog_keys.len() {
+                    st.catalog_keys[i].kind
+                } else {
+                    content.RES_KIND_ITEM
+                }
+                let prefix: str = if kind == content.RES_KIND_BLOCK {
+                    "block"
+                } else if kind == content.RES_KIND_FLUID {
+                    "fluid_type"
+                } else if kind == content.RES_KIND_CHEMICAL {
+                    "chemical"
+                } else {
+                    "item"
+                }
+                if jh_data_localize_key(jh_lang_key(prefix, ns, path)) is .Some(loc_s) {
+                    st.catalog.entries[i].name = move loc_s
+                    st.catalog.built = false
+                }
+            }
             i += 1u64
         }
     }
-}
 
-priv fn jh_write_clot_section(
-    mut out: std.bytes.Bytes,
-    slot: u64,
-    elem_count: u32,
-    payload: [u8],
-) {
-    let plen: u64 = payload.len()
-    let base: u64 = JH_CLOT_HDR_BYTES + slot * JH_CLOT_DIR_BYTES
-    if plen == 0u64 {
-        out.put_u32_le(base, 0u32)
-        out.put_u32_le(base + 4u64, 0u32)
-        out.put_u64_le(base + 8u64, 0u64)
-        return
-    }
-    jh_pad_zero(mut out, 64u64)
-    let off_g: u32 = (out.len() >> 6u64).to_u32()
-    out.put_u32_le(base, off_g)
-    out.put_u32_le(base + 4u64, elem_count)
-    out.put_u64_le(base + 8u64, plen)
-    out.push_bytes(payload)
-    jh_pad_zero(mut out, 64u64)
-}
-
-priv fn jh_build_jei_mcnt_blob() -> Vec<u8> {
-    // Lexicographically sorted deduplicated string pool matching `ContentPackBuilder.finish`.
-    let pool: std.bytes.Bytes = std.bytes.Bytes.new()
-    let s_cat: str = BIND_CATEGORY
-    let cat_off: u32 = 0u32
-    let cat_len: u32 = s_cat.len().to_u32()
-    pool.push_str(s_cat)
-
-    let ids: [str; 5] = [
-        "jei:history_back",
-        "jei:show_recipes",
-        "jei:show_uses",
-        "jei:toggle_bookmark",
-        "jei:toggle_overlay",
-    ]
-    let keys: [u16; 5] = [
-        marrow.KEY_BACKSPACE.to_u16(),
-        marrow.KEY_R.to_u16(),
-        marrow.KEY_U.to_u16(),
-        marrow.KEY_A.to_u16(),
-        marrow.KEY_O.to_u16(),
-    ]
-    let mods: [u16; 5] = [0u16, 0u16, 0u16, 0u16, input.MOD_CTRL.to_u16()]
-    let ctxs: [u8; 5] = [JH_KEYCTX_GUI, JH_KEYCTX_GUI, JH_KEYCTX_GUI, JH_KEYCTX_GUI, JH_KEYCTX_ANY]
-
-    let name_offs: [u32; 5] = [0u32; 5]
-    let name_lens: [u32; 5] = [0u32; 5]
-    let hashes: [u64; 5] = [0u64; 5]
-    let order: [u64; 5] = [0u64, 1u64, 2u64, 3u64, 4u64]
-    let i: u64 = 0u64
-    while i < 5u64 {
-        name_offs[i] = pool.len().to_u32()
-        name_lens[i] = ids[i].len().to_u32()
-        pool.push_str(ids[i])
-        hashes[i] = std.hash.xxh64(ids[i], 0u64)
-        i += 1u64
+    let empty_names: [str; 0] = []
+    let mtag_buf: Vec<u8> = jh_read_subtable(datapack.MTAG_MAGIC)
+    if mtag_buf.len() > 0u64 {
+        let _: u32 = jei_load_mtag(mut st, mtag_buf.view_of(), empty_names)
     }
 
-    // Insertion-sort `TBL_KEYBIND` indices by ascending `id_hash` (tie-break by original index).
-    i = 1u64
-    while i < 5u64 {
-        let cur: u64 = order[i]
-        let cur_h: u64 = hashes[cur]
-        let j: u64 = i
-        while j > 0u64 && hashes[order[j - 1u64]] > cur_h {
-            order[j] = order[j - 1u64]
-            j -= 1u64
-        }
-        order[j] = cur
-        i += 1u64
+    let mrcp_buf: Vec<u8> = jh_read_subtable(craft.MRCP_MAGIC)
+    if mrcp_buf.len() > 0u64 {
+        let _: Result<u32, craft.MrcpError> = jei_load_mrcp(mut st, mrcp_buf.view_of())
     }
 
-    let kb_off: u32 = JH_MCNT_HDR_AND_DIR.to_u32()
-    let kb_cnt: u32 = 5u32
-    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(JH_MCNT_HDR_AND_DIR)
-    i = 0u64
-    while i < 5u64 {
-        let idx: u64 = order[i]
-        out.push_u64_le(hashes[idx])
-        out.push_u32_le(name_offs[idx])
-        out.push_u32_le(name_lens[idx])
-        out.push_u32_le(cat_off)
-        out.push_u32_le(cat_len)
-        out.push_u16_le(keys[idx])
-        out.push_u16_le(mods[idx])
-        out.push_byte(ctxs[idx])
-        out.push_byte(0u8)
-        out.push_u16_le(0u16)
-        i += 1u64
-    }
-
-    jh_pad_zero(mut out, 8u64)
-    let pool_off: u32 = out.len().to_u32()
-    let pool_len: u32 = pool.len().to_u32()
-    out.push_bytes(pool.view_of())
-    let total: u64 = out.len()
-
-    out.put_u32_le(0u64, JH_MCNT_MAGIC)
-    out.put_u32_le(4u64, JH_MCNT_VERSION)
-    out.put_u32_le(8u64, JH_MCNT_FLAG_BLAKE3)
-    out.put_u32_le(12u64, JH_MCNT_TABLE_COUNT.to_u32())
-    out.put_u64_le(16u64, total)
-    out.put_u32_le(24u64, pool_off)
-    out.put_u32_le(28u64, pool_len)
-
-    let t: u64 = 0u64
-    while t < JH_MCNT_TABLE_COUNT {
-        let base: u64 = JH_MCNT_HDR_BYTES + t * 16u64
-        if t == JH_MCNT_TBL_KEYBIND {
-            out.put_u32_le(base, kb_off)
-            out.put_u32_le(base + 4u64, kb_cnt)
-        } else {
-            out.put_u32_le(base, 0u32)
-            out.put_u32_le(base + 4u64, 0u32)
-        }
-        out.put_u32_le(base + 8u64, jh_mcnt_expected_stride(t))
-        out.put_u32_le(base + 12u64, 0u32)
-        t += 1u64
-    }
-
-    let digest: [u8; 32] = jh_blake3_header_body(out.view_of(), JH_MCNT_HDR_BYTES, total)
-    let di: u64 = 0u64
-    while di < JH_MCNT_DIGEST_LEN {
-        out.set(JH_MCNT_DIGEST_OFF + di, digest[di])
-        di += 1u64
-    }
-    std.bytes.Bytes.into_vec(move out)
-}
-
-/// Builds a deterministic, 64-byte-aligned, BLAKE3-256-sealed `CLOTIMG1` companion pack for
-/// `jei` containing its client mod record (`0.1.0`, `Side.Client`, `CAP_INPUT | CAP_HUD | CAP_NET`,
-/// `HOOK_CLIENT_TICK | HOOK_HUD_2D`) and an `MCNT` v1 `SECT_CONTENT_DEFS` blob declaring all
-/// five canonical JEI keybinds (`jei:show_recipes`, `jei:show_uses`, `jei:toggle_bookmark`,
-/// `jei:toggle_overlay`, `jei:history_back`).
-///
-/// Matches the wire layout of `pack.ClotBuilder` and `content.ContentPackBuilder` byte-for-byte
-/// without adding extra package dependencies to `mods/jei`.
-pub fn build_jei_mcnt_clot() -> Vec<u8> {
-    let arena: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
-    let id_off: u32 = 0u32
-    let id_len: u16 = JH_OWNER_MOD.len().to_u16()
-    arena.push_str(JH_OWNER_MOD)
-    let ver_off: u32 = arena.len().to_u32()
-    let ver_len: u32 = JH_MOD_VERSION.len().to_u32()
-    arena.push_str(JH_MOD_VERSION)
-    jh_pad_zero(mut arena, 64u64)
-
-    let mod_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
-    mod_buf.push_u32_le(id_off)
-    mod_buf.push_u16_le(id_len)
-    mod_buf.push_byte(JH_SIDE_CLIENT)
-    mod_buf.push_byte(0u8)
-    mod_buf.push_u32_le(ver_off)
-    mod_buf.push_u32_le(ver_len)
-    mod_buf.push_u64_le(JH_CAPS_MASK)
-    mod_buf.push_u64_le(JH_HOOKS_MASK)
-
-    let topo_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2u64)
-    topo_buf.push_u16_le(0u16)
-
-    let cap_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
-    cap_buf.push_u64_le(JH_CAPS_MASK)
-
-    let mcnt: Vec<u8> = jh_build_jei_mcnt_blob()
-    let out: std.bytes.Bytes = std.bytes.Bytes.zeroed(JH_CLOT_HDR_AND_DIR)
-    jh_write_clot_section(mut out, 0u64, 1u32, mod_buf.view_of())
-    jh_write_clot_section(mut out, 1u64, 1u32, topo_buf.view_of())
-    jh_write_clot_section(mut out, 3u64, 1u32, cap_buf.view_of())
-    jh_write_clot_section(mut out, 9u64, arena.len().to_u32(), arena.view_of())
-    jh_write_clot_section(mut out, 10u64, 5u32, mcnt.view_of())
-    jh_pad_zero(mut out, 64u64)
-
-    let total: u64 = out.len()
-    out.copy_from_str(0u64, JH_CLOT_MAGIC, 0u64, 8u64)
-    out.put_u32_le(8u64, JH_CLOT_VERSION)
-    out.put_u32_le(12u64, JH_CLOT_FLAGS_LE_ALIGN64)
-    out.put_u64_le(16u64, total)
-    out.put_u32_le(24u64, 1u32)
-    out.put_u32_le(28u64, JH_CLOT_SECT_COUNT)
-
-    let digest: [u8; 32] = jh_blake3_header_body(out.view_of(), JH_CLOT_HDR_BYTES, total)
-    let di: u64 = 0u64
-    while di < JH_MCNT_DIGEST_LEN {
-        out.set(JH_MCNT_DIGEST_OFF + di, digest[di])
-        di += 1u64
-    }
-    std.bytes.Bytes.into_vec(move out)
+    jei_rebuild_catalog(mut st)
 }

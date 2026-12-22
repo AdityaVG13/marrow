@@ -1268,3 +1268,360 @@ pub fn decode_jei_profile(raw: [u8]) -> JeiProfile fails { save.SaveError } {
         inv_saves: move inv_saves
     }
 }
+
+// ---------------------------------------------------------------------------
+// 4. Forward-compatible `MTLV` v1 state persistence (bookmarks, favorites, history)
+// ---------------------------------------------------------------------------
+
+/// `MTLV` schema version for persisted JEI runtime state (bookmarks, favorites, history).
+pub const JEI_STATE_TLV_SCHEMA_VER: u16 = 1u16
+
+/// World-save envelope schema version for JEI `MTLV` state blobs.
+pub const JEI_STATE_ENVELOPE_VER: u32 = 2u32
+
+/// Maximum decoded JEI `MTLV` world-save payload size in bytes (`4 MiB`).
+pub const MAX_JEI_STATE_TLV_BYTES: u64 = 4_194_304u64
+
+priv const JTS_TLV_TAG_BOOKMARKS: u16 = 1u16
+priv const JTS_TLV_TAG_GROUPS: u16 = 2u16
+priv const JTS_TLV_TAG_SUBSETS: u16 = 3u16
+priv const JTS_TLV_TAG_INV_SAVES: u16 = 4u16
+priv const JTS_TLV_TAG_FAVORITES: u16 = 5u16
+priv const JTS_TLV_TAG_HISTORY: u16 = 6u16
+priv const JTS_TLV_TAG_BOOKMARKS_VISIBLE: u16 = 7u16
+priv const JTS_TLV_TAG_DARK: u16 = 8u16
+
+/// Persisted boolean display preferences stored alongside JEI `MTLV` state.
+@derive(Copy, Eq)
+pub struct JeiDisplayFlags {
+    /// Whether the left-hand bookmark panel is visible.
+    pub bookmarks_visible: bool
+    /// Whether dark-slate theme polarity is enabled.
+    pub dark: bool
+}
+
+/// Complete persisted JEI client state decoded from an `MTLV` world-save envelope.
+pub struct JeiSavedState {
+    /// Flat deduplicated bookmarked canonical keys.
+    pub bookmarks: BookmarkList
+    /// Named, collapsible bookmark groups.
+    pub groups: BookmarkGroupBook
+    /// Hidden keys, mod hashes, and tag IDs.
+    pub subsets: SubsetStore
+    /// Seven named 41-slot inventory save states.
+    pub inv_saves: InvSaveBank
+    /// Pinned favorite recipe overrides keyed by canonical output key.
+    pub favorites: FavoriteRecipes
+    /// Bounded back/forward recipe inspection history stack.
+    pub history: HistoryStack
+    /// Whether the left-hand bookmark panel is visible.
+    pub bookmarks_visible: bool
+    /// Whether dark-slate theme polarity is enabled.
+    pub dark: bool
+}
+
+/// Encodes `bookmarks`, `groups`, `subsets`, `inv_saves`, `favorites`, `history`,
+/// and display flags into a tagged `save.SaveWriter` (`MTLV` v1) frame.
+pub fn encode_jei_state_tlv_raw(
+    bookmarks: BookmarkList,
+    groups: BookmarkGroupBook,
+    subsets: SubsetStore,
+    inv_saves: InvSaveBank,
+    favorites: FavoriteRecipes,
+    history: HistoryStack,
+    flags: JeiDisplayFlags,
+) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.with_capacity(JEI_STATE_TLV_SCHEMA_VER, 256u64)
+
+    // Tag 1: flat bookmark canonical keys.
+    save.SaveWriter.begin_nested(mut w, JTS_TLV_TAG_BOOKMARKS)
+    let bi: u64 = 0u64
+    while bi < bookmarks.keys.len() {
+        save.SaveWriter.put_u64(mut w, 1u16, bookmarks.keys[bi])
+        bi += 1u64
+    }
+    save.SaveWriter.end_nested(mut w)
+
+    // Tags 2..4: bookmark groups, hidden subsets, and 7-slot inventory save bank.
+    let grp_raw: Vec<u8> = BookmarkGroupBook.encode(groups)
+    save.SaveWriter.put_bytes(mut w, JTS_TLV_TAG_GROUPS, grp_raw.view_of())
+    let sub_raw: Vec<u8> = SubsetStore.encode(subsets)
+    save.SaveWriter.put_bytes(mut w, JTS_TLV_TAG_SUBSETS, sub_raw.view_of())
+    let inv_raw: Vec<u8> = encode_saves_jeisav01(inv_saves)
+    save.SaveWriter.put_bytes(mut w, JTS_TLV_TAG_INV_SAVES, inv_raw.view_of())
+
+    // Tag 5: pinned favorite recipes (`output_key -> recipe_id`).
+    save.SaveWriter.begin_nested(mut w, JTS_TLV_TAG_FAVORITES)
+    let fi: u64 = 0u64
+    let fn_len: u64 = favorites.keys.len()
+    while fi < fn_len && fi < favorites.recipe_ids.len() {
+        save.SaveWriter.begin_nested(mut w, 1u16)
+        save.SaveWriter.put_u64(mut w, 1u16, favorites.keys[fi])
+        save.SaveWriter.put_u32(mut w, 2u16, favorites.recipe_ids[fi])
+        save.SaveWriter.end_nested(mut w)
+        fi += 1u64
+    }
+    save.SaveWriter.end_nested(mut w)
+
+    // Tag 6: bounded recipe lookup history stack.
+    save.SaveWriter.begin_nested(mut w, JTS_TLV_TAG_HISTORY)
+    save.SaveWriter.put_i64(mut w, 1u16, history.cursor.to_i64())
+    save.SaveWriter.put_u32(mut w, 2u16, history.cap)
+    let hi: u64 = 0u64
+    while hi < history.entries.len() {
+        let rv: RecipeView = history.entries[hi]
+        save.SaveWriter.begin_nested(mut w, 3u16)
+        let kind_u8: u8 = if rv.kind == RecipeViewKind.Uses { 1u8 } else { 0u8 }
+        save.SaveWriter.put_u8(mut w, 1u16, kind_u8)
+        save.SaveWriter.put_u64(mut w, 2u16, rv.target_key)
+        save.SaveWriter.put_u32(mut w, 3u16, rv.tab_idx)
+        save.SaveWriter.put_u32(mut w, 4u16, rv.page)
+        let ri: u64 = 0u64
+        while ri < rv.recipe_ids.len() {
+            save.SaveWriter.put_u32(mut w, 5u16, rv.recipe_ids[ri])
+            ri += 1u64
+        }
+        save.SaveWriter.end_nested(mut w)
+        hi += 1u64
+    }
+    save.SaveWriter.end_nested(mut w)
+
+    save.SaveWriter.put_bool(mut w, JTS_TLV_TAG_BOOKMARKS_VISIBLE, flags.bookmarks_visible)
+    save.SaveWriter.put_bool(mut w, JTS_TLV_TAG_DARK, flags.dark)
+    save.SaveWriter.finish(move w)
+}
+
+/// Decodes a raw `MTLV` v1 frame written by `encode_jei_state_tlv_raw` using `save.SaveReader`.
+///
+/// Unknown tags are skipped cleanly for forward compatibility. Malformed frames or CRC-32
+/// mismatches fail with `save.SaveError`.
+pub fn decode_jei_state_tlv_raw(raw: [u8]) -> JeiSavedState fails { save.SaveError } {
+    let .Some(r) = save.SaveReader.open(raw) else {
+        fail save.SaveError.BadChecksum
+    }
+    if save.SaveReader.schema_ver(r) != JEI_STATE_TLV_SCHEMA_VER {
+        fail save.SaveError.UnsupportedVersion
+    }
+    let bookmarks: BookmarkList = BookmarkList.new()
+    let groups: BookmarkGroupBook = BookmarkGroupBook.new()
+    let subsets: SubsetStore = SubsetStore.new()
+    let inv_saves: InvSaveBank = InvSaveBank.new()
+    let favorites: FavoriteRecipes = FavoriteRecipes.new()
+    let history: HistoryStack = HistoryStack.new()
+    let bookmarks_visible: bool = true
+    let dark: bool = false
+    let has_groups: bool = false
+
+    loop {
+        let .Some(f) = save.SaveReader.next_field(mut r) else {
+            break
+        }
+        if f.tag == JTS_TLV_TAG_BOOKMARKS {
+            if save.SaveReader.read_nested(r, f) is .Some(br) {
+                loop {
+                    let .Some(bf) = save.SaveReader.next_field(mut br) else { break }
+                    if bf.tag == 1u16 {
+                        if save.SaveReader.read_u64(br, bf) is .Some(k) {
+                            let _: bool = BookmarkList.add(mut bookmarks, k)
+                        }
+                    }
+                }
+            }
+        } else if f.tag == JTS_TLV_TAG_GROUPS {
+            let .Some(gb) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            groups = BookmarkGroupBook.decode(gb)?
+            has_groups = true
+        } else if f.tag == JTS_TLV_TAG_SUBSETS {
+            let .Some(sb) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            subsets = SubsetStore.decode(sb)?
+        } else if f.tag == JTS_TLV_TAG_INV_SAVES {
+            let .Some(ib) = save.SaveReader.read_bytes(r, f) else {
+                fail save.SaveError.BadHeader
+            }
+            inv_saves = decode_saves_jeisav01(ib)?
+        } else if f.tag == JTS_TLV_TAG_FAVORITES {
+            if save.SaveReader.read_nested(r, f) is .Some(fr) {
+                loop {
+                    let .Some(ef) = save.SaveReader.next_field(mut fr) else { break }
+                    if ef.tag == 1u16 {
+                        if save.SaveReader.read_nested(fr, ef) is .Some(er) {
+                            let ok: u64 = save.SaveReader.get_optional_u64(er, 1u16) ?? 0u64
+                            let rid_opt: Option<u32> = save.SaveReader.get_optional_u32(er, 2u16)
+                            if ok != 0u64 && rid_opt is .Some(rid) {
+                                if FavoriteRecipes.get(favorites, ok) != .Some(rid) {
+                                    let _: bool = FavoriteRecipes.toggle(mut favorites, ok, rid)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if f.tag == JTS_TLV_TAG_HISTORY {
+            if save.SaveReader.read_nested(r, f) is .Some(hr) {
+                let raw_cap: u32 = save.SaveReader.get_optional_u32(hr, 2u16) ?? HISTORY_CAPACITY
+                let cap: u32 = if raw_cap == 0u32 || raw_cap > HISTORY_CAPACITY {
+                    HISTORY_CAPACITY
+                } else {
+                    raw_cap
+                }
+                let raw_cursor: i64 = save.SaveReader.get_optional_i64(hr, 1u16) ?? -1i64
+                let hstack: HistoryStack = HistoryStack.with_cap(cap)
+                loop {
+                    let .Some(hf) = save.SaveReader.next_field(mut hr) else { break }
+                    if hf.tag == 3u16 && hstack.entries.len() < cap.to_u64() {
+                        if save.SaveReader.read_nested(hr, hf) is .Some(er) {
+                            let k_u8: u8 = 0u8
+                            let tkey: u64 = 0u64
+                            let tab_i: u32 = 0u32
+                            let page_i: u32 = 0u32
+                            let rids: Vec<u32> = Vec.new<u32>()
+                            loop {
+                                let .Some(rf) = save.SaveReader.next_field(mut er) else { break }
+                                if rf.tag == 1u16 {
+                                    k_u8 = save.SaveReader.read_u8(er, rf) ?? 0u8
+                                } else if rf.tag == 2u16 {
+                                    tkey = save.SaveReader.read_u64(er, rf) ?? 0u64
+                                } else if rf.tag == 3u16 {
+                                    tab_i = save.SaveReader.read_u32(er, rf) ?? 0u32
+                                } else if rf.tag == 4u16 {
+                                    page_i = save.SaveReader.read_u32(er, rf) ?? 0u32
+                                } else if rf.tag == 5u16 && rids.len() < 4096u64 {
+                                    if save.SaveReader.read_u32(er, rf) is .Some(rid) {
+                                        rids.push(rid)
+                                    }
+                                }
+                            }
+                            if tkey != 0u64 {
+                                let rkind: RecipeViewKind = if k_u8 == 1u8 {
+                                    RecipeViewKind.Uses
+                                } else {
+                                    RecipeViewKind.Recipes
+                                }
+                                hstack.entries.push(RecipeView {
+                                    kind: rkind,
+                                    target_key: tkey,
+                                    recipe_ids: move rids,
+                                    tab_idx: tab_i,
+                                    page: page_i,
+                                })
+                            }
+                        }
+                    }
+                }
+                let elen: i64 = hstack.entries.len().to_i64()
+                if elen == 0i64 || raw_cursor < 0i64 {
+                    hstack.cursor = -1i32
+                } else if raw_cursor >= elen {
+                    hstack.cursor = (elen - 1i64).to_i32()
+                } else {
+                    hstack.cursor = raw_cursor.to_i32()
+                }
+                history = move hstack
+            }
+        } else if f.tag == JTS_TLV_TAG_BOOKMARKS_VISIBLE {
+            bookmarks_visible = save.SaveReader.read_bool(r, f) ?? true
+        } else if f.tag == JTS_TLV_TAG_DARK {
+            dark = save.SaveReader.read_bool(r, f) ?? false
+        }
+    }
+
+    if !has_groups && !BookmarkList.is_empty(bookmarks) {
+        let ki: u64 = 0u64
+        while ki < bookmarks.keys.len() {
+            let _: bool = BookmarkGroupBook.add_entry(
+                mut groups,
+                0u32,
+                BookmarkEntry.item(bookmarks.keys[ki], 1i64),
+            )
+            ki += 1u64
+        }
+    }
+
+    JeiSavedState {
+        bookmarks: move bookmarks,
+        groups: move groups,
+        subsets: move subsets,
+        inv_saves: move inv_saves,
+        favorites: move favorites,
+        history: move history,
+        bookmarks_visible: bookmarks_visible,
+        dark: dark,
+    }
+}
+
+/// Encodes JEI runtime state as an `MTLV` v1 payload wrapped in a compressed
+/// `save.encode_world_save_envelope("jei", ...)` authenticated container.
+pub fn encode_jei_state_envelope(
+    bookmarks: BookmarkList,
+    groups: BookmarkGroupBook,
+    subsets: SubsetStore,
+    inv_saves: InvSaveBank,
+    favorites: FavoriteRecipes,
+    history: HistoryStack,
+    flags: JeiDisplayFlags,
+    world_tick: u64,
+) -> Vec<u8> {
+    let tlv: Vec<u8> = encode_jei_state_tlv_raw(
+        bookmarks,
+        groups,
+        subsets,
+        inv_saves,
+        favorites,
+        history,
+        flags,
+    )
+    let res: Result<Vec<u8>, save.SaveError> =
+        try save.encode_world_save_envelope("jei", JEI_STATE_ENVELOPE_VER, world_tick, tlv.view_of(), true)
+    match res {
+        .Ok(env) => env,
+        .Err(_) => tlv,
+    }
+}
+
+/// Decodes and verifies a JEI world-save `MTLV` envelope (also accepting a raw `MTLV`
+/// frame or legacy `JEIP01` profile blob for seamless migration).
+pub fn decode_jei_state_envelope(raw: [u8]) -> JeiSavedState fails { save.SaveError } {
+    if raw.len() >= 4u64 && std.bytes.load_u32_le(raw, 0u64) == 0x564C_544Du32 {
+        return decode_jei_state_tlv_raw(raw)?
+    }
+    let env_res: Result<save.WorldSaveEnvelope, save.SaveError> =
+        try save.decode_world_save_envelope(raw, "jei", MAX_JEI_STATE_TLV_BYTES)
+    match env_res {
+        .Ok(env) => decode_jei_state_tlv_raw(env.payload.view_of())?,
+        .Err(env_err) => {
+            let legacy_res: Result<JeiProfile, save.SaveError> = try decode_jei_profile(raw)
+            match legacy_res {
+                .Ok(prof) => {
+                    let bms: BookmarkList = BookmarkList.new()
+                    let g: u64 = 0u64
+                    while g < prof.bookmarks.groups.len() {
+                        let ei: u64 = 0u64
+                        while ei < prof.bookmarks.groups[g].entries.len() {
+                            let e: BookmarkEntry = prof.bookmarks.groups[g].entries[ei]
+                            if e.kind == BookmarkEntryKind.Item && e.key != 0u64 {
+                                let _: bool = BookmarkList.add(mut bms, e.key)
+                            }
+                            ei += 1u64
+                        }
+                        g += 1u64
+                    }
+                    JeiSavedState {
+                        bookmarks: move bms,
+                        groups: move prof.bookmarks,
+                        subsets: move prof.subsets,
+                        inv_saves: move prof.inv_saves,
+                        favorites: FavoriteRecipes.new(),
+                        history: HistoryStack.new(),
+                        bookmarks_visible: true,
+                        dark: false,
+                    }
+                },
+                .Err(_) => fail env_err,
+            }
+        },
+    }
+}

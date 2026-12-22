@@ -262,7 +262,7 @@ priv fn gs_eq_ascii_ci(a: str, b: str) -> bool {
     }
     let i: u64 = 0u64
     while i < n {
-        if text.ascii_lower(ab[i]) != text.ascii_lower(bb[i]) {
+        if fold_utf8_byte_at(ab, i) != fold_utf8_byte_at(bb, i) {
             return false
         }
         i += 1u64
@@ -271,37 +271,7 @@ priv fn gs_eq_ascii_ci(a: str, b: str) -> bool {
 }
 
 priv fn gs_contains_ascii_ci(haystack: str, needle: str) -> bool {
-    let hb: [u8] = haystack
-    let nb: [u8] = needle
-    let hlen: u64 = hb.len()
-    let nlen: u64 = nb.len()
-    if nlen == 0u64 {
-        return true
-    }
-    if hlen < nlen {
-        return false
-    }
-    let last: u64 = hlen - nlen
-    let n0: u8 = text.ascii_lower(nb[0u64])
-    let i: u64 = 0u64
-    while i <= last {
-        if text.ascii_lower(hb[i]) == n0 {
-            let j: u64 = 1u64
-            let ok: bool = true
-            while j < nlen {
-                if text.ascii_lower(hb[i + j]) != text.ascii_lower(nb[j]) {
-                    ok = false
-                    break
-                }
-                j += 1u64
-            }
-            if ok {
-                return true
-            }
-        }
-        i += 1u64
-    }
-    false
+    contains_ascii_ci(haystack, needle)
 }
 
 // Single-star backtracking-free two-pointer wildcard matcher (`*` and `?`, ASCII CI).
@@ -2688,7 +2658,27 @@ pub fn ExtQuery.matches_catalog_entry(
     false
 }
 
-/// Filters non-hidden entries in `cat` against `query` (using `colors[i]` when present), writing matching indices into `out`.
+priv fn gs_clause_matches_catalog(
+    query: ExtQuery,
+    clause: ExtQueryClause,
+    cat: JeiCatalog,
+    idx: u32,
+    color: str,
+) -> bool {
+    let tn: u64 = clause.terms.len()
+    let ti: u64 = 0u64
+    while ti < tn {
+        if !gs_match_term_catalog(query, clause.terms[ti], cat, idx, color) {
+            return false
+        }
+        ti += 1u64
+    }
+    true
+}
+
+/// Filters non-hidden entries in `cat` against `query` (using `colors[i]` when present),
+/// seeding candidate sets from `cat.name_index` (`text.TrigramIndex`) whenever `cat` is built
+/// and a clause contains a positive `Name` `Contains` or `Exact` predicate of at least 3 bytes.
 pub fn ExtQuery.filter_catalog(
     query: ExtQuery,
     cat: JeiCatalog,
@@ -2697,15 +2687,107 @@ pub fn ExtQuery.filter_catalog(
 ) {
     out.clear()
     let n: u64 = cat.entries.len()
+    if n == 0u64 {
+        return
+    }
     let clen: u64 = colors.len()
-    let i: u64 = 0u64
-    while i < n {
-        if !cat.entries[i].hidden {
-            let col: str = if i < clen { colors[i] } else { "" }
-            if ExtQuery.matches_catalog_entry(query, cat, i.to_u32(), col) {
+    let cn: u64 = query.clauses.len()
+    if cn == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            if !cat.entries[i].hidden {
                 out.push(i.to_u32())
             }
+            i += 1u64
         }
-        i += 1u64
+        return
+    }
+
+    let can_trigram: bool = cat.built && cat.name_index.entry_count.to_u64() == n
+    if !can_trigram {
+        let i: u64 = 0u64
+        while i < n {
+            if !cat.entries[i].hidden {
+                let col: str = if i < clen { colors[i] } else { "" }
+                if ExtQuery.matches_catalog_entry(query, cat, i.to_u32(), col) {
+                    out.push(i.to_u32())
+                }
+            }
+            i += 1u64
+        }
+        return
+    }
+
+    let words: u64 = (n + 63u64) >> 6u64
+    let seen: Vec<u64> = Vec.filled<u64>(words, 0u64)
+    let cand: Vec<u32> = Vec.new<u32>()
+    let cand_tmp: Vec<u32> = Vec.new<u32>()
+    let ci: u64 = 0u64
+    while ci < cn {
+        let tn: u64 = query.clauses[ci].terms.len()
+        let best_ti: u64 = tn
+        let best_len: u64 = 0u64
+        let ti: u64 = 0u64
+        while ti < tn {
+            let term: ExtQueryTerm = query.clauses[ci].terms[ti]
+            let is_seed: bool = !term.negated
+                && term.field == .Name
+                && (term.mode == .Contains || term.mode == .Exact)
+                && term.text.len() >= 3u64
+            if is_seed && (best_ti == tn || term.text.len() > best_len) {
+                best_ti = ti
+                best_len = term.text.len()
+            }
+            ti += 1u64
+        }
+
+        if best_ti < tn {
+            let seed_q: str = fold_utf8_lower(query.clauses[ci].terms[best_ti].text)
+            text.search_trigrams(cat.name_index, seed_q, mut cand)
+            let ti2: u64 = 0u64
+            while ti2 < tn && cand.len() > 0u64 {
+                if ti2 != best_ti {
+                    let t2: ExtQueryTerm = query.clauses[ci].terms[ti2]
+                    if !t2.negated
+                        && t2.field == .Name
+                        && (t2.mode == .Contains || t2.mode == .Exact)
+                        && t2.text.len() >= 3u64
+                    {
+                        let q2: str = fold_utf8_lower(t2.text)
+                        text.search_trigrams(cat.name_index, q2, mut cand_tmp)
+                        intersect_sorted_u32(mut cand, cand_tmp.view_of())
+                    }
+                }
+                ti2 += 1u64
+            }
+            let k: u64 = 0u64
+            let cl: u64 = cand.len()
+            while k < cl {
+                let id: u32 = cand[k]
+                let iu: u64 = id.to_u64()
+                if iu < n && !cat.entries[iu].hidden {
+                    let col: str = if iu < clen { colors[iu] } else { "" }
+                    if gs_clause_matches_catalog(query, query.clauses[ci], cat, id, col) {
+                        mark_seen_and_push(mut seen, mut out, id)
+                    }
+                }
+                k += 1u64
+            }
+        } else {
+            let ei: u64 = 0u64
+            while ei < n {
+                if !cat.entries[ei].hidden {
+                    let col: str = if ei < clen { colors[ei] } else { "" }
+                    if gs_clause_matches_catalog(query, query.clauses[ci], cat, ei.to_u32(), col) {
+                        mark_seen_and_push(mut seen, mut out, ei.to_u32())
+                    }
+                }
+                ei += 1u64
+            }
+        }
+        ci += 1u64
+    }
+    if cn > 1u64 {
+        out.sort()
     }
 }
