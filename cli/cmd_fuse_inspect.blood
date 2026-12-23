@@ -2437,6 +2437,15 @@ priv fn fuse_stage_add_bin_subtable(mut st: FuseAssetStage, fourcc: u32, data: [
     idx
 }
 
+priv fn fuse_stage_add_mcnt(mut st: FuseAssetStage, path: str, mcnt: [u8], section: str) -> Result<(), str> {
+    if content.ContentPackView.open(mcnt).is_err() {
+        return .Err("${path}: corrupt MCNT payload in ${section}")
+    }
+    st.mcnts.push(fuse_clone_slice(mcnt))
+    st.mcnt_paths.push(path.clone())
+    .Ok(())
+}
+
 priv fn fuse_stage_ingest_clot_bytes(
     mut st: FuseAssetStage,
     mut cb: pack.ClotBuilder,
@@ -2513,12 +2522,9 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
     if s10.len() >= 4u64 {
         let magic: u32 = std.bytes.load_u32_le(s10, 0u64)
         if magic == content.CONTENT_MAGIC {
-            match content.ContentPackView.open(s10) {
-                .Ok { .. } => {
-                    st.mcnts.push(fuse_clone_slice(s10))
-                    st.mcnt_paths.push(label.clone())
-                },
-                .Err { .. } => return .Err("${label}: corrupt MCNT payload in SECT_CONTENT_DEFS"),
+            match fuse_stage_add_mcnt(mut st, label, s10, "SECT_CONTENT_DEFS") {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
             }
         } else if magic == datapack.MTAG_MAGIC {
             if !datapack.verify_mtag(s10) {
@@ -2622,9 +2628,9 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
                 }
             }
         } else if sub.fourcc == content.CONTENT_MAGIC {
-            if content.ContentPackView.open(payload) is .Ok { .. } {
-                st.mcnts.push(fuse_clone_slice(payload))
-                st.mcnt_paths.push(label.clone())
+            match fuse_stage_add_mcnt(mut st, label, payload, "SECT_BIN_TABLES") {
+                .Ok { .. } => (),
+                .Err { error } => return .Err(move error),
             }
         } else if sub.fourcc == FOURCC_BMOD {
             if deferred_bmod is .None {
@@ -6233,6 +6239,33 @@ test "cli_fuse_fails_when_merged_content_has_too_many_property_links" {
             return
         }
         assert compiled_err == plain.summary.err
+    }
+}
+
+test "cli_fuse_rejects_corrupt_content_in_either_section" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let magic_only: std.bytes.Bytes = std.bytes.Bytes.new()
+        magic_only.push_u32_le(content.CONTENT_MAGIC)
+        let junk: Vec<u8> = std.bytes.Bytes.into_vec(move magic_only)
+
+        let in_content_defs: pack.ClotBuilder = pack.ClotBuilder.new()
+        in_content_defs.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, junk.view_of())
+        let stage: FuseAssetStage = fuse_stage_new(false)
+        let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+        let .Err { error: defs_err } = fuse_stage_ingest_clot_bytes(mut stage, mut cb, "bad.clot", in_content_defs.finish().view_of(), false) else {
+            assert false
+            return
+        }
+        assert defs_err == "bad.clot: corrupt MCNT payload in SECT_CONTENT_DEFS"
+
+        let in_bin_tables: pack.ClotBuilder = pack.ClotBuilder.new()
+        let payloads: Vec<Vec<u8>> = [move junk]
+        in_bin_tables.set_bin_tables(encode_bin_tables_dir([content.CONTENT_MAGIC], payloads, 0u32, -1i64).view_of())
+        let .Err { error: bin_err } = fuse_stage_ingest_clot_bytes(mut stage, mut cb, "bad.clot", in_bin_tables.finish().view_of(), false) else {
+            assert false
+            return
+        }
+        assert bin_err == "bad.clot: corrupt MCNT payload in SECT_BIN_TABLES"
     }
 }
 
