@@ -669,8 +669,99 @@ priv struct CompatState {
     priv warned_nonconst_frag: bool,
     priv body: std.bytes.Bytes,
     priv bindings: Vec<(str, u32)>,
-    priv defined_macros: Map<str, u8>,
+    priv defined_macros: Map<str, CompatPpMacro>,
+    priv pp_stack: Vec<CompatPpFrame>,
+    priv pp_overflow_depth: u32,
     priv warnings: Vec<str>,
+}
+
+priv const PP_BRANCH_ACTIVE: u8 = 0u8
+priv const PP_BRANCH_INACTIVE: u8 = 1u8
+priv const PP_BRANCH_INDETERMINATE: u8 = 2u8
+priv const PP_STACK_MAX_DEPTH: u64 = 128u64
+
+priv const PP_MACRO_UNDEF: u8 = 0u8
+priv const PP_MACRO_DEF: u8 = 1u8
+priv const PP_MACRO_MAYBE: u8 = 2u8
+priv const PP_MACRO_DEF_VAL: u8 = 3u8
+
+priv const PP_TRI_FALSE: u8 = 0u8
+priv const PP_TRI_TRUE: u8 = 1u8
+priv const PP_TRI_UNKNOWN: u8 = 2u8
+
+@derive(Copy, Eq)
+priv struct CompatPpMacro {
+    priv state: u8,
+    priv val: i64,
+}
+
+priv fn compat_pp_macro_undef() -> CompatPpMacro {
+    CompatPpMacro { state: PP_MACRO_UNDEF, val: 0i64 }
+}
+
+priv fn compat_pp_macro_def() -> CompatPpMacro {
+    CompatPpMacro { state: PP_MACRO_DEF, val: 0i64 }
+}
+
+priv fn compat_pp_macro_def_val(v: i64) -> CompatPpMacro {
+    CompatPpMacro { state: PP_MACRO_DEF_VAL, val: v }
+}
+
+priv fn compat_pp_macro_maybe() -> CompatPpMacro {
+    CompatPpMacro { state: PP_MACRO_MAYBE, val: 0i64 }
+}
+
+priv struct CompatPpDelta {
+    priv name: str,
+    priv before: CompatPpMacro,
+    priv entry: CompatPpMacro,
+}
+
+priv struct CompatPpFrame {
+    priv parent_state: u8,
+    priv cur_state: u8,
+    priv any_active: bool,
+    priv saw_else: bool,
+    priv split_indet: bool,
+    priv has_merged: bool,
+    priv undo: Vec<CompatPpDelta>,
+    priv undo_idx: Map<str, u64>,
+    priv merged: Vec<CompatPpDelta>,
+    priv merged_idx: Map<str, u64>,
+}
+
+priv fn compat_pp_frame_new(
+    parent_state: u8,
+    cur_state: u8,
+    any_active: bool,
+    split_indet: bool,
+) -> CompatPpFrame {
+    CompatPpFrame {
+        parent_state: parent_state,
+        cur_state: cur_state,
+        any_active: any_active,
+        saw_else: false,
+        split_indet: split_indet,
+        has_merged: false,
+        undo: Vec.new<CompatPpDelta>(),
+        undo_idx: Map.new<str, u64>(),
+        merged: Vec.new<CompatPpDelta>(),
+        merged_idx: Map.new<str, u64>(),
+    }
+}
+
+@derive(Copy, Eq)
+priv struct CompatPpVal {
+    priv known: bool,
+    priv val: i64,
+}
+
+priv fn compat_pp_val_unknown() -> CompatPpVal {
+    CompatPpVal { known: false, val: 0i64 }
+}
+
+priv fn compat_pp_val_of(v: i64) -> CompatPpVal {
+    CompatPpVal { known: true, val: v }
 }
 
 /// Returns `true` when `b` is an ASCII decimal digit (`'0'..='9'`).
@@ -1882,8 +1973,27 @@ priv fn compat_process_define(
 
     let p: u64 = skip_hspace(raw, dir_end, ce)
     let name_end: u64 = scan_ident_end(raw, p, ce)
+    let is_func_macro: bool = name_end < ce && raw[name_end] == CC_LPAREN
     if st.target_version < 430u16 && name_end > p {
-        st.defined_macros.insert(std.text.from_utf8_lossy(raw[p..name_end]), 1u8)
+        let mname: str = std.text.from_utf8_lossy(raw[p..name_end])
+        let mentry: CompatPpMacro = if is_func_macro {
+            compat_pp_macro_def()
+        } else {
+            let ev: CompatPpVal = compat_eval_pp_expr(
+                raw,
+                name_end,
+                ce,
+                st.target_version,
+                st.defined_macros,
+                false,
+            )
+            if ev.known {
+                compat_pp_macro_def_val(ev.val)
+            } else {
+                compat_pp_macro_def()
+            }
+        }
+        compat_pp_set_macro(mut st, mname, mentry)
     }
     let body_start: u64 = name_end
     let macro_param_mask: u32 = 0u32
@@ -1982,13 +2092,910 @@ priv fn compat_is_extern_pp_macro(id: [u8]) -> bool {
         || compat_bytes_eq(id, "false")
 }
 
-/// Returns `true` when the macro `name` is currently marked defined (`1`) in `defined_macros`.
-priv fn compat_is_macro_defined(defined_macros: Map<str, u8>, name: str) -> bool {
+/// Returns `true` when `id` may be injected externally after `upgrade_to_core` (by the host
+/// finalizer or GLSL driver) so its presence cannot be assumed false when absent from `raw`.
+priv fn compat_is_post_inject_pp_macro(id: [u8]) -> bool {
+    starts_at(id, 0u64, "__")
+        || starts_at(id, 0u64, "GL_")
+        || starts_at(id, 0u64, "MC_")
+        || starts_at(id, 0u64, "marrow_")
+        || compat_bytes_eq(id, "IS_IRIS")
+        || compat_bytes_eq(id, "texelFetch2D")
+}
+
+priv fn compat_pp_get_macro(defined_macros: Map<str, CompatPpMacro>, name: str) -> CompatPpMacro {
     if defined_macros.index_of_str_opt(name) is .Some(slot) {
-        let vals: [u8] = defined_macros.values_view()
-        vals[slot] == 1u8
+        let vals: [CompatPpMacro] = defined_macros.values_view()
+        vals[slot]
     } else {
+        compat_pp_macro_undef()
+    }
+}
+
+/// Returns `true` when `name` is currently defined or possibly defined on a reachable branch.
+priv fn compat_is_macro_defined(defined_macros: Map<str, CompatPpMacro>, name: str) -> bool {
+    compat_pp_get_macro(defined_macros, name).state != PP_MACRO_UNDEF
+}
+
+priv fn compat_pp_is_def_state(s: u8) -> bool {
+    s == PP_MACRO_DEF || s == PP_MACRO_DEF_VAL
+}
+
+priv fn compat_pp_merge_macro(a: CompatPpMacro, b: CompatPpMacro) -> CompatPpMacro {
+    if a == b {
+        a
+    } else if compat_pp_is_def_state(a.state) && compat_pp_is_def_state(b.state) {
+        compat_pp_macro_def()
+    } else {
+        compat_pp_macro_maybe()
+    }
+}
+
+priv fn compat_pp_current_state(st: CompatState) -> u8 {
+    let n: u64 = st.pp_stack.len()
+    if n == 0u64 {
+        if st.pp_overflow_depth > 0u32 { PP_BRANCH_INDETERMINATE } else { PP_BRANCH_ACTIVE }
+    } else {
+        let top: u8 = st.pp_stack[n - 1u64].cur_state
+        if top == PP_BRANCH_INACTIVE {
+            PP_BRANCH_INACTIVE
+        } else if st.pp_overflow_depth > 0u32 {
+            PP_BRANCH_INDETERMINATE
+        } else {
+            top
+        }
+    }
+}
+
+priv fn compat_pp_set_macro(mut st: CompatState, name: str, entry: CompatPpMacro) {
+    if compat_pp_current_state(st) == PP_BRANCH_INACTIVE {
+        return
+    }
+    let next_entry: CompatPpMacro = if st.pp_overflow_depth > 0u32 {
+        compat_pp_merge_macro(compat_pp_get_macro(st.defined_macros, name), entry)
+    } else {
+        entry
+    }
+    let i: u64 = st.pp_stack.len()
+    while i > 0u64 {
+        i -= 1u64
+        if st.pp_stack[i].split_indet {
+            if st.pp_stack[i].undo_idx.index_of_str_opt(name).is_none() {
+                let prev: CompatPpMacro = compat_pp_get_macro(st.defined_macros, name)
+                let ui: u64 = st.pp_stack[i].undo.len()
+                st.pp_stack[i].undo.push(CompatPpDelta {
+                    name: name.clone(),
+                    before: prev,
+                    entry: prev,
+                })
+                st.pp_stack[i].undo_idx.insert(name.clone(), ui)
+            }
+            break
+        }
+    }
+    st.defined_macros.insert(name.clone(), next_entry)
+}
+
+priv fn compat_pp_frame_finish_arm(mut frame: CompatPpFrame, mut macros: Map<str, CompatPpMacro>) {
+    let un: u64 = frame.undo.len()
+    if !frame.has_merged {
+        let ui: u64 = 0u64
+        while ui < un {
+            let nm: str = frame.undo[ui].name.clone()
+            let bef: CompatPpMacro = frame.undo[ui].before
+            let cur: CompatPpMacro = compat_pp_get_macro(macros, nm)
+            let mi: u64 = frame.merged.len()
+            frame.merged.push(CompatPpDelta { name: nm.clone(), before: bef, entry: cur })
+            frame.merged_idx.insert(nm, mi)
+            ui += 1u64
+        }
+        frame.has_merged = true
+    } else {
+        let ui: u64 = 0u64
+        while ui < un {
+            let nm: str = frame.undo[ui].name.clone()
+            let bef: CompatPpMacro = frame.undo[ui].before
+            let cur: CompatPpMacro = compat_pp_get_macro(macros, nm)
+            if frame.merged_idx.index_of_str_opt(nm) is .Some(slot) {
+                let vals: [u64] = frame.merged_idx.values_view()
+                let mi: u64 = vals[slot]
+                frame.merged[mi].entry = compat_pp_merge_macro(frame.merged[mi].entry, cur)
+            } else {
+                let mi: u64 = frame.merged.len()
+                frame.merged.push(CompatPpDelta {
+                    name: nm.clone(),
+                    before: bef,
+                    entry: compat_pp_merge_macro(bef, cur),
+                })
+                frame.merged_idx.insert(nm, mi)
+            }
+            ui += 1u64
+        }
+        let mn: u64 = frame.merged.len()
+        let mi: u64 = 0u64
+        while mi < mn {
+            if frame.undo_idx.index_of_str_opt(frame.merged[mi].name).is_none() {
+                frame.merged[mi].entry = compat_pp_merge_macro(frame.merged[mi].entry, frame.merged[mi].before)
+            }
+            mi += 1u64
+        }
+    }
+    let ri: u64 = 0u64
+    while ri < un {
+        macros.insert(frame.undo[ri].name.clone(), frame.undo[ri].before)
+        ri += 1u64
+    }
+    frame.undo.clear()
+    frame.undo_idx.clear()
+}
+
+priv fn compat_pp_push_cond(mut st: CompatState, parent: u8, tri: u8) {
+    if st.pp_stack.len() >= PP_STACK_MAX_DEPTH {
+        st.pp_overflow_depth += 1u32
+        return
+    }
+    let frame: CompatPpFrame = if parent == PP_BRANCH_INACTIVE || tri == PP_TRI_FALSE {
+        compat_pp_frame_new(parent, PP_BRANCH_INACTIVE, false, false)
+    } else if tri == PP_TRI_TRUE {
+        compat_pp_frame_new(parent, parent, true, false)
+    } else {
+        compat_pp_frame_new(parent, PP_BRANCH_INDETERMINATE, false, true)
+    }
+    st.pp_stack.push(move frame)
+}
+
+priv fn compat_pp_pre_elif(mut st: CompatState) -> bool {
+    if st.pp_overflow_depth > 0u32 {
+        return true
+    }
+    let n: u64 = st.pp_stack.len()
+    if n == 0u64 {
+        return true
+    }
+    let top: u64 = n - 1u64
+    if st.pp_stack[top].split_indet && st.pp_stack[top].cur_state != PP_BRANCH_INACTIVE {
+        compat_pp_frame_finish_arm(mut st.pp_stack[top], mut st.defined_macros)
+    }
+    if st.pp_stack[top].parent_state == PP_BRANCH_INACTIVE
+        || st.pp_stack[top].any_active
+        || st.pp_stack[top].saw_else
+    {
+        st.pp_stack[top].cur_state = PP_BRANCH_INACTIVE
         false
+    } else {
+        true
+    }
+}
+
+priv fn compat_pp_post_elif(mut st: CompatState, tri: u8) {
+    if st.pp_overflow_depth > 0u32 {
+        return
+    }
+    let n: u64 = st.pp_stack.len()
+    if n == 0u64 {
+        return
+    }
+    let top: u64 = n - 1u64
+    if tri == PP_TRI_FALSE {
+        st.pp_stack[top].cur_state = PP_BRANCH_INACTIVE
+    } else if tri == PP_TRI_TRUE {
+        st.pp_stack[top].cur_state = st.pp_stack[top].parent_state
+        st.pp_stack[top].any_active = true
+    } else {
+        st.pp_stack[top].cur_state = PP_BRANCH_INDETERMINATE
+        st.pp_stack[top].split_indet = true
+    }
+}
+
+priv fn compat_pp_on_else(mut st: CompatState) {
+    if st.pp_overflow_depth > 0u32 {
+        return
+    }
+    let n: u64 = st.pp_stack.len()
+    if n == 0u64 {
+        return
+    }
+    let top: u64 = n - 1u64
+    if st.pp_stack[top].split_indet && st.pp_stack[top].cur_state != PP_BRANCH_INACTIVE {
+        compat_pp_frame_finish_arm(mut st.pp_stack[top], mut st.defined_macros)
+    }
+    if st.pp_stack[top].parent_state == PP_BRANCH_INACTIVE
+        || st.pp_stack[top].any_active
+        || st.pp_stack[top].saw_else
+    {
+        st.pp_stack[top].cur_state = PP_BRANCH_INACTIVE
+    } else if st.pp_stack[top].split_indet {
+        st.pp_stack[top].cur_state = PP_BRANCH_INDETERMINATE
+    } else {
+        st.pp_stack[top].cur_state = st.pp_stack[top].parent_state
+        st.pp_stack[top].any_active = true
+    }
+    st.pp_stack[top].saw_else = true
+}
+
+priv fn compat_pp_on_endif(mut st: CompatState) {
+    if st.pp_overflow_depth > 0u32 {
+        st.pp_overflow_depth -= 1u32
+        return
+    }
+    let frame: CompatPpFrame = st.pp_stack.pop() catch { NotFound => return }
+    if !frame.split_indet {
+        return
+    }
+    if frame.cur_state != PP_BRANCH_INACTIVE {
+        compat_pp_frame_finish_arm(mut frame, mut st.defined_macros)
+    }
+    if !frame.has_merged {
+        return
+    }
+    let exhaustive: bool = frame.any_active || frame.saw_else
+    let mn: u64 = frame.merged.len()
+    let mi: u64 = 0u64
+    while mi < mn {
+        let bef: CompatPpMacro = frame.merged[mi].before
+        let final_entry: CompatPpMacro = if exhaustive {
+            frame.merged[mi].entry
+        } else {
+            compat_pp_merge_macro(frame.merged[mi].entry, bef)
+        }
+        if final_entry != bef {
+            compat_pp_set_macro(mut st, frame.merged[mi].name.clone(), final_entry)
+        }
+        mi += 1u64
+    }
+}
+
+priv fn compat_pp_skip_ws(raw: [u8], start: u64, end: u64) -> u64 {
+    let p: u64 = start
+    while p < end {
+        if raw[p] == CH_BSLASH {
+            let after: u64 = compat_skip_line_splice(raw, p, end)
+            if after > p {
+                p = after
+                continue
+            }
+        }
+        if is_hspace(raw[p]) || raw[p] == CC_CR || raw[p] == CC_LF {
+            p += 1u64
+        } else if is_line_comment_at(raw, p, end) {
+            p = compat_skip_line_comment(raw, p, end)
+        } else if is_block_open_at(raw, p, end) {
+            p = compat_skip_block_comment(raw, p, end)
+        } else {
+            break
+        }
+    }
+    p
+}
+
+priv fn compat_pp_match2(raw: [u8], p: u64, end: u64, a: u8, b: u8) -> bool {
+    p + 1u64 < end && raw[p] == a && raw[p + 1u64] == b
+}
+
+priv fn compat_pp_eval_defined(
+    id: [u8],
+    defined_macros: Map<str, CompatPpMacro>,
+) -> u8 {
+    let name: str = std.text.from_utf8_lossy(id)
+    if defined_macros.index_of_str_opt(name) is .Some(slot) {
+        let vals: [CompatPpMacro] = defined_macros.values_view()
+        let ms: u8 = vals[slot].state
+        if compat_pp_is_def_state(ms) {
+            return PP_TRI_TRUE
+        }
+        if ms == PP_MACRO_UNDEF {
+            return PP_TRI_FALSE
+        }
+        return PP_TRI_UNKNOWN
+    }
+    if compat_bytes_eq(id, "GL_core_profile")
+        || compat_bytes_eq(id, "__VERSION__")
+        || compat_bytes_eq(id, "__LINE__")
+        || compat_bytes_eq(id, "__FILE__")
+        || compat_bytes_eq(id, "MC_GL_VERSION")
+        || compat_bytes_eq(id, "MC_GLSL_VERSION")
+    {
+        PP_TRI_TRUE
+    } else if compat_bytes_eq(id, "GL_es_profile") || compat_bytes_eq(id, "GL_compatibility_profile") {
+        PP_TRI_FALSE
+    } else if compat_is_post_inject_pp_macro(id) {
+        PP_TRI_UNKNOWN
+    } else {
+        PP_TRI_FALSE
+    }
+}
+
+priv fn compat_pp_parse_int(raw: [u8], mut pos: u64, end: u64) -> CompatPpVal {
+    let p: u64 = pos
+    if p >= end || !compat_is_digit(raw[p]) {
+        return compat_pp_val_unknown()
+    }
+    let base: u64 = 10u64
+    let is_zero: bool = raw[p] == 48u8
+    if is_zero && p + 1u64 < end && (raw[p + 1u64] == 120u8 || raw[p + 1u64] == 88u8) {
+        base = 16u64
+        p += 2u64
+        if p >= end {
+            pos = p
+            return compat_pp_val_unknown()
+        }
+    } else if is_zero && p + 1u64 < end && compat_is_digit(raw[p + 1u64]) {
+        base = 8u64
+    }
+    let acc: u64 = 0u64
+    let overflow: bool = false
+    let digits: u64 = 0u64
+    while p < end {
+        let c: u8 = raw[p]
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if base == 16u64 && c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if base == 16u64 && c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            break
+        }
+        if d >= base {
+            overflow = true
+            break
+        }
+        if acc > (9223372036854775807u64 - d) / base {
+            overflow = true
+        } else {
+            acc = acc * base + d
+        }
+        digits += 1u64
+        p += 1u64
+    }
+    // Reject floats (e.g. `1.00`, `1e3`) and unknown trailing identifier chars.
+    if p < end && (raw[p] == CC_DOT || (base == 10u64 && (raw[p] == 101u8 || raw[p] == 69u8))) {
+        while p < end && (is_ident_cont(raw[p]) || raw[p] == CC_DOT) {
+            p += 1u64
+        }
+        pos = p
+        return compat_pp_val_unknown()
+    }
+    while p < end && (raw[p] == 117u8 || raw[p] == 85u8 || raw[p] == 108u8 || raw[p] == 76u8) {
+        p += 1u64
+    }
+    if p < end && is_ident_cont(raw[p]) {
+        while p < end && is_ident_cont(raw[p]) {
+            p += 1u64
+        }
+        pos = p
+        return compat_pp_val_unknown()
+    }
+    pos = p
+    if digits == 0u64 || overflow {
+        compat_pp_val_unknown()
+    } else {
+        compat_pp_val_of(acc.to_i64())
+    }
+}
+
+priv fn compat_pp_parse_primary(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    pos = compat_pp_skip_ws(raw, pos, end)
+    if pos >= end || depth > 64u32 {
+        return compat_pp_val_unknown()
+    }
+    if raw[pos] == CC_LPAREN {
+        pos += 1u64
+        let v: CompatPpVal = compat_pp_parse_or(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if pos < end && raw[pos] == CC_RPAREN {
+            pos += 1u64
+            return v
+        }
+        return compat_pp_val_unknown()
+    }
+    if compat_is_digit(raw[pos]) {
+        return compat_pp_parse_int(raw, mut pos, end)
+    }
+    if is_ident_start(raw[pos]) {
+        let ie: u64 = scan_ident_end(raw, pos, end)
+        let id: [u8] = raw[pos..ie]
+        pos = ie
+        if compat_bytes_eq(id, "defined") {
+            pos = compat_pp_skip_ws(raw, pos, end)
+            let has_lp: bool = pos < end && raw[pos] == CC_LPAREN
+            if has_lp {
+                pos += 1u64
+                pos = compat_pp_skip_ws(raw, pos, end)
+            }
+            if pos >= end || !is_ident_start(raw[pos]) {
+                return compat_pp_val_unknown()
+            }
+            let me: u64 = scan_ident_end(raw, pos, end)
+            let mid: [u8] = raw[pos..me]
+            pos = me
+            if has_lp {
+                pos = compat_pp_skip_ws(raw, pos, end)
+                if pos < end && raw[pos] == CC_RPAREN {
+                    pos += 1u64
+                } else {
+                    return compat_pp_val_unknown()
+                }
+            }
+            let dt: u8 = compat_pp_eval_defined(mid, defined_macros)
+            if dt == PP_TRI_TRUE {
+                return compat_pp_val_of(1i64)
+            }
+            if dt == PP_TRI_FALSE {
+                return compat_pp_val_of(0i64)
+            }
+            return compat_pp_val_unknown()
+        }
+        if compat_bytes_eq(id, "true") {
+            return compat_pp_val_of(1i64)
+        }
+        if compat_bytes_eq(id, "false") {
+            return compat_pp_val_of(0i64)
+        }
+        let next_ws: u64 = compat_pp_skip_ws(raw, pos, end)
+        if next_ws < end && raw[next_ws] == CC_LPAREN {
+            return compat_pp_val_unknown()
+        }
+        let name: str = std.text.from_utf8_lossy(id)
+        if defined_macros.index_of_str_opt(name) is .Some(slot) {
+            let vals: [CompatPpMacro] = defined_macros.values_view()
+            let m: CompatPpMacro = vals[slot]
+            if m.state == PP_MACRO_DEF_VAL {
+                return compat_pp_val_of(m.val)
+            }
+            if m.state == PP_MACRO_UNDEF && allow_undef_zero {
+                return compat_pp_val_of(0i64)
+            }
+            return compat_pp_val_unknown()
+        }
+        if compat_bytes_eq(id, "GL_core_profile") {
+            return compat_pp_val_of(1i64)
+        }
+        if compat_bytes_eq(id, "GL_es_profile") || compat_bytes_eq(id, "GL_compatibility_profile") {
+            return compat_pp_val_of(0i64)
+        }
+        if compat_bytes_eq(id, "__VERSION__")
+            || compat_bytes_eq(id, "MC_GL_VERSION")
+            || compat_bytes_eq(id, "MC_GLSL_VERSION")
+        {
+            return compat_pp_val_of(target_version.to_i64())
+        }
+        if compat_is_post_inject_pp_macro(id) || !allow_undef_zero {
+            return compat_pp_val_unknown()
+        }
+        return compat_pp_val_of(0i64)
+    }
+    compat_pp_val_unknown()
+}
+
+priv fn compat_pp_parse_unary(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    pos = compat_pp_skip_ws(raw, pos, end)
+    if pos >= end || depth > 64u32 {
+        return compat_pp_val_unknown()
+    }
+    let c: u8 = raw[pos]
+    if c == 33u8 && !compat_pp_match2(raw, pos, end, 33u8, CC_EQ) {
+        pos += 1u64
+        let v: CompatPpVal = compat_pp_parse_unary(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+        if !v.known { return compat_pp_val_unknown() }
+        return compat_pp_val_of(if v.val == 0i64 { 1i64 } else { 0i64 })
+    }
+    if c == 126u8 {
+        pos += 1u64
+        let v: CompatPpVal = compat_pp_parse_unary(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+        if !v.known { return compat_pp_val_unknown() }
+        return compat_pp_val_of(~v.val)
+    }
+    if c == 43u8 && !compat_pp_match2(raw, pos, end, 43u8, 43u8) {
+        pos += 1u64
+        return compat_pp_parse_unary(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    }
+    if c == 45u8 && !compat_pp_match2(raw, pos, end, 45u8, 45u8) {
+        pos += 1u64
+        let v: CompatPpVal = compat_pp_parse_unary(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+        if !v.known || v.val == std.i64.MIN { return compat_pp_val_unknown() }
+        return compat_pp_val_of(-v.val)
+    }
+    compat_pp_parse_primary(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+}
+
+priv fn compat_pp_checked_add(a: i64, b: i64) -> CompatPpVal {
+    if (b > 0i64 && a > std.i64.MAX - b) || (b < 0i64 && a < std.i64.MIN - b) {
+        compat_pp_val_unknown()
+    } else {
+        compat_pp_val_of(a + b)
+    }
+}
+
+priv fn compat_pp_checked_sub(a: i64, b: i64) -> CompatPpVal {
+    if (b < 0i64 && a > std.i64.MAX + b) || (b > 0i64 && a < std.i64.MIN + b) {
+        compat_pp_val_unknown()
+    } else {
+        compat_pp_val_of(a - b)
+    }
+}
+
+priv fn compat_pp_checked_mul(a: i64, b: i64) -> CompatPpVal {
+    if a == 0i64 || b == 0i64 {
+        return compat_pp_val_of(0i64)
+    }
+    if (a == -1i64 && b == std.i64.MIN) || (b == -1i64 && a == std.i64.MIN) {
+        return compat_pp_val_unknown()
+    }
+    if a > 0i64 {
+        if (b > 0i64 && a > std.i64.MAX / b) || (b < 0i64 && b < std.i64.MIN / a) {
+            return compat_pp_val_unknown()
+        }
+    } else {
+        if (b > 0i64 && a < std.i64.MIN / b) || (b < 0i64 && a < std.i64.MAX / b) {
+            return compat_pp_val_unknown()
+        }
+    }
+    compat_pp_val_of(a * b)
+}
+
+priv fn compat_pp_parse_mul(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_unary(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if pos >= end { break }
+        let c: u8 = raw[pos]
+        if (c == 42u8 || c == 47u8 || c == 37u8) && !compat_pp_match2(raw, pos, end, c, CC_EQ) {
+            pos += 1u64
+            let right: CompatPpVal = compat_pp_parse_unary(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            if !left.known || !right.known {
+                left = compat_pp_val_unknown()
+            } else if c == 42u8 {
+                left = compat_pp_checked_mul(left.val, right.val)
+            } else if right.val == 0i64 || (left.val == std.i64.MIN && right.val == -1i64) {
+                left = compat_pp_val_unknown()
+            } else if c == 47u8 {
+                left = compat_pp_val_of(left.val / right.val)
+            } else {
+                left = compat_pp_val_of(left.val % right.val)
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_add(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_mul(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if pos >= end { break }
+        let c: u8 = raw[pos]
+        if (c == 43u8 || c == 45u8) && !compat_pp_match2(raw, pos, end, c, CC_EQ) {
+            pos += 1u64
+            let right: CompatPpVal = compat_pp_parse_mul(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            if !left.known || !right.known {
+                left = compat_pp_val_unknown()
+            } else if c == 43u8 {
+                left = compat_pp_checked_add(left.val, right.val)
+            } else {
+                left = compat_pp_checked_sub(left.val, right.val)
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_shift(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_add(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if compat_pp_match2(raw, pos, end, 60u8, 60u8) || compat_pp_match2(raw, pos, end, 62u8, 62u8) {
+            let is_shl: bool = raw[pos] == 60u8
+            pos += 2u64
+            let right: CompatPpVal = compat_pp_parse_add(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            if !left.known || !right.known || right.val < 0i64 || right.val >= 63i64 {
+                left = compat_pp_val_unknown()
+            } else if is_shl {
+                left = compat_pp_val_of(left.val << right.val)
+            } else {
+                left = compat_pp_val_of(left.val >> right.val)
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_rel(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_shift(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        let op: u8 = if compat_pp_match2(raw, pos, end, 60u8, CC_EQ) {
+            pos += 2u64
+            1u8
+        } else if compat_pp_match2(raw, pos, end, 62u8, CC_EQ) {
+            pos += 2u64
+            2u8
+        } else if pos < end && raw[pos] == 60u8 && !compat_pp_match2(raw, pos, end, 60u8, 60u8) {
+            pos += 1u64
+            3u8
+        } else if pos < end && raw[pos] == 62u8 && !compat_pp_match2(raw, pos, end, 62u8, 62u8) {
+            pos += 1u64
+            4u8
+        } else {
+            0u8
+        }
+        if op == 0u8 { break }
+        let right: CompatPpVal = compat_pp_parse_shift(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+        if !left.known || !right.known {
+            left = compat_pp_val_unknown()
+        } else {
+            let ok: bool = if op == 1u8 {
+                left.val <= right.val
+            } else if op == 2u8 {
+                left.val >= right.val
+            } else if op == 3u8 {
+                left.val < right.val
+            } else {
+                left.val > right.val
+            }
+            left = compat_pp_val_of(if ok { 1i64 } else { 0i64 })
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_eq(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_rel(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        let op: u8 = if compat_pp_match2(raw, pos, end, CC_EQ, CC_EQ) {
+            pos += 2u64
+            1u8
+        } else if compat_pp_match2(raw, pos, end, 33u8, CC_EQ) {
+            pos += 2u64
+            2u8
+        } else {
+            0u8
+        }
+        if op == 0u8 { break }
+        let right: CompatPpVal = compat_pp_parse_rel(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+        if !left.known || !right.known {
+            left = compat_pp_val_unknown()
+        } else {
+            let ok: bool = if op == 1u8 { left.val == right.val } else { left.val != right.val }
+            left = compat_pp_val_of(if ok { 1i64 } else { 0i64 })
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_band(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_eq(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if pos < end && raw[pos] == 38u8 && !compat_pp_match2(raw, pos, end, 38u8, 38u8) {
+            pos += 1u64
+            let right: CompatPpVal = compat_pp_parse_eq(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            left = if left.known && right.known {
+                compat_pp_val_of(left.val & right.val)
+            } else {
+                compat_pp_val_unknown()
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_bxor(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_band(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if pos < end && raw[pos] == 94u8 {
+            pos += 1u64
+            let right: CompatPpVal = compat_pp_parse_band(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            left = if left.known && right.known {
+                compat_pp_val_of(left.val ^ right.val)
+            } else {
+                compat_pp_val_unknown()
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_bor(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_bxor(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if pos < end && raw[pos] == 124u8 && !compat_pp_match2(raw, pos, end, 124u8, 124u8) {
+            pos += 1u64
+            let right: CompatPpVal = compat_pp_parse_bxor(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            left = if left.known && right.known {
+                compat_pp_val_of(left.val | right.val)
+            } else {
+                compat_pp_val_unknown()
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_and(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_bor(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if compat_pp_match2(raw, pos, end, 38u8, 38u8) {
+            pos += 2u64
+            let right: CompatPpVal = compat_pp_parse_bor(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            if (left.known && left.val == 0i64) || (right.known && right.val == 0i64) {
+                left = compat_pp_val_of(0i64)
+            } else if left.known && right.known {
+                left = compat_pp_val_of(1i64)
+            } else {
+                left = compat_pp_val_unknown()
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn compat_pp_parse_or(
+    raw: [u8],
+    mut pos: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+    depth: u32,
+) -> CompatPpVal {
+    let left: CompatPpVal = compat_pp_parse_and(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+    while true {
+        pos = compat_pp_skip_ws(raw, pos, end)
+        if compat_pp_match2(raw, pos, end, 124u8, 124u8) {
+            pos += 2u64
+            let right: CompatPpVal = compat_pp_parse_and(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, depth + 1u32)
+            if (left.known && left.val != 0i64) || (right.known && right.val != 0i64) {
+                left = compat_pp_val_of(1i64)
+            } else if left.known && right.known {
+                left = compat_pp_val_of(0i64)
+            } else {
+                left = compat_pp_val_unknown()
+            }
+        } else {
+            break
+        }
+    }
+    left
+}
+
+/// Evaluates a constant GLSL preprocessor expression in `raw[start..end]` with Kleene 3-valued
+/// short-circuiting for `&&` and `||`. Returns `unknown` on empty input, trailing tokens, floats,
+/// function-like invocations, overflow, or external/indeterminate macros.
+priv fn compat_eval_pp_expr(
+    raw: [u8],
+    start: u64,
+    end: u64,
+    target_version: u16,
+    defined_macros: Map<str, CompatPpMacro>,
+    allow_undef_zero: bool,
+) -> CompatPpVal {
+    let pos: u64 = compat_pp_skip_ws(raw, start, end)
+    if pos >= end {
+        return compat_pp_val_unknown()
+    }
+    let v: CompatPpVal = compat_pp_parse_or(raw, mut pos, end, target_version, defined_macros, allow_undef_zero, 0u32)
+    let tail: u64 = compat_pp_skip_ws(raw, pos, end)
+    if tail < end {
+        compat_pp_val_unknown()
+    } else {
+        v
+    }
+}
+
+priv fn compat_pp_val_to_tri(v: CompatPpVal) -> u8 {
+    if !v.known {
+        PP_TRI_UNKNOWN
+    } else if v.val != 0i64 {
+        PP_TRI_TRUE
+    } else {
+        PP_TRI_FALSE
     }
 }
 
@@ -2023,7 +3030,7 @@ priv fn compat_emit_if_expr(
     expr_start: u64,
     end_nl: u64,
     flatten_splice: bool,
-    defined_macros: Map<str, u8>,
+    defined_macros: Map<str, CompatPpMacro>,
     mut out: std.bytes.Bytes,
 ) {
     let p: u64 = expr_start
@@ -2115,28 +3122,24 @@ priv fn compat_process_directive(
         return compat_process_define(raw, line_start, de, n, mut st)
     }
 
+    let is_if: bool = compat_bytes_eq(dir, "if")
+    let is_ifdef: bool = compat_bytes_eq(dir, "ifdef")
+    let is_ifndef: bool = compat_bytes_eq(dir, "ifndef")
+    let is_elif: bool = compat_bytes_eq(dir, "elif")
+    let is_else: bool = compat_bytes_eq(dir, "else")
+    let is_endif: bool = compat_bytes_eq(dir, "endif")
+
     // Track conditional nesting so declarations injected after leading `#extension`
     // blocks never land inside an active `#if` branch.
-    if compat_bytes_eq(dir, "if")
-        || compat_bytes_eq(dir, "ifdef")
-        || compat_bytes_eq(dir, "ifndef")
-    {
+    if is_if || is_ifdef || is_ifndef {
         if st.pp_depth == 0u32 {
             st.top_if_has_ext = false
             st.top_if_has_code = false
         }
         st.pp_depth += 1u32
-    } else if compat_bytes_eq(dir, "endif") {
+    } else if is_endif {
         if st.pp_depth > 0u32 {
             st.pp_depth -= 1u32
-        }
-    }
-
-    if st.target_version < 430u16 && st.pp_depth == 0u32 && compat_bytes_eq(dir, "undef") {
-        let us: u64 = skip_hspace(raw, de, ce)
-        let ue: u64 = scan_ident_end(raw, us, ce)
-        if ue > us {
-            st.defined_macros.insert(std.text.from_utf8_lossy(raw[us..ue]), 0u8)
         }
     }
 
@@ -2150,9 +3153,73 @@ priv fn compat_process_directive(
         end_nl = compat_after_newline(raw, end_ce, n)
     }
     let flatten_splice: bool = st.target_version < 420u16
-    if st.target_version < 430u16 && (compat_bytes_eq(dir, "if") || compat_bytes_eq(dir, "elif")) {
-        compat_push_spliced_slice(raw, line_start, de, flatten_splice, mut st.body)
-        compat_emit_if_expr(raw, de, end_nl, flatten_splice, st.defined_macros, mut st.body)
+    if st.target_version < 430u16 {
+        if compat_bytes_eq(dir, "undef") {
+            let us: u64 = skip_hspace(raw, de, end_ce)
+            let ue: u64 = scan_ident_end(raw, us, end_ce)
+            if ue > us {
+                compat_pp_set_macro(mut st, std.text.from_utf8_lossy(raw[us..ue]), compat_pp_macro_undef())
+            }
+            compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+        } else if is_if {
+            let parent: u8 = compat_pp_current_state(st)
+            if parent != PP_BRANCH_INACTIVE {
+                compat_push_spliced_slice(raw, line_start, de, flatten_splice, mut st.body)
+                compat_emit_if_expr(raw, de, end_nl, flatten_splice, st.defined_macros, mut st.body)
+                let tri: u8 = compat_pp_val_to_tri(
+                    compat_eval_pp_expr(raw, de, end_ce, st.target_version, st.defined_macros, true),
+                )
+                compat_pp_push_cond(mut st, parent, tri)
+            } else {
+                compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+                compat_pp_push_cond(mut st, parent, PP_TRI_FALSE)
+            }
+        } else if is_elif {
+            if compat_pp_pre_elif(mut st) {
+                compat_push_spliced_slice(raw, line_start, de, flatten_splice, mut st.body)
+                compat_emit_if_expr(raw, de, end_nl, flatten_splice, st.defined_macros, mut st.body)
+                let tri: u8 = compat_pp_val_to_tri(
+                    compat_eval_pp_expr(raw, de, end_ce, st.target_version, st.defined_macros, true),
+                )
+                compat_pp_post_elif(mut st, tri)
+            } else {
+                compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+            }
+        } else if is_ifdef || is_ifndef {
+            let parent: u8 = compat_pp_current_state(st)
+            if parent != PP_BRANCH_INACTIVE {
+                let us: u64 = compat_pp_skip_ws(raw, de, end_ce)
+                let ue: u64 = scan_ident_end(raw, us, end_ce)
+                let tri: u8 = if ue > us {
+                    let dt: u8 = compat_pp_eval_defined(raw[us..ue], st.defined_macros)
+                    if is_ifndef {
+                        if dt == PP_TRI_TRUE {
+                            PP_TRI_FALSE
+                        } else if dt == PP_TRI_FALSE {
+                            PP_TRI_TRUE
+                        } else {
+                            PP_TRI_UNKNOWN
+                        }
+                    } else {
+                        dt
+                    }
+                } else {
+                    PP_TRI_UNKNOWN
+                }
+                compat_pp_push_cond(mut st, parent, tri)
+            } else {
+                compat_pp_push_cond(mut st, parent, PP_TRI_FALSE)
+            }
+            compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+        } else if is_else {
+            compat_pp_on_else(mut st)
+            compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+        } else if is_endif {
+            compat_pp_on_endif(mut st)
+            compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+        } else {
+            compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+        }
     } else {
         compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
     }
@@ -5283,7 +6350,9 @@ pub fn upgrade_to_core_with_pbr(
         warned_nonconst_frag: false,
         body: std.bytes.Bytes.with_capacity(raw.len() + 64u64),
         bindings: Vec.new<(str, u32)>(),
-        defined_macros: Map.new<str, u8>(),
+        defined_macros: Map.new<str, CompatPpMacro>(),
+        pp_stack: Vec.new<CompatPpFrame>(),
+        pp_overflow_depth: 0u32,
         warnings: move warnings,
     }
 

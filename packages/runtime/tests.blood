@@ -17455,3 +17455,153 @@ test "v275_rt_terrain_pending_queue_8000_unique_zero_drops_dedup_and_headroom" {
     assert gl_api.mock_gl_is_clean(mock)
 }
 
+test "v276_rt_terrain_ingest_backpressure_and_slow_frame_log" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let cap: u64 = 131_072u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ring_addr)
+            defer RtC.mrt_free(f_addr)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+
+            let pack: Vec<u8> = v123_build_mmdl2_cube_pack(4u32, 1u32, 0u32)
+            let p_pack: u64 = RtC.mrt_alloc_zero(pack.len())
+            defer RtC.mrt_free(p_pack)
+            sys.SysC.msys_mem_write(p_pack, pack.view_of())
+            let crc_pack: u32 = std.hash.crc32(pack.view_of())
+            let pack_cfg: str = "${p_pack}:${pack.len()}:${crc_pack}"
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            v250_set_terrain_draw_hook(true)
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
+
+            // 1. Full headroom caps per-hook terrain ingest batch at 256.
+            assert rt_terrain_ingest_batch_budget() == 256u32
+            let ah: u64 = rt_gl_aux_ensure_slot()
+
+            // 2. Partial headroom clamps to headroom - 512 reserve; <= 512 skips draining (0).
+            let aux0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let target_fill: u64 = RT_TERRAIN_PENDING_MAX_OPS - 600u64
+            let fi: u64 = 0u64
+            while fi < target_fill {
+                aux0.pending_terrain_ops.push(rt_pending_terrain_op_empty())
+                fi += 1u64
+            }
+            std.hot.box_put<RtGlAux>(ah, move aux0)
+            assert rt_gl_aux_terrain_pending_headroom() == 600u32
+            assert rt_terrain_ingest_batch_budget() == 88u32
+
+            let aux1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let ei: u64 = 0u64
+            while ei < 88u64 {
+                aux1.pending_terrain_ops.push(rt_pending_terrain_op_empty())
+                ei += 1u64
+            }
+            std.hot.box_put<RtGlAux>(ah, move aux1)
+            assert rt_gl_aux_terrain_pending_headroom() == 512u32
+            assert rt_terrain_ingest_batch_budget() == 0u32
+
+            // Ring tail stays untouched when headroom <= 512 on HOOK_SERVER_TICK.
+            let rec: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 0i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, rec.view_of())
+            let tail_before: u64 = sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL)
+            assert rt_dispatch(f_addr, wire.HOOK_SERVER_TICK) == 0u32
+            assert sys.SysC.msys_atomic_load_u64_acq(ring_addr + wire.RING_OFF_TAIL) == tail_before
+
+            // Clear queued ops and verify HOOK_SERVER_TICK drains at most 256 per hook.
+            let aux2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            aux2.pending_terrain_ops.clear()
+            aux2.pending_terrain_bytes = 0u64
+            std.hot.box_put<RtGlAux>(ah, move aux2)
+            assert rt_terrain_ingest_batch_budget() == 256u32
+            let pi: i32 = 1i32
+            while pi < 300i32 {
+                let urec: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, 0i32, pi, 0i32, 0i32)
+                assert test_push_ingest_rec(ring_addr, urec.view_of())
+                pi += 1i32
+            }
+            assert rt_dispatch(f_addr, wire.HOOK_SERVER_TICK) == 0u32
+            assert rt_terrain_pending_count() == 256u64
+            assert rt_dispatch(f_addr, wire.HOOK_SERVER_TICK) == 0u32
+            assert rt_terrain_pending_count() == 300u64
+
+            // 3. Runtime flag bits coexist with slow-frame telemetry in SLOT_RUNTIME_FLAGS.
+            rt_reset_runtime_flags()
+            assert !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN)
+            rt_set_runtime_flag(RT_FLAG_GBUFFER_BEGUN, true)
+            assert rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN)
+            rt_reset_gbuffer_frame_flags()
+            assert !rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN)
+
+            // 4. Slow-frame log: gated on gl_ready && frame_idx > 1, > 50 ms, 250 ms cooldown, max 40/session.
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            defer std.hot.box_put<RuntimeCore>(ch, move core)
+            let base_logs: u64 = core.agent.logs.len()
+            let t: u64 = 1_000_000_000u64
+            core.gl_ready = false
+            rt_slow_frame_on_begin(mut core, t, 1u64)
+            t += 100_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 2u64)
+            assert core.agent.logs.len() == base_logs
+
+            core.gl_ready = true
+            t += 100_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 1u64)
+            assert core.agent.logs.len() == base_logs
+
+            // Fast frame (40 ms) does not log and resets accumulators.
+            rt_slow_frame_record_hook(wire.HOOK_FRAME_BEGIN, 9_000_000u64, 3_000_000u64, 5_000_000u64)
+            t += 40_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 2u64)
+            assert core.agent.logs.len() == base_logs
+
+            // Slow frame (75 ms) logs breakdown.
+            rt_slow_frame_record_hook(wire.HOOK_FRAME_BEGIN, 9_000_000u64, 3_000_000u64, 5_000_000u64)
+            rt_slow_frame_record_hook(wire.HOOK_HUD_2D, 4_000_000u64, 0u64, 0u64)
+            rt_slow_frame_record_hook(wire.HOOK_CLIENT_TICK, 2_000_000u64, 0u64, 0u64)
+            rt_slow_frame_add_dyn(1_000_000u64)
+            t += 75_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 3u64)
+            assert core.agent.logs.len() == base_logs + 1u64
+            assert core.agent.logs[base_logs].level == 1u8
+            assert core.agent.logs[base_logs].msg
+                == "[Marrow] slow_frame frame=3 total_ms=75 ring_ms=3 rebuild_ms=5 hud_ms=4 tick_ms=2 dyn_ms=1 pending=300 fb_ms=9"
+
+            // Cooldown suppresses a slow frame 100 ms later; 300 ms later emits again.
+            t += 100_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 4u64)
+            assert core.agent.logs.len() == base_logs + 1u64
+            t += 300_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 5u64)
+            assert core.agent.logs.len() == base_logs + 2u64
+
+            // Cap strictly at 40 slow-frame logs per session.
+            let si: u64 = 0u64
+            while si < 60u64 {
+                t += 300_000_000u64
+                rt_slow_frame_on_begin(mut core, t, 10u64 + si)
+                si += 1u64
+            }
+            assert core.agent.logs.len() == base_logs + 40u64
+
+            // Resetting runtime flags clears the per-session counter.
+            rt_reset_runtime_flags()
+            t += 300_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 80u64)
+            t += 80_000_000u64
+            rt_slow_frame_on_begin(mut core, t, 81u64)
+            assert core.agent.logs.len() == base_logs + 41u64
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
