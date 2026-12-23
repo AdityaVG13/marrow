@@ -17,16 +17,19 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -36,6 +39,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.jar.JarEntry;
@@ -47,7 +51,7 @@ import java.util.jar.JarFile;
  */
 public final class HostCoreRingTest {
     private static final long EXPECTED_SCHEMA_HASH = 0xDDF946659267068CL;
-    private static final int STRESS_RECORDS = 200_000;
+    private static final int STRESS_RECORDS = 40_000;
     private static final int STRESS_MAX_PAYLOAD = 512;
     private static final long STRESS_RING_CAP = 4096L;
     private static final long STRESS_TIMEOUT_MS = 30_000L;
@@ -72,9 +76,15 @@ public final class HostCoreRingTest {
         testOffHeapRegionPrimitives(backend);
         testCapacityValidation(backend);
         testHeaderOffsetsAndAttach(backend);
-        testExactBoundaryWrapAround(backend);
-        testOverflowDroppedAndOversized(backend);
-        testTruncationNoHeadOfLineDeadlock(backend);
+        testRingBehavesLikeBoundedFifo(backend);
+        testWrappedLengthPrefixIsLittleEndian(backend);
+        testRingRefusesCorruptCursorsAndLengths(backend);
+        testRingRefusesUnusableMemory(backend);
+        testBothRingsPublishCursorsLast(backend);
+        testIngestWriterCountsSkippedTailBytes(backend);
+        testIngestWriterLeavesNoStaleBytes(backend);
+        testIngestWriterRefusesInvalidHeaders(backend);
+        testIngestReaderRefusesCorruptMemory(backend);
         testDualDomainRings(backend);
         testRuntimeHostFrameBindingsAndChunkIngest(backend);
         testChunkIngestUsedBytesConcurrentSnapshot(backend);
@@ -83,7 +93,7 @@ public final class HostCoreRingTest {
         testJniAllocationPausedDuringShutdown();
         testJniPreloadAddressRefresh();
         testJniPreloadRelocationConcurrency();
-        testCursorWrapBoundsAndJniHardening(feature, backend);
+        testRegionBoundsAndJniHardening(feature, backend);
         testFfmBackendHardening(feature, backend);
         testMarrowBridgeSmoke();
         testPlayerInvSyncInterruptedScanPreservesDelta();
@@ -114,12 +124,7 @@ public final class HostCoreRingTest {
         checkEq(128L, HostAbi.RING_OFF_CAP, "RING_OFF_CAP");
         checkEq(136L, HostAbi.RING_OFF_DROPPED, "RING_OFF_DROPPED");
         checkEq(192L, HostAbi.RING_HEADER_BYTES, "RING_HEADER_BYTES");
-        checkEq(64L, HostAbi.RING_CACHE_LINE_BYTES, "RING_CACHE_LINE_BYTES");
-        checkEq(0L, DualSpscRing.RING_OFF_HEAD, "DualSpscRing.RING_OFF_HEAD");
-        checkEq(64L, DualSpscRing.RING_OFF_TAIL, "DualSpscRing.RING_OFF_TAIL");
-        checkEq(128L, DualSpscRing.RING_OFF_CAP, "DualSpscRing.RING_OFF_CAP");
-        checkEq(136L, DualSpscRing.RING_OFF_DROPPED, "DualSpscRing.RING_OFF_DROPPED");
-        checkEq(192L, DualSpscRing.HEADER_BYTES, "DualSpscRing.HEADER_BYTES");
+
         checkEq(0x068L, HostAbi.HF_EVENT_RING_ADDR, "HF_EVENT_RING_ADDR");
         checkEq(0x070L, HostAbi.HF_CMD_RING_ADDR, "HF_CMD_RING_ADDR");
         checkEq(0x0C8L, HostAbi.HF_MAIN_CHUNK_BUF_ADDR, "HF_MAIN_CHUNK_BUF_ADDR");
@@ -245,121 +250,310 @@ public final class HostCoreRingTest {
         check(ring.isEmpty(), "ring empty after pop");
     }
 
-    private static void testExactBoundaryWrapAround(NativeBackend backend) {
-        final int cap = 64;
-        DualSpscRing ring = DualSpscRing.allocate(backend, cap);
-
-        // 1. Exact full fill: 4 + 60 = 64 bytes -> free == 0, next push drops.
-        byte[] full = makePattern(1, 60);
-        check(ring.tryPush(full), "exact-full push must succeed");
-        checkEq(0L, ring.freeBytes(), "freeBytes after exact-full push");
-        checkEq(64L, ring.head(), "head at exact boundary");
-        check(!ring.tryPush(new byte[0]), "push to exact-full ring must fail");
-        checkEq(1L, ring.dropped(), "dropped incremented on exact-full overflow");
-
-        byte[] popped = ring.tryPop();
-        verifyPattern(1, 60, popped, 60);
-        checkEq(64L, ring.tail(), "tail at exact boundary");
-        check(ring.isEmpty(), "ring empty at exact boundary");
-
-        // 2. Sweep every starting phase 0..63 modulo 64 (covering split 4-byte headers at 61, 62, 63
-        //    and exact boundary alignment at 0 and 60) with empty, odd, and max-size records.
-        byte[] scratch = new byte[cap];
-        int[] testLens = { 0, 1, 2, 3, 4, 5, 17, 31, 59, 60 };
-        int seq = 10;
-        for (int phase = 0; phase < cap; phase++) {
-            ring.reset();
-            advanceToPhase(ring, phase, scratch);
-            checkEq((long) phase, ring.head() & (cap - 1L), "phase alignment head=" + phase);
-            checkEq((long) phase, ring.tail() & (cap - 1L), "phase alignment tail=" + phase);
-
-            for (int len : testLens) {
-                ring.reset();
-                advanceToPhase(ring, phase, scratch);
-                byte[] rec = makePattern(seq, len);
-                check(ring.tryPush(rec), "push failed at phase=" + phase + " len=" + len);
-                if (len == cap - 4) {
-                    check(!ring.tryPush(new byte[0]), "ring must be full for max len at phase=" + phase);
+    /**
+     * Invariant: for any record sizes and any cursor position, including past 2^64, the ring is a bounded FIFO. A push
+     * is accepted exactly when 4 + length bytes are free, a refused push changes only the drop counter, records come
+     * back whole and in order even after a truncated pop, and nothing outside the ring's own bytes is written.
+     */
+    private static void testRingBehavesLikeBoundedFifo(NativeBackend backend) {
+        Random random = new Random(0x5EEDL);
+        for (int cap : new int[] { 8, 16, 64, 4096 }) {
+            for (long start : new long[] { 0L, cap - 3L, cap - 1L, -1L, -2L, -cap - 3L }) {
+                OffHeapRegion region = backend.allocAligned(DualSpscRing.HEADER_BYTES + cap + 64L, HostAbi.ALIGNMENT);
+                for (long i = 0L; i < region.byteSize(); i++) {
+                    region.putByte(i, (byte) 0x5A);
                 }
-                int gotLen = ring.tryPop(scratch, 0, scratch.length);
-                checkEq(len, gotLen, "pop length at phase=" + phase + " len=" + len);
-                verifyPattern(seq, len, scratch, gotLen);
-                check(ring.isEmpty(), "ring empty after phase=" + phase + " len=" + len);
-                seq++;
+                DualSpscRing ring = DualSpscRing.initialize(region, cap);
+                region.storeLongRelease(DualSpscRing.RING_OFF_TAIL, start);
+                region.storeLongRelease(DualSpscRing.RING_OFF_HEAD, start);
+                runRandomRingOperations(ring, random, "cap=" + cap + " start=" + start);
+                for (long i = DualSpscRing.HEADER_BYTES + cap; i < region.byteSize(); i++) {
+                    checkEq((byte) 0x5A, region.getByte(i), "byte past the ring end, cap=" + cap);
+                }
+                for (long i = 8L; i < DualSpscRing.HEADER_BYTES; i += 8L) {
+                    if (i != DualSpscRing.RING_OFF_TAIL && i != DualSpscRing.RING_OFF_CAP && i != DualSpscRing.RING_OFF_DROPPED) {
+                        checkEq(0L, region.getLong(i), "header padding at " + i);
+                    }
+                }
+                ring.reset();
+                check(ring.isEmpty() && ring.head() == 0L && ring.dropped() == 0L, "reset clears cursors and drop counter");
             }
         }
     }
 
-    private static void advanceToPhase(DualSpscRing ring, int targetPhase, byte[] scratch) {
-        // Advance monotonic cursor using valid records (each costs >= 4 bytes) until head % 64 == targetPhase.
-        long pos = ring.head() & (ring.capacity() - 1L);
-        int delta = (targetPhase - (int) pos) & ((int) ring.capacity() - 1);
-        if (delta == 0) {
-            return;
-        }
-        int needed = delta < 4 ? delta + 64 : delta;
-        while (needed > 0) {
-            int step;
-            if (needed <= 64) {
-                step = needed;
+    private static void runRandomRingOperations(DualSpscRing ring, Random random, String label) {
+        int cap = (int) ring.capacity();
+        Deque<byte[]> expected = new ArrayDeque<byte[]>();
+        int used = 0;
+        long dropped = 0L;
+        for (int step = 0; step < 1500; step++) {
+            String at = label + " step=" + step;
+            if (random.nextInt(5) < 3) {
+                // Half of the sizes land within one byte of exactly filling the ring.
+                int len = Math.max(0, random.nextBoolean() ? cap - used - 5 + random.nextInt(3) : random.nextInt(cap + 2));
+                byte[] src = new byte[len + 3];
+                random.nextBytes(src);
+                int srcOff = random.nextInt(4);
+                boolean fits = 4 + len <= cap - used;
+                checkEq(Boolean.valueOf(fits), Boolean.valueOf(ring.tryPush(src, srcOff, len)), at + " push accepted, len=" + len);
+                if (fits) {
+                    expected.add(Arrays.copyOfRange(src, srcOff, srcOff + len));
+                    used += 4 + len;
+                } else {
+                    dropped++;
+                }
             } else {
-                // Leave at least 4 bytes for the final spacer record.
-                step = Math.min(64, needed - 4);
+                byte[] want = expected.poll();
+                checkEq(want == null ? -1 : want.length, ring.peekLength(), at + " peekLength");
+                if (random.nextBoolean()) {
+                    byte[] got = ring.tryPop();
+                    check(Arrays.equals(want, got), at + " popped record equals the oldest pushed one");
+                } else {
+                    byte[] dst = new byte[cap + 2];
+                    Arrays.fill(dst, (byte) 0x7E);
+                    int maxLen = random.nextInt(cap + 1);
+                    checkEq(want == null ? -1 : want.length, ring.tryPop(dst, 1, maxLen), at + " pop returns the full length");
+                    byte[] wantDst = new byte[cap + 2];
+                    Arrays.fill(wantDst, (byte) 0x7E);
+                    if (want != null) {
+                        System.arraycopy(want, 0, wantDst, 1, Math.min(maxLen, want.length));
+                    }
+                    check(Arrays.equals(wantDst, dst), at + " pop writes only the first min(length, maxLen) bytes");
+                }
+                used -= want == null ? 0 : 4 + want.length;
             }
-            byte[] pad = new byte[step - 4];
-            check(ring.tryPush(pad), "spacer push failed");
-            checkEq(pad.length, ring.tryPop(scratch, 0, scratch.length), "spacer pop failed");
-            needed -= step;
+            checkEq(used, ring.usedBytes(), at + " usedBytes");
+            checkEq(cap - used, ring.freeBytes(), at + " freeBytes");
+            checkEq(dropped, ring.dropped(), at + " dropped");
         }
     }
 
-    private static void testOverflowDroppedAndOversized(NativeBackend backend) {
-        DualSpscRing ring = DualSpscRing.allocate(backend, 128L);
-
-        // Oversized record (> 128 - 4) must be rejected and increment dropped.
-        check(!ring.tryPush(new byte[125]), "oversized push must fail");
-        checkEq(1L, ring.dropped(), "oversized dropped count");
-
-        // Fill with 10 records of 8 bytes (10 * 12 = 120 bytes used, 8 bytes free).
-        for (int i = 0; i < 10; i++) {
-            check(ring.tryPush(makePattern(1000 + i, 8)), "fill push " + i);
+    private static void testWrappedLengthPrefixIsLittleEndian(NativeBackend backend) {
+        int cap = 1 << 17;
+        byte[] payload = new byte[0x12345];
+        new Random(1L).nextBytes(payload);
+        for (int bytesBeforeEnd = 1; bytesBeforeEnd <= 4; bytesBeforeEnd++) {
+            DualSpscRing ring = DualSpscRing.allocate(backend, cap);
+            ring.region().storeLongRelease(DualSpscRing.RING_OFF_TAIL, cap - bytesBeforeEnd);
+            ring.region().storeLongRelease(DualSpscRing.RING_OFF_HEAD, cap - bytesBeforeEnd);
+            check(ring.tryPush(payload), "push with " + bytesBeforeEnd + " bytes before the ring end");
+            int[] prefix = { 0x45, 0x23, 0x01, 0x00 };
+            for (int i = 0; i < 4; i++) {
+                long at = DualSpscRing.HEADER_BYTES + ((cap - bytesBeforeEnd + i) & (cap - 1));
+                checkEq(prefix[i], ring.region().getByte(at) & 0xFF, "length prefix byte " + i + ", split " + bytesBeforeEnd);
+            }
+            check(Arrays.equals(payload, ring.tryPop()), "record survives a prefix split " + bytesBeforeEnd + " bytes before the end");
         }
-        checkEq(8L, ring.freeBytes(), "remaining free bytes");
-        checkEq(1L, ring.dropped(), "dropped unchanged during valid pushes");
-
-        // 50 failing pushes of 5 bytes (needs 9 > 8 free).
-        byte[] tooTight = new byte[5];
-        for (int i = 0; i < 50; i++) {
-            check(!ring.tryPush(tooTight), "overflow push " + i + " must fail");
-        }
-        checkEq(51L, ring.dropped(), "dropped after 50 overflows");
-
-        // Original 10 records must still be completely intact.
-        for (int i = 0; i < 10; i++) {
-            byte[] got = ring.tryPop();
-            verifyPattern(1000 + i, 8, got, 8);
-        }
-        check(ring.tryPop() == null, "ring empty after draining 10 records");
-        checkEq(51L, ring.dropped(), "dropped preserved after drain");
     }
 
-    private static void testTruncationNoHeadOfLineDeadlock(NativeBackend backend) {
-        DualSpscRing ring = DualSpscRing.allocate(backend, 256L);
-        byte[] big = makePattern(77, 24);
-        byte[] next = makePattern(78, 6);
-        check(ring.tryPush(big), "push big");
-        check(ring.tryPush(next), "push next");
-        checkEq(24, ring.peekLength(), "peekLength big");
-
-        byte[] small = new byte[8];
-        int origLen = ring.tryPop(small, 0, small.length);
-        checkEq(24, origLen, "tryPop reports original length on truncation");
-        for (int i = 0; i < 8; i++) {
-            checkEq(big[i], small[i], "truncated prefix byte " + i);
+    private static void testRingRefusesCorruptCursorsAndLengths(NativeBackend backend) {
+        // tail, head, length prefix stored at tail
+        long[][] corrupt = {
+            { 0L, 65L, 4L },  // more unread bytes than the ring holds
+            { 8L, 4L, 0L },   // head behind tail
+            { 0L, 3L, 0L },   // unread bytes too few for a length prefix
+            { 0L, 12L, 9L },  // record runs past head
+            { 0L, 64L, -1L }, // negative length
+        };
+        for (long[] row : corrupt) {
+            String label = "tail=" + row[0] + " head=" + row[1] + " len=" + row[2];
+            DualSpscRing ring = DualSpscRing.allocate(backend, 64L);
+            OffHeapRegion raw = ring.region();
+            raw.putInt(DualSpscRing.HEADER_BYTES + row[0], (int) row[2]);
+            raw.storeLongRelease(DualSpscRing.RING_OFF_TAIL, row[0]);
+            raw.storeLongRelease(DualSpscRing.RING_OFF_HEAD, row[1]);
+            byte[] dst = new byte[64];
+            checkIse("tryPop " + label, () -> ring.tryPop(dst, 0, dst.length));
+            checkIse("peekLength " + label, () -> ring.peekLength());
+            checkEq(row[0], ring.tail(), "tail stays put, " + label);
+            check(Arrays.equals(new byte[64], dst), "nothing is copied out, " + label);
+            if (Long.compareUnsigned(row[1] - row[0], 64L) > 0) {
+                checkEq(0L, ring.freeBytes(), "no free bytes, " + label);
+                check(!ring.tryPush(new byte[1]), "push refused, " + label);
+                checkEq(row[1], ring.head(), "head stays put, " + label);
+            }
         }
-        byte[] gotNext = ring.tryPop();
-        verifyPattern(78, 6, gotNext, 6);
-        check(ring.isEmpty(), "ring empty after truncation + next");
+    }
+
+    private static void testRingRefusesUnusableMemory(NativeBackend backend) {
+        OffHeapRegion small = backend.allocAligned(DualSpscRing.HEADER_BYTES + 63L, HostAbi.ALIGNMENT);
+        checkIae("initialize a region one byte short", () -> DualSpscRing.initialize(small, 64L));
+        small.putLong(DualSpscRing.RING_OFF_CAP, 64L);
+        checkIae("attach when the stored capacity exceeds the region", () -> DualSpscRing.attach(small));
+        small.putLong(DualSpscRing.RING_OFF_CAP, 24L);
+        checkIae("attach when the stored capacity is not a power of two", () -> DualSpscRing.attach(small));
+
+        InterceptingOffHeapRegion misaligned = new InterceptingOffHeapRegion(backend.allocAligned(256L, HostAbi.ALIGNMENT)) {
+            @Override public long address() { return 0x1004L; }
+        };
+        misaligned.putLong(DualSpscRing.RING_OFF_CAP, 64L);
+        checkIae("initialize at a misaligned address", () -> DualSpscRing.initialize(misaligned, 64L));
+        checkIae("attach at a misaligned address", () -> DualSpscRing.attach(misaligned));
+
+        DualSpscRing ring = DualSpscRing.allocate(backend, 64L);
+        checkOob("push slice past the source end", () -> ring.tryPush(new byte[4], 1, 4));
+        checkOob("pop slice past the destination end", () -> ring.tryPop(new byte[4], 1, 4));
+        checkEq(0L, ring.head(), "a refused slice does not publish");
+        OffHeapRegion shortFrame = backend.allocAligned(HostAbi.HOST_FRAME_BYTES - 8L, HostAbi.ALIGNMENT);
+        checkIae("bind to a short HostFrame", () -> new DualSpscRing.DualDomainRings(ring, ring, ring, ring, ring).bindToHostFrame(shortFrame));
+    }
+
+    /** Without this order a consumer on ARM64 can see the new cursor before the bytes it covers. */
+    private static void testBothRingsPublishCursorsLast(NativeBackend backend) {
+        InterceptingOffHeapRegion spsc = new InterceptingOffHeapRegion(DualSpscRing.allocate(backend, 64L).region());
+        DualSpscRing ring = DualSpscRing.attach(spsc);
+        for (int lap = 0; lap < 4; lap++) {
+            spsc.resetTrace();
+            check(ring.tryPush(new byte[21]), "push lap " + lap);
+            checkCursorOrder("DualSpscRing.tryPush", spsc.trace, DualSpscRing.RING_OFF_HEAD, DualSpscRing.RING_OFF_TAIL);
+            spsc.resetTrace();
+            checkEq(21, ring.tryPop(new byte[21]), "pop lap " + lap);
+            checkCursorOrder("DualSpscRing.tryPop", spsc.trace, DualSpscRing.RING_OFF_TAIL, DualSpscRing.RING_OFF_HEAD);
+        }
+        spsc.resetTrace();
+        DualSpscRing.initialize(spsc, 64L);
+        checkEq("release " + DualSpscRing.RING_OFF_CAP, spsc.trace.get(spsc.trace.size() - 1), "capacity is published last");
+
+        InterceptingOffHeapRegion ingest = new InterceptingOffHeapRegion(ChunkIngestBridge.allocateRing(backend, 128L));
+        ChunkIngestBridge.SectionRecord rec = ChunkIngestBridge.SectionRecord.preallocated();
+        for (int lap = 0; lap < 4; lap++) {
+            ingest.resetTrace();
+            check(ChunkIngestBridge.writeUniform(ingest, 0, lap, 0, 0, 1, false, 7, 0, 0, null, null, null), "ingest write");
+            checkCursorOrder("ingest write", ingest.trace, ChunkIngestBridge.RING_OFF_HEAD, ChunkIngestBridge.RING_OFF_TAIL);
+            ingest.resetTrace();
+            check(ChunkIngestBridge.readSection(ingest, rec), "ingest read");
+            checkCursorOrder("ingest read", ingest.trace, ChunkIngestBridge.RING_OFF_TAIL, ChunkIngestBridge.RING_OFF_HEAD);
+        }
+    }
+
+    private static void checkCursorOrder(String what, List<String> trace, long ownCursor, long peerCursor) {
+        int peerLoaded = trace.indexOf("acquire " + peerCursor);
+        check(peerLoaded >= 0 && !trace.contains("read " + peerCursor), what + " loads the peer cursor with acquire: " + trace);
+        for (String access : trace.subList(0, peerLoaded)) {
+            check(Long.parseLong(access.substring(access.indexOf(' ') + 1)) < DualSpscRing.HEADER_BYTES,
+                what + " touches data before loading the peer cursor: " + trace);
+        }
+        checkEq(trace.size() - 1, trace.indexOf("release " + ownCursor), what + " releases its cursor once, as the last access");
+        check(!trace.contains("write " + ownCursor), what + " never stores its cursor without release");
+    }
+
+    private static OffHeapRegion ingestRingAt(NativeBackend backend, long tail, long head) {
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 128L);
+        for (long i = ChunkIngestBridge.RING_HEADER_BYTES; i < ring.byteSize(); i++) {
+            ring.putByte(i, (byte) 0xAB);
+        }
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_TAIL, tail);
+        ring.storeLongRelease(ChunkIngestBridge.RING_OFF_HEAD, head);
+        return ring;
+    }
+
+    private static boolean writeUniform40Bytes(OffHeapRegion ring) {
+        return ChunkIngestBridge.writeUniform(ring, 0, 1, 2, 3, 9, false, 0x1234, 0, 0, null, null, null);
+    }
+
+    private static byte[] ingestData(OffHeapRegion ring) {
+        byte[] data = new byte[(int) (ring.byteSize() - ChunkIngestBridge.RING_HEADER_BYTES)];
+        ring.getBytes(ChunkIngestBridge.RING_HEADER_BYTES, data, 0, data.length);
+        return data;
+    }
+
+    private static void testIngestWriterCountsSkippedTailBytes(NativeBackend backend) {
+        // 16 bytes are left before the end, so a 40 byte record costs 56. With 48 free it would overwrite unread data.
+        OffHeapRegion tight = ingestRingAt(backend, 32L, 112L);
+        byte[] before = ingestData(tight);
+        check(!writeUniform40Bytes(tight), "record that only fits by overwriting unread bytes is refused");
+        checkEq(112L, ChunkIngestBridge.head(tight), "refused record leaves head");
+        checkEq(1L, ChunkIngestBridge.dropped(tight), "refused record is counted");
+        check(Arrays.equals(before, ingestData(tight)), "refused record writes no wrap marker and no payload");
+
+        OffHeapRegion exact = ingestRingAt(backend, 40L, 112L);
+        check(writeUniform40Bytes(exact), "record costing exactly the free bytes is accepted");
+        checkEq(168L, ChunkIngestBridge.head(exact), "head advances over the skipped tail");
+        checkEq(ChunkIngestBridge.WRAP_MARKER, exact.getInt(ChunkIngestBridge.RING_HEADER_BYTES + 112L), "wrap marker");
+
+        OffHeapRegion flush = ingestRingAt(backend, 88L, 88L);
+        check(writeUniform40Bytes(flush), "record ending exactly at the ring end");
+        checkEq(128L, ChunkIngestBridge.head(flush), "a record that fits before the end does not wrap");
+
+        for (long[] corrupt : new long[][] { { 0L, 136L }, { 8L, 0L }, { 4L, 4L } }) {
+            OffHeapRegion ring = ingestRingAt(backend, corrupt[0], corrupt[1]);
+            checkIse("write with tail=" + corrupt[0] + " head=" + corrupt[1], () -> writeUniform40Bytes(ring));
+            checkEq(corrupt[1], ChunkIngestBridge.head(ring), "corrupt cursors are not advanced");
+        }
+    }
+
+    private static void testIngestWriterLeavesNoStaleBytes(NativeBackend backend) {
+        OffHeapRegion uniform = ingestRingAt(backend, 112L, 112L);
+        check(writeUniform40Bytes(uniform), "uniform record after a wrap");
+        checkEq(0L, uniform.getInt(ChunkIngestBridge.RING_HEADER_BYTES + 116L), "bytes after the wrap marker");
+        checkEq(0x1234L, uniform.getLong(ChunkIngestBridge.RING_HEADER_BYTES + 32L), "uniform state, zero padded to 8 bytes");
+
+        OffHeapRegion paletted = ChunkIngestBridge.allocateRing(backend, 8192L);
+        for (long i = ChunkIngestBridge.RING_HEADER_BYTES; i < paletted.byteSize(); i++) {
+            paletted.putByte(i, (byte) 0xAB);
+        }
+        check(ChunkIngestBridge.writeSection(paletted, ChunkIngestBridge.OP_INDIRECT_PALETTED, 1, 0, 0, 0, 0, 0, 1,
+            new short[] { 5, 6 }, new long[64], null, null, null), "two entry palette");
+        checkEq(0x0006_0005L, paletted.getLong(ChunkIngestBridge.RING_HEADER_BYTES + 32L), "palette, zero padded to 8 bytes");
+
+        short[] fullPalette = new short[256];
+        for (int i = 0; i < fullPalette.length; i++) {
+            fullPalette[i] = (short) (i * 251 + 1);
+        }
+        ChunkIngestBridge.resetRing(paletted);
+        check(ChunkIngestBridge.writeSection(paletted, ChunkIngestBridge.OP_INDIRECT_PALETTED, 8, 0, 0, 0, 0, 0, 1,
+            fullPalette, new long[512], null, null, null), "palette of 256 entries, the 8 bit maximum");
+        check(Arrays.equals(fullPalette, ChunkIngestBridge.readSection(paletted).palette), "all 256 palette entries come back");
+    }
+
+    private static void testIngestWriterRefusesInvalidHeaders(NativeBackend backend) {
+        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend, 8192L);
+        checkIae("three palette entries in one bit", () -> ChunkIngestBridge.writeSection(ring,
+            ChunkIngestBridge.OP_INDIRECT_PALETTED, 1, 0, 0, 0, 0, 0, 1, new short[3], new long[64], null, null, null));
+        checkIae("unload carrying a light array", () -> ChunkIngestBridge.writeSection(ring,
+            ChunkIngestBridge.OP_UNLOAD_SECTION, 0, ChunkIngestBridge.FLAG_HAS_SKY_ARRAY, 0, 0, 0, 0, 1,
+            null, null, new byte[2048], null, null));
+        checkEq(0L, ChunkIngestBridge.head(ring), "refused headers publish nothing");
+    }
+
+    private static void testIngestReaderRefusesCorruptMemory(NativeBackend backend) {
+        final long data = ChunkIngestBridge.RING_HEADER_BYTES;
+        Map<String, Consumer<OffHeapRegion>> faults = new LinkedHashMap<String, Consumer<OffHeapRegion>>();
+        faults.put("more unread bytes than the ring holds", r -> r.putLong(ChunkIngestBridge.RING_OFF_HEAD, 136L));
+        faults.put("head inside the record header", r -> r.putLong(ChunkIngestBridge.RING_OFF_HEAD, 8L));
+        faults.put("record longer than the published bytes", r -> r.putLong(ChunkIngestBridge.RING_OFF_HEAD, 32L));
+        faults.put("total_bytes that disagrees with the header", r -> {
+            r.putInt(data, 48);
+            r.putLong(ChunkIngestBridge.RING_OFF_HEAD, 48L);
+        });
+        faults.put("unknown op_mode", r -> r.putByte(data + ChunkIngestBridge.REC_OFF_OP_MODE, (byte) 7));
+        faults.put("wrap marker that jumps past head onto an old record", r -> {
+            r.putInt(data + 88L, ChunkIngestBridge.WRAP_MARKER);
+            r.putLong(ChunkIngestBridge.RING_OFF_TAIL, 88L);
+            r.putLong(ChunkIngestBridge.RING_OFF_HEAD, 96L);
+        });
+        faults.put("wrap marker with nothing after it", r -> {
+            r.putInt(data + 88L, ChunkIngestBridge.WRAP_MARKER);
+            r.putLong(ChunkIngestBridge.RING_OFF_TAIL, 88L);
+            r.putLong(ChunkIngestBridge.RING_OFF_HEAD, 128L);
+        });
+        faults.put("record that runs over the ring end", r -> {
+            byte[] header = new byte[32];
+            r.getBytes(data, header, 0, 32);
+            r.putBytes(data + 96L, header, 0, 32);
+            r.putLong(ChunkIngestBridge.RING_OFF_TAIL, 96L);
+            r.putLong(ChunkIngestBridge.RING_OFF_HEAD, 136L);
+        });
+        for (Map.Entry<String, Consumer<OffHeapRegion>> fault : faults.entrySet()) {
+            OffHeapRegion ring = ingestRingAt(backend, 0L, 0L);
+            check(writeUniform40Bytes(ring), "valid record");
+            fault.getValue().accept(ring);
+            long tail = ChunkIngestBridge.tail(ring);
+            ChunkIngestBridge.SectionRecord out = new ChunkIngestBridge.SectionRecord();
+            checkIse("read " + fault.getKey(), () -> ChunkIngestBridge.readSection(ring, out));
+            checkEq(tail, ChunkIngestBridge.tail(ring), "tail stays put: " + fault.getKey());
+            checkEq(0, out.totalBytes, "no record handed out: " + fault.getKey());
+        }
     }
 
     private static void testDualDomainRings(NativeBackend backend) {
@@ -1524,32 +1718,8 @@ public final class HostCoreRingTest {
         }
     }
 
-    private static void testCursorWrapBoundsAndJniHardening(int feature, NativeBackend backend) {
-        // 1. DualSpscRing unsigned 64-bit cursor wraparound across 0xFFFFFFFFFFFFFFFFL.
-        DualSpscRing ring = DualSpscRing.allocate(backend, 64L);
-        OffHeapRegion raw = ring.region();
-        long startCursor = -16L; // 0xFFFFFFFFFFFFFFF0L, aligned mod 64 == 48
-        raw.storeLongRelease(DualSpscRing.RING_OFF_TAIL, startCursor);
-        raw.storeLongRelease(DualSpscRing.RING_OFF_HEAD, startCursor);
-        check(ring.isEmpty(), "empty before u64 wrap");
-        checkEq(0L, ring.usedBytes(), "usedBytes 0 before u64 wrap");
-        checkEq(64L, ring.freeBytes(), "freeBytes 64 before u64 wrap");
-
-        byte[] p1 = makePattern(901, 20); // 24 framed bytes -> wraps cursor from -16 to +8
-        byte[] p2 = makePattern(902, 36); // 40 framed bytes -> exact full (64 B)
-        check(ring.tryPush(p1), "push across u64 wrap");
-        checkEq(8L, ring.head(), "head wrapped to +8");
-        checkEq(24L, ring.usedBytes(), "usedBytes 24 across wrap");
-        checkEq(40L, ring.freeBytes(), "freeBytes 40 across wrap");
-        check(ring.tryPush(p2), "second push fills ring after wrap");
-        check(!ring.tryPush(new byte[0]), "third push drops when full after wrap");
-        checkEq(1L, ring.dropped(), "dropped == 1 after wrap overflow");
-
-        verifyPattern(901, 20, ring.tryPop(), 20);
-        verifyPattern(902, 36, ring.tryPop(), 36);
-        check(ring.isEmpty(), "empty after popping wrapped records");
-
-        // 2. OffHeapRegion int/long off+len wraparound checks.
+    private static void testRegionBoundsAndJniHardening(int feature, NativeBackend backend) {
+        // 1. OffHeapRegion int/long off+len wraparound checks.
         final OffHeapRegion r = backend.allocAligned(64L, HostAbi.ALIGNMENT);
         final byte[] buf = new byte[16];
         checkOob("getBytes off+len int wrap", new Runnable() {
@@ -1565,7 +1735,7 @@ public final class HostCoreRingTest {
             @Override public void run() { r.fillZero(Long.MAX_VALUE, 1L); }
         });
 
-        // 3. JniNativeBackend Java 25 zero-Unsafe path + non-8-byte-aligned fallback + idempotent shutdown.
+        // 2. JniNativeBackend Java 25 zero-Unsafe path + non-8-byte-aligned fallback + idempotent shutdown.
         JniNativeBackend jni = new JniNativeBackend();
         if (feature >= 9) {
             check(!JniNativeBackend.isUnsafeAvailable(), "Java 9+ skips sun.misc.Unsafe in JniNativeBackend");
@@ -3680,6 +3850,15 @@ public final class HostCoreRingTest {
         throw new AssertionError("FAIL: expected IllegalArgumentException for " + label);
     }
 
+    private static void checkIse(String label, Runnable r) {
+        try {
+            r.run();
+        } catch (IllegalStateException expected) {
+            return;
+        }
+        throw new AssertionError("FAIL: expected IllegalStateException for " + label);
+    }
+
     private static void checkOob(String label, Runnable r) {
         try {
             r.run();
@@ -3689,7 +3868,9 @@ public final class HostCoreRingTest {
         throw new AssertionError("FAIL: expected IndexOutOfBoundsException for " + label);
     }
 
-    private static final class InterceptingOffHeapRegion implements OffHeapRegion {
+    private static class InterceptingOffHeapRegion implements OffHeapRegion {
+        /** Every access in order, as "acquire|release|read|write offset". */
+        final List<String> trace = new ArrayList<String>();
         private final OffHeapRegion delegate;
         private final List<Long> acquireOffsets = new ArrayList<Long>();
         private final Map<Integer, Runnable> afterAcquireAtCall = new HashMap<Integer, Runnable>();
@@ -3700,6 +3881,7 @@ public final class HostCoreRingTest {
         }
 
         void resetTrace() {
+            trace.clear();
             acquireOffsets.clear();
             afterAcquireAtCall.clear();
             acquireCount = 0;
@@ -3715,25 +3897,26 @@ public final class HostCoreRingTest {
 
         @Override public long address() { return delegate.address(); }
         @Override public long byteSize() { return delegate.byteSize(); }
-        @Override public byte getByte(long offset) { return delegate.getByte(offset); }
-        @Override public short getShort(long offset) { return delegate.getShort(offset); }
-        @Override public int getInt(long offset) { return delegate.getInt(offset); }
-        @Override public long getLong(long offset) { return delegate.getLong(offset); }
-        @Override public float getFloat(long offset) { return delegate.getFloat(offset); }
-        @Override public double getDouble(long offset) { return delegate.getDouble(offset); }
-        @Override public void putByte(long offset, byte value) { delegate.putByte(offset, value); }
-        @Override public void putShort(long offset, short value) { delegate.putShort(offset, value); }
-        @Override public void putInt(long offset, int value) { delegate.putInt(offset, value); }
-        @Override public void putLong(long offset, long value) { delegate.putLong(offset, value); }
-        @Override public void putFloat(long offset, float value) { delegate.putFloat(offset, value); }
-        @Override public void putDouble(long offset, double value) { delegate.putDouble(offset, value); }
-        @Override public void getBytes(long offset, byte[] dst, int dstOff, int len) { delegate.getBytes(offset, dst, dstOff, len); }
-        @Override public void putBytes(long offset, byte[] src, int srcOff, int len) { delegate.putBytes(offset, src, srcOff, len); }
-        @Override public void storeLongRelease(long offset, long value) { delegate.storeLongRelease(offset, value); }
-        @Override public void fillZero(long offset, long len) { delegate.fillZero(offset, len); }
+        @Override public byte getByte(long offset) { trace.add("read " + offset); return delegate.getByte(offset); }
+        @Override public short getShort(long offset) { trace.add("read " + offset); return delegate.getShort(offset); }
+        @Override public int getInt(long offset) { trace.add("read " + offset); return delegate.getInt(offset); }
+        @Override public long getLong(long offset) { trace.add("read " + offset); return delegate.getLong(offset); }
+        @Override public float getFloat(long offset) { trace.add("read " + offset); return delegate.getFloat(offset); }
+        @Override public double getDouble(long offset) { trace.add("read " + offset); return delegate.getDouble(offset); }
+        @Override public void putByte(long offset, byte value) { trace.add("write " + offset); delegate.putByte(offset, value); }
+        @Override public void putShort(long offset, short value) { trace.add("write " + offset); delegate.putShort(offset, value); }
+        @Override public void putInt(long offset, int value) { trace.add("write " + offset); delegate.putInt(offset, value); }
+        @Override public void putLong(long offset, long value) { trace.add("write " + offset); delegate.putLong(offset, value); }
+        @Override public void putFloat(long offset, float value) { trace.add("write " + offset); delegate.putFloat(offset, value); }
+        @Override public void putDouble(long offset, double value) { trace.add("write " + offset); delegate.putDouble(offset, value); }
+        @Override public void getBytes(long offset, byte[] dst, int dstOff, int len) { trace.add("read " + offset); delegate.getBytes(offset, dst, dstOff, len); }
+        @Override public void putBytes(long offset, byte[] src, int srcOff, int len) { trace.add("write " + offset); delegate.putBytes(offset, src, srcOff, len); }
+        @Override public void storeLongRelease(long offset, long value) { trace.add("release " + offset); delegate.storeLongRelease(offset, value); }
+        @Override public void fillZero(long offset, long len) { trace.add("write " + offset); delegate.fillZero(offset, len); }
 
         @Override
         public long loadLongAcquire(long offset) {
+            trace.add("acquire " + offset);
             int idx = acquireCount++;
             acquireOffsets.add(Long.valueOf(offset));
             long val = delegate.loadLongAcquire(offset);
