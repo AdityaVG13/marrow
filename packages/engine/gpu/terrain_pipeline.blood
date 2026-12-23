@@ -1840,6 +1840,57 @@ pub struct VesselTerrainPipeline {
     priv last_shadow_cull_frustum: math.Frustum,
     /// Stats of the cached shadow cull result.
     priv last_shadow_cull_stats: CullStats,
+    /// Persistent multi-pass MDI cache metadata for main opaque/cutout passes (`pipe.encoder` + `pipe.indirect_buf`).
+    priv main_mdi_cache: VtpMdiCacheMeta,
+    /// Dedicated translucent encoder so `.Translucent` does not evict `main_mdi_cache` across coherent frames.
+    priv tl_encoder: MdiCommandEncoder,
+    /// Lazily allocated `GL_DRAW_INDIRECT_BUFFER` paired with `tl_encoder` (`0` until needed).
+    priv tl_indirect_buf: u32,
+    /// Persistent MDI cache metadata for `.Translucent`.
+    priv tl_mdi_cache: VtpMdiCacheMeta,
+    /// Dedicated shadow encoder so orthographic shadow passes do not evict `main_mdi_cache`.
+    priv shadow_encoder: MdiCommandEncoder,
+    /// Lazily allocated `GL_DRAW_INDIRECT_BUFFER` paired with `shadow_encoder` (`0` until needed).
+    priv shadow_indirect_buf: u32,
+    /// Persistent MDI cache metadata for `shadow_pass_override == true`.
+    priv shadow_mdi_cache: VtpMdiCacheMeta,
+}
+
+@derive(Copy)
+priv struct VtpMdiCacheMeta {
+    pub valid: bool,
+    pub uploaded_gpu: bool,
+    pub dim: i32,
+    pub epoch: u64,
+    pub cam_x: f64,
+    pub cam_y: f64,
+    pub cam_z: f64,
+    pub frustum: math.Frustum,
+    pub index_bytes: u32,
+    pub max_sq: u32,
+    pub use_mdi: bool,
+    pub cull_stats: CullStats,
+    pub encode_stats: MdiFrameStats,
+    pub pass_sections: [u32; 4],
+}
+
+priv fn vtp_empty_mdi_cache_meta() -> VtpMdiCacheMeta {
+    VtpMdiCacheMeta {
+        valid: false,
+        uploaded_gpu: false,
+        dim: 0i32,
+        epoch: 0u64,
+        cam_x: 0.0f64,
+        cam_y: 0.0f64,
+        cam_z: 0.0f64,
+        frustum: frustum_open_all(),
+        index_bytes: 4u32,
+        max_sq: 0u32,
+        use_mdi: false,
+        cull_stats: CullStats.new(),
+        encode_stats: MdiFrameStats.new(),
+        pass_sections: [0u32; 4],
+    }
 }
 
 priv fn vtp_align_up_u32(val: u32, align: u32) -> u32 {
@@ -2131,6 +2182,14 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
     let enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(cfg.max_cmds, cfg.max_batches)
     enc.index_bytes = 4u32
     enc.max_shared_quads = cfg.shared_ebo_quads
+    let tl_cmd_cap: u64 = std.num.min<u64>(cfg.max_cmds, 8192u64)
+    let tl_batch_cap: u64 = std.num.min<u64>(cfg.max_batches, 512u64)
+    let tl_enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(tl_cmd_cap, tl_batch_cap)
+    tl_enc.index_bytes = 4u32
+    tl_enc.max_shared_quads = cfg.shared_ebo_quads
+    let sh_enc: MdiCommandEncoder = MdiCommandEncoder.with_capacity(cfg.max_cmds, cfg.max_batches)
+    sh_enc.index_bytes = 4u32
+    sh_enc.max_shared_quads = cfg.shared_ebo_quads
     let empty_grid: CullGridBounds = CullGridBounds {
         origin_sx: 0i32,
         origin_sy: 0i32,
@@ -2244,7 +2303,32 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         last_shadow_cull_cam_z: 0.0f64,
         last_shadow_cull_frustum: frustum_open_all(),
         last_shadow_cull_stats: CullStats.new(),
+        main_mdi_cache: vtp_empty_mdi_cache_meta(),
+        tl_encoder: move tl_enc,
+        tl_indirect_buf: 0u32,
+        tl_mdi_cache: vtp_empty_mdi_cache_meta(),
+        shadow_encoder: move sh_enc,
+        shadow_indirect_buf: 0u32,
+        shadow_mdi_cache: vtp_empty_mdi_cache_meta(),
     }
+}
+
+priv fn vtp_invalidate_mdi_caches(mut pipe: VesselTerrainPipeline) {
+    pipe.main_mdi_cache.valid = false
+    pipe.tl_mdi_cache.valid = false
+    pipe.shadow_mdi_cache.valid = false
+}
+
+priv fn vtp_delete_aux_indirect_bufs(mut pipe: VesselTerrainPipeline) needs { gl_api.GlDispatch } {
+    if pipe.tl_indirect_buf != 0u32 {
+        gl_api.GlDispatch.delete_buffer(pipe.tl_indirect_buf)
+        pipe.tl_indirect_buf = 0u32
+    }
+    if pipe.shadow_indirect_buf != 0u32 {
+        gl_api.GlDispatch.delete_buffer(pipe.shadow_indirect_buf)
+        pipe.shadow_indirect_buf = 0u32
+    }
+    vtp_invalidate_mdi_caches(mut pipe)
 }
 
 priv fn vtp_destroy_region_gpu(mut reg: VesselRegionSlot) needs { gl_api.GlDispatch } {
@@ -2413,8 +2497,13 @@ pub fn VesselTerrainPipeline.init(
     pipe.locs = vtp_query_uniform_locs(prog)
     pipe.encoder.index_bytes = pipe.shared_ebo.index_bytes
     pipe.encoder.max_shared_quads = pipe.shared_ebo.quad_count
+    pipe.tl_encoder.index_bytes = pipe.shared_ebo.index_bytes
+    pipe.tl_encoder.max_shared_quads = pipe.shared_ebo.quad_count
+    pipe.shadow_encoder.index_bytes = pipe.shared_ebo.index_bytes
+    pipe.shadow_encoder.max_shared_quads = pipe.shared_ebo.quad_count
     pipe.initialized = true
     pipe.cull_grid_dirty = true
+    vtp_invalidate_mdi_caches(mut pipe)
     vtp_sync_vram_stats(mut pipe)
     true
 }
@@ -2428,6 +2517,7 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
         vtp_reset_region_slot(mut pipe.regions[i], cfg)
         i += 1u64
     }
+    vtp_delete_aux_indirect_bufs(mut pipe)
     if pipe.indirect_buf != 0u32 {
         gl_api.GlDispatch.delete_buffer(pipe.indirect_buf)
         pipe.indirect_buf = 0u32
@@ -2777,6 +2867,7 @@ pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
         pipe.grid_section_flags[gi] = 0u8
         gi += 1u64
     }
+    vtp_invalidate_mdi_caches(mut pipe)
     pipe.cull_grid_total = 0u64
     pipe.cull_grid_dense = false
     pipe.grid_bypass_count = 0u64
@@ -3537,7 +3628,7 @@ priv fn vtp_ensure_region_gpu(
         }
         let ubo_bytes: [u8; 4096] = [0u8; 4096]
         vtp_pack_static_region_origins(mut ubo_bytes)
-        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.save_state_minimal()
         gl_api.GlDispatch.update_buffer(ubo, gl_api.GL_UNIFORM_BUFFER, 0u64, ubo_bytes)
         gl_api.GlDispatch.restore_state()
         reg.origin_ubo = ubo
@@ -3883,7 +3974,7 @@ priv fn vtp_commit_staged_region_vbo_gpu(
 ) needs { gl_api.GlDispatch } {
     let clamped_end: u64 = std.num.min<u64>(upload_end, reg.cpu_vbo.len())
     if clamped_end > 0u64 {
-        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.save_state_minimal()
         gl_api.GlDispatch.update_buffer(
             new_vbo,
             gl_api.GL_ARRAY_BUFFER,
@@ -4035,7 +4126,7 @@ priv fn vtp_sync_region_entity_after_upload(
         }
         let clamped: u64 = std.num.min<u64>(e_hi, reg.cpu_entity_vbo.len())
         if clamped > 0u64 {
-            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.save_state_minimal()
             gl_api.GlDispatch.update_buffer(nb, gl_api.GL_ARRAY_BUFFER, 0u64, reg.cpu_entity_vbo.view_of()[0u64..clamped])
             gl_api.GlDispatch.restore_state()
         }
@@ -4052,12 +4143,12 @@ priv fn vtp_sync_region_entity_after_upload(
     if full_sync {
         let clamped: u64 = std.num.min<u64>(e_hi, reg.cpu_entity_vbo.len())
         if clamped > 0u64 {
-            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.save_state_minimal()
             gl_api.GlDispatch.update_buffer(reg.entity_vbo, gl_api.GL_ARRAY_BUFFER, 0u64, reg.cpu_entity_vbo.view_of()[0u64..clamped])
             gl_api.GlDispatch.restore_state()
         }
     } else if e_len > 0u64 && e_off + e_len <= reg.cpu_entity_vbo.len() {
-        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.save_state_minimal()
         gl_api.GlDispatch.update_buffer(reg.entity_vbo, gl_api.GL_ARRAY_BUFFER, e_off, reg.cpu_entity_vbo.view_of()[e_off..(e_off + e_len)])
         gl_api.GlDispatch.restore_state()
     }
@@ -4135,7 +4226,7 @@ priv fn vtp_upload_section_bytes_with_entities(
                     let hi_sync: u64 = vtp_region_max_live_end(reg, updated)
                     let clamped_sync: u64 = std.num.min<u64>(hi_sync, reg.cpu_vbo.len())
                     if clamped_sync > 0u64 && reg.region_vbo != 0u32 {
-                        gl_api.GlDispatch.save_state()
+                        gl_api.GlDispatch.save_state_minimal()
                         gl_api.GlDispatch.update_buffer(
                             reg.region_vbo,
                             gl_api.GL_ARRAY_BUFFER,
@@ -4267,7 +4358,7 @@ priv fn vtp_upload_section_bytes_with_entities(
         let hi: u64 = vtp_region_max_live_end(reg, ArenaSlice.invalid())
         let clamped_hi: u64 = std.num.min<u64>(hi, reg.cpu_vbo.len())
         if clamped_hi > 0u64 && reg.region_vbo != 0u32 {
-            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.save_state_minimal()
             gl_api.GlDispatch.update_buffer(
                 reg.region_vbo,
                 gl_api.GL_ARRAY_BUFFER,
@@ -4627,7 +4718,8 @@ priv fn vtp_commit_section_mesh_inner(
         if !is_raw {
             vtp_key_set_insert(mut pipe.provider_keys, key)
         }
-        pipe.cull_grid_dirty = true
+        let empty_tl_changed: bool = pipe.regions[ru].tl_ebo != 0u32 || pipe.regions[ru].tl_overflow_sections > 0u32
+        vtp_notify_section_changed(mut pipe, ru, slot, key, empty_tl_changed)
         vtp_sync_vram_stats(mut pipe)
         return (true, 0u64, 0u32, 0u32, false)
     }
@@ -4761,7 +4853,12 @@ priv fn vtp_upload_and_finalize_section_mesh(
         vtp_key_set_insert(mut pipe.provider_keys, key)
     }
     pipe.stats.bytes_uploaded = prim.sat_add_u64(pipe.stats.bytes_uploaded, total_bytes)
-    pipe.cull_grid_dirty = true
+    let full_reg: bool = up_res.1 > 0u32
+        || up_res.2 > 0u32
+        || tl_quads.len() > 0u64
+        || pipe.regions[ru].tl_ebo != 0u32
+        || pipe.regions[ru].tl_overflow_sections > 0u32
+    vtp_notify_section_changed(mut pipe, ru, slot, key, full_reg)
     vtp_sync_vram_stats(mut pipe)
     (true, total_bytes, up_res.1, up_res.2, false)
 }
@@ -5584,7 +5681,7 @@ priv fn vtp_rebuild_and_upload_mmdl2_inner(
     let rebuilt: u32 = 0u32
     let tried: u32 = 0u32
     let steps: u32 = 0u32
-    gl_api.GlDispatch.save_state()
+    gl_api.GlDispatch.save_state_minimal()
     while tried < max_sections {
         if (!min_one || steps > 0u32) && should_stop() {
             break
@@ -5808,6 +5905,11 @@ pub fn VesselTerrainPipeline.on_world_unload(
         pipe.cull_grid_dense = false
         pipe.grid_bypass_count = 0u64
     }
+    if pipe.active_region_count == 0u32 {
+        vtp_delete_aux_indirect_bufs(mut pipe)
+    } else {
+        vtp_invalidate_mdi_caches(mut pipe)
+    }
     pipe.cull_grid_dirty = true
     vtp_sync_vram_stats(mut pipe)
     if freed_region {
@@ -5885,6 +5987,121 @@ priv fn vtp_populate_grid_slot(
     }
 }
 
+@budget(max_heap_allocs: 0)
+priv fn vtp_zero_grid_slot_buckets(mut pipe: VesselTerrainPipeline, gidx: u64) {
+    let base: u64 = gidx * VTP_GRID_BUCKETS
+    let f: u64 = 0u64
+    while f < VTP_GRID_BUCKETS {
+        let bi: u64 = base + f
+        pipe.grid_bucket_quads[bi] = 0u32
+        pipe.grid_bucket_base_verts[bi] = 0i32
+        pipe.grid_bucket_first_indices[bi] = 0u32
+        f += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn vtp_notify_section_changed(
+    mut pipe: VesselTerrainPipeline,
+    ru: u64,
+    slot: u64,
+    key: chunk.SectionKey,
+    full_region_refresh: bool,
+) {
+    pipe.last_cull_valid = false
+    pipe.last_shadow_cull_valid = false
+    vtp_invalidate_mdi_caches(mut pipe)
+    if pipe.cull_grid_dirty
+        || !pipe.cull_grid_dense
+        || pipe.cull_grid_total == 0u64
+        || pipe.cull_grid_dim != key.dim
+        || pipe.grid_bypass_count > 0u64
+        || ru >= pipe.regions.len()
+        || !pipe.regions[ru].active
+    {
+        pipe.cull_grid_dirty = true
+        return
+    }
+    let grid: CullGridBounds = pipe.cull_grid
+    if !full_region_refresh {
+        if pipe.regions[ru].sec_bypass_flags[slot] != 0u8 {
+            pipe.cull_grid_dirty = true
+            return
+        }
+        let .Some(gidx_u32) = grid.index_of(key.sx, key.sy, key.sz) else {
+            pipe.cull_grid_dirty = true
+            return
+        }
+        let gidx: u64 = gidx_u32.to_u64()
+        vtp_zero_grid_slot_buckets(mut pipe, gidx)
+        let bp_cnt: u64 = 0u64
+        vtp_populate_grid_slot(
+            pipe.regions[ru],
+            ru.to_u32(),
+            slot,
+            gidx,
+            mut pipe.grid_vis_masks.view_of_mut(),
+            mut pipe.grid_section_flags.view_of_mut(),
+            mut pipe.grid_bypass_indices.view_of_mut(),
+            mut bp_cnt,
+            mut pipe.grid_region_ids.view_of_mut(),
+            mut pipe.grid_slots.view_of_mut(),
+            mut pipe.grid_bucket_quads.view_of_mut(),
+            mut pipe.grid_bucket_base_verts.view_of_mut(),
+            mut pipe.grid_bucket_first_indices.view_of_mut(),
+        )
+        pipe.cull_grid_epoch += 1u64
+        return
+    }
+    let s_chk: u64 = 0u64
+    while s_chk < VTP_SECTIONS_PER_REGION {
+        if pipe.regions[ru].sec_tracked[s_chk] {
+            if pipe.regions[ru].sec_bypass_flags[s_chk] != 0u8 {
+                pipe.cull_grid_dirty = true
+                return
+            }
+            let sx: i32 = pipe.regions[ru].sec_sx[s_chk]
+            let sy: i32 = pipe.regions[ru].sec_sy[s_chk]
+            let sz: i32 = pipe.regions[ru].sec_sz[s_chk]
+            if grid.index_of(sx, sy, sz).is_none() {
+                pipe.cull_grid_dirty = true
+                return
+            }
+        }
+        s_chk += 1u64
+    }
+    let bp_cnt: u64 = 0u64
+    let s_up: u64 = 0u64
+    while s_up < VTP_SECTIONS_PER_REGION {
+        if pipe.regions[ru].sec_tracked[s_up] {
+            let sx: i32 = pipe.regions[ru].sec_sx[s_up]
+            let sy: i32 = pipe.regions[ru].sec_sy[s_up]
+            let sz: i32 = pipe.regions[ru].sec_sz[s_up]
+            if grid.index_of(sx, sy, sz) is .Some(gidx_u32) {
+                let gidx: u64 = gidx_u32.to_u64()
+                vtp_zero_grid_slot_buckets(mut pipe, gidx)
+                vtp_populate_grid_slot(
+                    pipe.regions[ru],
+                    ru.to_u32(),
+                    s_up,
+                    gidx,
+                    mut pipe.grid_vis_masks.view_of_mut(),
+                    mut pipe.grid_section_flags.view_of_mut(),
+                    mut pipe.grid_bypass_indices.view_of_mut(),
+                    mut bp_cnt,
+                    mut pipe.grid_region_ids.view_of_mut(),
+                    mut pipe.grid_slots.view_of_mut(),
+                    mut pipe.grid_bucket_quads.view_of_mut(),
+                    mut pipe.grid_bucket_base_verts.view_of_mut(),
+                    mut pipe.grid_bucket_first_indices.view_of_mut(),
+                )
+            }
+        }
+        s_up += 1u64
+    }
+    pipe.cull_grid_epoch += 1u64
+}
+
 /// Rebuilds the pre-allocated dense cull-grid SoA arrays for `dim` without heap allocation.
 @budget(max_heap_allocs: 0)
 priv fn vtp_rebuild_cull_grid(mut pipe: VesselTerrainPipeline, dim: i32) {
@@ -5894,6 +6111,7 @@ priv fn vtp_rebuild_cull_grid(mut pipe: VesselTerrainPipeline, dim: i32) {
     pipe.cull_grid_epoch += 1u64
     pipe.last_cull_valid = false
     pipe.last_shadow_cull_valid = false
+    vtp_invalidate_mdi_caches(mut pipe)
     pipe.cull_grid_total = 0u64
     pipe.grid_bypass_count = 0u64
 
@@ -6044,7 +6262,7 @@ priv fn vtp_section_dist_key(sx: i32, sy: i32, sz: i32, cam_x: f64, cam_y: f64, 
 }
 
 @budget(max_heap_allocs: 0)
-priv fn vtp_update_dense_distances(
+priv fn vtp_update_visible_distances(
     mut pipe: VesselTerrainPipeline,
     cam_x: f64,
     cam_y: f64,
@@ -6054,22 +6272,24 @@ priv fn vtp_update_dense_distances(
     let dx: u64 = g.dim_x.to_u64()
     let dz: u64 = g.dim_z.to_u64()
     let stride_y: u64 = dx * dz
-    let gi: u64 = 0u64
-    let total: u64 = pipe.cull_grid_total
-    while gi < total {
-        if (pipe.grid_section_flags[gi] & SEC_FLAG_OCCUPIED) != 0u8 {
-            let rid: u64 = pipe.grid_region_ids[gi].to_u64()
-            pipe.grid_region_dist_keys[gi] = pipe.reg_dist_keys[rid]
-            let rem: u64 = gi % stride_y
-            let ly: u64 = gi / stride_y
-            let lz: u64 = rem / dx
-            let lx: u64 = rem % dx
-            let sx: i32 = (g.origin_sx.to_i64() + lx.to_i64()).to_i32()
-            let sy: i32 = (g.origin_sy.to_i64() + ly.to_i64()).to_i32()
-            let sz: i32 = (g.origin_sz.to_i64() + lz.to_i64()).to_i32()
-            pipe.grid_dist_keys[gi] = vtp_section_dist_key(sx, sy, sz, cam_x, cam_y, cam_z)
-        }
-        gi += 1u64
+    if dx == 0u64 || stride_y == 0u64 {
+        return
+    }
+    let vn: u64 = pipe.culler.visible_count.to_u64()
+    let vi: u64 = 0u64
+    while vi < vn {
+        let gi: u64 = pipe.culler.out_visible_indices[vi].to_u64()
+        let rid: u64 = pipe.grid_region_ids[gi].to_u64()
+        pipe.grid_region_dist_keys[gi] = pipe.reg_dist_keys[rid]
+        let rem: u64 = gi % stride_y
+        let ly: u64 = gi / stride_y
+        let lz: u64 = rem / dx
+        let lx: u64 = rem % dx
+        let sx: i32 = (g.origin_sx.to_i64() + lx.to_i64()).to_i32()
+        let sy: i32 = (g.origin_sy.to_i64() + ly.to_i64()).to_i32()
+        let sz: i32 = (g.origin_sz.to_i64() + lz.to_i64()).to_i32()
+        pipe.grid_dist_keys[gi] = vtp_section_dist_key(sx, sy, sz, cam_x, cam_y, cam_z)
+        vi += 1u64
     }
 }
 
@@ -6140,6 +6360,7 @@ priv fn vtp_region_uses_sorted_tl_ebo(reg: VesselRegionSlot) -> bool {
 @derive(Copy)
 priv struct VtpPassExecState {
     pub gl_begun: bool,
+    pub flushes: u32,
     pub draws: u32,
     pub regions_drawn: u32,
     pub quads_drawn: u64,
@@ -6154,6 +6375,7 @@ priv struct VtpPassExecState {
 priv fn vtp_empty_exec_state() -> VtpPassExecState {
     VtpPassExecState {
         gl_begun: false,
+        flushes: 0u32,
         draws: 0u32,
         regions_drawn: 0u32,
         quads_drawn: 0u64,
@@ -6310,9 +6532,9 @@ priv fn vtp_push_bucket_inputs_from(
     (written, consumed)
 }
 
-priv fn vtp_flush_render_chunk(
+priv fn vtp_submit_encoded_batches(
     mut pipe: VesselTerrainPipeline,
-    out_n: u64,
+    upload_indirect: bool,
     pass: TerrainRenderPass,
     pass_u8: u8,
     cam_x: f64,
@@ -6321,26 +6543,8 @@ priv fn vtp_flush_render_chunk(
     mv_mat: math.M4,
     proj_mat: math.M4,
     fog_params: TerrainFogParams,
-    cull_stats: CullStats,
     mut exec: VtpPassExecState,
 ) needs { gl_api.GlDispatch } {
-    if out_n == 0u64 {
-        return
-    }
-    let st: MdiFrameStats = MdiCommandEncoder.encode(
-        mut pipe.encoder,
-        pipe.scratch_inputs.view_of()[0u64..out_n],
-        pipe.sort_mode,
-        cull_stats,
-        pipe.stats.vram_used_bytes,
-        pipe.stats.vram_cap_bytes,
-    )
-    exec.draw_calls_mdi = vtp_sat_add_u32(exec.draw_calls_mdi, st.draw_calls_mdi)
-    exec.draw_calls_base_vertex = vtp_sat_add_u32(exec.draw_calls_base_vertex, st.draw_calls_base_vertex)
-    exec.commands_emitted = vtp_sat_add_u32(exec.commands_emitted, st.commands_emitted)
-    exec.commands_coalesced = vtp_sat_add_u32(exec.commands_coalesced, st.commands_coalesced)
-    exec.quads_submitted = prim.sat_add_u64(exec.quads_submitted, st.quads_submitted)
-
     let total_batches: u64 = std.num.min<u64>(pipe.encoder.batch_count.to_u64(), pipe.encoder.batches.len())
     if total_batches == 0u64 || pipe.encoder.cmd_count == 0u32 {
         return
@@ -6366,7 +6570,7 @@ priv fn vtp_flush_render_chunk(
     }
 
     if !exec.gl_begun && !pipe.override_preserve_state {
-        gl_api.GlDispatch.save_state()
+        gl_api.GlDispatch.save_state_minimal()
     }
 
     // Update translucent sub-cell index order strictly on the translucent pass.
@@ -6448,11 +6652,12 @@ priv fn vtp_flush_render_chunk(
     }
 
     let use_indirect: bool = pipe.use_mdi && pipe.indirect_buf != 0u32
-    if use_indirect {
+    if upload_indirect && use_indirect {
         let _: u64 = MdiCommandEncoder.upload_indirect_bytes_gpu(pipe.encoder, pipe.indirect_buf, 0u64)
     }
 
     let shared_buf: u32 = pipe.shared_ebo.buf
+    let ubo_bound: bool = false
     let bi: u64 = scan_start
     while bi < scan_end {
         let batch: MdiDrawBatch = pipe.encoder.batches[bi]
@@ -6477,13 +6682,14 @@ priv fn vtp_flush_render_chunk(
             }
             if vao != 0u32 && active_ebo != 0u32 {
                 if region_camera_rel(rx, ry, rz, cam_x, cam_y, cam_z) is .Some(rel) {
-                    if ubo != 0u32 {
+                    if ubo != 0u32 && !ubo_bound {
                         gl_api.GlDispatch.bind_ubo_base(
                             TERRAIN_ORIGIN_UBO_SLOT,
                             ubo,
                             0u64,
                             TERRAIN_ORIGIN_UBO_BYTES.to_u64(),
                         )
+                        ubo_bound = true
                     }
                     if !pipe.shader_pack_override {
                         vtp_upload_region_origin_uniforms(pipe.locs, rel)
@@ -6551,6 +6757,52 @@ priv fn vtp_flush_render_chunk(
         }
         bi += 1u64
     }
+}
+
+priv fn vtp_flush_render_chunk(
+    mut pipe: VesselTerrainPipeline,
+    out_n: u64,
+    pass: TerrainRenderPass,
+    pass_u8: u8,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mv_mat: math.M4,
+    proj_mat: math.M4,
+    fog_params: TerrainFogParams,
+    cull_stats: CullStats,
+    mut exec: VtpPassExecState,
+) needs { gl_api.GlDispatch } {
+    if out_n == 0u64 {
+        return
+    }
+    exec.flushes = vtp_sat_add_u32(exec.flushes, 1u32)
+    let st: MdiFrameStats = MdiCommandEncoder.encode(
+        mut pipe.encoder,
+        pipe.scratch_inputs.view_of()[0u64..out_n],
+        pipe.sort_mode,
+        cull_stats,
+        pipe.stats.vram_used_bytes,
+        pipe.stats.vram_cap_bytes,
+    )
+    exec.draw_calls_mdi = vtp_sat_add_u32(exec.draw_calls_mdi, st.draw_calls_mdi)
+    exec.draw_calls_base_vertex = vtp_sat_add_u32(exec.draw_calls_base_vertex, st.draw_calls_base_vertex)
+    exec.commands_emitted = vtp_sat_add_u32(exec.commands_emitted, st.commands_emitted)
+    exec.commands_coalesced = vtp_sat_add_u32(exec.commands_coalesced, st.commands_coalesced)
+    exec.quads_submitted = prim.sat_add_u64(exec.quads_submitted, st.quads_submitted)
+    vtp_submit_encoded_batches(
+        mut pipe,
+        true,
+        pass,
+        pass_u8,
+        cam_x,
+        cam_y,
+        cam_z,
+        mv_mat,
+        proj_mat,
+        fog_params,
+        mut exec,
+    )
 }
 
 priv fn vtp_emit_bucket_resuming(
@@ -6905,7 +7157,56 @@ priv fn vtp_frustum_eq(a: math.Frustum, b: math.Frustum) -> bool {
     true
 }
 
-priv fn vtp_run_dense_cull_and_submit(
+priv fn vtp_mdi_cache_matches(
+    meta: VtpMdiCacheMeta,
+    dim: i32,
+    epoch: u64,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    frustum: math.Frustum,
+    index_bytes: u32,
+    max_sq: u32,
+    use_mdi: bool,
+) -> bool {
+    meta.valid
+        && meta.dim == dim
+        && meta.epoch == epoch
+        && meta.cam_x == cam_x
+        && meta.cam_y == cam_y
+        && meta.cam_z == cam_z
+        && meta.index_bytes == index_bytes
+        && meta.max_sq == max_sq
+        && meta.use_mdi == use_mdi
+        && vtp_frustum_eq(meta.frustum, frustum)
+}
+
+priv fn vtp_apply_cached_encode_stats(meta: VtpMdiCacheMeta, mut exec: VtpPassExecState) {
+    exec.draw_calls_mdi = meta.encode_stats.draw_calls_mdi
+    exec.draw_calls_base_vertex = meta.encode_stats.draw_calls_base_vertex
+    exec.commands_emitted = meta.encode_stats.commands_emitted
+    exec.commands_coalesced = meta.encode_stats.commands_coalesced
+    exec.quads_submitted = meta.encode_stats.quads_submitted
+}
+
+priv fn vtp_section_has_visible_pass_quads(
+    pipe: VesselTerrainPipeline,
+    sidx: u64,
+    fmask: u8,
+    pass_u8: u8,
+) -> bool {
+    let p_base: u64 = sidx * VTP_GRID_BUCKETS + pass_u8.to_u64() * 7u64
+    let f: u8 = 0u8
+    while f < 7u8 {
+        if (fmask & (1u8 << f)) != 0u8 && pipe.grid_bucket_quads[p_base + f.to_u64()] > 0u32 {
+            return true
+        }
+        f += 1u8
+    }
+    false
+}
+
+priv fn vtp_run_dense_cull_and_submit_core(
     mut pipe: VesselTerrainPipeline,
     pass: TerrainRenderPass,
     pass_u8: u8,
@@ -6917,6 +7218,7 @@ priv fn vtp_run_dense_cull_and_submit(
     proj_mat: math.M4,
     fog_params: TerrainFogParams,
     mut exec: VtpPassExecState,
+    mut out_pass_secs: [u32; 4],
 ) -> (CullStats, u32) needs { gl_api.GlDispatch } {
     let total: u64 = pipe.cull_grid_total
     let is_shadow: bool = pipe.shadow_pass_override
@@ -6976,7 +7278,6 @@ priv fn vtp_run_dense_cull_and_submit(
         if reuse_cull {
             pipe.last_cull_stats
         } else {
-            vtp_update_dense_distances(mut pipe, cam_x, cam_y, cam_z)
             let fresh_cs: CullStats = CaveGraphCuller.cull_with_hiz(
                 mut pipe.culler,
                 pipe.cull_grid,
@@ -6990,6 +7291,7 @@ priv fn vtp_run_dense_cull_and_submit(
                 vp_opt,
                 false,
             )
+            vtp_update_visible_distances(mut pipe, cam_x, cam_y, cam_z)
             pipe.last_cull_valid = true
             pipe.last_cull_dim = pipe.cull_grid_dim
             pipe.last_cull_epoch = pipe.cull_grid_epoch
@@ -7001,11 +7303,11 @@ priv fn vtp_run_dense_cull_and_submit(
             fresh_cs
         }
     }
+
     let out_n: u64 = 0u64
     let out_cap: u64 = pipe.scratch_inputs.len()
     let chunk_distinct: u64 = 0u64
     let max_sq: u32 = std.num.max<u32>(1u32, pipe.shared_ebo.quad_count)
-    let sections_in_pass: u32 = 0u32
     let vn: u64 = if is_shadow {
         pipe.shadow_culler.visible_count.to_u64()
     } else {
@@ -7016,29 +7318,40 @@ priv fn vtp_run_dense_cull_and_submit(
     let sort_secs: bool = !is_shadow
         && pass == TerrainRenderPass.Translucent
         && pipe.sort_mode == .PassDistanceFacing
-        && vn > 1u64
-    let si_lim: u64 = std.num.min<u64>(vn, pipe.vis_sec_order.len())
+        && vn > 0u64
+
+    let iter_len: u64 = vn
     if sort_secs {
+        let si_lim: u64 = std.num.min<u64>(vn, pipe.vis_sec_order.len())
+        let tl_cnt: u64 = 0u64
         let si_k: u64 = 0u64
         while si_k < si_lim {
             let sidx_k: u64 = pipe.culler.out_visible_indices[si_k].to_u64()
-            pipe.vis_sec_keys[si_k] = vtp_tl_section_sort_key(
-                pipe.grid_region_dist_keys[sidx_k],
-                pipe.grid_region_ids[sidx_k],
-                pipe.grid_dist_keys[sidx_k],
-            )
-            pipe.vis_sec_order[si_k] = si_k.to_u32()
+            let fmask_k: u8 = pipe.culler.out_visible_face_masks[si_k]
+            if vtp_section_has_visible_pass_quads(pipe, sidx_k, fmask_k, 3u8) {
+                pipe.vis_sec_keys[tl_cnt] = vtp_tl_section_sort_key(
+                    pipe.grid_region_dist_keys[sidx_k],
+                    pipe.grid_region_ids[sidx_k],
+                    pipe.grid_dist_keys[sidx_k],
+                )
+                pipe.vis_sec_order[tl_cnt] = si_k.to_u32()
+                tl_cnt += 1u64
+            }
             si_k += 1u64
         }
-        prim.sort_key_idx_soa(
-            mut pipe.vis_sec_keys.view_of_mut(),
-            mut pipe.vis_sec_order.view_of_mut(),
-            si_lim,
-        )
+        if tl_cnt > 1u64 {
+            prim.sort_key_idx_soa(
+                mut pipe.vis_sec_keys.view_of_mut(),
+                mut pipe.vis_sec_order.view_of_mut(),
+                tl_cnt,
+            )
+        }
+        iter_len = tl_cnt
     }
+
     let voi: u64 = 0u64
-    while voi < vn {
-        let vi: u64 = if sort_secs && voi < si_lim { pipe.vis_sec_order[voi].to_u64() } else { voi }
+    while voi < iter_len {
+        let vi: u64 = if sort_secs { pipe.vis_sec_order[voi].to_u64() } else { voi }
         let sidx: u64 = if is_shadow {
             pipe.shadow_culler.out_visible_indices[vi].to_u64()
         } else {
@@ -7056,10 +7369,10 @@ priv fn vtp_run_dense_cull_and_submit(
         let rdist: u32 = pipe.grid_region_dist_keys[sidx]
         let sdist: u32 = pipe.grid_dist_keys[sidx]
         let base_b: u64 = sidx * VTP_GRID_BUCKETS
-        let contributed: bool = false
         let p: u8 = if only_requested_pass { pass_u8 } else { 0u8 }
         let p_end: u8 = if only_requested_pass { pass_u8 + 1u8 } else { 4u8 }
         while p < p_end {
+            let p_contributed: bool = false
             let p_base: u64 = base_b + p.to_u64() * 7u64
             let f: u8 = 0u8
             while f < 7u8 {
@@ -7095,17 +7408,17 @@ priv fn vtp_run_dense_cull_and_submit(
                             fog_params,
                             cs,
                             mut exec,
-                        ) && p == pass_u8 {
-                            contributed = true
+                        ) {
+                            p_contributed = true
                         }
                     }
                 }
                 f += 1u8
             }
+            if p_contributed {
+                out_pass_secs[p.to_u64()] += 1u32
+            }
             p += 1u8
-        }
-        if contributed {
-            sections_in_pass += 1u32
         }
         voi += 1u64
     }
@@ -7134,7 +7447,308 @@ priv fn vtp_run_dense_cull_and_submit(
             pipe.stats.vram_cap_bytes,
         )
     }
-    (cs, sections_in_pass)
+    (cs, out_pass_secs[pass_u8.to_u64()])
+}
+
+priv fn vtp_run_dense_cull_and_submit(
+    mut pipe: VesselTerrainPipeline,
+    pass: TerrainRenderPass,
+    pass_u8: u8,
+    frustum_planes: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    mv_mat: math.M4,
+    proj_mat: math.M4,
+    fog_params: TerrainFogParams,
+    mut exec: VtpPassExecState,
+) -> (CullStats, u32) needs { gl_api.GlDispatch } {
+    let is_shadow: bool = pipe.shadow_pass_override
+    let max_sq: u32 = std.num.max<u32>(1u32, pipe.shared_ebo.quad_count)
+    let idx_bytes: u32 = pipe.shared_ebo.index_bytes
+    let can_cache: bool = !pipe.override_single_pass_encode
+        && pipe.sort_mode == .PassDistanceFacing
+
+    // 1. Shadow multi-pass + coherent-frame persistent MDI cache (`shadow_encoder` + `shadow_indirect_buf`).
+    if can_cache && is_shadow {
+        if pipe.use_mdi && pipe.shadow_indirect_buf == 0u32 && pipe.indirect_cap_bytes > 0u64 {
+            pipe.shadow_indirect_buf = gl_api.GlDispatch.create_indirect_buffer(pipe.indirect_cap_bytes)
+        }
+        let sh_buf_ok: bool = !pipe.use_mdi || pipe.shadow_indirect_buf != 0u32
+        if sh_buf_ok {
+            pipe.shadow_encoder.index_bytes = idx_bytes
+            pipe.shadow_encoder.max_shared_quads = max_sq
+            let saved_enc: MdiCommandEncoder = std.mem.replace<MdiCommandEncoder>(
+                mut pipe.encoder,
+                std.mem.replace<MdiCommandEncoder>(mut pipe.shadow_encoder, MdiCommandEncoder.with_capacity(0u64, 0u64)),
+            )
+            let saved_ibuf: u32 = pipe.indirect_buf
+            pipe.indirect_buf = pipe.shadow_indirect_buf
+            let res_sh: (CullStats, u32) = if vtp_mdi_cache_matches(
+                pipe.shadow_mdi_cache,
+                pipe.cull_grid_dim,
+                pipe.cull_grid_epoch,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum_planes,
+                idx_bytes,
+                max_sq,
+                pipe.use_mdi,
+            ) {
+                let meta: VtpMdiCacheMeta = pipe.shadow_mdi_cache
+                vtp_apply_cached_encode_stats(meta, mut exec)
+                let need_up: bool = !meta.uploaded_gpu
+                vtp_submit_encoded_batches(
+                    mut pipe,
+                    need_up,
+                    pass,
+                    pass_u8,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    mv_mat,
+                    proj_mat,
+                    fog_params,
+                    mut exec,
+                )
+                if need_up && exec.gl_begun {
+                    pipe.shadow_mdi_cache.uploaded_gpu = true
+                }
+                (meta.cull_stats, meta.pass_sections[pass_u8.to_u64()])
+            } else {
+                let pass_secs: [u32; 4] = [0u32; 4]
+                let fresh: (CullStats, u32) = vtp_run_dense_cull_and_submit_core(
+                    mut pipe,
+                    pass,
+                    pass_u8,
+                    frustum_planes,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    mv_mat,
+                    proj_mat,
+                    fog_params,
+                    mut exec,
+                    mut pass_secs,
+                )
+                if exec.flushes <= 1u32 {
+                    pipe.shadow_mdi_cache = VtpMdiCacheMeta {
+                        valid: true,
+                        uploaded_gpu: exec.gl_begun,
+                        dim: pipe.cull_grid_dim,
+                        epoch: pipe.cull_grid_epoch,
+                        cam_x: cam_x,
+                        cam_y: cam_y,
+                        cam_z: cam_z,
+                        frustum: frustum_planes,
+                        index_bytes: idx_bytes,
+                        max_sq: max_sq,
+                        use_mdi: pipe.use_mdi,
+                        cull_stats: fresh.0,
+                        encode_stats: pipe.encoder.stats,
+                        pass_sections: pass_secs,
+                    }
+                } else {
+                    pipe.shadow_mdi_cache.valid = false
+                }
+                fresh
+            }
+            pipe.shadow_indirect_buf = pipe.indirect_buf
+            pipe.indirect_buf = saved_ibuf
+            pipe.shadow_encoder = std.mem.replace<MdiCommandEncoder>(mut pipe.encoder, move saved_enc)
+            return res_sh
+        }
+    }
+
+    // 2. Main translucent persistent MDI cache (`tl_encoder` + `tl_indirect_buf`), engaged whenever
+    //    `main_mdi_cache` is active so `.Translucent` never evicts `.Solid`/`.CutoutMipped`/`.Cutout`.
+    if can_cache && !is_shadow && pass == TerrainRenderPass.Translucent && pipe.main_mdi_cache.valid {
+        if pipe.use_mdi && pipe.tl_indirect_buf == 0u32 {
+            let tl_cap: u64 = pipe.tl_encoder.max_cmds * MDI_ELEMENTS_COMMAND_BYTES
+            if tl_cap > 0u64 {
+                pipe.tl_indirect_buf = gl_api.GlDispatch.create_indirect_buffer(tl_cap)
+            }
+        }
+        let tl_buf_ok: bool = !pipe.use_mdi || pipe.tl_indirect_buf != 0u32
+        if tl_buf_ok {
+            pipe.tl_encoder.index_bytes = idx_bytes
+            pipe.tl_encoder.max_shared_quads = max_sq
+            let saved_enc: MdiCommandEncoder = std.mem.replace<MdiCommandEncoder>(
+                mut pipe.encoder,
+                std.mem.replace<MdiCommandEncoder>(mut pipe.tl_encoder, MdiCommandEncoder.with_capacity(0u64, 0u64)),
+            )
+            let saved_ibuf: u32 = pipe.indirect_buf
+            pipe.indirect_buf = pipe.tl_indirect_buf
+            let res_tl: (CullStats, u32) = if vtp_mdi_cache_matches(
+                pipe.tl_mdi_cache,
+                pipe.cull_grid_dim,
+                pipe.cull_grid_epoch,
+                cam_x,
+                cam_y,
+                cam_z,
+                frustum_planes,
+                idx_bytes,
+                max_sq,
+                pipe.use_mdi,
+            ) {
+                let meta: VtpMdiCacheMeta = pipe.tl_mdi_cache
+                vtp_apply_cached_encode_stats(meta, mut exec)
+                let need_up: bool = !meta.uploaded_gpu
+                vtp_submit_encoded_batches(
+                    mut pipe,
+                    need_up,
+                    pass,
+                    pass_u8,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    mv_mat,
+                    proj_mat,
+                    fog_params,
+                    mut exec,
+                )
+                if need_up && exec.gl_begun {
+                    pipe.tl_mdi_cache.uploaded_gpu = true
+                }
+                (meta.cull_stats, meta.pass_sections[3u64])
+            } else {
+                let pass_secs: [u32; 4] = [0u32; 4]
+                let fresh: (CullStats, u32) = vtp_run_dense_cull_and_submit_core(
+                    mut pipe,
+                    pass,
+                    pass_u8,
+                    frustum_planes,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    mv_mat,
+                    proj_mat,
+                    fog_params,
+                    mut exec,
+                    mut pass_secs,
+                )
+                if exec.flushes <= 1u32 {
+                    pipe.tl_mdi_cache = VtpMdiCacheMeta {
+                        valid: true,
+                        uploaded_gpu: exec.gl_begun,
+                        dim: pipe.cull_grid_dim,
+                        epoch: pipe.cull_grid_epoch,
+                        cam_x: cam_x,
+                        cam_y: cam_y,
+                        cam_z: cam_z,
+                        frustum: frustum_planes,
+                        index_bytes: idx_bytes,
+                        max_sq: max_sq,
+                        use_mdi: pipe.use_mdi,
+                        cull_stats: fresh.0,
+                        encode_stats: pipe.encoder.stats,
+                        pass_sections: pass_secs,
+                    }
+                } else {
+                    pipe.tl_mdi_cache.valid = false
+                }
+                fresh
+            }
+            pipe.tl_indirect_buf = pipe.indirect_buf
+            pipe.indirect_buf = saved_ibuf
+            pipe.tl_encoder = std.mem.replace<MdiCommandEncoder>(mut pipe.encoder, move saved_enc)
+            return res_tl
+        }
+    }
+
+    // 3. Main opaque/cutout multi-pass + coherent-frame persistent MDI cache (`pipe.encoder` + `pipe.indirect_buf`).
+    if can_cache && !is_shadow && pass != TerrainRenderPass.Translucent {
+        if vtp_mdi_cache_matches(
+            pipe.main_mdi_cache,
+            pipe.cull_grid_dim,
+            pipe.cull_grid_epoch,
+            cam_x,
+            cam_y,
+            cam_z,
+            frustum_planes,
+            idx_bytes,
+            max_sq,
+            pipe.use_mdi,
+        ) {
+            let meta: VtpMdiCacheMeta = pipe.main_mdi_cache
+            vtp_apply_cached_encode_stats(meta, mut exec)
+            let need_up: bool = !meta.uploaded_gpu
+            vtp_submit_encoded_batches(
+                mut pipe,
+                need_up,
+                pass,
+                pass_u8,
+                cam_x,
+                cam_y,
+                cam_z,
+                mv_mat,
+                proj_mat,
+                fog_params,
+                mut exec,
+            )
+            if need_up && exec.gl_begun {
+                pipe.main_mdi_cache.uploaded_gpu = true
+            }
+            return (meta.cull_stats, meta.pass_sections[pass_u8.to_u64()])
+        }
+        pipe.encoder.index_bytes = idx_bytes
+        pipe.encoder.max_shared_quads = max_sq
+        let pass_secs: [u32; 4] = [0u32; 4]
+        let fresh: (CullStats, u32) = vtp_run_dense_cull_and_submit_core(
+            mut pipe,
+            pass,
+            pass_u8,
+            frustum_planes,
+            cam_x,
+            cam_y,
+            cam_z,
+            mv_mat,
+            proj_mat,
+            fog_params,
+            mut exec,
+            mut pass_secs,
+        )
+        if exec.flushes <= 1u32 {
+            pipe.main_mdi_cache = VtpMdiCacheMeta {
+                valid: true,
+                uploaded_gpu: exec.gl_begun,
+                dim: pipe.cull_grid_dim,
+                epoch: pipe.cull_grid_epoch,
+                cam_x: cam_x,
+                cam_y: cam_y,
+                cam_z: cam_z,
+                frustum: frustum_planes,
+                index_bytes: idx_bytes,
+                max_sq: max_sq,
+                use_mdi: pipe.use_mdi,
+                cull_stats: fresh.0,
+                encode_stats: pipe.encoder.stats,
+                pass_sections: pass_secs,
+            }
+        } else {
+            pipe.main_mdi_cache.valid = false
+        }
+        return fresh
+    }
+
+    // 4. Uncached fallback (`RegionPassFacing`, `override_single_pass_encode`, or standalone `.Translucent`).
+    pipe.main_mdi_cache.valid = false
+    let pass_secs: [u32; 4] = [0u32; 4]
+    vtp_run_dense_cull_and_submit_core(
+        mut pipe,
+        pass,
+        pass_u8,
+        frustum_planes,
+        cam_x,
+        cam_y,
+        cam_z,
+        mv_mat,
+        proj_mat,
+        fog_params,
+        mut exec,
+        mut pass_secs,
+    )
 }
 
 priv fn vtp_reset_pass_stats(mut pipe: VesselTerrainPipeline) {
@@ -8074,7 +8688,8 @@ priv fn vtp_commit_packed_mesh_inner(
         if !is_raw {
             vtp_key_set_insert(mut pipe.provider_keys, key)
         }
-        pipe.cull_grid_dirty = true
+        let empty_tl_changed: bool = pipe.regions[ru].tl_ebo != 0u32 || pipe.regions[ru].tl_overflow_sections > 0u32
+        vtp_notify_section_changed(mut pipe, ru, slot, key, empty_tl_changed)
         vtp_sync_vram_stats(mut pipe)
         return (true, 0u64, 0u32, 0u32, false)
     }

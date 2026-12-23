@@ -5221,6 +5221,24 @@ public final class HostCoreRuntime {
         return dispatchCore(hookBit);
     }
 
+    private static final long RENDER_GL_HOOKS_MASK =
+        HostAbi.HOOK_FRAME_BEGIN
+        | HostAbi.HOOK_TERRAIN_DRAW
+        | HostAbi.HOOK_WORLD_SHADOW
+        | HostAbi.HOOK_WORLD_GBUFFER
+        | HostAbi.HOOK_WORLD_DEFERRED
+        | HostAbi.HOOK_WORLD_TRANSLUCENT
+        | HostAbi.HOOK_WORLD_RENDER_INSTANCED
+        | HostAbi.HOOK_WORLD_POST
+        | HostAbi.HOOK_HUD_CACHE
+        | HostAbi.HOOK_HUD_2D;
+
+    private volatile Runnable preGlDispatchHook;
+
+    public void setPreGlDispatchHook(Runnable hook) {
+        this.preGlDispatchHook = hook;
+    }
+
     private int dispatchCore(long hookBit) {
         if ((hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L) {
             synchronized (chunkIngestConsumerLock) {
@@ -5242,6 +5260,10 @@ public final class HostCoreRuntime {
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
+        }
+        Runnable preGl = this.preGlDispatchHook;
+        if (preGl != null && (hookBit & RENDER_GL_HOOKS_MASK) != 0L) {
+            preGl.run();
         }
         int out = backend.dispatch(hostFrame.address(), hookBit);
         if (out < 0) {

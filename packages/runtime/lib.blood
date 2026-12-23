@@ -15,6 +15,7 @@ priv const CFG_SHADER_MSFU_HEX: str = "shader.msfu_hex"
 priv const CFG_SHADER_BLOCK_STATES_REGION: str = "shader.block_states_region"
 priv const SHADER_BLOCK_STATES_REGION_MAX_BYTES: u64 = 16_777_216u64
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
+priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 // EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
 priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
@@ -1931,6 +1932,8 @@ priv const SLOT_RUNTIME_FLAGS: u32 = 5u32
 priv const RT_FLAG_DEPTHTEX1_COPIED: u64 = 1u64 << 0u64
 priv const RT_FLAG_GBUFFER_BEGUN: u64 = 1u64 << 1u64
 priv const RT_FLAG_GEOM_DRAWN: u64 = 1u64 << 2u64
+priv const RT_FLAG_TERRAIN_STEPPED: u64 = 1u64 << 3u64
+priv const RT_FLAG_TERRAIN_BRIDGE_SYNCED: u64 = 1u64 << 4u64
 
 priv const RT_STAGE_ID_NONE: u32 = 0u32
 priv const RT_STAGE_ID_SHADOW: u32 = 1u32
@@ -2030,7 +2033,11 @@ priv fn rt_reset_gbuffer_frame_flags() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let mask: u64 = RT_FLAG_DEPTHTEX1_COPIED | RT_FLAG_GBUFFER_BEGUN | RT_FLAG_GEOM_DRAWN
+    let mask: u64 = RT_FLAG_DEPTHTEX1_COPIED
+        | RT_FLAG_GBUFFER_BEGUN
+        | RT_FLAG_GEOM_DRAWN
+        | RT_FLAG_TERRAIN_STEPPED
+        | RT_FLAG_TERRAIN_BRIDGE_SYNCED
     let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
     st.flags = st.flags & (~mask)
     std.hot.box_put<RtRuntimeAuxState>(h, move st)
@@ -3801,6 +3808,7 @@ priv fn drain_agent_actions(
             && ck != CFG_SHADER_MSFU_HEX
             && ck != CFG_SHADER_BLOCK_STATES_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
+            && ck != CFG_GL_HOST_SHADOW_ADDR
             && rt_cfg_would_change(ck, cv)
         let rc: i32 = apply_config_inner(mut core, mut mods, 0u64, move ck, move cv)
         if rc == 0i32 {
@@ -7070,6 +7078,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     if core.agent.ready {
         let _ev_seq: u64 = agent.push_event(mut core.agent, "process_exit", "{\"reason\":\"shutdown\"}")
     }
+    sys.SysC.msys_gl_set_host_shadow_addr(0u64)
     agent.stop_server(mut core.agent)
     if mods.bloodstream.dirty_config {
         save_bcfg(core.game_dir, mut mods.bloodstream)
@@ -7369,6 +7378,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             if t_reb1 > t_reb0 {
                 fb_rebuild_ns = t_reb1 - t_reb0
             }
+            rt_set_runtime_flag(RT_FLAG_TERRAIN_STEPPED, true)
             rt_set_bridge_terrain_host_pass_active(bh, tp_fb_active)
         } else {
             rt_set_bridge_terrain_host_pass_active(bh, false)
@@ -7781,18 +7791,26 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
             let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
             let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
-            let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
-            let tp_active: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
-                core.gl_ready,
-                allow_tp_draw,
-                cam_x,
-                cam_y,
-                cam_z,
-                RT_TERRAIN_REBUILD_BUDGET,
-                false,
-                wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
-                true,
-            )
+            let frame_idx_td: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+            let tp_active: bool = if frame_idx_td > 0u64
+                && rt_get_runtime_flag(RT_FLAG_TERRAIN_STEPPED)
+                && !rt_gl_aux_has_pending_terrain_work()
+            {
+                rt_gl_aux_terrain_pipe_active(core.gl_ready)
+            } else {
+                let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
+                rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
+                    core.gl_ready,
+                    allow_tp_draw,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    RT_TERRAIN_REBUILD_BUDGET,
+                    false,
+                    frame_idx_td,
+                    true,
+                )
+            }
             rt_set_bridge_terrain_host_pass_active(bh, tp_active)
             let raw_req_mask: u32 = core.frame.bytes[wire.HF_TERRAIN_REQ_PASS_MASK].to_u32()
             let is_shadow_req: bool = shaded_gb_ready && (raw_req_mask & 0x20u32) != 0u32
@@ -7803,7 +7821,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 ev_ctx.hook_id = 41u16
                 ev_ctx.flags = host_req_mask
                 ev_ctx.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
-                sync_bridge_from_core(mut core, false, false, frame_addr)
+                if frame_idx_td == 0u64 || !rt_get_runtime_flag(RT_FLAG_TERRAIN_BRIDGE_SYNCED) {
+                    sync_bridge_from_core(mut core, false, false, frame_addr)
+                    if frame_idx_td > 0u64 {
+                        rt_set_runtime_flag(RT_FLAG_TERRAIN_BRIDGE_SYNCED, true)
+                    }
+                }
                 rt_set_bridge_current_event(ev_ctx)
                 out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
                 rt_set_bridge_current_event(marrow.event_context_empty())
@@ -7878,7 +7901,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                                 else if pi_sh == 1u32 { 9i32 }
                                 else if pi_sh == 2u32 { 10i32 }
                                 else { 17i32 }
-                            gl_api.GlDispatch.save_state()
+                            gl_api.GlDispatch.save_state_minimal()
                             let mut_res: (bool, i32, i32, bool, bool) = bloodstream.bs_bind_tv20_stage_pass(
                                 mut mods.bloodstream,
                                 st_name,
@@ -7893,7 +7916,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                             if newly {
                                 gl_api.GlDispatch.restore_state()
                                 rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
-                                gl_api.GlDispatch.save_state()
+                                gl_api.GlDispatch.save_state_minimal()
                                 let r2: (bool, i32, i32, bool, bool) = bloodstream.bs_bind_tv20_stage_pass(
                                     mut mods.bloodstream,
                                     st_name,
@@ -9358,6 +9381,19 @@ priv fn apply_config_inner(
             std.hot.box_put<HostBridge>(bh_l, move b_l)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
         }
+    } else if key == CFG_GL_HOST_SHADOW_ADDR {
+        if val.len() == 0u64 || val == "0" {
+            sys.SysC.msys_gl_set_host_shadow_addr(0u64)
+            return 0i32
+        }
+        let .Some((addr, slen)) = rt_parse_ring_desc(val) else {
+            return -2i32
+        }
+        if slen < 192u64 {
+            return -2i32
+        }
+        sys.SysC.msys_gl_set_host_shadow_addr(addr)
+        return 0i32
     } else if key == CFG_SHADER_MSFU_HEX {
         let raw_hex: [u8] = val
         let raw_buf: [u8; 992] = [0u8; 992]
@@ -9688,6 +9724,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_SHADER_MSFU_HEX
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
+        && key != CFG_GL_HOST_SHADOW_ADDR
         && rt_cfg_would_change(key, val)
     let rc: i32 = apply_config_inner(mut core, mut mods, flags, move key, move val)
     if rc == 0i32 && want_reload {

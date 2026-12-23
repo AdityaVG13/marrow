@@ -4279,8 +4279,8 @@ public final class PatcherV2Test {
         Mc21PatchPlan idHeadless = Mc21PatchPlan.resolve(idSym, true, false, null);
         check(idHeadless.targetClassCount() == 24,
             "identity 1.21.1 plan preserves exact 24 primary classes (got " + idHeadless.targetClassCount() + ")");
-        check(idHeadless.totalHooks() == 61,
-            "identity 1.21.1 plan preserves exact 61 resolved hooks (got " + idHeadless.totalHooks() + ")");
+        check(idHeadless.totalHooks() == 69,
+            "identity 1.21.1 plan preserves exact 69 resolved hooks (got " + idHeadless.totalHooks() + ")");
         check(idHeadless.unresolvedRequired().isEmpty(), "identity 1.21.1 plan has 0 unresolved required");
         check(idHeadless.unresolvedOptional().isEmpty(), "identity 1.21.1 plan has 0 unresolved optional");
         check(idHeadless.classPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY) == null,
@@ -4934,8 +4934,8 @@ public final class PatcherV2Test {
         check(idHeadless.targetClassCount() == 24,
             "oldLighting keeps identity 1.21.1 plan at exact 24 primary classes (got "
                 + idHeadless.targetClassCount() + ")");
-        check(idHeadless.totalHooks() == 61,
-            "oldLighting keeps identity 1.21.1 plan at exact 61 hooks (got " + idHeadless.totalHooks() + ")");
+        check(idHeadless.totalHooks() == 69,
+            "oldLighting keeps identity 1.21.1 plan at exact 69 hooks (got " + idHeadless.totalHooks() + ")");
         check(idHeadless.auxiliaryClassPlans().size() == 2,
             "oldLighting keeps identity 1.21.1 auxiliaryClassPlans at 2 (ClientLevel is primary)");
         check(idHeadless.unresolvedRequired().isEmpty() && idHeadless.unresolvedOptional().isEmpty(),
@@ -5823,9 +5823,9 @@ public final class PatcherV2Test {
         SymbolTable idSym = SymbolTable.identity(MC_26_1_2);
         Mc21PatchPlan idClient = Mc21PatchPlan.resolve(idSym, true, false, null);
         Mc21PatchPlan idServer = Mc21PatchPlan.resolve(idSym, false, true, null);
-        check(idClient.targetClassCount() == 24 && idClient.totalHooks() == 61
+        check(idClient.targetClassCount() == 24 && idClient.totalHooks() == 69
             && idClient.unresolvedRequired().isEmpty() && idClient.unresolvedOptional().isEmpty(),
-            "identity plan keeps 24 primary classes, 61 hooks, 0 unresolved");
+            "identity plan keeps 24 primary classes, 69 hooks, 0 unresolved");
         check(idClient.auxiliaryClassPlanByMojang(mojangRebuild) != null,
             "identity client plan attaches RebuildTask auxiliary plan");
         check(idServer.auxiliaryClassPlanByMojang(mojangRebuild) == null,

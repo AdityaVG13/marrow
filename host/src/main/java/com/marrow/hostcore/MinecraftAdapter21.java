@@ -873,6 +873,12 @@ public final class MinecraftAdapter21
         if (gb != null) {
             gb.setFastHostStateRestore(true);
         }
+        runtime.setPreGlDispatchHook(new Runnable() {
+            @Override
+            public void run() {
+                syncHostGlShadowPreDispatch();
+            }
+        });
     }
 
     public HostCoreRuntime runtime() { return runtime; }
@@ -1066,6 +1072,8 @@ public final class MinecraftAdapter21
     /** Detaches this adapter from {@link MarrowBridge} and {@link HostCoreRuntime}. */
     public synchronized void uninstall() {
         installed = false;
+        runtime.setPreGlDispatchHook(null);
+        releaseHostGlShadow();
         quitRequested = false;
         lastFrameNs = 0L;
         resetSlowFrameJava();
@@ -1752,7 +1760,18 @@ public final class MinecraftAdapter21
         if (isShadow && !shadedMdi) {
             return false;
         }
-        if (gbEnabled && !isShadow) {
+        long curFrame = runtime.frameCount();
+        boolean terrainSyncedThisFrame = !isShadow
+            && curFrame > 0L
+            && curFrame == this.lastTerrainSyncFrame
+            && gbEnabled == this.lastTerrainSyncGb
+            && shaderActive == this.lastTerrainSyncShader
+            && camX == this.lastTerrainCamX
+            && camY == this.lastTerrainCamY
+            && camZ == this.lastTerrainCamZ
+            && frustumMat == this.lastTerrainMvRef
+            && projMat == this.lastTerrainProjRef;
+        if (gbEnabled && !isShadow && !terrainSyncedThisFrame) {
             if (Double.isFinite(camX) && Double.isFinite(camY) && Double.isFinite(camZ)) {
                 RenderFrameSync rfs = runtime.renderFrameSync();
                 if (camX != rfs.getCamX() || camY != rfs.getCamY() || camZ != rfs.getCamZ()) {
@@ -1777,24 +1796,34 @@ public final class MinecraftAdapter21
         if (passBit == 0 || passBit == HostAbi.TERRAIN_PASS_BIT_TRIPWIRE) {
             return false;
         }
-        if (!isShadow) {
-            if (Double.isFinite(camX) && Double.isFinite(camY) && Double.isFinite(camZ)) {
-                RenderFrameSync rfs = runtime.renderFrameSync();
-                if (camX != rfs.getCamX() || camY != rfs.getCamY() || camZ != rfs.getCamZ()) {
-                    rfs.setCamera(camX, camY, camZ, rfs.getYaw(), rfs.getPitch());
-                }
-            }
-            if (!gbEnabled) {
-                syncWorldMatrices(frustumMat, projMat);
-                runtime.flushRenderToHostFrame();
-            }
-        }
         OffHeapRegion frame = runtime.hostFrame();
         if (frame == null) {
             return false;
         }
-        if (!shaderActive) {
-            syncTerrainFogToHostFrame(hnd, frame);
+        if (!isShadow && !terrainSyncedThisFrame) {
+            if (!gbEnabled) {
+                if (Double.isFinite(camX) && Double.isFinite(camY) && Double.isFinite(camZ)) {
+                    RenderFrameSync rfs = runtime.renderFrameSync();
+                    if (camX != rfs.getCamX() || camY != rfs.getCamY() || camZ != rfs.getCamZ()) {
+                        rfs.setCamera(camX, camY, camZ, rfs.getYaw(), rfs.getPitch());
+                    }
+                }
+                syncWorldMatrices(frustumMat, projMat);
+                runtime.flushRenderToHostFrame();
+            }
+            if (!shaderActive) {
+                syncTerrainFogToHostFrame(hnd, frame);
+            }
+            if (curFrame > 0L) {
+                this.lastTerrainSyncFrame = curFrame;
+                this.lastTerrainSyncGb = gbEnabled;
+                this.lastTerrainSyncShader = shaderActive;
+                this.lastTerrainCamX = camX;
+                this.lastTerrainCamY = camY;
+                this.lastTerrainCamZ = camZ;
+                this.lastTerrainMvRef = frustumMat;
+                this.lastTerrainProjRef = projMat;
+            }
         }
         int wireReq = isShadow ? (passBit | 0x20) : passBit;
         frame.putByte(HostAbi.HF_TERRAIN_REQ_PASS_MASK, (byte) wireReq);
@@ -1814,6 +1843,425 @@ public final class MinecraftAdapter21
         return drew;
     }
 
+    private OffHeapRegion hostGlShadowRegion;
+    private boolean hostGlShadowPublished;
+    private volatile GlStateShadowReader glShadowReader;
+    private volatile ClassLoader glShadowProbedLoader;
+    private volatile boolean glShadowProbed;
+
+    private static final int MGLS_MAGIC = 0x4D474C53;
+    private static final int MGLS_BYTES = 192;
+    private static final int MGLS_VALID_CAPS     = 1 << 0;
+    private static final int MGLS_VALID_TEX0_11  = 1 << 1;
+    private static final int MGLS_VALID_FBO      = 1 << 2;
+    private static final int MGLS_VALID_VIEWPORT = 1 << 3;
+    private static final int MGLS_VALID_PROGRAM  = 1 << 4;
+    private static final int MGLS_VALID_VAO_BUF  = 1 << 5;
+    private static final int MGLS_FAST_CLEAR     = 1 << 6;
+    private static final int MGLS_UBO0_5_UNUSED     = 1 << 7;
+    private static final int MGLS_VALID_ELEMENT_BUF = 1 << 8;
+
+    private static final class GlStateShadowReader {
+        final MethodHandle gBlendEnabled;
+        final MethodHandle gBlendSrcRgb;
+        final MethodHandle gBlendDstRgb;
+        final MethodHandle gBlendSrcA;
+        final MethodHandle gBlendDstA;
+
+        final MethodHandle gDepthTest;
+        final MethodHandle gDepthMask;
+        final MethodHandle gDepthFunc;
+
+        final MethodHandle gCullEnabled;
+        final MethodHandle gScissorEnabled;
+
+        final MethodHandle gCmR;
+        final MethodHandle gCmG;
+        final MethodHandle gCmB;
+        final MethodHandle gCmA;
+
+        final MethodHandle gActiveTexture;
+        final MethodHandle[] gTexBindings;
+
+        final MethodHandle gVpX;
+        final MethodHandle gVpY;
+        final MethodHandle gVpW;
+        final MethodHandle gVpH;
+
+        private GlStateShadowReader(
+            MethodHandle gBlendEnabled,
+            MethodHandle gBlendSrcRgb, MethodHandle gBlendDstRgb, MethodHandle gBlendSrcA, MethodHandle gBlendDstA,
+            MethodHandle gDepthTest, MethodHandle gDepthMask, MethodHandle gDepthFunc,
+            MethodHandle gCullEnabled, MethodHandle gScissorEnabled,
+            MethodHandle gCmR, MethodHandle gCmG, MethodHandle gCmB, MethodHandle gCmA,
+            MethodHandle gActiveTexture, MethodHandle[] gTexBindings,
+            MethodHandle gVpX, MethodHandle gVpY, MethodHandle gVpW, MethodHandle gVpH
+        ) {
+            this.gBlendEnabled = gBlendEnabled;
+            this.gBlendSrcRgb = gBlendSrcRgb;
+            this.gBlendDstRgb = gBlendDstRgb;
+            this.gBlendSrcA = gBlendSrcA;
+            this.gBlendDstA = gBlendDstA;
+            this.gDepthTest = gDepthTest;
+            this.gDepthMask = gDepthMask;
+            this.gDepthFunc = gDepthFunc;
+            this.gCullEnabled = gCullEnabled;
+            this.gScissorEnabled = gScissorEnabled;
+            this.gCmR = gCmR;
+            this.gCmG = gCmG;
+            this.gCmB = gCmB;
+            this.gCmA = gCmA;
+            this.gActiveTexture = gActiveTexture;
+            this.gTexBindings = gTexBindings;
+            this.gVpX = gVpX;
+            this.gVpY = gVpY;
+            this.gVpW = gVpW;
+            this.gVpH = gVpH;
+        }
+
+        private static Field[] nonStaticFieldsOfType(Class<?> cls, Class<?> wantType, int wantCount) {
+            Field[] decl = cls.getDeclaredFields();
+            List<Field> out = new ArrayList<Field>(wantCount);
+            for (int i = 0; i < decl.length; i++) {
+                Field f = decl[i];
+                if (Modifier.isStatic(f.getModifiers())) continue;
+                if (wantType == Object.class) {
+                    if (!f.getType().isPrimitive()) {
+                        f.setAccessible(true);
+                        out.add(f);
+                    }
+                } else if (f.getType() == wantType) {
+                    f.setAccessible(true);
+                    out.add(f);
+                }
+            }
+            return out.size() == wantCount ? out.toArray(new Field[wantCount]) : null;
+        }
+
+        static GlStateShadowReader tryBind(ClassLoader cl) {
+            if (cl == null) return null;
+            try {
+                Class<?> gsm = Class.forName("com.mojang.blaze3d.platform.GlStateManager", false, cl);
+                MethodHandles.Lookup lk = MethodHandles.lookup();
+
+                Field fBlend = gsm.getDeclaredField("BLEND");
+                fBlend.setAccessible(true);
+                Object blendObj = fBlend.get(null);
+                if (blendObj == null) return null;
+                Field[] blendObjRef = nonStaticFieldsOfType(blendObj.getClass(), Object.class, 1);
+                Field[] blendInts = nonStaticFieldsOfType(blendObj.getClass(), int.class, 4);
+                if (blendObjRef == null || blendInts == null) return null;
+                Object blendMode = blendObjRef[0].get(blendObj);
+                if (blendMode == null) return null;
+                Field[] boolStField = nonStaticFieldsOfType(blendMode.getClass(), boolean.class, 1);
+                if (boolStField == null) return null;
+                MethodHandle gBoolEnabled = lk.unreflectGetter(boolStField[0]);
+
+                Field fDepth = gsm.getDeclaredField("DEPTH");
+                fDepth.setAccessible(true);
+                Object depthObj = fDepth.get(null);
+                if (depthObj == null) return null;
+                Field[] depthObjRef = nonStaticFieldsOfType(depthObj.getClass(), Object.class, 1);
+                Field[] depthBools = nonStaticFieldsOfType(depthObj.getClass(), boolean.class, 1);
+                Field[] depthInts = nonStaticFieldsOfType(depthObj.getClass(), int.class, 1);
+                if (depthObjRef == null || depthBools == null || depthInts == null) return null;
+                Object depthMode = depthObjRef[0].get(depthObj);
+                if (depthMode == null || depthMode.getClass() != blendMode.getClass()) return null;
+
+                Field fCull = gsm.getDeclaredField("CULL");
+                fCull.setAccessible(true);
+                Object cullObj = fCull.get(null);
+                if (cullObj == null) return null;
+                Field[] cullObjRef = nonStaticFieldsOfType(cullObj.getClass(), Object.class, 1);
+                if (cullObjRef == null) return null;
+                Object cullMode = cullObjRef[0].get(cullObj);
+                if (cullMode == null || cullMode.getClass() != blendMode.getClass()) return null;
+
+                Field fScissor = gsm.getDeclaredField("SCISSOR");
+                fScissor.setAccessible(true);
+                Object scissorObj = fScissor.get(null);
+                if (scissorObj == null) return null;
+                Field[] scissorObjRef = nonStaticFieldsOfType(scissorObj.getClass(), Object.class, 1);
+                if (scissorObjRef == null) return null;
+                Object scissorMode = scissorObjRef[0].get(scissorObj);
+                if (scissorMode == null || scissorMode.getClass() != blendMode.getClass()) return null;
+
+                Field fCm = gsm.getDeclaredField("COLOR_MASK");
+                fCm.setAccessible(true);
+                Object cmObj = fCm.get(null);
+                if (cmObj == null) return null;
+                Field[] cmBools = nonStaticFieldsOfType(cmObj.getClass(), boolean.class, 4);
+                if (cmBools == null) return null;
+
+                Field fAct = gsm.getDeclaredField("activeTexture");
+                fAct.setAccessible(true);
+                MethodHandle gAct = lk.unreflectGetter(fAct);
+
+                Field fTex = gsm.getDeclaredField("TEXTURES");
+                fTex.setAccessible(true);
+                Object[] rawTex = (Object[]) fTex.get(null);
+                if (rawTex == null || rawTex.length < 12 || rawTex[0] == null) return null;
+                Object[] tex12 = new Object[12];
+                System.arraycopy(rawTex, 0, tex12, 0, 12);
+                Field[] texInts = nonStaticFieldsOfType(tex12[0].getClass(), int.class, 1);
+                if (texInts == null) return null;
+                MethodHandle gTexBind = lk.unreflectGetter(texInts[0]);
+
+                Object vpObj = null;
+                Field[] vpInts = null;
+                Class<?>[] inner = gsm.getDeclaredClasses();
+                for (int i = 0; i < inner.length; i++) {
+                    Class<?> ic = inner[i];
+                    if (ic.isEnum()) {
+                        Object[] consts = ic.getEnumConstants();
+                        if (consts != null && consts.length == 1 && consts[0] != null) {
+                            Field[] cand = nonStaticFieldsOfType(ic, int.class, 4);
+                            if (cand != null) {
+                                vpObj = consts[0];
+                                vpInts = cand;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (vpObj == null || vpInts == null) return null;
+
+                MethodType mtBool = MethodType.methodType(boolean.class);
+                MethodType mtInt = MethodType.methodType(int.class);
+                MethodHandle[] texGetters = new MethodHandle[12];
+                for (int u = 0; u < 12; u++) {
+                    texGetters[u] = gTexBind.bindTo(tex12[u]).asType(mtInt);
+                }
+                return new GlStateShadowReader(
+                    gBoolEnabled.bindTo(blendMode).asType(mtBool),
+                    lk.unreflectGetter(blendInts[0]).bindTo(blendObj).asType(mtInt),
+                    lk.unreflectGetter(blendInts[1]).bindTo(blendObj).asType(mtInt),
+                    lk.unreflectGetter(blendInts[2]).bindTo(blendObj).asType(mtInt),
+                    lk.unreflectGetter(blendInts[3]).bindTo(blendObj).asType(mtInt),
+                    gBoolEnabled.bindTo(depthMode).asType(mtBool),
+                    lk.unreflectGetter(depthBools[0]).bindTo(depthObj).asType(mtBool),
+                    lk.unreflectGetter(depthInts[0]).bindTo(depthObj).asType(mtInt),
+                    gBoolEnabled.bindTo(cullMode).asType(mtBool),
+                    gBoolEnabled.bindTo(scissorMode).asType(mtBool),
+                    lk.unreflectGetter(cmBools[0]).bindTo(cmObj).asType(mtBool),
+                    lk.unreflectGetter(cmBools[1]).bindTo(cmObj).asType(mtBool),
+                    lk.unreflectGetter(cmBools[2]).bindTo(cmObj).asType(mtBool),
+                    lk.unreflectGetter(cmBools[3]).bindTo(cmObj).asType(mtBool),
+                    gAct.asType(mtInt),
+                    texGetters,
+                    lk.unreflectGetter(vpInts[0]).bindTo(vpObj).asType(mtInt),
+                    lk.unreflectGetter(vpInts[1]).bindTo(vpObj).asType(mtInt),
+                    lk.unreflectGetter(vpInts[2]).bindTo(vpObj).asType(mtInt),
+                    lk.unreflectGetter(vpInts[3]).bindTo(vpObj).asType(mtInt)
+                );
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+        }
+    }
+
+    private void syncHostGlShadowPreDispatch() {
+        Thread rt = this.renderThread;
+        if (rt == null || Thread.currentThread() != rt || !runtime.isInitialized()) {
+            return;
+        }
+        OffHeapRegion reg = this.hostGlShadowRegion;
+        if (reg == null) {
+            if (runtime.isShutdown()) {
+                return;
+            }
+            reg = runtime.backend().allocAligned(MGLS_BYTES, HostAbi.ALIGNMENT);
+            if (reg != null && reg.address() != 0L) {
+                reg.putInt(0x84L, -1);
+                reg.putInt(0x88L, 0);
+            }
+            this.hostGlShadowRegion = reg;
+            this.hostGlShadowPublished = false;
+        }
+        if (reg == null || reg.address() == 0L) {
+            return;
+        }
+        if (!this.hostGlShadowPublished) {
+            int rc = runtime.setConfig("gl.host_shadow_addr",
+                Long.toUnsignedString(reg.address()) + ":" + MGLS_BYTES);
+            if (rc >= 0) {
+                this.hostGlShadowPublished = true;
+            } else {
+                return;
+            }
+        }
+        ClassLoader cl = resolveGameClassLoader();
+        GlStateShadowReader rdr = this.glShadowReader;
+        if ((!this.glShadowProbed || this.glShadowProbedLoader != cl) && cl != null) {
+            this.glShadowProbedLoader = cl;
+            this.glShadowProbed = true;
+            rdr = GlStateShadowReader.tryBind(cl);
+            this.glShadowReader = rdr;
+        }
+        if (rdr == null) {
+            reg.putInt(0x00L, 0);
+            return;
+        }
+
+        try {
+            ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+            boolean isShadow = this.inShadowPass || (gb != null && gb.isInShadowPass());
+            int valid = MGLS_FAST_CLEAR | MGLS_UBO0_5_UNUSED;
+
+            if (MarrowBridge.trackedGlProgramValid) {
+                reg.putInt(0x08L, MarrowBridge.trackedGlProgram);
+                valid |= MGLS_VALID_PROGRAM;
+            }
+            if (isShadow && this.shadowDriver != null && this.shadowDriver.activeShadowFbo() > 0) {
+                int sfbo = this.shadowDriver.activeShadowFbo();
+                int sres = this.shadowDriver.activeShadowResolution();
+                reg.putInt(0x0CL, sfbo);
+                reg.putInt(0x10L, sfbo);
+                valid |= MGLS_VALID_FBO;
+                if (sres > 0) {
+                    reg.putInt(0x20L, 0);
+                    reg.putInt(0x24L, 0);
+                    reg.putInt(0x28L, sres);
+                    reg.putInt(0x2CL, sres);
+                    valid |= MGLS_VALID_VIEWPORT;
+                }
+            } else {
+                if (MarrowBridge.trackedGlFboValid) {
+                    reg.putInt(0x0CL, MarrowBridge.trackedGlDrawFbo);
+                    reg.putInt(0x10L, MarrowBridge.trackedGlReadFbo);
+                    valid |= MGLS_VALID_FBO;
+                }
+                int vx = (int) rdr.gVpX.invokeExact();
+                int vy = (int) rdr.gVpY.invokeExact();
+                int vw = (int) rdr.gVpW.invokeExact();
+                int vh = (int) rdr.gVpH.invokeExact();
+                if (vw > 0 && vh > 0) {
+                    reg.putInt(0x20L, vx);
+                    reg.putInt(0x24L, vy);
+                    reg.putInt(0x28L, vw);
+                    reg.putInt(0x2CL, vh);
+                    valid |= MGLS_VALID_VIEWPORT;
+                }
+            }
+
+            if (MarrowBridge.trackedGlVaoBufValid) {
+                reg.putInt(0x14L, MarrowBridge.trackedGlVao);
+                reg.putInt(0x18L, MarrowBridge.trackedGlArrayBuf);
+                valid |= MGLS_VALID_VAO_BUF;
+                if (MarrowBridge.trackedGlElementBufValid) {
+                    reg.putInt(0x1CL, MarrowBridge.trackedGlElementBuf);
+                    valid |= MGLS_VALID_ELEMENT_BUF;
+                }
+            }
+
+            if (MarrowBridge.trackedGlActiveJavaDirty) {
+                MarrowBridge.trackedGlActiveJavaDirty = false;
+                reg.putInt(0x84L, -1);
+            }
+            int jTexDirty = MarrowBridge.trackedGlTexJavaDirtyMask;
+            if (jTexDirty != 0) {
+                MarrowBridge.trackedGlTexJavaDirtyMask = 0;
+                int cMask = reg.getInt(0x88L);
+                if ((cMask & jTexDirty) != 0) {
+                    reg.putInt(0x88L, cMask & ~jTexDirty);
+                }
+            }
+
+            int au = (int) rdr.gActiveTexture.invokeExact();
+            if (au >= 0 && au < 32) {
+                reg.putInt(0x30L, au);
+                MethodHandle[] tg = rdr.gTexBindings;
+                for (int u = 0; u < 12; u++) {
+                    int tid = (int) tg[u].invokeExact();
+                    reg.putInt(0x50L + (long) u * 4L, tid > 0 ? tid : 0);
+                }
+                valid |= MGLS_VALID_TEX0_11;
+            }
+
+            if (isShadow) {
+                // Inside ShaderShadowPassDriver: known shadow-pass fixed scalar caps.
+                boolean shCull = this.shadowDriver != null && this.shadowDriver.isFaceCullingEnabled();
+                int capBits = (1 << 1) | (1 << 2) | (shCull ? (1 << 3) : 0) | (0x0F << 8);
+                reg.putInt(0x34L, 1);
+                reg.putInt(0x38L, 0);
+                reg.putInt(0x3CL, 1);
+                reg.putInt(0x40L, 0);
+                reg.putInt(0x44L, 0x8006);
+                reg.putInt(0x48L, 0x8006);
+                reg.putInt(0x4CL, 0x0203); // GL_LEQUAL
+                reg.putInt(0x80L, capBits);
+                valid |= MGLS_VALID_CAPS;
+            } else {
+                boolean blEn = (boolean) rdr.gBlendEnabled.invokeExact();
+                boolean dpEn = (boolean) rdr.gDepthTest.invokeExact();
+                boolean dpMk = (boolean) rdr.gDepthMask.invokeExact();
+                boolean cuEn = (boolean) rdr.gCullEnabled.invokeExact();
+                boolean scEn = (boolean) rdr.gScissorEnabled.invokeExact();
+                boolean cmR = (boolean) rdr.gCmR.invokeExact();
+                boolean cmG = (boolean) rdr.gCmG.invokeExact();
+                boolean cmB = (boolean) rdr.gCmB.invokeExact();
+                boolean cmA = (boolean) rdr.gCmA.invokeExact();
+                int cmMask = (cmR ? 1 : 0) | (cmG ? 2 : 0) | (cmB ? 4 : 0) | (cmA ? 8 : 0);
+                int capBits = (blEn ? (1 << 0) : 0)
+                    | (dpEn ? (1 << 1) : 0)
+                    | (dpMk ? (1 << 2) : 0)
+                    | (cuEn ? (1 << 3) : 0)
+                    | (scEn ? (1 << 4) : 0)
+                    | (cmMask << 8);
+                reg.putInt(0x34L, (int) rdr.gBlendSrcRgb.invokeExact());
+                reg.putInt(0x38L, (int) rdr.gBlendDstRgb.invokeExact());
+                reg.putInt(0x3CL, (int) rdr.gBlendSrcA.invokeExact());
+                reg.putInt(0x40L, (int) rdr.gBlendDstA.invokeExact());
+                int beq = MarrowBridge.trackedGlBlendEq > 0 ? MarrowBridge.trackedGlBlendEq : 0x8006;
+                reg.putInt(0x44L, beq);
+                reg.putInt(0x48L, beq);
+                reg.putInt(0x4CL, (int) rdr.gDepthFunc.invokeExact());
+                reg.putInt(0x80L, capBits);
+                valid |= MGLS_VALID_CAPS;
+            }
+
+            reg.putInt(0x04L, valid);
+            reg.putInt(0x00L, MGLS_MAGIC);
+        } catch (Throwable t) {
+            reg.putInt(0x00L, 0);
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private void releaseHostGlShadow() {
+        this.hostGlShadowPublished = false;
+        this.glShadowReader = null;
+        this.glShadowProbedLoader = null;
+        this.glShadowProbed = false;
+        OffHeapRegion reg = this.hostGlShadowRegion;
+        if (reg != null) {
+            try {
+                reg.putInt(0x00L, 0);
+                if (runtime.isInitialized() && reg.address() != 0L) {
+                    runtime.setConfig("gl.host_shadow_addr", "0");
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+            }
+        }
+    }
+
+    private long lastTerrainSyncFrame = -1L;
+    private boolean lastTerrainSyncGb;
+    private boolean lastTerrainSyncShader;
+    private double lastTerrainCamX;
+    private double lastTerrainCamY;
+    private double lastTerrainCamZ;
+    private Object lastTerrainMvRef;
+    private Object lastTerrainProjRef;
+
     private void clearCachedTerrainRenderTypes() {
         this.terrainRtHandles = null;
         this.cachedRtSolid = null;
@@ -1821,6 +2269,9 @@ public final class MinecraftAdapter21
         this.cachedRtCutout = null;
         this.cachedRtTranslucent = null;
         this.cachedRtTripwire = null;
+        this.lastTerrainSyncFrame = -1L;
+        this.lastTerrainMvRef = null;
+        this.lastTerrainProjRef = null;
     }
 
     private int classifyTerrainRenderType(Handles hnd, Object renderType) {

@@ -1104,11 +1104,107 @@ public final class MarrowBridge {
      * Fast-path interceptor for patched {@code glUseProgram(int)} calls.
      * Exits on a single volatile read (13 bytes) when inactive so HotSpot inlines it.
      */
-    public static int onGlUseProgram(int program) {
-        if (!gbufferInterceptActive) {
-            return program;
+    // Render-thread OpenGL binding shadow trackers (plain ints; render-thread only).
+    public static int trackedGlProgram;
+    public static boolean trackedGlProgramValid = true;
+    public static int trackedGlDrawFbo;
+    public static int trackedGlReadFbo;
+    public static boolean trackedGlFboValid;
+    public static int trackedGlVao;
+    public static int trackedGlArrayBuf;
+    public static int trackedGlElementBuf;
+    public static boolean trackedGlVaoBufValid = true;
+    public static boolean trackedGlElementBufValid = true;
+    public static int trackedGlBlendEq = 0x8006; // GL_FUNC_ADD
+    public static int trackedGlActiveUnit;
+    public static boolean trackedGlActiveJavaDirty;
+    public static int trackedGlTexJavaDirtyMask;
+
+    public static void recordGlUseProgram(int program) {
+        trackedGlProgram = program >= 0 ? program : 0;
+        trackedGlProgramValid = true;
+    }
+
+    public static void recordGlBindFramebuffer(int target, int fbo) {
+        int id = fbo >= 0 ? fbo : 0;
+        if (target == 0x8D40) { // GL_FRAMEBUFFER
+            trackedGlDrawFbo = id;
+            trackedGlReadFbo = id;
+            trackedGlFboValid = true;
+        } else if (target == 0x8CA9) { // GL_DRAW_FRAMEBUFFER
+            trackedGlDrawFbo = id;
+        } else if (target == 0x8CA8) { // GL_READ_FRAMEBUFFER
+            trackedGlReadFbo = id;
         }
-        return onGlUseProgramSlow(program);
+    }
+
+    public static void onGlBindVertexArray(int vao) {
+        trackedGlVao = vao >= 0 ? vao : 0;
+        trackedGlElementBufValid = (vao == 0);
+        if (vao == 0) {
+            trackedGlElementBuf = 0;
+        }
+    }
+
+    public static void onGlBindBuffer(int target, int buf) {
+        int id = buf >= 0 ? buf : 0;
+        if (target == 0x8892) { // GL_ARRAY_BUFFER
+            trackedGlArrayBuf = id;
+        } else if (target == 0x8893) { // GL_ELEMENT_ARRAY_BUFFER
+            trackedGlElementBuf = id;
+            trackedGlElementBufValid = true;
+        }
+    }
+
+    public static void onGlBlendEquation(int mode) {
+        if (mode > 0) {
+            trackedGlBlendEq = mode;
+        }
+    }
+
+    public static void onGlActiveTexture(int glEnum) {
+        int u = glEnum - 0x84C0; // GL_TEXTURE0
+        if (u >= 0 && u < 32) {
+            trackedGlActiveUnit = u;
+            trackedGlActiveJavaDirty = true;
+        }
+    }
+
+    public static void onGlBindTexture(int tex) {
+        int u = trackedGlActiveUnit;
+        if (u >= 0 && u < 12) {
+            trackedGlTexJavaDirtyMask |= (1 << u);
+        }
+    }
+
+    public static void onGlDeleteTexture(int tex) {
+        trackedGlTexJavaDirtyMask = 0xFFF;
+    }
+
+    public static void onGlDeleteVertexArrays(int vao) {
+        if (vao > 0 && trackedGlVao == vao) {
+            trackedGlVao = 0;
+            trackedGlElementBuf = 0;
+            trackedGlElementBufValid = true;
+        }
+    }
+
+    public static void onGlDeleteBuffers(int buf) {
+        if (buf > 0) {
+            if (trackedGlArrayBuf == buf) {
+                trackedGlArrayBuf = 0;
+            }
+            if (trackedGlElementBuf == buf) {
+                trackedGlElementBuf = 0;
+            }
+        }
+    }
+
+    public static int onGlUseProgram(int program) {
+        int eff = !gbufferInterceptActive ? program : onGlUseProgramSlow(program);
+        trackedGlProgram = eff >= 0 ? eff : 0;
+        trackedGlProgramValid = true;
+        return eff;
     }
 
     private static int onGlUseProgramSlow(int program) {
@@ -1132,10 +1228,11 @@ public final class MarrowBridge {
      * Exits on a single volatile read (14 bytes) when inactive so HotSpot inlines it.
      */
     public static int onGlBindFramebuffer(int target, int fbo) {
-        if ((!gbufferInterceptActive && !gbufferFboLockActive) || gbufferDrawDetachPending) {
-            return fbo;
-        }
-        return onGlBindFramebufferSlow(target, fbo);
+        int eff = ((!gbufferInterceptActive && !gbufferFboLockActive) || gbufferDrawDetachPending)
+            ? fbo
+            : onGlBindFramebufferSlow(target, fbo);
+        recordGlBindFramebuffer(target, eff);
+        return eff;
     }
 
     private static int onGlBindFramebufferSlow(int target, int fbo) {

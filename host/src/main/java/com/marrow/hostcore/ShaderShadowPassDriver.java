@@ -320,6 +320,10 @@ public final class ShaderShadowPassDriver {
         this.cullFaceMode = (mode == GL_FRONT || mode == GL_BACK) ? mode : GL_BACK;
     }
 
+    public boolean isFaceCullingEnabled() {
+        return this.cullingEnabled;
+    }
+
     /**
      * Enables or disables fast single-viewport host state save/restore for live Minecraft
      * adapters, skipping per-frame {@code glGet*} and indexed {@code glIsEnabledi} loops by
