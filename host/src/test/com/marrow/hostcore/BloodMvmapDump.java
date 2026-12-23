@@ -1,9 +1,7 @@
 package com.marrow.hostcore;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -13,10 +11,8 @@ import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
-import java.util.concurrent.TimeUnit;
 
 /** Builds the real {@code MVMAP} image of a Minecraft version by running {@code packages/core/mappings} with Blood. */
 final class BloodMvmapDump {
@@ -130,9 +126,9 @@ final class BloodMvmapDump {
 
             boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
             Path outBin = tmp.resolve(isWin ? "dumper.exe" : "dumper-bin");
-            runProcess(tmp, 120, bloodExe.toString(), "--db", dbDir.toString(),
-                "build", "dumper.main", "--dev", "-o", outBin.toString());
-            runProcess(tmp, 30, outBin.toString());
+            HostSuite.runProcess(120, new ProcessBuilder(bloodExe.toString(), "--db", dbDir.toString(),
+                "build", "dumper.main", "--dev", "-o", outBin.toString()).directory(tmp.toFile()));
+            HostSuite.runProcess(30, new ProcessBuilder(outBin.toString()).directory(tmp.toFile()));
             Path outMap = tmp.resolve(mcVersion + ".mvmap");
             if (!Files.isRegularFile(outMap)) {
                 throw new IOException("Temp Blood dumper did not emit " + mcVersion + ".mvmap");
@@ -140,31 +136,6 @@ final class BloodMvmapDump {
             return Files.readAllBytes(outMap);
         } finally {
             HostSuite.deleteTree(tmp);
-        }
-    }
-
-    private static void runProcess(Path workdir, int timeoutSec, String... cmd) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.directory(workdir.toFile());
-        pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (InputStream in = proc.getInputStream()) {
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                out.write(buf, 0, n);
-            }
-        }
-        boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
-        if (!finished) {
-            proc.destroyForcibly();
-            throw new IOException("Process timed out (" + timeoutSec + "s): " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
-        }
-        if (proc.exitValue() != 0) {
-            throw new IOException("Process exited " + proc.exitValue() + ": " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
         }
     }
 

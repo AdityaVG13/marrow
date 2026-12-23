@@ -9,13 +9,11 @@ import com.marrow.hostcore.ProxyEntityFactory.Legacy17Registration;
 import com.marrow.hostcore.ProxyEntityFactory.RegisteredEffect;
 import com.marrow.hostcore.ProxyEntityFactory.RegisteredEnchantment;
 import com.marrow.hostcore.ProxyEntityFactory.RegisteredEntity;
-import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Array;
@@ -1071,7 +1069,7 @@ public final class ProxyEntityFactoryTest {
     }
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("wrapDefaultAttributes (#1): java.lang.IllegalStateException: boom");
         if (args != null && args.length == 1 && "--test-final-suppliers".equals(args[0])) {
             testFinalSuppliersReplacementInline();
             System.out.println("[ProxyEntityFactoryTest] PASS_FINAL_SUPPLIERS: " + passed + " checks");
@@ -2488,22 +2486,10 @@ public final class ProxyEntityFactoryTest {
         cmd.add(cp);
         cmd.add(ProxyEntityFactoryTest.class.getName());
         cmd.add("--test-final-suppliers");
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        StringBuilder out = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                out.append(line).append('\n');
-            }
-        }
-        int exit = proc.waitFor();
-        String outStr = out.toString();
-        check(exit == 0 && outStr.contains("PASS_FINAL_SUPPLIERS"),
-                "final immutable SUPPLIERS subprocess passed (exit=" + exit + "): " + outStr);
-        check(!outStr.contains("sun.misc.Unsafe") && !outStr.contains("terminally deprecated"),
-                "no Unsafe warning in subprocess output: " + outStr);
+        String out = HostSuite.runProcess(HostSuite.HANG_SECONDS, new ProcessBuilder(cmd));
+        check(out.contains("PASS_FINAL_SUPPLIERS"), "final immutable SUPPLIERS subprocess passed: " + out);
+        check(!out.contains("sun.misc.Unsafe") && !out.contains("terminally deprecated"),
+                "no Unsafe warning in subprocess output: " + out);
         ProxyEntityFactory.resetForTest();
     }
 
@@ -3813,21 +3799,8 @@ public final class ProxyEntityFactoryTest {
             shallowCmd.add(System.getProperty("java.class.path"));
             shallowCmd.add(ProxyEntityFactoryTest.class.getName());
             shallowCmd.add("--test-clinit-shallow-stack");
-            ProcessBuilder shallowPb = new ProcessBuilder(shallowCmd);
-            shallowPb.redirectErrorStream(true);
-            Process shallowProc = shallowPb.start();
-            StringBuilder shallowOut = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(
-                    new InputStreamReader(shallowProc.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    shallowOut.append(line).append('\n');
-                }
-            }
-            int shallowExit = shallowProc.waitFor();
-            String shallowOutStr = shallowOut.toString();
-            check(shallowExit == 0 && shallowOutStr.contains("PASS_CLINIT_SHALLOW_STACK"),
-                    "8f shallow-stack subprocess passed (exit=" + shallowExit + "): " + shallowOutStr);
+            String shallowOut = HostSuite.runProcess(HostSuite.HANG_SECONDS, new ProcessBuilder(shallowCmd));
+            check(shallowOut.contains("PASS_CLINIT_SHALLOW_STACK"), "8f shallow-stack subprocess passed: " + shallowOut);
 
             // 8g. Unknown caller identity preserves pending deferred entries and wrapper holds
             //     across distinct loaders sharing a binary name.

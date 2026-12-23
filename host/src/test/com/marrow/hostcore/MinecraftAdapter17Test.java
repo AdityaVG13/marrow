@@ -105,7 +105,7 @@ public final class MinecraftAdapter17Test {
     }
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("MC_FONT_MISSING: ", "invalid MTLV registry_remap: truncated frame");
         Path mvmapPath = resolvePathOpt(args, "--mvmap", "marrow.mvmap.1710", "MARROW_MVMAP_1710");
         if (mvmapPath == null) {
             Path dir = resolvePathOpt(args, "--mvmap-dir", "marrow.mvmap.dir", "MARROW_MVMAP_DIR");

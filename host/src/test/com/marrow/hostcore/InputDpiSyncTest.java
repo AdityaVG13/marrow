@@ -48,7 +48,8 @@ public final class InputDpiSyncTest {
 
     /** Runs all verification checks and exits with status 0 on success. */
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("mock boom", "AL error 0xa003 playing asset=0x64", "injected sourcef failure",
+            "injected stop failure", "transient stop failure", "stop failed after nested replacement", "stopAll failure #");
         testRetinaViewportAndMouse();
         testLwjgl2ViewportAndNoDoubleDivision();
         testAutoAndExplicitGuiScale();
@@ -813,10 +814,11 @@ public final class InputDpiSyncTest {
                     done.countDown();
                 }
             });
+            worker.setDaemon(true);
             worker.start();
         }
         start.countDown();
-        done.await();
+        check(done.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "every producer finished");
         eq(accepted.get(), 200, "All 200 concurrent enqueues accepted within 256 cap");
         AtomicInteger drained = new AtomicInteger();
         eq(q.drain(cmd -> drained.incrementAndGet()), 200, "All 200 drained");

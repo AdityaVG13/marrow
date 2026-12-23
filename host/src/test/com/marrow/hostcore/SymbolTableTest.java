@@ -103,7 +103,7 @@ public final class SymbolTableTest {
     }
 
     public static void main(String[] args) throws Throwable {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("TICK_FAIL_OTHER: boom", "SECOND: msg2");
         Path mvmapDir = null;
         for (int i = 0; i < args.length; i++) {
             if ("--mvmap-dir".equals(args[i]) && i + 1 < args.length) {
@@ -113,6 +113,7 @@ public final class SymbolTableTest {
 
         testBlake3AndXxh64();
         testSymbolTableSyntheticAndTamper();
+        testSymbolTableSharedTextAndEmptyDescriptorOffsets();
         testSymbolTableIdentityMode();
         testSymbolTableBinding();
         testTransformCache();
@@ -323,6 +324,32 @@ public final class SymbolTableTest {
         Xxh64.putLe32(oob, 32 + 16, 0x00FFFFFF);
         reseal(oob);
         expectInvalid("resealed obf_name out of bounds", () -> SymbolTable.parse(oob));
+    }
+
+    /** Layouts that the format allows, that other writers use, and that {@link SyntheticMvmap} never produces. */
+    private static void testSymbolTableSharedTextAndEmptyDescriptorOffsets() {
+        byte[] shared = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Arrays.asList(
+            new MvEntry("F\ta/B\tone", "x", "I", SymbolTable.KIND_FIELD),
+            new MvEntry("F\ta/B\ttwo", "y", "J", SymbolTable.KIND_FIELD)));
+        // The name and descriptor spans of the second entry become those of the first.
+        System.arraycopy(shared, 32 + 16, shared, 32 + 36 + 16, 16);
+        reseal(shared);
+        SymbolTable table = SymbolTable.parse(shared);
+        SymbolTable.Entry one = table.findField("a/B", "one");
+        SymbolTable.Entry two = table.findField("a/B", "two");
+        checkEq(one.name() + one.desc(), two.name() + two.desc(), "entries that share one name and descriptor span");
+
+        byte[] noDescriptor = SyntheticMvmap.encode(SymbolTable.MC_1_21_1,
+            Collections.singletonList(new MvEntry("C\ta/B", "x", "", SymbolTable.KIND_CLASS)));
+        int poolBytes = "C\ta/Bx".length();
+        for (int offset : new int[] { 0, 1, poolBytes }) {
+            Xxh64.putLe32(noDescriptor, 32 + 24, offset);
+            reseal(noDescriptor);
+            checkEq("x", SymbolTable.parse(noDescriptor).findClass("a/B"), "empty descriptor at offset " + offset);
+        }
+        Xxh64.putLe32(noDescriptor, 32 + 24, poolBytes + 1);
+        reseal(noDescriptor);
+        expectInvalid("empty descriptor past the pool", () -> SymbolTable.parse(noDescriptor));
     }
 
     private static void testSymbolTableIdentityMode() throws Exception {

@@ -86,7 +86,12 @@ public final class MinecraftAdapter21Test {
     private MinecraftAdapter21Test() {}
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("synthetic gbuffer failure", "synthetic vm error", "MC_FONT_MISSING: ",
+            "Duplicate block registry name 'mod_a:one'", "Duplicate item registry name 'mod:a'",
+            "MC21 rejecting item write: unresolved metaId=0x1", "unreadable patch",
+            "HWA_META_NO_HOST_PATCH: Rejecting drop with metaId=0x1",
+            "wrapCustomPayloadCodecMap (#1): java.lang.IllegalStateException: boom",
+            "wrapCustomPayloadCodecMap (#2): java.lang.OutOfMemoryError: fatal");
         Path explicitMvmap = null;
         boolean requireReal = "1".equals(System.getenv("MARROW_REQUIRE_MC21"));
         for (int i = 0; i < args.length; i++) {
@@ -672,8 +677,9 @@ public final class MinecraftAdapter21Test {
             ad21.install();
             try {
                 V9Lr21 lr = new V9Lr21();
+                FakeMat4 mat = FakeMat4.identity();
                 // Disabled: zero GL calls, lazy driver stays null.
-                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 1.0, 2.0, 3.0, "mv", "pr", HostAbi.MC_1_21_1);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 1.0, 2.0, 3.0, mat, mat, HostAbi.MC_1_21_1);
                 checkEq(0, gl21.glCalls, "V9 (21): 0 GL calls when shaders disabled");
                 check(ad21.shadowPassDriverForTest() == null, "V9 (21): driver stays null when disabled");
 
@@ -682,7 +688,7 @@ public final class MinecraftAdapter21Test {
                 terrainOnly[ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN] = 11;
                 rt21.setGbufferShaderPrograms(true, terrainOnly, 0, 0, 1024, 0, 0, 0);
                 ad21.onFrameBegin(null);
-                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 1.0, 2.0, 3.0, "mv", "pr", HostAbi.MC_1_21_1);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 1.0, 2.0, 3.0, mat, mat, HostAbi.MC_1_21_1);
                 checkEq(0, lr.calls.size(), "V9 (21): no shadow draw without shadow stage program");
                 check(ad21.shadowPassDriverForTest() == null, "V9 (21): driver stays null without shadow program");
                 ad21.onFrameEnd(null);
@@ -694,11 +700,11 @@ public final class MinecraftAdapter21Test {
                 rt21.setGbufferShaderPrograms(true, withShadow, 0, 0, 1024, 0, 0, 0);
                 ad21.onFrameBegin(null);
                 lr.reenter = true;
-                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 4.0, 64.0, -2.0, "mv", "pr", HostAbi.MC_1_21_1);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 4.0, 64.0, -2.0, mat, mat, HostAbi.MC_1_21_1);
                 checkEq(4, lr.calls.size(), "V9 (21): shadow pass ran all 4 layers without recursion");
                 check(gl21.liveFbos.size() > 0 && gl21.liveTex.size() > 0, "V9 (21): managed ShadowTarget allocated");
                 // Second layer on same frame does not re-run shadow pass.
-                MarrowBridge.onTerrainDraw(lr, V9Rt21.translucent(), 4.0, 64.0, -2.0, "mv", "pr", HostAbi.MC_1_21_1);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.translucent(), 4.0, 64.0, -2.0, mat, mat, HostAbi.MC_1_21_1);
                 checkEq(4, lr.calls.size(), "V9 (21): shadow pass runs at most once per frame");
                 ad21.onFrameEnd(null);
 
@@ -710,7 +716,7 @@ public final class MinecraftAdapter21Test {
                 // Re-enable -> onWorldUnload destroys ShadowTarget.
                 rt21.setGbufferShaderPrograms(true, withShadow, 0, 0, 1024, 0, 0, 0);
                 ad21.onFrameBegin(null);
-                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 0.0, 0.0, 0.0, "mv", "pr", HostAbi.MC_1_21_1);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 0.0, 0.0, 0.0, mat, mat, HostAbi.MC_1_21_1);
                 check(gl21.liveFbos.size() > 0, "V9 (21): managed target recreated after re-enable");
                 ad21.onFrameEnd(null);
                 ad21.onWorldUnload();
@@ -720,7 +726,7 @@ public final class MinecraftAdapter21Test {
                 // Switching to external shadowFbo uses external FBO without allocating managed target or deleting it.
                 rt21.setGbufferShaderPrograms(true, withShadow, 0, 888, 2048, 0, 0, 0);
                 ad21.onFrameBegin(null);
-                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 0.0, 0.0, 0.0, "mv", "pr", HostAbi.MC_1_21_1);
+                MarrowBridge.onTerrainDraw(lr, V9Rt21.solid(), 0.0, 0.0, 0.0, mat, mat, HostAbi.MC_1_21_1);
                 checkEq(0, gl21.liveFbos.size(), "V9 (21): external shadowFbo allocates 0 managed FBOs");
                 checkEq(888, ad21.shadowPassDriverForTest().activeShadowFbo(), "V9 (21): activeShadowFbo == 888");
                 ad21.onFrameEnd(null);
@@ -1442,12 +1448,16 @@ public final class MinecraftAdapter21Test {
                 ad.onSectionDirty(lr, 1, 2, 3, HostAbi.MC_1_21_1);
                 checkEq(0, lvl.chunkLookups, "21 dedup suppresses duplicate section within frame");
                 // Fresh section when Vessel is enabled calls VesselPatchHooks + ingest.
+                ad.setSlowFrameDirtyNsForTest(0L);
                 VesselAotRuntime.drawStateCache().putSection(0, 4, 2, 5, "b_fresh", 1L);
                 ad.onSectionDirty(lr, 4, 2, 5, HostAbi.MC_1_21_1);
                 check(VesselAotRuntime.drawStateCache().getSection(0, 4, 2, 5) == null, "21 VesselPatchHooks.onSectionDirty fired");
                 check(lvl.chunkLookups >= 1, "21 chunk ingest ran when Vessel enabled");
 
                 // Vessel disabled, hook 40 enabled -> ingest runs.
+                // Reset the 2 ms per-frame dirty-section budget because the prior call's lazy
+                // 32 MiB chunk ingest ring allocation can exceed 2 ms on slow CI runners.
+                ad.setSlowFrameDirtyNsForTest(0L);
                 VesselPatchHooks.setEnabled(false);
                 int before40 = lvl.chunkLookups;
                 rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_TERRAIN_REBUILD);
@@ -9526,7 +9536,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            HostSuite.deleteTree(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 

@@ -795,10 +795,7 @@ public final class HostCoreRingTest {
             }
         }, "marrow-ring-consumer");
 
-        producer.start();
-        consumer.start();
-        producer.join();
-        consumer.join();
+        HostSuite.runThreads(producer, consumer);
 
         if (failure.get() != null) {
             throw new AssertionError("Concurrent SPSC stress failed", failure.get());

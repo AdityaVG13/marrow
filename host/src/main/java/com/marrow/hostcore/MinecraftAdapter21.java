@@ -380,6 +380,8 @@ public final class MinecraftAdapter21
     private final int[] lightFillScratch = new int[2];
     private final int[] biomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile Object vesselMmdl2BiomeLevel;
+    private Class<?> cachedGraphicsModeOptionsClass;
+    private Field cachedGraphicsModeField;
     private Object cachedBiomeRegistryLevel;
     private Object cachedBiomeRegistry;
     private static final long LIVE_CHUNK_INGEST_RING_BYTES = 32L * 1024L * 1024L;
@@ -1080,6 +1082,8 @@ public final class MinecraftAdapter21
         pendingMarrowScreenWorldClose = false;
         lastObservedClientLevel = null;
         vesselMmdl2BiomeLevel = null;
+        cachedGraphicsModeOptionsClass = null;
+        cachedGraphicsModeField = null;
         cachedBiomeRegistryLevel = null;
         cachedBiomeRegistry = null;
         reloadOverlayActive = false;
@@ -1435,6 +1439,7 @@ public final class MinecraftAdapter21
             if (hnd != null) {
                 Object tickScreen = handleWorldLoadScreen(hnd, mc, readScreen(hnd, mc), true);
                 pollResourceReloadAndSplash(hnd, mc, tickScreen);
+                maybeRefreshVesselMmdl2ForFancyLeaves(hnd, mc);
                 syncMcPauseScreen(hnd, tickScreen);
                 maybeRegisterKeybinds(hnd, mc, mc.getClass().getClassLoader());
                 maybeRegisterBlockColors(mc, mc.getClass().getClassLoader());
@@ -1482,6 +1487,8 @@ public final class MinecraftAdapter21
         pendingMarrowScreenWorldClose = false;
         lastObservedClientLevel = null;
         vesselMmdl2BiomeLevel = null;
+        cachedGraphicsModeOptionsClass = null;
+        cachedGraphicsModeField = null;
         cachedBiomeRegistryLevel = null;
         cachedBiomeRegistry = null;
         reloadOverlayActive = false;
@@ -2178,6 +2185,142 @@ public final class MinecraftAdapter21
         }
     }
 
+    private int readDesiredFancyLeaves21(Handles hnd, Object mc) {
+        if (hnd == null || mc == null || hnd.gMcOptions == null || hnd.mOptInstanceGet == null) {
+            return VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN;
+        }
+        try {
+            Object opts = hnd.gMcOptions.invokeExact(mc);
+            if (opts == null) {
+                return VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN;
+            }
+            Class<?> optsCls = opts.getClass();
+            Field f;
+            if (optsCls == this.cachedGraphicsModeOptionsClass) {
+                f = this.cachedGraphicsModeField;
+            } else {
+                f = findGraphicsModeOptionField(hnd, opts, optsCls);
+                this.cachedGraphicsModeOptionsClass = optsCls;
+                this.cachedGraphicsModeField = f;
+            }
+            if (f == null) {
+                return VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN;
+            }
+            Object inst = f.get(opts);
+            if (inst == null) {
+                return VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN;
+            }
+            Object val = hnd.mOptInstanceGet.invokeExact(inst);
+            if (val instanceof Enum<?>) {
+                String name = ((Enum<?>) val).name();
+                if ("FAST".equals(name)) {
+                    return VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_FAST;
+                }
+                if ("FANCY".equals(name) || "FABULOUS".equals(name)) {
+                    return VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_FANCY;
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            handleInvokeError("Options.graphicsMode", t);
+        }
+        return VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN;
+    }
+
+    private static Field findGraphicsModeOptionField(Handles hnd, Object opts, Class<?> optsCls) throws Throwable {
+        if (hnd.symbols == null) {
+            return null;
+        }
+        String obfOptInst = hnd.symbols.findClass(MOJANG_OPTION_INSTANCE);
+        if (obfOptInst == null) {
+            return null;
+        }
+        Class<?> clsOptInst;
+        try {
+            clsOptInst = Class.forName(obfOptInst.replace('/', '.'), false, optsCls.getClassLoader());
+        } catch (ClassNotFoundException | LinkageError e) {
+            return null;
+        }
+        Field[] fields = optsCls.getDeclaredFields();
+        for (int i = 0; i < fields.length; i++) {
+            Field cand = fields[i];
+            if (Modifier.isStatic(cand.getModifiers()) || !clsOptInst.isAssignableFrom(cand.getType())) {
+                continue;
+            }
+            cand.setAccessible(true);
+            Object inst = cand.get(opts);
+            if (inst == null) {
+                continue;
+            }
+            Object val = hnd.mOptInstanceGet.invokeExact(inst);
+            if (isGraphicsStatusEnum(val)) {
+                return cand;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isGraphicsStatusEnum(Object val) {
+        if (!(val instanceof Enum<?>)) {
+            return false;
+        }
+        Object[] constants = val.getClass().getEnumConstants();
+        if (constants == null || constants.length != 3) {
+            return false;
+        }
+        boolean hasFast = false;
+        boolean hasFancy = false;
+        boolean hasFabulous = false;
+        for (int i = 0; i < constants.length; i++) {
+            String n = ((Enum<?>) constants[i]).name();
+            if ("FAST".equals(n)) {
+                hasFast = true;
+            } else if ("FANCY".equals(n)) {
+                hasFancy = true;
+            } else if ("FABULOUS".equals(n)) {
+                hasFabulous = true;
+            }
+        }
+        return hasFast && hasFancy && hasFabulous;
+    }
+
+    private void maybeRefreshVesselMmdl2ForFancyLeaves(Handles hnd, Object mc) {
+        if (mc == null || !runtime.isVesselTerrainDrawActive() || !runtime.isVesselMmdl2Published()) {
+            return;
+        }
+        int publishedFancy = runtime.vesselMmdl2FancyLeaves();
+        if (publishedFancy < 0) {
+            return;
+        }
+        ClassLoader cl = mc.getClass().getClassLoader();
+        if (hnd != null && hnd.gMcLevel != null) {
+            Object level = null;
+            try {
+                level = hnd.gMcLevel.invoke(mc);
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                handleInvokeError("Minecraft.level", t);
+                return;
+            }
+            if (level == null) {
+                int desired = readDesiredFancyLeaves21(hnd, mc);
+                if (desired >= 0 && desired != publishedFancy) {
+                    exportVesselMmdl2IfReady(cl, null);
+                }
+                return;
+            }
+        }
+        SymbolTable sym = hnd != null ? hnd.symbols : runtime.symbolTable();
+        int currentFancy = runtime.probeVesselFancyLeaves(HostAbi.MC_1_21_1, sym, cl, diag);
+        if (currentFancy >= 0 && currentFancy != publishedFancy) {
+            exportVesselMmdl2IfReady(cl, null);
+        }
+    }
+
     private void exportVesselMmdl2IfReady(ClassLoader cl, Object modelManagerHint) {
         if (!runtime.isVesselTerrainDrawActive()) {
             return;
@@ -2237,8 +2380,15 @@ public final class MinecraftAdapter21
             }
         }
         List<Object> biomes = resolveBiomeList21(hnd, level);
+        // Before LevelRenderer.allChanged runs on first world join (level == null),
+        // ItemBlockRenderTypes still holds default false, so export with Options.graphicsMode
+        // to avoid a second full re-export on join.
+        int fancyOverride = level == null
+            ? readDesiredFancyLeaves21(hnd, mc)
+            : VesselMmdl2Exporter.ReflectiveModelExportSource.FANCY_LEAVES_UNKNOWN;
         boolean[] prevOpaque = runtime.vesselOpaqueByState();
-        if (runtime.exportAndPublishVesselMmdl2(HostAbi.MC_1_21_1, sym, cl, mm, blockColors, biomes, diag)) {
+        if (runtime.exportAndPublishVesselMmdl2(
+            HostAbi.MC_1_21_1, sym, cl, mm, blockColors, biomes, fancyOverride, diag)) {
             if (level != null && !biomes.isEmpty()) {
                 this.vesselMmdl2BiomeLevel = level;
             }

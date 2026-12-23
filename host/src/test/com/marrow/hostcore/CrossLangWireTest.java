@@ -3,7 +3,6 @@ package com.marrow.hostcore;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
@@ -165,7 +164,7 @@ public final class CrossLangWireTest {
             Fixtures fx = prepareJavaInputs(backend, ioDir);
             Path bin = buildBloodDumper(repoRoot, bloodExe, tmp);
             long t0 = System.nanoTime();
-            runProcess(tmp, 60, bin.toString());
+            HostSuite.runProcess(60, new ProcessBuilder(bin.toString()).directory(tmp.toFile()));
             long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
             System.out.println("[CrossLangWireTest] ran Blood dumper in " + elapsedMs + " ms");
 
@@ -1588,8 +1587,8 @@ public final class CrossLangWireTest {
         // POSIX-safe output name: must not collide with the `dumper/` package directory.
         Path outBin = tmp.resolve(isWin ? "dumper-bin.exe" : "dumper-bin");
         long t0 = System.nanoTime();
-        runProcess(tmp, 180, bloodExe.toString(), "--db", dbDir.toString(),
-            "build", "dumper.main", "--dev", "-o", outBin.toString());
+        HostSuite.runProcess(180, new ProcessBuilder(bloodExe.toString(), "--db", dbDir.toString(),
+            "build", "dumper.main", "--dev", "-o", outBin.toString()).directory(tmp.toFile()));
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
         System.out.println("[CrossLangWireTest] built Blood dumper in " + elapsedMs + " ms: " + outBin.getFileName());
         if (!Files.isRegularFile(outBin)) {
@@ -2617,46 +2616,6 @@ public final class CrossLangWireTest {
             }
         }
         return null;
-    }
-
-    private static void runProcess(Path workdir, int timeoutSec, String... cmd) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.directory(workdir.toFile());
-        pb.redirectErrorStream(true);
-        final Process proc = pb.start();
-        final ByteArrayOutputStream out = new ByteArrayOutputStream();
-        final IOException[] readErr = new IOException[1];
-        Thread reader = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                try (InputStream in = proc.getInputStream()) {
-                    byte[] buf = new byte[4096];
-                    int n;
-                    while ((n = in.read(buf)) >= 0) {
-                        out.write(buf, 0, n);
-                    }
-                } catch (IOException e) {
-                    readErr[0] = e;
-                }
-            }
-        }, "cross-wire-proc-reader");
-        reader.setDaemon(true);
-        reader.start();
-        boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
-        if (!finished) {
-            proc.destroyForcibly();
-            reader.join(2000L);
-            throw new IOException("Process timed out (" + timeoutSec + "s): " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
-        }
-        reader.join(5000L);
-        if (readErr[0] != null) {
-            throw readErr[0];
-        }
-        if (proc.exitValue() != 0) {
-            throw new IOException("Process exited " + proc.exitValue() + ": " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
-        }
     }
 
     private static void copyTree(final Path src, final Path dst) throws IOException {

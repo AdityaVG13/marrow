@@ -93,7 +93,8 @@ public final class VanillaJeiTransferBridgeTest {
     private VanillaJeiTransferBridgeTest() {}
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("Injected commit write failure", "Injected setChanged failure",
+            "VXFER_COMMIT_FAIL: JEI transfer commit failed after 1 attempted writes");
         run("menuClassificationAndLayouts", new TestBody() {
             @Override public void run() throws Exception { testMenuClassificationAndLayouts(); }
         });

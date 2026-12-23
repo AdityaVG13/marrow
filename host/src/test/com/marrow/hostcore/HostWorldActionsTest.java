@@ -1020,7 +1020,9 @@ public final class HostWorldActionsTest {
     // =========================================================================
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("simulated ", "boom in onPress", "HWA_META_UNKNOWN: ", "HWA_META_NO_BRIDGE: ",
+            "HWA_META_NO_HOST_PATCH: ", "HWA_META_PATCH_APPLY_FAIL: ", "HWA_META_NBT_FAIL: ", "HWA_META_NBT_ATTACH_FAIL: ",
+            "HWA_TP_CROSSDIM_UNBOUND: ", "HWA_TP_CROSSDIM_UNBOUND_17: ");
         testResourceKeyAndVelocityCodecs();
         testDropItemsInvalidPayloads();
         testDropItemsMultiStackAndVersions();

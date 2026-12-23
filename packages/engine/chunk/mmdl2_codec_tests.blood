@@ -1169,3 +1169,151 @@ test "mmdl2 enabling mc_Entity emission mid-batch zero-pads earlier quads withou
         ti += 1u64
     }
 }
+
+priv fn m2t_make_up_tint_quad(tint_channel: u8) -> Mmdl2Quad {
+    Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 1.0f32, 0u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 1.0f32, 16u16, 16u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 0.0f32, 16u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: tint_channel,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    }
+}
+
+test "mmdl2 biome tint channels fall back to constant_abgr when biomes empty and read biome colors once populated" {
+    let default_grass: u32 = 0xFF6BBD7Cu32
+    let default_foliage: u32 = 0xFF28B548u32
+    let default_water: u32 = 0xFFE4763Fu32
+    let const_birch: u32 = 0xFF55A780u32
+
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    pack.quads.push(m2t_make_up_tint_quad(MMDL2_TINT_GRASS))
+    pack.quads.push(m2t_make_up_tint_quad(MMDL2_TINT_FOLIAGE))
+    pack.quads.push(m2t_make_up_tint_quad(MMDL2_TINT_WATER))
+    pack.quads.push(m2t_make_up_tint_quad(MMDL2_TINT_CONSTANT))
+    pack.quads.push(m2t_make_up_tint_quad(MMDL2_TINT_GRASS))
+
+    let i: u32 = 0u32
+    while i < 5u32 {
+        pack.variants.push(Mmdl2Variant.new(1u16, i, 1u16, 0u8))
+        i += 1u32
+    }
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, default_grass))
+    pack.states.push(Mmdl2StateEntry.new(1u32, 1u16, FAST_PASS_CUTOUT_MIPPED, 0u8, MMDL2_FAST_CUBE_NONE, default_foliage))
+    pack.states.push(Mmdl2StateEntry.new(2u32, 1u16, FAST_PASS_TRANSLUCENT, 0u8, MMDL2_FAST_CUBE_NONE, default_water))
+    pack.states.push(Mmdl2StateEntry.new(3u32, 1u16, FAST_PASS_CUTOUT_MIPPED, 0u8, MMDL2_FAST_CUBE_NONE, const_birch))
+    pack.states.push(Mmdl2StateEntry.new(4u32, 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, 0u32))
+
+    let raw_empty: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let .Ok(lay_empty) = mmdl2_validate(raw_empty.view_of()) else { assert false; return }
+
+    let sec: PaddedSection18 = PaddedSection18.new()
+    sec.set(0i32, 0i32, 0i32, 1u16, VOXEL_FLAG_CUSTOM, pack_light_nibble(0u8, 15u8), TINT_WHITE)
+    let scratch: MesherScratch = MesherScratch.with_quad_capacity(16u64)
+
+    // With biomes empty and white/zero biome fallback, biome channels return constant_tint_abgr8
+    // (or TINT_WHITE when constant_tint_abgr8 is 0).
+    let white_bio: Mmdl2BiomeColor = pack.biome_or_white(0u32)
+    let zero_bio: Mmdl2BiomeColor = Mmdl2BiomeColor { grass_abgr8: 0u32, foliage_abgr8: 0u32, water_abgr8: 0u32 }
+    assert m2_resolve_tint(MMDL2_TINT_GRASS, white_bio, default_grass, false) == default_grass
+    assert m2_resolve_tint(MMDL2_TINT_FOLIAGE, white_bio, default_foliage, false) == default_foliage
+    assert m2_resolve_tint(MMDL2_TINT_WATER, white_bio, default_water, false) == default_water
+    assert m2_resolve_tint(MMDL2_TINT_GRASS, zero_bio, default_grass, false) == default_grass
+    assert m2_resolve_tint(MMDL2_TINT_GRASS, white_bio, 0u32, false) == TINT_WHITE
+    assert m2_resolve_tint(MMDL2_TINT_CONSTANT, white_bio, const_birch, false) == const_birch
+    assert m2_resolve_tint(MMDL2_TINT_NONE, white_bio, const_birch, false) == TINT_WHITE
+
+    // Explicit caller-supplied non-white biome tint is preserved when biomes table is empty.
+    let external_bio: Mmdl2BiomeColor = Mmdl2BiomeColor {
+        grass_abgr8: 0xFF42A864u32,
+        foliage_abgr8: 0xFF209050u32,
+        water_abgr8: 0xFFD06020u32,
+    }
+    assert m2_resolve_tint(MMDL2_TINT_GRASS, external_bio, TINT_WHITE, false) == 0xFF42A864u32
+
+    let b_solid: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_UP)
+    let b_cut: u64 = fast_bucket_index(FAST_PASS_CUTOUT_MIPPED, FACE_UP)
+    let b_trans: u64 = fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_UP)
+
+    assert emit_mmdl2_state_quads(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, white_bio, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, white_bio, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_state_quads(pack, 2u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, white_bio, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_state_quads(pack, 4u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(vg0) = fast_vertex_decode_le(scratch.buckets[b_solid].view_of(), 0u64) else { assert false; return }
+    let .Some(vz0) = fast_vertex_decode_le(scratch.buckets[b_solid].view_of(), FAST_QUAD_BYTES) else { assert false; return }
+    let .Some(vf0) = fast_vertex_decode_le(scratch.buckets[b_cut].view_of(), 0u64) else { assert false; return }
+    let .Some(vw0) = fast_vertex_decode_le(scratch.buckets[b_trans].view_of(), 0u64) else { assert false; return }
+    assert vg0.color_abgr8 == default_grass
+    assert vz0.color_abgr8 == TINT_WHITE
+    assert vf0.color_abgr8 == default_foliage
+    assert vw0.color_abgr8 == default_water
+
+    scratch.clear()
+    assert emit_mmdl2_raw_state_quads(raw_empty.view_of(), lay_empty, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, white_bio, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_raw_state_quads(raw_empty.view_of(), lay_empty, 1u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, white_bio, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_raw_state_quads(raw_empty.view_of(), lay_empty, 2u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(rg0) = fast_vertex_decode_le(scratch.buckets[b_solid].view_of(), 0u64) else { assert false; return }
+    let .Some(rf0) = fast_vertex_decode_le(scratch.buckets[b_cut].view_of(), 0u64) else { assert false; return }
+    let .Some(rw0) = fast_vertex_decode_le(scratch.buckets[b_trans].view_of(), 0u64) else { assert false; return }
+    assert rg0.color_abgr8 == default_grass
+    assert rf0.color_abgr8 == default_foliage
+    assert rw0.color_abgr8 == default_water
+
+    // Once biomes is populated, emit paths return the real BiomeColorEntry grass/foliage/water RGB.
+    let forest: Mmdl2BiomeColor = Mmdl2BiomeColor {
+        grass_abgr8: 0xFF5AC079u32,
+        foliage_abgr8: 0xFF30AE59u32,
+        water_abgr8: 0xFFD97845u32,
+    }
+    pack.biomes.push(forest)
+    let raw_full: Vec<u8> = match mmdl2_encode(pack) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+    let .Ok(lay_full) = mmdl2_validate(raw_full.view_of()) else { assert false; return }
+
+    let picked: Mmdl2BiomeColor = pack.biome_or_white(0u32)
+    scratch.clear()
+    assert emit_mmdl2_state_quads(pack, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, picked, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, picked, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_state_quads(pack, 2u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, picked, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_state_quads(pack, 3u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, picked, 0u16, mut scratch) == 1u32
+    let .Some(vg1) = fast_vertex_decode_le(scratch.buckets[b_solid].view_of(), 0u64) else { assert false; return }
+    let .Some(vf1) = fast_vertex_decode_le(scratch.buckets[b_cut].view_of(), 0u64) else { assert false; return }
+    let .Some(vb1) = fast_vertex_decode_le(scratch.buckets[b_cut].view_of(), FAST_QUAD_BYTES) else { assert false; return }
+    let .Some(vw1) = fast_vertex_decode_le(scratch.buckets[b_trans].view_of(), 0u64) else { assert false; return }
+    assert vg1.color_abgr8 == forest.grass_abgr8
+    assert vf1.color_abgr8 == forest.foliage_abgr8
+    assert vb1.color_abgr8 == const_birch
+    assert vw1.color_abgr8 == forest.water_abgr8
+
+    scratch.clear()
+    assert emit_mmdl2_raw_state_quads(raw_full.view_of(), lay_full, 0u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, picked, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_raw_state_quads(raw_full.view_of(), lay_full, 1u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, picked, 0u16, mut scratch) == 1u32
+    assert emit_mmdl2_raw_state_quads(raw_full.view_of(), lay_full, 2u32, sec, 0u32, 0u32, 0u32, 0i32, 0i32, 0i32, picked, 0u16, mut scratch) == 1u32
+    let .Some(rg1) = fast_vertex_decode_le(scratch.buckets[b_solid].view_of(), 0u64) else { assert false; return }
+    let .Some(rf1) = fast_vertex_decode_le(scratch.buckets[b_cut].view_of(), 0u64) else { assert false; return }
+    let .Some(rw1) = fast_vertex_decode_le(scratch.buckets[b_trans].view_of(), 0u64) else { assert false; return }
+    assert rg1.color_abgr8 == forest.grass_abgr8
+    assert rf1.color_abgr8 == forest.foliage_abgr8
+    assert rw1.color_abgr8 == forest.water_abgr8
+
+    // Populated biome table keeps explicit white biome entry and falls back only on 0.
+    assert m2_resolve_tint(MMDL2_TINT_GRASS, white_bio, default_grass, true) == TINT_WHITE
+    assert m2_resolve_tint(MMDL2_TINT_GRASS, zero_bio, default_grass, true) == default_grass
+    assert m2_resolve_tint(MMDL2_TINT_GRASS, zero_bio, 0u32, true) == TINT_WHITE
+}
