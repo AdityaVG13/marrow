@@ -34,7 +34,7 @@ export function TopNav() {
           aria-label="Marrow home"
           aria-current={isHome ? "page" : undefined}
         >
-          <LogoMark size={18} />
+          <LogoMark size={22} />
           <span>Marrow</span>
         </Link>
 

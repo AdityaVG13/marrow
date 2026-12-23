@@ -6,7 +6,7 @@ export function Footer() {
     <footer className="footer">
       <div className="wrap footer-inner">
         <div className="footer-left">
-          <LogoMark size={14} />
+          <LogoMark size={16} />
           <span className="footer-brand">Marrow</span>
           <span>MIT</span>
         </div>

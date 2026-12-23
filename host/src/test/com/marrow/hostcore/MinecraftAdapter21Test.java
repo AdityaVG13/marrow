@@ -2,6 +2,7 @@ package com.marrow.hostcore;
 
 import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.bridge.MarrowBridge;
+import com.marrow.bridge.VesselRuntime;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
@@ -133,6 +134,7 @@ public final class MinecraftAdapter21Test {
         testWorldLoadAccelAndBudgetedIngest21();
         testWorldStemPrewarmerAndEmptyLight21();
         testSlowFrameJavaAndPlayerJoinMark21();
+        testLightmapLatchGuardAndInvalidation21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -4259,10 +4261,26 @@ public final class MinecraftAdapter21Test {
         public float b(float pt) { return thunder; }
         public int getSkyFlashTime() { return skyFlash; }
     }
+    public static final class V29Lt21 {
+        private boolean g = true;
+        public float h;
+    }
+    public static final class V29LtAmbig21 {
+        private boolean g = true;
+        private boolean extra;
+    }
+    public static final class V29Gr21 {
+        public final V29Lt21 lt = new V29Lt21();
+        public V29Lt21 m() { return lt; }
+    }
+    public static final class V29RecvScreen21 {}
     public static final class V29Mc21 {
         public V29Level21 r = new V29Level21();
         public V29Entity21 s = new V29Entity21();
         public V29Opts21 m = new V29Opts21();
+        public V29Gr21 j = new V29Gr21();
+        public Object screen;
+        public void setScreen(Object next) { this.screen = next; }
     }
 
     private static void testVesselReadersRenderDistAndLocalS2c() throws Exception {
@@ -4272,6 +4290,8 @@ public final class MinecraftAdapter21Test {
         try {
             List<MvEntry> e = new ArrayList<MvEntry>();
             e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V29Mc21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(V29Gr21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, iname(V29Lt21.class)));
             e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V29Level21.class)));
             e.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V29Level21.class)));
             e.add(rawClass("net/minecraft/resources/ResourceKey", iname(V29Rk21.class)));
@@ -4289,6 +4309,9 @@ public final class MinecraftAdapter21Test {
             e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "r", ldesc(V29Level21.class)));
             e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "player", "s", ldesc(V29Entity21.class)));
             e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "options", "m", ldesc(V29Opts21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", "j", ldesc(V29Gr21.class)));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
+                "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", "m", "()" + ldesc(V29Lt21.class)));
             e.add(rawField("net/minecraft/world/entity/Entity", "noCulling", "au", "Z"));
             e.add(rawField("net/minecraft/world/phys/AABB", "minX", "a", "D"));
             e.add(rawField("net/minecraft/world/phys/AABB", "minY", "b", "D"));
@@ -9540,6 +9563,247 @@ public final class MinecraftAdapter21Test {
         }
     }
 
+    public static final class V29GrAmbig21 {
+        public final V29LtAmbig21 lt = new V29LtAmbig21();
+        public V29LtAmbig21 m() { return lt; }
+    }
+    public static final class V29McAmbig21 {
+        public V29Level21 r = new V29Level21();
+        public V29Entity21 s = new V29Entity21();
+        public V29Opts21 m = new V29Opts21();
+        public V29GrAmbig21 j = new V29GrAmbig21();
+    }
+
+    private static List<RawEntry> buildLightmapBaseEntries(Class<?> mcCls) {
+        List<RawEntry> e = new ArrayList<RawEntry>();
+        e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(mcCls)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V29Level21.class)));
+        e.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V29Level21.class)));
+        e.add(rawClass("net/minecraft/resources/ResourceKey", iname(V29Rk21.class)));
+        e.add(rawClass("net/minecraft/resources/ResourceLocation", "java/lang/String"));
+        e.add(rawClass("net/minecraft/client/Options", iname(V29Opts21.class)));
+        e.add(rawClass("net/minecraft/client/OptionInstance", iname(V29OptInst21.class)));
+        e.add(rawClass("net/minecraft/world/entity/LivingEntity", iname(V29Entity21.class)));
+        e.add(rawClass("net/minecraft/world/entity/player/Player", iname(V29Entity21.class)));
+        e.add(rawClass("net/minecraft/world/effect/MobEffects", iname(V29MobEffects21.class)));
+        e.add(rawClass("net/minecraft/core/Holder", "java/lang/Object"));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "level", "r", ldesc(V29Level21.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "player", "s", ldesc(V29Entity21.class)));
+        e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "options", "m", ldesc(V29Opts21.class)));
+        e.add(rawField("net/minecraft/world/effect/MobEffects", "NIGHT_VISION", "p", "Ljava/lang/Object;"));
+        e.add(rawField("net/minecraft/world/effect/MobEffects", "DARKNESS", "G", "Ljava/lang/Object;"));
+        e.add(rawMethod("net/minecraft/world/entity/LivingEntity", "hasEffect",
+            "(Lnet/minecraft/core/Holder;)Z", "b", "(Ljava/lang/Object;)Z"));
+        e.add(rawMethod("net/minecraft/client/Options", "gamma",
+            "()Lnet/minecraft/client/OptionInstance;", "ag", "()" + ldesc(V29OptInst21.class)));
+        e.add(rawMethod("net/minecraft/client/OptionInstance", "get",
+            "()Ljava/lang/Object;", "c", "()Ljava/lang/Object;"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "dimension",
+            "()Lnet/minecraft/resources/ResourceKey;", "af", "()" + ldesc(V29Rk21.class)));
+        e.add(rawMethod("net/minecraft/resources/ResourceKey", "location",
+            "()Lnet/minecraft/resources/ResourceLocation;", "a", "()Ljava/lang/String;"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getDayTime", "()J", "aa", "()J"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getRainLevel", "(F)F", "d", "(F)F"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL, "getThunderLevel", "(F)F", "b", "(F)F"));
+        e.add(rawMethod(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getSkyFlashTime", "()I", "getSkyFlashTime", "()I"));
+        return e;
+    }
+
+    private static void testLightmapLatchGuardAndInvalidation21() throws Exception {
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        Path tmp = Files.createTempDirectory("marrow-ad21-lm-latch-");
+        try {
+            // 1. Unique boolean fallback on LightTexture prevents caching when updateLightTexture == false.
+            List<RawEntry> e = buildLightmapBaseEntries(V29Mc21.class);
+            e.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(V29Gr21.class)));
+            e.add(rawClass(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, iname(V29Lt21.class)));
+            e.add(rawClass("net/minecraft/client/gui/screens/Screen", "java/lang/Object"));
+            e.add(rawClass(WorldLoadAccel.MOJANG_RECEIVING_LEVEL_SCREEN, iname(V29RecvScreen21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", "j", ldesc(V29Gr21.class)));
+            e.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "screen", "screen", "Ljava/lang/Object;"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "setScreen",
+                "(Lnet/minecraft/client/gui/screens/Screen;)V", "setScreen", "(Ljava/lang/Object;)V"));
+            e.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
+                "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", "m", "()" + ldesc(V29Lt21.class)));
+
+            HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("c1"), HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            try {
+                ad.install();
+                V29Mc21 mc = new V29Mc21();
+                mc.r.dayTime = 4500L;
+                mc.j.lt.g = false;
+                ad.onInit(mc, HostAbi.MC_1_21_1);
+                check(suite.framePacer() != null && suite.lightmapKeyProvider() != null,
+                    "lm-latch: suite initialized by onInit");
+                check(suite.applyConfig(VesselConfigBridge.KEY_PROFILE, VesselConfigBridge.PROFILE_BALANCED),
+                    "lm-latch: apply balanced profile");
+
+                VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
+                VesselDynamicFramePacer.RenderFactorCache rfc = suite.framePacer().renderFactorCache();
+                long[] out = new long[1];
+
+                // First join frame before LightTexture.tick(): updateLightTexture is false.
+                check(!lmp.readLightmapEnvKey(0.5f, out), "lm-latch: updateLightTexture=false returns false");
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: HEAD_VETO fails open when updateLightTexture=false");
+                checkEq(0L, rfc.lightmapRecomputes(), "lm-latch: no cache write while updateLightTexture=false");
+                checkEq(0L, rfc.lightmapSkips(), "lm-latch: no skip while updateLightTexture=false");
+
+                // Next tick sets updateLightTexture=true with identical dayTime=4500: must NOT be vetoed.
+                mc.j.lt.g = true;
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: first dirty call after clean frame recomputes instead of latching");
+                checkEq(1L, rfc.lightmapRecomputes(), "lm-latch: first dirty call recorded 1 recompute");
+
+                // Vanilla clears updateLightTexture=false after upload; intra-tick frame does not touch cache.
+                mc.j.lt.g = false;
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: intra-tick clean frame fails open to vanilla early return");
+                checkEq(1L, rfc.lightmapRecomputes(), "lm-latch: intra-tick clean frame leaves recomputes unchanged");
+
+                // Next tick sets updateLightTexture=true with unchanged env: skips redundant upload.
+                mc.j.lt.g = true;
+                check(VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: steady dirty frame skips after real upload");
+                checkEq(1L, rfc.lightmapSkips(), "lm-latch: steady dirty frame recorded 1 skip");
+
+                // Gamma change while updateLightTexture=false (e.g. paused) must not latch new key early.
+                mc.j.lt.g = false;
+                mc.m.g.val = Double.valueOf(1.0d);
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: gamma change while clean fails open");
+                mc.j.lt.g = true;
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: first dirty frame after gamma change recomputes");
+                check(VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: steady dirty frame after gamma recompute skips");
+
+                // Anchor lastObservedClientLevel and re-prime cache so dismissal checks isolate screen invalidation.
+                ad.onFrameBegin(mc);
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: initial ClientLevel observation invalidates cached lightmap key");
+                check(VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: re-primed steady call skips before ReceivingLevelScreen");
+
+                // Direct ReceivingLevelScreen check fails open even when updateLightTexture=true.
+                mc.screen = new V29RecvScreen21();
+                check(!lmp.readLightmapEnvKey(0.5f, out),
+                    "lm-latch: ReceivingLevelScreen fails open directly");
+                // onFrameBegin tracks lastWasReceivingScreen=true; clearing screen invalidates cache.
+                ad.onFrameBegin(mc);
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: fails open while ReceivingLevelScreen is active");
+                long recomputesBeforeClose = rfc.lightmapRecomputes();
+                mc.screen = null;
+                ad.onFrameBegin(mc);
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: ReceivingLevelScreen dismissal invalidates cached lightmap key");
+                checkEq(recomputesBeforeClose + 1L, rfc.lightmapRecomputes(),
+                    "lm-latch: post-dismissal call triggers recompute");
+                check(VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: steady post-dismissal call skips");
+
+                // Fast world-load dismissal on tick also invalidates the cached lightmap key.
+                mc.screen = new V29RecvScreen21();
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                if (mc.screen == null) {
+                    check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                        "lm-latch: fast-dismissed ReceivingLevelScreen invalidates cached lightmap key");
+                    check(VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                        "lm-latch: steady call skips after fast-dismissal recompute");
+                } else {
+                    mc.screen = null;
+                    ad.onFrameBegin(mc);
+                    check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                        "lm-latch: manual dismissal after tick invalidates cached lightmap key");
+                    check(VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                        "lm-latch: steady call skips after manual dismissal");
+                }
+
+                // Client-level identity switch with identical dimension and dayTime invalidates cache.
+                V29Level21 nextLevel = new V29Level21();
+                nextLevel.dayTime = 4500L;
+                mc.r = nextLevel;
+                ad.onFrameBegin(mc);
+                check(!VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: new ClientLevel instance invalidates cached lightmap key");
+                check(VesselRuntime.shouldSkipLightmapUpdate(0.5f),
+                    "lm-latch: steady call on new ClientLevel skips");
+            } finally {
+                ad.uninstall();
+                suite.resetForTest();
+                rt.shutdown();
+            }
+
+            // 2. Missing LightTexture mapping fails open.
+            List<RawEntry> eMiss = buildLightmapBaseEntries(V29Mc21.class);
+            HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("c2"), HostAbi.MC_1_21_1, true, false, false);
+            rtMiss.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eMiss));
+            MinecraftAdapter21 adMiss = new MinecraftAdapter21(rtMiss);
+            try {
+                adMiss.install();
+                adMiss.onInit(new V29Mc21(), HostAbi.MC_1_21_1);
+                VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
+                check(lmp != null && !lmp.readLightmapEnvKey(0.5f, new long[1]),
+                    "lm-latch: missing LightTexture binding fails open");
+            } finally {
+                adMiss.uninstall();
+                suite.resetForTest();
+                rtMiss.shutdown();
+            }
+
+            // 3. Ambiguous unmapped LightTexture (two boolean fields) fails open; explicit mapping binds cleanly.
+            List<RawEntry> eAmb = buildLightmapBaseEntries(V29McAmbig21.class);
+            eAmb.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(V29GrAmbig21.class)));
+            eAmb.add(rawClass(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, iname(V29LtAmbig21.class)));
+            eAmb.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", "j", ldesc(V29GrAmbig21.class)));
+            eAmb.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
+                "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", "m", "()" + ldesc(V29LtAmbig21.class)));
+            HostCoreRuntime rtAmb = new HostCoreRuntime(new MockBackend(), tmp.resolve("c3"), HostAbi.MC_1_21_1, true, false, false);
+            rtAmb.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eAmb));
+            MinecraftAdapter21 adAmb = new MinecraftAdapter21(rtAmb);
+            try {
+                adAmb.install();
+                adAmb.onInit(new V29McAmbig21(), HostAbi.MC_1_21_1);
+                VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
+                check(lmp != null && !lmp.readLightmapEnvKey(0.5f, new long[1]),
+                    "lm-latch: ambiguous unmapped boolean fields fail open");
+            } finally {
+                adAmb.uninstall();
+                suite.resetForTest();
+                rtAmb.shutdown();
+            }
+
+            eAmb.add(rawField(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "updateLightTexture", "g", "Z"));
+            HostCoreRuntime rtExp = new HostCoreRuntime(new MockBackend(), tmp.resolve("c4"), HostAbi.MC_1_21_1, true, false, false);
+            rtExp.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eAmb));
+            MinecraftAdapter21 adExp = new MinecraftAdapter21(rtExp);
+            try {
+                adExp.install();
+                V29McAmbig21 mcExp = new V29McAmbig21();
+                mcExp.j.lt.g = true;
+                mcExp.j.lt.extra = false;
+                adExp.onInit(mcExp, HostAbi.MC_1_21_1);
+                VesselSuite.LightmapKeyProvider lmp = suite.lightmapKeyProvider();
+                check(lmp != null && lmp.readLightmapEnvKey(0.5f, new long[1]),
+                    "lm-latch: explicit updateLightTexture mapping binds g=true");
+                mcExp.j.lt.g = false;
+                mcExp.j.lt.extra = true;
+                check(!lmp.readLightmapEnvKey(0.5f, new long[1]),
+                    "lm-latch: explicit updateLightTexture mapping respects g=false over extra=true");
+            } finally {
+                adExp.uninstall();
+                suite.resetForTest();
+                rtExp.shutdown();
+            }
+        } finally {
+            suite.resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
     private static void checkEq(float expected, float actual, String msg) {
         check(Float.compare(expected, actual) == 0, msg + " (expected=" + expected + ", actual=" + actual + ")");
     }

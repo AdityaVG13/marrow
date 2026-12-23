@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="site/public/favicon.svg" width="40" alt="Marrow" />
+  <img src="site/public/icon-512.png" width="84" alt="Marrow" />
 </p>
 
 <h1 align="center">Marrow</h1>

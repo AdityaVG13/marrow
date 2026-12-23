@@ -1317,3 +1317,274 @@ test "mmdl2 biome tint channels fall back to constant_abgr when biomes empty and
     assert m2_resolve_tint(MMDL2_TINT_GRASS, zero_bio, default_grass, true) == default_grass
     assert m2_resolve_tint(MMDL2_TINT_GRASS, zero_bio, 0u32, true) == TINT_WHITE
 }
+test "mmdl2 smooth AO curve, diagonal flip, leaf light occlusion, and bilinear slab interpolation" {
+    // Pack with:
+    //   state 0: air (empty)
+    //   state 1: solid opaque full cube (+Y shaded quad)
+    //   state 2: non-opaque shade caster (MMDL2_STATE_OCCLUDES_LIGHT, cutout_mipped, +Y shaded quad)
+    //   state 3: bottom half-slab (north shaded quad y in [0, 0.5], cull_face = NONE)
+    //   state 4: unshaded cardinal quad (shade = 0)
+    //   state 5: fluid top quad (MMDL2_STATE_FLUID, shade = 1)
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    let up_quad: Mmdl2Quad = Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 1.0f32, 0u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 1.0f32, 65535u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 0.0f32, 65535u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: FACE_UP,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 1u8,
+        sprite_flags: 0u8,
+    }
+    let slab_north: Mmdl2Quad = Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 0.0f32, 0.0f32, 0u16, 65535u16, 0i8, 0i8, -127i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 0.5f32, 0.0f32, 0u16, 32768u16, 0i8, 0i8, -127i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.5f32, 0.0f32, 65535u16, 32768u16, 0i8, 0i8, -127i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.0f32, 0.0f32, 65535u16, 65535u16, 0i8, 0i8, -127i8),
+        ],
+        cull_face: MMDL2_CULL_NONE,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 1u8,
+        sprite_flags: 0u8,
+    }
+    let unshaded_up: Mmdl2Quad = Mmdl2Quad {
+        verts: up_quad.verts,
+        cull_face: FACE_UP,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    }
+    pack.quads.push(up_quad)
+    pack.quads.push(slab_north)
+    pack.quads.push(unshaded_up)
+    pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1u16, 1u8 << FACE_UP))
+    pack.variants.push(Mmdl2Variant.new(1u16, 1u32, 1u16, 0u8))
+    pack.variants.push(Mmdl2Variant.new(1u16, 2u32, 1u16, 1u8 << FACE_UP))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 0u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_SOLID, MMDL2_STATE_OPAQUE_FULL, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_CUTOUT_MIPPED, MMDL2_STATE_OCCLUDES_LIGHT, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(1u32, 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(2u32, 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_TRANSLUCENT, MMDL2_STATE_FLUID, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+
+    // Round-trip verifies MMDL2_STATE_OCCLUDES_LIGHT (0x40) is accepted while 0x80 remains rejected.
+    let .Ok(raw) = mmdl2_encode(pack) else { assert false; return }
+    let .Ok(lay) = mmdl2_validate(raw.view_of()) else { assert false; return }
+    let .Some(st_leaf) = mmdl2_read_state_at(raw.view_of(), lay, 2u32) else { assert false; return }
+    assert st_leaf.flags == MMDL2_STATE_OCCLUDES_LIGHT
+
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let scratch: MesherScratch = MesherScratch.with_quad_capacity(16u64)
+    let white_bio: Mmdl2BiomeColor = pack.biome_or_white(0u32)
+    let up_b: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_UP)
+    let north_b: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_NORTH)
+    let tl_up_b: u64 = fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_UP)
+    let solid_f: u8 = VOXEL_FLAG_CUSTOM | VOXEL_FLAG_OPAQUE_FULL | VOXEL_FLAG_OCCLUDES_LIGHT
+    let leaf_f: u8 = VOXEL_FLAG_CUSTOM | VOXEL_FLAG_CUTOUT | VOXEL_FLAG_OCCLUDES_LIGHT
+    let x5: u16 = fast_pos_from_biased(5.0f64)
+    let z5: u16 = fast_pos_from_biased(5.0f64)
+
+    // 1. Opaque L-corner around (5, 5, 5) +Y: v0=(5,6,5) has ao=0 (0.4 -> 0x66), flipped to slot 3.
+    //    Unloaded/zero-light neighbors substitute center light; opaque diagonal blocks bright leak.
+    sec.fill_light(0u8, 12u8)
+    sec.set(5i32, 5i32, 5i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set(4i32, 6i32, 5i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set(5i32, 6i32, 4i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set_light(4i32, 6i32, 4i32, 15u8, 15u8)
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(v0) = fast_vertex_decode_le(scratch.buckets[up_b].view_of(), 0u64) else { assert false; return }
+    let .Some(v1) = fast_vertex_decode_le(scratch.buckets[up_b].view_of(), FAST_VERTEX_BYTES) else { assert false; return }
+    let .Some(v3) = fast_vertex_decode_le(scratch.buckets[up_b].view_of(), 3u64 * FAST_VERTEX_BYTES) else { assert false; return }
+    assert (v0.material_bits & FAST_MAT_AO) != 0u8
+    assert v0.color_abgr8 == 0xFFCCCCCCu32 // ao=0.8
+    assert v1.color_abgr8 == 0xFFFFFFFFu32 // ao=1.0
+    assert v3.pos_x == x5 && v3.pos_z == z5 && v3.color_abgr8 == 0xFF666666u32 // ao=0.4
+    assert v3.light_block == 0u8 && v3.light_sky == 192u8 // diagonal (15,15) blocked
+
+    // Verify raw emitter matches decoded emitter byte-for-byte.
+    let saved_quad: [u8; 80] = [0u8; 80]
+    let bi: u64 = 0u64
+    while bi < 80u64 {
+        saved_quad[bi] = scratch.buckets[up_b][bi]
+        bi += 1u64
+    }
+    scratch.clear()
+    assert emit_mmdl2_raw_state_quads(raw.view_of(), lay, 1u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    let bi2: u64 = 0u64
+    while bi2 < 80u64 {
+        assert scratch.buckets[up_b][bi2] == saved_quad[bi2]
+        bi2 += 1u64
+    }
+
+    // 2. Two non-opaque leaves flanking open air (4,6,4): leaves do NOT block the diagonal corner,
+    //    so v0 gets (1.0 + 0.2 + 0.2 + 1.0) / 4 = 0.6 (0x99), and leaf sky_light (10) is averaged
+    //    with center (14) and air corner (14): (14 + 10 + 10 + 14) << 2 = 192.
+    sec.clear()
+    scratch.clear()
+    sec.fill_light(0u8, 14u8)
+    sec.set(5i32, 5i32, 5i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set(4i32, 6i32, 5i32, 2u16, leaf_f, pack_light_nibble(0u8, 10u8), TINT_WHITE)
+    sec.set(5i32, 6i32, 4i32, 2u16, leaf_f, pack_light_nibble(0u8, 10u8), TINT_WHITE)
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    // 600 + 1000 == 800 + 800 and 192 + 224 == 208 + 208 (exact tie -> stays unflipped at slot 0).
+    let .Some(lv0) = fast_vertex_decode_le(scratch.buckets[up_b].view_of(), 0u64) else { assert false; return }
+    assert lv0.pos_x == x5 && lv0.pos_z == z5
+    assert lv0.color_abgr8 == 0xFF999999u32 // 0.6 -> 153
+    assert lv0.light_sky == 192u8 // (14 + 10 + 10 + 14) * 4
+
+    // 2b. Two zero-light shade casters (like grass_block in cutout_mipped) DO block the diagonal.
+    sec.set(4i32, 6i32, 5i32, 2u16, leaf_f, 0u8, TINT_WHITE)
+    sec.set(5i32, 6i32, 4i32, 2u16, leaf_f, 0u8, TINT_WHITE)
+    sec.set_light(4i32, 6i32, 4i32, 15u8, 15u8)
+    scratch.clear()
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(gv3) = fast_vertex_decode_le(scratch.buckets[up_b].view_of(), 3u64 * FAST_VERTEX_BYTES) else { assert false; return }
+    assert gv3.pos_x == x5 && gv3.pos_z == z5 && gv3.color_abgr8 == 0xFF666666u32
+    assert gv3.light_block == 0u8 && gv3.light_sky == 224u8
+
+    // 3. Log top directly under a leaf surrounded by leaves: face is NOT culled, center_occ=true
+    //    gives (0.2 * 4) / 4 = 0.2 (0x33), and sky_light comes from the leaf (12 -> 192), not 0.
+    sec.set(5i32, 6i32, 5i32, 2u16, leaf_f, pack_light_nibble(0u8, 12u8), TINT_WHITE)
+    sec.set(4i32, 6i32, 4i32, 2u16, leaf_f, pack_light_nibble(0u8, 12u8), TINT_WHITE)
+    sec.set(4i32, 6i32, 5i32, 2u16, leaf_f, pack_light_nibble(0u8, 12u8), TINT_WHITE)
+    sec.set(5i32, 6i32, 4i32, 2u16, leaf_f, pack_light_nibble(0u8, 12u8), TINT_WHITE)
+    scratch.clear()
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(canopy_v) = fast_vertex_decode_le(scratch.buckets[up_b].view_of(), 3u64 * FAST_VERTEX_BYTES) else { assert false; return }
+    assert canopy_v.pos_x == x5 && canopy_v.pos_z == z5
+    assert canopy_v.color_abgr8 == 0xFF333333u32 // 0.2 -> 51
+    assert canopy_v.light_sky == 192u8 // leaf light preserved
+
+    // 4. Half-slab north face at z=0 with opaque floor at (4..=6, 4, 4) in front of the base:
+    //    bottom corners (y=0) sit in crease ao=0.6, top corners (y=1) sit in open air ao=1.0,
+    //    so y=0.5 vertices interpolate to ao=0.8 (shade 0.8 * ao 0.8 = 0.64 -> 163 = 0xA3).
+    sec.clear()
+    scratch.clear()
+    sec.fill_light(0u8, 15u8)
+    sec.set(5i32, 5i32, 5i32, 3u16, VOXEL_FLAG_CUSTOM, 0u8, TINT_WHITE)
+    sec.set(4i32, 4i32, 4i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set(5i32, 4i32, 4i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set(6i32, 4i32, 4i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    assert emit_mmdl2_state_quads(pack, 3u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(sb0) = fast_vertex_decode_le(scratch.buckets[north_b].view_of(), 0u64) else { assert false; return }
+    let .Some(sb1) = fast_vertex_decode_le(scratch.buckets[north_b].view_of(), FAST_VERTEX_BYTES) else { assert false; return }
+    assert sb0.color_abgr8 == fast_modulate_color_abgr8(TINT_WHITE, 800u32, 600u32)
+    assert sb1.color_abgr8 == fast_modulate_color_abgr8(TINT_WHITE, 800u32, 800u32)
+
+    // 5. Unshaded (shade=0) and fluid (MMDL2_STATE_FLUID) quads skip AO and omit FAST_MAT_AO.
+    sec.clear()
+    scratch.clear()
+    sec.fill_light(0u8, 15u8)
+    sec.set(5i32, 5i32, 5i32, 4u16, VOXEL_FLAG_CUSTOM, 0u8, TINT_WHITE)
+    sec.set(4i32, 6i32, 5i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    assert emit_mmdl2_state_quads(pack, 4u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(uv0) = fast_vertex_decode_le(scratch.buckets[up_b].view_of(), 0u64) else { assert false; return }
+    assert (uv0.material_bits & FAST_MAT_AO) == 0u8 && uv0.color_abgr8 == TINT_WHITE
+
+    sec.set(5i32, 5i32, 5i32, 5u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_TRANSLUCENT, 0u8, TINT_WHITE)
+    assert emit_mmdl2_state_quads(pack, 5u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut scratch) == 1u32
+    let .Some(fv_fl) = fast_vertex_decode_le(scratch.buckets[tl_up_b].view_of(), 0u64) else { assert false; return }
+    assert (fv_fl.material_bits & FAST_MAT_AO) == 0u8 && fv_fl.color_abgr8 == TINT_WHITE
+}
+test "mmdl2 emit_raw_lighting preserves tint alpha and diagonal-flip lighting order" {
+    let pack: Mmdl2Pack = Mmdl2Pack.new()
+    let up_quad: Mmdl2Quad = Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 0.0f32, 0u16, 0u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 1.0f32, 0u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 1.0f32, 65535u16, 65535u16, 0i8, 127i8, 0i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 0.0f32, 65535u16, 0u16, 0i8, 127i8, 0i8),
+        ],
+        cull_face: FACE_UP,
+        tint_channel: MMDL2_TINT_CONSTANT,
+        shade: 1u8,
+        sprite_flags: 0u8,
+    }
+    let unshaded_quad: Mmdl2Quad = Mmdl2Quad {
+        verts: up_quad.verts,
+        cull_face: FACE_UP,
+        tint_channel: MMDL2_TINT_CONSTANT,
+        shade: 0u8,
+        sprite_flags: 0u8,
+    }
+    let emissive_quad: Mmdl2Quad = Mmdl2Quad {
+        verts: up_quad.verts,
+        cull_face: FACE_UP,
+        tint_channel: MMDL2_TINT_NONE,
+        shade: 1u8,
+        sprite_flags: MMDL2_SPRITE_EMISSIVE,
+    }
+    let north_quad: Mmdl2Quad = Mmdl2Quad {
+        verts: [
+            Mmdl2Vertex.from_blocks(0.0f32, 0.0f32, 0.0f32, 0u16, 65535u16, 0i8, 0i8, -127i8),
+            Mmdl2Vertex.from_blocks(0.0f32, 1.0f32, 0.0f32, 0u16, 0u16, 0i8, 0i8, -127i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 1.0f32, 0.0f32, 65535u16, 0u16, 0i8, 0i8, -127i8),
+            Mmdl2Vertex.from_blocks(1.0f32, 0.0f32, 0.0f32, 65535u16, 65535u16, 0i8, 0i8, -127i8),
+        ],
+        cull_face: FACE_NORTH,
+        tint_channel: MMDL2_TINT_CONSTANT,
+        shade: 1u8,
+        sprite_flags: 0u8,
+    }
+    pack.quads.push(up_quad)
+    pack.quads.push(unshaded_quad)
+    pack.quads.push(emissive_quad)
+    pack.quads.push(north_quad)
+    pack.variants.push(Mmdl2Variant.new(1u16, 0u32, 1u16, 1u8 << FACE_UP))
+    pack.variants.push(Mmdl2Variant.new(1u16, 1u32, 1u16, 1u8 << FACE_UP))
+    pack.variants.push(Mmdl2Variant.new(1u16, 2u32, 1u16, 1u8 << FACE_UP))
+    pack.variants.push(Mmdl2Variant.new(1u16, 3u32, 1u16, 1u8 << FACE_NORTH))
+    let tint: u32 = 0xCD30_70B0u32
+    pack.states.push(Mmdl2StateEntry.new(0u32, 0u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(0u32, 1u16, FAST_PASS_SOLID, MMDL2_STATE_OPAQUE_FULL, MMDL2_FAST_CUBE_NONE, tint))
+    pack.states.push(Mmdl2StateEntry.new(1u32, 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, tint))
+    pack.states.push(Mmdl2StateEntry.new(2u32, 1u16, FAST_PASS_SOLID, 0u8, MMDL2_FAST_CUBE_NONE, TINT_WHITE))
+    pack.states.push(Mmdl2StateEntry.new(3u32, 1u16, FAST_PASS_TRANSLUCENT, MMDL2_STATE_FLUID, MMDL2_FAST_CUBE_NONE, tint))
+
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let white_bio: Mmdl2BiomeColor = pack.biome_or_white(0u32)
+    let solid_f: u8 = VOXEL_FLAG_CUSTOM | VOXEL_FLAG_OPAQUE_FULL | VOXEL_FLAG_OCCLUDES_LIGHT
+    sec.fill_light(0u8, 12u8)
+    sec.set(5i32, 5i32, 5i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set(4i32, 6i32, 5i32, 1u16, solid_f, 0u8, TINT_WHITE)
+    sec.set(5i32, 6i32, 4i32, 1u16, solid_f, 0u8, TINT_WHITE)
+
+    let sc: MesherScratch = MesherScratch.with_quad_capacity(16u64)
+    sc.reserve_lighting_all(16u64)
+    sc.set_emit_raw_lighting(true)
+    let up_b: u64 = fast_bucket_index(FAST_PASS_SOLID, FACE_UP)
+    assert emit_mmdl2_state_quads(pack, 1u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut sc) == 1u32
+    assert sc.lighting_buckets[up_b].len() == 4u64
+    // Diagonal flip puts v0 (5,6,5, ao=0.4 -> 0x66) into slot 3, matching the baked test.
+    let .Some(v3) = fast_vertex_decode_le(sc.buckets[up_b].view_of(), 3u64 * FAST_VERTEX_BYTES) else { assert false; return }
+    assert v3.pos_x == fast_pos_from_biased(5.0f64) && v3.pos_z == fast_pos_from_biased(5.0f64)
+    assert v3.color_abgr8 == tint
+    assert sc.lighting_buckets[up_b][0u64] == fast_pack_lighting_u16(1000u32, 800u32)
+    assert sc.lighting_buckets[up_b][1u64] == fast_pack_lighting_u16(1000u32, 1000u32)
+    assert sc.lighting_buckets[up_b][2u64] == fast_pack_lighting_u16(1000u32, 800u32)
+    assert sc.lighting_buckets[up_b][3u64] == fast_pack_lighting_u16(1000u32, 400u32)
+
+    // Unshaded, emissive, and fluid quads all emit 4 packed entries with ao=1000.
+    sc.clear()
+    sec.set(5i32, 5i32, 5i32, 2u16, VOXEL_FLAG_CUSTOM, 0u8, TINT_WHITE)
+    assert emit_mmdl2_state_quads(pack, 2u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut sc) == 1u32
+    assert sc.lighting_buckets[up_b][0u64] == fast_pack_lighting_u16(1000u32, 1000u32)
+    let .Some(uv0) = fast_vertex_decode_le(sc.buckets[up_b].view_of(), 0u64) else { assert false; return }
+    assert uv0.color_abgr8 == tint
+
+    sec.set(5i32, 5i32, 5i32, 3u16, VOXEL_FLAG_CUSTOM, 0u8, TINT_WHITE)
+    assert emit_mmdl2_state_quads(pack, 3u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut sc) == 1u32
+    assert sc.lighting_buckets[up_b].len() == 8u64
+    assert sc.lighting_buckets[up_b][4u64] == fast_pack_lighting_u16(1000u32, 1000u32)
+
+    let tl_n: u64 = fast_bucket_index(FAST_PASS_TRANSLUCENT, FACE_NORTH)
+    sec.set(5i32, 5i32, 5i32, 4u16, VOXEL_FLAG_CUSTOM | VOXEL_FLAG_TRANSLUCENT, 0u8, TINT_WHITE)
+    assert emit_mmdl2_state_quads(pack, 4u32, sec, 5u32, 5u32, 5u32, 5i32, 5i32, 5i32, white_bio, 0u16, mut sc) == 1u32
+    assert sc.lighting_buckets[tl_n].len() == 4u64
+    assert sc.lighting_buckets[tl_n][0u64] == fast_pack_lighting_u16(800u32, 1000u32)
+    let .Some(fv_n) = fast_vertex_decode_le(sc.buckets[tl_n].view_of(), 0u64) else { assert false; return }
+    assert fv_n.color_abgr8 == tint
+}

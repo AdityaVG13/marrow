@@ -1946,6 +1946,7 @@ pub struct PrGeomLayoutVariant {
     priv cu_range_len: u32
     priv loc_region_camera_rel: i32
     priv loc_region_origin: i32
+    priv loc_terrain_lighting: i32
     priv loc_render_stage: i32
 }
 
@@ -2874,6 +2875,12 @@ pub struct ShaderPassRuntime {
     pub dimension_id: i32
     /// Dimension ID compiled into the active GPU pass graph (not overwritten by MSFU).
     priv compiled_dim_id: i32
+    /// Directional face-shading weight for `TerrainVertex20` (`0.0` when `oldLighting = false`, else `1.0`).
+    priv terrain_old_lighting_enabled: f32
+    /// Clamped `[0.0, 1.0]` vanilla AO weight for `TerrainVertex20`.
+    priv terrain_ao_level: f32
+    /// Separate-AO routing flag for `TerrainVertex20` (`1.0` when `separateAo = true`, else `0.0`).
+    priv terrain_separate_ao: f32
 }
 
 /// Creates an empty, uninitialized `PassGraphRuntime` with zero OpenGL handles.
@@ -2987,6 +2994,9 @@ pub fn ShaderPassRuntime.new() -> ShaderPassRuntime {
         last_host_iris: .None,
         dimension_id: 0i32,
         compiled_dim_id: 0i32,
+        terrain_old_lighting_enabled: 1.0f32,
+        terrain_ao_level: 1.0f32,
+        terrain_separate_ao: 0.0f32,
     }
 }
 
@@ -3243,6 +3253,9 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
     rt.last_host_iris = .None
     rt.dimension_id = 0i32
     rt.compiled_dim_id = 0i32
+    rt.terrain_old_lighting_enabled = 1.0f32
+    rt.terrain_ao_level = 1.0f32
+    rt.terrain_separate_ao = 0.0f32
 }
 
 priv fn cstr_bytes_to_str(buf: [u8]) -> str {
@@ -4750,10 +4763,12 @@ priv fn pr_ensure_geom_layout_variant(
     let v_cu_len: u32 = rt.pass_cu_locs.len().to_u32() - v_cu_start
     let loc_rel: i32 = -1i32
     let loc_org: i32 = -1i32
+    let loc_tlit: i32 = -1i32
     if req_layout == .TerrainVertex20 {
         gl_api.GlDispatch.bind_ubo_block(vprog, "RegionChunkOffsets", TERRAIN_ORIGIN_UBO_SLOT)
         loc_rel = gl_api.GlDispatch.query_uniform_loc(vprog, "u_RegionCameraRel")
         loc_org = gl_api.GlDispatch.query_uniform_loc(vprog, "u_RegionOrigin")
+        loc_tlit = gl_api.GlDispatch.query_uniform_loc(vprog, "u_TerrainLighting")
     }
     let loc_rs: i32 = gl_api.GlDispatch.query_uniform_loc(vprog, "renderStage")
     rt.geom_layout_variants.push(PrGeomLayoutVariant {
@@ -4768,6 +4783,7 @@ priv fn pr_ensure_geom_layout_variant(
         cu_range_len: v_cu_len,
         loc_region_camera_rel: loc_rel,
         loc_region_origin: loc_org,
+        loc_terrain_lighting: loc_tlit,
         loc_render_stage: loc_rs,
     })
     .Linked(rt.geom_layout_variants.len() - 1u64)
@@ -5746,6 +5762,9 @@ pub fn ShaderPassRuntime.init(
     }
     rt.dimension_id = pack.graph.dim_id
     rt.compiled_dim_id = pack.graph.dim_id
+    rt.terrain_old_lighting_enabled = if compiled_pack_old_lighting_disabled(pack) { 0.0f32 } else { 1.0f32 }
+    rt.terrain_ao_level = compiled_pack_ambient_occlusion_level(pack)
+    rt.terrain_separate_ao = if compiled_pack_separate_ao(pack) { 1.0f32 } else { 0.0f32 }
     rt.ready = true
     let init_pack_id: str = pack.meta.id.trim()
     rt.pack_id = if init_pack_id.is_empty() { "zip-pack" } else { init_pack_id.clone() }
@@ -6995,6 +7014,7 @@ pub fn pr_bind_tv20_stage_pass_with_pool(
     let alpha_loc: i32 = rt.geom_layout_variants[vi].uniform_locs.loc_alpha_test_ref
     let loc_rel: i32 = rt.geom_layout_variants[vi].loc_region_camera_rel
     let loc_org: i32 = rt.geom_layout_variants[vi].loc_region_origin
+    let loc_tlit: i32 = rt.geom_layout_variants[vi].loc_terrain_lighting
     let loc_rs: i32 = rt.geom_layout_variants[vi].loc_render_stage
     if newly_linked {
         // Return early so caller can re-upload current-frame geometry uniforms before binding.
@@ -7045,6 +7065,15 @@ pub fn pr_bind_tv20_stage_pass_with_pool(
     if loc_rs >= 0i32 && render_stage_id >= 0i32 {
         let rs_v: [i32; 1] = [render_stage_id]
         gl_api.GlDispatch.uniform_1iv(loc_rs, rs_v)
+    }
+    if loc_tlit >= 0i32 {
+        let tlit_v: [f32; 4] = [
+            rt.terrain_old_lighting_enabled,
+            rt.terrain_ao_level,
+            rt.terrain_separate_ao,
+            0.0f32,
+        ]
+        gl_api.GlDispatch.uniform_4fv(loc_tlit, tlit_v)
     }
     let uses_pack_blend: bool = rt.passes[i].blend.is_some() || rt.passes[i].buffer_blends.len() > 0u64
     if rt.passes[i].blend is .Some(bl) {

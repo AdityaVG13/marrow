@@ -2088,3 +2088,143 @@ test "active-branch sampler scan binds shadowtex0 PCF vs raw and per-pass non-mi
     }
     assert gl_api.mock_gl_is_clean(m)
 }
+
+priv fn sh_t_build_lit_pack_zip(props: str, cfg_glsl: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    if props.len() > 0u64 {
+        sh_t_add_zip_file(mut w, "shaders/shaders.properties", props)
+    }
+    if cfg_glsl.len() > 0u64 {
+        sh_t_add_zip_file(mut w, "shaders/lib/config.glsl", cfg_glsl)
+    }
+    let inc: str = if cfg_glsl.len() > 0u64 { "#include \"/lib/config.glsl\"\n" } else { "" }
+    sh_t_add_zip_file(mut w, "shaders/final.vsh", "#version 120\nvoid main() { gl_Position = ftransform(); }\n")
+    sh_t_add_zip_file(mut w, "shaders/final.fsh", "#version 120\nuniform sampler2D colortex0;\nvoid main() { gl_FragColor = texture2D(colortex0, vec2(0.0)); }\n")
+    let tvsh: str = "#version 120\n${inc}varying vec4 vCol;\nvoid main() { vCol = gl_Color; gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; }\n"
+    let tfsh: str = "#version 120\nvarying vec4 vCol;\nvoid main() { gl_FragData[0] = vCol; }\n"
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.vsh", tvsh)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_terrain.fsh", tfsh)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_water.vsh", tvsh)
+    sh_t_add_zip_file(mut w, "shaders/gbuffers_water.fsh", tfsh)
+    sh_t_add_zip_file(mut w, "shaders/shadow.vsh", tvsh)
+    sh_t_add_zip_file(mut w, "shaders/shadow.fsh", tfsh)
+    w.finish()
+}
+
+priv fn sh_t_last_u_terrain_lighting(
+    mock: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
+    loc: i32,
+) -> Option<(f32, f32, f32, f32)> {
+    std.sync.Shared.with_mutex<gl_api.MockGlState, Option<(f32, f32, f32, f32)>>(
+        mock,
+        |mut ms: gl_api.MockGlState| -> Option<(f32, f32, f32, f32)> {
+            let out: Option<(f32, f32, f32, f32)> = .None
+            let i: u64 = 0u64
+            while i < ms.uniform_uploads.len() {
+                if ms.uniform_uploads[i].loc == loc
+                    && ms.uniform_uploads[i].kind == gl_api.MockUniformKind.Float4v
+                    && ms.uniform_uploads[i].floats.len() >= 4u64
+                {
+                    out = .Some((
+                        ms.uniform_uploads[i].floats[0u64],
+                        ms.uniform_uploads[i].floats[1u64],
+                        ms.uniform_uploads[i].floats[2u64],
+                        ms.uniform_uploads[i].floats[3u64],
+                    ))
+                }
+                i += 1u64
+            }
+            out
+        },
+    )
+}
+
+test "compiled_pack_ambient_occlusion_level clamps and tv20 bind uploads u_TerrainLighting" {
+    let makeup_cfg: str = "#define AO 1 //[0 1]\n#if AO == 0\nconst float ambientOcclusionLevel = 0.7;\n#else\nconst float ambientOcclusionLevel = 0.0;\n#endif\n"
+    let z_mu: Vec<u8> = sh_t_build_lit_pack_zip("oldLighting = false\nseparateAo = false\n", makeup_cfg)
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let .Ok(cp_mu) = compile_zip_pack("MakeUp", "mu.zip", z_mu.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) else { assert false; return }
+    assert std.f32.abs(compiled_pack_ambient_occlusion_level(cp_mu) - 0.0f32) < 0.0001f32
+
+    let ov_ao0: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    ov_ao0.push(glsl.OptionOverride.set("AO", "0"))
+    let .Ok(cp_mu0) = compile_zip_pack("MakeUp", "mu.zip", z_mu.view_of(), 0i32, "", ov_ao0.view_of(), CoreUpgradeConfig.default_330()) else { assert false; return }
+    assert std.f32.abs(compiled_pack_ambient_occlusion_level(cp_mu0) - 0.7f32) < 0.0001f32
+
+    let z_hi: Vec<u8> = sh_t_build_lit_pack_zip("", "const float ambientOcclusionLevel = 2.5;\n")
+    let .Ok(cp_hi) = compile_zip_pack("Hi", "hi.zip", z_hi.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) else { assert false; return }
+    assert std.f32.abs(compiled_pack_ambient_occlusion_level(cp_hi) - 1.0f32) < 0.0001f32
+
+    let z_lo: Vec<u8> = sh_t_build_lit_pack_zip("", "const float ambientOcclusionLevel = -0.4;\n")
+    let .Ok(cp_lo) = compile_zip_pack("Lo", "lo.zip", z_lo.view_of(), 0i32, "", no_ov.view_of(), CoreUpgradeConfig.default_330()) else { assert false; return }
+    assert std.f32.abs(compiled_pack_ambient_occlusion_level(cp_lo) - 0.0f32) < 0.0001f32
+
+    let z_def: Vec<u8> = sh_t_build_lit_pack_zip("", "")
+    let z_sep: Vec<u8> = sh_t_build_lit_pack_zip("oldLighting = false\nseparateAo = true\n", "const float ambientOcclusionLevel = 1.0;\n")
+
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { gl_api.MockGlDispatch(mock) } {
+        let st: ShaderHostState = ShaderHostState.new()
+        assert std.f32.abs(st.pass_rt.terrain_old_lighting_enabled - 1.0f32) < 0.0001f32
+        assert std.f32.abs(st.pass_rt.terrain_ao_level - 1.0f32) < 0.0001f32
+        assert std.f32.abs(st.pass_rt.terrain_separate_ao - 0.0f32) < 0.0001f32
+        pr_set_gbuffers_enabled(mut st.pass_rt, true)
+
+        // Pre-register uniform location 77 on candidate program handles 1..64.
+        let ph: u32 = 1u32
+        while ph < 64u32 {
+            gl_api.mock_gl_set_uniform_loc(mock, ph, "u_TerrainLighting", 77i32)
+            ph += 1u32
+        }
+
+        // Case A: default pack -> (1.0, 1.0, 0.0, 0.0)
+        assert activate_zip_pack_gpu(mut st, "Def", "def.zip", z_def.view_of(), 0i32, ShaderPackOptions.new(), CoreUpgradeConfig.default_330(), 128u32, 128u32) is .Ok(_)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        let r_a1: (bool, i32, i32, bool, bool) = sh_bind_tv20_stage_pass(mut st, "gbuffers_terrain_solid", 0.0f32, 8i32)
+        assert r_a1.4
+        let r_a2: (bool, i32, i32, bool, bool) = sh_bind_tv20_stage_pass(mut st, "gbuffers_terrain_solid", 0.0f32, 8i32)
+        assert r_a2.0
+        let .Some(va) = sh_t_last_u_terrain_lighting(mock, 77i32) else { assert false; return }
+        assert std.f32.abs(va.0 - 1.0f32) < 0.0001f32 && std.f32.abs(va.1 - 1.0f32) < 0.0001f32 && std.f32.abs(va.2 - 0.0f32) < 0.0001f32
+
+        // Case B: separateAo=true, oldLighting=false, ao=1.0 -> (0.0, 1.0, 1.0, 0.0) on terrain, water, shadow.
+        assert activate_zip_pack_gpu(mut st, "Sep", "sep.zip", z_sep.view_of(), 0i32, ShaderPackOptions.new(), CoreUpgradeConfig.default_330(), 128u32, 128u32) is .Ok(_)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        let _: (bool, i32, i32, bool, bool) = sh_bind_tv20_stage_pass(mut st, "gbuffers_water", 0.0f32, 17i32)
+        assert sh_bind_tv20_stage_pass(mut st, "gbuffers_water", 0.0f32, 17i32).0
+        let .Some(vb_w) = sh_t_last_u_terrain_lighting(mock, 77i32) else { assert false; return }
+        assert std.f32.abs(vb_w.0 - 0.0f32) < 0.0001f32 && std.f32.abs(vb_w.1 - 1.0f32) < 0.0001f32 && std.f32.abs(vb_w.2 - 1.0f32) < 0.0001f32
+        let _: (bool, i32, i32, bool, bool) = sh_bind_tv20_stage_pass(mut st, "shadow_solid", 0.0f32, 8i32)
+        assert sh_bind_tv20_stage_pass(mut st, "shadow_solid", 0.0f32, 8i32).0
+        let .Some(vb_s) = sh_t_last_u_terrain_lighting(mock, 77i32) else { assert false; return }
+        assert std.f32.abs(vb_s.0 - 0.0f32) < 0.0001f32 && std.f32.abs(vb_s.1 - 1.0f32) < 0.0001f32 && std.f32.abs(vb_s.2 - 1.0f32) < 0.0001f32
+
+        // Case C: MakeUp AO=1 -> (0.0, 0.0, 0.0, 0.0); MakeUp AO=0 -> (0.0, 0.7, 0.0, 0.0).
+        let ph2: u32 = 64u32
+        while ph2 < 160u32 {
+            gl_api.mock_gl_set_uniform_loc(mock, ph2, "u_TerrainLighting", 77i32)
+            ph2 += 1u32
+        }
+        assert activate_zip_pack_gpu(mut st, "MakeUp", "mu.zip", z_mu.view_of(), 0i32, ShaderPackOptions.new(), CoreUpgradeConfig.default_330(), 128u32, 128u32) is .Ok(_)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        let _: (bool, i32, i32, bool, bool) = sh_bind_tv20_stage_pass(mut st, "gbuffers_terrain_solid", 0.0f32, 8i32)
+        assert sh_bind_tv20_stage_pass(mut st, "gbuffers_terrain_solid", 0.0f32, 8i32).0
+        let .Some(vc1) = sh_t_last_u_terrain_lighting(mock, 77i32) else { assert false; return }
+        assert std.f32.abs(vc1.0 - 0.0f32) < 0.0001f32 && std.f32.abs(vc1.1 - 0.0f32) < 0.0001f32 && std.f32.abs(vc1.2 - 0.0f32) < 0.0001f32
+
+        let ov_ao0_b: ShaderPackOptions = ShaderPackOptions.new()
+        ov_ao0_b.overrides.push(glsl.OptionOverride.set("AO", "0"))
+        assert activate_zip_pack_gpu(mut st, "MakeUp", "mu.zip", z_mu.view_of(), 0i32, ov_ao0_b, CoreUpgradeConfig.default_330(), 128u32, 128u32) is .Ok(_)
+        assert pr_ensure_gbuffer_targets(mut st.pass_rt)
+        let _: (bool, i32, i32, bool, bool) = sh_bind_tv20_stage_pass(mut st, "gbuffers_terrain_solid", 0.0f32, 8i32)
+        assert sh_bind_tv20_stage_pass(mut st, "gbuffers_terrain_solid", 0.0f32, 8i32).0
+        let .Some(vc0) = sh_t_last_u_terrain_lighting(mock, 77i32) else { assert false; return }
+        assert std.f32.abs(vc0.0 - 0.0f32) < 0.0001f32 && std.f32.abs(vc0.1 - 0.7f32) < 0.0001f32 && std.f32.abs(vc0.2 - 0.0f32) < 0.0001f32
+
+        let _ = sh_destroy_and_reset_lighting(mut st)
+        assert std.f32.abs(st.pass_rt.terrain_old_lighting_enabled - 1.0f32) < 0.0001f32
+        assert std.f32.abs(st.pass_rt.terrain_ao_level - 1.0f32) < 0.0001f32
+        assert std.f32.abs(st.pass_rt.terrain_separate_ao - 0.0f32) < 0.0001f32
+    }
+}
