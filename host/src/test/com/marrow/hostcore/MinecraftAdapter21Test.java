@@ -130,6 +130,7 @@ public final class MinecraftAdapter21Test {
         testKeyMappingPatchLightRetryAndGuiScaleFallback21();
         testWorldLoadAccelAndBudgetedIngest21();
         testWorldStemPrewarmerAndEmptyLight21();
+        testSlowFrameJavaAndPlayerJoinMark21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -9727,6 +9728,70 @@ public final class MinecraftAdapter21Test {
         boolean published;
         public boolean isPub() { return published; }
     }
+    private static void testSlowFrameJavaAndPlayerJoinMark21() throws Exception {
+        Path tmp = Files.createTempDirectory("marrow-mc21-slowframe-");
+        try {
+            // 1. Pre-init adapter suppresses slow_frame_java output.
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt"), HostAbi.MC_1_21_1, true, false, false);
+            rt.loadMappings(buildFakeMvmap());
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            long t = 10_000_000_000L;
+            check(ad.finishSlowFrameJava(t, 1L) == null, "first frame anchors wall time");
+            t += 200_000_000L;
+            check(ad.finishSlowFrameJava(t, 2L) == null, "pre-init adapter suppresses slow_frame_java");
+
+            // 2. Post-init adapter emits formatted breakdown > 100 ms, obeys 250 ms cooldown and 30-log cap.
+            rt.init();
+            try {
+                t += 50_000_000L;
+                check(ad.finishSlowFrameJava(t, 3L) == null, "50 ms frame stays quiet");
+                MarrowBridge.renderLevelAccumNs = 12_000_000L;
+                t += 150_000_000L;
+                String line = ad.finishSlowFrameJava(t, 4L);
+                check(line != null && line.equals(
+                    "[Marrow] slow_frame_java frame=4 total_ms=150 tick_ms=0 ingest_ms=0 light_ms=0 world_ms=12 hud_ms=0 swap_ms=0"),
+                    "slow_frame_java line formatting: " + line);
+                // Cooldown suppresses 120 ms later; emits again 300 ms later.
+                t += 120_000_000L;
+                check(ad.finishSlowFrameJava(t, 5L) == null, "cooldown suppresses slow_frame_java");
+                t += 300_000_000L;
+                String line2 = ad.finishSlowFrameJava(t, 6L);
+                check(line2 != null && line2.startsWith("[Marrow] slow_frame_java frame=6 total_ms=300"),
+                    "post-cooldown slow_frame_java emits: " + line2);
+                int emitted = 2;
+                for (int i = 0; i < 40; i++) {
+                    t += 300_000_000L;
+                    if (ad.finishSlowFrameJava(t, 7L + i) != null) {
+                        emitted++;
+                    }
+                }
+                checkEq(30, emitted, "slow_frame_java capped at 30 logs per run");
+
+                // 3. MarrowBridge.onRenderLevelBegin/End accumulates non-negative nanos even with null listener.
+                MarrowBridge.renderLevelBeginNs = 0L;
+                MarrowBridge.renderLevelAccumNs = 0L;
+                MarrowBridge.onRenderLevelBegin();
+                MarrowBridge.onRenderLevelEnd();
+                checkEq(0L, MarrowBridge.renderLevelBeginNs, "renderLevelBeginNs cleared after end");
+                check(MarrowBridge.renderLevelAccumNs >= 0L, "renderLevelAccumNs non-negative");
+
+                // 4. WorldLoadAccel.markPlayerJoin marks PHASE_PLAYER_JOIN once on the global tracker.
+                WorldLoadAccel.phases().beginWorldLoad();
+                checkEq(-1L, WorldLoadAccel.phases().phaseNanos(WorldLoadAccel.PHASE_PLAYER_JOIN),
+                    "player_join starts unset after beginWorldLoad");
+                check(WorldLoadAccel.markPlayerJoin(), "markPlayerJoin marks PHASE_PLAYER_JOIN");
+                check(!WorldLoadAccel.markPlayerJoin(), "markPlayerJoin second call returns false");
+                check(WorldLoadAccel.phases().phaseNanos(WorldLoadAccel.PHASE_PLAYER_JOIN) >= 0L,
+                    "player_join timestamp recorded");
+            } finally {
+                rt.shutdown();
+            }
+        } finally {
+            deleteRecursive(tmp);
+        }
+    }
+
     private static void checkEq(float expected, float actual, String msg) {
         check(Float.compare(expected, actual) == 0, msg + " (expected=" + expected + ", actual=" + actual + ")");
     }

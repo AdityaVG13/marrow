@@ -6943,3 +6943,79 @@ test "VesselTerrainPipeline async extract execute commit matches sync CPU VBO, m
     assert gl_api.mock_gl_is_clean(s)
 }
 
+test "VesselTerrainPipeline extract_async_mmdl2_batch returns more_possible false on exhausted budget and zero max_empty" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let air_pal: [u16; 1] = [0u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let empty_u64: [u64; 0] = []
+
+    let cfg: TerrainPipelineConfig = TerrainPipelineConfig.default()
+    cfg.max_sections = 1024u64
+    cfg.max_regions = 16u64
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Queue 300 all-air sections.
+        let i: i32 = 0i32
+        while i < 300i32 {
+            let sx: i32 = i & 31i32
+            let sz: i32 = i >> 5i32
+            let g: u64 = pipe.ingest_section_mc21_raw(
+                0i32, sx, 0i32, sz, 0u8, empty_u64, 1u32, air_pal,
+                empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+            )
+            assert g > 0u64
+            i += 1i32
+        }
+        assert pipe.scheduler.stats.queued_async == 300u64
+
+        // 1. Exhausted UploadBudget (max_async_sections = 0): returns more_possible = false,
+        //    commits 0, dispatches 0, and preserves all 300 queued sections.
+        pipe.budget = chunk.UploadBudget.new(64u64 * 1024u64 * 1024u64, 0u32)
+        assert pipe.async_prepare()
+        let free_sc: Vec<VtpMeshScratch> = Vec.new<VtpMeshScratch>()
+        let tasks: Vec<VtpMeshTask> = Vec.new<VtpMeshTask>()
+        let er_zero: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 256u32, mut free_sc, mut tasks)
+        assert er_zero.0 == 0u32
+        assert tasks.is_empty()
+        assert !er_zero.2
+        assert pipe.scheduler.stats.queued_async == 300u64
+
+        // 2. max_empty = 0 with max_tasks = 16 when only all-air sections remain:
+        //    returns more_possible = false immediately with all 300 still queued.
+        pipe.budget = chunk.UploadBudget.new(64u64 * 1024u64 * 1024u64, 512u32)
+        let er_no_empty: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 0u32, mut free_sc, mut tasks)
+        assert er_no_empty.0 == 0u32
+        assert tasks.is_empty()
+        assert !er_no_empty.2
+        assert pipe.scheduler.stats.queued_async == 300u64
+
+        // 3. After resetting budget with max_empty = 256, commits 256 and signals more_possible = false
+        //    because empty_tried reached max_empty (leaving 44 queued without spinning).
+        let er_cap: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 256u32, mut free_sc, mut tasks)
+        assert er_cap.0 == 256u32
+        assert tasks.is_empty()
+        assert !er_cap.2
+        assert pipe.scheduler.stats.queued_async == 44u64
+
+        // 4. Next call drains the remaining 44 all-air sections cleanly.
+        let er_rest: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 256u32, mut free_sc, mut tasks)
+        assert er_rest.0 == 44u32
+        assert tasks.is_empty()
+        assert !er_rest.2
+        assert pipe.scheduler.stats.queued_async == 0u64
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+}
+

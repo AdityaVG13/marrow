@@ -17592,6 +17592,12 @@ test "v276_rt_terrain_ingest_backpressure_and_slow_frame_log" {
             }
             assert core.agent.logs.len() == base_logs + 40u64
 
+            // Raw frame spike interval above 500 ms flows unclamped into agent spike_max_frame_us.
+            agent.reset_frame_spikes(mut core.agent)
+            t += 1_046_449_000u64
+            rt_slow_frame_on_begin(mut core, t, 75u64)
+            assert core.agent.spike_max_frame_us == 1_046_449u64
+
             // Resetting runtime flags clears the per-session counter.
             rt_reset_runtime_flags()
             t += 300_000_000u64
@@ -17599,6 +17605,91 @@ test "v276_rt_terrain_ingest_backpressure_and_slow_frame_log" {
             t += 80_000_000u64
             rt_slow_frame_on_begin(mut core, t, 81u64)
             assert core.agent.logs.len() == base_logs + 41u64
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v278_rt_async_terrain_step_terminates_when_budget_exhausted_on_all_air" {
+    if false {
+        mrt_vtp_mesh_worker(0u64)
+    }
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, RtVtpWorkerSym, std.sys.SystemClock } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_vtp_register_worker_sym()
+            defer RtVtpWorkerSym.msys_wp_set_vtp_worker_fn(0u64)
+            worker_pool_shutdown()
+            assert worker_pool_init(2u32)
+            defer worker_pool_shutdown()
+            let pool_h: u64 = worker_pool_handle()
+
+            let pack: Vec<u8> = v123_build_mmdl2_cube_pack(4u32, 1u32, 0u32)
+            let crc_pack: u32 = std.hash.crc32(pack.view_of())
+            let cfg: gpu.TerrainPipelineConfig = gpu.TerrainPipelineConfig.default()
+            cfg.max_sections = 1024u64
+            cfg.max_regions = 16u64
+            let tp: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.with_config(cfg)
+            assert gpu.VesselTerrainPipeline.init(mut tp, true)
+            assert gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(mut tp, pack.view_of(), crc_pack)
+
+            let air_pal: [u16; 1] = [0u16]
+            let empty_u8: [u8; 0] = []
+            let empty_u32: [u32; 0] = []
+            let empty_u64: [u64; 0] = []
+            let i: i32 = 0i32
+            while i < 300i32 {
+                let g: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                    mut tp, 0i32, i & 31i32, 0i32, i >> 5i32, 0u8, empty_u64, 1u32, air_pal,
+                    empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+                )
+                assert g > 0u64
+                i += 1i32
+            }
+            assert tp.scheduler.stats.queued_async == 300u64
+
+            let ah: u64 = rt_gl_aux_ensure_slot()
+            let aux: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            defer {
+                if aux.terrain_async_hub != 0u64 {
+                    rt_vtp_hub_destroy_handle(aux.terrain_async_hub)
+                    aux.terrain_async_hub = 0u64
+                }
+                std.hot.box_put<RtGlAux>(ah, move aux)
+            }
+            // Exhaust UploadBudget and verify extract_async_mmdl2_batch and rt_gl_aux_terrain_step_async_frame
+            // both terminate cleanly with zero dropped sections.
+            tp.budget = chunk.UploadBudget.new(64u64 * 1024u64 * 1024u64, 0u32)
+            let free_sc: Vec<gpu.VtpMeshScratch> = Vec.new<gpu.VtpMeshScratch>()
+            let tasks: Vec<gpu.VtpMeshTask> = Vec.new<gpu.VtpMeshTask>()
+            assert gpu.VesselTerrainPipeline.async_prepare(mut tp)
+            let er: (u32, i32, bool) = gpu.VesselTerrainPipeline.extract_async_mmdl2_batch(
+                mut tp, 16u32, 256u32, mut free_sc, mut tasks,
+            )
+            assert er.0 == 0u32 && tasks.is_empty() && !er.2
+            assert tp.scheduler.stats.queued_async == 300u64
+
+            let t0: u64 = std.sys.Clock.now()
+            let need_fb: bool = rt_gl_aux_terrain_step_async_frame(
+                mut aux, mut tp, pool_h, 2u32, 32u32, 2_000_000u64, 2_000_000u64, true,
+            )
+            let t1: u64 = std.sys.Clock.now()
+            assert !need_fb
+            assert tp.scheduler.stats.queued_async == 300u64
+            assert t1 >= t0 && (t1 - t0) < 50_000_000u64
+
+            // Reset budget: 256 commit on first step (hitting empty_budget without spinning), 44 remain.
+            tp.budget = chunk.UploadBudget.new(64u64 * 1024u64 * 1024u64, 512u32)
+            rt_gl_aux_reset_terrain_frame_counters(mut aux)
+            let need_fb2: bool = rt_gl_aux_terrain_step_async_frame(
+                mut aux, mut tp, pool_h, 2u32, 32u32, 2_000_000u64, 2_000_000u64, true,
+            )
+            assert !need_fb2
+            assert tp.scheduler.stats.queued_async == 44u64
+
+            gpu.VesselTerrainPipeline.destroy(mut tp)
         }
     }
     assert gl_api.mock_gl_is_balanced(mock)

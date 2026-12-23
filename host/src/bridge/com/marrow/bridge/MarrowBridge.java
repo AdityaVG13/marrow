@@ -1171,8 +1171,14 @@ public final class MarrowBridge {
         return shouldSuppressBindWriteSlow(renderTarget);
     }
 
+    /** Render-thread start timestamp of the active {@code LevelRenderer.renderLevel} call ({@code 0} when idle). */
+    public static long renderLevelBeginNs;
+    /** Accumulated {@code LevelRenderer.renderLevel} duration in nanoseconds since the last frame reset. */
+    public static long renderLevelAccumNs;
+
     /** Bootstrap hook at {@code LevelRenderer.renderLevel} entry to hold FBO redirection across the world pass. */
     public static void onRenderLevelBegin() {
+        renderLevelBeginNs = System.nanoTime();
         if (gbufferDrawDetachPending || (gbufferDrawListener == null && gbufferListener == null)) {
             return;
         }
@@ -1216,10 +1222,21 @@ public final class MarrowBridge {
 
     /** Bootstrap hook at {@code LevelRenderer.renderLevel} exit (before {@code onWorldPost}) to release FBO lock. */
     public static void onRenderLevelEnd() {
-        if (!gbufferFboLockActive && !gbufferRenderLevelPending && gbufferDrawListener == null && gbufferListener == null) {
-            return;
+        try {
+            if (!gbufferFboLockActive && !gbufferRenderLevelPending && gbufferDrawListener == null && gbufferListener == null) {
+                return;
+            }
+            onRenderLevelEndSlow();
+        } finally {
+            long start = renderLevelBeginNs;
+            if (start != 0L) {
+                renderLevelBeginNs = 0L;
+                long elapsed = System.nanoTime() - start;
+                if (elapsed > 0L) {
+                    renderLevelAccumNs += elapsed;
+                }
+            }
         }
-        onRenderLevelEndSlow();
     }
 
     private static void onRenderLevelEndSlow() {

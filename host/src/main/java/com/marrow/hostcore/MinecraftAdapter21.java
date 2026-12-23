@@ -305,8 +305,19 @@ public final class MinecraftAdapter21
     private Class<?> boundMatClass;
     private final long[] prevKeys = new long[8];
     private int mouseButtonsMask;
+    private static final long SLOW_FRAME_JAVA_THRESHOLD_NS = 100_000_000L;
+    private static final long SLOW_FRAME_JAVA_COOLDOWN_NS = 250_000_000L;
+    private static final int SLOW_FRAME_JAVA_MAX_LOGS = 30;
     private long lastWorldSyncFrame = -1L;
     private long lastFrameNs;
+    private long lastFrameBeginWallNs;
+    private long lastFrameEndNs;
+    private long slowFrameTickNs;
+    private long slowFrameIngestNs;
+    private long slowFrameLightNs;
+    private long slowFrameHudNs;
+    private long slowFrameLastLogNs;
+    private int slowFrameLogCount;
     private boolean virtualInputActive;
     private boolean prevBotAtk;
     private boolean prevBotUse;
@@ -1049,6 +1060,7 @@ public final class MinecraftAdapter21
         installed = false;
         quitRequested = false;
         lastFrameNs = 0L;
+        resetSlowFrameJava();
         virtualInputActive = false;
         prevBotAtk = false;
         prevBotUse = false;
@@ -1313,8 +1325,70 @@ public final class MinecraftAdapter21
         return 0L;
     }
 
+    private void resetSlowFrameJava() {
+        lastFrameBeginWallNs = 0L;
+        lastFrameEndNs = 0L;
+        slowFrameTickNs = 0L;
+        slowFrameIngestNs = 0L;
+        slowFrameLightNs = 0L;
+        slowFrameHudNs = 0L;
+        slowFrameLastLogNs = 0L;
+        slowFrameLogCount = 0;
+        MarrowBridge.renderLevelBeginNs = 0L;
+        MarrowBridge.renderLevelAccumNs = 0L;
+    }
+
+    /** Formats and emits one rate-limited Java slow-frame line when the prior frame exceeded 100 ms. */
+    String finishSlowFrameJava(long nowNs, long frameIdx) {
+        long prevBegin = this.lastFrameBeginWallNs;
+        long prevEnd = this.lastFrameEndNs;
+        long tickNs = this.slowFrameTickNs;
+        long ingestNs = this.slowFrameIngestNs;
+        long lightNs = this.slowFrameLightNs;
+        long worldNs = MarrowBridge.renderLevelAccumNs;
+        long hudNs = this.slowFrameHudNs;
+        this.lastFrameBeginWallNs = nowNs;
+        this.lastFrameEndNs = 0L;
+        this.slowFrameTickNs = 0L;
+        this.slowFrameIngestNs = 0L;
+        this.slowFrameLightNs = 0L;
+        this.slowFrameHudNs = 0L;
+        MarrowBridge.renderLevelBeginNs = 0L;
+        MarrowBridge.renderLevelAccumNs = 0L;
+        if (prevBegin == 0L || nowNs <= prevBegin) {
+            return null;
+        }
+        long totalNs = nowNs - prevBegin;
+        if (totalNs <= SLOW_FRAME_JAVA_THRESHOLD_NS) {
+            return null;
+        }
+        if (this.slowFrameLogCount >= SLOW_FRAME_JAVA_MAX_LOGS) {
+            return null;
+        }
+        if (!runtime.isInitialized()) {
+            return null;
+        }
+        long lastLog = this.slowFrameLastLogNs;
+        if (lastLog != 0L && nowNs >= lastLog && (nowNs - lastLog) < SLOW_FRAME_JAVA_COOLDOWN_NS) {
+            return null;
+        }
+        long swapNs = (prevEnd > 0L && nowNs > prevEnd) ? (nowNs - prevEnd) : 0L;
+        this.slowFrameLogCount++;
+        this.slowFrameLastLogNs = nowNs;
+        return "[Marrow] slow_frame_java frame=" + frameIdx
+            + " total_ms=" + (totalNs / 1_000_000L)
+            + " tick_ms=" + (tickNs / 1_000_000L)
+            + " ingest_ms=" + (ingestNs / 1_000_000L)
+            + " light_ms=" + (lightNs / 1_000_000L)
+            + " world_ms=" + (worldNs / 1_000_000L)
+            + " hud_ms=" + (hudNs / 1_000_000L)
+            + " swap_ms=" + (swapNs / 1_000_000L);
+    }
+
     @Override
     public void onTick(Object mc, int versionTag) {
+        long tickStartNs = System.nanoTime();
+        try {
         resetDirtySectionDedup();
         if (mc != null) {
             this.minecraftInstance = mc;
@@ -1346,12 +1420,19 @@ public final class MinecraftAdapter21
             prevSynthKeyF1 = false;
         }
         ensureCursorReleasedWhileScreenOpen();
+        } finally {
+            long tickElapsed = System.nanoTime() - tickStartNs;
+            if (tickElapsed > 0L && Thread.currentThread() == this.renderThread) {
+                this.slowFrameTickNs += tickElapsed;
+            }
+        }
     }
 
     @Override
     public void onShutdown(Object mc) {
         quitRequested = true;
         lastFrameNs = 0L;
+        resetSlowFrameJava();
         virtualInputActive = false;
         prevBotAtk = false;
         prevBotUse = false;
@@ -1432,6 +1513,10 @@ public final class MinecraftAdapter21
     @Override
     public void onFrameBegin(Object mc) {
         this.renderThread = Thread.currentThread();
+        String slowJavaLine = finishSlowFrameJava(System.nanoTime(), runtime.frameCount());
+        if (slowJavaLine != null) {
+            System.out.println(slowJavaLine);
+        }
         shadowPassRanThisFrame = false;
         shaderEnvSyncedThisFrame = false;
         if (shadowDestroyPending) {
@@ -1521,16 +1606,24 @@ public final class MinecraftAdapter21
 
     /** Callback for {@code Gui.render(GuiGraphics, DeltaTracker)} keeping partial tick synchronized. */
     public void onGuiRender(Object gui, Object guiGraphics, Object deltaTracker, int tag) {
-        Handles hnd = ensureHandles(gui != null ? gui : minecraftInstance);
-        if (hnd != null && deltaTracker != null && hnd.mDeltaPartial != null) {
-            try {
-                float pt = (float) hnd.mDeltaPartial.invoke(deltaTracker, Boolean.FALSE);
-                runtime.renderFrameSync().setPartialTick(pt);
-            } catch (Throwable t) {
-                handleInvokeError("DeltaTracker.getGameTimeDeltaPartialTick", t);
+        long hudStartNs = System.nanoTime();
+        try {
+            Handles hnd = ensureHandles(gui != null ? gui : minecraftInstance);
+            if (hnd != null && deltaTracker != null && hnd.mDeltaPartial != null) {
+                try {
+                    float pt = (float) hnd.mDeltaPartial.invoke(deltaTracker, Boolean.FALSE);
+                    runtime.renderFrameSync().setPartialTick(pt);
+                } catch (Throwable t) {
+                    handleInvokeError("DeltaTracker.getGameTimeDeltaPartialTick", t);
+                }
+            }
+            runtime.dispatchIfActive(HostAbi.HOOK_HUD_CACHE);
+        } finally {
+            long hudElapsed = System.nanoTime() - hudStartNs;
+            if (hudElapsed > 0L && Thread.currentThread() == this.renderThread) {
+                this.slowFrameHudNs += hudElapsed;
             }
         }
-        runtime.dispatchIfActive(HostAbi.HOOK_HUD_CACHE);
     }
 
     @Override
@@ -1541,8 +1634,10 @@ public final class MinecraftAdapter21
         } finally {
             shaderEnvSyncedThisFrame = false;
             runtime.onShaderFrameEnd();
+            this.lastFrameEndNs = System.nanoTime();
         }
         applyClientControlOutputs(mc != null ? mc : minecraftInstance, out);
+        this.lastFrameEndNs = System.nanoTime();
     }
 
     @Override
@@ -3360,6 +3455,8 @@ public final class MinecraftAdapter21
         if (!VesselPatchHooks.ENABLED && (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) == 0L) {
             return;
         }
+        long lightStartNs = System.nanoTime();
+        try {
         long nowTick = runtime.clientTickCount();
         long[] dueKeys = null;
         int[] dueAttempts = null;
@@ -3478,6 +3575,12 @@ public final class MinecraftAdapter21
             }
             logOnceInfo("MC21_LIGHT_RETRY_ERR", "flushPendingLightRetry failed: " + t.getMessage());
         }
+        } finally {
+            long lightElapsed = System.nanoTime() - lightStartNs;
+            if (lightElapsed > 0L && Thread.currentThread() == this.renderThread) {
+                this.slowFrameLightNs += lightElapsed;
+            }
+        }
     }
 
     private void flushPendingIngestRetry(int budget) {
@@ -3487,6 +3590,8 @@ public final class MinecraftAdapter21
         if (!VesselPatchHooks.ENABLED && (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) == 0L) {
             return;
         }
+        long ingestStartNs = System.nanoTime();
+        try {
         int camCx = 0;
         int camCy = 4;
         int camCz = 0;
@@ -3540,6 +3645,12 @@ public final class MinecraftAdapter21
                     }
                 }
                 pendingIngestRetryNonEmpty = !pendingIngestRetry.isEmpty();
+            }
+        }
+        } finally {
+            long ingestElapsed = System.nanoTime() - ingestStartNs;
+            if (ingestElapsed > 0L && Thread.currentThread() == this.renderThread) {
+                this.slowFrameIngestNs += ingestElapsed;
             }
         }
     }
@@ -3973,6 +4084,9 @@ public final class MinecraftAdapter21
 
     @Override
     public void onChunkEvent(int kind, Object level, Object chunkOrPos, int tag) {
+        boolean onRender = Thread.currentThread() == this.renderThread;
+        long chunkStartNs = onRender ? System.nanoTime() : 0L;
+        try {
         Handles hnd = ensureHandles(level != null ? level : chunkOrPos);
         int cx = 0;
         int cz = 0;
@@ -4060,6 +4174,14 @@ public final class MinecraftAdapter21
         }
         long bit = kind == HostAbi.EV_CHUNK_LOAD ? HostAbi.HOOK_CHUNK_LOAD : HostAbi.HOOK_CHUNK_UNLOAD;
         runtime.dispatchIfActive(bit);
+        } finally {
+            if (onRender) {
+                long chunkElapsed = System.nanoTime() - chunkStartNs;
+                if (chunkElapsed > 0L) {
+                    this.slowFrameIngestNs += chunkElapsed;
+                }
+            }
+        }
     }
 
     @Override
@@ -4067,6 +4189,7 @@ public final class MinecraftAdapter21
         if (player == null) {
             return;
         }
+        WorldLoadAccel.markPlayerJoin();
         runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_PLAYER_JOIN);
         ensureServerRuntimeInit();
         Handles hnd = ensureHandles(player);
@@ -9292,6 +9415,10 @@ public final class MinecraftAdapter21
                     try {
                         Object pl = hnd.gMcPlayer.invoke(mc);
                         Object lvl = hnd.gMcLevel.invoke(mc);
+                        if (pl != null && lvl != null) {
+                            WorldLoadAccel.markPlayerJoin();
+                            runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_PLAYER_JOIN);
+                        }
                         if (pl != null && lvl != null && (standingChunkIngestedThisWorld || this.receivingScreenTicks >= 1)) {
                             try {
                                 hnd.mMcSetScreen.invoke(mc, (Object) null);
@@ -9334,6 +9461,8 @@ public final class MinecraftAdapter21
         try {
             if (hnd.gMcLevel.invoke(mc) != null && hnd.gMcPlayer.invoke(mc) != null) {
                 firstWorldFrameMarkedThisWorld = true;
+                WorldLoadAccel.markPlayerJoin();
+                runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_PLAYER_JOIN);
                 String line = runtime.worldLoadPhases().markFirstWorldFrameAndFormat();
                 if (line != null) {
                     System.out.println(line);

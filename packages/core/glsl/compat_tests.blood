@@ -2113,3 +2113,43 @@ test "compat_tracks_pp_branch_activity_for_glsl_410_composite1" {
     assert r450.source.contains("#if WORLD_SPACE_REF_MODE == 1 || WORLD_SPACE_PLAYER_REF == 1\n")
 }
 
+test "compat_inject_alpha_test_inserts_after_macro_preamble_and_extensions_and_strips_420_exts" {
+    // 1. Optional GL_ARB_shading_language_packing and GL_ARB_shader_storage_buffer_object are
+    //    stripped below GLSL 420 (preserved at 450), while GL_ARB_gpu_shader5 stays hoisted.
+    let raw: str = "#version 130\n"
+        .concat("uniform sampler2D tex;\n")
+        .concat("#extension GL_ARB_shader_image_load_store : enable\n")
+        .concat("#extension GL_ARB_gpu_shader5 : enable\n")
+        .concat("#extension GL_ARB_shading_language_packing : enable\n")
+        .concat("#extension GL_ARB_shader_storage_buffer_object : enable\n")
+        .concat("void main() { gl_FragData[0] = texture2D(tex, vec2(0.0)); }\n")
+    let r410: UpgradeResult = upgrade_to_core(raw, .Fragment, tc_opts(410u16, true, false))
+    assert !r410.source.contains("\n#extension GL_ARB_shading_language_packing")
+    assert !r410.source.contains("\n#extension GL_ARB_shader_storage_buffer_object")
+    assert !r410.source.contains("\n#extension GL_ARB_shader_image_load_store")
+    assert r410.source.contains("\n#extension GL_ARB_gpu_shader5 : enable\n")
+    let r450: UpgradeResult = upgrade_to_core(raw, .Fragment, tc_opts(450u16, true, false))
+    assert r450.source.contains("#extension GL_ARB_shading_language_packing : enable")
+    assert r450.source.contains("#extension GL_ARB_shader_storage_buffer_object : enable")
+
+    // 2. When finalize/env macro guards (#ifndef ... #define ... #endif) sit between #version and
+    //    hoisted #extension directives, inject_alpha_test must place uniform float alphaTestRef
+    //    strictly after the last #extension (never on line 2 before the #extension block).
+    let with_preamble: str = "#version 410 core\n"
+        .concat("#ifndef MC_OS_MAC\n#define MC_OS_MAC 1\n#endif\n")
+        .concat("#ifndef texelFetch2D\n#define texelFetch2D texelFetch\n#endif\n")
+        .concat("#extension GL_ARB_gpu_shader5 : enable\n")
+        .concat("#extension GL_ARB_shading_language_packing : enable\n")
+        .concat("layout(location = 0) out vec4 marrow_frag0;\n")
+        .concat("void main() { marrow_frag0 = vec4(1.0); }\n")
+    let at_spec: PassAlphaTest = PassAlphaTest { pass: "shadow", func: .Gequal, reference: 0.1f32 }
+    let injected: str = inject_alpha_test(with_preamble, at_spec)
+    let ext_pos: u64 = tc_find(injected, "#extension GL_ARB_shading_language_packing : enable")
+    let uni_pos: u64 = tc_find(injected, "uniform float alphaTestRef;")
+    let out_pos: u64 = tc_find(injected, "layout(location = 0) out vec4 marrow_frag0;")
+    assert ext_pos < injected.len()
+    assert uni_pos < injected.len()
+    assert uni_pos > ext_pos && uni_pos < out_pos
+    assert inject_alpha_test(injected, at_spec) == injected
+}
+
