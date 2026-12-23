@@ -76,6 +76,7 @@ public final class HostCoreRuntimeTest {
             testBlockEntityLutQueryPublishingAndChunkRebuild(tmp);
             testTrackF2PortMirrorRingNetC2sMrcpAndBlockStates(tmp);
             testTrackV4TerrainHelpersAndFogEncoding(tmp);
+            testVesselMmdl2FancyLeavesCacheAndBiomeReplace(tmp);
             System.out.println("[HostCoreRuntimeTest] PASS (" + passed + " checks)");
         } finally {
             deleteRecursive(tmp);
@@ -6548,6 +6549,176 @@ public final class HostCoreRuntimeTest {
             HostCoreRuntime.writeTerrainFogParams(null, 0.1f, 0.2f, 0.3f, 1.0f, 1.0f, 10.0f, 0, true);
         } finally {
             rt.shutdown();
+        }
+    }
+
+    private static VesselMmdl2Exporter.Mmdl2Image decodePublishedMmdl2(HostCoreRuntime rt) {
+        OffHeapRegion reg = rt.vesselMmdl2RegionForTest();
+        check(reg != null, "published MMD2 region present");
+        VesselMmdl2Exporter.Header h = VesselMmdl2Exporter.decodeHeader(reg, 0L);
+        byte[] raw = new byte[(int) h.totalBytes()];
+        reg.getBytes(0L, raw, 0, raw.length);
+        return VesselMmdl2Exporter.decode(raw);
+    }
+
+    private static void testVesselMmdl2FancyLeavesCacheAndBiomeReplace(Path tmp) throws Exception {
+        ClassLoader cl = HostCoreRuntimeTest.class.getClassLoader();
+        VesselMmdl2ExporterTest.V285SynFixture fx = new VesselMmdl2ExporterTest.V285SynFixture();
+        VesselMmdl2ExporterTest.SynIdMapper prevStates = VesselMmdl2ExporterTest.V285SynBlock.BLOCK_STATE_REGISTRY;
+        VesselMmdl2ExporterTest.V285SynRegistry prevReg = VesselMmdl2ExporterTest.V285SynBuiltIn.BLOCK;
+        boolean prevCutout = VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout;
+        VesselSuite suite = VesselSuite.getInstance();
+        suite.resetForTest();
+        MockBackend b = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v285-mmd2"), HostAbi.MC_1_21_1, true, false, false);
+        try {
+            VesselMmdl2ExporterTest.V285SynBlock.BLOCK_STATE_REGISTRY = fx.idMapper;
+            VesselMmdl2ExporterTest.V285SynBuiltIn.BLOCK = fx.registry;
+            VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = false;
+            rt.init(0L);
+            HostDiagRing diag = rt.diagnostics();
+            List<VesselMmdl2ExporterTest.SynBiome> forest = Collections.singletonList(
+                new VesselMmdl2ExporterTest.SynBiome(0x79C05A, 0x59AE30, 0x3F76E4));
+
+            // 1. Initial Fast export with empty biomes.
+            check(rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, Collections.emptyList(), diag),
+                "initial Fast export succeeds");
+            checkEq(1, fx.modelManager.shaperCalls, "initial Fast export invokes ModelManager once");
+            checkEq(0, rt.vesselMmdl2FancyLeaves(), "recorded fancyLeaves=0");
+            VesselMmdl2Exporter.Mmdl2Image img1 = decodePublishedMmdl2(rt);
+            checkEq(VesselMmdl2Exporter.PASS_SOLID,
+                img1.state(VesselMmdl2ExporterTest.V285SynFixture.IDX_OAK_LEAVES).renderPass(),
+                "published Fast oak_leaves is PASS_SOLID");
+
+            // 2. Duplicate Fast empty-biome export hits sameModels cache.
+            check(rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, Collections.emptyList(), diag),
+                "duplicate Fast export succeeds");
+            checkEq(1, fx.modelManager.shaperCalls, "duplicate Fast export skips ModelManager");
+
+            // 3. Flipping fancyLeaves false -> true invalidates sameModels and forces fresh full export.
+            VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = true;
+            check(rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, Collections.emptyList(), diag),
+                "Fast -> Fancy export succeeds");
+            checkEq(2, fx.modelManager.shaperCalls, "Fast -> Fancy invalidates sameModels");
+            checkEq(1, rt.vesselMmdl2FancyLeaves(), "recorded fancyLeaves=1");
+            VesselMmdl2Exporter.Mmdl2Image img2 = decodePublishedMmdl2(rt);
+            checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED,
+                img2.state(VesselMmdl2ExporterTest.V285SynFixture.IDX_OAK_LEAVES).renderPass(),
+                "published Fancy oak_leaves is PASS_CUTOUT_MIPPED");
+            checkEq(0,
+                img2.state(VesselMmdl2ExporterTest.V285SynFixture.IDX_OAK_LEAVES).flags()
+                    & VesselMmdl2Exporter.STATE_FLAG_OPAQUE_FULL,
+                "published Fancy oak_leaves clears STATE_FLAG_OPAQUE_FULL");
+
+            // 4. Adding biomes while fancyLeaves stays true reuses prefix via replaceBiomes.
+            check(rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, forest, diag),
+                "join replaceBiomes succeeds");
+            checkEq(2, fx.modelManager.shaperCalls, "replaceBiomes does not re-export models");
+            VesselMmdl2Exporter.Mmdl2Image img3 = decodePublishedMmdl2(rt);
+            checkEq(1L, img3.header().biomeCount(), "replaceBiomes updates biomeCount to 1");
+            checkEq(VesselMmdl2Exporter.rgbToAbgr8(0x79C05A), img3.biome(0).grassAbgr8(),
+                "replaceBiomes writes Forest grass color");
+            VesselMmdl2Exporter.StateEntry grassSt = img3.state(VesselMmdl2ExporterTest.V285SynFixture.IDX_GRASS);
+            checkEq(VesselMmdl2Exporter.TINT_GRASS,
+                img3.quad((int) img3.variant((int) grassSt.firstVariant()).firstQuad()).tintChannel(),
+                "grass_block keeps TINT_GRASS after replaceBiomes");
+
+            // 5. Flipping fancyLeaves true -> false invalidates sameModels even with biomes present.
+            VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = false;
+            check(rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, forest, diag),
+                "Fancy -> Fast export succeeds");
+            checkEq(3, fx.modelManager.shaperCalls, "Fancy -> Fast invalidates sameModels");
+            checkEq(0, rt.vesselMmdl2FancyLeaves(), "recorded fancyLeaves=0 after toggle");
+            VesselMmdl2Exporter.Mmdl2Image img4 = decodePublishedMmdl2(rt);
+            checkEq(VesselMmdl2Exporter.PASS_SOLID,
+                img4.state(VesselMmdl2ExporterTest.V285SynFixture.IDX_OAK_LEAVES).renderPass(),
+                "toggled Fast oak_leaves returns to PASS_SOLID");
+
+            // 6. Pre-join fancyLeavesOverride=1 while renderCutout=false avoids second full export on join.
+            rt.beginResourceReload();
+            rt.endResourceReload();
+            VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = false;
+            check(rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, Collections.emptyList(), 1, diag),
+                "pre-join override Fancy export succeeds");
+            checkEq(4, fx.modelManager.shaperCalls, "pre-join override runs one full export");
+            checkEq(1, rt.vesselMmdl2FancyLeaves(), "pre-join override records fancyLeaves=1");
+            VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = true;
+            check(rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, forest, -1, diag),
+                "post-allChanged join export succeeds");
+            checkEq(4, fx.modelManager.shaperCalls, "post-allChanged join reuses pre-join Fancy prefix via replaceBiomes");
+            VesselMmdl2Exporter.Mmdl2Image img5 = decodePublishedMmdl2(rt);
+            checkEq(1L, img5.header().biomeCount(), "post-allChanged join appends Forest biome");
+            checkEq(VesselMmdl2Exporter.PASS_CUTOUT_MIPPED,
+                img5.state(VesselMmdl2ExporterTest.V285SynFixture.IDX_OAK_LEAVES).renderPass(),
+                "post-allChanged join keeps oak_leaves PASS_CUTOUT_MIPPED");
+
+            // 7. Failed setConfig preserves previously published OffHeapRegion and metadata untouched.
+            OffHeapRegion prevRegion = rt.vesselMmdl2RegionForTest();
+            b.rejectConfigKey = HostCoreRuntime.CFG_VESSEL_MMDL2_REGION;
+            VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = false;
+            check(!rt.exportAndPublishVesselMmdl2(
+                HostAbi.MC_1_21_1, fx.sym, cl, fx.modelManager, fx.blockColors, forest, diag),
+                "rejected setConfig returns false");
+            b.rejectConfigKey = null;
+            check(rt.vesselMmdl2RegionForTest() == prevRegion, "rejected setConfig retains prior region");
+            checkEq(VesselMmdl2Exporter.MAGIC, prevRegion.getInt(0L), "prior region header stays intact");
+            checkEq(1, rt.vesselMmdl2FancyLeaves(), "rejected setConfig retains prior fancyLeaves=1");
+
+            // 8. MinecraftAdapter21 pre-join Options.graphicsMode override and onTick Fast <-> Fancy refresh.
+            rt.shutdown();
+            suite.resetForTest();
+            MockBackend b2 = new MockBackend();
+            b2.hooksMask = HostAbi.HOOK_VESSEL_TERRAIN_DRAW;
+            HostCoreRuntime rt2 = new HostCoreRuntime(b2, tmp.resolve("v285-ad21"), HostAbi.MC_1_21_1, true, false, false);
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt2);
+            try {
+                rt2.loadMappings(fx.mvmapBytes);
+                rt2.init(0L);
+                ad.install();
+                VesselMmdl2ExporterTest.V285SynOptions opts =
+                    new VesselMmdl2ExporterTest.V285SynOptions(VesselMmdl2ExporterTest.V285SynGraphicsStatus.FANCY);
+                VesselMmdl2ExporterTest.V285SynMinecraft mc =
+                    new VesselMmdl2ExporterTest.V285SynMinecraft(opts, fx.modelManager, fx.blockColors);
+                VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = false;
+                ad.onInit(mc, HostAbi.MC_1_21_1);
+                int beforeAdCalls = fx.modelManager.shaperCalls;
+                MinecraftAdapter21.onModelApplyTail(fx.modelManager, null);
+                checkEq(beforeAdCalls + 1, fx.modelManager.shaperCalls, "adapter onModelApplyTail exports once");
+                checkEq(1, rt2.vesselMmdl2FancyLeaves(), "adapter reads Options.graphicsMode=FANCY pre-join");
+                // TitleScreen tick with FANCY unchanged does not re-export.
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(beforeAdCalls + 1, fx.modelManager.shaperCalls, "adapter onTick skips when unchanged on title");
+                // Enter world after LevelRenderer.allChanged set renderCutout=true; tick stays cached.
+                VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = true;
+                mc.level = new Object();
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(beforeAdCalls + 1, fx.modelManager.shaperCalls, "adapter onTick matches renderCutout=true in world");
+                // Toggle Graphics to FAST in-game; next tick re-exports leaves as PASS_SOLID.
+                VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = false;
+                opts.setGraphicsMode(VesselMmdl2ExporterTest.V285SynGraphicsStatus.FAST);
+                ad.onTick(mc, HostAbi.MC_1_21_1);
+                checkEq(beforeAdCalls + 2, fx.modelManager.shaperCalls, "adapter onTick re-exports on in-game Fast toggle");
+                checkEq(0, rt2.vesselMmdl2FancyLeaves(), "adapter updates fancyLeaves=0 after in-game toggle");
+                checkEq(VesselMmdl2Exporter.PASS_SOLID,
+                    decodePublishedMmdl2(rt2).state(VesselMmdl2ExporterTest.V285SynFixture.IDX_OAK_LEAVES).renderPass(),
+                    "adapter publishes PASS_SOLID oak_leaves after in-game toggle");
+            } finally {
+                ad.uninstall();
+                rt2.shutdown();
+            }
+        } finally {
+            rt.shutdown();
+            suite.resetForTest();
+            VesselMmdl2ExporterTest.V285SynBlock.BLOCK_STATE_REGISTRY = prevStates;
+            VesselMmdl2ExporterTest.V285SynBuiltIn.BLOCK = prevReg;
+            VesselMmdl2ExporterTest.V285SynRenderTypes.renderCutout = prevCutout;
         }
     }
 
