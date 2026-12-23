@@ -97,6 +97,7 @@ public final class ProxyHelpersTest {
     }
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         testMsh2GoldenAndLookup();
         testMsh2Rotations36();
         testMsh2TamperAndValidation();

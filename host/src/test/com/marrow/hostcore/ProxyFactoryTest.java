@@ -103,6 +103,7 @@ public final class ProxyFactoryTest {
     private ProxyFactoryTest() {}
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         Verifier24 verifier = Verifier24.create();
         try {
             testCanonicalClassfilesAndVerification(verifier);

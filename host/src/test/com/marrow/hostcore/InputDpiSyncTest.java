@@ -48,6 +48,7 @@ public final class InputDpiSyncTest {
 
     /** Runs all verification checks and exits with status 0 on success. */
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         testRetinaViewportAndMouse();
         testLwjgl2ViewportAndNoDoubleDivision();
         testAutoAndExplicitGuiScale();

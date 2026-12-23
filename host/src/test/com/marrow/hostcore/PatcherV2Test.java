@@ -178,6 +178,7 @@ public final class PatcherV2Test {
     private PatcherV2Test() {}
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         verifier25 = Verifier25.create();
         byte[] liveVessel = args.length >= 1 ? Files.readAllBytes(Paths.get(args[0])) : null;
         boolean assertGolden = args.length >= 2 && "--assert-golden".equals(args[1]);

@@ -32,6 +32,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -51,6 +52,7 @@ public final class EventAndComponentTest {
     }
 
     public static void main(String[] args) {
+        SuiteLog.holdBackHostMessages();
         testWorldEventGateTripleFireAndDefId();
         testWorldEventGateDefIdUpgradeAndDedup();
         testWorldEventGateNonPlacementNoUpgrade();
@@ -71,6 +73,7 @@ public final class EventAndComponentTest {
         testMcd1DeltaParityAndCorruption();
         testEnchantedPickaxeRoundTripAndFailClosed();
         testInternBridgeRefcountLruAndBounds();
+        testInternBridgeMatchesAReferenceCountedLruModel();
         testInternBridgeBijectivityAndDeltaSinkRollback();
         testWorldEventGateServerEventParityAndMasking();
         testInternBridgeLookupZeroMutationAndEdgeBounds();
@@ -2269,6 +2272,17 @@ public final class EventAndComponentTest {
                 Collections.singletonList(ComponentEntry.present("bad\uD800key", new byte[0]))) == null,
                 "lone surrogate rejected");
 
+        byte[] longestKey = new byte[ComponentInternBridge.MAX_KEY_BYTES];
+        Arrays.fill(longestKey, (byte) 'k');
+        String longest = new String(longestKey, StandardCharsets.UTF_8);
+        byte[] withLongestKey = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.removed(longest)));
+        check(ComponentInternBridge.isValidCanonicalPatch(withLongestKey, 0, withLongestKey.length),
+                "a key of MAX_KEY_BYTES is allowed");
+        check(ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.removed(longest + "k"))) == null,
+                "a key over MAX_KEY_BYTES is refused");
+
         // Truncated header.
         check(!ComponentInternBridge.isValidCanonicalPatch(new byte[11], 0, 11), "reject len 11");
 
@@ -2329,6 +2343,7 @@ public final class EventAndComponentTest {
             new byte[] { (byte) 0xED, (byte) 0xA0, (byte) 0x80 },
             new byte[] { (byte) 0xC0, (byte) 0xAF },
             new byte[] { (byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80 },
+            new byte[] { (byte) 0xF0, (byte) 0x8F, (byte) 0xBF, (byte) 0xBF },
         };
         for (int i = 0; i < badUtf8Keys.length; i++) {
             byte[] bk = badUtf8Keys[i];
@@ -2372,6 +2387,18 @@ public final class EventAndComponentTest {
         List<String> lore = Arrays.asList("First line", "", "Third line");
         byte[] loreBytes = ComponentInternBridge.encodeLorePayload(lore);
         check(lore.equals(ComponentInternBridge.decodeLorePayload(loreBytes)), "lore round-trip");
+
+        char[] chars = new char[ComponentInternBridge.MAX_PAYLOAD_BYTES - 8];
+        Arrays.fill(chars, 'x');
+        String fullLine = new String(chars);
+        byte[] fullLore = ComponentInternBridge.encodeLorePayload(Collections.singletonList(fullLine));
+        check(fullLore != null && Collections.singletonList(fullLine).equals(
+                ComponentInternBridge.decodeLorePayload(fullLore)), "lore may fill the payload limit exactly");
+        check(ComponentInternBridge.encodeLorePayload(Collections.singletonList(fullLine + "x")) == null,
+                "lore one byte over the payload limit is refused");
+        check(ComponentInternBridge.encodeEnchantmentsPayload(
+                Collections.singletonList(EnchantmentEntry.named("bad\uD800id", 1))) == null,
+                "enchantment id with a lone surrogate is refused");
 
         // Enchantment ordering: numeric before named, sorted by id then level.
         List<EnchantmentEntry> eFwd = Arrays.asList(
@@ -2734,6 +2761,88 @@ public final class EventAndComponentTest {
         check(byteBridge.contains(bb) && byteBridge.contains(bc), "unreferenced bb preserved on failed insert");
     }
 
+    // Compares 20,000 random operations with a plain model: pinned entries by reference count, and released
+    // entries in the order they were last used.
+    private static void testInternBridgeMatchesAReferenceCountedLruModel() {
+        final int capacity = 6;
+        final int patchCount = 12;
+        ComponentInternBridge bridge = new ComponentInternBridge(capacity, 1L << 20);
+        byte[][] patches = new byte[patchCount][];
+        for (int i = 0; i < patchCount; i++) {
+            patches[i] = makePatch("marrow:model" + i, i);
+        }
+        int[] ids = new int[patchCount];
+        int[] references = new int[patchCount];
+        List<Integer> released = new ArrayList<Integer>();
+        int pinned = 0;
+        Random random = new Random(20260L);
+        for (int step = 0; step < 20_000; step++) {
+            int p = random.nextInt(patchCount);
+            Integer key = Integer.valueOf(p);
+            boolean resident = references[p] > 0 || released.contains(key);
+            String at = "model step " + step + " patch " + p;
+            // Releases outnumber the operations that pin, so the table keeps evicting.
+            switch (random.nextInt(6)) {
+                case 0: {
+                    int id = bridge.internCanonical(patches[p]);
+                    if (!resident && pinned == capacity) {
+                        eq(id, ComponentInternBridge.META_ID_INVALID, at + ": intern refused while all are pinned");
+                        break;
+                    }
+                    if (!resident) {
+                        if (pinned + released.size() == capacity) {
+                            released.remove(0);
+                        }
+                    } else {
+                        eq(id, ids[p], at + ": resident patch keeps its id");
+                        released.remove(key);
+                    }
+                    ids[p] = id;
+                    pinned += references[p]++ == 0 ? 1 : 0;
+                    break;
+                }
+                case 1:
+                    if (!resident) {
+                        break;
+                    }
+                    check(bridge.retain(ids[p]), at + ": retain");
+                    released.remove(key);
+                    pinned += references[p]++ == 0 ? 1 : 0;
+                    break;
+                default:
+                    if (!resident) {
+                        break;
+                    }
+                    eq(bridge.release(ids[p]) ? 1 : 0, references[p] > 0 ? 1 : 0, at + ": release");
+                    if (references[p] > 0 && --references[p] == 0) {
+                        pinned--;
+                        released.add(key);
+                    }
+                    break;
+                case 3:
+                    if (!resident) {
+                        break;
+                    }
+                    check(Arrays.equals(bridge.lookupBytes(ids[p]), patches[p]), at + ": lookup");
+                    if (released.remove(key)) {
+                        released.add(key);
+                    }
+                    break;
+            }
+            for (int i = 0; i < patchCount; i++) {
+                boolean live = references[i] > 0 || released.contains(Integer.valueOf(i));
+                int id = bridge.lookupIdByBytes(patches[i], 0, patches[i].length);
+                if (id != (live ? ids[i] : ComponentInternBridge.META_ID_INVALID)
+                        || (live && bridge.refCount(id) != references[i])) {
+                    check(false, at + ": patch " + i + " id " + id + ", expected references " + references[i]);
+                }
+            }
+            eq(bridge.pinnedCount(), pinned, at + ": pinned entries");
+            eq(bridge.unreferencedCount(), released.size(), at + ": released entries");
+        }
+        check(bridge.evictedCount() > 500L, "the model run evicts often (" + bridge.evictedCount() + ")");
+    }
+
     private static void testInternBridgeBijectivityAndDeltaSinkRollback() {
         final boolean[] accept = { false };
         ComponentInternBridge bridge = new ComponentInternBridge(16, 4096L, new DeltaSink() {
@@ -2751,6 +2860,9 @@ public final class EventAndComponentTest {
         accept[0] = true;
         int idA = bridge.internCanonical(a);
         check(ComponentInternBridge.isJvmMetaId(idA), "accepted deltaSink commits intern");
+
+        check(!bridge.insertWithId(ComponentInternBridge.META_ID_INVALID, b, 0, b.length),
+                "the invalid id never becomes an entry");
 
         // Bijectivity conflict against pinned entry.
         check(!bridge.insertWithId(idA, b, 0, b.length), "conflict on pinned meta_id rejected");
@@ -4588,6 +4700,25 @@ public final class EventAndComponentTest {
             check(decDmg != null && h.patchMaps.get(decDmg.hostPatch()).containsKey(tDamage),
                     tag + ": non-enchantment component decodes cleanly");
             check(h.lastParsedOps.get() == h.javaOpsProxy, tag + ": non-enchantment uses plain JavaOps");
+
+            // Minecraft reads marker components as an empty map, and "show_in_tooltip" as a boolean. The plain
+            // stub codec answers with the exact input it was given.
+            String[] markers = {
+                ComponentInternBridge.KEY_UNBREAKABLE, "minecraft:hide_tooltip",
+                "minecraft:hide_additional_tooltip", "minecraft:intangible_projectile",
+                "minecraft:creative_slot_lock", "minecraft:glider", "minecraft:fire_resistant"
+            };
+            for (String marker : markers) {
+                h.registerPlainType(marker);
+                check(Collections.emptyMap().equals(bridge.decodeHostTag(marker, JavaNbtMutf8.ByteTag.of((byte) 1))),
+                        tag + ": " + marker + " is a marker");
+            }
+            Map<String, Object> unbreakable = new HashMap<String, Object>();
+            unbreakable.put("show_in_tooltip", Boolean.FALSE);
+            unbreakable.put("other", Byte.valueOf((byte) 5));
+            check(unbreakable.equals(bridge.decodeHostTag(ComponentInternBridge.KEY_UNBREAKABLE,
+                    new JavaNbtMutf8.CompoundTag().putByte("show_in_tooltip", (byte) 0).putByte("other", (byte) 5))),
+                    tag + ": only show_in_tooltip becomes a boolean");
 
             // 7. Unknown enchantment fails closed via registry lookup.
             byte[] mcpUnknown = ComponentInternBridge.encodePatchChecked(Collections.singletonList(

@@ -32,6 +32,7 @@ public final class VirtualPackV2Test {
     private VirtualPackV2Test() {}
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         int feature = NativeBackend.javaFeatureVersion();
         String forced = System.getProperty(NativeBackend.BACKEND_PROPERTY, "").trim();
         NativeBackend backend = NativeBackend.create();

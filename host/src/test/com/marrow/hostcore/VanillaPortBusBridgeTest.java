@@ -45,6 +45,7 @@ public final class VanillaPortBusBridgeTest {
     private VanillaPortBusBridgeTest() {}
 
     public static void main(String[] args) throws Throwable {
+        SuiteLog.holdBackHostMessages();
         testChest27AndPartialStackMerge();
         testDoubleChest54AndCommonContainers();
         testFurnaceSidedFacesAndBuggySlots();

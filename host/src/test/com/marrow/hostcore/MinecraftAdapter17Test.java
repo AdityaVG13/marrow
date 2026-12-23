@@ -110,6 +110,7 @@ public final class MinecraftAdapter17Test {
     }
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         Path mvmapPath = resolvePathOpt(args, "--mvmap", "marrow.mvmap.1710", "MARROW_MVMAP_1710");
         if (mvmapPath == null) {
             Path dir = resolvePathOpt(args, "--mvmap-dir", "marrow.mvmap.dir", "MARROW_MVMAP_DIR");

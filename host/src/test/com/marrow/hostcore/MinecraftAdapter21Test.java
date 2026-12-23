@@ -90,6 +90,7 @@ public final class MinecraftAdapter21Test {
     private MinecraftAdapter21Test() {}
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         Path explicitMvmap = null;
         boolean requireReal = "1".equals(System.getenv("MARROW_REQUIRE_MC21"));
         for (int i = 0; i < args.length; i++) {

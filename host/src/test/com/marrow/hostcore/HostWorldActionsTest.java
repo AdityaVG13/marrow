@@ -1020,6 +1020,7 @@ public final class HostWorldActionsTest {
     // =========================================================================
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         testResourceKeyAndVelocityCodecs();
         testDropItemsInvalidPayloads();
         testDropItemsMultiStackAndVersions();

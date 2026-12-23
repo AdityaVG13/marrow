@@ -83,6 +83,7 @@ public final class McptLowererTest {
 
     /** Runs the full {@link McptLowerer} test suite and exits non-zero on failure. */
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         verifier25 = Verifier25.create();
         testHeadVetoAndTailHooks();
         testReplaceFieldTable();

@@ -28,6 +28,7 @@ public final class CreativeTabBridgeTest {
 
     /** Runs all CreativeTabBridge tests and exits cleanly on success. */
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         testRepeatRefreshAfterMarkConnectionSyncedAndForceRefresh();
         testReconnectWithExistingAndNewItemIncludesBothInSearch();
         testGeneratorPropagatesWrappedVirtualMachineError();

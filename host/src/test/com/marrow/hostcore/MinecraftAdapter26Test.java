@@ -80,6 +80,7 @@ public final class MinecraftAdapter26Test {
     private MinecraftAdapter26Test() {}
 
     public static void main(String[] args) throws Exception {
+        SuiteLog.holdBackHostMessages();
         Path tmp = Files.createTempDirectory("marrow-ad26-test-");
         try {
             testPatchPlanInvariants();
