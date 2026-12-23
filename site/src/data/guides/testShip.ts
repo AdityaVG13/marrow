@@ -124,7 +124,7 @@ pub fn format_summary() -> (str, str, str) {
         rows: [
           ["state", "Reads live game, camera, clock, and loaded mod state, plus the newest host warning or error of each kind as `host_diag` (`GET /state`)."],
           ["tree", "Reads the live semantic `UiNode` tree emitted by Marrow mods (`GET /tree`)."],
-          ["act <json|shorthand>", "Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `reload`)."],
+          ["act <json|shorthand>", "Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `reload`). `ok` means queued: a `click`, `slider`, or `text` that no widget takes on the next frame is a warning in `logs`."],
           ["cmd <text>", "Submits a slash command or chat message via `POST /act` (`\"type\":\"cmd\"`)."],
           ["goto <x> <y> <z>", "Pathfinds to an integer block coordinate using `ai.AStar3D` with stuck detection."],
           ["look <yaw> <pitch>", "Turns the camera to the given yaw and pitch angles in degrees (or pass `{\"type\":\"look\",\"at\":[x,y,z]}` to `act`)."],
