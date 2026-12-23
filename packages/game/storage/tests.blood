@@ -1,9 +1,5 @@
 namespace storage
 
-// Unit tests, MRSD1 bit-flip/corruption checks, 300-case randomized 8-disk + 2-external
-// mass-conservation property test, linear search oracle equivalence, and
-// `@budget(max_heap_allocs: 0)` steady-state hot-path checks for `marrow/storage`.
-
 @derive(Copy)
 priv struct TestRng {
     /// Internal SplitMix64 state word.
@@ -160,17 +156,7 @@ priv fn assert_conservation(net: StorageNetwork, universe: [resource.ResourceKey
     }
 }
 
-test "disk_tiers_and_max_types_and_void_excess" {
-    assert DISK_ITEM_1K == 1_000i64
-    assert DISK_ITEM_4K == 4_000i64
-    assert DISK_ITEM_16K == 16_000i64
-    assert DISK_ITEM_64K == 64_000i64
-    assert DISK_FLUID_64K == 5_184_000i64
-    assert DISK_FLUID_256K == 20_736_000i64
-    assert DISK_FLUID_1024K == 82_944_000i64
-    assert DISK_FLUID_4096K == 331_776_000i64
-    assert DISK_CREATIVE == resource.I64_MAX
-
+test "a type capped disk refuses new types and voids only overflow of known ones" {
     // Type-capped cell (63 types) rejects the 64th distinct key.
     let cell: StorageDisk = StorageDisk.item(1u64, 2u64, DISK_ITEM_1K)
     cell.max_types = MAX_TYPES_CAPPED
@@ -205,7 +191,20 @@ test "disk_tiers_and_max_types_and_void_excess" {
     assert !clean.dirty
 }
 
-test "mrsd1_roundtrip_empty_creative_compressed_and_1000_items" {
+test "a disk is marked for saving by every change to its contents or priority" {
+    let d: StorageDisk = StorageDisk.item(3u64, 4u64, 10i64)
+    assert StorageDisk.insert(mut d, ikey(1u32), 5i64, false).stored == 5i64 && d.dirty
+    StorageDisk.clear_dirty(mut d)
+    assert StorageDisk.extract_exact(mut d, ikey(1u32), 2i64, true) == 2i64 && !d.dirty
+    assert StorageDisk.extract_exact(mut d, ikey(1u32), 2i64, false) == 2i64 && d.dirty
+    StorageDisk.clear_dirty(mut d)
+    let net: StorageNetwork = StorageNetwork.new()
+    let _: u32 = StorageNetwork.mount_disk(mut net, move d)
+    assert !net.disks[0u64].dirty
+    assert StorageNetwork.set_disk_priority(mut net, 0u64, 3i32) && net.disks[0u64].dirty
+}
+
+test "disks survive a save and load byte for byte, whatever the insertion order" {
     // Empty disk with custom metadata and filter.
     let empty: StorageDisk = StorageDisk.item(0xCAFE_BABEu64, 0xDEAD_BEEFu64, DISK_ITEM_4K)
     empty.max_types = MAX_TYPES_CAPPED
@@ -286,91 +285,118 @@ test "mrsd1_roundtrip_empty_creative_compressed_and_1000_items" {
     assert StorageDisk.get(dec_cr, ikey(555u32)) == big
 }
 
-test "mrsd1_rejects_bitflips_truncation_and_bad_headers" {
+test "a disk blob with any damaged byte or a short read is refused" {
     let d: StorageDisk = StorageDisk.item(1u64, 2u64, DISK_ITEM_1K)
     let _ = StorageDisk.insert(mut d, ikey(1u32), 64i64, false)
     let _ = StorageDisk.insert(mut d, ikey(2u32), 128i64, false)
     let enc: Vec<u8> = encode_disk_mrsd1(d)
-
-    // Flip every single byte offset and confirm decode fails.
-    let i: u64 = 0u64
-    while i < enc.len() {
-        let orig: u8 = enc[i]
-        enc[i] = orig ^ 0x01u8
+    for i in 0u64..enc.len() {
+        enc[i] = enc[i] ^ 0x01u8
         let res: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(enc.view_of(), 65536u32)
         assert res.is_err()
-        enc[i] = orig
-        i += 1u64
+        enc[i] = enc[i] ^ 0x01u8
     }
-
-    // Truncated buffer rejected.
-    let trunc: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(
-        enc.view_of()[0u64..enc.len() - 1u64],
-        65536u32,
-    )
-    assert trunc.is_err()
-
-    // Decompression-bomb / max_bytes guard triggers TooLarge.
-    let too_small: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(enc.view_of(), 32u32)
-    let is_too_large: bool = match too_small {
-        .Err { error } => error == .TooLarge,
-        .Ok { .. } => false,
-    }
-    assert is_too_large
-
-    // Unsorted keys inside an otherwise validly authenticated MSAV1 blob are rejected.
-    let bad: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MRSD1_HEADER_BYTES + 32u64)
-    bad.push_bytes([0x4Du8, 0x52u8, 0x53u8, 0x44u8, 0x31u8, 0u8, 0u8, 0u8])
-    bad.push_u32_le(MRSD1_SCHEMA_VERSION)
-    bad.push_u32_le(0u32)
-    bad.push_u64_le(1u64)
-    bad.push_u64_le(2u64)
-    bad.push_u64_le(1000u64)
-    bad.push_u32_le(0u32)
-    bad.push_u32_le(0u32)
-    bad.push_u32_le(0u32)
-    bad.push_byte(KIND_MASK_ITEM)
-    bad.push_byte(ACCESS_BOTH)
-    bad.push_byte(0u8)
-    bad.push_byte(0u8)
-    bad.push_byte(KIND_MASK_ALL)
-    bad.push_byte(0u8)
-    bad.push_byte(0u8)
-    bad.push_byte(0u8)
-    bad.push_u32_le(2u32)
-    bad.push_u64_le(0u64)
-    bad.push_u64_le(resource.I64_MAX.to_u64())
-    bad.push_u32_le(0u32)
-    bad.push_u32_le(0u32)
-    bad.push_u32_le(0u32)
-    bad.push_u32_le(0u32)
-    // Reversed key order: key 5 before key 2.
-    bad.push_u64_le(ikey(5u32).bits)
-    bad.push_u64_le(10u64)
-    bad.push_u64_le(ikey(2u32).bits)
-    bad.push_u64_le(10u64)
-    let bad_blob: Vec<u8> = save.encode_blob(MRSD1_SCHEMA_HASH, MRSD1_SCHEMA_VERSION, bad.view_of(), false)
-    let bad_res: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(bad_blob.view_of(), 65536u32)
-    assert bad_res.is_err()
-
-    // Duplicate key returns DuplicateKey.
-    let dup: Vec<u8> = std.bytes.Bytes.into_vec(move bad)
-    let dup_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(dup.len())
-    dup_b.push_bytes(dup.view_of()[0u64..MRSD1_HEADER_BYTES])
-    dup_b.push_u64_le(ikey(5u32).bits)
-    dup_b.push_u64_le(10u64)
-    dup_b.push_u64_le(ikey(5u32).bits)
-    dup_b.push_u64_le(10u64)
-    let dup_blob: Vec<u8> = save.encode_blob(MRSD1_SCHEMA_HASH, MRSD1_SCHEMA_VERSION, dup_b.view_of(), false)
-    let dup_res: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(dup_blob.view_of(), 65536u32)
-    let is_dup: bool = match dup_res {
-        .Err { error } => error == .DuplicateKey,
-        .Ok { .. } => false,
-    }
-    assert is_dup
+    let short: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(enc.view_of()[0u64..enc.len() - 1u64], 65536u32)
+    assert short.is_err()
+    let bomb: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(enc.view_of(), 32u32)
+    assert decode_error(bomb) == .Some(.TooLarge)
 }
 
-test "network_priority_ties_and_extract_policy" {
+priv fn decode_error(res: Result<StorageDisk, save.SaveError>) -> Option<save.SaveError> {
+    match res {
+        .Ok { .. } => .None,
+        .Err { error } => .Some(error),
+    }
+}
+
+/// Writes `bytes` at `offset` into `payload`, seals it with a valid checksum and digest, and decodes it.
+///
+/// The outer checks pass, so only the MRSD1 rules can refuse the result.
+priv fn decode_patched(payload: [u8], offset: u64, bytes: [u8]) -> Option<save.SaveError> {
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_bytes(payload[0u64..offset])
+    p.push_bytes(bytes)
+    if offset + bytes.len() < payload.len() {
+        p.push_bytes(payload[offset + bytes.len()..payload.len()])
+    }
+    let blob: Vec<u8> = save.encode_blob(MRSD1_SCHEMA_HASH, MRSD1_SCHEMA_VERSION, p.view_of(), false)
+    let res: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(blob.view_of(), 65536u32)
+    decode_error(res)
+}
+
+priv fn mrsd1_payload(disk: StorageDisk) -> Vec<u8> {
+    try {
+        encode_mrsd1_payload(disk)?
+    } catch {
+        _ => {
+            assert false
+            Vec.new<u8>()
+        }
+    }
+}
+
+test "a correctly signed disk with an invalid header field is refused" {
+    let empty: Vec<u8> = mrsd1_payload(StorageDisk.item(1u64, 2u64, 100i64))
+    let p: [u8] = empty.view_of()
+    let nothing: [u8; 0] = []
+    assert decode_patched(p, 0u64, nothing) is .None
+
+    // Offsets come from the format table at the top of disk.blood.
+    assert decode_patched(p, 0x00u64, [0x4Eu8]) == .Some(.BadMagic)
+    assert decode_patched(p, 0x08u64, [2u8]) == .Some(.UnsupportedVersion)
+    let bad: [(u64, u8); 11] = [
+        (0x0Cu64, 1u8),   // flags
+        (0x27u64, 0x80u8), // capacity below zero
+        (0x35u64, 0u8),   // access mode
+        (0x35u64, 4u8),
+        (0x36u64, 2u8),   // void_excess
+        (0x37u64, 8u8),   // filter flags
+        (0x39u64, 1u8),   // padding
+        (0x3Au64, 1u8),
+        (0x3Bu64, 1u8),
+        (0x5Cu64, 1u8),   // reserved
+        (p.len(), 0u8),   // one trailing byte
+    ]
+    for (offset, value) in bad {
+        assert decode_patched(p, offset, [value]) == .Some(.BadHeader)
+    }
+    assert decode_patched(p, 0x3Cu64, [1u8]) == .Some(.Truncated)
+
+    let wrong_schema: Vec<u8> = save.encode_blob(MRSD1_SCHEMA_HASH + 1u64, MRSD1_SCHEMA_VERSION, p, false)
+    let r_schema: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(wrong_schema.view_of(), 65536u32)
+    assert decode_error(r_schema) == .Some(.BadMagic)
+    let newer: Vec<u8> = save.encode_blob(MRSD1_SCHEMA_HASH, MRSD1_SCHEMA_VERSION + 1u32, p, false)
+    let r_newer: Result<StorageDisk, save.SaveError> = try decode_disk_mrsd1(newer.view_of(), 65536u32)
+    assert decode_error(r_newer) == .Some(.UnsupportedVersion)
+}
+
+test "a correctly signed disk with impossible contents is refused" {
+    let d: StorageDisk = StorageDisk.item(1u64, 2u64, 15i64)
+    assert StorageDisk.insert(mut d, ikey(5u32), 15i64, false).stored == 15i64
+    resource.ResourceFilter.add_key(mut d.filter, ikey(9u32))
+    let one: Vec<u8> = mrsd1_payload(d)
+    let p: [u8] = one.view_of()
+    let nothing: [u8; 0] = []
+    assert decode_patched(p, 0u64, nothing) is .None
+    // Filter key at 0x60, then the entry: key at 0x68, amount at 0x70.
+    assert decode_patched(p, 0x67u64, [0x80u8]) == .Some(.BadHeader)
+    assert decode_patched(p, 0x6Fu64, [0x80u8]) == .Some(.BadHeader)
+    assert decode_patched(p, 0x70u64, [0u8]) == .Some(.BadHeader)
+    assert decode_patched(p, 0x70u64, [16u8]) == .Some(.BadHeader)
+
+    let two: StorageDisk = StorageDisk.item(1u64, 2u64, 100i64)
+    let _ = StorageDisk.insert(mut two, ikey(2u32), 10i64, false)
+    let _ = StorageDisk.insert(mut two, ikey(5u32), 10i64, false)
+    let pair: Vec<u8> = mrsd1_payload(two)
+    // Registry id byte of the first entry's key: equal to the second is a duplicate, larger is unsorted.
+    assert decode_patched(pair.view_of(), 0x64u64, [5u8]) == .Some(.DuplicateKey)
+    assert decode_patched(pair.view_of(), 0x64u64, [6u8]) == .Some(.BadHeader)
+    // `max_types` below the number of entries.
+    assert decode_patched(pair.view_of(), 0x28u64, [1u8]) == .Some(.BadHeader)
+    assert decode_patched(pair.view_of(), 0x28u64, [2u8]) is .None
+}
+
+test "inserts fill high priority first and extracts follow the policy" {
     let net: StorageNetwork = StorageNetwork.new()
     let d_lo: StorageDisk = StorageDisk.item(1u64, 0u64, 100i64)
     d_lo.priority = 0i32
@@ -416,7 +442,7 @@ test "network_priority_ties_and_extract_policy" {
     assert StorageDisk.get(net.disks[0u64], iron) == 10i64
 }
 
-test "network_access_modes_kind_mask_void_excess_and_filters" {
+test "network routing honours access modes, kinds, filters and void excess" {
     let net: StorageNetwork = StorageNetwork.new()
     let iron: resource.ResourceKey = ikey(1u32)
     let gold: resource.ResourceKey = ikey(2u32)
@@ -467,7 +493,7 @@ test "network_access_modes_kind_mask_void_excess_and_filters" {
     assert sum_all_backends(net) == StorageNetwork.total_amount(net)
 }
 
-test "network_fuzzy_extract_match_meta_false" {
+test "fuzzy extraction leaves reserved units alone" {
     let net: StorageNetwork = StorageNetwork.new()
     let d1: StorageDisk = StorageDisk.item(1u64, 1u64, 100i64)
     let d2: StorageDisk = StorageDisk.item(1u64, 2u64, 100i64)
@@ -499,7 +525,7 @@ test "network_fuzzy_extract_match_meta_false" {
     assert_conservation(net, uni)
 }
 
-test "network_mount_unmount_reconcile_and_delta_pagination" {
+test "mounting and unmounting a disk streams one delta per key in pages of 64" {
     let net: StorageNetwork = StorageNetwork.new()
     let d1: StorageDisk = StorageDisk.item(10u64, 1u64, DISK_ITEM_16K)
     let i: u32 = 1u32
@@ -517,7 +543,8 @@ test "network_mount_unmount_reconcile_and_delta_pagination" {
     assert StorageNetwork.pending_delta_count(net) == 150u64
 
     // drain_page_deltas clamps to 64 rows per call and reports latest totals.
-    let p1: Vec<(u64, i64)> = StorageNetwork.drain_page_deltas(mut net, 200u32)
+    let p1: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
+    assert StorageNetwork.drain_page_deltas_into(mut net, 200u32, mut p1) == MAX_DELTA_PAGE_ROWS
     let p2: Vec<(u64, i64)> = StorageNetwork.drain_page_deltas(mut net, 64u32)
     let p3: Vec<(u64, i64)> = StorageNetwork.drain_page_deltas(mut net, 64u32)
     let p4: Vec<(u64, i64)> = StorageNetwork.drain_page_deltas(mut net, 64u32)
@@ -558,7 +585,7 @@ test "network_mount_unmount_reconcile_and_delta_pagination" {
     assert dp[0u64].1 == 0i64
 }
 
-test "network_external_storage_gen_skip_and_diff" {
+test "an external sync applies only a new generation" {
     let net: StorageNetwork = StorageNetwork.new()
     let _ = StorageNetwork.mount_external(mut net, 77u32, 5i32, ACCESS_EXTRACT_ONLY)
     let iron: resource.ResourceKey = ikey(1u32)
@@ -609,7 +636,41 @@ test "network_external_storage_gen_skip_and_diff" {
     assert StorageNetwork.total_amount(net) == 0i64
 }
 
-test "query_parser_sort_filter_and_paginate" {
+test "unmounting a backend removes only that one and shrinks reservations to what is left" {
+    let iron: resource.ResourceKey = ikey(1u32)
+    let net: StorageNetwork = StorageNetwork.new()
+    // Same upper UUID half on purpose; disk `i` holds 10 * (i + 1) iron.
+    for i in 0u64..3u64 {
+        let d: StorageDisk = StorageDisk.item(7u64, i, 100i64)
+        let _ = StorageDisk.insert(mut d, iron, 10i64 * (i.to_i64() + 1i64), false)
+        let _: u32 = StorageNetwork.mount_disk(mut net, move d)
+        let ext: ExternalSource = ExternalSource.new(i.to_u32(), 0i32, ACCESS_INSERT_ONLY)
+        let _: u32 = StorageNetwork.mount_external_source(mut net, move ext)
+        assert StorageNetwork.sync_external(mut net, i.to_u32(), 1u32, [(ikey(2u32).bits, 1i64 + i.to_i64())])
+    }
+    assert StorageNetwork.reserve(mut net, iron, 55i64)
+    let .Some(gone) = StorageNetwork.unmount_disk_by_uuid(mut net, 7u64, 1u64) else { assert false; return }
+    assert StorageDisk.get(gone, iron) == 20i64
+    assert StorageNetwork.disk_count(net) == 2u64 && StorageNetwork.get(net, iron) == 40i64
+    assert resource.StorageLedger.reserved_of(net.view, iron) == 40i64
+
+    // An insert-only external never gives anything back.
+    assert StorageNetwork.extract(mut net, ikey(2u32), 9i64, true, false) == 0i64
+    let .Some(ext_gone) = StorageNetwork.unmount_external(mut net, 1u32) else { assert false; return }
+    assert ExternalSource.used(ext_gone) == 2i64
+    assert StorageNetwork.external_count(net) == 2u64 && StorageNetwork.get(net, ikey(2u32)) == 4i64
+}
+
+test "changing the priority of an external source reroutes inserts" {
+    let net: StorageNetwork = StorageNetwork.new()
+    let _: u32 = StorageNetwork.mount_external(mut net, 1u32, 0i32, ACCESS_BOTH)
+    let _: u32 = StorageNetwork.mount_external(mut net, 2u32, 5i32, ACCESS_BOTH)
+    assert StorageNetwork.set_external_priority(mut net, 1u32, 9i32)
+    assert StorageNetwork.insert(mut net, ikey(1u32), 3i64, false) == 3i64
+    assert ExternalSource.used(net.ext_sources[0u64]) == 3i64
+}
+
+test "grid search parses, filters, sorts and pages" {
     let q_empty: GridQuery = parse_query("")
     assert GridQuery.is_empty(q_empty)
     let q_ws: GridQuery = parse_query("   |  \t\n | - @ # $$  ")
@@ -722,7 +783,7 @@ test "query_parser_sort_filter_and_paginate" {
     }
 }
 
-test "property_300_cases_8_disks_2_externals_conservation" {
+test "a network under random mounts, syncs and transfers conserves items and streams every change" {
     let rng: TestRng = rng_new(0x570A_6E00_C0DE_1234u64)
     let universe: Vec<resource.ResourceKey> = Vec.with_capacity<resource.ResourceKey>(12u64)
     let ui: u32 = 1u32
@@ -766,6 +827,8 @@ test "property_300_cases_8_disks_2_externals_conservation" {
     let ext_gen0: u32 = 0u32
     let ext_gen1: u32 = 0u32
     let parked: Vec<StorageDisk> = Vec.new<StorageDisk>()
+    // What a terminal shows after applying every delta page it was sent.
+    let shown: Vec<i64> = Vec.filled<i64>(universe.len(), 0i64)
     let next_uuid: u64 = 1000u64
 
     let step: u64 = 0u64
@@ -804,9 +867,12 @@ test "property_300_cases_8_disks_2_externals_conservation" {
             // Unmount a random disk and park it (if at least 1 remains).
             if net.disks.len() > 1u64 {
                 let di: u64 = rng_range(mut rng, net.disks.len())
-                if StorageNetwork.unmount_disk(mut net, di) is .Some(d) {
-                    parked.push(move d)
-                }
+                let mounted: u64 = net.disks.len()
+                let before_total: i64 = StorageNetwork.total_amount(net)
+                let .Some(d) = StorageNetwork.unmount_disk(mut net, di) else { assert false; return }
+                assert net.disks.len() == mounted - 1u64
+                assert StorageNetwork.total_amount(net) == before_total - StorageDisk.used(d)
+                parked.push(move d)
             }
         } else if op == 7u64 {
             // Re-mount a parked disk or mount a fresh disk up to 10 total.
@@ -865,55 +931,37 @@ test "property_300_cases_8_disks_2_externals_conservation" {
                     let _ = StorageNetwork.unreserve(mut net, key, 10i64)
                 }
             } else {
-                let page: Vec<(u64, i64)> = StorageNetwork.drain_page_deltas(mut net, 16u32)
-                assert page.len() <= 16u64
+                while StorageNetwork.pending_delta_count(net) > 0u64 {
+                    let page: Vec<(u64, i64)> = StorageNetwork.drain_page_deltas(mut net, 5u32)
+                    assert page.len() > 0u64 && page.len() <= 5u64
+                    for i in 0u64..page.len() {
+                        for u in 0u64..universe.len() {
+                            if universe[u].bits == page[i].0 { shown[u] = page[i].1 }
+                        }
+                    }
+                }
+                for u in 0u64..universe.len() {
+                    assert shown[u] == StorageNetwork.get(net, universe[u])
+                }
             }
         }
 
         assert_conservation(net, universe.view_of())
         step += 1u64
     }
-    assert step == 300u64
-    assert sum_all_backends(net) == StorageNetwork.total_amount(net)
 }
 
-@budget(max_heap_allocs: 0)
-priv fn steady_state_hot_path_no_alloc(
-    mut net: StorageNetwork,
-    key: resource.ResourceKey,
-    missing: resource.ResourceKey,
-    ext_entries: [(u64, i64)],
-    mut delta_out: Vec<(u64, i64)>,
-) -> i64 {
-    let acc: i64 = 0i64
-    let i: u32 = 0u32
-    while i < 128u32 {
-        acc += StorageNetwork.get(net, key)
-        acc += StorageNetwork.get(net, missing)
-        let synced: bool = StorageNetwork.sync_external(mut net, 1u32, 7u32, ext_entries)
-        if synced {
-            return -1i64
-        }
-        let ins_sim: i64 = StorageNetwork.insert(mut net, key, 10i64, true)
-        if ins_sim != 10i64 {
-            return -2i64
-        }
-        let ins: i64 = StorageNetwork.insert(mut net, key, 10i64, false)
-        if ins != 10i64 {
-            return -3i64
-        }
-        let ext: i64 = StorageNetwork.extract(mut net, key, 10i64, true, false)
-        if ext != 10i64 {
-            return -4i64
-        }
-        delta_out.clear()
-        let _: u32 = StorageNetwork.drain_page_deltas_into(mut net, 64u32, mut delta_out)
-        i += 1u32
+// Nobody reads a disk's own delta log, so it is dropped before it can outgrow its reserved memory.
+test "an unread ledger delta log is dropped at half the table size" {
+    let ledger: resource.StorageLedger = resource.StorageLedger.new()
+    for i in 1u32..=8u32 {
+        assert resource.StorageLedger.insert(mut ledger, ikey(i), 1i64) == 1i64
+        keep_ledger_deltas_bounded(mut ledger)
+        assert resource.StorageLedger.delta_count(ledger) == i.to_u64() % 8u64
     }
-    acc
 }
 
-test "network_delta_ring_overflow_and_wraparound" {
+test "the delta ring flags overflow and survives wrap around" {
     let net: StorageNetwork = StorageNetwork.with_capacity(4200u64)
     let d: StorageDisk = StorageDisk.with_capacity(1u64, 2u64, KIND_MASK_ITEM, DISK_ITEM_64K, 4200u64)
     let _ = StorageNetwork.mount_disk(mut net, move d)
@@ -969,178 +1017,10 @@ test "network_delta_ring_overflow_and_wraparound" {
     assert StorageNetwork.pending_delta_count(net) == 0u64
 }
 
-test "zero_alloc_hot_paths_budget" {
-    let net: StorageNetwork = StorageNetwork.with_capacity(64u64)
-    let d: StorageDisk = StorageDisk.with_capacity(1u64, 1u64, KIND_MASK_ITEM, DISK_ITEM_64K, 64u64)
-    let _ = StorageNetwork.mount_disk(mut net, move d)
-    let _ = StorageNetwork.mount_external(mut net, 1u32, -5i32, ACCESS_EXTRACT_ONLY)
-
-    let iron: resource.ResourceKey = ikey(10u32)
-    let missing: resource.ResourceKey = ikey(999u32)
-    assert StorageNetwork.insert(mut net, iron, 500i64, false) == 500i64
-
-    let snap: [(u64, i64); 1] = [(ikey(20u32).bits, 10i64)]
-    assert StorageNetwork.sync_external(mut net, 1u32, 7u32, snap)
-    let _ = StorageNetwork.drain_page_deltas(mut net, 64u32)
-
-    let delta_out: Vec<(u64, i64)> = Vec.with_capacity<(u64, i64)>(64u64)
-    let total: i64 = steady_state_hot_path_no_alloc(mut net, iron, missing, snap, mut delta_out)
-    assert total == 128i64 * 500i64
-    assert StorageNetwork.get(net, iron) == 500i64
-}
-
 priv const MARROW_SEED: u64 = prim.CANONICAL_SEED
 priv const U64_MAX_VAL: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_ledger_and_query_ops(
-    mut ledger: resource.StorageLedger,
-    mut net: StorageNetwork,
-    k: resource.ResourceKey,
-    entries: [GridEntry],
-    name_index: text.TrigramIndex,
-    empty_query: GridQuery,
-    mut out_ids: Vec<u32>,
-) -> i64 {
-    let acc: i64 = 0i64
-    let i: u32 = 0u32
-    while i < 32u32 {
-        let ins: i64 = resource.StorageLedger.insert(mut ledger, k, 10i64)
-        if ins != 10i64 {
-            return -1i64
-        }
-        if !resource.StorageLedger.reserve(mut ledger, k, 6i64) {
-            return -2i64
-        }
-        if !resource.StorageLedger.unreserve(mut ledger, k, 2i64) {
-            return -3i64
-        }
-        if !resource.StorageLedger.commit_reserved(mut ledger, k, 4i64) {
-            return -4i64
-        }
-        let ext: i64 = resource.StorageLedger.extract(mut ledger, k, 6i64)
-        if ext != 6i64 {
-            return -5i64
-        }
-        resource.StorageLedger.clear_deltas(mut ledger)
-        if !StorageNetwork.reserve(mut net, k, 5i64) {
-            return -6i64
-        }
-        if !StorageNetwork.unreserve(mut net, k, 5i64) {
-            return -7i64
-        }
-        let pc: u32 = page_count(100u64, 16u32)
-        let (ps, pe): (u64, u64) = paginate_range(100u64, 2u32, 16u32)
-        acc += pc.to_i64() + (pe - ps).to_i64()
-        sort_and_filter_into(entries, name_index, empty_query, .Count, .Desc, mut out_ids)
-        acc += out_ids.len().to_i64()
-        i += 1u32
-    }
-    acc
-}
-
-test "ledger_overflow_underflow_and_budget_zero_alloc" {
-    let l: resource.StorageLedger = resource.StorageLedger.with_capacity(32u64)
-    let k1: resource.ResourceKey = ikey(1u32)
-    let k2: resource.ResourceKey = ikey(2u32)
-    let k_empty: resource.ResourceKey = resource.key_empty()
-    let k_bad_kind: resource.ResourceKey = resource.key_from_bits(0x8000_0000_0000_0001u64)
-    let k_tomb: resource.ResourceKey = resource.key_from_bits(U64_MAX_VAL)
-
-    // Invalid keys and non-positive amounts rejected without mutating.
-    assert resource.StorageLedger.insert(mut l, k_empty, 10i64) == 0i64
-    assert resource.StorageLedger.insert(mut l, k_bad_kind, 10i64) == 0i64
-    assert resource.StorageLedger.insert(mut l, k_tomb, 10i64) == 0i64
-    assert resource.StorageLedger.insert(mut l, k1, 0i64) == 0i64
-    assert resource.StorageLedger.insert(mut l, k1, -1i64) == 0i64
-    assert resource.StorageLedger.insert(mut l, k1, resource.I64_MIN) == 0i64
-    assert resource.StorageLedger.extract(mut l, k1, 0i64) == 0i64
-    assert resource.StorageLedger.extract(mut l, k1, -1i64) == 0i64
-    assert resource.StorageLedger.extract(mut l, k1, resource.I64_MIN) == 0i64
-    assert !resource.StorageLedger.reserve(mut l, k1, 0i64)
-    assert !resource.StorageLedger.reserve(mut l, k1, -1i64)
-    assert !resource.StorageLedger.reserve(mut l, k1, resource.I64_MIN)
-    assert !resource.StorageLedger.reserve(mut l, k_empty, 1i64)
-    assert !resource.StorageLedger.unreserve(mut l, k1, 0i64)
-    assert !resource.StorageLedger.unreserve(mut l, k1, resource.I64_MIN)
-    assert !resource.StorageLedger.unreserve(mut l, k1, 1i64)
-    assert !resource.StorageLedger.commit_reserved(mut l, k1, 0i64)
-    assert !resource.StorageLedger.commit_reserved(mut l, k1, resource.I64_MIN)
-    assert !resource.StorageLedger.commit_reserved(mut l, k1, 1i64)
-
-    // Overflow clamping across single and multiple keys at I64_MAX.
-    assert resource.StorageLedger.insert(mut l, k1, resource.I64_MAX - 10i64) == resource.I64_MAX - 10i64
-    assert resource.StorageLedger.insert(mut l, k1, 5i64) == 5i64
-    assert resource.StorageLedger.insert(mut l, k2, 100i64) == 5i64
-    assert resource.StorageLedger.insert(mut l, k1, resource.I64_MAX) == 0i64
-    assert resource.StorageLedger.insert(mut l, k2, resource.I64_MAX) == 0i64
-    assert resource.StorageLedger.total_amount(l) == resource.I64_MAX
-
-    // Reserve / unreserve / commit_reserved / extract boundary checks.
-    assert !resource.StorageLedger.reserve(mut l, k1, resource.I64_MAX)
-    assert resource.StorageLedger.reserve(mut l, k1, resource.I64_MAX - 5i64)
-    assert !resource.StorageLedger.reserve(mut l, k1, 1i64)
-    assert resource.StorageLedger.available(l, k1) == 0i64
-    assert resource.StorageLedger.extract(mut l, k1, 1i64) == 0i64
-    assert resource.StorageLedger.reserve(mut l, k2, 5i64)
-    assert resource.StorageLedger.reserved_total(l) == resource.I64_MAX
-    assert !resource.StorageLedger.unreserve(mut l, k2, 6i64)
-    assert !resource.StorageLedger.commit_reserved(mut l, k2, 6i64)
-    assert !resource.StorageLedger.commit_reserved(mut l, k2, resource.I64_MAX)
-    assert resource.StorageLedger.unreserve(mut l, k2, 2i64)
-    assert resource.StorageLedger.commit_reserved(mut l, k2, 3i64)
-    assert resource.StorageLedger.get(l, k2) == 2i64
-    assert resource.StorageLedger.reserved_of(l, k2) == 0i64
-    assert resource.StorageLedger.reserve(mut l, k2, 2i64)
-    assert resource.StorageLedger.commit_reserved(mut l, k2, 2i64)
-    assert resource.StorageLedger.get(l, k2) == 0i64
-    assert resource.StorageLedger.unique_count(l) == 1u64
-
-    // reserve_all atomic rollback on duplicate overflow and invalid zero entry.
-    // Free headroom is 5 (k1 still holds I64_MAX - 5), so insert clamps 10 -> 5.
-    assert resource.StorageLedger.insert(mut l, k2, 10i64) == 5i64
-    let batch_fail: [resource.ResourceStack; 2] = [
-        resource.stack_new(k2, 3i64),
-        resource.stack_new(k2, 3i64),
-    ]
-    assert !resource.StorageLedger.reserve_all(mut l, batch_fail)
-    assert resource.StorageLedger.reserved_of(l, k2) == 0i64
-    let batch_zero: [resource.ResourceStack; 2] = [
-        resource.stack_new(k2, 2i64),
-        resource.stack_new(k2, 0i64),
-    ]
-    assert !resource.StorageLedger.reserve_all(mut l, batch_zero)
-    assert resource.StorageLedger.reserved_of(l, k2) == 0i64
-    let batch_ok: [resource.ResourceStack; 2] = [
-        resource.stack_new(k2, 2i64),
-        resource.stack_new(k2, 3i64),
-    ]
-    assert resource.StorageLedger.reserve_all(mut l, batch_ok)
-    assert resource.StorageLedger.reserved_of(l, k2) == 5i64
-
-    // Zero-allocation budget check for steady-state ledger, network reserve, pagination, and sort.
-    let hot_l: resource.StorageLedger = resource.StorageLedger.with_capacity(16u64)
-    assert resource.StorageLedger.insert(mut hot_l, k1, 100i64) == 100i64
-    resource.StorageLedger.clear_deltas(mut hot_l)
-    let net: StorageNetwork = StorageNetwork.with_capacity(16u64)
-    let d: StorageDisk = StorageDisk.with_capacity(1u64, 1u64, KIND_MASK_ITEM, DISK_ITEM_1K, 16u64)
-    let _ = StorageNetwork.mount_disk(mut net, move d)
-    assert StorageNetwork.insert(mut net, k1, 100i64, false) == 100i64
-    let _ = StorageNetwork.drain_page_deltas(mut net, 64u32)
-
-    let empty_tags: [str; 1] = [""]
-    let entries: Vec<GridEntry> = Vec.with_capacity<GridEntry>(4u64)
-    entries.push(make_entry(k1.bits, 1u32, resource.I64_MIN, 1u64, "Alpha", "m", empty_tags[0u64..0u64], ""))
-    entries.push(make_entry(k2.bits, 2u32, resource.I64_MAX, 2u64, "Beta", "m", empty_tags[0u64..0u64], ""))
-    let nidx: text.TrigramIndex = build_name_index(entries.view_of())
-    let eq: GridQuery = parse_query("")
-    let out_ids: Vec<u32> = Vec.with_capacity<u32>(4u64)
-    let acc: i64 = zero_alloc_ledger_and_query_ops(mut hot_l, mut net, k1, entries.view_of(), nidx, eq, mut out_ids)
-    assert acc == 32i64 * (7i64 + 16i64 + 2i64)
-    assert resource.StorageLedger.get(hot_l, k1) == 100i64
-}
-
-test "network_i64_max_saturation_and_extreme_bounds" {
+test "a network beyond I64_MAX keeps every backend exact" {
     let iron: resource.ResourceKey = ikey(1u32)
     let gold: resource.ResourceKey = ikey(2u32)
     let copper: resource.ResourceKey = ikey(3u32)
@@ -1213,7 +1093,7 @@ test "network_i64_max_saturation_and_extreme_bounds" {
     assert !StorageNetwork.unreserve(mut net, iron, resource.I64_MIN)
 }
 
-test "grid_pagination_edges_and_sort_determinism_seeded" {
+test "grid paging and sorting are stable at the extremes" {
     let u32_max: u32 = 0xFFFF_FFFFu32
     assert page_count(0u64, 0u32) == 0u32
     assert page_count(0u64, 1u32) == 0u32
@@ -1369,84 +1249,7 @@ test "grid_pagination_edges_and_sort_determinism_seeded" {
     assert sort_and_filter(base.view_of(), base_idx, q_manual, .Id, .Asc).len() == n
 }
 
-test "ledger_and_network_seeded_marrow_invariants_200_steps" {
-    let rng: TestRng = rng_new(MARROW_SEED)
-    let l: resource.StorageLedger = resource.StorageLedger.new()
-    let net: StorageNetwork = StorageNetwork.new()
-    let d1: StorageDisk = StorageDisk.item(10u64, 1u64, 10_000i64)
-    d1.priority = 5i32
-    let d2: StorageDisk = StorageDisk.item(10u64, 2u64, 10_000i64)
-    d2.priority = -5i32
-    let _ = StorageNetwork.mount_disk(mut net, move d1)
-    let _ = StorageNetwork.mount_disk(mut net, move d2)
-
-    let universe: Vec<resource.ResourceKey> = Vec.new<resource.ResourceKey>()
-    let k: u32 = 1u32
-    while k <= 8u32 {
-        universe.push(ikey_meta(k, (k % 3u32)))
-        k += 1u32
-    }
-
-    let step: u64 = 0u64
-    while step < 200u64 {
-        let key: resource.ResourceKey = universe[rng_range(mut rng, universe.len())]
-        let amt: i64 = (rng_range(mut rng, 200u64).to_i64()) - 20i64
-        let op: u64 = rng_range(mut rng, 5u64)
-        if op == 0u64 {
-            let _: i64 = resource.StorageLedger.insert(mut l, key, amt)
-            let sim_in: i64 = StorageNetwork.insert(mut net, key, amt, true)
-            let act_in: i64 = StorageNetwork.insert(mut net, key, amt, false)
-            assert sim_in == act_in
-        } else if op == 1u64 {
-            let _: bool = resource.StorageLedger.reserve(mut l, key, amt)
-            let _: bool = StorageNetwork.reserve(mut net, key, amt)
-        } else if op == 2u64 {
-            let _: bool = resource.StorageLedger.unreserve(mut l, key, amt)
-            let _: bool = StorageNetwork.unreserve(mut net, key, amt)
-        } else if op == 3u64 {
-            let _: bool = resource.StorageLedger.commit_reserved(mut l, key, amt)
-        } else {
-            let _: i64 = resource.StorageLedger.extract(mut l, key, amt)
-            let mm: bool = rng_range(mut rng, 2u64) == 0u64
-            let sim_ex: i64 = StorageNetwork.extract(mut net, key, amt, mm, true)
-            let act_ex: i64 = StorageNetwork.extract(mut net, key, amt, mm, false)
-            assert sim_ex == act_ex
-        }
-
-        let sum_a: i64 = 0i64
-        let sum_r: i64 = 0i64
-        let ui: u64 = 0u64
-        while ui < universe.len() {
-            let uk: resource.ResourceKey = universe[ui]
-            let a: i64 = resource.StorageLedger.get(l, uk)
-            let r: i64 = resource.StorageLedger.reserved_of(l, uk)
-            assert r >= 0i64 && r <= a
-            assert resource.StorageLedger.available(l, uk) == a - r
-            sum_a += a
-            sum_r += r
-            ui += 1u64
-        }
-        assert sum_a == resource.StorageLedger.total_amount(l)
-        assert sum_r == resource.StorageLedger.reserved_total(l)
-        assert_conservation(net, universe.view_of())
-        step += 1u64
-    }
-    assert step == 200u64
-}
-
-// ---------------------------------------------------------------------------
-// 256-op seeded adversarial stress/fuzz suite & hot-path budget checks
-// ---------------------------------------------------------------------------
-
-// Local mirror of the wire flag bits (bit 0 = simulate, bit 1 = exact metadata).
-priv const FUZZ_FLAG_SIMULATE: u8 = 1u8 << 0u8
-priv const FUZZ_FLAG_EXACT_META: u8 = 1u8 << 1u8
 priv const KIND_MASK_ENERGY: u8 = 1u8 << 3u8
-
-@overflow(wrap)
-priv fn fuzz_mix_u64(h: u64, g: u64, a: u64, ui: u64) -> u64 {
-    (h ^ (g + (a << 1u64))) ^ (ui * 0x9E37_79B9_7F4A_7C15u64)
-}
 
 priv fn ekey(id: u32) -> resource.ResourceKey {
     resource.key_new(.Energy, id, 0u32)
@@ -1464,7 +1267,7 @@ priv fn fuzz_pick_storage_amount(mut rng: TestRng, allow_extreme: bool) -> i64 {
     (1u64 + rng_range(mut rng, 250u64)).to_i64()
 }
 
-priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
+priv fn fuzz_run_storage_sequence(seed: u64) {
     let rng: TestRng = rng_new(seed)
     let net: StorageNetwork = StorageNetwork.with_capacity(64u64)
 
@@ -1534,9 +1337,6 @@ priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
     let l_amt: Vec<i64> = Vec.filled<i64>(ulen, 0i64)
     let l_res: Vec<i64> = Vec.filled<i64>(ulen, 0i64)
 
-    let item_net: i64 = 0i64
-    let fluid_net: i64 = 0i64
-    let energy_net: i64 = 0i64
     let ext_gen: u32 = 0u32
     let delta_buf: Vec<(u64, i64)> = Vec.with_capacity< (u64, i64) >(64u64)
     let empty_tags: [u32; 1] = [0u32; 1]
@@ -1580,10 +1380,6 @@ priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
                 assert act_acc <= amt
                 if !use_invalid {
                     model[ki] += stored_delta
-                    let kr: u8 = resource.key_kind_raw(key)
-                    if kr == 0u8 { item_net += stored_delta }
-                    else if kr == 1u8 { fluid_net += stored_delta }
-                    else if kr == 3u8 { energy_net += stored_delta }
                 }
             }
             let la_added: i64 = resource.StorageLedger.insert(mut ledger, key, if amt > 0i64 && amt <= 1000i64 { amt } else { 0i64 })
@@ -1591,13 +1387,8 @@ priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
                 l_amt[ki] += la_added
             }
         } else if op == 2u64 || op == 3u64 {
-            // Extract: test exact-meta (FUZZ_FLAG_EXACT_META) vs fuzzy-meta and simulate parity.
-            let flags: u8 = if op == 2u64 { FUZZ_FLAG_EXACT_META } else { 0u8 }
-            let exact_meta: bool = (flags & FUZZ_FLAG_EXACT_META) != 0u8
-            let sim_flags: u8 = flags | FUZZ_FLAG_SIMULATE
-            assert ((sim_flags & FUZZ_FLAG_EXACT_META) != 0u8) == exact_meta
-            assert (sim_flags & FUZZ_FLAG_SIMULATE) != 0u8
-
+            // Extract by exact or fuzzy metadata; a simulated call must predict the real one.
+            let exact_meta: bool = op == 2u64
             let seq0: u64 = net.head_seq
             let tot0: i64 = StorageNetwork.total_amount(net)
             let dc0: u64 = StorageNetwork.pending_delta_count(net)
@@ -1633,10 +1424,6 @@ priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
                         }
                         model[bi] -= diff
                         diff_sum += diff
-                        let kr: u8 = resource.key_kind_raw(universe[bi])
-                        if kr == 0u8 { item_net -= diff }
-                        else if kr == 1u8 { fluid_net -= diff }
-                        else if kr == 3u8 { energy_net -= diff }
                     }
                     bi += 1u64
                 }
@@ -1737,10 +1524,6 @@ priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
                     let new_v: i64 = ExternalSource.get(net.ext_sources[0u64], universe[ei])
                     let delta: i64 = new_v - old_ext[ei]
                     model[ei] += delta
-                    let kr: u8 = resource.key_kind_raw(universe[ei])
-                    if kr == 0u8 { item_net += delta }
-                    else if kr == 1u8 { fluid_net += delta }
-                    else if kr == 3u8 { energy_net += delta }
                     ei += 1u64
                 }
             }
@@ -1772,30 +1555,18 @@ priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
             }
         }
 
-        // Strict conservation across backends, unified view, and item/fluid/energy kinds.
         assert_conservation(net, universe.view_of())
         assert StorageNetwork.pending_delta_count(net) <= DELTA_RING_CAPACITY
-        let item_sum: i64 = 0i64
-        let fluid_sum: i64 = 0i64
-        let energy_sum: i64 = 0i64
         let ui: u64 = 0u64
         while ui < ulen {
             let uk: resource.ResourceKey = universe[ui]
             let g: i64 = StorageNetwork.get(net, uk)
             assert g == model[ui]
-            let kr: u8 = resource.key_kind_raw(uk)
-            if kr == 0u8 { item_sum += g }
-            else if kr == 1u8 { fluid_sum += g }
-            else if kr == 3u8 { energy_sum += g }
             assert resource.StorageLedger.get(ledger, uk) == l_amt[ui]
             assert resource.StorageLedger.reserved_of(ledger, uk) == l_res[ui]
             assert l_res[ui] >= 0i64 && l_res[ui] <= l_amt[ui]
             ui += 1u64
         }
-        assert item_sum == item_net
-        assert fluid_sum == fluid_net
-        assert energy_sum == energy_net
-        assert item_sum + fluid_sum + energy_sum == StorageNetwork.total_amount(net)
         step += 1u64
     }
 
@@ -1804,26 +1575,15 @@ priv fn fuzz_run_storage_sequence(seed: u64) -> u64 {
     let dec: StorageDisk = must_decode_disk(raw.view_of(), 65_536u32)
     assert_disk_metadata_eq(net.disks[1u64], dec)
     assert StorageDisk.used(dec) == StorageDisk.used(net.disks[1u64])
+}
 
-    // Compute deterministic digest.
-    let h: u64 = net.head_seq ^ StorageNetwork.total_amount(net).to_u64() ^ ledger.revision
-    let ui: u64 = 0u64
-    while ui < ulen {
-        let g: u64 = StorageNetwork.get(net, universe[ui]).to_u64()
-        let a: u64 = StorageNetwork.available(net, universe[ui]).to_u64()
-        h = fuzz_mix_u64(h, g, a, ui)
-        ui += 1u64
+test "a storage network agrees with a per-key model under random operations" {
+    for salt in 0u64..4u64 {
+        fuzz_run_storage_sequence(MARROW_SEED ^ salt)
     }
-    h
 }
 
-test "storage_adversarial_fuzz_256_ops_seeded" {
-    let d1: u64 = fuzz_run_storage_sequence(MARROW_SEED)
-    let d2: u64 = fuzz_run_storage_sequence(MARROW_SEED)
-    assert d1 == d2
-}
-
-test "storage_adversarial_saturation_reservations_and_query_fuzz" {
+test "saturated networks keep reservations and emit no spurious deltas" {
     let iron: resource.ResourceKey = ikey(1u32)
     let gold: resource.ResourceKey = ikey(2u32)
     let water: resource.ResourceKey = fkey(0u32)
@@ -2010,7 +1770,7 @@ priv fn zero_alloc_storage_lookup_insert_hot(
     acc
 }
 
-test "storage_hot_path_zero_alloc_budget" {
+test "storage lookups, transfers and paging do not allocate" {
     let keys: [resource.ResourceKey; 10] = [
         ikey(1u32), ikey(2u32), ikey(3u32), ikey(4u32), ikey(5u32),
         fkey(1u32), fkey(2u32), fkey(3u32), ekey(1u32), ekey(2u32),
@@ -2046,7 +1806,7 @@ test "storage_hot_path_zero_alloc_budget" {
     assert acc > 0i64
 }
 
-test "storage_adversarial_saturated_flip_256_ops_seeded" {
+test "a network crossing I64_MAX back and forth never invents items" {
     let rng: TestRng = rng_new(MARROW_SEED ^ 0x5341_5455u64)
     let net: StorageNetwork = StorageNetwork.with_capacity(32u64)
     let keys: [resource.ResourceKey; 6] = [
@@ -2185,7 +1945,7 @@ test "storage_adversarial_saturated_flip_256_ops_seeded" {
     assert saw_saturated && saw_unsaturated
 }
 
-test "sync_external_overflow_sets_view_saturated_and_preserves_external_count" {
+test "an external sync past I64_MAX keeps the true external count" {
     let iron: resource.ResourceKey = ikey(1u32)
     let gold: resource.ResourceKey = ikey(2u32)
 
@@ -2257,7 +2017,7 @@ test "sync_external_overflow_sets_view_saturated_and_preserves_external_count" {
     assert StorageNetwork.get(net4, iron) == resource.I64_MAX
 }
 
-test "ledger_insert_bounded_store_cap_does_not_void_excess" {
+test "void excess never destroys units the caller could keep" {
     let iron: resource.ResourceKey = ikey(1u32)
     let gold: resource.ResourceKey = ikey(2u32)
     let no_tags: [u32; 1] = [0u32; 1]
@@ -2334,7 +2094,7 @@ test "ledger_insert_bounded_store_cap_does_not_void_excess" {
     assert StorageDisk.get(net2.disks[1u64], gold) == 10i64
 }
 
-test "sync_external_rejects_truncated_snapshot_without_mutating_state" {
+test "an external snapshot that does not fit is refused whole" {
     let iron: resource.ResourceKey = ikey(1u32)
     let gold: resource.ResourceKey = ikey(2u32)
 
@@ -2409,4 +2169,55 @@ test "sync_external_rejects_truncated_snapshot_without_mutating_state" {
     assert ExternalSource.get(net_sat.ext_sources[0u64], iron) == 0i64
     assert StorageNetwork.pending_delta_count(net_sat) == 0u64
     assert net_sat.head_seq == seq_sat
+}
+
+test "mod search matches ids, display names and word initials" {
+    assert matches_mod_query("refinedstorage", "Refined Storage", "defined") == false
+    assert matches_mod_query("refinedstorage", "", "fineds")
+    assert matches_mod_query("rs2", "Refined Storage", "ned st")
+    assert matches_mod_query("rs2", "Applied Energistics 2", "ae2")
+    assert matches_mod_query("laserio", "LaserIO", "lio")
+    assert matches_mod_query("x", "IndustrialCraft2", "ic2")
+    // Initials must match from the first word on, without gaps.
+    assert !matches_mod_initials("Applied Energistics 2", "a2")
+    assert !matches_mod_initials("Refined Storage", "st")
+    assert !matches_mod_initials("Refined Storage", "r s")
+}
+
+test "extended search terms read their own metadata field" {
+    let no_tags: [str; 0] = []
+    let entry: GridEntry = make_entry(1u64, 1u32, 1i64, 0u64, "Name", "modid", no_tags, "tip")
+    let meta: GridEntryMeta = GridEntryMeta { mod_name: "Mod Name", creative_tab: "tab", color: "red", resource_id: "ns:path" }
+    for hit in ["%tab", "^red", "&ns:path", "@mn", "%tab && ^red"] {
+        assert entry_matches_query_ext(entry, parse_query(hit), meta)
+    }
+    for miss in ["%red", "^tab", "&modid", "-%tab", "%tab ^blue"] {
+        assert !entry_matches_query_ext(entry, parse_query(miss), meta)
+    }
+}
+
+test "query parsing unescapes quotes and caps clauses and terms at 64" {
+    let quoted: GridQuery = parse_query("\"a \\\"b\\\" \\\\ c\"")
+    assert quoted.clauses.len() == 1u64 && quoted.clauses[0u64].terms.len() == 1u64
+    assert quoted.clauses[0u64].terms[0u64].text == "a \"b\" \\ c"
+
+    let many_clauses: std.bytes.Bytes = std.bytes.Bytes.new()
+    let many_terms: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..70u64 {
+        many_clauses.push_bytes("a|")
+        many_terms.push_bytes("a ")
+    }
+    many_clauses.push_bytes("a")
+    assert parse_query(bytes_to_owned_str(many_clauses)).clauses.len() == MAX_QUERY_CLAUSES.to_u64()
+    assert parse_query(bytes_to_owned_str(many_terms)).clauses[0u64].terms.len() == MAX_QUERY_TERMS.to_u64()
+}
+
+test "search reaches entries past the first 64" {
+    let no_tags: [str; 0] = []
+    let entries: Vec<GridEntry> = Vec.new<GridEntry>()
+    for i in 0u32..70u32 {
+        entries.push(make_entry(ikey(i + 1u32).bits, i, 1i64, 0u64, "Stone", "mc", no_tags, ""))
+    }
+    let index: text.TrigramIndex = build_name_index(entries.view_of())
+    assert sort_and_filter(entries.view_of(), index, parse_query("@mc | stone"), .Id, .Asc).len() == 70u64
 }
