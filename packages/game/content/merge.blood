@@ -175,42 +175,15 @@ priv fn merge_blob(
     .Ok(())
 }
 
-priv fn merge_content_packs(blobs: [Vec<u8>], strict: bool) -> Result<Vec<u8>, ContentMergeError> {
-    let b: ContentPackBuilder = ContentPackBuilder.new()
+priv fn new_seen_tables() -> Vec<Set<u64>> {
     let seen: Vec<Set<u64>> = Vec.with_capacity<Set<u64>>(TABLE_COUNT)
     while seen.len() < TABLE_COUNT {
         seen.push(Set.new<u64>())
     }
-    let readable_count: u64 = 0u64
-    let last_readable: u64 = 0u64
-    let si: u64 = 0u64
-    while si < blobs.len() {
-        let raw: [u8] = blobs[si].view_of()
-        match ContentPackView.open(raw) {
-            .Ok { value } => {
-                match merge_blob(si.to_u32(), raw, value, strict, mut seen, mut b) {
-                    .Ok { .. } => (),
-                    .Err { error } => return .Err(error),
-                }
-                readable_count += 1u64
-                last_readable = si
-            },
-            .Err { error } => {
-                if strict {
-                    return .Err(.InvalidInput { slot_idx: si.to_u32(), error: error })
-                }
-            },
-        }
-        si += 1u64
-    }
-    if !strict {
-        if readable_count == 0u64 {
-            return .Err(.NoReadableInput)
-        }
-        if readable_count == 1u64 {
-            return .Ok(blobs[last_readable].clone())
-        }
-    }
+    seen
+}
+
+priv fn finish_merge(move b: ContentPackBuilder) -> Result<Vec<u8>, ContentMergeError> {
     match ContentPackBuilder.finish_checked(move b) {
         .Ok { value } => .Ok(move value),
         .Err { error } => match error {
@@ -228,15 +201,56 @@ priv fn merge_content_packs(blobs: [Vec<u8>], strict: bool) -> Result<Vec<u8>, C
 /// `0..N-1` indices. Trailing `MSHP`, `MSH2`, and `MBSP` blockstate-property indices are
 /// remapped against the merged sorted `TBL_BLOCK` and `TBL_STATE_PROP` tables.
 pub fn merge_content_packs_strict(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMergeError> {
-    merge_content_packs(blobs, true)
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let seen: Vec<Set<u64>> = new_seen_tables()
+    let si: u64 = 0u64
+    while si < blobs.len() {
+        let raw: [u8] = blobs[si].view_of()
+        let view: ContentPackView = match ContentPackView.open(raw) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(.InvalidInput { slot_idx: si.to_u32(), error: error }),
+        }
+        match merge_blob(si.to_u32(), raw, view, true, mut seen, mut b) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(error),
+        }
+        si += 1u64
+    }
+    finish_merge(move b)
 }
 
 /// Merges `MCNT` v1 blobs the way mounted packs shadow each other: the first record seen for an
 /// identifier wins, and unreadable blobs and records with an invalid `"ns:path"` identifier are
 /// skipped. Tables are sorted and remapped as in `merge_content_packs_strict`.
 ///
-/// When only one blob is readable its bytes are returned unchanged. Returns
+/// When only one blob is readable its bytes are copied without being merged. Returns
 /// `.Err(.NoReadableInput)` when none are.
 pub fn merge_content_packs_keep_first(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMergeError> {
-    merge_content_packs(blobs, false)
+    let slots: Vec<u64> = Vec.new<u64>()
+    let views: Vec<ContentPackView> = Vec.new<ContentPackView>()
+    let si: u64 = 0u64
+    while si < blobs.len() {
+        if ContentPackView.open(blobs[si].view_of()) is .Ok { value } {
+            slots.push(si)
+            views.push(value)
+        }
+        si += 1u64
+    }
+    if slots.len() == 0u64 {
+        return .Err(.NoReadableInput)
+    }
+    if slots.len() == 1u64 {
+        return .Ok(blobs[slots[0u64]].clone())
+    }
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let seen: Vec<Set<u64>> = new_seen_tables()
+    let vi: u64 = 0u64
+    while vi < slots.len() {
+        match merge_blob(slots[vi].to_u32(), blobs[slots[vi]].view_of(), views[vi], false, mut seen, mut b) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(error),
+        }
+        vi += 1u64
+    }
+    finish_merge(move b)
 }
