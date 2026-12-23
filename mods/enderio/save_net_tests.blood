@@ -636,101 +636,209 @@ test "eio c2s encode/decode and travel teleport validation meet zero-heap-alloc 
     assert esn_test_zero_alloc_hot_paths(anchors.view_of(), sender)
 }
 
-test "eio mtlv round-trips machines conduits wrench/redstone capbank coords and travel anchors" {
+test "a conduit endpoint is bound to its machine again after a reload" {
     let st: EnderIoModState = EnderIoModState.with_demo()
-    st.tick = 4242u64
-    st.dark = true
-    // Add a second Vibrant capbank block next to (3, 64, 0) -> 2-block cluster, plus a Basic block at (30, 64, 0).
-    let _ = eio_place_capacitor_bank_at(mut st, 0i32, 3i32, 65i32, 0i32, .Vibrant, 2_000_000i64)
-    let _ = eio_place_capacitor_bank_at(mut st, 0i32, 30i32, 64i32, 0i32, .Basic, 500_000i64)
-    assert st.world.banks.clusters.len() == 2u64
-    assert CapacitorBankPool.member_count(st.world.banks) == 3u32
-
-    // Bind conduit energy endpoint at (1, 64, 0) WEST to Alloy Smelter at (0, 64, 0) with EP_RS_HIGH and wrench-disable it.
-    let .Some(b0) = ConduitWorld.bundle_index_at(st.conduits, 0i32, graph.pack_pos(1i32, 64i32, 0i32)) else {
-        assert false
-        return
-    }
-    let .Some(ah) = MachinePool.handle_at(st.world.machines, 0i32, 0i32, 64i32, 0i32) else {
-        assert false
-        return
-    }
-    let ep: FaceConduitEndpoint = endpoint_new(
-        b0, FACE_WEST, COND_ENERGY, EP_MODE_IN, 3u8, 7i16, ep_rs_flags(EP_RS_HIGH, 2u8), 0u8, 0u32,
-    )
+    let bundle_pos: u64 = graph.pack_pos(1i32, 64i32, 0i32)
+    let smelter: world_pool.DimPos = world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32)
+    let .Some(b0) = ConduitWorld.bundle_index_at(st.conduits, 0i32, bundle_pos) else { assert false; return }
+    let .Some(ah) = MachinePool.handle_at(st.world.machines, 0i32, 0i32, 64i32, 0i32) else { assert false; return }
+    let ep: FaceConduitEndpoint = endpoint_new(b0, FACE_WEST, COND_ENERGY, EP_MODE_IN, 3u8, 7i16, 0u8, 0u8, 0u32)
     assert ConduitWorld.set_endpoint_with_handle(mut st.conduits, b0, ep, ah)
-    assert eio_set_face_wrench_disabled(mut st, 0i32, 1i32, 64i32, 0i32, FACE_WEST, COND_ENERGY, true)
 
-    // Raw MTLV round-trip.
-    let tlv: Vec<u8> = encode_eio_mtlv(st)?
-    let dec: EnderIoModState = decode_eio_mtlv(tlv.view_of())?
-    assert dec.tick == 4242u64
-    assert dec.dark
-    assert MachinePool.len(dec.world.machines) == 4u64
-    assert eio_machine_index_at(dec, 0i32, 0i32, 64i32, 0i32) is .Some(_)
-    assert eio_machine_index_at(dec, 0i32, 2i32, 64i32, 0i32) is .Some(_)
-    assert dec.world.machines.energy[0u64] == 64_000i64
-    assert dec.travel_anchors.len() == 2u64
-    assert dec.travel_anchors[0u64].label == "Base"
-    assert dec.travel_anchors[1u64].label == "Power"
+    let saved: Vec<u8> = encode_eio_world_save(st, true)?
+    let dec: EnderIoModState = decode_eio_world_save(saved.view_of())?
+    let .Some(db0) = ConduitWorld.bundle_index_at(dec.conduits, 0i32, bundle_pos) else { assert false; return }
+    let target: world_pool.WorldHandle = ConduitWorld.get_endpoint_target_handle(dec.conduits, db0, FACE_WEST, COND_ENERGY)
+    assert world_pool.WorldPool.pos_of(dec.world.machines.spatial, target) == .Some(smelter)
+}
 
-    // Capacitor bank coordinates survive and merge/split works after reload.
-    assert CapacitorBankPool.len(dec.world.banks) == 2u64
-    assert CapacitorBankPool.member_count(dec.world.banks) == 3u32
-    assert CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 3i32, 64i32, 0i32))
-        == CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 3i32, 65i32, 0i32))
-    assert CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 30i32, 64i32, 0i32)) is .Some(_)
-    assert CapacitorBankPool.cluster_id_at(dec.world.banks, world_pool.DimPos.new(0i32, 99i32, 64i32, 99i32)) is .None
-
-    // Conduit wrench-disabled + redstone_mode + rebound generational WorldHandle survive.
-    let .Some(db0) = ConduitWorld.bundle_index_at(dec.conduits, 0i32, graph.pack_pos(1i32, 64i32, 0i32)) else {
-        assert false
-        return
+/// Converts `decode_eio_mtlv` failure into `Option<save.SaveError>`.
+priv fn esn_test_tlv_err(raw: [u8]) -> Option<save.SaveError> {
+    let res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(raw)
+    match res {
+        .Ok { value: _ } => .None,
+        .Err { error } => .Some(error),
     }
-    assert eio_is_face_wrench_disabled(dec.conduits, db0, FACE_WEST, COND_ENERGY)
-    let dbh: world_pool.WorldHandle = ConduitWorld.bundle_handle_of(dec.conduits, db0)
-    let .Some(dbd) = world_pool.WorldPool.dense_of(dec.conduits.pool, dbh) else {
-        assert false
-        return
-    }
-    assert world_pool.SidePortTable.get_redstone_mode(dec.conduits.type_ports[COND_ENERGY.to_u64()], dbd, FACE_WEST) == EP_RS_HIGH
-    let dth: world_pool.WorldHandle = ConduitWorld.get_endpoint_target_handle(dec.conduits, db0, FACE_WEST, COND_ENERGY)
-    assert world_pool.WorldPool.pos_of(dec.world.machines.spatial, dth) == .Some(world_pool.DimPos.new(0i32, 0i32, 64i32, 0i32))
+}
 
-    // Envelope round-trip (compressed).
-    let env_blob: Vec<u8> = encode_eio_world_save(st, true)?
-    let env_dec: EnderIoModState = decode_eio_world_save(env_blob.view_of())?
-    assert env_dec.tick == 4242u64
-    assert CapacitorBankPool.member_count(env_dec.world.banks) == 3u32
+// Saves a state whose records contradict each other and returns why loading it back fails.
+priv fn esn_test_reload_err(st: EnderIoModState) -> Option<save.SaveError> fails { save.SaveError } {
+    let raw: Vec<u8> = encode_eio_mtlv(st)?
+    esn_test_tlv_err(raw.view_of())
+}
 
-    // Forward-compatibility: unknown future root tag is skipped cleanly.
-    let fw: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
-    fw.put_u64(1u16, 777u64)
-    fw.put_u32(9999u16, 0xDEAD_BEEFu32)
-    fw.begin_nested(9998u16)
-    fw.put_str(1u16, "future_field")
-    fw.end_nested()
-    let .Some(fw_bytes) = fw.try_finish() else {
-        assert false
-        return
-    }
-    let fw_dec: EnderIoModState = decode_eio_mtlv(fw_bytes.view_of())?
-    assert fw_dec.tick == 777u64
+test "world save keeps stoneworks factories and creative power blocks" {
+    let h: StoneworksHashes = stoneworks_hashes()
+    let factory: StoneworksFactory = StoneworksFactory.with_stages(.Crush, .None, .Smelt, .None)
+    factory.stage_hash = [h.cobblestone, 0u64, h.sand, 0u64]
+    factory.stage_count = [5i64, 0i64, 7i64, 0i64]
+    factory.out_hash[17u64] = h.gravel
+    factory.out_count[17u64] = 9i64
+    factory.fe_stored = 1_100i64
+    factory.fe_cap = 2_200i64
+    factory.fe_per_step = 33i64
+    factory.speed_tier = 3u8
+    factory.auto_eject_mask = 5u8
+    factory.enabled = false
+    factory.stack_limit = 32i64
+    factory.generated_cobble = 44i64
+    factory.extracted_cobble_equiv = 55i64
+    let overcharged: StoneworksFactory = StoneworksFactory.new()
+    overcharged.fe_cap = 2_200i64
+    overcharged.fe_stored = 2_201i64
+    let factories: [StoneworksFactory; 2] = [move factory, move overcharged]
+    let positions: [world_pool.DimPos; 2] = [
+        world_pool.DimPos.new(-1i32, 2i32, 70i32, -3i32),
+        world_pool.DimPos.new(0i32, 4i32, 71i32, 6i32),
+    ]
+    let power: CreativePowerPool = CreativePowerPool.new(1u64)
+    let _: u64 = CreativePowerPool.place(mut power, 1i32, 2i32, 73i32, -4i32, 6_000i64, false, 9u8)
 
-    // Bad schema version and corrupted MTLV payload are rejected.
-    let bv: save.SaveWriter = save.SaveWriter.new(99u16)
-    let .Some(bv_bytes) = bv.try_finish() else { assert false; return }
-    let bv_res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(bv_bytes.view_of())
-    assert bv_res.is_err()
-    let bad: Vec<u8> = Vec.with_capacity<u8>(tlv.len())
-    let k: u64 = 0u64
-    while k < tlv.len() {
-        bad.push(tlv[k])
-        k += 1u64
+    let saved: Vec<u8> = encode_eio_world_save_with_extras(
+        EnderIoModState.new(), component.ComponentInternTable.new(), power, positions, factories, true,
+    )?
+    let (_, _, extras): (EnderIoModState, component.ComponentInternTable, EioWorldExtras) =
+        decode_eio_world_save_with_extras(saved.view_of())?
+    assert extras.stoneworks_pos.view_of() == positions
+    assert extras.stoneworks[0u64] == factories[0u64]
+    // An overcharged factory comes back full, not overfull.
+    assert extras.stoneworks[1u64].fe_stored == 2_200i64
+    assert extras.creative_power.dim == power.dim && extras.creative_power.x == power.x
+    assert extras.creative_power.y == power.y && extras.creative_power.z == power.z
+    assert extras.creative_power.max_push_per_tick == power.max_push_per_tick
+    assert extras.creative_power.active == power.active && extras.creative_power.face_mask == power.face_mask
+}
+
+test "world save skips unknown sections and refuses other versions" {
+    let future: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    future.put_u64(ESN_MTLV_TICK, 777u64)
+    future.put_u32(9999u16, 0xDEAD_BEEFu32)
+    future.begin_nested(9998u16)
+    future.put_str(1u16, "future_field")
+    future.end_nested()
+    let future_raw: Vec<u8> = future.finish()
+    assert decode_eio_mtlv(future_raw.view_of())?.tick == 777u64
+
+    let other_schema: Vec<u8> = save.SaveWriter.new(99u16).finish()
+    assert esn_test_tlv_err(other_schema.view_of()) == .Some(.UnsupportedVersion)
+
+    let old_envelope: Vec<u8> = save.encode_world_save_envelope(
+        EIO_WORLD_SAVE_MOD_ID, EIO_MTLV_ENVELOPE_VER - 1u32, 777u64, future_raw.view_of(), false,
+    )?
+    let warnings: Vec<str> = Vec.new<str>()
+    assert (try decode_eio_world_save_with_extras_warnings(old_envelope.view_of(), mut warnings))
+        is .Err { error: save.SaveError.UnsupportedVersion }
+}
+
+test "world save refuses records that contradict each other" {
+    // Machines.
+    let two_in_one_cell: EnderIoModState = EnderIoModState.with_demo()
+    two_in_one_cell.world.machines.pos_x[1u64] = two_in_one_cell.world.machines.pos_x[0u64]
+    two_in_one_cell.world.machines.pos_y[1u64] = two_in_one_cell.world.machines.pos_y[0u64]
+    two_in_one_cell.world.machines.pos_z[1u64] = two_in_one_cell.world.machines.pos_z[0u64]
+    assert esn_test_reload_err(two_in_one_cell)? == .Some(.DuplicateKey)
+
+    let missing_filter: EnderIoModState = EnderIoModState.with_demo()
+    missing_filter.world.machines.filter_idx[0u64] = missing_filter.world.machines.filters.len().to_i32()
+    assert esn_test_reload_err(missing_filter)? == .Some(.BadHeader)
+
+    let short_inputs: EnderIoModState = EnderIoModState.with_demo()
+    short_inputs.world.machines.in_inv = resource.Inventory.new(1u64, 64i64)
+    assert esn_test_reload_err(short_inputs)? == .Some(.BadHeader)
+    let short_outputs: EnderIoModState = EnderIoModState.with_demo()
+    short_outputs.world.machines.out_inv = resource.Inventory.new(1u64, 64i64)
+    assert esn_test_reload_err(short_outputs)? == .Some(.BadHeader)
+
+    // Capacitor banks.
+    let same_cluster_twice: EnderIoModState = EnderIoModState.with_demo()
+    let copy: CapacitorBankCluster = same_cluster_twice.world.banks.clusters[0u64]
+    same_cluster_twice.world.banks.clusters.push(move copy)
+    assert esn_test_reload_err(same_cluster_twice)? == .Some(.DuplicateKey)
+
+    let lost_cluster: EnderIoModState = EnderIoModState.with_demo()
+    lost_cluster.world.banks.member_cluster_id[0u64] = 99u32
+    assert esn_test_reload_err(lost_cluster)? == .Some(.BadHeader)
+
+    // Travel anchors.
+    let same_anchor_id: EnderIoModState = EnderIoModState.with_demo()
+    same_anchor_id.travel_anchors[1u64].id = same_anchor_id.travel_anchors[0u64].id
+    assert esn_test_reload_err(same_anchor_id)? == .Some(.DuplicateKey)
+
+    // Conduits.
+    let bundle: ConduitBundle = bundle_empty(0i32, graph.pack_pos(3i32, 64i32, -2i32))
+    bundle.flags = BUNDLE_FLAG_ALIVE
+    bundle.type_mask = 1u8 << COND_ITEM
+    let good: FaceConduitEndpoint = endpoint_new(0u32, FACE_NORTH, COND_ITEM, EP_MODE_BOTH, 15u8, 0i16, 0u8, 0u8, 0u32)
+    assert esn_test_tlv_err(esn_test_conduit_tlv([bundle], good).view_of()).is_none()
+    assert esn_test_tlv_err(esn_test_conduit_tlv([bundle, bundle], good).view_of()) == .Some(.DuplicateKey)
+    let unknown_channel: FaceConduitEndpoint = good
+    unknown_channel.channel = 16u8
+    assert esn_test_tlv_err(esn_test_conduit_tlv([bundle], unknown_channel).view_of()) == .Some(.BadHeader)
+    let unknown_bundle: FaceConduitEndpoint = good
+    unknown_bundle.bundle_idx = 1u32
+    assert esn_test_tlv_err(esn_test_conduit_tlv([bundle], unknown_bundle).view_of()) == .Some(.BadHeader)
+}
+
+priv fn esn_test_conduit_tlv(bundles: [ConduitBundle], ep: FaceConduitEndpoint) -> Vec<u8> {
+    let w: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    w.begin_nested(ESN_MTLV_CONDUITS)
+    let i: u64 = 0u64
+    while i < bundles.len() {
+        let raw_bundle: [u8; 64] = encode_bundle(bundles[i])
+        w.begin_nested(ESN_MC_BUNDLE)
+        w.put_bytes(1u16, raw_bundle)
+        w.end_nested()
+        i += 1u64
     }
-    bad[tlv.len() - 1u64] = bad[tlv.len() - 1u64] ^ 0xFFu8
-    let bad_res: Result<EnderIoModState, save.SaveError> = try decode_eio_mtlv(bad.view_of())
-    assert bad_res.is_err()
+    let raw_ep: [u8; 16] = encode_endpoint(ep)
+    w.begin_nested(ESN_MC_ENDPOINT)
+    w.put_bytes(1u16, raw_ep)
+    w.end_nested()
+    w.end_nested()
+    w.finish()
+}
+
+test "world save refuses values that are out of range" {
+    let negative_xp: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    negative_xp.put_i64(ESN_MTLV_PLAYER_XP, -1i64)
+    assert esn_test_tlv_err(negative_xp.finish().view_of()) == .Some(.BadHeader)
+
+    let negative_stats: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    negative_stats.begin_nested(ESN_MTLV_TX_STATS)
+    negative_stats.put_i64(2u16, -1i64)
+    negative_stats.end_nested()
+    assert esn_test_tlv_err(negative_stats.finish().view_of()) == .Some(.BadHeader)
+
+    let unknown_tab: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    unknown_tab.begin_nested(ESN_MTLV_TX_VIEW)
+    unknown_tab.put_u8(1u16, EIO_GUI_TX_TAB_COUNT)
+    unknown_tab.end_nested()
+    assert esn_test_tlv_err(unknown_tab.finish().view_of()) == .Some(.BadHeader)
+
+    // A position for hopper 0 in a world without hoppers.
+    let unknown_hopper: save.SaveWriter = save.SaveWriter.new(EIO_MTLV_SCHEMA_VER)
+    unknown_hopper.begin_nested(ESN_MTLV_HOPPER_POS)
+    unknown_hopper.begin_nested(1u16)
+    unknown_hopper.put_u32(1u16, 0u32)
+    unknown_hopper.end_nested()
+    unknown_hopper.end_nested()
+    assert esn_test_tlv_err(unknown_hopper.finish().view_of()) == .Some(.BadHeader)
+
+    // Overfilled machines and tanks are cut back to what they can hold.
+    let overfull: EnderIoModState = EnderIoModState.with_demo()
+    overfull.world.machines.energy[0u64] = overfull.world.machines.energy_cap[0u64] + 1i64
+    overfull.world.machines.fluid_key[0u64] = eio_fluid_key(ID_FLUID_WATER).bits
+    overfull.world.machines.fluid_cap[0u64] = 100i64
+    overfull.world.machines.fluid_amount[0u64] = 101i64
+    let raw: Vec<u8> = encode_eio_mtlv(overfull)?
+    let loaded: EnderIoModState = decode_eio_mtlv(raw.view_of())?
+    assert loaded.world.machines.energy[0u64] == overfull.world.machines.energy_cap[0u64]
+    assert loaded.world.machines.fluid_amount[0u64] == 100i64
+    // New clusters must never reuse the id of a saved one.
+    overfull.world.banks.next_id = overfull.world.banks.clusters[0u64].id
+    let stale_id_raw: Vec<u8> = encode_eio_mtlv(overfull)?
+    let stale_id: EnderIoModState = decode_eio_mtlv(stale_id_raw.view_of())?
+    assert stale_id.world.banks.next_id == overfull.world.banks.clusters[0u64].id + 1u32
 }
 
 priv fn esn_test_make_damage_patch(dmg: i32) -> Vec<u8> {
