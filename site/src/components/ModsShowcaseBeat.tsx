@@ -3,32 +3,82 @@ import { Link } from "../lib/router";
 import { IconArrowRight } from "./Icons";
 import { LazyVideo } from "./LazyVideo";
 
-const OTHER_PORTS = [
+interface ModTile {
+  readonly id: string;
+  readonly label: string;
+  readonly license: string;
+  readonly pkg?: string;
+  readonly src: string;
+  readonly alt: string;
+  readonly videoSrc?: string;
+  readonly videoMp4Src?: string;
+}
+
+const MOD_TILES: readonly ModTile[] = [
   {
-    name: "JEI",
+    id: "laserio",
+    label: "LaserIO",
+    license: "MIT",
+    pkg: "laserio",
+    src: "/media/laserio-beams-loop-poster.webp",
+    videoSrc: "/media/laserio-beams-loop.webm",
+    videoMp4Src: "/media/laserio-beams-loop.mp4",
+    alt: "LaserIO open-cage 3D laser nodes and dual-core beams running standalone on vanilla Minecraft",
+  },
+  {
+    id: "jei",
+    label: "JEI",
+    license: "MIT",
     pkg: "jei",
-    license: "MIT",
-    desc: "40 keybinds, DAG recipe tree and BOM calculator (1x/16x/64x), bookmark groups, ^color search, and JUT2 cheat give.",
+    src: "/media/mod-jei-overlay.webp",
+    alt: "JEI item index overlay beside the survival inventory on standalone vanilla 1.21.1",
   },
   {
-    name: "Refined Storage 2",
-    pkg: "refinedstorage",
-    license: "MIT",
-    desc: "352/352 upstream blocks (368 total), 423 items, lossless 64-bit inventory hashes, and 6 keybinds.",
-  },
-  {
-    name: "Ender IO",
-    pkg: "enderio",
+    id: "enderio-smelter",
+    label: "Ender IO · Alloy Smelter",
     license: "CC0",
-    desc: "825/825 blocks (838 total), 939/939 real items (982 total), conduits, painted facades, and Modded Conduits.",
+    pkg: "enderio",
+    src: "/media/mod-enderio-smelter.webp",
+    alt: "Ender IO Alloy Smelter screen with energy bar and JEI overlay on standalone vanilla 1.21.1",
   },
   {
-    name: "Mekanism",
-    pkg: "mekanism",
-    license: "MIT",
-    desc: "Mekanism + Generators: 228/228 registered blocks, 414/414 items, 22 fluids, 67 chemicals, 2 entities, 10 keybinds, 11 vanilla worldgen features.",
+    id: "enderio-conduit",
+    label: "Ender IO · Energy Conduit",
+    license: "CC0",
+    src: "/media/mod-enderio-conduit.webp",
+    alt: "Ender IO Energy Conduit connecting two machines in world on standalone vanilla 1.21.1",
   },
-] as const;
+  {
+    id: "rs2-grid",
+    label: "Refined Storage 2 · Grid",
+    license: "MIT",
+    pkg: "refinedstorage",
+    src: "/media/mod-rs2-grid.webp",
+    alt: "Refined Storage 2 Grid screen with search input and stored items on standalone vanilla 1.21.1",
+  },
+  {
+    id: "rs2-blocks",
+    label: "Refined Storage 2 · Disk Drive",
+    license: "MIT",
+    src: "/media/mod-rs2-blocks.webp",
+    alt: "Refined Storage 2 Disk Drive and storage blocks placed in world on standalone vanilla 1.21.1",
+  },
+  {
+    id: "mekanism-heatgen",
+    label: "Mekanism · Heat Generator",
+    license: "MIT",
+    pkg: "mekanism",
+    src: "/media/mod-mekanism-heatgen.webp",
+    alt: "Mekanism Heat Generator screen outputting power on standalone vanilla 1.21.1",
+  },
+  {
+    id: "mekanism-windgen",
+    label: "Mekanism · Wind Generator",
+    license: "MIT",
+    src: "/media/mod-mekanism-windgen.webp",
+    alt: "Mekanism Wind Generator turbine rendered in world on standalone vanilla 1.21.1",
+  },
+];
 
 export function ModsShowcaseBeat() {
   const [videoMounted, setVideoMounted] = useState(false);
@@ -40,71 +90,54 @@ export function ModsShowcaseBeat() {
   return (
     <div className="stage-shell">
       <div className="home-media-grid-2" style={{ marginTop: 0 }}>
-        <figure className="home-media-fig">
-          <div className="stage-frame">
-            {videoMounted ? (
-              <LazyVideo
-                className="stage-media"
-                src="/media/laserio-beams-loop.webm"
-                mp4Src="/media/laserio-beams-loop.mp4"
-                poster="/media/laserio-beams-loop-poster.webp"
-                width={1280}
-                height={720}
-                active
-                ariaLabel="LaserIO open-cage 3D laser nodes and dual-core beams running on standalone vanilla Minecraft 26.1.2"
-              />
-            ) : (
-              <img
-                className="stage-media"
-                src="/media/laserio-beams-loop-poster.webp"
-                alt="LaserIO open-cage 3D laser nodes and dual-core beams"
-                width={1280}
-                height={720}
-                loading="lazy"
-                decoding="async"
-              />
-            )}
-          </div>
-          <figcaption>LaserIO 3D nodes and beams: 3/3 blocks, 20/20 items, inline LIOM1 metadata (MIT, unofficial port).</figcaption>
-        </figure>
-
-        <figure className="home-media-fig">
-          <div className="stage-frame">
-            <img
-              className="stage-media"
-              src="/media/standalone-laserio-gui.webp"
-              alt="LaserIO six-face node configuration screen rendered with Marrow native Minecraft UI"
-              width={1280}
-              height={720}
-              loading="lazy"
-              decoding="async"
-            />
-          </div>
-          <figcaption>Six-face card configuration UI and docked card holder.</figcaption>
-        </figure>
+        {MOD_TILES.map((tile) => (
+          <figure key={tile.id} className="home-media-fig">
+            <div className="stage-frame">
+              {tile.videoSrc && videoMounted ? (
+                <LazyVideo
+                  className="stage-media"
+                  src={tile.videoSrc}
+                  mp4Src={tile.videoMp4Src}
+                  poster={tile.src}
+                  width={1280}
+                  height={720}
+                  active
+                  ariaLabel={tile.alt}
+                />
+              ) : (
+                <img
+                  className="stage-media"
+                  src={tile.src}
+                  alt={tile.alt}
+                  width={1280}
+                  height={720}
+                  loading="lazy"
+                  decoding="async"
+                />
+              )}
+            </div>
+            <figcaption className="home-mod-cap">
+              <span className="home-mod-cap-title">{tile.label}</span>
+              <span className="home-mod-cap-meta">
+                <span>{tile.license}</span>
+                {tile.pkg && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <Link href={`/api/?pkg=${tile.pkg}`} className="text-link">
+                      <span>API</span>
+                      <IconArrowRight size={12} />
+                    </Link>
+                  </>
+                )}
+              </span>
+            </figcaption>
+          </figure>
+        ))}
       </div>
 
-      <ul className="home-mods-list" aria-label="Additional unofficial mod ports in progress">
-        {OTHER_PORTS.map((mod) => (
-          <li key={mod.pkg} className="home-mods-row">
-            <span className="home-mods-name">{mod.name}</span>
-            <span className="home-mods-desc">{mod.desc}</span>
-            <span className="home-mods-meta">
-              <span>{mod.license}</span>
-              <Link href={`/api/?pkg=${mod.pkg}`} className="text-link">
-                <span>API</span>
-                <IconArrowRight size={12} />
-              </Link>
-            </span>
-          </li>
-        ))}
-      </ul>
-
       <p className="hero-caption">
-        All five are unofficial Blood ports under permissive licenses (MIT, BSD, Apache-2.0, CC0,
-        Unlicense) with standalone LICENSE and THIRD_PARTY_NOTICES.md files. All five reach 100%
-        registered block and item catalog parity with unit tests; live end-to-end gameplay
-        verification is finishing.
+        Unofficial Blood ports under permissive licenses (MIT, CC0), running standalone on vanilla
+        1.21.1.
       </p>
     </div>
   );

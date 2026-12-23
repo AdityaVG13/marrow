@@ -131,3 +131,95 @@ export const VESSEL_PARITY_ROWS: VesselParityRow[] = [
   { machine: "Blade", spec: "RTX 3080 Ti Laptop", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
   { machine: "MacBook Air", spec: "Apple M4", vanillaFps: null, neoforgePerfFps: null, marrowVesselFps: null },
 ];
+
+export const M4_BENCH_META = {
+  machine: "MacBook Air (Apple M4)",
+  api: "OpenGL 4.1 (Metal)",
+  mcVersion: "1.21.1",
+  resolution: "1280x720",
+  renderDistance: 12,
+  java: "Java 21",
+  lwjgl: "3.3.3",
+  trials: 3,
+  warmupFrames: 120,
+  measuredFrames: 300,
+  commit: "1b71f437",
+} as const;
+
+export interface UnshadedBenchRow {
+  readonly id: string;
+  readonly label: string;
+  readonly medianFps: number;
+  readonly p1LowFps: number;
+  readonly rssPeakMb: number;
+  readonly draws?: number;
+  readonly deltaVsSodium?: string;
+  readonly deltaVsVanilla?: string;
+  readonly maeVsVanilla?: number;
+  readonly highlight?: boolean;
+}
+
+// Suite 2, settled, 3/3 idle-gated trials (commit 1b71f437).
+export const M4_UNSHADED_BENCH: readonly UnshadedBenchRow[] = [
+  {
+    id: "marrow-mdi",
+    label: "Marrow + Vessel MDI",
+    medianFps: 450.4,
+    p1LowFps: 114.0,
+    rssPeakMb: 4727,
+    draws: 47,
+    deltaVsSodium: "+75.6%",
+    deltaVsVanilla: "2.9x",
+    maeVsVanilla: 0.0206,
+    highlight: true,
+  },
+  {
+    id: "sodium-stack",
+    label: "Sodium stack",
+    medianFps: 256.5,
+    p1LowFps: 81.0,
+    rssPeakMb: 3417,
+    deltaVsVanilla: "+65.8%",
+  },
+  {
+    id: "vanilla",
+    label: "Vanilla",
+    medianFps: 154.7,
+    p1LowFps: 57.6,
+    rssPeakMb: 3645,
+  },
+];
+
+export interface ShadedBenchPair {
+  readonly id: string;
+  readonly pack: string;
+  readonly irisFps: number;
+  readonly irisP1: number;
+  readonly marrowFps: number;
+  readonly marrowP1: number;
+  readonly delta: string;
+  readonly maeVsIris?: number;
+}
+
+// Suite 1, cool chassis, 3/3 idle-gated trials (commit 1b71f437).
+export const M4_SHADED_BENCH: readonly ShadedBenchPair[] = [
+  {
+    id: "bsl",
+    pack: "BSL v10.1.1",
+    irisFps: 114.9,
+    irisP1: 53.5,
+    marrowFps: 58.9,
+    marrowP1: 38.5,
+    delta: "-48.7%",
+  },
+  {
+    id: "makeup",
+    pack: "MakeUp 9.6b",
+    irisFps: 140.3,
+    irisP1: 79.8,
+    marrowFps: 61.9,
+    marrowP1: 42.0,
+    delta: "-55.9%",
+    maeVsIris: 0.037,
+  },
+];

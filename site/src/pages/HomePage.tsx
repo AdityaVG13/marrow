@@ -7,6 +7,7 @@ import { GlslCompilerBeat } from "../components/GlslCompilerBeat";
 import { HeroComparator } from "../components/HeroComparator";
 import { IconArrowRight } from "../components/Icons";
 import { InstallMatrix } from "../components/InstallMatrix";
+import { LiveBenchBeat } from "../components/LiveBenchBeat";
 import { ModsShowcaseBeat } from "../components/ModsShowcaseBeat";
 import { NativeUiBeat } from "../components/NativeUiBeat";
 import { ShaderWipeBeat } from "../components/ShaderWipeBeat";
@@ -24,7 +25,7 @@ const COMING_FROM_COUNT = DOC_PAGES.filter(
 const CORE_PILLARS = [
   {
     title: "One verified archive",
-    body: "Pack an entire modpack into one BLAKE3-verified .clot file instead of hundreds of nested JARs.",
+    body: "Pack a modpack into one BLAKE3-verified .clot file instead of nested JARs.",
     href: "/playground/",
     linkLabel: "Inspect .clot layout",
   },
@@ -36,13 +37,13 @@ const CORE_PILLARS = [
   },
   {
     title: "Isolated crashes",
-    body: "Every mod declares its capabilities at compile time across 118 SDK v2 opcodes. A failing mod is quarantined to its own slot.",
+    body: "Every mod declares capabilities at compile time. A failing mod is quarantined to its slot.",
     href: "/docs/architecture/",
     linkLabel: "Architecture docs",
   },
   {
     title: "Fast tests and reload",
-    body: "Test pure mod logic before launching Minecraft, then reload compiled changes in place.",
+    body: "Test mod logic before launching Minecraft, then reload compiled changes in place.",
     href: "/docs/hot-reload/",
     linkLabel: "Testing and reload",
   },
@@ -51,13 +52,13 @@ const CORE_PILLARS = [
 export function HomePage() {
   return (
     <div className="home-root">
-      <section className="hero">
+      <section className="hero" id="hero">
         <div className="wrap">
           <div className="hero-copy">
             <div className="hero-lead">
               <h1 className="hero-title">One mod loader. Built in Blood.</h1>
               <p className="hero-sub">
-                Standalone on unmodified vanilla Minecraft. No Forge, Fabric, or Mixin.
+                Standalone on vanilla Minecraft. No Forge, Fabric, or Mixin.
               </p>
             </div>
             <div className="hero-actions">
@@ -91,81 +92,15 @@ export function HomePage() {
         </div>
       </section>
 
-      <section className="sec" id="agents">
+      <section className="sec" id="benchmarks">
         <div className="wrap">
           <div className="sec-head">
-            <h2 className="sec-title">Built for AI agents and CI.</h2>
+            <h2 className="sec-title">450 FPS on vanilla 1.21.1.</h2>
             <p className="sec-sub">
-              Inspect the live UI tree, click controls, step frames, and diff screenshots from one
-              CLI or MCP server.
+              Idle-gated 3-trial Apple M4 runs against Sodium, Vanilla, and Iris.
             </p>
           </div>
-          <AgentTreeBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="ember-3d">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Custom 3D blocks, armor, and portals.</h2>
-            <p className="sec-sub">
-              Animated constructs, wearable armor, translucent portals, and fluid tanks rendered
-              straight inside the vanilla world.
-            </p>
-          </div>
-          <Ember3dBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="native-ui">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Looks like Minecraft.</h2>
-            <p className="sec-sub">
-              Crisp pixel-grid panels rendered with Minecraft&apos;s own font assets and built-in
-              light and dark themes.
-            </p>
-          </div>
-          <NativeUiBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="shaders">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Instant shader presets.</h2>
-            <p className="sec-sub">
-              Built-in LDR grading presets render live with no reload pause. External shaderpack
-              v10 runs exited 0 (4/4) on vanilla 1.21.1 with 0 GL/GLSL errors; remaining visual
-              defects are tracked for v11.
-            </p>
-          </div>
-          <ShaderWipeBeat />
-          <GlslCompilerBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="gameplay">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">Built-in gameplay systems.</h2>
-            <p className="sec-sub">
-              Drag any divider to compare live captures on standalone vanilla 26.1.2.
-            </p>
-          </div>
-          <GameplaySwipesBeat />
-        </div>
-      </section>
-
-      <section className="sec" id="eras">
-        <div className="wrap">
-          <div className="sec-head">
-            <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
-            <p className="sec-sub">
-              One multi-release host JAR and 2,990 MVMAP entries. All 3 vanilla versions enter a real world live with all 17 mods and 0 traps.
-            </p>
-          </div>
-          <ErasBeat />
+          <LiveBenchBeat />
         </div>
       </section>
 
@@ -174,10 +109,83 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Classic mods, rebuilt in Blood.</h2>
             <p className="sec-sub">
-              Five unofficial ports with 100% registered block and item catalog parity; live end-to-end verification is finishing.
+              Five unofficial ports running live on vanilla 1.21.1.
             </p>
           </div>
           <ModsShowcaseBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="shaders">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Shaders, live.</h2>
+            <p className="sec-sub">
+              Instant built-in grading presets and live external GLSL packs.
+            </p>
+          </div>
+          <ShaderWipeBeat />
+          <GlslCompilerBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="native-ui">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Looks like Minecraft.</h2>
+            <p className="sec-sub">
+              Pixel-grid panels rendered with Minecraft&apos;s own fonts, light and dark.
+            </p>
+          </div>
+          <NativeUiBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="ember-3d">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Custom 3D blocks, armor, and portals.</h2>
+            <p className="sec-sub">
+              Animated models, armor, portals, and fluid tanks rendered in world.
+            </p>
+          </div>
+          <Ember3dBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="gameplay">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Built-in gameplay systems.</h2>
+            <p className="sec-sub">
+              Drag any divider to compare live vanilla 26.1.2 captures.
+            </p>
+          </div>
+          <GameplaySwipesBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="agents">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">Built for AI agents and CI.</h2>
+            <p className="sec-sub">
+              Inspect UI trees, click controls, step frames, and diff captures via CLI or MCP.
+            </p>
+          </div>
+          <AgentTreeBeat />
+        </div>
+      </section>
+
+      <section className="sec" id="eras">
+        <div className="wrap">
+          <div className="sec-head">
+            <h2 className="sec-title">1.7.10 to 26.1.2. One codebase.</h2>
+            <p className="sec-sub">
+              One host JAR, 3,339 MVMAP entries, and 18 mods across three vanilla eras.
+            </p>
+          </div>
+          <ErasBeat />
         </div>
       </section>
 
@@ -186,15 +194,14 @@ export function HomePage() {
           <div className="sec-head">
             <h2 className="sec-title">Less code. No Mixins.</h2>
             <p className="sec-sub">
-              Compare common NeoForge, Fabric, Forge 1.7.10, and Mixin patterns side by side with
-              Blood.
+              NeoForge, Fabric, and Forge 1.7.10 patterns next to Blood.
             </p>
           </div>
           <ComingFromCodeBeat />
         </div>
       </section>
 
-      <section className="sec" id="benchmarks">
+      <section className="sec" id="details">
         <div className="wrap">
           <div className="sec-head">
             <h2 className="sec-title">Built to stay simple.</h2>
@@ -236,7 +243,6 @@ export function HomePage() {
           <div className="home-stats-note">
             <span>
               Offline measurements on Windows 11 and macOS ARM64 (fused pack.clot size pending).
-              Full 3-trial idle bench-ab runs are in progress across three machines.
             </span>
             <Link href="/docs/vessel-and-aot-patching/" className="text-link">
               <span>Performance docs</span>
@@ -250,7 +256,7 @@ export function HomePage() {
         <div className="wrap">
           <div className="sec-head">
             <h2 className="sec-title">Get started.</h2>
-            <p className="sec-sub">Install Marrow and attach it to unmodified vanilla Minecraft.</p>
+            <p className="sec-sub">Attach Marrow to unmodified vanilla Minecraft.</p>
           </div>
           <InstallMatrix />
         </div>

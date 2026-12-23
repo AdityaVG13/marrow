@@ -4,11 +4,27 @@ import { useStore, type StageMode } from "../lib/store";
 import { LazyVideo } from "./LazyVideo";
 import { SplitCompare, type SplitLayer, type SplitMedia } from "./SplitCompare";
 
-type ShaderMode = "compare" | "drawer";
+type ShaderMode = "compare" | "drawer" | "makeup";
+
+const SHADER_MODES: readonly { id: ShaderMode; label: string }[] = [
+  { id: "compare", label: "Compare" },
+  { id: "drawer", label: "Drawer" },
+  { id: "makeup", label: "MakeUp (live)" },
+];
 
 const VANILLA_PANE: SplitMedia = {
   src: VANILLA_LOOK.src,
   alt: "Vanilla Minecraft 26.1.2 sunset courtyard",
+};
+
+const MAKEUP_IRIS_PANE: SplitMedia = {
+  src: "/media/shader-makeup-iris.webp",
+  alt: "MakeUp-UltraFast 9.6b on Iris and Sodium in Minecraft 1.21.1",
+};
+
+const MAKEUP_MARROW_PANE: SplitMedia = {
+  src: "/media/shader-makeup-marrow.webp",
+  alt: "MakeUp-UltraFast 9.6b on standalone Marrow and Bloodstream in Minecraft 1.21.1",
 };
 
 const DRAWER_VIDEO_SRC = "/media/bloodstream-drawer-loop.webm";
@@ -53,13 +69,19 @@ export function ShaderWipeBeat() {
   );
 
   const isCompare = mode === "compare";
+  const isDrawer = mode === "drawer";
+  const isMakeup = mode === "makeup";
   const right = LOOK_BY_ID[compareLook] ?? COMPARE_LOOKS[0];
 
-  const onModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
-    if (e.key === "ArrowRight" || e.key === "ArrowLeft" || e.key === "Home" || e.key === "End") {
+  const onModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx: number | null = null;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % SHADER_MODES.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + SHADER_MODES.length) % SHADER_MODES.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = SHADER_MODES.length - 1;
+    if (nextIdx !== null) {
       e.preventDefault();
-      const nextIdx = e.key === "Home" ? 0 : e.key === "End" ? 1 : isCompare ? 1 : 0;
-      setMode(nextIdx === 0 ? "compare" : "drawer");
+      setMode(SHADER_MODES[nextIdx].id);
       tabRefs.current[nextIdx]?.focus();
     }
   };
@@ -68,40 +90,29 @@ export function ShaderWipeBeat() {
     <div ref={rootRef} className="stage-shell">
       <div className="stage-bar shader-bar">
         <div className="tabs" role="tablist" aria-label="Bloodstream preview mode">
-          <button
-            ref={(el) => {
-              tabRefs.current[0] = el;
-            }}
-            id={`${uid}-tab-compare`}
-            type="button"
-            role="tab"
-            className="tab"
-            tabIndex={isCompare ? 0 : -1}
-            aria-selected={isCompare}
-            aria-controls={`${uid}-panel-compare`}
-            data-active={isCompare}
-            onClick={() => setMode("compare")}
-            onKeyDown={onModeKeyDown}
-          >
-            Compare
-          </button>
-          <button
-            ref={(el) => {
-              tabRefs.current[1] = el;
-            }}
-            id={`${uid}-tab-drawer`}
-            type="button"
-            role="tab"
-            className="tab"
-            tabIndex={!isCompare ? 0 : -1}
-            aria-selected={!isCompare}
-            aria-controls={`${uid}-panel-drawer`}
-            data-active={!isCompare}
-            onClick={() => setMode("drawer")}
-            onKeyDown={onModeKeyDown}
-          >
-            Drawer
-          </button>
+          {SHADER_MODES.map((item, idx) => {
+            const active = mode === item.id;
+            return (
+              <button
+                key={item.id}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                id={`${uid}-tab-${item.id}`}
+                type="button"
+                role="tab"
+                className="tab"
+                tabIndex={active ? 0 : -1}
+                aria-selected={active}
+                aria-controls={`${uid}-panel-${item.id}`}
+                data-active={active}
+                onClick={() => setMode(item.id)}
+                onKeyDown={(e) => onModeKeyDown(e, idx)}
+              >
+                {item.label}
+              </button>
+            );
+          })}
         </div>
 
         <div
@@ -150,8 +161,8 @@ export function ShaderWipeBeat() {
             id={`${uid}-panel-drawer`}
             role="tabpanel"
             aria-labelledby={`${uid}-tab-drawer`}
-            className={`media-layer ${isCompare ? "is-hidden" : ""}`}
-            aria-hidden={isCompare || undefined}
+            className={`media-layer ${isDrawer ? "" : "is-hidden"}`}
+            aria-hidden={!isDrawer || undefined}
           >
             {drawerMounted ? (
               <LazyVideo
@@ -161,8 +172,8 @@ export function ShaderWipeBeat() {
                 poster={DRAWER_POSTER_SRC}
                 width={1280}
                 height={720}
-                eager={!isCompare}
-                active={!isCompare}
+                eager={isDrawer}
+                active={isDrawer}
                 ariaLabel={DRAWER_ALT}
               />
             ) : (
@@ -177,15 +188,35 @@ export function ShaderWipeBeat() {
               />
             )}
           </div>
+
+          <div
+            id={`${uid}-panel-makeup`}
+            role="tabpanel"
+            aria-labelledby={`${uid}-tab-makeup`}
+            className={`media-layer ${isMakeup ? "" : "is-hidden"}`}
+            aria-hidden={!isMakeup || undefined}
+          >
+            <SplitCompare
+              active={isMakeup}
+              left={MAKEUP_IRIS_PANE}
+              right={MAKEUP_MARROW_PANE}
+              leftLabel="Iris + Sodium"
+              rightLabel="Marrow + Bloodstream"
+              ariaLabel="Compare MakeUp-UltraFast 9.6b on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
+            />
+          </div>
         </div>
       </div>
 
       <div className="hero-caption-stack">
         <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
-          Instant-swap 28-float UBO color-grading presets on standalone vanilla Minecraft 26.1.2. Drag the divider or use arrow keys.
+          Instant 28-float UBO presets on vanilla 26.1.2. Drag the divider.
         </p>
-        <p className={`hero-caption ${!isCompare ? "" : "is-hidden"}`} aria-hidden={isCompare || undefined}>
-          Press B in-game to open the Bloodstream drawer and cycle Off plus 30 built-in grading presets on standalone vanilla 26.1.2.
+        <p className={`hero-caption ${isDrawer ? "" : "is-hidden"}`} aria-hidden={!isDrawer || undefined}>
+          Press B in-game for Off plus 30 built-in presets.
+        </p>
+        <p className={`hero-caption ${isMakeup ? "" : "is-hidden"}`} aria-hidden={!isMakeup || undefined}>
+          Live MakeUp-UltraFast 9.6b on vanilla 1.21.1: Iris + Sodium vs Marrow.
         </p>
       </div>
     </div>

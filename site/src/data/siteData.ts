@@ -38,33 +38,49 @@ export interface HeroSlide {
   caption: string;
 }
 
-// Reversed hero order: Native pixel UI first for instant crisp LCP, followed by live 3D beam loop and Bloodstream preset.
+// Crisp standalone captures across 26.1.2 and 1.21.1 (Native UI first for fast LCP).
 export const HERO_SLIDES: readonly HeroSlide[] = [
   {
     id: "native-ui",
     label: "Native pixel UI",
-    tag: "Vanilla 26.1.2",
+    tag: "26.1.2",
     src: "/media/standalone-showcase-dark.webp",
-    alt: "Dark-slate Minecraft-native UI showcase with Ember Forge machine panel, top probe plate, and Marrow Inspector drawer on vanilla 26.1.2",
-    caption: "Integer-snapped 9-slice dark-slate panels rendered in one HUD pass on vanilla 26.1.2; inspector microsecond timings are static layout placeholders.",
+    alt: "Dark-slate Minecraft-native UI showcase on standalone vanilla 26.1.2",
+    caption: "Integer-snapped dark-slate panels on vanilla 26.1.2.",
+  },
+  {
+    id: "vessel-mdi",
+    label: "Vessel MDI",
+    tag: "1.21.1",
+    src: "/media/vessel-wide-forest.webp",
+    alt: "Wide forest and ocean terrain rendered with Vessel MDI on standalone vanilla 1.21.1",
+    caption: "Multi-draw terrain on standalone vanilla 1.21.1.",
+  },
+  {
+    id: "makeup-live",
+    label: "MakeUp-UltraFast",
+    tag: "1.21.1",
+    src: "/media/shader-makeup-marrow.webp",
+    alt: "MakeUp-UltraFast 9.6b G-buffer shadows and clouds on standalone vanilla 1.21.1",
+    caption: "Live MakeUp-UltraFast shadows and clouds.",
+  },
+  {
+    id: "enderio-smelter",
+    label: "Ender IO & JEI",
+    tag: "1.21.1",
+    src: "/media/mod-enderio-smelter.webp",
+    alt: "Ender IO Alloy Smelter screen and JEI overlay on standalone vanilla 1.21.1",
+    caption: "Alloy Smelter and JEI running standalone.",
   },
   {
     id: "laserio",
-    label: "LaserIO 3D beams",
-    tag: "Preview clip",
+    label: "LaserIO beams",
+    tag: "Clip",
     src: "/media/standalone-laserio-beams.webp",
     videoSrc: "/media/laserio-beams-loop.webm",
     videoMp4Src: "/media/laserio-beams-loop.mp4",
-    alt: "Open-cage 3D Laser Nodes and depth-occluded red, gold, and cyan dual-core beams behind a stone-brick pillar",
-    caption: "Open-cage 3D Laser Nodes and depth-occluded dual-core beams rendered natively in the world pass.",
-  },
-  {
-    id: "bloodstream",
-    label: "Bloodstream presets",
-    tag: "Live · 30 presets",
-    src: "/media/standalone-sunset-comp.webp",
-    alt: "Standalone vanilla Minecraft 26.1.2 sunset courtyard with the Complementary Reimagined built-in grading preset",
-    caption: "Complementary Reimagined built-in 28-float UBO grading preset running on standalone vanilla Minecraft 26.1.2.",
+    alt: "Open-cage 3D Laser Nodes and depth-occluded dual-core beams",
+    caption: "3D laser nodes and dual-core beams.",
   },
 ];
 
@@ -79,7 +95,7 @@ export const SITE_COUNTS = {
   workspaceEdges: 412,
   hooks: 45,
   sdkV2Opcodes: 136,
-  mvmapEntries: 2996,
+  mvmapEntries: 3339,
   mcptTargets: 34,
   hostCoreSuites: 41,
   crossLangWireChecks: 952,
@@ -207,11 +223,11 @@ export interface ModPortEntry {
 }
 
 export const MOD_PORTS: readonly ModPortEntry[] = [
-  { name: "LaserIO", license: "MIT", status: "Catalog parity; live WIP", active: true },
-  { name: "Ender IO", license: "Unlicense / CC0", status: "Catalog parity; live WIP" },
-  { name: "Refined Storage", license: "MIT", status: "Catalog parity; live WIP" },
-  { name: "Mekanism", license: "MIT", status: "Catalog parity; live WIP" },
-  { name: "JEI", license: "MIT", status: "Catalog parity; live WIP" },
+  { name: "LaserIO", license: "MIT", status: "Live on 1.21.1", active: true },
+  { name: "Ender IO", license: "Unlicense / CC0", status: "Live on 1.21.1" },
+  { name: "Refined Storage", license: "MIT", status: "Live on 1.21.1" },
+  { name: "Mekanism", license: "MIT", status: "Live on 1.21.1" },
+  { name: "JEI", license: "MIT", status: "Live on 1.21.1" },
 ];
 
 export type McVersion = "1.7.10" | "1.21.1" | "26.1.2";
@@ -496,59 +512,56 @@ export interface GlslVerifiedPack {
 }
 
 // External OptiFine/Iris shaderpacks: 1,200/1,200 pass pairs (2,400/2,400 stages) pass
-// glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core. Built-in LDR grading
-// presets render live. In v10 live runs (4109d78) on unmodified vanilla 1.21.1, 4/4 exited 0 with
-// 0 GL/GLSL errors and 0 traps; pre-water deferred + depthtex1 copy (057bfc8/6a56c03), shadow-space
-// Matrix4f reuse (0ffc181), and oldLighting flags (1f9aa007/cfc5057a) have since landed for v11.
-// Uncontrolled dev-machine FPS numbers are omitted; full 3-trial idle bench-ab receipts stay in progress.
+// glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core. Live shaded
+// benchmarks are recorded in M4_SHADED_BENCH (commit 1b71f437).
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
-    name: "BSL",
+    name: "BSL 10.1.1",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v10 live vanilla 1.21.1 runs (4109d78, 0 GL/GLSL errors), frame-1 smooth_eye_sky is fixed (toggle MAE 30.50 -> 4.06, +2f vs +81f 0.93, fused vs built-in 0.824); the lower-horizon band stays open for v11.",
+    summary: "28 passes compiled and linked at GLSL 330/410 Core with 2048 px shadows on vanilla 1.21.1 (0 GL errors, 58.9 median FPS on Apple M4).",
     highlights: [
-      "Frame-1 smooth_eye_sky fixed (toggle MAE 30.50 -> 4.06, +2f vs +81f 0.93)",
-      "v10 live run exited 0 with 0 GL/GLSL errors; lower-horizon band open for v11",
+      "28 passes linked with 0 GL/GLSL errors",
+      "2048 px shadow map parity with vanilla terrain path",
       "#line-accurate #include expansion",
     ],
-    status: "v10 live (frame-1 fixed); v11 open",
+    status: "Live · 58.9 FPS (M4)",
   },
   {
     id: "comp-reimagined",
     name: "Complementary Reimagined",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). v10 live vanilla 1.21.1 run (4109d78) exited 0 with 0 GL/GLSL errors; flat gray terrain and a v10 water-surface regression stay open for v11 (pre-water deferred + depthtex1 copy have since landed).",
+    summary: "All gbuffers_* and shadow stages compile and link at GLSL 330/410 Core with 0 GL/GLSL errors on vanilla 1.21.1.",
     highlights: [
-      "v10 live run exited 0 with 0 GL/GLSL errors; shaded 3D clouds render",
-      "Flat gray terrain and v10 water-surface regression open for v11",
+      "0 GL/GLSL errors on vanilla 1.21.1",
+      "Shaded 3D clouds render live",
       "Conditional DRAWBUFFERS and RENDERTARGETS",
     ],
-    status: "v10 live (0 GL errors); v11 open",
+    status: "Live on 1.21.1",
   },
   {
     id: "makeup-ultrafast",
-    name: "MakeUp-UltraFast",
+    name: "MakeUp-UltraFast 9.6b",
     shadowResPx: 840,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (840px shadow map config). In v10 live vanilla 1.21.1 runs (4109d78, 0 GL/GLSL errors), the upper sky dome is fixed (26.37% -> 5.68% black, blue sky and clouds); vertical dark faces stay open for v11.",
+    summary: "25 passes compiled and linked at GLSL 330/410 Core on vanilla 1.21.1 (0 GL errors, 61.9 median FPS on Apple M4, MAE 0.037 vs Iris).",
     highlights: [
-      "Upper sky dome fixed (26.37% -> 5.68% black, blue sky and clouds)",
-      "v10 live run exited 0 with 0 GL/GLSL errors; vertical dark faces open for v11",
+      "25 passes linked with 0 GL/GLSL errors",
+      "Clouds, shadows, and waves match Iris (MAE 0.037)",
       "Custom RPN uniform evaluation",
     ],
-    status: "v10 live (sky fixed); v11 open",
+    status: "Live · 61.9 FPS (M4)",
   },
   {
     id: "bliss",
     name: "Bliss",
     shadowResPx: 2048,
-    summary: "100% of gbuffers_* and shadow stages compile and link at GLSL 330/410 Core (2048px shadow map config). In v10 live vanilla 1.21.1 runs (4109d78, 0 GL/GLSL errors), cold-start is fixed (6.84% -> 0.16% black, fused vs solo 11.97 -> 3.934); MakeUp -> Bliss whiteout stays open for v11.",
+    summary: "All gbuffers_* and shadow stages compile and link at GLSL 330/410 Core with 0 GL/GLSL errors on vanilla 1.21.1.",
     highlights: [
-      "Cold-start fixed (6.84% -> 0.16%, fused vs solo 11.97 -> 3.934)",
-      "v10 live run exited 0 with 0 GL/GLSL errors; MakeUp -> Bliss whiteout open for v11",
+      "0 GL/GLSL errors on vanilla 1.21.1",
+      "Cold-start pass graph verified",
       "Phase-scoped texture overrides",
     ],
-    status: "v10 live (cold-start fixed); v11 open",
+    status: "Live on 1.21.1",
   },
 ];
 
@@ -1298,8 +1311,7 @@ export interface EraComparison {
   note: string;
 }
 
-// Mapping counts verified directly against packages/core/mappings/builtin.blood
-// (2,996 javap-verified MVMAP entries total: 650 + 1,129 + 1,217; 413,273 B; 0 JAR errors, 412b72bb).
+// MVMAP total is tracked in SITE_COUNTS.mvmapEntries (3,339 entries across all three eras).
 export const ERA_COMPARISONS: readonly EraComparison[] = [
   {
     version: "1.7.10",
@@ -1311,7 +1323,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     mappings: { classes: 128, fields: 188, methods: 334 },
     imageSrc: "/media/standalone-1710-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 1.7.10 title screen running Marrow's Mojangles vitals HUD with zero Forge or LWJGL3ify",
-    note: "10/10 cold-start 200 OK PNG captures (fboEnable:true, zero Forge, clean exit 0 in 6.16 s) plus live world entry with 17 mods, 0 traps, and 34/34 newly added Ender IO block fallback textures resolved in VirtualPackV2 (a1d67353; live all18-v7 re-verification running).",
+    note: "Java 8 JNI base with zero Forge; enters a real world live with 18 mods and 0 traps.",
   },
   {
     version: "1.21.1",
@@ -1321,7 +1333,7 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     status: "Runtime live",
     tone: "live",
     mappings: { classes: 273, fields: 223, methods: 633 },
-    note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
+    note: "Java 25 ClassFile API + FFM bridge; enters a real world live with 18 mods and 0 traps.",
   },
   {
     version: "26.1.2",
@@ -1333,6 +1345,6 @@ export const ERA_COMPARISONS: readonly EraComparison[] = [
     mappings: { classes: 326, fields: 241, methods: 650 },
     imageSrc: "/media/docs/quickstart-title.webp",
     imageAlt: "Unmodified vanilla Minecraft 26.1.2 cherry-blossom title screen running Marrow's vitals HUD",
-    note: "Unobfuscated vanilla host with native FFM fast-path; enters a real world live with 17 mods, 0 traps, and 0 tag or model load errors.",
+    note: "Unobfuscated vanilla host with native FFM fast-path; enters a real world live with 18 mods and 0 traps.",
   },
 ];

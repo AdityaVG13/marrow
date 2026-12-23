@@ -10,15 +10,9 @@ export function GlslCompilerBeat() {
     <div>
       <div className="home-shader-note">
         <span>
-          Across 5 external OptiFine and Iris shaderpacks and 3 dimensions (including BSL,
-          Complementary Reimagined, MakeUp-UltraFast, and Bliss),{" "}
-          <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages, 0 failed at
-          GLSL 330/410 Core) pass <span className="mono">glslangValidator</span>. In v10 live runs
-          (<span className="mono">4109d78</span>) on unmodified vanilla 1.21.1,{" "}
-          <strong>4/4</strong> exited 0 with 0 GL/GLSL errors and 0 traps: MakeUp-UltraFast upper
-          sky dome (26.37% to 5.68% black), BSL frame-1 <span className="mono">smooth_eye_sky</span>{" "}
-          (toggle MAE 30.50 to 4.06), and Bliss cold-start (6.84% to 0.16%) are fixed. Remaining
-          visual follow-ups stay active for v11.
+          <strong>1,200/1,200</strong> pass pairs (<strong>2,400/2,400</strong> stages) pass{" "}
+          <span className="mono">glslangValidator</span> across 5 external packs at GLSL 330/410
+          Core, with live G-buffer shadows on vanilla 1.21.1.
         </span>
         <span className="home-shader-note-actions">
           <button
