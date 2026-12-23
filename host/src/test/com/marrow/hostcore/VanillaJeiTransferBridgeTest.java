@@ -4695,6 +4695,8 @@ public final class VanillaJeiTransferBridgeTest {
             "clean custom_data accepted");
         check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"neoforge:x\":1}}}", false) == null,
             "loader key inside custom_data rejected");
+        check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"list\":[{\"fabric:x\":1}]}}}", true) == null,
+            "fabric key inside the first element of a list rejected");
         check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"fabric:x\":1}}}", true) == null,
             "fabric key inside custom_data rejected");
         check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"x\":null}}}", true) == null,
@@ -4886,7 +4888,8 @@ public final class VanillaJeiTransferBridgeTest {
         assertRejected("data/enderio/recipes/darksteel_upgrade.json", "{\"type\":\"enderio:dark_steel_upgrade\"}", HostAbi.MC_1_21_1, "dark_steel_upgrade");
 
         // Blocked output and ingredient namespaces + air.
-        String[] blockedIds = new String[] { "neoforge:ingot", "forge:ingot", "curios:ring", "fabric:gear", "minecraft:air", "air" };
+        String[] blockedIds = new String[] { "neoforge:ingot", "forge:ingot", "curios:ring", "fabric:gear", "minecraft:air", "air",
+            "Mekanism:ingot", "mek anism:ingot", "mekanism{:ingot", ":ingot", "mekanism:", "a:b:c" };
         for (int i = 0; i < blockedIds.length; i++) {
             String bid = blockedIds[i];
             assertHelperShapedRejected("{\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"" + bid + "\"}}", HostAbi.MC_1_21_1, "blocked result " + bid);

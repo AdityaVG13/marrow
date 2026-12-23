@@ -1027,7 +1027,7 @@ public final class HostWorldActionsTest {
         testDropItemsMetadataAndFailClosed();
         testDropItemsProxyItemDefAndRegistry();
         testDropItemsRetryQueueAndOverflow();
-        testDropItemsAuditFixes();
+        testDropItemsRequeueOnlyWhatDidNotSpawn();
         testDropItemsQueueCapacityAndHardening();
         testDropItemsPoisonedMetaFilter();
         testDropItemsCanonicalXxh64Hashes();
@@ -1525,7 +1525,7 @@ public final class HostWorldActionsTest {
         checkEq(0, act.pendingDropCount(), "cleared");
     }
 
-    private static void testDropItemsAuditFixes() throws Exception {
+    private static void testDropItemsRequeueOnlyWhatDidNotSpawn() throws Exception {
         SymbolTable sym21 = buildSym21(true, true, true, true);
         StubModItem stone = new StubModItem("minecraft:stone", 64);
         StubModItem dirt = new StubModItem("minecraft:dirt", 64);

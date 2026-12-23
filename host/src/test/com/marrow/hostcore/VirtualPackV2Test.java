@@ -59,9 +59,9 @@ public final class VirtualPackV2Test {
             testLegacy17FluidPrecedenceAndSoundCycleAndDomainParsing();
             testServerDataRecipeAdvancementLootDeferral();
             testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
-            testAuditV22RegressionsAndAdditions();
-            testAuditV29ModelCyclesAndEscapedSkull();
-            testAuditV36PaintedBlockMountedCycle();
+            testModelOverridesParentsAndOpaqueServerData();
+            testModelCyclesAndEscapedSkull();
+            testPaintedBlockMountedCycle();
             testProxyBlockNoOcclusion();
             testEnchantmentSynthesisAndExplicitAllowlist();
             testWorldgenFeatureValidationAndTags();
@@ -4347,7 +4347,7 @@ public final class VirtualPackV2Test {
         }
     }
 
-    private static void testAuditV22RegressionsAndAdditions() throws Exception {
+    private static void testModelOverridesParentsAndOpaqueServerData() throws Exception {
         // --- 1. Overrides terminal resolution & no_data cycle/self-parent checks ---
         String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
         String validD = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/d\"}}";
@@ -4806,7 +4806,7 @@ public final class VirtualPackV2Test {
     public static class TestHit {}
     public static class TestResult {}
 
-    private static void testAuditV29ModelCyclesAndEscapedSkull() {
+    private static void testModelCyclesAndEscapedSkull() {
         String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
 
         // 1. painted_block with non-vanilla reference falls through to no_data; reject reciprocal cycle.
@@ -5012,7 +5012,7 @@ public final class VirtualPackV2Test {
             "getRaw preserves original escaped template_skull bytes");
     }
 
-    private static void testAuditV36PaintedBlockMountedCycle() {
+    private static void testPaintedBlockMountedCycle() {
         String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
         String stone = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/b\"}";
         String b = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:stone\"}";

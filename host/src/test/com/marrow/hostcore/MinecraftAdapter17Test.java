@@ -181,13 +181,13 @@ public final class MinecraftAdapter17Test {
             testWorldEventGate(tmpRoot);
             testMrcpV2Recipes(tmpRoot);
             testTexturesAndCameraOverrideAndCommands(tmpRoot);
-            testV13JeiTransferUtilityAndVesselUnload(tmpRoot);
-            testV15CloudsF1LatchAndHideGuiRetry(tmpRoot);
-            testV20JeiDefaultsSenderDeferralAndServerRef(tmpRoot);
-            testV29VesselReadersRenderDistAndCleanup(tmpRoot);
-            testV46CommandExecAndEffectSync(tmpRoot);
-            testV60FogSkyEffectsAndBlockInteractDefId(tmpRoot);
-            testV79CommandVetoCombatPayloadsUseOnAndPotionBounds(tmpRoot);
+            testJeiTransferUtilityAndVesselUnload(tmpRoot);
+            testCloudsF1LatchAndHideGuiRetry(tmpRoot);
+            testJeiDefaultsSenderDeferralAndServerRef(tmpRoot);
+            testVesselReadersRenderDistAndCleanup(tmpRoot);
+            testCommandExecAndEffectSync(tmpRoot);
+            testFogSkyEffectsAndBlockInteractDefId(tmpRoot);
+            testCommandVetoCombatPayloadsUseOnAndPotionBounds(tmpRoot);
             testVesselWireupHeldMetaMmdl2AndCommittedBreak(tmpRoot);
             testHostWorldActionsRoutingAndKeybinds17(tmpRoot);
             testVanillaAtlasIconBinding17(tmpRoot);
@@ -2127,7 +2127,7 @@ public final class MinecraftAdapter17Test {
         public byte[] func_149558_e() { return data; }
     }
 
-    private static void testV13JeiTransferUtilityAndVesselUnload(Path tmp) throws Exception {
+    private static void testJeiTransferUtilityAndVesselUnload(Path tmp) throws Exception {
         VesselSuite suite = VesselSuite.getInstance();
         suite.resetForTest();
         String cIt = V13Item17.class.getName().replace('.', '/');
@@ -2322,7 +2322,7 @@ public final class MinecraftAdapter17Test {
         public int displayHeight = 480;
     }
 
-    private static void testV15CloudsF1LatchAndHideGuiRetry(Path tmpRoot) throws Exception {
+    private static void testCloudsF1LatchAndHideGuiRetry(Path tmpRoot) throws Exception {
         // 1. Corrupt registry_remap.msav: handleWorldLoad stops reconciliation and does not overwrite file.
         Path corruptWorld = tmpRoot.resolve("v15-corrupt");
         Path remap = corruptWorld.resolve("data").resolve("marrow").resolve(WorldIdMap17.REMAP_FILE_NAME);
@@ -2456,7 +2456,7 @@ public final class MinecraftAdapter17Test {
         }
     }
 
-    private static void testV20JeiDefaultsSenderDeferralAndServerRef(Path tmp) throws Exception {
+    private static void testJeiDefaultsSenderDeferralAndServerRef(Path tmp) throws Exception {
         VesselSuite suite = VesselSuite.getInstance();
         suite.resetForTest();
         FakeCraftingManager.reset();
@@ -2707,7 +2707,7 @@ public final class MinecraftAdapter17Test {
         public V29Settings17 u = new V29Settings17();
     }
 
-    private static void testV29VesselReadersRenderDistAndCleanup(Path tmp) throws Exception {
+    private static void testVesselReadersRenderDistAndCleanup(Path tmp) throws Exception {
         VesselSuite suite = VesselSuite.getInstance();
         suite.resetForTest();
         String cMc = V29Mc17.class.getName().replace('.', '/');
@@ -2956,7 +2956,7 @@ public final class MinecraftAdapter17Test {
         return p;
     }
 
-    private static void testV46CommandExecAndEffectSync(Path tmpRoot) throws Exception {
+    private static void testCommandExecAndEffectSync(Path tmpRoot) throws Exception {
         // 1. Unbound mappings: CMD_EFFECT_SYNC is handled (returns true, no CMD_SERVER_UNHANDLED).
         MockBackend bEmpty = new MockBackend();
         HostCoreRuntime rtEmpty = new HostCoreRuntime(bEmpty, tmpRoot.resolve("v46-17-empty"), HostAbi.MC_1_7_10, true, false, false);
@@ -3168,7 +3168,7 @@ public final class MinecraftAdapter17Test {
         return raw;
     }
 
-    private static void testV60FogSkyEffectsAndBlockInteractDefId(Path tmpRoot) throws Exception {
+    private static void testFogSkyEffectsAndBlockInteractDefId(Path tmpRoot) throws Exception {
         ProxyEntityFactory.resetForTest();
         for (int i = 24; i < 32; i++) { V60Potion17.potionTypes[i] = null; }
         try {
@@ -3352,7 +3352,7 @@ public final class MinecraftAdapter17Test {
         public V79Server17(V79World17 w) { this.worldServers = new V79World17[] { w }; }
     }
 
-    private static void testV79CommandVetoCombatPayloadsUseOnAndPotionBounds(Path tmpRoot) throws Exception {
+    private static void testCommandVetoCombatPayloadsUseOnAndPotionBounds(Path tmpRoot) throws Exception {
         String cW = V79World17.class.getName().replace('.', '/');
         String cE = V79Entity17.class.getName().replace('.', '/');
         String cC = V79Caps17.class.getName().replace('.', '/');

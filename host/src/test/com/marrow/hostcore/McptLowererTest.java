@@ -95,7 +95,7 @@ public final class McptLowererTest {
         testVesselAotPatchSetAll20Entries();
         testDiagnosticsStrictAndEdgeCases();
         testHostDiagRingStderrEcho();
-        testLiveBootSafetyAndAuditGates();
+        testLiveBootSafetyGates();
         testSubAttrOverflowAndBadOpcodeGuards();
         testInvertVetoFlag();
         testStateHolder26MatrixLowering();
@@ -1728,7 +1728,7 @@ public final class McptLowererTest {
 
     // --- Test 11: Constructor safety, reference assignability, cache keys, headless Window, terrain dedup ---
 
-    private static void testLiveBootSafetyAndAuditGates() throws Exception {
+    private static void testLiveBootSafetyGates() throws Exception {
         // Constructor HEAD_HOOK with PASS_THIS and constructor HEAD_VETO must be rejected.
         String owner = "com/example/CtorTarget";
         HostDiagRing ctorDiag = new HostDiagRing();

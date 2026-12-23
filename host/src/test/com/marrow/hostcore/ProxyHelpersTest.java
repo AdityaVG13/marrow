@@ -113,7 +113,7 @@ public final class ProxyHelpersTest {
         testWorldIdMap17FileNeverLosesIds();
         testWorldIdMap17SkipsReservedRangesAndSyncs1000Blocks();
         testItemDef88GoldenAndAll88Bytes();
-        testAuditPortFallbackAndWorldIdMapCap();
+        testPortFallbackAndOversizedIdFile();
         System.out.println("[ProxyHelpersTest] PASS (" + passed + " checks)");
     }
 
@@ -1267,7 +1267,7 @@ public final class ProxyHelpersTest {
         d[i + 3] = (byte) ((v >>> 24) & 0xFF);
     }
 
-    private static void testAuditPortFallbackAndWorldIdMapCap() throws IOException {
+    private static void testPortFallbackAndOversizedIdFile() throws IOException {
         Store store = new Store();
         Slot[] unsidedSlots = new Slot[] { Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 0x11L, 1, 64, 0) };
         PortMirrorContainer unsided = store.setPort(0, 5, 6, 7, PortMirrorContainer.FACE_NONE, 1, unsidedSlots);

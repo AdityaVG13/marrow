@@ -87,24 +87,24 @@ public final class MinecraftAdapter26Test {
             testPackRepositoryWrapExecution();
             testRealMinecraft26Jar();
             testEndToEndWithStubClasses(tmp);
-            testW8HostV3Fixes(tmp);
-            testV9ShadowPassDisconnectAndCreativeTabSync(tmp);
-            testV11WorldActionsDirtyGateAndHideGui(tmp);
-            testV13RenderLayersAndJeiTransfer(tmp);
-            testV15CloudsRetargetF1DropsAndHeldItem(tmp);
-            testV20JeiDefaultsUninstallAndSenderDeferral(tmp);
-            testV29VesselReadersMouseButtonsCommandExecAndCleanup(tmp);
-            testV46DefaultsKnownPackCommandExecAndEffectSync(tmp);
-            testV60FogSkyEffectsAndBlockInteractDefId(tmp);
-            testV79CommandVetoCombatUseOnAndCreative(tmp);
+            testRegistryRowRetryAndVirtualPackResources(tmp);
+            testShadowPassDisconnectAndCreativeTabSync(tmp);
+            testWorldActionsDirtyGateAndHideGui(tmp);
+            testRenderLayersAndJeiTransfer(tmp);
+            testCloudsRetargetF1DropsAndHeldItem(tmp);
+            testJeiDefaultsUninstallAndSenderDeferral(tmp);
+            testVesselReadersMouseButtonsCommandExecAndCleanup(tmp);
+            testDefaultsKnownPackCommandExecAndEffectSync(tmp);
+            testFogSkyEffectsAndBlockInteractDefId(tmp);
+            testCommandVetoCombatUseOnAndCreative(tmp);
             testVesselWireupHeldMetaAndCommittedBreak26(tmp);
             testShadowGuardEntityChunkKeybindAndNetBridge26(tmp);
             testPortBusSerializerStopClearAndBroadcastDedup26(tmp);
             testOpaquePortBusRebuildAndResolverEpoch26(tmp);
             testDropSuppressionNetS2cAndBeforeWorldLoad26(tmp);
             testScreenClosePauseBlockColorsAndPatchCache26(tmp);
-            testTrackF2PlacementFaceHudDeferAndInput26(tmp);
-            testTrackV4TerrainMdiAndScreenFlags26(tmp);
+            testPlacementFaceHudDeferAndInput26(tmp);
+            testTerrainMdiAndScreenFlags26(tmp);
         } finally {
             HostSuite.deleteTree(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
@@ -1076,7 +1076,7 @@ public final class MinecraftAdapter26Test {
         public V13Disc26 payload() { return p; }
     }
 
-    private static void testV13RenderLayersAndJeiTransfer(Path tmp) throws Exception {
+    private static void testRenderLayersAndJeiTransfer(Path tmp) throws Exception {
         VesselSuite.getInstance().resetForTest();
         try {
             ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
@@ -1339,7 +1339,7 @@ public final class MinecraftAdapter26Test {
         return n;
     }
 
-    private static void testW8HostV3Fixes(Path tmp) throws Exception {
+    private static void testRegistryRowRetryAndVirtualPackResources(Path tmp) throws Exception {
         // Pure Java 8 (no javac needed): test #5, N2, and #7 gbuffer/portBus on MinecraftAdapter26.
         W8Reg26.reset();
         W8Id26.failFlaky = true;
@@ -1499,7 +1499,7 @@ public final class MinecraftAdapter26Test {
         return path;
     }
 
-    private static void testV9ShadowPassDisconnectAndCreativeTabSync(Path tmp) throws Exception {
+    private static void testShadowPassDisconnectAndCreativeTabSync(Path tmp) throws Exception {
         String[][] cls = {
             { Mc26PatchPlan.CLS_MINECRAFT, V9Mc26.class.getName().replace('.', '/') },
             { ShaderShadowPassDriver.ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER, V9Sections26.class.getName().replace('.', '/') },
@@ -1839,7 +1839,7 @@ public final class MinecraftAdapter26Test {
         public V11Win26 getWindow() { return win; }
     }
 
-    private static void testV11WorldActionsDirtyGateAndHideGui(Path tmp) throws Exception {
+    private static void testWorldActionsDirtyGateAndHideGui(Path tmp) throws Exception {
         VesselPatchHooks.resetForTest();
         VesselConfigBridge.applyConfig("vessel.profile", "off");
         String[][] cls = {
@@ -2001,7 +2001,7 @@ public final class MinecraftAdapter26Test {
         public V11Win26 getWindow() { return win; }
     }
 
-    private static void testV15CloudsRetargetF1DropsAndHeldItem(Path tmp) throws Exception {
+    private static void testCloudsRetargetF1DropsAndHeldItem(Path tmp) throws Exception {
         // 1. Mc26PatchPlan.retargetToBridge handles HEAD_FILTER_INT_ARG0 and HEAD_FILTER_INT_ARG1_FROM_01.
         MethodHook f0 = MethodHook.headFilterIntArg0("_glUseProgram", "(I)V",
             Mc26PatchPlan.ADAPTER_OWNER, "onGlUseProgram", "(I)I");
@@ -2177,7 +2177,7 @@ public final class MinecraftAdapter26Test {
         @Override public void execute(Runnable r) { tasks.add(r); }
     }
 
-    private static void testV20JeiDefaultsUninstallAndSenderDeferral(Path tmp) throws Exception {
+    private static void testJeiDefaultsUninstallAndSenderDeferral(Path tmp) throws Exception {
         try {
             String cId = V20Id26.class.getName().replace('.', '/');
             String cDisc = V20Disc26.class.getName().replace('.', '/');
@@ -4062,7 +4062,7 @@ public final class MinecraftAdapter26Test {
         private void startUseItem() { useCalls++; }
     }
 
-    private static void testV29VesselReadersMouseButtonsCommandExecAndCleanup(Path tmp) throws Exception {
+    private static void testVesselReadersMouseButtonsCommandExecAndCleanup(Path tmp) throws Exception {
         VesselSuite suite = VesselSuite.getInstance();
         suite.resetForTest();
         String cMc = V29Mc26.class.getName().replace('.', '/');
@@ -4338,7 +4338,7 @@ public final class MinecraftAdapter26Test {
         public V46Ent26 getEntity() { return entity; }
     }
 
-    private static void testV46DefaultsKnownPackCommandExecAndEffectSync(Path tmp) throws Exception {
+    private static void testDefaultsKnownPackCommandExecAndEffectSync(Path tmp) throws Exception {
         // 1. Confirm applyDefaultProp was removed and explicit MBSP lit default=1 is preserved.
         boolean hasApplyDefault = false;
         for (Method m : MinecraftAdapter26.class.getDeclaredMethods()) {
@@ -4715,7 +4715,7 @@ public final class MinecraftAdapter26Test {
         return raw;
     }
 
-    private static void testV60FogSkyEffectsAndBlockInteractDefId(Path tmp) throws Exception {
+    private static void testFogSkyEffectsAndBlockInteractDefId(Path tmp) throws Exception {
         ProxyEntityFactory.resetForTest();
         V60EffReg26.MOB_EFFECT.byKey.clear();
         try {
@@ -4996,7 +4996,7 @@ public final class MinecraftAdapter26Test {
         public V79Spgm26(V79Level26 level, V79Ent26 player) { this.level = level; this.player = player; }
     }
 
-    private static void testV79CommandVetoCombatUseOnAndCreative(Path tmp) throws Exception {
+    private static void testCommandVetoCombatUseOnAndCreative(Path tmp) throws Exception {
         String cId = V79Id26.class.getName().replace('.', '/');
         String cRk = V79Rk26.class.getName().replace('.', '/');
         String cHol = V79Holder26.class.getName().replace('.', '/');
@@ -6468,7 +6468,7 @@ public final class MinecraftAdapter26Test {
     }
     public static final class F2Gui26 {}
 
-    private static void testTrackF2PlacementFaceHudDeferAndInput26(Path tmp) throws Exception {
+    private static void testPlacementFaceHudDeferAndInput26(Path tmp) throws Exception {
         String cDir = F2Dir26.class.getName().replace('.', '/');
         String cPos = F2Pos26.class.getName().replace('.', '/');
         String cLvl = F2Level26.class.getName().replace('.', '/');
@@ -6605,7 +6605,7 @@ public final class MinecraftAdapter26Test {
         public Object getModelManager() { modelManagerCalls++; return null; }
     }
 
-    private static void testTrackV4TerrainMdiAndScreenFlags26(Path tmp) throws Exception {
+    private static void testTerrainMdiAndScreenFlags26(Path tmp) throws Exception {
         String cMc = V4Mc26.class.getName().replace('.', '/');
         String cCs = V4ContainerScreen26.class.getName().replace('.', '/');
         String cCr = V4CreativeScreen26.class.getName().replace('.', '/');

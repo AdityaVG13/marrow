@@ -65,11 +65,11 @@ public final class InputDpiSyncTest {
         testOpenAlSourcePoolCapLruNoContextAndShutdown();
         testMinecraftSoundDispatcherSymbolTableBinding();
         testNonFiniteDpiAndSoundQueueHardening();
-        testAuditOpenAlUpdateAndVoiceCleanup();
-        testAuditReentrantEvictionAndExplicitStop();
-        testAuditReentrantAndConcurrentStopCoalescing();
-        testAuditFailedStopDisplacedHandleRetention();
-        testAuditRetryCapacityReservationOnInFlightStop();
+        testOpenAlUpdateAndVoiceCleanup();
+        testReentrantEvictionAndExplicitStop();
+        testReentrantAndConcurrentStopCoalescing();
+        testFailedStopDisplacedHandleRetention();
+        testRetryCapacityReservationOnInFlightStop();
         System.out.println("[InputDpiSyncTest] ALL " + passed + " CHECKS PASSED");
     }
 
@@ -1986,7 +1986,7 @@ public final class InputDpiSyncTest {
         check(!q.enqueue(SoundCommandQueue.CMD_SOUND, 0, payload), "NaN coord sound rejected");
     }
 
-    private static void testAuditOpenAlUpdateAndVoiceCleanup() throws Exception {
+    private static void testOpenAlUpdateAndVoiceCleanup() throws Exception {
         HostDiagRing diag = new HostDiagRing(128, 0L);
         MockOpenAlBackend al = new MockOpenAlBackend();
         OpenAlSourcePool pool = new OpenAlSourcePool(al, 4, 4, diag);
@@ -2152,7 +2152,7 @@ public final class InputDpiSyncTest {
         eq(FakeMc21.stopped.size(), SoundCommandQueue.MAX_TRACKED_MC_VOICES + 1, "shutdown stops all remaining voices");
     }
 
-    private static void testAuditReentrantEvictionAndExplicitStop() throws Exception {
+    private static void testReentrantEvictionAndExplicitStop() throws Exception {
         HostDiagRing diag = new HostDiagRing();
         SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
         long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
@@ -2278,7 +2278,7 @@ public final class InputDpiSyncTest {
         d21Stop.shutdown();
     }
 
-    private static void testAuditReentrantAndConcurrentStopCoalescing() throws Exception {
+    private static void testReentrantAndConcurrentStopCoalescing() throws Exception {
         HostDiagRing diag = new HostDiagRing();
         SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
         long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
@@ -2539,7 +2539,7 @@ public final class InputDpiSyncTest {
         eq(d.getTrackedMinecraftVoiceCount(), 0, "all voices cleared after reentrant shutdown");
     }
 
-    private static void testAuditFailedStopDisplacedHandleRetention() throws Exception {
+    private static void testFailedStopDisplacedHandleRetention() throws Exception {
         HostDiagRing diag = new HostDiagRing();
         SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
         long anvilHash = Xxh64.hash("minecraft:block.anvil.land");
@@ -2695,7 +2695,7 @@ public final class InputDpiSyncTest {
         }
     }
 
-    private static void testAuditRetryCapacityReservationOnInFlightStop() throws Exception {
+    private static void testRetryCapacityReservationOnInFlightStop() throws Exception {
         HostDiagRing diag = new HostDiagRing();
         SymbolTable sym21 = buildModernSoundMvmap(HostAbi.MC_1_21_1, false);
         final long anvilHash = Xxh64.hash("minecraft:block.anvil.land");

@@ -184,10 +184,10 @@ public final class PatcherV2Test {
         boolean assertGolden = args.length >= 2 && "--assert-golden".equals(args[1]);
 
         testInvalidPatchInputs();
-        testFix1PcZeroLoopAndTables();
-        testFix2HeadVetoStackMapAtZero();
-        testFix3FramelessMajor50();
-        testFix4PinnedParamsAndWideLocals();
+        testLoopAtPcZeroKeepsDebugTables();
+        testHeadVetoStackMapAtZero();
+        testFramelessMajor50();
+        testPinnedParamsAndWideLocals();
         testCombinedHeadVetoAndPinnedAtZero();
         testConstArgsAndConstructorPin();
         testInjectField();
@@ -568,7 +568,7 @@ public final class PatcherV2Test {
         });
     }
 
-    private static void testFix1PcZeroLoopAndTables() throws Exception {
+    private static void testLoopAtPcZeroKeepsDebugTables() throws Exception {
         // 1a. Tight while loop starting at PC 0:
         //   0: iload_0
         //   1: ifle 13 (+12)
@@ -719,7 +719,7 @@ public final class PatcherV2Test {
         check("H;T9;".equals(Sink.LOG.toString()), "justReturn trace == H;T9; (got " + Sink.LOG + ")");
     }
 
-    private static void testFix2HeadVetoStackMapAtZero() throws Exception {
+    private static void testHeadVetoStackMapAtZero() throws Exception {
         String clsName = "com/marrow/hostcore/GenHeadVetoZero";
         MiniClassBuilder cb = new MiniClassBuilder(52, clsName);
         int tickRef = cb.cpMethodref(SINK, "tickBody", "()Z");
@@ -875,7 +875,7 @@ public final class PatcherV2Test {
         check(Sink.headCount == 2, "headPop2 and headPop1 executed");
     }
 
-    private static void testFix3FramelessMajor50() throws Exception {
+    private static void testFramelessMajor50() throws Exception {
         String clsName = "com/marrow/hostcore/GenFrameless50";
         MiniClassBuilder cb = new MiniClassBuilder(50, clsName);
         int rteCls = cb.cpClass("java/lang/RuntimeException");
@@ -972,7 +972,7 @@ public final class PatcherV2Test {
         verify25(strict51, "GenFramed50 strict v51");
     }
 
-    private static void testFix4PinnedParamsAndWideLocals() throws Exception {
+    private static void testPinnedParamsAndWideLocals() throws Exception {
         // 4a. Static method with 6 params:
         //   (int a@0, long b@1..2, double c@3..4, float d@5, int e@6, Object f@7) -> int
         //   ProGuard-style StackMapTable chops ALL 6 params down to [] at the return block!
@@ -1823,6 +1823,17 @@ public final class PatcherV2Test {
         check(McptPatchReader.verify(splitUtf8), "valid UTF-8 entry accepted");
         putLe32(splitUtf8, 28, 3); // ownerLen was 4 ("a/" + C3 A9), truncate to 3 (splits C3 A9)
         rejectMcpt("span splitting multi-byte UTF-8", resealMcpt(splitUtf8));
+
+        // Each of the six strings of an entry is a pool offset and a length; one byte past the pool is refused.
+        byte[] bounded = buildSingleEntry("a/B", "m", "()V", "h/C", "f", "()V",
+            1, 2, (short) 0, 0, PatchKind.HEAD_HOOK.tag);
+        int poolBytes = bounded.length - 24 - 64;
+        for (int span = 0; span < 6; span++) {
+            byte[] pastPool = bounded.clone();
+            int spanLength = Xxh64.le32(pastPool, 24 + span * 8 + 4);
+            putLe32(pastPool, 24 + span * 8, poolBytes - spanLength + 1);
+            rejectMcpt("string " + span + " ends past the pool", resealMcpt(pastPool));
+        }
 
         // UTF-8 byte ordering: U+E000 (EE 80 80) < U+10000 (F0 90 80 80), opposite of UTF-16!
         byte[] utf8Order = buildTwoEntries(

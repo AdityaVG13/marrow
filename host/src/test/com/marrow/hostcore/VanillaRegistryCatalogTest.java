@@ -697,16 +697,7 @@ public final class VanillaRegistryCatalogTest {
         expectDecodeReject("corrupted id_hash_xxh64", badHash);
 
         // Invalid UTF-8 sequences in displayName.
-        byte[][] badUtf8 = {
-            { (byte) 0x80 },
-            { (byte) 0xC0, (byte) 0xAF },
-            { (byte) 0xE0, (byte) 0x80, (byte) 0xAF },
-            { (byte) 0xED, (byte) 0xA0, (byte) 0x80 },
-            { (byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80 },
-            { (byte) 0xE2, (byte) 0x82 }
-        };
-        for (int i = 0; i < badUtf8.length; i++) {
-            byte[] badBytes = badUtf8[i];
+        for (byte[] badBytes : Utf8Samples.MALFORMED) {
             byte[] idBytes = "minecraft:x".getBytes(StandardCharsets.UTF_8);
             int total = 16 + 20 + idBytes.length + badBytes.length;
             byte[] frame = new byte[total];
@@ -723,7 +714,7 @@ public final class VanillaRegistryCatalogTest {
             Xxh64.putLe32(frame, 32, (int) (h >>> 32));
             System.arraycopy(idBytes, 0, frame, 36, idBytes.length);
             System.arraycopy(badBytes, 0, frame, 36 + idBytes.length, badBytes.length);
-            expectDecodeReject("invalid UTF-8 displayName case " + i, frame);
+            expectDecodeReject("displayName bytes " + Arrays.toString(badBytes), frame);
         }
 
         // CatalogEntry constructor guards.

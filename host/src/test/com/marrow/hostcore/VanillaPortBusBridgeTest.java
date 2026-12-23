@@ -64,7 +64,7 @@ public final class VanillaPortBusBridgeTest {
         testReflectiveIdentityMissingClasses();
         testStorageTransferRequestCodec();
         testRandomConservation1500Ops();
-        testN10SimulateLootChestAndInternBridgeReadOnly();
+        testSimulateLootChestAndInternBridgeReadOnly();
         testHardeningAndAntiDupeRollback();
         testOmittedSerializerSkipsUnreadableStacks();
         testTrackedAndTemporaryMetaRefsBalanced();
@@ -1547,7 +1547,7 @@ public final class VanillaPortBusBridgeTest {
         @Override public void setChanged() {}
     }
 
-    private static void testN10SimulateLootChestAndInternBridgeReadOnly() throws Throwable {
+    private static void testSimulateLootChestAndInternBridgeReadOnly() throws Throwable {
         // 1. Un-unpacked loot chest via ReflectiveContainerOps (26.1.2 Mojang names + field-only + CompoundContainer).
         List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/world/Container", Mod26Cont.class);

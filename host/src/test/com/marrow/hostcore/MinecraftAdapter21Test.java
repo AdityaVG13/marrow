@@ -103,17 +103,17 @@ public final class MinecraftAdapter21Test {
         testStaticHelpers();
         testAdapterRuntimeIntegration();
         testGbufferBridgeAndRuntimeWiring();
-        testW8HostV3Fixes();
-        testV9ShadowPassAndCreativeTabSync();
-        testV11WorldActionsDirtyGateAndHideGui();
-        testV13RenderLayersAndJeiTransfer();
-        testV15GbufReloadF1HeldItemAndHideGuiRetry();
-        testV20JeiDefaultsOffhandScopeAndSenderDeferral();
-        testV29VesselReadersRenderDistAndLocalS2c();
+        testMetaRejectGbufferFrameAndDuplicateRegistryRows();
+        testShadowPassAndCreativeTabSync();
+        testWorldActionsDirtyGateAndHideGui();
+        testRenderLayersAndJeiTransfer();
+        testGbufReloadF1HeldItemAndHideGuiRetry();
+        testJeiDefaultsOffhandScopeAndSenderDeferral();
+        testVesselReadersRenderDistAndLocalS2c();
         testPackRepositoryWrapExecution();
-        testV46DefaultsKnownPackRemoveVetoAndEffectSync();
-        testV60FogSkyEffectsAndBlockInteractDefId();
-        testV79CommandVetoCombatChunkUseOnAndCreative();
+        testDefaultsKnownPackRemoveVetoAndEffectSync();
+        testFogSkyEffectsAndBlockInteractDefId();
+        testCommandVetoCombatChunkUseOnAndCreative();
         testVesselWireupHeldMetaAndCommittedBreak21();
         testShadowMatrixGuardEntityChunkKeybindAndNetBridge21();
         testPortBusSerializerContractAndBroadcastDedup21();
@@ -121,8 +121,8 @@ public final class MinecraftAdapter21Test {
         testCodecMapWrapDropSuppressionAndScreenWorldSwitch21();
         testScreenClosePauseBlockColorsAndPatchCache21();
         testVanillaChunkEntityAttrib21EndToEndWiring();
-        testTrackF2PlacementFaceOverlayInputAndBlockStates21();
-        testTrackV4TerrainMdiAndScreenFlags21();
+        testPlacementFaceOverlayInputAndBlockStates21();
+        testTerrainMdiAndScreenFlags21();
         testHeadlessGlfwAndLayeredEscape21();
         testKeyMappingPatchLightRetryAndGuiScaleFallback21();
         testWorldLoadAccelAndBudgetedIngest21();
@@ -301,7 +301,7 @@ public final class MinecraftAdapter21Test {
         }
     }
 
-    private static void testW8HostV3Fixes() throws Exception {
+    private static void testMetaRejectGbufferFrameAndDuplicateRegistryRows() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-w8-hcad-");
         MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
         MarrowBridge.Hooks17 prevHooks17 = MarrowBridge.hooks17;
@@ -629,7 +629,7 @@ public final class MinecraftAdapter21Test {
         }
     }
 
-    private static void testV9ShadowPassAndCreativeTabSync() throws Exception {
+    private static void testShadowPassAndCreativeTabSync() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-v9-shadow21-");
         MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
         MarrowBridge.Hooks17 prevHooks17 = MarrowBridge.hooks17;
@@ -1339,7 +1339,7 @@ public final class MinecraftAdapter21Test {
         public V11Win21 getWindow() { return win; }
     }
 
-    private static void testV11WorldActionsDirtyGateAndHideGui() throws Exception {
+    private static void testWorldActionsDirtyGateAndHideGui() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-v11-ad21-");
         VesselPatchHooks.resetForTest();
         VesselConfigBridge.applyConfig("vessel.profile", "off");
@@ -3552,7 +3552,7 @@ public final class MinecraftAdapter21Test {
         public V13Disc21 payload() { return p; }
     }
 
-    private static void testV13RenderLayersAndJeiTransfer() throws Exception {
+    private static void testRenderLayersAndJeiTransfer() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-v13-ad21-");
         VesselSuite.getInstance().resetForTest();
         try {
@@ -3875,7 +3875,7 @@ public final class MinecraftAdapter21Test {
         public V11Win21 getWindow() { return win; }
     }
 
-    private static void testV15GbufReloadF1HeldItemAndHideGuiRetry() throws Exception {
+    private static void testGbufReloadF1HeldItemAndHideGuiRetry() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-v15-");
         try {
             List<MvEntry> e = new ArrayList<MvEntry>();
@@ -4080,7 +4080,7 @@ public final class MinecraftAdapter21Test {
         public V20Rm21 getRecipeManager() { return rm; }
     }
 
-    private static void testV20JeiDefaultsOffhandScopeAndSenderDeferral() throws Exception {
+    private static void testJeiDefaultsOffhandScopeAndSenderDeferral() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-v20-");
         try {
             List<MvEntry> e = new ArrayList<MvEntry>();
@@ -4255,7 +4255,7 @@ public final class MinecraftAdapter21Test {
         public V29Opts21 m = new V29Opts21();
     }
 
-    private static void testV29VesselReadersRenderDistAndLocalS2c() throws Exception {
+    private static void testVesselReadersRenderDistAndLocalS2c() throws Exception {
         VesselSuite suite = VesselSuite.getInstance();
         suite.resetForTest();
         Path tmp = Files.createTempDirectory("marrow-ad21-v29-");
@@ -4556,7 +4556,7 @@ public final class MinecraftAdapter21Test {
         public V46ParseCtx21 getContext() { return ctx; }
     }
 
-    private static void testV46DefaultsKnownPackRemoveVetoAndEffectSync() throws Exception {
+    private static void testDefaultsKnownPackRemoveVetoAndEffectSync() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-v46-");
         try {
             // 1. Confirm applyDefaultProp was removed and explicit MBSP lit default=1 is preserved during registerContent.
@@ -4963,7 +4963,7 @@ public final class MinecraftAdapter21Test {
         return raw;
     }
 
-    private static void testV60FogSkyEffectsAndBlockInteractDefId() throws Exception {
+    private static void testFogSkyEffectsAndBlockInteractDefId() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-v60-");
         ProxyEntityFactory.resetForTest();
         V60EffReg21.MOB_EFFECT.byKey.clear();
@@ -5265,7 +5265,7 @@ public final class MinecraftAdapter21Test {
         public V79CmdCtx21 getContext() { return ctx; }
     }
 
-    private static void testV79CommandVetoCombatChunkUseOnAndCreative() throws Exception {
+    private static void testCommandVetoCombatChunkUseOnAndCreative() throws Exception {
         List<MvEntry> es = new ArrayList<MvEntry>();
         es.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V79Level21.class)));
         es.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_LEVEL, iname(V79Level21.class)));
@@ -7467,7 +7467,7 @@ public final class MinecraftAdapter21Test {
         public F2Screen21 screen;
     }
 
-    private static void testTrackF2PlacementFaceOverlayInputAndBlockStates21() throws Exception {
+    private static void testPlacementFaceOverlayInputAndBlockStates21() throws Exception {
         checkEq("minecraft:oak_leaves[distance=7,persistent=true]",
             MinecraftAdapter21.formatBlockStateStringRaw(null, "Block{minecraft:oak_leaves}[distance=7,persistent=true]"),
             "formatBlockStateStringRaw strips Block{} and keeps properties");
@@ -7664,7 +7664,7 @@ public final class MinecraftAdapter21Test {
         public Object getModelManager() { modelManagerCalls++; return null; }
     }
 
-    private static void testTrackV4TerrainMdiAndScreenFlags21() throws Exception {
+    private static void testTerrainMdiAndScreenFlags21() throws Exception {
         // 1. Minimal LevelRenderer MVMAP attaches setSectionDirty(IIIZ)V via extraMethodHooks without inflating primary hook count.
         List<MvEntry> sdEntries = new ArrayList<MvEntry>();
         sdEntries.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "fake/Lr"));
