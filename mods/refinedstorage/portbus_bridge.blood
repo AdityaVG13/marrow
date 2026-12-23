@@ -2654,6 +2654,101 @@ priv fn rpb_sync_external_storages(
     }
 }
 
+// Offers what waits in `overflow_items` to the network again, so it waits only while there is no room.
+// A mount whose neighbour holds something else gets no offer: it takes one resource at a time and would
+// send the stock back on every tick.
+priv fn rpb_store_overflow(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+    mut stats: RsPortBusTickStats,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.overflow_items.len() == 0u64 {
+        return
+    }
+    let paused: RsPausedVoiding = rpb_pause_voiding(mut w.storage)
+    let waiting: Vec<(u64, i64)> = std.mem.replace<Vec<(u64, i64)>>(mut w.overflow_items, Vec.new<(u64, i64)>())
+    let i: u64 = 0u64
+    while i < waiting.len() {
+        let (key_bits, amount): (u64, i64) = waiting[i]
+        let key: resource.ResourceKey = resource.key_from_bits(key_bits)
+        let closed: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+        if rpb_domain_for_key(key) is .Some(dom) {
+            closed = rpb_close_ext_sources_of_others(mut w, sync, key_bits, dom)
+        }
+        let stored: i64 = storage.StorageNetwork.insert(mut w.storage, key, amount, false)
+        rpb_restore_ext_sources(mut w, closed)
+        add_bag(mut w.overflow_items, key_bits, amount - stored)
+        let _: bool = rpb_flush_all_ext_storages(mut w, mut sync, mut stats)
+        i += 1u64
+    }
+    rpb_resume_voiding(mut w.storage, paused)
+}
+
+// What voids excess stock, switched off until every offer is settled: an offer that a neighbour refuses
+// travels on to the disks, and nothing on the way may destroy it.
+priv struct RsPausedVoiding {
+    pub disks: Vec<u64>
+    pub ext_ids: Vec<u32>
+}
+
+priv fn rpb_pause_voiding(mut net: storage.StorageNetwork) -> RsPausedVoiding {
+    let paused: RsPausedVoiding = RsPausedVoiding { disks: Vec.new<u64>(), ext_ids: Vec.new<u32>() }
+    let i: u64 = 0u64
+    while i < net.disks.len() {
+        if net.disks[i].void_excess {
+            paused.disks.push(i)
+            net.disks[i].void_excess = false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < net.ext_sources.len() {
+        if net.ext_sources[i].void_excess {
+            paused.ext_ids.push(net.ext_sources[i].ext_id)
+            net.ext_sources[i].void_excess = false
+        }
+        i += 1u64
+    }
+    paused
+}
+
+priv fn rpb_resume_voiding(mut net: storage.StorageNetwork, paused: RsPausedVoiding) {
+    let i: u64 = 0u64
+    while i < paused.disks.len() {
+        net.disks[paused.disks[i]].void_excess = true
+        i += 1u64
+    }
+    i = 0u64
+    while i < paused.ext_ids.len() {
+        // A mount whose neighbour vanished in between is gone.
+        if find_ext_source_idx(net, paused.ext_ids[i]) is .Some(si) {
+            net.ext_sources[si].void_excess = true
+        }
+        i += 1u64
+    }
+}
+
+priv fn rpb_close_ext_sources_of_others(
+    mut w: RsWorld,
+    sync: RsPortBusSync,
+    key_bits: u64,
+    domain: u8,
+) -> Vec<(u64, u8)> {
+    let closed: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+    let si: u64 = 0u64
+    while si < w.storage.ext_sources.len() {
+        if rpb_find_ext_state_for_sid(w, sync, w.storage.ext_sources[si].ext_id, domain) is .Some(ei) {
+            let (held, _, _, amount): (u64, u64, u32, i64) = rpb_ext_state_entry(sync, ei, domain)
+            if amount > 0i64 && held != key_bits {
+                closed.push((si, w.storage.ext_sources[si].access_mode))
+                w.storage.ext_sources[si].access_mode = 0u8
+            }
+        }
+        si += 1u64
+    }
+    closed
+}
+
 // ---------------------------------------------------------------------------
 // 4. Importer (Item & Fluid) with vanilla storage_transfer fallback
 // ---------------------------------------------------------------------------
@@ -4368,9 +4463,9 @@ priv fn rpb_step_crafters(
 /// 2. Pulls received FE into `Controller` buffers (even while `w.network_active` is `false`).
 /// 3. Settles and closes every `PortBus`-backed `ExternalStorage` that was removed, switched off or
 ///    left without power, and opens the others on what their neighbour holds now.
-/// 4. While `w.network_active` is `true`, steps `Importer`, `Exporter`, and `Interface` nodes
-///    (with vanilla `storage_transfer` fallback), flushes processing `Crafter` inputs from
-///    `w.dispatched_items`, and flushes `ExternalStorage` deltas.
+/// 4. While `w.network_active` is `true`, stores what waits in `w.overflow_items` and now has room,
+///    steps `Importer`, `Exporter`, and `Interface` nodes (with vanilla `storage_transfer` fallback),
+///    flushes processing `Crafter` inputs from `w.dispatched_items`, and flushes `ExternalStorage` deltas.
 pub fn rs_step_portbus_io(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
@@ -4392,6 +4487,7 @@ pub fn rs_step_portbus_io(
         return stats
     }
 
+    rpb_store_overflow(mut w, mut sync, mut stats)
     rpb_step_importers(mut w, mut sync, mut stats)
     rpb_step_exporters(mut w, mut sync, mut stats)
     rpb_step_interfaces(mut w, mut sync, mut stats)

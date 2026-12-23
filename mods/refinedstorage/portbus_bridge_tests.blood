@@ -2261,6 +2261,90 @@ test "an External Storage broken in play settles with its neighbour before it is
     std.test.assert_eq("mounts left", rig.w.storage.ext_sources.len(), 0u64)
 }
 
+test "a deposit that fits nowhere waits only until the network has room for it" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    let di: u64 = 0u64
+    while di < doms.len() {
+        let dom: u8 = doms[di]
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let rig: PbtExtRig = pbt_ext_rig(sim, dom)
+        let items: bool = dom == marrow.PORT_DOMAIN_ITEM
+        let filler: resource.ResourceKey = if items { pbt_item(80u32) } else { pbt_fluid(80u32) }
+        let gear: resource.ResourceKey = if items { pbt_item(81u32) } else { pbt_fluid(81u32) }
+        let bolt: resource.ResourceKey = if items { pbt_item(82u32) } else { pbt_fluid(82u32) }
+        assert storage.StorageNetwork.insert(mut rig.w.storage, filler, 1000i64, false) == 1000i64
+        pbt_rig_step(sim, mut rig)
+
+        // The disk is full, and the neighbour holds one resource at a time.
+        provide { marrow.SimHostV2(sim) } {
+            assert storage.StorageNetwork.insert(mut rig.w.storage, gear, 30i64, false) == 30i64
+            assert rs_settle_ext_storages(mut rig.w, mut rig.sync)
+            assert storage.StorageNetwork.insert(mut rig.w.storage, bolt, 5i64, false) == 5i64
+            assert rs_settle_ext_storages(mut rig.w, mut rig.sync)
+        }
+        std.test.assert_eq("nowhere to go, domain $dom", RsWorld.total_overflow_amount(rig.w), 35i64)
+        pbt_rig_step(sim, mut rig)
+        let shown: u64 = rig.w.storage.head_seq
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("still nowhere, domain $dom", RsWorld.total_overflow_amount(rig.w), 35i64)
+        std.test.assert_eq("stock changes while waiting, domain $dom", rig.w.storage.head_seq, shown)
+        std.test.assert_eq("neighbour still open, domain $dom", storage.StorageNetwork.extract(mut rig.w.storage, rig.key, 10i64, true, true), 10i64)
+
+        // First a little room on the disk, then another mod empties the neighbour.
+        assert storage.StorageNetwork.extract(mut rig.w.storage, filler, 4i64, true, false) == 4i64
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("gears on the disk, domain $dom", storage.StorageNetwork.get(rig.w.storage, gear), 4i64)
+        provide { marrow.SimHostV2(sim) } {
+            assert marrow.WorldWrite.port_extract(0i32, 1i32, 64i32, 95i32, mesh.FACE_WEST, dom, rig.key.bits, 0u32, 10i64, false) == 10i64
+        }
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("gears in the neighbour, domain $dom", pbt_port_amt(sim, rig.neighbour), 26i64)
+        std.test.assert_eq("bolts wait, domain $dom", RsWorld.total_overflow_amount(rig.w), 5i64)
+
+        // Room without power is no room.
+        assert storage.StorageNetwork.extract(mut rig.w.storage, filler, 9i64, true, false) == 9i64
+        rig.w.network_active = false
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("bolts wait without power, domain $dom", RsWorld.total_overflow_amount(rig.w), 5i64)
+        rig.w.network_active = true
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("bolts on the disk, domain $dom", storage.StorageNetwork.get(rig.w.storage, bolt), 5i64)
+        std.test.assert_eq("nothing waits, domain $dom", RsWorld.total_overflow_amount(rig.w), 0i64)
+        marrow.sim_close(move sim)
+        di += 1u64
+    }
+}
+
+test "a Void Upgrade never destroys what waits for room" {
+    let copper: resource.ResourceKey = pbt_item(72u32)
+    let gear: resource.ResourceKey = pbt_item(81u32)
+    // A neighbour full of gears, one that holds copper, and an empty one reserved for copper. The disk is
+    // full and voids as well.
+    let held: [resource.ResourceKey; 3] = [gear, copper, copper]
+    let amounts: [i64; 3] = [64i64, 10i64, 0i64]
+    let flags: [u32; 3] = [0u32, 0u32, marrow.PORT_FLAG_FILTERED]
+    let i: u64 = 0u64
+    while i < held.len() {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+        assert marrow.sim_port_register_full(sim, rig.neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, held[i].bits, 0u32, amounts[i], 64i64, flags[i])
+        let up: UpgradeSet = UpgradeSet.empty()
+        up.void_upgrade = true
+        assert RsWorld.apply_node_upgrades(mut rig.w, rig.ext, up)
+        assert storage.StorageNetwork.insert(mut rig.w.storage, pbt_item(80u32), 1000i64, false) == 1000i64
+        rig.w.storage.disks[0u64].void_excess = true
+        add_bag(mut rig.w.overflow_items, gear.bits, 3i64)
+        pbt_rig_step(sim, mut rig)
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("waiting, neighbour $i", RsWorld.total_overflow_amount(rig.w), 3i64)
+        std.test.assert_eq("held by neighbour $i", pbt_port_amt(sim, rig.neighbour), amounts[i])
+        // Afterwards both void as before.
+        assert rig.w.storage.disks[0u64].void_excess && rig.w.storage.ext_sources[0u64].void_excess
+        marrow.sim_close(move sim)
+        i += 1u64
+    }
+}
+
 test "an External Storage turned to a twin block pays the first block and then takes from the second" {
     let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
     let di: u64 = 0u64
