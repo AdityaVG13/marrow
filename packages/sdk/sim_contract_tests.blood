@@ -18,15 +18,19 @@ test "a mod sees its own screen as open until it closes it" {
     let s = sim_new()
     defer sim_close(move s)
     let _ = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    // 0 is a valid screen id, so the id alone cannot tell whether a screen is open.
+    let ids: [u16; 2] = [14u16, 0u16]
     provide { SimHostV2(s) } {
         assert !WorldWrite.open_screen(9u32, 14u16, 0i32, 1i32, 64i32, 2i32)
         assert !Core.gui_screen_open()
-        assert WorldWrite.open_screen(1u32, 14u16, 0i32, 1i32, 64i32, 2i32)
-        assert Core.gui_screen_open()
-        assert Core.gui_screen_id() == 14u32
-        assert WorldWrite.close_screen()
-        assert !Core.gui_screen_open()
-        assert Core.gui_screen_id() == 0u32
+        for i in 0u64..2u64 {
+            assert WorldWrite.open_screen(1u32, ids[i], 0i32, 1i32, 64i32, 2i32)
+            assert Core.gui_screen_open()
+            assert Core.gui_screen_id() == ids[i].to_u32()
+            assert WorldWrite.close_screen()
+            assert !Core.gui_screen_open()
+            assert Core.gui_screen_id() == 0u32
+        }
     }
     std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.gui_screen_id = 14u32 })
     provide { SimHostV2(s) } {
@@ -39,21 +43,44 @@ test "dropping nothing, too much or nowhere spawns no item" {
     defer sim_close(move s)
     let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 5u32, 0u32)
     let here: Vec3d = Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
-    let nowhere: Vec3d = Vec3d { x: 0.5f64, y: std.f64.NAN, z: 0.5f64 }
     let most: i64 = std.i32.MAX.to_i64()
+    // The runtime packs a block position into 26 bits for x and z, 12 for y and 16 for the dimension.
+    let nowhere: [(i32, f64, f64, f64); 11] = [
+        (0i32, std.f64.NAN, 64.0f64, 0.5f64),
+        (0i32, 0.5f64, std.f64.NAN, 0.5f64),
+        (0i32, 0.5f64, 64.0f64, std.f64.INFINITY),
+        (0i32, -33554432.5f64, 64.0f64, 0.5f64),
+        (0i32, 33554432.0f64, 64.0f64, 0.5f64),
+        (0i32, 0.5f64, -2048.5f64, 0.5f64),
+        (0i32, 0.5f64, 2048.0f64, 0.5f64),
+        (0i32, 0.5f64, 64.0f64, -33554432.5f64),
+        (0i32, 0.5f64, 64.0f64, 33554432.0f64),
+        (-32769i32, 0.5f64, 64.0f64, 0.5f64),
+        (32768i32, 0.5f64, 64.0f64, 0.5f64),
+    ]
     provide { SimHostV2(s) } {
+        for i in 0u64..11u64 {
+            let (dim, x, y, z): (i32, f64, f64, f64) = nowhere[i]
+            std.r#test.assert_msg(ai.EntityId.is_null(WorldWrite.drop_item(dim, Vec3d { x, y, z }, resource.stack_new(iron, 1i64))), "dim $dim, $x $y $z")
+        }
+        // An item key without an item, and one whose metadata is the invalid marker.
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(resource.key_from_bits(7u64), 1i64)))
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(resource.key_with_meta(iron, 0xFFFF_FFFFu32), 1i64)))
         assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, 0i64)))
         assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, -1i64)))
         assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, most + 1i64)))
         assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(resource.key_empty(), 1i64)))
-        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, nowhere, resource.stack_new(iron, 1i64)))
     }
     assert dropped_count(s) == 0u64
     provide { SimHostV2(s) } {
         assert !ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, 1i64)))
         assert !ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, most)))
+        let last: Vec3d = Vec3d { x: 33554431.9f64, y: 2047.9f64, z: -33554432.0f64 }
+        assert !ai.EntityId.is_null(WorldWrite.drop_item(-32768i32, last, resource.stack_new(iron, 1i64)))
+        // Any 64-bit item name hash is accepted, also one whose top bits read as another kind.
+        assert !ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(resource.key_from_bits(0xD2E6_3AF1_F35C_62B1u64), 1i64)))
     }
-    assert dropped_count(s) == 2u64
+    assert dropped_count(s) == 4u64
 }
 
 test "a read-only field keeps its text and never submits" {
