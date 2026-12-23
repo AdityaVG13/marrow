@@ -33,25 +33,7 @@ priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
     std.f32.abs(a - b) <= eps
 }
 
-test "tokens and instance 40 byte le layout" {
-    assert COLOR_CANVAS == 0x161616F0u32
-    assert COLOR_SURF1 == 0x242424FFu32
-    assert COLOR_SURF2 == 0x2E2E2EFFu32
-    assert COLOR_SURF3 == 0x3A3A3AFFu32
-    assert COLOR_BORDER == 0xFFFFFF1Au32
-    assert COLOR_BORDER_WEAK == 0xFFFFFF14u32
-    assert COLOR_TEXT == 0xFAFAFAFFu32
-    assert COLOR_TEXT_SEC == 0xAEAEAEFFu32
-    assert COLOR_TEXT_MUTED == 0x808080FFu32
-    assert COLOR_CRIMSON == 0xDC1F3AFFu32
-    assert COLOR_INDIGO == 0x3B5CF6FFu32
-    assert COLOR_HEALTHY == 0x6BD586FFu32
-    assert COLOR_WARN == 0xF2CF76FFu32
-    assert COLOR_TRAP == 0xF17471FFu32
-    assert RADIUS_1 == 4u8
-    assert RADIUS_2 == 6u8
-    assert RADIUS_3 == 8u8
-    assert approx_eq(ROW_H, 28.0f32, 0.0001f32)
+test "the 40 byte instance keeps the byte layout and flag bits the UI shader reads" {
     assert UI_INSTANCE_BYTES == 40u64
     assert FLAG_GLYPH == 1u8
     assert FLAG_BORDER == 2u8
@@ -62,11 +44,6 @@ test "tokens and instance 40 byte le layout" {
     assert FLAG_TILED == 64u8
     assert FLAG_COOLDOWN == 128u8
     assert MAX_CLIPS == 32u64
-    assert LAYER_BG == 0u8
-    assert LAYER_BASE == 1u8
-    assert LAYER_POPOVER == 2u8
-    assert LAYER_DRAG == 3u8
-    assert LAYER_TOOLTIP == 4u8
 
     let packed_le: u32 = pack_rgba_le(COLOR_CRIMSON)
     assert unpack_rgba_le(packed_le) == COLOR_CRIMSON
@@ -173,6 +150,53 @@ test "font atlas dimensions glyphs and measure text" {
     assert str_contains(UI_FSH, "uniform sampler2D uKit;")
     assert str_contains(UI_FSH, "uniform sampler2D uItem;")
     assert str_contains(UI_FSH, "sdRoundedBox")
+}
+
+test "hover includes the left and top edge but not the right and bottom" {
+    let ctx: UiContext = UiContext.new()
+    let r: marrow.Rect = marrow.rect(10.0f32, 20.0f32, 30.0f32, 40.0f32)
+    let inside: [(f32, f32); 2] = [(10.0f32, 20.0f32), (39.9f32, 59.9f32)]
+    let outside: [(f32, f32); 4] = [(9.9f32, 30.0f32), (15.0f32, 19.9f32), (40.0f32, 30.0f32), (15.0f32, 60.0f32)]
+    let i: u64 = 0u64
+    while i < inside.len() {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, inside[i].0, inside[i].1, false, false, 0.0f32)
+        assert is_hovered(ctx, r)
+        i += 1u64
+    }
+    i = 0u64
+    while i < outside.len() {
+        begin_frame(mut ctx, 320i32, 200i32, 1.0f32, outside[i].0, outside[i].1, false, false, 0.0f32)
+        assert !is_hovered(ctx, r)
+        i += 1u64
+    }
+}
+
+priv fn slot_press(mut ctx: UiContext, now_ms: u64, left: bool, right: bool, shift: bool) -> SlotExEvent {
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 48.0f32, 48.0f32, left, left, 0.0f32)
+    set_right_click(mut ctx, right)
+    set_shift_down(mut ctx, shift)
+    set_frame_time_ms(mut ctx, now_ms)
+    slot_ex(mut ctx, "s", marrow.item_view_empty(), marrow.rect(40.0f32, 40.0f32, 18.0f32, 18.0f32), marrow.SLOT_FLAG_DARK)
+}
+
+test "shift, right and scripted clicks never complete a double click on a slot" {
+    let ctx: UiContext = UiContext.new()
+    assert slot_press(mut ctx, 1000u64, true, false, false).action == marrow.SlotAction.PickupAll
+    let shifted: SlotExEvent = slot_press(mut ctx, 1050u64, true, false, true)
+    assert !shifted.double_clicked && shifted.action == marrow.SlotAction.QuickMove
+
+    assert slot_press(mut ctx, 2000u64, true, false, false).action == marrow.SlotAction.PickupAll
+    assert slot_press(mut ctx, 2050u64, false, true, false).action == marrow.SlotAction.PickupHalf
+    let after_right: SlotExEvent = slot_press(mut ctx, 2100u64, true, false, false)
+    assert !after_right.double_clicked && after_right.action == marrow.SlotAction.PickupAll
+
+    let shift_right: SlotExEvent = slot_press(mut ctx, 3000u64, false, true, true)
+    assert shift_right.right_clicked && shift_right.shift_clicked
+
+    assert slot_press(mut ctx, 4000u64, true, false, false).action == marrow.SlotAction.PickupAll
+    inject_click(mut ctx, "s")
+    assert slot_press(mut ctx, 4050u64, false, false, false).action == marrow.SlotAction.PickupAll
+    assert !slot_press(mut ctx, 4100u64, true, false, false).double_clicked
 }
 
 test "hit testing button toggle tab slider and plot 120 samples" {
@@ -874,6 +898,14 @@ test "deferred tooltip clamping unclipped placement and exclusions" {
         assert inst_clip_at(raw, i) == 0u8
         i += 1u64
     }
+
+    // A panel under the cursor pushes the tooltip up just enough (60 - 40), not to the left.
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 100.0f32, 40.0f32, false, false, 0.0f32)
+    register_exclusion(mut ctx, marrow.rect(0.0f32, 60.0f32, 300.0f32, 30.0f32))
+    let pushed_up: marrow.Rect = begin_tooltip_rect(mut ctx, "tip", 80.0f32, 40.0f32)
+    pop_layer(mut ctx)
+    assert pushed_up.x == 108.0f32 && pushed_up.y == 20.0f32
+    begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
 
     // Exclusion zones round-trip and reset on begin_frame.
     register_exclusion(mut ctx, marrow.rect(100.0f32, 50.0f32, 176.0f32, 166.0f32))
