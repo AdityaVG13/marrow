@@ -2555,6 +2555,75 @@ test "every External Storage withdrawal is either debited from the chest or repo
     assert resource.Inventory.count_of(st6.ext_invs[0u64], iron, true) == 0i64
 }
 
+test "a switched off External Storage still settles with its chest" {
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 265u32, 0u32)
+    let gold: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 266u32, 0u32)
+    let round: u32 = 0u32
+    while round < 2u32 {
+        let (st, ext): (RsLiveState, u32) = rlh_t_v28_ext_world(iron, 7i64)
+        assert storage.StorageNetwork.extract(mut st.world.storage, iron, 3i64, true, false) == 3i64
+        assert storage.StorageNetwork.insert(mut st.world.storage, gold, 2i64, false) == 2i64
+        assert RsNodePool.set_redstone_mode(mut st.world.nodes, ext, RedstoneMode.High)
+        // A player empties 2 iron from the chest while the 3 are still owed.
+        assert resource.Inventory.extract(mut st.ext_invs[0u64], iron, 2i64, true, false) == 2i64
+        if round == 0u32 {
+            step_rs_server_tick(mut st)
+        } else {
+            assert rs_handle_block_break(mut st, 0i32, 1i32, 64i32, 0i32).broken
+        }
+        std.test.assert_eq("iron in the chest", resource.Inventory.count_of(st.ext_invs[0u64], iron, true), 2i64)
+        std.test.assert_eq("gold in the chest", resource.Inventory.count_of(st.ext_invs[0u64], gold, true), 2i64)
+        round += 1u32
+    }
+
+    // Only a deposit is owed.
+    let (st, ext): (RsLiveState, u32) = rlh_t_v28_ext_world(iron, 7i64)
+    assert storage.StorageNetwork.insert(mut st.world.storage, gold, 2i64, false) == 2i64
+    assert RsNodePool.set_redstone_mode(mut st.world.nodes, ext, RedstoneMode.High)
+    step_rs_server_tick(mut st)
+    std.test.assert_eq("gold alone", resource.Inventory.count_of(st.ext_invs[0u64], gold, true), 2i64)
+}
+
+test "a deposit that a switched off chest has no slot for lands on a disk once" {
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 265u32, 0u32)
+    let gold: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 266u32, 0u32)
+    let (st, ext): (RsLiveState, u32) = rlh_t_v28_ext_world(iron, 7i64)
+    let slot: u64 = 1u64
+    while slot < 9u64 {
+        resource.Inventory.set(mut st.ext_invs[0u64], slot, resource.stack_new(iron, 1i64))
+        slot += 1u64
+    }
+    rlh_flush_ext_storages(mut st)
+    let _ = storage.StorageNetwork.mount_disk(mut st.world.storage, storage.StorageDisk.item(1u64, 1u64, 2i64))
+    assert storage.StorageNetwork.insert(mut st.world.storage, gold, 2i64, false) == 2i64
+    std.test.assert_eq("promised to the chest", RsWorld.total_disk_amount(st.world), 0i64)
+    assert RsNodePool.set_redstone_mode(mut st.world.nodes, ext, RedstoneMode.High)
+    let tick: u32 = 0u32
+    while tick < 3u32 {
+        step_rs_server_tick(mut st)
+        tick += 1u32
+    }
+    std.test.assert_eq("gold in the chest", resource.Inventory.count_of(st.ext_invs[0u64], gold, true), 0i64)
+    std.test.assert_eq("gold in the network", RsWorld.count_disk_and_overflow(st.world, gold), 2i64)
+    std.test.assert_eq("gold owed", storage.StorageNetwork.get(st.world.storage, gold), RsWorld.total_disk_amount(st.world))
+}
+
+test "hiding unavailable External Storage from a withdrawal never lets it take more than its access mode allows" {
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 265u32, 0u32)
+    let (st, ext): (RsLiveState, u32) = rlh_t_v28_ext_world(iron, 7i64)
+    assert RsNodePool.set_redstone_mode(mut st.world.nodes, ext, RedstoneMode.High)
+    let modes: [u8; 4] = [0u8, storage.ACCESS_INSERT_ONLY, storage.ACCESS_EXTRACT_ONLY, storage.ACCESS_BOTH]
+    let i: u64 = 0u64
+    while i < modes.len() {
+        st.world.storage.ext_sources[0u64].access_mode = modes[i]
+        let saved: Vec<(u64, u8)> = rlh_mask_unavailable_ext_extract(mut st)
+        std.test.assert_eq("hidden", st.world.storage.ext_sources[0u64].access_mode, modes[i] & storage.ACCESS_INSERT_ONLY)
+        rlh_restore_ext_access(mut st, saved.view_of())
+        std.test.assert_eq("restored", st.world.storage.ext_sources[0u64].access_mode, modes[i])
+        i += 1u64
+    }
+}
+
 test "interacting opens a screen only for Refined Storage blocks in reach" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
