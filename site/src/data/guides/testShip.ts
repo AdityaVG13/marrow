@@ -122,7 +122,7 @@ pub fn format_summary() -> (str, str, str) {
         type: "table",
         headers: ["Verb / endpoint", "What it does"],
         rows: [
-          ["state", "Reads live game, camera, clock, and loaded mod state (`GET /state`)."],
+          ["state", "Reads live game, camera, clock, and loaded mod state, plus the newest host warning or error of each kind as `host_diag` (`GET /state`)."],
           ["tree", "Reads the live semantic `UiNode` tree emitted by Marrow mods (`GET /tree`)."],
           ["act <json|shorthand>", "Posts any `POST /act` JSON payload (or shorthand: `key`, `click`, `slider`, `toggle`, `cmd`, `reload`)."],
           ["cmd <text>", "Submits a slash command or chat message via `POST /act` (`\"type\":\"cmd\"`)."],

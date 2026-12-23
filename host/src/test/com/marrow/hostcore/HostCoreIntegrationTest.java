@@ -98,6 +98,7 @@ public final class HostCoreIntegrationTest {
             testTransformerAndCache(tmpRoot);
             testDualDomainCommandsAndValidation(tmpRoot);
             testNativeDiagRing(tmpRoot);
+            testDiagnosticsReachAgentState(tmpRoot);
             testWorldEventGateAndBlockEvents(tmpRoot);
             testInputRenderAndCameraOverride(tmpRoot);
             testWorldIdMapPersistence(tmpRoot);
@@ -619,6 +620,30 @@ public final class HostCoreIntegrationTest {
         check(hasDiagCode(rt.diagnostics(), "MOD_OOM"), "structured native diag drained");
         check(hasDiagCode(rt.diagnostics(), "NATIVE_DIAG"), "raw native diag drained");
         check(rt.diagnostics().toJson().contains("\"MOD_OOM\""), "diag JSON contains code");
+        rt.shutdown();
+    }
+
+    private static void testDiagnosticsReachAgentState(Path tmp) {
+        MockBackend backend = new MockBackend();
+        HostCoreRuntime rt = new HostCoreRuntime(backend, tmp.resolve("diag-state"), HostAbi.MC_26_1_2, true, true, false);
+        rt.init();
+        rt.diagnostics().info("QUIET", "routine detail");
+        rt.diagnostics().warn("CLOT_MISSING", "first \"pack\"");
+        rt.diagnostics().warn("CLOT_MISSING", "second pack");
+        check(rt.rings().diag.tryPush(
+            HostCoreRuntime.encodeNativeDiagRecord(HostDiagRing.Severity.ERROR, 3, "MOD_OOM", "arena full")
+        ), "push native diag");
+        rt.onClientTick();
+
+        String published = String.valueOf(backend.configs.get("host.diag"));
+        check(published.startsWith("[{\"severity\":\"ERROR\",\"code\":\"MOD_OOM\",\"mod_slot\":3,\"message\":\"arena full\"},"
+            + "{\"severity\":\"WARN\",\"code\":\"CLOT_MISSING\",\"mod_slot\":-1,\"message\":\"second pack\"}"),
+            "newest problem first, one per code: " + published);
+        check(!published.contains("QUIET"), "INFO entries stay in the ring: " + published);
+
+        backend.configs.remove("host.diag");
+        rt.onClientTick();
+        check(!backend.configs.containsKey("host.diag"), "an unchanged ring is not published again");
         rt.shutdown();
     }
 

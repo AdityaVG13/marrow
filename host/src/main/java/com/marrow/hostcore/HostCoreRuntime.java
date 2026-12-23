@@ -99,6 +99,10 @@ public final class HostCoreRuntime {
     /** Native config key reporting whether draw-scoped G-buffer geometry rendered this frame. */
     public static final String CFG_BLOODSTREAM_GEOM_DRAWN = "bloodstream.geom_drawn";
 
+    /** Config key carrying {@link HostDiagRing#problemsJson} to the runtime, which serves it as {@code host_diag} in {@code GET /state}. */
+    static final String CFG_HOST_DIAG = "host.diag";
+    private static final int MAX_PUBLISHED_DIAG_CODES = 16;
+
     /** Native config key toggling vanilla directional block shading bypass ({@code "1"} = disabled). */
     public static final String CFG_BLOODSTREAM_OLD_LIGHTING_DISABLED = "bloodstream.old_lighting_disabled";
 
@@ -657,6 +661,8 @@ public final class HostCoreRuntime {
     };
     private volatile boolean bridgeInstalled;
     private volatile long clientTickCount;
+    private long publishedDiagCount;
+    private String publishedDiagJson = "[]";
     private volatile long serverTickCount;
     private volatile long frameCount;
     private volatile int lastOutFlags;
@@ -3669,6 +3675,7 @@ public final class HostCoreRuntime {
         drainClientCommands();
         drainSoundQueueIfPlayerAttached(mc);
         drainNativeDiag();
+        publishDiagnostics();
         return out;
     }
 
@@ -3696,6 +3703,7 @@ public final class HostCoreRuntime {
         drainJeiC2sPackets();
         if (dedicatedServer) {
             drainNativeDiag();
+            publishDiagnostics();
         }
         return out;
     }
@@ -6200,6 +6208,19 @@ public final class HostCoreRuntime {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
             }
+        }
+    }
+
+    private void publishDiagnostics() {
+        long recorded = diagRing.totalRecorded();
+        if (!initialized || !agentEnabled || recorded == publishedDiagCount) {
+            return;
+        }
+        String json = diagRing.problemsJson(MAX_PUBLISHED_DIAG_CODES);
+        // A busy runtime rejects the call; the count stays behind so the next tick tries again.
+        if (json.equals(publishedDiagJson) || backend.setConfig(0L, CFG_HOST_DIAG, json) == 0) {
+            publishedDiagCount = recorded;
+            publishedDiagJson = json;
         }
     }
 
