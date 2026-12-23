@@ -702,6 +702,7 @@ priv const RT_ICON_MODEL_MAX_TEXTURES: u64 = 64u64
 priv const RT_ICON_MODEL_MAX_RASTER_PX: u32 = 256u32
 priv const RT_MC_JAR_MAX_BYTES: u64 = 536_870_912u64
 priv const RT_MC_JAR_MAX_PNG_BYTES: u64 = 262_144u64
+priv const RT_MC_JAR_MAX_MODEL_BYTES: u64 = 262_144u64
 priv const RT_MC_JAR_MAX_ZIP_ENTRIES: u32 = 65_534u32
 priv const RT_MC_JAR_MAX_ZIP_UNCOMP: u64 = 1_073_741_824u64
 priv const RT_MC_JAR_MAX_ZIP_RATIO: u32 = 100u32
@@ -1174,6 +1175,8 @@ priv struct RtGlAux {
     pub mc_jar_raw: std.bytes.Bytes
     pub mc_jar_arch: Option<zip.ZipArchive>
     pub mc_jar_idx: zip.ZipIndex
+    pub mc_jar_vfs_indexed: bool
+    pub mc_jar_model_entries: Map<u64, u64>
     /// Staged owned-to-array migration waiting to publish before the next frame emits UI draws.
     pub pending_migrate_ready: bool
     pub pending_migrate_tex: u32
@@ -1289,6 +1292,8 @@ priv fn RtGlAux.new() -> RtGlAux {
         mc_jar_raw: std.bytes.Bytes.new(),
         mc_jar_arch: .None,
         mc_jar_idx: zip.ZipIndex.empty(),
+        mc_jar_vfs_indexed: false,
+        mc_jar_model_entries: Map.new<u64, u64>(),
         pending_migrate_ready: false,
         pending_migrate_tex: 0u32,
         pending_migrate_atlas_gen: 0u32,
@@ -1369,6 +1374,8 @@ priv fn rt_gl_aux_clear_mc_jar_cache(mut aux: RtGlAux) {
     aux.mc_jar_raw = std.bytes.Bytes.new()
     aux.mc_jar_arch = .None
     aux.mc_jar_idx = zip.ZipIndex.empty()
+    aux.mc_jar_vfs_indexed = false
+    aux.mc_jar_model_entries.clear()
 }
 
 priv fn rt_gl_aux_is_missing_cached(aux: RtGlAux, key: u64) -> bool {
@@ -1468,6 +1475,7 @@ priv fn rt_gl_aux_clear_vfs_index(mut aux: RtGlAux) {
     gpu.IconVfsIndex.clear(mut aux.icon_vfs)
     aux.icon_vfs_fb_hashes.clear()
     aux.icon_vfs_block_tints.clear()
+    aux.mc_jar_vfs_indexed = false
 }
 
 priv fn rt_gl_aux_clear_slot_tracking(mut aux: RtGlAux) {
@@ -3780,12 +3788,12 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
                         mut _replayed_ul,
                     )
                 }
-                gpu.VesselTerrainPipeline.set_camera(
-                    mut tp,
-                    rt_floor_section_coord(cam_x),
-                    rt_floor_section_coord(cam_y),
-                    rt_floor_section_coord(cam_z),
-                )
+                let csx: i32 = rt_floor_section_coord(cam_x)
+                let csy: i32 = rt_floor_section_coord(cam_y)
+                let csz: i32 = rt_floor_section_coord(cam_z)
+                if csx != tp.cam_sx || csy != tp.cam_sy || csz != tp.cam_sz {
+                    gpu.VesselTerrainPipeline.set_camera(mut tp, csx, csy, csz)
+                }
                 let remaining_rebuild: u32 = if max_rebuild_sections > aux.terrain_rebuilt_this_frame {
                     max_rebuild_sections - aux.terrain_rebuilt_this_frame
                 } else {
@@ -6538,6 +6546,85 @@ priv fn rt_gl_aux_ensure_mc_jar_loaded(mut aux: RtGlAux, core: RuntimeCore) need
     rt_gl_aux_reset_mc_jar_retry(mut aux)
 }
 
+priv fn rt_gl_aux_index_mc_jar_models(mut aux: RtGlAux) {
+    if !aux.mc_jar_loaded || aux.mc_jar_vfs_indexed {
+        return
+    }
+    let arch_opt: Option<zip.ZipArchive> =
+        std.mem.replace<Option<zip.ZipArchive>>(mut aux.mc_jar_arch, .None)
+    let .Some(arch) = arch_opt else {
+        return
+    }
+    let raw: [u8] = aux.mc_jar_raw.view_of()
+    let i: u64 = 0u64
+    let n: u64 = arch.entries.len()
+    while i < n {
+        let entry: zip.ZipEntry = arch.entries[i]
+        if !entry.is_dir
+            && !entry.is_symlink
+            && entry.uncomp_size > 0u64
+            && entry.uncomp_size <= RT_MC_JAR_MAX_MODEL_BYTES
+        {
+            let name: [u8] = zip.entry_name(raw, entry)
+            if name.len() >= RT_VFS_ICON_MIN_PATH_BYTES
+                && name.len() <= RT_VFS_ICON_MAX_PATH_BYTES
+                && rt_bytes_ends_with(name, ".json")
+                && (rt_bytes_starts_with(name, 0u64, "assets/minecraft/models/item/")
+                    || rt_bytes_starts_with(name, 0u64, "assets/minecraft/models/block/")
+                    || rt_bytes_starts_with(name, 0u64, "assets/minecraft/items/"))
+            {
+                let ph: u64 = prim.id_hash_full(name)
+                if ph != 0u64 {
+                    if aux.mc_jar_model_entries.lookup(ph).is_none() {
+                        aux.mc_jar_model_entries.insert(ph, i)
+                    }
+                    if !gpu.IconVfsIndex.has_asset_hash(aux.icon_vfs, ph) {
+                        gpu.IconVfsIndex.insert_path(mut aux.icon_vfs, name, ph)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    aux.mc_jar_arch = .Some(move arch)
+    aux.mc_jar_vfs_indexed = true
+}
+
+priv fn rt_gl_aux_copy_mc_jar_model(mut aux: RtGlAux, path_hash: u64) -> Option<Vec<u8>> {
+    if !aux.mc_jar_loaded || path_hash == 0u64 {
+        return .None
+    }
+    let .Some(ei) = aux.mc_jar_model_entries.lookup(path_hash) else {
+        return .None
+    }
+    let arch_opt: Option<zip.ZipArchive> =
+        std.mem.replace<Option<zip.ZipArchive>>(mut aux.mc_jar_arch, .None)
+    let .Some(arch) = arch_opt else {
+        return .None
+    }
+    let out: Option<Vec<u8>> = if ei < arch.entries.len() {
+        let entry: zip.ZipEntry = arch.entries[ei]
+        if !entry.is_dir
+            && !entry.is_symlink
+            && entry.uncomp_size > 0u64
+            && entry.uncomp_size <= RT_MC_JAR_MAX_MODEL_BYTES
+        {
+            let res: Result<Vec<u8>, zip.ZipError> =
+                try zip.read_entry(aux.mc_jar_raw.view_of(), entry, RT_MC_JAR_MAX_MODEL_BYTES, RT_MC_JAR_MAX_ZIP_RATIO)
+            match res {
+                .Ok { value } => .Some(move value),
+                .Err { .. } => .None,
+            }
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    aux.mc_jar_arch = .Some(move arch)
+    out
+}
+
 priv fn rt_gl_aux_copy_mc_jar_tex_load(mut aux: RtGlAux, core: RuntimeCore, tex_path: str) -> RtTexLoad needs {
     std.sys.Fs,
 } {
@@ -7171,6 +7258,7 @@ priv fn rt_icon_resolve_and_bake_node(
     tint_rgba: u32,
     elem_tint_rgba: u32,
     rtp: u32,
+    allow_mc_jar_models: bool,
     mut cache: RtIconTexCache,
 ) -> RtRichBake needs { sys.SysC, std.sys.Fs } {
     if node_idx < 0i32 || node_idx.to_u64() >= arena.len() || depth > RT_ICON_MODEL_MAX_CHAIN_DEPTH {
@@ -7209,6 +7297,7 @@ priv fn rt_icon_resolve_and_bake_node(
                 tint_rgba,
                 elem_tint_rgba,
                 rtp,
+                allow_mc_jar_models,
                 mut gui_cache,
             ) {
                 .Baked(rgba) => return .Baked(move rgba),
@@ -7231,6 +7320,7 @@ priv fn rt_icon_resolve_and_bake_node(
                 tint_rgba,
                 elem_tint_rgba,
                 rtp,
+                allow_mc_jar_models,
                 mut cache,
             ) {
                 .Baked(rgba) => return .Baked(move rgba),
@@ -7273,7 +7363,15 @@ priv fn rt_icon_resolve_and_bake_node(
         if vp.len() > 0u64 && depth < RT_ICON_MODEL_MAX_CHAIN_DEPTH {
             let vh: u64 = prim.id_hash_full(vp)
             if vh != 0u64 && !rt_icon_u64_vec_contains(visited, vh) {
-                if rt_gl_aux_copy_vfs_model_or_fallback(aux, core, vh) is .Some(pbytes) {
+                let pbytes_opt: Option<Vec<u8>> = match rt_gl_aux_copy_vfs_model_or_fallback(aux, core, vh) {
+                    .Some(vb) => .Some(move vb),
+                    .None => if allow_mc_jar_models {
+                        rt_gl_aux_copy_mc_jar_model(mut aux, vh)
+                    } else {
+                        .None
+                    },
+                }
+                if pbytes_opt is .Some(pbytes) {
                     visited.push(vh)
                     let p_arena: Vec<RtIconModelNode> = Vec.new<RtIconModelNode>()
                     let p_root: i32 = rt_icon_parse_model_node(
@@ -7293,6 +7391,7 @@ priv fn rt_icon_resolve_and_bake_node(
                             tint_rgba,
                             elem_tint_rgba,
                             rtp,
+                            allow_mc_jar_models,
                             mut cache,
                         )
                     }
@@ -7311,15 +7410,32 @@ priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
     if key == 0u64 {
         return (.Missing, 0u32)
     }
+    if gpu.IconVfsIndex.lookup_id(aux.icon_vfs, key).is_none() && core.mc_jar_path.len() > 0u64 {
+        if !aux.mc_jar_loaded {
+            rt_gl_aux_ensure_mc_jar_loaded(mut aux, core)
+        }
+        if aux.mc_jar_loaded && !aux.mc_jar_vfs_indexed {
+            rt_gl_aux_index_mc_jar_models(mut aux)
+        }
+    }
     let .Some(ent) = gpu.IconVfsIndex.lookup_id(aux.icon_vfs, key) else {
         return (.Missing, 0u32)
     }
     if rt_icon_kind_is_fluid_or_chem(ent.kind) {
         return (.Missing, 0u32)
     }
+    let is_mc: bool = std.bytes.eq(ent.ns, "minecraft")
+    if is_mc && aux.mc_jar_loaded && !aux.mc_jar_vfs_indexed {
+        rt_gl_aux_index_mc_jar_models(mut aux)
+    }
     let candidates: Vec<str> = Vec.new<str>()
     let ij_path: str = "assets/${ent.ns}/items/${ent.id}.json"
-    if rt_gl_aux_copy_vfs_asset(core, prim.id_hash_full(ij_path)) is .Some(ij_bytes) {
+    let ij_hash: u64 = prim.id_hash_full(ij_path)
+    let ij_opt: Option<Vec<u8>> = match rt_gl_aux_copy_vfs_asset(core, ij_hash) {
+        .Some(vb) => .Some(move vb),
+        .None => if is_mc { rt_gl_aux_copy_mc_jar_model(mut aux, ij_hash) } else { .None },
+    }
+    if ij_opt is .Some(ij_bytes) {
         let refs: Vec<str> = gpu.icon_parse_items_json_models(ij_bytes.view_of())
         let ri: u64 = 0u64
         while ri < refs.len() {
@@ -7343,7 +7459,11 @@ priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
         if vh == 0u64 {
             continue
         }
-        let .Some(mbytes) = rt_gl_aux_copy_vfs_model_or_fallback(aux, core, vh) else {
+        let mbytes_opt: Option<Vec<u8>> = match rt_gl_aux_copy_vfs_model_or_fallback(aux, core, vh) {
+            .Some(vb) => .Some(move vb),
+            .None => if is_mc { rt_gl_aux_copy_mc_jar_model(mut aux, vh) } else { .None },
+        }
+        let .Some(mbytes) = mbytes_opt else {
             continue
         }
         let arena: Vec<RtIconModelNode> = Vec.new<RtIconModelNode>()
@@ -7382,6 +7502,7 @@ priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
             ent.tint_rgba,
             elem_tint,
             rtp,
+            is_mc,
             mut cache,
         ) {
             .Baked(rgba) => return (.Baked(move rgba), rtp),

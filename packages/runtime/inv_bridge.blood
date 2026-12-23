@@ -479,7 +479,10 @@ pub fn rt_inv_apply_to_player_mirror(
 /// into `st` and mirrors it into `players` when `wire.HF_LOCAL_PLAYER_ENTITY` is non-zero.
 ///
 /// Reads `HF_PLAYER_INV_ADDR` (`0x0E8`) and `HF_PLAYER_INV_GEN` (`0x0F0`) in a single
-/// 1,008-byte stack copy when `host_gen != st.last_gen`.
+/// 1,008-byte stack copy when `host_gen != st.last_gen` or when a non-zero local player
+/// is missing from `players` or lags behind `host_gen`. Leaves `st.last_gen` unlatched
+/// while `HF_LOCAL_PLAYER_ENTITY` is `0` so an early `onPlayerJoin` snapshot never blocks
+/// mirroring once the client entity ID arrives (for example on fresh rejoin).
 pub fn rt_inv_sync_into_bridge(
     frame_bytes: [u8],
     mut st: RtInvState,
@@ -490,21 +493,42 @@ pub fn rt_inv_sync_into_bridge(
     }
     let addr: u64 = wire.get_u64_le(frame_bytes, wire.HF_PLAYER_INV_ADDR)
     let host_gen: u32 = wire.get_u32_le(frame_bytes, wire.HF_PLAYER_INV_GEN)
-    if addr == 0u64 || host_gen == st.last_gen {
+    if addr == 0u64 {
+        return false
+    }
+    let eid: u64 = if frame_bytes.len() >= wire.HF_LOCAL_PLAYER_ENTITY + 8u64 {
+        wire.get_u64_le(frame_bytes, wire.HF_LOCAL_PLAYER_ENTITY)
+    } else {
+        0u64
+    }
+    let gen_changed: bool = host_gen != st.last_gen
+    let need_player_sync: bool = eid != 0u64
+        && (host_gen != 0u32 || st.last_gen != 0u32)
+        && match world_mirror.get_player(players, eid) {
+            .Some(p) => p.inv_gen != host_gen,
+            .None => true,
+        }
+    if !gen_changed && !need_player_sync {
         return false
     }
     let raw: [u8; 1008] = [0u8; 1008]
     sys.SysC.msys_mem_copy(addr, mut raw)
-    if !rt_inv_decode_mirror(raw, host_gen, mut st) {
-        return false
-    }
-    if frame_bytes.len() >= wire.HF_LOCAL_PLAYER_ENTITY + 8u64 {
-        let eid: u64 = wire.get_u64_le(frame_bytes, wire.HF_LOCAL_PLAYER_ENTITY)
-        if eid != 0u64 {
-            let _ok: bool = world_mirror.decode_player_inv_snapshot(mut players, eid, host_gen, raw)
+    let updated: bool = false
+    if gen_changed {
+        let prev_gen: u32 = st.last_gen
+        if rt_inv_decode_mirror(raw, host_gen, mut st) {
+            updated = true
+            if eid == 0u64 {
+                st.last_gen = prev_gen
+            }
         }
     }
-    true
+    if eid != 0u64 && (updated || need_player_sync) {
+        if world_mirror.decode_player_inv_snapshot(mut players, eid, host_gen, raw) {
+            updated = true
+        }
+    }
+    updated
 }
 
 /// Pushes a v2 player-scoped 28-byte `wire.CMD_SET_PLAYER_SLOT` (`26`) record onto the

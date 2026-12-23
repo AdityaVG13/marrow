@@ -122,6 +122,7 @@ public final class ProxyFactoryTest {
             testDefaultBlockStateRegistration(verifier);
             testExplicitMbspDefaultOverridesStateBits(verifier);
             testAxisPlacementFromClickedFace();
+            testCustomDirectionPlacementOrientation();
             testMc21PatchPlanGbufferHooks(verifier);
             testUseOnTargetExtractionAndDispatch(verifier);
             testUntargetedItemUseClearsPriorTarget(verifier);
@@ -5239,6 +5240,145 @@ public final class ProxyFactoryTest {
         } finally {
             resetAll();
         }
+    }
+
+    private static void testCustomDirectionPlacementOrientation() throws Exception {
+        resetAll();
+        try {
+            // 1.21.1-style obfuscated symbols for StateHolder + UseOnContext + Direction + Property.
+            String propCls = DefProp.class.getName().replace('.', '/');
+            String dirCls = AxisDir26.class.getName().replace('.', '/');
+            String bspCls = AxisBsp26.class.getName().replace('.', '/');
+            SymbolTable sym = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
+                            bspCls, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
+                            propCls, "", SymbolTable.KIND_CLASS),
+                    new MvEntry("C\tnet/minecraft/core/Direction",
+                            dirCls, "", SymbolTable.KIND_CLASS)
+            )));
+            ProxyBlockFactory.setSymbols(MC_26_1_2, sym);
+
+            final DefProp propDir6 = new DefProp("direction",
+                    new String[] { "down", "up", "north", "south", "west", "east" },
+                    new Comparable<?>[] { DirVal.DOWN, DirVal.UP, DirVal.NORTH, DirVal.SOUTH, DirVal.WEST, DirVal.EAST });
+            final DefProp propH4 = new DefProp("direction",
+                    new String[] { "north", "east", "south", "west" },
+                    new Comparable<?>[] { "north", "east", "south", "west" });
+            final DefProp propBi12 = new DefProp("direction",
+                    new String[] { "north", "east", "south", "west",
+                            "up_north", "up_east", "up_south", "up_west",
+                            "down_north", "down_east", "down_south", "down_west" },
+                    new Comparable<?>[] { "north", "east", "south", "west",
+                            "up_north", "up_east", "up_south", "up_west",
+                            "down_north", "down_east", "down_south", "down_west" });
+
+            StatePropDef def6 = new StatePropDef(0, 1L, "refinedstorage:direction", "direction",
+                    ProxyBlockFactory.PROP_DIR, 3, 6, (short) 0, 2,
+                    new String[] { "north", "south", "east", "west", "up", "down" });
+            StatePropDef defH4 = new StatePropDef(1, 2L, "refinedstorage_h4:direction", "direction",
+                    ProxyBlockFactory.PROP_ENUM, 2, 4, (short) 0, 0,
+                    new String[] { "north", "east", "south", "west" });
+            StatePropDef defBi12 = new StatePropDef(2, 3L, "refinedstorage_bi:direction", "direction",
+                    ProxyBlockFactory.PROP_ENUM, 4, 12, (short) 0, 0,
+                    new String[] { "north", "east", "south", "west",
+                            "up_north", "up_east", "up_south", "up_west",
+                            "down_north", "down_east", "down_south", "down_west" });
+
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    401, 0, 0, new StatePropDef[] { def6 }, "refinedstorage:importer", ProxyBlockFactory.RENDER_CUTOUT));
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    402, 0, 0, new StatePropDef[] { defH4 }, "refinedstorage:disk_drive", ProxyBlockFactory.RENDER_SOLID));
+            ProxyBlockFactory.registerBlockState(new BlockStateSpec(
+                    403, 0, 0, new StatePropDef[] { defBi12 }, "refinedstorage:grid", ProxyBlockFactory.RENDER_SOLID));
+
+            ProxyBlockFactory.setPropertyResolver(new PropertyResolver() {
+                @Override
+                public Object resolve(StatePropDef def, int versionTag) {
+                    if (def == def6) {
+                        return propDir6;
+                    }
+                    if (def == defH4) {
+                        return propH4;
+                    }
+                    if (def == defBi12) {
+                        return propBi12;
+                    }
+                    return null;
+                }
+            });
+
+            DefState base6 = new DefState(Collections.<DefProp, Comparable<?>>singletonMap(propDir6, DirVal.NORTH));
+            DefState baseH4 = new DefState(Collections.<DefProp, Comparable<?>>singletonMap(propH4, "north"));
+            DefState baseBi12 = new DefState(Collections.<DefProp, Comparable<?>>singletonMap(propBi12, "north"));
+
+            // 6-way importer: clicked east face -> opposite west; clicked up face -> opposite down.
+            DirPlaceCtx ctxEastNorth = new DirPlaceCtx(DirVal.EAST, DirVal.NORTH);
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 401, base6, ctxEastNorth, MC_26_1_2)).get("direction") == DirVal.WEST,
+                    "6-way direction uses getClickedFace().getOpposite() (EAST -> WEST)");
+            DirPlaceCtx ctxUpWest = new DirPlaceCtx(DirVal.UP, DirVal.WEST);
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 401, base6, ctxUpWest, MC_26_1_2)).get("direction") == DirVal.DOWN,
+                    "6-way direction uses getClickedFace().getOpposite() (UP -> DOWN)");
+
+            // 4-way disk_drive & 12-way BiDirection grid: player looking north -> opposite south.
+            check("south".equals(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 402, baseH4, ctxEastNorth, MC_26_1_2)).get("direction")),
+                    "4-way direction uses getHorizontalDirection().getOpposite() (NORTH -> south)");
+            check("south".equals(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 403, baseBi12, ctxEastNorth, MC_26_1_2)).get("direction")),
+                    "12-way BiDirection uses getHorizontalDirection().getOpposite() (NORTH -> south)");
+            check("east".equals(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 403, baseBi12, ctxUpWest, MC_26_1_2)).get("direction")),
+                    "12-way BiDirection ignores vertical clicked face (WEST -> east)");
+
+            // Explicit custom PlacementHandler result takes precedence; null falls through.
+            final DefState overrideState = new DefState(Collections.<DefProp, Comparable<?>>singletonMap(propH4, "west"));
+            ProxyBlockFactory.setPlacementHandler(new PlacementHandler() {
+                @Override
+                public Object computePlacementState(
+                        Object block, int defId, BlockStateSpec spec, Object baseState, Object ctx, int versionTag) {
+                    return defId == 402 ? overrideState : null;
+                }
+            });
+            check(ProxyBlockFactory.getStateForPlacement(
+                    null, 402, baseH4, ctxEastNorth, MC_26_1_2) == overrideState,
+                    "explicit PlacementHandler non-null result is preserved");
+            check(((DefState) ProxyBlockFactory.getStateForPlacement(
+                    null, 401, base6, ctxEastNorth, MC_26_1_2)).get("direction") == DirVal.WEST,
+                    "null PlacementHandler result falls through to direction orientation");
+        } finally {
+            resetAll();
+        }
+    }
+
+    public enum DirVal {
+        DOWN(0), UP(1), NORTH(2), SOUTH(3), WEST(4), EAST(5);
+        private final int data3d;
+        DirVal(int data3d) { this.data3d = data3d; }
+        public int get3DDataValue() { return data3d; }
+        public DirVal getOpposite() {
+            switch (this) {
+                case DOWN: return UP;
+                case UP: return DOWN;
+                case NORTH: return SOUTH;
+                case SOUTH: return NORTH;
+                case WEST: return EAST;
+                default: return WEST;
+            }
+        }
+    }
+
+    public static final class DirPlaceCtx {
+        private final DirVal clicked;
+        private final DirVal horizontal;
+        public DirPlaceCtx(DirVal clicked, DirVal horizontal) {
+            this.clicked = clicked;
+            this.horizontal = horizontal;
+        }
+        public DirVal getClickedFace() { return clicked; }
+        public DirVal getHorizontalDirection() { return horizontal; }
     }
 
     public static final class AxisBsp26 {

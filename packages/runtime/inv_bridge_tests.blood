@@ -740,3 +740,57 @@ test "inv_bridge sync_into_bridge preserves full 64-bit hashes and count-1 hotba
         assert m8.item_hash == h_trap && m8.count == 1i32 && m8.meta_id == 0u32
     }
 }
+
+test "inv_bridge sync_into_bridge does not latch gen before local entity id arrives on rejoin" {
+    provide { sys.SysC, RtC } {
+        let inv_addr: u64 = RtC.mrt_alloc_zero(RT_INV_MIRROR_BYTES)
+        assert inv_addr != 0u64
+        defer RtC.mrt_free(inv_addr)
+
+        let raw: [u8; 1008] = [0u8; 1008]
+        let h_cobble: u64 = std.hash.xxh64("minecraft:cobblestone", 0u64)
+        let h_diamond: u64 = std.hash.xxh64("minecraft:diamond", 0u64)
+        ib_test_write_raw_slot(mut raw, 0u64, h_cobble, 16i32, 64i32, 0u64)
+        ib_test_write_raw_slot(mut raw, 7u64, h_diamond, 1i32, 64i32, 0u64)
+        sys.SysC.msys_mem_write(inv_addr, raw)
+
+        let frame: [u8; 4096] = [0u8; 4096]
+        wire.put_u64_le(mut frame, wire.HF_PLAYER_INV_ADDR, inv_addr)
+        wire.put_u32_le(mut frame, wire.HF_PLAYER_INV_GEN, 1u32)
+        // Server onPlayerJoin fires before client sets HF_LOCAL_PLAYER_ENTITY.
+        wire.put_u64_le(mut frame, wire.HF_LOCAL_PLAYER_ENTITY, 0u64)
+
+        let st: RtInvState = RtInvState.new()
+        let pm: world_mirror.PlayerMirror = world_mirror.PlayerMirror.new()
+        assert rt_inv_sync_into_bridge(frame, mut st, mut pm)
+        assert st.last_gen == 0u32
+        assert st.slots[0u64].item_key == h_cobble && st.slots[0u64].amount == 16i32
+        assert !world_mirror.player_exists(pm, 0u64)
+
+        // Once the client sets entity id 21 with the same host_gen = 1, mirror into players.
+        wire.put_u64_le(mut frame, wire.HF_LOCAL_PLAYER_ENTITY, 21u64)
+        assert rt_inv_sync_into_bridge(frame, mut st, mut pm)
+        assert st.last_gen == 1u32
+        assert world_mirror.player_exists(pm, 21u64)
+        let .Some(s0) = world_mirror.get_player_slot(pm, 21u64, 0u8) else { assert false; return }
+        let .Some(s7) = world_mirror.get_player_slot(pm, 21u64, 7u8) else { assert false; return }
+        assert s0.item_hash == h_cobble && s0.count == 16i32
+        assert s7.item_hash == h_diamond && s7.count == 1i32
+
+        // Steady state with same entity id and host_gen deduplicates cleanly.
+        assert !rt_inv_sync_into_bridge(frame, mut st, mut pm)
+
+        // Switching to a new entity id (e.g. rejoin/respawn) with the same host_gen still mirrors.
+        wire.put_u64_le(mut frame, wire.HF_LOCAL_PLAYER_ENTITY, 42u64)
+        assert rt_inv_sync_into_bridge(frame, mut st, mut pm)
+        let .Some(n0) = world_mirror.get_player_slot(pm, 42u64, 0u8) else { assert false; return }
+        assert n0.item_hash == h_cobble && n0.count == 16i32
+
+        // An existing player entry whose inv_gen lags behind host_gen also catches up.
+        assert world_mirror.upsert_player(mut pm, world_mirror.mirrored_player_new(99u64, 0u64, 0u64, "Steve"))
+        wire.put_u64_le(mut frame, wire.HF_LOCAL_PLAYER_ENTITY, 99u64)
+        assert rt_inv_sync_into_bridge(frame, mut st, mut pm)
+        let .Some(l0) = world_mirror.get_player_slot(pm, 99u64, 0u8) else { assert false; return }
+        assert l0.item_hash == h_cobble && l0.count == 16i32
+    }
+}

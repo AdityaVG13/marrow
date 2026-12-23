@@ -149,6 +149,11 @@ public final class ProxyBlockFactory {
             new ConcurrentHashMap<Integer, SymbolTable>();
     private static final ConcurrentHashMap<Integer, BlockStateSpec> BLOCK_STATES =
             new ConcurrentHashMap<Integer, BlockStateSpec>();
+    private static final ConcurrentHashMap<Integer, BoundStateProps> BOUND_STATE_PROPS =
+            new ConcurrentHashMap<Integer, BoundStateProps>();
+    private static final Map<Class<?>, VanillaStateReflectCache> STATE_REFLECT_CACHE =
+            new WeakHashMap<Class<?>, VanillaStateReflectCache>();
+    private static volatile VanillaStateReflectCache lastStateReflectCache;
     private static final ConcurrentHashMap<Integer, Boolean> ANALOG_SIGNALS =
             new ConcurrentHashMap<Integer, Boolean>();
     private static final ConcurrentHashMap<Integer, Boolean> CUSTOM_LOADER_BLOCKS =
@@ -1172,6 +1177,7 @@ public final class ProxyBlockFactory {
     public static void registerBlockState(BlockStateSpec spec) {
         Objects.requireNonNull(spec, "spec");
         BLOCK_STATES.put(Integer.valueOf(spec.defId), spec);
+        BOUND_STATE_PROPS.remove(Integer.valueOf(spec.defId));
         if ((spec.flags & BLK_EMITS_REDSTONE) != 0) {
             ANALOG_SIGNALS.put(Integer.valueOf(spec.defId), Boolean.TRUE);
         }
@@ -1877,6 +1883,11 @@ public final class ProxyBlockFactory {
         PENDING_INIT_PROPS.remove();
         SYMBOLS_BY_VERSION.clear();
         BLOCK_STATES.clear();
+        BOUND_STATE_PROPS.clear();
+        synchronized (STATE_REFLECT_CACHE) {
+            STATE_REFLECT_CACHE.clear();
+        }
+        lastStateReflectCache = null;
         ANALOG_SIGNALS.clear();
         CUSTOM_LOADER_BLOCKS.clear();
         synchronized (NO_OCCLUSION_METHOD_CACHE) {
@@ -2027,7 +2038,9 @@ public final class ProxyBlockFactory {
             return;
         }
         if (block != null) {
-            PENDING_INIT_PROPS.set(new BoundStateProps(block, boundDefs, props));
+            BoundStateProps bound = new BoundStateProps(block, boundDefs, props);
+            PENDING_INIT_PROPS.set(bound);
+            BOUND_STATE_PROPS.put(Integer.valueOf(resolvedDef), bound);
         }
         addPropertiesToBuilder(builder, props, tag);
     }
@@ -2104,10 +2117,10 @@ public final class ProxyBlockFactory {
             }
         }
         int sb = spec != null ? effectiveStateBits(spec) : 0;
-        if (sb == 0) {
+        if (sb == 0 && (spec == null || !specHasCustomDirectionProp(spec))) {
             return baseState;
         }
-        return applyVanillaPlacement(baseState, ctx, sb, tag);
+        return applyVanillaPlacement(baseState, ctx, spec, sb, tag);
     }
 
     /** Trampoline invoked by 1.7.10 {@code ProxyBlock_1_7_10.onBlockPlaced}. */
@@ -2135,30 +2148,18 @@ public final class ProxyBlockFactory {
         if (state == null) {
             return null;
         }
+        VanillaStateReflectCache rc = resolveStateReflectCache(state.getClass(), tag);
+        if (rc == null || rc.hasProp == null || rc.getVal == null || rc.waterloggedProp == null) {
+            return null;
+        }
         try {
-            ClassLoader cl = state.getClass().getClassLoader();
-            boolean is121 = (tag == MC_1_21_1);
-            Class<?> bspC = Class.forName(
-                    is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
-                    true, cl);
-            Class<?> propC = Class.forName(
-                    is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
-                    true, cl);
-            Object wlProp = bspC.getField(is121 ? "C" : "WATERLOGGED").get(null);
-            Method hasProp = state.getClass().getMethod(is121 ? "b" : "hasProperty", propC);
-            if (!Boolean.TRUE.equals(hasProp.invoke(state, wlProp))) {
+            if (!Boolean.TRUE.equals(rc.hasProp.invoke(state, rc.waterloggedProp))) {
                 return null;
             }
-            Method getVal = state.getClass().getMethod(is121 ? "c" : "getValue", propC);
-            if (!Boolean.TRUE.equals(getVal.invoke(state, wlProp))) {
+            if (!Boolean.TRUE.equals(rc.getVal.invoke(state, rc.waterloggedProp))) {
                 return null;
             }
-            Class<?> fluidsC = Class.forName(
-                    is121 ? "epf" : "net.minecraft.world.level.material.Fluids",
-                    true, cl);
-            Object water = fluidsC.getField(is121 ? "c" : "WATER").get(null);
-            return water.getClass().getMethod(is121 ? "a" : "getSource", boolean.class)
-                    .invoke(water, Boolean.FALSE);
+            return rc.waterSourceFluid;
         } catch (ReflectiveOperationException e) {
             logWarn("getFluidState", e);
             return null;
@@ -2177,7 +2178,7 @@ public final class ProxyBlockFactory {
                 stateKey = ex.stateKey(defId, state, tag);
                 face = ex.facing(defId, state, tag);
             } else {
-                face = extractVanillaFacing(state, tag);
+                face = extractVanillaFacing(defId, state, tag);
             }
         }
         int clampedFace = (face >= 0 && face < Msh2ShapeReader.FACE_COUNT) ? face : Msh2ShapeReader.FACE_NORTH;
@@ -3321,7 +3322,249 @@ public final class ProxyBlockFactory {
         return fallback;
     }
 
-    private static Object applyVanillaPlacement(Object baseState, Object ctx, int sb, int tag) {
+    private static boolean isDirectionEnumDef(StatePropDef def) {
+        if (def == null || def.kind != PROP_ENUM || def.enumValues.length < 4) {
+            return false;
+        }
+        boolean hasN = false;
+        boolean hasS = false;
+        boolean hasE = false;
+        boolean hasW = false;
+        for (int i = 0; i < def.enumValues.length; i++) {
+            String v = def.enumValues[i];
+            if (v == null) {
+                continue;
+            }
+            if ("north".equalsIgnoreCase(v)) {
+                hasN = true;
+            } else if ("south".equalsIgnoreCase(v)) {
+                hasS = true;
+            } else if ("east".equalsIgnoreCase(v)) {
+                hasE = true;
+            } else if ("west".equalsIgnoreCase(v)) {
+                hasW = true;
+            }
+        }
+        return hasN && hasS && hasE && hasW;
+    }
+
+    private static boolean directionDefAllowsVertical(StatePropDef def) {
+        if (def == null) {
+            return false;
+        }
+        if (def.enumValues.length > 0) {
+            for (int i = 0; i < def.enumValues.length; i++) {
+                String v = def.enumValues[i];
+                if ("up".equalsIgnoreCase(v) || "down".equalsIgnoreCase(v)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+        return def.kind == PROP_DIR && def.valueCount > 4;
+    }
+
+    private static boolean isPlacementDirectionProp(StatePropDef def) {
+        if (def == null) {
+            return false;
+        }
+        if (!"direction".equals(def.propertyName) && !"facing".equals(def.propertyName)) {
+            return false;
+        }
+        return def.kind == PROP_DIR || isDirectionEnumDef(def);
+    }
+
+    private static boolean specHasCustomDirectionProp(BlockStateSpec spec) {
+        if (spec == null || spec.props.length == 0) {
+            return false;
+        }
+        for (int i = 0; i < spec.props.length; i++) {
+            if (isPlacementDirectionProp(spec.props[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static Object findBoundProperty(int defId, String propName) {
+        BoundStateProps bound = BOUND_STATE_PROPS.get(Integer.valueOf(defId));
+        if (bound == null) {
+            return null;
+        }
+        int n = Math.min(bound.defs.size(), bound.props.size());
+        for (int i = 0; i < n; i++) {
+            StatePropDef d = bound.defs.get(i);
+            if (d != null && propName.equals(d.propertyName)) {
+                return bound.props.get(i);
+            }
+        }
+        return null;
+    }
+
+    private static Method findPublicNoArgMethod(Class<?> cls, String name) {
+        Class<?> c = cls;
+        while (c != null && c != Object.class) {
+            try {
+                Method m = c.getMethod(name);
+                if (!Modifier.isStatic(m.getModifiers()) && m.getReturnType() != void.class) {
+                    return m;
+                }
+            } catch (NoSuchMethodException ignored) {
+                // Continue walking hierarchy.
+            }
+            c = c.getSuperclass();
+        }
+        return null;
+    }
+
+    private static Object invokePlacementDirection(Object ctx, SymbolTable syms, ClassLoader cl, boolean sixWay, boolean is121)
+            throws ReflectiveOperationException {
+        String dirDesc = "()L" + MOJANG_DIRECTION + ";";
+        Class<?> ctxCls = ctx.getClass();
+        Class<?> dirCls = syms != null ? resolveOptionalClass(syms, MOJANG_DIRECTION, cl) : null;
+        String mojangName = sixWay ? "getClickedFace" : "getHorizontalDirection";
+        String fallbackName = sixWay ? (is121 ? "k" : "getClickedFace") : (is121 ? "g" : "getHorizontalDirection");
+        Method mDir = null;
+        if (syms != null) {
+            mDir = resolveNoArgMethod(ctxCls, syms, MOJANG_USE_ON_CONTEXT, mojangName, dirDesc, dirCls);
+            if (mDir == null) {
+                mDir = resolveNoArgMethod(ctxCls, syms, MOJANG_BLOCK_PLACE_CONTEXT, mojangName, dirDesc, dirCls);
+            }
+        }
+        if (mDir == null) {
+            mDir = findPublicNoArgMethod(ctxCls, fallbackName);
+        }
+        if (mDir == null) {
+            return null;
+        }
+        ensureAccessible(mDir, mDir.getModifiers(), mDir.getDeclaringClass());
+        Object dir = mDir.invoke(ctx);
+        if (dir == null) {
+            return null;
+        }
+        Method mOpp = syms != null
+                ? resolveNoArgMethod(dir.getClass(), syms, MOJANG_DIRECTION, "getOpposite", dirDesc, dirCls)
+                : null;
+        if (mOpp == null) {
+            mOpp = findPublicNoArgMethod(dir.getClass(), is121 ? "g" : "getOpposite");
+        }
+        if (mOpp == null) {
+            return null;
+        }
+        ensureAccessible(mOpp, mOpp.getModifiers(), mOpp.getDeclaringClass());
+        return mOpp.invoke(dir);
+    }
+
+    private static Object applyCustomDirectionPlacement(
+            Object state, Object ctx, BlockStateSpec spec, int sb, int tag, ClassLoader cl) {
+        if (spec == null || !specHasCustomDirectionProp(spec)) {
+            return state;
+        }
+        boolean is121 = (tag == MC_1_21_1);
+        ClassLoader useCl = cl != null ? cl : ctx.getClass().getClassLoader();
+        SymbolTable syms = resolveSymbolsForTag(tag);
+        Class<?> propCls = syms != null ? resolveOptionalClass(syms, MOJANG_PROPERTY, useCl) : null;
+        if (propCls == null && useCl != null) {
+            try {
+                propCls = Class.forName(
+                        is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
+                        true, useCl);
+            } catch (ClassNotFoundException ignored) {
+                propCls = null;
+            }
+        }
+        String mHasName = syms != null
+                ? symMethod(syms, MOJANG_STATE_HOLDER, "hasProperty", "(L" + MOJANG_PROPERTY + ";)Z",
+                        is121 ? "b" : "hasProperty")
+                : (is121 ? "b" : "hasProperty");
+        String mSetName = syms != null
+                ? symMethod(syms, MOJANG_STATE_HOLDER, "setValue",
+                        "(L" + MOJANG_PROPERTY + ";Ljava/lang/Comparable;)Ljava/lang/Object;",
+                        is121 ? "a" : "setValue")
+                : (is121 ? "a" : "setValue");
+        Class<?> stateCls = state.getClass();
+        Method hasProp = findPropertyPredicateMethod(stateCls, mHasName, propCls);
+        Method setVal = findSetValueMethod(stateCls, mSetName, propCls);
+        if (setVal == null) {
+            return state;
+        }
+        Class<?> hasPropParam = hasProp != null ? hasProp.getParameterTypes()[0] : null;
+        Class<?> propParam = setVal.getParameterTypes()[0];
+        Class<?> valParam = setVal.getParameterTypes()[1];
+        Object current = state;
+        for (int i = 0; i < spec.props.length; i++) {
+            StatePropDef def = spec.props[i];
+            if (!isPlacementDirectionProp(def)) {
+                continue;
+            }
+            if ("facing".equals(def.propertyName) && (sb & (STATE_FACING_6 | STATE_FACING)) != 0) {
+                continue;
+            }
+            Object prop = findBoundProperty(spec.defId, def.propertyName);
+            if (prop == null) {
+                prop = resolveRuntimeProperty(def, useCl, tag);
+            }
+            if (prop == null || !propParam.isInstance(prop)) {
+                continue;
+            }
+            try {
+                if (hasProp != null && hasPropParam.isInstance(prop)) {
+                    ensureAccessible(hasProp, hasProp.getModifiers(), hasProp.getDeclaringClass());
+                    if (!Boolean.TRUE.equals(hasProp.invoke(current, prop))) {
+                        continue;
+                    }
+                }
+                boolean sixWay = directionDefAllowsVertical(def);
+                Object opp = invokePlacementDirection(ctx, syms, useCl, sixWay, is121);
+                if (opp == null) {
+                    continue;
+                }
+                Object val = null;
+                if (def.kind == PROP_DIR && valParam.isInstance(opp)) {
+                    val = opp;
+                }
+                if (val == null || def.kind == PROP_ENUM) {
+                    int faceIdx = extractDirectionFace(opp, tag);
+                    String serialized = (faceIdx >= 0 && faceIdx < DIR6_NAMES.length)
+                            ? DIR6_NAMES[faceIdx]
+                            : null;
+                    if (!isNullOrEmpty(serialized)) {
+                        Method parseMethod = resolvePropertyParseMethod(prop.getClass(), propCls, syms);
+                        if (parseMethod != null) {
+                            ensureAccessible(parseMethod, parseMethod.getModifiers(), parseMethod.getDeclaringClass());
+                            Object parsed = parseMethod.invoke(prop, serialized);
+                            if (parsed instanceof Optional<?>) {
+                                Optional<?> opt = (Optional<?>) parsed;
+                                if (opt.isPresent()) {
+                                    val = opt.get();
+                                }
+                            }
+                        }
+                        if (val == null && def.kind == PROP_ENUM) {
+                            val = resolveEnumConstantByProperty(prop, propCls, syms, serialized, -1);
+                        }
+                        if (val == null && def.kind == PROP_DIR && syms != null) {
+                            val = readMappedEnumConstant(syms, useCl, MOJANG_DIRECTION,
+                                    serialized.toUpperCase(Locale.ROOT));
+                        }
+                    }
+                }
+                if (val != null && valParam.isInstance(val)) {
+                    ensureAccessible(setVal, setVal.getModifiers(), setVal.getDeclaringClass());
+                    Object updated = setVal.invoke(current, prop, val);
+                    if (updated != null) {
+                        current = updated;
+                    }
+                }
+            } catch (ReflectiveOperationException | RuntimeException e) {
+                logWarn("applyVanillaPlacement.direction(" + def.propertyName + ")", e);
+            }
+        }
+        return current;
+    }
+
+    private static Object applyVanillaPlacement(
+            Object baseState, Object ctx, BlockStateSpec spec, int sb, int tag) {
         if (tag == MC_1_7_10) {
             return baseState;
         }
@@ -3374,6 +3617,9 @@ public final class ProxyBlockFactory {
         }
         if ((sb & STATE_AXIS) != 0) {
             state = applyVanillaAxisPlacement(state, ctx, tag, cl);
+        }
+        if (spec != null) {
+            state = applyCustomDirectionPlacement(state, ctx, spec, sb, tag, cl);
         }
         return state;
     }
@@ -3501,9 +3747,56 @@ public final class ProxyBlockFactory {
         return fallback;
     }
 
-    private static int extractVanillaFacing(Object state, int tag) {
+    private static final class VanillaStateReflectCache {
+        final WeakReference<Class<?>> stateClsRef;
+        final int tag;
+        final Method hasProp;
+        final Method getVal;
+        final Object facingProp;
+        final Object hFacingProp;
+        final Object waterloggedProp;
+        final Object waterSourceFluid;
+        final Method dir3dValue;
+
+        VanillaStateReflectCache(
+                Class<?> stateCls, int tag, Method hasProp, Method getVal,
+                Object facingProp, Object hFacingProp, Object waterloggedProp,
+                Object waterSourceFluid, Method dir3dValue) {
+            this.stateClsRef = new WeakReference<Class<?>>(stateCls);
+            this.tag = tag;
+            this.hasProp = hasProp;
+            this.getVal = getVal;
+            this.facingProp = facingProp;
+            this.hFacingProp = hFacingProp;
+            this.waterloggedProp = waterloggedProp;
+            this.waterSourceFluid = waterSourceFluid;
+            this.dir3dValue = dir3dValue;
+        }
+    }
+
+    private static VanillaStateReflectCache resolveStateReflectCache(Class<?> stateCls, int tag) {
+        VanillaStateReflectCache fast = lastStateReflectCache;
+        if (fast != null && fast.tag == tag && fast.stateClsRef.get() == stateCls) {
+            return fast;
+        }
+        synchronized (STATE_REFLECT_CACHE) {
+            VanillaStateReflectCache cached = STATE_REFLECT_CACHE.get(stateCls);
+            if (cached != null && cached.tag == tag) {
+                lastStateReflectCache = cached;
+                return cached;
+            }
+            VanillaStateReflectCache built = buildStateReflectCache(stateCls, tag);
+            if (built != null) {
+                STATE_REFLECT_CACHE.put(stateCls, built);
+                lastStateReflectCache = built;
+            }
+            return built;
+        }
+    }
+
+    private static VanillaStateReflectCache buildStateReflectCache(Class<?> stateCls, int tag) {
         boolean is121 = (tag == MC_1_21_1);
-        ClassLoader cl = state.getClass().getClassLoader();
+        ClassLoader cl = stateCls.getClassLoader();
         try {
             Class<?> bspC = Class.forName(
                     is121 ? "dts" : "net.minecraft.world.level.block.state.properties.BlockStateProperties",
@@ -3511,20 +3804,115 @@ public final class ProxyBlockFactory {
             Class<?> propC = Class.forName(
                     is121 ? "duf" : "net.minecraft.world.level.block.state.properties.Property",
                     true, cl);
-            Method hasProp = state.getClass().getMethod(is121 ? "b" : "hasProperty", propC);
-            Method getVal = state.getClass().getMethod(is121 ? "c" : "getValue", propC);
-            String[] fields = is121 ? new String[] { "P", "R" } : new String[] { "FACING", "HORIZONTAL_FACING" };
-            for (int i = 0; i < fields.length; i++) {
-                Object prop = bspC.getField(fields[i]).get(null);
-                if (Boolean.TRUE.equals(hasProp.invoke(state, prop))) {
-                    Object dir = getVal.invoke(state, prop);
-                    return extractDirectionFace(dir, tag);
+            Method hasProp = stateCls.getMethod(is121 ? "b" : "hasProperty", propC);
+            Method getVal = stateCls.getMethod(is121 ? "c" : "getValue", propC);
+            Object facingProp = bspC.getField(is121 ? "P" : "FACING").get(null);
+            Object hFacingProp = bspC.getField(is121 ? "R" : "HORIZONTAL_FACING").get(null);
+            Object wlProp = null;
+            Object waterSource = null;
+            try {
+                wlProp = bspC.getField(is121 ? "C" : "WATERLOGGED").get(null);
+                Class<?> fluidsC = Class.forName(
+                        is121 ? "epf" : "net.minecraft.world.level.material.Fluids",
+                        true, cl);
+                Object water = fluidsC.getField(is121 ? "c" : "WATER").get(null);
+                if (water != null) {
+                    waterSource = water.getClass().getMethod(is121 ? "a" : "getSource", boolean.class)
+                            .invoke(water, Boolean.FALSE);
+                }
+            } catch (ReflectiveOperationException ignored) {
+                wlProp = null;
+                waterSource = null;
+            }
+            Method dir3d = null;
+            try {
+                Class<?> dirC = Class.forName(is121 ? "ji" : "net.minecraft.core.Direction", true, cl);
+                dir3d = dirC.getMethod(is121 ? "d" : "get3DDataValue");
+            } catch (ReflectiveOperationException ignored) {
+                dir3d = null;
+            }
+            return new VanillaStateReflectCache(
+                    stateCls, tag, hasProp, getVal, facingProp, hFacingProp, wlProp, waterSource, dir3d);
+        } catch (ReflectiveOperationException e) {
+            logWarn("buildStateReflectCache", e);
+            return null;
+        }
+    }
+
+    private static int faceIndexFromName(String name) {
+        if (name == null) {
+            return -1;
+        }
+        String low = name.toLowerCase(Locale.ROOT);
+        for (int i = 0; i < DIR6_NAMES.length; i++) {
+            if (DIR6_NAMES[i].equals(low)) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
+    private static int extractVanillaFacing(int defId, Object state, int tag) {
+        BlockStateSpec spec = BLOCK_STATES.get(Integer.valueOf(defId));
+        if (spec != null && (spec.stateBits & (STATE_FACING | STATE_FACING_6)) == 0
+                && !specHasCustomDirectionProp(spec)) {
+            return Msh2ShapeReader.FACE_NORTH;
+        }
+        VanillaStateReflectCache rc = resolveStateReflectCache(state.getClass(), tag);
+        if (rc == null || rc.hasProp == null || rc.getVal == null) {
+            return Msh2ShapeReader.FACE_NORTH;
+        }
+        try {
+            if (rc.facingProp != null && Boolean.TRUE.equals(rc.hasProp.invoke(state, rc.facingProp))) {
+                Object dir = rc.getVal.invoke(state, rc.facingProp);
+                return extractDirectionFaceCached(dir, rc.dir3dValue, tag);
+            }
+            if (rc.hFacingProp != null && Boolean.TRUE.equals(rc.hasProp.invoke(state, rc.hFacingProp))) {
+                Object dir = rc.getVal.invoke(state, rc.hFacingProp);
+                return extractDirectionFaceCached(dir, rc.dir3dValue, tag);
+            }
+            if (spec != null) {
+                for (int i = 0; i < spec.props.length; i++) {
+                    StatePropDef def = spec.props[i];
+                    if (!isPlacementDirectionProp(def)) {
+                        continue;
+                    }
+                    Object prop = findBoundProperty(defId, def.propertyName);
+                    if (prop != null && Boolean.TRUE.equals(rc.hasProp.invoke(state, prop))) {
+                        Object raw = rc.getVal.invoke(state, prop);
+                        if (raw != null) {
+                            if (def.kind == PROP_DIR) {
+                                return extractDirectionFaceCached(raw, rc.dir3dValue, tag);
+                            }
+                            int byName = faceIndexFromName(raw instanceof Enum<?> ? ((Enum<?>) raw).name() : raw.toString());
+                            if (byName >= 0) {
+                                return byName;
+                            }
+                        }
+                    }
                 }
             }
         } catch (ReflectiveOperationException e) {
             logWarn("extractVanillaFacing", e);
         }
         return Msh2ShapeReader.FACE_NORTH;
+    }
+
+    private static int extractDirectionFaceCached(Object dir, Method dir3dValue, int tag) {
+        if (dir == null) {
+            return PortMirrorContainer.FACE_NONE;
+        }
+        if (dir3dValue != null && dir3dValue.getDeclaringClass().isInstance(dir)) {
+            try {
+                Object val = dir3dValue.invoke(dir);
+                if (val instanceof Number) {
+                    return ((Number) val).intValue();
+                }
+            } catch (ReflectiveOperationException ignored) {
+                // Fall through to generic lookup.
+            }
+        }
+        return extractDirectionFace(dir, tag);
     }
 
     private static int extractDirectionFace(Object dir, int tag) {
