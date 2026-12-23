@@ -824,6 +824,10 @@ public final class MinecraftAdapter21
         this.diag = runtime.diagnostics();
         this.lastComponentBridgeEpoch = runtime.componentBridge().clearEpoch();
         Arrays.fill(this.dirtyDedupKeys, DIRTY_DEDUP_EMPTY);
+        ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+        if (gb != null) {
+            gb.setFastHostStateRestore(true);
+        }
     }
 
     public HostCoreRuntime runtime() { return runtime; }
@@ -2380,8 +2384,10 @@ public final class MinecraftAdapter21
             ShaderShadowPassDriver driver = this.shadowDriver;
             if (driver == null) {
                 driver = new ShaderShadowPassDriver(diag);
+                driver.setFastHostStateRestore(true);
                 this.shadowDriver = driver;
             }
+            gb.setFastHostStateRestore(true);
             int res = gb.getShadowResolution();
             if (res <= 0) {
                 res = ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION;

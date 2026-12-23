@@ -3053,7 +3053,28 @@ priv fn rt_gl_aux_ensure_terrain_pipe_ready(mut aux: RtGlAux) -> bool needs { gl
     true
 }
 
-priv const RT_TERRAIN_REBUILD_BUDGET: u32 = 8u32
+priv const RT_TERRAIN_REBUILD_BUDGET: u32 = 16u32
+priv const RT_TERRAIN_REBUILD_BURST_BUDGET: u32 = 48u32
+priv const RT_TERRAIN_REBUILD_BURST_PENDING: u64 = 64u64
+priv const RT_TERRAIN_REBUILD_BURST_FRAMES: u64 = 240u64
+priv const RT_TERRAIN_UPLOAD_STEADY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const RT_TERRAIN_UPLOAD_BURST_BYTES: u64 = 12u64 * 1024u64 * 1024u64
+
+priv fn rt_terrain_rebuild_budget_for_frame(
+    base_budget: u32,
+    pending_sections: u64,
+    frame_index: u64,
+) -> u32 {
+    if base_budget == 0u32 {
+        return 0u32
+    }
+    if pending_sections > RT_TERRAIN_REBUILD_BURST_PENDING || frame_index < RT_TERRAIN_REBUILD_BURST_FRAMES {
+        if RT_TERRAIN_REBUILD_BURST_BUDGET > base_budget {
+            return RT_TERRAIN_REBUILD_BURST_BUDGET
+        }
+    }
+    base_budget
+}
 priv const RT_TERRAIN_COORD_CLAMP_F64: f64 = 3.4e10f64
 
 priv fn rt_floor_section_coord(v: f64) -> i32 {
@@ -3710,6 +3731,8 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
         cam_z,
         max_rebuild_sections,
         true,
+        0u64,
+        false,
     )
 }
 
@@ -3721,6 +3744,8 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
     cam_z: f64,
     max_rebuild_sections: u32,
     begin_frame: bool,
+    frame_index: u64,
+    allow_burst: bool,
 ) -> bool needs { gl_api.GlDispatch, RtC } {
     if !gl_ready {
         return false
@@ -3794,8 +3819,32 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
                 if csx != tp.cam_sx || csy != tp.cam_sy || csz != tp.cam_sz {
                     gpu.VesselTerrainPipeline.set_camera(mut tp, csx, csy, csz)
                 }
-                let remaining_rebuild: u32 = if max_rebuild_sections > aux.terrain_rebuilt_this_frame {
-                    max_rebuild_sections - aux.terrain_rebuilt_this_frame
+                let pending_sections: u64 = std.u64.saturating_add(
+                    tp.scheduler.stats.queued_immediate,
+                    tp.scheduler.stats.queued_async,
+                )
+                let eff_rebuild_budget: u32 = if allow_burst {
+                    rt_terrain_rebuild_budget_for_frame(max_rebuild_sections, pending_sections, frame_index)
+                } else {
+                    max_rebuild_sections
+                }
+                if tp.initialized && allow_burst {
+                    let cur_secs: u32 = tp.budget.max_async_sections
+                    let cur_bytes: u64 = tp.budget.max_async_bytes
+                    let managed_budget: bool = (cur_secs == 32u32 && cur_bytes == RT_TERRAIN_UPLOAD_STEADY_BYTES)
+                        || (cur_secs == RT_TERRAIN_REBUILD_BURST_BUDGET && cur_bytes == RT_TERRAIN_UPLOAD_BURST_BYTES)
+                    if managed_budget {
+                        let is_burst: bool = eff_rebuild_budget > max_rebuild_sections
+                        tp.budget.max_async_sections = if is_burst { eff_rebuild_budget } else { 32u32 }
+                        tp.budget.max_async_bytes = if is_burst {
+                            RT_TERRAIN_UPLOAD_BURST_BYTES
+                        } else {
+                            RT_TERRAIN_UPLOAD_STEADY_BYTES
+                        }
+                    }
+                }
+                let remaining_rebuild: u32 = if eff_rebuild_budget > aux.terrain_rebuilt_this_frame {
+                    eff_rebuild_budget - aux.terrain_rebuilt_this_frame
                 } else {
                     0u32
                 }

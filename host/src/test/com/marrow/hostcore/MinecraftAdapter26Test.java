@@ -4111,7 +4111,10 @@ public final class MinecraftAdapter26Test {
             });
         }
         try (StandardJavaFileManager fm = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8)) {
-            List<String> opts = Arrays.asList("--release", "8", "-Xlint:-options", "-d", outDir.toString());
+            boolean isJdk8 = System.getProperty("java.specification.version", "").startsWith("1.");
+            List<String> opts = isJdk8
+                ? Arrays.asList("-source", "8", "-target", "8", "-Xlint:-options", "-d", outDir.toString())
+                : Arrays.asList("--release", "8", "-Xlint:-options", "-d", outDir.toString());
             Boolean ok = compiler.getTask(null, fm, null, opts, null, units).call();
             check(Boolean.TRUE.equals(ok), "synthetic 26.1.2 stubs compiled");
         }

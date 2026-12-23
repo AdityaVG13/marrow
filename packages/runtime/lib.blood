@@ -2147,6 +2147,97 @@ priv fn rt_v3_is_zero(v: math.V3) -> bool {
     std.f32.abs(v.x) <= 1.0e-6f32 && std.f32.abs(v.y) <= 1.0e-6f32 && std.f32.abs(v.z) <= 1.0e-6f32
 }
 
+// Generous chunk-section diagonal margin (16 * sqrt(3) ~= 27.71 blocks) so shadow casters
+// near the orthographic shadow-box boundary never pop or get clipped.
+priv const RT_SHADOW_FRUSTUM_MARGIN: f32 = 28.0f32
+
+priv fn rt_shadow_mats_valid(shadow_mv: math.M4, shadow_proj: math.M4) -> bool {
+    rt_m4_is_finite(shadow_mv)
+        && !rt_is_zero_mat4(shadow_mv)
+        && rt_m4_is_finite(shadow_proj)
+        && !rt_is_zero_mat4(shadow_proj)
+        && !rt_is_identity_mat4(shadow_proj)
+}
+
+priv fn rt_build_shadow_frustum(
+    shadow_mv: math.M4,
+    shadow_proj: math.M4,
+    shadow_distance: f32,
+    render_mul: f32,
+) -> math.Frustum {
+    if !rt_shadow_mats_valid(shadow_mv, shadow_proj) {
+        return gpu.frustum_open_all()
+    }
+    let vp: math.M4 = math.m4_mul(shadow_proj, shadow_mv)
+    if !rt_m4_is_finite(vp) || rt_is_zero_mat4(vp) {
+        return gpu.frustum_open_all()
+    }
+    let fr: math.Frustum = math.frustum_from_vp(vp)
+    let eff_mul: f32 = if std.f32.is_finite(render_mul) && render_mul > 0.0f32 {
+        render_mul
+    } else {
+        1.0f32
+    }
+    let has_dist: bool = std.f32.is_finite(shadow_distance) && shadow_distance > 1.0f32
+    // Include +16.0 blocks beyond RT_SHADOW_FRUSTUM_MARGIN to cover shadowIntervalSize snapping.
+    let max_side_w: f32 = if has_dist {
+        shadow_distance * eff_mul + RT_SHADOW_FRUSTUM_MARGIN + 16.0f32
+    } else {
+        0.0f32
+    }
+    let any_valid: bool = false
+    for i in 0..6u64 {
+        let p: math.V4 = fr.planes[i]
+        let nlen2: f32 = p.x * p.x + p.y * p.y + p.z * p.z
+        if std.f32.is_finite(nlen2) && nlen2 > 0.25f32 && std.f32.is_finite(p.w) {
+            any_valid = true
+            let nw: f32 = p.w + RT_SHADOW_FRUSTUM_MARGIN
+            if has_dist && i < 4u64 && nw > max_side_w {
+                nw = max_side_w
+            }
+            if std.f32.is_finite(nw) {
+                fr.planes[i] = math.v4(p.x, p.y, p.z, nw)
+            }
+        }
+    }
+    if !any_valid {
+        return gpu.frustum_open_all()
+    }
+    fr
+}
+
+priv fn rt_resolve_shadow_frustum(bs: bloodstream.BloodstreamState, frame_bytes: [u8]) -> math.Frustum {
+    let shadow_dist: f32 = match bs.active_zip_pack {
+        .Some(idx) => {
+            let i: u64 = idx.to_u64()
+            if i < bs.zip_packs.len() { bs.zip_packs[i].shadow_distance } else { 0.0f32 }
+        },
+        .None => 0.0f32,
+    }
+    if bloodstream.bs_has_pending_msfu(bs) {
+        let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
+        if gpu.parse_msfu_uniforms(pending) is .Some((mf, _dim_id)) {
+            if rt_shadow_mats_valid(mf.shadow_model_view, mf.shadow_projection) {
+                return rt_build_shadow_frustum(mf.shadow_model_view, mf.shadow_projection, shadow_dist, 1.0f32)
+            }
+        }
+    }
+    let ubo_end: u64 = wire.UBO_OFFSET + wire.UBO_SHADOW_PROJ + 64u64
+    if frame_bytes.len() >= ubo_end {
+        let ubo_mv: math.M4 = math.m4_read_le(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MV)
+        let ubo_proj: math.M4 = math.m4_read_le(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_PROJ)
+        if rt_shadow_mats_valid(ubo_mv, ubo_proj) {
+            return rt_build_shadow_frustum(ubo_mv, ubo_proj, shadow_dist, 1.0f32)
+        }
+    }
+    let bs_mv: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_MV)
+    let bs_proj: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_PROJ)
+    if rt_shadow_mats_valid(bs_mv, bs_proj) {
+        return rt_build_shadow_frustum(bs_mv, bs_proj, shadow_dist, 1.0f32)
+    }
+    gpu.frustum_open_all()
+}
+
 priv fn rt_msfu_has_identity_camera(mf: gpu.StdUniformFrame) -> bool {
     let proj_unpop: bool = rt_is_identity_mat4(mf.gbuffer_projection) || rt_is_zero_mat4(mf.gbuffer_projection)
     let mv_unpop: bool = rt_is_identity_mat4(mf.gbuffer_model_view) || rt_is_zero_mat4(mf.gbuffer_model_view)
@@ -6612,6 +6703,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                     fb_cam_z,
                     RT_TERRAIN_REBUILD_BUDGET,
                     true,
+                    wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
+                    true,
                 ),
             )
         } else {
@@ -6994,6 +7087,8 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 cam_z,
                 RT_TERRAIN_REBUILD_BUDGET,
                 false,
+                wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
+                true,
             )
             rt_set_bridge_terrain_host_pass_active(bh, tp_active)
             let raw_req_mask: u32 = core.frame.bytes[wire.HF_TERRAIN_REQ_PASS_MASK].to_u32()
@@ -7032,7 +7127,9 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 let proj_ok: bool = rt_m4_is_finite(raw_proj) && !rt_is_zero_mat4(raw_proj)
                 let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
                 let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
-                let frustum: math.Frustum = if !is_shadow_req && mv_ok && proj_ok {
+                let frustum: math.Frustum = if is_shadow_req {
+                    rt_resolve_shadow_frustum(mods.bloodstream, core.frame.bytes)
+                } else if mv_ok && proj_ok {
                     math.frustum_from_vp(math.m4_mul(proj_mat, mv_mat))
                 } else {
                     gpu.frustum_open_all()

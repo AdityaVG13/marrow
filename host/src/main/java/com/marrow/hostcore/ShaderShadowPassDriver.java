@@ -179,6 +179,10 @@ public final class ShaderShadowPassDriver {
     private long skippedPasses;
     private long shadowTex1CopyCount;
     private boolean inShadowPass;
+    private boolean fastHostStateRestore;
+    private ShadowGl cachedLimitsGl;
+    private int cachedMaxViewports = -1;
+    private int cachedMaxDrawBuffers = -1;
 
     // Reusable per-pass saved GL state scratch (zero per-frame heap allocation).
     private final int[] savedViewport = new int[4];
@@ -317,6 +321,54 @@ public final class ShaderShadowPassDriver {
     }
 
     /**
+     * Enables or disables fast single-viewport host state save/restore for live Minecraft
+     * adapters, skipping per-frame {@code glGet*} and indexed {@code glIsEnabledi} loops by
+     * reusing tracked bridge bindings and restoring known vanilla pre-terrain scalar state.
+     * Defaults to {@code false} (strict query save/restore).
+     */
+    public void setFastHostStateRestore(boolean enabled) {
+        this.fastHostStateRestore = enabled;
+    }
+
+    /** Returns whether fast single-viewport host state save/restore is enabled. */
+    public boolean isFastHostStateRestore() {
+        return this.fastHostStateRestore;
+    }
+
+    /** Clears cached context-invariant GL limits ({@code GL_MAX_VIEWPORTS}, {@code GL_MAX_DRAW_BUFFERS}). */
+    public void invalidateCachedGlLimits() {
+        this.cachedLimitsGl = null;
+        this.cachedMaxViewports = -1;
+        this.cachedMaxDrawBuffers = -1;
+    }
+
+    private int queryMaxViewportsCached(ShadowGl gl) {
+        if (this.cachedLimitsGl == gl && this.cachedMaxViewports >= 0) {
+            return this.cachedMaxViewports;
+        }
+        int val = gl.getInteger(GL_MAX_VIEWPORTS);
+        if (this.cachedLimitsGl != gl) {
+            this.cachedLimitsGl = gl;
+            this.cachedMaxDrawBuffers = -1;
+        }
+        this.cachedMaxViewports = Math.max(0, val);
+        return val;
+    }
+
+    private int queryMaxDrawBuffersCached(ShadowGl gl) {
+        if (this.cachedLimitsGl == gl && this.cachedMaxDrawBuffers >= 0) {
+            return this.cachedMaxDrawBuffers;
+        }
+        int val = gl.getInteger(GL_MAX_DRAW_BUFFERS);
+        if (this.cachedLimitsGl != gl) {
+            this.cachedLimitsGl = gl;
+            this.cachedMaxViewports = -1;
+        }
+        this.cachedMaxDrawBuffers = Math.max(0, val);
+        return val;
+    }
+
+    /**
      * Sets how often the shadow pass runs ({@code 1} = every frame, {@code 2} = every second frame).
      */
     public void setShadowPassInterval(int interval) {
@@ -420,63 +472,116 @@ public final class ShaderShadowPassDriver {
             return false;
         }
 
-        // Save all host GL state before mutating any pipeline binding (capture GL_DRAW_FRAMEBUFFER_BINDING
+        final boolean fast = this.fastHostStateRestore;
+        final boolean mutateCullMode = this.cullingEnabled;
+        final boolean mutatePolyOffsetParams = this.polygonOffsetEnabled;
+
+        // Save host GL state before mutating any pipeline binding (capture GL_DRAW_FRAMEBUFFER_BINDING
         // so capturedMainFbo matches intermediate render targets as well as the main target).
-        final int savedDrawFbo = gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING);
-        final int savedReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
-        final int savedProgram = gl.getInteger(GL_CURRENT_PROGRAM);
-        final boolean savedHasViewport = gl.getViewport(savedViewport);
-        final boolean indexedEnableSupported = gl.supportsIndexedEnable();
+        final int savedDrawFbo;
+        final int savedReadFbo;
+        final int savedProgram;
+        final boolean savedHasViewport;
         int savedIndexedScissorCount = 0;
-        if (indexedEnableSupported && gl.supportsIndexedScissor()) {
-            int rawMaxViewports = gl.getInteger(GL_MAX_VIEWPORTS);
-            if (rawMaxViewports > 0) {
-                int count = Math.min(rawMaxViewports, MAX_INDEXED_VIEWPORTS);
-                boolean[] slots = savedIndexedScissor;
-                if (slots.length < count) {
-                    slots = new boolean[count];
-                    savedIndexedScissor = slots;
-                }
-                for (int i = 0; i < count; i++) {
-                    slots[i] = gl.isEnabledi(GL_SCISSOR_TEST, i);
-                }
-                savedIndexedScissorCount = count;
-            }
-        }
-        final boolean useIndexedScissor = savedIndexedScissorCount > 0;
-        final boolean savedScissorEnabled = !useIndexedScissor && gl.isEnabled(GL_SCISSOR_TEST);
-        final boolean savedCullEnabled = gl.isEnabled(GL_CULL_FACE);
-        final int savedCullMode = gl.getInteger(GL_CULL_FACE_MODE);
-        final boolean savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
-        final boolean savedDepthMask = gl.getBoolean(GL_DEPTH_WRITEMASK);
-        final int savedDepthFunc = gl.getInteger(GL_DEPTH_FUNC);
+        final boolean useIndexedScissor;
+        final boolean savedScissorEnabled;
+        final boolean savedCullEnabled;
+        final int savedCullMode;
+        final boolean savedDepthTestEnabled;
+        final boolean savedDepthMask;
+        final int savedDepthFunc;
         final boolean savedBlendEnabled;
         int rawMaxDrawBuffers = 0;
         int savedIndexedBlendCount = 0;
-        if (indexedEnableSupported) {
-            rawMaxDrawBuffers = gl.getInteger(GL_MAX_DRAW_BUFFERS);
-            if (rawMaxDrawBuffers > 0) {
-                int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
-                boolean[] slots = savedIndexedBlend;
-                if (slots.length < count) {
-                    slots = new boolean[count];
-                    savedIndexedBlend = slots;
-                }
-                for (int i = 0; i < count; i++) {
-                    slots[i] = gl.isEnabledi(GL_BLEND, i);
-                }
-                savedIndexedBlendCount = count;
-            }
-        }
-        savedBlendEnabled = savedIndexedBlendCount == 0 && gl.isEnabled(GL_BLEND);
-        final boolean savedPolyOffsetEnabled = gl.isEnabled(GL_POLYGON_OFFSET_FILL);
-        final float savedPolyOffsetFactor = gl.getFloat(GL_POLYGON_OFFSET_FACTOR);
-        final float savedPolyOffsetUnits = gl.getFloat(GL_POLYGON_OFFSET_UNITS);
+        final boolean savedPolyOffsetEnabled;
+        final float savedPolyOffsetFactor;
+        final float savedPolyOffsetUnits;
         savedColorMask[0] = true;
         savedColorMask[1] = true;
         savedColorMask[2] = true;
         savedColorMask[3] = true;
-        gl.getBooleanv(GL_COLOR_WRITEMASK, savedColorMask);
+        if (fast) {
+            boolean lockedOnGbuf = bridge.isRenderLevelFboLocked()
+                    && bridge.isStageFboBound()
+                    && bridge.getGbufferFbo() > 0;
+            savedDrawFbo = lockedOnGbuf
+                    ? bridge.getGbufferFbo()
+                    : gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+            savedReadFbo = savedDrawFbo;
+            savedProgram = (bridge.isInFrame() || bridge.isRenderLevelFboLocked())
+                    ? bridge.getTrackedCurrentProgram()
+                    : gl.getInteger(GL_CURRENT_PROGRAM);
+            int vw = bridge.getTrackedViewportWidth();
+            int vh = bridge.getTrackedViewportHeight();
+            if (vw > 0 && vh > 0) {
+                savedViewport[0] = 0;
+                savedViewport[1] = 0;
+                savedViewport[2] = vw;
+                savedViewport[3] = vh;
+                savedHasViewport = true;
+            } else {
+                savedHasViewport = gl.getViewport(savedViewport);
+            }
+            useIndexedScissor = false;
+            savedScissorEnabled = false;
+            savedCullEnabled = true;
+            savedCullMode = GL_BACK;
+            savedDepthTestEnabled = true;
+            savedDepthMask = true;
+            savedDepthFunc = GL_LEQUAL;
+            savedBlendEnabled = false;
+            savedPolyOffsetEnabled = false;
+            savedPolyOffsetFactor = 0.0f;
+            savedPolyOffsetUnits = 0.0f;
+        } else {
+            savedDrawFbo = gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+            savedReadFbo = gl.getInteger(GL_READ_FRAMEBUFFER_BINDING);
+            savedProgram = gl.getInteger(GL_CURRENT_PROGRAM);
+            savedHasViewport = gl.getViewport(savedViewport);
+            final boolean indexedEnableSupported = gl.supportsIndexedEnable();
+            if (indexedEnableSupported && gl.supportsIndexedScissor()) {
+                int rawMaxViewports = queryMaxViewportsCached(gl);
+                if (rawMaxViewports > 0) {
+                    int count = Math.min(rawMaxViewports, MAX_INDEXED_VIEWPORTS);
+                    boolean[] slots = savedIndexedScissor;
+                    if (slots.length < count) {
+                        slots = new boolean[count];
+                        savedIndexedScissor = slots;
+                    }
+                    for (int i = 0; i < count; i++) {
+                        slots[i] = gl.isEnabledi(GL_SCISSOR_TEST, i);
+                    }
+                    savedIndexedScissorCount = count;
+                }
+            }
+            useIndexedScissor = savedIndexedScissorCount > 0;
+            savedScissorEnabled = !useIndexedScissor && gl.isEnabled(GL_SCISSOR_TEST);
+            savedCullEnabled = gl.isEnabled(GL_CULL_FACE);
+            savedCullMode = mutateCullMode ? gl.getInteger(GL_CULL_FACE_MODE) : GL_BACK;
+            savedDepthTestEnabled = gl.isEnabled(GL_DEPTH_TEST);
+            savedDepthMask = gl.getBoolean(GL_DEPTH_WRITEMASK);
+            savedDepthFunc = gl.getInteger(GL_DEPTH_FUNC);
+            if (indexedEnableSupported) {
+                rawMaxDrawBuffers = queryMaxDrawBuffersCached(gl);
+                if (rawMaxDrawBuffers > 0) {
+                    int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
+                    boolean[] slots = savedIndexedBlend;
+                    if (slots.length < count) {
+                        slots = new boolean[count];
+                        savedIndexedBlend = slots;
+                    }
+                    for (int i = 0; i < count; i++) {
+                        slots[i] = gl.isEnabledi(GL_BLEND, i);
+                    }
+                    savedIndexedBlendCount = count;
+                }
+            }
+            savedBlendEnabled = savedIndexedBlendCount == 0 && gl.isEnabled(GL_BLEND);
+            savedPolyOffsetEnabled = gl.isEnabled(GL_POLYGON_OFFSET_FILL);
+            savedPolyOffsetFactor = mutatePolyOffsetParams ? gl.getFloat(GL_POLYGON_OFFSET_FACTOR) : 0.0f;
+            savedPolyOffsetUnits = mutatePolyOffsetParams ? gl.getFloat(GL_POLYGON_OFFSET_UNITS) : 0.0f;
+            gl.getBooleanv(GL_COLOR_WRITEMASK, savedColorMask);
+        }
 
         boolean enteredBridge = false;
         Throwable primaryFailure = null;
@@ -492,14 +597,15 @@ public final class ShaderShadowPassDriver {
                 ShaderFrameUniforms uniforms = bridge.getUniforms();
                 uniforms.computeCelestialPositions(uniforms.sunAngle, sunPathRotationDeg);
 
-                enteredBridge = bridge.beginShadowPass(savedDrawFbo);
+                enteredBridge = bridge.beginShadowPass(
+                        savedDrawFbo, savedReadFbo, savedProgram, savedHasViewport, savedViewport);
                 if (!enteredBridge) {
                     return false;
                 }
                 camera.extractFromUniforms(
                         uniforms, sunPathRotationDeg, shadowDistance, shadowEntityRenderDistance, shadowIntervalSize);
 
-                if (gl.getBoundFramebuffer() != shadowFbo) {
+                if (!bridge.sharesGl(gl)) {
                     bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
                 }
                 gl.viewport(0, 0, resolution, resolution);
@@ -523,7 +629,7 @@ public final class ShaderShadowPassDriver {
                     gl.disable(GL_CULL_FACE);
                 }
 
-                clearShadowTarget(gl, hasColorAttachments, savedClearColor, diag);
+                clearShadowTarget(gl, hasColorAttachments, fast, uniforms.fogColor, savedClearColor, diag);
 
                 if (polygonOffsetEnabled) {
                     gl.enable(GL_POLYGON_OFFSET_FILL);
@@ -547,7 +653,7 @@ public final class ShaderShadowPassDriver {
                     setScissorTest(gl, useIndexedScissor, false);
                     gl.blitDepth(shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution);
                     shadowTex1CopyCount++;
-                    if (drawWater != null && gl.getBoundFramebuffer() != shadowFbo) {
+                    if (drawWater != null) {
                         bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
                     }
                 } finally {
@@ -568,16 +674,20 @@ public final class ShaderShadowPassDriver {
             Throwable restoreFailure = null;
             bridge.beginBypass();
             try {
+                boolean endShadowOk = false;
                 if (enteredBridge) {
                     try {
                         bridge.endShadowPass();
+                        endShadowOk = true;
                     } catch (Throwable t) {
                         restoreFailure = recordRestoreFailure(
                                 diag, "executeShadowPass.endShadowPass", primaryFailure, restoreFailure, t);
                     }
                 }
                 try {
-                    gl.polygonOffset(savedPolyOffsetFactor, savedPolyOffsetUnits);
+                    if (mutatePolyOffsetParams) {
+                        gl.polygonOffset(savedPolyOffsetFactor, savedPolyOffsetUnits);
+                    }
                     setCap(gl, GL_POLYGON_OFFSET_FILL, savedPolyOffsetEnabled);
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
@@ -598,7 +708,9 @@ public final class ShaderShadowPassDriver {
                             diag, "executeShadowPass.depthState", primaryFailure, restoreFailure, t);
                 }
                 try {
-                    gl.cullFace(savedCullMode);
+                    if (mutateCullMode) {
+                        gl.cullFace(savedCullMode);
+                    }
                     setCap(gl, GL_CULL_FACE, savedCullEnabled);
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
@@ -650,17 +762,28 @@ public final class ShaderShadowPassDriver {
                                 diag, "executeShadowPass.viewport", primaryFailure, restoreFailure, t);
                     }
                 }
+                boolean sharedGl = bridge.sharesGl(gl);
                 try {
-                    int currentProg = gl.getBoundProgram();
-                    if (currentProg != savedProgram) {
-                        useShadowProgram(bridge, gl, currentProg, savedProgram);
+                    if (!(endShadowOk && sharedGl && !bridge.isEffectiveDrawScopedSwap())) {
+                        if (fast) {
+                            if (!endShadowOk || !sharedGl || bridge.getTrackedCurrentProgram() != savedProgram) {
+                                useShadowProgram(bridge, gl, -1, savedProgram);
+                            }
+                        } else {
+                            int currentProg = gl.getBoundProgram();
+                            if (currentProg != savedProgram) {
+                                useShadowProgram(bridge, gl, currentProg, savedProgram);
+                            }
+                        }
                     }
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.useProgram", primaryFailure, restoreFailure, t);
                 }
                 try {
-                    restoreReadDrawFbos(bridge, gl, savedReadFbo, savedDrawFbo, diag);
+                    if (!(endShadowOk && sharedGl)) {
+                        restoreReadDrawFbos(bridge, gl, savedReadFbo, savedDrawFbo, diag);
+                    }
                 } catch (Throwable t) {
                     restoreFailure = recordRestoreFailure(
                             diag, "executeShadowPass.bindFramebuffer", primaryFailure, restoreFailure, t);
@@ -3937,16 +4060,32 @@ public final class ShaderShadowPassDriver {
     }
 
     private static void clearShadowTarget(
-            ShadowGl gl, boolean hasColorAttachments, float[] savedClearColor, HostDiagRing diag) {
+            ShadowGl gl,
+            boolean hasColorAttachments,
+            boolean fast,
+            float[] fogColor,
+            float[] savedClearColor,
+            HostDiagRing diag) {
         boolean savedHasClearColor = false;
-        if (hasColorAttachments) {
-            savedClearColor[0] = 0.0f;
-            savedClearColor[1] = 0.0f;
-            savedClearColor[2] = 0.0f;
-            savedClearColor[3] = 0.0f;
-            savedHasClearColor = gl.getFloatv(GL_COLOR_CLEAR_VALUE, savedClearColor);
+        float savedClearDepth = 1.0f;
+        if (fast) {
+            if (hasColorAttachments) {
+                savedClearColor[0] = (fogColor != null && fogColor.length >= 3 && Float.isFinite(fogColor[0])) ? fogColor[0] : 0.0f;
+                savedClearColor[1] = (fogColor != null && fogColor.length >= 3 && Float.isFinite(fogColor[1])) ? fogColor[1] : 0.0f;
+                savedClearColor[2] = (fogColor != null && fogColor.length >= 3 && Float.isFinite(fogColor[2])) ? fogColor[2] : 0.0f;
+                savedClearColor[3] = 0.0f;
+                savedHasClearColor = true;
+            }
+        } else {
+            if (hasColorAttachments) {
+                savedClearColor[0] = 0.0f;
+                savedClearColor[1] = 0.0f;
+                savedClearColor[2] = 0.0f;
+                savedClearColor[3] = 0.0f;
+                savedHasClearColor = gl.getFloatv(GL_COLOR_CLEAR_VALUE, savedClearColor);
+            }
+            savedClearDepth = gl.getFloat(GL_DEPTH_CLEAR_VALUE);
         }
-        float savedClearDepth = gl.getFloat(GL_DEPTH_CLEAR_VALUE);
         boolean mutatedClearColor = false;
         boolean mutatedClearDepth = false;
         Throwable clearFailure = null;
@@ -3954,7 +4093,7 @@ public final class ShaderShadowPassDriver {
             if (hasColorAttachments && savedHasClearColor) {
                 mutatedClearColor = true;
                 gl.clearColor(1.0f, 1.0f, 1.0f, 0.0f);
-                mutatedClearDepth = true;
+                mutatedClearDepth = !fast;
                 gl.clearDepth(1.0);
                 gl.clear(GL_DEPTH_BUFFER_BIT | GL_COLOR_BUFFER_BIT);
             } else {
@@ -3963,7 +4102,7 @@ public final class ShaderShadowPassDriver {
                             "ShadowGl.getFloatv(GL_COLOR_CLEAR_VALUE) returned false; "
                                     + "skipping shadow color clear to preserve host clear color");
                 }
-                mutatedClearDepth = true;
+                mutatedClearDepth = !fast;
                 gl.clearDepth(1.0);
                 gl.clear(GL_DEPTH_BUFFER_BIT);
             }
@@ -4022,11 +4161,7 @@ public final class ShaderShadowPassDriver {
             ShaderGbufferBridge bridge, ShadowGl gl, int savedReadFbo, int savedDrawFbo, HostDiagRing diag) {
         ManagedGlStateSync sync = bridge != null ? bridge.getManagedGlStateSync() : null;
         if (savedReadFbo == savedDrawFbo) {
-            if (sync != null
-                    || gl.getBoundFramebuffer() != savedDrawFbo
-                    || gl.getInteger(GL_READ_FRAMEBUFFER_BINDING) != savedReadFbo) {
-                bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, savedDrawFbo);
-            }
+            bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, savedDrawFbo);
             return;
         }
         Throwable first = null;

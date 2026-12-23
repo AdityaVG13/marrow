@@ -688,6 +688,9 @@ public final class ShaderGbufferBridge {
     private int[] probedGbufferDrawBuffers;
     private boolean probedGbufferHasColor;
     private boolean probedGbufferHasDepth;
+    private volatile boolean fastHostStateRestore;
+    private GlCallbacks cachedMaxDrawBuffersGl;
+    private int cachedMaxDrawBuffers = -1;
     private volatile BridgeHook bridgeHook;
 
     /**
@@ -1684,6 +1687,47 @@ public final class ShaderGbufferBridge {
     /** Returns the configured MRT G-buffer framebuffer handle ({@code 0} if unset). */
     public int getGbufferFbo() {
         return gbufferFbo;
+    }
+
+    /**
+     * Enables or disables fast single-viewport host state save/restore for live Minecraft
+     * adapters, skipping redundant per-frame {@code glGet*} and indexed {@code glIsEnabledi}
+     * loops by restoring known vanilla scalar state. Defaults to {@code false} (strict query
+     * save/restore).
+     */
+    public void setFastHostStateRestore(boolean enabled) {
+        this.fastHostStateRestore = enabled;
+    }
+
+    /** Returns whether fast single-viewport host state save/restore is enabled. */
+    public boolean isFastHostStateRestore() {
+        return this.fastHostStateRestore;
+    }
+
+    /** Clears cached context-invariant GL limits (such as {@code GL_MAX_DRAW_BUFFERS}). */
+    public void invalidateCachedGlLimits() {
+        this.cachedMaxDrawBuffersGl = null;
+        this.cachedMaxDrawBuffers = -1;
+    }
+
+    boolean sharesGl(GlCallbacks other) {
+        return this.gl == other;
+    }
+
+    boolean isStageFboBound() {
+        return this.stageFboBound;
+    }
+
+    int getTrackedCurrentProgram() {
+        return this.currentProgram;
+    }
+
+    int getTrackedViewportWidth() {
+        return this.viewportWidth;
+    }
+
+    int getTrackedViewportHeight() {
+        return this.viewportHeight;
     }
 
     /** Sets the framebuffer owning the {@code depthtex1} pre-translucent depth attachment. */
@@ -2832,7 +2876,7 @@ public final class ShaderGbufferBridge {
         return drawScopedSwapExplicit ? drawScopedSwap : isEffectiveDrawScopedSwap();
     }
 
-    private boolean isEffectiveDrawScopedSwap() {
+    boolean isEffectiveDrawScopedSwap() {
         if (drawScopedSwapExplicit) {
             return drawScopedSwap;
         }
@@ -4002,6 +4046,15 @@ public final class ShaderGbufferBridge {
      * {@link GlCallbacks#getBoundFramebuffer()} directly).
      */
     public boolean beginShadowPass(int observedDrawFbo) {
+        return beginShadowPass(observedDrawFbo, Integer.MIN_VALUE, Integer.MIN_VALUE, false, null);
+    }
+
+    boolean beginShadowPass(
+            int observedDrawFbo,
+            int observedReadFbo,
+            int observedProgram,
+            boolean hasObservedViewport,
+            int[] observedViewport) {
         if (!enabled) {
             return false;
         }
@@ -4040,11 +4093,24 @@ public final class ShaderGbufferBridge {
         boolean needClearShadow = false;
         bypassDepth++;
         try {
-            savedShadowFbo = gl.getBoundFramebuffer();
-            savedShadowReadFbo = gl.getBoundReadFramebuffer();
-            savedShadowProgram = gl.getBoundProgram();
+            boolean reuseObserved = observedDrawFbo >= 0
+                    && observedReadFbo != Integer.MIN_VALUE
+                    && observedProgram != Integer.MIN_VALUE;
+            savedShadowFbo = reuseObserved ? observedDrawFbo : gl.getBoundFramebuffer();
+            savedShadowReadFbo = reuseObserved ? observedReadFbo : gl.getBoundReadFramebuffer();
+            savedShadowProgram = reuseObserved ? observedProgram : gl.getBoundProgram();
             currentProgram = savedShadowProgram;
-            if (!gl.getViewport(savedShadowViewport)) {
+            boolean gotShadowViewport;
+            if (reuseObserved && hasObservedViewport && observedViewport != null && observedViewport.length >= 4) {
+                savedShadowViewport[0] = observedViewport[0];
+                savedShadowViewport[1] = observedViewport[1];
+                savedShadowViewport[2] = observedViewport[2];
+                savedShadowViewport[3] = observedViewport[3];
+                gotShadowViewport = true;
+            } else {
+                gotShadowViewport = gl.getViewport(savedShadowViewport);
+            }
+            if (!gotShadowViewport) {
                 if (hasSavedFrameViewport) {
                     savedShadowViewport[0] = savedFrameViewport[0];
                     savedShadowViewport[1] = savedFrameViewport[1];
@@ -4816,7 +4882,9 @@ public final class ShaderGbufferBridge {
                     }
                 }
                 if (inFrame && gbufferUsedCustomDrawBuffers && defaultDrawBuffers != null
-                        && gbufferFbo > 0 && gl.getBoundFramebuffer() == gbufferFbo) {
+                        && gbufferFbo > 0
+                        && ((stageFboBound && activeStageFbo == gbufferFbo)
+                                || gl.getBoundFramebuffer() == gbufferFbo)) {
                     try {
                         gl.drawBuffers(defaultDrawBuffers);
                         restoredDefaultDrawBufs = true;
@@ -5672,8 +5740,8 @@ public final class ShaderGbufferBridge {
         try {
             prevDepthMask = aux.getDepthWriteMask();
             prevCull = aux.isGlCapEnabled(GL_CULL_FACE);
-            if (aux.supportsIndexedGlCaps()) {
-                rawMaxDrawBuffers = aux.getGlInteger(GL_MAX_DRAW_BUFFERS);
+            if (!this.fastHostStateRestore && aux.supportsIndexedGlCaps()) {
+                rawMaxDrawBuffers = queryMaxDrawBuffersCached(aux);
                 if (rawMaxDrawBuffers > 0) {
                     int count = Math.min(rawMaxDrawBuffers, MAX_INDEXED_BLEND_BUFFERS);
                     boolean[] slots = this.savedSkyVoidBlend;
@@ -5807,29 +5875,51 @@ public final class ShaderGbufferBridge {
             gbufferClearedThisFrame = true;
             return;
         }
+        final boolean fast = this.fastHostStateRestore;
+        final boolean willSetDrawBufs = probedGbufferHasColor
+                && probedGbufferDrawBuffers != null
+                && probedGbufferDrawBuffers.length > 0;
         savedClearColorMask[0] = true;
         savedClearColorMask[1] = true;
         savedClearColorMask[2] = true;
         savedClearColorMask[3] = true;
-        ext.getColorWriteMask(savedClearColorMask);
-        boolean savedDepthMask = ext.getDepthWriteMask();
-        boolean savedScissor = ext.isGlCapEnabled(GL_SCISSOR_TEST);
-        boolean savedRasterDiscard = ext.isGlCapEnabled(GL_RASTERIZER_DISCARD);
-        Arrays.fill(savedClearColor, 0.0f);
-        ext.getClearColor(savedClearColor);
-        double savedClearDepth = ext.getClearDepth();
-        int maxDraw = ext.getGlInteger(GL_MAX_DRAW_BUFFERS);
-        if (maxDraw <= 0) {
-            maxDraw = MAX_GBUFFER_COLOR_ATTACHMENTS;
-        } else if (maxDraw > MAX_DRAW_BUFFERS) {
-            maxDraw = MAX_DRAW_BUFFERS;
+        boolean savedDepthMask;
+        boolean savedScissor;
+        boolean savedRasterDiscard;
+        double savedClearDepth;
+        if (fast) {
+            savedDepthMask = true;
+            savedScissor = false;
+            savedRasterDiscard = false;
+            float[] fc = this.uniforms.fogColor;
+            savedClearColor[0] = Float.isFinite(fc[0]) ? fc[0] : 0.0f;
+            savedClearColor[1] = Float.isFinite(fc[1]) ? fc[1] : 0.0f;
+            savedClearColor[2] = Float.isFinite(fc[2]) ? fc[2] : 0.0f;
+            savedClearColor[3] = 0.0f;
+            savedClearDepth = 1.0d;
+        } else {
+            ext.getColorWriteMask(savedClearColorMask);
+            savedDepthMask = ext.getDepthWriteMask();
+            savedScissor = ext.isGlCapEnabled(GL_SCISSOR_TEST);
+            savedRasterDiscard = ext.isGlCapEnabled(GL_RASTERIZER_DISCARD);
+            Arrays.fill(savedClearColor, 0.0f);
+            ext.getClearColor(savedClearColor);
+            savedClearDepth = ext.getClearDepth();
         }
         int savedDrawCount = 0;
-        for (int i = 0; i < maxDraw; i++) {
-            int buf = ext.getGlInteger(GL_DRAW_BUFFER0 + i);
-            savedClearDrawBufs[i] = buf;
-            if (buf != GL_NONE) {
-                savedDrawCount = i + 1;
+        if (willSetDrawBufs && defaultDrawBuffers == null) {
+            int maxDraw = queryMaxDrawBuffersCached(ext);
+            if (maxDraw <= 0) {
+                maxDraw = MAX_GBUFFER_COLOR_ATTACHMENTS;
+            } else if (maxDraw > MAX_DRAW_BUFFERS) {
+                maxDraw = MAX_DRAW_BUFFERS;
+            }
+            for (int i = 0; i < maxDraw; i++) {
+                int buf = ext.getGlInteger(GL_DRAW_BUFFER0 + i);
+                savedClearDrawBufs[i] = buf;
+                if (buf != GL_NONE) {
+                    savedDrawCount = i + 1;
+                }
             }
         }
         boolean changedViewport = false;
@@ -5841,16 +5931,16 @@ public final class ShaderGbufferBridge {
         }
         boolean changedDrawBufs = false;
         try {
-            if (probedGbufferHasColor && probedGbufferDrawBuffers != null && probedGbufferDrawBuffers.length > 0) {
+            if (willSetDrawBufs) {
                 gl.drawBuffers(probedGbufferDrawBuffers);
                 changedDrawBufs = true;
             }
             ext.colorMask(true, true, true, true);
             ext.depthMask(true);
-            if (savedScissor) {
+            if (fast || savedScissor) {
                 ext.setGlCapEnabled(GL_SCISSOR_TEST, false);
             }
-            if (savedRasterDiscard) {
+            if (fast || savedRasterDiscard) {
                 ext.setGlCapEnabled(GL_RASTERIZER_DISCARD, false);
             }
             if (probedGbufferHasColor) {
@@ -5889,11 +5979,24 @@ public final class ShaderGbufferBridge {
         }
     }
 
+    private int queryMaxDrawBuffersCached(GlCallbacks cb) {
+        if (cb == null) {
+            return 0;
+        }
+        if (this.cachedMaxDrawBuffersGl == cb && this.cachedMaxDrawBuffers >= 0) {
+            return this.cachedMaxDrawBuffers;
+        }
+        int val = cb.getGlInteger(GL_MAX_DRAW_BUFFERS);
+        this.cachedMaxDrawBuffersGl = cb;
+        this.cachedMaxDrawBuffers = Math.max(0, val);
+        return val;
+    }
+
     private void ensureGbufferAttachmentsProbed(GlCallbacks ext) {
         if (probedGbufferFboId == gbufferFbo) {
             return;
         }
-        int maxDraw = ext.getGlInteger(GL_MAX_DRAW_BUFFERS);
+        int maxDraw = queryMaxDrawBuffersCached(ext);
         int limit = (maxDraw > 0) ? Math.min(MAX_GBUFFER_COLOR_ATTACHMENTS, maxDraw) : MAX_GBUFFER_COLOR_ATTACHMENTS;
         int probe0 = ext.getFramebufferAttachmentObjectType(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0);
         if (probe0 < 0) {

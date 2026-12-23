@@ -15895,9 +15895,9 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
             gl_api.mock_gl_set_uniform_loc(mock, tp_prog_guess, "u_FogRange", 23i32)
             v250_set_terrain_draw_hook(true)
             assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
-            // Push 12 async sections (exceeds both tight cap 3 and RT_TERRAIN_REBUILD_BUDGET 8).
+            // Push 20 async sections (exceeds both tight cap 3 and steady RT_TERRAIN_REBUILD_BUDGET 16).
             let si: i32 = 0i32
-            while si < 12i32 {
+            while si < 20i32 {
                 let rec: Vec<u8> = v123_build_indirect_single_block_rec(0i32, si, 0i32, 0i32, 1u16, false)
                 assert test_push_ingest_rec(ring_addr, rec.view_of())
                 si += 1i32
@@ -15921,7 +15921,9 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
             }
             assert v123_terrain_active_sections() == 3u32
 
-            // Next HOOK_FRAME_BEGIN resets budget; with wide budget (32), 1x FRAME_BEGIN + 5x DRAW caps at 8.
+            // Next HOOK_FRAME_BEGIN resets budget; in steady state (frame >= 240, pending <= 64)
+            // with wide upload budget (32), 1x FRAME_BEGIN + 5x DRAW caps at RT_TERRAIN_REBUILD_BUDGET (16).
+            raw_write_u64(f_addr + wire.HF_FRAME_INDEX, RT_TERRAIN_REBUILD_BURST_FRAMES)
             let a_b1: RtGlAux = std.hot.box_take<RtGlAux>(ah)
             let tp_b1: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(mut a_b1.terrain_pipe, .None)
             if tp_b1 is .Some(tp_val) {
@@ -15935,7 +15937,7 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
                 assert rt_dispatch(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW) == 0u32
                 di += 1u32
             }
-            assert v123_terrain_active_sections() == 11u32
+            assert v123_terrain_active_sections() == 19u32
 
             // 4. EventContext.flags forwarding (hook_id = 41), masked to 0x1F, cleared after dispatch,
             //    plus live fog uniform upload and GL_CULL_FACE restore.
@@ -16372,5 +16374,51 @@ test "v253_shader_block_states_region_config_lifecycle_and_lut" {
             assert raw_read_u64(hbuf) == 0xDDF946659267068Cu64
         }
     }
+}
+
+test "v267_rt_shadow_frustum_culling_and_fallback" {
+    let sm: (math.M4, math.M4, math.M4, math.M4) = math.build_shadow_ortho_snapped(
+        math.v3(0.3f32, 0.9f32, 0.2f32),
+        -40.0f32,
+        128.0f32,
+        2048.0f32,
+        16.5f64,
+        84.0f64,
+        -95.5f64,
+    )
+    let fr: math.Frustum = rt_build_shadow_frustum(sm.0, sm.1, 128.0f32, 1.0f32)
+    // Inside orthographic shadow box near camera origin (camera-relative).
+    assert math.frustum_test_aabb(fr, math.v3(-16.0f32, -16.0f32, -16.0f32), math.v3(16.0f32, 16.0f32, 16.0f32))
+    // Near the edge of shadowDistance (128): still accepted thanks to +28 block margin.
+    assert math.frustum_test_aabb(fr, math.v3(100.0f32, -8.0f32, -8.0f32), math.v3(116.0f32, 8.0f32, 8.0f32))
+    // Far outside on +X, -X, and far behind/above on -Y: rejected.
+    assert !math.frustum_test_aabb(fr, math.v3(320.0f32, -8.0f32, -8.0f32), math.v3(336.0f32, 8.0f32, 8.0f32))
+    assert !math.frustum_test_aabb(fr, math.v3(-336.0f32, -8.0f32, -8.0f32), math.v3(-320.0f32, 8.0f32, 8.0f32))
+    assert !math.frustum_test_aabb(fr, math.v3(-8.0f32, -400.0f32, -8.0f32), math.v3(8.0f32, -384.0f32, 8.0f32))
+
+    // Tighter shadowDistance clamps the side planes cleanly.
+    let tight: math.Frustum = rt_build_shadow_frustum(sm.0, sm.1, 64.0f32, 1.0f32)
+    assert math.frustum_test_aabb(tight, math.v3(-8.0f32, -8.0f32, -8.0f32), math.v3(8.0f32, 8.0f32, 8.0f32))
+    assert !math.frustum_test_aabb(tight, math.v3(140.0f32, -8.0f32, -8.0f32), math.v3(156.0f32, 8.0f32, 8.0f32))
+
+    // Zero or identity shadow projection falls back to open-all frustum.
+    let zero_m: math.M4 = math.M4 { m: [0.0f32; 16] }
+    let open_zero: math.Frustum = rt_build_shadow_frustum(zero_m, zero_m, 128.0f32, 1.0f32)
+    assert math.frustum_test_aabb(open_zero, math.v3(9000.0f32, 0.0f32, 0.0f32), math.v3(9016.0f32, 16.0f32, 16.0f32))
+    let open_id: math.Frustum = rt_build_shadow_frustum(math.m4_identity(), math.m4_identity(), 128.0f32, 1.0f32)
+    assert math.frustum_test_aabb(open_id, math.v3(9000.0f32, 0.0f32, 0.0f32), math.v3(9016.0f32, 16.0f32, 16.0f32))
+}
+
+test "v267_rt_terrain_rebuild_budget_burst_and_steady" {
+    assert RT_TERRAIN_REBUILD_BUDGET == 16u32
+    assert rt_terrain_rebuild_budget_for_frame(0u32, 500u64, 0u64) == 0u32
+    // Early frame warm-up bursts to 48 sections/frame.
+    assert rt_terrain_rebuild_budget_for_frame(RT_TERRAIN_REBUILD_BUDGET, 0u64, 0u64) == 48u32
+    assert rt_terrain_rebuild_budget_for_frame(RT_TERRAIN_REBUILD_BUDGET, 10u64, 239u64) == 48u32
+    // Large pending backlog bursts to 48 even in steady-state frames.
+    assert rt_terrain_rebuild_budget_for_frame(RT_TERRAIN_REBUILD_BUDGET, 65u64, 1000u64) == 48u32
+    // Tapers back to 16 once past warm-up and backlog <= 64.
+    assert rt_terrain_rebuild_budget_for_frame(RT_TERRAIN_REBUILD_BUDGET, 64u64, 240u64) == 16u32
+    assert rt_terrain_rebuild_budget_for_frame(RT_TERRAIN_REBUILD_BUDGET, 0u64, 1000u64) == 16u32
 }
 

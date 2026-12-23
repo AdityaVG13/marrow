@@ -904,6 +904,10 @@ public final class MinecraftAdapter26
         this.runtime = Objects.requireNonNull(runtime, "runtime");
         this.diag = runtime.diagnostics();
         this.lastComponentBridgeEpoch = runtime.componentBridge().clearEpoch();
+        ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+        if (gb != null) {
+            gb.setFastHostStateRestore(true);
+        }
     }
 
     /** Returns the currently installed adapter, or {@code null} when none is active. */
@@ -3382,8 +3386,10 @@ public final class MinecraftAdapter26
             ShaderShadowPassDriver driver = this.shadowDriver;
             if (driver == null) {
                 driver = new ShaderShadowPassDriver(diag);
+                driver.setFastHostStateRestore(true);
                 this.shadowDriver = driver;
             }
+            gb.setFastHostStateRestore(true);
             int res = gb.getShadowResolution();
             if (res <= 0) {
                 res = ShaderGbufferBridge.DEFAULT_SHADOW_RESOLUTION;

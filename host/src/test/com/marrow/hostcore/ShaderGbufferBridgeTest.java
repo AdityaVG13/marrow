@@ -75,6 +75,7 @@ public final class ShaderGbufferBridgeTest {
         testDefaultPbrFallbackUnpackStateSaveResetAndRestore();
         testAtlasSizeInvalidateTextureDimensionCacheOffThread();
         testSkyVoidSkirtIndexedBlendSaveDisableRestoreAndFallback();
+        testWarmFrameSkipsRedundantGlQueries();
         testPackWaterEntityAttribSetRestoreAndDisable();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
@@ -5551,26 +5552,34 @@ public final class ShaderGbufferBridgeTest {
             return false;
         }
 
+        int clearStateQueries;
+        int drawBufferQueries;
+        int maxDrawBufferQueries;
+
         @Override
         public void getColorWriteMask(boolean[] out4) {
+            clearStateQueries++;
             System.arraycopy(colorMask, 0, out4, 0, 4);
         }
 
-        @Override public boolean getDepthWriteMask() { return depthMask; }
+        @Override public boolean getDepthWriteMask() { clearStateQueries++; return depthMask; }
 
         @Override
         public void getClearColor(float[] out4) {
+            clearStateQueries++;
             System.arraycopy(clearColor, 0, out4, 0, 4);
         }
 
-        @Override public double getClearDepth() { return clearDepth; }
+        @Override public double getClearDepth() { clearStateQueries++; return clearDepth; }
 
         @Override
         public int getGlInteger(int pname) {
             if (pname == ShaderGbufferBridge.GL_MAX_DRAW_BUFFERS) {
+                maxDrawBufferQueries++;
                 return 8;
             }
             if (pname >= ShaderGbufferBridge.GL_DRAW_BUFFER0 && pname < ShaderGbufferBridge.GL_DRAW_BUFFER0 + 8) {
+                drawBufferQueries++;
                 int idx = pname - ShaderGbufferBridge.GL_DRAW_BUFFER0;
                 return (lastDrawBuffers != null && idx < lastDrawBuffers.length) ? lastDrawBuffers[idx] : ShaderGbufferBridge.GL_NONE;
             }
@@ -5877,6 +5886,7 @@ public final class ShaderGbufferBridgeTest {
                 return unpackAlignment;
             }
             if (pname == ShaderGbufferBridge.GL_MAX_DRAW_BUFFERS) {
+                maxDrawBufferQueries++;
                 return maxDrawBuffers;
             }
             return super.getGlInteger(pname);
@@ -7139,5 +7149,51 @@ public final class ShaderGbufferBridgeTest {
             throw new AssertionError(msg + ": want " + want + ", got " + got + " (tol " + tol + ")");
         }
         passed++;
+    }
+
+    private static void testWarmFrameSkipsRedundantGlQueries() {
+        PbrAtlasSkyGl gl = new PbrAtlasSkyGl();
+        gl.indexedCapsSupported = true;
+        gl.maxDrawBuffers = 8;
+        gl.boundFbo = 7;
+        gl.viewportW = 1280;
+        gl.viewportH = 720;
+        gl.attachedColors.add(Integer.valueOf(0));
+        gl.attachedColors.add(Integer.valueOf(1));
+        gl.hasDepthAttachment = true;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.configureFramebuffers(10, 0, 20, 1024);
+        bridge.setDefaultDrawBuffers(new int[] {
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0,
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1
+        });
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        bridge.setEnabled(true);
+
+        // Cold frame probes attachments and caches GL_MAX_DRAW_BUFFERS once; skips GL_DRAW_BUFFER0+i because defaultDrawBuffers is set.
+        bridge.beginFrame();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.endFrame();
+        checkEq(0, gl.drawBufferQueries, "cold frame skips GL_DRAW_BUFFER0+i when defaultDrawBuffers is configured");
+        checkEq(1, gl.maxDrawBufferQueries, "cold frame queries GL_MAX_DRAW_BUFFERS once");
+
+        // Warm frame in fast single-viewport mode skips clear-state queries, GL_MAX_DRAW_BUFFERS, and indexed blend loops.
+        bridge.setFastHostStateRestore(true);
+        gl.clearStateQueries = 0;
+        gl.drawBufferQueries = 0;
+        gl.maxDrawBufferQueries = 0;
+        gl.indexedBlendQueryCalls = 0;
+        bridge.beginFrame();
+        checkEq(0, gl.clearStateQueries, "fast warm beginFrame: zero clear-state glGet calls");
+        checkEq(0, gl.drawBufferQueries, "fast warm beginFrame: zero GL_DRAW_BUFFER0+i calls");
+        checkEq(0, gl.maxDrawBufferQueries, "fast warm beginFrame: zero GL_MAX_DRAW_BUFFERS calls");
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.endFrame();
+        checkEq(0, gl.indexedBlendQueryCalls, "fast warm sky void skirt: zero isGlCapEnabledIndexed calls");
+        checkEq(0, gl.maxDrawBufferQueries, "fast warm sky void skirt: zero GL_MAX_DRAW_BUFFERS calls");
     }
 }

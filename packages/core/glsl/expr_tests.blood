@@ -984,3 +984,51 @@ test "if broadcasts scalar branch across vector width before swizzle and packing
     let wd: EvaluatedUniform = te_get(st, "u_widen")
     assert wd.value[0u64] == 1.0f32 && wd.value[1u64] == 2.0f32 && wd.value[2u64] == 0.0f32 && wd.value[3u64] == 9.0f32
 }
+
+test "resolve_custom_uniform_enum_consts resolves BIOME PPT CAT STAGE literals" {
+    let bsl_expr: str = "smooth(1, if(in(biome, BIOME_GROVE, BIOME_DESERT, BIOME_FROZEN_OCEAN), 1, 0), 10, 10)"
+    assert resolve_custom_uniform_enum_consts(bsl_expr)
+        == "smooth(1, if(in(biome, 178, 2, 10), 1, 0), 10, 10)"
+
+    // Unknown modded BIOME_* resolves to -2 so it never aliases BIOME_OCEAN (0).
+    let comp_expr: str = "smooth(56, if(in(biome, BIOME_SULFUR_CAVES, BIOME_PALE_GARDEN), 1, 0), 15, 15)"
+    assert resolve_custom_uniform_enum_consts(comp_expr)
+        == "smooth(56, if(in(biome, -2, 186), 1, 0), 15, 15)"
+
+    // PPT_*, CAT_*, STAGE_* constants resolve, while field accesses, calls, and plain exprs stay intact.
+    let mixed: str = "PPT_RAIN + CAT_PLAINS + STAGE_SKY + foo.BIOME_DESERT + BIOME_FN(1) + 0xBIOME"
+    assert resolve_custom_uniform_enum_consts(mixed)
+        == "1 + 5 + 1 + foo.BIOME_DESERT + BIOME_FN(1) + 0xBIOME"
+    assert resolve_custom_uniform_enum_consts("worldTime / 24000") == "worldTime / 24000"
+
+    // End-to-end compile_shaderpack_map resolves custom uniform/variable extras without touching other extras.
+    let sm: SourceMap = SourceMap.new()
+    sm.insert("shaders/shaders.properties", "uniform.float.isDesert = if(in(biome, BIOME_DESERT), 1, 0)\nvariable.float.isSulfur = if(in(biome, BIOME_SULFUR_CAVES), 1, 0)\ncustomNote = BIOME_DESERT\n")
+    sm.insert("shaders/final.fsh", "#version 120\nvoid main() { gl_FragColor = vec4(1.0); }\n")
+    let empty_ov: [OptionOverride] = []
+    match compile_shaderpack_map_with_env(sm, 0i32, "", empty_ov, Map.new<str, str>(), Map.new<str, str>()) {
+        .Ok(g) => {
+            let saw_desert: bool = false
+            let saw_sulfur: bool = false
+            let saw_note: bool = false
+            let i: u64 = 0u64
+            while i < g.props.extras.len() {
+                let k: str = g.props.extras[i].key.clone()
+                let v: str = g.props.extras[i].value.clone()
+                if k == "uniform.float.isDesert" {
+                    assert v == "if(in(biome, 2), 1, 0)"
+                    saw_desert = true
+                } else if k == "variable.float.isSulfur" {
+                    assert v == "if(in(biome, -2), 1, 0)"
+                    saw_sulfur = true
+                } else if k == "customNote" {
+                    assert v == "BIOME_DESERT"
+                    saw_note = true
+                }
+                i += 1u64
+            }
+            assert saw_desert && saw_sulfur && saw_note
+        },
+        .Err(_) => assert false,
+    }
+}

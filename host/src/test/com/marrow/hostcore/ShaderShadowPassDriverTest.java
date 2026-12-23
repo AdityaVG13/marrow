@@ -99,6 +99,7 @@ public final class ShaderShadowPassDriverTest {
         testMc17AndMc26NestedDrawerReentrancyPreservesWaterPass();
         testScissorDisabledAcrossEntireShadowPassAndRestored();
         testIndexedScissorPreservesOtherViewportsAndGating();
+        testWarmPassSkipsRedundantGlQueries();
         testRealMc21JarAndLwjgl3CoreBindProbe();
         System.out.println("[ShaderShadowPassDriverTest] PASS (" + passed + " checks)");
     }
@@ -3650,6 +3651,7 @@ public final class ShaderShadowPassDriverTest {
         //    during the shadow pass and restored without clobbering slot 1 via scalar GL_BLEND.
         gl.supportIndexedEnable = true;
         gl.maxDrawBuffers = 4;
+        driver.invalidateCachedGlLimits();
         Arrays.fill(gl.indexedBlend, false);
         gl.indexedBlend[1] = true;
         gl.indexedBlend[3] = true;
@@ -3710,6 +3712,7 @@ public final class ShaderShadowPassDriverTest {
 
         // 3. >16 draw buffers grow reusable storage and >64 preserves slots above the cap.
         gl.maxDrawBuffers = 20;
+        driver.invalidateCachedGlLimits();
         Arrays.fill(gl.indexedBlend, false);
         gl.indexedBlend[19] = true;
         gl.blendEnabled = false;
@@ -3721,6 +3724,7 @@ public final class ShaderShadowPassDriverTest {
                 "indexedBlend: slots 18 and 19 restored pass 2");
 
         gl.maxDrawBuffers = 80;
+        driver.invalidateCachedGlLimits();
         Arrays.fill(gl.indexedBlend, false);
         gl.indexedBlend[63] = true;
         gl.indexedBlend[64] = true;
@@ -3749,6 +3753,7 @@ public final class ShaderShadowPassDriverTest {
 
         gl.supportIndexedEnable = true;
         gl.maxDrawBuffers = 0;
+        driver.invalidateCachedGlLimits();
         Arrays.fill(gl.indexedBlend, true);
         gl.blendEnabled = true;
         check(driver.executeShadowPass(bridge, gl, null, null, null, null), "scalarBlend: maxDrawBuffers=0 fallback");
@@ -4305,6 +4310,7 @@ public final class ShaderShadowPassDriverTest {
         // 3b. Scalar glEnable(GL_SCISSOR_TEST) inside a callback enables all viewports; stage
         //     toggles stay scoped to viewport 0, and finally restores every viewport up to GL_MAX_VIEWPORTS.
         gl.maxViewports = 4;
+        driver.invalidateCachedGlLimits();
         Arrays.fill(gl.indexedScissor, false);
         gl.indexedScissor[0] = false;
         gl.indexedScissor[1] = false;
@@ -4434,6 +4440,7 @@ public final class ShaderShadowPassDriverTest {
 
         // 3f. >16 viewports grow reusable scratch storage and >64 clamps to the bounded cap.
         gl.maxViewports = 20;
+        driver.invalidateCachedGlLimits();
         Arrays.fill(gl.indexedScissor, false);
         gl.indexedScissor[19] = true;
         gl.scissorEnabled = false;
@@ -4453,6 +4460,7 @@ public final class ShaderShadowPassDriverTest {
                 "idxScissor: viewports 18 and 19 restored pass 2");
 
         gl.maxViewports = 80;
+        driver.invalidateCachedGlLimits();
         Arrays.fill(gl.indexedScissor, false);
         gl.scissorEnabled = false;
         check(driver.executeShadowPass(bridge, gl, new ShadowDrawCallback() {
@@ -4465,6 +4473,7 @@ public final class ShaderShadowPassDriverTest {
 
         // 3g. GL_MAX_VIEWPORTS <= 0 falls back cleanly to scalar scissor operations.
         gl.maxViewports = 0;
+        driver.invalidateCachedGlLimits();
         gl.scissorEnabled = true;
         Arrays.fill(gl.indexedScissor, true);
         scalarEnBefore = gl.scalarScissorEnableCalls;
@@ -4475,6 +4484,7 @@ public final class ShaderShadowPassDriverTest {
         check(gl.scalarScissorEnableCalls > scalarEnBefore, "idxScissor: maxViewports=0 used scalar enable");
         check(gl.scalarScissorDisableCalls > scalarDisBefore, "idxScissor: maxViewports=0 used scalar disable");
         gl.maxViewports = 16;
+        driver.invalidateCachedGlLimits();
 
         // 4. Single-viewport context with indexed blend enabled keeps scalar scissor operations
         //    and never invokes isEnabledi/enablei/disablei for GL_SCISSOR_TEST or queries GL_MAX_VIEWPORTS.
@@ -4958,6 +4968,8 @@ public final class ShaderShadowPassDriverTest {
         final boolean[] indexedScissor = new boolean[128];
         int maxDrawBuffersQueries;
         int maxViewportsQueries;
+        int queryCalls;
+        int indexedQueryCalls;
         int scalarBlendEnableCalls;
         int scalarScissorEnableCalls;
         int scalarScissorDisableCalls;
@@ -5040,10 +5052,10 @@ public final class ShaderShadowPassDriverTest {
             }
             events.add("BLIT_DEPTH:" + sf + "->" + df + ":" + sw);
         }
-        @Override public int getBoundFramebuffer() { totalCalls++; return drawFbo; }
-        @Override public int getBoundProgram() { totalCalls++; return currentProgram; }
+        @Override public int getBoundFramebuffer() { totalCalls++; queryCalls++; return drawFbo; }
+        @Override public int getBoundProgram() { totalCalls++; queryCalls++; return currentProgram; }
         @Override public boolean getViewport(int[] out4) {
-            totalCalls++;
+            totalCalls++; queryCalls++;
             System.arraycopy(viewport, 0, out4, 0, 4);
             return true;
         }
@@ -5150,7 +5162,7 @@ public final class ShaderShadowPassDriverTest {
             }
         }
         @Override public boolean isEnabled(int cap) {
-            totalCalls++;
+            totalCalls++; queryCalls++;
             if (cap == ShaderShadowPassDriver.GL_CULL_FACE) { return cullFaceEnabled; }
             if (cap == ShaderShadowPassDriver.GL_BLEND) { return supportIndexedEnable ? indexedBlend[0] : blendEnabled; }
             if (cap == ShaderShadowPassDriver.GL_DEPTH_TEST) { return depthTestEnabled; }
@@ -5201,7 +5213,7 @@ public final class ShaderShadowPassDriverTest {
             return supportIndexedScissor;
         }
         @Override public boolean isEnabledi(int cap, int index) {
-            totalCalls++;
+            totalCalls++; queryCalls++; indexedQueryCalls++;
             if (!supportIndexedEnable) {
                 return ShadowGl.super.isEnabledi(cap, index);
             }
@@ -5274,7 +5286,7 @@ public final class ShaderShadowPassDriverTest {
         }
         @Override public void cullFace(int mode) { totalCalls++; cullFaceMode = mode; }
         @Override public int getInteger(int pname) {
-            totalCalls++;
+            totalCalls++; queryCalls++;
             if (pname == ShaderShadowPassDriver.GL_FRAMEBUFFER_BINDING) { return drawFbo; }
             if (pname == ShaderShadowPassDriver.GL_READ_FRAMEBUFFER_BINDING) { return readFbo; }
             if (pname == ShaderShadowPassDriver.GL_CURRENT_PROGRAM) { return currentProgram; }
@@ -5290,14 +5302,14 @@ public final class ShaderShadowPassDriverTest {
             return 0;
         }
         @Override public float getFloat(int pname) {
-            totalCalls++;
+            totalCalls++; queryCalls++;
             if (pname == ShaderShadowPassDriver.GL_POLYGON_OFFSET_FACTOR) { return polyOffsetFactor; }
             if (pname == ShaderShadowPassDriver.GL_POLYGON_OFFSET_UNITS) { return polyOffsetUnits; }
             if (pname == ShaderShadowPassDriver.GL_DEPTH_CLEAR_VALUE) { return (float) lastClearDepth; }
             return 0.0f;
         }
         @Override public boolean getFloatv(int pname, float[] out) {
-            totalCalls++;
+            totalCalls++; queryCalls++;
             if (!supportGetFloatv) {
                 return ShadowGl.super.getFloatv(pname, out);
             }
@@ -5308,12 +5320,12 @@ public final class ShaderShadowPassDriverTest {
             return false;
         }
         @Override public boolean getBoolean(int pname) {
-            totalCalls++;
+            totalCalls++; queryCalls++;
             if (pname == ShaderShadowPassDriver.GL_DEPTH_WRITEMASK) { return depthMask; }
             return false;
         }
         @Override public void getBooleanv(int pname, boolean[] out) {
-            totalCalls++;
+            totalCalls++; queryCalls++;
             if (pname == ShaderShadowPassDriver.GL_COLOR_WRITEMASK) {
                 System.arraycopy(colorMask, 0, out, 0, Math.min(4, out.length));
             }
@@ -5812,5 +5824,70 @@ public final class ShaderShadowPassDriverTest {
             throw new AssertionError("FAIL: " + msg + " (wrong exception: " + t + ")", t);
         }
         throw new AssertionError("FAIL: " + msg + " (no exception thrown)");
+    }
+
+    private static void testWarmPassSkipsRedundantGlQueries() {
+        FakeShadowGl gl = new FakeShadowGl();
+        gl.supportIndexedEnable = true;
+        gl.supportIndexedScissor = true;
+        gl.maxViewports = 16;
+        gl.maxDrawBuffers = 8;
+        gl.drawFbo = 10;
+        gl.readFbo = 10;
+        gl.viewport[2] = 1280;
+        gl.viewport[3] = 720;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(gl);
+        bridge.setDrawScopedSwap(false);
+        bridge.setViewportSize(1280, 720);
+        bridge.configureFramebuffers(10, 0, 20, 2048);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 42);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 43);
+        bridge.setEnabled(true);
+
+        ShaderShadowPassDriver driver = new ShaderShadowPassDriver();
+        driver.setExternalShadowTarget(20, 0, 2048, true);
+        driver.setFaceCulling(false, ShaderShadowPassDriver.GL_BACK);
+        driver.setPolygonOffset(false, 0.0f, 0.0f);
+
+        // 1. Strict mode cold pass queries GL_MAX_VIEWPORTS and GL_MAX_DRAW_BUFFERS once each.
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "strict cold shadow pass ok");
+        checkEq(1, gl.maxViewportsQueries, "strict cold: GL_MAX_VIEWPORTS queried once");
+        checkEq(1, gl.maxDrawBuffersQueries, "strict cold: GL_MAX_DRAW_BUFFERS queried once");
+        int coldQueries = gl.queryCalls;
+
+        // 2. Strict mode warm pass skips cached GL_MAX_* limits and duplicate beginShadowPass/end queries.
+        gl.queryCalls = 0;
+        gl.maxViewportsQueries = 0;
+        gl.maxDrawBuffersQueries = 0;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "strict warm shadow pass ok");
+        checkEq(0, gl.maxViewportsQueries, "strict warm: GL_MAX_VIEWPORTS cached (0 queries)");
+        checkEq(0, gl.maxDrawBuffersQueries, "strict warm: GL_MAX_DRAW_BUFFERS cached (0 queries)");
+        check(gl.queryCalls < coldQueries, "strict warm: fewer queries than cold pass");
+
+        // 3. Fast single-viewport host mode eliminates indexed and scalar state queries on warm frames.
+        driver.setFastHostStateRestore(true);
+        bridge.setFastHostStateRestore(true);
+        driver.setPolygonOffset(true, 1.0f, 2.0f);
+        bridge.beginFrame();
+        bridge.beginRenderLevel();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.endStage();
+        gl.queryCalls = 0;
+        gl.indexedQueryCalls = 0;
+        gl.maxViewportsQueries = 0;
+        gl.maxDrawBuffersQueries = 0;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "fast warm shadow pass ok");
+        checkEq(0, gl.indexedQueryCalls, "fast warm: zero glIsEnabledi queries");
+        checkEq(0, gl.maxViewportsQueries, "fast warm: zero GL_MAX_VIEWPORTS queries");
+        checkEq(0, gl.maxDrawBuffersQueries, "fast warm: zero GL_MAX_DRAW_BUFFERS queries");
+        check(gl.queryCalls <= 1, "fast warm: at most 1 draw-FBO query when stageFboBound is false");
+        checkEq(10, gl.drawFbo, "fast warm: draw FBO restored");
+        checkEq(1280, gl.viewport[2], "fast warm: viewport width restored");
+        checkEq(720, gl.viewport[3], "fast warm: viewport height restored");
+        check(!gl.scissorEnabled && !gl.blendEnabled && gl.depthTestEnabled && gl.depthMask && gl.cullFaceEnabled,
+                "fast warm: vanilla scalar state restored");
+        bridge.endRenderLevel();
+        bridge.endFrame();
     }
 }
