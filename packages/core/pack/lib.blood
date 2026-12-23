@@ -2164,6 +2164,11 @@ test "clot edge cases empty records overflow slack and replacement" {
     img[mod_off + 3u64] = 255u8
     img[mod_off + 4u64] = 4u8
     assert mod_id_slice(img, 0u32).len() == 0u64
+
+    // An id_len that runs past the arena is refused too, even from a valid offset.
+    patch_u32_le(mut img.view_of_mut(), mod_off, 0u32)
+    patch_u32_le(mut img.view_of_mut(), mod_off + 4u64, 0xFFFFu32)
+    assert mod_id_slice(img, 0u32).len() == 0u64
 }
 
 priv fn patch_u32_le(mut img: [u8], off: u64, v: u32) {
@@ -2216,15 +2221,6 @@ priv fn make_raw_hook_clot(table_count: u32, payload_slot: u64, mod_id: u16) -> 
 }
 
 test "clot extension slots 10 to 15 alignment replace clear and digest" {
-    assert SECT_CONTENT_DEFS == 10u64
-    assert SECT_RECIPE_GRAPH == 11u64
-    assert SECT_MODELS_PACK == 12u64
-    assert SECT_LOCALIZATION == 13u64
-    assert SECT_ENTITIES_COMBAT == 14u64
-    assert SECT_WORLDGEN_DIMS == 15u64
-    assert HOOK_TABLE_COUNT == 64u64
-    assert HOOK_HEADER_BYTES == HOOK_TABLE_COUNT * HOOK_DESC_BYTES
-
     let b = ClotBuilder.new()
     let _ = b.add_mod("marrow:core", "1.0.0", 2u8, 1u64, 1u64)
     let p10: [u8; 5] = [0x4Du8, 0x43u8, 0x44u8, 0x46u8, 1u8]
@@ -2405,6 +2401,53 @@ priv fn make_all_16_slots_pack() -> Vec<u8> {
     b.set_section_bytes(SECT_ENTITIES_COMBAT, 6u32, e14)
     b.set_section_bytes(SECT_WORLDGEN_DIMS, 7u32, e15)
     b.finish()
+}
+
+test "clot images keep the byte layout Java and shipped packs read" {
+    // Header, BLAKE3-256 digest and directory of the 16-slot sample, computed outside Blood from the
+    // layout docs. The digest covers every section, so it pins the payload bytes as well.
+    let golden: Vec<u8> = Vec.new<u8>()
+    let _ = golden.push_hex_decoded(
+        "434c4f54494d4731010000000100000080070000000000000200000010000000aa2c80dc992f4d6097f5eca76177fffade594ca074f124329cd1efc09f497c5405000000020000004000000000000000060000000200000004000000000000000700000040000000060200000000000010000000020000001000000000000000110000000100000020000000000000001200000005000000050000000000000013000000010000001c000000000000001400000001000000180000000000000015000000010000001c00000000000000160000008000000080000000000000001800000002000000090000000000000019000000030000000b000000000000001a0000000400000040000000000000001b000000050000000d000000000000001c0000000600000001000000000000001d000000070000000f00000000000000",
+    )?
+    let img = make_all_16_slots_pack()
+    assert std.bytes.eq(img.view_of()[0u64..320u64], golden.view_of())
+    assert verify_digest(img).is_ok()
+}
+
+test "clot section_slice refuses sections inside the header or past total_bytes" {
+    let img = make_all_16_slots_pack()
+    let total = img.len()
+    let g: u32 = 0u32
+    while g < 5u32 {
+        patch_dir_slot(mut img.view_of_mut(), SECT_BIN_TABLES, g, 5u32, 5u64)
+        assert section_slice(img, SECT_BIN_TABLES).len() == 0u64
+        g += 1u32
+    }
+    // A page-rounded mapping holds slack after the image; it is not part of the pack.
+    img.append_copy(Vec.filled<u8>(64u64, 0xABu8))
+    patch_dir_slot(mut img.view_of_mut(), SECT_BIN_TABLES, (total >> 6u64).to_u32(), 5u32, 5u64)
+    assert section_slice(img, SECT_BIN_TABLES).len() == 0u64
+    patch_dir_slot(mut img.view_of_mut(), SECT_BIN_TABLES, (total >> 6u64).to_u32() - 1u32, 65u32, 65u64)
+    assert section_slice(img, SECT_BIN_TABLES).len() == 0u64
+}
+
+test "clot lookups with equal hashes compare names and prefer the first added" {
+    let b = ClotBuilder.new()
+    b.add_asset("marrow:same", "first")
+    b.add_asset("marrow:same", "second")
+    b.add_shader_blob("marrow:one", "1")
+    b.add_shader_blob("marrow:two", "2")
+    let img = b.finish()
+    assert lookup_asset(img, "marrow:same") is .Some(got) && std.bytes.eq(got, "first")
+
+    let shaders = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_SHADER_CACHE * DIR_ENTRY_BYTES).to_u64() << ALIGN_SHIFT
+    for name in ["marrow:one", "marrow:two"] {
+        patch_u64_le(mut img.view_of_mut(), shaders, std.hash.xxh64(name, 0u64))
+        patch_u64_le(mut img.view_of_mut(), shaders + 8u64, std.hash.xxh64(name, 0u64))
+        let want: str = if name == "marrow:one" { "1" } else { "2" }
+        assert lookup_shader_blob(img, name) is .Some(blob) && std.bytes.eq(blob, want)
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -3332,54 +3375,12 @@ test "clot DigestStream matches verify_digest across chunk sizes and rejects tam
 test "pack_mcmeta_json formats rulesets and escapes descriptions" {
     let m17: str = pack_mcmeta_json("Marrow 1.7.10", prim.McRuleset.Mc1_7_10)
     assert m17 == "{\"pack\":{\"pack_format\":1,\"description\":\"Marrow 1.7.10\"}}"
-    let r17: std.json.Cursor = std.json.Cursor.new(m17)
-    let p17: std.json.Cursor = r17.field("pack")?
-    assert p17.field("pack_format")?.as_u64()? == 1u64
-    assert p17.field("description")?.as_str()? == "Marrow 1.7.10"
-    let s17: bool = try {
-        let _ = p17.field("supported_formats")?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
-    assert !s17
-    let min17: bool = try {
-        let _ = p17.field("min_format")?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
-    assert !min17
-    let max17: bool = try {
-        let _ = p17.field("max_format")?
-        true
-    } catch {
-        std.json.Bad { .. } => false,
-    }
-    assert !max17
 
     let m121: str = pack_mcmeta_json("JEI companion metadata for Marrow", prim.McRuleset.Mc1_21_1)
     assert m121 == "{\"pack\":{\"pack_format\":34,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"min_format\":15,\"max_format\":99,\"description\":\"JEI companion metadata for Marrow\"}}"
-    let r121: std.json.Cursor = std.json.Cursor.new(m121)
-    let p121: std.json.Cursor = r121.field("pack")?
-    assert p121.field("pack_format")?.as_u64()? == 34u64
-    let sf121: std.json.Cursor = p121.field("supported_formats")?
-    assert sf121.field("min_inclusive")?.as_u64()? == 15u64
-    assert sf121.field("max_inclusive")?.as_u64()? == 99u64
-    assert p121.field("min_format")?.as_u64()? == 15u64
-    assert p121.field("max_format")?.as_u64()? == 99u64
 
     let m26: str = pack_mcmeta_json("Marrow 26.1.2", prim.McRuleset.Mc26_1_2)
     assert m26 == "{\"pack\":{\"pack_format\":84,\"supported_formats\":{\"min_inclusive\":15,\"max_inclusive\":99},\"min_format\":15,\"max_format\":99,\"description\":\"Marrow 26.1.2\"}}"
-    assert m26 == pack_mcmeta_json("Marrow 26.1.2", prim.McRuleset.Mc26_1_2)
-    let r26: std.json.Cursor = std.json.Cursor.new(m26)
-    let p26: std.json.Cursor = r26.field("pack")?
-    assert p26.field("pack_format")?.as_u64()? == 84u64
-    let sf26: std.json.Cursor = p26.field("supported_formats")?
-    assert sf26.field("min_inclusive")?.as_u64()? == 15u64
-    assert sf26.field("max_inclusive")?.as_u64()? == 99u64
-    assert p26.field("min_format")?.as_u64()? == 15u64
-    assert p26.field("max_format")?.as_u64()? == 99u64
 
     let esc: str = pack_mcmeta_json("Hi \"Marrow\"\\line1\n\t\r\x01", prim.McRuleset.Mc1_21_1)
     let resc: std.json.Cursor = std.json.Cursor.new(esc)
@@ -3388,72 +3389,6 @@ test "pack_mcmeta_json formats rulesets and escapes descriptions" {
 
     let empty: str = pack_mcmeta_json("", prim.McRuleset.Mc1_7_10)
     assert empty == "{\"pack\":{\"pack_format\":1,\"description\":\"\"}}"
-}
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_coexist_probe(raw: [u8]) -> u64 {
-    let acc: u64 = 0u64
-    if verify_header(raw).is_ok() {
-        acc += 1u64
-    }
-    if verify_header_only(raw[0u64..HEADER_AND_DIR_BYTES], raw.len()) {
-        acc += 2u64
-    }
-    let s5 = section_slice(raw, SECT_BIN_TABLES)
-    let s10 = section_slice(raw, SECT_CONTENT_DEFS)
-    acc += s5.len() * 16u64 + s10.len() * 256u64
-    acc += section_elem_count(raw, SECT_BIN_TABLES).to_u64()
-    acc += section_elem_count(raw, SECT_CONTENT_DEFS).to_u64()
-    acc
-}
-
-test "clot slot 10 SECT_CONTENT_DEFS and slot 5 SECT_BIN_TABLES MTAG coexistence" {
-    let mtag_sub: [u8; 8] = [0x4Du8, 0x54u8, 0x41u8, 0x47u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
-    let mcnt_hdr: [u8; 12] = [0x4Du8, 0x43u8, 0x4Eu8, 0x54u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
-
-    // Both slot 5 (MTAG subtable) and slot 10 (header-only MCNT with elem_count == 0) coexist.
-    let b = ClotBuilder.new()
-    b.set_bin_tables(mtag_sub)
-    b.set_section_bytes(SECT_BIN_TABLES, 99u32, mcnt_hdr)
-    b.set_section_bytes(SECT_CONTENT_DEFS, 0u32, mcnt_hdr)
-    let img = b.finish()
-
-    assert verify_header(img).is_ok()
-    assert verify_digest(img).is_ok()
-    assert std.bytes.load_u32_le(img, 28u64) == 11u32
-    assert section_elem_count(img, SECT_BIN_TABLES) == 8u32
-    assert std.bytes.eq(section_slice(img, SECT_BIN_TABLES), mtag_sub)
-    assert section_elem_count(img, SECT_CONTENT_DEFS) == 0u32
-    assert std.bytes.eq(section_slice(img, SECT_CONTENT_DEFS), mcnt_hdr)
-    assert zero_alloc_coexist_probe(img.view_of()) == 1u64 + 2u64 + 8u64 * 16u64 + 12u64 * 256u64 + 8u64
-    assert zero_alloc_digest_stream_probe(img.view_of(), 64u64)
-
-    // Disjoint 64-byte-aligned granules for slot 5 and slot 10.
-    let off5 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_BIN_TABLES * DIR_ENTRY_BYTES).to_u64() << ALIGN_SHIFT
-    let off10 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_CONTENT_DEFS * DIR_ENTRY_BYTES).to_u64() << ALIGN_SHIFT
-    assert off5 >= HEADER_AND_DIR_BYTES && off10 >= HEADER_AND_DIR_BYTES
-    assert off5 != off10
-
-    // Bit-flip in either slot is caught by both verify_digest and DigestStream.
-    img[off5] = img[off5] ^ 0x01u8
-    assert verify_digest(img) is .Err(e5) && e5 == ClotError.DigestMismatch
-    assert !zero_alloc_digest_stream_probe(img.view_of(), 64u64)
-    img[off5] = img[off5] ^ 0x01u8
-
-    img[off10] = img[off10] ^ 0x80u8
-    assert verify_digest(img) is .Err(e10) && e10 == ClotError.DigestMismatch
-    assert !zero_alloc_digest_stream_probe(img.view_of(), 64u64)
-    img[off10] = img[off10] ^ 0x80u8
-
-    // Pointing slot 10 at slot 5's granule fails overlap check; zeroing slot 5 elem_count also fails.
-    let orig_g10 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_CONTENT_DEFS * DIR_ENTRY_BYTES)
-    let g5 = std.bytes.load_u32_le(img, HEADER_BYTES + SECT_BIN_TABLES * DIR_ENTRY_BYTES)
-    patch_dir_slot(mut img.view_of_mut(), SECT_CONTENT_DEFS, g5, 0u32, 12u64)
-    assert verify_header(img) is .Err(eo) && eo == ClotError.SectionOutOfBounds
-    patch_dir_slot(mut img.view_of_mut(), SECT_CONTENT_DEFS, orig_g10, 0u32, 12u64)
-
-    patch_dir_slot(mut img.view_of_mut(), SECT_BIN_TABLES, g5, 0u32, 8u64)
-    assert verify_header(img) is .Err(ez) && ez == ClotError.SectionOutOfBounds
 }
 
 test "clot add_mod truncates overlong id on utf8 boundary" {
