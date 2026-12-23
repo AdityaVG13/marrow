@@ -9526,7 +9526,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.deleteTree(tmp);
         }
     }
 
