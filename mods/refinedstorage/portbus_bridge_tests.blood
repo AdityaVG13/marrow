@@ -1762,3 +1762,47 @@ test "portbus_bridge_raw_stock_codec_roundtrip_fifo_and_validation" {
     assert rs_decode_portbus_raw_stock([0u8, 0u8, 0u8, 0u8], mut sync)? == 0u32
     assert RsPortBusSync.raw_stock_count(sync) == 0u64
 }
+
+test "a switched off External Storage gives the network nothing and takes nothing" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let copper: resource.ResourceKey = pbt_item(72u32)
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(0i64, 0i64)
+
+    let barrel: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 95i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, barrel, SLOT_EIO, marrow.PORT_ACCESS_BOTH, copper.bits, 0u32, 10i64, 64i64, 0u32)
+    let ext: u32 = RsNodePool.add_external_storage(mut w.nodes, 0i32, 0i32, 64i32, 95i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 0i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut w.nodes, ext, world_pool.FACE_EAST)
+
+    let sink: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 96i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, sink, SLOT_MEK, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+    let exp: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 0i32, 64i32, 96i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, exp, world_pool.FACE_EAST)
+    let only_copper: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut only_copper, copper)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp, move only_copper)
+    let fast: UpgradeSet = UpgradeSet.empty()
+    fast.stack = true
+    assert RsNodePool.set_upgrades(mut w.nodes, exp, fast)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    assert RsNodePool.set_redstone_mode(mut w.nodes, exp, RedstoneMode.High)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert storage.StorageNetwork.get(w.storage, copper) == 10i64
+
+    // The exporter comes on in the same tick the External Storage goes off.
+    assert RsNodePool.set_redstone_mode(mut w.nodes, exp, RedstoneMode.Ignore)
+    assert RsNodePool.set_redstone_mode(mut w.nodes, ext, RedstoneMode.High)
+    let off: RsPortBusTickStats = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert off.items_exported == 0i64
+    assert pbt_port_amt(sim, sink) == 0i64
+    assert pbt_port_amt(sim, barrel) == 10i64
+    assert storage.StorageNetwork.insert(mut w.storage, copper, 5i64, false) == 0i64
+
+    assert RsNodePool.set_redstone_mode(mut w.nodes, ext, RedstoneMode.Ignore)
+    sync.exp_cooldowns[0u64] = 0u32
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert pbt_port_amt(sim, sink) == 10i64
+    assert pbt_port_amt(sim, barrel) == 0i64
+}
