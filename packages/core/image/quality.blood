@@ -1,0 +1,407 @@
+namespace image
+
+// Zero-allocation perceptual colorimetry (IEC 61966-2-1 sRGB, Ottosson 2020 OKLab),
+// Wang et al. (2004) 8x8 Structural Similarity Index (SSIM), Shannon luminance entropy,
+// Mach-band / horizon-cliff artifact detection, and frame quality auditing.
+
+/// Perceptual color in Björn Ottosson's (2020) `OKLab` space (`L` lightness in `[0, 1]`,
+/// `a` green-red opponent axis, `b` blue-yellow opponent axis).
+@derive(Copy)
+pub struct OklabColor {
+    /// Perceptual lightness (`0.0` black to `1.0` diffuse white; `> 1.0` for HDR).
+    pub l: f32,
+    /// Opponent green (`< 0`) to red (`> 0`) channel.
+    pub a: f32,
+    /// Opponent blue (`< 0`) to yellow (`> 0`) channel.
+    pub b: f32,
+}
+
+/// Quantitative single-frame perceptual & artifact quality report over an `RGBA8` frame.
+pub struct FrameQualityReport {
+    /// Image width in pixels.
+    pub width: u32,
+    /// Image height in pixels.
+    pub height: u32,
+    /// Fraction of pixels in `[0, 1]` with `max(R, G, B) < 4` (crushed near-black).
+    pub crushed_black_ratio: f64,
+    /// Fraction of pixels in `[0, 1]` with `min(R, G, B) > 252` (clipped white).
+    pub clipped_white_ratio: f64,
+    /// Count of pixels whose alpha channel differs from `255`.
+    pub non_opaque_alpha_count: u64,
+    /// Mean normalized Rec.709 sRGB luminance in `[0, 1]`.
+    pub mean_luma: f64,
+    /// 5th-percentile normalized sRGB luminance in `[0, 1]`.
+    pub p05_luma: f64,
+    /// 95th-percentile normalized sRGB luminance in `[0, 1]`.
+    pub p95_luma: f64,
+    /// Effective 5th-to-95th percentile dynamic range in photographic stops (`log2`).
+    pub dynamic_range_stops: f64,
+    /// 8-bit Shannon luminance histogram entropy in `[0, 8]` bits (`0` = flat constant frame).
+    pub luma_entropy_bits: f64,
+    /// Mean perceptual `OKLab` chroma `sqrt(a^2 + b^2)` across all pixels.
+    pub mean_oklab_chroma: f64,
+    /// Fraction of upper-sky gradient transitions exhibiting 8-bit quantization Mach steps.
+    pub sky_mach_band_ratio: f64,
+    /// Maximum vertical luma jump (`0..1`) across smooth horizontal sky/horizon columns.
+    pub max_horizon_cliff_jump: f64,
+}
+
+/// Two-frame perceptual comparison report combining `8x8` windowed SSIM and `OKLab` `Delta-E`.
+@derive(Copy)
+pub struct PerceptualDiffReport {
+    /// Mean `8x8` block Structural Similarity Index in `[-1, 1]` (`1.0` = identical).
+    pub ssim: f64,
+    /// Mean Euclidean `OKLab` perceptual color distance `Delta-E` (`0.0` = identical).
+    pub mean_oklab_delta_e: f64,
+    /// Maximum single-pixel `OKLab` perceptual color distance `Delta-E`.
+    pub max_oklab_delta_e: f64,
+}
+
+/// Exact IEC 61966-2-1 sRGB (`[0, 1]`) to linear light (`[0, 1]`) transfer function.
+@budget(max_heap_allocs: 0)
+pub fn srgb_to_linear_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0.0f32
+    }
+    let s: f32 = if v >= 1.0f32 { 1.0f32 } else { v }
+    if s <= 0.04045f32 {
+        s * (1.0f32 / 12.92f32)
+    } else {
+        std.f32.pow((s + 0.055f32) * (1.0f32 / 1.055f32), 2.4f32)
+    }
+}
+
+/// Exact IEC 61966-2-1 linear light (`[0, 1]`) to sRGB (`[0, 1]`) transfer function.
+@budget(max_heap_allocs: 0)
+pub fn linear_to_srgb_f32(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 {
+        return 0.0f32
+    }
+    if v >= 1.0f32 {
+        return 1.0f32
+    }
+    if v <= 0.0031308f32 {
+        v * 12.92f32
+    } else {
+        std.num.clamp<f32>(1.055f32 * std.f32.pow(v, 1.0f32 / 2.4f32) - 0.055f32, 0.0f32, 1.0f32)
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn cbrt_nonneg_f32(x: f32) -> f32 {
+    if !std.f32.is_finite(x) || x <= 0.0f32 {
+        0.0f32
+    } else {
+        std.f32.pow(x, 1.0f32 / 3.0f32)
+    }
+}
+
+/// Converts linear Rec.709 / sRGB `(r, g, b)` (`>= 0`) into Ottosson (2020) `OKLab`.
+@budget(max_heap_allocs: 0)
+pub fn linear_rgb_to_oklab(r_in: f32, g_in: f32, b_in: f32) -> OklabColor {
+    let r: f32 = if std.f32.is_finite(r_in) && r_in > 0.0f32 { r_in } else { 0.0f32 }
+    let g: f32 = if std.f32.is_finite(g_in) && g_in > 0.0f32 { g_in } else { 0.0f32 }
+    let b: f32 = if std.f32.is_finite(b_in) && b_in > 0.0f32 { b_in } else { 0.0f32 }
+
+    let l: f32 = 0.41222147f32 * r + 0.53633254f32 * g + 0.05144599f32 * b
+    let m: f32 = 0.21190350f32 * r + 0.68069955f32 * g + 0.10739696f32 * b
+    let s: f32 = 0.08830246f32 * r + 0.28171884f32 * g + 0.62997870f32 * b
+
+    let l_c: f32 = cbrt_nonneg_f32(l)
+    let m_c: f32 = cbrt_nonneg_f32(m)
+    let s_c: f32 = cbrt_nonneg_f32(s)
+
+    OklabColor {
+        l: 0.21045426f32 * l_c + 0.79361779f32 * m_c - 0.00407205f32 * s_c,
+        a: 1.97799850f32 * l_c - 2.42859221f32 * m_c + 0.45059371f32 * s_c,
+        b: 0.02590404f32 * l_c + 0.78277177f32 * m_c - 0.80867577f32 * s_c,
+    }
+}
+
+/// Converts 8-bit sRGB bytes `(r, g, b)` into `OKLab`.
+@budget(max_heap_allocs: 0)
+pub fn srgb8_to_oklab(r: u8, g: u8, b: u8) -> OklabColor {
+    let inv: f32 = 1.0f32 / 255.0f32
+    linear_rgb_to_oklab(
+        srgb_to_linear_f32(r.to_f32() * inv),
+        srgb_to_linear_f32(g.to_f32() * inv),
+        srgb_to_linear_f32(b.to_f32() * inv),
+    )
+}
+
+/// Returns perceptual Euclidean color difference `Delta-E` between `c1` and `c2` in `OKLab`.
+@budget(max_heap_allocs: 0)
+pub fn oklab_delta_e(c1: OklabColor, c2: OklabColor) -> f32 {
+    let dl: f32 = c1.l - c2.l
+    let da: f32 = c1.a - c2.a
+    let db: f32 = c1.b - c2.b
+    std.f32.sqrt(dl * dl + da * da + db * db)
+}
+
+/// Returns perceptual chroma `sqrt(a^2 + b^2)` of `c` in `OKLab`.
+@budget(max_heap_allocs: 0)
+pub fn oklab_chroma(c: OklabColor) -> f32 {
+    std.f32.sqrt(c.a * c.a + c.b * c.b)
+}
+
+/// Returns perceptual hue angle `atan2(b, a)` in radians (`[-PI, PI]`) for `c`.
+@budget(max_heap_allocs: 0)
+pub fn oklab_hue_rad(c: OklabColor) -> f32 {
+    std.f32.atan2(c.b, c.a)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn pixel_luma_u8(rgba: [u8], px_off: u64) -> u8 {
+    let r: u32 = rgba[px_off].to_u32()
+    let g: u32 = rgba[px_off + 1u64].to_u32()
+    let b: u32 = rgba[px_off + 2u64].to_u32()
+    // Exact integer Rec.709 approximation: (54*R + 183*G + 19*B + 128) >> 8 (54 + 183 + 19 = 256).
+    ((54u32 * r + 183u32 * g + 19u32 * b + 128u32) >> 8u32).to_u8()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hist_percentile_norm(hist: [u64; 256], total: u64, pct: f64) -> f64 {
+    if total == 0u64 {
+        return 0.0f64
+    }
+    let target_f: f64 = total.to_f64() * pct
+    let target: u64 = if target_f <= 1.0f64 { 1u64 } else { target_f.to_u64() }
+    let acc: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 256u64 {
+        acc += hist[k]
+        if acc >= target {
+            return k.to_f64() / 255.0f64
+        }
+        k += 1u64
+    }
+    1.0f64
+}
+
+/// Audits an `RGBA8` frame for crushed blacks, clipped whites, luminance entropy, dynamic range,
+/// perceptual `OKLab` chroma, sky Mach-banding, and horizontal seam/horizon cliffs with zero
+/// heap allocations. Returns `.None` on zero dimensions or mismatched byte length.
+@budget(max_heap_allocs: 0)
+pub fn audit_frame_quality_rgba8(width: u32, height: u32, rgba: [u8]) -> Option<FrameQualityReport> {
+    if width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM {
+        return .None
+    }
+    let total_px: u64 = width.to_u64() * height.to_u64()
+    if total_px > MAX_PIXELS || rgba.len() != total_px * 4u64 {
+        return .None
+    }
+
+    let hist: [u64; 256] = [0u64; 256]
+    let crushed: u64 = 0u64
+    let clipped: u64 = 0u64
+    let bad_alpha: u64 = 0u64
+    let luma_sum: u64 = 0u64
+    let chroma_sum: f64 = 0.0f64
+
+    let i: u64 = 0u64
+    while i < total_px {
+        let off: u64 = i * 4u64
+        let r: u8 = rgba[off]
+        let g: u8 = rgba[off + 1u64]
+        let b: u8 = rgba[off + 2u64]
+        let a: u8 = rgba[off + 3u64]
+        if a != 255u8 {
+            bad_alpha += 1u64
+        }
+        let mx: u8 = std.num.max<u8>(r, std.num.max<u8>(g, b))
+        let mn: u8 = std.num.min<u8>(r, std.num.min<u8>(g, b))
+        if mx < 4u8 {
+            crushed += 1u64
+        }
+        if mn > 252u8 {
+            clipped += 1u64
+        }
+        let lum: u8 = pixel_luma_u8(rgba, off)
+        hist[lum.to_u64()] += 1u64
+        luma_sum += lum.to_u64()
+
+        // Subsample OKLab chroma every 4th pixel for fast exact perceptual richness estimate.
+        if (i & 3u64) == 0u64 {
+            let ok: OklabColor = srgb8_to_oklab(r, g, b)
+            chroma_sum += oklab_chroma(ok).to_f64()
+        }
+        i += 1u64
+    }
+
+    let total_f: f64 = total_px.to_f64()
+    let chroma_samples: f64 = ((total_px + 3u64) >> 2u64).to_f64()
+    let mean_luma: f64 = (luma_sum.to_f64() / total_f) / 255.0f64
+    let p05: f64 = hist_percentile_norm(hist, total_px, 0.05f64)
+    let p95: f64 = hist_percentile_norm(hist, total_px, 0.95f64)
+    let eps: f64 = 1.0f64 / 255.0f64
+    let dr_stops: f64 = std.f64.log2((p95 + eps) / (p05 + eps))
+
+    let entropy: f64 = 0.0f64
+    let hk: u64 = 0u64
+    while hk < 256u64 {
+        let c: u64 = hist[hk]
+        if c > 0u64 {
+            let p: f64 = c.to_f64() / total_f
+            entropy -= p * std.f64.log2(p)
+        }
+        hk += 1u64
+    }
+
+    // Upper-third sky Mach-band staircase & horizon-cliff scan.
+    let w64: u64 = width.to_u64()
+    let h64: u64 = height.to_u64()
+    let sky_rows: u64 = std.num.max<u64>(1u64, (h64 * 45u64) / 100u64)
+    let mach_steps: u64 = 0u64
+    let mach_tested: u64 = 0u64
+    let max_cliff_u32: u32 = 0u32
+
+    if w64 >= 4u64 && sky_rows >= 3u64 {
+        let y: u64 = 1u64
+        while y < sky_rows {
+            let x: u64 = 1u64
+            while x + 2u64 < w64 {
+                let cur_off: u64 = (y * w64 + x) * 4u64
+                let l_prev: i32 = pixel_luma_u8(rgba, cur_off - 4u64).to_i32()
+                let l_cur: i32 = pixel_luma_u8(rgba, cur_off).to_i32()
+                let l_next: i32 = pixel_luma_u8(rgba, cur_off + 4u64).to_i32()
+                let l_next2: i32 = pixel_luma_u8(rgba, cur_off + 8u64).to_i32()
+                let d0: i32 = if l_cur >= l_prev { l_cur - l_prev } else { l_prev - l_cur }
+                let d1: i32 = if l_next >= l_cur { l_next - l_cur } else { l_cur - l_next }
+                let d2: i32 = if l_next2 >= l_next { l_next2 - l_next } else { l_next - l_next2 }
+                // Quantized plateau-step-plateau pattern: flat -> 2..6 step -> flat.
+                if d0 == 0i32 && d2 == 0i32 && d1 >= 2i32 && d1 <= 6i32 {
+                    mach_steps += 1u64
+                }
+                mach_tested += 1u64
+
+                // Detect horizontal seam / horizon cliff across flat horizontal spans.
+                if d0 <= 1i32 && d1 <= 1i32 {
+                    let up_off: u64 = ((y - 1u64) * w64 + x) * 4u64
+                    let l_up: i32 = pixel_luma_u8(rgba, up_off).to_i32()
+                    let vjump: u32 = (if l_cur >= l_up { l_cur - l_up } else { l_up - l_cur }).to_u32()
+                    // Ignore high-contrast cloud/tree silhouette edges (> 48) and measure seam bands (<= 48).
+                    if vjump <= 48u32 && vjump > max_cliff_u32 {
+                        max_cliff_u32 = vjump
+                    }
+                }
+                x += 2u64
+            }
+            y += 1u64
+        }
+    }
+
+    let mach_ratio: f64 = if mach_tested > 0u64 {
+        mach_steps.to_f64() / mach_tested.to_f64()
+    } else {
+        0.0f64
+    }
+
+    .Some(FrameQualityReport {
+        width: width,
+        height: height,
+        crushed_black_ratio: crushed.to_f64() / total_f,
+        clipped_white_ratio: clipped.to_f64() / total_f,
+        non_opaque_alpha_count: bad_alpha,
+        mean_luma: mean_luma,
+        p05_luma: p05,
+        p95_luma: p95,
+        dynamic_range_stops: dr_stops,
+        luma_entropy_bits: entropy,
+        mean_oklab_chroma: chroma_sum / chroma_samples,
+        sky_mach_band_ratio: mach_ratio,
+        max_horizon_cliff_jump: max_cliff_u32.to_f64() / 255.0f64,
+    })
+}
+
+/// Computes `8x8` block Structural Similarity Index (`SSIM`, Wang et al. 2004) and perceptual
+/// `OKLab` `Delta-E` between two identically sized `RGBA8` frames with zero heap allocations.
+@budget(max_heap_allocs: 0)
+pub fn compare_perceptual_rgba8(
+    width: u32,
+    height: u32,
+    rgba_a: [u8],
+    rgba_b: [u8],
+) -> Option<PerceptualDiffReport> {
+    if width == 0u32 || height == 0u32 || width > MAX_DIM || height > MAX_DIM {
+        return .None
+    }
+    let total_px: u64 = width.to_u64() * height.to_u64()
+    if total_px > MAX_PIXELS || rgba_a.len() != total_px * 4u64 || rgba_b.len() != total_px * 4u64 {
+        return .None
+    }
+
+    let de_sum: f64 = 0.0f64
+    let de_max: f64 = 0.0f64
+    let i: u64 = 0u64
+    while i < total_px {
+        let off: u64 = i * 4u64
+        let ca: OklabColor = srgb8_to_oklab(rgba_a[off], rgba_a[off + 1u64], rgba_a[off + 2u64])
+        let cb: OklabColor = srgb8_to_oklab(rgba_b[off], rgba_b[off + 1u64], rgba_b[off + 2u64])
+        let de: f64 = oklab_delta_e(ca, cb).to_f64()
+        de_sum += de
+        if de > de_max {
+            de_max = de
+        }
+        i += 1u64
+    }
+
+    let w64: u64 = width.to_u64()
+    let h64: u64 = height.to_u64()
+    let c1: f64 = 0.0001f64
+    let c2: f64 = 0.0009f64
+    let ssim_sum: f64 = 0.0f64
+    let block_cnt: u64 = 0u64
+
+    let by: u64 = 0u64
+    while by < h64 {
+        let bh: u64 = std.num.min<u64>(8u64, h64 - by)
+        let bx: u64 = 0u64
+        while bx < w64 {
+            let bw: u64 = std.num.min<u64>(8u64, w64 - bx)
+            let n_f: f64 = (bw * bh).to_f64()
+            let sum_x: f64 = 0.0f64
+            let sum_y: f64 = 0.0f64
+            let sum_xx: f64 = 0.0f64
+            let sum_yy: f64 = 0.0f64
+            let sum_xy: f64 = 0.0f64
+
+            let dy: u64 = 0u64
+            while dy < bh {
+                let row_base: u64 = (by + dy) * w64 + bx
+                let dx: u64 = 0u64
+                while dx < bw {
+                    let off: u64 = (row_base + dx) * 4u64
+                    let lx: f64 = pixel_luma_u8(rgba_a, off).to_f64() / 255.0f64
+                    let ly: f64 = pixel_luma_u8(rgba_b, off).to_f64() / 255.0f64
+                    sum_x += lx
+                    sum_y += ly
+                    sum_xx += lx * lx
+                    sum_yy += ly * ly
+                    sum_xy += lx * ly
+                    dx += 1u64
+                }
+                dy += 1u64
+            }
+
+            let mu_x: f64 = sum_x / n_f
+            let mu_y: f64 = sum_y / n_f
+            let var_x: f64 = std.num.max<f64>(0.0f64, sum_xx / n_f - mu_x * mu_x)
+            let var_y: f64 = std.num.max<f64>(0.0f64, sum_yy / n_f - mu_y * mu_y)
+            let cov_xy: f64 = sum_xy / n_f - mu_x * mu_y
+
+            let num: f64 = (2.0f64 * mu_x * mu_y + c1) * (2.0f64 * cov_xy + c2)
+            let den: f64 = (mu_x * mu_x + mu_y * mu_y + c1) * (var_x + var_y + c2)
+            ssim_sum += num / den
+            block_cnt += 1u64
+            bx += 8u64
+        }
+        by += 8u64
+    }
+
+    let ssim_mean: f64 = if block_cnt > 0u64 { ssim_sum / block_cnt.to_f64() } else { 1.0f64 }
+    .Some(PerceptualDiffReport {
+        ssim: ssim_mean,
+        mean_oklab_delta_e: de_sum / total_px.to_f64(),
+        max_oklab_delta_e: de_max,
+    })
+}

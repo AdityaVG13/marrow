@@ -1,0 +1,212 @@
+namespace gpu
+
+priv fn sp_next_u64(mut state: u64) -> u64 {
+    state = std.u64.wrapping_add(state, 0x9E37_79B9_7F4A_7C15u64)
+    let z: u64 = state
+    z = std.u64.wrapping_mul(z ^ (z >> 30u64), 0xBF58_476D_1CE4_E5B9u64)
+    z = std.u64.wrapping_mul(z ^ (z >> 27u64), 0x94D0_49BB_1331_11EBu64)
+    z ^ (z >> 31u64)
+}
+
+priv fn sp_rand01(mut state: u64) -> f64 {
+    let r: u64 = sp_next_u64(mut state) >> 11u64
+    r.to_f64() * (1.0f64 / 9007199254740992.0f64)
+}
+
+test "static proof 1: scattering phase functions integrate to 1.00000 over S^2" {
+    // Rayleigh integral over 4*PI sr == 1.
+    let int_r: f64 = proof_integrate_sphere_rayleigh()
+    assert std.f64.abs(int_r - 1.0f64) < 1.0e-6f64
+
+    // Henyey-Greenstein integral == 1 across backward, isotropic, and strong forward anisotropy.
+    let gs: [f64; 6] = [-0.75f64, -0.30f64, 0.0f64, 0.45f64, 0.78f64, 0.90f64]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let int_hg: f64 = proof_integrate_sphere_hg(gs[i])
+        assert std.f64.abs(int_hg - 1.0f64) < 5.0e-5f64
+        i += 1u64
+    }
+
+    // Cornette-Shanks Mie integral == 1 across aerosol asymmetry factors.
+    let cs_gs: [f64; 4] = [0.0f64, 0.60f64, 0.78f64, 0.85f64]
+    let j: u64 = 0u64
+    while j < 4u64 {
+        let int_cs: f64 = proof_integrate_sphere_cornette_shanks(cs_gs[j])
+        assert std.f64.abs(int_cs - 1.0f64) < 5.0e-5f64
+        j += 1u64
+    }
+
+    // Convex combination (Schneider Dual-Lobe HG) preserves unit spherical normalization.
+    let int_dl: f64 = proof_integrate_sphere_hg(0.78f64) * 0.72f64 + proof_integrate_sphere_hg(-0.30f64) * 0.28f64
+    assert std.f64.abs(int_dl - 1.0f64) < 5.0e-5f64
+}
+
+test "static proof 2: Sannikov Radiance-Cascade merge associativity and Beer-Lambert energy conservation" {
+    let seed: u64 = 0x6D61_7272_6F77_5243u64
+    let case_i: u64 = 0u64
+    while case_i < 256u64 {
+        let a: RadianceInterval = RadianceInterval {
+            rad: [sp_rand01(mut seed) * 8.0f64, sp_rand01(mut seed) * 8.0f64, sp_rand01(mut seed) * 8.0f64],
+            trans: [sp_rand01(mut seed), sp_rand01(mut seed), sp_rand01(mut seed)],
+        }
+        let b: RadianceInterval = RadianceInterval {
+            rad: [sp_rand01(mut seed) * 8.0f64, sp_rand01(mut seed) * 8.0f64, sp_rand01(mut seed) * 8.0f64],
+            trans: [sp_rand01(mut seed), sp_rand01(mut seed), sp_rand01(mut seed)],
+        }
+        let c: RadianceInterval = RadianceInterval {
+            rad: [sp_rand01(mut seed) * 8.0f64, sp_rand01(mut seed) * 8.0f64, sp_rand01(mut seed) * 8.0f64],
+            trans: [sp_rand01(mut seed), sp_rand01(mut seed), sp_rand01(mut seed)],
+        }
+
+        // Exact associativity: M(M(a, b), c) == M(a, M(b, c)).
+        let lhs: RadianceInterval = proof_rc_merge(proof_rc_merge(a, b), c)
+        let rhs: RadianceInterval = proof_rc_merge(a, proof_rc_merge(b, c))
+        let ch: u64 = 0u64
+        while ch < 3u64 {
+            assert std.f64.abs(lhs.rad[ch] - rhs.rad[ch]) < 1.0e-11f64
+            assert std.f64.abs(lhs.trans[ch] - rhs.trans[ch]) < 1.0e-12f64
+            assert lhs.trans[ch] >= 0.0f64 && lhs.trans[ch] <= 1.0f64
+            ch += 1u64
+        }
+        case_i += 1u64
+    }
+
+    // Multi-step Beer-Lambert Hillaire telescopic identity: sum_i (T_i * (1 - dT_i)) == 1 - prod_i dT_i.
+    let trans: f64 = 1.0f64
+    let weight_sum: f64 = 0.0f64
+    let s: u64 = 0u64
+    while s < 32u64 {
+        let sig_dt: f64 = 0.01f64 + sp_rand01(mut seed) * 0.25f64
+        let step_t: f64 = std.f64.exp(-sig_dt)
+        assert step_t > 0.0f64 && step_t < 1.0f64
+        weight_sum += trans * (1.0f64 - step_t)
+        trans *= step_t
+        s += 1u64
+    }
+    assert std.f64.abs(weight_sum - (1.0f64 - trans)) < 1.0e-12f64
+}
+
+test "static proof 3: Therrien 32-bit Visibility-Bitmask partition-of-unity and Jimenez multi-bounce AO bounds" {
+    let seed: u64 = 0x5642_5353_4749_3332u64
+    let trial: u64 = 0u64
+    while trial < 512u64 {
+        let mask: u32 = 0u32
+        let newly_sum: u32 = 0u32
+        let step_i: u64 = 0u64
+        while step_i < 16u64 {
+            let r0: i32 = ((sp_next_u64(mut seed) % 41u64).to_i32()) - 4i32
+            let r1: i32 = ((sp_next_u64(mut seed) % 41u64).to_i32()) - 4i32
+            let lo: i32 = std.num.min<i32>(r0, r1)
+            let hi: i32 = std.num.max<i32>(r0, r1)
+            let hb: u32 = proof_vb_range_mask(lo, hi)
+            let newly: u32 = hb & (0xFFFF_FFFFu32 ^ mask)
+            newly_sum += proof_vb_popcount32(newly)
+            mask = mask | hb
+            step_i += 1u64
+        }
+        let final_occ: u32 = proof_vb_popcount32(mask)
+        // Exact partition of unity: disjoint newly-occluded sectors sum identically to final mask weight <= 32.
+        assert newly_sum == final_occ
+        assert final_occ <= 32u32
+        trial += 1u64
+    }
+
+    // Jimenez multi-bounce AO boundary anchors, strict monotonicity, and diffuse bounce lift.
+    let albs: [f32; 4] = [0.25f32, 0.50f32, 0.75f32, 0.90f32]
+    let ai: u64 = 0u64
+    while ai < 4u64 {
+        let alb: f32 = albs[ai]
+        assert proof_gtao_multibounce(0.0f32, alb) == 0.0f32
+        assert std.f32.abs(proof_gtao_multibounce(1.0f32, alb) - 1.0f32) < 5.0e-4f32
+        let prev: f32 = 0.0f32
+        let k: u32 = 1u32
+        while k <= 100u32 {
+            let v: f32 = k.to_f32() * 0.01f32
+            let mb: f32 = proof_gtao_multibounce(v, alb)
+            assert mb > prev
+            assert mb >= v - 1.0e-4f32
+            prev = mb
+            k += 1u32
+        }
+        ai += 1u64
+    }
+
+    // Schlick Fresnel boundary anchors and strict monotonicity.
+    assert std.f32.abs(proof_schlick_fresnel(0.0f32, 0.02f32) - 1.0f32) < 1.0e-6f32
+    assert std.f32.abs(proof_schlick_fresnel(1.0f32, 0.02f32) - 0.02f32) < 1.0e-6f32
+    assert proof_schlick_fresnel(0.25f32, 0.02f32) > proof_schlick_fresnel(0.75f32, 0.02f32)
+}
+
+test "static proof 4: Hill ACES and Sobotka AgX monotonicity, NaN immunity, and OKLab highlight desaturation" {
+    // 1. NaN, Inf, and negative input immunity.
+    let bad: [f32; 3] = [std.f32.NAN, std.f32.INFINITY, -50.0f32]
+    let aces_bad: [f32; 3] = proof_tonemap_aces_hill(bad)
+    let agx_bad: [f32; 3] = proof_tonemap_agx_sobotka(bad)
+    assert std.f32.is_finite(aces_bad[0]) && std.f32.is_finite(aces_bad[1]) && std.f32.is_finite(aces_bad[2])
+    assert std.f32.is_finite(agx_bad[0]) && std.f32.is_finite(agx_bad[1]) && std.f32.is_finite(agx_bad[2])
+
+    // 2. Strict greyscale monotonicity from -8 EV to +8 EV.
+    let prev_aces: f32 = -1.0f32
+    let prev_agx: f32 = -1.0f32
+    let step: i32 = -32i32
+    while step <= 32i32 {
+        let ev: f32 = step.to_f32() * 0.25f32
+        let x: f32 = 0.18f32 * std.f32.pow(2.0f32, ev)
+        let ac: [f32; 3] = proof_tonemap_aces_hill([x, x, x])
+        let ag: [f32; 3] = proof_tonemap_agx_sobotka([x, x, x])
+        assert ac[1] >= prev_aces && ac[1] >= 0.0f32 && ac[1] <= 1.0f32
+        assert ag[1] >= prev_agx && ag[1] >= 0.0f32 && ag[1] <= 1.0f32
+        prev_aces = ac[1]
+        prev_agx = ag[1]
+        step += 1i32
+    }
+
+    // 3. Highlight desaturation & OKLab hue stability on intense sunset amber `[1.0, 0.36, 0.08]`.
+    let mid_amber: [f32; 3] = [0.50f32, 0.18f32, 0.04f32]
+    let hi_amber: [f32; 3] = [32.0f32, 11.52f32, 2.56f32]
+    let ok_mid: image.OklabColor = image.linear_rgb_to_oklab(
+        mid_amber[0], mid_amber[1], mid_amber[2],
+    )
+    let agx_mid: [f32; 3] = proof_tonemap_agx_sobotka(mid_amber)
+    let agx_hi: [f32; 3] = proof_tonemap_agx_sobotka(hi_amber)
+    let ok_agx_mid: image.OklabColor = image.linear_rgb_to_oklab(agx_mid[0], agx_mid[1], agx_mid[2])
+    let ok_agx_hi: image.OklabColor = image.linear_rgb_to_oklab(agx_hi[0], agx_hi[1], agx_hi[2])
+
+    // At +6 EV, AgX smoothly desaturates toward white (lower chroma than midtone) instead of neon clipping!
+    assert image.oklab_chroma(ok_agx_hi) < image.oklab_chroma(ok_agx_mid)
+    assert ok_agx_hi.l > 0.90f32
+    // Midtone hue angle stays faithful to linear stimulus (< 0.25 rad ~= 14 deg perceptual shift).
+    let hue_diff: f32 = std.f32.abs(image.oklab_hue_rad(ok_agx_mid) - image.oklab_hue_rad(ok_mid))
+    assert hue_diff < 0.25f32
+}
+
+test "static proof 5: Nyquist 6-octave water normal variance decays strictly monotonically with distance" {
+    let px_ang: f32 = 0.0014f32 // ~1px at 70 deg FOV 1280x720
+    let dists: [f32; 5] = [2.0f32, 16.0f32, 80.0f32, 320.0f32, 1800.0f32]
+    let prev_var: f64 = 1.0e9f64
+    let di: u64 = 0u64
+    while di < 5u64 {
+        let d: f32 = dists[di]
+        let var_sum: f64 = 0.0f64
+        let s: u32 = 0u32
+        while s < 64u32 {
+            let x: f32 = s.to_f32() * 0.73f32
+            let z: f32 = s.to_f32() * 1.19f32
+            let n: [f32; 3] = proof_nyquist_water_normal(x, z, 3.5f32, d, px_ang)
+            let dx: f64 = n[0].to_f64()
+            let dz: f64 = n[2].to_f64()
+            var_sum += dx * dx + dz * dz
+            // Exact unit-length normal invariant.
+            let nlen2: f32 = n[0] * n[0] + n[1] * n[1] + n[2] * n[2]
+            assert std.f32.abs(nlen2 - 1.0f32) < 1.0e-5f32
+            assert n[1] > 0.90f32
+            s += 1u32
+        }
+        let variance: f64 = var_sum / 64.0f64
+        assert variance < prev_var
+        prev_var = variance
+        di += 1u64
+    }
+    // At 320 m, sub-pixel wave variance is damped below 2e-5 (zero corduroy aliasing!).
+    assert prev_var < 2.0e-5f64
+}

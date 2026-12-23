@@ -261,6 +261,7 @@ pub fn crop_rgba_image(img: image.RgbaImage, crop: CropRect) -> Result<(image.Rg
 /// Parsed CLI options for `marrow diff-png`.
 priv struct DiffPngOptions {
     priv info_mode: bool
+    priv quality_mode: bool
     priv path_a: str
     priv path_b: str
     priv out_diff: str
@@ -338,6 +339,7 @@ priv fn should_write_diff_png(out_diff: str, changed_pixels: u64, always_diff: b
 
 priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
     let info_mode: bool = false
+    let quality_mode: bool = false
     let path_a: str = ""
     let path_b: str = ""
     let out_diff: str = ""
@@ -360,6 +362,8 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
             as_json = true
         } else if a == "--info" {
             info_mode = true
+        } else if a == "--quality" {
+            quality_mode = true
         } else if a == "--always-diff" {
             always_diff = true
         } else if a == "--out-diff" || a == "--diff-out" {
@@ -460,6 +464,7 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
     if show_help {
         return .Ok(DiffPngOptions {
             info_mode: info_mode
+            quality_mode: quality_mode
             path_a: move path_a
             path_b: move path_b
             out_diff: move out_diff
@@ -473,6 +478,9 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
         })
     }
 
+    if info_mode && quality_mode {
+        return .Err("cannot combine --info and --quality")
+    }
     if info_mode {
         if out_diff.len() > 0u64 || always_diff || crop is .Some(_) || seen_threshold || seen_threshold_pct || seen_max_mae {
             return .Err("--info cannot be combined with compare options")
@@ -483,12 +491,20 @@ priv fn parse_diff_png_args(args: Vec<str>) -> Result<DiffPngOptions, str> {
         if path_b.len() > 0u64 {
             return .Err("--info accepts exactly one PNG file")
         }
+    } else if quality_mode {
+        if out_diff.len() > 0u64 || always_diff || crop is .Some(_) || seen_threshold || seen_threshold_pct || seen_max_mae {
+            return .Err("--quality cannot be combined with compare options")
+        }
+        if path_a.len() == 0u64 || path_b.len() > 0u64 {
+            return .Err("usage: marrow diff-png --quality <file.png> [--json]")
+        }
     } else if path_a.len() == 0u64 || path_b.len() == 0u64 {
         return .Err(DIFF_PNG_USAGE)
     }
 
     .Ok(DiffPngOptions {
         info_mode: info_mode
+        quality_mode: quality_mode
         path_a: move path_a
         path_b: move path_b
         out_diff: move out_diff
@@ -545,6 +561,65 @@ priv fn diff_png_err(as_json: bool, msg: str) needs { std.sys.Stdio } {
     }
 }
 
+priv fn cmd_diff_png_quality(path: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let raw: Vec<u8> = match fs_read_bytes(path) {
+        .Some(v) => move v,
+        .None => {
+            diff_png_err(as_json, "cannot read ${path}")
+            return 2u8
+        },
+    }
+    let img: image.RgbaImage = try {
+        image.decode_png_rgba8(raw.view_of())?
+    } catch {
+        std.Malformed { .. } => {
+            let reason: str = image.decode_png_reason(raw.view_of())
+            diff_png_err(as_json, "invalid PNG file: ${path}: ${reason}")
+            return 2u8
+        },
+    }
+    let .Some(q) = image.audit_frame_quality_rgba8(img.width, img.height, img.pixels.view_of()) else {
+        diff_png_err(as_json, "failed to audit frame quality: ${path}")
+        return 2u8
+    }
+    if as_json {
+        let jb: std.bytes.Bytes = std.bytes.Bytes.new()
+        jb.push_str("{\"ok\":true,\"path\":")
+        json_push_str(mut jb, path)
+        jb.push_str(",\"width\":")
+        jb.push_u64(q.width.to_u64())
+        jb.push_str(",\"height\":")
+        jb.push_u64(q.height.to_u64())
+        jb.push_str(",\"mean_luma\":")
+        json_push_f64(mut jb, q.mean_luma, 6u8)
+        jb.push_str(",\"p05_luma\":")
+        json_push_f64(mut jb, q.p05_luma, 6u8)
+        jb.push_str(",\"p95_luma\":")
+        json_push_f64(mut jb, q.p95_luma, 6u8)
+        jb.push_str(",\"dynamic_range_stops\":")
+        json_push_f64(mut jb, q.dynamic_range_stops, 4u8)
+        jb.push_str(",\"luma_entropy_bits\":")
+        json_push_f64(mut jb, q.luma_entropy_bits, 4u8)
+        jb.push_str(",\"mean_oklab_chroma\":")
+        json_push_f64(mut jb, q.mean_oklab_chroma, 6u8)
+        jb.push_str(",\"crushed_black_ratio\":")
+        json_push_f64(mut jb, q.crushed_black_ratio, 6u8)
+        jb.push_str(",\"clipped_white_ratio\":")
+        json_push_f64(mut jb, q.clipped_white_ratio, 6u8)
+        jb.push_str(",\"sky_mach_band_ratio\":")
+        json_push_f64(mut jb, q.sky_mach_band_ratio, 6u8)
+        jb.push_str(",\"max_horizon_cliff_jump\":")
+        json_push_f64(mut jb, q.max_horizon_cliff_jump, 6u8)
+        jb.push_str(",\"non_opaque_alpha_count\":")
+        jb.push_u64(q.non_opaque_alpha_count)
+        jb.push_byte('}')
+        out_line(bytes_to_str_lossy(jb))
+    } else {
+        out_line("QUALITY | ${q.width}x${q.height} | luma=${q.mean_luma} (${q.dynamic_range_stops} stops) | entropy=${q.luma_entropy_bits}b | chroma=${q.mean_oklab_chroma} | crushed=${q.crushed_black_ratio} clipped=${q.clipped_white_ratio} | sky_mach=${q.sky_mach_band_ratio} cliff=${q.max_horizon_cliff_jump}")
+    }
+    0u8
+}
+
 priv fn cmd_diff_png_info(path: str, as_json: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     let raw: Vec<u8> = match fs_read_bytes(path) {
         .Some(v) => move v,
@@ -586,6 +661,9 @@ priv fn cmd_diff_png(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
     }
     if opts.info_mode {
         return cmd_diff_png_info(opts.path_a, opts.as_json)
+    }
+    if opts.quality_mode {
+        return cmd_diff_png_quality(opts.path_a, opts.as_json)
     }
 
     let raw_a: Vec<u8> = match fs_read_bytes(opts.path_a) {
