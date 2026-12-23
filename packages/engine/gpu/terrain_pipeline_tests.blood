@@ -6635,3 +6635,158 @@ test "VesselTerrainPipeline entity_vbo lifecycle allocates uploads and frees cle
     gl_api.mock_gl_close(move s)
 }
 
+test "VesselTerrainPipeline mmdl2_batch_step respects stop predicate, min_one, closest-first order, and all-air fast path" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let air_pal: [u16; 1] = [0u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let empty_u64: [u64; 0] = []
+    let vox_mid: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox_mid[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    let packed_mid: Vec<u64> = vtp_t_pack_mc21_bpe4(vox_mid.view_of())
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Ingest solid sections out of order (6, 1, 4, 2) and all-air sections (0, 3).
+        assert pipe.ingest_section_mc21_raw(0i32, 6i32, 0i32, 0i32, 4u8, packed_mid.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert pipe.ingest_section_mc21_raw(0i32, 1i32, 0i32, 0i32, 4u8, packed_mid.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert pipe.ingest_section_mc21_raw(0i32, 4i32, 0i32, 0i32, 4u8, packed_mid.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert pipe.ingest_section_mc21_raw(0i32, 2i32, 0i32, 0i32, 4u8, packed_mid.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert pipe.ingest_section_mc21_raw(0i32, 0i32, 0i32, 0i32, 0u8, empty_u64, 1u32, air_pal, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert pipe.ingest_section_mc21_raw(0i32, 3i32, 0i32, 0i32, 0u8, empty_u64, 1u32, air_pal, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+
+        let k0: chunk.SectionKey = chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32)
+        let k1: chunk.SectionKey = chunk.SectionKey.new(0i32, 1i32, 0i32, 0i32)
+        let k2: chunk.SectionKey = chunk.SectionKey.new(0i32, 2i32, 0i32, 0i32)
+        let k4: chunk.SectionKey = chunk.SectionKey.new(0i32, 4i32, 0i32, 0i32)
+        let k6: chunk.SectionKey = chunk.SectionKey.new(0i32, 6i32, 0i32, 0i32)
+        let r0: u64 = vtp_raw_find(pipe.raw_sections, k0)
+        assert r0 != VTP_RAW_NONE && pipe.raw_sections.entries[r0].non_air_count == 0u16
+        let r1: u64 = vtp_raw_find(pipe.raw_sections, k1)
+        assert r1 != VTP_RAW_NONE && pipe.raw_sections.entries[r1].non_air_count == 1u16
+
+        pipe.begin_upload_frame()
+        // When min_one is false and stop predicate is already true, zero sections run.
+        let disp0: u64 = pipe.scheduler.stats.dispatched
+        assert pipe.rebuild_and_upload_mmdl2_continue_until(8u32, false, || -> bool { true }) == 0u32
+        assert pipe.scheduler.stats.dispatched == disp0
+        assert pipe.active_sections == 0u32
+
+        // When min_one is true, exactly one step finishes: closest all-air k0 plus closest solid k1.
+        let ep0: u64 = pipe.cull_grid_epoch
+        let rb1: u32 = pipe.rebuild_and_upload_mmdl2_continue_until(8u32, true, || -> bool { true })
+        assert rb1 == 2u32
+        assert pipe.cull_grid_epoch == ep0 + 1u64
+        assert pipe.active_sections == 1u32
+        assert !pipe.scheduler.is_queued(k0) && pipe.scheduler.vis_mask_of(k0) == CAVE_VIS_ALL
+        assert !pipe.scheduler.is_queued(k1) && pipe.scheduler.quad_count_of(k1) == 6u32
+        assert pipe.scheduler.is_queued(k2) && pipe.scheduler.is_queued(k4) && pipe.scheduler.is_queued(k6)
+
+        // Steppable batch API pulls k2 next, defers cull grid until mmdl2_batch_end, and requeues leftovers.
+        let ep1: u64 = pipe.cull_grid_epoch
+        assert pipe.mmdl2_batch_begin()
+        gl_api.GlDispatch.save_state()
+        let st1: (u32, u32, bool) = pipe.mmdl2_batch_step(1u32, 16u32, 4u32)
+        gl_api.GlDispatch.restore_state()
+        assert st1.0 == 1u32 && st1.1 == 1u32 && st1.2
+        assert pipe.cull_grid_epoch == ep1
+        pipe.mmdl2_batch_end()
+        assert pipe.cull_grid_epoch == ep1 + 1u64
+        assert !pipe.scheduler.is_queued(k2) && pipe.scheduler.is_queued(k4) && pipe.scheduler.is_queued(k6)
+
+        // Drain the rest and verify clean shutdown.
+        let rb_rest: u32 = pipe.rebuild_and_upload_mmdl2_continue(8u32)
+        assert rb_rest == 3u32
+        assert pipe.active_sections == 4u32
+        assert pipe.scheduler.stats.queued_async == 0u64
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "VesselTerrainPipeline bulk byte helpers and tl_ebo append and inplace fast paths" {
+    let buf: Vec<u8> = Vec.new<u8>()
+    vtp_ensure_u8_len(mut buf, 4u64)
+    assert buf.len() == 4u64
+    let pat_a: [u8; 4] = [10u8, 20u8, 30u8, 40u8]
+    vtp_copy_bytes_into(mut buf.view_of_mut(), 0u64, pat_a, 4u64)
+    vtp_ensure_u8_len(mut buf, 10u64)
+    assert buf.len() == 10u64
+    assert buf[0u64] == 10u8 && buf[3u64] == 40u8
+    assert buf[4u64] == 0u8 && buf[9u64] == 0u8
+    let pat_b: [u8; 3] = [77u8, 88u8, 99u8]
+    vtp_copy_bytes_into(mut buf.view_of_mut(), 5u64, pat_b, 3u64)
+    assert buf[4u64] == 0u8 && buf[5u64] == 77u8 && buf[7u64] == 99u8 && buf[8u64] == 0u8
+
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let reg: VesselRegionSlot = vtp_new_region_slot(vtp_t_small_cfg())
+        let q_a: [chunk.TranslucentQuad; 2] = [
+            chunk.TranslucentQuad { cx: 1.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 0u32 },
+            chunk.TranslucentQuad { cx: 2.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 4u32 },
+        ]
+        let q_b: [chunk.TranslucentQuad; 3] = [
+            chunk.TranslucentQuad { cx: 3.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 8u32 },
+            chunk.TranslucentQuad { cx: 4.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 12u32 },
+            chunk.TranslucentQuad { cx: 5.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 16u32 },
+        ]
+        let q_c: [chunk.TranslucentQuad; 1] = [
+            chunk.TranslucentQuad { cx: 6.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 20u32 },
+        ]
+        // Append slot 5 first, then slot 0 (non-monotonic slot order) without growing tl_ebo past 64.
+        assert vtp_rebuild_region_tl_ebo(mut reg, 5u64, q_b, false)
+        let valid_key: SubCellKey = SubCellKey.invalid()
+        valid_key.cx = 1i8
+        valid_key.valid = true
+        reg.sec_tl_keys[5u64] = valid_key
+        assert vtp_rebuild_region_tl_ebo(mut reg, 0u64, q_a, false)
+        assert reg.sec_tl_start[5u64] == 0u32 && reg.sec_tl_count[5u64] == 3u32
+        assert reg.sec_tl_start[0u64] == 3u32 && reg.sec_tl_count[0u64] == 2u32
+        assert reg.sec_tl_first_idx[0u64] == 18u32
+        assert reg.sec_tl_keys[5u64] == valid_key
+        assert reg.tl_quads.len() == 5u64
+        assert reg.tl_quads[3u64].base_vert == 0u32 && reg.tl_quads[4u64].base_vert == 4u32
+
+        // In-place same-count update on slot 5 keeps slot 0's span and sort key intact.
+        reg.sec_tl_keys[0u64] = valid_key
+        let q_b2: [chunk.TranslucentQuad; 3] = [
+            chunk.TranslucentQuad { cx: 9.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 100u32 },
+            chunk.TranslucentQuad { cx: 10.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 104u32 },
+            chunk.TranslucentQuad { cx: 11.0f32, cy: 0.0f32, cz: 0.0f32, base_vert: 108u32 },
+        ]
+        assert vtp_rebuild_region_tl_ebo(mut reg, 5u64, q_b2, false)
+        assert reg.sec_tl_start[5u64] == 0u32 && reg.tl_quads[0u64].base_vert == 100u32
+        assert reg.sec_tl_keys[5u64] == SubCellKey.invalid()
+        assert reg.sec_tl_keys[0u64] == valid_key
+
+        // Removing slot 5 compacts remaining slot 0 to index 0 and invalidates its shifted key.
+        let empty_q: [chunk.TranslucentQuad; 0] = []
+        assert vtp_rebuild_region_tl_ebo(mut reg, 5u64, empty_q, false)
+        assert reg.tl_quads.len() == 2u64
+        assert reg.sec_tl_start[0u64] == 0u32 && reg.sec_tl_first_idx[0u64] == 0u32
+        assert reg.sec_tl_keys[0u64] == SubCellKey.invalid()
+
+        // Append slot 2 onto compacted region.
+        assert vtp_rebuild_region_tl_ebo(mut reg, 2u64, q_c, false)
+        assert reg.tl_quads.len() == 3u64 && reg.sec_tl_start[2u64] == 2u32
+        assert reg.tl_quads[2u64].base_vert == 20u32
+
+        vtp_destroy_region_gpu(mut reg)
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+

@@ -703,6 +703,7 @@ priv const RT_ICON_MODEL_MAX_RASTER_PX: u32 = 256u32
 priv const RT_MC_JAR_MAX_BYTES: u64 = 536_870_912u64
 priv const RT_MC_JAR_MAX_PNG_BYTES: u64 = 262_144u64
 priv const RT_MC_JAR_MAX_MODEL_BYTES: u64 = 262_144u64
+priv const RT_MC_JAR_INDEX_BATCH: u64 = 2_048u64
 priv const RT_MC_JAR_MAX_ZIP_ENTRIES: u32 = 65_534u32
 priv const RT_MC_JAR_MAX_ZIP_UNCOMP: u64 = 1_073_741_824u64
 priv const RT_MC_JAR_MAX_ZIP_RATIO: u32 = 100u32
@@ -1125,6 +1126,14 @@ priv struct RtGlAux {
     pub terrain_budget_begun: bool
     /// Total terrain sections rebuilt across `HOOK_FRAME_BEGIN` and `HOOK_VESSEL_TERRAIN_DRAW` this frame.
     pub terrain_rebuilt_this_frame: u32
+    /// Cumulative render-thread nanoseconds spent rebuilding terrain sections this frame.
+    pub terrain_rebuild_ns_this_frame: u64
+    /// `true` once at least one terrain rebuild attempt ran during the active frame.
+    pub terrain_rebuild_did_work_this_frame: bool
+    /// Cumulative render-thread nanoseconds spent replaying queued terrain ingest/unload ops this frame.
+    pub terrain_replay_ns_this_frame: u64
+    /// Cumulative queued terrain ingest/unload ops replayed during the active frame.
+    pub terrain_replay_ops_this_frame: u64
     /// Runtime-tracked union of `wire.TERRAIN_PASS_BIT_*` passes with `> 0` draws on the active frame.
     pub terrain_drawn_pass_mask_frame: u32
     pub icon_atlas_bound: bool
@@ -1176,6 +1185,8 @@ priv struct RtGlAux {
     pub mc_jar_arch: Option<zip.ZipArchive>
     pub mc_jar_idx: zip.ZipIndex
     pub mc_jar_vfs_indexed: bool
+    pub mc_jar_index_cursor: u64
+    pub mc_jar_index_last_frame: u64
     pub mc_jar_model_entries: Map<u64, u64>
     /// Staged owned-to-array migration waiting to publish before the next frame emits UI draws.
     pub pending_migrate_ready: bool
@@ -1257,6 +1268,10 @@ priv fn RtGlAux.new() -> RtGlAux {
         terrain_seen_dims: Vec.new<i32>(),
         terrain_budget_begun: false,
         terrain_rebuilt_this_frame: 0u32,
+        terrain_rebuild_ns_this_frame: 0u64,
+        terrain_rebuild_did_work_this_frame: false,
+        terrain_replay_ns_this_frame: 0u64,
+        terrain_replay_ops_this_frame: 0u64,
         terrain_drawn_pass_mask_frame: 0u32,
         icon_atlas_bound: false,
         icon_sheet_gen: 0u32,
@@ -1293,6 +1308,8 @@ priv fn RtGlAux.new() -> RtGlAux {
         mc_jar_arch: .None,
         mc_jar_idx: zip.ZipIndex.empty(),
         mc_jar_vfs_indexed: false,
+        mc_jar_index_cursor: 0u64,
+        mc_jar_index_last_frame: 0u64,
         mc_jar_model_entries: Map.new<u64, u64>(),
         pending_migrate_ready: false,
         pending_migrate_tex: 0u32,
@@ -1375,6 +1392,8 @@ priv fn rt_gl_aux_clear_mc_jar_cache(mut aux: RtGlAux) {
     aux.mc_jar_arch = .None
     aux.mc_jar_idx = zip.ZipIndex.empty()
     aux.mc_jar_vfs_indexed = false
+    aux.mc_jar_index_cursor = 0u64
+    aux.mc_jar_index_last_frame = 0u64
     aux.mc_jar_model_entries.clear()
 }
 
@@ -1476,6 +1495,8 @@ priv fn rt_gl_aux_clear_vfs_index(mut aux: RtGlAux) {
     aux.icon_vfs_fb_hashes.clear()
     aux.icon_vfs_block_tints.clear()
     aux.mc_jar_vfs_indexed = false
+    aux.mc_jar_index_cursor = 0u64
+    aux.mc_jar_index_last_frame = 0u64
 }
 
 priv fn rt_gl_aux_clear_slot_tracking(mut aux: RtGlAux) {
@@ -1520,6 +1541,10 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.terrain_seen_dims.clear()
     aux.terrain_budget_begun = false
     aux.terrain_rebuilt_this_frame = 0u32
+    aux.terrain_rebuild_ns_this_frame = 0u64
+    aux.terrain_rebuild_did_work_this_frame = false
+    aux.terrain_replay_ns_this_frame = 0u64
+    aux.terrain_replay_ops_this_frame = 0u64
     aux.terrain_drawn_pass_mask_frame = 0u32
     aux.icon_atlas_bound = false
     aux.icon_sheet_gen = 0u32
@@ -2650,52 +2675,87 @@ priv fn rt_gl_aux_terrain_schedule_overflow_clear(mut aux: RtGlAux) {
     rt_gl_aux_clear_pending_terrain_ops(mut aux)
 }
 
+@derive(Copy, Eq, Hash)
+priv struct RtTerrainColKey {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+}
+
+@derive(Copy, Eq, Hash)
+priv struct RtTerrainSecKey {
+    pub dim: i32
+    pub cx: i32
+    pub cy: i32
+    pub cz: i32
+}
+
 priv fn rt_gl_aux_terrain_queue_compact_redundant(mut aux: RtGlAux) {
     let n: u64 = aux.pending_terrain_ops.len()
     if n < 2u64 {
         return
     }
+    let earliest_unload_col: Map<RtTerrainColKey, u64> = Map.new<RtTerrainColKey, u64>()
+    let fi: u64 = 0u64
+    while fi < n {
+        if aux.pending_terrain_ops[fi].op_mode == ING_OP_UNLOAD_COL {
+            let ck: RtTerrainColKey = RtTerrainColKey {
+                dim: aux.pending_terrain_ops[fi].dim,
+                cx: aux.pending_terrain_ops[fi].cx,
+                cz: aux.pending_terrain_ops[fi].cz,
+            }
+            if earliest_unload_col.lookup(ck).is_none() {
+                earliest_unload_col.insert(ck, fi)
+            }
+        }
+        fi += 1u64
+    }
+    let later_unload_col: Set<RtTerrainColKey> = Set.new<RtTerrainColKey>()
+    let later_load_drop: Set<RtTerrainSecKey> = Set.new<RtTerrainSecKey>()
+    let later_unload_sec_drop: Set<RtTerrainSecKey> = Set.new<RtTerrainSecKey>()
     let keep: Vec<bool> = Vec.filled<bool>(n, true)
     let removed_any: bool = false
     let j: u64 = n
     while j > 0u64 {
         j -= 1u64
-        if !keep[j] {
+        let lm: u8 = aux.pending_terrain_ops[j].op_mode
+        let ck: RtTerrainColKey = RtTerrainColKey {
+            dim: aux.pending_terrain_ops[j].dim,
+            cx: aux.pending_terrain_ops[j].cx,
+            cz: aux.pending_terrain_ops[j].cz,
+        }
+        if later_unload_col.contains(ck) {
+            keep[j] = false
+            removed_any = true
             continue
         }
-        let lm: u8 = aux.pending_terrain_ops[j].op_mode
-        let ld: i32 = aux.pending_terrain_ops[j].dim
-        let lx: i32 = aux.pending_terrain_ops[j].cx
-        let ly: i32 = aux.pending_terrain_ops[j].cy
-        let lz: i32 = aux.pending_terrain_ops[j].cz
-        let i: u64 = j
-        while i > 0u64 {
-            i -= 1u64
-            if !keep[i] {
+        if lm == ING_OP_UNLOAD_COL {
+            later_unload_col.insert(ck)
+            continue
+        }
+        let sk: RtTerrainSecKey = RtTerrainSecKey {
+            dim: ck.dim,
+            cx: ck.cx,
+            cy: aux.pending_terrain_ops[j].cy,
+            cz: ck.cz,
+        }
+        if lm == ING_OP_UNLOAD_SEC {
+            if later_unload_sec_drop.contains(sk) {
+                keep[j] = false
+                removed_any = true
                 continue
             }
-            if aux.pending_terrain_ops[i].dim == ld
-                && aux.pending_terrain_ops[i].cx == lx
-                && aux.pending_terrain_ops[i].cz == lz
-            {
-                let em: u8 = aux.pending_terrain_ops[i].op_mode
-                if lm == ING_OP_UNLOAD_COL {
-                    keep[i] = false
-                    removed_any = true
-                } else if lm == ING_OP_UNLOAD_SEC {
-                    if em == ING_OP_UNLOAD_COL {
-                        keep[j] = false
-                        removed_any = true
-                        break
-                    } else if aux.pending_terrain_ops[i].cy == ly {
-                        keep[i] = false
-                        removed_any = true
-                    }
-                } else if !rt_gl_aux_terrain_op_is_unload(em) && aux.pending_terrain_ops[i].cy == ly {
-                    keep[i] = false
-                    removed_any = true
-                }
+            later_load_drop.insert(sk)
+            later_unload_sec_drop.insert(sk)
+            if earliest_unload_col.lookup(ck) is .Some(eu) && eu < j {
+                keep[j] = false
+                removed_any = true
             }
+        } else if later_load_drop.contains(sk) {
+            keep[j] = false
+            removed_any = true
+        } else {
+            later_load_drop.insert(sk)
         }
     }
     if !removed_any {
@@ -3037,7 +3097,8 @@ priv fn rt_gl_aux_ensure_terrain_pipe_ready(mut aux: RtGlAux) -> bool needs { gl
     let tp_cfg: gpu.TerrainPipelineConfig = gpu.TerrainPipelineConfig.default()
     tp_cfg.max_sections = 20_480u64
     tp_cfg.max_regions = 192u64
-    tp_cfg.region_initial_bytes = 524_240u32
+    // Start regions at 2 MiB (26,214 * 80 B quads) to skip repeated 512 KiB/1 MiB realloc + glGetError stalls on join.
+    tp_cfg.region_initial_bytes = 2_097_120u32
     tp_cfg.region_max_bytes = 33_554_400u32
     tp_cfg.max_cmds = 65_536u64
     let tp: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.with_config(tp_cfg)
@@ -3053,12 +3114,21 @@ priv fn rt_gl_aux_ensure_terrain_pipe_ready(mut aux: RtGlAux) -> bool needs { gl
     true
 }
 
-priv const RT_TERRAIN_REBUILD_BUDGET: u32 = 16u32
-priv const RT_TERRAIN_REBUILD_BURST_BUDGET: u32 = 48u32
+priv const RT_TERRAIN_REBUILD_BUDGET: u32 = 8u32
+priv const RT_TERRAIN_REBUILD_BURST_BUDGET: u32 = 16u32
 priv const RT_TERRAIN_REBUILD_BURST_PENDING: u64 = 64u64
 priv const RT_TERRAIN_REBUILD_BURST_FRAMES: u64 = 240u64
 priv const RT_TERRAIN_UPLOAD_STEADY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
-priv const RT_TERRAIN_UPLOAD_BURST_BYTES: u64 = 12u64 * 1024u64 * 1024u64
+priv const RT_TERRAIN_UPLOAD_BURST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
+priv const RT_TERRAIN_REBUILD_TIME_STEADY_NS: u64 = 2_000_000u64
+priv const RT_TERRAIN_REBUILD_TIME_BURST_NS: u64 = 5_000_000u64
+priv const RT_TERRAIN_REPLAY_TIME_BUDGET_NS: u64 = 2_000_000u64
+priv const RT_TERRAIN_REPLAY_MIN_OPS: u64 = 16u64
+priv const RT_TERRAIN_FLUSH_MAX_OPS: u64 = 128u64
+
+priv fn rt_terrain_is_burst_frame(pending_sections: u64, frame_index: u64) -> bool {
+    pending_sections > RT_TERRAIN_REBUILD_BURST_PENDING || frame_index < RT_TERRAIN_REBUILD_BURST_FRAMES
+}
 
 priv fn rt_terrain_rebuild_budget_for_frame(
     base_budget: u32,
@@ -3068,12 +3138,24 @@ priv fn rt_terrain_rebuild_budget_for_frame(
     if base_budget == 0u32 {
         return 0u32
     }
-    if pending_sections > RT_TERRAIN_REBUILD_BURST_PENDING || frame_index < RT_TERRAIN_REBUILD_BURST_FRAMES {
+    if rt_terrain_is_burst_frame(pending_sections, frame_index) {
         if RT_TERRAIN_REBUILD_BURST_BUDGET > base_budget {
             return RT_TERRAIN_REBUILD_BURST_BUDGET
         }
     }
     base_budget
+}
+
+priv fn rt_terrain_rebuild_time_budget_ns_for_frame(
+    pending_sections: u64,
+    frame_index: u64,
+    allow_burst: bool,
+) -> u64 {
+    if allow_burst && rt_terrain_is_burst_frame(pending_sections, frame_index) {
+        RT_TERRAIN_REBUILD_TIME_BURST_NS
+    } else {
+        RT_TERRAIN_REBUILD_TIME_STEADY_NS
+    }
 }
 priv const RT_TERRAIN_COORD_CLAMP_F64: f64 = 3.4e10f64
 
@@ -3146,11 +3228,7 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
     let n: u64 = buf.len()
     let _overflow_cleared: bool = rt_gl_aux_terrain_queue_trim_for(mut aux, n)
     let copy: Vec<u8> = Vec.filled<u8>(n, 0u8)
-    let i: u64 = 0u64
-    while i < n {
-        copy[i] = buf[i]
-        i += 1u64
-    }
+    let _: u64 = std.slice.copy_bytes(mut copy.view_of_mut(), buf)
     aux.pending_terrain_bytes += n
     aux.pending_terrain_ops.push(RtPendingTerrainOp {
         raw: move copy,
@@ -3306,6 +3384,101 @@ priv fn rt_gl_aux_terrain_apply_record_to_pipe(
     }
 }
 
+priv fn rt_gl_aux_terrain_requeue_tail(
+    mut aux: RtGlAux,
+    mut ops: Vec<RtPendingTerrainOp>,
+    from_idx: u64,
+) {
+    let total: u64 = ops.len()
+    if from_idx >= total {
+        return
+    }
+    let rem_n: u64 = total - from_idx
+    if aux.pending_terrain_ops.is_empty() {
+        aux.pending_terrain_ops = Vec.with_capacity<RtPendingTerrainOp>(rem_n)
+    } else {
+        aux.pending_terrain_ops.reserve(rem_n)
+    }
+    let ri: u64 = from_idx
+    while ri < total {
+        let rem_op: RtPendingTerrainOp = std.mem.replace<RtPendingTerrainOp>(
+            mut ops[ri],
+            rt_pending_terrain_op_empty(),
+        )
+        aux.pending_terrain_bytes += rem_op.raw.len()
+        aux.pending_terrain_ops.push(move rem_op)
+        ri += 1u64
+    }
+}
+
+priv fn rt_gl_aux_terrain_ops_has_load(ops: Vec<RtPendingTerrainOp>, limit: u64) -> bool {
+    let si: u64 = 0u64
+    while si < limit {
+        let m: u8 = ops[si].op_mode
+        if m != ING_OP_UNLOAD_COL && m != ING_OP_UNLOAD_SEC {
+            return true
+        }
+        si += 1u64
+    }
+    false
+}
+
+priv fn rt_gl_aux_terrain_replay_one_op(
+    mut aux: RtGlAux,
+    mut tp: gpu.VesselTerrainPipeline,
+    op: RtPendingTerrainOp,
+    mut gl_checked: bool,
+    mut gl_ok: bool,
+    mut unloaded: bool,
+    mut sky: [u8],
+    mut blk: [u8],
+    mut biomes: [u32],
+    mut data_u64: [u64],
+    mut pal_u16: [u16],
+) -> bool needs { gl_api.GlDispatch } {
+    let mode: u8 = op.op_mode
+    if mode == ING_OP_UNLOAD_COL || mode == ING_OP_UNLOAD_SEC {
+        if !gl_checked {
+            gl_ok = gl_api.GlDispatch.ready()
+            gl_checked = true
+        }
+        if !gl_ok {
+            return false
+        }
+        if mode == ING_OP_UNLOAD_SEC {
+            let _rem_sec: bool = gpu.VesselTerrainPipeline.on_section_unload(
+                mut tp,
+                op.dim,
+                op.cx,
+                op.cy,
+                op.cz,
+            )
+        } else {
+            let _rem: u32 = gpu.VesselTerrainPipeline.on_chunk_unload(mut tp, op.dim, op.cx, op.cz)
+        }
+        unloaded = true
+    } else {
+        rt_terrain_decode_light_biomes(
+            op.raw.view_of(),
+            mut sky,
+            mut blk,
+            mut biomes,
+        )
+        rt_gl_aux_terrain_record_seen_dim(mut aux, op.dim)
+        rt_gl_aux_terrain_apply_record_to_pipe(
+            mut tp,
+            op.raw.view_of(),
+            blk,
+            sky,
+            biomes,
+            mut data_u64,
+            mut pal_u16,
+        )
+    }
+    aux.terrain_replay_ops_this_frame = std.u64.saturating_add(aux.terrain_replay_ops_this_frame, 1u64)
+    true
+}
+
 priv fn rt_gl_aux_terrain_replay_pending(
     mut aux: RtGlAux,
     mut tp: gpu.VesselTerrainPipeline,
@@ -3313,7 +3486,18 @@ priv fn rt_gl_aux_terrain_replay_pending(
     mut gl_ok: bool,
     mut unloaded: bool,
 ) needs { gl_api.GlDispatch } {
-    if !tp.initialized || aux.pending_terrain_ops.len() == 0u64 {
+    rt_gl_aux_terrain_replay_pending_capped(mut aux, mut tp, mut gl_checked, mut gl_ok, mut unloaded, std.u64.MAX)
+}
+
+priv fn rt_gl_aux_terrain_replay_pending_capped(
+    mut aux: RtGlAux,
+    mut tp: gpu.VesselTerrainPipeline,
+    mut gl_checked: bool,
+    mut gl_ok: bool,
+    mut unloaded: bool,
+    max_ops: u64,
+) needs { gl_api.GlDispatch } {
+    if !tp.initialized || aux.pending_terrain_ops.len() == 0u64 || max_ops == 0u64 {
         return
     }
     let ops: Vec<RtPendingTerrainOp> = std.mem.replace<Vec<RtPendingTerrainOp>>(
@@ -3321,74 +3505,97 @@ priv fn rt_gl_aux_terrain_replay_pending(
         Vec.new<RtPendingTerrainOp>(),
     )
     aux.pending_terrain_bytes = 0u64
-    let has_load: bool = false
-    let si: u64 = 0u64
-    while si < ops.len() {
-        let m: u8 = ops[si].op_mode
-        if m != ING_OP_UNLOAD_COL && m != ING_OP_UNLOAD_SEC {
-            has_load = true
-            break
-        }
-        si += 1u64
-    }
+    let limit: u64 = std.num.min<u64>(ops.len(), max_ops)
+    let has_load: bool = rt_gl_aux_terrain_ops_has_load(ops, limit)
     let sky: Vec<u8> = if has_load { Vec.filled<u8>(2048u64, 0u8) } else { Vec.new<u8>() }
     let blk: Vec<u8> = if has_load { Vec.filled<u8>(2048u64, 0u8) } else { Vec.new<u8>() }
     let biomes: Vec<u32> = if has_load { Vec.filled<u32>(64u64, 0u32) } else { Vec.new<u32>() }
     let data_u64: Vec<u64> = if has_load { Vec.filled<u64>(1024u64, 0u64) } else { Vec.new<u64>() }
     let pal_u16: Vec<u16> = if has_load { Vec.filled<u16>(256u64, 0u16) } else { Vec.new<u16>() }
     let i: u64 = 0u64
-    while i < ops.len() {
-        let mode: u8 = ops[i].op_mode
-        if mode == ING_OP_UNLOAD_COL || mode == ING_OP_UNLOAD_SEC {
-            if !gl_checked {
-                gl_ok = gl_api.GlDispatch.ready()
-                gl_checked = true
-            }
-            if !gl_ok {
-                let ri: u64 = i
-                while ri < ops.len() {
-                    let rem_op: RtPendingTerrainOp = std.mem.replace<RtPendingTerrainOp>(
-                        mut ops[ri],
-                        rt_pending_terrain_op_empty(),
-                    )
-                    aux.pending_terrain_bytes += rem_op.raw.len()
-                    aux.pending_terrain_ops.push(move rem_op)
-                    ri += 1u64
-                }
-                return
-            }
-            if mode == ING_OP_UNLOAD_SEC {
-                let _rem_sec: bool = gpu.VesselTerrainPipeline.on_section_unload(
-                    mut tp,
-                    ops[i].dim,
-                    ops[i].cx,
-                    ops[i].cy,
-                    ops[i].cz,
-                )
-            } else {
-                let _rem: u32 = gpu.VesselTerrainPipeline.on_chunk_unload(mut tp, ops[i].dim, ops[i].cx, ops[i].cz)
-            }
-            unloaded = true
-        } else {
-            rt_terrain_decode_light_biomes(
-                ops[i].raw.view_of(),
-                mut sky.view_of_mut(),
-                mut blk.view_of_mut(),
-                mut biomes.view_of_mut(),
-            )
-            rt_gl_aux_terrain_record_seen_dim(mut aux, ops[i].dim)
-            rt_gl_aux_terrain_apply_record_to_pipe(
-                mut tp,
-                ops[i].raw.view_of(),
-                blk.view_of(),
-                sky.view_of(),
-                biomes.view_of(),
-                mut data_u64.view_of_mut(),
-                mut pal_u16.view_of_mut(),
-            )
+    while i < limit {
+        if !rt_gl_aux_terrain_replay_one_op(
+            mut aux,
+            mut tp,
+            ops[i],
+            mut gl_checked,
+            mut gl_ok,
+            mut unloaded,
+            mut sky.view_of_mut(),
+            mut blk.view_of_mut(),
+            mut biomes.view_of_mut(),
+            mut data_u64.view_of_mut(),
+            mut pal_u16.view_of_mut(),
+        ) {
+            break
         }
         i += 1u64
     }
+    if i < ops.len() {
+        rt_gl_aux_terrain_requeue_tail(mut aux, mut ops, i)
+    }
+}
+
+priv fn rt_gl_aux_terrain_replay_pending_timed(
+    mut aux: RtGlAux,
+    mut tp: gpu.VesselTerrainPipeline,
+    mut gl_checked: bool,
+    mut gl_ok: bool,
+    mut unloaded: bool,
+    min_ops: u64,
+    budget_ns: u64,
+) needs { gl_api.GlDispatch, std.sys.Clock } {
+    if !tp.initialized || aux.pending_terrain_ops.len() == 0u64 {
+        return
+    }
+    if aux.terrain_replay_ops_this_frame >= min_ops && aux.terrain_replay_ns_this_frame >= budget_ns {
+        return
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let ops: Vec<RtPendingTerrainOp> = std.mem.replace<Vec<RtPendingTerrainOp>>(
+        mut aux.pending_terrain_ops,
+        Vec.new<RtPendingTerrainOp>(),
+    )
+    aux.pending_terrain_bytes = 0u64
+    let limit: u64 = ops.len()
+    let has_load: bool = rt_gl_aux_terrain_ops_has_load(ops, limit)
+    let sky: Vec<u8> = if has_load { Vec.filled<u8>(2048u64, 0u8) } else { Vec.new<u8>() }
+    let blk: Vec<u8> = if has_load { Vec.filled<u8>(2048u64, 0u8) } else { Vec.new<u8>() }
+    let biomes: Vec<u32> = if has_load { Vec.filled<u32>(64u64, 0u32) } else { Vec.new<u32>() }
+    let data_u64: Vec<u64> = if has_load { Vec.filled<u64>(1024u64, 0u64) } else { Vec.new<u64>() }
+    let pal_u16: Vec<u16> = if has_load { Vec.filled<u16>(256u64, 0u16) } else { Vec.new<u16>() }
+    let i: u64 = 0u64
+    while i < limit {
+        if aux.terrain_replay_ops_this_frame >= min_ops {
+            let now: u64 = std.sys.Clock.now()
+            let call_ns: u64 = if now >= t0 { now - t0 } else { 0u64 }
+            if std.u64.saturating_add(aux.terrain_replay_ns_this_frame, call_ns) >= budget_ns {
+                break
+            }
+        }
+        if !rt_gl_aux_terrain_replay_one_op(
+            mut aux,
+            mut tp,
+            ops[i],
+            mut gl_checked,
+            mut gl_ok,
+            mut unloaded,
+            mut sky.view_of_mut(),
+            mut blk.view_of_mut(),
+            mut biomes.view_of_mut(),
+            mut data_u64.view_of_mut(),
+            mut pal_u16.view_of_mut(),
+        ) {
+            break
+        }
+        i += 1u64
+    }
+    if i < ops.len() {
+        rt_gl_aux_terrain_requeue_tail(mut aux, mut ops, i)
+    }
+    let t1: u64 = std.sys.Clock.now()
+    let call_ns: u64 = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    aux.terrain_replay_ns_this_frame = std.u64.saturating_add(aux.terrain_replay_ns_this_frame, call_ns)
 }
 
 priv fn rt_gl_aux_terrain_ingest_mirrored_section(
@@ -3689,7 +3896,14 @@ priv fn rt_gl_aux_terrain_flush_if_live(mut unloaded_terrain: bool) -> bool need
         }
         if !blocked {
             if tp.initialized && gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
-                rt_gl_aux_terrain_replay_pending(mut aux, mut tp, mut gl_checked, mut gl_ok, mut did_unload)
+                rt_gl_aux_terrain_replay_pending_capped(
+                    mut aux,
+                    mut tp,
+                    mut gl_checked,
+                    mut gl_ok,
+                    mut did_unload,
+                    RT_TERRAIN_FLUSH_MAX_OPS,
+                )
             } else if !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) && aux.pending_mmdl2_bytes.len() == 0u64 {
                 rt_gl_aux_clear_pending_terrain_ops(mut aux)
                 aux.terrain_pending_resync = false
@@ -3711,8 +3925,102 @@ priv fn rt_gl_aux_reset_terrain_frame() needs { RtC } {
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     aux.terrain_budget_begun = false
     aux.terrain_rebuilt_this_frame = 0u32
+    aux.terrain_rebuild_ns_this_frame = 0u64
+    aux.terrain_rebuild_did_work_this_frame = false
+    aux.terrain_replay_ns_this_frame = 0u64
+    aux.terrain_replay_ops_this_frame = 0u64
     aux.terrain_drawn_pass_mask_frame = 0u32
     std.hot.box_put<RtGlAux>(h, move aux)
+}
+
+priv fn rt_gl_aux_reset_terrain_frame_counters(mut aux: RtGlAux) {
+    aux.terrain_budget_begun = false
+    aux.terrain_rebuilt_this_frame = 0u32
+    aux.terrain_rebuild_ns_this_frame = 0u64
+    aux.terrain_rebuild_did_work_this_frame = false
+    aux.terrain_replay_ns_this_frame = 0u64
+    aux.terrain_replay_ops_this_frame = 0u64
+}
+
+priv fn rt_gl_aux_terrain_pipe_prepare_step(
+    mut aux: RtGlAux,
+    mut tp: gpu.VesselTerrainPipeline,
+    mut gl_checked: bool,
+    mut gl_ok: bool,
+) -> bool needs { gl_api.GlDispatch } {
+    if aux.terrain_pending_clear {
+        if rt_gl_aux_terrain_has_any_state(aux, tp) {
+            gl_ok = gl_api.GlDispatch.ready()
+            gl_checked = true
+            if !gl_ok {
+                return false
+            }
+            rt_gl_aux_terrain_unload_all_dims(mut aux, mut tp, 0i32, false)
+        } else {
+            aux.terrain_pending_clear = false
+        }
+    }
+    if tp.initialized && !aux.terrain_budget_begun {
+        gpu.VesselTerrainPipeline.begin_upload_frame(mut tp)
+        aux.terrain_budget_begun = true
+    }
+    if tp.initialized && aux.pending_mmdl2_bytes.len() > 0u64 {
+        rt_gl_aux_apply_pending_mmdl2(mut aux, mut tp)
+    }
+    if !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
+        rt_gl_aux_clear_pending_terrain_ops(mut aux)
+        aux.terrain_pending_resync = false
+        return false
+    }
+    true
+}
+
+priv fn rt_gl_aux_terrain_pipe_compute_budget(
+    aux: RtGlAux,
+    mut tp: gpu.VesselTerrainPipeline,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    max_rebuild_sections: u32,
+    frame_index: u64,
+    allow_burst: bool,
+) -> (u32, u64) {
+    let csx: i32 = rt_floor_section_coord(cam_x)
+    let csy: i32 = rt_floor_section_coord(cam_y)
+    let csz: i32 = rt_floor_section_coord(cam_z)
+    if csx != tp.cam_sx || csy != tp.cam_sy || csz != tp.cam_sz {
+        gpu.VesselTerrainPipeline.set_camera(mut tp, csx, csy, csz)
+    }
+    let pending_sections: u64 = std.u64.saturating_add(
+        tp.scheduler.stats.queued_immediate,
+        tp.scheduler.stats.queued_async,
+    )
+    let eff_rebuild_budget: u32 = if allow_burst {
+        rt_terrain_rebuild_budget_for_frame(max_rebuild_sections, pending_sections, frame_index)
+    } else {
+        max_rebuild_sections
+    }
+    if tp.initialized && allow_burst {
+        let cur_secs: u32 = tp.budget.max_async_sections
+        let cur_bytes: u64 = tp.budget.max_async_bytes
+        let managed_budget: bool = (cur_secs == 32u32 && cur_bytes == RT_TERRAIN_UPLOAD_STEADY_BYTES)
+            || (cur_secs == RT_TERRAIN_REBUILD_BURST_BUDGET && cur_bytes == RT_TERRAIN_UPLOAD_BURST_BYTES)
+        if managed_budget {
+            let is_burst: bool = eff_rebuild_budget > max_rebuild_sections
+            tp.budget.max_async_sections = std.num.max<u32>(32u32, eff_rebuild_budget)
+            tp.budget.max_async_bytes = if is_burst {
+                RT_TERRAIN_UPLOAD_BURST_BYTES
+            } else {
+                RT_TERRAIN_UPLOAD_STEADY_BYTES
+            }
+        }
+    }
+    let remaining_rebuild: u32 = if eff_rebuild_budget > aux.terrain_rebuilt_this_frame {
+        eff_rebuild_budget - aux.terrain_rebuilt_this_frame
+    } else {
+        0u32
+    }
+    (remaining_rebuild, pending_sections)
 }
 
 priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
@@ -3723,17 +4031,84 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
     cam_z: f64,
     max_rebuild_sections: u32,
 ) -> bool needs { gl_api.GlDispatch, RtC } {
-    rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
-        gl_ready,
-        allow_lazy_init,
-        cam_x,
-        cam_y,
-        cam_z,
-        max_rebuild_sections,
-        true,
-        0u64,
-        false,
+    if !gl_ready {
+        return false
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return false
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    rt_gl_aux_reset_terrain_frame_counters(mut aux)
+    if aux.terrain_pipe.is_none() {
+        if !allow_lazy_init || aux.pending_mmdl2_bytes.len() == 0u64 {
+            return false
+        }
+        let _inited: bool = rt_gl_aux_ensure_terrain_pipe_ready(mut aux)
+    }
+    if aux.terrain_pipe.is_none() {
+        return false
+    }
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
     )
+    let has_res: bool = false
+    let gl_checked: bool = false
+    let gl_ok: bool = false
+    if opt is .Some(tp) {
+        if rt_gl_aux_terrain_pipe_prepare_step(mut aux, mut tp, mut gl_checked, mut gl_ok) {
+            let _replayed_ul: bool = false
+            if tp.initialized && aux.pending_terrain_ops.len() > 0u64 {
+                rt_gl_aux_terrain_replay_pending(
+                    mut aux,
+                    mut tp,
+                    mut gl_checked,
+                    mut gl_ok,
+                    mut _replayed_ul,
+                )
+            }
+            let (remaining_rebuild, _pending): (u32, u64) = rt_gl_aux_terrain_pipe_compute_budget(
+                aux,
+                mut tp,
+                cam_x,
+                cam_y,
+                cam_z,
+                max_rebuild_sections,
+                0u64,
+                false,
+            )
+            if tp.initialized && remaining_rebuild > 0u32 {
+                if !gl_checked {
+                    gl_ok = gl_api.GlDispatch.ready()
+                    gl_checked = true
+                }
+                if gl_ok {
+                    let rebuilt: u32 = gpu.VesselTerrainPipeline.rebuild_and_upload_mmdl2_continue(
+                        mut tp,
+                        remaining_rebuild,
+                    )
+                    if rebuilt > 0u32 {
+                        aux.terrain_rebuild_did_work_this_frame = true
+                    }
+                    aux.terrain_rebuilt_this_frame = std.u32.saturating_add(
+                        aux.terrain_rebuilt_this_frame,
+                        rebuilt,
+                    )
+                }
+            }
+            has_res = rt_terrain_pipe_has_resident(tp)
+        }
+        aux.terrain_pipe = .Some(move tp)
+    }
+    if !has_res {
+        return false
+    }
+    if !gl_checked {
+        gl_ok = gl_api.GlDispatch.ready()
+    }
+    gl_ok
 }
 
 priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
@@ -3746,7 +4121,7 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
     begin_frame: bool,
     frame_index: u64,
     allow_burst: bool,
-) -> bool needs { gl_api.GlDispatch, RtC } {
+) -> bool needs { gl_api.GlDispatch, RtC, std.sys.Clock } {
     if !gl_ready {
         return false
     }
@@ -3757,8 +4132,7 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     if begin_frame {
-        aux.terrain_budget_begun = false
-        aux.terrain_rebuilt_this_frame = 0u32
+        rt_gl_aux_reset_terrain_frame_counters(mut aux)
     }
     if aux.terrain_pipe.is_none() {
         if !allow_lazy_init || aux.pending_mmdl2_bytes.len() == 0u64 {
@@ -3777,95 +4151,88 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
     let gl_checked: bool = false
     let gl_ok: bool = false
     if opt is .Some(tp) {
-        let blocked: bool = false
-        if aux.terrain_pending_clear {
-            if rt_gl_aux_terrain_has_any_state(aux, tp) {
-                gl_ok = gl_api.GlDispatch.ready()
-                gl_checked = true
-                if !gl_ok {
-                    blocked = true
-                } else {
-                    rt_gl_aux_terrain_unload_all_dims(mut aux, mut tp, 0i32, false)
-                }
-            } else {
-                aux.terrain_pending_clear = false
-            }
-        }
-        if !blocked {
-            if tp.initialized && !aux.terrain_budget_begun {
-                gpu.VesselTerrainPipeline.begin_upload_frame(mut tp)
-                aux.terrain_budget_begun = true
-            }
-            if tp.initialized && aux.pending_mmdl2_bytes.len() > 0u64 {
-                rt_gl_aux_apply_pending_mmdl2(mut aux, mut tp)
-            }
-            if !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
-                rt_gl_aux_clear_pending_terrain_ops(mut aux)
-                aux.terrain_pending_resync = false
-            } else {
-                let _replayed_ul: bool = false
-                if tp.initialized && aux.pending_terrain_ops.len() > 0u64 {
-                    rt_gl_aux_terrain_replay_pending(
-                        mut aux,
-                        mut tp,
-                        mut gl_checked,
-                        mut gl_ok,
-                        mut _replayed_ul,
-                    )
-                }
-                let csx: i32 = rt_floor_section_coord(cam_x)
-                let csy: i32 = rt_floor_section_coord(cam_y)
-                let csz: i32 = rt_floor_section_coord(cam_z)
-                if csx != tp.cam_sx || csy != tp.cam_sy || csz != tp.cam_sz {
-                    gpu.VesselTerrainPipeline.set_camera(mut tp, csx, csy, csz)
-                }
-                let pending_sections: u64 = std.u64.saturating_add(
-                    tp.scheduler.stats.queued_immediate,
-                    tp.scheduler.stats.queued_async,
+        if rt_gl_aux_terrain_pipe_prepare_step(mut aux, mut tp, mut gl_checked, mut gl_ok) {
+            let _replayed_ul: bool = false
+            if tp.initialized && aux.pending_terrain_ops.len() > 0u64 {
+                rt_gl_aux_terrain_replay_pending_timed(
+                    mut aux,
+                    mut tp,
+                    mut gl_checked,
+                    mut gl_ok,
+                    mut _replayed_ul,
+                    RT_TERRAIN_REPLAY_MIN_OPS,
+                    RT_TERRAIN_REPLAY_TIME_BUDGET_NS,
                 )
-                let eff_rebuild_budget: u32 = if allow_burst {
-                    rt_terrain_rebuild_budget_for_frame(max_rebuild_sections, pending_sections, frame_index)
-                } else {
-                    max_rebuild_sections
+            }
+            let (remaining_rebuild, pending_sections): (u32, u64) = rt_gl_aux_terrain_pipe_compute_budget(
+                aux,
+                mut tp,
+                cam_x,
+                cam_y,
+                cam_z,
+                max_rebuild_sections,
+                frame_index,
+                allow_burst,
+            )
+            let time_budget_ns: u64 = rt_terrain_rebuild_time_budget_ns_for_frame(
+                pending_sections,
+                frame_index,
+                allow_burst,
+            )
+            let allow_min_one: bool = !aux.terrain_rebuild_did_work_this_frame
+            let time_remaining_ns: u64 = if time_budget_ns > aux.terrain_rebuild_ns_this_frame {
+                time_budget_ns - aux.terrain_rebuild_ns_this_frame
+            } else {
+                0u64
+            }
+            if tp.initialized && remaining_rebuild > 0u32 && (time_remaining_ns > 0u64 || allow_min_one) {
+                if !gl_checked {
+                    gl_ok = gl_api.GlDispatch.ready()
+                    gl_checked = true
                 }
-                if tp.initialized && allow_burst {
-                    let cur_secs: u32 = tp.budget.max_async_sections
-                    let cur_bytes: u64 = tp.budget.max_async_bytes
-                    let managed_budget: bool = (cur_secs == 32u32 && cur_bytes == RT_TERRAIN_UPLOAD_STEADY_BYTES)
-                        || (cur_secs == RT_TERRAIN_REBUILD_BURST_BUDGET && cur_bytes == RT_TERRAIN_UPLOAD_BURST_BYTES)
-                    if managed_budget {
-                        let is_burst: bool = eff_rebuild_budget > max_rebuild_sections
-                        tp.budget.max_async_sections = if is_burst { eff_rebuild_budget } else { 32u32 }
-                        tp.budget.max_async_bytes = if is_burst {
-                            RT_TERRAIN_UPLOAD_BURST_BYTES
-                        } else {
-                            RT_TERRAIN_UPLOAD_STEADY_BYTES
+                if gl_ok && gpu.VesselTerrainPipeline.mmdl2_batch_begin(mut tp) {
+                    let t_start: u64 = std.sys.Clock.now()
+                    let deadline: u64 = std.u64.saturating_add(t_start, time_remaining_ns)
+                    let rebuilt: u32 = 0u32
+                    let tried: u32 = 0u32
+                    let steps: u32 = 0u32
+                    gl_api.GlDispatch.save_state()
+                    while tried < remaining_rebuild {
+                        if (!allow_min_one || steps > 0u32) && std.sys.Clock.now() >= deadline {
+                            break
+                        }
+                        let rem: u32 = remaining_rebuild - tried
+                        let sres: (u32, u32, bool) = gpu.VesselTerrainPipeline.mmdl2_batch_step(
+                            mut tp,
+                            1u32,
+                            16u32,
+                            rem,
+                        )
+                        rebuilt = std.u32.saturating_add(rebuilt, sres.0)
+                        tried = std.u32.saturating_add(tried, sres.1)
+                        steps += 1u32
+                        if !sres.2 {
+                            break
                         }
                     }
-                }
-                let remaining_rebuild: u32 = if eff_rebuild_budget > aux.terrain_rebuilt_this_frame {
-                    eff_rebuild_budget - aux.terrain_rebuilt_this_frame
-                } else {
-                    0u32
-                }
-                if tp.initialized && remaining_rebuild > 0u32 {
-                    if !gl_checked {
-                        gl_ok = gl_api.GlDispatch.ready()
-                        gl_checked = true
+                    gl_api.GlDispatch.restore_state()
+                    gpu.VesselTerrainPipeline.mmdl2_batch_end(mut tp)
+                    let t_end: u64 = std.sys.Clock.now()
+                    let call_ns: u64 = if t_end >= t_start { t_end - t_start } else { 0u64 }
+                    aux.terrain_rebuild_ns_this_frame = std.u64.saturating_add(
+                        aux.terrain_rebuild_ns_this_frame,
+                        call_ns,
+                    )
+                    if rebuilt > 0u32 || tried > 0u32 || aux.terrain_rebuild_ns_this_frame >= time_budget_ns {
+                        aux.terrain_rebuild_did_work_this_frame = true
                     }
-                    if gl_ok {
-                        let rebuilt: u32 = gpu.VesselTerrainPipeline.rebuild_and_upload_mmdl2_continue(
-                            mut tp,
-                            remaining_rebuild,
-                        )
-                        aux.terrain_rebuilt_this_frame = std.u32.saturating_add(
-                            aux.terrain_rebuilt_this_frame,
-                            rebuilt,
-                        )
-                    }
+                    aux.terrain_rebuilt_this_frame = std.u32.saturating_add(
+                        aux.terrain_rebuilt_this_frame,
+                        rebuilt,
+                    )
                 }
-                has_res = rt_terrain_pipe_has_resident(tp)
             }
+            has_res = rt_terrain_pipe_has_resident(tp)
         }
         aux.terrain_pipe = .Some(move tp)
     }
@@ -5497,6 +5864,12 @@ priv fn rt_gl_aux_jar_bake_ready(aux: RtGlAux, core: RuntimeCore, defer_frame: u
     let cur_b: [u8] = core.mc_jar_path
     let loaded_b: [u8] = aux.mc_jar_loaded_path
     if aux.mc_jar_loaded && std.bytes.eq(cur_b, loaded_b) {
+        if !aux.mc_jar_vfs_indexed {
+            let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+            if frame_idx != 0u64 {
+                return frame_idx != defer_frame
+            }
+        }
         return true
     }
     let dep_b: [u8] = jar_path
@@ -6595,19 +6968,41 @@ priv fn rt_gl_aux_ensure_mc_jar_loaded(mut aux: RtGlAux, core: RuntimeCore) need
     rt_gl_aux_reset_mc_jar_retry(mut aux)
 }
 
+priv fn rt_gl_aux_mc_jar_is_large(aux: RtGlAux) -> bool {
+    match aux.mc_jar_arch {
+        .Some(arch) => arch.entries.len() > RT_MC_JAR_INDEX_BATCH,
+        .None => false,
+    }
+}
+
 priv fn rt_gl_aux_index_mc_jar_models(mut aux: RtGlAux) {
-    if !aux.mc_jar_loaded || aux.mc_jar_vfs_indexed {
-        return
+    let _: bool = rt_gl_aux_index_mc_jar_models_step(mut aux, 0u64)
+}
+
+priv fn rt_gl_aux_index_mc_jar_models_step(mut aux: RtGlAux, frame_idx: u64) -> bool {
+    if !aux.mc_jar_loaded {
+        return false
+    }
+    if aux.mc_jar_vfs_indexed {
+        return true
+    }
+    if frame_idx != 0u64 && aux.mc_jar_index_last_frame == frame_idx {
+        return false
     }
     let arch_opt: Option<zip.ZipArchive> =
         std.mem.replace<Option<zip.ZipArchive>>(mut aux.mc_jar_arch, .None)
     let .Some(arch) = arch_opt else {
-        return
+        return false
     }
     let raw: [u8] = aux.mc_jar_raw.view_of()
-    let i: u64 = 0u64
     let n: u64 = arch.entries.len()
-    while i < n {
+    let i: u64 = aux.mc_jar_index_cursor
+    let end: u64 = if frame_idx == 0u64 {
+        n
+    } else {
+        std.num.min<u64>(n, std.u64.saturating_add(i, RT_MC_JAR_INDEX_BATCH))
+    }
+    while i < end {
         let entry: zip.ZipEntry = arch.entries[i]
         if !entry.is_dir
             && !entry.is_symlink
@@ -6618,9 +7013,10 @@ priv fn rt_gl_aux_index_mc_jar_models(mut aux: RtGlAux) {
             if name.len() >= RT_VFS_ICON_MIN_PATH_BYTES
                 && name.len() <= RT_VFS_ICON_MAX_PATH_BYTES
                 && rt_bytes_ends_with(name, ".json")
-                && (rt_bytes_starts_with(name, 0u64, "assets/minecraft/models/item/")
-                    || rt_bytes_starts_with(name, 0u64, "assets/minecraft/models/block/")
-                    || rt_bytes_starts_with(name, 0u64, "assets/minecraft/items/"))
+                && rt_bytes_starts_with(name, 0u64, "assets/minecraft/")
+                && (rt_bytes_starts_with(name, 17u64, "models/item/")
+                    || rt_bytes_starts_with(name, 17u64, "models/block/")
+                    || rt_bytes_starts_with(name, 17u64, "items/"))
             {
                 let ph: u64 = prim.id_hash_full(name)
                 if ph != 0u64 {
@@ -6636,7 +7032,14 @@ priv fn rt_gl_aux_index_mc_jar_models(mut aux: RtGlAux) {
         i += 1u64
     }
     aux.mc_jar_arch = .Some(move arch)
-    aux.mc_jar_vfs_indexed = true
+    aux.mc_jar_index_cursor = end
+    if frame_idx != 0u64 {
+        aux.mc_jar_index_last_frame = frame_idx
+    }
+    if end >= n {
+        aux.mc_jar_vfs_indexed = true
+    }
+    aux.mc_jar_vfs_indexed
 }
 
 priv fn rt_gl_aux_copy_mc_jar_model(mut aux: RtGlAux, path_hash: u64) -> Option<Vec<u8>> {
@@ -7459,12 +7862,15 @@ priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
     if key == 0u64 {
         return (.Missing, 0u32)
     }
+    let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     if gpu.IconVfsIndex.lookup_id(aux.icon_vfs, key).is_none() && core.mc_jar_path.len() > 0u64 {
         if !aux.mc_jar_loaded {
             rt_gl_aux_ensure_mc_jar_loaded(mut aux, core)
         }
         if aux.mc_jar_loaded && !aux.mc_jar_vfs_indexed {
-            rt_gl_aux_index_mc_jar_models(mut aux)
+            if !rt_gl_aux_index_mc_jar_models_step(mut aux, frame_idx) && frame_idx != 0u64 {
+                return (.Deferred, 0u32)
+            }
         }
     }
     let .Some(ent) = gpu.IconVfsIndex.lookup_id(aux.icon_vfs, key) else {
@@ -7475,7 +7881,9 @@ priv fn rt_gl_aux_resolve_vfs_model_rich_rgba(
     }
     let is_mc: bool = std.bytes.eq(ent.ns, "minecraft")
     if is_mc && aux.mc_jar_loaded && !aux.mc_jar_vfs_indexed {
-        rt_gl_aux_index_mc_jar_models(mut aux)
+        if !rt_gl_aux_index_mc_jar_models_step(mut aux, frame_idx) && frame_idx != 0u64 {
+            return (.Deferred, 0u32)
+        }
     }
     let candidates: Vec<str> = Vec.new<str>()
     let ij_path: str = "assets/${ent.ns}/items/${ent.id}.json"
@@ -8571,10 +8979,21 @@ priv fn rt_gl_aux_drain_icons(core: RuntimeCore, mut ctx: ui.UiContext) -> u32 n
 
     gpu.IconBaker.begin_frame(mut aux.icon_baker)
 
+    let drain_frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    let jar_loaded_before: bool = aux.mc_jar_loaded
+    let jar_cursor_before: u64 = aux.mc_jar_index_cursor
     let baked_total_now: u32 = 0u32
     let popped_total: u32 = 0u32
     let req_buf: [gpu.IconBakeRequest; 1] = [gpu.IconBakeRequest.empty()]
     while baked_total_now < gpu.MAX_BAKES_PER_FRAME && popped_total < gpu.MAX_BAKES_PER_FRAME {
+        if drain_frame_idx != 0u64
+            && popped_total > 0u32
+            && aux.mc_jar_loaded
+            && ((!jar_loaded_before && rt_gl_aux_mc_jar_is_large(aux))
+                || (!aux.mc_jar_vfs_indexed && aux.mc_jar_index_cursor > jar_cursor_before))
+        {
+            break
+        }
         let popped: u32 = gpu.IconBaker.drain_frame_budget(mut aux.icon_baker, mut req_buf)
         if popped == 0u32 {
             break
