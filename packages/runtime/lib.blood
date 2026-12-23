@@ -8730,376 +8730,6 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     sz
 }
 
-priv fn split_content_id(raw_id: [u8]) -> Option<(str, str)> {
-    let n: u64 = raw_id.len()
-    if n < 3u64 {
-        return .None
-    }
-    let colon: u64 = 0u64
-    while colon < n && raw_id[colon] != ':' {
-        colon += 1u64
-    }
-    if colon == 0u64 || colon + 1u64 >= n {
-        return .None
-    }
-    .Some((bytes_to_str(raw_id[0u64..colon]), bytes_to_str(raw_id[colon + 1u64..n])))
-}
-
-priv struct MergeSeenTables {
-    pub blocks: Map<u64, bool>
-    pub items: Map<u64, bool>
-    pub fluids: Map<u64, bool>
-    pub chemicals: Map<u64, bool>
-    pub entities: Map<u64, bool>
-    pub enchantments: Map<u64, bool>
-    pub effects: Map<u64, bool>
-    pub damage_types: Map<u64, bool>
-    pub sounds: Map<u64, bool>
-    pub particles: Map<u64, bool>
-    pub biomes: Map<u64, bool>
-    pub dimensions: Map<u64, bool>
-    pub creative_tabs: Map<u64, bool>
-    pub keybinds: Map<u64, bool>
-    pub advancements: Map<u64, bool>
-    pub state_props: Map<u64, bool>
-    /// Running count of distinct `(block, state_prop)` links accepted across merged packs.
-    pub prop_link_count: u64
-    /// `true` once distinct merged block-property links exceed the active limit.
-    pub prop_link_overflow: bool
-}
-
-priv fn MergeSeenTables.new() -> MergeSeenTables {
-    MergeSeenTables {
-        blocks: Map.new<u64, bool>(),
-        items: Map.new<u64, bool>(),
-        fluids: Map.new<u64, bool>(),
-        chemicals: Map.new<u64, bool>(),
-        entities: Map.new<u64, bool>(),
-        enchantments: Map.new<u64, bool>(),
-        effects: Map.new<u64, bool>(),
-        damage_types: Map.new<u64, bool>(),
-        sounds: Map.new<u64, bool>(),
-        particles: Map.new<u64, bool>(),
-        biomes: Map.new<u64, bool>(),
-        dimensions: Map.new<u64, bool>(),
-        creative_tabs: Map.new<u64, bool>(),
-        keybinds: Map.new<u64, bool>(),
-        advancements: Map.new<u64, bool>(),
-        state_props: Map.new<u64, bool>(),
-        prop_link_count: 0u64,
-        prop_link_overflow: false,
-    }
-}
-
-priv fn merge_content_pack_slot(
-    raw: [u8],
-    view: content.ContentPackView,
-    mut b: content.ContentPackBuilder,
-    mut seen: MergeSeenTables,
-    max_prop_links: u64,
-    abort_on_overflow: bool,
-) -> bool {
-
-    let accepted_block_idx: Map<u32, u64> = Map.new<u32, u64>()
-    let accepted_ns: Vec<str> = Vec.new<str>()
-    let accepted_path: Vec<str> = Vec.new<str>()
-
-    let bn: u32 = view.count(content.TBL_BLOCK)
-    let bi: u32 = 0u32
-    while bi < bn {
-        if content.block_at(raw, bi) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.blocks.contains(key) {
-                    seen.blocks.insert(key, true)
-                    b.add_block_with_shape(ns, path, d, view.block_shape(raw, bi))
-                    if view.block_state_props(raw, bi) is .Some(span) {
-                        let hashes: Vec<u64> = Vec.with_capacity<u64>(span.prop_count.to_u64())
-                        let pi: u8 = 0u8
-                        while pi < span.prop_count {
-                            if view.linked_state_prop(raw, span, pi) is .Some(sp) {
-                                hashes.push(sp.id_hash)
-                            }
-                            pi += 1u8
-                        }
-                        if hashes.len() > max_prop_links || seen.prop_link_count > max_prop_links - hashes.len() {
-                            seen.prop_link_overflow = true
-                            if abort_on_overflow {
-                                return false
-                            }
-                        } else {
-                            seen.prop_link_count += hashes.len()
-                        }
-                        let _ok: bool = b.set_block_state_props(ns, path, hashes.view_of())
-                    }
-                    let slot_pos: u64 = accepted_ns.len()
-                    accepted_block_idx.insert(bi, slot_pos)
-                    accepted_ns.push(move ns)
-                    accepted_path.push(move path)
-                }
-            }
-        }
-        bi += 1u32
-    }
-
-    let msh2: [u8] = content.mcnt_msh2_slice(raw)
-    if msh2.len() >= content.MSH2_HEADER_BYTES && content.msh2_verify(msh2) && accepted_ns.len() > 0u64 {
-        let ec: u32 = content.msh2_entry_count(msh2)
-        let pool_off: u64 = content.MSH2_HEADER_BYTES + ec.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
-        let ei: u32 = 0u32
-        while ei < ec {
-            let off: u64 = content.MSH2_HEADER_BYTES + ei.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
-            let blk_i: u32 = wire.get_u32_le(msh2, off)
-            let pos_opt: Option<u64> = try {
-                .Some(accepted_block_idx.get(blk_i)?)
-            } catch {
-                std.NotFound { .. } => .None,
-            }
-            if pos_opt is .Some(pos) {
-                let state_key: u16 = wire.get_u16_le(msh2, off + 4u64)
-                let channel: u8 = msh2[off + 6u64]
-                let first_box: u32 = wire.get_u32_le(msh2, off + 8u64)
-                let box_count: u32 = wire.get_u32_le(msh2, off + 12u64)
-                let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(box_count.to_u64())
-                let byte_off: u64 = pool_off + first_box.to_u64() * content.MSH2_BOX_BYTES
-                let qi: u32 = 0u32
-                while qi < box_count {
-                    if content.msh2_read_box(msh2, byte_off, qi) is .Some(qb) {
-                        boxes.push(qb)
-                    }
-                    qi += 1u32
-                }
-                let _ok: bool = b.set_block_shape_msh2_channel(
-                    accepted_ns[pos],
-                    accepted_path[pos],
-                    state_key,
-                    channel,
-                    boxes.view_of(),
-                )
-            }
-            ei += 1u32
-        }
-    }
-
-    let i: u32 = 0u32
-    let n: u32 = view.count(content.TBL_ITEM)
-    while i < n {
-        if content.item_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.items.contains(key) {
-                    seen.items.insert(key, true)
-                    b.add_item(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_FLUID)
-    while i < n {
-        if content.fluid_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.fluids.contains(key) {
-                    seen.fluids.insert(key, true)
-                    b.add_fluid(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_CHEMICAL)
-    while i < n {
-        if content.chemical_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.chemicals.contains(key) {
-                    seen.chemicals.insert(key, true)
-                    b.add_chemical(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_ENTITY)
-    while i < n {
-        if content.entity_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.entities.contains(key) {
-                    seen.entities.insert(key, true)
-                    b.add_entity(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_ENCHANTMENT)
-    while i < n {
-        if content.enchantment_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.enchantments.contains(key) {
-                    seen.enchantments.insert(key, true)
-                    b.add_enchantment(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_EFFECT)
-    while i < n {
-        if content.effect_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.effects.contains(key) {
-                    seen.effects.insert(key, true)
-                    b.add_effect(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_DAMAGE_TYPE)
-    while i < n {
-        if content.damage_type_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.damage_types.contains(key) {
-                    seen.damage_types.insert(key, true)
-                    b.add_damage_type(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_SOUND)
-    while i < n {
-        if content.sound_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.sounds.contains(key) {
-                    seen.sounds.insert(key, true)
-                    let subtitle: str = bytes_to_str(view.read_str(raw, d.subtitle_off, d.subtitle_len))
-                    b.add_sound(ns, path, subtitle, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_PARTICLE)
-    while i < n {
-        if content.particle_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.particles.contains(key) {
-                    seen.particles.insert(key, true)
-                    b.add_particle(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_BIOME)
-    while i < n {
-        if content.biome_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.biomes.contains(key) {
-                    seen.biomes.insert(key, true)
-                    b.add_biome(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_DIMENSION)
-    while i < n {
-        if content.dimension_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.dimensions.contains(key) {
-                    seen.dimensions.insert(key, true)
-                    b.add_dimension(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_CREATIVE_TAB)
-    while i < n {
-        if content.creative_tab_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.creative_tabs.contains(key) {
-                    seen.creative_tabs.insert(key, true)
-                    let title: str = bytes_to_str(view.read_str(raw, d.title_off, d.title_len))
-                    b.add_creative_tab(ns, path, title, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_KEYBIND)
-    while i < n {
-        if content.keybind_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.keybinds.contains(key) {
-                    seen.keybinds.insert(key, true)
-                    let category: str = bytes_to_str(view.read_str(raw, d.category_off, d.category_len))
-                    b.add_keybind(ns, path, category, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_ADVANCEMENT)
-    while i < n {
-        if content.advancement_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.advancements.contains(key) {
-                    seen.advancements.insert(key, true)
-                    let title: str = bytes_to_str(view.read_str(raw, d.title_off, d.title_len))
-                    let desc: str = bytes_to_str(view.read_str(raw, d.desc_off, d.desc_len))
-                    b.add_advancement(ns, path, title, desc, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_STATE_PROP)
-    while i < n {
-        if content.state_prop_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.state_props.contains(key) {
-                    seen.state_props.insert(key, true)
-                    let values: str = bytes_to_str(view.read_str(raw, d.values_off, d.values_len))
-                    b.add_state_prop(ns, path, values, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    !seen.prop_link_overflow
-}
-
 priv enum ContentMergeResult {
     Empty,
     Merged(Vec<u8>),
@@ -9170,33 +8800,14 @@ priv fn rt_query_write_clot_span(
     dlen.to_i64()
 }
 
-priv fn clot_slots_merge_content_defs_with_limits(
-    addrs: [u64; 16],
-    lens: [u64; 16],
-    gens: [u64; 16],
-    max_prop_links: u64,
-) -> ContentMergeResult needs { sys.SysC } {
-    clot_slots_merge_content_defs_with_budget(
-        addrs,
-        lens,
-        gens,
-        MAX_CONTENT_SECTION_BYTES,
-        max_prop_links,
-    )
-}
-
-priv fn clot_slots_merge_content_defs_with_budget(
+priv fn clot_slots_merge_content_defs(
     addrs: [u64; 16],
     lens: [u64; 16],
     gens: [u64; 16],
     max_bytes: u64,
-    max_prop_links: u64,
 ) -> ContentMergeResult needs { sys.SysC } {
-    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
-    let seen: MergeSeenTables = MergeSeenTables.new()
+    let blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let total_read: u64 = 0u64
-    let valid_slots: u32 = 0u32
-    let first_valid: Vec<u8> = Vec.new<u8>()
     let magic_buf: [u8; 4] = [0u8; 4]
     let s: u64 = 0u64
     while s < MAX_MMAP_SLOTS.to_u64() {
@@ -9237,22 +8848,7 @@ priv fn clot_slots_merge_content_defs_with_budget(
                     if !ok {
                         return ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE)
                     }
-                    let raw: [u8] = raw_buf.view_of()
-                    if content.ContentPackView.open(raw) is .Ok { value } {
-                        let abort_now: bool = valid_slots >= 1u32
-                        if abort_now && seen.prop_link_overflow {
-                            return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
-                        }
-                        if !merge_content_pack_slot(raw, value, mut b, mut seen, max_prop_links, abort_now) && abort_now {
-                            return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
-                        }
-                        valid_slots += 1u32
-                        if valid_slots == 1u32 {
-                            first_valid = move raw_buf
-                        } else {
-                            first_valid.clear()
-                        }
-                    }
+                    blobs.push(move raw_buf)
                 }
             } else if gen != 0u64 && sys.SysC.msys_mmap_gen(slot_u) != gen {
                 return ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE)
@@ -9260,18 +8856,10 @@ priv fn clot_slots_merge_content_defs_with_budget(
         }
         s += 1u64
     }
-    if valid_slots == 0u32 {
-        return ContentMergeResult.Empty
-    }
-    if valid_slots == 1u32 {
-        return ContentMergeResult.Merged(move first_valid)
-    }
-    if seen.prop_link_overflow || seen.prop_link_count > max_prop_links {
-        return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
-    }
-    match content.ContentPackBuilder.finish_checked(move b) {
+    match content.merge_content_packs_keep_first(blobs.view_of()) {
         .Ok { value } => ContentMergeResult.Merged(move value),
         .Err { error } => match error {
+            .NoReadableInput => ContentMergeResult.Empty,
             .PropPoolOverflow => ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE),
             _ => ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE),
         },
@@ -9285,7 +8873,6 @@ priv fn query_clot_content_defs_with_limits(
     out_ptr: u64,
     out_len: u64,
     merge_budget: u64,
-    max_prop_links: u64,
 ) -> i64 needs { sys.SysC, RtC } {
     let found: u32 = 0u32
     let first_slot: u32 = 0u32
@@ -9334,7 +8921,7 @@ priv fn query_clot_content_defs_with_limits(
         if budget_exceeded {
             return QUERY_STATUS_TOO_LARGE
         }
-        match clot_slots_merge_content_defs_with_limits(addrs, lens, gens, max_prop_links) {
+        match clot_slots_merge_content_defs(addrs, lens, gens, MAX_CONTENT_SECTION_BYTES) {
             .Merged(merged) => {
                 if merged.len() > 0u64 {
                     return write_query_bytes(merged.view_of(), out_ptr, out_len)
@@ -9362,7 +8949,6 @@ priv fn query_clot_content_defs_with_budget(
         out_ptr,
         out_len,
         merge_budget,
-        MAX_MERGED_BLOCK_PROP_LINKS,
     )
 }
 
@@ -9381,7 +8967,7 @@ priv fn query_clot_content_defs(
 /// query opcode or out-of-range argument, `QUERY_STATUS_UNAVAILABLE` (`-2`) for a
 /// declared opcode whose provider is not yet registered (`QUERY_COLUMN_HEIGHT` `11`,
 /// `QUERY_CMD_TREE` `12`), `QUERY_STATUS_TOO_LARGE` (`-3`) when merged content
-/// definitions exceed `MAX_CONTENT_SECTION_BYTES` or `MAX_MERGED_BLOCK_PROP_LINKS`, or `QUERY_STATUS_REENTRANT`
+/// definitions exceed `MAX_CONTENT_SECTION_BYTES` or overflow the `MBSP` index pool, or `QUERY_STATUS_REENTRANT`
 /// (`-4`) when called re-entrantly on a thread holding the runtime lock.
 pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
     if RtC.mrt_try_enter() == 0i32 {
@@ -9432,7 +9018,6 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
                 out_ptr,
                 out_len,
                 MAX_CONTENT_SECTION_BYTES,
-                MAX_MERGED_BLOCK_PROP_LINKS,
             )
         } else {
             match clot_slots_locate_section(core.clot_addrs, core.clot_lens, arg) {
