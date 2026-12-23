@@ -312,10 +312,16 @@ public final class MinecraftAdapter21
     private long lastFrameNs;
     private long lastFrameBeginWallNs;
     private long lastFrameEndNs;
+    private long lastHudEndNs;
     private long slowFrameTickNs;
     private long slowFrameIngestNs;
     private long slowFrameLightNs;
     private long slowFrameHudNs;
+    private long slowFrameSwapNs;
+    private long slowFrameDirtyNs;
+    private long slowFrameMmdl2Ns;
+    private long slowFrameTickNestedNs;
+    private boolean inOnTick;
     private long slowFrameLastLogNs;
     private int slowFrameLogCount;
     private boolean virtualInputActive;
@@ -1328,10 +1334,16 @@ public final class MinecraftAdapter21
     private void resetSlowFrameJava() {
         lastFrameBeginWallNs = 0L;
         lastFrameEndNs = 0L;
+        lastHudEndNs = 0L;
         slowFrameTickNs = 0L;
         slowFrameIngestNs = 0L;
         slowFrameLightNs = 0L;
         slowFrameHudNs = 0L;
+        slowFrameSwapNs = 0L;
+        slowFrameDirtyNs = 0L;
+        slowFrameMmdl2Ns = 0L;
+        slowFrameTickNestedNs = 0L;
+        inOnTick = false;
         slowFrameLastLogNs = 0L;
         slowFrameLogCount = 0;
         MarrowBridge.renderLevelBeginNs = 0L;
@@ -1347,12 +1359,21 @@ public final class MinecraftAdapter21
         long lightNs = this.slowFrameLightNs;
         long worldNs = MarrowBridge.renderLevelAccumNs;
         long hudNs = this.slowFrameHudNs;
+        long frameSwapNs = this.slowFrameSwapNs;
+        long dirtyNs = this.slowFrameDirtyNs;
+        long mmdl2Ns = this.slowFrameMmdl2Ns;
+        long tickNestedNs = this.slowFrameTickNestedNs;
         this.lastFrameBeginWallNs = nowNs;
         this.lastFrameEndNs = 0L;
+        this.lastHudEndNs = 0L;
         this.slowFrameTickNs = 0L;
         this.slowFrameIngestNs = 0L;
         this.slowFrameLightNs = 0L;
         this.slowFrameHudNs = 0L;
+        this.slowFrameSwapNs = 0L;
+        this.slowFrameDirtyNs = 0L;
+        this.slowFrameMmdl2Ns = 0L;
+        this.slowFrameTickNestedNs = 0L;
         MarrowBridge.renderLevelBeginNs = 0L;
         MarrowBridge.renderLevelAccumNs = 0L;
         if (prevBegin == 0L || nowNs <= prevBegin) {
@@ -1372,7 +1393,12 @@ public final class MinecraftAdapter21
         if (lastLog != 0L && nowNs >= lastLog && (nowNs - lastLog) < SLOW_FRAME_JAVA_COOLDOWN_NS) {
             return null;
         }
-        long swapNs = (prevEnd > 0L && nowNs > prevEnd) ? (nowNs - prevEnd) : 0L;
+        long swapNs = frameSwapNs + ((prevEnd > 0L && nowNs > prevEnd) ? (nowNs - prevEnd) : 0L);
+        long accountedNs = tickNs + ingestNs + lightNs + worldNs + hudNs + swapNs + dirtyNs + mmdl2Ns - tickNestedNs;
+        if (accountedNs < 0L) {
+            accountedNs = 0L;
+        }
+        long otherNs = totalNs > accountedNs ? (totalNs - accountedNs) : 0L;
         this.slowFrameLogCount++;
         this.slowFrameLastLogNs = nowNs;
         return "[Marrow] slow_frame_java frame=" + frameIdx
@@ -1382,11 +1408,19 @@ public final class MinecraftAdapter21
             + " light_ms=" + (lightNs / 1_000_000L)
             + " world_ms=" + (worldNs / 1_000_000L)
             + " hud_ms=" + (hudNs / 1_000_000L)
-            + " swap_ms=" + (swapNs / 1_000_000L);
+            + " swap_ms=" + (swapNs / 1_000_000L)
+            + " dirty_ms=" + (dirtyNs / 1_000_000L)
+            + " mmdl2_ms=" + (mmdl2Ns / 1_000_000L)
+            + " other_ms=" + (otherNs / 1_000_000L);
     }
 
     @Override
     public void onTick(Object mc, int versionTag) {
+        boolean onRender = Thread.currentThread() == this.renderThread;
+        boolean prevInTick = this.inOnTick;
+        if (onRender) {
+            this.inOnTick = true;
+        }
         long tickStartNs = System.nanoTime();
         try {
         resetDirtySectionDedup();
@@ -1421,9 +1455,12 @@ public final class MinecraftAdapter21
         }
         ensureCursorReleasedWhileScreenOpen();
         } finally {
-            long tickElapsed = System.nanoTime() - tickStartNs;
-            if (tickElapsed > 0L && Thread.currentThread() == this.renderThread) {
-                this.slowFrameTickNs += tickElapsed;
+            if (onRender) {
+                this.inOnTick = prevInTick;
+                long tickElapsed = System.nanoTime() - tickStartNs;
+                if (tickElapsed > 0L) {
+                    this.slowFrameTickNs += tickElapsed;
+                }
             }
         }
     }
@@ -1591,17 +1628,30 @@ public final class MinecraftAdapter21
 
     @Override
     public void onHud(Object target, float partialTick, int tag) {
-        Object mc = minecraftInstance;
-        Handles hnd = ensureHandles(target != null ? target : mc);
-        if (hnd != null && mc != null) {
-            Object screen = readScreen(hnd, mc);
-            runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
-            syncMcPauseScreen(hnd, screen);
+        boolean onRender = Thread.currentThread() == this.renderThread;
+        long hudStartNs = onRender ? System.nanoTime() : 0L;
+        try {
+            Object mc = minecraftInstance;
+            Handles hnd = ensureHandles(target != null ? target : mc);
+            if (hnd != null && mc != null) {
+                Object screen = readScreen(hnd, mc);
+                runtime.hostFrame().putInt(HostAbi.HF_MC_SCREEN_OPEN, (screen != null || isMarrowScreenOpen()) ? 1 : 0);
+                syncMcPauseScreen(hnd, screen);
+            }
+            float pt = partialTick != 0.0f ? partialTick : readPartialTick(hnd, mc, runtime.renderFrameSync().getPartialTick());
+            this.hudDispatchedFrame = runtime.frameCount();
+            int out = runtime.onHud2d(target, pt, tag);
+            applyClientControlOutputs(mc, out);
+        } finally {
+            if (onRender) {
+                long endNs = System.nanoTime();
+                long hudElapsed = endNs - hudStartNs;
+                if (hudElapsed > 0L) {
+                    this.slowFrameHudNs += hudElapsed;
+                }
+                this.lastHudEndNs = endNs;
+            }
         }
-        float pt = partialTick != 0.0f ? partialTick : readPartialTick(hnd, mc, runtime.renderFrameSync().getPartialTick());
-        this.hudDispatchedFrame = runtime.frameCount();
-        int out = runtime.onHud2d(target, pt, tag);
-        applyClientControlOutputs(mc, out);
     }
 
     /** Callback for {@code Gui.render(GuiGraphics, DeltaTracker)} keeping partial tick synchronized. */
@@ -1628,6 +1678,13 @@ public final class MinecraftAdapter21
 
     @Override
     public void onFrameEnd(Object mc) {
+        if (Thread.currentThread() == this.renderThread && this.lastHudEndNs > 0L) {
+            long swapElapsed = System.nanoTime() - this.lastHudEndNs;
+            if (swapElapsed > 0L) {
+                this.slowFrameSwapNs += swapElapsed;
+            }
+            this.lastHudEndNs = 0L;
+        }
         int out;
         try {
             out = runtime.onFrameEnd(mc);
@@ -2125,6 +2182,24 @@ public final class MinecraftAdapter21
         if (!runtime.isVesselTerrainDrawActive()) {
             return;
         }
+        boolean onRender = Thread.currentThread() == this.renderThread;
+        long mmdl2StartNs = onRender ? System.nanoTime() : 0L;
+        try {
+            exportVesselMmdl2IfReadyInner(cl, modelManagerHint);
+        } finally {
+            if (onRender) {
+                long dt = System.nanoTime() - mmdl2StartNs;
+                if (dt > 0L) {
+                    this.slowFrameMmdl2Ns += dt;
+                    if (this.inOnTick) {
+                        this.slowFrameTickNestedNs += dt;
+                    }
+                }
+            }
+        }
+    }
+
+    private void exportVesselMmdl2IfReadyInner(ClassLoader cl, Object modelManagerHint) {
         Object mm = modelManagerHint;
         if (mm == null) {
             Object mc = this.minecraftInstance;
@@ -3256,19 +3331,41 @@ public final class MinecraftAdapter21
 
     /** Notification fired after {@code LevelRenderer.setSectionDirty(int, int, int)}. */
     public void onSectionDirty(Object levelRenderer, int sx, int sy, int sz, int versionTag) {
-        dirtySectionEvents++;
-        boolean vesselOn = VesselPatchHooks.ENABLED;
-        boolean wantIngest = vesselOn || (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) != 0L;
-        if (!markDirtySection(sx, sy, sz)) {
-            if (wantIngest) {
-                // Defer duplicate same-tick dirties so post-light-update snapshots are not lost.
-                enqueueIngestRetry(sx, sy, sz);
+        boolean onRender = Thread.currentThread() == this.renderThread;
+        long dirtyStartNs = onRender ? System.nanoTime() : 0L;
+        try {
+            dirtySectionEvents++;
+            boolean vesselOn = VesselPatchHooks.ENABLED;
+            boolean wantIngest = vesselOn || (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) != 0L;
+            if (!markDirtySection(sx, sy, sz)) {
+                if (wantIngest) {
+                    // Defer duplicate same-tick dirties so post-light-update snapshots are not lost.
+                    enqueueIngestRetry(sx, sy, sz);
+                }
+                return;
             }
-            return;
-        }
-        runtime.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
-        if (wantIngest && !ingestDirtySection(levelRenderer, sx, sy, sz, vesselOn)) {
-            enqueueIngestRetry(sx, sy, sz);
+            runtime.hostFrame().putInt(HostAbi.HF_CHUNK_DIRTY, 1);
+            if (wantIngest) {
+                if (onRender && this.slowFrameDirtyNs >= PENDING_INGEST_BUDGET_NS) {
+                    if (vesselOn) {
+                        OffHeapRegion frame = runtime.hostFrame();
+                        runtime.onSectionDirty(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0, sx, sy, sz);
+                    }
+                    enqueueIngestRetry(sx, sy, sz);
+                } else if (!ingestDirtySection(levelRenderer, sx, sy, sz, vesselOn)) {
+                    enqueueIngestRetry(sx, sy, sz);
+                }
+            }
+        } finally {
+            if (onRender) {
+                long dirtyElapsed = System.nanoTime() - dirtyStartNs;
+                if (dirtyElapsed > 0L) {
+                    this.slowFrameDirtyNs += dirtyElapsed;
+                    if (this.inOnTick) {
+                        this.slowFrameTickNestedNs += dirtyElapsed;
+                    }
+                }
+            }
         }
     }
 
@@ -3579,6 +3676,9 @@ public final class MinecraftAdapter21
             long lightElapsed = System.nanoTime() - lightStartNs;
             if (lightElapsed > 0L && Thread.currentThread() == this.renderThread) {
                 this.slowFrameLightNs += lightElapsed;
+                if (this.inOnTick) {
+                    this.slowFrameTickNestedNs += lightElapsed;
+                }
             }
         }
     }
@@ -3651,6 +3751,9 @@ public final class MinecraftAdapter21
             long ingestElapsed = System.nanoTime() - ingestStartNs;
             if (ingestElapsed > 0L && Thread.currentThread() == this.renderThread) {
                 this.slowFrameIngestNs += ingestElapsed;
+                if (this.inOnTick) {
+                    this.slowFrameTickNestedNs += ingestElapsed;
+                }
             }
         }
     }
@@ -4086,6 +4189,7 @@ public final class MinecraftAdapter21
     public void onChunkEvent(int kind, Object level, Object chunkOrPos, int tag) {
         boolean onRender = Thread.currentThread() == this.renderThread;
         long chunkStartNs = onRender ? System.nanoTime() : 0L;
+        long excludedMmdl2Ns = 0L;
         try {
         Handles hnd = ensureHandles(level != null ? level : chunkOrPos);
         int cx = 0;
@@ -4133,16 +4237,26 @@ public final class MinecraftAdapter21
                     if (level != null && level != this.vesselMmdl2BiomeLevel && runtime.isVesselTerrainDrawActive()
                         && resolveBiomeRegistry21(hnd, level) != null) {
                         this.vesselMmdl2BiomeLevel = level;
+                        long mStart = onRender ? System.nanoTime() : 0L;
                         exportVesselMmdl2IfReady(level.getClass().getClassLoader(), null);
+                        if (onRender) {
+                            long mDt = System.nanoTime() - mStart;
+                            if (mDt > 0L) {
+                                excludedMmdl2Ns += mDt;
+                            }
+                        }
                     }
                     boolean isStanding = false;
+                    int prioritySy = 4;
                     if (hasLastCamPos) {
                         int pCx = ((int) Math.floor(lastCamX)) >> 4;
                         int pCz = ((int) Math.floor(lastCamZ)) >> 4;
+                        prioritySy = ((int) Math.floor(lastCamY)) >> 4;
                         isStanding = (cx == pCx && cz == pCz);
                     }
                     if (isStanding) {
-                        ingestChunk(hnd, level, chunkOrPos, dim, cx, cz);
+                        long deadlineNs = onRender ? (System.nanoTime() + PENDING_INGEST_BUDGET_NS) : 0L;
+                        ingestChunk(hnd, level, chunkOrPos, dim, cx, cz, prioritySy, deadlineNs);
                         standingChunkIngestedThisWorld = true;
                     } else {
                         enqueueChunkNonEmptySections(hnd, level, chunkOrPos, cx, cz);
@@ -4176,9 +4290,12 @@ public final class MinecraftAdapter21
         runtime.dispatchIfActive(bit);
         } finally {
             if (onRender) {
-                long chunkElapsed = System.nanoTime() - chunkStartNs;
+                long chunkElapsed = System.nanoTime() - chunkStartNs - excludedMmdl2Ns;
                 if (chunkElapsed > 0L) {
                     this.slowFrameIngestNs += chunkElapsed;
+                    if (this.inOnTick) {
+                        this.slowFrameTickNestedNs += chunkElapsed;
+                    }
                 }
             }
         }
@@ -9396,6 +9513,7 @@ public final class MinecraftAdapter21
         if (screen != null) {
             if (hnd.clsTitleScreen != null && hnd.clsTitleScreen.isInstance(screen)) {
                 runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_TITLE_SCREEN);
+                prewarmChunkIngestRing();
             }
             if (hnd.clsSelectWorldScreen != null && hnd.clsSelectWorldScreen.isInstance(screen)) {
                 WeakReference<Object> prevRef = this.lastSelectWorldScreenRef;
@@ -12490,19 +12608,49 @@ public final class MinecraftAdapter21
     // ChunkIngestBridge live chunk & section streaming
     // -------------------------------------------------------------------------
 
+    /** Pre-allocates the 32 MiB chunk ingest ring idempotently before world join. */
+    OffHeapRegion prewarmChunkIngestRing() {
+        return ensureChunkIngestRing();
+    }
+
+    /** Sets the per-frame dirty-section ingest accumulator (for unit tests). */
+    void setSlowFrameDirtyNsForTest(long ns) {
+        this.slowFrameDirtyNs = ns;
+    }
+
+    /** Sets the per-frame swap accumulator (for unit tests). */
+    void setSlowFrameSwapNsForTest(long ns) {
+        this.slowFrameSwapNs = ns;
+    }
+
+    /** Sets the render thread reference (for unit tests). */
+    void setRenderThreadForTest(Thread t) {
+        this.renderThread = t;
+    }
+
+    /** Returns the number of queued pending ingest retry sections (for unit tests). */
+    int pendingIngestRetrySizeForTest() {
+        synchronized (pendingIngestRetry) {
+            return pendingIngestRetry.size();
+        }
+    }
+
     private OffHeapRegion ensureChunkIngestRing() {
         if (runtime.isShutdown()) {
             return null;
         }
-        OffHeapRegion ring;
-        if (chunkIngestRingInitAttempted) {
-            ring = runtime.chunkIngestRing();
-        } else {
-            chunkIngestRingInitAttempted = true;
-            try {
-                ring = runtime.initChunkIngestRing(LIVE_CHUNK_INGEST_RING_BYTES);
-            } catch (IllegalStateException ignored) {
-                ring = runtime.chunkIngestRing();
+        OffHeapRegion ring = runtime.chunkIngestRingIfAllocated();
+        if (ring == null) {
+            synchronized (chunkIngestLock) {
+                ring = runtime.chunkIngestRingIfAllocated();
+                if (ring == null && !chunkIngestRingInitAttempted && !runtime.isShutdown()) {
+                    chunkIngestRingInitAttempted = true;
+                    try {
+                        ring = runtime.initChunkIngestRing(LIVE_CHUNK_INGEST_RING_BYTES);
+                    } catch (IllegalStateException ignored) {
+                        ring = runtime.chunkIngestRingIfAllocated();
+                    }
+                }
             }
         }
         if (ring != null) {
@@ -12656,7 +12804,9 @@ public final class MinecraftAdapter21
         }
     }
 
-    private void ingestChunk(Handles hnd, Object level, Object chunkOrPos, int dim, int cx, int cz) {
+    private void ingestChunk(
+        Handles hnd, Object level, Object chunkOrPos, int dim, int cx, int cz, int prioritySy, long budgetDeadlineNs
+    ) {
         if (hnd == null || level == null || hnd.mChunkGetSections == null) {
             return;
         }
@@ -12680,12 +12830,36 @@ public final class MinecraftAdapter21
             Object blkListener = (lightEngine != null && hnd.mLightGetLayerListener != null && hnd.gLightLayerBlock != null)
                 ? hnd.mLightGetLayerListener.invoke(lightEngine, hnd.gLightLayerBlock.invoke()) : null;
             boolean lightCorrect = readChunkLightCorrect(hnd, chunk);
+            int pri0 = prioritySy - minSection;
+            int pri1 = pri0 - 1;
+            for (int p = 0; p < 2; p++) {
+                int idx = (p == 0) ? pri0 : pri1;
+                if (idx >= 0 && idx < sections.length && sections[idx] != null) {
+                    if (!ingestSection(hnd, dim, cx, minSection + idx, cz, sections[idx], skyListener, blkListener, false, true, lightCorrect)) {
+                        enqueueIngestRetry(cx, minSection + idx, cz);
+                    }
+                }
+            }
+            boolean overBudget = false;
             for (int i = 0; i < sections.length; i++) {
+                if (i == pri0 || i == pri1) {
+                    continue;
+                }
                 Object section = sections[i];
-                if (section != null) {
-                    if (!ingestSection(hnd, dim, cx, minSection + i, cz, section, skyListener, blkListener, false, true, lightCorrect)) {
+                if (section == null) {
+                    continue;
+                }
+                if (!overBudget && budgetDeadlineNs != 0L && System.nanoTime() >= budgetDeadlineNs) {
+                    overBudget = true;
+                }
+                if (overBudget) {
+                    if (hnd.mSectionHasOnlyAir == null || !(boolean) hnd.mSectionHasOnlyAir.invoke(section)) {
                         enqueueIngestRetry(cx, minSection + i, cz);
                     }
+                    continue;
+                }
+                if (!ingestSection(hnd, dim, cx, minSection + i, cz, section, skyListener, blkListener, false, true, lightCorrect)) {
+                    enqueueIngestRetry(cx, minSection + i, cz);
                 }
             }
         } catch (Throwable t) {

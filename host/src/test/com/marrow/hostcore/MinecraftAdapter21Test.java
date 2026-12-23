@@ -9750,19 +9750,57 @@ public final class MinecraftAdapter21Test {
                 t += 150_000_000L;
                 String line = ad.finishSlowFrameJava(t, 4L);
                 check(line != null && line.equals(
-                    "[Marrow] slow_frame_java frame=4 total_ms=150 tick_ms=0 ingest_ms=0 light_ms=0 world_ms=12 hud_ms=0 swap_ms=0"),
+                    "[Marrow] slow_frame_java frame=4 total_ms=150 tick_ms=0 ingest_ms=0 light_ms=0 world_ms=12 hud_ms=0 swap_ms=0 dirty_ms=0 mmdl2_ms=0 other_ms=138"),
                     "slow_frame_java line formatting: " + line);
+                // 2b. prewarmChunkIngestRing allocates idempotently; swap/dirty/other accumulators report cleanly.
+                OffHeapRegion ring1 = ad.prewarmChunkIngestRing();
+                OffHeapRegion ring2 = ad.prewarmChunkIngestRing();
+                check(ring1 != null && ring1 == ring2, "prewarmChunkIngestRing allocates idempotently");
+                checkEq(32L * 1024L * 1024L, ChunkIngestBridge.capacity(ring1), "prewarmChunkIngestRing is 32 MiB");
+                ad.setSlowFrameSwapNsForTest(25_000_000L);
+                ad.setSlowFrameDirtyNsForTest(15_000_000L);
+                t += 300_000_000L;
+                String lineSwap = ad.finishSlowFrameJava(t, 5L);
+                check(lineSwap != null && lineSwap.contains("swap_ms=25") && lineSwap.contains("dirty_ms=15")
+                    && lineSwap.contains("other_ms=260"),
+                    "slow_frame_java swap/dirty/other breakdown: " + lineSwap);
+                // 2c. onSectionDirty defers excess sections once >= 2 ms budget is spent on the render thread.
+                ad.setRenderThreadForTest(Thread.currentThread());
+                rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_TERRAIN_REBUILD);
+                rt.syncHooksMask();
+                ad.setSlowFrameDirtyNsForTest(MinecraftAdapter21.PENDING_INGEST_BUDGET_NS);
+                int beforeDeferred = ad.pendingIngestRetrySizeForTest();
+                ad.onSectionDirty(null, 11, 2, 13, HostAbi.MC_1_21_1);
+                checkEq(beforeDeferred + 1, ad.pendingIngestRetrySizeForTest(),
+                    "onSectionDirty defers to pendingIngestRetry when over 2 ms frame budget");
+                // 2d. VesselMmdl2Exporter.replaceBiomes preserves prefix bytes and updates biome count + CRC-32.
+                VesselMmdl2Exporter.Mmdl2Builder mb = new VesselMmdl2Exporter.Mmdl2Builder();
+                mb.addEmptyState();
+                mb.addEmptyState();
+                byte[] baseBytes = mb.build();
+                VesselMmdl2Exporter.BiomeColorEntry[] biomes = new VesselMmdl2Exporter.BiomeColorEntry[] {
+                    VesselMmdl2Exporter.BiomeColorEntry.fromRgb(0x79C05A, 0x59AE30, 0x3F76E4),
+                    VesselMmdl2Exporter.BiomeColorEntry.fromRgb(0xBFB755, 0xAEA42A, 0x3F76E4)
+                };
+                VesselMmdl2Exporter.ExportResult patched = VesselMmdl2Exporter.replaceBiomes(baseBytes, biomes, mb.stats());
+                VesselMmdl2Exporter.Header ph = VesselMmdl2Exporter.verify(patched.bytes(), patched.crc32());
+                checkEq(2L, ph.stateCount(), "replaceBiomes preserves stateCount");
+                checkEq(2L, ph.biomeCount(), "replaceBiomes updates biomeCount");
+                checkEq(baseBytes.length + 2 * VesselMmdl2Exporter.BIOME_ENTRY_BYTES, patched.byteLength(),
+                    "replaceBiomes updates totalBytes");
+                check(patched.crc32() != VesselMmdl2Exporter.computeCrc32(baseBytes),
+                    "replaceBiomes recomputes CRC-32");
                 // Cooldown suppresses 120 ms later; emits again 300 ms later.
                 t += 120_000_000L;
-                check(ad.finishSlowFrameJava(t, 5L) == null, "cooldown suppresses slow_frame_java");
+                check(ad.finishSlowFrameJava(t, 6L) == null, "cooldown suppresses slow_frame_java");
                 t += 300_000_000L;
-                String line2 = ad.finishSlowFrameJava(t, 6L);
-                check(line2 != null && line2.startsWith("[Marrow] slow_frame_java frame=6 total_ms=300"),
+                String line2 = ad.finishSlowFrameJava(t, 7L);
+                check(line2 != null && line2.startsWith("[Marrow] slow_frame_java frame=7 total_ms=300"),
                     "post-cooldown slow_frame_java emits: " + line2);
-                int emitted = 2;
+                int emitted = 3;
                 for (int i = 0; i < 40; i++) {
                     t += 300_000_000L;
-                    if (ad.finishSlowFrameJava(t, 7L + i) != null) {
+                    if (ad.finishSlowFrameJava(t, 8L + i) != null) {
                         emitted++;
                     }
                 }

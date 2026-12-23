@@ -13,6 +13,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Modifier;
 import java.net.URISyntaxException;
 import java.net.URL;
@@ -616,6 +617,15 @@ public final class HostCoreRuntime {
     private int vesselMmdl2LastCrc;
     private int vesselMmdl2LastLen;
     private boolean vesselMmdl2Published;
+    private long vesselMmdl2ReloadEpoch;
+    private long vesselMmdl2PublishedEpoch;
+    private int vesselMmdl2TargetMcVersion;
+    private int vesselMmdl2BiomeCount;
+    private boolean vesselMmdl2HasBlockColors;
+    private WeakReference<Object> vesselMmdl2ModelManagerRef;
+    private WeakReference<Object> vesselMmdl2BlockColorsRef;
+    private WeakReference<SymbolTable> vesselMmdl2SymbolTableRef;
+    private VesselMmdl2Exporter.ExportStats vesselMmdl2LastStats;
     private volatile boolean[] vesselOpaqueByState;
 
     private volatile long lastHudPollNanos;
@@ -4055,8 +4065,14 @@ public final class HostCoreRuntime {
 
     /** Opens a resource-reload deduplication window in {@link VesselAotRuntime.StartupDeduplicator} and {@link VesselRuntime}. */
     public void beginResourceReload() {
+        boolean wasReloading = vesselReloadActive;
         startupDeduplicator.beginReload();
         vesselReloadActive = true;
+        if (!wasReloading) {
+            synchronized (vesselMmdl2Lock) {
+                vesselMmdl2ReloadEpoch++;
+            }
+        }
         BridgeAdapter.beginVesselReload();
         virtualPack.invalidateIndex();
         invalidateNativeShaderDeduplication();
@@ -4647,25 +4663,64 @@ public final class HostCoreRuntime {
                 return false;
             }
             try {
-                VesselMmdl2Exporter.ReflectiveModelExportSource src =
-                    VesselMmdl2Exporter.ReflectiveModelExportSource.createIfReady(
-                        targetMcVersion, sym, loader, modelManager, blockColors, safeBiomes, log
-                    );
-                if (src == null || !src.hasRequiredBindings() || src.stateCount() <= 0) {
-                    return false;
+                VesselMmdl2Exporter.ExportResult res = null;
+                boolean[] opaque = this.vesselOpaqueByState;
+                boolean sameModels = vesselMmdl2Published
+                    && vesselMmdl2Region != null
+                    && vesselMmdl2Region.address() != 0L
+                    && vesselMmdl2LastLen >= VesselMmdl2Exporter.HEADER_BYTES
+                    && vesselMmdl2Region.byteSize() >= vesselMmdl2LastLen
+                    && vesselMmdl2PublishedEpoch == vesselMmdl2ReloadEpoch
+                    && vesselMmdl2TargetMcVersion == targetMcVersion
+                    && modelManager != null
+                    && vesselMmdl2ModelManagerRef != null
+                    && vesselMmdl2ModelManagerRef.get() == modelManager
+                    && vesselMmdl2SymbolTableRef != null
+                    && vesselMmdl2SymbolTableRef.get() == sym
+                    && ((blockColors == null && !vesselMmdl2HasBlockColors)
+                        || (blockColors != null && vesselMmdl2BlockColorsRef != null
+                            && vesselMmdl2BlockColorsRef.get() == blockColors));
+                if (sameModels) {
+                    if (safeBiomes.isEmpty() && vesselMmdl2BiomeCount == 0) {
+                        return true;
+                    }
+                    byte[] existing = new byte[vesselMmdl2LastLen];
+                    vesselMmdl2Region.getBytes(0L, existing, 0, vesselMmdl2LastLen);
+                    VesselMmdl2Exporter.BiomeColorEntry[] biomeEntries =
+                        VesselMmdl2Exporter.ReflectiveModelExportSource.exportBiomesOnly(
+                            targetMcVersion, sym, loader, safeBiomes, log
+                        );
+                    res = VesselMmdl2Exporter.replaceBiomes(existing, biomeEntries, vesselMmdl2LastStats);
+                    suite.recordMmdl2Export(res);
+                } else {
+                    VesselMmdl2Exporter.ReflectiveModelExportSource src =
+                        VesselMmdl2Exporter.ReflectiveModelExportSource.createIfReady(
+                            targetMcVersion, sym, loader, modelManager, blockColors, safeBiomes, log
+                        );
+                    if (src == null || !src.hasRequiredBindings() || src.stateCount() <= 0) {
+                        return false;
+                    }
+                    res = suite.exportMmdl2(src, true);
+                    if (res == null || res.stats().stateCount() <= 0 || res.byteLength() <= 0) {
+                        return false;
+                    }
+                    boolean trustOpacity = hasOpacitySymbol(targetMcVersion, sym);
+                    opaque = trustOpacity ? extractOpaqueByState(res) : null;
                 }
-                VesselMmdl2Exporter.ExportResult res = suite.exportMmdl2(src, true);
-                if (res == null || res.stats().stateCount() <= 0 || res.byteLength() <= 0) {
-                    return false;
-                }
-                boolean trustOpacity = hasOpacitySymbol(targetMcVersion, sym);
-                boolean[] opaque = trustOpacity ? extractOpaqueByState(res) : null;
                 int len = res.byteLength();
                 int crc = res.crc32();
                 if (vesselMmdl2Published
                     && vesselMmdl2Region != null
                     && vesselMmdl2LastLen == len
                     && vesselMmdl2LastCrc == crc) {
+                    vesselMmdl2PublishedEpoch = vesselMmdl2ReloadEpoch;
+                    vesselMmdl2TargetMcVersion = targetMcVersion;
+                    vesselMmdl2BiomeCount = safeBiomes.size();
+                    vesselMmdl2HasBlockColors = blockColors != null;
+                    vesselMmdl2ModelManagerRef = modelManager != null ? new WeakReference<Object>(modelManager) : null;
+                    vesselMmdl2BlockColorsRef = blockColors != null ? new WeakReference<Object>(blockColors) : null;
+                    vesselMmdl2SymbolTableRef = new WeakReference<SymbolTable>(sym);
+                    vesselMmdl2LastStats = res.stats();
                     this.vesselOpaqueByState = opaque;
                     return true;
                 }
@@ -4697,6 +4752,14 @@ public final class HostCoreRuntime {
                 vesselMmdl2LastLen = len;
                 vesselMmdl2LastCrc = crc;
                 vesselMmdl2Published = true;
+                vesselMmdl2PublishedEpoch = vesselMmdl2ReloadEpoch;
+                vesselMmdl2TargetMcVersion = targetMcVersion;
+                vesselMmdl2BiomeCount = safeBiomes.size();
+                vesselMmdl2HasBlockColors = blockColors != null;
+                vesselMmdl2ModelManagerRef = modelManager != null ? new WeakReference<Object>(modelManager) : null;
+                vesselMmdl2BlockColorsRef = blockColors != null ? new WeakReference<Object>(blockColors) : null;
+                vesselMmdl2SymbolTableRef = new WeakReference<SymbolTable>(sym);
+                vesselMmdl2LastStats = res.stats();
                 this.vesselOpaqueByState = opaque;
                 return true;
             } catch (Throwable t) {
@@ -4720,6 +4783,15 @@ public final class HostCoreRuntime {
             vesselMmdl2Published = false;
             vesselMmdl2LastLen = 0;
             vesselMmdl2LastCrc = 0;
+            vesselMmdl2ReloadEpoch++;
+            vesselMmdl2PublishedEpoch = 0L;
+            vesselMmdl2TargetMcVersion = 0;
+            vesselMmdl2BiomeCount = 0;
+            vesselMmdl2HasBlockColors = false;
+            vesselMmdl2ModelManagerRef = null;
+            vesselMmdl2BlockColorsRef = null;
+            vesselMmdl2SymbolTableRef = null;
+            vesselMmdl2LastStats = null;
             this.vesselOpaqueByState = null;
             retireMmdl2Region(prev, this.diagRing);
             if (clearNativeConfig && wasPublished && backend != null && backend.isBound()) {
