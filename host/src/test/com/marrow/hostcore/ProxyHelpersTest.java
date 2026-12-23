@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
 import java.util.zip.CRC32;
 
 /**
@@ -104,8 +105,12 @@ public final class ProxyHelpersTest {
         testMsh2FromMcnt();
         testPortMirrorContainer();
         testPortMirrorSyncSlotPreservesDirty();
+        testPortMirrorConservesItemsUnderRandomTransfers();
+        testPortMirrorBoundsAndSlotEquality();
         testWorldIdMap17GoldenAndReconcile();
         testWorldIdMap17TlvValidationAndBindings();
+        testWorldIdMap17RejectsTruncatedFieldsAndMalformedNames();
+        testWorldIdMap17FileNeverLosesIds();
         testWorldIdMap17SkipsReservedRangesAndSyncs1000Blocks();
         testItemDef88GoldenAndAll88Bytes();
         testAuditPortFallbackAndWorldIdMapCap();
@@ -592,6 +597,112 @@ public final class ProxyHelpersTest {
         check(port.isDirty(), "full syncFromLe sets dirty bit when requested");
     }
 
+    // Items must never appear or vanish: what a transfer reports is exactly what the slot gained or lost.
+    private static void testPortMirrorConservesItemsUnderRandomTransfers() {
+        final int insert = PortMirrorContainer.PORT_DIR_INSERT;
+        final int extract = PortMirrorContainer.PORT_DIR_EXTRACT;
+        final int both = PortMirrorContainer.PORT_DIR_BOTH;
+        final int insertOnlySlot = 2;
+        final int extractOnlySlot = 3;
+        final int filteredSlot = 4;
+        final int lockedSlot = 5;
+        Slot[] slots = {
+            Slot.item(0, both, 0L, 0L, 64L, 0),
+            Slot.item(1, both, 0xA1L, 3L, 16L, 1),
+            Slot.item(insertOnlySlot, insert, 0xA1L, 5L, 64L, 1),
+            Slot.item(extractOnlySlot, extract, 0xA2L, 40L, 64L, 2),
+            new Slot(filteredSlot, PortMirrorContainer.PORT_KIND_ITEM, both,
+                    PortMirrorContainer.PORT_SLOT_FILTERED, 0xA1L, 0L, 32L, 1, 0),
+            new Slot(lockedSlot, PortMirrorContainer.PORT_KIND_ITEM, both,
+                    PortMirrorContainer.PORT_SLOT_LOCKED, 0xA2L, 9L, 64L, 2, 0),
+        };
+        PortMirrorContainer port = new PortMirrorContainer(0, 0, 0, 0, PortMirrorContainer.FACE_UP, 1, slots);
+        Random random = new Random(7L);
+        int[] inserts = new int[slots.length];
+        int[] extracts = new int[slots.length];
+        for (int step = 0; step < 20_000; step++) {
+            int idx = random.nextInt(slots.length);
+            int face = random.nextInt(8) == 0 ? PortMirrorContainer.FACE_DOWN : PortMirrorContainer.FACE_UP;
+            long amount = random.nextInt(40) - 2L;
+            boolean inserting = random.nextBoolean();
+            int metaId = 1 + random.nextInt(2);
+            long resource = 0xA1L + random.nextInt(2);
+            Slot[] before = port.copySlots();
+            long moved = inserting
+                    ? port.insertItemThroughFace(idx, resource, metaId, amount, face)
+                    : port.extractThroughFace(idx, amount, face);
+            Slot was = before[idx];
+            Slot now = port.getSlot(idx);
+            String at = "transfer " + step + " in slot " + idx + ", " + was + " to " + now;
+            if (now.amount - was.amount != (inserting ? moved : -moved)
+                    || moved < 0L || moved > Math.max(0L, amount) || now.amount < 0L || now.amount > now.capacity) {
+                check(false, at + ": reported " + moved);
+            }
+            if (moved > 0L) {
+                boolean open = face == PortMirrorContainer.FACE_UP && idx != lockedSlot
+                        && idx != (inserting ? extractOnlySlot : insertOnlySlot);
+                check(open, at + ": moved through a closed face or slot");
+                boolean sameItem = was.resourceHash == resource && was.metaId == metaId;
+                check(!inserting || sameItem || was.amount == 0L && idx != filteredSlot, at + ": two items merged");
+                check(!inserting || now.resourceHash == resource && now.metaId == metaId, at + ": item changed");
+                (inserting ? inserts : extracts)[idx]++;
+            }
+            for (int i = 0; i < before.length; i++) {
+                if (i != idx && !before[i].equals(port.getSlot(i))) {
+                    check(false, at + ": slot " + i + " changed too");
+                }
+            }
+        }
+        for (int idx : new int[] { 0, 1, filteredSlot }) {
+            check(inserts[idx] > 100 && extracts[idx] > 100, "the random run uses slot " + idx + " both ways");
+        }
+    }
+
+    private static void testPortMirrorBoundsAndSlotEquality() {
+        Slot[] slots = {
+            new Slot(1, 0, 3, 0, 0xAL, 5L, 64L, 7, 9),
+            new Slot(2, 0, 3, 0, 0xAL, 5L, 64L, 7, 9), new Slot(1, 1, 3, 0, 0xAL, 5L, 64L, 7, 9),
+            new Slot(1, 0, 1, 0, 0xAL, 5L, 64L, 7, 9), new Slot(1, 0, 3, 1, 0xAL, 5L, 64L, 7, 9),
+            new Slot(1, 0, 3, 0, 0xBL, 5L, 64L, 7, 9), new Slot(1, 0, 3, 0, 0xAL, 6L, 64L, 7, 9),
+            new Slot(1, 0, 3, 0, 0xAL, 5L, 65L, 7, 9), new Slot(1, 0, 3, 0, 0xAL, 5L, 64L, 8, 9),
+            new Slot(1, 0, 3, 0, 0xAL, 5L, 64L, 7, 8),
+        };
+        for (int i = 0; i < slots.length; i++) {
+            for (int j = 0; j < slots.length; j++) {
+                check(slots[i].equals(slots[j]) == (i == j), "slot " + i + " equals slot " + j);
+            }
+        }
+
+        PortMirrorContainer port = new PortMirrorContainer(0, 0, 0, 0, PortMirrorContainer.FACE_UP, 1,
+                new Slot[] { slots[0], slots[1] });
+        check(port.getSlot(-1) == null && port.getSlot(2) == null, "getSlot outside the port is null");
+        for (int idx : new int[] { -1, 2 }) {
+            check(!port.canTakeItemThroughFace(idx, PortMirrorContainer.FACE_UP), "no take from slot " + idx);
+            check(!port.canPlaceItemThroughFace(idx, 0xAL, 7, PortMirrorContainer.FACE_UP), "no place in " + idx);
+            check(port.insertItemThroughFace(idx, 0xAL, 7, 1L, PortMirrorContainer.FACE_UP) == 0L, "insert " + idx);
+            check(port.extractThroughFace(idx, 1L, PortMirrorContainer.FACE_UP) == 0L, "extract " + idx);
+        }
+
+        int twoSlots = 2 * PortMirrorContainer.PORT_SLOT_LE_BYTES;
+        check(port.writeToLe(new byte[twoSlots + 3], 3) == 2, "writeToLe fits exactly behind an offset");
+        check(port.writeToLe(new byte[twoSlots + 2], 3) == -1, "writeToLe one byte short");
+        check(port.syncFromLe(new byte[twoSlots + 3], 3, 2, 1, false), "syncFromLe fits exactly behind an offset");
+        check(!port.syncFromLe(new byte[twoSlots + 2], 3, 2, 1, false), "syncFromLe one byte short");
+        check(!port.syncSlotFromLe(0, new byte[twoSlots], -1), "syncSlotFromLe negative offset");
+        check(!port.syncSlotFromLe(0, new byte[twoSlots], twoSlots - 39), "syncSlotFromLe one byte short");
+
+        // Vanilla redstone: floor(fill * 14) + 1, so half a stack in one slot reads 8.
+        port = new PortMirrorContainer(0, 0, 0, 0, PortMirrorContainer.FACE_UP, 1,
+                new Slot[] { Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 0xAL, 32L, 64L, 0) });
+        check(port.getComparatorLevel() == 8, "half full slot reads 8, got " + port.getComparatorLevel());
+
+        Slot locksVariant = new Slot(0, PortMirrorContainer.PORT_KIND_ITEM, PortMirrorContainer.PORT_DIR_BOTH,
+                PortMirrorContainer.PORT_SLOT_FILTERED, 0xAL, 0L, 64L, 7, 0);
+        port = new PortMirrorContainer(0, 0, 0, 0, PortMirrorContainer.FACE_UP, 1, new Slot[] { locksVariant });
+        check(!port.canPlaceItemThroughFace(0, 0xAL, 8, PortMirrorContainer.FACE_UP), "filter compares the metaId");
+        check(port.canPlaceItemThroughFace(0, 0xAL, 7, PortMirrorContainer.FACE_UP), "filter accepts its own item");
+    }
+
     private static void testWorldIdMap17GoldenAndReconcile() throws IOException {
         byte[] golden = hex(GOLDEN_REMAP17_HEX);
         WorldIdMap17 dec = WorldIdMap17.decode(golden);
@@ -602,6 +713,7 @@ public final class ProxyHelpersTest {
                 "tombstoned id lookup == 177");
         check("laserio:laser_node".equals(dec.nameOfIncludingTombstone(Kind.BLOCK, 177)),
                 "tombstoned name lookup");
+        check(dec.blockName(177) == null, "a tombstoned block has no active name");
         check(dec.blockId("mekanism:enrichment_chamber") == 178, "enrichment_chamber == 178");
         check(dec.blockId("refinedstorage:controller") == 179, "controller == 179");
         check(dec.activeCount(Kind.BLOCK) == 3 && dec.tombstoneCount(Kind.BLOCK) == 1,
@@ -799,11 +911,87 @@ public final class ProxyHelpersTest {
             passed++;
         }
 
+        map.unbindBlock(0);
+        check(map.getBlockObj(0) == null && map.getBlockNumericId(0) == -1, "unbindBlock forgets the block");
+        check(map.getItemObj(0) == fakeBlockItem, "unbindBlock keeps the item");
+        map.unbindItem(0);
+        check(map.getItemObj(0) == null && map.getItemNumericId(0) == -1, "unbindItem forgets the item");
+        map.bindBlock(0, "enderio:alloy_smelter", fakeBlock);
+
         map.clearRuntimeBindings();
+        check(map.getBlockNumericId(0) == -1 && map.getItemNumericId(1) == -1, "clearRuntimeBindings clears ids");
         check(map.getBlockObj(0) == null && map.getItemObj(1) == null, "clearRuntimeBindings clears objects");
         check(map.blockId("enderio:alloy_smelter") == 176, "persisted remap IDs survive clearRuntimeBindings");
     }
 
+
+    private static void testWorldIdMap17RejectsTruncatedFieldsAndMalformedNames() {
+        // { wire type, payload bytes } of MTLV (packages/core/save), read from a field this version does not know.
+        int[][] sizeByWireType = {
+            { 1, 1 }, { 2, 2 }, { 3, 4 }, { 4, 8 }, { 5, 8 }, { 6, 4 }, { 7, 8 }, { 8, 1 }, { 9, 4 }, { 10, 4 }, { 11, 4 }
+        };
+        for (int[] type : sizeByWireType) {
+            byte[] field = new byte[3 + type[1]];
+            field[0] = 99;
+            field[2] = (byte) type[0];
+            check(WorldIdMap17.tryDecode(makeMtlv(1, 1, field)) != null, "unknown field of wire type " + type[0]);
+            check(WorldIdMap17.tryDecode(makeMtlv(1, 1, Arrays.copyOf(field, field.length - 1))) == null,
+                    "one byte short, wire type " + type[0]);
+            byte[] followed = concat(field, new byte[] { 98, 0, 8, 2 });
+            check(WorldIdMap17.tryDecode(makeMtlv(1, 1, followed)) == null,
+                    "a bad field after wire type " + type[0] + " is still found");
+        }
+        check(WorldIdMap17.tryDecode(makeMtlv(1, 1, new byte[] { 99, 0, 12, 0 })) == null, "wire type 12 is unknown");
+
+        for (byte[] malformed : Utf8Samples.MALFORMED) {
+            byte[] field = concat(new byte[] { 99, 0, 10, (byte) malformed.length, 0, 0, 0 }, malformed);
+            check(WorldIdMap17.tryDecode(makeMtlv(1, 1, field)) == null, "name bytes " + Arrays.toString(malformed));
+        }
+        byte[] nameThenHighTag = { 99, 0, 10, 1, 0, 0, 0, 'a', (byte) 200, 0, 8, 1 };
+        check(WorldIdMap17.tryDecode(makeMtlv(1, 1, nameThenHighTag)) != null, "a name ends where its length says");
+        WorldIdMap17 named = new WorldIdMap17();
+        named.reconcileBlocks("m:" + Utf8Samples.VALID);
+        WorldIdMap17 decoded = WorldIdMap17.decode(named.encode());
+        check(decoded.blockId("m:" + Utf8Samples.VALID) == 176, "a name with every UTF-8 length survives");
+
+        WorldIdMap17 ranges = new WorldIdMap17();
+        check(ranges.setRange(Kind.BLOCK, 176, 4095) && !ranges.setRange(Kind.BLOCK, 176, 4096), "block id limit");
+        check(ranges.setRange(Kind.ITEM, 4096, 31999) && !ranges.setRange(Kind.ITEM, 4096, 32000), "item id limit");
+        check(!ranges.setRange(Kind.FLUID, 5, 4), "inverted range refused");
+    }
+
+    // Losing registry_remap.msav swaps blocks in the world, so a failed load must never be saved over it.
+    private static void testWorldIdMap17FileNeverLosesIds() throws IOException {
+        Path dir = Files.createTempDirectory("marrow-w17-file-");
+        try {
+            Path file = dir.resolve(WorldIdMap17.REMAP_FILE_NAME);
+            byte[] corrupt = hex(GOLDEN_REMAP17_HEX);
+            corrupt[20] ^= 0x40;
+            Files.write(file, corrupt);
+            check(writeFails(new WorldIdMap17(), file), "an empty map does not replace a corrupt file");
+            check(Arrays.equals(corrupt, Files.readAllBytes(file)), "the corrupt file keeps its bytes");
+
+            Files.write(file, hex(GOLDEN_REMAP17_HEX));
+            check(!writeFails(new WorldIdMap17(), file), "an empty map replaces a readable file");
+            check(WorldIdMap17.readFile(file).activeCount(Kind.BLOCK) == 0, "the readable file is now empty");
+
+            Path folder = dir.resolve("folder");
+            Files.createDirectories(folder.resolve("not-empty"));
+            check(writeFails(WorldIdMap17.decode(hex(GOLDEN_REMAP17_HEX)), folder), "a folder is not replaced");
+            check(dir.toFile().list().length == 2, "a failed write leaves no temp file behind");
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    private static boolean writeFails(WorldIdMap17 map, Path file) {
+        try {
+            map.writeFile(file);
+            return false;
+        } catch (IOException expected) {
+            return true;
+        }
+    }
 
     private static void testWorldIdMap17SkipsReservedRangesAndSyncs1000Blocks() throws IOException {
         // Verify 1,000 blocks across save, reload, and reordered mod list never enter 256..=422 or 2256..=2267 (N3).
@@ -866,6 +1054,8 @@ public final class ProxyHelpersTest {
         check(syncMap.blockName(500).equals("m:alpha"), "reverse lookup 500 -> alpha");
         check(syncMap.blockName(176) == null, "old id 176 freed from reverse lookup");
         check(syncMap.getBlockNumericId(0) == 500, "defId 0 bound to 500");
+        syncMap.reconcileBlocks("m:alpha", "m:beta", "m:gamma");
+        check(syncMap.blockId("m:gamma") == 178, "a new block still takes the next free id");
         expectIllegalArg(new Runnable() {
             @Override public void run() { syncMap.bindBlock(1, "m:beta", 500, new Object()); }
         }, "syncBlockNameId rejects collision with alpha");

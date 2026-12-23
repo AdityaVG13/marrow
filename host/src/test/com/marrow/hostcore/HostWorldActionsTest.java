@@ -2163,6 +2163,13 @@ public final class HostWorldActionsTest {
         checkEq(DropEnqueueResult.REJECTED_INVALID,
                 actEnum.spawnWorldItemDetailed(srvLive, 0, 0, 0, 64, 0, stoneKey, hugeAmount),
                 "entity cap breach returns REJECTED_INVALID");
+        StubModServer srvCap = new StubModServer();
+        StubModServerLevel owCap = new StubModServerLevel(StubModLevel.OW);
+        srvCap.putLevel(owCap);
+        checkEq(DropEnqueueResult.SPAWNED,
+                actEnum.spawnWorldItemDetailed(srvCap, 0, 0, 0, 64, 0, stoneKey, hugeAmount - 64L),
+                "a drop of exactly the entity cap spawns");
+        checkEq(HostWorldActions.MAX_ENTITIES_PER_DROP, owCap.spawned.size(), "one entity per full stack");
         checkEq(DropEnqueueResult.REJECTED_UNLOADED,
                 actEnum.spawnWorldItemDetailed(null, 0, 0, 0, 64, 0, stoneKey, 1L, false),
                 "null server with queueIfUnloaded=false returns REJECTED_UNLOADED");
@@ -2965,7 +2972,14 @@ public final class HostWorldActionsTest {
             check(!act.handleTeleport(srv, 0, HostWorldActions.encodeTeleport(0, 0, 0, 0, 0, b, 0), 0, 40), "tp bad pitch");
         }
         checkEq(0, p.tp6Calls, "no tp called on invalid payloads");
-        check(!act.handleTeleport(srv, new TeleportCommand(Double.NaN, 0, 0, 0, 0, 0, 0, 0)), "direct cmd NaN rejected");
+        check(!act.handleTeleport(srv, new TeleportCommand(Double.NaN, 0, 0, 0, 0, 0, 0, 0)), "direct cmd NaN x");
+        check(!act.handleTeleport(srv, new TeleportCommand(0, Double.NaN, 0, 0, 0, 0, 0, 0)), "direct cmd NaN y");
+        check(!act.handleTeleport(srv, new TeleportCommand(0, 0, Double.NaN, 0, 0, 0, 0, 0)), "direct cmd NaN z");
+        check(!act.handleTeleport(srv, new TeleportCommand(0, 0, 0, 0, Float.NaN, 0, 0, 0)), "direct cmd NaN yaw");
+        check(!act.handleTeleport(srv, new TeleportCommand(0, 0, 0, 0, 0, Float.NaN, 0, 0)), "direct cmd NaN pitch");
+        checkEq(0, p.tp6Calls, "no tp called on direct commands with a bad number");
+        check(act.handleTeleport(srv, new TeleportCommand(1, 2, 3, 0, 0, 0, 0, 0)), "the same command with good numbers");
+        checkEq(1, p.tp6Calls, "one tp for the good command");
     }
 
     private static void testSynthMouse121() throws Exception {
@@ -3088,6 +3102,20 @@ public final class HostWorldActionsTest {
         checkEq("upOrMove:320:180:-1", menu.events.get(4), "17 fb scaled to 320x180");
         checkNear(320.0, act.lastGuiMouseX(), 1e-6, "17 lastGuiX");
         checkNear(180.0, act.lastGuiMouseY(), 1e-6, "17 lastGuiY");
+
+        // Releasing one of two held buttons keeps dragging with the other one.
+        Stub17MainMenu twoButtons = new Stub17MainMenu(640, 360);
+        mc.currentScreen = twoButtons;
+        int[][] buttonThenAction = {
+            { 2, HostAbi.SYNTH_MOUSE_ACTION_DOWN }, { 0, HostAbi.SYNTH_MOUSE_ACTION_DOWN },
+            { 0, HostAbi.SYNTH_MOUSE_ACTION_UP }, { 0, HostAbi.SYNTH_MOUSE_ACTION_MOVE }
+        };
+        for (int[] step : buttonThenAction) {
+            act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(5.0f, 6.0f, step[0], step[1], 0), 0, 16);
+        }
+        checkEq("drag:5:6:2:0", twoButtons.events.get(twoButtons.events.size() - 1), "17 drag with button 2");
+        act.handleSynthMouse(mc, HostWorldActions.encodeSynthMouse(
+                5.0f, 6.0f, 2, HostAbi.SYNTH_MOUSE_ACTION_UP, 0), 0, 16);
 
         // Fallback when screen.width/height are 0: uses InputDpiNormalizer.computeIntGuiScale (scale=2).
         Stub17GuiScreen zeroSize = new Stub17GuiScreen(0, 0);
@@ -4507,9 +4535,19 @@ public final class HostWorldActionsTest {
         EntitySyncCommand decAll = EntitySyncCommand.decode(ByteBuffer.wrap(syAll).order(ByteOrder.BIG_ENDIAN));
         check(decAll != null && decAll.entityId == 42 && decAll.hasPosition() && decAll.hasVelocity() && decAll.hasRotation(),
                 "sync all ByteBuffer decode");
-        checkNear(10.0, decAll.x, 1e-9, "sync x");
-        checkNear(0.5, decAll.vy, 1e-6, "sync vy");
-        checkNear(45.0, decAll.yaw, 1e-6, "sync yaw");
+        check(EntitySyncCommand.decode(ByteBuffer.wrap(sy0)) != null, "sync mask=0 ByteBuffer decode");
+        ByteBuffer framed = ByteBuffer.allocate(syAll.length + 7);
+        framed.position(3);
+        framed.put(syAll);
+        framed.flip();
+        framed.position(3);
+        EntitySyncCommand[] decoded = {
+            decAll, EntitySyncCommand.decode(syAll), EntitySyncCommand.decode(framed)
+        };
+        for (EntitySyncCommand sync : decoded) {
+            double[] fields = { sync.x, sync.y, sync.z, sync.vx, sync.vy, sync.vz, sync.yaw, sync.pitch };
+            checkEq("[10.0, 64.0, -5.0, 0.25, 0.5, -0.25, 45.0, 120.0]", Arrays.toString(fields), "sync fields");
+        }
         check(EntitySyncCommand.decode(syPos, 0, 29) == null, "sync truncated POS rejected");
         byte[] syExtra = Arrays.copyOf(syPos, 31);
         check(EntitySyncCommand.decode(syExtra) == null, "sync trailing byte rejected");

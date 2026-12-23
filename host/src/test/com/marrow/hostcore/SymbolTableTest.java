@@ -297,6 +297,20 @@ public final class SymbolTableTest {
         reseal(badUtf8);
         expectInvalid("resealed invalid utf8", () -> SymbolTable.parse(badUtf8));
 
+        for (byte[] malformed : Utf8Samples.MALFORMED) {
+            byte[] target = new byte[malformed.length];
+            Arrays.fill(target, (byte) '#');
+            byte[] image = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("C\ta/B", new String(target, StandardCharsets.UTF_8), "", SymbolTable.KIND_CLASS)));
+            int targetOffset = image.length - SymbolTable.CHECKSUM_BYTES - target.length;
+            System.arraycopy(malformed, 0, image, targetOffset, malformed.length);
+            reseal(image);
+            expectInvalid("target name bytes " + Arrays.toString(malformed), () -> SymbolTable.parse(image));
+        }
+        SymbolTable everyLength = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1,
+            Collections.singletonList(new MvEntry("C\ta/B", Utf8Samples.VALID, "", SymbolTable.KIND_CLASS))));
+        checkEq(Utf8Samples.VALID, everyLength.findClass("a/B"), "target name with every UTF-8 length");
+
         byte[] emptyWithPool = new byte[SymbolTable.MIN_BYTES + 1];
         System.arraycopy(empty, 0, emptyWithPool, 0, 8);
         Xxh64.putLe32(emptyWithPool, 24, 1);
@@ -480,6 +494,8 @@ public final class SymbolTableTest {
             byte[] kAbi0 = TransformCache.computeKey("aur", orig, agentHash, mapHash, HostAbi.ABI_SCHEMA_HASH);
             byte[] kAbi1 = TransformCache.computeKey("aur", orig, agentHash, mapHash, HostAbi.ABI_SCHEMA_HASH ^ (1L << 63));
             check(!Arrays.equals(kAbi0, kAbi1), "computeKey folds high bit of abiSchemaHash");
+            byte[] kAbi2 = TransformCache.computeKey("aur", orig, agentHash, mapHash, HostAbi.ABI_SCHEMA_HASH ^ (1L << 32));
+            check(!Arrays.equals(kAbi0, kAbi2), "computeKey folds bit 32 of abiSchemaHash");
 
             // Same digests in a fresh instance still hits persistent cache.
             TransformCache cacheReload = new TransformCache(cacheDir, agentHash, mapHash, diag);
@@ -1134,6 +1150,20 @@ public final class SymbolTableTest {
         check(!sinceJson.contains("ESC"), "toJsonSince omits seq 1");
         check(sinceJson.contains("\"seq\":2") && sinceJson.contains("SECOND"), "toJsonSince includes seq 2");
 
+        HostDiagRing exact = new HostDiagRing(2, 1_000L, () -> 7L, () -> 0L);
+        exact.info("DROPPED", "first");
+        exact.warn("A", 3, "one");
+        exact.warn("A", 3, "one");
+        exact.info("B", "two");
+        checkEq("{\"capacity\":2,\"size\":2,\"nextSeq\":4,\"recorded\":3,\"suppressed\":1,\"dropped\":1,\"entries\":["
+            + "{\"seq\":2,\"timestampMs\":7,\"severity\":\"WARN\",\"code\":\"A\",\"modSlot\":3,"
+            + "\"message\":\"one\",\"suppressed\":1},"
+            + "{\"seq\":3,\"timestampMs\":7,\"severity\":\"INFO\",\"code\":\"B\",\"modSlot\":-1,"
+            + "\"message\":\"two\",\"suppressed\":0}]}", exact.toJson(), "exact JSON");
+        exact.clear();
+        checkEq(0, exact.size(), "clear empties the ring");
+        check(exact.warn("A", 3, "one"), "clear forgets the duplicate window");
+
         // Ring wrap-around keeps exactly 256 newest entries.
         HostDiagRing wrapRing = new HostDiagRing(256, 0L, () -> 1L, () -> 1L);
         for (int i = 1; i <= 400; i++) {
@@ -1207,11 +1237,12 @@ public final class SymbolTableTest {
 
     private static void testSymbolTableScratchAndUtf8Lookups() throws Exception {
         StringBuilder longPkg = new StringBuilder();
-        for (int i = 0; i < 60; i++) {
+        for (int i = 0; i < 100; i++) {
             longPkg.append("pkg").append(i).append('/');
         }
         longPkg.append("VeryLongClassName");
         String longCls = longPkg.toString();
+        check(longCls.length() > 512, "the long class name does not fit the 512 byte lookup buffer");
         String longDesc = "(L" + longCls + ";L" + longCls + ";)V";
 
         List<MvEntry> entries = new ArrayList<MvEntry>();
@@ -1230,6 +1261,7 @@ public final class SymbolTableTest {
         check(lm != null && "om".equals(lm.name()), "long method > 512B fallback lookup");
 
         // Invalid query tokens return null.
+        check(st.findClassExact(longCls + "\tm") == null, "TAB in a long query -> null");
         check(st.findClassExact("") == null, "empty query -> null");
         check(st.findClassExact("a\0b") == null, "NUL query -> null");
         check(st.findClassExact("a\tb") == null, "TAB query -> null");

@@ -2337,16 +2337,7 @@ public final class EventAndComponentTest {
         ComponentInternBridge.putI32Le(pbomb, 24, 0x7FFFFFFF);
         check(!ComponentInternBridge.isValidCanonicalPatch(pbomb, 0, pbomb.length), "reject payload_len overflow");
 
-        // Invalid UTF-8 key (0xFF and surrogate 0xED 0xA0 0x80 and overlong 0xC0 0xAF).
-        byte[][] badUtf8Keys = {
-            new byte[] { (byte) 0xFF },
-            new byte[] { (byte) 0xED, (byte) 0xA0, (byte) 0x80 },
-            new byte[] { (byte) 0xC0, (byte) 0xAF },
-            new byte[] { (byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80 },
-            new byte[] { (byte) 0xF0, (byte) 0x8F, (byte) 0xBF, (byte) 0xBF },
-        };
-        for (int i = 0; i < badUtf8Keys.length; i++) {
-            byte[] bk = badUtf8Keys[i];
+        for (byte[] bk : Utf8Samples.MALFORMED) {
             byte[] buf = new byte[12 + 16 + bk.length];
             ComponentInternBridge.putI32Le(buf, 0, ComponentInternBridge.PATCH_MAGIC);
             ComponentInternBridge.putU16Le(buf, 4, 1);
@@ -2354,7 +2345,7 @@ public final class EventAndComponentTest {
             ComponentInternBridge.putI64Le(buf, 12, ComponentInternBridge.xxh64(bk, 0, bk.length, 0L));
             ComponentInternBridge.putU16Le(buf, 20, bk.length);
             System.arraycopy(bk, 0, buf, 28, bk.length);
-            check(!ComponentInternBridge.isValidCanonicalPatch(buf, 0, buf.length), "reject bad UTF-8 key #" + i);
+            check(!ComponentInternBridge.isValidCanonicalPatch(buf, 0, buf.length), "reject key bytes " + Arrays.toString(bk));
         }
 
         // Unsorted keys rejected.
