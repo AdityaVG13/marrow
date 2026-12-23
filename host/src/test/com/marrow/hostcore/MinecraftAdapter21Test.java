@@ -14,13 +14,9 @@ import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -90,7 +86,7 @@ public final class MinecraftAdapter21Test {
     private MinecraftAdapter21Test() {}
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         Path explicitMvmap = null;
         boolean requireReal = "1".equals(System.getenv("MARROW_REQUIRE_MC21"));
         for (int i = 0; i < args.length; i++) {
@@ -101,7 +97,7 @@ public final class MinecraftAdapter21Test {
             }
         }
 
-        Path repoRoot = findRepoRoot();
+        Path repoRoot = BloodMvmapDump.findRepoRoot();
         testStaticHygiene(repoRoot);
         testEmptyMvmapFailsClosed();
         testStaticHelpers();
@@ -301,7 +297,7 @@ public final class MinecraftAdapter21Test {
             }
             MarrowBridge.setGbufferListener(prev);
             MarrowBridge.resetErrorsForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -371,8 +367,7 @@ public final class MinecraftAdapter21Test {
 
                     // 2b. Cached patch present in hostPatchByMetaId but apply handle absent -> reject, no bare stack.
                     int beforeReject = countDiag(rt.diagnostics(), "INV_META_REJECT");
-                    Field fCache = MinecraftAdapter21.class.getDeclaredField("hostPatchByMetaId");
-                    fCache.setAccessible(true);
+                    Field fCache = HostSuite.privateField(MinecraftAdapter21.class, "hostPatchByMetaId");
                     @SuppressWarnings("unchecked")
                     Map<Integer, Object> cacheMap = (Map<Integer, Object>) fCache.get(ad);
                     cacheMap.put(Integer.valueOf(interned), new Object());
@@ -385,8 +380,7 @@ public final class MinecraftAdapter21Test {
 
                     // 2c. metaId == META_ID_INVALID rejected via buildItemStack directly.
                     int beforeInv = countDiag(rt.diagnostics(), "INV_META_REJECT");
-                    Field fHnd = MinecraftAdapter21.class.getDeclaredField("handles");
-                    fHnd.setAccessible(true);
+                    Field fHnd = HostSuite.privateField(MinecraftAdapter21.class, "handles");
                     Object hndObj = fHnd.get(ad);
                     Method mBuild = MinecraftAdapter21.class.getDeclaredMethod(
                         "buildItemStack", hndObj.getClass(), long.class, int.class, int.class);
@@ -449,16 +443,14 @@ public final class MinecraftAdapter21Test {
                 ad.install();
                 try {
                     ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
-                    Field fPcl = MinecraftAdapter21.class.getDeclaredField("proxyClassLoader");
-                    Field fPbc = MinecraftAdapter21.class.getDeclaredField("proxyBlockClass");
-                    Field fPic = MinecraftAdapter21.class.getDeclaredField("proxyItemClass");
-                    fPcl.setAccessible(true); fPbc.setAccessible(true); fPic.setAccessible(true);
+                    Field fPcl = HostSuite.privateField(MinecraftAdapter21.class, "proxyClassLoader");
+                    Field fPbc = HostSuite.privateField(MinecraftAdapter21.class, "proxyBlockClass");
+                    Field fPic = HostSuite.privateField(MinecraftAdapter21.class, "proxyItemClass");
                     fPcl.set(ad, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
                     fPbc.set(ad, W8ProxyBlk21.class);
                     fPic.set(ad, W8ProxyItm21.class);
 
-                    Field fDone = MinecraftAdapter21.class.getDeclaredField("contentRegistered");
-                    fDone.setAccessible(true);
+                    Field fDone = HostSuite.privateField(MinecraftAdapter21.class, "contentRegistered");
 
                     // First attempt: mod_b:flaky fails ResourceLocation.tryParse (returns null) -> not sticky complete.
                     ad.onRegisterContent(0);
@@ -633,7 +625,7 @@ public final class MinecraftAdapter21Test {
             MarrowBridge.activeHooksMask = prevMask;
             MarrowBridge.setGbufferListener(prevGb);
             MarrowBridge.resetErrorsForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -784,8 +776,7 @@ public final class MinecraftAdapter21Test {
                 V9Mc17 mc17 = new V9Mc17();
                 ad17.onFrameBegin(null);
                 // Set mc via package/field-free onFrameBegin? Use reflection only on private mc field so lastClientInstance stays null.
-                Field fMc = MinecraftAdapter17.class.getDeclaredField("mc");
-                fMc.setAccessible(true);
+                Field fMc = HostSuite.privateField(MinecraftAdapter17.class, "mc");
                 fMc.set(ad17, mc17);
                 ad17.onFrameEnd(null);
 
@@ -810,7 +801,7 @@ public final class MinecraftAdapter21Test {
             MarrowBridge.setGbufferListener(prevGb);
             MarrowBridge.activeHooksMask = prevMask;
             MarrowBridge.resetErrorsForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -1507,7 +1498,7 @@ public final class MinecraftAdapter21Test {
             }
         } finally {
             VesselPatchHooks.resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
     private static void testStaticHelpers() {
@@ -1538,7 +1529,7 @@ public final class MinecraftAdapter21Test {
             System.out.println("[MinecraftAdapter21Test] loaded explicit MVMAP: " + explicitMvmap
                 + " (" + rawMvmap.length + " B)");
         } else {
-            Path bloodExe = findBloodExecutable(repoRoot);
+            Path bloodExe = BloodMvmapDump.findBloodExecutable(repoRoot);
             if (repoRoot == null || bloodExe == null) {
                 String msg = "real 1.21.1.mvmap dump unavailable (repoRoot=" + repoRoot + ", blood=" + bloodExe + ")";
                 if (requireReal) {
@@ -1548,7 +1539,7 @@ public final class MinecraftAdapter21Test {
                 }
                 return;
             }
-            rawMvmap = dumpRealMvmapViaTempBlood(repoRoot, bloodExe);
+            rawMvmap = BloodMvmapDump.dump("1.21.1", repoRoot, bloodExe);
             System.out.println("[MinecraftAdapter21Test] dumped real 1.21.1.mvmap via temp Blood dumper: "
                 + rawMvmap.length + " B (temp dir deleted)");
         }
@@ -1914,7 +1905,7 @@ public final class MinecraftAdapter21Test {
             if (verifier != null) {
                 verifier.close();
             }
-            deleteRecursive(cacheTmp);
+            HostSuite.tryDeleteTree(cacheTmp);
         }
     }
 
@@ -2104,81 +2095,6 @@ public final class MinecraftAdapter21Test {
             "b",
             "(JII)V"));
         return out;
-    }
-
-    private static byte[] dumpRealMvmapViaTempBlood(Path repoRoot, Path bloodExe) throws Exception {
-        Path tmp = Files.createTempDirectory("marrow-mc21-dump-");
-        try {
-            Path dbDir = tmp.resolve("db");
-            Path dumperDir = tmp.resolve("dumper");
-            Files.createDirectories(dbDir);
-            Files.createDirectories(dumperDir);
-            String[] pkgs = { "prim", "wire", "text", "mappings" };
-            for (String pkg : pkgs) {
-                copyTree(repoRoot.resolve("packages").resolve("core").resolve(pkg), tmp.resolve(pkg));
-            }
-            Files.write(tmp.resolve("workspace.blood"),
-                ("Workspace {\n    members: [\"prim\", \"wire\", \"text\", \"mappings\", \"dumper\"]\n}\n")
-                    .getBytes(StandardCharsets.UTF_8));
-            Files.write(dumperDir.resolve("package.blood"),
-                ("Package {\n    name: \"dumper\"\n    caps: [.Fs, .Stdio]\n"
-                    + "    deps: [\n        Dep { name: \"mappings\", caps: [] },\n    ]\n}\n")
-                    .getBytes(StandardCharsets.UTF_8));
-            Files.write(dumperDir.resolve("main.blood"),
-                ("namespace dumper\n\n"
-                    + "pub fn main() -> u8 {\n"
-                    + "    provide {\n"
-                    + "        std.sys.SystemFs,\n"
-                    + "        std.sys.SystemStdio,\n"
-                    + "    } {\n"
-                    + "        let data: Vec<u8> = mappings.builtin_mvmap_1_21_1()\n"
-                    + "        try {\n"
-                    + "            std.sys.Fs.write_atomic(\"1.21.1.mvmap\", data.view_of())?\n"
-                    + "            0u8\n"
-                    + "        } catch {\n"
-                    + "            std.sys.IoError { .. } => 1u8,\n"
-                    + "        }\n"
-                    + "    }\n"
-                    + "}\n").getBytes(StandardCharsets.UTF_8));
-
-            boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
-            Path outBin = tmp.resolve(isWin ? "dumper.exe" : "dumper-bin");
-            runProcess(tmp, 120, bloodExe.toString(), "--db", dbDir.toString(),
-                "build", "dumper.main", "--dev", "-o", outBin.toString());
-            runProcess(tmp, 30, outBin.toString());
-            Path outMap = tmp.resolve("1.21.1.mvmap");
-            if (!Files.isRegularFile(outMap)) {
-                throw new IOException("Temp Blood dumper did not emit 1.21.1.mvmap");
-            }
-            return Files.readAllBytes(outMap);
-        } finally {
-            deleteRecursive(tmp);
-        }
-    }
-
-    private static void runProcess(Path workdir, int timeoutSec, String... cmd) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.directory(workdir.toFile());
-        pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (InputStream in = proc.getInputStream()) {
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                out.write(buf, 0, n);
-            }
-        }
-        boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
-        if (!finished) {
-            proc.destroyForcibly();
-            throw new IOException("Process timed out (" + timeoutSec + "s): " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
-        }
-        if (proc.exitValue() != 0) {
-            throw new IOException("Process exited " + proc.exitValue() + ": " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -2495,7 +2411,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -2820,76 +2736,6 @@ public final class MinecraftAdapter21Test {
     // Environment & filesystem discovery (zero hardcoded user paths)
     // -------------------------------------------------------------------------
 
-    private static Path findRepoRoot() {
-        Path cur = Paths.get("").toAbsolutePath();
-        while (cur != null) {
-            if (Files.isRegularFile(cur.resolve("workspace.blood"))
-                && Files.isRegularFile(cur.resolve("packages").resolve("core").resolve("mappings").resolve("builtin.blood"))) {
-                return cur;
-            }
-            cur = cur.getParent();
-        }
-        return null;
-    }
-
-    private static Path findBloodExecutable(Path repoRoot) throws IOException {
-        String env = System.getenv("MARROW_BLOOD");
-        if (env != null && !env.trim().isEmpty()) {
-            Path p = Paths.get(env.trim());
-            if (Files.isRegularFile(p)) {
-                return p;
-            }
-        }
-        List<Path> roots = new ArrayList<Path>();
-        if (repoRoot != null) {
-            roots.add(repoRoot);
-            Path dotGit = repoRoot.resolve(".git");
-            if (Files.isRegularFile(dotGit)) {
-                String line = new String(Files.readAllBytes(dotGit), StandardCharsets.UTF_8).trim();
-                if (line.startsWith("gitdir:")) {
-                    Path gitDir = repoRoot.resolve(line.substring("gitdir:".length()).trim()).normalize();
-                    Path commonFile = gitDir.resolve("commondir");
-                    if (Files.isRegularFile(commonFile)) {
-                        String rel = new String(Files.readAllBytes(commonFile), StandardCharsets.UTF_8).trim();
-                        Path commonDir = gitDir.resolve(rel).normalize();
-                        if (commonDir.getParent() != null) {
-                            roots.add(commonDir.getParent());
-                        }
-                    }
-                }
-            }
-        }
-        for (Path r : roots) {
-            Path win = r.resolve(".toolchain").resolve("blood-win").resolve("bin").resolve("blood.exe");
-            if (Files.isRegularFile(win)) {
-                return win;
-            }
-            Path unix = r.resolve(".toolchain").resolve("blood").resolve("bin").resolve("blood");
-            if (Files.isRegularFile(unix)) {
-                return unix;
-            }
-            Path unixFlat = r.resolve(".toolchain").resolve("blood").resolve("blood");
-            if (Files.isRegularFile(unixFlat)) {
-                return unixFlat;
-            }
-        }
-        String pathEnv = System.getenv("PATH");
-        if (pathEnv != null) {
-            boolean isWin = System.getProperty("os.name", "").toLowerCase().contains("win");
-            String name = isWin ? "blood.exe" : "blood";
-            for (String dir : pathEnv.split(File.pathSeparator)) {
-                if (dir.isEmpty()) {
-                    continue;
-                }
-                Path cand = Paths.get(dir).resolve(name);
-                if (Files.isRegularFile(cand)) {
-                    return cand;
-                }
-            }
-        }
-        return null;
-    }
-
     private static Path findPrismDir() {
         String env = System.getenv("MARROW_PRISM_DIR");
         if (env != null && !env.trim().isEmpty()) {
@@ -2936,45 +2782,6 @@ public final class MinecraftAdapter21Test {
                 out.write(buf, 0, n);
             }
             return out.toByteArray();
-        }
-    }
-
-    private static void copyTree(final Path src, final Path dst) throws IOException {
-        Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                Files.createDirectories(dst.resolve(src.relativize(dir)));
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.copy(file, dst.resolve(src.relativize(file)), StandardCopyOption.REPLACE_EXISTING);
-                return FileVisitResult.CONTINUE;
-            }
-        });
-    }
-
-    private static void deleteRecursive(Path root) {
-        if (root == null || !Files.exists(root)) {
-            return;
-        }
-        try {
-            Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
-                @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                    Files.deleteIfExists(file);
-                    return FileVisitResult.CONTINUE;
-                }
-
-                @Override
-                public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
-                    Files.deleteIfExists(dir);
-                    return FileVisitResult.CONTINUE;
-                }
-            });
-        } catch (IOException e) {
-            System.err.println("[MinecraftAdapter21Test] cleanup failed for " + root + ": " + e);
         }
     }
 
@@ -3776,9 +3583,8 @@ public final class MinecraftAdapter21Test {
             ));
 
             ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
-            Field fPcl = MinecraftAdapter21.class.getDeclaredField("proxyClassLoader");
-            Field fPbc = MinecraftAdapter21.class.getDeclaredField("proxyBlockClass");
-            fPcl.setAccessible(true); fPbc.setAccessible(true);
+            Field fPcl = HostSuite.privateField(MinecraftAdapter21.class, "proxyClassLoader");
+            Field fPbc = HostSuite.privateField(MinecraftAdapter21.class, "proxyBlockClass");
 
             // Dedicated server MUST NOT touch ItemBlockRenderTypes.
             HostCoreRuntime rtSrv = new HostCoreRuntime(new MockBackend(), tmp.resolve("rl21-srv"), HostAbi.MC_1_21_1, true, false, true);
@@ -4017,7 +3823,7 @@ public final class MinecraftAdapter21Test {
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
             VesselSuite.getInstance().resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -4217,7 +4023,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -4365,10 +4171,8 @@ public final class MinecraftAdapter21Test {
                 ad.uninstall();
                 check(rt.jeiRecipeResolver() == null, "21 uninstall clears default JEI resolver");
                 check(rt.netS2cSender() == null, "21 uninstall clears default NetS2cSender");
-                Field fPr = ProxyBlockFactory.class.getDeclaredField("posResolver");
-                fPr.setAccessible(true);
-                Field fSc = ProxyBlockFactory.class.getDeclaredField("stackCodec");
-                fSc.setAccessible(true);
+                Field fPr = HostSuite.privateField(ProxyBlockFactory.class, "posResolver");
+                Field fSc = HostSuite.privateField(ProxyBlockFactory.class, "stackCodec");
                 check(fPr.get(null) == null && fSc.get(null) == null,
                     "21 uninstall clears ProxyBlockFactory.posResolver and stackCodec");
             } finally {
@@ -4378,7 +4182,7 @@ public final class MinecraftAdapter21Test {
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
             VesselSuite.getInstance().resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -4619,7 +4423,7 @@ public final class MinecraftAdapter21Test {
             }
         } finally {
             suite.resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -4816,9 +4620,8 @@ public final class MinecraftAdapter21Test {
                 rtReg.mountClots(Collections.singletonList(clot));
                 MinecraftAdapter21 adReg = new MinecraftAdapter21(rtReg);
                 ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
-                Field fPcl = MinecraftAdapter21.class.getDeclaredField("proxyClassLoader");
-                Field fPbc = MinecraftAdapter21.class.getDeclaredField("proxyBlockClass");
-                fPcl.setAccessible(true); fPbc.setAccessible(true);
+                Field fPcl = HostSuite.privateField(MinecraftAdapter21.class, "proxyClassLoader");
+                Field fPbc = HostSuite.privateField(MinecraftAdapter21.class, "proxyBlockClass");
                 fPcl.set(adReg, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
                 fPbc.set(adReg, V46ProxyBlk21.class);
                 adReg.onRegisterContent(HostAbi.MC_1_21_1);
@@ -4948,8 +4751,7 @@ public final class MinecraftAdapter21Test {
                 V46Liv21 liv = new V46Liv21(55);
                 lvl.ents.add(liv);
                 V46Srv21 srv = new V46Srv21(lvl);
-                Field fSrv = MinecraftAdapter21.class.getDeclaredField("serverInstance");
-                fSrv.setAccessible(true);
+                Field fSrv = HostSuite.privateField(MinecraftAdapter21.class, "serverInstance");
                 fSrv.set(ad, srv);
 
                 // Passive break suppressed inside enterPlayerDestroy.
@@ -5021,7 +4823,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -5255,10 +5057,10 @@ public final class MinecraftAdapter21Test {
                 V60Lvl21 lvl = new V60Lvl21();
                 V60Liv21 liv = new V60Liv21(12);
                 lvl.ents.add(liv);
-                Field fMc = MinecraftAdapter21.class.getDeclaredField("minecraftInstance");
-                fMc.setAccessible(true); fMc.set(ad, mc);
-                Field fSrv = MinecraftAdapter21.class.getDeclaredField("serverInstance");
-                fSrv.setAccessible(true); fSrv.set(ad, new V60Srv21(lvl));
+                Field fMc = HostSuite.privateField(MinecraftAdapter21.class, "minecraftInstance");
+                fMc.set(ad, mc);
+                Field fSrv = HostSuite.privateField(MinecraftAdapter21.class, "serverInstance");
+                fSrv.set(ad, new V60Srv21(lvl));
 
                 // Inactive: onWorldRenderInstanced leaves fog/sky at 0.
                 ad.onWorldRenderInstanced(null, null, null, HostAbi.MC_1_21_1);
@@ -5305,10 +5107,10 @@ public final class MinecraftAdapter21Test {
                 checkEq("vanilla_speed", liv.removed.get(0).val(), "v60-21: removed canonical EFFECT_SPEED");
 
                 // Direct ProxyEntityFactory.registeredEffect lookup when customEffectsFromMcnt is false.
-                Field fFrom = MinecraftAdapter21.class.getDeclaredField("customEffectsFromMcnt");
-                fFrom.setAccessible(true); fFrom.setBoolean(ad, false);
-                Field fMap = MinecraftAdapter21.class.getDeclaredField("registeredEffectsByWireId");
-                fMap.setAccessible(true); ((Map<?, ?>) fMap.get(ad)).clear();
+                Field fFrom = HostSuite.privateField(MinecraftAdapter21.class, "customEffectsFromMcnt");
+                fFrom.setBoolean(ad, false);
+                Field fMap = HostSuite.privateField(MinecraftAdapter21.class, "registeredEffectsByWireId");
+                ((Map<?, ?>) fMap.get(ad)).clear();
                 ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16);
                 checkEq(3, liv.added.size(), "v60-21: resolved directly from ProxyEntityFactory.registeredEffect");
 
@@ -5335,7 +5137,7 @@ public final class MinecraftAdapter21Test {
             }
         } finally {
             ProxyEntityFactory.resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -5680,7 +5482,7 @@ public final class MinecraftAdapter21Test {
             MarrowBridge.dispatcher = prevDisp;
             MarrowBridge.hooks17 = prevHooks17;
             MarrowBridge.activeHooksMask = prevMask;
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -5758,7 +5560,7 @@ public final class MinecraftAdapter21Test {
             }
         } finally {
             suite.resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -6172,8 +5974,7 @@ public final class MinecraftAdapter21Test {
             adDed.install();
             try {
                 WireNetPlayer21 pl = new WireNetPlayer21(61);
-                Field fPlayers = MinecraftAdapter21.class.getDeclaredField("playersById");
-                fPlayers.setAccessible(true);
+                Field fPlayers = HostSuite.privateField(MinecraftAdapter21.class, "playersById");
                 @SuppressWarnings("unchecked")
                 Map<Long, Object> pmap = (Map<Long, Object>) fPlayers.get(adDed);
                 pmap.put(Long.valueOf(61L), pl);
@@ -6190,7 +5991,7 @@ public final class MinecraftAdapter21Test {
                 rtDed.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -6221,8 +6022,7 @@ public final class MinecraftAdapter21Test {
     private static void testPortBusSerializerContractAndBroadcastDedup21() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-portser-");
         try {
-            Field fSer = MinecraftAdapter21.class.getDeclaredField("portBusStackSerializer");
-            fSer.setAccessible(true);
+            Field fSer = HostSuite.privateField(MinecraftAdapter21.class, "portBusStackSerializer");
 
             // 1. Missing getComponentsPatch handle maps to META_ID_INVALID (not META_ID_EMPTY).
             HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("miss"), HostAbi.MC_1_21_1, true, false, false);
@@ -6357,8 +6157,7 @@ public final class MinecraftAdapter21Test {
                 adLan.setMinecraft(mc);
                 WireNetPlayer21 localPl = new WireNetPlayer21(1);
                 WireNetPlayer21 guestPl = new WireNetPlayer21(2);
-                Field fPlayers = MinecraftAdapter21.class.getDeclaredField("playersById");
-                fPlayers.setAccessible(true);
+                Field fPlayers = HostSuite.privateField(MinecraftAdapter21.class, "playersById");
                 @SuppressWarnings("unchecked")
                 Map<Long, Object> pmap = (Map<Long, Object>) fPlayers.get(adLan);
                 pmap.put(Long.valueOf(1L), localPl);
@@ -6386,7 +6185,7 @@ public final class MinecraftAdapter21Test {
                 rtLan.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -6449,24 +6248,20 @@ public final class MinecraftAdapter21Test {
                 Method mEnsure = MinecraftAdapter21.class.getDeclaredMethod("ensureHandlesForLoader", ClassLoader.class);
                 mEnsure.setAccessible(true);
                 mEnsure.invoke(ad, OpaqueStack21.class.getClassLoader());
-                Field fItems = MinecraftAdapter21.class.getDeclaredField("itemsByHash");
-                fItems.setAccessible(true);
+                Field fItems = HostSuite.privateField(MinecraftAdapter21.class, "itemsByHash");
                 @SuppressWarnings("unchecked")
                 Map<Long, Object> itemsByHash = (Map<Long, Object>) fItems.get(ad);
                 itemsByHash.put(Long.valueOf(itemHash), swordItem);
 
-                Field fHostMap = MinecraftAdapter21.class.getDeclaredField("hostPatchByMetaId");
-                fHostMap.setAccessible(true);
+                Field fHostMap = HostSuite.privateField(MinecraftAdapter21.class, "hostPatchByMetaId");
                 @SuppressWarnings("unchecked")
                 Map<Integer, Object> hostPatchMap = (Map<Integer, Object>) fHostMap.get(ad);
 
-                Field fMetaMap = MinecraftAdapter21.class.getDeclaredField("metaIdByHostPatch");
-                fMetaMap.setAccessible(true);
+                Field fMetaMap = HostSuite.privateField(MinecraftAdapter21.class, "metaIdByHostPatch");
                 @SuppressWarnings("unchecked")
                 Map<Object, Integer> metaIdMap = (Map<Object, Integer>) fMetaMap.get(ad);
 
-                Field fSer = MinecraftAdapter21.class.getDeclaredField("portBusStackSerializer");
-                fSer.setAccessible(true);
+                Field fSer = HostSuite.privateField(MinecraftAdapter21.class, "portBusStackSerializer");
                 @SuppressWarnings("unchecked")
                 ComponentInternBridge.StackSerializer<Object> ser =
                     (ComponentInternBridge.StackSerializer<Object>) fSer.get(ad);
@@ -6573,7 +6368,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -6775,7 +6570,7 @@ public final class MinecraftAdapter21Test {
                     }
                 });
                 srvThread.start();
-                srvThread.join(5000L);
+                srvThread.join(HostSuite.HANG_SECONDS * 1_000L);
                 check(!ad.isMarrowScreenOpen(), "21 off-thread world switch clears marrowScreenOpen immediately");
                 checkEq(grabsBeforeAsync, mc.mouseHandler.grabCalls, "21 off-thread switch does not grab cursor off render thread");
                 ad.onTick(mc, HostAbi.MC_1_21_1);
@@ -6824,7 +6619,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -7009,10 +6804,8 @@ public final class MinecraftAdapter21Test {
 
                 // 2. Patch cache: duplicate reverse-map removal + recycled ID + same-epoch stale eviction.
                 ComponentInternBridge cb = rt.componentBridge();
-                Field fHost = MinecraftAdapter21.class.getDeclaredField("hostPatchByMetaId");
-                Field fMeta = MinecraftAdapter21.class.getDeclaredField("metaIdByHostPatch");
-                fHost.setAccessible(true);
-                fMeta.setAccessible(true);
+                Field fHost = HostSuite.privateField(MinecraftAdapter21.class, "hostPatchByMetaId");
+                Field fMeta = HostSuite.privateField(MinecraftAdapter21.class, "metaIdByHostPatch");
                 Map<Integer, Object> hostMap = (Map<Integer, Object>) fHost.get(ad);
                 Map<Object, Integer> metaMap = (Map<Object, Integer>) fMeta.get(ad);
                 Method mCache = MinecraftAdapter21.class.getDeclaredMethod("cacheHostPatch", int.class, Object.class, long.class);
@@ -7120,14 +6913,10 @@ public final class MinecraftAdapter21Test {
                 "register", "(" + ldesc(TintItemColor21.class) + "[" + ldesc(TintItemLike21.class) + ")V"));
 
             ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
-            Field fPcl = MinecraftAdapter21.class.getDeclaredField("proxyClassLoader");
-            Field fPbc = MinecraftAdapter21.class.getDeclaredField("proxyBlockClass");
-            Field fPbic = MinecraftAdapter21.class.getDeclaredField("proxyBlockItemClass");
-            Field fPic = MinecraftAdapter21.class.getDeclaredField("proxyItemClass");
-            fPcl.setAccessible(true);
-            fPbc.setAccessible(true);
-            fPbic.setAccessible(true);
-            fPic.setAccessible(true);
+            Field fPcl = HostSuite.privateField(MinecraftAdapter21.class, "proxyClassLoader");
+            Field fPbc = HostSuite.privateField(MinecraftAdapter21.class, "proxyBlockClass");
+            Field fPbic = HostSuite.privateField(MinecraftAdapter21.class, "proxyBlockItemClass");
+            Field fPic = HostSuite.privateField(MinecraftAdapter21.class, "proxyItemClass");
 
             // Unmapped BlockColors/ItemColors is a clean no-op, and loading mapped symbols retries cleanly.
             MockBackend bC = new MockBackend();
@@ -7208,7 +6997,7 @@ public final class MinecraftAdapter21Test {
         } finally {
             ProxyBlockFactory.resetRuntimeStateForTest();
             ProxyItemFactory.clearItemDefs();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -7511,7 +7300,7 @@ public final class MinecraftAdapter21Test {
                 @Override public void run() { MarrowBridge.onVertexBufferClose(vb2); }
             });
             worker.start();
-            worker.join(5000L);
+            worker.join(HostSuite.HANG_SECONDS * 1_000L);
             checkEq(delBefore, gl.deleteCalls, "off-thread close does not call glDeleteBuffers off-thread");
             ad.onFrameBegin(null);
             checkEq(delBefore + 1, gl.deleteCalls, "onFrameBegin drains deferred off-thread close");
@@ -7628,7 +7417,7 @@ public final class MinecraftAdapter21Test {
             ad.uninstall();
             MarrowBridge.setSectionCompilerFallback21(null);
             rt.shutdown();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -7807,7 +7596,7 @@ public final class MinecraftAdapter21Test {
             ad.uninstall();
             rt.shutdown();
             ProxyBlockFactory.resetRuntimeStateForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
         checkEq("", b.configs.get("shader.block_states_region"), "1.21.1 shutdown clears shader.block_states_region");
     }
@@ -8161,7 +7950,7 @@ public final class MinecraftAdapter21Test {
             ad.uninstall();
             rt.shutdown();
             VesselPatchHooks.resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -8296,7 +8085,7 @@ public final class MinecraftAdapter21Test {
                 checkEq(1, ((Integer) g.getField("inputCalls").get(null)).intValue(), "GLFW_CURSOR_NORMAL allowed");
                 checkEq(0x00034001, ((Integer) g.getField("lastInputVal").get(null)).intValue(), "GLFW_CURSOR_NORMAL value passed");
             } finally {
-                deleteRecursive(stubTmp);
+                HostSuite.tryDeleteTree(stubTmp);
             }
         }
 
@@ -8348,7 +8137,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
@@ -8402,7 +8191,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
 
         // 3. Patch real 1.21.1 fgm.class, 26.1.2 KeyMapping.class, and 1.7.10 bal.class (if present) and verify bytecode.
@@ -8561,7 +8350,7 @@ public final class MinecraftAdapter21Test {
                 checkEq(1, resets.get(), "patched resetMapping() invokes onKeybindResetMapping tail hook");
             } finally {
                 MarrowBridge.setKeybindHook(prevHook);
-                deleteRecursive(stubTmp);
+                HostSuite.tryDeleteTree(stubTmp);
             }
         }
     }
@@ -8887,7 +8676,7 @@ public final class MinecraftAdapter21Test {
             long bytesRead = WorldLoadAccel.prefetchSavesSync(tmpSaves, 10, 1024 * 1024);
             checkEq((long) levelDat.length + 128L + 256L, bytesRead, "prefetchSavesSync warms level.dat, r.0.0.mca, and spawn region");
         } finally {
-            deleteRecursive(tmpSaves);
+            HostSuite.tryDeleteTree(tmpSaves);
         }
 
         // 8. Verify patched 1.21.1 MinecraftServer, IntegratedServer (guo), and Minecraft (fgo) via JDK 24+ ClassFile.verify().
@@ -9053,7 +8842,7 @@ public final class MinecraftAdapter21Test {
                         public void run() {
                             ready.countDown();
                             try {
-                                go.await(5L, TimeUnit.SECONDS);
+                                go.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                                 if (pwRef.tryClaimSlot(keyRef) != null) {
                                     wins.incrementAndGet();
                                 }
@@ -9065,9 +8854,9 @@ public final class MinecraftAdapter21Test {
                         }
                     });
                 }
-                check(ready.await(5L, TimeUnit.SECONDS), "CAS racers ready");
+                check(ready.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "CAS racers ready");
                 go.countDown();
-                check(done.await(5L, TimeUnit.SECONDS), "CAS racers finished");
+                check(done.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "CAS racers finished");
             } finally {
                 pool.shutdownNow();
             }
@@ -9287,9 +9076,9 @@ public final class MinecraftAdapter21Test {
         try {
             MarrowBridge.setWorldLoadHook(WorldLoadAccel.createBridgeHook(sym, phases, diag, pw));
             check(pw.requestPrewarm(FakeWsp.class.getClassLoader()), "requestPrewarm schedules background pre-warm");
-            check(FakeWsp.lastLoadLatch.get().await(5L, TimeUnit.SECONDS), "pre-warm completed loadResources");
+            check(FakeWsp.lastLoadLatch.get().await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "pre-warm completed loadResources");
             // Wait briefly for whenComplete publication.
-            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HostSuite.HANG_SECONDS);
             while (System.nanoTime() < deadline && (!pw.hasSlot() || !FakeWsp.prewarmDone.get())) {
                 Thread.yield();
             }
@@ -9346,7 +9135,7 @@ public final class MinecraftAdapter21Test {
             FakeWsp.pendingGate.set(gate);
             FakeWsp.lastLoadLatch.set(new CountDownLatch(1));
             check(pw.requestPrewarm(FakeWsp.class.getClassLoader()), "re-warm after consumption succeeds");
-            check(FakeWsp.lastLoadLatch.get().await(5L, TimeUnit.SECONDS), "in-flight loadResources started");
+            check(FakeWsp.lastLoadLatch.get().await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "in-flight loadResources started");
             CompletableFuture<?> inflightFut = MarrowBridge.invokeWorldLoaderLoad(
                 matchCfg, FakeWsp.supplier("world-3"), FakeWsp.FACTORY, direct, direct
             );
@@ -9363,7 +9152,7 @@ public final class MinecraftAdapter21Test {
             FakeWsp.prewarmDone.set(false);
             FakeWsp.lastLoadLatch.set(new CountDownLatch(1));
             check(pw.requestPrewarm(FakeWsp.class.getClassLoader()), "re-warm for supplier-throw test");
-            check(FakeWsp.lastLoadLatch.get().await(5L, TimeUnit.SECONDS), "supplier-throw pre-warm loaded");
+            check(FakeWsp.lastLoadLatch.get().await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "supplier-throw pre-warm loaded");
             FakeWsp.Supplier throwingSup = new FakeWsp.Supplier() {
                 @Override
                 public FakeWsp.Out get(FakeWsp.Ctx ctx) {

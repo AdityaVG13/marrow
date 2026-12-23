@@ -52,7 +52,7 @@ public final class EventAndComponentTest {
     }
 
     public static void main(String[] args) {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         testWorldEventGateTripleFireAndDefId();
         testWorldEventGateDefIdUpgradeAndDedup();
         testWorldEventGateNonPlacementNoUpgrade();
@@ -3636,7 +3636,7 @@ public final class EventAndComponentTest {
                 shutdownCalls.incrementAndGet();
                 entered.countDown();
                 try {
-                    if (!release.await(5L, TimeUnit.SECONDS)) {
+                    if (!release.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                         threadAFail.set(new AssertionError(label + ": timed out waiting to release shutdown"));
                     }
                 } catch (InterruptedException e) {
@@ -3662,7 +3662,7 @@ public final class EventAndComponentTest {
         threadA.start();
 
         try {
-            check(entered.await(5L, TimeUnit.SECONDS), label + ": thread A entered native shutdown");
+            check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), label + ": thread A entered native shutdown");
             check(!jni.isBound(), label + ": bound cleared before native shutdown finishes");
             eq(jni.trackedAllocationCount(), 2, label + ": allocations retained while thread A shuts down");
 
@@ -3686,7 +3686,7 @@ public final class EventAndComponentTest {
                 }
             }, "jni-shutdown-b-" + label);
             threadB.start();
-            threadB.join(5_000L);
+            threadB.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!threadB.isAlive(), label + ": thread B returned without blocking on thread A");
             check(threadBFail.get() == null, label + ": thread B threw " + threadBFail.get());
             eq(shutdownCalls.get(), 1, label + ": native shutdown invoked once");
@@ -3699,7 +3699,7 @@ public final class EventAndComponentTest {
             release.countDown();
         }
 
-        threadA.join(5_000L);
+        threadA.join(HostSuite.HANG_SECONDS * 1_000L);
         check(!threadA.isAlive(), label + ": thread A exited");
         check(threadAFail.get() == null, label + ": thread A threw " + threadAFail.get());
         eq(jni.trackedAllocationCount(), 0, label + ": thread A cleared allocations after native shutdown");

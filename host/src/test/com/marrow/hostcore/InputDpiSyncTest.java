@@ -48,7 +48,7 @@ public final class InputDpiSyncTest {
 
     /** Runs all verification checks and exits with status 0 on success. */
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         testRetinaViewportAndMouse();
         testLwjgl2ViewportAndNoDoubleDivision();
         testAutoAndExplicitGuiScale();
@@ -2423,7 +2423,7 @@ public final class InputDpiSyncTest {
                 concurrentStopCalls.incrementAndGet();
                 enteredStop.countDown();
                 try {
-                    if (!releaseStop.await(5L, TimeUnit.SECONDS)) {
+                    if (!releaseStop.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                         hookErr.compareAndSet(null, new AssertionError("releaseStop timed out"));
                     }
                 } catch (InterruptedException e) {
@@ -2447,7 +2447,7 @@ public final class InputDpiSyncTest {
         threadA.setDaemon(true);
         threadA.start();
         try {
-            check(enteredStop.await(5L, TimeUnit.SECONDS), "threadA entered stopInstance");
+            check(enteredStop.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "threadA entered stopInstance");
             final AtomicReference<DispatchResult> resB = new AtomicReference<DispatchResult>();
             final AtomicReference<Throwable> errB = new AtomicReference<Throwable>();
             Thread threadB = new Thread(new Runnable() {
@@ -2462,14 +2462,14 @@ public final class InputDpiSyncTest {
             }, "sound-stop-b");
             threadB.setDaemon(true);
             threadB.start();
-            threadB.join(5_000L);
+            threadB.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!threadB.isAlive(), "concurrent STOP threadB coalesced without blocking");
             check(errB.get() == null, "threadB threw no error: " + errB.get());
             check(resB.get() == DispatchResult.DISPATCHED, "threadB STOP 103 coalesced as DISPATCHED");
             eq(concurrentStopCalls.get(), 1, "only threadA invoked stopInstance");
         } finally {
             releaseStop.countDown();
-            threadA.join(5_000L);
+            threadA.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStop = null;
         }
         check(!threadA.isAlive(), "threadA finished");
@@ -2686,7 +2686,7 @@ public final class InputDpiSyncTest {
 
     private static void awaitLatch(CountDownLatch latch, AtomicReference<Throwable> err, String label) {
         try {
-            if (!latch.await(5L, TimeUnit.SECONDS)) {
+            if (!latch.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                 err.compareAndSet(null, new AssertionError(label + " timed out"));
             }
         } catch (InterruptedException e) {
@@ -2740,7 +2740,7 @@ public final class InputDpiSyncTest {
         tStop2.setDaemon(true);
         try {
             tStop1.start();
-            check(stopAll1Entered.await(5L, TimeUnit.SECONDS), "overlap64 STOP 0 #1 entered backend");
+            check(stopAll1Entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "overlap64 STOP 0 #1 entered backend");
             eq(d1.getTrackedMinecraftVoiceCount(), 0, "overlap64 tracked cleared before stopAll");
             for (int i = 1; i <= cap; i++) {
                 check(d1.dispatch(mcPlay(anvilHash, (long) (2000 + i))) == DispatchResult.FAILED,
@@ -2748,11 +2748,11 @@ public final class InputDpiSyncTest {
             }
             eq(FakeMc21.played.size(), cap, "overlap64 rejected batch2 did not invoke playInstance");
             tStop2.start();
-            check(stopAll2Entered.await(5L, TimeUnit.SECONDS), "overlap64 STOP 0 #2 entered backend");
+            check(stopAll2Entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "overlap64 STOP 0 #2 entered backend");
         } finally {
             releaseStopAlls.countDown();
-            tStop1.join(5_000L);
-            tStop2.join(5_000L);
+            tStop1.join(HostSuite.HANG_SECONDS * 1_000L);
+            tStop2.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStopAll = null;
         }
         check(err1.get() == null, "overlap64 hook error: " + err1.get());
@@ -2803,7 +2803,7 @@ public final class InputDpiSyncTest {
         tp2.setDaemon(true);
         try {
             tp1.start();
-            check(p1Entered.await(5L, TimeUnit.SECONDS), "partial32 STOP 0 #1 entered backend");
+            check(p1Entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "partial32 STOP 0 #1 entered backend");
             for (int i = 1; i <= half; i++) {
                 check(d2.dispatch(mcPlay(anvilHash, (long) (5000 + i))) == DispatchResult.DISPATCHED,
                         "partial32 batch2 allowed up to remaining 32: " + i);
@@ -2812,13 +2812,13 @@ public final class InputDpiSyncTest {
             check(d2.dispatch(mcPlay(anvilHash, 5999L)) == DispatchResult.FAILED,
                     "partial32 33rd PLAY rejected at 32 tracked + 32 reserved");
             tp2.start();
-            check(p2Entered.await(5L, TimeUnit.SECONDS), "partial32 STOP 0 #2 entered backend");
+            check(p2Entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "partial32 STOP 0 #2 entered backend");
             check(d2.dispatch(mcPlay(anvilHash, 6000L)) == DispatchResult.FAILED,
                     "partial32 PLAY rejected at 64 reserved across two STOP 0 batches");
         } finally {
             pRelease.countDown();
-            tp1.join(5_000L);
-            tp2.join(5_000L);
+            tp1.join(HostSuite.HANG_SECONDS * 1_000L);
+            tp2.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStopAll = null;
         }
         check(err2.get() == null, "partial32 hook error: " + err2.get());
@@ -2853,12 +2853,12 @@ public final class InputDpiSyncTest {
         tRel.setDaemon(true);
         try {
             tRel.start();
-            check(relEntered.await(5L, TimeUnit.SECONDS), "release STOP 0 entered backend");
+            check(relEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "release STOP 0 entered backend");
             check(d3.dispatch(mcPlay(anvilHash, 7999L)) == DispatchResult.FAILED,
                     "release PLAY rejected while STOP 0 holds 64 reservations");
         } finally {
             relGo.countDown();
-            tRel.join(5_000L);
+            tRel.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStopAll = null;
         }
         check(err3.get() == null, "release hook error: " + err3.get());
@@ -2909,17 +2909,17 @@ public final class InputDpiSyncTest {
         tAll.setDaemon(true);
         try {
             tSingle.start();
-            check(singleEntered.await(5L, TimeUnit.SECONDS), "shared STOP 9001 entered backend");
+            check(singleEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "shared STOP 9001 entered backend");
             tAll.start();
-            check(allEntered.await(5L, TimeUnit.SECONDS), "shared STOP 0 entered backend");
+            check(allEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "shared STOP 0 entered backend");
             eq(d4.getTrackedMinecraftVoiceCount(), 0, "shared tracked cleared by STOP 0");
             check(d4.dispatch(mcPlay(anvilHash, 9999L)) == DispatchResult.FAILED,
                     "shared PLAY rejected while 1 single + 63 stopAll handles are reserved");
         } finally {
             allGo.countDown();
             singleGo.countDown();
-            tAll.join(5_000L);
-            tSingle.join(5_000L);
+            tAll.join(HostSuite.HANG_SECONDS * 1_000L);
+            tSingle.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStop = null;
             FakeMc21.onStopAll = null;
         }
@@ -2954,7 +2954,7 @@ public final class InputDpiSyncTest {
         tRepl.setDaemon(true);
         try {
             tRepl.start();
-            check(replEntered.await(5L, TimeUnit.SECONDS), "replCap STOP 10001 entered backend");
+            check(replEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "replCap STOP 10001 entered backend");
             check(d5.dispatch(mcPlay(anvilHash, 10001L)) == DispatchResult.DISPATCHED,
                     "replCap replacement PLAY 10001 v2 succeeds with spare reservation");
             for (int i = 2; i <= cap - 1; i++) {
@@ -2966,7 +2966,7 @@ public final class InputDpiSyncTest {
                     "replCap 64th PLAY rejected while displaced v1 holds reservation");
         } finally {
             replGo.countDown();
-            tRepl.join(5_000L);
+            tRepl.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStop = null;
         }
         check(err5.get() == null, "replCap hook error: " + err5.get());
@@ -2986,12 +2986,12 @@ public final class InputDpiSyncTest {
         tRetry.setDaemon(true);
         try {
             tRetry.start();
-            check(retryEntered.await(5L, TimeUnit.SECONDS), "retryInFlight entered backend");
+            check(retryEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "retryInFlight entered backend");
             check(d5.dispatch(mcPlay(anvilHash, 10064L)) == DispatchResult.FAILED,
                     "retryInFlight PLAY 10064 rejected while 63 tracked + 1 retrying failed handle");
         } finally {
             retryGo.countDown();
-            tRetry.join(5_000L);
+            tRetry.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStop = null;
         }
         check(err6.get() == null, "retryInFlight hook error: " + err6.get());
@@ -3016,14 +3016,14 @@ public final class InputDpiSyncTest {
         tFull.setDaemon(true);
         try {
             tFull.start();
-            check(fullEntered.await(5L, TimeUnit.SECONDS), "fullRepl STOP 10001 entered backend");
+            check(fullEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "fullRepl STOP 10001 entered backend");
             check(d5.dispatch(mcPlay(anvilHash, 10001L)) == DispatchResult.FAILED,
                     "fullRepl replacement rejected before displacement when 0 reservations remain");
             eq(d5.getTrackedMinecraftVoiceCount(), cap, "fullRepl tracked voice was not displaced");
             eq(FakeMc21.played.size(), playedBeforeFullRepl, "fullRepl rejected replacement did not play");
         } finally {
             fullGo.countDown();
-            tFull.join(5_000L);
+            tFull.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeMc21.onStop = null;
         }
         check(err7.get() == null, "fullRepl hook error: " + err7.get());

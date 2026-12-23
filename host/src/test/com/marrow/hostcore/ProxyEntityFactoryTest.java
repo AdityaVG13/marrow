@@ -857,7 +857,7 @@ public final class ProxyEntityFactoryTest {
             CyclicBarrier b = barrier;
             if (b != null) {
                 try {
-                    b.await(5L, TimeUnit.SECONDS);
+                    b.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (Exception e) {
                     throw new IllegalStateException("barrier wait failed in FakeBarrierPotion17", e);
                 }
@@ -1071,7 +1071,7 @@ public final class ProxyEntityFactoryTest {
     }
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         if (args != null && args.length == 1 && "--test-final-suppliers".equals(args[0])) {
             testFinalSuppliersReplacementInline();
             System.out.println("[ProxyEntityFactoryTest] PASS_FINAL_SUPPLIERS: " + passed + " checks");
@@ -2191,7 +2191,7 @@ public final class ProxyEntityFactoryTest {
                     try {
                         if (t1Entered.getCount() > 0L) {
                             t1Entered.countDown();
-                            if (!releaseT1.await(5L, TimeUnit.SECONDS)) {
+                            if (!releaseT1.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 throw new AssertionError("timed out waiting to release t1");
                             }
                         }
@@ -2230,13 +2230,13 @@ public final class ProxyEntityFactoryTest {
             t2.setDaemon(true);
             t1.start();
             try {
-                check(t1Entered.await(5L, TimeUnit.SECONDS), "t1 entered EntityType.Builder.build");
+                check(t1Entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "t1 entered EntityType.Builder.build");
                 check(!FakeSharedConstantsMutable.aU, "flag is false while t1 is inside build");
                 eq(0, ProxyEntityFactory.registeredEntities().length,
                         "STATE_LOCK reader stays unblocked while t1 holds data fixer guard lock");
                 t2.start();
-                check(t2Started.await(5L, TimeUnit.SECONDS), "t2 started");
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                check(t2Started.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "t2 started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HostSuite.HANG_SECONDS);
                 while (t2.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
                     Thread.yield();
                 }
@@ -2245,8 +2245,8 @@ public final class ProxyEntityFactoryTest {
             } finally {
                 releaseT1.countDown();
             }
-            t1.join(5000L);
-            t2.join(5000L);
+            t1.join(HostSuite.HANG_SECONDS * 1_000L);
+            t2.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!t1.isAlive() && !t2.isAlive(), "concurrent builder threads exited cleanly");
             if (workerErr.get() != null) {
                 throw new AssertionError("concurrent builder thread failed", workerErr.get());
@@ -2796,7 +2796,7 @@ public final class ProxyEntityFactoryTest {
                     System.setProperty(e.getKey(), e.getValue());
                 }
             }
-            deleteRecursive(tmpRoot);
+            HostSuite.tryDeleteTree(tmpRoot);
         }
     }
 
@@ -2830,7 +2830,7 @@ public final class ProxyEntityFactoryTest {
                     if (MarrowBridge.class.getName().equals(name)) {
                         entered1.countDown();
                         try {
-                            resume1.await(5L, TimeUnit.SECONDS);
+                            resume1.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             throw new RuntimeException(e);
@@ -2853,10 +2853,10 @@ public final class ProxyEntityFactoryTest {
                 }
             });
             t1.start();
-            check(entered1.await(5L, TimeUnit.SECONDS), "late DefaultAttributes callback reached bridge lookup");
+            check(entered1.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "late DefaultAttributes callback reached bridge lookup");
             MarrowBridge.setDefaultAttributesWrapper(sentinel);
             resume1.countDown();
-            t1.join(5000L);
+            t1.join(HostSuite.HANG_SECONDS * 1_000L);
             check(err1.get() == null, "late callback finished without throwing");
             check(out1.get() == null, "late callback skips patching after sentinel wrapper restored");
             check(MarrowBridge.defaultAttributesWrapper == sentinel,
@@ -2881,7 +2881,7 @@ public final class ProxyEntityFactoryTest {
                     if (MarrowBridge.class.getName().equals(name)) {
                         entered2.countDown();
                         try {
-                            resume2.await(5L, TimeUnit.SECONDS);
+                            resume2.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             throw new RuntimeException(e);
@@ -2907,10 +2907,10 @@ public final class ProxyEntityFactoryTest {
                 }
             });
             t2.start();
-            check(entered2.await(5L, TimeUnit.SECONDS), "second late callback reached bridge lookup");
+            check(entered2.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "second late callback reached bridge lookup");
             MarrowBridge.setDefaultAttributesWrapper(null);
             resume2.countDown();
-            t2.join(5000L);
+            t2.join(HostSuite.HANG_SECONDS * 1_000L);
             check(err2.get() == null, "second late callback finished without throwing");
             check(out2.get() == null, "late callback skips patching after wrapper cleared to null");
             check(MarrowBridge.defaultAttributesWrapper == null,
@@ -3377,7 +3377,7 @@ public final class ProxyEntityFactoryTest {
                 public void run() {
                     entered.countDown();
                     try {
-                        if (!resume.await(5L, TimeUnit.SECONDS)) {
+                        if (!resume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             raceErr.set(new AssertionError("timed out waiting for wrapper clear race"));
                         }
                     } catch (InterruptedException e) {
@@ -3404,12 +3404,12 @@ public final class ProxyEntityFactoryTest {
             }, "pef-wrapper-clear-race");
             worker.start();
             try {
-                check(entered.await(5L, TimeUnit.SECONDS), "race worker reached registry putEntry");
+                check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "race worker reached registry putEntry");
                 MarrowBridge.setDefaultAttributesWrapper(null);
             } finally {
                 resume.countDown();
             }
-            worker.join(5000L);
+            worker.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!worker.isAlive() && raceErr.get() == null, "race worker finished cleanly: " + raceErr.get());
             check(raceOut.get() != null && raceOut.get().length == 1,
@@ -3456,7 +3456,7 @@ public final class ProxyEntityFactoryTest {
                 public void run() {
                     defEntered.countDown();
                     try {
-                        if (!defResume.await(5L, TimeUnit.SECONDS)) {
+                        if (!defResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             defErr.set(new AssertionError("timed out waiting for deferred clear (8a)"));
                         }
                     } catch (InterruptedException e) {
@@ -3483,7 +3483,7 @@ public final class ProxyEntityFactoryTest {
             }, "pef-deferred-clear-8a");
             defWorker.start();
             try {
-                check(defEntered.await(5L, TimeUnit.SECONDS), "8a worker reached registry putEntry");
+                check(defEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8a worker reached registry putEntry");
                 ProxyEntityFactory.clearDefaultAttributesWrapper();
                 check(MarrowBridge.defaultAttributesWrapper != null,
                         "8a wrapper stays active while registration is in flight");
@@ -3518,7 +3518,7 @@ public final class ProxyEntityFactoryTest {
             } finally {
                 defResume.countDown();
             }
-            defWorker.join(5000L);
+            defWorker.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!defWorker.isAlive() && defErr.get() == null, "8a worker finished cleanly: " + defErr.get());
             check(MarrowBridge.defaultAttributesWrapper != null,
@@ -3565,7 +3565,7 @@ public final class ProxyEntityFactoryTest {
                 public void run() {
                     wrapEntered.countDown();
                     try {
-                        if (!wrapResume.await(5L, TimeUnit.SECONDS)) {
+                        if (!wrapResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             wrapErr.set(new AssertionError("timed out waiting for deferred clear (8b)"));
                         }
                     } catch (InterruptedException e) {
@@ -3593,7 +3593,7 @@ public final class ProxyEntityFactoryTest {
             wrapWorker.start();
             Class<?> wrapCls;
             try {
-                check(wrapEntered.await(5L, TimeUnit.SECONDS), "8b worker reached registry putEntry");
+                check(wrapEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8b worker reached registry putEntry");
                 ProxyEntityFactory.clearDefaultAttributesWrapper();
                 check(MarrowBridge.defaultAttributesWrapper != null,
                         "8b wrapper stays active while worker is in flight");
@@ -3603,7 +3603,7 @@ public final class ProxyEntityFactoryTest {
             } finally {
                 wrapResume.countDown();
             }
-            wrapWorker.join(5000L);
+            wrapWorker.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!wrapWorker.isAlive() && wrapErr.get() == null, "8b worker finished cleanly: " + wrapErr.get());
             check(MarrowBridge.defaultAttributesWrapper == null,
@@ -3638,7 +3638,7 @@ public final class ProxyEntityFactoryTest {
                     bothEntered.countDown();
                     CountDownLatch gate = (idx == 0) ? firstResume : secondResume;
                     try {
-                        if (!gate.await(5L, TimeUnit.SECONDS)) {
+                        if (!gate.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             twoErr.set(new AssertionError("timed out waiting for deferred clear (8c) idx=" + idx));
                         }
                     } catch (InterruptedException e) {
@@ -3684,7 +3684,7 @@ public final class ProxyEntityFactoryTest {
             w1.start();
             w2.start();
             try {
-                check(bothEntered.await(5L, TimeUnit.SECONDS), "8c both workers reached putEntry");
+                check(bothEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8c both workers reached putEntry");
                 final MarrowBridge.DefaultAttributesWrapper sentinel8c = new MarrowBridge.DefaultAttributesWrapper() {
                     @Override
                     public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
@@ -3695,12 +3695,12 @@ public final class ProxyEntityFactoryTest {
                 check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
                         "8c wrapper stays active while 2 workers are in flight");
                 firstResume.countDown();
-                check(firstExited.await(5L, TimeUnit.SECONDS), "8c first worker exited");
+                check(firstExited.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8c first worker exited");
                 check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
                         "8c wrapper stays active while 1 worker remains in flight");
                 secondResume.countDown();
-                w1.join(5000L);
-                w2.join(5000L);
+                w1.join(HostSuite.HANG_SECONDS * 1_000L);
+                w2.join(HostSuite.HANG_SECONDS * 1_000L);
                 check(!w1.isAlive() && !w2.isAlive() && twoErr.get() == null,
                         "8c both workers finished cleanly: " + twoErr.get());
                 check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
@@ -3890,7 +3890,7 @@ public final class ProxyEntityFactoryTest {
             FakeBuiltInRegistriesIdentity.reset(false);
             FakeBootstrapGate.reset();
             MarrowBridge.setDefaultAttributesWrapper(savedWrapper);
-            deleteRecursive(tmpRoot);
+            HostSuite.tryDeleteTree(tmpRoot);
         }
     }
 
@@ -4041,8 +4041,7 @@ public final class ProxyEntityFactoryTest {
                         MC_1_21_1, sym21, cl,
                         Collections.singletonList(new EffectDef(0, "pack_m:modern_only", 0x99L, 0, 0, 0x112233FF, 0, false, 10, 0)),
                         Collections.singletonMap(Long.valueOf(0x99L), Integer.valueOf(1050)));
-                Field fMap17 = MinecraftAdapter17.class.getDeclaredField("registeredEffectsByWireId");
-                fMap17.setAccessible(true);
+                Field fMap17 = HostSuite.privateField(MinecraftAdapter17.class, "registeredEffectsByWireId");
                 Map<Integer, Object> map17 = (Map<Integer, Object>) fMap17.get(ad17);
                 check(!map17.containsKey(Integer.valueOf(1050)),
                         "modern effect registration does not publish into active 1.7.10 adapter");
@@ -4068,8 +4067,7 @@ public final class ProxyEntityFactoryTest {
                         MC_1_21_1, sym21, cl, Collections.singletonList(effHigh), resolved);
                 Map<Integer, Object> rLo = ProxyEntityFactory.registerMobEffectsModern(
                         MC_1_21_1, sym21, cl, Collections.singletonList(effLow), resolved);
-                Field fMap21 = MinecraftAdapter21.class.getDeclaredField("registeredEffectsByWireId");
-                fMap21.setAccessible(true);
+                Field fMap21 = HostSuite.privateField(MinecraftAdapter21.class, "registeredEffectsByWireId");
                 Map<Integer, Object> map21 = (Map<Integer, Object>) fMap21.get(ad21);
                 check(map21.get(Integer.valueOf(1000)) == rLo.get(Integer.valueOf(1000)),
                         "1.21.1 adapter receives lower-hash wire ID 1000 on commit");
@@ -4095,8 +4093,7 @@ public final class ProxyEntityFactoryTest {
                         MC_26_1_2, sym26, cl, Collections.singletonList(effHigh), resolved);
                 Map<Integer, Object> rLo = ProxyEntityFactory.registerMobEffectsModern(
                         MC_26_1_2, sym26, cl, Collections.singletonList(effLow), resolved);
-                Field fMap26 = MinecraftAdapter26.class.getDeclaredField("registeredEffectsByWireId");
-                fMap26.setAccessible(true);
+                Field fMap26 = HostSuite.privateField(MinecraftAdapter26.class, "registeredEffectsByWireId");
                 Map<Integer, Object> map26 = (Map<Integer, Object>) fMap26.get(ad26);
                 check(map26.get(Integer.valueOf(1000)) == rLo.get(Integer.valueOf(1000)),
                         "26.1.2 adapter receives lower-hash wire ID 1000 on commit");
@@ -4110,7 +4107,7 @@ public final class ProxyEntityFactoryTest {
             ProxyEntityFactory.resetForTest();
             FakeSelfInsertingPotion17.reset();
             FakeBuiltInRegistries.reset();
-            deleteRecursive(tmpRoot);
+            HostSuite.tryDeleteTree(tmpRoot);
         }
     }
 
@@ -4161,8 +4158,8 @@ public final class ProxyEntityFactoryTest {
         try {
             t1.start();
             t2.start();
-            t1.join(10_000L);
-            t2.join(10_000L);
+            t1.join(HostSuite.HANG_SECONDS * 1_000L);
+            t2.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!t1.isAlive() && !t2.isAlive(), "concurrent potion registration threads completed without deadlock");
             check(err1.get() == null, "thread 1 threw no error: " + err1.get());
             check(err2.get() == null, "thread 2 threw no error: " + err2.get());
@@ -4247,25 +4244,6 @@ public final class ProxyEntityFactoryTest {
             }
         }
         return out;
-    }
-
-    private static void deleteRecursive(Path root) {
-        if (root == null || !Files.exists(root)) {
-            return;
-        }
-        try {
-            List<Path> paths = new ArrayList<Path>();
-            try (java.util.stream.Stream<Path> s = Files.walk(root)) {
-                for (Path p : (Iterable<Path>) s::iterator) {
-                    paths.add(p);
-                }
-            }
-            for (int i = paths.size() - 1; i >= 0; i--) {
-                Files.deleteIfExists(paths.get(i));
-            }
-        } catch (IOException ignored) {
-            System.err.println("[ProxyEntityFactoryTest] Failed deleting temp dir " + root + ": " + ignored);
-        }
     }
 
     private static int javaFeatureVersion() {

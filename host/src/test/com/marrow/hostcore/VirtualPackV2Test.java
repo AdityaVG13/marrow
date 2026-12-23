@@ -15,7 +15,6 @@ import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -32,7 +31,7 @@ public final class VirtualPackV2Test {
     private VirtualPackV2Test() {}
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         int feature = NativeBackend.javaFeatureVersion();
         String forced = System.getProperty(NativeBackend.BACKEND_PROPERTY, "").trim();
         NativeBackend backend = NativeBackend.create();
@@ -4337,19 +4336,6 @@ public final class VirtualPackV2Test {
         check(empty21.getResource(false, "minecraft", "models/builtin/entity.json") == null, "1.21.1 builtin/entity null");
     }
 
-    private static void deleteTree(Path root) throws IOException {
-        if (root == null || !Files.exists(root)) {
-            return;
-        }
-        List<Path> paths = new ArrayList<Path>();
-        try (java.util.stream.Stream<Path> s = Files.walk(root)) {
-            s.forEach(paths::add);
-        }
-        for (int i = paths.size() - 1; i >= 0; i--) {
-            Files.deleteIfExists(paths.get(i));
-        }
-    }
-
     private static void writeZipJar(Path jarPath, Map<String, byte[]> entries) throws IOException {
         try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(jarPath))) {
             for (Map.Entry<String, byte[]> e : entries.entrySet()) {
@@ -4779,7 +4765,7 @@ public final class VirtualPackV2Test {
             }
         } finally {
             Thread.currentThread().setContextClassLoader(prevTccl);
-            deleteTree(base);
+            HostSuite.deleteTree(base);
         }
     }
 

@@ -93,7 +93,7 @@ public final class VanillaJeiTransferBridgeTest {
     private VanillaJeiTransferBridgeTest() {}
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         run("menuClassificationAndLayouts", new TestBody() {
             @Override public void run() throws Exception { testMenuClassificationAndLayouts(); }
         });

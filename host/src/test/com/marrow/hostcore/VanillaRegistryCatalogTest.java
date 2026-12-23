@@ -35,7 +35,7 @@ public final class VanillaRegistryCatalogTest {
     // -------------------------------------------------------------------------
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         String javaVer = System.getProperty("java.version", "unknown");
         System.out.println("[VanillaRegistryCatalogTest] java=" + javaVer);
 

@@ -26,12 +26,9 @@ import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -80,7 +77,7 @@ public final class MinecraftAdapter26Test {
     private MinecraftAdapter26Test() {}
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         Path tmp = Files.createTempDirectory("marrow-ad26-test-");
         try {
             testPatchPlanInvariants();
@@ -109,7 +106,7 @@ public final class MinecraftAdapter26Test {
             testTrackF2PlacementFaceHudDeferAndInput26(tmp);
             testTrackV4TerrainMdiAndScreenFlags26(tmp);
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.deleteTree(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
             if (cur != null) {
                 cur.uninstall();
@@ -1083,9 +1080,8 @@ public final class MinecraftAdapter26Test {
         VesselSuite.getInstance().resetForTest();
         try {
             ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-            Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-            Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-            fPcl.setAccessible(true); fPbc.setAccessible(true);
+            Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+            Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
 
             String cReg = W8Reg26.class.getName().replace('.', '/');
             String cRegs = W8Regs26.class.getName().replace('.', '/');
@@ -1364,16 +1360,14 @@ public final class MinecraftAdapter26Test {
         ad.install();
         try {
             ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-            Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-            Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-            Field fPic = MinecraftAdapter26.class.getDeclaredField("proxyItemClass");
-            fPcl.setAccessible(true); fPbc.setAccessible(true); fPic.setAccessible(true);
+            Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+            Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
+            Field fPic = HostSuite.privateField(MinecraftAdapter26.class, "proxyItemClass");
             fPcl.set(ad, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
             fPbc.set(ad, W8ProxyBlk26.class);
             fPic.set(ad, W8ProxyItm26.class);
 
-            Field fDone = MinecraftAdapter26.class.getDeclaredField("registriesBootstrapped");
-            fDone.setAccessible(true);
+            Field fDone = HostSuite.privateField(MinecraftAdapter26.class, "registriesBootstrapped");
 
             // First call: m26b:flaky returns null from Identifier.tryParse -> MCNT_REG_ROW_FAIL, not sticky complete.
             ad.onRegisterContent(HostAbi.MC_26_1_2);
@@ -2239,17 +2233,14 @@ public final class MinecraftAdapter26Test {
                     "26 integrated rejects non-matching recipient 2 locally");
 
                 // Simulate partial install (installed=false while callbacks are registered): uninstall still cleans up!
-                Field fInst = MinecraftAdapter26.class.getDeclaredField("installed");
-                fInst.setAccessible(true);
+                Field fInst = HostSuite.privateField(MinecraftAdapter26.class, "installed");
                 fInst.setBoolean(adInt, false);
                 adInt.uninstall();
                 check(rtInt.jeiRecipeResolver() == null, "26 uninstall after partial install clears JEI resolver");
                 check(rtInt.netS2cSender() == null, "26 uninstall after partial install clears NetS2cSender");
                 check(MarrowBridge.dispatcher != adInt, "26 uninstall after partial install clears dispatcher");
-                Field fPr = ProxyBlockFactory.class.getDeclaredField("posResolver");
-                fPr.setAccessible(true);
-                Field fSc = ProxyBlockFactory.class.getDeclaredField("stackCodec");
-                fSc.setAccessible(true);
+                Field fPr = HostSuite.privateField(ProxyBlockFactory.class, "posResolver");
+                Field fSc = HostSuite.privateField(ProxyBlockFactory.class, "stackCodec");
                 check(fPr.get(null) == null && fSc.get(null) == null,
                     "26 uninstall clears ProxyBlockFactory.posResolver and stackCodec");
             } finally {
@@ -3279,13 +3270,13 @@ public final class MinecraftAdapter26Test {
             // CMD_BLOCK_BATCH (v2 16 B header + 2 * 16 B BlockEdit) to Overworld (dim=0), visualOnly flag=1.
             ByteBuffer bb = ByteBuffer.allocate(16 + 32).order(ByteOrder.LITTLE_ENDIAN);
             bb.putInt(0).putInt(2).putInt(1).putInt(0);
-            bb.putLong(WorldEventGate.packBlockPos(1, 2, 3)).putInt(7).putShort((short) 3).putShort((short) 0);
+            bb.putLong(WorldEventGate.packBlockPos(1, 2, 3)).putInt(7).putShort((short) 0x0203).putShort((short) 0);
             bb.putLong(WorldEventGate.packBlockPos(-4, 5, -6)).putInt(9).putShort((short) 6).putShort((short) 15);
             byte[] bbRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_BLOCK_BATCH, 0, bb.array(), 0, bb.capacity());
             check(rt.rings().serverCmd.tryPush(bbRec, 0, bbRec.length), "push CMD_BLOCK_BATCH");
             rt.drainServerCommands();
             check(resolvedBlocks.contains("-1:42:5:marrow:furnace"), "CMD_SET_BLOCK resolved dim=-1 meta=5");
-            check(resolvedBlocks.contains("0:7:3:null"), "CMD_BLOCK_BATCH[0] resolved dim=0 def=7 meta=3");
+            check(resolvedBlocks.contains("0:7:515:null"), "CMD_BLOCK_BATCH[0] resolved dim=0 def=7 16-bit meta");
             check(resolvedBlocks.contains("0:9:6:null"), "CMD_BLOCK_BATCH[1] resolved dim=0 def=9 meta=6");
             checkEq(1, ((Integer) getField(nether, "setBlockCalls")).intValue(), "Nether setBlock called once");
             checkEq(2, ((Integer) getField(ow, "setBlockCalls")).intValue(), "Overworld setBlock called twice");
@@ -3948,25 +3939,6 @@ public final class MinecraftAdapter26Test {
         return false;
     }
 
-    private static void deleteRecursive(Path root) throws IOException {
-        if (root == null || !Files.exists(root)) {
-            return;
-        }
-        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.deleteIfExists(file);
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
-                Files.deleteIfExists(dir);
-                return FileVisitResult.CONTINUE;
-            }
-        });
-    }
-
     private static void check(boolean cond, String msg) {
         if (cond) {
             passed++;
@@ -4437,9 +4409,8 @@ public final class MinecraftAdapter26Test {
             adReg.install();
             try {
                 ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-                Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-                Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-                fPcl.setAccessible(true); fPbc.setAccessible(true);
+                Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+                Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
                 fPcl.set(adReg, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
                 fPbc.set(adReg, V46ProxyBlk26.class);
                 adReg.onRegisterContent(HostAbi.MC_26_1_2);
@@ -4592,8 +4563,7 @@ public final class MinecraftAdapter26Test {
             V46Lvl26 lvl = new V46Lvl26();
             V46Liv26 liv = new V46Liv26(88);
             lvl.ents.add(liv);
-            Field fSrv = MinecraftAdapter26.class.getDeclaredField("serverInstance");
-            fSrv.setAccessible(true);
+            Field fSrv = HostSuite.privateField(MinecraftAdapter26.class, "serverInstance");
             fSrv.set(ad, new V46Srv26(lvl));
 
             ad.onCommandExec(new V46Css26(liv), "/ember status", HostAbi.MC_26_1_2);
@@ -4848,10 +4818,10 @@ public final class MinecraftAdapter26Test {
                 V60Lvl26 lvl = new V60Lvl26();
                 V46Liv26 liv = new V46Liv26(33);
                 lvl.ents.add(liv);
-                Field fMc = MinecraftAdapter26.class.getDeclaredField("minecraftInstance");
-                fMc.setAccessible(true); fMc.set(ad, mc);
-                Field fSrv = MinecraftAdapter26.class.getDeclaredField("serverInstance");
-                fSrv.setAccessible(true); fSrv.set(ad, new V60Srv26(lvl));
+                Field fMc = HostSuite.privateField(MinecraftAdapter26.class, "minecraftInstance");
+                fMc.set(ad, mc);
+                Field fSrv = HostSuite.privateField(MinecraftAdapter26.class, "serverInstance");
+                fSrv.set(ad, new V60Srv26(lvl));
                 ad.install();
                 try {
                     // 1. SkyRenderState.skyColor + FogData.color populate uniforms when enabled.
@@ -4886,8 +4856,8 @@ public final class MinecraftAdapter26Test {
 
                     // Reload replaces stale mappings (1001 gone when only cA mounted).
                     rt.mountClots(Collections.singletonList(cA));
-                    Field fBoot = MinecraftAdapter26.class.getDeclaredField("registriesBootstrapped");
-                    fBoot.setAccessible(true); fBoot.setBoolean(ad, false);
+                    Field fBoot = HostSuite.privateField(MinecraftAdapter26.class, "registriesBootstrapped");
+                    fBoot.setBoolean(ad, false);
                     MinecraftAdapter26.onRegisterContentHook();
                     ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16);
                     check(V60EffReg26.MOB_EFFECT.byKey.get("x:hi") == liv.added.get(2).holder.val, "v60-26: reload remaps 1000 -> x:hi");
@@ -5620,8 +5590,7 @@ public final class MinecraftAdapter26Test {
     }
 
     private static void testPortBusSerializerStopClearAndBroadcastDedup26(Path tmp) throws Exception {
-        Field fSer = MinecraftAdapter26.class.getDeclaredField("portBusStackSerializer");
-        fSer.setAccessible(true);
+        Field fSer = HostSuite.privateField(MinecraftAdapter26.class, "portBusStackSerializer");
 
         // 1. Missing getComponentsPatch handle -> META_ID_INVALID (not META_ID_EMPTY).
         HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("miss26"), HostAbi.MC_26_1_2, true, false, false);
@@ -5802,8 +5771,7 @@ public final class MinecraftAdapter26Test {
         try {
             LanPlayer26 localPl = new LanPlayer26(1);
             LanPlayer26 guestPl = new LanPlayer26(2);
-            Field fPlayers = MinecraftAdapter26.class.getDeclaredField("serverPlayers");
-            fPlayers.setAccessible(true);
+            Field fPlayers = HostSuite.privateField(MinecraftAdapter26.class, "serverPlayers");
             @SuppressWarnings("unchecked")
             Map<Long, Object> pmap = (Map<Long, Object>) fPlayers.get(adLan);
             pmap.put(Long.valueOf(1L), localPl);
@@ -5897,18 +5865,15 @@ public final class MinecraftAdapter26Test {
             final OpaqueItem26 swordItem = new OpaqueItem26();
             final long itemHash = ad.registerItem(itemId, swordItem);
 
-            Field fHostMap = MinecraftAdapter26.class.getDeclaredField("hostPatchByMetaId");
-            fHostMap.setAccessible(true);
+            Field fHostMap = HostSuite.privateField(MinecraftAdapter26.class, "hostPatchByMetaId");
             @SuppressWarnings("unchecked")
             Map<Integer, Object> hostPatchMap = (Map<Integer, Object>) fHostMap.get(ad);
 
-            Field fMetaMap = MinecraftAdapter26.class.getDeclaredField("metaIdByHostPatch");
-            fMetaMap.setAccessible(true);
+            Field fMetaMap = HostSuite.privateField(MinecraftAdapter26.class, "metaIdByHostPatch");
             @SuppressWarnings("unchecked")
             Map<Object, Integer> metaIdMap = (Map<Object, Integer>) fMetaMap.get(ad);
 
-            Field fSer = MinecraftAdapter26.class.getDeclaredField("portBusStackSerializer");
-            fSer.setAccessible(true);
+            Field fSer = HostSuite.privateField(MinecraftAdapter26.class, "portBusStackSerializer");
             @SuppressWarnings("unchecked")
             ComponentInternBridge.StackSerializer<Object> ser =
                 (ComponentInternBridge.StackSerializer<Object>) fSer.get(ad);
@@ -6273,10 +6238,8 @@ public final class MinecraftAdapter26Test {
 
             // 2. Patch cache: duplicate reverse-map removal + recycled ID + same-epoch stale eviction.
             ComponentInternBridge cb = rt.componentBridge();
-            Field fHost = MinecraftAdapter26.class.getDeclaredField("hostPatchByMetaId");
-            Field fMeta = MinecraftAdapter26.class.getDeclaredField("metaIdByHostPatch");
-            fHost.setAccessible(true);
-            fMeta.setAccessible(true);
+            Field fHost = HostSuite.privateField(MinecraftAdapter26.class, "hostPatchByMetaId");
+            Field fMeta = HostSuite.privateField(MinecraftAdapter26.class, "metaIdByHostPatch");
             Map<Integer, Object> hostMap = (Map<Integer, Object>) fHost.get(ad);
             Map<Object, Integer> metaMap = (Map<Object, Integer>) fMeta.get(ad);
             Method mCache = MinecraftAdapter26.class.getDeclaredMethod("cacheHostPatch", int.class, Object.class, long.class);
@@ -6390,10 +6353,8 @@ public final class MinecraftAdapter26Test {
         byte[] mvConst = SyntheticMvmap.encode(HostAbi.MC_26_1_2, cList.toArray(new String[0][]), baseFld, mConstList.toArray(new String[0][]));
 
         ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-        Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-        Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-        fPcl.setAccessible(true);
-        fPbc.setAccessible(true);
+        Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+        Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
 
         ProxyBlockFactory.resetRuntimeStateForTest();
         W8Reg26.reset();
@@ -6762,11 +6723,10 @@ public final class MinecraftAdapter26Test {
             checkEq(1L, mc.modelManagerCalls, "V4 26 Arm C invokes exportVesselMmdl2IfReady");
 
             // Live fog via lastFogColor + uniforms range + OPAQUE/TRANSLUCENT/TRIPWIRE/null + fail-open + shader bypass.
-            Field fHasFog = MinecraftAdapter26.class.getDeclaredField("hasLastFogColor");
-            Field fR = MinecraftAdapter26.class.getDeclaredField("lastFogR");
-            Field fG = MinecraftAdapter26.class.getDeclaredField("lastFogG");
-            Field fB = MinecraftAdapter26.class.getDeclaredField("lastFogB");
-            fHasFog.setAccessible(true); fR.setAccessible(true); fG.setAccessible(true); fB.setAccessible(true);
+            Field fHasFog = HostSuite.privateField(MinecraftAdapter26.class, "hasLastFogColor");
+            Field fR = HostSuite.privateField(MinecraftAdapter26.class, "lastFogR");
+            Field fG = HostSuite.privateField(MinecraftAdapter26.class, "lastFogG");
+            Field fB = HostSuite.privateField(MinecraftAdapter26.class, "lastFogB");
             fHasFog.setBoolean(ad, true); fR.setFloat(ad, 0.2f); fG.setFloat(ad, 0.4f); fB.setFloat(ad, 0.8f);
             ShaderGbufferBridge.ShaderFrameUniforms u = rt.shaderGbufferBridge().getUniforms();
             u.fogStart = 20.0f; u.fogEnd = 120.0f;

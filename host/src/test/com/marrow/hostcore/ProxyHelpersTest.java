@@ -98,7 +98,7 @@ public final class ProxyHelpersTest {
     }
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         testMsh2GoldenAndLookup();
         testMsh2Rotations36();
         testMsh2TamperAndValidation();
@@ -795,7 +795,7 @@ public final class ProxyHelpersTest {
             WorldIdMap17 loaded = WorldIdMap17.readFile(file);
             check(Arrays.equals(loaded.encode(), fresh.encode()), "disk round-trip exact");
         } finally {
-            deleteTree(tmpDir);
+            HostSuite.deleteTree(tmpDir);
         }
     }
 
@@ -980,7 +980,7 @@ public final class ProxyHelpersTest {
             check(writeFails(WorldIdMap17.decode(hex(GOLDEN_REMAP17_HEX)), folder), "a folder is not replaced");
             check(dir.toFile().list().length == 2, "a failed write leaves no temp file behind");
         } finally {
-            deleteTree(dir);
+            HostSuite.deleteTree(dir);
         }
     }
 
@@ -1041,7 +1041,7 @@ public final class ProxyHelpersTest {
                 check(!(id >= 2256 && id <= 2267), "expanded id avoids 2256..=2267: " + id);
             }
         } finally {
-            deleteTree(tmpDir);
+            HostSuite.deleteTree(tmpDir);
         }
 
         // bindBlock(defId, name, numericId, obj) and syncBlockNameId keep name table strictly synchronized.
@@ -1307,7 +1307,7 @@ public final class ProxyHelpersTest {
                     "oversized file size preserved");
             check(tmpDir.toFile().list().length == 1, "no temp file left after refused oversized overwrite");
         } finally {
-            deleteTree(tmpDir);
+            HostSuite.deleteTree(tmpDir);
         }
 
         if (Runtime.getRuntime().maxMemory() >= 256L * 1024L * 1024L) {
@@ -1316,16 +1316,4 @@ public final class ProxyHelpersTest {
         }
     }
 
-    private static void deleteTree(Path root) throws IOException {
-        if (!Files.exists(root)) {
-            return;
-        }
-        List<Path> paths = new ArrayList<Path>();
-        try (java.util.stream.Stream<Path> stream = Files.walk(root)) {
-            stream.forEach(paths::add);
-        }
-        for (int i = paths.size() - 1; i >= 0; i--) {
-            Files.deleteIfExists(paths.get(i));
-        }
-    }
 }

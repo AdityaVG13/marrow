@@ -103,7 +103,7 @@ public final class SymbolTableTest {
     }
 
     public static void main(String[] args) throws Throwable {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         Path mvmapDir = null;
         for (int i = 0; i < args.length; i++) {
             if ("--mvmap-dir".equals(args[i]) && i + 1 < args.length) {
@@ -575,7 +575,7 @@ public final class SymbolTableTest {
             Files.write(sampleFile, jarBytes);
             check(Arrays.equals(Blake3.hash(jarBytes), TransformCache.hashFile(sampleFile)), "hashFile matches Blake3.hash");
         } finally {
-            deleteTree(tmp);
+            HostSuite.deleteTree(tmp);
         }
     }
 
@@ -1087,7 +1087,7 @@ public final class SymbolTableTest {
             Files.write(realTarget, validTargetBytes);
             check(Arrays.equals(patched, cache.get("target", orig)), "valid entry still readable after tests");
         } finally {
-            deleteTree(tmp);
+            HostSuite.deleteTree(tmp);
         }
     }
 
@@ -1200,7 +1200,7 @@ public final class SymbolTableTest {
         }
         start.countDown();
         pool.shutdown();
-        check(pool.awaitTermination(10, TimeUnit.SECONDS), "concurrent test finished");
+        check(pool.awaitTermination(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "concurrent test finished");
         checkEq(0, errors.get(), "no concurrent exceptions");
         checkEq((long) threads * perThread, conc.totalRecorded(), "all concurrent writes counted");
         checkEq(256, conc.size(), "concurrent ring bounded at 256");
@@ -1376,7 +1376,7 @@ public final class SymbolTableTest {
             check(c121.put("net/minecraft/server/MinecraftServer", orig, "p121".getBytes(StandardCharsets.UTF_8)), "put 1.21.1");
             check(c26.get("net/minecraft/server/MinecraftServer", orig) == null, "26.1.2 mapping hash misses 1.21.1 cache");
         } finally {
-            deleteTree(tmp);
+            HostSuite.deleteTree(tmp);
         }
 
         System.out.println("[SymbolTableTest] verified real Blood MVMAPs: 1.7.10=" + raw17.length + "B (" + t17.entryCount()
@@ -1402,20 +1402,6 @@ public final class SymbolTableTest {
         try (DirectoryStream<Path> ds = Files.newDirectoryStream(dir, "*.tmp")) {
             check(!ds.iterator().hasNext(), "no leftover .tmp files in cache dir");
         }
-    }
-
-    private static void deleteTree(Path root) throws IOException {
-        if (!Files.exists(root)) {
-            return;
-        }
-        if (Files.isDirectory(root)) {
-            try (DirectoryStream<Path> ds = Files.newDirectoryStream(root)) {
-                for (Path p : ds) {
-                    deleteTree(p);
-                }
-            }
-        }
-        Files.deleteIfExists(root);
     }
 
     @FunctionalInterface

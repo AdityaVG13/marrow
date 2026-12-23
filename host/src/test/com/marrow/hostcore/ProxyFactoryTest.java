@@ -103,7 +103,7 @@ public final class ProxyFactoryTest {
     private ProxyFactoryTest() {}
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         Verifier24 verifier = Verifier24.create();
         try {
             testCanonicalClassfilesAndVerification(verifier);
@@ -2363,7 +2363,7 @@ public final class ProxyFactoryTest {
                     FakeSideLevel121Custom lvl = super.readLevel();
                     entered.countDown();
                     try {
-                        release.await(5L, TimeUnit.SECONDS);
+                        release.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
@@ -2384,12 +2384,12 @@ public final class ProxyFactoryTest {
             }, "proxy-item-sym-clear-" + i);
             worker.start();
             try {
-                check(entered.await(5L, TimeUnit.SECONDS), "worker entered readLevel before symbol clear");
+                check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered readLevel before symbol clear");
                 ProxyItemFactory.setSymbols(MC_1_21_1, null);
             } finally {
                 release.countDown();
             }
-            worker.join(5000L);
+            worker.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!worker.isAlive(), "worker thread finished after symbol clear");
             check(err[0] == null, "worker threw no error after symbol clear");
             check(res[0] == FakeInteractionResult.PASS, "client useOn returns PASS when symbols cleared mid-dispatch");
@@ -2424,7 +2424,7 @@ public final class ProxyFactoryTest {
                 FakeSideLevel121Custom lvl = super.readLevel();
                 swapEntered.countDown();
                 try {
-                    swapRelease.await(5L, TimeUnit.SECONDS);
+                    swapRelease.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
@@ -2445,12 +2445,12 @@ public final class ProxyFactoryTest {
         }, "proxy-item-sym-swap");
         swapWorker.start();
         try {
-            check(swapEntered.await(5L, TimeUnit.SECONDS), "worker entered readLevel before symbol swap");
+            check(swapEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered readLevel before symbol swap");
             ProxyItemFactory.setSymbols(MC_1_21_1, symAltSide);
         } finally {
             swapRelease.countDown();
         }
-        swapWorker.join(5000L);
+        swapWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(!swapWorker.isAlive(), "worker thread finished after symbol swap");
         check(swapErr[0] == null, "worker threw no error after symbol swap");
         check(swapRes[0] == FakeInteractionResult.PASS, "client useOn returns PASS when symbols swapped mid-dispatch");
@@ -2483,7 +2483,7 @@ public final class ProxyFactoryTest {
                 FakeLevel lvl = super.fetchWorld();
                 fbEntered.countDown();
                 try {
-                    fbRelease.await(5L, TimeUnit.SECONDS);
+                    fbRelease.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
@@ -2504,12 +2504,12 @@ public final class ProxyFactoryTest {
         }, "proxy-item-sym-fallback");
         fbWorker.start();
         try {
-            check(fbEntered.await(5L, TimeUnit.SECONDS), "worker entered fetchWorld before symbol clear");
+            check(fbEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered fetchWorld before symbol clear");
             ProxyItemFactory.setSymbols(MC_1_21_1, null);
         } finally {
             fbRelease.countDown();
         }
-        fbWorker.join(5000L);
+        fbWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(!fbWorker.isAlive(), "fallback worker finished");
         check(fbErr[0] == null, "fallback worker threw no error");
         check(fbRes[0] == FakeInteractionResult.PASS, "fallback context path skips client callbacks after clear");
@@ -8231,7 +8231,7 @@ public final class ProxyFactoryTest {
                     if (Math.abs(b[3] - 0.25) < 1e-6 && oldBlock0Builds.incrementAndGet() == 1) {
                         enteredOldBuild.countDown();
                         try {
-                            if (!allowOldBuildFinish.await(10L, TimeUnit.SECONDS)) {
+                            if (!allowOldBuildFinish.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 throw new AssertionError("timed out waiting to finish old shape build");
                             }
                         } catch (InterruptedException e) {
@@ -8257,7 +8257,7 @@ public final class ProxyFactoryTest {
                 }
             }, "shape-cache-reload-test");
             worker.start();
-            check(enteredOldBuild.await(10L, TimeUnit.SECONDS), "worker entered old shape build");
+            check(enteredOldBuild.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered old shape build");
 
             // Reload reader and resolve block 1 so the current cache epoch advances before worker finishes.
             ProxyBlockFactory.setShapeReader(newReader);
@@ -8266,7 +8266,7 @@ public final class ProxyFactoryTest {
             approx(0.5, blk1.boxes[0][3], "block 1 resolves on new epoch");
 
             allowOldBuildFinish.countDown();
-            worker.join(10000L);
+            worker.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!worker.isAlive(), "worker exited cleanly");
             check(workerErr.get() == null, "worker threw no error: " + workerErr.get());
             check(workerResult.get() != null, "worker returned old shape");
@@ -8290,7 +8290,7 @@ public final class ProxyFactoryTest {
                     if (Math.abs(b[3] - 0.75) < 1e-6) {
                         enteredBuilder.countDown();
                         try {
-                            allowBuilder.await(10L, TimeUnit.SECONDS);
+                            allowBuilder.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }
@@ -8309,14 +8309,14 @@ public final class ProxyFactoryTest {
                 }
             }, "shape-builder-reload-test");
             bWorker.start();
-            check(enteredBuilder.await(10L, TimeUnit.SECONDS), "builder worker paused");
+            check(enteredBuilder.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "builder worker paused");
             ProxyBlockFactory.setShapeBuilder(new ShapeBuilder() {
                 @Override public Object empty() { return "new-empty"; }
                 @Override public Object box(double[] b) { return "new-builder-shape"; }
                 @Override public Object union(Object a, Object b) { return a; }
             });
             allowBuilder.countDown();
-            bWorker.join(10000L);
+            bWorker.join(HostSuite.HANG_SECONDS * 1_000L);
             check(builderErr.get() == null, "builder worker threw no error: " + builderErr.get());
             eq("new-builder-shape",
                     String.valueOf(ProxyBlockFactory.resolveShape(null, 0, null, Msh2ShapeReader.COLLISION, MC_1_21_1)),
@@ -8607,7 +8607,7 @@ public final class ProxyFactoryTest {
                 if (assetHash == raceHash) {
                     enteredResolve.countDown();
                     try {
-                        allowResolve.await(10L, TimeUnit.SECONDS);
+                        allowResolve.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -8626,10 +8626,10 @@ public final class ProxyFactoryTest {
             }
         }, "sound-replace-race-test");
         rWorker.start();
-        check(enteredResolve.await(10L, TimeUnit.SECONDS), "resolver paused");
+        check(enteredResolve.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "resolver paused");
         disp.registerPcmAsset(raceHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, freshBytes));
         allowResolve.countDown();
-        rWorker.join(10000L);
+        rWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(resolveErr.get() == null, "resolver worker threw no error: " + resolveErr.get());
         int raceBuf = al.nextBufferId - 1;
         check(Arrays.equals(freshBytes, al.uploadedByBuffer.get(Integer.valueOf(raceBuf))),
@@ -9046,7 +9046,7 @@ public final class ProxyFactoryTest {
                 if (Arrays.equals("aaa".getBytes(StandardCharsets.UTF_8), encodedBytes)) {
                     enteredDecode.countDown();
                     try {
-                        releaseDecode.await(10L, TimeUnit.SECONDS);
+                        releaseDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -9065,10 +9065,10 @@ public final class ProxyFactoryTest {
             }
         }, "sound-rebind-race-test");
         rebindWorker.start();
-        check(enteredDecode.await(10L, TimeUnit.SECONDS), "rebind decoder paused");
+        check(enteredDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "rebind decoder paused");
         rebindDisp.registerSoundId(42L, "demo:sounds/missing.ogg");
         releaseDecode.countDown();
-        rebindWorker.join(10000L);
+        rebindWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(rebindErr.get() == null, "rebind worker threw no error: " + rebindErr.get());
         eqResult(SoundCommandQueue.DispatchResult.FAILED, rebindResult.get(),
                 "in-flight decode returns FAILED after rebinding to missing alias");
@@ -9095,7 +9095,7 @@ public final class ProxyFactoryTest {
                 nullDecodeCalls.incrementAndGet();
                 enteredNullDecode.countDown();
                 try {
-                    releaseNullDecode.await(10L, TimeUnit.SECONDS);
+                    releaseNullDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -9112,10 +9112,10 @@ public final class ProxyFactoryTest {
             }
         }, "sound-null-decode-race-test");
         nullWorker.start();
-        check(enteredNullDecode.await(10L, TimeUnit.SECONDS), "null decoder paused");
+        check(enteredNullDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "null decoder paused");
         nullDisp.registerPcmAsset(nullHashX, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, freshNullPcm));
         releaseNullDecode.countDown();
-        nullWorker.join(10000L);
+        nullWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(nullRaceErr.get() == null, "null decode race worker threw no error: " + nullRaceErr.get());
         eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, nullRaceResult.get(),
                 "stale null decode retries and plays newly registered PCM");

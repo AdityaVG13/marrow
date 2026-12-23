@@ -20,13 +20,9 @@ import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -39,7 +35,6 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.jar.JarEntry;
@@ -110,7 +105,7 @@ public final class MinecraftAdapter17Test {
     }
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         Path mvmapPath = resolvePathOpt(args, "--mvmap", "marrow.mvmap.1710", "MARROW_MVMAP_1710");
         if (mvmapPath == null) {
             Path dir = resolvePathOpt(args, "--mvmap-dir", "marrow.mvmap.dir", "MARROW_MVMAP_DIR");
@@ -146,10 +141,10 @@ public final class MinecraftAdapter17Test {
             if (mvmapPath != null && Files.isRegularFile(mvmapPath)) {
                 real17 = SymbolTable.parse(Files.readAllBytes(mvmapPath));
             } else {
-                Path repoRoot = findRepoRoot();
-                Path bloodExe = findBloodExecutable(repoRoot);
+                Path repoRoot = BloodMvmapDump.findRepoRoot();
+                Path bloodExe = BloodMvmapDump.findBloodExecutable(repoRoot);
                 if (repoRoot != null && bloodExe != null) {
-                    byte[] rawMvmap = dumpRealMvmapViaTempBlood(repoRoot, bloodExe);
+                    byte[] rawMvmap = BloodMvmapDump.dump("1.7.10", repoRoot, bloodExe);
                     real17 = SymbolTable.parse(rawMvmap);
                     System.out.println("[MinecraftAdapter17Test] dumped real 1.7.10.mvmap via temp Blood dumper: "
                         + rawMvmap.length + " B (temp dir deleted)");
@@ -203,7 +198,7 @@ public final class MinecraftAdapter17Test {
             System.out.println("[MinecraftAdapter17Test] ALL PASS (" + checks + " checks, java="
                 + System.getProperty("java.version") + ")");
         } finally {
-            deleteRecursive(tmpRoot);
+            HostSuite.deleteTree(tmpRoot);
         }
     }
 
@@ -2006,168 +2001,6 @@ public final class MinecraftAdapter17Test {
         return false;
     }
 
-    private static Path findRepoRoot() {
-        Path cur = Paths.get("").toAbsolutePath();
-        while (cur != null) {
-            if (Files.isRegularFile(cur.resolve("workspace.blood"))
-                && Files.isRegularFile(cur.resolve("packages").resolve("core").resolve("mappings").resolve("builtin.blood"))) {
-                return cur;
-            }
-            cur = cur.getParent();
-        }
-        return null;
-    }
-
-    private static Path findBloodExecutable(Path repoRoot) throws IOException {
-        String env = System.getenv("MARROW_BLOOD");
-        if (env != null && !env.trim().isEmpty()) {
-            Path p = Paths.get(env.trim());
-            if (Files.isRegularFile(p)) {
-                return p;
-            }
-        }
-        List<Path> roots = new ArrayList<Path>();
-        if (repoRoot != null) {
-            roots.add(repoRoot);
-            Path dotGit = repoRoot.resolve(".git");
-            if (Files.isRegularFile(dotGit)) {
-                String line = new String(Files.readAllBytes(dotGit), StandardCharsets.UTF_8).trim();
-                if (line.startsWith("gitdir:")) {
-                    Path gitDir = repoRoot.resolve(line.substring("gitdir:".length()).trim()).normalize();
-                    Path commonFile = gitDir.resolve("commondir");
-                    if (Files.isRegularFile(commonFile)) {
-                        String rel = new String(Files.readAllBytes(commonFile), StandardCharsets.UTF_8).trim();
-                        Path commonDir = gitDir.resolve(rel).normalize();
-                        if (commonDir.getParent() != null) {
-                            roots.add(commonDir.getParent());
-                        }
-                    }
-                }
-            }
-        }
-        for (int i = 0; i < roots.size(); i++) {
-            Path r = roots.get(i);
-            Path win = r.resolve(".toolchain").resolve("blood-win").resolve("bin").resolve("blood.exe");
-            if (Files.isRegularFile(win)) {
-                return win;
-            }
-            Path unix = r.resolve(".toolchain").resolve("blood").resolve("bin").resolve("blood");
-            if (Files.isRegularFile(unix)) {
-                return unix;
-            }
-            Path unixFlat = r.resolve(".toolchain").resolve("blood").resolve("blood");
-            if (Files.isRegularFile(unixFlat)) {
-                return unixFlat;
-            }
-        }
-        String pathEnv = System.getenv("PATH");
-        if (pathEnv != null) {
-            boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-            String name = isWin ? "blood.exe" : "blood";
-            for (String dir : pathEnv.split(File.pathSeparator)) {
-                if (dir.isEmpty()) {
-                    continue;
-                }
-                Path cand = Paths.get(dir).resolve(name);
-                if (Files.isRegularFile(cand)) {
-                    return cand;
-                }
-            }
-        }
-        return null;
-    }
-
-    private static byte[] dumpRealMvmapViaTempBlood(Path repoRoot, Path bloodExe) throws Exception {
-        Path tmp = Files.createTempDirectory("marrow-mc17-dump-");
-        try {
-            Path dbDir = tmp.resolve("db");
-            Path dumperDir = tmp.resolve("dumper");
-            Files.createDirectories(dbDir);
-            Files.createDirectories(dumperDir);
-            String[] pkgs = { "prim", "wire", "text", "mappings" };
-            for (int i = 0; i < pkgs.length; i++) {
-                copyTree(repoRoot.resolve("packages").resolve("core").resolve(pkgs[i]), tmp.resolve(pkgs[i]));
-            }
-            Files.write(tmp.resolve("workspace.blood"),
-                ("Workspace {\n    members: [\"prim\", \"wire\", \"text\", \"mappings\", \"dumper\"]\n}\n")
-                    .getBytes(StandardCharsets.UTF_8));
-            Files.write(dumperDir.resolve("package.blood"),
-                ("Package {\n    name: \"dumper\"\n    caps: [.Fs, .Stdio]\n"
-                    + "    deps: [\n        Dep { name: \"mappings\", caps: [] },\n    ]\n}\n")
-                    .getBytes(StandardCharsets.UTF_8));
-            Files.write(dumperDir.resolve("main.blood"),
-                ("namespace dumper\n\n"
-                    + "pub fn main() -> u8 {\n"
-                    + "    provide {\n"
-                    + "        std.sys.SystemFs,\n"
-                    + "        std.sys.SystemStdio,\n"
-                    + "    } {\n"
-                    + "        let data: Vec<u8> = mappings.builtin_mvmap_1_7_10()\n"
-                    + "        try {\n"
-                    + "            std.sys.Fs.write_atomic(\"1.7.10.mvmap\", data.view_of())?\n"
-                    + "            0u8\n"
-                    + "        } catch {\n"
-                    + "            std.sys.IoError { .. } => 1u8,\n"
-                    + "        }\n"
-                    + "    }\n"
-                    + "}\n").getBytes(StandardCharsets.UTF_8));
-
-            boolean isWin = System.getProperty("os.name", "").toLowerCase(Locale.ROOT).contains("win");
-            Path outBin = tmp.resolve(isWin ? "dumper.exe" : "dumper-bin");
-            runProcess(tmp, 120, bloodExe.toString(), "--db", dbDir.toString(),
-                "build", "dumper.main", "--dev", "-o", outBin.toString());
-            runProcess(tmp, 30, outBin.toString());
-            Path outMap = tmp.resolve("1.7.10.mvmap");
-            if (!Files.isRegularFile(outMap)) {
-                throw new IOException("Temp Blood dumper did not emit 1.7.10.mvmap");
-            }
-            return Files.readAllBytes(outMap);
-        } finally {
-            deleteRecursive(tmp);
-        }
-    }
-
-    private static void runProcess(Path workdir, int timeoutSec, String... cmd) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.directory(workdir.toFile());
-        pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (InputStream in = proc.getInputStream()) {
-            byte[] buf = new byte[4096];
-            int n;
-            while ((n = in.read(buf)) >= 0) {
-                out.write(buf, 0, n);
-            }
-        }
-        boolean finished = proc.waitFor(timeoutSec, TimeUnit.SECONDS);
-        if (!finished) {
-            proc.destroyForcibly();
-            throw new IOException("Process timed out (" + timeoutSec + "s): " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
-        }
-        if (proc.exitValue() != 0) {
-            throw new IOException("Process exited " + proc.exitValue() + ": " + Arrays.toString(cmd)
-                + "\n" + new String(out.toByteArray(), StandardCharsets.UTF_8));
-        }
-    }
-
-    private static void copyTree(final Path src, final Path dst) throws IOException {
-        Files.walkFileTree(src, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) throws IOException {
-                Files.createDirectories(dst.resolve(src.relativize(dir)));
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.copy(file, dst.resolve(src.relativize(file)), StandardCopyOption.REPLACE_EXISTING);
-                return FileVisitResult.CONTINUE;
-            }
-        });
-    }
-
     private static Path discoverPrismDir() {
         String env = System.getenv("MARROW_PRISM_DIR");
         if (env != null && !env.trim().isEmpty()) { return Paths.get(env.trim()); }
@@ -2456,7 +2289,7 @@ public final class MinecraftAdapter17Test {
                 }
             }, "v13-ad17-netty");
             t.start();
-            t.join(5000L);
+            t.join(HostSuite.HANG_SECONDS * 1_000L);
             check(offRes.get() == null, "1.7.10 off-thread transfer deferred");
             ad.onServerTick(new Object());
             check(wb.detected >= 2, "1.7.10 deferred transfer executed on server tick");
@@ -2742,7 +2575,7 @@ public final class MinecraftAdapter17Test {
                 }
             }, "v20-17-netty");
             netty.start();
-            netty.join(5000L);
+            netty.join(HostSuite.HANG_SECONDS * 1_000L);
             mutP.id = 44; // mutate before server tick
             adInt.onServerTick(srv2);
             byte[] s2cMut = rtInt.popNetS2c(VanillaJeiTransferBridge.RECIPE_TRANSFER_CHANNEL);
@@ -4154,8 +3987,7 @@ public final class MinecraftAdapter17Test {
             rt.init(0L);
             MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
             ad.bindClassLoader(TexBindBlock17.class.getClassLoader());
-            java.lang.reflect.Field fH = MinecraftAdapter17.class.getDeclaredField("h");
-            fH.setAccessible(true);
+            java.lang.reflect.Field fH = HostSuite.privateField(MinecraftAdapter17.class, "h");
             Object sh = fH.get(ad);
             Method mCfg = MinecraftAdapter17.class.getDeclaredMethod(
                 "configureProxyBlock",
@@ -4234,8 +4066,7 @@ public final class MinecraftAdapter17Test {
                 @Override public Object decodeStack(long itemHash, int count, int metaId, byte[] canonicalMcp1) { return null; }
             };
             VanillaPortBusBridge pb = new VanillaPortBusBridge(newSingleSlotOps17(new Object()), cb, ser, null);
-            java.lang.reflect.Field fPb = MinecraftAdapter17.class.getDeclaredField("portBusBridge");
-            fPb.setAccessible(true);
+            java.lang.reflect.Field fPb = HostSuite.privateField(MinecraftAdapter17.class, "portBusBridge");
             fPb.set(ad, pb);
 
             V20Server17 srvA = new V20Server17(saves.toFile());
@@ -4503,8 +4334,7 @@ public final class MinecraftAdapter17Test {
 
             // 2. HOOK_INPUT OUT_CANCEL_EVENT keeps Marrow screen open on direct Escape press.
             PauseScreen17 fakeCursor = new PauseScreen17(false);
-            java.lang.reflect.Field fCursor = MinecraftAdapter17.class.getDeclaredField("cursorScreen");
-            fCursor.setAccessible(true);
+            java.lang.reflect.Field fCursor = HostSuite.privateField(MinecraftAdapter17.class, "cursorScreen");
             fCursor.set(ad, fakeCursor);
 
             ad.onOpenScreen(0, 5, 0, 0L, true);
@@ -4675,15 +4505,4 @@ public final class MinecraftAdapter17Test {
         }
     }
 
-    private static void deleteRecursive(Path root) throws IOException {
-        if (!Files.exists(root)) { return; }
-        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
-            @Override public FileVisitResult visitFile(Path f, BasicFileAttributes a) throws IOException {
-                Files.deleteIfExists(f); return FileVisitResult.CONTINUE;
-            }
-            @Override public FileVisitResult postVisitDirectory(Path d, IOException e) throws IOException {
-                Files.deleteIfExists(d); return FileVisitResult.CONTINUE;
-            }
-        });
-    }
 }

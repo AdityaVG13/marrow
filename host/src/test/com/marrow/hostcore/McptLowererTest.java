@@ -83,7 +83,7 @@ public final class McptLowererTest {
 
     /** Runs the full {@link McptLowerer} test suite and exits non-zero on failure. */
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         verifier25 = Verifier25.create();
         testHeadVetoAndTailHooks();
         testReplaceFieldTable();
@@ -4203,8 +4203,7 @@ public final class McptLowererTest {
             TestVesselRuntime.reset();
             final Class<?> c4 = Class.forName("fake.Df121", true, isolatedBundleLoader(b1));
             final Method getA4 = c4.getMethod("a");
-            Field dfuLockField = VesselRuntime.class.getDeclaredField("DFU_LOCK");
-            dfuLockField.setAccessible(true);
+            Field dfuLockField = HostSuite.privateField(VesselRuntime.class, "DFU_LOCK");
             Object dfuLock = dfuLockField.get(null);
             final CountDownLatch waiterStarted = new CountDownLatch(1);
             final AtomicReference<Object> waiterFixer = new AtomicReference<Object>();
@@ -4223,12 +4222,12 @@ public final class McptLowererTest {
             Object mainFixer;
             synchronized (dfuLock) {
                 waiter.start();
-                check(waiterStarted.await(10L, TimeUnit.SECONDS), "1.21.1 DFU waiter started");
+                check(waiterStarted.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "1.21.1 DFU waiter started");
                 awaitThreadBlocked(waiter, "1.21.1 DFU waiter");
                 mainFixer = getA4.invoke(null);
                 VesselRuntime.resetLazyDataFixerForTest();
             }
-            waiter.join(10000L);
+            waiter.join(HostSuite.HANG_SECONDS * 1_000L);
             check(waiterErr.get() == null, "1.21.1 DFU waiter zero errors");
             check(mainFixer != null && waiterFixer.get() == mainFixer,
                 "1.21.1 DFU waiter reuses stored singleton across reset");
@@ -4611,7 +4610,7 @@ public final class McptLowererTest {
                 TestVesselRuntime.getTypeHook = null;
                 pausedAfterGetfield.countDown();
                 try {
-                    resumeGetType.await(10L, TimeUnit.SECONDS);
+                    resumeGetType.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
@@ -4629,11 +4628,11 @@ public final class McptLowererTest {
                 }
             }, "mcpt-renderer-reload-race");
             staleThread.start();
-            check(pausedAfterGetfield.await(10L, TimeUnit.SECONDS), "stale lookup paused after getfield renderers");
+            check(pausedAfterGetfield.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "stale lookup paused after getfield renderers");
             dispMapField.set(rBerd, newMap);
             VesselRuntime.bumpRendererEpoch();
             resumeGetType.countDown();
-            staleThread.join(10000L);
+            staleThread.join(HostSuite.HANG_SECONDS * 1_000L);
             check(staleErr.get() == null, "stale lookup zero errors");
             check(staleResult.get() == oldR, "stale lookup saw its pre-reload oldMap entry");
             check(rGet.invoke(rBerd, rBe) == newR, "post-reload lookup sees newR, not stale oldR");
@@ -5211,26 +5210,6 @@ public final class McptLowererTest {
         return cb.toBytes();
     }
 
-    private static void deleteTree(Path dir) throws IOException {
-        if (dir == null || !Files.exists(dir)) {
-            return;
-        }
-        Files.walkFileTree(dir, new java.nio.file.SimpleFileVisitor<Path>() {
-            @Override
-            public java.nio.file.FileVisitResult visitFile(
-                    Path file, java.nio.file.attribute.BasicFileAttributes attrs) throws IOException {
-                Files.deleteIfExists(file);
-                return java.nio.file.FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public java.nio.file.FileVisitResult postVisitDirectory(Path d, IOException exc) throws IOException {
-                Files.deleteIfExists(d);
-                return java.nio.file.FileVisitResult.CONTINUE;
-            }
-        });
-    }
-
     private static void testRendererVerdictSnapshotAndLoaderIdentity() throws Exception {
         final String vesselRt = "com/marrow/bridge/VesselRuntime";
         final String obfBet = "fake/BET";
@@ -5398,7 +5377,7 @@ public final class McptLowererTest {
                 @Override
                 public void run() {
                     try {
-                        check(dispatcherMissed.await(10L, TimeUnit.SECONDS), "dispatcher reached miss latch");
+                        check(dispatcherMissed.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "dispatcher reached miss latch");
                         byte[] out = low.transform(clRace, obfBet, betRaw);
                         check(out != null, "concurrent worker patched valid BET");
                         check(low.isRendererTypeVerified(clRace, obfBet), "concurrent worker verified BET");
@@ -5415,8 +5394,8 @@ public final class McptLowererTest {
             check(snapUnverified.isEmpty(), "cold snapshot is empty before BET verification");
             check(cache.get(unverifiedKey, berdRaw) == null, "cold cache miss on unverified key");
             dispatcherMissed.countDown();
-            check(typeVerified.await(10L, TimeUnit.SECONDS), "worker finished BET verification");
-            verifier.join(10000L);
+            check(typeVerified.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker finished BET verification");
+            verifier.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!verifier.isAlive() && workerErr.get() == null, "verifier thread completed cleanly");
             check(low.transform(clRace, snapUnverified, obfBerd, berdRaw) == null,
                 "unverified snapshot skips inline emission after concurrent BET verification");
@@ -5459,7 +5438,7 @@ public final class McptLowererTest {
                 @Override
                 public void run() {
                     try {
-                        check(hookMissed.await(10L, TimeUnit.SECONDS), "hook dispatcher reached miss latch");
+                        check(hookMissed.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "hook dispatcher reached miss latch");
                         check(lowHook.transform(clHook, obfBet, betRaw) != null, "hook worker patched BET");
                     } catch (Throwable t) {
                         hookErr.compareAndSet(null, t);
@@ -5473,8 +5452,8 @@ public final class McptLowererTest {
             String hookUnverifiedKey = lowHook.cacheKeyForSnapshot(hookSnap, obfBerd, false);
             check(cache.get(hookUnverifiedKey, berdHookRaw) == null, "cold miss for hook+inline BERD");
             hookMissed.countDown();
-            check(hookVerified.await(10L, TimeUnit.SECONDS), "hook worker verified BET");
-            hookVerifier.join(10000L);
+            check(hookVerified.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "hook worker verified BET");
+            hookVerifier.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!hookVerifier.isAlive() && hookErr.get() == null, "hook verifier completed cleanly");
             byte[] hookOnlyBytes = lowHook.transform(clHook, hookSnap, obfBerd, berdHookRaw);
             check(hookOnlyBytes != null, "hook+inline BERD emits non-inline hook even when unverified");
@@ -5534,7 +5513,7 @@ public final class McptLowererTest {
                 @Override
                 public void run() {
                     try {
-                        check(planLowered.await(10L, TimeUnit.SECONDS), "plan lowered latch");
+                        check(planLowered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "plan lowered latch");
                         check(lowHook.transform(clPlan, obfBet, betRaw) != null, "plan worker patched BET");
                     } catch (Throwable t) {
                         planErr.compareAndSet(null, t);
@@ -5547,8 +5526,8 @@ public final class McptLowererTest {
             ClassPlan planBefore = lowHook.lower(clPlan, obfBerd, berdHookRaw);
             check(planBefore.rendererVerdictSnapshot().isEmpty(), "lowered plan froze empty snapshot");
             planLowered.countDown();
-            check(planTypeVerified.await(10L, TimeUnit.SECONDS), "plan worker verified BET");
-            planVerifier.join(10000L);
+            check(planTypeVerified.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "plan worker verified BET");
+            planVerifier.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!planVerifier.isAlive() && planErr.get() == null, "plan verifier completed cleanly");
             byte[] applied1 = planBefore.apply(berdHookRaw);
             byte[] applied2 = planBefore.apply(berdHookRaw);
@@ -5591,7 +5570,7 @@ public final class McptLowererTest {
                         @Override
                         public void run() {
                             try {
-                                start.await(10L, TimeUnit.SECONDS);
+                                start.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                                 RendererVerdictSnapshot s = lowHook.snapshotRendererVerdicts(clRound, obfBerd);
                                 String k = lowHook.cacheKeyForSnapshot(s, obfBerd, false);
                                 byte[] b = lowHook.transform(clRound, s, obfBerd, berdHookRaw);
@@ -5612,7 +5591,7 @@ public final class McptLowererTest {
                     @Override
                     public void run() {
                         try {
-                            start.await(10L, TimeUnit.SECONDS);
+                            start.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                             lowHook.transform(clRound, obfBet, betRaw);
                         } catch (Throwable t) {
                             roundErr.compareAndSet(null, t);
@@ -5623,13 +5602,13 @@ public final class McptLowererTest {
                     threads[i].start();
                 }
                 for (int i = 0; i < threads.length; i++) {
-                    threads[i].join(10000L);
+                    threads[i].join(HostSuite.HANG_SECONDS * 1_000L);
                     check(!threads[i].isAlive(), "race thread finished");
                 }
                 check(roundErr.get() == null, "race round " + round + " had zero key/bytecode mismatches");
             }
         } finally {
-            deleteTree(cacheDir);
+            HostSuite.deleteTree(cacheDir);
         }
     }
 
@@ -5937,7 +5916,7 @@ public final class McptLowererTest {
     }
 
     private static void awaitThreadBlocked(Thread t, String label) {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10L);
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HostSuite.HANG_SECONDS);
         while (t.getState() != Thread.State.BLOCKED) {
             if (System.nanoTime() > deadline) {
                 throw new AssertionError("FAIL: " + label + " timed out waiting for BLOCKED (state=" + t.getState() + ")");

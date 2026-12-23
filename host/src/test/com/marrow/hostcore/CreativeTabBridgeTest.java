@@ -12,6 +12,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -28,12 +29,12 @@ public final class CreativeTabBridgeTest {
 
     /** Runs all CreativeTabBridge tests and exits cleanly on success. */
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         testRepeatRefreshAfterMarkConnectionSyncedAndForceRefresh();
         testReconnectWithExistingAndNewItemIncludesBothInSearch();
         testGeneratorPropagatesWrappedVirtualMachineError();
         testEmptyAndNullInputs();
-        testKeybindGlfwToLwjgl2();
+        testLwjgl2AndGlfwKeyCodesNameTheSameKey();
         testKeybindRegister1211AndCap();
         testKeybindRegister2612();
         testKeybindRegister1710();
@@ -377,8 +378,7 @@ public final class CreativeTabBridgeTest {
                 HostAbi.MC_1_21_1, syms, Arrays.<Object>asList(wrench, hammer), diag, cl);
             checkEq(2, added, "generator test populated 2 tool items");
 
-            Field genField = FakeTab.class.getDeclaredField("generator");
-            genField.setAccessible(true);
+            Field genField = HostSuite.privateField(FakeTab.class, "generator");
             FakeGenerator wrapped = (FakeGenerator) genField.get(tabTools);
             check(Proxy.isProxyClass(wrapped.getClass()), "tab generator wrapped in proxy");
 
@@ -556,52 +556,44 @@ public final class CreativeTabBridgeTest {
     // HostKeybindBridge tests
     // -----------------------------------------------------------------------
 
-    private static void testKeybindGlfwToLwjgl2() {
-        checkEq(0x1E, HostKeybindBridge.glfwToLwjgl2Key(65), "A -> 0x1E");
-        checkEq(0x22, HostKeybindBridge.glfwToLwjgl2Key(71), "G -> 0x22");
-        checkEq(0x2F, HostKeybindBridge.glfwToLwjgl2Key(86), "V -> 0x2F");
-        checkEq(0x25, HostKeybindBridge.glfwToLwjgl2Key(75), "K -> 0x25");
-        checkEq(0x2C, HostKeybindBridge.glfwToLwjgl2Key(90), "Z -> 0x2C");
-        checkEq(0x0B, HostKeybindBridge.glfwToLwjgl2Key(48), "0 -> 0x0B");
-        checkEq(0x02, HostKeybindBridge.glfwToLwjgl2Key(49), "1 -> 0x02");
-        checkEq(0x0A, HostKeybindBridge.glfwToLwjgl2Key(57), "9 -> 0x0A");
-        checkEq(0x3B, HostKeybindBridge.glfwToLwjgl2Key(290), "F1 -> 0x3B");
-        checkEq(0x41, HostKeybindBridge.glfwToLwjgl2Key(296), "F7 -> 0x41");
-        checkEq(0x43, HostKeybindBridge.glfwToLwjgl2Key(298), "F9 -> 0x43");
-        checkEq(0x58, HostKeybindBridge.glfwToLwjgl2Key(301), "F12 -> 0x58");
-        checkEq(0x0F, HostKeybindBridge.glfwToLwjgl2Key(258), "Tab -> 0x0F");
-        checkEq(0x1C, HostKeybindBridge.glfwToLwjgl2Key(257), "Enter -> 0x1C");
-        checkEq(0x01, HostKeybindBridge.glfwToLwjgl2Key(256), "Escape -> 0x01");
-        checkEq(0x39, HostKeybindBridge.glfwToLwjgl2Key(32), "Space -> 0x39");
-        checkEq(0x0E, HostKeybindBridge.glfwToLwjgl2Key(259), "Backspace -> 0x0E");
-        checkEq(0x2B, HostKeybindBridge.glfwToLwjgl2Key(92), "Backslash -> 0x2B");
-        checkEq(0xCB, HostKeybindBridge.glfwToLwjgl2Key(263), "Left -> 0xCB");
-        checkEq(0xCD, HostKeybindBridge.glfwToLwjgl2Key(262), "Right -> 0xCD");
-        checkEq(0xC8, HostKeybindBridge.glfwToLwjgl2Key(265), "Up -> 0xC8");
-        checkEq(0xD0, HostKeybindBridge.glfwToLwjgl2Key(264), "Down -> 0xD0");
-        checkEq(0x2A, HostKeybindBridge.glfwToLwjgl2Key(340), "LShift -> 0x2A");
-        checkEq(0x36, HostKeybindBridge.glfwToLwjgl2Key(344), "RShift -> 0x36");
-        checkEq(0x1D, HostKeybindBridge.glfwToLwjgl2Key(341), "LCtrl -> 0x1D");
-        checkEq(0x9D, HostKeybindBridge.glfwToLwjgl2Key(345), "RCtrl -> 0x9D");
-        checkEq(0x38, HostKeybindBridge.glfwToLwjgl2Key(342), "LAlt -> 0x38");
-        checkEq(0xB8, HostKeybindBridge.glfwToLwjgl2Key(346), "RAlt -> 0xB8");
-        checkEq(0xC9, HostKeybindBridge.glfwToLwjgl2Key(266), "PageUp -> 0xC9");
-        checkEq(0xD1, HostKeybindBridge.glfwToLwjgl2Key(267), "PageDown -> 0xD1");
-        checkEq(0xC7, HostKeybindBridge.glfwToLwjgl2Key(268), "Home -> 0xC7");
-        checkEq(0xCF, HostKeybindBridge.glfwToLwjgl2Key(269), "End -> 0xCF");
-        checkEq(0xD3, HostKeybindBridge.glfwToLwjgl2Key(261), "Delete -> 0xD3");
-
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(0), "0 -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(-1), "negative -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(2), "mouse code 2 -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(349), "unmapped 349 -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(9999), "out-of-range -> KEY_NONE");
-
-        checkEq(65, HostKeybindBridge.lwjgl2ToGlfwKey(0x1E), "LWJGL2 A -> GLFW 65");
-        checkEq(301, HostKeybindBridge.lwjgl2ToGlfwKey(0x58), "LWJGL2 F12 -> GLFW 301");
-        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(0), "LWJGL2 0 -> GLFW 0");
-        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(-100), "LWJGL2 mouse -100 -> GLFW 0");
-        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(999), "LWJGL2 out-of-range -> GLFW 0");
+    // LWJGL 2 numbers keys by their place on the keyboard, GLFW by their character, so whole rows can be compared.
+    private static void testLwjgl2AndGlfwKeyCodesNameTheSameKey() {
+        Map<Integer, Integer> glfwByLwjgl2 = new HashMap<Integer, Integer>();
+        String[] rows = { "1234567890-=", "QWERTYUIOP[]", "ASDFGHJKL;'`", "\\ZXCVBNM,./", " " };
+        int[] firstLwjgl2Code = { 0x02, 0x10, 0x1E, 0x2B, 0x39 };
+        for (int row = 0; row < rows.length; row++) {
+            for (int i = 0; i < rows[row].length(); i++) {
+                glfwByLwjgl2.put(firstLwjgl2Code[row] + i, (int) rows[row].charAt(i));
+            }
+        }
+        for (int f = 1; f <= 12; f++) {
+            glfwByLwjgl2.put(f <= 10 ? 0x3A + f : 0x4C + f, 289 + f);
+        }
+        int[][] others = {
+            { 0x01, 256 }, { 0x1C, 257 }, { 0x0F, 258 }, { 0x0E, 259 }, // Escape, Enter, Tab, Backspace
+            { 0xD2, 260 }, { 0xD3, 261 }, { 0xCD, 262 }, { 0xCB, 263 }, // Insert, Delete, Right, Left
+            { 0xD0, 264 }, { 0xC8, 265 }, { 0xC9, 266 }, { 0xD1, 267 }, // Down, Up, Page Up, Page Down
+            { 0xC7, 268 }, { 0xCF, 269 }, { 0x3A, 280 }, { 0x9C, 335 }, // Home, End, Caps Lock, keypad Enter
+            { 0x2A, 340 }, { 0x1D, 341 }, { 0x38, 342 }, { 0xDB, 343 }, // left Shift, Control, Alt, Super
+            { 0x36, 344 }, { 0x9D, 345 }, { 0xB8, 346 }, { 0xDC, 347 }, // right Shift, Control, Alt, Super
+        };
+        for (int[] key : others) {
+            glfwByLwjgl2.put(key[0], key[1]);
+        }
+        for (Map.Entry<Integer, Integer> key : glfwByLwjgl2.entrySet()) {
+            int lwjgl2 = key.getKey().intValue();
+            int glfw = key.getValue().intValue();
+            checkEq(glfw, HostKeybindBridge.lwjgl2ToGlfwKey(lwjgl2), "keybinds: LWJGL 2 code " + lwjgl2);
+            checkEq(lwjgl2, HostKeybindBridge.glfwToLwjgl2Key(glfw), "keybinds: GLFW code " + glfw);
+            checkEq(glfw, MinecraftAdapter17.lwjgl2ToGlfw(lwjgl2), "1.7.10 input: LWJGL 2 code " + lwjgl2);
+        }
+        for (int code : new int[] { Integer.MIN_VALUE, -100, -1, 0, 2, 9_999, Integer.MAX_VALUE }) {
+            checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(code), "no key for GLFW code " + code);
+            if (code != 2) {
+                checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(code), "no key for LWJGL 2 code " + code);
+                checkEq(0, MinecraftAdapter17.lwjgl2ToGlfw(code), "no 1.7.10 key for LWJGL 2 code " + code);
+            }
+        }
     }
 
     private static SymbolTable buildKeybindSyms21(boolean includeSortOrder, boolean includeInputType) throws IOException {

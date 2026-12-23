@@ -1020,7 +1020,7 @@ public final class HostWorldActionsTest {
     // =========================================================================
 
     public static void main(String[] args) throws Exception {
-        SuiteLog.holdBackHostMessages();
+        HostSuite.holdBackHostMessages();
         testResourceKeyAndVelocityCodecs();
         testDropItemsInvalidPayloads();
         testDropItemsMultiStackAndVersions();
@@ -2812,7 +2812,7 @@ public final class HostWorldActionsTest {
         ready.await();
         start.countDown();
         for (Thread w : workers) {
-            w.join(10_000L);
+            w.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!w.isAlive(), "concurrent worker exited cleanly: " + w.getName());
         }
         checkEq(0, otherConc.get(), "no unexpected concurrent result");
@@ -3516,7 +3516,7 @@ public final class HostWorldActionsTest {
                     if (pausedOnce.compareAndSet(false, true)) {
                         entered.countDown();
                         try {
-                            if (!resume.await(5L, TimeUnit.SECONDS)) {
+                            if (!resume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out waiting to resume full flush"));
                             }
                         } catch (InterruptedException e) {
@@ -3543,7 +3543,7 @@ public final class HostWorldActionsTest {
             }, "hwa-cf-full-flush");
             flushThread.start();
             try {
-                check(entered.await(5L, TimeUnit.SECONDS), "full flush entered levelFor");
+                check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "full flush entered levelFor");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(1, 0, 0, false)),
                         "overwrite first in-flight key accepted at cap");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(1, 2048, 0, false)),
@@ -3562,7 +3562,7 @@ public final class HostWorldActionsTest {
             } finally {
                 resume.countDown();
             }
-            flushThread.join(5000L);
+            flushThread.join(HostSuite.HANG_SECONDS * 1_000L);
             srv.onLevelFor = null;
             check(!flushThread.isAlive(), "full flush thread exited");
             check(err.get() == null, "full flush thread error: " + err.get());
@@ -3607,7 +3607,7 @@ public final class HostWorldActionsTest {
                     if (Thread.currentThread() == aRef.get() && aPaused.compareAndSet(false, true)) {
                         aEntered.countDown();
                         try {
-                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                            if (!aResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming Flush A (case 2)"));
                             }
                         } catch (InterruptedException e) {
@@ -3635,7 +3635,7 @@ public final class HostWorldActionsTest {
             aRef.set(threadA);
             threadA.start();
             try {
-                check(aEntered.await(5L, TimeUnit.SECONDS), "overlap case 2: Flush A entered");
+                check(aEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "overlap case 2: Flush A entered");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(1, 5, 0, false)),
                         "overlap case 2: overwrite (1,5,0) to false accepted");
                 checkEq(0, act.flushPendingChunkForces(srv),
@@ -3647,7 +3647,7 @@ public final class HostWorldActionsTest {
             } finally {
                 aResume.countDown();
             }
-            threadA.join(5000L);
+            threadA.join(HostSuite.HANG_SECONDS * 1_000L);
             srv.onLevelFor = null;
             check(!threadA.isAlive() && err.get() == null, "overlap case 2: Flush A exited cleanly");
             checkEq(cap, act.pendingChunkForceCount(), "overlap case 2: count stays cap after Flush A finishes");
@@ -3688,7 +3688,7 @@ public final class HostWorldActionsTest {
                     if (cur == aRef.get() && aPaused.compareAndSet(false, true)) {
                         aEntered.countDown();
                         try {
-                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                            if (!aResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming Flush A (case 3)"));
                             }
                         } catch (InterruptedException e) {
@@ -3700,7 +3700,7 @@ public final class HostWorldActionsTest {
                         if (bPaused.compareAndSet(false, true)) {
                             bEntered.countDown();
                             try {
-                                if (!bResume.await(5L, TimeUnit.SECONDS)) {
+                                if (!bResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                     err.set(new AssertionError("timed out resuming Flush B (case 3)"));
                                 }
                             } catch (InterruptedException e) {
@@ -3746,7 +3746,7 @@ public final class HostWorldActionsTest {
             threadA.start();
             StubModServerLevel end = new StubModServerLevel(StubModLevel.END);
             try {
-                check(aEntered.await(5L, TimeUnit.SECONDS), "overlap case 3: Flush A entered");
+                check(aEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "overlap case 3: Flush A entered");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(1, 7, 0, false)),
                         "overlap case 3: overwrite (1,7,0) to false accepted");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(1, cap - 1, 0, true)),
@@ -3754,9 +3754,9 @@ public final class HostWorldActionsTest {
                 check(!act.enqueueChunkForce(ChunkForceCommand.of(1, cap, 0, true)),
                         "overlap case 3: 4097th distinct key rejected");
                 threadB.start();
-                check(bEntered.await(5L, TimeUnit.SECONDS), "overlap case 3: Flush B entered for distinct key");
+                check(bEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "overlap case 3: Flush B entered for distinct key");
                 aResume.countDown();
-                threadA.join(5000L);
+                threadA.join(HostSuite.HANG_SECONDS * 1_000L);
                 check(!threadA.isAlive(), "overlap case 3: Flush A exited before Flush B resumed");
                 checkEq(cap, act.pendingChunkForceCount(),
                         "overlap case 3: count is 4096 (4095 pending + 1 in-flight B)");
@@ -3766,7 +3766,7 @@ public final class HostWorldActionsTest {
                 aResume.countDown();
                 bResume.countDown();
             }
-            threadB.join(5000L);
+            threadB.join(HostSuite.HANG_SECONDS * 1_000L);
             srv.onLevelFor = null;
             check(!threadB.isAlive() && err.get() == null, "overlap case 3: Flush B exited cleanly");
             checkEq(1, bLevelCalls.get(), "overlap case 3: Flush B touched only the 1 distinct key");
@@ -3803,7 +3803,7 @@ public final class HostWorldActionsTest {
                     if (pausedOnce.compareAndSet(false, true)) {
                         entered.countDown();
                         try {
-                            if (!resume.await(5L, TimeUnit.SECONDS)) {
+                            if (!resume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming VME flush"));
                             }
                         } catch (InterruptedException e) {
@@ -3833,7 +3833,7 @@ public final class HostWorldActionsTest {
             }, "hwa-cf-vme-flush");
             vmeThread.start();
             try {
-                check(entered.await(5L, TimeUnit.SECONDS), "vme full flush entered forceChunk");
+                check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "vme full flush entered forceChunk");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(0, 1, 0, false)),
                         "vme full flush overwrite (0,1,0) to false accepted");
                 check(!act.enqueueChunkForce(ChunkForceCommand.of(0, cap, 0, true)),
@@ -3841,7 +3841,7 @@ public final class HostWorldActionsTest {
             } finally {
                 resume.countDown();
             }
-            vmeThread.join(5000L);
+            vmeThread.join(HostSuite.HANG_SECONDS * 1_000L);
             ow.onForceChunk = null;
             check(!vmeThread.isAlive() && err.get() == null, "vme full flush thread exited cleanly");
             check(caughtOom.get(), "vme full flush propagated OutOfMemoryError");
@@ -3877,7 +3877,7 @@ public final class HostWorldActionsTest {
                     if (aPaused.compareAndSet(false, true)) {
                         aEntered.countDown();
                         try {
-                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                            if (!aResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming Flush A (case 5)"));
                             }
                         } catch (InterruptedException e) {
@@ -3904,7 +3904,7 @@ public final class HostWorldActionsTest {
             }, "hwa-cf-loaded-order-a");
             threadA.start();
             try {
-                check(aEntered.await(5L, TimeUnit.SECONDS), "case 5: Flush A paused before apply");
+                check(aEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "case 5: Flush A paused before apply");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(0, 5, 0, false)), "case 5: enqueue false");
                 checkEq(0, act.flushPendingChunkForces(srv),
                         "case 5: Flush B defers in-flight key and returns 0 without blocking");
@@ -3913,7 +3913,7 @@ public final class HostWorldActionsTest {
             } finally {
                 aResume.countDown();
             }
-            threadA.join(5000L);
+            threadA.join(HostSuite.HANG_SECONDS * 1_000L);
             ow.onForceChunk = null;
             check(!threadA.isAlive() && err.get() == null, "case 5: Flush A exited cleanly: " + err.get());
             checkEq(2, aFlushed.get(), "case 5: Flush A applied true then drained deferred false");
@@ -3945,7 +3945,7 @@ public final class HostWorldActionsTest {
                     if (Thread.currentThread() == aRef.get() && aPaused.compareAndSet(false, true)) {
                         aEntered.countDown();
                         try {
-                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                            if (!aResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming Flush A (case 6)"));
                             }
                         } catch (InterruptedException e) {
@@ -3973,7 +3973,7 @@ public final class HostWorldActionsTest {
             aRef.set(threadA);
             threadA.start();
             try {
-                check(aEntered.await(5L, TimeUnit.SECONDS), "case 6: Flush A paused");
+                check(aEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "case 6: Flush A paused");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(0, 10, 0, false)), "case 6: toggle (10,0) false");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(0, 11, 0, true)), "case 6: enqueue (11,0,true)");
                 checkEq(1, act.flushPendingChunkForces(srv), "case 6: Flush B applied only distinct (11,0)");
@@ -3987,7 +3987,7 @@ public final class HostWorldActionsTest {
             } finally {
                 aResume.countDown();
             }
-            threadA.join(5000L);
+            threadA.join(HostSuite.HANG_SECONDS * 1_000L);
             ow.onForceChunk = null;
             check(!threadA.isAlive() && err.get() == null, "case 6: Flush A exited cleanly: " + err.get());
             checkEq(2, aFlushed.get(), "case 6: Flush A applied true then single coalesced false");
@@ -4018,7 +4018,7 @@ public final class HostWorldActionsTest {
                     if (aPaused.compareAndSet(false, true)) {
                         aEntered.countDown();
                         try {
-                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                            if (!aResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming Flush A (case 7a)"));
                             }
                         } catch (InterruptedException e) {
@@ -4045,7 +4045,7 @@ public final class HostWorldActionsTest {
             }, "hwa-cf-clear-epoch-a");
             threadA.start();
             try {
-                check(aEntered.await(5L, TimeUnit.SECONDS), "case 7a: Flush A paused");
+                check(aEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "case 7a: Flush A paused");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(0, 20, 0, false)), "case 7a: enqueue pre-clear false");
                 checkEq(0, act.flushPendingChunkForces(srv), "case 7a: pre-clear Flush B deferred");
                 act.clearPendingChunkForces();
@@ -4054,7 +4054,7 @@ public final class HostWorldActionsTest {
             } finally {
                 aResume.countDown();
             }
-            threadA.join(5000L);
+            threadA.join(HostSuite.HANG_SECONDS * 1_000L);
             ow.onForceChunk = null;
             check(!threadA.isAlive() && err.get() == null, "case 7a: Flush A exited cleanly: " + err.get());
             checkEq(1, aFlushed.get(), "case 7a: pre-clear flush request canceled by clearPendingChunkForces");
@@ -4081,7 +4081,7 @@ public final class HostWorldActionsTest {
                     if (aPaused.compareAndSet(false, true)) {
                         aEntered.countDown();
                         try {
-                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                            if (!aResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming Flush A (case 7b)"));
                             }
                         } catch (InterruptedException e) {
@@ -4108,7 +4108,7 @@ public final class HostWorldActionsTest {
             }, "hwa-cf-throw-followup-a");
             threadA.start();
             try {
-                check(aEntered.await(5L, TimeUnit.SECONDS), "case 7b: Flush A paused on throwing pass");
+                check(aEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "case 7b: Flush A paused on throwing pass");
                 check(act.enqueueChunkForce(ChunkForceCommand.of(0, 40, 0, true)), "case 7b: enqueue retry true");
                 checkEq(0, act.flushPendingChunkForces(srv), "case 7b: Flush B deferred follow-up");
                 ow.onForceChunk = new Runnable() {
@@ -4120,7 +4120,7 @@ public final class HostWorldActionsTest {
             } finally {
                 aResume.countDown();
             }
-            threadA.join(5000L);
+            threadA.join(HostSuite.HANG_SECONDS * 1_000L);
             ow.onForceChunk = null;
             ow.throwOnForceCx = Integer.MIN_VALUE;
             check(!threadA.isAlive() && err.get() == null, "case 7b: Flush A exited cleanly: " + err.get());
@@ -4153,7 +4153,7 @@ public final class HostWorldActionsTest {
                     if (aPaused.compareAndSet(false, true)) {
                         aEntered.countDown();
                         try {
-                            if (!aResume.await(5L, TimeUnit.SECONDS)) {
+                            if (!aResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 err.set(new AssertionError("timed out resuming Flush A (case 8)"));
                             }
                         } catch (InterruptedException e) {
@@ -4180,7 +4180,7 @@ public final class HostWorldActionsTest {
             }, "hwa-cf-cross-world-a");
             threadA.start();
             try {
-                check(aEntered.await(5L, TimeUnit.SECONDS), "case 8: Flush A paused on old server");
+                check(aEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "case 8: Flush A paused on old server");
                 act.onWorldUnload();
                 check(act.enqueueChunkForce(ChunkForceCommand.of(0, 60, 0, false)),
                         "case 8: enqueue new world false for same key");
@@ -4190,7 +4190,7 @@ public final class HostWorldActionsTest {
             } finally {
                 aResume.countDown();
             }
-            threadA.join(5000L);
+            threadA.join(HostSuite.HANG_SECONDS * 1_000L);
             owA.onForceChunk = null;
             check(!threadA.isAlive() && err.get() == null, "case 8: Flush A exited cleanly: " + err.get());
             checkEq(1, aFlushed.get(), "case 8: old server flushed only its own pre-unload entry");
