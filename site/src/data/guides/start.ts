@@ -406,7 +406,7 @@ marrow dev coords --game-dir ./run`,
           },
           {
             title: "Rehearse on a copy",
-            text: "The old build saves its state via `SERIALIZE`. The new one runs `INIT`, then receives those exact bytes via `DESERIALIZE`, all on a copy of everything a mod can reach. If any step up to here fails, the copy is thrown away and the old build keeps running with its ports, meshes and chunks as they were. The reason appears in the `marrow dev` output, in `GET /logs` and in the `mod_reload` reply (`409`).",
+            text: "The old build saves its state via `SERIALIZE`. The new one runs `INIT`, then receives those exact bytes via `DESERIALIZE`, all on a copy of everything a mod can reach. If any step up to here fails, the copy is thrown away and the old build keeps running with its ports, meshes and chunks as they were. The reason appears in the `marrow dev` output, in `GET /logs` and in the `mod_reload` reply (`409`), after `the previous module keeps running`. The copy includes every loaded chunk section, so a large area makes a short pause: about 33 ms and 66 MB for 4,096 sections, about 160 ms and 322 MB for 16,384, the most Marrow keeps (runtime without the game, arm64 Linux).",
           },
           {
             title: "Restart the mod",
@@ -477,7 +477,7 @@ pub fn on_state_load(raw: [u8]) needs { marrow.Core } {
       { type: "h2", id: "what-stays", text: "4. What a reload keeps and removes" },
       {
         type: "p",
-        text: "What a mod sets up in the game belongs to the mod, not to one build of it. `on_init` runs twice per reload, first in the rehearsal, and only the second run counts.",
+        text: "What a mod sets up in the game belongs to the mod, not to one build of it. `on_init` runs twice per reload, first in the rehearsal, and only the second run counts. The rehearsal starts without the mod's ports, and what it sends reaches nobody.",
       },
       {
         type: "table",

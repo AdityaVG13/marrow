@@ -1330,15 +1330,29 @@ priv fn start_module(
     .Ok(())
 }
 
-// Everything the services can reach, with the ways out to the game closed: command rings, packets
-// and OpenGL.
-priv fn host_copy(b: HostBridge) -> HostBridge {
+priv const REHEARSAL_SCRATCH_BYTES: u64 = wire.HOST_FRAME_BYTES + wire.PACKET_ARENA_BYTES
+
+// Everything the services can reach, as the slot run finds it after a restart of the game: without
+// its ports. Nothing done on it reaches the game. Without command rings and OpenGL the services
+// accept a call and only record it. Without a frame and a packet arena they answer differently, so
+// the copy gets its own in `scratch`.
+priv fn host_copy(b: HostBridge, slot: u32, run_len: u32, scratch: u64) -> HostBridge needs { RtC } {
     let out: HostBridge = b.clone()
     out.ring_routes = ring_routes_empty()
     out.cmd_ring_addr = 0u64
-    out.packet_arena_addr = 0u64
-    out.diag_ring_addr = 0u64
     out.gl_ready = false
+    if b.frame_addr != 0u64 {
+        RtC.mrt_mem_copy_raw(scratch, b.frame_addr, wire.HOST_FRAME_BYTES)
+        out.frame_addr = scratch
+    }
+    if b.packet_arena_addr != 0u64 {
+        out.packet_arena_addr = scratch + wire.HOST_FRAME_BYTES
+    }
+    let i: u32 = 0u32
+    while i < run_len {
+        let _removed: u64 = world_mirror.PortBus.unregister_mod(mut out.port_bus, (slot + i).to_u16())
+        i += 1u32
+    }
     out
 }
 
@@ -1354,10 +1368,16 @@ priv fn rehearse_module(
     frame_addr: u64,
     state: [u8],
 ) -> Result<(), BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
+    let scratch: u64 = RtC.mrt_alloc_zero(REHEARSAL_SCRATCH_BYTES)
+    if scratch == 0u64 {
+        return .Err(BmodLoadError { code: LOADER_ERR_INIT, msg: "no memory left for the rehearsal" })
+    }
+    defer RtC.mrt_free(scratch)
     let bh: u64 = bridge_handle()
     let uh: u64 = ui_handle()
     let host: HostBridge = std.hot.box_take<HostBridge>(bh)
-    std.hot.box_put<HostBridge>(bh, host_copy(host))
+    queue_denial_logs(mut host)
+    std.hot.box_put<HostBridge>(bh, host_copy(host, slot, run_len, scratch))
     let screen: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
     std.hot.box_put<ui.UiContext>(uh, screen.clone())
 
@@ -1373,6 +1393,7 @@ priv fn rehearse_module(
     std.hot.box_put<ui.UiContext>(uh, move screen)
     let used: HostBridge = std.hot.box_take<HostBridge>(bh)
     if started is .Err {
+        queue_denial_logs(mut used)
         host.pending_logs = std.mem.take<Vec<PendingLog>>(mut used.pending_logs)
     }
     std.hot.box_put<HostBridge>(bh, move host)
