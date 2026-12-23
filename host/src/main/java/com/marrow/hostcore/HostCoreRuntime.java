@@ -3034,68 +3034,104 @@ public final class HostCoreRuntime {
         return Collections.unmodifiableList(out);
     }
 
-    /** Parses and installs an {@code MVMAP} v1 binary symbol table (or resets to default empty/identity if empty). */
+    /**
+     * Parses and installs an {@code MVMAP} v1 binary symbol table (or resets to default empty/identity if empty).
+     *
+     * @throws IllegalStateException if the table was built for another Minecraft version
+     */
     public SymbolTable loadMappings(byte[] mvmapRaw) {
-        if (mvmapRaw == null || mvmapRaw.length == 0) {
-            SymbolTable fallback = defaultSymbolTable(mcVersion);
-            this.symbolTable = fallback;
-            resetOwnedDefaultSoundDispatcher();
-            if (!fallback.isIdentityMode()) {
-                diagRing.warn(
-                    "MVMAP_EMPTY",
-                    "No MVMAP symbol table supplied for obfuscated mc=" + mcVersion + "; lookups will return null"
-                );
-            }
-            return fallback;
-        }
-        try {
-            SymbolTable parsed = SymbolTable.parse(mvmapRaw);
-            this.symbolTable = parsed;
-            ProxyBlockFactory.setSymbols(mcVersion, parsed);
-            ProxyItemFactory.setSymbols(mcVersion, parsed);
-            resetOwnedDefaultSoundDispatcher();
-            if (parsed.mcCode() != mcVersion) {
-                diagRing.warn(
-                    "MVMAP_MC_MISMATCH",
-                    "Loaded MVMAP mc_code=" + parsed.mcCode() + " differs from runtime mc=" + mcVersion
-                );
-            }
-            return parsed;
-        } catch (IllegalArgumentException e) {
-            diagRing.error("MVMAP_INVALID", "Failed to parse MVMAP symbol table: " + e.getMessage());
-            throw e;
-        }
+        return loadMappings(mvmapRaw, "The symbol table", "<file>");
     }
 
     /** Loads an {@code MVMAP} v1 symbol table from disk. */
     public SymbolTable loadMappingsFromFile(Path filePath) throws IOException {
         Objects.requireNonNull(filePath, "filePath");
-        return loadMappings(Files.readAllBytes(filePath));
+        return loadMappings(Files.readAllBytes(filePath), "Symbol table " + filePath, filePath.toString());
+    }
+
+    private SymbolTable loadMappings(byte[] mvmapRaw, String source, String outPath) {
+        if (mvmapRaw == null || mvmapRaw.length == 0) {
+            return installMappings(null);
+        }
+        return installMappings(parseMappings(mvmapRaw, source, "marrow mvmap dump", outPath));
     }
 
     /**
-     * Loads the first {@code MVMAP} v1 subtable ({@link #FOURCC_MMAP}) from mounted {@code .clot}
-     * {@link #SECT_BIN_TABLES}, querying the backend first when bound and falling back to
-     * direct BLAKE3-verified {@code .clot} inspection.
+     * Installs the {@code MVMAP} v1 subtable ({@link #FOURCC_MMAP}) of the first mounted {@code .clot}
+     * that carries one.
+     *
+     * @throws IllegalStateException if any mounted pack was fused for another Minecraft version. This
+     *     holds on versions with readable names too: the pack's recipes and assets are just as foreign.
      */
     public SymbolTable loadMappingsFromMountedClots() {
-        byte[] raw = queryBytes(HostAbi.QUERY_BIN_SUBTABLE, Integer.toUnsignedLong(FOURCC_MMAP));
-        if (raw == null || raw.length == 0) {
-            List<Path> clots = activeClotPaths();
-            for (int i = 0; i < clots.size(); i++) {
-                Path clot = clots.get(i);
-                try {
-                    byte[] sub = ClotReader.readBinSubtable(clot, FOURCC_MMAP);
-                    if (sub != null && sub.length > 0) {
-                        raw = sub;
-                        break;
-                    }
-                } catch (IOException | IllegalArgumentException e) {
-                    diagRing.warn("CLOT_MVMAP_READ_FAIL", "Failed reading MVMAP from " + clot + ": " + e.getMessage());
+        List<Path> clots = activeClotPaths();
+        SymbolTable table = null;
+        for (int i = 0; i < clots.size(); i++) {
+            Path clot = clots.get(i);
+            byte[] raw = readMountedMvmap(clot, clots.size() == 1);
+            if (raw != null && raw.length > 0) {
+                SymbolTable parsed = parseMappings(raw, "Pack " + clot, "marrow fuse --compile <mod-dir>", clot.toString());
+                if (table == null) {
+                    table = parsed;
                 }
             }
         }
-        return loadMappings(raw);
+        return installMappings(table);
+    }
+
+    private byte[] readMountedMvmap(Path clot, boolean onlyClot) {
+        if (onlyClot) {
+            // The backend verified this image when it mounted it, so asking it skips a second full hash.
+            byte[] raw = queryBytes(HostAbi.QUERY_BIN_SUBTABLE, Integer.toUnsignedLong(FOURCC_MMAP));
+            if (raw != null && raw.length > 0) {
+                return raw;
+            }
+        }
+        try {
+            return ClotReader.readBinSubtable(clot, FOURCC_MMAP);
+        } catch (IOException | IllegalArgumentException e) {
+            diagRing.warn("CLOT_MVMAP_READ_FAIL", "Failed reading MVMAP from " + clot + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    private SymbolTable parseMappings(byte[] raw, String source, String rebuildCommand, String outPath) {
+        SymbolTable parsed;
+        try {
+            parsed = SymbolTable.parse(raw);
+        } catch (IllegalArgumentException e) {
+            diagRing.error("MVMAP_INVALID", "Failed to parse MVMAP symbol table: " + e.getMessage());
+            throw e;
+        }
+        if (parsed.mcCode() != mcVersion) {
+            String running = HostCoreAgent.formatMcVersion(mcVersion);
+            String msg = source + " is for Minecraft " + HostCoreAgent.formatMcVersion(parsed.mcCode())
+                + ", but this game is Minecraft " + running + ". Rebuild it with: "
+                + rebuildCommand + " --mc " + running + " -o " + outPath;
+            diagRing.error("MVMAP_MC_MISMATCH", msg);
+            throw new IllegalStateException(msg);
+        }
+        return parsed;
+    }
+
+    private SymbolTable installMappings(SymbolTable table) {
+        if (table == null) {
+            this.symbolTable = defaultSymbolTable(mcVersion);
+            if (!symbolTable.isIdentityMode()) {
+                String running = HostCoreAgent.formatMcVersion(mcVersion);
+                diagRing.error(
+                    "MVMAP_EMPTY",
+                    "No symbol table for Minecraft " + running + ", whose names are obfuscated, so Marrow cannot hook"
+                        + " the game. Load a pack built with: marrow fuse --compile <mod-dir> --mc " + running
+                );
+            }
+        } else {
+            this.symbolTable = table;
+            ProxyBlockFactory.setSymbols(mcVersion, table);
+            ProxyItemFactory.setSymbols(mcVersion, table);
+        }
+        resetOwnedDefaultSoundDispatcher();
+        return symbolTable;
     }
 
     /** Parses and installs a declarative {@code MCPT1} patch table (or resets to empty if null/empty). */
