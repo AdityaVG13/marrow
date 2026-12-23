@@ -15,6 +15,7 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -40,6 +41,7 @@ public final class CreativeTabBridgeTest {
         testKeybindMouseButtons1710();
         testKeybindDecodeMcnt();
         testKeybindFailClosedAndVmePropagation();
+        testKeybindMapPreservationAndContextConflicts();
         System.out.println("[CreativeTabBridgeTest] PASS (" + passed + " checks)");
     }
 
@@ -1274,5 +1276,318 @@ public final class CreativeTabBridgeTest {
     public static final class FakeSettings17 {
         public FakeKeyBinding17[] as;
         public FakeSettings17(FakeKeyBinding17[] initial) { this.as = initial; }
+    }
+
+    private static void testKeybindMapPreservationAndContextConflicts() throws Exception {
+        HostKeybindBridge.resetTrackingForTest();
+        try {
+            ClassLoader cl = CreativeTabBridgeTest.class.getClassLoader();
+            HostDiagRing diag = new HostDiagRing();
+            String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
+
+            // 1. 1.21.1: 1-to-1 KeyMapping.MAP preserves vanilla entries across registerKeybinds & resetMapping.
+            FakeKmMap21.resetState();
+            FakeKmMap21.k.put("key.categories.movement", Integer.valueOf(1));
+            FakeKmMap21.k.put("key.categories.gameplay", Integer.valueOf(2));
+            FakeKmMap21.k.put("key.categories.misc", Integer.valueOf(7));
+
+            FakeKmMap21 vLeft = new FakeKmMap21("key.left", 65, "key.categories.movement");
+            FakeKmMap21 vAttack = new FakeKmMap21("key.attack", FakeInputType21.c, 0, "key.categories.gameplay");
+            FakeKmMap21 vUse = new FakeKmMap21("key.use", FakeInputType21.c, 1, "key.categories.gameplay");
+            FakeKmMap21 vPick = new FakeKmMap21("key.pickItem", FakeInputType21.c, 2, "key.categories.gameplay");
+            FakeKmMap21 vSneak = new FakeKmMap21("key.sneak", 340, "key.categories.movement");
+            FakeKmMap21 vSwap = new FakeKmMap21("key.swapOffhand", 70, "key.categories.gameplay");
+            FakeKmMap21 vCustomR = new FakeKmMap21("key.vanilla.r", 82, "key.categories.misc");
+            FakeKmMap21 vOtherR = new FakeKmMap21("key.vanilla.r2", 82, "key.categories.misc");
+            FakeKmMap21 vScreenshot = new FakeKmMap21("key.screenshot", 291, "key.categories.misc");
+
+            FakeOptsMap21 opts21 = new FakeOptsMap21(new FakeKmMap21[] {
+                vLeft, vAttack, vUse, vPick, vSneak, vSwap, vCustomR, vOtherR, vScreenshot
+            });
+            SymbolTable syms21 = SymbolTable.parse(buildMvmap(
+                HostAbi.MC_1_21_1,
+                new String[][] {
+                    { "net/minecraft/client/Options", base + "FakeOptsMap21" },
+                    { "net/minecraft/client/KeyMapping", base + "FakeKmMap21" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Key", base + "FakeInputKeyEq" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Type", base + "FakeInputType21" }
+                },
+                new String[][] {
+                    { "net/minecraft/client/Options", "keyMappings", "W", "[L" + base + "FakeKmMap21;" },
+                    { "net/minecraft/client/KeyMapping", "ALL", "h", "Ljava/util/Map;" },
+                    { "net/minecraft/client/KeyMapping", "MAP", "i", "Ljava/util/Map;" },
+                    { "net/minecraft/client/KeyMapping", "CATEGORY_SORT_ORDER", "k", "Ljava/util/Map;" },
+                    { "net/minecraft/client/KeyMapping", "key", "o", "L" + base + "FakeInputKeyEq;" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Type", "KEYSYM", "a", "L" + base + "FakeInputType21;" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Type", "MOUSE", "c", "L" + base + "FakeInputType21;" }
+                },
+                new String[][] {
+                    { "net/minecraft/client/KeyMapping", "getName", "()Ljava/lang/String;", "h", "()Ljava/lang/String;" },
+                    { "net/minecraft/client/KeyMapping", "resetMapping", "()V", "d", "()V" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Key", "getValue", "()I", "b", "()I" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Key", "getType",
+                        "()Lcom/mojang/blaze3d/platform/InputConstants$Type;", "a", "()L" + base + "FakeInputType21;" }
+                }
+            ));
+
+            final int KEYMOD_CTRL = 1 << 1;
+            List<HostKeybindBridge.KeybindSpec> specs21 = Arrays.asList(
+                new HostKeybindBridge.KeybindSpec("jei:toggle_bookmark", "JEI", 65, 0, HostKeybindBridge.KEYCTX_GUI),
+                new HostKeybindBridge.KeybindSpec("jei:show_recipe2", "JEI", 1, 0, HostKeybindBridge.KEYCTX_GUI),
+                new HostKeybindBridge.KeybindSpec("jei:show_uses2", "JEI", 2, 0, HostKeybindBridge.KEYCTX_GUI),
+                new HostKeybindBridge.KeybindSpec("jei:cheat_item_stack2", "JEI", 3, 0, HostKeybindBridge.KEYCTX_GUI),
+                new HostKeybindBridge.KeybindSpec("jei:pause_recipe_cycling", "JEI", 340, 0, HostKeybindBridge.KEYCTX_GUI),
+                new HostKeybindBridge.KeybindSpec("jei:focus_search", "JEI", 70, KEYMOD_CTRL, HostKeybindBridge.KEYCTX_UNIVERSAL),
+                new HostKeybindBridge.KeybindSpec("test:ingame_r", "Test", 82, 0, HostKeybindBridge.KEYCTX_INGAME),
+                new HostKeybindBridge.KeybindSpec("test:gui_f2", "Test", 291, 0, HostKeybindBridge.KEYCTX_GUI)
+            );
+            int added21 = HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, opts21, specs21, syms21, cl, diag);
+            checkEq(8, added21, "1.21.1 map test registers 8 keybinds");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.a, 65)) == vLeft, "MAP[A] stays vanilla key.left");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.c, 0)) == vAttack, "MAP[LMB] stays vanilla key.attack");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.c, 1)) == vUse, "MAP[RMB] stays vanilla key.use");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.c, 2)) == vPick, "MAP[MMB] stays vanilla key.pickItem");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.a, 340)) == vSneak, "MAP[LShift] stays vanilla key.sneak");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.a, 70)) == vSwap, "MAP[F] stays vanilla key.swapOffhand");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.a, 82)) == vOtherR
+                || FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.a, 82)) == vCustomR,
+                "MAP[R] stays a vanilla keybind even for INGAME Marrow keybind");
+
+            // Simulate user rebinding and vanilla calling resetMapping() again, followed by tail hook.
+            FakeKmMap21 mBookmark = opts21.W[9];
+            FakeKmMap21 mUses2 = opts21.W[11];
+            FakeKmMap21 mFocus = opts21.W[14];
+            FakeKmMap21 mIngameR = opts21.W[15];
+            FakeKmMap21 mGuiF2 = opts21.W[16];
+            checkEq(65, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_21_1, mBookmark, syms21), "reads initial A");
+            mBookmark.o = new FakeInputKeyEq(FakeInputType21.a, 70);
+            checkEq(70, HostKeybindBridge.readCurrentKeyCode(HostAbi.MC_1_21_1, mBookmark, syms21), "reads rebound F");
+            FakeKmMap21.d();
+            HostKeybindBridge.onResetMapping();
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.a, 70)) == vSwap,
+                "MAP[F] stays vanilla after rebind + resetMapping + onResetMapping");
+            check(FakeKmMap21.i.get(new FakeInputKeyEq(FakeInputType21.c, 1)) == vUse,
+                "MAP[RMB] stays vanilla after resetMapping + onResetMapping");
+
+            // Context and modifier-aware conflict suppression.
+            check(HostKeybindBridge.shouldSuppressConflict(mBookmark, vSwap), "GUI vs vanilla INGAME suppressed");
+            check(HostKeybindBridge.shouldSuppressConflict(vSwap, mBookmark), "vanilla INGAME vs GUI suppressed");
+            check(HostKeybindBridge.shouldSuppressConflict(mFocus, vSwap), "UNIVERSAL Ctrl+F vs vanilla F suppressed");
+            check(HostKeybindBridge.shouldSuppressConflict(mUses2, vUse), "GUI RMB vs vanilla INGAME RMB suppressed");
+            check(!HostKeybindBridge.shouldSuppressConflict(mIngameR, vCustomR), "INGAME R vs vanilla INGAME R NOT suppressed");
+            check(!HostKeybindBridge.shouldSuppressConflict(vCustomR, vOtherR), "vanilla vs vanilla NOT suppressed");
+            check(!HostKeybindBridge.shouldSuppressConflict(vLeft, vLeft), "self comparison NOT suppressed");
+            check(!HostKeybindBridge.shouldSuppressConflict(mGuiF2, vScreenshot), "GUI F2 vs universal key.screenshot NOT suppressed");
+            check(!HostKeybindBridge.contextsOverlap(HostKeybindBridge.KEYCTX_GUI, HostKeybindBridge.KEYCTX_INGAME),
+                "GUI and INGAME are disjoint");
+            check(HostKeybindBridge.contextsOverlap(HostKeybindBridge.KEYCTX_UNIVERSAL, HostKeybindBridge.KEYCTX_GUI),
+                "UNIVERSAL overlaps GUI");
+            check(HostKeybindBridge.contextsOverlap(HostKeybindBridge.KEYCTX_ANY, HostKeybindBridge.KEYCTX_INGAME),
+                "ANY overlaps INGAME");
+
+            // 2. 26.1.2: Map<Key, List<KeyMapping>> strips Marrow instances without breaking List values.
+            FakeKmMap26.resetState();
+            FakeCategory26.resetState();
+            FakeCategory26 catMove = FakeCategory26.register(FakeId26.fromNamespaceAndPath("minecraft", "movement"));
+            FakeKmMap26 v26Left = new FakeKmMap26("key.left", 65, catMove);
+            FakeOptsMap26 opts26 = new FakeOptsMap26(new FakeKmMap26[] { v26Left });
+            SymbolTable syms26 = SymbolTable.parse(buildMvmap(
+                HostAbi.MC_26_1_2,
+                new String[][] {
+                    { "net/minecraft/client/Options", base + "FakeOptsMap26" },
+                    { "net/minecraft/client/KeyMapping", base + "FakeKmMap26" },
+                    { "net/minecraft/client/KeyMapping$Category", base + "FakeCategory26" },
+                    { "net/minecraft/resources/Identifier", base + "FakeId26" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Key", base + "FakeInputKeyEq" },
+                    { "com/mojang/blaze3d/platform/InputConstants$Type", base + "FakeInputType21" }
+                },
+                new String[][] {
+                    { "net/minecraft/client/Options", "keyMappings", "keyMappings", "[L" + base + "FakeKmMap26;" },
+                    { "net/minecraft/client/KeyMapping", "ALL", "ALL", "Ljava/util/Map;" },
+                    { "net/minecraft/client/KeyMapping", "MAP", "MAP", "Ljava/util/Map;" },
+                    { "net/minecraft/client/KeyMapping", "key", "key", "L" + base + "FakeInputKeyEq;" },
+                    { "net/minecraft/client/KeyMapping$Category", "SORT_ORDER", "SORT_ORDER", "Ljava/util/List;" }
+                },
+                new String[][] {
+                    { "net/minecraft/client/KeyMapping", "getName", "()Ljava/lang/String;", "getName", "()Ljava/lang/String;" },
+                    { "net/minecraft/client/KeyMapping", "getCategory", "()Lnet/minecraft/client/KeyMapping$Category;",
+                        "getCategory", "()L" + base + "FakeCategory26;" },
+                    { "net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V" },
+                    { "net/minecraft/resources/Identifier", "fromNamespaceAndPath",
+                        "(Ljava/lang/String;Ljava/lang/String;)Lnet/minecraft/resources/Identifier;",
+                        "fromNamespaceAndPath", "(Ljava/lang/String;Ljava/lang/String;)L" + base + "FakeId26;" },
+                    { "net/minecraft/client/KeyMapping$Category", "register",
+                        "(Lnet/minecraft/resources/Identifier;)Lnet/minecraft/client/KeyMapping$Category;",
+                        "register", "(L" + base + "FakeId26;)L" + base + "FakeCategory26;" },
+                    { "net/minecraft/client/KeyMapping$Category", "id",
+                        "()Lnet/minecraft/resources/Identifier;", "id", "()L" + base + "FakeId26;" }
+                }
+            ));
+            List<HostKeybindBridge.KeybindSpec> specs26 = Arrays.asList(
+                new HostKeybindBridge.KeybindSpec("jei:toggle_bookmark", "JEI", 65, 0, HostKeybindBridge.KEYCTX_GUI),
+                new HostKeybindBridge.KeybindSpec("jei:only_x", "JEI", 88, 0, HostKeybindBridge.KEYCTX_GUI)
+            );
+            checkEq(2, HostKeybindBridge.registerKeybinds(HostAbi.MC_26_1_2, opts26, specs26, syms26, cl, diag),
+                "26.1.2 registers 2 keybinds");
+            List<FakeKmMap26> listA = FakeKmMap26.MAP.get(new FakeInputKeyEq(FakeInputType21.a, 65));
+            check(listA != null && listA.size() == 1 && listA.get(0) == v26Left,
+                "26.1.2 MAP[A] retains only vanilla List entry");
+            check(!FakeKmMap26.MAP.containsKey(new FakeInputKeyEq(FakeInputType21.a, 88)),
+                "26.1.2 MAP[X] removed when only Marrow keybind occupied it");
+            FakeKmMap26.resetMapping();
+            HostKeybindBridge.onResetMapping(FakeKmMap26.class);
+            listA = FakeKmMap26.MAP.get(new FakeInputKeyEq(FakeInputType21.a, 65));
+            check(listA != null && listA.size() == 1 && listA.get(0) == v26Left,
+                "26.1.2 MAP[A] stays vanilla after resetMapping + onResetMapping(Class)");
+
+            // 3. 1.7.10: KeyBinding.hash (IntHashMap) excludes Marrow KeyBindings.
+            FakeKbHash17.resetState();
+            FakeKbHash17 v17Left = new FakeKbHash17("key.left", 0x1E, "key.categories.movement");
+            FakeSettingsHash17 s17 = new FakeSettingsHash17(new FakeKbHash17[] { v17Left });
+            SymbolTable syms17 = SymbolTable.parse(buildMvmap(
+                HostAbi.MC_1_7_10,
+                new String[][] {
+                    { "net/minecraft/client/settings/GameSettings", base + "FakeSettingsHash17" },
+                    { "net/minecraft/client/settings/KeyBinding", base + "FakeKbHash17" },
+                    { "net/minecraft/util/IntHashMap", base + "FakeIntHashMap17" }
+                },
+                new String[][] {
+                    { "net/minecraft/client/settings/GameSettings", "keyBindings", "as", "[L" + base + "FakeKbHash17;" },
+                    { "net/minecraft/client/settings/KeyBinding", "keybindArray", "a", "Ljava/util/List;" },
+                    { "net/minecraft/client/settings/KeyBinding", "hash", "b", "L" + base + "FakeIntHashMap17;" }
+                },
+                new String[][] {
+                    { "net/minecraft/client/settings/KeyBinding", "getKeyDescription", "()Ljava/lang/String;", "g", "()Ljava/lang/String;" },
+                    { "net/minecraft/client/settings/KeyBinding", "getKeyCode", "()I", "i", "()I" },
+                    { "net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V", "b", "()V" },
+                    { "net/minecraft/util/IntHashMap", "clearMap", "()V", "c", "()V" },
+                    { "net/minecraft/util/IntHashMap", "addKey", "(ILjava/lang/Object;)V", "a", "(ILjava/lang/Object;)V" }
+                }
+            ));
+            checkEq(1, HostKeybindBridge.registerKeybinds(
+                HostAbi.MC_1_7_10, s17,
+                Collections.singletonList(new HostKeybindBridge.KeybindSpec("jei:toggle_bookmark", "JEI", 65, 0, HostKeybindBridge.KEYCTX_GUI)),
+                syms17, cl, diag
+            ), "1.7.10 registers 1 keybind");
+            check(FakeKbHash17.b.lookup(0x1E) == v17Left, "1.7.10 hash[A] stays vanilla key.left");
+            FakeKbHash17.b();
+            HostKeybindBridge.onResetMapping();
+            check(FakeKbHash17.b.lookup(0x1E) == v17Left, "1.7.10 hash[A] stays vanilla after reset + hook");
+        } finally {
+            HostKeybindBridge.resetTrackingForTest();
+        }
+    }
+
+    public static final class FakeInputKeyEq {
+        private final FakeInputType21 type;
+        private final int value;
+        public FakeInputKeyEq(FakeInputType21 type, int value) { this.type = type; this.value = value; }
+        public FakeInputType21 a() { return type; }
+        public int b() { return value; }
+        @Override public boolean equals(Object o) {
+            if (!(o instanceof FakeInputKeyEq)) { return false; }
+            FakeInputKeyEq other = (FakeInputKeyEq) o;
+            return type == other.type && value == other.value;
+        }
+        @Override public int hashCode() { return (type != null ? type.hashCode() * 31 : 0) + value; }
+    }
+
+    public static final class FakeKmMap21 {
+        private static final Map<String, FakeKmMap21> h = new LinkedHashMap<String, FakeKmMap21>();
+        private static final Map<FakeInputKeyEq, FakeKmMap21> i = new LinkedHashMap<FakeInputKeyEq, FakeKmMap21>();
+        private static final Map<String, Integer> k = new LinkedHashMap<String, Integer>();
+        private final String l;
+        public FakeInputKeyEq o;
+        public FakeKmMap21(String name, int code, String cat) { this(name, FakeInputType21.a, code, cat); }
+        public FakeKmMap21(String name, FakeInputType21 type, int code, String cat) {
+            this.l = name;
+            this.o = new FakeInputKeyEq(type, code);
+            h.put(name, this);
+            i.put(this.o, this);
+        }
+        public String h() { return l; }
+        public static void d() {
+            i.clear();
+            for (FakeKmMap21 km : h.values()) {
+                i.put(km.o, km);
+            }
+        }
+        static void resetState() { h.clear(); i.clear(); k.clear(); }
+    }
+
+    public static final class FakeOptsMap21 {
+        public final FakeKmMap21[] W;
+        public FakeOptsMap21(FakeKmMap21[] initial) { this.W = initial; }
+    }
+
+    public static final class FakeKmMap26 {
+        private static final Map<String, FakeKmMap26> ALL = new LinkedHashMap<String, FakeKmMap26>();
+        private static final Map<FakeInputKeyEq, List<FakeKmMap26>> MAP = new LinkedHashMap<FakeInputKeyEq, List<FakeKmMap26>>();
+        private final String name;
+        public final FakeCategory26 category;
+        protected FakeInputKeyEq key;
+        public FakeKmMap26(String name, int code, FakeCategory26 cat) {
+            this.name = name;
+            this.category = cat;
+            this.key = new FakeInputKeyEq(FakeInputType21.a, code);
+            ALL.put(name, this);
+            registerMapping(this.key);
+        }
+        private void registerMapping(FakeInputKeyEq k) {
+            List<FakeKmMap26> list = MAP.get(k);
+            if (list == null) {
+                list = new ArrayList<FakeKmMap26>();
+                MAP.put(k, list);
+            }
+            list.add(this);
+        }
+        public String getName() { return name; }
+        public FakeCategory26 getCategory() { return category; }
+        public static void resetMapping() {
+            MAP.clear();
+            for (FakeKmMap26 km : ALL.values()) {
+                km.registerMapping(km.key);
+            }
+        }
+        static void resetState() { ALL.clear(); MAP.clear(); }
+    }
+
+    public static final class FakeOptsMap26 {
+        public final FakeKmMap26[] keyMappings;
+        public FakeOptsMap26(FakeKmMap26[] initial) { this.keyMappings = initial; }
+    }
+
+    public static final class FakeIntHashMap17 {
+        private final Map<Integer, Object> inner = new LinkedHashMap<Integer, Object>();
+        public void c() { inner.clear(); }
+        public void a(int key, Object val) { inner.put(Integer.valueOf(key), val); }
+        public Object lookup(int key) { return inner.get(Integer.valueOf(key)); }
+    }
+
+    public static final class FakeKbHash17 {
+        private static final List<FakeKbHash17> a = new ArrayList<FakeKbHash17>();
+        private static final FakeIntHashMap17 b = new FakeIntHashMap17();
+        private final String d;
+        private final int g;
+        public FakeKbHash17(String desc, int code, String cat) {
+            this.d = desc;
+            this.g = code;
+            a.add(this);
+            b.a(code, this);
+        }
+        public String g() { return d; }
+        public int i() { return g; }
+        public static void b() {
+            b.c();
+            for (FakeKbHash17 kb : a) {
+                b.a(kb.g, kb);
+            }
+        }
+        static void resetState() { a.clear(); b.c(); }
+    }
+
+    public static final class FakeSettingsHash17 {
+        public FakeKbHash17[] as;
+        public FakeSettingsHash17(FakeKbHash17[] initial) { this.as = initial; }
     }
 }

@@ -4622,7 +4622,7 @@ priv fn jhk_resolve_host_screen_open(
     if !in_world || hud_hidden {
         return false
     }
-    if raw_screen_open || box_val.state.active_screen_id != 0u32 {
+    if raw_screen_open {
         return true
     }
     jhk_is_marrow_screen_open_ex(
@@ -4644,20 +4644,20 @@ priv fn jhk_sync_active_screen_id(mut box_val: JhkLiveBox) -> bool needs { marro
             box_val.snap.active_screen_rev = 0u32
             box_val.snap_dirty = true
         }
-    } else if !box_val.snap.screen_open {
-        if box_val.state.active_screen_id != 0u32
-            || box_val.snap.active_screen_id != 0u32
-            || box_val.state.active_screen_rev != 0u32
-            || box_val.snap.active_screen_rev != 0u32
-        {
-            box_val.state.active_screen_id = 0u32
-            box_val.snap.active_screen_id = 0u32
-            box_val.state.active_screen_rev = 0u32
-            box_val.snap.active_screen_rev = 0u32
-            box_val.snap_dirty = true
-        }
+    } else if box_val.state.active_screen_id != 0u32
+        || box_val.snap.active_screen_id != 0u32
+        || box_val.state.active_screen_rev != 0u32
+        || box_val.snap.active_screen_rev != 0u32
+        || box_val.snap.screen_open
+    {
+        box_val.state.active_screen_id = 0u32
+        box_val.snap.active_screen_id = 0u32
+        box_val.state.active_screen_rev = 0u32
+        box_val.snap.active_screen_rev = 0u32
+        box_val.snap.screen_open = false
+        box_val.snap_dirty = true
     }
-    live_open || box_val.snap.screen_open
+    live_open
 }
 
 priv fn jhk_close_modals_on_screen_change(
@@ -5476,7 +5476,13 @@ priv fn jhk_point_in_jei_surface(
         return false
     }
     // Fallback layout before the first HUD frame at the current viewport size or container kind.
-    let excl: layout.ExclusionSet = jhk_collect_exclusions()
+    // Strip JEI's own prior-frame exclusion rects so a resize/first-frame click cannot carve around itself.
+    let excl: layout.ExclusionSet = jhk_collect_external_exclusions(
+        box_val.last_ov_rect,
+        box_val.last_bm_rect,
+        box_val.last_modal_rect,
+        box_val.last_config_rect,
+    )
     let vanilla_r: marrow.Rect = if !jhk_has_center_exclusion(excl, vw, vh, box_val.last_ov_rect, box_val.last_bm_rect) {
         jhk_vanilla_container_rect(vanilla_kind, vw, vh)
     } else {
@@ -5867,8 +5873,15 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
                 always_show,
                 in_world,
             )
+            let screen_active: bool = host_screen_open || any_modal || box_val.config_screen.open
             if idle_hidden {
                 box_val.input_mouse_captured_mask = 0u32
+                if !screen_active {
+                    jhk_clear_hud_rects(mut box_val)
+                    if jhk_clear_hover_on_box(mut box_val) {
+                        box_val.snap_dirty = true
+                    }
+                }
                 let creative_search_idle: bool = jhk_is_mc_creative_search_with(
                     host_screen_open,
                     box_val.last_ov_rect,
@@ -5883,10 +5896,13 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
                 }
                 return
             }
-            let screen_active: bool = host_screen_open || any_modal || box_val.config_screen.open
             if !screen_active {
                 // Never cancel mouse clicks, releases, scroll, or movement/use keys in 3D play.
                 box_val.input_mouse_captured_mask = 0u32
+                jhk_clear_hud_rects(mut box_val)
+                if jhk_clear_hover_on_box(mut box_val) {
+                    box_val.snap_dirty = true
+                }
                 return
             }
             let search_visible: bool = jhk_is_search_visible(
@@ -6440,26 +6456,38 @@ priv fn jhk_groups_have_data(book: BookmarkGroupBook) -> bool {
     false
 }
 
-priv fn jhk_collect_exclusions() -> layout.ExclusionSet needs { marrow.UiV2 } {
-    let ex_raw: [marrow.Rect; 16] = [
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-        marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32), marrow.rect(0.0f32, 0.0f32, 0.0f32, 0.0f32),
-    ]
+priv fn jhk_matches_self_rect(er: marrow.Rect, self_r: marrow.Rect) -> bool {
+    jhk_rect_eq_nonempty(er, self_r) || jhk_rect_eq_nonempty(er, kit_vanilla.snap_rect(self_r))
+}
+
+priv fn jhk_collect_external_exclusions(
+    self_ov: marrow.Rect,
+    self_bm: marrow.Rect,
+    self_modal: marrow.Rect,
+    self_cfg: marrow.Rect,
+) -> layout.ExclusionSet needs { marrow.UiV2 } {
+    let z: marrow.Rect = jhk_empty_rect()
+    let ex_raw: [marrow.Rect; 16] = [z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z]
     let ex_n: u32 = marrow.UiV2.exclusions(mut ex_raw)
     let excl: layout.ExclusionSet = layout.ExclusionSet.new()
     let ei: u64 = 0u64
     while ei < ex_n.to_u64() && ei < 16u64 {
         let er: marrow.Rect = ex_raw[ei]
-        let _: bool = layout.ExclusionSet.push(mut excl, layout.rect(er.x, er.y, er.w, er.h))
+        if !jhk_matches_self_rect(er, self_ov)
+            && !jhk_matches_self_rect(er, self_bm)
+            && !jhk_matches_self_rect(er, self_modal)
+            && !jhk_matches_self_rect(er, self_cfg)
+        {
+            let _: bool = layout.ExclusionSet.push(mut excl, layout.rect(er.x, er.y, er.w, er.h))
+        }
         ei += 1u64
     }
     excl
+}
+
+priv fn jhk_collect_exclusions() -> layout.ExclusionSet needs { marrow.UiV2 } {
+    let z: marrow.Rect = jhk_empty_rect()
+    jhk_collect_external_exclusions(z, z, z, z)
 }
 
 priv fn jhk_build_sdk_overlay_view(

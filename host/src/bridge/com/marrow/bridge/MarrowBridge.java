@@ -55,6 +55,8 @@ public final class MarrowBridge {
     public static volatile DefaultAttributesWrapper defaultAttributesWrapper;
     /** Optional wrapper invoked by patched {@code CustomPacketPayload.codec} after collecting the vanilla map. */
     public static volatile CustomPayloadCodecMapWrapper customPayloadCodecMapWrapper;
+    /** Optional hook invoked by patched {@code KeyMapping} / {@code KeyBinding} reset and conflict checks. */
+    public static volatile KeybindHook keybindHook;
     /** Optional 1.21.1 listener for per-vertex {@code mc_Entity} sidecar VBO recording and lifecycle. */
     public static volatile ChunkEntityHook21 chunkEntityHook21;
     /** Retained fallback invokers so in-flight 1.21.1 section compiles complete cleanly across uninstall. */
@@ -123,6 +125,18 @@ public final class MarrowBridge {
     /** Optional host-side wrapper for the {@code CustomPacketPayload.codec} lookup map. */
     public interface CustomPayloadCodecMapWrapper {
         Map<?, ?> wrap(Map<?, ?> vanillaCodecMap);
+    }
+
+    /** Optional host-side listener invoked by patched {@code KeyMapping} and {@code KeyBinding} hooks. */
+    public interface KeybindHook {
+        /** Invoked at the tail of {@code KeyMapping.resetMapping()} or {@code KeyBinding.resetKeyBindingArrayAndHash()}. */
+        void onResetMapping();
+
+        /**
+         * Returns {@code true} when {@code KeyMapping.same(other)} should return {@code false}
+         * immediately so Marrow-registered keybinds do not trigger false conflict highlights.
+         */
+        boolean shouldSuppressConflict(Object first, Object second);
     }
 
     /**
@@ -3056,6 +3070,44 @@ public final class MarrowBridge {
     @SuppressWarnings("unchecked")
     private static <E extends Throwable> RuntimeException sneakyThrow(Throwable t) throws E {
         throw (E) t;
+    }
+
+    /** Installs or clears the optional {@link KeybindHook} callback. */
+    public static void setKeybindHook(KeybindHook hook) {
+        keybindHook = hook;
+    }
+
+    /**
+     * Bootstrap trampoline invoked at the tail of patched {@code KeyMapping.resetMapping()}
+     * and {@code KeyBinding.resetKeyBindingArrayAndHash()}.
+     */
+    public static void onKeybindResetMapping() {
+        KeybindHook h = keybindHook;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.onResetMapping();
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onKeybindResetMapping", t);
+        }
+    }
+
+    /**
+     * Bootstrap trampoline invoked at the head of patched {@code KeyMapping.same(KeyMapping)}.
+     * Returns {@code true} to veto the comparison to {@code false}.
+     */
+    public static boolean shouldSuppressKeybindConflict(Object first, Object second) {
+        KeybindHook h = keybindHook;
+        if (h == null || first == null || second == null || first == second) {
+            return false;
+        }
+        try {
+            return h.shouldSuppressConflict(first, second);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("shouldSuppressKeybindConflict", t);
+            return false;
+        }
     }
 
     /** Installs or clears the optional {@link CustomPayloadCodecMapWrapper} callback. */

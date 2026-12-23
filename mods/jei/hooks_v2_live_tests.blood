@@ -3651,3 +3651,196 @@ test "jei_v2_escape_blurs_search_across_tick_and_hud_and_rejoin_shows_mod_screen
     }
 }
 
+test "jei_v2_live_stale_snapshot_screen_open_never_cancels_3d_play" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+
+    let k_planks: u64 = content.CanonicalKey.item("minecraft", "oak_planks").id_hash
+    let vcat_hex: str = prim.encode_hex_bytes(jvl_t_build_vcat_1400(false).view_of())
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 0.5f64, y: 64.0f64, z: 0.5f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, vcat_hex)
+        let stale: JeiLiveSnapshot = JeiLiveSnapshot.default()
+        stale.visible = true
+        stale.screen_open = true
+        stale.active_screen_id = 77u32
+        stale.active_screen_rev = 3u32
+        stale.hovered_key = k_planks
+        let _: bool = jhk_save_live_snapshot_blob(stale)
+
+        // Ensure stale last_ov_rect / hovered_key cannot trap 3D play input.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 1147i32
+            s.viewport_h = 480i32
+            let _ = s.config.insert("ui.mc_container_screen", "0")
+            s.pointer_x = 1050.0f32
+            s.pointer_y = 120.0f32
+        })
+        marrow.sim_set_gui_screen(sim, false, 0u32)
+        on_init()
+        on_client_tick()
+
+        match jhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let b: JhkLiveBox = move slot
+                b.last_ov_rect = marrow.rect(921.0f32, 6.0f32, 220.0f32, 468.0f32)
+                b.state.state.hovered_key = k_planks
+                b.state.active_screen_id = 77u32
+                b.snap.screen_open = true
+                jhk_release_live_box(handle, persisted, move b)
+            }
+            .Busy => assert false,
+            .Missing => assert false,
+        }
+
+        let keys: [u32; 3] = [marrow.KEY_A, marrow.KEY_R, marrow.KEY_U]
+        let ki: u64 = 0u64
+        while ki < keys.len() {
+            marrow.sim_set_key(sim, keys[ki], true)
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            marrow.sim_set_key(sim, keys[ki], false)
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            ki += 1u64
+        }
+        let btns: [u32; 3] = [1u32, 2u32, 4u32]
+        let bi: u64 = 0u64
+        while bi < btns.len() {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.mouse_buttons = btns[bi]
+            })
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.mouse_buttons = 0u32
+            })
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert !marrow.sim_event_cancelled(sim)
+            bi += 1u64
+        }
+
+        assert jhk_inspect_live_hydration().active_screen_id == 0u32
+        match jhk_try_claim_existing() {
+            .Ready { handle, persisted, slot } => {
+                let b: JhkLiveBox = move slot
+                assert !b.snap.screen_open
+                assert b.state.active_screen_id == 0u32
+                assert b.state.state.hovered_key == 0u64
+                assert b.last_ov_rect.w == 0.0f32 && b.last_ov_rect.h == 0.0f32
+                jhk_release_live_box(handle, persisted, move b)
+            }
+            .Busy => assert false,
+            .Missing => assert false,
+        }
+        on_shutdown()
+    }
+}
+
+test "jei_v2_live_page_arrows_cancel_over_inventory_without_close_screen" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    let closes: std.sync.Shared<std.sync.Mutex<u32>> = std.sync.Shared.new_mutex<u32>(0u32)
+    defer std.sync.Shared.release_mutex(move closes)
+
+    let vcat_hex: str = prim.encode_hex_bytes(jvl_t_build_vcat_1400(false).view_of())
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 0.5f64, y: 64.0f64, z: 0.5f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    })
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { marrow.WorldWrite = JvlCountingWorldWrite(sim, closes) } {
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, vcat_hex)
+        // 3440x1440 at guiScale 3 -> 1147x480 logical viewport with vanilla InventoryScreen open.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 1147i32
+            s.viewport_h = 480i32
+            let _ = s.config.insert("ui.mc_container_screen", "1")
+            let _ = s.config.insert("ui.mc_creative_screen", "0")
+        })
+        marrow.sim_set_gui_screen(sim, true, 0u32)
+        on_init()
+        on_client_tick()
+        jvl_t_clear_frame_all(sim)
+        on_hud_2d()
+
+        let .Some(ov_r) = jvl_t_find_excl_by_id(sim, "jei.overlay.excl") else { assert false; return }
+        let inset: f32 = JEI_GRID_BORDER_PADDING.to_f32()
+        let nav_h: f32 = JEI_GRID_NAV_HEIGHT.to_f32()
+        let prev_cx: f32 = ov_r.x + inset + nav_h * 0.5f32
+        let next_cx: f32 = ov_r.x + ov_r.w - inset - nav_h * 0.5f32
+        let nav_cy: f32 = ov_r.y + inset + nav_h * 0.5f32
+
+        // Press and release on '>' and '<' must cancel and never invoke close_screen().
+        let pts_x: [f32; 2] = [next_cx, prev_cx]
+        let pi: u64 = 0u64
+        while pi < pts_x.len() {
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.pointer_x = pts_x[pi]
+                s.pointer_y = nav_cy
+                s.mouse_buttons = 1u32
+            })
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert marrow.sim_event_cancelled(sim)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+                s.mouse_buttons = 0u32
+            })
+            marrow.sim_set_event_cancelled(sim, false)
+            on_input()
+            assert marrow.sim_event_cancelled(sim)
+            pi += 1u64
+        }
+
+        // Dispatching '>' and '<' clicks advances and rewinds pages without closing the screen.
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.clicks.insert("jei.overlay.next")
+        })
+        on_hud_2d()
+        assert jei_load_live_snapshot().page == 1u32
+        jvl_t_clear_frame_all(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            let _ = s.clicks.insert("jei.overlay.prev")
+        })
+        on_hud_2d()
+        assert jei_load_live_snapshot().page == 0u32
+
+        // After viewport resize (last_hud_vw != vw) with prior jei.overlay.excl still in UiV2 exclusions,
+        // clicking '>' at the new right-panel edge still cancels via the self-exclusion-filtered fallback.
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.viewport_w = 860i32
+            s.viewport_h = 360i32
+            s.pointer_x = 860.0f32 - JHK_PANEL_MARGIN - inset - nav_h * 0.5f32
+            s.pointer_y = JHK_PANEL_MARGIN + inset + nav_h * 0.5f32
+            s.mouse_buttons = 1u32
+        })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert marrow.sim_event_cancelled(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.mouse_buttons = 0u32
+        })
+        marrow.sim_set_event_cancelled(sim, false)
+        on_input()
+        assert marrow.sim_event_cancelled(sim)
+
+        assert std.sync.Shared.with_mutex<u32, u32>(closes, |mut c: u32| -> u32 { c }) == 0u32
+        on_shutdown()
+        }
+    }
+}
+

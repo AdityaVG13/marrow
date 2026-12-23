@@ -357,7 +357,7 @@ public final class MinecraftAdapter21
     private final AtomicInteger chunkIngestGen = new AtomicInteger();
     private final short[] paletteScratch = new short[ChunkIngestBridge.MAX_INDIRECT_PALETTE_LEN];
     private final short[] uniformPaletteScratch1 = new short[1];
-    private final int[] lightFillScratch = new int[1];
+    private final int[] lightFillScratch = new int[2];
     private final int[] biomesScratch = new int[ChunkIngestBridge.BIOME_COUNT];
     private volatile Object vesselMmdl2BiomeLevel;
     private Object cachedBiomeRegistryLevel;
@@ -366,7 +366,11 @@ public final class MinecraftAdapter21
     private static final int PENDING_INGEST_RETRY_MAX = 32_768;
     private static final int PENDING_INGEST_RETRY_BUDGET = 512;
     private static final int PENDING_LIGHT_RETRY_MAX = 16_384;
-    private static final int PENDING_LIGHT_RETRY_BUDGET = 256;
+    private static final int PENDING_LIGHT_RETRY_BUDGET = 16;
+    private static final int OVERWORLD_SKY_RETRY_MIN_SECTION_Y = 4;
+    static final int LIGHT_LAYER_UNAVAILABLE = 0;
+    static final int LIGHT_LAYER_PRESENT = 1;
+    static final int LIGHT_LAYER_MISSING = -1;
     private static final long[] LIGHT_RETRY_DELAY_TICKS = new long[] { 2L, 10L, 40L, 120L };
     private final long[] dirtyDedupKeys = new long[DIRTY_DEDUP_SIZE];
     private int dirtyDedupCount;
@@ -1382,7 +1386,8 @@ public final class MinecraftAdapter21
                 syncViewport(hnd, mc);
                 runtime.flushInputToHostFrame();
             } else {
-                runtime.inputNormalizer().updateGlfwViewport(w, h, w, h, 0);
+                int fallbackScale = resolveFallbackGuiScale(hnd, mc);
+                runtime.inputNormalizer().updateGlfwViewport(w, h, w, h, fallbackScale);
             }
         }
         ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
@@ -3209,13 +3214,17 @@ public final class MinecraftAdapter21
         return packed & 0x00FF_FFFF_FFFF_FFFFL;
     }
 
-    private static boolean isAllZeroBytes(byte[] data) {
-        for (int i = 0; i < data.length; i++) {
-            if (data[i] != 0) {
-                return false;
-            }
+    /**
+     * Returns {@code true} when a section's light layer is genuinely absent ({@code null}) and
+     * warrants a delayed retry. Underground Overworld sections ({@code sy < 4}) legitimately omit
+     * sky {@code DataLayer}s, and any present all-zero {@code DataLayer} represents real darkness
+     * rather than missing light.
+     */
+    static boolean shouldRetrySectionLight(int dim, int sy, int skyState, int blkState) {
+        if (dim == 0) {
+            return sy >= OVERWORLD_SKY_RETRY_MIN_SECTION_Y && skyState == LIGHT_LAYER_MISSING;
         }
-        return true;
+        return blkState == LIGHT_LAYER_MISSING && skyState != LIGHT_LAYER_PRESENT;
     }
 
     private void scheduleLightRetryIfAbsent(int sx, int sy, int sz) {
@@ -3363,17 +3372,15 @@ public final class MinecraftAdapter21
                     continue;
                 }
                 Object sectionPos = hnd.mSectionPosOf3 != null ? hnd.mSectionPosOf3.invoke(sx, sy, sz) : null;
-                boolean stillDark;
+                boolean stillMissing;
                 synchronized (chunkIngestLock) {
-                    byte[] skyArr = readDataLayer(hnd, skyListener, sectionPos, lightFillScratch);
-                    int skyFill = lightFillScratch[0];
-                    byte[] blkArr = readDataLayer(hnd, blkListener, sectionPos, lightFillScratch);
-                    int blkFill = lightFillScratch[0];
-                    boolean skyZero = (skyArr == null) ? (skyFill == 0) : isAllZeroBytes(skyArr);
-                    boolean blkZero = (blkArr == null) ? (blkFill == 0) : isAllZeroBytes(blkArr);
-                    stillDark = (dim == 0) ? skyZero : (skyZero && blkZero);
+                    readDataLayer(hnd, skyListener, sectionPos, lightFillScratch);
+                    int skyState = lightFillScratch[1];
+                    readDataLayer(hnd, blkListener, sectionPos, lightFillScratch);
+                    int blkState = lightFillScratch[1];
+                    stillMissing = shouldRetrySectionLight(dim, sy, skyState, blkState);
                 }
-                if (!stillDark) {
+                if (!stillMissing) {
                     if (!ingestSection(hnd, dim, sx, sy, sz, section, skyListener, blkListener, true, false)) {
                         enqueueIngestRetry(sx, sy, sz);
                     }
@@ -7295,7 +7302,11 @@ public final class MinecraftAdapter21
                         int rw = (int) hnd.gRtWidth.invokeExact(rt);
                         int rh = (int) hnd.gRtHeight.invokeExact(rt);
                         if (rw > 0 && rh > 0) {
-                            runtime.inputNormalizer().updateGlfwViewport(rw, rh, rw, rh, 0);
+                            InputDpiNormalizer.Viewport curVp = runtime.inputNormalizer().getCurrentViewport();
+                            int fallbackScale = resolveFallbackGuiScale(hnd, mc);
+                            int curWinW = (curVp.fbWidth == rw && curVp.rawWindowWidth > 0) ? curVp.rawWindowWidth : rw;
+                            int curWinH = (curVp.fbHeight == rh && curVp.rawWindowHeight > 0) ? curVp.rawWindowHeight : rh;
+                            runtime.inputNormalizer().updateGlfwViewport(rw, rh, curWinW, curWinH, fallbackScale);
                         }
                     }
                 }
@@ -7470,6 +7481,27 @@ public final class MinecraftAdapter21
                 }
             }
         }
+    }
+
+    private int resolveFallbackGuiScale(Handles hnd, Object mc) {
+        if (hnd != null && mc != null && hnd.mMcWindow != null && hnd.mWinGuiScale != null) {
+            try {
+                Object win = hnd.mMcWindow.invokeExact(mc);
+                if (win != null) {
+                    int scale = (int) Math.round((double) hnd.mWinGuiScale.invokeExact(win));
+                    if (scale >= InputDpiNormalizer.MIN_GUI_SCALE) {
+                        return scale;
+                    }
+                }
+            } catch (Throwable t) {
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                handleInvokeError("Window.getGuiScale", t);
+            }
+        }
+        int prev = runtime.inputNormalizer().getCurrentViewport().intGuiScale;
+        return prev >= InputDpiNormalizer.MIN_GUI_SCALE ? prev : InputDpiNormalizer.MIN_GUI_SCALE;
     }
 
     private void syncViewport(Handles hnd, Object mc) {
@@ -12235,13 +12267,16 @@ public final class MinecraftAdapter21
 
     private byte[] readDataLayer(Handles hnd, Object listener, Object sectionPos, int[] outFill) throws Throwable {
         outFill[0] = 0;
+        outFill[1] = LIGHT_LAYER_UNAVAILABLE;
         if (listener == null || sectionPos == null || hnd.mLayerLightGetDataLayer == null) {
             return null;
         }
         Object layer = hnd.mLayerLightGetDataLayer.invoke(listener, sectionPos);
         if (layer == null) {
+            outFill[1] = LIGHT_LAYER_MISSING;
             return null;
         }
+        outFill[1] = LIGHT_LAYER_PRESENT;
         if (hnd.mDataLayerIsEmpty != null && (boolean) hnd.mDataLayerIsEmpty.invoke(layer)) {
             return null;
         }
@@ -12270,13 +12305,9 @@ public final class MinecraftAdapter21
     }
 
     private void recordIngestedSectionLightState(
-        int dim, int sx, int sy, int sz, byte[] skyArr, int skyFill, byte[] blkArr, int blkFill,
-        boolean trackLightRetry
+        int dim, int sx, int sy, int sz, int skyState, int blkState, boolean trackLightRetry
     ) {
-        boolean skyZero = (skyArr == null) ? (skyFill == 0) : isAllZeroBytes(skyArr);
-        boolean blkZero = (blkArr == null) ? (blkFill == 0) : isAllZeroBytes(blkArr);
-        boolean dark = (dim == 0) ? skyZero : (skyZero && blkZero);
-        if (dark) {
+        if (shouldRetrySectionLight(dim, sy, skyState, blkState)) {
             if (trackLightRetry) {
                 scheduleLightRetryIfAbsent(sx, sy, sz);
             }
@@ -12299,15 +12330,17 @@ public final class MinecraftAdapter21
         synchronized (chunkIngestLock) {
             byte[] skyArr = readDataLayer(hnd, skyListener, sectionPos, lightFillScratch);
             int skyFill = lightFillScratch[0];
+            int skyState = lightFillScratch[1];
             byte[] blkArr = readDataLayer(hnd, blkListener, sectionPos, lightFillScratch);
             int blkFill = lightFillScratch[0];
+            int blkState = lightFillScratch[1];
 
             if (hnd.mSectionHasOnlyAir != null && (boolean) hnd.mSectionHasOnlyAir.invoke(section)) {
                 boolean wrote = ChunkIngestBridge.writeUniform(ring, dim, sx, sy, sz, gen, playerEdit, 0,
                     skyFill, blkFill, skyArr, blkArr, null);
                 if (wrote) {
                     chunkSectionsIngested++;
-                    recordIngestedSectionLightState(dim, sx, sy, sz, skyArr, skyFill, blkArr, blkFill, trackLightRetry);
+                    recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry);
                 }
                 recordUniformOpacity21Locked(dim, sx, sy, sz, 0);
                 return wrote;
@@ -12345,7 +12378,7 @@ public final class MinecraftAdapter21
                     skyFill, blkFill, skyArr, blkArr, uniBiomes);
                 if (wrote) {
                     chunkSectionsIngested++;
-                    recordIngestedSectionLightState(dim, sx, sy, sz, skyArr, skyFill, blkArr, blkFill, trackLightRetry);
+                    recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry);
                 }
                 recordUniformOpacity21Locked(dim, sx, sy, sz, gid);
                 return wrote;
@@ -12372,7 +12405,7 @@ public final class MinecraftAdapter21
                         skyFill, blkFill, skyArr, blkArr, biomes64);
                     if (wrote) {
                         chunkSectionsIngested++;
-                        recordIngestedSectionLightState(dim, sx, sy, sz, skyArr, skyFill, blkArr, blkFill, trackLightRetry);
+                        recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry);
                     }
                     recordUniformOpacity21Locked(dim, sx, sy, sz, 0);
                     return wrote;
@@ -12381,7 +12414,7 @@ public final class MinecraftAdapter21
                     dim, sx, sy, sz, gen, paletteScratch, palSize, rawLongs, expectedLongs, skyArr, blkArr, biomes64);
                 if (wrote) {
                     chunkSectionsIngested++;
-                    recordIngestedSectionLightState(dim, sx, sy, sz, skyArr, skyFill, blkArr, blkFill, trackLightRetry);
+                    recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry);
                 }
                 recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_INDIRECT_PALETTED, bpe,
                     paletteScratch, palSize, rawLongs, expectedLongs);
@@ -12391,7 +12424,7 @@ public final class MinecraftAdapter21
                     dim, sx, sy, sz, gen, null, 0, rawLongs, expectedLongs, skyArr, blkArr, biomes64);
                 if (wrote) {
                     chunkSectionsIngested++;
-                    recordIngestedSectionLightState(dim, sx, sy, sz, skyArr, skyFill, blkArr, blkFill, trackLightRetry);
+                    recordIngestedSectionLightState(dim, sx, sy, sz, skyState, blkState, trackLightRetry);
                 }
                 recordSectionOpacity21Locked(dim, sx, sy, sz, ChunkIngestBridge.OP_DIRECT_GLOBAL, bpe,
                     null, 0, rawLongs, expectedLongs);

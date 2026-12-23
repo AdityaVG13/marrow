@@ -47,6 +47,10 @@ public final class HostCoreAgent {
     /** Internal JVM name of LWJGL 3's GLFW entry-point class. */
     public static final String GLFW_INTERNAL_NAME = "org/lwjgl/glfw/GLFW";
 
+    private static final String BRIDGE_INTERNAL_NAME = "com/marrow/bridge/MarrowBridge";
+    private static final String MOJANG_KEY_MAPPING = "net/minecraft/client/KeyMapping";
+    private static final String MCP_KEY_BINDING_17 = "net/minecraft/client/settings/KeyBinding";
+
     private static final int GLFW_FOCUSED = 0x00020001;
     private static final int GLFW_VISIBLE = 0x00020004;
     private static final int GLFW_AUTO_ICONIFY = 0x00020006;
@@ -165,6 +169,87 @@ public final class HostCoreAgent {
                 return null;
             }
         }
+    }
+
+    private static String resolveKeyMappingInternalName(int mcVersion, SymbolTable symbols) {
+        if (symbols == null) {
+            return null;
+        }
+        String canonical;
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            canonical = MCP_KEY_BINDING_17;
+        } else if (mcVersion == HostAbi.MC_1_21_1 || mcVersion >= HostAbi.MC_26_1_2) {
+            canonical = MOJANG_KEY_MAPPING;
+        } else {
+            return null;
+        }
+        String mapped = symbols.findClass(canonical);
+        return (mapped != null && !mapped.isEmpty()) ? mapped : null;
+    }
+
+    private static List<ClassFilePatcherV2.MethodHook> buildKeyMappingHooks(
+        int mcVersion, SymbolTable symbols, String mappedClass
+    ) {
+        if (symbols == null || mappedClass == null || mappedClass.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<ClassFilePatcherV2.MethodHook> hooks = new ArrayList<ClassFilePatcherV2.MethodHook>(2);
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            SymbolTable.Entry reset = symbols.findMethod(MCP_KEY_BINDING_17, "resetKeyBindingArrayAndHash", "()V");
+            if (reset != null && !reset.name().isEmpty()) {
+                hooks.add(ClassFilePatcherV2.MethodHook.tail(
+                    reset.name(), "()V", BRIDGE_INTERNAL_NAME, "onKeybindResetMapping", "()V"
+                ));
+            }
+        } else if (mcVersion == HostAbi.MC_1_21_1 || mcVersion >= HostAbi.MC_26_1_2) {
+            SymbolTable.Entry reset = symbols.findMethod(MOJANG_KEY_MAPPING, "resetMapping", "()V");
+            if (reset != null && !reset.name().isEmpty()) {
+                hooks.add(ClassFilePatcherV2.MethodHook.tail(
+                    reset.name(), "()V", BRIDGE_INTERNAL_NAME, "onKeybindResetMapping", "()V"
+                ));
+            }
+            SymbolTable.Entry same = symbols.findMethod(
+                MOJANG_KEY_MAPPING, "same", "(L" + MOJANG_KEY_MAPPING + ";)Z"
+            );
+            if (same != null && !same.name().isEmpty()) {
+                String runtimeDesc = (same.desc() != null && !same.desc().isEmpty())
+                    ? same.desc()
+                    : ("(L" + mappedClass + ";)Z");
+                hooks.add(ClassFilePatcherV2.MethodHook.headVeto(
+                    same.name(),
+                    runtimeDesc,
+                    BRIDGE_INTERNAL_NAME,
+                    "shouldSuppressKeybindConflict",
+                    "(Ljava/lang/Object;Ljava/lang/Object;)Z",
+                    ClassFilePatcherV2.Arg.ALOAD_0,
+                    ClassFilePatcherV2.Arg.ALOAD_1
+                ));
+            }
+        }
+        return hooks.isEmpty() ? Collections.<ClassFilePatcherV2.MethodHook>emptyList() : Collections.unmodifiableList(hooks);
+    }
+
+    /**
+     * Patches Minecraft's {@code KeyMapping} ({@code 1.21.1} / {@code 26.1.2}) or
+     * {@code KeyBinding} ({@code 1.7.10}) classfile bytes so {@code resetMapping()} /
+     * {@code resetKeyBindingArrayAndHash()} restores vanilla lookup entries at its tail and
+     * {@code same(KeyMapping)} vetoes disjoint-context / mismatched-modifier Marrow comparisons.
+     *
+     * @return patched classfile bytes, or {@code null} when no target method matched or input is {@code null}
+     */
+    public static byte[] patchKeyMapping(byte[] classfileBuffer, int mcVersion, SymbolTable symbols) {
+        if (classfileBuffer == null || symbols == null) {
+            return null;
+        }
+        String mapped = resolveKeyMappingInternalName(mcVersion, symbols);
+        if (mapped == null) {
+            return null;
+        }
+        List<ClassFilePatcherV2.MethodHook> hooks = buildKeyMappingHooks(mcVersion, symbols, mapped);
+        if (hooks.isEmpty()) {
+            return null;
+        }
+        return ClassFilePatcherV2.patch(classfileBuffer, hooks);
     }
 
     private HostCoreAgent() {}
@@ -552,6 +637,8 @@ public final class HostCoreAgent {
     public static final class CoreClassTransformer implements ClassFileTransformer {
         private final boolean headless;
         private final boolean dedicatedServer;
+        private final String keyMappingInternalName;
+        private final List<ClassFilePatcherV2.MethodHook> keyMappingHooks;
         private final McptLowerer lowerer;
         private final TransformCache cache;
         private final HostDiagRing diag;
@@ -585,6 +672,17 @@ public final class HostCoreAgent {
             Objects.requireNonNull(symbols, "symbols");
             this.headless = headless;
             this.dedicatedServer = dedicatedServer;
+            String kmInternal = dedicatedServer ? null : resolveKeyMappingInternalName(mcVersion, symbols);
+            List<ClassFilePatcherV2.MethodHook> kmHooks = kmInternal != null
+                ? buildKeyMappingHooks(mcVersion, symbols, kmInternal)
+                : Collections.<ClassFilePatcherV2.MethodHook>emptyList();
+            if (kmHooks.isEmpty()) {
+                this.keyMappingInternalName = null;
+                this.keyMappingHooks = Collections.emptyList();
+            } else {
+                this.keyMappingInternalName = kmInternal;
+                this.keyMappingHooks = kmHooks;
+            }
             this.cache = cache;
             this.diag = Objects.requireNonNull(diag, "diag");
             this.lowerer = McptLowerer.compile(
@@ -635,6 +733,7 @@ public final class HostCoreAgent {
         public boolean mayTransformClass(String internalName) {
             return !isExcludedClass(internalName)
                 && ((headless && GLFW_INTERNAL_NAME.equals(internalName))
+                    || (keyMappingInternalName != null && keyMappingInternalName.equals(internalName))
                     || lowerer.mayTransformClass(internalName));
         }
 
@@ -682,6 +781,31 @@ public final class HostCoreAgent {
                     return null;
                 }
             }
+            byte[] inputBytes = classfileBuffer;
+            boolean keyMappingPatched = false;
+            if (keyMappingInternalName != null && keyMappingInternalName.equals(className)) {
+                try {
+                    byte[] kmPatched = ClassFilePatcherV2.patch(classfileBuffer, keyMappingHooks);
+                    if (kmPatched != null) {
+                        inputBytes = kmPatched;
+                        keyMappingPatched = true;
+                    }
+                } catch (Throwable t) {
+                    errorCount.incrementAndGet();
+                    diag.error("TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                }
+                if (!lowerer.mayTransformClass(className)) {
+                    if (!keyMappingPatched) {
+                        skippedCount.incrementAndGet();
+                        return null;
+                    }
+                    transformedCount.incrementAndGet();
+                    return inputBytes;
+                }
+            }
             if (!lowerer.mayTransformClass(className)) {
                 return null;
             }
@@ -697,34 +821,42 @@ public final class HostCoreAgent {
                 byte[] patched;
                 if (targeted) {
                     if (cache != null) {
-                        byte[] cached = cache.get(cacheKey, classfileBuffer);
+                        byte[] cached = cache.get(cacheKey, inputBytes);
                         if (cached != null) {
                             lowerer.recordVerifiedRendererType(loader, className, cached);
                             transformedCount.incrementAndGet();
                             return cached;
                         }
                     }
-                    patched = lowerer.transform(loader, snap, className, classfileBuffer);
+                    patched = lowerer.transform(loader, snap, className, inputBytes);
                 } else {
-                    McptLowerer.ClassPlan plan = lowerer.lower(loader, snap, className, classfileBuffer);
+                    McptLowerer.ClassPlan plan = lowerer.lower(loader, snap, className, inputBytes);
                     if (plan.isEmpty()) {
+                        if (keyMappingPatched) {
+                            transformedCount.incrementAndGet();
+                            return inputBytes;
+                        }
                         return null;
                     }
                     if (cache != null) {
-                        byte[] cached = cache.get(cacheKey, classfileBuffer);
+                        byte[] cached = cache.get(cacheKey, inputBytes);
                         if (cached != null) {
                             transformedCount.incrementAndGet();
                             return cached;
                         }
                     }
-                    patched = plan.apply(classfileBuffer);
+                    patched = plan.apply(inputBytes);
                 }
                 if (patched == null) {
+                    if (keyMappingPatched) {
+                        transformedCount.incrementAndGet();
+                        return inputBytes;
+                    }
                     skippedCount.incrementAndGet();
                     return null;
                 }
                 if (cache != null) {
-                    cache.put(cacheKey, classfileBuffer, patched);
+                    cache.put(cacheKey, inputBytes, patched);
                 }
                 transformedCount.incrementAndGet();
                 return patched;
@@ -881,6 +1013,8 @@ public final class HostCoreAgent {
         private static volatile com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper activePreviousDefaultAttributesWrapper;
         private static volatile com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper activeCustomPayloadCodecMapWrapper;
         private static volatile com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper activePreviousCustomPayloadCodecMapWrapper;
+        private static volatile com.marrow.bridge.MarrowBridge.KeybindHook activeKeybindHook;
+        private static volatile com.marrow.bridge.MarrowBridge.KeybindHook activePreviousKeybindHook;
         private static volatile Object activeAdapter;
         private static volatile Runnable activeShutdownTask;
         private static volatile Thread activeShutdownHook;
@@ -939,6 +1073,8 @@ public final class HostCoreAgent {
             com.marrow.bridge.MarrowBridge.DefaultAttributesWrapper previousDefaultAttrsWrapper = null;
             com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper installedCodecMapWrapper = null;
             com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper previousCodecMapWrapper = null;
+            com.marrow.bridge.MarrowBridge.KeybindHook installedKeybindHook = null;
+            com.marrow.bridge.MarrowBridge.KeybindHook previousKeybindHook = null;
             Runnable adapterCleanup = null;
             try {
             String strictProp = option("marrow.abi.strict", parsedArgs, "abi_strict");
@@ -996,6 +1132,11 @@ public final class HostCoreAgent {
             CoreClassTransformer transformer = new CoreClassTransformer(
                 mcVersion, headless, server, runtime.symbolTable(), runtime.patchTable(), mcptCache, runtime.diagnostics()
             );
+            if (!server) {
+                previousKeybindHook = com.marrow.bridge.MarrowBridge.keybindHook;
+                installedKeybindHook = HostKeybindBridge.bridgeHook();
+                com.marrow.bridge.MarrowBridge.setKeybindHook(installedKeybindHook);
+            }
 
             ClassFileTransformer adapterTransformer = null;
             Object adapter = null;
@@ -1307,6 +1448,8 @@ public final class HostCoreAgent {
             activePreviousDefaultAttributesWrapper = previousDefaultAttrsWrapper;
             activeCustomPayloadCodecMapWrapper = installedCodecMapWrapper;
             activePreviousCustomPayloadCodecMapWrapper = previousCodecMapWrapper;
+            activeKeybindHook = installedKeybindHook;
+            activePreviousKeybindHook = previousKeybindHook;
             activeAdapter = adapter;
             activeShutdownTask = shutdownTask;
             activeInstrumentation = inst;
@@ -1340,6 +1483,7 @@ public final class HostCoreAgent {
                     restoreCustomPayloadCodecMapWrapperIfOwned(
                         installedCodecMapWrapper, previousCodecMapWrapper
                     );
+                    restoreKeybindHookIfOwned(installedKeybindHook, previousKeybindHook);
                     if (adapterCleanup != null) {
                         try {
                             adapterCleanup.run();
@@ -1415,6 +1559,17 @@ public final class HostCoreAgent {
                     && com.marrow.bridge.MarrowBridge.defaultAttributesWrapper == installed) {
                 // Defer the wrapper write while any deferred entity registration is in flight.
                 ProxyEntityFactory.restoreDefaultAttributesWrapper(previous);
+            }
+        }
+
+        private static void restoreKeybindHookIfOwned(
+            com.marrow.bridge.MarrowBridge.KeybindHook installed,
+            com.marrow.bridge.MarrowBridge.KeybindHook previous
+        ) {
+            if (installed != null
+                    && installed != previous
+                    && com.marrow.bridge.MarrowBridge.keybindHook == installed) {
+                com.marrow.bridge.MarrowBridge.setKeybindHook(previous);
             }
         }
 
@@ -1520,6 +1675,8 @@ public final class HostCoreAgent {
                 activePreviousDefaultAttributesWrapper = null;
                 activeCustomPayloadCodecMapWrapper = null;
                 activePreviousCustomPayloadCodecMapWrapper = null;
+                activeKeybindHook = null;
+                activePreviousKeybindHook = null;
                 activeAdapter = null;
                 activeShutdownTask = null;
                 activeShutdownHook = null;
@@ -1543,6 +1700,8 @@ public final class HostCoreAgent {
                 activeCustomPayloadCodecMapWrapper;
             com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper previousCodecWrapper =
                 activePreviousCustomPayloadCodecMapWrapper;
+            com.marrow.bridge.MarrowBridge.KeybindHook installedKbHook = activeKeybindHook;
+            com.marrow.bridge.MarrowBridge.KeybindHook previousKbHook = activePreviousKeybindHook;
             activeRuntime = null;
             activeTransformer = null;
             activeAdapterTransformer = null;
@@ -1551,6 +1710,8 @@ public final class HostCoreAgent {
             activePreviousDefaultAttributesWrapper = null;
             activeCustomPayloadCodecMapWrapper = null;
             activePreviousCustomPayloadCodecMapWrapper = null;
+            activeKeybindHook = null;
+            activePreviousKeybindHook = null;
             activeAdapter = null;
             activeShutdownTask = null;
             activeShutdownHook = null;
@@ -1575,6 +1736,7 @@ public final class HostCoreAgent {
             }
             restoreDefaultAttributesWrapperIfOwned(installedWrapper, previousWrapper);
             restoreCustomPayloadCodecMapWrapperIfOwned(installedCodecWrapper, previousCodecWrapper);
+            restoreKeybindHookIfOwned(installedKbHook, previousKbHook);
             if (task != null) {
                 task.run();
             }

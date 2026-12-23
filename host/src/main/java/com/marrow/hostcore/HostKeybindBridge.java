@@ -1,7 +1,11 @@
 package com.marrow.hostcore;
 
+import com.marrow.bridge.MarrowBridge;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
+import java.lang.ref.Reference;
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.lang.reflect.Array;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -18,12 +22,14 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 /**
  * Pure Java 8 bridge that mirrors {@code MCNT} {@code TBL_KEYBIND} entries into vanilla
@@ -62,6 +68,15 @@ public final class HostKeybindBridge {
     /** LWJGL 2 {@code Keyboard.KEY_NONE} sentinel ({@code 0}). */
     public static final int LWJGL2_KEY_NONE = 0;
 
+    /** Activation context matching {@code content.KEYCTX_INGAME} ({@code 0}). */
+    public static final int KEYCTX_INGAME = 0;
+    /** Activation context matching {@code content.KEYCTX_GUI} ({@code 1}). */
+    public static final int KEYCTX_GUI = 1;
+    /** Activation context matching {@code content.KEYCTX_UNIVERSAL} ({@code 2}). */
+    public static final int KEYCTX_UNIVERSAL = 2;
+    /** Activation context matching {@code content.KEYCTX_ANY} ({@code 3}). */
+    public static final int KEYCTX_ANY = 3;
+
     private static final int GLFW_KEY_UNKNOWN = -1;
     private static final int GLFW_KEY_MIN = 32;
     private static final int MARROW_MOUSE_MAX = 8;
@@ -75,9 +90,11 @@ public final class HostKeybindBridge {
     private static final String DIAG_MISSING = "KEYBIND_MISSING_SYMBOL";
     private static final String DIAG_CAP = "KEYBIND_CAP_REACHED";
     private static final String DIAG_READ = "KEYBIND_READ_WARN";
+    private static final String DIAG_RESTORE = "KEYBIND_RESTORE_WARN";
 
     private static final String M_GAME_SETTINGS_17 = "net/minecraft/client/settings/GameSettings";
     private static final String M_KEY_BINDING_17 = "net/minecraft/client/settings/KeyBinding";
+    private static final String M_INT_HASH_MAP_17 = "net/minecraft/util/IntHashMap";
     private static final String M_OPTIONS = "net/minecraft/client/Options";
     private static final String M_KEY_MAPPING = "net/minecraft/client/KeyMapping";
     private static final String M_KEY_CATEGORY_26 = "net/minecraft/client/KeyMapping$Category";
@@ -86,6 +103,29 @@ public final class HostKeybindBridge {
     private static final String M_INPUT_TYPE = "com/mojang/blaze3d/platform/InputConstants$Type";
 
     private static final MethodHandles.Lookup LOOKUP = MethodHandles.lookup();
+
+    private static final Object TRACKING_LOCK = new Object();
+    private static final Set<Class<?>> TRACKED_CLASSES =
+        Collections.newSetFromMap(new WeakHashMap<Class<?>, Boolean>());
+    private static final ClassValue<TrackedKeyClass> CLASS_STATE = new ClassValue<TrackedKeyClass>() {
+        @Override
+        protected TrackedKeyClass computeValue(Class<?> type) {
+            return new TrackedKeyClass();
+        }
+    };
+    private static final IdentityProbe LOOKUP_PROBE = new IdentityProbe();
+    private static volatile boolean hasAnyTracked;
+    private static final MarrowBridge.KeybindHook BRIDGE_HOOK = new MarrowBridge.KeybindHook() {
+        @Override
+        public void onResetMapping() {
+            HostKeybindBridge.onResetMapping();
+        }
+
+        @Override
+        public boolean shouldSuppressConflict(Object first, Object second) {
+            return HostKeybindBridge.shouldSuppressConflict(first, second);
+        }
+    };
 
     private static final Set<String> VANILLA_CATEGORIES_26 = buildVanillaCategories26();
     private static final int[] LWJGL2_TO_GLFW = buildLwjgl2ToGlfw();
@@ -395,6 +435,534 @@ public final class HostKeybindBridge {
     }
 
     // -----------------------------------------------------------------------
+    // Marrow keybind ownership tracking, vanilla map restoration, and conflicts
+    // -----------------------------------------------------------------------
+
+    /** Returns the shared {@link MarrowBridge.KeybindHook} backed by this bridge's tracking state. */
+    public static MarrowBridge.KeybindHook bridgeHook() {
+        return BRIDGE_HOOK;
+    }
+
+    /**
+     * Returns {@code true} when {@code keyMapping} was created and registered by this bridge.
+     */
+    public static boolean isMarrowKeybind(Object keyMapping) {
+        if (keyMapping == null || !hasAnyTracked) {
+            return false;
+        }
+        synchronized (TRACKING_LOCK) {
+            return lookupSpecLocked(keyMapping) != null;
+        }
+    }
+
+    /**
+     * Returns the {@link KeybindSpec} associated with a Marrow-registered {@code KeyMapping} /
+     * {@code KeyBinding} instance, or {@code null} for vanilla/untracked instances.
+     */
+    public static KeybindSpec specFor(Object keyMapping) {
+        if (keyMapping == null || !hasAnyTracked) {
+            return null;
+        }
+        synchronized (TRACKING_LOCK) {
+            return lookupSpecLocked(keyMapping);
+        }
+    }
+
+    /**
+     * Returns {@code true} when two {@code KEYCTX_*} activation contexts overlap.
+     * {@link #KEYCTX_GUI} and {@link #KEYCTX_INGAME} are disjoint; {@link #KEYCTX_UNIVERSAL} and
+     * {@link #KEYCTX_ANY} overlap every context.
+     */
+    public static boolean contextsOverlap(int ctxA, int ctxB) {
+        if (ctxA == KEYCTX_UNIVERSAL || ctxA == KEYCTX_ANY
+            || ctxB == KEYCTX_UNIVERSAL || ctxB == KEYCTX_ANY) {
+            return true;
+        }
+        return ctxA == ctxB;
+    }
+
+    /**
+     * Returns {@code true} when {@code KeyMapping.same(first, second)} should be vetoed to
+     * {@code false} because the pair involves at least one Marrow-registered keybind whose
+     * activation context does not overlap or whose required modifier mask differs.
+     *
+     * <p>Vanilla keybinds default to {@link #KEYCTX_INGAME} with {@code mods = 0}, except
+     * {@code key.screenshot} and {@code key.fullscreen} which are treated as
+     * {@link #KEYCTX_UNIVERSAL}. Vanilla-vs-vanilla pairs and self-comparisons return
+     * {@code false} (never suppressed).
+     */
+    public static boolean shouldSuppressConflict(Object first, Object second) {
+        if (first == null || second == null || first == second || !hasAnyTracked) {
+            return false;
+        }
+        KeybindSpec specA;
+        KeybindSpec specB;
+        int ctxA;
+        int ctxB;
+        synchronized (TRACKING_LOCK) {
+            specA = lookupSpecLocked(first);
+            specB = lookupSpecLocked(second);
+            if (specA == null && specB == null) {
+                return false;
+            }
+            ctxA = specA != null ? specA.context : vanillaContextLocked(first);
+            ctxB = specB != null ? specB.context : vanillaContextLocked(second);
+        }
+        int modsA = specA != null ? specA.mods : 0;
+        int modsB = specB != null ? specB.mods : 0;
+        return !contextsOverlap(ctxA, ctxB) || modsA != modsB;
+    }
+
+    /**
+     * Re-purges Marrow-registered instances from every tracked vanilla lookup map using cached
+     * field/method bindings (zero {@link SymbolTable} lookups). Invoked from the tail of patched
+     * {@code KeyMapping.resetMapping()} and {@code KeyBinding.resetKeyBindingArrayAndHash()}.
+     */
+    public static void onResetMapping() {
+        if (!hasAnyTracked) {
+            return;
+        }
+        synchronized (TRACKING_LOCK) {
+            boolean anyLeft = false;
+            List<Class<?>> classes = new ArrayList<Class<?>>(TRACKED_CLASSES);
+            for (int i = 0; i < classes.size(); i++) {
+                Class<?> cls = classes.get(i);
+                TrackedKeyClass state = CLASS_STATE.get(cls);
+                state.expungeStale();
+                if (!state.owned.isEmpty()) {
+                    anyLeft = true;
+                    if (state.binding != null) {
+                        restoreLocked(state, null);
+                    }
+                }
+            }
+            hasAnyTracked = anyLeft;
+        }
+    }
+
+    /**
+     * Re-purges Marrow-registered instances from the vanilla lookup map of {@code keyMappingClass}
+     * using cached field/method bindings.
+     */
+    public static void onResetMapping(Class<?> keyMappingClass) {
+        if (keyMappingClass == null || !hasAnyTracked) {
+            return;
+        }
+        synchronized (TRACKING_LOCK) {
+            if (!TRACKED_CLASSES.contains(keyMappingClass)) {
+                return;
+            }
+            TrackedKeyClass state = CLASS_STATE.get(keyMappingClass);
+            state.expungeStale();
+            if (!state.owned.isEmpty() && state.binding != null) {
+                restoreLocked(state, null);
+            }
+        }
+    }
+
+    /**
+     * Restores vanilla's {@code KeyMapping.MAP} ({@code 1.21.1} / {@code 26.1.2}) or
+     * {@code KeyBinding.hash} ({@code 1.7.10}) so only non-Marrow keybinds occupy it, caching the
+     * resolved reflection handles for subsequent {@link #onResetMapping()} callbacks.
+     */
+    public static void restoreVanillaKeyMap(int mcVersion, ClassLoader cl, SymbolTable symbols) {
+        if (symbols == null || !hasAnyTracked) {
+            return;
+        }
+        ClassLoader useCl = cl != null ? cl : HostKeybindBridge.class.getClassLoader();
+        Class<?> cls;
+        MapBinding binding;
+        if (mcVersion == HostAbi.MC_1_7_10) {
+            cls = loadMappedClass(symbols, M_KEY_BINDING_17, useCl);
+            if (cls == null) {
+                return;
+            }
+            binding = resolveBinding17(cls, symbols, useCl);
+        } else if (mcVersion == HostAbi.MC_1_21_1 || mcVersion >= HostAbi.MC_26_1_2) {
+            cls = loadMappedClass(symbols, M_KEY_MAPPING, useCl);
+            if (cls == null) {
+                return;
+            }
+            MethodHandle getName = unreflectOpt(
+                findMappedMethod(symbols, cls, M_KEY_MAPPING, "getName", "()Ljava/lang/String;", false, NO_PARAMS),
+                null
+            );
+            binding = resolveBindingModern(mcVersion, cls, symbols, getName);
+        } else {
+            return;
+        }
+        restoreForClass(cls, binding, null);
+    }
+
+    /** Clears tracked Marrow keybind state (for unit tests). */
+    static void resetTrackingForTest() {
+        synchronized (TRACKING_LOCK) {
+            for (Class<?> cls : new ArrayList<Class<?>>(TRACKED_CLASSES)) {
+                TrackedKeyClass state = CLASS_STATE.get(cls);
+                state.owned.clear();
+                state.expungeStale();
+                state.binding = null;
+            }
+            TRACKED_CLASSES.clear();
+            hasAnyTracked = false;
+        }
+    }
+
+    private static void trackMarrowKeybind(Class<?> cls, Object instance, KeybindSpec spec, MapBinding binding) {
+        if (cls == null || instance == null || spec == null) {
+            return;
+        }
+        synchronized (TRACKING_LOCK) {
+            TrackedKeyClass state = CLASS_STATE.get(cls);
+            state.expungeStale();
+            state.owned.put(new WeakIdentityKey(instance, state.queue), spec);
+            if (binding != null) {
+                state.binding = binding;
+            }
+            TRACKED_CLASSES.add(cls);
+            hasAnyTracked = true;
+        }
+    }
+
+    private static KeybindSpec lookupSpecLocked(Object instance) {
+        if (instance == null) {
+            return null;
+        }
+        for (Class<?> cls = instance.getClass(); cls != null && cls != Object.class; cls = cls.getSuperclass()) {
+            if (!TRACKED_CLASSES.contains(cls)) {
+                continue;
+            }
+            TrackedKeyClass state = CLASS_STATE.get(cls);
+            if (state.owned.isEmpty()) {
+                continue;
+            }
+            LOOKUP_PROBE.target = instance;
+            LOOKUP_PROBE.hash = System.identityHashCode(instance);
+            try {
+                KeybindSpec spec = state.owned.get(LOOKUP_PROBE);
+                if (spec != null) {
+                    return spec;
+                }
+            } finally {
+                LOOKUP_PROBE.target = null;
+            }
+        }
+        return null;
+    }
+
+    private static boolean isOwnedLocked(TrackedKeyClass state, Object instance) {
+        if (instance == null || state.owned.isEmpty()) {
+            return false;
+        }
+        LOOKUP_PROBE.target = instance;
+        LOOKUP_PROBE.hash = System.identityHashCode(instance);
+        try {
+            return state.owned.containsKey(LOOKUP_PROBE);
+        } finally {
+            LOOKUP_PROBE.target = null;
+        }
+    }
+
+    private static int vanillaContextLocked(Object instance) {
+        if (instance == null) {
+            return KEYCTX_INGAME;
+        }
+        for (Class<?> cls = instance.getClass(); cls != null && cls != Object.class; cls = cls.getSuperclass()) {
+            if (!TRACKED_CLASSES.contains(cls)) {
+                continue;
+            }
+            MapBinding binding = CLASS_STATE.get(cls).binding;
+            if (binding != null && binding.getName != null) {
+                try {
+                    Object raw = binding.getName.invoke(instance);
+                    if ("key.screenshot".equals(raw) || "key.fullscreen".equals(raw)) {
+                        return KEYCTX_UNIVERSAL;
+                    }
+                } catch (Throwable t) {
+                    rethrowIfFatal(t);
+                }
+                break;
+            }
+        }
+        return KEYCTX_INGAME;
+    }
+
+    private static void restoreForClass(Class<?> cls, MapBinding binding, HostDiagRing diag) {
+        if (cls == null) {
+            return;
+        }
+        synchronized (TRACKING_LOCK) {
+            if (!TRACKED_CLASSES.contains(cls)) {
+                return;
+            }
+            TrackedKeyClass state = CLASS_STATE.get(cls);
+            state.expungeStale();
+            if (binding != null) {
+                state.binding = binding;
+            }
+            if (!state.owned.isEmpty() && state.binding != null) {
+                restoreLocked(state, diag);
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void restoreLocked(TrackedKeyClass state, HostDiagRing diag) {
+        MapBinding b = state.binding;
+        if (b == null) {
+            return;
+        }
+        try {
+            if (b.mcVersion == HostAbi.MC_1_7_10) {
+                if (b.keybindArrayField == null || b.hashField == null
+                    || b.getKeyCode == null || b.clearMap == null || b.addKey == null) {
+                    return;
+                }
+                Object rawList = b.keybindArrayField.get(null);
+                Object hashObj = b.hashField.get(null);
+                if (!(rawList instanceof List) || hashObj == null) {
+                    return;
+                }
+                List<?> list = (List<?>) rawList;
+                b.clearMap.invoke(hashObj);
+                for (int i = 0; i < list.size(); i++) {
+                    Object kb = list.get(i);
+                    if (kb == null || isOwnedLocked(state, kb)) {
+                        continue;
+                    }
+                    int code = (Integer) b.getKeyCode.invoke(kb);
+                    b.addKey.invoke(hashObj, code, kb);
+                }
+                return;
+            }
+            if (b.mapField == null) {
+                return;
+            }
+            Object rawMap = b.mapField.get(null);
+            if (!(rawMap instanceof Map)) {
+                return;
+            }
+            Map<Object, Object> map = (Map<Object, Object>) rawMap;
+            if (b.mcVersion >= HostAbi.MC_26_1_2) {
+                // In 26.1.2, KeyMapping.MAP is Map<InputConstants.Key, List<KeyMapping>>.
+                Iterator<Map.Entry<Object, Object>> it = map.entrySet().iterator();
+                while (it.hasNext()) {
+                    Map.Entry<Object, Object> entry = it.next();
+                    Object val = entry.getValue();
+                    if (val instanceof List) {
+                        List<?> entries = (List<?>) val;
+                        for (int i = entries.size() - 1; i >= 0; i--) {
+                            if (isOwnedLocked(state, entries.get(i))) {
+                                entries.remove(i);
+                            }
+                        }
+                        if (entries.isEmpty()) {
+                            it.remove();
+                        }
+                    } else if (isOwnedLocked(state, val)) {
+                        it.remove();
+                    }
+                }
+                return;
+            }
+            // In 1.21.1, KeyMapping.MAP is a 1-to-1 Map<InputConstants.Key, KeyMapping>.
+            if (b.allField == null || b.keyField == null) {
+                return;
+            }
+            Object rawAll = b.allField.get(null);
+            if (!(rawAll instanceof Map)) {
+                return;
+            }
+            Map<?, ?> all = (Map<?, ?>) rawAll;
+            map.clear();
+            for (Object km : all.values()) {
+                if (km == null || isOwnedLocked(state, km)) {
+                    continue;
+                }
+                Object keyObj = b.keyField.get(km);
+                if (keyObj != null) {
+                    map.put(keyObj, km);
+                }
+            }
+        } catch (Throwable t) {
+            rethrowIfFatal(t);
+            warn(diag, DIAG_RESTORE, "Failed restoring vanilla key map for mc=" + b.mcVersion + ": " + t);
+        }
+    }
+
+    private static MapBinding resolveBindingModern(
+        int mcVersion, Class<?> clsKm, SymbolTable symbols, MethodHandle getName
+    ) {
+        Field allField = findMappedField(symbols, clsKm, M_KEY_MAPPING, "ALL", true);
+        Field mapField = findMappedField(symbols, clsKm, M_KEY_MAPPING, "MAP", true);
+        Field keyField = findMappedField(symbols, clsKm, M_KEY_MAPPING, "key", false);
+        try {
+            if (allField != null) {
+                makeAccessible(allField);
+            }
+            if (mapField != null) {
+                makeAccessible(mapField);
+            }
+            if (keyField != null) {
+                makeAccessible(keyField);
+            }
+        } catch (RuntimeException e) {
+            return getName != null ? MapBinding.modern(mcVersion, null, null, null, getName) : null;
+        }
+        if (mapField == null && getName == null) {
+            return null;
+        }
+        return MapBinding.modern(mcVersion, allField, mapField, keyField, getName);
+    }
+
+    private static MapBinding resolveBinding17(Class<?> clsKb, SymbolTable symbols, ClassLoader cl) {
+        Field arrField = findMappedField(symbols, clsKb, M_KEY_BINDING_17, "keybindArray", true);
+        Field hashField = findMappedField(symbols, clsKb, M_KEY_BINDING_17, "hash", true);
+        Class<?> clsIntHash = loadMappedClass(symbols, M_INT_HASH_MAP_17, cl);
+        if (arrField == null || hashField == null || clsIntHash == null) {
+            return null;
+        }
+        MethodHandle getKeyCode = unreflectOpt(
+            findMappedMethod(symbols, clsKb, M_KEY_BINDING_17, "getKeyCode", "()I", false, NO_PARAMS),
+            null
+        );
+        MethodHandle clearMap = unreflectOpt(
+            findMappedMethod(symbols, clsIntHash, M_INT_HASH_MAP_17, "clearMap", "()V", false, NO_PARAMS),
+            null
+        );
+        MethodHandle addKey = unreflectOpt(
+            findMappedMethod(
+                symbols, clsIntHash, M_INT_HASH_MAP_17, "addKey", "(ILjava/lang/Object;)V",
+                false, new Class<?>[] { int.class, Object.class }
+            ),
+            null
+        );
+        if (getKeyCode == null || clearMap == null || addKey == null) {
+            return null;
+        }
+        try {
+            makeAccessible(arrField);
+            makeAccessible(hashField);
+        } catch (RuntimeException e) {
+            return null;
+        }
+        return MapBinding.legacy17(arrField, hashField, getKeyCode, clearMap, addKey);
+    }
+
+    private static final class TrackedKeyClass {
+        final ReferenceQueue<Object> queue = new ReferenceQueue<Object>();
+        final Map<WeakIdentityKey, KeybindSpec> owned = new HashMap<WeakIdentityKey, KeybindSpec>();
+        MapBinding binding;
+
+        void expungeStale() {
+            Reference<?> ref;
+            while ((ref = queue.poll()) != null) {
+                owned.remove(ref);
+            }
+        }
+    }
+
+    private static final class MapBinding {
+        final int mcVersion;
+        final Field allField;
+        final Field mapField;
+        final Field keyField;
+        final MethodHandle getName;
+        final Field keybindArrayField;
+        final Field hashField;
+        final MethodHandle getKeyCode;
+        final MethodHandle clearMap;
+        final MethodHandle addKey;
+
+        private MapBinding(
+            int mcVersion,
+            Field allField,
+            Field mapField,
+            Field keyField,
+            MethodHandle getName,
+            Field keybindArrayField,
+            Field hashField,
+            MethodHandle getKeyCode,
+            MethodHandle clearMap,
+            MethodHandle addKey
+        ) {
+            this.mcVersion = mcVersion;
+            this.allField = allField;
+            this.mapField = mapField;
+            this.keyField = keyField;
+            this.getName = getName;
+            this.keybindArrayField = keybindArrayField;
+            this.hashField = hashField;
+            this.getKeyCode = getKeyCode;
+            this.clearMap = clearMap;
+            this.addKey = addKey;
+        }
+
+        static MapBinding modern(
+            int mcVersion, Field allField, Field mapField, Field keyField, MethodHandle getName
+        ) {
+            return new MapBinding(mcVersion, allField, mapField, keyField, getName, null, null, null, null, null);
+        }
+
+        static MapBinding legacy17(
+            Field arrField, Field hashField, MethodHandle getKeyCode, MethodHandle clearMap, MethodHandle addKey
+        ) {
+            return new MapBinding(HostAbi.MC_1_7_10, null, null, null, null, arrField, hashField, getKeyCode, clearMap, addKey);
+        }
+    }
+
+    private static final class WeakIdentityKey extends WeakReference<Object> {
+        final int hash;
+
+        WeakIdentityKey(Object referent, ReferenceQueue<Object> queue) {
+            super(referent, queue);
+            this.hash = System.identityHashCode(referent);
+        }
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) {
+                return true;
+            }
+            Object a = get();
+            if (a == null) {
+                return false;
+            }
+            if (other instanceof WeakIdentityKey) {
+                return a == ((WeakIdentityKey) other).get();
+            }
+            if (other instanceof IdentityProbe) {
+                return a == ((IdentityProbe) other).target;
+            }
+            return false;
+        }
+    }
+
+    private static final class IdentityProbe {
+        Object target;
+        int hash;
+
+        @Override
+        public int hashCode() {
+            return hash;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (other instanceof WeakIdentityKey) {
+                Object v = ((WeakIdentityKey) other).get();
+                return v != null && v == target;
+            }
+            return other == this;
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // 1.7.10 registration (GameSettings.keyBindings + KeyBinding)
     // -----------------------------------------------------------------------
 
@@ -441,18 +1009,30 @@ public final class HostKeybindBridge {
             if (!probeWritable(bindingsField, settings, existing, diag)) {
                 return 0;
             }
+            MapBinding mapBinding = resolveBinding17(clsKb, symbols, cl);
             List<Object> created = new ArrayList<Object>(toAdd.size());
-            for (int i = 0; i < toAdd.size(); i++) {
-                KeybindSpec spec = toAdd.get(i);
-                int lwjglKey = encodeLwjgl2Binding(spec.glfwKey);
-                created.add(ctor.invoke(spec.translationKey, lwjglKey, spec.category));
+            boolean restored = false;
+            try {
+                for (int i = 0; i < toAdd.size(); i++) {
+                    KeybindSpec spec = toAdd.get(i);
+                    int lwjglKey = encodeLwjgl2Binding(spec.glfwKey);
+                    Object kb = ctor.invoke(spec.translationKey, lwjglKey, spec.category);
+                    created.add(kb);
+                    trackMarrowKeybind(clsKb, kb, spec, mapBinding);
+                }
+                if (!appendAndAssign(bindingsField, settings, existing, created, diag)) {
+                    return 0;
+                }
+                resetHash.invoke();
+                restoreForClass(clsKb, mapBinding, diag);
+                restored = true;
+                info(diag, DIAG_INFO, "Registered " + created.size() + " keybind(s) on 1.7.10");
+                return created.size();
+            } finally {
+                if (!restored && !created.isEmpty()) {
+                    restoreForClass(clsKb, mapBinding, diag);
+                }
             }
-            if (!appendAndAssign(bindingsField, settings, existing, created, diag)) {
-                return 0;
-            }
-            resetHash.invoke();
-            info(diag, DIAG_INFO, "Registered " + created.size() + " keybind(s) on 1.7.10");
-            return created.size();
         } catch (Throwable t) {
             rethrowIfFatal(t);
             warn(diag, DIAG_WARN, "Failed registering 1.7.10 keybinds: " + t);
@@ -538,17 +1118,29 @@ public final class HostKeybindBridge {
             if (!ensureCategories21(sortOrder, toAdd, diag)) {
                 return 0;
             }
+            MapBinding mapBinding = resolveBindingModern(HostAbi.MC_1_21_1, clsKm, symbols, getName);
             List<Object> created = new ArrayList<Object>(toAdd.size());
-            for (int i = 0; i < toAdd.size(); i++) {
-                KeybindSpec spec = toAdd.get(i);
-                created.add(constructModernKeyMapping(ctor3, ctor4, types.mouse, spec.translationKey, spec.glfwKey, spec.category));
+            boolean restored = false;
+            try {
+                for (int i = 0; i < toAdd.size(); i++) {
+                    KeybindSpec spec = toAdd.get(i);
+                    Object km = constructModernKeyMapping(ctor3, ctor4, types.mouse, spec.translationKey, spec.glfwKey, spec.category);
+                    created.add(km);
+                    trackMarrowKeybind(clsKm, km, spec, mapBinding);
+                }
+                if (!appendAndAssign(mappingsField, options, existing, created, diag)) {
+                    return 0;
+                }
+                resetMapping.invoke();
+                restoreForClass(clsKm, mapBinding, diag);
+                restored = true;
+                info(diag, DIAG_INFO, "Registered " + created.size() + " keybind(s) on 1.21.1");
+                return created.size();
+            } finally {
+                if (!restored && !created.isEmpty()) {
+                    restoreForClass(clsKm, mapBinding, diag);
+                }
             }
-            if (!appendAndAssign(mappingsField, options, existing, created, diag)) {
-                return 0;
-            }
-            resetMapping.invoke();
-            info(diag, DIAG_INFO, "Registered " + created.size() + " keybind(s) on 1.21.1");
-            return created.size();
         } catch (Throwable t) {
             rethrowIfFatal(t);
             warn(diag, DIAG_WARN, "Failed registering 1.21.1 keybinds: " + t);
@@ -688,23 +1280,35 @@ public final class HostKeybindBridge {
             if (categoryInstances == null) {
                 return 0;
             }
+            MapBinding mapBinding = resolveBindingModern(HostAbi.MC_26_1_2, clsKm, symbols, getName);
             List<Object> created = new ArrayList<Object>(toAdd.size());
-            for (int i = 0; i < toAdd.size(); i++) {
-                KeybindSpec spec = toAdd.get(i);
-                String[] parts = toCategoryIdentifier(spec.category, spec.id);
-                Object catObj = categoryInstances.get(parts[0] + ":" + parts[1]);
-                if (catObj == null) {
-                    warn(diag, DIAG_WARN, "Missing resolved 26.1.2 category for " + spec.category);
+            boolean restored = false;
+            try {
+                for (int i = 0; i < toAdd.size(); i++) {
+                    KeybindSpec spec = toAdd.get(i);
+                    String[] parts = toCategoryIdentifier(spec.category, spec.id);
+                    Object catObj = categoryInstances.get(parts[0] + ":" + parts[1]);
+                    if (catObj == null) {
+                        warn(diag, DIAG_WARN, "Missing resolved 26.1.2 category for " + spec.category);
+                        return 0;
+                    }
+                    Object km = constructModernKeyMapping(ctor3, ctor4, types.mouse, spec.translationKey, spec.glfwKey, catObj);
+                    created.add(km);
+                    trackMarrowKeybind(clsKm, km, spec, mapBinding);
+                }
+                if (!appendAndAssign(mappingsField, options, existing, created, diag)) {
                     return 0;
                 }
-                created.add(constructModernKeyMapping(ctor3, ctor4, types.mouse, spec.translationKey, spec.glfwKey, catObj));
+                resetMapping.invoke();
+                restoreForClass(clsKm, mapBinding, diag);
+                restored = true;
+                info(diag, DIAG_INFO, "Registered " + created.size() + " keybind(s) on 26.1.2");
+                return created.size();
+            } finally {
+                if (!restored && !created.isEmpty()) {
+                    restoreForClass(clsKm, mapBinding, diag);
+                }
             }
-            if (!appendAndAssign(mappingsField, options, existing, created, diag)) {
-                return 0;
-            }
-            resetMapping.invoke();
-            info(diag, DIAG_INFO, "Registered " + created.size() + " keybind(s) on 26.1.2");
-            return created.size();
         } catch (Throwable t) {
             rethrowIfFatal(t);
             warn(diag, DIAG_WARN, "Failed registering 26.1.2 keybinds: " + t);

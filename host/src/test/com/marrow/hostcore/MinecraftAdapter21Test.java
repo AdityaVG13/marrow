@@ -118,6 +118,7 @@ public final class MinecraftAdapter21Test {
         testTrackF2PlacementFaceOverlayInputAndBlockStates21();
         testTrackV4TerrainMdiAndScreenFlags21();
         testHeadlessGlfwAndLayeredEscape21();
+        testKeyMappingPatchLightRetryAndGuiScaleFallback21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -8398,6 +8399,214 @@ public final class MinecraftAdapter21Test {
         }
     }
 
+    private static void testKeyMappingPatchLightRetryAndGuiScaleFallback21() throws Exception {
+        // 1. Light retry policy: underground Overworld (sy < 4) and present all-zero DataLayers never retry;
+        //    only genuinely missing (null) above-ground Overworld sky DataLayers retry.
+        for (int sy = -4; sy <= 3; sy++) {
+            check(!MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_MISSING),
+                "Overworld underground sy=" + sy + " missing sky does not retry");
+        }
+        check(MinecraftAdapter21.shouldRetrySectionLight(
+            0, 4, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_MISSING),
+            "Overworld surface sy=4 missing sky retries");
+        check(!MinecraftAdapter21.shouldRetrySectionLight(
+            0, 4, MinecraftAdapter21.LIGHT_LAYER_PRESENT, MinecraftAdapter21.LIGHT_LAYER_MISSING),
+            "Overworld surface sy=4 present (even all-zero) sky does not retry");
+        check(!MinecraftAdapter21.shouldRetrySectionLight(
+            0, 4, MinecraftAdapter21.LIGHT_LAYER_UNAVAILABLE, MinecraftAdapter21.LIGHT_LAYER_UNAVAILABLE),
+            "Overworld unavailable listener does not retry");
+        check(!MinecraftAdapter21.shouldRetrySectionLight(
+            -1, 2, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_PRESENT),
+            "Nether present block light does not retry");
+        check(MinecraftAdapter21.shouldRetrySectionLight(
+            -1, 2, MinecraftAdapter21.LIGHT_LAYER_UNAVAILABLE, MinecraftAdapter21.LIGHT_LAYER_MISSING),
+            "Nether missing block light retries");
+
+        // 2. onResize without handles/mc preserves guiScale 3 instead of overwriting with 0 (Auto = 4 on 3440x1440).
+        Path tmp = Files.createTempDirectory("marrow-mc21-v273-");
+        try {
+            MockBackend b = new MockBackend();
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            try {
+                rt.inputNormalizer().updateGlfwViewport(3440, 1440, 3440, 1440, 3);
+                checkEq(3, rt.inputNormalizer().getCurrentViewport().intGuiScale, "initial guiScale is 3");
+                ad.onResize(null, 3440, 1440);
+                checkEq(3, rt.inputNormalizer().getCurrentViewport().intGuiScale,
+                    "onResize fallback preserves guiScale 3 instead of auto 4 on 3440x1440");
+                checkEq(1147, rt.inputNormalizer().getCurrentViewport().logicalWidth,
+                    "onResize fallback keeps 3440 / 3 = 1147 logical width");
+                checkEq(480, rt.inputNormalizer().getCurrentViewport().logicalHeight,
+                    "onResize fallback keeps 1440 / 3 = 480 logical height");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
+            deleteRecursive(tmp);
+        }
+
+        // 3. Patch real 1.21.1 fgm.class, 26.1.2 KeyMapping.class, and 1.7.10 bal.class (if present) and verify bytecode.
+        Path prismDir = findPrismDir();
+        if (prismDir != null) {
+            Path jar21 = prismDir.resolve("libraries").resolve("com").resolve("mojang")
+                .resolve("minecraft").resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+            if (Files.isRegularFile(jar21)) {
+                byte[] rawFgm;
+                try (JarFile jf = new JarFile(jar21.toFile())) {
+                    JarEntry je = jf.getJarEntry("fgm.class");
+                    check(je != null, "1.21.1 jar contains fgm.class");
+                    rawFgm = readEntry(jf, je);
+                }
+                List<RawEntry> e21 = new ArrayList<RawEntry>();
+                e21.add(rawClass("net/minecraft/client/KeyMapping", "fgm"));
+                e21.add(rawMethod("net/minecraft/client/KeyMapping", "resetMapping", "()V", "d", "()V"));
+                e21.add(rawMethod("net/minecraft/client/KeyMapping", "same",
+                    "(Lnet/minecraft/client/KeyMapping;)Z", "b", "(Lfgm;)Z"));
+                SymbolTable sym21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, e21));
+                byte[] patched = HostCoreAgent.patchKeyMapping(rawFgm, HostAbi.MC_1_21_1, sym21);
+                check(patched != null && patched.length > rawFgm.length, "patchKeyMapping transforms real 1.21.1 fgm.class");
+                Verifier24 v21 = Verifier24.create(Collections.singletonList(jar21));
+                if (v21 != null) {
+                    List<VerifyError> errs = v21.verify(patched);
+                    check(errs.isEmpty(), "ClassFile.verify(1.21.1 fgm.class)" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                }
+            }
+            Path jar26 = prismDir.resolve("libraries").resolve("com").resolve("mojang")
+                .resolve("minecraft").resolve("26.1.2").resolve("minecraft-26.1.2-client.jar");
+            if (Files.isRegularFile(jar26)) {
+                byte[] raw26;
+                try (JarFile jf = new JarFile(jar26.toFile())) {
+                    JarEntry je = jf.getJarEntry("net/minecraft/client/KeyMapping.class");
+                    check(je != null, "26.1.2 jar contains KeyMapping.class");
+                    raw26 = readEntry(jf, je);
+                }
+                List<RawEntry> e26 = new ArrayList<RawEntry>();
+                e26.add(rawClass("net/minecraft/client/KeyMapping", "net/minecraft/client/KeyMapping"));
+                e26.add(rawMethod("net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V"));
+                e26.add(rawMethod("net/minecraft/client/KeyMapping", "same",
+                    "(Lnet/minecraft/client/KeyMapping;)Z", "same", "(Lnet/minecraft/client/KeyMapping;)Z"));
+                SymbolTable sym26 = SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, e26));
+                byte[] patched = HostCoreAgent.patchKeyMapping(raw26, HostAbi.MC_26_1_2, sym26);
+                check(patched != null && patched.length > raw26.length, "patchKeyMapping transforms real 26.1.2 KeyMapping.class");
+                Verifier24 v26 = Verifier24.create(Collections.singletonList(jar26));
+                if (v26 != null) {
+                    List<VerifyError> errs = v26.verify(patched);
+                    check(errs.isEmpty(), "ClassFile.verify(26.1.2 KeyMapping.class)" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                }
+            }
+            Path jar17 = prismDir.resolve("libraries").resolve("com").resolve("mojang")
+                .resolve("minecraft").resolve("1.7.10").resolve("minecraft-1.7.10-client.jar");
+            if (Files.isRegularFile(jar17)) {
+                byte[] raw17;
+                try (JarFile jf = new JarFile(jar17.toFile())) {
+                    JarEntry je = jf.getJarEntry("bal.class");
+                    check(je != null, "1.7.10 jar contains bal.class");
+                    raw17 = readEntry(jf, je);
+                }
+                List<RawEntry> e17 = new ArrayList<RawEntry>();
+                e17.add(rawClass("net/minecraft/client/settings/KeyBinding", "bal"));
+                e17.add(rawMethod("net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V", "b", "()V"));
+                SymbolTable sym17 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, e17));
+                byte[] patched = HostCoreAgent.patchKeyMapping(raw17, HostAbi.MC_1_7_10, sym17);
+                check(patched != null && patched.length > raw17.length, "patchKeyMapping transforms real 1.7.10 bal.class");
+            }
+        }
+
+        // 4. Runtime execution of transformed synthetic KeyMapping via CoreClassTransformer + MarrowBridge.keybindHook.
+        javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+        if (compiler != null) {
+            Path stubTmp = Files.createTempDirectory("marrow-km-stub-");
+            MarrowBridge.KeybindHook prevHook = MarrowBridge.keybindHook;
+            try {
+                Path srcDir = stubTmp.resolve("src").resolve("kmstub");
+                Path outDir = stubTmp.resolve("cls");
+                Files.createDirectories(srcDir);
+                Files.createDirectories(outDir);
+                Path stubFile = srcDir.resolve("StubKm.java");
+                String stubSrc = "package kmstub;\n"
+                    + "import java.util.*;\n"
+                    + "public class StubKm {\n"
+                    + "  private static final Map<String, StubKm> ALL = new LinkedHashMap<String, StubKm>();\n"
+                    + "  private static final Map<Integer, StubKm> MAP = new LinkedHashMap<Integer, StubKm>();\n"
+                    + "  private final String name;\n"
+                    + "  public Integer key;\n"
+                    + "  public StubKm(String name, int code) {\n"
+                    + "    this.name = name; this.key = Integer.valueOf(code);\n"
+                    + "    ALL.put(name, this); MAP.put(this.key, this);\n"
+                    + "  }\n"
+                    + "  public String getName() { return name; }\n"
+                    + "  public boolean same(StubKm other) { return this.key.equals(other.key); }\n"
+                    + "  public static void resetMapping() {\n"
+                    + "    MAP.clear();\n"
+                    + "    for (StubKm k : ALL.values()) { MAP.put(k.key, k); }\n"
+                    + "  }\n"
+                    + "  public static StubKm lookup(int code) { return MAP.get(Integer.valueOf(code)); }\n"
+                    + "}\n";
+                Files.write(stubFile, stubSrc.getBytes(StandardCharsets.UTF_8));
+                boolean isJava8 = System.getProperty("java.specification.version", "8").startsWith("1.");
+                int rc = isJava8
+                    ? compiler.run(null, null, null, "-source", "8", "-target", "8", "-Xlint:-options", "-d", outDir.toString(), stubFile.toString())
+                    : compiler.run(null, null, null, "--release", "8", "-Xlint:-options", "-d", outDir.toString(), stubFile.toString());
+                checkEq(0, rc, "compile synthetic StubKm");
+                byte[] stubOrig = Files.readAllBytes(outDir.resolve("kmstub/StubKm.class"));
+                List<RawEntry> es = new ArrayList<RawEntry>();
+                es.add(rawClass("net/minecraft/client/KeyMapping", "kmstub/StubKm"));
+                es.add(rawMethod("net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V"));
+                es.add(rawMethod("net/minecraft/client/KeyMapping", "same",
+                    "(Lnet/minecraft/client/KeyMapping;)Z", "same", "(Lkmstub/StubKm;)Z"));
+                SymbolTable sym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, es));
+                HostDiagRing diag = new HostDiagRing();
+                HostCoreAgent.CoreClassTransformer serverTx = new HostCoreAgent.CoreClassTransformer(
+                    HostAbi.MC_1_21_1, false, true, sym, null, null, diag);
+                check(!serverTx.mayTransformClass("kmstub/StubKm"), "dedicated server CoreClassTransformer skips KeyMapping");
+                HostCoreAgent.CoreClassTransformer clientTx = new HostCoreAgent.CoreClassTransformer(
+                    HostAbi.MC_1_21_1, false, false, sym, null, null, diag);
+                check(clientTx.mayTransformClass("kmstub/StubKm"), "client CoreClassTransformer targets KeyMapping");
+                final byte[] stubPatched = clientTx.transform(null, "kmstub/StubKm", null, null, stubOrig);
+                check(stubPatched != null, "client CoreClassTransformer patches StubKm");
+
+                ClassLoader cl = new ClassLoader(MinecraftAdapter21Test.class.getClassLoader()) {
+                    @Override
+                    protected Class<?> findClass(String name) throws ClassNotFoundException {
+                        if ("kmstub.StubKm".equals(name)) {
+                            return defineClass(name, stubPatched, 0, stubPatched.length);
+                        }
+                        throw new ClassNotFoundException(name);
+                    }
+                };
+                Class<?> kmCls = cl.loadClass("kmstub.StubKm");
+                java.lang.reflect.Constructor<?> ctor = kmCls.getConstructor(String.class, int.class);
+                Method sameM = kmCls.getMethod("same", kmCls);
+                Method resetM = kmCls.getMethod("resetMapping");
+                final Object vA = ctor.newInstance("key.left", Integer.valueOf(65));
+                final Object mGuiA = ctor.newInstance("key.jei.bookmark", Integer.valueOf(65));
+                final Object mIngameA = ctor.newInstance("key.test.ingame", Integer.valueOf(65));
+                final AtomicInteger resets = new AtomicInteger();
+                MarrowBridge.setKeybindHook(new MarrowBridge.KeybindHook() {
+                    @Override
+                    public void onResetMapping() {
+                        resets.incrementAndGet();
+                    }
+
+                    @Override
+                    public boolean shouldSuppressConflict(Object first, Object second) {
+                        return (first == mGuiA && second == vA) || (first == vA && second == mGuiA);
+                    }
+                });
+                check(!((Boolean) sameM.invoke(mGuiA, vA)).booleanValue(), "patched same() vetoes GUI vs INGAME to false");
+                check(!((Boolean) sameM.invoke(vA, mGuiA)).booleanValue(), "patched same() vetoes INGAME vs GUI to false");
+                check(((Boolean) sameM.invoke(mIngameA, vA)).booleanValue(), "patched same() returns true for INGAME vs INGAME");
+                check(((Boolean) sameM.invoke(mGuiA, mGuiA)).booleanValue(), "patched same() preserves self-equality");
+                resetM.invoke(null);
+                checkEq(1, resets.get(), "patched resetMapping() invokes onKeybindResetMapping tail hook");
+            } finally {
+                MarrowBridge.setKeybindHook(prevHook);
+                deleteRecursive(stubTmp);
+            }
+        }
+    }
     private static void checkEq(float expected, float actual, String msg) {
         check(Float.compare(expected, actual) == 0, msg + " (expected=" + expected + ", actual=" + actual + ")");
     }
