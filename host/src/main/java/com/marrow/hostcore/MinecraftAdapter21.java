@@ -35,7 +35,10 @@ import java.util.UUID;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
@@ -364,10 +367,12 @@ public final class MinecraftAdapter21
     private Object cachedBiomeRegistry;
     private static final long LIVE_CHUNK_INGEST_RING_BYTES = 32L * 1024L * 1024L;
     private static final int PENDING_INGEST_RETRY_MAX = 32_768;
-    private static final int PENDING_INGEST_RETRY_BUDGET = 512;
+    static final int PENDING_INGEST_MAX_PER_DRAIN = 32;
+    static final int PENDING_INGEST_MIN_PER_DRAIN = 4;
+    static final long PENDING_INGEST_BUDGET_NS = 2_000_000L;
     private static final int PENDING_LIGHT_RETRY_MAX = 16_384;
     private static final int PENDING_LIGHT_RETRY_BUDGET = 16;
-    private static final int OVERWORLD_SKY_RETRY_MIN_SECTION_Y = 4;
+    private static final int OVERWORLD_SKY_RETRY_MIN_SECTION_Y = 0;
     static final int LIGHT_LAYER_UNAVAILABLE = 0;
     static final int LIGHT_LAYER_PRESENT = 1;
     static final int LIGHT_LAYER_MISSING = -1;
@@ -380,6 +385,17 @@ public final class MinecraftAdapter21
     private volatile boolean pendingLightRetryNonEmpty;
     private volatile boolean chunkIngestRingInitAttempted;
     private final double[] camPosScratch = new double[3];
+    private volatile double lastCamX;
+    private volatile double lastCamY;
+    private volatile double lastCamZ;
+    private volatile boolean hasLastCamPos;
+    private volatile boolean standingChunkIngestedThisWorld;
+    private final AtomicBoolean vanillaCatalogPublishInFlight = new AtomicBoolean();
+    private final AtomicLong vanillaRecipesPublishSeq = new AtomicLong();
+    private volatile WeakReference<Object> lastSelectWorldScreenRef;
+    private volatile boolean lastWasReceivingScreen;
+    private int receivingScreenTicks;
+    private volatile boolean firstWorldFrameMarkedThisWorld;
     private int lastEyeBx = Integer.MIN_VALUE;
     private int lastEyeBy = Integer.MIN_VALUE;
     private int lastEyeBz = Integer.MIN_VALUE;
@@ -1049,6 +1065,12 @@ public final class MinecraftAdapter21
         creativeTabsSyncedConn = null;
         cachedEyeBlockPos = null;
         cachedEyeBlockPosLoader = null;
+        hasLastCamPos = false;
+        standingChunkIngestedThisWorld = false;
+        lastSelectWorldScreenRef = null;
+        lastWasReceivingScreen = false;
+        receivingScreenTicks = 0;
+        firstWorldFrameMarkedThisWorld = false;
         resetDirtySectionDedup();
         clearPendingIngestRetry();
         clearPendingLightRetry();
@@ -1294,12 +1316,12 @@ public final class MinecraftAdapter21
             this.minecraftInstance = mc;
         }
         flushPendingMarrowScreenWorldClose();
-        flushPendingIngestRetry(PENDING_INGEST_RETRY_BUDGET);
+        flushPendingIngestRetry(PENDING_INGEST_MAX_PER_DRAIN);
         flushPendingLightRetry(mc, PENDING_LIGHT_RETRY_BUDGET);
         if (mc != null) {
             Handles hnd = ensureHandles(mc);
             if (hnd != null) {
-                Object tickScreen = readScreen(hnd, mc);
+                Object tickScreen = handleWorldLoadScreen(hnd, mc, readScreen(hnd, mc), true);
                 pollResourceReloadAndSplash(hnd, mc, tickScreen);
                 syncMcPauseScreen(hnd, tickScreen);
                 maybeRegisterKeybinds(hnd, mc, mc.getClass().getClassLoader());
@@ -1415,7 +1437,7 @@ public final class MinecraftAdapter21
             this.minecraftInstance = mc;
         }
         flushPendingMarrowScreenWorldClose();
-        flushPendingIngestRetry(PENDING_INGEST_RETRY_BUDGET);
+        flushPendingIngestRetry(PENDING_INGEST_MAX_PER_DRAIN);
         Handles hnd = ensureHandles(mc);
         float pt = readPartialTick(hnd, mc, runtime.renderFrameSync().getPartialTick());
         long now = System.nanoTime();
@@ -1431,7 +1453,10 @@ public final class MinecraftAdapter21
             syncWorldAndCamera(hnd, mc, null, pt, true);
         }
         Object activeMc = mc != null ? mc : minecraftInstance;
-        Object vanillaScreen = (hnd != null && activeMc != null) ? readScreen(hnd, activeMc) : null;
+        Object vanillaScreen = (hnd != null && activeMc != null)
+            ? handleWorldLoadScreen(hnd, activeMc, readScreen(hnd, activeMc), false)
+            : null;
+        maybeMarkFirstWorldFrame(hnd, activeMc);
         runtime.hostFrame().putInt(
             HostAbi.HF_MC_SCREEN_OPEN,
             (vanillaScreen != null || isMarrowScreenOpen()) ? 1 : 0);
@@ -3201,6 +3226,22 @@ public final class MinecraftAdapter21
         }
     }
 
+    private void clearIngestRetryColumn(int cx, int cz) {
+        if (!pendingIngestRetryNonEmpty) {
+            return;
+        }
+        synchronized (pendingIngestRetry) {
+            Iterator<Long> it = pendingIngestRetry.iterator();
+            while (it.hasNext()) {
+                long k = it.next().longValue();
+                if (unpackDirtySx(k) == cx && unpackDirtySz(k) == cz) {
+                    it.remove();
+                }
+            }
+            pendingIngestRetryNonEmpty = !pendingIngestRetry.isEmpty();
+        }
+    }
+
     private static long packLightRetryState(int attempt, long dueTick) {
         long clampedTick = dueTick < 0L ? 0L : (dueTick & 0x00FF_FFFF_FFFF_FFFFL);
         return ((long) (attempt & 0xFF) << 56) | clampedTick;
@@ -3216,9 +3257,10 @@ public final class MinecraftAdapter21
 
     /**
      * Returns {@code true} when a section's light layer is genuinely absent ({@code null}) and
-     * warrants a delayed retry. Underground Overworld sections ({@code sy < 4}) legitimately omit
-     * sky {@code DataLayer}s, and any present all-zero {@code DataLayer} represents real darkness
-     * rather than missing light.
+     * warrants a delayed retry. Deep underground Overworld sections ({@code sy < 0}) legitimately
+     * omit sky {@code DataLayer}s, while {@code sy >= 0} (including rivers, oceans, and lowlands
+     * at {@code y = 0..63}) may retry only when the {@code DataLayer} is {@code null}. Any present
+     * all-zero {@code DataLayer} represents real darkness rather than missing light.
      */
     static boolean shouldRetrySectionLight(int dim, int sy, int skyState, int blkState) {
         if (dim == 0) {
@@ -3411,32 +3453,54 @@ public final class MinecraftAdapter21
         if (!VesselPatchHooks.ENABLED && (runtime.activeHooksMask() & TERRAIN_INGEST_HOOK_MASK) == 0L) {
             return;
         }
-        long[] batch;
-        int count = 0;
+        int camCx = 0;
+        int camCy = 4;
+        int camCz = 0;
+        if (hasLastCamPos) {
+            camCx = ((int) Math.floor(lastCamX)) >> 4;
+            camCy = ((int) Math.floor(lastCamY)) >> 4;
+            camCz = ((int) Math.floor(lastCamZ)) >> 4;
+        } else {
+            OffHeapRegion frame = runtime.hostFrame();
+            if (frame != null && frame.address() != 0L) {
+                camCx = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS) >> 4;
+                camCy = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 4L) >> 4;
+                camCz = frame.getInt(HostAbi.HF_PLAYER_BLOCK_POS + 8L) >> 4;
+            }
+        }
+        final long[] batch;
+        final int count;
         synchronized (pendingIngestRetry) {
             if (pendingIngestRetry.isEmpty()) {
                 pendingIngestRetryNonEmpty = false;
                 return;
             }
             int take = Math.min(budget, pendingIngestRetry.size());
-            batch = new long[take];
-            Iterator<Long> it = pendingIngestRetry.iterator();
-            while (count < take && it.hasNext()) {
-                batch[count++] = it.next().longValue();
-                it.remove();
+            batch = WorldLoadAccel.selectClosestSectionKeys(pendingIngestRetry, camCx, camCy, camCz, take);
+            count = batch.length;
+            for (int k = 0; k < count; k++) {
+                pendingIngestRetry.remove(Long.valueOf(batch[k]));
             }
             pendingIngestRetryNonEmpty = !pendingIngestRetry.isEmpty();
         }
-        int i = 0;
-        for (; i < count; i++) {
-            long key = batch[i];
-            if (!ingestDirtySection(null, unpackDirtySx(key), unpackDirtySy(key), unpackDirtySz(key), false)) {
-                break;
+        int processed = WorldLoadAccel.drainOrderedBudgeted(
+            batch,
+            count,
+            Math.min(PENDING_INGEST_MIN_PER_DRAIN, count),
+            PENDING_INGEST_BUDGET_NS,
+            System::nanoTime,
+            new WorldLoadAccel.SectionKeyConsumer() {
+                @Override
+                public boolean accept(long key) {
+                    return ingestDirtySection(
+                        null, unpackDirtySx(key), unpackDirtySy(key), unpackDirtySz(key), false, false
+                    );
+                }
             }
-        }
-        if (i < count) {
+        );
+        if (processed < count) {
             synchronized (pendingIngestRetry) {
-                for (; i < count; i++) {
+                for (int i = processed; i < count; i++) {
                     if (pendingIngestRetry.size() < PENDING_INGEST_RETRY_MAX) {
                         pendingIngestRetry.add(Long.valueOf(batch[i]));
                     }
@@ -3759,8 +3823,15 @@ public final class MinecraftAdapter21
             }
             this.serverInstance = server;
         }
+        standingChunkIngestedThisWorld = false;
+        firstWorldFrameMarkedThisWorld = false;
+        lastWasReceivingScreen = false;
+        receivingScreenTicks = 0;
+        hasLastCamPos = false;
         clearPendingIngestRetry();
         clearPendingLightRetry();
+        runtime.worldLoadPhases().ensureWorldLoadStarted();
+        runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_RESOURCES_READY);
         runtime.onBeforeWorldLoad();
         if (!runtime.isDedicatedServer()) {
             clearMarrowScreenOnWorldBoundary();
@@ -3790,8 +3861,10 @@ public final class MinecraftAdapter21
             } else {
                 runtime.onWorldLoad(server);
             }
+            runtime.worldLoadPhases().ensureWorldLoadStarted();
+            runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_RESOURCES_READY);
             ClassLoader wlCl = srv != null ? srv.getClass().getClassLoader() : resolveGameClassLoader();
-            publishVanillaRegistryCatalogIfNeeded(wlCl);
+            publishVanillaRegistryCatalogIfNeeded(wlCl, true);
             publishVanillaRecipesAndTagsIfNeeded(srv);
             if (!runtime.isDedicatedServer()) {
                 publishBlockStateRegistryIfNeeded(wlCl);
@@ -3914,13 +3987,25 @@ public final class MinecraftAdapter21
                         this.vesselMmdl2BiomeLevel = level;
                         exportVesselMmdl2IfReady(level.getClass().getClassLoader(), null);
                     }
-                    ingestChunk(hnd, level, chunkOrPos, dim, cx, cz);
+                    boolean isStanding = false;
+                    if (hasLastCamPos) {
+                        int pCx = ((int) Math.floor(lastCamX)) >> 4;
+                        int pCz = ((int) Math.floor(lastCamZ)) >> 4;
+                        isStanding = (cx == pCx && cz == pCz);
+                    }
+                    if (isStanding) {
+                        ingestChunk(hnd, level, chunkOrPos, dim, cx, cz);
+                        standingChunkIngestedThisWorld = true;
+                    } else {
+                        enqueueChunkNonEmptySections(hnd, level, chunkOrPos, cx, cz);
+                    }
                 }
             } else if (kind == HostAbi.EV_CHUNK_UNLOAD) {
                 if (terrainDrawActive || VesselPatchHooks.ENABLED) {
                     runtime.onChunkUnload(dim, cx, cz);
                 }
                 if (allowIngest) {
+                    clearIngestRetryColumn(cx, cz);
                     clearLightRetryColumn(cx, cz);
                     emitUnloadColumn(dim, cx, cz);
                 }
@@ -3948,6 +4033,7 @@ public final class MinecraftAdapter21
         if (player == null) {
             return;
         }
+        runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_PLAYER_JOIN);
         ensureServerRuntimeInit();
         Handles hnd = ensureHandles(player);
         long entityId = readEntityId(hnd, player);
@@ -5218,11 +5304,32 @@ public final class MinecraftAdapter21
         if (hnd == null || jh == null) {
             return;
         }
-        byte[] mrcp2 = exportVanillaRecipes21(hnd, jh, server);
-        byte[] mtag = exportVanillaItemTags21(hnd, jh);
-        if (mrcp2 != null || mtag != null) {
-            runtime.publishVanillaRecipesAndTags(mrcp2, mtag);
+        final byte[] mrcp2 = exportVanillaRecipes21(hnd, jh, server);
+        final byte[] mtag = exportVanillaItemTags21(hnd, jh);
+        if (mrcp2 == null && mtag == null) {
+            return;
         }
+        final long seq = vanillaRecipesPublishSeq.incrementAndGet();
+        if (!WorldLoadAccel.isFastWorldLoadEnabled()) {
+            runtime.publishVanillaRecipesAndTags(mrcp2, mtag);
+            return;
+        }
+        WorldLoadAccel.submitAsyncPublish(new Runnable() {
+            @Override
+            public void run() {
+                if (runtime.isShutdown() || vanillaRecipesPublishSeq.get() != seq) {
+                    return;
+                }
+                try {
+                    runtime.publishVanillaRecipesAndTags(mrcp2, mtag);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    diag.warn("VANILLA_RECIPES_ASYNC_ERR", "Async vanilla recipes/tags publish failed: " + t);
+                }
+            }
+        });
     }
 
     private byte[] exportVanillaRecipes21(Handles hnd, JeiDefaultHandles21 jh, Object server) {
@@ -7615,6 +7722,11 @@ public final class MinecraftAdapter21
                 if (lvl != prevLvl) {
                     this.lastObservedClientLevel = lvl != null ? new WeakReference<Object>(lvl) : null;
                     if (prevLvl != null || lvl == null) {
+                        standingChunkIngestedThisWorld = false;
+                        firstWorldFrameMarkedThisWorld = false;
+                        lastWasReceivingScreen = false;
+                        receivingScreenTicks = 0;
+                        hasLastCamPos = false;
                         clearPendingIngestRetry();
                         clearPendingLightRetry();
                         if (marrowScreenOpen) {
@@ -7863,6 +7975,10 @@ public final class MinecraftAdapter21
                 camPosScratch[0] = x;
                 camPosScratch[1] = y;
                 camPosScratch[2] = z;
+                lastCamX = x;
+                lastCamY = y;
+                lastCamZ = z;
+                hasLastCamPos = true;
                 hasPos = true;
                 float pitch = hnd.mCamXRot != null ? (float) hnd.mCamXRot.invoke(cam) : 0.0f;
                 float yaw = hnd.mCamYRot != null ? (float) hnd.mCamYRot.invoke(cam) : 0.0f;
@@ -9091,6 +9207,81 @@ public final class MinecraftAdapter21
             throw (VirtualMachineError) t;
         }
         diag.error("MC21_INVOKE_FAIL", site + ": " + t);
+    }
+
+    private Object handleWorldLoadScreen(Handles hnd, Object mc, Object screen, boolean isTick) {
+        if (hnd == null || mc == null) {
+            return screen;
+        }
+        if (screen != null) {
+            if (hnd.clsTitleScreen != null && hnd.clsTitleScreen.isInstance(screen)) {
+                runtime.worldLoadPhases().markOnce(WorldLoadAccel.PHASE_TITLE_SCREEN);
+            }
+            if (hnd.clsSelectWorldScreen != null && hnd.clsSelectWorldScreen.isInstance(screen)) {
+                WeakReference<Object> prevRef = this.lastSelectWorldScreenRef;
+                if (prevRef == null || prevRef.get() != screen) {
+                    this.lastSelectWorldScreenRef = new WeakReference<Object>(screen);
+                    WorldLoadAccel.prefetchSavesPageCache(runtime.gameDir());
+                }
+            }
+            if (hnd.clsReceivingLevelScreen != null && hnd.clsReceivingLevelScreen.isInstance(screen)) {
+                this.lastWasReceivingScreen = true;
+                if (isTick) {
+                    this.receivingScreenTicks++;
+                }
+                if (WorldLoadAccel.isFastWorldLoadEnabled()
+                        && hnd.mMcSetScreen != null && hnd.gMcPlayer != null && hnd.gMcLevel != null) {
+                    try {
+                        Object pl = hnd.gMcPlayer.invoke(mc);
+                        Object lvl = hnd.gMcLevel.invoke(mc);
+                        if (pl != null && lvl != null && (standingChunkIngestedThisWorld || this.receivingScreenTicks >= 1)) {
+                            try {
+                                hnd.mMcSetScreen.invoke(mc, (Object) null);
+                            } catch (IllegalStateException disconnecting) {
+                                return screen;
+                            }
+                            this.lastWasReceivingScreen = false;
+                            this.receivingScreenTicks = 0;
+                            String line = runtime.worldLoadPhases().markReceivingScreenClosedAndFormat();
+                            if (line != null) {
+                                System.out.println(line);
+                            }
+                            return null;
+                        }
+                    } catch (Throwable t) {
+                        handleInvokeError("Minecraft.setScreen(ReceivingLevelScreen)", t);
+                    }
+                }
+                return screen;
+            }
+        }
+        if (this.lastWasReceivingScreen) {
+            this.lastWasReceivingScreen = false;
+            this.receivingScreenTicks = 0;
+            String line = runtime.worldLoadPhases().markReceivingScreenClosedAndFormat();
+            if (line != null) {
+                System.out.println(line);
+            }
+        }
+        return screen;
+    }
+
+    private void maybeMarkFirstWorldFrame(Handles hnd, Object mc) {
+        if (firstWorldFrameMarkedThisWorld || hnd == null || mc == null
+                || hnd.gMcLevel == null || hnd.gMcPlayer == null) {
+            return;
+        }
+        try {
+            if (hnd.gMcLevel.invoke(mc) != null && hnd.gMcPlayer.invoke(mc) != null) {
+                firstWorldFrameMarkedThisWorld = true;
+                String line = runtime.worldLoadPhases().markFirstWorldFrameAndFormat();
+                if (line != null) {
+                    System.out.println(line);
+                }
+            }
+        } catch (Throwable t) {
+            handleInvokeError("Minecraft.level/player(firstWorldFrame)", t);
+        }
     }
 
     private Object readScreen(Handles hnd, Object mc) {
@@ -11716,6 +11907,10 @@ public final class MinecraftAdapter21
     }
 
     private void publishVanillaRegistryCatalogIfNeeded(ClassLoader cl) {
+        publishVanillaRegistryCatalogIfNeeded(cl, false);
+    }
+
+    private void publishVanillaRegistryCatalogIfNeeded(ClassLoader cl, boolean allowAsync) {
         if (vanillaCatalogPublished) {
             return;
         }
@@ -11731,13 +11926,49 @@ public final class MinecraftAdapter21
             if (entries == null || entries.isEmpty()) {
                 return;
             }
-            String hex = VanillaRegistryCatalog.encodeHex(VanillaRegistryCatalog.encode(entries));
-            int rc = backend.setConfig(0L, VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX, hex);
-            if (rc == 0) {
-                vanillaCatalogPublished = true;
-            } else {
-                diag.warn("VCAT_PUBLISH_REJECTED",
-                    "MC21 setConfig rejected " + VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX + " rc=" + rc);
+            if (!allowAsync || !WorldLoadAccel.isFastWorldLoadEnabled()) {
+                String hex = VanillaRegistryCatalog.encodeHex(VanillaRegistryCatalog.encode(entries));
+                int rc = backend.setConfig(0L, VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX, hex);
+                if (rc == 0) {
+                    vanillaCatalogPublished = true;
+                } else {
+                    diag.warn("VCAT_PUBLISH_REJECTED",
+                        "MC21 setConfig rejected " + VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX + " rc=" + rc);
+                }
+                return;
+            }
+            if (!vanillaCatalogPublishInFlight.compareAndSet(false, true)) {
+                return;
+            }
+            final List<VanillaRegistryCatalog.CatalogEntry> snapshot = entries;
+            final NativeBackend targetBackend = backend;
+            Future<?> fut = WorldLoadAccel.submitAsyncPublish(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        if (vanillaCatalogPublished || runtime.isShutdown() || !targetBackend.isBound()) {
+                            return;
+                        }
+                        String hex = VanillaRegistryCatalog.encodeHex(VanillaRegistryCatalog.encode(snapshot));
+                        int rc = targetBackend.setConfig(0L, VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX, hex);
+                        if (rc == 0) {
+                            vanillaCatalogPublished = true;
+                        } else {
+                            diag.warn("VCAT_PUBLISH_REJECTED",
+                                "MC21 setConfig rejected " + VanillaRegistryCatalog.CONFIG_KEY_VCAT_HEX + " rc=" + rc);
+                        }
+                    } catch (Throwable t) {
+                        if (t instanceof VirtualMachineError) {
+                            throw (VirtualMachineError) t;
+                        }
+                        diag.warn("VCAT_PUBLISH_ERR", "MC21 async failed publishing vanilla registry catalog: " + t);
+                    } finally {
+                        vanillaCatalogPublishInFlight.set(false);
+                    }
+                }
+            });
+            if (fut == null) {
+                vanillaCatalogPublishInFlight.set(false);
             }
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
@@ -12124,6 +12355,12 @@ public final class MinecraftAdapter21
     }
 
     private boolean ingestDirtySection(Object levelRenderer, int sx, int sy, int sz, boolean notifyVessel) {
+        return ingestDirtySection(levelRenderer, sx, sy, sz, notifyVessel, true);
+    }
+
+    private boolean ingestDirtySection(
+        Object levelRenderer, int sx, int sy, int sz, boolean notifyVessel, boolean playerEdit
+    ) {
         boolean vesselNotified = false;
         try {
             Handles hnd = ensureHandles(levelRenderer != null ? levelRenderer : minecraftInstance);
@@ -12173,7 +12410,7 @@ public final class MinecraftAdapter21
                 ? hnd.mLightGetLayerListener.invoke(lightEngine, hnd.gLightLayerSky.invoke()) : null;
             Object blkListener = (lightEngine != null && hnd.mLightGetLayerListener != null && hnd.gLightLayerBlock != null)
                 ? hnd.mLightGetLayerListener.invoke(lightEngine, hnd.gLightLayerBlock.invoke()) : null;
-            return ingestSection(hnd, dim, sx, sy, sz, section, skyListener, blkListener, true);
+            return ingestSection(hnd, dim, sx, sy, sz, section, skyListener, blkListener, playerEdit);
         } catch (Throwable t) {
             if (t instanceof VirtualMachineError) {
                 throw (VirtualMachineError) t;
@@ -12185,6 +12422,42 @@ public final class MinecraftAdapter21
                 OffHeapRegion frame = runtime.hostFrame();
                 runtime.onSectionDirty(frame != null ? frame.getInt(HostAbi.HF_DIMENSION_ID) : 0, sx, sy, sz);
             }
+        }
+    }
+
+    private void enqueueChunkNonEmptySections(Handles hnd, Object level, Object chunkOrPos, int cx, int cz) {
+        if (hnd == null || level == null || hnd.mChunkGetSections == null) {
+            return;
+        }
+        try {
+            Object chunk = chunkOrPos;
+            if (chunk == null || (hnd.clsChunkAccess != null && !hnd.clsChunkAccess.isInstance(chunk))) {
+                chunk = getChunkNow(hnd, level, cx, cz);
+                if (chunk == null) {
+                    return;
+                }
+            }
+            Object sectionsObj = hnd.mChunkGetSections.invoke(chunk);
+            if (!(sectionsObj instanceof Object[])) {
+                return;
+            }
+            Object[] sections = (Object[]) sectionsObj;
+            int minSection = readMinSection(hnd, chunk, level, sections.length);
+            for (int i = 0; i < sections.length; i++) {
+                Object section = sections[i];
+                if (section == null) {
+                    continue;
+                }
+                if (hnd.mSectionHasOnlyAir != null && (boolean) hnd.mSectionHasOnlyAir.invoke(section)) {
+                    continue;
+                }
+                enqueueIngestRetry(cx, minSection + i, cz);
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+            logOnceInfo("MC21_ENQUEUE_CHUNK_ERR", "enqueueChunkNonEmptySections failed: " + t.getMessage());
         }
     }
 
@@ -13103,6 +13376,10 @@ public final class MinecraftAdapter21
         final MethodHandle gMcLevel;
         final MethodHandle gMcPlayer;
         final MethodHandle gMcScreen;
+        final MethodHandle mMcSetScreen;
+        final Class<?> clsReceivingLevelScreen;
+        final Class<?> clsSelectWorldScreen;
+        final Class<?> clsTitleScreen;
         final MethodHandle mScreenIsPause;
         final Class<?> clsAbstractContainerScreen;
         final Class<?> clsCreativeModeInventoryScreen;
@@ -13445,6 +13722,15 @@ public final class MinecraftAdapter21
             gMcLevel = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "level", false);
             gMcPlayer = a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "player", false);
             gMcScreen = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "screen", false), MT_O_O);
+            mMcSetScreen = s.findMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "setScreen", "(L" + MOJANG_SCREEN + ";)V") != null
+                ? a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_MINECRAFT, "setScreen", "(L" + MOJANG_SCREEN + ";)V", false)
+                : null;
+            clsReceivingLevelScreen = s.findClass(WorldLoadAccel.MOJANG_RECEIVING_LEVEL_SCREEN) != null
+                ? a.resolveClass(cl, s, WorldLoadAccel.MOJANG_RECEIVING_LEVEL_SCREEN) : null;
+            clsSelectWorldScreen = s.findClass(WorldLoadAccel.MOJANG_SELECT_WORLD_SCREEN) != null
+                ? a.resolveClass(cl, s, WorldLoadAccel.MOJANG_SELECT_WORLD_SCREEN) : null;
+            clsTitleScreen = s.findClass(WorldLoadAccel.MOJANG_TITLE_SCREEN) != null
+                ? a.resolveClass(cl, s, WorldLoadAccel.MOJANG_TITLE_SCREEN) : null;
             clsAbstractContainerScreen = a.resolveClass(cl, s, "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen");
             clsCreativeModeInventoryScreen = s.findClass(MOJANG_CREATIVE_SCREEN) != null
                 ? a.resolveClass(cl, s, MOJANG_CREATIVE_SCREEN) : null;

@@ -386,6 +386,16 @@ pub struct AgentServer {
     priv bench_last_frame_idx: u64
     /// `true` once at least one valid frame delta has been recorded into `bench_frame_ns`.
     priv bench_has_last_frame: bool
+    /// Continuous frame-1 counter of frames recorded since the last world load (never reset after warmup).
+    priv spike_frames_total: u64
+    /// Continuous count of frames strictly slower than 16 ms since the last world load.
+    priv spike_frames_gt_16ms: u64
+    /// Continuous count of frames strictly slower than 33 ms since the last world load.
+    priv spike_frames_gt_33ms: u64
+    /// Continuous count of frames strictly slower than 100 ms since the last world load.
+    priv spike_frames_gt_100ms: u64
+    /// Maximum recorded frame delta in microseconds since the last world load.
+    priv spike_max_frame_us: u64
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,6 +1342,11 @@ pub fn new_offline(game_dir: str, mc_ver: str, token: str, port: u32) -> AgentSe
         bench_frame_head: 0u64,
         bench_last_frame_idx: 0u64,
         bench_has_last_frame: false,
+        spike_frames_total: 0u64,
+        spike_frames_gt_16ms: 0u64,
+        spike_frames_gt_33ms: 0u64,
+        spike_frames_gt_100ms: 0u64,
+        spike_max_frame_us: 0u64,
     }
 }
 
@@ -1394,6 +1409,7 @@ priv fn reset_server_stopped(mut srv: AgentServer) needs { std.sys.Fs } {
     srv.bench_frame_head = 0u64
     srv.bench_last_frame_idx = 0u64
     srv.bench_has_last_frame = false
+    reset_frame_spikes(mut srv)
     bot.cancel_all(mut srv.bot_ctrl)
     video.RecordSession.request_stop(mut srv.rec)
     srv.trace_active = false
@@ -1461,6 +1477,15 @@ pub fn set_boot_metrics(
     srv.clot_mmap_us = clot_mmap_us
     srv.clot_bytes = clot_bytes
     srv.mod_count = if mod_count.to_u64() > MAX_SLOTS { MAX_SLOTS.to_u32() } else { mod_count }
+}
+
+/// Resets continuous frame-1 spike counters on a world-load boundary.
+pub fn reset_frame_spikes(mut srv: AgentServer) {
+    srv.spike_frames_total = 0u64
+    srv.spike_frames_gt_16ms = 0u64
+    srv.spike_frames_gt_33ms = 0u64
+    srv.spike_frames_gt_100ms = 0u64
+    srv.spike_max_frame_us = 0u64
 }
 
 /// Increments the draw-call counter reported on `GET /bench` by `n`, saturating at `u32.MAX`.
@@ -2786,6 +2811,20 @@ priv fn record_bench_frame(mut srv: AgentServer, frame: wire.HostFrame) {
         srv.bench_frame_ids[slot] = frame_idx
         srv.bench_frame_head = (slot + 1u64) % MAX_BENCH_FRAMES
     }
+    let dt_us: u64 = dt_ns / 1000u64
+    srv.spike_frames_total += 1u64
+    if dt_us > 16_000u64 {
+        srv.spike_frames_gt_16ms += 1u64
+    }
+    if dt_us > 33_000u64 {
+        srv.spike_frames_gt_33ms += 1u64
+    }
+    if dt_us > 100_000u64 {
+        srv.spike_frames_gt_100ms += 1u64
+    }
+    if dt_us > srv.spike_max_frame_us {
+        srv.spike_max_frame_us = dt_us
+    }
     srv.bench_last_frame_idx = frame_idx
     srv.bench_has_last_frame = true
 }
@@ -2863,7 +2902,7 @@ priv fn encode_bench_json(
     }
     let emit_start: u64 = hi - emit_count
 
-    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(320u64 + capped_base * 80u64 + emit_count * 12u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(480u64 + capped_base * 80u64 + emit_count * 12u64)
     out.push_str("{\"boot_us\":")
     push_dec_u64(mut out, srv.boot_us)
     out.push_str(",\"clot_mmap_us\":")
@@ -2892,6 +2931,16 @@ priv fn encode_bench_json(
     push_dec_u64(mut out, frame_stats.p99_us.to_u64())
     out.push_str(",\"frame_max_us\":")
     push_dec_u64(mut out, frame_stats.max_us.to_u64())
+    out.push_str(",\"frames_total\":")
+    push_dec_u64(mut out, srv.spike_frames_total)
+    out.push_str(",\"frames_gt_16ms\":")
+    push_dec_u64(mut out, srv.spike_frames_gt_16ms)
+    out.push_str(",\"frames_gt_33ms\":")
+    push_dec_u64(mut out, srv.spike_frames_gt_33ms)
+    out.push_str(",\"frames_gt_100ms\":")
+    push_dec_u64(mut out, srv.spike_frames_gt_100ms)
+    out.push_str(",\"max_frame_us\":")
+    push_dec_u64(mut out, srv.spike_max_frame_us)
     out.push_str(",\"server_p50_us\":")
     push_dec_u64(mut out, server_stats.p50_us.to_u64())
     out.push_str(",\"server_p95_us\":")

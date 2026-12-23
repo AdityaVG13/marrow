@@ -35,7 +35,9 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.stream.Collectors;
@@ -119,6 +121,7 @@ public final class MinecraftAdapter21Test {
         testTrackV4TerrainMdiAndScreenFlags21();
         testHeadlessGlfwAndLayeredEscape21();
         testKeyMappingPatchLightRetryAndGuiScaleFallback21();
+        testWorldLoadAccelAndBudgetedIngest21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -1784,6 +1787,36 @@ public final class MinecraftAdapter21Test {
                         if (errs.isEmpty()) {
                             verifiedClasses++;
                         }
+                    }
+                }
+                HostCoreAgent.CoreClassTransformer wlCoreTx = new HostCoreAgent.CoreClassTransformer(
+                    HostAbi.MC_1_21_1, true, false, fullTable, null, null, fullDiag);
+                String[] wlTargets = new String[] { "net/minecraft/server/MinecraftServer", "guo", "fgo" };
+                for (int wi = 0; wi < wlTargets.length; wi++) {
+                    String wtName = wlTargets[wi];
+                    JarEntry wje = jf.getJarEntry(wtName + ".class");
+                    check(wje != null, "1.21.1 jar contains " + wtName + ".class");
+                    if (wje == null) {
+                        continue;
+                    }
+                    byte[] baseBytes = readEntry(jf, wje);
+                    byte[] standalone = wlCoreTx.transform(null, wtName, null, null, baseBytes);
+                    check(standalone != null && !Arrays.equals(baseBytes, standalone),
+                        "standalone CoreClassTransformer patches " + wtName);
+                    if (verifier != null && standalone != null) {
+                        List<VerifyError> sErrs = verifier.verify(standalone);
+                        check(sErrs.isEmpty(), "ClassFile.verify(standalone " + wtName + ")"
+                            + (sErrs.isEmpty() ? "" : ": " + sErrs.get(0)));
+                    }
+                    byte[] afterPlan = transformer.transform(null, wtName, null, null, baseBytes);
+                    byte[] stage2In = afterPlan != null ? afterPlan : baseBytes;
+                    byte[] afterWl = wlCoreTx.transform(null, wtName, null, null, stage2In);
+                    check(afterWl != null && !Arrays.equals(stage2In, afterWl),
+                        "chained Mc21Plan+CoreClassTransformer patches " + wtName);
+                    if (verifier != null && afterWl != null) {
+                        List<VerifyError> errs = verifier.verify(afterWl);
+                        check(errs.isEmpty(), "ClassFile.verify(chained " + wtName + ")"
+                            + (errs.isEmpty() ? "" : ": " + errs.get(0)));
                     }
                 }
                 checkEq(0L, transformer.errorCount(), "PlanTransformer errorCount == 0");
@@ -8400,12 +8433,17 @@ public final class MinecraftAdapter21Test {
     }
 
     private static void testKeyMappingPatchLightRetryAndGuiScaleFallback21() throws Exception {
-        // 1. Light retry policy: underground Overworld (sy < 4) and present all-zero DataLayers never retry;
-        //    only genuinely missing (null) above-ground Overworld sky DataLayers retry.
-        for (int sy = -4; sy <= 3; sy++) {
+        // 1. Light retry policy: deep underground Overworld (sy < 0) and present all-zero DataLayers never retry;
+        //    genuinely missing (null) Overworld sky DataLayers at sy >= 0 retry.
+        for (int sy = -4; sy <= -1; sy++) {
             check(!MinecraftAdapter21.shouldRetrySectionLight(
                 0, sy, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_MISSING),
-                "Overworld underground sy=" + sy + " missing sky does not retry");
+                "Overworld deep underground sy=" + sy + " missing sky does not retry");
+        }
+        for (int sy = 0; sy <= 3; sy++) {
+            check(MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_MISSING),
+                "Overworld lowland sy=" + sy + " missing sky retries");
         }
         check(MinecraftAdapter21.shouldRetrySectionLight(
             0, 4, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_MISSING),
@@ -8606,6 +8644,452 @@ public final class MinecraftAdapter21Test {
                 deleteRecursive(stubTmp);
             }
         }
+    }
+    private static void testWorldLoadAccelAndBudgetedIngest21() throws Exception {
+        // 1. shouldRetrySectionLight allows Overworld sy >= 0 (rivers/oceans/lowlands) when LIGHT_LAYER_MISSING,
+        //    and still rejects sy < 0 and LIGHT_LAYER_PRESENT.
+        for (int sy = -4; sy <= -1; sy++) {
+            check(!MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_MISSING),
+                "IWL-2 Overworld deep underground sy=" + sy + " does not retry");
+        }
+        for (int sy = 0; sy <= 3; sy++) {
+            check(MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_MISSING, MinecraftAdapter21.LIGHT_LAYER_PRESENT),
+                "IWL-2 Overworld lowland sy=" + sy + " missing sky retries");
+            check(!MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_PRESENT, MinecraftAdapter21.LIGHT_LAYER_MISSING),
+                "IWL-2 Overworld lowland sy=" + sy + " present (even all-zero) sky does not retry");
+        }
+
+        // 2. pendingIngestRetry proximity selection (<= 32 sections, closest-first, tie-break by |sy - camCy|).
+        List<Long> pending = new ArrayList<Long>();
+        for (int dx = -5; dx <= 5; dx++) {
+            for (int dz = -5; dz <= 5; dz++) {
+                pending.add(Long.valueOf(WorldLoadAccel.packSectionKey(10 + dx, 2, -20 + dz)));
+                pending.add(Long.valueOf(WorldLoadAccel.packSectionKey(10 + dx, 6, -20 + dz)));
+            }
+        }
+        Collections.reverse(pending);
+        long[] chosen = WorldLoadAccel.selectClosestSectionKeys(
+            pending, 10, 5, -20, MinecraftAdapter21.PENDING_INGEST_MAX_PER_DRAIN
+        );
+        checkEq(32, chosen.length, "selectClosestSectionKeys caps at 32");
+        checkEq(10, WorldLoadAccel.unpackSectionX(chosen[0]), "closest section x == camCx");
+        checkEq(-20, WorldLoadAccel.unpackSectionZ(chosen[0]), "closest section z == camCz");
+        checkEq(6, WorldLoadAccel.unpackSectionY(chosen[0]), "closest section tie-breaks toward camCy=5");
+        long prevD2 = -1L;
+        for (int i = 0; i < chosen.length; i++) {
+            long dx = WorldLoadAccel.unpackSectionX(chosen[i]) - 10L;
+            long dz = WorldLoadAccel.unpackSectionZ(chosen[i]) - (-20L);
+            long d2 = dx * dx + dz * dz;
+            check(d2 >= prevD2, "selectClosestSectionKeys monotonic distance at " + i);
+            prevD2 = d2;
+        }
+
+        // 3. Budgeted drain: enforces minCount=4 even when clock exceeds 2ms, stops once elapsed >= 2ms after minCount.
+        final AtomicLong fakeClock = new AtomicLong(1_000_000_000L);
+        final AtomicInteger consumed = new AtomicInteger();
+        int drainedSlow = WorldLoadAccel.drainOrderedBudgeted(
+            chosen,
+            chosen.length,
+            MinecraftAdapter21.PENDING_INGEST_MIN_PER_DRAIN,
+            MinecraftAdapter21.PENDING_INGEST_BUDGET_NS,
+            new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return fakeClock.get();
+                }
+            },
+            new WorldLoadAccel.SectionKeyConsumer() {
+                @Override
+                public boolean accept(long key) {
+                    consumed.incrementAndGet();
+                    fakeClock.addAndGet(1_500_000L); // 1.5 ms per section
+                    return true;
+                }
+            }
+        );
+        checkEq(4, drainedSlow, "drainOrderedBudgeted guarantees minCount=4 even when over 2ms budget");
+        checkEq(4, consumed.get(), "drainOrderedBudgeted invoked consumer exactly minCount times");
+
+        fakeClock.set(2_000_000_000L);
+        consumed.set(0);
+        int drainedMid = WorldLoadAccel.drainOrderedBudgeted(
+            chosen,
+            chosen.length,
+            4,
+            2_000_000L,
+            new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return fakeClock.get();
+                }
+            },
+            new WorldLoadAccel.SectionKeyConsumer() {
+                @Override
+                public boolean accept(long key) {
+                    consumed.incrementAndGet();
+                    fakeClock.addAndGet(400_000L); // 0.4 ms each -> 5 items = 2.0 ms
+                    return true;
+                }
+            }
+        );
+        checkEq(5, drainedMid, "drainOrderedBudgeted stops at 2ms budget (5 * 0.4ms)");
+
+        fakeClock.set(3_000_000_000L);
+        int drainedBackpressure = WorldLoadAccel.drainOrderedBudgeted(
+            chosen,
+            chosen.length,
+            4,
+            2_000_000L,
+            new LongSupplier() {
+                @Override
+                public long getAsLong() {
+                    return fakeClock.get();
+                }
+            },
+            new WorldLoadAccel.SectionKeyConsumer() {
+                int n;
+                @Override
+                public boolean accept(long key) {
+                    n++;
+                    return n <= 2; // ring full on 3rd
+                }
+            }
+        );
+        checkEq(2, drainedBackpressure, "drainOrderedBudgeted stops immediately on ring backpressure");
+
+        // 4. PhaseTracker monotonic ordering, formatting, world reset, and single-emit semantics.
+        final AtomicLong pClock = new AtomicLong(10_000_000L);
+        WorldLoadAccel.PhaseTracker pt = new WorldLoadAccel.PhaseTracker(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                return pClock.get();
+            }
+        });
+        checkEq(0L, pt.phaseNanos(WorldLoadAccel.PHASE_PREMAIN), "premain starts at 0");
+        pClock.addAndGet(5_250_000L);
+        check(pt.markOnce(WorldLoadAccel.PHASE_NATIVE_INIT), "native_init marks once");
+        pClock.addAndGet(1_000_000L);
+        check(!pt.markOnce(WorldLoadAccel.PHASE_NATIVE_INIT), "native_init second mark ignored");
+        pClock.addAndGet(10_000_000L);
+        pt.markOnce(WorldLoadAccel.PHASE_FIRST_FRAME);
+        pClock.addAndGet(20_000_000L);
+        pt.markOnce(WorldLoadAccel.PHASE_TITLE_SCREEN);
+        pClock.addAndGet(50_000_000L);
+        pt.beginWorldLoad();
+        pClock.addAndGet(500_000L);
+        pt.markOnce(WorldLoadAccel.PHASE_RESOURCES_READY);
+        pClock.addAndGet(1_000_000L);
+        pt.markOnce(WorldLoadAccel.PHASE_PREPARE_LEVELS_START);
+        pClock.addAndGet(2_000_000L);
+        pt.markOnce(WorldLoadAccel.PHASE_PREPARE_LEVELS_END);
+        pClock.addAndGet(3_000_000L);
+        pt.markOnce(WorldLoadAccel.PHASE_PLAYER_JOIN);
+        pt.incrementCantKeepUp();
+        pt.incrementCantKeepUp();
+        pClock.addAndGet(1_500_000L);
+        String line1 = pt.markFirstWorldFrameAndFormat();
+        check(line1 != null && line1.startsWith("[Marrow] phase_ms: "), "phase_ms line prefix");
+        check(line1.contains("premain=0.000"), "phase_ms premain=0.000");
+        check(line1.contains("native_init=5.250"), "phase_ms native_init=5.250");
+        check(line1.contains("receiving_screen_closed=-1"), "phase_ms unset receiving_screen_closed=-1");
+        check(line1.contains("cant_keep_up=2"), "phase_ms cant_keep_up=2");
+        check(pt.markFirstWorldFrameAndFormat() == null, "first_world_frame prints only once per world");
+        pClock.addAndGet(250_000L);
+        String line2 = pt.markReceivingScreenClosedAndFormat();
+        check(line2 != null && !line2.contains("receiving_screen_closed=-1"), "receiving_screen_closed emits once when later");
+        check(pt.markReceivingScreenClosedAndFormat() == null, "receiving_screen_closed second call returns null");
+        long prevNs = -1L;
+        for (int i = 0; i < WorldLoadAccel.PHASE_COUNT; i++) {
+            long cur = pt.phaseNanos(i);
+            check(cur >= prevNs, "phase " + i + " monotonic: " + cur + " >= " + prevNs);
+            prevNs = cur;
+        }
+        // Reset for second world preserves boot phases (0..3) and clears world phases (4..10).
+        pt.beginWorldLoad();
+        checkEq(5_250_000L, pt.phaseNanos(WorldLoadAccel.PHASE_NATIVE_INIT), "boot phase preserved across world reset");
+        checkEq(-1L, pt.phaseNanos(WorldLoadAccel.PHASE_FIRST_WORLD_FRAME), "world phase cleared on beginWorldLoad");
+        checkEq(0L, pt.cantKeepUpCount(), "cant_keep_up cleared on beginWorldLoad");
+
+        // 5. FrameSpikeTracker thresholds (16ms, 33ms, 100ms), max_frame_us, checkpoints, reset on world load.
+        final AtomicLong sClock = new AtomicLong(100_000_000_000L);
+        WorldLoadAccel.FrameSpikeTracker st = new WorldLoadAccel.FrameSpikeTracker(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                return sClock.get();
+            }
+        });
+        st.resetForWorldLoad();
+        check(st.recordFrameNanos(8_000_000L) == null, "8ms frame before 5s checkpoint");
+        check(st.recordFrameNanos(16_000_000L) == null, "exact 16ms is not > 16ms");
+        check(st.recordFrameNanos(16_500_000L) == null, "16.5ms counts as > 16ms");
+        check(st.recordFrameNanos(35_000_000L) == null, "35ms counts as > 16ms and > 33ms");
+        sClock.addAndGet(5_000_000_000L);
+        String s5 = st.recordFrameNanos(125_000_000L);
+        check(s5 != null && s5.contains("t_s=5") && s5.contains("frames_total=5")
+            && s5.contains("frames_gt_16ms=3") && s5.contains("frames_gt_33ms=2")
+            && s5.contains("frames_gt_100ms=1") && s5.contains("max_frame_us=125000"),
+            "5s spike checkpoint formatting: " + s5);
+        check(st.recordFrameNanos(4_000_000L) == null, "no duplicate 5s checkpoint");
+        st.resetForWorldLoad();
+        checkEq(0L, st.framesTotal(), "FrameSpikeTracker resets on world load");
+        checkEq(0L, st.maxFrameUs(), "FrameSpikeTracker maxFrameUs resets on world load");
+
+        // 6. Synthetic prepareLevels RULE_SPAWN_CHUNK_RADIUS save/restore (normal, exception, fast_world_load=false)
+        //    and IntegratedServer keypair deferral + lazy init on publishServer.
+        String prevFastProp = System.getProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD);
+        MarrowBridge.WorldLoadHook prevWlHook = MarrowBridge.worldLoadHook;
+        try {
+            List<RawEntry> es = new ArrayList<RawEntry>();
+            es.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "com/marrow/hostcore/MinecraftAdapter21Test$FakeMcServer"));
+            es.add(rawClass(WorldLoadAccel.MOJANG_INTEGRATED_SERVER, "com/marrow/hostcore/MinecraftAdapter21Test$FakeIntServer"));
+            es.add(rawClass(WorldLoadAccel.MOJANG_BLOCKABLE_EVENT_LOOP, "com/marrow/hostcore/MinecraftAdapter21Test$FakeEventLoop"));
+            es.add(rawClass(WorldLoadAccel.MOJANG_GAME_RULES, "com/marrow/hostcore/MinecraftAdapter21Test$FakeGameRules"));
+            es.add(rawClass(WorldLoadAccel.MOJANG_GAME_RULES_KEY, "com/marrow/hostcore/MinecraftAdapter21Test$FakeRuleKey"));
+            es.add(rawClass(WorldLoadAccel.MOJANG_GAME_RULES_VALUE, "com/marrow/hostcore/MinecraftAdapter21Test$FakeRuleValue"));
+            es.add(rawClass(WorldLoadAccel.MOJANG_GAME_RULES_INT, "com/marrow/hostcore/MinecraftAdapter21Test$FakeIntRule"));
+            es.add(rawClass(WorldLoadAccel.MOJANG_CHUNK_PROGRESS, "com/marrow/hostcore/MinecraftAdapter21Test$FakeProgress"));
+            es.add(rawField(WorldLoadAccel.MOJANG_GAME_RULES, "RULE_SPAWN_CHUNK_RADIUS", "SPAWN_KEY",
+                "Lcom/marrow/hostcore/MinecraftAdapter21Test$FakeRuleKey;"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "initializeKeyPair", "()V", "initKp", "()V"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "getKeyPair", "()Ljava/security/KeyPair;", "getKp", "()Ljava/security/KeyPair;"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "prepareLevels",
+                "(L" + WorldLoadAccel.MOJANG_CHUNK_PROGRESS + ";)V", "prep",
+                "(Lcom/marrow/hostcore/MinecraftAdapter21Test$FakeProgress;)V"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "waitUntilNextTick", "()V", "waitTick", "()V"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_BLOCKABLE_EVENT_LOOP, "runAllTasks", "()V", "runTasks", "()V"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "getGameRules",
+                "()L" + WorldLoadAccel.MOJANG_GAME_RULES + ";", "rules",
+                "()Lcom/marrow/hostcore/MinecraftAdapter21Test$FakeGameRules;"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_INTEGRATED_SERVER, "isPublished", "()Z", "isPub", "()Z"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_GAME_RULES, "getRule",
+                "(L" + WorldLoadAccel.MOJANG_GAME_RULES_KEY + ";)L" + WorldLoadAccel.MOJANG_GAME_RULES_VALUE + ";",
+                "rule", "(Lcom/marrow/hostcore/MinecraftAdapter21Test$FakeRuleKey;)Lcom/marrow/hostcore/MinecraftAdapter21Test$FakeRuleValue;"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_GAME_RULES_INT, "get", "()I", "getVal", "()I"));
+            es.add(rawMethod(WorldLoadAccel.MOJANG_GAME_RULES_INT, "set",
+                "(IL" + WorldLoadAccel.MOJANG_MINECRAFT_SERVER + ";)V", "setVal",
+                "(ILcom/marrow/hostcore/MinecraftAdapter21Test$FakeMcServer;)V"));
+            SymbolTable fakeSym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, es));
+            HostDiagRing diag = new HostDiagRing();
+            MarrowBridge.WorldLoadHook hook = WorldLoadAccel.createBridgeHook(fakeSym, pt, diag);
+            MarrowBridge.setWorldLoadHook(hook);
+
+            // Default fast_world_load=true:
+            System.clearProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD);
+            FakeIntServer isrv = new FakeIntServer();
+            FakeMcServer dsrv = new FakeMcServer();
+            check(MarrowBridge.shouldDeferKeyPair(isrv), "unpublished IntegratedServer defers keypair");
+            check(!MarrowBridge.shouldDeferKeyPair(dsrv), "non-integrated MinecraftServer never defers keypair");
+            isrv.published = true;
+            check(!MarrowBridge.shouldDeferKeyPair(isrv), "published IntegratedServer does not defer keypair");
+            isrv.published = false;
+            checkEq(0, isrv.initKpCalls, "keypair not generated before publishServer");
+            MarrowBridge.onBeforePublishServer(isrv);
+            checkEq(1, isrv.initKpCalls, "publishServer triggers lazy keypair generation");
+            check(isrv.keyPair != null, "lazy keypair initialized");
+            MarrowBridge.onBeforePublishServer(isrv);
+            checkEq(1, isrv.initKpCalls, "second publishServer does not regenerate keypair");
+
+            // prepareLevels zeros spawnChunkRadius inside call, restores to 2, and notifies server once on success.
+            isrv.rules.spawnRadius.val = 2;
+            isrv.rules.spawnRadius.serverNotifyCount = 0;
+            MarrowBridge.invokePrepareLevels(isrv, new FakeProgress());
+            checkEq(0, isrv.radiusSeenInPrep, "prepareLevels saw spawnChunkRadius == 0");
+            checkEq(2, isrv.rules.spawnRadius.val, "prepareLevels restored spawnChunkRadius == 2");
+            checkEq(1, isrv.rules.spawnRadius.serverNotifyCount, "prepareLevels triggered non-blocking server restore callback");
+
+            // waitUntilNextTick redirect runs runAllTasks instead of sleeping.
+            MarrowBridge.invokePrepareLevelsWait(isrv);
+            checkEq(1, isrv.runTasksCalls, "invokePrepareLevelsWait runs runAllTasks on integrated server");
+            checkEq(0, isrv.waitTickCalls, "invokePrepareLevelsWait skips waitUntilNextTick on integrated server");
+
+            // prepareLevels restores spawnChunkRadius even when an exception is thrown (without server callback).
+            isrv.rules.spawnRadius.val = 5;
+            isrv.rules.spawnRadius.serverNotifyCount = 0;
+            isrv.throwInPrep = true;
+            boolean caught = false;
+            try {
+                MarrowBridge.invokePrepareLevels(isrv, new FakeProgress());
+            } catch (IllegalStateException expected) {
+                caught = "boom-prep".equals(expected.getMessage());
+            }
+            check(caught, "prepareLevels propagates exception cleanly");
+            checkEq(0, isrv.radiusSeenInPrep, "prepareLevels saw 0 before throwing");
+            checkEq(5, isrv.rules.spawnRadius.val, "prepareLevels restored spawnChunkRadius == 5 after exception");
+            checkEq(0, isrv.rules.spawnRadius.serverNotifyCount, "exception path restores silently without server callback");
+            isrv.throwInPrep = false;
+
+            // fast_world_load=false bypasses deferral, spawnChunkRadius zeroing, and wait skip.
+            System.setProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD, "false");
+            check(!WorldLoadAccel.isFastWorldLoadEnabled(), "fast_world_load=false disables acceleration");
+            check(!MarrowBridge.shouldDeferKeyPair(isrv), "fast_world_load=false disables keypair deferral");
+            isrv.rules.spawnRadius.val = 3;
+            MarrowBridge.invokePrepareLevels(isrv, new FakeProgress());
+            checkEq(3, isrv.radiusSeenInPrep, "fast_world_load=false leaves spawnChunkRadius untouched");
+            MarrowBridge.invokePrepareLevelsWait(isrv);
+            checkEq(1, isrv.waitTickCalls, "fast_world_load=false invokes waitUntilNextTick");
+        } finally {
+            if (prevFastProp == null) {
+                System.clearProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD);
+            } else {
+                System.setProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD, prevFastProp);
+            }
+            MarrowBridge.setWorldLoadHook(prevWlHook);
+        }
+
+        // 7. Page-cache prefetch helper reads level.dat + r.0.0.mca + spawn region bounded to maxWorlds.
+        Path tmpSaves = Files.createTempDirectory("marrow-wla-prefetch-");
+        try {
+            Path w1 = tmpSaves.resolve("world_spawn");
+            Files.createDirectories(w1.resolve("region"));
+            ByteArrayOutputStream nbtRaw = new ByteArrayOutputStream();
+            java.io.DataOutputStream dos = new java.io.DataOutputStream(nbtRaw);
+            dos.writeByte(10); dos.writeUTF(""); // root compound
+            dos.writeByte(10); dos.writeUTF("Data");
+            dos.writeByte(3); dos.writeUTF("SpawnX"); dos.writeInt(1024); // region x = 2
+            dos.writeByte(3); dos.writeUTF("SpawnZ"); dos.writeInt(-513); // region z = -2
+            dos.writeByte(0); // end Data
+            dos.writeByte(0); // end root
+            dos.flush();
+            ByteArrayOutputStream gzOut = new ByteArrayOutputStream();
+            try (java.util.zip.GZIPOutputStream gz = new java.util.zip.GZIPOutputStream(gzOut)) {
+                gz.write(nbtRaw.toByteArray());
+            }
+            byte[] levelDat = gzOut.toByteArray();
+            int[] parsedSpawn = WorldLoadAccel.parseSpawnBlockXZ(levelDat);
+            check(parsedSpawn != null && parsedSpawn[0] == 1024 && parsedSpawn[1] == -513,
+                "parseSpawnBlockXZ extracts SpawnX/SpawnZ from gzipped level.dat");
+            Files.write(w1.resolve("level.dat"), levelDat);
+            Files.write(w1.resolve("region").resolve("r.0.0.mca"), new byte[128]);
+            Files.write(w1.resolve("region").resolve("r.2.-2.mca"), new byte[256]);
+            long bytesRead = WorldLoadAccel.prefetchSavesSync(tmpSaves, 10, 1024 * 1024);
+            checkEq((long) levelDat.length + 128L + 256L, bytesRead, "prefetchSavesSync warms level.dat, r.0.0.mca, and spawn region");
+        } finally {
+            deleteRecursive(tmpSaves);
+        }
+
+        // 8. Verify patched 1.21.1 MinecraftServer, IntegratedServer (guo), and Minecraft (fgo) via JDK 24+ ClassFile.verify().
+        Path prismDir = findPrismDir();
+        if (prismDir != null) {
+            Path jar21 = prismDir.resolve("libraries").resolve("com").resolve("mojang")
+                .resolve("minecraft").resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+            if (Files.isRegularFile(jar21)) {
+                List<RawEntry> e21 = new ArrayList<RawEntry>();
+                e21.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT, "fgo"));
+                e21.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "net/minecraft/server/MinecraftServer"));
+                e21.add(rawClass(WorldLoadAccel.MOJANG_INTEGRATED_SERVER, "guo"));
+                e21.add(rawClass(WorldLoadAccel.MOJANG_CHUNK_PROGRESS, "ard"));
+                e21.add(rawClass("net/minecraft/world/level/GameType", "dct"));
+                e21.add(rawClass("net/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess", "erf$c"));
+                e21.add(rawClass("net/minecraft/server/packs/repository/PackRepository", "atp"));
+                e21.add(rawClass("net/minecraft/server/WorldStem", "alp"));
+                e21.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "initializeKeyPair", "()V", "U", "()V"));
+                e21.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "loadLevel", "()V", "t_", "()V"));
+                e21.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "prepareLevels",
+                    "(L" + WorldLoadAccel.MOJANG_CHUNK_PROGRESS + ";)V", "b", "(Lard;)V"));
+                e21.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "waitUntilNextTick", "()V", "v_", "()V"));
+                e21.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "runServer", "()V", "y", "()V"));
+                e21.add(rawMethod(WorldLoadAccel.MOJANG_INTEGRATED_SERVER, "publishServer",
+                    "(Lnet/minecraft/world/level/GameType;ZI)Z", "a", "(Ldct;ZI)Z"));
+                e21.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT, "doWorldLoad",
+                    "(Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lnet/minecraft/server/packs/repository/PackRepository;Lnet/minecraft/server/WorldStem;Z)V",
+                    "a", "(Lerf$c;Latp;Lalp;Z)V"));
+                SymbolTable sym21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, e21));
+                HostDiagRing diag = new HostDiagRing();
+                HostCoreAgent.CoreClassTransformer serverTx = new HostCoreAgent.CoreClassTransformer(
+                    HostAbi.MC_1_21_1, false, true, sym21, null, null, diag);
+                check(!serverTx.mayTransformClass("net/minecraft/server/MinecraftServer"),
+                    "dedicated server CoreClassTransformer skips world-load hooks");
+                HostCoreAgent.CoreClassTransformer clientTx = new HostCoreAgent.CoreClassTransformer(
+                    HostAbi.MC_1_21_1, false, false, sym21, null, null, diag);
+                String[] targets = new String[] { "net/minecraft/server/MinecraftServer", "guo", "fgo" };
+                Verifier24 v21 = Verifier24.create(Collections.singletonList(jar21));
+                try (JarFile jf = new JarFile(jar21.toFile())) {
+                    for (int i = 0; i < targets.length; i++) {
+                        String t = targets[i];
+                        check(clientTx.mayTransformClass(t), "client CoreClassTransformer targets " + t);
+                        JarEntry je = jf.getJarEntry(t + ".class");
+                        check(je != null, "1.21.1 jar contains " + t + ".class");
+                        byte[] orig = readEntry(jf, je);
+                        byte[] patched = clientTx.transform(null, t, null, null, orig);
+                        check(patched != null && !Arrays.equals(orig, patched), "world-load hooks patch " + t);
+                        if (v21 != null && patched != null && !"fgo".equals(t)) {
+                            List<VerifyError> errs = v21.verify(patched);
+                            check(errs.isEmpty(), "ClassFile.verify(world-load " + t + ")"
+                                + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                        }
+                    }
+                }
+                checkEq(0L, clientTx.errorCount(), "CoreClassTransformer errorCount == 0 for world-load hooks");
+            }
+        }
+    }
+
+    static class FakeEventLoop {
+        int runTasksCalls;
+        protected void runTasks() { runTasksCalls++; }
+    }
+
+    static class FakeProgress {}
+    static class FakeRuleKey {}
+    static class FakeRuleValue {}
+
+    static final class FakeIntRule extends FakeRuleValue {
+        int val;
+        int serverNotifyCount;
+        int getVal() { return val; }
+        void setVal(int v, FakeMcServer srv) {
+            val = v;
+            if (srv != null) {
+                serverNotifyCount++;
+            }
+        }
+    }
+
+    static final class FakeGameRules {
+        static final FakeRuleKey SPAWN_KEY = new FakeRuleKey();
+        final FakeIntRule spawnRadius = new FakeIntRule();
+        FakeRuleValue rule(FakeRuleKey k) { return k == SPAWN_KEY ? spawnRadius : null; }
+    }
+
+    static class FakeMcServer extends FakeEventLoop {
+        final FakeGameRules rules = new FakeGameRules();
+        java.security.KeyPair keyPair;
+        int initKpCalls;
+        int waitTickCalls;
+        int radiusSeenInPrep = -1;
+        boolean throwInPrep;
+
+        protected void initKp() {
+            initKpCalls++;
+            try {
+                java.security.KeyPairGenerator g = java.security.KeyPairGenerator.getInstance("RSA");
+                g.initialize(512);
+                keyPair = g.generateKeyPair();
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        }
+
+        public java.security.KeyPair getKp() { return keyPair; }
+
+        private void prep(FakeProgress p) {
+            radiusSeenInPrep = rules.spawnRadius.val;
+            if (throwInPrep) {
+                throw new IllegalStateException("boom-prep");
+            }
+        }
+
+        protected void waitTick() { waitTickCalls++; }
+
+        public FakeGameRules rules() { return rules; }
+    }
+
+    static final class FakeIntServer extends FakeMcServer {
+        boolean published;
+        public boolean isPub() { return published; }
     }
     private static void checkEq(float expected, float actual, String msg) {
         check(Float.compare(expected, actual) == 0, msg + " (expected=" + expected + ", actual=" + actual + ")");
