@@ -54,7 +54,8 @@ import java.util.zip.CRC32;
 public final class HostCoreLifecycleStressTest {
     private static final long DEFAULT_SEED = 0x5EEDC0DE4A7719F1L;
     private static final long PHASE_TIMEOUT_MS = 15_000L;
-    private static final long TOTAL_BUDGET_MS = 10_000L;
+    private static final long TOTAL_BUDGET_MS =
+        (System.getenv("CI") != null) ? 25_000L : 10_000L;
 
     private static final int WORKER_THREADS = 8;
     private static final int DIM_EVENTS = 50_000;

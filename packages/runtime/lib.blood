@@ -8800,7 +8800,51 @@ priv fn merge_content_pack_slot(
     abort_on_overflow: bool,
 ) -> bool {
     let has_shapes: bool = content.block_shape_count(raw) > 0u32
-    let has_props: bool = content.block_state_prop_count(raw) > 0u32
+    // Validate the trailing MBSP section once per slot and advance a single cursor over its
+    // sorted entries instead of calling block_state_prop_at (which re-validates the full pool
+    // on every lookup, making large 65k-link merges O(N^2)).
+    let mbsp_entries_off: u64 = 0u64
+    let mbsp_entries_count: u64 = 0u64
+    let mbsp_pool_off: u64 = 0u64
+    let mbsp_index_count: u64 = 0u64
+    let mbsp_stride: u64 = content.STRIDE_BLOCK_STATE_PROP.to_u64()
+    let sp_hashes: Vec<u64> = Vec.new<u64>()
+    if content.block_state_prop_count(raw) > 0u32
+        && raw.len() >= content.CONTENT_HEADER_AND_DIR_BYTES
+        && (wire.get_u32_le(raw, 8u64) & content.CONTENT_FLAG_BLOCK_STATE_PROPS) != 0u32
+    {
+        let dir_ext: u64 = content.CONTENT_HEADER_BYTES + content.TBL_STATE_PROP * 16u64 + 12u64
+        let mbsp_off: u64 = wire.get_u32_le(raw, dir_ext).to_u64()
+        if mbsp_off <= raw.len()
+            && content.BLOCK_STATE_PROP_HEADER_BYTES <= raw.len() - mbsp_off
+            && wire.get_u32_le(raw, mbsp_off) == content.BLOCK_STATE_PROP_MAGIC
+            && wire.get_u32_le(raw, mbsp_off + 8u64) == content.STRIDE_BLOCK_STATE_PROP
+        {
+            let ec: u64 = wire.get_u32_le(raw, mbsp_off + 4u64).to_u64()
+            let ic: u64 = wire.get_u32_le(raw, mbsp_off + 12u64).to_u64()
+            let e_off: u64 = mbsp_off + content.BLOCK_STATE_PROP_HEADER_BYTES
+            let e_bytes: u64 = ec * mbsp_stride
+            let p_bytes: u64 = ic * 4u64
+            if e_bytes <= raw.len() - e_off && p_bytes <= raw.len() - (e_off + e_bytes) {
+                mbsp_entries_off = e_off
+                mbsp_entries_count = ec
+                mbsp_pool_off = e_off + e_bytes
+                mbsp_index_count = ic
+                let sp_n: u32 = view.count(content.TBL_STATE_PROP)
+                sp_hashes = Vec.with_capacity<u64>(sp_n.to_u64())
+                let spi: u32 = 0u32
+                while spi < sp_n {
+                    let sh: u64 = match content.state_prop_at(raw, spi) {
+                        .Some(sp) => sp.id_hash,
+                        .None => 0u64,
+                    }
+                    sp_hashes.push(sh)
+                    spi += 1u32
+                }
+            }
+        }
+    }
+    let mbsp_cursor: u64 = 0u64
     let accepted_block_idx: Map<u32, u64> = Map.new<u32, u64>()
     let accepted_ns: Vec<str> = Vec.new<str>()
     let accepted_path: Vec<str> = Vec.new<str>()
@@ -8818,37 +8862,52 @@ priv fn merge_content_pack_slot(
                     } else {
                         b.add_block(ns, path, d)
                     }
-                    if has_props {
-                        if content.read_block_state_props(raw, bi) is .Some(span) && span.prop_count > 0u8 {
-                            let hashes: Vec<u64> = Vec.with_capacity<u64>(span.prop_count.to_u64())
-                            let pi: u8 = 0u8
-                            while pi < span.prop_count {
-                                if content.block_state_prop_at(raw, bi, pi) is .Some(sp) {
-                                    let dup: bool = false
-                                    let hi: u64 = 0u64
-                                    while hi < hashes.len() {
-                                        if hashes[hi] == sp.id_hash {
-                                            dup = true
-                                            break
+                    if mbsp_cursor < mbsp_entries_count {
+                        while mbsp_cursor < mbsp_entries_count
+                            && wire.get_u32_le(raw, mbsp_entries_off + mbsp_cursor * mbsp_stride) < bi
+                        {
+                            mbsp_cursor += 1u64
+                        }
+                        if mbsp_cursor < mbsp_entries_count {
+                            let rec: u64 = mbsp_entries_off + mbsp_cursor * mbsp_stride
+                            if wire.get_u32_le(raw, rec) == bi {
+                                let p_start: u64 = wire.get_u16_le(raw, rec + 4u64).to_u64()
+                                let p_cnt: u64 = raw[rec + 6u64].to_u64()
+                                if p_cnt > 0u64 && p_start <= mbsp_index_count && p_cnt <= mbsp_index_count - p_start {
+                                    let hashes: Vec<u64> = Vec.with_capacity<u64>(p_cnt)
+                                    let pi: u64 = 0u64
+                                    while pi < p_cnt {
+                                        let pidx: u64 = wire.get_u32_le(raw, mbsp_pool_off + (p_start + pi) * 4u64).to_u64()
+                                        if pidx < sp_hashes.len() {
+                                            let sp_h: u64 = sp_hashes[pidx]
+                                            let dup: bool = false
+                                            let hi: u64 = 0u64
+                                            while hi < hashes.len() {
+                                                if hashes[hi] == sp_h {
+                                                    dup = true
+                                                    break
+                                                }
+                                                hi += 1u64
+                                            }
+                                            if !dup {
+                                                hashes.push(sp_h)
+                                            }
                                         }
-                                        hi += 1u64
+                                        pi += 1u64
                                     }
-                                    if !dup {
-                                        hashes.push(sp.id_hash)
+                                    if hashes.len() > 0u64 {
+                                        if hashes.len() > max_prop_links || seen.prop_link_count > max_prop_links - hashes.len() {
+                                            seen.prop_link_overflow = true
+                                            if abort_on_overflow {
+                                                return false
+                                            }
+                                        } else {
+                                            seen.prop_link_count += hashes.len()
+                                        }
+                                        let _ok: bool = b.set_block_state_props(ns, path, hashes.view_of())
                                     }
                                 }
-                                pi += 1u8
-                            }
-                            if hashes.len() > 0u64 {
-                                if hashes.len() > max_prop_links || seen.prop_link_count > max_prop_links - hashes.len() {
-                                    seen.prop_link_overflow = true
-                                    if abort_on_overflow {
-                                        return false
-                                    }
-                                } else {
-                                    seen.prop_link_count += hashes.len()
-                                }
-                                let _ok: bool = b.set_block_state_props(ns, path, hashes.view_of())
+                                mbsp_cursor += 1u64
                             }
                         }
                     }
