@@ -691,10 +691,10 @@ public final class ProxyHelpersTest {
         check(!port.syncSlotFromLe(0, new byte[twoSlots], -1), "syncSlotFromLe negative offset");
         check(!port.syncSlotFromLe(0, new byte[twoSlots], twoSlots - 39), "syncSlotFromLe one byte short");
 
-        // Vanilla redstone: floor(fill * 14) + 1, so half a stack in one slot reads 8.
+        // Vanilla redstone: floor(fill * 14) + 1, so 63 of 64 items read 14 and only a full slot reads 15.
         port = new PortMirrorContainer(0, 0, 0, 0, PortMirrorContainer.FACE_UP, 1,
-                new Slot[] { Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 0xAL, 32L, 64L, 0) });
-        check(port.getComparatorLevel() == 8, "half full slot reads 8, got " + port.getComparatorLevel());
+                new Slot[] { Slot.item(0, PortMirrorContainer.PORT_DIR_BOTH, 0xAL, 63L, 64L, 0) });
+        check(port.getComparatorLevel() == 14, "63 of 64 items read 14, got " + port.getComparatorLevel());
 
         Slot locksVariant = new Slot(0, PortMirrorContainer.PORT_KIND_ITEM, PortMirrorContainer.PORT_DIR_BOTH,
                 PortMirrorContainer.PORT_SLOT_FILTERED, 0xAL, 0L, 64L, 7, 0);
