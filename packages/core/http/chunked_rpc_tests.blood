@@ -1,9 +1,5 @@
 namespace http
 
-// Comprehensive unit, trickle-feed, smuggling, overflow, round-trip, 256-case
-// seeded fuzz, and `@budget(max_heap_allocs: 0)` tests for `chunked.blood` and
-// `jsonrpc.blood`.
-
 priv const CR_FUZZ_SEED: u64 = 0x6D6172726F77_0010u64
 priv const CR_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
@@ -44,6 +40,19 @@ priv fn cr_make_repeated(byte_val: u8, count: u64) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
+/// Feeds an empty body followed by `lines` trailers of `line_len` bytes each, not counting CRLF.
+priv fn cr_trailers(lines: u64, line_len: u64) -> ChunkedStatus {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str("0\r\n")
+    for _ in 0u64..lines {
+        raw.push_str("X:")
+        raw.push_bytes(cr_make_repeated('v', line_len - 2u64).view_of())
+        raw.push_str("\r\n")
+    }
+    raw.push_str("\r\n")
+    cr_feed_all(raw.view_of(), 0u64, 0u64).0
+}
+
 @budget(max_heap_allocs: 0)
 priv fn cr_zero_alloc_check_no_smuggling(
     te_ok: [u8],
@@ -71,7 +80,7 @@ priv fn cr_zero_alloc_check_no_smuggling(
     mask
 }
 
-test "chunked_trickle_multichunk_extensions_and_trailers" {
+test "a chunked body decodes the same however its bytes are split" {
     let wb: std.bytes.Bytes = std.bytes.Bytes.new()
     wb.push_str("4;ext=1;flag;q=\"a\\\"b\\\\c\"\r\nWiki\r\n")
     wb.push_str("5 ; a = \"ok\" ; b = tok\r\npedia\r\n")
@@ -102,8 +111,9 @@ test "chunked_trickle_multichunk_extensions_and_trailers" {
         }
         si += 1u64
     }
+}
 
-    // Empty body with zero chunks and max_body == 0.
+test "an empty chunked body fits a zero byte limit" {
     let (est, etot, ebody) = cr_feed_all("0\r\n\r\n", 0u64, 1u64)
     assert est == .Done(1u64)
     assert etot == 5u64
@@ -114,8 +124,9 @@ test "chunked_trickle_multichunk_extensions_and_trailers" {
     assert lst == .NeedMore
     assert ltot == 22u64
     assert lbody.len() == 0u64
+}
 
-    // Sticky Done and empty feed calls.
+test "a finished decoder consumes nothing more" {
     let d: ChunkedDecoder = ChunkedDecoder.new(16u64)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
     assert d.feed([], mut out) == .NeedMore
@@ -126,7 +137,7 @@ test "chunked_trickle_multichunk_extensions_and_trailers" {
     assert eq_bytes_exact(out.view_of(), "hi")
 }
 
-test "chunked_encode_roundtrip_and_binary" {
+test "encoded chunks decode to the same bytes for every chunk size" {
     // Empty body.
     let empty_wire: Vec<u8> = encode_chunked([], 4u64)
     assert eq_bytes_exact(empty_wire.view_of(), "0\r\n\r\n")
@@ -157,8 +168,12 @@ test "chunked_encode_roundtrip_and_binary" {
     assert eq_bytes_exact(single.view_of(), "a\r\n0123456789\r\n0\r\n\r\n")
 }
 
-test "chunked_rejects_bare_lf_malformed_and_overflow" {
-    let malformed: [str; 24] = [
+test "malformed chunked bodies are refused, whole or byte by byte" {
+    let malformed: [str; 27] = [
+        // No size after a finished chunk: reading it as zero would end the body early.
+        "5\r\nhello\r\n\r\n\r\n",
+        "5\r\nhello\r\n;a=1\r\n\r\n",
+        "5;a=\"\x7f\"\r\nhello\r\n0\r\n\r\n",
         "\r\n",
         " 5\r\nhello\r\n0\r\n\r\n",
         "+5\r\nhello\r\n0\r\n\r\n",
@@ -185,7 +200,7 @@ test "chunked_rejects_bare_lf_malformed_and_overflow" {
         "0\r\n: empty\r\n\r\n",
     ]
     let i: u64 = 0u64
-    while i < 24u64 {
+    while i < malformed.len() {
         let (st_one, _, _) = cr_feed_all(malformed[i], 1024u64, 0u64)
         assert st_one == .ErrMalformed
         let (st_byte, _, _) = cr_feed_all(malformed[i], 1024u64, 1u64)
@@ -205,8 +220,9 @@ test "chunked_rejects_bare_lf_malformed_and_overflow" {
     del_tr.push_byte(127u8)
     del_tr.push_str("b\r\n\r\n")
     assert cr_feed_all(del_tr.view_of(), 1024u64, 1u64).0 == .ErrMalformed
+}
 
-    // Integer overflow and wraparound chunk sizes (both small max_body and u64::MAX).
+test "chunk sizes that overflow or pass the body limit are refused" {
     assert cr_feed_all("FFFFFFFFFFFFFFFF\r\n", 1024u64, 1u64).0 == .ErrTooLarge
     assert cr_feed_all("FFFFFFFFFFFFFFFF\r\n", CR_U64_MAX, 1u64).0 == .ErrTooLarge
     assert cr_feed_all("1\r\na\r\nFFFFFFFFFFFFFFFF\r\n", CR_U64_MAX, 1u64).0 == .ErrTooLarge
@@ -217,8 +233,9 @@ test "chunked_rejects_bare_lf_malformed_and_overflow" {
     assert cr_feed_all("5\r\nhello\r\n0\r\n\r\n", 5u64, 1u64).0 is .Done
     assert cr_feed_all("5\r\nhello\r\n0\r\n\r\n", 4u64, 1u64).0 == .ErrTooLarge
     assert cr_feed_all("3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n", 5u64, 1u64).0 == .ErrTooLarge
+}
 
-    // Overlong chunk-size line cap (8192 bytes) and sticky error.
+test "chunk lines and trailers are capped, and an error is final" {
     let zeros: Vec<u8> = cr_make_repeated('0', 8193u64)
     let d: ChunkedDecoder = ChunkedDecoder.new(1024u64)
     let out: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -239,9 +256,16 @@ test "chunked_rejects_bare_lf_malformed_and_overflow" {
     }
     tr_many.push_str("\r\n")
     assert cr_feed_all(tr_many.view_of(), 1024u64, 0u64).0 == .ErrTooLarge
+
+    // One trailer line holds 8192 bytes before its CR, all trailers together 65536.
+    assert cr_trailers(1u64, 8192u64) is .Done
+    assert cr_trailers(1u64, 8193u64) == .ErrTooLarge
+    assert cr_trailers(7u64, 8192u64) is .Done
+    assert cr_trailers(8u64, 8190u64) is .Done
+    assert cr_trailers(8u64, 8191u64) == .ErrTooLarge
 }
 
-test "chunked_check_no_smuggling_and_zero_alloc_budget" {
+test "the framing guard allows one length header and only chunked last" {
     assert check_no_smuggling(false, false, "")
     assert check_no_smuggling(true, false, "")
     assert check_no_smuggling(false, true, "chunked")
@@ -282,7 +306,7 @@ test "chunked_check_no_smuggling_and_zero_alloc_budget" {
     assert mask == 4095u64
 }
 
-test "jsonrpc_constants_and_request_notification_roundtrip" {
+test "JSON-RPC requests and notifications round-trip" {
     assert RPC_ERR_PARSE == -32700i32
     assert RPC_ERR_INVALID_REQUEST == -32600i32
     assert RPC_ERR_METHOD_NOT_FOUND == -32601i32
@@ -355,7 +379,7 @@ test "jsonrpc_constants_and_request_notification_roundtrip" {
     }
 }
 
-test "jsonrpc_rejects_parse_and_invalid_requests" {
+test "broken JSON is a parse error, a wrong shape is an invalid request" {
     let parse_bad: [str; 9] = [
         "",
         "   \r\n\t ",
@@ -452,7 +476,7 @@ test "jsonrpc_rejects_parse_and_invalid_requests" {
     assert parse_rpc_request("{\"jsonrpc\":\"2.0\",\"method\":\"a\",\"params\":[],\"params\":{}}") == .Err(RPC_ERR_INVALID_REQUEST)
 }
 
-test "jsonrpc_batch_and_response_formatting" {
+test "a JSON-RPC batch judges each item and enforces its size limit" {
     // Empty batch rejected with -32600.
     assert parse_rpc_batch("[]", 16u32) is .Err
     match parse_rpc_batch(" [ \n ] ", 16u32) {
@@ -506,8 +530,9 @@ test "jsonrpc_batch_and_response_formatting" {
         },
         .Err(_) => assert false,
     }
+}
 
-    // format_rpc_result with escaping and empty result default.
+test "JSON-RPC responses escape ids and messages" {
     let ok_frame: str = format_rpc_result(.Str("r\"1\\x"), "{\"ok\":true}")
     assert ok_frame == "{\"jsonrpc\":\"2.0\",\"id\":\"r\\\"1\\\\x\",\"result\":{\"ok\":true}}"
     assert format_rpc_result(.Absent, "") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":null}"
@@ -533,7 +558,7 @@ test "jsonrpc_batch_and_response_formatting" {
     assert err_with_data == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":{\"field\":\"x\"}}}"
 }
 
-test "chunked_and_jsonrpc_256_case_seeded_fuzz" {
+test "random bytes decode the same in one piece or byte by byte" {
     let seed: u64 = CR_FUZZ_SEED
     let case_i: u64 = 0u64
     while case_i < 256u64 {

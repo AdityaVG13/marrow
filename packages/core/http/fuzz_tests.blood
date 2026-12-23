@@ -1,9 +1,5 @@
 namespace http
 
-// Seeded 256-case adversarial fuzz suite (seed 0x6D6172726F77u64), targeted
-// HTTP/1.1 smuggling/framing vectors aligned with W18-agent-audit strictness,
-// and zero-allocation probes for `marrow/http`.
-
 priv const FZ_HTTP_SEED: u64 = prim.CANONICAL_SEED
 priv const FZ_U64_MAX: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
 
@@ -93,9 +89,10 @@ priv fn fz_http_zero_alloc_probe(
     acc
 }
 
-test "http_fuzz_w18_smuggling_controls_and_overflow" {
-    // 1. Request-line smuggling (aligned with W18-agent-audit).
-    let bad_rls: [str; 22] = [
+test "request lines that proxies could read differently are refused" {
+    let bad_rls: [str; 24] = [
+        "GET /a\x7f HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET /caf\u{00E9} HTTP/1.1\r\nHost: a\r\n\r\n",
         "GET /state#frag HTTP/1.1\r\nHost: a\r\n\r\n",
         "GET /a?b=1#c HTTP/1.1\r\nHost: a\r\n\r\n",
         "GET /# HTTP/1.1\r\nHost: a\r\n\r\n",
@@ -132,8 +129,9 @@ test "http_fuzz_w18_smuggling_controls_and_overflow" {
     let fmt_frag: Vec<u8> = format_request("GET", "/ok#frag", "example.com", "", [])
     let parsed_frag: ParsedReq = parse_request(fmt_frag.view_of(), 16u32, 0u64)?
     assert span_text(fmt_frag.view_of(), parsed_frag.path) == "/okfrag"
+}
 
-    // 2. Status-line smuggling and bare CR/LF.
+test "malformed status lines and stray line breaks are refused" {
     let bad_sls: [str; 16] = [
         "\r\n\r\n",
         "HTTP/1.1\r\n\r\n",
@@ -161,8 +159,9 @@ test "http_fuzz_w18_smuggling_controls_and_overflow" {
     assert req_err("GET / HTTP/1.1\r\nHost: a\r\n\n\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
     assert req_err("GET / HTTP/1.1\r\r", 16u32, 0u64) == .Some(HttpError.Incomplete)
     assert resp_err("HTTP/1.1 200 OK\n\n", 16u32) == .Some(HttpError.Incomplete)
+}
 
-    // 3. Transfer-Encoding + Content-Length conflicts and strict RFC 9112 transfer codings.
+test "only transfer codings that end in chunked are accepted" {
     assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: gzip\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
     assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: xchunked\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
     assert req_err("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: identity\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
@@ -176,8 +175,9 @@ test "http_fuzz_w18_smuggling_controls_and_overflow" {
     assert te_req_ok.content_len == 0u64
     let te_resp_ok: ParsedResp = parse_response("HTTP/1.1 200 OK\r\nTransfer-Encoding: deflate, chunked\r\n\r\n", 16u32)?
     assert te_resp_ok.status == 200u16
+}
 
-    // 4. u64 Content-Length exact boundary and overflow, plus malformed values.
+test "Content-Length covers all of u64 and nothing beyond" {
     let cl_max_req: ParsedReq = parse_request(
         "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 18446744073709551615\r\n\r\n",
         16u32,
@@ -201,8 +201,9 @@ test "http_fuzz_w18_smuggling_controls_and_overflow" {
     assert req_err("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: -1\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
     assert req_err("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5 5\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
     assert req_err("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5abc\r\n\r\n", 16u32, 1024u64) == .Some(HttpError.BadHeader)
+}
 
-    // 5. Host header port and IPv6 bracket validation.
+test "Host accepts names, IPv4 and bracketed IPv6 with a real port" {
     let good_hosts: [str; 6] = [
         "127.0.0.1:41234",
         "localhost:65535",
@@ -242,8 +243,9 @@ test "http_fuzz_w18_smuggling_controls_and_overflow" {
     assert req_err("GET / HTTP/1.1\r\nHost: 127.0.0.1:80:80\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
     assert req_err("GET / HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
     assert req_err("GET / HTTP/1.1\r\nHost: 127.0.0.1:080\r\n\r\n", 16u32, 0u64) == .Some(HttpError.BadHeader)
+}
 
-    // 6. Exhaustive byte scan (0..=255) for header-value and status-reason control bytes.
+test "header values and reasons refuse exactly the control bytes" {
     let code: u64 = 0u64
     while code < 256u64 {
         let b: u8 = code.to_u8()
@@ -266,8 +268,9 @@ test "http_fuzz_w18_smuggling_controls_and_overflow" {
     assert req_err(fz_make_hdr_with_byte("GET / HTTP/1.1\r\nHost: a\r\nX-T: ", 0x0Bu8, "ok\r\n\r\n").view_of(), 16u32, 0u64) == .Some(HttpError.BadHeader)
     assert req_err(fz_make_hdr_with_byte("GET / HTTP/1.1\r\nHost: a\r\nX-T: ok", 0x0Cu8, "\r\n\r\n").view_of(), 16u32, 0u64) == .Some(HttpError.BadHeader)
     assert req_err(fz_make_hdr_with_byte("GET / HTTP/1.1\r\nHost: a\r\nX", 0x0Bu8, "T: ok\r\n\r\n").view_of(), 16u32, 0u64) == .Some(HttpError.SmugglingWhitespace)
+}
 
-    // 7. Zero-allocation probe.
+test "refusing or accepting a head without headers allocates nothing" {
     let empty_hdrs: [HeaderSpan] = []
     let probe: u64 = fz_http_zero_alloc_probe(
         "GET / HTTP/1.0\r\n\r\n",
@@ -285,7 +288,7 @@ test "http_fuzz_w18_smuggling_controls_and_overflow" {
     assert probe == 511u64
 }
 
-test "http_fuzz_256_seeded" {
+test "random and mutated messages never yield spans outside the head" {
     let rng: std.rand.Rng = std.rand.seeded(FZ_HTTP_SEED)
     let hdr_pool: [u8] = "GETPOST /?#HTTP1.02Host:Content-LengthTransfer-Encodingchunkedgzip0123456789 \t\r\n,;[]\x00\x0b\x7f"
     let base_req: [u8] = "POST /act?a=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 4\r\n\r\nbody"
