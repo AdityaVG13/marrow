@@ -384,6 +384,8 @@ pub struct ZipPackMeta {
     pub profiles: Vec<str>
     /// Slider option names declared by `sliders = ...` in `shaders/shaders.properties`.
     pub sliders: Vec<str>
+    /// `true` when registered lazily from a directory scan before compiling GLSL or reading options.
+    pub is_lazy: bool = false
 }
 
 /// Complete compiled external `.zip` shaderpack retaining upgraded Core-profile GLSL sources,
@@ -637,6 +639,7 @@ pub fn clone_zip_pack_meta(m: ZipPackMeta) -> ZipPackMeta {
         options: clone_shader_option_vec(m.options),
         profiles: clone_str_vec(m.profiles),
         sliders: clone_str_vec(m.sliders),
+        is_lazy: m.is_lazy,
     }
 }
 
@@ -3165,18 +3168,7 @@ priv fn upgrade_compiled_graph(
         sbi += 1u64
     }
 
-    let trimmed_name: str = name.trim().clone()
-    let resolved_name: str = if trimmed_name.is_empty() {
-        display_name_from_path(path)
-    } else {
-        trimmed_name
-    }
-    let slug_src: str = if !path.trim().is_empty() && name.trim().is_empty() {
-        path
-    } else {
-        resolved_name
-    }
-    let id: str = normalize_pack_slug(slug_src)
+    let (resolved_name, id): (str, str) = resolve_pack_name_and_slug(name, path)
     let has_shadow: bool = graph.has_shadow_pass()
     let merged_options: Vec<glsl.ShaderOption> = merge_shader_options(graph.options.view_of(), graph.props)
     let sliders: Vec<str> = clone_str_vec(graph.props.sliders)
@@ -3205,6 +3197,7 @@ priv fn upgrade_compiled_graph(
         options: move merged_options,
         profiles: move profiles,
         sliders: move sliders,
+        is_lazy: false,
     }
 
     let buffer_objects: Vec<BufferObjectSpec> = parse_buffer_object_props(graph.props)
@@ -3559,6 +3552,107 @@ pub fn upsert_zip_meta(mut st: ShaderHostState, move meta: ZipPackMeta) -> u32 {
     slot.to_u32()
 }
 
+priv fn resolve_pack_name_and_slug(name: str, path: str) -> (str, str) {
+    let trimmed_name: str = name.trim().clone()
+    let resolved_name: str = if trimmed_name.is_empty() {
+        display_name_from_path(path)
+    } else {
+        trimmed_name
+    }
+    let slug_src: str = if !path.trim().is_empty() && name.trim().is_empty() {
+        path
+    } else {
+        resolved_name
+    }
+    let id: str = normalize_pack_slug(slug_src)
+    (move resolved_name, move id)
+}
+
+/// Registers a discovered external `.zip` shaderpack or unpacked shaderpack directory in
+/// `st.zip_packs` without reading archive contents, invoking `glsl.compile_shaderpack_zip`,
+/// or running `upgrade_compiled_graph`.
+///
+/// Computes the exact same canonical display name and lowercase slug `id` as `inspect_zip_pack`
+/// and populates `ZipPackMeta` with `is_lazy = true` and empty profiles and options (filled in
+/// lazily when the pack is selected and compiled). Preserves already-compiled metadata when a
+/// non-lazy entry already exists for the same `path` (or empty-path `id`).
+pub fn register_zip_pack_lazy(
+    mut st: ShaderHostState,
+    name: str,
+    path: str,
+    file_size: u64,
+    is_dir: bool,
+) -> Result<u32, glsl.GlslErr> {
+    if !is_dir {
+        if file_size == 0u64 {
+            let err: glsl.GlslErr = .InvalidZip { code: .Truncated }
+            st.last_pack_error = format_pack_load_err(err)
+            return .Err(move err)
+        }
+        if file_size > glsl.MAX_ZIP_TOTAL_BYTES {
+            let err: glsl.GlslErr = .InvalidZip { code: .ZipBomb }
+            st.last_pack_error = format_pack_load_err(err)
+            return .Err(move err)
+        }
+    }
+    let (resolved_name, id): (str, str) = resolve_pack_name_and_slug(name, path)
+    let match_by_path: bool = !path.is_empty()
+    let existing: Option<u32> = .None
+    let i: u64 = 0u64
+    while i < st.zip_packs.len() {
+        let same: bool = if match_by_path {
+            st.zip_packs[i].path == path
+        } else {
+            st.zip_packs[i].path.is_empty() && st.zip_packs[i].id == id
+        }
+        if same {
+            existing = .Some(i.to_u32())
+            break
+        }
+        i += 1u64
+    }
+    let slot: u32 = match existing {
+        .Some(eslot) if !st.zip_packs[eslot.to_u64()].is_lazy => eslot,
+        _ => {
+            let meta: ZipPackMeta = ZipPackMeta {
+                id: move id,
+                name: move resolved_name,
+                path: path.clone(),
+                dim_id: 0i32,
+                active_profile: "",
+                target_version: CORE_GLSL_DEFAULT_VERSION,
+                pass_count: 0u32,
+                upgraded_stages: 0u32,
+                warnings_count: 0u32,
+                override_count: 0u32,
+                pass_stages: Vec.new<str>(),
+                has_shadow_pass: false,
+                used_colortex_mask: 0u16,
+                any_flipped_mask: 0u16,
+                used_shadow_mask: 0u8,
+                used_depth_mask: 0u8,
+                shadow_map_resolution: DEFAULT_SHADOW_MAP_RES.to_i32(),
+                shadow_distance: 160.0f32,
+                sun_path_rotation: 0.0f32,
+                options: Vec.new<glsl.ShaderOption>(),
+                profiles: Vec.new<str>(),
+                sliders: Vec.new<str>(),
+                is_lazy: true,
+            }
+            upsert_zip_meta(mut st, move meta)
+        },
+    }
+    if !st.pending_zip_pack_id.is_empty() && pl_matches_pending_id(st.zip_packs[slot.to_u64()], st.pending_zip_pack_id) {
+        st.active_zip_pack = .Some(slot)
+        st.committed_zip_pack = .Some(slot)
+        st.active_pack = 0u32
+        st.committed_pack = 0u32
+        st.prev_pack = 0u32
+        st.pending_zip_pack_id = ""
+    }
+    .Ok(slot)
+}
+
 /// Inspects `zip_bytes` via `glsl.compile_shaderpack_zip` and `glsl.upgrade_to_core` and inserts
 /// or updates the resulting `ZipPackMeta` in `st.zip_packs`.
 ///
@@ -3791,8 +3885,11 @@ pub fn zip_pack_find_option(meta: ZipPackMeta, name: str) -> Option<u64> {
     .None
 }
 
-/// Formats a compact footer status string describing a compiled `.zip` shaderpack.
+/// Formats a compact footer status string describing a `.zip` shaderpack.
 pub fn zip_pack_status_text(meta: ZipPackMeta) -> str {
+    if meta.is_lazy {
+        return "ZIP · Ready"
+    }
     let noun: str = if meta.pass_count == 1u32 { "pass" } else { "passes" }
     if !meta.active_profile.is_empty() {
         "ZIP · ${meta.active_profile} · ${meta.pass_count} ${noun}"

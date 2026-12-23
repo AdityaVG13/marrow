@@ -7832,6 +7832,9 @@ test "w9_rt_agent_mouse_drain_hud_and_release" {
             let ctx_h3: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
             assert ctx_h3.mouse_x == 60.0f32 && ctx_h3.mouse_y == 40.0f32
             std.hot.box_put<ui.UiContext>(uh, move ctx_h3)
+            let b_h3: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_h3.mouse_x == 60.0f32 && b_h3.mouse_y == 40.0f32
+            std.hot.box_put<HostBridge>(bh, move b_h3)
 
             // Real host cursor move > 2.0 px from baseline (10, 20) releases the override cleanly.
             raw_write_f32(f_addr + wire.HF_MOUSE_X, 13.0f32)
@@ -10985,7 +10988,8 @@ test "v41_rt_bloodstream_default_mask_and_shadowed_shader_host" {
             c0.active_hooks_mask = mask_sh
             let bs_slot: u64 = dslot + 1u64
             assert c0.agent.mod_ids[bs_slot] == "bloodstream"
-            // Simulate game_dir arriving while shadowed and verify autoscan runs on tick without KEY_B opening legacy drawer.
+            // Simulate game_dir arriving while shadowed: autoscan runs lazily, host_drawer="1" suppresses
+            // dynamic stub, and KEY_B opens the full interactive host drawer.
             c0.game_dir = dir.clone()
             c0.shadow_bs_scanned = false
             c0.keys_tapped_tick = bitmap_set(mut c0.keys_tapped_tick, marrow.KEY_B, true)
@@ -10994,11 +10998,13 @@ test "v41_rt_bloodstream_default_mask_and_shadowed_shader_host" {
             std.hot.box_put<RuntimeCore>(ch, move c0)
 
             let _tk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let b_hd: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_hd.config.lookup(bloodstream.HOST_DRAWER_CFG_KEY) == .Some("1")
+            std.hot.box_put<HostBridge>(bh, move b_hd)
             let m1: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            assert !m1.bloodstream.drawer_open
+            assert m1.bloodstream.drawer_open
             assert bloodstream.zip_pack_count(m1.bloodstream) == 1u32
-            // Legacy HUD must not double-render even if drawer_open is set manually while shadowed.
-            m1.bloodstream.drawer_open = true
+            assert m1.bloodstream.zip_packs[0u64].is_lazy
             m1.vitals.visible = false
             std.hot.box_put<BuiltinMods>(mh, move m1)
             let c_ui: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
@@ -11008,8 +11014,11 @@ test "v41_rt_bloodstream_default_mask_and_shadowed_shader_host" {
             let _h_hud: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
             let uh: u64 = ui_handle()
             let ctx_u: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
-            assert ctx_u.nodes.len() == 0u64
+            assert ctx_u.nodes.len() > 0u64
             std.hot.box_put<ui.UiContext>(uh, move ctx_u)
+            let m1_cls: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m1_cls.bloodstream.drawer_open = false
+            std.hot.box_put<BuiltinMods>(mh, move m1_cls)
 
             // Sync bloodstream.zip_pack, bloodstream.gbuffers_enabled, and bloodstream.pack while shadowed.
             assert test_set_cfg(0u64, "bloodstream.zip_pack", "bliss_test") == 0i32
@@ -16660,6 +16669,223 @@ test "v270_hook_input_cancel_stops_propagation_and_consuming_keys" {
         assert !bitmap_get(c0.keys_tapped_frame, marrow.KEY_ESCAPE)
         std.hot.box_put<V270InputCancelState>(sh, move s4)
         std.hot.box_put<RuntimeCore>(ch, move c0)
+    }
+}
+
+test "v273_shadowed_bloodstream_drawer_guard_gbuf_escape_and_logical_mouse" {
+    let mock = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            let dir: str = test_temp_subdir("v273-rt-shadow-bs")
+            lt_rm_tree_quiet(dir)
+            defer lt_rm_tree_quiet(dir)
+            let sp_dir: str = path_join(dir, "shaderpacks")
+            std.sys.Fs.make_dir_all(sp_dir)?
+            let pk_bytes: [u8; 6] = [0x50u8, 0x4Bu8, 0x03u8, 0x04u8, 0xAAu8, 0xBBu8]
+            std.sys.Fs.write_atomic(path_join(sp_dir, "BSL_v10.1.1.zip"), pk_bytes)?
+            std.sys.Fs.write_atomic(path_join(sp_dir, "Bliss_v2.0.4.zip"), pk_bytes)?
+            std.sys.Fs.write_atomic(path_join(sp_dir, "Complementary.zip"), pk_bytes)?
+            std.sys.Fs.write_atomic(path_join(sp_dir, "MakeUp.zip"), pk_bytes)?
+
+            let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+            let _m0: u32 = pack.ClotBuilder.add_mod(mut cb, "bloodstream", "0.1.0", 0u8, manifest.CAP_RENDER, wire.HOOK_HUD_2D | wire.HOOK_CLIENT_TICK)
+            let img: Vec<u8> = pack.ClotBuilder.finish(move cb)
+            let img_addr: u64 = test_alloc_copy(img.view_of())
+            defer RtC.mrt_free(img_addr)
+
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(f_addr)
+            let ev_addr: u64 = RtC.mrt_alloc_zero(wire.EVENT_RING_BYTES)
+            defer RtC.mrt_free(ev_addr)
+            test_init_offheap_frame(f_addr, ev_addr, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u32(f_addr + wire.HF_FB_WIDTH, 3440u32)
+            raw_write_u32(f_addr + wire.HF_FB_HEIGHT, 1440u32)
+            raw_write_u32(f_addr + wire.HF_WIN_WIDTH, 3440u32)
+            raw_write_u32(f_addr + wire.HF_WIN_HEIGHT, 1440u32)
+            raw_write_f32(f_addr + wire.HF_GUI_SCALE, 3.0f32)
+            raw_write_f32(f_addr + wire.HF_MOUSE_X, 3000.0f32)
+            raw_write_f32(f_addr + wire.HF_MOUSE_Y, 60.0f32)
+
+            rt_shutdown()
+            ensure_slots()
+            let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+            let m_clr: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_clr.bloodstream = bloodstream.BloodstreamState.new()
+            std.hot.box_put<BuiltinMods>(mh, move m_clr)
+            assert test_set_cfg(wire.HOST_FLAG_HEADLESS.to_u64(), "game_dir", "") == 0i32
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer {
+                let mh_d: u64 = RtC.mrt_slot_get(SLOT_MODS)
+                if mh_d != 0u64 {
+                    let md: BuiltinMods = std.hot.box_take<BuiltinMods>(mh_d)
+                    md.bloodstream.active_zip_pack = .None
+                    md.bloodstream.committed_zip_pack = .None
+                    md.bloodstream.pending_zip_pack_id = ""
+                    md.bloodstream.active_pack = 0u32
+                    md.bloodstream.drawer_open = false
+                    md.bloodstream.zip_packs.clear()
+                    std.hot.box_put<BuiltinMods>(mh_d, move md)
+                }
+                rt_shutdown()
+            }
+
+            let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+            let bh: u64 = bridge_handle()
+            let uh: u64 = ui_handle()
+
+            // 1. HOOK_INPUT syncs logical mouse coordinates (3000/3=1000, 60/3=20), buttons, and screen_open.
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 2u32)
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 1u32)
+            let _in0: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            let b_in: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_in.mouse_x == 1000.0f32 && b_in.mouse_y == 20.0f32
+            assert b_in.mouse_buttons == 2u32 && b_in.screen_open
+            std.hot.box_put<HostBridge>(bh, move b_in)
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+
+            // Non-finite mouse coordinates clamp to 0.0.
+            let nan_bits: u32 = 0x7FC0_0000u32
+            raw_write_u32(f_addr + wire.HF_MOUSE_X, nan_bits)
+            let _in_nan: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            let b_nan: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_nan.mouse_x == 0.0f32
+            std.hot.box_put<HostBridge>(bh, move b_nan)
+            raw_write_f32(f_addr + wire.HF_MOUSE_X, 3000.0f32)
+
+            // 2. Shadow slot 0 with a dynamic clot bloodstream mod and run lazy autoscan.
+            let dslot: u64 = BUILTIN_MOD_COUNT.to_u64()
+            let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c0.clot_addrs[0u64] = img_addr
+            c0.clot_lens[0u64] = img.len()
+            c0.loader.slots[dslot].active = true
+            c0.loader.slots[dslot].enabled = true
+            c0.loader.slots[dslot].quarantined = false
+            c0.loader.slots[dslot].dyn_slot = BUILTIN_MOD_COUNT
+            c0.agent.mod_enabled[dslot] = true
+            rt_gl_aux_set_clot_bmod(0u32, BUILTIN_MOD_COUNT, "all1", true)
+            let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+            sync_clot_mod_tables(mut c0, mut b0)
+            assert !builtin_active(c0, 0u32)
+            assert rt_bloodstream_shader_host_active(c0)
+            c0.game_dir = dir.clone()
+            c0.shadow_bs_scanned = false
+            b0.config.insert("game_dir", dir.clone())
+            std.hot.box_put<HostBridge>(bh, move b0)
+            // Pressing KEY_B while HF_MC_SCREEN_OPEN == 1 must NOT open the drawer.
+            c0.keys_tapped_tick = bitmap_set(mut c0.keys_tapped_tick, marrow.KEY_B, true)
+            std.hot.box_put<RuntimeCore>(ch, move c0)
+
+            let t0_ns: u64 = std.sys.Clock.now()
+            let _tk_blk: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let scan_ns: u64 = std.sys.Clock.now() - t0_ns
+            assert scan_ns < 500_000_000u64
+            let b_hd: HostBridge = std.hot.box_take<HostBridge>(bh)
+            assert b_hd.config.lookup(bloodstream.HOST_DRAWER_CFG_KEY) == .Some("1")
+            std.hot.box_put<HostBridge>(bh, move b_hd)
+            let m_blk: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert !m_blk.bloodstream.drawer_open
+            assert bloodstream.zip_pack_count(m_blk.bloodstream) == 4u32
+            assert m_blk.bloodstream.zip_packs[0u64].is_lazy
+            std.hot.box_put<BuiltinMods>(mh, move m_blk)
+
+            // 3. Pressing KEY_B in-world (screen_open == false) opens drawer and ungrabs cursor.
+            raw_write_u32(f_addr + wire.HF_MC_SCREEN_OPEN, 0u32)
+            let c1: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c1.keys_tapped_tick = bitmap_set(mut c1.keys_tapped_tick, marrow.KEY_B, true)
+            c1.ui_icons_dirty = false
+            c1.agent.ready = false
+            std.hot.box_put<RuntimeCore>(ch, move c1)
+            let tk_open: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (tk_open & wire.OUT_UNGRAB_CURSOR) != 0u32
+            let m_open: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m_open.bloodstream.drawer_open
+            m_open.vitals.visible = false
+            std.hot.box_put<BuiltinMods>(mh, move m_open)
+
+            // Render drawer and find the first ZIP row's logical bounds.
+            let _h0: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            let ctx0: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+            let found_zip_row: bool = false
+            let row_cx: f32 = 0.0f32
+            let row_cy: f32 = 0.0f32
+            let ni: u64 = 0u64
+            while ni < ctx0.nodes.len() {
+                if ctx0.nodes[ni].id == "mod:bloodstream/bloodstream.pack.zip.bliss-v2-0-4" {
+                    row_cx = ctx0.nodes[ni].bounds.x + ctx0.nodes[ni].bounds.w * 0.5f32
+                    row_cy = ctx0.nodes[ni].bounds.y + ctx0.nodes[ni].bounds.h * 0.5f32
+                    found_zip_row = true
+                    break
+                }
+                ni += 1u64
+            }
+            std.hot.box_put<ui.UiContext>(uh, move ctx0)
+            assert found_zip_row
+
+            // 4. Clicking outside the drawer does not set OUT_CANCEL_EVENT; clicking the ZIP row does
+            // and selects the pack with gbuffers_enabled = true on HOOK_HUD_2D.
+            raw_write_f32(f_addr + wire.HF_MOUSE_X, 60.0f32)
+            raw_write_f32(f_addr + wire.HF_MOUSE_Y, 60.0f32)
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+            let in_out: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            assert (in_out & wire.OUT_CANCEL_EVENT) == 0u32
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+            let _in_rel: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            let _h_drain: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+
+            raw_write_f32(f_addr + wire.HF_MOUSE_X, row_cx * 3.0f32)
+            raw_write_f32(f_addr + wire.HF_MOUSE_Y, row_cy * 3.0f32)
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 1u32)
+            let in_hit: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            assert (in_hit & wire.OUT_CANCEL_EVENT) != 0u32
+            let _h_click: u32 = rt_dispatch(f_addr, wire.HOOK_HUD_2D)
+            raw_write_u32(f_addr + wire.HF_MOUSE_BUTTONS, 0u32)
+            let _in_hit_rel: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+
+            // Verify selection and gbuffers_enabled survive rt_sync_shadowed_bloodstream_tick and HOOK_CLIENT_TICK.
+            let c_sync: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            let m_sync: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m_sync.bloodstream.active_zip_pack.is_some()
+            let picked: Option<u32> = m_sync.bloodstream.active_zip_pack
+            assert m_sync.bloodstream.pass_rt.gbuffers_enabled
+            rt_sync_shadowed_bloodstream_tick(mut c_sync, mut m_sync, bh)
+            assert m_sync.bloodstream.active_zip_pack == picked
+            assert m_sync.bloodstream.pass_rt.gbuffers_enabled
+            std.hot.box_put<BuiltinMods>(mh, move m_sync)
+            std.hot.box_put<RuntimeCore>(ch, move c_sync)
+
+            let _tk_after: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            let m_after: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert m_after.bloodstream.active_zip_pack == picked
+            assert m_after.bloodstream.pass_rt.gbuffers_enabled
+            std.hot.box_put<BuiltinMods>(mh, move m_after)
+
+            // 5. Pressing Escape via HOOK_INPUT closes drawer with OUT_CANCEL_EVENT and OUT_GRAB_CURSOR.
+            test_push_key_event(ev_addr, marrow.KEY_ESCAPE, 1i32)
+            let in_esc: u32 = rt_dispatch(f_addr, wire.HOOK_INPUT)
+            assert (in_esc & wire.OUT_CANCEL_EVENT) != 0u32
+            assert (in_esc & wire.OUT_GRAB_CURSOR) != 0u32
+            let m_esc: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert !m_esc.bloodstream.drawer_open
+            std.hot.box_put<BuiltinMods>(mh, move m_esc)
+            let c_esc: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            assert !bitmap_get(c_esc.keys_tapped_tick, marrow.KEY_ESCAPE)
+            std.hot.box_put<RuntimeCore>(ch, move c_esc)
+
+            // 6. Pressing Escape via HOOK_CLIENT_TICK directly also closes drawer with OUT_CANCEL_EVENT.
+            let m_reopen: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_reopen.bloodstream.drawer_open = true
+            std.hot.box_put<BuiltinMods>(mh, move m_reopen)
+            let c_re: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+            c_re.keys_tapped_tick = bitmap_set(mut c_re.keys_tapped_tick, marrow.KEY_ESCAPE, true)
+            std.hot.box_put<RuntimeCore>(ch, move c_re)
+            let tk_esc: u32 = rt_dispatch(f_addr, wire.HOOK_CLIENT_TICK)
+            assert (tk_esc & wire.OUT_CANCEL_EVENT) != 0u32
+            assert (tk_esc & wire.OUT_GRAB_CURSOR) != 0u32
+            let m_done: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            assert !m_done.bloodstream.drawer_open
+            std.hot.box_put<BuiltinMods>(mh, move m_done)
+        }
     }
 }
 

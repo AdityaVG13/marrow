@@ -1640,6 +1640,7 @@ priv fn bs_t_make_zip_meta(id: str) -> gpu.ZipPackMeta {
         options: Vec.new<glsl.ShaderOption>(),
         profiles: Vec.new<str>(),
         sliders: Vec.new<str>(),
+        is_lazy: false,
     }
 }
 
@@ -6541,4 +6542,142 @@ test "bs_export_shader_pack_meta_wire exports pack IDs, pending recompile zeros,
         gpu.destroy_gpu(mut g)
     }
     assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v273 register_zip_pack_lazy autoscan drawer guard and host_drawer suppression" {
+    let valid_zip: Vec<u8> = bs_v2_test_pack_zip()
+    let minimal_pk: Vec<u8> = [0x50u8, 0x4Bu8, 0x03u8, 0x04u8, 0xFFu8, 0x00u8]
+    let bad_magic: Vec<u8> = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+
+    // 1. register_zip_pack_lazy rejects 0-byte and oversized non-dir packs, accepts dirs, and matches slugs.
+    let st_u: gpu.ShaderHostState = gpu.ShaderHostState.new()
+    assert gpu.register_zip_pack_lazy(mut st_u, "Empty.zip", "shaderpacks/Empty.zip", 0u64, false) is .Err(_)
+    assert gpu.register_zip_pack_lazy(mut st_u, "Huge.zip", "shaderpacks/Huge.zip", glsl.MAX_ZIP_TOTAL_BYTES + 1u64, false) is .Err(_)
+    assert gpu.register_zip_pack_lazy(mut st_u, "BSL_v10.1.1.zip", "shaderpacks/BSL_v10.1.1.zip", 6u64, false) == .Ok(0u32)
+    assert st_u.zip_packs[0u64].id == gpu.normalize_pack_slug("BSL_v10.1.1.zip")
+    assert st_u.zip_packs[0u64].name == "BSL_v10.1.1.zip"
+    assert st_u.zip_packs[0u64].is_lazy
+    assert gpu.zip_pack_status_text(st_u.zip_packs[0u64]) == "ZIP \u{00B7} Ready"
+    assert gpu.register_zip_pack_lazy(mut st_u, "FolderPack", "shaderpacks/FolderPack", 0u64, true) == .Ok(1u32)
+    assert st_u.zip_packs[1u64].id == "folderpack" && st_u.zip_packs[1u64].is_lazy
+
+    // Preserves already-compiled metadata when register_zip_pack_lazy is called for the same path.
+    assert gpu.register_zip_pack(mut st_u, "BSL_v10.1.1.zip", "shaderpacks/BSL_v10.1.1.zip", valid_zip.view_of(), 0i32, "", no_ov.view_of()) == .Ok(0u32)
+    assert !st_u.zip_packs[0u64].is_lazy && st_u.zip_packs[0u64].pass_count > 0u32
+    assert gpu.register_zip_pack_lazy(mut st_u, "BSL_v10.1.1.zip", "shaderpacks/BSL_v10.1.1.zip", 6u64, false) == .Ok(0u32)
+    assert !st_u.zip_packs[0u64].is_lazy && st_u.zip_packs[0u64].pass_count > 0u32
+
+    // 2. Autoscan registers minimal PK\x03\x04 zips and folders with stage files lazily without compiling GLSL.
+    let mock = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    let frame: [u8; 4096] = [0u8; 4096]
+    wire.put_i32_le(mut frame, wire.HF_FB_WIDTH, 640i32)
+    wire.put_i32_le(mut frame, wire.HF_FB_HEIGHT, 360i32)
+    let g: gpu.GpuPipeline = gpu.GpuPipeline.offline()
+    g.width = 640i32
+    g.height = 360i32
+
+    provide { std.sys.MemFs(), gl_api.MockGlDispatch(mock) } {
+        std.sys.Fs.make_dir_all("lazy_mc/shaderpacks")?
+        std.sys.Fs.write_atomic("lazy_mc/shaderpacks/BSL_v10.1.1.zip", valid_zip.view_of())?
+        std.sys.Fs.write_atomic("lazy_mc/shaderpacks/Bliss_v2.0.4.zip", minimal_pk.view_of())?
+        std.sys.Fs.write_atomic("lazy_mc/shaderpacks/Complementary.zip", minimal_pk.view_of())?
+        std.sys.Fs.write_atomic("lazy_mc/shaderpacks/MakeUp.zip", minimal_pk.view_of())?
+        std.sys.Fs.write_atomic("lazy_mc/shaderpacks/not_a_zip.zip", bad_magic.view_of())?
+        std.sys.Fs.make_dir_all("lazy_mc/shaderpacks/BrokenFolder/shaders")?
+        std.sys.Fs.write_atomic("lazy_mc/shaderpacks/BrokenFolder/shaders/final.fsh", "not valid glsl at all")?
+        std.sys.Fs.make_dir_all("lazy_mc/shaderpacks/NotesOnly/shaders")?
+        std.sys.Fs.write_atomic("lazy_mc/shaderpacks/NotesOnly/shaders/readme.txt", "hi")?
+
+        let st: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        assert bs_autoscan_shaderpacks_dir(mut st, "lazy_mc") == 5u32
+        assert gpu.zip_pack_count(st) == 5u32
+        let zi: u64 = 0u64
+        while zi < st.zip_packs.len() {
+            assert st.zip_packs[zi].is_lazy
+            assert st.zip_packs[zi].pass_count == 0u32
+            zi += 1u64
+        }
+        assert bs_autoscan_shaderpacks_dir(mut st, "lazy_mc") == 0u32
+
+        // Selecting the lazy valid pack compiles on world_post and populates compiled metadata.
+        let .Some(bsl_slot) = gpu.bs_as_find_zip_pack(st, "bsl-v10-1-1") else { assert false; return }
+        assert gpu.select_zip_pack(mut st, bsl_slot, true)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.pass_rt.ready
+        assert !st.zip_packs[bsl_slot.to_u64()].is_lazy
+        assert st.zip_packs[bsl_slot.to_u64()].pass_count > 0u32
+        assert st.last_pack_error.is_empty()
+
+        // Selecting the lazy corrupt PK zip quarantines cleanly back to Off with last_pack_error.
+        let .Some(bliss_slot) = gpu.bs_as_find_zip_pack(st, "bliss-v2-0-4") else { assert false; return }
+        assert gpu.select_zip_pack(mut st, bliss_slot, true)
+        let _ = sh_legacy_on_world_post(mut st, mut g, frame, 0u32, 0u32, 0u32)
+        assert st.active_zip_pack.is_none()
+        assert st.active_pack == 0u32
+        assert !st.last_pack_error.is_empty()
+
+        gpu.destroy(mut st)
+    }
+    assert gl_api.mock_gl_is_clean(mock)
+
+    // 3. sh_on_tick_guarded gates KEY_B open and close while Escape always dismisses.
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    provide { marrow.SimHost(sim) } {
+        let st_g: gpu.ShaderHostState = gpu.ShaderHostState.new()
+        st_g.did_boot_scan = true
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        sh_on_tick_guarded(mut st_g, DrawerKeyGuard { allow_open: false, allow_b_close: true })
+        assert !st_g.drawer_open
+
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        sh_on_tick_guarded(mut st_g, DrawerKeyGuard { allow_open: true, allow_b_close: true })
+        assert st_g.drawer_open
+
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_B)
+        sh_on_tick_guarded(mut st_g, DrawerKeyGuard { allow_open: true, allow_b_close: false })
+        assert st_g.drawer_open
+
+        marrow.sim_advance_frame(sim)
+        marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
+        sh_on_tick_guarded(mut st_g, DrawerKeyGuard { allow_open: false, allow_b_close: false })
+        assert !st_g.drawer_open
+    }
+
+    // 4. Dynamic hud_2d_v2 and client_tick_v2 suppress the compact stub when bloodstream.host_drawer == "1".
+    let sim_v2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim_v2)
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim_v2, |mut s: marrow.SimState| {
+        s.viewport_w = 1280i32
+        s.viewport_h = 720i32
+    })
+    sim_v2_set_cfg(sim_v2, HOST_DRAWER_CFG_KEY, "1")
+    provide { marrow.SimHostV2(sim_v2) } {
+        let v2_direct: BloodstreamV2State = BloodstreamV2State.new()
+        v2_direct.bs.drawer_open = true
+        hud_2d_v2(mut v2_direct)
+        assert v2_direct.host_drawer && !v2_direct.bs.drawer_open
+
+        let v2: BloodstreamV2State = BloodstreamV2State.new()
+        init_v2(mut v2)
+        assert v2.host_drawer && !v2.bs.drawer_open
+        marrow.sim_set_key(sim_v2, marrow.KEY_B, true)
+        let _ = client_tick_v2(mut v2)
+        assert !v2.bs.drawer_open
+        hud_2d_v2(mut v2)
+    }
+    let (sc, gc): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(
+        sim_v2,
+        |mut s: marrow.SimState| -> (u64, u64) { (s.surfaces.len(), s.glyphs.len()) },
+    )
+    assert sc == 0u64 && gc == 0u64
 }

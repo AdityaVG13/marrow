@@ -37,6 +37,9 @@ pub const BS_SHADER_STATE_WIRE_BYTES: u64 = gpu.BS_SHADER_STATE_WIRE_BYTES
 pub const BS_SHADER_STAGE_TABLE_LEN: u64 = gpu.BS_SHADER_STAGE_TABLE_LEN
 /// `QUERY_SHADER_STATE` byte `1` (`flags`) bit 3: active pack suppresses vanilla clouds.
 pub const BS_SHADER_FLAG_SUPPRESS_CLOUDS: u8 = gpu.BS_SHADER_FLAG_SUPPRESS_CLOUDS
+/// Configuration key set to `"1"` by the host runtime when it owns the full interactive `B` drawer
+/// so a dynamic SDK v2 `bloodstream` mod suppresses its compact non-interactive status plate.
+pub const HOST_DRAWER_CFG_KEY: str = "bloodstream.host_drawer"
 
 priv const DRAWER_MARGIN: f32 = 10.0f32
 priv const DRAWER_BOTTOM_MARGIN: f32 = 28.0f32
@@ -261,7 +264,12 @@ priv fn bs_refresh_host_game_dir(mut st: gpu.ShaderHostState) needs { marrow.Hos
     }
 }
 
-priv fn bs_host_tick_inner(mut st: gpu.ShaderHostState, handle_drawer_keys: bool) needs { marrow.Host } {
+priv fn bs_host_tick_inner(
+    mut st: gpu.ShaderHostState,
+    handle_drawer_keys: bool,
+    allow_open: bool,
+    allow_b_close: bool,
+) needs { marrow.Host } {
     if !std.f32.is_finite(st.last_scan_elapsed_sec) || st.last_scan_elapsed_sec < 0.0f32 {
         st.last_scan_elapsed_sec = 0.0f32
     }
@@ -279,23 +287,25 @@ priv fn bs_host_tick_inner(mut st: gpu.ShaderHostState, handle_drawer_keys: bool
     }
     sh_sync_host_zip_config(mut st)
     if handle_drawer_keys {
+        let toggled_b: bool = false
         if marrow.Host.tapped(marrow.KEY_B) {
-            st.drawer_open = !st.drawer_open
-            st.scroll_offset = 0i32
-            if st.drawer_open {
-                bs_refresh_host_game_dir(mut st)
-                bs_as_schedule_rescan_host(mut st, false)
-            } else {
-                gpu.clear_hover_and_revert(mut st)
-                bs_sync_host_lighting_cfg(mut st)
+            let can_toggle: bool = if st.drawer_open { allow_b_close } else { allow_open }
+            if can_toggle {
+                st.drawer_open = !st.drawer_open
+                st.scroll_offset = 0i32
+                if st.drawer_open {
+                    bs_refresh_host_game_dir(mut st)
+                    bs_as_schedule_rescan_host(mut st, false)
+                } else {
+                    gpu.clear_hover_and_revert(mut st)
+                    bs_sync_host_lighting_cfg(mut st)
+                }
+                marrow.Host.cursor(!st.drawer_open)
+                toggled_b = true
             }
-            marrow.Host.cursor(!st.drawer_open)
-        } else if st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
-            st.drawer_open = false
-            st.scroll_offset = 0i32
-            gpu.clear_hover_and_revert(mut st)
-            bs_sync_host_lighting_cfg(mut st)
-            marrow.Host.cursor(true)
+        }
+        if !toggled_b && st.drawer_open && marrow.Host.tapped(marrow.KEY_ESCAPE) {
+            sh_dismiss_drawer(mut st, true)
         }
     }
 
@@ -329,7 +339,7 @@ priv fn bs_host_tick_inner(mut st: gpu.ShaderHostState, handle_drawer_keys: bool
 /// host diagnostic logs. Leaves `st.drawer_open` and cursor grab untouched and does not
 /// poll `KEY_B` or `KEY_ESCAPE`.
 pub fn bs_sync_host_shader_tick(mut st: gpu.ShaderHostState) needs { marrow.Host } {
-    bs_host_tick_inner(mut st, false)
+    bs_host_tick_inner(mut st, false, false, false)
 }
 
 /// Handles `KEY_B` drawer toggle, `KEY_ESCAPE` dismissal, uncommitted hover-preview
@@ -337,7 +347,37 @@ pub fn bs_sync_host_shader_tick(mut st: gpu.ShaderHostState) needs { marrow.Host
 /// (on boot and throttled to at most once per 2 s on drawer open), host shader
 /// config sync, active transition stepping, and host diagnostic log flushing.
 pub fn sh_on_tick(mut st: gpu.ShaderHostState) needs { marrow.Host } {
-    bs_host_tick_inner(mut st, true)
+    bs_host_tick_inner(mut st, true, true, true)
+}
+
+/// Per-tick policy gating `KEY_B` drawer toggling in `sh_on_tick_guarded` and `on_tick_guarded`.
+@derive(Copy, Eq)
+pub struct DrawerKeyGuard {
+    /// `true` when pressing `KEY_B` may open a closed drawer (no screen or text input focused).
+    pub allow_open: bool
+    /// `true` when pressing `KEY_B` may close an open drawer (no text input focused).
+    pub allow_b_close: bool
+}
+
+/// Like `sh_on_tick`, but gates `KEY_B` open and close transitions using `guard`.
+/// `KEY_ESCAPE` still dismisses an open drawer.
+pub fn sh_on_tick_guarded(mut st: gpu.ShaderHostState, guard: DrawerKeyGuard) needs { marrow.Host } {
+    bs_host_tick_inner(mut st, true, guard.allow_open, guard.allow_b_close)
+}
+
+/// Closes the right-docked drawer if currently open, reverts any uncommitted hover preview,
+/// synchronizes lighting config flags, and optionally re-grabs the cursor via `marrow.Host`.
+pub fn sh_dismiss_drawer(mut st: gpu.ShaderHostState, grab_cursor: bool) needs { marrow.Host } {
+    if !st.drawer_open {
+        return
+    }
+    st.drawer_open = false
+    st.scroll_offset = 0i32
+    gpu.clear_hover_and_revert(mut st)
+    bs_sync_host_lighting_cfg(mut st)
+    if grab_cursor {
+        marrow.Host.cursor(true)
+    }
 }
 
 /// Executes Bloodstream's post-world pass on `gpu.ShaderHostState`, running any
@@ -441,6 +481,10 @@ priv fn host_hud_suppressed() -> bool needs { marrow.Host } {
 
 priv fn v2_hud_suppressed() -> bool needs { marrow.Core } {
     parse_hud_hidden_cfg(marrow.Core.cfg_get_str(HUD_HIDDEN_CFG_KEY, ""))
+}
+
+priv fn v2_host_drawer_active() -> bool needs { marrow.Core } {
+    parse_hud_hidden_cfg(marrow.Core.cfg_get_str(HOST_DRAWER_CFG_KEY, ""))
 }
 
 priv fn bs_zip_has_any_empty_or_dup(st: gpu.ShaderHostState) -> bool {
@@ -581,6 +625,7 @@ priv fn persist_zip_cfg(st: gpu.ShaderHostState, zidx: u32) needs { marrow.Host 
     marrow.Host.set_cfg("bloodstream.source_kind", gpu.pack_source_kind_label(.ExternalZipPack))
     marrow.Host.set_cfg("bloodstream.zip_pack", zid)
     marrow.Host.set_cfg("bloodstream.zip_profile", st.zip_options.profile)
+    marrow.Host.set_cfg("bloodstream.gbuffers_enabled", if st.pass_rt.gbuffers_enabled { "true" } else { "false" })
 }
 
 priv fn persist_knob_cfg(name: str, val: f32) needs { marrow.Host } {
@@ -788,6 +833,8 @@ priv fn render_packs_tab(mut st: gpu.ShaderHostState, area: marrow.Rect) needs {
             if marrow.Ui.button(zrow_id, "${prefix}[ZIP] ${zlabel}", row_rect) {
                 gpu.bs_clear_failed_zip_hash(mut st)
                 let _: bool = gpu.bs_select_zip_pack_dedup(mut st, zidx)
+                gpu.bs_apply_gbuffers_enabled(mut st, true)
+                st.last_host_gbuffers_cfg = 2u8
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
@@ -1358,6 +1405,8 @@ priv fn render_packs_tab_ui(mut st: gpu.ShaderHostState, mut ctx: ui.UiContext, 
             if clicked {
                 gpu.bs_clear_failed_zip_hash(mut st)
                 let _: bool = gpu.bs_select_zip_pack_dedup(mut st, zidx)
+                gpu.bs_apply_gbuffers_enabled(mut st, true)
+                st.last_host_gbuffers_cfg = 2u8
                 persist_zip_cfg(st, zidx)
                 st.last_host_zip_cfg = zslug
                 st.last_host_zip_prof_cfg = st.zip_options.profile.clone()
@@ -1858,6 +1907,8 @@ pub struct BloodstreamV2State {
     pub active_zip_pack_id: str
     /// Latest HUD hidden flag read from host config `hud.hidden` (`F1`).
     pub hud_hidden: bool = false
+    /// `true` when the host runtime owns the full interactive drawer (`bloodstream.host_drawer = "1"`).
+    pub host_drawer: bool = false
     /// Deduplication latch tracking the last handled `KEY_B` press frame.
     priv key_b_tap_latch: BsKeyTapLatch = BsKeyTapLatch { active: false, tick: 0u64, time_ns: 0u64, frame_count: 0u64 }
     /// Deduplication latch tracking the last handled `KEY_ESCAPE` press frame.
@@ -1881,6 +1932,7 @@ pub fn BloodstreamV2State.new() -> BloodstreamV2State {
         last_scan_added: 0u32,
         active_zip_pack_id: "",
         hud_hidden: false,
+        host_drawer: false,
         key_b_tap_latch: bs_key_tap_latch_empty(),
         key_esc_tap_latch: bs_key_tap_latch_empty(),
     }
@@ -1980,6 +2032,10 @@ pub fn autoscan_shaderpacks_v2(mut st: BloodstreamV2State, game_dir: str) -> u32
 pub fn init_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     bs_v2_apply_config(mut st.bs)
     st.hud_hidden = v2_hud_suppressed()
+    st.host_drawer = v2_host_drawer_active()
+    if st.host_drawer {
+        st.bs.drawer_open = false
+    }
     bs_v2_sync_status(mut st)
     st.initialized = true
     st.last_tick = marrow.Core.tick()
@@ -1996,6 +2052,10 @@ pub fn config_reload_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     let prev_gb: bool = st.bs.pass_rt.gbuffers_enabled
     bs_v2_apply_config(mut st.bs)
     st.hud_hidden = v2_hud_suppressed()
+    st.host_drawer = v2_host_drawer_active()
+    if st.host_drawer {
+        st.bs.drawer_open = false
+    }
     bs_v2_sync_status(mut st)
     if st.bs.pass_rt.gbuffers_enabled != prev_gb {
         let gb_lbl: str = if st.bs.pass_rt.gbuffers_enabled { "true" } else { "false" }
@@ -2011,6 +2071,7 @@ pub fn shutdown_v2(mut st: BloodstreamV2State) needs { marrow.Core } {
     gpu.clear_hover_and_revert(mut st.bs)
     bs_v2_sync_status(mut st)
     st.hud_hidden = false
+    st.host_drawer = false
     st.initialized = false
     st.key_b_tap_latch = bs_key_tap_latch_empty()
     st.key_esc_tap_latch = bs_key_tap_latch_empty()
@@ -2128,29 +2189,41 @@ priv fn bs_v2_consume_key_press(
 /// toggles the drawer on `KEY_B` rising edge or deduplicated press event, dismisses on
 /// `KEY_ESCAPE`, steps transitions, and returns the current tick.
 pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, marrow.Input } {
+    st.host_drawer = v2_host_drawer_active()
     let raw_gb: str = marrow.Core.cfg_get_str("bloodstream.gbuffers_enabled", "")
     gpu.bs_sync_gbuffers_cfg_str(mut st.bs, raw_gb)
     let tick: u64 = marrow.Core.tick()
-    let b_down: bool = marrow.Input.key_down(marrow.KEY_B)
-    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-    let b_jp: bool = marrow.Input.key_just_pressed(marrow.KEY_B)
-    let esc_jp: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
-    let b_tapped: bool = bs_v2_consume_key_press(b_down, st.prev_key_b, b_jp, tick, st.frame_count, mut st.key_b_tap_latch)
-    let esc_tapped: bool = bs_v2_consume_key_press(esc_down, st.prev_key_esc, esc_jp, tick, st.frame_count, mut st.key_esc_tap_latch)
-    st.prev_key_b = b_down
-    st.prev_key_esc = esc_down
-    if b_tapped {
-        st.bs.drawer_open = !st.bs.drawer_open
-        st.bs.scroll_offset = 0i32
-        if !st.bs.drawer_open {
+    if st.host_drawer {
+        if st.bs.drawer_open {
+            st.bs.drawer_open = false
+            st.bs.scroll_offset = 0i32
             gpu.clear_hover_and_revert(mut st.bs)
             bs_v2_sync_status(mut st)
         }
-    } else if st.bs.drawer_open && esc_tapped {
-        st.bs.drawer_open = false
-        st.bs.scroll_offset = 0i32
-        gpu.clear_hover_and_revert(mut st.bs)
-        bs_v2_sync_status(mut st)
+        st.prev_key_b = false
+        st.prev_key_esc = false
+    } else {
+        let b_down: bool = marrow.Input.key_down(marrow.KEY_B)
+        let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+        let b_jp: bool = marrow.Input.key_just_pressed(marrow.KEY_B)
+        let esc_jp: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+        let b_tapped: bool = bs_v2_consume_key_press(b_down, st.prev_key_b, b_jp, tick, st.frame_count, mut st.key_b_tap_latch)
+        let esc_tapped: bool = bs_v2_consume_key_press(esc_down, st.prev_key_esc, esc_jp, tick, st.frame_count, mut st.key_esc_tap_latch)
+        st.prev_key_b = b_down
+        st.prev_key_esc = esc_down
+        if b_tapped {
+            st.bs.drawer_open = !st.bs.drawer_open
+            st.bs.scroll_offset = 0i32
+            if !st.bs.drawer_open {
+                gpu.clear_hover_and_revert(mut st.bs)
+                bs_v2_sync_status(mut st)
+            }
+        } else if st.bs.drawer_open && esc_tapped {
+            st.bs.drawer_open = false
+            st.bs.scroll_offset = 0i32
+            gpu.clear_hover_and_revert(mut st.bs)
+            bs_v2_sync_status(mut st)
+        }
     }
     let dt: f32 = marrow.Core.dt()
     if st.bs.transition.active && std.f32.is_finite(dt) && dt > 0.0f32 && st.bs.last_stepped_frame != tick {
@@ -2166,7 +2239,12 @@ pub fn client_tick_v2(mut st: BloodstreamV2State) -> u64 needs { marrow.Core, ma
 /// Bloodstream status plate via `marrow.UiV2` when `st.bs.drawer_open` is `true`
 /// and cached `st.hud_hidden` (updated by `init_v2` and `config_reload_v2`) is `false`.
 pub fn hud_2d_v2(mut st: BloodstreamV2State) needs { marrow.Core, marrow.UiV2, marrow.Input } {
-    if !st.bs.drawer_open || st.hud_hidden {
+    if !st.bs.drawer_open || st.hud_hidden || st.host_drawer {
+        return
+    }
+    if v2_host_drawer_active() {
+        st.host_drawer = true
+        st.bs.drawer_open = false
         return
     }
     marrow.UiV2.push_layer(marrow.UiLayer.Popover)
