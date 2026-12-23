@@ -38,16 +38,8 @@ export interface HeroSlide {
   caption: string;
 }
 
-// Crisp standalone captures across 1.21.1 and 26.1.2 (BSL v10.1.1 first for fast LCP).
+// Crisp standalone captures across 1.21.1 and 26.1.2 (Ender IO & JEI first for unmistakable mod proof and fast LCP).
 export const HERO_SLIDES: readonly HeroSlide[] = [
-  {
-    id: "bsl-live",
-    label: "BSL v10.1.1",
-    tag: "1.21.1",
-    src: "/media/shader-bsl-marrow.webp",
-    alt: "BSL v10.1.1 volumetric clouds and shadows on standalone vanilla Minecraft 1.21.1",
-    caption: "BSL v10.1.1 volumetric clouds on vanilla 1.21.1.",
-  },
   {
     id: "enderio-smelter",
     label: "Ender IO & JEI",
@@ -57,20 +49,20 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
     caption: "Alloy Smelter and JEI running standalone.",
   },
   {
-    id: "vessel-mdi",
-    label: "Vessel MDI",
+    id: "rs2-grid",
+    label: "Refined Storage 2",
     tag: "1.21.1",
-    src: "/media/vessel-wide-forest.webp",
-    alt: "Wide forest and ocean terrain rendered with Vessel MDI on standalone vanilla 1.21.1",
-    caption: "Multi-draw terrain on standalone vanilla 1.21.1.",
+    src: "/media/mod-rs2-grid.webp",
+    alt: "Refined Storage 2 Grid screen with JEI overlay on standalone vanilla 1.21.1",
+    caption: "Refined Storage 2 Grid and storage disks.",
   },
   {
-    id: "native-ui",
-    label: "Native pixel UI",
-    tag: "26.1.2",
-    src: "/media/standalone-showcase-dark.webp",
-    alt: "Dark-slate Minecraft-native UI showcase on standalone vanilla 26.1.2",
-    caption: "Integer-snapped panels on vanilla 26.1.2.",
+    id: "mekanism-heatgen",
+    label: "Mekanism",
+    tag: "1.21.1",
+    src: "/media/mod-mekanism-heatgen.webp",
+    alt: "Mekanism Heat Generator screen with energy bar and JEI on standalone vanilla 1.21.1",
+    caption: "Mekanism Heat Generator running standalone.",
   },
   {
     id: "laserio",
@@ -81,6 +73,14 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
     videoMp4Src: "/media/laserio-beams-loop.mp4",
     alt: "Open-cage 3D Laser Nodes and depth-occluded dual-core beams",
     caption: "3D laser nodes and dual-core beams.",
+  },
+  {
+    id: "native-ui",
+    label: "Native pixel UI",
+    tag: "26.1.2",
+    src: "/media/standalone-showcase-dark.webp",
+    alt: "Dark-slate Minecraft-native UI showcase on standalone vanilla 26.1.2",
+    caption: "Integer-snapped panels on vanilla 26.1.2.",
   },
 ];
 
