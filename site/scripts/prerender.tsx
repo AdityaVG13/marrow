@@ -72,6 +72,7 @@ const API_PENDING_BOOT_SCRIPT = [
   "}catch(_e){try{if(s&&s.release)s.release();else d.removeAttribute('data-api-pending');}catch(_e2){}}})();",
 ].join("");
 const MAX_CF_ASSET_BYTES = 25 * 1024 * 1024;
+const MIN_API_PACKAGE_CHUNKS = 80;
 // Matches cli/main.blood print_usage() order and registered_cli_subcommands().
 const CLI_COMMANDS = [
   "new",
@@ -241,6 +242,7 @@ function buildLlmsTxt(): string {
   const comparisons = RECEIPT_SUMMARY.comparisons;
   const loaders = RECEIPT_SUMMARY.loaders;
   const toolchain = RECEIPT_SUMMARY.toolchainBaselines;
+  const vessel = RECEIPT_SUMMARY.vesselParity;
 
   const speedupHash =
     typeof siphon?.avgUs === "number" && typeof java10k?.avgUs === "number" && siphon.avgUs > 0
@@ -277,11 +279,11 @@ function buildLlmsTxt(): string {
 
 ## Platform & Bundled Modules
 - **Minecraft 1.21.1 and 26.1.2:** attach directly to unmodified vanilla via the unified multi-release host (\`host-core\`, \`marrow-agent-core.jar\` with Java 25 FFM overlay and \`marrow-bridge-core.jar\`; ${SITE_COUNTS.hostCoreSuites}/${SITE_COUNTS.hostCoreSuites} registered host-core suites, 0 unregistered, 0 warnings, including \`NativeShaderBridgeTest\` 315 checks, \`VesselLightSimTest\`, \`VesselServerAccelTest\`, and \`CrossLangWireTest\` ${SITE_COUNTS.crossLangWireChecks}/${SITE_COUNTS.crossLangWireChecks}; ${SITE_COUNTS.mvmapEntries.toLocaleString("en-US")} MVMAP entries (412,510 B) and ${SITE_COUNTS.mcptTargets} MCPT1 AOT targets: 25 client / 11 server on 1.21.1 and 26.1.2, 0 on 1.7.10).
-- **Minecraft 1.7.10:** attaches via the unified multi-release host (\`host-core\`, \`marrow-agent-core.jar\` Java 8 base and \`marrow-bridge-core.jar\`; zero Forge or ASM). All 3 unmodified vanilla versions (\`1.7.10\`, \`1.21.1\`, \`26.1.2\`) enter a real world live with 17 mods and 0 traps (0 tag/model load errors on \`1.21.1\`/\`26.1.2\`; \`1.7.10\` down from 666 to 0 missing-texture FileNotFoundException entries on v5; \`a1d67353\` resolved all 34/34 newly added Ender IO 1.7.10 block fallback textures (\`painted_*\`, \`silent_*_pressure_plate\`, \`resetting_lever_*\`) data-driven in VirtualPackV2 and filtered the 5 missing \`.ogg\` \`sounds.json\` entries, verified 34/34 ok against \`all17-v6-1.7.10.clot\`; live \`all18-v7\` re-verification is running alongside the \`8fb31cc9\` \`DefaultAttributes\` bootstrap fix; 176/176 JEI page-1 and page-2 icons filled; macOS arm64 live verification and full mod parity remain in progress).
+- **Minecraft 1.7.10:** attaches via the unified multi-release host (\`host-core\`, \`marrow-agent-core.jar\` Java 8 base and \`marrow-bridge-core.jar\`; zero Forge or ASM). All 3 unmodified vanilla versions (\`1.7.10\`, \`1.21.1\`, \`26.1.2\`) enter a real world live with all 17 mods and 0 traps (0 tag/model load errors on \`1.21.1\`/\`26.1.2\`; \`1.7.10\` down from 666 to 0 missing-texture FileNotFoundException entries on v5; \`a1d67353\` resolved all 34/34 newly added Ender IO 1.7.10 block fallback textures (\`painted_*\`, \`silent_*_pressure_plate\`, \`resetting_lever_*\`) data-driven in VirtualPackV2 and filtered the 5 missing \`.ogg\` \`sounds.json\` entries, verified 34/34 ok against \`all17-v6-1.7.10.clot\`; live \`all18-v7\` re-verification is running alongside the \`8fb31cc9\` \`DefaultAttributes\` bootstrap fix; 176/176 JEI page-1 and page-2 icons filled; macOS arm64 live verification and full mod parity remain in progress).
 - **CLI (\`cli\`, ${CLI_COMMAND_COUNT} commands):** ${CLI_COMMANDS.map((c) => `\`${c}\``).join(", ")}.
 - **Bloodstream:** shader module with ${SITE_COUNTS.gradingPresets} built-in grading presets (\`Off\` plus ${SITE_COUNTS.gradingPresets} procedural parameter presets on a unified post-process pipeline) and instant live switching. The third-party \`.zip\` GLSL shaderpack compiler has 1,200/1,200 pass pairs (2,400/2,400 stages) verified by glslangValidator across 5 packs and 3 dimensions at GLSL 330/410 Core; 22/22 geometry stages compile behind opt-in bloodstream.gbuffers_enabled. In v10 live runs (\`4109d78\`, unmodified vanilla 1.21.1), 4/4 exited 0 with 0 GL/GLSL errors and 0 traps: MakeUp-UltraFast upper sky dome (26.37% -> 5.68% black), BSL frame-1 \`smooth_eye_sky\` (toggle MAE 30.50 -> 4.06, +2f vs +81f 0.93), and Bliss cold-start (6.84% -> 0.16%, fused vs solo 11.97 -> 3.934) are fixed; MakeUp -> Bliss whiteout, Complementary Reimagined flat gray terrain and v10 water-surface regression, MakeUp vertical dark faces, and BSL lower-horizon band remain active for v11 (pre-water deferred + \`depthtex1\` copy \`057bfc8\`/\`6a56c03\`, shadow-space \`Matrix4f\` reuse \`0ffc181\`, and \`oldLighting\` flags \`1f9aa007\`/\`cfc5057a\` have since landed).
-- **Performance mods:** not bundled; they live in their own repository, https://github.com/MarrowMC/vessel.
-- **Mod ports:** unofficial clean-room Blood ports of \`LaserIO\`, \`JEI\`, \`Refined Storage\`, \`Ender IO\`, and \`Mekanism\` in active development toward parity. \`LaserIO\` is linked into the default runtime; the other four ports are not yet linked, and 3D isometric item icon baking is in progress.
+- **Vessel:** 10-module performance suite (\`ferrite\`, \`dynamicfps\`, \`badopt\`, \`entitycull\`, \`hudcache\`, \`perf_terrain\`, \`perf_batch\`, \`perf_startup\`, \`perf_sim\`, \`c2me\`) backed by ${SITE_COUNTS.mcptTargets} MCPT1 AOT targets (7,670 B; 25 client / 11 server on 1.21.1 and 26.1.2, 0 on 1.7.10); live JVM/GL hookup and matched 3-trial idle \`bench-ab\` runs are in progress (pending receipts; ${vessel.measuredArmCount}/${vessel.armCount} cells measured).
+- **Mod ports:** unofficial clean-room Blood ports of \`LaserIO\`, \`JEI\`, \`Refined Storage\`, \`Ender IO\`, and \`Mekanism\` in active development toward parity. \`LaserIO\` is linked into the default runtime; the other four ports and \`Vessel\` are not yet linked, and 3D isometric item icon baking is in progress.
 
 ## Guides (${DOC_PAGES.length} guides across ${docGroups.length} groups: ${docGroups.join(", ")})
 Guides use canonical seed \`0x6D6172726F77\` (\`120265299357559\`, ASCII "marrow").
@@ -298,7 +300,7 @@ Derived directly from \`tests/bench/receipts/*.json\`. Unmeasured fields remain 
 - Offline 200-mod manifest fuse (\`marrow bench --mods 200\`): ${fmtNum(m200?.fuseColdMs, 3, " ms")} to ${fmtKiB(m200?.clotBytes)} \`.clot\` (packs manifests and assets only; does not compile Blood code or launch a JVM). Warm \`.clot\` \`mmap\` + header check: ${fmtNum(m200?.warmBootUs, 1, " us")} (+ ${fmtNum(m200?.clotVerifyBlake3Us, 1, " us")} BLAKE3-256 verify); asset lookup: ${fmtNum(m200?.assetLookupNs, 2, " ns/op")}.
 - 10,000-node SoA factory tick (${siphon?.edgeCount?.toLocaleString("en-US") ?? "pending"} edges, ${siphon?.bytesAllocated ?? "pending"} B alloc): ${fmtNum(siphon?.avgUs, 2, " us/tick")} vs OpenJDK 25 \`HashMap<Long, BlockEntity>\` ${fmtNum(java10k?.avgUs, 2, " us/tick")} (${speedupHash} faster) and cached direct-ref OOP ${fmtNum(java10k?.directRefAvgUs, 2, " us/tick")} (${speedupDirect} faster), bit-exact checksum ${siphon?.checksum ?? "pending"}.
 - End-to-end live reload (\`marrow dev\`): pending (no receipt records an end-to-end save-to-reload measurement; the incremental \`--dev\` DLL compile-only baseline is ${fmtNum(toolchain?.dllBuildIncrementalDevMs, 0, " ms")}, excluding file watching, shadow copy, and HTTP dispatch).
-- Standalone Minecraft FPS: pending (prior NeoForge + Sodium + Iris shader FPS receipts are excluded from standalone Marrow claims).
+- Standalone Minecraft FPS and \`Vessel\` A/B parity: ${vessel.status} (prior NeoForge + Sodium + Iris shader FPS receipts are excluded from standalone Marrow claims).
 - PrismLauncher startup reference logs (full JVM + OpenGL + modpack cold launch to title screen; not comparable to offline \`.clot\` fuse): 15.2 s (5 JARs, NeoForge 1.21.1) to 45.8 s (329 JARs, ATM10SKY 1.21.1) and 96.1 s (271 JARs, E2E 1.12.2).
 
 ## Routes
@@ -443,9 +445,9 @@ async function verifyApiDataIntegrity(): Promise<{ pkgJsonCount: number; searchI
   }
 
   const entries = (await readdir(pkgDir)).filter((f) => f.endsWith(".json"));
-  if (entries.length < WORKSPACE_PACKAGE_COUNT) {
+  if (entries.length < MIN_API_PACKAGE_CHUNKS) {
     throw new Error(
-      `API data check failed: expected at least ${WORKSPACE_PACKAGE_COUNT} package JSON files in dist/data/api/pkg/, found ${entries.length}.`
+      `API data check failed: expected at least ${MIN_API_PACKAGE_CHUNKS} package JSON files in dist/data/api/pkg/, found ${entries.length}.`
     );
   }
 

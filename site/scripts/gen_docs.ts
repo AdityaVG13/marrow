@@ -129,7 +129,7 @@ const TIER_META: readonly TierMeta[] = [
     tier: 6,
     short: "Mods",
     label: "Standalone Mods & Examples",
-    desc: "First-party mods, clean-room ports, and starter examples.",
+    desc: "First-party mods, clean-room ports, Vessel performance modules, and starter examples.",
   },
   {
     tier: 7,
@@ -735,12 +735,14 @@ async function main() {
     );
   }
   const ai = byFile.get("asset_import.json");
+  const vp = byFile.get("vessel_ab_parity.json");
 
   const pack200 = m200?.synthetic_pack_200 as Record<string, any> | undefined;
   const pack200Measured = pack200?.status === "measured";
   const siphon = m200?.siphon_10k_soa as Record<string, any> | undefined;
   const siphonMeasured = siphon?.status === "measured";
   const toolchain = m200?.toolchain_baselines as Record<string, any> | undefined;
+  const vpArms = Array.isArray(vp?.arms) ? (vp.arms as Record<string, any>[]) : [];
 
   const receiptSummary = {
     count: receiptIndex.length,
@@ -833,6 +835,19 @@ async function main() {
           allDigestsOk: boolOrNull(ai.totals.all_digests_ok),
         }
       : null,
+    vesselParity: vp
+      ? {
+          status: strOrNull(vp.status) ?? "pending",
+          armCount: vpArms.length,
+          measuredArmCount: vpArms.filter((a) => a?.status === "measured").length,
+          pendingArmCount: vpArms.filter((a) => a?.status !== "measured").length,
+        }
+      : {
+          status: "pending",
+          armCount: 0,
+          measuredArmCount: 0,
+          pendingArmCount: 0,
+        },
   };
 
   const generatedAt = new Date().toISOString();
@@ -999,6 +1014,13 @@ export interface ReceiptAssetImport {
   readonly allDigestsOk: boolean | null;
 }
 
+export interface ReceiptVesselParity {
+  readonly status: string;
+  readonly armCount: number;
+  readonly measuredArmCount: number;
+  readonly pendingArmCount: number;
+}
+
 export interface ReceiptSummary {
   readonly count: number;
   readonly packageCount: number;
@@ -1011,6 +1033,7 @@ export interface ReceiptSummary {
   readonly java10k: ReceiptJava10k | null;
   readonly siphon10k: ReceiptSiphon10k | null;
   readonly assetImport: ReceiptAssetImport | null;
+  readonly vesselParity: ReceiptVesselParity;
 }
 
 export const RECEIPT_SUMMARY: ReceiptSummary = ${JSON.stringify(receiptSummary, null, 2)};
