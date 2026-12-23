@@ -2062,6 +2062,62 @@ test "an interface that feeds a waiting craft stores each ingot once" {
     assert rat_count(w, ingot) == 5i64
 }
 
+test "an importer on a full network returns what no craft is waiting for" {
+    let w: RsWorld = rat_world_waiting_for_two_ingots(rat_ik(9506u32))
+    let cobble: resource.ResourceKey = rat_ik(9502u32)
+    rat_insert(mut w, cobble, 100i64)
+    let importer: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 4i32, 0i32, 0i32, RS_COLOR_GRAY, 0u32)
+    let whole_stacks: UpgradeSet = UpgradeSet.empty()
+    whole_stacks.stack = true
+    assert RsNodePool.set_upgrades(mut w.nodes, importer, whole_stacks)
+    let chest: [resource.Inventory; 1] = [resource.Inventory.new(1u64, 64i64)]
+    assert resource.Inventory.insert(mut chest[0u64], cobble, 5i64, false) == 5i64
+    assert RsWorld.step_io_nodes(mut w, mut chest) == 0i64
+    assert resource.Inventory.count_of(chest[0u64], cobble, true) == 5i64
+    assert RsWorld.total_overflow_amount(w) == 0i64
+}
+
+// A network with a crafter that turns 3 iron and 2 sticks into a pick.
+priv fn rat_pick_workshop(iron: resource.ResourceKey, stick: resource.ResourceKey, pick: resource.ResourceKey) -> RsWorld {
+    let (w, _): (RsWorld, u32) = rat_base_world(100i64, 0i64)
+    let crafter: u32 = RsNodePool.add_crafter(mut w.nodes, 0i32, 3i32, 0i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    assert encode_pattern_tab_to_crafter(mut w, crafter, 0u64, 951u32, RsPatternTab.Crafting,
+        [craft.Ingredient.item(iron.bits, 3i64), craft.Ingredient.item(stick.bits, 2i64)],
+        [craft.Output.guaranteed(pick.bits, 1i64)], rat_empty_outs()[0u64..0u64], "pick")
+    w
+}
+
+test "a plan that can no longer be paid leaves its other ingredients in storage" {
+    let iron: resource.ResourceKey = rat_ik(9501u32)
+    let stick: resource.ResourceKey = rat_ik(9508u32)
+    let pick: resource.ResourceKey = rat_ik(9509u32)
+    let w: RsWorld = rat_pick_workshop(iron, stick, pick)
+    rat_insert(mut w, iron, 3i64)
+    rat_insert(mut w, stick, 2i64)
+    let plan: craft.CraftPlan = RsWorld.request_autocraft(mut w, pick, 1i64, 0u32)
+    assert plan.ok && RsWorld.release_autocraft_plan(mut w, plan)
+    assert storage.StorageNetwork.extract(mut w.storage, stick, 1i64, true, false) == 1i64
+    assert RsWorld.start_autocraft(mut w, plan).is_none()
+    assert rat_count(w, iron) == 3i64
+    assert rat_count(w, stick) == 1i64
+}
+
+test "releasing one of two plans for the same item frees only its own ingredients" {
+    let iron: resource.ResourceKey = rat_ik(9501u32)
+    let stick: resource.ResourceKey = rat_ik(9508u32)
+    let pick: resource.ResourceKey = rat_ik(9509u32)
+    let w: RsWorld = rat_pick_workshop(iron, stick, pick)
+    rat_insert(mut w, iron, 9i64)
+    rat_insert(mut w, stick, 6i64)
+    let one: craft.CraftPlan = RsWorld.request_autocraft(mut w, pick, 1i64, 0u32)
+    let two: craft.CraftPlan = RsWorld.request_autocraft(mut w, pick, 2i64, 0u32)
+    assert one.ok && two.ok
+    assert storage.StorageNetwork.available(w.storage, iron) == 0i64
+    assert RsWorld.release_autocraft_plan(mut w, two)
+    assert storage.StorageNetwork.available(w.storage, iron) == 6i64
+    assert storage.StorageNetwork.available(w.storage, stick) == 4i64
+}
+
 test "a network withdrawal and a player deposit both reach a chest that holds the item in several slots" {
     let (w, _): (RsWorld, u32) = rat_base_world(0i64, 0i64)
     let iron: resource.ResourceKey = rat_ik(9501u32)
@@ -2135,6 +2191,19 @@ test "an occupied Storage Block refuses a second disk" {
     let .Some(node) = RsWorld.place_storage_block(mut w, 0i32, 2i32, 0i32, 0i32, .Item1k, 11u64, 1u64) else { assert false; return }
     assert !RsWorld.mount_storage_block(mut w, node, storage.StorageDisk.item(11u64, 2u64, 10i64))
     assert w.storage.disks.len() == 1u64
+}
+
+test "ingredients on their way to a machine survive a save" {
+    let w: RsWorld = rat_world_waiting_for_two_ingots(rat_ik(9506u32))
+    let ore: u64 = rat_ik(9505u32).bits
+    assert rat_bag_get(w.dispatched_items.view_of(), ore) == 1i64
+    let writer: save.SaveWriter = save.SaveWriter.new(1u16)
+    encode_rs_world_mtlv(mut writer, w)
+    let raw: Vec<u8> = writer.finish()
+    let .Some(reader) = save.SaveReader.open(raw.view_of()) else { assert false; return }
+    let reloaded: RsWorld = decode_rs_world_mtlv(reader, 1_048_576u32)?
+    assert rat_bag_get(reloaded.dispatched_items.view_of(), ore) == 1i64
+    assert reloaded.overflow_items.len() == 0u64
 }
 
 test "a disk mounted after a reload ranks behind the disks that were saved" {

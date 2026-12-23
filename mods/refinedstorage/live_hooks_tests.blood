@@ -400,6 +400,80 @@ priv fn rlh_t_visible_grid_slot(st: RsLiveState, key: resource.ResourceKey) -> u
     0u16
 }
 
+test "a cursor stack that only partly fits keeps the rest on the cursor" {
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let filler: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 901u32, 0u32)
+    let st: RsLiveState = rat_jei_world()
+    let nearly_full: i64 = storage.DISK_ITEM_1K - 4i64
+    assert storage.StorageNetwork.insert(mut st.world.storage, filler, nearly_full, false) == nearly_full
+    rhk_set_active_carried(mut st, storage.SlotStack.new(iron.bits, 10i32, 64i32, 0u32))
+    let sid: u16 = rs_screen_id(st.active_screen)
+    assert handle_rs_screen_click(mut st, sid, st.screen_rev, 0u16, false)
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 4i64
+    assert rhk_get_active_carried(st).count == 6i32
+}
+
+test "a player without insert permission cannot deposit the cursor stack" {
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let st: RsLiveState = rat_jei_world()
+    st.phase2.security_managers.push(SecurityManager.new(9u64, 9u64, PERM_EXTRACT, true))
+    rhk_set_active_carried(mut st, storage.SlotStack.new(iron.bits, 10i32, 64i32, 0u32))
+    let sid: u16 = rs_screen_id(st.active_screen)
+    assert !handle_rs_screen_click(mut st, sid, st.screen_rev, 0u16, false)
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 0i64
+    assert rhk_get_active_carried(st).count == 10i32
+}
+
+test "a refused player slot write returns only the items it would have added" {
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let filler: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 901u32, 0u32)
+    let st: RsLiveState = rat_jei_world()
+    // Room for 3 of the 4 withdrawn items, so the last one has to overflow.
+    let nearly_full: i64 = storage.DISK_ITEM_1K - 3i64
+    assert storage.StorageNetwork.insert(mut st.world.storage, filler, nearly_full, false) == nearly_full
+    rhk_rollback_failed_player_slot(
+        mut st,
+        0u64,
+        resource.stack_new(iron, 60i64),
+        marrow.StackHandle { key: iron, amount: 60i64, aux_val: 0u64 },
+        resource.stack_new(iron, 64i64),
+        false,
+        rhk_empty_storage_snap(),
+        false,
+        storage.SlotStack.empty(),
+        false,
+        [Option<u32>.None; 8],
+    )
+    assert resource.Inventory.get(st.player_inv, 0u64).amount == 60i64
+    assert storage.StorageNetwork.get(st.world.storage, iron) == 3i64
+    assert rlh_bag_get(st.world.overflow_items.view_of(), iron.bits) == 1i64
+}
+
+test "undoing a deposit takes back from each store only what that store received" {
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_IRON, 0u32)
+    let filler: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 901u32, 0u32)
+    let st: RsLiveState = rat_jei_world()
+    let nearly_full: i64 = storage.DISK_ITEM_1K - 3i64
+    assert storage.StorageNetwork.insert(mut st.world.storage, filler, nearly_full, false) == nearly_full
+    let chest: resource.Inventory = resource.Inventory.new(1u64, 10i64)
+    assert resource.Inventory.insert(mut chest, iron, 8i64, false) == 8i64
+    st.ext_invs.push(move chest)
+    assert RsWorld.mount_external_storage(
+        mut st.world, 0i32, 1i32, 64i32, 0i32, RS_COLOR_GRAY, 311u32, 0u32, -5i32, storage.ACCESS_BOTH, st.ext_invs[0u64],
+    ).is_some()
+    let held: [resource.ResourceStack; 36] = [resource.stack_empty(); 36]
+    held[0u64] = resource.stack_new(iron, 5i64)
+    let before: RhkStorageSnap = rhk_snapshot_before_storage(mut st, held)
+
+    // The disk takes 3, the chest takes the other 2 on top of its own 8.
+    assert storage.StorageNetwork.insert(mut st.world.storage, iron, 5i64, false) == 5i64
+    assert storage.StorageDisk.get(st.world.storage.disks[0u64], iron) == 3i64
+    rhk_reverse_storage_credit(mut st, iron, 5i64, before)
+    rlh_flush_ext_storages(mut st)
+    assert storage.StorageDisk.get(st.world.storage.disks[0u64], iron) == 0i64
+    assert resource.Inventory.count_of(st.ext_invs[0u64], iron, true) == 8i64
+}
+
 test "grid withdrawal in fuzzy mode leaves other variants of the item in storage" {
     let sharp: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 900u32, 5u32)
     let blunt: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 900u32, 6u32)
