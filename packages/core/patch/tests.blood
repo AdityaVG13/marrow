@@ -1,1353 +1,489 @@
 namespace patch
 
-// Unit and property tests for `MCPT1` (`packages/core/patch`).
+// Tests for the `MCPT1` patch table. `McptPatchReader.java` parses the same bytes, so entry
+// offsets, sort order and rejection rules written out here are shared with the Java host.
 
-priv fn make_target(
-    owner: str,
-    member: str,
-    desc: str,
-    mc_min: u32,
-    mc_max: u32,
-    priority: i16,
-    kind: PatchKind,
-    helper_method: str,
-    flags: u16,
-) -> PatchTarget {
+priv const POOL_START_ONE_ENTRY: u64 = 88u64
+
+/// A valid `HeadHook` whose six strings all differ, so each pool span can be corrupted alone.
+priv fn hook(member: str) -> PatchTarget {
     PatchTarget {
-        owner_mojang: owner.clone(),
+        owner_mojang: "net/mc/A",
         member_mojang: member.clone(),
-        desc_mojang: desc.clone(),
-        mc_min: mc_min,
-        mc_max: mc_max,
-        priority: priority,
-        kind: kind,
-        helper_class: "com/marrow/bridge/VesselRuntime",
-        helper_method: helper_method.clone(),
-        helper_desc: "()V",
-        flags: flags,
+        desc_mojang: "()V",
+        mc_min: 10u32,
+        mc_max: 20u32,
+        priority: 0i16,
+        kind: PatchKind.HeadHook,
+        helper_class: "com/x/H",
+        helper_method: "on",
+        helper_desc: "(I)V",
+        flags: PATCH_FLAG_NONE,
     }
 }
 
-priv fn assert_decoded_eq(raw: [u8], idx: u32, expected: PatchTarget) {
-    match mcpt_decode_target(raw, idx) {
-        .Some(actual) => assert actual == expected,
-        .None => assert false,
+priv fn injected_field_without_helper() -> PatchTarget {
+    PatchTarget {
+        kind: PatchKind.InjectCachedField,
+        helper_class: "",
+        helper_method: "",
+        helper_desc: "",
+        ..hook("cached")
     }
 }
 
-priv fn reseal_crc(move buf: Vec<u8>) -> Vec<u8> {
+/// A patch of `kind` on one shared target; only `helper` and the version range tell two apart.
+priv fn rival(kind: PatchKind, helper: str, mc_min: u32, mc_max: u32) -> PatchTarget {
+    PatchTarget { kind: kind, helper_method: helper.clone(), mc_min: mc_min, mc_max: mc_max, ..hook("draw") }
+}
+
+priv fn build(targets: [PatchTarget]) -> Vec<u8> fails { PatchError } {
+    let b: PatchSetBuilder = PatchSetBuilder.new()
+    b.add_all(targets)
+    b.finish()?
+}
+
+priv fn table(targets: [PatchTarget]) -> Vec<u8> needs { std.r#test.Asserts } {
+    build(targets) catch {
+        _ => {
+            std.r#test.fail_msg("valid targets were refused")
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn refusal(targets: [PatchTarget]) -> Option<PatchError> {
+    try {
+        let _bytes: Vec<u8> = build(targets)?
+        .None
+    } catch {
+        PatchError.EmptyField => .Some(PatchError.EmptyField),
+        PatchError.InvalidVersionRange => .Some(PatchError.InvalidVersionRange),
+        PatchError.InvalidIdentifier => .Some(PatchError.InvalidIdentifier),
+        PatchError.Conflict => .Some(PatchError.Conflict),
+        PatchError.TooLarge => .Some(PatchError.TooLarge),
+    }
+}
+
+priv fn assert_decodes_to(raw: [u8], expected: [PatchTarget]) needs { std.r#test.Asserts } {
+    assert mcpt_verify(raw)
+    assert mcpt_count(raw).to_u64() == expected.len()
+    let i: u64 = 0u64
+    while i < expected.len() {
+        match mcpt_decode_target(raw, i.to_u32()) {
+            .Some(actual) => std.r#test.assert_msg(actual == expected[i], "entry ${i} differs from the target it was built from"),
+            .None => std.r#test.fail_msg("entry ${i} does not decode"),
+        }
+        i += 1u64
+    }
+    assert mcpt_decode_target(raw, expected.len().to_u32()) is .None
+}
+
+/// Builds `canonical` in reverse and expects every target back in the given order.
+priv fn assert_kept_in_order(canonical: [PatchTarget]) needs { std.r#test.Asserts } {
+    let reversed: PatchSetBuilder = PatchSetBuilder.new()
+    for i in 0u64..canonical.len() {
+        reversed.add(canonical[canonical.len() - 1u64 - i])
+    }
+    let bytes: Vec<u8> = reversed.finish() catch { _ => { std.r#test.fail_msg("valid targets were refused"); Vec.new<u8>() } }
+    assert_decodes_to(bytes.view_of(), canonical)
+}
+
+/// Overwrites `base` at `at` and recomputes the checksum, so only the rule under test can reject it.
+priv fn forged(base: [u8], at: u64, bytes: [u8]) -> Vec<u8> {
+    let buf: Vec<u8> = base.to_vec()
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        buf[at + i] = bytes[i]
+        i += 1u64
+    }
     let crc: u32 = compute_mcpt_crc(buf.view_of())
     wire.put_u32_le(mut buf.view_of_mut(), MCPT_CRC_OFF, crc)
     buf
 }
 
-priv fn finish_expect_err(move b: PatchSetBuilder, expected: PatchError) -> bool {
-    try {
-        let _out: Vec<u8> = b.finish()?
-        false
-    } catch {
-        PatchError.EmptyField => expected == PatchError.EmptyField,
-        PatchError.InvalidVersionRange => expected == PatchError.InvalidVersionRange,
-        PatchError.InvalidIdentifier => expected == PatchError.InvalidIdentifier,
-        PatchError.Conflict => expected == PatchError.Conflict,
-        PatchError.TooLarge => expected == PatchError.TooLarge,
-    }
+priv fn forged_u32(base: [u8], at: u64, val: u32) -> Vec<u8> {
+    let le: [u8; 4] = [0u8; 4]
+    wire.put_u32_le(mut le, 0u64, val)
+    forged(base, at, le)
 }
 
-test "patch kind tag round trip and exclusivity" {
-    let kinds: [PatchKind; 8] = [
-        PatchKind.HeadHook,
-        PatchKind.HeadVeto,
-        PatchKind.TailHook,
-        PatchKind.ReplaceFieldTable,
-        PatchKind.DeduplicateReturn,
-        PatchKind.LazyFieldInit,
-        PatchKind.InjectCachedField,
-        PatchKind.RedirectInvoke,
+priv fn forged_span(base: [u8], at: u64, off: u32, len: u32) -> Vec<u8> {
+    let le: [u8; 8] = [0u8; 8]
+    wire.put_u32_le(mut le, 0u64, off)
+    wire.put_u32_le(mut le, 4u64, len)
+    forged(base, at, le)
+}
+
+test "kind tags match PatchKind in McptPatchReader.java and only ambiguous kinds are exclusive" {
+    let kinds: [(PatchKind, bool); 8] = [
+        (PatchKind.HeadHook, false),
+        (PatchKind.HeadVeto, false),
+        (PatchKind.TailHook, false),
+        (PatchKind.ReplaceFieldTable, true),
+        (PatchKind.DeduplicateReturn, false),
+        (PatchKind.LazyFieldInit, true),
+        (PatchKind.InjectCachedField, true),
+        (PatchKind.RedirectInvoke, true),
     ]
-    let i: u64 = 0u64
-    while i < 8u64 {
-        let k: PatchKind = kinds[i]
-        let t: u8 = k.tag()
-        assert t == i.to_u8()
-        assert PatchKind.from_tag(t) == .Some(k)
-        i += 1u64
+    for tag in 0u64..8u64 {
+        let kind: PatchKind = kinds[tag].0
+        assert kind.tag() == tag.to_u8()
+        assert PatchKind.from_tag(tag.to_u8()) == .Some(kind)
+        assert kind.is_exclusive() == kinds[tag].1
     }
-    assert PatchKind.from_tag(MCPT_KIND_COUNT) is .None
+    assert PatchKind.from_tag(8u8) is .None
     assert PatchKind.from_tag(255u8) is .None
-
-    assert !PatchKind.HeadHook.is_exclusive()
-    assert !PatchKind.HeadVeto.is_exclusive()
-    assert !PatchKind.TailHook.is_exclusive()
-    assert !PatchKind.DeduplicateReturn.is_exclusive()
-    assert PatchKind.ReplaceFieldTable.is_exclusive()
-    assert PatchKind.LazyFieldInit.is_exclusive()
-    assert PatchKind.InjectCachedField.is_exclusive()
-    assert PatchKind.RedirectInvoke.is_exclusive()
 }
 
-test "empty patch set round trip and crc semantics" {
+test "an empty patch set is a bare header that verifies" {
     let b: PatchSetBuilder = PatchSetBuilder.new()
     assert b.is_empty()
-    assert b.len() == 0u64
     let bytes: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert bytes.len() == MCPT_HEADER_BYTES
     let raw: [u8] = bytes.view_of()
-    assert wire.get_u32_le(raw, 0u64) == MCPT_MAGIC
-    assert wire.get_u32_le(raw, 4u64) == MCPT_VERSION
-    assert wire.get_u32_le(raw, 8u64) == 0u32
-    assert wire.get_u32_le(raw, 12u64) == 0u32
-    assert wire.get_u32_le(raw, MCPT_FLAGS_OFF) == 0u32
-    assert wire.get_u32_le(raw, MCPT_CRC_OFF) == std.hash.crc32(raw[0u64..MCPT_CRC_OFF])
+    assert raw.len() == 24u64
     assert mcpt_verify(raw)
     assert mcpt_count(raw) == 0u32
     assert mcpt_read_entry(raw, 0u32) is .None
-    assert !mcpt_matches_mc(raw, 0u32, wire.MC_1_21_1)
-    assert mcpt_decode_target(raw, 0u32) is .None
 }
 
-test "round trip all fields including negative priority, empty injected helper, and UTF-8" {
-    let t0: PatchTarget = make_target(
-        "net/minecraft/client/renderer/LevelRenderer",
-        "renderSectionLayer",
-        "()V",
-        wire.MC_1_21_1,
-        wire.MC_1_21_1,
-        -32768i16,
-        PatchKind.HeadVeto,
-        "onTerrainDraw",
-        0xBEEFu16,
-    )
-    let t1: PatchTarget = make_target(
-        "net/minecraft/client/renderer/LevelRenderer",
-        "renderSectionLayer",
-        "()V",
-        wire.MC_1_21_1,
-        wire.MC_26_1_2,
-        32767i16,
-        PatchKind.TailHook,
-        "afterTerrainDraw",
-        PATCH_FLAG_OPTIONAL | PATCH_FLAG_CLIENT_ONLY,
-    )
-    let t2: PatchTarget = PatchTarget {
-        owner_mojang: "net/minecraft/world/entity/EntityType",
-        member_mojang: r"marrow$cachedRenderer",
-        desc_mojang: "Ljava/lang/Object;",
-        mc_min: wire.MC_1_7_10,
-        mc_max: wire.MC_26_1_2,
-        priority: -1i16,
-        kind: PatchKind.InjectCachedField,
-        helper_class: "",
-        helper_method: "",
-        helper_desc: "",
-        flags: PATCH_FLAG_NONE,
-    }
-    let t3: PatchTarget = make_target(
-        "net/minecraft/world/level/Block\u{00E9}",
-        "tick",
-        "()V",
-        0u32,
-        0xFFFF_FFFFu32,
-        0i16,
-        PatchKind.HeadHook,
-        "onTick",
-        PATCH_FLAG_SERVER_ONLY,
-    )
+test "every field survives a round trip and equal strings share one pool span" {
+    let veto: PatchTarget = PatchTarget { priority: -32768i16, kind: PatchKind.HeadVeto, flags: 0xBEEFu16, ..hook("draw") }
+    let tail: PatchTarget = PatchTarget { priority: 32767i16, kind: PatchKind.TailHook, helper_method: "after", ..hook("draw") }
+    let injected: PatchTarget = PatchTarget { owner_mojang: "net/mc/B", ..injected_field_without_helper() }
+    let utf8: PatchTarget = PatchTarget { owner_mojang: "net/mc/Block\u{00E9}", mc_min: 0u32, mc_max: 0xFFFF_FFFFu32, ..hook("tick") }
 
     let b: PatchSetBuilder = PatchSetBuilder.with_capacity(4u64, 256u64)
-    b.add(t3)
-    b.add(t1)
-    b.add(t2)
-    b.add(t0)
-    // Exact duplicate must be deduplicated cleanly.
-    b.add(t0)
-    assert b.len() == 5u64
-
+    b.add(utf8)
+    b.add(tail)
+    b.add(injected)
+    b.add(veto)
+    assert b.len() == 4u64
     let bytes: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
     let raw: [u8] = bytes.view_of()
-    assert mcpt_verify(raw)
-    assert mcpt_count(raw) == 4u32
+    assert_decodes_to(raw, [veto, tail, injected, utf8])
 
-    // Verify incremental CRC matches single-pass CRC over raw[0..20] || raw[24..].
-    let joined: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() - 4u64)
-    joined.push_bytes(raw[0u64..MCPT_CRC_OFF])
-    joined.push_bytes(raw[MCPT_HEADER_BYTES..raw.len()])
-    assert wire.get_u32_le(raw, MCPT_CRC_OFF) == std.hash.crc32(joined.view_of())
-
-    // Expected sorted order: t0 (-32768), t1 (32767), t2 (entity), t3 (level).
-    assert_decoded_eq(raw, 0u32, t0)
-    assert_decoded_eq(raw, 1u32, t1)
-    assert_decoded_eq(raw, 2u32, t2)
-    assert_decoded_eq(raw, 3u32, t3)
-    assert mcpt_decode_target(raw, 4u32) is .None
-
-    // Verify shared string pool interned identical owner and helper strings.
-    let e0: PatchEntry = match mcpt_read_entry(raw, 0u32) { .Some(v) => v, .None => { assert false; return } }
-    let e1: PatchEntry = match mcpt_read_entry(raw, 1u32) { .Some(v) => v, .None => { assert false; return } }
-    let e2: PatchEntry = match mcpt_read_entry(raw, 2u32) { .Some(v) => v, .None => { assert false; return } }
+    let .Some(e0) = mcpt_read_entry(raw, 0u32) else { assert false; return }
+    let .Some(e1) = mcpt_read_entry(raw, 1u32) else { assert false; return }
+    let .Some(e2) = mcpt_read_entry(raw, 2u32) else { assert false; return }
     assert e0.owner == e1.owner
     assert e0.member == e1.member
-    assert e0.desc == e1.desc
     assert e0.helper_class == e1.helper_class
     assert e2.helper_class == PatchSpan { off: 0u32, len: 0u32 }
-    assert e2.helper_method == PatchSpan { off: 0u32, len: 0u32 }
-    assert e2.helper_desc == PatchSpan { off: 0u32, len: 0u32 }
-    match mcpt_span_bytes(raw, e0.owner) {
-        .Some(s) => assert std.bytes.eq(s, "net/minecraft/client/renderer/LevelRenderer")
-        .None => assert false
-    }
-    match mcpt_span_bytes(raw, e2.helper_class) {
-        .Some(s) => assert s.len() == 0u64
-        .None => assert false
+
+    let checksummed: std.bytes.Bytes = std.bytes.Bytes.new()
+    checksummed.push_bytes(raw[0u64..20u64])
+    checksummed.push_bytes(raw[24u64..raw.len()])
+    assert wire.get_u32_le(raw, 20u64) == std.hash.crc32(checksummed.view_of())
+}
+
+test "every string still resolves when the pool hash table collides and wraps around" {
+    for n in 0u64..64u64 {
+        assert_kept_in_order([PatchTarget {
+            owner_mojang: "net/mc/A${n}",
+            helper_class: "com/x/H${n}",
+            helper_method: "on${n}",
+            helper_desc: "(I${n})V",
+            ..hook("m${n}")
+        }])
     }
 }
 
-test "deterministic byte output across shuffled insertion orders and duplicates" {
+test "insertion order and repeated targets do not change the bytes" {
     let items: Vec<PatchTarget> = vessel_aot_patch_set()
     let n: u64 = items.len()
-    assert n == 34u64
+    let baseline: Vec<u8> = table(items.view_of())
 
-    let b_fwd: PatchSetBuilder = PatchSetBuilder.new()
-    b_fwd.add_all(items.view_of())
-    let baseline: Vec<u8> = b_fwd.finish() catch { _ => { assert false; Vec.new<u8>() } }
-
-    // Reverse order plus repeated duplicates.
-    let b_rev: PatchSetBuilder = PatchSetBuilder.new()
-    let i: u64 = n
-    while i > 0u64 {
-        i -= 1u64
-        b_rev.add(items[i])
-        if (i & 1u64) == 0u64 {
-            b_rev.add(items[i])
+    let reversed_with_repeats: PatchSetBuilder = PatchSetBuilder.new()
+    let strided: PatchSetBuilder = PatchSetBuilder.new()
+    for i in 0u64..n {
+        reversed_with_repeats.add(items[n - 1u64 - i])
+        if i % 2u64 == 0u64 {
+            reversed_with_repeats.add(items[n - 1u64 - i])
         }
+        // 7 and 34 share no factor, so this visits every target once.
+        strided.add(items[(i * 7u64 + 3u64) % n])
     }
-    let rev_bytes: Vec<u8> = b_rev.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert std.bytes.eq(baseline.view_of(), rev_bytes.view_of())
+    let reversed_bytes: Vec<u8> = reversed_with_repeats.finish() catch { _ => { assert false; Vec.new<u8>() } }
+    let strided_bytes: Vec<u8> = strided.finish() catch { _ => { assert false; Vec.new<u8>() } }
+    assert std.bytes.eq(baseline.view_of(), reversed_bytes.view_of())
+    assert std.bytes.eq(baseline.view_of(), strided_bytes.view_of())
+}
 
-    // Stride-7 permutation (gcd(7, 34) = 1).
-    let b_perm: PatchSetBuilder = PatchSetBuilder.new()
-    let k: u64 = 0u64
-    while k < n {
-        b_perm.add(items[(k * 7u64 + 3u64) % n])
-        k += 1u64
+test "entries sort by every field in the order McptPatchReader.java requires" {
+    // Each entry raises one field above the first entry, least significant field first.
+    assert_kept_in_order([
+        PatchTarget { priority: -1i16, ..hook("m") },
+        PatchTarget { flags: 0x8000u16, priority: -1i16, ..hook("m") },
+        PatchTarget { mc_max: 0xFFFF_FFFFu32, priority: -1i16, ..hook("m") },
+        PatchTarget { mc_min: 11u32, priority: -1i16, ..hook("m") },
+        PatchTarget { helper_desc: "(J)V", priority: -1i16, ..hook("m") },
+        PatchTarget { helper_method: "on2", priority: -1i16, ..hook("m") },
+        PatchTarget { helper_class: "com/x/I", priority: -1i16, ..hook("m") },
+        PatchTarget { kind: PatchKind.HeadVeto, priority: -1i16, ..hook("m") },
+        PatchTarget { priority: 0i16, ..hook("m") },
+        PatchTarget { desc_mojang: "()Z", priority: -1i16, ..hook("m") },
+        PatchTarget { priority: -1i16, ..hook("n") },
+        PatchTarget { owner_mojang: "net/mc/B", priority: -1i16, ..hook("m") },
+    ])
+}
+
+test "exclusive patches on one target conflict when their version ranges meet" {
+    let rivals: [(PatchKind, u32, u32); 6] = [
+        (PatchKind.RedirectInvoke, 10u32, 20u32),
+        (PatchKind.RedirectInvoke, 20u32, 30u32),
+        (PatchKind.RedirectInvoke, 1u32, 10u32),
+        (PatchKind.ReplaceFieldTable, 12u32, 13u32),
+        (PatchKind.LazyFieldInit, 12u32, 13u32),
+        (PatchKind.InjectCachedField, 12u32, 13u32),
+    ]
+    for i in 0u64..6u64 {
+        let r: (PatchKind, u32, u32) = rivals[i]
+        let verdict: Option<PatchError> = refusal([rival(.RedirectInvoke, "a", 10u32, 20u32), rival(r.0, "b", r.1, r.2)])
+        std.r#test.assert_msg(verdict == .Some(PatchError.Conflict), "rival ${i} was accepted")
     }
-    let perm_bytes: Vec<u8> = b_perm.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert std.bytes.eq(baseline.view_of(), perm_bytes.view_of())
+    // Only the first and the last overlap, and they do not sort next to each other.
+    assert refusal([
+        rival(.RedirectInvoke, "a", 10u32, 20u32),
+        rival(.RedirectInvoke, "b", 30u32, 40u32),
+        rival(.RedirectInvoke, "c", 15u32, 16u32),
+    ]) == .Some(PatchError.Conflict)
 }
 
-test "conflict rejection for exclusive equal-priority patches and non-conflict cases" {
-    // Two distinct RedirectInvokes on the same (owner, member, desc) with equal priority -> Conflict.
-    let r1: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_1_21_1,
-        wire.MC_26_1_2,
-        10i16,
-        PatchKind.RedirectInvoke,
-        "redirectA",
-        0u16,
-    )
-    let r2: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_1_21_1,
-        wire.MC_26_1_2,
-        10i16,
-        PatchKind.RedirectInvoke,
-        "redirectB",
-        0u16,
-    )
-    let bc: PatchSetBuilder = PatchSetBuilder.new()
-    bc.add(r1)
-    bc.add(r2)
-    assert finish_expect_err(move bc, PatchError.Conflict)
-
-    // Reversed order still rejects with Conflict.
-    let bc_rev: PatchSetBuilder = PatchSetBuilder.new()
-    bc_rev.add(r2)
-    bc_rev.add(r1)
-    assert finish_expect_err(move bc_rev, PatchError.Conflict)
-
-    // Partial MC version overlap at equal priority -> Conflict.
-    let r3: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_1_7_10,
-        wire.MC_1_21_1,
-        10i16,
-        PatchKind.RedirectInvoke,
-        "redirectC",
-        0u16,
-    )
-    let bc_ov: PatchSetBuilder = PatchSetBuilder.new()
-    bc_ov.add(r1)
-    bc_ov.add(r3)
-    assert finish_expect_err(move bc_ov, PatchError.Conflict)
-
-    // Different priorities on same target -> allowed, lower priority first.
-    let r_hi: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_1_21_1,
-        wire.MC_26_1_2,
-        20i16,
-        PatchKind.RedirectInvoke,
-        "redirectB",
-        0u16,
-    )
-    let bp: PatchSetBuilder = PatchSetBuilder.new()
-    bp.add(r_hi)
-    bp.add(r1)
-    let bp_bytes: Vec<u8> = bp.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert mcpt_verify(bp_bytes.view_of())
-    assert mcpt_count(bp_bytes.view_of()) == 2u32
-    assert_decoded_eq(bp_bytes.view_of(), 0u32, r1)
-    assert_decoded_eq(bp_bytes.view_of(), 1u32, r_hi)
-
-    // Disjoint MC version ranges at equal priority -> allowed.
-    let r_121: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_1_21_1,
-        wire.MC_1_21_1,
-        10i16,
-        PatchKind.RedirectInvoke,
-        "redirect121",
-        0u16,
-    )
-    let r_26: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_26_1_2,
-        wire.MC_26_1_2,
-        10i16,
-        PatchKind.RedirectInvoke,
-        "redirect26",
-        0u16,
-    )
-    let bd: PatchSetBuilder = PatchSetBuilder.new()
-    bd.add(r_26)
-    bd.add(r_121)
-    let bd_bytes: Vec<u8> = bd.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert mcpt_verify(bd_bytes.view_of())
-    assert mcpt_count(bd_bytes.view_of()) == 2u32
-
-    // Identical RedirectInvoke duplicates -> deduplicated to 1 entry.
-    let bdup: PatchSetBuilder = PatchSetBuilder.new()
-    bdup.add(r1)
-    bdup.add(r1)
-    let bdup_bytes: Vec<u8> = bdup.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert mcpt_count(bdup_bytes.view_of()) == 1u32
-
-    // Two distinct non-exclusive HeadHooks at equal priority -> allowed, deterministically ordered.
-    let h1: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_1_21_1,
-        wire.MC_26_1_2,
-        10i16,
-        PatchKind.HeadHook,
-        "hookA",
-        0u16,
-    )
-    let h2: PatchTarget = make_target(
-        "net/minecraft/client/gui/Font",
-        "drawInBatch",
-        "()I",
-        wire.MC_1_21_1,
-        wire.MC_26_1_2,
-        10i16,
-        PatchKind.HeadHook,
-        "hookB",
-        0u16,
-    )
-    let bh: PatchSetBuilder = PatchSetBuilder.new()
-    bh.add(h2)
-    bh.add(h1)
-    let bh_bytes: Vec<u8> = bh.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert mcpt_verify(bh_bytes.view_of())
-    assert mcpt_count(bh_bytes.view_of()) == 2u32
-    assert_decoded_eq(bh_bytes.view_of(), 0u32, h1)
-    assert_decoded_eq(bh_bytes.view_of(), 1u32, h2)
-
-    // Non-exclusive HeadHook alongside exclusive RedirectInvoke at equal priority -> allowed.
-    let bmix: PatchSetBuilder = PatchSetBuilder.new()
-    bmix.add(r1)
-    bmix.add(h1)
-    let bmix_bytes: Vec<u8> = bmix.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert mcpt_verify(bmix_bytes.view_of())
-    assert mcpt_count(bmix_bytes.view_of()) == 2u32
-
-    // Other exclusive kinds and mixed exclusive kinds at equal priority also reject with Conflict.
-    let ft1: PatchTarget = make_target("net/mc/S", "f", "()V", 1u32, 10u32, 5i16, PatchKind.ReplaceFieldTable, "a", 0u16)
-    let ft2: PatchTarget = make_target("net/mc/S", "f", "()V", 5u32, 20u32, 5i16, PatchKind.ReplaceFieldTable, "b", 0u16)
-    let bft: PatchSetBuilder = PatchSetBuilder.new()
-    bft.add(ft1)
-    bft.add(ft2)
-    assert finish_expect_err(move bft, PatchError.Conflict)
-
-    let lz1: PatchTarget = make_target("net/mc/S", "l", "()V", 1u32, 10u32, 5i16, PatchKind.LazyFieldInit, "a", 0u16)
-    let lz2: PatchTarget = make_target("net/mc/S", "l", "()V", 10u32, 20u32, 5i16, PatchKind.LazyFieldInit, "b", 0u16)
-    let blz: PatchSetBuilder = PatchSetBuilder.new()
-    blz.add(lz1)
-    blz.add(lz2)
-    assert finish_expect_err(move blz, PatchError.Conflict)
-
-    let ic1: PatchTarget = make_target("net/mc/S", r"marrow$c", "Ljava/lang/Object;", 1u32, 10u32, 5i16, PatchKind.InjectCachedField, "a", 0u16)
-    let ic2: PatchTarget = make_target("net/mc/S", r"marrow$c", "Ljava/lang/Object;", 1u32, 10u32, 5i16, PatchKind.InjectCachedField, "b", 0u16)
-    let bic: PatchSetBuilder = PatchSetBuilder.new()
-    bic.add(ic1)
-    bic.add(ic2)
-    assert finish_expect_err(move bic, PatchError.Conflict)
-
-    let rx: PatchTarget = make_target("net/mc/S", "f", "()V", 1u32, 10u32, 5i16, PatchKind.RedirectInvoke, "c", 0u16)
-    let bmx: PatchSetBuilder = PatchSetBuilder.new()
-    bmx.add(ft1)
-    bmx.add(rx)
-    assert finish_expect_err(move bmx, PatchError.Conflict)
+test "patches that cannot clash on one target are all kept" {
+    // Same version range, different priority.
+    assert_kept_in_order([
+        PatchTarget { priority: -5i16, ..rival(.RedirectInvoke, "b", 10u32, 20u32) },
+        rival(.RedirectInvoke, "a", 10u32, 20u32),
+    ])
+    // Hooks stack, also on top of one exclusive patch.
+    assert_kept_in_order([
+        rival(.HeadHook, "a", 10u32, 20u32),
+        rival(.HeadHook, "b", 10u32, 20u32),
+        rival(.RedirectInvoke, "a", 10u32, 20u32),
+    ])
+    // Neighbouring version ranges, after a patch of another member that overlaps both.
+    assert_kept_in_order([
+        PatchTarget { member_mojang: "aaa", ..rival(.RedirectInvoke, "a", 1u32, 99u32) },
+        rival(.RedirectInvoke, "a", 10u32, 20u32),
+        rival(.RedirectInvoke, "b", 21u32, 30u32),
+    ])
 }
 
-test "builder rejects invalid fields and version ranges" {
-    let b_range: PatchSetBuilder = PatchSetBuilder.new()
-    b_range.add(make_target("net/mc/A", "m", "()V", wire.MC_26_1_2, wire.MC_1_21_1, 0i16, PatchKind.HeadHook, "h", 0u16))
-    assert finish_expect_err(move b_range, PatchError.InvalidVersionRange)
-
-    let b_owner: PatchSetBuilder = PatchSetBuilder.new()
-    b_owner.add(make_target("", "m", "()V", 1u32, 2u32, 0i16, PatchKind.HeadHook, "h", 0u16))
-    assert finish_expect_err(move b_owner, PatchError.EmptyField)
-
-    let b_member: PatchSetBuilder = PatchSetBuilder.new()
-    b_member.add(make_target("net/mc/A", "", "()V", 1u32, 2u32, 0i16, PatchKind.HeadHook, "h", 0u16))
-    assert finish_expect_err(move b_member, PatchError.EmptyField)
-
-    let b_desc: PatchSetBuilder = PatchSetBuilder.new()
-    b_desc.add(make_target("net/mc/A", "m", "", 1u32, 2u32, 0i16, PatchKind.HeadHook, "h", 0u16))
-    assert finish_expect_err(move b_desc, PatchError.EmptyField)
-
-    let b_helper: PatchSetBuilder = PatchSetBuilder.new()
-    b_helper.add(make_target("net/mc/A", "m", "()V", 1u32, 2u32, 0i16, PatchKind.HeadHook, "", 0u16))
-    assert finish_expect_err(move b_helper, PatchError.EmptyField)
-
-    let b_dot: PatchSetBuilder = PatchSetBuilder.new()
-    b_dot.add(make_target("net.mc.A", "m", "()V", 1u32, 2u32, 0i16, PatchKind.HeadHook, "h", 0u16))
-    assert finish_expect_err(move b_dot, PatchError.InvalidIdentifier)
-
-    let b_hdot: PatchSetBuilder = PatchSetBuilder.new()
-    b_hdot.add(PatchTarget {
-        owner_mojang: "net/mc/A",
-        member_mojang: "m",
-        desc_mojang: "()V",
-        mc_min: 1u32,
-        mc_max: 2u32,
-        priority: 0i16,
-        kind: PatchKind.HeadHook,
-        helper_class: "com.marrow.H",
-        helper_method: "h",
-        helper_desc: "()V",
-        flags: 0u16,
-    })
-    assert finish_expect_err(move b_hdot, PatchError.InvalidIdentifier)
-
-    let b_nul: PatchSetBuilder = PatchSetBuilder.new()
-    b_nul.add(make_target("net/mc/A", "m\0x", "()V", 1u32, 2u32, 0i16, PatchKind.HeadHook, "h", 0u16))
-    assert finish_expect_err(move b_nul, PatchError.InvalidIdentifier)
+test "the builder refuses an inverted version range" {
+    assert refusal([PatchTarget { mc_min: 21u32, ..hook("m") }]) == .Some(PatchError.InvalidVersionRange)
+    assert refusal([PatchTarget { mc_min: 20u32, ..hook("m") }]) is .None
 }
 
-test "mc_min..mc_max inclusive filtering" {
-    let b: PatchSetBuilder = PatchSetBuilder.new()
-    b.add(make_target("net/mc/A", "only121", "()V", wire.MC_1_21_1, wire.MC_1_21_1, 0i16, PatchKind.HeadHook, "h", 0u16))
-    b.add(make_target("net/mc/A", "span", "()V", wire.MC_1_21_1, wire.MC_26_1_2, 0i16, PatchKind.HeadHook, "h", 0u16))
-    let bytes: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
+test "the builder refuses any empty field, except helpers of an injected field" {
+    assert refusal([PatchTarget { owner_mojang: "", ..hook("m") }]) == .Some(PatchError.EmptyField)
+    assert refusal([hook("")]) == .Some(PatchError.EmptyField)
+    assert refusal([PatchTarget { desc_mojang: "", ..hook("m") }]) == .Some(PatchError.EmptyField)
+    assert refusal([PatchTarget { helper_class: "", ..hook("m") }]) == .Some(PatchError.EmptyField)
+    assert refusal([PatchTarget { helper_method: "", ..hook("m") }]) == .Some(PatchError.EmptyField)
+    assert refusal([PatchTarget { helper_desc: "", ..hook("m") }]) == .Some(PatchError.EmptyField)
+    assert refusal([injected_field_without_helper()]) is .None
+}
+
+test "the builder refuses NUL in any field and dots in class names" {
+    assert refusal([PatchTarget { owner_mojang: "net/mc\0", ..hook("m") }]) == .Some(PatchError.InvalidIdentifier)
+    assert refusal([hook("m\0x")]) == .Some(PatchError.InvalidIdentifier)
+    assert refusal([PatchTarget { desc_mojang: "()V\0", ..hook("m") }]) == .Some(PatchError.InvalidIdentifier)
+    assert refusal([PatchTarget { helper_class: "com/x\0", ..hook("m") }]) == .Some(PatchError.InvalidIdentifier)
+    assert refusal([PatchTarget { helper_method: "\0", ..hook("m") }]) == .Some(PatchError.InvalidIdentifier)
+    assert refusal([PatchTarget { helper_desc: "()V\0", ..hook("m") }]) == .Some(PatchError.InvalidIdentifier)
+    assert refusal([PatchTarget { owner_mojang: "net.mc.A", ..hook("m") }]) == .Some(PatchError.InvalidIdentifier)
+    assert refusal([PatchTarget { helper_class: "com.x.H", ..hook("m") }]) == .Some(PatchError.InvalidIdentifier)
+}
+
+test "version matching includes both ends of the range" {
+    let bytes: Vec<u8> = table([hook("m")])
     let raw: [u8] = bytes.view_of()
-
-    // Entry 0: only121
-    assert !mcpt_matches_mc(raw, 0u32, wire.MC_1_21_1 - 1u32)
-    assert mcpt_matches_mc(raw, 0u32, wire.MC_1_21_1)
-    assert !mcpt_matches_mc(raw, 0u32, wire.MC_1_21_1 + 1u32)
-    assert !mcpt_matches_mc(raw, 0u32, wire.MC_1_7_10)
-    assert !mcpt_matches_mc(raw, 0u32, wire.MC_26_1_2)
-
-    // Entry 1: span [12101, 260102]
-    assert !mcpt_matches_mc(raw, 1u32, wire.MC_1_21_1 - 1u32)
-    assert mcpt_matches_mc(raw, 1u32, wire.MC_1_21_1)
-    assert mcpt_matches_mc(raw, 1u32, 200000u32)
-    assert mcpt_matches_mc(raw, 1u32, wire.MC_26_1_2)
-    assert !mcpt_matches_mc(raw, 1u32, wire.MC_26_1_2 + 1u32)
-
-    // Out-of-bounds index.
-    assert !mcpt_matches_mc(raw, 2u32, wire.MC_1_21_1)
+    assert !mcpt_matches_mc(raw, 0u32, 9u32)
+    assert mcpt_matches_mc(raw, 0u32, 10u32)
+    assert mcpt_matches_mc(raw, 0u32, 20u32)
+    assert !mcpt_matches_mc(raw, 0u32, 21u32)
+    assert !mcpt_matches_mc(raw, 1u32, 10u32)
 }
 
-test "tamper, truncation, trailing bytes, and structural corruption rejection" {
-    let b: PatchSetBuilder = PatchSetBuilder.new()
-    b.add(make_target("net/mc/A", "a", "()V", wire.MC_1_21_1, wire.MC_26_1_2, 0i16, PatchKind.HeadHook, "ha", 0u16))
-    b.add(make_target("net/mc/B", "b", "()V", wire.MC_1_21_1, wire.MC_26_1_2, 0i16, PatchKind.HeadHook, "hb", 0u16))
-    let good: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    let good_raw: [u8] = good.view_of()
-    assert mcpt_verify(good_raw)
-
-    // Every truncation prefix is rejected.
-    let cut: u64 = 0u64
-    while cut < good_raw.len() {
-        assert !mcpt_verify(good_raw[0u64..cut])
-        assert mcpt_count(good_raw[0u64..cut]) == 0u32
-        cut += 1u64
+test "side flags select client, server, both or neither" {
+    let both: PatchTarget = hook("a_both")
+    let client: PatchTarget = PatchTarget { flags: PATCH_FLAG_CLIENT_ONLY, ..hook("b_client") }
+    let neither: PatchTarget = PatchTarget { flags: PATCH_FLAG_GATED_BOTH_SIDES, ..hook("c_neither") }
+    let server: PatchTarget = PatchTarget { flags: PATCH_FLAG_SERVER_ONLY | PATCH_FLAG_OPTIONAL, ..hook("d_server") }
+    let bytes: Vec<u8> = table([both, client, neither, server])
+    let raw: [u8] = bytes.view_of()
+    let on_client: [bool; 5] = [true, true, false, false, false]
+    let on_server: [bool; 5] = [true, false, false, true, false]
+    for i in 0u64..5u64 {
+        assert mcpt_matches_side(raw, i.to_u32(), false) == on_client[i]
+        assert mcpt_matches_side(raw, i.to_u32(), true) == on_server[i]
     }
-
-    // Trailing byte is rejected.
-    let extra: Vec<u8> = good.clone()
-    extra.push(0u8)
-    assert !mcpt_verify(extra.view_of())
-    assert mcpt_count(extra.view_of()) == 0u32
-
-    // Every single bit-flip (flipping 1 bit at every byte offset) is rejected.
-    let flipped: Vec<u8> = good.clone()
-    let pos: u64 = 0u64
-    while pos < flipped.len() {
-        flipped[pos] = flipped[pos] ^ 0x01u8
-        assert !mcpt_verify(flipped.view_of())
-        flipped[pos] = flipped[pos] ^ 0x01u8
-        pos += 1u64
-    }
-
-    // Bad version with resealed CRC.
-    let bad_ver: Vec<u8> = good.clone()
-    wire.put_u32_le(mut bad_ver.view_of_mut(), 4u64, 2u32)
-    let bad_ver2: Vec<u8> = reseal_crc(move bad_ver)
-    assert !mcpt_verify(bad_ver2.view_of())
-
-    // Non-zero header flags with resealed CRC.
-    let bad_flags: Vec<u8> = good.clone()
-    wire.put_u32_le(mut bad_flags.view_of_mut(), MCPT_FLAGS_OFF, 1u32)
-    let bad_flags2: Vec<u8> = reseal_crc(move bad_flags)
-    assert !mcpt_verify(bad_flags2.view_of())
-
-    // Non-zero entry reserved byte with resealed CRC.
-    let bad_res: Vec<u8> = good.clone()
-    bad_res[MCPT_HEADER_BYTES + 61u64] = 1u8
-    let bad_res2: Vec<u8> = reseal_crc(move bad_res)
-    assert !mcpt_verify(bad_res2.view_of())
-    assert mcpt_read_entry(bad_res2.view_of(), 0u32) is .None
-
-    // Out-of-range PatchKind tag with resealed CRC.
-    let bad_kind: Vec<u8> = good.clone()
-    bad_kind[MCPT_HEADER_BYTES + 60u64] = MCPT_KIND_COUNT
-    let bad_kind2: Vec<u8> = reseal_crc(move bad_kind)
-    assert !mcpt_verify(bad_kind2.view_of())
-    assert mcpt_read_entry(bad_kind2.view_of(), 0u32) is .None
-
-    // Inverted mc_min > mc_max with resealed CRC.
-    let bad_rng: Vec<u8> = good.clone()
-    wire.put_u32_le(mut bad_rng.view_of_mut(), MCPT_HEADER_BYTES + 48u64, 500u32)
-    wire.put_u32_le(mut bad_rng.view_of_mut(), MCPT_HEADER_BYTES + 52u64, 100u32)
-    let bad_rng2: Vec<u8> = reseal_crc(move bad_rng)
-    assert !mcpt_verify(bad_rng2.view_of())
-    assert !mcpt_matches_mc(bad_rng2.view_of(), 0u32, 200u32)
-
-    // Unsorted entries (swap entry 0 and entry 1) with resealed CRC.
-    let swapped: Vec<u8> = good.clone()
-    let k: u64 = 0u64
-    while k < MCPT_ENTRY_BYTES {
-        let a: u8 = swapped[MCPT_HEADER_BYTES + k]
-        let c: u8 = swapped[MCPT_HEADER_BYTES + MCPT_ENTRY_BYTES + k]
-        swapped[MCPT_HEADER_BYTES + k] = c
-        swapped[MCPT_HEADER_BYTES + MCPT_ENTRY_BYTES + k] = a
-        k += 1u64
-    }
-    let swapped2: Vec<u8> = reseal_crc(move swapped)
-    assert !mcpt_verify(swapped2.view_of())
-
-    // Duplicate entry (copy entry 0 over entry 1) with resealed CRC.
-    let duped: Vec<u8> = good.clone()
-    k = 0u64
-    while k < MCPT_ENTRY_BYTES {
-        duped[MCPT_HEADER_BYTES + MCPT_ENTRY_BYTES + k] = duped[MCPT_HEADER_BYTES + k]
-        k += 1u64
-    }
-    let duped2: Vec<u8> = reseal_crc(move duped)
-    assert !mcpt_verify(duped2.view_of())
-
-    // Non-empty pool when count == 0 with resealed CRC.
-    let ghost: Vec<u8> = Vec.filled<u8>(MCPT_HEADER_BYTES + 4u64, 0x41u8)
-    wire.put_u32_le(mut ghost.view_of_mut(), 0u64, MCPT_MAGIC)
-    wire.put_u32_le(mut ghost.view_of_mut(), 4u64, MCPT_VERSION)
-    wire.put_u32_le(mut ghost.view_of_mut(), 8u64, 0u32)
-    wire.put_u32_le(mut ghost.view_of_mut(), 12u64, 4u32)
-    wire.put_u32_le(mut ghost.view_of_mut(), MCPT_FLAGS_OFF, 0u32)
-    let ghost2: Vec<u8> = reseal_crc(move ghost)
-    assert !mcpt_verify(ghost2.view_of())
-
-    // Overflowing count header (u32::MAX) must be rejected cleanly without trapping.
-    let ovf: Vec<u8> = Vec.filled<u8>(MCPT_HEADER_BYTES, 0u8)
-    wire.put_u32_le(mut ovf.view_of_mut(), 0u64, MCPT_MAGIC)
-    wire.put_u32_le(mut ovf.view_of_mut(), 4u64, MCPT_VERSION)
-    wire.put_u32_le(mut ovf.view_of_mut(), 8u64, 0xFFFF_FFFFu32)
-    assert !mcpt_verify(ovf.view_of())
-    assert mcpt_count(ovf.view_of()) == 0u32
-
-    // Invalid UTF-8 byte in pool with resealed CRC.
-    let bad_utf8: Vec<u8> = good.clone()
-    let last_idx: u64 = bad_utf8.len() - 1u64
-    bad_utf8[last_idx] = 0xFFu8
-    let bad_utf8_2: Vec<u8> = reseal_crc(move bad_utf8)
-    assert !mcpt_verify(bad_utf8_2.view_of())
-    assert mcpt_pool_slice(bad_utf8_2.view_of()) is .None
-
-    // Forged conflicting exclusive entries at equal priority with resealed CRC.
-    let bc: PatchSetBuilder = PatchSetBuilder.new()
-    bc.add(make_target("net/mc/C", "f", "()V", wire.MC_1_21_1, wire.MC_26_1_2, 1i16, PatchKind.RedirectInvoke, "ha", 0u16))
-    bc.add(make_target("net/mc/C", "f", "()V", wire.MC_1_21_1, wire.MC_26_1_2, 2i16, PatchKind.RedirectInvoke, "hb", 0u16))
-    let forged: Vec<u8> = bc.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    // Lower entry 1's priority from 2 to 1 to forge a conflict.
-    wire.put_u16_le(mut forged.view_of_mut(), MCPT_HEADER_BYTES + MCPT_ENTRY_BYTES + 56u64, 1i16.to_u16())
-    let forged2: Vec<u8> = reseal_crc(move forged)
-    assert !mcpt_verify(forged2.view_of())
-
-    // Out-of-bounds span (including u32::MAX overflow attempt) with resealed CRC.
-    let oob: Vec<u8> = good.clone()
-    wire.put_u32_le(mut oob.view_of_mut(), MCPT_HEADER_BYTES, 0xFFFF_FFFFu32)
-    wire.put_u32_le(mut oob.view_of_mut(), MCPT_HEADER_BYTES + 4u64, 1u32)
-    let oob2: Vec<u8> = reseal_crc(move oob)
-    assert !mcpt_verify(oob2.view_of())
-    assert mcpt_read_entry(oob2.view_of(), 0u32) is .None
-
-    // Non-canonical empty span (off != 0, len == 0) on InjectCachedField with resealed CRC.
-    let bi: PatchSetBuilder = PatchSetBuilder.new()
-    bi.add(PatchTarget {
-        owner_mojang: "net/mc/I",
-        member_mojang: r"marrow$f",
-        desc_mojang: "Ljava/lang/Object;",
-        mc_min: 1u32,
-        mc_max: 2u32,
-        priority: 0i16,
-        kind: PatchKind.InjectCachedField,
-        helper_class: "",
-        helper_method: "",
-        helper_desc: "",
-        flags: 0u16,
-    })
-    let inj: Vec<u8> = bi.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    wire.put_u32_le(mut inj.view_of_mut(), MCPT_HEADER_BYTES + 24u64, 1u32)
-    wire.put_u32_le(mut inj.view_of_mut(), MCPT_HEADER_BYTES + 28u64, 0u32)
-    let inj2: Vec<u8> = reseal_crc(move inj)
-    assert !mcpt_verify(inj2.view_of())
-    assert mcpt_read_entry(inj2.view_of(), 0u32) is .None
-
-    // Mid-UTF-8-codepoint span slice with resealed CRC (pool stays valid UTF-8, slice does not).
-    let bu: PatchSetBuilder = PatchSetBuilder.new()
-    bu.add(make_target("net/mc/Aé", "m", "()V", 1u32, 2u32, 0i16, PatchKind.HeadHook, "h", 0u16))
-    let ubuf: Vec<u8> = bu.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    let orig_len: u32 = wire.get_u32_le(ubuf.view_of(), MCPT_HEADER_BYTES + 4u64)
-    wire.put_u32_le(mut ubuf.view_of_mut(), MCPT_HEADER_BYTES + 4u64, orig_len - 1u32)
-    let ubuf2: Vec<u8> = reseal_crc(move ubuf)
-    assert mcpt_pool_slice(ubuf2.view_of()) is .Some(_)
-    assert !mcpt_verify(ubuf2.view_of())
-    let ue: PatchEntry = match mcpt_read_entry(ubuf2.view_of(), 0u32) { .Some(v) => v, .None => { assert false; return } }
-    assert mcpt_span_bytes(ubuf2.view_of(), ue.owner) is .None
-
-    // Empty helper_method forged onto HeadHook with resealed CRC.
-    let eh: Vec<u8> = good.clone()
-    wire.put_u32_le(mut eh.view_of_mut(), MCPT_HEADER_BYTES + 32u64, 0u32)
-    wire.put_u32_le(mut eh.view_of_mut(), MCPT_HEADER_BYTES + 36u64, 0u32)
-    let eh2: Vec<u8> = reseal_crc(move eh)
-    assert !mcpt_verify(eh2.view_of())
-
-    // Dot forged inside owner_mojang in pool (replacing '/' with '.') with resealed CRC.
-    let dot_buf: Vec<u8> = good.clone()
-    let pool_start: u64 = MCPT_HEADER_BYTES + 2u64 * MCPT_ENTRY_BYTES
-    dot_buf[pool_start + 3u64] = 0x2Eu8
-    let dot_buf2: Vec<u8> = reseal_crc(move dot_buf)
-    assert !mcpt_verify(dot_buf2.view_of())
 }
 
-test "vessel_aot_patch_set builds, verifies, and covers all seven groups with Mojang names" {
-    let targets: Vec<PatchTarget> = vessel_aot_patch_set()
-    assert targets.len() == 34u64
+test "every truncation, trailing byte and flipped bit is rejected" {
+    let good: Vec<u8> = table([hook("a"), hook("b")])
+    for cut in 0u64..good.len() {
+        assert !mcpt_verify(good.view_of()[0u64..cut])
+        assert mcpt_count(good.view_of()[0u64..cut]) == 0u32
+    }
+    for bit in 0u64..good.len() * 8u64 {
+        let mask: u8 = (1u64 << (bit % 8u64)).to_u8()
+        good[bit / 8u64] = good[bit / 8u64] ^ mask
+        assert !mcpt_verify(good.view_of())
+        good[bit / 8u64] = good[bit / 8u64] ^ mask
+    }
+    assert mcpt_verify(good.view_of())
+    good.push(0u8)
+    assert !mcpt_verify(good.view_of())
+    assert mcpt_count(good.view_of()) == 0u32
+}
 
-    let b: PatchSetBuilder = PatchSetBuilder.new()
-    b.add_all(targets.view_of())
-    let bytes: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
+test "a resealed header with a wrong magic, version, flag or count is rejected" {
+    let good: Vec<u8> = table([hook("a"), hook("b")])
+    let raw: [u8] = good.view_of()
+    assert mcpt_count(forged_u32(raw, 0u64, 0x5450_434Du32).view_of()) == 0u32
+    assert mcpt_count(forged_u32(raw, 4u64, 2u32).view_of()) == 0u32
+    assert mcpt_count(forged_u32(raw, 16u64, 1u32).view_of()) == 0u32
+    assert mcpt_count(forged_u32(raw, 8u64, 1u32).view_of()) == 0u32
+    assert mcpt_count(forged_u32(raw, 8u64, 3u32).view_of()) == 0u32
+    assert mcpt_count(forged_u32(raw, 8u64, 0xFFFF_FFFFu32).view_of()) == 0u32
+
+    let pool_without_entries: Vec<u8> = raw[0u64..24u64].to_vec()
+    pool_without_entries.push(0x41u8)
+    wire.put_u32_le(mut pool_without_entries.view_of_mut(), 12u64, 1u32)
+    assert !mcpt_verify(forged_u32(pool_without_entries.view_of(), 8u64, 0u32).view_of())
+}
+
+test "a resealed entry with a bad kind, version range or reserved byte is rejected" {
+    let good: Vec<u8> = table([hook("m")])
+    let raw: [u8] = good.view_of()
+    let bad_entries: [Vec<u8>; 5] = [
+        forged(raw, 24u64 + 60u64, [8u8]),
+        forged(raw, 24u64 + 61u64, [1u8]),
+        forged(raw, 24u64 + 62u64, [1u8]),
+        forged(raw, 24u64 + 63u64, [1u8]),
+        forged_u32(raw, 24u64 + 48u64, 21u32),
+    ]
+    for i in 0u64..5u64 {
+        let bad: [u8] = bad_entries[i].view_of()
+        std.r#test.assert_msg(!mcpt_verify(bad), "bad entry ${i} verified")
+        std.r#test.assert_msg(mcpt_read_entry(bad, 0u32) is .None, "bad entry ${i} was read")
+        assert !mcpt_matches_mc(bad, 0u32, 15u32)
+    }
+}
+
+test "a resealed span may reach the end of the pool but not pass it" {
+    let good: Vec<u8> = table([hook("m")])
+    let raw: [u8] = good.view_of()
+    let pool_len: u32 = (raw.len() - POOL_START_ONE_ENTRY).to_u32()
+    for field in 0u64..6u64 {
+        let at: u64 = 24u64 + field * 8u64
+        let to_the_end: u32 = pool_len - wire.get_u32_le(raw, at)
+        std.r#test.assert_msg(
+            mcpt_read_entry(forged_u32(raw, at + 4u64, to_the_end).view_of(), 0u32) is .Some(_),
+            "field ${field}: a span ending at the pool end was refused",
+        )
+        let past_the_end: Vec<u8> = forged_u32(raw, at + 4u64, to_the_end + 1u32)
+        let wrapping: Vec<u8> = forged_span(raw, at, 0xFFFF_FFFFu32, 1u32)
+        let off_but_no_len: Vec<u8> = forged_span(raw, at, 1u32, 0u32)
+        std.r#test.assert_msg(mcpt_read_entry(past_the_end.view_of(), 0u32) is .None, "field ${field}: read past the pool")
+        std.r#test.assert_msg(mcpt_read_entry(wrapping.view_of(), 0u32) is .None, "field ${field}: span offset wrapped")
+        std.r#test.assert_msg(mcpt_read_entry(off_but_no_len.view_of(), 0u32) is .None, "field ${field}: empty span has an offset")
+        assert !mcpt_verify(past_the_end.view_of())
+    }
+    assert mcpt_span_bytes(raw, PatchSpan { off: 0u32, len: pool_len }) is .Some(_)
+    assert mcpt_span_bytes(raw, PatchSpan { off: 0u32, len: pool_len + 1u32 }) is .None
+}
+
+test "the verifier refuses resealed empty fields, except helpers of an injected field" {
+    let hook_table: Vec<u8> = table([hook("m")])
+    let injected: PatchTarget = PatchTarget { kind: PatchKind.InjectCachedField, ..hook("m") }
+    let injected_table: Vec<u8> = table([injected])
+    for field in 0u64..6u64 {
+        let at: u64 = 24u64 + field * 8u64
+        std.r#test.assert_msg(
+            !mcpt_verify(forged_span(hook_table.view_of(), at, 0u32, 0u32).view_of()),
+            "hook verified with field ${field} empty",
+        )
+        std.r#test.assert_msg(
+            mcpt_verify(forged_span(injected_table.view_of(), at, 0u32, 0u32).view_of()) == (field >= 3u64),
+            "injected field: wrong verdict with field ${field} empty",
+        )
+    }
+}
+
+test "the verifier refuses resealed NUL, dotted class names and broken UTF-8" {
+    let good: Vec<u8> = table([hook("m")])
+    let raw: [u8] = good.view_of()
+    for field in 0u64..6u64 {
+        let first_byte: u64 = POOL_START_ONE_ENTRY + wire.get_u32_le(raw, 24u64 + field * 8u64).to_u64()
+        std.r#test.assert_msg(!mcpt_verify(forged(raw, first_byte, [0u8]).view_of()), "NUL verified in field ${field}")
+        let is_class_name: bool = field == 0u64 || field == 3u64
+        std.r#test.assert_msg(
+            mcpt_verify(forged(raw, first_byte, ['.']).view_of()) == !is_class_name,
+            "wrong verdict for a dot in field ${field}",
+        )
+    }
+
+    let broken_pool: Vec<u8> = forged(raw, raw.len() - 1u64, [0xFFu8])
+    assert mcpt_pool_slice(raw) is .Some(_)
+    assert mcpt_pool_slice(broken_pool.view_of()) is .None
+    // The last string is `(I)V`; cutting it to `(I)` leaves the broken byte outside every span.
+    let helper_desc_len_at: u64 = 24u64 + 44u64
+    assert mcpt_verify(forged_u32(raw, helper_desc_len_at, 3u32).view_of())
+    assert !mcpt_verify(forged_u32(broken_pool.view_of(), helper_desc_len_at, 3u32).view_of())
+
+    let accented: Vec<u8> = table([PatchTarget { owner_mojang: "net/mc/\u{00E9}", ..hook("m") }])
+    let split_character: Vec<u8> = forged_u32(accented.view_of(), 24u64 + 4u64, 8u32)
+    let .Some(entry) = mcpt_read_entry(split_character.view_of(), 0u32) else { assert false; return }
+    assert mcpt_span_bytes(split_character.view_of(), entry.owner) is .None
+    assert !mcpt_verify(split_character.view_of())
+}
+
+test "the verifier refuses resealed entries that are unsorted, repeated or in conflict" {
+    let good: Vec<u8> = table([hook("a"), hook("b")])
+    let raw: [u8] = good.view_of()
+    let first: [u8] = raw[24u64..88u64]
+    let second: [u8] = raw[88u64..152u64]
+    assert !mcpt_verify(forged(raw, 88u64, first).view_of())
+    assert !mcpt_verify(forged(forged(raw, 24u64, second).view_of(), 88u64, first).view_of())
+
+    // Only the first and third entries overlap once the third one moves back to 15..=45.
+    let disjoint: Vec<u8> = table([
+        rival(.RedirectInvoke, "a", 10u32, 20u32),
+        rival(.RedirectInvoke, "b", 50u32, 60u32),
+        rival(.RedirectInvoke, "c", 40u32, 45u32),
+    ])
+    assert mcpt_verify(disjoint.view_of())
+    assert !mcpt_verify(forged_u32(disjoint.view_of(), 24u64 + 2u64 * 64u64 + 48u64, 15u32).view_of())
+}
+
+test "the built-in table is the exact blob VESSEL_MCPT_B64 embeds in PatcherV2Test.java" {
+    let bytes: Vec<u8> = table(vessel_aot_patch_set().view_of())
     let raw: [u8] = bytes.view_of()
     assert mcpt_verify(raw)
     assert mcpt_count(raw) == 34u32
-
-    let seen_state_121: bool = false
-    let seen_state_26: bool = false
-    let seen_quad_121: bool = false
-    let seen_quad_26: bool = false
-    let seen_shape_create: bool = false
-    let seen_shape_opt: bool = false
-    let seen_model_apply_121: bool = false
-    let seen_model_apply_26: bool = false
-    let seen_dfu_121: bool = false
-    let seen_dfu_opt: bool = false
-    let seen_dfu_26: bool = false
-    let seen_entity: bool = false
-    let seen_block_entity: bool = false
-    let seen_entity_get: bool = false
-    let seen_block_entity_get: bool = false
-    let seen_terrain_121: bool = false
-    let seen_terrain_26: bool = false
-    let seen_lightmap_121: bool = false
-    let seen_lightmap_26: bool = false
-    let seen_entity_should_render: bool = false
-    let seen_section_schedule: bool = false
-    let seen_buffer_end_batch: bool = false
-    let seen_hud_head_26: bool = false
-    let seen_hud_tail_26: bool = false
-    let seen_light_check: bool = false
-    let seen_hopper_push: bool = false
-    let seen_recipe_get: bool = false
-    let seen_goal_tick: bool = false
-    let seen_entity_section_tick: bool = false
-    let seen_light_run_updates: bool = false
-    let seen_be_render_121: bool = false
-    let seen_be_extract_26: bool = false
-    let seen_hud_head_121: bool = false
-    let seen_hud_tail_121: bool = false
-    let match_17: u32 = 0u32
-    let match_121: u32 = 0u32
-    let match_26: u32 = 0u32
-
-    let prefix: [u8] = "net/minecraft/"
-    let i: u32 = 0u32
-    while i < 34u32 {
-        let t: PatchTarget = match mcpt_decode_target(raw, i) { .Some(v) => v, .None => { assert false; return } }
-        let ob: [u8] = t.owner_mojang
-        // Zero inline obfuscated names: every target lives under net/minecraft/.
-        assert ob.len() > prefix.len()
-        assert std.bytes.eq(ob[0u64..prefix.len()], prefix)
-        assert t.mc_min <= t.mc_max
-
-        if mcpt_matches_mc(raw, i, wire.MC_1_7_10) {
-            match_17 += 1u32
-        }
-        if mcpt_matches_mc(raw, i, wire.MC_1_21_1) {
-            match_121 += 1u32
-        }
-        if mcpt_matches_mc(raw, i, wire.MC_26_1_2) {
-            match_26 += 1u32
-        }
-
-        if t.member_mojang == "populateNeighbours"
-            && t.kind == PatchKind.ReplaceFieldTable
-            && t.flags == (PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_state_121 = true
-        } else if t.member_mojang == "initializeNeighbors"
-            && t.kind == PatchKind.ReplaceFieldTable
-            && t.flags == (PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS | PATCH_FLAG_OPTIONAL)
-        {
-            seen_state_26 = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/block/model/FaceBakery" && t.kind == PatchKind.DeduplicateReturn {
-            seen_quad_121 = true
-        } else if t.owner_mojang == "net/minecraft/client/resources/model/cuboid/FaceBakery" && t.kind == PatchKind.DeduplicateReturn {
-            seen_quad_26 = true
-        } else if t.owner_mojang == "net/minecraft/world/phys/shapes/Shapes" && t.member_mojang == "create" {
-            seen_shape_create = true
-        } else if t.owner_mojang == "net/minecraft/world/phys/shapes/VoxelShape" && t.member_mojang == "optimize" {
-            seen_shape_opt = true
-        } else if t.owner_mojang == "net/minecraft/client/resources/model/ModelManager"
-            && t.member_mojang == "apply"
-            && t.desc_mojang == r"(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;Lnet/minecraft/util/profiling/ProfilerFiller;)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_1_21_1
-            && t.kind == PatchKind.TailHook
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "endReload"
-            && t.helper_desc == "()V"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_RELOAD_SCOPED)
-        {
-            seen_model_apply_121 = true
-        } else if t.owner_mojang == "net/minecraft/client/resources/model/ModelManager"
-            && t.member_mojang == "apply"
-            && t.desc_mojang == r"(Lnet/minecraft/client/resources/model/ModelManager$ReloadState;)V"
-            && t.mc_min == wire.MC_26_1_2
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.TailHook
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "endReload"
-            && t.helper_desc == "()V"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_RELOAD_SCOPED)
-        {
-            seen_model_apply_26 = true
-        } else if t.owner_mojang == "net/minecraft/util/datafix/DataFixers"
-            && t.member_mojang == "createFixerUpper"
-            && t.desc_mojang == r"()Lcom/mojang/datafixers/DataFixerBuilder$Result;"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_1_21_1
-            && t.kind == PatchKind.LazyFieldInit
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "lazyDataFixer"
-            && t.helper_desc == "()Ljava/lang/Object;"
-            && t.flags == PATCH_FLAG_STATIC_TARGET
-        {
-            seen_dfu_121 = true
-        } else if t.owner_mojang == "net/minecraft/util/datafix/DataFixers"
-            && t.member_mojang == "optimize"
-            && t.desc_mojang == "(Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.RedirectInvoke
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "deferDataFixerOptimize"
-            && t.helper_desc == "(Ljava/util/Set;)Ljava/util/concurrent/CompletableFuture;"
-            && t.flags == (PATCH_FLAG_STATIC_TARGET | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_dfu_opt = true
-        } else if t.owner_mojang == "net/minecraft/util/datafix/DataFixers" && t.member_mojang == "DATA_FIXER" && t.kind == PatchKind.LazyFieldInit {
-            seen_dfu_26 = true
-        } else if t.owner_mojang == "net/minecraft/world/entity/EntityType" && t.kind == PatchKind.InjectCachedField {
-            seen_entity = true
-        } else if t.owner_mojang == "net/minecraft/world/level/block/entity/BlockEntityType" && t.kind == PatchKind.InjectCachedField {
-            seen_block_entity = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/LevelRenderer"
-            && t.member_mojang == "renderSectionLayer"
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/MarrowBridge"
-            && t.helper_method == "onTerrainDraw"
-        {
-            seen_terrain_121 = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/chunk/ChunkSectionsToRender"
-            && t.member_mojang == "renderGroup"
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/MarrowBridge"
-            && t.helper_method == "onTerrainDraw"
-        {
-            seen_terrain_26 = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/entity/EntityRenderDispatcher"
-            && t.member_mojang == "getRenderer"
-            && t.desc_mojang == "(Lnet/minecraft/world/entity/Entity;)Lnet/minecraft/client/renderer/entity/EntityRenderer;"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.ReplaceFieldTable
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "getEntityRendererCached"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_entity_get = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher"
-            && t.member_mojang == "getRenderer"
-            && t.desc_mojang == "(Lnet/minecraft/world/level/block/entity/BlockEntity;)Lnet/minecraft/client/renderer/blockentity/BlockEntityRenderer;"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.ReplaceFieldTable
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "getBlockEntityRendererCached"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_block_entity_get = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/LightTexture"
-            && t.member_mojang == "updateLightTexture"
-            && t.desc_mojang == "(F)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_1_21_1
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "shouldSkipLightmapUpdate"
-            && t.helper_desc == "(F)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_lightmap_121 = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/Lightmap"
-            && t.member_mojang == "render"
-            && t.desc_mojang == "(Lnet/minecraft/client/renderer/state/LightmapRenderState;)V"
-            && t.mc_min == wire.MC_26_1_2
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "shouldSkipLightmapRender"
-            && t.helper_desc == "(Ljava/lang/Object;)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_lightmap_26 = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/entity/EntityRenderDispatcher"
-            && t.member_mojang == "shouldRender"
-            && t.desc_mojang == "(Lnet/minecraft/world/entity/Entity;Lnet/minecraft/client/renderer/culling/Frustum;DDD)Z"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "shouldSkipEntityRender"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;DDD)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_entity_should_render = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/chunk/SectionRenderDispatcher"
-            && t.member_mojang == "schedule"
-            && t.desc_mojang == r"(Lnet/minecraft/client/renderer/chunk/SectionRenderDispatcher$RenderSection$CompileTask;)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "vetoSectionCompile"
-            && t.helper_desc == "(Ljava/lang/Object;)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_section_schedule = true
-        } else if t.owner_mojang == r"net/minecraft/client/renderer/MultiBufferSource$BufferSource"
-            && t.member_mojang == "endBatch"
-            && t.desc_mojang == "()V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.TailHook
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onBufferSourceEndBatch"
-            && t.helper_desc == "(Ljava/lang/Object;)V"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS)
-        {
-            seen_buffer_end_batch = true
-        } else if t.owner_mojang == "net/minecraft/client/gui/render/GuiRenderer"
-            && t.member_mojang == "render"
-            && t.desc_mojang == "(Lcom/mojang/blaze3d/buffers/GpuBufferSlice;)V"
-            && t.mc_min == wire.MC_26_1_2
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onHudRenderHead"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_hud_head_26 = true
-        } else if t.owner_mojang == "net/minecraft/client/gui/render/GuiRenderer"
-            && t.member_mojang == "render"
-            && t.desc_mojang == "(Lcom/mojang/blaze3d/buffers/GpuBufferSlice;)V"
-            && t.mc_min == wire.MC_26_1_2
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.TailHook
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onHudRenderTail"
-            && t.helper_desc == "(Ljava/lang/Object;)V"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS)
-        {
-            seen_hud_tail_26 = true
-        } else if t.owner_mojang == "net/minecraft/world/level/lighting/LevelLightEngine"
-            && t.member_mojang == "checkBlock"
-            && t.desc_mojang == "(Lnet/minecraft/core/BlockPos;)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadHook
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onCheckLightBlock"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;)V"
-            && t.flags == (PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_light_check = true
-        } else if t.owner_mojang == "net/minecraft/world/level/block/entity/HopperBlockEntity"
-            && t.member_mojang == "pushItemsTick"
-            && t.desc_mojang == "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/block/entity/HopperBlockEntity;)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onHopperPushTick"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Z"
-            && t.flags == (PATCH_FLAG_STATIC_TARGET | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_hopper_push = true
-        } else if t.owner_mojang == "net/minecraft/world/item/crafting/RecipeManager"
-            && t.member_mojang == "getRecipeFor"
-            && t.desc_mojang == "(Lnet/minecraft/world/item/crafting/RecipeType;Lnet/minecraft/world/item/crafting/RecipeInput;Lnet/minecraft/world/level/Level;)Ljava/util/Optional;"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.ReplaceFieldTable
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onGetRecipeFor"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"
-            && t.flags == (PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_recipe_get = true
-        } else if t.owner_mojang == "net/minecraft/world/entity/ai/goal/GoalSelector"
-            && t.member_mojang == "tick"
-            && t.desc_mojang == "()V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onGoalSelectorTick"
-            && t.helper_desc == "(Ljava/lang/Object;)Z"
-            && t.flags == PATCH_FLAG_PASS_THIS
-        {
-            seen_goal_tick = true
-        } else if t.owner_mojang == "net/minecraft/world/level/entity/PersistentEntitySectionManager"
-            && t.member_mojang == "tick"
-            && t.desc_mojang == "()V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onEntitySectionTick"
-            && t.helper_desc == "(Ljava/lang/Object;)Z"
-            && t.flags == PATCH_FLAG_PASS_THIS
-        {
-            seen_entity_section_tick = true
-        } else if t.owner_mojang == "net/minecraft/world/level/lighting/LevelLightEngine"
-            && t.member_mojang == "runLightUpdates"
-            && t.desc_mojang == "()I"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "runLightUpdates"
-            && t.helper_desc == "(Ljava/lang/Object;)I"
-            && t.flags == (PATCH_FLAG_PASS_THIS | PATCH_FLAG_RETURN_NON_NEGATIVE_INT)
-        {
-            seen_light_run_updates = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher"
-            && t.member_mojang == "render"
-            && t.desc_mojang == "(Lnet/minecraft/world/level/block/entity/BlockEntity;FLcom/mojang/blaze3d/vertex/PoseStack;Lnet/minecraft/client/renderer/MultiBufferSource;)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_1_21_1
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "shouldSkipBlockEntityRender"
-            && t.helper_desc == "(Ljava/lang/Object;)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_be_render_121 = true
-        } else if t.owner_mojang == "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher"
-            && t.member_mojang == "tryExtractRenderState"
-            && t.desc_mojang == r"(Lnet/minecraft/world/level/block/entity/BlockEntity;FLnet/minecraft/client/renderer/feature/ModelFeatureRenderer$CrumblingOverlay;)Lnet/minecraft/client/renderer/blockentity/state/BlockEntityRenderState;"
-            && t.mc_min == wire.MC_26_1_2
-            && t.mc_max == wire.MC_26_1_2
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "shouldSkipBlockEntityRender"
-            && t.helper_desc == "(Ljava/lang/Object;)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_be_extract_26 = true
-        } else if t.owner_mojang == "net/minecraft/client/gui/Gui"
-            && t.member_mojang == "render"
-            && t.desc_mojang == "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_1_21_1
-            && t.kind == PatchKind.HeadVeto
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onHudRenderHead"
-            && t.helper_desc == "(Ljava/lang/Object;Ljava/lang/Object;)Z"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS | PATCH_FLAG_PASS_ARGS)
-        {
-            seen_hud_head_121 = true
-        } else if t.owner_mojang == "net/minecraft/client/gui/Gui"
-            && t.member_mojang == "render"
-            && t.desc_mojang == "(Lnet/minecraft/client/gui/GuiGraphics;Lnet/minecraft/client/DeltaTracker;)V"
-            && t.mc_min == wire.MC_1_21_1
-            && t.mc_max == wire.MC_1_21_1
-            && t.kind == PatchKind.TailHook
-            && t.helper_class == "com/marrow/bridge/VesselRuntime"
-            && t.helper_method == "onHudRenderTail"
-            && t.helper_desc == "(Ljava/lang/Object;)V"
-            && t.flags == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_PASS_THIS)
-        {
-            seen_hud_tail_121 = true
-        }
-        i += 1u32
-    }
-
-    assert seen_state_121
-    assert seen_state_26
-    assert seen_quad_121
-    assert seen_quad_26
-    assert seen_shape_create
-    assert seen_shape_opt
-    assert seen_model_apply_121
-    assert seen_model_apply_26
-    assert seen_dfu_121
-    assert seen_dfu_opt
-    assert seen_dfu_26
-    assert seen_entity
-    assert seen_block_entity
-    assert seen_entity_get
-    assert seen_block_entity_get
-    assert seen_terrain_121
-    assert seen_terrain_26
-    assert seen_lightmap_121
-    assert seen_lightmap_26
-    assert seen_entity_should_render
-    assert seen_section_schedule
-    assert seen_buffer_end_batch
-    assert seen_hud_head_26
-    assert seen_hud_tail_26
-    assert seen_light_check
-    assert seen_hopper_push
-    assert seen_recipe_get
-    assert seen_goal_tick
-    assert seen_entity_section_tick
-    assert seen_light_run_updates
-    assert seen_be_render_121
-    assert seen_be_extract_26
-    assert seen_hud_head_121
-    assert seen_hud_tail_121
-    assert match_17 == 0u32
-    assert match_121 == 25u32
-    assert match_26 == 25u32
-
-    // String pool must deduplicate repeated Mojang/helper strings across the 34 entries.
-    let raw_str_sum: u64 = 0u64
-    let ti: u64 = 0u64
-    while ti < targets.len() {
-        let cur_t: [u8] = targets[ti].owner_mojang
-        let cur_m: [u8] = targets[ti].member_mojang
-        let cur_d: [u8] = targets[ti].desc_mojang
-        let cur_hc: [u8] = targets[ti].helper_class
-        let cur_hm: [u8] = targets[ti].helper_method
-        let cur_hd: [u8] = targets[ti].helper_desc
-        raw_str_sum += cur_t.len() + cur_m.len() + cur_d.len() + cur_hc.len() + cur_hm.len() + cur_hd.len()
-        ti += 1u64
-    }
-    let pool_len: u64 = wire.get_u32_le(raw, 12u64).to_u64()
-    assert pool_len < raw_str_sum
+    assert raw.len() == 7670u64
+    assert wire.get_u32_le(raw, 20u64) == 0x3EF9_D242u32
 }
 
 @budget(max_heap_allocs: 0)
-priv fn zero_alloc_mcpt_verify(valid: [u8], invalid: [u8], empty: [u8]) -> bool {
-    mcpt_verify(valid) && !mcpt_verify(invalid) && !mcpt_verify(valid[0u64..12u64]) && !mcpt_verify(empty)
+priv fn reads_without_allocating(raw: [u8], broken: [u8]) -> bool {
+    let ok: bool = mcpt_verify(raw) && !mcpt_verify(broken) && mcpt_pool_slice(raw) is .Some(_)
+    for i in 0u32..mcpt_count(raw) {
+        match mcpt_read_entry(raw, i) {
+            .Some(e) => ok = ok && mcpt_span_bytes(raw, e.owner) is .Some(_) && mcpt_matches_mc(raw, i, e.mc_min),
+            .None => ok = false,
+        }
+        ok = ok && (mcpt_matches_side(raw, i, true) || mcpt_matches_side(raw, i, false))
+    }
+    ok
 }
 
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_mcpt_matches(valid: [u8], invalid: [u8]) -> u32 {
-    let n: u32 = mcpt_count(valid)
-    let hits: u32 = 0u32
-    let i: u32 = 0u32
-    while i < n {
-        if mcpt_matches_mc(valid, i, wire.MC_1_21_1) {
-            hits += 1u32
-        }
-        if mcpt_matches_mc(valid, i, wire.MC_26_1_2) {
-            hits += 1u32
-        }
-        if mcpt_matches_mc(valid, i, wire.MC_1_7_10) {
-            return 0xFFFF_FFFFu32
-        }
-        match mcpt_read_entry(valid, i) {
-            .Some(e) => {
-                if mcpt_span_bytes(valid, e.owner) is .None {
-                    return 0xFFFF_FFFDu32
-                }
-            }
-            .None => return 0xFFFF_FFFCu32,
-        }
-        i += 1u32
-    }
-    if mcpt_matches_mc(valid, n, wire.MC_1_21_1) || mcpt_matches_mc(invalid, 0u32, wire.MC_1_21_1) {
-        return 0xFFFF_FFFBu32
-    }
-    hits
-}
-
-test "mcpt_verify, mcpt_read_entry, mcpt_span_bytes, and mcpt_matches_mc perform zero heap allocations" {
-    let b: PatchSetBuilder = PatchSetBuilder.new()
-    b.add_all(vessel_aot_patch_set().view_of())
-    let valid: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    let bad_crc: Vec<u8> = valid.clone()
-    bad_crc[MCPT_CRC_OFF] = bad_crc[MCPT_CRC_OFF] ^ 0x80u8
-    let bad_magic: Vec<u8> = valid.clone()
-    bad_magic[0u64] = 0u8
-    let empty: Vec<u8> = Vec.new<u8>()
-    assert zero_alloc_mcpt_verify(valid.view_of(), bad_crc.view_of(), empty.view_of())
-    assert zero_alloc_mcpt_matches(valid.view_of(), bad_magic.view_of()) == 50u32
-}
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_count_active_side(raw: [u8], invalid: [u8], mc_code: u32, dedicated_server: bool) -> u32 {
-    let n: u32 = mcpt_count(raw)
-    let active: u32 = 0u32
-    let i: u32 = 0u32
-    while i < n {
-        if mcpt_matches_mc(raw, i, mc_code) && mcpt_matches_side(raw, i, dedicated_server) {
-            active += 1u32
-        }
-        i += 1u32
-    }
-    if mcpt_matches_side(raw, n, dedicated_server)
-        || mcpt_matches_side(raw, 0xFFFF_FFFFu32, dedicated_server)
-        || mcpt_matches_side(invalid, 0u32, dedicated_server)
-    {
-        return 0xFFFF_FFFFu32
-    }
-    active
-}
-
-test "mcpt_matches_side handles all four side-flag masks and bounds cleanly" {
-    assert PATCH_FLAG_GATED_BOTH_SIDES == (PATCH_FLAG_CLIENT_ONLY | PATCH_FLAG_SERVER_ONLY)
-    assert (PATCH_FLAG_GATED_BOTH_SIDES & 0xFF80u16) == 0u16
-
-    let b: PatchSetBuilder = PatchSetBuilder.new()
-    b.add(make_target("net/minecraft/Side", "both", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_NONE))
-    b.add(make_target("net/minecraft/Side", "client", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_CLIENT_ONLY))
-    b.add(make_target("net/minecraft/Side", "gated", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_GATED_BOTH_SIDES))
-    b.add(make_target("net/minecraft/Side", "server", "()V", 1u32, 1u32, 0i16, PatchKind.HeadHook, "endReload", PATCH_FLAG_SERVER_ONLY))
-    let bytes: Vec<u8> = b.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    let raw: [u8] = bytes.view_of()
-    assert mcpt_verify(raw)
-    assert mcpt_count(raw) == 4u32
-
-    // Sorted by member name: 0=both, 1=client, 2=gated, 3=server.
-    assert mcpt_matches_side(raw, 0u32, false)
-    assert mcpt_matches_side(raw, 0u32, true)
-    assert mcpt_matches_side(raw, 1u32, false)
-    assert !mcpt_matches_side(raw, 1u32, true)
-    assert !mcpt_matches_side(raw, 2u32, false)
-    assert !mcpt_matches_side(raw, 2u32, true)
-    assert !mcpt_matches_side(raw, 3u32, false)
-    assert mcpt_matches_side(raw, 3u32, true)
-
-    // Out-of-bounds and truncated/invalid buffers always return false.
-    assert !mcpt_matches_side(raw, 4u32, false)
-    assert !mcpt_matches_side(raw, 4u32, true)
-    assert !mcpt_matches_side(raw[0u64..12u64], 0u32, false)
-    assert !mcpt_matches_side(raw[0u64..raw.len() - 1u64], 0u32, true)
-}
-
-test "vessel_aot_patch_set enables 26.1.2 initializeNeighbors and keeps CRC deterministic" {
-    let targets: Vec<PatchTarget> = vessel_aot_patch_set()
-    let b1: PatchSetBuilder = PatchSetBuilder.new()
-    b1.add_all(targets.view_of())
-    let bytes1: Vec<u8> = b1.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    let raw: [u8] = bytes1.view_of()
-    assert mcpt_verify(raw)
-    assert bytes1.len() == 7670u64
-    assert mcpt_count(raw) == 34u32
-
-    let bad_magic: Vec<u8> = bytes1.clone()
-    bad_magic[0u64] = 0u8
-    let empty: Vec<u8> = Vec.new<u8>()
-
-    // Active counts per (mc_version, side) match McptLowerer.lowerEntry.
-    assert zero_alloc_count_active_side(raw, empty.view_of(), wire.MC_1_7_10, false) == 0u32
-    assert zero_alloc_count_active_side(raw, empty.view_of(), wire.MC_1_7_10, true) == 0u32
-    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_1_21_1, false) == 25u32
-    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_1_21_1, true) == 11u32
-    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_26_1_2, false) == 25u32
-    assert zero_alloc_count_active_side(raw, bad_magic.view_of(), wire.MC_26_1_2, true) == 11u32
-
-    // Locate StateHolder.initializeNeighbors and verify both-side active flags + CRC protection.
-    let found_idx: u32 = 0xFFFF_FFFFu32
-    let found_pop: bool = false
-    let i: u32 = 0u32
-    while i < 34u32 {
-        let t: PatchTarget = match mcpt_decode_target(raw, i) { .Some(v) => v, .None => { assert false; return } }
-        if t.owner_mojang == "net/minecraft/world/level/block/state/StateHolder" {
-            if t.member_mojang == "initializeNeighbors" {
-                found_idx = i
-                assert t.flags == 0x0031u16
-                assert (t.flags & PATCH_FLAG_GATED_BOTH_SIDES) == 0u16
-                assert mcpt_matches_side(raw, i, false)
-                assert mcpt_matches_side(raw, i, true)
-            } else if t.member_mojang == "populateNeighbours" {
-                found_pop = true
-                assert (t.flags & PATCH_FLAG_GATED_BOTH_SIDES) == 0u16
-                assert mcpt_matches_side(raw, i, false)
-                assert mcpt_matches_side(raw, i, true)
-            }
-        }
-        i += 1u32
-    }
-    assert found_idx < 34u32
-    assert found_pop
-
-    // Reversing input order produces byte-identical output and CRC-32.
-    let b2: PatchSetBuilder = PatchSetBuilder.new()
-    let r: u64 = targets.len()
-    while r > 0u64 {
-        r -= 1u64
-        b2.add(targets[r])
-    }
-    let bytes2: Vec<u8> = b2.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert std.bytes.eq(raw, bytes2.view_of())
-
-    // Tampering the flags word of initializeNeighbors without updating CRC-32 is rejected.
-    let flags_off: u64 = MCPT_HEADER_BYTES + found_idx.to_u64() * MCPT_ENTRY_BYTES + 58u64
-    let tampered: Vec<u8> = bytes1.clone()
-    let orig_flags: u16 = wire.get_u16_le(tampered.view_of(), flags_off)
-    wire.put_u16_le(mut tampered.view_of_mut(), flags_off, orig_flags | PATCH_FLAG_GATED_BOTH_SIDES)
-    assert !mcpt_verify(tampered.view_of())
-
-    // Resealing after setting the gate drops 26.1.2 to 24 client / 10 server.
-    let gated: Vec<u8> = reseal_crc(move tampered)
-    assert mcpt_verify(gated.view_of())
-    assert wire.get_u32_le(gated.view_of(), MCPT_CRC_OFF) != wire.get_u32_le(raw, MCPT_CRC_OFF)
-    assert zero_alloc_count_active_side(gated.view_of(), empty.view_of(), wire.MC_26_1_2, false) == 24u32
-    assert zero_alloc_count_active_side(gated.view_of(), empty.view_of(), wire.MC_26_1_2, true) == 10u32
-}
-
-test "vessel_aot_patch_set has 34 unique entries, exact version breakdown, and round-trips cleanly" {
-    let targets: Vec<PatchTarget> = vessel_aot_patch_set()
-    assert targets.len() == 34u64
-
-    let only_121: u32 = 0u32
-    let only_26: u32 = 0u32
-    let both_mc: u32 = 0u32
-    let i: u64 = 0u64
-    while i < targets.len() {
-        let a: PatchTarget = targets[i]
-        let has_121: bool = a.mc_min <= wire.MC_1_21_1 && wire.MC_1_21_1 <= a.mc_max
-        let has_26: bool = a.mc_min <= wire.MC_26_1_2 && wire.MC_26_1_2 <= a.mc_max
-        assert has_121 || has_26
-        if has_121 && has_26 {
-            both_mc += 1u32
-        } else if has_121 {
-            only_121 += 1u32
-        } else {
-            only_26 += 1u32
-        }
-        let j: u64 = i + 1u64
-        while j < targets.len() {
-            let b: PatchTarget = targets[j]
-            let same_key: bool = a.owner_mojang == b.owner_mojang
-                && a.member_mojang == b.member_mojang
-                && a.desc_mojang == b.desc_mojang
-                && a.kind == b.kind
-                && a.priority == b.priority
-            assert !same_key
-            j += 1u64
-        }
-        i += 1u64
-    }
-    assert only_121 == 9u32
-    assert only_26 == 9u32
-    assert both_mc == 16u32
-    assert only_121 + both_mc == 25u32
-    assert only_26 + both_mc == 25u32
-
-    // Encode and decode round-trip preserves every entry verbatim and matches byte-for-byte on re-encode.
-    let enc1: PatchSetBuilder = PatchSetBuilder.new()
-    enc1.add_all(targets.view_of())
-    let bytes1: Vec<u8> = enc1.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    let raw1: [u8] = bytes1.view_of()
-    assert mcpt_verify(raw1)
-    assert mcpt_count(raw1) == 34u32
-
-    let enc2: PatchSetBuilder = PatchSetBuilder.new()
-    let k: u32 = 0u32
-    while k < 34u32 {
-        let dec: PatchTarget = match mcpt_decode_target(raw1, k) {
-            .Some(v) => v,
-            .None => { assert false; return },
-        }
-        let matched: bool = false
-        let m: u64 = 0u64
-        while m < targets.len() {
-            if targets[m] == dec {
-                matched = true
-                break
-            }
-            m += 1u64
-        }
-        assert matched
-        enc2.add(dec)
-        k += 1u32
-    }
-    let bytes2: Vec<u8> = enc2.finish() catch { _ => { assert false; Vec.new<u8>() } }
-    assert std.bytes.eq(raw1, bytes2.view_of())
+test "verifying and reading a table allocates nothing" {
+    let bytes: Vec<u8> = table(vessel_aot_patch_set().view_of())
+    let broken: Vec<u8> = bytes.clone()
+    broken[20u64] = broken[20u64] ^ 0x80u8
+    assert reads_without_allocating(bytes.view_of(), broken.view_of())
 }

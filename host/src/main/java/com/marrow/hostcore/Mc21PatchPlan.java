@@ -946,6 +946,22 @@ public final class Mc21PatchPlan {
             BRIDGE_CLASS, "onGlUseProgram", "(I)I");
         b.headFilterIntArg1From01(false, true, MOJANG_GL_STATE_MANAGER, "_glBindFramebuffer", "(II)V",
             BRIDGE_CLASS, "onGlBindFramebuffer", "(II)I");
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_glBindVertexArray", "(I)V",
+            BRIDGE_CLASS, "onGlBindVertexArray", "(I)V", Arg.ILOAD_0);
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_glBindBuffer", "(II)V",
+            BRIDGE_CLASS, "onGlBindBuffer", "(II)V", Arg.ILOAD_0, Arg.ILOAD_1);
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_blendEquation", "(I)V",
+            BRIDGE_CLASS, "onGlBlendEquation", "(I)V", Arg.ILOAD_0);
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_activeTexture", "(I)V",
+            BRIDGE_CLASS, "onGlActiveTexture", "(I)V", Arg.ILOAD_0);
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_bindTexture", "(I)V",
+            BRIDGE_CLASS, "onGlBindTexture", "(I)V", Arg.ILOAD_0);
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_deleteTexture", "(I)V",
+            BRIDGE_CLASS, "onGlDeleteTexture", "(I)V", Arg.ILOAD_0);
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_glDeleteVertexArrays", "(I)V",
+            BRIDGE_CLASS, "onGlDeleteVertexArrays", "(I)V", Arg.ILOAD_0);
+        b.headIdentityIfClassMapped(true, MOJANG_GL_STATE_MANAGER, "_glDeleteBuffers", "(I)V",
+            BRIDGE_CLASS, "onGlDeleteBuffers", "(I)V", Arg.ILOAD_0);
         b.headVeto(false, true, MOJANG_RENDER_TARGET, "_bindWrite", "(Z)V",
             BRIDGE_CLASS, "shouldSuppressBindWrite", "(Ljava/lang/Object;)Z", Arg.ALOAD_0);
         boolean hasDrawHead = b.head(false, true, MOJANG_GL_STATE_MANAGER, "_drawElements", "(IIIJ)V",
@@ -6046,6 +6062,24 @@ public final class Mc21PatchPlan {
             this.symbols = symbols;
             this.dedicatedServer = dedicatedServer;
             this.diag = diag;
+        }
+
+        boolean headIdentityIfClassMapped(
+            boolean clientOnly,
+            String owner, String member, String desc,
+            String targetOwner, String targetName, String targetDesc, Arg... args
+        ) {
+            if (skip(clientOnly)) {
+                return false;
+            }
+            String rtOwner = symbols.findClass(owner);
+            if (rtOwner == null || !rtOwner.equals(owner)) {
+                return false;
+            }
+            ResolvedMethod rm = new ResolvedMethod(rtOwner, member, desc);
+            add(owner, member, desc, rm, false, clientOnly,
+                MethodHook.head(member, desc, targetOwner, targetName, targetDesc, args));
+            return true;
         }
 
         boolean head(

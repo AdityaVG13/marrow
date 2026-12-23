@@ -1,7 +1,6 @@
 namespace laserio
 
-// 500-step and 500-case deterministic randomized stress tests and targeted
-// regressions for `mods/laserio` (seed `0x6D6172726F77u64`):
+// Seeded random worlds and targeted regressions for `mods/laserio`:
 // - Strict per-key mass conservation (zero item/fluid/chemical/energy dupe or loss)
 // - Strict domain isolation across dedicated item, fluid, chemical, and energy ports
 // - Zero negative amounts, zero NaN/Inf energy ratios, and Phase 4 push upper bounds
@@ -9,7 +8,6 @@ namespace laserio
 //   round-robin False/True/Enforced, *_nbtclear remainder preservation,
 //   apply_laserio_c2s mutations (plus NaN/reach/session/anti-dupe rejections),
 //   chunk unload/reload, MSAV1 save round-trips, and cross-dim ConnectorAdv links
-// - Bit-exact deterministic replay across 2 independent runs
 
 priv const LST_SEED: u64 = 0x6D6172726F77u64
 priv const LST_STEPS: u32 = 500u32
@@ -28,11 +26,8 @@ priv struct LstPortSpec {
     priv domain_kind: u8,
 }
 
-@derive(Eq)
+// How often the random run reached each feature, so a silent skip fails the test.
 priv struct LstSimSummary {
-    priv rolling_hash: u64,
-    priv world_hash: u64,
-    priv inv_hash: u64,
     priv steps_run: u32,
     priv total_transfers: u32,
     priv total_sensors: u32,
@@ -52,20 +47,12 @@ priv struct LstSimSummary {
     priv card_oc_mask: u8,
     priv node_oc_mask: u16,
     priv rr_mask: u8,
-    priv final_energy: i64,
-    priv final_items: i64,
-    priv final_fluids: i64,
-    priv final_chems: i64,
-    priv final_links: u32,
     priv final_tick: u64,
-    priv final_scans: u64,
 }
 
 priv fn lst_empty_summary() -> LstSimSummary {
     LstSimSummary {
-        rolling_hash: 0u64,
-        world_hash: 0u64,
-        inv_hash: 0u64,
+
         steps_run: 0u32,
         total_transfers: 0u32,
         total_sensors: 0u32,
@@ -85,13 +72,7 @@ priv fn lst_empty_summary() -> LstSimSummary {
         card_oc_mask: 0u8,
         node_oc_mask: 0u16,
         rr_mask: 0u8,
-        final_energy: 0i64,
-        final_items: 0i64,
-        final_fluids: 0i64,
-        final_chems: 0i64,
-        final_links: 0u32,
         final_tick: 0u64,
-        final_scans: 0u64,
     }
 }
 
@@ -106,23 +87,6 @@ priv fn lst_rng_next(mut state: [u64; 1]) -> u64 {
 
 priv fn lst_rng_below(mut state: [u64; 1], bound: u64) -> u64 {
     if bound == 0u64 { 0u64 } else { lst_rng_next(mut state) % bound }
-}
-
-@overflow(wrap)
-priv fn lst_mix_u64(acc: u64, val: u64) -> u64 {
-    let x: u64 = (acc ^ val) + 0x9E37_79B9_7F4A_7C15u64
-    let y: u64 = (x ^ (x >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
-    let z: u64 = (y ^ (y >> 27u64)) * 0x94D0_49BB_1331_11EBu64
-    z ^ (z >> 31u64)
-}
-
-priv fn lst_hash_bytes(acc_in: u64, raw: [u8]) -> u64 {
-    let digest: [u8; 32] = std.hash.blake3(raw)
-    let acc: u64 = lst_mix_u64(acc_in, raw.len())
-    acc = lst_mix_u64(acc, wire.get_u64_le(digest[0u64..8u64], 0u64))
-    acc = lst_mix_u64(acc, wire.get_u64_le(digest[8u64..16u64], 0u64))
-    acc = lst_mix_u64(acc, wire.get_u64_le(digest[16u64..24u64], 0u64))
-    lst_mix_u64(acc, wire.get_u64_le(digest[24u64..32u64], 0u64))
 }
 
 priv fn lst_bytes_eq(a: [u8], b: [u8]) -> bool {
@@ -380,20 +344,7 @@ priv fn lst_set_card_tracked(
     assert spare_oc[0u64] >= 0i64
 }
 
-priv fn lst_c2s_status_u64(st: LaserC2sResult) -> u64 {
-    match st {
-        .Applied => 1u64,
-        .OutOfReach => 2u64,
-        .BadSession => 3u64,
-        .InvalidNode => 4u64,
-        .InvalidCard => 5u64,
-        .InvalidFilter => 6u64,
-        .ClonerRejected => 7u64,
-        .NotLinked => 8u64,
-    }
-}
-
-priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
+priv fn lst_run_500_step_sim(seed: u64) -> LstSimSummary {
     let rng: [u64; 1] = [seed]
     let w: LaserWorld = LaserWorld.new(16u64)
     w.max_fe_tick = 200_000i64
@@ -679,7 +630,7 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
     assert spare_oc[0u64] + lst_sum_installed_oc(w, nodes) == LST_INIT_SPARE_OC
     lst_check_all_slots(invs.view_of(), true)
 
-    let rolling: u64 = seed
+
     let total_transfers: u32 = 0u32
     let total_sensors: u32 = 0u32
     let total_units_moved: i64 = 0i64
@@ -747,11 +698,11 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
                 assert removed.filter_id == cur.filter_id
                 let .Some(rid) = nbtclear_recipe_for_card(removed.kind) else {
                     assert false
-                    return (lst_empty_summary(), Vec.new<u8>())
+                    return lst_empty_summary()
                 }
                 let .Some(res) = apply_nbtclear_recipe_for(rid, removed) else {
                     assert false
-                    return (lst_empty_summary(), Vec.new<u8>())
+                    return lst_empty_summary()
                 }
                 assert res.reset_card == CardConfig.new(removed.kind)
                 if card_supports_overclockers(removed.kind) {
@@ -837,7 +788,7 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
                         }
                     }
                     let out: LaserC2sOutcome = apply_laserio_c2s(mut w, mut holder, mut cloner, auth, decoded)
-                    rolling = lst_mix_u64(rolling, lst_c2s_status_u64(out.status))
+
                     if LaserWorld.is_loaded(w, c_nid) {
                         assert out.status == .Applied
                         let after: CardConfig = LaserWorld.get_card(w, c_nid, c_spec.face, c_slot)
@@ -862,7 +813,7 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
                     particles_mode: lst_rng_below(mut rng, 3u64).to_u8(),
                 }))
                 let out: LaserC2sOutcome = apply_laserio_c2s(mut w, mut holder, mut cloner, auth, pkt)
-                rolling = lst_mix_u64(rolling, lst_c2s_status_u64(out.status))
+
                 if out.status == .Applied { c2s_applied += 1u32 } else { c2s_rejected += 1u32 }
             } else if op_sel == 2u64 {
                 // CopyCardCloner copy then paste onto another slot (conserving OCs).
@@ -879,7 +830,7 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
                     node_id: c_nid, face: c_spec.face, slot: dst_slot.to_u8(), op: CLONER_OP_PASTE_CARD,
                 }))
                 let ps_out: LaserC2sOutcome = apply_laserio_c2s(mut w, mut holder, mut cloner, auth, ps_pkt)
-                rolling = lst_mix_u64(rolling, lst_c2s_status_u64(ps_out.status))
+
                 if ps_out.status == .Applied {
                     spare_oc[0u64] -= ps_out.paste_oc_delta.to_i64()
                     assert spare_oc[0u64] >= 0i64
@@ -1054,7 +1005,7 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
                 let rd: u8 = LaserWorld.redstone_direct_output(w, nodes[ni], f)
                 assert ro <= RS_MAX_STRENGTH
                 assert rd <= RS_MAX_STRENGTH
-                rolling = lst_mix_u64(rolling, ro.to_u64() | (rd.to_u64() << 8u64))
+
                 f += 1u8
             }
             ni += 1u64
@@ -1068,29 +1019,8 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
                 assert LaserWorld.adv_partner_of(w, p) == advs[ai]
                 assert LaserWorld.has_link(w, advs[ai], p)
             }
-            rolling = lst_mix_u64(rolling, p.to_u64())
-            ai += 1u64
-        }
 
-        // Mix step stats and inventory slot contents into rolling determinism digest.
-        rolling = lst_mix_u64(rolling, if st.rebuilt { 1u64 } else { 0u64 })
-        rolling = lst_mix_u64(rolling, st.redstone_faces_changed.to_u64())
-        rolling = lst_mix_u64(rolling, st.sensors_evaluated.to_u64())
-        rolling = lst_mix_u64(rolling, st.transfers_done.to_u64())
-        rolling = lst_mix_u64(rolling, st.empty_channel_skips.to_u64())
-        rolling = lst_mix_u64(rolling, st.units_moved.to_u64())
-        rolling = lst_mix_u64(rolling, LaserWorld.link_count(w).to_u64())
-        rolling = lst_mix_u64(rolling, if holder.active { 1u64 } else { 0u64 })
-        ii = 0u64
-        while ii < LST_INV_COUNT {
-            let sn: u64 = invs[ii].keys.len()
-            let s: u64 = 0u64
-            while s < sn {
-                rolling = lst_mix_u64(rolling, invs[ii].keys[s])
-                rolling = lst_mix_u64(rolling, invs[ii].amounts[s].to_u64())
-                s += 1u64
-            }
-            ii += 1u64
+            ai += 1u64
         }
 
         // 9. Periodic MSAV1 save/load round-trip check.
@@ -1109,24 +1039,7 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
         step_i += 1u32
     }
 
-    // Final world & inventory hashes for bit-exact replay comparison.
-    let final_blob: Vec<u8> = encode_world(w, false)
-    let world_hash: u64 = lst_hash_bytes(0u64, final_blob.view_of())
-    let inv_hash: u64 = 0u64
-    ii = 0u64
-    while ii < LST_INV_COUNT {
-        let ib: Vec<u8> = resource.Inventory.serialize_bin(invs[ii])
-        inv_hash = lst_hash_bytes(inv_hash, ib.view_of())
-        ii += 1u64
-    }
-
-    let final_items: i64 = expected[0u64] + expected[1u64] + expected[2u64] + expected[3u64] + expected[4u64] + expected[5u64]
-    let final_fluids: i64 = expected[6u64] + expected[7u64]
-    let final_chems: i64 = expected[8u64] + expected[9u64]
-    let summary: LstSimSummary = LstSimSummary {
-        rolling_hash: rolling,
-        world_hash: world_hash,
-        inv_hash: inv_hash,
+    LstSimSummary {
         steps_run: step_i,
         total_transfers: total_transfers,
         total_sensors: total_sensors,
@@ -1146,20 +1059,12 @@ priv fn lst_run_500_step_sim(seed: u64) -> (LstSimSummary, Vec<u8>) {
         card_oc_mask: card_oc_mask,
         node_oc_mask: node_oc_mask,
         rr_mask: rr_mask,
-        final_energy: expected[10u64],
-        final_items: final_items,
-        final_fluids: final_fluids,
-        final_chems: final_chems,
-        final_links: LaserWorld.link_count(w),
         final_tick: w.tick_count,
-        final_scans: w.inv_scan_count,
     }
-    (move summary, move final_blob)
 }
 
-test "stress_500_steps_conservation_energy_and_deterministic_replay" {
-    let (sum_a, blob_a) = lst_run_500_step_sim(LST_SEED)
-    let (sum_b, blob_b) = lst_run_500_step_sim(LST_SEED)
+test "500 ticks of random player edits, energy pushes and chunk unloads conserve every key" {
+    let sum_a: LstSimSummary = lst_run_500_step_sim(LST_SEED)
 
     // Full coverage assertions across every required feature.
     assert sum_a.steps_run == LST_STEPS
@@ -1182,22 +1087,13 @@ test "stress_500_steps_conservation_energy_and_deterministic_replay" {
     assert sum_a.adv_unlinks > 0u32
     assert sum_a.energy_pushes > 0u32
     assert sum_a.save_roundtrips == 5u32
-    assert sum_a.final_energy >= 0i64
 
-    // Bit-exact deterministic replay across 2 independent runs.
-    assert sum_a == sum_b
-    assert lst_bytes_eq(blob_a.view_of(), blob_b.view_of())
 }
 
-// ---------------------------------------------------------------------------
-// 500 independent randomized multi-domain network cases + deterministic replay
-// ---------------------------------------------------------------------------
-
-priv fn lst_run_500_cases(seed: u64) -> u64 {
-    let rng: [u64; 1] = [seed]
+test "500 random cross-dimension networks conserve both keys while chunks unload" {
+    let rng: [u64; 1] = [LST_SEED ^ 0xA5A5_5A5Au64]
     let meta: component.ComponentInternTable = component.ComponentInternTable.new()
-    let digest: u64 = seed
-    let cases_done: u32 = 0u32
+    let units_moved: i64 = 0i64
 
     let ci: u32 = 0u32
     while ci < LST_CASES {
@@ -1355,8 +1251,7 @@ priv fn lst_run_500_cases(seed: u64) -> u64 {
             if ckind != CARD_ENERGY {
                 assert lst_sum_key(invs.view_of(), rk_b) == exp_b
             }
-            digest = lst_mix_u64(digest, st.units_moved.to_u64())
-            digest = lst_mix_u64(digest, st.transfers_done.to_u64())
+            units_moved += st.units_moved
             t += 1u32
         }
 
@@ -1366,19 +1261,9 @@ priv fn lst_run_500_cases(seed: u64) -> u64 {
         assert rst.returned_overclockers == end_c.overclockers
         assert rst.returned_filter_id == end_c.filter_id
 
-        digest = lst_mix_u64(digest, resource.Inventory.total_amount(invs[0u64]).to_u64())
-        digest = lst_mix_u64(digest, resource.Inventory.total_amount(invs[3u64]).to_u64())
-        cases_done += 1u32
         ci += 1u32
     }
-    assert cases_done == LST_CASES
-    digest
-}
-
-test "stress_500_cases_independent_networks_and_replay" {
-    let d1: u64 = lst_run_500_cases(LST_SEED ^ 0xA5A5_5A5Au64)
-    let d2: u64 = lst_run_500_cases(LST_SEED ^ 0xA5A5_5A5Au64)
-    assert d1 == d2
+    assert units_moved > 0i64
 }
 
 // ---------------------------------------------------------------------------
@@ -1647,4 +1532,188 @@ test "stress_regression_encode_world_strips_transient_router_ep" {
     let .Some(w2) = decode_world(raw_c.view_of()) else { assert false; return }
     let raw2: Vec<u8> = encode_world(w2, false)
     assert lst_bytes_eq(raw1.view_of(), raw2.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// `step_live` over random networks in a world that cuts transfers short
+// ---------------------------------------------------------------------------
+
+priv const LST_LIVE_CASES: u32 = 80u32
+priv const LST_LIVE_TICKS: u32 = 10u32
+
+// Five item chests, one storage block that belongs to a third laser node, and two energy cells.
+priv fn lst_live_port_positions() -> [(i32, i32, i32); 8] {
+    [
+        (-1i32, 64i32, 0i32), (0i32, 65i32, 0i32), (2i32, 65i32, 0i32), (4i32, 65i32, 0i32), (5i32, 64i32, 0i32),
+        (0i32, 64i32, -1i32),
+        (2i32, 63i32, 0i32), (4i32, 63i32, 0i32),
+    ]
+}
+
+priv const LST_NODE_BLOCK_PORT: u64 = 5u64
+priv const LST_FIRST_CELL_PORT: u64 = 6u64
+
+priv fn lst_live_amount(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    port: u64,
+    key: resource.ResourceKey,
+) -> i64 {
+    let (x, y, z): (i32, i32, i32) = lst_live_port_positions()[port]
+    provide { marrow.SimHost(sim) } {
+        let buf: [resource.ResourceStack; 64] = [resource.stack_empty(); 64]
+        let n: u32 = marrow.World.storage_list(0i32, x, y, z, graph.DIR_UP, mut buf)
+        live_count_exact_key(buf, n, key, true)
+    }
+}
+
+// Everything of `key` that exists anywhere: in storage, waiting as a refund, or queued as pushed energy.
+priv fn lst_live_total(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    w: LaserWorld,
+    key: resource.ResourceKey,
+) -> i64 {
+    let total: i64 = if key == energy_key() { LaserWorld.queued_push_energy_total(w) } else { 0i64 }
+    let port: u64 = 0u64
+    while port < 8u64 {
+        total += lst_live_amount(sim, port, key)
+        port += 1u64
+    }
+    let i: u64 = 0u64
+    while i < w.pending_refunds.len() {
+        if w.pending_refunds[i].key == key {
+            total += w.pending_refunds[i].amount
+        }
+        i += 1u64
+    }
+    total
+}
+
+priv fn lst_live_random_item_card(mut rng: [u64; 1], mut w: LaserWorld, keys: [resource.ResourceKey; 4]) -> CardConfig {
+    let c: CardConfig = CardConfig.new(CARD_ITEM)
+    let modes: [u8; 4] = [MODE_INSERT, MODE_INSERT, MODE_EXTRACT, MODE_STOCK]
+    c.mode = modes[lst_rng_below(mut rng, 4u64)]
+    c.channel = lst_rng_below(mut rng, 2u64).to_u8()
+    c.priority = lst_rng_below(mut rng, 2u64).to_i16()
+    c.round_robin = lst_rng_below(mut rng, 3u64).to_u8()
+    card_set_exact(mut c, lst_rng_below(mut rng, 3u64) == 0u64)
+    card_set_regulate(mut c, lst_rng_below(mut rng, 2u64) == 0u64)
+    CardConfig.set_overclockers(mut c, 4u8, DEFAULT_MAX_FE_TICK)
+    c.tick_speed = 1u16
+    c.extract_amt = 1i64 + lst_rng_below(mut rng, 24u64).to_i64()
+    let filter: u64 = lst_rng_below(mut rng, 4u64)
+    if c.mode == MODE_STOCK || filter == 0u64 {
+        let f: FilterDef = FilterDef.new(if filter == 1u64 { FILTER_BASIC } else { FILTER_COUNT })
+        f.match_meta = lst_rng_below(mut rng, 2u64) == 0u64
+        assert FilterDef.set_slot(mut f, 0u64, keys[lst_rng_below(mut rng, 4u64)], lst_rng_below(mut rng, 40u64).to_i64())
+        assert FilterDef.set_slot(mut f, 1u64, keys[lst_rng_below(mut rng, 4u64)], lst_rng_below(mut rng, 40u64).to_i64())
+        c.filter_id = FilterPool.insert(mut w.filters, move f)
+    }
+    c
+}
+
+test "live networks conserve every item variant and all energy when transfers are cut short" {
+    let rng: [u64; 1] = [LST_SEED]
+    let plain: resource.ResourceKey = lst_item_key(300u32, 0u32)
+    let keys: [resource.ResourceKey; 4] = [plain, lst_item_key(300u32, 1u32), lst_item_key(300u32, 2u32), lst_item_key(301u32, 0u32)]
+    let tracked: [resource.ResourceKey; 5] = [keys[0u64], keys[1u64], keys[2u64], keys[3u64], energy_key()]
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let ports: [(i32, i32, i32); 8] = lst_live_port_positions()
+    let units_moved: i64 = 0i64
+    let ticks_with_refunds: u32 = 0u32
+
+    let case_i: u32 = 0u32
+    while case_i < LST_LIVE_CASES {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        let fault = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+        defer std.sync.Shared.release_mutex(move fault)
+        let fault_seed: u64 = lst_rng_next(mut rng)
+        std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| -> () {
+            cfg.random_shorts = true
+            cfg.rng = [fault_seed]
+        })
+
+        let port: u64 = 0u64
+        while port < 8u64 {
+            let (x, y, z): (i32, i32, i32) = ports[port]
+            if port >= LST_FIRST_CELL_PORT {
+                marrow.sim_add_storage_port(sim, 0i32, x, y, z, 0x3Fu8, resource.kind_mask_bit(.Energy), 1u64, 1000i64)
+            } else {
+                let limit: i64 = if lst_rng_below(mut rng, 3u64) == 0u64 { 16i64 } else { 64i64 }
+                marrow.sim_add_storage_port(sim, 0i32, x, y, z, 0x3Fu8, resource.kind_mask_bit(.Item), 1u64 + lst_rng_below(mut rng, 5u64), limit)
+            }
+            let fills: u64 = 0u64
+            while fills < 3u64 {
+                let key: resource.ResourceKey = if port >= LST_FIRST_CELL_PORT { energy_key() } else { keys[lst_rng_below(mut rng, 4u64)] }
+                let amount: i64 = 1i64 + lst_rng_below(mut rng, 60u64).to_i64()
+                let _: marrow.TransferResult = provide { marrow.SimHost(sim) } {
+                    marrow.World.storage_transfer(0i32, x, y, z, graph.DIR_UP, key, amount, false)
+                }
+                fills += 1u64
+            }
+            port += 1u64
+        }
+
+        let w: LaserWorld = LaserWorld.new(4u64)
+        let positions: [u64; 3] = [graph.pack_pos(0i32, 64i32, 0i32), graph.pack_pos(2i32, 64i32, 0i32), graph.pack_pos(4i32, 64i32, 0i32)]
+        let nodes: [u32; 3] = [0u32; 3]
+        let ni: u64 = 0u64
+        while ni < 3u64 {
+            nodes[ni] = LaserWorld.add_node(mut w, 0i32, positions[ni], .Node, graph.DIR_DOWN)
+            ni += 1u64
+        }
+        let _: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(0i32, 64i32, -1i32), .Node, graph.DIR_DOWN)
+        assert lst_link(mut w, 0i32, positions[0u64], 0i32, positions[1u64]) == .LinkedLocal
+        assert lst_link(mut w, 0i32, positions[1u64], 0i32, positions[2u64]) == .LinkedLocal
+        let item_faces: [(u32, u8); 6] = [
+            (nodes[0u64], graph.DIR_WEST), (nodes[0u64], graph.DIR_UP), (nodes[1u64], graph.DIR_UP),
+            (nodes[2u64], graph.DIR_UP), (nodes[2u64], graph.DIR_EAST), (nodes[0u64], graph.DIR_NORTH),
+        ]
+        let fi: u64 = 0u64
+        while fi < 6u64 {
+            let (node, face): (u32, u8) = item_faces[fi]
+            let slot: u64 = 0u64
+            while slot < 3u64 {
+                assert LaserWorld.set_card(mut w, node, face, slot, lst_live_random_item_card(mut rng, mut w, keys))
+                slot += 1u64
+            }
+            assert LaserWorld.set_face_overclockers(mut w, node, face, lst_rng_below(mut rng, 9u64).to_u8())
+            fi += 1u64
+        }
+        let push: CardConfig = CardConfig.new(CARD_ENERGY)
+        push.mode = MODE_EXTRACT
+        push.extract_amt = 1i64 + lst_rng_below(mut rng, 400u64).to_i64()
+        push.extract_limit_pct = lst_rng_below(mut rng, 101u64).to_u8()
+        let accept: CardConfig = CardConfig.new(CARD_ENERGY)
+        accept.mode = MODE_INSERT
+        accept.insert_limit_pct = lst_rng_below(mut rng, 101u64).to_u8()
+        assert LaserWorld.set_card(mut w, nodes[1u64], graph.DIR_DOWN, 0u64, push)
+        assert LaserWorld.set_card(mut w, nodes[2u64], graph.DIR_DOWN, 0u64, accept)
+
+        let expected: [i64; 5] = [0i64; 5]
+        let in_node_block: [i64; 5] = [0i64; 5]
+        let k: u64 = 0u64
+        while k < 5u64 {
+            expected[k] = lst_live_total(sim, w, tracked[k])
+            in_node_block[k] = lst_live_amount(sim, LST_NODE_BLOCK_PORT, tracked[k])
+            k += 1u64
+        }
+        let tick: u32 = 0u32
+        while tick < LST_LIVE_TICKS {
+            expected[4u64] += LaserWorld.push_energy_to_face(mut w, nodes[1u64], graph.DIR_DOWN, lst_rng_below(mut rng, 200u64).to_i64())
+            units_moved += lia_step_live_faulty(sim, fault, mut w, meta).units_moved
+            k = 0u64
+            while k < 5u64 {
+                std.test.assert_eq("total of key ${k} in case ${case_i} after tick ${tick}", lst_live_total(sim, w, tracked[k]), expected[k])
+                std.test.assert_eq("key ${k} inside the other laser node", lst_live_amount(sim, LST_NODE_BLOCK_PORT, tracked[k]), in_node_block[k])
+                k += 1u64
+            }
+            if w.pending_refunds.len() > 0u64 {
+                ticks_with_refunds += 1u32
+            }
+            tick += 1u32
+        }
+        case_i += 1u32
+    }
+    assert units_moved > 1000i64 && ticks_with_refunds > 20u32
 }

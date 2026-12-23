@@ -8757,9 +8757,11 @@ public final class ShaderGbufferBridge {
                             glBindFramebuffer.invokeExact(GL_DRAW_FRAMEBUFFER, framebuffer);
                         }
                     }
+                    BridgeHook.recordGlBindFramebuffer(target, framebuffer);
                     return;
                 }
                 glBindFramebuffer.invokeExact(target, framebuffer);
+                BridgeHook.recordGlBindFramebuffer(target, framebuffer);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL3.glBindFramebuffer", t);
             }
@@ -8788,9 +8790,11 @@ public final class ShaderGbufferBridge {
                         glUseProgram.invokeExact(program);
                     }
                     managedSync.clearCachedProgramIfNeeded(-1, program);
+                    BridgeHook.recordGlUseProgram(program);
                     return;
                 }
                 glUseProgram.invokeExact(program);
+                BridgeHook.recordGlUseProgram(program);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL3.glUseProgram", t);
             }
@@ -9248,6 +9252,7 @@ public final class ShaderGbufferBridge {
             }
             try {
                 aux.glBindVertexArray.invokeExact(vao);
+                BridgeHook.recordGlBindVertexArray(vao);
             } catch (Throwable t) {
                 throw wrapGlFailure(diag, "LWJGL3.glBindVertexArray", t);
             }
@@ -9354,6 +9359,27 @@ public final class ShaderGbufferBridge {
 
         BridgeHook(ShaderGbufferBridge owner) {
             this.owner = owner;
+        }
+
+        static void recordGlUseProgram(int program) {
+            try {
+                com.marrow.bridge.MarrowBridge.recordGlUseProgram(program);
+            } catch (NoClassDefFoundError ignored) {
+            }
+        }
+
+        static void recordGlBindFramebuffer(int target, int framebuffer) {
+            try {
+                com.marrow.bridge.MarrowBridge.recordGlBindFramebuffer(target, framebuffer);
+            } catch (NoClassDefFoundError ignored) {
+            }
+        }
+
+        static void recordGlBindVertexArray(int vao) {
+            try {
+                com.marrow.bridge.MarrowBridge.onGlBindVertexArray(vao);
+            } catch (NoClassDefFoundError ignored) {
+            }
         }
 
         static boolean isDrawScopedSwapEnabled() {

@@ -1,472 +1,14 @@
 namespace chunk
 
-// Unit, bounds, round-trip, wrap-marker ring-drain, and zero-allocation budget
-// tests for `packages/engine/chunk/ingest.blood`. Pure CPU (`caps: []`).
+// The bytes under test are written by ChunkIngestBridge.java and read from memory shared with the JVM.
 
-priv fn ing_t_pack_simple_bit_storage(values: [u16], bpe: u8) -> Vec<u8> {
-    let longs: u64 = ingest_simple_bit_storage_longs(bpe).to_u64()
-    let out: Vec<u8> = Vec.filled<u8>(longs * 8u64, 0u8)
-    let epl: u64 = 64u64 / bpe.to_u64()
-    let mask: u64 = (1u64 << bpe.to_u64()) - 1u64
-    let idx: u64 = 0u64
-    while idx < 4096u64 {
-        let wi: u64 = idx / epl
-        let lane: u64 = idx % epl
-        let off: u64 = wi * 8u64
-        let cur: u64 = std.bytes.load_u64_le(out.view_of(), off)
-        let v: u64 = values[idx].to_u64() & mask
-        let _ = prim.write_u64_le(mut out.view_of_mut(), off, cur | (v << (lane * bpe.to_u64())))
-        idx += 1u64
-    }
-    out
-}
-
-priv fn ing_t_make_uniform(
-    dim: i32,
-    sx: i32,
-    sy: i32,
-    sz: i32,
-    generation: u32,
-    state: u16,
-    sky_fill: u8,
-    block_fill: u8,
-    player_edit: bool,
-) -> Vec<u8> {
-    let flags: u16 = ((sky_fill.to_u16() & 0x0Fu16) << INGEST_FLAG_SKY_FILL_SHIFT)
-        | ((block_fill.to_u16() & 0x0Fu16) << INGEST_FLAG_BLOCK_FILL_SHIFT)
-        | (if player_edit { INGEST_FLAG_PLAYER_EDIT } else { 0u16 })
-    let total: u64 = 40u64
-    let buf: Vec<u8> = Vec.filled<u8>(total, 0u8)
-    let hdr: ChunkIngestRecord = ChunkIngestRecord {
-        total_bytes: total.to_u32(),
+/// Header of a one-state section at (dim 0, section 0, 0, 0); tests override the fields they care about.
+priv fn uniform_header() -> ChunkIngestRecord {
+    ChunkIngestRecord {
+        total_bytes: 40u32,
         op_mode: INGEST_OP_UNIFORM,
-        bpe: 0u8,
-        flags: flags,
-        dim: dim,
-        sx: sx,
-        sy: sy,
-        sz: sz,
-        palette_len: 1u16,
-        long_count: 0u16,
-        generation: generation,
-    }
-    assert ingest_write_header(hdr, mut buf.view_of_mut(), 0u64)
-    let _ = prim.write_u16_le(mut buf.view_of_mut(), 32u64, state)
-    buf
-}
-
-priv fn ing_t_make_unload(op_mode: u8, dim: i32, sx: i32, sy: i32, sz: i32, generation: u32) -> Vec<u8> {
-    let buf: Vec<u8> = Vec.filled<u8>(INGEST_HEADER_BYTES, 0u8)
-    let hdr: ChunkIngestRecord = ChunkIngestRecord {
-        total_bytes: INGEST_HEADER_BYTES.to_u32(),
-        op_mode: op_mode,
         bpe: 0u8,
         flags: 0u16,
-        dim: dim,
-        sx: sx,
-        sy: sy,
-        sz: sz,
-        palette_len: 0u16,
-        long_count: 0u16,
-        generation: generation,
-    }
-    assert ingest_write_header(hdr, mut buf.view_of_mut(), 0u64)
-    buf
-}
-
-priv fn ing_t_seed_halo(mut pad: PaddedSection, state_sentinel: u16, bl_sentinel: u8, sl_sentinel: u8) {
-    padded_section_fill(mut pad, state_sentinel, bl_sentinel, sl_sentinel)
-}
-
-priv fn ing_t_assert_halo_untouched(pad: PaddedSection, state_sentinel: u16, bl_sentinel: u8, sl_sentinel: u8) {
-    let c0: u64 = padded_idx(0u32, 0u32, 0u32).to_u64()
-    let c1: u64 = padded_idx(17u32, 17u32, 17u32).to_u64()
-    let f0: u64 = padded_idx(8u32, 0u32, 8u32).to_u64()
-    let f1: u64 = padded_idx(17u32, 9u32, 4u32).to_u64()
-    assert pad.states[c0] == state_sentinel && pad.states[c1] == state_sentinel
-    assert pad.states[f0] == state_sentinel && pad.states[f1] == state_sentinel
-    assert pad.block_light[c0] == bl_sentinel && pad.block_light[f1] == bl_sentinel
-    assert pad.sky_light[c0] == sl_sentinel && pad.sky_light[f1] == sl_sentinel
-}
-
-test "ChunkIngestRecord layout, offsets, alignment, and SimpleBitStorage word counts" {
-    assert std.mem.size_of<ChunkIngestRecord>() == 32u64
-    assert INGEST_HEADER_BYTES == 32u64
-    assert INGEST_WRAP_MARKER == 0xFFFF_FFFFu32
-    assert INGEST_RING_OFF_HEAD == 0u64
-    assert INGEST_RING_OFF_TAIL == 64u64
-    assert INGEST_RING_OFF_CAP == 128u64
-    assert INGEST_RING_OFF_DROPPED == 136u64
-    assert INGEST_RING_HEADER_BYTES == 192u64
-
-    assert ingest_align8(0u64) == 0u64
-    assert ingest_align8(1u64) == 8u64
-    assert ingest_align8(2u64) == 8u64
-    assert ingest_align8(8u64) == 8u64
-    assert ingest_align8(9u64) == 16u64
-
-    assert ingest_simple_bit_storage_longs(0u8) == 0u16
-    assert ingest_simple_bit_storage_longs(1u8) == 64u16
-    assert ingest_simple_bit_storage_longs(2u8) == 128u16
-    assert ingest_simple_bit_storage_longs(3u8) == 196u16
-    assert ingest_simple_bit_storage_longs(4u8) == 256u16
-    assert ingest_simple_bit_storage_longs(5u8) == 342u16
-    assert ingest_simple_bit_storage_longs(6u8) == 410u16
-    assert ingest_simple_bit_storage_longs(7u8) == 456u16
-    assert ingest_simple_bit_storage_longs(8u8) == 512u16
-    assert ingest_simple_bit_storage_longs(9u8) == 586u16
-    assert ingest_simple_bit_storage_longs(10u8) == 683u16
-    assert ingest_simple_bit_storage_longs(11u8) == 820u16
-    assert ingest_simple_bit_storage_longs(12u8) == 820u16
-    assert ingest_simple_bit_storage_longs(13u8) == 1024u16
-    assert ingest_simple_bit_storage_longs(14u8) == 1024u16
-    assert ingest_simple_bit_storage_longs(15u8) == 1024u16
-    assert ingest_simple_bit_storage_longs(16u8) == 1024u16
-    assert ingest_simple_bit_storage_longs(17u8) == 0u16
-
-    // Exact wire byte offsets: 0x00 total_bytes, 0x04 op_mode, 0x05 bpe, 0x06 flags,
-    // 0x08 dim, 0x0C sx, 0x10 sy, 0x14 sz, 0x18 palette_len, 0x1A long_count, 0x1C generation.
-    let raw: Vec<u8> = ing_t_make_uniform(-1i32, -12i32, 3i32, 77i32, 42u32, 9001u16, 13u8, 6u8, true)
-    assert std.bytes.load_u32_le(raw.view_of(), 0x00u64) == 40u32
-    assert raw[0x04u64] == INGEST_OP_UNIFORM
-    assert raw[0x05u64] == 0u8
-    assert std.bytes.load_u16_le(raw.view_of(), 0x06u64) == (1u16 | (13u16 << 4u16) | (6u16 << 8u16))
-    assert std.bytes.load_u32_le(raw.view_of(), 0x08u64).to_i32() == -1i32
-    assert std.bytes.load_u32_le(raw.view_of(), 0x0Cu64).to_i32() == -12i32
-    assert std.bytes.load_u32_le(raw.view_of(), 0x10u64).to_i32() == 3i32
-    assert std.bytes.load_u32_le(raw.view_of(), 0x14u64).to_i32() == 77i32
-    assert std.bytes.load_u16_le(raw.view_of(), 0x18u64) == 1u16
-    assert std.bytes.load_u16_le(raw.view_of(), 0x1Au64) == 0u16
-    assert std.bytes.load_u32_le(raw.view_of(), 0x1Cu64) == 42u32
-
-    let hdr: ChunkIngestRecord = match ingest_parse_header(raw.view_of()) {
-        .Ok(h) => h,
-        .Err(_) => {
-            assert false
-            return
-        },
-    }
-    assert hdr.is_player_edit()
-    assert !hdr.has_sky_array() && !hdr.has_block_array() && !hdr.has_biomes()
-    assert hdr.sky_fill_nibble() == 13u8
-    assert hdr.block_fill_nibble() == 6u8
-    assert hdr.dim == -1i32 && hdr.sx == -12i32 && hdr.sy == 3i32 && hdr.sz == 77i32
-    assert hdr.generation == 42u32
-}
-
-test "ingest decodes UNIFORM, UNLOAD_SECTION, and UNLOAD_COLUMN preserving halo" {
-    let pad: PaddedSection = padded_section_new()
-    let empty_biomes: Vec<u32> = Vec.new<u32>()
-    ing_t_seed_halo(mut pad, 0xBEEFu16, 11u8, 12u8)
-
-    let rec_stone: Vec<u8> = ing_t_make_uniform(0i32, 1i32, 2i32, 3i32, 5u32, 777u16, 14u8, 3u8, false)
-    assert ingest_decode_into_padded(rec_stone.view_of(), mut pad, mut empty_biomes.view_of_mut()) is .Ok(_)
-    assert pad.non_air_count == 4096u16
-    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 777u16
-    assert padded_section_get(pad, 15u32, 15u32, 15u32) == 777u16
-    assert pad.sky_light[padded_idx(5u32, 6u32, 7u32).to_u64()] == 14u8
-    assert pad.block_light[padded_idx(5u32, 6u32, 7u32).to_u64()] == 3u8
-    ing_t_assert_halo_untouched(pad, 0xBEEFu16, 11u8, 12u8)
-
-    // Uniform air sets non_air_count = 0.
-    let rec_air: Vec<u8> = ing_t_make_uniform(0i32, 1i32, 2i32, 3i32, 6u32, 0u16, 15u8, 0u8, false)
-    assert ingest_decode_into_padded(rec_air.view_of(), mut pad, mut empty_biomes.view_of_mut()) is .Ok(_)
-    assert pad.non_air_count == 0u16
-    assert padded_section_get(pad, 8u32, 8u32, 8u32) == 0u16
-    ing_t_assert_halo_untouched(pad, 0xBEEFu16, 11u8, 12u8)
-
-    // Re-fill then UNLOAD_SECTION clears interior and light while keeping halo intact.
-    assert ingest_decode_into_padded(rec_stone.view_of(), mut pad, mut empty_biomes.view_of_mut()) is .Ok(_)
-    let ul_sec: Vec<u8> = ing_t_make_unload(INGEST_OP_UNLOAD_SECTION, 0i32, 1i32, 2i32, 3i32, 7u32)
-    match ingest_decode_into_padded(ul_sec.view_of(), mut pad, mut empty_biomes.view_of_mut()) {
-        .Ok(h) => assert h.op_mode == INGEST_OP_UNLOAD_SECTION && h.is_unload() && h.generation == 7u32,
-        .Err(_) => assert false,
-    }
-    assert pad.non_air_count == 0u16
-    assert padded_section_get(pad, 4u32, 4u32, 4u32) == 0u16
-    assert pad.sky_light[padded_idx(4u32, 4u32, 4u32).to_u64()] == 0u8
-    assert pad.block_light[padded_idx(4u32, 4u32, 4u32).to_u64()] == 0u8
-    ing_t_assert_halo_untouched(pad, 0xBEEFu16, 11u8, 12u8)
-
-    // Re-fill then UNLOAD_COLUMN clears interior too.
-    assert ingest_decode_into_padded(rec_stone.view_of(), mut pad, mut empty_biomes.view_of_mut()) is .Ok(_)
-    let ul_col: Vec<u8> = ing_t_make_unload(INGEST_OP_UNLOAD_COLUMN, 0i32, 1i32, 0i32, 3i32, 8u32)
-    match ingest_decode_into_padded(ul_col.view_of(), mut pad, mut empty_biomes.view_of_mut()) {
-        .Ok(h) => assert h.op_mode == INGEST_OP_UNLOAD_COLUMN && h.is_unload() && h.generation == 8u32,
-        .Err(_) => assert false,
-    }
-    assert pad.non_air_count == 0u16
-    ing_t_assert_halo_untouched(pad, 0xBEEFu16, 11u8, 12u8)
-}
-
-test "ingest decodes INDIRECT_PALETTED (including non-power-of-two bpe=3,5,7), light arrays, and biomes" {
-    let bpes: [u8; 4] = [1u8, 3u8, 5u8, 8u8]
-    let pad: PaddedSection = padded_section_new()
-    let biomes_out: [u32; 64] = [0u32; 64]
-
-    let bi: u64 = 0u64
-    while bi < 4u64 {
-        let bpe: u8 = bpes[bi]
-        let pal_cap: u32 = 1u32 << bpe.to_u32()
-        let pal_len: u16 = if pal_cap > 3u32 { (pal_cap - 1u32).to_u16() } else { pal_cap.to_u16() }
-        let pal: Vec<u16> = Vec.filled<u16>(pal_len.to_u64(), 0u16)
-        let pi: u64 = 1u64
-        while pi < pal_len.to_u64() {
-            pal[pi] = (100u64 + pi * 17u64).to_u16()
-            pi += 1u64
-        }
-        let idxs: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
-        let expected_non_air: u16 = 0u16
-        let vi: u64 = 0u64
-        while vi < 4096u64 {
-            let entry: u16 = ((vi * 13u64 + bi) % pal_cap.to_u64()).to_u16()
-            idxs[vi] = entry
-            if entry < pal_len && pal[entry.to_u64()] != 0u16 {
-                expected_non_air += 1u16
-            }
-            vi += 1u64
-        }
-        let packed: Vec<u8> = ing_t_pack_simple_bit_storage(idxs.view_of(), bpe)
-        let long_count: u16 = ingest_simple_bit_storage_longs(bpe)
-        let pal_bytes: u64 = ingest_align8(pal_len.to_u64() * 2u64)
-        let flags: u16 = INGEST_FLAG_HAS_SKY_ARRAY | INGEST_FLAG_HAS_BLOCK_ARRAY | INGEST_FLAG_HAS_BIOMES_64
-        let total: u64 = 32u64 + pal_bytes + packed.len() + 2048u64 + 2048u64 + 256u64
-        let rec: Vec<u8> = Vec.filled<u8>(total, 0u8)
-        let hdr: ChunkIngestRecord = ChunkIngestRecord {
-            total_bytes: total.to_u32(),
-            op_mode: INGEST_OP_INDIRECT_PALETTED,
-            bpe: bpe,
-            flags: flags,
-            dim: 0i32,
-            sx: bi.to_i32(),
-            sy: 0i32,
-            sz: -bi.to_i32(),
-            palette_len: pal_len,
-            long_count: long_count,
-            generation: (bi + 10u64).to_u32(),
-        }
-        assert ingest_write_header(hdr, mut rec.view_of_mut(), 0u64)
-        let k: u64 = 0u64
-        while k < pal_len.to_u64() {
-            let _ = prim.write_u16_le(mut rec.view_of_mut(), 32u64 + k * 2u64, pal[k])
-            k += 1u64
-        }
-        let cur: u64 = 32u64 + pal_bytes
-        k = 0u64
-        while k < packed.len() {
-            rec[cur + k] = packed[k]
-            k += 1u64
-        }
-        cur += packed.len()
-        // Sky light: low nibble = 0xA, high nibble = 0x5.
-        k = 0u64
-        while k < 2048u64 {
-            rec[cur + k] = 0x5Au8
-            k += 1u64
-        }
-        cur += 2048u64
-        // Block light: low nibble = 0x2, high nibble = 0xD.
-        k = 0u64
-        while k < 2048u64 {
-            rec[cur + k] = 0xD2u8
-            k += 1u64
-        }
-        cur += 2048u64
-        k = 0u64
-        while k < 64u64 {
-            let _ = prim.write_u32_le(mut rec.view_of_mut(), cur + k * 4u64, (0x1100u64 + k).to_u32())
-            k += 1u64
-        }
-
-        ing_t_seed_halo(mut pad, 0xCAFEu16, 9u8, 8u8)
-        assert ingest_decode_into_padded(rec.view_of(), mut pad, mut biomes_out) is .Ok(_)
-        assert pad.non_air_count == expected_non_air
-        // Spot check including out-of-palette-len index clamping to 0 and tail word of SimpleBitStorage.
-        let checks: [u64; 5] = [0u64, 1u64, 17u64, 4094u64, 4095u64]
-        let ci: u64 = 0u64
-        while ci < 5u64 {
-            let idx: u64 = checks[ci]
-            let x: u32 = (idx & 15u64).to_u32()
-            let z: u32 = ((idx >> 4u64) & 15u64).to_u32()
-            let y: u32 = (idx >> 8u64).to_u32()
-            let entry: u16 = idxs[idx]
-            let want: u16 = if entry < pal_len { pal[entry.to_u64()] } else { 0u16 }
-            assert padded_section_get(pad, x, y, z) == want
-            ci += 1u64
-        }
-        assert pad.sky_light[padded_idx(1u32, 1u32, 1u32).to_u64()] == 0xAu8
-        assert pad.sky_light[padded_idx(2u32, 1u32, 1u32).to_u64()] == 0x5u8
-        assert pad.block_light[padded_idx(1u32, 1u32, 1u32).to_u64()] == 0x2u8
-        assert pad.block_light[padded_idx(2u32, 1u32, 1u32).to_u64()] == 0xDu8
-        assert biomes_out[0] == 0x1100u32 && biomes_out[63] == 0x113Fu32
-        ing_t_assert_halo_untouched(pad, 0xCAFEu16, 9u8, 8u8)
-        bi += 1u64
-    }
-    assert bi == 4u64
-}
-
-test "ingest decodes DIRECT_GLOBAL across all bpe in 9..=16" {
-    let pad: PaddedSection = padded_section_new()
-    let empty_biomes: Vec<u32> = Vec.new<u32>()
-    let bpe: u8 = 9u8
-    while bpe <= 16u8 {
-        let mask: u32 = (1u32 << bpe.to_u32()) - 1u32
-        let vals: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
-        let non_air: u16 = 0u16
-        let i: u64 = 0u64
-        while i < 4096u64 {
-            let v: u16 = (((i * 257u64 + bpe.to_u64()) & mask.to_u64())).to_u16()
-            vals[i] = v
-            if v != 0u16 {
-                non_air += 1u16
-            }
-            i += 1u64
-        }
-        let packed: Vec<u8> = ing_t_pack_simple_bit_storage(vals.view_of(), bpe)
-        let long_count: u16 = ingest_simple_bit_storage_longs(bpe)
-        let total: u64 = 32u64 + packed.len()
-        let rec: Vec<u8> = Vec.filled<u8>(total, 0u8)
-        let hdr: ChunkIngestRecord = ChunkIngestRecord {
-            total_bytes: total.to_u32(),
-            op_mode: INGEST_OP_DIRECT_GLOBAL,
-            bpe: bpe,
-            flags: 0u16,
-            dim: 1i32,
-            sx: 0i32,
-            sy: 0i32,
-            sz: 0i32,
-            palette_len: 0u16,
-            long_count: long_count,
-            generation: bpe.to_u32(),
-        }
-        assert ingest_write_header(hdr, mut rec.view_of_mut(), 0u64)
-        let k: u64 = 0u64
-        while k < packed.len() {
-            rec[32u64 + k] = packed[k]
-            k += 1u64
-        }
-        assert ingest_decode_into_padded(rec.view_of(), mut pad, mut empty_biomes.view_of_mut()) is .Ok(_)
-        assert pad.non_air_count == non_air
-        assert padded_section_get(pad, 0u32, 0u32, 0u32) == vals[0u64]
-        assert padded_section_get(pad, 15u32, 15u32, 15u32) == vals[4095u64]
-        assert padded_section_get(pad, 7u32, 9u32, 11u32) == vals[section_idx(7u32, 9u32, 11u32).to_u64()]
-        bpe += 1u8
-    }
-    assert bpe == 17u8
-}
-
-test "ingest decodes LEGACY_1710_SPLIT with and without optional MSB array" {
-    let pad: PaddedSection = padded_section_new()
-    let empty_biomes: Vec<u32> = Vec.new<u32>()
-
-    // Without MSB: 32 + 4096 (lsb) + 2048 (meta) = 6176 B.
-    let rec_no_msb: Vec<u8> = Vec.filled<u8>(6176u64, 0u8)
-    let hdr0: ChunkIngestRecord = ChunkIngestRecord {
-        total_bytes: 6176u32,
-        op_mode: INGEST_OP_LEGACY_1710_SPLIT,
-        bpe: 0u8,
-        flags: 15u16 << INGEST_FLAG_SKY_FILL_SHIFT,
-        dim: 0i32,
-        sx: 0i32,
-        sy: 4i32,
-        sz: 0i32,
-        palette_len: 0u16,
-        long_count: 0u16,
-        generation: 1u32,
-    }
-    assert ingest_write_header(hdr0, mut rec_no_msb.view_of_mut(), 0u64)
-    // Even x=0, y=1, z=2 -> lsb=0x23 (wool), meta low nibble=0x0E (red).
-    let i_even: u64 = section_idx(0u32, 1u32, 2u32).to_u64()
-    // Odd x=1, y=1, z=2 -> lsb=0x05 (planks), meta high nibble=0x03 (jungle).
-    let i_odd: u64 = section_idx(1u32, 1u32, 2u32).to_u64()
-    rec_no_msb[32u64 + i_even] = 0x23u8
-    rec_no_msb[32u64 + i_odd] = 0x05u8
-    rec_no_msb[32u64 + 4096u64 + (i_even >> 1u64)] = 0x3Eu8
-    assert ingest_decode_into_padded(rec_no_msb.view_of(), mut pad, mut empty_biomes.view_of_mut()) is .Ok(_)
-    assert pad.non_air_count == 2u16
-    assert padded_section_get(pad, 0u32, 1u32, 2u32) == ((0x23u16 << 4u16) | 0x0Eu16)
-    assert padded_section_get(pad, 1u32, 1u32, 2u32) == ((0x05u16 << 4u16) | 0x03u16)
-    assert padded_section_get(pad, 2u32, 1u32, 2u32) == 0u16
-
-    // With MSB: 32 + 4096 (lsb) + 2048 (msb) + 2048 (meta) = 8224 B.
-    let rec_msb: Vec<u8> = Vec.filled<u8>(8224u64, 0u8)
-    let hdr1: ChunkIngestRecord = ChunkIngestRecord {
-        total_bytes: 8224u32,
-        op_mode: INGEST_OP_LEGACY_1710_SPLIT,
-        bpe: 0u8,
-        flags: INGEST_FLAG_LEGACY_HAS_MSB,
-        dim: 0i32,
-        sx: 0i32,
-        sy: 4i32,
-        sz: 0i32,
-        palette_len: 0u16,
-        long_count: 0u16,
-        generation: 2u32,
-    }
-    assert ingest_write_header(hdr1, mut rec_msb.view_of_mut(), 0u64)
-    rec_msb[32u64 + i_even] = 0xABu8
-    rec_msb[32u64 + i_odd] = 0xCDu8
-    rec_msb[32u64 + 4096u64 + (i_even >> 1u64)] = 0xF9u8
-    rec_msb[32u64 + 4096u64 + 2048u64 + (i_even >> 1u64)] = 0x74u8
-    assert ingest_decode_into_padded(rec_msb.view_of(), mut pad, mut empty_biomes.view_of_mut()) is .Ok(_)
-    assert pad.non_air_count == 2u16
-    assert padded_section_get(pad, 0u32, 1u32, 2u32) == 0x9AB4u16
-    assert padded_section_get(pad, 1u32, 1u32, 2u32) == 0xFCD7u16
-}
-
-test "ingest rejects malformed headers, bounds, and undersized buffers atomically" {
-    let pad: PaddedSection = padded_section_new()
-    padded_section_fill(mut pad, 0x1234u16, 5u8, 6u8)
-    let empty_biomes: Vec<u32> = Vec.new<u32>()
-
-    let short: [u8; 4] = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
-    assert ingest_parse_header(short) == .Err(.WrapMarker)
-
-    let tiny: [u8; 16] = [0u8; 16]
-    assert ingest_parse_header(tiny) == .Err(.Truncated)
-
-    // Unaligned total_bytes.
-    let bad: Vec<u8> = ing_t_make_uniform(0i32, 0i32, 0i32, 0i32, 1u32, 1u16, 0u8, 0u8, false)
-    let _ = prim.write_u32_le(mut bad.view_of_mut(), 0u64, 36u32)
-    assert ingest_decode_into_padded(bad.view_of(), mut pad, mut empty_biomes.view_of_mut()) == .Err(.Unaligned)
-
-    // Length mismatch (48 vs expected 40).
-    let bigger: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
-    let i: u64 = 0u64
-    while i < 40u64 { bigger[i] = bad[i]; i += 1u64 }
-    let _ = prim.write_u32_le(mut bigger.view_of_mut(), 0u64, 48u32)
-    assert ingest_decode_into_padded(bigger.view_of(), mut pad, mut empty_biomes.view_of_mut()) == .Err(.LengthMismatch)
-
-    // Unknown op_mode.
-    let _ = prim.write_u32_le(mut bad.view_of_mut(), 0u64, 40u32)
-    bad[4u64] = 99u8
-    assert ingest_parse_header(bad.view_of()) == .Err(.UnknownOpMode)
-
-    // Reserved flag bit rejected.
-    bad[4u64] = INGEST_OP_UNIFORM
-    let _ = prim.write_u16_le(mut bad.view_of_mut(), 6u64, 0x2000u16)
-    assert ingest_parse_header(bad.view_of()) == .Err(.InvalidFlags)
-
-    // Legacy MSB flag rejected on non-legacy op_mode.
-    let _ = prim.write_u16_le(mut bad.view_of_mut(), 6u64, INGEST_FLAG_LEGACY_HAS_MSB)
-    assert ingest_parse_header(bad.view_of()) == .Err(.InvalidFlags)
-
-    // Invalid indirect palette_len > (1 << bpe).
-    assert ingest_expected_bytes(INGEST_OP_INDIRECT_PALETTED, 1u8, 0u16, 3u16, 64u16) == .Err(.InvalidPaletteLen)
-    // Invalid direct bpe < 9.
-    assert ingest_expected_bytes(INGEST_OP_DIRECT_GLOBAL, 8u8, 0u16, 0u16, 512u16) == .Err(.InvalidBpe)
-    // Invalid long_count.
-    assert ingest_expected_bytes(INGEST_OP_DIRECT_GLOBAL, 16u8, 0u16, 0u16, 512u16) == .Err(.InvalidLongCount)
-    // Unload with sky array flag rejected.
-    assert ingest_expected_bytes(INGEST_OP_UNLOAD_SECTION, 0u8, INGEST_FLAG_HAS_SKY_ARRAY, 0u16, 0u16) == .Err(.InvalidFlags)
-
-    // Partial biome slice (length 16 < 64) rejected without touching pad.
-    let with_bio: Vec<u8> = Vec.filled<u8>(40u64 + 256u64, 0u8)
-    let hb: ChunkIngestRecord = ChunkIngestRecord {
-        total_bytes: 296u32,
-        op_mode: INGEST_OP_UNIFORM,
-        bpe: 0u8,
-        flags: INGEST_FLAG_HAS_BIOMES_64,
         dim: 0i32,
         sx: 0i32,
         sy: 0i32,
@@ -475,601 +17,730 @@ test "ingest rejects malformed headers, bounds, and undersized buffers atomicall
         long_count: 0u16,
         generation: 1u32,
     }
-    assert ingest_write_header(hb, mut with_bio.view_of_mut(), 0u64)
-    let small_bio: [u32; 16] = [0u32; 16]
-    assert ingest_decode_into_padded(with_bio.view_of(), mut pad, mut small_bio) == .Err(.BiomesBufferTooSmall)
-    // Destination untouched by every failed decode above.
-    assert padded_section_get(pad, 3u32, 3u32, 3u32) == 0x1234u16
+}
 
-    // Undersized PaddedSection fails closed.
-    let bad_pad: PaddedSection = PaddedSection {
+/// Zero-filled record of `header.total_bytes` bytes starting with `header`.
+priv fn blank_record(header: ChunkIngestRecord) -> Vec<u8> {
+    let record: Vec<u8> = Vec.filled<u8>(header.total_bytes.to_u64(), 0u8)
+    assert ingest_write_header(header, mut record.view_of_mut(), 0u64)
+    record
+}
+
+priv fn uniform_record(generation: u32, state: u16, sky_fill: u16, block_fill: u16) -> Vec<u8> {
+    let record: Vec<u8> = blank_record(ChunkIngestRecord {
+        flags: (sky_fill << 4u16) | (block_fill << 8u16),
+        generation: generation,
+        ..uniform_header()
+    })
+    let _ = prim.write_u16_le(mut record.view_of_mut(), 32u64, state)
+    record
+}
+
+priv fn unload_record(op_mode: u8, generation: u32) -> Vec<u8> {
+    blank_record(ChunkIngestRecord {
+        total_bytes: 32u32,
+        op_mode: op_mode,
+        palette_len: 0u16,
+        generation: generation,
+        ..uniform_header()
+    })
+}
+
+/// Packs `4,096` YZX-ordered entries into non-spanning little-endian words (Minecraft 1.16+), with every
+/// unused high bit set so a decoder that reads across a word boundary gets garbage.
+priv fn pack_non_spanning(entries: [u16], bpe: u64) -> Vec<u8> {
+    let per_word: u64 = 64u64 / bpe
+    let out: Vec<u8> = Vec.new<u8>()
+    let next: u64 = 0u64
+    while next < 4096u64 {
+        let word: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+        for lane in 0..per_word {
+            if next < 4096u64 {
+                let field: u64 = ((1u64 << bpe) - 1u64) << (lane * bpe)
+                word = (word & (0xFFFF_FFFF_FFFF_FFFFu64 ^ field)) | (entries[next].to_u64() << (lane * bpe))
+                next += 1u64
+            }
+        }
+        for byte in 0..8u64 {
+            out.push(((word >> (byte * 8u64)) & 0xFFu64).to_u8())
+        }
+    }
+    out
+}
+
+priv fn copy_into(mut dst: [u8], off: u64, src: [u8]) {
+    for i in 0..src.len() {
+        dst[off + i] = src[i]
+    }
+}
+
+/// Asserts all `4,096` interior states equal `want` (YZX order) and `non_air_count` matches it.
+priv fn assert_interior_states(pad: PaddedSection, want: [u16]) {
+    let non_air: u16 = 0u16
+    for i in 0..4096u64 {
+        let got: u16 = padded_section_get(pad, (i & 15u64).to_u32(), (i >> 8u64).to_u32(), ((i >> 4u64) & 15u64).to_u32())
+        assert got == want[i]
+        if want[i] != 0u16 { non_air += 1u16 }
+    }
+    assert pad.non_air_count == non_air
+}
+
+priv fn assert_interior_filled(pad: PaddedSection, state: u16, block_light: u8, sky_light: u8) {
+    for y in 1..=16u32 {
+        for z in 1..=16u32 {
+            for x in 1..=16u32 {
+                let i: u64 = padded_idx(x, y, z).to_u64()
+                assert pad.states[i] == state
+                assert pad.block_light[i] == block_light
+                assert pad.sky_light[i] == sky_light
+            }
+        }
+    }
+    assert pad.non_air_count == (if state == 0u16 { 0u16 } else { 4096u16 })
+}
+
+priv fn assert_halo_filled(pad: PaddedSection, state: u16, block_light: u8, sky_light: u8) {
+    for y in 0..18u32 {
+        for z in 0..18u32 {
+            for x in 0..18u32 {
+                let interior: bool = x >= 1u32 && x <= 16u32 && y >= 1u32 && y <= 16u32 && z >= 1u32 && z <= 16u32
+                if !interior {
+                    let i: u64 = padded_idx(x, y, z).to_u64()
+                    assert pad.states[i] == state && pad.block_light[i] == block_light && pad.sky_light[i] == sky_light
+                }
+            }
+        }
+    }
+}
+
+test "record header fields sit at the byte offsets ChunkIngestBridge.java writes" {
+    let header: ChunkIngestRecord = ChunkIngestRecord {
+        total_bytes: 0x0000_0830u32,
+        op_mode: INGEST_OP_INDIRECT_PALETTED,
+        bpe: 4u8,
+        flags: 0x06D1u16,
+        dim: -1i32,
+        sx: -12i32,
+        sy: 3i32,
+        sz: 77i32,
+        palette_len: 5u16,
+        long_count: 256u16,
+        generation: 0x0102_0304u32,
+    }
+    let record: Vec<u8> = blank_record(header)
+    let wire: [u8; 32] = [
+        0x30u8, 0x08u8, 0x00u8, 0x00u8, 0x01u8, 0x04u8, 0xD1u8, 0x06u8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xF4u8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x03u8, 0x00u8, 0x00u8, 0x00u8, 0x4Du8, 0x00u8, 0x00u8, 0x00u8,
+        0x05u8, 0x00u8, 0x00u8, 0x01u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8,
+    ]
+    for i in 0..32u64 {
+        assert record[i] == wire[i]
+    }
+    assert ingest_parse_header(record.view_of()) == .Ok(header)
+
+    assert header.is_player_edit()
+    assert header.sky_fill_nibble() == 13u8
+    assert header.block_fill_nibble() == 6u8
+    assert !header.has_sky_array() && !header.has_block_array() && !header.has_legacy_msb() && !header.has_biomes()
+
+    let too_short: [u8; 39] = [0xAAu8; 39]
+    assert !ingest_write_header(header, mut too_short, 8u64)
+    assert too_short[8] == 0xAAu8
+}
+
+test "ring cursor offsets match HostAbi.java" {
+    let ring: Vec<u8> = Vec.filled<u8>(192u64 + 64u64, 0xFFu8)
+    assert ingest_ring_init(mut ring.view_of_mut(), 64u64)
+    assert ingest_ring_push_raw(mut ring.view_of_mut(), uniform_record(1u32, 7u16, 0u16, 0u16).view_of())
+    assert !ingest_ring_push_raw(mut ring.view_of_mut(), uniform_record(2u32, 7u16, 0u16, 0u16).view_of())
+    assert std.bytes.load_u64_le(ring.view_of(), 0u64) == 40u64
+    assert std.bytes.load_u64_le(ring.view_of(), 64u64) == 0u64
+    assert std.bytes.load_u64_le(ring.view_of(), 128u64) == 64u64
+    assert std.bytes.load_u64_le(ring.view_of(), 136u64) == 1u64
+    assert std.bytes.load_u32_le(ring.view_of(), 192u64) == 40u32
+}
+
+test "SimpleBitStorage word count is ceil(4096 / floor(64 / bpe)) for every bpe" {
+    let words: [u16; 18] = [
+        0u16, 64u16, 128u16, 196u16, 256u16, 342u16, 410u16, 456u16, 512u16,
+        586u16, 683u16, 820u16, 820u16, 1024u16, 1024u16, 1024u16, 1024u16, 0u16,
+    ]
+    for bpe in 0..18u64 {
+        assert ingest_simple_bit_storage_longs(bpe.to_u8()) == words[bpe]
+    }
+}
+
+test "uniform and unload records replace the whole interior and leave the halo alone" {
+    let pad: PaddedSection = padded_section_new()
+    let no_biomes: [u32; 0] = []
+    padded_section_fill(mut pad, 0xBEEFu16, 11u8, 12u8)
+
+    let stone: Vec<u8> = uniform_record(5u32, 777u16, 14u16, 3u16)
+    assert ingest_decode_into_padded(stone.view_of(), mut pad, mut no_biomes) is .Ok(_)
+    assert_interior_filled(pad, 777u16, 3u8, 14u8)
+    assert_halo_filled(pad, 0xBEEFu16, 11u8, 12u8)
+
+    let air: Vec<u8> = uniform_record(6u32, 0u16, 15u16, 0u16)
+    assert ingest_decode_into_padded(air.view_of(), mut pad, mut no_biomes) is .Ok(_)
+    assert_interior_filled(pad, 0u16, 0u8, 15u8)
+
+    let unload_ops: [u8; 2] = [INGEST_OP_UNLOAD_SECTION, INGEST_OP_UNLOAD_COLUMN]
+    for op in unload_ops {
+        assert ingest_decode_into_padded(stone.view_of(), mut pad, mut no_biomes) is .Ok(_)
+        let unload: Vec<u8> = unload_record(op, 7u32)
+        let decoded: Result<ChunkIngestRecord, IngestError> = ingest_decode_into_padded(unload.view_of(), mut pad, mut no_biomes)
+        assert decoded is .Ok(header) && header.is_unload() && header.op_mode == op && header.generation == 7u32
+        assert_interior_filled(pad, 0u16, 0u8, 0u8)
+        assert_halo_filled(pad, 0xBEEFu16, 11u8, 12u8)
+    }
+}
+
+test "paletted records decode every voxel and turn out-of-palette indices into air" {
+    let pad: PaddedSection = padded_section_new()
+    let no_biomes: [u32; 0] = []
+    // (bpe, palette_len, total_bytes = 32 + palette padded to 8 + words * 8).
+    let shapes: [(u8, u16, u32); 6] = [
+        (1u8, 2u16, 552u32),
+        (3u8, 7u16, 1616u32),
+        (4u8, 5u16, 2096u32),
+        (5u8, 31u16, 2832u32),
+        (7u8, 100u16, 3880u32),
+        (8u8, 256u16, 4640u32),
+    ]
+    for shape in shapes {
+        let bpe: u64 = shape.0.to_u64()
+        let palette_len: u64 = shape.1.to_u64()
+        let record: Vec<u8> = blank_record(ChunkIngestRecord {
+            total_bytes: shape.2,
+            op_mode: INGEST_OP_INDIRECT_PALETTED,
+            bpe: shape.0,
+            palette_len: shape.1,
+            long_count: ingest_simple_bit_storage_longs(shape.0),
+            ..uniform_header()
+        })
+        // Palette entry 0 is air, entry p is state 100 + 17p.
+        for p in 1..palette_len {
+            let _ = prim.write_u16_le(mut record.view_of_mut(), 32u64 + p * 2u64, (100u64 + p * 17u64).to_u16())
+        }
+        let indices: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+        let want: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+        for i in 0..4096u64 {
+            let p: u64 = (i * 13u64 + (i >> 8u64)) % (1u64 << bpe)
+            indices[i] = p.to_u16()
+            want[i] = if p == 0u64 || p >= palette_len { 0u16 } else { (100u64 + p * 17u64).to_u16() }
+        }
+        let words: Vec<u8> = pack_non_spanning(indices.view_of(), bpe)
+        let words_off: u64 = record.len() - words.len()
+        copy_into(mut record.view_of_mut(), words_off, words.view_of())
+
+        padded_section_fill(mut pad, 0xCAFEu16, 9u8, 8u8)
+        assert ingest_decode_into_padded(record.view_of(), mut pad, mut no_biomes) is .Ok(_)
+        assert_interior_states(pad, want.view_of())
+        assert_halo_filled(pad, 0xCAFEu16, 9u8, 8u8)
+    }
+}
+
+test "direct records decode every voxel for bpe 9 to 16" {
+    let pad: PaddedSection = padded_section_new()
+    let no_biomes: [u32; 0] = []
+    for bpe in 9..=16u64 {
+        let states: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+        for i in 0..4096u64 {
+            states[i] = ((i * 257u64 + bpe) & ((1u64 << bpe) - 1u64)).to_u16()
+        }
+        let words: Vec<u8> = pack_non_spanning(states.view_of(), bpe)
+        let record: Vec<u8> = blank_record(ChunkIngestRecord {
+            total_bytes: (32u64 + words.len()).to_u32(),
+            op_mode: INGEST_OP_DIRECT_GLOBAL,
+            bpe: bpe.to_u8(),
+            palette_len: 0u16,
+            long_count: ingest_simple_bit_storage_longs(bpe.to_u8()),
+            ..uniform_header()
+        })
+        copy_into(mut record.view_of_mut(), 32u64, words.view_of())
+        assert ingest_decode_into_padded(record.view_of(), mut pad, mut no_biomes) is .Ok(_)
+        assert_interior_states(pad, states.view_of())
+    }
+}
+
+test "1.7.10 split records combine the MSB, LSB, and metadata arrays into one state" {
+    let pad: PaddedSection = padded_section_new()
+    let no_biomes: [u32; 0] = []
+    let legacy: ChunkIngestRecord = ChunkIngestRecord {
+        total_bytes: 6176u32,
+        op_mode: INGEST_OP_LEGACY_1710_SPLIT,
+        palette_len: 0u16,
+        ..uniform_header()
+    }
+    // Voxels (0, 1, 2) and (1, 1, 2) are entries 288 and 289, sharing nibble byte 144.
+    let lsb: u64 = 32u64
+    let want: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
+
+    // Red wool (35:14) then jungle planks (5:3).
+    let without_msb: Vec<u8> = blank_record(legacy)
+    without_msb[lsb + 288u64] = 35u8
+    without_msb[lsb + 289u64] = 5u8
+    without_msb[lsb + 4096u64 + 144u64] = 0x3Eu8
+    want[288] = 0x023Eu16
+    want[289] = 0x0053u16
+    assert ingest_decode_into_padded(without_msb.view_of(), mut pad, mut no_biomes) is .Ok(_)
+    assert_interior_states(pad, want.view_of())
+
+    let with_msb: Vec<u8> = blank_record(ChunkIngestRecord {
+        total_bytes: 8224u32, flags: INGEST_FLAG_LEGACY_HAS_MSB, ..legacy
+    })
+    with_msb[lsb + 288u64] = 0xABu8
+    with_msb[lsb + 289u64] = 0xCDu8
+    with_msb[lsb + 4096u64 + 144u64] = 0xF9u8
+    with_msb[lsb + 4096u64 + 2048u64 + 144u64] = 0x74u8
+    want[288] = 0x9AB4u16
+    want[289] = 0xFCD7u16
+    assert ingest_decode_into_padded(with_msb.view_of(), mut pad, mut no_biomes) is .Ok(_)
+    assert_interior_states(pad, want.view_of())
+}
+
+test "sky light, block light, and biomes follow the voxel body in that order" {
+    let pad: PaddedSection = padded_section_new()
+    let extras: u16 = INGEST_FLAG_HAS_SKY_ARRAY | INGEST_FLAG_HAS_BLOCK_ARRAY | INGEST_FLAG_HAS_BIOMES_64
+    // (header, body bytes between the 32 byte header and the sky array).
+    let layouts: [(ChunkIngestRecord, u64); 5] = [
+        (ChunkIngestRecord { total_bytes: 4392u32, flags: extras, ..uniform_header() }, 8u64),
+        (ChunkIngestRecord {
+            total_bytes: 6448u32, op_mode: INGEST_OP_INDIRECT_PALETTED, bpe: 4u8, palette_len: 5u16, long_count: 256u16,
+            flags: extras, ..uniform_header()
+        }, 2064u64),
+        (ChunkIngestRecord {
+            total_bytes: 12576u32, op_mode: INGEST_OP_DIRECT_GLOBAL, bpe: 15u8, palette_len: 0u16, long_count: 1024u16,
+            flags: extras, ..uniform_header()
+        }, 8192u64),
+        (ChunkIngestRecord {
+            total_bytes: 10528u32, op_mode: INGEST_OP_LEGACY_1710_SPLIT, palette_len: 0u16, flags: extras, ..uniform_header()
+        }, 6144u64),
+        (ChunkIngestRecord {
+            total_bytes: 12576u32, op_mode: INGEST_OP_LEGACY_1710_SPLIT, palette_len: 0u16,
+            flags: extras | INGEST_FLAG_LEGACY_HAS_MSB, ..uniform_header()
+        }, 8192u64),
+    ]
+    for layout in layouts {
+        let record: Vec<u8> = blank_record(layout.0)
+        let sky: u64 = 32u64 + layout.1
+        let block: u64 = sky + 2048u64
+        for i in 0..2048u64 {
+            record[sky + i] = ((i * 3u64 + 1u64) & 0xFFu64).to_u8()
+            record[block + i] = ((i * 7u64 + 5u64) & 0xFFu64).to_u8()
+        }
+        for i in 0..64u64 {
+            let _ = prim.write_u32_le(mut record.view_of_mut(), block + 2048u64 + i * 4u64, (0x89AB_CD00u64 + i).to_u32())
+        }
+        let biomes: [u32; 65] = [0xDEAD_BEEFu32; 65]
+        padded_section_fill(mut pad, 0u16, 9u8, 8u8)
+        assert ingest_decode_into_padded(record.view_of(), mut pad, mut biomes) is .Ok(_)
+        for i in 0..4096u64 {
+            let padded: u64 = padded_idx(
+                (i & 15u64).to_u32() + 1u32, (i >> 8u64).to_u32() + 1u32, ((i >> 4u64) & 15u64).to_u32() + 1u32,
+            ).to_u64()
+            let nibble: u64 = (i & 1u64) * 4u64
+            assert pad.sky_light[padded].to_u64() == ((((i >> 1u64) * 3u64 + 1u64) >> nibble) & 15u64)
+            assert pad.block_light[padded].to_u64() == ((((i >> 1u64) * 7u64 + 5u64) >> nibble) & 15u64)
+        }
+        assert_halo_filled(pad, 0u16, 9u8, 8u8)
+        assert biomes[0] == 0x89AB_CD00u32 && biomes[31] == 0x89AB_CD1Fu32 && biomes[63] == 0x89AB_CD3Fu32
+        assert biomes[64] == 0xDEAD_BEEFu32
+
+        // A caller that does not want biomes passes an empty slice.
+        let no_biomes: [u32; 0] = []
+        assert ingest_decode_into_padded(record.view_of(), mut pad, mut no_biomes) is .Ok(_)
+    }
+}
+
+test "header fields that do not fit the op mode are rejected with the matching error" {
+    let msb: u16 = INGEST_FLAG_LEGACY_HAS_MSB
+    // (op_mode, bpe, flags, palette_len, long_count, error).
+    let cases: [(u8, u8, u16, u16, u16, IngestError); 37] = [
+        (99u8, 0u8, 0u16, 1u16, 0u16, .UnknownOpMode),
+        (INGEST_OP_UNIFORM, 0u8, 0x2000u16, 1u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNIFORM, 0u8, 0x4000u16, 1u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNIFORM, 0u8, 0x8000u16, 1u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNIFORM, 0u8, msb, 1u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNIFORM, 1u8, 0u16, 1u16, 0u16, .InvalidBpe),
+        (INGEST_OP_UNIFORM, 0u8, 0u16, 0u16, 0u16, .InvalidPaletteLen),
+        (INGEST_OP_UNIFORM, 0u8, 0u16, 2u16, 0u16, .InvalidPaletteLen),
+        (INGEST_OP_UNIFORM, 0u8, 0u16, 1u16, 1u16, .InvalidLongCount),
+        (INGEST_OP_INDIRECT_PALETTED, 4u8, msb, 5u16, 256u16, .InvalidFlags),
+        (INGEST_OP_INDIRECT_PALETTED, 0u8, 0u16, 1u16, 0u16, .InvalidBpe),
+        (INGEST_OP_INDIRECT_PALETTED, 9u8, 0u16, 256u16, 586u16, .InvalidBpe),
+        (INGEST_OP_INDIRECT_PALETTED, 4u8, 0u16, 0u16, 256u16, .InvalidPaletteLen),
+        (INGEST_OP_INDIRECT_PALETTED, 1u8, 0u16, 3u16, 64u16, .InvalidPaletteLen),
+        (INGEST_OP_INDIRECT_PALETTED, 8u8, 0u16, 257u16, 512u16, .InvalidPaletteLen),
+        (INGEST_OP_INDIRECT_PALETTED, 4u8, 0u16, 5u16, 255u16, .InvalidLongCount),
+        (INGEST_OP_INDIRECT_PALETTED, 4u8, 0u16, 5u16, 257u16, .InvalidLongCount),
+        (INGEST_OP_DIRECT_GLOBAL, 16u8, msb, 0u16, 1024u16, .InvalidFlags),
+        (INGEST_OP_DIRECT_GLOBAL, 8u8, 0u16, 0u16, 512u16, .InvalidBpe),
+        (INGEST_OP_DIRECT_GLOBAL, 17u8, 0u16, 0u16, 0u16, .InvalidBpe),
+        (INGEST_OP_DIRECT_GLOBAL, 16u8, 0u16, 1u16, 1024u16, .InvalidPaletteLen),
+        (INGEST_OP_DIRECT_GLOBAL, 16u8, 0u16, 0u16, 512u16, .InvalidLongCount),
+        (INGEST_OP_LEGACY_1710_SPLIT, 12u8, 0u16, 0u16, 0u16, .InvalidBpe),
+        (INGEST_OP_LEGACY_1710_SPLIT, 0u8, 0u16, 1u16, 0u16, .InvalidPaletteLen),
+        (INGEST_OP_LEGACY_1710_SPLIT, 0u8, 0u16, 0u16, 768u16, .InvalidLongCount),
+        (INGEST_OP_UNLOAD_SECTION, 1u8, 0u16, 0u16, 0u16, .InvalidBpe),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, 0u16, 1u16, 0u16, .InvalidPaletteLen),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, 0u16, 0u16, 1u16, .InvalidLongCount),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, INGEST_FLAG_HAS_SKY_ARRAY, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, INGEST_FLAG_HAS_BLOCK_ARRAY, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, msb, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_SECTION, 0u8, INGEST_FLAG_HAS_BIOMES_64, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_COLUMN, 1u8, 0u16, 0u16, 0u16, .InvalidBpe),
+        (INGEST_OP_UNLOAD_COLUMN, 0u8, 0u16, 1u16, 0u16, .InvalidPaletteLen),
+        (INGEST_OP_UNLOAD_COLUMN, 0u8, 0u16, 0u16, 1u16, .InvalidLongCount),
+        (INGEST_OP_UNLOAD_COLUMN, 0u8, INGEST_FLAG_HAS_SKY_ARRAY, 0u16, 0u16, .InvalidFlags),
+        (INGEST_OP_UNLOAD_COLUMN, 0u8, INGEST_FLAG_HAS_BIOMES_64, 0u16, 0u16, .InvalidFlags),
+    ]
+    for c in cases {
+        assert ingest_expected_bytes(c.0, c.1, c.2, c.3, c.4) == .Err(c.5)
+    }
+}
+
+test "a rejected record leaves the section and biome buffer untouched" {
+    let pad: PaddedSection = padded_section_new()
+    padded_section_fill(mut pad, 0x1234u16, 5u8, 6u8)
+    let biomes: [u32; 64] = [0xDEAD_BEEFu32; 64]
+    let good: Vec<u8> = uniform_record(1u32, 99u16, 1u16, 2u16)
+
+    for cut in 0..40u64 {
+        assert ingest_decode_into_padded(good.view_of()[0u64..cut], mut pad, mut biomes) == .Err(.Truncated)
+    }
+    // (declared total_bytes, error) inside a 48 byte buffer holding one 40 byte record.
+    let lengths: [(u32, IngestError); 7] = [
+        (0u32, .Truncated),
+        (24u32, .Truncated),
+        (56u32, .Truncated),
+        (36u32, .Unaligned),
+        (32u32, .LengthMismatch),
+        (48u32, .LengthMismatch),
+        (0xFFFF_FFFFu32, .WrapMarker),
+    ]
+    let buffer: [u8; 48] = [0u8; 48]
+    copy_into(mut buffer, 0u64, good.view_of())
+    for length in lengths {
+        let _ = prim.write_u32_le(mut buffer, 0u64, length.0)
+        assert ingest_decode_into_padded(buffer, mut pad, mut biomes) == .Err(length.1)
+    }
+    assert ingest_parse_header(buffer[0u64..4u64]) == .Err(.WrapMarker)
+
+    let with_biomes: Vec<u8> = blank_record(ChunkIngestRecord {
+        total_bytes: 296u32, flags: INGEST_FLAG_HAS_BIOMES_64, ..uniform_header()
+    })
+    for short in 1..64u64 {
+        assert ingest_decode_into_padded(with_biomes.view_of(), mut pad, mut biomes[0u64..short]) == .Err(.BiomesBufferTooSmall)
+    }
+
+    assert_interior_filled(pad, 0x1234u16, 5u8, 6u8)
+    for biome in biomes {
+        assert biome == 0xDEAD_BEEFu32
+    }
+
+    let undersized: PaddedSection = PaddedSection {
         states: Vec.new<u16>(),
         block_light: Vec.new<u8>(),
         sky_light: Vec.new<u8>(),
         non_air_count: 0u16,
     }
-    let ok_rec: Vec<u8> = ing_t_make_uniform(0i32, 0i32, 0i32, 0i32, 1u32, 1u16, 0u8, 0u8, false)
-    assert ingest_decode_into_padded(ok_rec.view_of(), mut bad_pad, mut empty_biomes.view_of_mut()) == .Err(.InvalidDestination)
+    assert ingest_decode_into_padded(good.view_of(), mut undersized, mut biomes) == .Err(.InvalidDestination)
 }
 
-test "ingest ring handles push, pop, wrap marker at boundary, overflow drop, and drain" {
-    let cap: u64 = 128u64
+priv fn ring_with_cursors(cap: u64, tail: u64, head: u64) -> Vec<u8> {
     let ring: Vec<u8> = Vec.filled<u8>(INGEST_RING_HEADER_BYTES + cap, 0u8)
     assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    assert ingest_ring_is_valid(ring.view_of())
-    assert ingest_ring_available(ring.view_of()) == 0u64
-    assert ingest_ring_peek(ring.view_of()) is .Empty
+    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, tail)
+    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, head)
+    ring
+}
 
-    let r1: Vec<u8> = ing_t_make_uniform(0i32, 1i32, 0i32, 0i32, 1u32, 11u16, 15u8, 0u8, false)
-    let r2: Vec<u8> = ing_t_make_uniform(0i32, 2i32, 0i32, 0i32, 2u32, 22u16, 15u8, 0u8, false)
-    let r3: Vec<u8> = ing_t_make_uniform(0i32, 3i32, 0i32, 0i32, 3u32, 33u16, 15u8, 0u8, false)
-    let r4: Vec<u8> = ing_t_make_uniform(0i32, 4i32, 0i32, 0i32, 4u32, 44u16, 15u8, 0u8, false)
+priv fn ring_head(ring: [u8]) -> u64 {
+    std.bytes.load_u64_le(ring, INGEST_RING_OFF_HEAD)
+}
 
-    // 40 + 40 + 40 = 120 <= 128 (8 B tail gap remains).
-    assert ingest_ring_push_raw(mut ring.view_of_mut(), r1.view_of())
-    assert ingest_ring_push_raw(mut ring.view_of_mut(), r2.view_of())
-    assert ingest_ring_push_raw(mut ring.view_of_mut(), r3.view_of())
-    // 4th cannot fit (needs 8 B wrap + 40 B = 48 > 8 free); increments dropped.
-    assert !ingest_ring_push_raw(mut ring.view_of_mut(), r4.view_of())
-    assert ingest_ring_dropped(ring.view_of()) == 1u64
+priv fn ring_tail(ring: [u8]) -> u64 {
+    std.bytes.load_u64_le(ring, INGEST_RING_OFF_TAIL)
+}
 
+priv fn store_ring_word(mut ring: [u8], pos: u64, word: u32) {
+    let _ = prim.write_u32_le(mut ring, INGEST_RING_HEADER_BYTES + pos, word)
+}
+
+/// Pops one record and returns its generation, or `0` when nothing was decoded.
+priv fn pop_generation(mut ring: [u8], mut pad: PaddedSection) -> u32 {
+    let no_biomes: [u32; 0] = []
+    match ingest_ring_pop_into(mut ring, mut pad, mut no_biomes) {
+        .Record(header) => header.generation,
+        _ => 0u32,
+    }
+}
+
+/// Drains up to `max_records`, refusing generation `stop_at`, and returns the result with the accepted generations.
+priv fn drain_generations(mut ring: [u8], max_records: u32, stop_at: u32) -> (IngestDrainResult, Vec<u32>) {
+    let seen: Vec<u32> = Vec.new<u32>()
+    let result: IngestDrainResult = ingest_ring_drain(mut ring, max_records, |header: ChunkIngestRecord, raw: [u8]| -> bool {
+        assert ingest_parse_header(raw) == .Ok(header)
+        if header.generation == stop_at { return false }
+        seen.push(header.generation)
+        true
+    })
+    (result, move seen)
+}
+
+test "ring delivers records in order across a wrap marker and counts the ones that do not fit" {
     let pad: PaddedSection = padded_section_new()
-    let empty_bio: Vec<u32> = Vec.new<u32>()
+    let ring: Vec<u8> = ring_with_cursors(128u64, 0u64, 0u64)
+    assert ingest_ring_peek(ring.view_of()) == .Empty
+    assert ingest_ring_push_raw(mut ring.view_of_mut(), unload_record(INGEST_OP_UNLOAD_SECTION, 1u32).view_of())
+    assert ingest_ring_push_raw(mut ring.view_of_mut(), uniform_record(2u32, 2u16, 0u16, 0u16).view_of())
+    assert ingest_ring_push_raw(mut ring.view_of_mut(), uniform_record(3u32, 3u16, 0u16, 0u16).view_of())
+    let fourth: Vec<u8> = uniform_record(4u32, 4u16, 0u16, 0u16)
 
-    // Pop r1 and r2 -> frees 80 B; tail=80, head=120.
-    match ingest_ring_pop_into(mut ring.view_of_mut(), mut pad, mut empty_bio.view_of_mut()) {
-        .Record(h) => assert h.generation == 1u32 && padded_section_get(pad, 0u32, 0u32, 0u32) == 11u16,
-        _ => assert false,
-    }
-    match ingest_ring_pop_into(mut ring.view_of_mut(), mut pad, mut empty_bio.view_of_mut()) {
-        .Record(h) => assert h.generation == 2u32 && padded_section_get(pad, 0u32, 0u32, 0u32) == 22u16,
-        _ => assert false,
-    }
+    // 112 of 128 bytes are used, so the 40 byte record needs the 16 byte gap plus 40 bytes at the start.
+    assert !ingest_ring_push_raw(mut ring.view_of_mut(), fourth.view_of())
+    assert ingest_ring_dropped(ring.view_of()) == 1u64
+    assert pop_generation(mut ring.view_of_mut(), mut pad) == 1u32
+    assert !ingest_ring_push_raw(mut ring.view_of_mut(), fourth.view_of())
+    assert ingest_ring_dropped(ring.view_of()) == 2u64
+    assert ring_head(ring.view_of()) == 112u64
 
-    // Push r4 -> must emit wrap marker at offset 192 + 120 and place r4 at 192 + 0.
-    assert ingest_ring_push_raw(mut ring.view_of_mut(), r4.view_of())
-    assert std.bytes.load_u32_le(ring.view_of(), INGEST_RING_HEADER_BYTES + 120u64) == INGEST_WRAP_MARKER
+    assert pop_generation(mut ring.view_of_mut(), mut pad) == 2u32
+    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 2u16
+    assert ingest_ring_push_raw(mut ring.view_of_mut(), fourth.view_of())
+    assert std.bytes.load_u32_le(ring.view_of(), INGEST_RING_HEADER_BYTES + 112u64) == INGEST_WRAP_MARKER
+    assert ring_head(ring.view_of()) == 168u64
 
-    // Drain r3 and wrapped r4 with early-stop check first (stop on r4).
-    let seen_gens: Vec<u32> = Vec.new<u32>()
-    let d1: IngestDrainResult = ingest_ring_drain(
-        mut ring.view_of_mut(),
-        10u32,
-        |hdr: ChunkIngestRecord, _raw: [u8]| -> bool {
-            if hdr.generation == 4u32 {
-                return false
-            }
-            seen_gens.push(hdr.generation)
-            true
-        },
-    )
-    assert d1.records_drained == 1u32
-    assert d1.stopped_early
-    assert d1.wraps_skipped == 0u32
-    assert d1.error is .None
-    assert std.bytes.load_u64_le(ring.view_of(), INGEST_RING_OFF_TAIL) == 120u64
-
-    // Drain remaining r4 across wrap marker.
-    let d2: IngestDrainResult = ingest_ring_drain(
-        mut ring.view_of_mut(),
-        10u32,
-        |hdr: ChunkIngestRecord, raw: [u8]| -> bool {
-            assert ingest_decode_into_padded(raw, mut pad, mut empty_bio.view_of_mut()) is .Ok(_)
-            seen_gens.push(hdr.generation)
-            true
-        },
-    )
-    assert d2.records_drained == 1u32
-    assert d2.wraps_skipped == 1u32
-    assert !d2.stopped_early
-    assert d2.error is .None
-    assert std.bytes.load_u64_le(ring.view_of(), INGEST_RING_OFF_TAIL) == 168u64
+    assert pop_generation(mut ring.view_of_mut(), mut pad) == 3u32
+    assert pop_generation(mut ring.view_of_mut(), mut pad) == 4u32
+    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 4u16
+    assert ring_tail(ring.view_of()) == 168u64
     assert ingest_ring_available(ring.view_of()) == 0u64
-    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 44u16
+}
 
-    // Standalone wrap marker reaching head commits tail and returns Empty on pop.
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, 120u64)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, 128u64)
-    let _ = prim.write_u32_le(mut ring.view_of_mut(), INGEST_RING_HEADER_BYTES + 120u64, INGEST_WRAP_MARKER)
-    assert ingest_ring_pop_into(mut ring.view_of_mut(), mut pad, mut empty_bio.view_of_mut()) == .Empty
-    assert std.bytes.load_u64_le(ring.view_of(), INGEST_RING_OFF_TAIL) == 128u64
+test "push refuses records whose declared length is wrong and counts records larger than the ring" {
+    let ring: Vec<u8> = ring_with_cursors(64u64, 0u64, 0u64)
+    let record: Vec<u8> = uniform_record(1u32, 1u16, 0u16, 0u16)
+    let declared: [u32; 3] = [32u32, 48u32, INGEST_WRAP_MARKER]
+    for length in declared {
+        let _ = prim.write_u32_le(mut record.view_of_mut(), 0u64, length)
+        assert !ingest_ring_push_raw(mut ring.view_of_mut(), record.view_of())
+    }
+    assert ingest_ring_dropped(ring.view_of()) == 0u64
 
-    // Corrupt wrap at offset 0 fails closed with CorruptWrap.
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let _ = prim.write_u32_le(mut ring.view_of_mut(), INGEST_RING_HEADER_BYTES, INGEST_WRAP_MARKER)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, 128u64)
-    assert ingest_ring_peek(ring.view_of()) == .Error(.CorruptWrap)
+    let larger_than_ring: Vec<u8> = blank_record(ChunkIngestRecord {
+        total_bytes: 296u32, flags: INGEST_FLAG_HAS_BIOMES_64, ..uniform_header()
+    })
+    assert !ingest_ring_push_raw(mut ring.view_of_mut(), larger_than_ring.view_of())
+    assert ingest_ring_dropped(ring.view_of()) == 1u64
+    assert ring_head(ring.view_of()) == 0u64
+}
+
+test "drain honours the record limit, a refusing callback, and wrap markers" {
+    let ring: Vec<u8> = ring_with_cursors(128u64, 80u64, 80u64)
+    for generation in 1..=3u32 {
+        assert ingest_ring_push_raw(mut ring.view_of_mut(), uniform_record(generation, 1u16, 0u16, 0u16).view_of())
+    }
+    let ok: IngestDrainResult = IngestDrainResult { records_drained: 1u32, wraps_skipped: 0u32, stopped_early: false, error: .None }
+
+    let limited: (IngestDrainResult, Vec<u32>) = drain_generations(mut ring.view_of_mut(), 1u32, 0u32)
+    assert limited.0 == ok
+    assert limited.1 == [1u32]
+    assert ring_tail(ring.view_of()) == 120u64
+
+    // Generation 2 sits behind the wrap marker; refusing it must leave both unread.
+    let refused: (IngestDrainResult, Vec<u32>) = drain_generations(mut ring.view_of_mut(), 9u32, 2u32)
+    assert refused.0 == IngestDrainResult { records_drained: 0u32, stopped_early: true, ..ok }
+    assert ring_tail(ring.view_of()) == 120u64
+
+    let rest: (IngestDrainResult, Vec<u32>) = drain_generations(mut ring.view_of_mut(), 9u32, 0u32)
+    assert rest.0 == IngestDrainResult { records_drained: 2u32, wraps_skipped: 1u32, ..ok }
+    assert rest.1 == [2u32, 3u32]
+    assert ingest_ring_available(ring.view_of()) == 0u64
+}
+
+test "a corrupt record stops drain and pop without moving the tail" {
+    let pad: PaddedSection = padded_section_new()
+    let no_biomes: [u32; 0] = []
+    let short_biomes: [u32; 16] = [0u32; 16]
+    let ring: Vec<u8> = ring_with_cursors(512u64, 0u64, 0u64)
+    let with_biomes: Vec<u8> = blank_record(ChunkIngestRecord {
+        total_bytes: 296u32, flags: INGEST_FLAG_HAS_BIOMES_64, ..uniform_header()
+    })
+    assert ingest_ring_push_raw(mut ring.view_of_mut(), with_biomes.view_of())
+    assert ingest_ring_pop_into(mut ring.view_of_mut(), mut pad, mut short_biomes) == .Error(.BiomesBufferTooSmall)
+    assert ring_tail(ring.view_of()) == 0u64
+
+    ring[INGEST_RING_HEADER_BYTES + 4u64] = 99u8
+    assert ingest_ring_pop_into(mut ring.view_of_mut(), mut pad, mut no_biomes) == .Error(.UnknownOpMode)
+    let drained: (IngestDrainResult, Vec<u32>) = drain_generations(mut ring.view_of_mut(), 9u32, 0u32)
+    assert drained.0 == IngestDrainResult {
+        records_drained: 0u32, wraps_skipped: 0u32, stopped_early: false, error: .Some(.UnknownOpMode),
+    }
+    assert ring_tail(ring.view_of()) == 0u64
+}
+
+test "a wrap marker with nothing after it is consumed as empty" {
+    let pad: PaddedSection = padded_section_new()
+    let no_biomes: [u32; 0] = []
+    let popped: Vec<u8> = ring_with_cursors(128u64, 120u64, 128u64)
+    store_ring_word(mut popped.view_of_mut(), 120u64, INGEST_WRAP_MARKER)
+    let drained: Vec<u8> = popped.clone()
+
+    assert ingest_ring_pop_into(mut popped.view_of_mut(), mut pad, mut no_biomes) == .Empty
+    assert ring_tail(popped.view_of()) == 128u64
+
+    let result: (IngestDrainResult, Vec<u32>) = drain_generations(mut drained.view_of_mut(), 9u32, 0u32)
+    assert result.0 == IngestDrainResult { records_drained: 0u32, wraps_skipped: 1u32, stopped_early: false, error: .None }
+    assert ring_tail(drained.view_of()) == 128u64
+}
+
+test "peek reports broken framing instead of reading outside the committed bytes" {
+    // (tail, head, first word at tail, word at position 0, error) in a 128 byte ring.
+    let cases: [(u64, u64, u32, u32, IngestError); 7] = [
+        // Record would run past the end of the ring, then past head.
+        (120u64, 160u64, 40u32, 0u32, .Truncated),
+        (0u64, 40u64, 48u32, 48u32, .Truncated),
+        (0u64, 40u64, 24u32, 24u32, .Truncated),
+        (0u64, 40u64, 36u32, 36u32, .Unaligned),
+        // Wrap marker at position 0, wrap gap past head, and two markers in a row.
+        (0u64, 128u64, INGEST_WRAP_MARKER, INGEST_WRAP_MARKER, .CorruptWrap),
+        (112u64, 120u64, INGEST_WRAP_MARKER, 0u32, .CorruptWrap),
+        (120u64, 168u64, INGEST_WRAP_MARKER, INGEST_WRAP_MARKER, .CorruptWrap),
+    ]
+    for c in cases {
+        let ring: Vec<u8> = ring_with_cursors(128u64, c.0, c.1)
+        store_ring_word(mut ring.view_of_mut(), 0u64, c.3)
+        store_ring_word(mut ring.view_of_mut(), c.0, c.2)
+        assert ingest_ring_peek(ring.view_of()) == .Error(c.4)
+    }
+}
+
+test "rings with an impossible capacity or cursors are refused" {
+    let buffer: Vec<u8> = Vec.filled<u8>(INGEST_RING_HEADER_BYTES + 128u64, 0xAAu8)
+    let bad_caps: [u64; 4] = [0u64, 24u64, 100u64, 136u64]
+    for cap in bad_caps {
+        assert !ingest_ring_init(mut buffer.view_of_mut(), cap)
+        assert buffer[0] == 0xAAu8
+        let ring: Vec<u8> = ring_with_cursors(128u64, 0u64, 0u64)
+        let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_CAP, cap)
+        assert !ingest_ring_is_valid(ring.view_of())
+    }
+    assert !ingest_ring_init(mut buffer.slice_mut(0u64, 191u64), 32u64)
+    assert !ingest_ring_is_valid(buffer.view_of()[0u64..191u64])
+
+    // (cap, tail, head): misaligned cursors, tail ahead of head, and more unread bytes than capacity.
+    let bad_cursors: [(u64, u64, u64); 6] = [
+        (128u64, 0u64, 44u64),
+        (128u64, 4u64, 40u64),
+        (128u64, 64u64, 0u64),
+        (128u64, 0u64, 136u64),
+        (96u64, 64u64, 0u64),
+        (96u64, 0u64, 104u64),
+    ]
+    for c in bad_cursors {
+        let ring: Vec<u8> = ring_with_cursors(c.0, c.1, c.2)
+        assert !ingest_ring_is_valid(ring.view_of())
+        assert ingest_ring_available(ring.view_of()) == 0u64
+        assert ingest_ring_peek(ring.view_of()) == .Error(.InvalidRing)
+        assert !ingest_ring_push_raw(mut ring.view_of_mut(), uniform_record(1u32, 1u16, 0u16, 0u16).view_of())
+        assert !ingest_ring_commit_tail(mut ring.view_of_mut(), c.2)
+    }
+}
+
+test "commit_tail only accepts aligned positions between the old tail and head" {
+    let caps: [u64; 2] = [128u64, 96u64]
+    for cap in caps {
+        let ring: Vec<u8> = ring_with_cursors(cap, 40u64, 80u64)
+        let refused: [u64; 4] = [32u64, 44u64, 88u64, 0u64]
+        for tail in refused {
+            assert !ingest_ring_commit_tail(mut ring.view_of_mut(), tail)
+            assert ring_tail(ring.view_of()) == 40u64
+        }
+        assert ingest_ring_commit_tail(mut ring.view_of_mut(), 40u64)
+        assert ingest_ring_commit_tail(mut ring.view_of_mut(), 80u64)
+        assert ring_tail(ring.view_of()) == 80u64
+    }
+}
+
+test "power of two rings keep working when the u64 cursors wrap past zero" {
+    let pad: PaddedSection = padded_section_new()
+    let record: Vec<u8> = uniform_record(55u32, 0x00A1u16, 12u16, 3u16)
+
+    // 40 bytes below 2^64: the record ends exactly at cursor 0.
+    let exact: Vec<u8> = ring_with_cursors(128u64, 0xFFFF_FFFF_FFFF_FFD8u64, 0xFFFF_FFFF_FFFF_FFD8u64)
+    assert ingest_ring_push_raw(mut exact.view_of_mut(), record.view_of())
+    assert ring_head(exact.view_of()) == 0u64
+    assert ingest_ring_available(exact.view_of()) == 40u64
+    assert pop_generation(mut exact.view_of_mut(), mut pad) == 55u32
+    assert ring_tail(exact.view_of()) == 0u64
+
+    // 8 bytes below 2^64: the wrap marker fills the gap and the record starts at cursor 0.
+    let gap: Vec<u8> = ring_with_cursors(128u64, 0xFFFF_FFFF_FFFF_FFF8u64, 0xFFFF_FFFF_FFFF_FFF8u64)
+    assert ingest_ring_push_raw(mut gap.view_of_mut(), record.view_of())
+    assert ring_head(gap.view_of()) == 40u64
+    assert ingest_ring_available(gap.view_of()) == 48u64
+    let peeked: IngestPeekResult = ingest_ring_peek(gap.view_of())
+    assert peeked is .Record(span) && span.wrapped && span.record_offset == 192u64 && span.record_len == 40u64 && span.next_tail == 40u64
+    assert !ingest_ring_commit_tail(mut gap.view_of_mut(), 0xFFFF_FFFF_FFFF_FFF0u64)
+    assert !ingest_ring_commit_tail(mut gap.view_of_mut(), 48u64)
+    assert ingest_ring_commit_tail(mut gap.view_of_mut(), 0u64)
+    assert ingest_ring_commit_tail(mut gap.view_of_mut(), 40u64)
+}
+
+test "rings of any other capacity wrap by remainder and drop records at the cursor limit" {
+    let pad: PaddedSection = padded_section_new()
+    let ring: Vec<u8> = ring_with_cursors(96u64, 0u64, 0u64)
+    for generation in 1..=5u32 {
+        assert ingest_ring_push_raw(mut ring.view_of_mut(), uniform_record(generation, generation.to_u16(), 0u16, 0u16).view_of())
+        assert pop_generation(mut ring.view_of_mut(), mut pad) == generation
+        assert padded_section_get(pad, 15u32, 15u32, 15u32) == generation.to_u16()
+    }
+    // Two records per 96 byte lap, each lap ending in a 16 byte gap.
+    assert ring_tail(ring.view_of()) == 232u64
+
+    let at_limit: Vec<u8> = ring_with_cursors(96u64, 0xFFFF_FFFF_FFFF_FFE0u64, 0xFFFF_FFFF_FFFF_FFE0u64)
+    assert !ingest_ring_push_raw(mut at_limit.view_of_mut(), uniform_record(1u32, 1u16, 0u16, 0u16).view_of())
+    assert ingest_ring_dropped(at_limit.view_of()) == 1u64
 }
 
 @budget(max_heap_allocs: 0)
-priv fn ing_t_zero_alloc_probe(
+priv fn decode_and_pop_without_allocating(
     mut ring: [u8],
-    uniform_rec: [u8],
-    indirect_rec: [u8],
-    direct_rec: [u8],
-    legacy_rec: [u8],
-    unload_rec: [u8],
+    records: [Vec<u8>],
     mut pad: PaddedSection,
     mut biomes: [u32],
 ) -> u32 {
-    let acc: u32 = 0u32
-    if ingest_decode_into_padded(uniform_rec, mut pad, mut biomes) is .Ok(h) { acc += h.generation }
-    if ingest_decode_into_padded(indirect_rec, mut pad, mut biomes) is .Ok(h) { acc += h.generation }
-    if ingest_decode_into_padded(direct_rec, mut pad, mut biomes) is .Ok(h) { acc += h.generation }
-    if ingest_decode_into_padded(legacy_rec, mut pad, mut biomes) is .Ok(h) { acc += h.generation }
-    if ingest_decode_into_padded(unload_rec, mut pad, mut biomes) is .Ok(h) { acc += h.generation }
-    if ingest_ring_push_raw(mut ring, uniform_rec) {
-        match ingest_ring_pop_into(mut ring, mut pad, mut biomes) {
-            .Record(h) => { acc += h.generation },
-            _ => {},
-        }
+    let generations: u32 = 0u32
+    for record in records {
+        if ingest_decode_into_padded(record.view_of(), mut pad, mut biomes) is .Ok(header) { generations += header.generation }
     }
-    acc
+    if ingest_ring_push_raw(mut ring, records[0].view_of()) && ingest_ring_pop_into(mut ring, mut pad, mut biomes) is .Record(header) {
+        generations += header.generation
+    }
+    generations
 }
 
-test "ingest steady-state decode and ring pop perform zero heap allocations" {
-    let cap: u64 = 128u64
-    let ring: Vec<u8> = Vec.filled<u8>(INGEST_RING_HEADER_BYTES + cap, 0u8)
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let rec_u: Vec<u8> = ing_t_make_uniform(0i32, 0i32, 0i32, 0i32, 1u32, 55u16, 15u8, 4u8, false)
-    let rec_ul: Vec<u8> = ing_t_make_unload(INGEST_OP_UNLOAD_SECTION, 0i32, 0i32, 0i32, 0i32, 5u32)
-
-    let ind_longs: u16 = ingest_simple_bit_storage_longs(4u8)
-    let ind_total: u64 = 32u64 + 8u64 + ind_longs.to_u64() * 8u64
-    let rec_i: Vec<u8> = Vec.filled<u8>(ind_total, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: ind_total.to_u32(),
-            op_mode: INGEST_OP_INDIRECT_PALETTED,
-            bpe: 4u8,
-            flags: 0u16,
-            dim: 0i32,
-            sx: 0i32,
-            sy: 0i32,
-            sz: 0i32,
-            palette_len: 2u16,
-            long_count: ind_longs,
-            generation: 2u32,
-        },
-        mut rec_i.view_of_mut(),
-        0u64,
-    )
-    let _ = prim.write_u16_le(mut rec_i.view_of_mut(), 34u64, 7u16)
-
-    let dir_longs: u16 = ingest_simple_bit_storage_longs(10u8)
-    let dir_total: u64 = 32u64 + dir_longs.to_u64() * 8u64
-    let rec_d: Vec<u8> = Vec.filled<u8>(dir_total, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: dir_total.to_u32(),
-            op_mode: INGEST_OP_DIRECT_GLOBAL,
-            bpe: 10u8,
-            flags: 0u16,
-            dim: 0i32,
-            sx: 0i32,
-            sy: 0i32,
-            sz: 0i32,
-            palette_len: 0u16,
-            long_count: dir_longs,
-            generation: 3u32,
-        },
-        mut rec_d.view_of_mut(),
-        0u64,
-    )
-
-    let rec_l: Vec<u8> = Vec.filled<u8>(6176u64, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: 6176u32,
-            op_mode: INGEST_OP_LEGACY_1710_SPLIT,
-            bpe: 0u8,
-            flags: 0u16,
-            dim: 0i32,
-            sx: 0i32,
-            sy: 0i32,
-            sz: 0i32,
-            palette_len: 0u16,
-            long_count: 0u16,
-            generation: 4u32,
-        },
-        mut rec_l.view_of_mut(),
-        0u64,
-    )
-
+test "decoding every op mode and popping the ring never allocate" {
+    let records: [Vec<u8>; 5] = [
+        uniform_record(1u32, 55u16, 15u16, 4u16),
+        blank_record(ChunkIngestRecord {
+            total_bytes: 2088u32, op_mode: INGEST_OP_INDIRECT_PALETTED, bpe: 4u8, palette_len: 2u16, long_count: 256u16,
+            generation: 2u32, ..uniform_header()
+        }),
+        blank_record(ChunkIngestRecord {
+            total_bytes: 5496u32, op_mode: INGEST_OP_DIRECT_GLOBAL, bpe: 10u8, palette_len: 0u16, long_count: 683u16,
+            generation: 3u32, ..uniform_header()
+        }),
+        blank_record(ChunkIngestRecord {
+            total_bytes: 6176u32, op_mode: INGEST_OP_LEGACY_1710_SPLIT, palette_len: 0u16, generation: 4u32, ..uniform_header()
+        }),
+        unload_record(INGEST_OP_UNLOAD_SECTION, 5u32),
+    ]
     let pad: PaddedSection = padded_section_new()
     let biomes: [u32; 64] = [0u32; 64]
-    let res: u32 = ing_t_zero_alloc_probe(
-        mut ring.view_of_mut(),
-        rec_u.view_of(),
-        rec_i.view_of(),
-        rec_d.view_of(),
-        rec_l.view_of(),
-        rec_ul.view_of(),
-        mut pad,
-        mut biomes,
-    )
-    assert res == 16u32
-}
-
-priv fn ing_t_pack_poisoned(values: [u16], bpe: u8) -> Vec<u8> {
-    let longs: u64 = ingest_simple_bit_storage_longs(bpe).to_u64()
-    let out: Vec<u8> = Vec.filled<u8>(longs * 8u64, 0xFFu8)
-    let b: u64 = bpe.to_u64()
-    let epl: u64 = 64u64 / b
-    let mask: u64 = if bpe == 16u8 { 0xFFFFu64 } else { (1u64 << b) - 1u64 }
-    let idx: u64 = 0u64
-    while idx < 4096u64 {
-        let wi: u64 = idx / epl
-        let lane: u64 = idx % epl
-        let off: u64 = wi * 8u64
-        let shift: u64 = lane * b
-        let cur: u64 = std.bytes.load_u64_le(out.view_of(), off)
-        let cleared: u64 = cur & (0xFFFF_FFFF_FFFF_FFFFu64 ^ (mask << shift))
-        let v: u64 = values[idx].to_u64() & mask
-        let _ = prim.write_u64_le(mut out.view_of_mut(), off, cleared | (v << shift))
-        idx += 1u64
-    }
-    out
-}
-
-test "ingest Java ChunkIngestBridge wire parity for bpe 0, 4, 8, 12, 15 and OOB palette" {
-    let pad: PaddedSection = padded_section_new()
-    let biomes_out: [u32; 64] = [0u32; 64]
-
-    // bpe = 0 (OP_UNIFORM) with sky + block + biomes (4,392 B) at negative coords (-1, -4, -1)
-    // and non-zero trailing palette padding bytes 34..40.
-    let u_flags: u16 = INGEST_FLAG_HAS_SKY_ARRAY | INGEST_FLAG_HAS_BLOCK_ARRAY | INGEST_FLAG_HAS_BIOMES_64 | INGEST_FLAG_PLAYER_EDIT
-    let u_rec: Vec<u8> = Vec.filled<u8>(4392u64, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: 4392u32,
-            op_mode: INGEST_OP_UNIFORM,
-            bpe: 0u8,
-            flags: u_flags,
-            dim: -1i32,
-            sx: -1i32,
-            sy: -4i32,
-            sz: -1i32,
-            palette_len: 1u16,
-            long_count: 0u16,
-            generation: 77u32,
-        },
-        mut u_rec.view_of_mut(),
-        0u64,
-    )
-    let _ = prim.write_u16_le(mut u_rec.view_of_mut(), 32u64, 0x1234u16)
-    let p_i: u64 = 34u64
-    while p_i < 40u64 { u_rec[p_i] = 0xEEu8; p_i += 1u64 }
-    let li: u64 = 0u64
-    while li < 2048u64 {
-        u_rec[40u64 + li] = ((li * 3u64 + 1u64) & 0xFFu64).to_u8()
-        u_rec[40u64 + 2048u64 + li] = ((li * 7u64 + 5u64) & 0xFFu64).to_u8()
-        li += 1u64
-    }
-    let bi: u64 = 0u64
-    while bi < 64u64 {
-        let _ = prim.write_u32_le(mut u_rec.view_of_mut(), 40u64 + 4096u64 + bi * 4u64, (0x89AB_CD00u64 + bi).to_u32())
-        bi += 1u64
-    }
-    match ingest_decode_into_padded(u_rec.view_of(), mut pad, mut biomes_out) {
-        .Ok(h) => {
-            assert h.dim == -1i32 && h.sx == -1i32 && h.sy == -4i32 && h.sz == -1i32
-            assert h.is_player_edit() && h.has_sky_array() && h.has_block_array() && h.has_biomes()
-        },
-        .Err(_) => assert false,
-    }
-    assert pad.non_air_count == 4096u16
-    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 0x1234u16
-    assert padded_section_get(pad, 15u32, 15u32, 15u32) == 0x1234u16
-    assert pad.sky_light[padded_idx(1u32, 1u32, 1u32).to_u64()] == 1u8
-    assert pad.sky_light[padded_idx(2u32, 1u32, 1u32).to_u64()] == 0u8
-    assert pad.block_light[padded_idx(1u32, 1u32, 1u32).to_u64()] == 5u8
-    assert biomes_out[0] == 0x89AB_CD00u32 && biomes_out[63] == 0x89AB_CD3Fu32
-
-    // bpe = 4 with odd palette_len = 5 (10 B padded to 16 B) matching CrossLangWireTest,
-    // including OOB indices 5..=15 mapping to 0 air.
-    let pal4: [u16; 5] = [0u16, 1u16, 0x0042u16, 0x7FFFu16, 0xBEEFu16]
-    let idx4: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
-    let exp_na4: u16 = 0u16
-    let vi: u64 = 0u64
-    while vi < 4096u64 {
-        let e: u16 = (vi & 15u64).to_u16()
-        idx4[vi] = e
-        if e < 5u16 && pal4[e.to_u64()] != 0u16 {
-            exp_na4 += 1u16
-        }
-        vi += 1u64
-    }
-    let pk4: Vec<u8> = ing_t_pack_poisoned(idx4.view_of(), 4u8)
-    assert pk4.len() == 2048u64
-    let r4: Vec<u8> = Vec.filled<u8>(32u64 + 16u64 + 2048u64, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: 2096u32,
-            op_mode: INGEST_OP_INDIRECT_PALETTED,
-            bpe: 4u8,
-            flags: 0u16,
-            dim: 0i32,
-            sx: -1i32,
-            sy: -4i32,
-            sz: -1i32,
-            palette_len: 5u16,
-            long_count: 256u16,
-            generation: 78u32,
-        },
-        mut r4.view_of_mut(),
-        0u64,
-    )
-    let k: u64 = 0u64
-    while k < 5u64 { let _ = prim.write_u16_le(mut r4.view_of_mut(), 32u64 + k * 2u64, pal4[k]); k += 1u64 }
-    k = 0u64
-    while k < pk4.len() { r4[48u64 + k] = pk4[k]; k += 1u64 }
-    assert ingest_decode_into_padded(r4.view_of(), mut pad, mut biomes_out) is .Ok(_)
-    assert pad.non_air_count == exp_na4
-    let x: u32 = 0u32
-    while x < 16u32 {
-        let want: u16 = if x < 5u32 { pal4[x.to_u64()] } else { 0u16 }
-        assert padded_section_get(pad, x, 0u32, 0u32) == want
-        assert padded_section_get(pad, x, 15u32, 15u32) == want
-        x += 1u32
-    }
-
-    // bpe = 8 with palette_len = 3 (6 B padded to 8 B), entries 3..=255 all map to 0 air.
-    let pal8: [u16; 3] = [9u16, 0u16, 42u16]
-    let idx8: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
-    let exp_na8: u16 = 0u16
-    vi = 0u64
-    while vi < 4096u64 {
-        let e: u16 = (vi & 255u64).to_u16()
-        idx8[vi] = e
-        if e < 3u16 && pal8[e.to_u64()] != 0u16 { exp_na8 += 1u16 }
-        vi += 1u64
-    }
-    let pk8: Vec<u8> = ing_t_pack_poisoned(idx8.view_of(), 8u8)
-    let r8: Vec<u8> = Vec.filled<u8>(32u64 + 8u64 + 4096u64, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: 4136u32,
-            op_mode: INGEST_OP_INDIRECT_PALETTED,
-            bpe: 8u8,
-            flags: 0u16,
-            dim: 0i32,
-            sx: 0i32,
-            sy: 0i32,
-            sz: 0i32,
-            palette_len: 3u16,
-            long_count: 512u16,
-            generation: 79u32,
-        },
-        mut r8.view_of_mut(),
-        0u64,
-    )
-    k = 0u64
-    while k < 3u64 { let _ = prim.write_u16_le(mut r8.view_of_mut(), 32u64 + k * 2u64, pal8[k]); k += 1u64 }
-    k = 0u64
-    while k < pk8.len() { r8[40u64 + k] = pk8[k]; k += 1u64 }
-    assert ingest_decode_into_padded(r8.view_of(), mut pad, mut biomes_out) is .Ok(_)
-    assert pad.non_air_count == exp_na8
-    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 9u16
-    assert padded_section_get(pad, 1u32, 0u32, 0u32) == 0u16
-    assert padded_section_get(pad, 2u32, 0u32, 0u32) == 42u16
-    assert padded_section_get(pad, 15u32, 0u32, 15u32) == 0u16
-
-    // bpe = 12 (epl = 5, 820 longs) and bpe = 15 (epl = 4, 1024 longs) with poisoned high bits
-    // proving non-spanning SimpleBitStorage (1.16+) does not read across u64 boundaries.
-    let direct_bpes: [u8; 2] = [12u8, 15u8]
-    let dbi: u64 = 0u64
-    while dbi < 2u64 {
-        let bpe: u8 = direct_bpes[dbi]
-        let mask: u16 = ((1u32 << bpe.to_u32()) - 1u32).to_u16()
-        let vals: Vec<u16> = Vec.filled<u16>(4096u64, 0u16)
-        let exp_na: u16 = 0u16
-        vi = 0u64
-        while vi < 4096u64 {
-            let v: u16 = if vi % 19u64 == 0u64 { 0u16 } else { ((vi * 257u64 + 17u64).to_u16()) & mask }
-            vals[vi] = v
-            if v != 0u16 { exp_na += 1u16 }
-            vi += 1u64
-        }
-        let pk: Vec<u8> = ing_t_pack_poisoned(vals.view_of(), bpe)
-        let lc: u16 = ingest_simple_bit_storage_longs(bpe)
-        let tot: u64 = 32u64 + pk.len()
-        let rec: Vec<u8> = Vec.filled<u8>(tot, 0u8)
-        assert ingest_write_header(
-            ChunkIngestRecord {
-                total_bytes: tot.to_u32(),
-                op_mode: INGEST_OP_DIRECT_GLOBAL,
-                bpe: bpe,
-                flags: 0u16,
-                dim: 0i32,
-                sx: -1i32,
-                sy: -4i32,
-                sz: -1i32,
-                palette_len: 0u16,
-                long_count: lc,
-                generation: 80u32 + dbi.to_u32(),
-            },
-            mut rec.view_of_mut(),
-            0u64,
-        )
-        k = 0u64
-        while k < pk.len() { rec[32u64 + k] = pk[k]; k += 1u64 }
-        assert ingest_decode_into_padded(rec.view_of(), mut pad, mut biomes_out) is .Ok(_)
-        assert pad.non_air_count == exp_na
-        vi = 0u64
-        while vi < 4096u64 {
-            let vx: u32 = (vi & 15u64).to_u32()
-            let vz: u32 = ((vi >> 4u64) & 15u64).to_u32()
-            let vy: u32 = (vi >> 8u64).to_u32()
-            assert padded_section_get(pad, vx, vy, vz) == vals[vi]
-            vi += 1u64
-        }
-        dbi += 1u64
-    }
-}
-
-test "ingest LEGACY_1710_SPLIT full tail parity and truncation boundary matrix" {
-    let pad: PaddedSection = padded_section_new()
-    let biomes: [u32; 64] = [0xDEAD_BEEFu32; 64]
-    let full_flags: u16 = INGEST_FLAG_HAS_SKY_ARRAY | INGEST_FLAG_HAS_BLOCK_ARRAY | INGEST_FLAG_HAS_BIOMES_64
-
-    // Without MSB + sky + block + biomes = 10,528 B.
-    let r0: Vec<u8> = Vec.filled<u8>(10528u64, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: 10528u32,
-            op_mode: INGEST_OP_LEGACY_1710_SPLIT,
-            bpe: 0u8,
-            flags: full_flags,
-            dim: -1i32,
-            sx: -1i32,
-            sy: -4i32,
-            sz: -1i32,
-            palette_len: 0u16,
-            long_count: 0u16,
-            generation: 90u32,
-        },
-        mut r0.view_of_mut(),
-        0u64,
-    )
-    r0[32u64 + 4094u64] = 0x12u8
-    r0[32u64 + 4095u64] = 0x34u8
-    r0[32u64 + 4096u64 + 2047u64] = 0xABu8
-    r0[32u64 + 6144u64 + 2047u64] = 0x69u8
-    r0[32u64 + 6144u64 + 2048u64 + 2047u64] = 0xE3u8
-    let _ = prim.write_u32_le(mut r0.view_of_mut(), 32u64 + 6144u64 + 4096u64 + 63u64 * 4u64, 0x0044_5566u32)
-    assert ingest_decode_into_padded(r0.view_of(), mut pad, mut biomes) is .Ok(_)
-    assert pad.non_air_count == 2u16
-    assert padded_section_get(pad, 14u32, 15u32, 15u32) == 0x012Bu16
-    assert padded_section_get(pad, 15u32, 15u32, 15u32) == 0x034Au16
-    assert pad.sky_light[padded_idx(15u32, 16u32, 16u32).to_u64()] == 9u8
-    assert pad.sky_light[padded_idx(16u32, 16u32, 16u32).to_u64()] == 6u8
-    assert pad.block_light[padded_idx(15u32, 16u32, 16u32).to_u64()] == 3u8
-    assert pad.block_light[padded_idx(16u32, 16u32, 16u32).to_u64()] == 14u8
-    assert biomes[63] == 0x0044_5566u32
-
-    // With MSB + sky + block + biomes = 12,576 B.
-    let r1: Vec<u8> = Vec.filled<u8>(12576u64, 0u8)
-    assert ingest_write_header(
-        ChunkIngestRecord {
-            total_bytes: 12576u32,
-            op_mode: INGEST_OP_LEGACY_1710_SPLIT,
-            bpe: 0u8,
-            flags: full_flags | INGEST_FLAG_LEGACY_HAS_MSB,
-            dim: 0i32,
-            sx: 2i32,
-            sy: 3i32,
-            sz: -4i32,
-            palette_len: 0u16,
-            long_count: 0u16,
-            generation: 91u32,
-        },
-        mut r1.view_of_mut(),
-        0u64,
-    )
-    r1[32u64 + 0u64] = 0x55u8
-    r1[32u64 + 4096u64 + 0u64] = 0x0Cu8
-    r1[32u64 + 4096u64 + 2048u64 + 0u64] = 0x07u8
-    let _ = prim.write_u32_le(mut r1.view_of_mut(), 32u64 + 8192u64 + 4096u64, 0x7788_99AAu32)
-    assert ingest_decode_into_padded(r1.view_of(), mut pad, mut biomes) is .Ok(_)
-    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 0xC557u16
-    assert biomes[0] == 0x7788_99AAu32
-
-    // Truncated slices and bogus total_bytes fail atomically without touching destination.
-    padded_section_fill(mut pad, 0x4321u16, 4u8, 8u8)
-    let u_ok: Vec<u8> = ing_t_make_uniform(0i32, 0i32, 0i32, 0i32, 1u32, 99u16, 1u8, 2u8, false)
-    let cut_lens: [u64; 7] = [0u64, 1u64, 3u64, 4u64, 31u64, 32u64, 39u64]
-    let ci: u64 = 0u64
-    while ci < 7u64 {
-        assert ingest_decode_into_padded(u_ok.view_of()[0u64..cut_lens[ci]], mut pad, mut biomes) == .Err(.Truncated)
-        ci += 1u64
-    }
-    let bad_zero: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
-    assert ingest_parse_header(bad_zero.view_of()) == .Err(.Truncated)
-    let _ = prim.write_u32_le(mut bad_zero.view_of_mut(), 0u64, 24u32)
-    assert ingest_parse_header(bad_zero.view_of()) == .Err(.Truncated)
-    assert ingest_decode_into_padded(r1.view_of()[0u64..12575u64], mut pad, mut biomes) == .Err(.Truncated)
-    assert padded_section_get(pad, 0u32, 0u32, 0u32) == 0x4321u16
-    assert biomes[0] == 0x7788_99AAu32
-}
-
-test "ingest ring wrap boundaries, repeated wrap, and u64 cursor wraparound" {
-    let cap: u64 = 128u64
-    let ring: Vec<u8> = Vec.filled<u8>(INGEST_RING_HEADER_BYTES + cap, 0u8)
-    let rec: Vec<u8> = ing_t_make_uniform(-1i32, -1i32, -4i32, -1i32, 55u32, 0x00A1u16, 12u8, 3u8, true)
-    let pad: PaddedSection = padded_section_new()
-    let empty_bio: Vec<u32> = Vec.new<u32>()
-
-    // Missing wrap marker crossing ring end (rem = 8 < rec_len = 40 <= avail = 40).
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, 120u64)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, 160u64)
-    let _ = prim.write_u32_le(mut ring.view_of_mut(), INGEST_RING_HEADER_BYTES + 120u64, 40u32)
-    assert ingest_ring_peek(ring.view_of()) == .Error(.Truncated)
-
-    // Wrap marker with avail < rem (rem = 16, avail = 8).
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, 112u64)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, 120u64)
-    let _ = prim.write_u32_le(mut ring.view_of_mut(), INGEST_RING_HEADER_BYTES + 112u64, INGEST_WRAP_MARKER)
-    assert ingest_ring_peek(ring.view_of()) == .Error(.CorruptWrap)
-
-    // Repeated wrap marker after wrap.
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, 120u64)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, 168u64)
-    let _ = prim.write_u32_le(mut ring.view_of_mut(), INGEST_RING_HEADER_BYTES + 120u64, INGEST_WRAP_MARKER)
-    let _ = prim.write_u32_le(mut ring.view_of_mut(), INGEST_RING_HEADER_BYTES + 0u64, INGEST_WRAP_MARKER)
-    assert ingest_ring_peek(ring.view_of()) == .Error(.CorruptWrap)
-
-    // Corrupted head < tail far apart (head = 0, tail = 64 -> wrapping diff > cap).
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, 64u64)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, 0u64)
-    assert !ingest_ring_is_valid(ring.view_of())
-    assert ingest_ring_peek(ring.view_of()) == .Error(.InvalidRing)
-
-    // Genuine u64 cursor wraparound across u64::MAX -> 0 on power-of-two ring (exact boundary).
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let start_exact: u64 = 0xFFFF_FFFF_FFFF_FFD8u64
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, start_exact)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, start_exact)
-    assert ingest_ring_is_valid(ring.view_of())
-    assert ingest_ring_push_raw(mut ring.view_of_mut(), rec.view_of())
-    assert std.bytes.load_u64_le(ring.view_of(), INGEST_RING_OFF_HEAD) == 0u64
-    assert ingest_ring_available(ring.view_of()) == 40u64
-    match ingest_ring_pop_into(mut ring.view_of_mut(), mut pad, mut empty_bio.view_of_mut()) {
-        .Record(h) => assert h.generation == 55u32 && padded_section_get(pad, 0u32, 0u32, 0u32) == 0x00A1u16,
-        _ => assert false,
-    }
-    assert std.bytes.load_u64_le(ring.view_of(), INGEST_RING_OFF_TAIL) == 0u64
-
-    // Wrap-marker crossing u64::MAX -> 0 (tail = -8 mod 2^64, rem = 8, push 40 B -> head = 40).
-    assert ingest_ring_init(mut ring.view_of_mut(), cap)
-    let start_wrap: u64 = 0xFFFF_FFFF_FFFF_FFF8u64
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_TAIL, start_wrap)
-    let _ = prim.write_u64_le(mut ring.view_of_mut(), INGEST_RING_OFF_HEAD, start_wrap)
-    assert ingest_ring_push_raw(mut ring.view_of_mut(), rec.view_of())
-    assert std.bytes.load_u64_le(ring.view_of(), INGEST_RING_OFF_HEAD) == 40u64
-    assert ingest_ring_available(ring.view_of()) == 48u64
-    match ingest_ring_peek(ring.view_of()) {
-        .Record(sp) => {
-            assert sp.wrapped && sp.record_offset == INGEST_RING_HEADER_BYTES && sp.next_tail == 40u64
-        },
-        _ => assert false,
-    }
-    assert !ingest_ring_commit_tail(mut ring.view_of_mut(), 0xFFFF_FFFF_FFFF_FFF0u64)
-    assert !ingest_ring_commit_tail(mut ring.view_of_mut(), 48u64)
-    assert ingest_ring_commit_tail(mut ring.view_of_mut(), 0u64)
-    assert ingest_ring_commit_tail(mut ring.view_of_mut(), 40u64)
-    assert ingest_ring_available(ring.view_of()) == 0u64
-
-    // Non-power-of-two capacity still rejects u64 cursor overflow cleanly.
-    let ring96: Vec<u8> = Vec.filled<u8>(INGEST_RING_HEADER_BYTES + 96u64, 0u8)
-    assert ingest_ring_init(mut ring96.view_of_mut(), 96u64)
-    let _ = prim.write_u64_le(mut ring96.view_of_mut(), INGEST_RING_OFF_TAIL, 0xFFFF_FFFF_FFFF_FFE0u64)
-    let _ = prim.write_u64_le(mut ring96.view_of_mut(), INGEST_RING_OFF_HEAD, 0xFFFF_FFFF_FFFF_FFE0u64)
-    assert !ingest_ring_push_raw(mut ring96.view_of_mut(), rec.view_of())
-    assert ingest_ring_dropped(ring96.view_of()) == 1u64
+    let ring: Vec<u8> = ring_with_cursors(128u64, 0u64, 0u64)
+    assert decode_and_pop_without_allocating(mut ring.view_of_mut(), records, mut pad, mut biomes) == 16u32
 }

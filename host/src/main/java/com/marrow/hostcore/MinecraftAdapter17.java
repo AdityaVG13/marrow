@@ -5711,7 +5711,7 @@ public final class MinecraftAdapter17 implements
 
     @Override
     public int onBlockInteract(Object player, Object world, Object stack, int x, int y, int z, int face) {
-        return onBlockInteractInternal(0, player, world, null, stack, x, y, z, face);
+        return onBlockInteractInternal(-1, player, world, null, stack, x, y, z, face);
     }
 
     private int onBlockInteractInternal(
@@ -5746,8 +5746,8 @@ public final class MinecraftAdapter17 implements
             frame.putInt(HostAbi.HF_OUT_FLAGS, prevOut & ~cancelMask);
         }
 
-        int effectiveDefId = defId;
-        if (effectiveDefId == 0 && blockObj != null) {
+        int effectiveDefId = 0;
+        if (blockObj != null) {
             WorldEventGate.DefIdResolver resolver = rt.blockDefIdResolver();
             if (resolver != null) {
                 effectiveDefId = resolver.resolveDefId(blockObj);
@@ -5755,6 +5755,9 @@ public final class MinecraftAdapter17 implements
             if (effectiveDefId == 0) {
                 effectiveDefId = lookupBlockDefId(blockObj);
             }
+        }
+        if (effectiveDefId == 0 && defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) {
+            effectiveDefId = defId + 1;
         }
         int out;
         if (effectiveDefId > 0) {
@@ -5821,6 +5824,7 @@ public final class MinecraftAdapter17 implements
         int[] xyz = unpackPosArg(pos);
         boolean isClient = isWorldRemote(level);
         long pos64 = WorldEventGate.packBlockPos(xyz[0], xyz[1], xyz[2]);
+        int wireDefId = (defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) ? (defId + 1) : 0;
         int out = rt.onBlockEvent(
             isClient,
             false,
@@ -5829,7 +5833,7 @@ public final class MinecraftAdapter17 implements
             readWorldDimId(level),
             pos64,
             0,
-            defId,
+            wireDefId,
             0,
             0,
             false,
@@ -5846,6 +5850,7 @@ public final class MinecraftAdapter17 implements
         boolean isClient = isWorldRemote(level);
         long pos64 = WorldEventGate.packBlockPos(xyz[0], xyz[1], xyz[2]);
         boolean fromPassive = rt.worldEventGate().isInPlayerDestroy();
+        int wireDefId = (defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) ? (defId + 1) : 0;
         int out = rt.onBlockEvent(
             isClient,
             fromPassive,
@@ -5854,7 +5859,7 @@ public final class MinecraftAdapter17 implements
             readWorldDimId(level),
             pos64,
             0,
-            defId,
+            wireDefId,
             0,
             0,
             false,
@@ -5875,6 +5880,7 @@ public final class MinecraftAdapter17 implements
         gate.enterPlayerDestroy();
         long pos64 = WorldEventGate.packBlockPos(x, y, z);
         int extraFlags = isPlayerCreative17(player) ? WorldEventGate.EV_FLAG_CREATIVE : 0;
+        int wireDefId = (defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) ? (defId + 1) : 0;
         return applyServerOut(rt.onBlockEvent(
             isWorldRemote(world),
             false,
@@ -5883,7 +5889,7 @@ public final class MinecraftAdapter17 implements
             readWorldDimId(world),
             pos64,
             0,
-            defId,
+            wireDefId,
             0,
             0,
             false,
@@ -5905,20 +5911,20 @@ public final class MinecraftAdapter17 implements
         SymHandles sh = cl != null ? ensureHandles(cl) : this.h;
         Object world = sh != null ? readObjField(sh.iiwmTheWorld, iiwm) : null;
         Object player = sh != null ? readObjField(sh.iiwmThisPlayerMP, iiwm) : null;
-        int defId = 0;
+        int wireDefId = 0;
         if (world != null) {
             Object blockObj = readBlockAt(world, x, y, z);
             if (blockObj != null) {
                 WorldEventGate.DefIdResolver resolver = rt.blockDefIdResolver();
                 if (resolver != null) {
-                    defId = resolver.resolveDefId(blockObj);
+                    wireDefId = resolver.resolveDefId(blockObj);
                 }
-                if (defId == 0) {
-                    defId = lookupBlockDefId(blockObj);
+                if (wireDefId == 0) {
+                    wireDefId = lookupBlockDefId(blockObj);
                 }
             }
         }
-        int out = onPlayerBlockBreak(player, world, x, y, z, defId);
+        int out = onPlayerBlockBreak(player, world, x, y, z, wireDefId > 0 ? (wireDefId - 1) : -1);
         boolean suppress = rt.consumeLastBlockBreakSuppressVanillaDrops();
         if (WorldEventGate.isVetoed(out)) {
             if (rt.worldEventGate().isInPlayerDestroy()) {
@@ -6048,27 +6054,31 @@ public final class MinecraftAdapter17 implements
                 }
             }
         }
-        WorldIdMap17 map = rt.worldIdMap17();
-        Map<Integer, Object> byDef = map.defToBlockObj();
-        Object bound = byDef.get(Integer.valueOf(stateOrDefId));
-        if (bound != null) {
-            return bound;
-        }
-        int maskedDef = stateOrDefId & 0xFFFFF;
-        if (maskedDef != stateOrDefId) {
-            bound = byDef.get(Integer.valueOf(maskedDef));
+        if (stateOrDefId > 0) {
+            int rawDefId = stateOrDefId - 1;
+            int maskedWire = stateOrDefId & 0xFFFFF;
+            int maskedRaw = maskedWire > 0 ? (maskedWire - 1) : -1;
+            WorldIdMap17 map = rt.worldIdMap17();
+            Map<Integer, Object> byDef = map.defToBlockObj();
+            Object bound = byDef.get(Integer.valueOf(rawDefId));
             if (bound != null) {
                 return bound;
             }
-        }
-        int numericId = map.getBlockNumericId(stateOrDefId);
-        if (numericId < 0 && maskedDef != stateOrDefId) {
-            numericId = map.getBlockNumericId(maskedDef);
-        }
-        if (numericId >= 0) {
-            Object reg = readStaticObj(h.blockRegistryGet);
-            if (reg != null && h.regGetObjectById != null) {
-                return invokeObjInt(h.regGetObjectById, reg, numericId);
+            if (maskedRaw >= 0 && maskedRaw != rawDefId) {
+                bound = byDef.get(Integer.valueOf(maskedRaw));
+                if (bound != null) {
+                    return bound;
+                }
+            }
+            int numericId = map.getBlockNumericId(rawDefId);
+            if (numericId < 0 && maskedRaw >= 0 && maskedRaw != rawDefId) {
+                numericId = map.getBlockNumericId(maskedRaw);
+            }
+            if (numericId >= 0) {
+                Object reg = readStaticObj(h.blockRegistryGet);
+                if (reg != null && h.regGetObjectById != null) {
+                    return invokeObjInt(h.regGetObjectById, reg, numericId);
+                }
             }
         }
         blockedUnboundPlacements++;
@@ -8956,7 +8966,17 @@ public final class MinecraftAdapter17 implements
             return;
         }
         ClassLoader cl = server.getClass().getClassLoader();
-        Object block = resolveBlockForPlacement(stateOrDefId, blockName, cl);
+        Object block;
+        if ((blockName == null || blockName.isEmpty()) && stateOrDefId == 0) {
+            ensureHandles(cl);
+            Object reg = readStaticObj(h.blockRegistryGet);
+            block = (reg != null && h.regGetObjectById != null) ? invokeObjInt(h.regGetObjectById, reg, 0) : null;
+            if (block == null && reg != null && h.regGetObject != null) {
+                block = invokeObj1(h.regGetObject, reg, "minecraft:air");
+            }
+        } else {
+            block = resolveBlockForPlacement(stateOrDefId, blockName, cl);
+        }
         if (block == null) {
             return;
         }
@@ -9200,13 +9220,15 @@ public final class MinecraftAdapter17 implements
         }
         Integer cached = blockObjToDefId.get(blockObj);
         if (cached != null) {
-            return cached.intValue();
+            int raw = cached.intValue();
+            return (raw >= 0 && raw < WorldEventGate.DEF_ID_MASK) ? (raw + 1) : 0;
         }
-        int id = HostCoreRuntime.readProxyDefIdField(blockObj);
-        if (id != 0) {
-            blockObjToDefId.put(blockObj, Integer.valueOf(id));
+        int raw = HostCoreRuntime.readProxyDefIdField(blockObj);
+        if (raw >= 0) {
+            blockObjToDefId.put(blockObj, Integer.valueOf(raw));
+            return raw < WorldEventGate.DEF_ID_MASK ? (raw + 1) : 0;
         }
-        return id;
+        return 0;
     }
 
     private int readWorldDimId(Object world) {

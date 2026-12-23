@@ -5265,6 +5265,24 @@ public final class HostCoreRuntime {
         return dispatchCore(hookBit);
     }
 
+    private static final long RENDER_GL_HOOKS_MASK =
+        HostAbi.HOOK_FRAME_BEGIN
+        | HostAbi.HOOK_TERRAIN_DRAW
+        | HostAbi.HOOK_WORLD_SHADOW
+        | HostAbi.HOOK_WORLD_GBUFFER
+        | HostAbi.HOOK_WORLD_DEFERRED
+        | HostAbi.HOOK_WORLD_TRANSLUCENT
+        | HostAbi.HOOK_WORLD_RENDER_INSTANCED
+        | HostAbi.HOOK_WORLD_POST
+        | HostAbi.HOOK_HUD_CACHE
+        | HostAbi.HOOK_HUD_2D;
+
+    private volatile Runnable preGlDispatchHook;
+
+    public void setPreGlDispatchHook(Runnable hook) {
+        this.preGlDispatchHook = hook;
+    }
+
     private int dispatchCore(long hookBit) {
         if ((hookBit & CHUNK_INGEST_DRAIN_HOOKS) != 0L) {
             synchronized (chunkIngestConsumerLock) {
@@ -5286,6 +5304,10 @@ public final class HostCoreRuntime {
         }
         if (hookBit == HostAbi.HOOK_WORLD_GBUFFER) {
             worldGbufferDispatchedThisFrame = true;
+        }
+        Runnable preGl = this.preGlDispatchHook;
+        if (preGl != null && (hookBit & RENDER_GL_HOOKS_MASK) != 0L) {
+            preGl.run();
         }
         int out = backend.dispatch(hostFrame.address(), hookBit);
         if (out < 0) {
@@ -6603,6 +6625,25 @@ public final class HostCoreRuntime {
         }
         OffHeapRegion hf = this.hostFrame;
         return hf != null && hf.address() != 0L && hf.getInt(HostAbi.HF_ACTIVE_PACK_IDX) != 0;
+    }
+
+    /**
+     * Returns {@code true} only when an external OptiFine/Iris {@code .zip} shader pack
+     * ({@code HF_ACTIVE_PACK_IDX >= 1000} or active G-buffer bridge) is active. Built-in native
+     * Tier-A Bloodstream presets ({@code 1..999}) return {@code false} so Vessel's unshaded MDI
+     * terrain pipeline renders world terrain and feeds the native shadow map at full speed.
+     */
+    public boolean isExternalZipShaderActive() {
+        if (shutdownDone) {
+            return false;
+        }
+        if (gbufferBridge.isEnabled()) {
+            return true;
+        }
+        OffHeapRegion hf = this.hostFrame;
+        return hf != null
+            && hf.address() != 0L
+            && Integer.compareUnsigned(hf.getInt(HostAbi.HF_ACTIVE_PACK_IDX), 1000) >= 0;
     }
 
     /** Returns the lazily created {@link NativeShaderBridge}, or {@code null} after {@link #shutdown()}. */
@@ -11418,19 +11459,20 @@ public final class HostCoreRuntime {
         }
     };
 
-    /** Reads a generated proxy block's public {@code int marrowDefId} field, or {@code 0} if absent. */
+    /** Reads a generated proxy block's public 0-based {@code int marrowDefId} field, or {@code -1} if absent. */
     static int readProxyDefIdField(Object blockOrState) {
         if (blockOrState == null) {
-            return 0;
+            return -1;
         }
         Optional<Field> opt = PROXY_DEF_ID_FIELDS.get(blockOrState.getClass());
         if (!opt.isPresent()) {
-            return 0;
+            return -1;
         }
         try {
-            return opt.get().getInt(blockOrState);
+            int val = opt.get().getInt(blockOrState);
+            return val >= 0 ? val : -1;
         } catch (IllegalAccessException e) {
-            return 0;
+            return -1;
         }
     }
 

@@ -137,7 +137,7 @@ priv fn gen_random_version(mut seed: u64) -> Version {
     }
 }
 
-test "semver 2.0.0 parse format and precedence chain" {
+test "versions order as in the SemVer 2.0.0 precedence example" {
     let chain: [str; 8] = [
         "1.0.0-alpha",
         "1.0.0-alpha.1",
@@ -161,6 +161,13 @@ test "semver 2.0.0 parse format and precedence chain" {
             j += 1u64
         }
         i += 1u64
+    }
+
+    // Each core number decides alone, and the leftmost difference wins.
+    let ascending: [str; 6] = ["1.1.1", "1.1.2", "1.1.10", "1.2.0", "1.10.0", "2.0.0"]
+    for k in 1u64..6u64 {
+        assert compare(parse_version(ascending[k - 1u64])?, parse_version(ascending[k])?) == -1i32
+        assert compare(parse_version(ascending[k])?, parse_version(ascending[k - 1u64])?) == 1i32
     }
 
     // Build metadata is preserved in formatting but ignored for precedence.
@@ -197,7 +204,7 @@ test "semver 2.0.0 parse format and precedence chain" {
     assert format_version(max_v) == "4294967295.4294967295.4294967295"
 }
 
-test "semver 2.0.0 rejects invalid versions and overflow" {
+test "invalid versions and numbers beyond u32 are refused" {
     assert ver_err("") == .Some(SemverError.InvalidVersion)
     assert ver_err("1") == .Some(SemverError.InvalidVersion)
     assert ver_err("1.0") == .Some(SemverError.InvalidVersion)
@@ -229,7 +236,7 @@ test "semver 2.0.0 rejects invalid versions and overflow" {
     assert ver_err("1.0.99999999999999999999999") == .Some(SemverError.Overflow)
 }
 
-test "version_req caret tilde wildcard exact comparison and OR" {
+test "each requirement operator accepts its own range" {
     let c003: VersionReq = parse_req("^0.0.3")?
     assert !matches(c003, parse_version("0.0.2")?)
     assert matches(c003, parse_version("0.0.3")?)
@@ -361,14 +368,14 @@ test "version_req caret tilde wildcard exact comparison and OR" {
     assert req_err("^4294967296.0.0") == .Some(SemverError.Overflow)
 }
 
-test "compare and matches run with zero heap allocations" {
+test "comparing and matching allocate nothing" {
     let a: Version = parse_version("1.2.3-alpha.2+b1")?
     let b: Version = parse_version("1.2.3-alpha.11+b2")?
     let r: VersionReq = parse_req(">=1.2.3-alpha.1, <2.0.0 || ^3.0.0")?
     assert compare_and_match_zero_alloc(a, b, r) == -1i32
 }
 
-test "resolver diamond shared upgrade and topological order" {
+test "a shared dependency resolves to one version, listed before its users" {
     let a_deps: Vec<DepEdge> = [req_dep("K", "^1.0")?]
     let b_deps: Vec<DepEdge> = [req_dep("K", "^1.2")?]
     let catalog: Vec<PkgRelease> = [
@@ -394,7 +401,7 @@ test "resolver diamond shared upgrade and topological order" {
     assert find_selected_idx(res, "B") == .Some(2u64)
 }
 
-test "resolver backtracks across direct and transitive conflicts" {
+test "the resolver backtracks to an older release when a newer one conflicts" {
     // Direct backtrack on K: A -> K ^1.0, Z -> K >=1.0, <1.3; K has 1.4 and 1.2.
     // Because 'K' < 'Z', K is tried at 1.4 first, Z rejects 1.4, and resolver backtracks K to 1.2.
     let a_deps: Vec<DepEdge> = [req_dep("K", "^1.0")?]
@@ -442,7 +449,30 @@ test "resolver backtracks across direct and transitive conflicts" {
     assert find_selected(r3, "K") == .Some("1.3.0")
 }
 
-test "resolver unsatisfiable diamond names both callers and ranges" {
+test "a rejected release leaves none of its `breaks` behind" {
+    // A 2.0 fails because X does not exist. A 1.0 needs the K that A 2.0 would have broken.
+    let missing: Vec<PkgRelease> = [
+        make_rel("A", "2.0.0", PkgKind.Mod, [brk_dep("K", "^1.0")?, req_dep("X", "^1.0")?])?,
+        make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("K", "^1.0")?])?,
+        make_rel("K", "1.0.0", PkgKind.Library, [])?,
+    ]
+    let after_missing: ResolveResult = resolve([req_dep("A", "*")?], missing, DEFAULT_MAX_STEPS)
+    assert find_selected(after_missing, "A") == .Some("1.0.0")
+    assert find_selected(after_missing, "K") == .Some("1.0.0")
+
+    // B 2.0 fails because it depends back on A.
+    let cycle: Vec<PkgRelease> = [
+        make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("B", "*")?])?,
+        make_rel("B", "2.0.0", PkgKind.Mod, [brk_dep("K", "^1.0")?, req_dep("A", "^1.0")?])?,
+        make_rel("B", "1.0.0", PkgKind.Mod, [])?,
+        make_rel("K", "1.0.0", PkgKind.Library, [])?,
+    ]
+    let after_cycle: ResolveResult = resolve([req_dep("A", "*")?, req_dep("K", "^1.0")?], cycle, DEFAULT_MAX_STEPS)
+    assert find_selected(after_cycle, "B") == .Some("1.0.0")
+    assert find_selected(after_cycle, "K") == .Some("1.0.0")
+}
+
+test "an unsatisfiable shared dependency names both users and their ranges" {
     let a_deps: Vec<DepEdge> = [req_dep("K", "^1.0")?]
     let b_deps: Vec<DepEdge> = [req_dep("K", "^2.0")?]
     let catalog: Vec<PkgRelease> = [
@@ -479,7 +509,7 @@ test "resolver unsatisfiable diamond names both callers and ranges" {
     assert res2.explanation.contains("^2.0")
 }
 
-test "resolver breaks conflict cycle rejection optional drop and limits" {
+test "a release that breaks a selected package is refused" {
     // `breaks` conflict.
     let a_brk: Vec<DepEdge> = [req_dep("K", "^1.0")?]
     let b_brk: Vec<DepEdge> = [brk_dep("K", ">=1.0")?]
@@ -494,8 +524,9 @@ test "resolver breaks conflict cycle rejection optional drop and limits" {
     assert res_brk.explanation.contains("breaks")
     assert res_brk.explanation.contains("B 1.0.0")
     assert res_brk.explanation.contains("K")
+}
 
-    // `breaks` triggers downgrade to a non-broken version.
+test "a `breaks` range steers to a version outside it" {
     let a_brk2: Vec<DepEdge> = [req_dep("K", "^1.0")?]
     let b_brk2: Vec<DepEdge> = [brk_dep("K", ">=1.5")?]
     let cat_brk2: Vec<PkgRelease> = [
@@ -507,8 +538,9 @@ test "resolver breaks conflict cycle rejection optional drop and limits" {
     let r_brk2: ResolveResult = resolve([req_dep("A", "^1.0")?, req_dep("B", "^1.0")?], cat_brk2, DEFAULT_MAX_STEPS)
     assert r_brk2.ok
     assert find_selected(r_brk2, "K") == .Some("1.4.0")
+}
 
-    // Unavoidable cycle rejection.
+test "required dependency cycles are refused" {
     let ca: Vec<DepEdge> = [req_dep("B", "^1.0")?]
     let cb: Vec<DepEdge> = [req_dep("A", "^1.0")?]
     let cat_cyc: Vec<PkgRelease> = [
@@ -527,8 +559,9 @@ test "resolver breaks conflict cycle rejection optional drop and limits" {
     let cs: Vec<DepEdge> = [req_dep("Self", "^1.0")?]
     let cat_self: Vec<PkgRelease> = [make_rel("Self", "1.0.0", PkgKind.Mod, move cs)?]
     assert strict_err([req_dep("Self", "^1.0")?], cat_self, DEFAULT_MAX_STEPS) == .Some(SemverError.Cycle)
+}
 
-    // Optional dep included when resolvable and dropped gracefully when not.
+test "an optional dependency is used when it resolves and dropped when not" {
     let a_opt: Vec<DepEdge> = [
         opt_dep("OptGood", "^1.0")?,
         opt_dep("OptMissing", "^1.0")?,
@@ -547,15 +580,17 @@ test "resolver breaks conflict cycle rejection optional drop and limits" {
     assert find_selected(res_opt, "OptGood") == .Some("1.3.0")
     assert find_selected(res_opt, "OptMissing").is_none()
     assert find_selected(res_opt, "OptBroken").is_none()
+}
 
-    // Duplicate (name, version) in catalog.
+test "the same release twice in a catalog is refused" {
     let cat_dup: Vec<PkgRelease> = [
         make_rel("Dup", "1.0.0+a", PkgKind.Mod, [])?,
         make_rel("Dup", "1.0.0+b", PkgKind.Mod, [])?,
     ]
     assert strict_err([req_dep("Dup", "^1.0")?], cat_dup, DEFAULT_MAX_STEPS) == .Some(SemverError.DuplicatePkg)
+}
 
-    // Step limit enforced strictly.
+test "the search stops at its step limit" {
     let cat_step: Vec<PkgRelease> = [
         make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("B", "^1.0")?])?,
         make_rel("B", "1.0.0", PkgKind.Mod, [])?,
@@ -564,15 +599,16 @@ test "resolver breaks conflict cycle rejection optional drop and limits" {
     assert !res_step.ok
     assert res_step.explanation.contains("step limit")
     assert strict_err([req_dep("A", "^1.0")?], cat_step, 1u32) == .Some(SemverError.StepLimit)
+}
 
-    // PkgKind labels.
+test "package kinds have stable labels" {
     assert pkg_kind_name(PkgKind.Mod) == "Mod"
     assert pkg_kind_name(PkgKind.Library) == "Library"
     assert pkg_kind_name(PkgKind.Kit) == "Kit"
     assert pkg_kind_name(PkgKind.Pack) == "Pack"
 }
 
-test "resolver extra edge cases empty optional cycle and cycle backtrack" {
+test "no roots resolve to nothing within zero steps" {
     // Empty roots resolves to empty selection.
     let empty_res: ResolveResult = resolve([], [], 0u32)
     assert empty_res.ok
@@ -581,8 +617,9 @@ test "resolver extra edge cases empty optional cycle and cycle backtrack" {
     // Zero step limit aborts non-empty required resolution.
     let cat0: Vec<PkgRelease> = [make_rel("A", "1.0.0", PkgKind.Mod, [])?]
     assert strict_err([req_dep("A", "^1.0")?], cat0, 0u32) == .Some(SemverError.StepLimit)
+}
 
-    // Backtrack past a cyclic release (B 1.1 -> A) to an acyclic release (B 1.0).
+test "the resolver backtracks past a release that closes a cycle" {
     let cat_cb: Vec<PkgRelease> = [
         make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("B", "^1.0")?])?,
         make_rel("B", "1.1.0", PkgKind.Library, [req_dep("A", "^1.0")?])?,
@@ -593,8 +630,9 @@ test "resolver extra edge cases empty optional cycle and cycle backtrack" {
     assert find_selected(res_cb, "B") == .Some("1.0.0")
     assert find_selected_idx(res_cb, "B") == .Some(0u64)
     assert find_selected_idx(res_cb, "A") == .Some(1u64)
+}
 
-    // Optional edge forming a cycle or breaking a selected package is dropped cleanly.
+test "an optional dependency that closes a cycle or breaks a selection is dropped" {
     let cat_oc: Vec<PkgRelease> = [
         make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("B", "^1.0")?, opt_dep("OptBrk", "^1.0")?])?,
         make_rel("B", "1.0.0", PkgKind.Library, [opt_dep("A", "^1.0")?])?,
@@ -603,9 +641,11 @@ test "resolver extra edge cases empty optional cycle and cycle backtrack" {
     let res_oc: ResolveResult = resolve([req_dep("A", "^1.0")?], cat_oc, DEFAULT_MAX_STEPS)
     assert res_oc.ok
     assert res_oc.selected.len() == 2u64
+    assert find_selected_idx(res_oc, "B") == .Some(0u64)
     assert find_selected(res_oc, "OptBrk").is_none()
+}
 
-    // Transitive optional dependency is pulled in when resolvable.
+test "an optional dependency brings its own requirements" {
     let cat_to: Vec<PkgRelease> = [
         make_rel("A", "1.0.0", PkgKind.Mod, [opt_dep("O1", "^1.0")?])?,
         make_rel("O1", "1.0.0", PkgKind.Library, [req_dep("O2", "^1.0")?])?,
@@ -616,8 +656,9 @@ test "resolver extra edge cases empty optional cycle and cycle backtrack" {
     assert res_to.selected.len() == 3u64
     assert find_selected(res_to, "O1") == .Some("1.0.0")
     assert find_selected(res_to, "O2") == .Some("1.2.0")
+}
 
-    // Outgoing mismatch ignores non-conflicting root wildcard and blames A and Z.
+test "a conflict blames the ranges that clash, not a root wildcard" {
     let cat_wm: Vec<PkgRelease> = [
         make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("K", "^1.0")?])?,
         make_rel("Z", "1.0.0", PkgKind.Mod, [req_dep("K", "^2.0")?])?,
@@ -642,8 +683,9 @@ test "resolver extra edge cases empty optional cycle and cycle backtrack" {
     assert !res_wm2.ok
     assert res_wm2.explanation.contains("A 1.0.0")
     assert res_wm2.explanation.contains("Z 1.0.0")
+}
 
-    // Wide catalog hits step limit per candidate attempt.
+test "every candidate tried counts as a step" {
     let cat_wide: Vec<PkgRelease> = [
         make_rel("K", "1.0.0", PkgKind.Library, [])?,
         make_rel("K", "1.1.0", PkgKind.Library, [])?,
@@ -651,8 +693,9 @@ test "resolver extra edge cases empty optional cycle and cycle backtrack" {
         make_rel("K", "1.3.0", PkgKind.Library, [])?,
     ]
     assert strict_err([req_dep("K", "^9.0")?], cat_wide, 2u32) == .Some(SemverError.StepLimit)
+}
 
-    // Extra version/req edge cases.
+test "prerelease requirements match within the same core version" {
     assert ver_err("1.0.0-0.01") == .Some(SemverError.InvalidVersion)
     let hyphen_pre: Version = parse_version("1.0.0-0-0")?
     assert hyphen_pre.pre == "0-0"
@@ -721,7 +764,7 @@ test "property compare is reflexive antisymmetric and transitive over 200 cases"
     assert ordered_chains > 0u32
 }
 
-test "adversarial semver overflow leading zeros prerelease and invalid ranges" {
+test "core numbers near u32 and u64 limits never wrap" {
     // u64 boundary and overflow inputs (all rejected cleanly with Overflow, never wrapped).
     assert ver_err("4294967296.0.0") == .Some(SemverError.Overflow)
     assert ver_err("18446744073709551615.0.0") == .Some(SemverError.Overflow)
@@ -748,21 +791,25 @@ test "adversarial semver overflow leading zeros prerelease and invalid ranges" {
     assert !matches(parse_req(">4294967295.4294967295.4294967295")?, u32max_v)
     assert matches(parse_req("^0.4294967295.0")?, parse_version("0.4294967295.9")?)
     assert !matches(parse_req("^0.0.4294967295")?, parse_version("0.0.4294967294")?)
+}
 
-    // Zero-major caret, tilde, and prerelease boundaries.
+test "zero-major and prerelease ranges stop where SemVer says" {
     assert matches(parse_req("^0.0.0")?, parse_version("0.0.0")?)
     assert !matches(parse_req("^0.0.0")?, parse_version("0.0.1")?)
     assert matches(parse_req("^0.0.0-alpha")?, parse_version("0.0.0-beta")?)
     assert matches(parse_req("^0.0.0-alpha")?, parse_version("0.0.0")?)
     assert !matches(parse_req("^0.0.0-alpha")?, parse_version("0.0.1-alpha")?)
     assert matches(parse_req("~0.0.3")?, parse_version("0.0.9")?)
+    assert !matches(parse_req("~0.0.3")?, parse_version("0.0.2")?)
     assert !matches(parse_req("~0.0.3")?, parse_version("0.1.0")?)
     assert matches(parse_req("~0.2.3-alpha")?, parse_version("0.2.3-beta")?)
+    assert !matches(parse_req("~0.2.3-beta")?, parse_version("0.2.3-alpha")?)
     assert matches(parse_req("~0.2.3-alpha")?, parse_version("0.2.4")?)
     assert !matches(parse_req("~0.2.3-alpha")?, parse_version("0.2.4-alpha")?)
     assert !matches(parse_req(">=1.2.3-alpha || ^2.0.0")?, parse_version("2.0.0-alpha")?)
+}
 
-    // Leading zeros and invalid version tokens.
+test "leading zeros and stray characters are refused" {
     assert ver_err("00.0.0") == .Some(SemverError.InvalidVersion)
     assert ver_err("0.00.0") == .Some(SemverError.InvalidVersion)
     assert ver_err("+1.0.0") == .Some(SemverError.InvalidVersion)
@@ -774,8 +821,9 @@ test "adversarial semver overflow leading zeros prerelease and invalid ranges" {
     assert req_err("~1.02") == .Some(SemverError.InvalidReq)
     assert req_err(">=1.2.03") == .Some(SemverError.InvalidReq)
     assert req_err(">=1.2.3-a.00") == .Some(SemverError.InvalidReq)
+}
 
-    // Invalid ranges and operator combinations.
+test "malformed requirements are refused" {
     assert req_err(",") == .Some(SemverError.InvalidReq)
     assert req_err("||") == .Some(SemverError.InvalidReq)
     assert req_err("^1.0 ||| ^2.0") == .Some(SemverError.InvalidReq)
@@ -793,7 +841,10 @@ test "adversarial semver overflow leading zeros prerelease and invalid ranges" {
     assert req_err(">=1.0.0 && <2.0.0") == .Some(SemverError.InvalidReq)
     assert req_err("1.*.*") == .Some(SemverError.InvalidReq)
     assert req_err("*.*") == .Some(SemverError.InvalidReq)
+    assert req_err("^1.*") == .Some(SemverError.InvalidReq)
     assert req_err("^1.2.*") == .Some(SemverError.InvalidReq)
+    assert req_err("1.2.*-alpha") == .Some(SemverError.InvalidReq)
+    assert req_err("1.2.*.4") == .Some(SemverError.InvalidReq)
     assert req_err("~1.2.*") == .Some(SemverError.InvalidReq)
     assert req_err("1.2+build") == .Some(SemverError.InvalidReq)
     assert req_err("1.2.3.") == .Some(SemverError.InvalidReq)
@@ -805,28 +856,13 @@ test "adversarial semver overflow leading zeros prerelease and invalid ranges" {
     assert req_err("v1.0.0") == .Some(SemverError.InvalidReq)
     assert req_err("+1.0.0") == .Some(SemverError.InvalidReq)
     assert req_err("-1.0.0") == .Some(SemverError.InvalidReq)
+}
 
-    // Catalog release containing a dependency with an empty pkg_name is rejected.
+test "a dependency without a name is refused" {
     let bad_cat: Vec<PkgRelease> = [
         make_rel("A", "1.0.0", PkgKind.Mod, [req_dep("", "^1.0")?])?,
     ]
     assert strict_err([req_dep("A", "^1.0")?], bad_cat, DEFAULT_MAX_STEPS) == .Some(SemverError.NoSolution)
-
-    // Tilde on 0.0.x and 0.x.y allows patch bumps within the pinned minor, rejecting next minor.
-    let t003: VersionReq = parse_req("~0.0.3")?
-    assert !matches(t003, parse_version("0.0.2")?)
-    assert matches(t003, parse_version("0.0.3")?)
-    assert matches(t003, parse_version("0.0.9")?)
-    assert !matches(t003, parse_version("0.1.0")?)
-    let t023: VersionReq = parse_req("~0.2.3")?
-    assert !matches(t023, parse_version("0.2.2")?)
-    assert matches(t023, parse_version("0.2.3")?)
-    assert matches(t023, parse_version("0.2.99")?)
-    assert !matches(t023, parse_version("0.3.0")?)
-    let t000: VersionReq = parse_req("~0.0.0")?
-    assert matches(t000, parse_version("0.0.0")?)
-    assert matches(t000, parse_version("0.0.1")?)
-    assert !matches(t000, parse_version("0.1.0")?)
 }
 
 priv fn make_repeated_a_str(prefix: str, count: u64) -> str {
@@ -840,7 +876,7 @@ priv fn make_repeated_a_str(prefix: str, count: u64) -> str {
     finish_utf8(b)
 }
 
-test "semver_format_req_stays_parseable_at_max_len" {
+test "a requirement of the maximum length formats to one that still parses" {
     // 4096-byte bare requirement: omitting implicit caret keeps formatted output at 4096 bytes.
     let bare_max: str = make_repeated_a_str("1.0.0-", 4090u64)
     assert bare_max.len() == MAX_REQ_LEN

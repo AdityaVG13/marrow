@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ProxyEntityFactory.EffectDef;
 import com.marrow.hostcore.ProxyEntityFactory.EnchantmentDef;
@@ -8,13 +9,11 @@ import com.marrow.hostcore.ProxyEntityFactory.Legacy17Registration;
 import com.marrow.hostcore.ProxyEntityFactory.RegisteredEffect;
 import com.marrow.hostcore.ProxyEntityFactory.RegisteredEnchantment;
 import com.marrow.hostcore.ProxyEntityFactory.RegisteredEntity;
-import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.lang.instrument.ClassFileTransformer;
 import java.lang.instrument.Instrumentation;
 import java.lang.reflect.Array;
@@ -31,7 +30,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -857,7 +855,7 @@ public final class ProxyEntityFactoryTest {
             CyclicBarrier b = barrier;
             if (b != null) {
                 try {
-                    b.await(5L, TimeUnit.SECONDS);
+                    b.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (Exception e) {
                     throw new IllegalStateException("barrier wait failed in FakeBarrierPotion17", e);
                 }
@@ -1071,6 +1069,8 @@ public final class ProxyEntityFactoryTest {
     }
 
     public static void main(String[] args) throws Exception {
+        // The 1.21.1 runtimes here start without a symbol table on purpose.
+        HostSuite.expectHostErrors("wrapDefaultAttributes (#1): java.lang.IllegalStateException: boom", "MVMAP_EMPTY: ");
         if (args != null && args.length == 1 && "--test-final-suppliers".equals(args[0])) {
             testFinalSuppliersReplacementInline();
             System.out.println("[ProxyEntityFactoryTest] PASS_FINAL_SUPPLIERS: " + passed + " checks");
@@ -1217,14 +1217,14 @@ public final class ProxyEntityFactoryTest {
         eq(System.identityHashCode(providerObj), providerObj.hashCode(), "provider identity hashCode");
 
         // Modern EntityRendererProvider via unique abstract method fallback (renamed SAM, no method entry)
-        List<RawEntry> renamedEntries = new ArrayList<RawEntry>();
+        List<MvEntry> renamedEntries = new ArrayList<MvEntry>();
         addClass(renamedEntries, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER,
                 internalName(FakeRenamedRendererProvider.class));
         addClass(renamedEntries, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
                 internalName(FakeRendererContext.class));
         addClass(renamedEntries, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
                 internalName(FakeNoopRenderer.class));
-        SymbolTable symRenamed = SymbolTable.parse(buildMvmap(MC_1_21_1, renamedEntries));
+        SymbolTable symRenamed = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, renamedEntries));
         FakeRenamedRendererProvider renamed =
                 (FakeRenamedRendererProvider) ProxyEntityFactory.createNoopRendererProvider(symRenamed, cl);
         FakeEntityRenderer created2 = renamed.buildRenderer(ctx);
@@ -1232,14 +1232,14 @@ public final class ProxyEntityFactoryTest {
                 "SAM discovery invokes renamed EntityRendererProvider method");
 
         // Non-interface provider fails cleanly
-        List<RawEntry> badProvider = new ArrayList<RawEntry>();
+        List<MvEntry> badProvider = new ArrayList<MvEntry>();
         addClass(badProvider, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER,
                 internalName(FakeEntityRenderer.class));
         addClass(badProvider, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
                 internalName(FakeRendererContext.class));
         addClass(badProvider, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
                 internalName(FakeNoopRenderer.class));
-        final SymbolTable symBadProvider = SymbolTable.parse(buildMvmap(MC_1_21_1, badProvider));
+        final SymbolTable symBadProvider = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, badProvider));
         expectThrows(IllegalStateException.class, "non-interface provider rejected", new Runnable() {
             @Override
             public void run() { ProxyEntityFactory.createNoopRendererProvider(symBadProvider, cl); }
@@ -1374,16 +1374,16 @@ public final class ProxyEntityFactoryTest {
                 "unmapped KnownPack returns Optional.empty()");
 
         // Mapped to absent class returns Optional.empty()
-        List<RawEntry> missing = new ArrayList<RawEntry>();
+        List<MvEntry> missing = new ArrayList<MvEntry>();
         addClass(missing, ProxyEntityFactory.MOJANG_KNOWN_PACK, "com/marrow/does/NotExistKnownPack");
-        SymbolTable symMissing = SymbolTable.parse(buildMvmap(MC_1_21_1, missing));
+        SymbolTable symMissing = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, missing));
         check(!ProxyEntityFactory.createKnownPack(symMissing, cl).isPresent(),
                 "absent KnownPack class returns Optional.empty()");
 
         // Throwing constructor propagates cause rather than swallowing silently
-        List<RawEntry> throwing = new ArrayList<RawEntry>();
+        List<MvEntry> throwing = new ArrayList<MvEntry>();
         addClass(throwing, ProxyEntityFactory.MOJANG_KNOWN_PACK, internalName(ThrowingKnownPack.class));
-        final SymbolTable symThrowing = SymbolTable.parse(buildMvmap(MC_1_21_1, throwing));
+        final SymbolTable symThrowing = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, throwing));
         expectThrows(IllegalArgumentException.class, "throwing KnownPack propagates", new Runnable() {
             @Override
             public void run() { ProxyEntityFactory.createKnownPack(symThrowing, cl); }
@@ -1391,8 +1391,8 @@ public final class ProxyEntityFactoryTest {
     }
 
     private static void testIdentityAndMissingSymbols() throws Exception {
-        final SymbolTable empty121 = SymbolTable.parse(buildMvmap(MC_1_21_1, new ArrayList<RawEntry>()));
-        final SymbolTable empty17 = SymbolTable.parse(buildMvmap(MC_1_7_10, new ArrayList<RawEntry>()));
+        final SymbolTable empty121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, new ArrayList<MvEntry>()));
+        final SymbolTable empty17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, new ArrayList<MvEntry>()));
         expectThrows(IllegalStateException.class, "missing 1.21.1 Mob fails cleanly", new Runnable() {
             @Override
             public void run() { ProxyEntityFactory.generateProxyMob(MC_1_21_1, empty121); }
@@ -1419,11 +1419,11 @@ public final class ProxyEntityFactoryTest {
         });
 
         // Empty method mapping on 1.7.10 Render must also fail cleanly
-        List<RawEntry> renderOnly = new ArrayList<RawEntry>();
+        List<MvEntry> renderOnly = new ArrayList<MvEntry>();
         addClass(renderOnly, ProxyEntityFactory.MOJANG_RENDER_17, internalName(FakeRender17.class));
         addClass(renderOnly, ProxyEntityFactory.MOJANG_ENTITY_17, internalName(FakeEntity17.class));
         addClass(renderOnly, ProxyEntityFactory.MOJANG_RESOURCE_LOC_17, internalName(FakeResourceLocation17.class));
-        final SymbolTable symRenderOnly = SymbolTable.parse(buildMvmap(MC_1_7_10, renderOnly));
+        final SymbolTable symRenderOnly = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, renderOnly));
         expectThrows(IllegalStateException.class, "missing Render.doRender mapping fails cleanly", new Runnable() {
             @Override
             public void run() { ProxyEntityFactory.generateProxyNoopRender17(symRenderOnly); }
@@ -1806,12 +1806,12 @@ public final class ProxyEntityFactoryTest {
         ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
 
         // 1. Omitted EntityRendererProvider resolved via EntityRendererProvider$Context declaring interface.
-        List<RawEntry> nested = new ArrayList<RawEntry>();
+        List<MvEntry> nested = new ArrayList<MvEntry>();
         addClass(nested, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
                 internalName(FakeNestedRendererProvider.Context.class));
         addClass(nested, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
                 internalName(FakeNestedNoopRenderer.class));
-        SymbolTable symNested = SymbolTable.parse(buildMvmap(MC_1_21_1, nested));
+        SymbolTable symNested = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, nested));
         Object pObj = ProxyEntityFactory.createNoopRendererProvider(symNested, cl);
         check(pObj instanceof FakeNestedRendererProvider, "enclosing interface resolved when Provider unmapped");
         FakeNestedRendererProvider.Context ctx = new FakeNestedRendererProvider.Context("nested");
@@ -1820,12 +1820,12 @@ public final class ProxyEntityFactoryTest {
                 "enclosing provider constructs NoopRenderer");
 
         // 2. Omitted EntityRendererProvider with obfuscated SAM method name.
-        List<RawEntry> obf = new ArrayList<RawEntry>();
+        List<MvEntry> obf = new ArrayList<MvEntry>();
         addClass(obf, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
                 internalName(FakeNestedObfProvider.Context.class));
         addClass(obf, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
                 internalName(FakeNestedObfNoopRenderer.class));
-        SymbolTable symObf = SymbolTable.parse(buildMvmap(MC_1_21_1, obf));
+        SymbolTable symObf = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, obf));
         FakeNestedObfProvider obfProv = (FakeNestedObfProvider) ProxyEntityFactory.createNoopRendererProvider(symObf, cl);
         FakeNestedObfProvider.Context octx = new FakeNestedObfProvider.Context("obf");
         FakeEntityRenderer or = obfProv.q(octx);
@@ -1833,12 +1833,12 @@ public final class ProxyEntityFactoryTest {
                 "enclosing obfuscated provider constructs NoopRenderer");
 
         // 3. Omitted EntityRendererProvider with non-interface enclosing class still fails cleanly.
-        List<RawEntry> nonIface = new ArrayList<RawEntry>();
+        List<MvEntry> nonIface = new ArrayList<MvEntry>();
         addClass(nonIface, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
                 internalName(FakeRendererContext.class));
         addClass(nonIface, ProxyEntityFactory.MOJANG_NOOP_RENDERER,
                 internalName(FakeNoopRenderer.class));
-        final SymbolTable symNonIface = SymbolTable.parse(buildMvmap(MC_1_21_1, nonIface));
+        final SymbolTable symNonIface = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, nonIface));
         final ClassLoader finalCl = cl;
         expectThrows(IllegalStateException.class, "non-interface outer class rejected", new Runnable() {
             @Override
@@ -1875,10 +1875,10 @@ public final class ProxyEntityFactoryTest {
         Class<?> strippedCtxCls = child.define(ctxInternal.replace('/', '.'), cwCtx.toByteArray());
         Class<?> strippedOuterCls = child.define(outerInternal.replace('/', '.'), cwOuter.toByteArray());
         Class<?> strippedNoopCls = child.define(noopInternal.replace('/', '.'), cwNoop.toByteArray());
-        List<RawEntry> stripped = new ArrayList<RawEntry>();
+        List<MvEntry> stripped = new ArrayList<MvEntry>();
         addClass(stripped, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT, ctxInternal);
         addClass(stripped, ProxyEntityFactory.MOJANG_NOOP_RENDERER, noopInternal);
-        SymbolTable symStripped = SymbolTable.parse(buildMvmap(MC_1_21_1, stripped));
+        SymbolTable symStripped = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, stripped));
         Object sp = ProxyEntityFactory.createNoopRendererProvider(symStripped, child);
         check(strippedOuterCls.isInstance(sp), "stripped InnerClasses falls back to outer '$' interface");
         Object sInst = strippedOuterCls.getMethod("m", strippedCtxCls).invoke(sp, strippedCtxCls.getConstructor().newInstance());
@@ -1888,16 +1888,16 @@ public final class ProxyEntityFactoryTest {
     private static SymbolTable buildRegModernSymbols(
             int mcCode, Class<?> defaultAttrsCls, String suppliersFieldName,
             boolean includeAttributesFields, boolean includeRegistriesField) throws IOException {
-        return SymbolTable.parse(buildMvmap(mcCode, buildRegModernEntries(
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, buildRegModernEntries(
                 mcCode, defaultAttrsCls, suppliersFieldName, includeAttributesFields, includeRegistriesField)));
     }
 
-    private static List<RawEntry> buildRegModernEntries(
+    private static List<MvEntry> buildRegModernEntries(
             int mcCode, Class<?> defaultAttrsCls, String suppliersFieldName,
             boolean includeAttributesFields, boolean includeRegistriesField) {
         boolean is26 = (mcCode == MC_26_1_2);
         String idMojang = is26 ? ProxyEntityFactory.MOJANG_IDENTIFIER : ProxyEntityFactory.MOJANG_RESOURCE_LOCATION;
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMob.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
@@ -1979,7 +1979,7 @@ public final class ProxyEntityFactoryTest {
 
     private static SymbolTable buildRegModernSymbolsWithSharedConstants(
             int mcCode, String sharedClsInternal, String flagFieldName) throws IOException {
-        List<RawEntry> e = buildRegModernEntries(
+        List<MvEntry> e = buildRegModernEntries(
                 mcCode, FakeDefaultAttributesMutable.class, "SUPPLIERS", false, false);
         if (sharedClsInternal != null) {
             addClass(e, "net/minecraft/SharedConstants", sharedClsInternal);
@@ -1987,7 +1987,7 @@ public final class ProxyEntityFactoryTest {
                 addField(e, "net/minecraft/SharedConstants", "CHECK_DATA_FIXER_SCHEMA", flagFieldName, "Z");
             }
         }
-        return SymbolTable.parse(buildMvmap(mcCode, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, e));
     }
 
     private static EntityDef sampleEntityDef(int defId, String id) {
@@ -2190,7 +2190,7 @@ public final class ProxyEntityFactoryTest {
                     try {
                         if (t1Entered.getCount() > 0L) {
                             t1Entered.countDown();
-                            if (!releaseT1.await(5L, TimeUnit.SECONDS)) {
+                            if (!releaseT1.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 throw new AssertionError("timed out waiting to release t1");
                             }
                         }
@@ -2229,13 +2229,13 @@ public final class ProxyEntityFactoryTest {
             t2.setDaemon(true);
             t1.start();
             try {
-                check(t1Entered.await(5L, TimeUnit.SECONDS), "t1 entered EntityType.Builder.build");
+                check(t1Entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "t1 entered EntityType.Builder.build");
                 check(!FakeSharedConstantsMutable.aU, "flag is false while t1 is inside build");
                 eq(0, ProxyEntityFactory.registeredEntities().length,
                         "STATE_LOCK reader stays unblocked while t1 holds data fixer guard lock");
                 t2.start();
-                check(t2Started.await(5L, TimeUnit.SECONDS), "t2 started");
-                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+                check(t2Started.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "t2 started");
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(HostSuite.HANG_SECONDS);
                 while (t2.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
                     Thread.yield();
                 }
@@ -2244,8 +2244,8 @@ public final class ProxyEntityFactoryTest {
             } finally {
                 releaseT1.countDown();
             }
-            t1.join(5000L);
-            t2.join(5000L);
+            t1.join(HostSuite.HANG_SECONDS * 1_000L);
+            t2.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!t1.isAlive() && !t2.isAlive(), "concurrent builder threads exited cleanly");
             if (workerErr.get() != null) {
                 throw new AssertionError("concurrent builder thread failed", workerErr.get());
@@ -2487,22 +2487,10 @@ public final class ProxyEntityFactoryTest {
         cmd.add(cp);
         cmd.add(ProxyEntityFactoryTest.class.getName());
         cmd.add("--test-final-suppliers");
-        ProcessBuilder pb = new ProcessBuilder(cmd);
-        pb.redirectErrorStream(true);
-        Process proc = pb.start();
-        StringBuilder out = new StringBuilder();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                out.append(line).append('\n');
-            }
-        }
-        int exit = proc.waitFor();
-        String outStr = out.toString();
-        check(exit == 0 && outStr.contains("PASS_FINAL_SUPPLIERS"),
-                "final immutable SUPPLIERS subprocess passed (exit=" + exit + "): " + outStr);
-        check(!outStr.contains("sun.misc.Unsafe") && !outStr.contains("terminally deprecated"),
-                "no Unsafe warning in subprocess output: " + outStr);
+        String out = HostSuite.runProcess(HostSuite.HANG_SECONDS, new ProcessBuilder(cmd));
+        check(out.contains("PASS_FINAL_SUPPLIERS"), "final immutable SUPPLIERS subprocess passed: " + out);
+        check(!out.contains("sun.misc.Unsafe") && !out.contains("terminally deprecated"),
+                "no Unsafe warning in subprocess output: " + out);
         ProxyEntityFactory.resetForTest();
     }
 
@@ -2795,7 +2783,7 @@ public final class ProxyEntityFactoryTest {
                     System.setProperty(e.getKey(), e.getValue());
                 }
             }
-            deleteRecursive(tmpRoot);
+            HostSuite.tryDeleteTree(tmpRoot);
         }
     }
 
@@ -2829,7 +2817,7 @@ public final class ProxyEntityFactoryTest {
                     if (MarrowBridge.class.getName().equals(name)) {
                         entered1.countDown();
                         try {
-                            resume1.await(5L, TimeUnit.SECONDS);
+                            resume1.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             throw new RuntimeException(e);
@@ -2852,10 +2840,10 @@ public final class ProxyEntityFactoryTest {
                 }
             });
             t1.start();
-            check(entered1.await(5L, TimeUnit.SECONDS), "late DefaultAttributes callback reached bridge lookup");
+            check(entered1.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "late DefaultAttributes callback reached bridge lookup");
             MarrowBridge.setDefaultAttributesWrapper(sentinel);
             resume1.countDown();
-            t1.join(5000L);
+            t1.join(HostSuite.HANG_SECONDS * 1_000L);
             check(err1.get() == null, "late callback finished without throwing");
             check(out1.get() == null, "late callback skips patching after sentinel wrapper restored");
             check(MarrowBridge.defaultAttributesWrapper == sentinel,
@@ -2880,7 +2868,7 @@ public final class ProxyEntityFactoryTest {
                     if (MarrowBridge.class.getName().equals(name)) {
                         entered2.countDown();
                         try {
-                            resume2.await(5L, TimeUnit.SECONDS);
+                            resume2.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                             throw new RuntimeException(e);
@@ -2906,10 +2894,10 @@ public final class ProxyEntityFactoryTest {
                 }
             });
             t2.start();
-            check(entered2.await(5L, TimeUnit.SECONDS), "second late callback reached bridge lookup");
+            check(entered2.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "second late callback reached bridge lookup");
             MarrowBridge.setDefaultAttributesWrapper(null);
             resume2.countDown();
-            t2.join(5000L);
+            t2.join(HostSuite.HANG_SECONDS * 1_000L);
             check(err2.get() == null, "second late callback finished without throwing");
             check(out2.get() == null, "late callback skips patching after wrapper cleared to null");
             check(MarrowBridge.defaultAttributesWrapper == null,
@@ -2924,7 +2912,7 @@ public final class ProxyEntityFactoryTest {
             int mcCode, Class<?> defaultAttrsCls, Class<?> attrsCls, boolean useResourceKey) throws IOException {
         boolean is26 = (mcCode == MC_26_1_2);
         String idMojang = is26 ? ProxyEntityFactory.MOJANG_IDENTIFIER : ProxyEntityFactory.MOJANG_RESOURCE_LOCATION;
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMobGated.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
@@ -2978,7 +2966,7 @@ public final class ProxyEntityFactoryTest {
                 "(FF)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withSize", "");
         addMethod(e, ProxyEntityFactory.MOJANG_MOB, "createMobAttributes",
                 "()L" + ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";", "makeAttrs", "");
-        return SymbolTable.parse(buildMvmap(mcCode, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, e));
     }
 
     private static void testRegisterEntitiesModernDefersUntilDefaultAttributesClinitAndFlush() throws Exception {
@@ -3268,7 +3256,7 @@ public final class ProxyEntityFactoryTest {
             MarrowBridge.setDefaultAttributesWrapper(null);
             FakeBuiltInRegistriesIdentity.reset(false);
             FakeBootstrapGate.reset();
-            List<RawEntry> idEntries = new ArrayList<RawEntry>();
+            List<MvEntry> idEntries = new ArrayList<MvEntry>();
             addClass(idEntries, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMobGated.class));
             addClass(idEntries, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
             addClass(idEntries, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
@@ -3284,7 +3272,7 @@ public final class ProxyEntityFactoryTest {
             addClass(idEntries, ProxyEntityFactory.MOJANG_DEFAULT_ATTRIBUTES, gatedInt);
             addClass(idEntries, ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER, internalName(FakeAttrBuilder.class));
             addClass(idEntries, ProxyEntityFactory.MOJANG_ATTRIBUTES, internalName(FakeAttributesGated.class));
-            SymbolTable sym26Id = SymbolTable.parse(buildMvmap(MC_26_1_2, idEntries));
+            SymbolTable sym26Id = SymbolTable.parse(SyntheticMvmap.encode(MC_26_1_2, idEntries));
             ChildFirstSingleLoader idLoader = new ChildFirstSingleLoader(parent, gatedBin, rawGated);
             Class.forName(gatedBin, false, idLoader);
             eq(0, ProxyEntityFactory.registerEntitiesModern(
@@ -3376,7 +3364,7 @@ public final class ProxyEntityFactoryTest {
                 public void run() {
                     entered.countDown();
                     try {
-                        if (!resume.await(5L, TimeUnit.SECONDS)) {
+                        if (!resume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             raceErr.set(new AssertionError("timed out waiting for wrapper clear race"));
                         }
                     } catch (InterruptedException e) {
@@ -3403,12 +3391,12 @@ public final class ProxyEntityFactoryTest {
             }, "pef-wrapper-clear-race");
             worker.start();
             try {
-                check(entered.await(5L, TimeUnit.SECONDS), "race worker reached registry putEntry");
+                check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "race worker reached registry putEntry");
                 MarrowBridge.setDefaultAttributesWrapper(null);
             } finally {
                 resume.countDown();
             }
-            worker.join(5000L);
+            worker.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!worker.isAlive() && raceErr.get() == null, "race worker finished cleanly: " + raceErr.get());
             check(raceOut.get() != null && raceOut.get().length == 1,
@@ -3455,7 +3443,7 @@ public final class ProxyEntityFactoryTest {
                 public void run() {
                     defEntered.countDown();
                     try {
-                        if (!defResume.await(5L, TimeUnit.SECONDS)) {
+                        if (!defResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             defErr.set(new AssertionError("timed out waiting for deferred clear (8a)"));
                         }
                     } catch (InterruptedException e) {
@@ -3482,7 +3470,7 @@ public final class ProxyEntityFactoryTest {
             }, "pef-deferred-clear-8a");
             defWorker.start();
             try {
-                check(defEntered.await(5L, TimeUnit.SECONDS), "8a worker reached registry putEntry");
+                check(defEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8a worker reached registry putEntry");
                 ProxyEntityFactory.clearDefaultAttributesWrapper();
                 check(MarrowBridge.defaultAttributesWrapper != null,
                         "8a wrapper stays active while registration is in flight");
@@ -3517,7 +3505,7 @@ public final class ProxyEntityFactoryTest {
             } finally {
                 defResume.countDown();
             }
-            defWorker.join(5000L);
+            defWorker.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!defWorker.isAlive() && defErr.get() == null, "8a worker finished cleanly: " + defErr.get());
             check(MarrowBridge.defaultAttributesWrapper != null,
@@ -3564,7 +3552,7 @@ public final class ProxyEntityFactoryTest {
                 public void run() {
                     wrapEntered.countDown();
                     try {
-                        if (!wrapResume.await(5L, TimeUnit.SECONDS)) {
+                        if (!wrapResume.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             wrapErr.set(new AssertionError("timed out waiting for deferred clear (8b)"));
                         }
                     } catch (InterruptedException e) {
@@ -3592,7 +3580,7 @@ public final class ProxyEntityFactoryTest {
             wrapWorker.start();
             Class<?> wrapCls;
             try {
-                check(wrapEntered.await(5L, TimeUnit.SECONDS), "8b worker reached registry putEntry");
+                check(wrapEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8b worker reached registry putEntry");
                 ProxyEntityFactory.clearDefaultAttributesWrapper();
                 check(MarrowBridge.defaultAttributesWrapper != null,
                         "8b wrapper stays active while worker is in flight");
@@ -3602,7 +3590,7 @@ public final class ProxyEntityFactoryTest {
             } finally {
                 wrapResume.countDown();
             }
-            wrapWorker.join(5000L);
+            wrapWorker.join(HostSuite.HANG_SECONDS * 1_000L);
             FakeBuiltInRegistries.ENTITIES.onPutEntry = null;
             check(!wrapWorker.isAlive() && wrapErr.get() == null, "8b worker finished cleanly: " + wrapErr.get());
             check(MarrowBridge.defaultAttributesWrapper == null,
@@ -3637,7 +3625,7 @@ public final class ProxyEntityFactoryTest {
                     bothEntered.countDown();
                     CountDownLatch gate = (idx == 0) ? firstResume : secondResume;
                     try {
-                        if (!gate.await(5L, TimeUnit.SECONDS)) {
+                        if (!gate.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                             twoErr.set(new AssertionError("timed out waiting for deferred clear (8c) idx=" + idx));
                         }
                     } catch (InterruptedException e) {
@@ -3683,7 +3671,7 @@ public final class ProxyEntityFactoryTest {
             w1.start();
             w2.start();
             try {
-                check(bothEntered.await(5L, TimeUnit.SECONDS), "8c both workers reached putEntry");
+                check(bothEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8c both workers reached putEntry");
                 final MarrowBridge.DefaultAttributesWrapper sentinel8c = new MarrowBridge.DefaultAttributesWrapper() {
                     @Override
                     public Map<?, ?> wrap(Map<?, ?> vanillaSuppliers) {
@@ -3694,12 +3682,12 @@ public final class ProxyEntityFactoryTest {
                 check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
                         "8c wrapper stays active while 2 workers are in flight");
                 firstResume.countDown();
-                check(firstExited.await(5L, TimeUnit.SECONDS), "8c first worker exited");
+                check(firstExited.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "8c first worker exited");
                 check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
                         "8c wrapper stays active while 1 worker remains in flight");
                 secondResume.countDown();
-                w1.join(5000L);
-                w2.join(5000L);
+                w1.join(HostSuite.HANG_SECONDS * 1_000L);
+                w2.join(HostSuite.HANG_SECONDS * 1_000L);
                 check(!w1.isAlive() && !w2.isAlive() && twoErr.get() == null,
                         "8c both workers finished cleanly: " + twoErr.get());
                 check(MarrowBridge.defaultAttributesWrapper != sentinel8c,
@@ -3812,21 +3800,8 @@ public final class ProxyEntityFactoryTest {
             shallowCmd.add(System.getProperty("java.class.path"));
             shallowCmd.add(ProxyEntityFactoryTest.class.getName());
             shallowCmd.add("--test-clinit-shallow-stack");
-            ProcessBuilder shallowPb = new ProcessBuilder(shallowCmd);
-            shallowPb.redirectErrorStream(true);
-            Process shallowProc = shallowPb.start();
-            StringBuilder shallowOut = new StringBuilder();
-            try (BufferedReader br = new BufferedReader(
-                    new InputStreamReader(shallowProc.getInputStream(), StandardCharsets.UTF_8))) {
-                String line;
-                while ((line = br.readLine()) != null) {
-                    shallowOut.append(line).append('\n');
-                }
-            }
-            int shallowExit = shallowProc.waitFor();
-            String shallowOutStr = shallowOut.toString();
-            check(shallowExit == 0 && shallowOutStr.contains("PASS_CLINIT_SHALLOW_STACK"),
-                    "8f shallow-stack subprocess passed (exit=" + shallowExit + "): " + shallowOutStr);
+            String shallowOut = HostSuite.runProcess(HostSuite.HANG_SECONDS, new ProcessBuilder(shallowCmd));
+            check(shallowOut.contains("PASS_CLINIT_SHALLOW_STACK"), "8f shallow-stack subprocess passed: " + shallowOut);
 
             // 8g. Unknown caller identity preserves pending deferred entries and wrapper holds
             //     across distinct loaders sharing a binary name.
@@ -3889,7 +3864,7 @@ public final class ProxyEntityFactoryTest {
             FakeBuiltInRegistriesIdentity.reset(false);
             FakeBootstrapGate.reset();
             MarrowBridge.setDefaultAttributesWrapper(savedWrapper);
-            deleteRecursive(tmpRoot);
+            HostSuite.tryDeleteTree(tmpRoot);
         }
     }
 
@@ -3964,7 +3939,7 @@ public final class ProxyEntityFactoryTest {
             // 1. 1.7.10 end-to-end CMD_EFFECT_SYNC routing when higher hash is registered first.
             ProxyEntityFactory.resetForTest();
             FakeSelfInsertingPotion17.reset();
-            List<RawEntry> es = new ArrayList<RawEntry>();
+            List<MvEntry> es = new ArrayList<MvEntry>();
             String cEnt = internalName(FakeSyncEntity17.class);
             String cLiv = internalName(FakeSyncLiving17.class);
             String cPot = internalName(FakeSelfInsertingPotion17.class);
@@ -3990,7 +3965,7 @@ public final class ProxyEntityFactoryTest {
             addMethod(es, "net/minecraft/entity/EntityLivingBase", "removePotionEffect", "(I)V", "removePotionEffect", "(I)V");
             addMethod(es, "net/minecraft/world/World", "getEntityByID",
                     "(I)Lnet/minecraft/entity/Entity;", "getEntityByID", "(I)L" + cEnt + ";");
-            byte[] mv17 = buildMvmap(MC_1_7_10, es);
+            byte[] mv17 = SyntheticMvmap.encode(MC_1_7_10, es);
             SymbolTable sym17 = SymbolTable.parse(mv17);
 
             HostCoreRuntime rt17 = new HostCoreRuntime(
@@ -4040,8 +4015,7 @@ public final class ProxyEntityFactoryTest {
                         MC_1_21_1, sym21, cl,
                         Collections.singletonList(new EffectDef(0, "pack_m:modern_only", 0x99L, 0, 0, 0x112233FF, 0, false, 10, 0)),
                         Collections.singletonMap(Long.valueOf(0x99L), Integer.valueOf(1050)));
-                Field fMap17 = MinecraftAdapter17.class.getDeclaredField("registeredEffectsByWireId");
-                fMap17.setAccessible(true);
+                Field fMap17 = HostSuite.privateField(MinecraftAdapter17.class, "registeredEffectsByWireId");
                 Map<Integer, Object> map17 = (Map<Integer, Object>) fMap17.get(ad17);
                 check(!map17.containsKey(Integer.valueOf(1050)),
                         "modern effect registration does not publish into active 1.7.10 adapter");
@@ -4067,8 +4041,7 @@ public final class ProxyEntityFactoryTest {
                         MC_1_21_1, sym21, cl, Collections.singletonList(effHigh), resolved);
                 Map<Integer, Object> rLo = ProxyEntityFactory.registerMobEffectsModern(
                         MC_1_21_1, sym21, cl, Collections.singletonList(effLow), resolved);
-                Field fMap21 = MinecraftAdapter21.class.getDeclaredField("registeredEffectsByWireId");
-                fMap21.setAccessible(true);
+                Field fMap21 = HostSuite.privateField(MinecraftAdapter21.class, "registeredEffectsByWireId");
                 Map<Integer, Object> map21 = (Map<Integer, Object>) fMap21.get(ad21);
                 check(map21.get(Integer.valueOf(1000)) == rLo.get(Integer.valueOf(1000)),
                         "1.21.1 adapter receives lower-hash wire ID 1000 on commit");
@@ -4094,8 +4067,7 @@ public final class ProxyEntityFactoryTest {
                         MC_26_1_2, sym26, cl, Collections.singletonList(effHigh), resolved);
                 Map<Integer, Object> rLo = ProxyEntityFactory.registerMobEffectsModern(
                         MC_26_1_2, sym26, cl, Collections.singletonList(effLow), resolved);
-                Field fMap26 = MinecraftAdapter26.class.getDeclaredField("registeredEffectsByWireId");
-                fMap26.setAccessible(true);
+                Field fMap26 = HostSuite.privateField(MinecraftAdapter26.class, "registeredEffectsByWireId");
                 Map<Integer, Object> map26 = (Map<Integer, Object>) fMap26.get(ad26);
                 check(map26.get(Integer.valueOf(1000)) == rLo.get(Integer.valueOf(1000)),
                         "26.1.2 adapter receives lower-hash wire ID 1000 on commit");
@@ -4109,7 +4081,7 @@ public final class ProxyEntityFactoryTest {
             ProxyEntityFactory.resetForTest();
             FakeSelfInsertingPotion17.reset();
             FakeBuiltInRegistries.reset();
-            deleteRecursive(tmpRoot);
+            HostSuite.tryDeleteTree(tmpRoot);
         }
     }
 
@@ -4117,10 +4089,10 @@ public final class ProxyEntityFactoryTest {
         final ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
         ProxyEntityFactory.resetForTest();
         FakeBarrierPotion17.reset();
-        List<RawEntry> es = new ArrayList<RawEntry>();
+        List<MvEntry> es = new ArrayList<MvEntry>();
         addClass(es, ProxyEntityFactory.MOJANG_POTION_17, internalName(FakeBarrierPotion17.class));
         addField(es, ProxyEntityFactory.MOJANG_POTION_17, "potionTypes", "TYPES", "");
-        final SymbolTable sym17 = SymbolTable.parse(buildMvmap(MC_1_7_10, es));
+        final SymbolTable sym17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, es));
 
         final EffectDef eff1 = new EffectDef(0, "conc:one", 0x1111L, 0, 0, 0xFF0000FF, 0, false, 10, 0);
         final EffectDef eff2 = new EffectDef(1, "conc:two", 0x2222L, 0, 0, 0x00FF00FF, 0, false, 10, 0);
@@ -4160,8 +4132,8 @@ public final class ProxyEntityFactoryTest {
         try {
             t1.start();
             t2.start();
-            t1.join(10_000L);
-            t2.join(10_000L);
+            t1.join(HostSuite.HANG_SECONDS * 1_000L);
+            t2.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!t1.isAlive() && !t2.isAlive(), "concurrent potion registration threads completed without deadlock");
             check(err1.get() == null, "thread 1 threw no error: " + err1.get());
             check(err2.get() == null, "thread 2 threw no error: " + err2.get());
@@ -4248,25 +4220,6 @@ public final class ProxyEntityFactoryTest {
         return out;
     }
 
-    private static void deleteRecursive(Path root) {
-        if (root == null || !Files.exists(root)) {
-            return;
-        }
-        try {
-            List<Path> paths = new ArrayList<Path>();
-            try (java.util.stream.Stream<Path> s = Files.walk(root)) {
-                for (Path p : (Iterable<Path>) s::iterator) {
-                    paths.add(p);
-                }
-            }
-            for (int i = paths.size() - 1; i >= 0; i--) {
-                Files.deleteIfExists(paths.get(i));
-            }
-        } catch (IOException ignored) {
-            System.err.println("[ProxyEntityFactoryTest] Failed deleting temp dir " + root + ": " + ignored);
-        }
-    }
-
     private static int javaFeatureVersion() {
         String spec = System.getProperty("java.specification.version", "8");
         if (spec.startsWith("1.")) {
@@ -4285,13 +4238,13 @@ public final class ProxyEntityFactoryTest {
         FakeEntityRenderers.PROVIDERS.clear();
 
         // Exact built-in 1.21.1 shape: EntityRendererProvider omitted, only Context + NoopRenderer + EntityRenderers mapped.
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_RENDERERS, internalName(FakeEntityRenderers.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_RENDERER_PROVIDER_CONTEXT,
                 internalName(FakeNestedRendererProvider.Context.class));
         addClass(e, ProxyEntityFactory.MOJANG_NOOP_RENDERER, internalName(FakeNestedNoopRenderer.class));
         addField(e, ProxyEntityFactory.MOJANG_ENTITY_RENDERERS, "PROVIDERS", "PROVIDERS", "Ljava/util/Map;");
-        SymbolTable sym21 = SymbolTable.parse(buildMvmap(MC_1_21_1, e));
+        SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, e));
 
         FakeEntityType t1 = new FakeEntityType("ember:a");
         FakeEntityType t2 = new FakeEntityType("ember:b");
@@ -4546,7 +4499,7 @@ public final class ProxyEntityFactoryTest {
 
     private static SymbolTable buildRegLegacy17Symbols(boolean includePotions, boolean includeEnchants, boolean includeRender)
             throws IOException {
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_LIVING_17, internalName(FakeEntityLiving17.class));
         addClass(e, ProxyEntityFactory.MOJANG_WORLD_17, internalName(FakeWorld17.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_LIST_17, internalName(FakeEntityList17.class));
@@ -4583,7 +4536,7 @@ public final class ProxyEntityFactoryTest {
                     "bindManager",
                     "(L" + internalName(FakeRenderManager17.class) + ";)V");
         }
-        return SymbolTable.parse(buildMvmap(MC_1_7_10, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, e));
     }
 
     private static void testRegisterLegacy17AndSlotSkipping() throws Exception {
@@ -4749,7 +4702,7 @@ public final class ProxyEntityFactoryTest {
     }
 
     private static SymbolTable buildRenderOnly17Symbols(Class<?> renderCls, String mappedSetterName) throws IOException {
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, ProxyEntityFactory.MOJANG_RENDER_MANAGER_17, internalName(FakeRenderManager17.class));
         addClass(e, ProxyEntityFactory.MOJANG_RENDER_17, internalName(renderCls));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_17, internalName(FakeEntity17.class));
@@ -4772,14 +4725,14 @@ public final class ProxyEntityFactoryTest {
                     mappedSetterName,
                     "(L" + internalName(FakeRenderManager17.class) + ";)V");
         }
-        return SymbolTable.parse(buildMvmap(MC_1_7_10, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, e));
     }
 
     private static SymbolTable buildRegModernSymbolsRenamedAttrs(
             int mcCode, Class<?> defaultAttrsCls, String suppliersFieldName) throws IOException {
         boolean is26 = (mcCode == MC_26_1_2);
         String idMojang = is26 ? ProxyEntityFactory.MOJANG_IDENTIFIER : ProxyEntityFactory.MOJANG_RESOURCE_LOCATION;
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMob.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
@@ -4823,13 +4776,13 @@ public final class ProxyEntityFactoryTest {
                 "(I)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withInterval", "");
         addMethod(e, ProxyEntityFactory.MOJANG_MOB, "createMobAttributes",
                 "()L" + ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";", "makeAttrs", "");
-        return SymbolTable.parse(buildMvmap(mcCode, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, e));
     }
 
     private static SymbolTable buildRegModernSymbolsWithMob(
             int mcCode, Class<?> mobCls, Class<?> defaultAttrsCls, String suppliersFieldName) throws IOException {
         String idMojang = ProxyEntityFactory.MOJANG_RESOURCE_LOCATION;
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, ProxyEntityFactory.MOJANG_MOB, internalName(mobCls));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
         addClass(e, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
@@ -4862,7 +4815,7 @@ public final class ProxyEntityFactoryTest {
                 "(FF)L" + ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER + ";", "withSize", "");
         addMethod(e, ProxyEntityFactory.MOJANG_MOB, "createMobAttributes",
                 "()L" + ProxyEntityFactory.MOJANG_ATTRIBUTE_SUPPLIER_BUILDER + ";", "makeAttrs", "");
-        return SymbolTable.parse(buildMvmap(mcCode, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, e));
     }
 
     private static byte[] readClassBytes(ClassLoader cl, Class<?> cls) throws IOException {
@@ -4894,9 +4847,9 @@ public final class ProxyEntityFactoryTest {
     private static void testRegistrationMissingSymbolsFailClosed() throws Exception {
         ClassLoader cl = ProxyEntityFactoryTest.class.getClassLoader();
         ProxyEntityFactory.resetForTest();
-        SymbolTable empty21 = SymbolTable.parse(buildMvmap(MC_1_21_1, Collections.<RawEntry>emptyList()));
+        SymbolTable empty21 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Collections.<MvEntry>emptyList()));
         SymbolTable id26 = SymbolTable.identity(MC_26_1_2);
-        SymbolTable empty17 = SymbolTable.parse(buildMvmap(MC_1_7_10, Collections.<RawEntry>emptyList()));
+        SymbolTable empty17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, Collections.<MvEntry>emptyList()));
 
         EntityDef ed = new EntityDef(0, "ember:x", 0L, 0, 0, 1.0f, 1.0f, 0.5f, 10.0f, 0.2f, 0.0f, 0.0f, 16, 1, 0, 0, 0);
         EffectDef fd = new EffectDef(0, "ember:y", 0L, 0, 0, 0xFFFFFF00, 0, false, 10, 0);
@@ -4932,7 +4885,7 @@ public final class ProxyEntityFactoryTest {
 
         // Partial 1.21.1 table missing DefaultAttributes leaves BuiltInRegistries untouched.
         FakeBuiltInRegistries.reset();
-        List<RawEntry> partial = new ArrayList<RawEntry>();
+        List<MvEntry> partial = new ArrayList<MvEntry>();
         addClass(partial, ProxyEntityFactory.MOJANG_MOB, internalName(FakeRegMob.class));
         addClass(partial, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
         addClass(partial, ProxyEntityFactory.MOJANG_ENTITY_TYPE_BUILDER, internalName(FakeEntityBuilder.class));
@@ -4942,7 +4895,7 @@ public final class ProxyEntityFactoryTest {
         addClass(partial, ProxyEntityFactory.MOJANG_REGISTRY, internalName(FakeRegistry.class));
         addClass(partial, ProxyEntityFactory.MOJANG_BUILT_IN_REGISTRIES, internalName(FakeBuiltInRegistries.class));
         addClass(partial, ProxyEntityFactory.MOJANG_RESOURCE_LOCATION, internalName(FakeResLoc.class));
-        SymbolTable symPartial = SymbolTable.parse(buildMvmap(MC_1_21_1, partial));
+        SymbolTable symPartial = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, partial));
         eq(0, ProxyEntityFactory.registerEntitiesModern(MC_1_21_1, symPartial, cl, Collections.singletonList(ed)).length,
                 "partial 1.21.1 sym missing DefaultAttributes -> 0");
         eq(0, FakeBuiltInRegistries.ENTITIES.entries().size(), "BuiltInRegistries untouched when failing closed");
@@ -4977,7 +4930,7 @@ public final class ProxyEntityFactoryTest {
     }
 
     private static SymbolTable buildModernSymbols(int mcCode) throws IOException {
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         addClass(entries, ProxyEntityFactory.MOJANG_MOB, internalName(FakeMob.class));
         addClass(entries, ProxyEntityFactory.MOJANG_ENTITY_TYPE, internalName(FakeEntityType.class));
         addClass(entries, ProxyEntityFactory.MOJANG_LEVEL, internalName(FakeLevel.class));
@@ -4996,11 +4949,11 @@ public final class ProxyEntityFactoryTest {
                 "create",
                 "(L" + internalName(FakeRendererContext.class) + ";)L"
                         + internalName(FakeEntityRenderer.class) + ";");
-        return SymbolTable.parse(buildMvmap(mcCode, entries));
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, entries));
     }
 
     private static SymbolTable buildLegacy17Symbols() throws IOException {
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         addClass(entries, ProxyEntityFactory.MOJANG_ENTITY_LIVING_17, internalName(FakeEntityLiving17.class));
         addClass(entries, ProxyEntityFactory.MOJANG_WORLD_17, internalName(FakeWorld17.class));
         addClass(entries, ProxyEntityFactory.MOJANG_RENDER_17, internalName(FakeRender17.class));
@@ -5020,115 +4973,25 @@ public final class ProxyEntityFactoryTest {
                 "entityTex",
                 "(L" + internalName(FakeEntity17.class) + ";)L"
                         + internalName(FakeResourceLocation17.class) + ";");
-        return SymbolTable.parse(buildMvmap(MC_1_7_10, entries));
+        return SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, entries));
     }
 
     private static String internalName(Class<?> cls) {
         return cls.getName().replace('.', '/');
     }
 
-    private static void addClass(List<RawEntry> out, String mojang, String mapped) {
-        out.add(new RawEntry("C\t" + mojang, mapped, "", SymbolTable.KIND_CLASS));
+    private static void addClass(List<MvEntry> out, String mojang, String mapped) {
+        out.add(new MvEntry("C\t" + mojang, mapped, "", SymbolTable.KIND_CLASS));
     }
 
-    private static void addField(List<RawEntry> out, String owner, String mojang, String mapped, String mappedDesc) {
-        out.add(new RawEntry("F\t" + owner + "\t" + mojang, mapped, mappedDesc, SymbolTable.KIND_FIELD));
+    private static void addField(List<MvEntry> out, String owner, String mojang, String mapped, String mappedDesc) {
+        out.add(new MvEntry("F\t" + owner + "\t" + mojang, mapped, mappedDesc, SymbolTable.KIND_FIELD));
     }
 
     private static void addMethod(
-            List<RawEntry> out, String owner, String mojang, String desc, String mapped, String mappedDesc) {
-        out.add(new RawEntry("M\t" + owner + "\t" + mojang + "\t" + desc, mapped, mappedDesc,
+            List<MvEntry> out, String owner, String mojang, String desc, String mapped, String mappedDesc) {
+        out.add(new MvEntry("M\t" + owner + "\t" + mojang + "\t" + desc, mapped, mappedDesc,
                 SymbolTable.KIND_METHOD));
-    }
-
-    private static final class RawEntry {
-        final long hash;
-        final String key;
-        final String obfName;
-        final String obfDesc;
-        final int flags;
-
-        RawEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.obfName = obfName;
-            this.obfDesc = obfDesc;
-            this.flags = flags;
-        }
-    }
-
-    private static byte[] buildMvmap(int mcCode, List<RawEntry> input) throws IOException {
-        List<RawEntry> list = new ArrayList<RawEntry>(input);
-        list.sort(new Comparator<RawEntry>() {
-            @Override
-            public int compare(RawEntry a, RawEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n];
-        int[] kl = new int[n];
-        int[] no = new int[n];
-        int[] nl = new int[n];
-        int[] doff = new int[n];
-        int[] dl = new int[n];
-        int cc = 0;
-        int fc = 0;
-        int mc = 0;
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size();
-            kl[i] = kb.length;
-            pool.write(kb);
-            no[i] = pool.size();
-            nl[i] = nb.length;
-            pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size();
-                dl[i] = db.length;
-                pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) {
-                cc++;
-            } else if (kind == SymbolTable.KIND_FIELD) {
-                fc++;
-            } else {
-                mc++;
-            }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        putLe32(out, 8, mcCode);
-        putLe32(out, 12, cc);
-        putLe32(out, 16, fc);
-        putLe32(out, 20, mc);
-        putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            putLe32(out, off, (int) e.hash);
-            putLe32(out, off + 4, (int) (e.hash >>> 32));
-            putLe32(out, off + 8, ko[i]);
-            putLe32(out, off + 12, kl[i]);
-            putLe32(out, off + 16, no[i]);
-            putLe32(out, off + 20, nl[i]);
-            putLe32(out, off + 24, doff[i]);
-            putLe32(out, off + 28, dl[i]);
-            putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return out;
     }
 
     private static final class McntBuilder {

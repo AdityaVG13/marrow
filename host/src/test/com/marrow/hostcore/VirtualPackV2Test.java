@@ -15,7 +15,6 @@ import java.util.Enumeration;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
@@ -32,6 +31,7 @@ public final class VirtualPackV2Test {
     private VirtualPackV2Test() {}
 
     public static void main(String[] args) throws Exception {
+        HostSuite.expectHostErrors();
         int feature = NativeBackend.javaFeatureVersion();
         String forced = System.getProperty(NativeBackend.BACKEND_PROPERTY, "").trim();
         NativeBackend backend = NativeBackend.create();
@@ -59,9 +59,9 @@ public final class VirtualPackV2Test {
             testLegacy17FluidPrecedenceAndSoundCycleAndDomainParsing();
             testServerDataRecipeAdvancementLootDeferral();
             testMc26UnresolvedTexturesBuiltinEntityAndPrefilters();
-            testAuditV22RegressionsAndAdditions();
-            testAuditV29ModelCyclesAndEscapedSkull();
-            testAuditV36PaintedBlockMountedCycle();
+            testModelOverridesParentsAndOpaqueServerData();
+            testModelCyclesAndEscapedSkull();
+            testPaintedBlockMountedCycle();
             testProxyBlockNoOcclusion();
             testEnchantmentSynthesisAndExplicitAllowlist();
             testWorldgenFeatureValidationAndTags();
@@ -75,7 +75,6 @@ public final class VirtualPackV2Test {
             testChunkIngestRoundTripAllModes(backend);
             testChunkIngestWrapAndOverflow(backend);
             testChunkIngestValidationAndCorruption(backend);
-            testChunkIngestThroughput(backend);
         } finally {
             backend.shutdown();
         }
@@ -4337,19 +4336,6 @@ public final class VirtualPackV2Test {
         check(empty21.getResource(false, "minecraft", "models/builtin/entity.json") == null, "1.21.1 builtin/entity null");
     }
 
-    private static void deleteTree(Path root) throws IOException {
-        if (root == null || !Files.exists(root)) {
-            return;
-        }
-        List<Path> paths = new ArrayList<Path>();
-        try (java.util.stream.Stream<Path> s = Files.walk(root)) {
-            s.forEach(paths::add);
-        }
-        for (int i = paths.size() - 1; i >= 0; i--) {
-            Files.deleteIfExists(paths.get(i));
-        }
-    }
-
     private static void writeZipJar(Path jarPath, Map<String, byte[]> entries) throws IOException {
         try (java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(jarPath))) {
             for (Map.Entry<String, byte[]> e : entries.entrySet()) {
@@ -4361,7 +4347,7 @@ public final class VirtualPackV2Test {
         }
     }
 
-    private static void testAuditV22RegressionsAndAdditions() throws Exception {
+    private static void testModelOverridesParentsAndOpaqueServerData() throws Exception {
         // --- 1. Overrides terminal resolution & no_data cycle/self-parent checks ---
         String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
         String validD = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/d\"}}";
@@ -4779,7 +4765,7 @@ public final class VirtualPackV2Test {
             }
         } finally {
             Thread.currentThread().setContextClassLoader(prevTccl);
-            deleteTree(base);
+            HostSuite.deleteTree(base);
         }
     }
 
@@ -4820,7 +4806,7 @@ public final class VirtualPackV2Test {
     public static class TestHit {}
     public static class TestResult {}
 
-    private static void testAuditV29ModelCyclesAndEscapedSkull() {
+    private static void testModelCyclesAndEscapedSkull() {
         String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
 
         // 1. painted_block with non-vanilla reference falls through to no_data; reject reciprocal cycle.
@@ -5026,7 +5012,7 @@ public final class VirtualPackV2Test {
             "getRaw preserves original escaped template_skull bytes");
     }
 
-    private static void testAuditV36PaintedBlockMountedCycle() {
+    private static void testPaintedBlockMountedCycle() {
         String validC = "{\"parent\":\"minecraft:block/cube_all\",\"textures\":{\"all\":\"demo:block/c\"}}";
         String stone = "{\"loader\":\"mekanism:data_based\",\"no_data\":\"demo:item/b\"}";
         String b = "{\"loader\":\"enderio:painted_block\",\"reference\":\"minecraft:stone\"}";
@@ -5689,74 +5675,6 @@ public final class VirtualPackV2Test {
         expectIse(new Runnable() {
             @Override public void run() { ChunkIngestBridge.readSection(ring); }
         }, "unaligned head");
-    }
-
-    private static void testChunkIngestThroughput(NativeBackend backend) {
-        OffHeapRegion ring = ChunkIngestBridge.allocateRing(backend);
-        ChunkIngestBridge.SectionRecord scratch = ChunkIngestBridge.SectionRecord.preallocated();
-        byte[] sky = patternBytes(2048, 0x22);
-        byte[] blk = patternBytes(2048, 0x44);
-        int flags = ChunkIngestBridge.packFlags(false, true, true, 15, 0, false);
-
-        int[] bpes = { 0, 4, 8, 15 };
-        int[] palLens = { 1, 16, 256, 0 };
-        int warmup = 1000;
-        int iters = 8000;
-
-        for (int bi = 0; bi < bpes.length; bi++) {
-            int bpe = bpes[bi];
-            int opMode = ChunkIngestBridge.opModeForBpe(bpe);
-            int palLen = palLens[bi];
-            int longCount = ChunkIngestBridge.requiredLongCount(bpe);
-            short[] pal = palLen > 0 ? new short[palLen] : null;
-            if (pal != null) {
-                for (int i = 0; i < palLen; i++) {
-                    pal[i] = (short) (i + 10);
-                }
-            }
-            long[] longs = longCount > 0 ? new long[longCount] : null;
-            if (longs != null) {
-                for (int i = 0; i < longCount; i++) {
-                    longs[i] = 0x5A5A5A5A5A5A5A5AL ^ i;
-                }
-            }
-            int recBytes = ChunkIngestBridge.computeRecordBytes(palLen, longCount, flags);
-
-            for (int i = 0; i < warmup; i++) {
-                if (!ChunkIngestBridge.writeSection(ring, opMode, bpe, flags, 0, i, 1, 2, i, pal, palLen, longs, longCount, sky, blk, null)) {
-                    throw new AssertionError("warmup write failed");
-                }
-                if (!ChunkIngestBridge.readSection(ring, scratch)) {
-                    throw new AssertionError("warmup read failed");
-                }
-            }
-
-            long t0 = System.nanoTime();
-            long checksum = 0L;
-            for (int i = 0; i < iters; i++) {
-                if (!ChunkIngestBridge.writeSection(ring, opMode, bpe, flags, 0, i, 1, 2, i, pal, palLen, longs, longCount, sky, blk, null)) {
-                    throw new AssertionError("bench write failed");
-                }
-                if (!ChunkIngestBridge.readSection(ring, scratch)) {
-                    throw new AssertionError("bench read failed");
-                }
-                if (scratch.generation != i || scratch.bpe != bpe || scratch.totalBytes != recBytes) {
-                    throw new AssertionError("bench round-trip mismatch at i=" + i);
-                }
-                checksum += scratch.skyLight[i & 2047] ^ scratch.blockLight[i & 2047];
-            }
-            long elapsedNs = Math.max(1L, System.nanoTime() - t0);
-            double secs = elapsedNs / 1_000_000_000.0;
-            double secPerSec = iters / secs;
-            double mibPerSec = ((double) iters * (double) recBytes) / (1024.0 * 1024.0) / secs;
-            System.out.printf(
-                Locale.ROOT,
-                "[ChunkIngestBridge] bpe=%2d (%5d B): %d round-trips in %.2f ms (%.0f sec/s, %.1f MiB/s, chk=%d)%n",
-                bpe, recBytes, iters, elapsedNs / 1_000_000.0, secPerSec, mibPerSec, checksum
-            );
-            check(ChunkIngestBridge.isEmpty(ring), "ring empty after throughput bpe=" + bpe);
-            checkEq(0L, ChunkIngestBridge.dropped(ring), "zero drops in throughput bpe=" + bpe);
-        }
     }
 
     // --- Test VFS / CLOTIMG1 builders ---

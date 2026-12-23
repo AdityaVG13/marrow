@@ -2475,32 +2475,47 @@ test "jei_v2_pause_screen_suppression_hotbar_clearance_and_catalog_order" {
     assert st.catalog_ids[4u64] == "enderio:fused_quartz_blue"
     assert st.catalog_ids[5u64] == "enderio:clear_glass_red"
 }
-test "jvl_t_f7_live_factory_contracts" {
-    // 1. Default resource_id_search is .Enabled across JeiConfig and JeiRuntimeState.
+
+priv fn jvl_t_small_vcat_hex() -> str {
+    let rows: Vec<JvlVcatRow> = Vec.new<JvlVcatRow>()
+    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:oak_log", name: "Oak Log", tab: "minecraft:building_blocks" })
+    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:oak_planks", name: "Oak Planks", tab: "minecraft:building_blocks" })
+    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "enderio:vibrant_alloy_ingot", name: "Vibrant Alloy Ingot", tab: "enderio:main" })
+    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:iron_ingot", name: "Iron Ingot", tab: "minecraft:ingredients" })
+    prim.encode_hex_bytes(jvl_t_encode_vcat(rows).view_of())
+}
+
+// The MRC2 bytes the host exports for the game's own recipes: here 1 oak log makes 4 oak planks.
+priv fn jvl_t_vanilla_mrc2() -> Vec<u8> {
+    let rb: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let log_in: [craft.Ingredient; 1] = [craft.Ingredient.item(content.CanonicalKey.item("minecraft", "oak_log").id_hash, 1i64)]
+    let planks_out: [craft.Output; 1] = [craft.Output.guaranteed(content.CanonicalKey.item("minecraft", "oak_planks").id_hash, 4i64)]
+    let _: u32 = craft.MrcpBuilder.add_shapeless(mut rb, 9001u32, log_in, planks_out, "minecraft:oak_planks")
+    craft.MrcpBuilder.finish(move rb)
+}
+
+// A live camera pose is how the client hooks know a world is open.
+priv fn jvl_t_enter_world(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_set_camera_pose(sim, marrow.CameraPose {
+        x: 0.0f64, y: 64.0f64, z: 0.0f64,
+        yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
+        dim: 0i32, pad: 0u64,
+    })
+}
+
+test "recipes and tags from the game, the mod bundle and the server all load, and bad ones are skipped" {
     assert JeiConfig.defaults().resource_id_search == .Enabled
     assert JeiRuntimeState.new().resource_id_search == .Enabled
 
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
     defer marrow.sim_close(move sim)
 
-    let rows: Vec<JvlVcatRow> = Vec.new<JvlVcatRow>()
-    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:oak_log", name: "Oak Log", tab: "minecraft:building_blocks" })
-    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:oak_planks", name: "Oak Planks", tab: "minecraft:building_blocks" })
-    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "enderio:vibrant_alloy_ingot", name: "Vibrant Alloy Ingot", tab: "enderio:main" })
-    rows.push(JvlVcatRow { kind: JEI_VCAT_KIND_ITEM, max_stack: 64u8, max_damage: 0i32, id: "minecraft:iron_ingot", name: "Iron Ingot", tab: "minecraft:ingredients" })
-    let vcat_hex: str = prim.encode_hex_bytes(jvl_t_encode_vcat(rows).view_of())
-
+    let vcat_hex: str = jvl_t_small_vcat_hex()
     let k_log: u64 = content.CanonicalKey.item("minecraft", "oak_log").id_hash
     let k_planks: u64 = content.CanonicalKey.item("minecraft", "oak_planks").id_hash
     let k_vibrant: u64 = content.CanonicalKey.item("enderio", "vibrant_alloy_ingot").id_hash
     let k_iron: u64 = content.CanonicalKey.item("minecraft", "iron_ingot").id_hash
-
-    // Host-exported vanilla MRC2 (oak_log -> 4 oak_planks).
-    let rb_van: craft.MrcpBuilder = craft.MrcpBuilder.new()
-    let van_in: [craft.Ingredient; 1] = [craft.Ingredient.item(k_log, 1i64)]
-    let van_out: [craft.Output; 1] = [craft.Output.guaranteed(k_planks, 4i64)]
-    let _: u32 = craft.MrcpBuilder.add_shapeless(mut rb_van, 9001u32, van_in, van_out, "minecraft:oak_planks")
-    let van_mrc2: Vec<u8> = craft.MrcpBuilder.finish(move rb_van)
+    let van_mrc2: Vec<u8> = jvl_t_vanilla_mrc2()
     let van_mrc2_hex: str = prim.encode_hex_bytes(van_mrc2.view_of())
 
     // Merged .clot section 11 MRC2 (iron_ingot -> vibrant_alloy_ingot).
@@ -2512,7 +2527,8 @@ test "jvl_t_f7_live_factory_contracts" {
 
     // S2C/asset MRC2 (extra recipe alongside both vanilla and .clot).
     let rb_s2c: craft.MrcpBuilder = craft.MrcpBuilder.new()
-    let _: u32 = craft.MrcpBuilder.add_shapeless(mut rb_s2c, 9003u32, van_in, clot_out, "enderio:bonus")
+    let log_in: [craft.Ingredient; 1] = [craft.Ingredient.item(k_log, 1i64)]
+    let _: u32 = craft.MrcpBuilder.add_shapeless(mut rb_s2c, 9003u32, log_in, clot_out, "enderio:bonus")
     let s2c_mrc2: Vec<u8> = craft.MrcpBuilder.finish(move rb_s2c)
 
     // Host-exported vanilla MTAG (minecraft:planks -> oak_planks).
@@ -2541,7 +2557,7 @@ test "jvl_t_f7_live_factory_contracts" {
         assert jhk_inspect_search_count("&minecraft:oak_planks") == 0u32
         jhk_inspect_set_resource_id_search(.Enabled)
 
-        // 2. Host-exported vanilla MRC2/MTAG absent fails open with synthetic + .clot only.
+        // Without the host export only the synthetic and .clot recipes are there.
         assert jhk_inspect_has_recipe_id(9002u32)
         assert !jhk_inspect_has_recipe_id(9001u32)
         assert !jhk_inspect_tag_has(h_planks_tag, k_planks)
@@ -2577,17 +2593,20 @@ test "jvl_t_f7_live_factory_contracts" {
         on_net_s2c()
         on_hud_2d()
         assert jhk_inspect_hw_counts().recipe_count == 1322u32
+    }
+}
 
-        // 3. active_player_id fallback via WorldRead.player_list when event_context().player_id == 0.
+test "the active player is the one the event names, or the only player online" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
         marrow.sim_set_event_context(sim, marrow.event_context_empty())
         on_client_tick()
         assert jhk_inspect_active_player_id() == 0u64
 
-        marrow.sim_set_camera_pose(sim, marrow.CameraPose {
-            x: 0.0f64, y: 64.0f64, z: 0.0f64,
-            yaw: 0.0f32, pitch: 0.0f32, partial_tick: 0.0f32,
-            dim: 0i32, pad: 0u64,
-        })
+        jvl_t_enter_world(sim)
         on_client_tick()
         assert jhk_inspect_active_player_id() == 0u64
 
@@ -2606,8 +2625,20 @@ test "jvl_t_f7_live_factory_contracts" {
         marrow.sim_set_event_context(sim, marrow.event_context_empty())
         on_client_tick()
         assert jhk_inspect_active_player_id() == 0u64
+    }
+}
 
-        // 4. on_input() cancellation over a vanilla CraftingScreen (gui_screen_open = true, screen_id = 0).
+test "JEI keeps clicks and keys meant for it from the crafting screen behind it and lets the rest through" {
+    let k_planks: u64 = content.CanonicalKey.item("minecraft", "oak_planks").id_hash
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = jvl_t_make_sim()
+    defer marrow.sim_close(move sim)
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        marrow.Save.cfg_set(JEI_CFG_VCAT_HEX, jvl_t_small_vcat_hex())
+        marrow.Save.cfg_set(JEI_CFG_VANILLA_MRC2_HEX, prim.encode_hex_bytes(jvl_t_vanilla_mrc2().view_of()))
+        on_init()
+        jvl_t_enter_world(sim)
+        on_client_tick()
         marrow.sim_set_gui_screen(sim, true, 0u32)
         jvl_t_clear_frame_all(sim)
         on_hud_2d()

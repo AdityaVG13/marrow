@@ -22,6 +22,8 @@ namespace content
 //     +0x07         reserved   u8       `0` (reserved, must be `0`)
 //     +0x08..+0x0C  first_box  u32 LE   start box index in pool (`0` when `box_count == 0`)
 //     +0x0C..+0x10  box_count  u32 LE   contiguous `QuarterBox` count (`0` = empty shape)
+//   Non-empty spans follow each other in index order and cover the pool exactly, so no box is
+//   shared, skipped, or left over.
 //
 //   Box Pool (`box_count * 12` bytes, starting at `16 + entry_count * 16`):
 //     +0x00..+0x02  min_x      i16 LE   quarter-pixel minimum X (`64` = `1.0` block)
@@ -643,7 +645,8 @@ pub fn Msh2Builder.finish(move b: Msh2Builder) -> Vec<u8> {
 /// Checks header magic, version `1`, zero flags, exact byte length (no truncation or
 /// trailing bytes), trailing IEEE CRC-32, strictly ascending unique
 /// `(block_idx, state_key, channel)` index records with `channel < MSH2_CH_COUNT` and
-/// zero reserved byte, in-bounds box pool spans, and non-inverted `QuarterBox` extents.
+/// zero reserved byte, box spans that cover the pool in index order without sharing a box, and
+/// non-inverted `QuarterBox` extents.
 pub fn msh2_verify(raw: [u8]) -> bool {
     let hdr: Mm2Header = match mm2_parse_header(raw) {
         .Some(h) => h,
@@ -657,6 +660,7 @@ pub fn msh2_verify(raw: [u8]) -> bool {
     let prev_blk: u32 = 0u32
     let prev_st: u16 = 0u16
     let prev_ch: u8 = 0u8
+    let next_box: u64 = 0u64
     let i: u64 = 0u64
     while i < hdr.entry_count {
         let rec: u64 = MSH2_HEADER_BYTES + i * MSH2_INDEX_ENTRY_BYTES
@@ -672,16 +676,18 @@ pub fn msh2_verify(raw: [u8]) -> bool {
         }
         let first_box: u64 = wire.get_u32_le(raw, rec + 8u64).to_u64()
         let count: u64 = wire.get_u32_le(raw, rec + 12u64).to_u64()
-        if (count == 0u64 && first_box != 0u64)
-            || first_box > hdr.box_count
-            || count > hdr.box_count - first_box
-        {
+        let expected_first: u64 = if count == 0u64 { 0u64 } else { next_box }
+        if first_box != expected_first || count > hdr.box_count - next_box {
             return false
         }
+        next_box += count
         prev_blk = cur_blk
         prev_st = cur_st
         prev_ch = cur_ch
         i += 1u64
+    }
+    if next_box != hdr.box_count {
+        return false
     }
     let bi: u64 = 0u64
     while bi < hdr.box_count {

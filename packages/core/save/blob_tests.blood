@@ -1,0 +1,219 @@
+namespace save
+
+/// Decodes a golden frame written out as hex.
+priv fn hex_bytes(hex: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(hex.len() / 2u64)
+    let _ = out.push_hex_decoded(hex)?
+    move out
+}
+
+priv fn make_pattern(n: u64, seed: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push((((i * 131u64 + seed.to_u64() * 17u64) ^ (i >> 3u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    move out
+}
+
+priv fn make_repetitive(n: u64) -> Vec<u8> {
+    let phrase: [u8] = "marrow:save:chunk_machine_state:iron_ingot=64;"
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(phrase[i % phrase.len()])
+        i += 1u64
+    }
+    move out
+}
+
+/// Recomputes both checksums so a crafted header reaches the validation behind them.
+priv fn reseal_blob(mut raw: [u8]) {
+    wire.put_u32_le(mut raw, 36u64, std.hash.crc32(raw[0u64..36u64]))
+    let hasher: std.hash.Blake3 = std.hash.Blake3.new()
+    hasher.update(raw[0u64..40u64])
+    hasher.update(raw[72u64..raw.len()])
+    let digest: [u8; 32] = hasher.finish()
+    let i: u64 = 0u64
+    while i < 32u64 {
+        raw[40u64 + i] = digest[i]
+        i += 1u64
+    }
+}
+
+priv fn blob_with_u32(base: Vec<u8>, off: u64, value: u32) -> Vec<u8> {
+    let raw: Vec<u8> = base.clone()
+    wire.put_u32_le(mut raw.view_of_mut(), off, value)
+    reseal_blob(mut raw.view_of_mut())
+    move raw
+}
+
+test "blob frames keep the MSAV1 layout of worlds already on disk" {
+    // Computed outside Blood from the layout table in blob.blood.
+    let raw: Vec<u8> = hex_bytes(
+        "4d5341563100000007000000000000008877665544332211040000000400000000000000d729be0c98ce52ca5eb37f114045e4ff9902922508035f94f419d172f3a5858162b88a3a69726f6e",
+    )?
+    assert encode_blob(0x1122_3344_5566_7788u64, 7u32, "iron", false) == raw
+    let decoded: DecodedBlob = decode_blob(raw.view_of(), 4u32)?
+    assert decoded.schema_hash == 0x1122_3344_5566_7788u64
+    assert decoded.schema_version == 7u32
+    assert decoded.flags == 0u32 && !decoded.compressed
+    assert std.bytes.eq(decoded.payload.view_of(), "iron")
+
+    // Flag bit 0 with "iron" held in one stored DEFLATE block (RFC 1951 section 3.2.4).
+    let deflated: Vec<u8> = hex_bytes(
+        "4d534156310000000700000001000000887766554433221104000000090000000000000021599e16be49d79ce6665dc32383946a3be49be42ca313638d756f0a5cf7e1178db03fde010400fbff69726f6e",
+    )?
+    let inflated: DecodedBlob = decode_blob(deflated.view_of(), 4u32)?
+    assert inflated.compressed && inflated.stored_len == 9u32 && inflated.raw_len == 4u32
+    assert std.bytes.eq(inflated.payload.view_of(), "iron")
+}
+
+test "blob round-trips empty, small, random and repetitive payloads" {
+    let payloads: [Vec<u8>; 4] = [
+        [],
+        make_pattern(18u64, 1u8),
+        std.rand.stream_bytes(0x9E37_79B9u64, 512u64),
+        make_repetitive(16384u64),
+    ]
+    for payload in payloads {
+        let raw_len: u32 = payload.len().to_u32()
+        let stored: Vec<u8> = encode_blob(9u64, 0xFFFF_FFFFu32, payload.view_of(), false)
+        assert stored.len() == BLOB_HEADER_BYTES + payload.len()
+        assert decode_blob(stored.view_of(), raw_len)?.payload == payload
+
+        let packed: Vec<u8> = try_encode_blob(9u64, 0u32, payload.view_of(), true)?
+        let decoded: DecodedBlob = decode_blob(packed.view_of(), raw_len)?
+        assert decoded.payload == payload
+        assert decoded.compressed == (raw_len == 16384u32)
+        assert inspect_blob(packed.view_of())?.frame_len() == packed.len()
+        assert packed.len() < BLOB_HEADER_BYTES + 513u64
+    }
+}
+
+test "blob compression is kept only when strictly smaller" {
+    let payload: [u8] = "aaaa"
+    assert std.compress.deflate.deflate(payload).len() == payload.len()
+    assert !inspect_blob(encode_blob(1u64, 1u32, payload, true).view_of())?.is_compressed()
+}
+
+test "blob rejects every truncation, trailing byte and single bit flip" {
+    let frames: [Vec<u8>; 2] = [
+        encode_blob(1u64, 1u32, make_repetitive(96u64).view_of(), false),
+        encode_blob(1u64, 1u32, make_repetitive(512u64).view_of(), true),
+    ]
+    for frame in frames {
+        let cut: u64 = 0u64
+        while cut < frame.len() {
+            assert (try decode_blob(frame.view_of()[0u64..cut], 4096u32)) is .Err(.Truncated)
+            cut += 1u64
+        }
+        let bad: Vec<u8> = frame.clone()
+        bad.push(0u8)
+        assert (try decode_blob(bad.view_of(), 4096u32)) is .Err(.BadHeader)
+        let _ = bad.pop()?
+
+        // A flipped `stored_len` must read as corruption too, never as a torn file.
+        let bit: u64 = 0u64
+        while bit < bad.len() * 8u64 {
+            let at: u64 = bit >> 3u64
+            let mask: u8 = 1u8 << (bit & 7u64).to_u8()
+            bad[at] = bad[at] ^ mask
+            let want: SaveError = if at < 8u64 { .BadMagic } else { .BadChecksum }
+            assert (try decode_blob(bad.view_of(), 4096u32)) is .Err(got) && got == want
+            bad[at] = bad[at] ^ mask
+            bit += 1u64
+        }
+    }
+}
+
+test "blob header rejects unknown flags, reserved bits and a raw length mismatch" {
+    let base: Vec<u8> = encode_blob(5u64, 2u32, "abcd", false)
+    let bad_words: [(u64, u32); 5] = [
+        (12u64, 2u32), (12u64, 0x8000_0000u32), (32u64, 1u32), (24u64, 8u32), (24u64, 0u32),
+    ]
+    for (off, value) in bad_words {
+        let raw: Vec<u8> = blob_with_u32(base, off, value)
+        assert (try inspect_blob(raw.view_of())) is .Err(.BadHeader)
+        assert (try decode_blob(raw.view_of(), 64u32)) is .Err(.BadHeader)
+    }
+    for magic in ["MSAV0\0\0\0", "MSAV2\0\0\0", "MSAV1\x01\0\0", "MSAV1\0\0\x01"] {
+        assert (try inspect_blob(magic)) is .Err(.BadMagic)
+    }
+    assert (try inspect_blob("MSAV")) is .Err(.Truncated)
+    assert (try inspect_blob(base.view_of()[0u64..71u64])) is .Err(.Truncated)
+    base[8u64] = 3u8
+    assert (try inspect_blob(base.view_of())) is .Err(.BadChecksum)
+}
+
+test "blob inflates to exactly raw_len bytes within max_raw_len" {
+    let stream: Vec<u8> = std.compress.deflate.deflate(make_repetitive(4096u64).view_of())
+    let exact: Vec<u8> = write_blob_frame(9u64, 1u32, BLOB_FLAG_DEFLATE, 4096u32, stream.view_of())
+    assert decode_blob(exact.view_of(), 4096u32)?.payload == make_repetitive(4096u64)
+    assert (try decode_blob(exact.view_of(), 4095u32)) is .Err(.TooLarge)
+
+    let claims_less: Vec<u8> = write_blob_frame(9u64, 1u32, BLOB_FLAG_DEFLATE, 128u32, stream.view_of())
+    assert (try decode_blob(claims_less.view_of(), 65536u32)) is .Err(.TooLarge)
+    let claims_more: Vec<u8> = write_blob_frame(9u64, 1u32, BLOB_FLAG_DEFLATE, 8192u32, stream.view_of())
+    assert (try decode_blob(claims_more.view_of(), 65536u32)) is .Err(.CorruptStream)
+    stream.push(0xAAu8)
+    let junk_after: Vec<u8> = write_blob_frame(9u64, 1u32, BLOB_FLAG_DEFLATE, 4096u32, stream.view_of())
+    assert (try decode_blob(junk_after.view_of(), 65536u32)) is .Err(.CorruptStream)
+
+    let empty_stream: Vec<u8> = write_blob_frame(9u64, 1u32, BLOB_FLAG_DEFLATE, 0u32, [3u8, 0u8])
+    assert decode_blob(empty_stream.view_of(), 0u32)?.payload.len() == 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn assert_rejected_before_allocating(
+    raw: [u8],
+    max_raw_len: u32,
+    want: SaveError,
+) needs { std.test.Asserts } {
+    assert (try decode_blob(raw, max_raw_len)) is .Err(got) && got == want
+}
+
+@budget(max_heap_allocs: 0)
+priv fn blob_header_is_ok_without_allocating(raw: [u8]) -> bool {
+    (try inspect_blob(raw)).is_ok()
+}
+
+test "blob refuses hostile lengths and impossible DEFLATE streams before allocating" {
+    let u32_max: u32 = 0xFFFF_FFFFu32
+    let bomb: Vec<u8> = encode_blob(7u64, 1u32, Vec.filled<u8>(131_072u64, 0u8).view_of(), true)
+    assert blob_header_is_ok_without_allocating(bomb.view_of())
+    assert_rejected_before_allocating(bomb.view_of(), 131_071u32, .TooLarge)
+
+    let claims_4_gib: Vec<u8> = blob_with_u32(
+        blob_with_u32(encode_blob(1u64, 1u32, [], false), 24u64, u32_max),
+        28u64,
+        u32_max,
+    )
+    assert_rejected_before_allocating(claims_4_gib.view_of(), u32_max, .Truncated)
+
+    // Empty, one byte, block type 3, short stored block, short dynamic block.
+    let streams: [Vec<u8>; 5] = [
+        [], [0x02u8], [0x06u8, 0u8], [0x01u8, 0u8, 0u8, 0xFFu8], [0x05u8, 0u8],
+    ]
+    for stream in streams {
+        let raw: Vec<u8> = write_blob_frame(1u64, 1u32, BLOB_FLAG_DEFLATE, u32_max, stream.view_of())
+        assert_rejected_before_allocating(raw.view_of(), u32_max, .CorruptStream)
+    }
+}
+
+test "blob decoder survives 256 seeded faults behind valid checksums" {
+    let rng: std.rand.Rng = std.rand.seeded(prim.CANONICAL_SEED)
+    let base: Vec<u8> = encode_blob(55u64, 2u32, make_repetitive(256u64).view_of(), true)
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        let bad: Vec<u8> = base.clone()
+        let at: u64 = 8u64 + rng.below(base.len() - 8u64)
+        bad[at] = bad[at] ^ (1u8 << rng.below(8u64).to_u8())
+        reseal_blob(mut bad.view_of_mut())
+        if (try decode_blob(bad.view_of(), 4096u32)) is .Ok(decoded) {
+            assert decoded.payload.len() == decoded.raw_len.to_u64()
+        }
+        trial += 1u64
+    }
+}

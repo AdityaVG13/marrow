@@ -4058,6 +4058,10 @@ public final class HostWorldActions {
         if (server == null || cmd == null || typeResolver == null) {
             return -1;
         }
+        if (cmd.defId == 0) {
+            diag.warn("HWA_ENTITY_TYPE_UNKNOWN", "Rejected CMD_ENTITY_SPAWN with reserved wire defId=0");
+            return -1;
+        }
         if (!isValidEntityCoords(cmd.x, cmd.y, cmd.z)
                 || !Float.isFinite(cmd.yaw)
                 || !Float.isFinite(cmd.pitch)) {
@@ -5178,7 +5182,7 @@ public final class HostWorldActions {
             if (direct != null) {
                 return direct;
             }
-            ItemDef88 def = ProxyItemFactory.getItemDef(id28);
+            ItemDef88 def = id28 > 0 ? ProxyItemFactory.getItemDef(id28 - 1) : null;
             if (def != null) {
                 Object byHash = itemsByHash.get(Long.valueOf(def.idHash));
                 if (byHash != null) {

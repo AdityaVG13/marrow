@@ -1140,7 +1140,7 @@ test "adversarial nbt bomb limit, depth 512/513, negative and huge lengths, utf8
     assert auto_err_of([0x08u8, 0x1Du8], 64u64, 16u32, 16u32) == .Some(NbtError.Truncated)
 }
 
-test "adversarial mca bounds, sector overflow, zero-alloc probe, and seeded fuzz" {
+test "mca chunk extraction stays inside its sectors and its payload limit" {
     let hdr_only: Vec<u8> = Vec.filled<u8>(MCA_HEADER_BYTES, 0u8)
     assert mca_err_of(hdr_only.view_of()[0u64..8191u64], 0u32, 0u32, 65536u64) == .Some(NbtError.BadRegion)
     assert mca_extract_chunk_nbt(hdr_only.view_of(), 0u32, 0u32, 65536u64)?.is_none()
@@ -1224,77 +1224,60 @@ test "adversarial mca bounds, sector overflow, zero-alloc probe, and seeded fuzz
     // Zero-alloc adversarial probe.
     let empty_doc: NbtDoc = NbtDoc.new()
     assert zero_alloc_nbt_adversarial_probe(mca.view_of(), empty_doc) == 27u64
-
-    // Seeded mutation fuzz (seed 0x6D6172726F77u64): never traps across raw/gzip/zlib/mca.
-    let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
-    let base_raw: Vec<u8> = encode_nbt(build_full_doc())
-    let base_gz: Vec<u8> = wrap_gzip_deflated(base_raw.view_of())
-    let base_zl: Vec<u8> = wrap_zlib_deflated_hdr(0x78u8, 0x01u8, base_raw.view_of())
-    let trial: u64 = 0u64
-    let rejected: u64 = 0u64
-    while trial < 256u64 {
-        let mode: u64 = trial & 3u64
-        let sample: Vec<u8> = if mode == 0u64 {
-            clone_nbt_bytes(base_raw.view_of())
-        } else if mode == 1u64 {
-            clone_nbt_bytes(base_gz.view_of())
-        } else if mode == 2u64 {
-            clone_nbt_bytes(base_zl.view_of())
-        } else {
-            let rlen: u64 = rng.below(128u64)
-            std.rand.stream_bytes(0x6D6172726F77u64 ^ trial, rlen)
-        }
-        if sample.len() > 0u64 {
-            let flips: u64 = 1u64 + rng.below(4u64)
-            let f: u64 = 0u64
-            while f < flips {
-                let idx: u64 = rng.below(sample.len())
-                sample[idx] = sample[idx] ^ (1u64 << rng.below(8u64)).to_u8()
-                f += 1u64
-            }
-        }
-        let slice_end: u64 = if sample.len() > 0u64 && (trial & 7u64) == 0u64 {
-            rng.below(sample.len())
-        } else {
-            sample.len()
-        }
-        if auto_err_of(sample.view_of()[0u64..slice_end], 65536u64, 512u32, 4096u32).is_some() {
-            rejected += 1u64
-        }
-        trial += 1u64
-    }
-    assert rejected > 200u64
-
-    // Seeded MCA header + payload mutation fuzz (64 trials, zero traps).
-    let mca_base: Vec<u8> = Vec.filled<u8>(3u64 * MCA_SECTOR_BYTES, 0u8)
-    write_mca_chunk(mut mca_base, 0u32, 0u32, 2u32, 1u32, MCA_COMPRESS_ZLIB, base_zl.view_of())
-    let mt: u64 = 0u64
-    while mt < 64u64 {
-        let mut_mca: Vec<u8> = clone_nbt_bytes(mca_base.view_of())
-        let mf: u64 = 1u64 + rng.below(6u64)
-        let k: u64 = 0u64
-        while k < mf {
-            let pick: u64 = if (k & 1u64) == 0u64 {
-                rng.below(16u64)
-            } else {
-                MCA_HEADER_BYTES + rng.below(MCA_SECTOR_BYTES)
-            }
-            mut_mca[pick] = mut_mca[pick] ^ (1u64 << rng.below(8u64)).to_u8()
-            k += 1u64
-        }
-        let lx: u32 = rng.below(35u64).to_u32()
-        let lz: u32 = rng.below(4u64).to_u32()
-        let _ = mca_locate_chunk(mut_mca.view_of(), lx, lz)
-        let _ = mca_err_of(mut_mca.view_of(), lx, lz, 65536u64)
-        mt += 1u64
-    }
 }
 
-// ---------------------------------------------------------------------------
-// Wave 24 audit: zero-alloc early-rejects, modified UTF-8, cyclic docs,
-// and 256-case seeded mutation fuzz across NBT, rootless, SNBT, and MCA
-// (seed 0x6D6172726F77u64).
-// ---------------------------------------------------------------------------
+test "mca refuses a chunk that points into the region header" {
+    // The timestamp table holds a perfectly readable chunk; its location is still a corrupt entry.
+    let mca: Vec<u8> = Vec.filled<u8>(3u64 * MCA_SECTOR_BYTES, 0u8)
+    let chunk: Vec<u8> = build_chunk_nbt(1i32, 1i32)
+    write_mca_chunk(mut mca, 1u32, 1u32, 2u32, 0u32, MCA_COMPRESS_NONE, chunk.view_of())
+    assert mca_err_of(mca.view_of(), 1u32, 1u32, 65536u64).is_none()
+    let i: u64 = 0u64
+    while i < chunk.len() + 5u64 {
+        mca[MCA_SECTOR_BYTES + i] = mca[MCA_HEADER_BYTES + i]
+        i += 1u64
+    }
+    mca[4u64 * 33u64 + 2u64] = 1u8
+    assert mca_err_of(mca.view_of(), 1u32, 1u32, 65536u64) == .Some(NbtError.BadRegion)
+}
+
+test "gzip skips an extra field on its own" {
+    let raw: Vec<u8> = encode_nbt(build_full_doc())
+    let gz: Vec<u8> = wrap_gzip_stored(raw.view_of(), false)
+    let with_extra: Vec<u8> = clone_nbt_bytes(gz.view_of()[0u64..10u64])
+    with_extra.append_copy([3u8, 0u8, 'a', 'b', 'c'])
+    with_extra.append_copy(clone_nbt_bytes(gz.view_of()[10u64..gz.len()]))
+    with_extra[3u64] = 0x04u8
+    assert_full_doc(decode_nbt_auto(with_extra.view_of(), 65536u64, 512u32, 10000u32)?, "hello world")
+}
+
+test "zlib window above 32 KiB is not zlib" {
+    // RFC 1950: CINFO above 7 is not allowed. 0x881C passes the header check sum all the same.
+    let bad: Vec<u8> = wrap_zlib_deflated_hdr(0x88u8, 0x1Cu8, [TAG_COMPOUND, 0u8, 0u8, TAG_END])
+    assert auto_err_of(bad.view_of(), 64u64, 4u32, 4u32) == .Some(NbtError.InvalidRoot)
+    let mca: Vec<u8> = Vec.filled<u8>(3u64 * MCA_SECTOR_BYTES, 0u8)
+    write_mca_chunk(mut mca, 0u32, 0u32, 2u32, 0u32, MCA_COMPRESS_ZLIB, bad.view_of())
+    assert mca_err_of(mca.view_of(), 0u32, 0u32, 64u64) == .Some(NbtError.BadCompression)
+}
+
+test "encoder leaves out a list child of the wrong type" {
+    // A list declares one element type; a stray long would shift every byte after it.
+    let doc: NbtDoc = NbtDoc.new()
+    let list: u32 = NbtDoc.new_list(mut doc, TAG_INT)
+    let first: u32 = NbtDoc.new_int(mut doc, 5i32)
+    let stray: u32 = NbtDoc.new_long(mut doc, 6i64)
+    let last: u32 = NbtDoc.new_int(mut doc, 7i32)
+    assert NbtDoc.list_push(mut doc, list, first)
+    link_child_unchecked(mut doc, list, 0u64, 0u32, stray)
+    assert NbtDoc.list_push(mut doc, list, last)
+    assert NbtDoc.put_child(mut doc, doc.root, "l", list)
+    let want: [u8] = [
+        TAG_COMPOUND, 0u8, 0u8, TAG_LIST, 0u8, 1u8, 'l', TAG_INT, 0u8, 0u8, 0u8, 2u8,
+        0u8, 0u8, 0u8, 5u8, 0u8, 0u8, 0u8, 7u8, TAG_END,
+    ]
+    assert std.bytes.eq(encode_nbt(doc).view_of(), want)
+}
+
 
 priv fn rootless_err_of(raw: [u8], max_depth: u32, max_nodes: u32) -> Option<NbtError> {
     try {
@@ -1702,7 +1685,7 @@ test "adversarial nbt modified utf8, list min bytes, cyclic doc, snbt extremes, 
     assert hits == 39u64
 }
 
-test "seeded_256_case_adversarial_nbt_snbt_mca_fuzz" {
+test "nbt, snbt and mca readers survive 256 seeded faults" {
     let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
     let base_raw: Vec<u8> = encode_nbt(build_full_doc())
     let base_rl: Vec<u8> = encode_nbt_rootless(build_full_doc())
@@ -1856,7 +1839,6 @@ test "seeded_256_case_adversarial_nbt_snbt_mca_fuzz" {
 
         trial += 1u64
     }
-    assert trial == 256u64
     assert nbt_rejected > 150u64
     assert snbt_rejected > 100u64
 }

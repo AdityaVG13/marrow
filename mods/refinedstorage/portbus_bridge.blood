@@ -100,6 +100,7 @@ priv fn rpb_endpoint_matches_node(pool: RsNodePool, ep: RsPortBusEndpoint) -> bo
 @derive(Eq)
 priv struct RsExtPortState {
     pub bound: bool
+    pub face: u8
     pub item_gen: u64
     pub item_hash: u64
     pub item_meta: u32
@@ -119,6 +120,7 @@ priv struct RsExtPortState {
 priv fn rpb_ext_state_empty() -> RsExtPortState {
     RsExtPortState {
         bound: false
+        face: world_pool.FACE_NORTH
         item_gen: 0u64
         item_hash: 0u64
         item_meta: 0u32
@@ -201,6 +203,8 @@ pub struct RsPortBusSync {
     priv last_ctrl_len: u64
     priv last_iface_len: u64
     priv bound_ext_count: u32
+    // `storage.head_seq` when every open External Storage mount was last settled.
+    priv settled_seq: u64
     priv imp_cooldowns: Vec<u32>
     priv exp_cooldowns: Vec<u32>
     priv ext_states: Vec<RsExtPortState>
@@ -226,6 +230,7 @@ pub fn RsPortBusSync.new() -> RsPortBusSync {
         last_ctrl_len: 0u64
         last_iface_len: 0u64
         bound_ext_count: 0u32
+        settled_seq: 0u64
         imp_cooldowns: Vec.new<u32>()
         exp_cooldowns: Vec.new<u32>()
         ext_states: Vec.new<RsExtPortState>()
@@ -821,6 +826,24 @@ priv fn rpb_first_ext_raw_in_order(
     .None
 }
 
+// Stock taken back from Interface ports before a save, on its way into the network.
+priv fn rpb_import_slot_stock(w: RsWorld, key: resource.ResourceKey) -> i64 {
+    let total: i64 = 0i64
+    let ifi: u64 = 0u64
+    while ifi < w.nodes.iface_buffer.len() {
+        let slot: u64 = RS_INTERFACE_SLOTS
+        while slot < RS_INTERFACE_SLOTS * 2u64 {
+            let held: resource.ResourceStack = resource.Inventory.get(w.nodes.iface_buffer[ifi], slot)
+            if !resource.stack_is_empty(held) && held.key == key {
+                total = resource.sat_add_i64(total, held.amount)
+            }
+            slot += 1u64
+        }
+        ifi += 1u64
+    }
+    total
+}
+
 priv fn rpb_reconcile_raw_stock_key(
     w: RsWorld,
     mut sync: RsPortBusSync,
@@ -831,8 +854,9 @@ priv fn rpb_reconcile_raw_stock_key(
     let ext_sum: i64 = rpb_ext_synced_sum(sync, key.bits, domain)
     let internal: i64 = if total_net > ext_sum { total_net - ext_sum } else { 0i64 }
     let raw_sum: i64 = rpb_raw_stock_sum(sync, key.bits, domain)
-    if raw_sum > internal {
-        let excess: i64 = raw_sum - internal
+    let known: i64 = resource.sat_add_i64(internal, rpb_import_slot_stock(w, key))
+    if raw_sum > known {
+        let excess: i64 = raw_sum - known
         let i: u64 = 0u64
         while i < sync.raw_stock.len() && excess > 0i64 {
             let e: RsRawWireStock = sync.raw_stock[i]
@@ -1878,6 +1902,7 @@ priv fn rpb_apply_ext_snapshot(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
     ei: u64,
+    face: u8,
     nv_item: marrow.PortView,
     nv_fluid: marrow.PortView,
     force: bool,
@@ -2055,6 +2080,7 @@ priv fn rpb_apply_ext_snapshot(
     }
     sync.ext_states[ei] = RsExtPortState {
         bound: true
+        face: face
         item_gen: ig
         item_hash: if item_amt > 0i64 { nv_item.resource_hash } else { 0u64 }
         item_meta: if item_amt > 0i64 { nv_item.meta_id } else { 0u32 }
@@ -2094,19 +2120,33 @@ priv fn rpb_collect_ledger_additions(
     }
 }
 
+priv fn rpb_ledger_holds_only(net: storage.StorageNetwork, sid: u32, key_bits: u64, amount: i64) -> bool {
+    let .Some(si) = find_ext_source_idx(net, sid) else {
+        return true
+    }
+    resource.StorageLedger.total_amount(net.ext_sources[si].ledger) == amount
+        && (amount == 0i64
+            || resource.StorageLedger.get(net.ext_sources[si].ledger, resource.key_from_bits(key_bits)) == amount)
+}
+
+priv fn rpb_ext_is_settled(w: RsWorld, sync: RsPortBusSync, ei: u64) -> bool {
+    let item_sid: u32 = w.nodes.ext_source_id[ei]
+    let fluid_sid: u32 = sync.ext_states[ei].fluid_sid
+    rpb_ledger_holds_only(w.storage, item_sid, sync.ext_states[ei].item_key_bits, sync.ext_states[ei].item_amt)
+        && rpb_ledger_holds_only(w.storage, fluid_sid, sync.ext_states[ei].fluid_key_bits, sync.ext_states[ei].fluid_amt)
+}
+
+// Settles one mount with its neighbour, also when the node is off or gone: what it owes stays owed.
 priv fn rpb_flush_ext_record(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
     ei: u64,
     mut stats: RsPortBusTickStats,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if !sync.ext_states[ei].bound {
+    if !sync.ext_states[ei].bound || rpb_ext_is_settled(w, sync, ei) {
         return false
     }
     let nid: u32 = w.nodes.ext_node[ei]
-    if !rpb_node_is_powered(w, nid) {
-        return false
-    }
     let item_sid: u32 = w.nodes.ext_source_id[ei]
     let fluid_sid: u32 = sync.ext_states[ei].fluid_sid
     let has_item_src: bool = item_sid != RS_NO_PAYLOAD && find_ext_source_idx(w.storage, item_sid).is_some()
@@ -2119,7 +2159,8 @@ priv fn rpb_flush_ext_record(
     let x: i32 = w.nodes.x[nu]
     let y: i32 = w.nodes.y[nu]
     let z: i32 = w.nodes.z[nu]
-    let face: u8 = rpb_node_facing(w.nodes, nid)
+    // The side that was mirrored, not the side the block faces now: a wrench may have turned it.
+    let face: u8 = sync.ext_states[ei].face
     let .Some(np) = world_pool.DimPos.offset(world_pool.DimPos.new(dim, x, y, z), face) else {
         return false
     }
@@ -2274,7 +2315,7 @@ priv fn rpb_flush_ext_record(
 
     let fresh_item: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, face, marrow.PORT_DOMAIN_ITEM)
     let fresh_fluid: marrow.PortView = marrow.WorldRead.port_query_neighbor(dim, x, y, z, face, marrow.PORT_DOMAIN_FLUID)
-    let _ = rpb_apply_ext_snapshot(mut w, mut sync, ei, fresh_item, fresh_fluid, true)
+    let _ = rpb_apply_ext_snapshot(mut w, mut sync, ei, face, fresh_item, fresh_fluid, true)
 
     // 3. Re-route any rejected remainder (e.g. 1-slot PortBus type conflict) without loss,
     //    or void it when `void_excess` is enabled and the filter matches.
@@ -2319,20 +2360,33 @@ priv fn rpb_flush_ext_record(
     true
 }
 
+// `head_seq` moves whenever the stock of any key changes, so it answers for all mounts at once. Only a
+// network that holds `I64_MAX` has to look at each mount: a withdrawal may not change what it counts.
+priv fn rpb_all_ext_storages_are_settled(w: RsWorld, sync: RsPortBusSync) -> bool {
+    sync.bound_ext_count == 0u32
+        || (w.storage.head_seq == sync.settled_seq
+            && storage.StorageNetwork.total_amount(w.storage) < resource.I64_MAX)
+}
+
 priv fn rpb_flush_all_ext_storages(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
     mut stats: RsPortBusTickStats,
-) needs { marrow.WorldRead, marrow.WorldWrite } {
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     sync.scratch_shortfalls.clear()
-    if sync.bound_ext_count == 0u32 {
-        return
+    if rpb_all_ext_storages_are_settled(w, sync) {
+        return false
     }
+    let any: bool = false
     let ei: u64 = 0u64
     while ei < w.nodes.ext_node.len() {
-        let _ = rpb_flush_ext_record(mut w, mut sync, ei, mut stats)
+        if rpb_flush_ext_record(mut w, mut sync, ei, mut stats) {
+            any = true
+        }
         ei += 1u64
     }
+    sync.settled_seq = w.storage.head_seq
+    any
 }
 
 priv fn rpb_extract_confirmed(
@@ -2476,7 +2530,7 @@ priv fn rpb_resync_ext_at_pos(
             let nid: u32 = w.nodes.ext_node[ei]
             if rpb_node_is_powered(w, nid) {
                 let nu: u64 = nid.to_u64()
-                let face: u8 = rpb_node_facing(w.nodes, nid)
+                let face: u8 = sync.ext_states[ei].face
                 let orig: world_pool.DimPos = world_pool.DimPos.new(
                     w.nodes.dim[nu],
                     w.nodes.x[nu],
@@ -2502,7 +2556,7 @@ priv fn rpb_resync_ext_at_pos(
                             marrow.PORT_DOMAIN_FLUID,
                         )
                         if ni.present || nf.present {
-                            let _ = rpb_apply_ext_snapshot(mut w, mut sync, ei, ni, nf, true)
+                            let _ = rpb_apply_ext_snapshot(mut w, mut sync, ei, face, ni, nf, true)
                         }
                     }
                 }
@@ -2512,29 +2566,58 @@ priv fn rpb_resync_ext_at_pos(
     }
 }
 
-priv fn rpb_cleanup_dead_ext_storages(mut w: RsWorld, mut sync: RsPortBusSync) {
-    if sync.bound_ext_count == 0u32 {
+// An External Storage mount is open or closed. Open (`bound`): its ledger mirrors the neighbour, and
+// whatever differs from `ext_states` is still owed to it. Closed: nothing is owed and the ledger is
+// empty, so no access mode can hand out stock. `rpb_sync_external_storages` opens mounts, and this is
+// the only way to close one: it settles with the neighbour first.
+priv fn rpb_close_ext_mount(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+    ei: u64,
+    mut stats: RsPortBusTickStats,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if !sync.ext_states[ei].bound {
         return
     }
+    let _ = rpb_flush_ext_record(mut w, mut sync, ei, mut stats)
+    let face: u8 = sync.ext_states[ei].face
+    let gone: marrow.PortView = marrow.port_view_empty()
+    let _ = rpb_apply_ext_snapshot(mut w, mut sync, ei, face, gone, gone, true)
+}
+
+priv fn rpb_unmount_removed_ext_storages(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+    mut stats: RsPortBusTickStats,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
     let ei: u64 = 0u64
     while ei < w.nodes.ext_node.len() {
-        if sync.ext_states[ei].bound {
-            let nu: u64 = w.nodes.ext_node[ei].to_u64()
-            if nu >= w.nodes.alive.len() || !w.nodes.alive[nu] {
-                let sid: u32 = w.nodes.ext_source_id[ei]
-                if sid != RS_NO_PAYLOAD {
-                    let _ = storage.StorageNetwork.unmount_external(mut w.storage, sid)
-                }
-                let fsid: u32 = sync.ext_states[ei].fluid_sid
-                if fsid != RS_NO_PAYLOAD {
-                    let _ = storage.StorageNetwork.unmount_external(mut w.storage, fsid)
-                }
-                sync.ext_states[ei] = rpb_ext_state_empty()
-                sync.bound_ext_count -= 1u32
-            }
+        let nu: u64 = w.nodes.ext_node[ei].to_u64()
+        let sid: u32 = w.nodes.ext_source_id[ei]
+        let removed: bool = nu >= w.nodes.alive.len() || !w.nodes.alive[nu]
+        if removed && sid != RS_NO_PAYLOAD && rsw_ext_is_portbus(w.nodes, ei) {
+            rpb_close_ext_mount(mut w, mut sync, ei, mut stats)
+            let _ = storage.StorageNetwork.unmount_external(mut w.storage, sid)
+            w.nodes.ext_source_id[ei] = RS_NO_PAYLOAD
         }
         ei += 1u64
     }
+}
+
+/// Hands every open External Storage neighbour what the network took from it or stored in it since
+/// the last snapshot. Call this before control leaves the mod: a neighbour can be broken, unloaded
+/// or saved in between, and an item that is still owed would then exist twice or not at all.
+/// Returns `true` when anything was owed.
+pub fn rs_settle_ext_storages(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    if rpb_all_ext_storages_are_settled(w, sync) {
+        return false
+    }
+    rpb_ensure_sync_capacities(mut sync, w.nodes)
+    let stats: RsPortBusTickStats = RsPortBusTickStats.empty()
+    rpb_flush_all_ext_storages(mut w, mut sync, mut stats)
 }
 
 priv fn rpb_sync_external_storages(
@@ -2547,7 +2630,7 @@ priv fn rpb_sync_external_storages(
     let ei: u64 = 0u64
     while ei < en {
         let nid: u32 = w.nodes.ext_node[ei]
-        if rpb_node_is_powered(w, nid) {
+        if w.network_active && rpb_node_is_powered(w, nid) {
             let flushed: bool = rpb_flush_ext_record(mut w, mut sync, ei, mut stats)
             let nu: u64 = nid.to_u64()
             let dim: i32 = w.nodes.dim[nu]
@@ -2572,13 +2655,110 @@ priv fn rpb_sync_external_storages(
                     face,
                     marrow.PORT_DOMAIN_FLUID,
                 )
-                if rpb_apply_ext_snapshot(mut w, mut sync, ei, nv_item, nv_fluid, false) || flushed {
+                if rpb_apply_ext_snapshot(mut w, mut sync, ei, face, nv_item, nv_fluid, false) || flushed {
                     stats.ext_storage_synced += 1u32
                 }
             }
+        } else {
+            rpb_close_ext_mount(mut w, mut sync, ei, mut stats)
         }
         ei += 1u64
     }
+}
+
+// Offers what waits in `overflow_items` to the network again, so it waits only while there is no room.
+// A mount whose neighbour holds something else gets no offer: it takes one resource at a time and would
+// send the stock back on every tick.
+priv fn rpb_store_overflow(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+    mut stats: RsPortBusTickStats,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if w.overflow_items.len() == 0u64 {
+        return
+    }
+    let paused: RsPausedVoiding = rpb_pause_voiding(mut w.storage)
+    let waiting: Vec<(u64, i64)> = std.mem.replace<Vec<(u64, i64)>>(mut w.overflow_items, Vec.new<(u64, i64)>())
+    let i: u64 = 0u64
+    while i < waiting.len() {
+        let (key_bits, amount): (u64, i64) = waiting[i]
+        let key: resource.ResourceKey = resource.key_from_bits(key_bits)
+        let closed: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+        if rpb_domain_for_key(key) is .Some(dom) {
+            closed = rpb_close_ext_sources_of_others(mut w, sync, key_bits, dom)
+        }
+        let stored: i64 = storage.StorageNetwork.insert(mut w.storage, key, amount, false)
+        rpb_restore_ext_sources(mut w, closed)
+        add_bag(mut w.overflow_items, key_bits, amount - stored)
+        let _: bool = rpb_flush_all_ext_storages(mut w, mut sync, mut stats)
+        i += 1u64
+    }
+    rpb_resume_voiding(mut w.storage, paused)
+}
+
+// What voids excess stock, switched off until every offer is settled: an offer that a neighbour refuses
+// travels on to the disks, and nothing on the way may destroy it.
+priv struct RsPausedVoiding {
+    pub disks: Vec<u64>
+    pub ext_ids: Vec<u32>
+}
+
+priv fn rpb_pause_voiding(mut net: storage.StorageNetwork) -> RsPausedVoiding {
+    let paused: RsPausedVoiding = RsPausedVoiding { disks: Vec.new<u64>(), ext_ids: Vec.new<u32>() }
+    let i: u64 = 0u64
+    while i < net.disks.len() {
+        if net.disks[i].void_excess {
+            paused.disks.push(i)
+            net.disks[i].void_excess = false
+        }
+        i += 1u64
+    }
+    i = 0u64
+    while i < net.ext_sources.len() {
+        if net.ext_sources[i].void_excess {
+            paused.ext_ids.push(net.ext_sources[i].ext_id)
+            net.ext_sources[i].void_excess = false
+        }
+        i += 1u64
+    }
+    paused
+}
+
+priv fn rpb_resume_voiding(mut net: storage.StorageNetwork, paused: RsPausedVoiding) {
+    let i: u64 = 0u64
+    while i < paused.disks.len() {
+        net.disks[paused.disks[i]].void_excess = true
+        i += 1u64
+    }
+    i = 0u64
+    while i < paused.ext_ids.len() {
+        // A mount whose neighbour vanished in between is gone.
+        if find_ext_source_idx(net, paused.ext_ids[i]) is .Some(si) {
+            net.ext_sources[si].void_excess = true
+        }
+        i += 1u64
+    }
+}
+
+priv fn rpb_close_ext_sources_of_others(
+    mut w: RsWorld,
+    sync: RsPortBusSync,
+    key_bits: u64,
+    domain: u8,
+) -> Vec<(u64, u8)> {
+    let closed: Vec<(u64, u8)> = Vec.new<(u64, u8)>()
+    let si: u64 = 0u64
+    while si < w.storage.ext_sources.len() {
+        if rpb_find_ext_state_for_sid(w, sync, w.storage.ext_sources[si].ext_id, domain) is .Some(ei) {
+            let (held, _, _, amount): (u64, u64, u32, i64) = rpb_ext_state_entry(sync, ei, domain)
+            if amount > 0i64 && held != key_bits {
+                closed.push((si, w.storage.ext_sources[si].access_mode))
+                w.storage.ext_sources[si].access_mode = 0u8
+            }
+        }
+        si += 1u64
+    }
+    closed
 }
 
 // ---------------------------------------------------------------------------
@@ -3430,6 +3610,64 @@ priv fn rpb_rescue_owned_interface_endpoint(
     }
 }
 
+/// Takes the stock lying in every Interface port back into the mod. A save does not hold port contents,
+/// so call this before saving; the next PortBus step stages the exports again. Disks come first, then
+/// the import slots of the Interface itself. External Storages are left out, because their owners may
+/// have saved already. What fits nowhere stays in the port. Returns `true` when anything moved.
+pub fn rs_take_back_interface_stock(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let moved: bool = false
+    let ri: u64 = 0u64
+    while ri < sync.registered.len() {
+        let ep: RsPortBusEndpoint = sync.registered[ri]
+        if ep.kind_tag == RPB_KIND_INTERFACE && rpb_take_back_interface_port(mut w, mut sync, ep) {
+            moved = true
+        }
+        ri += 1u64
+    }
+    moved
+}
+
+priv fn rpb_take_back_interface_port(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+    ep: RsPortBusEndpoint,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pv: marrow.PortView = rpb_query_self(ep.dim, ep.x, ep.y, ep.z, ep.domain)
+    if !pv.present || pv.amount <= 0i64 || !rpb_endpoint_matches_node(w.nodes, ep) {
+        return false
+    }
+    let .Some(key) = rpb_key_from_port_domain(pv.resource_hash, pv.meta_id, ep.domain) else {
+        return false
+    }
+    let got: i64 = marrow.WorldWrite.port_extract(
+        ep.dim, ep.x, ep.y, ep.z, pv.face, ep.domain, pv.resource_hash, pv.meta_id, pv.amount, false,
+    )
+    if got <= 0i64 {
+        return false
+    }
+    let rest: i64 = got
+    let modes: Vec<u8> = rsw_mask_unavailable_externals(mut w.storage, w.nodes, 0u64)
+    let stored: i64 = insert_no_void(mut w.storage, key, rest)
+    rsw_restore_external_modes(mut w.storage, modes.view_of())
+    rest -= stored
+    let ifi: u64 = w.nodes.payload_idx[ep.node_id.to_u64()].to_u64()
+    let slot: u64 = RS_INTERFACE_SLOTS
+    while slot < RS_INTERFACE_SLOTS * 2u64 && rest > 0i64 {
+        rest -= resource.Inventory.insert_at(mut w.nodes.iface_buffer[ifi], slot, key, rest, false)
+        slot += 1u64
+    }
+    rpb_record_raw_stock(mut sync, key, ep.domain, pv.resource_hash, pv.meta_id, got - rest)
+    if rest > 0i64 {
+        let _ = marrow.WorldWrite.port_insert(
+            ep.dim, ep.x, ep.y, ep.z, pv.face, ep.domain, pv.resource_hash, pv.meta_id, rest, false,
+        )
+    }
+    true
+}
+
 priv fn rpb_rescue_dead_interfaces(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
@@ -4235,10 +4473,11 @@ priv fn rpb_step_crafters(
 /// Runs one complete Refined Storage `PortBus` bridge tick:
 /// 1. Rescues staged `Interface` export stacks from broken nodes and syncs `PortBus` endpoints.
 /// 2. Pulls received FE into `Controller` buffers (even while `w.network_active` is `false`).
-/// 3. Unmounts any `PortBus`-backed `ExternalStorage` whose node was removed.
-/// 4. While `w.network_active` is `true`, synchronizes `ExternalStorage`, steps `Importer`,
-///    `Exporter`, and `Interface` nodes (with vanilla `storage_transfer` fallback), flushes
-///    processing `Crafter` inputs from `w.dispatched_items`, and flushes `ExternalStorage` deltas.
+/// 3. Settles and closes every `PortBus`-backed `ExternalStorage` that was removed, switched off or
+///    left without power, and opens the others on what their neighbour holds now.
+/// 4. While `w.network_active` is `true`, stores what waits in `w.overflow_items` and now has room,
+///    steps `Importer`, `Exporter`, and `Interface` nodes (with vanilla `storage_transfer` fallback),
+///    flushes processing `Crafter` inputs from `w.dispatched_items`, and flushes `ExternalStorage` deltas.
 pub fn rs_step_portbus_io(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
@@ -4253,13 +4492,14 @@ pub fn rs_step_portbus_io(
     stats.endpoints_unregistered = sync.last_unregistered
 
     rpb_step_controllers(mut w, mut sync, mut stats)
-    rpb_cleanup_dead_ext_storages(mut w, mut sync)
+    rpb_unmount_removed_ext_storages(mut w, mut sync, mut stats)
+    rpb_sync_external_storages(mut w, mut sync, mut stats)
 
     if !w.network_active {
         return stats
     }
 
-    rpb_sync_external_storages(mut w, mut sync, mut stats)
+    rpb_store_overflow(mut w, mut sync, mut stats)
     rpb_step_importers(mut w, mut sync, mut stats)
     rpb_step_exporters(mut w, mut sync, mut stats)
     rpb_step_interfaces(mut w, mut sync, mut stats)

@@ -1,0 +1,61 @@
+namespace save
+
+priv fn step(from_version: u32, to_version: u32) -> MigrationStep {
+    MigrationStep { from_version: from_version, to_version: to_version, step_id: from_version ^ (to_version << 8u32) }
+}
+
+test "migration plan orders the steps from any registered version to the target" {
+    let m: SchemaMigrator = SchemaMigrator.new()
+    m.add_step(3u32, 4u32, 304u32)
+    m.add_step(1u32, 2u32, 102u32)
+    m.add_step(2u32, 3u32, 203u32)
+    m.add_step(4u32, 6u32, 406u32)
+    m.validate_chain()?
+    assert m.len() == 4u64
+
+    let whole: SchemaPlan = m.plan(1u32, 6u32)?
+    assert whole.from_version == 1u32 && whole.to_version == 6u32
+    assert whole.len() == 4u64 && !whole.is_empty()
+    assert whole.step(0u64) == .Some(MigrationStep { from_version: 1u32, to_version: 2u32, step_id: 102u32 })
+    assert whole.step(1u64) == .Some(MigrationStep { from_version: 2u32, to_version: 3u32, step_id: 203u32 })
+    assert whole.step(2u64) == .Some(MigrationStep { from_version: 3u32, to_version: 4u32, step_id: 304u32 })
+    assert whole.step(3u64) == .Some(MigrationStep { from_version: 4u32, to_version: 6u32, step_id: 406u32 })
+    assert whole.step(4u64).is_none()
+
+    let middle: SchemaPlan = m.plan(2u32, 4u32)?
+    assert middle.len() == 2u64
+    assert middle.steps[0u64].step_id == 203u32 && middle.steps[1u64].step_id == 304u32
+    assert m.plan(3u32, 3u32)?.is_empty()
+}
+
+test "migration plan reaches u32 max without overflow" {
+    let extremes: [MigrationStep; 2] = [
+        MigrationStep { from_version: 0u32, to_version: 0xFFFF_FFFEu32, step_id: 1u32 },
+        MigrationStep { from_version: 0xFFFF_FFFEu32, to_version: 0xFFFF_FFFFu32, step_id: 2u32 },
+    ]
+    assert plan_migration(extremes, 0u32, 0xFFFF_FFFFu32)?.len() == 2u64
+}
+
+test "migration plan refuses downgrades, gaps, overshoots, cycles and ambiguous steps" {
+    let chain: [MigrationStep; 3] = [step(1u32, 2u32), step(2u32, 4u32), step(5u32, 6u32)]
+    assert (try plan_migration(chain, 4u32, 2u32)) is .Err(.UnsupportedVersion)
+    assert (try plan_migration(chain, 1u32, 3u32)) is .Err(.UnsupportedVersion)
+    assert (try plan_migration(chain, 1u32, 6u32)) is .Err(.UnsupportedVersion)
+    assert (try validate_migration_chain(chain)) is .Err(.UnsupportedVersion)
+    // The gap at 4 does not matter to a world that is already past it.
+    assert plan_migration(chain, 5u32, 6u32)?.len() == 1u64
+
+    // One bad edge poisons the whole table, even for a plan that would not use it.
+    let self_loop: [MigrationStep; 1] = [step(2u32, 2u32)]
+    assert (try plan_migration(self_loop, 1u32, 1u32)) is .Err(.UnsupportedVersion)
+    let cycle: [MigrationStep; 3] = [step(1u32, 2u32), step(2u32, 3u32), step(3u32, 1u32)]
+    assert (try plan_migration(cycle, 1u32, 3u32)) is .Err(.UnsupportedVersion)
+    let fork: [MigrationStep; 2] = [step(1u32, 2u32), step(1u32, 3u32)]
+    assert (try plan_migration(fork, 1u32, 2u32)) is .Err(.DuplicateKey)
+
+    let overlap: SchemaMigrator = SchemaMigrator.new()
+    overlap.add_step(1u32, 3u32, 1u32)
+    overlap.add_step(2u32, 4u32, 2u32)
+    overlap.validate()?
+    assert (try overlap.validate_chain()) is .Err(.UnsupportedVersion)
+}

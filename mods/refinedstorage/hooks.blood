@@ -832,6 +832,19 @@ priv fn rhk_release_live_box(handle: u64, persisted: bool, move slot: RhkLiveBox
     }
 }
 
+// Every hook that can move items gives the box back through here. Between two hooks a neighbour can be
+// broken, unloaded or saved, so nothing the network owes it may outlive the hook that borrowed it.
+priv fn rhk_release_settled(
+    handle: u64,
+    persisted: bool,
+    move slot: RhkLiveBox,
+) needs { marrow.WorldRead, marrow.WorldWrite } {
+    if rs_settle_ext_storages(mut slot.state.world, mut slot.portbus) {
+        slot.dirty = true
+    }
+    rhk_release_live_box(handle, persisted, move slot)
+}
+
 priv fn rhk_release_existing_gpu_handles() needs { marrow.GpuV2, marrow.Save } {
     match rhk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
@@ -4583,7 +4596,7 @@ priv fn rhk_cleanup_existing_portbus() needs { marrow.WorldRead, marrow.WorldWri
             let box_val: RhkLiveBox = move slot
             let _: bool = rhk_rescue_all_registered_ports(mut box_val.state.world, box_val.portbus)
             let _: u32 = rs_unregister_all_portbus_endpoints(mut box_val.portbus)
-            rhk_release_live_box(handle, persisted, move box_val)
+            rhk_release_settled(handle, persisted, move box_val)
         }
         .Busy => {}
         .Missing => {}
@@ -5350,6 +5363,9 @@ pub fn on_shutdown() needs { marrow.Core, marrow.GpuV2, marrow.WorldRead, marrow
                         if rhk_rescue_all_registered_ports(mut box_val.state.world, box_val.portbus) {
                             box_val.dirty = true
                         }
+                        if rs_settle_ext_storages(mut box_val.state.world, mut box_val.portbus) {
+                            box_val.dirty = true
+                        }
                         let _: u32 = rs_unregister_all_portbus_endpoints(mut box_val.portbus)
                         if box_val.dirty {
                             let wrote_world: bool = false
@@ -5776,7 +5792,7 @@ pub fn on_client_tick() -> bool needs {
                 || box_val.ui_state.overlay != RsGuiSdkOverlay.None
             let esc_pressed: bool = rhk_poll_escape_pressed(mut box_val, tick, esc_down, has_open_screen)
             if !esc_pressed && !esc_down && keys_mask == 0u8 && box_val.state.rlh_prev_keys_mask == 0u8 {
-                rhk_release_live_box(handle, persisted, move box_val)
+                rhk_release_settled(handle, persisted, move box_val)
                 return changed
             }
             let prev_mask: u8 = box_val.state.rlh_prev_keys_mask
@@ -5810,7 +5826,7 @@ pub fn on_client_tick() -> bool needs {
                     }
                 }
             }
-            rhk_release_live_box(handle, persisted, move box_val)
+            rhk_release_settled(handle, persisted, move box_val)
         }
         .Busy => {}
         .Missing => {}
@@ -5835,7 +5851,7 @@ pub fn on_input() needs {
         .Missing => {}
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
-            defer rhk_release_live_box(handle, persisted, move box_val)
+            defer rhk_release_settled(handle, persisted, move box_val)
             let has_open_screen: bool =
                 box_val.state.active_screen != RsActiveScreen.None
                 || box_val.ui_state.overlay != RsGuiSdkOverlay.None
@@ -5871,7 +5887,7 @@ pub fn on_server_tick() -> u64 needs {
         .Missing => host_tick,
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
-            defer rhk_release_live_box(handle, persisted, move box_val)
+            defer rhk_release_settled(handle, persisted, move box_val)
             if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world {
                 return host_tick
             }
@@ -6957,7 +6973,7 @@ pub fn on_hud_2d() -> bool needs {
         .Missing => false,
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
-            defer rhk_release_live_box(handle, persisted, move box_val)
+            defer rhk_release_settled(handle, persisted, move box_val)
             if !rhk_ensure_world_hydrated_data(mut box_val) {
                 return false
             }
@@ -8022,7 +8038,7 @@ pub fn on_net_c2s() -> u32 needs {
         .Missing => 0u32,
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
-            defer rhk_release_live_box(handle, persisted, move box_val)
+            defer rhk_release_settled(handle, persisted, move box_val)
             if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world {
                 return 0u32
             }
@@ -8332,7 +8348,7 @@ pub fn on_block_break() -> bool needs { marrow.Core, marrow.WorldRead, marrow.Wo
         .Missing => false,
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
-            defer rhk_release_live_box(handle, persisted, move box_val)
+            defer rhk_release_settled(handle, persisted, move box_val)
             if !rhk_ensure_world_hydrated(mut box_val) {
                 return false
             }
@@ -8615,8 +8631,9 @@ pub fn on_world_load() -> bool needs {
 
 /// Canonical 0-argument entrypoint for `HOOK_WORLD_SAVE`.
 /// Flushes the cached `RsLiveState` `MTLV` blob (and handheld state) when dirty or absent, or
-/// marks an already-current blob dirty.
-pub fn on_world_save() -> bool needs { marrow.Core, marrow.DataV2, marrow.Save } {
+/// marks an already-current blob dirty. Stock lying in Interface ports is taken back first, because
+/// the host forgets port contents when the world closes.
+pub fn on_world_save() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.DataV2, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
     match rhk_try_claim_existing() {
         .Ready { handle, persisted, slot } => {
@@ -8635,6 +8652,9 @@ pub fn on_world_save() -> bool needs { marrow.Core, marrow.DataV2, marrow.Save }
                 }
             } else if box_val.has_world && box_val.clot_rehydrate_pending {
                 rhk_ensure_clot_data_loaded(mut box_val)
+            }
+            if rs_take_back_interface_stock(mut box_val.state.world, mut box_val.portbus) {
+                box_val.dirty = true
             }
             if rlh_flush_ext_storages_tracked(mut box_val.state) {
                 box_val.dirty = true
@@ -8731,7 +8751,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
             .Missing => return RS_ACTION_RES_PASS,
             .Ready { handle, persisted, slot } => {
                 let box_val: RhkLiveBox = move slot
-                defer rhk_release_live_box(handle, persisted, move box_val)
+                defer rhk_release_settled(handle, persisted, move box_val)
                 if !rhk_ensure_world_hydrated_data(mut box_val) {
                     return RS_ACTION_RES_PASS
                 }
@@ -8876,7 +8896,7 @@ pub fn on_item_action() -> u16 needs { marrow.Core, marrow.WorldRead, marrow.Wor
         .Missing => RS_ACTION_RES_PASS,
         .Ready { handle, persisted, slot } => {
             let box_val: RhkLiveBox = move slot
-            defer rhk_release_live_box(handle, persisted, move box_val)
+            defer rhk_release_settled(handle, persisted, move box_val)
             if !rhk_ensure_world_hydrated_data(mut box_val) {
                 return RS_ACTION_RES_PASS
             }

@@ -79,13 +79,10 @@ priv fn unwrap_policy(raw: str) -> ImportPolicy {
     }
 }
 
-priv fn assert_parse_err(raw: str) {
+priv fn policy_error(raw: str) -> str {
     match parse_import_policy_bcfg(raw) {
-        .Ok(p) => {
-            let _ = p
-            assert false
-        },
-        .Err(msg) => assert msg.len() > 0u64,
+        .Ok(_) => "accepted",
+        .Err(msg) => move msg,
     }
 }
 
@@ -142,18 +139,24 @@ test "bcfg_policy parse round trip and field validation" {
     assert !min_p.normalize_recipes_26
     assert min_p.synthesize_26_items
 
+    // Mod ids may use every character Minecraft and Maven style ids use; blank fields mean default.
+    let odd_id: ImportPolicy = unwrap_policy("mod_id = Applied-Energistics.2_x\nlicense = MIT\nsynthesize_26_items =  \n")
+    assert odd_id.mod_id == "Applied-Energistics.2_x"
+    assert odd_id.synthesize_26_items
+
     // Reject missing/invalid required fields and syntax errors.
-    assert_parse_err("license = MIT\n")
-    assert_parse_err("mod_id =   \nlicense = MIT\n")
-    assert_parse_err("mod_id = bad/mod\nlicense = MIT\n")
-    assert_parse_err("mod_id = ..\nlicense = MIT\n")
-    assert_parse_err("mod_id = a..b\nlicense = MIT\n")
-    assert_parse_err("mod_id = sample\n")
-    assert_parse_err("mod_id = sample\nlicense =   \n")
-    assert_parse_err("mod_id = sample\nlicense = MIT\ninclude_c_tags = maybe\n")
-    assert_parse_err("mod_id = sample\nlicense = MIT\nallowed_asset_ns = bad/ns\n")
-    assert_parse_err("mod_id = sample\nlicense = MIT\n[mc_sha_overrides]\n26.1.2 =\n")
-    assert_parse_err("mod_id = sample\nlicense = MIT\n[unclosed\n")
+    assert policy_error("license = MIT\n") == "missing or empty required field: mod_id"
+    assert policy_error("mod_id =   \nlicense = MIT\n") == "missing or empty required field: mod_id"
+    assert policy_error("mod_id = bad/mod\nlicense = MIT\n") == "invalid mod_id: bad/mod"
+    assert policy_error("mod_id = .\nlicense = MIT\n") == "invalid mod_id: ."
+    assert policy_error("mod_id = ..\nlicense = MIT\n") == "invalid mod_id: .."
+    assert policy_error("mod_id = a..b\nlicense = MIT\n") == "invalid mod_id: a..b"
+    assert policy_error("mod_id = sample\n") == "missing or empty required field: license"
+    assert policy_error("mod_id = sample\nlicense =   \n") == "missing or empty required field: license"
+    assert policy_error("mod_id = sample\nlicense = MIT\ninclude_c_tags = maybe\n") == "invalid boolean for include_c_tags: maybe"
+    assert policy_error("mod_id = sample\nlicense = MIT\nallowed_asset_ns = bad/ns\n") == "invalid namespace in allowed_asset_ns: bad/ns"
+    assert policy_error("mod_id = sample\nlicense = MIT\n[mc_sha_overrides]\n26.1.2 =\n") == "empty mc_sha_overrides sha for 26.1.2"
+    assert policy_error("mod_id = sample\nlicense = MIT\n[unclosed\n").starts_with("bcfg parse error at line 3: ")
 }
 
 test "bcfg_policy license firewall allowlist and rejections" {
@@ -169,15 +172,12 @@ test "bcfg_policy license firewall allowlist and rejections" {
         "Unlicense OR CC0-1.0",
         "MIT AND Apache-2.0",
     ]
-    let i: u64 = 0u64
-    while i < 10u64 {
-        assert is_permissive_license(allowed[i])
-        let p: ImportPolicy = unwrap_policy(make_minimal_policy(allowed[i]))
-        assert std.bytes.eq(p.license, allowed[i])
-        i += 1u64
+    for license in allowed {
+        assert unwrap_policy(make_minimal_policy(license)).license == license
     }
 
     let rejected: [str; 16] = [
+        "MIT WITH Apache-2.0",
         "GPL-3.0",
         "LGPL-3.0",
         "ARR",
@@ -193,16 +193,11 @@ test "bcfg_policy license firewall allowlist and rejections" {
         "OR MIT",
         "MIT Apache-2.0",
         "mit",
-        "",
     ]
-    let j: u64 = 0u64
-    while j < 16u64 {
-        assert !is_permissive_license(rejected[j])
-        assert_parse_err(make_minimal_policy(rejected[j]))
-        j += 1u64
+    for license in rejected {
+        assert policy_error(make_minimal_policy(license)) == concat_two("rejected non-permissive license: ", license)
     }
-    assert i == 10u64
-    assert j == 16u64
+    assert !is_permissive_license("")
 }
 
 test "bcfg_policy path allow deny matrix and zero heap alloc budget" {
@@ -234,6 +229,12 @@ test "bcfg_policy path allow deny matrix and zero heap alloc budget" {
     let no_c: ImportPolicy = unwrap_policy("mod_id = noc\nlicense = MIT\nallowed_data_ns = noc\ninclude_c_tags = false\n")
     assert !policy_allows_path(no_c, "data/c/tags/item/ingots/osmium.json")
     assert policy_allows_path(no_c, "data/noc/tags/item/foo.json")
+
+    // An extension rule without a dot names the whole extension, not a suffix of the file name.
+    let no_ogg: ImportPolicy = unwrap_policy("mod_id = noc\nlicense = MIT\nallowed_asset_ns = noc\ndenied_exts = ogg, on\n")
+    assert !policy_allows_path(no_ogg, "assets/noc/sounds/hum.ogg")
+    assert policy_allows_path(no_ogg, "assets/noc/textures/a.png")
+    assert policy_allows_path(no_ogg, "assets/noc/models/a.json")
 
     // Zero heap allocations verified at runtime with >23-byte heap strings.
     assert zero_alloc_policy_probe(p, ok_a, ok_b, bad_a, bad_b) == 15u64
@@ -613,6 +614,12 @@ test "bcfg_policy scoped negation globs and denied wrapper root preservation" {
     assert policy_allows_path(p, "src/main/resources/assets/demo/shaders/core/safe.json")
     assert !policy_allows_path(p, "abego/src/main/resources/assets/demo/shaders/core/safe.json")
     assert policy_allows_path(p, "src/main/resources/assets/demo/myshaders/core/bad.json")
+
+    // An anchored negation re-allows its folder, unless the rule already matched the source prefix.
+    let nested: ImportPolicy = unwrap_policy("mod_id = demo\nlicense = MIT\nallowed_asset_ns = demo\ndenied_prefixes = wip, !assets/demo/wip/keep/\n")
+    assert policy_allows_path(nested, "src/main/resources/assets/demo/wip/keep/a.png")
+    assert !policy_allows_path(nested, "src/main/resources/assets/demo/wip/a.png")
+    assert !policy_allows_path(nested, "wip/assets/demo/wip/keep/a.png")
 
     // Verify zero heap allocations across the scoped negation and glob matcher.
     let s_ok: str = "src/generated/resources/data/minecraft/tags/block/mineable/pickaxe.json"
@@ -1246,8 +1253,11 @@ test "render_policy_license emits only declared terms and preserves AND/OR" {
 
     let p_apache: ImportPolicy = unwrap_policy("mod_id = ap_mod\nlicense = Apache-2.0\nauthors = Apache Authors\n")
     let md_apache: str = render_policy_license(p_apache, "deadbeef", 1u32, 0u32)
-    assert contains_bytes(md_apache, "verified upstream SPDX license: Apache-2.0.")
-    assert contains_bytes(md_apache, "Upstream notice: Apache Authors")
+    assert contains_bytes(md_apache, "- **Pinned Commit SHA:** `deadbeef`\n- **SPDX License:** `Apache-2.0`\n- **Copyright / Notice:** Apache Authors\n- **Imported Assets:** 1\n- **Excluded Entries:** 0\n")
+    assert contains_bytes(md_apache, "verified upstream SPDX license: Apache-2.0.\nUpstream notice: Apache Authors\n")
+    assert contains_bytes(md_unlic, "- **SPDX License:** `Unlicense`\n- **Imported Assets:** 1\n")
+    // Terms with a full text of their own carry the notice inline, so no separate line repeats it.
+    assert !contains_bytes(md_mixed, "Upstream notice:")
     assert !contains_bytes(md_apache, "CC0")
     assert !contains_bytes(md_apache, "Unlicense")
 

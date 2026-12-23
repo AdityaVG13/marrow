@@ -4440,9 +4440,8 @@ test "prim_hex_nibble_parity_and_mc_default_font_json" {
     }
 }
 
-test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
+test "content_merge_links_each_block_once_and_rejects_stale_mmap_gen" {
     provide { sys.SysC, RtC } {
-        assert MAX_MERGED_BLOCK_PROP_LINKS == 65_535u64
         let sp: content.StatePropSpec = content.StatePropSpec {
             id_hash: 0u64, name_off: 0u32, name_len: 0u32,
             values_off: 0u32, values_len: 0u32,
@@ -4465,7 +4464,7 @@ test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
         let b1: content.ContentPackBuilder = content.ContentPackBuilder.new()
         b1.add_state_prop("demo", "lit", "false,true", sp)
         b1.add_state_prop("demo", "powered", "false,true", sp)
-        // Duplicate block lamp_a is skipped (does not double-count links); lamp_b adds 2 new distinct links.
+        // Duplicate block lamp_a is skipped; lamp_b adds 2 new distinct links.
         b1.add_block("demo", "lamp_a", test_make_block_def(2.0f32, 0u32))
         assert b1.set_block_state_props("demo", "lamp_a", h0)
         b1.add_block("demo", "lamp_b", test_make_block_def(1.0f32, 0u32))
@@ -4487,13 +4486,14 @@ test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
         addrs[1u64] = a1
         lens[1u64] = c1.len()
 
-        // Combined distinct links = 4 (2 on lamp_a + 2 on lamp_b): limit 4 succeeds, limit 3 fails with TOO_LARGE.
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 4u64) > 0i64
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 3u64) == QUERY_STATUS_TOO_LARGE
+        let merged: Vec<u8> = test_read_content_query(addrs, lens)
+        assert content.block_state_prop_count(merged.view_of()) == 2u32
+        assert content.find_block_state_props(merged.view_of(), content.id_hash("demo", "lamp_a")) is .Some(sa) && sa.prop_count == 2u8
+        assert content.find_block_state_props(merged.view_of(), content.id_hash("demo", "lamp_b")) is .Some(sb) && sb.prop_count == 2u8
 
         // Stale non-zero mmap generation fails closed with QUERY_STATUS_UNAVAILABLE instead of raw copy.
         gens[0u64] = 0xDEAD_BEEF_CAFE_0001u64
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 64u64) == QUERY_STATUS_UNAVAILABLE
+        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES) == QUERY_STATUS_UNAVAILABLE
     }
 }
 
@@ -5153,30 +5153,64 @@ test "w5_rt_glue_preload_cap_and_finish_checked_overflow" {
         assert UI_PRELOAD_MAX_ICONS == 2048u32
         assert UI_PRELOAD_MAX_ICONS == ui.UI_PRELOAD_MAX_ICONS
 
-        // 129 * 255 = 32,895 links in pack 0 + 128 * 255 + 1 = 32,641 links in pack 1 = 65,536 (> 65,535).
+        // Pack a holds 129 * 255 = 32,895 links and pack b 128 * 255 = 32,640: exactly 65,535 together.
+        // Pack b_over holds one link more.
         let m0: Vec<u8> = test_glue_build_mbsp_pack("a", 129u32, 0u32)
-        let m1: Vec<u8> = test_glue_build_mbsp_pack("b", 128u32, 1u32)
+        let m1: Vec<u8> = test_glue_build_mbsp_pack("b", 128u32, 0u32)
+        let m1_over: Vec<u8> = test_glue_build_mbsp_pack("b", 128u32, 1u32)
         let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
         cb0.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m0.view_of())
         let c0: Vec<u8> = cb0.finish()
         let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
         cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m1.view_of())
         let c1: Vec<u8> = cb1.finish()
+        let cb1_over: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1_over.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m1_over.view_of())
+        let c1_over: Vec<u8> = cb1_over.finish()
 
         let a0: u64 = test_alloc_copy(c0.view_of())
         let a1: u64 = test_alloc_copy(c1.view_of())
+        let a1_over: u64 = test_alloc_copy(c1_over.view_of())
         defer RtC.mrt_free(a0)
         defer RtC.mrt_free(a1)
+        defer RtC.mrt_free(a1_over)
         let addrs: [u64; 16] = [0u64; 16]
         let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
         addrs[0u64] = a0
         lens[0u64] = c0.len()
         addrs[1u64] = a1
         lens[1u64] = c1.len()
 
-        // Bypass max_prop_links pre-check to exercise ContentPackBuilder.finish_checked() -> .PropPoolOverflow.
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 100_000u64) == QUERY_STATUS_TOO_LARGE
+        // Pack a mounted twice still counts once, so the pool is full but not over.
+        addrs[2u64] = a0
+        lens[2u64] = c0.len()
+        assert query_clot_content_defs(addrs, lens, 0u64, 0u64) > 0i64
+
+        addrs[1u64] = a1_over
+        lens[1u64] = c1_over.len()
+        assert query_clot_content_defs(addrs, lens, 0u64, 0u64) == QUERY_STATUS_TOO_LARGE
+
+        // The host only sees "no content" for a negative status, so the runtime has to say why.
+        ensure_slots()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let prev_addrs: [u64; 16] = core.clot_addrs
+        let prev_lens: [u64; 16] = core.clot_lens
+        let prev_gens: [u64; 16] = core.clot_gens
+        core.clot_addrs = addrs
+        core.clot_lens = lens
+        core.clot_gens = [0u64; 16]
+        core.last_error = ""
+        std.hot.box_put<RuntimeCore>(ch, move core)
+        let status: i64 = rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS, 0u64, 0u64)
+        let after: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let reported: str = after.last_error.clone()
+        after.clot_addrs = prev_addrs
+        after.clot_lens = prev_lens
+        after.clot_gens = prev_gens
+        std.hot.box_put<RuntimeCore>(ch, move after)
+        assert status == QUERY_STATUS_TOO_LARGE
+        assert reported.contains("65535")
     }
 }
 
@@ -8138,7 +8172,7 @@ test "w9_rt_mcnt_merge_validates_magic_before_budget" {
         // Exact MCNT budget (well below the 4096 B MTAG payload) still merges both valid MCNT packs.
         let exact_budget: u64 = mcnt1.len() + mcnt2.len()
         assert exact_budget < mtag_bytes.len()
-        match clot_slots_merge_content_defs_with_budget(addrs, lens, gens, exact_budget, 64u64) {
+        match clot_slots_merge_content_defs(addrs, lens, gens, exact_budget) {
             .Merged(merged) => {
                 let .Ok { value: view } = content.ContentPackView.open(merged.view_of()) else { assert false; return }
                 assert content.ContentPackView.count(view, content.TBL_BLOCK) == 2u32
@@ -8147,7 +8181,7 @@ test "w9_rt_mcnt_merge_validates_magic_before_budget" {
         }
 
         // Tight budget fitting only mcnt1 stops before merging mcnt2.
-        match clot_slots_merge_content_defs_with_budget(addrs, lens, gens, mcnt1.len(), 64u64) {
+        match clot_slots_merge_content_defs(addrs, lens, gens, mcnt1.len()) {
             .Merged(merged) => {
                 let .Ok { value: view } = content.ContentPackView.open(merged.view_of()) else { assert false; return }
                 assert content.ContentPackView.count(view, content.TBL_BLOCK) == 1u32
@@ -9532,9 +9566,10 @@ test "v17_rt_server_event_resolves_block_hash" {
             let a0: u64 = test_alloc_copy(clot0.view_of())
             defer RtC.mrt_free(a0)
 
+            let .Some(bd0) = content.block_at(mcnt0.view_of(), 0u32) else { assert false; return }
             let .Some(bd1) = content.block_at(mcnt0.view_of(), 1u32) else { assert false; return }
             let .Some(bd2) = content.block_at(mcnt0.view_of(), 2u32) else { assert false; return }
-            assert bd1.id_hash != 0u64 && bd2.id_hash != 0u64 && bd1.id_hash != bd2.id_hash
+            assert bd0.id_hash != 0u64 && bd1.id_hash != 0u64 && bd2.id_hash != 0u64 && bd0.id_hash != bd1.id_hash && bd1.id_hash != bd2.id_hash
 
             let slot: u32 = BUILTIN_MOD_COUNT
             let mask: u64 = wire.HOOK_BLOCK_PLACE
@@ -9574,7 +9609,7 @@ test "v17_rt_server_event_resolves_block_hash" {
             }
 
             let (px, pyz): (i32, i32) = w8_pack_pos64_pair(4i32, 65i32, -9i32)
-            // EV_BLOCK_PLACE (def_id 1, meta 3) and EV_BLOCK_INTERACT (def_id 2, meta 7) resolve exact hashes.
+            // Wire def_id 1 (raw 0, meta 3), wire def_id 2 (raw 1, meta 7), and wire def_id 3 (raw 2) resolve exact hashes.
             assert dual_ring_event_push(se, wire.EventRecord {
                 kind: wire.EV_BLOCK_PLACE,
                 mods: 1u16,
@@ -9589,6 +9624,13 @@ test "v17_rt_server_event_resolves_block_hash" {
                 b: pyz,
                 c: 2u32 | (7u32 << 20u32),
             })
+            assert dual_ring_event_push(se, wire.EventRecord {
+                kind: wire.EV_BLOCK_INTERACT,
+                mods: 0u16,
+                a: px,
+                b: pyz,
+                c: 3u32,
+            })
             // def_id == 0 (vanilla sentinel) must remain 0u64, never mapped to sorted index 0.
             assert dual_ring_event_push(se, wire.EventRecord {
                 kind: wire.EV_BLOCK_PLACE,
@@ -9597,13 +9639,13 @@ test "v17_rt_server_event_resolves_block_hash" {
                 b: pyz,
                 c: 0u32,
             })
-            // canonical_hashes override resolves def_id 42; out-of-range def_id 99 stays 0u64.
+            // canonical_hashes override for raw 42 resolves wire def_id 43; out-of-range def_id 99 stays 0u64.
             assert dual_ring_event_push(se, wire.EventRecord {
                 kind: wire.EV_BLOCK_BREAK,
                 mods: 0u16,
                 a: px,
                 b: pyz,
-                c: 42u32,
+                c: 43u32,
             })
             assert dual_ring_event_push(se, wire.EventRecord {
                 kind: wire.EV_BLOCK_BREAK,
@@ -9616,19 +9658,22 @@ test "v17_rt_server_event_resolves_block_hash" {
             provide { W8MockEventDyn(sh) } {
                 let _p1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
                 let _i1: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
+                let _i2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_INTERACT)
                 let _p0: u32 = rt_dispatch_inner(f_addr, wire.HOOK_BLOCK_PLACE)
                 let _tk: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
             }
 
             let s1: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
-            assert s1.seen.len() == 5u64
+            assert s1.seen.len() == 6u64
             assert s1.seen[0u64].ev.block_state_id == 1u32 && s1.seen[0u64].ev.meta_id == 3u32
-            assert s1.seen[0u64].ev.block_hash == bd1.id_hash
+            assert s1.seen[0u64].ev.block_hash == bd0.id_hash
             assert s1.seen[1u64].ev.block_state_id == 2u32 && s1.seen[1u64].ev.meta_id == 7u32
-            assert s1.seen[1u64].ev.block_hash == bd2.id_hash
-            assert s1.seen[2u64].ev.block_state_id == 0u32 && s1.seen[2u64].ev.block_hash == 0u64
-            assert s1.seen[3u64].ev.block_state_id == 42u32 && s1.seen[3u64].ev.block_hash == 0xFEED_FACE_0000_0042u64
-            assert s1.seen[4u64].ev.block_state_id == 99u32 && s1.seen[4u64].ev.block_hash == 0u64
+            assert s1.seen[1u64].ev.block_hash == bd1.id_hash
+            assert s1.seen[2u64].ev.block_state_id == 3u32
+            assert s1.seen[2u64].ev.block_hash == bd2.id_hash
+            assert s1.seen[3u64].ev.block_state_id == 0u32 && s1.seen[3u64].ev.block_hash == 0u64
+            assert s1.seen[4u64].ev.block_state_id == 43u32 && s1.seen[4u64].ev.block_hash == 0xFEED_FACE_0000_0042u64
+            assert s1.seen[5u64].ev.block_state_id == 99u32 && s1.seen[5u64].ev.block_hash == 0u64
             s1.seen.clear()
             std.hot.box_put<W8MockEventDynState>(sh, move s1)
 
@@ -9653,22 +9698,22 @@ test "v17_rt_server_event_resolves_block_hash" {
             let merged: Vec<u8> = test_bytes_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS)
             let total_blocks: u32 = content.count_of(merged.view_of(), content.TBL_BLOCK)
             assert total_blocks == 5u32
-            let bi: u32 = 1u32
+            let bi: u32 = 0u32
             while bi < total_blocks {
                 let kind: u16 = if (bi & 1u32) == 1u32 { wire.EV_BLOCK_PLACE } else { wire.EV_BLOCK_INTERACT }
-                assert dual_ring_event_push(se, wire.EventRecord { kind: kind, mods: 0u16, a: px, b: pyz, c: bi })
+                assert dual_ring_event_push(se, wire.EventRecord { kind: kind, mods: 0u16, a: px, b: pyz, c: bi + 1u32 })
                 bi += 1u32
             }
             provide { W8MockEventDyn(sh) } {
                 let _tk2: u32 = rt_dispatch_inner(f_addr, wire.HOOK_SERVER_TICK)
             }
             let s2: W8MockEventDynState = std.hot.box_take<W8MockEventDynState>(sh)
-            assert s2.seen.len() == (total_blocks - 1u32).to_u64()
-            let si: u32 = 1u32
+            assert s2.seen.len() == total_blocks.to_u64()
+            let si: u32 = 0u32
             while si < total_blocks {
                 let .Some(mbd) = content.block_at(merged.view_of(), si) else { assert false; return }
-                assert s2.seen[(si - 1u32).to_u64()].ev.block_state_id == si
-                assert s2.seen[(si - 1u32).to_u64()].ev.block_hash == mbd.id_hash
+                assert s2.seen[si.to_u64()].ev.block_state_id == si + 1u32
+                assert s2.seen[si.to_u64()].ev.block_hash == mbd.id_hash
                 si += 1u32
             }
             s2.seen.clear()
@@ -15690,9 +15735,20 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
                 assert rt_dispatch_inner(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW) == 0u32
             }
 
-            // 6. Phase 1 shader-pack bypass: active shader pack skips Vessel MDI cleanly (0 draws, 0 cancel, mask 0).
+            // 6. Built-in Tier-A presets (1..30) keep Vessel MDI active; unready external .zip pack skips cleanly.
+            let m_native: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+            m_native.bloodstream.active_pack = 1u32
+            std.hot.box_put<BuiltinMods>(mh, move m_native)
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            raw_write_u8(f_addr + wire.HF_TERRAIN_REQ_PASS_MASK, wire.TERRAIN_PASS_BIT_SOLID.to_u8())
+            provide { V250TerrainEvDyn(sh) } {
+                assert rt_dispatch_inner(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW) == wire.OUT_CANCEL_EVENT
+            }
+            assert (raw_read_u32(f_addr + wire.HF_TERRAIN_DRAW_PASS_MASK) & wire.TERRAIN_PASS_BIT_SOLID) != 0u32
+
             let m_on: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            m_on.bloodstream.active_pack = 1u32
+            m_on.bloodstream.active_pack = 0u32
+            m_on.bloodstream.pending_zip_pack_id = "pending_pack.zip"
             std.hot.box_put<BuiltinMods>(mh, move m_on)
             assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
             let draws_pre: u64 = std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(mock, |mut mst: gl_api.MockGlState| -> u64 {
@@ -15714,9 +15770,9 @@ test "v250_rt_terrain_v1_gate_budget_fog_event_ctx_shader_bypass_and_cancel" {
             assert !b_sh_after.terrain_host_pass_active && b_sh_after.pending_terrain_host_pass_mask == 0u8
             std.hot.box_put<HostBridge>(bh, move b_sh_after)
 
-            // Clearing active_pack resumes MDI draw and vanilla cancel.
+            // Clearing pending_zip_pack_id resumes MDI draw and vanilla cancel.
             let m_off: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
-            m_off.bloodstream.active_pack = 0u32
+            m_off.bloodstream.pending_zip_pack_id = ""
             std.hot.box_put<BuiltinMods>(mh, move m_off)
             assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
             provide { V250TerrainEvDyn(sh) } {
@@ -17272,5 +17328,16 @@ test "v278_rt_async_terrain_step_terminates_when_budget_exhausted_on_all_air" {
     }
     assert gl_api.mock_gl_is_balanced(mock)
     assert gl_api.mock_gl_is_clean(mock)
+}
+
+test "v312_gl_host_shadow_addr_config_validation" {
+    provide { sys.SysC, RtC } {
+        assert test_set_cfg(0u64, "gl.host_shadow_addr", "bad") == -2i32
+        assert test_set_cfg(0u64, "gl.host_shadow_addr", "4096:191") == -2i32
+        assert test_set_cfg(0u64, "gl.host_shadow_addr", "0:192") == -2i32
+        assert test_set_cfg(0u64, "gl.host_shadow_addr", "4096:192") == 0i32
+        assert test_set_cfg(0u64, "gl.host_shadow_addr", "0") == 0i32
+        assert test_set_cfg(0u64, "gl.host_shadow_addr", "") == 0i32
+    }
 }
 

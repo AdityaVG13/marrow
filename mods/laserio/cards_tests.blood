@@ -1777,3 +1777,474 @@ test "ct_stress_zero_dupe_zero_void_and_zero_alloc_tick" {
     assert resource.Inventory.count_of(invs[6u64], energy_key(), true) == 100_000i64
     assert LaserWorld.network_redstone(w, now, 1u8) == 15u8
 }
+
+// ---------------------------------------------------------------------------
+// `step_live`, the tick the game runs, on two linked nodes at x = 0 and x = 2
+// with one storage block west of the first and one east of the second
+// ---------------------------------------------------------------------------
+
+priv const CT_LEFT_X: i32 = -1i32
+priv const CT_RIGHT_X: i32 = 3i32
+
+priv fn ct_live_line(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    kind: resource.ResourceKind,
+    slots: u64,
+    slot_limit: i64,
+) -> (LaserWorld, u32, u32) {
+    let w: LaserWorld = LaserWorld.new(4u64)
+    let left_pos: u64 = graph.pack_pos(0i32, 64i32, 0i32)
+    let right_pos: u64 = graph.pack_pos(2i32, 64i32, 0i32)
+    let left: u32 = LaserWorld.add_node(mut w, 0i32, left_pos, .Node, graph.DIR_DOWN)
+    let right: u32 = LaserWorld.add_node(mut w, 0i32, right_pos, .Node, graph.DIR_DOWN)
+    assert ct_link(mut w, 0i32, left_pos, 0i32, right_pos) == .LinkedLocal
+    marrow.sim_add_storage_port(sim, 0i32, CT_LEFT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(kind), slots, slot_limit)
+    marrow.sim_add_storage_port(sim, 0i32, CT_RIGHT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(kind), slots, slot_limit)
+    (move w, left, right)
+}
+
+priv fn ct_live_put(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, key: resource.ResourceKey, amount: i64) {
+    let res: marrow.TransferResult = provide { marrow.SimHost(sim) } {
+        marrow.World.storage_transfer(0i32, x, 64i32, 0i32, graph.DIR_UP, key, amount, false)
+    }
+    assert res.moved == amount
+}
+
+priv fn ct_live_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, key: resource.ResourceKey) -> i64 {
+    provide { marrow.SimHost(sim) } {
+        let buf: [resource.ResourceStack; 64] = [resource.stack_empty(); 64]
+        let n: u32 = marrow.World.storage_list(0i32, x, 64i32, 0i32, graph.DIR_UP, mut buf)
+        live_count_exact_key(buf, n, key, true)
+    }
+}
+
+priv fn ct_live_step(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut w: LaserWorld) -> StepStats {
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    provide { marrow.SimHost(sim) } { LaserWorld.step_live(mut w, meta) }
+}
+
+priv fn ct_count_filter(mut w: LaserWorld, key: resource.ResourceKey, target: i64) -> u32 {
+    let f: FilterDef = FilterDef.new(FILTER_COUNT)
+    assert FilterDef.set_slot(mut f, 0u64, key, target)
+    FilterPool.insert(mut w.filters, move f)
+}
+
+test "extract and stock cards never move items from a chest into the same side of that chest" {
+    let iron: resource.ResourceKey = ct_item(80u32)
+    let shared_x: i32 = 1i32
+    let modes: [u8; 3] = [MODE_EXTRACT, MODE_STOCK, MODE_STOCK]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        let (w, left, right) = ct_live_line(sim, .Item, 4u64, 64i64)
+        marrow.sim_add_storage_port(sim, 0i32, shared_x, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 4u64, 64i64)
+        ct_live_put(sim, shared_x, iron, 10i64)
+        let mover: CardConfig = ct_fast_card(CARD_ITEM, modes[i], 0u8, 8i64)
+        if i == 1u64 {
+            mover.filter_id = ct_count_filter(mut w, iron, 20i64)
+            card_set_exact(mut mover, true)
+        } else if i == 2u64 {
+            mover.filter_id = ct_count_filter(mut w, iron, 20i64)
+        }
+        assert LaserWorld.set_card(mut w, left, graph.DIR_EAST, 0u64, mover)
+        // The right node reaches the chest from the other end but is set to use the side the mover uses.
+        let insert: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 8i64)
+        insert.sneaky_face = graph.DIR_WEST.to_i8()
+        assert LaserWorld.set_card(mut w, right, graph.DIR_WEST, 0u64, insert)
+        std.test.assert_eq("units moved by mover ${i}", ct_live_step(sim, mut w).units_moved, 0i64)
+        assert ct_live_count(sim, shared_x, iron) == 10i64
+        i += 1u64
+    }
+}
+
+test "cards never take from or insert into another LaserIO block" {
+    let iron: resource.ResourceKey = ct_item(81u32)
+    let pulls: u32 = 0u32
+    while pulls < 3u32 {
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        let (w, left, right) = ct_live_line(sim, .Item, 4u64, 64i64)
+        // The storage east of the right node belongs to a third laser node.
+        let _: u32 = LaserWorld.add_node(mut w, 0i32, graph.pack_pos(CT_RIGHT_X, 64i32, 0i32), .Node, graph.DIR_DOWN)
+        ct_live_put(sim, CT_LEFT_X, iron, 16i64)
+        ct_live_put(sim, CT_RIGHT_X, iron, 16i64)
+        let insert: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 8i64)
+        let extract: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 8i64)
+        let stock: CardConfig = ct_fast_card(CARD_ITEM, MODE_STOCK, 0u8, 8i64)
+        stock.filter_id = ct_count_filter(mut w, iron, 32i64)
+        let left_card: CardConfig = if pulls == 0u32 { extract } else if pulls == 1u32 { insert } else { stock }
+        let right_card: CardConfig = if pulls == 1u32 { extract } else { insert }
+        assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 0u64, left_card)
+        assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 0u64, right_card)
+        std.test.assert_eq("units moved in setup ${pulls}", ct_live_step(sim, mut w).units_moved, 0i64)
+        assert ct_live_count(sim, CT_LEFT_X, iron) == 16i64 && ct_live_count(sim, CT_RIGHT_X, iron) == 16i64
+        pulls += 1u32
+    }
+}
+
+test "insert cards sharing a chest stop together at their count filter target" {
+    let iron: resource.ResourceKey = ct_item(82u32)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let (w, left, right) = ct_live_line(sim, .Item, 4u64, 64i64)
+    ct_live_put(sim, CT_LEFT_X, iron, 64i64)
+    ct_live_put(sim, CT_RIGHT_X, iron, 4i64)
+    let insert: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64)
+    insert.filter_id = ct_count_filter(mut w, iron, 10i64)
+    assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 0u64, insert)
+    assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 1u64, insert)
+    assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 0u64, ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 64i64))
+    assert ct_live_step(sim, mut w).units_moved == 6i64
+    assert ct_live_count(sim, CT_RIGHT_X, iron) == 10i64 && ct_live_count(sim, CT_LEFT_X, iron) == 58i64
+}
+
+test "a regulating stock card sheds at most its transfer amount per tick" {
+    let iron: resource.ResourceKey = ct_item(83u32)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let (w, left, right) = ct_live_line(sim, .Item, 4u64, 64i64)
+    ct_live_put(sim, CT_RIGHT_X, iron, 100i64)
+    let stock: CardConfig = ct_fast_card(CARD_ITEM, MODE_STOCK, 0u8, 20i64)
+    stock.filter_id = ct_count_filter(mut w, iron, 10i64)
+    card_set_regulate(mut stock, true)
+    assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 0u64, stock)
+    assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 0u64, ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64))
+    let expected_left: i64 = 0i64
+    while expected_left < 90i64 {
+        expected_left = if expected_left + 20i64 > 90i64 { 90i64 } else { expected_left + 20i64 }
+        let _: StepStats = ct_live_step(sim, mut w)
+        assert ct_live_count(sim, CT_LEFT_X, iron) == expected_left
+        assert ct_live_count(sim, CT_RIGHT_X, iron) == 100i64 - expected_left
+    }
+}
+
+test "enforced round robin waits for a full chest instead of skipping it" {
+    let iron: resource.ResourceKey = ct_item(84u32)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let (w, left, right) = ct_live_line(sim, .Item, 1u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, 2i32, 65i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 1u64, 64i64)
+    ct_live_put(sim, CT_LEFT_X, iron, 8i64)
+    ct_live_put(sim, CT_RIGHT_X, iron, 64i64)
+    let extract: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 1i64)
+    extract.round_robin = RR_ENFORCED
+    let insert: CardConfig = ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64)
+    insert.priority = 1i16
+    assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 0u64, extract)
+    assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 0u64, insert)
+    assert LaserWorld.set_card(mut w, right, graph.DIR_UP, 0u64, ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64))
+    assert ct_live_step(sim, mut w).units_moved == 0i64
+    assert ct_live_count(sim, CT_LEFT_X, iron) == 8i64
+}
+
+test "an exact extract card moves its full amount or nothing" {
+    let iron: resource.ResourceKey = ct_item(85u32)
+    // (in the source, already in the 64 item destination, expected to move)
+    let cases: [(i64, i64, i64); 4] = [(16i64, 0i64, 16i64), (15i64, 0i64, 0i64), (16i64, 49i64, 0i64), (16i64, 48i64, 16i64)]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let (stocked, taken, moved): (i64, i64, i64) = cases[i]
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        let (w, left, right) = ct_live_line(sim, .Item, 1u64, 64i64)
+        ct_live_put(sim, CT_LEFT_X, iron, stocked)
+        if taken > 0i64 {
+            ct_live_put(sim, CT_RIGHT_X, iron, taken)
+        }
+        let extract: CardConfig = ct_fast_card(CARD_ITEM, MODE_EXTRACT, 0u8, 16i64)
+        card_set_exact(mut extract, true)
+        assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 0u64, extract)
+        assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 0u64, ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 16i64))
+        std.test.assert_eq("units moved in case ${i}", ct_live_step(sim, mut w).units_moved, moved)
+        assert ct_live_count(sim, CT_LEFT_X, iron) == stocked - moved
+        assert ct_live_count(sim, CT_RIGHT_X, iron) == taken + moved
+        i += 1u64
+    }
+}
+
+test "an energy extract card leaves its reserve in the source" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let (w, left, right) = ct_live_line(sim, .Energy, 1u64, 1000i64)
+    ct_live_put(sim, CT_LEFT_X, energy_key(), 800i64)
+    let extract: CardConfig = ct_fast_card(CARD_ENERGY, MODE_EXTRACT, 0u8, 1000i64)
+    extract.extract_limit_pct = 25u8
+    assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 0u64, extract)
+    assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 0u64, ct_fast_card(CARD_ENERGY, MODE_INSERT, 0u8, 1000i64))
+    let _: StepStats = ct_live_step(sim, mut w)
+    assert ct_live_count(sim, CT_LEFT_X, energy_key()) == 250i64
+    assert ct_live_count(sim, CT_RIGHT_X, energy_key()) == 550i64
+}
+
+test "energy pushed into a face reaches the network once and the rest goes back once" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let (w, left, right) = ct_live_line(sim, .Energy, 1u64, 1000i64)
+    ct_live_put(sim, CT_LEFT_X, energy_key(), 900i64)
+    ct_live_put(sim, CT_RIGHT_X, energy_key(), 700i64)
+    let extract: CardConfig = ct_fast_card(CARD_ENERGY, MODE_EXTRACT, 0u8, 500i64)
+    // The reserve keeps the card itself idle, so only the pushed energy moves.
+    extract.extract_limit_pct = 100u8
+    assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 0u64, extract)
+    assert LaserWorld.set_card(mut w, right, graph.DIR_EAST, 0u64, ct_fast_card(CARD_ENERGY, MODE_INSERT, 0u8, 500i64))
+    assert LaserWorld.push_energy_to_face(mut w, left, graph.DIR_WEST, 450i64) == 450i64
+    assert ct_live_step(sim, mut w).units_moved == 300i64
+    // 300 of 450 fit on the right, 100 fit back on the left and 50 wait in the queue.
+    assert ct_live_count(sim, CT_RIGHT_X, energy_key()) == 1000i64
+    assert ct_live_count(sim, CT_LEFT_X, energy_key()) == 1000i64
+    assert LaserWorld.queued_push_energy_total(w) == 50i64
+}
+
+test "an exact stock pull that fails halfway puts everything back" {
+    let iron: resource.ResourceKey = ct_item(86u32)
+    // (cap on taking from the source, cap on filling the destination); -1 is no cap.
+    let faults: [(i64, i64); 2] = [(3i64, -1i64), (-1i64, 3i64)]
+    let i: u64 = 0u64
+    while i < 2u64 {
+        let (extract_cap, insert_cap): (i64, i64) = faults[i]
+        let sim = marrow.sim_new()
+        defer marrow.sim_close(move sim)
+        let fault = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+        defer std.sync.Shared.release_mutex(move fault)
+        std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| -> () {
+            cfg.src_x = CT_LEFT_X
+            cfg.dst_x = CT_RIGHT_X
+            cfg.src_extract_cap = extract_cap
+            cfg.dst_insert_cap = insert_cap
+        })
+        let (w, _, _) = make_exact_stock_world(iron, 8i64, 8i64)
+        marrow.sim_add_storage_port(sim, 0i32, CT_LEFT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 4u64, 64i64)
+        marrow.sim_add_storage_port(sim, 0i32, CT_RIGHT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 4u64, 64i64)
+        ct_live_put(sim, CT_LEFT_X, iron, 20i64)
+        let st: StepStats = lia_step_live_faulty(sim, fault, mut w, component.ComponentInternTable.new())
+        assert st.units_moved == 0i64
+        assert ct_live_count(sim, CT_RIGHT_X, iron) == 0i64
+        assert ct_live_count(sim, CT_LEFT_X, iron) == 20i64
+        i += 1u64
+    }
+}
+
+test "an exact stock pull waits until the refund queue has room to undo it" {
+    let iron: resource.ResourceKey = ct_item(93u32)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let (w, _, _) = make_exact_stock_world(iron, 8i64, 8i64)
+    marrow.sim_add_storage_port(sim, 0i32, CT_LEFT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, CT_RIGHT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 4u64, 64i64)
+    ct_live_put(sim, CT_LEFT_X, iron, 20i64)
+    // 255 refunds for chests that are gone leave one free entry; one step can need two.
+    while w.pending_refunds.len() < 255u64 {
+        let gone_x: i32 = 100i32 + w.pending_refunds.len().to_i32()
+        assert live_queue_pending_refund_checked(mut w.pending_refunds, 0i32, gone_x, 64i32, 0i32, 0u8, iron, 1i64)
+    }
+    assert ct_live_step(sim, mut w).units_moved == 0i64
+    assert ct_live_count(sim, CT_LEFT_X, iron) == 20i64 && ct_live_count(sim, CT_RIGHT_X, iron) == 0i64
+    let _: Option<LivePendingRefund> = try { .Some(w.pending_refunds.pop()?) } catch { std.NotFound { .. } => .None }
+    let ticks: u32 = 0u32
+    while ticks < 20u32 && ct_live_count(sim, CT_RIGHT_X, iron) == 0i64 {
+        let _: StepStats = ct_live_step(sim, mut w)
+        ticks += 1u32
+    }
+    assert ct_live_count(sim, CT_LEFT_X, iron) == 12i64 && ct_live_count(sim, CT_RIGHT_X, iron) == 8i64
+}
+
+test "two insert cards on one chest do not count its stock twice for an exact pull" {
+    let iron: resource.ResourceKey = ct_item(87u32)
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let fault = std.sync.Shared.new_mutex<LiaFaultCfg>(lia_fault_cfg_new())
+    defer std.sync.Shared.release_mutex(move fault)
+    let (w, _, _) = make_exact_stock_world(iron, 8i64, 8i64)
+    let .Some(left) = LaserWorld.node_at(w, 0i32, graph.pack_pos(0i32, 64i32, 0i32)) else { assert false; return }
+    assert LaserWorld.set_card(mut w, left, graph.DIR_WEST, 1u64, ct_fast_card(CARD_ITEM, MODE_INSERT, 0u8, 1i64))
+    marrow.sim_add_storage_port(sim, 0i32, CT_LEFT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 4u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, CT_RIGHT_X, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(.Item), 4u64, 64i64)
+    ct_live_put(sim, CT_LEFT_X, iron, 6i64)
+    let _: StepStats = lia_step_live_faulty(sim, fault, mut w, component.ComponentInternTable.new())
+    let real_transfers: u64 = std.sync.Shared.with_mutex<LiaFaultCfg, u64>(fault, |mut cfg: LiaFaultCfg| -> u64 { cfg.ops.len() })
+    assert real_transfers == 0u64
+}
+
+test "refunds waiting for a full chest merge per item and stop at 256 entries" {
+    let iron: resource.ResourceKey = ct_item(88u32)
+    let gold: resource.ResourceKey = ct_item(89u32)
+    let refunds: Vec<LivePendingRefund> = Vec.new<LivePendingRefund>()
+    live_queue_pending_refund(mut refunds, 0i32, 1i32, 64i32, 0i32, 0u8, iron, 3i64)
+    live_queue_pending_refund(mut refunds, 0i32, 1i32, 64i32, 0i32, 0u8, gold, 4i64)
+    live_queue_pending_refund(mut refunds, 0i32, 1i32, 64i32, 0i32, 0u8, iron, 5i64)
+    assert refunds.len() == 2u64
+    assert refunds[0u64].key == iron && refunds[0u64].amount == 8i64
+    assert refunds[1u64].key == gold && refunds[1u64].amount == 4i64
+    // The save format rejects more than 256, so the queue must never hold more.
+    let x: i32 = 2i32
+    while refunds.len() < 256u64 {
+        assert live_queue_pending_refund_checked(mut refunds, 0i32, x, 64i32, 0i32, 0u8, iron, 1i64)
+        x += 1i32
+    }
+    assert !live_queue_pending_refund_checked(mut refunds, 0i32, x, 64i32, 0i32, 0u8, iron, 1i64)
+    assert refunds.len() == 256u64
+}
+
+// ---------------------------------------------------------------------------
+// Filters, card holder and cloner rules that decide which item keeps which data
+// ---------------------------------------------------------------------------
+
+test "a count filter that matches metadata keeps one target per variant" {
+    let plain: resource.ResourceKey = ct_item(90u32)
+    let worn: resource.ResourceKey = resource.key_with_meta(plain, 1u32)
+    let named: resource.ResourceKey = resource.key_with_meta(plain, 2u32)
+    let f: FilterDef = FilterDef.new(FILTER_COUNT)
+    f.match_meta = true
+    assert FilterDef.set_slot(mut f, 0u64, worn, 5i64)
+    assert FilterDef.set_slot(mut f, 1u64, named, 9i64)
+    assert FilterDef.count_target(f, worn) == 5i64
+    assert FilterDef.count_target(f, named) == 9i64
+    assert FilterDef.count_target(f, plain) == -1i64
+    f.match_meta = false
+    assert FilterDef.count_target(f, named) == 5i64
+}
+
+test "filter slots tell apart kinds and variants that share an id" {
+    let cat: ResourceCatalog = ResourceCatalog.new()
+    let meta: component.ComponentInternTable = component.ComponentInternTable.new()
+    let water_item: content.CanonicalKey = content.CanonicalKey.item("minecraft", "water")
+    let water_fluid: content.CanonicalKey = content.CanonicalKey.new(content.RES_KIND_FLUID, water_item.id_hash)
+    let by_id: FilterDef = FilterDef.new(FILTER_BASIC)
+    assert FilterDef.set_canonical_slot(mut by_id, 0u64, water_item, 0u32, 1i64)
+    assert FilterDef.matches_canonical(by_id, water_item, 0u32, cat, meta)
+    assert !FilterDef.matches_canonical(by_id, water_fluid, 0u32, cat, meta)
+
+    // A slot saved before canonical ids still respects `match_meta`.
+    let legacy: FilterDef = FilterDef.new(FILTER_BASIC)
+    legacy.match_meta = true
+    assert FilterDef.set_slot(mut legacy, 0u64, canonical_key_to_resource(water_item, 1u32), 1i64)
+    assert FilterDef.matches_canonical(legacy, water_item, 1u32, cat, meta)
+    assert !FilterDef.matches_canonical(legacy, water_item, 2u32, cat, meta)
+}
+
+test "a saved filter cut short anywhere or holding impossible values is refused" {
+    let f: FilterDef = FilterDef.new(FILTER_NBT)
+    assert FilterDef.set_slot(mut f, 0u64, ct_item(91u32), 3i64)
+    assert FilterDef.add_tag(mut f, 7u32) && FilterDef.add_tag(mut f, 8u32)
+    assert FilterDef.add_nbt_predicate(mut f, "minecraft:damage=4")
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    FilterDef.write_le(f, mut out)
+    let good: Vec<u8> = out.into_vec()
+    let .Some((_, end)) = FilterDef.read_le(good.view_of(), 0u64) else { assert false; return }
+    assert end == good.len()
+    let cut: u64 = 0u64
+    while cut < good.len() {
+        assert FilterDef.read_le(good.view_of()[0u64..cut], 0u64).is_none()
+        cut += 1u64
+    }
+    // Layout: 4 header bytes, 15 slots of (key, amount), 15 mod ids, 2 tags with their count, then predicates.
+    let negative_amount: Vec<u8> = good.clone()
+    negative_amount[4u64 + 15u64] = 0x80u8
+    assert FilterDef.read_le(negative_amount.view_of(), 0u64).is_none()
+    let unknown_op: Vec<u8> = good.clone()
+    unknown_op[4u64 + 240u64 + 30u64 + 2u64 + 8u64 + 2u64] = 200u8
+    assert FilterDef.read_le(unknown_op.view_of(), 0u64).is_none()
+}
+
+test "an nbt filter holds at most 128 conditions" {
+    let f: FilterDef = FilterDef.new(FILTER_NBT)
+    let n: u64 = 0u64
+    while n < 128u64 {
+        assert FilterDef.add_nbt_predicate(mut f, "minecraft:damage=${n}")
+        n += 1u64
+    }
+    assert !FilterDef.add_nbt_predicate(mut f, "minecraft:damage=128")
+}
+
+test "nbt conditions only match the exact enchantment, component and path" {
+    let tbl: component.ComponentInternTable = component.ComponentInternTable.new()
+    let p: component.ComponentPatch = component.ComponentPatch.new()
+    let enchants: Vec<u8> = component.encode_enchantments_payload([
+        component.EnchantmentEntry { id: .Named("minecraft:looting"), level: 3i32 },
+    ])
+    component.ComponentPatch.set_key(mut p, component.KEY_ENCHANTMENTS, enchants.view_of())
+    component.ComponentPatch.remove_key(mut p, "heat")
+    let doc: nbt.NbtDoc = nbt.NbtDoc.new()
+    // These 8 bytes would read as a byte field named "b" holding 1 if the path were followed into a number.
+    let _: u32 = nbt.NbtDoc.put_long(mut doc, doc.root, "a", 0x0100_0162_0100_0000i64)
+    component.ComponentPatch.set_key(mut p, component.KEY_CUSTOM_DATA, nbt.encode_nbt(doc).view_of())
+    let id: u32 = ct_must_intern(mut tbl, p)
+
+    assert ct_match_expr("enchantments.looting=3", tbl, id)
+    assert !ct_match_expr("enchantments.density=3", tbl, id)
+    assert ct_match_expr("custom_data.a", tbl, id)
+    assert !ct_match_expr("custom_data.a.b=1", tbl, id)
+    assert !ct_match_expr("heat", tbl, id)
+    // 2^32 + id must not wrap around to id.
+    assert ct_match_expr("meta_id=${id}", tbl, id)
+    assert !ct_match_expr("meta_id=${4_294_967_296i64 + id.to_i64()}", tbl, id)
+}
+
+test "damaged lore and endlessly nested lists do not match or trap" {
+    let lore: Vec<u8> = component.encode_lore_payload(["first"])
+    let p_lore: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_lore, component.KEY_LORE, lore.view_of())
+    assert nbt_predicate_matches(ct_must_pred("minecraft:lore.0=first"), component.encode_patch(p_lore).view_of())
+    lore.push(0u8)
+    component.ComponentPatch.set_key(mut p_lore, component.KEY_LORE, lore.view_of())
+    assert !nbt_predicate_matches(ct_must_pred("minecraft:lore.0=first"), component.encode_patch(p_lore).view_of())
+
+    // Root compound, a list field "x", then 40 lists of one list each before the field "a".
+    let deep: std.bytes.Bytes = std.bytes.Bytes.new()
+    deep.push_bytes([nbt.TAG_COMPOUND, 0u8, 0u8, nbt.TAG_LIST, 0u8, 1u8, 'x'])
+    let d: u32 = 0u32
+    while d < 40u32 {
+        deep.push_bytes([nbt.TAG_LIST, 0u8, 0u8, 0u8, 1u8])
+        d += 1u32
+    }
+    deep.push_bytes([nbt.TAG_END, 0u8, 0u8, 0u8, 0u8, nbt.TAG_BYTE, 0u8, 1u8, 'a', 1u8, nbt.TAG_END])
+    let p_deep: component.ComponentPatch = component.ComponentPatch.new()
+    component.ComponentPatch.set_key(mut p_deep, component.KEY_CUSTOM_DATA, deep.view_of())
+    assert !nbt_predicate_matches(ct_must_pred("minecraft:custom_data.a=1"), component.encode_patch(p_deep).view_of())
+}
+
+test "a card holder never merges cards with different settings or vacuums configured ones" {
+    let h: CardHolder = CardHolder.new()
+    assert CardHolder.deposit(mut h, ITEM_CARD_ITEM, 10u8, 111u64) == 10u8
+    assert CardHolder.deposit(mut h, ITEM_CARD_ITEM, 7u8, 222u64) == 7u8
+    assert CardHolder.count_of(h, ITEM_CARD_ITEM, 111u64) == 10u32
+    assert CardHolder.count_of(h, ITEM_CARD_ITEM, 222u64) == 7u32
+
+    let blank: resource.ResourceKey = ct_item(ITEM_CARD_ITEM)
+    let configured: resource.ResourceKey = resource.key_with_meta(blank, 5u32)
+    let inv: resource.Inventory = resource.Inventory.new(2u64, 64i64)
+    assert resource.Inventory.insert_at(mut inv, 0u64, configured, 3i64, false) == 3i64
+    assert resource.Inventory.insert_at(mut inv, 1u64, blank, 4i64, false) == 4i64
+    assert CardHolder.toggle_active(mut h)
+    assert CardHolder.vacuum_unconfigured(mut h, mut inv) == 4u32
+    assert resource.Inventory.count_of(inv, configured, true) == 3i64
+    assert resource.Inventory.count_of(inv, blank, true) == 0i64
+}
+
+test "pasting a card returns the filter it replaces and never changes the card kind" {
+    let pool: FilterPool = FilterPool.new()
+    let old_filter: u32 = FilterPool.insert(mut pool, FilterDef.new(FILTER_BASIC))
+    let source: CardConfig = CardConfig.new(CARD_ITEM)
+    source.filter_id = FilterPool.insert(mut pool, FilterDef.new(FILTER_COUNT))
+    let cl: CardCloner = CardCloner.new()
+    assert CardCloner.copy_card(mut cl, source, pool)
+
+    let target: CardConfig = CardConfig.new(CARD_ITEM)
+    target.filter_id = old_filter
+    target.router_ep = 7u32
+    let res: CardPasteResult = CardCloner.paste_card(cl, target, mut pool, 0u8, FILTER_COUNT, DEFAULT_MAX_FE_TICK)
+    assert res.ok && res.consumed_filter_item && res.returned_filter_id == old_filter
+    assert pool.items[res.updated.filter_id.to_u64()].kind == FILTER_COUNT
+    assert res.updated.router_ep == 7u32
+
+    let fluid: CardConfig = CardConfig.new(CARD_FLUID)
+    let refused: CardPasteResult = CardCloner.paste_card(cl, fluid, mut pool, 0u8, FILTER_COUNT, DEFAULT_MAX_FE_TICK)
+    assert !refused.ok && refused.updated == fluid
+}
+
+test "a redstone threshold lets a signal of exactly that strength through" {
+    assert apply_rs_threshold(6u8, 7u8) == 0u8
+    assert apply_rs_threshold(7u8, 7u8) == 7u8
+    assert apply_rs_threshold(15u8, 7u8) == 15u8
+}

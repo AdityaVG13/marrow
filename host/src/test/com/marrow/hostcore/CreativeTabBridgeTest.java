@@ -1,6 +1,5 @@
 package com.marrow.hostcore;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
@@ -9,11 +8,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -30,11 +29,12 @@ public final class CreativeTabBridgeTest {
 
     /** Runs all CreativeTabBridge tests and exits cleanly on success. */
     public static void main(String[] args) throws Exception {
+        HostSuite.expectHostErrors();
         testRepeatRefreshAfterMarkConnectionSyncedAndForceRefresh();
         testReconnectWithExistingAndNewItemIncludesBothInSearch();
         testGeneratorPropagatesWrappedVirtualMachineError();
         testEmptyAndNullInputs();
-        testKeybindGlfwToLwjgl2();
+        testLwjgl2AndGlfwKeyCodesNameTheSameKey();
         testKeybindRegister1211AndCap();
         testKeybindRegister2612();
         testKeybindRegister1710();
@@ -97,7 +97,7 @@ public final class CreativeTabBridgeTest {
             FakeMinecraft.INSTANCE = mc;
 
             String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
-            SymbolTable syms = SymbolTable.parse(buildMvmap(
+            SymbolTable syms = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_1_21_1,
                 new String[][] {
                     { "net/minecraft/core/registries/BuiltInRegistries", base + "FakeBuiltIn" },
@@ -191,7 +191,7 @@ public final class CreativeTabBridgeTest {
 
     private static SymbolTable buildModernCreativeSyms() throws IOException {
         String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
-        return SymbolTable.parse(buildMvmap(
+        return SymbolTable.parse(SyntheticMvmap.encode(
             HostAbi.MC_1_21_1,
             new String[][] {
                 { "net/minecraft/core/registries/BuiltInRegistries", base + "FakeBuiltIn" },
@@ -378,8 +378,7 @@ public final class CreativeTabBridgeTest {
                 HostAbi.MC_1_21_1, syms, Arrays.<Object>asList(wrench, hammer), diag, cl);
             checkEq(2, added, "generator test populated 2 tool items");
 
-            Field genField = FakeTab.class.getDeclaredField("generator");
-            genField.setAccessible(true);
+            Field genField = HostSuite.privateField(FakeTab.class, "generator");
             FakeGenerator wrapped = (FakeGenerator) genField.get(tabTools);
             check(Proxy.isProxyClass(wrapped.getClass()), "tab generator wrapped in proxy");
 
@@ -543,77 +542,6 @@ public final class CreativeTabBridgeTest {
         public FakeConn connection() { return conn; }
     }
 
-    private static final class Rec {
-        final long hash;
-        final byte[] key, name, desc;
-        final int flags;
-        Rec(long hash, byte[] key, byte[] name, byte[] desc, int flags) {
-            this.hash = hash; this.key = key; this.name = name; this.desc = desc; this.flags = flags;
-        }
-    }
-
-    private static byte[] buildMvmap(int mcCode, String[][] classes, String[][] fields, String[][] methods) throws IOException {
-        List<Rec> recs = new ArrayList<Rec>();
-        for (String[] c : classes) {
-            byte[] k = ("C\t" + c[0]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, c[1].getBytes(StandardCharsets.UTF_8), new byte[0], SymbolTable.KIND_CLASS));
-        }
-        for (String[] f : fields) {
-            byte[] k = ("F\t" + f[0] + "\t" + f[1]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, f[2].getBytes(StandardCharsets.UTF_8),
-                f[3].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_FIELD | SymbolTable.FLAG_STATIC));
-        }
-        for (String[] m : methods) {
-            byte[] k = ("M\t" + m[0] + "\t" + m[1] + "\t" + m[2]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, m[3].getBytes(StandardCharsets.UTF_8),
-                m[4].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_METHOD));
-        }
-        Collections.sort(recs, new Comparator<Rec>() {
-            @Override
-            public int compare(Rec a, Rec b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                if (c != 0) return c;
-                int min = Math.min(a.key.length, b.key.length);
-                for (int i = 0; i < min; i++) {
-                    int d = (a.key[i] & 0xFF) - (b.key[i] & 0xFF);
-                    if (d != 0) return d;
-                }
-                return Integer.compare(a.key.length, b.key.length);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = recs.size();
-        byte[] out = new byte[SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES];
-        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, classes.length);
-        Xxh64.putLe32(out, 16, fields.length);
-        Xxh64.putLe32(out, 20, methods.length);
-        for (int i = 0; i < n; i++) {
-            Rec r = recs.get(i);
-            int ko = pool.size(); pool.write(r.key);
-            int no = pool.size(); pool.write(r.name);
-            int dOff = pool.size(); pool.write(r.desc);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            HostCoreRuntime.putLe64(out, off, r.hash);
-            Xxh64.putLe32(out, off + 8, ko);
-            Xxh64.putLe32(out, off + 12, r.key.length);
-            Xxh64.putLe32(out, off + 16, no);
-            Xxh64.putLe32(out, off + 20, r.name.length);
-            Xxh64.putLe32(out, off + 24, dOff);
-            Xxh64.putLe32(out, off + 28, r.desc.length);
-            Xxh64.putLe32(out, off + 32, r.flags);
-        }
-        byte[] poolBytes = pool.toByteArray();
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        byte[] full = new byte[out.length + poolBytes.length + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(out, 0, full, 0, out.length);
-        System.arraycopy(poolBytes, 0, full, out.length, poolBytes.length);
-        System.arraycopy(Blake3.hash(full, 0, out.length + poolBytes.length), 0, full,
-            out.length + poolBytes.length, SymbolTable.CHECKSUM_BYTES);
-        return full;
-    }
-
     private static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError("FAIL: " + msg);
         passed++;
@@ -628,52 +556,44 @@ public final class CreativeTabBridgeTest {
     // HostKeybindBridge tests
     // -----------------------------------------------------------------------
 
-    private static void testKeybindGlfwToLwjgl2() {
-        checkEq(0x1E, HostKeybindBridge.glfwToLwjgl2Key(65), "A -> 0x1E");
-        checkEq(0x22, HostKeybindBridge.glfwToLwjgl2Key(71), "G -> 0x22");
-        checkEq(0x2F, HostKeybindBridge.glfwToLwjgl2Key(86), "V -> 0x2F");
-        checkEq(0x25, HostKeybindBridge.glfwToLwjgl2Key(75), "K -> 0x25");
-        checkEq(0x2C, HostKeybindBridge.glfwToLwjgl2Key(90), "Z -> 0x2C");
-        checkEq(0x0B, HostKeybindBridge.glfwToLwjgl2Key(48), "0 -> 0x0B");
-        checkEq(0x02, HostKeybindBridge.glfwToLwjgl2Key(49), "1 -> 0x02");
-        checkEq(0x0A, HostKeybindBridge.glfwToLwjgl2Key(57), "9 -> 0x0A");
-        checkEq(0x3B, HostKeybindBridge.glfwToLwjgl2Key(290), "F1 -> 0x3B");
-        checkEq(0x41, HostKeybindBridge.glfwToLwjgl2Key(296), "F7 -> 0x41");
-        checkEq(0x43, HostKeybindBridge.glfwToLwjgl2Key(298), "F9 -> 0x43");
-        checkEq(0x58, HostKeybindBridge.glfwToLwjgl2Key(301), "F12 -> 0x58");
-        checkEq(0x0F, HostKeybindBridge.glfwToLwjgl2Key(258), "Tab -> 0x0F");
-        checkEq(0x1C, HostKeybindBridge.glfwToLwjgl2Key(257), "Enter -> 0x1C");
-        checkEq(0x01, HostKeybindBridge.glfwToLwjgl2Key(256), "Escape -> 0x01");
-        checkEq(0x39, HostKeybindBridge.glfwToLwjgl2Key(32), "Space -> 0x39");
-        checkEq(0x0E, HostKeybindBridge.glfwToLwjgl2Key(259), "Backspace -> 0x0E");
-        checkEq(0x2B, HostKeybindBridge.glfwToLwjgl2Key(92), "Backslash -> 0x2B");
-        checkEq(0xCB, HostKeybindBridge.glfwToLwjgl2Key(263), "Left -> 0xCB");
-        checkEq(0xCD, HostKeybindBridge.glfwToLwjgl2Key(262), "Right -> 0xCD");
-        checkEq(0xC8, HostKeybindBridge.glfwToLwjgl2Key(265), "Up -> 0xC8");
-        checkEq(0xD0, HostKeybindBridge.glfwToLwjgl2Key(264), "Down -> 0xD0");
-        checkEq(0x2A, HostKeybindBridge.glfwToLwjgl2Key(340), "LShift -> 0x2A");
-        checkEq(0x36, HostKeybindBridge.glfwToLwjgl2Key(344), "RShift -> 0x36");
-        checkEq(0x1D, HostKeybindBridge.glfwToLwjgl2Key(341), "LCtrl -> 0x1D");
-        checkEq(0x9D, HostKeybindBridge.glfwToLwjgl2Key(345), "RCtrl -> 0x9D");
-        checkEq(0x38, HostKeybindBridge.glfwToLwjgl2Key(342), "LAlt -> 0x38");
-        checkEq(0xB8, HostKeybindBridge.glfwToLwjgl2Key(346), "RAlt -> 0xB8");
-        checkEq(0xC9, HostKeybindBridge.glfwToLwjgl2Key(266), "PageUp -> 0xC9");
-        checkEq(0xD1, HostKeybindBridge.glfwToLwjgl2Key(267), "PageDown -> 0xD1");
-        checkEq(0xC7, HostKeybindBridge.glfwToLwjgl2Key(268), "Home -> 0xC7");
-        checkEq(0xCF, HostKeybindBridge.glfwToLwjgl2Key(269), "End -> 0xCF");
-        checkEq(0xD3, HostKeybindBridge.glfwToLwjgl2Key(261), "Delete -> 0xD3");
-
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(0), "0 -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(-1), "negative -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(2), "mouse code 2 -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(349), "unmapped 349 -> KEY_NONE");
-        checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(9999), "out-of-range -> KEY_NONE");
-
-        checkEq(65, HostKeybindBridge.lwjgl2ToGlfwKey(0x1E), "LWJGL2 A -> GLFW 65");
-        checkEq(301, HostKeybindBridge.lwjgl2ToGlfwKey(0x58), "LWJGL2 F12 -> GLFW 301");
-        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(0), "LWJGL2 0 -> GLFW 0");
-        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(-100), "LWJGL2 mouse -100 -> GLFW 0");
-        checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(999), "LWJGL2 out-of-range -> GLFW 0");
+    // LWJGL 2 numbers keys by their place on the keyboard, GLFW by their character, so whole rows can be compared.
+    private static void testLwjgl2AndGlfwKeyCodesNameTheSameKey() {
+        Map<Integer, Integer> glfwByLwjgl2 = new HashMap<Integer, Integer>();
+        String[] rows = { "1234567890-=", "QWERTYUIOP[]", "ASDFGHJKL;'`", "\\ZXCVBNM,./", " " };
+        int[] firstLwjgl2Code = { 0x02, 0x10, 0x1E, 0x2B, 0x39 };
+        for (int row = 0; row < rows.length; row++) {
+            for (int i = 0; i < rows[row].length(); i++) {
+                glfwByLwjgl2.put(firstLwjgl2Code[row] + i, (int) rows[row].charAt(i));
+            }
+        }
+        for (int f = 1; f <= 12; f++) {
+            glfwByLwjgl2.put(f <= 10 ? 0x3A + f : 0x4C + f, 289 + f);
+        }
+        int[][] others = {
+            { 0x01, 256 }, { 0x1C, 257 }, { 0x0F, 258 }, { 0x0E, 259 }, // Escape, Enter, Tab, Backspace
+            { 0xD2, 260 }, { 0xD3, 261 }, { 0xCD, 262 }, { 0xCB, 263 }, // Insert, Delete, Right, Left
+            { 0xD0, 264 }, { 0xC8, 265 }, { 0xC9, 266 }, { 0xD1, 267 }, // Down, Up, Page Up, Page Down
+            { 0xC7, 268 }, { 0xCF, 269 }, { 0x3A, 280 }, { 0x9C, 335 }, // Home, End, Caps Lock, keypad Enter
+            { 0x2A, 340 }, { 0x1D, 341 }, { 0x38, 342 }, { 0xDB, 343 }, // left Shift, Control, Alt, Super
+            { 0x36, 344 }, { 0x9D, 345 }, { 0xB8, 346 }, { 0xDC, 347 }, // right Shift, Control, Alt, Super
+        };
+        for (int[] key : others) {
+            glfwByLwjgl2.put(key[0], key[1]);
+        }
+        for (Map.Entry<Integer, Integer> key : glfwByLwjgl2.entrySet()) {
+            int lwjgl2 = key.getKey().intValue();
+            int glfw = key.getValue().intValue();
+            checkEq(glfw, HostKeybindBridge.lwjgl2ToGlfwKey(lwjgl2), "keybinds: LWJGL 2 code " + lwjgl2);
+            checkEq(lwjgl2, HostKeybindBridge.glfwToLwjgl2Key(glfw), "keybinds: GLFW code " + glfw);
+            checkEq(glfw, MinecraftAdapter17.lwjgl2ToGlfw(lwjgl2), "1.7.10 input: LWJGL 2 code " + lwjgl2);
+        }
+        for (int code : new int[] { Integer.MIN_VALUE, -100, -1, 0, 2, 9_999, Integer.MAX_VALUE }) {
+            checkEq(0, HostKeybindBridge.glfwToLwjgl2Key(code), "no key for GLFW code " + code);
+            if (code != 2) {
+                checkEq(0, HostKeybindBridge.lwjgl2ToGlfwKey(code), "no key for LWJGL 2 code " + code);
+                checkEq(0, MinecraftAdapter17.lwjgl2ToGlfw(code), "no 1.7.10 key for LWJGL 2 code " + code);
+            }
+        }
     }
 
     private static SymbolTable buildKeybindSyms21(boolean includeSortOrder, boolean includeInputType) throws IOException {
@@ -708,7 +628,7 @@ public final class CreativeTabBridgeTest {
                 "a", "()L" + base + "FakeInputType21;"
             });
         }
-        return SymbolTable.parse(buildMvmap(
+        return SymbolTable.parse(SyntheticMvmap.encode(
             HostAbi.MC_1_21_1,
             classes.toArray(new String[0][]),
             fields.toArray(new String[0][]),
@@ -818,7 +738,7 @@ public final class CreativeTabBridgeTest {
                 "id", "()L" + base + "FakeId26;" },
             { "com/mojang/blaze3d/platform/InputConstants$Key", "getValue", "()I", "b", "()I" }
         };
-        return SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, classes.toArray(new String[0][]), fields, methods));
+        return SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, classes.toArray(new String[0][]), fields, methods));
     }
 
     private static void testKeybindRegister2612() throws Exception {
@@ -881,7 +801,7 @@ public final class CreativeTabBridgeTest {
         if (includeReset) {
             methods.add(new String[] { "net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V", "b", "()V" });
         }
-        return SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, classes, fields, methods.toArray(new String[0][])));
+        return SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, classes, fields, methods.toArray(new String[0][])));
     }
 
     private static void testKeybindRegister1710() throws Exception {
@@ -1040,7 +960,7 @@ public final class CreativeTabBridgeTest {
         List<HostKeybindBridge.KeybindSpec> one = Collections.singletonList(
             new HostKeybindBridge.KeybindSpec("mod:a", "category.mod.a", 65, 0, 0)
         );
-        SymbolTable empty21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]));
+        SymbolTable empty21 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]));
         checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, null, one, empty21, cl, diag), "null options -> 0");
         checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new Object(), null, empty21, cl, diag), "null specs -> 0");
         checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new Object(),
@@ -1304,7 +1224,7 @@ public final class CreativeTabBridgeTest {
             FakeOptsMap21 opts21 = new FakeOptsMap21(new FakeKmMap21[] {
                 vLeft, vAttack, vUse, vPick, vSneak, vSwap, vCustomR, vOtherR, vScreenshot
             });
-            SymbolTable syms21 = SymbolTable.parse(buildMvmap(
+            SymbolTable syms21 = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_1_21_1,
                 new String[][] {
                     { "net/minecraft/client/Options", base + "FakeOptsMap21" },
@@ -1391,7 +1311,7 @@ public final class CreativeTabBridgeTest {
             FakeCategory26 catMove = FakeCategory26.register(FakeId26.fromNamespaceAndPath("minecraft", "movement"));
             FakeKmMap26 v26Left = new FakeKmMap26("key.left", 65, catMove);
             FakeOptsMap26 opts26 = new FakeOptsMap26(new FakeKmMap26[] { v26Left });
-            SymbolTable syms26 = SymbolTable.parse(buildMvmap(
+            SymbolTable syms26 = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_26_1_2,
                 new String[][] {
                     { "net/minecraft/client/Options", base + "FakeOptsMap26" },
@@ -1444,7 +1364,7 @@ public final class CreativeTabBridgeTest {
             FakeKbHash17.resetState();
             FakeKbHash17 v17Left = new FakeKbHash17("key.left", 0x1E, "key.categories.movement");
             FakeSettingsHash17 s17 = new FakeSettingsHash17(new FakeKbHash17[] { v17Left });
-            SymbolTable syms17 = SymbolTable.parse(buildMvmap(
+            SymbolTable syms17 = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_1_7_10,
                 new String[][] {
                     { "net/minecraft/client/settings/GameSettings", base + "FakeSettingsHash17" },

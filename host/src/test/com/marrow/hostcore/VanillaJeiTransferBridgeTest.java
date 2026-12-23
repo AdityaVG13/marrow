@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.MarrowPayloadFactory.PayloadClasses;
 import com.marrow.hostcore.VanillaJeiTransferBridge.CheatGiveRequest;
 import com.marrow.hostcore.VanillaJeiTransferBridge.CheatGiveTarget;
@@ -92,6 +93,8 @@ public final class VanillaJeiTransferBridgeTest {
     private VanillaJeiTransferBridgeTest() {}
 
     public static void main(String[] args) throws Exception {
+        HostSuite.expectHostErrors("Injected commit write failure", "Injected setChanged failure",
+            "VXFER_COMMIT_FAIL: JEI transfer commit failed after 1 attempted writes");
         run("menuClassificationAndLayouts", new TestBody() {
             @Override public void run() throws Exception { testMenuClassificationAndLayouts(); }
         });
@@ -276,7 +279,7 @@ public final class VanillaJeiTransferBridgeTest {
         // Synthetic mapped SymbolTable (no hardcoded obfuscated literals).
         String mappedCraft = SynthCraftingMenu.class.getName().replace('.', '/');
         String mappedWb17 = SynthLegacyWorkbench.class.getName().replace('.', '/');
-        SymbolTable sym21 = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Arrays.asList(
+        SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Arrays.asList(
             clsEntry("net/minecraft/world/inventory/CraftingMenu", mappedCraft)
         )));
         checkEq(VanillaMenuLayout.CRAFTING, VanillaMenuLayout.classify(new SynthCraftingMenu(), sym21), "mapped 1.21 CraftingMenu");
@@ -284,7 +287,7 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(null, VanillaMenuLayout.classify(new SynthUnknownMenu(), sym21), "unmapped class");
 
         String mappedBrew17 = SynthUnknownMenu.class.getName().replace('.', '/');
-        SymbolTable sym17 = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, Arrays.asList(
+        SymbolTable sym17 = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10, Arrays.asList(
             clsEntry("net/minecraft/inventory/ContainerWorkbench", mappedWb17),
             clsEntry("net/minecraft/inventory/ContainerBrewingStand", mappedBrew17)
         )));
@@ -1763,7 +1766,7 @@ public final class VanillaJeiTransferBridgeTest {
         FakeKb17Binding.resetCalls = 0;
         FakeKb17Settings settings = new FakeKb17Settings();
         String base = "com/marrow/hostcore/VanillaJeiTransferBridgeTest$";
-        SymbolTable syms = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, Arrays.asList(
+        SymbolTable syms = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10, Arrays.asList(
             clsEntry("net/minecraft/client/settings/GameSettings", base + "FakeKb17Settings"),
             clsEntry("net/minecraft/client/settings/KeyBinding", base + "FakeKb17Binding"),
             fldEntry("net/minecraft/client/settings/GameSettings", "keyBindings", "keyBindings",
@@ -2335,7 +2338,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cLvl = iname(MockModLevel.class);
         String cGt = iname(MockModGameType.class);
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Arrays.asList(
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Arrays.asList(
             clsEntry("net/minecraft/world/inventory/AbstractContainerMenu", cMenu),
             clsEntry("net/minecraft/world/inventory/CraftingMenu", cMenu),
             clsEntry("net/minecraft/world/inventory/Slot", cSlot),
@@ -2496,7 +2499,7 @@ public final class VanillaJeiTransferBridgeTest {
 
         // With Inventory.setItem, getItem, and Container.setChanged bound, hotbar 0 and 8 write, notify, and broadcast.
         String cCont = iname(MockModContainer.class);
-        SymbolTable symWithSet = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, Arrays.asList(
+        SymbolTable symWithSet = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, Arrays.asList(
             clsEntry("net/minecraft/world/inventory/AbstractContainerMenu", cMenu),
             clsEntry("net/minecraft/world/item/ItemStack", cStk),
             clsEntry("net/minecraft/world/entity/Entity", cPl),
@@ -2666,7 +2669,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cWorld = iname(Mock17World.class);
         String cInfo = iname(Mock17WorldInfo.class);
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10, Arrays.asList(
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10, Arrays.asList(
             clsEntry("net/minecraft/inventory/Container", cCont),
             clsEntry("net/minecraft/inventory/ContainerWorkbench", cCont),
             clsEntry("net/minecraft/inventory/Slot", cSlot),
@@ -2784,7 +2787,7 @@ public final class VanillaJeiTransferBridgeTest {
         checkEq(lAddedBefore, pl.inventory.added.size(), "1.7 unbound hotbar did not mutate added");
 
         String cIInv = Mock17IInventory.class.getName().replace('.', '/');
-        SymbolTable sym17Set = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, Arrays.asList(
+        SymbolTable sym17Set = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, Arrays.asList(
             clsEntry("net/minecraft/inventory/Container", cCont),
             clsEntry("net/minecraft/item/ItemStack", cStk),
             clsEntry("net/minecraft/entity/player/EntityPlayer", cPl),
@@ -2916,7 +2919,7 @@ public final class VanillaJeiTransferBridgeTest {
         public Mock26InvStack getInventory() { return inv; }
     }
 
-    private static List<RawEntry> modernHotbarBaseEntries(
+    private static List<MvEntry> modernHotbarBaseEntries(
         boolean includeMaxStack,
         boolean includeGetItem,
         boolean useContainerGetItem,
@@ -2928,7 +2931,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cPl = iname(MockModPlayer.class);
         String cInv = iname(MockModInv.class);
         String cCont = iname(MockModContainer.class);
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         entries.add(clsEntry("net/minecraft/world/item/ItemStack", cStk));
         entries.add(clsEntry("net/minecraft/world/entity/Entity", cPl));
         entries.add(clsEntry("net/minecraft/world/entity/player/Player", cPl));
@@ -2963,7 +2966,7 @@ public final class VanillaJeiTransferBridgeTest {
         return entries;
     }
 
-    private static List<RawEntry> legacy17Entries(
+    private static List<MvEntry> legacy17Entries(
         boolean includeMaxStack,
         boolean includeUpdateHeld,
         boolean includeCursorField,
@@ -2976,7 +2979,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cPl = iname(Mock17Player.class);
         String cInv = iname(Mock17Inv.class);
         String cIInv = iname(Mock17IInventory.class);
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         entries.add(clsEntry("net/minecraft/inventory/Container", cCont));
         entries.add(clsEntry("net/minecraft/item/ItemStack", cStk));
         entries.add(clsEntry("net/minecraft/entity/player/EntityPlayer", cPl));
@@ -3041,7 +3044,7 @@ public final class VanillaJeiTransferBridgeTest {
             }
         };
         ReflectiveHandles hModFull = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1,
                 modernHotbarBaseEntries(true, true, false, true, true))), cl, lkp, diag);
         MockModPlayer mp = new MockModPlayer();
         mp.permLevel = 2;
@@ -3077,7 +3080,7 @@ public final class VanillaJeiTransferBridgeTest {
 
         // 2. Modern reflective: missing setChanged / getItem fail closed; throwing setChanged restores old slot.
         ReflectiveHandles hModNoChanged = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1,
                 modernHotbarBaseEntries(true, true, false, false, true))), cl, lkp, diag);
         checkEq(503, VanillaJeiTransferBridge.executeUtility(
             new ReflectiveUtilityOps(hModNoChanged, mp, mm, modRes, diag),
@@ -3086,7 +3089,7 @@ public final class VanillaJeiTransferBridgeTest {
         check(mp.inv.slots[0] == null, "modern missing setChanged leaves slot untouched");
 
         ReflectiveHandles hModNoGet = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1,
                 modernHotbarBaseEntries(true, false, false, true, true))), cl, lkp, diag);
         checkEq(503, VanillaJeiTransferBridge.executeUtility(
             new ReflectiveUtilityOps(hModNoGet, mp, mm, modRes, diag),
@@ -3096,7 +3099,7 @@ public final class VanillaJeiTransferBridgeTest {
 
         // Container.getItem fallback when Inventory.getItem is omitted succeeds.
         ReflectiveHandles hModContGet = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1,
                 modernHotbarBaseEntries(true, true, true, true, true))), cl, lkp, diag);
         checkEq(200, VanillaJeiTransferBridge.executeUtility(
             new ReflectiveUtilityOps(hModContGet, mp, mm, modRes, diag),
@@ -3135,7 +3138,7 @@ public final class VanillaJeiTransferBridgeTest {
 
         // 4. Modern reflective: missing, throwing, and non-positive getMaxStackSize fail closed for multi-item grants.
         ReflectiveHandles hModNoMax = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1,
                 modernHotbarBaseEntries(false, true, false, true, true))), cl, lkp, diag);
         MockModPlayer mpNoMax = new MockModPlayer();
         mpNoMax.permLevel = 2;
@@ -3227,7 +3230,7 @@ public final class VanillaJeiTransferBridgeTest {
             }
         };
         ReflectiveHandles h17Full = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10,
                 legacy17Entries(true, true, true, false, true, true))), cl, lkp, diag);
         Mock17Player lp = new Mock17Player();
         lp.opLevel = 2;
@@ -3253,7 +3256,7 @@ public final class VanillaJeiTransferBridgeTest {
         Mock17Stack prevCursor = new Mock17Stack("minecraft:dirt", 3, 64, 0, null);
         lp.inventory.cursor = prevCursor;
         ReflectiveHandles h17NoSync = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10,
                 legacy17Entries(true, false, true, false, true, true))), cl, lkp, diag);
         checkEq(503, VanillaJeiTransferBridge.executeUtility(
             new ReflectiveUtilityOps(h17NoSync, lp, lc, lRes, diag),
@@ -3269,7 +3272,7 @@ public final class VanillaJeiTransferBridgeTest {
             "1.7 cursor throwing updateHeldItem 503 (field)");
         check(lp.inventory.cursor == prevCursor, "1.7 cursor restored via itemStack field");
         ReflectiveHandles h17Getter = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10,
                 legacy17Entries(true, true, false, true, true, true))), cl, lkp, diag);
         checkEq(503, VanillaJeiTransferBridge.executeUtility(
             new ReflectiveUtilityOps(h17Getter, lp, lc, lRes, diag),
@@ -3291,7 +3294,7 @@ public final class VanillaJeiTransferBridgeTest {
 
         // 1.7.10 hotbar missing markDirty / getStackInSlot fail closed; throwing markDirty restores old slot.
         ReflectiveHandles h17NoDirty = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10,
                 legacy17Entries(true, true, true, false, true, false))), cl, lkp, diag);
         checkEq(503, VanillaJeiTransferBridge.executeUtility(
             new ReflectiveUtilityOps(h17NoDirty, lp, lc, lRes, diag),
@@ -3300,7 +3303,7 @@ public final class VanillaJeiTransferBridgeTest {
         check(lp.inventory.slots[0] == null, "1.7 missing markDirty leaves slot untouched");
 
         ReflectiveHandles h17NoGetSlot = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10,
                 legacy17Entries(true, true, true, false, false, true))), cl, lkp, diag);
         checkEq(503, VanillaJeiTransferBridge.executeUtility(
             new ReflectiveUtilityOps(h17NoGetSlot, lp, lc, lRes, diag),
@@ -3331,7 +3334,7 @@ public final class VanillaJeiTransferBridgeTest {
 
         // 1.7.10 missing / throwing / zero maxStack.
         ReflectiveHandles h17NoMax = ReflectiveHandles.bind(
-            SymbolTable.parse(buildMvmap(SymbolTable.MC_1_7_10,
+            SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_7_10,
                 legacy17Entries(false, true, true, false, true, true))), cl, lkp, diag);
         ReflectiveUtilityOps u17NoMax = new ReflectiveUtilityOps(h17NoMax, lp, lc, lRes, diag);
         checkEq(503, VanillaJeiTransferBridge.executeUtility(u17NoMax,
@@ -3367,7 +3370,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cPermSet = iname(Mock26PermSet.class);
         String cPerms = iname(Mock26Perms.class);
 
-        SymbolTable sym26 = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+        SymbolTable sym26 = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_26_1_2, Arrays.asList(
             clsEntry("net/minecraft/world/inventory/AbstractContainerMenu", cMenu),
             clsEntry("net/minecraft/world/item/ItemStack", cStk),
             clsEntry("net/minecraft/world/entity/player/Player", cPl26),
@@ -3463,7 +3466,7 @@ public final class VanillaJeiTransferBridgeTest {
         p26.perms = ps26;
 
         // Missing COMMANDS_GAMEMASTER fails closed.
-        SymbolTable sym26NoGm = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+        SymbolTable sym26NoGm = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_26_1_2, Arrays.asList(
             clsEntry("net/minecraft/world/entity/player/Player", cPl26),
             clsEntry("net/minecraft/server/level/ServerPlayer", cPl26),
             clsEntry("net/minecraft/server/permissions/Permission", cPerm),
@@ -3480,7 +3483,7 @@ public final class VanillaJeiTransferBridgeTest {
         // CommandSourceStack.permissions() fallback when Player.permissions() is absent.
         String cPlSrc = iname(Mock26CmdSourceOnlyPlayer.class);
         String cSrc = iname(Mock26CmdSource.class);
-        SymbolTable sym26Src = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+        SymbolTable sym26Src = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_26_1_2, Arrays.asList(
             clsEntry("net/minecraft/world/entity/player/Player", cPlSrc),
             clsEntry("net/minecraft/server/level/ServerPlayer", cPlSrc),
             clsEntry("net/minecraft/commands/CommandSourceStack", cSrc),
@@ -3510,7 +3513,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cInvInst = iname(Mock26InvStack.class);
         String cContInst = iname(Mock26ContainerStack.class);
         String cPlInst = iname(Mock26PlayerInst.class);
-        SymbolTable sym26Inst = SymbolTable.parse(buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
+        SymbolTable sym26Inst = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_26_1_2, Arrays.asList(
             clsEntry("net/minecraft/world/item/ItemStack", cStkInst),
             clsEntry("net/minecraft/world/item/ItemInstance", cInst),
             clsEntry("net/minecraft/world/entity/player/Inventory", cInvInst),
@@ -3795,89 +3798,16 @@ public final class VanillaJeiTransferBridgeTest {
         @Override public boolean feed() { return true; }
     }
 
-    private static final class RawEntry {
-        final String key;
-        final long hash;
-        final String obfName;
-        final String obfDesc;
-        final int flags;
-
-        RawEntry(String key, String obfName, String obfDesc, int flags) {
-            this.key = key;
-            this.hash = Xxh64.hash(key);
-            this.obfName = obfName;
-            this.obfDesc = obfDesc;
-            this.flags = flags;
-        }
+    private static MvEntry clsEntry(String canonical, String target) {
+        return new MvEntry("C\t" + canonical, target, "", SymbolTable.KIND_CLASS);
     }
 
-    private static RawEntry clsEntry(String canonical, String target) {
-        return new RawEntry("C\t" + canonical, target, "", SymbolTable.KIND_CLASS);
+    private static MvEntry fldEntry(String owner, String name, String target, String desc) {
+        return new MvEntry("F\t" + owner + "\t" + name, target, desc, SymbolTable.KIND_FIELD);
     }
 
-    private static RawEntry fldEntry(String owner, String name, String target, String desc) {
-        return new RawEntry("F\t" + owner + "\t" + name, target, desc, SymbolTable.KIND_FIELD);
-    }
-
-    private static RawEntry mthEntry(String owner, String name, String desc, String target, String targetDesc) {
-        return new RawEntry("M\t" + owner + "\t" + name + "\t" + desc, target, targetDesc, SymbolTable.KIND_METHOD);
-    }
-
-    private static byte[] buildMvmap(int mcCode, List<RawEntry> input) throws IOException {
-        List<RawEntry> list = new ArrayList<RawEntry>(input);
-        list.sort(new Comparator<RawEntry>() {
-            @Override
-            public int compare(RawEntry a, RawEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n], kl = new int[n], no = new int[n], nl = new int[n], doff = new int[n], dl = new int[n];
-        int cc = 0, fc = 0, mc = 0;
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size(); kl[i] = kb.length; pool.write(kb);
-            no[i] = pool.size(); nl[i] = nb.length; pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size(); dl[i] = db.length; pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) { cc++; }
-            else if (kind == SymbolTable.KIND_FIELD) { fc++; }
-            else { mc++; }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return out;
+    private static MvEntry mthEntry(String owner, String name, String desc, String target, String targetDesc) {
+        return new MvEntry("M\t" + owner + "\t" + name + "\t" + desc, target, targetDesc, SymbolTable.KIND_METHOD);
     }
 
     // -----------------------------------------------------------------------
@@ -4396,7 +4326,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cCodec = iname(FakeMappedCodec.class);
         String cBuf = iname(FakeMappedBuf.class);
 
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         entries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD, cPay));
         entries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE, cType));
         entries.add(clsEntry(MarrowPayloadFactory.MOJANG_STREAM_CODEC, cCodec));
@@ -4424,7 +4354,7 @@ public final class VanillaJeiTransferBridgeTest {
                 "([B)L" + MarrowPayloadFactory.MOJANG_FRIENDLY_BYTE_BUF + ";",
                 "wr", "([B)L" + cBuf + ";"));
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, entries));
         PayloadClasses symPc = MarrowPayloadFactory.definePayloadClasses(cl, sym);
         FakeTypeSym tok = new FakeTypeSym("marrow:mapped");
         FakeMappedCodec mCodec = (FakeMappedCodec) symPc.newCodec(tok);
@@ -4439,7 +4369,7 @@ public final class VanillaJeiTransferBridgeTest {
         String cCanonPay = iname(FakeCanonPayload.class);
         String cCanonType = iname(FakeTypeSymCanon.class);
         String cBridgeBuf = iname(FakeSubBridgeBuf.class);
-        List<RawEntry> minEntries = new ArrayList<RawEntry>();
+        List<MvEntry> minEntries = new ArrayList<MvEntry>();
         minEntries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD, cCanonPay));
         minEntries.add(clsEntry(MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE, cCanonType));
         minEntries.add(clsEntry(MarrowPayloadFactory.MOJANG_STREAM_CODEC, iname(FakeStreamCodec.class)));
@@ -4448,7 +4378,7 @@ public final class VanillaJeiTransferBridgeTest {
                 MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD, "type",
                 "()L" + MarrowPayloadFactory.MOJANG_CUSTOM_PACKET_PAYLOAD_TYPE + ";",
                 "kind", "()L" + cCanonType + ";"));
-        SymbolTable minSym = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, minEntries));
+        SymbolTable minSym = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, minEntries));
         PayloadClasses canonPc = MarrowPayloadFactory.definePayloadClasses(cl, minSym);
         FakeTypeSymCanon cTok = new FakeTypeSymCanon("marrow:bridge");
         FakeStreamCodec bCodec = (FakeStreamCodec) canonPc.newCodec(cTok);
@@ -4483,7 +4413,7 @@ public final class VanillaJeiTransferBridgeTest {
         check(Arrays.equals(sample, MarrowPayloadFactory.extractData(iDec)), "iface buf round-trip");
 
         // Missing required SymbolTable mapping fails loudly.
-        SymbolTable empty121 = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, new ArrayList<RawEntry>()));
+        SymbolTable empty121 = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, new ArrayList<MvEntry>()));
         boolean missingThrew = false;
         try {
             MarrowPayloadFactory.definePayloadClasses(cl, empty121);
@@ -4766,6 +4696,8 @@ public final class VanillaJeiTransferBridgeTest {
             "clean custom_data accepted");
         check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"neoforge:x\":1}}}", false) == null,
             "loader key inside custom_data rejected");
+        check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"list\":[{\"fabric:x\":1}]}}}", true) == null,
+            "fabric key inside the first element of a list rejected");
         check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"fabric:x\":1}}}", true) == null,
             "fabric key inside custom_data rejected");
         check(parseResultJson("{\"id\":\"minecraft:paper\",\"components\":{\"minecraft:custom_data\":{\"x\":null}}}", true) == null,
@@ -4957,7 +4889,8 @@ public final class VanillaJeiTransferBridgeTest {
         assertRejected("data/enderio/recipes/darksteel_upgrade.json", "{\"type\":\"enderio:dark_steel_upgrade\"}", HostAbi.MC_1_21_1, "dark_steel_upgrade");
 
         // Blocked output and ingredient namespaces + air.
-        String[] blockedIds = new String[] { "neoforge:ingot", "forge:ingot", "curios:ring", "fabric:gear", "minecraft:air", "air" };
+        String[] blockedIds = new String[] { "neoforge:ingot", "forge:ingot", "curios:ring", "fabric:gear", "minecraft:air", "air",
+            "Mekanism:ingot", "mek anism:ingot", "mekanism{:ingot", ":ingot", "mekanism:", "a:b:c" };
         for (int i = 0; i < blockedIds.length; i++) {
             String bid = blockedIds[i];
             assertHelperShapedRejected("{\"pattern\":[\"A\"],\"key\":{\"A\":{\"item\":\"minecraft:stick\"}},\"result\":{\"id\":\"" + bid + "\"}}", HostAbi.MC_1_21_1, "blocked result " + bid);
@@ -5197,7 +5130,7 @@ public final class VanillaJeiTransferBridgeTest {
             inv, inv, false, false, true, syms) == false,
             "InventoryMenu rejected when checkClientScreenForInventory && !vanillaScreenOpen");
         // Verify classify with explicit SymbolTable mapping.
-        SymbolTable mapped = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Arrays.asList(
+        SymbolTable mapped = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Arrays.asList(
             clsEntry("net/minecraft/world/inventory/CraftingMenu", CraftingMenu.class.getName().replace('.', '/')),
             clsEntry("net/minecraft/world/inventory/InventoryMenu", InventoryMenu.class.getName().replace('.', '/'))
         )));

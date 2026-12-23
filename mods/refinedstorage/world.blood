@@ -650,7 +650,7 @@ pub struct RsWorld {
     pub task_ids: Vec<u32>
     /// Accumulated `(key_bits, count)` batches dispatched to external processing machines.
     pub dispatched_items: Vec<(u64, i64)>
-    /// Safety overflow bag holding items that could not fit into full storage (zero silent loss).
+    /// Stock that fitted nowhere, kept until the `PortBus` step finds room for it (no silent loss).
     pub overflow_items: Vec<(u64, i64)>
     priv pending_reservations: Vec<PendingReservation>
     priv scratch_dispatch: Vec<(u64, i64)>
@@ -1372,7 +1372,8 @@ pub fn RsWorld.set_external_storage_priority(mut world: RsWorld, node_id: u32, p
     true
 }
 
-/// Updates an `ExternalStorage` node's `storage.ACCESS_*` mode on both node and `ExternalSource`.
+/// Updates an `ExternalStorage` node's `storage.ACCESS_*` mode. A `PortBus`-backed mount follows on the
+/// next bridge step, which also knows whether the node is on and what the neighbour allows.
 pub fn RsWorld.set_external_storage_access(mut world: RsWorld, node_id: u32, access_mode: u8) -> bool {
     if !storage.access_mode_is_valid(access_mode) {
         return false
@@ -1389,6 +1390,9 @@ pub fn RsWorld.set_external_storage_access(mut world: RsWorld, node_id: u32, acc
         return false
     }
     world.nodes.ext_access_mode[ei] = access_mode
+    if rsw_ext_is_portbus(world.nodes, ei) {
+        return true
+    }
     let sid: u32 = world.nodes.ext_source_id[ei]
     if find_ext_source_idx(world.storage, sid) is .Some(si) {
         world.storage.ext_sources[si].access_mode = access_mode
@@ -1924,10 +1928,17 @@ priv fn sync_external_record_into(
     ei: u64,
     inv: resource.Inventory,
 ) -> bool {
-    let nid: u32 = nodes.ext_node[ei]
-    if !RsNodePool.node_is_enabled(nodes, nid) {
-        return false
-    }
+    RsNodePool.node_is_enabled(nodes, nodes.ext_node[ei])
+        && reconcile_external_record(mut net, mut nodes, mut shortfalls, ei, inv)
+}
+
+priv fn reconcile_external_record(
+    mut net: storage.StorageNetwork,
+    mut nodes: RsNodePool,
+    mut shortfalls: Vec<(u64, i64)>,
+    ei: u64,
+    inv: resource.Inventory,
+) -> bool {
     let rev: u64 = inv.revision
     if nodes.ext_synced[ei] && nodes.ext_last_rev[ei] == rev {
         return false
@@ -2026,7 +2037,7 @@ priv fn force_sync_external_record(
         nodes.ext_snapshot_valid[ei] = false
     }
     let ignored: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
-    let _: bool = sync_external_record_into(mut net, mut nodes, mut ignored, ei, inv)
+    let _: bool = reconcile_external_record(mut net, mut nodes, mut ignored, ei, inv)
 }
 
 priv fn sync_external_for_inv(
@@ -2045,6 +2056,28 @@ priv fn sync_external_for_inv(
     }
 }
 
+// Without a backing inventory the mount belongs to the PortBus bridge, which alone opens it, closes it
+// and removes it. Everyone else may only change its settings.
+priv fn rsw_ext_is_portbus(nodes: RsNodePool, ei: u64) -> bool {
+    nodes.ext_inv_idx[ei] == RS_NO_PAYLOAD
+}
+
+// The empty mount of External Storage `ei` right after a load. A PortBus mount stays closed until the
+// bridge has seen the neighbour: with no capacity yet, a Void Upgrade would void everything offered.
+priv fn loaded_ext_source(nodes: RsNodePool, ei: u64) -> storage.ExternalSource {
+    let src: storage.ExternalSource = storage.ExternalSource.with_capacity(
+        nodes.ext_source_id[ei],
+        nodes.ext_priorities[ei],
+        nodes.ext_access_mode[ei],
+        0i64,
+        0u64,
+    )
+    if rsw_ext_is_portbus(nodes, ei) {
+        src.kind_mask = 0u8
+    }
+    src
+}
+
 priv fn find_ext_source_idx(net: storage.StorageNetwork, ext_id: u32) -> Option<u64> {
     let i: u64 = 0u64
     while i < net.ext_sources.len() {
@@ -2056,6 +2089,27 @@ priv fn find_ext_source_idx(net: storage.StorageNetwork, ext_id: u32) -> Option<
     .None
 }
 
+// True when the network took from the mirrored inventory, or stored in it, since the last snapshot.
+priv fn external_record_owes(net: storage.StorageNetwork, nodes: RsNodePool, ei: u64) -> bool {
+    if ei >= nodes.ext_snapshot_valid.len() || !nodes.ext_snapshot_valid[ei] {
+        return false
+    }
+    let .Some(si) = find_ext_source_idx(net, nodes.ext_source_id[ei]) else {
+        return false
+    }
+    let mirrored: i64 = 0i64
+    let i: u64 = 0u64
+    while i < nodes.ext_last_snapshot[ei].len() {
+        let (key_bits, amount): (u64, i64) = nodes.ext_last_snapshot[ei][i]
+        if resource.StorageLedger.get(net.ext_sources[si].ledger, resource.key_from_bits(key_bits)) != amount {
+            return true
+        }
+        mirrored = resource.sat_add_i64(mirrored, amount)
+        i += 1u64
+    }
+    resource.StorageLedger.total_amount(net.ext_sources[si].ledger) != mirrored
+}
+
 priv fn flush_external_record_into(
     mut net: storage.StorageNetwork,
     mut nodes: RsNodePool,
@@ -2065,12 +2119,15 @@ priv fn flush_external_record_into(
     ei: u64,
     mut inv: resource.Inventory,
 ) {
-    let nid: u32 = nodes.ext_node[ei]
-    if !RsNodePool.node_is_enabled(nodes, nid) || !nodes.ext_synced[ei] {
+    if !nodes.ext_synced[ei] {
+        return
+    }
+    // A switched off mount is not mirrored any more, but it still pays what it owes.
+    if !RsNodePool.node_is_enabled(nodes, nodes.ext_node[ei]) && !external_record_owes(net, nodes, ei) {
         return
     }
     if nodes.ext_last_rev[ei] != inv.revision {
-        let _: bool = sync_external_record_into(mut net, mut nodes, mut shortfalls, ei, inv)
+        let _: bool = reconcile_external_record(mut net, mut nodes, mut shortfalls, ei, inv)
     }
     let sid: u32 = nodes.ext_source_id[ei]
     let .Some(si) = find_ext_source_idx(net, sid) else {
@@ -2308,6 +2365,23 @@ priv fn rsw_mask_unavailable_externals(
         saved.push(net.ext_sources[i].access_mode)
         if !rsw_ext_source_is_available(nodes, net.ext_sources[i].ext_id, ext_inv_len) {
             net.ext_sources[i].access_mode = 0u8
+        }
+        i += 1u64
+    }
+    saved
+}
+
+// Closes only the mounts whose External Storage node is switched off. Mounts without an owning node
+// (the PortBus bridge adds one per fluid tank) stay as they are.
+priv fn rsw_mask_switched_off_externals(mut net: storage.StorageNetwork, nodes: RsNodePool) -> Vec<u8> {
+    let saved: Vec<u8> = Vec.with_capacity<u8>(net.ext_sources.len())
+    let i: u64 = 0u64
+    while i < net.ext_sources.len() {
+        saved.push(net.ext_sources[i].access_mode)
+        if rsw_ext_owner(nodes, net.ext_sources[i].ext_id) is .Some(owner) {
+            if !RsNodePool.node_is_enabled(nodes, owner) {
+                net.ext_sources[i].access_mode = 0u8
+            }
         }
         i += 1u64
     }
@@ -3061,6 +3135,7 @@ pub fn RsWorld.step_io_nodes(
                                 true,
                             )
                             if room > 0i64 {
+                                let saved_modes: Vec<u8> = rsw_mask_switched_off_externals(mut world.storage, world.nodes)
                                 let taken: i64 = storage.StorageNetwork.extract(
                                     mut world.storage,
                                     want_st.key,
@@ -3068,6 +3143,7 @@ pub fn RsWorld.step_io_nodes(
                                     true,
                                     false,
                                 )
+                                rsw_restore_external_modes(mut world.storage, saved_modes.view_of())
                                 if taken > 0i64 {
                                     let put: i64 = resource.Inventory.insert_at(
                                         mut world.nodes.iface_buffer[ifi],
@@ -6813,7 +6889,7 @@ priv fn decode_rs_world_state_budgeted(raw: [u8], mut budget: u32) -> RsWorld fa
             && sid != RS_NO_PAYLOAD
             && find_ext_source_idx(world.storage, sid).is_none()
         {
-            let esrc: storage.ExternalSource = storage.ExternalSource.with_capacity(sid, prio, mode, 0i64, 0u64)
+            let esrc: storage.ExternalSource = loaded_ext_source(world.nodes, i)
             let assigned: u32 = storage.StorageNetwork.mount_external_source(mut world.storage, move esrc)
             ensure_monotonic_mount_seq(
                 mut world.storage,
@@ -8408,13 +8484,7 @@ priv fn decode_rs_world_mtlv_budgeted(r_in: save.SaveReader, mut disk_budget: u3
             && sid != RS_NO_PAYLOAD
             && find_ext_source_idx(world.storage, sid).is_none()
         {
-            let esrc: storage.ExternalSource = storage.ExternalSource.with_capacity(
-                sid,
-                world.nodes.ext_priorities[ei],
-                world.nodes.ext_access_mode[ei],
-                0i64,
-                0u64,
-            )
+            let esrc: storage.ExternalSource = loaded_ext_source(world.nodes, ei)
             let assigned: u32 = storage.StorageNetwork.mount_external_source(mut world.storage, move esrc)
             let sidx: u64 = world.storage.ext_sources.len() - 1u64
             if ei < ext_voids.len() {

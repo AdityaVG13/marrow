@@ -1685,37 +1685,105 @@ priv fn fm_count_bucket_quads(sec: PaddedSection18, table: BlockModelTable) -> [
         return counts
     }
 
+    let row_opq: [u32; 324] = [0u32; 324]
+    let row_cube: [u32; 256] = [0u32; 256]
+    let row_cust: [u32; 256] = [0u32; 256]
+    fm_build_section_row_masks(sec, mut row_opq, mut row_cube, mut row_cust)
+
     let y: u64 = 0u64
     while y < 16u64 {
         let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let py_ri: u64 = (y + 1u64) * 18u64
+        let iz_base: u64 = y * 16u64
         let z: u64 = 0u64
         while z < 16u64 {
-            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
-            if !fm_row_has_non_air(sec, row) {
+            let cube_m: u32 = row_cube[iz_base + z]
+            if cube_m == 0u32 {
                 z += 1u64
                 continue
             }
-            let x: u64 = 0u64
-            while x < 16u64 {
+            let ri: u64 = py_ri + (z + 1u64)
+            let buried: u32 = fm_row_all6_opaque_mask16(row_opq, ri)
+            let active: u32 = cube_m & (0xFFFFu32 ^ buried)
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            while active != 0u32 {
+                let x: u64 = std.u64.trailing_zeros(active.to_u64())
+                active = active & (active - 1u32)
                 let cur: u64 = row + x
-                let sf: u8 = sec.flags[cur]
-                if (sf & VOXEL_FLAG_NON_AIR) == 0u8 || (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
-                    x += 1u64
-                    continue
-                }
-                let sid: u16 = sec.block_id[cur]
-                if sid == 0u16 {
-                    x += 1u64
-                    continue
-                }
-                fm_count_cube_voxel(sec, entries, cur, sid, sf, mut counts)
-                x += 1u64
+                fm_count_cube_voxel(sec, entries, cur, sec.block_id[cur], sec.flags[cur], mut counts)
             }
             z += 1u64
         }
         y += 1u64
     }
     counts
+}
+
+// Builds 18x18 padded opaque-neighbor row bitmasks (`row_opq[py * 18 + pz]`, bits `0..17`)
+// plus 16x16 interior non-air cube and custom-block row bitmasks (`bits 0..15`) in one pass
+// so 6-neighbor buried solid blocks and empty air spans skip in O(1) bitwise ops.
+@budget(max_heap_allocs: 0)
+priv fn fm_build_section_row_masks(
+    sec: PaddedSection18,
+    mut row_opq: [u32; 324],
+    mut row_cube: [u32; 256],
+    mut row_cust: [u32; 256],
+) {
+    let py: u64 = 0u64
+    while py < 18u64 {
+        let py_base: u64 = py * FM_STRIDE_Y
+        let ri_y: u64 = py * 18u64
+        let is_int_y: bool = py >= 1u64 && py <= 16u64
+        let iy_off: u64 = if is_int_y { (py - 1u64) * 16u64 } else { 0u64 }
+        let pz: u64 = 0u64
+        while pz < 18u64 {
+            let base: u64 = py_base + pz * FM_STRIDE_Z
+            let opq: u32 = 0u32
+            let cube: u32 = 0u32
+            let cust: u32 = 0u32
+            let is_int: bool = is_int_y && pz >= 1u64 && pz <= 16u64
+            let px: u64 = 0u64
+            while px < 18u64 {
+                let sf: u8 = sec.flags[base + px]
+                if (sf & VOXEL_FLAG_OPAQUE_FULL) != 0u8 {
+                    opq = opq | (1u32 << px.to_u32())
+                }
+                if is_int && px >= 1u64 && px <= 16u64 && (sf & VOXEL_FLAG_NON_AIR) != 0u8 {
+                    if sec.block_id[base + px] != 0u16 {
+                        let ibit: u32 = 1u32 << (px - 1u64).to_u32()
+                        if (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
+                            cust = cust | ibit
+                        } else {
+                            cube = cube | ibit
+                        }
+                    }
+                }
+                px += 1u64
+            }
+            row_opq[ri_y + pz] = opq
+            if is_int {
+                let ii: u64 = iy_off + (pz - 1u64)
+                row_cube[ii] = cube
+                row_cust[ii] = cust
+            }
+            pz += 1u64
+        }
+        py += 1u64
+    }
+}
+
+// Returns the 16-bit interior mask (`bits 0..15`) of voxels in row `ri = (y + 1) * 18 + (z + 1)`
+// whose all six 6-connected neighbors (`-X, +X, -Y, +Y, -Z, +Z`) carry `VOXEL_FLAG_OPAQUE_FULL`.
+@budget(max_heap_allocs: 0)
+priv fn fm_row_all6_opaque_mask16(row_opq: [u32; 324], ri: u64) -> u32 {
+    let c: u32 = row_opq[ri]
+    let all6_18: u32 = (c >> 1u32)
+        & (c << 1u32)
+        & row_opq[ri - 18u64]
+        & row_opq[ri + 18u64]
+        & row_opq[ri - 1u64]
+        & row_opq[ri + 1u64]
+    (all6_18 >> 1u32) & 0xFFFFu32
 }
 
 priv fn fm_emit_boundary_face(
@@ -1942,37 +2010,45 @@ pub fn mesh_section_fast_core_with_entities(
         return scratch.total_quads
     }
 
+    let row_opq: [u32; 324] = [0u32; 324]
+    let row_cube: [u32; 256] = [0u32; 256]
+    let row_cust: [u32; 256] = [0u32; 256]
+    fm_build_section_row_masks(sec, mut row_opq, mut row_cube, mut row_cust)
+
     let y: u64 = 0u64
     while y < 16u64 {
         let y_u32: u32 = y.to_u32()
         let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let py_ri: u64 = (y + 1u64) * 18u64
+        let iz_base: u64 = y * 16u64
         let z: u64 = 0u64
         while z < 16u64 {
-            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
-            if !fm_row_has_non_air(sec, row) {
+            let cube_m: u32 = row_cube[iz_base + z]
+            if cube_m == 0u32 {
                 z += 1u64
                 continue
             }
-            let z_u32: u32 = z.to_u32()
-            let x: u64 = 0u64
-            while x < 16u64 {
-                let cur: u64 = row + x
-                let sf: u8 = sec.flags[cur]
-                if (sf & VOXEL_FLAG_NON_AIR) == 0u8 || (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
-                    x += 1u64
-                    continue
+            let ri: u64 = py_ri + (z + 1u64)
+            let buried: u32 = cube_m & fm_row_all6_opaque_mask16(row_opq, ri)
+            if buried != 0u32 {
+                scratch.culled_faces += std.u64.popcount(buried.to_u64()).to_u32() * 6u32
+            }
+            let active: u32 = cube_m ^ buried
+            if active != 0u32 {
+                let z_u32: u32 = z.to_u32()
+                let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+                while active != 0u32 {
+                    let x: u64 = std.u64.trailing_zeros(active.to_u64())
+                    active = active & (active - 1u32)
+                    let cur: u64 = row + x
+                    let sid: u16 = sec.block_id[cur]
+                    let sf: u8 = sec.flags[cur]
+                    let eid: u16 = if emit_entities { fm_lookup_mc_entity(state_mc_entity, sid) } else { 0u16 }
+                    fm_emit_cube_voxel(
+                        sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32,
+                        chunk_id, emit_entities, eid, mut scratch,
+                    )
                 }
-                let sid: u16 = sec.block_id[cur]
-                if sid == 0u16 {
-                    x += 1u64
-                    continue
-                }
-                let eid: u16 = if emit_entities { fm_lookup_mc_entity(state_mc_entity, sid) } else { 0u16 }
-                fm_emit_cube_voxel(
-                    sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32,
-                    chunk_id, emit_entities, eid, mut scratch,
-                )
-                x += 1u64
             }
             z += 1u64
         }
@@ -2479,36 +2555,58 @@ pub fn mesh_section_fast_with_mmdl2_core_with_entities(
     let remaining_work: u64 = FAST_MAX_SECTION_CANDIDATE_QUADS
     let entries: [BlockAppearance] = table.entries.view_of()
 
+    let row_opq: [u32; 324] = [0u32; 324]
+    let row_cube: [u32; 256] = [0u32; 256]
+    let row_cust: [u32; 256] = [0u32; 256]
+    fm_build_section_row_masks(sec, mut row_opq, mut row_cube, mut row_cust)
+
     let y: u64 = 0u64
     while y < 16u64 {
         let y_u32: u32 = y.to_u32()
         let wy: i32 = fm_wrap_add_i32(origin_by, y.to_i32())
         let y_base: u64 = (y + 1u64) * FM_STRIDE_Y
+        let py_ri: u64 = (y + 1u64) * 18u64
+        let iz_base: u64 = y * 16u64
         let z: u64 = 0u64
         while z < 16u64 {
-            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
-            if !fm_row_has_non_air(sec, row) {
+            let cube_m: u32 = row_cube[iz_base + z]
+            let cust_m: u32 = row_cust[iz_base + z]
+            let all_m: u32 = cube_m | cust_m
+            if all_m == 0u32 {
                 z += 1u64
                 continue
+            }
+            let ri: u64 = py_ri + (z + 1u64)
+            let buried: u32 = cube_m & fm_row_all6_opaque_mask16(row_opq, ri)
+            if cust_m == 0u32 && buried != 0u32 {
+                let b_cnt: u64 = std.u64.popcount(buried.to_u64())
+                let b_work: u64 = b_cnt * FACE_COUNT.to_u64()
+                if remaining_work < b_work {
+                    scratch.clear()
+                    scratch.overflowed = true
+                    return 0u32
+                }
+                remaining_work -= b_work
+                scratch.culled_faces += b_cnt.to_u32() * 6u32
+                all_m = cube_m ^ buried
+                if all_m == 0u32 {
+                    z += 1u64
+                    continue
+                }
             }
             let z_u32: u32 = z.to_u32()
             let wz: i32 = fm_wrap_add_i32(origin_bz, z.to_i32())
             let z_col: u64 = z * 16u64
-            let x: u64 = 0u64
-            while x < 16u64 {
+            let row: u64 = y_base + (z + 1u64) * FM_STRIDE_Z + 1u64
+            while all_m != 0u32 {
+                let x: u64 = std.u64.trailing_zeros(all_m.to_u64())
+                let x_bit: u32 = 1u32 << x.to_u32()
+                all_m = all_m ^ x_bit
                 let cur: u64 = row + x
                 let sf: u8 = sec.flags[cur]
-                if (sf & VOXEL_FLAG_NON_AIR) == 0u8 {
-                    x += 1u64
-                    continue
-                }
                 let sid: u16 = sec.block_id[cur]
-                if sid == 0u16 {
-                    x += 1u64
-                    continue
-                }
-                let eid: u16 = if emit_entities { fm_lookup_mc_entity(state_mc_entity, sid) } else { 0u16 }
-                if (sf & VOXEL_FLAG_CUSTOM) != 0u8 {
+                if (cust_m & x_bit) != 0u32 {
+                    let eid: u16 = if emit_entities { fm_lookup_mc_entity(state_mc_entity, sid) } else { 0u16 }
                     let col: u64 = z_col + x
                     let biome: Mmdl2BiomeColor = Mmdl2BiomeColor {
                         grass_abgr8: blended_grass[col],
@@ -2535,17 +2633,21 @@ pub fn mesh_section_fast_with_mmdl2_core_with_entities(
                         return 0u32
                     }
                     remaining_work -= FACE_COUNT.to_u64()
-                    fm_emit_cube_voxel(
-                        sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32,
-                        chunk_id, emit_entities, eid, mut scratch,
-                    )
-                    if scratch.total_quads.to_u64() > FAST_MAX_VERTEX_QUADS {
-                        scratch.clear()
-                        scratch.overflowed = true
-                        return 0u32
+                    if (buried & x_bit) != 0u32 {
+                        scratch.culled_faces += 6u32
+                    } else {
+                        let eid: u16 = if emit_entities { fm_lookup_mc_entity(state_mc_entity, sid) } else { 0u16 }
+                        fm_emit_cube_voxel(
+                            sec, entries, cur, sid, sf, x.to_u32(), y_u32, z_u32,
+                            chunk_id, emit_entities, eid, mut scratch,
+                        )
+                        if scratch.total_quads.to_u64() > FAST_MAX_VERTEX_QUADS {
+                            scratch.clear()
+                            scratch.overflowed = true
+                            return 0u32
+                        }
                     }
                 }
-                x += 1u64
             }
             z += 1u64
         }

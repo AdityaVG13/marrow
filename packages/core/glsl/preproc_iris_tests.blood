@@ -140,6 +140,7 @@ test "seed_builtin_macros preserves caller overrides, versions, OS, and vendor t
 
     let other_env: Map<str, str> = Map.new<str, str>()
     let ocfg: BuiltinMacroConfig = BuiltinMacroConfig.defaults(10710u32, 120u32)
+    ocfg.gl_version = 120u32
     ocfg.os = .Other
     ocfg.vendor = .Apple
     seed_builtin_macros(mut other_env, ocfg)
@@ -890,5 +891,109 @@ test "preproc scans and rewrites options after closing and leading inline block 
         assert opts_after[i].enabled
     } else {
         assert false
+    }
+}
+
+test "option scan keeps the first declaration and skips macros that are not options" {
+    let src: str = "#define LVL 1 // [1 2]\n#define LVL 2 // [1 2]\n#define FN(x) 1 // [1 2]\n#define FN0(x)\n//#define OFF 1 // [1 2]\n#defined X\n"
+    let opts: Vec<ShaderOption> = scan_options(src)
+    assert opts.len() == 1u64
+    assert opts[0u64].name == "LVL" && opts[0u64].default_value == "1"
+}
+
+test "option overrides rewrite only their own declaration and keep every other byte" {
+    // (source, override, expected)
+    let cases: [(str, OptionOverride, str); 11] = [
+        ("#define A 1", OptionOverride.set("A", "2"), "#define A 2"),
+        ("#define A 1\n", OptionOverride.set("A", "2"), "#define A 2\n"),
+        ("#define A 1\n", OptionOverride.set("A", "2\n#define EVIL"), "#define A 2\n"),
+        ("#define A 1\n", OptionOverride.set("A", "2\r#define EVIL"), "#define A 2\n"),
+        ("const int A = 1; // [1 2]\n", OptionOverride.set("A", "2\r;"), "const int A = 2; // [1 2]\n"),
+        ("// #define A\n", OptionOverride.disable("A"), "// #define A\n"),
+        ("// #define A\n", OptionOverride.enable("A"), "#define A\n"),
+        ("  #define A\n", OptionOverride.enable("A"), "  #define A\n"),
+        ("#define A(x) 1\n", OptionOverride.set("A", "2"), "#define A(x) 1\n"),
+        ("#define AB 1\n", OptionOverride.set("A", "2"), "#define AB 1\n"),
+        ("const vec2 A = 1;\n", OptionOverride.set("A", "2"), "const vec2 A = 1;\n"),
+    ]
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let one: [OptionOverride; 1] = [OptionOverride.cloned(cases[i].1)]
+        std.test.assert_eq("source ${i}", apply_option_overrides(cases[i].0, one), cases[i].2.clone())
+        i += 1u64
+    }
+
+    let twice: [OptionOverride; 2] = [OptionOverride.set("A", "2"), OptionOverride.set("A", "3")]
+    assert apply_option_overrides("#define A 1\n", twice) == "#define A 3\n"
+}
+
+/// Applies `src` on top of the defaults.
+priv fn pi_consts(src: str) -> ConstDirectives {
+    let cd: ConstDirectives = ConstDirectives.defaults()
+    scan_const_directives(src, mut cd)
+    cd
+}
+
+test "const directives reject sizes a GPU cannot allocate and let the last valid one win" {
+    // Zero disables the shadow map but is no size for the noise texture.
+    assert pi_consts("const int shadowMapResolution = 0;").shadow_map_resolution == 0i32
+    assert pi_consts("const int shadowMapResolution = 32768;").shadow_map_resolution == 32768i32
+    assert pi_consts("const int noiseTextureResolution = 16384;").noise_texture_resolution == 16384i32
+    let ignored: [str; 6] = [
+        "const int shadowMapResolution = 32769;",
+        "const int shadowMapResolution = -1;",
+        "const int noiseTextureResolution = 16385;",
+        "const int noiseTextureResolution = 0;",
+        "nonconst int shadowMapResolution = 512;",
+        "const uint shadowMapResolution = 512;",
+    ]
+    let i: u64 = 0u64
+    while i < ignored.len() {
+        assert pi_consts(ignored[i]) == ConstDirectives.defaults()
+        i += 1u64
+    }
+
+    let on: str = "const bool shadowHardwareFiltering = true;\nconst bool generateShadowMipmap = true;\n"
+    assert pi_consts(on).shadow_hardware_filtering && pi_consts(on).generate_shadow_mipmap
+    let off_again: str = "${on}const bool shadowHardwareFiltering = false;\nconst bool generateShadowMipmap = false;\n"
+    assert pi_consts(off_again) == ConstDirectives.defaults()
+}
+
+test "buffer format names map to the OpenGL internal formats passed to glTexImage2D" {
+    // Values from the Khronos OpenGL registry (gl.xml).
+    let formats: [(str, u16); 66] = [
+        ("RGBA", 0x8058u16), ("RGB", 0x8051u16),
+        ("R8", 0x8229u16), ("RG8", 0x822Bu16), ("RGB8", 0x8051u16), ("RGBA8", 0x8058u16),
+        ("R16", 0x822Au16), ("RG16", 0x822Cu16), ("RGB16", 0x8054u16), ("RGBA16", 0x805Bu16),
+        ("R16F", 0x822Du16), ("RG16F", 0x822Fu16), ("RGB16F", 0x881Bu16), ("RGBA16F", 0x881Au16),
+        ("R32F", 0x822Eu16), ("RG32F", 0x8230u16), ("RGB32F", 0x8815u16), ("RGBA32F", 0x8814u16),
+        ("R8I", 0x8231u16), ("RG8I", 0x8237u16), ("RGB8I", 0x8D8Fu16), ("RGBA8I", 0x8D8Eu16),
+        ("R8UI", 0x8232u16), ("RG8UI", 0x8238u16), ("RGB8UI", 0x8D7Du16), ("RGBA8UI", 0x8D7Cu16),
+        ("R16I", 0x8233u16), ("RG16I", 0x8239u16), ("RGB16I", 0x8D89u16), ("RGBA16I", 0x8D88u16),
+        ("R16UI", 0x8234u16), ("RG16UI", 0x823Au16), ("RGB16UI", 0x8D77u16), ("RGBA16UI", 0x8D76u16),
+        ("R32I", 0x8235u16), ("RG32I", 0x823Bu16), ("RGB32I", 0x8D83u16), ("RGBA32I", 0x8D82u16),
+        ("R32UI", 0x8236u16), ("RG32UI", 0x823Cu16), ("RGB32UI", 0x8D71u16), ("RGBA32UI", 0x8D70u16),
+        ("R3_G3_B2", 0x2A10u16), ("RGB4", 0x804Fu16), ("RGB5", 0x8050u16), ("RGB10", 0x8052u16),
+        ("RGB12", 0x8053u16), ("RGBA2", 0x8055u16), ("RGBA4", 0x8056u16), ("RGB5_A1", 0x8057u16),
+        ("RGB10_A2", 0x8059u16), ("RGBA12", 0x805Au16), ("R11F_G11F_B10F", 0x8C3Au16), ("RGB9_E5", 0x8C3Du16),
+        ("RGB565", 0x8D62u16), ("SRGB8_ALPHA8", 0x8C43u16), ("RGB10_A2UI", 0x906Fu16), ("SRGB8", 0x8C41u16),
+        ("R8_SNORM", 0x8F94u16), ("RG8_SNORM", 0x8F95u16), ("RGB8_SNORM", 0x8F96u16), ("RGBA8_SNORM", 0x8F97u16),
+        ("R16_SNORM", 0x8F98u16), ("RG16_SNORM", 0x8F99u16), ("RGB16_SNORM", 0x8F9Au16), ("RGBA16_SNORM", 0x8F9Bu16),
+    ]
+    let i: u64 = 0u64
+    while i < formats.len() {
+        std.test.assert_eq(formats[i].0, parse_colortex_format(formats[i].0) ?? 0u16, formats[i].1)
+        i += 1u64
+    }
+    assert parse_colortex_format(" rgba16f ") == .Some(0x881Au16)
+    assert parse_colortex_format("RGBA17") is .None
+}
+
+test "a comment continued over several CRLF lines hides the include on its last line" {
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/main.fsh", "// one \\\r\ntwo \\\r\n#include \"missing.glsl\"\r\nvoid main() {}\r\n")
+    match resolve_includes(m, "shaders/main.fsh") {
+        .Ok(out) => assert out.source == "// one \\\ntwo \\\n#include \"missing.glsl\"\nvoid main() {}\n",
+        .Err(_) => assert false,
     }
 }

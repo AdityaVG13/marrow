@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.HostNetPayloadBridge.DecodedPayload;
 import com.marrow.hostcore.MarrowPayloadFactory.PayloadClasses;
@@ -102,6 +103,7 @@ public final class ProxyFactoryTest {
     private ProxyFactoryTest() {}
 
     public static void main(String[] args) throws Exception {
+        HostSuite.expectHostErrors("expected-test-failure", "expected-vme", "asLong boom", "FakeBrokenAabb17.a(");
         Verifier24 verifier = Verifier24.create();
         try {
             testCanonicalClassfilesAndVerification(verifier);
@@ -1642,7 +1644,7 @@ public final class ProxyFactoryTest {
         // 1.21.1: SymbolTable-mapped custom field & UseOnContext.getLevel (plus subclass shadowing base field).
         String customLvlInt = FakeSideLevel121Custom.class.getName().replace('.', '/');
         String customUocInt = FakeSideUseOnContext121Custom.class.getName().replace('.', '/');
-        SymbolTable custom121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable custom121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/level/Level", customLvlInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD),
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", customUocInt, "", SymbolTable.KIND_CLASS),
@@ -1687,7 +1689,7 @@ public final class ProxyFactoryTest {
         eq(7, hookHits[0], "1.7.10 server side increments hookHits twice");
 
         String customW17Int = FakeSideWorld17Custom.class.getName().replace('.', '/');
-        SymbolTable custom17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+        SymbolTable custom17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/World", customW17Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/world/World\tisRemote", "customRemote", "Z", SymbolTable.KIND_FIELD)
         )));
@@ -1734,7 +1736,7 @@ public final class ProxyFactoryTest {
         String stInt = internalName(FakeItemStack.class);
         String handInt = internalName(FakeInteractionHand.class);
 
-        SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable sym121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
@@ -1862,7 +1864,7 @@ public final class ProxyFactoryTest {
                 "50 repeated extractUseOnTarget calls perform 0 rebinds");
 
         FakeItemStack directStack = new FakeItemStack(0x3333L, 1);
-        SymbolTable sym121Alt = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable sym121Alt = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
@@ -1904,7 +1906,7 @@ public final class ProxyFactoryTest {
         eq(bindsAfterAlt, ProxyItemFactory.useOnBindCountForTest(), "switching between cached SymbolTables does not rebind");
 
         // 4. Vec3i.getX/Y/Z fallback and Player.isShiftKeyDown fallback.
-        SymbolTable symVec3i = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symVec3i = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/Vec3i", bp121Int, "", SymbolTable.KIND_CLASS),
@@ -1926,7 +1928,7 @@ public final class ProxyFactoryTest {
         check(v3t.sneaking, "Player.isShiftKeyDown fallback");
 
         // 5. Missing-symbol, null-return, throwing-asLong, wrong-return-type, and unrelated-class fail-closed checks.
-        SymbolTable symNoPos = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symNoPos = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedFace\t()Lnet/minecraft/core/Direction;",
@@ -1945,7 +1947,7 @@ public final class ProxyFactoryTest {
         }
         eq(bindsNoPos, ProxyItemFactory.useOnBindCountForTest(), "missing-symbol negative lookup is cached");
 
-        SymbolTable symPartialXyz = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symPartialXyz = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
@@ -1956,7 +1958,7 @@ public final class ProxyFactoryTest {
         check(!ProxyItemFactory.extractUseOnTarget(MC_1_21_1, symPartialXyz, warmCtx).hasHitPos,
                 "partial getX/getY without getZ fails closed");
 
-        SymbolTable symWrongRet = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symWrongRet = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("M\tnet/minecraft/world/item/context/UseOnContext\tgetClickedPos\t()Lnet/minecraft/core/BlockPos;",
@@ -1981,7 +1983,7 @@ public final class ProxyFactoryTest {
                 "unrelated class rejected against mapped UseOnContext");
 
         // Missing getOffhandItem must not leak getMainHandItem when hand is OFF_HAND.
-        SymbolTable symNoOff = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symNoOff = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/world/entity/LivingEntity", liv121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/world/entity/player/Player", pl121Int, "", SymbolTable.KIND_CLASS),
@@ -2000,7 +2002,7 @@ public final class ProxyFactoryTest {
         check(noOffT.itemStack == null, "missing getOffhandItem does not return main-hand stack");
 
         // Missing Direction.get3DDataValue fails closed to -1 (does not guess Enum.ordinal()).
-        SymbolTable symNoDir3d = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symNoDir3d = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
@@ -2049,7 +2051,7 @@ public final class ProxyFactoryTest {
 
         // 7. 1.7.10 direct coordinate overload (all 6 faces, invalid side, sneaking via SymbolTable).
         String ent17Int = internalName(FakeEntity17.class);
-        SymbolTable sym17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+        SymbolTable sym17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/entity/Entity", ent17Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("M\tnet/minecraft/entity/Entity\tisSneaking\t()Z", "crouching", "()Z", SymbolTable.KIND_METHOD)
         )));
@@ -2361,7 +2363,7 @@ public final class ProxyFactoryTest {
                     FakeSideLevel121Custom lvl = super.readLevel();
                     entered.countDown();
                     try {
-                        release.await(5L, TimeUnit.SECONDS);
+                        release.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                     } catch (InterruptedException ie) {
                         Thread.currentThread().interrupt();
                     }
@@ -2382,12 +2384,12 @@ public final class ProxyFactoryTest {
             }, "proxy-item-sym-clear-" + i);
             worker.start();
             try {
-                check(entered.await(5L, TimeUnit.SECONDS), "worker entered readLevel before symbol clear");
+                check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered readLevel before symbol clear");
                 ProxyItemFactory.setSymbols(MC_1_21_1, null);
             } finally {
                 release.countDown();
             }
-            worker.join(5000L);
+            worker.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!worker.isAlive(), "worker thread finished after symbol clear");
             check(err[0] == null, "worker threw no error after symbol clear");
             check(res[0] == FakeInteractionResult.PASS, "client useOn returns PASS when symbols cleared mid-dispatch");
@@ -2400,7 +2402,7 @@ public final class ProxyFactoryTest {
         // 2. Replacing symbols with an alternate table mapping isClientSide to a false field
         //    mid-dispatch still honors the captured snapshot and keeps both cache entries isolated.
         String dualLvlInt = internalName(FakeSideLevel121Dual.class);
-        SymbolTable symAltSide = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symAltSide = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/level/Level", dualLvlInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "altClient", "Z", SymbolTable.KIND_FIELD)
         )));
@@ -2422,7 +2424,7 @@ public final class ProxyFactoryTest {
                 FakeSideLevel121Custom lvl = super.readLevel();
                 swapEntered.countDown();
                 try {
-                    swapRelease.await(5L, TimeUnit.SECONDS);
+                    swapRelease.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
@@ -2443,12 +2445,12 @@ public final class ProxyFactoryTest {
         }, "proxy-item-sym-swap");
         swapWorker.start();
         try {
-            check(swapEntered.await(5L, TimeUnit.SECONDS), "worker entered readLevel before symbol swap");
+            check(swapEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered readLevel before symbol swap");
             ProxyItemFactory.setSymbols(MC_1_21_1, symAltSide);
         } finally {
             swapRelease.countDown();
         }
-        swapWorker.join(5000L);
+        swapWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(!swapWorker.isAlive(), "worker thread finished after symbol swap");
         check(swapErr[0] == null, "worker threw no error after symbol swap");
         check(swapRes[0] == FakeInteractionResult.PASS, "client useOn returns PASS when symbols swapped mid-dispatch");
@@ -2464,7 +2466,7 @@ public final class ProxyFactoryTest {
         //    so strict UseOnContextHandles skips it and dispatch uses resolveContextLevel.
         String customLvlInt = internalName(FakeSideLevel121Custom.class);
         String customUocInt = internalName(FakeSideUseOnContext121Custom.class);
-        SymbolTable symFallback = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symFallback = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/level/Level", customLvlInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD),
                 new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", customUocInt, "", SymbolTable.KIND_CLASS),
@@ -2481,7 +2483,7 @@ public final class ProxyFactoryTest {
                 FakeLevel lvl = super.fetchWorld();
                 fbEntered.countDown();
                 try {
-                    fbRelease.await(5L, TimeUnit.SECONDS);
+                    fbRelease.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
                 }
@@ -2502,12 +2504,12 @@ public final class ProxyFactoryTest {
         }, "proxy-item-sym-fallback");
         fbWorker.start();
         try {
-            check(fbEntered.await(5L, TimeUnit.SECONDS), "worker entered fetchWorld before symbol clear");
+            check(fbEntered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered fetchWorld before symbol clear");
             ProxyItemFactory.setSymbols(MC_1_21_1, null);
         } finally {
             fbRelease.countDown();
         }
-        fbWorker.join(5000L);
+        fbWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(!fbWorker.isAlive(), "fallback worker finished");
         check(fbErr[0] == null, "fallback worker threw no error");
         check(fbRes[0] == FakeInteractionResult.PASS, "fallback context path skips client callbacks after clear");
@@ -2655,7 +2657,7 @@ public final class ProxyFactoryTest {
             String lvl121Int = internalName(FakeSideLevel121Custom.class);
             String stInt = internalName(FakeItemStack.class);
             String handInt = internalName(FakeInteractionHand.class);
-            final SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            final SymbolTable sym121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/item/context/UseOnContext", uoc121Int, "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/core/BlockPos", bp121Int, "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/core/Direction", dir121Int, "", SymbolTable.KIND_CLASS),
@@ -2685,7 +2687,7 @@ public final class ProxyFactoryTest {
                             "offStack", "()L" + stInt + ";", SymbolTable.KIND_METHOD)
             )));
             final SymbolTable id26 = SymbolTable.identity(MC_26_1_2);
-            final SymbolTable sym17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+            final SymbolTable sym17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/entity/Entity", internalName(FakeEntity17.class), "", SymbolTable.KIND_CLASS),
                     new MvEntry("M\tnet/minecraft/entity/Entity\tisSneaking\t()Z", "crouching", "()Z", SymbolTable.KIND_METHOD)
             )));
@@ -3081,7 +3083,7 @@ public final class ProxyFactoryTest {
 
             // 8. Single-snapshot SymbolTable isolation during dispatchItemUse (clearing inside isClientSide).
             String lvlMethodInt = internalName(FakeSideLevel121Method.class);
-            SymbolTable sym121Method = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            SymbolTable sym121Method = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/Level", lvlMethodInt, "", SymbolTable.KIND_CLASS),
                     new MvEntry("M\tnet/minecraft/world/level/Level\tisClientSide\t()Z",
                             "queryClientSide", "()Z", SymbolTable.KIND_METHOD),
@@ -3123,7 +3125,7 @@ public final class ProxyFactoryTest {
     private static WeakReference<SymbolTable> installAndCheckEphemeralSideSymbols(FakeSideLevel121Gc level)
             throws IOException {
         String clsInt = internalName(FakeSideLevel121Gc.class);
-        SymbolTable ephemeral = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable ephemeral = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/level/Level", clsInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/world/level/Level\tisClientSide", "customClient", "Z", SymbolTable.KIND_FIELD)
         )));
@@ -3135,92 +3137,6 @@ public final class ProxyFactoryTest {
 
     private static String internalName(Class<?> cls) {
         return cls.getName().replace('.', '/');
-    }
-
-    private static final class MvEntry {
-        final long hash;
-        final String key;
-        final String obfName;
-        final String obfDesc;
-        final int flags;
-
-        MvEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.obfName = obfName;
-            this.obfDesc = obfDesc;
-            this.flags = flags;
-        }
-    }
-
-    private static byte[] buildTestMvmap(int mcCode, List<MvEntry> input) throws IOException {
-        List<MvEntry> list = new ArrayList<MvEntry>(input);
-        Collections.sort(list, new Comparator<MvEntry>() {
-            @Override
-            public int compare(MvEntry a, MvEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n];
-        int[] kl = new int[n];
-        int[] no = new int[n];
-        int[] nl = new int[n];
-        int[] doff = new int[n];
-        int[] dl = new int[n];
-        int cc = 0;
-        int fc = 0;
-        int mc = 0;
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size();
-            kl[i] = kb.length;
-            pool.write(kb);
-            no[i] = pool.size();
-            nl[i] = nb.length;
-            pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size();
-                dl[i] = db.length;
-                pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) cc++;
-            else if (kind == SymbolTable.KIND_FIELD) fc++;
-            else mc++;
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return out;
     }
 
     // -----------------------------------------------------------------------
@@ -3978,7 +3894,7 @@ public final class ProxyFactoryTest {
         String blkInt = FakeRenderBlock.class.getName().replace('.', '/');
         String rtInt = FakeRenderType121.class.getName().replace('.', '/');
         String ibrtSetInt = FakeIbrtSet121.class.getName().replace('.', '/');
-        SymbolTable symsSet121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symsSet121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/level/block/Block", blkInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/client/renderer/RenderType", rtInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrtSetInt, "", SymbolTable.KIND_CLASS),
@@ -4013,7 +3929,7 @@ public final class ProxyFactoryTest {
         // 1.21.1 via private static final TYPE_BY_BLOCK Map (matches vanilla 1.21.1 without setRenderLayer).
         FakeIbrtMap121.reset();
         String ibrtMapInt = FakeIbrtMap121.class.getName().replace('.', '/');
-        SymbolTable symsMap121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symsMap121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/client/renderer/RenderType", rtInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrtMapInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/client/renderer/ItemBlockRenderTypes\tTYPE_BY_BLOCK",
@@ -4039,7 +3955,7 @@ public final class ProxyFactoryTest {
 
         // Unmodifiable TYPE_BY_BLOCK map fails safely with WARN.
         String ibrtRoInt = FakeIbrtReadOnly121.class.getName().replace('.', '/');
-        SymbolTable symsRo121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable symsRo121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/client/renderer/RenderType", rtInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrtRoInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/client/renderer/ItemBlockRenderTypes\tTYPE_BY_BLOCK",
@@ -4057,7 +3973,7 @@ public final class ProxyFactoryTest {
         FakeIbrt26.reset();
         String cslInt = FakeChunkSectionLayer26.class.getName().replace('.', '/');
         String ibrt26Int = FakeIbrt26.class.getName().replace('.', '/');
-        SymbolTable syms26 = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+        SymbolTable syms26 = SymbolTable.parse(SyntheticMvmap.encode(MC_26_1_2, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/level/block/Block", blkInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/client/renderer/chunk/ChunkSectionLayer", cslInt, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/client/renderer/ItemBlockRenderTypes", ibrt26Int, "", SymbolTable.KIND_CLASS)
@@ -4088,7 +4004,7 @@ public final class ProxyFactoryTest {
         eq(0, ProxyBlockFactory.applyAllClientRenderLayers(Collections.<Integer, Object>emptyMap(), MC_1_21_1, symsSet121, cl, null),
                 "empty map returns 0");
         HostDiagRing unmappedDiag = new HostDiagRing();
-        SymbolTable empty121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Collections.<MvEntry>emptyList()));
+        SymbolTable empty121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Collections.<MvEntry>emptyList()));
         check(!ProxyBlockFactory.applyClientRenderLayer(tankBlk, 101, MC_1_21_1, empty121, cl, unmappedDiag),
                 "unmapped 1.21.1 SymbolTable returns false");
         check(unmappedDiag.size() == 1 && unmappedDiag.snapshot().get(0).severity() == HostDiagRing.Severity.INFO,
@@ -4536,7 +4452,7 @@ public final class ProxyFactoryTest {
         String bld121Int = DefBuilder121.class.getName().replace('.', '/');
         String prop121Int = DefProp121.class.getName().replace('.', '/');
         String axis121Int = DefAxis121.class.getName().replace('.', '/');
-        SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable sym121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/world/level/block/Block", blk121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/world/level/block/state/BlockState", st121Int, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\tnet/minecraft/world/level/block/state/StateDefinition$Builder", bld121Int, "", SymbolTable.KIND_CLASS),
@@ -4775,7 +4691,7 @@ public final class ProxyFactoryTest {
             String st121Int = DefState121.class.getName().replace('.', '/');
             String bld121Int = DefBuilder121.class.getName().replace('.', '/');
             String prop121Int = DefProp121.class.getName().replace('.', '/');
-            SymbolTable sym121 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            SymbolTable sym121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/Block", blk121Int, "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/world/level/block/state/BlockState", st121Int, "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/world/level/block/state/StateDefinition$Builder", bld121Int, "", SymbolTable.KIND_CLASS),
@@ -4908,7 +4824,7 @@ public final class ProxyFactoryTest {
                 .aload(0).invokespecial("java/lang/Object", "<init>", "()V").vreturn().finish();
         final byte[] rawMat = matCw.toByteArray();
 
-        SymbolTable synSym = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+        SymbolTable synSym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                 new MvEntry("C\t" + Mc21PatchPlan.MOJANG_LEVEL_RENDERER, lrName, "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\t" + Mc21PatchPlan.MOJANG_DELTA_TRACKER, "java/lang/Object", "", SymbolTable.KIND_CLASS),
                 new MvEntry("C\t" + Mc21PatchPlan.MOJANG_CAMERA, "java/lang/Object", "", SymbolTable.KIND_CLASS),
@@ -5061,7 +4977,7 @@ public final class ProxyFactoryTest {
         resetAll();
         try {
             // 26.1.2: SymbolTable maps synthetic classes while identity mode supplies Mojang field/method names.
-            SymbolTable sym26 = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+            SymbolTable sym26 = SymbolTable.parse(SyntheticMvmap.encode(MC_26_1_2, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
                             AxisBsp26.class.getName().replace('.', '/'), "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
@@ -5120,7 +5036,7 @@ public final class ProxyFactoryTest {
             String prop121 = DefProp121.class.getName().replace('.', '/');
             String dir121 = AxisDir121.class.getName().replace('.', '/');
             String axis121 = DefAxis121.class.getName().replace('.', '/');
-            SymbolTable sym121Full = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            SymbolTable sym121Full = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
                             bsp121, "", SymbolTable.KIND_CLASS),
                     new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
@@ -5156,7 +5072,7 @@ public final class ProxyFactoryTest {
                     "1.21.1 obfuscated STATE_AXIS SOUTH -> constZ");
 
             // 1.21.1: fallback to BlockPlaceContext.getClickedFace mapping when UseOnContext lacks the entry.
-            SymbolTable sym121Bpc = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            SymbolTable sym121Bpc = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
                             bsp121, "", SymbolTable.KIND_CLASS),
                     new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
@@ -5181,7 +5097,7 @@ public final class ProxyFactoryTest {
                     "1.21.1 BlockPlaceContext.getClickedFace mapping WEST -> constX");
 
             // 1.21.1: unmapped getClickedFace falls back cleanly to Direction$Axis.Y.
-            SymbolTable sym121NoFace = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            SymbolTable sym121NoFace = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
                             bsp121, "", SymbolTable.KIND_CLASS),
                     new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
@@ -5201,7 +5117,7 @@ public final class ProxyFactoryTest {
                     "1.21.1 unmapped getClickedFace falls back from constX to constY");
 
             // 1.21.1: unmapped Direction.getAxis falls back cleanly to Direction$Axis.Y.
-            SymbolTable sym121NoAxis = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            SymbolTable sym121NoAxis = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
                             bsp121, "", SymbolTable.KIND_CLASS),
                     new MvEntry("F\tnet/minecraft/world/level/block/state/properties/BlockStateProperties\tAXIS",
@@ -5224,7 +5140,7 @@ public final class ProxyFactoryTest {
                     "1.21.1 unmapped Direction.getAxis falls back from constZ to constY");
 
             // 1.21.1: missing BlockStateProperties.AXIS or null SymbolTable preserves default baseState (constY).
-            SymbolTable sym121NoProp = SymbolTable.parse(buildTestMvmap(MC_1_21_1, Arrays.asList(
+            SymbolTable sym121NoProp = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
                             bsp121, "", SymbolTable.KIND_CLASS)
             )));
@@ -5249,7 +5165,7 @@ public final class ProxyFactoryTest {
             String propCls = DefProp.class.getName().replace('.', '/');
             String dirCls = AxisDir26.class.getName().replace('.', '/');
             String bspCls = AxisBsp26.class.getName().replace('.', '/');
-            SymbolTable sym = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+            SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(MC_26_1_2, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/BlockStateProperties",
                             bspCls, "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/world/level/block/state/properties/Property",
@@ -7031,7 +6947,7 @@ public final class ProxyFactoryTest {
                 "<init>", "(L" + pay + ";)V", SymbolTable.KIND_METHOD));
         e.add(new MvEntry("M\t" + mSb + "\tpayload\t()L" + mPay + ";",
                 "payload", "()L" + pay + ";", SymbolTable.KIND_METHOD));
-        return SymbolTable.parse(buildTestMvmap(MC_26_1_2, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(MC_26_1_2, e));
     }
 
     private static boolean diagContains(HostDiagRing diag, String code) {
@@ -7049,9 +6965,9 @@ public final class ProxyFactoryTest {
         eq(130_800, HostNetPayloadBridge.MAX_PAYLOAD_BYTES, "MAX_PAYLOAD_BYTES matches MarrowPayloadFactory");
 
         List<MvEntry> full21 = buildNetEntries21(internalName(NetBuf21.class), true, true);
-        SymbolTable sym21 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, full21));
+        SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, full21));
         SymbolTable sym21Min = SymbolTable.parse(
-                buildTestMvmap(MC_1_21_1, buildNetEntries21(internalName(NetBuf21.class), false, false)));
+                SyntheticMvmap.encode(MC_1_21_1, buildNetEntries21(internalName(NetBuf21.class), false, false)));
         SymbolTable sym26 = buildNetSymbols26(true);
         SymbolTable sym26ToStr = buildNetSymbols26(false);
 
@@ -7094,7 +7010,7 @@ public final class ProxyFactoryTest {
                     }
                 }
                 HostDiagRing missDiag = new HostDiagRing();
-                SymbolTable partial = SymbolTable.parse(buildTestMvmap(MC_1_21_1, trimmed));
+                SymbolTable partial = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, trimmed));
                 check(HostNetPayloadBridge.bind(MC_1_21_1, partial, cl, missDiag) == null,
                         "bind fails closed when missing " + drop);
                 check(diagContains(missDiag, HostNetPayloadBridge.DIAG_BIND_MISSING),
@@ -7209,7 +7125,7 @@ public final class ProxyFactoryTest {
                 }
             }
             HostNetPayloadBridge b21Str = HostNetPayloadBridge.bind(
-                    MC_1_21_1, SymbolTable.parse(buildTestMvmap(MC_1_21_1, noIdGetters21)), cl, diag);
+                    MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, noIdGetters21)), cl, diag);
             check(b21Str != null, "1.21.1 bind succeeds without getNamespace/getPath");
             Object sb21StrPkt = b21Str.wrapServerboundPacket("mod_1.2-beta:path_0-9.x/y", sample);
             assertDecodedEquals(b21Str.unwrapPacket(sb21StrPkt), "mod_1.2-beta:path_0-9.x/y", sample, "1.21.1 toString");
@@ -7361,7 +7277,7 @@ public final class ProxyFactoryTest {
         String bufInternal = "com/marrow/test/DisposableNetBuf21";
         String listenerInternal = "com/marrow/test/DisposableNetListener21";
         NetDisposableLoader loader = new NetDisposableLoader(parent, bufInternal, listenerInternal);
-        SymbolTable sym = SymbolTable.parse(buildTestMvmap(MC_1_21_1, buildNetEntries21(bufInternal, false, false)));
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, buildNetEntries21(bufInternal, false, false)));
         HostNetPayloadBridge bridge = HostNetPayloadBridge.bind(MC_1_21_1, sym, loader, null);
         check(bridge != null, "disposable child bridge bound");
         check(bridge.isBoundToLoader(loader), "disposable child bridge matches loader");
@@ -7489,7 +7405,7 @@ public final class ProxyFactoryTest {
         VrcBlock17.REG.put(1, "minecraft:stone", stone17);
         String b17 = internalName(VrcBlock17.class);
         String r17 = internalName(VrcBlockReg17.class);
-        SymbolTable sym17 = SymbolTable.parse(buildTestMvmap(MC_1_7_10, Arrays.asList(
+        SymbolTable sym17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/block/Block", b17, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/block/Block\tblockRegistry", "REG", "L" + r17 + ";", SymbolTable.KIND_FIELD),
                 new MvEntry("C\tnet/minecraft/util/RegistryNamespaced", r17, "", SymbolTable.KIND_CLASS),
@@ -7535,7 +7451,7 @@ public final class ProxyFactoryTest {
                 new MvEntry("M\tnet/minecraft/core/IdMap\tgetId\t(Ljava/lang/Object;)I",
                         "rawId", "(Ljava/lang/Object;)I", SymbolTable.KIND_METHOD)
         );
-        SymbolTable sym21 = SymbolTable.parse(buildTestMvmap(MC_1_21_1, v21));
+        SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, v21));
         check(VanillaRegistryCatalog.hasBlock(MC_1_21_1, sym21, cl, "minecraft:stone", diag), "1.21.1 has stone");
         check(VanillaRegistryCatalog.findBlockByKey(MC_1_21_1, sym21, cl, "stone", diag) == VrcBuiltIn21.BLOCKS.stone,
                 "1.21.1 finds stone");
@@ -7557,7 +7473,7 @@ public final class ProxyFactoryTest {
                 v21NoContains.add(entry);
             }
         }
-        SymbolTable sym21NoContains = SymbolTable.parse(buildTestMvmap(MC_1_21_1, v21NoContains));
+        SymbolTable sym21NoContains = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, v21NoContains));
         check(!VanillaRegistryCatalog.hasBlock(MC_1_21_1, sym21NoContains, cl, "minecraft:stone", diag),
                 "1.21.1 without containsKey fails closed");
         check(VanillaRegistryCatalog.findBlockByKey(MC_1_21_1, sym21NoContains, cl, "minecraft:stone", diag) == null,
@@ -7567,7 +7483,7 @@ public final class ProxyFactoryTest {
         String id26 = internalName(NetId26.class);
         String bi26 = internalName(VrcBuiltIn26.class);
         String reg26 = internalName(VrcDefaultedReg26.class);
-        SymbolTable sym26 = SymbolTable.parse(buildTestMvmap(MC_26_1_2, Arrays.asList(
+        SymbolTable sym26 = SymbolTable.parse(SyntheticMvmap.encode(MC_26_1_2, Arrays.asList(
                 new MvEntry("C\tnet/minecraft/core/registries/BuiltInRegistries", bi26, "", SymbolTable.KIND_CLASS),
                 new MvEntry("F\tnet/minecraft/core/registries/BuiltInRegistries\tBLOCK", "BLOCK", "L" + reg26 + ";", SymbolTable.KIND_FIELD),
                 new MvEntry("C\tnet/minecraft/core/Registry", reg26, "", SymbolTable.KIND_CLASS),
@@ -8064,7 +7980,7 @@ public final class ProxyFactoryTest {
             CtabZeroTabs.SEARCH = tabSearch;
 
             String pfx = internalName(ProxyFactoryTest.class) + "$CtabZero";
-            SymbolTable syms = SymbolTable.parse(buildTestMvmap(mcVersion, Arrays.asList(
+            SymbolTable syms = SymbolTable.parse(SyntheticMvmap.encode(mcVersion, Arrays.asList(
                     new MvEntry("C\tnet/minecraft/core/registries/BuiltInRegistries", pfx + "BuiltIn", "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/core/Registry", pfx + "Registry", "", SymbolTable.KIND_CLASS),
                     new MvEntry("C\tnet/minecraft/resources/ResourceKey", pfx + "ResourceKey", "", SymbolTable.KIND_CLASS),
@@ -8315,7 +8231,7 @@ public final class ProxyFactoryTest {
                     if (Math.abs(b[3] - 0.25) < 1e-6 && oldBlock0Builds.incrementAndGet() == 1) {
                         enteredOldBuild.countDown();
                         try {
-                            if (!allowOldBuildFinish.await(10L, TimeUnit.SECONDS)) {
+                            if (!allowOldBuildFinish.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                                 throw new AssertionError("timed out waiting to finish old shape build");
                             }
                         } catch (InterruptedException e) {
@@ -8341,7 +8257,7 @@ public final class ProxyFactoryTest {
                 }
             }, "shape-cache-reload-test");
             worker.start();
-            check(enteredOldBuild.await(10L, TimeUnit.SECONDS), "worker entered old shape build");
+            check(enteredOldBuild.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "worker entered old shape build");
 
             // Reload reader and resolve block 1 so the current cache epoch advances before worker finishes.
             ProxyBlockFactory.setShapeReader(newReader);
@@ -8350,7 +8266,7 @@ public final class ProxyFactoryTest {
             approx(0.5, blk1.boxes[0][3], "block 1 resolves on new epoch");
 
             allowOldBuildFinish.countDown();
-            worker.join(10000L);
+            worker.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!worker.isAlive(), "worker exited cleanly");
             check(workerErr.get() == null, "worker threw no error: " + workerErr.get());
             check(workerResult.get() != null, "worker returned old shape");
@@ -8374,7 +8290,7 @@ public final class ProxyFactoryTest {
                     if (Math.abs(b[3] - 0.75) < 1e-6) {
                         enteredBuilder.countDown();
                         try {
-                            allowBuilder.await(10L, TimeUnit.SECONDS);
+                            allowBuilder.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                         } catch (InterruptedException e) {
                             Thread.currentThread().interrupt();
                         }
@@ -8393,14 +8309,14 @@ public final class ProxyFactoryTest {
                 }
             }, "shape-builder-reload-test");
             bWorker.start();
-            check(enteredBuilder.await(10L, TimeUnit.SECONDS), "builder worker paused");
+            check(enteredBuilder.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "builder worker paused");
             ProxyBlockFactory.setShapeBuilder(new ShapeBuilder() {
                 @Override public Object empty() { return "new-empty"; }
                 @Override public Object box(double[] b) { return "new-builder-shape"; }
                 @Override public Object union(Object a, Object b) { return a; }
             });
             allowBuilder.countDown();
-            bWorker.join(10000L);
+            bWorker.join(HostSuite.HANG_SECONDS * 1_000L);
             check(builderErr.get() == null, "builder worker threw no error: " + builderErr.get());
             eq("new-builder-shape",
                     String.valueOf(ProxyBlockFactory.resolveShape(null, 0, null, Msh2ShapeReader.COLLISION, MC_1_21_1)),
@@ -8691,7 +8607,7 @@ public final class ProxyFactoryTest {
                 if (assetHash == raceHash) {
                     enteredResolve.countDown();
                     try {
-                        allowResolve.await(10L, TimeUnit.SECONDS);
+                        allowResolve.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -8710,10 +8626,10 @@ public final class ProxyFactoryTest {
             }
         }, "sound-replace-race-test");
         rWorker.start();
-        check(enteredResolve.await(10L, TimeUnit.SECONDS), "resolver paused");
+        check(enteredResolve.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "resolver paused");
         disp.registerPcmAsset(raceHash, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, freshBytes));
         allowResolve.countDown();
-        rWorker.join(10000L);
+        rWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(resolveErr.get() == null, "resolver worker threw no error: " + resolveErr.get());
         int raceBuf = al.nextBufferId - 1;
         check(Arrays.equals(freshBytes, al.uploadedByBuffer.get(Integer.valueOf(raceBuf))),
@@ -9130,7 +9046,7 @@ public final class ProxyFactoryTest {
                 if (Arrays.equals("aaa".getBytes(StandardCharsets.UTF_8), encodedBytes)) {
                     enteredDecode.countDown();
                     try {
-                        releaseDecode.await(10L, TimeUnit.SECONDS);
+                        releaseDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
@@ -9149,10 +9065,10 @@ public final class ProxyFactoryTest {
             }
         }, "sound-rebind-race-test");
         rebindWorker.start();
-        check(enteredDecode.await(10L, TimeUnit.SECONDS), "rebind decoder paused");
+        check(enteredDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "rebind decoder paused");
         rebindDisp.registerSoundId(42L, "demo:sounds/missing.ogg");
         releaseDecode.countDown();
-        rebindWorker.join(10000L);
+        rebindWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(rebindErr.get() == null, "rebind worker threw no error: " + rebindErr.get());
         eqResult(SoundCommandQueue.DispatchResult.FAILED, rebindResult.get(),
                 "in-flight decode returns FAILED after rebinding to missing alias");
@@ -9179,7 +9095,7 @@ public final class ProxyFactoryTest {
                 nullDecodeCalls.incrementAndGet();
                 enteredNullDecode.countDown();
                 try {
-                    releaseNullDecode.await(10L, TimeUnit.SECONDS);
+                    releaseNullDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS);
                 } catch (InterruptedException e) {
                     Thread.currentThread().interrupt();
                 }
@@ -9196,10 +9112,10 @@ public final class ProxyFactoryTest {
             }
         }, "sound-null-decode-race-test");
         nullWorker.start();
-        check(enteredNullDecode.await(10L, TimeUnit.SECONDS), "null decoder paused");
+        check(enteredNullDecode.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "null decoder paused");
         nullDisp.registerPcmAsset(nullHashX, SoundCommandQueue.PcmAudio.ofPcm8(1, 8000, freshNullPcm));
         releaseNullDecode.countDown();
-        nullWorker.join(10000L);
+        nullWorker.join(HostSuite.HANG_SECONDS * 1_000L);
         check(nullRaceErr.get() == null, "null decode race worker threw no error: " + nullRaceErr.get());
         eqResult(SoundCommandQueue.DispatchResult.DISPATCHED, nullRaceResult.get(),
                 "stale null decode retries and plays newly registered PCM");

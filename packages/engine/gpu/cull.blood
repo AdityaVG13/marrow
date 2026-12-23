@@ -464,6 +464,14 @@ pub const SEC_FLAG_ALWAYS_VISIBLE: u8 = 1u8 << 3u8
 /// Combined mask of section flags that bypass cave-graph occlusion and keep all facing buckets.
 pub const SEC_FLAG_BYPASS_MASK: u8 = SEC_FLAG_HAS_BEACON | SEC_FLAG_HAS_TALL_ENTITY | SEC_FLAG_ALWAYS_VISIBLE
 
+/// Section flag: all `4,096` interior voxels in `[0..16]^3` are solid `VOXEL_FLAG_OPAQUE_FULL`
+/// cubes with zero holes, qualifying the section's `16x16x16` box as a conservative Hi-Z occluder.
+pub const SEC_FLAG_FULL_OPAQUE: u8 = 1u8 << 4u8
+
+priv const HIZ_TILES_W: u64 = 64u64
+priv const HIZ_TILES_H: u64 = 32u64
+priv const HIZ_TILES_LEN: u64 = 2048u64
+
 /// Number of interior translucent-sort sub-cells per section axis (`[0..3]^3`, `4` blocks wide each).
 pub const SUBCELL_COUNT_PER_AXIS: i32 = 4i32
 
@@ -1058,9 +1066,10 @@ pub fn CullStats.new() -> CullStats {
     }
 }
 
-/// Reusable zero-allocation 2-level Sodium-class visibility culler combining coarse `8x4x8`
-/// region frustum culling, monotonic 36-bit cave-graph BFS occlusion culling, beacon/tall-entity
-/// bypass, and 6-face normal-slab backface culling.
+/// Reusable zero-allocation visibility culler combining coarse `8x4x8` region frustum culling,
+/// Sodium-0.6 stateless octant-monotonic 36-bit cave-graph BFS with expanded-exit deduplication,
+/// L1-resident `64x32` conservative Software Hierarchical-Z (Hi-Z) horizon occlusion culling,
+/// orthographic shadow-pass fast culling, beacon/tall-entity bypass, and 6-face backface culling.
 pub struct CaveGraphCuller {
     /// Maximum section slots supported without heap allocation.
     pub max_sections: u64,
@@ -1074,18 +1083,22 @@ pub struct CaveGraphCuller {
     pub out_visible_face_masks: Vec<u8>,
     /// Number of valid entries in `out_visible_indices` and `out_visible_face_masks`.
     pub visible_count: u32,
+    /// Number of occupied sections rejected specifically by the `64x32` Software Hi-Z test.
+    pub hiz_culled_last: u32,
     /// Per-section frame stamp array (`O(1)` reset between frames).
     priv visit_stamp: Vec<u32>,
     /// Per-section BFS state bitflags (`QUEUED | POPPED | EMITTED | FRUSTUM_REJ`).
     priv node_state: Vec<u8>,
     /// Per-section accumulated 6-bit entry-face mask (bit `6` marks camera start node).
     priv node_entry_mask: Vec<u8>,
-    /// Per-section intersected 6-bit monotonic travel-direction mask.
-    priv node_dirs_mask: Vec<u8>,
+    /// Per-section 6-bit mask of outgoing exit faces already expanded during this frame.
+    priv node_expanded_exits: Vec<u8>,
     /// Linear BFS FIFO queue storing flat grid section indices.
     priv bfs_queue: Vec<u32>,
     /// Cached coarse frustum state (`FRUSTUM_*`) per region in the grid bounding box.
     priv region_state: Vec<u8>,
+    /// `64x32` conservative far-depth tile pyramid in `[0..1]` NDC space (`1.0` = far clear).
+    priv hiz_tiles: Vec<f32>,
 }
 
 /// Allocates a reusable `CaveGraphCuller` sized for up to `max_sections` sections and
@@ -1098,12 +1111,14 @@ pub fn CaveGraphCuller.with_capacity(max_sections: u64, max_regions: u64) -> Cav
         out_visible_indices: Vec.filled<u32>(max_sections, 0u32),
         out_visible_face_masks: Vec.filled<u8>(max_sections, 0u8),
         visible_count: 0u32,
+        hiz_culled_last: 0u32,
         visit_stamp: Vec.filled<u32>(max_sections, 0u32),
         node_state: Vec.filled<u8>(max_sections, 0u8),
         node_entry_mask: Vec.filled<u8>(max_sections, 0u8),
-        node_dirs_mask: Vec.filled<u8>(max_sections, 0u8),
+        node_expanded_exits: Vec.filled<u8>(max_sections, 0u8),
         bfs_queue: Vec.filled<u32>(max_sections, 0u32),
         region_state: Vec.filled<u8>(max_regions, FRUSTUM_OUTSIDE),
+        hiz_tiles: Vec.filled<f32>(HIZ_TILES_LEN, 1.0f32),
     }
 }
 
@@ -1155,12 +1170,36 @@ priv fn cull_region_lookup(
     }
 }
 
+// Sodium-0.6 stateless half-space coordinate-octant outgoing direction mask: once traversal enters
+// a positive or negative half-space relative to `(cam_sx, cam_sy, cam_sz)`, stepping backward
+// toward the camera along that axis is permanently forbidden (immune to path-merge relaxation).
+@budget(max_heap_allocs: 0)
+priv fn cull_octant_allowed_exits(
+    sx: i64,
+    sy: i64,
+    sz: i64,
+    cam_sx: i64,
+    cam_sy: i64,
+    cam_sz: i64,
+) -> u8 {
+    let allow: u8 = 0x3Fu8
+    if sy > cam_sy { allow = allow & (0x3Fu8 ^ NORMAL_BIT_NEG_Y) }
+    if sy < cam_sy { allow = allow & (0x3Fu8 ^ NORMAL_BIT_POS_Y) }
+    if sz > cam_sz { allow = allow & (0x3Fu8 ^ NORMAL_BIT_NEG_Z) }
+    if sz < cam_sz { allow = allow & (0x3Fu8 ^ NORMAL_BIT_POS_Z) }
+    if sx > cam_sx { allow = allow & (0x3Fu8 ^ NORMAL_BIT_NEG_X) }
+    if sx < cam_sx { allow = allow & (0x3Fu8 ^ NORMAL_BIT_POS_X) }
+    allow
+}
+
+@budget(max_heap_allocs: 0)
 priv fn cull_try_enqueue(
     mut c: CaveGraphCuller,
     stamp: u32,
     idx: u64,
     entry_bit: u8,
-    dirs_mask: u8,
+    vis_mask: u64,
+    octant_allow: u8,
     mut q_tail: u64,
     mut q_count: u64,
 ) {
@@ -1168,7 +1207,7 @@ priv fn cull_try_enqueue(
         c.visit_stamp[idx] = stamp
         c.node_state[idx] = CULL_NODE_QUEUED
         c.node_entry_mask[idx] = entry_bit
-        c.node_dirs_mask[idx] = dirs_mask
+        c.node_expanded_exits[idx] = 0u8
         if q_count < c.max_sections {
             let slot: u64 = q_tail
             c.bfs_queue[slot] = idx.to_u32()
@@ -1181,30 +1220,32 @@ priv fn cull_try_enqueue(
             return
         }
         let old_entry: u8 = c.node_entry_mask[idx]
-        let old_dirs: u8 = c.node_dirs_mask[idx]
-        if (old_entry & CULL_ENTRY_START_BIT) != 0u8 && old_dirs == 0u8 {
+        if (old_entry & CULL_ENTRY_START_BIT) != 0u8 {
             return
         }
         let new_entry: u8 = old_entry | entry_bit
-        let new_dirs: u8 = old_dirs & dirs_mask
-        if new_entry == old_entry && new_dirs == old_dirs {
+        if new_entry == old_entry {
             return
         }
         c.node_entry_mask[idx] = new_entry
-        c.node_dirs_mask[idx] = new_dirs
-        // Re-enqueue popped sections into the bounded circular queue when a new entry face
-        // or relaxed travel-direction mask arrives. Each section occupies at most one queue
-        // slot at a time and `CULL_NODE_EMITTED` prevents duplicate output emissions.
+        // Only re-enqueue a popped section when `new_entry` actually unlocks at least one
+        // octant-allowed exit face not yet expanded (open-air `CAVE_VIS_ALL` nodes never re-queue).
         if (st & CULL_NODE_QUEUED) == 0u8 && q_count < c.max_sections {
-            c.node_state[idx] = st | CULL_NODE_QUEUED
-            let slot: u64 = q_tail
-            c.bfs_queue[slot] = idx.to_u32()
-            q_tail = if slot + 1u64 == c.max_sections { 0u64 } else { slot + 1u64 }
-            q_count += 1u64
+            let unlocked: u8 = cave_vis_exit_mask_multi(vis_mask, new_entry)
+                & octant_allow
+                & (0x3Fu8 ^ c.node_expanded_exits[idx])
+            if unlocked != 0u8 {
+                c.node_state[idx] = st | CULL_NODE_QUEUED
+                let slot: u64 = q_tail
+                c.bfs_queue[slot] = idx.to_u32()
+                q_tail = if slot + 1u64 == c.max_sections { 0u64 } else { slot + 1u64 }
+                q_count += 1u64
+            }
         }
     }
 }
 
+@budget(max_heap_allocs: 0)
 priv fn cull_emit_section(
     mut c: CaveGraphCuller,
     stamp: u32,
@@ -1216,7 +1257,7 @@ priv fn cull_emit_section(
         c.visit_stamp[idx] = stamp
         c.node_state[idx] = 0u8
         c.node_entry_mask[idx] = 0u8
-        c.node_dirs_mask[idx] = 0u8
+        c.node_expanded_exits[idx] = 0u8
     }
     if (c.node_state[idx] & CULL_NODE_EMITTED) != 0u8 {
         return
@@ -1233,15 +1274,216 @@ priv fn cull_emit_section(
     stats.faces_backface_culled += 6u32 - cull_popcount_u8_low6(face_mask)
 }
 
-/// Runs the full 2-level coarse-region frustum + monotonic 36-bit cave-graph BFS +
+@budget(max_heap_allocs: 0)
+priv fn hiz_project_box8(
+    vp: math.M4,
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    mut out_sx: [f32; 8],
+    mut out_sy: [f32; 8],
+    mut out_sz: [f32; 8],
+) -> bool {
+    let x1: f32 = x0 + 16.0f32
+    let y1: f32 = y0 + 16.0f32
+    let z1: f32 = z0 + 16.0f32
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let px: f32 = if (i & 1u64) != 0u64 { x1 } else { x0 }
+        let py: f32 = if (i & 2u64) != 0u64 { y1 } else { y0 }
+        let pz: f32 = if (i & 4u64) != 0u64 { z1 } else { z0 }
+        let clip: math.V4 = math.m4_mul_v4(vp, math.v4(px, py, pz, 1.0f32))
+        if !std.f32.is_finite(clip.w) || clip.w <= 0.12f32 {
+            return false
+        }
+        let inv_w: f32 = 1.0f32 / clip.w
+        let nx: f32 = clip.x * inv_w * 0.5f32 + 0.5f32
+        let ny: f32 = clip.y * inv_w * 0.5f32 + 0.5f32
+        let nz: f32 = clip.z * inv_w * 0.5f32 + 0.5f32
+        if !std.f32.is_finite(nx) || !std.f32.is_finite(ny) || !std.f32.is_finite(nz) {
+            return false
+        }
+        out_sx[i] = nx * 64.0f32
+        out_sy[i] = ny * 32.0f32
+        out_sz[i] = nz
+        i += 1u64
+    }
+    true
+}
+
+// Returns `true` ONLY when every on-screen tile overlapping the projected 8-corner AABB already
+// holds a conservative opaque occluder depth strictly closer than `z_near - 2.5e-4`.
+@budget(max_heap_allocs: 0)
+priv fn hiz_is_aabb_occluded(
+    tiles: [f32],
+    sx8: [f32; 8],
+    sy8: [f32; 8],
+    sz8: [f32; 8],
+) -> bool {
+    let min_x: f32 = sx8[0u64]
+    let max_x: f32 = sx8[0u64]
+    let min_y: f32 = sy8[0u64]
+    let max_y: f32 = sy8[0u64]
+    let z_near: f32 = sz8[0u64]
+    let i: u64 = 1u64
+    while i < 8u64 {
+        min_x = cull_min_f32(min_x, sx8[i])
+        max_x = cull_max_f32(max_x, sx8[i])
+        min_y = cull_min_f32(min_y, sy8[i])
+        max_y = cull_max_f32(max_y, sy8[i])
+        z_near = cull_min_f32(z_near, sz8[i])
+        i += 1u64
+    }
+    if z_near <= 0.0f32 || z_near > 1.0f32 {
+        return false
+    }
+    if max_x <= 0.0f32 || min_x >= 64.0f32 || max_y <= 0.0f32 || min_y >= 32.0f32 {
+        return false
+    }
+    let tx0: u64 = std.f32.floor(cull_max_f32(min_x, 0.0f32)).to_i32().to_u64()
+    let tx1: u64 = std.f32.floor(cull_min_f32(max_x, 63.999f32)).to_i32().to_u64()
+    let ty0: u64 = std.f32.floor(cull_max_f32(min_y, 0.0f32)).to_i32().to_u64()
+    let ty1: u64 = std.f32.floor(cull_min_f32(max_y, 31.999f32)).to_i32().to_u64()
+    if tx0 > tx1 || ty0 > ty1 || tx1 >= HIZ_TILES_W || ty1 >= HIZ_TILES_H {
+        return false
+    }
+    let thresh: f32 = z_near - 2.5e-4f32
+    let ty: u64 = ty0
+    while ty <= ty1 {
+        let row: u64 = ty * HIZ_TILES_W
+        let tx: u64 = tx0
+        while tx <= tx1 {
+            if tiles[row + tx] >= thresh {
+                return false
+            }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+    true
+}
+
+// Conservatively rasterizes one projected convex quad `(i0, i1, i2, i3)` into `tiles`, updating
+// ONLY tiles whose entire `[tx..tx+1] x [ty..ty+1]` footprint lies inside all 4 quad half-planes.
+@budget(max_heap_allocs: 0)
+priv fn hiz_rasterize_convex_quad(
+    mut tiles: [f32],
+    sx8: [f32; 8],
+    sy8: [f32; 8],
+    sz8: [f32; 8],
+    i0: u64,
+    i1: u64,
+    i2: u64,
+    i3: u64,
+) {
+    let qx: [f32; 4] = [sx8[i0], sx8[i1], sx8[i2], sx8[i3]]
+    let qy: [f32; 4] = [sy8[i0], sy8[i1], sy8[i2], sy8[i3]]
+    let z_far: f32 = cull_max_f32(cull_max_f32(sz8[i0], sz8[i1]), cull_max_f32(sz8[i2], sz8[i3]))
+    if z_far <= 0.0f32 || z_far >= 1.0f32 {
+        return
+    }
+    let area2: f32 = (qx[1u64] - qx[0u64]) * (qy[2u64] - qy[0u64]) - (qy[1u64] - qy[0u64]) * (qx[2u64] - qx[0u64])
+    if std.f32.abs(area2) < 0.5f32 {
+        return
+    }
+    let sgn: f32 = if area2 > 0.0f32 { 1.0f32 } else { -1.0f32 }
+
+    // Winding-independent inward half-plane normals: `nx_k * P.x + ny_k * P.y >= c_k`.
+    let nx: [f32; 4] = [0.0f32; 4]
+    let ny: [f32; 4] = [0.0f32; 4]
+    let co: [f32; 4] = [0.0f32; 4]
+    let k: u64 = 0u64
+    while k < 4u64 {
+        let kn: u64 = (k + 1u64) & 3u64
+        let ex: f32 = qx[kn] - qx[k]
+        let ey: f32 = qy[kn] - qy[k]
+        nx[k] = -sgn * ey
+        ny[k] = sgn * ex
+        co[k] = nx[k] * qx[k] + ny[k] * qy[k]
+        k += 1u64
+    }
+
+    let min_x: f32 = cull_min_f32(cull_min_f32(qx[0u64], qx[1u64]), cull_min_f32(qx[2u64], qx[3u64]))
+    let max_x: f32 = cull_max_f32(cull_max_f32(qx[0u64], qx[1u64]), cull_max_f32(qx[2u64], qx[3u64]))
+    let min_y: f32 = cull_min_f32(cull_min_f32(qy[0u64], qy[1u64]), cull_min_f32(qy[2u64], qy[3u64]))
+    let max_y: f32 = cull_max_f32(cull_max_f32(qy[0u64], qy[1u64]), cull_max_f32(qy[2u64], qy[3u64]))
+    if max_x <= 1.0f32 || min_x >= 63.0f32 || max_y <= 1.0f32 || min_y >= 31.0f32 {
+        return
+    }
+    let tx0: u64 = std.f32.ceil(cull_max_f32(min_x, 0.0f32)).to_i32().to_u64()
+    let tx1_excl: i32 = std.f32.floor(cull_min_f32(max_x, 64.0f32)).to_i32()
+    let ty0: u64 = std.f32.ceil(cull_max_f32(min_y, 0.0f32)).to_i32().to_u64()
+    let ty1_excl: i32 = std.f32.floor(cull_min_f32(max_y, 32.0f32)).to_i32()
+    if tx1_excl <= 0i32 || ty1_excl <= 0i32 {
+        return
+    }
+    let tx1: u64 = (tx1_excl - 1i32).to_u64()
+    let ty1: u64 = (ty1_excl - 1i32).to_u64()
+    if tx0 > tx1 || ty0 > ty1 || tx1 >= HIZ_TILES_W || ty1 >= HIZ_TILES_H {
+        return
+    }
+
+    let ty: u64 = ty0
+    while ty <= ty1 {
+        let fy0: f32 = ty.to_f32()
+        let fy1: f32 = fy0 + 1.0f32
+        let row: u64 = ty * HIZ_TILES_W
+        let tx: u64 = tx0
+        while tx <= tx1 {
+            if tiles[row + tx] > z_far {
+                let fx0: f32 = tx.to_f32()
+                let fx1: f32 = fx0 + 1.0f32
+                let inside: bool = true
+                let e: u64 = 0u64
+                while e < 4u64 {
+                    let wx: f32 = if nx[e] >= 0.0f32 { fx0 } else { fx1 }
+                    let wy: f32 = if ny[e] >= 0.0f32 { fy0 } else { fy1 }
+                    if nx[e] * wx + ny[e] * wy < co[e] {
+                        inside = false
+                        break
+                    }
+                    e += 1u64
+                }
+                if inside {
+                    tiles[row + tx] = z_far
+                }
+            }
+            tx += 1u64
+        }
+        ty += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn hiz_rasterize_solid_box(
+    mut tiles: [f32],
+    x0: f32,
+    y0: f32,
+    z0: f32,
+    sx8: [f32; 8],
+    sy8: [f32; 8],
+    sz8: [f32; 8],
+) {
+    if x0 > 0.0f32 {
+        hiz_rasterize_convex_quad(mut tiles, sx8, sy8, sz8, 0u64, 4u64, 6u64, 2u64)
+    } else if x0 + 16.0f32 < 0.0f32 {
+        hiz_rasterize_convex_quad(mut tiles, sx8, sy8, sz8, 1u64, 3u64, 7u64, 5u64)
+    }
+    if y0 > 0.0f32 {
+        hiz_rasterize_convex_quad(mut tiles, sx8, sy8, sz8, 0u64, 1u64, 5u64, 4u64)
+    } else if y0 + 16.0f32 < 0.0f32 {
+        hiz_rasterize_convex_quad(mut tiles, sx8, sy8, sz8, 2u64, 6u64, 7u64, 3u64)
+    }
+    if z0 > 0.0f32 {
+        hiz_rasterize_convex_quad(mut tiles, sx8, sy8, sz8, 0u64, 2u64, 3u64, 1u64)
+    } else if z0 + 16.0f32 < 0.0f32 {
+        hiz_rasterize_convex_quad(mut tiles, sx8, sy8, sz8, 4u64, 5u64, 7u64, 6u64)
+    }
+}
+
+/// Runs the full 2-level coarse-region frustum + Sodium-0.6 octant-monotonic 36-bit cave-graph BFS +
 /// beacon/tall-entity bypass + 6-face normal backface cull over `grid` anchored at `f64`
-/// camera position `(cam_x, cam_y, cam_z)`.
-///
-/// Writes surviving section grid indices into `c.out_visible_indices[0..c.visible_count]` and
-/// their 7-bit visible normal masks into `c.out_visible_face_masks[0..c.visible_count]`.
-/// `vis_masks` holds one 36-bit symmetric mask per section; `section_flags` holds `SEC_FLAG_*`;
-/// `bypass_indices` lists section indices carrying `SEC_FLAG_BYPASS_MASK`.
-/// Performs strictly zero heap allocations.
+/// camera position `(cam_x, cam_y, cam_z)` (without Software Hi-Z or shadow-pass override).
 @budget(max_heap_allocs: 0)
 pub fn CaveGraphCuller.cull(
     mut c: CaveGraphCuller,
@@ -1254,8 +1496,42 @@ pub fn CaveGraphCuller.cull(
     cam_y: f64,
     cam_z: f64,
 ) -> CullStats {
+    CaveGraphCuller.cull_with_hiz(
+        mut c,
+        grid,
+        vis_masks,
+        section_flags,
+        bypass_indices,
+        frustum,
+        cam_x,
+        cam_y,
+        cam_z,
+        .None,
+        false,
+    )
+}
+
+/// Extended zero-allocation visibility culler supporting conservative `64x32` Software Hi-Z
+/// occlusion culling (when `vp_opt` supplies camera-relative `proj * mv`) and orthographic
+/// directional shadow-map culling (`ortho_shadow == true`, skipping player-eye CaveGraph BFS and
+/// retaining `NORMAL_ALL_MASK` so sun-facing back slopes behind the camera cast full shadows).
+@budget(max_heap_allocs: 0)
+pub fn CaveGraphCuller.cull_with_hiz(
+    mut c: CaveGraphCuller,
+    grid: CullGridBounds,
+    vis_masks: [u64],
+    section_flags: [u8],
+    bypass_indices: [u32],
+    frustum: math.Frustum,
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    vp_opt: Option<math.M4>,
+    ortho_shadow: bool,
+) -> CullStats {
     let stats: CullStats = CullStats.new()
     c.visible_count = 0u32
+    c.hiz_culled_last = 0u32
     let total: u64 = CullGridBounds.section_count(grid)
     if total == 0u64
         || total > c.max_sections
@@ -1314,7 +1590,19 @@ pub fn CaveGraphCuller.cull(
         }
     }
 
-    // Seed BFS from camera section (or camera-facing grid boundary faces if camera is outside).
+    let use_hiz: bool = !ortho_shadow && vp_opt.is_some() && c.hiz_tiles.len() >= HIZ_TILES_LEN
+    let hiz_vp: math.M4 = match vp_opt {
+        .Some(m) => m,
+        .None => math.m4_identity(),
+    }
+    if use_hiz {
+        let ti: u64 = 0u64
+        while ti < HIZ_TILES_LEN {
+            c.hiz_tiles[ti] = 1.0f32
+            ti += 1u64
+        }
+    }
+
     let cam_sx: i64 = cull_floor_div_i64(std.num.clamp<f64>(std.f64.floor(cam_x), -1.0e15f64, 1.0e15f64).to_i64(), 16i64)
     let cam_sy: i64 = cull_floor_div_i64(std.num.clamp<f64>(std.f64.floor(cam_y), -1.0e15f64, 1.0e15f64).to_i64(), 16i64)
     let cam_sz: i64 = cull_floor_div_i64(std.num.clamp<f64>(std.f64.floor(cam_z), -1.0e15f64, 1.0e15f64).to_i64(), 16i64)
@@ -1326,14 +1614,91 @@ pub fn CaveGraphCuller.cull(
     let q_tail: u64 = 0u64
     let q_count: u64 = 0u64
 
-    if rel_cx >= 0i64 && rel_cx < dx.to_i64()
+    if ortho_shadow {
+        // Orthographic directional shadow-pass seeding:
+        // 1. Seed the player's camera section (when inside `grid` and `frustum`) so underground caves
+        //    remain shadowed if the player walks underground.
+        // 2. Scan each `(lx, lz)` column top-down from open sky (`dy - 1`) until sealed by solid
+        //    `SEC_FLAG_FULL_OPAQUE` ground crust (`1` layer in interior columns, `2` layers on
+        //    perimeter border columns), seeding the topmost in-frustum sky/surface cells.
+        //    The 36-bit `vis_masks` BFS then floods under cliff overhangs, forest canopies, and open
+        //    cave mouths while pruning 100% of sealed underground caves (`y = -64..+48`).
+        if rel_cx >= 0i64 && rel_cx < dx.to_i64()
+            && rel_cy >= 0i64 && rel_cy < dy.to_i64()
+            && rel_cz >= 0i64 && rel_cz < dz.to_i64()
+        {
+            let c_idx: u64 = (rel_cy.to_u64() * dz + rel_cz.to_u64()) * dx + rel_cx.to_u64()
+            let csx: i32 = cam_sx.to_i32()
+            let csy: i32 = cam_sy.to_i32()
+            let csz: i32 = cam_sz.to_i32()
+            let crcls: u8 = cull_region_lookup(
+                c, use_cache, reg_ox, reg_oy, reg_oz, reg_dx, reg_dz,
+                frustum, csx, csy, csz, cam_x, cam_y, cam_z,
+            )
+            if crcls == FRUSTUM_INSIDE
+                || (crcls == FRUSTUM_INTERSECT
+                    && section_in_frustum_eps(frustum, csx, csy, csz, cam_x, cam_y, cam_z, CULL_FRUSTUM_EPS))
+            {
+                cull_try_enqueue(mut c, stamp, c_idx, CULL_ENTRY_START_BIT, vis_masks[c_idx], 0x3Fu8, mut q_tail, mut q_count)
+            }
+        }
+
+        let lz_s: u64 = 0u64
+        while lz_s < dz {
+            let lx_s: u64 = 0u64
+            while lx_s < dx {
+                let is_border: bool = lx_s == 0u64 || lx_s + 1u64 == dx || lz_s == 0u64 || lz_s + 1u64 == dz
+                let max_crust: u32 = if is_border { 2u32 } else { 1u32 }
+                let crust_seen: u32 = 0u32
+                let ly_rem: u64 = dy
+                while ly_rem > 0u64 && crust_seen < max_crust {
+                    let ly_s: u64 = ly_rem - 1u64
+                    let idx: u64 = (ly_s * dz + lz_s) * dx + lx_s
+                    let fl: u8 = section_flags[idx]
+                    let is_opq: bool = (fl & SEC_FLAG_FULL_OPAQUE) != 0u8
+                    let sx: i32 = (grid.origin_sx.to_i64() + lx_s.to_i64()).to_i32()
+                    let sy: i32 = (grid.origin_sy.to_i64() + ly_s.to_i64()).to_i32()
+                    let sz: i32 = (grid.origin_sz.to_i64() + lz_s.to_i64()).to_i32()
+                    let rcls: u8 = cull_region_lookup(
+                        c, use_cache, reg_ox, reg_oy, reg_oz, reg_dx, reg_dz,
+                        frustum, sx, sy, sz, cam_x, cam_y, cam_z,
+                    )
+                    if rcls == FRUSTUM_OUTSIDE {
+                        c.visit_stamp[idx] = stamp
+                        c.node_state[idx] = CULL_NODE_FRUSTUM_REJ
+                    } else if rcls == FRUSTUM_INSIDE
+                        || section_in_frustum_eps(frustum, sx, sy, sz, cam_x, cam_y, cam_z, CULL_FRUSTUM_EPS)
+                    {
+                        let seed_bits: u8 = NORMAL_BIT_POS_Y
+                        if lx_s == 0u64 { seed_bits = seed_bits | NORMAL_BIT_NEG_X }
+                        if lx_s + 1u64 == dx { seed_bits = seed_bits | NORMAL_BIT_POS_X }
+                        if lz_s == 0u64 { seed_bits = seed_bits | NORMAL_BIT_NEG_Z }
+                        if lz_s + 1u64 == dz { seed_bits = seed_bits | NORMAL_BIT_POS_Z }
+                        cull_try_enqueue(mut c, stamp, idx, seed_bits, vis_masks[idx], 0x3Fu8, mut q_tail, mut q_count)
+                        if !is_border && vis_masks[idx] == CAVE_VIS_ALL && !is_opq {
+                            // Open-air interior sky cell is now enqueued and will flood straight down via BFS.
+                            break
+                        }
+                    } else {
+                        c.visit_stamp[idx] = stamp
+                        c.node_state[idx] = CULL_NODE_FRUSTUM_REJ
+                    }
+                    if is_opq {
+                        crust_seen += 1u32
+                    }
+                    ly_rem -= 1u64
+                }
+                lx_s += 1u64
+            }
+            lz_s += 1u64
+        }
+    } else if rel_cx >= 0i64 && rel_cx < dx.to_i64()
         && rel_cy >= 0i64 && rel_cy < dy.to_i64()
         && rel_cz >= 0i64 && rel_cz < dz.to_i64()
     {
         let start_idx: u64 = (rel_cy.to_u64() * dz + rel_cz.to_u64()) * dx + rel_cx.to_u64()
-        cull_try_enqueue(mut c, stamp, start_idx, CULL_ENTRY_START_BIT, 0u8, mut q_tail, mut q_count)
+        cull_try_enqueue(mut c, stamp, start_idx, CULL_ENTRY_START_BIT, vis_masks[start_idx], 0x3Fu8, mut q_tail, mut q_count)
     } else {
-        // Seed boundary layers facing the external camera.
         let ly: u64 = 0u64
         while ly < dy {
             let lz: u64 = 0u64
@@ -1348,9 +1713,12 @@ pub fn CaveGraphCuller.cull(
                     if rel_cx < 0i64 && lx == 0u64 { seed_entry = seed_entry | NORMAL_BIT_NEG_X }
                     if rel_cx >= dx.to_i64() && lx + 1u64 == dx { seed_entry = seed_entry | NORMAL_BIT_POS_X }
                     if seed_entry != 0u8 {
-                        let sx: i32 = (grid.origin_sx.to_i64() + lx.to_i64()).to_i32()
-                        let sy: i32 = (grid.origin_sy.to_i64() + ly.to_i64()).to_i32()
-                        let sz: i32 = (grid.origin_sz.to_i64() + lz.to_i64()).to_i32()
+                        let sx_i64: i64 = grid.origin_sx.to_i64() + lx.to_i64()
+                        let sy_i64: i64 = grid.origin_sy.to_i64() + ly.to_i64()
+                        let sz_i64: i64 = grid.origin_sz.to_i64() + lz.to_i64()
+                        let sx: i32 = sx_i64.to_i32()
+                        let sy: i32 = sy_i64.to_i32()
+                        let sz: i32 = sz_i64.to_i32()
                         let rcls: u8 = cull_region_lookup(
                             c, use_cache, reg_ox, reg_oy, reg_oz, reg_dx, reg_dz,
                             frustum, sx, sy, sz, cam_x, cam_y, cam_z,
@@ -1362,7 +1730,8 @@ pub fn CaveGraphCuller.cull(
                         } else if rcls == FRUSTUM_INSIDE
                             || section_in_frustum_eps(frustum, sx, sy, sz, cam_x, cam_y, cam_z, CULL_FRUSTUM_EPS)
                         {
-                            cull_try_enqueue(mut c, stamp, idx, seed_entry, 0u8, mut q_tail, mut q_count)
+                            let allow_s: u8 = cull_octant_allowed_exits(sx_i64, sy_i64, sz_i64, cam_sx, cam_sy, cam_sz)
+                            cull_try_enqueue(mut c, stamp, idx, seed_entry, vis_masks[idx], allow_s, mut q_tail, mut q_count)
                         } else {
                             c.visit_stamp[idx] = stamp
                             c.node_state[idx] = CULL_NODE_FRUSTUM_REJ
@@ -1376,7 +1745,11 @@ pub fn CaveGraphCuller.cull(
         }
     }
 
-    // Level 2: monotonic 6-neighbor cave-graph BFS over a bounded circular queue.
+    // Level 2: octant-monotonic 6-neighbor cave-graph BFS with expanded-exit dedup + Software Hi-Z.
+    let sx8: [f32; 8] = [0.0f32; 8]
+    let sy8: [f32; 8] = [0.0f32; 8]
+    let sz8: [f32; 8] = [0.0f32; 8]
+
     while q_count > 0u64 {
         let u: u64 = c.bfs_queue[q_head].to_u64()
         q_head = if q_head + 1u64 == c.max_sections { 0u64 } else { q_head + 1u64 }
@@ -1391,13 +1764,53 @@ pub fn CaveGraphCuller.cull(
         let ly: u64 = u / stride_y
         let lz: u64 = rem / dx
         let lx: u64 = rem % dx
-        let sx: i32 = (grid.origin_sx.to_i64() + lx.to_i64()).to_i32()
-        let sy: i32 = (grid.origin_sy.to_i64() + ly.to_i64()).to_i32()
-        let sz: i32 = (grid.origin_sz.to_i64() + lz.to_i64()).to_i32()
+        let sx_i64: i64 = grid.origin_sx.to_i64() + lx.to_i64()
+        let sy_i64: i64 = grid.origin_sy.to_i64() + ly.to_i64()
+        let sz_i64: i64 = grid.origin_sz.to_i64() + lz.to_i64()
+        let sx: i32 = sx_i64.to_i32()
+        let sy: i32 = sy_i64.to_i32()
+        let sz: i32 = sz_i64.to_i32()
 
         let flags: u8 = section_flags[u]
-        if (flags & SEC_FLAG_OCCUPIED) != 0u8 {
-            let fmask: u8 = if (flags & SEC_FLAG_BYPASS_MASK) != 0u8 {
+        let is_occupied: bool = (flags & SEC_FLAG_OCCUPIED) != 0u8
+        let is_full_opq: bool = (flags & SEC_FLAG_FULL_OPAQUE) != 0u8
+        let is_bypass: bool = (flags & SEC_FLAG_BYPASS_MASK) != 0u8
+        let already_emitted: bool = (prev_st & CULL_NODE_EMITTED) != 0u8
+
+        if use_hiz && (is_occupied || is_full_opq) && !already_emitted {
+            let adx: i64 = if sx_i64 >= cam_sx { sx_i64 - cam_sx } else { cam_sx - sx_i64 }
+            let ady: i64 = if sy_i64 >= cam_sy { sy_i64 - cam_sy } else { cam_sy - sy_i64 }
+            let adz: i64 = if sz_i64 >= cam_sz { sz_i64 - cam_sz } else { cam_sz - sz_i64 }
+            let cheb: i64 = std.num.max<i64>(adx, std.num.max<i64>(ady, adz))
+            let rx_rel: f32 = (sx_i64.to_f64() * 16.0f64 - cam_x).to_f32()
+            let ry_rel: f32 = (sy_i64.to_f64() * 16.0f64 - cam_y).to_f32()
+            let rz_rel: f32 = (sz_i64.to_f64() * 16.0f64 - cam_z).to_f32()
+
+            let hiz_occluded: bool = false
+            let projected: bool = false
+            if cheb >= 1i64 && (cheb >= 2i64 || is_full_opq) {
+                projected = hiz_project_box8(hiz_vp, rx_rel, ry_rel, rz_rel, mut sx8, mut sy8, mut sz8)
+                if projected && cheb >= 2i64 && !is_bypass {
+                    hiz_occluded = hiz_is_aabb_occluded(c.hiz_tiles.view_of(), sx8, sy8, sz8)
+                }
+            }
+            if is_occupied {
+                if hiz_occluded {
+                    c.hiz_culled_last += 1u32
+                } else {
+                    let fmask: u8 = if is_bypass {
+                        NORMAL_ALL_MASK
+                    } else {
+                        section_normal_visible_mask(sx, sy, sz, cam_x, cam_y, cam_z)
+                    }
+                    cull_emit_section(mut c, stamp, u, fmask, mut stats)
+                }
+            }
+            if is_full_opq && !hiz_occluded && projected && cheb >= 1i64 && cheb <= 14i64 {
+                hiz_rasterize_solid_box(mut c.hiz_tiles.view_of_mut(), rx_rel, ry_rel, rz_rel, sx8, sy8, sz8)
+            }
+        } else if is_occupied && !already_emitted {
+            let fmask: u8 = if ortho_shadow || is_bypass {
                 NORMAL_ALL_MASK
             } else {
                 section_normal_visible_mask(sx, sy, sz, cam_x, cam_y, cam_z)
@@ -1406,70 +1819,83 @@ pub fn CaveGraphCuller.cull(
         }
 
         let entry_mask: u8 = c.node_entry_mask[u]
-        let exit_mask: u8 = if (entry_mask & CULL_ENTRY_START_BIT) != 0u8 {
+        let raw_exit: u8 = if (entry_mask & CULL_ENTRY_START_BIT) != 0u8 {
             0x3Fu8
         } else {
             cave_vis_exit_mask_multi(vis_masks[u], entry_mask)
         }
+        let octant_allow: u8 = if ortho_shadow {
+            0x3Fu8
+        } else {
+            cull_octant_allowed_exits(sx_i64, sy_i64, sz_i64, cam_sx, cam_sy, cam_sz)
+        }
+        let exit_mask: u8 = raw_exit & octant_allow & (0x3Fu8 ^ c.node_expanded_exits[u])
         if exit_mask == 0u8 {
             continue
         }
-        let dirs_mask: u8 = c.node_dirs_mask[u]
+        c.node_expanded_exits[u] = c.node_expanded_exits[u] | exit_mask
 
         let dir: u8 = 0u8
         while dir < 6u8 {
             let dir_bit: u8 = 1u8 << dir
-            let opp: u8 = dir ^ 1u8
-            let opp_bit: u8 = 1u8 << opp
-            if (exit_mask & dir_bit) != 0u8 && (dirs_mask & opp_bit) == 0u8 {
+            if (exit_mask & dir_bit) != 0u8 {
+                let opp_bit: u8 = 1u8 << (dir ^ 1u8)
                 let in_bounds: bool = false
                 let nb_idx: u64 = 0u64
-                let nx: i32 = sx
-                let ny: i32 = sy
-                let nz: i32 = sz
+                let nx_i64: i64 = sx_i64
+                let ny_i64: i64 = sy_i64
+                let nz_i64: i64 = sz_i64
                 if dir == NORMAL_NEG_Y {
                     if ly > 0u64 {
                         in_bounds = true
                         nb_idx = u - stride_y
-                        ny = sy - 1i32
+                        ny_i64 = sy_i64 - 1i64
                     }
                 } else if dir == NORMAL_POS_Y {
                     if ly + 1u64 < dy {
                         in_bounds = true
                         nb_idx = u + stride_y
-                        ny = sy + 1i32
+                        ny_i64 = sy_i64 + 1i64
                     }
                 } else if dir == NORMAL_NEG_Z {
                     if lz > 0u64 {
                         in_bounds = true
                         nb_idx = u - dx
-                        nz = sz - 1i32
+                        nz_i64 = sz_i64 - 1i64
                     }
                 } else if dir == NORMAL_POS_Z {
                     if lz + 1u64 < dz {
                         in_bounds = true
                         nb_idx = u + dx
-                        nz = sz + 1i32
+                        nz_i64 = sz_i64 + 1i64
                     }
                 } else if dir == NORMAL_NEG_X {
                     if lx > 0u64 {
                         in_bounds = true
                         nb_idx = u - 1u64
-                        nx = sx - 1i32
+                        nx_i64 = sx_i64 - 1i64
                     }
                 } else {
                     if lx + 1u64 < dx {
                         in_bounds = true
                         nb_idx = u + 1u64
-                        nx = sx + 1i32
+                        nx_i64 = sx_i64 + 1i64
                     }
                 }
 
                 if in_bounds {
+                    let nb_allow: u8 = if ortho_shadow {
+                        0x3Fu8
+                    } else {
+                        cull_octant_allowed_exits(nx_i64, ny_i64, nz_i64, cam_sx, cam_sy, cam_sz)
+                    }
                     let stamped: bool = c.visit_stamp[nb_idx] == stamp
                     if stamped {
-                        cull_try_enqueue(mut c, stamp, nb_idx, opp_bit, dirs_mask | dir_bit, mut q_tail, mut q_count)
+                        cull_try_enqueue(mut c, stamp, nb_idx, opp_bit, vis_masks[nb_idx], nb_allow, mut q_tail, mut q_count)
                     } else {
+                        let nx: i32 = nx_i64.to_i32()
+                        let ny: i32 = ny_i64.to_i32()
+                        let nz: i32 = nz_i64.to_i32()
                         let rcls: u8 = cull_region_lookup(
                             c, use_cache, reg_ox, reg_oy, reg_oz, reg_dx, reg_dz,
                             frustum, nx, ny, nz, cam_x, cam_y, cam_z,
@@ -1480,7 +1906,7 @@ pub fn CaveGraphCuller.cull(
                         } else if rcls == FRUSTUM_INSIDE
                             || section_in_frustum_eps(frustum, nx, ny, nz, cam_x, cam_y, cam_z, CULL_FRUSTUM_EPS)
                         {
-                            cull_try_enqueue(mut c, stamp, nb_idx, opp_bit, dirs_mask | dir_bit, mut q_tail, mut q_count)
+                            cull_try_enqueue(mut c, stamp, nb_idx, opp_bit, vis_masks[nb_idx], nb_allow, mut q_tail, mut q_count)
                         } else {
                             c.visit_stamp[nb_idx] = stamp
                             c.node_state[nb_idx] = CULL_NODE_FRUSTUM_REJ

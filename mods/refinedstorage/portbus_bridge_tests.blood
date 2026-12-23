@@ -1762,3 +1762,657 @@ test "portbus_bridge_raw_stock_codec_roundtrip_fifo_and_validation" {
     assert rs_decode_portbus_raw_stock([0u8, 0u8, 0u8, 0u8], mut sync)? == 0u32
     assert RsPortBusSync.raw_stock_count(sync) == 0u64
 }
+
+test "a switched off External Storage gives the network nothing and takes nothing" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let copper: resource.ResourceKey = pbt_item(72u32)
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(0i64, 0i64)
+
+    let barrel: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 95i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, barrel, SLOT_EIO, marrow.PORT_ACCESS_BOTH, copper.bits, 0u32, 10i64, 64i64, 0u32)
+    let ext: u32 = RsNodePool.add_external_storage(mut w.nodes, 0i32, 0i32, 64i32, 95i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 0i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut w.nodes, ext, world_pool.FACE_EAST)
+
+    let sink: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 96i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, sink, SLOT_MEK, marrow.PORT_ACCESS_BOTH, 0u64, 0u32, 0i64, 64i64, 0u32)
+    let exp: u32 = RsNodePool.add_exporter(mut w.nodes, 0i32, 0i32, 64i32, 96i32, RS_COLOR_GRAY, RS_NO_PAYLOAD)
+    assert RsNodePool.set_node_facing(mut w.nodes, exp, world_pool.FACE_EAST)
+    let only_copper: resource.ResourceFilter = resource.ResourceFilter.new(resource.FilterMode.Whitelist)
+    resource.ResourceFilter.add_key(mut only_copper, copper)
+    assert RsNodePool.set_exporter_filter(mut w.nodes, exp, move only_copper)
+    let fast: UpgradeSet = UpgradeSet.empty()
+    fast.stack = true
+    assert RsNodePool.set_upgrades(mut w.nodes, exp, fast)
+
+    let sync: RsPortBusSync = RsPortBusSync.new()
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    assert RsNodePool.set_redstone_mode(mut w.nodes, exp, RedstoneMode.High)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert storage.StorageNetwork.get(w.storage, copper) == 10i64
+
+    // The exporter comes on in the same tick the External Storage goes off.
+    assert RsNodePool.set_redstone_mode(mut w.nodes, exp, RedstoneMode.Ignore)
+    assert RsNodePool.set_redstone_mode(mut w.nodes, ext, RedstoneMode.High)
+    let off: RsPortBusTickStats = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert off.items_exported == 0i64
+    assert pbt_port_amt(sim, sink) == 0i64
+    assert pbt_port_amt(sim, barrel) == 10i64
+    assert storage.StorageNetwork.insert(mut w.storage, copper, 5i64, false) == 0i64
+
+    assert RsNodePool.set_redstone_mode(mut w.nodes, ext, RedstoneMode.Ignore)
+    sync.exp_cooldowns[0u64] = 0u32
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut w, mut sync) }
+    assert pbt_port_amt(sim, sink) == 10i64
+    assert pbt_port_amt(sim, barrel) == 0i64
+}
+
+// Everything that ends an External Storage mount or turns it away from the block it borrowed from.
+priv const PBT_OFF_REDSTONE: u8 = 0u8
+priv const PBT_OFF_BRANCH_POWER: u8 = 1u8
+priv const PBT_OFF_NETWORK_POWER: u8 = 2u8
+priv const PBT_OFF_REMOVED: u8 = 3u8
+priv const PBT_OFF_TURNED: u8 = 4u8
+priv const PBT_OFF_NAMES: [str; 5] = ["redstone", "branch power", "network power", "block removed", "turned away"]
+
+// A powered network whose External Storage faces a block that holds 10 of `key`.
+priv struct PbtExtRig {
+    pub w: RsWorld
+    pub sync: RsPortBusSync
+    pub ext: u32
+    pub neighbour: marrow.PortEndpointKey
+    pub key: resource.ResourceKey
+}
+
+priv fn pbt_ext_rig(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, dom: u8) -> PbtExtRig {
+    let key: resource.ResourceKey = if dom == marrow.PORT_DOMAIN_ITEM { pbt_item(72u32) } else { pbt_fluid(5u32) }
+    let (w, _, _): (RsWorld, u32, u32) = pbt_basic_world(1000i64, 1000i64)
+    let neighbour: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 95i32, mesh.FACE_WEST, dom)
+    assert marrow.sim_port_register_full(sim, neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, key.bits, 0u32, 10i64, 64i64, 0u32)
+    // Priority 10 sends insertions to the neighbour before the disks.
+    let ext: u32 = RsNodePool.add_external_storage(mut w.nodes, 0i32, 0i32, 64i32, 95i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 10i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut w.nodes, ext, world_pool.FACE_EAST)
+    RsWorld.rebuild_network_graph(mut w)
+    let i: u64 = 0u64
+    while i < w.graph.comp_powered.len() {
+        w.graph.comp_powered[i] = true
+        i += 1u64
+    }
+    PbtExtRig { w: move w, sync: RsPortBusSync.new(), ext: ext, neighbour: neighbour, key: key }
+}
+
+priv fn pbt_rig_step(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, mut rig: PbtExtRig) {
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    let _ = provide { marrow.SimHostV2(sim) } { rs_step_portbus_io(mut rig.w, mut rig.sync) }
+}
+
+priv fn pbt_rig_take(mut rig: PbtExtRig, amount: i64) -> i64 {
+    storage.StorageNetwork.extract(mut rig.w.storage, rig.key, amount, true, false)
+}
+
+priv fn pbt_rig_switch(mut rig: PbtExtRig, way: u8, on: bool) {
+    if way == PBT_OFF_REDSTONE {
+        let mode: RedstoneMode = if on { RedstoneMode.Ignore } else { RedstoneMode.High }
+        assert RsNodePool.set_redstone_mode(mut rig.w.nodes, rig.ext, mode)
+    } else if way == PBT_OFF_BRANCH_POWER {
+        let comp: u64 = RsNetworkGraph.component_of(rig.w.graph, rig.ext).to_u64()
+        rig.w.graph.comp_powered[comp] = on
+    } else if way == PBT_OFF_NETWORK_POWER {
+        rig.w.network_active = on
+    } else if way == PBT_OFF_REMOVED {
+        assert !on && RsNodePool.remove_node(mut rig.w.nodes, rig.ext)
+    } else {
+        let face: u8 = if on { world_pool.FACE_EAST } else { world_pool.FACE_WEST }
+        assert RsNodePool.set_node_facing(mut rig.w.nodes, rig.ext, face)
+    }
+}
+
+test "an External Storage settles with its neighbour before it closes, whatever closes it" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    // What the network took from the neighbour, or put into it, since the last PortBus step.
+    let owed: [i64; 2] = [-4i64, 3i64]
+    let case: u64 = 0u64
+    while case < 20u64 {
+        let dom: u8 = doms[case % 2u64]
+        let delta: i64 = owed[(case / 2u64) % 2u64]
+        let way: u8 = (case / 4u64).to_u8()
+        let label: str = "${PBT_OFF_NAMES[way.to_u64()]}, domain $dom, owed $delta"
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let rig: PbtExtRig = pbt_ext_rig(sim, dom)
+        pbt_rig_step(sim, mut rig)
+        if delta < 0i64 {
+            std.test.assert_eq("taken: $label", pbt_rig_take(mut rig, -delta), -delta)
+        } else {
+            std.test.assert_eq("put: $label", storage.StorageNetwork.insert(mut rig.w.storage, rig.key, delta, false), delta)
+        }
+
+        pbt_rig_switch(mut rig, way, false)
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("neighbour after closing: $label", pbt_port_amt(sim, rig.neighbour), 10i64 + delta)
+        std.test.assert_eq("disks after closing: $label", RsWorld.total_disk_amount(rig.w), 0i64)
+        // A closed mount gives nothing, and new stock goes to the disks.
+        std.test.assert_eq("shown while closed: $label", storage.StorageNetwork.get(rig.w.storage, rig.key), 0i64)
+        std.test.assert_eq("taken while closed: $label", pbt_rig_take(mut rig, 5i64), 0i64)
+        std.test.assert_eq("put while closed: $label", storage.StorageNetwork.insert(mut rig.w.storage, rig.key, 2i64, false), 2i64)
+        std.test.assert_eq("disks while closed: $label", RsWorld.total_disk_amount(rig.w), 2i64)
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("neighbour while closed: $label", pbt_port_amt(sim, rig.neighbour), 10i64 + delta)
+
+        if way == PBT_OFF_REMOVED {
+            std.test.assert_eq("mounts left: $label", rig.w.storage.ext_sources.len(), 0u64)
+        } else {
+            pbt_rig_switch(mut rig, way, true)
+            pbt_rig_step(sim, mut rig)
+            let all: i64 = 12i64 + delta
+            std.test.assert_eq("stock after reopening: $label", storage.StorageNetwork.get(rig.w.storage, rig.key), all)
+            std.test.assert_eq("taken after reopening: $label", pbt_rig_take(mut rig, all), all)
+            pbt_rig_step(sim, mut rig)
+            std.test.assert_eq("neighbour after taking all: $label", pbt_port_amt(sim, rig.neighbour), 0i64)
+        }
+        marrow.sim_close(move sim)
+        case += 1u64
+    }
+}
+
+test "the access button cannot open an External Storage that is switched off or that its neighbour closes" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    let di: u64 = 0u64
+    while di < doms.len() {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let rig: PbtExtRig = pbt_ext_rig(sim, doms[di])
+        pbt_rig_step(sim, mut rig)
+        pbt_rig_switch(mut rig, PBT_OFF_REDSTONE, false)
+        pbt_rig_step(sim, mut rig)
+        assert RsWorld.set_external_storage_access(mut rig.w, rig.ext, storage.ACCESS_BOTH)
+        std.test.assert_eq("taken while off", pbt_rig_take(mut rig, 4i64), 0i64)
+
+        // The mode chosen while off applies once the storage is on again.
+        assert RsWorld.set_external_storage_access(mut rig.w, rig.ext, storage.ACCESS_INSERT_ONLY)
+        pbt_rig_switch(mut rig, PBT_OFF_REDSTONE, true)
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("stock when on again", storage.StorageNetwork.get(rig.w.storage, rig.key), 10i64)
+        std.test.assert_eq("taken while insert only", pbt_rig_take(mut rig, 4i64), 0i64)
+
+        // The button cannot take from a neighbour that only accepts insertions.
+        assert marrow.sim_port_register_full(sim, rig.neighbour, SLOT_EIO, marrow.PORT_ACCESS_INSERT, rig.key.bits, 0u32, 10i64, 64i64, 0u32)
+        pbt_rig_step(sim, mut rig)
+        assert RsWorld.set_external_storage_access(mut rig.w, rig.ext, storage.ACCESS_BOTH)
+        std.test.assert_eq("taken from an insert only neighbour", pbt_rig_take(mut rig, 4i64), 0i64)
+        marrow.sim_close(move sim)
+        di += 1u64
+    }
+}
+
+// Saves the running world and returns how much of `key` that save holds outside the neighbour.
+priv fn pbt_saved_amount(key: resource.ResourceKey) -> i64 needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.DataV2,
+    marrow.Save,
+} {
+    assert on_world_save()
+    let st: RsLiveState = RsLiveState.new()
+    assert rs_hooks_world_load(mut st)
+    let total: i64 = RsWorld.count_disk_and_overflow(st.world, key)
+    let i: u64 = 0u64
+    while i < st.phase2.manipulators.len() {
+        total += DiskManipulator.count_key(st.phase2.manipulators[i], key)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.iface_buffer.len() {
+        total += resource.Inventory.count_of(st.world.nodes.iface_buffer[i], key, true)
+        i += 1u64
+    }
+    total
+}
+
+// Ticks until the network sees the neighbour. The Disk Interface ejects its disk while there is nothing
+// to take, so put it back to work, as a player would.
+priv fn pbt_start_disk_interface() needs {
+    marrow.Core,
+    marrow.Net,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.DataV2,
+    marrow.Save,
+} {
+    let _ = on_server_tick()
+    let _ = on_server_tick()
+    match rhk_try_claim_existing() {
+        .Ready { handle, persisted, slot } => {
+            let box_val: RhkLiveBox = move slot
+            if DiskManipulator.take_output(mut box_val.state.phase2.manipulators[0u64], 0u64) is .Some(disk) {
+                assert DiskManipulator.put_input(mut box_val.state.phase2.manipulators[0u64], 0u64, move disk).is_none()
+            }
+            rhk_release_live_box(handle, persisted, move box_val)
+        },
+        .Busy => { assert false },
+        .Missing => { assert false },
+    }
+}
+
+test "every hook leaves a world whose save and neighbours together hold what they held before" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    let case: u64 = 0u64
+    while case < 4u64 {
+        let dom: u8 = doms[case % 2u64]
+        // A Disk Interface moves 2 per tick from the neighbour to a disk, or from a disk to the neighbour.
+        let taking: bool = case < 2u64
+        let label: str = if taking { "taking, domain $dom" } else { "putting, domain $dom" }
+        let key: resource.ResourceKey = if dom == marrow.PORT_DOMAIN_ITEM { pbt_item(72u32) } else { pbt_fluid(5u32) }
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let neighbour: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 3i32, 64i32, 0i32, mesh.FACE_WEST, dom)
+
+        let seed: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+        assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_DISK_INTERFACE, RS_COLOR_LIGHT_BLUE)
+        assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_EXTERNAL_STORAGE, RS_COLOR_LIGHT_BLUE)
+        let .Some(ext) = rs_find_node_at(seed.world.nodes, 0i32, 2i32, 64i32, 0i32) else { assert false; return }
+        assert RsNodePool.set_node_facing(mut seed.world.nodes, ext, world_pool.FACE_EAST)
+        let disk: storage.StorageDisk = if dom == marrow.PORT_DOMAIN_ITEM {
+            storage.StorageDisk.item(7u64, 7u64, 1000i64)
+        } else {
+            storage.StorageDisk.fluid(7u64, 7u64, 1000i64)
+        }
+        if !taking {
+            assert storage.StorageDisk.insert(mut disk, key, 10i64, false).stored == 10i64
+        }
+        seed.disk_manip_rate = 2i64
+        seed.phase2.manipulators[0u64].mode = if taking { DiskManipMode.ExtractFromNet } else { DiskManipMode.InsertIntoNet }
+        assert DiskManipulator.put_input(mut seed.phase2.manipulators[0u64], 0u64, move disk).is_none()
+
+        let held: i64 = if taking { 10i64 } else { 0i64 }
+        let bits: u64 = if taking { key.bits } else { 0u64 }
+        assert marrow.sim_port_register_full(sim, neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, bits, 0u32, held, 64i64, 0u32)
+        marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+        provide { marrow.SimHostV2(sim) } {
+            assert rs_hooks_world_save(seed)
+            on_init()
+            assert on_world_load()
+            pbt_start_disk_interface()
+            let before: i64 = pbt_port_amt(sim, neighbour)
+            let _ = on_server_tick()
+            std.test.assert_eq("after a tick, $label", pbt_port_amt(sim, neighbour) + pbt_saved_amount(key), 10i64)
+            assert pbt_port_amt(sim, neighbour) != before
+
+            // The neighbour's chunk unloads and takes its contents along.
+            let _ = on_server_tick()
+            let away: i64 = pbt_port_amt(sim, neighbour)
+            marrow.sim_set_active_mod_slot(sim, SLOT_EIO)
+            assert marrow.WorldWrite.port_unregister(0i32, 3i32, 64i32, 0i32, mesh.FACE_WEST, dom)
+            marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+            marrow.sim_set_event_context(sim, rhc_ev(RHET_HOOK_CHUNK_UNLOAD, 0i32, 0i32, 0i32, 0i32, 0u8, 0u8, 0u32, 0u32, 0u64, 0u64, 0u32))
+            assert on_chunk_unload()
+            let _ = on_server_tick()
+            std.test.assert_eq("chunk unloaded, $label", away + pbt_saved_amount(key), 10i64)
+
+            // The world is saved and loaded again before the chunk returns.
+            assert on_world_load()
+            let away_bits: u64 = if away > 0i64 { key.bits } else { 0u64 }
+            assert marrow.sim_port_register_full(sim, neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, away_bits, 0u32, away, 64i64, 0u32)
+            pbt_start_disk_interface()
+            let _ = on_server_tick()
+            std.test.assert_eq("loaded again, $label", pbt_port_amt(sim, neighbour) + pbt_saved_amount(key), 10i64)
+            assert pbt_port_amt(sim, neighbour) != away
+
+            assert rhc_break(sim, 2i32, 64i32, 0i32)
+            let left: i64 = pbt_port_amt(sim, neighbour)
+            std.test.assert_eq("block broken, $label", left + pbt_saved_amount(key), 10i64)
+            let _ = on_server_tick()
+            std.test.assert_eq("after the break, $label", pbt_port_amt(sim, neighbour), left)
+            on_shutdown()
+        }
+        marrow.sim_close(move sim)
+        case += 1u64
+    }
+}
+
+test "an External Storage with a Void Upgrade voids nothing between loading a save and seeing its neighbour" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+    let up: UpgradeSet = UpgradeSet.empty()
+    up.void_upgrade = true
+    assert RsWorld.apply_node_upgrades(mut rig.w, rig.ext, up)
+    pbt_rig_step(sim, mut rig)
+
+    let out: save.SaveWriter = save.SaveWriter.with_capacity(1u16, 512u64)
+    encode_rs_world_mtlv(mut out, rig.w)
+    let bytes: Vec<u8> = save.SaveWriter.finish(move out)
+    let .Some(input) = save.SaveReader.open(bytes.view_of()) else { assert false; return }
+    let loaded: RsWorld = decode_rs_world_mtlv(input, 1_048_576u32)?
+    assert loaded.storage.ext_sources[0u64].void_excess
+    assert storage.StorageNetwork.insert(mut loaded.storage, rig.key, 5i64, false) == 5i64
+    std.test.assert_eq("on disks", RsWorld.total_disk_amount(loaded), 5i64)
+}
+
+test "shutting down hands stock left in an Interface to the storage that takes it" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let copper: resource.ResourceKey = pbt_item(72u32)
+    let neighbour: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, copper.bits, 0u32, 10i64, 64i64, 0u32)
+
+    let seed: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_EXTERNAL_STORAGE, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 1i32, RS_INTERFACE, RS_COLOR_LIGHT_BLUE)
+    let .Some(ext) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    assert RsNodePool.set_node_facing(mut seed.world.nodes, ext, world_pool.FACE_EAST)
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_hooks_world_save(seed)
+        on_init()
+        assert on_world_load()
+        let _ = on_server_tick()
+        let _ = on_server_tick()
+        // Another mod drops 3 into the Interface just before the game stops.
+        marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 1i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM, copper.bits, 0u32, 3i64, false) == 3i64
+        marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+        on_shutdown()
+        std.test.assert_eq("neighbour", pbt_port_amt(sim, neighbour), 13i64)
+    }
+}
+
+test "a save holds the stock that lies in an Interface port" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    let delivered: [i64; 2] = [9i64, 1000i64]
+    let di: u64 = 0u64
+    while di < doms.len() {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let key: resource.ResourceKey = if doms[di] == marrow.PORT_DOMAIN_ITEM { pbt_item(75u32) } else { pbt_fluid(5u32) }
+        let port: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 1i32, RS_PORT_ENDPOINT_FACE, doms[di])
+        let seed: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+        assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+        assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 1i32, RS_INTERFACE, RS_COLOR_LIGHT_BLUE)
+        let .Some(drive) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+        let .Some(iface) = rs_find_node_at(seed.world.nodes, 0i32, 0i32, 64i32, 1i32) else { assert false; return }
+        assert RsWorld.mount_drive_disk(mut seed.world, drive, 0u64, storage.StorageDisk.item(1u64, 1u64, 10i64))
+        assert RsWorld.mount_drive_disk(mut seed.world, drive, 1u64, storage.StorageDisk.fluid(1u64, 2u64, 10i64))
+        assert storage.StorageNetwork.insert(mut seed.world.storage, key, 10i64, false) == 10i64
+        assert RsNodePool.set_interface_export_slot(mut seed.world.nodes, iface, 0u64, .Some(resource.stack_new(key, 4i64)))
+
+        marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+        provide { marrow.SimHostV2(sim) } {
+            assert rs_hooks_world_save(seed)
+            on_init()
+            assert on_world_load()
+            let _ = on_server_tick()
+            let _ = on_server_tick()
+            std.test.assert_eq("staged for others", pbt_port_amt(sim, port), 4i64)
+            std.test.assert_eq("saved", pbt_saved_amount(key), 10i64)
+            let _ = on_server_tick()
+            std.test.assert_eq("staged again", pbt_port_amt(sim, port), 4i64)
+            std.test.assert_eq("saved again", pbt_saved_amount(key), 10i64)
+
+            // Another mod delivers with no tick before the next save. The disk has room for 4, the import
+            // slots hold 9 times 64, and what fits nowhere must not vanish from the port.
+            marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+            assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 1i32, RS_PORT_ENDPOINT_FACE, doms[di], key.bits, 0u32, delivered[di], false) == delivered[di]
+            marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+            let kept: i64 = min_i64(delivered[di], 4i64 + 9i64 * 64i64)
+            std.test.assert_eq("saved after a delivery", pbt_saved_amount(key), 10i64 + kept)
+            std.test.assert_eq("left in the port", pbt_port_amt(sim, port), delivered[di] - kept)
+            on_shutdown()
+        }
+        marrow.sim_close(move sim)
+        di += 1u64
+    }
+}
+
+test "taking Interface stock back keeps its raw identity and leaves External Storages alone" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+    let _: u32 = RsNodePool.add_interface(mut rig.w.nodes, 0i32, 0i32, 64i32, 99i32)
+    let port: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM)
+    pbt_rig_step(sim, mut rig)
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM, rig.key.bits, 0u32, 3i64, false) == 3i64
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_take_back_interface_stock(mut rig.w, mut rig.sync)
+        assert !rs_settle_ext_storages(mut rig.w, mut rig.sync)
+    }
+    std.test.assert_eq("on disks", RsWorld.total_disk_amount(rig.w), 3i64)
+    std.test.assert_eq("neighbour", pbt_port_amt(sim, rig.neighbour), 10i64)
+    std.test.assert_eq("raw records", RsPortBusSync.raw_stock_count(rig.sync), 0u64)
+
+    // 997 more fit on the disk, and the other 3 wait in the import slots under the same record.
+    let raw: u64 = 0xD2E6_3AF1_F35C_62B1u64
+    marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+    assert marrow.sim_port_register_full(sim, port, SLOT_RS2, marrow.PORT_ACCESS_BOTH, raw, 0u32, 1000i64, 1000i64, 0u32)
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_take_back_interface_stock(mut rig.w, mut rig.sync)
+    }
+    std.test.assert_eq("on disks with raw stock", RsWorld.total_disk_amount(rig.w), 1000i64)
+    match RsPortBusSync.raw_stock_at(rig.sync, 0u64) {
+        .Some((_, hash, _, _)) => std.test.assert_eq("raw hash on record", hash, raw),
+        .None => { assert false },
+    }
+    std.test.assert_eq("left in the port", pbt_port_amt(sim, port), 0i64)
+    std.test.assert_eq("in the import slots", resource.Inventory.total_amount(rig.w.nodes.iface_buffer[0u64]), 3i64)
+}
+
+test "a network made only of External Storages keeps staged Interface stock and its raw identity across a reload" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let raw: u64 = 0xD2E6_3AF1_F35C_62B1u64
+    let .Some(key) = rpb_key_from_port_domain(raw, 0u32, marrow.PORT_DOMAIN_ITEM) else { assert false; return }
+    let neighbour: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    let port: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 1i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, raw, 0u32, 10i64, 64i64, 0u32)
+
+    let seed: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_EXTERNAL_STORAGE, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 1i32, RS_INTERFACE, RS_COLOR_LIGHT_BLUE)
+    let .Some(ext) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    let .Some(iface) = rs_find_node_at(seed.world.nodes, 0i32, 0i32, 64i32, 1i32) else { assert false; return }
+    assert RsNodePool.set_node_facing(mut seed.world.nodes, ext, world_pool.FACE_EAST)
+    assert RsNodePool.set_interface_export_slot(mut seed.world.nodes, iface, 0u64, .Some(resource.stack_new(key, 4i64)))
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_hooks_world_save(seed)
+        on_init()
+        assert on_world_load()
+        let round: u32 = 0u32
+        while round < 3u32 {
+            let _ = on_server_tick()
+            let _ = on_server_tick()
+            let _ = on_server_tick()
+            std.test.assert_eq("staged in round $round", pbt_port_amt(sim, port), 4i64)
+            std.test.assert_eq("held in round $round", pbt_port_amt(sim, neighbour) + pbt_saved_amount(key), 10i64)
+            assert on_world_load()
+            round += 1u32
+        }
+        let _ = on_server_tick()
+        let _ = on_server_tick()
+        match marrow.sim_port_get(sim, port) {
+            .Some(v) => std.test.assert_eq("identity staged for others", v.resource_hash, raw),
+            .None => { assert false },
+        }
+        on_shutdown()
+    }
+}
+
+test "an External Storage broken in play settles with its neighbour before it is unmounted" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+    pbt_rig_step(sim, mut rig)
+    assert pbt_rig_take(mut rig, 4i64) == 4i64
+    let st: RsLiveState = RsLiveState.new()
+    st.world = std.mem.replace<RsWorld>(mut rig.w, RsWorld.new())
+    assert rs_handle_block_break(mut st, 0i32, 0i32, 64i32, 95i32).broken
+    rig.w = std.mem.replace<RsWorld>(mut st.world, RsWorld.new())
+    pbt_rig_step(sim, mut rig)
+    std.test.assert_eq("neighbour", pbt_port_amt(sim, rig.neighbour), 6i64)
+    std.test.assert_eq("mounts left", rig.w.storage.ext_sources.len(), 0u64)
+}
+
+test "a deposit that fits nowhere waits only until the network has room for it" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    let di: u64 = 0u64
+    while di < doms.len() {
+        let dom: u8 = doms[di]
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let rig: PbtExtRig = pbt_ext_rig(sim, dom)
+        let items: bool = dom == marrow.PORT_DOMAIN_ITEM
+        let filler: resource.ResourceKey = if items { pbt_item(80u32) } else { pbt_fluid(80u32) }
+        let gear: resource.ResourceKey = if items { pbt_item(81u32) } else { pbt_fluid(81u32) }
+        let bolt: resource.ResourceKey = if items { pbt_item(82u32) } else { pbt_fluid(82u32) }
+        assert storage.StorageNetwork.insert(mut rig.w.storage, filler, 1000i64, false) == 1000i64
+        pbt_rig_step(sim, mut rig)
+
+        // The disk is full, and the neighbour holds one resource at a time.
+        provide { marrow.SimHostV2(sim) } {
+            assert storage.StorageNetwork.insert(mut rig.w.storage, gear, 30i64, false) == 30i64
+            assert rs_settle_ext_storages(mut rig.w, mut rig.sync)
+            assert storage.StorageNetwork.insert(mut rig.w.storage, bolt, 5i64, false) == 5i64
+            assert rs_settle_ext_storages(mut rig.w, mut rig.sync)
+        }
+        std.test.assert_eq("nowhere to go, domain $dom", RsWorld.total_overflow_amount(rig.w), 35i64)
+        pbt_rig_step(sim, mut rig)
+        let shown: u64 = rig.w.storage.head_seq
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("still nowhere, domain $dom", RsWorld.total_overflow_amount(rig.w), 35i64)
+        std.test.assert_eq("stock changes while waiting, domain $dom", rig.w.storage.head_seq, shown)
+        std.test.assert_eq("neighbour still open, domain $dom", storage.StorageNetwork.extract(mut rig.w.storage, rig.key, 10i64, true, true), 10i64)
+
+        // First a little room on the disk, then another mod empties the neighbour.
+        assert storage.StorageNetwork.extract(mut rig.w.storage, filler, 4i64, true, false) == 4i64
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("gears on the disk, domain $dom", storage.StorageNetwork.get(rig.w.storage, gear), 4i64)
+        provide { marrow.SimHostV2(sim) } {
+            assert marrow.WorldWrite.port_extract(0i32, 1i32, 64i32, 95i32, mesh.FACE_WEST, dom, rig.key.bits, 0u32, 10i64, false) == 10i64
+        }
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("gears in the neighbour, domain $dom", pbt_port_amt(sim, rig.neighbour), 26i64)
+        std.test.assert_eq("bolts wait, domain $dom", RsWorld.total_overflow_amount(rig.w), 5i64)
+
+        // Room without power is no room.
+        assert storage.StorageNetwork.extract(mut rig.w.storage, filler, 9i64, true, false) == 9i64
+        rig.w.network_active = false
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("bolts wait without power, domain $dom", RsWorld.total_overflow_amount(rig.w), 5i64)
+        rig.w.network_active = true
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("bolts on the disk, domain $dom", storage.StorageNetwork.get(rig.w.storage, bolt), 5i64)
+        std.test.assert_eq("nothing waits, domain $dom", RsWorld.total_overflow_amount(rig.w), 0i64)
+        marrow.sim_close(move sim)
+        di += 1u64
+    }
+}
+
+test "a Void Upgrade never destroys what waits for room" {
+    let copper: resource.ResourceKey = pbt_item(72u32)
+    let gear: resource.ResourceKey = pbt_item(81u32)
+    // A neighbour full of gears, one that holds copper, and an empty one reserved for copper. The disk is
+    // full and voids as well.
+    let held: [resource.ResourceKey; 3] = [gear, copper, copper]
+    let amounts: [i64; 3] = [64i64, 10i64, 0i64]
+    let flags: [u32; 3] = [0u32, 0u32, marrow.PORT_FLAG_FILTERED]
+    let i: u64 = 0u64
+    while i < held.len() {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+        assert marrow.sim_port_register_full(sim, rig.neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, held[i].bits, 0u32, amounts[i], 64i64, flags[i])
+        let up: UpgradeSet = UpgradeSet.empty()
+        up.void_upgrade = true
+        assert RsWorld.apply_node_upgrades(mut rig.w, rig.ext, up)
+        assert storage.StorageNetwork.insert(mut rig.w.storage, pbt_item(80u32), 1000i64, false) == 1000i64
+        rig.w.storage.disks[0u64].void_excess = true
+        add_bag(mut rig.w.overflow_items, gear.bits, 3i64)
+        pbt_rig_step(sim, mut rig)
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("waiting, neighbour $i", RsWorld.total_overflow_amount(rig.w), 3i64)
+        std.test.assert_eq("held by neighbour $i", pbt_port_amt(sim, rig.neighbour), amounts[i])
+        // Afterwards both void as before.
+        assert rig.w.storage.disks[0u64].void_excess && rig.w.storage.ext_sources[0u64].void_excess
+        marrow.sim_close(move sim)
+        i += 1u64
+    }
+}
+
+test "a settle looks at the mounts only after the network stored or gave out something" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+    pbt_rig_step(sim, mut rig)
+
+    // A record no hook can produce: whoever looks at the mount now sees a debt of 1.
+    rig.sync.ext_states[0u64].item_amt = 11i64
+    provide { marrow.SimHostV2(sim) } {
+        assert !rs_settle_ext_storages(mut rig.w, mut rig.sync)
+        std.test.assert_eq("nothing happened", pbt_port_amt(sim, rig.neighbour), 10i64)
+        assert storage.StorageNetwork.insert(mut rig.w.storage, pbt_item(80u32), 1i64, false) == 1i64
+        assert rs_settle_ext_storages(mut rig.w, mut rig.sync)
+        std.test.assert_eq("something was stored", pbt_port_amt(sim, rig.neighbour), 9i64)
+        assert !rs_settle_ext_storages(mut rig.w, mut rig.sync)
+    }
+}
+
+test "a network too full to count its stock still settles every withdrawal" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+    let twin: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 1i32, 64i32, 97i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    let ends: [marrow.PortEndpointKey; 2] = [rig.neighbour, twin]
+    let i: u64 = 0u64
+    while i < ends.len() {
+        assert marrow.sim_port_register_full(sim, ends[i], SLOT_EIO, marrow.PORT_ACCESS_BOTH, rig.key.bits, 0u32, std.i64.MAX, std.i64.MAX, 0u32)
+        i += 1u64
+    }
+    let ext: u32 = RsNodePool.add_external_storage(mut rig.w.nodes, 0i32, 0i32, 64i32, 97i32, RS_COLOR_GRAY, RS_NO_PAYLOAD, RS_NO_PAYLOAD, 0i32, storage.ACCESS_BOTH)
+    assert RsNodePool.set_node_facing(mut rig.w.nodes, ext, world_pool.FACE_EAST)
+    RsWorld.rebuild_network_graph(mut rig.w)
+    i = 0u64
+    while i < rig.w.graph.comp_powered.len() {
+        rig.w.graph.comp_powered[i] = true
+        i += 1u64
+    }
+    pbt_rig_step(sim, mut rig)
+    std.test.assert_eq("mounts", rig.sync.bound_ext_count, 2u32)
+    assert pbt_rig_take(mut rig, 4i64) == 4i64
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_settle_ext_storages(mut rig.w, mut rig.sync)
+    }
+    let left: i64 = min_i64(pbt_port_amt(sim, rig.neighbour), pbt_port_amt(sim, twin))
+    std.test.assert_eq("the neighbour that gave", left, std.i64.MAX - 4i64)
+}
+
+test "an External Storage turned to a twin block pays the first block and then takes from the second" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    let di: u64 = 0u64
+    while di < doms.len() {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let rig: PbtExtRig = pbt_ext_rig(sim, doms[di])
+        // Same stock, room and access as the first block, so only its place tells the two apart.
+        let second: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, -1i32, 64i32, 95i32, mesh.FACE_EAST, doms[di])
+        assert marrow.sim_port_register_full(sim, second, SLOT_EIO, marrow.PORT_ACCESS_BOTH, rig.key.bits, 0u32, 10i64, 64i64, 0u32)
+        pbt_rig_step(sim, mut rig)
+        assert pbt_rig_take(mut rig, 4i64) == 4i64
+        pbt_rig_switch(mut rig, PBT_OFF_TURNED, false)
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("first block pays, domain ${doms[di]}", pbt_port_amt(sim, rig.neighbour), 6i64)
+        std.test.assert_eq("second block untouched, domain ${doms[di]}", pbt_port_amt(sim, second), 10i64)
+
+        assert pbt_rig_take(mut rig, 3i64) == 3i64
+        pbt_rig_step(sim, mut rig)
+        std.test.assert_eq("first block left alone, domain ${doms[di]}", pbt_port_amt(sim, rig.neighbour), 6i64)
+        std.test.assert_eq("second block pays, domain ${doms[di]}", pbt_port_amt(sim, second), 7i64)
+        marrow.sim_close(move sim)
+        di += 1u64
+    }
+}

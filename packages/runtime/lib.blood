@@ -16,6 +16,7 @@ priv const CFG_SHADER_BLOCK_STATES_REGION: str = "shader.block_states_region"
 priv const SHADER_BLOCK_STATES_REGION_MAX_BYTES: u64 = 16_777_216u64
 priv const CFG_BLOODSTREAM_GEOM_DRAWN: str = "bloodstream.geom_drawn"
 priv const CFG_HOST_DIAG: str = "host.diag"
+priv const CFG_GL_HOST_SHADOW_ADDR: str = "gl.host_shadow_addr"
 priv const RT_POLL_CONTROL_IDLE_INTERVAL_NS: u64 = 50_000_000u64
 // EventContext.flags / HF_INTERACT_FLAGS bit 2 for creative-mode EV_BLOCK_BREAK.
 priv const RT_EV_FLAG_CREATIVE: u32 = 4u32
@@ -1495,18 +1496,19 @@ priv fn rt_resolve_block_hash(
     clot_gens: [u64; 16],
     def_id: u32,
 ) -> u64 needs { sys.SysC, RtC } {
-    // WorldEventGate.packStatePayload reserves defId == 0 for vanilla blocks.
-    // Never resolve 0 to sorted index 0 of the MCNT block table.
+    // Wire defId == 0 is reserved strictly for vanilla/unresolved blocks;
+    // wire defId >= 1 maps to 0-based MCNT TBL_BLOCK index raw_def_id = def_id - 1.
     if def_id == 0u32 {
         return 0u64
     }
+    let raw_def_id: u32 = def_id - 1u32
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return 0u64
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
-    if b.sim.canonical_hashes.lookup(rtw_def_hash_key(content.TBL_BLOCK.to_u8(), def_id)) is .Some(h) {
+    if b.sim.canonical_hashes.lookup(rtw_def_hash_key(content.TBL_BLOCK.to_u8(), raw_def_id)) is .Some(h) {
         if h != 0u64 {
             return h
         }
@@ -1515,7 +1517,7 @@ priv fn rt_resolve_block_hash(
     b.clot_lens = clot_lens
     b.clot_gens = clot_gens
     sync_bridge_content_pack(mut b)
-    let idx: u64 = def_id.to_u64()
+    let idx: u64 = raw_def_id.to_u64()
     if idx < b.block_hash_by_def_id.len() {
         return b.block_hash_by_def_id[idx]
     }
@@ -1523,7 +1525,7 @@ priv fn rt_resolve_block_hash(
         && (b.sim.content_pack.len() > 0u64 || b.extra_content_packs.len() > 0u64)
     {
         if b.extra_content_packs.len() == 0u64 {
-            return match content.block_at(b.sim.content_pack.view_of(), def_id) {
+            return match content.block_at(b.sim.content_pack.view_of(), raw_def_id) {
                 .Some(d) => d.id_hash,
                 .None => 0u64,
             }
@@ -1923,6 +1925,8 @@ priv const SLOT_RUNTIME_FLAGS: u32 = 5u32
 priv const RT_FLAG_DEPTHTEX1_COPIED: u64 = 1u64 << 0u64
 priv const RT_FLAG_GBUFFER_BEGUN: u64 = 1u64 << 1u64
 priv const RT_FLAG_GEOM_DRAWN: u64 = 1u64 << 2u64
+priv const RT_FLAG_TERRAIN_STEPPED: u64 = 1u64 << 3u64
+priv const RT_FLAG_TERRAIN_BRIDGE_SYNCED: u64 = 1u64 << 4u64
 
 priv const RT_STAGE_ID_NONE: u32 = 0u32
 priv const RT_STAGE_ID_SHADOW: u32 = 1u32
@@ -2022,7 +2026,11 @@ priv fn rt_reset_gbuffer_frame_flags() needs { RtC } {
     if h == 0u64 {
         return
     }
-    let mask: u64 = RT_FLAG_DEPTHTEX1_COPIED | RT_FLAG_GBUFFER_BEGUN | RT_FLAG_GEOM_DRAWN
+    let mask: u64 = RT_FLAG_DEPTHTEX1_COPIED
+        | RT_FLAG_GBUFFER_BEGUN
+        | RT_FLAG_GEOM_DRAWN
+        | RT_FLAG_TERRAIN_STEPPED
+        | RT_FLAG_TERRAIN_BRIDGE_SYNCED
     let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
     st.flags = st.flags & (~mask)
     std.hot.box_put<RtRuntimeAuxState>(h, move st)
@@ -3676,6 +3684,7 @@ priv fn drain_agent_actions(
             && ck != CFG_SHADER_MSFU_HEX
             && ck != CFG_SHADER_BLOCK_STATES_REGION
             && ck != CFG_BLOODSTREAM_GEOM_DRAWN
+            && ck != CFG_GL_HOST_SHADOW_ADDR
             && rt_cfg_would_change(ck, cv)
         let rc: i32 = apply_config_inner(mut core, mut mods, 0u64, move ck, move cv)
         if rc == 0i32 {
@@ -4049,15 +4058,14 @@ priv fn rt_bloodstream_shader_host_active(core: RuntimeCore) -> bool needs { sys
     false
 }
 
-// Returns true when Bloodstream is active and currently running or transitioning a shader pack.
-// Phase 1 Vessel MDI bypasses terrain replacement while a shader pack owns the G-buffer or world pass.
+// Returns true when Bloodstream is running or activating an external OptiFine/Iris .zip shaderpack.
+// Native Tier-A presets (1..30) run directly on top of Vessel's unshaded MDI terrain + native shadow map.
 priv fn rt_shader_pack_active(core: RuntimeCore, bs: bloodstream.BloodstreamState) -> bool needs { sys.SysC, RtC } {
     if !rt_bloodstream_shader_host_active(core) {
         return false
     }
-    bloodstream.bs_active_pack_effective(bs) != 0u32
-        || bs.active_zip_pack.is_some()
-        || bs.transition.active
+    bs.active_zip_pack.is_some()
+        || !bs.pending_zip_pack_id.is_empty()
         || (bs.pass_rt.ready && bs.pass_rt.gbuffers_enabled && bs.pass_rt.gbuffer_ready)
 }
 
@@ -6845,6 +6853,7 @@ pub fn rt_shutdown() needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Fs } {
     if core.agent.ready {
         let _ev_seq: u64 = agent.push_event(mut core.agent, "process_exit", "{\"reason\":\"shutdown\"}")
     }
+    sys.SysC.msys_gl_set_host_shadow_addr(0u64)
     agent.stop_server(mut core.agent)
     if mods.bloodstream.dirty_config {
         save_bcfg(core.game_dir, mut mods.bloodstream)
@@ -7135,6 +7144,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             if t_reb1 > t_reb0 {
                 fb_rebuild_ns = t_reb1 - t_reb0
             }
+            rt_set_runtime_flag(RT_FLAG_TERRAIN_STEPPED, true)
             rt_set_bridge_terrain_host_pass_active(bh, tp_fb_active)
         } else {
             rt_set_bridge_terrain_host_pass_active(bh, false)
@@ -7547,18 +7557,26 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
             let cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
             let cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
-            let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
-            let tp_active: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
-                core.gl_ready,
-                allow_tp_draw,
-                cam_x,
-                cam_y,
-                cam_z,
-                RT_TERRAIN_REBUILD_BUDGET,
-                false,
-                wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
-                true,
-            )
+            let frame_idx_td: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+            let tp_active: bool = if frame_idx_td > 0u64
+                && rt_get_runtime_flag(RT_FLAG_TERRAIN_STEPPED)
+                && !rt_gl_aux_has_pending_terrain_work()
+            {
+                rt_gl_aux_terrain_pipe_active(core.gl_ready)
+            } else {
+                let allow_tp_draw: bool = core.gl_ready && rt_gl_aux_has_pending_mmdl2()
+                rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
+                    core.gl_ready,
+                    allow_tp_draw,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    RT_TERRAIN_REBUILD_BUDGET,
+                    false,
+                    frame_idx_td,
+                    true,
+                )
+            }
             rt_set_bridge_terrain_host_pass_active(bh, tp_active)
             let raw_req_mask: u32 = core.frame.bytes[wire.HF_TERRAIN_REQ_PASS_MASK].to_u32()
             let is_shadow_req: bool = shaded_gb_ready && (raw_req_mask & 0x20u32) != 0u32
@@ -7569,7 +7587,12 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 ev_ctx.hook_id = 41u16
                 ev_ctx.flags = host_req_mask
                 ev_ctx.dim = wire.get_i32_le(core.frame.bytes, wire.HF_DIMENSION_ID)
-                sync_bridge_from_core(mut core, false, false, frame_addr)
+                if frame_idx_td == 0u64 || !rt_get_runtime_flag(RT_FLAG_TERRAIN_BRIDGE_SYNCED) {
+                    sync_bridge_from_core(mut core, false, false, frame_addr)
+                    if frame_idx_td > 0u64 {
+                        rt_set_runtime_flag(RT_FLAG_TERRAIN_BRIDGE_SYNCED, true)
+                    }
+                }
                 rt_set_bridge_current_event(ev_ctx)
                 out_flags = out_flags | dispatch_dynamic_mods_with(mut core, frame_addr, hook_bit)
                 rt_set_bridge_current_event(marrow.event_context_empty())
@@ -7644,7 +7667,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                                 else if pi_sh == 1u32 { 9i32 }
                                 else if pi_sh == 2u32 { 10i32 }
                                 else { 17i32 }
-                            gl_api.GlDispatch.save_state()
+                            gl_api.GlDispatch.save_state_minimal()
                             let mut_res: (bool, i32, i32, bool, bool) = bloodstream.bs_bind_tv20_stage_pass(
                                 mut mods.bloodstream,
                                 st_name,
@@ -7659,7 +7682,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                             if newly {
                                 gl_api.GlDispatch.restore_state()
                                 rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
-                                gl_api.GlDispatch.save_state()
+                                gl_api.GlDispatch.save_state_minimal()
                                 let r2: (bool, i32, i32, bool, bool) = bloodstream.bs_bind_tv20_stage_pass(
                                     mut mods.bloodstream,
                                     st_name,
@@ -7790,7 +7813,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         if rt_bloodstream_gbuffer_active(core, mods.bloodstream) {
             let _def_ran: bool = bloodstream.bs_run_deferred_before_water(mut mods.bloodstream)
             if rt_resolve_gbuffer_stage_program(mods.bloodstream.pass_rt, "gbuffers_water") != 0u32 {
-                rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
+                if (!rt_get_runtime_flag(RT_FLAG_GBUFFER_BEGUN) && !rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN))
+                    || bloodstream.bs_has_pending_msfu(mods.bloodstream)
+                {
+                    rt_sync_bloodstream_geometry_frame(mut mods.bloodstream, core.frame.bytes)
+                }
                 // bind_stage_pass calls PassGraphRuntime.copy_depthtex1 once per frame on
                 // translucent water stages via its per-runtime stage gate, avoiding double blits.
                 if rt_bind_gbuffer_stage_id(mods.bloodstream.pass_rt, RT_STAGE_ID_GBUFFERS_WATER) {
@@ -7820,6 +7847,15 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             }
             if rt_get_runtime_flag(RT_FLAG_GEOM_DRAWN) {
                 bloodstream.PassGraphRuntime.mark_gbuffers_bound(mut mods.bloodstream.pass_rt)
+            }
+            let native_tier_a_active: bool = mods.bloodstream.active_zip_pack.is_none()
+                && mods.bloodstream.pending_zip_pack_id.is_empty()
+                && !mods.bloodstream.pass_rt.ready
+                && (mods.bloodstream.active_pack != 0u32 || mods.bloodstream.transition.active)
+            if native_tier_a_active && fbw > 0i32 && fbh > 0i32 {
+                let _sh_dc: u32 = rt_gl_aux_render_native_shadow_map(mut core.gpu, core.frame.bytes)
+            } else {
+                core.gpu.native_shadow_valid = false
             }
             // bloodstream.bs_apply_msfu_config_hex and legacy_on_world_post stage pending MSFU bytes into pass_rt.
             let tm: u64 = std.sys.Clock.now()
@@ -8496,455 +8532,6 @@ pub fn rt_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 needs {
     sz
 }
 
-priv fn split_content_id(raw_id: [u8]) -> Option<(str, str)> {
-    let n: u64 = raw_id.len()
-    if n < 3u64 {
-        return .None
-    }
-    let colon: u64 = 0u64
-    while colon < n && raw_id[colon] != ':' {
-        colon += 1u64
-    }
-    if colon == 0u64 || colon + 1u64 >= n {
-        return .None
-    }
-    .Some((bytes_to_str(raw_id[0u64..colon]), bytes_to_str(raw_id[colon + 1u64..n])))
-}
-
-priv struct MergeSeenTables {
-    pub blocks: Map<u64, bool>
-    pub items: Map<u64, bool>
-    pub fluids: Map<u64, bool>
-    pub chemicals: Map<u64, bool>
-    pub entities: Map<u64, bool>
-    pub enchantments: Map<u64, bool>
-    pub effects: Map<u64, bool>
-    pub damage_types: Map<u64, bool>
-    pub sounds: Map<u64, bool>
-    pub particles: Map<u64, bool>
-    pub biomes: Map<u64, bool>
-    pub dimensions: Map<u64, bool>
-    pub creative_tabs: Map<u64, bool>
-    pub keybinds: Map<u64, bool>
-    pub advancements: Map<u64, bool>
-    pub state_props: Map<u64, bool>
-    /// Running count of distinct `(block, state_prop)` links accepted across merged packs.
-    pub prop_link_count: u64
-    /// `true` once distinct merged block-property links exceed the active limit.
-    pub prop_link_overflow: bool
-}
-
-priv fn MergeSeenTables.new() -> MergeSeenTables {
-    MergeSeenTables {
-        blocks: Map.new<u64, bool>(),
-        items: Map.new<u64, bool>(),
-        fluids: Map.new<u64, bool>(),
-        chemicals: Map.new<u64, bool>(),
-        entities: Map.new<u64, bool>(),
-        enchantments: Map.new<u64, bool>(),
-        effects: Map.new<u64, bool>(),
-        damage_types: Map.new<u64, bool>(),
-        sounds: Map.new<u64, bool>(),
-        particles: Map.new<u64, bool>(),
-        biomes: Map.new<u64, bool>(),
-        dimensions: Map.new<u64, bool>(),
-        creative_tabs: Map.new<u64, bool>(),
-        keybinds: Map.new<u64, bool>(),
-        advancements: Map.new<u64, bool>(),
-        state_props: Map.new<u64, bool>(),
-        prop_link_count: 0u64,
-        prop_link_overflow: false,
-    }
-}
-
-priv fn merge_content_pack_slot(
-    raw: [u8],
-    view: content.ContentPackView,
-    mut b: content.ContentPackBuilder,
-    mut seen: MergeSeenTables,
-    max_prop_links: u64,
-    abort_on_overflow: bool,
-) -> bool {
-    let has_shapes: bool = content.block_shape_count(raw) > 0u32
-    // Validate the trailing MBSP section once per slot and advance a single cursor over its
-    // sorted entries instead of calling block_state_prop_at (which re-validates the full pool
-    // on every lookup, making large 65k-link merges O(N^2)).
-    let mbsp_entries_off: u64 = 0u64
-    let mbsp_entries_count: u64 = 0u64
-    let mbsp_pool_off: u64 = 0u64
-    let mbsp_index_count: u64 = 0u64
-    let mbsp_stride: u64 = content.STRIDE_BLOCK_STATE_PROP.to_u64()
-    let sp_hashes: Vec<u64> = Vec.new<u64>()
-    if content.block_state_prop_count(raw) > 0u32
-        && raw.len() >= content.CONTENT_HEADER_AND_DIR_BYTES
-        && (wire.get_u32_le(raw, 8u64) & content.CONTENT_FLAG_BLOCK_STATE_PROPS) != 0u32
-    {
-        let dir_ext: u64 = content.CONTENT_HEADER_BYTES + content.TBL_STATE_PROP * 16u64 + 12u64
-        let mbsp_off: u64 = wire.get_u32_le(raw, dir_ext).to_u64()
-        if mbsp_off <= raw.len()
-            && content.BLOCK_STATE_PROP_HEADER_BYTES <= raw.len() - mbsp_off
-            && wire.get_u32_le(raw, mbsp_off) == content.BLOCK_STATE_PROP_MAGIC
-            && wire.get_u32_le(raw, mbsp_off + 8u64) == content.STRIDE_BLOCK_STATE_PROP
-        {
-            let ec: u64 = wire.get_u32_le(raw, mbsp_off + 4u64).to_u64()
-            let ic: u64 = wire.get_u32_le(raw, mbsp_off + 12u64).to_u64()
-            let e_off: u64 = mbsp_off + content.BLOCK_STATE_PROP_HEADER_BYTES
-            let e_bytes: u64 = ec * mbsp_stride
-            let p_bytes: u64 = ic * 4u64
-            if e_bytes <= raw.len() - e_off && p_bytes <= raw.len() - (e_off + e_bytes) {
-                mbsp_entries_off = e_off
-                mbsp_entries_count = ec
-                mbsp_pool_off = e_off + e_bytes
-                mbsp_index_count = ic
-                let sp_n: u32 = view.count(content.TBL_STATE_PROP)
-                sp_hashes = Vec.with_capacity<u64>(sp_n.to_u64())
-                let spi: u32 = 0u32
-                while spi < sp_n {
-                    let sh: u64 = match content.state_prop_at(raw, spi) {
-                        .Some(sp) => sp.id_hash,
-                        .None => 0u64,
-                    }
-                    sp_hashes.push(sh)
-                    spi += 1u32
-                }
-            }
-        }
-    }
-    let mbsp_cursor: u64 = 0u64
-    let accepted_block_idx: Map<u32, u64> = Map.new<u32, u64>()
-    let accepted_ns: Vec<str> = Vec.new<str>()
-    let accepted_path: Vec<str> = Vec.new<str>()
-
-    let bn: u32 = view.count(content.TBL_BLOCK)
-    let bi: u32 = 0u32
-    while bi < bn {
-        if content.block_at(raw, bi) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.blocks.contains(key) {
-                    seen.blocks.insert(key, true)
-                    if has_shapes {
-                        b.add_block_with_shape(ns, path, d, content.block_shape_at(raw, bi))
-                    } else {
-                        b.add_block(ns, path, d)
-                    }
-                    if mbsp_cursor < mbsp_entries_count {
-                        while mbsp_cursor < mbsp_entries_count
-                            && wire.get_u32_le(raw, mbsp_entries_off + mbsp_cursor * mbsp_stride) < bi
-                        {
-                            mbsp_cursor += 1u64
-                        }
-                        if mbsp_cursor < mbsp_entries_count {
-                            let rec: u64 = mbsp_entries_off + mbsp_cursor * mbsp_stride
-                            if wire.get_u32_le(raw, rec) == bi {
-                                let p_start: u64 = wire.get_u16_le(raw, rec + 4u64).to_u64()
-                                let p_cnt: u64 = raw[rec + 6u64].to_u64()
-                                if p_cnt > 0u64 && p_start <= mbsp_index_count && p_cnt <= mbsp_index_count - p_start {
-                                    let hashes: Vec<u64> = Vec.with_capacity<u64>(p_cnt)
-                                    let pi: u64 = 0u64
-                                    while pi < p_cnt {
-                                        let pidx: u64 = wire.get_u32_le(raw, mbsp_pool_off + (p_start + pi) * 4u64).to_u64()
-                                        if pidx < sp_hashes.len() {
-                                            let sp_h: u64 = sp_hashes[pidx]
-                                            let dup: bool = false
-                                            let hi: u64 = 0u64
-                                            while hi < hashes.len() {
-                                                if hashes[hi] == sp_h {
-                                                    dup = true
-                                                    break
-                                                }
-                                                hi += 1u64
-                                            }
-                                            if !dup {
-                                                hashes.push(sp_h)
-                                            }
-                                        }
-                                        pi += 1u64
-                                    }
-                                    if hashes.len() > 0u64 {
-                                        if hashes.len() > max_prop_links || seen.prop_link_count > max_prop_links - hashes.len() {
-                                            seen.prop_link_overflow = true
-                                            if abort_on_overflow {
-                                                return false
-                                            }
-                                        } else {
-                                            seen.prop_link_count += hashes.len()
-                                        }
-                                        let _ok: bool = b.set_block_state_props(ns, path, hashes.view_of())
-                                    }
-                                }
-                                mbsp_cursor += 1u64
-                            }
-                        }
-                    }
-                    let slot_pos: u64 = accepted_ns.len()
-                    accepted_block_idx.insert(bi, slot_pos)
-                    accepted_ns.push(move ns)
-                    accepted_path.push(move path)
-                }
-            }
-        }
-        bi += 1u32
-    }
-
-    let msh2: [u8] = content.mcnt_msh2_slice(raw)
-    if msh2.len() >= content.MSH2_HEADER_BYTES && content.msh2_verify(msh2) && accepted_ns.len() > 0u64 {
-        let ec: u32 = content.msh2_entry_count(msh2)
-        let pool_off: u64 = content.MSH2_HEADER_BYTES + ec.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
-        let ei: u32 = 0u32
-        while ei < ec {
-            let off: u64 = content.MSH2_HEADER_BYTES + ei.to_u64() * content.MSH2_INDEX_ENTRY_BYTES
-            let blk_i: u32 = wire.get_u32_le(msh2, off)
-            let pos_opt: Option<u64> = try {
-                .Some(accepted_block_idx.get(blk_i)?)
-            } catch {
-                std.NotFound { .. } => .None,
-            }
-            if pos_opt is .Some(pos) {
-                let state_key: u16 = wire.get_u16_le(msh2, off + 4u64)
-                let channel: u8 = msh2[off + 6u64]
-                let first_box: u32 = wire.get_u32_le(msh2, off + 8u64)
-                let box_count: u32 = wire.get_u32_le(msh2, off + 12u64)
-                let boxes: Vec<content.QuarterBox> = Vec.with_capacity<content.QuarterBox>(box_count.to_u64())
-                let byte_off: u64 = pool_off + first_box.to_u64() * content.MSH2_BOX_BYTES
-                let qi: u32 = 0u32
-                while qi < box_count {
-                    if content.msh2_read_box(msh2, byte_off, qi) is .Some(qb) {
-                        boxes.push(qb)
-                    }
-                    qi += 1u32
-                }
-                let _ok: bool = b.set_block_shape_msh2_channel(
-                    accepted_ns[pos],
-                    accepted_path[pos],
-                    state_key,
-                    channel,
-                    boxes.view_of(),
-                )
-            }
-            ei += 1u32
-        }
-    }
-
-    let i: u32 = 0u32
-    let n: u32 = view.count(content.TBL_ITEM)
-    while i < n {
-        if content.item_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.items.contains(key) {
-                    seen.items.insert(key, true)
-                    b.add_item(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_FLUID)
-    while i < n {
-        if content.fluid_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.fluids.contains(key) {
-                    seen.fluids.insert(key, true)
-                    b.add_fluid(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_CHEMICAL)
-    while i < n {
-        if content.chemical_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.chemicals.contains(key) {
-                    seen.chemicals.insert(key, true)
-                    b.add_chemical(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_ENTITY)
-    while i < n {
-        if content.entity_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.entities.contains(key) {
-                    seen.entities.insert(key, true)
-                    b.add_entity(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_ENCHANTMENT)
-    while i < n {
-        if content.enchantment_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.enchantments.contains(key) {
-                    seen.enchantments.insert(key, true)
-                    b.add_enchantment(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_EFFECT)
-    while i < n {
-        if content.effect_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.effects.contains(key) {
-                    seen.effects.insert(key, true)
-                    b.add_effect(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_DAMAGE_TYPE)
-    while i < n {
-        if content.damage_type_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.damage_types.contains(key) {
-                    seen.damage_types.insert(key, true)
-                    b.add_damage_type(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_SOUND)
-    while i < n {
-        if content.sound_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.sounds.contains(key) {
-                    seen.sounds.insert(key, true)
-                    let subtitle: str = bytes_to_str(view.read_str(raw, d.subtitle_off, d.subtitle_len))
-                    b.add_sound(ns, path, subtitle, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_PARTICLE)
-    while i < n {
-        if content.particle_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.particles.contains(key) {
-                    seen.particles.insert(key, true)
-                    b.add_particle(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_BIOME)
-    while i < n {
-        if content.biome_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.biomes.contains(key) {
-                    seen.biomes.insert(key, true)
-                    b.add_biome(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_DIMENSION)
-    while i < n {
-        if content.dimension_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.dimensions.contains(key) {
-                    seen.dimensions.insert(key, true)
-                    b.add_dimension(ns, path, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_CREATIVE_TAB)
-    while i < n {
-        if content.creative_tab_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.creative_tabs.contains(key) {
-                    seen.creative_tabs.insert(key, true)
-                    let title: str = bytes_to_str(view.read_str(raw, d.title_off, d.title_len))
-                    b.add_creative_tab(ns, path, title, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_KEYBIND)
-    while i < n {
-        if content.keybind_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.keybinds.contains(key) {
-                    seen.keybinds.insert(key, true)
-                    let category: str = bytes_to_str(view.read_str(raw, d.category_off, d.category_len))
-                    b.add_keybind(ns, path, category, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_ADVANCEMENT)
-    while i < n {
-        if content.advancement_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.advancements.contains(key) {
-                    seen.advancements.insert(key, true)
-                    let title: str = bytes_to_str(view.read_str(raw, d.title_off, d.title_len))
-                    let desc: str = bytes_to_str(view.read_str(raw, d.desc_off, d.desc_len))
-                    b.add_advancement(ns, path, title, desc, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(content.TBL_STATE_PROP)
-    while i < n {
-        if content.state_prop_at(raw, i) is .Some(d) {
-            if split_content_id(view.read_str(raw, d.name_off, d.name_len)) is .Some((ns, path)) {
-                let key: u64 = content.id_hash(ns, path)
-                if !seen.state_props.contains(key) {
-                    seen.state_props.insert(key, true)
-                    let values: str = bytes_to_str(view.read_str(raw, d.values_off, d.values_len))
-                    b.add_state_prop(ns, path, values, d)
-                }
-            }
-        }
-        i += 1u32
-    }
-    !seen.prop_link_overflow
-}
-
 priv enum ContentMergeResult {
     Empty,
     Merged(Vec<u8>),
@@ -9015,33 +8602,14 @@ priv fn rt_query_write_clot_span(
     dlen.to_i64()
 }
 
-priv fn clot_slots_merge_content_defs_with_limits(
-    addrs: [u64; 16],
-    lens: [u64; 16],
-    gens: [u64; 16],
-    max_prop_links: u64,
-) -> ContentMergeResult needs { sys.SysC } {
-    clot_slots_merge_content_defs_with_budget(
-        addrs,
-        lens,
-        gens,
-        MAX_CONTENT_SECTION_BYTES,
-        max_prop_links,
-    )
-}
-
-priv fn clot_slots_merge_content_defs_with_budget(
+priv fn clot_slots_merge_content_defs(
     addrs: [u64; 16],
     lens: [u64; 16],
     gens: [u64; 16],
     max_bytes: u64,
-    max_prop_links: u64,
 ) -> ContentMergeResult needs { sys.SysC } {
-    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
-    let seen: MergeSeenTables = MergeSeenTables.new()
+    let blobs: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
     let total_read: u64 = 0u64
-    let valid_slots: u32 = 0u32
-    let first_valid: Vec<u8> = Vec.new<u8>()
     let magic_buf: [u8; 4] = [0u8; 4]
     let s: u64 = 0u64
     while s < MAX_MMAP_SLOTS.to_u64() {
@@ -9082,22 +8650,7 @@ priv fn clot_slots_merge_content_defs_with_budget(
                     if !ok {
                         return ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE)
                     }
-                    let raw: [u8] = raw_buf.view_of()
-                    if content.ContentPackView.open(raw) is .Ok { value } {
-                        let abort_now: bool = valid_slots >= 1u32
-                        if abort_now && seen.prop_link_overflow {
-                            return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
-                        }
-                        if !merge_content_pack_slot(raw, value, mut b, mut seen, max_prop_links, abort_now) && abort_now {
-                            return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
-                        }
-                        valid_slots += 1u32
-                        if valid_slots == 1u32 {
-                            first_valid = move raw_buf
-                        } else {
-                            first_valid.clear()
-                        }
-                    }
+                    blobs.push(move raw_buf)
                 }
             } else if gen != 0u64 && sys.SysC.msys_mmap_gen(slot_u) != gen {
                 return ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE)
@@ -9105,18 +8658,10 @@ priv fn clot_slots_merge_content_defs_with_budget(
         }
         s += 1u64
     }
-    if valid_slots == 0u32 {
-        return ContentMergeResult.Empty
-    }
-    if valid_slots == 1u32 {
-        return ContentMergeResult.Merged(move first_valid)
-    }
-    if seen.prop_link_overflow || seen.prop_link_count > max_prop_links {
-        return ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE)
-    }
-    match content.ContentPackBuilder.finish_checked(move b) {
+    match content.merge_content_packs_keep_first(blobs.view_of()) {
         .Ok { value } => ContentMergeResult.Merged(move value),
         .Err { error } => match error {
+            .NoReadableInput => ContentMergeResult.Empty,
             .PropPoolOverflow => ContentMergeResult.Err(QUERY_STATUS_TOO_LARGE),
             _ => ContentMergeResult.Err(QUERY_STATUS_UNAVAILABLE),
         },
@@ -9130,7 +8675,6 @@ priv fn query_clot_content_defs_with_limits(
     out_ptr: u64,
     out_len: u64,
     merge_budget: u64,
-    max_prop_links: u64,
 ) -> i64 needs { sys.SysC, RtC } {
     let found: u32 = 0u32
     let first_slot: u32 = 0u32
@@ -9179,7 +8723,7 @@ priv fn query_clot_content_defs_with_limits(
         if budget_exceeded {
             return QUERY_STATUS_TOO_LARGE
         }
-        match clot_slots_merge_content_defs_with_limits(addrs, lens, gens, max_prop_links) {
+        match clot_slots_merge_content_defs(addrs, lens, gens, MAX_CONTENT_SECTION_BYTES) {
             .Merged(merged) => {
                 if merged.len() > 0u64 {
                     return write_query_bytes(merged.view_of(), out_ptr, out_len)
@@ -9207,7 +8751,6 @@ priv fn query_clot_content_defs_with_budget(
         out_ptr,
         out_len,
         merge_budget,
-        MAX_MERGED_BLOCK_PROP_LINKS,
     )
 }
 
@@ -9226,7 +8769,7 @@ priv fn query_clot_content_defs(
 /// query opcode or out-of-range argument, `QUERY_STATUS_UNAVAILABLE` (`-2`) for a
 /// declared opcode whose provider is not yet registered (`QUERY_COLUMN_HEIGHT` `11`,
 /// `QUERY_CMD_TREE` `12`), `QUERY_STATUS_TOO_LARGE` (`-3`) when merged content
-/// definitions exceed `MAX_CONTENT_SECTION_BYTES` or `MAX_MERGED_BLOCK_PROP_LINKS`, or `QUERY_STATUS_REENTRANT`
+/// definitions exceed `MAX_CONTENT_SECTION_BYTES` or overflow the `MBSP` index pool, or `QUERY_STATUS_REENTRANT`
 /// (`-4`) when called re-entrantly on a thread holding the runtime lock.
 pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { sys.SysC, RtC } {
     if RtC.mrt_try_enter() == 0i32 {
@@ -9270,15 +8813,20 @@ pub fn rt_query(kind: u64, arg: u64, out_ptr: u64, out_len: u64) -> i64 needs { 
         if arg >= pack.MAX_SECTIONS {
             -1i64
         } else if arg == pack.SECT_CONTENT_DEFS {
-            query_clot_content_defs_with_limits(
+            let content_rc: i64 = query_clot_content_defs_with_limits(
                 core.clot_addrs,
                 core.clot_lens,
                 core.clot_gens,
                 out_ptr,
                 out_len,
                 MAX_CONTENT_SECTION_BYTES,
-                MAX_MERGED_BLOCK_PROP_LINKS,
             )
+            if content_rc == QUERY_STATUS_TOO_LARGE {
+                let msg: str = "mounted .clot files cannot be merged: their content passes ${MAX_CONTENT_SECTION_BYTES} bytes or ${content.BLOCK_STATE_PROP_MAX_LINKS} links from blocks to state properties"
+                core.last_error = msg.clone()
+                agent.record_log(mut core.agent, 2u8, "runtime", msg, "")
+            }
+            content_rc
         } else {
             match clot_slots_locate_section(core.clot_addrs, core.clot_lens, arg) {
                 .None => 0i64,
@@ -9600,6 +9148,19 @@ priv fn apply_config_inner(
             std.hot.box_put<HostBridge>(bh_l, move b_l)
             write_active_mask(core.frame_addr, core.active_hooks_mask)
         }
+    } else if key == CFG_GL_HOST_SHADOW_ADDR {
+        if val.len() == 0u64 || val == "0" {
+            sys.SysC.msys_gl_set_host_shadow_addr(0u64)
+            return 0i32
+        }
+        let .Some((addr, slen)) = rt_parse_ring_desc(val) else {
+            return -2i32
+        }
+        if slen < 192u64 {
+            return -2i32
+        }
+        sys.SysC.msys_gl_set_host_shadow_addr(addr)
+        return 0i32
     } else if key == CFG_SHADER_MSFU_HEX {
         let raw_hex: [u8] = val
         let raw_buf: [u8; 992] = [0u8; 992]
@@ -9932,6 +9493,7 @@ pub fn rt_set_config(flags: u64, key_ptr: u64, key_len: u64, val_ptr: u64, val_l
         && key != CFG_SHADER_MSFU_HEX
         && key != CFG_SHADER_BLOCK_STATES_REGION
         && key != CFG_BLOODSTREAM_GEOM_DRAWN
+        && key != CFG_GL_HOST_SHADOW_ADDR
         && rt_cfg_would_change(key, val)
     let rc: i32 = apply_config_inner(mut core, mut mods, flags, move key, move val)
     if rc == 0i32 && want_reload {

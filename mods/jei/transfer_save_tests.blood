@@ -219,6 +219,19 @@ priv fn jts_t_sample_recipes() -> (craft.RecipeIndex, craft.TagStore) {
     ]
     let _: u32 = craft.RecipeIndex.add_simple(mut idx, 10u32, .Shapeless, wood_in, stick_out, "wood")
 
+    // Recipe 11: a negative count behind a valid ingredient.
+    let half_neg_in: [craft.Ingredient; 2] = [craft.Ingredient.item(iron, 1i64), craft.Ingredient.item(iron, -1i64)]
+    let _: u32 = craft.RecipeIndex.add_simple(mut idx, 11u32, .Shapeless, half_neg_in, plate_out, "half_neg")
+
+    // Recipe 12: `#planks` listed before the one oak plank the recipe needs exactly.
+    let exact_oak: craft.Ingredient = craft.Ingredient { match_meta: true, ..craft.Ingredient.item(oak, 1i64) }
+    let exact_last_in: [craft.Ingredient; 2] = [craft.Ingredient.tag(JTS_TAG_PLANKS, 1i64), exact_oak]
+    let _: u32 = craft.RecipeIndex.add_simple(mut idx, 12u32, .Shapeless, exact_last_in, stick_out, "exact_last")
+
+    // Recipe 13: `#wood` that refuses variants the tag does not list.
+    let strict_wood_in: [craft.Ingredient; 1] = [craft.Ingredient { match_meta: true, ..craft.Ingredient.tag(JTS_TAG_WOOD, 1i64) }]
+    let _: u32 = craft.RecipeIndex.add_simple(mut idx, 13u32, .Shapeless, strict_wood_in, stick_out, "strict_wood")
+
     craft.RecipeIndex.build(mut idx)
     (move idx, move tags)
 }
@@ -461,6 +474,25 @@ test "jts_transfer_exact_tag_meta_and_ledger_fallback" {
     )
     assert RecipeTransferResult.is_ok(r3_wood)
     assert grid3.keys[0u64] == oak_fancy && grid3.keys[1u64] == oak_fancy
+    // The same tag with `match_meta` lists plain oak only, so the variant does not count.
+    let r3_strict: RecipeTransferResult = plan_and_apply_recipe_transfer(
+        RecipeTransferReq { recipe_id: 13u32, max_transfer: false, screen_id: 2u16, screen_rev: rev3 },
+        2u16, mut rev3, recipes, tags, mut inv3, mut opt3, mut grid3,
+    )
+    assert r3_strict.status == .MissingIngredients
+
+    // 4. The single oak goes to the slot that needs exactly oak, although `#planks` is listed first.
+    let inv4: resource.Inventory = resource.Inventory.new(2u64, 64i64)
+    jts_t_put(mut inv4, 0u64, oak, 1i64)
+    jts_t_put(mut inv4, 1u64, birch, 1i64)
+    let grid4: resource.Inventory = resource.Inventory.new(9u64, 64i64)
+    let rev4: u32 = 1u32
+    let r4: RecipeTransferResult = plan_and_apply_recipe_transfer(
+        RecipeTransferReq { recipe_id: 12u32, max_transfer: false, screen_id: 2u16, screen_rev: 1u32 },
+        2u16, mut rev4, recipes, tags, mut inv4, mut none_led, mut grid4,
+    )
+    assert RecipeTransferResult.is_ok(r4)
+    assert grid4.keys[0u64] == birch && grid4.keys[1u64] == oak
 }
 
 test "jts_transfer_max_batch_cap_64_and_slot_limits" {
@@ -508,6 +540,14 @@ test "jts_transfer_max_batch_cap_64_and_slot_limits" {
     )
     assert RecipeTransferResult.is_ok(r3) && r3.craft_count == 8u32
     assert grid2.amounts[0u64] == 16i64
+
+    // A limit of exactly one craft still fits that craft.
+    resource.Inventory.set_slot_limit(mut grid2, 0u64, 2i64)
+    let r_exact: RecipeTransferResult = plan_and_apply_recipe_transfer(
+        RecipeTransferReq { recipe_id: 5u32, max_transfer: true, screen_id: 1u16, screen_rev: rev2 },
+        1u16, mut rev2, recipes, tags, mut inv2, mut none_led, mut grid2,
+    )
+    assert RecipeTransferResult.is_ok(r_exact) && r_exact.craft_count == 1u32
 
     resource.Inventory.set_slot_limit(mut grid2, 0u64, 1i64)
     let inv2_snap: resource.Inventory = jts_t_clone_inv(inv2)
@@ -588,10 +628,10 @@ test "jts_transfer_stale_rev_screen_mismatch_and_invalid_recipe" {
     )
     assert r_grid.status == .InvalidGrid && rev == 5u32
 
-    // Invalid recipes: unknown ID, 10 slots, zero-count, negative-count.
-    let bad_ids: [u32; 4] = [999u32, 7u32, 8u32, 9u32]
+    // Invalid recipes: unknown ID, 10 slots, zero-count, negative-count, negative behind valid.
+    let bad_ids: [u32; 5] = [999u32, 7u32, 8u32, 9u32, 11u32]
     i = 0u64
-    while i < 4u64 {
+    while i < 5u64 {
         let r_inv: RecipeTransferResult = plan_and_apply_recipe_transfer(
             RecipeTransferReq { recipe_id: bad_ids[i], max_transfer: false, screen_id: 2u16, screen_rev: 5u32 },
             2u16, mut rev, recipes, tags, mut inv, mut none_led, mut grid,
@@ -721,7 +761,7 @@ test "jts_transfer_missing_mask_reserved_and_grid_clear_atomicity" {
     assert jts_t_inv_eq(grid_f, gf_snap2)
 }
 
-test "jts_transfer_randomized_100_mass_conservation" {
+test "random transfers conserve every item, fill the exact recipe or change nothing" {
     let (recipes, tags): (craft.RecipeIndex, craft.TagStore) = jts_t_sample_recipes()
     let keys: [u64; 8] = jts_t_key_table()
     let valid_ids: [u32; 7] = [1u32, 2u32, 3u32, 4u32, 5u32, 6u32, 10u32]
@@ -735,7 +775,7 @@ test "jts_transfer_randomized_100_mass_conservation" {
     let multi_batch_cases: u32 = 0u32
 
     let case_i: u64 = 0u64
-    while case_i < 100u64 {
+    while case_i < 300u64 {
         let inv_slots: u64 = if case_i % 19u64 == 0u64 {
             72u64
         } else if case_i % 11u64 == 0u64 {
@@ -835,6 +875,13 @@ test "jts_transfer_randomized_100_mass_conservation" {
             assert res.craft_count >= 1u32 && res.craft_count <= MAX_BATCH_CRAFTS
             assert res.missing_mask == 0u16 && res.missing_count == 0u8
             assert rev != rev_before && res.screen_rev == rev
+            if !max_t || rid == 6u32 {
+                assert res.craft_count == 1u32
+            }
+            let replay: RecipeTransferResult = plan_and_apply_recipe_transfer(
+                req, expected_sid, mut rev, recipes, tags, mut inv, mut linked, mut grid,
+            )
+            assert replay.status == .StaleRevision
             if res.pulled_from_ledger > 0i64 {
                 ledger_pull_cases += 1u32
             }
@@ -961,6 +1008,9 @@ test "jts_utility_packet_codec_and_op_gate" {
     let bad_inner: [u8; 36] = valid
     bad_inner[19u64] = 1u8
     assert UtilityPacket.decode(bad_inner).is_none()
+    let bad_inner_ver: [u8; 36] = valid
+    bad_inner_ver[16u64] = 2u8
+    assert UtilityPacket.decode(bad_inner_ver).is_none()
 }
 
 test "jts_jei_profile_jeip01_roundtrip_and_tamper" {
@@ -1483,4 +1533,248 @@ test "jts_overlapping_tags_nine_slot_prunes_and_succeeds_zero_alloc" {
     assert res_miss.status == .MissingIngredients
     assert jts_t_inv_eq(inv_miss, inv_snap)
     assert resource.Inventory.total_amount(grid_miss) == 0i64 && grid_miss.revision == 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Server side of `JeiTransferC2sV2` against a live `ContainerSession`
+// ---------------------------------------------------------------------------
+
+priv const JTS_SMELT_RECIPE: u32 = 70u32
+priv const JTS_REACTION_RECIPE: u32 = 71u32
+priv const JTS_MACHINE_SCREEN: u32 = 7u32
+
+priv struct JtsMachineKeys {
+    pub iron: u64
+    pub coal: u64
+    pub water: u64
+    pub smelting: u64
+}
+
+// Smelting asks for 2 iron and 1 coal and hints both at slot 0; the reaction adds 1,000 mB of water to 1 iron.
+priv fn jts_t_machine_runtime() -> (JeiRuntimeState, JtsMachineKeys) {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let keys: JtsMachineKeys = JtsMachineKeys {
+        iron: jcatt_reg_item(mut st, content.RES_KIND_ITEM, "minecraft", "iron_ingot", "Iron Ingot")
+        coal: jcatt_reg_item(mut st, content.RES_KIND_ITEM, "minecraft", "coal", "Coal")
+        water: jcatt_reg_item(mut st, content.RES_KIND_FLUID, "minecraft", "water", "Water")
+        smelting: recipe_type_hash("enderio:alloy_smelting")
+    }
+    let steel: [craft.Output; 1] = [craft.Output.guaranteed(jcatt_key("enderio", "dark_steel_ingot"), 1i64)]
+    let smelt_in: [craft.MrcpIngredient; 2] = [
+        craft.MrcpIngredient { key_or_tag: keys.iron, count: 2i64, is_tag: false, match_meta: false, reusable: false, slot_idx: 0u8, remaining_item: 0u64 },
+        craft.MrcpIngredient { key_or_tag: keys.coal, count: 1i64, is_tag: false, match_meta: false, reusable: false, slot_idx: 0u8, remaining_item: 0u64 },
+    ]
+    let react_in: [craft.Ingredient; 2] = [craft.Ingredient.item(keys.iron, 1i64), craft.Ingredient.item(keys.water, 1000i64)]
+    let rb: craft.MrcpBuilder = craft.MrcpBuilder.new()
+    let _: u32 = craft.MrcpBuilder.add_recipe_raw(mut rb, JTS_SMELT_RECIPE, craft.MRCP_TYPE_PROCESSING, 0u32, 200u32, 6400i64, 0i16, 0u32, keys.smelting, smelt_in, steel, "enderio:alloy_smelting/steel")
+    let _: u32 = craft.MrcpBuilder.add_recipe(mut rb, JTS_REACTION_RECIPE, craft.MRCP_TYPE_PROCESSING, 0u32, 100u32, 500i64, 0i16, 0u32, recipe_type_hash("mekanism:reaction"), react_in, steel, "mekanism:reaction/steel")
+    assert jei_load_mrcp(mut st, craft.MrcpBuilder.finish(move rb).view_of()) is .Ok(2u32)
+    (move st, move keys)
+}
+
+// Machine slots 0..3, then a hotbar holding 6 iron and 3 coal.
+priv fn jts_t_machine_session(keys: JtsMachineKeys) -> storage.ContainerSession {
+    let s: storage.ContainerSession = jcatt_make_machine_session(JTS_MACHINE_SCREEN, 3u64, false)
+    assert storage.ContainerSession.set_slot(mut s, 3u16, storage.SlotStack.new(keys.iron, 6i32, 64i32, 0u32))
+    assert storage.ContainerSession.set_slot(mut s, 4u16, storage.SlotStack.new(keys.coal, 3i32, 64i32, 0u32))
+    s
+}
+
+priv fn jts_t_transfer_v2_packet(recipe_id: u32, category_hash: u64) -> net.JeiTransferC2sV2 {
+    net.JeiTransferC2sV2 {
+        player_entity_id: 42u64
+        screen_id: JTS_MACHINE_SCREEN
+        screen_rev: 0u32
+        recipe_id: recipe_id
+        category_hash: category_hash
+        mode: .CraftOne
+        allow_partial_ghost: false
+    }
+}
+
+priv fn jts_t_apply_v2(
+    st: JeiRuntimeState,
+    mut session: storage.ContainerSession,
+    pkt: net.JeiTransferC2sV2,
+    grid_slots: [u16],
+    can_reach: bool,
+) -> storage.TransferResultExt {
+    let no_ghosts: [u16; 0] = []
+    let no_caps: [(u64, i32); 0] = []
+    apply_jei_transfer_v2_to_session(st, mut session, pkt, grid_slots, no_ghosts, 0u8, 0u8, no_caps, can_reach)
+}
+
+test "the server refuses a recipe transfer it cannot trust and moves nothing" {
+    let (st, keys): (JeiRuntimeState, JtsMachineKeys) = jts_t_machine_runtime()
+    let good: net.JeiTransferC2sV2 = jts_t_transfer_v2_packet(JTS_SMELT_RECIPE, keys.smelting)
+    let refused: [(net.JeiTransferC2sV2, bool, storage.TransferStatus); 5] = [
+        (good, false, .OutOfReach),
+        (net.JeiTransferC2sV2 { screen_id: 8u32, ..good }, true, .InvalidRequest),
+        (net.JeiTransferC2sV2 { screen_rev: 1u32, ..good }, true, .StaleRevision),
+        (net.JeiTransferC2sV2 { recipe_id: 999u32, ..good }, true, .InvalidRequest),
+        (net.JeiTransferC2sV2 { category_hash: recipe_type_hash("mekanism:reaction"), ..good }, true, .InvalidRequest),
+    ]
+    let machine_slots: [u16; 3] = [0u16, 1u16, 2u16]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let (pkt, can_reach, status): (net.JeiTransferC2sV2, bool, storage.TransferStatus) = refused[i]
+        let session: storage.ContainerSession = jts_t_machine_session(keys)
+        let before: Vec<storage.SlotStack> = session.slots.clone()
+        let res: storage.TransferResultExt = jts_t_apply_v2(st, mut session, pkt, machine_slots, can_reach)
+        std.test.assert_eq("refused case ${i}", res.status, status)
+        assert !res.changed && res.new_rev == 0u32 && session.screen_rev == 0u32
+        assert session.slots == before
+        // The last case is about the recipe category, which the older packet does not carry.
+        if i < 4u64 {
+            let v1: net.JeiTransferC2s = net.JeiTransferC2sV2.to_v1(pkt)
+            let v1_res: storage.TransferResult = jei_apply_transfer_to_session(st, mut session, v1, machine_slots, can_reach)
+            std.test.assert_eq("refused case ${i} of the older packet", v1_res.status, status)
+            assert !v1_res.changed && session.screen_rev == 0u32
+            assert session.slots == before
+        }
+        i += 1u64
+    }
+}
+
+test "an accepted transfer moves one craft from the player and reports the new revision" {
+    let (st, keys): (JeiRuntimeState, JtsMachineKeys) = jts_t_machine_runtime()
+    let session: storage.ContainerSession = jts_t_machine_session(keys)
+    let before: Vec<(u64, u32, i64)> = storage.compute_total_mass(session)
+    let pkt: net.JeiTransferC2sV2 = jts_t_transfer_v2_packet(JTS_SMELT_RECIPE, keys.smelting)
+    let res: storage.TransferResultExt = jts_t_apply_v2(st, mut session, pkt, [0u16, 1u16, 2u16], true)
+
+    assert res.status == .Ok && res.craft_count == 1u32
+    // Both ingredients hint at slot 0, so the second one takes the next free slot instead of replacing the first.
+    assert session.slots[0u64].item_hash == keys.iron && session.slots[0u64].count == 2i32
+    assert session.slots[1u64].item_hash == keys.coal && session.slots[1u64].count == 1i32
+    assert storage.SlotStack.is_empty(session.slots[2u64])
+    assert session.slots[3u64].count == 4i32 && session.slots[4u64].count == 2i32
+    assert storage.mass_totals_equal(storage.compute_total_mass(session).view_of(), before.view_of())
+
+    let v1_session: storage.ContainerSession = jts_t_machine_session(keys)
+    let v1: net.JeiTransferC2s = net.JeiTransferC2sV2.to_v1(pkt)
+    assert jei_apply_transfer_to_session(st, mut v1_session, v1, [0u16, 1u16, 2u16], true).status == .Ok
+    assert v1_session.slots == session.slots
+
+    let reply: net.JeiTransferResultS2c = jei_transfer_result_to_s2c(pkt, res)
+    assert session.screen_rev == 1u32 && reply.screen_rev == 1u32
+    assert jts_t_apply_v2(st, mut session, pkt, [0u16, 1u16, 2u16], true).status == .StaleRevision
+}
+
+test "item machines skip a recipe's fluid while pattern grids keep it" {
+    let (st, keys): (JeiRuntimeState, JtsMachineKeys) = jts_t_machine_runtime()
+    let session: storage.ContainerSession = jts_t_machine_session(keys)
+    let pkt: net.JeiTransferC2sV2 = jts_t_transfer_v2_packet(JTS_REACTION_RECIPE, 0u64)
+    assert jts_t_apply_v2(st, mut session, pkt, [0u16, 1u16], true).status == .Ok
+    assert session.slots[0u64].item_hash == keys.iron && storage.SlotStack.is_empty(session.slots[1u64])
+
+    let pattern: storage.ContainerSession = jcatt_make_machine_session(JTS_MACHINE_SCREEN, 2u64, true)
+    let fill: net.JeiTransferC2sV2 = net.JeiTransferC2sV2 { mode: .FillGhostPattern, ..pkt }
+    assert jts_t_apply_v2(st, mut pattern, fill, [0u16, 1u16], true).status == .Ok
+    assert pattern.slots[0u64].item_hash == keys.iron && pattern.slots[0u64].count == 1i32
+    assert pattern.slots[1u64].item_hash == keys.water && pattern.slots[1u64].count == 1000i32
+}
+
+test "a recipe asking for 2^32 + 1 of an item is refused instead of costing one" {
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let ore: u64 = jcatt_reg_item(mut st, content.RES_KIND_ITEM, "minecraft", "iron_ore", "Iron Ore")
+    let out: [craft.Output; 1] = [craft.Output.guaranteed(ore, 1i64)]
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.recipes, 1u32, .Shapeless, [craft.Ingredient.item(ore, 4_294_967_297i64)], out, "too_many")
+    craft.RecipeIndex.build(mut st.recipes)
+    let session: storage.ContainerSession = jcatt_make_machine_session(JTS_MACHINE_SCREEN, 1u64, false)
+    assert storage.ContainerSession.set_slot(mut session, 1u16, storage.SlotStack.new(ore, 1i32, 64i32, 0u32))
+    assert jts_t_apply_v2(st, mut session, jts_t_transfer_v2_packet(1u32, 0u64), [0u16], true).status == .InvalidRequest
+    let v1: net.JeiTransferC2s = net.JeiTransferC2sV2.to_v1(jts_t_transfer_v2_packet(1u32, 0u64))
+    assert jei_apply_transfer_to_session(st, mut session, v1, [0u16], true).status == .InvalidRequest
+}
+
+test "a ghost item packet can only write a ghost slot of the screen it names" {
+    let session: storage.ContainerSession = jcatt_make_machine_session(JTS_MACHINE_SCREEN, 1u64, true)
+    let hotbar_slot: u16 = 1u16
+    let iron: u64 = jcatt_key("minecraft", "iron_ingot")
+    let good: net.GhostSetC2s = net.GhostSetC2s {
+        player_entity_id: 42u64
+        screen_id: JTS_MACHINE_SCREEN
+        screen_rev: 0u32
+        slot_id: 0u16
+        item_hash: iron
+        count: 5i32
+        meta_id: 9u32
+    }
+    let refused: [(net.GhostSetC2s, bool); 5] = [
+        (good, false),
+        (net.GhostSetC2s { screen_id: 8u32, ..good }, true),
+        (net.GhostSetC2s { screen_rev: 1u32, ..good }, true),
+        (net.GhostSetC2s { slot_id: hotbar_slot, ..good }, true),
+        (net.GhostSetC2s { slot_id: 10u16, ..good }, true),
+    ]
+    let before: Vec<storage.SlotStack> = session.slots.clone()
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let (pkt, can_reach): (net.GhostSetC2s, bool) = refused[i]
+        let .Ok(raw) = jei_encode_ghost_set_packet(pkt) else { assert false; return }
+        assert on_net_c2s_ghost(raw.view_of(), mut session, can_reach).is_none()
+        assert session.slots == before
+        i += 1u64
+    }
+    let .Ok(raw) = jei_encode_ghost_set_packet(good) else { assert false; return }
+    assert on_net_c2s_ghost(raw.view_of(), mut session, true) == .Some(good)
+    assert session.slots[0u64] == storage.SlotStack.new(iron, 5i32, 64i32, 9u32)
+}
+
+test "the live transfer reply counts each stack once and never consumes a reusable tool" {
+    let hammer: resource.ResourceKey = resource.key_new(.Item, 500u32, 0u32)
+    let twice: [craft.Ingredient; 2] = [craft.Ingredient.item(hammer.bits, 1i64), craft.Ingredient.item(hammer.bits, 1i64)]
+    let tool_then_item: [craft.Ingredient; 2] = [craft.Ingredient.catalyst(hammer.bits, 1i64), craft.Ingredient.item(hammer.bits, 1i64)]
+    let out: [craft.Output; 1] = [craft.Output.guaranteed(jts_t_item(501u32), 1i64)]
+    let st: JeiRuntimeState = JeiRuntimeState.new()
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.recipes, 1u32, .Shapeless, twice, out, "twice")
+    let _: u32 = craft.RecipeIndex.add_simple(mut st.recipes, 2u32, .Shapeless, tool_then_item, out, "tool")
+    craft.RecipeIndex.build(mut st.recipes)
+
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.set_player_slot(7u32, 0u16, marrow.StackHandle { key: hammer, amount: 1i64, aux_val: 0u64 })
+        let short: net.JeiTransferResultS2c = jhk_eval_transfer_v2(st, 7u32, jts_t_transfer_v2_packet(1u32, 0u64), true)
+        assert short.status == .MissingIngredients && short.missing_mask == 0b10u64 && short.missing_count == 1u8
+        let reused: net.JeiTransferResultS2c = jhk_eval_transfer_v2(st, 7u32, jts_t_transfer_v2_packet(2u32, 0u64), true)
+        assert reused.status == .Ok && reused.missing_mask == 0u64
+    }
+}
+
+test "the network hook drops padded transfer packets and ghost packets from out of reach" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let _ = marrow.sim_add_player(sim, 7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    let xfer_ch: u64 = marrow.channel_hash(RECIPE_TRANSFER_CHANNEL)
+    let ghost_ch: u64 = marrow.channel_hash(GHOST_SET_CHANNEL)
+    let padded: Vec<u8> = encode_jei_transfer_v2_packet(jts_t_transfer_v2_packet(1u32, 0u64))
+    padded.push(0u8)
+    let .Ok(ghost) = jei_encode_ghost_set_packet(net.GhostSetC2s {
+        player_entity_id: 7u64
+        screen_id: JTS_MACHINE_SCREEN
+        screen_rev: 0u32
+        slot_id: 0u16
+        item_hash: jcatt_key("minecraft", "iron_ingot")
+        count: 1i32
+        meta_id: 0u32
+    }) else { assert false; return }
+    provide { marrow.SimHostV2(sim) } {
+        reset_jei_live_state()
+        on_init()
+        // No auth blob means no reach, so the ghost packet must not count as processed.
+        marrow.sim_push_packet(sim, ghost_ch, 7u32, ghost.view_of())
+        on_net_c2s()
+        assert jei_load_live_snapshot().c2s_processed == 0u32
+        assert marrow.Save.save_blob(JEI_SAVE_KEY_AUTH, jei_encode_net_auth(JeiNetAuth { can_reach: true, sender_is_op: false, cheat_enabled: false }))
+        marrow.sim_push_packet(sim, xfer_ch, 7u32, padded.view_of())
+        on_net_c2s()
+        assert jei_load_live_snapshot().c2s_processed == 0u32
+        marrow.sim_push_packet(sim, ghost_ch, 7u32, ghost.view_of())
+        on_net_c2s()
+        assert jei_load_live_snapshot().c2s_processed == 1u32
+        on_shutdown()
+    }
 }

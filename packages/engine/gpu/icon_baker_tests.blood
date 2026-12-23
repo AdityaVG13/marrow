@@ -1,9 +1,6 @@
 namespace gpu
 
-// Unit, property, zero-allocation budget, and `gl_api.MockGlDispatch` GPU lifecycle
-// tests for `icon_atlas.blood` and `icon_baker.blood`.
-//
-// Zero `sys.SysC` or FFI calls; runs purely under `caps: []` with `0` refused tests.
+// Tests for `icon_atlas.blood` and `icon_baker.blood`.
 
 priv fn ib_test_near(a: f32, b: f32, eps: f32) -> bool {
     std.f32.abs(a - b) <= eps
@@ -86,61 +83,20 @@ priv fn ib_test_make_mmdl_blob(model_key: u64, quad: MmdlQuad) -> Vec<u8> {
     buf
 }
 
-test "IconBaker.new and IconBakeJob constructors initialize clean defaults" {
-    let b: IconBaker = IconBaker.new()
-    assert !b.ready
-    assert b.fbo == 0u32
-    assert b.color_tex == 0u32
-    assert b.depth_rbo == 0u32
-    assert b.prog == 0u32
-    assert b.vao == 0u32
-    assert b.vbo == 0u32
-    assert b.ebo == 0u32
-    assert b.inst_vbo == 0u32
-    assert b.quad_vao == 0u32
-    assert b.quad_vbo == 0u32
-    assert b.quad_ebo == 0u32
-    assert b.quad_cap == 0u32
-    assert b.baked_count == 0u64
-    assert b.bakes_this_frame == 0u32
-    assert b.frame_budget == MAX_BAKES_PER_FRAME
-    assert MAX_BAKES_PER_FRAME == 4u32
-    assert b.pending_count() == 0u32
-    assert !b.last_baked_was_missing
-
-    assert ICON_BAKE_SIZE == 64i32
-    assert ICON_BAKE_BYTES == 16_384u64
-    assert ICON_BAKE_SIZE.to_u32() == ICON_TILE_SIZE
-
+test "an icon job has nothing to draw when its UV rectangles have no area" {
     let uv: [f32; 4] = [0.0f32, 0.0f32, 0.0625f32, 0.0625f32]
-    let j_cube: IconBakeJob = IconBakeJob.uniform_cube(42u32, uv, 0xFFFF_FFFFu32)
-    assert j_cube.def_id == 42u32
-    assert !j_cube.is_flat_2d
-    assert !IconBakeJob.is_empty_uv(j_cube)
-    assert j_cube.tint_rgba == 0xFFFF_FFFFu32
-    let f: u64 = 0u64
-    while f < 6u64 {
-        assert j_cube.face_uvs[f][2] == 0.0625f32
-        f += 1u64
-    }
+    assert !IconBakeJob.is_empty_uv(IconBakeJob.uniform_cube(42u32, uv, 0xFFFF_FFFFu32))
+    assert !IconBakeJob.is_empty_uv(IconBakeJob.flat(99u32, uv, 0xFFFF_FFFFu32))
+    assert IconBakeJob.is_empty_uv(IconBakeJob.missing(7u32))
+    assert IconBakeJob.is_empty_uv(IconBakeJob.flat(1u32, [0.5f32, 0.0f32, 0.5f32, 1.0f32], 0xFFFF_FFFFu32))
+    assert IconBakeJob.is_empty_uv(IconBakeJob.flat(1u32, [0.0f32, 0.0f32, std.f32.from_bits(0x7FC0_0000u32), 1.0f32], 0xFFFF_FFFFu32))
 
-    let j_flat: IconBakeJob = IconBakeJob.flat(99u32, [0.25f32, 0.5f32, 0.5f32, 0.75f32], 0x80FF_40CCu32)
-    assert j_flat.def_id == 99u32
-    assert j_flat.is_flat_2d
-    assert !IconBakeJob.is_empty_uv(j_flat)
-    assert j_flat.face_uvs[0][0] == 0.25f32
-    assert j_flat.face_uvs[0][3] == 0.75f32
-
-    let j_miss: IconBakeJob = IconBakeJob.missing(7u32)
-    assert j_miss.def_id == 7u32
-    assert IconBakeJob.is_empty_uv(j_miss)
-
-    let rgba: (f32, f32, f32, f32) = icon_unpack_rgba_f32(0xFF80_00CCu32)
-    assert ib_test_near(rgba.0, 1.0f32, 1.0e-5f32)
-    assert ib_test_near(rgba.1, 128.0f32 / 255.0f32, 1.0e-5f32)
-    assert ib_test_near(rgba.2, 0.0f32, 1.0e-5f32)
-    assert ib_test_near(rgba.3, 204.0f32 / 255.0f32, 1.0e-5f32)
-    assert icon_tint_rgb(0x385DC6u32) == 0x385D_C6FFu32
+    // One drawable face is enough for a cube.
+    let one_face: IconBakeJob = IconBakeJob.missing(8u32)
+    one_face.is_flat_2d = false
+    assert IconBakeJob.is_empty_uv(one_face)
+    one_face.face_uvs[5] = uv
+    assert !IconBakeJob.is_empty_uv(one_face)
 }
 
 test "build_isometric_mvp is orthographic, row-orthogonal, and fits cube corners" {
@@ -294,25 +250,140 @@ test "bake_cube_software_rgba8 rasterizes isometric cube with exact shading rati
     assert flipped[flipped_top_o + 1u64] == 255u8
 }
 
-test "VSH_ICON_BAKE and FSH_ICON_BAKE satisfy GLSL 330 core markers" {
-    let shaders: [str; 2] = [VSH_ICON_BAKE, FSH_ICON_BAKE]
-    let i: u64 = 0u64
-    while i < 2u64 {
-        let src: str = shaders[i]
-        assert src.starts_with("#version 330 core")
-        assert !src.contains("layout(binding")
-        assert !src.contains("/*")
-        assert !src.contains("*/")
-        assert !src.contains("buffer ")
-        i += 1u64
+test "the GPU icon shader shades faces like the software rasterizer" {
+    // Down, up, north, south, west, east: `icon_face_shade` in the order of `ICON_BAKE_FACE_*`.
+    assert VSH_ICON_BAKE.contains("const float FACE_SHADE[6] = float[6](0.5, 1.0, 0.6, 0.6, 0.8, 0.8);")
+}
+
+test "IconBaker draws a job into its own framebuffer with the job's UVs and tint and restores GL state" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        gl_api.mock_gl_record(s)
+        let baker: IconBaker = IconBaker.new()
+        assert baker.init_gpu()
+        gl_api.GlDispatch.bind_fbo(77u32, 1920i32, 1080i32)
+        gl_api.GlDispatch.bind_tex2d(0u32, 78u32)
+        let host_state: gl_api.SavedGlState = gl_api.mock_gl_state(s)
+
+        let cube: IconBakeJob = IconBakeJob.uniform_cube(1u32, [0.0f32, 0.0f32, 1.0f32, 1.0f32], 0xFF80_00CCu32)
+        let f: u64 = 0u64
+        while f < 6u64 {
+            cube.face_uvs[f][0] = f.to_f32() * 0.125f32
+            f += 1u64
+        }
+        gl_api.mock_gl_record(s)
+        assert baker.bake_cube_icon(cube, 500u32)
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert draws.len() == 1u64
+        let d: gl_api.MockDrawRecord = draws[0u64]
+        assert d.fbo == baker.fbo && d.viewport == [0i32, 0i32, 64i32, 64i32]
+        assert d.program == baker.prog && d.vao == baker.vao && d.count == 1u32 && d.index_count == 36u32
+        assert d.tex2d[0u64] == 500u32
+        assert gl_api.mock_gl_state(s) == host_state
+
+        // Transparent background and a fresh depth buffer, or the previous icon shows through.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.clears.len() == 2u64
+            assert st.clears[0u64].tag == .ClearColor && st.clears[0u64].value == [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            assert st.clears[1u64].tag == .ClearDepth && st.clears[1u64].value[0u64] == 1.0f32
+            assert st.clears[0u64].fbo == d.fbo && st.clears[1u64].fbo == d.fbo && st.clears[1u64].call < d.call
+        })
+
+        let names: [str; 6] = ["uFaceUv[0]", "uFaceUv[1]", "uFaceUv[2]", "uFaceUv[3]", "uFaceUv[4]", "uFaceUv[5]"]
+        f = 0u64
+        while f < 6u64 {
+            assert gl_api.mock_gl_uniform(s, baker.prog, names[f]).view_of() == [f.to_f32() * 0.125f32, 0.0f32, 1.0f32, 1.0f32]
+            f += 1u64
+        }
+        let tint: Vec<f32> = gl_api.mock_gl_uniform(s, baker.prog, "uTint")
+        assert tint[0u64] == 1.0f32 && ib_test_near(tint[1u64], 0.50196f32, 1.0e-5f32)
+        assert tint[2u64] == 0.0f32 && ib_test_near(tint[3u64], 0.8f32, 1.0e-5f32)
+        assert gl_api.mock_gl_uniform(s, baker.prog, "uAtlas").view_of() == [0.0f32]
+        assert gl_api.mock_gl_uniform(s, baker.prog, "uFlat2d").view_of() == [0.0f32]
+        assert gl_api.mock_gl_uniform(s, baker.prog, "uMvp").view_of() == build_isometric_mvp()
+        assert baker.bake_cube_icon(IconBakeJob.flat(2u32, [0.0f32, 0.0f32, 1.0f32, 1.0f32], 0xFFFF_FFFFu32), 500u32)
+        assert gl_api.mock_gl_uniform(s, baker.prog, "uFlat2d").view_of() == [1.0f32]
+        assert gl_api.mock_gl_undeclared_names(s).len() == 0u64
+
+        // Model quads carry their UVs in the vertices, so the face rectangles must be neutral again.
+        gl_api.mock_gl_record(s)
+        let sprites: [chunk.SpriteRect; 0] = []
+        assert baker.bake_mmdl_quads_gpu(ib_test_make_cube_quads(), sprites, 501u32, 0x00FF_00FFu32)
+        let quad_draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert quad_draws.len() == 1u64
+        let q: gl_api.MockDrawRecord = quad_draws[0u64]
+        assert q.fbo == baker.fbo && q.vao == baker.quad_vao && q.index_count == 36u32 && q.tex2d[0u64] == 501u32
+        f = 0u64
+        while f < 6u64 {
+            assert gl_api.mock_gl_uniform(s, baker.prog, names[f]).view_of() == [0.0f32, 0.0f32, 1.0f32, 1.0f32]
+            f += 1u64
+        }
+        assert gl_api.mock_gl_uniform(s, baker.prog, "uFlat2d").view_of() == [0.0f32]
+        assert gl_api.mock_gl_uniform(s, baker.prog, "uTint").view_of() == [0.0f32, 1.0f32, 0.0f32, 1.0f32]
+        assert gl_api.mock_gl_count_calls(s, .ClearColor) == 1u64 && gl_api.mock_gl_count_calls(s, .ClearDepth) == 1u64
+        assert gl_api.mock_gl_state(s) == host_state
+        // Two triangles per quad, each quad four vertices on.
+        let idx: Vec<u8> = gl_api.mock_gl_read_buffer(s, baker.quad_ebo, 24u64, 24u64)
+        let want_idx: [u32; 6] = [4u32, 5u32, 6u32, 4u32, 6u32, 7u32]
+        let i: u64 = 0u64
+        while i < 6u64 {
+            assert wire.get_u32_le(idx.view_of(), i * 4u64) == want_idx[i]
+            i += 1u64
+        }
+        baker.destroy_gpu()
     }
-    assert VSH_ICON_BAKE.contains("uniform mat4 uMvp;")
-    assert VSH_ICON_BAKE.contains("uniform vec4 uFaceUv[6];")
-    assert VSH_ICON_BAKE.contains("uniform int uFlat2d;")
-    assert VSH_ICON_BAKE.contains("FACE_SHADE")
-    assert FSH_ICON_BAKE.contains("uniform sampler2D uAtlas;")
-    assert FSH_ICON_BAKE.contains("uniform vec4 uTint;")
-    assert FSH_ICON_BAKE.contains("discard;")
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "IconBaker frees everything it created when any single GL allocation fails" {
+    let s = gl_api.mock_gl_new()
+    let sprites: [chunk.SpriteRect; 0] = []
+    provide { gl_api.MockGlDispatch(s) } {
+        // Colour texture, depth buffer, framebuffer, program, three buffers, vertex array.
+        let failing: u64 = 0u64
+        while failing < 8u64 {
+            gl_api.mock_gl_fail_alloc_after(s, failing)
+            let broken: IconBaker = IconBaker.new()
+            assert !broken.init_gpu() && !broken.ready
+            assert !gl_api.mock_gl_disarm_alloc_failure(s)
+            assert gl_api.mock_gl_is_clean(s)
+            failing += 1u64
+        }
+
+        // The model quad buffers are created on first use: vertices, indices, vertex array.
+        let baker: IconBaker = IconBaker.new()
+        assert baker.init_gpu()
+        let live: u64 = gl_api.mock_gl_live_count(s)
+        assert live == 8u64
+        let failing_quad: u64 = 0u64
+        while failing_quad < 3u64 {
+            gl_api.mock_gl_fail_alloc_after(s, failing_quad)
+            assert !baker.bake_mmdl_quads_gpu(ib_test_make_cube_quads(), sprites, 500u32, 0xFFFF_FFFFu32)
+            assert !gl_api.mock_gl_disarm_alloc_failure(s)
+            assert gl_api.mock_gl_live_count(s) == live
+            failing_quad += 1u64
+        }
+
+        // A bigger model replaces the quad buffers instead of adding to them.
+        assert baker.bake_mmdl_quads_gpu(ib_test_make_cube_quads(), sprites, 500u32, 0xFFFF_FFFFu32)
+        assert gl_api.mock_gl_live_count(s) == live + 3u64
+        let one: MmdlQuad = ib_test_make_mmdl_up_quad()
+        let many: Vec<u8> = Vec.filled<u8>(40u64 * ICON_MMDL_QUAD_BYTES, 0u8)
+        let i: u64 = 0u64
+        while i < 40u64 {
+            assert write_mmdl_quad_le(mut many.view_of_mut(), i * ICON_MMDL_QUAD_BYTES, one)
+            i += 1u64
+        }
+        assert baker.bake_mmdl_bytes_gpu(many.view_of(), 500u32, 0xFFFF_FFFFu32)
+        assert baker.quad_cap >= 40u32 && gl_api.mock_gl_live_count(s) == live + 3u64
+        assert baker.init_gpu()
+        assert gl_api.mock_gl_live_count(s) == live
+        baker.destroy_gpu()
+        baker.destroy_gpu()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }
 
 test "ItemIconAtlas.new_array packs 2,048 slots cleanly across all 8 layers" {
@@ -491,7 +562,20 @@ test "ItemIconAtlas GL lifecycle, tex_sub_image_3d hook, and layer upload via Mo
         assert atlas.init_gpu()
         assert atlas.gpu_ready && atlas.tex_array != 0u32 && atlas.filter == gl_api.GL_NEAREST
         let tex_id: u32 = atlas.tex_array
-        assert ib_test_count_tag(s, gl_api.GlCallTag.CreateTex2dArray) == 2u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
+            assert st.tex2d_allocs.len() == 1u64
+            assert st.tex2d_allocs[0u64] == gl_api.MockTex2dRecord {
+                tex: tex_id,
+                w: 1024i32,
+                h: 1024i32,
+                internal_fmt: gl_api.GL_RGBA8,
+                fmt: gl_api.GL_RGBA,
+                ty: gl_api.GL_UNSIGNED_BYTE,
+                filter: gl_api.GL_NEAREST,
+                wrap: gl_api.GL_CLAMP_TO_EDGE,
+                layers: 8i32,
+            }
+        })
 
         let entry: IconAtlasEntry = match atlas.entry_for_slot((5u32 * 256u32 + 7u32 * 16u32 + 3u32).to_u16()) {
             .Some(v) => v,
@@ -538,10 +622,13 @@ test "ItemIconAtlas GL lifecycle, tex_sub_image_3d hook, and layer upload via Mo
         assert icon_blit_tile_into_layer(mut layer_buf.view_of_mut(), 3u8, 7u8, 64u32, tile.view_of())
         let check_off: u64 = (448u64 * 1024u64 + 192u64) * 4u64
         assert layer_buf[check_off] == 0x11u8 && layer_buf[check_off + 1u64] == 0x22u8
+        assert !icon_blit_tile_into_layer(mut layer_buf.view_of_mut(), 3u8, 7u8, 64u32, short_tile.view_of())
+        assert !icon_blit_tile_into_layer(mut layer_buf.view_of_mut(), 16u8, 7u8, 64u32, tile.view_of())
         atlas.mark_layer_dirty(5u8)
+        atlas.mark_layer_dirty(6u8)
         assert atlas.is_layer_dirty(5u8)
         assert atlas.upload_layer_gpu(5u8, layer_buf.view_of())
-        assert !atlas.is_layer_dirty(5u8)
+        assert !atlas.is_layer_dirty(5u8) && atlas.is_layer_dirty(6u8)
         assert ib_test_count_tag(s, gl_api.GlCallTag.UploadTex2dArrayLayer) == 1u32
         assert !atlas.upload_layer_gpu(8u8, layer_buf.view_of())
 
@@ -649,6 +736,7 @@ test "IconBaker deduplicates keys and enqueue_visible promotes icons to front" {
     assert b.drain_frame_budget(mut out.view_of_mut()) == 4u32
     assert out[0].key == 888u64 && out[0].visible
     assert out[1].key == 777u64 && !out[1].visible
+    assert out[2].key == 1u64 && out[3].key == 3u64
 
     b.clear_queue()
     assert b.pending_count() == 0u32
@@ -711,8 +799,10 @@ test "2D sprite nearest upscaling, alpha cutout, RGB tinting, compositing, and m
     assert icon_bake_sprite_rgb_rgba8(src.view_of(), 16u32, 16u32, .None, 64u32, mut dst.view_of_mut())
     assert dst[p_a] == 255u8 && dst[p_a + 1u64] == 255u8 && dst[p_a + 2u64] == 255u8
 
-    // Overlay composite replaces only opaque texels (e.g. spawn egg spots or potion rim).
+    // Overlay composite replaces only opaque texels (e.g. spawn egg spots or potion rim), and texel
+    // (1, 2) of the overlay is just below the cutout.
     let overlay: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    overlay[t_white + 3u64] = 25u8
     overlay[t_cut + 0u64] = 255u8
     overlay[t_cut + 1u64] = 255u8
     overlay[t_cut + 2u64] = 255u8
@@ -763,6 +853,15 @@ test "MMDL quad codec, locator, oct normal, and mesh packing" {
     assert icon_dominant_face(n_up.0, n_up.1, n_up.2) == ICON_BAKE_FACE_UP
     let n_east: (f32, f32, f32) = icon_decode_oct_u16(0x007Fu16)
     assert icon_dominant_face(n_east.0, n_east.1, n_east.2) == ICON_BAKE_FACE_EAST
+    // -127 is 0x81. The octahedron's corners fold onto -Z, its centre is +Z.
+    let n_down: (f32, f32, f32) = icon_decode_oct_u16(0x8100u16)
+    assert icon_dominant_face(n_down.0, n_down.1, n_down.2) == ICON_BAKE_FACE_DOWN
+    let n_west: (f32, f32, f32) = icon_decode_oct_u16(0x0081u16)
+    assert icon_dominant_face(n_west.0, n_west.1, n_west.2) == ICON_BAKE_FACE_WEST
+    let n_north: (f32, f32, f32) = icon_decode_oct_u16(0x7F81u16)
+    assert icon_dominant_face(n_north.0, n_north.1, n_north.2) == ICON_BAKE_FACE_NORTH
+    let n_south: (f32, f32, f32) = icon_decode_oct_u16(0u16)
+    assert icon_dominant_face(n_south.0, n_south.1, n_south.2) == ICON_BAKE_FACE_SOUTH
 
     let q: MmdlQuad = ib_test_make_mmdl_up_quad()
     let qbuf: [u8; 32] = [0u8; 32]
@@ -786,6 +885,26 @@ test "MMDL quad codec, locator, oct normal, and mesh packing" {
     wire.put_u32_le(mut bad_blob.view_of_mut(), 0u64, ICON_MMDL_MAGIC)
     wire.put_u32_le(mut bad_blob.view_of_mut(), 4u64, 2u32)
     assert locate_mmdl_model_quads(bad_blob.view_of(), 0xCAFE_BABEu64) is .None
+    // Entry count, quad section, quad offset, and quad count that point outside the 72 byte blob, or
+    // the quad section back into the entry table.
+    let hostile: [(u64, u32); 6] = [
+        (8u64, 3u32),
+        (8u64, 65_536u32),
+        (12u64, 16u32),
+        (12u64, 73u32),
+        (24u64, 1u32),
+        (24u64, 0xFFFF_FFFFu32),
+    ]
+    let hi: u64 = 0u64
+    while hi < 6u64 {
+        let hostile_blob: Vec<u8> = ib_test_make_mmdl_blob(0xCAFE_BABEu64, q)
+        wire.put_u32_le(mut hostile_blob.view_of_mut(), hostile[hi].0, hostile[hi].1)
+        assert locate_mmdl_model_quads(hostile_blob.view_of(), 0xCAFE_BABEu64) is .None
+        hi += 1u64
+    }
+    let two_quads: Vec<u8> = ib_test_make_mmdl_blob(0xCAFE_BABEu64, q)
+    wire.put_u16_le(mut two_quads.view_of_mut(), 32u64, 2u16)
+    assert locate_mmdl_model_quads(two_quads.view_of(), 0xCAFE_BABEu64) is .None
 
     let verts: Vec<u8> = Vec.filled<u8>(6u64 * 128u64, 0u8)
     let idxs: Vec<u8> = Vec.filled<u8>(6u64 * 24u64, 0u8)
@@ -797,6 +916,22 @@ test "MMDL quad codec, locator, oct normal, and mesh packing" {
     assert ib_test_near(mv0.pos[2], -1.0f32, 1.0e-4f32)
     assert mv0.joints[0] == ICON_BAKE_FACE_UP.to_u8()
     assert mv0.joints[1] == 0u8 && mv0.joints[2] == 0u8
+    // Corners walk the UV rectangle; one rotation step starts the walk one corner later.
+    assert mv0.uv == [4096u16, 8192u16]
+    let turned: MmdlQuad = q
+    turned.uv_rot_flags = 1u8
+    turned.tint_idx = 0xFFu8
+    turned.emissive = 1u8
+    let turned_bytes: [u8; 32] = [0u8; 32]
+    assert write_mmdl_quad_le(mut turned_bytes, 0u64, turned)
+    assert pack_mmdl_bytes_mesh(turned_bytes, mut verts.view_of_mut(), mut idxs.view_of_mut()) == 1u32
+    let walk: [[u16; 2]; 4] = [[12288u16, 8192u16], [12288u16, 16384u16], [4096u16, 16384u16], [4096u16, 8192u16]]
+    let vi: u64 = 0u64
+    while vi < 4u64 {
+        let .Some(mv) = read_mesh_vertex_le(verts.view_of(), vi * MESH_VERTEX_BYTES) else { assert false; return }
+        assert mv.uv == walk[vi] && mv.joints[1] == 1u8 && mv.joints[2] == 1u8
+        vi += 1u64
+    }
 
     let cube: [chunk.BakedModelQuad; 6] = ib_test_make_cube_quads()
     let sprites: [chunk.SpriteRect; 1] = [chunk.SpriteRect { u0: 0u16, v0: 0u16, u1: 32_768u16, v1: 32_768u16 }]
@@ -943,19 +1078,6 @@ test "IconBaker bakes MMDL 3D block, reads back via read_pixels_sync, and proces
         let layer_buf: Vec<u8> = Vec.filled<u8>(ICON_ATLAS_LAYER_BYTES, 0u8)
         assert baker.upload_last_baked_to_layer(mut a32, e32, mut layer_buf.view_of_mut())
         a32.destroy_gpu()
-
-        // 6. Partial alloc failures during init_gpu and MMDL buffer creation leak zero handles.
-        let b_fail: IconBaker = IconBaker.new()
-        gl_api.mock_gl_fail_next_alloc(s)
-        assert !b_fail.init_gpu()
-        b_fail.destroy_gpu()
-
-        let b_mfail: IconBaker = IconBaker.new()
-        assert b_mfail.init_gpu()
-        gl_api.mock_gl_fail_next_alloc(s)
-        assert !b_mfail.bake_mmdl_quads_gpu(cube, sprites, src_tex, 0xFFFF_FFFFu32)
-        assert b_mfail.quad_cap == 0u32 && b_mfail.quad_vao == 0u32
-        b_mfail.destroy_gpu()
 
         gl_api.GlDispatch.delete_tex2d(src_tex)
         baker.destroy_gpu()

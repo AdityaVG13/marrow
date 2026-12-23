@@ -1,10 +1,10 @@
 namespace content
 
 // Pure-Blood, zero-capability (`caps: []`) deterministic multi-pack `MCNT` v1 merge.
-// Validates every input `MCNT` blob, merges all 16 definition tables into one sorted
-// `ContentPackBuilder` (assigning strictly contiguous `0..N-1` indices per table),
-// and remaps trailing `MSHP`, `MSH2`, and `MBSP` blockstate-property indices via
-// canonical `id_hash` lookup against the merged `TBL_STATE_PROP` table.
+// Merges all 16 definition tables of every input into one sorted `ContentPackBuilder`
+// (assigning strictly contiguous `0..N-1` indices per table), and remaps trailing `MSHP`,
+// `MSH2`, and `MBSP` blockstate-property indices via canonical `id_hash` lookup against the
+// merged `TBL_STATE_PROP` table.
 
 /// Errors returned by `merge_content_packs_strict` and `merge_content_packs_keep_first`.
 @derive(Copy, Eq)
@@ -27,351 +27,174 @@ pub enum ContentMergeError {
     }
     /// Combined `MBSP` block-to-state-property index pool exceeded `65,535` entries.
     PropPoolOverflow
+    /// `merge_content_packs_keep_first` found no input blob it could read.
+    NoReadableInput
 }
 
-priv struct MergeSeen {
-    pub tables: [Map<u64, bool>; 16],
+priv fn pool_text(view: ContentPackView, raw: [u8], off: u32, len: u32) -> str {
+    std.text.from_utf8_lossy(view.read_str(raw, off, len))
 }
 
-priv fn MergeSeen.new() -> MergeSeen {
-    MergeSeen {
-        tables: [
-            Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(),
-            Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(),
-            Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(),
-            Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(), Map.new<u64, bool>(),
-        ],
+priv fn copy_block(
+    raw: [u8],
+    view: ContentPackView,
+    block_idx: u32,
+    ns: str,
+    path: str,
+    def: BlockDef,
+    mut b: ContentPackBuilder,
+) {
+    let seq: u64 = b.blocks.len()
+    b.add_block_with_shape(ns, path, def, view.block_shape(raw, block_idx))
+    if view.block_state_props(raw, block_idx) is .Some(span) {
+        let prop_hashes: Vec<u64> = Vec.with_capacity<u64>(span.prop_count.to_u64())
+        let i: u8 = 0u8
+        while i < span.prop_count {
+            if view.linked_state_prop(raw, span, i) is .Some(prop) {
+                prop_hashes.push(prop.id_hash)
+            }
+            i += 1u8
+        }
+        stage_block_prop_links(mut b, seq, prop_hashes.view_of())
     }
 }
 
-priv fn split_mcnt_id(raw: [u8]) -> Option<(str, str)> {
-    let n: u64 = raw.len()
+priv fn copy_multi_box_shapes(raw: [u8], kept_blocks: Map<u32, u64>, mut b: ContentPackBuilder) {
+    let msh2: [u8] = mcnt_msh2_slice(raw)
+    let entry_count: u64 = msh2_entry_count(msh2).to_u64()
+    let pool_off: u64 = MSH2_HEADER_BYTES + entry_count * MSH2_INDEX_ENTRY_BYTES
     let i: u64 = 0u64
-    while i < n && raw[i] != ':' {
+    while i < entry_count {
+        let entry: u64 = MSH2_HEADER_BYTES + i * MSH2_INDEX_ENTRY_BYTES
+        if kept_blocks.lookup(wire.get_u32_le(msh2, entry)) is .Some(seq) {
+            let state_key: u16 = wire.get_u16_le(msh2, entry + 4u64)
+            let channel: u8 = msh2[entry + 6u64]
+            let boxes_off: u64 = pool_off + wire.get_u32_le(msh2, entry + 8u64).to_u64() * MSH2_BOX_BYTES
+            let box_count: u32 = wire.get_u32_le(msh2, entry + 12u64)
+            let boxes: Vec<QuarterBox> = Vec.with_capacity<QuarterBox>(box_count.to_u64())
+            let bi: u32 = 0u32
+            while bi < box_count {
+                if msh2_read_box(msh2, boxes_off, bi) is .Some(qb) {
+                    boxes.push(qb)
+                }
+                bi += 1u32
+            }
+            stage_block_boxes(mut b, seq, state_key, channel, boxes.view_of())
+        }
         i += 1u64
     }
-    if i == 0u64 || i + 1u64 >= n {
-        return .None
-    }
-    try {
-        let ns: str = std.text.from_utf8_slice(raw[0u64..i])?
-        let path: str = std.text.from_utf8_slice(raw[i + 1u64..n])?
-        .Some((move ns, move path))
-    } catch {
-        std.Malformed { .. } => .None,
-    }
 }
 
-priv fn read_mcnt_utf8(raw: [u8]) -> Option<str> {
-    if raw.len() == 0u64 {
-        return .Some("")
-    }
-    try {
-        .Some(std.text.from_utf8_slice(raw)?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-}
-
-priv fn claim_merge_id(
-    mut seen: MergeSeen,
-    slot_idx: u32,
-    table_idx: u64,
-    key: u64,
-    reject_dups: bool,
-) -> Result<bool, ContentMergeError> {
-    if seen.tables[table_idx].contains(key) {
-        if reject_dups {
-            return .Err(.DuplicateId {
-                slot_idx: slot_idx,
-                table_idx: table_idx.to_u32(),
-                id_hash: key,
-            })
+priv fn copy_record(
+    raw: [u8],
+    view: ContentPackView,
+    table: u64,
+    idx: u32,
+    at: u64,
+    ns: str,
+    path: str,
+    mut b: ContentPackBuilder,
+) {
+    if table == TBL_BLOCK {
+        copy_block(raw, view, idx, ns, path, decode_block(raw, at), mut b)
+    } else if table == TBL_ITEM {
+        b.add_item(ns, path, decode_item(raw, at))
+    } else if table == TBL_FLUID {
+        b.add_fluid(ns, path, decode_fluid(raw, at))
+    } else if table == TBL_CHEMICAL {
+        b.add_chemical(ns, path, decode_chemical(raw, at))
+    } else if table == TBL_ENTITY {
+        b.add_entity(ns, path, decode_entity(raw, at))
+    } else if table == TBL_ENCHANTMENT {
+        b.add_enchantment(ns, path, decode_enchantment(raw, at))
+    } else if table == TBL_EFFECT {
+        b.add_effect(ns, path, decode_effect(raw, at))
+    } else if table == TBL_DAMAGE_TYPE {
+        b.add_damage_type(ns, path, decode_damage_type(raw, at))
+    } else if table == TBL_SOUND {
+        let d: SoundDef = decode_sound(raw, at)
+        b.add_sound(ns, path, pool_text(view, raw, d.subtitle_off, d.subtitle_len), d)
+    } else if table == TBL_PARTICLE {
+        b.add_particle(ns, path, decode_particle(raw, at))
+    } else if table == TBL_BIOME {
+        b.add_biome(ns, path, decode_biome(raw, at))
+    } else if table == TBL_DIMENSION {
+        b.add_dimension(ns, path, decode_dimension(raw, at))
+    } else if table == TBL_CREATIVE_TAB {
+        let d: CreativeTabDef = decode_creative_tab(raw, at)
+        b.add_creative_tab(ns, path, pool_text(view, raw, d.title_off, d.title_len), d)
+    } else if table == TBL_KEYBIND {
+        if decode_keybind(raw, at, view.str_pool_off.to_u64(), view.str_pool_len.to_u64()) is .Some(d) {
+            b.add_keybind(ns, path, pool_text(view, raw, d.category_off, d.category_len), d)
         }
-        return .Ok(false)
+    } else if table == TBL_ADVANCEMENT {
+        let d: AdvancementDef = decode_advancement(raw, at)
+        let title: str = pool_text(view, raw, d.title_off, d.title_len)
+        b.add_advancement(ns, path, title, pool_text(view, raw, d.desc_off, d.desc_len), d)
+    } else if table == TBL_STATE_PROP {
+        let d: StatePropSpec = decode_state_prop(raw, at)
+        b.add_state_prop(ns, path, pool_text(view, raw, d.values_off, d.values_len), d)
     }
-    seen.tables[table_idx].insert(key, true)
-    .Ok(true)
 }
 
-priv fn merge_one_blob(
+priv fn merge_blob(
     slot_idx: u32,
     raw: [u8],
     view: ContentPackView,
+    strict: bool,
+    mut seen: Vec<Set<u64>>,
     mut b: ContentPackBuilder,
-    mut seen: MergeSeen,
-    reject_dups: bool,
 ) -> Result<(), ContentMergeError> {
-    let has_shapes: bool = block_shape_count(raw) > 0u32
-    let has_props: bool = block_state_prop_count(raw) > 0u32
-    let accepted_idx: Map<u32, u64> = Map.new<u32, u64>()
-    let accepted_ns: Vec<str> = Vec.new<str>()
-    let accepted_path: Vec<str> = Vec.new<str>()
-
-    let bn: u32 = view.count(TBL_BLOCK)
-    let bi: u32 = 0u32
-    while bi < bn {
-        let .Some(d) = block_at(raw, bi) else {
-            return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds })
-        }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else {
-            return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket })
-        }
-        let key: u64 = id_hash(ns, path)
-        let keep: bool = match claim_merge_id(mut seen, slot_idx, TBL_BLOCK, key, reject_dups) {
-            .Ok(v) => v,
-            .Err(e) => return .Err(e),
-        }
-        if keep {
-            if has_shapes {
-                b.add_block_with_shape(ns, path, d, block_shape_at(raw, bi))
-            } else {
-                b.add_block(ns, path, d)
-            }
-            if has_props {
-                if read_block_state_props(raw, bi) is .Some(span) && span.prop_count > 0u8 {
-                    let hashes: Vec<u64> = Vec.with_capacity<u64>(span.prop_count.to_u64())
-                    let pi: u8 = 0u8
-                    while pi < span.prop_count {
-                        let .Some(sp) = block_state_prop_at(raw, bi, pi) else {
-                            return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds })
-                        }
-                        let dup: bool = false
-                        let hi: u64 = 0u64
-                        while hi < hashes.len() {
-                            if hashes[hi] == sp.id_hash {
-                                dup = true
-                                break
-                            }
-                            hi += 1u64
-                        }
-                        if !dup {
-                            hashes.push(sp.id_hash)
-                        }
-                        pi += 1u8
+    // Source block index to builder position, for the blocks this blob won.
+    let kept_blocks: Map<u32, u64> = Map.new<u32, u64>()
+    let counted_texts: u64 = b.pool_strs.len()
+    let text_bytes: u64 = 0u64
+    let table: u64 = 0u64
+    while table < TABLE_COUNT {
+        let count: u32 = view.count(table)
+        let idx: u32 = 0u32
+        while idx < count {
+            let at: u64 = view.tab_off[table].to_u64() + idx.to_u64() * view.tab_stride[table].to_u64()
+            let full_id: [u8] = view.read_str(raw, wire.get_u32_le(raw, at + 8u64), wire.get_u32_le(raw, at + 12u64))
+            if split_content_id(full_id) is .Some((ns, path)) {
+                let key: u64 = id_hash(ns, path)
+                if seen[table].insert(key) {
+                    if table == TBL_BLOCK {
+                        kept_blocks.insert(idx, b.blocks.len())
                     }
-                    if hashes.len() > 0u64 {
-                        let _ok: bool = b.set_block_state_props(ns, path, hashes.view_of())
+                    copy_record(raw, view, table, idx, at, ns, path, mut b)
+                    // The builder keeps each text once, so whole pool strings can never add up to more
+                    // than the pool. Records that point into the middle of each other's text can.
+                    while counted_texts < b.pool_strs.len() {
+                        text_bytes += b.pool_strs[counted_texts].len()
+                        counted_texts += 1u64
                     }
+                    if text_bytes > view.str_pool_len.to_u64() {
+                        return .Err(.InvalidInput { slot_idx: slot_idx, error: .PoolOutOfBounds })
+                    }
+                } else if strict {
+                    return .Err(.DuplicateId { slot_idx: slot_idx, table_idx: table.to_u32(), id_hash: key })
                 }
+            } else if strict {
+                return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket })
             }
-            let pos: u64 = accepted_ns.len()
-            accepted_idx.insert(bi, pos)
-            accepted_ns.push(move ns)
-            accepted_path.push(move path)
+            idx += 1u32
         }
-        bi += 1u32
+        table += 1u64
     }
-
-    let msh2: [u8] = mcnt_msh2_slice(raw)
-    if msh2.len() >= MSH2_HEADER_BYTES && msh2_verify(msh2) && accepted_ns.len() > 0u64 {
-        let ec: u32 = msh2_entry_count(msh2)
-        let pool_off: u64 = MSH2_HEADER_BYTES + ec.to_u64() * MSH2_INDEX_ENTRY_BYTES
-        let ei: u32 = 0u32
-        while ei < ec {
-            let off: u64 = MSH2_HEADER_BYTES + ei.to_u64() * MSH2_INDEX_ENTRY_BYTES
-            let blk_i: u32 = wire.get_u32_le(msh2, off)
-            if accepted_idx.lookup(blk_i) is .Some(pos) {
-                let state_key: u16 = wire.get_u16_le(msh2, off + 4u64)
-                let channel: u8 = msh2[off + 6u64]
-                let first_box: u32 = wire.get_u32_le(msh2, off + 8u64)
-                let box_count: u32 = wire.get_u32_le(msh2, off + 12u64)
-                let boxes: Vec<QuarterBox> = Vec.with_capacity<QuarterBox>(box_count.to_u64())
-                let byte_off: u64 = pool_off + first_box.to_u64() * MSH2_BOX_BYTES
-                let qi: u32 = 0u32
-                while qi < box_count {
-                    if msh2_read_box(msh2, byte_off, qi) is .Some(qb) {
-                        boxes.push(qb)
-                    }
-                    qi += 1u32
-                }
-                let _ok: bool = b.set_block_shape_msh2_channel(
-                    accepted_ns[pos],
-                    accepted_path[pos],
-                    state_key,
-                    channel,
-                    boxes.view_of(),
-                )
-            }
-            ei += 1u32
-        }
-    }
-
-    let i: u32 = 0u32
-    let n: u32 = view.count(TBL_ITEM)
-    while i < n {
-        let .Some(d) = item_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_ITEM, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_item(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_FLUID)
-    while i < n {
-        let .Some(d) = fluid_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_FLUID, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_fluid(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_CHEMICAL)
-    while i < n {
-        let .Some(d) = chemical_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_CHEMICAL, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_chemical(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_ENTITY)
-    while i < n {
-        let .Some(d) = entity_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_ENTITY, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_entity(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_ENCHANTMENT)
-    while i < n {
-        let .Some(d) = enchantment_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_ENCHANTMENT, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_enchantment(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_EFFECT)
-    while i < n {
-        let .Some(d) = effect_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_EFFECT, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_effect(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_DAMAGE_TYPE)
-    while i < n {
-        let .Some(d) = damage_type_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_DAMAGE_TYPE, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_damage_type(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_SOUND)
-    while i < n {
-        let .Some(d) = sound_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_SOUND, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            let .Some(subtitle) = read_mcnt_utf8(view.read_str(raw, d.subtitle_off, d.subtitle_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-            b.add_sound(ns, path, subtitle, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_PARTICLE)
-    while i < n {
-        let .Some(d) = particle_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_PARTICLE, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_particle(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_BIOME)
-    while i < n {
-        let .Some(d) = biome_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_BIOME, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_biome(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_DIMENSION)
-    while i < n {
-        let .Some(d) = dimension_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_DIMENSION, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            b.add_dimension(ns, path, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_CREATIVE_TAB)
-    while i < n {
-        let .Some(d) = creative_tab_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_CREATIVE_TAB, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            let .Some(title) = read_mcnt_utf8(view.read_str(raw, d.title_off, d.title_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-            b.add_creative_tab(ns, path, title, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_KEYBIND)
-    while i < n {
-        let .Some(d) = keybind_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_KEYBIND, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            let .Some(category) = read_mcnt_utf8(view.read_str(raw, d.category_off, d.category_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-            b.add_keybind(ns, path, category, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_ADVANCEMENT)
-    while i < n {
-        let .Some(d) = advancement_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_ADVANCEMENT, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            let .Some(title) = read_mcnt_utf8(view.read_str(raw, d.title_off, d.title_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-            let .Some(desc) = read_mcnt_utf8(view.read_str(raw, d.desc_off, d.desc_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-            b.add_advancement(ns, path, title, desc, d)
-        }
-        i += 1u32
-    }
-    i = 0u32
-    n = view.count(TBL_STATE_PROP)
-    while i < n {
-        let .Some(d) = state_prop_at(raw, i) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .TableOutOfBounds }) }
-        let .Some((ns, path)) = split_mcnt_id(view.read_str(raw, d.name_off, d.name_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-        if match claim_merge_id(mut seen, slot_idx, TBL_STATE_PROP, id_hash(ns, path), reject_dups) { .Ok(v) => v, .Err(e) => return .Err(e) } {
-            let .Some(values) = read_mcnt_utf8(view.read_str(raw, d.values_off, d.values_len)) else { return .Err(.InvalidInput { slot_idx: slot_idx, error: .MalformedPacket }) }
-            b.add_state_prop(ns, path, values, d)
-        }
-        i += 1u32
-    }
+    copy_multi_box_shapes(raw, kept_blocks, mut b)
     .Ok(())
 }
 
-priv fn merge_content_packs_inner(blobs: [Vec<u8>], reject_dups: bool) -> Result<Vec<u8>, ContentMergeError> {
-    let b: ContentPackBuilder = ContentPackBuilder.new()
-    let seen: MergeSeen = MergeSeen.new()
-    let si: u64 = 0u64
-    while si < blobs.len() {
-        let raw: [u8] = blobs[si].view_of()
-        let view: ContentPackView = match ContentPackView.open(raw) {
-            .Ok { value } => value,
-            .Err { error } => return .Err(.InvalidInput { slot_idx: si.to_u32(), error: error }),
-        }
-        match merge_one_blob(si.to_u32(), raw, view, mut b, mut seen, reject_dups) {
-            .Ok { .. } => (),
-            .Err { error } => return .Err(error),
-        }
-        si += 1u64
+priv fn new_seen_tables() -> Vec<Set<u64>> {
+    let seen: Vec<Set<u64>> = Vec.with_capacity<Set<u64>>(TABLE_COUNT)
+    while seen.len() < TABLE_COUNT {
+        seen.push(Set.new<u64>())
     }
+    seen
+}
+
+priv fn finish_merge(move b: ContentPackBuilder) -> Result<Vec<u8>, ContentMergeError> {
     match ContentPackBuilder.finish_checked(move b) {
         .Ok { value } => .Ok(move value),
         .Err { error } => match error {
@@ -382,21 +205,64 @@ priv fn merge_content_packs_inner(blobs: [Vec<u8>], reject_dups: bool) -> Result
 }
 
 /// Merges zero or more validated `MCNT` v1 blobs into one deterministic `MCNT` v1 image,
-/// rejecting any duplicate `(namespace, path)` identifier hash within or across blobs.
+/// rejecting unreadable blobs, invalid `"ns:path"` identifiers, and any duplicate
+/// `(namespace, path)` identifier hash within or across blobs.
 ///
 /// Every table in the output is sorted by canonical `id_hash` with strictly contiguous
 /// `0..N-1` indices. Trailing `MSHP`, `MSH2`, and `MBSP` blockstate-property indices are
 /// remapped against the merged sorted `TBL_BLOCK` and `TBL_STATE_PROP` tables.
 pub fn merge_content_packs_strict(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMergeError> {
-    merge_content_packs_inner(blobs, true)
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let seen: Vec<Set<u64>> = new_seen_tables()
+    let si: u64 = 0u64
+    while si < blobs.len() {
+        let raw: [u8] = blobs[si].view_of()
+        let view: ContentPackView = match ContentPackView.open(raw) {
+            .Ok { value } => value,
+            .Err { error } => return .Err(.InvalidInput { slot_idx: si.to_u32(), error: error }),
+        }
+        match merge_blob(si.to_u32(), raw, view, true, mut seen, mut b) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(error),
+        }
+        si += 1u64
+    }
+    finish_merge(move b)
 }
 
-/// Merges zero or more validated `MCNT` v1 blobs into one deterministic `MCNT` v1 image,
-/// keeping the first-seen record on duplicate `(namespace, path)` identifier hashes.
+/// Merges `MCNT` v1 blobs the way mounted packs shadow each other: the first record seen for an
+/// identifier wins, and unreadable blobs and records with an invalid `"ns:path"` identifier are
+/// skipped. Tables are sorted and remapped as in `merge_content_packs_strict`.
 ///
-/// Every table in the output is sorted by canonical `id_hash` with strictly contiguous
-/// `0..N-1` indices. Trailing `MSHP`, `MSH2`, and `MBSP` blockstate-property indices are
-/// remapped against the merged sorted `TBL_BLOCK` and `TBL_STATE_PROP` tables.
+/// When only one blob is readable its bytes are copied without being merged. Returns
+/// `.Err(.NoReadableInput)` when none are, and `.Err(.InvalidInput)` for a blob whose records
+/// point into the middle of each other's text.
 pub fn merge_content_packs_keep_first(blobs: [Vec<u8>]) -> Result<Vec<u8>, ContentMergeError> {
-    merge_content_packs_inner(blobs, false)
+    let slots: Vec<u64> = Vec.new<u64>()
+    let views: Vec<ContentPackView> = Vec.new<ContentPackView>()
+    let si: u64 = 0u64
+    while si < blobs.len() {
+        if ContentPackView.open(blobs[si].view_of()) is .Ok { value } {
+            slots.push(si)
+            views.push(value)
+        }
+        si += 1u64
+    }
+    if slots.len() == 0u64 {
+        return .Err(.NoReadableInput)
+    }
+    if slots.len() == 1u64 {
+        return .Ok(blobs[slots[0u64]].clone())
+    }
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let seen: Vec<Set<u64>> = new_seen_tables()
+    let vi: u64 = 0u64
+    while vi < slots.len() {
+        match merge_blob(slots[vi].to_u32(), blobs[slots[vi]].view_of(), views[vi], false, mut seen, mut b) {
+            .Ok { .. } => (),
+            .Err { error } => return .Err(error),
+        }
+        vi += 1u64
+    }
+    finish_merge(move b)
 }

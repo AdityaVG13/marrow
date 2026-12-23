@@ -1,0 +1,433 @@
+namespace gpu
+
+// Pure-Blood CPU reference twins and zero-allocation mathematical proof kernels for Bloodstream's
+// radiative-transfer, visibility-bitmask GI, Radiance-Cascade merging, display-transform,
+// horizon-continuity, and Nyquist anti-aliased water wave models.
+
+priv const SP_PI: f64 = 3.14159265358979323846f64
+priv const SP_TWO_PI: f64 = 6.28318530717958647692f64
+
+/// Radiance-transmittance interval `<L, T>` in Sannikov's (2024) Radiance-Cascade algebra.
+@derive(Copy)
+pub struct RadianceInterval {
+    /// Emitted / in-scattered linear RGB radiance across the interval `[a, b]`.
+    pub rad: [f64; 3],
+    /// Spectral transmittance `exp(-tau)` across `[a, b]` in `[0, 1]^3`.
+    pub trans: [f64; 3],
+}
+
+/// Rayleigh scattering phase function `3 / (16 * PI) * (1 + mu^2)`.
+@budget(max_heap_allocs: 0)
+pub fn proof_phase_rayleigh(mu: f64) -> f64 {
+    (3.0f64 / (16.0f64 * SP_PI)) * (1.0f64 + mu * mu)
+}
+
+/// Henyey-Greenstein scattering phase function `(1 - g^2) / (4 * PI * (1 + g^2 - 2*g*mu)^(3/2))`.
+@budget(max_heap_allocs: 0)
+pub fn proof_phase_hg(mu: f64, g: f64) -> f64 {
+    let g2: f64 = g * g
+    let base: f64 = std.num.max<f64>(1.0f64 + g2 - 2.0f64 * g * mu, 1.0e-9f64)
+    (1.0f64 - g2) / (4.0f64 * SP_PI * base * std.f64.sqrt(base))
+}
+
+/// Cornette-Shanks physical aerosol Mie phase function used in Hillaire (EGSR 2020).
+@budget(max_heap_allocs: 0)
+pub fn proof_phase_cornette_shanks(mu: f64, g: f64) -> f64 {
+    let g2: f64 = g * g
+    let num: f64 = 3.0f64 * (1.0f64 - g2) * (1.0f64 + mu * mu)
+    let base: f64 = std.num.max<f64>(1.0f64 + g2 - 2.0f64 * g * mu, 1.0e-9f64)
+    let den: f64 = (8.0f64 * SP_PI) * (2.0f64 + g2) * base * std.f64.sqrt(base)
+    num / den
+}
+
+/// Schneider Nubis dual-lobe Henyey-Greenstein phase `mix(HG(mu, g1), HG(mu, g2), w)`.
+@budget(max_heap_allocs: 0)
+pub fn proof_phase_dual_lobe_hg(mu: f64, g1: f64, g2: f64, weight_back: f64) -> f64 {
+    let w: f64 = std.num.clamp<f64>(weight_back, 0.0f64, 1.0f64)
+    proof_phase_hg(mu, g1) * (1.0f64 - w) + proof_phase_hg(mu, g2) * w
+}
+
+/// Integrates an azimuthally symmetric phase function over the full unit sphere `S^2`
+/// (`2 * PI * integral_{-1}^{1} P(mu) d_mu`) via composite Simpson's 1/3 quadrature (`N = 512`).
+@budget(max_heap_allocs: 0)
+pub fn proof_integrate_sphere_hg(g: f64) -> f64 {
+    let n: u64 = 4096u64
+    let h: f64 = 2.0f64 / n.to_f64()
+    let sum: f64 = proof_phase_hg(-1.0f64, g) + proof_phase_hg(1.0f64, g)
+    let i: u64 = 1u64
+    while i < n {
+        let mu: f64 = -1.0f64 + i.to_f64() * h
+        let w: f64 = if (i & 1u64) == 1u64 { 4.0f64 } else { 2.0f64 }
+        sum += w * proof_phase_hg(mu, g)
+        i += 1u64
+    }
+    SP_TWO_PI * (h / 3.0f64) * sum
+}
+
+/// Integrates Cornette-Shanks phase over `S^2` via 512-subinterval Simpson's 1/3 rule.
+@budget(max_heap_allocs: 0)
+pub fn proof_integrate_sphere_cornette_shanks(g: f64) -> f64 {
+    let n: u64 = 4096u64
+    let h: f64 = 2.0f64 / n.to_f64()
+    let sum: f64 = proof_phase_cornette_shanks(-1.0f64, g) + proof_phase_cornette_shanks(1.0f64, g)
+    let i: u64 = 1u64
+    while i < n {
+        let mu: f64 = -1.0f64 + i.to_f64() * h
+        let w: f64 = if (i & 1u64) == 1u64 { 4.0f64 } else { 2.0f64 }
+        sum += w * proof_phase_cornette_shanks(mu, g)
+        i += 1u64
+    }
+    SP_TWO_PI * (h / 3.0f64) * sum
+}
+
+/// Integrates Rayleigh phase over `S^2` via 512-subinterval Simpson's 1/3 rule.
+@budget(max_heap_allocs: 0)
+pub fn proof_integrate_sphere_rayleigh() -> f64 {
+    let n: u64 = 4096u64
+    let h: f64 = 2.0f64 / n.to_f64()
+    let sum: f64 = proof_phase_rayleigh(-1.0f64) + proof_phase_rayleigh(1.0f64)
+    let i: u64 = 1u64
+    while i < n {
+        let mu: f64 = -1.0f64 + i.to_f64() * h
+        let w: f64 = if (i & 1u64) == 1u64 { 4.0f64 } else { 2.0f64 }
+        sum += w * proof_phase_rayleigh(mu)
+        i += 1u64
+    }
+    SP_TWO_PI * (h / 3.0f64) * sum
+}
+
+/// Sannikov (2024) associative radiative-transfer merge `M(near, far) = <L_n + T_n * L_f, T_n * T_f>`.
+@budget(max_heap_allocs: 0)
+pub fn proof_rc_merge(near: RadianceInterval, far: RadianceInterval) -> RadianceInterval {
+    RadianceInterval {
+        rad: [
+            near.rad[0u64] + near.trans[0u64] * far.rad[0u64],
+            near.rad[1u64] + near.trans[1u64] * far.rad[1u64],
+            near.rad[2u64] + near.trans[2u64] * far.rad[2u64],
+        ],
+        trans: [
+            near.trans[0u64] * far.trans[0u64],
+            near.trans[1u64] * far.trans[1u64],
+            near.trans[2u64] * far.trans[2u64],
+        ],
+    }
+}
+
+/// Exact SWAR 32-bit Hamming weight matching `popcount32` in `FSH_GI_CASCADE` and `FSH_COMPOSITE`.
+@budget(max_heap_allocs: 0)
+pub fn proof_vb_popcount32(v_in: u32) -> u32 {
+    let v: u32 = v_in - ((v_in >> 1u32) & 0x5555_5555u32)
+    v = (v & 0x3333_3333u32) + ((v >> 2u32) & 0x3333_3333u32)
+    std.u32.wrapping_mul((v + (v >> 4u32)) & 0x0F0F_0F0Fu32, 0x0101_0101u32) >> 24u32
+}
+
+/// Exact 32-sector bit-range mask matching `bitRangeMask` in `FSH_GI_CASCADE` and `FSH_COMPOSITE`.
+@budget(max_heap_allocs: 0)
+pub fn proof_vb_range_mask(lo: i32, hi: i32) -> u32 {
+    let b0: i32 = std.num.clamp<i32>(lo, 0i32, 32i32)
+    let b1: i32 = std.num.clamp<i32>(hi, 0i32, 32i32)
+    let cnt: i32 = b1 - b0
+    if cnt <= 0i32 {
+        return 0u32
+    }
+    if cnt >= 32i32 {
+        return 0xFFFF_FFFFu32
+    }
+    ((1u32 << cnt.to_u32()) - 1u32) << b0.to_u32()
+}
+
+/// Jimenez et al. (2016) analytical cubic multi-bounce AO matching `gtaoMultiBounce`.
+@budget(max_heap_allocs: 0)
+pub fn proof_gtao_multibounce(v_in: f32, albedo_in: f32) -> f32 {
+    let v: f32 = std.num.clamp<f32>(v_in, 0.0f32, 1.0f32)
+    let alb: f32 = std.num.clamp<f32>(albedo_in, 0.0f32, 1.0f32)
+    let a: f32 =  2.0404f32 * alb - 0.3324f32
+    let b: f32 = -4.7951f32 * alb + 0.6417f32
+    let c: f32 =  2.7547f32 * alb + 0.6907f32
+    std.num.clamp<f32>(((a * v + b) * v + c) * v, 0.0f32, 1.0f32)
+}
+
+/// Schlick dielectric Fresnel reflectance `F0 + (1 - F0) * (1 - cos_theta)^5`.
+@budget(max_heap_allocs: 0)
+pub fn proof_schlick_fresnel(cos_theta: f32, f0: f32) -> f32 {
+    let mu: f32 = std.num.clamp<f32>(cos_theta, 0.0f32, 1.0f32)
+    let om: f32 = 1.0f32 - mu
+    let om2: f32 = om * om
+    f0 + (1.0f32 - f0) * (om2 * om2 * om)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_sanitize_pos(v: f32) -> f32 {
+    if !std.f32.is_finite(v) || v <= 0.0f32 { 0.0f32 } else { v }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_rrt_odt_fit(v: f32) -> f32 {
+    let a: f32 = v * (v + 0.0245786f32) - 0.000090537f32
+    let b: f32 = v * (0.983729f32 * v + 0.4329510f32) + 0.238081f32
+    a / std.num.max<f32>(b, 1.0e-5f32)
+}
+
+/// CPU reference twin of Stephen Hill's ACES RRT+ODT fit in `FSH_FINAL` (linear RGB -> linear RGB `[0, 1]`).
+@budget(max_heap_allocs: 0)
+pub fn proof_tonemap_aces_hill(rgb: [f32; 3]) -> [f32; 3] {
+    let r: f32 = sp_sanitize_pos(rgb[0u64]) * 1.02f32
+    let g: f32 = sp_sanitize_pos(rgb[1u64]) * 1.02f32
+    let b: f32 = sp_sanitize_pos(rgb[2u64]) * 1.02f32
+
+    // Column-major mat3 multiplication matching `acesIn * (x * 1.02)` in GLSL.
+    let a0: f32 = std.num.max<f32>(0.59719f32 * r + 0.35458f32 * g + 0.04823f32 * b, 0.0f32)
+    let a1: f32 = std.num.max<f32>(0.07600f32 * r + 0.90834f32 * g + 0.01566f32 * b, 0.0f32)
+    let a2: f32 = std.num.max<f32>(0.02840f32 * r + 0.13383f32 * g + 0.83777f32 * b, 0.0f32)
+
+    let f0: f32 = sp_rrt_odt_fit(a0)
+    let f1: f32 = sp_rrt_odt_fit(a1)
+    let f2: f32 = sp_rrt_odt_fit(a2)
+
+    let o0: f32 =  1.60475f32 * f0 - 0.53108f32 * f1 - 0.07367f32 * f2
+    let o1: f32 = -0.10208f32 * f0 + 1.10813f32 * f1 - 0.00605f32 * f2
+    let o2: f32 = -0.00327f32 * f0 - 0.07276f32 * f1 + 1.07602f32 * f2
+    [
+        std.num.clamp<f32>(o0, 0.0f32, 1.0f32),
+        std.num.clamp<f32>(o1, 0.0f32, 1.0f32),
+        std.num.clamp<f32>(o2, 0.0f32, 1.0f32),
+    ]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn sp_agx_poly(v: f32) -> f32 {
+    let v2: f32 = v * v
+    let v4: f32 = v2 * v2
+    let e: f32 = 15.5f32 * v4 * v2 - 40.14f32 * v4 * v + 31.96f32 * v4
+        - 6.868f32 * v2 * v + 0.4298f32 * v2 + 0.1191f32 * v - 0.00232f32
+    std.num.clamp<f32>(e, 0.0f32, 1.0f32)
+}
+
+/// CPU reference twin of Troy Sobotka's AgX display transform in `FSH_FINAL` (linear RGB -> linear RGB `[0, 1]`).
+@budget(max_heap_allocs: 0)
+pub fn proof_tonemap_agx_sobotka(rgb: [f32; 3]) -> [f32; 3] {
+    let r: f32 = sp_sanitize_pos(rgb[0u64]) * 0.96f32
+    let g: f32 = sp_sanitize_pos(rgb[1u64]) * 0.96f32
+    let b: f32 = sp_sanitize_pos(rgb[2u64]) * 0.96f32
+
+    let i0: f32 = std.num.max<f32>(0.84247906f32 * r + 0.07843360f32 * g + 0.07922375f32 * b, 1.0e-6f32)
+    let i1: f32 = std.num.max<f32>(0.04232824f32 * r + 0.87846864f32 * g + 0.07916613f32 * b, 1.0e-6f32)
+    let i2: f32 = std.num.max<f32>(0.04237565f32 * r + 0.07843360f32 * g + 0.87914297f32 * b, 1.0e-6f32)
+
+    let span: f32 = 4.026069f32 + 12.47393f32
+    let l0: f32 = std.num.clamp<f32>((std.f32.log2(i0) + 12.47393f32) / span, 0.0f32, 1.0f32)
+    let l1: f32 = std.num.clamp<f32>((std.f32.log2(i1) + 12.47393f32) / span, 0.0f32, 1.0f32)
+    let l2: f32 = std.num.clamp<f32>((std.f32.log2(i2) + 12.47393f32) / span, 0.0f32, 1.0f32)
+
+    let e0: f32 = sp_agx_poly(l0)
+    let e1: f32 = sp_agx_poly(l1)
+    let e2: f32 = sp_agx_poly(l2)
+
+    let s0: f32 = std.num.clamp<f32>( 1.19687900f32 * e0 - 0.09802088f32 * e1 - 0.09902974f32 * e2, 0.0f32, 1.0f32)
+    let s1: f32 = std.num.clamp<f32>(-0.05289685f32 * e0 + 1.15190313f32 * e1 - 0.09896118f32 * e2, 0.0f32, 1.0f32)
+    let s2: f32 = std.num.clamp<f32>(-0.05297163f32 * e0 - 0.09804345f32 * e1 + 1.15107367f32 * e2, 0.0f32, 1.0f32)
+
+    let p0: f32 = std.f32.pow(s0, 1.20f32)
+    let p1: f32 = std.f32.pow(s1, 1.20f32)
+    let p2: f32 = std.f32.pow(s2, 1.20f32)
+    let sl: f32 = 0.2126f32 * p0 + 0.7152f32 * p1 + 0.0722f32 * p2
+    let f0: f32 = std.num.clamp<f32>(sl + (p0 - sl) * 1.24f32, 0.0f32, 1.0f32)
+    let f1: f32 = std.num.clamp<f32>(sl + (p1 - sl) * 1.24f32, 0.0f32, 1.0f32)
+    let f2: f32 = std.num.clamp<f32>(sl + (p2 - sl) * 1.24f32, 0.0f32, 1.0f32)
+    [
+        image.srgb_to_linear_f32(f0),
+        image.srgb_to_linear_f32(f1),
+        image.srgb_to_linear_f32(f2),
+    ]
+}
+
+/// Nyquist-band-limited 6-octave Golden-Angle (`137.5077 deg`) water wave normal `(nx, ny, nz)`.
+/// Each octave `k`'s slope contribution is attenuated by `1 / (1 + (footprint * freq_k * 1.85)^2)`
+/// so sub-pixel waves smoothly decay to a flat mirror normal `(0, 1, 0)` without Moire stripes.
+@budget(max_heap_allocs: 0)
+pub fn proof_nyquist_water_normal(
+    x: f32,
+    z: f32,
+    time_sec: f32,
+    dist_m: f32,
+    pixel_angle_rad: f32,
+) -> [f32; 3] {
+    let footprint: f32 = std.num.max<f32>(dist_m, 0.05f32) * std.num.max<f32>(pixel_angle_rad, 1.0e-5f32)
+    let dir_x: f32 = 0.8660254f32
+    let dir_z: f32 = 0.5000000f32
+    // Golden angle rotation `cos(2.39996323) = -0.7373688, sin(2.39996323) = 0.6754903`.
+    let rot_c: f32 = -0.7373688f32
+    let rot_s: f32 =  0.6754903f32
+
+    let freq: f32 = 0.68f32
+    let amp: f32 = 0.026f32
+    let speed: f32 = 1.65f32
+    let gx: f32 = 0.0f32
+    let gz: f32 = 0.0f32
+
+    let o: u32 = 0u32
+    while o < 6u32 {
+        let nyq: f32 = footprint * freq * 2.15f32
+        let weight: f32 = 1.0f32 / (1.0f32 + nyq * nyq)
+        let phase: f32 = (x * dir_x + z * dir_z) * freq + time_sec * speed + o.to_f32() * 1.71f32
+        let slope: f32 = std.f32.cos(phase) * amp * weight
+        gx += dir_x * slope
+        gz += dir_z * slope
+
+        let nx_d: f32 = dir_x * rot_c - dir_z * rot_s
+        let nz_d: f32 = dir_x * rot_s + dir_z * rot_c
+        dir_x = nx_d
+        dir_z = nz_d
+        freq *= 1.73f32
+        amp *= 0.66f32
+        speed *= 1.24f32
+        o += 1u32
+    }
+
+    let len: f32 = std.f32.sqrt(gx * gx + 1.0f32 + gz * gz)
+    [-gx / len, 1.0f32 / len, -gz / len]
+}
+/// Exact Minecraft cardinal directional shade factor `N_x^2 * 0.6 + N_y^2 * (1.0 or 0.5) + N_z^2 * 0.8`
+/// used by `FSH_COMPOSITE` (`unbakeVanillaShade`) to recover isotropic diffuse block albedo.
+@budget(max_heap_allocs: 0)
+pub fn proof_unbake_vanilla_shade(nx: f32, ny: f32, nz: f32) -> f32 {
+    let y_w: f32 = if ny >= 0.0f32 { 1.0f32 } else { 0.5f32 }
+    std.num.clamp<f32>(nx * nx * 0.60f32 + ny * ny * y_w + nz * nz * 0.80f32, 0.50f32, 1.0f32)
+}
+
+/// Builds texel-snapped camera-relative `(shadow_mv, shadow_proj, shadow_vp, [lx, ly, lz, strength])`
+/// matrices for Bloodstream's native `2048x2048` orthographic sun/moon shadow map (`160 m x 160 m` XY
+/// span, exact `5/64 = 0.078125 m` texel grid, `384 m` depth span).
+///
+/// Snaps the orthographic light-space origin in `f64` to exact multiples of `0.078125 m` so sub-texel
+/// camera translation and arbitrary camera yaw/pitch rotation produce `0.000` shadow-edge swimming.
+/// Smoothly fades shadow strength to `0.0` across the `-0.045..0.015` horizon crossover (returning
+/// `.None` when inactive) so sun-to-moon caster handoff never pops.
+@budget(max_heap_allocs: 0)
+pub fn build_texel_snapped_native_shadow_matrices(
+    cam_x: f64,
+    cam_y: f64,
+    cam_z: f64,
+    sun_x: f32,
+    sun_y: f32,
+    sun_z: f32,
+    rain: f32,
+) -> Option<(math.M4, math.M4, math.M4, [f32; 4])> {
+    if !std.f64.is_finite(cam_x) || !std.f64.is_finite(cam_y) || !std.f64.is_finite(cam_z) {
+        return .None
+    }
+    if !std.f32.is_finite(sun_x) || !std.f32.is_finite(sun_y) || !std.f32.is_finite(sun_z) {
+        return .None
+    }
+    let rain_clamped: f32 = if std.f32.is_finite(rain) { std.num.clamp<f32>(rain, 0.0f32, 1.0f32) } else { 0.0f32 }
+    if rain_clamped >= 0.94f32 {
+        return .None
+    }
+    let slen: f32 = std.f32.sqrt(sun_x * sun_x + sun_y * sun_y + sun_z * sun_z)
+    if slen < 0.01f32 {
+        return .None
+    }
+    let sx: f32 = sun_x / slen
+    let sy: f32 = sun_y / slen
+    let sz: f32 = sun_z / slen
+
+    // Smooth horizon fade with deadzone `[-0.045, 0.015]` for pop-free sun <-> moon transition.
+    let raw_lx: f64 = 0.0f64
+    let raw_ly: f64 = 0.0f64
+    let raw_lz: f64 = 0.0f64
+    let strength: f32 = 0.0f32
+    if sy > 0.015f32 {
+        let fade: f32 = math.smoothstep(0.015f32, 0.13f32, sy) * (1.0f32 - rain_clamped * 0.90f32)
+        if fade <= 0.005f32 {
+            return .None
+        }
+        raw_lx = sx.to_f64()
+        raw_ly = std.num.max<f32>(sy, 0.16f32).to_f64()
+        raw_lz = sz.to_f64()
+        strength = fade
+    } else if sy < -0.045f32 {
+        let m_elev: f32 = -sy
+        let fade: f32 = math.smoothstep(0.045f32, 0.18f32, m_elev) * (1.0f32 - rain_clamped * 0.92f32) * 0.55f32
+        if fade <= 0.005f32 {
+            return .None
+        }
+        raw_lx = (-sx).to_f64()
+        raw_ly = std.num.max<f32>(m_elev, 0.18f32).to_f64()
+        raw_lz = (-sz).to_f64()
+        strength = fade
+    } else {
+        return .None
+    }
+
+    // Orthonormal light-space basis `(X_L, Y_L, Z_L)` in f64 with `+Z_L` pointing toward caster.
+    let zl_len: f64 = std.f64.sqrt(raw_lx * raw_lx + raw_ly * raw_ly + raw_lz * raw_lz)
+    if zl_len < 1.0e-9f64 {
+        return .None
+    }
+    let zx: f64 = raw_lx / zl_len
+    let zy: f64 = raw_ly / zl_len
+    let zz: f64 = raw_lz / zl_len
+
+    // Reference up: `(0, 0, 1)` near zenith (`|zy| > 0.94`), else `(0, 1, 0)`.
+    let ux_ref: f64 = 0.0f64
+    let uy_ref: f64 = if std.f64.abs(zy) > 0.94f64 { 0.0f64 } else { 1.0f64 }
+    let uz_ref: f64 = if std.f64.abs(zy) > 0.94f64 { 1.0f64 } else { 0.0f64 }
+
+    // `X_L = normalize(U_ref x Z_L)`
+    let cx0: f64 = uy_ref * zz - uz_ref * zy
+    let cy0: f64 = uz_ref * zx - ux_ref * zz
+    let cz0: f64 = ux_ref * zy - uy_ref * zx
+    let xl_len: f64 = std.f64.sqrt(cx0 * cx0 + cy0 * cy0 + cz0 * cz0)
+    if xl_len < 1.0e-9f64 {
+        return .None
+    }
+    let xx: f64 = cx0 / xl_len
+    let xy: f64 = cy0 / xl_len
+    let xz: f64 = cz0 / xl_len
+
+    // `Y_L = Z_L x X_L`
+    let yx: f64 = zy * xz - zz * xy
+    let yy: f64 = zz * xx - zx * xz
+    let yz: f64 = zx * xy - zy * xx
+
+    // Exact power-of-two texel width: `2 * 80.0 / 2048.0 = 5 / 64 = 0.078125 m`.
+    let half_xy: f32 = 80.0f32
+    let half_z: f32 = 192.0f32
+    let texel_m: f64 = 0.078125f64
+    let z_quantum: f64 = 0.25f64
+
+    let cam_u: f64 = cam_x * xx + cam_y * xy + cam_z * xz
+    let cam_v: f64 = cam_x * yx + cam_y * yy + cam_z * yz
+    let cam_w: f64 = cam_x * zx + cam_y * zy + cam_z * zz
+
+    let snap_u: f64 = std.f64.floor(cam_u / texel_m) * texel_m
+    let snap_v: f64 = std.f64.floor(cam_v / texel_m) * texel_m
+    let snap_w: f64 = std.f64.floor(cam_w / z_quantum) * z_quantum
+
+    let tx: f32 = (cam_u - snap_u).to_f32()
+    let ty: f32 = (cam_v - snap_v).to_f32()
+    let tz: f32 = (cam_w - snap_w).to_f32()
+
+    // Column-major `shadow_mv` transforming camera-relative `w_rel = W - C` into snapped light space.
+    let mv: math.M4 = math.M4 {
+        m: [
+            xx.to_f32(), yx.to_f32(), zx.to_f32(), 0.0f32,
+            xy.to_f32(), yy.to_f32(), zy.to_f32(), 0.0f32,
+            xz.to_f32(), yz.to_f32(), zz.to_f32(), 0.0f32,
+            tx,          ty,          tz,          1.0f32,
+        ],
+    }
+    // Column-major OpenGL orthographic `shadow_proj`: `+Z_L` (closer to sun) -> smaller depth in `[0, 1]`.
+    let inv_xy: f32 = 1.0f32 / half_xy
+    let inv_z: f32 = -1.0f32 / half_z
+    let proj: math.M4 = math.M4 {
+        m: [
+            inv_xy, 0.0f32, 0.0f32, 0.0f32,
+            0.0f32, inv_xy, 0.0f32, 0.0f32,
+            0.0f32, 0.0f32, inv_z,  0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32,
+        ],
+    }
+    let vp: math.M4 = math.m4_mul(proj, mv)
+    .Some((mv, proj, vp, [zx.to_f32(), zy.to_f32(), zz.to_f32(), strength]))
+}
