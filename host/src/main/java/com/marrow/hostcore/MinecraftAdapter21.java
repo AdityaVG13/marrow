@@ -351,6 +351,10 @@ public final class MinecraftAdapter21
     private volatile boolean quitRequested;
     private volatile boolean marrowScreenOpen;
     private volatile int marrowScreenId;
+    private volatile long lastInteractCancelTick = Long.MIN_VALUE;
+    private volatile int lastInteractCancelDim;
+    private volatile long lastInteractCancelPos64;
+    private volatile int lastInteractCancelBits;
     private volatile boolean pendingMarrowScreenWorldClose;
     private volatile WeakReference<Object> lastObservedClientLevel;
     private volatile MethodHandle glfwSetInputModeHandle;
@@ -1659,8 +1663,9 @@ public final class MinecraftAdapter21
             }
             float pt = partialTick != 0.0f ? partialTick : readPartialTick(hnd, mc, runtime.renderFrameSync().getPartialTick());
             this.hudDispatchedFrame = runtime.frameCount();
+            boolean wasMarrowScreenOpen = this.marrowScreenOpen;
             int out = runtime.onHud2d(target, pt, tag);
-            applyClientControlOutputs(mc, out);
+            applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
         } finally {
             if (onRender) {
                 long endNs = System.nanoTime();
@@ -1704,6 +1709,7 @@ public final class MinecraftAdapter21
             }
             this.lastHudEndNs = 0L;
         }
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int out;
         try {
             out = runtime.onFrameEnd(mc);
@@ -1712,7 +1718,7 @@ public final class MinecraftAdapter21
             runtime.onShaderFrameEnd();
             this.lastFrameEndNs = System.nanoTime();
         }
-        applyClientControlOutputs(mc != null ? mc : minecraftInstance, out);
+        applyClientControlOutputs(mc != null ? mc : minecraftInstance, out, wasMarrowScreenOpen);
         this.lastFrameEndNs = System.nanoTime();
     }
 
@@ -1737,8 +1743,9 @@ public final class MinecraftAdapter21
                     handleInvokeError("GuiGraphics.flush", t);
                 }
             }
+            boolean wasMarrowScreenOpen = this.marrowScreenOpen;
             int out = runtime.onHud2d(screen, pt, tag);
-            applyClientControlOutputs(minecraftInstance, out);
+            applyClientControlOutputs(minecraftInstance, out, wasMarrowScreenOpen);
         }
     }
 
@@ -6964,13 +6971,31 @@ public final class MinecraftAdapter21
         if (effectiveDefId == 0 && defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) {
             effectiveDefId = defId + 1;
         }
+        int out;
         if (effectiveDefId > 0) {
             int stateMeta = (resolver != null && state != null) ? (resolver.resolveStateMeta(state) & 0xFFFF) : 0;
-            return runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_INTERACT, playerId, dim,
+            out = runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_INTERACT, playerId, dim,
                 WorldEventGate.packBlockPos(x, y, z), face, effectiveDefId, stateMeta, handOrd, sneaking, stack);
+        } else {
+            out = runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_INTERACT, playerId, dim,
+                x, y, z, face, state, handOrd, sneaking, stack);
         }
-        return runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_INTERACT, playerId, dim,
-            x, y, z, face, state, handOrd, sneaking, stack);
+        if (!clientSide) {
+            long tick = runtime.serverTickCount();
+            int cancelBits = out & (HostAbi.OUT_CANCEL_INTERACT | HostAbi.OUT_CANCEL_EVENT);
+            if (cancelBits != 0) {
+                lastInteractCancelTick = tick;
+                lastInteractCancelDim = dim;
+                lastInteractCancelPos64 = pos64;
+                lastInteractCancelBits = cancelBits;
+            } else if (out == 0 && lastInteractCancelBits != 0
+                && lastInteractCancelTick == tick
+                && lastInteractCancelDim == dim
+                && lastInteractCancelPos64 == pos64) {
+                out = lastInteractCancelBits;
+            }
+        }
+        return out;
     }
 
     @Override
@@ -7800,6 +7825,16 @@ public final class MinecraftAdapter21
             boolean wasOpen = marrowScreenOpen;
             marrowScreenOpen = false;
             marrowScreenId = 0;
+            if (wasOpen) {
+                OffHeapRegion f = runtime.hostFrame();
+                if (f != null && f.address() != 0L) {
+                    prevSynthKeyEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+                    prevSynthKeyE = synthKey(GLFW_KEY_E);
+                    int mb = f.getInt(HostAbi.HF_MOUSE_BUTTONS) & ~mouseButtonsMask;
+                    prevBotAtk = (mb & 1) != 0;
+                    prevBotUse = (mb & 2) != 0;
+                }
+            }
             releaseHeldGameKeys();
             boolean vanillaOpen = isVanillaScreenOpen();
             if (!vanillaOpen) {
@@ -9111,9 +9146,19 @@ public final class MinecraftAdapter21
             if (virtualInputActive) {
                 releaseVirtualInput();
             }
-            prevSynthKeyE = false;
-            prevSynthKeyEsc = false;
-            prevSynthKeyF1 = false;
+            OffHeapRegion f = runtime.hostFrame();
+            if (f != null && f.address() != 0L) {
+                prevSynthKeyE = synthKey(GLFW_KEY_E);
+                prevSynthKeyEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+                prevSynthKeyF1 = synthKey(GLFW_KEY_F1);
+                int mb = f.getInt(HostAbi.HF_MOUSE_BUTTONS) & ~mouseButtonsMask;
+                prevBotAtk = (mb & 1) != 0;
+                prevBotUse = (mb & 2) != 0;
+            } else {
+                prevSynthKeyE = false;
+                prevSynthKeyEsc = false;
+                prevSynthKeyF1 = false;
+            }
             return;
         }
         OffHeapRegion frame = runtime.hostFrame();

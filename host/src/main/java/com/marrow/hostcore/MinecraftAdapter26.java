@@ -2161,6 +2161,7 @@ public final class MinecraftAdapter26
     }
 
     private void handleRunTickTail(Object mc, boolean advanceTime) {
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int out;
         try {
             out = runtime.onFrameEnd(mc);
@@ -2168,7 +2169,7 @@ public final class MinecraftAdapter26
             shaderEnvSyncedThisFrame = false;
             runtime.onShaderFrameEnd();
         }
-        applyClientControlOutputs(mc, out);
+        applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
     }
 
     private void handleClientTick(Object mc) throws Throwable {
@@ -2222,8 +2223,9 @@ public final class MinecraftAdapter26
         if (hudDispatchedFrame != curFrame) {
             hudDispatchedFrame = curFrame;
             float pt = readPartialTickFromMinecraft(mc);
+            boolean wasMarrowScreenOpen = this.marrowScreenOpen;
             int out = runtime.onHud2d(mc, pt, HostAbi.MC_26_1_2);
-            applyClientControlOutputs(mc, out);
+            applyClientControlOutputs(mc, out, wasMarrowScreenOpen);
         }
     }
 
@@ -3623,8 +3625,9 @@ public final class MinecraftAdapter26
         long curFrame = runtime.frameCount();
         if (hudDispatchedFrame != curFrame) {
             hudDispatchedFrame = curFrame;
+            boolean wasMarrowScreenOpen = this.marrowScreenOpen;
             int out = runtime.onHud2d(gui, effectivePt, HostAbi.MC_26_1_2);
-            applyClientControlOutputs(minecraftInstance, out);
+            applyClientControlOutputs(minecraftInstance, out, wasMarrowScreenOpen);
         }
     }
 
@@ -7578,6 +7581,14 @@ public final class MinecraftAdapter26
             boolean wasOpen = marrowScreenOpen;
             marrowScreenOpen = false;
             marrowScreenId = 0;
+            if (wasOpen) {
+                OffHeapRegion f = runtime.hostFrame();
+                if (f != null && f.address() != 0L) {
+                    prevSynthKeyEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+                    prevSynthKeyE = synthKey(GLFW_KEY_E);
+                    prevSynthMouseButtons = (f.getInt(HostAbi.HF_MOUSE_BUTTONS) & ~mouseButtonsMask) & 0x3;
+                }
+            }
             releaseHeldGameKeys();
             if (!isVanillaScreenOpen()) {
                 setCursorGrab(true);
@@ -7619,9 +7630,16 @@ public final class MinecraftAdapter26
 
     private void dispatchSyntheticKeys(Object mc, boolean suppressSyntheticInput) {
         if (suppressSyntheticInput || marrowScreenOpen) {
-            prevSynthKeyE = false;
-            prevSynthKeyEsc = false;
-            prevSynthKeyF1 = false;
+            OffHeapRegion f = runtime.hostFrame();
+            if (f != null && f.address() != 0L) {
+                prevSynthKeyE = synthKey(GLFW_KEY_E);
+                prevSynthKeyEsc = synthKey(InputDpiNormalizer.KEY_ESCAPE);
+                prevSynthKeyF1 = synthKey(GLFW_KEY_F1);
+            } else {
+                prevSynthKeyE = false;
+                prevSynthKeyEsc = false;
+                prevSynthKeyF1 = false;
+            }
             return;
         }
         boolean synthE = synthKey(GLFW_KEY_E);
@@ -7730,7 +7748,10 @@ public final class MinecraftAdapter26
 
     private void dispatchSyntheticMouseButtons(Object mc, boolean suppressSyntheticInput) {
         if (mc == null || suppressSyntheticInput || marrowScreenOpen) {
-            prevSynthMouseButtons = 0;
+            OffHeapRegion f = runtime.hostFrame();
+            prevSynthMouseButtons = (f != null && f.address() != 0L)
+                ? ((f.getInt(HostAbi.HF_MOUSE_BUTTONS) & ~mouseButtonsMask) & 0x3)
+                : 0;
             return;
         }
         OffHeapRegion frame = runtime.hostFrame();
@@ -9393,8 +9414,9 @@ public final class MinecraftAdapter26
 
     @Override
     public void onHud(Object target, float partialTick, int versionTag) {
+        boolean wasMarrowScreenOpen = this.marrowScreenOpen;
         int out = runtime.onHud2d(target, partialTick, HostAbi.MC_26_1_2);
-        applyClientControlOutputs(minecraftInstance, out);
+        applyClientControlOutputs(minecraftInstance, out, wasMarrowScreenOpen);
     }
 
     @Override
@@ -13242,9 +13264,7 @@ public final class MinecraftAdapter26
             mcStop = bindMethod(sym, cl, pub, diag, mc, "stop", "()V", false, MT_V_O, false);
             mcStartAttack = bindMethodPriv(sym, cl, mcPriv, diag, mc, "startAttack", "()Z", false, MT_Z_O);
             mcStartUseItem = bindMethodPriv(sym, cl, mcPriv, diag, mc, "startUseItem", "()V", false, MT_V_O);
-            mcPick = sym.findMethodExact(mc, "pick", "(F)V") != null
-                ? bindMethodPriv(sym, cl, mcPriv, diag, mc, "pick", "(F)V", false, MT_V_OF)
-                : null;
+            mcPick = bindMethodPriv(sym, cl, mcPriv, diag, mc, "pick", "(F)V", false, MT_V_OF);
             String erdCls = "net/minecraft/client/renderer/entity/EntityRenderDispatcher";
             mcGetEntityRenderDispatcher = sym.findMethodExact(mc, "getEntityRenderDispatcher", "()L" + erdCls + ";") != null
                 ? bindMethodPriv(sym, cl, mcPriv, diag, mc, "getEntityRenderDispatcher", "()L" + erdCls + ";", false, MT_O_O)
@@ -13500,9 +13520,7 @@ public final class MinecraftAdapter26
             entitySetYRot = bindMethod(sym, cl, pub, diag, ent, "setYRot", "(F)V", false, MT_V_OF, false);
             entitySetXRot = bindMethod(sym, cl, pub, diag, ent, "setXRot", "(F)V", false, MT_V_OF, false);
             entitySetYHeadRot = bindMethod(sym, cl, pub, diag, ent, "setYHeadRot", "(F)V", false, MT_V_OF, false);
-            entitySetOldRot = sym.findMethodExact(ent, "setOldRot", "()V") != null
-                ? bindMethod(sym, cl, pub, diag, ent, "setOldRot", "()V", false, MT_V_O, false)
-                : null;
+            entitySetOldRot = bindMethod(sym, cl, pub, diag, ent, "setOldRot", "()V", false, MT_V_O, false);
             livingGetHealth = bindMethod(sym, cl, pub, diag, "net/minecraft/world/entity/LivingEntity",
                 "getHealth", "()F", false, MT_F_O, false);
             MethodHandles.Lookup entPriv = privateLookupFor(sym, cl, ent, diag);
