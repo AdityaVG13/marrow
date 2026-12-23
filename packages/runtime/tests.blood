@@ -16422,3 +16422,179 @@ test "v267_rt_terrain_rebuild_budget_burst_and_steady" {
     assert rt_terrain_rebuild_budget_for_frame(RT_TERRAIN_REBUILD_BUDGET, 0u64, 1000u64) == 16u32
 }
 
+@derive(Copy)
+priv struct V270InputCancelState {
+    pub slot_a: u32
+    pub slot_b: u32
+    pub mode: u8
+    pub a_calls: u32
+    pub b_calls: u32
+    pub b_saw_esc_tap: bool
+    pub b_saw_esc_down: bool
+}
+
+priv layer V270InputCancelDyn(sh: u64): ReloadDyn needs { RtC } {
+    fn is_loaded(slot: u32) -> i32 {
+        let st: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
+        let ok: i32 = if slot == st.slot_a || slot == st.slot_b { 1i32 } else { 0i32 }
+        std.hot.box_put<V270InputCancelState>(sh, move st)
+        ok
+    }
+    fn load_slot_ex(
+        _slot: u32,
+        _dll_bytes: [u8],
+        _shadow_bytes: [u8],
+        _expected_abi: i64,
+        _init_op: u64,
+        _init_a0: u64,
+        _init_a1: u64,
+        mut _trap_out: [u8],
+    ) -> i32 {
+        0i32
+    }
+    fn call(slot: u32, _op: u64, _a0: u64, _a1: u64, mut _trap_out: [u8]) -> i64 {
+        let st: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
+        let rc: i64 = 0i64
+        if slot == st.slot_a {
+            st.a_calls += 1u32
+            if st.mode == 1u8 {
+                rc = wire.OUT_CANCEL_EVENT.to_i64()
+            } else if st.mode == 2u8 {
+                let bh: u64 = bridge_handle()
+                if bh != 0u64 {
+                    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+                    b.out_flags = b.out_flags | wire.OUT_CANCEL_EVENT
+                    std.hot.box_put<HostBridge>(bh, move b)
+                }
+            }
+        } else if slot == st.slot_b {
+            st.b_calls += 1u32
+            let bh: u64 = bridge_handle()
+            if bh != 0u64 {
+                let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+                st.b_saw_esc_tap = bitmap_get(b.keys_tapped, marrow.KEY_ESCAPE)
+                st.b_saw_esc_down = bitmap_get(b.keys_down, marrow.KEY_ESCAPE)
+                std.hot.box_put<HostBridge>(bh, move b)
+            }
+        }
+        std.hot.box_put<V270InputCancelState>(sh, move st)
+        rc
+    }
+    fn retire_slot(_slot: u32) {}
+}
+
+test "v270_hook_input_cancel_stops_propagation_and_consuming_keys" {
+    provide { sys.SysC, RtC, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, LiveGlDispatch } {
+        let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+        assert f_addr != 0u64
+        defer RtC.mrt_free(f_addr)
+        test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+        rt_shutdown()
+        assert test_set_cfg(0u64, "game_dir", "") == 0i32
+        assert rt_init(f_addr, 0u64) == 0i32
+        defer rt_shutdown()
+
+        let slot_a: u32 = BUILTIN_MOD_COUNT
+        let slot_b: u32 = BUILTIN_MOD_COUNT + 1u32
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let bh: u64 = bridge_handle()
+        let mh: u64 = RtC.mrt_slot_get(SLOT_MODS)
+        let c0: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let b0: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let m0: BuiltinMods = std.hot.box_take<BuiltinMods>(mh)
+
+        // marrow_screen_consuming_keys reports true when OUT_CANCEL_EVENT is set.
+        std.hot.box_put<HostBridge>(bh, move b0)
+        assert !marrow_screen_consuming_keys(c0, m0, 0u32)
+        assert marrow_screen_consuming_keys(c0, m0, wire.OUT_CANCEL_EVENT)
+        std.hot.box_put<BuiltinMods>(mh, move m0)
+
+        let b1: HostBridge = std.hot.box_take<HostBridge>(bh)
+        ensure_mod_meta_len(mut c0, mut b1, (slot_b + 1u32).to_u64())
+        while c0.agent.mod_ids.len() <= slot_b.to_u64() {
+            c0.agent.mod_ids.push("mod_${c0.agent.mod_ids.len()}")
+        }
+        c0.mod_count = slot_b + 1u32
+        c0.dyn_hooks[slot_a.to_u64()] = wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+        c0.dyn_hooks[slot_b.to_u64()] = wire.HOOK_INPUT | wire.HOOK_CLIENT_TICK
+        c0.agent.mod_enabled[slot_a.to_u64()] = true
+        c0.agent.mod_enabled[slot_b.to_u64()] = true
+        std.hot.box_put<HostBridge>(bh, move b1)
+
+        let sh: u64 = std.hot.box_new<V270InputCancelState>(V270InputCancelState {
+            slot_a: slot_a,
+            slot_b: slot_b,
+            mode: 0u8,
+            a_calls: 0u32,
+            b_calls: 0u32,
+            b_saw_esc_tap: false,
+            b_saw_esc_down: false,
+        })
+        defer {
+            let _drop: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
+        }
+
+        // 1. No cancel: both slots run on HOOK_INPUT.
+        provide { V270InputCancelDyn(sh) } {
+            let f0: u32 = dispatch_dynamic_mods_with(mut c0, f_addr, wire.HOOK_INPUT)
+            assert (f0 & wire.OUT_CANCEL_EVENT) == 0u32
+        }
+        let s1: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
+        assert s1.a_calls == 1u32
+        assert s1.b_calls == 1u32
+        s1.mode = 1u8
+        s1.a_calls = 0u32
+        s1.b_calls = 0u32
+        std.hot.box_put<V270InputCancelState>(sh, move s1)
+
+        // 2. Slot A returns OUT_CANCEL_EVENT in rc: slot B is skipped on HOOK_INPUT.
+        provide { V270InputCancelDyn(sh) } {
+            let f1: u32 = dispatch_dynamic_mods_with(mut c0, f_addr, wire.HOOK_INPUT)
+            assert (f1 & wire.OUT_CANCEL_EVENT) != 0u32
+        }
+        let s2: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
+        assert s2.a_calls == 1u32
+        assert s2.b_calls == 0u32
+        s2.mode = 2u8
+        s2.a_calls = 0u32
+        s2.b_calls = 0u32
+        std.hot.box_put<V270InputCancelState>(sh, move s2)
+
+        // 3. Slot A sets OUT_CANCEL_EVENT via HostBridge: slot B is skipped on HOOK_INPUT.
+        provide { V270InputCancelDyn(sh) } {
+            let _f2: u32 = dispatch_dynamic_mods_with(mut c0, f_addr, wire.HOOK_INPUT)
+        }
+        let s3: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
+        assert s3.a_calls == 1u32
+        assert s3.b_calls == 0u32
+        s3.mode = 1u8
+        s3.a_calls = 0u32
+        s3.b_calls = 0u32
+        s3.b_saw_esc_tap = true
+        s3.b_saw_esc_down = true
+        std.hot.box_put<V270InputCancelState>(sh, move s3)
+
+        // 4. On HOOK_CLIENT_TICK, cancel does NOT skip slot B, and clears consumed Escape tap/down bits.
+        c0.keys_tapped_tick = bitmap_set(mut c0.keys_tapped_tick, marrow.KEY_ESCAPE, true)
+        c0.keys_tapped_frame = bitmap_set(mut c0.keys_tapped_frame, marrow.KEY_ESCAPE, true)
+        c0.keys_down = bitmap_set(mut c0.keys_down, marrow.KEY_ESCAPE, true)
+        let b2: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b2.out_flags = 0u32
+        b2.keys_tapped = bitmap_set(mut b2.keys_tapped, marrow.KEY_ESCAPE, true)
+        b2.keys_down = bitmap_set(mut b2.keys_down, marrow.KEY_ESCAPE, true)
+        std.hot.box_put<HostBridge>(bh, move b2)
+        provide { V270InputCancelDyn(sh) } {
+            let _f3: u32 = dispatch_dynamic_mods_with(mut c0, f_addr, wire.HOOK_CLIENT_TICK)
+        }
+        let s4: V270InputCancelState = std.hot.box_take<V270InputCancelState>(sh)
+        assert s4.a_calls == 1u32
+        assert s4.b_calls == 1u32
+        assert !s4.b_saw_esc_tap
+        assert !s4.b_saw_esc_down
+        assert !bitmap_get(c0.keys_tapped_tick, marrow.KEY_ESCAPE)
+        assert !bitmap_get(c0.keys_tapped_frame, marrow.KEY_ESCAPE)
+        std.hot.box_put<V270InputCancelState>(sh, move s4)
+        std.hot.box_put<RuntimeCore>(ch, move c0)
+    }
+}
+

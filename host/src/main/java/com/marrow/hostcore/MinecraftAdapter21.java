@@ -231,7 +231,10 @@ public final class MinecraftAdapter21
     private static final int SET_BLOCK_CLIENT_ONLY = 2;
     private static final int MAX_HOTBAR_SLOT = 8;
     private static final int MAX_TRACKED_MOUSE_BUTTON = 31;
+    private static final int GLFW_FOCUSED = 0x00020001;
     private static final int GLFW_VISIBLE = Mc21PatchPlan.GLFW_VISIBLE;
+    private static final int GLFW_AUTO_ICONIFY = 0x00020006;
+    private static final int GLFW_FOCUS_ON_SHOW = 0x0002000C;
     private static final int GLFW_FALSE = 0;
     private static final int GLFW_CURSOR = 0x00033001;
     private static final int GLFW_CURSOR_NORMAL = 0x00034001;
@@ -3527,7 +3530,7 @@ public final class MinecraftAdapter21
                 norm.onEscapeKeyEvent(action);
                 return cancel;
             }
-            if (action == InputDpiNormalizer.KEY_ACTION_PRESS && screenOpen) {
+            if (action == InputDpiNormalizer.KEY_ACTION_PRESS && screenOpen && !cancel) {
                 norm.onEscapeKeyEvent(action);
                 if (marrowScreenOpen) {
                     onOpenScreen(0, 0, 0, 0L, false);
@@ -6911,6 +6914,10 @@ public final class MinecraftAdapter21
     }
 
     private void setCursorGrab(boolean grab) {
+        if (grab && runtime.isHeadless()) {
+            runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 1);
+            return;
+        }
         boolean applied = false;
         Object mc = minecraftInstance;
         Handles hnd = ensureHandles(mc);
@@ -6965,6 +6972,9 @@ public final class MinecraftAdapter21
     }
 
     private boolean applyGlfwCursorMode(boolean grab) {
+        if (grab && runtime.isHeadless()) {
+            return false;
+        }
         long win = resolveWindowHandle();
         if (win == 0L) {
             return false;
@@ -9157,6 +9167,9 @@ public final class MinecraftAdapter21
                 MethodHandle hint = MethodHandles.publicLookup().findStatic(
                     glfw, "glfwWindowHint", MethodType.methodType(void.class, int.class, int.class));
                 hint.invokeExact(GLFW_VISIBLE, GLFW_FALSE);
+                hint.invokeExact(GLFW_FOCUSED, GLFW_FALSE);
+                hint.invokeExact(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+                hint.invokeExact(GLFW_AUTO_ICONIFY, GLFW_FALSE);
                 return;
             } catch (ClassNotFoundException e) {
                 if (i == loaders.length - 1) {

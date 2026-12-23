@@ -112,7 +112,10 @@ public final class MinecraftAdapter26
     private static final int GLFW_KEY_REPEAT = InputDpiNormalizer.KEY_ACTION_REPEAT;
     private static final int GLFW_KEY_E = 69;
     private static final int GLFW_KEY_F1 = 290;
+    private static final int GLFW_FOCUSED = 0x00020001;
     private static final int GLFW_VISIBLE = 0x00020004;
+    private static final int GLFW_AUTO_ICONIFY = 0x00020006;
+    private static final int GLFW_FOCUS_ON_SHOW = 0x0002000C;
     private static final int GLFW_FALSE = 0;
     private static final int GLFW_CURSOR = 0x00033001;
     private static final int GLFW_CURSOR_NORMAL = 0x00034001;
@@ -3638,7 +3641,7 @@ public final class MinecraftAdapter26
         boolean vanillaAfter = clearMarrowScreenIfVanillaOpen();
         boolean screenOpen = (wasOpen || marrowScreenOpen) && !vanillaOpen && !vanillaAfter;
         if (key == InputDpiNormalizer.KEY_ESCAPE) {
-            if (action == GLFW_KEY_PRESS && screenOpen) {
+            if (action == GLFW_KEY_PRESS && screenOpen && !cancelled) {
                 input.tryConsumeEscapePress();
                 if (marrowScreenOpen) {
                     onOpenScreen(0, 0, 0, 0L, false);
@@ -7937,6 +7940,10 @@ public final class MinecraftAdapter26
     }
 
     private void setCursorGrab(boolean grab) {
+        if (grab && runtime.isHeadless()) {
+            runtime.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 1);
+            return;
+        }
         boolean applied = false;
         Object mc = minecraftInstance;
         if (mc != null) {
@@ -7991,6 +7998,9 @@ public final class MinecraftAdapter26
     }
 
     private boolean applyGlfwCursorMode(boolean grab) {
+        if (grab && runtime.isHeadless()) {
+            return false;
+        }
         long win = resolveWindowHandle();
         if (win == 0L) {
             return false;
@@ -11023,6 +11033,9 @@ public final class MinecraftAdapter26
                 Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW", false, cl);
                 MethodHandle hint = MethodHandles.publicLookup().findStatic(glfw, "glfwWindowHint", MT_V_II);
                 hint.invokeExact(GLFW_VISIBLE, GLFW_FALSE);
+                hint.invokeExact(GLFW_FOCUSED, GLFW_FALSE);
+                hint.invokeExact(GLFW_FOCUS_ON_SHOW, GLFW_FALSE);
+                hint.invokeExact(GLFW_AUTO_ICONIFY, GLFW_FALSE);
                 return;
             } catch (ClassNotFoundException e) {
                 // Try next loader.
@@ -13305,9 +13318,9 @@ public final class MinecraftAdapter26
             fogRendererRed = bindGetterPriv(sym, cl, pub, diag, frCls, "fogRed", true, MT_F_);
             fogRendererGreen = bindGetterPriv(sym, cl, pub, diag, frCls, "fogGreen", true, MT_F_);
             fogRendererBlue = bindGetterPriv(sym, cl, pub, diag, frCls, "fogBlue", true, MT_F_);
-            camDepthFar = bindGetter(sym, cl, camPriv, diag, cam, "depthFar", false, MT_F_O, false);
-            camSetPosition = bindMethod(sym, cl, camPriv, diag, cam, "setPosition", "(DDD)V", false, MT_V_ODDD, false);
-            camSetRotation = bindMethod(sym, cl, camPriv, diag, cam, "setRotation", "(FF)V", false, MT_V_OFF, false);
+            camDepthFar = bindGetterPriv(sym, cl, camPriv, diag, cam, "depthFar", false, MT_F_O);
+            camSetPosition = bindMethodPriv(sym, cl, camPriv, diag, cam, "setPosition", "(DDD)V", false, MT_V_ODDD);
+            camSetRotation = bindMethodPriv(sym, cl, camPriv, diag, cam, "setRotation", "(FF)V", false, MT_V_OFF);
             projSetupPerspective = bindMethod(sym, cl, pub, diag, Mc26PatchPlan.CLS_PROJECTION,
                 "setupPerspective", "(FFFFF)V", false, MT_V_OFFFFF, false);
 

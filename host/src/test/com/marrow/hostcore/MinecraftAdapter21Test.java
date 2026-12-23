@@ -117,6 +117,7 @@ public final class MinecraftAdapter21Test {
         testVanillaChunkEntityAttrib21EndToEndWiring();
         testTrackF2PlacementFaceOverlayInputAndBlockStates21();
         testTrackV4TerrainMdiAndScreenFlags21();
+        testHeadlessGlfwAndLayeredEscape21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -6736,7 +6737,7 @@ public final class MinecraftAdapter21Test {
         try {
             MockBackend b = new MockBackend();
             b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
-            HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, false, false, false);
             MinecraftAdapter21 ad = null;
             try {
                 rt.loadMappings(mv);
@@ -8206,6 +8207,193 @@ public final class MinecraftAdapter21Test {
             ad.uninstall();
             rt.shutdown();
             VesselPatchHooks.resetForTest();
+            deleteRecursive(tmp);
+        }
+    }
+
+    private static void testHeadlessGlfwAndLayeredEscape21() throws Exception {
+        // 1. Headless GLFW transformer on real lwjgl-glfw-3.3.3.jar (if present in PrismLauncher).
+        Path prismDir = findPrismDir();
+        Path glfw333 = prismDir != null
+            ? prismDir.resolve("libraries").resolve("org").resolve("lwjgl")
+                .resolve("lwjgl-glfw").resolve("3.3.3").resolve("lwjgl-glfw-3.3.3.jar")
+            : null;
+        if (glfw333 != null && Files.isRegularFile(glfw333)) {
+            byte[] rawGlfw;
+            try (JarFile jf = new JarFile(glfw333.toFile())) {
+                JarEntry je = jf.getJarEntry("org/lwjgl/glfw/GLFW.class");
+                check(je != null, "lwjgl-glfw-3.3.3.jar contains org/lwjgl/glfw/GLFW.class");
+                rawGlfw = readEntry(jf, je);
+            }
+            byte[] patched = HostCoreAgent.patchHeadlessGlfw(rawGlfw);
+            check(patched != null && patched.length != rawGlfw.length, "patchHeadlessGlfw transforms real GLFW 3.3.3");
+            HostDiagRing diag = new HostDiagRing();
+            HostCoreAgent.HeadlessGlfwTransformer htx = new HostCoreAgent.HeadlessGlfwTransformer(diag);
+            check(htx.transform(null, "java/lang/String", null, null, rawGlfw) == null,
+                "HeadlessGlfwTransformer ignores unrelated class");
+            byte[] viaTx = htx.transform(null, HostCoreAgent.GLFW_INTERNAL_NAME, null, null, rawGlfw);
+            check(Arrays.equals(patched, viaTx), "HeadlessGlfwTransformer matches patchHeadlessGlfw");
+
+            // CoreClassTransformer transforms GLFW only when headless == true, regardless of MC version (even unknown).
+            SymbolTable emptySym = SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, Collections.<RawEntry>emptyList()));
+            HostCoreAgent.CoreClassTransformer winCore = new HostCoreAgent.CoreClassTransformer(
+                99999, false, false, emptySym, null, null, diag);
+            HostCoreAgent.CoreClassTransformer hlCore = new HostCoreAgent.CoreClassTransformer(
+                99999, true, false, emptySym, null, null, diag);
+            check(!winCore.mayTransformClass(HostCoreAgent.GLFW_INTERNAL_NAME), "windowed CoreClassTransformer skips GLFW");
+            check(winCore.transform(null, HostCoreAgent.GLFW_INTERNAL_NAME, null, null, rawGlfw) == null,
+                "windowed CoreClassTransformer returns null for GLFW");
+            check(hlCore.mayTransformClass(HostCoreAgent.GLFW_INTERNAL_NAME), "headless CoreClassTransformer targets GLFW");
+            byte[] viaCore = hlCore.transform(null, HostCoreAgent.GLFW_INTERNAL_NAME, null, null, rawGlfw);
+            check(Arrays.equals(patched, viaCore), "headless CoreClassTransformer patches GLFW regardless of MC version");
+
+            List<Path> hJars = new ArrayList<Path>();
+            hJars.add(glfw333);
+            Path lwjgl333 = prismDir.resolve("libraries").resolve("org").resolve("lwjgl")
+                .resolve("lwjgl").resolve("3.3.3").resolve("lwjgl-3.3.3.jar");
+            if (Files.isRegularFile(lwjgl333)) {
+                hJars.add(lwjgl333);
+            }
+            Verifier24 verifier = Verifier24.create(hJars);
+            if (verifier != null) {
+                List<VerifyError> errs = verifier.verify(patched);
+                check(errs.isEmpty(), "ClassFile.verify(headless GLFW 3.3.3)" + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                System.out.println("[MinecraftAdapter21Test] OK headless GLFW 3.3.3 transform verified ("
+                    + rawGlfw.length + " -> " + patched.length + " B, 0 VerifyErrors)");
+            }
+        } else {
+            System.out.println("[MinecraftAdapter21Test] SKIP GLFW 3.3.3 JAR verify (absent)");
+        }
+
+        // 2. Runtime execution of transformed synthetic org.lwjgl.glfw.GLFW stub (when javac is available).
+        javax.tools.JavaCompiler compiler = javax.tools.ToolProvider.getSystemJavaCompiler();
+        if (compiler != null) {
+            Path stubTmp = Files.createTempDirectory("marrow-glfw-stub-");
+            try {
+                Path srcDir = stubTmp.resolve("src").resolve("org").resolve("lwjgl").resolve("glfw");
+                Path outDir = stubTmp.resolve("cls");
+                Files.createDirectories(srcDir);
+                Files.createDirectories(outDir);
+                Path stubFile = srcDir.resolve("GLFW.java");
+                String stubSrc = "package org.lwjgl.glfw;\n"
+                    + "import java.nio.ByteBuffer;\n"
+                    + "import java.util.*;\n"
+                    + "public final class GLFW {\n"
+                    + "  public static final List<Integer> hintKeys = new ArrayList<Integer>();\n"
+                    + "  public static final List<Integer> hintVals = new ArrayList<Integer>();\n"
+                    + "  public static int createCsCalls, createBbCalls, showCalls, focusCalls, attnCalls, restoreCalls, inputCalls;\n"
+                    + "  public static int lastInputMode, lastInputVal;\n"
+                    + "  public static void glfwWindowHint(int h, int v) { hintKeys.add(Integer.valueOf(h)); hintVals.add(Integer.valueOf(v)); }\n"
+                    + "  public static long glfwCreateWindow(int w, int h, CharSequence t, long m, long s) { createCsCalls++; return 11L; }\n"
+                    + "  public static long glfwCreateWindow(int w, int h, ByteBuffer t, long m, long s) { createBbCalls++; return 22L; }\n"
+                    + "  public static void glfwShowWindow(long w) { showCalls++; }\n"
+                    + "  public static void glfwFocusWindow(long w) { focusCalls++; }\n"
+                    + "  public static void glfwRequestWindowAttention(long w) { attnCalls++; }\n"
+                    + "  public static void glfwRestoreWindow(long w) { restoreCalls++; }\n"
+                    + "  public static void glfwSetInputMode(long w, int mode, int val) { inputCalls++; lastInputMode = mode; lastInputVal = val; }\n"
+                    + "}\n";
+                Files.write(stubFile, stubSrc.getBytes(StandardCharsets.UTF_8));
+                boolean isJava8 = System.getProperty("java.specification.version", "8").startsWith("1.");
+                int rc = isJava8
+                    ? compiler.run(null, null, null, "-source", "8", "-target", "8", "-Xlint:-options", "-d", outDir.toString(), stubFile.toString())
+                    : compiler.run(null, null, null, "--release", "8", "-Xlint:-options", "-d", outDir.toString(), stubFile.toString());
+                checkEq(0, rc, "compile synthetic GLFW stub");
+                byte[] stubOrig = Files.readAllBytes(outDir.resolve("org/lwjgl/glfw/GLFW.class"));
+                final byte[] stubPatched = HostCoreAgent.patchHeadlessGlfw(stubOrig);
+                check(stubPatched != null, "patchHeadlessGlfw transformed synthetic GLFW stub");
+                ClassLoader cl = new ClassLoader(MinecraftAdapter21Test.class.getClassLoader()) {
+                    @Override
+                    protected Class<?> findClass(String name) throws ClassNotFoundException {
+                        if ("org.lwjgl.glfw.GLFW".equals(name)) {
+                            return defineClass(name, stubPatched, 0, stubPatched.length);
+                        }
+                        throw new ClassNotFoundException(name);
+                    }
+                };
+                Class<?> g = cl.loadClass("org.lwjgl.glfw.GLFW");
+                long w1 = ((Long) g.getMethod("glfwCreateWindow", int.class, int.class, CharSequence.class, long.class, long.class)
+                    .invoke(null, Integer.valueOf(800), Integer.valueOf(600), "mc", Long.valueOf(0L), Long.valueOf(0L))).longValue();
+                checkEq(11L, w1, "glfwCreateWindow(CharSequence) returned original value");
+                List<?> keys = (List<?>) g.getField("hintKeys").get(null);
+                List<?> vals = (List<?>) g.getField("hintVals").get(null);
+                checkEq(4, keys.size(), "glfwCreateWindow(CharSequence) set 4 hints");
+                checkEq(Arrays.asList(Integer.valueOf(0x20004), Integer.valueOf(0x20001), Integer.valueOf(0x2000C), Integer.valueOf(0x20006)),
+                    keys, "glfwCreateWindow(CharSequence) hint keys");
+                checkEq(Arrays.asList(Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(0), Integer.valueOf(0)),
+                    vals, "glfwCreateWindow(CharSequence) hint values all 0");
+                keys.clear();
+                vals.clear();
+                long w2 = ((Long) g.getMethod("glfwCreateWindow", int.class, int.class, ByteBuffer.class, long.class, long.class)
+                    .invoke(null, Integer.valueOf(800), Integer.valueOf(600), null, Long.valueOf(0L), Long.valueOf(0L))).longValue();
+                checkEq(22L, w2, "glfwCreateWindow(ByteBuffer) returned original value");
+                checkEq(4, keys.size(), "glfwCreateWindow(ByteBuffer) set 4 hints");
+                g.getMethod("glfwShowWindow", long.class).invoke(null, Long.valueOf(11L));
+                g.getMethod("glfwFocusWindow", long.class).invoke(null, Long.valueOf(11L));
+                g.getMethod("glfwRequestWindowAttention", long.class).invoke(null, Long.valueOf(11L));
+                g.getMethod("glfwRestoreWindow", long.class).invoke(null, Long.valueOf(11L));
+                checkEq(0, ((Integer) g.getField("showCalls").get(null)).intValue(), "glfwShowWindow vetoed");
+                checkEq(0, ((Integer) g.getField("focusCalls").get(null)).intValue(), "glfwFocusWindow vetoed");
+                checkEq(0, ((Integer) g.getField("attnCalls").get(null)).intValue(), "glfwRequestWindowAttention vetoed");
+                checkEq(0, ((Integer) g.getField("restoreCalls").get(null)).intValue(), "glfwRestoreWindow vetoed");
+                Method setMode = g.getMethod("glfwSetInputMode", long.class, int.class, int.class);
+                setMode.invoke(null, Long.valueOf(11L), Integer.valueOf(0x00033001), Integer.valueOf(0x00034003));
+                checkEq(0, ((Integer) g.getField("inputCalls").get(null)).intValue(), "GLFW_CURSOR_DISABLED vetoed");
+                setMode.invoke(null, Long.valueOf(11L), Integer.valueOf(0x00033001), Integer.valueOf(0x00034001));
+                checkEq(1, ((Integer) g.getField("inputCalls").get(null)).intValue(), "GLFW_CURSOR_NORMAL allowed");
+                checkEq(0x00034001, ((Integer) g.getField("lastInputVal").get(null)).intValue(), "GLFW_CURSOR_NORMAL value passed");
+            } finally {
+                deleteRecursive(stubTmp);
+            }
+        }
+
+        // 3. Headless cursor grab guard + layered Escape cancellation on MinecraftAdapter21.
+        List<RawEntry> es = new ArrayList<RawEntry>();
+        es.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(FakeMcScreen21.class)));
+        es.add(rawClass(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, iname(FakeMouse21.class)));
+        es.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "screen", "screen", "Ljava/lang/Object;"));
+        es.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "mouseHandler", "mouseHandler", ldesc(FakeMouse21.class)));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "isMouseGrabbed", "()Z", "isMouseGrabbed", "()Z"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "grabMouse", "()V", "grabMouse", "()V"));
+        es.add(rawMethod(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, "releaseMouse", "()V", "releaseMouse", "()V"));
+        Path tmp = Files.createTempDirectory("marrow-mc21-v270-");
+        try {
+            MockBackend b = new MockBackend();
+            b.hooksMask = HostAbi.HOOK_INPUT;
+            HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
+            MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
+            try {
+                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, es));
+                rt.init(0L);
+                ad.install();
+                FakeMcScreen21 mc = new FakeMcScreen21();
+                mc.mouseHandler.grabbed = true;
+                ad.setMinecraft(mc);
+                ad.onOpenScreen(0, 12, 0, 0L, true);
+                checkEq(1, mc.mouseHandler.releaseCalls, "headless open screen still calls releaseMouse");
+                checkEq(0, mc.mouseHandler.grabCalls, "headless open screen does not call grabMouse");
+                check(ad.isMarrowScreenOpen(), "marrowScreenOpen is true after onOpenScreen(true)");
+
+                // Cancelled Escape press (e.g. JEI blurred search bar) keeps marrowScreenOpen open and vetoes vanilla.
+                b.nextOutFlags = HostAbi.OUT_CANCEL_EVENT;
+                check(ad.onKey(0x1234L, InputDpiNormalizer.KEY_ESCAPE, 1, InputDpiNormalizer.KEY_ACTION_PRESS, 0),
+                    "cancelled Escape press vetoes vanilla");
+                check(ad.isMarrowScreenOpen(), "cancelled Escape press keeps marrowScreenOpen open");
+                b.nextOutFlags = 0;
+                check(!ad.onKey(0x1234L, InputDpiNormalizer.KEY_ESCAPE, 1, InputDpiNormalizer.KEY_ACTION_RELEASE, 0),
+                    "Escape release returns false after cancelled press");
+
+                // Uncancelled Escape press closes marrowScreenOpen, vetoes vanilla, and does NOT call grabMouse when headless.
+                check(ad.onKey(0x1234L, InputDpiNormalizer.KEY_ESCAPE, 1, InputDpiNormalizer.KEY_ACTION_PRESS, 0),
+                    "uncancelled Escape press vetoes vanilla while closing marrow screen");
+                check(!ad.isMarrowScreenOpen(), "uncancelled Escape press closes marrowScreenOpen");
+                checkEq(0, mc.mouseHandler.grabCalls, "headless close screen does not invoke MouseHandler.grabMouse");
+                checkEq(1, rt.hostFrame().getInt(HostAbi.HF_CURSOR_GRABBED),
+                    "headless close screen still records HF_CURSOR_GRABBED = 1");
+            } finally {
+                ad.uninstall();
+                rt.shutdown();
+            }
+        } finally {
             deleteRecursive(tmp);
         }
     }

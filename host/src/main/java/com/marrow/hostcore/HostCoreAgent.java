@@ -15,9 +15,11 @@ import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
 import java.security.CodeSource;
 import java.security.ProtectionDomain;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
@@ -42,6 +44,16 @@ public final class HostCoreAgent {
     private static final String BOOT_CLASS_NAME = "com.marrow.hostcore.HostCoreAgent$Boot";
     private static final byte[] EMPTY_BYTES = new byte[0];
 
+    /** Internal JVM name of LWJGL 3's GLFW entry-point class. */
+    public static final String GLFW_INTERNAL_NAME = "org/lwjgl/glfw/GLFW";
+
+    private static final int GLFW_FOCUSED = 0x00020001;
+    private static final int GLFW_VISIBLE = 0x00020004;
+    private static final int GLFW_AUTO_ICONIFY = 0x00020006;
+    private static final int GLFW_FOCUS_ON_SHOW = 0x0002000C;
+    private static final int GLFW_CURSOR_DISABLED = 0x00034003;
+    private static final List<ClassFilePatcherV2.MethodHook> HEADLESS_GLFW_HOOKS = buildHeadlessGlfwHooks();
+
     private static final String[] EXCLUDED_PREFIXES = {
         "java/",
         "javax/",
@@ -50,6 +62,110 @@ public final class HostCoreAgent {
         "com/sun/",
         "com/marrow/"
     };
+
+    private static List<ClassFilePatcherV2.MethodHook> buildHeadlessGlfwHooks() {
+        List<ClassFilePatcherV2.MethodHook> hooks = new ArrayList<ClassFilePatcherV2.MethodHook>(13);
+        int[] falseHints = { GLFW_VISIBLE, GLFW_FOCUSED, GLFW_FOCUS_ON_SHOW, GLFW_AUTO_ICONIFY };
+        String[] createDescs = {
+            "(IILjava/lang/CharSequence;JJ)J",
+            "(IILjava/nio/ByteBuffer;JJ)J"
+        };
+        ClassFilePatcherV2.Arg zero = ClassFilePatcherV2.Arg.intConst(0);
+        for (int d = 0; d < createDescs.length; d++) {
+            String desc = createDescs[d];
+            for (int i = 0; i < falseHints.length; i++) {
+                hooks.add(ClassFilePatcherV2.MethodHook.head(
+                    "glfwCreateWindow",
+                    desc,
+                    GLFW_INTERNAL_NAME,
+                    "glfwWindowHint",
+                    "(II)V",
+                    ClassFilePatcherV2.Arg.intConst(falseHints[i]),
+                    zero
+                ));
+            }
+        }
+        // Call java.base helpers so HEAD_VETO works inside named JPMS modules without redefineModule.
+        ClassFilePatcherV2.Arg one = ClassFilePatcherV2.Arg.intConst(1);
+        String[] vetoVoidMethods = {
+            "glfwShowWindow",
+            "glfwFocusWindow",
+            "glfwRequestWindowAttention",
+            "glfwRestoreWindow"
+        };
+        for (int i = 0; i < vetoVoidMethods.length; i++) {
+            hooks.add(ClassFilePatcherV2.MethodHook.headVeto(
+                vetoVoidMethods[i],
+                "(J)V",
+                "java/lang/Boolean",
+                "logicalAnd",
+                "(ZZ)Z",
+                one,
+                one
+            ));
+        }
+        // Veto glfwSetInputMode(window, mode, GLFW_CURSOR_DISABLED) when value matches (compare == 0).
+        hooks.add(ClassFilePatcherV2.MethodHook.headVeto(
+            "glfwSetInputMode",
+            "(JII)V",
+            "java/lang/Integer",
+            "compare",
+            "(II)I",
+            false,
+            true,
+            ClassFilePatcherV2.Arg.ILOAD_3,
+            ClassFilePatcherV2.Arg.intConst(GLFW_CURSOR_DISABLED)
+        ));
+        return Collections.unmodifiableList(hooks);
+    }
+
+    /**
+     * Patches {@code org/lwjgl/glfw/GLFW} bytecode so headless runs always force hidden,
+     * unfocused window hints before {@code glfwCreateWindow}, veto window show/focus/restore/attention
+     * calls, and suppress {@code GLFW_CURSOR_DISABLED} grabs.
+     *
+     * @return patched classfile bytes, or {@code null} when no target method matched or input is {@code null}
+     */
+    public static byte[] patchHeadlessGlfw(byte[] classfileBuffer) {
+        if (classfileBuffer == null) {
+            return null;
+        }
+        return ClassFilePatcherV2.patch(classfileBuffer, HEADLESS_GLFW_HOOKS);
+    }
+
+    /** Lightweight {@link ClassFileTransformer} applying {@link #patchHeadlessGlfw(byte[])} to {@code org/lwjgl/glfw/GLFW}. */
+    public static final class HeadlessGlfwTransformer implements ClassFileTransformer {
+        private final HostDiagRing diag;
+
+        /** Creates a headless GLFW transformer that records errors to {@code diag} when non-null. */
+        public HeadlessGlfwTransformer(HostDiagRing diag) {
+            this.diag = diag;
+        }
+
+        @Override
+        public byte[] transform(
+            ClassLoader loader,
+            String className,
+            Class<?> classBeingRedefined,
+            ProtectionDomain protectionDomain,
+            byte[] classfileBuffer
+        ) {
+            if (!GLFW_INTERNAL_NAME.equals(className) || classfileBuffer == null) {
+                return null;
+            }
+            try {
+                return patchHeadlessGlfw(classfileBuffer);
+            } catch (Throwable t) {
+                if (diag != null) {
+                    diag.error("TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
+                }
+                if (t instanceof VirtualMachineError) {
+                    throw (VirtualMachineError) t;
+                }
+                return null;
+            }
+        }
+    }
 
     private HostCoreAgent() {}
 
@@ -517,7 +633,9 @@ public final class HostCoreAgent {
 
         /** Returns {@code true} if {@code internalName} is not excluded and has owner-scoped patches or global redirects. */
         public boolean mayTransformClass(String internalName) {
-            return !isExcludedClass(internalName) && lowerer.mayTransformClass(internalName);
+            return !isExcludedClass(internalName)
+                && ((headless && GLFW_INTERNAL_NAME.equals(internalName))
+                    || lowerer.mayTransformClass(internalName));
         }
 
         /** Returns the total number of classes returned as transformed (including cache hits). */
@@ -545,6 +663,24 @@ public final class HostCoreAgent {
         ) {
             if (className == null || classfileBuffer == null || isExcludedClass(className)) {
                 return null;
+            }
+            if (headless && GLFW_INTERNAL_NAME.equals(className)) {
+                try {
+                    byte[] patched = patchHeadlessGlfw(classfileBuffer);
+                    if (patched == null) {
+                        skippedCount.incrementAndGet();
+                        return null;
+                    }
+                    transformedCount.incrementAndGet();
+                    return patched;
+                } catch (Throwable t) {
+                    errorCount.incrementAndGet();
+                    diag.error("TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                    return null;
+                }
             }
             if (!lowerer.mayTransformClass(className)) {
                 return null;

@@ -2765,7 +2765,7 @@ priv fn marrow_screen_consuming_keys(core: RuntimeCore, mods: BuiltinMods, out_f
     mods.bloodstream.drawer_open
         || (core.showcase_enabled && mods.showcase.open)
         || rt_bridge_active_screen_id() != 0u32
-        || (out_flags & wire.OUT_UNGRAB_CURSOR) != 0u32
+        || (out_flags & (wire.OUT_UNGRAB_CURSOR | wire.OUT_CANCEL_EVENT)) != 0u32
         || ui_has_focused_input()
 }
 
@@ -3967,6 +3967,30 @@ priv fn dispatch_dynamic_mods(
     }
 }
 
+priv fn rt_bridge_cancel_event_set() -> bool needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return false
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    let cancelled: bool = (b.out_flags & wire.OUT_CANCEL_EVENT) != 0u32
+    std.hot.box_put<HostBridge>(bh, move b)
+    cancelled
+}
+
+priv fn rt_clear_consumed_escape_keys(mut core: RuntimeCore) needs { RtC } {
+    core.keys_tapped_tick = bitmap_set(mut core.keys_tapped_tick, marrow.KEY_ESCAPE, false)
+    core.keys_tapped_frame = bitmap_set(mut core.keys_tapped_frame, marrow.KEY_ESCAPE, false)
+    core.keys_down = bitmap_set(mut core.keys_down, marrow.KEY_ESCAPE, false)
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        b.keys_tapped = bitmap_set(mut b.keys_tapped, marrow.KEY_ESCAPE, false)
+        b.keys_down = bitmap_set(mut b.keys_down, marrow.KEY_ESCAPE, false)
+        std.hot.box_put<HostBridge>(bh, move b)
+    }
+}
+
 priv fn dispatch_dynamic_mods_with(
     mut core: RuntimeCore,
     frame_addr: u64,
@@ -3985,6 +4009,11 @@ priv fn dispatch_dynamic_mods_with(
     clear_dynamic_mod_context(hook_bit)
     let q_before: u32 = core.loader.quarantined_count
     let out_flags: u32 = 0u32
+    let track_cancel: bool = hook_bit == wire.HOOK_INPUT
+        || hook_bit == wire.HOOK_CLIENT_TICK
+        || hook_bit == wire.HOOK_HUD_2D
+    let bridge_cancel_seen: bool = if track_cancel { rt_bridge_cancel_event_set() } else { false }
+    let input_cancelled: bool = false
     let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
     let trap_buf: [u8; 256] = [0u8; 256]
 
@@ -4023,8 +4052,28 @@ priv fn dispatch_dynamic_mods_with(
                     core.last_error = msg.clone()
                     let _q: bool = record_slot_trap(mut core.loader, slot_u, t1, msg.clone())
                     let _aq: bool = agent.record_mod_trap(mut core.agent, slot_u, frame_idx, mid, msg)
-                } else if rc > 0i64 {
-                    out_flags = out_flags | (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
+                } else {
+                    let rc_flags: u32 = if rc > 0i64 {
+                        (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
+                    } else {
+                        0u32
+                    }
+                    out_flags = out_flags | rc_flags
+                    if track_cancel {
+                        let bc_now: bool = rt_bridge_cancel_event_set()
+                        let mod_cancelled: bool = (rc_flags & wire.OUT_CANCEL_EVENT) != 0u32
+                            || (!bridge_cancel_seen && bc_now)
+                        if bc_now {
+                            bridge_cancel_seen = true
+                        }
+                        if mod_cancelled {
+                            rt_clear_consumed_escape_keys(mut core)
+                            if hook_bit == wire.HOOK_INPUT {
+                                input_cancelled = true
+                                break
+                            }
+                        }
+                    }
                 }
             }
             li += 1u64
@@ -4033,7 +4082,7 @@ priv fn dispatch_dynamic_mods_with(
 
     let mask_dirty: bool = core.loader.quarantined_count != q_before
     let slot: u32 = 0u32
-    while slot < MAX_MOD_SLOTS {
+    while !input_cancelled && slot < MAX_MOD_SLOTS {
         let idx: u64 = slot.to_u64()
         if !loader_slot_active_or_quarantined(core.loader, slot)
             && (core.dyn_hooks[idx] & hook_bit) != 0u64
@@ -4062,8 +4111,27 @@ priv fn dispatch_dynamic_mods_with(
                 if quarantined_now {
                     mask_dirty = true
                 }
-            } else if rc > 0i64 {
-                out_flags = out_flags | (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
+            } else {
+                let rc_flags: u32 = if rc > 0i64 {
+                    (rc.to_u64() & 0xFFFF_FFFFu64).to_u32()
+                } else {
+                    0u32
+                }
+                out_flags = out_flags | rc_flags
+                if track_cancel {
+                    let bc_now: bool = rt_bridge_cancel_event_set()
+                    let mod_cancelled: bool = (rc_flags & wire.OUT_CANCEL_EVENT) != 0u32
+                        || (!bridge_cancel_seen && bc_now)
+                    if bc_now {
+                        bridge_cancel_seen = true
+                    }
+                    if mod_cancelled {
+                        rt_clear_consumed_escape_keys(mut core)
+                        if hook_bit == wire.HOOK_INPUT {
+                            break
+                        }
+                    }
+                }
             }
         }
         slot += 1u32

@@ -17,6 +17,7 @@ import java.util.zip.DeflaterOutputStream;
 /** Neutral, read-only frame-timer javaagent matching tests/bench/bench_ab.ts (Java 8, 21, 25). */
 public final class BenchProbeAgent {
     private static final String HOOK_BIN = "com.marrow.probe.BenchProbeAgent$Hook", HOOK_INT = "com/marrow/probe/BenchProbeAgent$Hook";
+    private static final int GLFW_FOCUSED = 0x00020001, GLFW_VISIBLE = 0x00020004, GLFW_AUTO_ICONIFY = 0x00020006, GLFW_FOCUS_ON_SHOW = 0x0002000C;
     private static Class<?> hookClass;
     private static Method mSetSwap, mSetGl, mSetMc, mSetEarly;
     private BenchProbeAgent() {}
@@ -45,8 +46,24 @@ public final class BenchProbeAgent {
     }
     public static void agentmain(String args, Instrumentation inst) { premain(args, inst); }
 
+    static boolean isHeadless() {
+        return Boolean.getBoolean("marrow.headless")
+            || Boolean.getBoolean("marrow.probe.headless")
+            || "1".equals(System.getenv("MARROW_HEADLESS"));
+    }
+
     public static byte[] transformClass(String name, byte[] buf) {
-        if ("org/lwjgl/glfw/GLFW".equals(name)) return patchStatic(buf, "glfwSwapBuffers", "(J)V", "onGlfw");
+        if ("org/lwjgl/glfw/GLFW".equals(name)) {
+            byte[] out = patchStatic(buf, "glfwSwapBuffers", "(J)V", "onGlfw");
+            if (isHeadless()) {
+                byte[] base = out != null ? out : buf;
+                byte[] h1 = patchGlfwCreateWindowHeadless(base, "(IILjava/lang/CharSequence;JJ)J", "cs");
+                if (h1 != null) { out = h1; base = h1; }
+                byte[] h2 = patchGlfwCreateWindowHeadless(base, "(IILjava/nio/ByteBuffer;JJ)J", "bb");
+                if (h2 != null) { out = h2; }
+            }
+            return out;
+        }
         if ("org/lwjgl/sdl/SDLVideo".equals(name)) return patchStatic(buf, "SDL_GL_SwapWindow", "(J)Z", "onSdl");
         return "org/lwjgl/opengl/Display".equals(name) ? patchStatic(buf, "swapBuffers", "()V", "onDisplay") : null;
     }
@@ -158,6 +175,83 @@ public final class BenchProbeAgent {
             return out.toByteArray();
         } catch (Throwable t) {
             System.err.println("[BenchProbe] patchStatic failed for " + name + ": " + t);
+            return null;
+        }
+    }
+    /** Renames a static GLFW.glfwCreateWindow overload and adds a branchless wrapper setting headless hints first. */
+    public static byte[] patchGlfwCreateWindowHeadless(byte[] b, String desc, String suffix) {
+        boolean okDesc = "(IILjava/lang/CharSequence;JJ)J".equals(desc) || "(IILjava/nio/ByteBuffer;JJ)J".equals(desc);
+        if (b == null || b.length < 24 || !okDesc || suffix == null || suffix.isEmpty() || i4(b, 0) != 0xCAFEBABE) return null;
+        try {
+            int cpCount = u2(b, 8), p = 10, ni = 0, di = 0, ci = 0, ei = 0, hni = 0, hdi = 0;
+            String renamed = "$$probe$glfwCreateWindow$" + suffix;
+            for (int i = 1; i < cpCount; i++) {
+                int tag = b[p++] & 0xFF;
+                if (tag == 1) {
+                    int len = u2(b, p); p += 2;
+                    if (len <= 64) {
+                        String s = new String(b, p, len, StandardCharsets.ISO_8859_1);
+                        if (renamed.equals(s)) return null;
+                        if (ni == 0 && "glfwCreateWindow".equals(s)) ni = i;
+                        else if (di == 0 && desc.equals(s)) di = i;
+                        else if (ci == 0 && "Code".equals(s)) ci = i;
+                        else if (ei == 0 && "Exceptions".equals(s)) ei = i;
+                        else if (hni == 0 && "glfwWindowHint".equals(s)) hni = i;
+                        else if (hdi == 0 && "(II)V".equals(s)) hdi = i;
+                    }
+                    p += len;
+                } else if (tag == 5 || tag == 6) { p += 8; i++; }
+                else if (tag == 3 || tag == 4 || (tag >= 9 && tag <= 12) || tag == 17 || tag == 18) p += 4;
+                else if (tag == 7 || tag == 8 || tag == 16 || tag == 19 || tag == 20) p += 2;
+                else if (tag == 15) p += 3; else return null;
+            }
+            if (ni == 0 || di == 0 || ci == 0 || hni == 0 || hdi == 0 || cpCount + 9 >= 0xFFFF || (u2(b, p) & 0x0200) != 0) return null;
+            int cpEnd = p, thisCls = u2(b, p + 2); p += 6; p += u2(b, p) * 2 + 2;
+            int fc = u2(b, p); p += 2; for (int i = 0; i < fc; i++) p = skipMember(b, p);
+            int mcPos = p, mCount = u2(b, p), mStart = p + 2, ts = -1, te = -1, ta = 0, tac = 0; p = mStart;
+            boolean hasHint = false;
+            for (int i = 0; i < mCount; i++) {
+                int ms = p, ma = u2(b, p), mn = u2(b, p + 2), md = u2(b, p + 4), ac = u2(b, p + 6); p = skipMember(b, p);
+                if (mn == ni && md == di && (ma & 0x0508) == 0x0008 && ts < 0) { ts = ms; te = p; ta = ma; tac = ac; }
+                if (mn == hni && md == hdi && (ma & 0x0408) == 0x0008) { hasHint = true; }
+                if (ts >= 0 && hasHint) break;
+            }
+            if (ts < 0 || !hasHint) return null;
+            int base = cpCount, oRef = base + 2, hRef = base + 4, oAc = 0, wAc = 0, ap = ts + 8;
+            byte[] code = new byte[] {
+                0x13, (byte) ((base + 5) >>> 8), (byte) (base + 5), 0x03, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
+                0x13, (byte) ((base + 6) >>> 8), (byte) (base + 6), 0x03, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
+                0x13, (byte) ((base + 7) >>> 8), (byte) (base + 7), 0x03, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
+                0x13, (byte) ((base + 8) >>> 8), (byte) (base + 8), 0x03, (byte) 0xB8, (byte) (hRef >>> 8), (byte) hRef,
+                0x1A, 0x1B, 0x2C, 0x21, 0x16, 0x05,
+                (byte) 0xB8, (byte) (oRef >>> 8), (byte) oRef,
+                (byte) 0xAD
+            };
+            ByteArrayOutputStream oA = new ByteArrayOutputStream(), wA = new ByteArrayOutputStream(), out = new ByteArrayOutputStream(b.length + 256);
+            for (int i = 0; i < tac; i++, ap += 6 + i4(b, ap + 2)) {
+                int an = u2(b, ap), al = 6 + i4(b, ap + 2);
+                if (an == ci || an == ei) { oA.write(b, ap, al); oAc++; }
+                if (an != ci) { wA.write(b, ap, al); wAc++; }
+            }
+            DataOutputStream d = new DataOutputStream(out);
+            d.write(b, 0, 8); d.writeShort(cpCount + 9); d.write(b, 10, cpEnd - 10);
+            d.writeByte(1); d.writeUTF(renamed);
+            d.writeByte(12); d.writeShort(base); d.writeShort(di);
+            d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 1);
+            d.writeByte(12); d.writeShort(hni); d.writeShort(hdi);
+            d.writeByte(10); d.writeShort(thisCls); d.writeShort(base + 3);
+            d.writeByte(3); d.writeInt(GLFW_VISIBLE);
+            d.writeByte(3); d.writeInt(GLFW_FOCUSED);
+            d.writeByte(3); d.writeInt(GLFW_FOCUS_ON_SHOW);
+            d.writeByte(3); d.writeInt(GLFW_AUTO_ICONIFY);
+            d.write(b, cpEnd, mcPos - cpEnd); d.writeShort(mCount + 1); d.write(b, mStart, ts - mStart);
+            d.writeShort((ta & ~7) | 0x1002); d.writeShort(base); d.writeShort(di); d.writeShort(oAc); d.write(oA.toByteArray());
+            d.writeShort(ta & ~0x20); d.writeShort(ni); d.writeShort(di); d.writeShort(wAc + 1);
+            d.writeShort(ci); d.writeInt(12 + code.length); d.writeShort(7); d.writeShort(7);
+            d.writeInt(code.length); d.write(code); d.writeInt(0); d.write(wA.toByteArray()); d.write(b, te, b.length - te);
+            return out.toByteArray();
+        } catch (Throwable t) {
+            System.err.println("[BenchProbe] patchGlfwCreateWindowHeadless failed for " + desc + ": " + t);
             return null;
         }
     }

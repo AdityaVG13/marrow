@@ -54,6 +54,7 @@ public final class BenchProbeSelfTest {
             testGlInfoAndVerifyPngEndToEnd(tmp);
             testMissingCompanionJarSkip(tmp);
             testRealPrismClasses();
+            testHeadlessGlfwCreateWindowTransform(tmp);
             System.out.println("[BenchProbeSelfTest] ALL " + passed + " CHECKS PASSED");
         } finally {
             try (var s = Files.walk(tmp)) {
@@ -2649,6 +2650,107 @@ public final class BenchProbeSelfTest {
         } finally {
             BenchProbeAgent.Hook.setMc(null, null);
             clearProbeProps();
+        }
+    }
+
+    private static void testHeadlessGlfwCreateWindowTransform(Path tmp) throws Throwable {
+        String prevHl = System.getProperty("marrow.headless");
+        String prevProbeHl = System.getProperty("marrow.probe.headless");
+        try {
+            Path srcDir = tmp.resolve("probe-hl-src/org/lwjgl/glfw");
+            Path clsDir = tmp.resolve("probe-hl-cls");
+            Files.createDirectories(srcDir);
+            Files.createDirectories(clsDir);
+            Path src = srcDir.resolve("GLFW.java");
+            Files.writeString(src, "package org.lwjgl.glfw;\n"
+                + "import java.nio.ByteBuffer;\n"
+                + "import java.util.*;\n"
+                + "public final class GLFW {\n"
+                + "  public static final List<Integer> keys = new ArrayList<>();\n"
+                + "  public static final List<Integer> vals = new ArrayList<>();\n"
+                + "  public static void glfwWindowHint(int k, int v) { keys.add(k); vals.add(v); }\n"
+                + "  public static long glfwCreateWindow(int w, int h, CharSequence t, long m, long s) { return 101L; }\n"
+                + "  public static long glfwCreateWindow(int w, int h, ByteBuffer t, long m, long s) { return 202L; }\n"
+                + "  public static void glfwSwapBuffers(long w) {}\n"
+                + "}\n", StandardCharsets.UTF_8);
+            JavaCompiler jc = ToolProvider.getSystemJavaCompiler();
+            check(jc != null, "javac available for BenchProbe headless GLFW test");
+            check(jc.run(null, null, null, "--release", "8", "-Xlint:-options", "-d", clsDir.toString(), src.toString()) == 0,
+                "compile synthetic probe GLFW stub");
+            byte[] orig = Files.readAllBytes(clsDir.resolve("org/lwjgl/glfw/GLFW.class"));
+
+            if (!"1".equals(System.getenv("MARROW_HEADLESS"))) {
+                System.clearProperty("marrow.headless");
+                System.clearProperty("marrow.probe.headless");
+                byte[] nonHl = BenchProbeAgent.transformClass("org/lwjgl/glfw/GLFW", orig);
+                check(nonHl != null, "non-headless transform still patches glfwSwapBuffers");
+                ClassModel nm = ClassFile.of().parse(nonHl);
+                boolean hasCs = nm.methods().stream().anyMatch(m -> "$$probe$glfwCreateWindow$cs".equals(m.methodName().stringValue()));
+                check(!hasCs, "non-headless transform leaves glfwCreateWindow untouched");
+            }
+
+            System.setProperty("marrow.headless", "true");
+            byte[] hl = BenchProbeAgent.transformClass("org/lwjgl/glfw/GLFW", orig);
+            check(hl != null, "headless transformClass patches GLFW");
+            var errs = ClassFile.of().verify(hl);
+            check(errs.isEmpty(), "headless synthetic GLFW verifies: " + errs);
+            ClassModel hm = ClassFile.of().parse(hl);
+            check(hm.methods().stream().anyMatch(m -> "$$probe$glfwCreateWindow$cs".equals(m.methodName().stringValue())),
+                "headless GLFW wraps CharSequence overload");
+            check(hm.methods().stream().anyMatch(m -> "$$probe$glfwCreateWindow$bb".equals(m.methodName().stringValue())),
+                "headless GLFW wraps ByteBuffer overload");
+            check(hm.methods().stream().anyMatch(m -> "$$probe$glfwSwapBuffers".equals(m.methodName().stringValue())),
+                "headless GLFW preserves glfwSwapBuffers hook");
+            check(BenchProbeAgent.transformClass("org/lwjgl/glfw/GLFW", hl) == null,
+                "headless GLFW transform is idempotent");
+
+            // Load and invoke the two wrapped glfwCreateWindow overloads.
+            ClassLoader cl = new ClassLoader(BenchProbeSelfTest.class.getClassLoader()) {
+                @Override protected Class<?> findClass(String name) throws ClassNotFoundException {
+                    if ("org.lwjgl.glfw.GLFW".equals(name)) return defineClass(name, hl, 0, hl.length);
+                    throw new ClassNotFoundException(name);
+                }
+            };
+            Class<?> g = cl.loadClass("org.lwjgl.glfw.GLFW");
+            long r1 = (Long) g.getMethod("glfwCreateWindow", int.class, int.class, CharSequence.class, long.class, long.class)
+                .invoke(null, 640, 480, "t", 0L, 0L);
+            check(r1 == 101L, "headless probe CharSequence overload returns 101");
+            List<?> ks = (List<?>) g.getField("keys").get(null);
+            List<?> vs = (List<?>) g.getField("vals").get(null);
+            check(ks.equals(List.of(0x20004, 0x20001, 0x2000C, 0x20006)), "headless probe sets all 4 hint keys: " + ks);
+            check(vs.equals(List.of(0, 0, 0, 0)), "headless probe sets all 4 hint values to 0: " + vs);
+            ks.clear();
+            vs.clear();
+            long r2 = (Long) g.getMethod("glfwCreateWindow", int.class, int.class, ByteBuffer.class, long.class, long.class)
+                .invoke(null, 640, 480, null, 0L, 0L);
+            check(r2 == 202L, "headless probe ByteBuffer overload returns 202");
+            check(ks.size() == 4 && vs.equals(List.of(0, 0, 0, 0)), "headless probe ByteBuffer overload sets all 4 hints");
+
+            // Real lwjgl-glfw-3.3.3.jar check if present in PrismLauncher.
+            Path libs = prismRoot().resolve("libraries");
+            Path glfw333 = libs.resolve("org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3.jar");
+            Path lwjgl333 = resolveCompanionJar(libs, "org/lwjgl/lwjgl/3.3.3/lwjgl-3.3.3.jar");
+            if (Files.isRegularFile(glfw333) && lwjgl333 != null) {
+                try (var ucl = new java.net.URLClassLoader(
+                        new java.net.URL[] { glfw333.toUri().toURL(), lwjgl333.toUri().toURL() },
+                        BenchProbeSelfTest.class.getClassLoader());
+                     JarFile jf = new JarFile(glfw333.toFile())) {
+                    ClassHierarchyResolver chr = ClassHierarchyResolver.ofResourceParsing(ucl)
+                        .orElse(ClassHierarchyResolver.defaultResolver())
+                        .orElse(cd -> ClassHierarchyResolver.ClassHierarchyInfo.ofClass(java.lang.constant.ConstantDescs.CD_Object));
+                    ClassFile cf = ClassFile.of(ClassFile.ClassHierarchyResolverOption.of(chr));
+                    byte[] raw = jf.getInputStream(jf.getJarEntry("org/lwjgl/glfw/GLFW.class")).readAllBytes();
+                    byte[] patched = BenchProbeAgent.transformClass("org/lwjgl/glfw/GLFW", raw);
+                    check(patched != null, "headless probe transforms real GLFW 3.3.3");
+                    var realErrs = cf.verify(patched);
+                    check(realErrs.isEmpty(), "headless probe real GLFW 3.3.3 verifies: " + realErrs);
+                    System.out.println("[BenchProbeSelfTest] OK headless GLFW 3.3.3 verified ("
+                        + raw.length + " -> " + patched.length + " B)");
+                }
+            }
+        } finally {
+            if (prevHl == null) System.clearProperty("marrow.headless"); else System.setProperty("marrow.headless", prevHl);
+            if (prevProbeHl == null) System.clearProperty("marrow.probe.headless"); else System.setProperty("marrow.probe.headless", prevProbeHl);
         }
     }
 }

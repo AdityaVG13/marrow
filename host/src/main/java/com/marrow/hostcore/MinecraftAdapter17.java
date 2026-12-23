@@ -3783,7 +3783,7 @@ public final class MinecraftAdapter17 implements
         SymHandles sh = this.h;
         Lwjgl2Backend in = lwjgl;
         if (inst == null || sh == null) {
-            if (in != null && in.isMouseCreated()) {
+            if (in != null && in.isMouseCreated() && !(grab && rt.isHeadless())) {
                 in.setMouseGrabbed(grab);
             }
             rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, grab ? 1 : 0);
@@ -3813,21 +3813,25 @@ public final class MinecraftAdapter17 implements
         } else if (cursorScreen != null && cur == cursorScreen && sh.mcDisplayScreen != null) {
             cursorScreenShown = false;
             invokeVoid1(sh.mcDisplayScreen, inst, null, "mcDisplayScreen");
-            if (sh.mcSetFocus != null && readObjField(sh.mcTheWorld, inst) != null
-                && !readBoolField(sh.mcInGameHasFocus, inst, false)) {
-                invokeVoid0(sh.mcSetFocus, inst, "mcSetFocus");
-            }
-            if (in != null && in.isMouseCreated()) {
-                in.setMouseGrabbed(true);
+            if (!rt.isHeadless()) {
+                if (sh.mcSetFocus != null && readObjField(sh.mcTheWorld, inst) != null
+                    && !readBoolField(sh.mcInGameHasFocus, inst, false)) {
+                    invokeVoid0(sh.mcSetFocus, inst, "mcSetFocus");
+                }
+                if (in != null && in.isMouseCreated()) {
+                    in.setMouseGrabbed(true);
+                }
             }
             rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 1);
         } else if (cur == null) {
             cursorScreenShown = false;
-            if (sh.mcSetFocus != null && readObjField(sh.mcTheWorld, inst) != null) {
-                invokeVoid0(sh.mcSetFocus, inst, "mcSetFocus");
-            }
-            if (in != null && in.isMouseCreated()) {
-                in.setMouseGrabbed(true);
+            if (!rt.isHeadless()) {
+                if (sh.mcSetFocus != null && readObjField(sh.mcTheWorld, inst) != null) {
+                    invokeVoid0(sh.mcSetFocus, inst, "mcSetFocus");
+                }
+                if (in != null && in.isMouseCreated()) {
+                    in.setMouseGrabbed(true);
+                }
             }
             rt.hostFrame().putInt(HostAbi.HF_CURSOR_GRABBED, 1);
         }

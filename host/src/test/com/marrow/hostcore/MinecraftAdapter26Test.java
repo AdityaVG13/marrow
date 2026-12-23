@@ -3561,6 +3561,20 @@ public final class MinecraftAdapter26Test {
                 "Escape release clears latch");
             check(!rt.inputNormalizer().isEscapeConsumedThisPress(), "Escape latch cleared after release");
 
+            // Layered Escape: cancelled press keeps marrowScreenOpen open; uncancelled press closes it.
+            ad.onOpenScreen(0, 12, 0, 0L, true);
+            check(ad.isMarrowScreenOpen(), "26 marrowScreenOpen opened for layered Escape");
+            inputReturn.set(HostAbi.OUT_CANCEL_EVENT);
+            check(MinecraftAdapter26.onKeyPress(null, 1L, InputDpiNormalizer.KEY_ACTION_PRESS, escEv),
+                "26 cancelled Escape press vetoes vanilla");
+            check(ad.isMarrowScreenOpen(), "26 cancelled Escape press keeps marrowScreenOpen open");
+            inputReturn.set(0);
+            MinecraftAdapter26.onKeyPress(null, 1L, InputDpiNormalizer.KEY_ACTION_RELEASE, escEv);
+            check(MinecraftAdapter26.onKeyPress(null, 1L, InputDpiNormalizer.KEY_ACTION_PRESS, escEv),
+                "26 uncancelled Escape press vetoes vanilla while closing marrow screen");
+            check(!ad.isMarrowScreenOpen(), "26 uncancelled Escape press closes marrowScreenOpen");
+            MinecraftAdapter26.onKeyPress(null, 1L, InputDpiNormalizer.KEY_ACTION_RELEASE, escEv);
+
             // Custom payload dispatch + world load/save hooks.
             final AtomicInteger payloadCalls = new AtomicInteger();
             ad.setCustomPayloadListener(new MinecraftAdapter26.CustomPayloadListener() {
