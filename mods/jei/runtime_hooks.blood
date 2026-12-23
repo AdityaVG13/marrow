@@ -646,11 +646,22 @@ pub fn jei_resolve_cycled_tag_member(
     tag_hash: u64,
     now_ms: u64,
 ) -> u64 {
+    if tag_hash == 0u64 {
+        return 0u64
+    }
     let step: u64 = now_ms / TAG_CYCLE_INTERVAL_MS
     let (lo, hi): (u32, u32) = craft.TagStore.members_range(tags, tag_hash)
     if lo < hi {
         let count: u64 = (hi - lo).to_u64()
-        return craft.TagStore.member_at(tags, lo + (step % count).to_u32())
+        let base: u64 = step % count
+        let off: u64 = 0u64
+        while off < count {
+            let m: u64 = craft.TagStore.member_at(tags, lo + ((base + off) % count).to_u32())
+            if m != 0u64 {
+                return m
+            }
+            off += 1u64
+        }
     }
     if mtag_raw.len() > 0u64 {
         let kinds: [datapack.TagRegistryKind; 3] = [
@@ -662,9 +673,17 @@ pub fn jei_resolve_cycled_tag_member(
         while ki < 3u64 {
             let cnt: u32 = datapack.tag_member_count(mtag_raw, kinds[ki], tag_hash)
             if cnt > 0u32 {
-                let pick: u32 = (step % cnt.to_u64()).to_u32()
-                if datapack.tag_member_at(mtag_raw, kinds[ki], tag_hash, pick) is .Some(m) {
-                    return m
+                let cnt_u64: u64 = cnt.to_u64()
+                let base: u64 = step % cnt_u64
+                let off: u64 = 0u64
+                while off < cnt_u64 {
+                    let pick: u32 = ((base + off) % cnt_u64).to_u32()
+                    if datapack.tag_member_at(mtag_raw, kinds[ki], tag_hash, pick) is .Some(m) {
+                        if m != 0u64 {
+                            return m
+                        }
+                    }
+                    off += 1u64
                 }
             }
             ki += 1u64
@@ -4219,6 +4238,31 @@ pub fn jei_attach_tag_names(mut st: JeiRuntimeState, tag_names: [str]) -> u32 {
     attached
 }
 
+@budget(max_heap_allocs: 0)
+priv fn jh_lookup_bin_subtable(raw: [u8], fourcc: u32) -> Option<(u64, u64)> {
+    let sec_len: u64 = raw.len()
+    if sec_len < 16u64 {
+        return .None
+    }
+    let count: u64 = std.bytes.load_u32_le(raw, 0u64).to_u64()
+    if count == 0u64 || count > 1024u64 || count * 16u64 > sec_len - 16u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < count {
+        let e: u64 = 16u64 + i * 16u64
+        if std.bytes.load_u32_le(raw, e) == fourcc {
+            let off: u64 = std.bytes.load_u32_le(raw, e + 4u64).to_u64()
+            let blen: u64 = std.bytes.load_u32_le(raw, e + 8u64).to_u64()
+            if off <= sec_len && blen <= sec_len - off {
+                return .Some((off, blen))
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
 /// Validates a `datapack` `MTAG` v1 CSR table via `datapack.verify_mtag`, inserts all
 /// block, item, and fluid tag memberships into `st.tags`, rebuilds `st.tags`, and attaches
 /// any supplied human-readable `tag_names` onto matching catalog entries.
@@ -4329,6 +4373,8 @@ pub fn jei_load_from_clot(
     let s5: [u8] = pack.section_slice(clot_raw, pack.SECT_BIN_TABLES)
     if s5.len() >= 4u64 && std.bytes.load_u32_le(s5, 0u64) == datapack.MTAG_MAGIC {
         let _: u32 = jei_load_mtag(mut st, s5, tag_names)
+    } else if jh_lookup_bin_subtable(s5, datapack.MTAG_MAGIC) is .Some((off, blen)) {
+        let _: u32 = jei_load_mtag(mut st, s5[off..off + blen], tag_names)
     }
     let recipes_added: u32 = 0u32
     let s11: [u8] = pack.section_slice(clot_raw, pack.SECT_RECIPE_GRAPH)
