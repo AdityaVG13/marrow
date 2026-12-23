@@ -4,17 +4,28 @@ import { useStore, type StageMode } from "../lib/store";
 import { LazyVideo } from "./LazyVideo";
 import { SplitCompare, type SplitLayer, type SplitMedia } from "./SplitCompare";
 
-type ShaderMode = "compare" | "drawer" | "makeup";
+type ShaderMode = "bsl" | "makeup" | "compare" | "drawer";
 
 const SHADER_MODES: readonly { id: ShaderMode; label: string }[] = [
+  { id: "bsl", label: "BSL (live)" },
+  { id: "makeup", label: "MakeUp (live)" },
   { id: "compare", label: "Compare" },
   { id: "drawer", label: "Drawer" },
-  { id: "makeup", label: "MakeUp (live)" },
 ];
 
 const VANILLA_PANE: SplitMedia = {
   src: VANILLA_LOOK.src,
   alt: "Vanilla Minecraft 26.1.2 sunset courtyard",
+};
+
+const BSL_IRIS_PANE: SplitMedia = {
+  src: "/media/shader-bsl-iris.webp",
+  alt: "BSL v10.1.1 volumetric clouds on Iris and Sodium in Minecraft 1.21.1",
+};
+
+const BSL_MARROW_PANE: SplitMedia = {
+  src: "/media/shader-bsl-marrow.webp",
+  alt: "BSL v10.1.1 volumetric clouds on standalone Marrow and Bloodstream in Minecraft 1.21.1",
 };
 
 const MAKEUP_IRIS_PANE: SplitMedia = {
@@ -37,7 +48,7 @@ export function ShaderWipeBeat() {
   const uid = useId();
   const { stageMode, setStageMode, compareLook, setCompareLook } = useStore();
   const tabRefs = useRef<(HTMLButtonElement | null)[]>([]);
-  const [mode, setMode] = useState<ShaderMode>("compare");
+  const [mode, setMode] = useState<ShaderMode>("bsl");
   const [drawerMounted, setDrawerMounted] = useState(false);
 
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -68,9 +79,10 @@ export function ShaderWipeBeat() {
     []
   );
 
+  const isBsl = mode === "bsl";
+  const isMakeup = mode === "makeup";
   const isCompare = mode === "compare";
   const isDrawer = mode === "drawer";
-  const isMakeup = mode === "makeup";
   const right = LOOK_BY_ID[compareLook] ?? COMPARE_LOOKS[0];
 
   const onModeKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
@@ -140,6 +152,40 @@ export function ShaderWipeBeat() {
       <div className="stage-frame">
         <div className="media-stack">
           <div
+            id={`${uid}-panel-bsl`}
+            role="tabpanel"
+            aria-labelledby={`${uid}-tab-bsl`}
+            className={`media-layer ${isBsl ? "" : "is-hidden"}`}
+            aria-hidden={!isBsl || undefined}
+          >
+            <SplitCompare
+              active={isBsl}
+              left={BSL_IRIS_PANE}
+              right={BSL_MARROW_PANE}
+              leftLabel="Iris + Sodium"
+              rightLabel="Marrow + Bloodstream"
+              ariaLabel="Compare BSL v10.1.1 on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
+            />
+          </div>
+
+          <div
+            id={`${uid}-panel-makeup`}
+            role="tabpanel"
+            aria-labelledby={`${uid}-tab-makeup`}
+            className={`media-layer ${isMakeup ? "" : "is-hidden"}`}
+            aria-hidden={!isMakeup || undefined}
+          >
+            <SplitCompare
+              active={isMakeup}
+              left={MAKEUP_IRIS_PANE}
+              right={MAKEUP_MARROW_PANE}
+              leftLabel="Iris + Sodium"
+              rightLabel="Marrow + Bloodstream"
+              ariaLabel="Compare MakeUp-UltraFast 9.6b on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
+            />
+          </div>
+
+          <div
             id={`${uid}-panel-compare`}
             role="tabpanel"
             aria-labelledby={`${uid}-tab-compare`}
@@ -188,35 +234,21 @@ export function ShaderWipeBeat() {
               />
             )}
           </div>
-
-          <div
-            id={`${uid}-panel-makeup`}
-            role="tabpanel"
-            aria-labelledby={`${uid}-tab-makeup`}
-            className={`media-layer ${isMakeup ? "" : "is-hidden"}`}
-            aria-hidden={!isMakeup || undefined}
-          >
-            <SplitCompare
-              active={isMakeup}
-              left={MAKEUP_IRIS_PANE}
-              right={MAKEUP_MARROW_PANE}
-              leftLabel="Iris + Sodium"
-              rightLabel="Marrow + Bloodstream"
-              ariaLabel="Compare MakeUp-UltraFast 9.6b on Iris and Sodium versus Marrow and Bloodstream. Drag or press arrow keys."
-            />
-          </div>
         </div>
       </div>
 
       <div className="hero-caption-stack">
-        <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
-          Instant 28-float UBO presets on vanilla 26.1.2. Drag the divider.
-        </p>
-        <p className={`hero-caption ${isDrawer ? "" : "is-hidden"}`} aria-hidden={!isDrawer || undefined}>
-          Press B in-game for Off plus 30 built-in presets.
+        <p className={`hero-caption ${isBsl ? "" : "is-hidden"}`} aria-hidden={!isBsl || undefined}>
+          Live BSL v10.1.1: volumetric clouds match Iris.
         </p>
         <p className={`hero-caption ${isMakeup ? "" : "is-hidden"}`} aria-hidden={!isMakeup || undefined}>
-          Live MakeUp-UltraFast 9.6b on vanilla 1.21.1: Iris + Sodium vs Marrow.
+          Live MakeUp 9.6b: Iris vs Marrow.
+        </p>
+        <p className={`hero-caption ${isCompare ? "" : "is-hidden"}`} aria-hidden={!isCompare || undefined}>
+          28-float UBO presets on vanilla 26.1.2.
+        </p>
+        <p className={`hero-caption ${isDrawer ? "" : "is-hidden"}`} aria-hidden={!isDrawer || undefined}>
+          Press B for 30 built-in presets.
         </p>
       </div>
     </div>

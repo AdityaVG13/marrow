@@ -38,15 +38,23 @@ export interface HeroSlide {
   caption: string;
 }
 
-// Crisp standalone captures across 26.1.2 and 1.21.1 (Native UI first for fast LCP).
+// Crisp standalone captures across 1.21.1 and 26.1.2 (BSL v10.1.1 first for fast LCP).
 export const HERO_SLIDES: readonly HeroSlide[] = [
   {
-    id: "native-ui",
-    label: "Native pixel UI",
-    tag: "26.1.2",
-    src: "/media/standalone-showcase-dark.webp",
-    alt: "Dark-slate Minecraft-native UI showcase on standalone vanilla 26.1.2",
-    caption: "Integer-snapped dark-slate panels on vanilla 26.1.2.",
+    id: "bsl-live",
+    label: "BSL v10.1.1",
+    tag: "1.21.1",
+    src: "/media/shader-bsl-marrow.webp",
+    alt: "BSL v10.1.1 volumetric clouds and shadows on standalone vanilla Minecraft 1.21.1",
+    caption: "BSL v10.1.1 volumetric clouds on vanilla 1.21.1.",
+  },
+  {
+    id: "enderio-smelter",
+    label: "Ender IO & JEI",
+    tag: "1.21.1",
+    src: "/media/mod-enderio-smelter.webp",
+    alt: "Ender IO Alloy Smelter screen and JEI overlay on standalone vanilla 1.21.1",
+    caption: "Alloy Smelter and JEI running standalone.",
   },
   {
     id: "vessel-mdi",
@@ -57,20 +65,12 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
     caption: "Multi-draw terrain on standalone vanilla 1.21.1.",
   },
   {
-    id: "makeup-live",
-    label: "MakeUp-UltraFast",
-    tag: "1.21.1",
-    src: "/media/shader-makeup-marrow.webp",
-    alt: "MakeUp-UltraFast 9.6b G-buffer shadows and clouds on standalone vanilla 1.21.1",
-    caption: "Live MakeUp-UltraFast shadows and clouds.",
-  },
-  {
-    id: "enderio-smelter",
-    label: "Ender IO & JEI",
-    tag: "1.21.1",
-    src: "/media/mod-enderio-smelter.webp",
-    alt: "Ender IO Alloy Smelter screen and JEI overlay on standalone vanilla 1.21.1",
-    caption: "Alloy Smelter and JEI running standalone.",
+    id: "native-ui",
+    label: "Native pixel UI",
+    tag: "26.1.2",
+    src: "/media/standalone-showcase-dark.webp",
+    alt: "Dark-slate Minecraft-native UI showcase on standalone vanilla 26.1.2",
+    caption: "Integer-snapped panels on vanilla 26.1.2.",
   },
   {
     id: "laserio",
@@ -513,19 +513,19 @@ export interface GlslVerifiedPack {
 
 // External OptiFine/Iris shaderpacks: 1,200/1,200 pass pairs (2,400/2,400 stages) pass
 // glslangValidator -l across 5 packs x 3 dimensions at GLSL 330/410 Core. Live shaded
-// benchmarks are recorded in M4_SHADED_BENCH (commit 1b71f437).
+// benchmarks are recorded in M4_SHADED_BENCH (commit aada413c).
 export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
   {
     id: "bsl",
     name: "BSL 10.1.1",
     shadowResPx: 2048,
-    summary: "28 passes compiled and linked at GLSL 330/410 Core with 2048 px shadows on vanilla 1.21.1 (0 GL errors, 58.9 median FPS on Apple M4).",
+    summary: "28 passes compiled and linked at GLSL 330/410 Core with 2048 px shadows and volumetric clouds on vanilla 1.21.1 (0 GL errors, 63.8 median FPS on Apple M4, MAE 0.0372 vs Iris).",
     highlights: [
       "28 passes linked with 0 GL/GLSL errors",
-      "2048 px shadow map parity with vanilla terrain path",
+      "Volumetric clouds and 2048 px shadows match Iris (MAE 0.0372)",
       "#line-accurate #include expansion",
     ],
-    status: "Live · 58.9 FPS (M4)",
+    status: "Live · 63.8 FPS (M4)",
   },
   {
     id: "comp-reimagined",
@@ -543,13 +543,13 @@ export const GLSL_VERIFIED_PACKS: readonly GlslVerifiedPack[] = [
     id: "makeup-ultrafast",
     name: "MakeUp-UltraFast 9.6b",
     shadowResPx: 840,
-    summary: "25 passes compiled and linked at GLSL 330/410 Core on vanilla 1.21.1 (0 GL errors, 61.9 median FPS on Apple M4, MAE 0.037 vs Iris).",
+    summary: "25 passes compiled and linked at GLSL 330/410 Core on vanilla 1.21.1 (0 GL errors, 82.7 median FPS on Apple M4, MAE 0.0424 vs Iris).",
     highlights: [
       "25 passes linked with 0 GL/GLSL errors",
-      "Clouds, shadows, and waves match Iris (MAE 0.037)",
+      "Clouds, shadows, and waves match Iris (MAE 0.0424)",
       "Custom RPN uniform evaluation",
     ],
-    status: "Live · 61.9 FPS (M4)",
+    status: "Live · 82.7 FPS (M4)",
   },
   {
     id: "bliss",

@@ -143,7 +143,7 @@ export const M4_BENCH_META = {
   trials: 3,
   warmupFrames: 120,
   measuredFrames: 300,
-  commit: "1b71f437",
+  commit: "aada413c",
 } as const;
 
 export interface UnshadedBenchRow {
@@ -159,7 +159,7 @@ export interface UnshadedBenchRow {
   readonly highlight?: boolean;
 }
 
-// Suite 2, settled, 3/3 idle-gated trials (commit 1b71f437).
+// Settled 3/3 idle-gated trials (commit 1b71f437; MAE and follow-up settle verified on aada413c).
 export const M4_UNSHADED_BENCH: readonly UnshadedBenchRow[] = [
   {
     id: "marrow-mdi",
@@ -169,8 +169,8 @@ export const M4_UNSHADED_BENCH: readonly UnshadedBenchRow[] = [
     rssPeakMb: 4727,
     draws: 47,
     deltaVsSodium: "+75.6%",
-    deltaVsVanilla: "2.9x",
-    maeVsVanilla: 0.0206,
+    deltaVsVanilla: "+191%",
+    maeVsVanilla: 0.0137,
     highlight: true,
   },
   {
@@ -191,35 +191,42 @@ export const M4_UNSHADED_BENCH: readonly UnshadedBenchRow[] = [
 ];
 
 export interface ShadedBenchPair {
-  readonly id: string;
+  readonly id: "bsl" | "makeup";
   readonly pack: string;
   readonly irisFps: number;
   readonly irisP1: number;
+  readonly irisAvgFps: number;
   readonly marrowFps: number;
   readonly marrowP1: number;
+  readonly marrowAvgFps: number;
   readonly delta: string;
-  readonly maeVsIris?: number;
+  readonly maeVsIris: number;
 }
 
-// Suite 1, cool chassis, 3/3 idle-gated trials (commit 1b71f437).
+// Cool chassis, 3/3 idle-gated trials (commit aada413c).
 export const M4_SHADED_BENCH: readonly ShadedBenchPair[] = [
   {
     id: "bsl",
     pack: "BSL v10.1.1",
-    irisFps: 114.9,
-    irisP1: 53.5,
-    marrowFps: 58.9,
-    marrowP1: 38.5,
-    delta: "-48.7%",
+    irisFps: 117.1,
+    irisP1: 53.6,
+    irisAvgFps: 105.3,
+    marrowFps: 63.8,
+    marrowP1: 37.9,
+    marrowAvgFps: 64.7,
+    delta: "-45.5%",
+    maeVsIris: 0.0372,
   },
   {
     id: "makeup",
     pack: "MakeUp 9.6b",
-    irisFps: 140.3,
-    irisP1: 79.8,
-    marrowFps: 61.9,
-    marrowP1: 42.0,
-    delta: "-55.9%",
-    maeVsIris: 0.037,
+    irisFps: 160.5,
+    irisP1: 76.7,
+    irisAvgFps: 142.2,
+    marrowFps: 82.7,
+    marrowP1: 47.0,
+    marrowAvgFps: 81.0,
+    delta: "-48.5%",
+    maeVsIris: 0.0424,
   },
 ];
