@@ -17,3 +17,38 @@ test "MCNT keep-first merge copies a lone readable blob instead of rebuilding it
     assert std.bytes.eq(kept.view_of(), blobs[1u64].view_of())
     assert spent < 2u64 * blobs[1u64].len()
 }
+
+test "MCNT merge refuses records whose text overlaps instead of multiplying it" {
+    let long_ns: std.bytes.Bytes = std.bytes.Bytes.new()
+    while long_ns.len() < 1000u64 {
+        long_ns.push_byte('a')
+    }
+    let long_name: str = make_full_id(std.text.from_utf8_lossy(long_ns.view_of()), "x")
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_item(std.text.from_utf8_lossy(long_ns.view_of()), "x", make_item_def(0u32))
+    let i: u32 = 0u32
+    while i < 499u32 {
+        b.add_item("m", "${i}", make_item_def(i))
+        i += 1u32
+    }
+    let raw: Vec<u8> = b.finish()
+    let .Ok(view) = ContentPackView.open(raw.view_of()) else { assert false; return }
+
+    // The long name sorts first in the pool. Point the n-th item at it, minus its first n letters.
+    assert std.bytes.eq(view.read_str(raw.view_of(), 0u32, 1002u32), long_name)
+    i = 0u32
+    while i < 500u32 {
+        let at: u64 = view.tab_off[TBL_ITEM].to_u64() + i.to_u64() * view.tab_stride[TBL_ITEM].to_u64()
+        wire.put_u32_le(mut raw.view_of_mut(), at + 8u64, i)
+        wire.put_u32_le(mut raw.view_of_mut(), at + 12u64, 1002u32 - i)
+        i += 1u32
+    }
+    resign_mcnt(mut raw)
+    assert verify_digest(raw.view_of()) is .Ok { .. }
+
+    let other: ContentPackBuilder = ContentPackBuilder.new()
+    other.add_item("marrow", "gear", make_item_def(1u32))
+    let blobs: Vec<Vec<u8>> = [other.finish(), move raw]
+    let refused: ContentMergeError = ContentMergeError.InvalidInput { slot_idx: 1u32, error: .PoolOutOfBounds }
+    assert merge_content_packs_keep_first(blobs.view_of()) is .Err { error } && error == refused
+}
