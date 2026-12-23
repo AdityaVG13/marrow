@@ -1,6 +1,6 @@
 namespace glsl
 
-// 100% synthetic original unit, integration, budget, and 128-case fuzz tests for `glsl`.
+// Tests for the shaderpack loader, include resolver, stage tables, and end-to-end pack compilation.
 
 /// Wraps `inner` inside a C-style GLSL block comment using byte values so no
 /// forbidden comment sequence appears literally in Blood source.
@@ -467,15 +467,6 @@ test "glsl full synthetic zip compile overworld and nether" {
     assert ng.passes[4u64].fragment_src.contains("helper_fn")
 }
 
-test "glsl stage fallback full 5-step chain" {
-    assert stage_fallback_name("gbuffers_terrain_solid") == .Some("gbuffers_terrain")
-    assert stage_fallback_name("gbuffers_terrain") == .Some("gbuffers_textured_lit")
-    assert stage_fallback_name("gbuffers_textured_lit") == .Some("gbuffers_textured")
-    assert stage_fallback_name("gbuffers_textured") == .Some("gbuffers_basic")
-    assert stage_fallback_name("gbuffers_basic") is .None
-    assert stage_fallback_name("final") is .None
-}
-
 test "glsl include path normalization and traversal rejection" {
     assert normalize_include_path("shaders/final.fsh", "/lib/util.glsl", 1u32) == .Ok("shaders/lib/util.glsl")
     assert normalize_include_path("shaders/lib/a.glsl", "./b.glsl", 2u32) == .Ok("shaders/lib/b.glsl")
@@ -488,50 +479,91 @@ test "glsl include path normalization and traversal rejection" {
     assert normalize_include_path("shaders/final.fsh", "/../secret.glsl", 3u32) is .Err(.PathTraversal { .. })
     assert normalize_include_path("shaders/final.fsh", "lib\\win.glsl", 4u32) is .Err(.PathTraversal { .. })
     assert normalize_include_path("shaders/final.fsh", "C:/win.glsl", 5u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "a\x00.glsl", 6u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "a\x1F.glsl", 6u32) is .Err(.PathTraversal { .. })
+    assert normalize_include_path("shaders/final.fsh", "a\x7F.glsl", 6u32) is .Err(.PathTraversal { .. })
     assert normalize_include_path("shaders/final.fsh", "", 6u32) is .Err(.BadInclude { .. })
     assert normalize_include_path("shaders/final.fsh", "///", 7u32) is .Err(.BadInclude { .. })
 }
 
-test "glsl include cycle and max depth rejection" {
+/// Expands `entry` and returns the preprocessor error, or `.None` when it expands.
+priv fn t_include_err(files: SourceMap, entry: str) -> Option<GlslErr> {
+    match resolve_includes(files, entry) {
+        .Ok(_) => .None,
+        .Err(err) => .Some(move err),
+    }
+}
+
+test "include errors name the file and line that caused them" {
     let m: SourceMap = SourceMap.new()
+    m.insert("shaders/main.fsh", "#version 330 core\n#include \"lib/mid.glsl\"\n")
+    m.insert("shaders/lib/mid.glsl", "\n// two\n#include \"nope.glsl\"\n")
+    assert t_include_err(m, "shaders/main.fsh") == .Some(.MissingInclude {
+        file: "shaders/lib/mid.glsl",
+        line: 3u32,
+        target: "shaders/lib/nope.glsl",
+    })
+
+    let malformed: [str; 5] = ["<angle.glsl>", "", "\"\"", "\"open.glsl", "open.glsl\""]
+    let i: u64 = 0u64
+    while i < malformed.len() {
+        let operand: str = malformed[i].clone()
+        m.insert("shaders/bad.fsh", "\n#include ${operand}\n")
+        assert t_include_err(m, "shaders/bad.fsh") == .Some(.BadInclude { file: "shaders/bad.fsh", line: 2u32 })
+        i += 1u64
+    }
+
     m.insert("shaders/a.glsl", "#include \"b.glsl\"\n")
     m.insert("shaders/b.glsl", "#include \"/a.glsl\"\n")
-    assert resolve_includes(m, "shaders/a.glsl") is .Err(.IncludeCycle { .. })
+    assert t_include_err(m, "shaders/a.glsl") == .Some(.IncludeCycle { file: "shaders/a.glsl" })
+    m.insert("shaders/self.glsl", "#include \"self.glsl\"\n")
+    assert t_include_err(m, "shaders/self.glsl") == .Some(.IncludeCycle { file: "shaders/self.glsl" })
+}
 
-    let self_m: SourceMap = SourceMap.new()
-    self_m.insert("shaders/self.glsl", "#include \"self.glsl\"\n")
-    assert resolve_includes(self_m, "shaders/self.glsl") is .Err(.IncludeCycle { .. })
-
-    // Missing and malformed includes.
-    let miss_m: SourceMap = SourceMap.new()
-    miss_m.insert("shaders/main.fsh", "#include \"nope.glsl\"\n")
-    assert resolve_includes(miss_m, "shaders/main.fsh") is .Err(.MissingInclude { .. })
-    miss_m.insert("shaders/bad.fsh", "#include <angle.glsl>\n")
-    assert resolve_includes(miss_m, "shaders/bad.fsh") is .Err(.BadInclude { .. })
-
-    // Chain of 31 nested includes succeeds (depth 0..30 < 32).
-    let ok_m: SourceMap = SourceMap.new()
-    let i: u32 = 0u32
-    while i < 30u32 {
-        let cur: str = concat3("shaders/f", concat_str_u64("", i.to_u64()), ".glsl")
-        let nxt: str = concat3("#include \"f", concat_str_u64("", (i + 1u32).to_u64()), ".glsl\"\n")
-        ok_m.insert(cur, nxt)
-        i += 1u32
+test "one file may be included from several places" {
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/main.fsh", "#include \"a.glsl\"\n#include \"b.glsl\"\n#include \"common.glsl\"\n#includes \"not a directive\"\n")
+    m.insert("shaders/a.glsl", "#include \"common.glsl\"\n")
+    m.insert("shaders/b.glsl", "#include \"common.glsl\"\n")
+    m.insert("shaders/common.glsl", "float common;\n")
+    match resolve_includes(m, "shaders/main.fsh") {
+        .Ok(out) => {
+            assert std.text.count(out.source, "\nfloat common;\n") == 3u64
+            assert out.source.ends_with("#includes \"not a directive\"\n")
+            assert std.text.join(out.file_table, " ") == "shaders/main.fsh shaders/a.glsl shaders/common.glsl shaders/b.glsl"
+        },
+        .Err(_) => assert false,
     }
-    ok_m.insert("shaders/f30.glsl", "int ok = 1;\n")
-    assert resolve_includes(ok_m, "shaders/f0.glsl") is .Ok(_)
+}
 
-    // Chain reaching depth 32 fails with IncludeDepthExceeded.
-    let deep_m: SourceMap = SourceMap.new()
-    i = 0u32
-    while i < 33u32 {
-        let cur: str = concat3("shaders/d", concat_str_u64("", i.to_u64()), ".glsl")
-        let nxt: str = concat3("#include \"d", concat_str_u64("", (i + 1u32).to_u64()), ".glsl\"\n")
-        deep_m.insert(cur, nxt)
-        i += 1u32
+test "include chains expand up to 32 files deep" {
+    let m: SourceMap = SourceMap.new()
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let next: u64 = i + 1u64
+        m.insert("shaders/f${i}.glsl", "#include \"f${next}.glsl\"\n")
+        i += 1u64
     }
-    deep_m.insert("shaders/d33.glsl", "int too_deep = 1;\n")
-    assert resolve_includes(deep_m, "shaders/d0.glsl") is .Err(.IncludeDepthExceeded { .. })
+    m.insert("shaders/f40.glsl", "int leaf;\n")
+    // f9..f40 is 32 files, f8..f40 is 33.
+    assert t_include_err(m, "shaders/f9.glsl") is .None
+    assert t_include_err(m, "shaders/f8.glsl") == .Some(.IncludeDepthExceeded { file: "shaders/f40.glsl" })
+}
+
+test "expanded source stops at 16 MiB" {
+    let too_large: Option<GlslErr> = .Some(.OutputTooLarge { file: "shaders/main.fsh" })
+    // A line comment, so the scanner skips it quickly. The newline the preprocessor adds counts too.
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/main.fsh", std.text.repeat("/", 16_777_215u64))
+    assert t_include_err(m, "shaders/main.fsh") is .None
+    m.insert("shaders/main.fsh", std.text.repeat("/", 16_777_216u64))
+    assert t_include_err(m, "shaders/main.fsh") == too_large
+
+    // The `#line` marker in front of an included file is counted as well.
+    let almost: str = std.text.repeat("/", 16_777_210u64)
+    m.insert("shaders/main.fsh", "${almost}\n#include \"x\"\n")
+    m.insert("shaders/x", "")
+    assert t_include_err(m, "shaders/main.fsh") == too_large
 }
 
 test "glsl rendertargets precedence and zero-alloc budget" {
@@ -615,36 +647,247 @@ test "glsl local shadow variable does not falsely enable shadow map" {
     assert !g.has_shadow_pass()
 }
 
-test "glsl wrapped zip and profile cycle and invalid zip" {
-    let w: zip.ZipWriter = zip.ZipWriter.new()
-    t_add_text(mut w, "DemoPack/shaders/shaders.properties", "profile.A = profile.B X\nprofile.B = profile.A !Y\n", false)
-    t_add_text(mut w, "DemoPack/shaders/final.vsh", "#version 330 core\nvoid main() {}\n", false)
-    t_add_text(mut w, "DemoPack/shaders/final.fsh", "#version 330 core\n//#define X\n#define Y\nvoid main() {}\n", false)
-    let raw: Vec<u8> = w.finish()
-    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
-    let g: CompiledPassGraph = match compile_shaderpack_zip(raw.view_of(), 0i32, "a", no_ov.view_of()) {
-        .Ok(graph) => move graph,
-        .Err(_e) => {
-            assert false
-            return
-        },
+/// Loads `zip_bytes` and returns the loader error, or `.None` when the pack is accepted.
+priv fn t_load_err(zip_bytes: [u8]) -> Option<GlslErr> {
+    match SourceMap.from_zip(zip_bytes) {
+        .Ok(_) => .None,
+        .Err(err) => .Some(move err),
     }
-    assert g.pass_count() == 1u64
-    assert g.passes[0u64].fragment_src.contains("\n#define X\n")
-    assert g.passes[0u64].fragment_src.contains("\n//#define Y\n")
-
-    // Invalid zip bytes.
-    let junk: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
-    assert compile_shaderpack_zip(junk, 0i32, "", no_ov.view_of()) is .Err(.InvalidZip { .. })
-
-    // Zip with no `shaders/` directory.
-    let empty_w: zip.ZipWriter = zip.ZipWriter.new()
-    t_add_text(mut empty_w, "README.txt", "hello\n", false)
-    let empty_zip: Vec<u8> = empty_w.finish()
-    assert compile_shaderpack_zip(empty_zip.view_of(), 0i32, "", no_ov.view_of()) is .Err(.NoShadersFound)
 }
 
-test "glsl 128-case fuzz on malformed properties and glsl" {
+/// Builds a loadable pack holding `shaders/final.fsh` plus one stored entry `name`.
+priv fn t_pack_with(name: str, body: str) -> Vec<u8> {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut w, "shaders/final.fsh", "void main() {}\n", false)
+    t_add_text(mut w, name, body, false)
+    w.finish()
+}
+
+/// Finds the directory entry `name`, which `zip.ZipWriter` stored.
+priv fn t_zip_entry(raw: [u8], name: str) -> zip.ZipEntry fails { zip.ZipError } {
+    let arc: zip.ZipArchive = zip.open_zip(raw, 65534u32, std.u64.MAX)?
+    let want: [u8] = name
+    let i: u64 = 0u64
+    while !std.bytes.eq(zip.entry_name(raw, arc.entries[i]), want) {
+        i += 1u64
+    }
+    arc.entries[i]
+}
+
+/// Overwrites the little-endian `u32` header field at `at`.
+priv fn t_zip_put_u32(mut raw: Vec<u8>, at: u64, v: u32) {
+    let i: u64 = 0u64
+    while i < 4u64 {
+        raw[at + i] = ((v >> (i * 8u64).to_u32()) & 0xFFu32).to_u8()
+        i += 1u64
+    }
+}
+
+/// Size of a central directory header, which sits right before the entry name.
+priv const T_ZIP_DIR_HEADER: u64 = 46u64
+/// Size of a local file header, which sits right before the second copy of the entry name.
+priv const T_ZIP_LOCAL_HEADER: u64 = 30u64
+
+/// Overwrites both copies of the entry name `from` with the equally long `to`, which the writer would refuse.
+priv fn t_zip_rename(mut raw: Vec<u8>, from: str, to: str) fails { zip.ZipError } {
+    let e: zip.ZipEntry = t_zip_entry(raw.view_of(), from)?
+    let tb: [u8] = to
+    assert tb.len() == from.len()
+    let i: u64 = 0u64
+    while i < tb.len() {
+        raw[e.name_off + i] = tb[i]
+        raw[e.local_hdr_off + T_ZIP_LOCAL_HEADER + i] = tb[i]
+        i += 1u64
+    }
+}
+
+/// Makes both headers of `name` declare `size` uncompressed bytes without touching the payload.
+priv fn t_zip_declare_size(mut raw: Vec<u8>, name: str, size: u64) fails { zip.ZipError } {
+    let e: zip.ZipEntry = t_zip_entry(raw.view_of(), name)?
+    t_zip_put_u32(mut raw, e.name_off - T_ZIP_DIR_HEADER + 24u64, size.to_u32())
+    t_zip_put_u32(mut raw, e.local_hdr_off + 22u64, size.to_u32())
+}
+
+test "shaderpack loader refuses unsafe names and symlinks anywhere in the archive" {
+    // Every entry sits outside `shaders/`, so no later step would ever look at it.
+    let placeholder: str = "docs/a/evil.sh"
+    let hostile_names: [str; 5] = ["../../../ev.sh", "/etc/profile.d", "docs/../../a.h", "docs\\a\\evil.sh", "C:/docs/evil.x"]
+    let i: u64 = 0u64
+    while i < hostile_names.len() {
+        let raw: Vec<u8> = t_pack_with(placeholder, "x")
+        assert t_load_err(raw.view_of()) is .None
+        t_zip_rename(mut raw, placeholder, hostile_names[i])?
+        assert t_load_err(raw.view_of()) == .Some(.UnsafeArchivePath { path: hostile_names[i].clone() })
+        i += 1u64
+    }
+
+    let linked: Vec<u8> = t_pack_with(placeholder, "/etc/passwd")
+    let e: zip.ZipEntry = t_zip_entry(linked.view_of(), placeholder)?
+    let unix_symlink_mode: u32 = 0xA1FF_0000u32
+    t_zip_put_u32(mut linked, e.name_off - T_ZIP_DIR_HEADER + 38u64, unix_symlink_mode)
+    assert t_load_err(linked.view_of()) == .Some(.UnsafeArchivePath { path: placeholder.clone() })
+}
+
+test "shaderpack loader limits entry count, archive size, file size, and compression ratio" {
+    let bomb: Option<GlslErr> = .Some(.InvalidZip { code: .ZipBomb })
+    // A stored entry whose declared size is wrong but within limits fails later with this code instead.
+    let past_the_guard: Option<GlslErr> = .Some(.InvalidZip { code: .BadLocalHeader })
+
+    // 16,384 entries at most: the count lives at offsets 8 and 10 of the 22 byte end record.
+    let counted: Vec<u8> = t_pack_with("README.txt", "x")
+    let eocd: u64 = counted.len() - 22u64
+    t_zip_put_u32(mut counted, eocd + 8u64, 0x4001_4001u32)
+    assert t_load_err(counted.view_of()) == .Some(.InvalidZip { code: .TooManyEntries })
+    t_zip_put_u32(mut counted, eocd + 8u64, 0x4000_4000u32)
+    assert t_load_err(counted.view_of()) == .Some(.InvalidZip { code: .BadCentralDir })
+
+    // 128 MiB declared in total. The README is never read, so only the archive total can refuse it.
+    let final_len: u64 = "void main() {}\n".len()
+    let total: Vec<u8> = t_pack_with("README.txt", "x")
+    t_zip_declare_size(mut total, "README.txt", 134_217_728u64 - final_len)?
+    assert t_load_err(total.view_of()) is .None
+    t_zip_declare_size(mut total, "README.txt", 134_217_728u64 - final_len + 1u64)?
+    assert t_load_err(total.view_of()) == bomb
+
+    // 4 MiB per file, with a payload large enough to stay under the ratio limit.
+    let big: Vec<u8> = t_pack_with("shaders/big.glsl", std.text.repeat("x", 50_000u64))
+    t_zip_declare_size(mut big, "shaders/big.glsl", 4_194_304u64)?
+    assert t_load_err(big.view_of()) == past_the_guard
+    t_zip_declare_size(mut big, "shaders/big.glsl", 4_194_305u64)?
+    assert t_load_err(big.view_of()) == bomb
+
+    // 100 uncompressed bytes per compressed byte.
+    let dense: Vec<u8> = t_pack_with("shaders/dense.glsl", std.text.repeat("x", 10u64))
+    t_zip_declare_size(mut dense, "shaders/dense.glsl", 1000u64)?
+    assert t_load_err(dense.view_of()) == past_the_guard
+    t_zip_declare_size(mut dense, "shaders/dense.glsl", 1001u64)?
+    assert t_load_err(dense.view_of()) == bomb
+}
+
+test "shaderpack loader refuses more than 64 MiB of text in total" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let four_mib: str = std.text.repeat("/", 4_194_304u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        t_add_text(mut w, concat_str_u64("shaders/f", 10u64 + i), four_mib, false)
+        i += 1u64
+    }
+    t_add_text(mut w, "shaders/last", "x", false)
+    let raw: Vec<u8> = w.finish()
+    assert t_load_err(raw.view_of()) == .Some(.SourceMapTooLarge)
+}
+
+test "shaderpack loader keeps only text files under shaders, without a BOM and as valid UTF-8" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut w, "README.txt", "outside", false)
+    t_add_text(mut w, "shaders/final.fsh", "\u{FEFF}#version 330 core\n", true)
+    t_add_text(mut w, "shaders/textures/noise.PNG", "not text", false)
+    let latin1_e_acute: [u8; 3] = [97u8, 0xE9u8, 98u8]
+    w.add_file("shaders/lang/fr.lang", latin1_e_acute, false)?
+    let raw: Vec<u8> = w.finish()
+
+    let files: SourceMap = match SourceMap.from_zip(raw.view_of()) {
+        .Ok(m) => move m,
+        .Err(_) => { assert false; return },
+    }
+    assert files.len() == 2u64
+    assert files.get("shaders/final.fsh") == .Some("#version 330 core\n")
+    assert files.get("shaders/lang/fr.lang") == .Some("a\u{FFFD}b")
+}
+
+test "shaderpack loader strips one wrapper folder but never lets it shadow a root shaders folder" {
+    let nested: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut nested, "DemoPack/shaders/final.fsh", "nested", false)
+    t_add_text(mut nested, "DemoPack/LICENSE", "text", false)
+    t_add_text(mut nested, "__MACOSX/DemoPack/._shaders", "finder metadata", false)
+    let nested_zip: Vec<u8> = nested.finish()
+    match SourceMap.from_zip(nested_zip.view_of()) {
+        .Ok(files) => assert files.len() == 1u64 && files.get("shaders/final.fsh") == .Some("nested"),
+        .Err(_) => assert false,
+    }
+
+    // The writer sorts entries, so `zz/` would overwrite the root file if it were taken for a wrapper.
+    let both: Vec<u8> = t_pack_with("zz/shaders/final.fsh", "nested")
+    match SourceMap.from_zip(both.view_of()) {
+        .Ok(files) => assert files.len() == 1u64 && files.get("shaders/final.fsh") == .Some("void main() {}\n"),
+        .Err(_) => assert false,
+    }
+
+    let two_packs: zip.ZipWriter = zip.ZipWriter.new()
+    t_add_text(mut two_packs, "A/shaders/final.fsh", "a", false)
+    t_add_text(mut two_packs, "B/shaders/final.fsh", "b", false)
+    let two_zip: Vec<u8> = two_packs.finish()
+    assert t_load_err(two_zip.view_of()) == .Some(.NoShadersFound)
+}
+
+test "compiling an archive or source map without shaders reports what is missing" {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let junk: [u8; 4] = [0x01u8, 0x02u8, 0x03u8, 0x04u8]
+    match compile_shaderpack_zip(junk, 0i32, "", no_ov.view_of()) {
+        .Ok(_) => assert false,
+        .Err(err) => assert err == .InvalidZip { code: .Truncated },
+    }
+    let empty: SourceMap = SourceMap.new()
+    assert compile_shaderpack_map(empty, 0i32, "", no_ov.view_of()) is .Err(.NoShadersFound)
+}
+
+test "shaderpack options come from shader files in path order and user overrides beat the profile" {
+    let m: SourceMap = SourceMap.new()
+    // Inserted out of order: the options screen must not depend on archive order.
+    let shuffled: [str; 9] = ["G", "B", "I", "E", "A", "H", "D", "C", "F"]
+    let k: u64 = 0u64
+    while k < shuffled.len() {
+        let name: str = shuffled[k].clone()
+        m.insert("shaders/lib/${name}.glsl", "#define ${name}\n")
+        k += 1u64
+    }
+    m.insert("shaders/lib/A.glsl", "#define A 1 // [1 2 3]\n")
+    m.insert("shaders/shaders.properties", "profile.HIGH = A=2 !B\n#define FROM_PROPERTIES\n")
+    m.insert("shaders/lang/en_us.lang", "#define FROM_LANG\n")
+    m.insert("shaders/notes.txt", "#define FROM_TXT\n")
+    m.insert("shaders/final.vsh", "void main() {}\n")
+    m.insert("shaders/final.fsh", "#include \"/lib/A.glsl\"\n#include \"/lib/B.glsl\"\nvoid main() {}\n")
+
+    let user: [OptionOverride; 1] = [OptionOverride.set("A", "3")]
+    let g: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "HIGH", user) {
+        .Ok(graph) => move graph,
+        .Err(_) => { assert false; return },
+    }
+    let names: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < g.options.len() {
+        names.push(g.options[i].name.clone())
+        i += 1u64
+    }
+    assert std.text.join(names, " ") == "A B C D E F G H I"
+    assert g.passes[0u64].fragment_src.contains("#define A 3 // [1 2 3]\n")
+    assert g.passes[0u64].fragment_src.contains("\n//#define B\n")
+}
+
+test "strict integers and GLSL floats accept their full range and nothing beyond it" {
+    assert parse_i32_strict("2147483647") == .Some(std.i32.MAX)
+    assert parse_i32_strict("-2147483648") == .Some(std.i32.MIN)
+    assert parse_i32_strict("+7") == .Some(7i32)
+    let bad_i32: [str; 6] = ["2147483648", "-2147483649", "", "-", "1x", " 1"]
+    let i: u64 = 0u64
+    while i < bad_i32.len() {
+        assert parse_i32_strict(bad_i32[i]) is .None
+        i += 1u64
+    }
+    assert parse_u64_strict("18446744073709551615") == .Some(std.u64.MAX)
+    assert parse_u64_strict("18446744073709551616") is .None
+
+    assert parse_glsl_f32(" -.5f ") == .Some(-0.5f32)
+    assert parse_glsl_f32("2.") == .Some(2.0f32)
+    let bad_f32: [str; 6] = ["", "f", "-", "1e39", "-1e39", "1.0x"]
+    i = 0u64
+    while i < bad_f32.len() {
+        assert parse_glsl_f32(bad_f32[i]) is .None
+        i += 1u64
+    }
+}
+
+test "128 garbled sources never trap a parser and overrides keep their line count" {
     let ovs: Vec<OptionOverride> = Vec.new<OptionOverride>()
     ovs.push(OptionOverride.enable("BLOOM"))
     ovs.push(OptionOverride.disable("FOG"))
@@ -669,13 +912,14 @@ test "glsl 128-case fuzz on malformed properties and glsl" {
         let cd: ConstDirectives = ConstDirectives.defaults()
         scan_const_directives(sample, mut cd)
 
-        let _rw: str = apply_option_overrides(sample, ovs.view_of())
+        // `#line` diagnostics point at the original file, so rewriting must not move lines.
+        let rewritten: str = apply_option_overrides(sample, ovs.view_of())
+        assert std.text.count(rewritten, "\n") == std.text.count(sample, "\n")
         let _np: Result<str, GlslErr> = normalize_include_path("shaders/lib/a.glsl", sample, seed.to_u32())
         let _fmt: Option<u16> = parse_colortex_format(sample)
 
         seed += 1u64
     }
-    assert seed == 129u64
 }
 
 /// Zero-allocation budget probe for `stage_name_to_bridge_id`.
@@ -691,79 +935,62 @@ priv fn t_stage_bridge_id_zero_alloc() -> u32 {
     acc
 }
 
-test "glsl 27-stage bridge ids and full fallback chain" {
-    assert STAGE_ID_MAX == 26u32
-    assert STAGE_ID_TABLE_SIZE == 27u32
-    let pairs: [(u32, str); 23] = [
-        (STAGE_ID_NONE, "none"),
-        (STAGE_ID_SHADOW, "shadow"),
-        (STAGE_ID_SHADOW_SOLID, "shadow_solid"),
-        (STAGE_ID_SHADOW_CUTOUT, "shadow_cutout"),
-        (STAGE_ID_SHADOW_WATER, "shadow_water"),
-        (STAGE_ID_SHADOW_ENTITIES, "shadow_entities"),
-        (STAGE_ID_GBUFFERS_BASIC, "gbuffers_basic"),
-        (STAGE_ID_GBUFFERS_SKYBASIC, "gbuffers_skybasic"),
-        (STAGE_ID_GBUFFERS_SKYTEXTURED, "gbuffers_skytextured"),
-        (STAGE_ID_GBUFFERS_CLOUDS, "gbuffers_clouds"),
-        (STAGE_ID_GBUFFERS_TERRAIN, "gbuffers_terrain"),
-        (STAGE_ID_GBUFFERS_DAMAGEDBLOCK, "gbuffers_damagedblock"),
-        (STAGE_ID_GBUFFERS_BLOCK, "gbuffers_block"),
-        (STAGE_ID_GBUFFERS_BEACONBEAM, "gbuffers_beaconbeam"),
-        (STAGE_ID_GBUFFERS_ITEM, "gbuffers_item"),
-        (STAGE_ID_GBUFFERS_ENTITIES, "gbuffers_entities"),
-        (STAGE_ID_GBUFFERS_ARMOR_GLINT, "gbuffers_armor_glint"),
-        (STAGE_ID_GBUFFERS_WEATHER, "gbuffers_weather"),
-        (STAGE_ID_GBUFFERS_HAND, "gbuffers_hand"),
-        (STAGE_ID_GBUFFERS_WATER, "gbuffers_water"),
-        (STAGE_ID_GBUFFERS_HAND_WATER, "gbuffers_hand_water"),
-        (STAGE_ID_GBUFFERS_TEXTURED, "gbuffers_textured"),
-        (STAGE_ID_GBUFFERS_TEXTURED_LIT, "gbuffers_textured_lit"),
+test "stage bridge ids match ShaderGbufferBridge.java" {
+    let stages: [(u32, str); 23] = [
+        (0u32, "none"), (1u32, "shadow"), (2u32, "shadow_solid"),
+        (3u32, "shadow_cutout"), (4u32, "shadow_water"), (5u32, "shadow_entities"),
+        (10u32, "gbuffers_basic"), (11u32, "gbuffers_skybasic"), (12u32, "gbuffers_skytextured"),
+        (13u32, "gbuffers_clouds"), (14u32, "gbuffers_terrain"), (15u32, "gbuffers_damagedblock"),
+        (16u32, "gbuffers_block"), (17u32, "gbuffers_beaconbeam"), (18u32, "gbuffers_item"),
+        (19u32, "gbuffers_entities"), (20u32, "gbuffers_armor_glint"), (21u32, "gbuffers_weather"),
+        (22u32, "gbuffers_hand"), (23u32, "gbuffers_water"), (24u32, "gbuffers_hand_water"),
+        (25u32, "gbuffers_textured"), (26u32, "gbuffers_textured_lit"),
     ]
     let i: u64 = 0u64
-    while i < 23u64 {
-        assert bridge_id_to_stage_name(pairs[i].0) == .Some(pairs[i].1.clone())
-        assert stage_name_to_bridge_id(pairs[i].1) == .Some(pairs[i].0)
+    while i < stages.len() {
+        std.test.assert_eq(stages[i].1, stage_name_to_bridge_id(stages[i].1) ?? std.u32.MAX, stages[i].0)
+        assert bridge_id_to_stage_name(stages[i].0) == .Some(stages[i].1.clone())
         i += 1u64
     }
-    assert bridge_id_to_stage_name(6u32) is .None
-    assert bridge_id_to_stage_name(9u32) is .None
-    assert bridge_id_to_stage_name(27u32) is .None
+    // The gap is reserved on both sides; 27 is the length of the exported stage table.
+    let unused: [u32; 5] = [6u32, 7u32, 8u32, 9u32, 27u32]
+    i = 0u64
+    while i < unused.len() {
+        assert bridge_id_to_stage_name(unused[i]) is .None
+        i += 1u64
+    }
+    assert STAGE_ID_TABLE_SIZE == 27u32
     assert t_stage_bridge_id_zero_alloc() == 69u32
+}
 
-    // Shadow fallback tree (aligned 1:1 with ShaderGbufferBridge.java).
-    assert stage_fallback_name("shadow_water") == .Some("shadow_solid")
-    assert stage_fallback_name("shadow_solid") == .Some("shadow")
-    assert stage_fallback_name("shadow_cutout") == .Some("shadow")
-    assert stage_fallback_name("shadow_entities") == .Some("shadow")
-    assert stage_fallback_name("shadow_block") == .Some("shadow")
+test "a stage missing from the pack falls back as in ShaderGbufferBridge.java" {
+    let fallbacks: [(str, str); 33] = [
+        ("gbuffers_terrain_solid", "gbuffers_terrain"), ("gbuffers_terrain", "gbuffers_textured_lit"),
+        ("gbuffers_textured_lit", "gbuffers_textured"), ("gbuffers_textured", "gbuffers_basic"),
+        ("shadow_water", "shadow_solid"), ("shadow_solid", "shadow"),
+        ("shadow_cutout", "shadow"), ("shadow_entities", "shadow"),
+        ("shadow_block", "shadow"), ("gbuffers_hand_water", "gbuffers_water"),
+        ("gbuffers_water", "gbuffers_terrain"), ("gbuffers_terrain_cutout_mip", "gbuffers_terrain"),
+        ("gbuffers_terrain_cutout", "gbuffers_terrain"), ("gbuffers_damagedblock", "gbuffers_terrain"),
+        ("gbuffers_block", "gbuffers_terrain"), ("gbuffers_block_translucent", "gbuffers_block"),
+        ("gbuffers_item", "gbuffers_textured_lit"), ("gbuffers_entities", "gbuffers_textured_lit"),
+        ("gbuffers_entities_glowing", "gbuffers_entities"), ("gbuffers_entities_translucent", "gbuffers_entities"),
+        ("gbuffers_lightning", "gbuffers_entities"), ("gbuffers_weather", "gbuffers_textured_lit"),
+        ("gbuffers_hand", "gbuffers_textured_lit"), ("gbuffers_particles", "gbuffers_textured_lit"),
+        ("gbuffers_particles_translucent", "gbuffers_particles"), ("gbuffers_clouds", "gbuffers_textured"),
+        ("gbuffers_beaconbeam", "gbuffers_textured"), ("gbuffers_spidereyes", "gbuffers_textured"),
+        ("gbuffers_armor_glint", "gbuffers_textured"), ("gbuffers_skytextured", "gbuffers_textured"),
+        ("gbuffers_text", "gbuffers_textured"), ("gbuffers_skybasic", "gbuffers_basic"),
+        ("gbuffers_line", "gbuffers_basic"),
+    ]
+    let i: u64 = 0u64
+    while i < fallbacks.len() {
+        std.test.assert_eq(fallbacks[i].0, stage_fallback_name(fallbacks[i].0) ?? "none", fallbacks[i].1.clone())
+        i += 1u64
+    }
     assert stage_fallback_name("shadow") is .None
-
-    // G-buffer fallback tree (aligned 1:1 with ShaderGbufferBridge.java + Iris extensions).
-    assert stage_fallback_name("gbuffers_hand_water") == .Some("gbuffers_water")
-    assert stage_fallback_name("gbuffers_water") == .Some("gbuffers_terrain")
-    assert stage_fallback_name("gbuffers_terrain_cutout_mip") == .Some("gbuffers_terrain")
-    assert stage_fallback_name("gbuffers_terrain_cutout") == .Some("gbuffers_terrain")
-    assert stage_fallback_name("gbuffers_damagedblock") == .Some("gbuffers_terrain")
-    assert stage_fallback_name("gbuffers_block") == .Some("gbuffers_terrain")
-    assert stage_fallback_name("gbuffers_block_translucent") == .Some("gbuffers_block")
-    assert stage_fallback_name("gbuffers_item") == .Some("gbuffers_textured_lit")
-    assert stage_fallback_name("gbuffers_entities") == .Some("gbuffers_textured_lit")
-    assert stage_fallback_name("gbuffers_entities_glowing") == .Some("gbuffers_entities")
-    assert stage_fallback_name("gbuffers_entities_translucent") == .Some("gbuffers_entities")
-    assert stage_fallback_name("gbuffers_lightning") == .Some("gbuffers_entities")
-    assert stage_fallback_name("gbuffers_weather") == .Some("gbuffers_textured_lit")
-    assert stage_fallback_name("gbuffers_hand") == .Some("gbuffers_textured_lit")
-    assert stage_fallback_name("gbuffers_particles") == .Some("gbuffers_textured_lit")
-    assert stage_fallback_name("gbuffers_particles_translucent") == .Some("gbuffers_particles")
-    assert stage_fallback_name("gbuffers_clouds") == .Some("gbuffers_textured")
-    assert stage_fallback_name("gbuffers_beaconbeam") == .Some("gbuffers_textured")
-    assert stage_fallback_name("gbuffers_spidereyes") == .Some("gbuffers_textured")
-    assert stage_fallback_name("gbuffers_armor_glint") == .Some("gbuffers_textured")
-    assert stage_fallback_name("gbuffers_skytextured") == .Some("gbuffers_textured")
-    assert stage_fallback_name("gbuffers_text") == .Some("gbuffers_textured")
-    assert stage_fallback_name("gbuffers_skybasic") == .Some("gbuffers_basic")
-    assert stage_fallback_name("gbuffers_line") == .Some("gbuffers_basic")
     assert stage_fallback_name("gbuffers_basic") is .None
+    assert stage_fallback_name("final") is .None
 }
 
 test "glsl include path strips /shaders/ prefix and rejects escape" {
