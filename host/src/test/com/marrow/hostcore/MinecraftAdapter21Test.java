@@ -1449,6 +1449,8 @@ public final class MinecraftAdapter21Test {
                 checkEq(0, lvl.chunkLookups, "21 dedup suppresses duplicate section within frame");
                 // Fresh section when Vessel is enabled calls VesselPatchHooks + ingest.
                 VesselAotRuntime.drawStateCache().putSection(0, 4, 2, 5, "b_fresh", 1L);
+                // Ingest waits for the next frame once this one has spent 2 ms on it, which a busy machine can exceed.
+                ad.setSlowFrameDirtyNsForTest(0L);
                 ad.onSectionDirty(lr, 4, 2, 5, HostAbi.MC_1_21_1);
                 check(VesselAotRuntime.drawStateCache().getSection(0, 4, 2, 5) == null, "21 VesselPatchHooks.onSectionDirty fired");
                 check(lvl.chunkLookups >= 1, "21 chunk ingest ran when Vessel enabled");
@@ -1458,6 +1460,7 @@ public final class MinecraftAdapter21Test {
                 int before40 = lvl.chunkLookups;
                 rt.hostFrame().putLong(HostAbi.HF_ACTIVE_HOOKS_MASK, HostAbi.HOOK_TERRAIN_REBUILD);
                 rt.syncHooksMask();
+                ad.setSlowFrameDirtyNsForTest(0L);
                 ad.onSectionDirty(lr, 6, 2, 7, HostAbi.MC_1_21_1);
                 check(lvl.chunkLookups > before40, "21 chunk ingest ran when HOOK_TERRAIN_REBUILD set");
 
@@ -9532,7 +9535,7 @@ public final class MinecraftAdapter21Test {
                 rt.shutdown();
             }
         } finally {
-            HostSuite.deleteTree(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
 
