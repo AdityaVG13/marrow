@@ -1235,7 +1235,7 @@ test "VesselTerrainPipeline MMDL2 flower/slab and cube mixed section builds, ble
             },
         )
         assert r_bio.immediate_rebuilt == 1u32 && pipe.regions[0u64].sec_total_quads[0u64] == 13u32
-        let exp_fl_col: u32 = chunk.fast_modulate_color_abgr8(green, chunk.baked_face_shade_permille(chunk.FACE_NORTH), 1000u32)
+        let exp_fl_pad: u16 = chunk.fast_pack_lighting_u16(chunk.baked_face_shade_permille(chunk.FACE_NORTH), 1000u32)
         let fl_bucket: u64 = chunk.fast_bucket_index(chunk.FAST_PASS_CUTOUT, chunk.FAST_BUCKET_UNASSIGNED)
         assert pipe.regions[0u64].bucket_quad_counts[fl_bucket] == 2u32
         assert pipe.regions[0u64].bucket_quad_counts[chunk.fast_bucket_index(chunk.FAST_PASS_CUTOUT, chunk.FACE_NORTH)] == 0u32
@@ -1243,7 +1243,8 @@ test "VesselTerrainPipeline MMDL2 flower/slab and cube mixed section builds, ble
             + pipe.regions[0u64].bucket_first_verts[fl_bucket].to_u64() * VTP_VERTEX_BYTES
         match terrain_vertex20_read_le(pipe.regions[0u64].cpu_vbo.view_of(), fl_off) {
             .Some(tv_fl) => {
-                assert tv_fl.color_abgr8 == exp_fl_col
+                assert tv_fl.color_abgr8 == green
+                assert tv_fl.pos_pad == exp_fl_pad
                 assert (tv_fl.material_bits & TV20_MAT_FACE_MASK) == NORMAL_UNASSIGNED
                 assert (tv_fl.material_bits & TV20_MAT_CUTOUT) != 0u8
                 assert (tv_fl.material_bits & 0xC0u8) == TV20_MAT_ALPHA_LOW
@@ -7045,3 +7046,107 @@ test "vtp_voxel_flags_for_mmdl2_state maps MMDL2_STATE_OCCLUDES_LIGHT without cu
     assert (fl & chunk.VOXEL_FLAG_CULL_SELF) == 0u8
 }
 
+
+test "vtp_pack_scratch_to_tv20 and async vtp_execute_mesh_task populate TerrainVertex20.pos_pad" {
+    assert std.mem.size_of<TerrainVertex20>() == 20u64
+    assert std.mem.size_of<chunk.FastTerrainVertex>() == 20u64
+
+    let tbl: chunk.BlockModelTable = vtp_t_make_table()
+    let sec: chunk.PaddedSection18 = chunk.PaddedSection18.new()
+    sec.fill_light(0u8, 15u8)
+    let raw_tint: u32 = 0xE530_9060u32
+    sec.set(4i32, 4i32, 4i32, VTP_T_STONE, VTP_T_F_STONE, 0xF0u8, raw_tint)
+
+    // Legacy scratch (emit_raw_lighting == false) packs pos_pad == 0.
+    let sc_off: chunk.MesherScratch = chunk.MesherScratch.new()
+    assert chunk.mesh_section_fast(sec, tbl, 9u16, mut sc_off) == 6u32
+    let stg: Vec<u8> = Vec.new<u8>()
+    let tl_out: Vec<chunk.TranslucentQuad> = Vec.new<chunk.TranslucentQuad>()
+    let fvs: [u32; 28] = [0u32; 28]
+    let qcs: [u32; 28] = [0u32; 28]
+    let b_off: u64 = vtp_pack_scratch_to_tv20(sc_off, 5u8, mut stg, mut tl_out, mut fvs, mut qcs)
+    assert b_off == 6u64 * VTP_QUAD_BYTES
+    let vi: u64 = 0u64
+    while vi < 24u64 {
+        let .Some(tv) = terrain_vertex20_read_le(stg.view_of(), vi * VTP_VERTEX_BYTES) else { assert false; return }
+        assert tv.pos_pad == 0u16
+        vi += 1u64
+    }
+
+    // Raw-lighting scratch packs non-zero pos_pad matching fast_pack_lighting_u16 (opaque + translucent).
+    let sc_on: chunk.MesherScratch = chunk.MesherScratch.new()
+    sc_on.set_emit_raw_lighting(true)
+    assert chunk.mesh_section_fast(sec, tbl, 9u16, mut sc_on) == 6u32
+    let b_on: u64 = vtp_pack_scratch_to_tv20(sc_on, 5u8, mut stg, mut tl_out, mut fvs, mut qcs)
+    assert b_on == 6u64 * VTP_QUAD_BYTES
+    let up_b: u64 = chunk.fast_bucket_index(chunk.FAST_PASS_SOLID, chunk.FACE_UP)
+    let dn_b: u64 = chunk.fast_bucket_index(chunk.FAST_PASS_SOLID, chunk.FACE_DOWN)
+    let .Some(tv_up) = terrain_vertex20_read_le(stg.view_of(), fvs[up_b].to_u64() * VTP_VERTEX_BYTES) else { assert false; return }
+    let .Some(tv_dn) = terrain_vertex20_read_le(stg.view_of(), fvs[dn_b].to_u64() * VTP_VERTEX_BYTES) else { assert false; return }
+    assert tv_up.pos_pad == chunk.fast_pack_lighting_u16(1000u32, 1000u32)
+    assert tv_dn.pos_pad == chunk.fast_pack_lighting_u16(500u32, 1000u32)
+    assert tv_dn.color_abgr8 == chunk.TINT_WHITE
+
+    // Translucent fast path and decode fallback both propagate lighting entries into pos_pad.
+    let fv: chunk.FastTerrainVertex = chunk.FastTerrainVertex {
+        pos_x: 0u16, pos_y: 0u16, pos_z: 0u16, pad_or_chunk_id: 0u16,
+        color_abgr8: raw_tint, u: 0u16, v: 0u16, light_block: 0u8, light_sky: 240u8,
+        material_bits: chunk.FAST_PASS_TRANSLUCENT, facing: chunk.FACE_EAST,
+    }
+    assert fast_vertex_to_terrain_vertex20(fv, .Translucent, 1u8).pos_pad == 0u16
+    assert fast_vertex_to_terrain_vertex20_lit(fv, .Translucent, 1u8, 0x99CCu16).pos_pad == 0x99CCu16
+    let sc_tl: chunk.MesherScratch = chunk.MesherScratch.new()
+    let tl_b: u64 = chunk.fast_bucket_index(chunk.FAST_PASS_TRANSLUCENT, chunk.FACE_EAST)
+    sc_tl.buckets[tl_b] = Vec.filled<u8>(VTP_QUAD_BYTES, 0u8)
+    let k: u64 = 0u64
+    while k < 4u64 {
+        assert chunk.fast_vertex_write_le(fv, mut sc_tl.buckets[tl_b].view_of_mut(), k * VTP_VERTEX_BYTES)
+        sc_tl.lighting_buckets[tl_b].push((0x9930u16 + k.to_u16()))
+        k += 1u64
+    }
+    sc_tl.quad_counts[tl_b] = 1u32
+    sc_tl.total_quads = 1u32
+    sc_tl.emit_raw_lighting = true
+    assert vtp_pack_scratch_to_tv20(sc_tl, 2u8, mut stg, mut tl_out, mut fvs, mut qcs) == VTP_QUAD_BYTES
+    let .Some(tv_tl2) = terrain_vertex20_read_le(stg.view_of(), 2u64 * VTP_VERTEX_BYTES) else { assert false; return }
+    assert tv_tl2.pos_pad == 0x9932u16
+    assert tv_tl2.color_abgr8 == raw_tint
+
+    // Decode fallback (!fast_ok when src is short by 1 vertex): still writes pos_pad for complete vertices.
+    let short_src: [u8; 60] = [0u8; 60]
+    let fb_dst: [u8; 80] = [0u8; 80]
+    let fb_lit: [u16; 4] = [0xAA11u16, 0xBB22u16, 0xCC33u16, 0xDD44u16]
+    assert chunk.fast_vertex_write_le(fv, mut short_src, 0u64)
+    vtp_pack_bucket_slice_to_tv20(short_src, fb_lit, mut fb_dst, 0u64, 1u32, .Solid, false, 0u8, 0u32, mut tl_out)
+    let .Some(tv_fb0) = terrain_vertex20_read_le(fb_dst, 0u64) else { assert false; return }
+    assert tv_fb0.pos_pad == 0xAA11u16
+
+    // Async worker path (vtp_execute_mesh_task, invoked by mrt_vtp_mesh_worker) populates pos_pad != 0.
+    let bundle: VtpMeshScratch = VtpMeshScratch.new()
+    assert bundle.scratch.emit_raw_lighting
+    vtp_t_copy_section_into(sec, mut bundle.section[0u64])
+    bundle.section_clean = false
+    let task: VtpMeshTask = VtpMeshTask {
+        key: chunk.SectionKey.new(0i32, 0i32, 0i32, 0i32),
+        generation: 1u64,
+        context_epoch: 1u64,
+        has_biomes: false,
+        biome_ids: [0u32; 64],
+        scratch: move bundle,
+    }
+    let ctx: VtpMeshContext = VtpMeshContext {
+        epoch: 1u64,
+        pack: chunk.Mmdl2Pack.new(),
+        table: move tbl,
+        entity_lut: Vec.new<u16>(),
+        emit_entities: false,
+    }
+    let ares: VtpMeshResult = vtp_execute_mesh_task(ctx, move task)
+    assert ares.total_quads == 6u32
+    let av: u64 = 0u64
+    while av < 24u64 {
+        let .Some(tv_a) = terrain_vertex20_read_le(ares.scratch.upload_bytes.view_of(), av * VTP_VERTEX_BYTES) else { assert false; return }
+        assert tv_a.pos_pad != 0u16
+        av += 1u64
+    }
+}

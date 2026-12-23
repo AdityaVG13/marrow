@@ -226,6 +226,20 @@ pub fn fast_ao_factor_f32(ao: u8) -> f32 {
     baked_ao_factor_f32(ao)
 }
 
+/// Packs directional face shade (`shade_pm`) and ambient occlusion (`ao_pm`), each in
+/// per-mille `0..=1000`, into a strictly non-zero `u16` (`(shade_u8 << 8) | ao_u8`).
+///
+/// `shade_u8` is clamped to `1..=255` so `0u16` remains the exact sentinel for legacy
+/// vertices whose `color_abgr8` already carries baked shade and AO.
+@budget(max_heap_allocs: 0)
+pub fn fast_pack_lighting_u16(shade_pm: u32, ao_pm: u32) -> u16 {
+    let sp: u32 = std.num.min<u32>(shade_pm, 1000u32)
+    let ap: u32 = std.num.min<u32>(ao_pm, 1000u32)
+    let ao_u8: u32 = std.num.min<u32>((ap * 255u32 + 500u32) / 1000u32, 255u32)
+    let shade_u8: u32 = std.num.clamp<u32>((sp * 255u32 + 500u32) / 1000u32, 1u32, 255u32)
+    ((shade_u8 << 8u32) | ao_u8).to_u16()
+}
+
 /// Multiplies the R (`0..7`), G (`8..15`), and B (`16..23`) channels of packed `ABGR8`
 /// `tint_abgr` (`0xAABBGGRR`) by `shade_pm` and `ao_pm` (each in per-mille `0..=1000`,
 /// clamped), preserving the alpha byte (`24..31`) untouched.
@@ -775,6 +789,16 @@ pub struct MesherScratch {
     pub emit_mc_entity: bool,
     /// Known minimum reserved `u16` vertex capacity for each bucket in `entity_buckets`.
     priv entity_cap_verts: [u64; 28],
+    /// Optional per-bucket parallel packed lighting `u16` sidecar streams indexed by
+    /// `fast_bucket_index(pass, facing)`. Empty when `emit_raw_lighting` is `false`; when
+    /// enabled, each bucket holds `quad_counts[b] * 4` entries aligned 1-to-1 with
+    /// `buckets[b]` vertices (from `fast_pack_lighting_u16`, or `0` for legacy padded vertices).
+    pub lighting_buckets: [Vec<u16>; 28],
+    /// When `true`, meshers write un-modulated tint into `FastTerrainVertex.color_abgr8` and
+    /// populate `lighting_buckets` in lockstep with `buckets`. Preserved across `clear`.
+    pub emit_raw_lighting: bool,
+    /// Known minimum reserved `u16` vertex capacity for each bucket in `lighting_buckets`.
+    priv lighting_cap_verts: [u64; 28],
 }
 
 /// Allocates a `MesherScratch` with `quads_per_bucket * 80` bytes reserved in each bucket.
@@ -807,6 +831,17 @@ pub fn MesherScratch.with_quad_capacity(quads_per_bucket: u64) -> MesherScratch 
         ],
         emit_mc_entity: false,
         entity_cap_verts: [0u64; 28],
+        lighting_buckets: [
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+            Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(), Vec.new<u16>(),
+        ],
+        emit_raw_lighting: false,
+        lighting_cap_verts: [0u64; 28],
     }
 }
 
@@ -835,6 +870,7 @@ pub fn MesherScratch.clear(mut s: MesherScratch) {
     while b < FAST_BUCKET_COUNT {
         s.buckets[b].clear()
         s.entity_buckets[b].clear()
+        s.lighting_buckets[b].clear()
         s.quad_counts[b] = 0u32
         s.ranges[b] = fm_empty_range()
         b += 1u64
@@ -1064,6 +1100,97 @@ priv fn fm_push_quad_entity(mut out: Vec<u16>, entity_id: u16) {
     out.push(entity_id)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn fm_enable_emit_raw_lighting(mut s: MesherScratch) {
+    if s.overflowed {
+        return
+    }
+    let total: u64 = 0u64
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        let qc: u64 = s.quad_counts[b].to_u64()
+        if qc > FAST_MAX_VERTEX_QUADS || total > FAST_MAX_VERTEX_QUADS - qc {
+            s.clear()
+            s.emit_raw_lighting = false
+            s.overflowed = true
+            return
+        }
+        total += qc
+        b += 1u64
+    }
+    if total > 0u64 {
+        b = 0u64
+        while b < FAST_BUCKET_COUNT {
+            let need: u64 = s.quad_counts[b].to_u64() * 4u64
+            while s.lighting_buckets[b].len() < need {
+                s.lighting_buckets[b].push(0u16)
+            }
+            b += 1u64
+        }
+    }
+    s.emit_raw_lighting = true
+}
+
+/// Enables or disables raw-tint emission with lockstep packed lighting in `s.lighting_buckets`.
+/// When enabling mid-batch, zero-pads every non-empty bucket up to `quad_counts[b] * 4` so
+/// earlier already-baked vertices keep the legacy `0u16` sentinel.
+@budget(max_heap_allocs: 0)
+pub fn MesherScratch.set_emit_raw_lighting(mut s: MesherScratch, enabled: bool) {
+    if enabled {
+        fm_enable_emit_raw_lighting(mut s)
+    } else {
+        s.emit_raw_lighting = false
+    }
+}
+
+priv fn fm_reserve_lighting_bucket_idx(mut s: MesherScratch, b: u64, quads: u64) {
+    let need: u64 = quads * 4u64
+    if need > s.lighting_cap_verts[b] {
+        let cur_len: u64 = s.lighting_buckets[b].len()
+        if need > cur_len {
+            s.lighting_buckets[b].reserve(need - cur_len)
+        }
+        s.lighting_cap_verts[b] = need
+    }
+}
+
+/// Ensures parallel lighting sidecar bucket `(pass, facing)` has reserved capacity for
+/// at least `quads` quads (`quads * 4` `u16` vertices) beyond its current length when empty.
+pub fn MesherScratch.reserve_lighting_bucket(mut s: MesherScratch, pass: u8, facing: u8, quads: u64) {
+    let b: u64 = fast_bucket_index(pass, facing)
+    fm_reserve_lighting_bucket_idx(mut s, b, quads)
+}
+
+/// Ensures all 28 parallel lighting sidecar buckets have reserved capacity for at least
+/// `quads_per_bucket` quads (`quads_per_bucket * 4` `u16` vertices) each.
+pub fn MesherScratch.reserve_lighting_all(mut s: MesherScratch, quads_per_bucket: u64) {
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        fm_reserve_lighting_bucket_idx(mut s, b, quads_per_bucket)
+        b += 1u64
+    }
+}
+
+priv fn fm_has_worst_case_lighting_capacity(scratch: MesherScratch) -> bool {
+    let need: u64 = FAST_MAX_QUADS_PER_BUCKET * 4u64
+    let b: u64 = 0u64
+    while b < FAST_BUCKET_COUNT {
+        if scratch.lighting_cap_verts[b] < need {
+            return false
+        }
+        b += 1u64
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fm_push_quad_lighting(mut out: Vec<u16>, l0: u16, l1: u16, l2: u16, l3: u16) {
+    out.push(l0)
+    out.push(l1)
+    out.push(l2)
+    out.push(l3)
+}
+
 // ---------------------------------------------------------------------------
 // 4. Hidden-face culling, smooth AO, diagonal flip, and fast mesher core
 // ---------------------------------------------------------------------------
@@ -1283,6 +1410,8 @@ priv fn fm_emit_quad_face(
     h10: u32,
     chunk_id: u16,
     mut out: Vec<u8>,
+    emit_raw_lighting: bool,
+    mut lit_out: Vec<u16>,
 ) {
     let basis: FmBasis = fm_face_basis(face)
     let nb_i: i64 = cur_i.to_i64() + basis.dn
@@ -1322,10 +1451,10 @@ priv fn fm_emit_quad_face(
     let tinted: bool = (app.face_tint_mask & (1u8 << face)) != 0u8
     let tint: u32 = if tinted { sec.biome_tint[cur_i] } else { TINT_WHITE }
     let shade_pm: u32 = baked_face_shade_permille(face)
-    let col0: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl0.ao_pm)
-    let col1: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl1.ao_pm)
-    let col2: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl2.ao_pm)
-    let col3: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl3.ao_pm)
+    let col0: u32 = if emit_raw_lighting { tint } else { fast_modulate_color_abgr8(tint, shade_pm, cl0.ao_pm) }
+    let col1: u32 = if emit_raw_lighting { tint } else { fast_modulate_color_abgr8(tint, shade_pm, cl1.ao_pm) }
+    let col2: u32 = if emit_raw_lighting { tint } else { fast_modulate_color_abgr8(tint, shade_pm, cl2.ao_pm) }
+    let col3: u32 = if emit_raw_lighting { tint } else { fast_modulate_color_abgr8(tint, shade_pm, cl3.ao_pm) }
 
     let x0: u16 = fast_pos_from_block(x)
     let x1: u16 = fast_pos_from_block(x + 1u32)
@@ -1421,6 +1550,15 @@ priv fn fm_emit_quad_face(
         k += 1u64
     }
     out.push_bytes(qbuf)
+    if emit_raw_lighting {
+        let lits: [u16; 4] = [
+            fast_pack_lighting_u16(shade_pm, cl0.ao_pm),
+            fast_pack_lighting_u16(shade_pm, cl1.ao_pm),
+            fast_pack_lighting_u16(shade_pm, cl2.ao_pm),
+            fast_pack_lighting_u16(shade_pm, cl3.ao_pm),
+        ]
+        fm_push_quad_lighting(mut lit_out, lits[order[0u64]], lits[order[1u64]], lits[order[2u64]], lits[order[3u64]])
+    }
 }
 
 priv fn fm_finalize_ranges(mut scratch: MesherScratch) {
@@ -1600,10 +1738,13 @@ priv fn fm_emit_boundary_face(
     let sid: u16 = sec.block_id[cur]
     let app: BlockAppearance = fm_lookup_app(entries, sid)
     let b: u64 = fast_bucket_index(app.render_pass, face)
+    let emit_lit: bool = scratch.emit_raw_lighting
     fm_emit_quad_face(
         sec, cur, x, y, z, face, sf, app,
         16u32, 16u32, 16u32, 16u32, chunk_id,
         mut scratch.buckets[b],
+        emit_lit,
+        mut scratch.lighting_buckets[b],
     )
     if emit_entities {
         fm_push_quad_entity(mut scratch.entity_buckets[b], fm_lookup_mc_entity(state_mc_entity, sid))
@@ -1656,13 +1797,14 @@ priv fn fm_emit_cube_voxel(
             h10 = fm_fluid_corner_height(sec, entries, cur, 1i64, 0i64, sid, app.fluid_family_id, sh)
         }
     }
+    let emit_lit: bool = scratch.emit_raw_lighting
     let base_b: u64 = fast_bucket_index(app.render_pass, 0u8)
     let culled: u32 = 0u32
     if c_down {
         culled += 1u32
     } else {
         let bi: u64 = base_b + 0u64
-        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_DOWN, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_DOWN, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi], emit_lit, mut scratch.lighting_buckets[bi])
         if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
@@ -1670,7 +1812,7 @@ priv fn fm_emit_cube_voxel(
         culled += 1u32
     } else {
         let bi: u64 = base_b + 1u64
-        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_UP, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_UP, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi], emit_lit, mut scratch.lighting_buckets[bi])
         if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
@@ -1678,7 +1820,7 @@ priv fn fm_emit_cube_voxel(
         culled += 1u32
     } else {
         let bi: u64 = base_b + 2u64
-        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_NORTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_NORTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi], emit_lit, mut scratch.lighting_buckets[bi])
         if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
@@ -1686,7 +1828,7 @@ priv fn fm_emit_cube_voxel(
         culled += 1u32
     } else {
         let bi: u64 = base_b + 3u64
-        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_SOUTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_SOUTH, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi], emit_lit, mut scratch.lighting_buckets[bi])
         if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
@@ -1694,7 +1836,7 @@ priv fn fm_emit_cube_voxel(
         culled += 1u32
     } else {
         let bi: u64 = base_b + 4u64
-        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_WEST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_WEST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi], emit_lit, mut scratch.lighting_buckets[bi])
         if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
@@ -1702,7 +1844,7 @@ priv fn fm_emit_cube_voxel(
         culled += 1u32
     } else {
         let bi: u64 = base_b + 5u64
-        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_EAST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi])
+        fm_emit_quad_face(sec, cur, x_u32, y_u32, z_u32, FACE_EAST, sf, app, h00, h01, h11, h10, chunk_id, mut scratch.buckets[bi], emit_lit, mut scratch.lighting_buckets[bi])
         if emit_entities { fm_push_quad_entity(mut scratch.entity_buckets[bi], mc_entity) }
         scratch.quad_counts[bi] += 1u32
     }
@@ -1876,9 +2018,11 @@ pub fn mesh_section_fast_with_entities(
     if sec.is_all_air() || (sec.is_all_opaque_interior() && fm_all_halo_faces_opaque(sec)) {
         return mesh_section_fast_core_with_entities(sec, table, chunk_id, emit_entities, state_mc_entity, mut scratch)
     }
+    let emit_lit: bool = scratch.emit_raw_lighting
     let need_verts: bool = !fm_has_worst_case_capacity(scratch)
     let need_ents: bool = emit_entities && !fm_has_worst_case_entity_capacity(scratch)
-    if need_verts || need_ents {
+    let need_lit: bool = emit_lit && !fm_has_worst_case_lighting_capacity(scratch)
+    if need_verts || need_ents || need_lit {
         let counts: [u32; 28] = fm_count_bucket_quads(sec, table)
         scratch.clear()
         let b: u64 = 0u64
@@ -1891,6 +2035,9 @@ pub fn mesh_section_fast_with_entities(
             }
             if emit_entities {
                 fm_reserve_entity_bucket_idx(mut scratch, b, qc)
+            }
+            if emit_lit {
+                fm_reserve_lighting_bucket_idx(mut scratch, b, qc)
             }
             b += 1u64
         }
@@ -2482,6 +2629,9 @@ pub fn try_mesh_section_fast_with_mmdl2_with_budget_and_entities(
         }
         if emit_entities {
             fm_reserve_entity_bucket_idx(mut scratch, b, qc)
+        }
+        if scratch.emit_raw_lighting {
+            fm_reserve_lighting_bucket_idx(mut scratch, b, qc)
         }
         b += 1u64
     }

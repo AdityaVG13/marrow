@@ -1998,12 +1998,24 @@ pub fn fast_vertex_to_terrain_vertex20(
     pass: TerrainRenderPass,
     section_slot: u8,
 ) -> TerrainVertex20 {
+    fast_vertex_to_terrain_vertex20_lit(vert, pass, section_slot, 0u16)
+}
+
+/// Same as `fast_vertex_to_terrain_vertex20`, writing packed shade/AO `pos_pad` (from
+/// `chunk.fast_pack_lighting_u16`, or `0u16` for legacy pre-baked vertices) into offset `6..8`.
+@budget(max_heap_allocs: 0)
+pub fn fast_vertex_to_terrain_vertex20_lit(
+    vert: chunk.FastTerrainVertex,
+    pass: TerrainRenderPass,
+    section_slot: u8,
+    pos_pad: u16,
+) -> TerrainVertex20 {
     let biased: bool = (vert.material_bits & chunk.FAST_MAT_POS_BIASED) != 0u8
     TerrainVertex20 {
         pos_x: if biased { vert.pos_x } else { fast_pos_u16_to_tv20_u16(vert.pos_x) },
         pos_y: if biased { vert.pos_y } else { fast_pos_u16_to_tv20_u16(vert.pos_y) },
         pos_z: if biased { vert.pos_z } else { fast_pos_u16_to_tv20_u16(vert.pos_z) },
-        pos_pad: 0u16,
+        pos_pad: pos_pad,
         color_abgr8: vert.color_abgr8,
         uv_u: vert.u,
         uv_v: vert.v,
@@ -4264,6 +4276,7 @@ priv fn vtp_pass_from_u8(raw: u8) -> TerrainRenderPass {
 
 priv fn vtp_pack_bucket_slice_to_tv20(
     src: [u8],
+    lit: [u16],
     mut dst: [u8],
     dst_base: u64,
     qc: u32,
@@ -4282,6 +4295,8 @@ priv fn vtp_pack_bucket_slice_to_tv20(
         terrain_material_bits_for_pass(5u8, pass_enum),
         terrain_material_bits_for_pass(6u8, pass_enum),
     ]
+    let v_count: u64 = qc.to_u64() * 4u64
+    let has_lit: bool = lit.len() == v_count
     let need_bytes: u64 = qc.to_u64() * VTP_QUAD_BYTES
     let fast_ok: bool = src.len() >= need_bytes && dst_base <= dst.len() && need_bytes <= dst.len() - dst_base
     if fast_ok {
@@ -4297,6 +4312,7 @@ priv fn vtp_pack_bucket_slice_to_tv20(
                 while k < 4u64 {
                     let s_off: u64 = q_off + k * VTP_VERTEX_BYTES
                     let d_off: u64 = dst_base + s_off
+                    let vi: u64 = q.to_u64() * 4u64 + k
                     let biased: bool = (src[s_off + 18u64] & chunk.FAST_MAT_POS_BIASED) != 0u8
                     let rx: u16 = std.bytes.load_u16_le(src, s_off)
                     let ry: u16 = std.bytes.load_u16_le(src, s_off + 2u64)
@@ -4310,7 +4326,7 @@ priv fn vtp_pack_bucket_slice_to_tv20(
                     std.bytes.store_u16_le_slice(mut dst, d_off, px)
                     std.bytes.store_u16_le_slice(mut dst, d_off + 2u64, py)
                     std.bytes.store_u16_le_slice(mut dst, d_off + 4u64, pz)
-                    std.bytes.store_u16_le_slice(mut dst, d_off + 6u64, 0u16)
+                    std.bytes.store_u16_le_slice(mut dst, d_off + 6u64, if has_lit { lit[vi] } else { 0u16 })
                     std.bytes.store_u64_le_slice(mut dst, d_off + 8u64, std.bytes.load_u64_le(src, s_off + 8u64))
                     let lb: u8 = src[s_off + 16u64]
                     let ls: u8 = src[s_off + 17u64]
@@ -4330,7 +4346,6 @@ priv fn vtp_pack_bucket_slice_to_tv20(
                 q += 1u32
             }
         } else {
-            let v_count: u64 = qc.to_u64() * 4u64
             let vi: u64 = 0u64
             while vi < v_count {
                 let s_off: u64 = vi * VTP_VERTEX_BYTES
@@ -4342,7 +4357,7 @@ priv fn vtp_pack_bucket_slice_to_tv20(
                 std.bytes.store_u16_le_slice(mut dst, d_off, if biased { rx } else { fast_pos_u16_to_tv20_u16(rx) })
                 std.bytes.store_u16_le_slice(mut dst, d_off + 2u64, if biased { ry } else { fast_pos_u16_to_tv20_u16(ry) })
                 std.bytes.store_u16_le_slice(mut dst, d_off + 4u64, if biased { rz } else { fast_pos_u16_to_tv20_u16(rz) })
-                std.bytes.store_u16_le_slice(mut dst, d_off + 6u64, 0u16)
+                std.bytes.store_u16_le_slice(mut dst, d_off + 6u64, if has_lit { lit[vi] } else { 0u16 })
                 std.bytes.store_u64_le_slice(mut dst, d_off + 8u64, std.bytes.load_u64_le(src, s_off + 8u64))
                 let lb: u8 = src[s_off + 16u64]
                 let ls: u8 = src[s_off + 17u64]
@@ -4365,9 +4380,11 @@ priv fn vtp_pack_bucket_slice_to_tv20(
         let k: u64 = 0u64
         while k < 4u64 {
             let v_off: u64 = quad_src_off + k * VTP_VERTEX_BYTES
+            let vi: u64 = q.to_u64() * 4u64 + k
+            let pad: u16 = if has_lit { lit[vi] } else { 0u16 }
             match chunk.fast_vertex_decode_le(src, v_off) {
                 .Some(fv) => {
-                    let tv: TerrainVertex20 = fast_vertex_to_terrain_vertex20(fv, pass_enum, section_slot)
+                    let tv: TerrainVertex20 = fast_vertex_to_terrain_vertex20_lit(fv, pass_enum, section_slot, pad)
                     sum_x += tv.pos_x.to_u32()
                     sum_y += tv.pos_y.to_u32()
                     sum_z += tv.pos_z.to_u32()
@@ -4402,6 +4419,7 @@ priv fn vtp_pack_scratch_to_tv20(
     let total_bytes: u64 = scratch.total_bytes()
     vtp_ensure_u8_len(mut staging, total_bytes)
     tl_out.clear()
+    let empty_lit: [u16; 1] = [0u16]
     let cursor_verts: u32 = 0u32
     let b: u64 = 0u64
     while b < VTP_FAST_BUCKETS {
@@ -4411,8 +4429,14 @@ priv fn vtp_pack_scratch_to_tv20(
         if qc > 0u32 {
             let pass_u8: u8 = (b / chunk.FAST_BUCKETS_PER_PASS).to_u8()
             let pass_enum: TerrainRenderPass = vtp_pass_from_u8(pass_u8)
+            let lit_slice: [u16] = if scratch.emit_raw_lighting {
+                scratch.lighting_buckets[b].view_of()
+            } else {
+                empty_lit[0u64..0u64]
+            }
             vtp_pack_bucket_slice_to_tv20(
                 scratch.buckets[b].view_of(),
+                lit_slice,
                 mut staging.view_of_mut(),
                 cursor_verts.to_u64() * VTP_VERTEX_BYTES,
                 qc,
@@ -4774,6 +4798,7 @@ priv fn vtp_mesh_job_section(
     mut scratch: chunk.MesherScratch,
 ) -> u32 {
     let slot: u16 = chunk.region_section_slot(key.sx, key.sy, key.sz)
+    scratch.emit_raw_lighting = true
     if !pack.states.is_empty() {
         if emit_entities {
             chunk.mesh_section_fast_with_mmdl2_with_entities(
@@ -7344,8 +7369,11 @@ pub struct VtpMeshScratch {
 pub fn VtpMeshScratch.new() -> VtpMeshScratch {
     let sec: Vec<chunk.PaddedSection18> = Vec.with_capacity<chunk.PaddedSection18>(1u64)
     sec.push(chunk.PaddedSection18.new())
+    let sc: chunk.MesherScratch = chunk.MesherScratch.with_quad_capacity(VTP_ASYNC_SCRATCH_QUADS)
+    sc.reserve_lighting_all(VTP_ASYNC_SCRATCH_QUADS)
+    sc.emit_raw_lighting = true
     VtpMeshScratch {
-        scratch: chunk.MesherScratch.with_quad_capacity(VTP_ASYNC_SCRATCH_QUADS),
+        scratch: move sc,
         section: move sec,
         section_clean: true,
         upload_bytes: Vec.new<u8>(),
