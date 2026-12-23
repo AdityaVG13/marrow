@@ -845,3 +845,119 @@ test "siphon_v2_powered_placed_siphon_pauses_portbus_and_vanilla" {
     }
     assert fe_resumed.amount == SIPHON_DEFAULT_ENERGY_RATE
 }
+
+priv fn v2t_siphon_event(hook_id: u16, x: i32, y: i32, z: i32) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.face = FACE_DOWN
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.block_hash = siphon_block_hash()
+    ev
+}
+
+priv fn v2t_place(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, x: i32, y: i32, z: i32) needs { std.test.Asserts } {
+    marrow.sim_set_event_context(sim, v2t_siphon_event(SHK_HOOK_BLOCK_PLACE, x, y, z))
+    provide { marrow.SimHostV2(sim) } { assert on_block_place_v2() }
+}
+
+priv fn v2t_port_count(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        marrow.SimPortBus.len(s.port_bus)
+    })
+}
+
+test "nothing moves into an unloaded chunk west of the origin" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let items: u8 = resource.kind_mask_bit(resource.ResourceKind.Item)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 42u32, 0u32)
+    marrow.sim_add_storage_port(sim, 0i32, 0i32, 64i32, 0i32, 0x3Fu8, items, 1u64, 64i64)
+    marrow.sim_add_storage_port(sim, 0i32, -1i32, 64i32, 0i32, 0x3Fu8, items, 1u64, 64i64)
+    marrow.sim_set_chunk_loaded(sim, 0i32, 0i32, 0i32, true)
+    let link: SiphonLink = SiphonLink {
+        dim: 0i32, src_x: 0i32, src_y: 64i32, src_z: 0i32, src_face: FACE_WEST,
+        dst_x: -1i32, dst_y: 64i32, dst_z: 0i32, dst_face: FACE_EAST, slots_to_scan: 1u16, max_per_tick: 4u32,
+    }
+    provide { marrow.SimHostV2(sim) } {
+        let _: marrow.TransferResult = marrow.WorldWrite.storage_transfer(0i32, 0i32, 64i32, 0i32, FACE_WEST, iron, 10i64, false)
+        assert siphon_step_link(link) == 0i64
+        assert marrow.WorldRead.port_slot_get(0i32, 0i32, 64i32, 0i32, FACE_WEST, 0u16).amount == 10i64
+    }
+    marrow.sim_set_chunk_loaded(sim, 0i32, -1i32, 0i32, true)
+    provide { marrow.SimHostV2(sim) } { assert siphon_step_link(link) == 4i64 }
+}
+
+test "placing a second siphon takes the ports of the first away" {
+    let sim = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { reset_live_state() }
+        marrow.sim_close(move sim)
+    }
+    v2t_place(sim, 4i32, 64i32, 4i32)
+    assert v2t_port_count(sim) == 2u64
+    v2t_place(sim, 9i32, 64i32, 9i32)
+    assert v2t_port_count(sim) == 2u64
+    marrow.sim_set_event_context(sim, v2t_siphon_event(SHK_HOOK_BLOCK_BREAK, 9i32, 64i32, 9i32))
+    provide { marrow.SimHostV2(sim) } { assert on_block_break_v2() }
+    assert v2t_port_count(sim) == 0u64
+}
+
+test "loading an old save keeps the siphon that was just placed" {
+    let sim = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { reset_live_state() }
+        marrow.sim_close(move sim)
+    }
+    let saved: [u8; 48] = [0u8; 48]
+    assert encode_siphon_link_blob(SiphonLink.default_vertical(), 42u64, mut saved)
+    provide { marrow.SimHostV2(sim) } { assert marrow.Save.save_blob(DEFAULT_SIPHON_SAVE_KEY, saved) }
+    v2t_place(sim, 4i32, 64i32, 4i32)
+    provide { marrow.SimHostV2(sim) } {
+        let _: i64 = on_server_tick_v2()
+        let now: SiphonLiveSnapshot = live_state_snapshot()
+        assert now.link.src_x == 4i32 && now.link.src_y == 65i32 && now.link.src_z == 4i32
+        assert now.moved_total == 42u64
+    }
+}
+
+test "players near the siphon get one update every second" {
+    let sim = marrow.sim_new()
+    defer {
+        provide { marrow.SimHostV2(sim) } { reset_live_state() }
+        marrow.sim_close(move sim)
+    }
+    v2t_place(sim, 17i32, 64i32, -5i32)
+    let tick: u32 = 0u32
+    while tick < 40u32 {
+        marrow.sim_advance_frame(sim)
+        provide { marrow.SimHostV2(sim) } { let _: i64 = on_server_tick_v2() }
+        tick += 1u32
+    }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        assert s.sent.len() == 2u64
+        for packet in s.sent {
+            assert packet.channel == marrow.channel_hash(SYNC_CHANNEL)
+            assert packet.target is .Tracking { dim: 0i32, cx: 1i32, cz: -1i32 }
+        }
+    })
+}
+
+// Worlds on disk hold this record, so the bytes may not move.
+test "the saved link keeps its byte layout" {
+    let link: SiphonLink = SiphonLink {
+        dim: -1i32, src_x: -17i32, src_y: 40i32, src_z: 32i32, src_face: 2u8,
+        dst_x: -16i32, dst_y: 41i32, dst_z: 33i32, dst_face: 3u8, slots_to_scan: 9u16, max_per_tick: 4u32,
+    }
+    let layout: [u8; 48] = [
+        0x53u8, 0x50u8, 0x48u8, 0x31u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xEFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x28u8, 0x00u8, 0x00u8, 0x00u8, 0x20u8, 0x00u8, 0x00u8, 0x00u8,
+        0xF0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0x29u8, 0x00u8, 0x00u8, 0x00u8, 0x21u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x03u8, 0x09u8, 0x00u8, 0x04u8, 0x00u8, 0x00u8, 0x00u8, 0x63u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let sent: [u8; 48] = [0xA5u8; 48]
+    assert encode_siphon_link_blob(link, 99u64, mut sent)
+    assert sent == layout
+    assert decode_siphon_link_blob(layout) == .Some((link, 99u64))
+}
