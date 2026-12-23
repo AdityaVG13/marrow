@@ -867,36 +867,21 @@ float noise3d(vec3 p) {
     return mix(nxy.x, nxy.y, f.z);
 }
 
-// Fast 3D cellular Worley billow distance for Schneider Nubis cauliflower cloud erosion.
+// Zero-loop analytical 3D dual-octave cusp billow (~14x fewer ALU ops than 3x3x3 Worley cell search).
 float worley3dBillow(vec3 p) {
-    vec3 b = floor(p);
-    vec3 f = fract(p);
-    float minD = 1.0;
-    for (int z = -1; z <= 1; z++) {
-        for (int y = -1; y <= 1; y++) {
-            for (int x = -1; x <= 1; x++) {
-                vec3 o = vec3(float(x), float(y), float(z));
-                vec3 h = vec3(
-                    hash31(b + o + vec3(11.3, 3.7, 7.1)),
-                    hash31(b + o + vec3(23.1, 17.9, 5.3)),
-                    hash31(b + o + vec3(31.7, 29.3, 19.7))
-                );
-                vec3 r = o + h - f;
-                minD = min(minD, dot(r, r));
-            }
-        }
-    }
-    return 1.0 - clamp(sqrt(minD), 0.0, 1.0);
+    float b0 = 1.0 - abs(noise3d(p) * 2.0 - 1.0);
+    float b1 = 1.0 - abs(noise3d(p * 2.07 + vec3(11.3, 5.7, 17.1)) * 2.0 - 1.0);
+    return clamp(b0 * 0.68 + b1 * 0.32, 0.0, 1.0);
 }
 
 float fbmClouds(vec2 p) {
     float sum = 0.0;
-    float amp = 0.52;
+    float amp = 0.54;
     mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 3; i++) {
         sum += amp * noise3d(vec3(p, float(i) * 2.17));
-        p = rot * p * 2.05 + vec2(13.1, 7.7);
-        amp *= 0.5;
+        p = rot * p * 2.07 + vec2(13.1, 7.7);
+        amp *= 0.50;
     }
     return sum;
 }
@@ -1053,30 +1038,28 @@ vec4 raymarchVoxelClouds(
     return vec4(accum * distFade, mix(1.0, trans, distFade));
 }
 
-// Rotational curl-warped 5-octave FBM + 3D Worley cauliflower density field inside `[cloudBot, cloudTop]`.
+// Fast coarse cumulus silhouette evaluator (skips fine detail noise on empty sky rays and sun shadow probes).
+float evalNubisCloudBase(vec3 pMeters, float hFrac, float coverage, float timeSec) {
+    float anvil = smoothstep(0.04, 0.20, hFrac) * (1.0 - smoothstep(0.58, 0.98, hFrac));
+    if (anvil <= 0.01) return 0.0;
+    vec3 wind = vec3(timeSec * 8.0, 0.0, timeSec * 3.0);
+    vec3 q = (pMeters + wind) * 0.00125;
+    float wX = noise3d(vec3(q.xz * 1.40 + vec2(5.2, 1.3), 2.1)) - 0.5;
+    vec2 warpedXz = q.xz + vec2(-wX, wX * 0.7) * (0.18 + 0.14 * hFrac);
+    float basePerlin = fbmClouds(warpedXz * 1.22 + vec2(q.y * 0.32));
+    float billow = 1.0 - abs(noise3d(vec3(warpedXz * 2.45, q.y * 1.9)) * 2.0 - 1.0);
+    float base = basePerlin * 0.70 + billow * 0.30;
+    return clamp((base * anvil - coverage) / max(1.0 - coverage, 0.16), 0.0, 1.0);
+}
+
+// Sculpted puffy BSL/Bliss cumulus density field with zero-loop analytical cauliflower erosion.
 float evalNubisCloudDensity(vec3 pMeters, float hFrac, float coverage, float timeSec) {
-    vec3 wind = vec3(timeSec * 8.2, 0.0, timeSec * 3.1);
-    vec3 q = (pMeters + wind) * 0.00102;
-    // Divergence-free 2D curl-like flow warp produces realistic wind-sheared cumulus wisps.
-    float wX = noise3d(vec3(q.xz * 1.45 + vec2(5.2, 1.3), 2.1)) - 0.5;
-    float wZ = noise3d(vec3(q.xz * 1.45 + vec2(9.7, 6.4), 5.8)) - 0.5;
-    vec2 warpedXz = q.xz + vec2(-wZ, wX) * (0.24 + 0.18 * hFrac);
-
-    float basePerlin = fbmClouds(warpedXz * 1.18 + vec2(q.y * 0.34));
-    float ridge = 1.0 - abs(noise3d(vec3(warpedXz * 2.40, q.y * 1.8)) * 2.0 - 1.0);
-    float billow = worley3dBillow(vec3(warpedXz, q.y) * 2.35);
-    float base = basePerlin * 0.58 + billow * 0.28 + ridge * 0.14;
-
-    // Cumulus anvil height profile: crisp flat condensation base, towering cauliflower tops.
-    float anvil = smoothstep(0.03, 0.18, hFrac) * (1.0 - smoothstep(0.60, 0.98, hFrac));
-    float shaped = clamp((base * anvil - coverage) / max(1.0 - coverage, 0.16), 0.0, 1.0);
-    if (shaped <= 0.001) return 0.0;
-
-    float detail1 = worley3dBillow((pMeters + wind * 1.28) * 0.0035);
-    float detail2 = noise3d((pMeters + wind * 1.55) * 0.0085);
-    float detail = detail1 * 0.72 + detail2 * 0.28;
-    float erode = mix(detail, 1.0 - detail, hFrac) * 0.25;
-    return clamp(shaped - erode * (1.0 - shaped * 0.78), 0.0, 1.0);
+    float shaped = evalNubisCloudBase(pMeters, hFrac, coverage, timeSec);
+    if (shaped <= 0.002) return 0.0;
+    vec3 wind = vec3(timeSec * 10.2, 0.0, timeSec * 3.8);
+    float detail = worley3dBillow((pMeters + wind) * 0.0038);
+    float erode = mix(detail, 1.0 - detail, hFrac) * 0.24;
+    return clamp(shaped - erode * (1.0 - shaped * 0.76), 0.0, 1.0);
 }
 
 // Positive ray-sphere exit distance from `(0, rObs, 0)` to radius `rShell` along unit `dir`.
@@ -1088,7 +1071,7 @@ float intersectCloudShellKm(float rObsKm, vec3 dir, float rShellKm) {
     return -b + sqrt(disc);
 }
 
-// Raymarches the curved planetary Schneider Nubis 3D cumulus shell `[420m .. 740m]` (or 3D DDA voxel slab).
+// Raymarches the curved planetary Schneider Nubis 3D cumulus shell `[440m .. 720m]` (or 3D DDA voxel slab).
 vec4 raymarchNubisClouds(
     vec3 worldOrigin,
     vec3 worldDir,
@@ -1101,15 +1084,15 @@ vec4 raymarchNubisClouds(
     float timeSec,
     float jitter
 ) {
-    if (worldDir.y <= 0.015 || cloudDensity <= 0.01) {
+    if (worldDir.y <= 0.018 || cloudDensity <= 0.01) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
     if (cloudStyle > 0.5 && cloudStyle < 1.5) {
         return raymarchVoxelClouds(worldOrigin, worldDir, sunDir, sunIrr, ambientSky, cloudDensity, rain, timeSec);
     }
     const float R_PLANET_M = 6360000.0;
-    const float CLOUD_BOT = 420.0;
-    const float CLOUD_TOP = 740.0;
+    const float CLOUD_BOT = 440.0;
+    const float CLOUD_TOP = 720.0;
     float camH = clamp(worldOrigin.y, 0.0, 380.0);
     float rObsKm = (R_PLANET_M + camH) * 0.001;
     float t0Km = intersectCloudShellKm(rObsKm, worldDir, (R_PLANET_M + CLOUD_BOT) * 0.001);
@@ -1118,52 +1101,48 @@ vec4 raymarchNubisClouds(
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
     float t0 = max(t0Km * 1000.0, 0.0);
-    float t1 = min(t1Km * 1000.0, t0 + 2800.0);
-    if (t1 <= t0 + 1.0 || t0 > 6200.0) {
+    float t1 = min(t1Km * 1000.0, t0 + 2400.0);
+    if (t1 <= t0 + 1.0 || t0 > 5600.0) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float coverage = mix(0.54, 0.34, clamp(cloudDensity * 0.50 + rain * 0.55, 0.0, 1.0));
-    float sigmaExt = mix(0.015, 0.028, clamp(cloudDensity * 0.5 + rain * 0.4, 0.0, 1.0));
+    // Sculpted puffy cumulus islands (~65% open vivid sapphire sky in clear weather, closing under rain).
+    float coverage = mix(0.60, 0.36, clamp(cloudDensity * 0.46 + rain * 0.58, 0.0, 1.0));
+    float sigmaExt = mix(0.018, 0.030, clamp(cloudDensity * 0.5 + rain * 0.4, 0.0, 1.0));
     float cosSun = dot(worldDir, sunDir);
 
-    const int STEPS = 18;
+    const int STEPS = 12;
     float dt = (t1 - t0) / float(STEPS);
     float t = t0 + dt * jitter;
     float trans = 1.0;
     vec3 accum = vec3(0.0);
 
     for (int i = 0; i < STEPS; i++) {
-        if (trans < 0.012) break;
+        if (trans < 0.015) break;
         vec3 p = worldOrigin + worldDir * t;
-        // Curved planetary altitude drop `-(x^2 + z^2) / (2 * R_PLANET_M)` bends horizon clouds naturally.
         float horiz2 = dot(worldDir.xz * t, worldDir.xz * t);
         float shellAlt = (camH + worldDir.y * t) + horiz2 / (2.0 * R_PLANET_M);
         float hFrac = clamp((shellAlt - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
         float dens = evalNubisCloudDensity(p, hFrac, coverage, timeSec);
         if (dens > 0.002) {
-            vec3 sp1 = p + sunDir * 38.0;
-            vec3 sp2 = p + sunDir * 118.0;
-            float hf1 = clamp(hFrac + (sunDir.y * 38.0) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
-            float hf2 = clamp(hFrac + (sunDir.y * 118.0) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
-            float dSun = evalNubisCloudDensity(sp1, hf1, coverage, timeSec) * 38.0
-                       + evalNubisCloudDensity(sp2, hf2, coverage, timeSec) * 84.0;
-            float tauSun = dSun * sigmaExt * 0.54;
+            vec3 sp1 = p + sunDir * 52.0;
+            float hf1 = clamp(hFrac + (sunDir.y * 52.0) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
+            float dSun = evalNubisCloudBase(sp1, hf1, coverage, timeSec) * 86.0 + dens * 24.0;
+            float tauSun = dSun * sigmaExt * 0.55;
 
-            // Schneider Beer-Powder + Wrenninge 4-octave multiple scattering (droplet albedo ~0.996).
-            float powder = 1.0 - 0.45 * exp(-dens * sigmaExt * dt * 2.9);
+            float powder = 1.0 - 0.44 * exp(-dens * sigmaExt * dt * 2.8);
             vec3 sunScat = vec3(0.0);
             float a = 1.0;
             float b = 1.0;
             float c = 1.0;
-            for (int o = 0; o < 4; o++) {
-                float ph = mix(henyeyGreenstein(cosSun, 0.80 * c), henyeyGreenstein(cosSun, -0.32 * c), 0.30);
+            for (int o = 0; o < 3; o++) {
+                float ph = mix(henyeyGreenstein(cosSun, 0.78 * c), henyeyGreenstein(cosSun, -0.30 * c), 0.30);
                 sunScat += sunIrr * (a * ph * exp(-tauSun * b) * (0.62 + 0.38 * powder));
                 a *= 0.62;
-                b *= 0.43;
+                b *= 0.44;
                 c *= 0.72;
             }
-            vec3 amb = ambientSky * mix(0.50, 1.30, hFrac) + sunIrr * (0.28 * exp(-tauSun * 0.34) * mix(0.45, 1.0, hFrac));
+            vec3 amb = ambientSky * mix(0.48, 1.28, hFrac) + sunIrr * (0.28 * exp(-tauSun * 0.34) * mix(0.45, 1.0, hFrac));
             vec3 S = (sunScat * 8.6 + amb) * dens * sigmaExt;
 
             float stepExt = dens * sigmaExt * dt;
@@ -1174,7 +1153,7 @@ vec4 raymarchNubisClouds(
         t += dt;
     }
 
-    float horizonFade = smoothstep(0.015, 0.12, worldDir.y) * (1.0 - smoothstep(2800.0, 5800.0, t0));
+    float horizonFade = smoothstep(0.018, 0.13, worldDir.y) * (1.0 - smoothstep(2600.0, 5400.0, t0));
     trans = mix(1.0, trans, horizonFade);
     accum *= horizonFade;
     return vec4(accum, trans);
@@ -1730,7 +1709,8 @@ void main() {
             vec3 waveN = waterWaveNormalWorld(worldPos, timeSec, linDepth, pixelAng);
             vec3 worldV = normalize((gbufferModelViewInverse * vec4(V, 0.0)).xyz);
             float nDotV = clamp(dot(waveN, worldV), 0.001, 1.0);
-            float fresnel = 0.02 + 0.98 * pow(1.0 - nDotV, 5.0);
+            // Rough-microfacet dielectric Fresnel preserves deep aquamarine ocean color & kelp at mid-angles.
+            float fresnel = 0.02 + 0.64 * pow(1.0 - nDotV, 4.4);
 
             vec3 reflWorld = reflect(-worldV, waveN);
             reflWorld.y = max(reflWorld.y, 0.015);
@@ -1742,26 +1722,30 @@ void main() {
                 : vec4(0.0);
 
             vec3 envSky = samplePhysicalSky(reflWorld, sunDir, activeZen, activeHor, mieCol, mieShaped, sunVis).rgb;
-            if (fx.y > 0.5 && cloudDensity > 0.01) {
-                vec4 reflClouds = raymarchNubisClouds(
-                    cameraPos.xyz, reflWorld, sunDir, sunDirectIrr,
-                    zenSample * 0.85 + horSample * 0.35,
-                    cloudDensity, rain, cloudStyle, timeSec, 0.5
-                );
-                envSky = envSky * reflClouds.a + reflClouds.rgb;
+            if (fx.y > 0.5 && cloudDensity > 0.01 && reflWorld.y > 0.06) {
+                float rT = (480.0 - clamp(cameraPos.y, 0.0, 380.0)) / reflWorld.y;
+                if (rT > 0.0 && rT < 3600.0) {
+                    vec3 rP = cameraPos.xyz + reflWorld * rT;
+                    float rCov = mix(0.60, 0.36, clamp(cloudDensity * 0.46 + rain * 0.58, 0.0, 1.0));
+                    float rDens = (cloudStyle > 0.5 && cloudStyle < 1.5)
+                        ? evalVoxelCloudCell(floor((rP.xz + vec2(timeSec * 2.5, timeSec * 0.85)) / 24.0), rCov)
+                        : clamp(evalNubisCloudBase(rP, 0.35, rCov, timeSec) * 1.6, 0.0, 0.85);
+                    vec3 rCloudCol = (zenSample * 0.70 + sunDirectIrr * 0.85);
+                    envSky = mix(envSky, rCloudCol, rDens * smoothstep(0.06, 0.22, reflWorld.y));
+                }
             }
             vec3 reflRad = mix(envSky, ssr.rgb, clamp(ssr.a * ssrStrength, 0.0, 0.92));
 
             // Beer-Lambert optical absorption along refracted water path + shadow-gated GGX solar glint.
-            float refrPath = 1.35 / max(nDotV, 0.22);
-            vec3 beerTrans = exp(-vec3(0.36, 0.092, 0.048) * refrPath);
-            vec3 waterScatter = waterTint * (zenSample * 0.38 + sunDirectIrr * (0.14 * sunShadowVis));
+            float refrPath = 1.25 / max(nDotV, 0.26);
+            vec3 beerTrans = exp(-vec3(0.32, 0.082, 0.042) * refrPath);
+            vec3 waterScatter = waterTint * (zenSample * 0.30 + sunDirectIrr * (0.11 * sunShadowVis));
             vec3 waterBody = lit * beerTrans + waterScatter * (vec3(1.0) - beerTrans);
 
             vec3 H = normalize(worldV + sunDir);
             float nDotH = max(dot(waveN, H), 0.0);
-            float spec = dGgx(nDotH, 0.058) * fresnel * max(dot(waveN, sunDir), 0.0) * sunShadowVis;
-            lit = mix(waterBody, reflRad, clamp(fresnel * (0.80 + 0.20 * ssrStrength), 0.02, 0.93))
+            float spec = dGgx(nDotH, 0.055) * (0.04 + 0.96 * pow(1.0 - nDotV, 5.0)) * max(dot(waveN, sunDir), 0.0) * sunShadowVis;
+            lit = mix(waterBody, reflRad, clamp(fresnel * (0.76 + 0.24 * ssrStrength), 0.02, 0.78))
                 + sunDirectIrr * min(spec * 0.16, 10.0);
         }
 
@@ -1774,14 +1758,14 @@ void main() {
         } else if (isOverworld) {
             float rayDist = length(P);
             float effFog = clamp(fogDensity * (1.0 + rain * 1.65) + 0.16 * effSunset, 0.0, 3.5);
-            // Physical spectral Rayleigh + aerosol optical depth over block distance (`1 block = 1 m`).
-            vec3 sigmaExtM = (vec3(5.802e-4, 13.558e-4, 33.100e-4) + vec3(1.85e-3 * effFog));
-            vec3 transAir = exp(-sigmaExtM * max(rayDist - 8.0, 0.0));
+            // Physical spectral Rayleigh + light aerosol optical depth keeps midground hills crisp.
+            vec3 sigmaExtM = (vec3(5.802e-4, 13.558e-4, 33.100e-4) + vec3(6.8e-4 * effFog));
+            vec3 transAir = exp(-sigmaExtM * max(rayDist - 12.0, 0.0));
 
-            float terrainFar = min(farP * 0.25, 160.0);
-            float fogEnd = max(terrainFar, min(farP * 0.5, 72.0));
-            float distNorm = clamp((rayDist - 24.0) / max(fogEnd - 24.0, 24.0), 0.0, 1.0);
-            float farEdge = smoothstep(0.56, 0.94, distNorm);
+            float terrainFar = min(farP * 0.25, 196.0);
+            float fogEnd = max(terrainFar, min(farP * 0.5, 96.0));
+            float distNorm = clamp((rayDist - 32.0) / max(fogEnd - 32.0, 24.0), 0.0, 1.0);
+            float farEdge = smoothstep(0.78, 0.99, distNorm);
             farEdge = farEdge * farEdge * (3.0 - 2.0 * farEdge);
             float depthRamp = smoothstep(0.9990, 0.99995, depth);
             float depthEdge = depthRamp * depthRamp * depthRamp * (1.0 - smoothstep(0.06, 0.24, viewDir.y));
