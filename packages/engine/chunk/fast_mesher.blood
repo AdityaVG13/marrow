@@ -209,23 +209,19 @@ pub fn fast_pos_from_biased(blocks: f64) -> u16 {
     std.num.min<u32>((scaled + 0.5f64).to_u32(), 65535u32).to_u16()
 }
 
-/// Maps corner ambient occlusion level (`0..=3`, clamped) to exact per-mille brightness
-/// (`500, 650, 800, 1000`, corresponding to `[0.5, 0.65, 0.8, 1.0]`), delegating directly
-/// to `baked_ao_factor_permille` so `fast_mesher` and `baked_mesher` share one curve
-/// (white `0xFF` encodes as `128, 166, 204, 255`).
-///
-/// Note: `gpu.terrain_vanilla_ao_f32` (`mdi_terrain.blood`) uses Minecraft's deeper
-/// linear vanilla curve `(1.0 + ao + (3 - ao) * 0.2) / 4.0` (`0.4, 0.6, 0.8, 1.0`),
-/// where AO `0` encodes as `102/255` (`0x66`) instead of `128/255` (`0x80`) here and
-/// AO `1` encodes as `153/255` (`0x99`) instead of `166/255` (`0xA6`).
+/// Maps corner ambient occlusion level (`0..=3`, clamped) to exact vanilla per-mille brightness
+/// (`400, 600, 800, 1000`, corresponding to `[0.4, 0.6, 0.8, 1.0]`), delegating directly
+/// to `baked_ao_factor_permille` so `fast_mesher`, `baked_mesher`, and
+/// `gpu.terrain_vanilla_ao_f32` share Minecraft's linear curve
+/// `(1.0 + ao + (3 - ao) * 0.2) / 4.0` (white `0xFF` encodes as `102, 153, 204, 255`,
+/// i.e. `0x66, 0x99, 0xCC, 0xFF`).
 pub fn fast_ao_factor_permille(ao: u8) -> u32 {
     baked_ao_factor_permille(ao)
 }
 
-/// Maps corner ambient occlusion level (`0..=3`, clamped) to `f32` brightness
-/// (`0.5, 0.65, 0.8, 1.0`), delegating directly to `baked_ao_factor_f32` (matches
-/// `fast_ao_factor_permille`; see its doc for the `128/255` vs `102/255` AO `0`
-/// difference against `gpu.terrain_vanilla_ao_f32`).
+/// Maps corner ambient occlusion level (`0..=3`, clamped) to exact vanilla `f32` brightness
+/// (`0.4, 0.6, 0.8, 1.0`), delegating directly to `baked_ao_factor_f32` (matches
+/// `fast_ao_factor_permille` and `gpu.terrain_vanilla_ao_f32`).
 pub fn fast_ao_factor_f32(ao: u8) -> f32 {
     baked_ao_factor_f32(ao)
 }
@@ -1207,6 +1203,7 @@ priv fn fm_fluid_corner_height(
 @derive(Copy)
 priv struct FmCornerLight {
     priv ao: u8,
+    priv ao_pm: u32,
     priv bl: u8,
     priv sl: u8,
     priv tie_sum: u16,
@@ -1217,6 +1214,7 @@ priv fn fm_sample_corner(
     nb_i: i64,
     su: i64,
     sv: i64,
+    center_occ: bool,
     bc: u32,
     sc: u32,
     em_240: u8,
@@ -1224,27 +1222,46 @@ priv fn fm_sample_corner(
     let i1: u64 = (nb_i + su).to_u64()
     let i2: u64 = (nb_i + sv).to_u64()
     let ic: u64 = (nb_i + su + sv).to_u64()
-    let occ1: bool = (sec.flags[i1] & FM_OCCLUDE_MASK) != 0u8
-    let occ2: bool = (sec.flags[i2] & FM_OCCLUDE_MASK) != 0u8
-    let occc: bool = (sec.flags[ic] & FM_OCCLUDE_MASK) != 0u8
-    let ao: u8 = compute_corner_ao(occ1, occ2, occc)
-
+    let f1: u8 = sec.flags[i1]
+    let f2: u8 = sec.flags[i2]
+    let fc: u8 = sec.flags[ic]
+    let occ1: bool = (f1 & FM_OCCLUDE_MASK) != 0u8
+    let occ2: bool = (f2 & FM_OCCLUDE_MASK) != 0u8
+    let opaque1: bool = (f1 & VOXEL_FLAG_OPAQUE_FULL) != 0u8
+    let opaque2: bool = (f2 & VOXEL_FLAG_OPAQUE_FULL) != 0u8
     let l1: u8 = sec.light[i1]
     let l2: u8 = sec.light[i2]
     let lc: u8 = sec.light[ic]
-    let b1: u32 = if occ1 { bc } else { (l1 & 0x0Fu8).to_u32() }
-    let s1: u32 = if occ1 { sc } else { ((l1 >> 4u8) & 0x0Fu8).to_u32() }
-    let b2: u32 = if occ2 { bc } else { (l2 & 0x0Fu8).to_u32() }
-    let s2: u32 = if occ2 { sc } else { ((l2 >> 4u8) & 0x0Fu8).to_u32() }
-    let corner_blocked: bool = (occ1 && occ2) || occc
-    let bk: u32 = if corner_blocked { bc } else { (lc & 0x0Fu8).to_u32() }
-    let sk: u32 = if corner_blocked { sc } else { ((lc >> 4u8) & 0x0Fu8).to_u32() }
+    // Two view-blocking sides (opaque cubes, or zero-light cutout-overlay solids like
+    // grass_block) block the diagonal corner sample, whereas lit non-opaque shade casters
+    // such as leaves leave the diagonal corner open.
+    let corner_blocked: bool = (opaque1 || (occ1 && l1 == 0u8)) && (opaque2 || (occ2 && l2 == 0u8))
+    let occc: bool = if corner_blocked { true } else { (fc & FM_OCCLUDE_MASK) != 0u8 }
+    let opaquec: bool = corner_blocked || (fc & VOXEL_FLAG_OPAQUE_FULL) != 0u8
+    let open: u32 = (if center_occ { 0u32 } else { 1u32 })
+        + (if occ1 { 0u32 } else { 1u32 })
+        + (if occ2 { 0u32 } else { 1u32 })
+        + (if occc { 0u32 } else { 1u32 })
+    // Exact vanilla (center + side1 + side2 + corner) / 4 with shade brightness 0.2 or 1.0.
+    let ao_pm: u32 = 200u32 + open * 200u32
+    // Match vanilla AmbientOcclusionFace.blend: substitute center light for opaque or zero-light
+    // samples while keeping real attenuated sky/block light from non-opaque shade casters (leaves).
+    let skip1: bool = opaque1 || l1 == 0u8
+    let skip2: bool = opaque2 || l2 == 0u8
+    let skipc: bool = opaquec || lc == 0u8
+    let b1: u32 = if skip1 { bc } else { (l1 & 0x0Fu8).to_u32() }
+    let s1: u32 = if skip1 { sc } else { ((l1 >> 4u8) & 0x0Fu8).to_u32() }
+    let b2: u32 = if skip2 { bc } else { (l2 & 0x0Fu8).to_u32() }
+    let s2: u32 = if skip2 { sc } else { ((l2 >> 4u8) & 0x0Fu8).to_u32() }
+    let bk: u32 = if skipc { bc } else { (lc & 0x0Fu8).to_u32() }
+    let sk: u32 = if skipc { sc } else { ((lc >> 4u8) & 0x0Fu8).to_u32() }
 
     let bl_raw: u8 = ((bc + b1 + b2 + bk) << 2u32).to_u8()
     let sl: u8 = ((sc + s1 + s2 + sk) << 2u32).to_u8()
     let bl: u8 = std.num.max<u8>(bl_raw, em_240)
     FmCornerLight {
-        ao: ao,
+        ao: open.to_u8(),
+        ao_pm: ao_pm,
         bl: bl,
         sl: sl,
         tie_sum: bl.to_u16() + sl.to_u16(),
@@ -1271,7 +1288,8 @@ priv fn fm_emit_quad_face(
     let nb_i: i64 = cur_i.to_i64() + basis.dn
     let nb_u: u64 = nb_i.to_u64()
     let occ_nb: bool = (sec.flags[nb_u] & FM_OCCLUDE_MASK) != 0u8
-    let l_src: u8 = if occ_nb { sec.light[cur_i] } else { sec.light[nb_u] }
+    let opaque_nb: bool = (sec.flags[nb_u] & VOXEL_FLAG_OPAQUE_FULL) != 0u8
+    let l_src: u8 = if opaque_nb { sec.light[cur_i] } else { sec.light[nb_u] }
     let bc: u32 = (l_src & 0x0Fu8).to_u32()
     let sc: u32 = ((l_src >> 4u8) & 0x0Fu8).to_u32()
 
@@ -1290,24 +1308,24 @@ priv fn fm_emit_quad_face(
     let flat_tie: u16 = flat_bl.to_u16() + flat_sl.to_u16()
     let use_ao: bool = app.ao_enabled != 0u8 && !is_emissive_flag
 
-    let cl0: FmCornerLight = FmCornerLight { ao: 3u8, bl: flat_bl, sl: flat_sl, tie_sum: flat_tie }
+    let cl0: FmCornerLight = FmCornerLight { ao: 4u8, ao_pm: 1000u32, bl: flat_bl, sl: flat_sl, tie_sum: flat_tie }
     let cl1: FmCornerLight = cl0
     let cl2: FmCornerLight = cl0
     let cl3: FmCornerLight = cl0
     if use_ao {
-        cl0 = fm_sample_corner(sec, nb_i, -basis.du, -basis.dv, bc, sc, em_240)
-        cl1 = fm_sample_corner(sec, nb_i, basis.du, -basis.dv, bc, sc, em_240)
-        cl2 = fm_sample_corner(sec, nb_i, basis.du, basis.dv, bc, sc, em_240)
-        cl3 = fm_sample_corner(sec, nb_i, -basis.du, basis.dv, bc, sc, em_240)
+        cl0 = fm_sample_corner(sec, nb_i, -basis.du, -basis.dv, occ_nb, bc, sc, em_240)
+        cl1 = fm_sample_corner(sec, nb_i, basis.du, -basis.dv, occ_nb, bc, sc, em_240)
+        cl2 = fm_sample_corner(sec, nb_i, basis.du, basis.dv, occ_nb, bc, sc, em_240)
+        cl3 = fm_sample_corner(sec, nb_i, -basis.du, basis.dv, occ_nb, bc, sc, em_240)
     }
 
     let tinted: bool = (app.face_tint_mask & (1u8 << face)) != 0u8
     let tint: u32 = if tinted { sec.biome_tint[cur_i] } else { TINT_WHITE }
     let shade_pm: u32 = baked_face_shade_permille(face)
-    let col0: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl0.ao))
-    let col1: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl1.ao))
-    let col2: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl2.ao))
-    let col3: u32 = fast_modulate_color_abgr8(tint, shade_pm, fast_ao_factor_permille(cl3.ao))
+    let col0: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl0.ao_pm)
+    let col1: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl1.ao_pm)
+    let col2: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl2.ao_pm)
+    let col3: u32 = fast_modulate_color_abgr8(tint, shade_pm, cl3.ao_pm)
 
     let x0: u16 = fast_pos_from_block(x)
     let x1: u16 = fast_pos_from_block(x + 1u32)

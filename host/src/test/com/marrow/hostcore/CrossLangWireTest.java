@@ -1821,7 +1821,7 @@ public final class CrossLangWireTest {
         checkEq(le16u(c, p), VesselMmdl2Exporter.POS_SCALE, "C8 MMDL2_POS_SCALE"); p += 2;
         checkEq(4096L, VesselMmdl2Exporter.POS_SCALE, "C8 MMDL2_POS_SCALE == 4096");
         checkEq(c[p++] & 0xFF, VesselMmdl2Exporter.STATE_FLAGS_VALID_MASK, "C8 MMDL2_STATE_FLAGS_MASK");
-        checkEq(0x3FL, VesselMmdl2Exporter.STATE_FLAGS_VALID_MASK, "C8 MMDL2_STATE_FLAGS_MASK == 0x3F");
+        checkEq(0x7FL, VesselMmdl2Exporter.STATE_FLAGS_VALID_MASK, "C8 MMDL2_STATE_FLAGS_MASK == 0x7F");
         checkEqHex32(le32(c, p), VesselMmdl2Exporter.PACK_FLAG_NETHER_SHADE, "C8 MMDL2_PACK_FLAG_NETHER_SHADE"); p += 4;
         checkEq(1L, VesselMmdl2Exporter.PACK_FLAG_NETHER_SHADE, "C8 MMDL2_PACK_FLAG_NETHER_SHADE == 1");
         checkEq(c.length, p, "C8 c8_mmdl2_consts.bin exact size");

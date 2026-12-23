@@ -55,8 +55,12 @@ pub const MMDL2_STATE_FLUID: u8 = 1u8 << 4u8
 /// `Mmdl2StateEntry.flags` bit 5: emit all listed variants together (multipart model).
 pub const MMDL2_STATE_MULTIPART: u8 = 1u8 << 5u8
 
-/// Bitmask of all valid `Mmdl2StateEntry.flags` bits (`0x3F`).
-pub const MMDL2_STATE_FLAGS_MASK: u8 = 0x3Fu8
+/// `Mmdl2StateEntry.flags` bit 6: non-opaque state that still casts vanilla `0.2` smooth
+/// AO shade without culling adjacent faces (for example leaves, ice, slime, or spawner).
+pub const MMDL2_STATE_OCCLUDES_LIGHT: u8 = 1u8 << 6u8
+
+/// Bitmask of all valid `Mmdl2StateEntry.flags` bits (`0x7F`; bit 7 remains reserved).
+pub const MMDL2_STATE_FLAGS_MASK: u8 = 0x7Fu8
 
 /// Sentinel `Mmdl2StateEntry.fast_cube_id` indicating no `BlockModelTable` fast-cube mapping.
 pub const MMDL2_FAST_CUBE_NONE: u16 = 0xFFFFu16
@@ -249,7 +253,7 @@ pub struct Mmdl2StateEntry {
     pub variant_count: u16,
     /// Render pass (`FAST_PASS_SOLID..=FAST_PASS_TRANSLUCENT`, `0..=3`).
     pub render_pass: u8,
-    /// Bitmask of `MMDL2_STATE_*` flags (`0..=0x3F`).
+    /// Bitmask of `MMDL2_STATE_*` flags (`0..=0x7F`).
     pub flags: u8,
     /// Optional `BlockModelTable` block ID for full cubes (`MMDL2_FAST_CUBE_NONE` when unset).
     pub fast_cube_id: u16,
@@ -1447,6 +1451,70 @@ pub fn mmdl2_quad_bucket_facing(quad: Mmdl2Quad) -> u8 {
     }
 }
 
+priv fn m2_corner_uv_axes(face: u8, qx: i32, qy: i32, qz: i32) -> (i32, i32, bool) {
+    let scale: i32 = MMDL2_POS_SCALE.to_i32()
+    if face == FACE_DOWN {
+        (qx, qz, qy <= 0i32)
+    } else if face == FACE_UP {
+        (qz, qx, qy >= scale)
+    } else if face == FACE_NORTH {
+        (qy, qx, qz <= 0i32)
+    } else if face == FACE_SOUTH {
+        (qx, qy, qz >= scale)
+    } else if face == FACE_WEST {
+        (qz, qy, qx <= 0i32)
+    } else {
+        (qy, qz, qx >= scale)
+    }
+}
+
+priv fn m2_interp_corner(
+    c00: FmCornerLight,
+    c10: FmCornerLight,
+    c01: FmCornerLight,
+    c11: FmCornerLight,
+    u_raw: i32,
+    v_raw: i32,
+) -> (u32, u8, u8) {
+    let scale: i32 = MMDL2_POS_SCALE.to_i32()
+    let iu: i32 = std.num.clamp<i32>(u_raw, 0i32, scale)
+    let iv: i32 = std.num.clamp<i32>(v_raw, 0i32, scale)
+    if (iu == 0i32 || iu == scale) && (iv == 0i32 || iv == scale) {
+        let c: FmCornerLight = if iu == 0i32 {
+            if iv == 0i32 { c00 } else { c01 }
+        } else if iv == 0i32 {
+            c10
+        } else {
+            c11
+        }
+        return (c.ao_pm, c.bl, c.sl)
+    }
+    let su: u64 = iu.to_u64()
+    let sv: u64 = iv.to_u64()
+    let tu: u64 = scale.to_u64() - su
+    let tv: u64 = scale.to_u64() - sv
+    let w00: u64 = tu * tv
+    let w10: u64 = su * tv
+    let w01: u64 = tu * sv
+    let w11: u64 = su * sv
+    let half: u64 = 1u64 << 23u64
+    let ao_pm: u32 = ((w00 * c00.ao_pm.to_u64()
+        + w10 * c10.ao_pm.to_u64()
+        + w01 * c01.ao_pm.to_u64()
+        + w11 * c11.ao_pm.to_u64()
+        + half) >> 24u64).to_u32()
+    let bl: u8 = ((w00 * c00.bl.to_u64()
+        + w10 * c10.bl.to_u64()
+        + w01 * c01.bl.to_u64()
+        + w11 * c11.bl.to_u64()
+        + half) >> 24u64).to_u8()
+    let sl: u8 = ((w00 * c00.sl.to_u64()
+        + w10 * c10.sl.to_u64()
+        + w01 * c01.sl.to_u64()
+        + w11 * c11.sl.to_u64()
+        + half) >> 24u64).to_u8()
+    (ao_pm, bl, sl)
+}
 priv fn m2_pack_section_pos(block_coord: u32, local_raw: u16, offset: f32) -> u16 {
     let blocks: f64 = block_coord.to_f64() + mmdl2_pos_decode(local_raw).to_f64() + offset.to_f64()
     fast_pos_from_biased(blocks)
@@ -1561,7 +1629,7 @@ priv fn m2_emit_one_quad(
             }
             return false
         }
-        if (nb_flags & M2_OCCLUDE_MASK) == 0u8 {
+        if (nb_flags & VOXEL_FLAG_OPAQUE_FULL) == 0u8 {
             l_src = sec.light[nb_i]
         }
     }
@@ -1574,32 +1642,103 @@ priv fn m2_emit_one_quad(
     let tinted: bool = quad.tint_channel != MMDL2_TINT_NONE
     let tint: u32 = m2_resolve_tint(quad.tint_channel, biome, state.constant_tint_abgr8, has_biomes)
     let shade_pm: u32 = m2_shade_permille(shade_facing, quad.shade != 0u8, nether)
-    let color: u32 = fast_modulate_color_abgr8(tint, shade_pm, 1000u32)
 
+    let is_fluid: bool = (state.flags & MMDL2_STATE_FLUID) != 0u8
     let is_emissive: bool = (self_flags & VOXEL_FLAG_EMISSIVE) != 0u8
         || (quad.sprite_flags & MMDL2_SPRITE_EMISSIVE) != 0u8
-    let bl: u8 = if is_emissive { 240u8 } else { unpack_block_light(l_src) << 4u8 }
-    let sl: u8 = unpack_sky_light(l_src) << 4u8
+    let use_ao: bool = quad.shade != 0u8 && bucket_facing < FACE_COUNT && !is_fluid && !is_emissive
+
+    let flat_color: u32 = fast_modulate_color_abgr8(tint, shade_pm, 1000u32)
+    let flat_bl: u8 = if is_emissive { 240u8 } else { unpack_block_light(l_src) << 4u8 }
+    let flat_sl: u8 = unpack_sky_light(l_src) << 4u8
+    let v_col: [u32; 4] = [flat_color; 4]
+    let v_bl: [u8; 4] = [flat_bl; 4]
+    let v_sl: [u8; 4] = [flat_sl; 4]
+    let flip: bool = false
+
+    if use_ao {
+        let vu: [i32; 4] = [0i32; 4]
+        let vv: [i32; 4] = [0i32; 4]
+        let on_boundary: bool = true
+        let ai: u64 = 0u64
+        while ai < 4u64 {
+            let mv_a: Mmdl2Vertex = quad.verts[ai]
+            let ax: (i32, i32, bool) = m2_corner_uv_axes(
+                bucket_facing,
+                mv_a.x.to_i32() - M2_POS_BIAS_I32,
+                mv_a.y.to_i32() - M2_POS_BIAS_I32,
+                mv_a.z.to_i32() - M2_POS_BIAS_I32,
+            )
+            vu[ai] = ax.0
+            vv[ai] = ax.1
+            if !ax.2 {
+                on_boundary = false
+            }
+            ai += 1u64
+        }
+        let basis: FmBasis = fm_face_basis(bucket_facing)
+        let cur_i64: i64 = cur_i.to_i64()
+        let base_i: i64 = if on_boundary { cur_i64 + basis.dn } else { cur_i64 }
+        let base_u: u64 = base_i.to_u64()
+        let base_flags: u8 = sec.flags[base_u]
+        let center_occ: bool = (base_flags & M2_OCCLUDE_MASK) != 0u8
+        let base_opaque: bool = (base_flags & VOXEL_FLAG_OPAQUE_FULL) != 0u8
+        let ao_l_src: u8 = if on_boundary && base_opaque { sec.light[cur_i] } else { sec.light[base_u] }
+        let bc: u32 = unpack_block_light(ao_l_src).to_u32()
+        let sc: u32 = unpack_sky_light(ao_l_src).to_u32()
+        let c00: FmCornerLight = fm_sample_corner(sec, base_i, -basis.du, -basis.dv, center_occ, bc, sc, 0u8)
+        let c10: FmCornerLight = fm_sample_corner(sec, base_i, basis.du, -basis.dv, center_occ, bc, sc, 0u8)
+        let c01: FmCornerLight = fm_sample_corner(sec, base_i, -basis.du, basis.dv, center_occ, bc, sc, 0u8)
+        let c11: FmCornerLight = fm_sample_corner(sec, base_i, basis.du, basis.dv, center_occ, bc, sc, 0u8)
+
+        let v_ao: [u32; 4] = [1000u32; 4]
+        let v_tie: [u32; 4] = [0u32; 4]
+        let vi: u64 = 0u64
+        while vi < 4u64 {
+            let lit: (u32, u8, u8) = m2_interp_corner(c00, c10, c01, c11, vu[vi], vv[vi])
+            v_ao[vi] = lit.0
+            v_bl[vi] = lit.1
+            v_sl[vi] = lit.2
+            v_col[vi] = fast_modulate_color_abgr8(tint, shade_pm, lit.0)
+            v_tie[vi] = lit.1.to_u32() + lit.2.to_u32()
+            vi += 1u64
+        }
+        let ao_d0: u32 = v_ao[0u64] + v_ao[2u64]
+        let ao_d1: u32 = v_ao[1u64] + v_ao[3u64]
+        flip = if ao_d0 != ao_d1 {
+            ao_d0 < ao_d1
+        } else {
+            v_tie[0u64] + v_tie[2u64] < v_tie[1u64] + v_tie[3u64]
+        }
+    }
+
     let mat: u8 = (pass & FAST_MAT_PASS_MASK)
         | (if is_emissive { FAST_MAT_EMISSIVE } else { 0u8 })
-        | (if (state.flags & MMDL2_STATE_FLUID) != 0u8 { FAST_MAT_FLUID } else { 0u8 })
+        | (if is_fluid { FAST_MAT_FLUID } else { 0u8 })
         | (if tinted { FAST_MAT_TINTED } else { 0u8 })
+        | (if use_ao { FAST_MAT_AO } else { 0u8 })
         | FAST_MAT_POS_BIASED
 
+    let order: [u64; 4] = if flip {
+        [1u64, 2u64, 3u64, 0u64]
+    } else {
+        [0u64, 1u64, 2u64, 3u64]
+    }
     let qbuf: [u8; 80] = [0u8; 80]
     let k: u64 = 0u64
     while k < 4u64 {
-        let mv: Mmdl2Vertex = quad.verts[k]
+        let ci: u64 = order[k]
+        let mv: Mmdl2Vertex = quad.verts[ci]
         let fv: FastTerrainVertex = FastTerrainVertex {
             pos_x: m2_pack_section_pos(lx, mv.x, ox),
             pos_y: m2_pack_section_pos(ly, mv.y, oy),
             pos_z: m2_pack_section_pos(lz, mv.z, oz),
             pad_or_chunk_id: chunk_id,
-            color_abgr8: color,
+            color_abgr8: v_col[ci],
             u: mv.u,
             v: mv.v,
-            light_block: bl,
-            light_sky: sl,
+            light_block: v_bl[ci],
+            light_sky: v_sl[ci],
             material_bits: mat,
             facing: bucket_facing,
         }
