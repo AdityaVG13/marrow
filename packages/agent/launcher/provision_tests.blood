@@ -259,6 +259,19 @@ test "provision_os_version_matcher_and_rules" {
     assert !tp_regex_ok(r"^[^]a]$", "]")
     assert tp_regex_ok(r"^[^]a]$", "b")
 
+    // Shorthand classes outside brackets, and an escaped literal inside them.
+    assert tp_regex_ok(r"^\w+$", "beta_1")
+    assert !tp_regex_ok(r"^\w+$", "beta-1")
+    assert tp_regex_ok(r"^\W$", "-")
+    assert tp_regex_ok(r"^\D+$", "beta")
+    assert !tp_regex_ok(r"^\D+$", "beta1")
+    assert tp_regex_ok(r"^\S\s\S$", "a b")
+    assert !tp_regex_ok(r"^\S\s\S$", "a_b")
+    assert tp_regex_ok(r"^10[\.]0$", "10.0")
+    assert !tp_regex_ok(r"^10[\.]0$", "10x0")
+    assert tp_regex_ok(r"^[+-\.]$", ",")
+    assert tp_regex_err(r"^[a-\d]$", "a") is .Some(.InvalidPattern)
+
     // Full Mojang rules: os.name, os.arch (x86/x64/arm64), os.version, and features.
     let win10: RuleContext = RuleContext.new(.Windows, .X64, "10.0.22631")
     assert (mojang_rule_matches(win10, "windows", "x64", r"^10\.") ?? false)
@@ -315,6 +328,13 @@ test "provision_os_version_matcher_and_rules" {
     let order_rule: str = r#"[{"action":"allow"},{"action":"disallow","os":{"name":"windows","version":"^6\\."}}]"#
     assert tp_rules_ok(order_rule, win10)
     assert !tp_rules_ok(order_rule, win81)
+
+    let many_rules: std.bytes.Bytes = std.bytes.Bytes.new()
+    many_rules.push_str(r#"[{"action":"allow"}"#)
+    for _ in 1u64..256u64 { many_rules.push_str(r#",{"action":"allow"}"#) }
+    assert tp_rules_ok(std.text.from_utf8_lossy(many_rules.view_of()).concat("]"), feat_ctx)
+    many_rules.push_str(r#",{"action":"allow"}]"#)
+    assert tp_rules_err(std.text.from_utf8_lossy(many_rules.view_of()), feat_ctx) is .Some(.InvalidJson)
 
     // Strict rule validation errors.
     assert tp_rules_err(r#"[{"os":{"name":"linux"}}]"#, feat_ctx) is .Some(.MissingField)
@@ -464,6 +484,19 @@ test "provision_version_manifest_and_url_allowlist" {
     assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[]} trailing"#) is .Some(.InvalidJson)
     assert tp_manifest_err("[]") is .Some(.InvalidType)
     assert tp_manifest_err(r#"{"versions":[]}"#) is .Some(.MissingField)
+    assert tp_manifest_err(r#"{"latest":{"release":"","snapshot":"1"},"versions":[]}"#) is .Some(.MissingField)
+    assert tp_manifest_err(r#"{"latest":{"release":"1"},"versions":[]}"#) is .Some(.MissingField)
+    let incomplete_entries: [str; 4] = [
+        r#""type":"release","url":"https://piston-meta.mojang.com/1.json","sha1":"1111111111111111111111111111111111111111""#,
+        r#""id":"1","url":"https://piston-meta.mojang.com/1.json","sha1":"1111111111111111111111111111111111111111""#,
+        r#""id":"1","type":"release","sha1":"1111111111111111111111111111111111111111""#,
+        r#""id":"1","type":"release","url":"https://piston-meta.mojang.com/1.json""#,
+    ]
+    for fields in incomplete_entries {
+        let doc: str = "{\"latest\":{\"release\":\"1\",\"snapshot\":\"1\"},\"versions\":[{${fields}}]}"
+        assert tp_manifest_err(doc) is .Some(.MissingField)
+    }
+    assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[{"id":"1","type":"release","complianceLevel":4294967296}]}"#) is .Some(.InvalidType)
     assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"}}"#) is .Some(.MissingField)
     assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[{"id":"1","type":"weird","url":"https://piston-meta.mojang.com/1.json","sha1":"1111111111111111111111111111111111111111"}]}"#) is .Some(.InvalidType)
     assert tp_manifest_err(r#"{"latest":{"release":"1","snapshot":"1"},"versions":[{"id":"1","type":"release","url":"https://piston-meta.mojang.com/1.json","sha1":"not-sha1"}]}"#) is .Some(.InvalidDigest)
@@ -723,6 +756,8 @@ test "provision_plan_1_7_10_1_21_1_and_26_1_2" {
     tp_check_plan_invariants(p26)
     assert p26.jdk.major_version == 25u32
     assert p26.jdk.target_tag == "linux/aarch64"
+    assert p26.jdk.rel_dir == "jdk/temurin-25-linux-aarch64"
+    assert p26.jdk.api_url == "https://api.adoptium.net/v3/binary/latest/25/ga/linux/aarch64/jdk/hotspot/normal/eclipse"
     assert p26.lwjgl_version == "3.4.1"
     // client + assetIndex + lwjgl + deduped slf4j = 4 (not expanded to 16 override jars).
     assert p26.artifacts.len() == 4u64
@@ -788,6 +823,29 @@ test "provision_maven_traversal_and_rogue_artifact_urls" {
     assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://evil.example/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[]}"#, ctx) is .Some(.DisallowedUrl)
     assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.a:b:1","downloads":{"artifact":{"url":"https://evil.example/b.jar","sha1":"3333333333333333333333333333333333333333","size":1}}}]}"#, ctx) is .Some(.DisallowedUrl)
     assert tp_plan_err(r#"{"id":"26.1.2","mainClass":"Main","downloads":{"client":{"url":"https://piston-data.mojang.com/c.jar","sha1":"1111111111111111111111111111111111111111","size":1}},"assetIndex":{"id":"30","url":"https://piston-meta.mojang.com/a.json","sha1":"2222222222222222222222222222222222222222","size":1},"libraries":[{"name":"org.a:b:1","url":"https://evil.example/maven/"}]}"#, ctx) is .Some(.DisallowedUrl)
+}
+
+priv fn tp_plan_with_library(library: str) -> InstallPlan fails { ProvisionError } {
+    let json: str = "{\"id\":\"26.1.2\",\"mainClass\":\"Main\",\"downloads\":{\"client\":{\"url\":\"https://piston-data.mojang.com/c.jar\",\"sha1\":\"1111111111111111111111111111111111111111\",\"size\":1}},\"assetIndex\":{\"id\":\"30\",\"url\":\"https://piston-meta.mojang.com/a.json\",\"sha1\":\"2222222222222222222222222222222222222222\",\"size\":1},\"libraries\":[${library}]}"
+    plan_standalone_install(json, RuleContext.new(.Linux, .X64, "6.8.0"))?
+}
+
+test "a library without a download url comes from the Mojang repository" {
+    let plan: InstallPlan = tp_plan_with_library(r#"{"name":"org.a:b:1","downloads":{"artifact":{"path":"org/a/b/1/b-1.jar","sha1":"3333333333333333333333333333333333333333","size":7}}}"#)?
+    let .Some(at) = tp_find_artifact(plan.artifacts.view_of(), "mc/libraries/org/a/b/1/b-1.jar") else { assert false; return }
+    assert plan.artifacts[at].url == "https://libraries.minecraft.net/org/a/b/1/b-1.jar"
+    assert plan.artifacts[at].sha1_hex == T_SHA_LIB_A
+    assert plan.artifacts[at].size == 7u64
+}
+
+test "natives for another platform are skipped when only the name or only the path says so" {
+    let by_name: InstallPlan = tp_plan_with_library(r#"{"name":"org.a:b:1:natives-windows","downloads":{"artifact":{"path":"org/a/b.jar"}}}"#)?
+    let by_path: InstallPlan = tp_plan_with_library(r#"{"name":"org.a:b:1","downloads":{"artifact":{"path":"org/a/b-natives-windows.jar"}}}"#)?
+    let matching: InstallPlan = tp_plan_with_library(r#"{"name":"org.a:b:1:natives-linux"}"#)?
+    // The client jar and the asset index are always there.
+    assert by_name.artifacts.len() == 2u64
+    assert by_path.artifacts.len() == 2u64
+    assert matching.artifacts.len() == 3u64
 }
 
 test "provision_diff_missing_artifacts" {
@@ -997,7 +1055,7 @@ test "provision_fuzz_128_malformed_manifests" {
     assert rejected >= 100u64
 }
 
-test "provision_audit_os_versions_nfa_bounds_url_query_and_sha1_eq" {
+test "version patterns stay bounded and hostile ids, urls and digests are refused" {
     // macOS 27.0.1 and Windows 10.0.26200 matching and non-matching rules.
     assert tp_regex_ok(r"^27\.", "27.0.1")
     assert tp_regex_ok(r"^1[4-9]\.|^[2-9]\d\.", "27.0.1")
@@ -1068,4 +1126,6 @@ test "provision_lwjgl_3_3_3_retained_for_1_21_1_below_java_24" {
     assert resolve_lwjgl_version_for_java("1.21.1", "3.3.3", 24u32) == "3.4.1"
     assert resolve_lwjgl_version_for_java("1.21.1", "3.3.3", 25u32) == "3.4.1"
     assert resolve_lwjgl_version_for_java("26.1.2", "3.4.1", 25u32) == "3.4.1"
+    assert is_lwjgl2_version("2.9.4-nightly-20150209")
+    assert !is_lwjgl2_version("2.9.4nightly")
 }
