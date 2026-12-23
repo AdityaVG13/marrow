@@ -1,0 +1,157 @@
+namespace content
+
+// Tests for `packages/game/content/merge.blood`: what a merge costs, what it refuses, and that every
+// definition table survives it.
+
+test "MCNT keep-first merge copies a lone readable blob instead of rebuilding it" {
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    let i: u32 = 0u32
+    while i < 500u32 {
+        b.add_block("marrow", "block_${i}", make_block_def(i))
+        i += 1u32
+    }
+    let blobs: Vec<Vec<u8>> = [rkt_copy("NOT-MCNT"), b.finish()]
+    let bytes_before: u64 = std.perf.heap_bytes()
+    let .Ok(kept) = merge_content_packs_keep_first(blobs.view_of()) else { assert false; return }
+    let spent: u64 = std.perf.heap_bytes() - bytes_before
+    assert std.bytes.eq(kept.view_of(), blobs[1u64].view_of())
+    assert spent < 2u64 * blobs[1u64].len()
+}
+
+// Adds one record to every table, plus an `MSHP` box, `MSH2` shapes and `MBSP` links. Every field and
+// text depends on `ns` or `n`, so a merge that drops, swaps or zeroes any of them changes the output.
+priv fn mrg_add_one_of_each(mut b: ContentPackBuilder, ns: str, n: u32) {
+    let f: f32 = n.to_f32() + 0.5f32
+    let small: u8 = n.to_u8()
+    let mid: u16 = n.to_u16()
+    b.add_state_prop(ns, "mode", "${ns}_off,${ns}_on", StatePropSpec {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+        kind: PROP_ENUM, bit_width: 1u8, value_count: 2u16, min_val: mid.to_i16(), default_val: 1u16,
+    })
+    b.add_block_with_shape(ns, "block", make_block_def(n), BlockShapeBox.new(small, 0u8, 1u8, 15u8, 14u8, 13u8))
+    assert b.set_block_state_props(ns, "block", [id_hash(ns, "mode")])
+    let boxes: [QuarterBox; 2] = [QuarterBox.new(mid.to_i16(), 0i16, 0i16, 64i16, 32i16, 64i16), QuarterBox.full_cube()]
+    assert b.set_block_shape_msh2(ns, "block", mid, boxes)
+    assert b.set_block_shape_msh2_channel(ns, "block", MSH2_STATE_DEFAULT, MSH2_CH_COLLISION, boxes[0u64..1u64])
+    b.add_item(ns, "item", make_item_def(n))
+    b.add_fluid(ns, "fluid", FluidDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: n, density: n.to_i32() + 1i32, viscosity: n + 2u32, temp_mk: n + 3u32, luminosity: small,
+        is_gas: true, flags: n + 4u32, block_id: n + 5u32, bucket_id: n + 6u32, tex_still_id: n + 7u32, tex_flow_id: n + 8u32,
+    })
+    b.add_chemical(ns, "chemical", ChemicalDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: n, kind: small, radioactivity_usv: f, fuel_burn_ticks: n + 1u32,
+        energy_per_mb: n.to_u64() + 2u64, coolant_heat_cap: f + 1.0f32, flags: n + 3u32,
+    })
+    b.add_entity(ns, "entity", EntityDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        width: f, height: f + 1.0f32, eye_height: f + 2.0f32, max_hp: f + 3.0f32, move_speed: f + 4.0f32,
+        attack_dmg: f + 5.0f32, armor: f + 6.0f32, tracking_range: mid, update_interval: small, spawn_group: small,
+        flags: n, model_id: n + 1u32,
+    })
+    b.add_enchantment(ns, "enchantment", EnchantmentDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        min_level: small, max_level: small + 1u8, weight: mid, min_cost_base: mid + 1u16, min_cost_per_lvl: mid + 2u16,
+        max_cost_base: mid + 3u16, max_cost_per_lvl: mid + 4u16, anvil_cost: mid + 5u16, target_mask: mid + 6u16,
+        flags: n, exclusive_group: n + 1u32,
+    })
+    b.add_effect(ns, "effect", EffectDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: n, category: small, is_instant: true, tick_interval: n + 1u32, flags: n + 2u32,
+    })
+    b.add_damage_type(ns, "damage", DamageTypeDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, exhaustion: f, scaling: small, effects: small + 1u8, flags: n,
+    })
+    b.add_sound(ns, "sound", "${ns}.subtitle", SoundDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, subtitle_off: 0u32, subtitle_len: 0u32,
+        volume: f, pitch: f + 1.0f32, range: f + 2.0f32, flags: n,
+    })
+    b.add_particle(ns, "particle", ParticleDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        color_rgba: n, size: f, gravity: f + 1.0f32, lifetime_ticks: mid, tex_id: n + 1u32, flags: n + 2u32,
+    })
+    b.add_biome(ns, "biome", BiomeDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        temperature: f, humidity: f + 1.0f32, continentalness: f + 2.0f32, erosion: f + 3.0f32, depth: f + 4.0f32,
+        weirdness: f + 5.0f32, sky_rgba: n, fog_rgba: n + 1u32, water_rgba: n + 2u32, foliage_rgba: n + 3u32,
+        grass_rgba: n + 4u32, flags: n + 5u32,
+    })
+    b.add_dimension(ns, "dimension", DimensionDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32,
+        min_y: 0i32 - n.to_i32(), height: n, coord_scale: n.to_f64(), fixed_time: n.to_i64(), flags: n + 1u32,
+    })
+    b.add_creative_tab(ns, "tab", "${ns}.tab_title", CreativeTabDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, title_off: 0u32, title_len: 0u32,
+        icon_item_id: n, sort_order: mid, flags: mid + 1u16,
+    })
+    b.add_keybind(ns, "key", "${ns}.category", KeybindDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, category_off: 0u32, category_len: 0u32,
+        default_key: mid, mod_mask: mid + 1u16, context: small,
+    })
+    b.add_advancement(ns, "advancement", "${ns}.adv_title", "${ns}.adv_desc", AdvancementDef {
+        id_hash: 0u64, name_off: 0u32, name_len: 0u32, parent_id: n.to_u64(),
+        title_off: 0u32, title_len: 0u32, desc_off: 0u32, desc_len: 0u32,
+        frame: small, icon_item_id: n, xp_reward: n + 1u32, flags: n + 2u32,
+    })
+}
+
+test "MCNT merge of two packs equals one pack built with the records of both, in every table" {
+    let first: ContentPackBuilder = ContentPackBuilder.new()
+    mrg_add_one_of_each(mut first, "alpha", 3u32)
+    let second: ContentPackBuilder = ContentPackBuilder.new()
+    mrg_add_one_of_each(mut second, "beta", 5u32)
+    let together: ContentPackBuilder = ContentPackBuilder.new()
+    mrg_add_one_of_each(mut together, "alpha", 3u32)
+    mrg_add_one_of_each(mut together, "beta", 5u32)
+    let expected: Vec<u8> = together.finish()
+    let table: u64 = 0u64
+    while table < TABLE_COUNT {
+        assert count_of(expected.view_of(), table) == 2u32
+        table += 1u64
+    }
+    assert block_shape_count(expected.view_of()) == 2u32
+    assert msh2_entry_count(mcnt_msh2_slice(expected.view_of())) == 4u32
+    assert block_state_prop_count(expected.view_of()) == 2u32
+
+    let packs: Vec<Vec<u8>> = [first.finish(), second.finish()]
+    let .Ok(kept) = merge_content_packs_keep_first(packs.view_of()) else { assert false; return }
+    assert std.bytes.eq(kept.view_of(), expected.view_of())
+    let .Ok(strict) = merge_content_packs_strict(packs.view_of()) else { assert false; return }
+    assert std.bytes.eq(strict.view_of(), expected.view_of())
+}
+
+test "MCNT merge refuses records whose text overlaps instead of multiplying it" {
+    let long_ns: std.bytes.Bytes = std.bytes.Bytes.new()
+    while long_ns.len() < 1000u64 {
+        long_ns.push_byte('a')
+    }
+    let long_name: str = make_full_id(std.text.from_utf8_lossy(long_ns.view_of()), "x")
+    let b: ContentPackBuilder = ContentPackBuilder.new()
+    b.add_item(std.text.from_utf8_lossy(long_ns.view_of()), "x", make_item_def(0u32))
+    let i: u32 = 0u32
+    while i < 499u32 {
+        b.add_item("m", "${i}", make_item_def(i))
+        i += 1u32
+    }
+    let raw: Vec<u8> = b.finish()
+    let .Ok(view) = ContentPackView.open(raw.view_of()) else { assert false; return }
+
+    // The long name sorts first in the pool. Point the n-th item at it, minus its first n letters.
+    assert std.bytes.eq(view.read_str(raw.view_of(), 0u32, 1002u32), long_name)
+    i = 0u32
+    while i < 500u32 {
+        let at: u64 = view.tab_off[TBL_ITEM].to_u64() + i.to_u64() * view.tab_stride[TBL_ITEM].to_u64()
+        wire.put_u32_le(mut raw.view_of_mut(), at + 8u64, i)
+        wire.put_u32_le(mut raw.view_of_mut(), at + 12u64, 1002u32 - i)
+        i += 1u32
+    }
+    resign_mcnt(mut raw)
+    assert verify_digest(raw.view_of()) is .Ok { .. }
+
+    let other: ContentPackBuilder = ContentPackBuilder.new()
+    other.add_item("marrow", "gear", make_item_def(1u32))
+    let blobs: Vec<Vec<u8>> = [other.finish(), move raw]
+    let refused: ContentMergeError = ContentMergeError.InvalidInput { slot_idx: 1u32, error: .PoolOutOfBounds }
+    assert merge_content_packs_keep_first(blobs.view_of()) is .Err { error } && error == refused
+}

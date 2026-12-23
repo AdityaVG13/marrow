@@ -4749,9 +4749,8 @@ test "prim_hex_nibble_parity_and_mc_default_font_json" {
     }
 }
 
-test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
+test "content_merge_links_each_block_once_and_rejects_stale_mmap_gen" {
     provide { sys.SysC, RtC } {
-        assert MAX_MERGED_BLOCK_PROP_LINKS == 65_535u64
         let sp: content.StatePropSpec = content.StatePropSpec {
             id_hash: 0u64, name_off: 0u32, name_len: 0u32,
             values_off: 0u32, values_len: 0u32,
@@ -4774,7 +4773,7 @@ test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
         let b1: content.ContentPackBuilder = content.ContentPackBuilder.new()
         b1.add_state_prop("demo", "lit", "false,true", sp)
         b1.add_state_prop("demo", "powered", "false,true", sp)
-        // Duplicate block lamp_a is skipped (does not double-count links); lamp_b adds 2 new distinct links.
+        // Duplicate block lamp_a is skipped; lamp_b adds 2 new distinct links.
         b1.add_block("demo", "lamp_a", test_make_block_def(2.0f32, 0u32))
         assert b1.set_block_state_props("demo", "lamp_a", h0)
         b1.add_block("demo", "lamp_b", test_make_block_def(1.0f32, 0u32))
@@ -4796,13 +4795,14 @@ test "content_merge_rejects_excess_block_prop_links_and_stale_mmap_gen" {
         addrs[1u64] = a1
         lens[1u64] = c1.len()
 
-        // Combined distinct links = 4 (2 on lamp_a + 2 on lamp_b): limit 4 succeeds, limit 3 fails with TOO_LARGE.
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 4u64) > 0i64
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 3u64) == QUERY_STATUS_TOO_LARGE
+        let merged: Vec<u8> = test_read_content_query(addrs, lens)
+        assert content.block_state_prop_count(merged.view_of()) == 2u32
+        assert content.find_block_state_props(merged.view_of(), content.id_hash("demo", "lamp_a")) is .Some(sa) && sa.prop_count == 2u8
+        assert content.find_block_state_props(merged.view_of(), content.id_hash("demo", "lamp_b")) is .Some(sb) && sb.prop_count == 2u8
 
         // Stale non-zero mmap generation fails closed with QUERY_STATUS_UNAVAILABLE instead of raw copy.
         gens[0u64] = 0xDEAD_BEEF_CAFE_0001u64
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 64u64) == QUERY_STATUS_UNAVAILABLE
+        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES) == QUERY_STATUS_UNAVAILABLE
     }
 }
 
@@ -5462,30 +5462,64 @@ test "w5_rt_glue_preload_cap_and_finish_checked_overflow" {
         assert UI_PRELOAD_MAX_ICONS == 2048u32
         assert UI_PRELOAD_MAX_ICONS == ui.UI_PRELOAD_MAX_ICONS
 
-        // 129 * 255 = 32,895 links in pack 0 + 128 * 255 + 1 = 32,641 links in pack 1 = 65,536 (> 65,535).
+        // Pack a holds 129 * 255 = 32,895 links and pack b 128 * 255 = 32,640: exactly 65,535 together.
+        // Pack b_over holds one link more.
         let m0: Vec<u8> = test_glue_build_mbsp_pack("a", 129u32, 0u32)
-        let m1: Vec<u8> = test_glue_build_mbsp_pack("b", 128u32, 1u32)
+        let m1: Vec<u8> = test_glue_build_mbsp_pack("b", 128u32, 0u32)
+        let m1_over: Vec<u8> = test_glue_build_mbsp_pack("b", 128u32, 1u32)
         let cb0: pack.ClotBuilder = pack.ClotBuilder.new()
         cb0.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m0.view_of())
         let c0: Vec<u8> = cb0.finish()
         let cb1: pack.ClotBuilder = pack.ClotBuilder.new()
         cb1.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m1.view_of())
         let c1: Vec<u8> = cb1.finish()
+        let cb1_over: pack.ClotBuilder = pack.ClotBuilder.new()
+        cb1_over.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, m1_over.view_of())
+        let c1_over: Vec<u8> = cb1_over.finish()
 
         let a0: u64 = test_alloc_copy(c0.view_of())
         let a1: u64 = test_alloc_copy(c1.view_of())
+        let a1_over: u64 = test_alloc_copy(c1_over.view_of())
         defer RtC.mrt_free(a0)
         defer RtC.mrt_free(a1)
+        defer RtC.mrt_free(a1_over)
         let addrs: [u64; 16] = [0u64; 16]
         let lens: [u64; 16] = [0u64; 16]
-        let gens: [u64; 16] = [0u64; 16]
         addrs[0u64] = a0
         lens[0u64] = c0.len()
         addrs[1u64] = a1
         lens[1u64] = c1.len()
 
-        // Bypass max_prop_links pre-check to exercise ContentPackBuilder.finish_checked() -> .PropPoolOverflow.
-        assert query_clot_content_defs_with_limits(addrs, lens, gens, 0u64, 0u64, MAX_CONTENT_SECTION_BYTES, 100_000u64) == QUERY_STATUS_TOO_LARGE
+        // Pack a mounted twice still counts once, so the pool is full but not over.
+        addrs[2u64] = a0
+        lens[2u64] = c0.len()
+        assert query_clot_content_defs(addrs, lens, 0u64, 0u64) > 0i64
+
+        addrs[1u64] = a1_over
+        lens[1u64] = c1_over.len()
+        assert query_clot_content_defs(addrs, lens, 0u64, 0u64) == QUERY_STATUS_TOO_LARGE
+
+        // The host only sees "no content" for a negative status, so the runtime has to say why.
+        ensure_slots()
+        let ch: u64 = RtC.mrt_slot_get(SLOT_CORE)
+        let core: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let prev_addrs: [u64; 16] = core.clot_addrs
+        let prev_lens: [u64; 16] = core.clot_lens
+        let prev_gens: [u64; 16] = core.clot_gens
+        core.clot_addrs = addrs
+        core.clot_lens = lens
+        core.clot_gens = [0u64; 16]
+        core.last_error = ""
+        std.hot.box_put<RuntimeCore>(ch, move core)
+        let status: i64 = rt_query(wire.QUERY_CLOT_SECTION, pack.SECT_CONTENT_DEFS, 0u64, 0u64)
+        let after: RuntimeCore = std.hot.box_take<RuntimeCore>(ch)
+        let reported: str = after.last_error.clone()
+        after.clot_addrs = prev_addrs
+        after.clot_lens = prev_lens
+        after.clot_gens = prev_gens
+        std.hot.box_put<RuntimeCore>(ch, move after)
+        assert status == QUERY_STATUS_TOO_LARGE
+        assert reported.contains("65535")
     }
 }
 
@@ -8458,7 +8492,7 @@ test "w9_rt_mcnt_merge_validates_magic_before_budget" {
         // Exact MCNT budget (well below the 4096 B MTAG payload) still merges both valid MCNT packs.
         let exact_budget: u64 = mcnt1.len() + mcnt2.len()
         assert exact_budget < mtag_bytes.len()
-        match clot_slots_merge_content_defs_with_budget(addrs, lens, gens, exact_budget, 64u64) {
+        match clot_slots_merge_content_defs(addrs, lens, gens, exact_budget) {
             .Merged(merged) => {
                 let .Ok { value: view } = content.ContentPackView.open(merged.view_of()) else { assert false; return }
                 assert content.ContentPackView.count(view, content.TBL_BLOCK) == 2u32
@@ -8467,7 +8501,7 @@ test "w9_rt_mcnt_merge_validates_magic_before_budget" {
         }
 
         // Tight budget fitting only mcnt1 stops before merging mcnt2.
-        match clot_slots_merge_content_defs_with_budget(addrs, lens, gens, mcnt1.len(), 64u64) {
+        match clot_slots_merge_content_defs(addrs, lens, gens, mcnt1.len()) {
             .Merged(merged) => {
                 let .Ok { value: view } = content.ContentPackView.open(merged.view_of()) else { assert false; return }
                 assert content.ContentPackView.count(view, content.TBL_BLOCK) == 1u32
