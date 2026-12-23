@@ -5260,6 +5260,110 @@ priv fn rt_gl_aux_render_one_terrain_pass_shaded(
     draws
 }
 
+// Renders Bloodstream's native 2048x2048 orthographic sun/moon shadow depth map directly from
+// VesselTerrainPipeline (`Solid`, `CutoutMipped`, `Cutout`) using `shadow_pass_override = true`
+// and texel-snapped `f64` light-space matrices (`0` allocations, `~12` MDI draws per frame).
+priv fn rt_gl_aux_render_native_shadow_map(
+    mut g: gpu.GpuPipeline,
+    frame_bytes: [u8],
+) -> u32 needs { gl_api.GlDispatch, RtC } {
+    g.native_shadow_valid = false
+    if !g.ready || !gl_api.GlDispatch.ready() || frame_bytes.len() < wire.HF_TERRAIN_ATLAS_TEX + 4u64 {
+        return 0u32
+    }
+    let dim: i32 = wire.get_i32_le(frame_bytes, wire.HF_DIMENSION_ID)
+    if dim != 0i32 {
+        return 0u32
+    }
+    let cam_x: f64 = wire.get_f64_le(frame_bytes, wire.HF_CAM_POS)
+    let cam_y: f64 = wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 8u64)
+    let cam_z: f64 = wire.get_f64_le(frame_bytes, wire.HF_CAM_POS + 16u64)
+    let sr: (f32, f32, f32, f32) = gpu.extract_native_sun_dir_and_rain(frame_bytes)
+    let .Some(mats) = gpu.build_texel_snapped_native_shadow_matrices(
+        cam_x, cam_y, cam_z, sr.0, sr.1, sr.2, sr.3,
+    ) else {
+        return 0u32
+    }
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return 0u32
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    defer std.hot.box_put<RtGlAux>(h, move aux)
+    if aux.terrain_pending_clear || aux.terrain_pipe.is_none() {
+        return 0u32
+    }
+    if !gpu.ensure_native_shadow_target(mut g) {
+        return 0u32
+    }
+
+    let sh_mv: math.M4 = mats.0
+    let sh_proj: math.M4 = mats.1
+    let sh_vp: math.M4 = mats.2
+    let sh_light: [f32; 4] = mats.3
+    let sh_frustum: math.Frustum = math.frustum_from_vp(sh_vp)
+    let atlas_tex_wire: u32 = wire.get_u32_le(frame_bytes, wire.HF_TERRAIN_ATLAS_TEX)
+    let atlas_tex: u32 = if atlas_tex_wire != 0u32 { atlas_tex_wire } else { aux.last_terrain_atlas_tex }
+    let no_fog: gpu.TerrainFogParams = gpu.TerrainFogParams {
+        color_r: 0.0f32,
+        color_g: 0.0f32,
+        color_b: 0.0f32,
+        color_a: 0.0f32,
+        start: 0.0f32,
+        end: 0.0f32,
+        shape: 0i32,
+    }
+
+    let opt: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
+        mut aux.terrain_pipe,
+        .None,
+    )
+    let total_draws: u32 = 0u32
+    if opt is .Some(tp) {
+        if rt_terrain_pipe_has_resident(tp) {
+            gl_api.GlDispatch.save_state()
+            gl_api.GlDispatch.bind_fbo(g.native_shadow_fbo, gpu.NATIVE_SHADOW_MAP_RES, gpu.NATIVE_SHADOW_MAP_RES)
+            gl_api.GlDispatch.set_depth_state(1i32, 1i32)
+            gl_api.GlDispatch.clear_depth(1.0f32)
+
+            tp.shader_pack_override = false
+            tp.shadow_pass_override = true
+            tp.override_preserve_state = true
+            tp.override_use_pack_blend = false
+            tp.override_region_camera_rel_loc = -1i32
+            tp.override_region_origin_loc = -1i32
+
+            let s0: gpu.TerrainPipelineStats = gpu.VesselTerrainPipeline.render_pass_with_textures(
+                mut tp, .Solid, dim, cam_x, cam_y, cam_z, sh_frustum, sh_mv, sh_proj, no_fog, atlas_tex, 0u32,
+            )
+            let s1: gpu.TerrainPipelineStats = gpu.VesselTerrainPipeline.render_pass_with_textures(
+                mut tp, .CutoutMipped, dim, cam_x, cam_y, cam_z, sh_frustum, sh_mv, sh_proj, no_fog, atlas_tex, 0u32,
+            )
+            let s2: gpu.TerrainPipelineStats = gpu.VesselTerrainPipeline.render_pass_with_textures(
+                mut tp, .Cutout, dim, cam_x, cam_y, cam_z, sh_frustum, sh_mv, sh_proj, no_fog, atlas_tex, 0u32,
+            )
+
+            tp.shadow_pass_override = false
+            tp.override_preserve_state = false
+            gl_api.GlDispatch.restore_state()
+
+            total_draws = std.u32.saturating_add(
+                s0.draw_calls,
+                std.u32.saturating_add(s1.draw_calls, s2.draw_calls),
+            )
+        }
+        aux.terrain_pipe = .Some(move tp)
+    }
+    if total_draws > 0u32 {
+        g.native_shadow_mv = sh_mv
+        g.native_shadow_proj = sh_proj
+        g.native_shadow_vp = sh_vp
+        g.native_shadow_light = sh_light
+        g.native_shadow_valid = true
+    }
+    total_draws
+}
+
 priv const RT_KEY_F1: u32 = 290u32
 
 priv fn rt_is_mirrorable_agent_key(code: u32) -> bool {

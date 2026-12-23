@@ -683,6 +683,7 @@ uniform sampler2D uColor;
 uniform sampler2D uDepth;
 uniform sampler2D uSkyLut;
 uniform sampler2D uGiCascade;
+uniform sampler2D uShadowMap;
 uniform vec4 uRadiativeAux;
 
 layout(std140) uniform BloodUbo {
@@ -937,17 +938,18 @@ vec4 samplePhysicalSky(vec3 worldDir, vec3 sunDir, vec3 activeZen, vec3 activeHo
     return vec4(fb, sunT);
 }
 
-// 2D crisp Complementary-Reimagined voxel cell occupancy over 32 m x 32 m sky blocks.
+// 2D crisp Complementary-Reimagined voxel cell occupancy over 24 m x 24 m sky blocks.
 float evalVoxelCloudCell(vec2 cell, float coverage) {
-    float n1 = noise3d(vec3(cell * 0.16, 1.7));
-    float n2 = noise3d(vec3(cell * 0.34 + vec2(11.3, 7.9), 4.3));
-    float m = n1 * 0.70 + n2 * 0.30;
+    float n1 = noise3d(vec3(cell * 0.14, 1.7));
+    float n2 = noise3d(vec3(cell * 0.31 + vec2(11.3, 7.9), 4.3));
+    float n3 = noise3d(vec3(cell * 0.64 + vec2(3.7, 19.1), 8.1));
+    float m = n1 * 0.62 + n2 * 0.28 + n3 * 0.10;
     return step(coverage, m);
 }
 
-// Exact 3D slab-DDA raymarch for stylized blocky Reimagined volumetric clouds (`[280m .. 304m]`).
-// Steps strictly along voxel slab intersections + 20 sub-voxel steps (1.2 m vertical resolution)
-// so blocky 3D cloud roofs, sunlit walls, and cool sky-lit undersides render with zero radial streaks.
+// Amanatides & Woo (1987) exact 2D grid DDA ray-prism traversal for stylized 3D extruded Reimagined
+// block clouds (`[286m .. 306m]`, `24m x 20m x 24m` cells). Steps analytically from exact cell boundary
+// to cell boundary with true `+X/-X/+Z/-Z/-Y/+Y` geometric face normals and zero ray-slicing rings.
 vec4 raymarchVoxelClouds(
     vec3 worldOrigin,
     vec3 worldDir,
@@ -958,68 +960,135 @@ vec4 raymarchVoxelClouds(
     float rain,
     float timeSec
 ) {
-    const float VBOT = 280.0;
-    const float VTOP = 304.0;
-    const float CELL_XZ = 36.0;
-    float camY = clamp(worldOrigin.y, -64.0, 265.0);
-    float dirY = max(worldDir.y, 0.030);
-    float t0 = max((VBOT - camY) / dirY, 0.0);
-    float t1 = (VTOP - camY) / dirY;
-    if (t1 <= t0 + 0.5 || t0 > 3400.0) {
+    const float VBOT = 286.0;
+    const float VTOP = 306.0;
+    const float CELL_XZ = 24.0;
+    float camY = clamp(worldOrigin.y, -64.0, 420.0);
+    if (abs(worldDir.y) < 0.024 && (camY < VBOT || camY > VTOP)) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
-    vec2 wind = vec2(timeSec * 3.2, timeSec * 1.1);
-    float coverage = mix(0.58, 0.40, clamp(cloudDensity * 0.55 + rain * 0.40, 0.0, 1.0));
+    float tEnter = 0.0;
+    float tExit = 0.0;
+    vec3 faceN = vec3(0.0, -1.0, 0.0);
+    if (camY < VBOT) {
+        if (worldDir.y <= 0.024) return vec4(0.0, 0.0, 0.0, 1.0);
+        tEnter = (VBOT - camY) / worldDir.y;
+        tExit = (VTOP - camY) / worldDir.y;
+        faceN = vec3(0.0, -1.0, 0.0);
+    } else if (camY > VTOP) {
+        if (worldDir.y >= -0.024) return vec4(0.0, 0.0, 0.0, 1.0);
+        tEnter = (VTOP - camY) / worldDir.y;
+        tExit = (VBOT - camY) / worldDir.y;
+        faceN = vec3(0.0, 1.0, 0.0);
+    } else {
+        tEnter = 0.0;
+        tExit = (worldDir.y >= 0.0)
+            ? ((VTOP - camY) / max(worldDir.y, 0.024))
+            : ((VBOT - camY) / min(worldDir.y, -0.024));
+        faceN = normalize(-worldDir);
+    }
+    if (tExit <= tEnter + 0.1 || tEnter > 3400.0) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    tExit = min(tExit, tEnter + 920.0);
 
-    const int VSTEPS = 22;
-    float dt = (t1 - t0) / float(VSTEPS);
+    vec2 wind = vec2(timeSec * 2.5, timeSec * 0.85);
+    float coverage = mix(0.58, 0.41, clamp(cloudDensity * 0.55 + rain * 0.40, 0.0, 1.0));
+    vec2 gStart = (worldOrigin.xz + worldDir.xz * tEnter + wind) / CELL_XZ;
+    vec2 gVel = worldDir.xz / CELL_XZ;
+
+    ivec2 cell = ivec2(floor(gStart));
+    int stepX = (gVel.x >= 0.0) ? 1 : -1;
+    int stepZ = (gVel.y >= 0.0) ? 1 : -1;
+    float invVx = (abs(gVel.x) > 1e-5) ? abs(1.0 / gVel.x) : 1e6;
+    float invVz = (abs(gVel.y) > 1e-5) ? abs(1.0 / gVel.y) : 1e6;
+    float nextX = (gVel.x >= 0.0) ? (float(cell.x + 1) - gStart.x) : (gStart.x - float(cell.x));
+    float nextZ = (gVel.y >= 0.0) ? (float(cell.y + 1) - gStart.y) : (gStart.y - float(cell.y));
+    float tMaxX = tEnter + nextX * invVx;
+    float tMaxZ = tEnter + nextZ * invVz;
+
+    vec2 sunStep2 = normalize(sunDir.xz + vec2(1e-4, 0.0));
+    float cosSun = dot(worldDir, sunDir);
+    float silverPhase = henyeyGreenstein(cosSun, 0.72) * 1.35;
+
+    float tCur = tEnter;
     float trans = 1.0;
     vec3 accum = vec3(0.0);
-    for (int i = 0; i < VSTEPS; i++) {
-        float t = t0 + (float(i) + 0.5) * dt;
-        vec3 p = worldOrigin + worldDir * t;
-        vec2 g = (p.xz + wind) / CELL_XZ;
-        vec2 cell = floor(g);
-        if (evalVoxelCloudCell(cell, coverage) > 0.5) {
-            vec2 f = fract(g);
-            float hFrac = clamp((p.y - VBOT) / (VTOP - VBOT), 0.0, 1.0);
-            // Smooth 0.5 m anti-aliased bevel at block edges prevents sub-pixel shimmer at distance.
-            float edgeDist = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
-            float boxFill = smoothstep(0.0, 0.045, edgeDist);
-            if (boxFill > 0.01) {
-                // Estimate local 3D block face normal (top/bottom vs sun-facing vertical wall).
-                vec2 sunStepCell = floor(g + normalize(sunDir.xz + vec2(1e-4, 0.0)) * 0.42);
-                float sunNeighbor = evalVoxelCloudCell(sunStepCell, coverage);
-                float sunLitFace = mix(1.0, 0.42, sunNeighbor) * mix(0.45, 1.0, hFrac);
-                vec3 litCol = ambientSky * mix(0.68, 1.12, hFrac) + sunIrr * (0.48 + 0.62 * sunLitFace);
-                float stepA = clamp(boxFill * 0.52, 0.0, 0.95);
-                accum += trans * litCol * stepA;
-                trans *= (1.0 - stepA);
-                if (trans < 0.015) break;
-            }
+    const int MAX_DDA = 30;
+    for (int stepIdx = 0; stepIdx < MAX_DDA; stepIdx++) {
+        if (tCur >= tExit || trans < 0.012) break;
+        float tNext = min(min(tMaxX, tMaxZ), tExit);
+        float segLen = max(tNext - tCur, 0.0);
+        vec2 c2 = vec2(float(cell.x), float(cell.y));
+        if (segLen > 0.03 && evalVoxelCloudCell(c2, coverage) > 0.5) {
+            float midY = clamp(((camY + worldDir.y * (tCur + 0.5 * segLen)) - VBOT) / (VTOP - VBOT), 0.0, 1.0);
+            vec2 sunCell = floor(c2 + sunStep2 * 0.96 + vec2(0.5));
+            float sunOcc = evalVoxelCloudCell(sunCell, coverage);
+
+            float isSideWall = 1.0 - step(0.5, abs(faceN.y));
+            float nDotS = max(dot(faceN, sunDir), 0.0);
+            float directFace = isSideWall > 0.5
+                ? (0.28 + 0.88 * nDotS * (1.0 - 0.62 * sunOcc))
+                : ((faceN.y > 0.0) ? 1.08 : (0.34 + 0.24 * max(sunDir.y, 0.0) * (1.0 - 0.48 * sunOcc)));
+            vec3 skyBounce = ambientSky * mix(0.64, 1.16, midY) * mix(1.0, 0.86, isSideWall * (1.0 - nDotS));
+            vec3 silver = sunIrr * min(silverPhase, 1.8) * exp(-segLen * 0.14) * 0.35;
+            vec3 prismRad = skyBounce + sunIrr * (directFace * mix(0.74, 1.05, midY)) + silver;
+
+            float stepT = exp(-segLen * 0.24);
+            accum += trans * prismRad * (1.0 - stepT);
+            trans *= stepT;
+        }
+        tCur = tNext;
+        if (tMaxX < tMaxZ) {
+            tMaxX += invVx;
+            cell.x += stepX;
+            faceN = vec3(-float(stepX), 0.0, 0.0);
+        } else {
+            tMaxZ += invVz;
+            cell.y += stepZ;
+            faceN = vec3(0.0, 0.0, -float(stepZ));
         }
     }
-    float distFade = (1.0 - smoothstep(1400.0, 3200.0, t0)) * smoothstep(0.02, 0.14, worldDir.y);
+    float distFade = (1.0 - smoothstep(1400.0, 3200.0, tEnter)) * smoothstep(0.024, 0.13, abs(worldDir.y));
     return vec4(accum * distFade, mix(1.0, trans, distFade));
 }
 
-// 3D volumetric cloud density field at world position `pMeters` inside `[cloudBot, cloudTop]`.
+// Rotational curl-warped 5-octave FBM + 3D Worley cauliflower density field inside `[cloudBot, cloudTop]`.
 float evalNubisCloudDensity(vec3 pMeters, float hFrac, float coverage, float timeSec) {
-    vec3 wind = vec3(timeSec * 8.5, 0.0, timeSec * 3.2);
-    vec3 q = (pMeters + wind) * 0.00105;
-    float basePerlin = fbmClouds(q.xz * 1.15 + vec2(q.y * 0.32));
-    float billow = worley3dBillow(q * 2.35);
-    float base = mix(basePerlin, billow, 0.34);
-    // Cumulus anvil height profile: flat condensation base, tall billowy cauliflower tops.
-    float anvil = smoothstep(0.04, 0.20, hFrac) * (1.0 - smoothstep(0.62, 0.98, hFrac));
+    vec3 wind = vec3(timeSec * 8.2, 0.0, timeSec * 3.1);
+    vec3 q = (pMeters + wind) * 0.00102;
+    // Divergence-free 2D curl-like flow warp produces realistic wind-sheared cumulus wisps.
+    float wX = noise3d(vec3(q.xz * 1.45 + vec2(5.2, 1.3), 2.1)) - 0.5;
+    float wZ = noise3d(vec3(q.xz * 1.45 + vec2(9.7, 6.4), 5.8)) - 0.5;
+    vec2 warpedXz = q.xz + vec2(-wZ, wX) * (0.24 + 0.18 * hFrac);
+
+    float basePerlin = fbmClouds(warpedXz * 1.18 + vec2(q.y * 0.34));
+    float ridge = 1.0 - abs(noise3d(vec3(warpedXz * 2.40, q.y * 1.8)) * 2.0 - 1.0);
+    float billow = worley3dBillow(vec3(warpedXz, q.y) * 2.35);
+    float base = basePerlin * 0.58 + billow * 0.28 + ridge * 0.14;
+
+    // Cumulus anvil height profile: crisp flat condensation base, towering cauliflower tops.
+    float anvil = smoothstep(0.03, 0.18, hFrac) * (1.0 - smoothstep(0.60, 0.98, hFrac));
     float shaped = clamp((base * anvil - coverage) / max(1.0 - coverage, 0.16), 0.0, 1.0);
     if (shaped <= 0.001) return 0.0;
-    float detail = worley3dBillow((pMeters + wind * 1.30) * 0.0036);
-    float erode = mix(detail, 1.0 - detail, hFrac) * 0.22;
-    return clamp(shaped - erode * (1.0 - shaped * 0.75), 0.0, 1.0);
+
+    float detail1 = worley3dBillow((pMeters + wind * 1.28) * 0.0035);
+    float detail2 = noise3d((pMeters + wind * 1.55) * 0.0085);
+    float detail = detail1 * 0.72 + detail2 * 0.28;
+    float erode = mix(detail, 1.0 - detail, hFrac) * 0.25;
+    return clamp(shaped - erode * (1.0 - shaped * 0.78), 0.0, 1.0);
 }
 
-// Raymarches the Schneider Nubis 3D cumulus cloud shell `[420m .. 700m]` (or voxel Reimagined slab).
+// Positive ray-sphere exit distance from `(0, rObs, 0)` to radius `rShell` along unit `dir`.
+float intersectCloudShellKm(float rObsKm, vec3 dir, float rShellKm) {
+    float b = rObsKm * dir.y;
+    float c = rObsKm * rObsKm - rShellKm * rShellKm;
+    float disc = b * b - c;
+    if (disc < 0.0) return -1.0;
+    return -b + sqrt(disc);
+}
+
+// Raymarches the curved planetary Schneider Nubis 3D cumulus shell `[420m .. 740m]` (or 3D DDA voxel slab).
 vec4 raymarchNubisClouds(
     vec3 worldOrigin,
     vec3 worldDir,
@@ -1032,64 +1101,70 @@ vec4 raymarchNubisClouds(
     float timeSec,
     float jitter
 ) {
-    if (worldDir.y <= 0.020 || cloudDensity <= 0.01) {
+    if (worldDir.y <= 0.015 || cloudDensity <= 0.01) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
     if (cloudStyle > 0.5 && cloudStyle < 1.5) {
         return raymarchVoxelClouds(worldOrigin, worldDir, sunDir, sunIrr, ambientSky, cloudDensity, rain, timeSec);
     }
+    const float R_PLANET_M = 6360000.0;
     const float CLOUD_BOT = 420.0;
-    const float CLOUD_TOP = 700.0;
-    float camY = clamp(worldOrigin.y, -64.0, 380.0);
-    float dirY = max(worldDir.y, 0.030);
-    float t0 = max((CLOUD_BOT - camY) / dirY, 0.0);
-    float t1 = (CLOUD_TOP - camY) / dirY;
-    t1 = min(t1, t0 + 2600.0);
-    if (t1 <= t0 + 1.0 || t0 > 5400.0) {
+    const float CLOUD_TOP = 740.0;
+    float camH = clamp(worldOrigin.y, 0.0, 380.0);
+    float rObsKm = (R_PLANET_M + camH) * 0.001;
+    float t0Km = intersectCloudShellKm(rObsKm, worldDir, (R_PLANET_M + CLOUD_BOT) * 0.001);
+    float t1Km = intersectCloudShellKm(rObsKm, worldDir, (R_PLANET_M + CLOUD_TOP) * 0.001);
+    if (t0Km < 0.0 || t1Km <= t0Km) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    float t0 = max(t0Km * 1000.0, 0.0);
+    float t1 = min(t1Km * 1000.0, t0 + 2800.0);
+    if (t1 <= t0 + 1.0 || t0 > 6200.0) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
 
-    // Balanced cumulus threshold leaves ~55% open vivid blue sky in clear weather, closing under rain.
     float coverage = mix(0.54, 0.34, clamp(cloudDensity * 0.50 + rain * 0.55, 0.0, 1.0));
-    float sigmaExt = mix(0.014, 0.026, clamp(cloudDensity * 0.5 + rain * 0.4, 0.0, 1.0));
+    float sigmaExt = mix(0.015, 0.028, clamp(cloudDensity * 0.5 + rain * 0.4, 0.0, 1.0));
     float cosSun = dot(worldDir, sunDir);
 
-    const int STEPS = 16;
+    const int STEPS = 18;
     float dt = (t1 - t0) / float(STEPS);
     float t = t0 + dt * jitter;
     float trans = 1.0;
     vec3 accum = vec3(0.0);
 
     for (int i = 0; i < STEPS; i++) {
-        if (trans < 0.015) break;
+        if (trans < 0.012) break;
         vec3 p = worldOrigin + worldDir * t;
-        float hFrac = clamp((p.y - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
+        // Curved planetary altitude drop `-(x^2 + z^2) / (2 * R_PLANET_M)` bends horizon clouds naturally.
+        float horiz2 = dot(worldDir.xz * t, worldDir.xz * t);
+        float shellAlt = (camH + worldDir.y * t) + horiz2 / (2.0 * R_PLANET_M);
+        float hFrac = clamp((shellAlt - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
         float dens = evalNubisCloudDensity(p, hFrac, coverage, timeSec);
         if (dens > 0.002) {
-            vec3 sp1 = p + sunDir * 42.0;
-            vec3 sp2 = p + sunDir * 125.0;
-            float hf1 = clamp((sp1.y - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
-            float hf2 = clamp((sp2.y - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
-            float dSun = evalNubisCloudDensity(sp1, hf1, coverage, timeSec) * 42.0
-                       + evalNubisCloudDensity(sp2, hf2, coverage, timeSec) * 88.0;
-            float tauSun = dSun * sigmaExt * 0.55;
+            vec3 sp1 = p + sunDir * 38.0;
+            vec3 sp2 = p + sunDir * 118.0;
+            float hf1 = clamp(hFrac + (sunDir.y * 38.0) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
+            float hf2 = clamp(hFrac + (sunDir.y * 118.0) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
+            float dSun = evalNubisCloudDensity(sp1, hf1, coverage, timeSec) * 38.0
+                       + evalNubisCloudDensity(sp2, hf2, coverage, timeSec) * 84.0;
+            float tauSun = dSun * sigmaExt * 0.54;
 
-            // Schneider Beer-Powder + Wrenninge 3-octave multiple scattering (droplet albedo ~0.995).
-            float powder = 1.0 - 0.42 * exp(-dens * sigmaExt * dt * 2.8);
+            // Schneider Beer-Powder + Wrenninge 4-octave multiple scattering (droplet albedo ~0.996).
+            float powder = 1.0 - 0.45 * exp(-dens * sigmaExt * dt * 2.9);
             vec3 sunScat = vec3(0.0);
             float a = 1.0;
             float b = 1.0;
             float c = 1.0;
-            for (int o = 0; o < 3; o++) {
-                float ph = mix(henyeyGreenstein(cosSun, 0.76 * c), henyeyGreenstein(cosSun, -0.30 * c), 0.32);
-                sunScat += sunIrr * (a * ph * exp(-tauSun * b) * (0.65 + 0.35 * powder));
+            for (int o = 0; o < 4; o++) {
+                float ph = mix(henyeyGreenstein(cosSun, 0.80 * c), henyeyGreenstein(cosSun, -0.32 * c), 0.30);
+                sunScat += sunIrr * (a * ph * exp(-tauSun * b) * (0.62 + 0.38 * powder));
                 a *= 0.62;
-                b *= 0.45;
+                b *= 0.43;
                 c *= 0.72;
             }
-            // High-albedo cloud interior bounce keeps sunlit cumulus tops radiant white.
-            vec3 amb = ambientSky * mix(0.52, 1.28, hFrac) + sunIrr * (0.28 * exp(-tauSun * 0.35) * mix(0.45, 1.0, hFrac));
-            vec3 S = (sunScat * 8.4 + amb) * dens * sigmaExt;
+            vec3 amb = ambientSky * mix(0.50, 1.30, hFrac) + sunIrr * (0.28 * exp(-tauSun * 0.34) * mix(0.45, 1.0, hFrac));
+            vec3 S = (sunScat * 8.6 + amb) * dens * sigmaExt;
 
             float stepExt = dens * sigmaExt * dt;
             float stepT = exp(-stepExt);
@@ -1099,7 +1174,7 @@ vec4 raymarchNubisClouds(
         t += dt;
     }
 
-    float horizonFade = smoothstep(0.020, 0.14, worldDir.y) * (1.0 - smoothstep(2600.0, 5200.0, t0));
+    float horizonFade = smoothstep(0.015, 0.12, worldDir.y) * (1.0 - smoothstep(2800.0, 5800.0, t0));
     trans = mix(1.0, trans, horizonFade);
     accum *= horizonFade;
     return vec4(accum, trans);
@@ -1267,16 +1342,26 @@ vec4 traceScreenSpaceReflection(
     return vec4(0.0);
 }
 
-// 3-wave Gerstner micro-normal perturbation for open water surfaces.
-vec3 waterWaveNormalWorld(vec3 worldPos, float timeSec) {
-    vec2 p = worldPos.xz;
-    float w1 = sin(dot(p, vec2(0.85, 0.42)) * 1.35 + timeSec * 2.10);
-    float w2 = sin(dot(p, vec2(-0.52, 0.91)) * 2.45 + timeSec * 2.85);
-    float w3 = sin(dot(p, vec2(0.31, -0.96)) * 4.30 + timeSec * 3.60);
-    vec2 grad = vec2(0.85, 0.42) * (cos(dot(p, vec2(0.85, 0.42)) * 1.35 + timeSec * 2.10) * 0.022)
-              + vec2(-0.52, 0.91) * (cos(dot(p, vec2(-0.52, 0.91)) * 2.45 + timeSec * 2.85) * 0.015)
-              + vec2(0.31, -0.96) * (cos(dot(p, vec2(0.31, -0.96)) * 4.30 + timeSec * 3.60) * 0.009)
-              + vec2(w1 + w2 + w3) * 0.0005;
+// Nyquist-band-limited 6-octave Golden-Angle (`137.5077 deg`) water wave normal matching `proof_nyquist_water_normal`.
+// Attenuates sub-pixel octaves by `1 / (1 + (footprint * freq * 2.15)^2)` so distant water becomes a clean mirror.
+vec3 waterWaveNormalWorld(vec3 worldPos, float timeSec, float distM, float pixelAngleRad) {
+    float footprint = max(distM, 0.05) * max(pixelAngleRad, 1e-5);
+    vec2 dir = vec2(0.8660254, 0.5000000);
+    const mat2 goldenRot = mat2(-0.7373688, 0.6754903, -0.6754903, -0.7373688);
+    float freq = 0.68;
+    float amp = 0.026;
+    float speed = 1.65;
+    vec2 grad = vec2(0.0);
+    for (int o = 0; o < 6; o++) {
+        float nyq = footprint * freq * 2.15;
+        float weight = 1.0 / (1.0 + nyq * nyq);
+        float phase = dot(worldPos.xz, dir) * freq + timeSec * speed + float(o) * 1.71;
+        grad += dir * (cos(phase) * amp * weight);
+        dir = goldenRot * dir;
+        freq *= 1.73;
+        amp *= 0.66;
+        speed *= 1.24;
+    }
     return normalize(vec3(-grad.x, 1.0, -grad.y));
 }
 
@@ -1285,6 +1370,101 @@ float dGgx(float nDotH, float alpha) {
     float a2 = alpha * alpha;
     float d = nDotH * nDotH * (a2 - 1.0) + 1.0;
     return a2 / max(PI * d * d, 1e-5);
+}
+
+// Recovers isotropic diffuse sRGB block albedo from vanilla Minecraft's baked cardinal vertex shade
+// (`1.00` top, `0.80` north/south, `0.60` east/west, `0.50` bottom) using reconstructed `worldNormal`.
+vec3 unbakeVanillaShade(vec3 rawSrgb, vec3 worldNormal, float weight) {
+    float yWeight = (worldNormal.y >= 0.0) ? 1.00 : 0.50;
+    float vShade = clamp(
+        worldNormal.x * worldNormal.x * 0.60
+      + worldNormal.y * worldNormal.y * yWeight
+      + worldNormal.z * worldNormal.z * 0.80,
+        0.54,
+        1.0
+    );
+    return clamp(rawSrgb / mix(1.0, vShade, clamp(weight, 0.0, 0.90)), vec3(0.0), vec3(1.0));
+}
+
+// Fernando (2005) Percentage-Closer Soft Shadows (5-tap blocker search + 12-tap Golden-Angle Vogel disk)
+// over Bloodstream's texel-snapped `2048x2048` Vessel MDI orthographic shadow depth map (`uShadowMap`).
+float sampleNativeShadowPcss(
+    vec3 worldRel,
+    vec3 worldNormal,
+    vec4 shadowLight,
+    float linDepth,
+    float jitter
+) {
+    if (shadowLight.w <= 0.005 || linDepth >= 78.0) {
+        return 1.0;
+    }
+    vec3 casterDir = normalize(shadowLight.xyz);
+    float nDotC = clamp(dot(worldNormal, casterDir), 0.0, 1.0);
+    if (nDotC <= 0.015) {
+        float fadeOut = (1.0 - smoothstep(64.0, 78.0, linDepth)) * shadowLight.w;
+        return 1.0 - fadeOut;
+    }
+
+    // Holbert (2011) normal-offset receiver bias eliminates slope acne without detaching contact bases.
+    vec3 biasedRel = worldRel + worldNormal * (0.055 + 0.095 * (1.0 - nDotC)) + casterDir * 0.035;
+    vec4 sc = shadowMatrix * vec4(biasedRel, 1.0);
+    float boxXY = max(abs(sc.x), abs(sc.y));
+    float boxZ = abs(sc.z);
+    if (boxXY >= 0.985 || boxZ >= 0.988) {
+        return 1.0;
+    }
+
+    vec3 suvZ = sc.xyz * 0.5 + 0.5;
+    const float TEXEL = 1.0 / 2048.0;
+    float depthBias = 0.00042 + 0.00082 * (1.0 - nDotC);
+    float recvZ = suvZ.z - depthBias;
+
+    float rotAng = jitter * (2.0 * PI);
+    float cRot = cos(rotAng);
+    float sRot = sin(rotAng);
+    mat2 rotM = mat2(cRot, sRot, -sRot, cRot);
+
+    // Stage A: 5-tap cache-local blocker search (center + 4 rotated cardinal-diagonal probes).
+    float blockerSum = 0.0;
+    float blockerCnt = 0.0;
+    float dCenter = textureLod(uShadowMap, suvZ.xy, 0.0).r;
+    if (recvZ > dCenter) {
+        blockerSum += (recvZ - dCenter);
+        blockerCnt += 1.0;
+    }
+    vec2 bDirs[4];
+    bDirs[0] = vec2( 0.85,  0.52);
+    bDirs[1] = vec2(-0.52,  0.85);
+    bDirs[2] = vec2(-0.85, -0.52);
+    bDirs[3] = vec2( 0.52, -0.85);
+    for (int bi = 0; bi < 4; bi++) {
+        vec2 bUv = clamp(suvZ.xy + (rotM * bDirs[bi]) * (3.4 * TEXEL), vec2(TEXEL), vec2(1.0 - TEXEL));
+        float sd = textureLod(uShadowMap, bUv, 0.0).r;
+        if (recvZ > sd) {
+            blockerSum += (recvZ - sd);
+            blockerCnt += 1.0;
+        }
+    }
+
+    float pcssVis = 1.0;
+    if (blockerCnt > 0.5) {
+        float avgDz = blockerSum / blockerCnt;
+        float penumbra = clamp(1.15 + avgDz * 384.0 * 0.16, 1.15, 4.80) * TEXEL;
+        float litSum = 0.0;
+        for (int vi = 0; vi < 12; vi++) {
+            float r = sqrt((float(vi) + 0.5) * (1.0 / 12.0)) * penumbra;
+            float th = float(vi) * 2.39996323 + rotAng;
+            vec2 vUv2 = clamp(suvZ.xy + vec2(cos(th), sin(th)) * r, vec2(TEXEL), vec2(1.0 - TEXEL));
+            float sd = textureLod(uShadowMap, vUv2, 0.0).r;
+            litSum += (recvZ <= sd) ? 1.0 : 0.0;
+        }
+        pcssVis = litSum * (1.0 / 12.0);
+    }
+
+    float fadeXY = 1.0 - smoothstep(0.82, 0.985, boxXY);
+    float fadeZ = 1.0 - smoothstep(0.88, 0.988, boxZ);
+    float fadeDist = 1.0 - smoothstep(64.0, 78.0, linDepth);
+    return mix(1.0, pcssVis, shadowLight.w * fadeXY * fadeZ * fadeDist);
 }
 
 void main() {
@@ -1482,23 +1662,10 @@ void main() {
         if (dot(N, V) < 0.0) N = -N;
 
         vec3 worldNormal = hasValidCamera ? normalize((gbufferModelViewInverse * vec4(N, 0.0)).xyz) : N;
-        vec3 worldPos = hasValidCamera ? (cameraPos.xyz + (gbufferModelViewInverse * vec4(P, 1.0)).xyz) : vec3(0.0);
+        vec3 worldRel = hasValidCamera ? (gbufferModelViewInverse * vec4(P, 1.0)).xyz : vec3(0.0);
+        vec3 worldPos = cameraPos.xyz + worldRel;
 
-        // 1. Bilateral VBSSGI + Radiance-Cascade upsample and Jimenez multi-bounce AO.
-        vec4 giAo = sampleBilateralGiAo(uv, P, N, linDepth, texel, nearP, farP, aspect, validPersp, frameIdx);
-        float rawAo = mix(1.0, giAo.a, clamp(aoStrength, 0.0, 2.0) * 0.88);
-        vec3 mbAo = gtaoMultiBounce(clamp(rawAo, 0.02, 1.0), clamp(lin, vec3(0.04), vec3(0.95)));
-
-        // 2. Screen-space raymarched sun contact shadows.
-        float contactShadow = 1.0;
-        if (isOverworld && hasValidCamera && sunElev > -0.04 && rain < 0.92 && linDepth < 128.0) {
-            vec3 sunView = normalize((gbufferModelView * vec4(sunDir, 0.0)).xyz);
-            float cs = traceContactShadow(P, N, sunView, nearP, farP, validPersp, jitter);
-            float csFade = (1.0 - smoothstep(72.0, 124.0, linDepth)) * clamp(contactShadowStrength * (0.55 + shadowBoost * 0.45), 0.0, 1.0);
-            contactShadow = mix(1.0, cs, csFade * (1.0 - rain * 0.85));
-        }
-
-        // 3. True chroma-gated emissive extraction (torches, lava, glowstone, lanterns; never snow/sand).
+        // 1. True chroma-gated emissive & open-water classification before vanilla shade un-baking.
         float mx = max(raw.r, max(raw.g, raw.b));
         float mn = min(raw.r, min(raw.g, raw.b));
         float chroma = mx - mn;
@@ -1506,28 +1673,61 @@ void main() {
         float coolEmit = smoothstep(0.76, 0.98, max(raw.g, raw.b)) * smoothstep(0.18, 0.46, chroma);
         float emitterMask = max(warmEmit, coolEmit);
 
+        float blueDom = raw.b - max(raw.r, raw.g * 0.82);
+        bool isWaterSurface = isOverworld && eyeWater < 0.5 && hasValidCamera
+            && worldNormal.y > 0.84 && blueDom > 0.025 && raw.b > 0.10 && raw.r < 0.58;
+
+        // Recover isotropic diffuse block albedo on vertical East/West/North/South walls.
+        float unbakeW = (hasValidCamera && isOverworld && !isWaterSurface)
+            ? (0.80 * (1.0 - emitterMask) * mix(0.35, 1.0, dayFactor))
+            : 0.0;
+        vec3 albedoLin = srgbToLinear(unbakeVanillaShade(raw, worldNormal, unbakeW));
+
+        // 2. Bilateral VBSSGI + Radiance-Cascade upsample and Jimenez multi-bounce AO.
+        vec4 giAo = sampleBilateralGiAo(uv, P, N, linDepth, texel, nearP, farP, aspect, validPersp, frameIdx);
+        float rawAo = mix(1.0, giAo.a, clamp(aoStrength, 0.0, 2.0) * 0.88);
+        vec3 mbAo = gtaoMultiBounce(clamp(rawAo, 0.02, 1.0), clamp(albedoLin, vec3(0.04), vec3(0.95)));
+
+        // 3. Fused 2048x2048 Vessel MDI Vogel-PCSS shadow map (`[0..78m]`) + screen-space contact shadow (`[0..16m]`).
+        float contactShadow = 1.0;
+        if (isOverworld && hasValidCamera && sunElev > -0.04 && rain < 0.92 && linDepth < 128.0) {
+            vec3 sunView = normalize((gbufferModelView * vec4(sunDir, 0.0)).xyz);
+            float cs = traceContactShadow(P, N, sunView, nearP, farP, validPersp, jitter);
+            float csFade = (1.0 - smoothstep(72.0, 124.0, linDepth)) * clamp(contactShadowStrength * (0.55 + shadowBoost * 0.45), 0.0, 1.0);
+            contactShadow = mix(1.0, cs, csFade * (1.0 - rain * 0.85));
+        }
+        float shadowMapVis = (isOverworld && hasValidCamera)
+            ? sampleNativeShadowPcss(worldRel, worldNormal, extra[6], linDepth, jitter)
+            : 1.0;
+        float sunShadowVis = (sunElev >= -0.01) ? min(shadowMapVis, contactShadow) : contactShadow;
+        float moonShadowVis = (sunElev < -0.04) ? shadowMapVis : 1.0;
+
         // 4. Physically coupled direct sun + Hillaire sky hemisphere + 1-bounce VBSSGI colour bleed.
-        float nDotSun = hasValidCamera ? max(dot(worldNormal, sunDir), 0.0) : smoothstep(0.12, 0.65, luma(lin));
+        float nDotSun = hasValidCamera ? max(dot(worldNormal, sunDir), 0.0) : smoothstep(0.12, 0.65, luma(albedoLin));
+        float nDotMoon = hasValidCamera ? max(dot(worldNormal, -sunDir), 0.0) : 0.0;
         float hemiUp = hasValidCamera ? clamp(worldNormal.y * 0.5 + 0.5, 0.0, 1.0) : 0.75;
         vec3 skyHemi = mix(horSample * 0.55, zenSample, hemiUp);
         float skyNormLum = max(luma(zenSample) + luma(sunDirectIrr) * 0.5, 0.18);
         vec3 skyTintMod = clamp(skyHemi / skyNormLum, vec3(0.45), vec3(1.35));
 
-        float directTerm = nDotSun * contactShadow * sunVis;
-        vec3 ambientTerm = mix(vec3(0.76, 0.84, 1.0), skyTintMod, 0.55 * dayFactor) * mbAo;
-        vec3 sunKeyTerm = sunDirectIrr * directTerm * (0.28 + 0.22 * clamp(shadowBoost, 0.0, 1.5));
-        // Darken contact-shadowed regions physically while preserving sky hemisphere + GI fill.
-        float shadowShade = mix(1.0 - 0.34 * clamp(shadowBoost, 0.2, 1.4) * sunVis * max(nDotSun, 0.25), 1.0, contactShadow);
-        vec3 lit = lin * (ambientTerm * shadowShade + sunKeyTerm);
-        lit += lin * giAo.rgb * (0.62 * giStrength);
+        float directTerm = nDotSun * sunShadowVis * sunVis;
+        vec3 ambientTerm = mix(vec3(0.74, 0.83, 1.0), skyTintMod, 0.58 * dayFactor) * mbAo;
+        vec3 sunKeyTerm = sunDirectIrr * directTerm * (0.34 + 0.26 * clamp(shadowBoost, 0.0, 1.5));
+        vec3 moonKeyTerm = vec3(0.035, 0.055, 0.095) * (nDotMoon * moonShadowVis * nightFactor * (1.0 - rain * 0.85));
+        float shadowShade = mix(
+            1.0 - 0.44 * clamp(shadowBoost, 0.25, 1.4) * sunVis * max(nDotSun, 0.30),
+            1.0,
+            sunShadowVis
+        ) * mix(0.82, 1.0, moonShadowVis);
+
+        vec3 lit = albedoLin * (ambientTerm * shadowShade + sunKeyTerm + moonKeyTerm);
+        lit += albedoLin * giAo.rgb * (0.64 * giStrength);
         lit += lin * emitterMask * mix(2.4, 1.35, dayFactor);
 
-        // 5. McGuire-Mara screen-space raytraced water reflections + Schlick Fresnel + GGX solar glint.
-        float blueDom = raw.b - max(raw.r, raw.g * 0.82);
-        bool isWaterSurface = isOverworld && eyeWater < 0.5 && hasValidCamera
-            && worldNormal.y > 0.84 && blueDom > 0.025 && raw.b > 0.10 && raw.r < 0.58;
+        // 5. McGuire-Mara screen-space raytraced water reflections + Nyquist 6-octave waves + Beer-Lambert body.
         if (isWaterSurface && linDepth < 220.0) {
-            vec3 waveN = waterWaveNormalWorld(worldPos, timeSec);
+            float pixelAng = 1.4 / max(res.y * max(abs(gbufferProjection[1][1]), 0.5), 360.0);
+            vec3 waveN = waterWaveNormalWorld(worldPos, timeSec, linDepth, pixelAng);
             vec3 worldV = normalize((gbufferModelViewInverse * vec4(V, 0.0)).xyz);
             float nDotV = clamp(dot(waveN, worldV), 0.001, 1.0);
             float fresnel = 0.02 + 0.98 * pow(1.0 - nDotV, 5.0);
@@ -1552,13 +1752,17 @@ void main() {
             }
             vec3 reflRad = mix(envSky, ssr.rgb, clamp(ssr.a * ssrStrength, 0.0, 0.92));
 
-            // GGX solar specular highlight on rippled water.
+            // Beer-Lambert optical absorption along refracted water path + shadow-gated GGX solar glint.
+            float refrPath = 1.35 / max(nDotV, 0.22);
+            vec3 beerTrans = exp(-vec3(0.36, 0.092, 0.048) * refrPath);
+            vec3 waterScatter = waterTint * (zenSample * 0.38 + sunDirectIrr * (0.14 * sunShadowVis));
+            vec3 waterBody = lit * beerTrans + waterScatter * (vec3(1.0) - beerTrans);
+
             vec3 H = normalize(worldV + sunDir);
             float nDotH = max(dot(waveN, H), 0.0);
-            float spec = dGgx(nDotH, 0.065) * fresnel * max(dot(waveN, sunDir), 0.0) * contactShadow;
-            vec3 waterBody = lit * mix(vec3(0.75, 0.92, 1.02), waterTint * 1.15, 0.42);
-            lit = mix(waterBody, reflRad, clamp(fresnel * (0.78 + 0.22 * ssrStrength), 0.02, 0.92))
-                + sunDirectIrr * min(spec * 0.14, 10.0);
+            float spec = dGgx(nDotH, 0.058) * fresnel * max(dot(waveN, sunDir), 0.0) * sunShadowVis;
+            lit = mix(waterBody, reflRad, clamp(fresnel * (0.80 + 0.20 * ssrStrength), 0.02, 0.93))
+                + sunDirectIrr * min(spec * 0.16, 10.0);
         }
 
         // 6. Hillaire distance-integrated Aerial Perspective & underwater Beer-Lambert absorption.

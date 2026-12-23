@@ -1747,7 +1747,7 @@ public final class MinecraftAdapter21
         ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
         boolean isShadow = inShadowPass || (gb != null && gb.isInShadowPass());
         boolean gbEnabled = gb != null && gb.isEnabled();
-        boolean shaderActive = gbEnabled || runtime.isShaderPackActive();
+        boolean shaderActive = gbEnabled || runtime.isExternalZipShaderActive();
         boolean shadedMdi = shaderActive && gbEnabled && VesselConfigBridge.isShadedMdiEnabled();
         if (isShadow && !shadedMdi) {
             return false;

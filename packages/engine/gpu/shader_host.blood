@@ -654,6 +654,28 @@ priv fn mc_sun_angle_rad(time01: f32) -> f32 {
     ((d * 2.0f32 + e) / 3.0f32) * math.TAU
 }
 
+/// Extracts normalized Overworld sun direction `(sx, sy, sz)` and clamped `rain` `[0, 1]` from `frame_bytes`,
+/// matching `pack_ubo` and `FSH_COMPOSITE` bit-for-bit so native shadow maps align with direct lighting.
+@budget(max_heap_allocs: 0)
+pub fn extract_native_sun_dir_and_rain(frame_bytes: [u8]) -> (f32, f32, f32, f32) {
+    let flen: u64 = frame_bytes.len()
+    let world_ticks: i64 = if flen >= wire.HF_WORLD_TIME_TICKS + 8u64 { wire.get_i64_le(frame_bytes, wire.HF_WORLD_TIME_TICKS) } else { 6000i64 }
+    let day_rem: i64 = ((world_ticks % 24000i64) + 24000i64) % 24000i64
+    let time01: f32 = day_rem.to_f32() / 24000.0f32
+    let rain: f32 = if flen >= wire.HF_RAIN_STRENGTH + 4u64 { math.clamp01(wire.get_f32_le(frame_bytes, wire.HF_RAIN_STRENGTH)) } else { 0.0f32 }
+    let sun_angle: f32 = if flen >= wire.HF_SUN_ANGLE_RAD + 4u64 {
+        let a: f32 = wire.get_f32_le(frame_bytes, wire.HF_SUN_ANGLE_RAD)
+        if std.f32.is_finite(a) && std.f32.abs(a) > 1.0e-5f32 { a } else { mc_sun_angle_rad(time01) }
+    } else {
+        mc_sun_angle_rad(time01)
+    }
+    let sx_raw: f32 = -std.f32.sin(sun_angle)
+    let sy_raw: f32 = std.f32.cos(sun_angle)
+    let slen: f32 = std.f32.sqrt(sx_raw * sx_raw + sy_raw * sy_raw)
+    let inv_slen: f32 = if slen > 1.0e-5f32 { 1.0f32 / slen } else { 1.0f32 }
+    (sx_raw * inv_slen, sy_raw * inv_slen, 0.0f32, rain)
+}
+
 /// Populates `st.ubo_buf` (`1,792` bytes, `std140` `BloodUbo`) at exact `wire.UBO_*`
 /// offsets from `frame_bytes` (`HostFrame`) and the active `PackParams` multiplied by
 /// user knob overrides. Performs zero heap allocations.
@@ -952,6 +974,7 @@ pub fn pack_ubo(mut st: ShaderHostState, frame_bytes: [u8]) {
         0.0f32
     }
     put_vec4(mut st.ubo_buf, wire.UBO_EXTRA + 5u64 * 16u64, gi_str, ssr_str, csh_str, cld_sty)
+    put_vec4(mut st.ubo_buf, wire.UBO_EXTRA + 6u64 * 16u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
 
     if has_mv && has_proj && st.active_pack != 0u32 {
         let cur_mv: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
@@ -2066,6 +2089,19 @@ priv fn upload_capture_ubo(
     st.active_pack = capture_pack
     st.trans_progress = 1.0f32
     pack_ubo(mut st, frame_bytes)
+    if g.native_shadow_valid && g.native_shadow_tex != 0u32 {
+        math.m4_write_le(g.native_shadow_mv, mut st.ubo_buf, wire.UBO_SHADOW_MV)
+        math.m4_write_le(g.native_shadow_proj, mut st.ubo_buf, wire.UBO_SHADOW_PROJ)
+        math.m4_write_le(g.native_shadow_vp, mut st.ubo_buf, wire.UBO_SHADOW_MATRIX)
+        put_vec4(
+            mut st.ubo_buf,
+            wire.UBO_EXTRA + 6u64 * 16u64,
+            g.native_shadow_light[0u64],
+            g.native_shadow_light[1u64],
+            g.native_shadow_light[2u64],
+            g.native_shadow_light[3u64],
+        )
+    }
     upload_blood_ubo(mut g, st.ubo_buf, BLOOD_UBO_SLOT)
     st.active_pack = saved_active
     st.trans_progress = saved_prog
@@ -2705,6 +2741,19 @@ pub fn sh_world_post_run_tier_a(
     }
 
     pack_ubo(mut st, frame_bytes)
+    if g.native_shadow_valid && g.native_shadow_tex != 0u32 {
+        math.m4_write_le(g.native_shadow_mv, mut st.ubo_buf, wire.UBO_SHADOW_MV)
+        math.m4_write_le(g.native_shadow_proj, mut st.ubo_buf, wire.UBO_SHADOW_PROJ)
+        math.m4_write_le(g.native_shadow_vp, mut st.ubo_buf, wire.UBO_SHADOW_MATRIX)
+        put_vec4(
+            mut st.ubo_buf,
+            wire.UBO_EXTRA + 6u64 * 16u64,
+            g.native_shadow_light[0u64],
+            g.native_shadow_light[1u64],
+            g.native_shadow_light[2u64],
+            g.native_shadow_light[3u64],
+        )
+    }
     upload_blood_ubo(mut g, st.ubo_buf, BLOOD_UBO_SLOT)
     let elapsed: u64 = run_tier_a_radiative(
         mut g,
@@ -2720,6 +2769,7 @@ pub fn sh_world_post_run_tier_a(
         st.prog_trans,
         math.clamp01(st.trans_progress),
     )
+    g.native_shadow_valid = false
     let ran_transition: bool = st.prog_trans != 0u32 && math.clamp01(st.trans_progress) < 0.999f32
     if ran_transition && g.ready && g.width > 0i32 && g.height > 0i32 && g.hdr_fbo != 0u32 && g.trans_prev_fbo != 0u32 && (!uses_wrap || g.wrap_fbo != 0u32) {
         st.has_valid_trans_prev = true

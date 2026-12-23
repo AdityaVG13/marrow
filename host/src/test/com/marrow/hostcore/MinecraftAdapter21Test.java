@@ -7901,12 +7901,17 @@ public final class MinecraftAdapter21Test {
             check(!ad.onTerrainDraw(null, new Object(), 0, 0, 0, null, null, HostAbi.MC_1_21_1), "V4 21 unknown skips");
             checkEq(beforeSkip, drawCalls.get(), "V4 21 skipped layers make 0 HOOK_TERRAIN_DRAW calls");
 
-            // Phase 1 shaderpack bypass.
+            // Built-in Tier-A preset (1..999) keeps Vessel MDI active; unready external .zip (>= 1000) bypasses.
             hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1);
             nextDrawMask.set(HostAbi.TERRAIN_PASS_BIT_SOLID);
+            check(ad.onTerrainDraw(null, V4Rt21.SOLID, 0, 0, 0, null, null, HostAbi.MC_1_21_1),
+                "V4 21 keeps Vessel MDI active on built-in native preset 1");
+            int afterNative = drawCalls.get();
+            checkEq(beforeSkip + 1, afterNative, "V4 21 built-in native preset dispatches HOOK_TERRAIN_DRAW");
+            hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
             check(!ad.onTerrainDraw(null, V4Rt21.SOLID, 0, 0, 0, null, null, HostAbi.MC_1_21_1),
-                "V4 21 bypasses MDI when shader pack is active");
-            checkEq(beforeSkip, drawCalls.get(), "V4 21 shader bypass makes 0 HOOK_TERRAIN_DRAW calls");
+                "V4 21 bypasses unshaded MDI when unready external .zip pack (>= 1000) is active");
+            checkEq(afterNative, drawCalls.get(), "V4 21 unready .zip shader bypass makes 0 HOOK_TERRAIN_DRAW calls");
             hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 0);
 
             // Stale marrowScreenOpen cleared by genuine vanilla screen + right-click never vetoed in 3D play.

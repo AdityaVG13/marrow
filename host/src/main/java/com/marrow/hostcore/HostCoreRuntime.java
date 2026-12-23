@@ -6548,6 +6548,25 @@ public final class HostCoreRuntime {
         return hf != null && hf.address() != 0L && hf.getInt(HostAbi.HF_ACTIVE_PACK_IDX) != 0;
     }
 
+    /**
+     * Returns {@code true} only when an external OptiFine/Iris {@code .zip} shader pack
+     * ({@code HF_ACTIVE_PACK_IDX >= 1000} or active G-buffer bridge) is active. Built-in native
+     * Tier-A Bloodstream presets ({@code 1..999}) return {@code false} so Vessel's unshaded MDI
+     * terrain pipeline renders world terrain and feeds the native shadow map at full speed.
+     */
+    public boolean isExternalZipShaderActive() {
+        if (shutdownDone) {
+            return false;
+        }
+        if (gbufferBridge.isEnabled()) {
+            return true;
+        }
+        OffHeapRegion hf = this.hostFrame;
+        return hf != null
+            && hf.address() != 0L
+            && Integer.compareUnsigned(hf.getInt(HostAbi.HF_ACTIVE_PACK_IDX), 1000) >= 0;
+    }
+
     /** Returns the lazily created {@link NativeShaderBridge}, or {@code null} after {@link #shutdown()}. */
     public NativeShaderBridge nativeShaderBridge() {
         if (shutdownDone) {

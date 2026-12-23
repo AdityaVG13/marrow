@@ -3078,8 +3078,8 @@ public final class MinecraftAdapter26
             runtime.syncShaderUniforms();
         }
         maybeRunShadowPass(sections, sampler);
-        // Phase 1 shaderpack bypass: keep active shader packs on vanilla geometry pipeline.
-        if (gbEnabled || runtime.isShaderPackActive()) {
+        // External .zip shaderpack bypass when G-buffer MDI is not handling geometry; native Tier-A (1..999) uses Vessel MDI.
+        if (gbEnabled || runtime.isExternalZipShaderActive()) {
             return false;
         }
         if (!runtime.isVesselTerrainDrawActive()) {

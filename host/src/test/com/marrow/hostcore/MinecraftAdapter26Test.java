@@ -6761,9 +6761,15 @@ public final class MinecraftAdapter26Test {
             checkEq((long) beforeSkip, drawCalls.get(), "V4 26 skipped groups make 0 dispatches");
 
             hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 2);
+            nextDrawMask.set(HostAbi.TERRAIN_PASS_BIT_SOLID);
+            check(MinecraftAdapter26.onTerrainDraw(null, V4LayerGroup26.OPAQUE, null),
+                "V4 26 keeps Vessel MDI active on built-in native preset 2");
+            int afterNative26 = drawCalls.get();
+            checkEq((long) (beforeSkip + 1), afterNative26, "V4 26 built-in native preset dispatches HOOK_TERRAIN_DRAW");
+            hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 1000);
             check(!MinecraftAdapter26.onTerrainDraw(null, V4LayerGroup26.OPAQUE, null),
-                "V4 26 bypasses MDI when shader pack is active");
-            checkEq((long) beforeSkip, drawCalls.get(), "V4 26 shader bypass makes 0 dispatches");
+                "V4 26 bypasses MDI when external .zip pack (>= 1000) is active");
+            checkEq((long) afterNative26, drawCalls.get(), "V4 26 external .zip shader bypass makes 0 dispatches");
             hf.putInt(HostAbi.HF_ACTIVE_PACK_IDX, 0);
 
             // Stale marrowScreenOpen cleared on vanilla screen + 3D gameplay right-click allowed.
