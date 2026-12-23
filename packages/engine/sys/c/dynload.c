@@ -1,6 +1,8 @@
 /* 256-slot hot-reload dynamic library table with isolated per-run shadow copies.
- * HARD RULE (BLD-001): Never unload Windows Blood cdylibs (FlsAlloc TLS teardown crash).
- * POSIX platforms unload retired handles via dlclose once all active calls drain. */
+ * HARD RULE (BLD-001): never unload a Blood cdylib. Its runtime registers a thread-exit
+ * destructor (FlsAlloc, pthread_key_create) and never unregisters it, so after FreeLibrary or
+ * dlclose the next exit of a thread that ran the module jumps into unmapped code. The OS handle
+ * is dropped once the symbols are resolved, so a retired module has nothing to unload. */
 
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
@@ -21,7 +23,6 @@ typedef HMODULE msys_lib_t;
 typedef HANDLE msys_lock_t;
 #define MSYS_INVALID_LOCK INVALID_HANDLE_VALUE
 #define MSYS_LIB_EXT "dll"
-#define MSYS_DYN_RETIRED_CAP 1024u
 #else
 #include <dirent.h>
 #include <dlfcn.h>
@@ -66,10 +67,6 @@ typedef int32_t (*bmod_last_trap_fn)(void);
 typedef const char *(*bmod_last_trap_msg_fn)(void);
 
 #ifdef _WIN32
-_Static_assert(
-    MSYS_DYN_RETIRED_CAP > 0u && (MSYS_DYN_RETIRED_CAP & (MSYS_DYN_RETIRED_CAP - 1u)) == 0u,
-    "MSYS_DYN_RETIRED_CAP must be a non-zero power of two"
-);
 _Static_assert(sizeof(FARPROC) == sizeof(bmod_entry_fn), "function pointer size mismatch");
 #else
 _Static_assert(sizeof(void *) == sizeof(bmod_entry_fn), "function pointer size mismatch");
@@ -81,7 +78,6 @@ typedef struct MsysDynModule {
     uint64_t shadow_gen;
     int retired;
     int init_failed;
-    msys_lib_t handle;
     bmod_entry_fn entry;
     bmod_thread_enter_fn thread_enter;
     bmod_thread_leave_fn thread_leave;
@@ -117,8 +113,6 @@ typedef struct MsysDynRunDir {
 static SRWLOCK g_dyn_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE g_dyn_cv = CONDITION_VARIABLE_INIT;
 static SRWLOCK g_rundir_lock = SRWLOCK_INIT;
-static msys_lib_t g_retired[MSYS_DYN_RETIRED_CAP];
-static uint32_t g_retired_head = 0u;
 #else
 static pthread_mutex_t g_dyn_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_dyn_cv = PTHREAD_COND_INITIALIZER;
@@ -254,30 +248,6 @@ static int msys_slice_to_path(char *dst, size_t cap, const uint8_t *src, size_t 
     }
     dst[len] = '\0';
     return 1;
-}
-
-#ifdef _WIN32
-static void msys_park_handle_locked(msys_lib_t h) {
-    if (!h) return;
-    /* Keep the ring cursor strictly inside [0, MSYS_DYN_RETIRED_CAP) without
-     * relying on uint32_t wrap divisibility. BLD-001 forbids unloading Windows
-     * Blood cdylibs, so retired handles stay parked in the OS loader table. */
-    uint32_t idx = g_retired_head;
-    if (idx >= MSYS_DYN_RETIRED_CAP) idx = 0u;
-    g_retired[idx] = h;
-    g_retired_head = (idx + 1u) % MSYS_DYN_RETIRED_CAP;
-}
-#endif
-
-static void msys_release_handle(msys_lib_t h) {
-    if (!h) return;
-#ifdef _WIN32
-    msys_dyn_lock();
-    msys_park_handle_locked(h);
-    msys_dyn_unlock();
-#else
-    (void)dlclose(h);
-#endif
 }
 
 static size_t msys_trim_trailing_sep(char *path) {
@@ -775,12 +745,11 @@ static int64_t msys_dyn_invoke_entry(
     return res;
 }
 
-static void msys_dyn_finalize_module(MsysDynModule *mod) {
+static void msys_dyn_finalize_module(MsysDynModule *mod, uint8_t *trap_out, size_t trap_len) {
     if (!mod) return;
     if (mod->entry && !mod->init_failed) {
-        (void)msys_dyn_invoke_entry(mod, BMOD_OP_SHUTDOWN, 0u, 0u, NULL, 0u, NULL);
+        (void)msys_dyn_invoke_entry(mod, BMOD_OP_SHUTDOWN, 0u, 0u, trap_out, trap_len, NULL);
     }
-    msys_release_handle(mod->handle);
 #ifndef _WIN32
     if (mod->shadow_path[0] != '\0') {
         (void)unlink(mod->shadow_path);
@@ -795,7 +764,7 @@ static void msys_dyn_finalize_module(MsysDynModule *mod) {
  * calls to drain; any caller currently inside a module frame (including cross-
  * slot callbacks and lifecycle hooks) defers finalization to the last ref to
  * avoid AB-BA cross-slot retirement deadlocks. Always releases g_dyn_lock. */
-static void msys_dyn_drain_and_finalize_locked(MsysDynModule *old) {
+static void msys_dyn_drain_and_finalize_locked(MsysDynModule *old, uint8_t *trap_out, size_t trap_len) {
     if (g_tls_frames == NULL) {
         while (old->refcount > 1u) {
             msys_dyn_cv_wait();
@@ -805,7 +774,7 @@ static void msys_dyn_drain_and_finalize_locked(MsysDynModule *old) {
     int do_finalize = (old->refcount == 0u);
     msys_dyn_unlock();
     if (do_finalize) {
-        msys_dyn_finalize_module(old);
+        msys_dyn_finalize_module(old, trap_out, trap_len);
     }
 }
 
@@ -885,7 +854,11 @@ void msys_dyn_sweep_stale(const uint8_t *shadow_dir, size_t dir_len) {
 #endif
 }
 
-void msys_dyn_retire_slot(uint32_t slot) {
+/* Shuts the module in slot down and empties slot. trap_out receives the trap of
+ * BMOD_OP_SHUTDOWN, unless another call still runs the module: then the last one
+ * to leave shuts it down, and nobody is left to tell. */
+void msys_dyn_retire_slot_ex(uint32_t slot, uint8_t *trap_out, size_t trap_len) {
+    if (trap_out && trap_len > 0u) trap_out[0] = 0u;
     if (slot >= MSYS_DYN_MAX_SLOTS) return;
     msys_dyn_lock();
     MsysDynModule *old = g_slots[slot].mod;
@@ -895,7 +868,11 @@ void msys_dyn_retire_slot(uint32_t slot) {
     }
     g_slots[slot].mod = NULL;
     old->retired = 1;
-    msys_dyn_drain_and_finalize_locked(old);
+    msys_dyn_drain_and_finalize_locked(old, trap_out, trap_len);
+}
+
+void msys_dyn_retire_slot(uint32_t slot) {
+    msys_dyn_retire_slot_ex(slot, NULL, 0u);
 }
 
 /* Stages a dynamic library into an isolated per-run shadow directory with
@@ -1055,7 +1032,6 @@ int32_t msys_dyn_load_slot_ex(
 
     MsysDynModule ns;
     memset(&ns, 0, sizeof(ns));
-    ns.handle = handle;
     ns.shadow_gen = chosen_shadow;
     DYN_SYM(entry, "bmod_entry");
     DYN_SYM(thread_enter, "bmod_thread_enter");
@@ -1071,7 +1047,6 @@ int32_t msys_dyn_load_slot_ex(
         msys_dyn_lock();
         g_slots[slot].loading--;
         msys_dyn_unlock();
-        msys_release_handle(handle);
 #ifndef _WIN32
         (void)unlink(dst);
 #endif
@@ -1083,7 +1058,6 @@ int32_t msys_dyn_load_slot_ex(
         msys_dyn_lock();
         g_slots[slot].loading--;
         msys_dyn_unlock();
-        msys_release_handle(handle);
 #ifndef _WIN32
         (void)unlink(dst);
 #endif
@@ -1105,7 +1079,7 @@ int32_t msys_dyn_load_slot_ex(
             msys_dyn_lock();
             g_slots[slot].loading--;
             msys_dyn_unlock();
-            msys_dyn_finalize_module(mod);
+            msys_dyn_finalize_module(mod, NULL, 0u);
             return -6;
         }
     }
@@ -1121,7 +1095,7 @@ int32_t msys_dyn_load_slot_ex(
             msys_dyn_lock();
             g_slots[slot].loading--;
             msys_dyn_unlock();
-            msys_dyn_finalize_module(mod);
+            msys_dyn_finalize_module(mod, NULL, 0u);
             return -7;
         }
     }
@@ -1138,7 +1112,7 @@ int32_t msys_dyn_load_slot_ex(
         }
         g_slots[slot].mod = NULL;
         old->retired = 1;
-        msys_dyn_drain_and_finalize_locked(old);
+        msys_dyn_drain_and_finalize_locked(old, NULL, 0u);
     }
 }
 
@@ -1193,7 +1167,7 @@ int64_t msys_dyn_call(
     msys_dyn_unlock();
 
     if (do_finalize) {
-        msys_dyn_finalize_module(mod);
+        msys_dyn_finalize_module(mod, NULL, 0u);
     }
     return res;
 }

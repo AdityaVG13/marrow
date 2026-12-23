@@ -410,7 +410,7 @@ marrow dev coords --game-dir ./run`,
           },
           {
             title: "Restart the mod",
-            text: "Then the old build shuts down and the new one starts for real, in the order you get when you quit the game and start it again. If the new one fails only now, the reply is `409` too, but it says `the mod is stopped`. Known problem on Linux and macOS: Marrow unloads the library of the old build, and a thread that ran it crashes the game when it ends. For a mod with server hooks that is when you leave the world, right after Minecraft saved it.",
+            text: "Then the old build shuts down and the new one starts for real, in the order you get when you quit the game and start it again. If the new one fails only now, the reply is `409` too, but it says `the mod is stopped`. The library of the old build stays in memory until the game exits, because unloading it would crash threads that ran it.",
           },
         ],
       },
@@ -494,7 +494,7 @@ pub fn on_state_load(raw: [u8]) needs { marrow.Core } {
         type: "callout",
         tone: "warn",
         title: "What a failed reload cannot undo",
-        text: "`on_state_save` runs in the build that keeps running, so it should only read. `on_shutdown` runs after it: do not give the player items back there that you also put in the saved state. A build that passes the rehearsal and then traps in the real `on_init` or `on_state_load` is quarantined, because the old build has already stopped. The mod is then stopped and its ports are gone. Saved blobs stay, and the state from `on_state_save` goes to the next build that starts, so save a fixed build to start the mod again. A trap in `on_shutdown` does not stop the reload and is not logged, and what the old build saves there may be missing.",
+        text: "`on_state_save` runs in the build that keeps running, so it should only read. `on_shutdown` runs after it: do not give the player items back there that you also put in the saved state. A build that passes the rehearsal and then traps in the real `on_init` or `on_state_load` is quarantined, because the old build has already stopped. The mod is then stopped and its ports are gone. Saved blobs stay, and the state from `on_state_save` goes to the next build that starts, so save a fixed build to start the mod again. A trap in `on_shutdown` does not stop the reload: `GET /logs` gets a warning, and what the old build saves there may be missing.",
       },
       { type: "h2", id: "quarantine", text: "5. The 3-in-60 trap firewall" },
       {
