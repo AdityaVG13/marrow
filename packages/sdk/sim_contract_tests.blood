@@ -1,0 +1,397 @@
+namespace marrow
+
+// Behaviour a mod may rely on in `SimHostV2` because the runtime service
+// (`packages/runtime/loader.blood`, `svc_dispatch_*`) does the same in the game.
+
+priv fn at_pointer(s: std.sync.Shared<std.sync.Mutex<SimState>>, x: f32, y: f32) {
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.pointer_x = x
+        st.pointer_y = y
+    })
+}
+
+priv fn dropped_count(s: std.sync.Shared<std.sync.Mutex<SimState>>) -> u64 {
+    std.sync.Shared.with_mutex<SimState, u64>(s, |mut st: SimState| -> u64 { st.dropped_items.len() })
+}
+
+test "a mod sees its own screen as open until it closes it" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let _ = sim_add_player(s, 1u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 })
+    provide { SimHostV2(s) } {
+        assert !WorldWrite.open_screen(9u32, 14u16, 0i32, 1i32, 64i32, 2i32)
+        assert !Core.gui_screen_open()
+        assert WorldWrite.open_screen(1u32, 14u16, 0i32, 1i32, 64i32, 2i32)
+        assert Core.gui_screen_open()
+        assert Core.gui_screen_id() == 14u32
+        assert WorldWrite.close_screen()
+        assert !Core.gui_screen_open()
+        assert Core.gui_screen_id() == 0u32
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { st.gui_screen_id = 14u32 })
+    provide { SimHostV2(s) } {
+        assert Core.gui_screen_open()
+    }
+}
+
+test "dropping nothing, too much or nowhere spawns no item" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 5u32, 0u32)
+    let here: Vec3d = Vec3d { x: 0.5f64, y: 64.0f64, z: 0.5f64 }
+    let nowhere: Vec3d = Vec3d { x: 0.5f64, y: std.f64.NAN, z: 0.5f64 }
+    let most: i64 = std.i32.MAX.to_i64()
+    provide { SimHostV2(s) } {
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, 0i64)))
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, -1i64)))
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, most + 1i64)))
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(resource.key_empty(), 1i64)))
+        assert ai.EntityId.is_null(WorldWrite.drop_item(0i32, nowhere, resource.stack_new(iron, 1i64)))
+    }
+    assert dropped_count(s) == 0u64
+    provide { SimHostV2(s) } {
+        assert !ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, 1i64)))
+        assert !ai.EntityId.is_null(WorldWrite.drop_item(0i32, here, resource.stack_new(iron, most)))
+    }
+    assert dropped_count(s) == 2u64
+}
+
+test "a read-only field keeps its text and never submits" {
+    let s = sim_new()
+    defer sim_close(move s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        st.input_values.insert("note", "typed")
+        let _: bool = st.submitted_inputs.insert("note")
+    })
+    let r: Rect = rect(0.0f32, 0.0f32, 80.0f32, 12.0f32)
+    provide { SimHostV2(s) } {
+        let shown: InputResult = UiV2.text_edit("note", "kept", "", 32u32, r, EDIT_FLAG_READ_ONLY)
+        assert shown.value == "kept" && !shown.changed && !shown.submitted
+    }
+}
+
+test "a text field cuts at its byte limit without splitting a character" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let r: Rect = rect(0.0f32, 0.0f32, 80.0f32, 12.0f32)
+    provide { SimHostV2(s) } {
+        // The snowman is three bytes, so it only fits from a limit of four.
+        assert UiV2.text_edit("name", "a\u{2603}", "", 4u32, r, 0u8).value == "a\u{2603}"
+        assert UiV2.text_edit("name", "a\u{2603}", "", 3u32, r, 0u8).value == "a"
+        assert UiV2.text_edit("name", "a\u{2603}", "", 2u32, r, 0u8).value == "a"
+    }
+}
+
+test "submitting a field lasts one frame" {
+    let s = sim_new()
+    defer sim_close(move s)
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| {
+        let _: bool = st.submitted_inputs.insert("name")
+    })
+    sim_advance_frame(s)
+    provide { SimHostV2(s) } {
+        assert !UiV2.text_edit("name", "x", "", 8u32, rect(0.0f32, 0.0f32, 80.0f32, 12.0f32), 0u8).submitted
+    }
+}
+
+test "slot clicks follow the vanilla gestures" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let r: Rect = rect(0.0f32, 0.0f32, 18.0f32, 18.0f32)
+    sim_click(s, "slot")
+    provide { SimHostV2(s) } {
+        assert UiV2.slot("slot", item_view_empty(), r) == SlotAction.PickupAll
+        assert UiV2.slot("slot", item_view_empty(), r) == SlotAction.None
+    }
+    std.sync.Shared.with_mutex<SimState, ()>(s, |mut st: SimState| { let _: bool = st.right_clicks.insert("slot") })
+    provide { SimHostV2(s) } {
+        assert UiV2.slot("slot", item_view_empty(), r) == SlotAction.PickupHalf
+    }
+    sim_set_key(s, KEY_LEFT_SHIFT, true)
+    sim_click(s, "slot")
+    provide { SimHostV2(s) } {
+        assert UiV2.slot("slot", item_view_empty(), r) == SlotAction.QuickMove
+    }
+}
+
+test "a stepped slider lands on the nearest step inside its range" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let r: Rect = rect(0.0f32, 0.0f32, 100.0f32, 10.0f32)
+    provide { SimHostV2(s) } {
+        assert UiV2.drag_axis("vol", "Volume", 0.37f32, 0.0f32, 1.0f32, 0.25f32, false, r).0 == 0.25f32
+        assert UiV2.drag_axis("vol", "Volume", 0.38f32, 0.0f32, 1.0f32, 0.25f32, false, r).0 == 0.5f32
+        assert UiV2.drag_axis("vol", "Volume", 9.0f32, 0.0f32, 1.0f32, 0.25f32, false, r).0 == 1.0f32
+        assert UiV2.drag_axis("vol", "Volume", std.f32.NAN, 0.0f32, 1.0f32, 0.25f32, false, r).0 == 0.0f32
+        // A range given backwards means the same range.
+        assert UiV2.drag_axis("vol", "Volume", 0.38f32, 1.0f32, 0.0f32, 0.25f32, false, r).0 == 0.5f32
+    }
+}
+
+test "a popover cannot pop the clip of the panel below it" {
+    let s = sim_new()
+    defer sim_close(move s)
+    at_pointer(s, 50.0f32, 50.0f32)
+    let whole: Rect = rect(0.0f32, 0.0f32, 100.0f32, 100.0f32)
+    provide { SimHostV2(s) } {
+        UiV2.push_clip(rect(0.0f32, 0.0f32, 10.0f32, 10.0f32))
+        assert !UiV2.hit_test(whole)
+        UiV2.push_layer(UiLayer.Popover)
+        assert UiV2.hit_test(whole)
+        UiV2.pop_clip()
+        UiV2.pop_layer()
+        assert !UiV2.hit_test(whole)
+        UiV2.pop_clip()
+        assert UiV2.hit_test(whole)
+    }
+}
+
+test "a tooltip stays on screen and clear of the pointer in every corner" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let corners: [(f32, f32); 4] = [(20.0f32, 10.0f32), (1900.0f32, 10.0f32), (20.0f32, 1070.0f32), (1900.0f32, 1070.0f32)]
+    for (x, y) in corners {
+        at_pointer(s, x, y)
+        provide { SimHostV2(s) } {
+            let t: Rect = UiV2.begin_tooltip("tip", 60.0f32, 24.0f32)
+            UiV2.pop_layer()
+            assert t.w == 60.0f32 && t.h == 24.0f32
+            assert t.x >= 4.0f32 && t.x + t.w <= 1916.0f32
+            assert t.y >= 4.0f32 && t.y + t.h <= 1076.0f32
+            assert x < t.x || x > t.x + t.w
+            assert y < t.y || y > t.y + t.h
+        }
+    }
+}
+
+test "fill_box includes both corners in any order" {
+    let s = sim_new()
+    defer sim_close(move s)
+    provide { SimHostV2(s) } {
+        WorldWrite.fill_box(0i32, 3i32, 70i32, -1i32, 1i32, 68i32, -4i32, 7u32)
+        assert WorldRead.get_block(0i32, 1i32, 68i32, -4i32) == 7u32
+        assert WorldRead.get_block(0i32, 3i32, 70i32, -1i32) == 7u32
+        assert WorldRead.get_block(0i32, 1i32, 70i32, -1i32) == 7u32
+        assert WorldRead.get_block(0i32, 0i32, 69i32, -2i32) == 0u32
+        assert WorldRead.get_block(0i32, 4i32, 69i32, -2i32) == 0u32
+        assert WorldRead.get_block(0i32, 2i32, 67i32, -2i32) == 0u32
+        assert WorldRead.get_block(0i32, 2i32, 71i32, -2i32) == 0u32
+        assert WorldRead.get_block(0i32, 2i32, 69i32, -5i32) == 0u32
+        assert WorldRead.get_block(0i32, 2i32, 69i32, 0i32) == 0u32
+    }
+}
+
+test "a raycast reports the near face and the distance from all six sides" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let rays: [(Vec3d, Vec3d, u8); 6] = [
+        (Vec3d { x: 0.5f64, y: 60.75f64, z: 0.5f64 }, Vec3d { x: 0.0f64, y: 1.0f64, z: 0.0f64 }, mesh.FACE_DOWN),
+        (Vec3d { x: 0.5f64, y: 68.25f64, z: 0.5f64 }, Vec3d { x: 0.0f64, y: -1.0f64, z: 0.0f64 }, mesh.FACE_UP),
+        (Vec3d { x: 0.5f64, y: 64.5f64, z: -3.25f64 }, Vec3d { x: 0.0f64, y: 0.0f64, z: 1.0f64 }, mesh.FACE_NORTH),
+        (Vec3d { x: 0.5f64, y: 64.5f64, z: 4.25f64 }, Vec3d { x: 0.0f64, y: 0.0f64, z: -1.0f64 }, mesh.FACE_SOUTH),
+        (Vec3d { x: -3.25f64, y: 64.5f64, z: 0.5f64 }, Vec3d { x: 1.0f64, y: 0.0f64, z: 0.0f64 }, mesh.FACE_WEST),
+        (Vec3d { x: 4.25f64, y: 64.5f64, z: 0.5f64 }, Vec3d { x: -1.0f64, y: 0.0f64, z: 0.0f64 }, mesh.FACE_EAST),
+    ]
+    provide { SimHostV2(s) } {
+        WorldWrite.set_block(0i32, 0i32, 64i32, 0i32, 12u32)
+        for (from, toward, face) in rays {
+            let .Some(hit) = WorldRead.raycast(0i32, from, toward, 3.25f32) else {
+                std.test.fail_msg("no hit on face ${face}")
+                continue
+            }
+            std.test.assert_eq("face hit", hit.face, face)
+            std.test.assert_eq("distance to face ${face}", hit.dist, 3.25f32)
+            assert hit.x == 0i32 && hit.y == 64i32 && hit.z == 0i32 && hit.block_id == 12u32
+            assert WorldRead.raycast(0i32, from, toward, 3.0f32).is_none()
+        }
+    }
+}
+
+test "damage to a mob that is gone is cancelled" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let mob: ai.EntityId = provide { SimHostV2(s) } {
+        let spawned: ai.EntityId = WorldWrite.spawn_entity(9u32, 0i32, Vec3d { x: 0.0f64, y: 64.0f64, z: 0.0f64 }, 0.3f32, 1.8f32, 5.0f32)
+        assert !WorldWrite.apply_damage(spawned, 1u64, 2.0f32, ai.ENTITY_NULL).cancelled
+        spawned
+    }
+    provide { SimHost(s) } { assert World.entity_despawn(mob) }
+    provide { SimHostV2(s) } {
+        let late: DamageEvent = WorldWrite.apply_damage(mob, 1u64, 2.0f32, ai.ENTITY_NULL)
+        assert late.cancelled && late.final_damage == 0.0f32
+    }
+}
+
+test "simulating a storage transfer moves nothing and foreign kinds are refused" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 5u32, 0u32)
+    let water: resource.ResourceKey = resource.key_new(resource.ResourceKind.Fluid, 5u32, 0u32)
+    sim_add_storage_port(s, 0i32, 2i32, 64i32, 0i32, 0x3Fu8, resource.kind_mask_bit(resource.ResourceKind.Item), 1u64, 64i64)
+    provide { SimHostV2(s) } {
+        assert WorldWrite.storage_transfer(0i32, 2i32, 64i32, 0i32, mesh.FACE_UP, water, 10i64, false).moved == 0i64
+        assert WorldWrite.storage_transfer(0i32, 2i32, 64i32, 0i32, mesh.FACE_UP, iron, 100i64, true)
+            == TransferResult { moved: 64i64, remaining: 36i64, simulated: true }
+        assert stack_handle_is_empty(WorldRead.port_slot_get(0i32, 2i32, 64i32, 0i32, mesh.FACE_UP, 0u16))
+        assert WorldWrite.storage_transfer(0i32, 2i32, 64i32, 0i32, mesh.FACE_UP, iron, 10i64, false).moved == 10i64
+        assert WorldWrite.storage_transfer(0i32, 2i32, 64i32, 0i32, mesh.FACE_UP, iron, -30i64, true)
+            == TransferResult { moved: -10i64, remaining: -20i64, simulated: true }
+        assert WorldRead.port_slot_get(0i32, 2i32, 64i32, 0i32, mesh.FACE_UP, 0u16).amount == 10i64
+    }
+}
+
+test "a mod cannot unregister a port another mod owns" {
+    let s = sim_new()
+    defer sim_close(move s)
+    sim_set_active_mod_slot(s, 1u16)
+    provide { SimHostV2(s) } {
+        assert WorldWrite.port_register(0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM, PORT_ACCESS_BOTH, 64i64)
+    }
+    sim_set_active_mod_slot(s, 2u16)
+    provide { SimHostV2(s) } {
+        assert !WorldWrite.port_unregister(0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM)
+    }
+    assert sim_port_get(s, port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM)).is_some()
+}
+
+test "saving a blob marks the world dirty" {
+    let s = sim_new()
+    defer sim_close(move s)
+    provide { SimHostV2(s) } { assert Save.save_blob(1u64, "x") }
+    assert std.sync.Shared.with_mutex<SimState, bool>(s, |mut st: SimState| -> bool { st.save_dirty })
+}
+
+test "only the four compiled sections can be read" {
+    let s = sim_new()
+    defer sim_close(move s)
+    let empty: [u8; 0] = []
+    let id: u8 = 9u8
+    while id <= 14u8 {
+        sim_set_clot_section(s, id, [id])
+        let want: i64 = if id >= 10u8 && id <= 13u8 { 1i64 } else { -1i64 }
+        provide { SimHostV2(s) } {
+            std.test.assert_eq("section ${id}", DataV2.read_clot_section(id, mut empty), want)
+        }
+        id += 1u8
+    }
+}
+
+test "a packet longer than the buffer still reports its full length" {
+    let s = sim_new()
+    defer sim_close(move s)
+    sim_push_packet(s, 7u64, 3u32, "hello")
+    let small: [u8; 2] = [0u8; 2]
+    provide { SimHostV2(s) } {
+        assert Net.recv(7u64, mut small) == .Some((3u32, 5u32))
+        assert small[0u64] == 'h' && small[1u64] == 'e'
+        assert Net.recv(7u64, mut small).is_none()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Port bus
+// ---------------------------------------------------------------------------
+
+test "a port is found from its neighbour on every face" {
+    let steps: [(u8, i32, i32, i32); 6] = [
+        (mesh.FACE_DOWN, 0i32, -1i32, 0i32),
+        (mesh.FACE_UP, 0i32, 1i32, 0i32),
+        (mesh.FACE_NORTH, 0i32, 0i32, -1i32),
+        (mesh.FACE_SOUTH, 0i32, 0i32, 1i32),
+        (mesh.FACE_WEST, -1i32, 0i32, 0i32),
+        (mesh.FACE_EAST, 1i32, 0i32, 0i32),
+    ]
+    let opposite: [u8; 6] = [mesh.FACE_UP, mesh.FACE_DOWN, mesh.FACE_SOUTH, mesh.FACE_NORTH, mesh.FACE_EAST, mesh.FACE_WEST]
+    let bus: SimPortBus = SimPortBus.new()
+    let i: u64 = 0u64
+    while i < 6u64 {
+        let (face, dx, dy, dz) = steps[i]
+        let key: PortEndpointKey = port_endpoint_key(0i32, dx, 64i32 + dy, dz, opposite[i], PORT_DOMAIN_ITEM)
+        assert SimPortBus.register(mut bus, key, 1u16, PORT_ACCESS_BOTH, 100i64 + i.to_i64())
+        std.test.assert_eq("capacity seen through face ${face}", SimPortBus.query_neighbor(bus, 0i32, 0i32, 64i32, 0i32, face, PORT_DOMAIN_ITEM).capacity, 100i64 + i.to_i64())
+        i += 1u64
+    }
+}
+
+test "a port generation moves on every change and on nothing else" {
+    let bus: SimPortBus = SimPortBus.new()
+    let key: PortEndpointKey = port_endpoint_key(0i32, 0i32, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ITEM)
+    assert SimPortBus.register(mut bus, key, 1u16, PORT_ACCESS_BOTH, 64i64)
+    let .Some(fresh) = SimPortBus.get(bus, key) else { assert false; return }
+    assert fresh.generation != 0u64
+    assert SimPortBus.insert(mut bus, key, 5u64, 0u32, 8i64, true) == 8i64
+    assert SimPortBus.insert(mut bus, key, 0u64, 0u32, 8i64, false) == 0i64
+    assert SimPortBus.get(bus, key) == .Some(fresh)
+    assert SimPortBus.insert(mut bus, key, 5u64, 0u32, 8i64, false) == 8i64
+    let .Some(filled) = SimPortBus.get(bus, key) else { assert false; return }
+    assert filled.generation > fresh.generation
+    assert SimPortBus.extract(mut bus, key, 5u64, 0u32, 3i64, false) == 3i64
+    let .Some(drained) = SimPortBus.get(bus, key) else { assert false; return }
+    assert drained.generation > filled.generation
+}
+
+priv struct ExpectedPort {
+    pub present: bool
+    pub amount: i64
+}
+
+// Registers, unregisters, fills and drains 48 ports in random order next to a plain array. Every eighth step
+// checks that every port still holds what the array says. Unregistering is what stresses the hash index.
+test "ports keep their contents through random registration and transfers" (seed: u64) {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let bus: SimPortBus = SimPortBus.new()
+    let want: Vec<ExpectedPort> = Vec.new<ExpectedPort>()
+    let n: i32 = 48i32
+    let i: i32 = 0i32
+    while i < n {
+        want.push(ExpectedPort { present: false, amount: 0i64 })
+        i += 1i32
+    }
+    let step: u32 = 0u32
+    while step < 320u32 {
+        let a: i32 = std.rand.Rng.range_i32(mut r, 0i32, n)
+        let b: i32 = std.rand.Rng.range_i32(mut r, 0i32, n)
+        let au: u64 = a.to_u64()
+        let bu: u64 = b.to_u64()
+        let ka: PortEndpointKey = port_endpoint_key(0i32, a, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ENERGY)
+        let kb: PortEndpointKey = port_endpoint_key(0i32, b, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ENERGY)
+        let units: i64 = std.rand.Rng.range_i64(mut r, 1i64, 80i64)
+        let action: u64 = std.rand.Rng.below(mut r, 5u64)
+        if action == 0u64 {
+            if !want[au].present {
+                assert SimPortBus.register(mut bus, ka, 1u16, PORT_ACCESS_BOTH, 100i64)
+                want[au].present = true
+                want[au].amount = 0i64
+            }
+        } else if action == 1u64 {
+            assert SimPortBus.unregister(mut bus, ka) == want[au].present
+            want[au].present = false
+            want[au].amount = 0i64
+        } else if action == 2u64 {
+            want[au].amount += SimPortBus.insert(mut bus, ka, 5u64, 0u32, units, false)
+        } else if action == 3u64 {
+            want[au].amount -= SimPortBus.extract(mut bus, ka, 5u64, 0u32, units, false)
+        } else {
+            let moved: i64 = SimPortBus.transfer(mut bus, ka, kb, 5u64, 0u32, units)
+            want[au].amount -= moved
+            want[bu].amount += moved
+        }
+        let present: u64 = 0u64
+        let k: i32 = if step % 8u32 == 7u32 { 0i32 } else { n }
+        while k < n {
+            let ku: u64 = k.to_u64()
+            let got: Option<PortView> = SimPortBus.get(bus, port_endpoint_key(0i32, k, 64i32, 0i32, mesh.FACE_UP, PORT_DOMAIN_ENERGY))
+            std.test.assert_eq("step ${step}: port ${k} present", got.is_some(), want[ku].present)
+            if got is .Some(v) {
+                present += 1u64
+                std.test.assert_eq("step ${step}: port ${k} amount", v.amount, want[ku].amount)
+                assert v.amount >= 0i64 && v.amount <= 100i64
+            }
+            k += 1i32
+        }
+        if step % 8u32 == 7u32 {
+            assert SimPortBus.len(bus) == present
+        }
+        step += 1u32
+    }
+}
