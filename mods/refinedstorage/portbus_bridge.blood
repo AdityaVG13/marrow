@@ -203,6 +203,8 @@ pub struct RsPortBusSync {
     priv last_ctrl_len: u64
     priv last_iface_len: u64
     priv bound_ext_count: u32
+    // `storage.head_seq` when every open External Storage mount was last settled.
+    priv settled_seq: u64
     priv imp_cooldowns: Vec<u32>
     priv exp_cooldowns: Vec<u32>
     priv ext_states: Vec<RsExtPortState>
@@ -228,6 +230,7 @@ pub fn RsPortBusSync.new() -> RsPortBusSync {
         last_ctrl_len: 0u64
         last_iface_len: 0u64
         bound_ext_count: 0u32
+        settled_seq: 0u64
         imp_cooldowns: Vec.new<u32>()
         exp_cooldowns: Vec.new<u32>()
         ext_states: Vec.new<RsExtPortState>()
@@ -2357,16 +2360,24 @@ priv fn rpb_flush_ext_record(
     true
 }
 
+// `head_seq` moves whenever the stock of any key changes, so it answers for all mounts at once. Only a
+// network that holds `I64_MAX` has to look at each mount: a withdrawal may not change what it counts.
+priv fn rpb_all_ext_storages_are_settled(w: RsWorld, sync: RsPortBusSync) -> bool {
+    sync.bound_ext_count == 0u32
+        || (w.storage.head_seq == sync.settled_seq
+            && storage.StorageNetwork.total_amount(w.storage) < resource.I64_MAX)
+}
+
 priv fn rpb_flush_all_ext_storages(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
     mut stats: RsPortBusTickStats,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
     sync.scratch_shortfalls.clear()
-    let any: bool = false
-    if sync.bound_ext_count == 0u32 {
-        return any
+    if rpb_all_ext_storages_are_settled(w, sync) {
+        return false
     }
+    let any: bool = false
     let ei: u64 = 0u64
     while ei < w.nodes.ext_node.len() {
         if rpb_flush_ext_record(mut w, mut sync, ei, mut stats) {
@@ -2374,6 +2385,7 @@ priv fn rpb_flush_all_ext_storages(
         }
         ei += 1u64
     }
+    sync.settled_seq = w.storage.head_seq
     any
 }
 
@@ -2600,7 +2612,7 @@ pub fn rs_settle_ext_storages(
     mut w: RsWorld,
     mut sync: RsPortBusSync,
 ) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
-    if sync.bound_ext_count == 0u32 {
+    if rpb_all_ext_storages_are_settled(w, sync) {
         return false
     }
     rpb_ensure_sync_capacities(mut sync, w.nodes)
