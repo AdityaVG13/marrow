@@ -1581,3 +1581,75 @@ test "CaveGraphCuller.cull_with_hiz conservatively culls behind solid wall and p
     assert st_sh.sections_visible == 11u32
     assert st_sh.faces_backface_culled == 0u32
 }
+
+test "ortho_shadow culls sealed underground caves beneath solid stone crust while retaining back-slopes" {
+    // 5x6x5 Overworld chunk grid (`ly = 0..5`):
+    // - `ly = 5`: open sky air + behind-camera hill/tree at `(2, 5, 4)`
+    // - `ly = 3..4`: 2-layer solid `SEC_FLAG_FULL_OPAQUE` surface crust (`vis = 0`, blocks vertical sky leak)
+    // - `ly = 0..2`: 15 occupied sealed underground cave chambers (`SEC_FLAG_OCCUPIED`, `CAVE_VIS_ALL`)
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, 0i32, 5u32, 6u32, 5u32)
+    let total: u64 = 150u64
+    let vis: [u64; 150] = [CAVE_VIS_ALL; 150]
+    let flags: [u8; 150] = [0u8; 150]
+
+    let lz: i32 = 0i32
+    while lz < 5i32 {
+        let lx: i32 = 0i32
+        while lx < 5i32 {
+            let i4: u32 = CullGridBounds.index_of(grid, lx, 4i32, lz) ?? 0u32
+            let i3: u32 = CullGridBounds.index_of(grid, lx, 3i32, lz) ?? 0u32
+            vis[i4.to_u64()] = 0u64
+            vis[i3.to_u64()] = 0u64
+            flags[i4.to_u64()] = SEC_FLAG_OCCUPIED | SEC_FLAG_FULL_OPAQUE
+            flags[i3.to_u64()] = SEC_FLAG_OCCUPIED | SEC_FLAG_FULL_OPAQUE
+            lx += 1i32
+        }
+        lz += 1i32
+    }
+    let back_hill: u32 = CullGridBounds.index_of(grid, 2i32, 5i32, 4i32) ?? 0u32
+    flags[back_hill.to_u64()] = SEC_FLAG_OCCUPIED
+
+    let cy: i32 = 0i32
+    while cy < 3i32 {
+        let cx: i32 = 0i32
+        while cx < 5i32 {
+            let ci: u32 = CullGridBounds.index_of(grid, cx, cy, 2i32) ?? 0u32
+            flags[ci.to_u64()] = SEC_FLAG_OCCUPIED
+            cx += 1i32
+        }
+        cy += 1i32
+    }
+
+    let bypass: [u32; 0] = []
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(256u64, 16u64)
+
+    // Above-ground player at `(2, 5, 2)` (`40, 88, 40`):
+    // Top crust (`25`) + perimeter `ly=3` border ring (`16`) + `back_hill` (`1`) = `42` visible;
+    // all `9` interior `ly=3` sub-crust + all `15` sealed underground cave sections (`24` total) are graph-culled!
+    let st_above: CullStats = CaveGraphCuller.cull_with_hiz(
+        mut culler, grid, vis, flags, bypass, frustum_open_all(),
+        40.0f64, 88.0f64, 40.0f64, .None, true,
+    )
+    assert st_above.sections_tested == 66u32
+    assert st_above.sections_visible == 42u32
+    assert st_above.sections_graph_culled == 24u32
+    assert st_above.faces_backface_culled == 0u32
+
+    // Verify none of the 15 underground cave chambers (`ly = 0..2`) were emitted while player is above ground.
+    let vi: u64 = 0u64
+    while vi < culler.visible_count.to_u64() {
+        let emitted_idx: u64 = culler.out_visible_indices[vi].to_u64()
+        let emitted_ly: u64 = emitted_idx / 25u64
+        assert emitted_ly >= 3u64
+        vi += 1u64
+    }
+
+    // When the player descends into the underground cave at `(2, 1, 2)` (`40, 24, 40`),
+    // camera-section seeding illuminates the connected underground cave chambers (`+15` + `9` interior ceiling = `66`).
+    let st_cave: CullStats = CaveGraphCuller.cull_with_hiz(
+        mut culler, grid, vis, flags, bypass, frustum_open_all(),
+        40.0f64, 24.0f64, 40.0f64, .None, true,
+    )
+    assert st_cave.sections_visible == 66u32
+    assert st_cave.sections_graph_culled == 0u32
+}
