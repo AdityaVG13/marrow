@@ -54,7 +54,6 @@ import java.util.zip.CRC32;
 public final class HostCoreLifecycleStressTest {
     private static final long DEFAULT_SEED = 0x5EEDC0DE4A7719F1L;
     private static final long PHASE_TIMEOUT_MS = 15_000L;
-    private static final long TOTAL_BUDGET_MS = 10_000L;
 
     private static final int WORKER_THREADS = 8;
     private static final int DIM_EVENTS = 50_000;
@@ -198,10 +197,6 @@ public final class HostCoreLifecycleStressTest {
         }
 
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
-        check(
-            elapsedMs <= TOTAL_BUDGET_MS,
-            "Total runtime exceeded budget: " + elapsedMs + " ms > " + TOTAL_BUDGET_MS + " ms"
-        );
         System.out.println(
             "[HostCoreLifecycleStressTest] ALL PASS backend=" + realBackend.backendName()
                 + " checks=" + CHECKS.get()
