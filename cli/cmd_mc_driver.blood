@@ -1382,6 +1382,58 @@ priv fn md_wait_for_control(
     .Err("timed out after ${timeout_sec}s waiting for ${ctrl_path}")
 }
 
+/// Polls `/state` until the player is in the world. World actions sent earlier are accepted
+/// and then dropped, because there is no server to run them yet.
+priv fn md_wait_for_world(
+    cpid: u64,
+    ctrl: ControlInfo,
+    timeout_sec: u32,
+) -> Result<(), str> needs { std.sys.Env, std.sys.Clock, std.sys.Process, E2eRawHttp } {
+    let deadline: u64 = std.sys.Clock.now() + timeout_sec.to_u64() * 1_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        if !bab_pid_is_alive(cpid) {
+            return .Err("Minecraft exited early while loading the world")
+        }
+        let state: Result<(HttpResp, str), str> = e2e_http_send(
+            E2eHttpRequest {
+                port: ctrl.port,
+                token: ctrl.token.clone(),
+                method: "GET",
+                path: "/state",
+                body: "",
+                origin: "",
+            },
+            MC_DRIVER_HTTP_TEXT_MAX,
+            5000u32,
+        )
+        if state is .Ok((resp, _)) {
+            if resp.status == 200u32
+                && eb_json_field_bool(slice_to_str_lossy(resp.body.view_of()), "in_world") == .Some(true)
+            {
+                return .Ok(())
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(MC_DRIVER_POLL_MS))
+    }
+    .Err("timed out after ${timeout_sec}s waiting for the world to load")
+}
+
+/// Waits until a scenario may send its first step: the control server answers and, when the
+/// launch opens a world, the player is in it.
+priv fn md_wait_for_scenario_start(
+    plan: McDriverLaunchSpec,
+    cpid: u64,
+    timeout_sec: u32,
+) -> Result<ControlInfo, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, sys.SysC } {
+    let ctrl: ControlInfo = md_wait_for_control(cpid, plan.game_dir, timeout_sec)?
+    if str_vec_contains(plan.game_args, "--quickPlaySingleplayer") {
+        provide { E2eSysRawHttp } {
+            md_wait_for_world(cpid, ctrl, timeout_sec)
+        }?
+    }
+    .Ok(move ctrl)
+}
+
 priv fn md_wait_for_splash(
     cpid: u64,
     ctrl: ControlInfo,
@@ -1876,7 +1928,7 @@ priv fn md_run_scenario_live(
             return rows
         },
     }
-    let ctrl1: ControlInfo = match md_wait_for_control(child1.pid().to_u64(), plan.game_dir, opts.timeout_sec) {
+    let ctrl1: ControlInfo = match md_wait_for_scenario_start(plan, child1.pid().to_u64(), opts.timeout_sec) {
         .Ok(c) => move c,
         .Err(msg) => {
             let (rc_opt, _e) = md_wait_or_kill_child(move child1, self_pid, 1000u64)
@@ -1936,7 +1988,7 @@ priv fn md_run_scenario_live(
         let child2_res: Result<std.sys.PipeChild, str> = md_spawn_minecraft(plan, pjoin(plan.game_dir, "stdout_relaunch.log"), pjoin(plan.game_dir, "stderr_relaunch.log"))
         match move child2_res {
             .Ok(child2) => {
-                match md_wait_for_control(child2.pid().to_u64(), plan.game_dir, opts.timeout_sec) {
+                match md_wait_for_scenario_start(plan, child2.pid().to_u64(), opts.timeout_sec) {
                     .Ok(ctrl2) => {
                         md_exec_step_list(sc, extra.reload_steps.view_of(), ctrl2, out_dir, timeout_ms, mut st, mut idx, mut passed, mut failures)
                         if !st.quit_sent {
