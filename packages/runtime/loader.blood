@@ -981,63 +981,6 @@ priv struct StagedModule {
     priv vtable: [u8; 152]
 }
 
-/// Everything the host keeps for the module that runs in a slot run. It is swapped as one value,
-/// so a module never runs, or shuts down, on what belongs to another one.
-priv struct SlotBinding {
-    priv vtable: [u8; 152]
-    priv caps: Vec<u64>
-    priv flags: Vec<u32>
-    priv state_handles: Vec<u64>
-}
-
-priv fn slot_binding_read(slot: u32, count: u32) -> SlotBinding needs { sys.SysC, RtC } {
-    let out: SlotBinding = SlotBinding {
-        vtable: [0u8; 152],
-        caps: Vec.new<u64>(),
-        flags: Vec.new<u32>(),
-        state_handles: Vec.filled<u64>(count.to_u64(), 0u64),
-    }
-    sys.SysC.msys_mem_copy(RtC.mrt_vtable_addr(slot), mut out.vtable)
-    let i: u32 = 0u32
-    while i < count {
-        out.caps.push(RtC.mrt_slot_caps_get(slot + i))
-        out.flags.push(RtC.mrt_slot_flags_get(slot + i))
-        i += 1u32
-    }
-    let bh: u64 = bridge_handle()
-    if bh != 0u64 {
-        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-        i = 0u32
-        while i < count {
-            out.state_handles[i.to_u64()] = rt_state_handle_get(b, slot + i)
-            i += 1u32
-        }
-        std.hot.box_put<HostBridge>(bh, move b)
-    }
-    out
-}
-
-priv fn slot_binding_write(slot: u32, binding: SlotBinding) needs { sys.SysC, RtC } {
-    sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), binding.vtable)
-    let n: u64 = binding.caps.len()
-    let i: u64 = 0u64
-    while i < n {
-        RtC.mrt_slot_caps_set(slot + i.to_u32(), binding.caps[i], binding.flags[i])
-        i += 1u64
-    }
-    let bh: u64 = bridge_handle()
-    if bh == 0u64 {
-        return
-    }
-    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-    i = 0u64
-    while i < n {
-        rt_state_handle_set(mut b, slot + i.to_u32(), binding.state_handles[i])
-        i += 1u64
-    }
-    std.hot.box_put<HostBridge>(bh, move b)
-}
-
 priv fn clone_fused_entries(src: [FusedSiblingEntry]) -> Vec<FusedSiblingEntry> {
     let out: Vec<FusedSiblingEntry> = Vec.with_capacity<FusedSiblingEntry>(src.len())
     let i: u64 = 0u64
@@ -1299,8 +1242,23 @@ priv fn grant_slot_run(
     activated.to_u64() == mods.len()
 }
 
-// Leaves the state in the runtime's scratch buffer, where `start_module` reads it.
-priv fn save_module_state(dyn_slot: u32) -> Result<u64, str> needs { RtC, LoaderDyn } {
+// Gives a slot run to a module: the services it was granted and the vtable it reaches them through.
+priv fn bind_module(
+    mut ldr: BmodLoader,
+    slot: u32,
+    mods: [FusedSiblingEntry],
+    granted: u64,
+    vtable: [u8; 152],
+) -> Result<(), BmodLoadError> needs { sys.SysC, RtC } {
+    sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), vtable)
+    if grant_slot_run(mut ldr, slot, mods, granted) {
+        .Ok(())
+    } else {
+        .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "bmod fused sibling slot activation failed" })
+    }
+}
+
+priv fn save_module_state(dyn_slot: u32) -> Result<Vec<u8>, str> needs { sys.SysC, RtC, LoaderDyn } {
     let cap: u64 = RtC.mrt_scratch_cap()
     let trap_buf: [u8; 256] = [0u8; 256]
     let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_SERIALIZE, RtC.mrt_scratch_addr(), cap, mut trap_buf)
@@ -1310,17 +1268,32 @@ priv fn save_module_state(dyn_slot: u32) -> Result<u64, str> needs { RtC, Loader
     if rc < 0i64 || rc.to_u64() > cap {
         return .Err("bmod BMOD_OP_SERIALIZE failed (${rc}, limit ${cap} bytes)")
     }
-    .Ok(rc.to_u64())
+    let out: Vec<u8> = Vec.filled<u8>(rc.to_u64(), 0u8)
+    sys.SysC.msys_mem_copy(RtC.mrt_scratch_addr(), mut out.view_of_mut())
+    .Ok(move out)
 }
 
+// The module must be bound. It starts without a state handle.
 priv fn start_module(
+    slot: u32,
+    run_len: u32,
     dyn_slot: u32,
     frame_addr: u64,
-    vt_addr: u64,
-    state_len: u64,
-) -> Result<(), BmodLoadError> needs { RtC, LoaderDyn } {
+    state: [u8],
+) -> Result<(), BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let i: u32 = 0u32
+        while i < run_len {
+            rt_state_handle_reset(mut b, slot + i)
+            i += 1u32
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+    }
     let trap_buf: [u8; 256] = [0u8; 256]
-    let init_rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_INIT, frame_addr, vt_addr, mut trap_buf)
+    let init_rc: i64 =
+        LoaderDyn.call(dyn_slot, wire.BMOD_OP_INIT, frame_addr, RtC.mrt_vtable_addr(slot), mut trap_buf)
     if trap_buf[0u64] != 0u8 || init_rc != 0i64 {
         let msg: str = if trap_buf[0u64] != 0u8 {
             cbuf_to_str(trap_buf)
@@ -1329,38 +1302,119 @@ priv fn start_module(
         }
         return .Err(BmodLoadError { code: LOADER_ERR_INIT, msg: move msg })
     }
-    if state_len > 0u64 {
+    if state.len() > 0u64 {
+        sys.SysC.msys_mem_write(RtC.mrt_scratch_addr(), state)
         let rc: i64 = LoaderDyn.call(
             dyn_slot,
             wire.BMOD_OP_DESERIALIZE,
             RtC.mrt_scratch_addr(),
-            state_len,
+            state.len(),
             mut trap_buf,
         )
         if trap_buf[0u64] != 0u8 || rc != 0i64 {
             let why: str = if trap_buf[0u64] != 0u8 { cbuf_to_str(trap_buf) } else { "returned ${rc}" }
             return .Err(BmodLoadError {
                 code: LOADER_ERR_INIT,
-                msg: "bmod BMOD_OP_DESERIALIZE failed on ${state_len} bytes of saved state: ${why}",
+                msg: "bmod BMOD_OP_DESERIALIZE failed on ${state.len()} bytes of saved state: ${why}",
             })
         }
     }
     .Ok(())
 }
 
+// Everything the services can reach, with the ways out to the game closed: command rings, packets
+// and OpenGL.
+priv fn host_copy(b: HostBridge) -> HostBridge {
+    let out: HostBridge = b.clone()
+    out.ring_routes = ring_routes_empty()
+    out.cmd_ring_addr = 0u64
+    out.packet_arena_addr = 0u64
+    out.diag_ring_addr = 0u64
+    out.gl_ready = false
+    out
+}
+
+// Starts `next` on a copy of the host while the running module keeps its place, then drops the copy.
+// Nothing a failed start did can stay behind, whatever kind of thing it was. Only its log lines are
+// kept, because they tell why it failed.
+priv fn rehearse_module(
+    mut ldr: BmodLoader,
+    slot: u32,
+    run_len: u32,
+    mods: [FusedSiblingEntry],
+    next: StagedModule,
+    frame_addr: u64,
+    state: [u8],
+) -> Result<(), BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
+    let bh: u64 = bridge_handle()
+    let uh: u64 = ui_handle()
+    let host: HostBridge = std.hot.box_take<HostBridge>(bh)
+    std.hot.box_put<HostBridge>(bh, host_copy(host))
+    let screen: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    std.hot.box_put<ui.UiContext>(uh, screen.clone())
+
+    let started: Result<(), BmodLoadError> = match bind_module(mut ldr, slot, mods, next.granted, next.vtable) {
+        .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state),
+        .Err { error } => .Err(move error),
+    }
+    let old_granted: u64 = ldr.slots[slot.to_u64()].granted_caps
+    let old_vtable: [u8; 152] = ldr.slots[slot.to_u64()].vtable_bytes
+    let _same_run: Result<(), BmodLoadError> = bind_module(mut ldr, slot, mods, old_granted, old_vtable)
+
+    let _screen_copy: ui.UiContext = std.hot.box_take<ui.UiContext>(uh)
+    std.hot.box_put<ui.UiContext>(uh, move screen)
+    let used: HostBridge = std.hot.box_take<HostBridge>(bh)
+    if started is .Err {
+        host.pending_logs = std.mem.take<Vec<PendingLog>>(mut used.pending_logs)
+    }
+    std.hot.box_put<HostBridge>(bh, move host)
+    started
+}
+
+priv fn begin_port_handover(slot: u32, run_len: u32) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    let i: u32 = 0u32
+    while i < run_len {
+        world_mirror.PortBus.begin_handover(mut b.port_bus, (slot + i).to_u16())
+        i += 1u32
+    }
+}
+
+priv fn end_port_handover(slot: u32, run_len: u32) needs { RtC } {
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    let i: u32 = 0u32
+    while i < run_len {
+        let _dropped: u64 = world_mirror.PortBus.end_handover(mut b.port_bus, (slot + i).to_u16())
+        i += 1u32
+    }
+}
+
 /// The only way a module gets into a mod slot, on first load and on reload.
 ///
 /// ```text
 /// empty       -- install ok -->    active       -- install fails --> quarantined
-/// active      -- install ok -->    active (new) -- install fails --> active (old, untouched)
+/// active      -- install ok -->    active (new) -- rehearsal fails --> active (old, untouched)
 /// quarantined -- install ok -->    active       -- install fails --> quarantined
 /// active      -- toggle off/on --> disabled, which reloads like active and stays disabled
 /// active      -- 3 traps -->       quarantined
 /// any         -- unload -->        empty
 /// ```
 ///
-/// The new module is loaded next to the running one and must pass every check, INIT and, when the
-/// running one saved state, DESERIALIZE before the old one is shut down.
+/// What a module set up on the host belongs to the mod, not to one build of it, so a reload is a
+/// restart of the mod: the old module shuts down, then the new one starts. Before that, the new one
+/// must pass every check, INIT and, when the running one saved state, DESERIALIZE in a rehearsal on
+/// a copy of the host. A module that passes it and still fails to start for real is quarantined,
+/// because the old one is gone by then.
 priv fn install_module(
     mut ldr: BmodLoader,
     slot: u32,
@@ -1419,46 +1473,38 @@ priv fn install_module(
         },
     }
 
-    let old_dyn: u32 = ldr.slots[idx].dyn_slot
-    let old_granted: u64 = ldr.slots[idx].granted_caps
-    let done: BmodInstalled = BmodInstalled { state_bytes: 0u64, state_error: "" }
+    let state: Vec<u8> = Vec.new<u8>()
+    let state_error: str = ""
     if running {
-        match save_module_state(old_dyn) {
+        match save_module_state(ldr.slots[idx].dyn_slot) {
             .Ok { value } => {
-                done.state_bytes = value
+                state = move value
             },
             .Err { error } => {
-                done.state_error = move error
+                state_error = move error
             },
+        }
+        if rehearse_module(mut ldr, slot, run_len, mods, next, frame_addr, state.view_of()) is .Err(error) {
+            LoaderDyn.retire_slot(next.dyn_slot)
+            return .Err(move error)
         }
     }
 
-    let old_binding: SlotBinding = slot_binding_read(slot, run_len)
-    let started: Result<(), BmodLoadError> = if grant_slot_run(mut ldr, slot, mods, next.granted) {
-        let fresh: SlotBinding = slot_binding_read(slot, run_len)
-        fresh.vtable = next.vtable
-        fresh.state_handles = Vec.filled<u64>(run_len.to_u64(), 0u64)
-        slot_binding_write(slot, fresh)
-        start_module(next.dyn_slot, frame_addr, RtC.mrt_vtable_addr(slot), done.state_bytes)
-    } else {
-        .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "bmod fused sibling slot activation failed" })
+    if ldr.slots[idx].dyn_slot != NO_DYN_SLOT {
+        begin_port_handover(slot, run_len)
+        LoaderDyn.retire_slot(ldr.slots[idx].dyn_slot)
+        ldr.slots[idx].dyn_slot = NO_DYN_SLOT
+    }
+    let started: Result<(), BmodLoadError> = match bind_module(mut ldr, slot, mods, next.granted, next.vtable) {
+        .Ok { .. } => start_module(slot, run_len, next.dyn_slot, frame_addr, state.view_of()),
+        .Err { error } => .Err(move error),
     }
     if move started is .Err(error) {
-        if running {
-            let _same_run: bool = grant_slot_run(mut ldr, slot, mods, old_granted)
-            slot_binding_write(slot, old_binding)
-        } else {
-            quarantine_slot(mut ldr, slot, error.msg)
-        }
+        quarantine_slot(mut ldr, slot, error.msg)
         LoaderDyn.retire_slot(next.dyn_slot)
         return .Err(move error)
     }
-    if old_dyn != NO_DYN_SLOT {
-        let new_binding: SlotBinding = slot_binding_read(slot, run_len)
-        slot_binding_write(slot, old_binding)
-        LoaderDyn.retire_slot(old_dyn)
-        slot_binding_write(slot, new_binding)
-    }
+    end_port_handover(slot, run_len)
 
     if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
         ldr.quarantined_count -= 1u32
@@ -1476,7 +1522,7 @@ priv fn install_module(
     ldr.slots[idx].trap_window_ns = [0u64; 3]
     ldr.slots[idx].trap_window_len = 0u32
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
-    .Ok(move done)
+    .Ok(BmodInstalled { state_bytes: state.len(), state_error: move state_error })
 }
 
 priv fn load_bmod_file_into_with_dyn(

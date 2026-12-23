@@ -2878,6 +2878,12 @@ priv layer MockReloadDyn(h: u64, slot: u32): LoaderDyn needs { sys.SysC, RtC } {
         mock_write_trap(mut trap_out, "")
         let peek: MockReloadState = std.hot.box_take<MockReloadState>(h)
         let path: str = peek.loaded[dyn_slot.to_u64()].clone()
+        let modules: u64 = 0u64
+        let i: u64 = 0u64
+        while i < peek.loaded.len() {
+            modules += if peek.loaded[i].len() > 0u64 { 1u64 } else { 0u64 }
+            i += 1u64
+        }
         std.hot.box_put<MockReloadState>(h, move peek)
         if op == wire.BMOD_OP_ABI_VER {
             return if path == "abi.so" { 99i64 } else { abi_vtable.ABI_VTABLE_VERSION.to_i64() }
@@ -2898,7 +2904,7 @@ priv layer MockReloadDyn(h: u64, slot: u32): LoaderDyn needs { sys.SysC, RtC } {
             wire.put_u64_le(mut handle, 0u64, path.len())
             let out: [u8; 0] = []
             assert lt_raw_mrt_call(abi_vtable.SVC_CORE, slot, marrow.OP_CORE_STATE_HANDLE_SET, handle, mut out) == abi_vtable.SVC_ERR_OK
-            if path == "trap.so" {
+            if path == "trap.so" || path == "needy.so" && modules == 1u64 {
                 mock_write_trap(mut trap_out, "boom")
             }
         } else if op == wire.BMOD_OP_SERIALIZE {
@@ -2999,10 +3005,11 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
                 i += 1u64
             }
 
-            // The new module starts on a clean handle before the old one stops on its own handle.
-            // Reloading any mod of the pack reloads the pack.
+            // The new module rehearses on a clean handle, the old one stops on its own handle and
+            // services, and the new one starts for real. Reloading any mod of the pack reloads the pack.
             assert reload_slot_with_dyn(mut core, slot + 1u32, "fresh.so") is .Ok
-            assert mock_reload_events(h) == "save old.so; init fresh.so vtable=ok handle=0 ${grants}; restore fresh.so from old.so; stop old.so handle=6 ${grants}"
+            let start: str = "init fresh.so vtable=ok handle=0 ${grants}; restore fresh.so from old.so"
+            assert mock_reload_events(h) == "save old.so; ${start}; stop old.so handle=6 ${grants}; ${start}"
             assert mock_reload_view(slot) == "handle=8 ${grants}"
             assert core.loader.active_hooks_mask == wire.HOOK_CLIENT_TICK
             assert core.agent.logs[core.agent.logs.len() - 1u64].msg == "reloaded, 6 bytes of state kept"
@@ -3020,16 +3027,19 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
                 .Err { .. } => assert false,
             }
 
+            // A module that starts in the rehearsal but not after the old one has stopped is quarantined.
+            assert reload_slot_with_dyn(mut core, slot, "needy.so") is .Err
+            assert mock_reload_events(h).contains("stop fresh.so")
+            assert core.loader.slots[idx].quarantined && core.loader.quarantined_count == 1u32
+
             // Quarantine is left through a good build only. The new module does not see the old state.
-            quarantine_slot(mut core.loader, slot, "3 traps")
-            let _drained: str = mock_reload_events(h)
             assert reload_slot_with_dyn(mut core, slot, "trap.so") is .Err
             assert core.loader.slots[idx].quarantined && !core.loader.slots[idx].active && core.loader.quarantined_count == 1u32
             assert RtC.mrt_slot_caps_get(slot) == 0u64 && RtC.mrt_slot_caps_get(slot + 1u32) == 0u64
             assert reload_slot_with_dyn(mut core, slot, "greedy.so") is .Err
             let _drained2: str = mock_reload_events(h)
             assert reload_slot_with_dyn(mut core, slot, "fresh.so") is .Ok
-            assert mock_reload_events(h) == "init fresh.so vtable=ok handle=0 ${grants}; stop fresh.so handle=57005 caps=${ui}/0/0"
+            assert mock_reload_events(h) == "init fresh.so vtable=ok handle=0 ${grants}"
             assert core.loader.slots[idx].active && core.loader.slots[idx].enabled && core.loader.quarantined_count == 0u32
             let b: HostBridge = std.hot.box_take<HostBridge>(bh)
             assert rt_slot_mod_id_get(b, slot) == "coords" && rt_slot_mod_id_get(b, slot + 1u32) == "quiet"
@@ -3049,6 +3059,205 @@ test "reload_swaps_module_with_its_services_or_leaves_the_running_one_alone" {
             }
             assert !loader_slot_active_or_quarantined(core.loader, 1u32)
             assert reload_slot_with_dyn(mut core, 999u32, "fresh.so") is .Err
+        }
+        let _done: MockReloadState = std.hot.box_take<MockReloadState>(h)
+    }
+}
+
+// A module that sets up one resource of every kind in INIT and takes them all down in SHUTDOWN.
+priv layer MockOwnerDyn(h: u64): LoaderDyn needs { sys.SysC, RtC } {
+    fn load_slot(dyn_slot: u32, path_bytes: [u8], _shadow_bytes: [u8]) -> i32 {
+        let st: MockReloadState = std.hot.box_take<MockReloadState>(h)
+        st.loaded[dyn_slot.to_u64()] = bytes_to_str(path_bytes)
+        std.hot.box_put<MockReloadState>(h, move st)
+        0i32
+    }
+    fn call(dyn_slot: u32, op: u64, a0: u64, _a1: u64, mut trap_out: [u8]) -> i64 {
+        mock_write_trap(mut trap_out, "")
+        if op == wire.BMOD_OP_ABI_VER {
+            return abi_vtable.ABI_VTABLE_VERSION.to_i64()
+        }
+        if op == wire.BMOD_OP_EXPORT_VTBL {
+            sys.SysC.msys_mem_write(a0, lt_make_valid_header(wire.HOOK_CLIENT_TICK, abi_vtable.SVC_ALL_MASK, 1u64))
+            return abi_vtable.BMOD_HEADER_BYTES.to_i64()
+        }
+        let st: MockReloadState = std.hot.box_take<MockReloadState>(h)
+        defer std.hot.box_put<MockReloadState>(h, move st)
+        let path: str = st.loaded[dyn_slot.to_u64()].clone()
+        if op == wire.BMOD_OP_SERIALIZE {
+            sys.SysC.msys_mem_write(a0, path)
+            return path.len().to_i64()
+        }
+        if op == wire.BMOD_OP_INIT {
+            st.events.push(mock_owner_set_up(path))
+            if path == "trap.so" {
+                mock_write_trap(mut trap_out, "boom")
+                st.loaded[dyn_slot.to_u64()] = ""
+            }
+        } else if op == wire.BMOD_OP_DESERIALIZE && path == "badstate.so" {
+            st.loaded[dyn_slot.to_u64()] = ""
+            return -1i64
+        }
+        0i64
+    }
+    fn retire_slot(dyn_slot: u32) {
+        let st: MockReloadState = std.hot.box_take<MockReloadState>(h)
+        let path: str = std.mem.replace<str>(mut st.loaded[dyn_slot.to_u64()], "")
+        std.hot.box_put<MockReloadState>(h, move st)
+        if path.len() > 0u64 {
+            mock_owner_take_down(path)
+        }
+    }
+}
+
+priv fn mock_owner_set_up(path: str) -> str needs { sys.SysC, RtC } {
+    set_active_mod_slot_and_id(8u32, "owner")
+    let bh: u64 = bridge_handle()
+    let found: str = provide { RuntimeHost(bh), RuntimeWorldWrite(bh), RuntimeSave(bh) } {
+        let blob: [u8; 32] = [0u8; 32]
+        let n: i64 = marrow.Save.load_blob(1u64, mut blob)
+        assert marrow.Save.save_blob(1u64, path)
+        let x: i32 = 1i32
+        while x < (if path == "v1.so" { 3i32 } else { 2i32 }) {
+            assert marrow.WorldWrite.port_register(
+                0i32, x, 64i32, 1i32, world_mirror.FACE_NONE, marrow.PORT_DOMAIN_ITEM, marrow.PORT_ACCESS_BOTH, 1000i64,
+            )
+            x += 1i32
+        }
+        assert marrow.WorldWrite.open_screen(1u32, path.len().to_u16(), 0i32, 1i32, 64i32, 1i32)
+        marrow.WorldWrite.set_block(0i32, 1i32, 64i32, 1i32, path.len().to_u32())
+        marrow.Host.set_cfg("owner.build", path)
+        if n > 0i64 { bytes_to_str(blob[0u64..n.to_u64()]) } else { "nothing" }
+    }
+    svc_stage_ui_focus(bh, path.len(), true)
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    let verts: Vec<u8> = Vec.filled<u8>(96u64, 0u8)
+    let tris: Vec<u32> = [0u32, 1u32, 2u32]
+    assert rt_mesh_upload_v32(mut b, 77u64, move verts, move tris, 0u32) != 0u32
+    assert svc_ww_chunk_force(mut b, 0i32, 3i32, 3i32, true)
+    "${path} found ${found}"
+}
+
+priv fn mock_owner_take_down(path: str) needs { sys.SysC, RtC } {
+    set_active_mod_slot_and_id(8u32, "owner")
+    let bh: u64 = bridge_handle()
+    provide { RuntimeHost(bh), RuntimeWorldWrite(bh), RuntimeSave(bh) } {
+        assert marrow.WorldWrite.port_unregister(0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        let _second: bool =
+            marrow.WorldWrite.port_unregister(0i32, 2i32, 64i32, 1i32, world_mirror.FACE_NONE, marrow.PORT_DOMAIN_ITEM)
+        assert marrow.WorldWrite.close_screen()
+        assert marrow.Save.save_blob(1u64, "the last save of ${path}")
+        marrow.Host.set_cfg("owner.build", "stopped")
+    }
+    svc_stage_ui_focus(bh, 0u64, true)
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    assert rt_mesh_unregister(mut b, b.sim.mesh_hashes.len().to_u32())
+    assert svc_ww_chunk_force(mut b, 0i32, 3i32, 3i32, false)
+}
+
+priv fn mock_owner_port(b: HostBridge, x: i32) -> str {
+    let key: world_mirror.PortEndpointKey = world_mirror.PortEndpointKey.new(0i32, x, 64i32, 1i32, world_mirror.FACE_NONE, .Item)
+    match world_mirror.PortBus.get_port(b.port_bus, key) {
+        .Some(p) => "${p.amount}",
+        .None => "none",
+    }
+}
+
+// Everything a player or another mod can notice of the mod in slot 8.
+priv fn mock_owner_view(core: RuntimeCore, ring: u64) -> str needs { sys.SysC, RtC } {
+    let bh: u64 = bridge_handle()
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    let meshes: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.sim.mesh_hashes.len() {
+        if b.sim.mesh_hashes[i] == 77u64 {
+            meshes += 1u64
+        }
+        i += 1u64
+    }
+    let forced: bool = b.sim.dims.len() > 0u64 && b.sim.dims[0u64].forced_chunks.contains(marrow.pack_chunk_pos(3i32, 3i32))
+    let blob: [u8; 32] = [0u8; 32]
+    let n: i64 = match rt_save_find_slot(core.save_blobs, "owner") {
+        .Some(s) => rt_save_blob_get(core, s, 1u64, mut blob),
+        .None => 0i64,
+    }
+    let saved: str = if n > 0i64 { bytes_to_str(blob[0u64..n.to_u64()]) } else { "nothing" }
+    let cfg: str = match b.config.lookup("owner.build") {
+        .Some(v) => v,
+        .None => "none",
+    }
+    let block: u32 = world_mirror.get_block(core.world_mirror.chunks, 0i32, 1i32, 64i32, 1i32)
+    let out: str = "ports=${mock_owner_port(b, 1i32)}/${mock_owner_port(b, 2i32)} meshes=${meshes}, ${b.pending_mesh_uploads.len()} staged"
+    out.push(" forced=${forced} screen=${b.active_screen_id} focus=${b.pending_ui_focus_id} cfg=${cfg} block=${block} saved=${saved}")
+    out.push(" ring=${dual_ring_peek_len(ring)}")
+    out
+}
+
+test "a_refused_reload_changes_nothing_and_a_good_one_leaves_what_the_new_build_set_up" {
+    provide { sys.SysC, RtC } {
+        assert RtC.mrt_try_enter() == 1i32
+        defer RtC.mrt_leave()
+        ensure_slots()
+        RtC.mrt_slot_caps_reset_all()
+        defer RtC.mrt_slot_caps_reset_all()
+        let bh: u64 = bridge_handle()
+        let prev_b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let ring: u64 = lt_alloc_ring(4096u64)
+        defer RtC.mrt_free(ring)
+        let core: RuntimeCore = RuntimeCore.new()
+        assert world_mirror.load_section_empty(mut core.world_mirror.chunks, 0i32, 0i32, 4i32, 0i32, 15u8)
+        let player: world_mirror.MirroredPlayer = world_mirror.mirrored_player_new(1u64, 1u64, 2u64, "Alex")
+        assert world_mirror.upsert_player(mut core.world_mirror.players, player)
+        let live: HostBridge = HostBridge.new()
+        live.is_headless_sim = false
+        live.ring_routes.is_dual = true
+        live.ring_routes.client_cmd = ring
+        live.ring_routes.server_cmd = ring
+        rt_borrow_live_world(mut core, mut live)
+        std.hot.box_put<HostBridge>(bh, move live)
+        defer {
+            let _mine: HostBridge = std.hot.box_take<HostBridge>(bh)
+            std.hot.box_put<HostBridge>(bh, move prev_b)
+        }
+        let h: u64 = std.hot.box_new<MockReloadState>(MockReloadState {
+            loaded: Vec.filled<str>(256u64, ""),
+            events: Vec.new<str>(),
+        })
+        let all: u64 = abi_vtable.SVC_ALL_MASK
+        let pack: [FusedSiblingEntry; 1] = [
+            FusedSiblingEntry { id: "owner", caps_mask: manifest.CAP_VALID_MASK, hooks_mask: wire.HOOK_CLIENT_TICK },
+        ]
+        provide { MockOwnerDyn(h) } {
+            assert load_bmod_file_into_with_dyn(mut core.loader, 8u32, "v1.so", 0u64, all, all, wire.MC_26_1_2, pack) == 8i32
+            assert mock_reload_events(h) == "v1.so found nothing"
+            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+            rt_return_live_world(mut core, mut b)
+            assert rtw_port_insert(
+                mut b, 0i32, 1i32, 64i32, 1i32, world_mirror.FACE_NONE, marrow.PORT_DOMAIN_ITEM, 5u64, 0u32, 640i64, false,
+            ) == 640i64
+            b.pending_mesh_uploads.clear()
+            std.hot.box_put<HostBridge>(bh, move b)
+            let before: str = mock_owner_view(core, ring)
+            assert before.starts_with("ports=640/0 meshes=1, 0 staged forced=true screen=5 focus=5 cfg=v1.so block=5 saved=v1.so ring=")
+
+            let bad: [str; 2] = ["trap.so", "badstate.so"]
+            let i: u64 = 0u64
+            while i < 2u64 {
+                assert reload_slot_with_dyn(mut core, 8u32, bad[i]) is .Err
+                assert mock_owner_view(core, ring) == before
+                assert mock_reload_events(h) == "${bad[i]} found v1.so"
+                i += 1u64
+            }
+
+            // The second port is gone because the new build does not register it.
+            assert reload_slot_with_dyn(mut core, 8u32, "second.so") is .Ok
+            assert mock_reload_events(h).ends_with("second.so found the last save of v1.so")
+            assert mock_owner_view(core, ring).starts_with(
+                "ports=640/none meshes=1, 1 staged forced=true screen=9 focus=9 cfg=second.so block=9 saved=second.so ring=",
+            )
         }
         let _done: MockReloadState = std.hot.box_take<MockReloadState>(h)
     }
