@@ -118,6 +118,7 @@ public final class VesselPerfBenchTest {
         StatsSnapshot quadStats = interner.stats(PoolKind.QUAD_VERTICES);
         checkEq((long) total, quadStats.totalRequests(), "quad totalRequests");
         checkEq(80_000L, quadStats.hits(), "quad hits");
+        check(quadStats.hitRate() == 0.8, "quad hitRate is 80,000 of 100,000, got " + quadStats.hitRate());
         checkEq(20_000L, quadStats.misses(), "quad misses");
         checkEq(20_000L, quadStats.liveEntries(), "quad liveEntries");
 
