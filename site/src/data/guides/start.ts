@@ -483,7 +483,7 @@ pub fn on_state_load(raw: [u8]) needs { marrow.Core } {
         type: "table",
         headers: ["What", "After a good reload"],
         rows: [
-          ["Ports", "A port that the new build registers again in `on_init` or `on_state_load` keeps what it holds, up to its capacity, so do not fill it again. The mod's other ports are removed."],
+          ["Ports", "A port that the old build leaves registered and the new one registers again in `on_init` or `on_state_load` keeps what it holds, up to its capacity, so do not fill it again. If your mod saves the contents itself, unregister the port in `on_shutdown`: it then starts empty and `on_init` can fill it. The mod's other ports are removed."],
           ["Meshes, textures, forced chunks", "Marrow does not track which mod owns them. Release them in `on_shutdown`, or they stay until the game exits."],
           ["Open screen", "Stays open unless `on_shutdown` closes it."],
           ["Saved blobs and settings", "Kept. The new build reads what the old one saved in `on_shutdown`."],
