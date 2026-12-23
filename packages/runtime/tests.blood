@@ -16897,3 +16897,425 @@ test "v273_shadowed_bloodstream_drawer_guard_gbuf_escape_and_logical_mouse" {
     }
 }
 
+priv fn v274_build_patterned_mc21_longs(seed: u32) -> Vec<u64> {
+    // 4 bpe -> 256 u64 longs (16 voxels per u64), palette [0=air, 1=cube_a, 2=cube_b].
+    // Builds a layered 3D checkerboard/terrain mix with ~1,000-2,000 non-air blocks so
+    // fast_mesher, cave visibility flood-fill, and TV20 packing do realistic work.
+    let longs: Vec<u64> = Vec.with_capacity<u64>(256u64)
+    let y: u32 = 0u32
+    while y < 16u32 {
+        let z: u32 = 0u32
+        while z < 16u32 {
+            let word: u64 = 0u64
+            let x: u32 = 0u32
+            while x < 16u32 {
+                let h: u32 = (x ^ z ^ seed) & 7u32
+                let solid: bool = (y < 4u32) || (y < 6u32 + h && ((x + y + z + seed) & 1u32) == 0u32)
+                let idx: u64 = if !solid {
+                    0u64
+                } else if ((x + z + seed) & 3u32) == 0u32 {
+                    2u64
+                } else {
+                    1u64
+                }
+                word = word | (idx << (x.to_u64() * 4u64))
+                x += 1u32
+            }
+            longs.push(word)
+            z += 1u32
+        }
+        y += 1u32
+    }
+    move longs
+}
+
+test "v274_worker_pool_auto_detect_and_parallel_terrain_meshing" {
+    // Keep the exported worker entry symbol anchored for @c_symbol in static test builds.
+    if false {
+        mrt_vtp_mesh_worker(0u64)
+    }
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, RtVtpWorkerSym, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            // 1. Constants & auto-detect thread-count contract.
+            assert DEFAULT_WORKER_THREADS == 0u32
+            assert MAX_WORKER_THREADS == 64u32
+            assert DEFAULT_WORKER_QUEUE_CAP == 16384u32
+            assert worker_pool_clamp_threads(0u32) == 0u32
+            assert worker_pool_parse_threads("0") == .Some(0u32)
+            assert worker_pool_clamp_threads(64u32) == 64u32
+            assert worker_pool_clamp_threads(200u32) == 64u32
+
+            let auto_pool: RuntimeWorkerPool = RuntimeWorkerPool.create(0u32, 0u32)
+            assert RuntimeWorkerPool.is_active(auto_pool)
+            assert auto_pool.queue_cap == DEFAULT_WORKER_QUEUE_CAP
+            let auto_n: u32 = RuntimeWorkerPool.worker_count(auto_pool)
+            assert auto_n >= MIN_WORKER_THREADS && auto_n <= MAX_WORKER_THREADS
+            RuntimeWorkerPool.destroy(mut auto_pool, true)
+            assert !RuntimeWorkerPool.is_active(auto_pool)
+
+            rt_vtp_register_worker_sym()
+            defer RtVtpWorkerSym.msys_wp_set_vtp_worker_fn(0u64)
+
+            // 2. Build a 256-section patterned world + MMDL2 pack and compare 8-thread parallel
+            //    execution byte-for-byte against single-threaded sync vtp_execute_mesh_task.
+            let pack: Vec<u8> = v123_build_mmdl2_cube_pack(4u32, 1u32, 2u32)
+            let crc_pack: u32 = std.hash.crc32(pack.view_of())
+            let cfg: gpu.TerrainPipelineConfig = gpu.TerrainPipelineConfig.default()
+            cfg.max_sections = 1024u64
+            cfg.max_regions = 16u64
+            cfg.region_initial_bytes = 2_097_120u32
+            cfg.region_max_bytes = 67_108_800u32
+            let tp_par: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.with_config(cfg)
+            let tp_sync: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.with_config(cfg)
+            assert gpu.VesselTerrainPipeline.init(mut tp_par, true)
+            assert gpu.VesselTerrainPipeline.init(mut tp_sync, true)
+            assert gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(mut tp_par, pack.view_of(), crc_pack)
+            assert gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(mut tp_sync, pack.view_of(), crc_pack)
+
+            let pal: [u16; 3] = [0u16, 1u16, 2u16]
+            let empty_u8: [u8; 0] = []
+            let empty_u32: [u32; 0] = []
+            let count: i32 = 256i32
+            let si: i32 = 0i32
+            while si < count {
+                let sx: i32 = si & 15i32
+                let sz: i32 = si >> 4i32
+                let longs: Vec<u64> = v274_build_patterned_mc21_longs(si.to_u32())
+                let g0: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                    mut tp_par, 0i32, sx, 0i32, sz, 4u8, longs.view_of(), 3u32, pal,
+                    empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+                )
+                let g1: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                    mut tp_sync, 0i32, sx, 0i32, sz, 4u8, longs.view_of(), 3u32, pal,
+                    empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+                )
+                assert g0 > 0u64 && g1 == g0
+                si += 1i32
+            }
+
+            // Also ingest 1 all-air section and verify extract_async_mmdl2_batch skips worker dispatch.
+            let empty_u64: [u64; 0] = []
+            let air_pal: [u16; 1] = [0u16]
+            tp_par.budget = chunk.UploadBudget.new(256u64 * 1024u64 * 1024u64, 512u32)
+            tp_sync.budget = chunk.UploadBudget.new(256u64 * 1024u64 * 1024u64, 512u32)
+            let g_air: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                mut tp_par, 0i32, 30i32, 0i32, 30i32, 0u8, empty_u64, 1u32, air_pal,
+                empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+            )
+            assert g_air > 0u64
+
+            let free_sync: Vec<gpu.VtpMeshScratch> = Vec.with_capacity<gpu.VtpMeshScratch>(256u64)
+            let tasks_sync: Vec<gpu.VtpMeshTask> = Vec.with_capacity<gpu.VtpMeshTask>(256u64)
+            while tasks_sync.len() < 256u64 {
+                let _: (u32, i32, bool) = gpu.VesselTerrainPipeline.extract_async_mmdl2_batch(
+                    mut tp_sync, 64u32, 256u32, mut free_sync, mut tasks_sync,
+                )
+            }
+            assert tasks_sync.len() == 256u64
+
+            let ctx_sync: gpu.VtpMeshContext = gpu.VesselTerrainPipeline.clone_mesh_context(tp_sync)
+            let sync_results: Vec<gpu.VtpMeshResult> = Vec.with_capacity<gpu.VtpMeshResult>(256u64)
+            while !tasks_sync.is_empty() {
+                let t_opt: Option<gpu.VtpMeshTask> =
+                    try { .Some(tasks_sync.pop()?) } catch { std.NotFound { .. } => .None }
+                let .Some(t) = t_opt else { break }
+                sync_results.push(gpu.vtp_execute_mesh_task(ctx_sync, move t))
+            }
+            assert sync_results.len() == 256u64
+
+            // Extract 256 non-air tasks + 1 all-air section from tp_par.
+            let free_par: Vec<gpu.VtpMeshScratch> = Vec.with_capacity<gpu.VtpMeshScratch>(256u64)
+            let tasks_par: Vec<gpu.VtpMeshTask> = Vec.with_capacity<gpu.VtpMeshTask>(256u64)
+            let empty_committed: u32 = 0u32
+            let loops: u32 = 0u32
+            while loops < 16u32 && (tasks_par.len() < 256u64 || tp_par.scheduler.stats.queued_async > 0u64) {
+                let er: (u32, i32, bool) = gpu.VesselTerrainPipeline.extract_async_mmdl2_batch(
+                    mut tp_par, 64u32, 256u32, mut free_par, mut tasks_par,
+                )
+                empty_committed += er.0
+                loops += 1u32
+                if !er.2 {
+                    break
+                }
+            }
+            assert empty_committed == 1u32
+            assert tasks_par.len() == 256u64
+
+            // Execute all 256 tasks concurrently on an 8-thread singleton worker pool.
+            worker_pool_shutdown()
+            assert worker_pool_init(8u32)
+            assert worker_pool_count() == 8u32
+            let pool_h: u64 = worker_pool_handle()
+            let hub: RtVtpAsyncHub = rt_vtp_hub_new(pool_h, 8u32)
+            defer rt_vtp_drop_hub(move hub)
+            hub.max_in_flight = 512u64
+            rt_vtp_hub_sync_context(mut hub, tp_par)
+
+            while !tasks_par.is_empty() {
+                let t_opt: Option<gpu.VtpMeshTask> =
+                    try { .Some(tasks_par.pop()?) } catch { std.NotFound { .. } => .None }
+                let .Some(t) = t_opt else { break }
+                let (rc, back_opt): (i32, Option<gpu.VtpMeshTask>) =
+                    rt_vtp_hub_submit_to(mut hub, pool_h, move t)
+                assert rc == 0i32
+                assert back_opt.is_none()
+            }
+            assert worker_pool_drain() == 0i32
+            let in_fl_after: u64 = rt_vtp_hub_poll(mut hub)
+            assert in_fl_after == 0u64
+            assert hub.ready.len() == 256u64
+
+            // Also save a stale copy of section (0, 0, 0, 0) generation by dirtying it after drain.
+            let stale_longs: Vec<u64> = v274_build_patterned_mc21_longs(999u32)
+            let g_newer: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                mut tp_par, 0i32, 0i32, 0i32, 0i32, 4u8, stale_longs.view_of(), 3u32, pal,
+                empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+            )
+            assert g_newer > 0u64
+
+            // Byte-for-byte comparison of every single one of the 256 results.
+            let matched: u64 = 0u64
+            let ri: u64 = 0u64
+            while ri < hub.ready.len() {
+                let pr_coords: (i32, i32, i32, i32) = gpu.vtp_mesh_result_coords(hub.ready[ri])
+                let found: bool = false
+                let sj: u64 = 0u64
+                while sj < sync_results.len() {
+                    let sr_coords: (i32, i32, i32, i32) = gpu.vtp_mesh_result_coords(sync_results[sj])
+                    if sr_coords == pr_coords {
+                        assert hub.ready[ri].total_quads == sync_results[sj].total_quads
+                        assert hub.ready[ri].total_bytes == sync_results[sj].total_bytes
+                        assert hub.ready[ri].vis_mask_36 == sync_results[sj].vis_mask_36
+                        assert hub.ready[ri].total_quads > 0u32
+                        let bi: u64 = 0u64
+                        while bi < 28u64 {
+                            assert hub.ready[ri].first_verts[bi] == sync_results[sj].first_verts[bi]
+                            assert hub.ready[ri].quad_counts[bi] == sync_results[sj].quad_counts[bi]
+                            bi += 1u64
+                        }
+                        let nb: u64 = hub.ready[ri].total_bytes
+                        let k: u64 = 0u64
+                        while k < nb {
+                            assert hub.ready[ri].scratch.upload_bytes[k] == sync_results[sj].scratch.upload_bytes[k]
+                            k += 1u64
+                        }
+                        found = true
+                        matched += 1u64
+                        break
+                    }
+                    sj += 1u64
+                }
+                assert found
+                ri += 1u64
+            }
+            assert matched == 256u64
+
+            // Commit all 256 into tp_par: (0,0,0,0) and any boundary neighbors dirtied by the
+            // re-ingest drop as VTP_ASYNC_STALE; all other sections commit cleanly.
+            let committed_n: u32 = 0u32
+            let stale_n: u32 = 0u32
+            let saw_origin_stale: bool = false
+            let stale_before: u64 = tp_par.stats.stale_dropped
+            let budget_before: u32 = tp_par.budget.used_async_sections
+            while !hub.ready.is_empty() {
+                let r_opt: Option<gpu.VtpMeshResult> =
+                    try { .Some(hub.ready.pop()?) } catch { std.NotFound { .. } => .None }
+                let .Some(res_item) = r_opt else { break }
+                let coords: (i32, i32, i32, i32) = gpu.vtp_mesh_result_coords(res_item)
+                let oc: gpu.VtpAsyncCommitOutcome = gpu.VesselTerrainPipeline.commit_async_result(
+                    mut tp_par,
+                    move res_item,
+                )
+                if oc.status == gpu.VTP_ASYNC_COMMITTED {
+                    committed_n += 1u32
+                } else if oc.status == gpu.VTP_ASYNC_STALE {
+                    stale_n += 1u32
+                    if coords == (0i32, 0i32, 0i32, 0i32) {
+                        saw_origin_stale = true
+                    }
+                } else {
+                    assert false
+                }
+                if oc.scratch is .Some(sc) {
+                    rt_vtp_hub_recycle_scratch(mut hub, move sc)
+                }
+            }
+            assert saw_origin_stale
+            assert stale_n >= 1u32 && stale_n <= 4u32
+            assert committed_n + stale_n == 256u32
+            assert tp_par.stats.stale_dropped == stale_before + stale_n.to_u64()
+            // Stale results must not consume async UploadBudget section slots.
+            assert tp_par.budget.used_async_sections == budget_before + committed_n
+            assert tp_par.active_sections == committed_n
+            assert hub.free_scratches.len() == 256u64
+
+            // 3. 16-thread stress test of 500 concurrent VtpMeshTasks (verifies zero allocator races).
+            assert worker_pool_init(16u32)
+            assert worker_pool_count() == 16u32
+            let stress_h: u64 = worker_pool_handle()
+            let stress_hub: RtVtpAsyncHub = rt_vtp_hub_new(stress_h, 16u32)
+            defer rt_vtp_drop_hub(move stress_hub)
+            stress_hub.max_in_flight = 512u64
+            rt_vtp_hub_sync_context(mut stress_hub, tp_sync)
+            let stress_cfg: gpu.TerrainPipelineConfig = gpu.TerrainPipelineConfig.default()
+            stress_cfg.max_sections = 1024u64
+            let tp_stress: gpu.VesselTerrainPipeline = gpu.VesselTerrainPipeline.with_config(stress_cfg)
+            assert gpu.VesselTerrainPipeline.init(mut tp_stress, true)
+            assert gpu.VesselTerrainPipeline.set_mmdl2_bytes_with_crc32(mut tp_stress, pack.view_of(), crc_pack)
+            let st_i: i32 = 0i32
+            while st_i < 500i32 {
+                let sx: i32 = st_i & 31i32
+                let sz: i32 = st_i >> 5i32
+                let longs: Vec<u64> = v274_build_patterned_mc21_longs(st_i.to_u32())
+                let g: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                    mut tp_stress, 0i32, sx, 0i32, sz, 4u8, longs.view_of(), 3u32, pal,
+                    empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+                )
+                assert g > 0u64
+                st_i += 1i32
+            }
+            let st_tasks: Vec<gpu.VtpMeshTask> = Vec.with_capacity<gpu.VtpMeshTask>(500u64)
+            let st_loops: u32 = 0u32
+            while st_loops < 20u32 && st_tasks.len() < 500u64 {
+                let _: (u32, i32, bool) = gpu.VesselTerrainPipeline.extract_async_mmdl2_batch(
+                    mut tp_stress, 64u32, 256u32, mut stress_hub.free_scratches, mut st_tasks,
+                )
+                st_loops += 1u32
+            }
+            assert st_tasks.len() == 500u64
+            while !st_tasks.is_empty() {
+                let t_opt: Option<gpu.VtpMeshTask> =
+                    try { .Some(st_tasks.pop()?) } catch { std.NotFound { .. } => .None }
+                let .Some(t) = t_opt else { break }
+                let (rc, back_opt): (i32, Option<gpu.VtpMeshTask>) =
+                    rt_vtp_hub_submit_to(mut stress_hub, stress_h, move t)
+                assert rc == 0i32
+                assert back_opt.is_none()
+            }
+            assert worker_pool_drain() == 0i32
+            assert rt_vtp_hub_poll(mut stress_hub) == 0u64
+            assert stress_hub.ready.len() == 500u64
+
+            // 4. Invalid/stopped pool handle returns (-1, .Some(task)) cleanly with in_flight == 0.
+            let g_inv: u64 = gpu.VesselTerrainPipeline.ingest_section_mc21_raw(
+                mut tp_stress, 0i32, 0i32, 10i32, 0i32, 0u8, empty_u64, 1u32, [1u16],
+                empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+            )
+            assert g_inv > 0u64
+            let inv_tasks: Vec<gpu.VtpMeshTask> = Vec.new<gpu.VtpMeshTask>()
+            let _: (u32, i32, bool) = gpu.VesselTerrainPipeline.extract_async_mmdl2_batch(
+                mut tp_stress, 4u32, 16u32, mut stress_hub.free_scratches, mut inv_tasks,
+            )
+            assert inv_tasks.len() == 1u64
+            let inv_t_opt: Option<gpu.VtpMeshTask> =
+                try { .Some(inv_tasks.pop()?) } catch { std.NotFound { .. } => .None }
+            if inv_t_opt is .Some(inv_t) {
+                let (rc_inv, back_inv): (i32, Option<gpu.VtpMeshTask>) =
+                    rt_vtp_hub_submit_to(mut stress_hub, 0u64, move inv_t)
+                assert rc_inv == -1i32
+                assert back_inv.is_some()
+                assert rt_vtp_hub_poll(mut stress_hub) == 0u64
+            } else {
+                assert false
+            }
+
+            gpu.VesselTerrainPipeline.destroy(mut tp_stress)
+            gpu.VesselTerrainPipeline.destroy(mut tp_par)
+            gpu.VesselTerrainPipeline.destroy(mut tp_sync)
+            worker_pool_shutdown()
+            assert worker_pool_handle() == 0u64
+            assert worker_pool_count() == 0u32
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+}
+
+test "v274_rt_terrain_async_frame_dispatch_immediate_lane_and_zero_pool_fallback" {
+    if false {
+        mrt_vtp_mesh_worker(0u64)
+    }
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { sys.SysC, RtC, RtVtpWorkerSym, std.sys.SystemFs, std.sys.SystemClock, std.sys.SystemRandom, std.sys.SystemEnv } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_vtp_register_worker_sym()
+            defer RtVtpWorkerSym.msys_wp_set_vtp_worker_fn(0u64)
+
+            let cap: u64 = 131_072u64
+            let ring_addr: u64 = RtC.mrt_alloc_zero(wire.RING_HEADER_BYTES + cap)
+            let f_addr: u64 = RtC.mrt_alloc_zero(wire.HOST_FRAME_BYTES)
+            defer RtC.mrt_free(ring_addr)
+            defer RtC.mrt_free(f_addr)
+            raw_write_u64(ring_addr + wire.RING_OFF_CAP, cap)
+
+            test_init_offheap_frame(f_addr, 0u64, 0u64, 0u64, wire.MC_1_21_1, wire.HOST_FLAG_HEADLESS)
+            raw_write_u64(f_addr + wire.HF_MAIN_CHUNK_BUF_ADDR, ring_addr)
+            raw_write_f64(f_addr + wire.HF_CAM_POS, 0.5f64)
+            raw_write_f64(f_addr + wire.HF_CAM_POS + 8u64, 0.5f64)
+            raw_write_f64(f_addr + wire.HF_CAM_POS + 16u64, 0.5f64)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_MV)
+            test_w6_write_identity_mat4(f_addr, wire.HF_GBUFFER_PROJ)
+
+            let pack: Vec<u8> = v123_build_mmdl2_cube_pack(4u32, 1u32, 0u32)
+            let p_pack: u64 = RtC.mrt_alloc_zero(pack.len())
+            defer RtC.mrt_free(p_pack)
+            sys.SysC.msys_mem_write(p_pack, pack.view_of())
+            let crc_pack: u32 = std.hash.crc32(pack.view_of())
+            let pack_cfg: str = "${p_pack}:${pack.len()}:${crc_pack}"
+
+            rt_shutdown()
+            assert rt_init(f_addr, 0u64) == 0i32
+            defer rt_shutdown()
+            assert worker_pool_count() >= 1u32
+            v250_set_terrain_draw_hook(true)
+            assert test_set_cfg(0u64, "vessel.mmdl2_region", pack_cfg) == 0i32
+
+            // 1. Push 1 immediate + 4 async sections: HOOK_FRAME_BEGIN commits the 1 immediate
+            //    synchronously and dispatches all 4 async snapshots to the worker pool.
+            let r_imm: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 0i32, 0i32, 0i32, 1u16, true)
+            assert test_push_ingest_rec(ring_addr, r_imm.view_of())
+            let ai: i32 = 1i32
+            while ai <= 4i32 {
+                let r_async: Vec<u8> = v123_build_indirect_single_block_rec(0i32, ai, 0i32, 0i32, 1u16, false)
+                assert test_push_ingest_rec(ring_addr, r_async.view_of())
+                ai += 1i32
+            }
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 1u32
+            let ah: u64 = rt_gl_aux_handle()
+            let a0: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a0.terrain_dispatched_this_frame == 4u32
+            std.hot.box_put<RtGlAux>(ah, move a0)
+
+            // 2. Drain workers and dispatch HOOK_VESSEL_TERRAIN_DRAW: all 4 async meshes upload.
+            assert worker_pool_drain() == 0i32
+            assert rt_dispatch(f_addr, wire.HOOK_VESSEL_TERRAIN_DRAW) == 0u32
+            assert v123_terrain_active_sections() == 5u32
+
+            // 3. Shutdown worker pool (worker_pool_handle() == 0): new async section falls back
+            //    cleanly to the synchronous path on the very first HOOK_FRAME_BEGIN.
+            worker_pool_shutdown()
+            assert worker_pool_handle() == 0u64
+            let r_fb: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 6i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, r_fb.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 6u32
+
+            // 4. Restart pool, dispatch a batch, and trigger world unload + shutdown cleanly.
+            assert worker_pool_init(4u32)
+            let r_ul: Vec<u8> = v123_build_indirect_single_block_rec(0i32, 7i32, 0i32, 0i32, 1u16, false)
+            assert test_push_ingest_rec(ring_addr, r_ul.view_of())
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_WORLD_LOAD) == 0u32
+            assert rt_dispatch(f_addr, wire.HOOK_FRAME_BEGIN) == 0u32
+            assert v123_terrain_active_sections() == 0u32
+
+            rt_shutdown()
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+    assert gl_api.mock_gl_is_clean(mock)
+}
+

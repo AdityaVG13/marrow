@@ -54,6 +54,24 @@ pub const VTP_DEFAULT_SCRATCH_COUNT: u64 = 1u64
 /// Default initial per-bucket quad capacity in each `MesherScratch` instance.
 pub const VTP_DEFAULT_SCRATCH_QUADS: u64 = 64u64
 
+/// Initial per-bucket quad capacity for pooled background-worker `VtpMeshScratch` buffers.
+pub const VTP_ASYNC_SCRATCH_QUADS: u64 = 32u64
+
+/// Return status from `VesselTerrainPipeline.commit_async_result`: mesh committed to GPU.
+pub const VTP_ASYNC_COMMITTED: u8 = 0u8
+
+/// Return status from `VesselTerrainPipeline.commit_async_result`: stale or unloaded; dropped.
+pub const VTP_ASYNC_STALE: u8 = 1u8
+
+/// Return status from `VesselTerrainPipeline.commit_async_result`: parked oversized or no region slot.
+pub const VTP_ASYNC_PARKED: u8 = 2u8
+
+/// Return status from `VesselTerrainPipeline.commit_async_result`: deferred by async frame budget.
+pub const VTP_ASYNC_DEFERRED_BUDGET: u8 = 3u8
+
+/// Return status from `VesselTerrainPipeline.commit_async_result`: upload failed and job was requeued.
+pub const VTP_ASYNC_FAILED_REQUEUED: u8 = 4u8
+
 /// Default maximum translucent quads per section routed through `TranslucentSubCellSorter`.
 pub const VTP_DEFAULT_MAX_TRANSLUCENT_QUADS: u64 = 4_096u64
 
@@ -1531,8 +1549,8 @@ priv fn vtp_raw_fill_padded_with_halos(
     }
 }
 
-priv fn vtp_raw_fill_biome_columns(
-    entry: VtpRawSection,
+priv fn vtp_fill_biome_columns_from_ids(
+    biome_ids: [u32; 64],
     pack: chunk.Mmdl2Pack,
     mut grass: [u32; 256],
     mut foliage: [u32; 256],
@@ -1547,7 +1565,7 @@ priv fn vtp_raw_fill_biome_columns(
             let col: u64 = row | x
             let bc: chunk.Mmdl2BiomeColor = chunk.Mmdl2Pack.biome_or_white(
                 pack,
-                entry.biome_ids[qz | (x >> 2u64)],
+                biome_ids[qz | (x >> 2u64)],
             )
             grass[col] = bc.grass_abgr8
             foliage[col] = bc.foliage_abgr8
@@ -1556,6 +1574,16 @@ priv fn vtp_raw_fill_biome_columns(
         }
         z += 1u64
     }
+}
+
+priv fn vtp_raw_fill_biome_columns(
+    entry: VtpRawSection,
+    pack: chunk.Mmdl2Pack,
+    mut grass: [u32; 256],
+    mut foliage: [u32; 256],
+    mut water: [u32; 256],
+) {
+    vtp_fill_biome_columns_from_ids(entry.biome_ids, pack, mut grass, mut foliage, mut water)
 }
 
 priv fn vtp_apply_uniform_section_light(
@@ -1662,6 +1690,8 @@ pub struct VesselTerrainPipeline {
     priv mmdl2_flags_lut: Vec<u8>,
     /// Minimal `BlockModelTable` populated for `mmdl2_pack` entries using `fast_cube_id`.
     priv mmdl2_table: chunk.BlockModelTable,
+    /// Monotonic version bumped whenever `mmdl2_pack`, `mmdl2_table`, or `block_entity_lut` changes.
+    priv context_epoch: u64,
     /// Lazily populated interior voxel store for `ingest_section_mc17_raw` / `ingest_section_mc21_raw`.
     priv raw_sections: VtpRawSectionStore,
     /// Lazily populated set of distinct section keys currently tracked in `scheduler`.
@@ -2105,6 +2135,7 @@ pub fn VesselTerrainPipeline.with_config(raw_cfg: TerrainPipelineConfig) -> Vess
         mmdl2_pack: chunk.Mmdl2Pack.new(),
         mmdl2_flags_lut: Vec.new<u8>(),
         mmdl2_table: chunk.BlockModelTable.new(),
+        context_epoch: 1u64,
         raw_sections: vtp_raw_store_new(),
         sched_keys: vtp_key_set_new(),
         provider_keys: vtp_key_set_new(),
@@ -2390,6 +2421,7 @@ pub fn VesselTerrainPipeline.destroy(mut pipe: VesselTerrainPipeline) needs { gl
     pipe.last_cull_valid = false
     pipe.stats.vram_used_bytes = 0u64
     pipe.stats.vram_cap_bytes = 0u64
+    vtp_bump_context_epoch(mut pipe)
 }
 
 /// Returns `true` when `pipe` is initialized with a live shared quad EBO, a compiled terrain
@@ -2425,6 +2457,11 @@ pub fn VesselTerrainPipeline.set_sort_mode(
     mode: MdiSortMode,
 ) {
     pipe.sort_mode = mode
+}
+
+priv fn vtp_bump_context_epoch(mut pipe: VesselTerrainPipeline) {
+    let next: u64 = std.u64.wrapping_add(pipe.context_epoch, 1u64)
+    pipe.context_epoch = if next == 0u64 { 1u64 } else { next }
 }
 
 priv fn vtp_rebuild_mmdl2_tables(mut pipe: VesselTerrainPipeline) {
@@ -2612,6 +2649,7 @@ pub fn VesselTerrainPipeline.set_block_entity_lut(
     }
     pipe.emit_mc_entity = want_emit
     pipe.block_entity_lut_epoch = epoch
+    vtp_bump_context_epoch(mut pipe)
     vtp_requeue_raw_sections(mut pipe)
     true
 }
@@ -2635,6 +2673,7 @@ pub fn VesselTerrainPipeline.clear_block_entity_lut(
     pipe.emit_mc_entity = false
     pipe.block_entity_lut_epoch = 0u32
     pipe.block_entity_lut.clear()
+    vtp_bump_context_epoch(mut pipe)
     let ri: u64 = 0u64
     while ri < pipe.regions.len() {
         vtp_clear_region_entity_vbo(mut pipe.regions[ri])
@@ -2658,6 +2697,7 @@ pub fn VesselTerrainPipeline.set_mmdl2_pack(
     }
     pipe.mmdl2_pack = move pack
     vtp_rebuild_mmdl2_tables(mut pipe)
+    vtp_bump_context_epoch(mut pipe)
     vtp_unpark_oversized(mut pipe, true)
 }
 
@@ -2673,6 +2713,7 @@ pub fn VesselTerrainPipeline.clear_mmdl2_pack(mut pipe: VesselTerrainPipeline) {
     pipe.mmdl2_pack = chunk.Mmdl2Pack.new()
     pipe.mmdl2_flags_lut.clear()
     pipe.mmdl2_table = chunk.BlockModelTable.new()
+    vtp_bump_context_epoch(mut pipe)
     let cfg: TerrainPipelineConfig = TerrainPipelineConfig.copy_of(pipe.config)
     let ri: u64 = 0u64
     while ri < pipe.regions.len() {
@@ -4552,13 +4593,60 @@ priv fn vtp_commit_section_mesh_inner(
             entity_bytes = eb
         }
     }
+    let up_staging: Vec<u8> = std.mem.replace<Vec<u8>>(mut pipe.upload_staging, Vec.new<u8>())
+    let ent_staging: Vec<u8> = std.mem.replace<Vec<u8>>(mut pipe.entity_staging, Vec.new<u8>())
+    let tl_staging: Vec<chunk.TranslucentQuad> = std.mem.replace<Vec<chunk.TranslucentQuad>>(
+        mut pipe.tl_build_scratch,
+        Vec.new<chunk.TranslucentQuad>(),
+    )
+    let fin: (bool, u64, u32, u32, bool) = vtp_upload_and_finalize_section_mesh(
+        mut pipe,
+        ru,
+        slot,
+        had_mesh,
+        key,
+        generation,
+        mask_clean,
+        total_quads,
+        up_staging.view_of()[0u64..total_bytes],
+        ent_staging.view_of()[0u64..entity_bytes],
+        emit_ent,
+        tl_staging.view_of(),
+        first_verts,
+        quad_counts,
+        is_raw,
+    )
+    pipe.tl_build_scratch = move tl_staging
+    pipe.entity_staging = move ent_staging
+    pipe.upload_staging = move up_staging
+    fin
+}
+
+priv fn vtp_upload_and_finalize_section_mesh(
+    mut pipe: VesselTerrainPipeline,
+    ru: u64,
+    slot: u64,
+    had_mesh: bool,
+    key: chunk.SectionKey,
+    generation: u64,
+    mask_clean: u64,
+    total_quads: u32,
+    packed_verts: [u8],
+    packed_entities: [u8],
+    emit_ent: bool,
+    tl_quads: [chunk.TranslucentQuad],
+    first_verts: [u32; 28],
+    quad_counts: [u32; 28],
+    is_raw: bool,
+) -> (bool, u64, u32, u32, bool) needs { gl_api.GlDispatch } {
+    let total_bytes: u64 = packed_verts.len()
     let shared_buf: u32 = pipe.shared_ebo.buf
     let up_res: (bool, u32, u32) = vtp_upload_section_bytes_with_entities(
         mut pipe.regions[ru],
         slot,
         shared_buf,
-        pipe.upload_staging.view_of()[0u64..total_bytes],
-        pipe.entity_staging.view_of()[0u64..entity_bytes],
+        packed_verts,
+        packed_entities,
         emit_ent,
         mut pipe.copy_ops.view_of_mut(),
     )
@@ -4578,11 +4666,11 @@ priv fn vtp_commit_section_mesh_inner(
         return (false, 0u64, up_res.1, up_res.2, false)
     }
 
-    let tl_overflow: bool = pipe.tl_build_scratch.len() > pipe.sorter.max_quads
+    let tl_overflow: bool = tl_quads.len() > pipe.sorter.max_quads
     let tl_ok: bool = vtp_rebuild_region_tl_ebo(
         mut pipe.regions[ru],
         slot,
-        pipe.tl_build_scratch.view_of(),
+        tl_quads,
         tl_overflow,
     )
     if !tl_ok {
@@ -5078,6 +5166,28 @@ pub fn VesselTerrainPipeline.mmdl2_batch_step(
     max_empty_step: u32,
     max_pop_hint: u32,
 ) -> (u32, u32, bool) needs { gl_api.GlDispatch } {
+    vtp_mmdl2_batch_step_inner(mut pipe, max_non_empty, max_empty_step, max_pop_hint, false)
+}
+
+/// Processes up to `max_non_empty` non-empty immediate-lane queued sections (leaving the async
+/// lane untouched) inside an active `mmdl2_batch_begin` session. Returns
+/// `(rebuilt_delta, tried_delta, more_possible)`.
+pub fn VesselTerrainPipeline.mmdl2_batch_step_immediate(
+    mut pipe: VesselTerrainPipeline,
+    max_non_empty: u32,
+    max_empty_step: u32,
+    max_pop_hint: u32,
+) -> (u32, u32, bool) needs { gl_api.GlDispatch } {
+    vtp_mmdl2_batch_step_inner(mut pipe, max_non_empty, max_empty_step, max_pop_hint, true)
+}
+
+priv fn vtp_mmdl2_batch_step_inner(
+    mut pipe: VesselTerrainPipeline,
+    max_non_empty: u32,
+    max_empty_step: u32,
+    max_pop_hint: u32,
+    immediate_only: bool,
+) -> (u32, u32, bool) needs { gl_api.GlDispatch } {
     if max_non_empty == 0u32 && max_empty_step == 0u32 {
         return (0u32, 0u32, false)
     }
@@ -5139,8 +5249,8 @@ pub fn VesselTerrainPipeline.mmdl2_batch_step(
     while tried < max_non_empty && empty_step < max_empty_step && empty_total < 256u32 {
         if pos >= blen {
             let has_imm: bool = pipe.scheduler.stats.queued_immediate > 0u64
-            let rem_async_sec: u32 = pipe.budget.remaining_async_sections()
-            let has_async: bool = pipe.scheduler.stats.queued_async > 0u64 && rem_async_sec > 0u32
+            let rem_async_sec: u32 = if immediate_only { 0u32 } else { pipe.budget.remaining_async_sections() }
+            let has_async: bool = !immediate_only && pipe.scheduler.stats.queued_async > 0u64 && rem_async_sec > 0u32
             if !has_imm && !has_async {
                 more_possible = false
                 break
@@ -7167,4 +7277,851 @@ pub fn VesselTerrainPipeline.render_pass_with_textures(
     pipe.atlas_tex = prev_atlas
     pipe.lightmap_tex = prev_lightmap
     stats
+}
+
+// ---------------------------------------------------------------------------
+// 8. Pure-data 3-stage async terrain meshing (`caps: []`, zero GL on workers)
+// ---------------------------------------------------------------------------
+
+priv fn vtp_clone_slice<T: std.Copy>(src: [T]) -> Vec<T> {
+    let n: u64 = src.len()
+    let out: Vec<T> = Vec.with_capacity<T>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let item: T = src[i]
+        out.push(item)
+        i += 1u64
+    }
+    out
+}
+
+/// Immutable, shareable snapshot of baked block models and optional `mc_Entity` lookup table
+/// consumed read-only by background meshing worker threads.
+pub struct VtpMeshContext {
+    /// Monotonic `VesselTerrainPipeline` context version when this snapshot was cloned.
+    pub epoch: u64,
+    /// Decoded `MMDL2` baked-model and biome-color pack.
+    pub pack: chunk.Mmdl2Pack,
+    /// Dense `BlockModelTable` for fast-cube states in `pack`.
+    pub table: chunk.BlockModelTable,
+    /// Per-block-state `mc_Entity` lookup table (empty when `emit_entities` is `false`).
+    pub entity_lut: Vec<u16>,
+    /// True when worker threads should emit parallel 2 B/vertex `mc_Entity` sidecars.
+    pub emit_entities: bool,
+}
+
+/// Returns an empty `VtpMeshContext` with `epoch == 0`.
+pub fn VtpMeshContext.empty() -> VtpMeshContext {
+    VtpMeshContext {
+        epoch: 0u64,
+        pack: chunk.Mmdl2Pack.new(),
+        table: chunk.BlockModelTable.new(),
+        entity_lut: Vec.new<u16>(),
+        emit_entities: false,
+    }
+}
+
+/// Reusable per-task heap buffer bundle recycled across async section meshing jobs to avoid
+/// steady-state allocations on both the render thread and background workers.
+pub struct VtpMeshScratch {
+    /// 28-bucket intermediate vertex scratch filled by `fast_mesher`.
+    pub scratch: chunk.MesherScratch,
+    /// Single heap-backed `PaddedSection18` (46.7 KiB) holding the extracted section and halos.
+    pub section: Vec<chunk.PaddedSection18>,
+    /// True when `section[0]` is already zeroed with `TINT_WHITE` biome tints.
+    pub section_clean: bool,
+    /// Packed 20 B `TerrainVertex20` byte stream produced by `vtp_execute_mesh_task`.
+    pub upload_bytes: Vec<u8>,
+    /// Packed 2 B/vertex little-endian `mc_Entity` sidecar matching `upload_bytes`.
+    pub entity_bytes: Vec<u8>,
+    /// Extracted translucent quads ready for `TranslucentSubCellSorter` and `tl_ebo` upload.
+    pub tl_quads: Vec<chunk.TranslucentQuad>,
+}
+
+/// Allocates a warm `VtpMeshScratch` with `VTP_ASYNC_SCRATCH_QUADS` reserved per bucket.
+pub fn VtpMeshScratch.new() -> VtpMeshScratch {
+    let sec: Vec<chunk.PaddedSection18> = Vec.with_capacity<chunk.PaddedSection18>(1u64)
+    sec.push(chunk.PaddedSection18.new())
+    VtpMeshScratch {
+        scratch: chunk.MesherScratch.with_quad_capacity(VTP_ASYNC_SCRATCH_QUADS),
+        section: move sec,
+        section_clean: true,
+        upload_bytes: Vec.new<u8>(),
+        entity_bytes: Vec.new<u8>(),
+        tl_quads: Vec.with_capacity<chunk.TranslucentQuad>(8u64),
+    }
+}
+
+/// Self-contained async section meshing job extracted on the render thread and executed on a
+/// background worker thread with no mutable aliasing back into `VesselTerrainPipeline`.
+pub struct VtpMeshTask {
+    /// Target section coordinate key.
+    pub key: chunk.SectionKey,
+    /// Scheduler generation stamped when this job was popped.
+    pub generation: u64,
+    /// Pipeline context epoch active when this snapshot was extracted.
+    pub context_epoch: u64,
+    /// True when `biome_ids` holds valid `4x4x4` section biome IDs.
+    pub has_biomes: bool,
+    /// `4x4x4` `YZX` biome IDs resolved against `VtpMeshContext.pack.biomes` on the worker.
+    pub biome_ids: [u32; 64],
+    /// Owned scratch bundle whose `section[0]` holds the extracted interior and 26 halos.
+    pub scratch: VtpMeshScratch,
+}
+
+/// Completed, pre-packed section mesh returned from a background worker thread to the render
+/// thread for budgeted GPU upload and region-arena commit.
+pub struct VtpMeshResult {
+    /// Target section coordinate key.
+    pub key: chunk.SectionKey,
+    /// Scheduler generation stamped when this job was popped.
+    pub generation: u64,
+    /// Pipeline context epoch used to mesh this section.
+    pub context_epoch: u64,
+    /// 36-bit face-pair cave visibility mask computed on the worker thread.
+    pub vis_mask_36: u64,
+    /// Total quads emitted across all 28 `(pass, facing)` buckets.
+    pub total_quads: u32,
+    /// Valid prefix byte length inside `scratch.upload_bytes`.
+    pub total_bytes: u64,
+    /// Valid prefix byte length inside `scratch.entity_bytes` (`0` when absent).
+    pub entity_byte_len: u64,
+    /// True when the mesher exceeded its quad budget and the section must be parked oversized.
+    pub overflowed: bool,
+    /// Starting vertex index for each of the 28 buckets inside `scratch.upload_bytes`.
+    pub first_verts: [u32; 28],
+    /// Quad count for each of the 28 buckets inside `scratch.upload_bytes`.
+    pub quad_counts: [u32; 28],
+    /// Owned scratch bundle holding the packed vertex, entity, and translucent quad output.
+    pub scratch: VtpMeshScratch,
+}
+
+/// Outcome returned by `VesselTerrainPipeline.commit_async_result`.
+pub struct VtpAsyncCommitOutcome {
+    /// One of `VTP_ASYNC_COMMITTED`, `VTP_ASYNC_STALE`, `VTP_ASYNC_PARKED`,
+    /// `VTP_ASYNC_DEFERRED_BUDGET`, or `VTP_ASYNC_FAILED_REQUEUED`.
+    pub status: u8,
+    /// Vertex bytes uploaded to the GPU when `status == VTP_ASYNC_COMMITTED`.
+    pub bytes_uploaded: u64,
+    /// True when `total_quads > 0` on a committed result.
+    pub is_non_empty: bool,
+    /// Dimension identifier of the committed section.
+    pub dim: i32,
+    /// Returned unchanged when `status == VTP_ASYNC_DEFERRED_BUDGET` so the caller can keep it queued.
+    pub deferred: Option<VtpMeshResult>,
+    /// Recycled scratch buffer when `deferred` is `.None`.
+    pub scratch: Option<VtpMeshScratch>,
+}
+
+/// Returns the current monotonic context epoch of `pipe`.
+@budget(max_heap_allocs: 0)
+pub fn VesselTerrainPipeline.context_epoch(pipe: VesselTerrainPipeline) -> u64 {
+    pipe.context_epoch
+}
+
+/// Clones the active `MMDL2` pack, `BlockModelTable`, and `mc_Entity` lookup table into an
+/// immutable `VtpMeshContext` for background worker threads. Call only when `context_epoch` changes.
+pub fn VesselTerrainPipeline.clone_mesh_context(pipe: VesselTerrainPipeline) -> VtpMeshContext {
+    let pack_copy: chunk.Mmdl2Pack = chunk.Mmdl2Pack {
+        flags: pipe.mmdl2_pack.flags,
+        states: vtp_clone_slice<chunk.Mmdl2StateEntry>(pipe.mmdl2_pack.states.view_of()),
+        variants: vtp_clone_slice<chunk.Mmdl2Variant>(pipe.mmdl2_pack.variants.view_of()),
+        quads: vtp_clone_slice<chunk.Mmdl2Quad>(pipe.mmdl2_pack.quads.view_of()),
+        biomes: vtp_clone_slice<chunk.Mmdl2BiomeColor>(pipe.mmdl2_pack.biomes.view_of()),
+    }
+    let table_copy: chunk.BlockModelTable = chunk.BlockModelTable {
+        entries: vtp_clone_slice<chunk.BlockAppearance>(pipe.mmdl2_table.entries.view_of()),
+    }
+    let ent_copy: Vec<u16> = if pipe.emit_mc_entity {
+        vtp_clone_slice<u16>(pipe.block_entity_lut.view_of())
+    } else {
+        Vec.new<u16>()
+    }
+    VtpMeshContext {
+        epoch: pipe.context_epoch,
+        pack: move pack_copy,
+        table: move table_copy,
+        entity_lut: move ent_copy,
+        emit_entities: pipe.emit_mc_entity,
+    }
+}
+
+/// Returns the squared section-grid distance from `(cam_sx, cam_sy, cam_sz)` to `res.key`.
+@budget(max_heap_allocs: 0)
+pub fn vtp_mesh_result_dist_sq(res: VtpMeshResult, cam_sx: i32, cam_sy: i32, cam_sz: i32) -> u64 {
+    let dx: i64 = res.key.sx.to_i64() - cam_sx.to_i64()
+    let dy: i64 = res.key.sy.to_i64() - cam_sy.to_i64()
+    let dz: i64 = res.key.sz.to_i64() - cam_sz.to_i64()
+    let ax: u64 = if dx < 0i64 { (-dx).to_u64() } else { dx.to_u64() }
+    let ay: u64 = if dy < 0i64 { (-dy).to_u64() } else { dy.to_u64() }
+    let az: u64 = if dz < 0i64 { (-dz).to_u64() } else { dz.to_u64() }
+    prim.sat_add_u64(prim.sat_add_u64(ax * ax, ay * ay), az * az)
+}
+
+/// Returns the section's `(dim, sx, sy, sz)` coordinates for `res`.
+@budget(max_heap_allocs: 0)
+pub fn vtp_mesh_result_coords(res: VtpMeshResult) -> (i32, i32, i32, i32) {
+    (res.key.dim, res.key.sx, res.key.sy, res.key.sz)
+}
+
+/// Returns the section's `(dim, sx, sy, sz)` coordinates for `task`.
+@budget(max_heap_allocs: 0)
+pub fn vtp_mesh_task_coords(task: VtpMeshTask) -> (i32, i32, i32, i32) {
+    (task.key.dim, task.key.sx, task.key.sy, task.key.sz)
+}
+
+/// Executes Stage 2 of async terrain meshing on a worker thread (pure CPU, zero GL, zero locks):
+/// meshes `task.scratch.section[0]`, computes 36-bit cave visibility, packs 20 B
+/// `TerrainVertex20` buckets plus optional `mc_Entity` sidecars and translucent quads, and
+/// resets `section[0]` to a clean all-air buffer for the next extraction.
+pub fn vtp_execute_mesh_task(ctx: VtpMeshContext, move task: VtpMeshTask) -> VtpMeshResult {
+    let key: chunk.SectionKey = task.key
+    let generation: u64 = task.generation
+    let context_epoch: u64 = task.context_epoch
+    let has_biomes: bool = task.has_biomes
+    let biome_ids: [u32; 64] = task.biome_ids
+    let bundle: VtpMeshScratch = move task.scratch
+    let first_verts: [u32; 28] = [0u32; 28]
+    let quad_counts: [u32; 28] = [0u32; 28]
+    bundle.tl_quads.clear()
+
+    let slot_opt: Option<u8> = vtp_checked_section_slot(key.sx, key.sy, key.sz)
+    let can_mesh: bool = !bundle.section.is_empty() && slot_opt.is_some()
+    let is_air: bool = if can_mesh { bundle.section[0u64].is_all_air() } else { true }
+    if !can_mesh || is_air {
+        if !bundle.section.is_empty() && !bundle.section_clean {
+            bundle.section[0u64].clear()
+            bundle.section_clean = true
+        }
+        if bundle.scratch.total_quads > 0u32 || bundle.scratch.overflowed {
+            bundle.scratch.clear()
+        }
+        bundle.scratch.overflowed = false
+        return VtpMeshResult {
+            key: key,
+            generation: generation,
+            context_epoch: context_epoch,
+            vis_mask_36: CAVE_VIS_ALL,
+            total_quads: 0u32,
+            total_bytes: 0u64,
+            entity_byte_len: 0u64,
+            overflowed: false,
+            first_verts: first_verts,
+            quad_counts: quad_counts,
+            scratch: move bundle,
+        }
+    }
+
+    let slot_u8: u8 = match slot_opt {
+        .Some(v) => v,
+        .None => 0u8,
+    }
+    let white: [u32; 256] = [chunk.TINT_WHITE; 256]
+    let _meshed_quads: u32 = if has_biomes && !ctx.pack.biomes.is_empty() {
+        let grass: [u32; 256] = [chunk.TINT_WHITE; 256]
+        let foliage: [u32; 256] = [chunk.TINT_WHITE; 256]
+        let water: [u32; 256] = [chunk.TINT_WHITE; 256]
+        vtp_fill_biome_columns_from_ids(biome_ids, ctx.pack, mut grass, mut foliage, mut water)
+        vtp_mesh_job_section(
+            bundle.section[0u64],
+            ctx.table,
+            ctx.pack,
+            key,
+            grass,
+            foliage,
+            water,
+            ctx.emit_entities,
+            ctx.entity_lut.view_of(),
+            mut bundle.scratch,
+        )
+    } else {
+        vtp_mesh_job_section(
+            bundle.section[0u64],
+            ctx.table,
+            ctx.pack,
+            key,
+            white,
+            white,
+            white,
+            ctx.emit_entities,
+            ctx.entity_lut.view_of(),
+            mut bundle.scratch,
+        )
+    }
+
+    if bundle.scratch.overflowed {
+        bundle.scratch.overflowed = false
+        bundle.section[0u64].clear()
+        bundle.section_clean = true
+        return VtpMeshResult {
+            key: key,
+            generation: generation,
+            context_epoch: context_epoch,
+            vis_mask_36: CAVE_VIS_ALL,
+            total_quads: 0u32,
+            total_bytes: 0u64,
+            entity_byte_len: 0u64,
+            overflowed: true,
+            first_verts: first_verts,
+            quad_counts: quad_counts,
+            scratch: move bundle,
+        }
+    }
+
+    let vis: u64 = chunk.compute_cave_visibility_36bit(bundle.section[0u64])
+    bundle.section[0u64].clear()
+    bundle.section_clean = true
+
+    let total_quads: u32 = bundle.scratch.total_quads
+    let total_bytes: u64 = 0u64
+    let entity_byte_len: u64 = 0u64
+    if total_quads > 0u32 {
+        total_bytes = vtp_pack_scratch_to_tv20(
+            bundle.scratch,
+            slot_u8,
+            mut bundle.upload_bytes,
+            mut bundle.tl_quads,
+            mut first_verts,
+            mut quad_counts,
+        )
+        if ctx.emit_entities
+            && bundle.scratch.emit_mc_entity
+            && bundle.scratch.total_entity_bytes() == total_bytes / 10u64
+        {
+            let eb: u64 = total_bytes / 10u64
+            vtp_ensure_u8_len(mut bundle.entity_bytes, std.num.max<u64>(eb, 128u64))
+            let packed_e: u64 = bundle.scratch.pack_entities_le_into(mut bundle.entity_bytes.view_of_mut())
+            if packed_e == eb {
+                entity_byte_len = eb
+            }
+        }
+    }
+
+    VtpMeshResult {
+        key: key,
+        generation: generation,
+        context_epoch: context_epoch,
+        vis_mask_36: vis,
+        total_quads: total_quads,
+        total_bytes: total_bytes,
+        entity_byte_len: entity_byte_len,
+        overflowed: false,
+        first_verts: first_verts,
+        quad_counts: quad_counts,
+        scratch: move bundle,
+    }
+}
+
+/// Prepares `pipe` for one frame's async terrain meshing pass by unparking eligible oversized
+/// and region-capacity waiters. Returns `true` when `pipe` is initialized with an active `MMDL2` pack.
+pub fn VesselTerrainPipeline.async_prepare(mut pipe: VesselTerrainPipeline) -> bool {
+    if !pipe.initialized
+        || pipe.shared_ebo.buf == 0u32
+        || !VesselTerrainPipeline.has_mmdl2_pack(pipe)
+    {
+        return false
+    }
+    vtp_unpark_oversized(mut pipe, false)
+    vtp_unpark_region_waiters(mut pipe)
+    true
+}
+
+/// Pops up to `max_tasks` closest-first async dirty sections, committing all-air sections
+/// immediately (up to `max_empty`) without dispatching them to workers, and appending
+/// self-contained `VtpMeshTask` snapshots into `out_tasks` using recycled buffers from
+/// `free_scratches` (allocating lazily when empty).
+///
+/// Returns `(empty_committed, last_dim, more_possible)`. Callers must invoke
+/// `refresh_cull_grid_if_dirty` once after finishing the frame's commit and extract loops.
+pub fn VesselTerrainPipeline.extract_async_mmdl2_batch(
+    mut pipe: VesselTerrainPipeline,
+    max_tasks: u32,
+    max_empty: u32,
+    mut free_scratches: Vec<VtpMeshScratch>,
+    mut out_tasks: Vec<VtpMeshTask>,
+) -> (u32, i32, bool) needs { gl_api.GlDispatch } {
+    if (max_tasks == 0u32 && max_empty == 0u32)
+        || !pipe.initialized
+        || pipe.shared_ebo.buf == 0u32
+        || !VesselTerrainPipeline.has_mmdl2_pack(pipe)
+        || pipe.scheduler.stats.queued_async == 0u64
+    {
+        return (0u32, pipe.cull_grid_dim, false)
+    }
+
+    let flags_lut: Vec<u8> = std.mem.replace<Vec<u8>>(mut pipe.mmdl2_flags_lut, Vec.new<u8>())
+    let raw_store: VtpRawSectionStore = std.mem.replace<VtpRawSectionStore>(
+        mut pipe.raw_sections,
+        vtp_raw_store_new(),
+    )
+    let retry_jobs: Vec<VtpDeferredJob> = std.mem.replace<Vec<VtpDeferredJob>>(
+        mut pipe.retry_jobs,
+        Vec.new<VtpDeferredJob>(),
+    )
+    retry_jobs.clear()
+    let jobs: Vec<chunk.MeshJob> = std.mem.replace<Vec<chunk.MeshJob>>(
+        mut pipe.job_scratch,
+        Vec.new<chunk.MeshJob>(),
+    )
+    while jobs.len() < VTP_JOB_BATCH_CAP {
+        jobs.push(chunk.MeshJob.empty())
+    }
+
+    let cam_sx: i32 = pipe.cam_sx
+    let cam_sy: i32 = pipe.cam_sy
+    let cam_sz: i32 = pipe.cam_sz
+    let ctx_epoch: u64 = pipe.context_epoch
+    let added: u32 = 0u32
+    let empty_tried: u32 = 0u32
+    let empty_committed: u32 = 0u32
+    let last_dim: i32 = pipe.cull_grid_dim
+    let more_possible: bool = true
+    let pos: u64 = 0u64
+    let blen: u64 = 0u64
+    let empty_verts: [u8; 0] = []
+    let empty_ents: [u8; 0] = []
+    let empty_tl: [chunk.TranslucentQuad; 0] = []
+    let zero_arr: [u32; 28] = [0u32; 28]
+
+    while added < max_tasks && empty_tried < max_empty {
+        if pos >= blen {
+            if pipe.scheduler.stats.queued_async == 0u64 {
+                more_possible = false
+                break
+            }
+            let rem_tasks: u32 = max_tasks - added
+            let want_u32: u32 = if pipe.gen_exhausted {
+                1u32
+            } else {
+                std.num.min<u64>(rem_tasks.to_u64(), VTP_JOB_BATCH_CAP).to_u32()
+            }
+            let popped: u32 = chunk.pop_async_batch(
+                mut pipe.scheduler,
+                cam_sx,
+                cam_sy,
+                cam_sz,
+                want_u32,
+                mut jobs.view_of_mut(),
+            )
+            if popped == 0u32 {
+                more_possible = false
+                break
+            }
+            pos = 0u64
+            blen = popped.to_u64()
+        }
+        let job: chunk.MeshJob = jobs[pos]
+        pos += 1u64
+        if job.generation == std.u64.MAX {
+            pipe.gen_exhausted = true
+        }
+        if vtp_checked_section_slot(job.key.sx, job.key.sy, job.key.sz).is_none() {
+            let _: bool = chunk.release_dispatch(mut pipe.scheduler, job.key, job.generation)
+            continue
+        }
+        let is_provider_owned: bool = vtp_key_set_contains(pipe.provider_keys, job.key)
+        let raw_idx: u64 = if is_provider_owned { VTP_RAW_NONE } else { vtp_raw_find(raw_store, job.key) }
+        if raw_idx == VTP_RAW_NONE {
+            if is_provider_owned || vtp_is_section_tracked(pipe, job.key) {
+                retry_jobs.push(VtpDeferredJob {
+                    key: job.key,
+                    generation: job.generation,
+                    immediate: false,
+                })
+            } else {
+                let _: bool = chunk.on_section_unload(mut pipe.scheduler, job.key)
+                vtp_key_set_remove_key(mut pipe.sched_keys, job.key)
+                vtp_key_set_remove_key(mut pipe.provider_keys, job.key)
+                empty_tried += 1u32
+            }
+            continue
+        }
+        if raw_store.entries[raw_idx].non_air_count == 0u16 {
+            empty_tried += 1u32
+            if !pipe.budget.try_consume(0u64, false) {
+                retry_jobs.push(VtpDeferredJob {
+                    key: job.key,
+                    generation: job.generation,
+                    immediate: false,
+                })
+                continue
+            }
+            let cres: (bool, u64, u32, u32, bool) = vtp_commit_packed_mesh_inner(
+                mut pipe,
+                job.key,
+                job.generation,
+                CAVE_VIS_ALL,
+                0u32,
+                false,
+                empty_verts,
+                empty_ents,
+                false,
+                empty_tl,
+                zero_arr,
+                zero_arr,
+                true,
+            )
+            if cres.0 {
+                pipe.stats.rebuilds_async = prim.sat_add_u64(pipe.stats.rebuilds_async, 1u64)
+                empty_committed += 1u32
+                last_dim = job.key.dim
+            } else {
+                vtp_refund_async_budget(mut pipe.budget, 0u64)
+                if !cres.4 && pipe.scheduler.generation_of(job.key) == job.generation {
+                    if !vtp_region_capacity_available(pipe, job.key) {
+                        vtp_retire_parked_job(mut pipe.scheduler, job.key, job.generation)
+                        vtp_deferred_upsert(mut pipe.parked_region, job.key, job.generation, false)
+                    } else {
+                        retry_jobs.push(VtpDeferredJob {
+                            key: job.key,
+                            generation: job.generation,
+                            immediate: false,
+                        })
+                    }
+                }
+            }
+            continue
+        }
+
+        let bundle: VtpMeshScratch = if !free_scratches.is_empty() {
+            try { free_scratches.pop()? } catch { std.NotFound { .. } => VtpMeshScratch.new() }
+        } else {
+            VtpMeshScratch.new()
+        }
+        if bundle.section.is_empty() {
+            bundle.section.push(chunk.PaddedSection18.new())
+            bundle.section_clean = true
+        } else if !bundle.section_clean {
+            bundle.section[0u64].clear()
+            bundle.section_clean = true
+        }
+        vtp_raw_fill_padded_with_halos(
+            raw_store,
+            raw_idx,
+            job.key,
+            flags_lut.view_of(),
+            mut bundle.section[0u64],
+        )
+        bundle.section_clean = false
+        out_tasks.push(VtpMeshTask {
+            key: job.key,
+            generation: job.generation,
+            context_epoch: ctx_epoch,
+            has_biomes: raw_store.entries[raw_idx].has_biomes,
+            biome_ids: raw_store.entries[raw_idx].biome_ids,
+            scratch: move bundle,
+        })
+        added += 1u32
+    }
+
+    while pos < blen {
+        let rem_job: chunk.MeshJob = jobs[pos]
+        retry_jobs.push(VtpDeferredJob {
+            key: rem_job.key,
+            generation: rem_job.generation,
+            immediate: false,
+        })
+        pos += 1u64
+    }
+    vtp_flush_retry_jobs(mut pipe, mut retry_jobs)
+    pipe.job_scratch = move jobs
+    pipe.retry_jobs = move retry_jobs
+    pipe.raw_sections = move raw_store
+    pipe.mmdl2_flags_lut = move flags_lut
+    if pipe.scheduler.stats.queued_async == 0u64 {
+        more_possible = false
+    }
+    (empty_committed, last_dim, more_possible)
+}
+
+priv fn vtp_commit_packed_mesh_inner(
+    mut pipe: VesselTerrainPipeline,
+    key: chunk.SectionKey,
+    generation: u64,
+    vis_mask_36: u64,
+    total_quads: u32,
+    overflowed: bool,
+    packed_verts: [u8],
+    packed_entities: [u8],
+    emit_ent: bool,
+    tl_quads: [chunk.TranslucentQuad],
+    first_verts: [u32; 28],
+    quad_counts: [u32; 28],
+    is_raw: bool,
+) -> (bool, u64, u32, u32, bool) needs { gl_api.GlDispatch } {
+    if !pipe.initialized || pipe.shared_ebo.buf == 0u32 {
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+    let cur_gen: u64 = pipe.scheduler.generation_of(key)
+    if cur_gen == std.u64.MAX {
+        pipe.gen_exhausted = true
+    }
+    if generation == 0u64 || cur_gen == 0u64 || generation != cur_gen {
+        let _: bool = chunk.commit_result(mut pipe.scheduler, key, generation, 0u64, 0u32)
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        return (false, 0u64, 0u32, 0u32, true)
+    }
+
+    let rc: (i32, i32, i32) = region_coord_for_section(key.sx, key.sy, key.sz)
+    let .Some(slot_u8) = vtp_checked_section_slot(key.sx, key.sy, key.sz) else {
+        let _: bool = chunk.release_dispatch(mut pipe.scheduler, key, generation)
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+    let slot: u64 = slot_u8.to_u64()
+    let rkey: u64 = pack_region_key(rc.0, rc.1, rc.2)
+    let existing_ri: u32 = vtp_find_region(pipe.regions.view_of(), key.dim, rkey)
+    if existing_ri != VTP_REGION_NONE {
+        let prev_gen: u64 = pipe.regions[existing_ri.to_u64()].sec_gen[slot]
+        if generation <= prev_gen {
+            let _: bool = chunk.release_dispatch(mut pipe.scheduler, key, generation)
+            pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+            return (false, 0u64, 0u32, 0u32, true)
+        }
+    }
+
+    if vtp_is_generation_parked(
+        pipe.parked_oversized.view_of(),
+        pipe.parked_region.view_of(),
+        key,
+        generation,
+    ) || (!pipe.scheduler.is_queued(key) && !pipe.scheduler.is_in_flight(key)) {
+        let _: bool = chunk.release_dispatch(mut pipe.scheduler, key, generation)
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        return (false, 0u64, 0u32, 0u32, true)
+    }
+
+    if overflowed {
+        vtp_key_set_insert(mut pipe.sched_keys, key)
+        if !is_raw {
+            vtp_key_set_insert(mut pipe.provider_keys, key)
+        }
+        vtp_retire_parked_job(mut pipe.scheduler, key, generation)
+        vtp_parked_upsert(mut pipe.parked_oversized, key, generation, VTP_PARKED_OVERFLOW_BYTES)
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+
+    let ri: u32 = vtp_acquire_region(mut pipe, key.dim, rc.0, rc.1, rc.2)
+    if ri == VTP_REGION_NONE {
+        let _: bool = chunk.release_dispatch(mut pipe.scheduler, key, generation)
+        return (false, 0u64, 0u32, 0u32, false)
+    }
+    let ru: u64 = ri.to_u64()
+    if pipe.regions[ru].arena.gpu_buf == 0u32
+        && (pipe.regions[ru].region_vbo != 0u32
+            || pipe.regions[ru].entity_vbo != 0u32
+            || pipe.regions[ru].region_vao != 0u32
+            || pipe.regions[ru].origin_ubo != 0u32
+            || pipe.regions[ru].tl_ebo != 0u32)
+    {
+        vtp_destroy_region_gpu(mut pipe.regions[ru])
+    }
+    let mask_clean: u64 = vis_mask_36 & CAVE_VIS_ALL
+
+    if total_quads == 0u32 {
+        let active_sec: u32 = pipe.active_sections
+        let _: bool = vtp_free_section_mesh(mut pipe.regions[ru], slot, mut active_sec)
+        pipe.active_sections = active_sec
+        vtp_region_record_section_meta(mut pipe.regions[ru], slot, key, generation, mask_clean, 0u32, false)
+        let committed: bool = chunk.commit_result(mut pipe.scheduler, key, generation, mask_clean, 0u32)
+        if !committed {
+            pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+            return (false, 0u64, 0u32, 0u32, true)
+        }
+        vtp_key_set_insert(mut pipe.sched_keys, key)
+        if !is_raw {
+            vtp_key_set_insert(mut pipe.provider_keys, key)
+        }
+        pipe.cull_grid_dirty = true
+        vtp_sync_vram_stats(mut pipe)
+        return (true, 0u64, 0u32, 0u32, false)
+    }
+
+    let had_mesh: bool = pipe.regions[ru].sec_has_mesh[slot]
+    vtp_upload_and_finalize_section_mesh(
+        mut pipe,
+        ru,
+        slot,
+        had_mesh,
+        key,
+        generation,
+        mask_clean,
+        total_quads,
+        packed_verts,
+        packed_entities,
+        emit_ent,
+        tl_quads,
+        first_verts,
+        quad_counts,
+        is_raw,
+    )
+}
+
+priv fn vtp_async_outcome_done(
+    status: u8,
+    bytes: u64,
+    non_empty: bool,
+    dim: i32,
+    move scratch: VtpMeshScratch,
+) -> VtpAsyncCommitOutcome {
+    VtpAsyncCommitOutcome {
+        status: status,
+        bytes_uploaded: bytes,
+        is_non_empty: non_empty,
+        dim: dim,
+        deferred: .None,
+        scratch: .Some(move scratch),
+    }
+}
+
+/// Executes Stage 3 of async terrain meshing on the render thread for one pre-packed
+/// `VtpMeshResult`: drops stale generations before touching `pipe.budget`, enforces
+/// `pipe.budget` (returning `VTP_ASYNC_DEFERRED_BUDGET` with `res` intact when the frame
+/// budget is full so the caller does not discard completed work), and uploads non-empty meshes
+/// into the owning region VBO, optional `mc_Entity` VBO, and translucent EBO.
+pub fn VesselTerrainPipeline.commit_async_result(
+    mut pipe: VesselTerrainPipeline,
+    move res: VtpMeshResult,
+) -> VtpAsyncCommitOutcome needs { gl_api.GlDispatch } {
+    let key: chunk.SectionKey = res.key
+    let generation: u64 = res.generation
+    if !pipe.initialized || pipe.shared_ebo.buf == 0u32 {
+        vtp_retire_and_requeue_job(mut pipe, key, generation, false)
+        return vtp_async_outcome_done(VTP_ASYNC_FAILED_REQUEUED, 0u64, false, key.dim, move res.scratch)
+    }
+
+    let cur_gen: u64 = pipe.scheduler.generation_of(key)
+    if cur_gen == std.u64.MAX {
+        pipe.gen_exhausted = true
+    }
+    if generation == 0u64 || cur_gen == 0u64 || generation != cur_gen {
+        let _: bool = chunk.commit_result(mut pipe.scheduler, key, generation, 0u64, 0u32)
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        return vtp_async_outcome_done(VTP_ASYNC_STALE, 0u64, false, key.dim, move res.scratch)
+    }
+    let .Some(slot_u8) = vtp_checked_section_slot(key.sx, key.sy, key.sz) else {
+        let _: bool = chunk.release_dispatch(mut pipe.scheduler, key, generation)
+        return vtp_async_outcome_done(VTP_ASYNC_STALE, 0u64, false, key.dim, move res.scratch)
+    }
+    let rc: (i32, i32, i32) = region_coord_for_section(key.sx, key.sy, key.sz)
+    let existing_ri: u32 = vtp_find_region(pipe.regions.view_of(), key.dim, pack_region_key(rc.0, rc.1, rc.2))
+    if existing_ri != VTP_REGION_NONE {
+        let prev_gen: u64 = pipe.regions[existing_ri.to_u64()].sec_gen[slot_u8.to_u64()]
+        if generation <= prev_gen {
+            let _: bool = chunk.release_dispatch(mut pipe.scheduler, key, generation)
+            pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+            return vtp_async_outcome_done(VTP_ASYNC_STALE, 0u64, false, key.dim, move res.scratch)
+        }
+    }
+    if vtp_is_generation_parked(
+        pipe.parked_oversized.view_of(),
+        pipe.parked_region.view_of(),
+        key,
+        generation,
+    ) || (!pipe.scheduler.is_queued(key) && !pipe.scheduler.is_in_flight(key)) {
+        let _: bool = chunk.release_dispatch(mut pipe.scheduler, key, generation)
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        return vtp_async_outcome_done(VTP_ASYNC_STALE, 0u64, false, key.dim, move res.scratch)
+    }
+
+    if res.context_epoch != pipe.context_epoch
+        && pipe.emit_mc_entity
+        && res.total_bytes > 0u64
+        && res.entity_byte_len != res.total_bytes / 10u64
+    {
+        vtp_retire_and_requeue_job(mut pipe, key, generation, false)
+        pipe.stats.stale_dropped = prim.sat_add_u64(pipe.stats.stale_dropped, 1u64)
+        return vtp_async_outcome_done(VTP_ASYNC_STALE, 0u64, false, key.dim, move res.scratch)
+    }
+
+    if res.overflowed {
+        vtp_retire_parked_job(mut pipe.scheduler, key, generation)
+        vtp_parked_upsert(mut pipe.parked_oversized, key, generation, VTP_PARKED_OVERFLOW_BYTES)
+        return vtp_async_outcome_done(VTP_ASYNC_PARKED, 0u64, false, key.dim, move res.scratch)
+    }
+
+    let bytes: u64 = res.total_bytes
+    if !pipe.budget.try_consume(bytes, false) {
+        if bytes > pipe.budget.max_async_bytes {
+            vtp_retire_parked_job(mut pipe.scheduler, key, generation)
+            vtp_parked_upsert(mut pipe.parked_oversized, key, generation, bytes)
+            return vtp_async_outcome_done(VTP_ASYNC_PARKED, 0u64, false, key.dim, move res.scratch)
+        }
+        return VtpAsyncCommitOutcome {
+            status: VTP_ASYNC_DEFERRED_BUDGET,
+            bytes_uploaded: 0u64,
+            is_non_empty: false,
+            dim: key.dim,
+            deferred: .Some(move res),
+            scratch: .None,
+        }
+    }
+
+    let emit_ent: bool = pipe.emit_mc_entity
+    let ent_len: u64 = if emit_ent && res.entity_byte_len <= res.scratch.entity_bytes.len() {
+        res.entity_byte_len
+    } else {
+        0u64
+    }
+    let vert_len: u64 = if bytes <= res.scratch.upload_bytes.len() { bytes } else { 0u64 }
+    let eff_quads: u32 = if vert_len == bytes { res.total_quads } else { 0u32 }
+    let cres: (bool, u64, u32, u32, bool) = vtp_commit_packed_mesh_inner(
+        mut pipe,
+        key,
+        generation,
+        res.vis_mask_36,
+        eff_quads,
+        false,
+        res.scratch.upload_bytes.view_of()[0u64..vert_len],
+        res.scratch.entity_bytes.view_of()[0u64..ent_len],
+        emit_ent,
+        res.scratch.tl_quads.view_of(),
+        res.first_verts,
+        res.quad_counts,
+        true,
+    )
+    if cres.0 {
+        pipe.stats.rebuilds_async = prim.sat_add_u64(pipe.stats.rebuilds_async, 1u64)
+        return vtp_async_outcome_done(VTP_ASYNC_COMMITTED, cres.1, eff_quads > 0u32, key.dim, move res.scratch)
+    }
+    vtp_refund_async_budget(mut pipe.budget, bytes)
+    if cres.4 {
+        return vtp_async_outcome_done(VTP_ASYNC_STALE, 0u64, false, key.dim, move res.scratch)
+    }
+    if pipe.scheduler.generation_of(key) == generation {
+        if !vtp_region_capacity_available(pipe, key) {
+            vtp_retire_parked_job(mut pipe.scheduler, key, generation)
+            vtp_deferred_upsert(mut pipe.parked_region, key, generation, false)
+            return vtp_async_outcome_done(VTP_ASYNC_PARKED, 0u64, false, key.dim, move res.scratch)
+        }
+        vtp_retire_and_requeue_job(mut pipe, key, generation, false)
+        return vtp_async_outcome_done(VTP_ASYNC_FAILED_REQUEUED, 0u64, false, key.dim, move res.scratch)
+    }
+    vtp_async_outcome_done(VTP_ASYNC_STALE, 0u64, false, key.dim, move res.scratch)
+}
+
+/// Releases an unsubmitted `VtpMeshTask` back into `pipe.scheduler` (if still current) and
+/// returns its `VtpMeshScratch` buffer for reuse.
+pub fn VesselTerrainPipeline.requeue_async_task(
+    mut pipe: VesselTerrainPipeline,
+    move task: VtpMeshTask,
+) -> VtpMeshScratch {
+    vtp_retire_and_requeue_job(mut pipe, task.key, task.generation, false)
+    move task.scratch
+}
+
+/// Releases a deferred `VtpMeshResult` back into `pipe.scheduler` (if still current) and
+/// returns its `VtpMeshScratch` buffer for reuse.
+pub fn VesselTerrainPipeline.requeue_async_result(
+    mut pipe: VesselTerrainPipeline,
+    move res: VtpMeshResult,
+) -> VtpMeshScratch {
+    vtp_retire_and_requeue_job(mut pipe, res.key, res.generation, false)
+    move res.scratch
+}
+
+/// Rebuilds the dense cull grid for `dim` once when `pipe.cull_grid_dirty` is `true`.
+pub fn VesselTerrainPipeline.refresh_cull_grid_if_dirty(mut pipe: VesselTerrainPipeline, dim: i32) {
+    if pipe.cull_grid_dirty {
+        vtp_rebuild_cull_grid(mut pipe, dim)
+    }
 }

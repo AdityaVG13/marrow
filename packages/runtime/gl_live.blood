@@ -1136,6 +1136,12 @@ priv struct RtGlAux {
     pub terrain_replay_ops_this_frame: u64
     /// Runtime-tracked union of `wire.TERRAIN_PASS_BIT_*` passes with `> 0` draws on the active frame.
     pub terrain_drawn_pass_mask_frame: u32
+    /// Lazily allocated `std.hot` handle to `RtVtpAsyncHub` for background async terrain meshing (`0` when unused).
+    pub terrain_async_hub: u64
+    /// Total non-empty async terrain snapshots dispatched to worker threads during the active frame.
+    pub terrain_dispatched_this_frame: u32
+    /// Cumulative render-thread nanoseconds spent extracting/dispatching async terrain snapshots this frame.
+    pub terrain_dispatch_ns_this_frame: u64
     pub icon_atlas_bound: bool
     pub icon_sheet_gen: u32
     pub last_terrain_atlas_tex: u32
@@ -1273,6 +1279,9 @@ priv fn RtGlAux.new() -> RtGlAux {
         terrain_replay_ns_this_frame: 0u64,
         terrain_replay_ops_this_frame: 0u64,
         terrain_drawn_pass_mask_frame: 0u32,
+        terrain_async_hub: 0u64,
+        terrain_dispatched_this_frame: 0u32,
+        terrain_dispatch_ns_this_frame: 0u64,
         icon_atlas_bound: false,
         icon_sheet_gen: 0u32,
         last_terrain_atlas_tex: 0u32,
@@ -1546,6 +1555,8 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.terrain_replay_ns_this_frame = 0u64
     aux.terrain_replay_ops_this_frame = 0u64
     aux.terrain_drawn_pass_mask_frame = 0u32
+    aux.terrain_dispatched_this_frame = 0u32
+    aux.terrain_dispatch_ns_this_frame = 0u64
     aux.icon_atlas_bound = false
     aux.icon_sheet_gen = 0u32
     aux.last_terrain_atlas_tex = 0u32
@@ -1624,6 +1635,9 @@ priv fn rt_gl_aux_destroy_gpu() needs { gl_api.GlDispatch, RtC } {
     gpu.ItemIconAtlas.destroy_gpu(mut aux.icon_atlas)
     gpu.HudFbo.destroy_gpu(mut aux.hud_fbo)
     gpu.Batch3D.destroy(mut aux.batch3d)
+    let hub_h: u64 = aux.terrain_async_hub
+    aux.terrain_async_hub = 0u64
+    rt_vtp_hub_destroy_handle(hub_h)
     let prev_terrain: Option<gpu.VesselTerrainPipeline> = std.mem.replace<Option<gpu.VesselTerrainPipeline>>(
         mut aux.terrain_pipe,
         .None,
@@ -1641,6 +1655,9 @@ priv fn rt_gl_aux_reset_offline() needs { RtC } {
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
+    let hub_h: u64 = aux.terrain_async_hub
+    aux.terrain_async_hub = 0u64
+    rt_vtp_hub_destroy_handle(hub_h)
     rt_gl_aux_reset_cpu(mut aux)
 }
 
@@ -2538,7 +2555,11 @@ priv fn rt_gl_aux_terrain_record_seen_dim(mut aux: RtGlAux, dim: i32) {
 }
 
 priv fn rt_gl_aux_terrain_has_any_state(aux: RtGlAux, tp: gpu.VesselTerrainPipeline) -> bool {
-    if tp.active_sections > 0u32 || tp.active_region_count > 0u32 || aux.terrain_seen_dims.len() > 0u64 {
+    if tp.active_sections > 0u32
+        || tp.active_region_count > 0u32
+        || aux.terrain_seen_dims.len() > 0u64
+        || aux.terrain_async_hub != 0u64
+    {
         return true
     }
     let ri: u64 = 0u64
@@ -2556,7 +2577,8 @@ priv fn rt_gl_aux_terrain_unload_all_dims(
     mut tp: gpu.VesselTerrainPipeline,
     extra_dim: i32,
     has_extra: bool,
-) needs { gl_api.GlDispatch } {
+) needs { gl_api.GlDispatch, RtC } {
+    rt_vtp_hub_drain_and_clear_handle(aux.terrain_async_hub, false)
     let dims: Vec<i32> = Vec.new<i32>()
     if has_extra {
         dims.push(extra_dim)
@@ -3020,6 +3042,9 @@ priv fn rt_gl_aux_stage_mmdl2_bytes(move raw: Vec<u8>, expected_crc32: u32) -> b
             if ok && had_prev_s && gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
                 gpu.VesselTerrainPipeline.requeue_staged_sections(mut tp)
             }
+            if ok {
+                rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, true)
+            }
             if ok && !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
                 rt_gl_aux_clear_pending_terrain_ops(mut aux)
                 aux.terrain_pending_clear = true
@@ -3057,6 +3082,7 @@ priv fn rt_gl_aux_clear_mmdl2() needs { RtC } {
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
+    rt_vtp_hub_drain_and_clear_handle(aux.terrain_async_hub, true)
     aux.pending_mmdl2_bytes.clear()
     aux.pending_mmdl2_crc32 = 0u32
     rt_gl_aux_clear_pending_terrain_ops(mut aux)
@@ -3125,6 +3151,11 @@ priv const RT_TERRAIN_REBUILD_TIME_BURST_NS: u64 = 5_000_000u64
 priv const RT_TERRAIN_REPLAY_TIME_BUDGET_NS: u64 = 2_000_000u64
 priv const RT_TERRAIN_REPLAY_MIN_OPS: u64 = 16u64
 priv const RT_TERRAIN_FLUSH_MAX_OPS: u64 = 128u64
+priv const RT_TERRAIN_ASYNC_DISPATCH_MAX: u32 = 64u32
+priv const RT_TERRAIN_ASYNC_DISPATCH_CHUNK: u32 = 8u32
+priv const RT_TERRAIN_ASYNC_DISPATCH_TIME_NS: u64 = 2_000_000u64
+priv const RT_TERRAIN_ASYNC_UPLOAD_BURST_BUDGET: u32 = 32u32
+priv const RT_TERRAIN_ASYNC_UPLOAD_BURST_BYTES: u64 = 8u64 * 1024u64 * 1024u64
 
 priv fn rt_terrain_is_burst_frame(pending_sections: u64, frame_index: u64) -> bool {
     pending_sections > RT_TERRAIN_REBUILD_BURST_PENDING || frame_index < RT_TERRAIN_REBUILD_BURST_FRAMES
@@ -3930,6 +3961,8 @@ priv fn rt_gl_aux_reset_terrain_frame() needs { RtC } {
     aux.terrain_replay_ns_this_frame = 0u64
     aux.terrain_replay_ops_this_frame = 0u64
     aux.terrain_drawn_pass_mask_frame = 0u32
+    aux.terrain_dispatched_this_frame = 0u32
+    aux.terrain_dispatch_ns_this_frame = 0u64
     std.hot.box_put<RtGlAux>(h, move aux)
 }
 
@@ -3940,6 +3973,8 @@ priv fn rt_gl_aux_reset_terrain_frame_counters(mut aux: RtGlAux) {
     aux.terrain_rebuild_did_work_this_frame = false
     aux.terrain_replay_ns_this_frame = 0u64
     aux.terrain_replay_ops_this_frame = 0u64
+    aux.terrain_dispatched_this_frame = 0u32
+    aux.terrain_dispatch_ns_this_frame = 0u64
 }
 
 priv fn rt_gl_aux_terrain_pipe_prepare_step(
@@ -3947,7 +3982,7 @@ priv fn rt_gl_aux_terrain_pipe_prepare_step(
     mut tp: gpu.VesselTerrainPipeline,
     mut gl_checked: bool,
     mut gl_ok: bool,
-) -> bool needs { gl_api.GlDispatch } {
+) -> bool needs { gl_api.GlDispatch, RtC } {
     if aux.terrain_pending_clear {
         if rt_gl_aux_terrain_has_any_state(aux, tp) {
             gl_ok = gl_api.GlDispatch.ready()
@@ -3966,6 +4001,7 @@ priv fn rt_gl_aux_terrain_pipe_prepare_step(
     }
     if tp.initialized && aux.pending_mmdl2_bytes.len() > 0u64 {
         rt_gl_aux_apply_pending_mmdl2(mut aux, mut tp)
+        rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, true)
     }
     if !gpu.VesselTerrainPipeline.has_mmdl2_pack(tp) {
         rt_gl_aux_clear_pending_terrain_ops(mut aux)
@@ -3984,6 +4020,8 @@ priv fn rt_gl_aux_terrain_pipe_compute_budget(
     max_rebuild_sections: u32,
     frame_index: u64,
     allow_burst: bool,
+    extra_pending: u64,
+    use_async: bool,
 ) -> (u32, u64) {
     let csx: i32 = rt_floor_section_coord(cam_x)
     let csy: i32 = rt_floor_section_coord(cam_y)
@@ -3992,10 +4030,18 @@ priv fn rt_gl_aux_terrain_pipe_compute_budget(
         gpu.VesselTerrainPipeline.set_camera(mut tp, csx, csy, csz)
     }
     let pending_sections: u64 = std.u64.saturating_add(
-        tp.scheduler.stats.queued_immediate,
-        tp.scheduler.stats.queued_async,
+        std.u64.saturating_add(
+            tp.scheduler.stats.queued_immediate,
+            tp.scheduler.stats.queued_async,
+        ),
+        extra_pending,
     )
-    let eff_rebuild_budget: u32 = if allow_burst {
+    let is_burst: bool = allow_burst && rt_terrain_is_burst_frame(pending_sections, frame_index)
+    let eff_rebuild_budget: u32 = if max_rebuild_sections == 0u32 {
+        0u32
+    } else if use_async && is_burst {
+        std.num.max<u32>(RT_TERRAIN_ASYNC_UPLOAD_BURST_BUDGET, max_rebuild_sections)
+    } else if allow_burst {
         rt_terrain_rebuild_budget_for_frame(max_rebuild_sections, pending_sections, frame_index)
     } else {
         max_rebuild_sections
@@ -4005,11 +4051,11 @@ priv fn rt_gl_aux_terrain_pipe_compute_budget(
         let cur_bytes: u64 = tp.budget.max_async_bytes
         let managed_budget: bool = (cur_secs == 32u32 && cur_bytes == RT_TERRAIN_UPLOAD_STEADY_BYTES)
             || (cur_secs == RT_TERRAIN_REBUILD_BURST_BUDGET && cur_bytes == RT_TERRAIN_UPLOAD_BURST_BYTES)
+            || (cur_secs == RT_TERRAIN_ASYNC_UPLOAD_BURST_BUDGET && cur_bytes == RT_TERRAIN_ASYNC_UPLOAD_BURST_BYTES)
         if managed_budget {
-            let is_burst: bool = eff_rebuild_budget > max_rebuild_sections
             tp.budget.max_async_sections = std.num.max<u32>(32u32, eff_rebuild_budget)
             tp.budget.max_async_bytes = if is_burst {
-                RT_TERRAIN_UPLOAD_BURST_BYTES
+                if use_async { RT_TERRAIN_ASYNC_UPLOAD_BURST_BYTES } else { RT_TERRAIN_UPLOAD_BURST_BYTES }
             } else {
                 RT_TERRAIN_UPLOAD_STEADY_BYTES
             }
@@ -4069,6 +4115,9 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
                     mut _replayed_ul,
                 )
             }
+            if aux.terrain_async_hub != 0u64 {
+                rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, false)
+            }
             let (remaining_rebuild, _pending): (u32, u64) = rt_gl_aux_terrain_pipe_compute_budget(
                 aux,
                 mut tp,
@@ -4076,6 +4125,8 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
                 cam_y,
                 cam_z,
                 max_rebuild_sections,
+                0u64,
+                false,
                 0u64,
                 false,
             )
@@ -4111,6 +4162,248 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild(
     gl_ok
 }
 
+// Runs one frame's 3-stage async terrain meshing pass when `pool_handle != 0`:
+// 1. Synchronous immediate-lane drain (0-frame block-edit latency).
+// 2. Budgeted GPU upload of completed worker results (<= remaining_upload, <= time_remaining_ns).
+// 3. Snapshot extraction & dispatch of async jobs (<= 64/frame, <= 2 ms, capped by max_in_flight).
+// Returns `true` when worker submission failed (e.g. pool queue full) and the caller should run
+// the time-budgeted synchronous fallback for any remaining budget.
+priv fn rt_gl_aux_terrain_step_async_frame(
+    mut aux: RtGlAux,
+    mut tp: gpu.VesselTerrainPipeline,
+    pool_handle: u64,
+    worker_count: u32,
+    remaining_upload: u32,
+    time_budget_ns: u64,
+    time_remaining_ns: u64,
+    allow_min_one: bool,
+) -> bool needs { sys.SysC, gl_api.GlDispatch, std.sys.Clock } {
+    if !gpu.VesselTerrainPipeline.async_prepare(mut tp) {
+        return false
+    }
+    if aux.terrain_async_hub == 0u64
+        && tp.scheduler.stats.queued_immediate == 0u64
+        && tp.scheduler.stats.queued_async == 0u64
+    {
+        return false
+    }
+    let ensured: Option<(u64, RtVtpAsyncHub)> = rt_vtp_hub_ensure(
+        aux.terrain_async_hub,
+        pool_handle,
+        worker_count,
+    )
+    let pair: (u64, RtVtpAsyncHub) = match move ensured {
+        .Some(p) => move p,
+        .None => return true,
+    }
+    let (hub_h, hub): (u64, RtVtpAsyncHub) = move pair
+    aux.terrain_async_hub = hub_h
+    let in_flight: u64 = rt_vtp_hub_poll(mut hub)
+    let has_imm: bool = tp.scheduler.stats.queued_immediate > 0u64
+    let can_upload: bool = !hub.ready.is_empty() && remaining_upload > 0u32 && (time_remaining_ns > 0u64 || allow_min_one)
+    let rem_disp_cap: u32 = if RT_TERRAIN_ASYNC_DISPATCH_MAX > aux.terrain_dispatched_this_frame {
+        RT_TERRAIN_ASYNC_DISPATCH_MAX - aux.terrain_dispatched_this_frame
+    } else {
+        0u32
+    }
+    let disp_time_rem: u64 = if RT_TERRAIN_ASYNC_DISPATCH_TIME_NS > aux.terrain_dispatch_ns_this_frame {
+        RT_TERRAIN_ASYNC_DISPATCH_TIME_NS - aux.terrain_dispatch_ns_this_frame
+    } else {
+        0u64
+    }
+    let active_async0: u64 = std.u64.saturating_add(in_flight, hub.ready.len())
+    let has_async_q: bool = tp.scheduler.stats.queued_async > 0u64
+        && rem_disp_cap > 0u32
+        && disp_time_rem > 0u64
+        && active_async0 < hub.max_in_flight
+
+    if !has_imm && !can_upload && !has_async_q {
+        rt_vtp_hub_put(hub_h, move hub)
+        return false
+    }
+
+    let gl_saved: bool = false
+    let need_fallback: bool = false
+    let any_async_committed: bool = false
+    let last_dim: i32 = 0i32
+    let rebuilt_total: u32 = 0u32
+
+    // Stage 1: drain immediate-lane player edits synchronously for 0-frame latency.
+    if has_imm && gpu.VesselTerrainPipeline.mmdl2_batch_begin(mut tp) {
+        if !gl_saved {
+            gl_api.GlDispatch.save_state()
+            gl_saved = true
+        }
+        let imm_guard: u32 = 0u32
+        while imm_guard < 16u32 && tp.scheduler.stats.queued_immediate > 0u64 {
+            let sres: (u32, u32, bool) = gpu.VesselTerrainPipeline.mmdl2_batch_step_immediate(
+                mut tp,
+                16u32,
+                64u32,
+                64u32,
+            )
+            rebuilt_total = std.u32.saturating_add(rebuilt_total, sres.0)
+            imm_guard += 1u32
+            if !sres.2 {
+                break
+            }
+        }
+        gpu.VesselTerrainPipeline.mmdl2_batch_end(mut tp)
+    }
+
+    // Stage 2: commit completed worker meshes within the <= 2 ms / section & byte upload budget.
+    if !hub.ready.is_empty() && remaining_upload > 0u32 && (time_remaining_ns > 0u64 || allow_min_one) {
+        if !gl_saved {
+            gl_api.GlDispatch.save_state()
+            gl_saved = true
+        }
+        let t_up0: u64 = std.sys.Clock.now()
+        let up_deadline: u64 = std.u64.saturating_add(t_up0, time_remaining_ns)
+        let uploaded_non_empty: u32 = 0u32
+        let up_steps: u32 = 0u32
+        while !hub.ready.is_empty() && uploaded_non_empty < remaining_upload {
+            if (!allow_min_one || up_steps > 0u32) && std.sys.Clock.now() >= up_deadline {
+                break
+            }
+            let next_opt: Option<gpu.VtpMeshResult> = rt_vtp_pop_closest_ready(
+                mut hub.ready,
+                tp.cam_sx,
+                tp.cam_sy,
+                tp.cam_sz,
+            )
+            let .Some(res) = next_opt else {
+                break
+            }
+            let out: gpu.VtpAsyncCommitOutcome = gpu.VesselTerrainPipeline.commit_async_result(
+                mut tp,
+                move res,
+            )
+            if out.status == gpu.VTP_ASYNC_COMMITTED {
+                rebuilt_total = std.u32.saturating_add(rebuilt_total, 1u32)
+                any_async_committed = true
+                last_dim = out.dim
+                if out.is_non_empty {
+                    uploaded_non_empty += 1u32
+                }
+                up_steps += 1u32
+                if out.scratch is .Some(sc) {
+                    rt_vtp_hub_recycle_scratch(mut hub, move sc)
+                }
+            } else if out.status == gpu.VTP_ASYNC_DEFERRED_BUDGET {
+                if out.deferred is .Some(def_res) {
+                    hub.ready.push(move def_res)
+                }
+                break
+            } else {
+                if out.scratch is .Some(sc) {
+                    rt_vtp_hub_recycle_scratch(mut hub, move sc)
+                }
+            }
+        }
+        let t_up1: u64 = std.sys.Clock.now()
+        let up_ns: u64 = if t_up1 >= t_up0 { t_up1 - t_up0 } else { 0u64 }
+        aux.terrain_rebuild_ns_this_frame = std.u64.saturating_add(aux.terrain_rebuild_ns_this_frame, up_ns)
+        if uploaded_non_empty > 0u32 || up_steps > 0u32 || aux.terrain_rebuild_ns_this_frame >= time_budget_ns {
+            aux.terrain_rebuild_did_work_this_frame = true
+        }
+    }
+
+    // Stage 3: extract closest-first async snapshots and submit to msys_wp_*.
+    let active_async: u64 = std.u64.saturating_add(in_flight, hub.ready.len())
+    let room_u64: u64 = if hub.max_in_flight > active_async {
+        hub.max_in_flight - active_async
+    } else {
+        0u64
+    }
+    let want_total: u32 = std.num.min<u64>(room_u64, rem_disp_cap.to_u64()).to_u32()
+    if tp.scheduler.stats.queued_async > 0u64 && want_total > 0u32 && disp_time_rem > 0u64 {
+        if !gl_saved {
+            gl_api.GlDispatch.save_state()
+            gl_saved = true
+        }
+        rt_vtp_hub_sync_context(mut hub, tp)
+        let t_d0: u64 = std.sys.Clock.now()
+        let d_deadline: u64 = std.u64.saturating_add(t_d0, disp_time_rem)
+        let dispatched: u32 = 0u32
+        let empty_budget: u32 = 256u32
+        let tasks: Vec<gpu.VtpMeshTask> = Vec.with_capacity<gpu.VtpMeshTask>(RT_TERRAIN_ASYNC_DISPATCH_CHUNK.to_u64())
+        while dispatched < want_total && tp.scheduler.stats.queued_async > 0u64 {
+            if dispatched > 0u32 && std.sys.Clock.now() >= d_deadline {
+                break
+            }
+            let chunk_want: u32 = std.num.min<u32>(want_total - dispatched, RT_TERRAIN_ASYNC_DISPATCH_CHUNK)
+            tasks.clear()
+            let eres: (u32, i32, bool) = gpu.VesselTerrainPipeline.extract_async_mmdl2_batch(
+                mut tp,
+                chunk_want,
+                empty_budget,
+                mut hub.free_scratches,
+                mut tasks,
+            )
+            if eres.0 > 0u32 {
+                rebuilt_total = std.u32.saturating_add(rebuilt_total, eres.0)
+                any_async_committed = true
+                last_dim = eres.1
+                empty_budget = if empty_budget > eres.0 { empty_budget - eres.0 } else { 0u32 }
+            }
+            if tasks.len() > 1u64 {
+                tasks.reverse()
+            }
+            while !tasks.is_empty() {
+                let t_opt: Option<gpu.VtpMeshTask> =
+                    try { .Some(tasks.pop()?) } catch { std.NotFound { .. } => .None }
+                let .Some(task) = t_opt else {
+                    break
+                }
+                let (rc, back_opt): (i32, Option<gpu.VtpMeshTask>) =
+                    rt_vtp_hub_submit_to(mut hub, pool_handle, move task)
+                if rc == 0i32 {
+                    dispatched += 1u32
+                } else {
+                    if back_opt is .Some(back) {
+                        let sc: gpu.VtpMeshScratch =
+                            gpu.VesselTerrainPipeline.requeue_async_task(mut tp, move back)
+                        rt_vtp_hub_recycle_scratch(mut hub, move sc)
+                    }
+                    need_fallback = true
+                    break
+                }
+            }
+            if need_fallback {
+                while !tasks.is_empty() {
+                    let t_opt: Option<gpu.VtpMeshTask> =
+                        try { .Some(tasks.pop()?) } catch { std.NotFound { .. } => .None }
+                    if t_opt is .Some(rem_t) {
+                        let sc: gpu.VtpMeshScratch =
+                            gpu.VesselTerrainPipeline.requeue_async_task(mut tp, move rem_t)
+                        rt_vtp_hub_recycle_scratch(mut hub, move sc)
+                    }
+                }
+                break
+            }
+            if !eres.2 {
+                break
+            }
+        }
+        let t_d1: u64 = std.sys.Clock.now()
+        let d_ns: u64 = if t_d1 >= t_d0 { t_d1 - t_d0 } else { 0u64 }
+        aux.terrain_dispatched_this_frame = std.u32.saturating_add(aux.terrain_dispatched_this_frame, dispatched)
+        aux.terrain_dispatch_ns_this_frame = std.u64.saturating_add(aux.terrain_dispatch_ns_this_frame, d_ns)
+    }
+
+    if any_async_committed {
+        gpu.VesselTerrainPipeline.refresh_cull_grid_if_dirty(mut tp, last_dim)
+    }
+    if gl_saved {
+        gl_api.GlDispatch.restore_state()
+    }
+    if rebuilt_total > 0u32 {
+        aux.terrain_rebuilt_this_frame = std.u32.saturating_add(aux.terrain_rebuilt_this_frame, rebuilt_total)
+        aux.terrain_rebuild_did_work_this_frame = true
+    }
+    rt_vtp_hub_put(hub_h, move hub)
+    need_fallback
+}
 priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
     gl_ready: bool,
     allow_lazy_init: bool,
@@ -4121,7 +4414,7 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
     begin_frame: bool,
     frame_index: u64,
     allow_burst: bool,
-) -> bool needs { gl_api.GlDispatch, RtC, std.sys.Clock } {
+) -> bool needs { sys.SysC, gl_api.GlDispatch, RtC, std.sys.Clock } {
     if !gl_ready {
         return false
     }
@@ -4151,6 +4444,9 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
     let gl_checked: bool = false
     let gl_ok: bool = false
     if opt is .Some(tp) {
+        if aux.terrain_pending_clear && aux.terrain_async_hub != 0u64 {
+            let _: i32 = worker_pool_drain()
+        }
         if rt_gl_aux_terrain_pipe_prepare_step(mut aux, mut tp, mut gl_checked, mut gl_ok) {
             let _replayed_ul: bool = false
             if tp.initialized && aux.pending_terrain_ops.len() > 0u64 {
@@ -4164,6 +4460,18 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
                     RT_TERRAIN_REPLAY_TIME_BUDGET_NS,
                 )
             }
+            let wp_h: u64 = worker_pool_handle()
+            let wp_cnt: u32 = if wp_h != 0u64 { worker_pool_count() } else { 0u32 }
+            let use_async: bool = wp_h != 0u64 && wp_cnt > 0u32
+            if !use_async && aux.terrain_async_hub != 0u64 {
+                rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, false)
+            }
+            let (in_fl0, ready0): (u64, u64) = if use_async {
+                rt_vtp_hub_poll_counts(aux.terrain_async_hub)
+            } else {
+                (0u64, 0u64)
+            }
+            let extra_pending: u64 = std.u64.saturating_add(in_fl0, ready0)
             let (remaining_rebuild, pending_sections): (u32, u64) = rt_gl_aux_terrain_pipe_compute_budget(
                 aux,
                 mut tp,
@@ -4173,63 +4481,118 @@ priv fn rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
                 max_rebuild_sections,
                 frame_index,
                 allow_burst,
+                extra_pending,
+                use_async,
             )
-            let time_budget_ns: u64 = rt_terrain_rebuild_time_budget_ns_for_frame(
-                pending_sections,
-                frame_index,
-                allow_burst,
-            )
+            let time_budget_ns: u64 = if use_async {
+                RT_TERRAIN_REBUILD_TIME_STEADY_NS
+            } else {
+                rt_terrain_rebuild_time_budget_ns_for_frame(
+                    pending_sections,
+                    frame_index,
+                    allow_burst,
+                )
+            }
             let allow_min_one: bool = !aux.terrain_rebuild_did_work_this_frame
             let time_remaining_ns: u64 = if time_budget_ns > aux.terrain_rebuild_ns_this_frame {
                 time_budget_ns - aux.terrain_rebuild_ns_this_frame
             } else {
                 0u64
             }
-            if tp.initialized && remaining_rebuild > 0u32 && (time_remaining_ns > 0u64 || allow_min_one) {
-                if !gl_checked {
-                    gl_ok = gl_api.GlDispatch.ready()
-                    gl_checked = true
-                }
-                if gl_ok && gpu.VesselTerrainPipeline.mmdl2_batch_begin(mut tp) {
-                    let t_start: u64 = std.sys.Clock.now()
-                    let deadline: u64 = std.u64.saturating_add(t_start, time_remaining_ns)
-                    let rebuilt: u32 = 0u32
-                    let tried: u32 = 0u32
-                    let steps: u32 = 0u32
-                    gl_api.GlDispatch.save_state()
-                    while tried < remaining_rebuild {
-                        if (!allow_min_one || steps > 0u32) && std.sys.Clock.now() >= deadline {
-                            break
-                        }
-                        let rem: u32 = remaining_rebuild - tried
-                        let sres: (u32, u32, bool) = gpu.VesselTerrainPipeline.mmdl2_batch_step(
+            let run_sync: bool = !use_async
+            if tp.initialized && use_async && max_rebuild_sections > 0u32 {
+                let any_work: bool = tp.scheduler.stats.queued_immediate > 0u64
+                    || tp.scheduler.stats.queued_async > 0u64
+                    || ready0 > 0u64
+                if any_work || (remaining_rebuild > 0u32 && (time_remaining_ns > 0u64 || allow_min_one)) {
+                    if !gl_checked {
+                        gl_ok = gl_api.GlDispatch.ready()
+                        gl_checked = true
+                    }
+                    if gl_ok {
+                        run_sync = rt_gl_aux_terrain_step_async_frame(
+                            mut aux,
                             mut tp,
-                            1u32,
-                            16u32,
-                            rem,
+                            wp_h,
+                            wp_cnt,
+                            remaining_rebuild,
+                            time_budget_ns,
+                            time_remaining_ns,
+                            allow_min_one,
                         )
-                        rebuilt = std.u32.saturating_add(rebuilt, sres.0)
-                        tried = std.u32.saturating_add(tried, sres.1)
-                        steps += 1u32
-                        if !sres.2 {
-                            break
+                    }
+                }
+            }
+            if tp.initialized && run_sync && max_rebuild_sections > 0u32 {
+                let (sync_rem, sync_pend): (u32, u64) = rt_gl_aux_terrain_pipe_compute_budget(
+                    aux,
+                    mut tp,
+                    cam_x,
+                    cam_y,
+                    cam_z,
+                    max_rebuild_sections,
+                    frame_index,
+                    allow_burst,
+                    0u64,
+                    false,
+                )
+                let sync_budget_ns: u64 = rt_terrain_rebuild_time_budget_ns_for_frame(
+                    sync_pend,
+                    frame_index,
+                    allow_burst,
+                )
+                let sync_min_one: bool = !aux.terrain_rebuild_did_work_this_frame
+                let sync_time_rem: u64 = if sync_budget_ns > aux.terrain_rebuild_ns_this_frame {
+                    sync_budget_ns - aux.terrain_rebuild_ns_this_frame
+                } else {
+                    0u64
+                }
+                if sync_rem > 0u32 && (sync_time_rem > 0u64 || sync_min_one) {
+                    if !gl_checked {
+                        gl_ok = gl_api.GlDispatch.ready()
+                        gl_checked = true
+                    }
+                    if gl_ok && gpu.VesselTerrainPipeline.mmdl2_batch_begin(mut tp) {
+                        let t_start: u64 = std.sys.Clock.now()
+                        let deadline: u64 = std.u64.saturating_add(t_start, sync_time_rem)
+                        let rebuilt: u32 = 0u32
+                        let tried: u32 = 0u32
+                        let steps: u32 = 0u32
+                        gl_api.GlDispatch.save_state()
+                        while tried < sync_rem {
+                            if (!sync_min_one || steps > 0u32) && std.sys.Clock.now() >= deadline {
+                                break
+                            }
+                            let rem: u32 = sync_rem - tried
+                            let sres: (u32, u32, bool) = gpu.VesselTerrainPipeline.mmdl2_batch_step(
+                                mut tp,
+                                1u32,
+                                16u32,
+                                rem,
+                            )
+                            rebuilt = std.u32.saturating_add(rebuilt, sres.0)
+                            tried = std.u32.saturating_add(tried, sres.1)
+                            steps += 1u32
+                            if !sres.2 {
+                                break
+                            }
                         }
+                        gl_api.GlDispatch.restore_state()
+                        gpu.VesselTerrainPipeline.mmdl2_batch_end(mut tp)
+                        let t_end: u64 = std.sys.Clock.now()
+                        let call_ns: u64 = if t_end >= t_start { t_end - t_start } else { 0u64 }
+                        aux.terrain_rebuild_ns_this_frame = std.u64.saturating_add(
+                            aux.terrain_rebuild_ns_this_frame,
+                            call_ns,
+                        )
+                        if rebuilt > 0u32 || tried > 0u32 || aux.terrain_rebuild_ns_this_frame >= sync_budget_ns {
+                            aux.terrain_rebuild_did_work_this_frame = true
+                        }
+                        aux.terrain_rebuilt_this_frame = std.u32.saturating_add(
+                            aux.terrain_rebuilt_this_frame,
+                            rebuilt,
+                        )
                     }
-                    gl_api.GlDispatch.restore_state()
-                    gpu.VesselTerrainPipeline.mmdl2_batch_end(mut tp)
-                    let t_end: u64 = std.sys.Clock.now()
-                    let call_ns: u64 = if t_end >= t_start { t_end - t_start } else { 0u64 }
-                    aux.terrain_rebuild_ns_this_frame = std.u64.saturating_add(
-                        aux.terrain_rebuild_ns_this_frame,
-                        call_ns,
-                    )
-                    if rebuilt > 0u32 || tried > 0u32 || aux.terrain_rebuild_ns_this_frame >= time_budget_ns {
-                        aux.terrain_rebuild_did_work_this_frame = true
-                    }
-                    aux.terrain_rebuilt_this_frame = std.u32.saturating_add(
-                        aux.terrain_rebuilt_this_frame,
-                        rebuilt,
-                    )
                 }
             }
             has_res = rt_terrain_pipe_has_resident(tp)
@@ -4346,6 +4709,7 @@ priv fn rt_gl_aux_terrain_on_world_unload(
     }
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
+    rt_vtp_hub_drain_and_clear_handle(aux.terrain_async_hub, false)
     rt_gl_aux_clear_pending_terrain_ops(mut aux)
     aux.terrain_pending_resync = false
     aux.terrain_drawn_pass_mask_frame = 0u32
@@ -4609,7 +4973,9 @@ priv fn rt_gl_aux_terrain_sync_entity_lut(epoch: u32, lut: [u16]) needs { RtC } 
         .None,
     )
     if opt is .Some(tp) {
-        let _: bool = gpu.VesselTerrainPipeline.set_block_entity_lut(mut tp, epoch, lut)
+        if gpu.VesselTerrainPipeline.set_block_entity_lut(mut tp, epoch, lut) {
+            rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, true)
+        }
         aux.terrain_pipe = .Some(move tp)
     }
 }
@@ -4631,6 +4997,7 @@ priv fn rt_gl_aux_terrain_clear_entity_lut() needs { gl_api.GlDispatch, RtC } {
     if opt is .Some(tp) {
         if tp.emit_mc_entity && gl_api.GlDispatch.ready() {
             gpu.VesselTerrainPipeline.clear_block_entity_lut(mut tp)
+            rt_vtp_hub_drain_and_requeue_handle(aux.terrain_async_hub, mut tp, true)
         }
         aux.terrain_pipe = .Some(move tp)
     }
