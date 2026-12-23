@@ -34,7 +34,7 @@ Mod {
     version: "0.2.0"
     license: "MIT"
     authors: ["Hona"]
-    repo: "https://github.com/Hona/marrow"
+    repo: "https://github.com/MarrowMC/marrow"
     side: .Both
     mc: ["1.7.10", "1.21.1", "26.1.2"]
     caps: [.Gen, .Machine, .Hud, .Net]

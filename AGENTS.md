@@ -18,7 +18,7 @@ A task is **not done** until all applicable items below pass against the real co
 
 ## Git & Remote Visibility
 - **Keep `marrowmc.com` in sync and deployed:** Whenever a public API, CLI command, feature status, or architecture decision changes (including deprecations or removals), update `site/` and re-deploy straight to `https://marrowmc.com` in the same milestone so the live docs never show stale or removed APIs.
-- **Commit and push often** to `origin` (`Hona/marrow`) after each verified milestone so progress can be reviewed directly on GitHub.
+- **Commit and push often** to `origin` (`MarrowMC/marrow`) after each verified milestone so progress can be reviewed directly on GitHub.
 - **Keep commits clean:** Never commit model IDs/codenames, embargoed model names, third-party shaderpack `.zip` files, extracted `pack-noise/*.png` assets, `.toolchain/`, `.marrow/`, `site/dist/`, build binaries, or tokens.
 - **Full functional parity for ported mods:** Every upstream MIT/CC0/Unlicense mod we port (`LaserIO`, `Ender IO`, `Refined Storage`, `Mekanism`, `JEI`) must be built toward a 100% functionally complete equivalent replacement in Blood on Marrow (not a partial toy demo).
 - **License & attribution compliance:** Only import upstream mod assets/code from verified `MIT`, `BSD`, `Apache-2.0`, `CC0`, or `Unlicense` repositories (after checking for nested non-permissive asset files). Preserve upstream `LICENSE` files and copyright notices, credit the original authors, and label ports clearly as unofficial Marrow ports.

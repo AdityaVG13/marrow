@@ -57,7 +57,7 @@ export function TopNav() {
               API
             </Link>
             <a
-              href="https://github.com/Hona/marrow"
+              href="https://github.com/MarrowMC/marrow"
               target="_blank"
               rel="noopener noreferrer"
               className="nav-link"
