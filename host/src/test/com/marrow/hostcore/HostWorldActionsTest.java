@@ -1463,15 +1463,22 @@ public final class HostWorldActionsTest {
             StubModServer srv = new StubModServer();
             StubModServerLevel ow = new StubModServerLevel(StubModLevel.OW);
             srv.putLevel(ow);
-            // Default constructor resolver must lazily scan BuiltInRegistries.ITEM and resolve defId 777 via ProxyItemFactory.
+            // Default constructor resolver must lazily scan BuiltInRegistries.ITEM and resolve raw defId 777 via wire id28=778 (and raw defId 0 via wire id28=1).
+            ItemDef88 def0 = ItemDef88.decodeRecord(rawDef, 0, 0, id);
+            ProxyItemFactory.registerItemDef(def0);
             HostWorldActions act = new HostWorldActions(HostAbi.MC_1_21_1, sym21, loader(), null);
-            long defKey = HostWorldActions.packResourceKey(HostWorldActions.RESOURCE_KIND_ITEM, 777, 0);
+            long defKey = HostWorldActions.packResourceKey(HostWorldActions.RESOURCE_KIND_ITEM, 778, 0);
             byte[] payload = HostWorldActions.encodeDropItems(0, 0, 5, 65, 5, defKey, 12L);
             check(act.handleDropItems(srv, payload, 0, payload.length), "proxy defId drop ok");
             checkEq(1, ow.spawned.size(), "proxy defId spawned 1");
             StubModItemEntity ie = (StubModItemEntity) ow.spawned.get(0);
             check(ie.stack.item == item, "proxy defId resolved exact registry item");
             checkEq(12, ie.stack.count, "proxy defId count 12");
+
+            long defKey0 = HostWorldActions.packResourceKey(HostWorldActions.RESOURCE_KIND_ITEM, 1, 0);
+            byte[] payload0 = HostWorldActions.encodeDropItems(0, 0, 5, 65, 5, defKey0, 4L);
+            check(act.handleDropItems(srv, payload0, 0, payload0.length), "proxy rawDefId=0 (wire id28=1) drop ok");
+            checkEq(2, ow.spawned.size(), "proxy rawDefId=0 spawned 2nd stack");
         } finally {
             ProxyItemFactory.clearItemDefs();
             StubModBuiltIn.ITEMS.clear();

@@ -11402,19 +11402,20 @@ public final class HostCoreRuntime {
         }
     };
 
-    /** Reads a generated proxy block's public {@code int marrowDefId} field, or {@code 0} if absent. */
+    /** Reads a generated proxy block's public 0-based {@code int marrowDefId} field, or {@code -1} if absent. */
     static int readProxyDefIdField(Object blockOrState) {
         if (blockOrState == null) {
-            return 0;
+            return -1;
         }
         Optional<Field> opt = PROXY_DEF_ID_FIELDS.get(blockOrState.getClass());
         if (!opt.isPresent()) {
-            return 0;
+            return -1;
         }
         try {
-            return opt.get().getInt(blockOrState);
+            int val = opt.get().getInt(blockOrState);
+            return val >= 0 ? val : -1;
         } catch (IllegalAccessException e) {
-            return 0;
+            return -1;
         }
     }
 

@@ -726,11 +726,11 @@ public final class MinecraftAdapter17Test {
         try {
             ad.registerBlockBinding(0, "mymod:furnace", 176, modFurnace);
 
-            // defId=0 resolves to modFurnace via defToBlockObj, NOT vanilla air (ID 0)!
-            Object resolved = ad.resolveBlockForPlacement(0, null, MinecraftAdapter17Test.class.getClassLoader());
-            check(resolved == modFurnace, "defId=0 resolves to modFurnace, not air");
+            // Wire defId=1 (rawDefId=0) resolves to modFurnace via defToBlockObj, while wire defId=0 is reserved for air!
+            Object resolved = ad.resolveBlockForPlacement(1, null, MinecraftAdapter17Test.class.getClassLoader());
+            check(resolved == modFurnace, "wire defId=1 (rawDefId=0) resolves to modFurnace, not air");
 
-            // Unbound defId=99 is rejected (never passed directly to Block.getObjectById(99)).
+            // Unbound wire defId=99 is rejected (never passed directly to Block.getObjectById(99)).
             Object missing = ad.resolveBlockForPlacement(99, null, MinecraftAdapter17Test.class.getClassLoader());
             check(missing == null, "unbound defId=99 returns null");
             checkEq(1, ad.blockedUnboundPlacements, "blockedUnboundPlacements incremented");
@@ -740,7 +740,7 @@ public final class MinecraftAdapter17Test {
             Object resolvedAir = ad.resolveBlockForPlacement(0, "minecraft:air", MinecraftAdapter17Test.class.getClassLoader());
             check(resolvedAir == air, "explicit name resolves minecraft:air");
 
-            // v2 CMD_SET_BLOCK (20 B) places modFurnace on server.
+            // v2 CMD_SET_BLOCK (20 B) places modFurnace via wire defId=1, and clears to air via wire defId=0.
             FakeServer srv = new FakeServer(worldDir.toFile());
             ad.onServerTick(srv);
             byte[] setPayload = new byte[20];
@@ -748,11 +748,22 @@ public final class MinecraftAdapter17Test {
             Xxh64.putLe32(setPayload, 4, 10);
             Xxh64.putLe32(setPayload, 8, 64);
             Xxh64.putLe32(setPayload, 12, -5);
-            Xxh64.putLe32(setPayload, 16, 0); // defId = 0 -> modFurnace
+            Xxh64.putLe32(setPayload, 16, 1); // wire defId = 1 -> rawDefId = 0 -> modFurnace
             byte[] cmdRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, setPayload, 0, setPayload.length);
             check(rt.rings().serverCmd.tryPush(cmdRec), "push CMD_SET_BLOCK");
             rt.drainServerCommands();
             check(srv.overworld.lastSetBlock == modFurnace, "CMD_SET_BLOCK placed modFurnace (not air)");
+
+            byte[] airPayload = new byte[20];
+            Xxh64.putLe32(airPayload, 0, 0);
+            Xxh64.putLe32(airPayload, 4, 10);
+            Xxh64.putLe32(airPayload, 8, 64);
+            Xxh64.putLe32(airPayload, 12, -5);
+            Xxh64.putLe32(airPayload, 16, 0); // wire defId = 0 -> air removal
+            byte[] airCmd = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_SET_BLOCK, 0, airPayload, 0, airPayload.length);
+            check(rt.rings().serverCmd.tryPush(airCmd), "push CMD_SET_BLOCK air");
+            rt.drainServerCommands();
+            check(srv.overworld.lastSetBlock == air, "CMD_SET_BLOCK wire defId=0 clears to air");
             checkEq(10, srv.overworld.lastX, "CMD_SET_BLOCK x");
             checkEq(64, srv.overworld.lastY, "CMD_SET_BLOCK y");
             checkEq(-5, srv.overworld.lastZ, "CMD_SET_BLOCK z");
@@ -3249,14 +3260,21 @@ public final class MinecraftAdapter17Test {
                 checkEq(1, liv.removedServer.size(), "v60-17: removePotionEffect (checkcast PotionEffect) called");
                 checkEq(24, liv.removedServer.get(0).intValue(), "v60-17: removed slot 24");
 
-                // 3. onBlockInteract resolves ProxyBlock marrowDefId=29 and deduplicates follow-up.
+                // 3. onBlockInteract resolves ProxyBlock marrowDefId=29 -> wire 30 (and marrowDefId=0 -> wire 1) and deduplicates follow-up.
                 mc.theWorld.block = new V60ProxyBlk17(29);
                 ad.onBlockInteract(liv, mc.theWorld, null, 7, 64, 8, 1);
                 ad.onBlockInteract(29, null, mc.theWorld.block, mc.theWorld, new int[] { 7, 64, 8 }, liv, null, Integer.valueOf(1), HostAbi.MC_1_7_10);
                 byte[] rec = new byte[16];
                 checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-17: one EV_BLOCK_INTERACT emitted");
-                checkEq(29, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-17: resolved defId=29");
+                checkEq(30, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-17: resolved rawDefId=29 -> wire 30");
                 checkEq(-1, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-17: follow-up interact deduplicated");
+
+                mc.theWorld.block = new V60ProxyBlk17(0);
+                ad.onBlockInteract(liv, mc.theWorld, null, 8, 64, 8, 1);
+                ad.onBlockInteract(0, null, mc.theWorld.block, mc.theWorld, new int[] { 8, 64, 8 }, liv, null, Integer.valueOf(1), HostAbi.MC_1_7_10);
+                checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-17: rawDefId=0 EV_BLOCK_INTERACT emitted");
+                checkEq(1, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-17: rawDefId=0 -> wire 1");
+                checkEq(-1, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-17: rawDefId=0 follow-up deduplicated");
             } finally {
                 rt.shutdown();
             }

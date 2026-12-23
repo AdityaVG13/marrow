@@ -4872,7 +4872,7 @@ public final class MinecraftAdapter26Test {
                     ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1001, 0, 16);
                     checkEq(3L, liv.added.size(), "v60-26: stale 1001 cleared on reload");
 
-                    // 3. useItemOn HEAD + onBlockInteract resolve ProxyBlock marrowDefId=17 once.
+                    // 3. useItemOn HEAD + onBlockInteract resolve ProxyBlock marrowDefId=17 -> wire 18 once.
                     V60Pos26 bp = new V60Pos26(WorldEventGate.packBlockPos(3, 65, 9));
                     lvl.state = new V60Bs26(new V60ProxyBlk26(17));
                     V60Hit26 hit = new V60Hit26(bp);
@@ -4880,13 +4880,22 @@ public final class MinecraftAdapter26Test {
                     ad.onBlockInteract(17, null, lvl.state, lvl, bp, liv, null, hit, HostAbi.MC_26_1_2);
                     byte[] rec = new byte[16];
                     checkEq(16L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: one EV_BLOCK_INTERACT emitted");
-                    checkEq(17L, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-26: resolved defId=17");
+                    checkEq(18L, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-26: resolved rawDefId=17 -> wire 18");
                     checkEq(-1L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: follow-up interact deduplicated");
 
                     V60Pos26 bp2 = new V60Pos26(WorldEventGate.packBlockPos(4, 65, 9));
                     ad.onBlockInteract(0, null, null, lvl, bp2, liv, null, new V60Hit26(bp2), HostAbi.MC_26_1_2);
                     checkEq(16L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: defId=0 interact emitted");
-                    checkEq(17L, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-26: defId=0 resolved to 17");
+                    checkEq(18L, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-26: defId=0 resolved to wire 18");
+
+                    V60Pos26 bp3 = new V60Pos26(WorldEventGate.packBlockPos(5, 65, 9));
+                    lvl.state = new V60Bs26(new V60ProxyBlk26(0));
+                    V60Hit26 hit3 = new V60Hit26(bp3);
+                    MinecraftAdapter26.onUseItemOnHead(null, liv, lvl, null, null, hit3);
+                    ad.onBlockInteract(0, null, lvl.state, lvl, bp3, liv, null, hit3, HostAbi.MC_26_1_2);
+                    checkEq(16L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: rawDefId=0 interact emitted");
+                    checkEq(1L, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-26: rawDefId=0 -> wire 1");
+                    checkEq(-1L, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-26: rawDefId=0 duplicate deduplicated");
                 } finally {
                     ad.uninstall();
                 }
@@ -5457,8 +5466,19 @@ public final class MinecraftAdapter26Test {
                 ad.attachServer(srv);
                 ad.registerCustomEntityType(3, et);
 
+                WireEntType26 et0 = new WireEntType26();
+                ad.registerCustomEntityType(0, et0);
+                byte[] spZero = HostWorldActions.EntitySpawnCommand.encode(0, 0, 5.0, 80.0, -2.0, 555L);
+                check(!ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, spZero, 0, spZero.length),
+                    "26 CMD_ENTITY_SPAWN rejects reserved wire defId=0");
+                checkEq(0L, et0.created.size(), "26 wire defId=0 did not invoke rawDefId=0");
+                byte[] spRaw0 = HostWorldActions.EntitySpawnCommand.encode(1, 0, 2.0, 80.0, -1.0, 556L);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, spRaw0, 0, spRaw0.length),
+                    "26 CMD_ENTITY_SPAWN wire defId=1 routes to rawDefId=0");
+                checkEq(1L, et0.created.size(), "26 rawDefId=0 spawned via wire defId=1");
+
                 long genId = (3L << 32) | 77L;
-                byte[] sp = HostWorldActions.EntitySpawnCommand.encode(3, 0, 5.0, 80.0, -2.0, genId);
+                byte[] sp = HostWorldActions.EntitySpawnCommand.encode(4, 0, 5.0, 80.0, -2.0, genId);
                 check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, sp, 0, sp.length), "26 CMD_ENTITY_SPAWN routed");
                 checkEq(1L, et.created.size(), "26 EntityType.create(Level, EntitySpawnReason) called");
                 WireEnt26 e = et.created.get(0);

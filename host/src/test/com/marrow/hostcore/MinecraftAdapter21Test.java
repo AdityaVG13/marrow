@@ -5147,7 +5147,7 @@ public final class MinecraftAdapter21Test {
                 ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16);
                 checkEq(3, liv.added.size(), "v60-21: resolved directly from ProxyEntityFactory.registeredEffect");
 
-                // 3. onBlockEvent (useItemOn HEAD) + onBlockInteract resolve ProxyBlock marrowDefId=42 without duplicating.
+                // 3. onBlockEvent (useItemOn HEAD) + onBlockInteract resolve ProxyBlock marrowDefId=42 -> wire 43 without duplicating.
                 V46Pos21 bp = new V46Pos21(WorldEventGate.packBlockPos(10, 70, -5));
                 lvl.state = new V60Bs21(new V60ProxyBlk21(42));
                 V60Hit21 hit = new V60Hit21(bp);
@@ -5157,14 +5157,24 @@ public final class MinecraftAdapter21Test {
                 byte[] rec = new byte[16];
                 checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: one EV_BLOCK_INTERACT emitted");
                 checkEq(HostAbi.EV_BLOCK_INTERACT, HostCoreRuntime.readU16Le(rec, 0), "v60-21: event kind");
-                checkEq(42, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-21: resolved defId=42 via BlockGetter fallback");
+                checkEq(43, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-21: resolved rawDefId=42 -> wire 43");
                 checkEq(-1, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: duplicate interact deduplicated");
 
-                // Direct onBlockInteract with defId=0 and null state also resolves marrowDefId.
+                // Direct onBlockInteract with defId=0 and null state also resolves world marrowDefId=42 -> wire 43.
                 V46Pos21 bp2 = new V46Pos21(WorldEventGate.packBlockPos(11, 70, -5));
                 ad.onBlockInteract(0, null, null, lvl, bp2, liv, null, new V60Hit21(bp2), HostAbi.MC_1_21_1);
                 checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: direct defId=0 interact emitted");
-                checkEq(42, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-21: direct defId=0 resolved to 42");
+                checkEq(43, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-21: direct defId=0 resolved to wire 43");
+
+                // ProxyBlock marrowDefId=0 emits wire 1 and deduplicates cleanly.
+                V46Pos21 bp3 = new V46Pos21(WorldEventGate.packBlockPos(12, 70, -5));
+                lvl.state = new V60Bs21(new V60ProxyBlk21(0));
+                V60Hit21 hit3 = new V60Hit21(bp3);
+                ad.onBlockEvent(HostAbi.EV_BLOCK_INTERACT, lvl, hit3, liv, null, HostAbi.MC_1_21_1);
+                ad.onBlockInteract(0, null, lvl.state, lvl, bp3, liv, null, hit3, HostAbi.MC_1_21_1);
+                checkEq(16, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: rawDefId=0 interact emitted");
+                checkEq(1, Xxh64.le32(rec, 12) & WorldEventGate.DEF_ID_MASK, "v60-21: rawDefId=0 -> wire 1");
+                checkEq(-1, rt.rings().serverEvent.tryPop(rec, 0, 16), "v60-21: rawDefId=0 duplicate deduplicated");
             } finally {
                 rt.shutdown();
             }
@@ -5903,8 +5913,19 @@ public final class MinecraftAdapter21Test {
                 ad.setServer(srv);
                 ad.registerCustomEntityType(7, et);
 
+                WireEntType21 et0 = new WireEntType21();
+                ad.registerCustomEntityType(0, et0);
+                byte[] spZeroWire = HostWorldActions.EntitySpawnCommand.encode(0, 0, 10.0, 65.0, -5.0, 999L);
+                check(!ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, spZeroWire, 0, spZeroWire.length),
+                    "21 CMD_ENTITY_SPAWN rejects reserved wire defId=0");
+                checkEq(0, et0.created.size(), "21 wire defId=0 did not invoke rawDefId=0");
+                byte[] spRaw0 = HostWorldActions.EntitySpawnCommand.encode(1, 0, 3.0, 65.0, 3.0, 1000L);
+                check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, spRaw0, 0, spRaw0.length),
+                    "21 CMD_ENTITY_SPAWN wire defId=1 routes to rawDefId=0");
+                checkEq(1, et0.created.size(), "21 rawDefId=0 spawned via wire defId=1");
+
                 long genId1 = (1L << 32) | 42L;
-                byte[] sp1 = HostWorldActions.EntitySpawnCommand.encode(7, 0, 10.0, 65.0, -5.0, genId1);
+                byte[] sp1 = HostWorldActions.EntitySpawnCommand.encode(8, 0, 10.0, 65.0, -5.0, genId1);
                 check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, sp1, 0, sp1.length), "21 CMD_ENTITY_SPAWN routed");
                 checkEq(1, et.created.size(), "21 EntityType.create called once");
                 WireEnt21 e1 = et.created.get(0);
@@ -5929,7 +5950,7 @@ public final class MinecraftAdapter21Test {
                 checkEq("4,-7=true", lvl.forced.get(0), "21 setChunkForced args match");
 
                 long genId2 = (2L << 32) | 43L;
-                byte[] sp2 = HostWorldActions.EntitySpawnCommand.encode(7, 0, 1.0, 64.0, 1.0, genId2);
+                byte[] sp2 = HostWorldActions.EntitySpawnCommand.encode(8, 0, 1.0, 64.0, 1.0, genId2);
                 check(ad.onServerCommand(HostAbi.CMD_ENTITY_SPAWN, 0, sp2, 0, sp2.length), "21 second spawn");
                 byte[] cf2 = HostWorldActions.ChunkForceCommand.encode(0, 9, 9, true);
                 check(ad.onServerCommand(HostAbi.CMD_CHUNK_FORCE, 0, cf2, 0, cf2.length), "21 second chunk force enqueued");

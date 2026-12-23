@@ -761,16 +761,10 @@ public final class WorldEventGate {
     }
 
     /**
-     * Packs {@code (defId, stateMeta)} into the 32-bit event payload slot ({@code 0} for vanilla),
-     * matching {@code rt_decode_server_event} ({@code defId:20 | stateMeta:12}).
-     *
-     * <p><strong>Known ABI reservation ({@code defId == 0}):</strong> {@code 0} is reserved as the
-     * vanilla-block sentinel here and in {@code packages/runtime/lib.blood:rt_resolve_block_hash}.
-     * Because the Java adapters currently start {@code blockDefOffset} at {@code 0} while
-     * {@code block_hash_by_def_id} is indexed directly by {@code def_id}, a custom proxy block at
-     * sorted {@code MCNT} index {@code 0} collides with vanilla and packs to {@code 0}. Changing
-     * this encoding or shifting {@code blockDefOffset} to {@code 1} requires a coordinated wire-ABI
-     * change with {@code packages/runtime/lib.blood} and existing callers.
+     * Packs 1-based wire {@code (wireDefId, stateMeta)} into the 32-bit event payload slot
+     * ({@code 0} reserved strictly for vanilla/unresolved), matching {@code rt_decode_server_event}
+     * ({@code wireDefId:20 | stateMeta:12}, where {@code wireDefId = rawDefId + 1} for 0-based
+     * {@code MCNT} indices {@code 0 .. count - 1}).
      */
     public static int packStatePayload(int defId, int stateMeta) {
         return defId == 0 ? 0 : ((defId & DEF_ID_MASK) | ((stateMeta & STATE_META_MASK) << STATE_META_SHIFT));

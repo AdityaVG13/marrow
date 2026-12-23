@@ -458,12 +458,16 @@ public final class MinecraftAdapter21
     private final HostWorldActions.EntityTypeResolver entityTypeResolver21 =
         new HostWorldActions.EntityTypeResolver() {
             @Override
-            public Object resolveEntityType(int defId) {
-                Object custom = registeredEntityTypesByDefId.get(Integer.valueOf(defId));
+            public Object resolveEntityType(int wireDefId) {
+                if (wireDefId <= 0) {
+                    return null;
+                }
+                int rawDefId = wireDefId - 1;
+                Object custom = registeredEntityTypesByDefId.get(Integer.valueOf(rawDefId));
                 if (custom != null || customEntitiesFromMcnt) {
                     return custom;
                 }
-                return HostCoreRuntime.findRegisteredEntityTypeByDefId(defId);
+                return HostCoreRuntime.findRegisteredEntityTypeByDefId(rawDefId);
             }
         };
     private volatile boolean entityRenderersRegistered;
@@ -6828,8 +6832,19 @@ public final class MinecraftAdapter21
         if (face < 0) {
             face = 0;
         }
-        runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_PLACE, playerId, dim,
-            x, y, z, face, state, 0, false, stack);
+        int wireDefId = state != null ? resolveBlockDefId(hnd, state) : 0;
+        if (wireDefId == 0 && defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) {
+            wireDefId = defId + 1;
+        }
+        if (wireDefId > 0) {
+            WorldEventGate.DefIdResolver resolver = runtime.blockDefIdResolver();
+            int stateMeta = (resolver != null && state != null) ? (resolver.resolveStateMeta(state) & 0xFFFF) : 0;
+            runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_PLACE, playerId, dim,
+                pos64, face, wireDefId, stateMeta, 0, false, stack);
+        } else {
+            runtime.onBlockEvent(clientSide, false, HostAbi.EV_BLOCK_PLACE, playerId, dim,
+                x, y, z, face, state, 0, false, stack);
+        }
         if (!clientSide) {
             registerModAnchorAndProbeNeighbors(dim, x, y, z);
         }
@@ -6851,8 +6866,20 @@ public final class MinecraftAdapter21
         int bx = WorldEventGate.unpackX(pos64);
         int by = WorldEventGate.unpackY(pos64);
         int bz = WorldEventGate.unpackZ(pos64);
-        int out = runtime.onBlockEvent(clientSide, fromPassive, HostAbi.EV_BLOCK_BREAK, 0L, dim,
-            bx, by, bz, 0, state, 0, false, null, WorldEventGate.EV_FLAG_COMMITTED);
+        int wireDefId = state != null ? resolveBlockDefId(hnd, state) : 0;
+        if (wireDefId == 0 && defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) {
+            wireDefId = defId + 1;
+        }
+        int out;
+        if (wireDefId > 0) {
+            WorldEventGate.DefIdResolver resolver = runtime.blockDefIdResolver();
+            int stateMeta = (resolver != null && state != null) ? (resolver.resolveStateMeta(state) & 0xFFFF) : 0;
+            out = runtime.onBlockEvent(clientSide, fromPassive, HostAbi.EV_BLOCK_BREAK, 0L, dim,
+                pos64, 0, wireDefId, stateMeta, 0, false, null, WorldEventGate.EV_FLAG_COMMITTED);
+        } else {
+            out = runtime.onBlockEvent(clientSide, fromPassive, HostAbi.EV_BLOCK_BREAK, 0L, dim,
+                bx, by, bz, 0, state, 0, false, null, WorldEventGate.EV_FLAG_COMMITTED);
+        }
         if (!clientSide) {
             unregisterModAnchor(dim, bx, by, bz);
         }
@@ -6925,14 +6952,17 @@ public final class MinecraftAdapter21
         int y = WorldEventGate.unpackY(pos64);
         int z = WorldEventGate.unpackZ(pos64);
         WorldEventGate.DefIdResolver resolver = runtime.blockDefIdResolver();
-        int effectiveDefId = defId;
-        if (effectiveDefId == 0 && state != null) {
+        int effectiveDefId = 0;
+        if (state != null) {
             if (resolver != null) {
                 effectiveDefId = resolver.resolveDefId(state);
             }
             if (effectiveDefId == 0) {
                 effectiveDefId = resolveBlockDefId(hnd, state);
             }
+        }
+        if (effectiveDefId == 0 && defId >= 0 && defId < WorldEventGate.DEF_ID_MASK) {
+            effectiveDefId = defId + 1;
         }
         if (effectiveDefId > 0) {
             int stateMeta = (resolver != null && state != null) ? (resolver.resolveStateMeta(state) & 0xFFFF) : 0;
@@ -7125,7 +7155,7 @@ public final class MinecraftAdapter21
                 syncHeldItem(hnd, player, heldStack, runtime.hostFrame());
             }
             out = dispatchBlockInteractEvent(
-                hnd, clientSide, playerId, dim, pos64, face, 0, blockState, handOrdinal, sneaking, heldStack);
+                hnd, clientSide, playerId, dim, pos64, face, -1, blockState, handOrdinal, sneaking, heldStack);
         } else {
             int extraFlags = (kind == HostAbi.EV_BLOCK_BREAK && isPlayerCreative(hnd, player, a))
                 ? WorldEventGate.EV_FLAG_CREATIVE
@@ -9173,6 +9203,12 @@ public final class MinecraftAdapter21
         boolean atk = (mask & 128) != 0;
         boolean use = (mask & 256) != 0;
         if (pl != null && readScreen(hnd, mc) == null) {
+            if (((atk && !prevBotAtk) || (use && !prevBotUse)) && hnd.gMcGameRenderer != null && hnd.mGrPick != null) {
+                Object gr = hnd.gMcGameRenderer.invokeExact(mc);
+                if (gr != null) {
+                    hnd.mGrPick.invoke(gr, 1.0f);
+                }
+            }
             if (atk && !prevBotAtk && hnd.mMcStartAttack != null) {
                 hnd.mMcStartAttack.invoke(mc);
             }
@@ -9249,6 +9285,12 @@ public final class MinecraftAdapter21
                 if (hnd.mEntSetYHeadRot != null) {
                     hnd.mEntSetYHeadRot.invoke(player, yaw);
                 }
+                if (hnd.sEntYRotO != null) {
+                    hnd.sEntYRotO.invoke(player, yaw);
+                }
+                if (hnd.sEntXRotO != null) {
+                    hnd.sEntXRotO.invoke(player, clampedPitch);
+                }
             }
         } catch (Throwable t) {
             handleInvokeError("applyPlayerAngles", t);
@@ -9274,9 +9316,6 @@ public final class MinecraftAdapter21
         }
         boolean moveOvr = (outFlags & HostAbi.OUT_MOVEMENT_OVERRIDE) != 0;
         int mf = moveOvr ? runtime.hostFrame().getInt(HostAbi.HF_OUT_MOVE_FLAGS) : 0;
-        if (moveOvr) {
-            applyVirtualMovement(hnd, mc, mf, suppressSyntheticInput);
-        }
         if (!runtime.renderFrameSync().isCameraOverrideActive()
             && ((outFlags & HostAbi.OUT_SET_ANGLES) != 0 || (mf & MOVE_SET_ANGLES) != 0)) {
             OffHeapRegion frame = runtime.hostFrame();
@@ -9285,6 +9324,9 @@ public final class MinecraftAdapter21
                 mc,
                 frame.getFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH),
                 frame.getFloat(HostAbi.HF_OUT_FREECAM_YAW_PITCH + 4L));
+        }
+        if (moveOvr) {
+            applyVirtualMovement(hnd, mc, mf, suppressSyntheticInput);
         }
         int quitBits = outFlags | runtime.hostFrame().getInt(HostAbi.HF_OUT_FLAGS);
         if ((quitBits & HostAbi.OUT_QUIT) != 0 && !quitRequested && hnd.mMcStop != null) {
@@ -9838,7 +9880,7 @@ public final class MinecraftAdapter21
                 return resolved;
             }
         }
-        Object customBlk = registeredBlocksByDef.get(Integer.valueOf(stateId));
+        Object customBlk = stateId > 0 ? registeredBlocksByDef.get(Integer.valueOf(stateId - 1)) : null;
         if (customBlk != null && hnd.mBlockDefaultState != null) {
             Object base = hnd.mBlockDefaultState.invoke(customBlk);
             return stateMeta != 0 ? applyStateMeta(hnd, customBlk, base, stateMeta) : base;
@@ -11958,6 +12000,7 @@ public final class MinecraftAdapter21
         final MethodHandle mDir = bindMethod(cl, sym, "net/minecraft/server/packs/PackType",
             "getDirectory", "()Ljava/lang/String;", false);
         final Object serverPt = readStaticField(cl, sym, "net/minecraft/server/packs/PackType", "SERVER_DATA");
+        final Optional<Object> knownPackOpt = ProxyEntityFactory.createKnownPack(sym, cl);
 
         return Proxy.newProxyInstance(cl, new Class<?>[] { prIf }, new InvocationHandler() {
             private boolean isServerData(Object pt) throws Throwable {
@@ -11989,7 +12032,7 @@ public final class MinecraftAdapter21
                         return VIRTUAL_PACK_ID;
                     }
                     if (rt == Optional.class) {
-                        return Optional.empty();
+                        return knownPackOpt;
                     }
                     return null;
                 }
@@ -12647,12 +12690,13 @@ public final class MinecraftAdapter21
         }
         Integer direct = defIdByBlock.get(blockStateOrBlock);
         if (direct != null) {
-            return direct.intValue();
+            int raw = direct.intValue();
+            return (raw >= 0 && raw < WorldEventGate.DEF_ID_MASK) ? (raw + 1) : 0;
         }
         int directField = HostCoreRuntime.readProxyDefIdField(blockStateOrBlock);
-        if (directField != 0) {
+        if (directField >= 0) {
             defIdByBlock.put(blockStateOrBlock, Integer.valueOf(directField));
-            return directField;
+            return directField < WorldEventGate.DEF_ID_MASK ? (directField + 1) : 0;
         }
         if (hnd != null && hnd.mStateGetBlock != null) {
             try {
@@ -12660,12 +12704,13 @@ public final class MinecraftAdapter21
                 if (blk != null) {
                     Integer mapped = defIdByBlock.get(blk);
                     if (mapped != null) {
-                        return mapped.intValue();
+                        int raw = mapped.intValue();
+                        return (raw >= 0 && raw < WorldEventGate.DEF_ID_MASK) ? (raw + 1) : 0;
                     }
                     int blkField = HostCoreRuntime.readProxyDefIdField(blk);
-                    if (blkField != 0) {
+                    if (blkField >= 0) {
                         defIdByBlock.put(blk, Integer.valueOf(blkField));
-                        return blkField;
+                        return blkField < WorldEventGate.DEF_ID_MASK ? (blkField + 1) : 0;
                     }
                 }
             } catch (Throwable t) {
@@ -14428,6 +14473,7 @@ public final class MinecraftAdapter21
 
         // GameRenderer, LevelRenderer, LightTexture, Textures, Camera, DeltaTracker, FogRenderer
         final MethodHandle mGrMainCamera;
+        final MethodHandle mGrPick;
         final MethodHandle mGrLightTexture;
         final MethodHandle mGrDepthFar;
         final MethodHandle mGrRenderDistance;
@@ -14511,6 +14557,8 @@ public final class MinecraftAdapter21
         final MethodHandle mEntSetYRot;
         final MethodHandle mEntSetXRot;
         final MethodHandle mEntSetYHeadRot;
+        final MethodHandle sEntYRotO;
+        final MethodHandle sEntXRotO;
         final MethodHandle mEntSetDelta;
         final MethodHandle mEntShiftDown;
         final MethodHandle gEntNoCulling;
@@ -14817,6 +14865,9 @@ public final class MinecraftAdapter21
 
             mGrMainCamera = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getMainCamera",
                 "()L" + Mc21PatchPlan.MOJANG_CAMERA + ";", false);
+            mGrPick = s.findMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "pick", "(F)V") != null
+                ? a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "pick", "(F)V", false)
+                : null;
             mGrLightTexture = adapt(a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
                 "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", false), MT_O_O);
             mGrDepthFar = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_GAME_RENDERER, "getDepthFar", "()F", false);
@@ -15019,6 +15070,12 @@ public final class MinecraftAdapter21
             mEntSetYRot = a.bindMethod(cl, s, MOJANG_ENTITY, "setYRot", "(F)V", false);
             mEntSetXRot = a.bindMethod(cl, s, MOJANG_ENTITY, "setXRot", "(F)V", false);
             mEntSetYHeadRot = a.bindMethod(cl, s, MOJANG_ENTITY, "setYHeadRot", "(F)V", false);
+            sEntYRotO = s.findField(MOJANG_ENTITY, "yRotO") != null
+                ? a.bindFieldSetter(cl, s, MOJANG_ENTITY, "yRotO", false)
+                : null;
+            sEntXRotO = s.findField(MOJANG_ENTITY, "xRotO") != null
+                ? a.bindFieldSetter(cl, s, MOJANG_ENTITY, "xRotO", false)
+                : null;
             mEntSetDelta = a.bindMethod(cl, s, MOJANG_ENTITY, "setDeltaMovement", "(DDD)V", false);
             mEntShiftDown = a.bindMethod(cl, s, MOJANG_ENTITY, "isShiftKeyDown", "()Z", false);
             gEntNoCulling = adapt(a.bindFieldGetter(cl, s, MOJANG_ENTITY, "noCulling", false), MT_Z_O);
