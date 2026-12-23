@@ -97,7 +97,7 @@ export const SITE_COUNTS = {
   sdkV2Opcodes: 136,
   mvmapEntries: 3339,
   mcptTargets: 34,
-  hostCoreSuites: 41,
+  hostCoreSuites: 29,
   crossLangWireChecks: 952,
   clotSections: 16,
   gradingPresets: 30,
