@@ -128,9 +128,10 @@ Allocated once in off-heap native memory (`Arena.global().allocate(4096, 128)` o
   - `HOOK_PLAYER_LEAVE = 1u64 << 12` · `HOOK_NET_C2S = 1u64 << 13` · `HOOK_NET_S2C = 1u64 << 14`
   - `HOOK_SODIUM_SHADOW = 1u64 << 15` · `HOOK_SODIUM_GBUFFER = 1u64 << 16` · `HOOK_SODIUM_DEFERRED = 1u64 << 17` · `HOOK_SODIUM_WATER = 1u64 << 18`
 - **Hot-Reload Child `--cdylib --rt-prefix bmod` Contract (`bmod_entry(op: u64, a0: u64, a1: u64) -> i64`):**
-  - `BMOD_OP_ABI_VER = 0` (returns `1`) · `BMOD_OP_INIT = 1` (`a0 = frame_addr`) · `BMOD_OP_SHUTDOWN = 2`
+  - `BMOD_OP_ABI_VER = 0` (returns `1`) · `BMOD_OP_INIT = 1` (`a0 = frame_addr`, `a1 = vtable_addr`) · `BMOD_OP_SHUTDOWN = 2`
   - `BMOD_OP_DISPATCH = 3` (`a0 = frame_addr`, `a1 = hook_bit`, returns `out_flags`) · `BMOD_OP_SERIALIZE = 4` (`a0 = buf_addr`, `a1 = cap`, returns written len)
-  - `BMOD_OP_DESERIALIZE = 5` (`a0 = buf_addr`, `a1 = len`) · `BMOD_OP_HOOKS_MASK = 6` (returns mod's `u64` hook bitmask)
+  - `BMOD_OP_DESERIALIZE = 5` (`a0 = buf_addr`, `a1 = len`) · `BMOD_OP_HOOKS_MASK = 6` (returns mod's `u64` hook bitmask) · `BMOD_OP_EXPORT_VTBL = 7` (writes the 88-byte `BmodHeader`)
+  - A reload goes through the same `install_module` in `packages/runtime/loader.blood` as the first load: check ABI and header, `SERIALIZE` the running module, `INIT` then `DESERIALIZE` the new one, and only then `SHUTDOWN` the old one. Any failure leaves the running module in place. The new module must be built from the same mods and may not ask for services the pack was not granted.
 
 ### 2.3 Exact 10-Function `marrow_*` C ABI (`valve` + `sinew/c/jni_bridge.c`)
 
@@ -630,7 +631,7 @@ pub fn poll_once(mut srv: AgentServer, mut frame: wire.HostFrame, ui: ui.UiConte
 
 ### 5.1 `runtime` (formerly `valve`: `marrow.dll` / `libmarrow.dylib` / `libmarrow.so`)
 - Exports the exact 10 `marrow_*` C ABI functions.
-- Mounts `pack.clot` via `msys_mmap_open(0, clot_path)`, loads `<gameDir>/config/marrow.bcfg`, initializes `gpu.GpuPipeline` and `ui.UiContext` lazily on the first GL-thread hook (`HOOK_FRAME_BEGIN` / `HOOK_WORLD_POST`), runs fused static dispatch + 256-slot hot-reload override array, wraps every per-mod step in trap inspection (`blood_cdylib_last_trap` / `msys_dyn_call`), and drains `agent.poll_once` once per frame when `HOST_AGENT` is active.
+- Mounts `pack.clot` via `msys_mmap_open(0, clot_path)`, loads `<gameDir>/config/marrow.bcfg`, initializes `gpu.GpuPipeline` and `ui.UiContext` lazily on the first GL-thread hook (`HOOK_FRAME_BEGIN` / `HOOK_WORLD_POST`), runs built-in static dispatch + the 256-slot pack module table (`BmodLoader`), wraps every per-mod step in trap inspection (`blood_cdylib_last_trap` / `msys_dyn_call`), and drains `agent.poll_once` once per frame when `HOST_AGENT` is active.
 - Server event decoding (`rt_decode_server_event`, `9014b95`) resolves `ev.block_hash` (`ctx.block_hash`) for `EV_BLOCK_PLACE`, `EV_BLOCK_BREAK`, `EV_BLOCK_INTERACT`, and `EV_NEIGHBOR_CHANGED` from `b.sim.canonical_hashes` and a cached merged `def_id -> id_hash` table (`HostBridge.block_hash_by_def_id`, keeping `def_id == 0` mapped to `0`). The same commit gates `HF_GBUFFER_FBO`, `HF_SHADOW_FBO`, and `HF_DEPTHTEX1` publication on `gbuffers_enabled && gbuffer_ready`, validates `rtw_drop_item` keys/coordinates and despawned `player_teleport`, wraps `raw_packet_pop_channel` past implicit `< 16`-byte tail gaps, and rejects cyclic `default.json` font references.
 
 ### 5.2 `cli` (`marrow.exe` / `marrow`)
@@ -645,12 +646,12 @@ Single native Blood binary (`cli/`, `registered_cli_subcommands()` in `cli/main.
 | `prop` | `prop [--seed <N\|0xHEX>] [--cases <N>] [--json]` - run deterministic SplitMix64 property-based test suites (`pack`, `manifest`, `image`, `video`, `launcher`, `zip`; defaults: seed `0x6D6172726F77`, `100` cases/suite). |
 | `abi-gen` | `abi-gen [--out-blood <p>] [--out-java <p>] [--out-manifest <p>] [--check]` - emit or verify generated Blood/Java ABI files (locks `ABI_SCHEMA_HASH = 0xDDF946659267068C`). |
 | `build-host` | `build-host [--out-dir <path>]` - build standalone Java host JARs. |
-| `build` | `build <mod-dir> [--dev\|--release] [-o <out>]` - build a hot-reloadable `--cdylib` mod (`.bmod`, `--rt-prefix bmod`). |
+| `build` | `build <mod-dir> [--dev\|--release] [-o <out>] [--sdk <d>]` - compile a mod, or a folder of mods, into the `.bmod` library that `fuse --compile` packs. |
 | `fuse` | `fuse [--compile] <dir> -o <out.clot> [--mc <V>] [--assets-from <dir>]... [--merge-clot <path>]... [--no-vessel-patches] [--release\|--dev] [opts]` - pack or compile manifests, `MCPT1` patches, upstream JAR assets, and merged `.clot` images for one Minecraft version (`--mc`, else the newest one every mod lists in `mc:`, always printed; `--compile` defaults to `--release`; use `--dev` or `--opt=0` to opt out; `--no-vessel-patches` emits an empty 24-byte `MCPT1` table with `0` patches and reports `vessel_patches_embedded` in `--json`; `e4a3252`, `64f69f5`, `5278475`). |
 | `inspect` | `inspect <file.clot> [--json]` - `mmap`, verify BLAKE3-256, and print the Minecraft version (from the `MMAP` symbol table), mods, and all 16 sections (`0..15`). |
 | `mvmap` | `mvmap dump --mc <1.7.10\|1.21.1\|26.1.2\|all> (-o <path> \| --out-dir <dir>) [--json]` / `mvmap verify <path> [--json]` - dump or verify built-in `MVMAP` v1 mapping tables (`566241a`). |
 | `import-assets` | `import-assets <mekanism\|enderio\|refinedstorage\|jei\|laserio> <archive.zip> -o <out.clot> [--inspect] [--json]` - import verified permissive upstream mod assets (ZIP firewall, license/deny-list, additive `lang`/`tags`/`data_maps` merge, DEFLATE-compressed atlas pages, `THIRD_PARTY_LICENSES.md`). |
-| `dev` | `dev <mod-dir> [--game-dir <d>] [--slot 0]` - watch, rebuild, and hot-reload via `/act`. |
+| `dev` | `dev <mod-dir> [--game-dir <d>] [--sdk <d>] [--slot <n>]` - watch, rebuild, and hot-reload via `/act`. The slot is looked up by mod id in `GET /bench` unless `--slot` is given. |
 | `install` | `install --prism <1.7.10\|1.21.1\|26.1.2\|dir> [--mc <V>] [--create] [--create-flatworld] [--build-pack <mods_dir>] [--assets-from <dir>]... [--merge-clot <path>]... [--shaderpacks <dir>] [--patch-jvm-args] [opts]` - write a single-`-javaagent:` PrismLauncher patch across all 3 MC versions with default `-Xss8m` (`PRISM_DEFAULT_STACK_ARG`), optionally creating an instance/flatworld or fusing a pack in one command (`20a8256`). |
 | `drive` | `drive <state\|tree\|act\|wait\|shot\|bench\|logs>` - control a running `--agent` instance. |
 | `mcp` | `mcp [--game-dir <dir>]` - JSON-RPC 2.0 stdio MCP server (`7` tools). |
