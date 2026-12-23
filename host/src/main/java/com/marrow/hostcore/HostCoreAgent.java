@@ -57,6 +57,12 @@ public final class HostCoreAgent {
     private static final int GLFW_FOCUS_ON_SHOW = 0x0002000C;
     private static final int GLFW_CURSOR_DISABLED = 0x00034003;
     private static final List<ClassFilePatcherV2.MethodHook> HEADLESS_GLFW_HOOKS = buildHeadlessGlfwHooks();
+    private static final AtomicLong PREMAIN_NS = new AtomicLong();
+
+    /** Returns the monotonic {@code System.nanoTime()} captured at agent {@code premain}, or {@code 0L} if unset. */
+    static long premainNanoTime() {
+        return PREMAIN_NS.get();
+    }
 
     private static final String[] EXCLUDED_PREFIXES = {
         "java/",
@@ -256,6 +262,7 @@ public final class HostCoreAgent {
 
     /** Standard JVM {@code -javaagent} startup entrypoint. */
     public static void premain(String args, Instrumentation inst) {
+        PREMAIN_NS.compareAndSet(0L, System.nanoTime());
         try {
             Objects.requireNonNull(inst, "instrumentation");
             Path gameDir = resolveGameDir(parseAgentArgs(args));
@@ -639,6 +646,7 @@ public final class HostCoreAgent {
         private final boolean dedicatedServer;
         private final String keyMappingInternalName;
         private final List<ClassFilePatcherV2.MethodHook> keyMappingHooks;
+        private final Map<String, List<ClassFilePatcherV2.MethodHook>> worldLoadHooks;
         private final McptLowerer lowerer;
         private final TransformCache cache;
         private final HostDiagRing diag;
@@ -683,6 +691,7 @@ public final class HostCoreAgent {
                 this.keyMappingInternalName = kmInternal;
                 this.keyMappingHooks = kmHooks;
             }
+            this.worldLoadHooks = WorldLoadAccel.buildHooks(mcVersion, dedicatedServer, symbols);
             this.cache = cache;
             this.diag = Objects.requireNonNull(diag, "diag");
             this.lowerer = McptLowerer.compile(
@@ -734,6 +743,7 @@ public final class HostCoreAgent {
             return !isExcludedClass(internalName)
                 && ((headless && GLFW_INTERNAL_NAME.equals(internalName))
                     || (keyMappingInternalName != null && keyMappingInternalName.equals(internalName))
+                    || worldLoadHooks.containsKey(internalName)
                     || lowerer.mayTransformClass(internalName));
         }
 
@@ -783,9 +793,11 @@ public final class HostCoreAgent {
             }
             byte[] inputBytes = classfileBuffer;
             boolean keyMappingPatched = false;
+            boolean preTargeted = false;
             if (keyMappingInternalName != null && keyMappingInternalName.equals(className)) {
+                preTargeted = true;
                 try {
-                    byte[] kmPatched = ClassFilePatcherV2.patch(classfileBuffer, keyMappingHooks);
+                    byte[] kmPatched = ClassFilePatcherV2.patch(inputBytes, keyMappingHooks);
                     if (kmPatched != null) {
                         inputBytes = kmPatched;
                         keyMappingPatched = true;
@@ -797,17 +809,34 @@ public final class HostCoreAgent {
                         throw (VirtualMachineError) t;
                     }
                 }
-                if (!lowerer.mayTransformClass(className)) {
-                    if (!keyMappingPatched) {
-                        skippedCount.incrementAndGet();
-                        return null;
+            }
+            List<ClassFilePatcherV2.MethodHook> wlHooks = worldLoadHooks.get(className);
+            if (wlHooks != null) {
+                preTargeted = true;
+                try {
+                    byte[] wlPatched = ClassFilePatcherV2.patch(inputBytes, wlHooks);
+                    if (wlPatched != null) {
+                        inputBytes = wlPatched;
+                        keyMappingPatched = true;
                     }
-                    transformedCount.incrementAndGet();
-                    return inputBytes;
+                } catch (Throwable t) {
+                    errorCount.incrementAndGet();
+                    diag.error("TRANSFORM_ERROR", "Failed transforming " + className + ": " + t);
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
                 }
             }
             if (!lowerer.mayTransformClass(className)) {
-                return null;
+                if (!preTargeted) {
+                    return null;
+                }
+                if (!keyMappingPatched) {
+                    skippedCount.incrementAndGet();
+                    return null;
+                }
+                transformedCount.incrementAndGet();
+                return inputBytes;
             }
             boolean targeted = lowerer.targetsClass(className);
             McptLowerer.RendererVerdictSnapshot snap =
@@ -1015,6 +1044,10 @@ public final class HostCoreAgent {
         private static volatile com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper activePreviousCustomPayloadCodecMapWrapper;
         private static volatile com.marrow.bridge.MarrowBridge.KeybindHook activeKeybindHook;
         private static volatile com.marrow.bridge.MarrowBridge.KeybindHook activePreviousKeybindHook;
+        private static volatile com.marrow.bridge.MarrowBridge.WorldLoadHook activeWorldLoadHook;
+        private static volatile com.marrow.bridge.MarrowBridge.WorldLoadHook activePreviousWorldLoadHook;
+        private static volatile WorldStemPrewarmer activeWorldStemPrewarmer;
+        private static volatile WorldStemPrewarmer activePreviousWorldStemPrewarmer;
         private static volatile Object activeAdapter;
         private static volatile Runnable activeShutdownTask;
         private static volatile Thread activeShutdownHook;
@@ -1058,6 +1091,8 @@ public final class HostCoreAgent {
             Instrumentation inst, String args, Path agentJar, Path gameDir, NativeBackend backend
         ) throws IOException {
             Objects.requireNonNull(backend, "backend");
+            long premainNs = premainNanoTime();
+            WorldLoadAccel.phases().initOrigin(premainNs != 0L ? premainNs : System.nanoTime());
             Map<String, String> parsedArgs = parseAgentArgs(args);
             int mcVersion = parseMcVersion(option("marrow.mc", parsedArgs, "mc"));
             boolean headless = boolOption("marrow.headless", parsedArgs, "headless");
@@ -1075,6 +1110,10 @@ public final class HostCoreAgent {
             com.marrow.bridge.MarrowBridge.CustomPayloadCodecMapWrapper previousCodecMapWrapper = null;
             com.marrow.bridge.MarrowBridge.KeybindHook installedKeybindHook = null;
             com.marrow.bridge.MarrowBridge.KeybindHook previousKeybindHook = null;
+            com.marrow.bridge.MarrowBridge.WorldLoadHook installedWorldLoadHook = null;
+            com.marrow.bridge.MarrowBridge.WorldLoadHook previousWorldLoadHook = null;
+            WorldStemPrewarmer installedWorldStemPrewarmer = null;
+            WorldStemPrewarmer previousWorldStemPrewarmer = null;
             Runnable adapterCleanup = null;
             try {
             String strictProp = option("marrow.abi.strict", parsedArgs, "abi_strict");
@@ -1136,6 +1175,29 @@ public final class HostCoreAgent {
                 previousKeybindHook = com.marrow.bridge.MarrowBridge.keybindHook;
                 installedKeybindHook = HostKeybindBridge.bridgeHook();
                 com.marrow.bridge.MarrowBridge.setKeybindHook(installedKeybindHook);
+                if (mcVersion == HostAbi.MC_1_21_1) {
+                    previousWorldStemPrewarmer = WorldLoadAccel.worldStemPrewarmer();
+                    installedWorldStemPrewarmer = new WorldStemPrewarmer(
+                        runtime.symbolTable(),
+                        runtime.worldLoadPhases(),
+                        runtime.diagnostics(),
+                        new java.util.function.Supplier<String>() {
+                            @Override
+                            public String get() {
+                                return WorldStemPrewarmer.computeClotKey(rtRef);
+                            }
+                        }
+                    );
+                    WorldLoadAccel.setWorldStemPrewarmer(installedWorldStemPrewarmer);
+                    previousWorldLoadHook = com.marrow.bridge.MarrowBridge.worldLoadHook;
+                    installedWorldLoadHook = WorldLoadAccel.createBridgeHook(
+                        runtime.symbolTable(),
+                        runtime.worldLoadPhases(),
+                        runtime.diagnostics(),
+                        installedWorldStemPrewarmer
+                    );
+                    com.marrow.bridge.MarrowBridge.setWorldLoadHook(installedWorldLoadHook);
+                }
             }
 
             ClassFileTransformer adapterTransformer = null;
@@ -1450,6 +1512,10 @@ public final class HostCoreAgent {
             activePreviousCustomPayloadCodecMapWrapper = previousCodecMapWrapper;
             activeKeybindHook = installedKeybindHook;
             activePreviousKeybindHook = previousKeybindHook;
+            activeWorldLoadHook = installedWorldLoadHook;
+            activePreviousWorldLoadHook = previousWorldLoadHook;
+            activeWorldStemPrewarmer = installedWorldStemPrewarmer;
+            activePreviousWorldStemPrewarmer = previousWorldStemPrewarmer;
             activeAdapter = adapter;
             activeShutdownTask = shutdownTask;
             activeInstrumentation = inst;
@@ -1484,6 +1550,10 @@ public final class HostCoreAgent {
                         installedCodecMapWrapper, previousCodecMapWrapper
                     );
                     restoreKeybindHookIfOwned(installedKeybindHook, previousKeybindHook);
+                    restoreWorldLoadHookIfOwned(installedWorldLoadHook, previousWorldLoadHook);
+                    WorldLoadAccel.restoreWorldStemPrewarmerIfOwned(
+                        installedWorldStemPrewarmer, previousWorldStemPrewarmer
+                    );
                     if (adapterCleanup != null) {
                         try {
                             adapterCleanup.run();
@@ -1570,6 +1640,17 @@ public final class HostCoreAgent {
                     && installed != previous
                     && com.marrow.bridge.MarrowBridge.keybindHook == installed) {
                 com.marrow.bridge.MarrowBridge.setKeybindHook(previous);
+            }
+        }
+
+        private static void restoreWorldLoadHookIfOwned(
+            com.marrow.bridge.MarrowBridge.WorldLoadHook installed,
+            com.marrow.bridge.MarrowBridge.WorldLoadHook previous
+        ) {
+            if (installed != null
+                    && installed != previous
+                    && com.marrow.bridge.MarrowBridge.worldLoadHook == installed) {
+                com.marrow.bridge.MarrowBridge.setWorldLoadHook(previous);
             }
         }
 
@@ -1677,6 +1758,10 @@ public final class HostCoreAgent {
                 activePreviousCustomPayloadCodecMapWrapper = null;
                 activeKeybindHook = null;
                 activePreviousKeybindHook = null;
+                activeWorldLoadHook = null;
+                activePreviousWorldLoadHook = null;
+                activeWorldStemPrewarmer = null;
+                activePreviousWorldStemPrewarmer = null;
                 activeAdapter = null;
                 activeShutdownTask = null;
                 activeShutdownHook = null;
@@ -1702,6 +1787,10 @@ public final class HostCoreAgent {
                 activePreviousCustomPayloadCodecMapWrapper;
             com.marrow.bridge.MarrowBridge.KeybindHook installedKbHook = activeKeybindHook;
             com.marrow.bridge.MarrowBridge.KeybindHook previousKbHook = activePreviousKeybindHook;
+            com.marrow.bridge.MarrowBridge.WorldLoadHook installedWlHook = activeWorldLoadHook;
+            com.marrow.bridge.MarrowBridge.WorldLoadHook previousWlHook = activePreviousWorldLoadHook;
+            WorldStemPrewarmer installedWsp = activeWorldStemPrewarmer;
+            WorldStemPrewarmer previousWsp = activePreviousWorldStemPrewarmer;
             activeRuntime = null;
             activeTransformer = null;
             activeAdapterTransformer = null;
@@ -1712,6 +1801,10 @@ public final class HostCoreAgent {
             activePreviousCustomPayloadCodecMapWrapper = null;
             activeKeybindHook = null;
             activePreviousKeybindHook = null;
+            activeWorldLoadHook = null;
+            activePreviousWorldLoadHook = null;
+            activeWorldStemPrewarmer = null;
+            activePreviousWorldStemPrewarmer = null;
             activeAdapter = null;
             activeShutdownTask = null;
             activeShutdownHook = null;
@@ -1737,6 +1830,9 @@ public final class HostCoreAgent {
             restoreDefaultAttributesWrapperIfOwned(installedWrapper, previousWrapper);
             restoreCustomPayloadCodecMapWrapperIfOwned(installedCodecWrapper, previousCodecWrapper);
             restoreKeybindHookIfOwned(installedKbHook, previousKbHook);
+            restoreWorldLoadHookIfOwned(installedWlHook, previousWlHook);
+            WorldLoadAccel.restoreWorldStemPrewarmerIfOwned(installedWsp, previousWsp);
+            WorldLoadAccel.shutdownAsyncPublish();
             if (task != null) {
                 task.run();
             }

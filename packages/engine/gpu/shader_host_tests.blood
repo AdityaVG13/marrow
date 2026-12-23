@@ -1970,3 +1970,121 @@ test "default gequal alpha test injects on cutout-capable passes without overrid
     }
     assert gl_api.mock_gl_is_clean(m)
 }
+
+test "active-branch sampler scan binds shadowtex0 PCF vs raw and per-pass non-mipmapped colortex sampler" {
+    let w: zip.ZipWriter = zip.ZipWriter.new()
+    let vsh: str = "#version 130\nvoid main() { gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }\n"
+    let common_sh: str = "#ifdef COMPOSITE1\nuniform sampler2D shadowtex0;\n#else\nuniform sampler2DShadow shadowtex0;\n#endif\n"
+    let db0: str = sh_t_block_comment(" DRAWBUFFERS:0 ")
+    let db3: str = sh_t_block_comment(" DRAWBUFFERS:3 ")
+    sh_t_add_zip_file(mut w, "shaders/world0/shadow.vsh", vsh)
+    sh_t_add_zip_file(mut w, "shaders/world0/shadow.fsh", "#version 130\nvoid main() { gl_FragData[0] = vec4(1.0); }\n")
+    sh_t_add_zip_file(mut w, "shaders/world0/gbuffers_terrain.vsh", vsh)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/world0/gbuffers_terrain.fsh",
+        "#version 130\nconst bool shadowHardwareFiltering = true;\n${common_sh}void main() { gl_FragData[0] = vec4(shadow2D(shadowtex0, vec3(0.5)).x); }\n",
+    )
+    sh_t_add_zip_file(mut w, "shaders/world0/composite1.vsh", vsh)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/world0/composite1.fsh",
+        "#version 130\n#define COMPOSITE1\n${common_sh}${db0}\nvoid main() { gl_FragData[0] = vec4(texture2D(shadowtex0, vec2(0.5)).r); }\n",
+    )
+    sh_t_add_zip_file(mut w, "shaders/world0/composite5.vsh", vsh)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/world0/composite5.fsh",
+        "#version 130\nuniform sampler2D colortex0;\n${db3}\nvoid main() { gl_FragData[0] = texture2D(colortex0, vec2(0.5)); }\n",
+    )
+    sh_t_add_zip_file(mut w, "shaders/world0/composite6.vsh", vsh)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/world0/composite6.fsh",
+        "#version 130\nconst bool colortex3MipmapEnabled = true;\nuniform sampler2D colortex3;\n${db3}\nvoid main() { gl_FragData[0] = texelFetch(colortex3, ivec2(0), 0); }\n",
+    )
+    sh_t_add_zip_file(mut w, "shaders/world0/composite7.vsh", vsh)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/world0/composite7.fsh",
+        "#version 130\nuniform sampler2D colortex3;\n${db3}\nvoid main() { gl_FragData[0] = texture2D(colortex3, vec2(0.5)); }\n",
+    )
+    sh_t_add_zip_file(mut w, "shaders/world0/final.vsh", vsh)
+    sh_t_add_zip_file(
+        mut w,
+        "shaders/world0/final.fsh",
+        "#version 130\nuniform sampler2D colortex3;\nvoid main() { gl_FragData[0] = texture2D(colortex3, vec2(0.5)); }\n",
+    )
+    let raw: Vec<u8> = w.finish()
+    let no_ov: Vec<glsl.OptionOverride> = Vec.new<glsl.OptionOverride>()
+    let cp: CompiledZipPack = match compile_zip_pack_with_env(
+        "ActiveSampMip",
+        "shaderpacks/ActiveSampMip.zip",
+        raw.view_of(),
+        0i32,
+        "",
+        no_ov.view_of(),
+        CoreUpgradeConfig.macos_410(),
+        12101u32,
+        glsl.BuiltinOsTag.Mac,
+    ) {
+        .Ok(c) => move c,
+        .Err(_) => { assert false; return }
+    }
+    let m = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move m)
+    let rt: ShaderPassRuntime = ShaderPassRuntime.new()
+    pr_set_gbuffers_enabled(mut rt, true)
+    provide { gl_api.MockGlDispatch(m) } {
+        assert ShaderPassRuntime.init(mut rt, cp, 64u32, 64u32) is .Ok(_)
+        // 1. gbuffers_terrain takes #else (sampler2DShadow -> PCF unit 23); composite1 takes #ifdef (sampler2D -> raw unit 19).
+        let gi: u64 = match sh_t_find_pass_idx(rt, "gbuffers_terrain") { .Some(v) => v, .None => { assert false; return } }
+        let c1i: u64 = match sh_t_find_pass_idx(rt, "composite1") { .Some(v) => v, .None => { assert false; return } }
+        let c6i: u64 = match sh_t_find_pass_idx(rt, "composite6") { .Some(v) => v, .None => { assert false; return } }
+        let c7i: u64 = match sh_t_find_pass_idx(rt, "composite7") { .Some(v) => v, .None => { assert false; return } }
+        assert (rt.passes[gi].shadow_pcf_mask & 1u8) != 0u8
+        assert (rt.passes[gi].shadow_raw_mask & 1u8) == 0u8
+        assert (rt.passes[c1i].shadow_raw_mask & 1u8) != 0u8
+        assert (rt.passes[c1i].shadow_pcf_mask & 1u8) == 0u8
+        assert match sh_t_find_cached_slot(rt.passes[gi].cached_bindings, "shadowtex0") { .Some(v) => v.0 == UNIT_SHADOWTEX_PCF_BASE, .None => false }
+        assert match sh_t_find_cached_slot(rt.passes[c1i].cached_bindings, "shadowtex0") { .Some(v) => v.0 == UNIT_SHADOWTEX_BASE, .None => false }
+
+        // 2. colortex3 is mipmap-upgraded and gets a shared non-mipmapped linear sampler.
+        let lin_s: u32 = rt.colortex_sampler_linear
+        assert lin_s != 0u32
+        assert (rt.colortex_mip_upgraded_mask & (1u16 << 3u16)) != 0u16
+        assert (rt.pass_mipmap_req_mask[c6i] & (1u16 << 3u16)) != 0u16
+        assert (rt.pass_mipmap_req_mask[c7i] & (1u16 << 3u16)) == 0u16
+
+        let mip_before: u64 = sh_t_count_tag(m, gl_api.GlCallTag.GenerateMipmap2d)
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(m, |mut st: gl_api.MockGlState| {
+            st.sampler_binds.clear()
+        })
+        let u0: IrisUniformBlock = IrisUniformBlock.defaults()
+        assert ShaderPassRuntime.execute_with_targets(mut rt, u0, 1u32, 0u32, 0u32, false)
+        // Only composite6 triggers GenerateMipmap2d for colortex3 (not composite7 or final).
+        assert sh_t_count_tag(m, gl_api.GlCallTag.GenerateMipmap2d) == mip_before + 1u64
+        // Unit 3 receives lin_s for composite7 and final, and is unbound back to 0 at exit.
+        let (saw_lin_on_3, last_on_3): (bool, u32) = std.sync.Shared.with_mutex<gl_api.MockGlState, (bool, u32)>(m, |mut st: gl_api.MockGlState| -> (bool, u32) {
+            let saw: bool = false
+            let last: u32 = 999u32
+            let i: u64 = 0u64
+            while i < st.sampler_binds.len() {
+                if st.sampler_binds[i].unit == 3u32 {
+                    if st.sampler_binds[i].sampler == lin_s {
+                        saw = true
+                    }
+                    last = st.sampler_binds[i].sampler
+                }
+                i += 1u64
+            }
+            (saw, last)
+        })
+        assert saw_lin_on_3 && last_on_3 == 0u32
+
+        ShaderPassRuntime.destroy(mut rt)
+        assert rt.colortex_sampler_linear == 0u32
+        assert rt.colortex_mip_upgraded_mask == 0u16
+    }
+    assert gl_api.mock_gl_is_clean(m)
+}

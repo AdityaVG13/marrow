@@ -25,6 +25,10 @@ extern "C" {
 #define MSYS_WP_ERR_INVALID (-1)
 #define MSYS_WP_ERR_FULL (-2)
 
+/* Reserved task_fn sentinel resolved lazily to the current image's exported
+ * mrt_vtp_mesh_worker(void *) callback (fails closed with -1 if absent). */
+#define MSYS_WP_FN_VTP_MESH_WORKER ((uintptr_t)1u)
+
 // Opaque, generation-tagged handle to a worker pool instance.
 // NULL indicates an invalid handle. Handles are never dereferenced by callers
 // and are validated against an internal registry lock so stale handles racing
@@ -34,8 +38,8 @@ typedef struct MsysWp *MsysWpHandle;
 
 /* Creates a worker pool with a bounded FIFO task ring.
  *
- * - When thread_count is 0, picks max(1, cpu_count / 2), then clamps to
- *   [MSYS_WP_MIN_THREADS, MSYS_WP_MAX_THREADS] (1..64).
+ * - When thread_count is 0, picks (cpu_count <= 2 ? 1 : cpu_count - 2), then
+ *   clamps to [MSYS_WP_MIN_THREADS, MSYS_WP_MAX_THREADS] (1..64).
  * - Clamps queue_cap to [MSYS_WP_MIN_QUEUE_CAP, MSYS_WP_MAX_QUEUE_CAP]
  *   (1..65536).
  * - Returns NULL if allocation, synchronization init, or thread creation fails
@@ -79,6 +83,15 @@ uint32_t msys_wp_worker_count(MsysWpHandle h);
  * - Consumes h; callers must not invoke pool functions on h after destroy.
  */
 void msys_wp_destroy(MsysWpHandle h, int32_t drain_first);
+
+/* Registers an optional process-wide callback invoked once on each worker thread
+ * just before it exits (outside all pool locks). Pass NULL to clear. */
+void msys_wp_set_thread_exit_fn(void (*fn)(void));
+
+/* Explicitly registers the callback invoked for MSYS_WP_FN_VTP_MESH_WORKER
+ * (used by statically linked test binaries that do not export symbols for
+ * GetProcAddress/dlsym). Pass NULL to clear and re-enable lazy self-lookup. */
+void msys_wp_set_vtp_worker_fn(void (*fn)(void *));
 
 #ifdef __cplusplus
 }

@@ -1773,10 +1773,11 @@ priv fn pr_flush_dirty_mipmaps(
 priv fn pr_upgrade_mipmapped_colortex_filters(
     mut pool: TargetPool,
     mipmaps: MipmapConfig,
-) -> bool needs { gl_api.GlDispatch } {
+) -> (bool, u16) needs { gl_api.GlDispatch } {
     if mipmaps.colortex_mask == 0u16 {
-        return true
+        return (true, 0u16)
     }
+    let upgraded: u16 = 0u16
     let c: u8 = 0u8
     while c < 16u8 {
         let bit: u16 = 1u16 << c.to_u16()
@@ -1787,6 +1788,7 @@ priv fn pr_upgrade_mipmapped_colortex_filters(
             let w: i32 = pool.widths[i].to_i32()
             let h: i32 = pool.heights[i].to_i32()
             if !is_int && w > 0i32 && h > 0i32 {
+                let did_any: bool = false
                 if pool.main_tex[i] != 0u32 {
                     let old_m: u32 = pool.main_tex[i]
                     let new_m: u32 = gl_api.GlDispatch.create_tex2d(
@@ -1799,11 +1801,12 @@ priv fn pr_upgrade_mipmapped_colortex_filters(
                         PR_GL_CLAMP_TO_EDGE,
                     )
                     if new_m == 0u32 {
-                        return false
+                        return (false, upgraded)
                     }
                     pool.main_tex[i] = new_m
                     gl_api.GlDispatch.delete_tex2d(old_m)
                     let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(new_m)
+                    did_any = true
                 }
                 if pool.alt_tex[i] != 0u32 {
                     let old_a: u32 = pool.alt_tex[i]
@@ -1817,17 +1820,21 @@ priv fn pr_upgrade_mipmapped_colortex_filters(
                         PR_GL_CLAMP_TO_EDGE,
                     )
                     if new_a == 0u32 {
-                        return false
+                        return (false, upgraded)
                     }
                     pool.alt_tex[i] = new_a
                     gl_api.GlDispatch.delete_tex2d(old_a)
                     let _: i32 = gl_api.GlDispatch.generate_mipmap_2d(new_a)
+                    did_any = true
+                }
+                if did_any {
+                    upgraded = upgraded | bit
                 }
             }
         }
         c += 1u8
     }
-    true
+    (true, upgraded)
 }
 
 priv fn pr_colortex_override_stage_matches(rule_stage: str, pass_stage: str, kind: glsl.PassKind) -> bool {
@@ -2672,6 +2679,10 @@ pub struct ShaderPassRuntime {
     pub shadow_sampler_pcf: u32
     /// Raw-depth shadow sampler object (`GL_NONE`, `0` before init or after destroy).
     pub shadow_sampler_raw: u32
+    /// Non-mipmapped linear clamp-to-edge sampler bound on passes reading a mipmapped `colortex` without requesting mipmaps (`0` when unused).
+    pub colortex_sampler_linear: u32
+    /// Bitmask of `colortex0..15` textures upgraded to `GL_LINEAR_MIPMAP_LINEAR`.
+    pub colortex_mip_upgraded_mask: u16
     /// Parsed mipmap generation bitmasks for color and shadow render targets.
     pub mipmaps: MipmapConfig
     /// `true` when the most recent `execute_with_targets` seeded `colortex0` from host color.
@@ -2880,6 +2891,8 @@ pub fn ShaderPassRuntime.new() -> ShaderPassRuntime {
         alpha_one_prog_failed: false,
         shadow_sampler_pcf: 0u32,
         shadow_sampler_raw: 0u32,
+        colortex_sampler_linear: 0u32,
+        colortex_mip_upgraded_mask: 0u16,
         mipmaps: MipmapConfig.empty(),
         last_seeded_color: false,
         last_seeded_depth: false,
@@ -3002,6 +3015,7 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
         || rt.geom_layout_variants.len() > 0u64
         || rt.shadow_sampler_pcf != 0u32
         || rt.shadow_sampler_raw != 0u32
+        || rt.colortex_sampler_linear != 0u32
         || rt.noise_tex != 0u32
         || rt.custom_textures.len() > 0u64
         || rt.std_ubo != 0u32
@@ -3022,7 +3036,7 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
         || rt.stage_gate_handle != 0u64
     let carry_skip_seed: bool = rt.host_gbuffers_bound || (had_gpu && rt.skip_host_seed_once)
     if had_gpu && gl_api.GlDispatch.ready() {
-        if rt.shadow_sampler_pcf != 0u32 || rt.shadow_sampler_raw != 0u32 || rt.passes.len() > 0u64 {
+        if rt.shadow_sampler_pcf != 0u32 || rt.shadow_sampler_raw != 0u32 || rt.colortex_sampler_linear != 0u32 || rt.passes.len() > 0u64 {
             pr_unbind_shadow_samplers_unchecked(rt)
         }
         if rt.pool.iris_ubo != 0u32 {
@@ -3087,6 +3101,11 @@ pub fn ShaderPassRuntime.destroy(mut rt: ShaderPassRuntime) needs { gl_api.GlDis
         vi += 1u64
     }
     destroy_shadow_sampler_pair(mut rt.shadow_sampler_pcf, mut rt.shadow_sampler_raw)
+    if rt.colortex_sampler_linear != 0u32 {
+        gl_api.GlDispatch.delete_sampler(rt.colortex_sampler_linear)
+        rt.colortex_sampler_linear = 0u32
+    }
+    rt.colortex_mip_upgraded_mask = 0u16
     if rt.owns_noise_tex && rt.noise_tex != 0u32 {
         gl_api.GlDispatch.delete_tex2d(rt.noise_tex)
     }
@@ -4642,12 +4661,13 @@ priv fn pr_ensure_geom_layout_variant(
         return .Failed
     }
 
+    let scan_ver: u16 = if pack.upgrade_cfg.target_version == 0u16 { CORE_GLSL_DEFAULT_VERSION } else { pack.upgrade_cfg.target_version }
     declared_buf.clear()
-    scan_declared_samplers(v_src, mut declared_buf)
+    scan_active_declared_samplers(v_src, scan_ver, pack.mc_version, pack.os_tag, mut declared_buf)
     if pack.passes[pidx].geometry is .Some(gs_scan) && !gs_scan.source.is_empty() {
-        scan_declared_samplers(gs_scan.source, mut declared_buf)
+        scan_active_declared_samplers(gs_scan.source, scan_ver, pack.mc_version, pack.os_tag, mut declared_buf)
     }
-    scan_declared_samplers(pack.passes[pidx].fragment.source, mut declared_buf)
+    scan_active_declared_samplers(pack.passes[pidx].fragment.source, scan_ver, pack.mc_version, pack.os_tag, mut declared_buf)
     let v_bplan: PassBindingPlan = pr_prune_gbuffer_binding_plan(vprog, copy_pass_binding_plan(pack.passes[pidx].bindings))
     let v_reads: u16 = v_bplan.read_main_mask | v_bplan.read_alt_mask
     let p_reads: u16 = rt.passes[pidx].bindings.read_main_mask | rt.passes[pidx].bindings.read_alt_mask
@@ -5009,7 +5029,8 @@ pub fn ShaderPassRuntime.init(
     }
 
     let (mipmaps, clear_specs, props_mip_mask, graph_pass_mips): (MipmapConfig, [BufferClearSpec; 16], u16, Vec<u16>) = pr_scan_active_mipmaps_and_clears(pack)
-    if !pr_upgrade_mipmapped_colortex_filters(mut rt.pool, mipmaps) {
+    let (mip_ok, mip_upgraded_mask): (bool, u16) = pr_upgrade_mipmapped_colortex_filters(mut rt.pool, mipmaps)
+    if !mip_ok {
         return fail_rt_init(mut rt, StageDiagnostic {
             stage: "",
             shader_kind: "runtime",
@@ -5017,6 +5038,10 @@ pub fn ShaderPassRuntime.init(
             line: 0u32,
             message: "failed to allocate mipmapped colortex render targets",
         })
+    }
+    rt.colortex_mip_upgraded_mask = mip_upgraded_mask
+    if mip_upgraded_mask != 0u16 {
+        rt.colortex_sampler_linear = gl_api.GlDispatch.create_color_sampler(1i32)
     }
     let custom_uniform_ops: Vec<PrCuOp> = Vec.new<PrCuOp>()
     let custom_uniforms: Vec<PrCustomUniform> = pr_parse_custom_uniforms(
@@ -5170,12 +5195,13 @@ pub fn ShaderPassRuntime.init(
                 phase_written_mask = phase_written_mask | bplan.write_main_mask | bplan.write_alt_mask
             }
         } else {
+            let scan_ver: u16 = if pack.upgrade_cfg.target_version == 0u16 { CORE_GLSL_DEFAULT_VERSION } else { pack.upgrade_cfg.target_version }
             declared_buf.clear()
-            scan_declared_samplers(pack.passes[pi].vertex.source, mut declared_buf)
+            scan_active_declared_samplers(pack.passes[pi].vertex.source, scan_ver, pack.mc_version, pack.os_tag, mut declared_buf)
             if pack.passes[pi].geometry is .Some(gs_scan) && !gs_scan.source.is_empty() {
-                scan_declared_samplers(gs_scan.source, mut declared_buf)
+                scan_active_declared_samplers(gs_scan.source, scan_ver, pack.mc_version, pack.os_tag, mut declared_buf)
             }
-            scan_declared_samplers(pack.passes[pi].fragment.source, mut declared_buf)
+            scan_active_declared_samplers(pack.passes[pi].fragment.source, scan_ver, pack.mc_version, pack.os_tag, mut declared_buf)
 
             ucache = match apply_program_bindings(
                 prog,
@@ -5858,10 +5884,63 @@ priv fn bind_aux_pass_reads(
     }
 }
 
+priv fn pr_unbind_colortex_samplers(mut active_mask: u16) needs { gl_api.GlDispatch } {
+    if active_mask == 0u16 {
+        return
+    }
+    let c: u8 = 0u8
+    while c < 16u8 {
+        if (active_mask & (1u16 << c.to_u16())) != 0u16 {
+            gl_api.GlDispatch.bind_sampler_unit(c.to_u32(), 0u32)
+        }
+        c += 1u8
+    }
+    active_mask = 0u16
+}
+
+priv fn pr_sync_colortex_mip_samplers(
+    rt: ShaderPassRuntime,
+    pass_idx: u64,
+    plan: PassBindingPlan,
+    mreq: u16,
+    mut active_mask: u16,
+) needs { gl_api.GlDispatch } {
+    let upgraded: u16 = rt.colortex_mip_upgraded_mask
+    let linear_s: u32 = rt.colortex_sampler_linear
+    if linear_s == 0u32 || upgraded == 0u16 {
+        if active_mask != 0u16 {
+            pr_unbind_colortex_samplers(mut active_mask)
+        }
+        return
+    }
+    let reads: u16 = plan.read_main_mask | plan.read_alt_mask
+    let c: u8 = 0u8
+    while c < 16u8 {
+        let bit: u16 = 1u16 << c.to_u16()
+        let want_non_mip: bool = (upgraded & bit) != 0u16
+            && (mreq & bit) == 0u16
+            && (reads & bit) != 0u16
+            && rt.passes[pass_idx].colortex_custom_overrides[c.to_u64()] < 0i16
+        if want_non_mip {
+            // Re-bind after bind_tex2d because the GL state tracker clears unit samplers on tex binds.
+            gl_api.GlDispatch.bind_sampler_unit(c.to_u32(), linear_s)
+            active_mask = active_mask | bit
+        } else if (active_mask & bit) != 0u16 {
+            gl_api.GlDispatch.bind_sampler_unit(c.to_u32(), 0u32)
+            active_mask = active_mask & (0xFFFFu16 ^ bit)
+        }
+        c += 1u8
+    }
+}
+
 priv fn pr_unbind_shadow_samplers_unchecked(rt: ShaderPassRuntime) needs { gl_api.GlDispatch } {
     let full_mask: u8 = 0x0Fu8
     let extra: Vec<u32> = Vec.new<u32>()
     unbind_active_shadow_samplers(mut full_mask, mut extra)
+    if rt.colortex_sampler_linear != 0u32 && rt.colortex_mip_upgraded_mask != 0u16 {
+        let cm: u16 = rt.colortex_mip_upgraded_mask
+        pr_unbind_colortex_samplers(mut cm)
+    }
     let pi: u64 = 0u64
     while pi < rt.passes.len() {
         let li: u64 = 0u64
@@ -6197,6 +6276,7 @@ priv fn pr_run_phase_passes(
     let dirty_alt: u16 = rt.dirty_mip_alt | gate.dirty_mip_alt
     let active_shadow_mask: u8 = 0u8
     let active_layout: Vec<u32> = Vec.new<u32>()
+    let active_colortex_samplers: u16 = 0u16
     let i: u64 = 0u64
     while i < rt.passes.len() {
         let pkind: glsl.PassKind = rt.passes[i].kind
@@ -6212,20 +6292,19 @@ priv fn pr_run_phase_passes(
                 gate.dirty_mip_shadow = false
             }
             let plan: PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
-            if i < rt.pass_mipmap_req_mask.len() {
-                let mreq: u16 = rt.pass_mipmap_req_mask[i]
-                if mreq != 0u16 {
-                    let need_m: u16 = mreq & plan.read_main_mask & dirty_main
-                    let need_a: u16 = mreq & plan.read_alt_mask & dirty_alt
-                    if need_m != 0u16 || need_a != 0u16 {
-                        pr_flush_dirty_mipmaps(pool, rt.mipmaps, need_m, need_a, mut dirty_main, mut dirty_alt)
-                    }
+            let mreq: u16 = if i < rt.pass_mipmap_req_mask.len() { rt.pass_mipmap_req_mask[i] } else { 0u16 }
+            if mreq != 0u16 {
+                let need_m: u16 = mreq & plan.read_main_mask & dirty_main
+                let need_a: u16 = mreq & plan.read_alt_mask & dirty_alt
+                if need_m != 0u16 || need_a != 0u16 {
+                    pr_flush_dirty_mipmaps(pool, rt.mipmaps, need_m, need_a, mut dirty_main, mut dirty_alt)
                 }
             }
             if !plan.writes_backbuffer && rt.passes[i].fbo != 0u32 {
                 gl_api.GlDispatch.bind_fbo(rt.passes[i].fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
                 TargetPool.bind_pass_reads_gpu(pool, plan, 0u32)
                 bind_pass_custom_and_noise_reads(rt, i)
+                pr_sync_colortex_mip_samplers(rt, i, plan, mreq, mut active_colortex_samplers)
                 bind_aux_pass_reads(
                     pool,
                     plan,
@@ -6313,6 +6392,7 @@ priv fn pr_run_phase_passes(
         }
         i += 1u64
     }
+    pr_unbind_colortex_samplers(mut active_colortex_samplers)
     unbind_active_shadow_samplers(mut active_shadow_mask, mut active_layout)
     gl_api.GlDispatch.use_program(0u32)
     gate.dirty_mip_main = dirty_main
@@ -6466,6 +6546,7 @@ pub fn pr_bind_gbuffer_read_samplers(rt: ShaderPassRuntime) needs { gl_api.GlDis
     }
     let gate: PrStageGate = pr_gate_read(rt.stage_gate_handle)
     let cur_flip: u16 = 0u16
+    let gbuf_mip_req: u16 = 0u16
     let colortex_ov: [i16; 16] = [-1i16; 16]
     let pi: u64 = 0u64
     while pi < rt.passes.len() {
@@ -6477,6 +6558,9 @@ pub fn pr_bind_gbuffer_read_samplers(rt: ShaderPassRuntime) needs { gl_api.GlDis
                 cur_flip = cur_flip ^ rt.passes[pi].bindings.flip_mask
             }
         } else if pk == .Gbuffers && rt.passes[pi].program != 0u32 {
+            if pi < rt.pass_mipmap_req_mask.len() {
+                gbuf_mip_req = gbuf_mip_req | rt.pass_mipmap_req_mask[pi]
+            }
             let ci_scan: u64 = 4u64
             while ci_scan < 16u64 {
                 if colortex_ov[ci_scan] < 0i16 && rt.passes[pi].colortex_custom_overrides[ci_scan] >= 0i16 {
@@ -6489,20 +6573,29 @@ pub fn pr_bind_gbuffer_read_samplers(rt: ShaderPassRuntime) needs { gl_api.GlDis
     }
     let ci: u64 = 4u64
     while ci < 16u64 {
+        let cbit: u16 = 1u16 << ci.to_u16()
+        let is_mip_upgraded: bool = rt.colortex_sampler_linear != 0u32 && (rt.colortex_mip_upgraded_mask & cbit) != 0u16
         let ov: i16 = colortex_ov[ci]
         if ov >= 0i16 {
             let idx: u64 = ov.to_u64()
             if idx < rt.custom_textures.len() && rt.custom_textures[idx].tex != 0u32 {
                 gl_api.GlDispatch.bind_tex2d(ci.to_u32(), rt.custom_textures[idx].tex)
+                if is_mip_upgraded {
+                    gl_api.GlDispatch.bind_sampler_unit(ci.to_u32(), 0u32)
+                }
                 ci += 1u64
                 continue
             }
         }
-        let use_alt: bool = (cur_flip & (1u16 << ci.to_u16())) != 0u16
+        let use_alt: bool = (cur_flip & cbit) != 0u16
         let tex: u32 = TargetPool.colortex_tex(rt.pool, ci.to_u8(), use_alt)
         let eff_tex: u32 = if tex != 0u32 { tex } else { rt.pool.main_tex[ci] }
         if eff_tex != 0u32 {
             gl_api.GlDispatch.bind_tex2d(ci.to_u32(), eff_tex)
+            if is_mip_upgraded {
+                let sh: u32 = if (gbuf_mip_req & cbit) == 0u16 { rt.colortex_sampler_linear } else { 0u32 }
+                gl_api.GlDispatch.bind_sampler_unit(ci.to_u32(), sh)
+            }
         }
         ci += 1u64
     }
@@ -7748,9 +7841,11 @@ priv fn pr_finalize_std_frame_preview(
 /// \`screenBrightness\`, held-item fields, \`moonPhase\`, and \`dimensionId\`).
 /// Returns \`false\` without modifying \`rt\` when the packet is truncated or invalid.
 pub fn pr_apply_msfu_bytes(mut rt: ShaderPassRuntime, raw: [u8]) -> bool {
-    let .Some((frame, dim_id)) = parse_msfu_uniforms(raw) else {
+    let .Some(pair) = parse_msfu_uniforms(raw) else {
         return false
     }
+    let frame = pair.0
+    let dim_id = pair.1
     rt.msfu_frame = .Some(frame)
     rt.msfu_pending = true
     rt.msfu_geom_uploaded = false
@@ -7967,6 +8062,7 @@ pub fn ShaderPassRuntime.execute_with_targets(
     }
     let pre_seed_written_mask: u16 = 0u16
     let active_shadow_mask: u8 = 0u8
+    let active_colortex_samplers: u16 = 0u16
     rt.scratch_layout_units.clear()
     let executed: u32 = 0u32
     let i: u64 = 0u64
@@ -8074,6 +8170,7 @@ pub fn ShaderPassRuntime.execute_with_targets(
                     rt.dirty_mip_main = rt.dirty_mip_main | cmf
                     rt.dirty_mip_alt = rt.dirty_mip_alt | cmf
                     if (cleared_f & expected_f) != expected_f {
+                        pr_unbind_colortex_samplers(mut active_colortex_samplers)
                         unbind_active_shadow_samplers(mut active_shadow_mask, mut rt.scratch_layout_units)
                         gl_api.GlDispatch.use_program(0u32)
                         rt.last_error = "failed to clear auxiliary colortex targets"
@@ -8090,14 +8187,12 @@ pub fn ShaderPassRuntime.execute_with_targets(
             }
 
             let plan: PassBindingPlan = copy_pass_binding_plan(rt.passes[i].bindings)
-            if i < rt.pass_mipmap_req_mask.len() {
-                let mreq: u16 = rt.pass_mipmap_req_mask[i]
-                if mreq != 0u16 {
-                    let need_m: u16 = mreq & plan.read_main_mask & rt.dirty_mip_main
-                    let need_a: u16 = mreq & plan.read_alt_mask & rt.dirty_mip_alt
-                    if need_m != 0u16 || need_a != 0u16 {
-                        pr_flush_dirty_mipmaps(rt.pool, rt.mipmaps, need_m, need_a, mut rt.dirty_mip_main, mut rt.dirty_mip_alt)
-                    }
+            let mreq: u16 = if i < rt.pass_mipmap_req_mask.len() { rt.pass_mipmap_req_mask[i] } else { 0u16 }
+            if mreq != 0u16 {
+                let need_m: u16 = mreq & plan.read_main_mask & rt.dirty_mip_main
+                let need_a: u16 = mreq & plan.read_alt_mask & rt.dirty_mip_alt
+                if need_m != 0u16 || need_a != 0u16 {
+                    pr_flush_dirty_mipmaps(rt.pool, rt.mipmaps, need_m, need_a, mut rt.dirty_mip_main, mut rt.dirty_mip_alt)
                 }
             }
             let final_fbo: u32 = if main_fbo == 0u32 && main_color != 0u32 && rt.pool.seed_src_fbo != 0u32 {
@@ -8109,6 +8204,7 @@ pub fn ShaderPassRuntime.execute_with_targets(
             gl_api.GlDispatch.bind_fbo(dst_fbo, rt.passes[i].target_w.to_i32(), rt.passes[i].target_h.to_i32())
             TargetPool.bind_pass_reads_gpu(rt.pool, plan, 0u32)
             bind_pass_custom_and_noise_reads(rt, i)
+            pr_sync_colortex_mip_samplers(rt, i, plan, mreq, mut active_colortex_samplers)
             bind_aux_pass_reads(
                 rt.pool,
                 plan,
@@ -8246,6 +8342,7 @@ pub fn ShaderPassRuntime.execute_with_targets(
         }
     }
 
+    pr_unbind_colortex_samplers(mut active_colortex_samplers)
     unbind_active_shadow_samplers(mut active_shadow_mask, mut rt.scratch_layout_units)
     gl_api.GlDispatch.use_program(0u32)
     rt.prev_mv = std_frame.gbuffer_model_view

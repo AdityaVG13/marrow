@@ -2008,3 +2008,148 @@ test "compat_replaces_undefined_if_idents_with_zero_for_glsl_410" {
     assert r450.source.contains("#if IRIS_VERSION >= 10800\n")
 }
 
+test "compat_tracks_pp_branch_activity_for_glsl_410_composite1" {
+    // Untaken-branch #define (ComplementaryReimagined common.glsl + composite1.glsl + final.glsl):
+    // WORLD_SPACE_REF_MODE and WORLD_SPACE_PLAYER_REF are defined only inside an inactive branch,
+    // so later #if tests must fold them to 0 under GLSL 410 core.
+    let src: str = "#version 130\n"
+        .concat("#define FRAGMENT_SHADER\n")
+        .concat("#define SHADOW_QUALITY 2\n")
+        .concat("#define COLORED_LIGHTING 0\n")
+        .concat("#define WORLD_SPACE_REFLECTIONS -1\n")
+        .concat("#if defined IRIS_FEATURE_CUSTOM_IMAGES && SHADOW_QUALITY > -1 && !defined MC_OS_MAC\n")
+        .concat("    #define COLORED_LIGHTING_INTERNAL COLORED_LIGHTING\n")
+        .concat("    #if COLORED_LIGHTING_INTERNAL > 0\n")
+        .concat("        #if WORLD_SPACE_REFLECTIONS > 0\n")
+        .concat("            #define WORLD_SPACE_REFLECTIONS_INTERNAL 1\n")
+        .concat("            #define WORLD_SPACE_PLAYER_REF -1\n")
+        .concat("        #else\n")
+        .concat("            #define WORLD_SPACE_REFLECTIONS_INTERNAL -1\n")
+        .concat("        #endif\n")
+        .concat("        #define WORLD_SPACE_REF_MODE 2\n")
+        .concat("    #else\n")
+        .concat("        #define WORLD_SPACE_REFLECTIONS_INTERNAL -1\n")
+        .concat("    #endif\n")
+        .concat("#else\n")
+        .concat("    #define COLORED_LIGHTING_INTERNAL 0\n")
+        .concat("    #define WORLD_SPACE_REFLECTIONS_INTERNAL -1\n")
+        .concat("#endif\n")
+        .concat("#ifdef FRAGMENT_SHADER\n")
+        .concat("    #define ACTIVE_FLAG 1\n")
+        .concat("    #define DROPPED_FLAG 1\n")
+        .concat("    #undef DROPPED_FLAG\n")
+        .concat("#else\n")
+        .concat("    #define VERTEX_ONLY_FLAG 1\n")
+        .concat("#endif\n")
+        .concat("#ifdef MC_OS_MAC\n")
+        .concat("    #define MAC_ONLY_FLAG 1\n")
+        .concat("    #define BOTH_ZERO 0\n")
+        .concat("#elif MAC_ONLY_FLAG == 1\n")
+        .concat("#else\n")
+        .concat("    #define BOTH_ZERO 0\n")
+        .concat("#endif\n")
+        .concat("#if BOTH_ZERO > 0\n")
+        .concat("    #define NEVER_DEF 1\n")
+        .concat("#endif\n")
+        .concat("#if WORLD_SPACE_REF_MODE == 1\n#endif\n")
+        .concat("#if WORLD_SPACE_REFLECTIONS_INTERNAL > 0 && WORLD_SPACE_PLAYER_REF == 1\n#endif\n")
+        .concat("#if ACTIVE_FLAG == 1 && DROPPED_FLAG == 0 && VERTEX_ONLY_FLAG == 0\n#endif\n")
+        .concat("#if MAC_ONLY_FLAG == 1 && NEVER_DEF == 0\n#endif\n")
+        .concat("void main() {}\n")
+    let opts410: UpgradeOpts = tc_opts(410u16, true, false)
+    let r410: UpgradeResult = upgrade_to_core(src, .Fragment, opts410)
+    assert r410.source.contains("#if 0 == 1\n")
+    assert r410.source.contains("#if WORLD_SPACE_REFLECTIONS_INTERNAL > 0 && 0 == 1\n")
+    assert r410.source.contains("#if ACTIVE_FLAG == 1 && 0 == 0 && 0 == 0\n")
+    // #elif after an indeterminate arm must not inherit defines from that arm.
+    assert r410.source.contains("#elif 0 == 1\n")
+    // MAC_ONLY_FLAG is conservatively preserved (may be defined on macOS); NEVER_DEF is definitely absent.
+    assert r410.source.contains("#if MAC_ONLY_FLAG == 1 && 0 == 0\n")
+
+    // High-profile COLORED_LIGHTING > 0 without IRIS_FEATURE_CUSTOM_IMAGES still keeps branch inactive.
+    let ultra_src: str = "#version 130\n"
+        .concat("#define COLORED_LIGHTING 256\n")
+        .concat("#define WORLD_SPACE_REFLECTIONS 1\n")
+        .concat("#if defined IRIS_FEATURE_CUSTOM_IMAGES && !defined MC_OS_MAC\n")
+        .concat("    #define WORLD_SPACE_REF_MODE 2\n")
+        .concat("    #define WORLD_SPACE_PLAYER_REF 1\n")
+        .concat("#endif\n")
+        .concat("#if WORLD_SPACE_REF_MODE == 1 || WORLD_SPACE_PLAYER_REF == 1\n#endif\n")
+        .concat("void main() {}\n")
+    let rultra: UpgradeResult = upgrade_to_core(ultra_src, .Fragment, opts410)
+    assert rultra.source.contains("#if 0 == 1 || 0 == 1\n")
+
+    // Inner dead branch inside an indeterminate outer branch stays inactive.
+    let nested_src: str = "#version 130\n"
+        .concat("#define BASE_CL 0\n")
+        .concat("#if !defined MC_OS_MAC\n")
+        .concat("    #define INNER_CL BASE_CL\n")
+        .concat("    #if INNER_CL > 0\n")
+        .concat("        #define INNER_DEAD 1\n")
+        .concat("    #endif\n")
+        .concat("#endif\n")
+        .concat("#if INNER_DEAD == 1\n#endif\n")
+        .concat("void main() {}\n")
+    let rnested: UpgradeResult = upgrade_to_core(nested_src, .Fragment, opts410)
+    assert rnested.source.contains("#if 0 == 1\n")
+
+    // Explicit define in an active branch preserves the identifier.
+    let enabled_src: str = "#version 130\n"
+        .concat("#define IRIS_FEATURE_CUSTOM_IMAGES 1\n")
+        .concat("#define COLORED_LIGHTING 128\n")
+        .concat("#if defined IRIS_FEATURE_CUSTOM_IMAGES\n")
+        .concat("    #if COLORED_LIGHTING > 0\n")
+        .concat("        #define WORLD_SPACE_REF_MODE 2\n")
+        .concat("    #endif\n")
+        .concat("#endif\n")
+        .concat("#if WORLD_SPACE_REF_MODE == 2\n#endif\n")
+        .concat("void main() {}\n")
+    let renabled: UpgradeResult = upgrade_to_core(enabled_src, .Fragment, opts410)
+    assert renabled.source.contains("#if WORLD_SPACE_REF_MODE == 2\n")
+
+    // GLSL 450 leaves directives untouched.
+    let opts450: UpgradeOpts = tc_opts(450u16, true, false)
+    let r450: UpgradeResult = upgrade_to_core(ultra_src, .Fragment, opts450)
+    assert r450.source.contains("#if WORLD_SPACE_REF_MODE == 1 || WORLD_SPACE_PLAYER_REF == 1\n")
+}
+
+test "compat_inject_alpha_test_inserts_after_macro_preamble_and_extensions_and_strips_420_exts" {
+    // 1. Optional GL_ARB_shading_language_packing and GL_ARB_shader_storage_buffer_object are
+    //    stripped below GLSL 420 (preserved at 450), while GL_ARB_gpu_shader5 stays hoisted.
+    let raw: str = "#version 130\n"
+        .concat("uniform sampler2D tex;\n")
+        .concat("#extension GL_ARB_shader_image_load_store : enable\n")
+        .concat("#extension GL_ARB_gpu_shader5 : enable\n")
+        .concat("#extension GL_ARB_shading_language_packing : enable\n")
+        .concat("#extension GL_ARB_shader_storage_buffer_object : enable\n")
+        .concat("void main() { gl_FragData[0] = texture2D(tex, vec2(0.0)); }\n")
+    let r410: UpgradeResult = upgrade_to_core(raw, .Fragment, tc_opts(410u16, true, false))
+    assert !r410.source.contains("\n#extension GL_ARB_shading_language_packing")
+    assert !r410.source.contains("\n#extension GL_ARB_shader_storage_buffer_object")
+    assert !r410.source.contains("\n#extension GL_ARB_shader_image_load_store")
+    assert r410.source.contains("\n#extension GL_ARB_gpu_shader5 : enable\n")
+    let r450: UpgradeResult = upgrade_to_core(raw, .Fragment, tc_opts(450u16, true, false))
+    assert r450.source.contains("#extension GL_ARB_shading_language_packing : enable")
+    assert r450.source.contains("#extension GL_ARB_shader_storage_buffer_object : enable")
+
+    // 2. When finalize/env macro guards (#ifndef ... #define ... #endif) sit between #version and
+    //    hoisted #extension directives, inject_alpha_test must place uniform float alphaTestRef
+    //    strictly after the last #extension (never on line 2 before the #extension block).
+    let with_preamble: str = "#version 410 core\n"
+        .concat("#ifndef MC_OS_MAC\n#define MC_OS_MAC 1\n#endif\n")
+        .concat("#ifndef texelFetch2D\n#define texelFetch2D texelFetch\n#endif\n")
+        .concat("#extension GL_ARB_gpu_shader5 : enable\n")
+        .concat("#extension GL_ARB_shading_language_packing : enable\n")
+        .concat("layout(location = 0) out vec4 marrow_frag0;\n")
+        .concat("void main() { marrow_frag0 = vec4(1.0); }\n")
+    let at_spec: PassAlphaTest = PassAlphaTest { pass: "shadow", func: .Gequal, reference: 0.1f32 }
+    let injected: str = inject_alpha_test(with_preamble, at_spec)
+    let ext_pos: u64 = tc_find(injected, "#extension GL_ARB_shading_language_packing : enable")
+    let uni_pos: u64 = tc_find(injected, "uniform float alphaTestRef;")
+    let out_pos: u64 = tc_find(injected, "layout(location = 0) out vec4 marrow_frag0;")
+    assert ext_pos < injected.len()
+    assert uni_pos < injected.len()
+    assert uni_pos > ext_pos && uni_pos < out_pos
+    assert inject_alpha_test(injected, at_spec) == injected
+}
+

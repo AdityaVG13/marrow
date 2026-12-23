@@ -5050,6 +5050,29 @@ uint32_t msys_gl_create_shadow_sampler(int32_t compare_pcf) {
     return (uint32_t)s;
 }
 
+uint32_t msys_gl_create_color_sampler(int32_t linear) {
+    if (!g_gl.ready || !g_gl.GetError || !g_gl.GenSamplers || !g_gl.DeleteSamplers || !g_gl.SamplerParameteri) {
+        return 0u;
+    }
+    GLuint s = 0u;
+    msys_drain_errors();
+    g_gl.GenSamplers(1, &s);
+    if (s == 0u) return 0u;
+
+    GLint filt = (linear != 0) ? GL_LINEAR : GL_NEAREST;
+    g_gl.SamplerParameteri(s, GL_TEXTURE_COMPARE_MODE, GL_NONE);
+    g_gl.SamplerParameteri(s, GL_TEXTURE_MIN_FILTER, filt);
+    g_gl.SamplerParameteri(s, GL_TEXTURE_MAG_FILTER, filt);
+    g_gl.SamplerParameteri(s, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    g_gl.SamplerParameteri(s, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    if (msys_gl_take_error() != GL_NO_ERROR) {
+        g_gl.DeleteSamplers(1, &s);
+        return 0u;
+    }
+    return (uint32_t)s;
+}
+
 void msys_gl_delete_sampler(uint32_t s) {
     if (!g_gl.ready || s == 0u || !g_gl.DeleteSamplers) return;
     uint32_t cleared = 0u;

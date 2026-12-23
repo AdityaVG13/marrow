@@ -90,7 +90,7 @@ function getBaseIndex(): BaseSearchIndex {
       id: "go-gh",
       label: "GitHub repository",
       group: "External",
-      action: { kind: "external", href: "https://github.com/Hona/marrow" },
+      action: { kind: "external", href: "https://github.com/MarrowMC/marrow" },
     }),
     ...DOC_PAGES.filter((d) => d.slug !== "quickstart").map((d) =>
       makeItem({

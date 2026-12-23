@@ -33,8 +33,8 @@ REPO_DIR="$TMP_DIR/marrow"
 DB_DIR="$TMP_DIR/db"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
-echo "Cloning https://github.com/Hona/marrow.git..."
-git clone --quiet --depth 1 https://github.com/Hona/marrow.git "$REPO_DIR"
+echo "Cloning https://github.com/MarrowMC/marrow.git..."
+git clone --quiet --depth 1 https://github.com/MarrowMC/marrow.git "$REPO_DIR"
 
 echo "Building marrow CLI..."
 (cd "$REPO_DIR" && blood --no-color --db "$DB_DIR" build cli.main --opt=2 -o "$DEST")

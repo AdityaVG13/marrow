@@ -1,4 +1,4 @@
-# Blood `0.0.18` Toolchain Migration Plan (`Hona/marrow`)
+# Blood `0.0.18` Toolchain Migration Plan (`MarrowMC/marrow`)
 
 **Recommendation:** Unify all three build targets (Windows `x86_64`, macOS `arm64`, Linux `x86_64`) on **`anomalyco/blood` `v0.0.18`** (`2026-12-22`, commit `a0633a5c86fade72ad02e50f47094f1d9d3d4508`), retiring the `0.0.12` vs `0.0.13` split-toolchain compatibility tax.
 
@@ -265,7 +265,7 @@ tar -xzf "<temp>/blood-018/blood-0.0.18-${OS_ARCH}.tar.gz" --strip-components=1 
   .\.toolchain\blood-win\bin\blood.exe --version   # expect: blood 0.0.18
   ```
 
-### Step 3: Single Mechanical Migration PR on `Hona/marrow` + Retire `0.0.12` Subset
+### Step 3: Single Mechanical Migration PR on `MarrowMC/marrow` + Retire `0.0.12` Subset
 
 | `MARROW_ARCHITECTURE.md` Section 0 Rule | Status in `0.0.18` | Action in Step 3 |
 |---|---|---|

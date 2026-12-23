@@ -209,6 +209,33 @@ priv fn rt_set_bridge_terrain_host_pass_active(bh: u64, active: bool) needs { Rt
 
 /// Maximum number of `ChunkIngestRecord`s drained from `HF_MAIN_CHUNK_BUF_ADDR` per hook tick.
 pub const CHUNK_INGEST_MAX_BATCH: u32 = 16u32
+/// Maximum `ChunkIngestRecord`s drained per hook when the terrain draw hook is active.
+priv const RT_TERRAIN_INGEST_MAX_BATCH: u32 = 256u32
+/// Slots reserved in `pending_terrain_ops` for unload records before pausing ring drains.
+priv const RT_TERRAIN_PENDING_UNLOAD_RESERVE: u32 = 512u32
+
+priv fn rt_terrain_ingest_batch_budget() -> u32 needs { RtC } {
+    if !rt_gl_aux_terrain_ingest_ready() {
+        return RT_TERRAIN_INGEST_MAX_BATCH
+    }
+    let headroom: u32 = rt_gl_aux_terrain_pending_headroom()
+    if headroom <= RT_TERRAIN_PENDING_UNLOAD_RESERVE {
+        return 0u32
+    }
+    let avail: u32 = headroom - RT_TERRAIN_PENDING_UNLOAD_RESERVE
+    if avail < RT_TERRAIN_INGEST_MAX_BATCH { avail } else { RT_TERRAIN_INGEST_MAX_BATCH }
+}
+
+priv fn rt_terrain_pending_count() -> u64 needs { RtC } {
+    let h: u64 = rt_gl_aux_handle()
+    if h == 0u64 {
+        return 0u64
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    let len: u64 = aux.pending_terrain_ops.len()
+    std.hot.box_put<RtGlAux>(h, move aux)
+    len
+}
 
 priv const ING_HDR_BYTES: u64 = 32u64
 priv const ING_WRAP_MARKER: u32 = 0xFFFF_FFFFu32
@@ -1898,7 +1925,7 @@ priv fn rt_refresh_inv_on_delta(mut core: RuntimeCore) needs { sys.SysC, RtC } {
 
 
 
-// Packed u64 runtime flags in unused g_mrt_slots[5] (0..3 are state.blood,
+// Boxed runtime flag and slow-frame breakdown state in g_mrt_slots[5] (0..3 are state.blood,
 // 4 is SLOT_AGENT_MOUSE_MIRROR, 6 is SLOT_GL_AUX, 7 is SLOT_WORKER_POOL).
 priv const SLOT_RUNTIME_FLAGS: u32 = 5u32
 priv const RT_FLAG_DEPTHTEX1_COPIED: u64 = 1u64 << 0u64
@@ -1929,28 +1956,165 @@ priv const RT_STAGE_ID_GBUFFERS_HAND_WATER: u32 = 24u32
 priv const RT_STAGE_ID_GBUFFERS_TEXTURED: u32 = 25u32
 priv const RT_STAGE_ID_GBUFFERS_TEXTURED_LIT: u32 = 26u32
 
-priv fn rt_reset_runtime_flags() needs { RtC } {
-    RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, 0u64)
+priv const RT_SLOW_FRAME_THRESHOLD_NS: u64 = 50_000_000u64
+priv const RT_SLOW_FRAME_COOLDOWN_NS: u64 = 250_000_000u64
+priv const RT_SLOW_FRAME_MAX_LOGS: u32 = 40u32
+
+priv struct RtRuntimeAuxState {
+    pub flags: u64
+    pub prev_frame_begin_ns: u64
+    pub last_slow_log_ns: u64
+    pub slow_log_count: u32
+    pub acc_ring_ns: u64
+    pub acc_rebuild_ns: u64
+    pub acc_frame_begin_total_ns: u64
+    pub acc_hud_ns: u64
+    pub acc_tick_ns: u64
+    pub acc_dyn_ns: u64
 }
 
-priv fn rt_get_runtime_flag(bit: u64) -> bool needs { RtC } {
-    (RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS) & bit) != 0u64
-}
-
-priv fn rt_set_runtime_flag(bit: u64, on: bool) needs { RtC } {
-    let cur: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
-    let next: u64 = if on { cur | bit } else { cur & (~bit) }
-    if next != cur {
-        RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, next)
+priv fn rt_runtime_aux_state_new() -> RtRuntimeAuxState {
+    RtRuntimeAuxState {
+        flags: 0u64,
+        prev_frame_begin_ns: 0u64,
+        last_slow_log_ns: 0u64,
+        slow_log_count: 0u32,
+        acc_ring_ns: 0u64,
+        acc_rebuild_ns: 0u64,
+        acc_frame_begin_total_ns: 0u64,
+        acc_hud_ns: 0u64,
+        acc_tick_ns: 0u64,
+        acc_dyn_ns: 0u64,
     }
 }
 
+priv fn rt_runtime_aux_ensure() -> u64 needs { RtC } {
+    let existing: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+    if existing != 0u64 {
+        return existing
+    }
+    let h: u64 = std.hot.box_new_shared<RtRuntimeAuxState>(rt_runtime_aux_state_new())
+    RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, h)
+    h
+}
+
+priv fn rt_reset_runtime_flags() needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+    if h == 0u64 {
+        return
+    }
+    let _old: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
+    std.hot.box_put<RtRuntimeAuxState>(h, rt_runtime_aux_state_new())
+}
+
+priv fn rt_get_runtime_flag(bit: u64) -> bool needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+    if h == 0u64 {
+        return false
+    }
+    let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
+    let on: bool = (st.flags & bit) != 0u64
+    std.hot.box_put<RtRuntimeAuxState>(h, move st)
+    on
+}
+
+priv fn rt_set_runtime_flag(bit: u64, on: bool) needs { RtC } {
+    let h: u64 = rt_runtime_aux_ensure()
+    let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
+    st.flags = if on { st.flags | bit } else { st.flags & (~bit) }
+    std.hot.box_put<RtRuntimeAuxState>(h, move st)
+}
+
 priv fn rt_reset_gbuffer_frame_flags() needs { RtC } {
-    let cur: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+    let h: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+    if h == 0u64 {
+        return
+    }
     let mask: u64 = RT_FLAG_DEPTHTEX1_COPIED | RT_FLAG_GBUFFER_BEGUN | RT_FLAG_GEOM_DRAWN
-    let next: u64 = cur & (~mask)
-    if next != cur {
-        RtC.mrt_slot_set(SLOT_RUNTIME_FLAGS, next)
+    let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
+    st.flags = st.flags & (~mask)
+    std.hot.box_put<RtRuntimeAuxState>(h, move st)
+}
+
+priv fn rt_slow_frame_add_dyn(dyn_ns: u64) needs { RtC } {
+    if dyn_ns == 0u64 {
+        return
+    }
+    let h: u64 = rt_runtime_aux_ensure()
+    let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
+    st.acc_dyn_ns = std.u64.saturating_add(st.acc_dyn_ns, dyn_ns)
+    std.hot.box_put<RtRuntimeAuxState>(h, move st)
+}
+
+priv fn rt_slow_frame_record_hook(
+    hook_bit: u64,
+    dispatch_ns: u64,
+    ring_ns: u64,
+    rebuild_ns: u64,
+) needs { RtC } {
+    let is_fb: bool = hook_bit == wire.HOOK_FRAME_BEGIN
+    let is_hud: bool = hook_bit == wire.HOOK_HUD_2D
+    let is_tick: bool = hook_bit == wire.HOOK_CLIENT_TICK
+    if !is_fb && !is_hud && !is_tick {
+        return
+    }
+    let h: u64 = rt_runtime_aux_ensure()
+    let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
+    if is_fb {
+        st.acc_ring_ns = std.u64.saturating_add(st.acc_ring_ns, ring_ns)
+        st.acc_rebuild_ns = std.u64.saturating_add(st.acc_rebuild_ns, rebuild_ns)
+        st.acc_frame_begin_total_ns = std.u64.saturating_add(st.acc_frame_begin_total_ns, dispatch_ns)
+    } else if is_hud {
+        st.acc_hud_ns = std.u64.saturating_add(st.acc_hud_ns, dispatch_ns)
+    } else {
+        st.acc_tick_ns = std.u64.saturating_add(st.acc_tick_ns, dispatch_ns)
+    }
+    std.hot.box_put<RtRuntimeAuxState>(h, move st)
+}
+
+priv fn rt_slow_frame_on_begin(mut core: RuntimeCore, now_ns: u64, frame_idx: u64) needs { RtC } {
+    let h: u64 = rt_runtime_aux_ensure()
+    let st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(h)
+    let prev: u64 = st.prev_frame_begin_ns
+    let total_ns: u64 = if prev > 0u64 && now_ns > prev { now_ns - prev } else { 0u64 }
+    let ring_ns: u64 = st.acc_ring_ns
+    let rebuild_ns: u64 = st.acc_rebuild_ns
+    let fb_ns: u64 = st.acc_frame_begin_total_ns
+    let hud_ns: u64 = st.acc_hud_ns
+    let tick_ns: u64 = st.acc_tick_ns
+    let dyn_ns: u64 = st.acc_dyn_ns
+    st.acc_ring_ns = 0u64
+    st.acc_rebuild_ns = 0u64
+    st.acc_frame_begin_total_ns = 0u64
+    st.acc_hud_ns = 0u64
+    st.acc_tick_ns = 0u64
+    st.acc_dyn_ns = 0u64
+    st.prev_frame_begin_ns = now_ns
+    let should_log: bool = core.gl_ready
+        && frame_idx > 1u64
+        && total_ns > RT_SLOW_FRAME_THRESHOLD_NS
+        && st.slow_log_count < RT_SLOW_FRAME_MAX_LOGS
+        && (st.last_slow_log_ns == 0u64
+            || (now_ns >= st.last_slow_log_ns && now_ns - st.last_slow_log_ns >= RT_SLOW_FRAME_COOLDOWN_NS))
+    if should_log {
+        st.slow_log_count += 1u32
+        st.last_slow_log_ns = now_ns
+    }
+    std.hot.box_put<RtRuntimeAuxState>(h, move st)
+    if total_ns > 0u64 && frame_idx > 1u64 {
+        agent.record_raw_frame_spike_ns(mut core.agent, total_ns)
+    }
+    if should_log {
+        let pending: u64 = rt_terrain_pending_count()
+        let total_ms: u64 = total_ns / 1_000_000u64
+        let ring_ms: u64 = ring_ns / 1_000_000u64
+        let rebuild_ms: u64 = rebuild_ns / 1_000_000u64
+        let hud_ms: u64 = hud_ns / 1_000_000u64
+        let tick_ms: u64 = tick_ns / 1_000_000u64
+        let dyn_ms: u64 = dyn_ns / 1_000_000u64
+        let fb_ms: u64 = fb_ns / 1_000_000u64
+        let msg: str = "[Marrow] slow_frame frame=${frame_idx} total_ms=${total_ms} ring_ms=${ring_ms} rebuild_ms=${rebuild_ms} hud_ms=${hud_ms} tick_ms=${tick_ms} dyn_ms=${dyn_ms} pending=${pending} fb_ms=${fb_ms}"
+        agent.record_log(mut core.agent, 1u8, "runtime", msg, "")
     }
 }
 
@@ -2444,7 +2608,8 @@ priv fn rt_resolve_shadow_frustum(
     let sh_proj: math.M4 = math.m4_identity()
     if bloodstream.bs_has_pending_msfu(bs) {
         let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
-        if gpu.parse_msfu_uniforms(pending) is .Some((mf, _dim_id)) {
+        if gpu.parse_msfu_uniforms(pending) is .Some(mf_pair) {
+            let mf = mf_pair.0
             if !has_cam && rt_cam_mats_are_perspective(mf.gbuffer_model_view, mf.gbuffer_projection) {
                 cam_mv = mf.gbuffer_model_view
                 cam_proj = mf.gbuffer_projection
@@ -2609,7 +2774,8 @@ priv fn rt_sync_bloodstream_geometry_frame(
     )
     if bloodstream.bs_has_pending_msfu(bs) {
         let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
-        if gpu.parse_msfu_uniforms(pending) is .Some((mf, _dim_id)) {
+        if gpu.parse_msfu_uniforms(pending) is .Some(mf_pair) {
+            let mf = mf_pair.0
             if rt_msfu_has_identity_camera(mf) && rt_iris_has_valid_perspective(iris) {
                 let merged_f: gpu.StdUniformFrame = move mf
                 let had_zero_cam: bool = rt_v3_is_zero(merged_f.camera_position)
@@ -4411,6 +4577,7 @@ priv fn dispatch_dynamic_mods_with(
     let bridge_cancel_seen: bool = if track_cancel { rt_bridge_cancel_event_set() } else { false }
     let input_cancelled: bool = false
     let frame_idx: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX)
+    let dyn_ns: u64 = 0u64
     let trap_buf: [u8; 256] = [0u8; 256]
 
     if hook_bit != 0u64 && (core.loader.active_hooks_mask & hook_bit) != 0u64 {
@@ -4436,6 +4603,9 @@ priv fn dispatch_dynamic_mods_with(
                     mut trap_buf,
                 )
                 let t1: u64 = std.sys.Clock.now()
+                if t1 > t0 {
+                    dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
+                }
                 clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
                 let dur: u64 = elapsed_us(t0, t1)
                 let dur_u32: u32 = if dur > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { dur.to_u32() }
@@ -4498,6 +4668,9 @@ priv fn dispatch_dynamic_mods_with(
                 mut trap_buf,
             )
             let t1: u64 = std.sys.Clock.now()
+            if t1 > t0 {
+                dyn_ns = std.u64.saturating_add(dyn_ns, t1 - t0)
+            }
             clear_dynamic_mod_context_with_scope(hook_bit, clip_scope)
             record_mod_timing(mut core, slot, t0, t1, false)
             if trap_buf[0u64] != 0u8 {
@@ -4539,6 +4712,7 @@ priv fn dispatch_dynamic_mods_with(
         sync_loader_mods_into_tables(mut core, mut b)
         core.active_hooks_mask = rt_compute_active_hooks(core, b.mods)
     }
+    rt_slow_frame_add_dyn(dyn_ns)
     out_flags
 }
 
@@ -7113,6 +7287,11 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
         drain_event_ring(mut core)
         sync_frame_keys(mut core)
     }
+    let fb_ring_ns: u64 = 0u64
+    let fb_rebuild_ns: u64 = 0u64
+    if hook_bit == wire.HOOK_FRAME_BEGIN {
+        rt_slow_frame_on_begin(mut core, t_start, wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX))
+    }
     let terrain_hook_on: bool = (core.active_hooks_mask & wire.HOOK_VESSEL_TERRAIN_DRAW) != 0u64
     if hook_bit == wire.HOOK_FRAME_BEGIN || hook_bit == wire.HOOK_CLIENT_TICK || hook_bit == wire.HOOK_SERVER_TICK {
         let ingest_addr: u64 = wire.get_u64_le(core.frame.bytes, wire.HF_MAIN_CHUNK_BUF_ADDR)
@@ -7126,14 +7305,27 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 maybe_init_gl(mut core, false)
             }
             let unloaded_terrain: bool = false
-            let ingest_batch: u32 = if terrain_hook_on { 2048u32 } else { CHUNK_INGEST_MAX_BATCH }
-            let _drained_chunks: u32 = drain_chunk_ingest_ring_inner(
-                mut core.world_mirror.chunks,
-                ingest_addr,
-                ingest_batch,
-                terrain_hook_on,
-                mut unloaded_terrain,
-            )
+            let ingest_batch: u32 = if terrain_hook_on {
+                rt_terrain_ingest_batch_budget()
+            } else {
+                CHUNK_INGEST_MAX_BATCH
+            }
+            if ingest_batch > 0u32 {
+                let t_ring0: u64 = if hook_bit == wire.HOOK_FRAME_BEGIN { std.sys.Clock.now() } else { 0u64 }
+                let _drained_chunks: u32 = drain_chunk_ingest_ring_inner(
+                    mut core.world_mirror.chunks,
+                    ingest_addr,
+                    ingest_batch,
+                    terrain_hook_on,
+                    mut unloaded_terrain,
+                )
+                if hook_bit == wire.HOOK_FRAME_BEGIN {
+                    let t_ring1: u64 = std.sys.Clock.now()
+                    if t_ring1 > t_ring0 {
+                        fb_ring_ns = t_ring1 - t_ring0
+                    }
+                }
+            }
             if hook_bit == wire.HOOK_CLIENT_TICK && core.gl_ready {
                 if rt_gl_aux_terrain_flush_if_live(mut unloaded_terrain) && unloaded_terrain {
                     rt_set_bridge_terrain_host_pass_active(
@@ -7162,20 +7354,23 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             let fb_cam_x: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS)
             let fb_cam_y: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 8u64)
             let fb_cam_z: f64 = wire.get_f64_le(core.frame.bytes, wire.HF_CAM_POS + 16u64)
-            rt_set_bridge_terrain_host_pass_active(
-                bh,
-                rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
-                    core.gl_ready,
-                    allow_tp_fb,
-                    fb_cam_x,
-                    fb_cam_y,
-                    fb_cam_z,
-                    RT_TERRAIN_REBUILD_BUDGET,
-                    true,
-                    wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
-                    true,
-                ),
+            let t_reb0: u64 = std.sys.Clock.now()
+            let tp_fb_active: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild_frame(
+                core.gl_ready,
+                allow_tp_fb,
+                fb_cam_x,
+                fb_cam_y,
+                fb_cam_z,
+                RT_TERRAIN_REBUILD_BUDGET,
+                true,
+                wire.get_u64_le(core.frame.bytes, wire.HF_FRAME_INDEX),
+                true,
             )
+            let t_reb1: u64 = std.sys.Clock.now()
+            if t_reb1 > t_reb0 {
+                fb_rebuild_ns = t_reb1 - t_reb0
+            }
+            rt_set_bridge_terrain_host_pass_active(bh, tp_fb_active)
         } else {
             rt_set_bridge_terrain_host_pass_active(bh, false)
         }
@@ -8287,6 +8482,13 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
             gpu.ensure_targets(mut core.gpu, fbw, fbh, mfbo, mcol, mdep, drbo)
         }
     } else if hook_bit == wire.HOOK_WORLD_LOAD {
+        agent.reset_frame_spikes(mut core.agent)
+        let aux_h: u64 = RtC.mrt_slot_get(SLOT_RUNTIME_FLAGS)
+        if aux_h != 0u64 {
+            let aux_st: RtRuntimeAuxState = std.hot.box_take<RtRuntimeAuxState>(aux_h)
+            aux_st.prev_frame_begin_ns = 0u64
+            std.hot.box_put<RtRuntimeAuxState>(aux_h, move aux_st)
+        }
         rt_clear_bridge_port_bus()
         rt_reset_live_world_mirror(mut core, bh)
         // Leave the chunk ingest ring tail intact here: HOOK_WORLD_LOAD fires when loadLevel
@@ -8396,6 +8598,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
 
     let t_end: u64 = std.sys.Clock.now()
     let dispatch_ns: u64 = if t_end > t_start { t_end - t_start } else { 0u64 }
+    rt_slow_frame_record_hook(hook_bit, dispatch_ns, fb_ring_ns, fb_rebuild_ns)
     write_telemetry_fields(mut core, frame_addr, out_flags, dispatch_ns)
     out_flags
 }
@@ -9927,8 +10130,8 @@ pub fn c_init(frame_addr: u64, gl_loader: u64) -> i32 {
         sys.SysC,
         RtC,
         std.sys.SystemFs,
-        std.sys.SystemClock,
-        std.sys.SystemRandom,
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
     } {
         rt_init(frame_addr, gl_loader)
     }
@@ -9955,7 +10158,7 @@ pub fn c_dispatch(frame_addr: u64, hook_bit: u64) -> u32 {
         sys.SysC,
         RtC,
         std.sys.SystemFs,
-        std.sys.SystemClock,
+        std.sys.Clock.Live,
     } {
         provide { LiveGlDispatch } {
             rt_dispatch(frame_addr, hook_bit)
@@ -9969,7 +10172,7 @@ pub fn c_on_resize(frame_addr: u64, w: i32, h: i32) {
     provide {
         sys.SysC,
         RtC,
-        std.sys.SystemClock,
+        std.sys.Clock.Live,
     } {
         provide { LiveGlDispatch } {
             rt_on_resize(frame_addr, w, h)
@@ -9983,7 +10186,7 @@ pub fn c_poll_control(frame_addr: u64) -> i32 {
     provide {
         sys.SysC,
         RtC,
-        std.sys.SystemClock,
+        std.sys.Clock.Live,
         std.sys.SystemFs,
     } {
         provide { LiveGlDispatch } {
@@ -10016,7 +10219,7 @@ pub fn c_mmap_clot(slot: u64, path_ptr: u64, path_len: u64) -> i64 {
     provide {
         sys.SysC,
         RtC,
-        std.sys.SystemClock,
+        std.sys.Clock.Live,
         std.sys.SystemFs,
     } {
         rt_mmap_clot(slot, path_ptr, path_len)

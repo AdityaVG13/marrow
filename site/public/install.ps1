@@ -32,8 +32,8 @@ $repo = Join-Path $tmp "marrow"
 New-Item -ItemType Directory -Force $tmp | Out-Null
 
 try {
-  Write-Host "Cloning https://github.com/Hona/marrow.git..."
-  & $git.Source clone --quiet --depth 1 https://github.com/Hona/marrow.git $repo
+  Write-Host "Cloning https://github.com/MarrowMC/marrow.git..."
+  & $git.Source clone --quiet --depth 1 https://github.com/MarrowMC/marrow.git $repo
   if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
 
   Write-Host "Building marrow CLI..."

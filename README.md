@@ -138,7 +138,7 @@ The single `cli` binary exposes **41** commands (with **800/800** property check
 
 Requires Git, the [Blood](https://blood-lang.org/) toolchain ([`anomalyco/blood`](https://github.com/anomalyco/blood)), a JDK, and a C11 compiler (to build the native runtime library):
 
-- **Blood toolchain:** `v0.0.19` is the first public release on [`anomalyco/blood`](https://github.com/anomalyco/blood) (Windows prebuilt release binaries are not yet attached to `v0.0.19`). Compatibility with `0.0.19` is in progress while upgrading from `0.0.12` (Windows x64) / `0.0.13` (Linux x64, macOS arm64); check the current branch, [CI](.github/workflows/ci.yml), or [`site/docs/specs/MARROW_ARCHITECTURE.md`](site/docs/specs/MARROW_ARCHITECTURE.md) for the pinned version.
+- **Blood toolchain:** requires **`v0.0.19`** from [`anomalyco/blood`](https://github.com/anomalyco/blood) (prebuilt release archives cover Linux `x86_64` and macOS `arm64`; a Windows `x86_64` prebuilt zip is not yet attached to `v0.0.19`, so build `v0.0.19` from source on Windows until published, and see [CI](.github/workflows/ci.yml) for the pinned version and `BLOOD_URL_WINDOWS` / `BLOOD_VERSION_WINDOWS` overrides).
 - **JDK:** `host/src/build-core.sh` / `.ps1` builds with **JDK 25** (full multi-release FFM + JNI JAR; optional JRE 8 runs Java 8 tests locally) or **JDK 8-24** (JNI-only JAR; pass `--jni-only` / `-JniOnly` or `MARROW_JNI_ONLY=1` to force it).
 
 You can build from a local checkout below, or use [`site/public/install.ps1`](site/public/install.ps1) (Windows) / [`site/public/install.sh`](site/public/install.sh) (macOS/Linux) to install `marrow`, the SDK workspace tree, and built runtime/agent artifacts.

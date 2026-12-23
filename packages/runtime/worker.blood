@@ -1,27 +1,55 @@
 namespace runtime
 
-// Bounded OS worker pool wrapper over `sys.SysC.msys_wp_*` (`worker_pool.c`).
+// Bounded OS worker pool wrapper over `sys.SysC.msys_wp_*` (`worker_pool.c`)
+// plus the async terrain-meshing offload hub (`RtVtpAsyncHub`).
 //
-// Stores the active singleton handle in `rt_slot.c` slot `7` (`SLOT_WORKER_POOL`)
-// so `worker_pool.c` is initialized during `rt_init`, drained and destroyed during
-// `rt_shutdown`, and stays isolated from `state.blood` slots `0..3`.
+// Stores the active singleton pool handle in `rt_slot.c` slot `7`
+// (`SLOT_WORKER_POOL`) so `worker_pool.c` is initialized during `rt_init`,
+// drained and destroyed during `rt_shutdown`, and stays isolated from
+// `state.blood` slots `0..3`.
 
-/// Default worker thread count when `vessel.worker_threads` is unset or `0`.
-pub const DEFAULT_WORKER_THREADS: u32 = 4u32
+/// Default worker thread count (`0` = auto-detect `cpu_count <= 2 ? 1 : cpu_count - 2`,
+/// clamped to `MIN_WORKER_THREADS..=MAX_WORKER_THREADS`).
+pub const DEFAULT_WORKER_THREADS: u32 = 0u32
 
-/// Minimum configurable worker thread count for `RuntimeWorkerPool`.
+/// Minimum explicit worker thread count for `RuntimeWorkerPool`.
 pub const MIN_WORKER_THREADS: u32 = 1u32
 
 /// Maximum configurable worker thread count for `RuntimeWorkerPool`.
-pub const MAX_WORKER_THREADS: u32 = 16u32
+pub const MAX_WORKER_THREADS: u32 = 64u32
 
 /// Default bounded FIFO task-ring capacity for `RuntimeWorkerPool`.
-pub const DEFAULT_WORKER_QUEUE_CAP: u32 = 1024u32
+pub const DEFAULT_WORKER_QUEUE_CAP: u32 = 16384u32
 
 // Matches `MSYS_WP_MAX_QUEUE_CAP` in `packages/engine/sys/c/worker_pool.h`.
 priv const MAX_WORKER_QUEUE_CAP: u32 = 65536u32
 
-/// Config key controlling the `RuntimeWorkerPool` thread count (`1..=16`, default `4`).
+// Matches `MSYS_WP_FN_VTP_MESH_WORKER` in `packages/engine/sys/c/worker_pool.h`.
+priv const WP_FN_VTP_MESH_WORKER: u64 = 1u64
+
+priv shareable extern service RtVtpWorkerSym {
+    @c_symbol("mrt_vtp_mesh_worker")
+    fn entry() -> std.ffi.CFn<u64>
+    fn msys_wp_set_vtp_worker_fn(fn_ptr: u64) = "msys_wp_set_vtp_worker_fn"
+}
+
+/// Registers the direct link-time address of `mrt_vtp_mesh_worker` with `worker_pool.c`
+/// (for non-cdylib test binaries where `GetProcAddress`/`dlsym` cannot see unexported symbols).
+priv fn rt_vtp_register_worker_sym() needs { RtVtpWorkerSym } {
+    let addr: u64 = std.ffi.CFn.raw(RtVtpWorkerSym.entry())
+    RtVtpWorkerSym.msys_wp_set_vtp_worker_fn(addr)
+}
+
+// Minimum and maximum concurrent in-flight + completed async terrain meshes per hub.
+priv const VTP_ASYNC_MIN_IN_FLIGHT: u64 = 8u64
+priv const VTP_ASYNC_MAX_IN_FLIGHT: u64 = 256u64
+priv const VTP_ASYNC_IN_FLIGHT_PER_WORKER: u64 = 4u64
+
+// Per-iteration wait slice (100 ms) and max iterations (5 s) for `rt_vtp_async_drain_queue`.
+priv const VTP_ASYNC_DRAIN_SLICE_NS: u64 = 100_000_000u64
+priv const VTP_ASYNC_DRAIN_MAX_ITERS: u32 = 50u32
+
+/// Config key controlling the `RuntimeWorkerPool` thread count (`0` auto, or `1..=64`).
 pub const CFG_VESSEL_WORKER_THREADS: str = "vessel.worker_threads"
 
 // Dedicated `g_mrt_slots` slot (0..3 are owned by `state.blood`).
@@ -32,15 +60,32 @@ priv const SLOT_WORKER_POOL: u32 = 7u32
 pub struct RuntimeWorkerPool {
     /// Opaque native `MsysWpHandle` pointer (`0` when stopped or uninitialized).
     pub handle: u64
-    /// Configured worker thread count clamped to `MIN_WORKER_THREADS..=MAX_WORKER_THREADS`.
+    /// Live worker thread count clamped to `MIN_WORKER_THREADS..=MAX_WORKER_THREADS`.
     pub thread_count: u32
     /// Configured bounded FIFO task-ring capacity.
     pub queue_cap: u32
 }
 
-/// Clamps a requested worker thread count into `MIN_WORKER_THREADS..=MAX_WORKER_THREADS`.
+/// Latches Blood's cross-thread-safe slab-free path before spawning raw OS worker threads.
 ///
-/// Maps `0` to `DEFAULT_WORKER_THREADS` (`4`) so omitted configs pick the default.
+/// Leaving two small slab-backed `Vec<u8>` buffers live across `blood_thread_leave` (via
+/// `msys_jni_thread_leave` in `--cdylib` builds) triggers `slab_abandon` ->
+/// `rt_latch_slow_free()` so small blocks (`<= 64 B`) freed on a different thread are never
+/// spliced into another thread's TLS free list.
+priv fn worker_pool_latch_mt_allocator() needs { sys.SysC } {
+    sys.SysC.msys_jni_thread_leave(0u64, 0u64)
+    let pin0: Vec<u8> = Vec.with_capacity<u8>(16u64)
+    pin0.push(1u8)
+    let pin1: Vec<u8> = Vec.with_capacity<u8>(48u64)
+    pin1.push(2u8)
+    sys.SysC.msys_jni_thread_leave(0u64, 0u64)
+    let keep: u64 = (pin0[0u64] ^ pin1[0u64]).to_u64()
+    let _: u64 = std.u64.black_box(keep)
+    let _: i32 = sys.SysC.msys_jni_thread_enter(0u64, 0u64)
+}
+
+/// Clamps a requested worker thread count into `0` (auto-detect) or
+/// `MIN_WORKER_THREADS..=MAX_WORKER_THREADS` (`1..=64`).
 pub fn worker_pool_clamp_threads(requested: u32) -> u32 {
     if requested == 0u32 {
         return DEFAULT_WORKER_THREADS
@@ -54,7 +99,7 @@ pub fn worker_pool_clamp_threads(requested: u32) -> u32 {
     }
 }
 
-/// Parses a decimal `vessel.worker_threads` config string and clamps it to `1..=16`.
+/// Parses a decimal `vessel.worker_threads` config string (`0` auto, or clamped to `1..=64`).
 ///
 /// Returns `.None` if `val` is empty or contains non-digit characters.
 pub fn worker_pool_parse_threads(val: str) -> Option<u32> {
@@ -74,11 +119,13 @@ pub fn RuntimeWorkerPool.empty() -> RuntimeWorkerPool {
     }
 }
 
-/// Creates a live `RuntimeWorkerPool` with `thread_count` (clamped `1..=16`) and `queue_cap`.
+/// Creates a live `RuntimeWorkerPool` with `thread_count` (`0` auto-detects from CPU count,
+/// otherwise clamped `1..=64`) and `queue_cap`.
 ///
 /// Uses `DEFAULT_WORKER_QUEUE_CAP` when `queue_cap == 0`. Returns an inactive pool
 /// (`handle == 0`) if OS thread or queue creation fails.
 pub fn RuntimeWorkerPool.create(thread_count: u32, queue_cap: u32) -> RuntimeWorkerPool needs { sys.SysC } {
+    worker_pool_latch_mt_allocator()
     let threads: u32 = worker_pool_clamp_threads(thread_count)
     let raw_cap: u32 = if queue_cap == 0u32 { DEFAULT_WORKER_QUEUE_CAP } else { queue_cap }
     let cap: u32 = if raw_cap > MAX_WORKER_QUEUE_CAP { MAX_WORKER_QUEUE_CAP } else { raw_cap }
@@ -150,7 +197,7 @@ pub fn worker_pool_handle() -> u64 needs { RtC } {
     RtC.mrt_slot_get(SLOT_WORKER_POOL)
 }
 
-/// Initializes (or replaces) the singleton runtime worker pool with `thread_count` (`1..=16`).
+/// Initializes (or replaces) the singleton runtime worker pool with `thread_count` (`0` auto, `1..=64`).
 ///
 /// Caller must hold `RtC.mrt_lock()`. Returns `true` when the pool is live.
 pub fn worker_pool_init(thread_count: u32) -> bool needs { sys.SysC, RtC } {
@@ -210,4 +257,528 @@ pub fn worker_pool_shutdown() needs { sys.SysC, RtC } {
     RtC.mrt_slot_set(SLOT_WORKER_POOL, 0u64)
     // msys_wp_destroy sets stopping = 1 under lock before draining already-queued tasks and joining.
     sys.SysC.msys_wp_destroy(h, 1i32)
+}
+
+// ---------------------------------------------------------------------------
+// Async terrain-meshing offload hub (`RtVtpAsyncHub`)
+// ---------------------------------------------------------------------------
+
+priv linear struct RtVtpAsyncQueue {
+    pub in_flight: u64
+    pub completed: Vec<gpu.VtpMeshResult>
+    pub idle_flag: Option<std.sync.Shared<std.sync.WaitFlag>>
+}
+
+priv linear struct RtVtpAsyncTask {
+    pub ctx: std.sync.Shared<gpu.VtpMeshContext>
+    pub queue: std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>
+    pub task: gpu.VtpMeshTask
+}
+
+priv linear struct RtVtpAsyncHub {
+    pub pool_handle: u64
+    pub worker_count: u32
+    pub max_in_flight: u64
+    pub context_epoch: u64
+    pub ctx: Option<std.sync.Shared<gpu.VtpMeshContext>>
+    pub queue: std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>
+    pub ready: Vec<gpu.VtpMeshResult>
+    pub free_scratches: Vec<gpu.VtpMeshScratch>
+}
+
+priv fn rt_vtp_max_in_flight_for(worker_count: u32) -> u64 {
+    let raw: u64 = worker_count.to_u64() * VTP_ASYNC_IN_FLIGHT_PER_WORKER
+    std.num.clamp<u64>(raw, VTP_ASYNC_MIN_IN_FLIGHT, VTP_ASYNC_MAX_IN_FLIGHT)
+}
+
+priv fn rt_vtp_drop_opt_flag(move opt: Option<std.sync.Shared<std.sync.WaitFlag>>) {
+    match move opt {
+        .Some(f) => std.sync.Shared.release<std.sync.WaitFlag>(move f),
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_drop_opt_ctx(move opt: Option<std.sync.Shared<gpu.VtpMeshContext>>) {
+    match move opt {
+        .Some(c) => std.sync.Shared.release<gpu.VtpMeshContext>(move c),
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_drop_queue_state(move q: RtVtpAsyncQueue) {
+    let RtVtpAsyncQueue { in_flight: _, completed: _, idle_flag } = move q
+    rt_vtp_drop_opt_flag(move idle_flag)
+}
+
+priv fn rt_vtp_release_queue(move q: std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>) {
+    std.sync.Shared.release_mutex_with<RtVtpAsyncQueue>(move q, |move inner: RtVtpAsyncQueue| {
+        rt_vtp_drop_queue_state(move inner)
+    })
+}
+
+priv fn rt_vtp_drop_hub(move hub: RtVtpAsyncHub) {
+    let RtVtpAsyncHub {
+        pool_handle: _,
+        worker_count: _,
+        max_in_flight: _,
+        context_epoch: _,
+        ctx,
+        queue,
+        ready: _,
+        free_scratches: _,
+    } = move hub
+    rt_vtp_drop_opt_ctx(move ctx)
+    rt_vtp_release_queue(move queue)
+}
+
+priv fn rt_vtp_wait_flag(flag: view std.sync.Shared<std.sync.WaitFlag>, timeout_ns: u64) -> bool {
+    std.sync.Shared.with<std.sync.WaitFlag, bool>(flag, |wf: std.sync.WaitFlag| -> bool {
+        wf.wait_timeout(timeout_ns)
+    })
+}
+
+priv fn rt_vtp_notify_flag(flag: view std.sync.Shared<std.sync.WaitFlag>) {
+    std.sync.Shared.with<std.sync.WaitFlag, ()>(flag, |wf: std.sync.WaitFlag| {
+        wf.notify_all()
+    })
+}
+
+priv fn rt_vtp_exec_with_shared_ctx(
+    ctx_ref: view std.sync.Shared<gpu.VtpMeshContext>,
+    move task: gpu.VtpMeshTask,
+) -> Option<gpu.VtpMeshResult> {
+    let holder: Option<gpu.VtpMeshTask> = .Some(move task)
+    let out: Option<gpu.VtpMeshResult> = .None
+    std.sync.Shared.with<gpu.VtpMeshContext, ()>(ctx_ref, |ctx: gpu.VtpMeshContext| {
+        let taken: Option<gpu.VtpMeshTask> = std.mem.replace<Option<gpu.VtpMeshTask>>(mut holder, .None)
+        if taken is .Some(t) {
+            out = .Some(gpu.vtp_execute_mesh_task(ctx, move t))
+        }
+    })
+    move out
+}
+
+priv fn rt_vtp_queue_complete(
+    queue_ref: view std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>,
+    move res_opt: Option<gpu.VtpMeshResult>,
+) {
+    let res_box: Option<gpu.VtpMeshResult> = move res_opt
+    let wake_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex<
+        RtVtpAsyncQueue,
+        Option<std.sync.Shared<std.sync.WaitFlag>>,
+    >(queue_ref, |mut q: RtVtpAsyncQueue| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+        let taken: Option<gpu.VtpMeshResult> = std.mem.replace<Option<gpu.VtpMeshResult>>(mut res_box, .None)
+        if taken is .Some(r) {
+            q.completed.push(move r)
+        }
+        if q.in_flight > 0u64 {
+            q.in_flight -= 1u64
+        }
+        if q.in_flight == 0u64 {
+            std.mem.replace<Option<std.sync.Shared<std.sync.WaitFlag>>>(mut q.idle_flag, .None)
+        } else {
+            .None
+        }
+    })
+    match move wake_opt {
+        .Some(f) => {
+            rt_vtp_notify_flag(f)
+            std.sync.Shared.release<std.sync.WaitFlag>(move f)
+        },
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_queue_inc_in_flight(queue_ref: view std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>) {
+    std.sync.Shared.with_mutex<RtVtpAsyncQueue, ()>(queue_ref, |mut q: RtVtpAsyncQueue| {
+        q.in_flight += 1u64
+    })
+}
+
+priv fn rt_vtp_queue_dec_in_flight(queue_ref: view std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>) {
+    let wake_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex<
+        RtVtpAsyncQueue,
+        Option<std.sync.Shared<std.sync.WaitFlag>>,
+    >(queue_ref, |mut q: RtVtpAsyncQueue| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+        if q.in_flight > 0u64 {
+            q.in_flight -= 1u64
+        }
+        if q.in_flight == 0u64 {
+            std.mem.replace<Option<std.sync.Shared<std.sync.WaitFlag>>>(mut q.idle_flag, .None)
+        } else {
+            .None
+        }
+    })
+    match move wake_opt {
+        .Some(f) => {
+            rt_vtp_notify_flag(f)
+            std.sync.Shared.release<std.sync.WaitFlag>(move f)
+        },
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_queue_poll_into(
+    queue_ref: view std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>,
+) -> (u64, Vec<gpu.VtpMeshResult>) {
+    std.sync.Shared.with_mutex<RtVtpAsyncQueue, (u64, Vec<gpu.VtpMeshResult>)>(
+        queue_ref,
+        |mut q: RtVtpAsyncQueue| -> (u64, Vec<gpu.VtpMeshResult>) {
+            let drained: Vec<gpu.VtpMeshResult> = std.mem.replace<Vec<gpu.VtpMeshResult>>(
+                mut q.completed,
+                Vec.new<gpu.VtpMeshResult>(),
+            )
+            (q.in_flight, move drained)
+        },
+    )
+}
+
+priv fn rt_vtp_queue_arm_idle_flag(
+    queue_ref: view std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>,
+) -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+    std.sync.Shared.with_mutex<RtVtpAsyncQueue, Option<std.sync.Shared<std.sync.WaitFlag>>>(
+        queue_ref,
+        |mut q: RtVtpAsyncQueue| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+            if q.in_flight == 0u64 {
+                return .None
+            }
+            let cur: Option<std.sync.Shared<std.sync.WaitFlag>> =
+                std.mem.replace<Option<std.sync.Shared<std.sync.WaitFlag>>>(mut q.idle_flag, .None)
+            let flag: std.sync.Shared<std.sync.WaitFlag> = match cur {
+                .Some(existing) => move existing,
+                .None => std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()),
+            }
+            let cloned: std.sync.Shared<std.sync.WaitFlag> = std.sync.Shared.share<std.sync.WaitFlag>(flag)
+            rt_vtp_drop_opt_flag(std.mem.replace<Option<std.sync.Shared<std.sync.WaitFlag>>>(
+                mut q.idle_flag,
+                .Some(move flag),
+            ))
+            .Some(move cloned)
+        },
+    )
+}
+
+priv fn rt_vtp_queue_clear_in_flight(queue_ref: view std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>>) {
+    let wake_opt: Option<std.sync.Shared<std.sync.WaitFlag>> = std.sync.Shared.with_mutex<
+        RtVtpAsyncQueue,
+        Option<std.sync.Shared<std.sync.WaitFlag>>,
+    >(queue_ref, |mut q: RtVtpAsyncQueue| -> Option<std.sync.Shared<std.sync.WaitFlag>> {
+        q.in_flight = 0u64
+        std.mem.replace<Option<std.sync.Shared<std.sync.WaitFlag>>>(mut q.idle_flag, .None)
+    })
+    match move wake_opt {
+        .Some(f) => {
+            rt_vtp_notify_flag(f)
+            std.sync.Shared.release<std.sync.WaitFlag>(move f)
+        },
+        .None => {},
+    }
+}
+
+/// C ABI worker-pool callback executing one boxed `RtVtpAsyncTask` on an `msys_wp_*` OS thread.
+///
+/// Resolved lazily by `worker_pool.c` when `msys_wp_submit` receives `WP_FN_VTP_MESH_WORKER`.
+/// Never acquires `RtC.mrt_lock()`, never touches `SLOT_GL_AUX`, and never calls OpenGL.
+@export("mrt_vtp_mesh_worker")
+pub fn mrt_vtp_mesh_worker(arg: u64) {
+    if arg == 0u64 {
+        return
+    }
+    match std.hot.try_box_into_inner<RtVtpAsyncTask>(arg) {
+        .Some(job) => {
+            let RtVtpAsyncTask { ctx, queue, task } = move job
+            let res_opt: Option<gpu.VtpMeshResult> = rt_vtp_exec_with_shared_ctx(ctx, move task)
+            std.sync.Shared.release<gpu.VtpMeshContext>(move ctx)
+            rt_vtp_queue_complete(queue, move res_opt)
+            rt_vtp_release_queue(move queue)
+        },
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_hub_new(pool_handle: u64, worker_count: u32) -> RtVtpAsyncHub {
+    let q: std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>> = std.sync.Shared.new_mutex<RtVtpAsyncQueue>(
+        RtVtpAsyncQueue {
+            in_flight: 0u64,
+            completed: Vec.new<gpu.VtpMeshResult>(),
+            idle_flag: .None,
+        },
+    )
+    RtVtpAsyncHub {
+        pool_handle: pool_handle,
+        worker_count: worker_count,
+        max_in_flight: rt_vtp_max_in_flight_for(worker_count),
+        context_epoch: 0u64,
+        ctx: .None,
+        queue: move q,
+        ready: Vec.new<gpu.VtpMeshResult>(),
+        free_scratches: Vec.new<gpu.VtpMeshScratch>(),
+    }
+}
+
+priv fn rt_vtp_hub_ensure(hub_slot: u64, pool_handle: u64, worker_count: u32) -> Option<(u64, RtVtpAsyncHub)> {
+    if hub_slot != 0u64 {
+        match std.hot.try_box_take<RtVtpAsyncHub>(hub_slot) {
+            .Some(hub) => {
+                hub.pool_handle = pool_handle
+                hub.worker_count = worker_count
+                hub.max_in_flight = rt_vtp_max_in_flight_for(worker_count)
+                return .Some((hub_slot, move hub))
+            },
+            .None => return .None,
+        }
+    }
+    let fresh: RtVtpAsyncHub = rt_vtp_hub_new(pool_handle, worker_count)
+    match std.hot.try_box_new_shared<RtVtpAsyncHub>(move fresh) {
+        .Ok(h) => match std.hot.try_box_take<RtVtpAsyncHub>(h) {
+            .Some(hub) => .Some((h, move hub)),
+            .None => .None,
+        },
+        .Err(back) => {
+            rt_vtp_drop_hub(move back)
+            .None
+        },
+    }
+}
+
+priv fn rt_vtp_hub_put(hub_slot: u64, move hub: RtVtpAsyncHub) {
+    let leftover: Option<RtVtpAsyncHub> = std.hot.try_box_put<RtVtpAsyncHub>(hub_slot, move hub)
+    match move leftover {
+        .Some(h) => rt_vtp_drop_hub(move h),
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_hub_poll(mut hub: RtVtpAsyncHub) -> u64 {
+    let (in_flight, batch): (u64, Vec<gpu.VtpMeshResult>) = rt_vtp_queue_poll_into(hub.queue)
+    let n: u64 = batch.len()
+    if n > 0u64 {
+        hub.ready.reserve(n)
+        while !batch.is_empty() {
+            let item_opt: Option<gpu.VtpMeshResult> =
+                try { .Some(batch.pop()?) } catch { std.NotFound { .. } => .None }
+            if item_opt is .Some(item) {
+                hub.ready.push(move item)
+            }
+        }
+    }
+    in_flight
+}
+
+priv fn rt_vtp_hub_recycle_scratch(mut hub: RtVtpAsyncHub, move scratch: gpu.VtpMeshScratch) {
+    if hub.free_scratches.len() < hub.max_in_flight {
+        hub.free_scratches.push(move scratch)
+    }
+}
+
+priv fn rt_vtp_hub_sync_context(mut hub: RtVtpAsyncHub, tp: gpu.VesselTerrainPipeline) {
+    let cur_epoch: u64 = gpu.VesselTerrainPipeline.context_epoch(tp)
+    if hub.context_epoch == cur_epoch && hub.ctx.is_some() {
+        return
+    }
+    let next_ctx: gpu.VtpMeshContext = gpu.VesselTerrainPipeline.clone_mesh_context(tp)
+    let prev: Option<std.sync.Shared<gpu.VtpMeshContext>> = std.mem.replace<Option<std.sync.Shared<gpu.VtpMeshContext>>>(
+        mut hub.ctx,
+        .Some(std.sync.Shared.new<gpu.VtpMeshContext>(move next_ctx)),
+    )
+    rt_vtp_drop_opt_ctx(move prev)
+    hub.context_epoch = cur_epoch
+}
+
+priv fn rt_vtp_hub_clone_ctx(mut hub: RtVtpAsyncHub) -> Option<std.sync.Shared<gpu.VtpMeshContext>> {
+    let cur: Option<std.sync.Shared<gpu.VtpMeshContext>> =
+        std.mem.replace<Option<std.sync.Shared<gpu.VtpMeshContext>>>(mut hub.ctx, .None)
+    match move cur {
+        .Some(c) => {
+            let cloned: std.sync.Shared<gpu.VtpMeshContext> = std.sync.Shared.share<gpu.VtpMeshContext>(c)
+            rt_vtp_drop_opt_ctx(std.mem.replace<Option<std.sync.Shared<gpu.VtpMeshContext>>>(
+                mut hub.ctx,
+                .Some(move c),
+            ))
+            .Some(move cloned)
+        },
+        .None => .None,
+    }
+}
+
+priv fn rt_vtp_hub_submit_to(
+    mut hub: RtVtpAsyncHub,
+    pool_handle: u64,
+    move task: gpu.VtpMeshTask,
+) -> (i32, Option<gpu.VtpMeshTask>) needs { sys.SysC } {
+    if pool_handle == 0u64 {
+        return (-1i32, .Some(move task))
+    }
+    let ctx_ref: std.sync.Shared<gpu.VtpMeshContext> = match rt_vtp_hub_clone_ctx(mut hub) {
+        .Some(c) => move c,
+        .None => return (-1i32, .Some(move task)),
+    }
+    let queue_ref: std.sync.Shared<std.sync.Mutex<RtVtpAsyncQueue>> =
+        std.sync.Shared.share<std.sync.Mutex<RtVtpAsyncQueue>>(hub.queue)
+    let boxed_task: RtVtpAsyncTask = RtVtpAsyncTask {
+        ctx: move ctx_ref,
+        queue: move queue_ref,
+        task: move task,
+    }
+    let arg: u64 = match std.hot.try_box_new_shared<RtVtpAsyncTask>(move boxed_task) {
+        .Ok(h) => h,
+        .Err(back) => {
+            let RtVtpAsyncTask { ctx, queue, task: orig } = move back
+            std.sync.Shared.release<gpu.VtpMeshContext>(move ctx)
+            rt_vtp_release_queue(move queue)
+            return (-2i32, .Some(move orig))
+        },
+    }
+    rt_vtp_queue_inc_in_flight(hub.queue)
+    let rc: i32 = sys.SysC.msys_wp_submit(pool_handle, WP_FN_VTP_MESH_WORKER, arg)
+    if rc == 0i32 {
+        return (0i32, .None)
+    }
+    rt_vtp_queue_dec_in_flight(hub.queue)
+    match std.hot.try_box_into_inner<RtVtpAsyncTask>(arg) {
+        .Some(back) => {
+            let RtVtpAsyncTask { ctx, queue, task: orig } = move back
+            std.sync.Shared.release<gpu.VtpMeshContext>(move ctx)
+            rt_vtp_release_queue(move queue)
+            (rc, .Some(move orig))
+        },
+        .None => (rc, .None),
+    }
+}
+
+priv fn rt_vtp_hub_wait_idle(hub: RtVtpAsyncHub) needs { RtC } {
+    let attempts: u32 = 0u32
+    while attempts < VTP_ASYNC_DRAIN_MAX_ITERS {
+        let flag: std.sync.Shared<std.sync.WaitFlag> = match rt_vtp_queue_arm_idle_flag(hub.queue) {
+            .Some(f) => move f,
+            .None => return,
+        }
+        let signaled: bool = rt_vtp_wait_flag(flag, VTP_ASYNC_DRAIN_SLICE_NS)
+        std.sync.Shared.release<std.sync.WaitFlag>(move flag)
+        if signaled {
+            continue
+        }
+        if hub.pool_handle != 0u64 && worker_pool_handle() != hub.pool_handle {
+            rt_vtp_queue_clear_in_flight(hub.queue)
+            return
+        }
+        attempts += 1u32
+    }
+}
+
+priv fn rt_vtp_hub_drain_and_clear_handle(hub_slot: u64, release_context: bool) needs { RtC } {
+    if hub_slot == 0u64 {
+        return
+    }
+    match std.hot.try_box_take<RtVtpAsyncHub>(hub_slot) {
+        .Some(hub) => {
+            rt_vtp_hub_wait_idle(hub)
+            let _: u64 = rt_vtp_hub_poll(mut hub)
+            while !hub.ready.is_empty() {
+                let item_opt: Option<gpu.VtpMeshResult> =
+                    try { .Some(hub.ready.pop()?) } catch { std.NotFound { .. } => .None }
+                if item_opt is .Some(item) {
+                    rt_vtp_hub_recycle_scratch(mut hub, move item.scratch)
+                }
+            }
+            if release_context {
+                let prev: Option<std.sync.Shared<gpu.VtpMeshContext>> =
+                    std.mem.replace<Option<std.sync.Shared<gpu.VtpMeshContext>>>(mut hub.ctx, .None)
+                rt_vtp_drop_opt_ctx(move prev)
+                hub.context_epoch = 0u64
+            }
+            rt_vtp_hub_put(hub_slot, move hub)
+        },
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_hub_drain_and_requeue_handle(
+    hub_slot: u64,
+    mut tp: gpu.VesselTerrainPipeline,
+    release_context: bool,
+) needs { RtC } {
+    if hub_slot == 0u64 {
+        return
+    }
+    match std.hot.try_box_take<RtVtpAsyncHub>(hub_slot) {
+        .Some(hub) => {
+            rt_vtp_hub_wait_idle(hub)
+            let _: u64 = rt_vtp_hub_poll(mut hub)
+            while !hub.ready.is_empty() {
+                let item_opt: Option<gpu.VtpMeshResult> =
+                    try { .Some(hub.ready.pop()?) } catch { std.NotFound { .. } => .None }
+                if item_opt is .Some(item) {
+                    let sc: gpu.VtpMeshScratch = gpu.VesselTerrainPipeline.requeue_async_result(mut tp, move item)
+                    rt_vtp_hub_recycle_scratch(mut hub, move sc)
+                }
+            }
+            if release_context {
+                let prev: Option<std.sync.Shared<gpu.VtpMeshContext>> =
+                    std.mem.replace<Option<std.sync.Shared<gpu.VtpMeshContext>>>(mut hub.ctx, .None)
+                rt_vtp_drop_opt_ctx(move prev)
+                hub.context_epoch = 0u64
+            }
+            rt_vtp_hub_put(hub_slot, move hub)
+        },
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_hub_destroy_handle(hub_slot: u64) needs { RtC } {
+    if hub_slot == 0u64 {
+        return
+    }
+    match std.hot.try_box_into_inner<RtVtpAsyncHub>(hub_slot) {
+        .Some(hub) => {
+            rt_vtp_hub_wait_idle(hub)
+            let _: u64 = rt_vtp_hub_poll(mut hub)
+            rt_vtp_drop_hub(move hub)
+        },
+        .None => {},
+    }
+}
+
+priv fn rt_vtp_hub_poll_counts(hub_slot: u64) -> (u64, u64) {
+    if hub_slot == 0u64 {
+        return (0u64, 0u64)
+    }
+    match std.hot.try_box_take<RtVtpAsyncHub>(hub_slot) {
+        .Some(hub) => {
+            let in_fl: u64 = rt_vtp_hub_poll(mut hub)
+            let rlen: u64 = hub.ready.len()
+            rt_vtp_hub_put(hub_slot, move hub)
+            (in_fl, rlen)
+        },
+        .None => (0u64, 0u64),
+    }
+}
+
+/// Picks and removes the closest result in `ready` to `(cam_sx, cam_sy, cam_sz)` (tie-breaking
+/// by smallest generation) in `O(ready.len())` with zero allocations.
+priv fn rt_vtp_pop_closest_ready(
+    mut ready: Vec<gpu.VtpMeshResult>,
+    cam_sx: i32,
+    cam_sy: i32,
+    cam_sz: i32,
+) -> Option<gpu.VtpMeshResult> {
+    let n: u64 = ready.len()
+    if n == 0u64 {
+        return .None
+    }
+    let best_idx: u64 = 0u64
+    let best_dist: u64 = gpu.vtp_mesh_result_dist_sq(ready[0u64], cam_sx, cam_sy, cam_sz)
+    let best_gen: u64 = ready[0u64].generation
+    let i: u64 = 1u64
+    while i < n {
+        let d: u64 = gpu.vtp_mesh_result_dist_sq(ready[i], cam_sx, cam_sy, cam_sz)
+        let g: u64 = ready[i].generation
+        if d < best_dist || (d == best_dist && g < best_gen) {
+            best_idx = i
+            best_dist = d
+            best_gen = g
+        }
+        i += 1u64
+    }
+    try { .Some(ready.swap_remove(best_idx)?) } catch { std.NotFound { .. } => .None }
 }

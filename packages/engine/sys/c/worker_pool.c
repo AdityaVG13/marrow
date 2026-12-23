@@ -14,6 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef _WIN32
 #include <process.h>
@@ -24,6 +25,7 @@ typedef HANDLE msys_wp_thread_t;
 #define MSYS_WP_MUTEX_INIT SRWLOCK_INIT
 #define MSYS_WP_COND_INIT CONDITION_VARIABLE_INIT
 #else
+#include <dlfcn.h>
 #include <pthread.h>
 #include <unistd.h>
 typedef pthread_mutex_t msys_wp_mutex_t;
@@ -101,6 +103,54 @@ static msys_wp_mutex_t g_wp_reg_lock = MSYS_WP_MUTEX_INIT;
 static msys_wp_cond_t g_wp_reg_cv = MSYS_WP_COND_INIT;
 static MsysWpSlot g_wp_slots[MSYS_WP_MAX_POOLS];
 static size_t g_wp_next_slot = 0u;
+static int32_t (*g_wp_thread_enter_fn)(void) = NULL;
+static void (*g_wp_thread_exit_fn)(void) = NULL;
+static void (*g_wp_vtp_worker_fn)(void *) = NULL;
+static int g_wp_vtp_worker_checked = 0;
+static int g_wp_enter_fn_checked = 0;
+static int g_wp_exit_fn_checked = 0;
+
+static void msys_wp_resolve_self_sym(const char *name, void *dst, size_t dst_size) {
+    if (!name || !dst) {
+        return;
+    }
+#ifdef _WIN32
+    if (dst_size != sizeof(FARPROC)) {
+        return;
+    }
+    HMODULE hm = NULL;
+    if (!GetModuleHandleExA(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        (LPCSTR)(uintptr_t)&msys_wp_resolve_self_sym,
+        &hm
+    ) || !hm) {
+        return;
+    }
+    FARPROC fp = GetProcAddress(hm, name);
+    if (fp) {
+        memcpy(dst, &fp, sizeof(fp));
+    }
+#else
+    if (dst_size != sizeof(void *)) {
+        return;
+    }
+    void *sym_ptr = NULL;
+    Dl_info info;
+    if (dladdr((const void *)(uintptr_t)&msys_wp_resolve_self_sym, &info) != 0 && info.dli_fname) {
+        void *self = dlopen(info.dli_fname, RTLD_LAZY | RTLD_NOLOAD);
+        if (self) {
+            sym_ptr = dlsym(self, name);
+            (void)dlclose(self);
+        }
+    }
+    if (!sym_ptr) {
+        sym_ptr = dlsym(RTLD_DEFAULT, name);
+    }
+    if (sym_ptr) {
+        memcpy(dst, &sym_ptr, sizeof(sym_ptr));
+    }
+#endif
+}
 
 static _Thread_local const struct MsysWpPool *g_tls_current_pool = NULL;
 
@@ -277,6 +327,24 @@ static void msys_wp_unpin(struct MsysWpPool *p) {
 
 static void msys_wp_run_worker(struct MsysWpPool *p) {
     g_tls_current_pool = p;
+    msys_wp_lock(&g_wp_reg_lock);
+    int32_t (*enter_fn)(void) = g_wp_thread_enter_fn;
+    int need_enter_resolve = (enter_fn == NULL && !g_wp_enter_fn_checked);
+    msys_wp_unlock(&g_wp_reg_lock);
+    if (need_enter_resolve) {
+        int32_t (*resolved_enter)(void) = NULL;
+        msys_wp_resolve_self_sym("blood_thread_enter", &resolved_enter, sizeof(resolved_enter));
+        msys_wp_lock(&g_wp_reg_lock);
+        if (!g_wp_enter_fn_checked && g_wp_thread_enter_fn == NULL) {
+            g_wp_thread_enter_fn = resolved_enter;
+        }
+        g_wp_enter_fn_checked = 1;
+        enter_fn = g_wp_thread_enter_fn;
+        msys_wp_unlock(&g_wp_reg_lock);
+    }
+    if (enter_fn) {
+        (void)enter_fn();
+    }
     msys_wp_lock(&p->lock);
     for (;;) {
         while (p->queued == 0u && !p->stopping) {
@@ -308,6 +376,25 @@ static void msys_wp_run_worker(struct MsysWpPool *p) {
     }
     msys_wp_unlock(&p->lock);
     g_tls_current_pool = NULL;
+
+    msys_wp_lock(&g_wp_reg_lock);
+    void (*exit_fn)(void) = g_wp_thread_exit_fn;
+    int need_resolve = (exit_fn == NULL && !g_wp_exit_fn_checked);
+    msys_wp_unlock(&g_wp_reg_lock);
+    if (need_resolve) {
+        void (*resolved)(void) = NULL;
+        msys_wp_resolve_self_sym("blood_thread_leave", &resolved, sizeof(resolved));
+        msys_wp_lock(&g_wp_reg_lock);
+        if (!g_wp_exit_fn_checked && g_wp_thread_exit_fn == NULL) {
+            g_wp_thread_exit_fn = resolved;
+        }
+        g_wp_exit_fn_checked = 1;
+        exit_fn = g_wp_thread_exit_fn;
+        msys_wp_unlock(&g_wp_reg_lock);
+    }
+    if (exit_fn) {
+        exit_fn();
+    }
 }
 
 #ifdef _WIN32
@@ -334,8 +421,44 @@ static void msys_wp_join_range(struct MsysWpPool *p, uint32_t count) {
     }
 }
 
+void msys_wp_set_thread_exit_fn(void (*fn)(void)) {
+    msys_wp_lock(&g_wp_reg_lock);
+    g_wp_thread_exit_fn = fn;
+    g_wp_exit_fn_checked = 1;
+    msys_wp_unlock(&g_wp_reg_lock);
+}
+
+void msys_wp_set_vtp_worker_fn(void (*fn)(void *)) {
+    msys_wp_lock(&g_wp_reg_lock);
+    g_wp_vtp_worker_fn = fn;
+    g_wp_vtp_worker_checked = (fn != NULL);
+    msys_wp_unlock(&g_wp_reg_lock);
+}
+
+static void (*msys_wp_resolve_vtp_worker(void))(void *) {
+    msys_wp_lock(&g_wp_reg_lock);
+    void (*fn)(void *) = g_wp_vtp_worker_fn;
+    int checked = g_wp_vtp_worker_checked;
+    msys_wp_unlock(&g_wp_reg_lock);
+    if (checked) {
+        return fn;
+    }
+    void (*resolved)(void *) = NULL;
+    msys_wp_resolve_self_sym("mrt_vtp_mesh_worker", &resolved, sizeof(resolved));
+    msys_wp_lock(&g_wp_reg_lock);
+    g_wp_vtp_worker_fn = resolved;
+    g_wp_vtp_worker_checked = 1;
+    fn = g_wp_vtp_worker_fn;
+    msys_wp_unlock(&g_wp_reg_lock);
+    return fn;
+}
+
 MsysWpHandle msys_wp_create(uint32_t thread_count, uint32_t queue_cap) {
-    uint32_t n_threads = thread_count == 0u ? (msys_wp_cpu_count() / 2u) : thread_count;
+    uint32_t n_threads = thread_count;
+    if (n_threads == 0u) {
+        uint32_t cpus = msys_wp_cpu_count();
+        n_threads = cpus <= 2u ? 1u : (cpus - 2u);
+    }
     n_threads = msys_wp_clamp_u32(n_threads, MSYS_WP_MIN_THREADS, MSYS_WP_MAX_THREADS);
     uint32_t cap = msys_wp_clamp_u32(queue_cap, MSYS_WP_MIN_QUEUE_CAP, MSYS_WP_MAX_QUEUE_CAP);
 
@@ -426,9 +549,20 @@ MsysWpHandle msys_wp_create(uint32_t thread_count, uint32_t queue_cap) {
 }
 
 int32_t msys_wp_submit(MsysWpHandle h, void (*fn)(void *), void *arg) {
+    uintptr_t fn_raw = 0u;
+    memcpy(&fn_raw, &fn, sizeof(fn_raw));
+    if (fn_raw == (uintptr_t)0u) {
+        return MSYS_WP_ERR_INVALID;
+    }
+    if (fn_raw == MSYS_WP_FN_VTP_MESH_WORKER) {
+        fn = msys_wp_resolve_vtp_worker();
+        if (!fn) {
+            return MSYS_WP_ERR_INVALID;
+        }
+    }
     size_t idx = 0u;
     uintptr_t gen = 0u;
-    if (!fn || !msys_wp_decode_handle(h, &idx, &gen)) {
+    if (!msys_wp_decode_handle(h, &idx, &gen)) {
         return MSYS_WP_ERR_INVALID;
     }
     msys_wp_lock(&g_wp_reg_lock);

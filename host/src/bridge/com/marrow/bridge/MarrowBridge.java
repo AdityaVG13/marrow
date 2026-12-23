@@ -5,6 +5,8 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collector;
@@ -57,6 +59,10 @@ public final class MarrowBridge {
     public static volatile CustomPayloadCodecMapWrapper customPayloadCodecMapWrapper;
     /** Optional hook invoked by patched {@code KeyMapping} / {@code KeyBinding} reset and conflict checks. */
     public static volatile KeybindHook keybindHook;
+    /** Optional hook invoked by patched 1.21.1 world-load acceleration trampolines. */
+    public static volatile WorldLoadHook worldLoadHook;
+    /** Retained fallback invoker so already-patched {@code MinecraftServer} methods keep running across uninstall. */
+    private static volatile WorldLoadHook worldLoadFallback;
     /** Optional 1.21.1 listener for per-vertex {@code mc_Entity} sidecar VBO recording and lifecycle. */
     public static volatile ChunkEntityHook21 chunkEntityHook21;
     /** Retained fallback invokers so in-flight 1.21.1 section compiles complete cleanly across uninstall. */
@@ -137,6 +143,28 @@ public final class MarrowBridge {
          * immediately so Marrow-registered keybinds do not trigger false conflict highlights.
          */
         boolean shouldSuppressConflict(Object first, Object second);
+    }
+
+    /** Optional host-side listener invoked by patched 1.21.1 world-load acceleration hooks. */
+    public interface WorldLoadHook {
+        /** Returns {@code true} to defer {@code MinecraftServer.initializeKeyPair()} on unpublished integrated servers. */
+        boolean shouldDeferKeyPair(Object server);
+        /** Ensures the RSA keypair is initialized before {@code IntegratedServer.publishServer} opens a LAN port. */
+        void onBeforePublishServer(Object server);
+        /** Wraps {@code MinecraftServer.prepareLevels(ChunkProgressListener)} with save/restore of {@code spawnChunkRadius}. */
+        void invokePrepareLevels(Object server, Object listener);
+        /** Wraps {@code MinecraftServer.waitUntilNextTick()} inside {@code prepareLevels}. */
+        void invokePrepareLevelsWait(Object server);
+        /** Marks the start of {@code Minecraft.doWorldLoad}. */
+        void onDoWorldLoadStart();
+        /** Sleeps during {@code Minecraft.doWorldLoad}'s server-ready poll loop. */
+        void sleepWorldLoadPoll(long millis) throws InterruptedException;
+        /** Increments the {@code Can't keep up!} counter in {@code MinecraftServer.runServer}. */
+        void onServerCantKeepUp();
+        /** Replaces {@code WorldLoader.load(...)} in singleplayer 1.21.1 world-load flows. */
+        CompletableFuture<?> invokeWorldLoaderLoad(
+            Object initConfig, Object dataSupplier, Object resultFactory, Executor backgroundExecutor, Executor gameExecutor
+        );
     }
 
     /**
@@ -1143,8 +1171,14 @@ public final class MarrowBridge {
         return shouldSuppressBindWriteSlow(renderTarget);
     }
 
+    /** Render-thread start timestamp of the active {@code LevelRenderer.renderLevel} call ({@code 0} when idle). */
+    public static long renderLevelBeginNs;
+    /** Accumulated {@code LevelRenderer.renderLevel} duration in nanoseconds since the last frame reset. */
+    public static long renderLevelAccumNs;
+
     /** Bootstrap hook at {@code LevelRenderer.renderLevel} entry to hold FBO redirection across the world pass. */
     public static void onRenderLevelBegin() {
+        renderLevelBeginNs = System.nanoTime();
         if (gbufferDrawDetachPending || (gbufferDrawListener == null && gbufferListener == null)) {
             return;
         }
@@ -1188,10 +1222,21 @@ public final class MarrowBridge {
 
     /** Bootstrap hook at {@code LevelRenderer.renderLevel} exit (before {@code onWorldPost}) to release FBO lock. */
     public static void onRenderLevelEnd() {
-        if (!gbufferFboLockActive && !gbufferRenderLevelPending && gbufferDrawListener == null && gbufferListener == null) {
-            return;
+        try {
+            if (!gbufferFboLockActive && !gbufferRenderLevelPending && gbufferDrawListener == null && gbufferListener == null) {
+                return;
+            }
+            onRenderLevelEndSlow();
+        } finally {
+            long start = renderLevelBeginNs;
+            if (start != 0L) {
+                renderLevelBeginNs = 0L;
+                long elapsed = System.nanoTime() - start;
+                if (elapsed > 0L) {
+                    renderLevelAccumNs += elapsed;
+                }
+            }
         }
-        onRenderLevelEndSlow();
     }
 
     private static void onRenderLevelEndSlow() {
@@ -3108,6 +3153,123 @@ public final class MarrowBridge {
             reportErrorAndRethrowFatal("shouldSuppressKeybindConflict", t);
             return false;
         }
+    }
+
+    /** Installs or clears the optional {@link WorldLoadHook} callback, retaining a fallback for redirected invokes. */
+    public static void setWorldLoadHook(WorldLoadHook hook) {
+        worldLoadHook = hook;
+        if (hook != null) {
+            worldLoadFallback = hook;
+        }
+    }
+
+    /** Bootstrap trampoline invoked at the head of {@code MinecraftServer.initializeKeyPair()}. */
+    public static boolean shouldDeferKeyPair(Object server) {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null || server == null) {
+            return false;
+        }
+        try {
+            return h.shouldDeferKeyPair(server);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("shouldDeferKeyPair", t);
+            return false;
+        }
+    }
+
+    /** Bootstrap trampoline invoked at the head of {@code IntegratedServer.publishServer(...)}. */
+    public static void onBeforePublishServer(Object server) {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            h = worldLoadFallback;
+        }
+        if (h == null || server == null) {
+            return;
+        }
+        try {
+            h.onBeforePublishServer(server);
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onBeforePublishServer", t);
+        }
+    }
+
+    /** Bootstrap trampoline replacing {@code MinecraftServer.prepareLevels(ChunkProgressListener)} in {@code loadLevel()}. */
+    public static void invokePrepareLevels(Object server, Object listener) {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            h = worldLoadFallback;
+        }
+        if (h == null) {
+            reportError("invokePrepareLevels", new IllegalStateException("WorldLoadHook is not installed"));
+            return;
+        }
+        h.invokePrepareLevels(server, listener);
+    }
+
+    /** Bootstrap trampoline replacing {@code MinecraftServer.waitUntilNextTick()} inside {@code prepareLevels}. */
+    public static void invokePrepareLevelsWait(Object server) {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            h = worldLoadFallback;
+        }
+        if (h == null) {
+            return;
+        }
+        h.invokePrepareLevelsWait(server);
+    }
+
+    /** Bootstrap trampoline invoked at the head of {@code Minecraft.doWorldLoad(...)}. */
+    public static void onDoWorldLoadStart() {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.onDoWorldLoadStart();
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onDoWorldLoadStart", t);
+        }
+    }
+
+    /** Bootstrap trampoline replacing {@code Thread.sleep(long)} inside {@code Minecraft.doWorldLoad(...)}. */
+    public static void sleepWorldLoadPoll(long millis) throws InterruptedException {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            Thread.sleep(millis);
+            return;
+        }
+        h.sleepWorldLoadPoll(millis);
+    }
+
+    /** Bootstrap trampoline invoked before the {@code Can't keep up!} log in {@code MinecraftServer.runServer()}. */
+    public static void onServerCantKeepUp() {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            return;
+        }
+        try {
+            h.onServerCantKeepUp();
+        } catch (Throwable t) {
+            reportErrorAndRethrowFatal("onServerCantKeepUp", t);
+        }
+    }
+
+    /** Bootstrap trampoline replacing {@code WorldLoader.load(...)} in singleplayer 1.21.1 world-load flows. */
+    public static CompletableFuture<?> invokeWorldLoaderLoad(
+        Object initConfig, Object dataSupplier, Object resultFactory, Executor backgroundExecutor, Executor gameExecutor
+    ) {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            h = worldLoadFallback;
+        }
+        if (h == null) {
+            IllegalStateException err = new IllegalStateException("WorldLoadHook is not installed");
+            reportError("invokeWorldLoaderLoad", err);
+            CompletableFuture<Object> failed = new CompletableFuture<Object>();
+            failed.completeExceptionally(err);
+            return failed;
+        }
+        return h.invokeWorldLoaderLoad(initConfig, dataSupplier, resultFactory, backgroundExecutor, gameExecutor);
     }
 
     /** Installs or clears the optional {@link CustomPayloadCodecMapWrapper} callback. */

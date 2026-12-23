@@ -36,7 +36,7 @@ export const START_GUIDES: DocPage[] = [
         disclosureCode: {
           lang: "shell",
           label: "Terminal",
-          code: `git clone https://github.com/Hona/marrow.git
+          code: `git clone https://github.com/MarrowMC/marrow.git
 cd marrow
 blood build cli.main -o ~/.local/bin/marrow --opt=2`,
         },

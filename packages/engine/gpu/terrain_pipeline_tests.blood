@@ -6790,3 +6790,232 @@ test "VesselTerrainPipeline bulk byte helpers and tl_ebo append and inplace fast
     gl_api.mock_gl_close(move s)
 }
 
+test "VesselTerrainPipeline async extract execute commit matches sync CPU VBO, mc_Entity, stale drop, and deferred budget" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let palette: [u16; 2] = [0u16, 1u16]
+    let air_pal: [u16; 1] = [0u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let empty_u64: [u64; 0] = []
+    let vox: Vec<u8> = Vec.filled<u8>(4096u64, 0u8)
+    vox[(4u64 << 8u64) | (4u64 << 4u64) | 4u64] = 1u8
+    vox[(8u64 << 8u64) | (8u64 << 4u64) | 8u64] = 1u8
+    vox[(12u64 << 8u64) | (2u64 << 4u64) | 12u64] = 1u8
+    let packed: Vec<u64> = vtp_t_pack_mc21_bpe4(vox.view_of())
+
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    provide { gl_api.MockGlDispatch(s) } {
+        let p_sync: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        let p_async: VesselTerrainPipeline = VesselTerrainPipeline.with_config(vtp_t_small_cfg())
+        assert p_sync.init(true) && p_async.init(true)
+
+        // Context epoch bumps on pack and entity LUT mutations.
+        let ep0: u64 = p_async.context_epoch()
+        assert p_sync.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        assert p_async.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        let ep1: u64 = p_async.context_epoch()
+        assert ep1 != ep0 && ep1 != 0u64
+
+        let lut: [u16; 2] = [0u16, 42u16]
+        assert p_sync.set_block_entity_lut(1u32, lut)
+        assert p_async.set_block_entity_lut(1u32, lut)
+        let ep2: u64 = p_async.context_epoch()
+        assert ep2 != ep1
+
+        p_sync.set_camera(0i32, 0i32, 0i32)
+        p_async.set_camera(0i32, 0i32, 0i32)
+
+        // Ingest 1 immediate (0,0,0), 2 async solid (5,0,0) and (2,0,0), and 1 all-air (1,0,0).
+        assert p_sync.ingest_section_mc21_raw(0i32, 2i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert p_sync.ingest_section_mc21_raw(0i32, 5i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert p_async.ingest_section_mc21_raw(0i32, 0i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, true) > 0u64
+        assert p_async.ingest_section_mc21_raw(0i32, 5i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert p_async.ingest_section_mc21_raw(0i32, 2i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+        assert p_async.ingest_section_mc21_raw(0i32, 1i32, 0i32, 0i32, 0u8, empty_u64, 1u32, air_pal, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false) > 0u64
+
+        // Extract async batch: leaves immediate (0,0,0) untouched, commits all-air (1,0,0),
+        // and yields (2,0,0) before (5,0,0) (closest-first).
+        assert p_async.async_prepare()
+        let free_sc: Vec<VtpMeshScratch> = Vec.new<VtpMeshScratch>()
+        let tasks: Vec<VtpMeshTask> = Vec.new<VtpMeshTask>()
+        let er: (u32, i32, bool) = p_async.extract_async_mmdl2_batch(8u32, 16u32, mut free_sc, mut tasks)
+        assert er.0 == 1u32
+        assert tasks.len() == 2u64
+        assert p_async.scheduler.stats.queued_immediate == 1u64
+        assert vtp_mesh_task_coords(tasks[0u64]) == (0i32, 2i32, 0i32, 0i32)
+        assert vtp_mesh_task_coords(tasks[1u64]) == (0i32, 5i32, 0i32, 0i32)
+
+        // Drain immediate-only step clears (0,0,0).
+        assert p_async.mmdl2_batch_begin()
+        gl_api.GlDispatch.save_state()
+        let imm_r: (u32, u32, bool) = p_async.mmdl2_batch_step_immediate(4u32, 16u32, 4u32)
+        gl_api.GlDispatch.restore_state()
+        p_async.mmdl2_batch_end()
+        assert imm_r.0 == 1u32
+        assert p_async.scheduler.stats.queued_immediate == 0u64
+
+        // Execute both async tasks offline against cloned VtpMeshContext (pure, caps: []).
+        let ctx: VtpMeshContext = p_async.clone_mesh_context()
+        assert ctx.epoch == ep2 && ctx.emit_entities
+        let t5_opt: Option<VtpMeshTask> = try { .Some(tasks.pop()?) } catch { std.NotFound { .. } => .None }
+        let t2_opt: Option<VtpMeshTask> = try { .Some(tasks.pop()?) } catch { std.NotFound { .. } => .None }
+        let .Some(t5) = t5_opt else { assert false; return }
+        let .Some(t2) = t2_opt else { assert false; return }
+        let r2: VtpMeshResult = vtp_execute_mesh_task(ctx, move t2)
+        let r5: VtpMeshResult = vtp_execute_mesh_task(ctx, move t5)
+        assert r2.total_quads == 18u32 && r2.total_bytes == 18u64 * 80u64
+        assert r2.entity_byte_len == r2.total_bytes / 10u64
+        assert r2.scratch.section_clean && r5.scratch.section_clean
+        assert vtp_mesh_result_dist_sq(r2, 0i32, 0i32, 0i32) == 4u64
+        assert vtp_mesh_result_dist_sq(r5, 0i32, 0i32, 0i32) == 25u64
+
+        // Compare packed bytes of r2 directly against synchronous rebuild of (2,0,0) in p_sync.
+        assert p_sync.rebuild_and_upload_mmdl2_budgeted(8u32) == 2u32
+        let slot2: u64 = (vtp_checked_section_slot(2i32, 0i32, 0i32) ?? 0u8).to_u64()
+        let ri_s: u32 = vtp_find_region(p_sync.regions.view_of(), 0i32, pack_region_key(0i32, 0i32, 0i32))
+        assert ri_s != VTP_REGION_NONE
+        let sl_off: u64 = p_sync.regions[ri_s.to_u64()].sec_slices[slot2].offset.to_u64()
+        let sl_len: u64 = p_sync.regions[ri_s.to_u64()].sec_slices[slot2].len.to_u64()
+        assert sl_len == r2.total_bytes
+        let bi: u64 = 0u64
+        while bi < sl_len {
+            assert p_sync.regions[ri_s.to_u64()].cpu_vbo[sl_off + bi] == r2.scratch.upload_bytes[bi]
+            bi += 1u64
+        }
+        let eo: u64 = sl_off / 10u64
+        let el: u64 = sl_len / 10u64
+        let ei: u64 = 0u64
+        while ei < el {
+            assert p_sync.regions[ri_s.to_u64()].cpu_entity_vbo[eo + ei] == r2.scratch.entity_bytes[ei]
+            ei += 1u64
+        }
+
+        // Tight async budget of 1 section: r2 commits, r5 returns VTP_ASYNC_DEFERRED_BUDGET intact.
+        p_async.budget = chunk.UploadBudget.new(65_536u64, 1u32)
+        p_async.begin_upload_frame()
+        let o2: VtpAsyncCommitOutcome = p_async.commit_async_result(move r2)
+        assert o2.status == VTP_ASYNC_COMMITTED && o2.is_non_empty && o2.bytes_uploaded == sl_len
+        if o2.scratch is .Some(sc) {
+            free_sc.push(move sc)
+        }
+        assert free_sc.len() == 1u64
+
+        let o5_def: VtpAsyncCommitOutcome = p_async.commit_async_result(move r5)
+        assert o5_def.status == VTP_ASYNC_DEFERRED_BUDGET && o5_def.scratch.is_none()
+        let .Some(r5_back) = o5_def.deferred else { assert false; return }
+
+        // Next frame resets budget; deferred r5 commits cleanly without re-meshing.
+        p_async.begin_upload_frame()
+        let o5_ok: VtpAsyncCommitOutcome = p_async.commit_async_result(move r5_back)
+        assert o5_ok.status == VTP_ASYNC_COMMITTED
+        if o5_ok.scratch is .Some(sc) {
+            free_sc.push(move sc)
+        }
+        assert free_sc.len() == 2u64
+        p_async.refresh_cull_grid_if_dirty(0i32)
+        assert p_async.active_sections == 3u32
+
+        // Requeue path returns scratch cleanly.
+        let r5_stale_gen: u64 = p_async.ingest_section_mc21_raw(0i32, 5i32, 0i32, 0i32, 4u8, packed.view_of(), 2u32, palette, empty_u8, empty_u8, 0u8, 15u8, empty_u32, false)
+        assert r5_stale_gen > 0u64
+        let er2: (u32, i32, bool) = p_async.extract_async_mmdl2_batch(4u32, 16u32, mut free_sc, mut tasks)
+        assert er2.0 == 0u32 && tasks.len() == 1u64
+        assert free_sc.len() == 1u64
+        let t_rq_opt: Option<VtpMeshTask> = try { .Some(tasks.pop()?) } catch { std.NotFound { .. } => .None }
+        let .Some(t_rq) = t_rq_opt else { assert false; return }
+        let sc_back: VtpMeshScratch = p_async.requeue_async_task(move t_rq)
+        free_sc.push(move sc_back)
+        assert free_sc.len() == 2u64
+        assert p_async.scheduler.stats.queued_async == 1u64
+
+        // Clear entity LUT and destroy bump context_epoch.
+        p_async.clear_block_entity_lut()
+        let ep3: u64 = p_async.context_epoch()
+        assert ep3 != ep2
+        p_async.destroy()
+        assert p_async.context_epoch() != ep3
+        p_sync.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+}
+
+test "VesselTerrainPipeline extract_async_mmdl2_batch returns more_possible false on exhausted budget and zero max_empty" {
+    let raw_pack: Vec<u8> = vtp_t_encode_mmdl2(vtp_t_make_baked_cube_mmdl2_pack())
+    let crc_pack: u32 = std.hash.crc32(raw_pack.view_of())
+    let air_pal: [u16; 1] = [0u16]
+    let empty_u8: [u8; 0] = []
+    let empty_u32: [u32; 0] = []
+    let empty_u64: [u64; 0] = []
+
+    let cfg: TerrainPipelineConfig = TerrainPipelineConfig.default()
+    cfg.max_sections = 1024u64
+    cfg.max_regions = 16u64
+    let s = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move s)
+    provide { gl_api.MockGlDispatch(s) } {
+        let pipe: VesselTerrainPipeline = VesselTerrainPipeline.with_config(cfg)
+        assert pipe.init(true)
+        assert pipe.set_mmdl2_bytes_with_crc32(raw_pack.view_of(), crc_pack)
+        pipe.set_camera(0i32, 0i32, 0i32)
+
+        // Queue 300 all-air sections.
+        let i: i32 = 0i32
+        while i < 300i32 {
+            let sx: i32 = i & 31i32
+            let sz: i32 = i >> 5i32
+            let g: u64 = pipe.ingest_section_mc21_raw(
+                0i32, sx, 0i32, sz, 0u8, empty_u64, 1u32, air_pal,
+                empty_u8, empty_u8, 0u8, 15u8, empty_u32, false,
+            )
+            assert g > 0u64
+            i += 1i32
+        }
+        assert pipe.scheduler.stats.queued_async == 300u64
+
+        // 1. Exhausted UploadBudget (max_async_sections = 0): returns more_possible = false,
+        //    commits 0, dispatches 0, and preserves all 300 queued sections.
+        pipe.budget = chunk.UploadBudget.new(64u64 * 1024u64 * 1024u64, 0u32)
+        assert pipe.async_prepare()
+        let free_sc: Vec<VtpMeshScratch> = Vec.new<VtpMeshScratch>()
+        let tasks: Vec<VtpMeshTask> = Vec.new<VtpMeshTask>()
+        let er_zero: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 256u32, mut free_sc, mut tasks)
+        assert er_zero.0 == 0u32
+        assert tasks.is_empty()
+        assert !er_zero.2
+        assert pipe.scheduler.stats.queued_async == 300u64
+
+        // 2. max_empty = 0 with max_tasks = 16 when only all-air sections remain:
+        //    returns more_possible = false immediately with all 300 still queued.
+        pipe.budget = chunk.UploadBudget.new(64u64 * 1024u64 * 1024u64, 512u32)
+        let er_no_empty: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 0u32, mut free_sc, mut tasks)
+        assert er_no_empty.0 == 0u32
+        assert tasks.is_empty()
+        assert !er_no_empty.2
+        assert pipe.scheduler.stats.queued_async == 300u64
+
+        // 3. After resetting budget with max_empty = 256, commits 256 and signals more_possible = false
+        //    because empty_tried reached max_empty (leaving 44 queued without spinning).
+        let er_cap: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 256u32, mut free_sc, mut tasks)
+        assert er_cap.0 == 256u32
+        assert tasks.is_empty()
+        assert !er_cap.2
+        assert pipe.scheduler.stats.queued_async == 44u64
+
+        // 4. Next call drains the remaining 44 all-air sections cleanly.
+        let er_rest: (u32, i32, bool) = pipe.extract_async_mmdl2_batch(16u32, 256u32, mut free_sc, mut tasks)
+        assert er_rest.0 == 44u32
+        assert tasks.is_empty()
+        assert !er_rest.2
+        assert pipe.scheduler.stats.queued_async == 0u64
+
+        pipe.destroy()
+        assert gl_api.mock_gl_live_count(s) == 0u64
+    }
+    assert gl_api.mock_gl_is_balanced(s)
+    assert gl_api.mock_gl_is_clean(s)
+}
+
