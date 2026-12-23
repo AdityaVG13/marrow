@@ -1944,7 +1944,13 @@ test "the access button cannot open an External Storage that is switched off or 
 }
 
 // Saves the running world and returns how much of `key` that save holds outside the neighbour.
-priv fn pbt_saved_amount(key: resource.ResourceKey) -> i64 needs { marrow.Core, marrow.DataV2, marrow.Save } {
+priv fn pbt_saved_amount(key: resource.ResourceKey) -> i64 needs {
+    marrow.Core,
+    marrow.WorldRead,
+    marrow.WorldWrite,
+    marrow.DataV2,
+    marrow.Save,
+} {
     assert on_world_save()
     let st: RsLiveState = RsLiveState.new()
     assert rs_hooks_world_load(mut st)
@@ -1952,6 +1958,11 @@ priv fn pbt_saved_amount(key: resource.ResourceKey) -> i64 needs { marrow.Core, 
     let i: u64 = 0u64
     while i < st.phase2.manipulators.len() {
         total += DiskManipulator.count_key(st.phase2.manipulators[i], key)
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.world.nodes.iface_buffer.len() {
+        total += resource.Inventory.count_of(st.world.nodes.iface_buffer[i], key, true)
         i += 1u64
     }
     total
@@ -2104,6 +2115,134 @@ test "shutting down hands stock left in an Interface to the storage that takes i
         marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
         on_shutdown()
         std.test.assert_eq("neighbour", pbt_port_amt(sim, neighbour), 13i64)
+    }
+}
+
+test "a save holds the stock that lies in an Interface port" {
+    let doms: [u8; 2] = [marrow.PORT_DOMAIN_ITEM, marrow.PORT_DOMAIN_FLUID]
+    let delivered: [i64; 2] = [9i64, 1000i64]
+    let di: u64 = 0u64
+    while di < doms.len() {
+        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+        let key: resource.ResourceKey = if doms[di] == marrow.PORT_DOMAIN_ITEM { pbt_item(75u32) } else { pbt_fluid(5u32) }
+        let port: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 1i32, RS_PORT_ENDPOINT_FACE, doms[di])
+        let seed: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+        assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+        assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 1i32, RS_INTERFACE, RS_COLOR_LIGHT_BLUE)
+        let .Some(drive) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+        let .Some(iface) = rs_find_node_at(seed.world.nodes, 0i32, 0i32, 64i32, 1i32) else { assert false; return }
+        assert RsWorld.mount_drive_disk(mut seed.world, drive, 0u64, storage.StorageDisk.item(1u64, 1u64, 10i64))
+        assert RsWorld.mount_drive_disk(mut seed.world, drive, 1u64, storage.StorageDisk.fluid(1u64, 2u64, 10i64))
+        assert storage.StorageNetwork.insert(mut seed.world.storage, key, 10i64, false) == 10i64
+        assert RsNodePool.set_interface_export_slot(mut seed.world.nodes, iface, 0u64, .Some(resource.stack_new(key, 4i64)))
+
+        marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+        provide { marrow.SimHostV2(sim) } {
+            assert rs_hooks_world_save(seed)
+            on_init()
+            assert on_world_load()
+            let _ = on_server_tick()
+            let _ = on_server_tick()
+            std.test.assert_eq("staged for others", pbt_port_amt(sim, port), 4i64)
+            std.test.assert_eq("saved", pbt_saved_amount(key), 10i64)
+            let _ = on_server_tick()
+            std.test.assert_eq("staged again", pbt_port_amt(sim, port), 4i64)
+            std.test.assert_eq("saved again", pbt_saved_amount(key), 10i64)
+
+            // Another mod delivers with no tick before the next save. The disk has room for 4, the import
+            // slots hold 9 times 64, and what fits nowhere must not vanish from the port.
+            marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+            assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 1i32, RS_PORT_ENDPOINT_FACE, doms[di], key.bits, 0u32, delivered[di], false) == delivered[di]
+            marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+            let kept: i64 = min_i64(delivered[di], 4i64 + 9i64 * 64i64)
+            std.test.assert_eq("saved after a delivery", pbt_saved_amount(key), 10i64 + kept)
+            std.test.assert_eq("left in the port", pbt_port_amt(sim, port), delivered[di] - kept)
+            on_shutdown()
+        }
+        marrow.sim_close(move sim)
+        di += 1u64
+    }
+}
+
+test "taking Interface stock back keeps its raw identity and leaves External Storages alone" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let rig: PbtExtRig = pbt_ext_rig(sim, marrow.PORT_DOMAIN_ITEM)
+    let _: u32 = RsNodePool.add_interface(mut rig.w.nodes, 0i32, 0i32, 64i32, 99i32)
+    let port: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM)
+    pbt_rig_step(sim, mut rig)
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+    provide { marrow.SimHostV2(sim) } {
+        assert marrow.WorldWrite.port_insert(0i32, 0i32, 64i32, 99i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM, rig.key.bits, 0u32, 3i64, false) == 3i64
+    }
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_take_back_interface_stock(mut rig.w, mut rig.sync)
+        assert !rs_settle_ext_storages(mut rig.w, mut rig.sync)
+    }
+    std.test.assert_eq("on disks", RsWorld.total_disk_amount(rig.w), 3i64)
+    std.test.assert_eq("neighbour", pbt_port_amt(sim, rig.neighbour), 10i64)
+    std.test.assert_eq("raw records", RsPortBusSync.raw_stock_count(rig.sync), 0u64)
+
+    // 997 more fit on the disk, and the other 3 wait in the import slots under the same record.
+    let raw: u64 = 0xD2E6_3AF1_F35C_62B1u64
+    marrow.sim_set_active_mod_slot(sim, SLOT_MEK)
+    assert marrow.sim_port_register_full(sim, port, SLOT_RS2, marrow.PORT_ACCESS_BOTH, raw, 0u32, 1000i64, 1000i64, 0u32)
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_take_back_interface_stock(mut rig.w, mut rig.sync)
+    }
+    std.test.assert_eq("on disks with raw stock", RsWorld.total_disk_amount(rig.w), 1000i64)
+    match RsPortBusSync.raw_stock_at(rig.sync, 0u64) {
+        .Some((_, hash, _, _)) => std.test.assert_eq("raw hash on record", hash, raw),
+        .None => { assert false },
+    }
+    std.test.assert_eq("left in the port", pbt_port_amt(sim, port), 0i64)
+    std.test.assert_eq("in the import slots", resource.Inventory.total_amount(rig.w.nodes.iface_buffer[0u64]), 3i64)
+}
+
+test "a network made only of External Storages keeps staged Interface stock and its raw identity across a reload" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let raw: u64 = 0xD2E6_3AF1_F35C_62B1u64
+    let .Some(key) = rpb_key_from_port_domain(raw, 0u32, marrow.PORT_DOMAIN_ITEM) else { assert false; return }
+    let neighbour: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 2i32, 64i32, 0i32, mesh.FACE_WEST, marrow.PORT_DOMAIN_ITEM)
+    let port: marrow.PortEndpointKey = marrow.port_endpoint_key(0i32, 0i32, 64i32, 1i32, RS_PORT_ENDPOINT_FACE, marrow.PORT_DOMAIN_ITEM)
+    assert marrow.sim_port_register_full(sim, neighbour, SLOT_EIO, marrow.PORT_ACCESS_BOTH, raw, 0u32, 10i64, 64i64, 0u32)
+
+    let seed: RsLiveState = RsLiveState.new()
+    assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 0i32, RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_EXTERNAL_STORAGE, RS_COLOR_LIGHT_BLUE)
+    assert rs_handle_block_place(mut seed, 0i32, 0i32, 64i32, 1i32, RS_INTERFACE, RS_COLOR_LIGHT_BLUE)
+    let .Some(ext) = rs_find_node_at(seed.world.nodes, 0i32, 1i32, 64i32, 0i32) else { assert false; return }
+    let .Some(iface) = rs_find_node_at(seed.world.nodes, 0i32, 0i32, 64i32, 1i32) else { assert false; return }
+    assert RsNodePool.set_node_facing(mut seed.world.nodes, ext, world_pool.FACE_EAST)
+    assert RsNodePool.set_interface_export_slot(mut seed.world.nodes, iface, 0u64, .Some(resource.stack_new(key, 4i64)))
+
+    marrow.sim_set_active_mod_slot(sim, SLOT_RS2)
+    provide { marrow.SimHostV2(sim) } {
+        assert rs_hooks_world_save(seed)
+        on_init()
+        assert on_world_load()
+        let round: u32 = 0u32
+        while round < 3u32 {
+            let _ = on_server_tick()
+            let _ = on_server_tick()
+            let _ = on_server_tick()
+            std.test.assert_eq("staged in round $round", pbt_port_amt(sim, port), 4i64)
+            std.test.assert_eq("held in round $round", pbt_port_amt(sim, neighbour) + pbt_saved_amount(key), 10i64)
+            assert on_world_load()
+            round += 1u32
+        }
+        let _ = on_server_tick()
+        let _ = on_server_tick()
+        match marrow.sim_port_get(sim, port) {
+            .Some(v) => std.test.assert_eq("identity staged for others", v.resource_hash, raw),
+            .None => { assert false },
+        }
+        on_shutdown()
     }
 }
 

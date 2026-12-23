@@ -823,6 +823,24 @@ priv fn rpb_first_ext_raw_in_order(
     .None
 }
 
+// Stock taken back from Interface ports before a save, on its way into the network.
+priv fn rpb_import_slot_stock(w: RsWorld, key: resource.ResourceKey) -> i64 {
+    let total: i64 = 0i64
+    let ifi: u64 = 0u64
+    while ifi < w.nodes.iface_buffer.len() {
+        let slot: u64 = RS_INTERFACE_SLOTS
+        while slot < RS_INTERFACE_SLOTS * 2u64 {
+            let held: resource.ResourceStack = resource.Inventory.get(w.nodes.iface_buffer[ifi], slot)
+            if !resource.stack_is_empty(held) && held.key == key {
+                total = resource.sat_add_i64(total, held.amount)
+            }
+            slot += 1u64
+        }
+        ifi += 1u64
+    }
+    total
+}
+
 priv fn rpb_reconcile_raw_stock_key(
     w: RsWorld,
     mut sync: RsPortBusSync,
@@ -833,8 +851,9 @@ priv fn rpb_reconcile_raw_stock_key(
     let ext_sum: i64 = rpb_ext_synced_sum(sync, key.bits, domain)
     let internal: i64 = if total_net > ext_sum { total_net - ext_sum } else { 0i64 }
     let raw_sum: i64 = rpb_raw_stock_sum(sync, key.bits, domain)
-    if raw_sum > internal {
-        let excess: i64 = raw_sum - internal
+    let known: i64 = resource.sat_add_i64(internal, rpb_import_slot_stock(w, key))
+    if raw_sum > known {
+        let excess: i64 = raw_sum - known
         let i: u64 = 0u64
         while i < sync.raw_stock.len() && excess > 0i64 {
             let e: RsRawWireStock = sync.raw_stock[i]
@@ -3482,6 +3501,64 @@ priv fn rpb_rescue_owned_interface_endpoint(
     } else {
         add_bag(mut w.overflow_items, pv.resource_hash, got)
     }
+}
+
+/// Takes the stock lying in every Interface port back into the mod. A save does not hold port contents,
+/// so call this before saving; the next PortBus step stages the exports again. Disks come first, then
+/// the import slots of the Interface itself. External Storages are left out, because their owners may
+/// have saved already. What fits nowhere stays in the port. Returns `true` when anything moved.
+pub fn rs_take_back_interface_stock(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let moved: bool = false
+    let ri: u64 = 0u64
+    while ri < sync.registered.len() {
+        let ep: RsPortBusEndpoint = sync.registered[ri]
+        if ep.kind_tag == RPB_KIND_INTERFACE && rpb_take_back_interface_port(mut w, mut sync, ep) {
+            moved = true
+        }
+        ri += 1u64
+    }
+    moved
+}
+
+priv fn rpb_take_back_interface_port(
+    mut w: RsWorld,
+    mut sync: RsPortBusSync,
+    ep: RsPortBusEndpoint,
+) -> bool needs { marrow.WorldRead, marrow.WorldWrite } {
+    let pv: marrow.PortView = rpb_query_self(ep.dim, ep.x, ep.y, ep.z, ep.domain)
+    if !pv.present || pv.amount <= 0i64 || !rpb_endpoint_matches_node(w.nodes, ep) {
+        return false
+    }
+    let .Some(key) = rpb_key_from_port_domain(pv.resource_hash, pv.meta_id, ep.domain) else {
+        return false
+    }
+    let got: i64 = marrow.WorldWrite.port_extract(
+        ep.dim, ep.x, ep.y, ep.z, pv.face, ep.domain, pv.resource_hash, pv.meta_id, pv.amount, false,
+    )
+    if got <= 0i64 {
+        return false
+    }
+    let rest: i64 = got
+    let modes: Vec<u8> = rsw_mask_unavailable_externals(mut w.storage, w.nodes, 0u64)
+    let stored: i64 = insert_no_void(mut w.storage, key, rest)
+    rsw_restore_external_modes(mut w.storage, modes.view_of())
+    rest -= stored
+    let ifi: u64 = w.nodes.payload_idx[ep.node_id.to_u64()].to_u64()
+    let slot: u64 = RS_INTERFACE_SLOTS
+    while slot < RS_INTERFACE_SLOTS * 2u64 && rest > 0i64 {
+        rest -= resource.Inventory.insert_at(mut w.nodes.iface_buffer[ifi], slot, key, rest, false)
+        slot += 1u64
+    }
+    rpb_record_raw_stock(mut sync, key, ep.domain, pv.resource_hash, pv.meta_id, got - rest)
+    if rest > 0i64 {
+        let _ = marrow.WorldWrite.port_insert(
+            ep.dim, ep.x, ep.y, ep.z, pv.face, ep.domain, pv.resource_hash, pv.meta_id, rest, false,
+        )
+    }
+    true
 }
 
 priv fn rpb_rescue_dead_interfaces(
