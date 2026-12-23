@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.VanillaPortBusBridge.ContainerOps;
 import com.marrow.hostcore.VanillaPortBusBridge.ContainerResolver;
 import com.marrow.hostcore.VanillaPortBusBridge.ContainerSummary;
@@ -13,13 +14,10 @@ import com.marrow.hostcore.VanillaPortBusBridge.SlotDelta;
 import com.marrow.hostcore.VanillaPortBusBridge.StackEntry;
 import com.marrow.hostcore.VanillaPortBusBridge.StorageTransferRequest;
 import com.marrow.hostcore.VanillaPortBusBridge.TransferResult;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -1046,34 +1044,18 @@ public final class VanillaPortBusBridgeTest {
     // Synthetic MVMAP builder for reflective SymbolTable tests
     // -------------------------------------------------------------------------
 
-    private static final class RawSym {
-        final String key;
-        final long hash;
-        final String name;
-        final String desc;
-        final int flags;
-
-        RawSym(String key, String name, String desc, int flags) {
-            this.key = key;
-            this.hash = Xxh64.hash(key);
-            this.name = name;
-            this.desc = desc;
-            this.flags = flags;
-        }
+    private static void addClass(List<MvEntry> list, String mojang, Class<?> cls) {
+        list.add(new MvEntry("C\t" + mojang, internal(cls), "", SymbolTable.KIND_CLASS));
     }
 
-    private static void addClass(List<RawSym> list, String mojang, Class<?> cls) {
-        list.add(new RawSym("C\t" + mojang, internal(cls), "", SymbolTable.KIND_CLASS));
-    }
-
-    private static void addMethod(List<RawSym> list, String owner, String mojangName, String mojangDesc,
+    private static void addMethod(List<MvEntry> list, String owner, String mojangName, String mojangDesc,
             String obfName, String obfDesc) {
-        list.add(new RawSym("M\t" + owner + "\t" + mojangName + "\t" + mojangDesc,
+        list.add(new MvEntry("M\t" + owner + "\t" + mojangName + "\t" + mojangDesc,
             obfName, obfDesc, SymbolTable.KIND_METHOD));
     }
 
-    private static void addField(List<RawSym> list, String owner, String mojangName, String obfName, String obfDesc) {
-        list.add(new RawSym("F\t" + owner + "\t" + mojangName, obfName, obfDesc, SymbolTable.KIND_FIELD));
+    private static void addField(List<MvEntry> list, String owner, String mojangName, String obfName, String obfDesc) {
+        list.add(new MvEntry("F\t" + owner + "\t" + mojangName, obfName, obfDesc, SymbolTable.KIND_FIELD));
     }
 
     private static String internal(Class<?> cls) {
@@ -1082,67 +1064,6 @@ public final class VanillaPortBusBridgeTest {
 
     private static String desc(Class<?> cls) {
         return "L" + internal(cls) + ";";
-    }
-
-    private static SymbolTable buildSymbolTable(int mcCode, List<RawSym> input) throws IOException {
-        List<RawSym> list = new ArrayList<RawSym>(input);
-        Collections.sort(list, new Comparator<RawSym>() {
-            @Override
-            public int compare(RawSym a, RawSym b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n], kl = new int[n], no = new int[n], nl = new int[n], doff = new int[n], dl = new int[n];
-        int cc = 0, fc = 0, mc = 0;
-        for (int i = 0; i < n; i++) {
-            RawSym e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.name.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.desc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size(); kl[i] = kb.length; pool.write(kb);
-            no[i] = pool.size(); nl[i] = nb.length; pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size(); dl[i] = db.length; pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) {
-                cc++;
-            } else if (kind == SymbolTable.KIND_FIELD) {
-                fc++;
-            } else {
-                mc++;
-            }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            RawSym e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return SymbolTable.parse(out);
     }
 
     // -------------------------------------------------------------------------
@@ -1266,7 +1187,7 @@ public final class VanillaPortBusBridgeTest {
     }
 
     private static void testReflectiveBinding121Obfuscated() throws Throwable {
-        List<RawSym> syms = new ArrayList<RawSym>();
+        List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/world/Container", ObfCont.class);
         addClass(syms, "net/minecraft/world/WorldlyContainer", ObfWCont.class);
         addClass(syms, "net/minecraft/world/level/block/ChestBlock", ObfChestBlock.class);
@@ -1308,7 +1229,7 @@ public final class VanillaPortBusBridgeTest {
         addMethod(syms, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "mMax", "()I");
         addMethod(syms, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "mItem", "()" + desc(ObfItem.class));
 
-        SymbolTable st = buildSymbolTable(HostAbi.MC_1_21_1, syms);
+        SymbolTable st = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, syms));
         check(!st.isIdentityMode(), "1.21.1 SymbolTable is non-identity");
 
         final Map<String, ObfItem> items = new HashMap<String, ObfItem>();
@@ -1415,7 +1336,7 @@ public final class VanillaPortBusBridgeTest {
 
     private static void testReflectiveMinimal121BuiltinProfile() throws Throwable {
         // Simulates minimal 1.21.1 builtin MVMAP: no copy/copyWithCount, no getMaxStackSize, uses removeItem + setCount.
-        List<RawSym> syms = new ArrayList<RawSym>();
+        List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/world/Container", MinCont.class);
         addClass(syms, "net/minecraft/world/item/ItemStack", MinStack.class);
         addClass(syms, "net/minecraft/world/item/Item", ObfItem.class);
@@ -1440,7 +1361,7 @@ public final class VanillaPortBusBridgeTest {
             @Override public Object resolveItem(String id) { return "minecraft:cobblestone".equals(id) ? cobble : null; }
         };
         VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
-            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, syms)),
             VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
 
         MinBe be = new MinBe();
@@ -1456,7 +1377,7 @@ public final class VanillaPortBusBridgeTest {
         eq(8, be.gi(0).c(), "min121 slot 0 now 8");
 
         // Also verify HopperBlockEntity.getContainerAt path (when ChestBlock is unmapped)
-        List<RawSym> hopSyms = new ArrayList<RawSym>();
+        List<MvEntry> hopSyms = new ArrayList<MvEntry>();
         addClass(hopSyms, "net/minecraft/world/Container", ObfCont.class);
         addClass(hopSyms, "net/minecraft/world/level/block/entity/HopperBlockEntity", MinHopper.class);
         addClass(hopSyms, "net/minecraft/world/level/Level", ObfLevel.class);
@@ -1465,7 +1386,7 @@ public final class VanillaPortBusBridgeTest {
             "(Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;)Lnet/minecraft/world/Container;",
             "findCont", "(" + desc(ObfLevel.class) + desc(ObfPos.class) + ")" + desc(ObfCont.class));
         ReflectiveContainerOps hopOps = VanillaPortBusBridge.bindReflective(
-            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, hopSyms),
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, hopSyms)),
             VanillaPortBusBridgeTest.class.getClassLoader(), null, new HostDiagRing());
         check(hopOps.isDoubleChestBound(), "HopperBlockEntity.getContainerAt marks double chest bound");
         ObfLevel lvl = new ObfLevel();
@@ -1522,12 +1443,12 @@ public final class VanillaPortBusBridgeTest {
     }
 
     private static void testReflectiveBinding2612() throws Throwable {
-        List<RawSym> syms = new ArrayList<RawSym>();
+        List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/world/Container", Mod26Cont.class);
         addClass(syms, "net/minecraft/core/Direction", Mod26Dir.class);
         addClass(syms, "net/minecraft/world/item/ItemStack", Mod26Stack.class);
         addClass(syms, "net/minecraft/world/item/Item", Mod26Item.class);
-        SymbolTable st = buildSymbolTable(HostAbi.MC_26_1_2, syms);
+        SymbolTable st = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, syms));
         check(st.isIdentityMode(), "26.1.2 SymbolTable is identity mode");
 
         final Mod26Item stone = new Mod26Item("minecraft:stone");
@@ -1627,13 +1548,13 @@ public final class VanillaPortBusBridgeTest {
 
     private static void testN10SimulateLootChestAndInternBridgeReadOnly() throws Throwable {
         // 1. Un-unpacked loot chest via ReflectiveContainerOps (26.1.2 Mojang names + field-only + CompoundContainer).
-        List<RawSym> syms = new ArrayList<RawSym>();
+        List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/world/Container", Mod26Cont.class);
         addClass(syms, "net/minecraft/world/CompoundContainer", Mod26Compound.class);
         addClass(syms, "net/minecraft/core/Direction", Mod26Dir.class);
         addClass(syms, "net/minecraft/world/item/ItemStack", Mod26Stack.class);
         addClass(syms, "net/minecraft/world/item/Item", Mod26Item.class);
-        SymbolTable st = buildSymbolTable(HostAbi.MC_26_1_2, syms);
+        SymbolTable st = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, syms));
         final Mod26Item diamond = new Mod26Item("minecraft:diamond");
         final Mod26Item stone = new Mod26Item("minecraft:stone");
         ItemResolver res = new ItemResolver() {
@@ -1683,7 +1604,7 @@ public final class VanillaPortBusBridgeTest {
         eq(1, lootChest.unpackCalls, "real extract unpacked exactly once");
 
         // Obfuscated RandomizableContainerBlockEntity mapped via SymbolTable (1.21.1).
-        List<RawSym> obfSyms = new ArrayList<RawSym>();
+        List<MvEntry> obfSyms = new ArrayList<MvEntry>();
         addClass(obfSyms, "net/minecraft/world/Container", Mod26Cont.class);
         addClass(obfSyms, "net/minecraft/world/level/block/entity/RandomizableContainerBlockEntity", ObfLootChest.class);
         addClass(obfSyms, "net/minecraft/resources/ResourceKey", Mod26ResKey.class);
@@ -1703,7 +1624,7 @@ public final class VanillaPortBusBridgeTest {
         addMethod(obfSyms, "net/minecraft/world/item/ItemStack", "getMaxStackSize", "()I", "getMaxStackSize", "()I");
         addMethod(obfSyms, "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + desc(Mod26Item.class));
         VanillaPortBusBridge obfBridge = VanillaPortBusBridge.createReflective(
-            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, obfSyms),
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, obfSyms)),
             VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
         ObfLootChest obfChest = new ObfLootChest(new Mod26ResKey("minecraft:chests/end_city"));
         obfBridge.extractItem(obfChest, VanillaPortBusBridge.FACE_DOWN, "", 0, 1, true, false);
@@ -1861,7 +1782,7 @@ public final class VanillaPortBusBridgeTest {
     }
 
     private static void testReflectiveBinding1710Obfuscated() throws Throwable {
-        List<RawSym> syms = new ArrayList<RawSym>();
+        List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/inventory/IInventory", L17Inv.class);
         addClass(syms, "net/minecraft/inventory/ISidedInventory", L17Sided.class);
         addClass(syms, "net/minecraft/block/BlockChest", L17BlockChest.class);
@@ -1888,7 +1809,7 @@ public final class VanillaPortBusBridgeTest {
         addMethod(syms, "net/minecraft/item/ItemStack", "copy", "()Lnet/minecraft/item/ItemStack;", "cp", "()" + desc(L17Stack.class));
         // Note: BlockChest.mergedInv intentionally unmapped to verify unambiguous (World,int,int,int)->IInventory fallback.
 
-        SymbolTable st = buildSymbolTable(HostAbi.MC_1_7_10, syms);
+        SymbolTable st = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, syms));
         final Map<String, L17Item> items = new HashMap<String, L17Item>();
         items.put("minecraft:coal", new L17Item("minecraft:coal"));
         items.put("minecraft:iron_ore", new L17Item("minecraft:iron_ore"));
@@ -2235,7 +2156,7 @@ public final class VanillaPortBusBridgeTest {
 
         // 4. ReflectiveContainerOps.setItem failure propagates so partial insert does not void
         //    and partial extract does not dupe.
-        List<RawSym> syms = new ArrayList<RawSym>();
+        List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/world/Container", ObfCont.class);
         addClass(syms, "net/minecraft/world/item/ItemStack", ObfStack.class);
         addClass(syms, "net/minecraft/world/item/Item", ObfItem.class);
@@ -2259,7 +2180,7 @@ public final class VanillaPortBusBridgeTest {
             @Override public Object resolveItem(String id) { return "minecraft:iron_ingot".equals(id) ? iron : null; }
         };
         VanillaPortBusBridge refBridge = VanillaPortBusBridge.createReflective(
-            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, syms)),
             VanillaPortBusBridgeTest.class.getClassLoader(), res, null, OBF_STACK_SERIALIZER, new HostDiagRing());
 
         FailingObfChest chest = new FailingObfChest(2);
@@ -2403,7 +2324,7 @@ public final class VanillaPortBusBridgeTest {
         check(unbound.isStackEmpty(null), "isStackEmpty(null) returns true");
         eq(0, unbound.getStackCount(null), "getStackCount(null) returns 0");
 
-        List<RawSym> syms = new ArrayList<RawSym>();
+        List<MvEntry> syms = new ArrayList<MvEntry>();
         addClass(syms, "net/minecraft/world/Container", FaultyObfCont.class);
         addClass(syms, "net/minecraft/world/item/ItemStack", FaultyObfStack.class);
         addClass(syms, "net/minecraft/world/item/Item", ObfItem.class);
@@ -2432,7 +2353,7 @@ public final class VanillaPortBusBridgeTest {
             }
         };
         VanillaPortBusBridge bridge = VanillaPortBusBridge.createReflective(
-            HostAbi.MC_1_21_1, buildSymbolTable(HostAbi.MC_1_21_1, syms),
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, syms)),
             VanillaPortBusBridgeTest.class.getClassLoader(), res, null, PLAIN_STACK_SERIALIZER, new HostDiagRing());
 
         // 2. getItem throwing during empty-slot pass (2nd call on slot 0) never overwrites occupied diamonds.

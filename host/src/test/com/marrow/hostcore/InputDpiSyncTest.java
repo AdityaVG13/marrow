@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.InputDpiNormalizer.MousePos;
 import com.marrow.hostcore.InputDpiNormalizer.Viewport;
 import com.marrow.hostcore.RenderFrameSync.CameraOverride;
@@ -1310,7 +1311,7 @@ public final class InputDpiSyncTest {
 
         // 4. Empty 1.21.1 SymbolTable degrades cleanly without throwing.
         HostDiagRing emptyDiag = new HostDiagRing(16, 0L);
-        SymbolTable emptySym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, Collections.<MvEntry>emptyList()));
+        SymbolTable emptySym = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, Collections.<MvEntry>emptyList()));
         MinecraftSoundDispatcher unmapped = MinecraftSoundDispatcher.bind(emptySym, cl, emptyDiag);
         check(!unmapped.isMinecraftBound(), "empty 1.21.1 symbol table is unbound");
         check(hasDiagCode(emptyDiag, "SOUND_MC_BIND_FAILED"), "empty 1.21.1 logs SOUND_MC_BIND_FAILED");
@@ -1825,7 +1826,7 @@ public final class InputDpiSyncTest {
                     "(Lnet/minecraft/sounds/SoundEvent;Lnet/minecraft/sounds/SoundSource;FFLnet/minecraft/util/RandomSource;DDD)V",
                     "<init>", "(L" + cSe + ";L" + cSs + ";FFL" + cRng + ";DDD)V");
         }
-        return SymbolTable.parse(buildMvmap(mcCode, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, e));
     }
 
     private static SymbolTable buildLegacy17SoundMvmap() throws IOException {
@@ -1854,7 +1855,7 @@ public final class InputDpiSyncTest {
         addMethod(e, "net/minecraft/client/audio/PositionedSoundRecord", "func_147674_a",
                 "(Lnet/minecraft/util/ResourceLocation;F)Lnet/minecraft/client/audio/PositionedSoundRecord;",
                 "func_147674_a", "(L" + cRl + ";F)L" + cPsr + ";");
-        return SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, e));
+        return SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, e));
     }
 
     private static String internalName(Class<?> cls) {
@@ -1868,96 +1869,6 @@ public final class InputDpiSyncTest {
     private static void addMethod(
             List<MvEntry> list, String owner, String name, String desc, String obfName, String obfDesc) {
         list.add(new MvEntry("M\t" + owner + "\t" + name + "\t" + desc, obfName, obfDesc, SymbolTable.KIND_METHOD));
-    }
-
-    private static final class MvEntry {
-        final long hash;
-        final String key;
-        final String obfName;
-        final String obfDesc;
-        final int flags;
-
-        MvEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.obfName = obfName;
-            this.obfDesc = obfDesc;
-            this.flags = flags;
-        }
-    }
-
-    private static byte[] buildMvmap(int mcCode, List<MvEntry> input) throws IOException {
-        List<MvEntry> list = new ArrayList<MvEntry>(input);
-        Collections.sort(list, new Comparator<MvEntry>() {
-            @Override
-            public int compare(MvEntry a, MvEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n];
-        int[] kl = new int[n];
-        int[] no = new int[n];
-        int[] nl = new int[n];
-        int[] doff = new int[n];
-        int[] dl = new int[n];
-        int cc = 0;
-        int fc = 0;
-        int mc = 0;
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size();
-            kl[i] = kb.length;
-            pool.write(kb);
-            no[i] = pool.size();
-            nl[i] = nb.length;
-            pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size();
-                dl[i] = db.length;
-                pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) {
-                cc++;
-            } else if (kind == SymbolTable.KIND_FIELD) {
-                fc++;
-            } else {
-                mc++;
-            }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return out;
     }
 
     private static void mountVfs(VirtualPackV2 vp, int slot, String[] paths, byte[][] payloads) {

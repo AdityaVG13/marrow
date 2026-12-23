@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.HostWorldActions.ChunkForceCommand;
 import com.marrow.hostcore.HostWorldActions.DropEnqueueResult;
@@ -21,15 +22,12 @@ import com.marrow.hostcore.JavaNbtMutf8.IntTag;
 import com.marrow.hostcore.JavaNbtMutf8.Tag;
 import com.marrow.hostcore.McComponentSerializers.NbtOpsCodec;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
@@ -5162,26 +5160,10 @@ public final class HostWorldActionsTest {
         return b.build();
     }
 
-    private static final class RawEntry {
-        final long hash;
-        final String key;
-        final String obfName;
-        final String obfDesc;
-        final int flags;
-
-        RawEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.obfName = obfName;
-            this.obfDesc = obfDesc;
-            this.flags = flags;
-        }
-    }
-
     private static final class MapBuilder {
         private final int mcCode;
         private final Map<String, String> classMap = new HashMap<String, String>();
-        private final List<RawEntry> entries = new ArrayList<RawEntry>();
+        private final List<MvEntry> entries = new ArrayList<MvEntry>();
 
         MapBuilder(int mcCode) {
             this.mcCode = mcCode;
@@ -5190,7 +5172,7 @@ public final class HostWorldActionsTest {
         void cls(String mojang, Class<?> target) {
             String obf = in(target);
             classMap.put(mojang, obf);
-            entries.add(new RawEntry("C\t" + mojang, obf, "", SymbolTable.KIND_CLASS));
+            entries.add(new MvEntry("C\t" + mojang, obf, "", SymbolTable.KIND_CLASS));
         }
 
         void fld(String owner, String name, String obfName, Class<?> type) {
@@ -5198,11 +5180,11 @@ public final class HostWorldActionsTest {
         }
 
         void fldRaw(String owner, String name, String obfName, String obfDesc) {
-            entries.add(new RawEntry("F\t" + owner + "\t" + name, obfName, obfDesc, SymbolTable.KIND_FIELD));
+            entries.add(new MvEntry("F\t" + owner + "\t" + name, obfName, obfDesc, SymbolTable.KIND_FIELD));
         }
 
         void mtd(String owner, String name, String mojangDesc, String obfName) {
-            entries.add(new RawEntry("M\t" + owner + "\t" + name + "\t" + mojangDesc,
+            entries.add(new MvEntry("M\t" + owner + "\t" + name + "\t" + mojangDesc,
                     obfName, remapDesc(mojangDesc), SymbolTable.KIND_METHOD));
         }
 
@@ -5225,77 +5207,8 @@ public final class HostWorldActionsTest {
             return sb.toString();
         }
 
-        SymbolTable build() throws IOException {
-            List<RawEntry> list = new ArrayList<RawEntry>(entries);
-            list.sort(new Comparator<RawEntry>() {
-                @Override
-                public int compare(RawEntry a, RawEntry b) {
-                    int c = Long.compareUnsigned(a.hash, b.hash);
-                    return c != 0 ? c : a.key.compareTo(b.key);
-                }
-            });
-            ByteArrayOutputStream pool = new ByteArrayOutputStream();
-            int n = list.size();
-            int[] ko = new int[n];
-            int[] kl = new int[n];
-            int[] no = new int[n];
-            int[] nl = new int[n];
-            int[] doff = new int[n];
-            int[] dl = new int[n];
-            int cc = 0;
-            int fc = 0;
-            int mc = 0;
-            for (int i = 0; i < n; i++) {
-                RawEntry e = list.get(i);
-                byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-                byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-                byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-                ko[i] = pool.size();
-                kl[i] = kb.length;
-                pool.write(kb);
-                no[i] = pool.size();
-                nl[i] = nb.length;
-                pool.write(nb);
-                if (db.length > 0) {
-                    doff[i] = pool.size();
-                    dl[i] = db.length;
-                    pool.write(db);
-                }
-                int kind = e.flags & SymbolTable.KIND_MASK;
-                if (kind == SymbolTable.KIND_CLASS) {
-                    cc++;
-                } else if (kind == SymbolTable.KIND_FIELD) {
-                    fc++;
-                } else {
-                    mc++;
-                }
-            }
-            byte[] poolBytes = pool.toByteArray();
-            int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-            byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-            byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-            System.arraycopy(magic, 0, out, 0, 8);
-            Xxh64.putLe32(out, 8, mcCode);
-            Xxh64.putLe32(out, 12, cc);
-            Xxh64.putLe32(out, 16, fc);
-            Xxh64.putLe32(out, 20, mc);
-            Xxh64.putLe32(out, 24, poolBytes.length);
-            for (int i = 0; i < n; i++) {
-                RawEntry e = list.get(i);
-                int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-                putLe64(out, off, e.hash);
-                Xxh64.putLe32(out, off + 8, ko[i]);
-                Xxh64.putLe32(out, off + 12, kl[i]);
-                Xxh64.putLe32(out, off + 16, no[i]);
-                Xxh64.putLe32(out, off + 20, nl[i]);
-                Xxh64.putLe32(out, off + 24, doff[i]);
-                Xxh64.putLe32(out, off + 28, dl[i]);
-                Xxh64.putLe32(out, off + 32, e.flags);
-            }
-            System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-            byte[] digest = Blake3.hash(out, 0, bodyLen);
-            System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-            return SymbolTable.parse(out);
+        SymbolTable build() {
+            return SymbolTable.parse(SyntheticMvmap.encode(mcCode, entries));
         }
     }
 

@@ -1,6 +1,5 @@
 package com.marrow.hostcore;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
@@ -9,7 +8,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -97,7 +95,7 @@ public final class CreativeTabBridgeTest {
             FakeMinecraft.INSTANCE = mc;
 
             String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
-            SymbolTable syms = SymbolTable.parse(buildMvmap(
+            SymbolTable syms = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_1_21_1,
                 new String[][] {
                     { "net/minecraft/core/registries/BuiltInRegistries", base + "FakeBuiltIn" },
@@ -191,7 +189,7 @@ public final class CreativeTabBridgeTest {
 
     private static SymbolTable buildModernCreativeSyms() throws IOException {
         String base = "com/marrow/hostcore/CreativeTabBridgeTest$";
-        return SymbolTable.parse(buildMvmap(
+        return SymbolTable.parse(SyntheticMvmap.encode(
             HostAbi.MC_1_21_1,
             new String[][] {
                 { "net/minecraft/core/registries/BuiltInRegistries", base + "FakeBuiltIn" },
@@ -543,77 +541,6 @@ public final class CreativeTabBridgeTest {
         public FakeConn connection() { return conn; }
     }
 
-    private static final class Rec {
-        final long hash;
-        final byte[] key, name, desc;
-        final int flags;
-        Rec(long hash, byte[] key, byte[] name, byte[] desc, int flags) {
-            this.hash = hash; this.key = key; this.name = name; this.desc = desc; this.flags = flags;
-        }
-    }
-
-    private static byte[] buildMvmap(int mcCode, String[][] classes, String[][] fields, String[][] methods) throws IOException {
-        List<Rec> recs = new ArrayList<Rec>();
-        for (String[] c : classes) {
-            byte[] k = ("C\t" + c[0]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, c[1].getBytes(StandardCharsets.UTF_8), new byte[0], SymbolTable.KIND_CLASS));
-        }
-        for (String[] f : fields) {
-            byte[] k = ("F\t" + f[0] + "\t" + f[1]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, f[2].getBytes(StandardCharsets.UTF_8),
-                f[3].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_FIELD | SymbolTable.FLAG_STATIC));
-        }
-        for (String[] m : methods) {
-            byte[] k = ("M\t" + m[0] + "\t" + m[1] + "\t" + m[2]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, m[3].getBytes(StandardCharsets.UTF_8),
-                m[4].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_METHOD));
-        }
-        Collections.sort(recs, new Comparator<Rec>() {
-            @Override
-            public int compare(Rec a, Rec b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                if (c != 0) return c;
-                int min = Math.min(a.key.length, b.key.length);
-                for (int i = 0; i < min; i++) {
-                    int d = (a.key[i] & 0xFF) - (b.key[i] & 0xFF);
-                    if (d != 0) return d;
-                }
-                return Integer.compare(a.key.length, b.key.length);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = recs.size();
-        byte[] out = new byte[SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES];
-        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, classes.length);
-        Xxh64.putLe32(out, 16, fields.length);
-        Xxh64.putLe32(out, 20, methods.length);
-        for (int i = 0; i < n; i++) {
-            Rec r = recs.get(i);
-            int ko = pool.size(); pool.write(r.key);
-            int no = pool.size(); pool.write(r.name);
-            int dOff = pool.size(); pool.write(r.desc);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            HostCoreRuntime.putLe64(out, off, r.hash);
-            Xxh64.putLe32(out, off + 8, ko);
-            Xxh64.putLe32(out, off + 12, r.key.length);
-            Xxh64.putLe32(out, off + 16, no);
-            Xxh64.putLe32(out, off + 20, r.name.length);
-            Xxh64.putLe32(out, off + 24, dOff);
-            Xxh64.putLe32(out, off + 28, r.desc.length);
-            Xxh64.putLe32(out, off + 32, r.flags);
-        }
-        byte[] poolBytes = pool.toByteArray();
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        byte[] full = new byte[out.length + poolBytes.length + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(out, 0, full, 0, out.length);
-        System.arraycopy(poolBytes, 0, full, out.length, poolBytes.length);
-        System.arraycopy(Blake3.hash(full, 0, out.length + poolBytes.length), 0, full,
-            out.length + poolBytes.length, SymbolTable.CHECKSUM_BYTES);
-        return full;
-    }
-
     private static void check(boolean cond, String msg) {
         if (!cond) throw new AssertionError("FAIL: " + msg);
         passed++;
@@ -708,7 +635,7 @@ public final class CreativeTabBridgeTest {
                 "a", "()L" + base + "FakeInputType21;"
             });
         }
-        return SymbolTable.parse(buildMvmap(
+        return SymbolTable.parse(SyntheticMvmap.encode(
             HostAbi.MC_1_21_1,
             classes.toArray(new String[0][]),
             fields.toArray(new String[0][]),
@@ -818,7 +745,7 @@ public final class CreativeTabBridgeTest {
                 "id", "()L" + base + "FakeId26;" },
             { "com/mojang/blaze3d/platform/InputConstants$Key", "getValue", "()I", "b", "()I" }
         };
-        return SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, classes.toArray(new String[0][]), fields, methods));
+        return SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, classes.toArray(new String[0][]), fields, methods));
     }
 
     private static void testKeybindRegister2612() throws Exception {
@@ -881,7 +808,7 @@ public final class CreativeTabBridgeTest {
         if (includeReset) {
             methods.add(new String[] { "net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V", "b", "()V" });
         }
-        return SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, classes, fields, methods.toArray(new String[0][])));
+        return SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, classes, fields, methods.toArray(new String[0][])));
     }
 
     private static void testKeybindRegister1710() throws Exception {
@@ -1040,7 +967,7 @@ public final class CreativeTabBridgeTest {
         List<HostKeybindBridge.KeybindSpec> one = Collections.singletonList(
             new HostKeybindBridge.KeybindSpec("mod:a", "category.mod.a", 65, 0, 0)
         );
-        SymbolTable empty21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]));
+        SymbolTable empty21 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, new String[0][], new String[0][], new String[0][]));
         checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, null, one, empty21, cl, diag), "null options -> 0");
         checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new Object(), null, empty21, cl, diag), "null specs -> 0");
         checkEq(0, HostKeybindBridge.registerKeybinds(HostAbi.MC_1_21_1, new Object(),
@@ -1304,7 +1231,7 @@ public final class CreativeTabBridgeTest {
             FakeOptsMap21 opts21 = new FakeOptsMap21(new FakeKmMap21[] {
                 vLeft, vAttack, vUse, vPick, vSneak, vSwap, vCustomR, vOtherR, vScreenshot
             });
-            SymbolTable syms21 = SymbolTable.parse(buildMvmap(
+            SymbolTable syms21 = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_1_21_1,
                 new String[][] {
                     { "net/minecraft/client/Options", base + "FakeOptsMap21" },
@@ -1391,7 +1318,7 @@ public final class CreativeTabBridgeTest {
             FakeCategory26 catMove = FakeCategory26.register(FakeId26.fromNamespaceAndPath("minecraft", "movement"));
             FakeKmMap26 v26Left = new FakeKmMap26("key.left", 65, catMove);
             FakeOptsMap26 opts26 = new FakeOptsMap26(new FakeKmMap26[] { v26Left });
-            SymbolTable syms26 = SymbolTable.parse(buildMvmap(
+            SymbolTable syms26 = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_26_1_2,
                 new String[][] {
                     { "net/minecraft/client/Options", base + "FakeOptsMap26" },
@@ -1444,7 +1371,7 @@ public final class CreativeTabBridgeTest {
             FakeKbHash17.resetState();
             FakeKbHash17 v17Left = new FakeKbHash17("key.left", 0x1E, "key.categories.movement");
             FakeSettingsHash17 s17 = new FakeSettingsHash17(new FakeKbHash17[] { v17Left });
-            SymbolTable syms17 = SymbolTable.parse(buildMvmap(
+            SymbolTable syms17 = SymbolTable.parse(SyntheticMvmap.encode(
                 HostAbi.MC_1_7_10,
                 new String[][] {
                     { "net/minecraft/client/settings/GameSettings", base + "FakeSettingsHash17" },

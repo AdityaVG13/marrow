@@ -1,6 +1,7 @@
 package com.marrow.hostcore;
 
-import java.io.ByteArrayOutputStream;
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
+
 import java.io.IOException;
 import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
@@ -33,7 +34,6 @@ import java.nio.file.spi.FileSystemProvider;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -99,22 +99,6 @@ public final class SymbolTableTest {
                 return defineClass(name, garbage, 0, garbage.length);
             }
             throw new ClassNotFoundException(name);
-        }
-    }
-
-    private static final class RawEntry {
-        long hash;
-        final String key;
-        final String obfName;
-        final String obfDesc;
-        int flags;
-
-        RawEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.obfName = obfName;
-            this.obfDesc = obfDesc;
-            this.flags = flags;
         }
     }
 
@@ -203,7 +187,7 @@ public final class SymbolTableTest {
 
     private static void testSymbolTableSyntheticAndTamper() throws Exception {
         // Empty table.
-        byte[] empty = buildMvmap(SymbolTable.MC_1_21_1, Arrays.<RawEntry>asList());
+        byte[] empty = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Arrays.<MvEntry>asList());
         checkEq(SymbolTable.MIN_BYTES, empty.length, "empty mvmap size");
         SymbolTable et = SymbolTable.parse(empty);
         checkEq(0, et.entryCount(), "empty entry count");
@@ -212,14 +196,14 @@ public final class SymbolTableTest {
         check(et.findClass("net/minecraft/client/Minecraft") == null, "empty miss");
 
         // Populated table with high-bit unsigned hashes, UTF-8 names, and flags.
-        List<RawEntry> entries = new ArrayList<RawEntry>();
-        entries.add(new RawEntry("C\tnet/minecraft/server/players/PlayerList", "aur", "", SymbolTable.KIND_CLASS | SymbolTable.FLAG_HOOK));
-        entries.add(new RawEntry("C\tnet/minecraft/server/network/ServerCommonPacketListenerImpl", "arr", "", SymbolTable.KIND_CLASS));
-        entries.add(new RawEntry("C\tcom/example/Caf\u00e9", "zz", "", SymbolTable.KIND_CLASS));
-        entries.add(new RawEntry("F\tnet/minecraft/server/players/PlayerList\tplayers", "l", "Ljava/util/List;", SymbolTable.KIND_FIELD));
-        entries.add(new RawEntry("M\tnet/minecraft/server/players/PlayerList\tgetPlayers\t()Ljava/util/List;", "t", "()Ljava/util/List;", SymbolTable.KIND_METHOD));
-        entries.add(new RawEntry("M\tnet/minecraft/server/MinecraftServer\tgetPlayerList\t()Lnet/minecraft/server/players/PlayerList;", "ah", "()Laur;", SymbolTable.KIND_METHOD | SymbolTable.FLAG_OVERLAY));
-        byte[] good = buildMvmap(SymbolTable.MC_1_21_1, entries);
+        List<MvEntry> entries = new ArrayList<MvEntry>();
+        entries.add(new MvEntry("C\tnet/minecraft/server/players/PlayerList", "aur", "", SymbolTable.KIND_CLASS | SymbolTable.FLAG_HOOK));
+        entries.add(new MvEntry("C\tnet/minecraft/server/network/ServerCommonPacketListenerImpl", "arr", "", SymbolTable.KIND_CLASS));
+        entries.add(new MvEntry("C\tcom/example/Caf\u00e9", "zz", "", SymbolTable.KIND_CLASS));
+        entries.add(new MvEntry("F\tnet/minecraft/server/players/PlayerList\tplayers", "l", "Ljava/util/List;", SymbolTable.KIND_FIELD));
+        entries.add(new MvEntry("M\tnet/minecraft/server/players/PlayerList\tgetPlayers\t()Ljava/util/List;", "t", "()Ljava/util/List;", SymbolTable.KIND_METHOD));
+        entries.add(new MvEntry("M\tnet/minecraft/server/MinecraftServer\tgetPlayerList\t()Lnet/minecraft/server/players/PlayerList;", "ah", "()Laur;", SymbolTable.KIND_METHOD | SymbolTable.FLAG_OVERLAY));
+        byte[] good = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, entries);
         byte[] callerCopy = good.clone();
         SymbolTable st = SymbolTable.parse(callerCopy);
         // Mutate caller's array after parse to verify defensive copy.
@@ -343,8 +327,8 @@ public final class SymbolTableTest {
         check(atBoundary.isIdentityMode(), "260100 is identity mode");
 
         // Explicit override in 26.1.2 takes precedence over identity pass-through.
-        byte[] withOverride = buildMvmap(SymbolTable.MC_26_1_2, Arrays.asList(
-            new RawEntry("C\tnet/minecraft/Overridden", "net/minecraft/Renamed", "", SymbolTable.KIND_CLASS | SymbolTable.FLAG_OVERLAY)
+        byte[] withOverride = SyntheticMvmap.encode(SymbolTable.MC_26_1_2, Arrays.asList(
+            new MvEntry("C\tnet/minecraft/Overridden", "net/minecraft/Renamed", "", SymbolTable.KIND_CLASS | SymbolTable.FLAG_OVERLAY)
         ));
         SymbolTable st = SymbolTable.parse(withOverride);
         check(st.isIdentityMode(), "26.1.2 parsed identity mode");
@@ -355,24 +339,24 @@ public final class SymbolTableTest {
     private static void testSymbolTableBinding() throws Throwable {
         String targetInternal = SampleTarget.class.getName().replace('.', '/');
         String childInternal = SampleChild.class.getName().replace('.', '/');
-        List<RawEntry> entries = Arrays.asList(
-            new RawEntry("C\tnet/minecraft/FakeTarget", targetInternal, "", SymbolTable.KIND_CLASS),
-            new RawEntry("C\tnet/minecraft/FakeChild", childInternal, "", SymbolTable.KIND_CLASS),
-            new RawEntry("C\tnet/minecraft/BrokenClass", "com/marrow/hostcore/BrokenByLoader", "", SymbolTable.KIND_CLASS),
-            new RawEntry("C\tnet/minecraft/MissingClass", "com/marrow/hostcore/NoSuchClassXyz", "", SymbolTable.KIND_CLASS),
-            new RawEntry("F\tnet/minecraft/FakeTarget\tcounter", "staticCount", "I", SymbolTable.KIND_FIELD),
-            new RawEntry("F\tnet/minecraft/FakeTarget\ttext", "label", "Ljava/lang/String;", SymbolTable.KIND_FIELD),
-            new RawEntry("F\tnet/minecraft/FakeTarget\thidden", "secret", "I", SymbolTable.KIND_FIELD),
-            new RawEntry("F\tnet/minecraft/FakeTarget\tghostField", "obfGhostField", "I", SymbolTable.KIND_FIELD),
-            new RawEntry("F\tnet/minecraft/FakeChild\tident", "id", "", SymbolTable.KIND_FIELD),
-            new RawEntry("M\tnet/minecraft/FakeTarget\t<init>\t(Ljava/lang/String;)V", "<init>", "(Ljava/lang/String;)V", SymbolTable.KIND_METHOD),
-            new RawEntry("M\tnet/minecraft/FakeTarget\tsayHi\t(I)Ljava/lang/String;", "greet", "(I)Ljava/lang/String;", SymbolTable.KIND_METHOD),
-            new RawEntry("M\tnet/minecraft/FakeTarget\tsum\t(II)I", "add", "(II)I", SymbolTable.KIND_METHOD),
-            new RawEntry("M\tnet/minecraft/FakeTarget\tghostMethod\t()V", "obfGhostMethod", "()V", SymbolTable.KIND_METHOD),
-            new RawEntry("M\tnet/minecraft/BrokenClass\tboom\t()V", "obfBoom", "()V", SymbolTable.KIND_METHOD),
-            new RawEntry("M\tnet/minecraft/MissingClass\tgone\t()V", "obfGone", "()V", SymbolTable.KIND_METHOD)
+        List<MvEntry> entries = Arrays.asList(
+            new MvEntry("C\tnet/minecraft/FakeTarget", targetInternal, "", SymbolTable.KIND_CLASS),
+            new MvEntry("C\tnet/minecraft/FakeChild", childInternal, "", SymbolTable.KIND_CLASS),
+            new MvEntry("C\tnet/minecraft/BrokenClass", "com/marrow/hostcore/BrokenByLoader", "", SymbolTable.KIND_CLASS),
+            new MvEntry("C\tnet/minecraft/MissingClass", "com/marrow/hostcore/NoSuchClassXyz", "", SymbolTable.KIND_CLASS),
+            new MvEntry("F\tnet/minecraft/FakeTarget\tcounter", "staticCount", "I", SymbolTable.KIND_FIELD),
+            new MvEntry("F\tnet/minecraft/FakeTarget\ttext", "label", "Ljava/lang/String;", SymbolTable.KIND_FIELD),
+            new MvEntry("F\tnet/minecraft/FakeTarget\thidden", "secret", "I", SymbolTable.KIND_FIELD),
+            new MvEntry("F\tnet/minecraft/FakeTarget\tghostField", "obfGhostField", "I", SymbolTable.KIND_FIELD),
+            new MvEntry("F\tnet/minecraft/FakeChild\tident", "id", "", SymbolTable.KIND_FIELD),
+            new MvEntry("M\tnet/minecraft/FakeTarget\t<init>\t(Ljava/lang/String;)V", "<init>", "(Ljava/lang/String;)V", SymbolTable.KIND_METHOD),
+            new MvEntry("M\tnet/minecraft/FakeTarget\tsayHi\t(I)Ljava/lang/String;", "greet", "(I)Ljava/lang/String;", SymbolTable.KIND_METHOD),
+            new MvEntry("M\tnet/minecraft/FakeTarget\tsum\t(II)I", "add", "(II)I", SymbolTable.KIND_METHOD),
+            new MvEntry("M\tnet/minecraft/FakeTarget\tghostMethod\t()V", "obfGhostMethod", "()V", SymbolTable.KIND_METHOD),
+            new MvEntry("M\tnet/minecraft/BrokenClass\tboom\t()V", "obfBoom", "()V", SymbolTable.KIND_METHOD),
+            new MvEntry("M\tnet/minecraft/MissingClass\tgone\t()V", "obfGone", "()V", SymbolTable.KIND_METHOD)
         );
-        SymbolTable st = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+        SymbolTable st = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, entries));
         ClassLoader cl = new BrokenClassLoader(SymbolTableTest.class.getClassLoader(), "com.marrow.hostcore.BrokenByLoader");
         MethodHandles.Lookup pubLookup = MethodHandles.publicLookup();
 
@@ -584,38 +568,38 @@ public final class SymbolTableTest {
         for (int i = 0; i < forbidden.length; i++) {
             final char ch = forbidden[i];
             final String label = labels[i];
-            final byte[] clsMid = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-                new RawEntry("C\tpkg/A" + ch + "B", "a", "", SymbolTable.KIND_CLASS)));
+            final byte[] clsMid = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("C\tpkg/A" + ch + "B", "a", "", SymbolTable.KIND_CLASS)));
             expectInvalid("class key with embedded " + label, () -> SymbolTable.parse(clsMid));
 
-            final byte[] clsLead = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-                new RawEntry("C\t" + ch + "pkg/A", "a", "", SymbolTable.KIND_CLASS)));
+            final byte[] clsLead = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("C\t" + ch + "pkg/A", "a", "", SymbolTable.KIND_CLASS)));
             expectInvalid("class key with leading " + label, () -> SymbolTable.parse(clsLead));
 
-            final byte[] clsTrail = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-                new RawEntry("C\tpkg/A" + ch, "a", "", SymbolTable.KIND_CLASS)));
+            final byte[] clsTrail = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("C\tpkg/A" + ch, "a", "", SymbolTable.KIND_CLASS)));
             expectInvalid("class key with trailing " + label, () -> SymbolTable.parse(clsTrail));
 
-            final byte[] fldOwner = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-                new RawEntry("F\tpkg/" + ch + "A\tfld", "f", "I", SymbolTable.KIND_FIELD)));
+            final byte[] fldOwner = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("F\tpkg/" + ch + "A\tfld", "f", "I", SymbolTable.KIND_FIELD)));
             expectInvalid("field key owner with " + label, () -> SymbolTable.parse(fldOwner));
 
-            final byte[] fldName = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-                new RawEntry("F\tpkg/A\tfld" + ch + "1", "f", "I", SymbolTable.KIND_FIELD)));
+            final byte[] fldName = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("F\tpkg/A\tfld" + ch + "1", "f", "I", SymbolTable.KIND_FIELD)));
             expectInvalid("field key name with " + label, () -> SymbolTable.parse(fldName));
 
-            final byte[] mtdName = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-                new RawEntry("M\tpkg/A\tm" + ch + "1\t()V", "m", "()V", SymbolTable.KIND_METHOD)));
+            final byte[] mtdName = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("M\tpkg/A\tm" + ch + "1\t()V", "m", "()V", SymbolTable.KIND_METHOD)));
             expectInvalid("method key name with " + label, () -> SymbolTable.parse(mtdName));
 
-            final byte[] mtdDesc = buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-                new RawEntry("M\tpkg/A\tm\t(" + ch + ")V", "m", "()V", SymbolTable.KIND_METHOD)));
+            final byte[] mtdDesc = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+                new MvEntry("M\tpkg/A\tm\t(" + ch + ")V", "m", "()V", SymbolTable.KIND_METHOD)));
             expectInvalid("method key desc with " + label, () -> SymbolTable.parse(mtdDesc));
         }
 
         // Valid table queries containing NUL, CR, or LF still miss cleanly on both fast and fallback paths.
-        SymbolTable valid = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, Collections.singletonList(
-            new RawEntry("C\tpkg/Ok", "a", "", SymbolTable.KIND_CLASS))));
+        SymbolTable valid = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.singletonList(
+            new MvEntry("C\tpkg/Ok", "a", "", SymbolTable.KIND_CLASS))));
         StringBuilder longPrefix = new StringBuilder(600);
         for (int i = 0; i < 600; i++) {
             longPrefix.append('p');
@@ -1229,13 +1213,13 @@ public final class SymbolTableTest {
         String longCls = longPkg.toString();
         String longDesc = "(L" + longCls + ";L" + longCls + ";)V";
 
-        List<RawEntry> entries = new ArrayList<RawEntry>();
-        entries.add(new RawEntry("C\tpkg/Caff\u00e9", "obf2", "", SymbolTable.KIND_CLASS));
-        entries.add(new RawEntry("C\tpkg/\u4e2d\u6587", "obf3", "", SymbolTable.KIND_CLASS));
-        entries.add(new RawEntry("C\tpkg/\uD83D\uDE00", "obf4", "", SymbolTable.KIND_CLASS));
-        entries.add(new RawEntry("C\t" + longCls, "obfLong", "", SymbolTable.KIND_CLASS));
-        entries.add(new RawEntry("M\t" + longCls + "\tm\t" + longDesc, "om", "()V", SymbolTable.KIND_METHOD));
-        SymbolTable st = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+        List<MvEntry> entries = new ArrayList<MvEntry>();
+        entries.add(new MvEntry("C\tpkg/Caff\u00e9", "obf2", "", SymbolTable.KIND_CLASS));
+        entries.add(new MvEntry("C\tpkg/\u4e2d\u6587", "obf3", "", SymbolTable.KIND_CLASS));
+        entries.add(new MvEntry("C\tpkg/\uD83D\uDE00", "obf4", "", SymbolTable.KIND_CLASS));
+        entries.add(new MvEntry("C\t" + longCls, "obfLong", "", SymbolTable.KIND_CLASS));
+        entries.add(new MvEntry("M\t" + longCls + "\tm\t" + longDesc, "om", "()V", SymbolTable.KIND_METHOD));
+        SymbolTable st = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, entries));
 
         checkEq("obf2", st.findClass("pkg/Caff\u00e9"), "2-byte UTF-8 lookup");
         checkEq("obf3", st.findClass("pkg/\u4e2d\u6587"), "3-byte UTF-8 lookup");
@@ -1365,79 +1349,6 @@ public final class SymbolTableTest {
         System.out.println("[SymbolTableTest] verified real Blood MVMAPs: 1.7.10=" + raw17.length + "B (" + t17.entryCount()
             + " entries), 1.21.1=" + raw121.length + "B (" + t121.entryCount()
             + " entries), 26.1.2=" + raw26.length + "B (" + t26.entryCount() + " entries)");
-    }
-
-    private static byte[] buildMvmap(int mcCode, List<RawEntry> input) throws IOException {
-        List<RawEntry> list = new ArrayList<RawEntry>(input);
-        list.sort(new Comparator<RawEntry>() {
-            @Override
-            public int compare(RawEntry a, RawEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n];
-        int[] kl = new int[n];
-        int[] no = new int[n];
-        int[] nl = new int[n];
-        int[] doff = new int[n];
-        int[] dl = new int[n];
-        int cc = 0;
-        int fc = 0;
-        int mc = 0;
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size();
-            kl[i] = kb.length;
-            pool.write(kb);
-            no[i] = pool.size();
-            nl[i] = nb.length;
-            pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size();
-                dl[i] = db.length;
-                pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) {
-                cc++;
-            } else if (kind == SymbolTable.KIND_FIELD) {
-                fc++;
-            } else {
-                mc++;
-            }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = {'M', 'V', 'M', 'A', 'P', 0, 0, 1};
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        reseal(out);
-        return out;
     }
 
     private static void reseal(byte[] img) {

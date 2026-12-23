@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.bridge.MarrowBridge;
 import com.marrow.hostcore.ClassFilePatcherV2.MethodHook;
 import com.marrow.hostcore.MinecraftAdapter17.Lwjgl2Backend;
@@ -231,13 +232,13 @@ public final class MinecraftAdapter17Test {
         check(serverPlan.targetsClass(Mc17PatchPlan.MC_MINECRAFT_SERVER), "dedicated server targets MinecraftServer");
 
         // Reject non-1.7.10 SymbolTable.
-        final SymbolTable wrong = buildMvmap(HostAbi.MC_1_21_1, Collections.<RawEntry>emptyList());
+        final SymbolTable wrong = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, Collections.<MvEntry>emptyList()));
         expectThrows(IllegalArgumentException.class, "reject MC_1_21_1", new ThrowingRunnable() {
             @Override public void run() { Mc17PatchPlan.resolve(wrong, false, false); }
         });
 
         // Optional hooks activate when supplied via an overlay MVMAP.
-        List<RawEntry> optEntries = new ArrayList<RawEntry>();
+        List<MvEntry> optEntries = new ArrayList<MvEntry>();
         addClass(optEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL));
         addClass(optEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, real17.findClass(Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER));
         addClass(optEntries, Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER, real17.findClass(Mc17PatchPlan.MC_NET_HANDLER_PLAY_SERVER));
@@ -249,7 +250,7 @@ public final class MinecraftAdapter17Test {
         addMethod(optEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, "populate",
             "(Lnet/minecraft/world/chunk/IChunkProvider;II)V", "a", "(Lapu;II)V");
         addMethod(optEntries, Mc17PatchPlan.MC_GUI_SCREEN, "handleKeyboardInput", "()V", "l", "()V");
-        SymbolTable optTable = buildMvmap(HostAbi.MC_1_7_10, optEntries);
+        SymbolTable optTable = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, optEntries));
         Mc17PatchPlan optPlan = Mc17PatchPlan.resolve(optTable, false, false, new HostDiagRing());
         checkEq(6, optPlan.totalResolvedHooks(), "6 optional overlay hooks resolved (incl. sortAndRender gbuffer head/tail)");
         checkEq(8, optPlan.optionalUnresolved().size(), "8 optional hooks still unresolved (packet + renderSky/renderClouds gbuffer + cloud veto + drawHoveringText tooltip head/tail)");
@@ -412,7 +413,7 @@ public final class MinecraftAdapter17Test {
             }
 
             // Optional overlay classes verified against real 1.7.10 JAR (RenderGlobal, ChunkProviderServer, GuiScreen).
-            List<RawEntry> ovEntries = new ArrayList<RawEntry>();
+            List<MvEntry> ovEntries = new ArrayList<MvEntry>();
             addClass(ovEntries, Mc17PatchPlan.MC_RENDER_GLOBAL, real17.findClass(Mc17PatchPlan.MC_RENDER_GLOBAL));
             addClass(ovEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, real17.findClass(Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER));
             addClass(ovEntries, Mc17PatchPlan.MC_GUI_SCREEN, real17.findClass(Mc17PatchPlan.MC_GUI_SCREEN));
@@ -423,7 +424,7 @@ public final class MinecraftAdapter17Test {
             addMethod(ovEntries, Mc17PatchPlan.MC_CHUNK_PROVIDER_SERVER, "populate",
                 "(Lnet/minecraft/world/chunk/IChunkProvider;II)V", "a", "(Lapu;II)V");
             addMethod(ovEntries, Mc17PatchPlan.MC_GUI_SCREEN, "handleKeyboardInput", "()V", "l", "()V");
-            Mc17PatchPlan ovPlan = Mc17PatchPlan.resolve(buildMvmap(HostAbi.MC_1_7_10, ovEntries), false, false);
+            Mc17PatchPlan ovPlan = Mc17PatchPlan.resolve(SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, ovEntries)), false, false);
             for (String ovCls : ovPlan.targetRuntimeClasses()) {
                 byte[] orig = readJarEntry(jf, ovCls + ".class");
                 byte[] patched = ovPlan.patchClass(ovCls, orig);
@@ -1338,7 +1339,7 @@ public final class MinecraftAdapter17Test {
         String cSr = iname(FakeShapedRecipe.class);
         String cSlr = iname(FakeShapelessRecipe.class);
 
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         addClass(e, "net/minecraft/client/Minecraft", cMc);
         addClass(e, "net/minecraft/client/renderer/EntityRenderer", cEr);
         addClass(e, "net/minecraft/client/renderer/texture/TextureMap", cTex);
@@ -1462,7 +1463,7 @@ public final class MinecraftAdapter17Test {
         addMethod(e, "net/minecraft/item/crafting/CraftingManager", "getRecipeList", "()Ljava/util/List;", "b", "()Ljava/util/List;");
         addMethod(e, "net/minecraft/item/crafting/FurnaceRecipes", "smelting", "()Lnet/minecraft/item/crafting/FurnaceRecipes;", "a", "()L" + cFr + ";");
         addMethod(e, "net/minecraft/item/crafting/FurnaceRecipes", "addSmelting", "(Lnet/minecraft/item/ItemStack;Lnet/minecraft/item/ItemStack;F)V", "a", "(L" + cStk + ";L" + cStk + ";F)V");
-        return encodeMvmap(HostAbi.MC_1_7_10, e);
+        return SyntheticMvmap.encode(HostAbi.MC_1_7_10, e);
     }
 
     private static SymbolTable buildFake17Symbols() {
@@ -1551,85 +1552,14 @@ public final class MinecraftAdapter17Test {
 
     private static long ironOreOr(long v) { return v; }
 
-    // -----------------------------------------------------------------------
-    // MVMAP v1 binary encoder helper (matching SymbolTableTest)
-    // -----------------------------------------------------------------------
-
-    private static final class RawEntry {
-        final long hash;
-        final String key, obfName, obfDesc;
-        final int flags;
-        RawEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key; this.obfName = obfName; this.obfDesc = obfDesc; this.flags = flags;
-        }
+    private static void addClass(List<MvEntry> e, String moj, String obf) {
+        e.add(new MvEntry("C\t" + moj, obf, "", SymbolTable.KIND_CLASS));
     }
-
-    private static void addClass(List<RawEntry> e, String moj, String obf) {
-        e.add(new RawEntry("C\t" + moj, obf, "", SymbolTable.KIND_CLASS));
+    private static void addField(List<MvEntry> e, String own, String moj, String obf, String desc) {
+        e.add(new MvEntry("F\t" + own + "\t" + moj, obf, desc, SymbolTable.KIND_FIELD));
     }
-    private static void addField(List<RawEntry> e, String own, String moj, String obf, String desc) {
-        e.add(new RawEntry("F\t" + own + "\t" + moj, obf, desc, SymbolTable.KIND_FIELD));
-    }
-    private static void addMethod(List<RawEntry> e, String own, String moj, String mojDesc, String obf, String obfDesc) {
-        e.add(new RawEntry("M\t" + own + "\t" + moj + "\t" + mojDesc, obf, obfDesc, SymbolTable.KIND_METHOD));
-    }
-
-    private static SymbolTable buildMvmap(int mcCode, List<RawEntry> entries) {
-        return SymbolTable.parse(encodeMvmap(mcCode, entries));
-    }
-
-    private static byte[] encodeMvmap(int mcCode, List<RawEntry> raw) {
-        List<RawEntry> sorted = new ArrayList<RawEntry>(raw);
-        Collections.sort(sorted, new Comparator<RawEntry>() {
-            @Override
-            public int compare(RawEntry a, RawEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream(2048);
-        Map<String, Integer> poolOff = new HashMap<String, Integer>();
-        int cc = 0, fc = 0, mc = 0;
-        int[][] meta = new int[sorted.size()][6];
-        for (int i = 0; i < sorted.size(); i++) {
-            RawEntry r = sorted.get(i);
-            int kind = r.flags & SymbolTable.KIND_MASK;
-            if (kind == 0) { cc++; } else if (kind == 1) { fc++; } else { mc++; }
-            byte[] kb = r.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = r.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = r.obfDesc.getBytes(StandardCharsets.UTF_8);
-            meta[i][0] = internPool(pool, poolOff, r.key, kb); meta[i][1] = kb.length;
-            meta[i][2] = internPool(pool, poolOff, r.obfName, nb); meta[i][3] = nb.length;
-            meta[i][4] = db.length == 0 ? 0 : internPool(pool, poolOff, r.obfDesc, db); meta[i][5] = db.length;
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = 32 + sorted.size() * 36 + poolBytes.length;
-        byte[] out = new byte[bodyLen + 32];
-        ByteBuffer bb = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN);
-        out[0] = 'M'; out[1] = 'V'; out[2] = 'M'; out[3] = 'A'; out[4] = 'P'; out[7] = 1;
-        bb.putInt(8, mcCode); bb.putInt(12, cc); bb.putInt(16, fc); bb.putInt(20, mc); bb.putInt(24, poolBytes.length);
-        for (int i = 0; i < sorted.size(); i++) {
-            RawEntry r = sorted.get(i);
-            int o = 32 + i * 36;
-            bb.putLong(o, r.hash);
-            bb.putInt(o + 8, meta[i][0]); bb.putInt(o + 12, meta[i][1]);
-            bb.putInt(o + 16, meta[i][2]); bb.putInt(o + 20, meta[i][3]);
-            bb.putInt(o + 24, meta[i][4]); bb.putInt(o + 28, meta[i][5]);
-            bb.putInt(o + 32, r.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, 32 + sorted.size() * 36, poolBytes.length);
-        System.arraycopy(Blake3.hash(out, 0, bodyLen), 0, out, bodyLen, 32);
-        return out;
-    }
-
-    private static int internPool(ByteArrayOutputStream pool, Map<String, Integer> map, String s, byte[] bytes) {
-        Integer cur = map.get(s);
-        if (cur != null) { return cur.intValue(); }
-        int off = pool.size();
-        pool.write(bytes, 0, bytes.length);
-        map.put(s, Integer.valueOf(off));
-        return off;
+    private static void addMethod(List<MvEntry> e, String own, String moj, String mojDesc, String obf, String obfDesc) {
+        e.add(new MvEntry("M\t" + own + "\t" + moj + "\t" + mojDesc, obf, obfDesc, SymbolTable.KIND_METHOD));
     }
 
     // -----------------------------------------------------------------------
@@ -2363,61 +2293,6 @@ public final class MinecraftAdapter17Test {
         public byte[] func_149558_e() { return data; }
     }
 
-    private static byte[] buildV13Mvmap17(String[][] cls, String[][] flds, String[][] mtds) throws IOException {
-        List<Object[]> recs = new ArrayList<Object[]>();
-        for (String[] c : cls) {
-            byte[] k = ("C\t" + c[0]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Object[] { Long.valueOf(Xxh64.hash(k, 0L)), k, c[1].getBytes(StandardCharsets.UTF_8), new byte[0], Integer.valueOf(SymbolTable.KIND_CLASS) });
-        }
-        for (String[] f : flds) {
-            byte[] k = ("F\t" + f[0] + "\t" + f[1]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Object[] { Long.valueOf(Xxh64.hash(k, 0L)), k, f[2].getBytes(StandardCharsets.UTF_8), f[3].getBytes(StandardCharsets.UTF_8), Integer.valueOf(SymbolTable.KIND_FIELD) });
-        }
-        for (String[] m : mtds) {
-            byte[] k = ("M\t" + m[0] + "\t" + m[1] + "\t" + m[2]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Object[] { Long.valueOf(Xxh64.hash(k, 0L)), k, m[3].getBytes(StandardCharsets.UTF_8), m[4].getBytes(StandardCharsets.UTF_8), Integer.valueOf(SymbolTable.KIND_METHOD) });
-        }
-        Collections.sort(recs, new Comparator<Object[]>() {
-            @Override public int compare(Object[] a, Object[] b) {
-                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = recs.size();
-        int[] ko = new int[n], no = new int[n], dof = new int[n];
-        for (int i = 0; i < n; i++) {
-            byte[] kb = (byte[]) recs.get(i)[1];
-            byte[] nb = (byte[]) recs.get(i)[2];
-            byte[] db = (byte[]) recs.get(i)[3];
-            ko[i] = pool.size(); pool.write(kb);
-            no[i] = pool.size(); pool.write(nb);
-            dof[i] = db.length == 0 ? 0 : pool.size(); pool.write(db);
-        }
-        byte[] pb = pool.toByteArray();
-        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
-        byte[] out = new byte[body + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, HostAbi.MC_1_7_10);
-        Xxh64.putLe32(out, 12, cls.length);
-        Xxh64.putLe32(out, 16, flds.length);
-        Xxh64.putLe32(out, 20, mtds.length);
-        Xxh64.putLe32(out, 24, pb.length);
-        for (int i = 0; i < n; i++) {
-            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            HostCoreRuntime.putLe64(out, o, ((Long) recs.get(i)[0]).longValue());
-            Xxh64.putLe32(out, o + 8, ko[i]);
-            Xxh64.putLe32(out, o + 12, ((byte[]) recs.get(i)[1]).length);
-            Xxh64.putLe32(out, o + 16, no[i]);
-            Xxh64.putLe32(out, o + 20, ((byte[]) recs.get(i)[2]).length);
-            Xxh64.putLe32(out, o + 24, dof[i]);
-            Xxh64.putLe32(out, o + 28, ((byte[]) recs.get(i)[3]).length);
-            Xxh64.putLe32(out, o + 32, ((Integer) recs.get(i)[4]).intValue());
-        }
-        System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
-        System.arraycopy(Blake3.hash(out, 0, body), 0, out, body, SymbolTable.CHECKSUM_BYTES);
-        return out;
-    }
-
     private static void testV13JeiTransferUtilityAndVesselUnload(Path tmp) throws Exception {
         VesselSuite suite = VesselSuite.getInstance();
         suite.resetForTest();
@@ -2429,7 +2304,7 @@ public final class MinecraftAdapter17Test {
         String cInv = V13Inv17.class.getName().replace('.', '/');
         String cPl = V13Player17.class.getName().replace('.', '/');
         String cPkt = V13C17Pkt.class.getName().replace('.', '/');
-        byte[] mvmap = buildV13Mvmap17(
+        byte[] mvmap = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/item/Item", cIt },
                 { "net/minecraft/item/ItemStack", cStk },
@@ -2636,7 +2511,7 @@ public final class MinecraftAdapter17Test {
         rtc.shutdown();
 
         // 2. F1 synthetic key tap, hud.hidden retry on -1, and composite-only syncShaderEnvironment.
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         String mcCls = V15Mc17.class.getName().replace('.', '/');
         String optCls = V15Opt17.class.getName().replace('.', '/');
         String plCls = V15Player17.class.getName().replace('.', '/');
@@ -2668,7 +2543,7 @@ public final class MinecraftAdapter17Test {
         };
         b.hooksMask = HostAbi.HOOK_FRAME_BEGIN;
         HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v15-g-f1"), HostAbi.MC_1_7_10, true, false, false);
-        rt.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, entries));
+        rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_7_10, entries));
         rt.init(0L);
         MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
         ad.setLwjgl2Backend(new FakeLwjgl2());
@@ -2759,7 +2634,7 @@ public final class MinecraftAdapter17Test {
         String cIt = V13Item17.class.getName().replace('.', '/');
         String cStk = V13Stack17.class.getName().replace('.', '/');
         String cSrv = V20Server17.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/entity/Entity", cPl },
                 { "net/minecraft/entity/player/EntityPlayerMP", cPl },
@@ -2925,7 +2800,7 @@ public final class MinecraftAdapter17Test {
 
         // Dedicated server with unmapped S3F handles logs MC17_NET_S2C_UNBOUND and returns false.
         HostCoreRuntime rtUn = new HostCoreRuntime(new MockBackend(), tmp.resolve("v20-17-un"), HostAbi.MC_1_7_10, true, false, true);
-        byte[] mvMin = buildV13Mvmap17(
+        byte[] mvMin = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] { { "net/minecraft/entity/Entity", cPl } },
             new String[0][],
             new String[][] { { "net/minecraft/entity/Entity", "getEntityId", "()I", "getEntityId", "()I" } }
@@ -3010,7 +2885,7 @@ public final class MinecraftAdapter17Test {
         String cTe = V29Tile17.class.getName().replace('.', '/');
         String cPot = V29Potion17.class.getName().replace('.', '/');
         String cCh = V29Chunk17.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/client/Minecraft", cMc },
                 { "net/minecraft/world/World", cW },
@@ -3134,7 +3009,7 @@ public final class MinecraftAdapter17Test {
         }
 
         // Missing optional gamma handle: boot succeeds and lightmap provider fails open.
-        byte[] mvMin = buildV13Mvmap17(
+        byte[] mvMin = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] { { "net/minecraft/client/Minecraft", cMc } },
             new String[0][],
             new String[0][]
@@ -3252,7 +3127,7 @@ public final class MinecraftAdapter17Test {
         MockBackend bEmpty = new MockBackend();
         HostCoreRuntime rtEmpty = new HostCoreRuntime(bEmpty, tmpRoot.resolve("v46-17-empty"), HostAbi.MC_1_7_10, true, false, false);
         try {
-            rtEmpty.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, Collections.<RawEntry>emptyList()));
+            rtEmpty.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_7_10, Collections.<MvEntry>emptyList()));
             MinecraftAdapter17 adEmpty = new MinecraftAdapter17(rtEmpty);
             rtEmpty.setServerCommandListener(adEmpty);
             byte[] payload = encodeEffectSync17(42, 1, 0, 3, 200);
@@ -3277,7 +3152,7 @@ public final class MinecraftAdapter17Test {
         String cPe = V46PotionEffect17.class.getName().replace('.', '/');
         String cWld = V46World17.class.getName().replace('.', '/');
         String cSrv = V46Server17.class.getName().replace('.', '/');
-        List<RawEntry> es = new ArrayList<RawEntry>();
+        List<MvEntry> es = new ArrayList<MvEntry>();
         addClass(es, "net/minecraft/entity/Entity", cEnt);
         addClass(es, "net/minecraft/entity/EntityLivingBase", cLiv);
         addClass(es, "net/minecraft/potion/Potion", cPot);
@@ -3312,7 +3187,7 @@ public final class MinecraftAdapter17Test {
         };
         HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v46-17-bound"), HostAbi.MC_1_7_10, true, false, false);
         try {
-            rt.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, es));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_7_10, es));
             rt.init(0L);
             MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
             V46World17 world = new V46World17();
@@ -3473,7 +3348,7 @@ public final class MinecraftAdapter17Test {
             String cWld = V60World17.class.getName().replace('.', '/');
             String cSrv = V60Srv17.class.getName().replace('.', '/');
             String cBlk = Object.class.getName().replace('.', '/');
-            List<RawEntry> es = new ArrayList<RawEntry>();
+            List<MvEntry> es = new ArrayList<MvEntry>();
             addClass(es, "net/minecraft/client/Minecraft", cMc);
             addClass(es, "net/minecraft/client/renderer/EntityRenderer", cEr);
             addClass(es, "net/minecraft/util/Vec3", cV3);
@@ -3512,7 +3387,7 @@ public final class MinecraftAdapter17Test {
                 buildMcntEffects17(new String[] { "legacy:ember_aura" }, new long[] { 77L }));
             HostCoreRuntime rt = new HostCoreRuntime(b, tmpRoot.resolve("v60-17"), HostAbi.MC_1_7_10, true, false, false);
             try {
-                rt.loadMappings(encodeMvmap(HostAbi.MC_1_7_10, es));
+                rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_7_10, es));
                 rt.init(0L);
                 MinecraftAdapter17 ad = new MinecraftAdapter17(rt);
                 V60Mc17 mc = new V60Mc17();
@@ -3657,7 +3532,7 @@ public final class MinecraftAdapter17Test {
         String cP = V79Potion17.class.getName().replace('.', '/');
         String cPe = V79PotionEffect17.class.getName().replace('.', '/');
         String cSrv = V79Server17.class.getName().replace('.', '/');
-        List<RawEntry> es = new ArrayList<RawEntry>();
+        List<MvEntry> es = new ArrayList<MvEntry>();
         addClass(es, "net/minecraft/world/World", cW);
         addClass(es, "net/minecraft/entity/Entity", cE);
         addClass(es, "net/minecraft/entity/EntityLivingBase", cE);
@@ -3697,7 +3572,7 @@ public final class MinecraftAdapter17Test {
         addField(es, "net/minecraft/potion/Potion", "potionTypes", "potionTypes", "[L" + cP + ";");
         addField(es, "net/minecraft/potion/Potion", "id", "id", "I");
         addField(es, "net/minecraft/server/MinecraftServer", "worldServers", "worldServers", "[L" + cW + ";");
-        byte[] mv = encodeMvmap(HostAbi.MC_1_7_10, es);
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10, es);
 
         MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
         MarrowBridge.Hooks17 prevHooks17 = MarrowBridge.hooks17;
@@ -3924,7 +3799,7 @@ public final class MinecraftAdapter17Test {
         String cW = V79World17.class.getName().replace('.', '/');
         String cBlk = V95Block17.class.getName().replace('.', '/');
         String cIcon = V95Icon17.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/client/Minecraft", cMc },
                 { "net/minecraft/world/World", cW },
@@ -4097,7 +3972,7 @@ public final class MinecraftAdapter17Test {
         String cSrv = iname(WireSrv17.class);
         String cW = iname(WireWorld17.class);
         String cE = iname(WireEnt17.class);
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/client/Minecraft", cMc },
                 { "net/minecraft/client/settings/GameSettings", cGs },
@@ -4251,7 +4126,7 @@ public final class MinecraftAdapter17Test {
 
     private static void testVanillaAtlasIconBinding17(Path tmpRoot) throws Exception {
         String cBlk = iname(TexBindBlock17.class);
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/block/Block", cBlk },
             },
@@ -4332,7 +4207,7 @@ public final class MinecraftAdapter17Test {
 
     private static void testSameSaveServerReplacementClearsInternsAndTracked17(Path tmpRoot) throws Exception {
         String cSrv = V20Server17.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/server/MinecraftServer", cSrv },
             },
@@ -4443,7 +4318,7 @@ public final class MinecraftAdapter17Test {
         String cWorld = FakeWorld17.class.getName().replace('.', '/');
         String cPlayer = FakePlayer17.class.getName().replace('.', '/');
         String cIiwm = FakeIiwm17.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { "net/minecraft/world/World", cWorld },
                 { "net/minecraft/entity/Entity", cPlayer },
@@ -4550,7 +4425,7 @@ public final class MinecraftAdapter17Test {
     private static void testScreenClosePausePortStoreAndEscape17(Path tmpRoot) throws Exception {
         String cMc = GuardMc17.class.getName().replace('.', '/');
         String cScr = PauseScreen17.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap17(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] {
                 { Mc17PatchPlan.MC_MINECRAFT, cMc },
                 { Mc17PatchPlan.MC_GUI_SCREEN, cScr },
@@ -4726,7 +4601,7 @@ public final class MinecraftAdapter17Test {
             bUn, tmpRoot.resolve("guard-17-un"), HostAbi.MC_1_7_10, true, false, false);
         MinecraftAdapter17 adUn = null;
         try {
-            rtUn.loadMappings(buildV13Mvmap17(
+            rtUn.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_7_10,
                 new String[][] { { Mc17PatchPlan.MC_MINECRAFT, cMc } },
                 new String[][] { { Mc17PatchPlan.MC_MINECRAFT, "currentScreen", "currentScreen", "Ljava/lang/Object;" } },
                 new String[0][]));
@@ -4747,7 +4622,7 @@ public final class MinecraftAdapter17Test {
 
         // 7. portStore cleared on server replacement and on cross-world handleWorldLoad before onWorldLoad.
         String cSrv = V20Server17.class.getName().replace('.', '/');
-        byte[] mvSrv = buildV13Mvmap17(
+        byte[] mvSrv = SyntheticMvmap.encode(HostAbi.MC_1_7_10,
             new String[][] { { "net/minecraft/server/MinecraftServer", cSrv } },
             new String[][] { { "net/minecraft/server/MinecraftServer", "anvilFile", "anvilFile", "Ljava/io/File;" } },
             new String[0][]);

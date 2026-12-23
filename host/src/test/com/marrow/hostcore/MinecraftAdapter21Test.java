@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.bridge.MarrowBridge;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -23,7 +24,6 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -176,7 +176,7 @@ public final class MinecraftAdapter21Test {
     // -------------------------------------------------------------------------
 
     private static void testEmptyMvmapFailsClosed() throws IOException {
-        byte[] empty = buildMvmap(SymbolTable.MC_1_21_1, Collections.<RawEntry>emptyList());
+        byte[] empty = SyntheticMvmap.encode(SymbolTable.MC_1_21_1, Collections.<MvEntry>emptyList());
         SymbolTable st = SymbolTable.parse(empty);
         HostDiagRing diag = new HostDiagRing();
         Mc21PatchPlan plan = Mc21PatchPlan.resolve(st, true, false, diag);
@@ -645,7 +645,7 @@ public final class MinecraftAdapter21Test {
         ClassLoader cl = MinecraftAdapter21Test.class.getClassLoader();
         try {
             // 1. 1.21.1 shadow pass wiring via MarrowBridge.onTerrainDraw + 0 leaked GL handles.
-            List<RawEntry> e21 = new ArrayList<RawEntry>();
+            List<MvEntry> e21 = new ArrayList<MvEntry>();
             e21.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V9Mc21.class)));
             e21.add(rawMethod(Mc21PatchPlan.MOJANG_MINECRAFT, "getConnection",
                 "()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
@@ -670,7 +670,7 @@ public final class MinecraftAdapter21Test {
             MockBackend b21 = new MockBackend();
             b21.hooksMask = 0L;
             HostCoreRuntime rt21 = new HostCoreRuntime(b21, tmp.resolve("rt21"), HostAbi.MC_1_21_1, true, false, false);
-            rt21.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e21));
+            rt21.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e21));
             rt21.init(0L);
             V9ShadowGl gl21 = new V9ShadowGl();
             rt21.setGbufferGlCallbacksForTest(gl21);
@@ -737,7 +737,7 @@ public final class MinecraftAdapter21Test {
                 // Re-verify CreativeTabBridge.markConnectionSynced() advances on new connection.
                 MockBackend bConn = new MockBackend();
                 HostCoreRuntime rtConn = new HostCoreRuntime(bConn, tmp.resolve("rt21c"), HostAbi.MC_1_21_1, true, false, false);
-                rtConn.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e21));
+                rtConn.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e21));
                 rtConn.init(0L);
                 MinecraftAdapter21 adConn = new MinecraftAdapter21(rtConn);
                 try {
@@ -759,7 +759,7 @@ public final class MinecraftAdapter21Test {
             }
 
             // 2. 1.7.10 shadow pass wiring via MarrowBridge.onWorldPre + 0 leaked GL handles.
-            List<RawEntry> e17 = new ArrayList<RawEntry>();
+            List<MvEntry> e17 = new ArrayList<MvEntry>();
             e17.add(rawClass("net/minecraft/client/Minecraft", iname(V9Mc17.class)));
             e17.add(rawField("net/minecraft/client/Minecraft", "renderGlobal", "rg", ldesc(V9Rg17.class)));
             e17.add(rawClass(ShaderShadowPassDriver.ChunkDrawFactory.MC17_RENDER_GLOBAL, iname(V9Rg17.class)));
@@ -771,7 +771,7 @@ public final class MinecraftAdapter21Test {
             MockBackend b17 = new MockBackend();
             b17.hooksMask = 0L;
             HostCoreRuntime rt17 = new HostCoreRuntime(b17, tmp.resolve("rt17"), HostAbi.MC_1_7_10, true, false, false);
-            rt17.loadMappings(buildMvmap(HostAbi.MC_1_7_10, e17));
+            rt17.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_7_10, e17));
             rt17.init(0L);
             V9ShadowGl gl17 = new V9ShadowGl();
             rt17.setGbufferGlCallbacksForTest(gl17);
@@ -1024,7 +1024,7 @@ public final class MinecraftAdapter21Test {
     }
 
     private static byte[] buildW8Reg21Mvmap() throws IOException {
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         e.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(W8Reg21.class)));
         e.add(rawClass("net/minecraft/core/Registry", iname(W8Reg21.class)));
         e.add(rawClass("net/minecraft/resources/ResourceLocation", iname(W8Rl21.class)));
@@ -1047,7 +1047,7 @@ public final class MinecraftAdapter21Test {
         e.add(rawMethod("net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of",
             "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()" + ldesc(W8Bp21.class)));
         e.add(rawMethod("net/minecraft/world/item/Item$Properties", "<init>", "()V", "<init>", "()V"));
-        return buildMvmap(HostAbi.MC_1_21_1, e);
+        return SyntheticMvmap.encode(HostAbi.MC_1_21_1, e);
     }
 
     public static final class W8Rl21 {
@@ -1106,7 +1106,7 @@ public final class MinecraftAdapter21Test {
     }
 
     private static byte[] buildW8Mc17Mvmap() throws IOException {
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         e.add(rawClass("net/minecraft/block/Block", iname(W8Block17.class)));
         e.add(rawClass("net/minecraft/block/material/Material", iname(W8Mat17.class)));
         e.add(rawClass("net/minecraft/item/Item", iname(W8Item17.class)));
@@ -1165,7 +1165,7 @@ public final class MinecraftAdapter21Test {
         e.add(rawMethod("net/minecraft/inventory/IInventory", "markDirty", "()V", "e", "()V"));
         e.add(rawMethod("net/minecraft/inventory/IInventory", "isItemValidForSlot",
             "(ILnet/minecraft/item/ItemStack;)Z", "b", "(I" + ldesc(W8Stack17.class) + ")Z"));
-        return buildMvmap(HostAbi.MC_1_7_10, e);
+        return SyntheticMvmap.encode(HostAbi.MC_1_7_10, e);
     }
 
     public static final class W8IdMap17 {
@@ -1352,7 +1352,7 @@ public final class MinecraftAdapter21Test {
         VesselPatchHooks.resetForTest();
         VesselConfigBridge.applyConfig("vessel.profile", "off");
         try {
-            List<RawEntry> e = new ArrayList<RawEntry>();
+            List<MvEntry> e = new ArrayList<MvEntry>();
             e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V11Mc21.class)));
             e.add(rawClass("net/minecraft/client/Options", iname(V11Opt21.class)));
             e.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW, iname(V11Win21.class)));
@@ -1414,7 +1414,7 @@ public final class MinecraftAdapter21Test {
             MockBackend b = new MockBackend();
             b.hooksMask = 0L;
             HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("g21"), HostAbi.MC_1_21_1, true, false, false);
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e));
             rt.init(0L);
             MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
             ad.install();
@@ -1972,10 +1972,10 @@ public final class MinecraftAdapter21Test {
     private static void testPackRepositoryWrapExecution() throws Exception {
         String elem = FakeRepoSource21.class.getName().replace('.', '/');
         String repoName = "com/marrow/hostcore/SynthPackRepo21";
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         entries.add(rawClass(Mc21PatchPlan.MOJANG_PACK_REPOSITORY, repoName));
         entries.add(rawClass(Mc21PatchPlan.MOJANG_REPOSITORY_SOURCE, elem));
-        SymbolTable st = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, entries));
+        SymbolTable st = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, entries));
         Mc21PatchPlan plan = Mc21PatchPlan.resolve(st, false, false, new HostDiagRing());
         check(plan.targetsClass(repoName), "1.21.1 plan targets PackRepository");
         byte[] raw = buildSyntheticPackRepositoryClass(repoName, elem);
@@ -2025,8 +2025,8 @@ public final class MinecraftAdapter21Test {
         }
     }
 
-    private static List<RawEntry> buildOverlayEntries() {
-        List<RawEntry> out = new ArrayList<RawEntry>();
+    private static List<MvEntry> buildOverlayEntries() {
+        List<MvEntry> out = new ArrayList<MvEntry>();
         out.add(rawClass(Mc21PatchPlan.MOJANG_MODEL_MANAGER, "gst"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_MODEL_MANAGER_RELOAD_STATE, "gst$a"));
         out.add(rawClass(Mc21PatchPlan.MOJANG_PREPARATION_BARRIER, "aty$a"));
@@ -2570,42 +2570,26 @@ public final class MinecraftAdapter21Test {
     // MVMAP v1 binary helpers (matching SymbolTableTest & mvmap.blood)
     // -------------------------------------------------------------------------
 
-    private static final class RawEntry {
-        final long hash;
-        final String key;
-        final String obfName;
-        final String obfDesc;
-        final int flags;
-
-        RawEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.obfName = obfName;
-            this.obfDesc = obfDesc == null ? "" : obfDesc;
-            this.flags = flags;
-        }
+    private static MvEntry rawClass(String mojang, String obf) {
+        return new MvEntry("C\t" + mojang, obf, "", SymbolTable.KIND_CLASS);
     }
 
-    private static RawEntry rawClass(String mojang, String obf) {
-        return new RawEntry("C\t" + mojang, obf, "", SymbolTable.KIND_CLASS);
+    private static MvEntry rawField(String owner, String name, String obfName, String obfDesc) {
+        return new MvEntry("F\t" + owner + "\t" + name, obfName, obfDesc, SymbolTable.KIND_FIELD);
     }
 
-    private static RawEntry rawField(String owner, String name, String obfName, String obfDesc) {
-        return new RawEntry("F\t" + owner + "\t" + name, obfName, obfDesc, SymbolTable.KIND_FIELD);
+    private static MvEntry rawMethod(String owner, String name, String mojangDesc, String obfName, String obfDesc) {
+        return new MvEntry("M\t" + owner + "\t" + name + "\t" + mojangDesc, obfName, obfDesc, SymbolTable.KIND_METHOD);
     }
 
-    private static RawEntry rawMethod(String owner, String name, String mojangDesc, String obfName, String obfDesc) {
-        return new RawEntry("M\t" + owner + "\t" + name + "\t" + mojangDesc, obfName, obfDesc, SymbolTable.KIND_METHOD);
-    }
-
-    private static byte[] overlayMissingEntries(byte[] baseImg, List<RawEntry> extras) throws IOException {
+    private static byte[] overlayMissingEntries(byte[] baseImg, List<MvEntry> extras) throws IOException {
         int mcCode = Xxh64.le32(baseImg, 8);
         int cc = Xxh64.le32(baseImg, 12);
         int fc = Xxh64.le32(baseImg, 16);
         int mc = Xxh64.le32(baseImg, 20);
         int total = cc + fc + mc;
         int poolStart = SymbolTable.HEADER_BYTES + total * SymbolTable.ENTRY_BYTES;
-        Map<String, RawEntry> merged = new LinkedHashMap<String, RawEntry>(total + extras.size());
+        Map<String, MvEntry> merged = new LinkedHashMap<String, MvEntry>(total + extras.size());
         for (int i = 0; i < total; i++) {
             int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
             int ko = Xxh64.le32(baseImg, off + 8);
@@ -2618,88 +2602,14 @@ public final class MinecraftAdapter21Test {
             String key = new String(baseImg, poolStart + ko, kl, StandardCharsets.UTF_8);
             String name = new String(baseImg, poolStart + no, nl, StandardCharsets.UTF_8);
             String desc = dl > 0 ? new String(baseImg, poolStart + doff, dl, StandardCharsets.UTF_8) : "";
-            merged.put(key, new RawEntry(key, name, desc, flags));
+            merged.put(key, new MvEntry(key, name, desc, flags));
         }
-        for (RawEntry e : extras) {
+        for (MvEntry e : extras) {
             if (!merged.containsKey(e.key)) {
                 merged.put(e.key, e);
             }
         }
-        return buildMvmap(mcCode, new ArrayList<RawEntry>(merged.values()));
-    }
-
-    private static byte[] buildMvmap(int mcCode, List<RawEntry> input) throws IOException {
-        List<RawEntry> list = new ArrayList<RawEntry>(input);
-        Collections.sort(list, new Comparator<RawEntry>() {
-            @Override
-            public int compare(RawEntry a, RawEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n];
-        int[] kl = new int[n];
-        int[] no = new int[n];
-        int[] nl = new int[n];
-        int[] doff = new int[n];
-        int[] dl = new int[n];
-        int cc = 0;
-        int fc = 0;
-        int mc = 0;
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size();
-            kl[i] = kb.length;
-            pool.write(kb);
-            no[i] = pool.size();
-            nl[i] = nb.length;
-            pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size();
-                dl[i] = db.length;
-                pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) {
-                cc++;
-            } else if (kind == SymbolTable.KIND_FIELD) {
-                fc++;
-            } else {
-                mc++;
-            }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            RawEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return out;
+        return SyntheticMvmap.encode(mcCode, new ArrayList<MvEntry>(merged.values()));
     }
 
     // -------------------------------------------------------------------------
@@ -3075,7 +2985,7 @@ public final class MinecraftAdapter21Test {
     private static String ldesc(Class<?> c) { return "L" + iname(c) + ";"; }
 
     private static byte[] buildFakeMvmap() throws IOException {
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(FakeMc.class)));
         e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, iname(FakeLr.class)));
         e.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(FakeGr.class)));
@@ -3259,7 +3169,7 @@ public final class MinecraftAdapter21Test {
         e.add(rawMethod("net/minecraft/world/level/block/state/StateDefinition", "getPossibleStates",
             "()Lcom/google/common/collect/ImmutableList;", "a", "()Ljava/util/List;"));
 
-        return buildMvmap(SymbolTable.MC_1_21_1, e);
+        return SyntheticMvmap.encode(SymbolTable.MC_1_21_1, e);
     }
 
     public static final class FakeMc {
@@ -3935,7 +3845,7 @@ public final class MinecraftAdapter21Test {
             W8Reg21.register(W8Reg21.ITEM, new W8Rl21("minecraft:iron_ingot"), iron);
             final long ironHash = Xxh64.hash("minecraft:iron_ingot");
             String cReg = iname(W8Reg21.class);
-            byte[] jeiMv = buildMvmap(HostAbi.MC_1_21_1, Arrays.asList(
+            byte[] jeiMv = SyntheticMvmap.encode(HostAbi.MC_1_21_1, Arrays.asList(
                 rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, cReg),
                 rawClass("net/minecraft/core/Registry", cReg),
                 rawClass("net/minecraft/resources/ResourceLocation", cRl),
@@ -4161,7 +4071,7 @@ public final class MinecraftAdapter21Test {
     private static void testV15GbufReloadF1HeldItemAndHideGuiRetry() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-v15-");
         try {
-            List<RawEntry> e = new ArrayList<RawEntry>();
+            List<MvEntry> e = new ArrayList<MvEntry>();
             e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, V15Mc21.class.getName().replace('.', '/')));
             e.add(rawClass("net/minecraft/client/Options", V11Opt21.class.getName().replace('.', '/')));
             e.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW, V11Win21.class.getName().replace('.', '/')));
@@ -4205,7 +4115,7 @@ public final class MinecraftAdapter21Test {
             b.nextOutFlags = HostAbi.OUT_MOVEMENT_OVERRIDE;
             b.failHudHiddenRemaining = 1;
             HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("g"), HostAbi.MC_1_21_1, true, false, false);
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e));
             rt.init(0L);
             MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
             ad.install();
@@ -4366,7 +4276,7 @@ public final class MinecraftAdapter21Test {
     private static void testV20JeiDefaultsOffhandScopeAndSenderDeferral() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-v20-");
         try {
-            List<RawEntry> e = new ArrayList<RawEntry>();
+            List<MvEntry> e = new ArrayList<MvEntry>();
             e.add(rawClass("net/minecraft/resources/ResourceLocation", iname(V20Rl21.class)));
             e.add(rawClass("net/minecraft/network/protocol/Packet", "java/lang/Object"));
             e.add(rawClass("net/minecraft/network/protocol/common/custom/CustomPacketPayload", "java/lang/Object"));
@@ -4415,7 +4325,7 @@ public final class MinecraftAdapter21Test {
             e.add(rawMethod("net/minecraft/core/Registry", "getKey",
                 "(Ljava/lang/Object;)Lnet/minecraft/resources/ResourceLocation;", "getKey", "(Ljava/lang/Object;)Ljava/lang/Object;"));
 
-            byte[] mv = buildMvmap(HostAbi.MC_1_21_1, e);
+            byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_21_1, e);
             HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("ded"), HostAbi.MC_1_21_1, true, false, true);
             rt.loadMappings(mv);
             MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
@@ -4545,7 +4455,7 @@ public final class MinecraftAdapter21Test {
         suite.resetForTest();
         Path tmp = Files.createTempDirectory("marrow-ad21-v29-");
         try {
-            List<RawEntry> e = new ArrayList<RawEntry>();
+            List<MvEntry> e = new ArrayList<MvEntry>();
             e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V29Mc21.class)));
             e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V29Level21.class)));
             e.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V29Level21.class)));
@@ -4592,7 +4502,7 @@ public final class MinecraftAdapter21Test {
             e.add(rawMethod(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getSkyFlashTime", "()I", "getSkyFlashTime", "()I"));
 
             HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("c"), HostAbi.MC_1_21_1, true, false, false);
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e));
             MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
             try {
                 ad.install();
@@ -4859,7 +4769,7 @@ public final class MinecraftAdapter21Test {
             mcnt[blkOff + 31] = (byte) ((ProxyBlockFactory.STATE_LIT >>> 8) & 0xFF);
             Path clot = writeClotWithMcnt(tmp.resolve("v46_lamp.clot"), mcnt);
 
-            List<RawEntry> re = new ArrayList<RawEntry>();
+            List<MvEntry> re = new ArrayList<MvEntry>();
             re.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(W8Reg21.class)));
             re.add(rawClass("net/minecraft/core/Registry", iname(W8Reg21.class)));
             re.add(rawClass("net/minecraft/resources/ResourceLocation", iname(W8Rl21.class)));
@@ -4901,7 +4811,7 @@ public final class MinecraftAdapter21Test {
             MockBackend bReg = new MockBackend();
             HostCoreRuntime rtReg = new HostCoreRuntime(bReg, tmp.resolve("reg"), HostAbi.MC_1_21_1, true, false, false);
             try {
-                rtReg.loadMappings(buildMvmap(HostAbi.MC_1_21_1, re));
+                rtReg.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, re));
                 rtReg.mountClots(Collections.singletonList(clot));
                 MinecraftAdapter21 adReg = new MinecraftAdapter21(rtReg);
                 ClassLoader tcl = MinecraftAdapter21Test.class.getClassLoader();
@@ -4921,7 +4831,7 @@ public final class MinecraftAdapter21Test {
             }
 
             // 2. KnownPack in buildVirtualPack (mapped vs unmapped).
-            List<RawEntry> kp = new ArrayList<RawEntry>();
+            List<MvEntry> kp = new ArrayList<MvEntry>();
             kp.add(rawClass("net/minecraft/network/chat/Component", iname(V46Comp21.class)));
             kp.add(rawClass("net/minecraft/network/chat/MutableComponent", iname(V46Comp21.class)));
             kp.add(rawClass("net/minecraft/server/packs/repository/PackSource", iname(V46PackSrc21.class)));
@@ -4943,9 +4853,9 @@ public final class MinecraftAdapter21Test {
                 "readMetaAndCreate",
                 "(" + ldesc(V46PackLoc21.class) + ldesc(V46PackSup21.class) + ldesc(V46PackType21.class)
                     + ldesc(V46PackSel21.class) + ")" + ldesc(V46Pack21.class)));
-            SymbolTable symNoKp = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, kp));
+            SymbolTable symNoKp = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, kp));
             kp.add(rawClass("net/minecraft/server/packs/repository/KnownPack", iname(V46KnownPack21.class)));
-            SymbolTable symWithKp = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, kp));
+            SymbolTable symWithKp = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, kp));
             MockBackend bKp = new MockBackend();
             HostCoreRuntime rtKp = new HostCoreRuntime(bKp, tmp.resolve("kp"), HostAbi.MC_1_21_1, true, false, false);
             try {
@@ -4971,7 +4881,7 @@ public final class MinecraftAdapter21Test {
             }
 
             // 3. onBlockBreak fromPassive + veto log, onCommandExec ParseResults, and CMD_EFFECT_SYNC.
-            List<RawEntry> ee = new ArrayList<RawEntry>();
+            List<MvEntry> ee = new ArrayList<MvEntry>();
             ee.add(rawClass("net/minecraft/world/entity/Entity", iname(V46Ent21.class)));
             ee.add(rawClass("net/minecraft/world/entity/LivingEntity", iname(V46Liv21.class)));
             ee.add(rawClass("net/minecraft/core/Holder", iname(V46Holder21.class)));
@@ -5029,7 +4939,7 @@ public final class MinecraftAdapter21Test {
             };
             HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("eff"), HostAbi.MC_1_21_1, true, false, false);
             try {
-                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, ee));
+                rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, ee));
                 rt.init(0L);
                 MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
                 rt.setServerCommandListener(ad);
@@ -5256,7 +5166,7 @@ public final class MinecraftAdapter21Test {
         V60EffReg21.MOB_EFFECT.byKey.clear();
         try {
             // 1. Fog/sky sync from RenderSystem + ClientLevel.getSkyColor.
-            List<RawEntry> fe = new ArrayList<RawEntry>();
+            List<MvEntry> fe = new ArrayList<MvEntry>();
             fe.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(V60Mc21.class)));
             fe.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V60Cl21.class)));
             fe.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(V60Gr21.class)));
@@ -5336,7 +5246,7 @@ public final class MinecraftAdapter21Test {
             b.hooksMask = HostAbi.HOOK_BLOCK_INTERACT;
             HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("rt"), HostAbi.MC_1_21_1, true, false, false);
             try {
-                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, fe));
+                rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, fe));
                 rt.mountClots(Arrays.asList(clotA, clotB));
                 rt.init(0L);
                 MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
@@ -5553,7 +5463,7 @@ public final class MinecraftAdapter21Test {
     }
 
     private static void testV79CommandVetoCombatChunkUseOnAndCreative() throws Exception {
-        List<RawEntry> es = new ArrayList<RawEntry>();
+        List<MvEntry> es = new ArrayList<MvEntry>();
         es.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V79Level21.class)));
         es.add(rawClass(Mc21PatchPlan.MOJANG_SERVER_LEVEL, iname(V79Level21.class)));
         es.add(rawClass("net/minecraft/resources/ResourceLocation", iname(V79Rl21.class)));
@@ -5611,7 +5521,7 @@ public final class MinecraftAdapter21Test {
         es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "level", "level", ldesc(V79Level21.class)));
         es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "player", "player", ldesc(V79Ent21.class)));
         es.add(rawMethod("net/minecraft/commands/CommandSourceStack", "getEntity", "()Lnet/minecraft/world/entity/Entity;", "getEntity", "()" + ldesc(V79Ent21.class)));
-        byte[] mv = buildMvmap(HostAbi.MC_1_21_1, es);
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_21_1, es);
 
         Path tmp = Files.createTempDirectory("marrow-ad21-v79-");
         MarrowBridge.Dispatcher prevDisp = MarrowBridge.dispatcher;
@@ -5781,7 +5691,7 @@ public final class MinecraftAdapter21Test {
         suite.resetForTest();
         Path tmp = Files.createTempDirectory("marrow-v95-21-");
         try {
-            List<RawEntry> es = new ArrayList<RawEntry>();
+            List<MvEntry> es = new ArrayList<MvEntry>();
             es.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V95Level21.class)));
             es.add(rawClass(Mc21PatchPlan.MOJANG_BLOCK_POS, iname(V46Pos21.class)));
             es.add(rawClass(VesselLiveReaders.CLS_GOAL_SELECTOR, iname(V95GoalSelector21.class)));
@@ -5792,7 +5702,7 @@ public final class MinecraftAdapter21Test {
             b.hooksMask = HostAbi.HOOK_BLOCK_BREAK;
             HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
             try {
-                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, es));
+                rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, es));
                 rt.init(0L);
                 MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
                 ad.install();
@@ -6009,8 +5919,8 @@ public final class MinecraftAdapter21Test {
         return raw;
     }
 
-    private static List<RawEntry> buildWire21Entries(boolean includeNet) {
-        List<RawEntry> e = new ArrayList<RawEntry>();
+    private static List<MvEntry> buildWire21Entries(boolean includeNet) {
+        List<MvEntry> e = new ArrayList<MvEntry>();
         String cMc = iname(WireMc21.class);
         String cOpt = iname(WireOpts21.class);
         String cKb = iname(WireKey21.class);
@@ -6113,7 +6023,7 @@ public final class MinecraftAdapter21Test {
         try {
             // 1. Shadow matrix guard: onBeforeTerrainDraw returns before syncWorldMatrices when gb.isInShadowPass().
             HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("main"), HostAbi.MC_1_21_1, true, false, false);
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(false)));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, buildWire21Entries(false)));
             rt.loadContentDefs(buildWireMcntKeybind21("jei:show_recipes", "JEI", 82));
             rt.init(0L);
             V9ShadowGl gl = new V9ShadowGl();
@@ -6225,7 +6135,7 @@ public final class MinecraftAdapter21Test {
 
             // 5. Bound HostNetPayloadBridge: remote S2C/C2S via CMD_NET_SEND + sendNetS2c; loopback kept on integrated.
             HostCoreRuntime rtNet = new HostCoreRuntime(new MockBackend(), tmp.resolve("net-cli"), HostAbi.MC_1_21_1, true, false, false);
-            rtNet.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(true)));
+            rtNet.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, buildWire21Entries(true)));
             rtNet.init(0L);
             MinecraftAdapter21 adNet = new MinecraftAdapter21(rtNet);
             adNet.install();
@@ -6255,7 +6165,7 @@ public final class MinecraftAdapter21Test {
             }
 
             HostCoreRuntime rtDed = new HostCoreRuntime(new MockBackend(), tmp.resolve("net-ded"), HostAbi.MC_1_21_1, true, false, true);
-            rtDed.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(true)));
+            rtDed.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, buildWire21Entries(true)));
             rtDed.init(0L);
             MinecraftAdapter21 adDed = new MinecraftAdapter21(rtDed);
             adDed.install();
@@ -6316,7 +6226,7 @@ public final class MinecraftAdapter21Test {
             // 1. Missing getComponentsPatch handle maps to META_ID_INVALID (not META_ID_EMPTY).
             HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("miss"), HostAbi.MC_1_21_1, true, false, false);
             try {
-                rtMiss.loadMappings(buildMvmap(HostAbi.MC_1_21_1, Collections.<RawEntry>emptyList()));
+                rtMiss.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, Collections.<MvEntry>emptyList()));
                 rtMiss.init(0L);
                 MinecraftAdapter21 adMiss = new MinecraftAdapter21(rtMiss);
                 @SuppressWarnings("unchecked")
@@ -6336,7 +6246,7 @@ public final class MinecraftAdapter21Test {
             }
 
             // 2. Throwing getComponentsPatch maps to META_ID_INVALID without mutating componentBridge.
-            List<RawEntry> eErr = Arrays.asList(
+            List<MvEntry> eErr = Arrays.asList(
                 rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(ErrPatchStack21.class)),
                 rawClass("net/minecraft/core/component/DataComponentPatch", iname(V79Patch21.class)),
                 rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getComponentsPatch",
@@ -6345,7 +6255,7 @@ public final class MinecraftAdapter21Test {
             );
             HostCoreRuntime rtErr = new HostCoreRuntime(new MockBackend(), tmp.resolve("err"), HostAbi.MC_1_21_1, true, false, false);
             try {
-                rtErr.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eErr));
+                rtErr.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, eErr));
                 rtErr.init(0L);
                 MinecraftAdapter21 adErr = new MinecraftAdapter21(rtErr);
                 @SuppressWarnings("unchecked")
@@ -6360,7 +6270,7 @@ public final class MinecraftAdapter21Test {
             }
 
             // 3. Read-only encoding does not leak refs; internStack acquires refCount 1 and release drops to 0.
-            List<RawEntry> eOk = Arrays.asList(
+            List<MvEntry> eOk = Arrays.asList(
                 rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(NamedStack21.class)),
                 rawClass("net/minecraft/core/component/DataComponentPatch", iname(NamedPatch21.class)),
                 rawMethod(Mc21PatchPlan.MOJANG_ITEM_STACK, "getComponentsPatch",
@@ -6370,7 +6280,7 @@ public final class MinecraftAdapter21Test {
             );
             HostCoreRuntime rtOk = new HostCoreRuntime(new MockBackend(), tmp.resolve("ok"), HostAbi.MC_1_21_1, true, false, false);
             try {
-                rtOk.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eOk));
+                rtOk.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, eOk));
                 rtOk.init(0L);
                 MinecraftAdapter21 adOk = new MinecraftAdapter21(rtOk);
                 @SuppressWarnings("unchecked")
@@ -6435,7 +6345,7 @@ public final class MinecraftAdapter21Test {
 
             // 4. Integrated server broadcast flush does not resend to LAN guest before local client reads.
             HostCoreRuntime rtLan = new HostCoreRuntime(new MockBackend(), tmp.resolve("lan"), HostAbi.MC_1_21_1, true, false, false);
-            rtLan.loadMappings(buildMvmap(HostAbi.MC_1_21_1, buildWire21Entries(true)));
+            rtLan.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, buildWire21Entries(true)));
             rtLan.init(0L);
             rtLan.hostFrame().putLong(HostAbi.HF_LOCAL_PLAYER_ENTITY, 1L);
             MinecraftAdapter21 adLan = new MinecraftAdapter21(rtLan);
@@ -6509,7 +6419,7 @@ public final class MinecraftAdapter21Test {
     private static void testOpaquePortBusRebuildAndResolverEpoch21() throws Exception {
         Path tmp = Files.createTempDirectory("marrow-ad21-opaque-");
         try {
-            List<RawEntry> entries = Arrays.asList(
+            List<MvEntry> entries = Arrays.asList(
                 rawClass("net/minecraft/world/level/ItemLike", iname(OpaqueItem21.class)),
                 rawClass("net/minecraft/world/item/Item", iname(OpaqueItem21.class)),
                 rawClass(Mc21PatchPlan.MOJANG_ITEM_STACK, iname(OpaqueStack21.class)),
@@ -6527,7 +6437,7 @@ public final class MinecraftAdapter21Test {
             );
             HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("rt"), HostAbi.MC_1_21_1, true, false, false);
             try {
-                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+                rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, entries));
                 rt.init(0L);
                 check(!rt.hasModernComponentPatchBridge(), "21 test runs without modern HostPatchBridge");
                 MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
@@ -6744,7 +6654,7 @@ public final class MinecraftAdapter21Test {
         }
 
         // 2. Scoped drop suppression, onNetS2C vanilla fallback, onBeforeWorldLoad, and marrowScreenOpen world switch.
-        List<RawEntry> es = new ArrayList<RawEntry>();
+        List<MvEntry> es = new ArrayList<MvEntry>();
         es.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(FakeMcScreen21.class)));
         es.add(rawClass(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, iname(FakeMouse21.class)));
         es.add(rawClass(Mc21PatchPlan.MOJANG_SCREEN, iname(Object.class)));
@@ -6774,7 +6684,7 @@ public final class MinecraftAdapter21Test {
         es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "level", "level", ldesc(V79Level21.class)));
         es.add(rawField(Mc21PatchPlan.MOJANG_SERVER_PLAYER_GAME_MODE, "player", "player", ldesc(V79Ent21.class)));
         es.add(rawMethod(Mc21PatchPlan.MOJANG_BLOCK_POS, "asLong", "()J", "asLong", "()J"));
-        byte[] mv = buildMvmap(HostAbi.MC_1_21_1, es);
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_1_21_1, es);
 
         Path tmp = Files.createTempDirectory("marrow-mc21-b5-");
         try {
@@ -7003,7 +6913,7 @@ public final class MinecraftAdapter21Test {
         Path tmp = Files.createTempDirectory("marrow-ad21-guard-");
         try {
             // 1. wasMarrowScreenOpen tick/frame snapshot + ui.mc_pause_screen tracking.
-            List<RawEntry> e = new ArrayList<RawEntry>();
+            List<MvEntry> e = new ArrayList<MvEntry>();
             e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(GuardMc21.class)));
             e.add(rawClass("net/minecraft/client/Options", iname(V11Opt21.class)));
             e.add(rawClass(Mc21PatchPlan.MOJANG_WINDOW, iname(V11Win21.class)));
@@ -7049,7 +6959,7 @@ public final class MinecraftAdapter21Test {
             };
             MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
             try {
-                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+                rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e));
                 rt.init(0L);
                 ad.install();
                 GuardMc21 mc = new GuardMc21();
@@ -7171,7 +7081,7 @@ public final class MinecraftAdapter21Test {
             Xxh64.putLe32(mcnt, blkOff + 2 * 48 + 44, 0);
             Path clot = writeClotWithMcnt(tmp.resolve("tint21.clot"), mcnt);
 
-            List<RawEntry> base = new ArrayList<RawEntry>();
+            List<MvEntry> base = new ArrayList<MvEntry>();
             base.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(TintMc21.class)));
             base.add(rawClass(Mc21PatchPlan.MOJANG_BUILT_IN_REGISTRIES, iname(W8Reg21.class)));
             base.add(rawClass("net/minecraft/core/Registry", iname(W8Reg21.class)));
@@ -7193,7 +7103,7 @@ public final class MinecraftAdapter21Test {
             base.add(rawMethod("net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of",
                 "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()" + ldesc(TintBp21.class)));
 
-            List<RawEntry> withColors = new ArrayList<RawEntry>(base);
+            List<MvEntry> withColors = new ArrayList<MvEntry>(base);
             withColors.add(rawClass("net/minecraft/client/color/block/BlockColor", iname(TintBlockColor21.class)));
             withColors.add(rawClass("net/minecraft/client/color/block/BlockColors", iname(TintBlockColors21.class)));
             withColors.add(rawClass("net/minecraft/client/color/item/ItemColor", iname(TintItemColor21.class)));
@@ -7223,7 +7133,7 @@ public final class MinecraftAdapter21Test {
             HostCoreRuntime rtC = new HostCoreRuntime(bC, tmp.resolve("tint-cli"), HostAbi.MC_1_21_1, true, false, false);
             MinecraftAdapter21 adC = new MinecraftAdapter21(rtC);
             try {
-                rtC.loadMappings(buildMvmap(HostAbi.MC_1_21_1, base));
+                rtC.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, base));
                 rtC.mountClots(Collections.singletonList(clot));
                 fPcl.set(adC, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
                 fPbc.set(adC, TintProxyBlock21.class);
@@ -7239,7 +7149,7 @@ public final class MinecraftAdapter21Test {
                 check(!bC.configs.containsKey("ui.mc_pause_screen"), "21 unmapped isPauseScreen is no-op");
 
                 // Load color mappings with null blockColors/itemColors -> defers until assigned.
-                rtC.loadMappings(buildMvmap(HostAbi.MC_1_21_1, withColors));
+                rtC.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, withColors));
                 adC.onTick(tmc, HostAbi.MC_1_21_1);
                 checkEq(0, bcObj.registerCalls, "21 null blockColors defers registration");
 
@@ -7277,7 +7187,7 @@ public final class MinecraftAdapter21Test {
             HostCoreRuntime rtS = new HostCoreRuntime(new MockBackend(), tmp.resolve("tint-srv"), HostAbi.MC_1_21_1, true, false, true);
             MinecraftAdapter21 adS = new MinecraftAdapter21(rtS);
             try {
-                rtS.loadMappings(buildMvmap(HostAbi.MC_1_21_1, withColors));
+                rtS.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, withColors));
                 rtS.mountClots(Collections.singletonList(clot));
                 fPcl.set(adS, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
                 fPbc.set(adS, TintProxyBlock21.class);
@@ -7442,7 +7352,7 @@ public final class MinecraftAdapter21Test {
 
     private static void testVanillaChunkEntityAttrib21EndToEndWiring() throws Exception {
         // 1. Partial mappings fail closed without adding incomplete supplemental plans.
-        List<RawEntry> partial = new ArrayList<RawEntry>();
+        List<MvEntry> partial = new ArrayList<MvEntry>();
         partial.add(rawClass(Mc21PatchPlan.MOJANG_SECTION_COMPILER, "sc"));
         partial.add(rawMethod(Mc21PatchPlan.MOJANG_SECTION_COMPILER, "compile",
             Mc21PatchPlan.DESC_SECTION_COMPILE, "a", "(Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;"));
@@ -7450,7 +7360,7 @@ public final class MinecraftAdapter21Test {
         partial.add(rawMethod(Mc21PatchPlan.MOJANG_VERTEX_BUFFER, "upload",
             Mc21PatchPlan.DESC_VERTEX_BUFFER_UPLOAD, "a", "(Ljava/lang/Object;)V"));
         Mc21PatchPlan partialPlan = Mc21PatchPlan.resolve(
-            SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, partial)), false, false, null);
+            SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, partial)), false, false, null);
         checkEq(0, partialPlan.targetClassCount(), "partial MVMAP leaves targetClassCount == 0");
         checkEq(0, partialPlan.auxiliaryClassPlans().size(), "partial MVMAP leaves auxiliaryClassPlans == 0");
         check(partialPlan.supplementalClassPlanByMojang(Mc21PatchPlan.MOJANG_SECTION_COMPILER) == null,
@@ -7459,7 +7369,7 @@ public final class MinecraftAdapter21Test {
             "partial VertexBuffer mapping (missing close) fails closed");
 
         // 2. Full fixture mappings for SectionCompiler, BufferBuilder, VertexBuffer, FluidState, Block, IdMap.
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         String dispName = iname(FakeMceDispatcher.class);
         String bbName = iname(FakeMceBufferBuilder.class);
         String meshName = iname(FakeMceMesh.class);
@@ -7502,7 +7412,7 @@ public final class MinecraftAdapter21Test {
         final AtomicInteger rebuilds = new AtomicInteger();
         MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
         try {
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, entries));
             rt.init(0L);
             rt.setChunkRebuildListener(new Runnable() {
                 @Override public void run() { rebuilds.incrementAndGet(); }
@@ -7688,7 +7598,7 @@ public final class MinecraftAdapter21Test {
             RecordingSidecarGl glLive = new RecordingSidecarGl();
             MinecraftAdapter21 adLive = new MinecraftAdapter21(rtLive);
             try {
-                rtLive.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+                rtLive.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, entries));
                 rtLive.setGbufferGlCallbacksForTest(new V9ShadowGl());
                 rtLive.init(1L);
                 adLive.setChunkEntityGlForTest(glLive);
@@ -7783,7 +7693,7 @@ public final class MinecraftAdapter21Test {
         F2Block21.REG.items.add(new F2State21("Block{minecraft:water}[level=0]"));
         F2Block21.REG.items.add(new F2State21("Block{minecraft:oak_leaves}[distance=7,persistent=true]"));
 
-        List<RawEntry> entries = new ArrayList<RawEntry>();
+        List<MvEntry> entries = new ArrayList<MvEntry>();
         String cDir = iname(F2Dir21.class);
         String cPos = iname(F2Pos21.class);
         String cLvl = iname(F2Level21.class);
@@ -7838,7 +7748,7 @@ public final class MinecraftAdapter21Test {
         HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("cli"), HostAbi.MC_1_21_1, true, false, false);
         MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
         try {
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, entries));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, entries));
             rt.init(1L);
             ad.install();
             F2Mc21 mc = new F2Mc21();
@@ -7966,11 +7876,11 @@ public final class MinecraftAdapter21Test {
 
     private static void testTrackV4TerrainMdiAndScreenFlags21() throws Exception {
         // 1. Minimal LevelRenderer MVMAP attaches setSectionDirty(IIIZ)V via extraMethodHooks without inflating primary hook count.
-        List<RawEntry> sdEntries = new ArrayList<RawEntry>();
+        List<MvEntry> sdEntries = new ArrayList<MvEntry>();
         sdEntries.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "fake/Lr"));
         sdEntries.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "setSectionDirty", "(III)V", "sd3", "(III)V"));
         sdEntries.add(rawMethod(Mc21PatchPlan.MOJANG_LEVEL_RENDERER, "setSectionDirty", "(IIIZ)V", "sd4", "(IIIZ)V"));
-        SymbolTable sdSym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, sdEntries));
+        SymbolTable sdSym = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, sdEntries));
         Mc21PatchPlan sdPlan = Mc21PatchPlan.resolve(sdSym, false, false, null);
         checkEq(1, sdPlan.targetClassCount(), "V4 1.21.1 minimal plan targets 1 class");
         checkEq(1, sdPlan.totalHooks(), "V4 1.21.1 setSectionDirty(IIIZ)V does not inflate primary totalHooks");
@@ -7991,7 +7901,7 @@ public final class MinecraftAdapter21Test {
             "V4 1.21.1 dedicated server omits LevelRenderer");
 
         // 2. Runtime terrain draw req mask, camPos sync, fog sync, fail-open, shader bypass, rebuild storm removal, Arm B gate, and screen flags.
-        List<RawEntry> e = new ArrayList<RawEntry>();
+        List<MvEntry> e = new ArrayList<MvEntry>();
         String cRt = iname(V4Rt21.class);
         String cRs = iname(V4Rs21.class);
         String cMc = iname(V4Mc21.class);
@@ -8090,7 +8000,7 @@ public final class MinecraftAdapter21Test {
         HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("cli"), HostAbi.MC_1_21_1, true, false, false);
         MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
         try {
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e));
             rt.init(1L);
             ad.install();
             V4Mc21 mc = new V4Mc21();
@@ -8278,7 +8188,7 @@ public final class MinecraftAdapter21Test {
             check(Arrays.equals(patched, viaTx), "HeadlessGlfwTransformer matches patchHeadlessGlfw");
 
             // CoreClassTransformer transforms GLFW only when headless == true, regardless of MC version (even unknown).
-            SymbolTable emptySym = SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, Collections.<RawEntry>emptyList()));
+            SymbolTable emptySym = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, Collections.<MvEntry>emptyList()));
             HostCoreAgent.CoreClassTransformer winCore = new HostCoreAgent.CoreClassTransformer(
                 99999, false, false, emptySym, null, null, diag);
             HostCoreAgent.CoreClassTransformer hlCore = new HostCoreAgent.CoreClassTransformer(
@@ -8390,7 +8300,7 @@ public final class MinecraftAdapter21Test {
         }
 
         // 3. Headless cursor grab guard + layered Escape cancellation on MinecraftAdapter21.
-        List<RawEntry> es = new ArrayList<RawEntry>();
+        List<MvEntry> es = new ArrayList<MvEntry>();
         es.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(FakeMcScreen21.class)));
         es.add(rawClass(Mc21PatchPlan.MOJANG_MOUSE_HANDLER, iname(FakeMouse21.class)));
         es.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "screen", "screen", "Ljava/lang/Object;"));
@@ -8405,7 +8315,7 @@ public final class MinecraftAdapter21Test {
             HostCoreRuntime rt = new HostCoreRuntime(b, tmp, HostAbi.MC_1_21_1, true, false, false);
             MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
             try {
-                rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, es));
+                rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, es));
                 rt.init(0L);
                 ad.install();
                 FakeMcScreen21 mc = new FakeMcScreen21();
@@ -8506,12 +8416,12 @@ public final class MinecraftAdapter21Test {
                     check(je != null, "1.21.1 jar contains fgm.class");
                     rawFgm = readEntry(jf, je);
                 }
-                List<RawEntry> e21 = new ArrayList<RawEntry>();
+                List<MvEntry> e21 = new ArrayList<MvEntry>();
                 e21.add(rawClass("net/minecraft/client/KeyMapping", "fgm"));
                 e21.add(rawMethod("net/minecraft/client/KeyMapping", "resetMapping", "()V", "d", "()V"));
                 e21.add(rawMethod("net/minecraft/client/KeyMapping", "same",
                     "(Lnet/minecraft/client/KeyMapping;)Z", "b", "(Lfgm;)Z"));
-                SymbolTable sym21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, e21));
+                SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e21));
                 byte[] patched = HostCoreAgent.patchKeyMapping(rawFgm, HostAbi.MC_1_21_1, sym21);
                 check(patched != null && patched.length > rawFgm.length, "patchKeyMapping transforms real 1.21.1 fgm.class");
                 Verifier24 v21 = Verifier24.create(Collections.singletonList(jar21));
@@ -8529,12 +8439,12 @@ public final class MinecraftAdapter21Test {
                     check(je != null, "26.1.2 jar contains KeyMapping.class");
                     raw26 = readEntry(jf, je);
                 }
-                List<RawEntry> e26 = new ArrayList<RawEntry>();
+                List<MvEntry> e26 = new ArrayList<MvEntry>();
                 e26.add(rawClass("net/minecraft/client/KeyMapping", "net/minecraft/client/KeyMapping"));
                 e26.add(rawMethod("net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V"));
                 e26.add(rawMethod("net/minecraft/client/KeyMapping", "same",
                     "(Lnet/minecraft/client/KeyMapping;)Z", "same", "(Lnet/minecraft/client/KeyMapping;)Z"));
-                SymbolTable sym26 = SymbolTable.parse(buildMvmap(HostAbi.MC_26_1_2, e26));
+                SymbolTable sym26 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, e26));
                 byte[] patched = HostCoreAgent.patchKeyMapping(raw26, HostAbi.MC_26_1_2, sym26);
                 check(patched != null && patched.length > raw26.length, "patchKeyMapping transforms real 26.1.2 KeyMapping.class");
                 Verifier24 v26 = Verifier24.create(Collections.singletonList(jar26));
@@ -8552,10 +8462,10 @@ public final class MinecraftAdapter21Test {
                     check(je != null, "1.7.10 jar contains bal.class");
                     raw17 = readEntry(jf, je);
                 }
-                List<RawEntry> e17 = new ArrayList<RawEntry>();
+                List<MvEntry> e17 = new ArrayList<MvEntry>();
                 e17.add(rawClass("net/minecraft/client/settings/KeyBinding", "bal"));
                 e17.add(rawMethod("net/minecraft/client/settings/KeyBinding", "resetKeyBindingArrayAndHash", "()V", "b", "()V"));
-                SymbolTable sym17 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_7_10, e17));
+                SymbolTable sym17 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, e17));
                 byte[] patched = HostCoreAgent.patchKeyMapping(raw17, HostAbi.MC_1_7_10, sym17);
                 check(patched != null && patched.length > raw17.length, "patchKeyMapping transforms real 1.7.10 bal.class");
             }
@@ -8598,12 +8508,12 @@ public final class MinecraftAdapter21Test {
                     : compiler.run(null, null, null, "--release", "8", "-Xlint:-options", "-d", outDir.toString(), stubFile.toString());
                 checkEq(0, rc, "compile synthetic StubKm");
                 byte[] stubOrig = Files.readAllBytes(outDir.resolve("kmstub/StubKm.class"));
-                List<RawEntry> es = new ArrayList<RawEntry>();
+                List<MvEntry> es = new ArrayList<MvEntry>();
                 es.add(rawClass("net/minecraft/client/KeyMapping", "kmstub/StubKm"));
                 es.add(rawMethod("net/minecraft/client/KeyMapping", "resetMapping", "()V", "resetMapping", "()V"));
                 es.add(rawMethod("net/minecraft/client/KeyMapping", "same",
                     "(Lnet/minecraft/client/KeyMapping;)Z", "same", "(Lkmstub/StubKm;)Z"));
-                SymbolTable sym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, es));
+                SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, es));
                 HostDiagRing diag = new HostDiagRing();
                 HostCoreAgent.CoreClassTransformer serverTx = new HostCoreAgent.CoreClassTransformer(
                     HostAbi.MC_1_21_1, false, true, sym, null, null, diag);
@@ -8851,7 +8761,7 @@ public final class MinecraftAdapter21Test {
         String prevFastProp = System.getProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD);
         MarrowBridge.WorldLoadHook prevWlHook = MarrowBridge.worldLoadHook;
         try {
-            List<RawEntry> es = new ArrayList<RawEntry>();
+            List<MvEntry> es = new ArrayList<MvEntry>();
             es.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "com/marrow/hostcore/MinecraftAdapter21Test$FakeMcServer"));
             es.add(rawClass(WorldLoadAccel.MOJANG_INTEGRATED_SERVER, "com/marrow/hostcore/MinecraftAdapter21Test$FakeIntServer"));
             es.add(rawClass(WorldLoadAccel.MOJANG_BLOCKABLE_EVENT_LOOP, "com/marrow/hostcore/MinecraftAdapter21Test$FakeEventLoop"));
@@ -8880,7 +8790,7 @@ public final class MinecraftAdapter21Test {
             es.add(rawMethod(WorldLoadAccel.MOJANG_GAME_RULES_INT, "set",
                 "(IL" + WorldLoadAccel.MOJANG_MINECRAFT_SERVER + ";)V", "setVal",
                 "(ILcom/marrow/hostcore/MinecraftAdapter21Test$FakeMcServer;)V"));
-            SymbolTable fakeSym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, es));
+            SymbolTable fakeSym = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, es));
             HostDiagRing diag = new HostDiagRing();
             MarrowBridge.WorldLoadHook hook = WorldLoadAccel.createBridgeHook(fakeSym, pt, diag);
             MarrowBridge.setWorldLoadHook(hook);
@@ -8985,7 +8895,7 @@ public final class MinecraftAdapter21Test {
             Path jar21 = prismDir.resolve("libraries").resolve("com").resolve("mojang")
                 .resolve("minecraft").resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
             if (Files.isRegularFile(jar21)) {
-                List<RawEntry> e21 = new ArrayList<RawEntry>();
+                List<MvEntry> e21 = new ArrayList<MvEntry>();
                 e21.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT, "fgo"));
                 e21.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "net/minecraft/server/MinecraftServer"));
                 e21.add(rawClass(WorldLoadAccel.MOJANG_INTEGRATED_SERVER, "guo"));
@@ -9005,7 +8915,7 @@ public final class MinecraftAdapter21Test {
                 e21.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT, "doWorldLoad",
                     "(Lnet/minecraft/world/level/storage/LevelStorageSource$LevelStorageAccess;Lnet/minecraft/server/packs/repository/PackRepository;Lnet/minecraft/server/WorldStem;Z)V",
                     "a", "(Lerf$c;Latp;Lalp;Z)V"));
-                SymbolTable sym21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, e21));
+                SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e21));
                 HostDiagRing diag = new HostDiagRing();
                 HostCoreAgent.CoreClassTransformer serverTx = new HostCoreAgent.CoreClassTransformer(
                     HostAbi.MC_1_21_1, false, true, sym21, null, null, diag);
@@ -9065,7 +8975,7 @@ public final class MinecraftAdapter21Test {
             "Nether missing block light still retries");
 
         // 2. Single-use CAS claim semantics, key mismatches, eviction, shutdown, and fast_world_load=false.
-        SymbolTable emptySym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, Collections.<RawEntry>emptyList()));
+        SymbolTable emptySym = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, Collections.<MvEntry>emptyList()));
         final AtomicReference<String> clotKeyRef = new AtomicReference<String>("clot-v1");
         final AtomicLong clock = new AtomicLong(1_000_000_000L);
         WorldLoadAccel.PhaseTracker phases = new WorldLoadAccel.PhaseTracker(new LongSupplier() {
@@ -9227,7 +9137,7 @@ public final class MinecraftAdapter21Test {
             Path jar21 = prismDir.resolve("libraries").resolve("com").resolve("mojang")
                 .resolve("minecraft").resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
             if (Files.isRegularFile(jar21)) {
-                List<RawEntry> e21 = new ArrayList<RawEntry>();
+                List<MvEntry> e21 = new ArrayList<MvEntry>();
                 e21.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT, "fgo"));
                 e21.add(rawClass(WorldStemPrewarmer.MOJANG_SCREEN, "fod"));
                 e21.add(rawClass(WorldStemPrewarmer.MOJANG_WORLD_OPEN_FLOWS, "ftm"));
@@ -9246,7 +9156,7 @@ public final class MinecraftAdapter21Test {
                 e21.add(rawMethod(WorldStemPrewarmer.MOJANG_CREATE_WORLD_SCREEN, "openFresh",
                     WorldStemPrewarmer.DESC_CREATE_WORLD_OPEN_FRESH,
                     "a", "(Lfgo;Lfod;)V"));
-                SymbolTable sym21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, e21));
+                SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e21));
                 HostCoreAgent.CoreClassTransformer srvTx = new HostCoreAgent.CoreClassTransformer(
                     HostAbi.MC_1_21_1, false, true, sym21, null, null, diag);
                 check(!srvTx.mayTransformClass("ftm"), "dedicated server skips ftm");
@@ -9292,7 +9202,7 @@ public final class MinecraftAdapter21Test {
     ) throws Exception {
         FakeWsp.reset();
         String pfx = FakeWsp.class.getName().replace('.', '/') + "$";
-        List<RawEntry> es = new ArrayList<RawEntry>();
+        List<MvEntry> es = new ArrayList<MvEntry>();
         es.add(rawClass(WorldStemPrewarmer.MOJANG_UTIL, pfx + "Util"));
         es.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, pfx + "Server"));
         es.add(rawClass(WorldStemPrewarmer.MOJANG_COMMAND_SELECTION, pfx + "CmdSel"));
@@ -9359,7 +9269,7 @@ public final class MinecraftAdapter21Test {
         es.add(rawMethod(WorldStemPrewarmer.MOJANG_RESULT_FACTORY, "create",
             "(L" + WorldStemPrewarmer.MOJANG_CLOSEABLE_RM + ";L" + WorldStemPrewarmer.MOJANG_RELOADABLE_RESOURCES + ";L" + WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS + ";Ljava/lang/Object;)Ljava/lang/Object;", "create", ""));
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, es));
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, es));
         WorldStemPrewarmer pw = new WorldStemPrewarmer(sym, phases, diag, new Supplier<String>() {
             @Override
             public String get() {

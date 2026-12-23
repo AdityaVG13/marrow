@@ -885,7 +885,7 @@ public final class McptLowererTest {
         checkEq(2, wrPlan.headReturnVetos().size(), "companion reader enables UNCONDITIONAL_VOID");
 
         // Obfuscated MVMAP resolution (dte.a(Ljava/util/Map;)V) without setValue/trySetValue -> TAIL fallback.
-        SymbolTable mv = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable mv = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { "net/minecraft/world/level/block/state/StateHolder", "dte" } },
             new String[0][],
             new String[][] { {
@@ -907,7 +907,7 @@ public final class McptLowererTest {
         checkEq("a", dtePlan.hooks().get(0).methodName, "dte method mapped to a");
 
         // When MVMAP maps setValue + trySetValue on StateHolder, UNCONDITIONAL_VOID + 2 NON_NULL_REF readers are emitted.
-        SymbolTable mvFull = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable mvFull = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { "net/minecraft/world/level/block/state/StateHolder", "dte" } },
             new String[0][],
             new String[][] {
@@ -1048,7 +1048,7 @@ public final class McptLowererTest {
         check(ter3 == ter4, "ternary merged ARETURN deduplicated (false)");
 
         // Obfuscated return type via MVMAP (VoxelShape -> obf/Vs).
-        SymbolTable mv = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable mv = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { "net/minecraft/world/phys/shapes/Shapes", "obf/Sh" },
                 { "net/minecraft/world/phys/shapes/VoxelShape", "obf/Vs" }
@@ -1160,7 +1160,7 @@ public final class McptLowererTest {
         // plus PC-0 loop method with NON_NULL_REF LazyFieldInit!
         byte[] rawDf = buildStaticFieldAndPcZeroClass("obf/Df", "d");
         verify25(rawDf, "obf/Df orig", Collections.<String, byte[]>emptyMap());
-        SymbolTable mv = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable mv = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { "net/minecraft/util/datafix/DataFixers", "obf/Df" } },
             new String[][] { { "net/minecraft/util/datafix/DataFixers", "DATA_FIXER", "d", "Ljava/lang/String;" } },
             new String[][] { { "net/minecraft/util/datafix/DataFixers", "loopBuild", "(I)Ljava/lang/String;", "loopBuild", "(I)Ljava/lang/String;" } }));
@@ -1347,7 +1347,7 @@ public final class McptLowererTest {
         check(lowerer.transform(subCls, subBytes) == null, "invokespecial super.greet untouched");
 
         // Obfuscated MVMAP DataFixers.optimize (azx.a(Set) -> deferDataFixerOptimize(Set)).
-        SymbolTable mv = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable mv = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { "net/minecraft/util/datafix/DataFixers", "azx" } },
             new String[0][],
             new String[][] { {
@@ -1546,7 +1546,7 @@ public final class McptLowererTest {
             "26.1.2 server: zero STATE_HOLDER_UNVERIFIED");
 
         // 1.21.1 client with full obfuscated MVMAP: 14 active entries, 0 unresolved, 0 deferred.
-        SymbolTable mv121 = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable mv121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { "net/minecraft/world/level/block/state/StateHolder", "dte" },
                 { "net/minecraft/client/renderer/block/model/FaceBakery", "ggd" },
@@ -1613,7 +1613,7 @@ public final class McptLowererTest {
         check(!hasDiag(diag121, "PATCH_KIND_DEFERRED"), "1.21.1 client: zero PATCH_KIND_DEFERRED");
 
         // 1.7.10: 0 matching entries.
-        SymbolTable mv17 = SymbolTable.parse(buildMvmap(MC_1_7_10, new String[0][], new String[0][], new String[0][]));
+        SymbolTable mv17 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_7_10, new String[0][], new String[0][], new String[0][]));
         McptLowerer low17 = McptLowerer.compile(MC_1_7_10, false, true, mv17, table, new HostDiagRing());
         checkEq(0, low17.activeEntryCount(), "1.7.10: 0 active entries");
     }
@@ -1630,7 +1630,7 @@ public final class McptLowererTest {
         checkEq("foo/Bar", McptLowerer.refDescToInternal("Lfoo/Bar;"), "refDescToInternal class");
         checkEq("[I", McptLowerer.refDescToInternal("[I"), "refDescToInternal array");
 
-        SymbolTable empty121 = SymbolTable.parse(buildMvmap(MC_1_21_1, new String[0][], new String[0][], new String[0][]));
+        SymbolTable empty121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, new String[0][], new String[0][], new String[0][]));
         PatchTable missingReq = McptPatchReader.read(buildMcpt(Collections.singletonList(
             spec("net/minecraft/Missing", "m", "()V", RUNTIME_CLASS, "recordTail", "()V",
                 MC_1_21_1, MC_1_21_1, 0, McptPatchReader.FLAG_NONE, PatchKind.HEAD_HOOK))));
@@ -1938,7 +1938,7 @@ public final class McptLowererTest {
             if (Files.isRegularFile(jar21)) {
                 try (JarFile jf = new JarFile(jar21.toFile())) {
                     byte[] dteRaw = readJarEntry(jf, "dte.class");
-                    SymbolTable mv21 = SymbolTable.parse(buildMvmap(MC_1_21_1,
+                    SymbolTable mv21 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
                         new String[][] { { "net/minecraft/world/level/block/state/StateHolder", "dte" } },
                         new String[0][],
                         new String[][] {
@@ -1971,7 +1971,7 @@ public final class McptLowererTest {
                         "real 1.21.1 dte.setValue invokes 4-arg inline lookupNeighbour");
                     verify25WithJarFallback(dtePatched, "real 1.21.1 dte", jar21);
 
-                    SymbolTable mv21Full = SymbolTable.parse(buildMvmap(MC_1_21_1,
+                    SymbolTable mv21Full = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
                         new String[][] {
                             { "net/minecraft/util/datafix/DataFixers", "azx" },
                             { "net/minecraft/world/entity/Entity", "bsr" },
@@ -2559,78 +2559,6 @@ public final class McptLowererTest {
             }
         }
         return Integer.compare(ba.length, bb.length);
-    }
-
-    private static byte[] buildMvmap(int mcCode, String[][] classes, String[][] fields, String[][] methods) {
-        final class Rec {
-            final long hash;
-            final byte[] key;
-            final byte[] name;
-            final byte[] desc;
-            final int flags;
-
-            Rec(long hash, byte[] key, byte[] name, byte[] desc, int flags) {
-                this.hash = hash; this.key = key; this.name = name; this.desc = desc; this.flags = flags;
-            }
-        }
-        List<Rec> recs = new ArrayList<Rec>();
-        for (String[] c : classes) {
-            byte[] k = ("C\t" + c[0]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, c[1].getBytes(StandardCharsets.UTF_8), new byte[0], SymbolTable.KIND_CLASS));
-        }
-        for (String[] f : fields) {
-            byte[] k = ("F\t" + f[0] + "\t" + f[1]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, f[2].getBytes(StandardCharsets.UTF_8), f[3].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_FIELD));
-        }
-        for (String[] m : methods) {
-            byte[] k = ("M\t" + m[0] + "\t" + m[1] + "\t" + m[2]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k, m[3].getBytes(StandardCharsets.UTF_8), m[4].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_METHOD));
-        }
-        Collections.sort(recs, new Comparator<Rec>() {
-            @Override
-            public int compare(Rec a, Rec b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                if (c != 0) return c;
-                int min = Math.min(a.key.length, b.key.length);
-                for (int i = 0; i < min; i++) {
-                    int d = (a.key[i] & 0xFF) - (b.key[i] & 0xFF);
-                    if (d != 0) return d;
-                }
-                return Integer.compare(a.key.length, b.key.length);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = recs.size();
-        byte[] out = new byte[SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, classes.length);
-        Xxh64.putLe32(out, 16, fields.length);
-        Xxh64.putLe32(out, 20, methods.length);
-        for (int i = 0; i < n; i++) {
-            Rec r = recs.get(i);
-            int ko = pool.size(); pool.write(r.key, 0, r.key.length);
-            int no = pool.size(); pool.write(r.name, 0, r.name.length);
-            int dOff = pool.size(); pool.write(r.desc, 0, r.desc.length);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            HostCoreRuntime.putLe64(out, off, r.hash);
-            Xxh64.putLe32(out, off + 8, ko);
-            Xxh64.putLe32(out, off + 12, r.key.length);
-            Xxh64.putLe32(out, off + 16, no);
-            Xxh64.putLe32(out, off + 20, r.name.length);
-            Xxh64.putLe32(out, off + 24, dOff);
-            Xxh64.putLe32(out, off + 28, r.desc.length);
-            Xxh64.putLe32(out, off + 32, r.flags);
-        }
-        byte[] pb = pool.toByteArray();
-        Xxh64.putLe32(out, 24, pb.length);
-        byte[] full = new byte[out.length + pb.length + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(out, 0, full, 0, out.length);
-        System.arraycopy(pb, 0, full, out.length, pb.length);
-        byte[] digest = Blake3.hash(full, 0, out.length + pb.length);
-        System.arraycopy(digest, 0, full, out.length + pb.length, SymbolTable.CHECKSUM_BYTES);
-        return full;
     }
 
     // --- Class loading & JDK 24+ ClassFile.verify() ---
@@ -3348,7 +3276,7 @@ public final class McptLowererTest {
         }
 
         // 7. Non-identity MVMAP without setValueInternal/neighbors skips cleanly without TAIL_HOOK duplication.
-        SymbolTable partialSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable partialSym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { shInternal, "fake/StateHolderObf" } },
             new String[0][],
             new String[][] { { shInternal, "initializeNeighbors", "([[Ljava/lang/Object;)V", "initNbrs", "([[Ljava/lang/Object;)V" } }));
@@ -3368,7 +3296,7 @@ public final class McptLowererTest {
 
         // 8. Non-identity MVMAP with full setValueInternal + neighbors + owner lowers and verifies.
         String fakeProp = "fake/PropObf";
-        SymbolTable fullSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable fullSym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { shInternal, "fake/StateHolderObf" },
                 { propInternal, fakeProp }
@@ -3486,7 +3414,7 @@ public final class McptLowererTest {
                 McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
                 PatchKind.HEAD_VETO)
         )));
-        SymbolTable partialSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable partialSym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { shInternal, "fake/StateHolderPartial" },
                 { propInternal, "fake/PropPartial" }
@@ -3522,7 +3450,7 @@ public final class McptLowererTest {
                 McptPatchReader.FLAG_NONE,
                 PatchKind.LAZY_FIELD_INIT)
         )));
-        SymbolTable partialLazySym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable partialLazySym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { shInternal, "fake/StateHolderLazyPartial" } },
             new String[0][],
             new String[][] {
@@ -3551,7 +3479,7 @@ public final class McptLowererTest {
                 McptPatchReader.FLAG_PASS_THIS | McptPatchReader.FLAG_PASS_ARGS,
                 PatchKind.HEAD_VETO)
         )));
-        SymbolTable popPartialSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable popPartialSym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { shInternal, "fake/StateHolderPopPartial" },
                 { propInternal, "fake/PropPopPartial" }
@@ -3569,7 +3497,7 @@ public final class McptLowererTest {
         checkEq(2, popPartialPlan.hooks().size(), "hasProperty HEAD_VETO + populateNeighbours TAIL_HOOK");
 
         // All three mapped in MVMAP, but classfile only has populateNeighbours + setValue (no trySetValue).
-        SymbolTable popFullSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable popFullSym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { shInternal, "fake/StateHolderPopMissing" },
                 { propInternal, "fake/PropPopMissing" }
@@ -3701,7 +3629,7 @@ public final class McptLowererTest {
         String obfSh = "fake/StateHolderPopUnrel";
         String obfProp = "fake/PropPopUnrel";
         String obfSetDesc = "(L" + obfProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
-        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { shInternal, obfSh },
                 { propInternal, obfProp }
@@ -3844,7 +3772,7 @@ public final class McptLowererTest {
         String obfSetDesc = "(L" + obfProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
 
         // Both setValue and trySetValue resolve to identical key setVal + obfSetDesc.
-        SymbolTable dupSym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable dupSym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { shInternal, obfSh },
                 { propInternal, obfProp }
@@ -3991,7 +3919,7 @@ public final class McptLowererTest {
         String obfSetDesc = "(L" + obfProp + ";Ljava/lang/Comparable;)Ljava/lang/Object;";
         String vesselRt = "com/marrow/bridge/VesselRuntime";
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { shInternal, obfSh }, { propInternal, obfProp } },
             new String[0][],
             new String[][] {
@@ -4211,7 +4139,7 @@ public final class McptLowererTest {
         df121Cb.addMethod(0x0009, "a", "()L" + dfuFixer + ";", 1, 0, aBody.toByteArray(), null);
         byte[] df121Raw = df121Cb.toBytes();
 
-        SymbolTable sym121 = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable sym121 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] { { mojangDf, obfDf } },
             new String[][] { { mojangDf, "DATA_FIXER", "d", "L" + dfuResult + ";" } },
             new String[][] { { mojangDf, "createFixerUpper", "()L" + dfuResult + ";", "b", "()L" + dfuResult + ";" } }));
@@ -4433,7 +4361,7 @@ public final class McptLowererTest {
         byte[] berdRaw = buildRendererDispatcherClass(obfBerd, "d", obfBe, obfBet, "r", obfBer, false);
         byte[] erdRaw = buildRendererDispatcherClass(obfErd, "h", obfEnt, obfEt, "am", obfEr, true);
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { "net/minecraft/world/entity/Entity", obfEnt },
                 { "net/minecraft/world/entity/EntityType", obfEt },
@@ -5038,7 +4966,7 @@ public final class McptLowererTest {
         staticEpCb.addField(0x0009, "marrow$rendererEpoch", "I");
         byte[] staticEpRaw = staticEpCb.toBytes();
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { "net/minecraft/world/level/block/entity/BlockEntity", obfBe },
                 { "net/minecraft/world/level/block/entity/BlockEntityType", obfBet },
@@ -5320,7 +5248,7 @@ public final class McptLowererTest {
         staticEpCb.addField(0x0009, "marrow$rendererEpoch", "I");
         final byte[] staticEpRaw = staticEpCb.toBytes();
 
-        SymbolTable sym = SymbolTable.parse(buildMvmap(MC_1_21_1,
+        SymbolTable sym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
             new String[][] {
                 { "net/minecraft/world/level/block/entity/BlockEntity", obfBe },
                 { "net/minecraft/world/level/block/entity/BlockEntityType", obfBet },
@@ -5749,7 +5677,7 @@ public final class McptLowererTest {
         Path jar21 = prism.resolve("libraries").resolve("com").resolve("mojang").resolve("minecraft")
             .resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
         if (Files.isRegularFile(jar21)) {
-            SymbolTable mv21 = SymbolTable.parse(buildMvmap(MC_1_21_1,
+            SymbolTable mv21 = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1,
                 new String[][] {
                     { "net/minecraft/world/level/lighting/LevelLightEngine", "eot" },
                     { "net/minecraft/client/renderer/blockentity/BlockEntityRenderDispatcher", "ggy" },

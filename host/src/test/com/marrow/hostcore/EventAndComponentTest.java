@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.ComponentInternBridge.DecodedDelta;
 import com.marrow.hostcore.ComponentInternBridge.DeltaSink;
@@ -27,7 +28,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -4345,166 +4345,95 @@ public final class EventAndComponentTest {
             });
         }
 
-        SymbolTable buildSymbols(int mcCode) throws IOException {
+        SymbolTable buildSymbols(int mcCode) {
             String pRes = DfuStubResLoc.class.getName().replace('.', '/');
             String pReg = DfuStubRegistry.class.getName().replace('.', '/');
             String idMojang = isModern26
                     ? McComponentSerializers.MOJANG_IDENTIFIER
                     : McComponentSerializers.MOJANG_RESOURCE_LOCATION;
             String lookupMethod = isModern26 ? "getValue" : "get";
-            List<String[]> rows = new ArrayList<String[]>();
-            rows.add(new String[] { "C\t" + idMojang, pRes, "", String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE, I_TYPE, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_REGISTRY, pReg, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH, I_PATCH, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER, I_BUILDER, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_ITEM_STACK, I_STACK, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "F\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tEMPTY", "EMPTY",
-                    "L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_FIELD | SymbolTable.FLAG_STATIC) });
-            rows.add(new String[] {
+            List<MvEntry> rows = new ArrayList<MvEntry>();
+            rows.add(new MvEntry("C\t" + idMojang, pRes, "", SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE, I_TYPE, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_REGISTRY, pReg, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH, I_PATCH, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER, I_BUILDER, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_ITEM_STACK, I_STACK, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("F\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tEMPTY", "EMPTY",
+                    "L" + I_PATCH + ";", SymbolTable.KIND_FIELD | SymbolTable.FLAG_STATIC));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + "\tcodec\t()L" + I_CODEC + ";",
-                    "codec", "()L" + I_CODEC + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "codec", "()L" + I_CODEC + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_ITEM_STACK + "\tgetComponentsPatch\t()L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";",
-                    "getComponentsPatch", "()L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "getComponentsPatch", "()L" + I_PATCH + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tisEmpty\t()Z",
-                    "isEmpty", "()Z", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "isEmpty", "()Z", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tentrySet\t()Ljava/util/Set;",
-                    "entrySet", "()Ljava/util/Set;", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "entrySet", "()Ljava/util/Set;", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tbuilder\t()L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
                     "builder", "()L" + I_BUILDER + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tset\t(L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";Ljava/lang/Object;)L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
                     "set", "(L" + I_TYPE + ";Ljava/lang/Object;)L" + I_BUILDER + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tremove\t(L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";)L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
-                    "remove", "(L" + I_TYPE + ";)L" + I_BUILDER + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "remove", "(L" + I_TYPE + ";)L" + I_BUILDER + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tbuild\t()L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";",
-                    "build", "()L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "build", "()L" + I_PATCH + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_REGISTRY + "\tgetKey\t(Ljava/lang/Object;)L" + idMojang + ";",
-                    "getKey", "(Ljava/lang/Object;)L" + pRes + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "getKey", "(Ljava/lang/Object;)L" + pRes + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_REGISTRY + "\t" + lookupMethod + "\t(L" + idMojang
                             + ";)Ljava/lang/Object;",
-                    lookupMethod, "(L" + pRes + ";)Ljava/lang/Object;", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    lookupMethod, "(L" + pRes + ";)Ljava/lang/Object;", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + idMojang + "\ttryParse\t(Ljava/lang/String;)L" + idMojang + ";",
                     "tryParse", "(Ljava/lang/String;)L" + pRes + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
+                    SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC));
             String iHolders = isModern26 ? I_HOLDERS_26 : I_HOLDERS_21;
             String iSrv = isModern26 ? I_SRV_26 : I_SRV_21;
             String iConn = isModern26 ? I_CONN_26 : I_CONN_21;
-            rows.add(new String[] { "C\tnet/minecraft/core/HolderLookup$Provider", iHolders, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\tnet/minecraft/client/Minecraft", I_MC, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\tnet/minecraft/server/MinecraftServer", iSrv, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\tnet/minecraft/client/multiplayer/ClientPacketListener", iConn, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] {
+            rows.add(new MvEntry("C\tnet/minecraft/core/HolderLookup$Provider", iHolders, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\tnet/minecraft/client/Minecraft", I_MC, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\tnet/minecraft/server/MinecraftServer", iSrv, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\tnet/minecraft/client/multiplayer/ClientPacketListener", iConn, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry(
                     "M\tnet/minecraft/client/Minecraft\tgetInstance\t()Lnet/minecraft/client/Minecraft;",
                     "getInstance", "()L" + I_MC + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC));
+            rows.add(new MvEntry(
                     "M\tnet/minecraft/client/Minecraft\tgetSingleplayerServer\t()Lnet/minecraft/client/server/IntegratedServer;",
                     "getSingleplayerServer", "()Ljava/lang/Object;",
-                    String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\tnet/minecraft/client/Minecraft\tgetConnection\t()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
                     "getConnection", "()Ljava/lang/Object;",
-                    String.valueOf(SymbolTable.KIND_METHOD) });
-            Collections.sort(rows, new Comparator<String[]>() {
-                @Override
-                public int compare(String[] a, String[] b) {
-                    int c = Long.compareUnsigned(Xxh64.hash(a[0]), Xxh64.hash(b[0]));
-                    return c != 0 ? c : a[0].compareTo(b[0]);
-                }
-            });
-            ByteArrayOutputStream pool = new ByteArrayOutputStream();
-            int n = rows.size();
-            int[] ko = new int[n];
-            int[] kl = new int[n];
-            int[] no = new int[n];
-            int[] nl = new int[n];
-            int[] doff = new int[n];
-            int[] dl = new int[n];
-            int cc = 0;
-            int fc = 0;
-            int mc = 0;
-            for (int i = 0; i < n; i++) {
-                String[] r = rows.get(i);
-                byte[] kb = r[0].getBytes(StandardCharsets.UTF_8);
-                byte[] nb = r[1].getBytes(StandardCharsets.UTF_8);
-                byte[] db = r[2].getBytes(StandardCharsets.UTF_8);
-                ko[i] = pool.size();
-                kl[i] = kb.length;
-                pool.write(kb);
-                no[i] = pool.size();
-                nl[i] = nb.length;
-                pool.write(nb);
-                if (db.length > 0) {
-                    doff[i] = pool.size();
-                    dl[i] = db.length;
-                    pool.write(db);
-                }
-                int kind = Integer.parseInt(r[3]) & SymbolTable.KIND_MASK;
-                if (kind == SymbolTable.KIND_CLASS) {
-                    cc++;
-                } else if (kind == SymbolTable.KIND_FIELD) {
-                    fc++;
-                } else {
-                    mc++;
-                }
-            }
-            byte[] poolBytes = pool.toByteArray();
-            int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-            byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-            byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-            System.arraycopy(magic, 0, out, 0, 8);
-            Xxh64.putLe32(out, 8, mcCode);
-            Xxh64.putLe32(out, 12, cc);
-            Xxh64.putLe32(out, 16, fc);
-            Xxh64.putLe32(out, 20, mc);
-            Xxh64.putLe32(out, 24, poolBytes.length);
-            for (int i = 0; i < n; i++) {
-                String[] r = rows.get(i);
-                long h = Xxh64.hash(r[0]);
-                int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-                Xxh64.putLe32(out, off, (int) h);
-                Xxh64.putLe32(out, off + 4, (int) (h >>> 32));
-                Xxh64.putLe32(out, off + 8, ko[i]);
-                Xxh64.putLe32(out, off + 12, kl[i]);
-                Xxh64.putLe32(out, off + 16, no[i]);
-                Xxh64.putLe32(out, off + 20, nl[i]);
-                Xxh64.putLe32(out, off + 24, doff[i]);
-                Xxh64.putLe32(out, off + 28, dl[i]);
-                Xxh64.putLe32(out, off + 32, Integer.parseInt(r[3]));
-            }
-            System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES,
-                    poolBytes.length);
-            byte[] digest = Blake3.hash(out, 0, bodyLen);
-            System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-            return SymbolTable.parse(out);
+                    SymbolTable.KIND_METHOD));
+            return SymbolTable.parse(SyntheticMvmap.encode(mcCode, rows));
         }
     }
 

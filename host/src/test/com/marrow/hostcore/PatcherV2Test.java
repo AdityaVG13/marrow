@@ -30,7 +30,6 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 
 import static com.marrow.hostcore.ClassFilePatcherV2.ACC_FINAL;
-import static com.marrow.hostcore.ClassFilePatcherV2.ACC_INTERFACE;
 import static com.marrow.hostcore.ClassFilePatcherV2.ACC_PRIVATE;
 import static com.marrow.hostcore.ClassFilePatcherV2.ACC_PUBLIC;
 import static com.marrow.hostcore.ClassFilePatcherV2.ACC_STATIC;
@@ -4254,7 +4253,7 @@ public final class PatcherV2Test {
         check(Mc21PatchPlan.patchLivingEntityHurt(new byte[24], "hurt", "(Ljava/lang/Object;Ljava/lang/Object;F)Z") == null,
             "patchLivingEntityHurt(two-ref descriptor) returns null");
 
-        SymbolTable emptySym = SymbolTable.parse(buildMvmapForTest(MC_1_21_1, new String[0][], new String[0][]));
+        SymbolTable emptySym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, new String[0][], new String[0][], new String[0][]));
         Mc21PatchPlan emptyPlan = Mc21PatchPlan.resolve(emptySym, false, false, null);
         check(emptyPlan.auxiliaryClassPlans().isEmpty(), "empty MVMAP has 0 auxiliary class plans");
         check(emptyPlan.auxiliaryClassPlanByMojang(Mc21PatchPlan.MOJANG_LIVING_ENTITY) == null,
@@ -4332,12 +4331,12 @@ public final class PatcherV2Test {
         byte[] cmdRaw = buildSyntheticCommandsClass(cmdCls, cmdDesc);
         byte[] livRaw = buildSyntheticLivingClass(livCls, livDesc);
 
-        SymbolTable synthSym = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable synthSym = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_21_1,
             new String[][] {
                 { Mc21PatchPlan.MOJANG_COMMANDS, cmdCls },
                 { Mc21PatchPlan.MOJANG_LIVING_ENTITY, livCls }
-            },
+            }, new String[0][],
             new String[][] {
                 { Mc21PatchPlan.MOJANG_COMMANDS, "performCommand", cmdDesc, "performCommand", cmdDesc },
                 { Mc21PatchPlan.MOJANG_LIVING_ENTITY, "hurt",
@@ -4558,12 +4557,12 @@ public final class PatcherV2Test {
             if (cmdTarget == null || livTarget == null) {
                 return;
             }
-            SymbolTable realSym = SymbolTable.parse(buildMvmapForTest(
+            SymbolTable realSym = SymbolTable.parse(SyntheticMvmap.encode(
                 MC_1_21_1,
                 new String[][] {
                     { Mc21PatchPlan.MOJANG_COMMANDS, cmdTarget[0] },
                     { Mc21PatchPlan.MOJANG_LIVING_ENTITY, livTarget[0] }
-                },
+                }, new String[0][],
                 new String[][] {
                     { Mc21PatchPlan.MOJANG_COMMANDS, "performCommand", cmdDesc, cmdTarget[1], cmdTarget[2] },
                     { Mc21PatchPlan.MOJANG_LIVING_ENTITY, "hurt",
@@ -4863,88 +4862,6 @@ public final class PatcherV2Test {
         return null;
     }
 
-    private static byte[] buildMvmapForTest(int mcCode, String[][] classes, String[][] methods) {
-        final class Rec {
-            final long hash;
-            final byte[] key;
-            final byte[] name;
-            final byte[] desc;
-            final int flags;
-            Rec(long hash, byte[] key, byte[] name, byte[] desc, int flags) {
-                this.hash = hash;
-                this.key = key;
-                this.name = name;
-                this.desc = desc;
-                this.flags = flags;
-            }
-        }
-        List<Rec> recs = new ArrayList<Rec>(classes.length + methods.length);
-        for (int i = 0; i < classes.length; i++) {
-            byte[] k = ("C\t" + classes[i][0]).getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k,
-                classes[i][1].getBytes(StandardCharsets.UTF_8), new byte[0], SymbolTable.KIND_CLASS));
-        }
-        for (int i = 0; i < methods.length; i++) {
-            byte[] k = ("M\t" + methods[i][0] + "\t" + methods[i][1] + "\t" + methods[i][2])
-                .getBytes(StandardCharsets.UTF_8);
-            recs.add(new Rec(Xxh64.hash(k, 0L), k,
-                methods[i][3].getBytes(StandardCharsets.UTF_8),
-                methods[i][4].getBytes(StandardCharsets.UTF_8), SymbolTable.KIND_METHOD));
-        }
-        Collections.sort(recs, new java.util.Comparator<Rec>() {
-            @Override
-            public int compare(Rec a, Rec b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                if (c != 0) {
-                    return c;
-                }
-                int min = Math.min(a.key.length, b.key.length);
-                for (int i = 0; i < min; i++) {
-                    int d = (a.key[i] & 0xFF) - (b.key[i] & 0xFF);
-                    if (d != 0) {
-                        return d;
-                    }
-                }
-                return Integer.compare(a.key.length, b.key.length);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = recs.size();
-        byte[] out = new byte[SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, classes.length);
-        Xxh64.putLe32(out, 16, 0);
-        Xxh64.putLe32(out, 20, methods.length);
-        for (int i = 0; i < n; i++) {
-            Rec r = recs.get(i);
-            int ko = pool.size();
-            pool.write(r.key, 0, r.key.length);
-            int no = pool.size();
-            pool.write(r.name, 0, r.name.length);
-            int dOff = pool.size();
-            pool.write(r.desc, 0, r.desc.length);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            HostCoreRuntime.putLe64(out, off, r.hash);
-            Xxh64.putLe32(out, off + 8, ko);
-            Xxh64.putLe32(out, off + 12, r.key.length);
-            Xxh64.putLe32(out, off + 16, no);
-            Xxh64.putLe32(out, off + 20, r.name.length);
-            Xxh64.putLe32(out, off + 24, dOff);
-            Xxh64.putLe32(out, off + 28, r.desc.length);
-            Xxh64.putLe32(out, off + 32, r.flags);
-        }
-        byte[] poolBytes = pool.toByteArray();
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        byte[] full = new byte[out.length + poolBytes.length + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(out, 0, full, 0, out.length);
-        System.arraycopy(poolBytes, 0, full, out.length, poolBytes.length);
-        byte[] digest = Blake3.hash(full, 0, out.length + poolBytes.length);
-        System.arraycopy(digest, 0, full, out.length + poolBytes.length, SymbolTable.CHECKSUM_BYTES);
-        return full;
-    }
-
     private static void testOldLightingShadeBypass() throws Exception {
         final String dirDesc = "Ljava/lang/Object;";
         final String shadeDesc = "(" + dirDesc + "Z)F";
@@ -4996,7 +4913,7 @@ public final class PatcherV2Test {
             "patchClientLevelGetShade declines Code RuntimeVisibleTypeAnnotations");
 
         // 2. Mc21PatchPlan resolution preserves exact primary counts and supports partial/identity MVMAPs.
-        SymbolTable emptySym = SymbolTable.parse(buildMvmapForTest(MC_1_21_1, new String[0][], new String[0][]));
+        SymbolTable emptySym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, new String[0][], new String[0][], new String[0][]));
         check(Mc21PatchPlan.patchClientLevelGetShade(synthStraight, emptySym) == null,
             "patchClientLevelGetShade(empty MVMAP) returns null");
 
@@ -5019,14 +4936,14 @@ public final class PatcherV2Test {
             "identity ClientLevel ClassPlan.patch getShade bypass is idempotent");
 
         // Partial MVMAP with ClientLevel + onChunkLoaded + unload + getShade (empty desc exercises remapDescriptorStrict).
-        SymbolTable fullClSym = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable fullClSym = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_21_1,
             new String[][] {
                 { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "test/FakeClientLevel" },
                 { Mc21PatchPlan.MOJANG_DIRECTION, "java/lang/Object" },
                 { Mc21PatchPlan.MOJANG_CHUNK_POS, "java/lang/Object" },
                 { Mc21PatchPlan.MOJANG_LEVEL_CHUNK, "java/lang/Object" }
-            },
+            }, new String[0][],
             new String[][] {
                 { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "onChunkLoaded",
                     "(L" + Mc21PatchPlan.MOJANG_CHUNK_POS + ";)V", "onLoad", "(Ljava/lang/Object;)V" },
@@ -5055,9 +4972,9 @@ public final class PatcherV2Test {
         }
 
         // Minimal MVMAP with only ClientLevel + getShade attaches an auxiliary client-only plan.
-        SymbolTable minClSym = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable minClSym = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_21_1,
-            new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, synthName } },
+            new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, synthName } }, new String[0][],
             new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getShade", mojangShadeDesc, "getShade", shadeDesc } }
         ));
         Mc21PatchPlan minClientPlan = Mc21PatchPlan.resolve(minClSym, false, false, null);
@@ -5256,9 +5173,9 @@ public final class PatcherV2Test {
                 String[] target = locateClientLevelGetShade121(jf);
                 check(target != null, "located real 1.21.1 ClientLevel.getShade without obfuscated literals");
                 if (target != null) {
-                    SymbolTable realSym = SymbolTable.parse(buildMvmapForTest(
+                    SymbolTable realSym = SymbolTable.parse(SyntheticMvmap.encode(
                         MC_1_21_1,
-                        new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, target[0] } },
+                        new String[][] { { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, target[0] } }, new String[0][],
                         new String[][] {
                             { Mc21PatchPlan.MOJANG_CLIENT_LEVEL, "getShade", mojangShadeDesc, target[1], target[2] }
                         }
@@ -5878,13 +5795,13 @@ public final class PatcherV2Test {
             "rebuild patch declines cancel-only when doTask is absent");
 
         // 2. MVMAP resolution (empty, cancel-only, identity, minimal with remapDescriptorStrict, dedicated server).
-        SymbolTable emptySym = SymbolTable.parse(buildMvmapForTest(MC_1_21_1, new String[0][], new String[0][]));
+        SymbolTable emptySym = SymbolTable.parse(SyntheticMvmap.encode(MC_1_21_1, new String[0][], new String[0][], new String[0][]));
         check(Mc21PatchPlan.patchSectionRebuildTask(fixtureRaw, emptySym) == null,
             "rebuild patch returns null for empty MVMAP");
         String fixtureInternal = RebuildTaskFixture.class.getName().replace('.', '/');
-        SymbolTable cancelOnlySym = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable cancelOnlySym = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_21_1,
-            new String[][] { { mojangRebuild, fixtureInternal } },
+            new String[][] { { mojangRebuild, fixtureInternal } }, new String[0][],
             new String[][] { { mojangRebuild, "cancel", "()V", "cancel", "()V" } }
         ));
         Mc21PatchPlan cancelOnlyPlan = Mc21PatchPlan.resolve(cancelOnlySym, false, false, null);
@@ -5903,12 +5820,12 @@ public final class PatcherV2Test {
             "identity dedicated-server plan omits RebuildTask auxiliary plan");
 
         // Empty runtime descriptor exercises remapDescriptorStrict with SectionBufferBuilderPack.
-        SymbolTable minSym = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable minSym = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_21_1,
             new String[][] {
                 { mojangRebuild, fixtureInternal },
                 { mojangPack, "java/lang/Object" }
-            },
+            }, new String[0][],
             new String[][] {
                 { mojangRebuild, "doTask", mojangDoDesc, "doTask", "" },
                 { mojangRebuild, "cancel", "()V", "cancel", "" }
@@ -5924,9 +5841,9 @@ public final class PatcherV2Test {
         // Verify PlanTransformer on a non-excluded internal class name (com/marrow/ is excluded by HostCoreAgent).
         String txName = "test/GenRebuildTx";
         byte[] txRaw = buildSynthRebuildTask(52, txName, false, false, false);
-        SymbolTable txSym = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable txSym = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_21_1,
-            new String[][] { { mojangRebuild, txName }, { mojangPack, "java/lang/Object" } },
+            new String[][] { { mojangRebuild, txName }, { mojangPack, "java/lang/Object" } }, new String[0][],
             new String[][] {
                 { mojangRebuild, "doTask", mojangDoDesc, "doTask", "" },
                 { mojangRebuild, "cancel", "()V", "cancel", "" }
@@ -6195,9 +6112,9 @@ public final class PatcherV2Test {
             check(target != null, "located real 1.21.1 RebuildTask without obfuscated literals");
             if (target != null) {
                 // target = [rtClass, doName, doDesc, cancelName]
-                SymbolTable realSym = SymbolTable.parse(buildMvmapForTest(
+                SymbolTable realSym = SymbolTable.parse(SyntheticMvmap.encode(
                     MC_1_21_1,
-                    new String[][] { { mojangRebuild, target[0] } },
+                    new String[][] { { mojangRebuild, target[0] } }, new String[0][],
                     new String[][] {
                         { mojangRebuild, "doTask", mojangDoDesc, target[1], target[2] },
                         { mojangRebuild, "cancel", "()V", target[3], "()V" }
@@ -6530,13 +6447,13 @@ public final class PatcherV2Test {
         String hDesc = "(Ljava/lang/Object;L" + pName + ";IIII)V";
         String mojangHDesc = "(Lnet/minecraft/world/World;Lnet/minecraft/entity/player/EntityPlayer;IIII)V";
 
-        SymbolTable sym17 = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable sym17 = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_7_10,
             new String[][] {
                 { Mc17PatchPlan.MC_BLOCK, b17Name },
                 { "net/minecraft/world/World", "java/lang/Object" },
                 { "net/minecraft/entity/player/EntityPlayer", pName },
-            },
+            }, new String[0][],
             new String[][] {
                 { Mc17PatchPlan.MC_BLOCK, "harvestBlock", mojangHDesc, "harvestBlock", hDesc },
             }
@@ -6592,11 +6509,11 @@ public final class PatcherV2Test {
         String mojangDrDesc = "(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;"
             + "Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntity;"
             + "Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/item/ItemStack;)V";
-        SymbolTable sym21 = SymbolTable.parse(buildMvmapForTest(
+        SymbolTable sym21 = SymbolTable.parse(SyntheticMvmap.encode(
             MC_1_21_1,
             new String[][] {
                 { Mc21PatchPlan.MOJANG_BLOCK, bModName },
-            },
+            }, new String[0][],
             new String[][] {
                 { Mc21PatchPlan.MOJANG_BLOCK, "dropResources", mojangDrDesc, "dropResources", drDesc },
             }

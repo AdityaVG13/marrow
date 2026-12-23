@@ -1,7 +1,7 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.VanillaRegistryCatalog.CatalogEntry;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractSet;
@@ -9,7 +9,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -791,13 +790,13 @@ public final class VanillaRegistryCatalogTest {
         check(hasDiag(dNull, VanillaRegistryCatalog.DIAG_REGISTRY_MISSING), "null syms logs VCAT_REGISTRY_MISSING");
 
         HostDiagRing d17 = new HostDiagRing();
-        SymbolTable empty17 = buildMvmap(HostAbi.MC_1_7_10, Collections.<MvEntry>emptyList());
+        SymbolTable empty17 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, Collections.<MvEntry>emptyList()));
         checkEq(0, VanillaRegistryCatalog.collectFromRegistries(HostAbi.MC_1_7_10, empty17, null, d17).size(),
             "1.7.10 missing Item returns empty");
         check(hasDiag(d17, VanillaRegistryCatalog.DIAG_REGISTRY_MISSING), "1.7.10 missing logs VCAT_REGISTRY_MISSING");
 
         HostDiagRing d21 = new HostDiagRing();
-        SymbolTable empty21 = buildMvmap(HostAbi.MC_1_21_1, Collections.<MvEntry>emptyList());
+        SymbolTable empty21 = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, Collections.<MvEntry>emptyList()));
         checkEq(0, VanillaRegistryCatalog.collectFromRegistries(HostAbi.MC_1_21_1, empty21, null, d21).size(),
             "1.21.1 missing BuiltInRegistries returns empty");
         check(hasDiag(d21, VanillaRegistryCatalog.DIAG_REGISTRY_MISSING), "1.21.1 missing logs VCAT_REGISTRY_MISSING");
@@ -822,7 +821,7 @@ public final class VanillaRegistryCatalogTest {
         addField(mv21, "net/minecraft/core/registries/BuiltInRegistries", "FLUID", "fFluids", true);
         HostDiagRing dBothNull = new HostDiagRing();
         checkEq(0, VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_21_1, buildMvmap(HostAbi.MC_1_21_1, mv21), loader(), dBothNull).size(),
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, mv21)), loader(), dBothNull).size(),
             "null ITEM and FLUID returns empty");
         check(hasDiag(dBothNull, VanillaRegistryCatalog.DIAG_REGISTRY_MISSING), "both null logs VCAT_REGISTRY_MISSING");
 
@@ -833,7 +832,7 @@ public final class VanillaRegistryCatalogTest {
         addField(mv17, "net/minecraft/item/Item", "itemRegistry", "fItemReg", true);
         HostDiagRing d17Null = new HostDiagRing();
         checkEq(0, VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_7_10, buildMvmap(HostAbi.MC_1_7_10, mv17), loader(), d17Null).size(),
+            HostAbi.MC_1_7_10, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, mv17)), loader(), d17Null).size(),
             "null 1.7.10 itemRegistry returns empty");
         check(hasDiag(d17Null, VanillaRegistryCatalog.DIAG_REGISTRY_MISSING), "null 1.7.10 reg logs VCAT_REGISTRY_MISSING");
     }
@@ -876,7 +875,7 @@ public final class VanillaRegistryCatalogTest {
         FakeBuiltIn21.fTabs = tabs;
 
         List<MvEntry> mv = baseMv21(true, false, false, false);
-        SymbolTable syms = buildMvmap(HostAbi.MC_1_21_1, mv);
+        SymbolTable syms = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, mv));
         HostDiagRing diag = new HostDiagRing();
 
         List<CatalogEntry> got = VanillaRegistryCatalog.collectFromRegistries(HostAbi.MC_1_21_1, syms, loader(), diag);
@@ -941,7 +940,7 @@ public final class VanillaRegistryCatalogTest {
         List<MvEntry> mvEntrySet = baseMv21(false, true, false, false);
         HostDiagRing diagEs = new HostDiagRing();
         List<CatalogEntry> gotEs = VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_21_1, buildMvmap(HostAbi.MC_1_21_1, mvEntrySet), loader(), diagEs);
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, mvEntrySet)), loader(), diagEs);
         checkEq(2, gotEs.size(), "entrySet collected 2 items");
         check(hasDiag(diagEs, VanillaRegistryCatalog.DIAG_REGISTRY_MISSING), "missing FLUID logged");
         checkEq("minecraft:diamond_sword", gotEs.get(0).id(), "sorted: diamond_sword before sand");
@@ -952,7 +951,7 @@ public final class VanillaRegistryCatalogTest {
         List<MvEntry> mvIter = baseMv21(false, false, true, false);
         HostDiagRing diagIt = new HostDiagRing();
         List<CatalogEntry> gotIt = VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_21_1, buildMvmap(HostAbi.MC_1_21_1, mvIter), loader(), diagIt);
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, mvIter)), loader(), diagIt);
         checkEq(2, gotIt.size(), "Iterable+getKey collected 2 items");
         checkEq("minecraft:sand", gotIt.get(1).id(), "sand collected via Iterable+getKey");
 
@@ -966,7 +965,7 @@ public final class VanillaRegistryCatalogTest {
             }
         }
         List<CatalogEntry> gotStruct = VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_21_1, buildMvmap(HostAbi.MC_1_21_1, mvStruct), loader(), new HostDiagRing());
+            HostAbi.MC_1_21_1, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_21_1, mvStruct)), loader(), new HostDiagRing());
         checkEq(2, gotStruct.size(), "structural Registry.key() discovery collected 2 items");
     }
 
@@ -983,7 +982,7 @@ public final class VanillaRegistryCatalogTest {
         FakeBuiltIn21.fTabs = null;
 
         List<MvEntry> mv26 = baseMv21(true, false, false, true);
-        SymbolTable syms = buildMvmap(HostAbi.MC_26_1_2, mv26);
+        SymbolTable syms = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, mv26));
         List<CatalogEntry> got = VanillaRegistryCatalog.collectFromRegistries(
             HostAbi.MC_26_1_2, syms, loader(), new HostDiagRing());
         checkEq(3, got.size(), "26.1.2 collected 2 items + 1 fluid");
@@ -1010,12 +1009,12 @@ public final class VanillaRegistryCatalogTest {
 
         // Path 1: getKeys() + getObject(String).
         List<CatalogEntry> gotKeys = VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_7_10, buildMvmap(HostAbi.MC_1_7_10, baseMv17(true)), loader(), new HostDiagRing());
+            HostAbi.MC_1_7_10, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, baseMv17(true))), loader(), new HostDiagRing());
         verify1710Result("getKeys+getObject", gotKeys);
 
         // Path 2: Iterable + getNameForObject(Object) (matches current builtin.blood).
         List<CatalogEntry> gotIter = VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_7_10, buildMvmap(HostAbi.MC_1_7_10, baseMv17(false)), loader(), new HostDiagRing());
+            HostAbi.MC_1_7_10, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, baseMv17(false))), loader(), new HostDiagRing());
         verify1710Result("Iterable+getNameForObject", gotIter);
 
         // Path 3: 1.7.10 CreativeTabs identity fallback when getTabLabel and getCreativeTab are unmapped.
@@ -1028,7 +1027,7 @@ public final class VanillaRegistryCatalogTest {
             }
         }
         List<CatalogEntry> gotNoLabel = VanillaRegistryCatalog.collectFromRegistries(
-            HostAbi.MC_1_7_10, buildMvmap(HostAbi.MC_1_7_10, mvNoTabLabel), loader(), new HostDiagRing());
+            HostAbi.MC_1_7_10, SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_1_7_10, mvNoTabLabel)), loader(), new HostDiagRing());
         verify1710Result("1.7.10 tab identity fallback", gotNoLabel);
     }
 
@@ -1160,22 +1159,6 @@ public final class VanillaRegistryCatalogTest {
         return mv;
     }
 
-    private static final class MvEntry {
-        final long hash;
-        final String key;
-        final String name;
-        final String desc;
-        final int flags;
-
-        MvEntry(String key, String name, String desc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.name = name;
-            this.desc = desc;
-            this.flags = flags;
-        }
-    }
-
     private static void addClass(List<MvEntry> mv, String mojang, Class<?> target) {
         mv.add(new MvEntry("C\t" + mojang, internal(target), "", SymbolTable.KIND_CLASS));
     }
@@ -1207,80 +1190,6 @@ public final class VanillaRegistryCatalogTest {
 
     private static ClassLoader loader() {
         return VanillaRegistryCatalogTest.class.getClassLoader();
-    }
-
-    private static SymbolTable buildMvmap(int mcCode, List<MvEntry> input) throws IOException {
-        List<MvEntry> list = new ArrayList<MvEntry>(input);
-        Collections.sort(list, new Comparator<MvEntry>() {
-            @Override
-            public int compare(MvEntry a, MvEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n];
-        int[] kl = new int[n];
-        int[] no = new int[n];
-        int[] nl = new int[n];
-        int[] doff = new int[n];
-        int[] dl = new int[n];
-        int cc = 0;
-        int fc = 0;
-        int mc = 0;
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.name.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.desc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size();
-            kl[i] = kb.length;
-            pool.write(kb);
-            no[i] = pool.size();
-            nl[i] = nb.length;
-            pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size();
-                dl[i] = db.length;
-                pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) {
-                cc++;
-            } else if (kind == SymbolTable.KIND_FIELD) {
-                fc++;
-            } else {
-                mc++;
-            }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return SymbolTable.parse(out);
     }
 
     private static Map<String, CatalogEntry> indexById(List<CatalogEntry> list) {
