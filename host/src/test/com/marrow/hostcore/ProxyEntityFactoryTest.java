@@ -1069,7 +1069,8 @@ public final class ProxyEntityFactoryTest {
     }
 
     public static void main(String[] args) throws Exception {
-        HostSuite.expectHostErrors("wrapDefaultAttributes (#1): java.lang.IllegalStateException: boom");
+        // The 1.21.1 runtimes here start without a symbol table on purpose.
+        HostSuite.expectHostErrors("wrapDefaultAttributes (#1): java.lang.IllegalStateException: boom", "MVMAP_EMPTY: ");
         if (args != null && args.length == 1 && "--test-final-suppliers".equals(args[0])) {
             testFinalSuppliersReplacementInline();
             System.out.println("[ProxyEntityFactoryTest] PASS_FINAL_SUPPLIERS: " + passed + " checks");
