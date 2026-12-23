@@ -2536,10 +2536,16 @@ public final class MinecraftAdapter21
         final MethodHandle getNvScale = adapt(hnd.mGrNightVisionScale, MT_F_OF);
         final MethodHandle getBlendFactor = hnd.mEffectGetBlendFactor;
         final MethodHandle getSkyFlash = hnd.mClientLevelSkyFlashTime;
+        final MethodHandle getGameRenderer = hnd.gMcGameRenderer;
+        final MethodHandle getLightTexture = hnd.mGrLightTexture;
+        final MethodHandle getLtUpdateNeeded = hnd.gLtUpdateNeeded;
+        final MethodHandle getScreen = hnd.gMcScreen;
+        final Class<?> clsReceivingScreen = hnd.clsReceivingLevelScreen;
         final boolean ready = getLevel != null && getPlayer != null && getOptions != null
             && getDim != null && getRkLoc != null && getDayTime != null
             && getRain != null && getThunder != null && getGammaOpt != null && getOptVal != null
-            && getNvHolder != null && getDarkHolder != null && hasEffect != null && getSkyFlash != null;
+            && getNvHolder != null && getDarkHolder != null && hasEffect != null && getSkyFlash != null
+            && getGameRenderer != null && getLightTexture != null && getLtUpdateNeeded != null;
         return new VesselSuite.LightmapKeyProvider() {
             private volatile CachedDimId cachedDim;
 
@@ -2548,11 +2554,28 @@ public final class MinecraftAdapter21
                 if (!ready || !Float.isFinite(partialTick) || outEnvKey1 == null || outEnvKey1.length < 1) {
                     return false;
                 }
+                if (lastWasReceivingScreen) {
+                    return false;
+                }
                 Object mc = minecraftInstance;
                 if (mc == null) {
                     return false;
                 }
                 try {
+                    // Fail open when LightTexture.updateLightTexture is false so HEAD_VETO never
+                    // caches an env key ahead of vanilla's early return and latches the initial
+                    // 0xFFFFFFFF lightmap (or a pre-pause/pre-tick state).
+                    Object gr = getGameRenderer.invokeExact(mc);
+                    Object lt = gr != null ? getLightTexture.invokeExact(gr) : null;
+                    if (lt == null || !(boolean) getLtUpdateNeeded.invokeExact(lt)) {
+                        return false;
+                    }
+                    if (clsReceivingScreen != null && getScreen != null) {
+                        Object screen = getScreen.invokeExact(mc);
+                        if (screen != null && clsReceivingScreen.isInstance(screen)) {
+                            return false;
+                        }
+                    }
                     Object lvl = getLevel.invokeExact(mc);
                     Object player = getPlayer.invokeExact(mc);
                     Object opts = getOptions.invokeExact(mc);
@@ -8145,6 +8168,7 @@ public final class MinecraftAdapter21
                 Object prevLvl = prevRef != null ? prevRef.get() : null;
                 if (lvl != prevLvl) {
                     this.lastObservedClientLevel = lvl != null ? new WeakReference<Object>(lvl) : null;
+                    VesselPatchHooks.invalidateRenderFactorCaches();
                     if (prevLvl != null || lvl == null) {
                         standingChunkIngestedThisWorld = false;
                         firstWorldFrameMarkedThisWorld = false;
@@ -9695,6 +9719,7 @@ public final class MinecraftAdapter21
                             }
                             this.lastWasReceivingScreen = false;
                             this.receivingScreenTicks = 0;
+                            VesselPatchHooks.invalidateRenderFactorCaches();
                             String line = runtime.worldLoadPhases().markReceivingScreenClosedAndFormat();
                             if (line != null) {
                                 System.out.println(line);
@@ -9713,6 +9738,7 @@ public final class MinecraftAdapter21
         if (this.lastWasReceivingScreen) {
             this.lastWasReceivingScreen = false;
             this.receivingScreenTicks = 0;
+            VesselPatchHooks.invalidateRenderFactorCaches();
             String line = runtime.worldLoadPhases().markReceivingScreenClosedAndFormat();
             if (line != null) {
                 System.out.println(line);
@@ -13962,6 +13988,7 @@ public final class MinecraftAdapter21
         final MethodHandle gAtlasLocationBlocks;
         final MethodHandle gLtDynamicTex;
         final MethodHandle gLtTexLoc;
+        final MethodHandle gLtUpdateNeeded;
         final MethodHandle mCamPos;
         final MethodHandle mCamXRot;
         final MethodHandle mCamYRot;
@@ -14355,6 +14382,16 @@ public final class MinecraftAdapter21
             gAtlasLocationBlocks = adapt(a.bindFieldGetter(cl, s, MOJANG_TEXTURE_ATLAS, "LOCATION_BLOCKS", true), MT_O_);
             gLtDynamicTex = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "lightTexture", false), MT_O_O);
             gLtTexLoc = adapt(a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "lightTextureLocation", false), MT_O_O);
+            MethodHandle ltUpdate = s.findField(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "updateLightTexture") != null
+                ? a.bindFieldGetter(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "updateLightTexture", false)
+                : null;
+            if (ltUpdate == null) {
+                Class<?> ltCls = a.resolveClass(cl, s, Mc21PatchPlan.MOJANG_LIGHT_TEXTURE);
+                if (ltCls != null) {
+                    ltUpdate = findUniqueFieldGetterByType(a.lookup, ltCls, boolean.class, false);
+                }
+            }
+            gLtUpdateNeeded = adapt(ltUpdate, MT_Z_O);
 
             mCamPos = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_CAMERA, "getPosition", "()L" + MOJANG_VEC3 + ";", false);
             mCamXRot = a.bindMethod(cl, s, Mc21PatchPlan.MOJANG_CAMERA, "getXRot", "()F", false);
