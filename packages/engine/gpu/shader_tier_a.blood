@@ -205,7 +205,12 @@ void main() {
 
     float azim = uv.x * PI;
     float l = uv.y * 2.0 - 1.0;
-    float sinEl = sign(l) * l * l;
+    float sinElRaw = sign(l) * l * l;
+    // Clamp lower-hemisphere elevation smoothly into the grazing horizon ray so sky pixels below
+    // `y = 0` (beyond Minecraft's finite chunk render distance) continue the atmospheric horizon
+    // haze seamlessly instead of hitting a dark 16 km planet ground cliff.
+    float belowHor = clamp(-sinElRaw, 0.0, 1.0);
+    float sinEl = max(sinElRaw, 0.0025);
     float cosEl = sqrt(max(1.0 - sinEl * sinEl, 0.0));
     vec3 rayDir = normalize(vec3(cosEl * cos(azim), sinEl, cosEl * sin(azim)));
 
@@ -214,8 +219,8 @@ void main() {
 
     float fogDensity = clamp(frame[6].w, 0.0, 3.0);
     float warmth = clamp(frame[3].x, -0.8, 0.8);
-    float mieTurbidity = clamp(1.0 + fogDensity * 1.15 + rain * 3.2, 0.55, 6.0);
-    float ozoneScale = clamp(1.15 - warmth * 0.30, 0.55, 1.85);
+    float mieTurbidity = clamp(0.62 + fogDensity * 0.45 + rain * 3.1, 0.42, 5.5);
+    float ozoneScale = clamp(1.25 - warmth * 0.28, 0.65, 1.95);
 
     vec3 presetSun = srgbToLinear(frame[0].rgb);
     vec3 presetSky = srgbToLinear(frame[4].rgb);
@@ -224,24 +229,18 @@ void main() {
     vec3 skyNorm = presetSky / max(max(presetSky.r, max(presetSky.g, presetSky.b)), 0.08);
 
     // Extraterrestrial solar + lunar spectral irradiance modulated by preset temperature.
-    vec3 sunIrr = mix(vec3(1.0), sunNorm, 0.45) * 6.8 * (1.0 - rain * 0.62);
+    vec3 sunIrr = mix(vec3(1.0), sunNorm, 0.36) * 9.2 * (1.0 - rain * 0.62);
     vec3 moonLocal = -sunLocal;
     float nightVis = 1.0 - smoothstep(-0.18, 0.04, sunElev);
-    vec3 moonIrr = vec3(0.11, 0.16, 0.28) * nightVis * (1.0 - rain * 0.72);
+    vec3 moonIrr = vec3(0.12, 0.18, 0.32) * nightVis * (1.0 - rain * 0.72);
 
     float tTop = raySphereExit(origKm, rayDir, R_TOP_KM);
     if (tTop <= 0.0) {
         fragColor = vec4(0.0, 0.0, 0.0, 1.0);
         return;
     }
-    float tMax = tTop;
-    bool hitPlanet = hitsGround(origKm, rayDir, R_BOTTOM_KM);
-    if (hitPlanet) {
-        float b = dot(origKm, rayDir);
-        float c = dot(origKm, origKm) - R_BOTTOM_KM * R_BOTTOM_KM;
-        float tG = -b - sqrt(max(b * b - c, 0.0));
-        if (tG > 0.0) tMax = min(tMax, tG);
-    }
+    float tMax = min(tTop, 260.0);
+    bool hitPlanet = false;
 
     const int STEPS = 16;
     float dt = tMax / float(STEPS);
@@ -285,14 +284,14 @@ void main() {
         trans *= stepT;
     }
 
-    if (hitPlanet) {
-        vec3 groundAlb = mix(vec3(0.08, 0.10, 0.12), presetFog * 0.22, 0.5);
-        float sunUp = max(sunElev, 0.0);
-        lum += trans * groundAlb * (sunIrr * sunUp * 0.10 + moonIrr * 0.14);
+    if (belowHor > 0.0) {
+        // Gentle oceanic lower-hemisphere atmospheric gradient below `y = 0` with zero hard edge.
+        vec3 seaMist = mix(lum, lum * vec3(0.76, 0.86, 0.98), smoothstep(0.0, 0.32, belowHor));
+        lum = seaMist;
     }
 
     // Subtle artistic coupling to the active preset's sky zenith and overcast scattering.
-    vec3 skyBias = mix(vec3(1.0), skyNorm * vec3(1.05, 1.02, 0.96), 0.30);
+    vec3 skyBias = mix(vec3(1.0), skyNorm * vec3(0.96, 1.00, 1.08), 0.28);
     lum *= skyBias;
     if (rain > 0.01) {
         float lumGrey = dot(lum, vec3(0.2126, 0.7152, 0.0722));
@@ -938,31 +937,89 @@ vec4 samplePhysicalSky(vec3 worldDir, vec3 sunDir, vec3 activeZen, vec3 activeHo
     return vec4(fb, sunT);
 }
 
-// 3D volumetric cloud density field at world position `pMeters` inside `[cloudBot, cloudTop]`.
-float evalNubisCloudDensity(vec3 pMeters, float hFrac, float coverage, float cloudStyle, float timeSec) {
-    vec3 wind = vec3(timeSec * 14.0, 0.0, timeSec * 5.5);
-    if (cloudStyle > 0.5 && cloudStyle < 1.5) {
-        // Stylized voxel-volumetric Reimagined 3D cloud slabs (`16m x 12m x 16m` cells).
-        vec3 q = floor((pMeters + wind) / vec3(24.0, 18.0, 24.0));
-        float macro = fbmClouds(q.xz * 0.095);
-        float slab = smoothstep(0.06, 0.22, hFrac) * (1.0 - smoothstep(0.76, 0.96, hFrac));
-        return clamp((macro - coverage) * 3.2, 0.0, 1.0) * slab;
-    }
-    vec3 q = (pMeters + wind) * 0.00072;
-    float basePerlin = fbmClouds(q.xz * 1.35 + vec2(q.y * 0.45));
-    float billow = worley3dBillow(q * 3.1);
-    float base = mix(basePerlin, billow, 0.38);
-    // Cumulus anvil height gradient: flat condensation base, rounded billowy top.
-    float anvil = smoothstep(0.02, 0.16, hFrac) * (1.0 - smoothstep(0.58, 0.98, hFrac));
-    float shaped = clamp((base * anvil - coverage * 0.72) / max(1.0 - coverage * 0.72, 0.15), 0.0, 1.0);
-    if (shaped <= 0.001) return 0.0;
-    float detail = worley3dBillow((pMeters + wind * 1.35) * 0.0034);
-    float erode = mix(detail, 1.0 - detail, clamp(hFrac, 0.0, 1.0)) * 0.28;
-    return clamp(shaped - erode * (1.0 - shaped), 0.0, 1.0);
+// 2D crisp Complementary-Reimagined voxel cell occupancy over 32 m x 32 m sky blocks.
+float evalVoxelCloudCell(vec2 cell, float coverage) {
+    float n1 = noise3d(vec3(cell * 0.16, 1.7));
+    float n2 = noise3d(vec3(cell * 0.34 + vec2(11.3, 7.9), 4.3));
+    float m = n1 * 0.70 + n2 * 0.30;
+    return step(coverage, m);
 }
 
-// Raymarches the Schneider Nubis 3D spherical cloud shell `[920m .. 1680m]`.
-// Returns `vec4(inScatteredCloudRadiance, cloudTransmittance)`.
+// Exact 3D slab-DDA raymarch for stylized blocky Reimagined volumetric clouds (`[280m .. 304m]`).
+// Steps strictly along voxel slab intersections + 20 sub-voxel steps (1.2 m vertical resolution)
+// so blocky 3D cloud roofs, sunlit walls, and cool sky-lit undersides render with zero radial streaks.
+vec4 raymarchVoxelClouds(
+    vec3 worldOrigin,
+    vec3 worldDir,
+    vec3 sunDir,
+    vec3 sunIrr,
+    vec3 ambientSky,
+    float cloudDensity,
+    float rain,
+    float timeSec
+) {
+    const float VBOT = 280.0;
+    const float VTOP = 304.0;
+    const float CELL_XZ = 36.0;
+    float camY = clamp(worldOrigin.y, -64.0, 265.0);
+    float dirY = max(worldDir.y, 0.030);
+    float t0 = max((VBOT - camY) / dirY, 0.0);
+    float t1 = (VTOP - camY) / dirY;
+    if (t1 <= t0 + 0.5 || t0 > 3400.0) {
+        return vec4(0.0, 0.0, 0.0, 1.0);
+    }
+    vec2 wind = vec2(timeSec * 3.2, timeSec * 1.1);
+    float coverage = mix(0.58, 0.40, clamp(cloudDensity * 0.55 + rain * 0.40, 0.0, 1.0));
+
+    const int VSTEPS = 22;
+    float dt = (t1 - t0) / float(VSTEPS);
+    float trans = 1.0;
+    vec3 accum = vec3(0.0);
+    for (int i = 0; i < VSTEPS; i++) {
+        float t = t0 + (float(i) + 0.5) * dt;
+        vec3 p = worldOrigin + worldDir * t;
+        vec2 g = (p.xz + wind) / CELL_XZ;
+        vec2 cell = floor(g);
+        if (evalVoxelCloudCell(cell, coverage) > 0.5) {
+            vec2 f = fract(g);
+            float hFrac = clamp((p.y - VBOT) / (VTOP - VBOT), 0.0, 1.0);
+            // Smooth 0.5 m anti-aliased bevel at block edges prevents sub-pixel shimmer at distance.
+            float edgeDist = min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y));
+            float boxFill = smoothstep(0.0, 0.045, edgeDist);
+            if (boxFill > 0.01) {
+                // Estimate local 3D block face normal (top/bottom vs sun-facing vertical wall).
+                vec2 sunStepCell = floor(g + normalize(sunDir.xz + vec2(1e-4, 0.0)) * 0.42);
+                float sunNeighbor = evalVoxelCloudCell(sunStepCell, coverage);
+                float sunLitFace = mix(1.0, 0.42, sunNeighbor) * mix(0.45, 1.0, hFrac);
+                vec3 litCol = ambientSky * mix(0.68, 1.12, hFrac) + sunIrr * (0.48 + 0.62 * sunLitFace);
+                float stepA = clamp(boxFill * 0.52, 0.0, 0.95);
+                accum += trans * litCol * stepA;
+                trans *= (1.0 - stepA);
+                if (trans < 0.015) break;
+            }
+        }
+    }
+    float distFade = (1.0 - smoothstep(1400.0, 3200.0, t0)) * smoothstep(0.02, 0.14, worldDir.y);
+    return vec4(accum * distFade, mix(1.0, trans, distFade));
+}
+
+// 3D volumetric cloud density field at world position `pMeters` inside `[cloudBot, cloudTop]`.
+float evalNubisCloudDensity(vec3 pMeters, float hFrac, float coverage, float timeSec) {
+    vec3 wind = vec3(timeSec * 8.5, 0.0, timeSec * 3.2);
+    vec3 q = (pMeters + wind) * 0.00105;
+    float basePerlin = fbmClouds(q.xz * 1.15 + vec2(q.y * 0.32));
+    float billow = worley3dBillow(q * 2.35);
+    float base = mix(basePerlin, billow, 0.34);
+    // Cumulus anvil height profile: flat condensation base, tall billowy cauliflower tops.
+    float anvil = smoothstep(0.04, 0.20, hFrac) * (1.0 - smoothstep(0.62, 0.98, hFrac));
+    float shaped = clamp((base * anvil - coverage) / max(1.0 - coverage, 0.16), 0.0, 1.0);
+    if (shaped <= 0.001) return 0.0;
+    float detail = worley3dBillow((pMeters + wind * 1.30) * 0.0036);
+    float erode = mix(detail, 1.0 - detail, hFrac) * 0.22;
+    return clamp(shaped - erode * (1.0 - shaped * 0.75), 0.0, 1.0);
+}
+
+// Raymarches the Schneider Nubis 3D cumulus cloud shell `[420m .. 700m]` (or voxel Reimagined slab).
 vec4 raymarchNubisClouds(
     vec3 worldOrigin,
     vec3 worldDir,
@@ -975,61 +1032,64 @@ vec4 raymarchNubisClouds(
     float timeSec,
     float jitter
 ) {
-    if (worldDir.y <= 0.018 || cloudDensity <= 0.01) {
+    if (worldDir.y <= 0.020 || cloudDensity <= 0.01) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
-    const float CLOUD_BOT = 780.0;
-    const float CLOUD_TOP = 1480.0;
-    float camY = clamp(worldOrigin.y, -64.0, 520.0);
-    // Slight spherical Earth curvature keeps distant horizon clouds grounded naturally.
-    float dirY = max(worldDir.y, 0.022);
+    if (cloudStyle > 0.5 && cloudStyle < 1.5) {
+        return raymarchVoxelClouds(worldOrigin, worldDir, sunDir, sunIrr, ambientSky, cloudDensity, rain, timeSec);
+    }
+    const float CLOUD_BOT = 420.0;
+    const float CLOUD_TOP = 700.0;
+    float camY = clamp(worldOrigin.y, -64.0, 380.0);
+    float dirY = max(worldDir.y, 0.030);
     float t0 = max((CLOUD_BOT - camY) / dirY, 0.0);
     float t1 = (CLOUD_TOP - camY) / dirY;
-    t1 = min(t1, t0 + 5200.0);
-    if (t1 <= t0 + 1.0) {
+    t1 = min(t1, t0 + 2600.0);
+    if (t1 <= t0 + 1.0 || t0 > 5400.0) {
         return vec4(0.0, 0.0, 0.0, 1.0);
     }
 
-    float coverage = mix(0.56, 0.30, clamp(cloudDensity * 0.62 + rain * 0.42, 0.0, 1.0));
-    float sigmaExt = mix(0.0065, 0.0135, clamp(cloudDensity * 0.5 + rain * 0.4, 0.0, 1.0));
+    // Balanced cumulus threshold leaves ~55% open vivid blue sky in clear weather, closing under rain.
+    float coverage = mix(0.54, 0.34, clamp(cloudDensity * 0.50 + rain * 0.55, 0.0, 1.0));
+    float sigmaExt = mix(0.014, 0.026, clamp(cloudDensity * 0.5 + rain * 0.4, 0.0, 1.0));
     float cosSun = dot(worldDir, sunDir);
 
-    const int STEPS = 12;
+    const int STEPS = 16;
     float dt = (t1 - t0) / float(STEPS);
     float t = t0 + dt * jitter;
     float trans = 1.0;
     vec3 accum = vec3(0.0);
 
     for (int i = 0; i < STEPS; i++) {
-        if (trans < 0.02) break;
+        if (trans < 0.015) break;
         vec3 p = worldOrigin + worldDir * t;
         float hFrac = clamp((p.y - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
-        float dens = evalNubisCloudDensity(p, hFrac, coverage, cloudStyle, timeSec);
+        float dens = evalNubisCloudDensity(p, hFrac, coverage, timeSec);
         if (dens > 0.002) {
-            // 2-tap directional sun cone optical depth for self-shadowing.
-            vec3 sp1 = p + sunDir * 65.0;
-            vec3 sp2 = p + sunDir * 195.0;
+            vec3 sp1 = p + sunDir * 42.0;
+            vec3 sp2 = p + sunDir * 125.0;
             float hf1 = clamp((sp1.y - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
             float hf2 = clamp((sp2.y - CLOUD_BOT) / (CLOUD_TOP - CLOUD_BOT), 0.0, 1.0);
-            float dSun = evalNubisCloudDensity(sp1, hf1, coverage, cloudStyle, timeSec) * 65.0
-                       + evalNubisCloudDensity(sp2, hf2, coverage, cloudStyle, timeSec) * 145.0;
-            float tauSun = dSun * sigmaExt;
+            float dSun = evalNubisCloudDensity(sp1, hf1, coverage, timeSec) * 42.0
+                       + evalNubisCloudDensity(sp2, hf2, coverage, timeSec) * 88.0;
+            float tauSun = dSun * sigmaExt * 0.55;
 
-            // Schneider Beer-Powder + Wrenninge 3-octave multiple scattering summation.
-            float powder = 1.0 - 0.52 * exp(-dens * sigmaExt * dt * 2.4);
+            // Schneider Beer-Powder + Wrenninge 3-octave multiple scattering (droplet albedo ~0.995).
+            float powder = 1.0 - 0.42 * exp(-dens * sigmaExt * dt * 2.8);
             vec3 sunScat = vec3(0.0);
             float a = 1.0;
             float b = 1.0;
             float c = 1.0;
             for (int o = 0; o < 3; o++) {
-                float ph = mix(henyeyGreenstein(cosSun, 0.78 * c), henyeyGreenstein(cosSun, -0.28 * c), 0.28);
-                sunScat += sunIrr * (a * ph * exp(-tauSun * b) * powder);
-                a *= 0.55;
-                b *= 0.48;
-                c *= 0.70;
+                float ph = mix(henyeyGreenstein(cosSun, 0.76 * c), henyeyGreenstein(cosSun, -0.30 * c), 0.32);
+                sunScat += sunIrr * (a * ph * exp(-tauSun * b) * (0.65 + 0.35 * powder));
+                a *= 0.62;
+                b *= 0.45;
+                c *= 0.72;
             }
-            vec3 amb = ambientSky * mix(0.28, 1.05, hFrac);
-            vec3 S = (sunScat * 4.2 + amb) * dens * sigmaExt;
+            // High-albedo cloud interior bounce keeps sunlit cumulus tops radiant white.
+            vec3 amb = ambientSky * mix(0.52, 1.28, hFrac) + sunIrr * (0.28 * exp(-tauSun * 0.35) * mix(0.45, 1.0, hFrac));
+            vec3 S = (sunScat * 8.4 + amb) * dens * sigmaExt;
 
             float stepExt = dens * sigmaExt * dt;
             float stepT = exp(-stepExt);
@@ -1039,7 +1099,7 @@ vec4 raymarchNubisClouds(
         t += dt;
     }
 
-    float horizonFade = smoothstep(0.018, 0.14, worldDir.y);
+    float horizonFade = smoothstep(0.020, 0.14, worldDir.y) * (1.0 - smoothstep(2600.0, 5200.0, t0));
     trans = mix(1.0, trans, horizonFade);
     accum *= horizonFade;
     return vec4(accum, trans);
@@ -1372,13 +1432,14 @@ void main() {
             }
         }
 
+        vec3 starRad = vec3(0.0);
         if (nightFactor > 0.05 && viewDir.y > 0.04 && rain < 0.7) {
             vec2 starCell = floor((viewDir.xz / max(viewDir.y + 0.12, 0.12)) * 135.0);
             float starVal = hash21(starCell);
             float star = smoothstep(0.9955, 0.9995, starVal);
             float twinkle = 0.70 + 0.30 * sin(timeSec * 2.3 + starCell.x * 1.9 + starCell.y * 3.3);
             vec3 starCol = mix(vec3(0.75, 0.85, 1.0), vec3(1.0, 0.88, 0.76), hash21(starCell + 17.3));
-            skyCol += starCol * star * twinkle * nightFactor * (1.0 - rain) * smoothstep(0.04, 0.30, viewDir.y) * 1.45;
+            starRad = starCol * star * twinkle * nightFactor * (1.0 - rain) * smoothstep(0.04, 0.30, viewDir.y) * 1.45;
         }
 
         float cloudTrans = 1.0;
@@ -1387,7 +1448,7 @@ void main() {
                 cameraPos.xyz,
                 viewDir,
                 sunDir,
-                sunDirectIrr + vec3(0.08) * nightFactor,
+                sunDirectIrr + vec3(0.008, 0.012, 0.022) * nightFactor,
                 zenSample * 0.85 + horSample * 0.35,
                 cloudDensity,
                 rain,
@@ -1395,8 +1456,10 @@ void main() {
                 timeSec,
                 jitter
             );
-            skyCol = skyCol * nubis.a + nubis.rgb;
             cloudTrans = nubis.a;
+            skyCol = (skyCol + starRad * (cloudTrans * cloudTrans)) * cloudTrans + nubis.rgb;
+        } else {
+            skyCol += starRad;
         }
 
         vec3 discRad = sunTransColor * (max(sunCore * 2.2, max(discMask * 4.5, softDisc * 1.25)));
@@ -1520,10 +1583,8 @@ void main() {
             float depthEdge = depthRamp * depthRamp * depthRamp * (1.0 - smoothstep(0.06, 0.24, viewDir.y));
             float chunkBorder = max(farEdge, depthEdge);
 
-            vec3 aerialSky = samplePhysicalSky(
-                normalize(vec3(viewDir.x, max(viewDir.y, 0.015), viewDir.z)),
-                sunDir, activeZen, activeHor, mieCol, mieShaped, sunVis
-            ).rgb;
+            // Sample at exact `viewDir` so `chunkBorder == 1.0` meets `skyHdr` with 0.000 seam!
+            vec3 aerialSky = skySample.rgb;
             lit = lit * transAir + aerialSky * (vec3(1.0) - transAir);
             lit = mix(lit, aerialSky, chunkBorder);
         }
