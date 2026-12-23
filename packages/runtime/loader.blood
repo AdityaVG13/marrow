@@ -99,6 +99,9 @@ pub struct BmodSlot {
     pub mods: Vec<FusedSiblingEntry>
     /// `abi_vtable.SVC_BIT_*` services that pack was granted. A reload never gets more.
     pub pack_caps: u64
+    /// State that the stopped module saved for a next one that then did not start. The next that does
+    /// start gets it.
+    pub saved_state: Vec<u8>
     /// Little-endian encoded 152-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
     pub vtable_bytes: [u8; 152]
     /// Duration of the most recent hook dispatch in microseconds (saturated to `u32.MAX`).
@@ -155,6 +158,7 @@ pub fn bmod_slot_empty() -> BmodSlot {
         path: "",
         mods: Vec.new<FusedSiblingEntry>(),
         pack_caps: 0u64,
+        saved_state: Vec.new<u8>(),
         vtable_bytes: [0u8; 152],
         last_us: 0u32,
         trap_window_ns: [0u64; 3],
@@ -941,7 +945,8 @@ pub fn record_slot_trap(mut ldr: BmodLoader, slot: u32, now_ns: u64, reason: str
 priv service LoaderDyn {
     fn load_slot(slot: u32, path_bytes: [u8], shadow_bytes: [u8]) -> i32
     fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64
-    fn retire_slot(slot: u32)
+    /// Returns why the module trapped in `BMOD_OP_SHUTDOWN`, or `""`.
+    fn retire_slot(slot: u32) -> str
 }
 
 priv layer LiveLoaderDyn: LoaderDyn needs { sys.SysC } {
@@ -951,8 +956,10 @@ priv layer LiveLoaderDyn: LoaderDyn needs { sys.SysC } {
     fn call(slot: u32, op: u64, a0: u64, a1: u64, mut trap_out: [u8]) -> i64 {
         sys.SysC.msys_dyn_call(slot, op, a0, a1, mut trap_out)
     }
-    fn retire_slot(slot: u32) {
-        sys.SysC.msys_dyn_retire_slot(slot)
+    fn retire_slot(slot: u32) -> str {
+        let trap_buf: [u8; 256] = [0u8; 256]
+        sys.SysC.msys_dyn_retire_slot_ex(slot, mut trap_buf)
+        cbuf_to_str(trap_buf)
     }
 }
 
@@ -1089,7 +1096,7 @@ priv fn stage_module(
         mc_code,
     )
     if checked is .Err {
-        LoaderDyn.retire_slot(dyn_slot)
+        let _trap: str = LoaderDyn.retire_slot(dyn_slot)
     }
     checked
 }
@@ -1372,13 +1379,22 @@ priv fn rehearse_module(
     started
 }
 
-priv fn begin_port_handover(slot: u32, run_len: u32) needs { RtC } {
+// Shuts the running module down. The ports it leaves registered wait for the next one.
+priv fn stop_module(slot: u32, run_len: u32, dyn_slot: u32) needs { RtC, LoaderDyn } {
+    let trap: str = LoaderDyn.retire_slot(dyn_slot)
     let bh: u64 = bridge_handle()
     if bh == 0u64 {
         return
     }
     let b: HostBridge = std.hot.box_take<HostBridge>(bh)
     defer std.hot.box_put<HostBridge>(bh, move b)
+    if trap.len() > 0u64 {
+        b.pending_logs.push(PendingLog {
+            level: 1u8,
+            mod_id: b.active_mod_id.clone(),
+            msg: "the previous module did not shut down cleanly, what it saves there may be missing: ${trap}",
+        })
+    }
     let i: u32 = 0u32
     while i < run_len {
         world_mirror.PortBus.begin_handover(mut b.port_bus, (slot + i).to_u16())
@@ -1415,7 +1431,7 @@ priv fn end_port_handover(slot: u32, run_len: u32) needs { RtC } {
 /// restart of the mod: the old module shuts down, then the new one starts. Before that, the new one
 /// must pass every check, INIT and, when the running one saved state, DESERIALIZE in a rehearsal on
 /// a copy of the host. A module that passes it and still fails to start for real is quarantined,
-/// because the old one is gone by then.
+/// because the old one is gone by then. The state that one saved waits for the next good module.
 priv fn install_module(
     mut ldr: BmodLoader,
     slot: u32,
@@ -1475,7 +1491,7 @@ priv fn install_module(
         },
     }
 
-    let state: Vec<u8> = Vec.new<u8>()
+    let state: Vec<u8> = std.mem.take<Vec<u8>>(mut ldr.slots[idx].saved_state)
     let state_error: str = ""
     if running {
         match save_module_state(ldr.slots[idx].dyn_slot) {
@@ -1487,14 +1503,13 @@ priv fn install_module(
             },
         }
         if rehearse_module(mut ldr, slot, run_len, mods, next, frame_addr, state.view_of()) is .Err(error) {
-            LoaderDyn.retire_slot(next.dyn_slot)
+            let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
             return .Err(move error)
         }
     }
 
     if ldr.slots[idx].dyn_slot != NO_DYN_SLOT {
-        LoaderDyn.retire_slot(ldr.slots[idx].dyn_slot)
-        begin_port_handover(slot, run_len)
+        stop_module(slot, run_len, ldr.slots[idx].dyn_slot)
         ldr.slots[idx].dyn_slot = NO_DYN_SLOT
     }
     let started: Result<(), BmodLoadError> = match bind_module(mut ldr, slot, mods, next.granted, next.vtable) {
@@ -1503,7 +1518,8 @@ priv fn install_module(
     }
     if move started is .Err(error) {
         quarantine_slot(mut ldr, slot, error.msg)
-        LoaderDyn.retire_slot(next.dyn_slot)
+        let _trap: str = LoaderDyn.retire_slot(next.dyn_slot)
+        ldr.slots[idx].saved_state = move state
         return .Err(move error)
     }
     end_port_handover(slot, run_len)
