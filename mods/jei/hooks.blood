@@ -971,6 +971,8 @@ priv struct JhkLiveBox {
     pub esc_tap_latched: bool
     /// `client_ticks` value recorded when `esc_tap_latched` was armed.
     pub esc_tap_latched_tick: u64
+    /// Deferred `close_screen()` flag set when `on_client_tick` closes a standalone JEI modal.
+    pub pending_close_host_screen: bool
     /// `true` when the pointer hovered the wrench config button on the most recent HUD frame.
     pub config_btn_hovered: bool
     /// `true` once the current physical key press for slot 17 (`JHK_KB_CHEAT_CONFIG_BTN`) toggled cheat mode.
@@ -1193,6 +1195,7 @@ priv fn jhk_fresh_box(gen: u64) -> JhkLiveBox {
         last_toast_expire_ms: 0u64
         esc_tap_latched: false
         esc_tap_latched_tick: 0u64
+        pending_close_host_screen: false
         config_btn_hovered: false
         cheat_cfg_key_consumed: false
         cheat_cfg_key_code: 0u32
@@ -5149,6 +5152,7 @@ pub fn on_init() needs { marrow.Core, marrow.Assets, marrow.DataV2, marrow.Save 
             box_val.last_toast_expire_ms = 0u64
             box_val.esc_tap_latched = false
             box_val.esc_tap_latched_tick = 0u64
+            box_val.pending_close_host_screen = false
             box_val.config_btn_hovered = false
             box_val.cheat_cfg_key_consumed = false
             box_val.cheat_cfg_key_code = 0u32
@@ -5519,21 +5523,41 @@ priv fn jhk_point_in_jei_surface(
     false
 }
 
+priv fn jhk_flush_pending_close_host_screen(
+    mut box_val: JhkLiveBox,
+    host_screen_open: bool,
+) needs { marrow.WorldWrite } {
+    if box_val.pending_close_host_screen {
+        box_val.pending_close_host_screen = false
+        let any_open: bool = box_val.config_screen.open
+            || box_val.state.recipe_modal.visible
+            || box_val.state.dag_modal.visible
+            || box_val.state.active_category_hash != 0u64
+        jhk_close_host_if_no_vanilla_screen(host_screen_open, any_open)
+    }
+}
+
 priv fn jhk_try_dismiss_search_on_escape(
     mut box_val: JhkLiveBox,
     tick_stamp: u64,
     mods: u8,
     host_screen_open: bool,
     search_visible: bool,
+    allow_close_modal: bool,
     hud_hidden: bool,
     in_world: bool,
     now_ms: u64,
     persisted: bool,
+    prev_focus: KeyFocus,
 ) -> (bool, bool) needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Save } {
     let prev_mask: u16 = box_val.prev_keys_mask
     let was_esc_down: bool = (prev_mask & JEI_KEY_BIT_ESCAPE) != 0u16
     let search_focused: bool = jhk_is_search_focused(box_val)
-    if !search_focused && !was_esc_down && !box_val.esc_tap_latched {
+    let has_modal: bool = box_val.config_screen.open
+        || box_val.state.dag_modal.visible
+        || box_val.state.recipe_modal.visible
+        || box_val.state.active_category_hash != 0u64
+    if !search_focused && !(allow_close_modal && has_modal) && !was_esc_down && !box_val.esc_tap_latched {
         return (false, false)
     }
     let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
@@ -5560,47 +5584,80 @@ priv fn jhk_try_dismiss_search_on_escape(
         }
         return (false, true)
     }
-    let modal_above: bool = box_val.config_screen.open
-        || box_val.state.dag_modal.visible
-        || box_val.state.recipe_modal.visible
-        || box_val.state.active_category_hash != 0u64
-    if esc_pressed
-        && !hud_hidden
-        && in_world
-        && !modal_above
-        && search_visible
-        && search_focused
-        && (mods & JHK_CMD_MOD_MASK) == 0u8
-    {
-        let next_mask: u16 = if esc_down {
-            prev_mask | JEI_KEY_BIT_ESCAPE
-        } else {
-            prev_mask & (JEI_KEY_BIT_ESCAPE ^ 0xFFFFu16)
+    if esc_pressed && !hud_hidden && in_world && (mods & JHK_CMD_MOD_MASK) == 0u8 {
+        let consumed: bool = false
+        let need_close_host: bool = false
+        if allow_close_modal
+            && box_val.config_screen.open
+            && box_val.config_screen.listening_keybind >= 0i32
+            && ConfigScreenState.capture_key(
+                mut box_val.config_screen,
+                mut box_val.config,
+                marrow.KEY_ESCAPE,
+                mods,
+            )
+        {
+            box_val.prev_capture_active = false
+            consumed = true
+        } else if search_visible && search_focused {
+            consumed = jhk_dismiss_search_focus(mut box_val)
+            box_val.state.pending_blur_search = true
+            marrow.UiV2.set_focus(0u64)
+        } else if allow_close_modal && box_val.config_screen.open {
+            ConfigScreenState.close_screen(mut box_val.config_screen)
+            need_close_host = !host_screen_open
+                && !(box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible)
+            consumed = true
+        } else if allow_close_modal && box_val.state.dag_modal.visible {
+            box_val.state.dag_modal.visible = false
+            need_close_host = !host_screen_open
+                && !(box_val.state.recipe_modal.visible || box_val.config_screen.open)
+            consumed = true
+        } else if allow_close_modal
+            && (box_val.state.active_category_hash != 0u64 || box_val.state.recipe_modal.visible)
+        {
+            box_val.state.active_category_hash = 0u64
+            box_val.recipe_modal_page = 0u32
+            box_val.last_recipe_total_pages = 0u32
+            box_val.last_transfer_missing_mask = 0u64
+            close_active_modal(mut box_val.state)
+            need_close_host = !host_screen_open && !box_val.config_screen.open
+            consumed = true
         }
-        box_val.prev_keys_mask = next_mask
-        box_val.esc_tap_latched = true
-        box_val.esc_tap_latched_tick = tick_stamp
-        let _: bool = jhk_dismiss_search_focus(mut box_val)
-        box_val.input_mouse_captured_mask = 0u32
-        marrow.Core.cancel_event()
-        if now_ms > 0u64 {
-            box_val.state.last_now_ms = now_ms
+        if consumed {
+            let next_mask: u16 = if esc_down {
+                prev_mask | JEI_KEY_BIT_ESCAPE
+            } else {
+                prev_mask & (JEI_KEY_BIT_ESCAPE ^ 0xFFFFu16)
+            }
+            box_val.prev_keys_mask = next_mask
+            box_val.esc_tap_latched = true
+            box_val.esc_tap_latched_tick = tick_stamp
+            box_val.input_mouse_captured_mask = 0u32
+            if need_close_host {
+                box_val.pending_close_host_screen = true
+            }
+            jhk_cleanup_post_key_focus_and_hover(mut box_val, prev_focus, host_screen_open, in_world, hud_hidden)
+            marrow.Core.cancel_event()
+            if now_ms > 0u64 {
+                box_val.state.last_now_ms = now_ms
+            }
+            jhk_capture_snapshot(box_val.state, mut box_val.snap)
+            box_val.snap.prev_keys_mask = next_mask
+            box_val.snap_dirty = true
+            if !persisted {
+                let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
+            }
+            return (true, next_mask != prev_mask)
         }
-        jhk_capture_snapshot(box_val.state, mut box_val.snap)
-        box_val.snap.prev_keys_mask = next_mask
-        box_val.snap_dirty = true
-        if !persisted {
-            let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
-        }
-        return (true, next_mask != prev_mask)
     }
     (false, false)
 }
 
 /// Canonical 0-argument hook entrypoint for `HOOK_INPUT`.
 /// Handles `KEY_ESCAPE` presses (including quick taps between client ticks) once in
-/// descending modal/focus priority order (config keybind capture, config screen, DAG
-/// recipe tree, recipe modal, focused search field), and cancels consumed keyboard
+/// descending focus/modal priority order (config keybind capture, focused search field,
+/// config screen, DAG recipe tree, recipe modal), and cancels consumed keyboard
 /// (`KEY_E`, `KEY_R`, `KEY_U`, `KEY_A`, search typing, hotkeys) and mouse/scroll
 /// events inside JEI overlay and modal rectangles over open container screens via
 /// `marrow.Core.cancel_event`.
@@ -5684,6 +5741,9 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
                         let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
                     }
                 }
+                if in_world {
+                    jhk_flush_pending_close_host_screen(mut box_val, host_screen_open)
+                }
             }
             let any_modal: bool = box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible
 
@@ -5722,25 +5782,32 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
                 }
                 let consumed: bool = false
                 if esc_pressed && !hud_hidden && in_world && (mods & JHK_CMD_MOD_MASK) == 0u8 {
-                    if box_val.config_screen.open {
-                        if ConfigScreenState.capture_key(
+                    if box_val.config_screen.open
+                        && box_val.config_screen.listening_keybind >= 0i32
+                        && ConfigScreenState.capture_key(
                             mut box_val.config_screen,
                             mut box_val.config,
                             marrow.KEY_ESCAPE,
                             mods,
-                        ) {
-                            box_val.prev_capture_active = false
-                            consumed = true
-                        } else {
-                            ConfigScreenState.close_screen(mut box_val.config_screen)
-                            jhk_close_host_if_no_vanilla_screen(
-                                host_screen_open,
-                                box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible,
-                            )
-                            consumed = true
-                        }
+                        )
+                    {
+                        box_val.prev_capture_active = false
+                        consumed = true
+                    } else if search_visible && jhk_is_search_focused(box_val) {
+                        consumed = jhk_dismiss_search_focus(mut box_val)
+                        box_val.state.pending_blur_search = true
+                        marrow.UiV2.set_focus(0u64)
+                    } else if box_val.config_screen.open {
+                        ConfigScreenState.close_screen(mut box_val.config_screen)
+                        box_val.pending_close_host_screen = false
+                        jhk_close_host_if_no_vanilla_screen(
+                            host_screen_open,
+                            box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible,
+                        )
+                        consumed = true
                     } else if box_val.state.dag_modal.visible {
                         box_val.state.dag_modal.visible = false
+                        box_val.pending_close_host_screen = false
                         jhk_close_host_if_no_vanilla_screen(
                             host_screen_open,
                             box_val.state.recipe_modal.visible || box_val.config_screen.open,
@@ -5752,10 +5819,9 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
                         box_val.last_recipe_total_pages = 0u32
                         box_val.last_transfer_missing_mask = 0u64
                         close_active_modal(mut box_val.state)
+                        box_val.pending_close_host_screen = false
                         jhk_close_host_if_no_vanilla_screen(host_screen_open, box_val.config_screen.open)
                         consumed = true
-                    } else if search_visible && jhk_is_search_focused(box_val) {
-                        consumed = jhk_dismiss_search_focus(mut box_val)
                     }
                 }
                 if consumed {
@@ -5930,7 +5996,8 @@ pub fn on_input() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldWr
 /// Polls `marrow.Input` for rising-edge JEI keybinds (`Ctrl+O`, `R`, `U`, `A`,
 /// `Backspace`, `F7`, `F9`) and typed Unicode characters against the resident
 /// `std.hot` box in O(1) RAM without per-tick `MTLV` re-encode or snapshot blob writes.
-/// `KEY_ESCAPE` is handled in `on_input` so fast taps cancel vanilla presses without duplication.
+/// `KEY_ESCAPE` shares `esc_tap_latched` / `prev_keys_mask` with `on_input` so real GLFW presses
+/// and synthetic agent taps blur focused search first and then close the top JEI modal without duplication.
 pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets, marrow.DataV2, marrow.Net, marrow.WorldRead, marrow.Save } {
     let now_ms: u64 = marrow.Core.wall_time_ns() / 1_000_000u64
     let _dt: f32 = marrow.Core.dt()
@@ -6022,6 +6089,7 @@ pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.A
             } else {
                 false
             }
+            let prev_esc_focus: KeyFocus = box_val.state.key_focus
             let focus_cleared: bool = if !search_visible {
                 jhk_dismiss_search_focus(mut box_val)
             } else {
@@ -6034,10 +6102,12 @@ pub fn on_client_tick() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.A
                 mods,
                 host_screen_open,
                 search_visible,
+                true,
                 hud_hidden,
                 in_world,
                 now_ms,
                 persisted,
+                prev_esc_focus,
             )
             if esc_consumed || esc_mask_changed {
                 focus_cleared = true
@@ -8292,6 +8362,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                     let _: bool = jhk_save_live_snapshot_blob(box_val.snap)
                 }
             }
+            jhk_flush_pending_close_host_screen(mut box_val, host_screen_open)
             if jhk_is_hud_idle_hidden(
                 box_val.state.state.visible,
                 box_val.state.recipe_modal.visible || box_val.state.dag_modal.visible,
@@ -8326,6 +8397,7 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 in_world,
                 false,
             )
+            let hud_prev_focus: KeyFocus = box_val.state.key_focus
             let (_, _): (bool, bool) = jhk_try_dismiss_search_on_escape(
                 mut box_val,
                 box_val.client_ticks,
@@ -8333,9 +8405,11 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.Assets
                 host_screen_open,
                 hud_search_vis,
                 false,
+                false,
                 in_world,
                 box_val.state.last_now_ms,
                 persisted,
+                hud_prev_focus,
             )
             let (changed, profile_changed): (bool, bool) = jhk_render_hud_frame(mut box_val, vw, vh, cur_tick, mods, host_screen_open, vanilla_kind)
             if profile_changed {
@@ -8829,6 +8903,7 @@ pub fn on_world_load() needs { marrow.Core, marrow.Save } {
             box_val.sources_vcat_checked_tick = 0u64
             box_val.esc_tap_latched = false
             box_val.esc_tap_latched_tick = 0u64
+            box_val.pending_close_host_screen = false
             box_val.config_btn_hovered = false
             box_val.cheat_cfg_key_consumed = false
             box_val.cheat_cfg_key_code = 0u32
