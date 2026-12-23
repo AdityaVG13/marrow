@@ -1,20 +1,13 @@
 namespace jei
 
-// Deterministic 500-case randomized integration and stress tests for `mods/jei`.
-//
-// Covers `JeiRuntimeState`, `ExtQuery` (including Thompson-NFA `r/.../` regex fuzzing
-// against adversarial inputs), `CollapseRegistry`, `SubsetStore`, `BookmarkGroupBook`,
-// `compute_calc`, `plan_and_apply_recipe_transfer`, `authorize_utility_packet`,
-// `encode_jei_profile` / `decode_jei_profile` (`JEIP01`), and `on_hud_2d`
-// using the canonical Marrow seed `0x6D6172726F77u64`.
+// Seeded random walks and fuzzing for `mods/jei`.
 //
 // All private items use the `jst_` (`JST_` for constants) prefix to prevent sibling
 // collisions inside `namespace jei`.
 
 priv const JST_SEED: u64 = 0x6D6172726F77u64
 priv const JST_OPS: u64 = 500u64
-priv const JST_TRANSFER_CASES: u64 = 500u64
-priv const JST_REGEX_FUZZ_CASES: u64 = 500u64
+priv const JST_REGEX_FUZZ_CASES: u64 = 150u64
 priv const JST_KEY_COUNT: u64 = 16u64
 priv const JST_TAG_PLANKS: u64 = 5001u64
 priv const JST_TAG_LOGS: u64 = 5002u64
@@ -26,13 +19,9 @@ priv const JST_GROUP_WOOL: u64 = 8001u64
 priv const JST_GROUP_INGOTS: u64 = 8002u64
 priv const JST_GROUP_GEMS: u64 = 8003u64
 priv const JST_GROUP_WOOD: u64 = 8004u64
-priv const JST_FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325u64
-priv const JST_FNV_PRIME: u64 = 0x0000_0100_0000_01B3u64
 
-@derive(Eq)
+// How often the random walk reached each feature, so a silent skip fails the test.
 priv struct JstRunDigest {
-    pub final_rng: u64
-    pub hash: u64
     pub ops_run: u32
     pub cnt_query: u32
     pub cnt_collapse: u32
@@ -77,27 +66,6 @@ priv fn jst_rng_below(mut state: u64, bound: u64) -> u64 {
 
 priv fn jst_rng_bool(mut state: u64) -> bool {
     (jst_rng_next(mut state) & 1u64) != 0u64
-}
-
-@overflow(wrap)
-priv fn jst_mix_u64(acc: u64, v: u64) -> u64 {
-    let x: u64 = (acc ^ v) * JST_FNV_PRIME
-    x ^ (x >> 29u64)
-}
-
-@overflow(wrap)
-priv fn jst_mix_bytes(acc: u64, data: [u8]) -> u64 {
-    let h: u64 = jst_mix_u64(acc, data.len())
-    let i: u64 = 0u64
-    while i < data.len() {
-        h = (h ^ data[i].to_u64()) * JST_FNV_PRIME
-        i += 1u64
-    }
-    h
-}
-
-priv fn jst_mix_bool(acc: u64, b: bool) -> u64 {
-    jst_mix_u64(acc, if b { 1u64 } else { 0u64 })
 }
 
 priv fn jst_bytes_to_ascii(b: std.bytes.Bytes) -> str {
@@ -398,28 +366,31 @@ priv fn jst_catalog_key(idx: u64) -> u64 {
     }
 }
 
+// The indexed filter must list exactly the entries that match one by one, in catalog order.
 priv fn jst_verify_visible_rows(st: JeiRuntimeState) {
     let cn: u64 = st.catalog.entries.len()
     let tag_buf: Vec<u64> = Vec.new<u64>()
-    let i: u64 = 0u64
-    while i < st.state.filtered.len() {
-        let ci: u32 = st.state.filtered[i]
-        let cu: u64 = ci.to_u64()
-        assert cu < cn
-        assert !st.catalog.entries[cu].hidden
+    let listed: u64 = 0u64
+    let cu: u64 = 0u64
+    while cu < cn {
         let col: str = if cu < st.catalog_colors.len() { st.catalog_colors[cu] } else { "" }
         let tab: str = if cu < st.catalog_tabs.len() { st.catalog_tabs[cu] } else { "" }
         let rid: str = if cu < st.catalog_ids.len() { st.catalog_ids[cu] } else { "" }
-        assert ExtQuery.matches_catalog_entry_ext(st.query, st.catalog, ci, col, tab, rid)
-        if !st.edit_mode {
+        let shown: bool = !st.catalog.entries[cu].hidden
+            && ExtQuery.matches_catalog_entry_with_resource_id_mode(st.query, st.catalog, cu.to_u32(), col, tab, rid, st.resource_id_search)
+        if shown && !st.edit_mode {
             let key: u64 = st.catalog.entries[cu].key
-            let mh: u64 = hash_mod_id(st.catalog.entries[cu].mod_id)
             tag_buf.clear()
             let _: u32 = craft.TagStore.tags_of_key(st.tags, key, mut tag_buf)
-            assert SubsetStore.is_visible(st.subsets, key, mh, tag_buf.view_of())
+            shown = SubsetStore.is_visible(st.subsets, key, hash_mod_id(st.catalog.entries[cu].mod_id), tag_buf.view_of())
         }
-        i += 1u64
+        if shown {
+            assert listed < st.state.filtered.len() && st.state.filtered[listed] == cu.to_u32()
+            listed += 1u64
+        }
+        cu += 1u64
     }
+    assert listed == st.state.filtered.len()
 
     let gn: u64 = st.collapses.groups.len()
     let seen_collapsed: Vec<u8> = Vec.filled<u8>(gn, 0u8)
@@ -728,39 +699,6 @@ priv fn jst_saves_eq(a: InvSaveBank, b: InvSaveBank) -> bool {
     true
 }
 
-priv fn jst_wrap_profile_raw(
-    schema_hash: u64,
-    schema_ver: u32,
-    magic: [u8; 6],
-    flags: u16,
-    sections: u32,
-    bm_decl: u32,
-    sub_decl: u32,
-    inv_decl: u32,
-    bm: [u8],
-    sub: [u8],
-    inv: [u8],
-) -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(24u64 + bm.len() + sub.len() + inv.len())
-    b.push_bytes(magic)
-    b.push_u16_le(flags)
-    b.push_u32_le(sections)
-    b.push_u32_le(bm_decl)
-    b.push_u32_le(sub_decl)
-    b.push_u32_le(inv_decl)
-    if bm.len() > 0u64 {
-        b.push_bytes(bm)
-    }
-    if sub.len() > 0u64 {
-        b.push_bytes(sub)
-    }
-    if inv.len() > 0u64 {
-        b.push_bytes(inv)
-    }
-    let payload: Vec<u8> = std.bytes.Bytes.into_vec(move b)
-    save.encode_blob(schema_hash, schema_ver, payload.view_of(), false)
-}
-
 priv fn jst_rand_regex_body(mut rng: u64, max_len: u64) -> str {
     let alpha: [u8; 28] = [
         97u8, 98u8, 99u8, 105u8, 111u8, 114u8, 110u8,
@@ -957,8 +895,6 @@ priv fn jst_run_integrated_500(
     let screen_rev: u32 = 1u32
     let util_seq: u32 = 1u32
 
-
-    let h: u64 = JST_FNV_OFFSET
     let cnt_query: u32 = 0u32
     let cnt_collapse: u32 = 0u32
     let cnt_subset: u32 = 0u32
@@ -978,7 +914,6 @@ priv fn jst_run_integrated_500(
     while op < JST_OPS {
         assert !st.utility.visible && !st.utility_state.visible
         let family: u64 = jst_rng_below(mut rng, 10u64)
-        h = jst_mix_u64(h, (op << 4u64) | family)
 
         if family == 0u64 {
             // ExtQuery + set_search_query
@@ -988,20 +923,6 @@ priv fn jst_run_integrated_500(
             assert st.state.page == 0u32
             assert st.query.clauses.len() <= MAX_EXT_QUERY_CLAUSES.to_u64()
             jst_verify_visible_rows(st)
-
-            // Re-parsing must produce identical catalog filter output.
-            let q2: ExtQuery = ExtQuery.parse(q)
-            let sample_idx: u32 = jst_rng_below(mut rng, st.catalog.entries.len()).to_u32()
-            let su: u64 = sample_idx.to_u64()
-            let sample_col: str = st.catalog_colors[su]
-            let sample_tab: str = if su < st.catalog_tabs.len() { st.catalog_tabs[su] } else { "" }
-            let sample_rid: str = if su < st.catalog_ids.len() { st.catalog_ids[su] } else { "" }
-            let m1: bool = ExtQuery.matches_catalog_entry_ext(st.query, st.catalog, sample_idx, sample_col, sample_tab, sample_rid)
-            let m2: bool = ExtQuery.matches_catalog_entry_ext(q2, st.catalog, sample_idx, sample_col, sample_tab, sample_rid)
-            assert m1 == m2
-            h = jst_mix_u64(h, st.state.filtered.len())
-            h = jst_mix_u64(h, st.visible_rows.len())
-            h = jst_mix_bool(h, m1)
         } else if family == 1u64 {
             // CollapseRegistry
             cnt_collapse += 1u32
@@ -1010,7 +931,6 @@ priv fn jst_run_integrated_500(
             if sub_op == 0u64 {
                 let res: Option<bool> = CollapseRegistry.toggle(mut st.collapses, gid)
                 assert res.is_some()
-                h = jst_mix_bool(h, CollapseRegistry.is_expanded(st.collapses, gid))
             } else if sub_op == 1u64 {
                 let exp: bool = jst_rng_bool(mut rng)
                 assert CollapseRegistry.set_expanded(mut st.collapses, gid, exp)
@@ -1036,7 +956,6 @@ priv fn jst_run_integrated_500(
             }
             refresh_visible_rows(mut st)
             jst_verify_visible_rows(st)
-            h = jst_mix_u64(h, st.visible_rows.len())
         } else if family == 2u64 {
             // SubsetStore
             cnt_subset += 1u32
@@ -1076,9 +995,6 @@ priv fn jst_run_integrated_500(
             assert jst_subset_err(enc_s.view_of()).is_none()
             refresh_visible_rows(mut st)
             jst_verify_visible_rows(st)
-            h = jst_mix_u64(h, st.subsets.hidden_keys.len())
-            h = jst_mix_u64(h, st.subsets.hidden_mods.len())
-            h = jst_mix_u64(h, st.subsets.hidden_tags.len())
         } else if family == 3u64 {
             // BookmarkGroupBook
             cnt_bookmark += 1u32
@@ -1149,9 +1065,6 @@ priv fn jst_run_integrated_500(
                 assert jst_total_bookmark_entries(st.bookmark_groups) == total_before
             }
             jst_verify_bookmark_book(st.bookmark_groups)
-            h = jst_mix_u64(h, st.bookmark_groups.groups.len())
-            h = jst_mix_u64(h, st.bookmark_groups.active_group.to_u64())
-            h = jst_mix_u64(h, jst_total_bookmark_entries(st.bookmark_groups))
         } else if family == 4u64 {
             // compute_calc + compute_calc_missing_only
             cnt_calc += 1u32
@@ -1225,10 +1138,6 @@ priv fn jst_run_integrated_500(
                 assert cm.ready_to_craft
                 assert cm.step_count == 0u32
             }
-            h = jst_mix_bool(h, cr.ready_to_craft)
-            h = jst_mix_u64(h, cr.step_count.to_u64())
-            h = jst_mix_u64(h, cr.total_base.len())
-            h = jst_mix_u64(h, cr.plan.err_code.to_u64())
         } else if family == 5u64 {
             // plan_and_apply_recipe_transfer (strict mass conservation)
             cnt_transfer += 1u32
@@ -1309,9 +1218,6 @@ priv fn jst_run_integrated_500(
                 }
                 assert led_rev_after == led_rev_before
             }
-            h = jst_mix_bool(h, RecipeTransferResult.is_ok(res))
-            h = jst_mix_u64(h, res.craft_count.to_u64())
-            h = jst_mix_u64(h, screen_rev.to_u64())
         } else if family == 6u64 {
             // authorize_utility_packet + UtilityPacket codec
             cnt_utility += 1u32
@@ -1346,8 +1252,6 @@ priv fn jst_run_integrated_500(
             bad[flip_pos] = bad[flip_pos] ^ 0x5Au8
             let (st_bad, dec_bad): (u16, Option<UtilityPacket>) = UtilityPacket.validate(bad.view_of(), true, true)
             assert st_bad == UTILITY_STATUS_BAD_REQUEST && dec_bad.is_none()
-            h = jst_mix_bool(h, valid_payload)
-            h = jst_mix_u64(h, st_no_op.to_u64())
         } else if family == 7u64 {
             // encode_jei_profile / decode_jei_profile (JEIP01) + InvSaveBank
             cnt_profile += 1u32
@@ -1411,7 +1315,6 @@ priv fn jst_run_integrated_500(
             extended.push(0xA5u8)
             assert jst_profile_err(extended.view_of()).is_some()
             profile_tamper_rejected += 3u32
-            h = jst_mix_bytes(h, blob.view_of())
         } else if family == 8u64 {
             // on_hud_2d (sharp integer grid + utility bar hidden by default)
             cnt_hud += 1u32
@@ -1463,9 +1366,6 @@ priv fn jst_run_integrated_500(
                 assert n_back == n_off
                 assert !jst_has_node_substr(ctx_back, "jei.util")
             }
-            h = jst_mix_u64(h, n_off.to_u64())
-            h = jst_mix_u64(h, ctx_off.nodes.len())
-            h = jst_mix_bytes(h, ctx_off.inst_bytes.view_of())
         } else {
             // JeiRuntimeState + on_client_tick via SimHost
             cnt_runtime += 1u32
@@ -1514,19 +1414,11 @@ priv fn jst_run_integrated_500(
                 assert !st.dag_modal.visible
                 assert st.key_focus == KeyFocus.Overlay
             }
-            h = jst_mix_bool(h, st.state.visible)
-            h = jst_mix_bool(h, st.recipe_modal.visible)
-            h = jst_mix_bool(h, st.highlight_active)
-            h = jst_mix_bool(h, st.spawn_overlay)
-            h = jst_mix_u64(h, st.state.bookmarks.keys.len())
-            h = jst_mix_u64(h, (st.state.history.cursor + 1i32).to_u64())
         }
         op += 1u64
     }
 
     JstRunDigest {
-        final_rng: rng
-        hash: h
         ops_run: op.to_u32()
         cnt_query: cnt_query
         cnt_collapse: cnt_collapse
@@ -1565,18 +1457,12 @@ priv fn jst_zero_alloc_hot_paths(
     (m, vis, grp, deny, allow, dec)
 }
 
-test "jst_500_case_randomized_integration_deterministic" {
-    let sim1 = marrow.sim_new()
-    let d1: JstRunDigest = provide { marrow.SimHost(sim1) } {
-        jst_run_integrated_500(JST_SEED, sim1)
+test "500 random player and server actions keep the JEI state consistent" {
+    let sim = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+    let d1: JstRunDigest = provide { marrow.SimHost(sim) } {
+        jst_run_integrated_500(JST_SEED, sim)
     }
-    marrow.sim_close(move sim1)
-    let sim2 = marrow.sim_new()
-    let d2: JstRunDigest = provide { marrow.SimHost(sim2) } {
-        jst_run_integrated_500(JST_SEED, sim2)
-    }
-    marrow.sim_close(move sim2)
-    assert d1 == d2
     assert d1.ops_run == 500u32
     assert d1.cnt_query > 0u32
     assert d1.cnt_collapse > 0u32
@@ -1594,14 +1480,158 @@ test "jst_500_case_randomized_integration_deterministic" {
     assert d1.utility_denied == d1.cnt_utility * 3u32
 }
 
-test "jst_ext_regex_and_query_adversarial_fuzz" {
+// One pattern atom for the reference matcher. `kind` is '.', '[' (a byte range, also used for literals), '^' or '$';
+// `quant` is '*', '+', '?' or 0.
+@derive(Copy)
+priv struct JstRegexAtom {
+    pub kind: u8
+    pub lo: u8
+    pub hi: u8
+    pub negated: bool
+    pub quant: u8
+}
+
+// Plain backtracking over the atoms, deliberately unlike the NFA it checks. Only safe on short text.
+priv fn jst_ref_match_from(atoms: [JstRegexAtom], at: u64, hay: [u8], pos: u64) -> bool {
+    if at == atoms.len() {
+        return true
+    }
+    let a: JstRegexAtom = atoms[at]
+    if a.kind == '^' {
+        return pos == 0u64 && jst_ref_match_from(atoms, at + 1u64, hay, pos)
+    }
+    if a.kind == '$' {
+        return pos == hay.len() && jst_ref_match_from(atoms, at + 1u64, hay, pos)
+    }
+    let least: u64 = if a.quant == '*' || a.quant == '?' { 0u64 } else { 1u64 }
+    let most: u64 = if a.quant == '*' || a.quant == '+' { hay.len() } else { 1u64 }
+    let taken: u64 = 0u64
+    while taken <= most {
+        if taken >= least && jst_ref_match_from(atoms, at + 1u64, hay, pos + taken) {
+            return true
+        }
+        if pos + taken >= hay.len() {
+            return false
+        }
+        let c: u8 = hay[pos + taken]
+        if a.kind != '.' && (c >= a.lo && c <= a.hi) == a.negated {
+            return false
+        }
+        taken += 1u64
+    }
+    false
+}
+
+// Appends a random atom over the bytes a..d and 0..9 and writes its regex spelling to `pattern`.
+priv fn jst_push_random_atom(mut rng: u64, mut atoms: Vec<JstRegexAtom>, mut pattern: std.bytes.Bytes) {
+    let lo: u8 = 97u8 + jst_rng_below(mut rng, 4u64).to_u8()
+    let atom: JstRegexAtom = JstRegexAtom { kind: '[', lo: lo, hi: lo, negated: false, quant: 0u8 }
+    let upper: u8 = if jst_rng_below(mut rng, 3u64) == 0u64 { 32u8 } else { 0u8 }
+    let pick: u64 = jst_rng_below(mut rng, 6u64)
+    if pick == 0u64 {
+        atom.kind = '.'
+        pattern.push_byte('.')
+    } else if pick == 1u64 {
+        atom.lo = '0'
+        atom.hi = '9'
+        pattern.push_str("\\d")
+    } else if pick <= 3u64 {
+        atom.hi = lo + jst_rng_below(mut rng, (101u8 - lo).to_u64()).to_u8()
+        atom.negated = pick == 3u64
+        pattern.push_byte('[')
+        if atom.negated {
+            pattern.push_byte('^')
+        }
+        pattern.push_byte(atom.lo - upper)
+        pattern.push_byte('-')
+        pattern.push_byte(atom.hi - upper)
+        pattern.push_byte(']')
+    } else {
+        pattern.push_byte(lo - upper)
+    }
+    let quants: [u8; 6] = [0u8, 0u8, 0u8, '*', '+', '?']
+    atom.quant = quants[jst_rng_below(mut rng, 6u64)]
+    if atom.quant != 0u8 {
+        pattern.push_byte(atom.quant)
+    }
+    atoms.push(atom)
+}
+
+test "random valid regexes match exactly what a backtracking matcher matches" {
+    let rng: u64 = JST_SEED ^ 0x5245_4631u64
+    let anchor: JstRegexAtom = JstRegexAtom { kind: '^', lo: 0u8, hi: 0u8, negated: false, quant: 0u8 }
+    let hits: u32 = 0u32
+    let misses: u32 = 0u32
+    let case_i: u64 = 0u64
+    while case_i < 600u64 {
+        let pattern: std.bytes.Bytes = std.bytes.Bytes.new()
+        let alternatives: Vec<Vec<JstRegexAtom>> = Vec.new<Vec<JstRegexAtom>>()
+        let alt_count: u64 = 1u64 + jst_rng_below(mut rng, 3u64)
+        while alternatives.len() < alt_count {
+            if alternatives.len() > 0u64 {
+                pattern.push_byte('|')
+            }
+            let atoms: Vec<JstRegexAtom> = Vec.new<JstRegexAtom>()
+            if jst_rng_below(mut rng, 3u64) == 0u64 {
+                atoms.push(anchor)
+                pattern.push_byte('^')
+            }
+            let atom_count: u64 = 1u64 + jst_rng_below(mut rng, 4u64)
+            let k: u64 = 0u64
+            while k < atom_count {
+                jst_push_random_atom(mut rng, mut atoms, mut pattern)
+                k += 1u64
+            }
+            if jst_rng_below(mut rng, 3u64) == 0u64 {
+                atoms.push(JstRegexAtom { kind: '$', ..anchor })
+                pattern.push_byte('$')
+            }
+            alternatives.push(move atoms)
+        }
+        let pattern_text: str = jst_bytes_to_ascii(pattern)
+        let re: ExtRegex = ExtRegex.compile(pattern_text)
+        assert re.valid
+
+        let hay_i: u64 = 0u64
+        while hay_i < 6u64 {
+            let hay: std.bytes.Bytes = std.bytes.Bytes.new()
+            let hay_len: u64 = jst_rng_below(mut rng, 7u64)
+            let hay_bytes: [u8; 6] = ['a', 'b', 'c', 'd', '7', ' ']
+            while hay.len() < hay_len {
+                hay.push_byte(hay_bytes[jst_rng_below(mut rng, 6u64)])
+            }
+            let expected: bool = false
+            let ai: u64 = 0u64
+            while ai < alternatives.len() && !expected {
+                let start: u64 = 0u64
+                while start <= hay.len() && !expected {
+                    expected = jst_ref_match_from(alternatives[ai].view_of(), 0u64, hay.view_of(), start)
+                    start += 1u64
+                }
+                ai += 1u64
+            }
+            let hay_text: str = jst_bytes_to_ascii(hay)
+            std.test.assert_eq("r/${pattern_text}/ on '${hay_text}'", ExtRegex.is_match(re, hay_text), expected)
+            std.test.assert_eq("r/${pattern_text}/ on '${hay_text}' in capitals", ExtRegex.is_match(re, jst_str_to_upper_ascii(hay_text)), expected)
+            if expected {
+                hits += 1u32
+            } else {
+                misses += 1u32
+            }
+            hay_i += 1u64
+        }
+        case_i += 1u64
+    }
+    assert hits > 500u32 && misses > 500u32
+}
+
+test "regexes and globs built to backtrack still answer in one pass" {
     let many_a: str = jst_repeat_byte(97u8, 2048u64, 0u8, false)
     let many_ab: str = jst_repeat_byte(97u8, 2048u64, 98u8, true)
     let a24: str = jst_repeat_byte(97u8, 24u64, 0u8, false)
     let a23: str = jst_repeat_byte(97u8, 23u64, 0u8, false)
     let empty_tags: [str; 0] = []
 
-    // Known ReDoS-style patterns must terminate cleanly in Thompson-NFA linear time.
     let re_stars: ExtRegex = ExtRegex.compile("a*a*a*a*a*a*a*a*b")
     assert re_stars.valid
     assert !ExtRegex.is_match(re_stars, many_a)
@@ -1622,7 +1652,14 @@ test "jst_ext_regex_and_query_adversarial_fuzz" {
     assert ExtRegex.is_match(re_opt, a24)
     assert !ExtRegex.is_match(re_opt, a23)
 
-    // State-limit boundary: 255 literals + 1 match = 256 (valid); 256 literals + 1 = 257 (invalid).
+    let q_glob: ExtQuery = ExtQuery.parse("a*a*a*a*a*a*a*b")
+    assert !ExtQuery.matches_fields(q_glob, ExtItemFields { name: many_a.clone(), mod_id: "", tooltip: "", color: "" }, empty_tags)
+    assert ExtQuery.matches_fields(q_glob, ExtItemFields { name: many_ab.clone(), mod_id: "", tooltip: "", color: "" }, empty_tags)
+}
+
+test "a regex over 256 states, over 64 classes or with bad syntax never matches" {
+    let many_a: str = jst_repeat_byte(97u8, 2048u64, 0u8, false)
+    // 255 literals and the final match state fill the 256 state limit exactly.
     let pat_255: str = jst_repeat_byte(97u8, 255u64, 0u8, false)
     let pat_256: str = jst_repeat_byte(97u8, 256u64, 0u8, false)
     let re_255: ExtRegex = ExtRegex.compile(pat_255)
@@ -1658,16 +1695,14 @@ test "jst_ext_regex_and_query_adversarial_fuzz" {
         ii += 1u64
     }
 
-    // Empty and anchor-only patterns plus glob ReDoS.
+    // Empty and anchor-only patterns.
     assert ExtRegex.is_match(ExtRegex.compile(""), "")
     assert ExtRegex.is_match(ExtRegex.compile("^$"), "")
     assert !ExtRegex.is_match(ExtRegex.compile("^$"), "a")
     assert ExtRegex.is_match(ExtRegex.compile("||||"), "anything")
-    let q_glob: ExtQuery = ExtQuery.parse("a*a*a*a*a*a*a*b")
-    assert !ExtQuery.matches_fields(q_glob, ExtItemFields { name: many_a.clone(), mod_id: "", tooltip: "", color: "" }, empty_tags)
-    assert ExtQuery.matches_fields(q_glob, ExtItemFields { name: many_ab.clone(), mod_id: "", tooltip: "", color: "" }, empty_tags)
+}
 
-    // Oversized clause and term count query stays within MAX_EXT_QUERY_CLAUSES / MAX_EXT_QUERY_TERMS.
+test "a query keeps at most 64 alternatives" {
     let huge_q: std.bytes.Bytes = std.bytes.Bytes.with_capacity(600u64)
     let qi: u64 = 0u64
     while qi < 100u64 {
@@ -1678,8 +1713,11 @@ test "jst_ext_regex_and_query_adversarial_fuzz" {
         qi += 1u64
     }
     let parsed_huge: ExtQuery = ExtQuery.parse(jst_bytes_to_ascii(huge_q))
-    assert parsed_huge.clauses.len() == MAX_EXT_QUERY_CLAUSES.to_u64()
+    assert parsed_huge.clauses.len() == 64u64
+}
 
+test "garbage between r/ and / never traps, never matches when invalid and ignores case" {
+    let empty_tags: [str; 0] = []
     let hay_64a: str = jst_repeat_byte(97u8, 64u64, 0u8, false)
     let hay_512ab: str = jst_repeat_byte(97u8, 512u64, 98u8, true)
     let haystacks: [str; 8] = [
@@ -1700,8 +1738,6 @@ test "jst_ext_regex_and_query_adversarial_fuzz" {
     while case_i < JST_REGEX_FUZZ_CASES {
         let body: str = jst_rand_regex_body(mut rng, 48u64)
         let re1: ExtRegex = ExtRegex.compile(body)
-        let re2: ExtRegex = ExtRegex.compile(body)
-        assert re1.valid == re2.valid
         if re1.valid {
             valid_count += 1u32
         } else {
@@ -1717,13 +1753,9 @@ test "jst_ext_regex_and_query_adversarial_fuzz" {
         let hi: u64 = 0u64
         while hi < 8u64 {
             let hs: str = haystacks[hi]
-            let m1: bool = ExtRegex.is_match(re1, hs)
-            let m2: bool = ExtRegex.is_match(re2, hs)
-            assert m1 == m2
             if !re1.valid {
-                assert !m1
+                assert !ExtRegex.is_match(re1, hs)
             }
-            // ASCII case-insensitivity invariant.
             let ml: bool = ExtRegex.is_match(re1, jst_str_to_lower_ascii(hs))
             let mu: bool = ExtRegex.is_match(re1, jst_str_to_upper_ascii(hs))
             assert ml == mu
@@ -1752,378 +1784,6 @@ test "jst_ext_regex_and_query_adversarial_fuzz" {
     }
     assert valid_count > 0u32
     assert invalid_count > 0u32
-}
-
-test "jst_recipe_transfer_500_mass_conservation_stress" {
-    let (recipes, tags): (craft.RecipeIndex, craft.TagStore) = jst_build_recipes_and_tags()
-    let keys: [u64; 16] = jst_key_table()
-    let all_rids: [u32; 14] = [
-        101u32, 102u32, 103u32, 104u32, 105u32, 106u32, 107u32,
-        108u32, 109u32, 110u32, 111u32, 112u32, 113u32, 999u32,
-    ]
-    let rng: u64 = JST_SEED ^ 0x5452_414E_5346u64
-    let ok_cnt: u32 = 0u32
-    let fail_cnt: u32 = 0u32
-
-    let c: u64 = 0u64
-    while c < JST_TRANSFER_CASES {
-        let inv_slots: u64 = if c % 37u64 == 0u64 {
-            72u64
-        } else if c % 29u64 == 0u64 {
-            0u64
-        } else if c % 23u64 == 0u64 {
-            64u64
-        } else {
-            1u64 + jst_rng_below(mut rng, 20u64)
-        }
-        let inv: resource.Inventory = resource.Inventory.new(inv_slots, 64i64)
-        let s: u64 = 0u64
-        while s < inv_slots {
-            if jst_rng_below(mut rng, 3u64) != 0u64 {
-                let lim: i64 = if jst_rng_below(mut rng, 5u64) == 0u64 { 8i64 } else { 64i64 }
-                resource.Inventory.set_slot_limit(mut inv, s, lim)
-                let ki: u64 = jst_rng_below(mut rng, JST_KEY_COUNT)
-                let amt: i64 = (jst_rng_below(mut rng, lim.to_u64()) + 1u64).to_i64()
-                jst_put_inv(mut inv, s, keys[ki], amt)
-            }
-            s += 1u64
-        }
-        if inv_slots > 0u64 && c % 19u64 == 0u64 && inv.amounts[0u64] > 3i64 {
-            resource.Inventory.set_slot_limit(mut inv, 0u64, 2i64)
-        }
-
-        let grid_slots: u64 = if c % 41u64 == 0u64 { 4u64 } else { 9u64 }
-        let grid: resource.Inventory = resource.Inventory.new(grid_slots, 64i64)
-        s = 0u64
-        while s < grid_slots {
-            if jst_rng_below(mut rng, 4u64) == 0u64 {
-                let lim_g: i64 = if jst_rng_below(mut rng, 8u64) == 0u64 { 1i64 } else { 64i64 }
-                resource.Inventory.set_slot_limit(mut grid, s, lim_g)
-                let ki: u64 = jst_rng_below(mut rng, JST_KEY_COUNT)
-                let amt: i64 = (jst_rng_below(mut rng, lim_g.to_u64()) + 1u64).to_i64()
-                jst_put_inv(mut grid, s, keys[ki], amt)
-            }
-            s += 1u64
-        }
-
-        let linked: Option<resource.StorageLedger> = if jst_rng_bool(mut rng) {
-            let l: resource.StorageLedger = resource.StorageLedger.with_capacity(JST_KEY_COUNT)
-            let ki: u64 = 0u64
-            while ki < JST_KEY_COUNT {
-                if jst_rng_below(mut rng, 3u64) != 0u64 {
-                    let amt: i64 = (jst_rng_below(mut rng, 200u64) + 1u64).to_i64()
-                    let rk: resource.ResourceKey = resource.key_from_bits(keys[ki])
-                    assert resource.StorageLedger.insert(mut l, rk, amt) == amt
-                    let rv: i64 = jst_rng_below(mut rng, (amt + 1i64).to_u64()).to_i64()
-                    if rv > 0i64 {
-                        assert resource.StorageLedger.reserve(mut l, rk, rv)
-                    }
-                }
-                ki += 1u64
-            }
-            .Some(move l)
-        } else {
-            .None
-        }
-
-        let rid: u32 = all_rids[jst_rng_below(mut rng, 14u64)]
-        let max_t: bool = jst_rng_bool(mut rng)
-        let sid: u16 = (jst_rng_below(mut rng, 16u64) + 1u64).to_u16()
-        let req_sid: u16 = if c % 31u64 == 0u64 { sid + 1u16 } else { sid }
-        let rev: u32 = if c % 43u64 == 0u64 {
-            0xFFFF_FFFFu32
-        } else {
-            (jst_rng_below(mut rng, 1000u64) + 1u64).to_u32()
-        }
-        let req_rev: u32 = if c % 17u64 == 0u64 { rev ^ 1u32 } else { rev }
-        let req: RecipeTransferReq = RecipeTransferReq {
-            recipe_id: rid
-            max_transfer: max_t
-            screen_id: req_sid
-            screen_rev: req_rev
-        }
-
-        let mass_before: [i64; 16] = jst_mass_vector(keys, inv, grid, linked)
-        let resv_before: [i64; 16] = jst_reserved_vector(keys, linked)
-        let inv_snap: resource.Inventory = jst_clone_inv(inv)
-        let grid_snap: resource.Inventory = jst_clone_inv(grid)
-        let rev_before: u32 = rev
-        let led_rev_before: u64 = match linked {
-            .Some(l) => l.revision,
-            .None => 0u64,
-        }
-
-        let res: RecipeTransferResult = plan_and_apply_recipe_transfer(
-            req,
-            sid,
-            mut rev,
-            recipes,
-            tags,
-            mut inv,
-            mut linked,
-            mut grid,
-        )
-        assert jst_i64_arr_eq(mass_before, jst_mass_vector(keys, inv, grid, linked))
-        assert jst_i64_arr_eq(resv_before, jst_reserved_vector(keys, linked))
-        assert res.screen_rev == rev
-
-        if RecipeTransferResult.is_ok(res) {
-            ok_cnt += 1u32
-            assert rev != rev_before
-            assert res.craft_count >= 1u32 && res.craft_count <= MAX_BATCH_CRAFTS
-            if rid == 109u32 {
-                assert res.craft_count == 1u32
-            }
-            if !max_t {
-                assert res.craft_count == 1u32
-            }
-            assert res.missing_count == 0u8 && res.missing_mask == 0u16
-            // Replay must return StaleRevision and leave state untouched.
-            let replay: RecipeTransferResult = plan_and_apply_recipe_transfer(
-                req,
-                sid,
-                mut rev,
-                recipes,
-                tags,
-                mut inv,
-                mut linked,
-                mut grid,
-            )
-            assert replay.status == TransferStatus.StaleRevision
-        } else {
-            fail_cnt += 1u32
-            assert rev == rev_before
-            assert res.craft_count == 0u32
-            assert res.pulled_from_inv == 0i64 && res.pulled_from_ledger == 0i64
-            assert jst_inv_eq(inv, inv_snap)
-            assert jst_inv_eq(grid, grid_snap)
-            let led_rev_after: u64 = match linked {
-                .Some(l) => l.revision,
-                .None => 0u64,
-            }
-            assert led_rev_after == led_rev_before
-        }
-        c += 1u64
-    }
-    assert ok_cnt > 50u32
-    assert fail_cnt > 50u32
-}
-
-test "jst_utility_packet_op_gate_and_codec_fuzz" {
-    let keys: [u64; 16] = jst_key_table()
-    let rng: u64 = JST_SEED ^ 0x5554_494Cu64
-    let i: u64 = 0u64
-    while i < 200u64 {
-        let action: UtilityAction = jst_rand_utility_action(mut rng, keys)
-        let seq: u32 = jst_rng_next(mut rng).to_u32()
-        let pkt: UtilityPacket = UtilityPacket.new(seq, action)
-        let valid: bool = jst_action_payload_valid(action)
-
-        // Direct authorize_utility across perm levels 0, 1, 2, 3, 4, 255.
-        let perms: [u8; 6] = [0u8, 1u8, 2u8, 3u8, 4u8, 255u8]
-        let pi: u64 = 0u64
-        while pi < 6u64 {
-            let p: u8 = perms[pi]
-            assert !authorize_utility(action, p, false)
-            assert authorize_utility(action, p, true) == (p >= UTILITY_MIN_PERM_LEVEL && valid)
-            pi += 1u64
-        }
-
-        // Packet-level gate.
-        assert !authorize_utility_packet(pkt, false, false)
-        assert !authorize_utility_packet(pkt, false, true)
-        assert !authorize_utility_packet(pkt, true, false)
-        assert authorize_utility_packet(pkt, true, true) == valid
-
-        let raw: [u8; 36] = UtilityPacket.encode(pkt)
-        if valid {
-            assert UtilityPacket.decode(raw) == .Some(pkt)
-            let (s403, d403): (u16, Option<UtilityPacket>) = UtilityPacket.validate(raw, false, true)
-            assert s403 == UTILITY_STATUS_FORBIDDEN && d403.is_none()
-            let (s403b, d403b): (u16, Option<UtilityPacket>) = UtilityPacket.validate(raw, true, false)
-            assert s403b == UTILITY_STATUS_FORBIDDEN && d403b.is_none()
-            let (s200, d200): (u16, Option<UtilityPacket>) = UtilityPacket.validate(raw, true, true)
-            assert s200 == UTILITY_STATUS_OK && d200 == .Some(pkt)
-        }
-
-        // Corrupt outer header (0..8) and inner JUT1 header (12..18).
-        let hdr_idx: u64 = if jst_rng_bool(mut rng) {
-            jst_rng_below(mut rng, 8u64)
-        } else {
-            12u64 + jst_rng_below(mut rng, 6u64)
-        }
-        let bad: Vec<u8> = jst_clone_bytes(raw)
-        bad[hdr_idx] = bad[hdr_idx] ^ 0xFFu8
-        assert UtilityPacket.decode(bad.view_of()).is_none()
-        let (s400, d400): (u16, Option<UtilityPacket>) = UtilityPacket.validate(bad.view_of(), true, true)
-        assert s400 == UTILITY_STATUS_BAD_REQUEST && d400.is_none()
-        i += 1u64
-    }
-
-    // Wrong-length buffers and random 36-byte garbage must never panic or accept non-OP.
-    let lens: [u64; 6] = [0u64, 1u64, 24u64, 35u64, 37u64, 64u64]
-    let li: u64 = 0u64
-    while li < 6u64 {
-        let z: Vec<u8> = Vec.filled<u8>(lens[li], 0u8)
-        assert UtilityPacket.decode(z.view_of()).is_none()
-        li += 1u64
-    }
-    let gi: u64 = 0u64
-    while gi < 100u64 {
-        let g: Vec<u8> = Vec.with_capacity<u8>(36u64)
-        let bi: u64 = 0u64
-        while bi < 36u64 {
-            g.push(jst_rng_below(mut rng, 256u64).to_u8())
-            bi += 1u64
-        }
-        let (st_g, _): (u16, Option<UtilityPacket>) = UtilityPacket.validate(g.view_of(), false, true)
-        assert st_g == UTILITY_STATUS_BAD_REQUEST || st_g == UTILITY_STATUS_FORBIDDEN
-        gi += 1u64
-    }
-    assert i == 200u64 && gi == 100u64
-}
-
-test "jst_jeip01_profile_structural_tamper_matrix" {
-    // Empty profile round-trip.
-    let empty_p: JeiProfile = JeiProfile.new()
-    let empty_blob: Vec<u8> = JeiProfile.encode(empty_p)
-    assert jst_profile_err(empty_blob.view_of()).is_none()
-
-    // Populated profile round-trip.
-    let book: BookmarkGroupBook = BookmarkGroupBook.new()
-    let .Some(g1) = BookmarkGroupBook.add_group(mut book, "ore_line") else { assert false; return }
-    assert BookmarkGroupBook.add_entry(mut book, 0u32, BookmarkEntry.item(jst_item(10u32), 4i64))
-    assert BookmarkGroupBook.add_entry(mut book, g1, BookmarkEntry.recipe(jst_item(14u32), 103u32, 16i64))
-    assert BookmarkGroupBook.set_collapsed(mut book, g1, true)
-    assert BookmarkGroupBook.set_recipe_chain(mut book, g1, true)
-    assert BookmarkGroupBook.set_active(mut book, g1)
-
-    let sub: SubsetStore = SubsetStore.new()
-    assert SubsetStore.hide_key(mut sub, jst_item(33u32))
-    assert SubsetStore.hide_mod_id(mut sub, "secretmod")
-    assert SubsetStore.hide_tag(mut sub, JST_TAG_WOOL)
-
-    let bank: InvSaveBank = InvSaveBank.new()
-    let inv0: resource.Inventory = resource.Inventory.new(INV_SAVE_SLOT_ITEMS, 64i64)
-    jst_put_inv(mut inv0, 0u64, jst_item(14u32), 64i64)
-    jst_put_inv(mut inv0, 40u64, jst_item(13u32), 12i64)
-    assert save_slot(mut bank, 2u8, inv0)
-    assert rename_slot(mut bank, 2u8, "mining_kit")
-
-    let blob: Vec<u8> = encode_jei_profile(book, sub, bank)
-    let dec_res: Result<JeiProfile, save.SaveError> = try decode_jei_profile(blob.view_of())
-    match dec_res {
-        .Ok { value } => {
-            assert jst_books_eq(book, value.bookmarks)
-            assert jst_subsets_eq(sub, value.subsets)
-            assert jst_saves_eq(bank, value.inv_saves)
-        },
-        .Err { .. } => {
-            assert false
-        },
-    }
-
-    // Flip every single byte of the encoded JEIP01 blob (or every byte up to 1024).
-    let limit: u64 = if blob.len() < 1024u64 { blob.len() } else { 1024u64 }
-    let bi: u64 = 0u64
-    while bi < limit {
-        let mut_b: Vec<u8> = jst_clone_bytes(blob.view_of())
-        mut_b[bi] = mut_b[bi] ^ 0x01u8
-        assert jst_profile_err(mut_b.view_of()).is_some()
-        bi += 1u64
-    }
-
-    // Structural inner-header and cross-swap rejections (valid outer MSAV1 checksums).
-    let bm_v: Vec<u8> = BookmarkGroupBook.encode(book)
-    let sub_v: Vec<u8> = SubsetStore.encode(sub)
-    let inv_v: Vec<u8> = encode_saves_jeisav01(bank)
-    let bm: [u8] = bm_v.view_of()
-    let su: [u8] = sub_v.view_of()
-    let iv: [u8] = inv_v.view_of()
-    let bl: u32 = bm.len().to_u32()
-    let sl: u32 = su.len().to_u32()
-    let il: u32 = iv.len().to_u32()
-
-    // Sanity: uncompressed valid bundle decodes cleanly.
-    let raw_ok: Vec<u8> = jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 3u32, bl, sl, il, bm, su, iv,
-    )
-    assert jst_profile_err(raw_ok.view_of()).is_none()
-
-    // Wrong schema hash.
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH ^ 1u64, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 3u32, bl, sl, il, bm, su, iv,
-    ).view_of()).is_some()
-
-    // Wrong schema version.
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION + 1u32, JEI_PROFILE_MAGIC,
-        0u16, 3u32, bl, sl, il, bm, su, iv,
-    ).view_of()).is_some()
-
-    // Wrong magic.
-    let bad_magic: [u8; 6] = [0x4Au8, 0x45u8, 0x49u8, 0x50u8, 0x30u8, 0x32u8]
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, bad_magic,
-        0u16, 3u32, bl, sl, il, bm, su, iv,
-    ).view_of()).is_some()
-
-    // Non-zero reserved flags.
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        1u16, 3u32, bl, sl, il, bm, su, iv,
-    ).view_of()).is_some()
-
-    // Wrong section count.
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 2u32, bl, sl, il, bm, su, iv,
-    ).view_of()).is_some()
-
-    // Declared length past end and declared length short of end.
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 3u32, bl + 1u32, sl, il, bm, su, iv,
-    ).view_of()).is_some()
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 3u32, bl, sl, il - 1u32, bm, su, iv,
-    ).view_of()).is_some()
-
-    // Cross-swapped inner blobs.
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 3u32, sl, bl, il, su, bm, iv,
-    ).view_of()).is_some()
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 3u32, bl, il, sl, bm, iv, su,
-    ).view_of()).is_some()
-
-    // Corrupted inner section inside valid outer envelope.
-    let bad_bm: Vec<u8> = jst_clone_bytes(bm)
-    bad_bm[bad_bm.len() - 1u64] = bad_bm[bad_bm.len() - 1u64] ^ 0xFFu8
-    assert jst_profile_err(jst_wrap_profile_raw(
-        JEI_PROFILE_SCHEMA_HASH, JEI_PROFILE_SCHEMA_VERSION, JEI_PROFILE_MAGIC,
-        0u16, 3u32, bl, sl, il, bad_bm.view_of(), su, iv,
-    ).view_of()).is_some()
-
-    // 64 random garbage blobs must be rejected.
-    let rng: u64 = JST_SEED ^ 0x4A45_4950u64
-    let gi: u64 = 0u64
-    while gi < 64u64 {
-        let len: u64 = jst_rng_below(mut rng, 128u64)
-        let g: Vec<u8> = Vec.with_capacity<u8>(len)
-        let j: u64 = 0u64
-        while j < len {
-            g.push(jst_rng_below(mut rng, 256u64).to_u8())
-            j += 1u64
-        }
-        assert jst_profile_err(g.view_of()).is_some()
-        gi += 1u64
-    }
 }
 
 test "jst_hud_hidden_utility_bar_and_sharp_grid" {

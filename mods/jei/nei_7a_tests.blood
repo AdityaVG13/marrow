@@ -387,23 +387,6 @@ test "nei_7a_subset_store_and_jeicfg01_codec" {
     assert t7a_decode_subset_err(bad.view_of()) == .Some(.BadChecksum)
     let bmk_raw: Vec<u8> = BookmarkGroupBook.encode(BookmarkGroupBook.new())
     assert t7a_decode_subset_err(bmk_raw.view_of()) == .Some(.BadHeader)
-
-    // Unsorted inner payload wrapped in a valid MSAV1 frame -> BadHeader.
-    let p: std.bytes.Bytes = std.bytes.Bytes.new()
-    p.push_u32_le(SUBSET_CFG_MAGIC)
-    p.push_u32_le(2u32)
-    p.push_u32_le(0u32)
-    p.push_u32_le(0u32)
-    p.push_u64_le(t7a_item(20u32))
-    p.push_u64_le(t7a_item(10u32))
-    let pv: Vec<u8> = std.bytes.Bytes.into_vec(move p)
-    let unsorted_blob: Vec<u8> = save.encode_blob(
-        SUBSET_CFG_SCHEMA_HASH,
-        SUBSET_CFG_SCHEMA_VERSION,
-        pv.view_of(),
-        false,
-    )
-    assert t7a_decode_subset_err(unsorted_blob.view_of()) == .Some(.BadHeader)
 }
 
 test "nei_7a_ext_query_operators_and_regex" {
@@ -777,4 +760,263 @@ test "nei_7a_zero_alloc_hot_paths" {
         color: "blue",
     }
     assert t7a_zero_alloc_ext_query(q, q_fields, q_tags)
+}
+
+test "a standalone && joins two terms and a glued && searches the resource id" {
+    let joined: ExtQuery = ExtQuery.parse("iron && gold")
+    assert joined.clauses.len() == 1u64 && joined.clauses[0u64].terms.len() == 2u64
+    assert joined.clauses[0u64].terms[0u64].text == "iron" && joined.clauses[0u64].terms[1u64].text == "gold"
+    let glued: ExtQuery = ExtQuery.parse("&&gold")
+    assert glued.clauses[0u64].terms[0u64].field == .ResourceId && glued.clauses[0u64].terms[0u64].text == "&gold"
+}
+
+test "the indexed catalog filter lists every match once in order and never a hidden item" {
+    let names: [str; 7] = ["Iron Ingot", "Gold Ingot", "Iron Plate", "Stone", "Raw Iron Ingot", "Cold Iron", "Hidden Iron Ingot"]
+    let cat: JeiCatalog = JeiCatalog.new()
+    let no_strs: [str; 0] = []
+    let ni: u64 = 0u64
+    while ni < 7u64 {
+        let _: u32 = JeiCatalog.add(mut cat, t7a_item(1u32 + ni.to_u32()), names[ni], "minecraft", "", no_strs)
+        ni += 1u64
+    }
+    assert JeiCatalog.set_hidden(mut cat, 6u32, true)
+    JeiCatalog.build(mut cat)
+    assert cat.built
+
+    let cases: [(str, [u32]); 7] = [
+        ("iron", [0u32, 2u32, 4u32, 5u32]),
+        ("-iron", [1u32, 3u32]),
+        ("ingot -iron", [1u32]),
+        ("ingot iron", [0u32, 4u32]),
+        ("stone | iron | ingot", [0u32, 1u32, 2u32, 3u32, 4u32, 5u32]),
+        ("=\"iron ingot\"", [0u32]),
+        ("-stone -gold", [0u32, 2u32, 4u32, 5u32]),
+    ]
+    let out: Vec<u32> = Vec.new<u32>()
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let (query, expected): (str, [u32]) = cases[i]
+        ExtQuery.filter_catalog(ExtQuery.parse(query), cat, no_strs, mut out)
+        std.test.assert_eq("matches for '${query}'", out.len(), expected.len())
+        let k: u64 = 0u64
+        while k < expected.len() {
+            std.test.assert_eq("match ${k} for '${query}'", out[k], expected[k])
+            k += 1u64
+        }
+        i += 1u64
+    }
+}
+
+// A book of folders named a, b, c, d with entries 1, 2, 3 in the first and 9 in the second.
+priv fn t7a_four_folder_book() -> BookmarkGroupBook {
+    let book: BookmarkGroupBook = BookmarkGroupBook.new()
+    assert BookmarkGroupBook.rename_group(mut book, 0u32, "a")
+    assert BookmarkGroupBook.add_group(mut book, "b") == .Some(1u32)
+    assert BookmarkGroupBook.add_group(mut book, "c") == .Some(2u32)
+    assert BookmarkGroupBook.add_group(mut book, "d") == .Some(3u32)
+    let id: u32 = 1u32
+    while id <= 3u32 {
+        assert BookmarkGroupBook.add_entry(mut book, 0u32, BookmarkEntry.item(t7a_item(id), 1i64))
+        id += 1u32
+    }
+    assert BookmarkGroupBook.add_entry(mut book, 1u32, BookmarkEntry.item(t7a_item(9u32), 1i64))
+    book
+}
+
+priv fn t7a_folder_names(book: BookmarkGroupBook) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < book.groups.len() {
+        out = "${out}${book.groups[i].name}"
+        i += 1u64
+    }
+    out
+}
+
+test "moving or removing any folder keeps the selected folder selected" {
+    let moves: [(u32, u32, str); 6] = [
+        (0u32, 3u32, "bcda"),
+        (3u32, 0u32, "dabc"),
+        (1u32, 2u32, "acbd"),
+        (2u32, 1u32, "acbd"),
+        (0u32, 2u32, "bcad"),
+        (3u32, 1u32, "adbc"),
+    ]
+    let selected: u32 = 0u32
+    while selected < 4u32 {
+        let i: u64 = 0u64
+        while i < 6u64 {
+            let (from, to, order): (u32, u32, str) = moves[i]
+            let book: BookmarkGroupBook = t7a_four_folder_book()
+            assert BookmarkGroupBook.set_active(mut book, selected)
+            let name: str = book.groups[selected.to_u64()].name.clone()
+            assert BookmarkGroupBook.move_group(mut book, from, to)
+            assert t7a_folder_names(book) == order
+            std.test.assert_eq("selected folder after moving ${from} to ${to}", book.groups[book.active_group.to_u64()].name, name)
+            i += 1u64
+        }
+        let removed: u32 = 0u32
+        while removed < 4u32 {
+            let book: BookmarkGroupBook = t7a_four_folder_book()
+            assert BookmarkGroupBook.set_active(mut book, selected)
+            let name: str = book.groups[selected.to_u64()].name.clone()
+            assert BookmarkGroupBook.remove_group(mut book, removed)
+            // Removing the selected folder selects the one that takes its place, or the new last one.
+            let next: str = if removed != selected {
+                name
+            } else if removed == 3u32 {
+                "c"
+            } else {
+                book.groups[removed.to_u64()].name.clone()
+            }
+            assert book.active_group.to_u64() < book.groups.len()
+            std.test.assert_eq("selected folder after removing ${removed}", book.groups[book.active_group.to_u64()].name, next)
+            removed += 1u32
+        }
+        selected += 1u32
+    }
+}
+
+test "dragging a bookmark into another folder inserts it exactly at the drop position" {
+    let to: u32 = 0u32
+    while to <= 3u32 {
+        let book: BookmarkGroupBook = t7a_four_folder_book()
+        assert BookmarkGroupBook.move_entry_across(mut book, 1u32, 0u32, 0u32, to)
+        assert book.groups[1u64].entries.len() == 0u64 && book.groups[0u64].entries.len() == 4u64
+        let expected: Vec<u64> = Vec.new<u64>()
+        let id: u32 = 1u32
+        while id <= 4u32 {
+            if expected.len() == to.to_u64() {
+                expected.push(t7a_item(9u32))
+            }
+            if id <= 3u32 {
+                expected.push(t7a_item(id))
+            }
+            id += 1u32
+        }
+        let k: u64 = 0u64
+        while k < 4u64 {
+            std.test.assert_eq("entry ${k} after a drop at ${to}", book.groups[0u64].entries[k].key, expected[k])
+            k += 1u64
+        }
+        to += 1u32
+    }
+    let book: BookmarkGroupBook = t7a_four_folder_book()
+    assert !BookmarkGroupBook.move_entry_across(mut book, 1u32, 0u32, 0u32, 4u32)
+    assert book.groups[0u64].entries.len() == 3u64 && book.groups[1u64].entries.len() == 1u64
+}
+
+test "a book holding 256 folders and 4,096 bookmarks saves, loads and refuses one more of each" {
+    let book: BookmarkGroupBook = BookmarkGroupBook.new()
+    let longest: str = t7a_repeat_byte('n', 128u64, 0u8, 0u8)?
+    let too_long: str = t7a_repeat_byte('n', 129u64, 0u8, 0u8)?
+    assert BookmarkGroupBook.add_group(mut book, too_long).is_none()
+    assert BookmarkGroupBook.add_group(mut book, longest) == .Some(1u32)
+    // Keeping the current name is a valid rename.
+    assert BookmarkGroupBook.rename_group(mut book, 1u32, longest)
+    let g: u32 = 2u32
+    while g < 256u32 {
+        assert BookmarkGroupBook.add_group(mut book, "folder ${g}") == .Some(g)
+        g += 1u32
+    }
+    assert BookmarkGroupBook.add_group(mut book, "one too many").is_none()
+
+    let id: u32 = 1u32
+    while id < 4096u32 {
+        book.groups[0u64].entries.push(BookmarkEntry.item(t7a_item(id), 1i64))
+        id += 1u32
+    }
+    assert BookmarkGroupBook.add_entry(mut book, 0u32, BookmarkEntry.item(t7a_item(4096u32), 1i64))
+    assert !BookmarkGroupBook.add_entry(mut book, 0u32, BookmarkEntry.item(t7a_item(4097u32), 1i64))
+
+    let raw: Vec<u8> = BookmarkGroupBook.encode(book)
+    assert t7a_decode_book_err(raw.view_of()).is_none()
+    let loaded: BookmarkGroupBook = BookmarkGroupBook.decode(raw.view_of())?
+    assert loaded.groups.len() == 256u64 && loaded.groups[1u64].name == longest
+    assert loaded.groups[0u64].entries.len() == 4096u64
+    assert loaded.groups[0u64].entries[4095u64].key == t7a_item(4096u32)
+}
+
+// One folder "a" as an uncompressed `JBM2` payload; each entry is (kind byte, key, count).
+priv fn t7a_book_blob(active: u32, reserved: u8, entries: [(u8, u64, i64)], tail: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(BOOKMARK_V2_MAGIC)
+    b.push_u32_le(1u32)
+    b.push_u32_le(active)
+    b.push_byte(0u8)
+    b.push_byte(reserved)
+    b.push_u16_le(1u16)
+    b.push_byte('a')
+    b.push_u32_le(entries.len().to_u32())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let (kind, key, count): (u8, u64, i64) = entries[i]
+        b.push_u32_le(kind.to_u32())
+        b.push_u32_le(0u32)
+        b.push_u64_le(key)
+        b.push_u64_le(count.to_u64())
+        i += 1u64
+    }
+    if tail.len() > 0u64 {
+        b.push_bytes(tail)
+    }
+    save.encode_blob(BOOKMARK_V2_SCHEMA_HASH, BOOKMARK_V2_SCHEMA_VERSION, std.bytes.Bytes.into_vec(move b).view_of(), false)
+}
+
+test "a bookmark save with bad fields is refused and repeated bookmarks load once" {
+    let k: u64 = t7a_item(5u32)
+    let one: [(u8, u64, i64); 1] = [(0u8, k, 1i64)]
+    let none: [u8; 0] = []
+    assert t7a_decode_book_err(t7a_book_blob(0u32, 0u8, one, none).view_of()).is_none()
+    assert t7a_decode_book_err(t7a_book_blob(1u32, 0u8, one, none).view_of()) == .Some(.BadHeader)
+    assert t7a_decode_book_err(t7a_book_blob(0u32, 1u8, one, none).view_of()) == .Some(.BadHeader)
+    assert t7a_decode_book_err(t7a_book_blob(0u32, 0u8, one, [0u8]).view_of()) == .Some(.BadHeader)
+    assert t7a_decode_book_err(t7a_book_blob(0u32, 0u8, [(3u8, k, 1i64)], none).view_of()) == .Some(.BadHeader)
+    assert t7a_decode_book_err(t7a_book_blob(0u32, 0u8, [(0u8, 0u64, 1i64)], none).view_of()) == .Some(.BadHeader)
+    assert t7a_decode_book_err(t7a_book_blob(0u32, 0u8, [(0u8, k, 0i64)], none).view_of()) == .Some(.BadHeader)
+    // Kind 2 promises 8 more bytes for the category hash.
+    assert t7a_decode_book_err(t7a_book_blob(0u32, 0u8, [(2u8, k, 1i64)], none).view_of()) == .Some(.Truncated)
+
+    let twice: [(u8, u64, i64); 2] = [(0u8, k, 1i64), (0u8, k, 7i64)]
+    let loaded: BookmarkGroupBook = BookmarkGroupBook.decode(t7a_book_blob(0u32, 0u8, twice, none).view_of())?
+    assert loaded.groups[0u64].entries.len() == 1u64 && loaded.groups[0u64].entries[0u64].count == 1i64
+}
+
+priv fn t7a_subset_err(keys: [u64], tail: [u8]) -> Option<save.SaveError> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(SUBSET_CFG_MAGIC)
+    b.push_u32_le(keys.len().to_u32())
+    b.push_u32_le(0u32)
+    b.push_u32_le(0u32)
+    let i: u64 = 0u64
+    while i < keys.len() {
+        b.push_u64_le(keys[i])
+        i += 1u64
+    }
+    if tail.len() > 0u64 {
+        b.push_bytes(tail)
+    }
+    t7a_decode_subset_err(save.encode_blob(SUBSET_CFG_SCHEMA_HASH, SUBSET_CFG_SCHEMA_VERSION, std.bytes.Bytes.into_vec(move b).view_of(), false).view_of())
+}
+
+test "a hidden item save must be sorted, unique, free of key 0 and exactly sized" {
+    let none: [u8; 0] = []
+    assert t7a_subset_err([1u64, 2u64], none).is_none()
+    assert t7a_subset_err([2u64, 1u64], none) == .Some(.BadHeader)
+    assert t7a_subset_err([2u64, 2u64], none) == .Some(.BadHeader)
+    assert t7a_subset_err([0u64, 2u64], none) == .Some(.BadHeader)
+    assert t7a_subset_err([1u64, 2u64], [0u8]) == .Some(.BadHeader)
+}
+
+test "an item listed in two collapse groups belongs to the one registered first" {
+    let shared: u64 = t7a_item(50u32)
+    let reg: CollapseRegistry = CollapseRegistry.new()
+    assert CollapseRegistry.add_group(mut reg, 1u64, "first", 0u64, [t7a_item(60u32), shared]) == .Some(0u32)
+    assert CollapseRegistry.add_group(mut reg, 2u64, "second", 0u64, [shared, t7a_item(40u32)]) == .Some(1u32)
+    assert CollapseRegistry.add_group(mut reg, 3u64, "third", 0u64, [shared]) == .Some(2u32)
+    assert CollapseRegistry.group_of(reg, shared) == .Some(0u32)
+    CollapseRegistry.build(mut reg)
+    assert CollapseRegistry.group_of(reg, shared) == .Some(0u32)
+    assert CollapseRegistry.group_of(reg, t7a_item(40u32)) == .Some(1u32)
+    assert CollapseRegistry.group_of(reg, t7a_item(60u32)) == .Some(0u32)
 }
