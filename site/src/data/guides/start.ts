@@ -409,7 +409,7 @@ marrow inspect pack.clot --json`,
           },
           {
             title: "Swap atomically",
-            text: "Marrow flips the active slot pointer between frames and resumes. Retired handles on Windows are never unloaded with `FreeLibrary`; old shadow files are cleaned up on the next launch.",
+            text: "Marrow flips the active slot pointer between frames and resumes. The old library stays in memory until the game exits, because unloading it would crash threads that ran it. Shadow files left behind are cleaned up on the next launch.",
           },
         ],
       },
