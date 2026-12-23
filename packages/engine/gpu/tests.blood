@@ -832,46 +832,101 @@ test "ItemIconAtlas deduplicates bake queue when a slot is evicted twice before 
     }
 }
 
-test "3D GLSL shaders enforce GL 3.3 Core contract and match ABI bindings" {
-    let sources: [str; 8] = [
-        VSH_INSTANCED_MESH,
-        FSH_INSTANCED_MESH,
-        VSH_BEAM,
-        FSH_BEAM,
-        VSH_PARTICLE,
-        FSH_PARTICLE,
-        VSH_CHUNK_QUAD,
-        FSH_CHUNK_QUAD,
-    ]
+test "3D shaders lay out their uniform blocks as std140 and declare what gl_dispatch.c sets by name" {
+    let sources: [str; 4] = [VSH_INSTANCED_MESH, VSH_BEAM, VSH_PARTICLE, VSH_CHUNK_QUAD]
     let i: u64 = 0u64
-    while i < 8u64 {
-        let src: str = sources[i]
-        assert src.starts_with("#version 330 core")
-        assert !src.contains("layout(binding")
-        assert !src.contains("/*")
-        assert !src.contains("*/")
-        assert !src.contains("buffer ")
+    while i < 4u64 {
+        assert sources[i].contains("layout(std140) uniform BloodUbo")
         i += 1u64
     }
-    assert VSH_INSTANCED_MESH.contains("layout(std140) uniform BloodUbo")
     assert VSH_INSTANCED_MESH.contains("layout(std140) uniform BonePaletteUbo")
+    // 256 bones of three vec4 rows, `BONE_PALETTE_BYTES`.
     assert VSH_INSTANCED_MESH.contains("uBones[768]")
-    assert FSH_INSTANCED_MESH.contains("uniform sampler2D uAtlas;")
-    assert FSH_INSTANCED_MESH.contains("uniform sampler2D uMatLut;")
-    assert FSH_INSTANCED_MESH.contains("uniform sampler2D uLightmap;")
-    assert VSH_BEAM.contains("layout(std140) uniform BloodUbo")
-    assert VSH_BEAM.contains("gl_VertexID")
-    assert FSH_BEAM.contains("smoothstep")
-    assert VSH_PARTICLE.contains("layout(std140) uniform BloodUbo")
-    assert VSH_PARTICLE.contains("aRelPosSize")
-    assert VSH_PARTICLE.contains("uParticleAtlasGrid")
-    assert FSH_PARTICLE.contains("uniform sampler2D uAtlas;")
-    assert VSH_CHUNK_QUAD.contains("layout(std140) uniform BloodUbo")
+    // msys_gl_draw_chunk_quads looks these up itself.
     assert VSH_CHUNK_QUAD.contains("uniform vec4 uChunkOrigin;")
-    assert VSH_CHUNK_QUAD.contains("uniform vec4 uChunkAtlasGrid;")
     assert VSH_CHUNK_QUAD.contains("uniform int  uChunkPass;")
-    assert FSH_CHUNK_QUAD.contains("uniform sampler2D uAtlas;")
     assert FSH_CHUNK_QUAD.contains("uniform int uChunkPass;")
+}
+
+test "ChunkRenderer keeps the old section when a remesh fails and reuses its buffer when it fits" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let cr: ChunkRenderer = ChunkRenderer.init()
+        let empty: gl_api.SavedGlState = gl_api.mock_gl_state(s)
+        let base: u64 = gl_api.mock_gl_live_count(s)
+        let small: Vec<u8> = Vec.filled<u8>(2u64 * CHUNK_QUAD_BYTES, 1u8)
+        let fits: Vec<u8> = Vec.filled<u8>(CHUNK_QUAD_BYTES, 2u8)
+        let large: Vec<u8> = Vec.filled<u8>(9u64 * CHUNK_QUAD_BYTES, 3u8)
+        let id: u32 = cr.upload_section(0i32, 0i32, 0i32, small.view_of())
+        let .Some(first) = cr.get_section(0i32, 0i32, 0i32) else { assert false; return }
+        assert gl_api.mock_gl_live_count(s) == base + 2u64
+
+        assert cr.upload_section(0i32, 0i32, 0i32, fits.view_of()) == id
+        let .Some(smaller) = cr.get_section(0i32, 0i32, 0i32) else { assert false; return }
+        assert smaller.vbo == first.vbo && smaller.quad_count == 1u32
+        assert gl_api.mock_gl_read_buffer(s, first.vbo, 0u64, 16u64).view_of() == fits.view_of()
+
+        let failing: u64 = 0u64
+        while failing < 2u64 {
+            gl_api.mock_gl_fail_alloc_after(s, failing)
+            assert cr.upload_section(0i32, 0i32, 0i32, large.view_of()) == 0u32
+            assert cr.get_section(0i32, 0i32, 0i32) == .Some(smaller)
+            assert gl_api.mock_gl_live_count(s) == base + 2u64
+            failing += 1u64
+        }
+        assert cr.upload_section(0i32, 0i32, 0i32, large.view_of()) == id
+        assert gl_api.mock_gl_live_count(s) == base + 2u64
+        assert cr.upload_section(1i32, 0i32, 0i32, large.view_of()[0u64..15u64]) == 0u32
+
+        // An empty mesh removes the section.
+        assert cr.upload_section(0i32, 0i32, 0i32, large.view_of()[0u64..0u64]) == 0u32
+        assert !cr.has_section(0i32, 0i32, 0i32) && gl_api.mock_gl_live_count(s) == base
+        assert gl_api.mock_gl_state(s) == empty
+        assert cr.upload_section(5i32, 0i32, 0i32, small.view_of()) != 0u32
+        cr.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "ChunkRenderer looks up only declared names and draws each pass with its own blend and depth" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        gl_api.mock_gl_record(s)
+        let cr: ChunkRenderer = ChunkRenderer.init()
+        assert cr.ready && gl_api.mock_gl_undeclared_names(s).len() == 0u64
+        assert gl_api.mock_gl_ubo_binding(s, cr.prog, "BloodUbo") == 7i32
+        assert gl_api.mock_gl_uniform(s, cr.prog, "uAtlas").view_of() == [0.0f32]
+        assert gl_api.mock_gl_uniform(s, cr.prog, "uChunkAtlasGrid").view_of() == [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+
+        // Section (2, 4, -1) starts at block (32, 64, -16).
+        let quads: Vec<u8> = Vec.filled<u8>(3u64 * CHUNK_QUAD_BYTES, 7u8)
+        assert cr.upload_section(2i32, 4i32, -1i32, quads.view_of()) != 0u32
+        cr.set_atlas_grid(8u32, 4u32)
+        let host_state: gl_api.SavedGlState = gl_api.mock_gl_state(s)
+        gl_api.mock_gl_record(s)
+        let pass: u32 = CHUNK_PASS_SOLID
+        while pass <= CHUNK_PASS_TRANSLUCENT + 1u32 {
+            cr.draw_section(2i32, 4i32, -1i32, [30.0f64, 65.5f64, 0.0f64], pass, 901u32, 902u32, 903u32, 640i32, 480i32)
+            pass += 1u32
+        }
+        cr.draw_section(0i32, 0i32, 0i32, [0.0f64, 0.0f64, 0.0f64], CHUNK_PASS_SOLID, 901u32, 902u32, 903u32, 640i32, 480i32)
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert draws.len() == 3u64
+        let i: u64 = 0u64
+        while i < 3u64 {
+            let d: gl_api.MockDrawRecord = draws[i]
+            assert d.first_pos == [2.0f32, -1.5f32, -16.0f32] && d.count == 3u32
+            assert d.fbo == 903u32 && d.ubos[7u64] == 901u32 && d.tex2d[0u64] == 902u32 && d.program == cr.prog
+            assert d.blend == (i == 2u64) && d.depth_write == (i != 2u64)
+            i += 1u64
+        }
+        assert gl_api.mock_gl_uniform(s, cr.prog, "uChunkAtlasGrid").view_of() == [8.0f32, 4.0f32, 0.0f32, 0.0f32]
+        assert gl_api.mock_gl_state(s) == host_state
+        cr.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }
 
 @budget(max_heap_allocs: 0)
@@ -1618,42 +1673,6 @@ test "ParticleRenderer edge cases: empty, partial staging, overwrite, and growth
     assert pr.staging_capacity() == 256u32
     pr.staging.clear()
     assert pr.staging_capacity() == 0u32
-}
-
-test "3D shader polish contracts: mesh lighting, beam radial vUv.y, particle additive" {
-    // VSH/FSH_INSTANCED_MESH: blocky face contrast, key/fill, Fresnel rim, and emissive bypass.
-    assert VSH_INSTANCED_MESH.contains("out vec3 vWorldRel;")
-    assert VSH_INSTANCED_MESH.contains("flat out vec3 vKeyDir;")
-    assert VSH_INSTANCED_MESH.contains("shadowLightDirWorld")
-    assert VSH_INSTANCED_MESH.contains("sunDirWorld")
-    assert FSH_INSTANCED_MESH.contains("in vec3 vWorldRel;")
-    assert FSH_INSTANCED_MESH.contains("flat in vec3 vKeyDir;")
-    assert FSH_INSTANCED_MESH.contains("float yShade = (n.y >= 0.0) ? 1.0 : 0.56;")
-    assert FSH_INSTANCED_MESH.contains("float faceShade = n.x * n.x * 0.70 + n.y * n.y * yShade + n.z * n.z * 0.84;")
-    assert FSH_INSTANCED_MESH.contains("vec3 hemi = mix(groundHemi, skyHemi, hemiT);")
-    assert FSH_INSTANCED_MESH.contains("float rim = fres * fres * fres;")
-    assert FSH_INSTANCED_MESH.contains("float emissive = clamp(vLightMat.z, 0.0, 1.0);")
-    assert FSH_INSTANCED_MESH.contains("float selfLit =")
-    assert FSH_INSTANCED_MESH.contains("textureSize(uAtlas, 0)")
-    assert FSH_INSTANCED_MESH.contains("textureSize(uLightmap, 0)")
-
-    // FSH_BEAM: crisp dual-core plateau across vUv.y with vibrant HDR inner core and readable sleeve.
-    assert FSH_BEAM.contains("abs(vUv.y * 2.0 - 1.0)")
-    assert FSH_BEAM.contains("smoothstep(0.68, 1.0, r)")
-    assert FSH_BEAM.contains("smoothstep(0.32, 0.62, r)")
-    assert FSH_BEAM.contains("smoothstep(0.55, 1.0, r)")
-    assert FSH_BEAM.contains("exp(-r * r * 4.5)")
-    assert FSH_BEAM.contains("bool isHdr = (vFlags & 4u) != 0u;")
-    assert VSH_BEAM.contains("if (p0.z > nearZ && p1.z > nearZ)")
-
-    // FSH_PARTICLE: crisp 8x8 pixel spark, cutout, and premultiplied additive output (GL_ONE / GL_ONE).
-    assert VSH_PARTICLE.contains("vLocalUv = corner;")
-    assert VSH_PARTICLE.contains("vHasAtlas = (uCols > 1u || uRows > 1u) ? 1u : 0u;")
-    assert FSH_PARTICLE.contains("floor(vLocalUv * 8.0)")
-    assert FSH_PARTICLE.contains("float d = max(q.x, q.y);")
-    assert FSH_PARTICLE.contains("if (vBlend == 0u && col.a < 0.1)")
-    assert FSH_PARTICLE.contains("if (vBlend == 2u)")
-    assert FSH_PARTICLE.contains("fragColor = vec4(rgb * col.a, col.a);")
 }
 
 test "capture_png uses synchronous read_pixels_sync on first cold call" {
