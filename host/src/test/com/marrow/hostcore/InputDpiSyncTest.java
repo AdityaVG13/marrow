@@ -48,7 +48,8 @@ public final class InputDpiSyncTest {
 
     /** Runs all verification checks and exits with status 0 on success. */
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("mock boom", "AL error 0xa003 playing asset=0x64", "injected sourcef failure",
+            "injected stop failure", "transient stop failure", "stop failed after nested replacement", "stopAll failure #");
         testRetinaViewportAndMouse();
         testLwjgl2ViewportAndNoDoubleDivision();
         testAutoAndExplicitGuiScale();

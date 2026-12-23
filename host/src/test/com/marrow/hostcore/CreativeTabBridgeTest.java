@@ -29,7 +29,7 @@ public final class CreativeTabBridgeTest {
 
     /** Runs all CreativeTabBridge tests and exits cleanly on success. */
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors();
         testRepeatRefreshAfterMarkConnectionSyncedAndForceRefresh();
         testReconnectWithExistingAndNewItemIncludesBothInSearch();
         testGeneratorPropagatesWrappedVirtualMachineError();

@@ -77,7 +77,11 @@ public final class MinecraftAdapter26Test {
     private MinecraftAdapter26Test() {}
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("synthetic bridge26 failure", "synthetic vm failure", "further hook errors suppressed",
+            "MC_FONT_MISSING: ", "CLOT_MOUNT_FAIL: Failed to mount clot slot 0: ",
+            "Duplicate block registry name 'm26a:one'", "unreadable 26 patch",
+            "AD26 rejecting item write: failed applying cached component patch for metaId=0x1",
+            "AD26 rejecting item write: unresolved metaId=0x1", "HWA_META_NO_HOST_PATCH: Rejecting drop with metaId=0x1");
         Path tmp = Files.createTempDirectory("marrow-ad26-test-");
         try {
             testPatchPlanInvariants();

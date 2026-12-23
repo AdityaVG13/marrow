@@ -98,7 +98,7 @@ public final class ProxyHelpersTest {
     }
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors();
         testMsh2GoldenAndLookup();
         testMsh2Rotations36();
         testMsh2TamperAndValidation();

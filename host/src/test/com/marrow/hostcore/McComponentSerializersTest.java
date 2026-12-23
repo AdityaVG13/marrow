@@ -70,7 +70,7 @@ public final class McComponentSerializersTest {
     }
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors();
         testEveryNbtTagTypeMatchesTheWireFormat();
         testJavaNbtAll13TagTypesAndStreams();
         testJavaNbtMutf8EncodingAndStrictValidation();

@@ -52,7 +52,7 @@ public final class EventAndComponentTest {
     }
 
     public static void main(String[] args) {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("synthetic native shutdown failure");
         testWorldEventGateTripleFireAndDefId();
         testWorldEventGateDefIdUpgradeAndDedup();
         testWorldEventGateNonPlacementNoUpgrade();

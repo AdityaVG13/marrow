@@ -12,7 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
 
-/** What every host suite needs around its checks: a readable log, a deadline for hangs, and access to private state. */
+/** What every host suite needs around its checks: strict host errors, a deadline for hangs, and access to private state. */
 final class HostSuite {
     /** How long a test waits for another thread before it calls it stuck. Never a statement about speed. */
     static final long HANG_SECONDS = 60L;
@@ -20,13 +20,22 @@ final class HostSuite {
     private HostSuite() {}
 
     /**
-     * Keeps the errors that a suite provokes on purpose out of the log of a passing run.
+     * Call first in {@code main}, with a text from every host error that this suite provokes on purpose.
      *
-     * <p>Lines the host prints to stderr with its {@code [Marrow} prefix are held back. The first line without that
-     * prefix, which is a failed check or an uncaught exception, prints them all and everything after them.
+     * <p>Lines the host prints to stderr with its {@code [Marrow} prefix are its errors. Declared ones stay out of the
+     * log of a passing run. Any other one is a surprise: it prints at once, and the process ends with exit status 1
+     * even if every check passed. The first line without the prefix, which is a failed check or an uncaught exception,
+     * also prints the declared ones held back so far and lets later ones through.
      */
-    static void holdBackHostMessages() {
-        System.setErr(new PrintStream(new HeldHostMessages(System.err), true));
+    static void expectHostErrors(String... provoked) {
+        final HostErrors errors = new HostErrors(System.err, provoked);
+        System.setErr(new PrintStream(errors, true));
+        Runtime.getRuntime().addShutdownHook(new Thread(new Runnable() {
+            @Override
+            public void run() {
+                errors.failOnSurprises();
+            }
+        }));
     }
 
     static Field privateField(Class<?> owner, String name) throws NoSuchFieldException {
@@ -59,28 +68,25 @@ final class HostSuite {
         try {
             deleteTree(root);
         } catch (IOException e) {
-            System.err.println("[Marrow test] could not delete " + root + ": " + e);
+            System.out.println("[HostSuite] could not delete " + root + ": " + e);
         }
     }
 
-    private static final class HeldHostMessages extends OutputStream {
-        private static final byte[] HOST_PREFIX = { '[', 'M', 'a', 'r', 'r', 'o', 'w' };
-
+    private static final class HostErrors extends OutputStream {
         private final OutputStream target;
+        private final String[] provoked;
         private final ByteArrayOutputStream line = new ByteArrayOutputStream();
         private final ByteArrayOutputStream held = new ByteArrayOutputStream();
         private boolean failing;
+        private int surprises;
 
-        HeldHostMessages(OutputStream target) {
+        HostErrors(OutputStream target, String[] provoked) {
             this.target = target;
+            this.provoked = provoked;
         }
 
         @Override
         public synchronized void write(int b) throws IOException {
-            if (failing) {
-                target.write(b);
-                return;
-            }
             line.write(b);
             if (b == '\n') {
                 endLine();
@@ -88,22 +94,48 @@ final class HostSuite {
         }
 
         private void endLine() throws IOException {
-            byte[] bytes = line.toByteArray();
-            line.reset();
-            held.write(bytes);
-            for (int i = 0; i < HOST_PREFIX.length; i++) {
-                if (i >= bytes.length || bytes[i] != HOST_PREFIX[i]) {
-                    failing = true;
-                    held.writeTo(target);
-                    target.flush();
-                    return;
-                }
+            String text = line.toString();
+            if (!text.startsWith("[Marrow")) {
+                failing = true;
+                held.writeTo(target);
+                held.reset();
+            } else if (!isProvoked(text)) {
+                surprises++;
+            } else if (!failing) {
+                line.writeTo(held);
+                line.reset();
+                return;
             }
+            line.writeTo(target);
+            line.reset();
         }
 
-        @Override
-        public synchronized void flush() throws IOException {
-            target.flush();
+        private boolean isProvoked(String text) {
+            for (String part : provoked) {
+                if (text.contains(part)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        synchronized void failOnSurprises() {
+            try {
+                if (line.size() > 0) {
+                    line.write('\n');
+                    endLine();
+                }
+                if (surprises > 0) {
+                    target.write(("[HostSuite] FAILED: the host printed " + surprises
+                        + " error(s) above that this suite does not declare in expectHostErrors\n").getBytes());
+                }
+                target.flush();
+            } catch (IOException e) {
+                System.out.println("[HostSuite] could not write to stderr: " + e);
+            }
+            if (surprises > 0) {
+                Runtime.getRuntime().halt(1);
+            }
         }
     }
 }

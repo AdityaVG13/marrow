@@ -103,7 +103,7 @@ public final class SymbolTableTest {
     }
 
     public static void main(String[] args) throws Throwable {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("TICK_FAIL_OTHER: boom", "SECOND: msg2");
         Path mvmapDir = null;
         for (int i = 0; i < args.length; i++) {
             if ("--mvmap-dir".equals(args[i]) && i + 1 < args.length) {

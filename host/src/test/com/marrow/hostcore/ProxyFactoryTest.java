@@ -103,7 +103,7 @@ public final class ProxyFactoryTest {
     private ProxyFactoryTest() {}
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("expected-test-failure", "expected-vme", "asLong boom", "FakeBrokenAabb17.a(");
         Verifier24 verifier = Verifier24.create();
         try {
             testCanonicalClassfilesAndVerification(verifier);

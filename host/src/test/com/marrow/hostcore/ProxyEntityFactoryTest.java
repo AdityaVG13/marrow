@@ -1071,7 +1071,7 @@ public final class ProxyEntityFactoryTest {
     }
 
     public static void main(String[] args) throws Exception {
-        HostSuite.holdBackHostMessages();
+        HostSuite.expectHostErrors("wrapDefaultAttributes (#1): java.lang.IllegalStateException: boom");
         if (args != null && args.length == 1 && "--test-final-suppliers".equals(args[0])) {
             testFinalSuppliersReplacementInline();
             System.out.println("[ProxyEntityFactoryTest] PASS_FINAL_SUPPLIERS: " + passed + " checks");
