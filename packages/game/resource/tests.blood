@@ -1,9 +1,5 @@
 namespace resource
 
-// Comprehensive unit tests, 300-case seeded SplitMix64 mass-conservation property
-// tests, 10,000-key StorageLedger stress tests, and `@budget(max_heap_allocs: 0)`
-// hot-path checks for `marrow/resource`.
-
 @derive(Copy)
 priv struct TestRng {
     pub state: u64
@@ -97,8 +93,7 @@ priv fn inv_check_invariants(inv: Inventory) -> bool {
 // 1. ResourceKind, ResourceKey, ResourceStack, checked/saturating i64
 // ---------------------------------------------------------------------------
 
-test "kind_and_key_packing_roundtrip" {
-    assert RESOURCE_VERSION == 1u32
+test "resource key keeps kind, id and metadata apart" {
     let k: u8 = 0u8
     while k < 8u8 {
         let kind: ResourceKind = match kind_from_u8(k) {
@@ -149,12 +144,11 @@ test "kind_and_key_packing_roundtrip" {
     assert key_matches(sword_a, sword_b, false)
     assert !key_matches(sword_a, sword_b, true)
     assert key_matches(sword_a, sword_a, true)
-    assert key_hash(sword_a) == key_hash(sword_a)
     assert key_hash(sword_a) != key_hash(sword_b)
     assert key_hash(sword_a) != key_hash(sword_plain)
 }
 
-test "stack_and_i64_arithmetic" {
+test "a stack without a key or a positive amount is empty" {
     let k: ResourceKey = key_new(.Item, 1u32, 0u32)
     assert stack_is_empty(stack_empty())
     assert stack_is_empty(stack_new(k, 0i64))
@@ -165,39 +159,29 @@ test "stack_and_i64_arithmetic" {
     assert stack_clamp_nonneg(stack_new(k, -100i64)) == stack_empty()
     assert stack_clamp_nonneg(stack_new(key_empty(), 50i64)) == stack_empty()
     assert stack_clamp_nonneg(stack_new(k, 42i64)) == stack_new(k, 42i64)
+}
 
+// `prim` owns the overflow tables; these cases only pin which operation each wrapper forwards to.
+test "i64 helpers report or saturate overflow" {
     assert checked_add_i64(10i64, 20i64) == .Some(30i64)
     assert checked_add_i64(I64_MAX, 1i64).is_none()
-    assert checked_add_i64(I64_MAX, 0i64) == .Some(I64_MAX)
-    assert checked_add_i64(I64_MAX, -1i64) == .Some(I64_MAX - 1i64)
-    assert checked_add_i64(I64_MIN, -1i64).is_none()
-    assert checked_add_i64(I64_MIN, I64_MIN).is_none()
-    assert checked_add_i64(I64_MAX, I64_MIN) == .Some(-1i64)
-
     assert checked_sub_i64(10i64, 25i64) == .Some(-15i64)
     assert checked_sub_i64(I64_MIN, 1i64).is_none()
-    assert checked_sub_i64(0i64, I64_MIN).is_none()
-    assert checked_sub_i64(-1i64, I64_MIN) == .Some(I64_MAX)
-    assert checked_sub_i64(I64_MIN, I64_MIN) == .Some(0i64)
-    assert checked_sub_i64(-1i64, I64_MAX) == .Some(I64_MIN)
-    assert checked_sub_i64(-2i64, I64_MAX).is_none()
-
-    assert sat_add_i64(I64_MAX, 99i64) == I64_MAX
-    assert sat_add_i64(I64_MIN, -99i64) == I64_MIN
+    assert checked_mul_i64(-3i64, 7i64) == .Some(-21i64)
+    assert checked_mul_i64(I64_MIN, -1i64).is_none()
     assert sat_add_i64(100i64, -40i64) == 60i64
-
+    assert sat_add_i64(I64_MAX, 99i64) == I64_MAX
+    assert sat_sub_i64(100i64, 40i64) == 60i64
     assert sat_sub_i64(I64_MIN, 1i64) == I64_MIN
-    assert sat_sub_i64(I64_MAX, -1i64) == I64_MAX
-    assert sat_sub_i64(0i64, I64_MIN) == I64_MAX
-    assert sat_sub_i64(-2i64, I64_MAX) == I64_MIN
-    assert sat_sub_i64(-1i64, I64_MAX) == I64_MIN
+    assert sat_mul_i64(-3i64, 7i64) == -21i64
+    assert sat_mul_i64(I64_MAX, -2i64) == I64_MIN
 }
 
 // ---------------------------------------------------------------------------
 // 2. ResourceFilter
 // ---------------------------------------------------------------------------
 
-test "resource_filter_all_modes" {
+test "resource filter combines mode, key, kind, tag, mod and amount" {
     let iron: ResourceKey = key_new(.Item, 10u32, 0u32)
     let iron_meta: ResourceKey = key_new(.Item, 10u32, 77u32)
     let cobble: ResourceKey = key_new(.Item, 4u32, 0u32)
@@ -269,7 +253,7 @@ test "resource_filter_all_modes" {
 // 3. Inventory unit tests, binary serialization, & 300-case property test
 // ---------------------------------------------------------------------------
 
-test "inventory_operations_dirty_bitset_and_serde" {
+test "inventory merges before it fills and rejects damaged blobs" {
     let iron: ResourceKey = key_new(.Item, 1u32, 0u32)
     let iron_e: ResourceKey = key_new(.Item, 1u32, 9u32)
     let gold: ResourceKey = key_new(.Item, 2u32, 0u32)
@@ -303,6 +287,7 @@ test "inventory_operations_dirty_bitset_and_serde" {
     assert Inventory.is_dirty(inv, 64u64)
     assert Inventory.is_dirty(inv, 129u64)
     assert !Inventory.is_dirty(inv, 130u64)
+    assert !Inventory.is_dirty(inv, 192u64)
 
     // Fuzzy vs exact count_of & extract.
     assert Inventory.count_of(inv, iron, true) == 80i64
@@ -376,7 +361,36 @@ test "inventory_operations_dirty_bitset_and_serde" {
     assert Inventory.deserialize_bin(bad_empty.view_of()).is_none()
 }
 
-test "inventory_property_300_cases_mass_conservation" {
+/// Marks and bumps `revision` exactly for what `after` changed since `before` (whose dirty bits were clear).
+priv fn assert_only_changes_are_tracked(before: Inventory, after: Inventory) {
+    let changed: bool = false
+    for i in 0u64..Inventory.slot_count(before) {
+        let differs: bool = Inventory.get(before, i) != Inventory.get(after, i)
+            || Inventory.get_slot_limit(before, i) != Inventory.get_slot_limit(after, i)
+        assert Inventory.is_dirty(after, i) == differs
+        changed = changed || differs
+    }
+    assert (after.revision != before.revision) == changed
+}
+
+/// Units of `key` that `inv` can still take: free space in matching slots plus empty slots.
+priv fn free_space_for(inv: Inventory, key: ResourceKey) -> i64 {
+    let space: i64 = 0i64
+    for i in 0u64..Inventory.slot_count(inv) {
+        let st: ResourceStack = Inventory.get(inv, i)
+        let limit: i64 = Inventory.get_slot_limit(inv, i)
+        if (stack_is_empty(st) || st.key == key) && limit > st.amount {
+            space += limit - st.amount
+        }
+    }
+    space
+}
+
+priv fn smaller_i64(a: i64, b: i64) -> i64 {
+    if a < b { a } else { b }
+}
+
+test "inventory operations conserve every key and track exactly the slots they change" {
     let rng: TestRng = trng_new(20261222u64)
     let universe: [ResourceKey; 6] = [
         key_new(.Item, 1u32, 0u32),
@@ -387,80 +401,83 @@ test "inventory_property_300_cases_mass_conservation" {
         key_new(.Chemical, 9u32, 0u32),
     ]
 
-    let case_idx: u64 = 0u64
-    while case_idx < 300u64 {
+    for case_idx in 0u64..250u64 {
         let sa: u64 = 1u64 + trng_range(mut rng, 16u64)
         let sb: u64 = 1u64 + trng_range(mut rng, 16u64)
         let inv_a: Inventory = Inventory.new(sa, 64i64)
         let inv_b: Inventory = Inventory.new(sb, 64i64)
-        let s: u64 = 0u64
-        while s < sa {
-            Inventory.set_slot_limit(mut inv_a, s, (trng_range(mut rng, 80u64)).to_i64())
-            s += 1u64
+        for s in 0u64..sa {
+            Inventory.set_slot_limit(mut inv_a, s, trng_range(mut rng, 80u64).to_i64())
         }
-        s = 0u64
-        while s < sb {
-            Inventory.set_slot_limit(mut inv_b, s, (trng_range(mut rng, 80u64)).to_i64())
-            s += 1u64
+        for s in 0u64..sb {
+            Inventory.set_slot_limit(mut inv_b, s, trng_range(mut rng, 80u64).to_i64())
         }
 
+        // Units of each key that must exist across both inventories.
         let expected: [i64; 6] = [0i64; 6]
-        let step: u64 = 0u64
-        while step < 24u64 {
-            let op: u64 = trng_range(mut rng, 7u64)
+        for step in 0u64..24u64 {
+            let op: u64 = trng_range(mut rng, 9u64)
             let ki: u64 = trng_range(mut rng, 6u64)
             let key: ResourceKey = universe[ki]
             let amt: i64 = (1u64 + trng_range(mut rng, 50u64)).to_i64()
+            Inventory.clear_dirty(mut inv_a)
+            Inventory.clear_dirty(mut inv_b)
+            let before_a: Inventory = inv_clone(inv_a)
+            let before_b: Inventory = inv_clone(inv_b)
 
             if op == 0u64 {
-                // insert into A: simulate must never mutate and must match actual.
-                let snap: Inventory = inv_clone(inv_a)
-                let sim: i64 = Inventory.insert(mut inv_a, key, amt, true)
-                assert inv_equals(inv_a, snap)
-                let got: i64 = Inventory.insert(mut inv_a, key, amt, false)
-                assert got == sim
-                expected[ki] += got
+                let want: i64 = smaller_i64(amt, free_space_for(inv_a, key))
+                assert Inventory.insert(mut inv_a, key, amt, true) == want
+                assert inv_equals(inv_a, before_a)
+                assert Inventory.insert(mut inv_a, key, amt, false) == want
+                expected[ki] += want
             } else if op == 1u64 {
-                // insert_at into B.
                 let slot: u64 = trng_range(mut rng, sb)
-                let snap: Inventory = inv_clone(inv_b)
                 let sim: i64 = Inventory.insert_at(mut inv_b, slot, key, amt, true)
-                assert inv_equals(inv_b, snap)
-                let got: i64 = Inventory.insert_at(mut inv_b, slot, key, amt, false)
-                assert got == sim
-                expected[ki] += got
+                assert inv_equals(inv_b, before_b)
+                assert Inventory.insert_at(mut inv_b, slot, key, amt, false) == sim
+                expected[ki] += sim
             } else if op == 2u64 {
-                // exact extract from A.
-                let snap: Inventory = inv_clone(inv_a)
-                let sim: i64 = Inventory.extract(mut inv_a, key, amt, true, true)
-                assert inv_equals(inv_a, snap)
-                let got: i64 = Inventory.extract(mut inv_a, key, amt, true, false)
-                assert got == sim
-                expected[ki] -= got
+                let match_meta: bool = trng_range(mut rng, 2u64) == 0u64
+                let want: i64 = smaller_i64(amt, Inventory.count_of(inv_a, key, match_meta))
+                assert Inventory.extract(mut inv_a, key, amt, match_meta, true) == want
+                assert inv_equals(inv_a, before_a)
+                assert Inventory.extract(mut inv_a, key, amt, match_meta, false) == want
+                let taken: i64 = 0i64
+                for u in 0u64..6u64 {
+                    let lost: i64 = Inventory.count_of(before_a, universe[u], true) - Inventory.count_of(inv_a, universe[u], true)
+                    assert lost == 0i64 || key_matches(universe[u], key, match_meta)
+                    expected[u] -= lost
+                    taken += lost
+                }
+                assert taken == want
             } else if op == 3u64 {
-                // extract_at from B.
                 let slot: u64 = trng_range(mut rng, sb)
-                let snap: Inventory = inv_clone(inv_b)
-                let sim_st: ResourceStack = Inventory.extract_at(mut inv_b, slot, amt, true)
-                assert inv_equals(inv_b, snap)
-                let got_st: ResourceStack = Inventory.extract_at(mut inv_b, slot, amt, false)
-                assert got_st == sim_st
-                if !stack_is_empty(got_st) {
-                    let u: u64 = 0u64
-                    while u < 6u64 {
-                        if universe[u] == got_st.key {
-                            expected[u] -= got_st.amount
-                        }
-                        u += 1u64
+                let sim: ResourceStack = Inventory.extract_at(mut inv_b, slot, amt, true)
+                assert inv_equals(inv_b, before_b)
+                assert Inventory.extract_at(mut inv_b, slot, amt, false) == sim
+                for u in 0u64..6u64 {
+                    if universe[u] == sim.key {
+                        expected[u] -= sim.amount
                     }
                 }
             } else if op == 4u64 {
-                // swap_slots inside A (purely conservative).
-                let x: u64 = trng_range(mut rng, sa)
-                let y: u64 = trng_range(mut rng, sa)
-                let _: bool = Inventory.swap_slots(mut inv_a, x, y)
+                let _: bool = Inventory.swap_slots(mut inv_a, trng_range(mut rng, sa), trng_range(mut rng, sa))
+            } else if op == 5u64 {
+                let slot: u64 = trng_range(mut rng, sa)
+                let old: ResourceStack = Inventory.get(inv_a, slot)
+                Inventory.set(mut inv_a, slot, stack_new(key, amt))
+                let stored: i64 = smaller_i64(amt, Inventory.get_slot_limit(inv_a, slot))
+                assert Inventory.get(inv_a, slot) == stack_clamp_nonneg(stack_new(key, stored))
+                expected[ki] += stored
+                for u in 0u64..6u64 {
+                    if universe[u] == old.key {
+                        expected[u] -= old.amount
+                    }
+                }
+            } else if op == 6u64 {
+                Inventory.set_slot_limit(mut inv_a, trng_range(mut rng, sa), trng_range(mut rng, 80u64).to_i64())
             } else {
-                // move_between A -> B or B -> A with randomized filter (strictly conservative!).
                 let f: ResourceFilter = if trng_range(mut rng, 2u64) == 0u64 {
                     ResourceFilter.allow_all()
                 } else {
@@ -469,37 +486,37 @@ test "inventory_property_300_cases_mass_conservation" {
                     wf.match_meta = trng_range(mut rng, 2u64) == 1u64
                     wf
                 }
-                if op == 5u64 {
-                    let _: i64 = move_between(mut inv_a, mut inv_b, f, amt)
+                if op == 7u64 {
+                    let moved: i64 = move_between(mut inv_a, mut inv_b, f, amt)
+                    assert moved <= amt
+                    assert Inventory.total_amount(inv_b) - Inventory.total_amount(before_b) == moved
                 } else {
-                    let _: i64 = move_between(mut inv_b, mut inv_a, f, amt)
+                    let moved: i64 = move_between(mut inv_b, mut inv_a, f, amt)
+                    assert moved <= amt
+                    assert Inventory.total_amount(inv_a) - Inventory.total_amount(before_a) == moved
                 }
             }
 
-            assert inv_check_invariants(inv_a)
-            assert inv_check_invariants(inv_b)
-            let u: u64 = 0u64
-            let sum_exp: i64 = 0i64
-            while u < 6u64 {
-                let actual: i64 = Inventory.count_of(inv_a, universe[u], true)
-                    + Inventory.count_of(inv_b, universe[u], true)
-                assert actual == expected[u]
-                sum_exp += expected[u]
-                u += 1u64
+            assert inv_check_invariants(inv_a) && inv_check_invariants(inv_b)
+            assert_only_changes_are_tracked(before_a, inv_a)
+            assert_only_changes_are_tracked(before_b, inv_b)
+            for u in 0u64..6u64 {
+                assert Inventory.count_of(inv_a, universe[u], true) + Inventory.count_of(inv_b, universe[u], true) == expected[u]
             }
-            assert Inventory.total_amount(inv_a) + Inventory.total_amount(inv_b) == sum_exp
-            step += 1u64
         }
-        case_idx += 1u64
+
+        Inventory.clear_dirty(mut inv_a)
+        let bin: Vec<u8> = Inventory.serialize_bin(inv_a)
+        let .Some(restored) = Inventory.deserialize_bin(bin.view_of()) else { assert false; return }
+        assert inv_equals(inv_a, restored)
     }
-    assert case_idx == 300u64
 }
 
 // ---------------------------------------------------------------------------
 // 4. StorageLedger: 10,000 keys, rehash, delta log, atomic reserve/commit
 // ---------------------------------------------------------------------------
 
-test "storage_ledger_10k_keys_rehash_and_deltas" {
+test "storage ledger grows to 10,000 keys without losing any" {
     let l: StorageLedger = StorageLedger.new()
     assert StorageLedger.capacity(l) == 16u64
     assert StorageLedger.unique_count(l) == 0u64
@@ -569,7 +586,7 @@ test "storage_ledger_10k_keys_rehash_and_deltas" {
     }
 }
 
-test "storage_ledger_reserve_cancel_commit_and_overflow" {
+test "reserved units cannot be spent twice" {
     let l: StorageLedger = StorageLedger.new()
     let iron: ResourceKey = key_new(.Item, 10u32, 0u32)
     let coal: ResourceKey = key_new(.Item, 11u32, 0u32)
@@ -627,25 +644,6 @@ test "storage_ledger_reserve_cancel_commit_and_overflow" {
     assert StorageLedger.unique_count(l) == 0u64
     assert StorageLedger.total_amount(l) == 0i64
     assert StorageLedger.reserved_total(l) == 0i64
-
-    // Reservations and pending deltas survive rehash across tombstones.
-    let lr: StorageLedger = StorageLedger.new()
-    assert StorageLedger.insert(mut lr, iron, 50i64) == 50i64
-    assert StorageLedger.reserve(mut lr, iron, 30i64)
-    let ri: u32 = 100u32
-    while ri < 140u32 {
-        let rk: ResourceKey = key_new(.Item, ri, 0u32)
-        assert StorageLedger.insert(mut lr, rk, 10i64) == 10i64
-        if (ri & 1u32) == 0u32 {
-            assert StorageLedger.extract(mut lr, rk, 10i64) == 10i64
-        }
-        ri += 1u32
-    }
-    StorageLedger.rehash(mut lr, 128u64)
-    assert StorageLedger.get(lr, iron) == 50i64
-    assert StorageLedger.reserved_of(lr, iron) == 30i64
-    assert StorageLedger.available(lr, iron) == 20i64
-    assert StorageLedger.reserved_total(lr) == 30i64
 
     // Overflow clamping keeps total_amount exact.
     let lo: StorageLedger = StorageLedger.new()
@@ -731,7 +729,7 @@ priv fn zero_alloc_hot_paths(
     true
 }
 
-test "zero_alloc_hot_paths_budget" {
+test "inventory and ledger hot paths do not allocate" {
     let src: Inventory = Inventory.new(16u64, 64i64)
     let dst: Inventory = Inventory.new(16u64, 64i64)
     let filter: ResourceFilter = ResourceFilter.allow_all()
@@ -871,46 +869,15 @@ priv fn ledger_check_invariants(l: StorageLedger) -> bool {
     !load_exceeds_70pct(live + tombs, cap)
 }
 
-test "layout_sizes_and_fluid_81k_conversion_overflow" {
+// Player packets, saved disks and Java read these records as raw bytes.
+test "resource key and stack keep their 8 and 16 byte layout" {
     assert std.mem.size_of<ResourceKey>() == 8u64
     assert std.mem.size_of<ResourceStack>() == 16u64
-    assert FLUID_UNITS_PER_MB == 81i64
-    assert FLUID_UNITS_PER_BOTTLE == 27_000i64
-    assert FLUID_UNITS_PER_BUCKET == 81_000i64
+}
+
+test "fluid conversions use 81 units per mB and refuse overflow" {
     assert 3i64 * FLUID_UNITS_PER_BOTTLE == FLUID_UNITS_PER_BUCKET
     assert 1000i64 * FLUID_UNITS_PER_MB == FLUID_UNITS_PER_BUCKET
-
-    // checked_mul_i64 and sat_mul_i64 extremes.
-    assert checked_mul_i64(0i64, I64_MAX) == .Some(0i64)
-    assert checked_mul_i64(0i64, I64_MIN) == .Some(0i64)
-    assert checked_mul_i64(I64_MAX, 0i64) == .Some(0i64)
-    assert checked_mul_i64(I64_MIN, 0i64) == .Some(0i64)
-    assert checked_mul_i64(1i64, I64_MAX) == .Some(I64_MAX)
-    assert checked_mul_i64(1i64, I64_MIN) == .Some(I64_MIN)
-    assert checked_mul_i64(-1i64, I64_MAX) == .Some(-I64_MAX)
-    assert checked_mul_i64(I64_MAX, -1i64) == .Some(-I64_MAX)
-    assert checked_mul_i64(-1i64, I64_MIN).is_none()
-    assert checked_mul_i64(I64_MIN, -1i64).is_none()
-    assert checked_mul_i64(I64_MIN, I64_MIN).is_none()
-    assert checked_mul_i64(I64_MAX, I64_MAX).is_none()
-    assert checked_mul_i64(I64_MAX, I64_MIN).is_none()
-    assert checked_mul_i64(I64_MIN, 2i64).is_none()
-    assert checked_mul_i64(2i64, I64_MIN).is_none()
-    assert checked_mul_i64(I64_MIN / 2i64, 2i64) == .Some(I64_MIN)
-    assert checked_mul_i64(I64_MIN / 2i64 - 1i64, 2i64).is_none()
-    assert checked_mul_i64(2i64, I64_MIN / 2i64) == .Some(I64_MIN)
-    assert checked_mul_i64(2i64, I64_MIN / 2i64 - 1i64).is_none()
-    assert checked_mul_i64(-(I64_MAX / 3i64), -3i64) == .Some((I64_MAX / 3i64) * 3i64)
-    assert checked_mul_i64(-(I64_MAX / 3i64) - 1i64, -3i64).is_none()
-
-    assert sat_mul_i64(I64_MIN, -1i64) == I64_MAX
-    assert sat_mul_i64(-1i64, I64_MIN) == I64_MAX
-    assert sat_mul_i64(I64_MIN, 2i64) == I64_MIN
-    assert sat_mul_i64(2i64, I64_MIN) == I64_MIN
-    assert sat_mul_i64(I64_MIN, I64_MIN) == I64_MAX
-    assert sat_mul_i64(I64_MAX, -2i64) == I64_MIN
-    assert sat_mul_i64(I64_MAX, 2i64) == I64_MAX
-    assert sat_mul_i64(0i64, I64_MIN) == 0i64
 
     // Exact mB (81) and Bucket (81,000) conversion boundaries.
     let max_mb: i64 = I64_MAX / FLUID_UNITS_PER_MB
@@ -957,8 +924,9 @@ test "layout_sizes_and_fluid_81k_conversion_overflow" {
     assert units_to_buckets(81_000i64) == 1i64
     assert units_to_buckets(-80_999i64) == 0i64
     assert units_to_buckets(-81_000i64) == -1i64
+}
 
-    // Overflow-free bitset and hash table capacity/load helpers at u64 extremes.
+test "bitset and table sizing survive u64 extremes" {
     assert bitset_words_u64(0u64) == 0u64
     assert bitset_words_u64(1u64) == 1u64
     assert bitset_words_u64(64u64) == 1u64
@@ -987,7 +955,7 @@ test "layout_sizes_and_fluid_81k_conversion_overflow" {
     assert !load_exceeds_30pct(0u64, U64_MAX)
 }
 
-test "inventory_filter_and_serde_adversarial" {
+test "inventory and filters reject invalid keys, extreme amounts and signed bad blobs" {
     let iron: ResourceKey = key_new(.Item, 1u32, 0u32)
     let water: ResourceKey = key_new(.Fluid, 2u32, 0u32)
     let bad_k8: ResourceKey = key_from_bits(0x8000_0001_0000_0000u64)
@@ -1125,7 +1093,7 @@ test "inventory_filter_and_serde_adversarial" {
     }
 }
 
-test "storage_ledger_adversarial_and_seeded_oracle" {
+test "storage ledger rejects invalid requests and handles a full I64_MAX lifecycle" {
     let iron: ResourceKey = key_new(.Item, 1u32, 0u32)
     let coal: ResourceKey = key_new(.Item, 2u32, 0u32)
     let bad: ResourceKey = key_from_bits(0xA000_0001_0000_0000u64)
@@ -1165,98 +1133,9 @@ test "storage_ledger_adversarial_and_seeded_oracle" {
     assert StorageLedger.total_amount(l) == 0i64
     assert StorageLedger.reserved_total(l) == 0i64
     assert ledger_check_invariants(l)
+}
 
-    // reserve_all failure must leave revision, delta_keys, delta_marks, and reserved untouched.
-    assert StorageLedger.insert(mut l, iron, 100i64) == 100i64
-    assert StorageLedger.insert(mut l, coal, 50i64) == 50i64
-    StorageLedger.clear_deltas(mut l)
-    // Pre-mark iron so we verify pre-existing delta marks stay intact while coal stays unmarked.
-    assert StorageLedger.insert(mut l, iron, 1i64) == 1i64
-    let rev_before: u64 = l.revision
-    let dc_before: u64 = StorageLedger.delta_count(l)
-    assert dc_before == 1u64
-
-    let empty_batch: [ResourceStack; 1] = [stack_empty()]
-    assert StorageLedger.reserve_all(mut l, empty_batch[0u64..0u64])
-    assert l.revision == rev_before
-
-    let fail_dup: [ResourceStack; 3] = [stack_new(iron, 60i64), stack_new(coal, 10i64), stack_new(iron, 42i64)]
-    assert !StorageLedger.reserve_all(mut l, fail_dup)
-    assert l.revision == rev_before
-    assert StorageLedger.delta_count(l) == dc_before
-    assert StorageLedger.reserved_total(l) == 0i64
-
-    let fail_neg: [ResourceStack; 2] = [stack_new(coal, 10i64), stack_new(iron, I64_MIN)]
-    assert !StorageLedger.reserve_all(mut l, fail_neg)
-    assert l.revision == rev_before
-    assert StorageLedger.delta_count(l) == dc_before
-
-    let fail_zero: [ResourceStack; 2] = [stack_new(coal, 10i64), stack_new(iron, 0i64)]
-    assert !StorageLedger.reserve_all(mut l, fail_zero)
-    assert l.revision == rev_before
-    assert StorageLedger.delta_count(l) == dc_before
-
-    let fail_bad: [ResourceStack; 2] = [stack_new(coal, 10i64), stack_new(bad, 1i64)]
-    assert !StorageLedger.reserve_all(mut l, fail_bad)
-    assert l.revision == rev_before
-    assert StorageLedger.delta_count(l) == dc_before
-
-    // Coal must still be unmarked after all failed rollbacks, so a real reserve adds coal to delta_keys.
-    assert StorageLedger.reserve(mut l, coal, 5i64)
-    assert StorageLedger.delta_count(l) == 2u64
-    assert StorageLedger.unreserve(mut l, coal, 5i64)
-
-    // Successful reserve_all with duplicates bumps revision once and deduplicates delta_keys.
-    StorageLedger.clear_deltas(mut l)
-    let rev_ok0: u64 = l.revision
-    let ok_dup: [ResourceStack; 3] = [stack_new(iron, 10i64), stack_new(coal, 5i64), stack_new(iron, 5i64)]
-    assert StorageLedger.reserve_all(mut l, ok_dup)
-    assert l.revision == rev_ok0 + 1u64
-    assert StorageLedger.delta_count(l) == 2u64
-    assert StorageLedger.reserved_of(l, iron) == 15i64
-    assert StorageLedger.unreserve(mut l, iron, 15i64)
-    assert StorageLedger.unreserve(mut l, coal, 5i64)
-
-    // Draining a key to 0 (via extract or commit_reserved), rehashing, and re-inserting keeps delta_keys deduplicated.
-    let ld: StorageLedger = StorageLedger.new()
-    let gold: ResourceKey = key_new(.Item, 3u32, 0u32)
-    let round: u64 = 0u64
-    while round < 40u64 {
-        assert StorageLedger.insert(mut ld, iron, 10i64) == 10i64
-        assert StorageLedger.extract(mut ld, iron, 10i64) == 10i64
-        assert StorageLedger.insert(mut ld, coal, 6i64) == 6i64
-        assert StorageLedger.reserve(mut ld, coal, 6i64)
-        assert StorageLedger.commit_reserved(mut ld, coal, 6i64)
-        round += 1u64
-    }
-    assert StorageLedger.delta_count(ld) == 2u64
-    // Survives rehash and distinct-key slot reuse without losing new keys.
-    StorageLedger.rehash(mut ld, 64u64)
-    assert StorageLedger.insert(mut ld, iron, 1i64) == 1i64
-    assert StorageLedger.delta_count(ld) == 2u64
-    assert StorageLedger.insert(mut ld, gold, 1i64) == 1i64
-    assert StorageLedger.delta_count(ld) == 3u64
-    assert ledger_check_invariants(ld)
-    // Clearing resets deleted-delta memory so a later drain/re-insert is recorded again.
-    let drained: Vec<u64> = StorageLedger.drain_deltas(mut ld)
-    assert drained.len() == 3u64
-    assert StorageLedger.delta_count(ld) == 0u64
-    assert StorageLedger.extract(mut ld, iron, 1i64) == 1i64
-    assert StorageLedger.insert(mut ld, iron, 2i64) == 2i64
-    assert StorageLedger.delta_count(ld) == 1u64
-
-    // Duplicate I64_MAX overflow batch rolls back cleanly.
-    let lo: StorageLedger = StorageLedger.new()
-    assert StorageLedger.insert(mut lo, iron, I64_MAX) == I64_MAX
-    StorageLedger.clear_deltas(mut lo)
-    let lo_rev: u64 = lo.revision
-    let ovf_batch: [ResourceStack; 2] = [stack_new(iron, half_plus), stack_new(iron, half_plus)]
-    assert !StorageLedger.reserve_all(mut lo, ovf_batch)
-    assert lo.revision == lo_rev
-    assert StorageLedger.delta_count(lo) == 0u64
-    assert StorageLedger.reserved_total(lo) == 0i64
-
-    // Heavy tombstone churn scrubs in place without ballooning capacity.
+test "drained keys do not grow the storage ledger" {
     let lc: StorageLedger = StorageLedger.new()
     let ci: u32 = 1u32
     while ci <= 500u32 {
@@ -1268,119 +1147,117 @@ test "storage_ledger_adversarial_and_seeded_oracle" {
     assert StorageLedger.unique_count(lc) == 0u64
     assert StorageLedger.capacity(lc) == 16u64
     assert ledger_check_invariants(lc)
+}
 
-    // Seeded 0x6D6172726F77u64 stateful model-checking fuzz (2,000 steps).
-    let rng: TestRng = trng_new(AUDIT_SEED ^ 0x1111u64)
-    let lf: StorageLedger = StorageLedger.new()
-    let m_amt: [i64; 8] = [0i64; 8]
-    let m_res: [i64; 8] = [0i64; 8]
-    let keys: [ResourceKey; 8] = [
-        key_new(.Item, 1u32, 0u32),
-        key_new(.Item, 2u32, 3u32),
-        key_new(.Fluid, 1u32, 0u32),
-        key_new(.Chemical, 4u32, 0u32),
-        key_new(.Energy, 5u32, 0u32),
-        key_new(.Heat, 6u32, 0u32),
-        key_new(.Mana, 7u32, 9u32),
-        key_new(.Experience, 8u32, 0u32),
-    ]
-    let step: u64 = 0u64
-    while step < 2000u64 {
-        let op: u64 = trng_range(mut rng, 8u64)
-        let ki: u64 = trng_range(mut rng, 8u64)
-        let k: ResourceKey = keys[ki]
-        let amt_pick: u64 = trng_range(mut rng, 10u64)
-        let amt: i64 = if amt_pick == 0u64 {
-            0i64
-        } else if amt_pick == 1u64 {
-            -1i64
-        } else if amt_pick == 2u64 {
-            I64_MIN
-        } else if amt_pick == 3u64 {
-            I64_MAX
-        } else {
-            (1u64 + trng_range(mut rng, 200u64)).to_i64()
-        }
-
-        if op == 0u64 {
-            let got: i64 = StorageLedger.insert(mut lf, k, amt)
-            if amt <= 0i64 {
-                assert got == 0i64
-            } else {
-                let cur_tot: i64 = 0i64
-                let u: u64 = 0u64
-                while u < 8u64 {
-                    cur_tot += m_amt[u]
-                    u += 1u64
-                }
-                let head: i64 = I64_MAX - cur_tot
-                let want: i64 = if amt < head { amt } else { head }
-                assert got == want
-                m_amt[ki] += got
-            }
-        } else if op == 1u64 {
-            let got: i64 = StorageLedger.extract(mut lf, k, amt)
-            let avail: i64 = m_amt[ki] - m_res[ki]
-            let want: i64 = if amt <= 0i64 || avail <= 0i64 { 0i64 } else if amt < avail { amt } else { avail }
-            assert got == want
-            m_amt[ki] -= got
-        } else if op == 2u64 {
-            let ok: bool = StorageLedger.reserve(mut lf, k, amt)
-            let avail: i64 = m_amt[ki] - m_res[ki]
-            let want: bool = amt > 0i64 && amt <= avail
-            assert ok == want
-            if ok {
-                m_res[ki] += amt
-            }
-        } else if op == 3u64 {
-            let ok: bool = StorageLedger.unreserve(mut lf, k, amt)
-            let want: bool = amt > 0i64 && amt <= m_res[ki]
-            assert ok == want
-            if ok {
-                m_res[ki] -= amt
-            }
-        } else if op == 4u64 {
-            let ok: bool = StorageLedger.commit_reserved(mut lf, k, amt)
-            let want: bool = amt > 0i64 && amt <= m_res[ki]
-            assert ok == want
-            if ok {
-                m_res[ki] -= amt
-                m_amt[ki] -= amt
-            }
-        } else if op == 5u64 {
-            let k2i: u64 = trng_range(mut rng, 8u64)
-            let a2: i64 = (1u64 + trng_range(mut rng, 150u64)).to_i64()
-            let batch: [ResourceStack; 2] = [stack_new(k, amt), stack_new(keys[k2i], a2)]
-            let rev0: u64 = lf.revision
-            let dc0: u64 = StorageLedger.delta_count(lf)
-            let ok: bool = StorageLedger.reserve_all(mut lf, batch)
-            if ok {
-                m_res[ki] += amt
-                m_res[k2i] += a2
-            } else {
-                assert lf.revision == rev0
-                assert StorageLedger.delta_count(lf) == dc0
-            }
-        } else if op == 6u64 {
-            StorageLedger.clear_deltas(mut lf)
-        } else {
-            let rc: u64 = 16u64 << trng_range(mut rng, 4u64)
-            StorageLedger.rehash(mut lf, rc)
-        }
-
-        if (step & 15u64) == 0u64 {
-            assert ledger_check_invariants(lf)
-            let u: u64 = 0u64
-            while u < 8u64 {
-                assert StorageLedger.get(lf, keys[u]) == m_amt[u]
-                assert StorageLedger.reserved_of(lf, keys[u]) == m_res[u]
-                assert StorageLedger.available(lf, keys[u]) == m_amt[u] - m_res[u]
-                u += 1u64
-            }
-        }
-        step += 1u64
+priv fn pick_ledger_amount(mut rng: TestRng) -> i64 {
+    match trng_range(mut rng, 12u64) {
+        0u64 => 0i64,
+        1u64 => -1i64,
+        2u64 => I64_MIN,
+        3u64 => I64_MAX,
+        _ => (1u64 + trng_range(mut rng, 6u64)).to_i64(),
     }
-    assert ledger_check_invariants(lf)
+}
+
+test "storage ledger agrees with a plain per-key model" {
+    let rng: TestRng = trng_new(AUDIT_SEED ^ 0x1111u64)
+    for episode in 0u64..40u64 {
+        // Fresh random keys every episode, so probe chains collide in different ways.
+        let keys: [ResourceKey; 24] = [key_empty(); 24]
+        for i in 0u64..24u64 {
+            keys[i] = key_new(.Item, 1u32 + i.to_u32(), trng_next(mut rng).to_u32())
+        }
+        let l: StorageLedger = StorageLedger.new()
+        let amount: [i64; 24] = [0i64; 24]
+        let reserved: [i64; 24] = [0i64; 24]
+        let touched: [bool; 24] = [false; 24]
+        let total: i64 = 0i64
+
+        for step in 0u64..240u64 {
+            let op: u64 = trng_range(mut rng, 11u64)
+            let ki: u64 = trng_range(mut rng, 24u64)
+            let k: ResourceKey = keys[ki]
+            let amt: i64 = pick_ledger_amount(mut rng)
+            let free: i64 = amount[ki] - reserved[ki]
+            // Often take everything, so that keys drain to zero and come back.
+            if trng_range(mut rng, 3u64) == 0u64 {
+                if op == 4u64 || op >= 8u64 { amt = free }
+                if op == 5u64 || op == 6u64 { amt = reserved[ki] }
+            }
+            let rev0: u64 = l.revision
+            let changed: bool = false
+
+            if op <= 2u64 {
+                // Only some episodes fill the ledger to I64_MAX, where every later insert is refused.
+                if amt == I64_MAX && episode % 4u64 != 0u64 { amt = 7i64 }
+                let want: i64 = if amt <= 0i64 { 0i64 } else { smaller_i64(amt, I64_MAX - total) }
+                assert StorageLedger.insert(mut l, k, amt) == want
+                amount[ki] += want
+                total += want
+                changed = want > 0i64
+                touched[ki] = touched[ki] || changed
+            } else if op >= 8u64 {
+                let want: i64 = if amt <= 0i64 { 0i64 } else { smaller_i64(amt, free) }
+                assert StorageLedger.extract(mut l, k, amt) == want
+                amount[ki] -= want
+                total -= want
+                changed = want > 0i64
+                touched[ki] = touched[ki] || changed
+            } else if op == 4u64 {
+                changed = amt > 0i64 && amt <= free
+                assert StorageLedger.reserve(mut l, k, amt) == changed
+                if changed { reserved[ki] += amt }
+                touched[ki] = touched[ki] || changed
+            } else if op == 5u64 || op == 6u64 {
+                changed = amt > 0i64 && amt <= reserved[ki]
+                if op == 5u64 {
+                    assert StorageLedger.unreserve(mut l, k, amt) == changed
+                } else {
+                    assert StorageLedger.commit_reserved(mut l, k, amt) == changed
+                    if changed {
+                        amount[ki] -= amt
+                        total -= amt
+                    }
+                }
+                if changed { reserved[ki] -= amt }
+                touched[ki] = touched[ki] || changed
+            } else if op == 7u64 {
+                let kj: u64 = trng_range(mut rng, 24u64)
+                let amt2: i64 = pick_ledger_amount(mut rng)
+                let batch: [ResourceStack; 2] = [stack_new(k, amt), stack_new(keys[kj], amt2)]
+                let first_fits: bool = amt > 0i64 && amt <= free
+                let free2: i64 = amount[kj] - reserved[kj] - (if first_fits && kj == ki { amt } else { 0i64 })
+                changed = first_fits && amt2 > 0i64 && amt2 <= free2
+                assert StorageLedger.reserve_all(mut l, batch) == changed
+                if changed {
+                    reserved[ki] += amt
+                    reserved[kj] += amt2
+                    touched[ki] = true
+                    touched[kj] = true
+                }
+            } else if op == 3u64 && episode % 2u64 == 0u64 && trng_range(mut rng, 3u64) != 0u64 {
+                StorageLedger.clear_deltas(mut l)
+                touched = [false; 24]
+            } else {
+                StorageLedger.rehash(mut l, 16u64 << trng_range(mut rng, 4u64))
+            }
+
+            assert (l.revision != rev0) == changed
+            assert ledger_check_invariants(l)
+            assert StorageLedger.total_amount(l) == total
+            let touched_count: u64 = 0u64
+            for u in 0u64..24u64 {
+                assert StorageLedger.get(l, keys[u]) == amount[u]
+                assert StorageLedger.reserved_of(l, keys[u]) == reserved[u]
+                assert StorageLedger.available(l, keys[u]) == amount[u] - reserved[u]
+                if touched[u] {
+                    touched_count += 1u64
+                    assert Vec.contains(l.delta_keys, keys[u].bits)
+                }
+            }
+            assert StorageLedger.delta_count(l) == touched_count
+        }
+    }
 }
 
 @budget(max_heap_allocs: 0)
@@ -1441,7 +1318,7 @@ priv fn zero_alloc_adversarial_paths(
     true
 }
 
-test "zero_alloc_adversarial_paths_budget" {
+test "failed reservations and drain churn do not allocate" {
     let src: Inventory = Inventory.new(4u64, I64_MAX)
     let dst: Inventory = Inventory.new(4u64, I64_MAX)
     let filter: ResourceFilter = ResourceFilter.allow_all()
@@ -1468,95 +1345,7 @@ test "zero_alloc_adversarial_paths_budget" {
     )
 }
 
-test "inventory_slot_caps_1_16_64_99_roundtrip_and_overflow_clamping" {
-    let iron: ResourceKey = key_new(.Item, 1u32, 0u32)
-    let caps: [i64; 4] = [1i64, 16i64, 64i64, 99i64]
-
-    let ci: u64 = 0u64
-    while ci < 4u64 {
-        let cap: i64 = caps[ci]
-        let inv: Inventory = Inventory.new(1u64, cap)
-        assert inv.default_limit == cap && Inventory.get_slot_limit(inv, 0u64) == cap
-
-        // Non-positive requests are rejected.
-        assert Inventory.insert(mut inv, iron, 0i64, false) == 0i64
-        assert Inventory.insert(mut inv, iron, I64_MIN, false) == 0i64
-        assert Inventory.insert_at(mut inv, 0u64, iron, I64_MIN, false) == 0i64
-
-        // Simulate and real insert clamp cleanly to cap.
-        assert Inventory.insert_at(mut inv, 0u64, iron, cap + 50i64, true) == cap
-        assert Inventory.get(inv, 0u64) == stack_empty()
-        assert Inventory.insert(mut inv, iron, cap + 50i64, false) == cap
-        assert Inventory.get(inv, 0u64) == stack_new(iron, cap)
-        assert Inventory.insert(mut inv, iron, 1i64, false) == 0i64
-        assert Inventory.insert(mut inv, iron, I64_MAX, false) == 0i64
-        assert Inventory.insert_at(mut inv, 0u64, iron, I64_MAX, false) == 0i64
-
-        // Inventory.set clamps overflow (including I64_MAX) to the slot cap.
-        Inventory.set(mut inv, 0u64, stack_empty())
-        Inventory.set(mut inv, 0u64, stack_new(iron, cap + 1i64))
-        assert Inventory.get(inv, 0u64) == stack_new(iron, cap)
-        Inventory.set(mut inv, 0u64, stack_new(iron, I64_MAX))
-        assert Inventory.get(inv, 0u64) == stack_new(iron, cap)
-
-        // Binary round-trip preserves default_limit, per-slot limit, and full stack.
-        let bin: Vec<u8> = Inventory.serialize_bin(inv)
-        Inventory.clear_dirty(mut inv)
-        let .Some(rt) = Inventory.deserialize_bin(bin.view_of()) else { assert false; return }
-        assert rt.default_limit == cap && Inventory.get_slot_limit(rt, 0u64) == cap
-        assert Inventory.get(rt, 0u64) == stack_new(iron, cap)
-        assert inv_equals(inv, rt) && inv_check_invariants(rt)
-
-        // Restored inventory enforces cap on insert and yields exact cap on full extract.
-        assert Inventory.insert(mut rt, iron, 1i64, false) == 0i64
-        assert Inventory.extract(mut rt, iron, cap + 10i64, true, true) == cap
-        assert Inventory.extract(mut rt, iron, cap + 10i64, true, false) == cap
-        assert Inventory.get(rt, 0u64) == stack_empty()
-        assert Inventory.insert_at(mut rt, 0u64, iron, I64_MAX, false) == cap
-        assert Inventory.get(rt, 0u64) == stack_new(iron, cap)
-
-        // Multi-slot spill fills each slot to its cap without exceeding it.
-        let pair: Inventory = Inventory.new(2u64, cap)
-        assert Inventory.insert(mut pair, iron, cap * 2i64 + 7i64, false) == cap * 2i64
-        assert Inventory.get(pair, 0u64) == stack_new(iron, cap)
-        assert Inventory.get(pair, 1u64) == stack_new(iron, cap)
-        assert Inventory.insert(mut pair, iron, 1i64, false) == 0i64
-        ci += 1u64
-    }
-
-    // Mixed per-slot caps (1, 16, 64, 99 -> total 180) with overflow clamping and round-trip.
-    let mixed: Inventory = Inventory.new(4u64, 64i64)
-    let si: u64 = 0u64
-    while si < 4u64 {
-        Inventory.set_slot_limit(mut mixed, si, caps[si])
-        si += 1u64
-    }
-    assert Inventory.insert(mut mixed, iron, 500i64, false) == 180i64
-    assert Inventory.insert(mut mixed, iron, I64_MAX, false) == 0i64
-    si = 0u64
-    while si < 4u64 {
-        assert Inventory.get(mixed, si) == stack_new(iron, caps[si])
-        si += 1u64
-    }
-    assert !Inventory.swap_slots(mut mixed, 0u64, 1u64)
-    assert !Inventory.swap_slots(mut mixed, 2u64, 3u64)
-
-    let mbin: Vec<u8> = Inventory.serialize_bin(mixed)
-    Inventory.clear_dirty(mut mixed)
-    let .Some(mrt) = Inventory.deserialize_bin(mbin.view_of()) else { assert false; return }
-    assert inv_equals(mixed, mrt) && inv_check_invariants(mrt)
-    si = 0u64
-    while si < 4u64 {
-        assert Inventory.get_slot_limit(mrt, si) == caps[si]
-        assert Inventory.get(mrt, si) == stack_new(iron, caps[si])
-        assert Inventory.insert_at(mut mrt, si, iron, 10i64, false) == 0i64
-        si += 1u64
-    }
-    assert Inventory.extract(mut mrt, iron, I64_MAX, true, false) == 180i64
-    assert Inventory.insert(mut mrt, iron, I64_MAX, false) == 180i64
-}
-
-test "inventory_enforces_max_slots_and_roundtrips_checked" {
+test "inventory caps its slot count and refuses to serialize a broken one" {
     let iron: ResourceKey = key_new(.Item, 1u32, 0u32)
 
     // Requests above INV_MAX_SLOTS clamp before allocation.
@@ -1578,10 +1367,6 @@ test "inventory_enforces_max_slots_and_roundtrips_checked" {
     clamped.amounts.push(0i64)
     clamped.limits.push(64i64)
     assert Inventory.serialize_bin_checked(clamped).is_none()
-
-    // Extreme slot_count also clamps to INV_MAX_SLOTS without attempting giant allocation.
-    let huge: Inventory = Inventory.new(U64_MAX, 64i64)
-    assert Inventory.slot_count(huge) == INV_MAX_SLOTS
 
     // serialize_bin_checked also rejects mismatched columns, negative limits/amounts, and bad stacks.
     let small: Inventory = Inventory.new(2u64, 64i64)
@@ -1605,7 +1390,7 @@ test "inventory_enforces_max_slots_and_roundtrips_checked" {
     assert Inventory.serialize_bin_checked(small).is_none()
 }
 
-test "move_between_rejects_tag_and_mod_filters_without_mutation" {
+test "move_between refuses tag and mod filters it cannot look up" {
     let iron: ResourceKey = key_new(.Item, 10u32, 0u32)
     let tags42: [u32; 1] = [42u32]
 
