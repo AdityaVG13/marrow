@@ -753,9 +753,11 @@ priv fn zero_alloc_shape_probe(
     if verify_digest(raw_shaped).is_ok() { acc += 2u64 }
     acc += block_shape_count(raw_plain).to_u64()
     acc += block_shape_count(raw_shaped).to_u64()
-    let b0: BlockShapeBox = block_shape_at(raw_shaped, 0u32)
-    let b_oob: BlockShapeBox = block_shape_at(raw_shaped, 999u32)
-    let b_plain: BlockShapeBox = block_shape_at(raw_plain, 0u32)
+    let .Ok(shaped_view) = ContentPackView.open_fast(raw_shaped) else { return 0u64 }
+    let .Ok(plain_view) = ContentPackView.open_fast(raw_plain) else { return 0u64 }
+    let b0: BlockShapeBox = shaped_view.block_shape(raw_shaped, 0u32)
+    let b_oob: BlockShapeBox = shaped_view.block_shape(raw_shaped, 999u32)
+    let b_plain: BlockShapeBox = plain_view.block_shape(raw_plain, 0u32)
     acc += b0.max_x.to_u64() + b_oob.max_x.to_u64() + b_plain.max_y.to_u64()
     if find_block_shape(raw_shaped, h_node) is .Some(sn) {
         acc += BlockShapeBox.pack_u48(sn) & 0xFFFFu64
@@ -975,7 +977,13 @@ test "MCNT optional trailing MSHP block shapes roundtrip determinism and zero-ov
     assert find_block_shape(raw_fwd, id_hash("marrow", "no_col")) == .Some(emp)
     assert find_block_shape(raw_fwd, id_hash("marrow", "cube")) == .Some(full)
     assert find_block_shape(raw_fwd, id_hash("marrow", "nope")) is .None
-    assert block_shape_at(raw_fwd, 4u32) == full
+    let .Ok(view_fwd) = ContentPackView.open(raw_fwd) else { assert false; return }
+    let .Some(node_idx) = find_index(raw_fwd, TBL_BLOCK, id_hash("laserio", "laser_node")) else { assert false; return }
+    let .Some(cube_idx) = find_index(raw_fwd, TBL_BLOCK, id_hash("marrow", "cube")) else { assert false; return }
+    assert view_fwd.block_shape(raw_fwd, node_idx) == node
+    assert view_fwd.block_shape(raw_fwd, cube_idx) == full
+    assert view_fwd.block_shape(raw_fwd, 4u32) == full
+    assert view_fwd.block_shape(raw_fwd[0u64..raw_fwd.len() - 1u64], node_idx) == full
 
     // Sparse entries are sorted strictly ascending by block_idx.
     let e0: u32 = wire.get_u32_le(raw_fwd, ext_off + 16u64)
@@ -1010,7 +1018,7 @@ test "MCNT optional trailing MSHP block shapes roundtrip determinism and zero-ov
     bad_magic[ext_off] = bad_magic[ext_off] ^ 0xFFu8
     assert verify_header(bad_magic) is .Err(.BadMagic)
     assert block_shape_count(bad_magic) == 0u32
-    assert block_shape_at(bad_magic, e0) == full
+    assert find_block_shape(bad_magic, id_hash("laserio", "laser_node")) == .Some(full)
 
     let bad_stride: Vec<u8> = copy_vec(raw_fwd)
     wire.put_u32_le(mut bad_stride, ext_off + 8u64, 12u32)
@@ -1238,7 +1246,7 @@ test "adversarial MCNT directory overlap, overflow, and MSHP validation" {
     assert verify_header(mshp_in_item) is .Err(.TableOutOfBounds)
     assert verify_digest(mshp_in_item) is .Err(.TableOutOfBounds)
     assert block_shape_count(mshp_in_item) == 0u32
-    assert block_shape_at(mshp_in_item, 0u32) == full
+    assert find_block_shape(mshp_in_item, 0u64) == .Some(full)
 
     // 2. Unaligned MSHP ext_off (non-multiple of 8) rejected across offsets +1, +3, +4, +7.
     let bad_rems: [u64; 4] = [1u64, 3u64, 4u64, 7u64]
@@ -1281,7 +1289,7 @@ test "adversarial MCNT directory overlap, overflow, and MSHP validation" {
     resign_mcnt(mut desc_mshp)
     assert verify_digest(desc_mshp) is .Err(.TableOutOfBounds)
     assert block_shape_count(desc_mshp) == 0u32
-    assert block_shape_at(desc_mshp, e0) == full
+    assert find_block_shape(desc_mshp, id_hash("marrow", "slab")) == .Some(full)
     assert find_block_shape(desc_mshp, h_node) == .Some(full)
 
     let dup_mshp: Vec<u8> = copy_vec(raw)
@@ -1412,14 +1420,9 @@ test "adversarial string-pool OOB, UTF-8, STATE bits, loot, and config" {
     assert verify_digest(adv_oob) is .Err(.PoolOutOfBounds)
 
     // Forged ContentPackView.read_str bounds.
-    let forged: ContentPackView = ContentPackView {
-        total_bytes: raw.len()
-        str_pool_off: 16u32
-        str_pool_len: 32u32
-        tab_off: [0u32; 16]
-        tab_count: [0u32; 16]
-        tab_stride: [0u32; 16]
-    }
+    let .Ok(forged) = ContentPackView.open(raw) else { assert false; return }
+    forged.str_pool_off = 16u32
+    forged.str_pool_len = 32u32
     assert forged.read_str(raw, 0u32, 4u32).len() == 0u64
 
     // 3. Invalid UTF-8 in string pool & mid-codepoint slicing.
@@ -1648,8 +1651,13 @@ test "adversarial seeded fuzz 256 cases and zero-alloc budget" {
         let sc: u32 = block_shape_count(view)
         let bc: u32 = count_of(view, TBL_BLOCK)
         assert sc <= bc
-        let sb: BlockShapeBox = block_shape_at(view, rng.below(8u64).to_u32())
-        assert BlockShapeBox.is_valid(sb)
+        let probe_idx: u32 = rng.below(8u64).to_u32()
+        if ContentPackView.open_fast(view) is .Ok(pv) {
+            assert BlockShapeBox.is_valid(pv.block_shape(view, probe_idx))
+            if pv.block_state_props(view, probe_idx) is .Some(span) {
+                let _ = pv.linked_state_prop(view, span, probe_idx.to_u8())
+            }
+        }
         if find_block_shape(view, h_node) is .Some(fb) {
             assert BlockShapeBox.is_valid(fb)
         }
@@ -1739,14 +1747,9 @@ test "adversarial seeded fuzz 256 cases and zero-alloc budget" {
         assert false
         return
     }
-    let forged_view: ContentPackView = ContentPackView {
-        total_bytes: shaped.len()
-        str_pool_off: 0u32
-        str_pool_len: 16u32
-        tab_off: [0u32; 16]
-        tab_count: [0u32; 16]
-        tab_stride: [0u32; 16]
-    }
+    let forged_view: ContentPackView = valid_view
+    forged_view.str_pool_off = 0u32
+    forged_view.str_pool_len = 16u32
     let lt_always: LootTable = LootTable {
         pools: [
             LootPool { min_rolls: 1u32, max_rolls: 1u32, bonus_rolls_luck: 2.0f32, entry_off: 0u32, entry_len: 2u32 },

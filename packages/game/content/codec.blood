@@ -109,6 +109,7 @@ pub struct ContentPackBuilder {
 ///
 /// Construct with `ContentPackView.open(raw)` (verifies header, bounds, strides, and
 /// BLAKE3-256 digest) or `ContentPackView.open_fast(raw)` (header, bounds, and strides only).
+/// Opening also validates the trailing tables once, so per-block questions never repeat it.
 @derive(Copy, Eq)
 pub struct ContentPackView {
     /// Declared total length of the `MCNT` blob in bytes.
@@ -123,6 +124,8 @@ pub struct ContentPackView {
     pub tab_count: [u32; 16]
     /// Table record strides for `TBL_BLOCK`..`TBL_STATE_PROP`.
     pub tab_stride: [u32; 16]
+    priv shapes: TableSpan
+    priv prop_links: MbspSpan
 }
 
 // ---------------------------------------------------------------------------
@@ -2091,36 +2094,7 @@ priv fn validate_payload_strings(raw: [u8], layout: DirLayout) -> Result<(), Con
     .Ok(())
 }
 
-/// Validates the `MCNT` header, disjoint table directory bounds, canonical strides, optional
-/// trailing extension tables (`MSHP`, `MSH2`, `MBSP`), string pool UTF-8 validity, and
-/// record string-span bounds.
-pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
-    let layout: DirLayout = match validate_directory_layout(raw) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => value,
-    }
-    let tr: TrailingSpans = match validate_trailing_headers(raw, layout) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => value,
-    }
-    match validate_trailing_bodies(raw, layout, tr) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => { let _ = value },
-    }
-    validate_payload_strings(raw, layout)
-}
-
-/// Validates the `MCNT` header, disjoint directory, strides, BLAKE3-256 integrity digest,
-/// optional trailing extension tables (`MSHP`, `MSH2`, `MBSP`), and UTF-8 string pool/spans.
-pub fn verify_digest(raw: [u8]) -> Result<(), ContentError> {
-    let layout: DirLayout = match validate_directory_layout(raw) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => value,
-    }
-    let tr: TrailingSpans = match validate_trailing_headers(raw, layout) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => value,
-    }
+priv fn check_digest(raw: [u8], layout: DirLayout) -> Result<(), ContentError> {
     if (layout.flags & CONTENT_FLAG_BLAKE3) == 0u32 {
         return .Err(.DigestMismatch)
     }
@@ -2134,14 +2108,55 @@ pub fn verify_digest(raw: [u8]) -> Result<(), ContentError> {
     if diff != 0u8 {
         return .Err(.DigestMismatch)
     }
-    match validate_trailing_bodies(raw, layout, tr) {
+    .Ok(())
+}
+
+priv fn open_view(raw: [u8], require_digest: bool) -> Result<ContentPackView, ContentError> {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
+    let trailing: TrailingSpans = match validate_trailing_headers(raw, layout) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => value,
+    }
+    if require_digest {
+        match check_digest(raw, layout) {
+            .Err { error } => return .Err(error),
+            .Ok { value } => { let _ = value },
+        }
+    }
+    match validate_trailing_bodies(raw, layout, trailing) {
         .Err { error } => return .Err(error),
         .Ok { value } => { let _ = value },
     }
-    validate_payload_strings(raw, layout)
+    match validate_payload_strings(raw, layout) {
+        .Err { error } => return .Err(error),
+        .Ok { value } => { let _ = value },
+    }
+    .Ok(populate_view(raw, trailing))
 }
 
-priv fn populate_view(raw: [u8]) -> ContentPackView {
+/// Validates the `MCNT` header, disjoint table directory bounds, canonical strides, optional
+/// trailing extension tables (`MSHP`, `MSH2`, `MBSP`), string pool UTF-8 validity, and
+/// record string-span bounds.
+pub fn verify_header(raw: [u8]) -> Result<(), ContentError> {
+    match open_view(raw, false) {
+        .Err { error } => .Err(error),
+        .Ok { .. } => .Ok(()),
+    }
+}
+
+/// Validates the `MCNT` header, disjoint directory, strides, BLAKE3-256 integrity digest,
+/// optional trailing extension tables (`MSHP`, `MSH2`, `MBSP`), and UTF-8 string pool/spans.
+pub fn verify_digest(raw: [u8]) -> Result<(), ContentError> {
+    match open_view(raw, true) {
+        .Err { error } => .Err(error),
+        .Ok { .. } => .Ok(()),
+    }
+}
+
+priv fn populate_view(raw: [u8], trailing: TrailingSpans) -> ContentPackView {
     let tab_off: [u32; 16] = [0u32; 16]
     let tab_count: [u32; 16] = [0u32; 16]
     let tab_stride: [u32; 16] = [0u32; 16]
@@ -2160,25 +2175,19 @@ priv fn populate_view(raw: [u8]) -> ContentPackView {
         tab_off: tab_off
         tab_count: tab_count
         tab_stride: tab_stride
+        shapes: trailing.mshp
+        prop_links: trailing.mbsp
     }
 }
 
 /// Opens a `ContentPackView` after validating header, bounds, strides, and BLAKE3-256 digest.
 pub fn ContentPackView.open(raw: [u8]) -> Result<ContentPackView, ContentError> {
-    match verify_digest(raw) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => { let _ = value },
-    }
-    .Ok(populate_view(raw))
+    open_view(raw, true)
 }
 
 /// Opens a `ContentPackView` after validating header, bounds, and strides (skips BLAKE3-256).
 pub fn ContentPackView.open_fast(raw: [u8]) -> Result<ContentPackView, ContentError> {
-    match verify_header(raw) {
-        .Err { error } => return .Err(error),
-        .Ok { value } => { let _ = value },
-    }
-    .Ok(populate_view(raw))
+    open_view(raw, false)
 }
 
 /// Returns the validated record count for `table_idx` (`0..15`), or `0` if out of range.
@@ -2208,6 +2217,52 @@ pub fn ContentPackView.read_str(v: ContentPackView, raw: [u8], off: u32, len: u3
         return raw[0u64..0u64]
     }
     slice
+}
+
+/// Returns the `BlockShapeBox` of sorted block index `block_idx` in `O(log N)`, or
+/// `BlockShapeBox.full_cube()` when the block has no custom shape.
+///
+/// `raw` must be the blob `v` was opened from.
+pub fn ContentPackView.block_shape(v: ContentPackView, raw: [u8], block_idx: u32) -> BlockShapeBox {
+    if raw.len() < v.total_bytes {
+        return BlockShapeBox.full_cube()
+    }
+    BlockShapeBox.unpack_u48(lookup_shape_u48(raw, v.shapes, block_idx))
+}
+
+/// Returns the state properties linked to sorted block index `block_idx` in `O(log N)`, or
+/// `.None` when the block has none. Read each one with `ContentPackView.linked_state_prop`.
+///
+/// `raw` must be the blob `v` was opened from.
+pub fn ContentPackView.block_state_props(v: ContentPackView, raw: [u8], block_idx: u32) -> Option<BlockStatePropSpan> {
+    if raw.len() < v.total_bytes {
+        return .None
+    }
+    lookup_mbsp_entry(raw, v.prop_links, block_idx)
+}
+
+/// Decodes the `index`-th state property of `span` in `O(1)`, or `.None` when out of range.
+///
+/// `raw` must be the blob `v` was opened from.
+pub fn ContentPackView.linked_state_prop(
+    v: ContentPackView,
+    raw: [u8],
+    span: BlockStatePropSpan,
+    index: u8
+) -> Option<StatePropSpec> {
+    let link: u64 = span.prop_start.to_u64() + index.to_u64()
+    if index >= span.prop_count || link >= v.prop_links.index_count || raw.len() < v.total_bytes {
+        return .None
+    }
+    let links_off: u64 = v.prop_links.off
+        + BLOCK_STATE_PROP_HEADER_BYTES
+        + v.prop_links.entry_count * STRIDE_BLOCK_STATE_PROP.to_u64()
+    let prop_idx: u32 = wire.get_u32_le(raw, links_off + link * MBSP_INDEX_BYTES)
+    if prop_idx >= v.tab_count[TBL_STATE_PROP] {
+        return .None
+    }
+    let stride: u64 = v.tab_stride[TBL_STATE_PROP].to_u64()
+    .Some(decode_state_prop(raw, v.tab_off[TBL_STATE_PROP].to_u64() + prop_idx.to_u64() * stride))
 }
 
 // ---------------------------------------------------------------------------
@@ -2688,25 +2743,10 @@ pub fn block_shape_count(raw: [u8]) -> u32 {
     checked_shape_span(raw, layout).count.to_u32()
 }
 
-/// Returns the `BlockShapeBox` for sorted block index `idx` with zero heap allocations,
-/// validating the sparse `MSHP` table and defaulting to `BlockShapeBox.full_cube()` when
-/// omitted, corrupt, or out of bounds.
-pub fn block_shape_at(raw: [u8], idx: u32) -> BlockShapeBox {
-    let layout: DirLayout = match validate_directory_layout(raw) {
-        .Err { .. } => return BlockShapeBox.full_cube(),
-        .Ok { value } => value,
-    }
-    if idx.to_u64() >= layout.blk_count {
-        return BlockShapeBox.full_cube()
-    }
-    let shp: TableSpan = checked_shape_span(raw, layout)
-    if shp.count == 0u64 {
-        return BlockShapeBox.full_cube()
-    }
-    BlockShapeBox.unpack_u48(lookup_shape_u48(raw, shp, idx))
-}
-
 /// Looks up the `BlockShapeBox` for a block by `id_hash` with zero heap allocations.
+///
+/// Validates the whole `MSHP` table on every call. To ask about many blocks, open a
+/// `ContentPackView` once and use `ContentPackView.block_shape`.
 ///
 /// Returns `.Some(BlockShapeBox.full_cube())` for a present block without a custom shape
 /// (or when the optional `MSHP` table is corrupt), or `.None` when `hash` is absent from
@@ -2747,38 +2787,12 @@ pub fn mcnt_msh2_slice(raw: [u8]) -> [u8] from { raw } {
     }
 }
 
-/// Looks up `(block_idx, state_key, channel)` inside an `MCNT` blob's embedded `MSH2` table
-/// with zero heap allocations, falling back to `MSH2_STATE_DEFAULT` on the same channel.
-///
-/// The returned `byte_offset` is relative to `raw` (not the inner `MSH2` slice), so callers can
-/// pass it straight to `msh2_read_box(raw, byte_offset, i)`. Returns `.None` when absent,
-/// when `block_idx` or `channel` is out of range, or when the header/table is corrupt.
-pub fn find_block_shape_msh2(
-    raw: [u8],
-    block_idx: u32,
-    state_key: u16,
-    channel: u8
-) -> Option<(u64, u32)> {
-    let layout: DirLayout = match validate_directory_layout(raw) {
-        .Err { .. } => return .None,
-        .Ok { value } => value,
-    }
-    if block_idx.to_u64() >= layout.blk_count {
-        return .None
-    }
-    let sp: Msh2Span = match checked_msh2_span(raw, layout) {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    let inner: [u8] = raw[sp.off..sp.off + sp.len]
-    match msh2_lookup_channel(inner, block_idx, state_key, channel) {
-        .Some((rel_off, cnt)) => .Some((sp.off + rel_off, cnt)),
-        .None => .None,
-    }
-}
-
 /// Looks up `(state_key, channel)` for the block matching `hash` inside an `MCNT` blob's
 /// embedded `MSH2` table with zero heap allocations, returning `(byte_offset_in_raw, box_count)`.
+///
+/// Falls back to `MSH2_STATE_DEFAULT` on the same channel. Pass the offset straight to
+/// `msh2_read_box(raw, byte_offset, i)`. Validates the whole `MSH2` table on every call: to ask
+/// about many blocks, take `mcnt_msh2_slice` once and use `msh2_lookup_channel`.
 pub fn find_block_shape_msh2_by_hash(
     raw: [u8],
     hash: u64,
@@ -2825,28 +2839,12 @@ pub fn block_state_prop_count(mcnt: [u8]) -> u32 {
     }
 }
 
-/// Reads the linked `BlockStatePropSpan` (`prop_start: u16, prop_count: u8`) for sorted block
-/// index `block_idx` inside `mcnt` with zero heap allocations.
-///
-/// Returns `.None` when `block_idx` has no linked state properties, is out of range, or when
-/// `mcnt` or its trailing `MBSP` table is corrupt.
-pub fn read_block_state_props(mcnt: [u8], block_idx: u32) -> Option<BlockStatePropSpan> {
-    let layout: DirLayout = match validate_directory_layout(mcnt) {
-        .Err { .. } => return .None,
-        .Ok { value } => value,
-    }
-    if block_idx.to_u64() >= layout.blk_count {
-        return .None
-    }
-    let sp: MbspSpan = match checked_mbsp_span(mcnt, layout) {
-        .Some(v) => v,
-        .None => return .None,
-    }
-    lookup_mbsp_entry(mcnt, sp, block_idx)
-}
-
 /// Reads the linked `BlockStatePropSpan` for the block matching `block_hash` inside `mcnt`
 /// with zero heap allocations.
+///
+/// Returns `.None` when the block is absent or has no linked state properties, or when `mcnt` or
+/// its trailing `MBSP` table is corrupt. Validates the whole table on every call: to ask about
+/// many blocks, open a `ContentPackView` once and use `ContentPackView.block_state_props`.
 pub fn find_block_state_props(mcnt: [u8], block_hash: u64) -> Option<BlockStatePropSpan> {
     let layout: DirLayout = match validate_directory_layout(mcnt) {
         .Err { .. } => return .None,
@@ -2869,6 +2867,74 @@ pub fn find_block_state_props(mcnt: [u8], block_hash: u64) -> Option<BlockStateP
         .None => return .None,
     }
     lookup_mbsp_entry(mcnt, sp, blk_idx)
+}
+
+/// Returns the `BlockShapeBox` for sorted block index `idx` with zero heap allocations,
+/// validating the sparse `MSHP` table and defaulting to `BlockShapeBox.full_cube()` when
+/// omitted, corrupt, or out of bounds.
+pub fn block_shape_at(raw: [u8], idx: u32) -> BlockShapeBox {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { .. } => return BlockShapeBox.full_cube(),
+        .Ok { value } => value,
+    }
+    if idx.to_u64() >= layout.blk_count {
+        return BlockShapeBox.full_cube()
+    }
+    let shp: TableSpan = checked_shape_span(raw, layout)
+    if shp.count == 0u64 {
+        return BlockShapeBox.full_cube()
+    }
+    BlockShapeBox.unpack_u48(lookup_shape_u48(raw, shp, idx))
+}
+
+/// Looks up `(block_idx, state_key, channel)` inside an `MCNT` blob's embedded `MSH2` table
+/// with zero heap allocations, falling back to `MSH2_STATE_DEFAULT` on the same channel.
+///
+/// The returned `byte_offset` is relative to `raw` (not the inner `MSH2` slice), so callers can
+/// pass it straight to `msh2_read_box(raw, byte_offset, i)`. Returns `.None` when absent,
+/// when `block_idx` or `channel` is out of range, or when the header/table is corrupt.
+pub fn find_block_shape_msh2(
+    raw: [u8],
+    block_idx: u32,
+    state_key: u16,
+    channel: u8
+) -> Option<(u64, u32)> {
+    let layout: DirLayout = match validate_directory_layout(raw) {
+        .Err { .. } => return .None,
+        .Ok { value } => value,
+    }
+    if block_idx.to_u64() >= layout.blk_count {
+        return .None
+    }
+    let sp: Msh2Span = match checked_msh2_span(raw, layout) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let inner: [u8] = raw[sp.off..sp.off + sp.len]
+    match msh2_lookup_channel(inner, block_idx, state_key, channel) {
+        .Some((rel_off, cnt)) => .Some((sp.off + rel_off, cnt)),
+        .None => .None,
+    }
+}
+
+/// Reads the linked `BlockStatePropSpan` (`prop_start: u16, prop_count: u8`) for sorted block
+/// index `block_idx` inside `mcnt` with zero heap allocations.
+///
+/// Returns `.None` when `block_idx` has no linked state properties, is out of range, or when
+/// `mcnt` or its trailing `MBSP` table is corrupt.
+pub fn read_block_state_props(mcnt: [u8], block_idx: u32) -> Option<BlockStatePropSpan> {
+    let layout: DirLayout = match validate_directory_layout(mcnt) {
+        .Err { .. } => return .None,
+        .Ok { value } => value,
+    }
+    if block_idx.to_u64() >= layout.blk_count {
+        return .None
+    }
+    let sp: MbspSpan = match checked_mbsp_span(mcnt, layout) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    lookup_mbsp_entry(mcnt, sp, block_idx)
 }
 
 /// Reads the `index`-th sorted `TBL_STATE_PROP` record index referenced by `span` inside `mcnt`

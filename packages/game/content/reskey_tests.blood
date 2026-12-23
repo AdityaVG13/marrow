@@ -95,15 +95,14 @@ priv fn rkt_zero_alloc_probe(mcnt: [u8], mmdl: [u8], mloc: [u8], blk_hash: u64) 
     }
     if find_block_state_props(mcnt, blk_hash) is .Some(sp) {
         acc += sp.prop_count.to_u64() * 10u64
-        if block_state_prop_id_at(mcnt, sp, 0u8) is .Some(pid) {
-            acc += pid.to_u64()
+    }
+    if ContentPackView.open_fast(mcnt) is .Ok(view) {
+        if view.block_state_props(mcnt, 0u32) is .Some(sp0) {
+            acc += sp0.prop_count.to_u64()
+            if view.linked_state_prop(mcnt, sp0, 0u8) is .Some(spec) {
+                acc += spec.value_count.to_u64()
+            }
         }
-    }
-    if read_block_state_props(mcnt, 0u32) is .Some(sp0) {
-        acc += sp0.prop_count.to_u64()
-    }
-    if block_state_prop_at(mcnt, 0u32, 0u8) is .Some(spec) {
-        acc += spec.value_count.to_u64()
     }
     acc += block_state_prop_count(mcnt).to_u64()
     acc += infer_clot_section_elem_count(SECT_CONTENT_DEFS, mcnt).to_u64()
@@ -356,32 +355,36 @@ test "MCNT BlockDef to TBL_STATE_PROP linkage round-trip determinism and validat
     let .Some(node_idx) = find_index(raw_f, TBL_BLOCK, id_hash("laserio", "node")) else { assert false; return }
     let .Some(clr_idx) = find_index(raw_f, TBL_BLOCK, id_hash("marrow", "cleared")) else { assert false; return }
 
-    let .Some(g_span) = read_block_state_props(raw_f, grid_idx) else { assert false; return }
+    let .Ok(view) = ContentPackView.open(raw_f) else { assert false; return }
+    let .Some(g_span) = view.block_state_props(raw_f, grid_idx) else { assert false; return }
     assert g_span.prop_count == 3u8
-    let .Some(f_span) = read_block_state_props(raw_f, fac_idx) else { assert false; return }
+    let .Some(f_span) = view.block_state_props(raw_f, fac_idx) else { assert false; return }
     assert f_span.prop_count == 2u8
-    assert read_block_state_props(raw_f, node_idx).is_none()
-    assert read_block_state_props(raw_f, clr_idx).is_none()
-    assert read_block_state_props(raw_f, 99u32).is_none()
+    assert view.block_state_props(raw_f, node_idx).is_none()
+    assert view.block_state_props(raw_f, clr_idx).is_none()
+    assert view.block_state_props(raw_f, 99u32).is_none()
     assert find_block_state_props(raw_f, id_hash("rs", "grid")) == .Some(g_span)
 
     // Verify grid properties preserve first-seen deduplicated order: active, direction, energy_type.
-    let .Some(p0) = block_state_prop_at(raw_f, grid_idx, 0u8) else { assert false; return }
-    let .Some(p1) = block_state_prop_at(raw_f, grid_idx, 1u8) else { assert false; return }
-    let .Some(p2) = block_state_prop_at(raw_f, grid_idx, 2u8) else { assert false; return }
+    let .Some(p0) = view.linked_state_prop(raw_f, g_span, 0u8) else { assert false; return }
+    let .Some(p1) = view.linked_state_prop(raw_f, g_span, 1u8) else { assert false; return }
+    let .Some(p2) = view.linked_state_prop(raw_f, g_span, 2u8) else { assert false; return }
     assert p0.id_hash == h_active && p0.kind == PROP_BOOL
     assert p1.id_hash == h_dir && p1.kind == PROP_DIR && p1.value_count == 6u16
     assert p2.id_hash == h_energy && p2.kind == PROP_ENUM && p2.value_count == 4u16
     assert std.bytes.eq(read_str(raw_f, p2.values_off, p2.values_len), "off,nearly_off,nearly_on,on")
-    assert block_state_prop_at(raw_f, grid_idx, 3u8).is_none()
-    assert block_state_prop_id_at(raw_f, g_span, 3u8).is_none()
+    assert view.linked_state_prop(raw_f, g_span, 3u8).is_none()
+    assert view.linked_state_prop(raw_f, BlockStatePropSpan { prop_start: 65535u16, prop_count: 1u8 }, 0u8).is_none()
+    assert find_state_prop(raw_f, h_active) == .Some(p0)
 
-    let .Some(id0) = block_state_prop_id_at(raw_f, g_span, 0u8) else { assert false; return }
-    assert state_prop_at(raw_f, id0) == .Some(p0)
+    // A blob shorter than the one the view was opened from answers nothing instead of trapping.
+    let shorter: [u8] = raw_f[0u64..raw_f.len() - 1u64]
+    assert view.block_state_props(shorter, grid_idx).is_none()
+    assert view.linked_state_prop(shorter, g_span, 0u8).is_none()
 
     // Verify factory properties: active, tier.
-    let .Some(fp0) = block_state_prop_at(raw_f, fac_idx, 0u8) else { assert false; return }
-    let .Some(fp1) = block_state_prop_at(raw_f, fac_idx, 1u8) else { assert false; return }
+    let .Some(fp0) = view.linked_state_prop(raw_f, f_span, 0u8) else { assert false; return }
+    let .Some(fp1) = view.linked_state_prop(raw_f, f_span, 1u8) else { assert false; return }
     assert fp0.id_hash == h_active
     assert fp1.id_hash == h_tier
 
@@ -416,7 +419,7 @@ test "MCNT BlockDef to TBL_STATE_PROP linkage round-trip determinism and validat
     assert verify_digest(bad_res) is .Err(.DigestMismatch)
     resign_mcnt(mut bad_res)
     assert verify_digest(bad_res) is .Err(.TableOutOfBounds)
-    assert read_block_state_props(bad_res, grid_idx).is_none()
+    assert find_block_state_props(bad_res, id_hash("rs", "grid")).is_none()
 
     let bad_dup_blk: Vec<u8> = rkt_copy(raw_f)
     let b0_idx: u32 = wire.get_u32_le(raw_f, mbsp_off + 16u64)
@@ -487,15 +490,15 @@ test "MCNT MBSP pool accepts exact 65535 links and rejects overflow without trun
             Vec.new<u8>()
         },
     }
-    assert ContentPackView.open(ok_raw.view_of()) is .Ok { .. }
+    let .Ok(ok_view) = ContentPackView.open(ok_raw.view_of()) else { assert false; return }
     assert block_state_prop_count(ok_raw.view_of()) == 257u32
-    let .Some(last_span) = read_block_state_props(ok_raw.view_of(), 256u32) else {
+    let .Some(last_span) = ok_view.block_state_props(ok_raw.view_of(), 256u32) else {
         assert false
         return
     }
     assert last_span.prop_start == 65280u16
     assert last_span.prop_count == 255u8
-    assert block_state_prop_at(ok_raw.view_of(), 256u32, 254u8).is_some()
+    assert ok_view.linked_state_prop(ok_raw.view_of(), last_span, 254u8).is_some()
 
     // 257 * 255 + 1 == 65,536 fails explicitly instead of silently omitting the extra block.
     let ov_builder: ContentPackBuilder = rkt_build_mbsp_links(257u32, 1u32)
@@ -604,22 +607,23 @@ test "MCNT 3-mod merge assigns contiguous def_index remaps MBSP and rejects stri
     let .Some(mek_idx) = find_index(raw, TBL_BLOCK, id_hash("mekanism", "enrichment_chamber")) else { assert false; return }
     assert rs_idx != eio_idx && eio_idx != mek_idx && rs_idx != mek_idx
 
-    let .Some(rs_span) = read_block_state_props(raw, rs_idx) else { assert false; return }
+    let .Ok(view) = ContentPackView.open(raw) else { assert false; return }
+    let .Some(rs_span) = view.block_state_props(raw, rs_idx) else { assert false; return }
+    let .Some(eio_span) = view.block_state_props(raw, eio_idx) else { assert false; return }
+    let .Some(mek_span) = view.block_state_props(raw, mek_idx) else { assert false; return }
     assert rs_span.prop_count == 2u8
-    let .Some(rs_p0) = block_state_prop_id_at(raw, rs_span, 0u8) else { assert false; return }
-    let .Some(rs_p1) = block_state_prop_id_at(raw, rs_span, 1u8) else { assert false; return }
-    let .Some(rs_s0) = state_prop_at(raw, rs_p0) else { assert false; return }
-    let .Some(rs_s1) = state_prop_at(raw, rs_p1) else { assert false; return }
+    let .Some(rs_s0) = view.linked_state_prop(raw, rs_span, 0u8) else { assert false; return }
+    let .Some(rs_s1) = view.linked_state_prop(raw, rs_span, 1u8) else { assert false; return }
     assert std.bytes.eq(read_str(raw, rs_s0.name_off, rs_s0.name_len), "refinedstorage:direction")
     assert std.bytes.eq(read_str(raw, rs_s1.name_off, rs_s1.name_len), "refinedstorage:energy_type")
 
-    let .Some(eio_s0) = block_state_prop_at(raw, eio_idx, 0u8) else { assert false; return }
-    let .Some(eio_s1) = block_state_prop_at(raw, eio_idx, 1u8) else { assert false; return }
+    let .Some(eio_s0) = view.linked_state_prop(raw, eio_span, 0u8) else { assert false; return }
+    let .Some(eio_s1) = view.linked_state_prop(raw, eio_span, 1u8) else { assert false; return }
     assert std.bytes.eq(read_str(raw, eio_s0.name_off, eio_s0.name_len), "enderio:facing")
     assert std.bytes.eq(read_str(raw, eio_s1.name_off, eio_s1.name_len), "enderio:powered")
 
-    let .Some(mek_s0) = block_state_prop_at(raw, mek_idx, 0u8) else { assert false; return }
-    let .Some(mek_s1) = block_state_prop_at(raw, mek_idx, 1u8) else { assert false; return }
+    let .Some(mek_s0) = view.linked_state_prop(raw, mek_span, 0u8) else { assert false; return }
+    let .Some(mek_s1) = view.linked_state_prop(raw, mek_span, 1u8) else { assert false; return }
     assert std.bytes.eq(read_str(raw, mek_s0.name_off, mek_s0.name_len), "mekanism:active")
     assert std.bytes.eq(read_str(raw, mek_s1.name_off, mek_s1.name_len), "mekanism:tier")
     assert std.bytes.eq(read_str(raw, mek_s1.values_off, mek_s1.values_len), "basic,advanced,elite,ultimate")
@@ -679,8 +683,11 @@ test "MCNT 3-mod merge assigns contiguous def_index remaps MBSP and rejects stri
     assert std.bytes.eq(read_str(sh_merged.view_of(), sh_sp.values_off, sh_sp.values_len), "false,true")
     let .Some(rel_i) = find_index(sh_merged.view_of(), TBL_BLOCK, id_hash("refinedstorage", "relay")) else { assert false; return }
     let .Some(con_i) = find_index(sh_merged.view_of(), TBL_BLOCK, id_hash("enderio", "conduit")) else { assert false; return }
-    assert block_state_prop_at(sh_merged.view_of(), rel_i, 0u8) == .Some(sh_sp)
-    assert block_state_prop_at(sh_merged.view_of(), con_i, 0u8) == .Some(sh_sp)
+    let .Ok(sh_view) = ContentPackView.open(sh_merged.view_of()) else { assert false; return }
+    let .Some(rel_span) = sh_view.block_state_props(sh_merged.view_of(), rel_i) else { assert false; return }
+    let .Some(con_span) = sh_view.block_state_props(sh_merged.view_of(), con_i) else { assert false; return }
+    assert sh_view.linked_state_prop(sh_merged.view_of(), rel_span, 0u8) == .Some(sh_sp)
+    assert sh_view.linked_state_prop(sh_merged.view_of(), con_span, 0u8) == .Some(sh_sp)
 
     // Empty input slice yields a valid empty MCNT blob; corrupt input is rejected.
     let empty_in: Vec<Vec<u8>> = Vec.new<Vec<u8>>()
@@ -691,20 +698,14 @@ test "MCNT 3-mod merge assigns contiguous def_index remaps MBSP and rejects stri
     assert verify_digest(empty_out.view_of()) is .Ok { .. }
     assert count_of(empty_out.view_of(), TBL_BLOCK) == 0u32
 
-    // Verify all 6 remapped MBSP property indices across the 3 mods are pairwise distinct.
-    let .Some(eio_span) = read_block_state_props(raw, eio_idx) else { assert false; return }
-    let .Some(mek_span) = read_block_state_props(raw, mek_idx) else { assert false; return }
-    let .Some(eio_p0) = block_state_prop_id_at(raw, eio_span, 0u8) else { assert false; return }
-    let .Some(eio_p1) = block_state_prop_id_at(raw, eio_span, 1u8) else { assert false; return }
-    let .Some(mek_p0) = block_state_prop_id_at(raw, mek_span, 0u8) else { assert false; return }
-    let .Some(mek_p1) = block_state_prop_id_at(raw, mek_span, 1u8) else { assert false; return }
-    let all_pids: [u32; 6] = [rs_p0, rs_p1, eio_p0, eio_p1, mek_p0, mek_p1]
+    // Verify all 6 remapped MBSP properties across the 3 mods are pairwise distinct table records.
+    let all_props: [StatePropSpec; 6] = [rs_s0, rs_s1, eio_s0, eio_s1, mek_s0, mek_s1]
     let pi_a: u64 = 0u64
     while pi_a < 6u64 {
-        assert all_pids[pi_a] < 6u32
+        assert find_state_prop(raw, all_props[pi_a].id_hash) == .Some(all_props[pi_a])
         let pi_b: u64 = pi_a + 1u64
         while pi_b < 6u64 {
-            assert all_pids[pi_a] != all_pids[pi_b]
+            assert all_props[pi_a].id_hash != all_props[pi_b].id_hash
             pi_b += 1u64
         }
         pi_a += 1u64
