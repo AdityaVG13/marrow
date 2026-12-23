@@ -1485,3 +1485,99 @@ test "MdiCommandEncoder and build_mdi_terrain_frame honor explicit dedicated EBO
     assert st_nz.commands_emitted == 1u32 && enc.counts[0u64] == 36i32 && enc.first_index_bytes[0u64] == 48u64
     assert enc.batch_count == 1u32 && enc.batches[0u64].ebo == .Dedicated
 }
+
+test "CaveGraphCuller octant monotonicity prevents ridge wrap-around and deduplicates open-air pops" {
+    // 3x3x3 grid at (0,0,0)..(2,2,2), camera at (0, 0, 0).
+    // Place a solid wall at (1, 0, 0) (`vis = 0`) blocking direct +X travel at y=0, z=0,
+    // while keeping y=1 and z=1 open air (`CAVE_VIS_ALL`).
+    // Previously, paths (+Y -> +X) and (+Z -> +X) meeting at (1, 1, 1) intersected `dirs_mask`
+    // to `+X`, erasing `+Y` and `+Z` and allowing (-Y, -Z) wrap-around behind the wall into (2, 0, 0)!
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, 0i32, 3u32, 3u32, 3u32)
+    let vis: [u64; 27] = [CAVE_VIS_ALL; 27]
+    let flags: [u8; 27] = [0u8; 27]
+    let bypass: [u32; 0] = []
+
+    // Seal all paths leading directly into `(2, 0, 0)` except via backward `-Y` or `-Z` from `(2, 1, 0)` / `(2, 0, 1)`.
+    let wall_100: u64 = (CullGridBounds.index_of(grid, 1i32, 0i32, 0i32) ?? 0u32).to_u64()
+    let wall_101: u64 = (CullGridBounds.index_of(grid, 1i32, 0i32, 1i32) ?? 0u32).to_u64()
+    let wall_110: u64 = (CullGridBounds.index_of(grid, 1i32, 1i32, 0i32) ?? 0u32).to_u64()
+    let target_200: u64 = (CullGridBounds.index_of(grid, 2i32, 0i32, 0i32) ?? 0u32).to_u64()
+    vis[wall_100] = 0u64
+    vis[wall_101] = 0u64
+    vis[wall_110] = 0u64
+    flags[target_200] = SEC_FLAG_OCCUPIED
+
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(27u64, 4u64)
+    let st: CullStats = CaveGraphCuller.cull(
+        mut culler, grid, vis, flags, bypass, frustum_open_all(), 8.0f64, 8.0f64, 8.0f64,
+    )
+    // `(2, 0, 0)` requires stepping +Y/+Z over the wall and then -Y/-Z back down; octant monotonicity rejects it!
+    assert st.sections_visible == 0u32
+    assert st.sections_graph_culled == 1u32
+
+    // Open-air 3x3x3 grid pops each reachable section at most once (27 total).
+    let open_vis: [u64; 27] = [CAVE_VIS_ALL; 27]
+    let open_flags: [u8; 27] = [SEC_FLAG_OCCUPIED; 27]
+    let st_open: CullStats = CaveGraphCuller.cull(
+        mut culler, grid, open_vis, open_flags, bypass, frustum_open_all(), 8.0f64, 8.0f64, 8.0f64,
+    )
+    assert st_open.sections_visible == 27u32
+    assert st_open.sections_bfs_visited == 27u32
+}
+
+test "CaveGraphCuller.cull_with_hiz conservatively culls behind solid wall and preserves ortho shadow faces" {
+    // 3x3x6 grid along -Z (`sz = -5..0`), camera at `(24.0, 24.0, 8.0)` in section `(1, 1, 0)` looking `-Z`.
+    let grid: CullGridBounds = CullGridBounds.new(0i32, 0i32, -5i32, 3u32, 3u32, 6u32)
+    let vis: [u64; 54] = [CAVE_VIS_ALL; 54]
+    let flags: [u8; 54] = [0u8; 54]
+
+    // Solid 3x3 wall of `SEC_FLAG_FULL_OPAQUE` sections at `sz = -2` (`z = -32..-16`, Chebyshev dist 2 from `sz = 0`)
+    // with open sky above? Even with open air around a 3x3 wall, the 3x3 solid wall `x=0..48, y=0..48, z=-32..-16`
+    // completely covers the projected AABB of `(1, 1, -5)` (`x=16..32, y=16..32, z=-80..-64`) directly behind its center!
+    let wy: i32 = 0i32
+    while wy <= 2i32 {
+        let wx: i32 = 0i32
+        while wx <= 2i32 {
+            let wi: u32 = CullGridBounds.index_of(grid, wx, wy, -2i32) ?? 0u32
+            // Leave outer ring open in vis so CaveGraph BFS itself reaches behind the wall via air,
+            // isolating the Software Hi-Z horizon pyramid test on the solid 3x3 wall!
+            flags[wi.to_u64()] = SEC_FLAG_OCCUPIED | SEC_FLAG_FULL_OPAQUE
+            wx += 1i32
+        }
+        wy += 1i32
+    }
+    let hidden_idx: u32 = CullGridBounds.index_of(grid, 1i32, 1i32, -5i32) ?? 0u32
+    let side_idx: u32 = CullGridBounds.index_of(grid, 0i32, 1i32, -1i32) ?? 0u32
+    flags[hidden_idx.to_u64()] = SEC_FLAG_OCCUPIED
+    flags[side_idx.to_u64()] = SEC_FLAG_OCCUPIED
+
+    let mv: math.M4 = math.m4_identity()
+    let proj: math.M4 = math.m4_perspective(1.10f32, 1.777f32, 0.1f32, 256.0f32)
+    let vp: math.M4 = math.m4_mul(proj, mv)
+    let bypass: [u32; 0] = []
+    let culler: CaveGraphCuller = CaveGraphCuller.with_capacity(64u64, 8u64)
+
+    // Without Hi-Z, CaveGraph leaks around the wall edges and marks `hidden_idx` visible.
+    let st_no_hiz: CullStats = CaveGraphCuller.cull_with_hiz(
+        mut culler, grid, vis, flags, bypass, frustum_open_all(),
+        24.0f64, 24.0f64, 8.0f64, .None, false,
+    )
+    assert st_no_hiz.sections_visible == 11u32
+    assert culler.hiz_culled_last == 0u32
+
+    // With Hi-Z enabled, the 3x3 solid wall occludes `hidden_idx` while keeping all 9 wall sections + `side_idx` visible!
+    let st_hiz: CullStats = CaveGraphCuller.cull_with_hiz(
+        mut culler, grid, vis, flags, bypass, frustum_open_all(),
+        24.0f64, 24.0f64, 8.0f64, .Some(vp), false,
+    )
+    assert culler.hiz_culled_last == 1u32
+    assert st_hiz.sections_visible == 10u32
+
+    // Orthographic shadow mode emits all 11 occupied sections with `NORMAL_ALL_MASK` (0 backface culls).
+    let st_sh: CullStats = CaveGraphCuller.cull_with_hiz(
+        mut culler, grid, vis, flags, bypass, frustum_open_all(),
+        24.0f64, 24.0f64, 8.0f64, .None, true,
+    )
+    assert st_sh.sections_visible == 11u32
+    assert st_sh.faces_backface_culled == 0u32
+}
