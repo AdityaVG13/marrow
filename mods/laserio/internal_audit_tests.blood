@@ -1153,9 +1153,32 @@ priv struct LiaFaultCfg {
     pub dst_insert_cap: i64,
     pub src_x: i32,
     pub src_insert_cap: i64,
+    pub src_extract_cap: i64,
     pub deny_other_inserts: bool,
+    pub random_shorts: bool,
+    pub rng: [u64; 1],
     pub ops: Vec<i64>,
     pub intern_events: Vec<u64>,
+}
+
+// How much of one real transfer the faulty world lets through, or -1 for all of it.
+priv fn lia_transfer_cap(mut cfg: LiaFaultCfg, x: i32, signed_delta: i64) -> i64 {
+    cfg.ops.push(x.to_i64() * 1000i64 + signed_delta)
+    if cfg.random_shorts {
+        let asked: u64 = std.i64.abs(signed_delta).to_u64()
+        return if rng_below(mut cfg.rng, 3u64) == 0u64 { rng_below(mut cfg.rng, asked + 1u64).to_i64() } else { -1i64 }
+    }
+    if signed_delta < 0i64 {
+        if x == cfg.src_x { cfg.src_extract_cap } else { -1i64 }
+    } else if x == cfg.dst_x {
+        cfg.dst_insert_cap
+    } else if x == cfg.src_x {
+        cfg.src_insert_cap
+    } else if cfg.deny_other_inserts {
+        0i64
+    } else {
+        -1i64
+    }
 }
 
 priv fn lia_fault_cfg_new() -> LiaFaultCfg {
@@ -1166,7 +1189,10 @@ priv fn lia_fault_cfg_new() -> LiaFaultCfg {
         dst_insert_cap: -1i64,
         src_x: -999_999i32,
         src_insert_cap: -1i64,
+        src_extract_cap: -1i64,
         deny_other_inserts: false,
+        random_shorts: false,
+        rng: [0u64],
         ops: Vec.new<i64>(),
         intern_events: Vec.new<u64>(),
     }
@@ -1234,32 +1260,20 @@ priv layer LiaFaultyWorldWrite(
         signed_delta: i64,
         simulate: bool,
     ) -> marrow.TransferResult {
-        if !simulate && signed_delta > 0i64 {
+        if !simulate && signed_delta != 0i64 {
             let cap: i64 = std.sync.Shared.with_mutex<LiaFaultCfg, i64>(fault, |mut cfg: LiaFaultCfg| -> i64 {
-                cfg.ops.push(x.to_i64() * 1000i64 + signed_delta)
-                if x == cfg.dst_x {
-                    cfg.dst_insert_cap
-                } else if x == cfg.src_x {
-                    cfg.src_insert_cap
-                } else if cfg.deny_other_inserts {
-                    0i64
-                } else {
-                    -1i64
-                }
+                lia_transfer_cap(mut cfg, x, signed_delta)
             })
             if cap == 0i64 {
                 return marrow.TransferResult { moved: 0i64, remaining: signed_delta, simulated: false }
             }
-            if cap > 0i64 && cap < signed_delta {
+            if cap > 0i64 && cap < std.i64.abs(signed_delta) {
+                let part: i64 = if signed_delta > 0i64 { cap } else { -cap }
                 let tr: marrow.TransferResult = provide { marrow.SimHostV2(s) } {
-                    marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, cap, false)
+                    marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, part, false)
                 }
                 return marrow.TransferResult { moved: tr.moved, remaining: signed_delta - tr.moved, simulated: false }
             }
-        } else if !simulate && signed_delta < 0i64 {
-            std.sync.Shared.with_mutex<LiaFaultCfg, ()>(fault, |mut cfg: LiaFaultCfg| -> () {
-                cfg.ops.push(x.to_i64() * 1000i64 + signed_delta)
-            })
         }
         provide { marrow.SimHostV2(s) } {
             marrow.WorldWrite.storage_transfer(dim, x, y, z, face, key, signed_delta, simulate)
