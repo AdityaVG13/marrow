@@ -923,7 +923,10 @@ priv fn fuse_mods_from_dir_with_outputs(
     }
 
     let loaded_mods: Vec<u64> = fuse_collect_loaded_mods(mods, solved.order.view_of(), stage.extra_loaded_mods.view_of())
-    let fin: FuseStageFinal = fuse_stage_finalize_sections(move stage, mut cb, loaded_mods.view_of(), mc_code, false)
+    let fin: FuseStageFinal = match fuse_stage_finalize_sections(move stage, mut cb, loaded_mods.view_of(), mc_code, false) {
+        .Ok { value } => move value,
+        .Err { error } => return empty_fuse_run_err(error),
+    }
 
     let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
     let build_ns: u64 = std.sys.Clock.now() - t_build0
@@ -2141,6 +2144,8 @@ priv struct FuseAssetStage {
     pub mlc2s: Vec<Vec<u8>>
     /// Pre-compiled `MCNT` blobs (including trailing `MSHP`, `MSH2`, `MBSP`).
     pub mcnts: Vec<Vec<u8>>
+    /// Path of the `.clot` or upstream archive each entry of `mcnts` came from.
+    pub mcnt_paths: Vec<str>
     /// Pre-compiled `MTAG` blobs with non-zero tag count.
     pub mtags: Vec<Vec<u8>>
     /// Pre-compiled `MRC2` blobs with non-zero recipe count.
@@ -2219,6 +2224,7 @@ priv fn fuse_stage_new(seed_c_tags: bool) -> FuseAssetStage {
         loc: fuse_loc_new()
         mlc2s: Vec.new<Vec<u8>>()
         mcnts: Vec.new<Vec<u8>>()
+        mcnt_paths: Vec.new<str>()
         mtags: Vec.new<Vec<u8>>()
         mrcps: Vec.new<Vec<u8>>()
         mmdls: Vec.new<Vec<u8>>()
@@ -2508,7 +2514,10 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
         let magic: u32 = std.bytes.load_u32_le(s10, 0u64)
         if magic == content.CONTENT_MAGIC {
             match content.ContentPackView.open(s10) {
-                .Ok { .. } => st.mcnts.push(fuse_clone_slice(s10)),
+                .Ok { .. } => {
+                    st.mcnts.push(fuse_clone_slice(s10))
+                    st.mcnt_paths.push(label.clone())
+                },
                 .Err { .. } => return .Err("${label}: corrupt MCNT payload in SECT_CONTENT_DEFS"),
             }
         } else if magic == datapack.MTAG_MAGIC {
@@ -2615,6 +2624,7 @@ priv fn fuse_stage_ingest_clot_bytes_inner(
         } else if sub.fourcc == content.CONTENT_MAGIC {
             if content.ContentPackView.open(payload) is .Ok { .. } {
                 st.mcnts.push(fuse_clone_slice(payload))
+                st.mcnt_paths.push(label.clone())
             }
         } else if sub.fourcc == FOURCC_BMOD {
             if deferred_bmod is .None {
@@ -3115,13 +3125,34 @@ priv fn fuse_collect_loaded_mods(
     out
 }
 
+priv fn fuse_content_merge_err(paths: Vec<str>, mcnts: Vec<Vec<u8>>, error: content.ContentMergeError) -> str {
+    match error {
+        .PropPoolOverflow => {
+            let linked: Vec<str> = Vec.new<str>()
+            let i: u64 = 0u64
+            while i < mcnts.len() {
+                if content.ContentPackView.open(mcnts[i].view_of()) is .Ok { value } {
+                    let links: u32 = value.state_prop_link_count()
+                    if links > 0u32 {
+                        linked.push("${paths[i]} (${links})")
+                    }
+                }
+                i += 1u64
+            }
+            "merged content has more than ${content.BLOCK_STATE_PROP_MAX_LINKS} links from blocks to state properties: ${fuse_join_csv(linked)}"
+        },
+        .InvalidInput { slot_idx, .. } => "${paths[slot_idx.to_u64()]}: content cannot be merged: malformed or overlapping records",
+        _ => "content packs cannot be merged",
+    }
+}
+
 priv fn fuse_stage_finalize_sections(
     move st: FuseAssetStage,
     mut cb: pack.ClotBuilder,
     loaded_mods: [u64],
     mc_code: u32,
     emit_empty_dp: bool,
-) -> FuseStageFinal {
+) -> Result<FuseStageFinal, str> {
     let warnings: Vec<str> = move st.warnings
 
     // 1. MTAG (slot 10 when no MCNT is present, or SECT_BIN_TABLES subtable when MCNT occupies slot 10).
@@ -3211,7 +3242,7 @@ priv fn fuse_stage_finalize_sections(
     if st.mcnts.len() > 0u64 {
         let mcnt_bytes: Vec<u8> = match content.merge_content_packs_keep_first(st.mcnts.view_of()) {
             .Ok { value } => move value,
-            .Err { .. } => Vec.new<u8>(),
+            .Err { error } => return .Err(fuse_content_merge_err(st.mcnt_paths, st.mcnts, error)),
         }
         let mcnt_cnt: u32 = nonzero_u32(fuse_mcnt_total_records(mcnt_bytes.view_of()).to_u32())
         cb.set_section_bytes(pack.SECT_CONTENT_DEFS, mcnt_cnt, mcnt_bytes.view_of())
@@ -3232,14 +3263,14 @@ priv fn fuse_stage_finalize_sections(
     }
 
     let _ = warnings
-    FuseStageFinal {
+    .Ok(FuseStageFinal {
         asset_count: st.asset_count
         asset_hashes: move st.asset_hashes
         merged_clot_count: st.merged_clot_count
         upstream_imported: move st.upstream_imported
         upstream_skipped: move st.upstream_skipped
         upstream_unmatched_jars: move st.upstream_unmatched_jars
-    }
+    })
 }
 
 priv fn nonzero_u32(v: u32) -> u32 {
@@ -4256,7 +4287,10 @@ priv fn assemble_compiled_clot_with_outputs(
 
     // Slots 5 & 10..=13: merged MCNT / MTAG / MRC2 / MMDL / MLOC2 binary tables.
     let loaded_mods: Vec<u64> = fuse_collect_loaded_mods(mods, solved.order.view_of(), stage.extra_loaded_mods.view_of())
-    let fin: FuseStageFinal = fuse_stage_finalize_sections(move stage, mut cb, loaded_mods.view_of(), mc_code, true)
+    let fin: FuseStageFinal = match fuse_stage_finalize_sections(move stage, mut cb, loaded_mods.view_of(), mc_code, true) {
+        .Ok { value } => move value,
+        .Err { error } => return .Err(move error),
+    }
 
     let image: Vec<u8> = pack.ClotBuilder.finish(move cb)
     let img_len: u64 = image.len()
@@ -6125,6 +6159,80 @@ test "cli_fuse_merge_clot_vfs_loc_bwin_and_precedence" {
                 assert false
             },
         }
+    }
+}
+
+priv fn fuse_test_linked_clot(ns: str, blocks: u32) -> Vec<u8> {
+    let b: content.ContentPackBuilder = content.ContentPackBuilder.new()
+    let props: Vec<u64> = Vec.with_capacity<u64>(255u64)
+    let i: u32 = 0u32
+    while i < 255u32 {
+        b.add_state_prop("marrow", "p_${i}", "false,true", content.StatePropSpec {
+            id_hash: 0u64, name_off: 0u32, name_len: 0u32, values_off: 0u32, values_len: 0u32,
+            kind: content.PROP_BOOL, bit_width: 1u8, value_count: 2u16, min_val: 0i16, default_val: 0u16,
+        })
+        props.push(content.id_hash("marrow", "p_${i}"))
+        i += 1u32
+    }
+    i = 0u32
+    while i < blocks {
+        b.add_block_with_state_props(ns, "block_${i}", fuse_test_block_def(), props.view_of())
+        i += 1u32
+    }
+    let mcnt: Vec<u8> = content.ContentPackBuilder.finish(move b)
+    let cb: pack.ClotBuilder = pack.ClotBuilder.new()
+    cb.set_section_bytes(pack.SECT_CONTENT_DEFS, 1u32, mcnt.view_of())
+    pack.ClotBuilder.finish(move cb)
+}
+
+test "cli_fuse_fails_when_merged_content_has_too_many_property_links" {
+    provide { std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess, sys.SysC } {
+        let base: str = pjoin(std.sys.temp_dir(), "marrow-fuse-link-overflow-unit-tmp")
+        fs_remove_tree_quiet(base)
+        defer { fs_remove_tree_quiet(base) }
+
+        let mod_dir: str = pjoin(base, "mods/app")
+        assert fs_mkdir_all(mod_dir)
+        assert fs_write_text(
+            pjoin(mod_dir, "marrow.blood"),
+            "Mod {\n    id: \"app\"\n    name: \"App\"\n    version: \"1.0.0\"\n    side: .Both\n    mc: [\"1.21.1\"]\n    caps: []\n    hooks: []\n    deps: []\n}\n",
+        )
+
+        // 130 blocks with 255 properties each: 33,150 links per clot, 66,300 together.
+        let clot_a: str = pjoin(base, "a.clot")
+        let clot_b: str = pjoin(base, "b.clot")
+        let unlinked: str = pjoin(base, "unlinked.clot")
+        assert fs_write_bytes(clot_a, fuse_test_linked_clot("moda", 130u32).view_of())
+        assert fs_write_bytes(clot_b, fuse_test_linked_clot("modb", 130u32).view_of())
+        assert fs_write_bytes(unlinked, fuse_test_linked_clot("modc", 0u32).view_of())
+
+        let out_path: str = pjoin(base, "out/merged.clot")
+        assert cmd_fuse([
+            "fuse", mod_dir.clone(), "-o", out_path.clone(),
+            "--merge-clot", clot_a.clone(), "--merge-clot", unlinked.clone(), "--merge-clot", clot_b.clone(),
+        ]) == 1u8
+        assert !fs_exists(out_path)
+
+        let extra: FuseExtraOptions = FuseExtraOptions {
+            merge_clots: [clot_a.clone(), unlinked.clone(), clot_b.clone()]
+            assets_dirs: Vec.new<str>()
+            upstream_dirs: Vec.new<str>()
+            auto_clots: Vec.new<str>()
+            no_export_content: false
+            no_vessel_patches: false
+        }
+        let plain: FuseRunResult = fuse_mods_from_dir_with_opts(mod_dir, "", "1.21.1", false, false, extra)
+        assert plain.summary.err.contains("65535")
+        assert plain.summary.err.contains("${clot_a} (33150)")
+        assert plain.summary.err.contains("${clot_b} (33150)")
+        assert !plain.summary.err.contains(unlinked)
+
+        let bmod: [u8; 4] = [0x4Du8, 0x5Au8, 0xAAu8, 0xBBu8]
+        let .Err { error: compiled_err } = assemble_compiled_clot_with_opts(mod_dir, "1.21.1", "", false, false, bmod, extra) else {
+            assert false
+            return
+        }
+        assert compiled_err == plain.summary.err
     }
 }
 
