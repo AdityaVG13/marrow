@@ -1,0 +1,202 @@
+namespace save
+
+priv fn assert_wal_stops(
+    raw: [u8],
+    want_entries: u64,
+    want_valid: u64,
+    torn: bool,
+) needs { std.test.Asserts } {
+    let replay: WalReplay = wal_replay(raw)
+    assert replay.entries.len() == want_entries
+    assert replay.valid_bytes == want_valid
+    assert replay.corrupt_offset == want_valid
+    assert replay.truncated_tail == torn
+    assert replay.has_corruption == !torn
+}
+
+priv fn assert_wal_clean(raw: [u8], want_entries: u64) needs { std.test.Asserts } {
+    let replay: WalReplay = wal_replay(raw)
+    assert replay.entries.len() == want_entries
+    assert replay.valid_bytes == raw.len()
+    assert replay.corrupt_offset == raw.len()
+    assert !replay.truncated_tail && !replay.has_corruption
+}
+
+priv fn assert_wal_entry(
+    entry: WalEntry,
+    seq: u64,
+    kind: u16,
+    flags: u16,
+    payload: [u8],
+) needs { std.test.Asserts } {
+    assert entry.seq == seq
+    assert entry.kind == kind
+    assert entry.flags == flags
+    assert std.bytes.eq(entry.payload.view_of(), payload)
+}
+
+test "wal records and compaction keep the byte layout of logs already on disk" {
+    // Computed outside Blood from the layout table in wal.blood.
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 7u16, "alpha")
+    log.append_flags(2u64, 8u16, 5u16, [])
+    let golden: Vec<u8> = hex_bytes(
+        "050000000100000000000000070000000ec4b02b616c70686100000000000000020000000000000008000500600943b8",
+    )?
+    assert std.bytes.eq(log.as_bytes(), golden.view_of())
+
+    let tail: WalLog = WalLog.new()
+    tail.append_flags(2u64, 8u16, 5u16, "bravo")
+    let compacted: Vec<u8> = hex_bytes(
+        "040000000100000000000000ffff0100b4bc5187736e6170050000000200000000000000080005006fb24f5e627261766f000000",
+    )?
+    assert wal_compact("snap", wal_replay(tail.as_bytes()).entries.view_of()) == compacted
+}
+
+test "wal replays every intact record from a file cut at any byte" {
+    let log: WalLog = WalLog.with_capacity(512u64)
+    let ends: Vec<u64> = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < 12u64 {
+        log.append_flags(1000u64 + i, i.to_u16(), (i * 3u64).to_u16(), make_pattern(i, i.to_u8()).view_of())
+        ends.push(log.len())
+        i += 1u64
+    }
+    let raw: Vec<u8> = log.into_vec()
+    let replay: WalReplay = wal_replay(raw.view_of())
+    i = 0u64
+    while i < 12u64 {
+        assert replay.entries[i].offset == (if i == 0u64 { 0u64 } else { ends[i - 1u64] })
+        assert_wal_entry(
+            replay.entries[i], 1000u64 + i, i.to_u16(), (i * 3u64).to_u16(), make_pattern(i, i.to_u8()).view_of(),
+        )
+        i += 1u64
+    }
+
+    let intact: u64 = 0u64
+    let valid: u64 = 0u64
+    let cut: u64 = 0u64
+    while cut <= raw.len() {
+        if intact < 12u64 && ends[intact] == cut {
+            valid = cut
+            intact += 1u64
+        }
+        if cut == valid {
+            assert_wal_clean(raw.view_of()[0u64..cut], intact)
+        } else {
+            assert_wal_stops(raw.view_of()[0u64..cut], intact, valid, true)
+        }
+        cut += 1u64
+    }
+}
+
+test "wal appends after a torn tail replay as one clean log" {
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 1u16, "first")
+    let intact: u64 = log.len()
+    log.append(2u64, 1u16, "torn away")
+    let torn: Vec<u8> = log.into_vec()
+    torn.truncate(torn.len() - 3u64)
+
+    let resumed: std.bytes.Bytes = std.bytes.Bytes.new()
+    resumed.push_bytes(torn.view_of()[0u64..wal_replay(torn.view_of()).valid_bytes])
+    assert resumed.len() == intact
+    wal_append(mut resumed, 2u64, 1u16, "second")
+    assert_wal_clean(resumed.view_of(), 2u64)
+    assert_wal_entry(wal_replay(resumed.view_of()).entries[1u64], 2u64, 1u16, 0u16, "second")
+}
+
+test "wal stops at any flipped bit and keeps the records before it" {
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 10u16, "alpha")
+    let start: u64 = log.len()
+    log.append(2u64, 20u16, "bravo_payload")
+    let end: u64 = log.len()
+    log.append(3u64, 30u16, "charlie")
+    let raw: Vec<u8> = log.into_vec()
+
+    let bit: u64 = start * 8u64
+    while bit < end * 8u64 {
+        let at: u64 = bit >> 3u64
+        let mask: u8 = 1u8 << (bit & 7u64).to_u8()
+        raw[at] = raw[at] ^ mask
+        // A `len` that now runs past the file looks the same as a torn write.
+        let claimed: u64 = wire.get_u32_le(raw.view_of(), start).to_u64()
+        assert_wal_stops(raw.view_of(), 1u64, start, claimed > raw.len() - start - 20u64)
+        raw[at] = raw[at] ^ mask
+        bit += 1u64
+    }
+    assert_wal_clean(raw.view_of(), 3u64)
+}
+
+test "wal rejects zeroed tails, dirty padding and lengths near u32 max" {
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 1u16, "ab")
+    let raw: Vec<u8> = log.into_vec()
+
+    // File systems can extend a file with zeros before the data lands.
+    let zeros: Vec<u8> = raw.clone()
+    zeros.append_copy(Vec.filled<u8>(20u64, 0u8))
+    assert_wal_stops(zeros.view_of(), 1u64, 24u64, false)
+
+    // Dirty padding stays rejected even when the CRC covers it.
+    let dirty: Vec<u8> = raw.clone()
+    dirty[23u64] = 0x55u8
+    let header_crc: u32 = std.hash.crc32(dirty.view_of()[0u64..16u64])
+    let record_crc: u32 = std.hash.crc32_from(header_crc, dirty.view_of()[20u64..24u64])
+    wire.put_u32_le(mut dirty.view_of_mut(), 16u64, record_crc)
+    assert_wal_stops(dirty.view_of(), 0u64, 0u64, false)
+
+    // Padding a length up to 4 bytes must not wrap to 0.
+    for len in [0xFFFF_FFFDu32, 0xFFFF_FFFEu32, 0xFFFF_FFFFu32] {
+        wire.put_u32_le(mut raw.view_of_mut(), 0u64, len)
+        assert_wal_stops(raw.view_of(), 0u64, 0u64, true)
+    }
+    assert (try wal_next(raw.view_of(), 24u64)) is .Ok(.None)
+    assert (try wal_next(raw.view_of(), 25u64)) is .Err(.BadHeader)
+    assert (try wal_next(raw.view_of(), std.u64.MAX)) is .Err(.BadHeader)
+}
+
+test "wal compaction keeps every later record exactly" {
+    let log: WalLog = WalLog.new()
+    log.append_flags(5u64, 1u16, 2u16, "five")
+    log.append_flags(6u64, 3u16, 4u16, "six")
+    log.append_flags(7u64, 5u16, 6u16, "seven")
+    let replay: WalReplay = wal_replay(log.as_bytes())
+
+    let whole: WalReplay = wal_replay(wal_compact("snap", replay.entries.view_of()).view_of())
+    assert whole.entries.len() == 4u64
+    assert_wal_entry(whole.entries[0u64], 4u64, WAL_KIND_SNAPSHOT, WAL_FLAG_SNAPSHOT, "snap")
+    assert_wal_entry(whole.entries[1u64], 5u64, 1u16, 2u16, "five")
+    assert_wal_entry(whole.entries[2u64], 6u64, 3u16, 4u16, "six")
+    assert_wal_entry(whole.entries[3u64], 7u64, 5u16, 6u16, "seven")
+
+    // The snapshot already holds record 6, so only 7 survives.
+    let later: WalReplay = wal_replay(wal_compact_after(6u64, "snap", replay.entries.view_of()).view_of())
+    assert later.entries.len() == 2u64
+    assert_wal_entry(later.entries[0u64], 6u64, WAL_KIND_SNAPSHOT, WAL_FLAG_SNAPSHOT, "snap")
+    assert_wal_entry(later.entries[1u64], 7u64, 5u16, 6u16, "seven")
+}
+
+test "wal compaction uses sequence 0 when nothing precedes the tail" {
+    let log: WalLog = WalLog.new()
+    log.append(0u64, 1u16, "z")
+    let replay: WalReplay = wal_replay(log.as_bytes())
+    assert wal_replay(wal_compact("s", replay.entries.view_of()).view_of()).entries[0u64].seq == 0u64
+
+    let empty: WalReplay = wal_replay(wal_compact([], []).view_of())
+    assert empty.entries.len() == 1u64
+    assert_wal_entry(empty.entries[0u64], 0u64, WAL_KIND_SNAPSHOT, WAL_FLAG_SNAPSHOT, [])
+}
+
+@budget(max_heap_allocs: 0)
+priv fn assert_wal_next_does_not_allocate(raw: [u8]) needs { std.test.Asserts } {
+    assert (try wal_next(raw, 0u64)) is .Ok(.Some(span)) && span.payload_len == 2u32
+    assert (try wal_next(raw[0u64..19u64], 0u64)) is .Err(.Truncated)
+}
+
+test "wal_next does not allocate" {
+    let log: WalLog = WalLog.new()
+    log.append(1u64, 1u16, "hi")
+    assert_wal_next_does_not_allocate(log.as_bytes())
+}

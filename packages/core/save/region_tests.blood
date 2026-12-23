@@ -1,0 +1,233 @@
+namespace save
+
+/// Seals an archive holding exactly this index behind valid checksums, however wrong the index is.
+priv fn craft_region(keys: [u64], offs: [u64], lens: [u32], arena: [u8]) -> Vec<u8> {
+    let index: std.bytes.Bytes = std.bytes.Bytes.new()
+    for key in keys { index.push_u64_le(key) }
+    for off in offs { index.push_u64_le(off) }
+    for len in lens { index.push_u32_le(len) }
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let len: u64 = lens[i].to_u64()
+        let in_arena: bool = offs[i] <= arena.len() && len <= arena.len() - offs[i]
+        index.push_u32_le(if in_arena { std.hash.crc32(arena[offs[i]..offs[i] + len]) } else { 0u32 })
+        i += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("MSRG")
+    out.push_u32_le(1u32)
+    out.push_u32_le(keys.len().to_u32())
+    out.push_u32_le(std.hash.crc32(index.view_of()))
+    out.push_u64_le(32u64 + index.len() + arena.len())
+    out.push_u32_le(0u32)
+    out.push_u32_le(std.hash.crc32(out.view_range(0u64, 28u64)))
+    out.push_bytes(index.view_of())
+    out.push_bytes(arena)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn region_with_u32(base: Vec<u8>, off: u64, value: u32) -> Vec<u8> {
+    let raw: Vec<u8> = base.clone()
+    wire.put_u32_le(mut raw.view_of_mut(), off, value)
+    let header_crc: u32 = std.hash.crc32(raw.view_of()[0u64..28u64])
+    wire.put_u32_le(mut raw.view_of_mut(), 28u64, header_crc)
+    move raw
+}
+
+priv fn region_holds(raw: [u8], key: u64, want: [u8]) -> bool {
+    (try region_get_checked(raw, key)) is .Ok(.Some(got)) && std.bytes.eq(got, want)
+}
+
+test "region archives keep the MSRG layout of worlds already on disk" {
+    // Computed outside Blood from the layout table in region.blood.
+    let golden: Vec<u8> = hex_bytes(
+        "4d5352470100000002000000fb40f4685900000000000000000000005a4bfc7b0a00000000000000140000000000000000000000000000000300000000000000030000000600000023ca391eda46b84674656e7477656e7479",
+    )?
+    let builder: RegionBuilder = RegionBuilder.new()
+    builder.put(20u64, "twenty")
+    builder.put(10u64, "ten")
+    assert builder.finish()? == golden
+    assert region_count(golden.view_of()) == 2u32
+    assert region_holds(golden.view_of(), 10u64, "ten")
+    assert region_holds(golden.view_of(), 20u64, "twenty")
+    assert (try region_get_checked(golden.view_of(), 15u64)) is .Ok(.None)
+}
+
+test "chunk_key packs signed coordinates the way stored regions expect" {
+    assert chunk_key(-1i32, 2i32) == 0xFFFF_FFFF_0000_0002u64
+    let coords: [(i32, i32); 4] = [
+        (std.i32.MIN, std.i32.MAX), (std.i32.MAX, std.i32.MIN), (-1i32, 0i32), (0i32, 0i32),
+    ]
+    for (cx, cz) in coords {
+        assert chunk_key_x(chunk_key(cx, cz)) == cx
+        assert chunk_key_z(chunk_key(cx, cz)) == cz
+    }
+}
+
+priv fn grid_key(i: u64) -> u64 {
+    chunk_key((i & 31u64).to_i32() - 16i32, (i >> 5u64).to_i32() - 16i32)
+}
+
+test "region stores 1024 chunks with the same bytes for any insertion order" {
+    let scrambled: RegionBuilder = RegionBuilder.with_capacity(1024u64, 65536u64)
+    let ordered: RegionBuilder = RegionBuilder.new()
+    let i: u64 = 0u64
+    while i < 1024u64 {
+        let j: u64 = (i * 373u64 + 19u64) & 1023u64
+        scrambled.put(grid_key(j), make_pattern(j % 64u64, (j & 255u64).to_u8()).view_of())
+        ordered.put(grid_key(i), make_pattern(i % 64u64, (i & 255u64).to_u8()).view_of())
+        i += 1u64
+    }
+    assert ordered.len() == 1024u64
+    let raw: Vec<u8> = ordered.finish()?
+    assert scrambled.finish()? == raw
+
+    let store: RegionStore = RegionStore.from_bytes(raw.clone())?
+    assert store.count() == 1024u32
+    i = 0u64
+    while i < 1024u64 {
+        let want: Vec<u8> = make_pattern(i % 64u64, (i & 255u64).to_u8())
+        assert store.get(grid_key(i)) is .Some(got) && std.bytes.eq(got, want.view_of())
+        i += 1u64
+    }
+    assert store.get(chunk_key(16i32, 0i32)).is_none()
+    assert store.get(chunk_key(-17i32, -17i32)).is_none()
+    assert store.into_vec() == raw
+}
+
+test "region rejects every truncation, trailing byte and single bit flip" {
+    let raw: Vec<u8> = craft_region([10u64, 20u64], [0u64, 3u64], [3u32, 6u32], "tentwenty")
+    region_verify_all(raw.view_of())?
+    let cut: u64 = 0u64
+    while cut < raw.len() {
+        assert (try region_verify_all(raw.view_of()[0u64..cut])) is .Err(.Truncated)
+        assert region_count(raw.view_of()[0u64..cut]) == 0u32
+        cut += 1u64
+    }
+    let twenty_off: u64 = 83u64
+    let bit: u64 = 0u64
+    while bit < raw.len() * 8u64 {
+        let at: u64 = bit >> 3u64
+        let mask: u8 = 1u8 << (bit & 7u64).to_u8()
+        raw[at] = raw[at] ^ mask
+        let want: SaveError = if at < 4u64 { .BadMagic } else { .BadChecksum }
+        assert (try region_verify_all(raw.view_of())) is .Err(got) && got == want
+        // A lookup checks its own payload, so only a fault in another chunk goes unseen.
+        assert region_holds(raw.view_of(), 10u64, "ten") == (at >= twenty_off)
+        assert region_get(raw.view_of(), 10u64).is_some() == (at >= twenty_off)
+        raw[at] = raw[at] ^ mask
+        bit += 1u64
+    }
+    raw.push(0u8)
+    assert (try region_verify_all(raw.view_of())) is .Err(.BadHeader)
+}
+
+test "region rejects a crafted header behind a valid checksum" {
+    let raw: Vec<u8> = craft_region([10u64], [0u64], [3u32], "ten")
+    let version_2: Vec<u8> = region_with_u32(raw, 4u64, 2u32)
+    assert (try region_get_checked(version_2.view_of(), 10u64)) is .Err(.UnsupportedVersion)
+    let flagged: Vec<u8> = region_with_u32(raw, 4u64, 0x0001_0001u32)
+    assert (try region_get_checked(flagged.view_of(), 10u64)) is .Err(.BadHeader)
+    let reserved: Vec<u8> = region_with_u32(raw, 24u64, 7u32)
+    assert (try region_get_checked(reserved.view_of(), 10u64)) is .Err(.BadHeader)
+
+    // The largest count needs a 96 GiB index, so it must fail on arithmetic alone.
+    let huge_count: Vec<u8> = region_with_u32(raw, 8u64, 0xFFFF_FFFFu32)
+    assert (try region_verify_all(huge_count.view_of())) is .Err(.BadHeader)
+    let huge_total: Vec<u8> = region_with_u32(huge_count, 20u64, 0xFFFF_FFFFu32)
+    assert (try region_verify_all(huge_total.view_of())) is .Err(.Truncated)
+}
+
+test "region without entries holds nothing but its header" {
+    let empty: Vec<u8> = RegionBuilder.new().finish()?
+    assert empty.len() == REGION_HEADER_BYTES
+    region_verify_all(empty.view_of())?
+    assert (try region_get_checked(empty.view_of(), 0u64)) is .Ok(.None)
+
+    let stray_crc: Vec<u8> = region_with_u32(empty, 12u64, 0xDEAD_BEEFu32)
+    assert (try region_get_checked(stray_crc.view_of(), 0u64)) is .Err(.BadChecksum)
+    let stray_arena: Vec<u8> = craft_region([], [], [], "x")
+    assert (try region_get_checked(stray_arena.view_of(), 0u64)) is .Err(.BadHeader)
+}
+
+priv struct BadIndex {
+    pub label: str,
+    pub keys: [u64; 3],
+    pub offs: [u64; 3],
+    pub lens: [u32; 3],
+    /// Key whose neighbours expose the fault to a single lookup.
+    pub lookup: u64,
+}
+
+test "region rejects overlapping, gapped and unsorted entries behind valid checksums" {
+    let arena: [u8] = "aabbcc"
+    let keys: [u64; 3] = [5u64, 10u64, 20u64]
+    let offs: [u64; 3] = [0u64, 2u64, 4u64]
+    let lens: [u32; 3] = [2u32, 2u32, 2u32]
+    assert region_holds(craft_region(keys, offs, lens, arena).view_of(), 10u64, "bb")
+
+    let cases: [BadIndex; 8] = [
+        BadIndex { label: "overlaps previous", keys: keys, offs: [0u64, 1u64, 4u64], lens: [2u32, 3u32, 2u32], lookup: 10u64 },
+        BadIndex { label: "overlaps next", keys: keys, offs: offs, lens: [2u32, 3u32, 2u32], lookup: 10u64 },
+        BadIndex { label: "gap after first", keys: keys, offs: offs, lens: [1u32, 2u32, 2u32], lookup: 5u64 },
+        BadIndex { label: "gap before first", keys: keys, offs: [1u64, 2u64, 4u64], lens: [1u32, 2u32, 2u32], lookup: 5u64 },
+        BadIndex { label: "unowned tail", keys: keys, offs: offs, lens: [2u32, 2u32, 1u32], lookup: 20u64 },
+        BadIndex { label: "offset overflow", keys: keys, offs: [std.u64.MAX, 2u64, 4u64], lens: lens, lookup: 5u64 },
+        BadIndex { label: "length past the arena", keys: keys, offs: offs, lens: [2u32, 2u32, 3u32], lookup: 20u64 },
+        BadIndex { label: "unsorted keys", keys: [5u64, 10u64, 7u64], offs: offs, lens: lens, lookup: 10u64 },
+    ]
+    for c in cases {
+        let raw: Vec<u8> = craft_region(c.keys, c.offs, c.lens, arena)
+        if !((try region_verify_all(raw.view_of())) is .Err(.BadHeader)) {
+            std.r#test.fail_msg("region_verify_all: ${c.label}")
+        }
+        if !((try region_get_checked(raw.view_of(), c.lookup)) is .Err(.BadHeader)) {
+            std.r#test.fail_msg("region_get_checked: ${c.label}")
+        }
+    }
+
+    let twice: Vec<u8> = craft_region([5u64, 5u64], [0u64, 2u64], [2u32, 4u32], arena)
+    assert (try region_verify_all(twice.view_of())) is .Err(.DuplicateKey)
+    assert (try region_get_checked(twice.view_of(), 5u64)) is .Err(.DuplicateKey)
+    assert (try RegionStore.from_bytes(move twice)) is .Err(.DuplicateKey)
+}
+
+test "region builder reports duplicate keys and refused payloads" {
+    let twice: RegionBuilder = RegionBuilder.new()
+    twice.put(42u64, "a")
+    twice.put(42u64, "b")
+    assert (try twice.finish()) is .Err(.DuplicateKey)
+
+    // `put` sets this for a payload of 4 GiB or more, which a test cannot allocate.
+    let refused: RegionBuilder = RegionBuilder.new()
+    refused.has_oversized = true
+    assert (try refused.finish()) is .Err(.TooLarge)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn assert_region_reads_do_not_allocate(raw: [u8]) needs { std.test.Asserts } {
+    assert region_count(raw) == 1u32
+    assert region_get(raw, 10u64).is_some()
+    assert region_get(raw, 11u64).is_none()
+    assert (try region_verify_all(raw)).is_ok()
+    assert (try region_verify_all(raw[0u64..31u64])) is .Err(.Truncated)
+}
+
+test "region reads do not allocate" {
+    assert_region_reads_do_not_allocate(craft_region([10u64], [0u64], [3u32], "ten").view_of())
+}
+
+test "region readers survive 256 seeded index faults behind valid checksums" {
+    let rng: std.rand.Rng = std.rand.seeded(prim.CANONICAL_SEED)
+    let trial: u64 = 0u64
+    while trial < 256u64 {
+        let keys: [u64; 2] = [rng.below(3u64), rng.below(3u64)]
+        let offs: [u64; 2] = [rng.below(4u64), rng.below(8u64)]
+        let lens: [u32; 2] = [rng.below(8u64).to_u32(), if (trial & 7u64) == 0u64 { 0xFFFF_FFFFu32 } else { rng.below(8u64).to_u32() }]
+        let raw: Vec<u8> = craft_region(keys, offs, lens, "abcdef")
+        let lookups_ok: bool = region_get(raw.view_of(), keys[0u64]).is_some() && region_get(raw.view_of(), keys[1u64]).is_some()
+        // An archive verifies exactly when both of its keys can be read back.
+        assert (try region_verify_all(raw.view_of())).is_ok() == lookups_ok
+        trial += 1u64
+    }
+}
