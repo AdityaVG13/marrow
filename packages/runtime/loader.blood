@@ -1287,6 +1287,7 @@ priv fn start_module(
         let i: u32 = 0u32
         while i < run_len {
             rt_state_handle_reset(mut b, slot + i)
+            b.denied_svcs[(slot + i).to_u64()] = 0u64
             i += 1u32
         }
         std.hot.box_put<HostBridge>(bh, move b)
@@ -5517,6 +5518,45 @@ priv fn svc_dispatch_with_handles(
     )
 }
 
+// A running mod gets here when its manifest gained a service after its pack was fused. The denied
+// call answers like any other failure, so without a log line the mod just seems to do nothing.
+// Service calls must not allocate, so the line itself is written by `queue_denial_logs`.
+priv fn note_denied_service(bh: u64, mod_slot: u32, svc_id: u32) {
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    defer std.hot.box_put<HostBridge>(bh, move b)
+    let bit: u64 = 1u64 << svc_id
+    let seen: u64 = b.denied_svcs[mod_slot.to_u64()]
+    if (seen & (bit | (bit << 32u32))) == 0u64 {
+        b.denied_svcs[mod_slot.to_u64()] = seen | bit
+        b.has_unlogged_denials = true
+    }
+}
+
+priv fn queue_denial_logs(mut b: HostBridge) {
+    if !b.has_unlogged_denials {
+        return
+    }
+    b.has_unlogged_denials = false
+    let slot: u32 = 0u32
+    while slot < MAX_MOD_SLOTS {
+        let svc: u32 = 0u32
+        while svc < abi_vtable.SVC_COUNT {
+            let bit: u64 = 1u64 << svc
+            let seen: u64 = b.denied_svcs[slot.to_u64()]
+            if (seen & bit) != 0u64 {
+                b.denied_svcs[slot.to_u64()] = (seen & ~bit) | (bit << 32u32)
+                b.pending_logs.push(PendingLog {
+                    level: 1u8,
+                    mod_id: rt_slot_mod_id_get(b, slot),
+                    msg: "every call to the ${abi_vtable.svc_name(svc)} service is denied, because the pack was fused without it. Fuse the pack again.",
+                })
+            }
+            svc += 1u32
+        }
+        slot += 1u32
+    }
+}
+
 priv fn svc_dispatch_with_handles_aux(
     svc_id: u32,
     granted_caps: u64,
@@ -5535,6 +5575,9 @@ priv fn svc_dispatch_with_handles_aux(
     let _ctx: u64 = host_ctx
     let vrc: i32 = svc_validate_call(svc_id, op, granted_caps, slot_flags, mod_slot, in_ptr, in_len, out_ptr, out_cap)
     if vrc != abi_vtable.SVC_ERR_OK {
+        if vrc == abi_vtable.SVC_ERR_DENIED && slot_flags == BMOD_SLOT_FLAG_ACTIVE && svc_id < abi_vtable.SVC_COUNT && bh != 0u64 {
+            note_denied_service(bh, mod_slot, svc_id)
+        }
         return vrc
     }
     let req_cap: u64 = required_cap_for_op(svc_id, op)
