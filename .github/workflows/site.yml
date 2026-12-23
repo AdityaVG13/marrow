@@ -368,41 +368,50 @@ jobs:
           bun scripts/deploy.ts --self-test
           bun scripts/deploy.ts --dry-run
 
-      - name: Check Cloudflare deployment credentials
-        id: cf-creds
+      - name: Upload built site artifact
         if: steps.blood-cfg.outputs.available == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
-        shell: bash
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          if [ -n "$CLOUDFLARE_API_TOKEN" ] && [ -n "$CLOUDFLARE_ACCOUNT_ID" ]; then
-            echo "can_deploy=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "can_deploy=false" >> "$GITHUB_OUTPUT"
-          fi
+        uses: actions/upload-artifact@v4
+        with:
+          name: marrowmc-site-dist
+          path: site/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  deploy:
+    name: Deploy marrowmc.com
+    needs: build-and-deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.ENABLE_SITE_DEPLOY == 'true'
+    environment:
+      name: production
+      url: https://marrowmc.com
+    steps:
+      - name: Check out deploy script
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download built site artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: marrowmc-site-dist
+          path: site/dist
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
 
       - name: Deploy site/dist to Cloudflare Workers
-        if: steps.blood-cfg.outputs.available == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cf-creds.outputs.can_deploy == 'true'
         working-directory: site
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_WORKER_NAME: ${{ vars.CLOUDFLARE_WORKER_NAME || 'marrowmc' }}
-        run: bun scripts/deploy.ts --deploy --dist dist
-
-      - name: Skip deploy notice
-        if: steps.blood-cfg.outputs.available == 'true' && (github.event_name != 'push' || github.ref != 'refs/heads/main' || steps.cf-creds.outputs.can_deploy != 'true')
-        shell: bash
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          GIT_REF: ${{ github.ref }}
         run: |
           set -euo pipefail
-          if [ "$EVENT_NAME" != "push" ] || [ "$GIT_REF" != "refs/heads/main" ]; then
-            echo "::notice::Skipping Cloudflare Workers deploy because event=$EVENT_NAME ref=$GIT_REF (deploys run only on push to refs/heads/main)."
-          else
-            echo "::notice::Skipping Cloudflare Workers deploy because secrets.CLOUDFLARE_API_TOKEN and/or secrets.CLOUDFLARE_ACCOUNT_ID are not set."
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID in the production environment."
+            exit 1
           fi
+          bun scripts/deploy.ts --deploy --dist dist
