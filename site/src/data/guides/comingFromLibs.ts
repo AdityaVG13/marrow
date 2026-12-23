@@ -558,7 +558,7 @@ pub fn draw_relic_batch(
       },
       {
         type: "p",
-        text: "In Java modding, JEI scans your classpath for `@JeiPlugin`, registers mutable category classes, and delegates `[+]` grid filling to per-mod `IRecipeTransferHandler` callbacks. In Marrow, `mods/jei` (an unofficial clean-room port inspired by `mezz/JustEnoughItems`, MIT) reads flat CSR data from `craft.RecipeIndex` and `jei.JeiCatalog`, avoids your screen via `layout.ExclusionSet`, and executes `[+]` transfers atomically on the server.",
+        text: "In Java modding, JEI scans your classpath for `@JeiPlugin`, registers mutable category classes, and delegates `[+]` grid filling to per-mod `IRecipeTransferHandler` callbacks. In Marrow, [MarrowMC/jei](https://github.com/MarrowMC/jei) (an unofficial clean-room port inspired by `mezz/JustEnoughItems`, MIT) reads flat CSR data from `craft.RecipeIndex` and `jei.JeiCatalog`, avoids your screen via `layout.ExclusionSet`, and executes `[+]` transfers atomically on the server.",
       },
       { type: "h2", id: "jei-map", text: "1. Concept and API map" },
       {
@@ -1254,7 +1254,7 @@ marrow dev ./examples/ember --game-dir ./run`,
           ],
           [
             "Copying upstream assets",
-            "`marrow import-assets [<mod>] <archive.zip> -o <out.clot> --policy import.bcfg --extra-jar <jar> --compile-sections`",
+            "`marrow import-assets <mod-dir> <archive.zip> -o <out.clot> --extra-jar <jar>`",
             "Imported `36,114` upstream entries across `5` pinned ZIPs in `~420 ms` (`420.34 ms` in `asset_import.json`, `0` failed PNGs, `56.1 MB` -> `28.3 MB`), with ZIP firewall, license/deny-list checks, compiled `MTAG`/`MRC2`/`MMDL`/`MLOC2` sections (default on with `--policy`), and automatic `26.1` `items/*.json` synthesis.",
           ],
           [
@@ -1375,7 +1375,7 @@ pub fn build_pack_clot(
       { type: "h2", id: "reg-cli", text: "4. Importing upstream assets and fusing packs" },
       {
         type: "p",
-        text: "When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, checks the license deny-list, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.1.2`** whenever an upstream `1.21.1` archive omits it.",
+        text: "When porting an MIT/BSD/Apache-2.0/CC0/Unlicense mod, `marrow import-assets` scans the archive through a ZIP firewall, applies the license and path rules in the mod's own `import.bcfg`, packs atlas PNGs plus standalone sprites, merges `lang`/`tags`/`data_maps`, and **automatically generates `assets/<ns>/items/<id>.json` for Minecraft `26.1.2`** whenever an upstream `1.21.1` archive omits it.",
       },
       {
         type: "code-compare",
@@ -1391,8 +1391,8 @@ pub fn build_pack_clot(
           label: "Marrow",
           filename: "Terminal",
           lang: "shell",
-          code: `# Import verified upstream assets with a declarative policy and compiled sections:
-marrow import-assets ./mekanism.jar -o ./mek-assets.clot --policy ./mods/mekanism/import.bcfg --extra-jar ./mek-generators.jar --compile-sections
+          code: `# Import what ./mekanism/import.bcfg allows from the upstream jars:
+marrow import-assets ./mekanism ./mekanism.jar -o ./mek-assets.clot --extra-jar ./mek-generators.jar
 
 # Fuse and compile mods (defaults to --release, auto-harvests MCNT):
 marrow fuse --compile ./mods -o ./pack.clot --assets-from ./jars --merge-clot ./mek-assets.clot

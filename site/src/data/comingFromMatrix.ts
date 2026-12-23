@@ -190,7 +190,7 @@ export const COMING_FROM_ECOSYSTEMS: readonly ComingFromEcosystem[] = [
     category: "Servers & APIs",
     tagline: "Recipe & item viewer",
     replaces: "@JeiPlugin, IRecipeCategory, IGuiContainerHandler",
-    marrowEquivalent: "craft.RecipeIndex, layout.ExclusionSet, mods/jei",
+    marrowEquivalent: "craft.RecipeIndex, layout.ExclusionSet, JEI port (separate repository)",
     mcEras: "1.21.1 · 26.1.2",
     readMinutes: 6,
     status: "In active build",
