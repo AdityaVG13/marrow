@@ -293,6 +293,14 @@ pub struct SavedGlState {
     pub viewport_w: i32,
     /// Saved viewport height in pixels.
     pub viewport_h: i32,
+    /// Saved `GL_TEXTURE_2D` bindings on units `0..15`.
+    pub bound_tex2d: [u32; 16],
+    /// Saved `GL_UNIFORM_BUFFER` bindings on slots `0..15`.
+    pub bound_ubos: [u32; 16],
+    /// Saved `GL_TEXTURE_2D_ARRAY` bindings on units `0..15`.
+    pub bound_tex2d_arrays: [u32; 16],
+    /// Saved sampler bindings on units `0..15`.
+    pub bound_samplers: [u32; 16],
 }
 
 /// Recorded attachment descriptor for a successful `GlDispatch.create_mrt_fbo` call.
@@ -539,6 +547,128 @@ pub struct MockBufferCopyRecord {
     pub size: u64,
 }
 
+/// Recorded successful `GlDispatch.create_tex2d` or `create_tex2d_array` allocation.
+@derive(Copy, Eq)
+pub struct MockTex2dRecord {
+    /// Allocated texture handle.
+    pub tex: u32,
+    /// Width in texels.
+    pub w: i32,
+    /// Height in texels.
+    pub h: i32,
+    /// Requested internal format.
+    pub internal_fmt: u32,
+    /// Requested transfer format.
+    pub fmt: u32,
+    /// Requested transfer component type.
+    pub ty: u32,
+    /// Requested min/mag filter.
+    pub filter: i32,
+    /// Requested wrap mode on both axes.
+    pub wrap: i32,
+    /// Array layers, or `0` for a plain `GL_TEXTURE_2D`.
+    pub layers: i32,
+}
+
+/// `GlDispatch.upload_tex2d` call recorded after `mock_gl_record`.
+@derive(Copy, Eq)
+pub struct MockTex2dUploadRecord {
+    /// Target texture handle.
+    pub tex: u32,
+    /// Width in texels.
+    pub w: i32,
+    /// Height in texels.
+    pub h: i32,
+    /// Payload length in bytes.
+    pub byte_len: u64,
+    /// First payload byte (`0` when empty).
+    pub first_byte: u8,
+    /// Last payload byte (`0` when empty).
+    pub last_byte: u8,
+}
+
+/// Accepted draw call recorded after `mock_gl_record`, with the state the GPU would have used.
+///
+/// `draw_beams_instanced`, `draw_meshes_instanced`, `draw_particles_instanced`, and
+/// `draw_chunk_quads` set their own program, blend, depth, uniform buffer, and texture state in
+/// `gl_dispatch.c`, so their records hold that state. Every other draw holds the state its caller
+/// left bound.
+@derive(Copy)
+pub struct MockDrawRecord {
+    /// Position in `call_log`, comparable with the `call` of every other record.
+    pub call: u64,
+    /// Method that issued the draw.
+    pub tag: GlCallTag,
+    /// Shader program in use.
+    pub program: u32,
+    /// Vertex array drawn.
+    pub vao: u32,
+    /// Instances, multi-draw commands, or `1` for a fullscreen triangle.
+    pub count: u32,
+    /// Indices per instance for `draw_meshes_instanced`, else `0`.
+    pub index_count: u32,
+    /// First three floats of the instance payload, which every instanced layout uses for the
+    /// camera-relative position, or the chunk origin for `draw_chunk_quads` (else `0.0`).
+    pub first_pos: [f32; 3],
+    /// Framebuffer drawn into.
+    pub fbo: u32,
+    /// Viewport `(x, y, w, h)` in pixels.
+    pub viewport: [i32; 4],
+    /// `GL_TEXTURE_2D` bindings on units `0..15`.
+    pub tex2d: [u32; 16],
+    /// `GL_UNIFORM_BUFFER` bindings on slots `0..15`.
+    pub ubos: [u32; 16],
+    /// Whether blending is enabled.
+    pub blend: bool,
+    /// Source and destination RGB blend factors (meaningful when `blend`).
+    pub blend_rgb: [u32; 2],
+    /// Whether the depth test is enabled.
+    pub depth_test: bool,
+    /// Whether depth writes are enabled.
+    pub depth_write: bool,
+}
+
+/// `clear_color` or `clear_depth` call recorded after `mock_gl_record`.
+@derive(Copy)
+pub struct MockClearRecord {
+    /// Position in `call_log`, comparable with the `call` of every other record.
+    pub call: u64,
+    /// `ClearColor` or `ClearDepth`.
+    pub tag: GlCallTag,
+    /// Framebuffer cleared.
+    pub fbo: u32,
+    /// Cleared RGBA, or the depth value in element `0`.
+    pub value: [f32; 4],
+}
+
+/// `blit_color` or `blit_depth` call recorded after `mock_gl_record`.
+@derive(Copy, Eq)
+pub struct MockBlitRecord {
+    /// Position in `call_log`, comparable with the `call` of every other record.
+    pub call: u64,
+    /// `BlitColor` or `BlitDepth`.
+    pub tag: GlCallTag,
+    /// Framebuffer read.
+    pub src_fbo: u32,
+    /// Framebuffer written.
+    pub dst_fbo: u32,
+    /// Destination width in pixels.
+    pub dst_w: i32,
+    /// Destination height in pixels.
+    pub dst_h: i32,
+}
+
+priv struct MockProgramSource {
+    priv prog: u32,
+    priv text: str,
+}
+
+priv struct MockUniformValue {
+    priv prog: u32,
+    priv name: str,
+    priv vals: Vec<f32>,
+}
+
 priv struct MockBufferStore {
     priv buf: u32,
     priv size: u64,
@@ -630,6 +760,10 @@ pub struct MockGlState {
     pub bound_tex2d_arrays: [u32; 16],
     /// Currently bound sampler handles for tracked texture units `0..15` (`0` is unbound).
     pub bound_samplers: [u32; 16],
+    /// Currently bound `GL_TEXTURE_2D` handles on units `0..15` (`0` is unbound).
+    pub bound_tex2d: [u32; 16],
+    /// Currently bound `GL_UNIFORM_BUFFER` handles on slots `0..15` (`0` is unbound).
+    pub bound_ubos: [u32; 16],
     /// Active viewport X origin in pixels.
     pub viewport_x: i32,
     /// Active viewport Y origin in pixels.
@@ -642,10 +776,13 @@ pub struct MockGlState {
     pub next_handle: u32,
     /// Active `GL_CAP_*` bitmask returned by `caps_mask` while ready.
     pub caps_mask: u32,
-    /// Next error returned and cleared by `get_error` (`GL_NO_ERROR` when clear).
-    pub injected_error: u32,
-    /// When `true`, the very next allocation call resets this flag and returns `0`.
-    pub fail_next_alloc: bool,
+    /// Errors returned one per `get_error` call, oldest first.
+    pub pending_errors: Vec<u32>,
+    /// Error returned by every `get_error` call without clearing, like a lost context
+    /// (`GL_NO_ERROR` when off).
+    pub sticky_error: u32,
+    /// Countdown to one failed allocation: `1` fails the next allocation call, `0` is disarmed.
+    pub fail_alloc_in: u64,
     /// Return code injected into the next `init` call (`0` succeeds; non-zero fails).
     pub init_error: i32,
     /// Whether the mock GL context is currently initialized and ready.
@@ -690,6 +827,16 @@ pub struct MockGlState {
     pub active_texture_calls: Vec<u32>,
     /// Recorded successful `create_depth_tex2d` allocations.
     pub depth_textures: Vec<MockDepthTexRecord>,
+    /// Recorded successful `create_tex2d` and `create_tex2d_array` allocations.
+    pub tex2d_allocs: Vec<MockTex2dRecord>,
+    /// `upload_tex2d` calls recorded after `mock_gl_record`.
+    pub tex2d_uploads: Vec<MockTex2dUploadRecord>,
+    /// Accepted draws recorded after `mock_gl_record`.
+    pub draws: Vec<MockDrawRecord>,
+    /// Framebuffer clears recorded after `mock_gl_record`.
+    pub clears: Vec<MockClearRecord>,
+    /// Color and depth blits recorded after `mock_gl_record`.
+    pub blits: Vec<MockBlitRecord>,
     /// Texture handles passed to validated `generate_mipmap_2d` calls.
     pub generated_mipmaps: Vec<u32>,
     /// Recorded successful `compile_program_geom` compilations.
@@ -702,14 +849,24 @@ pub struct MockGlState {
     priv buffer_stores: Vec<MockBufferStore>,
     /// Internal stack of saved state snapshots.
     priv state_stack: Vec<SavedGlState>,
-    /// Internal stack of saved tracked `GL_TEXTURE_2D_ARRAY` bindings (`0..15`) paired with `state_stack`.
-    priv tex2d_array_stack: Vec<[u32; 16]>,
-    /// Internal stack of saved tracked sampler bindings (`0..15`) paired with `state_stack`.
-    priv sampler_stack: Vec<[u32; 16]>,
+
     /// PBO handle with an in-flight asynchronous read (`0` when none).
     priv pending_pbo: u32,
     /// Expected byte length for the in-flight PBO read.
     priv pending_pbo_bytes: u64,
+    /// Whether `draws`, `clears`, `blits`, and `tex2d_uploads` are recorded. Off by default because
+    /// recording allocates, which zero-allocation frame tests forbid.
+    priv recording: bool,
+    /// One-shot rule raising an error after the next call with this tag.
+    priv raise_after: Option<(GlCallTag, u32)>,
+    /// Source of every program compiled while recording.
+    priv program_sources: Vec<MockProgramSource>,
+    /// Names looked up while recording that the program's source does not declare.
+    priv undeclared_names: Vec<str>,
+    /// Current value of every uniform set while recording.
+    priv uniform_values: Vec<MockUniformValue>,
+    /// Binding point of every uniform block bound while recording.
+    priv ubo_block_bindings: Vec<MockNameSlot>,
 }
 
 /// Creates a ready `MockGlState` with `GL_CAP_ALL` (simulated GL 4.6) and empty resource sets.
@@ -762,14 +919,17 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         bound_program: 0u32,
         bound_tex2d_arrays: [0u32; 16],
         bound_samplers: [0u32; 16],
+        bound_tex2d: [0u32; 16],
+        bound_ubos: [0u32; 16],
         viewport_x: 0i32,
         viewport_y: 0i32,
         viewport_w: 0i32,
         viewport_h: 0i32,
         next_handle: 1u32,
         caps_mask: caps_mask,
-        injected_error: GL_NO_ERROR,
-        fail_next_alloc: false,
+        pending_errors: Vec.with_capacity<u32>(8u64),
+        sticky_error: GL_NO_ERROR,
+        fail_alloc_in: 0u64,
         init_error: 0i32,
         is_ready: true,
         fence_wait_result: GL_FENCE_SIGNALED,
@@ -792,16 +952,26 @@ pub fn MockGlState.with_caps(caps_mask: u32) -> MockGlState {
         reset_draw_buffer_calls: Vec.new<MockDrawBufferResetRecord>(),
         active_texture_calls: Vec.new<u32>(),
         depth_textures: Vec.new<MockDepthTexRecord>(),
+        tex2d_allocs: Vec.new<MockTex2dRecord>(),
+        tex2d_uploads: Vec.new<MockTex2dUploadRecord>(),
+        draws: Vec.new<MockDrawRecord>(),
+        clears: Vec.new<MockClearRecord>(),
+        blits: Vec.new<MockBlitRecord>(),
         generated_mipmaps: Vec.new<u32>(),
         compiled_geom_programs: Vec.new<MockProgramGeomRecord>(),
         terrain_region_vaos: Vec.new<MockTerrainVaoRecord>(),
         terrain_vertex20_vaos: Vec.new<MockTerrainVaoRecord>(),
         buffer_stores: Vec.new<MockBufferStore>(),
         state_stack: Vec.new<SavedGlState>(),
-        tex2d_array_stack: Vec.new<[u32; 16]>(),
-        sampler_stack: Vec.new<[u32; 16]>(),
+
         pending_pbo: 0u32,
         pending_pbo_bytes: 0u64,
+        recording: false,
+        raise_after: .None,
+        program_sources: Vec.new<MockProgramSource>(),
+        undeclared_names: Vec.new<str>(),
+        uniform_values: Vec.new<MockUniformValue>(),
+        ubo_block_bindings: Vec.new<MockNameSlot>(),
     }
 }
 
@@ -923,17 +1093,128 @@ pub fn mock_gl_set_caps(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>, ca
     })
 }
 
-/// Arms `fail_next_alloc` on `s` so the next allocation returns `0`.
+/// Makes the next allocation on `s` return `0`, once.
 pub fn mock_gl_fail_next_alloc(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) {
+    mock_gl_fail_alloc_after(s, 0u64)
+}
+
+/// Lets `succeed` more allocations on `s` through, then makes one return `0`. Sweeping `succeed`
+/// upward visits every allocation failure path of a function; the sweep is complete once the
+/// function succeeds and `mock_gl_disarm_alloc_failure` reports the failure as unused.
+pub fn mock_gl_fail_alloc_after(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>, succeed: u64) {
     std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-        st.fail_next_alloc = true
+        st.fail_alloc_in = succeed + 1u64
     })
 }
 
-/// Sets `injected_error` on `s` so the next `get_error` returns and clears `err`.
+/// Cancels a pending allocation failure. Returns `true` when one was armed but never reached.
+pub fn mock_gl_disarm_alloc_failure(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) -> bool {
+    std.sync.Shared.with_mutex<MockGlState, bool>(s, |mut st: MockGlState| -> bool {
+        let unused: bool = st.fail_alloc_in != 0u64
+        st.fail_alloc_in = 0u64
+        unused
+    })
+}
+
+/// Queues `err` on `s` so one later `get_error` returns and clears it.
 pub fn mock_gl_inject_error(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>, err: u32) {
     std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-        st.injected_error = err
+        st.pending_errors.push(err)
+    })
+}
+
+/// Queues `err` right after the next `tag` call, once, while that call still returns its handle:
+/// how OpenGL reports `GL_OUT_OF_MEMORY` for an object it already named. Supported for
+/// `CreateTex2d`, `UploadTex2d`, and `CreateBuffer`.
+pub fn mock_gl_raise_after(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    tag: GlCallTag,
+    err: u32,
+) {
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        st.raise_after = .Some((tag, err))
+    })
+}
+
+/// Starts a fresh recording on `s`: empties `call_log`, `uniform_uploads`, `draws`, `clears`,
+/// `blits`, and `tex2d_uploads`, and records the last four from now on. Programs compiled from
+/// here on keep their source, so `query_uniform_loc` finds exactly the uniforms they declare and
+/// `mock_gl_uniform`, `mock_gl_ubo_binding`, and `mock_gl_undeclared_names` can report on them.
+pub fn mock_gl_record(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) {
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        st.recording = true
+        st.call_log.clear()
+        st.uniform_uploads.clear()
+        st.draws.clear()
+        st.clears.clear()
+        st.blits.clear()
+        st.tex2d_uploads.clear()
+    })
+}
+
+/// Returns a copy of the draws recorded on `s` since `mock_gl_record`.
+pub fn mock_gl_draws(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) -> Vec<MockDrawRecord> {
+    std.sync.Shared.with_mutex<MockGlState, Vec<MockDrawRecord>>(s, |mut st: MockGlState| -> Vec<MockDrawRecord> {
+        let out: Vec<MockDrawRecord> = Vec.with_capacity<MockDrawRecord>(st.draws.len())
+        let i: u64 = 0u64
+        while i < st.draws.len() {
+            out.push(st.draws[i])
+            i += 1u64
+        }
+        out
+    })
+}
+
+/// Returns the tracked OpenGL state `s` holds now. Comparing it before and after a call shows
+/// whether that call left any state behind.
+pub fn mock_gl_state(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) -> SavedGlState {
+    std.sync.Shared.with_mutex<MockGlState, SavedGlState>(s, |mut st: MockGlState| -> SavedGlState {
+        current_state(st)
+    })
+}
+
+/// Returns the current value of uniform `name` in `prog`, integers widened to `f32`. Empty when it
+/// was never set while recording.
+pub fn mock_gl_uniform(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>, prog: u32, name: str) -> Vec<f32> {
+    std.sync.Shared.with_mutex<MockGlState, Vec<f32>>(s, |mut st: MockGlState| -> Vec<f32> {
+        let i: u64 = 0u64
+        while i < st.uniform_values.len() {
+            if st.uniform_values[i].prog == prog && st.uniform_values[i].name == name {
+                return st.uniform_values[i].vals.clone()
+            }
+            i += 1u64
+        }
+        Vec.new<f32>()
+    })
+}
+
+/// Returns the binding point given to uniform block `name` in `prog` while recording, or `-1`.
+pub fn mock_gl_ubo_binding(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>, prog: u32, name: str) -> i32 {
+    std.sync.Shared.with_mutex<MockGlState, i32>(s, |mut st: MockGlState| -> i32 {
+        lookup_name_slot(st.ubo_block_bindings, prog, name)
+    })
+}
+
+/// Returns every uniform or block name looked up while recording that the program's source never
+/// mentions. A real driver answers `-1` for those and the value is silently dropped.
+pub fn mock_gl_undeclared_names(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>) -> Vec<str> {
+    std.sync.Shared.with_mutex<MockGlState, Vec<str>>(s, |mut st: MockGlState| -> Vec<str> {
+        st.undeclared_names.clone()
+    })
+}
+
+/// Returns how many times `tag` appears in the `call_log` of `s`.
+pub fn mock_gl_count_calls(s: view std.sync.Shared<std.sync.Mutex<MockGlState>>, tag: GlCallTag) -> u64 {
+    std.sync.Shared.with_mutex<MockGlState, u64>(s, |mut st: MockGlState| -> u64 {
+        let n: u64 = 0u64
+        let i: u64 = 0u64
+        while i < st.call_log.len() {
+            if st.call_log[i] == tag {
+                n += 1u64
+            }
+            i += 1u64
+        }
+        n
     })
 }
 
@@ -1054,6 +1335,7 @@ priv fn record_name_query(
         if !st.is_ready || prog == 0u32 || !st.live_programs.contains(prog) || !ok {
             return -1i32
         }
+        note_name(mut st, prog, ident)
         let res: i32 = if is_ubo {
             lookup_name_slot(st.ubo_indices, prog, ident)
         } else {
@@ -1066,6 +1348,116 @@ priv fn record_name_query(
             is_ubo: is_ubo,
         })
         res
+    })
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8
+}
+
+priv fn source_mentions(text: [u8], name: [u8]) -> bool {
+    // An element such as `uFaceUv[3]` belongs to the array declared as `uFaceUv`.
+    let n: u64 = 0u64
+    while n < name.len() && name[n] != 91u8 {
+        n += 1u64
+    }
+    let ident: [u8] = name[0u64..n]
+    let i: u64 = 0u64
+    while i + n <= text.len() {
+        if (i == 0u64 || !is_ident_byte(text[i - 1u64])) && (i + n == text.len() || !is_ident_byte(text[i + n])) {
+            let k: u64 = 0u64
+            while k < n && text[i + k] == ident[k] {
+                k += 1u64
+            }
+            if k == n {
+                return true
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+// Links `name` the way a driver would: a name its source mentions gets a stable location unless the
+// test configured one, any other name is reported by `mock_gl_undeclared_names`.
+priv fn note_name(mut st: MockGlState, prog: u32, name: str) {
+    let i: u64 = 0u64
+    while i < st.program_sources.len() {
+        if st.program_sources[i].prog == prog {
+            if source_mentions(st.program_sources[i].text, name) {
+                if lookup_name_slot(st.uniform_locs, prog, name) < 0i32 {
+                    let loc: i32 = 1000i32 + st.uniform_locs.len().to_i32()
+                    upsert_name_slot(mut st.uniform_locs, prog, name, loc)
+                }
+            } else {
+                st.undeclared_names.push(name.clone())
+            }
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn note_program_source(mut st: MockGlState, prog: u32, vsh: [u8], fsh: [u8]) {
+    if !st.recording || prog == 0u32 {
+        return
+    }
+    let vsh_text: str = std.text.from_utf8_lossy(vsh)
+    let fsh_text: str = std.text.from_utf8_lossy(fsh)
+    st.program_sources.push(MockProgramSource { prog: prog, text: "${vsh_text}\n${fsh_text}" })
+}
+
+priv fn set_uniform_value(mut st: MockGlState, prog: u32, name: str, vals: Vec<f32>) {
+    let i: u64 = 0u64
+    while i < st.uniform_values.len() {
+        if st.uniform_values[i].prog == prog && st.uniform_values[i].name == name {
+            st.uniform_values[i].vals = vals.clone()
+            return
+        }
+        i += 1u64
+    }
+    st.uniform_values.push(MockUniformValue { prog: prog, name: name.clone(), vals: vals.clone() })
+}
+
+priv fn set_uniform_value_at(mut st: MockGlState, loc: i32, vals: Vec<f32>) {
+    if !st.recording {
+        return
+    }
+    let i: u64 = 0u64
+    while i < st.uniform_locs.len() {
+        if st.uniform_locs[i].prog == st.bound_program && st.uniform_locs[i].slot == loc {
+            let name: str = st.uniform_locs[i].name.clone()
+            set_uniform_value(mut st, st.bound_program, name, vals)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn record_named_uniform(
+    s: view std.sync.Shared<std.sync.Mutex<MockGlState>>,
+    tag: GlCallTag,
+    prog: u32,
+    name: [u8],
+    vals: [f32],
+) {
+    std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
+        st.call_log.push(tag)
+        if !st.recording {
+            return
+        }
+        let (ok, ident): (bool, str) = extract_ident_str(name)
+        if !ok {
+            return
+        }
+        note_name(mut st, prog, ident)
+        let copy: Vec<f32> = Vec.with_capacity<f32>(vals.len())
+        let i: u64 = 0u64
+        while i < vals.len() {
+            copy.push(vals[i])
+            i += 1u64
+        }
+        set_uniform_value(mut st, prog, ident, copy)
     })
 }
 
@@ -1105,6 +1497,15 @@ priv fn record_uniform_iv(
             ints: copy.clone(),
             floats: Vec.new<f32>(),
         })
+        if st.recording {
+            let widened: Vec<f32> = Vec.with_capacity<f32>(copy.len())
+            let i: u64 = 0u64
+            while i < copy.len() {
+                widened.push(copy[i].to_f32())
+                i += 1u64
+            }
+            set_uniform_value_at(mut st, loc, widened)
+        }
     })
 }
 
@@ -1144,16 +1545,131 @@ priv fn record_uniform_fv(
             ints: Vec.new<i32>(),
             floats: copy.clone(),
         })
+        set_uniform_value_at(mut st, loc, copy)
     })
+}
+
+priv fn raise_scheduled_error(mut st: MockGlState, tag: GlCallTag) {
+    if st.raise_after is .Some(rule) {
+        if rule.0 == tag {
+            st.pending_errors.push(rule.1)
+            st.raise_after = .None
+        }
+    }
+}
+
+priv fn record_draw(mut st: MockGlState, tag: GlCallTag, vao: u32, count: u32) {
+    if !st.recording {
+        return
+    }
+    st.draws.push(MockDrawRecord {
+        call: st.call_log.len() - 1u64,
+        tag: tag,
+        program: st.bound_program,
+        vao: vao,
+        count: count,
+        index_count: 0u32,
+        first_pos: [0.0f32; 3],
+        fbo: st.bound_fbo,
+        viewport: [st.viewport_x, st.viewport_y, st.viewport_w, st.viewport_h],
+        tex2d: st.bound_tex2d,
+        ubos: st.bound_ubos,
+        blend: st.blend_enabled,
+        blend_rgb: [st.blend_src_rgb, st.blend_dst_rgb],
+        depth_test: st.depth_test_enabled,
+        depth_write: st.depth_write_mask,
+    })
+}
+
+priv fn payload_f32(data: [u8], off: u64) -> f32 {
+    if off + 4u64 > data.len() {
+        return 0.0f32
+    }
+    let bits: u32 = data[off].to_u32()
+        | (data[off + 1u64].to_u32() << 8u32)
+        | (data[off + 2u64].to_u32() << 16u32)
+        | (data[off + 3u64].to_u32() << 24u32)
+    std.f32.from_bits(bits)
+}
+
+// `gl_dispatch.c` brackets these draws in its own `save_state` / `restore_state` and overrides
+// program, blend, depth, uniform buffer slots 6 and 7, and texture units 0..2 in between. Zero
+// uniform buffers are skipped; zero textures unbind.
+priv fn record_instanced_draw(
+    mut st: MockGlState,
+    tag: GlCallTag,
+    program: u32,
+    vao: u32,
+    count: u32,
+    data: [u8],
+    ubo_buf: u32,
+    bone_ubo_buf: u32,
+    textures: [u32],
+    blend_rgb: Option<[u32; 2]>,
+    depth_write: bool,
+) {
+    if !st.recording {
+        return
+    }
+    record_draw(mut st, tag, vao, count)
+    let i: u64 = st.draws.len() - 1u64
+    let rec: MockDrawRecord = st.draws[i]
+    rec.program = program
+    rec.first_pos = [payload_f32(data, 0u64), payload_f32(data, 4u64), payload_f32(data, 8u64)]
+    if ubo_buf != 0u32 {
+        rec.ubos[7u64] = ubo_buf
+    }
+    if bone_ubo_buf != 0u32 {
+        rec.ubos[6u64] = bone_ubo_buf
+    }
+    let u: u64 = 0u64
+    while u < textures.len() {
+        rec.tex2d[u] = textures[u]
+        u += 1u64
+    }
+    rec.blend = blend_rgb.is_some()
+    if blend_rgb is .Some(factors) {
+        rec.blend_rgb = factors
+    }
+    rec.depth_test = true
+    rec.depth_write = depth_write
+    st.draws[i] = rec
+}
+
+priv fn current_state(st: MockGlState) -> SavedGlState {
+    SavedGlState {
+        blend_enabled: st.blend_enabled,
+        blend_src_rgb: st.blend_src_rgb,
+        blend_dst_rgb: st.blend_dst_rgb,
+        blend_src_alpha: st.blend_src_alpha,
+        blend_dst_alpha: st.blend_dst_alpha,
+        depth_test_enabled: st.depth_test_enabled,
+        depth_write_mask: st.depth_write_mask,
+        cull_face_enabled: st.cull_face_enabled,
+        color_mask: st.color_mask,
+        active_texture_unit: st.active_texture_unit,
+        bound_fbo: st.bound_fbo,
+        bound_program: st.bound_program,
+        viewport_x: st.viewport_x,
+        viewport_y: st.viewport_y,
+        viewport_w: st.viewport_w,
+        viewport_h: st.viewport_h,
+        bound_tex2d: st.bound_tex2d,
+        bound_ubos: st.bound_ubos,
+        bound_tex2d_arrays: st.bound_tex2d_arrays,
+        bound_samplers: st.bound_samplers,
+    }
 }
 
 priv fn alloc_handle_u32(mut st: MockGlState) -> u32 {
     if !st.is_ready {
         return 0u32
     }
-    if st.fail_next_alloc {
-        st.fail_next_alloc = false
-        return 0u32
+    if st.fail_alloc_in > 0u64 {
+        st.fail_alloc_in -= 1u64
+        if st.fail_alloc_in == 0u64 {
+            return 0u32
+        }
     }
     if st.next_handle == 0u32 {
         return 0u32
@@ -1161,6 +1677,30 @@ priv fn alloc_handle_u32(mut st: MockGlState) -> u32 {
     let id: u32 = st.next_handle
     st.next_handle = if id == std.u32.MAX { 0u32 } else { id + 1u32 }
     id
+}
+
+priv fn record_clear(mut st: MockGlState, tag: GlCallTag, value: [f32; 4]) {
+    if st.recording {
+        st.clears.push(MockClearRecord {
+            call: st.call_log.len() - 1u64,
+            tag: tag,
+            fbo: st.bound_fbo,
+            value: value,
+        })
+    }
+}
+
+priv fn record_blit(mut st: MockGlState, tag: GlCallTag, src_fbo: u32, dst_fbo: u32, dst_w: i32, dst_h: i32) {
+    if st.recording {
+        st.blits.push(MockBlitRecord {
+            call: st.call_log.len() - 1u64,
+            tag: tag,
+            src_fbo: src_fbo,
+            dst_fbo: dst_fbo,
+            dst_w: dst_w,
+            dst_h: dst_h,
+        })
+    }
 }
 
 priv fn apply_blend(
@@ -1357,9 +1897,13 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
     fn get_error() -> u32 {
         std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
             st.call_log.push(GlCallTag.GetError)
-            let err: u32 = st.injected_error
-            st.injected_error = GL_NO_ERROR
-            err
+            if st.sticky_error != GL_NO_ERROR {
+                return st.sticky_error
+            }
+            if st.pending_errors.len() == 0u64 {
+                return GL_NO_ERROR
+            }
+            try { st.pending_errors.remove(0u64)? } catch { std.NotFound { .. } => GL_NO_ERROR }
         })
     }
 
@@ -1384,34 +1928,17 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             if !st.is_ready {
                 return
             }
-            let snap: SavedGlState = SavedGlState {
-                blend_enabled: st.blend_enabled,
-                blend_src_rgb: st.blend_src_rgb,
-                blend_dst_rgb: st.blend_dst_rgb,
-                blend_src_alpha: st.blend_src_alpha,
-                blend_dst_alpha: st.blend_dst_alpha,
-                depth_test_enabled: st.depth_test_enabled,
-                depth_write_mask: st.depth_write_mask,
-                cull_face_enabled: st.cull_face_enabled,
-                color_mask: st.color_mask,
-                active_texture_unit: st.active_texture_unit,
-                bound_fbo: st.bound_fbo,
-                bound_program: st.bound_program,
-                viewport_x: st.viewport_x,
-                viewport_y: st.viewport_y,
-                viewport_w: st.viewport_w,
-                viewport_h: st.viewport_h,
-            }
-            st.state_stack.push(snap)
-            st.tex2d_array_stack.push(st.bound_tex2d_arrays)
-            st.sampler_stack.push(st.bound_samplers)
+            st.state_stack.push(current_state(st))
             st.state_depth = st.state_stack.len().to_u32()
             if st.state_depth > st.max_state_depth {
                 st.max_state_depth = st.state_depth
             }
-            // Match `msys_gl_save_state`: disable `GL_BLEND` and `GL_CULL_FACE` on baseline entry.
+            // Match the baseline `gl_dispatch.c` applies to state the caller leaves untouched.
             st.blend_enabled = false
             st.cull_face_enabled = false
+            st.depth_test_enabled = false
+            st.depth_write_mask = false
+            st.color_mask = [true; 4]
         })
     }
 
@@ -1450,18 +1977,10 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.viewport_y = popped.viewport_y
             st.viewport_w = popped.viewport_w
             st.viewport_h = popped.viewport_h
-            let popped_tex2d_arrays: [u32; 16] = try {
-                st.tex2d_array_stack.pop()?
-            } catch {
-                std.NotFound { .. } => [0u32; 16]
-            }
-            st.bound_tex2d_arrays = popped_tex2d_arrays
-            let popped_samplers: [u32; 16] = try {
-                st.sampler_stack.pop()?
-            } catch {
-                std.NotFound { .. } => [0u32; 16]
-            }
-            st.bound_samplers = popped_samplers
+            st.bound_tex2d = popped.bound_tex2d
+            st.bound_ubos = popped.bound_ubos
+            st.bound_tex2d_arrays = popped.bound_tex2d_arrays
+            st.bound_samplers = popped.bound_samplers
         })
     }
 
@@ -1574,30 +2093,33 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
-    fn clear_color(_r: f32, _g: f32, _b: f32, _a: f32) {
+    fn clear_color(r: f32, g: f32, b: f32, a: f32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.ClearColor)
+            record_clear(mut st, GlCallTag.ClearColor, [r, g, b, a])
         })
     }
 
-    fn clear_depth(_depth: f32) {
+    fn clear_depth(depth: f32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.ClearDepth)
+            record_clear(mut st, GlCallTag.ClearDepth, [depth, 0.0f32, 0.0f32, 0.0f32])
         })
     }
 
     // --- Shaders ---
 
-    fn compile_program(_vsh: [u8], _fsh: [u8], mut err_out: [u8]) -> u32 {
+    fn compile_program(vsh: [u8], fsh: [u8], mut err_out: [u8]) -> u32 {
         let (id, was_injected): (u32, bool) = std.sync.Shared.with_mutex<MockGlState, (u32, bool)>(
             s,
             |mut st: MockGlState| -> (u32, bool) {
                 st.call_log.push(GlCallTag.CompileProgram)
-                let injected: bool = st.is_ready && st.fail_next_alloc
+                let injected: bool = st.is_ready && st.fail_alloc_in == 1u64
                 let h: u32 = alloc_handle_u32(mut st)
                 if h != 0u32 {
                     let _: bool = st.live_programs.insert(h)
                 }
+                note_program_source(mut st, h, vsh, fsh)
                 (h, injected)
             },
         )
@@ -1626,7 +2148,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 if !lens_ok {
                     return (0u32, false)
                 }
-                let injected: bool = st.is_ready && st.fail_next_alloc
+                let injected: bool = st.is_ready && st.fail_alloc_in == 1u64
                 let h: u32 = alloc_handle_u32(mut st)
                 if h != 0u32 {
                     let _: bool = st.live_programs.insert(h)
@@ -1638,6 +2160,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                         has_geom: gsh_len > 0u64,
                     })
                 }
+                note_program_source(mut st, h, vsh, fsh)
                 (h, injected)
             },
         )
@@ -1703,40 +2226,38 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
-    fn bind_ubo_block(_prog: u32, _name: [u8], _binding: u32) {
+    fn bind_ubo_block(prog: u32, name: [u8], binding: u32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.BindUboBlock)
+            if !st.recording {
+                return
+            }
+            let (ok, ident): (bool, str) = extract_ident_str(name)
+            if ok {
+                note_name(mut st, prog, ident)
+                upsert_name_slot(mut st.ubo_block_bindings, prog, ident, binding.to_i32())
+            }
         })
     }
 
-    fn uniform_1i(_prog: u32, _name: [u8], _val: i32) {
-        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-            st.call_log.push(GlCallTag.Uniform1i)
-        })
+    fn uniform_1i(prog: u32, name: [u8], val: i32) {
+        record_named_uniform(s, GlCallTag.Uniform1i, prog, name, [val.to_f32()])
     }
 
-    fn uniform_1f(_prog: u32, _name: [u8], _val: f32) {
-        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-            st.call_log.push(GlCallTag.Uniform1f)
-        })
+    fn uniform_1f(prog: u32, name: [u8], val: f32) {
+        record_named_uniform(s, GlCallTag.Uniform1f, prog, name, [val])
     }
 
-    fn uniform_2f(_prog: u32, _name: [u8], _x: f32, _y: f32) {
-        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-            st.call_log.push(GlCallTag.Uniform2f)
-        })
+    fn uniform_2f(prog: u32, name: [u8], x: f32, y: f32) {
+        record_named_uniform(s, GlCallTag.Uniform2f, prog, name, [x, y])
     }
 
-    fn uniform_4f(_prog: u32, _name: [u8], _x: f32, _y: f32, _z: f32, _w: f32) {
-        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-            st.call_log.push(GlCallTag.Uniform4f)
-        })
+    fn uniform_4f(prog: u32, name: [u8], x: f32, y: f32, z: f32, w: f32) {
+        record_named_uniform(s, GlCallTag.Uniform4f, prog, name, [x, y, z, w])
     }
 
-    fn uniform_mat4(_prog: u32, _name: [u8], _transpose: bool, _vals: [f32]) {
-        std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
-            st.call_log.push(GlCallTag.UniformMat4)
-        })
+    fn uniform_mat4(prog: u32, name: [u8], _transpose: bool, vals: [f32]) {
+        record_named_uniform(s, GlCallTag.UniformMat4, prog, name, vals)
     }
 
     fn query_uniform_loc(prog: u32, name: [u8]) -> i32 {
@@ -1777,7 +2298,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
 
     // --- Textures ---
 
-    fn create_tex2d(w: i32, h: i32, _internal_fmt: u32, _fmt: u32, _ty: u32, _filter: i32, _wrap: i32) -> u32 {
+    fn create_tex2d(w: i32, h: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 {
         std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
             st.call_log.push(GlCallTag.CreateTex2d)
             if w <= 0i32 || h <= 0i32 {
@@ -1786,7 +2307,19 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             let id: u32 = alloc_handle_u32(mut st)
             if id != 0u32 {
                 let _: bool = st.live_textures.insert(id)
+                st.tex2d_allocs.push(MockTex2dRecord {
+                    tex: id,
+                    w: w,
+                    h: h,
+                    internal_fmt: internal_fmt,
+                    fmt: fmt,
+                    ty: ty,
+                    filter: filter,
+                    wrap: wrap,
+                    layers: 0i32,
+                })
             }
+            raise_scheduled_error(mut st, GlCallTag.CreateTex2d)
             id
         })
     }
@@ -1826,9 +2359,21 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
-    fn upload_tex2d(_tex: u32, _w: i32, _h: i32, _fmt: u32, _ty: u32, _pixels: [u8]) {
+    fn upload_tex2d(tex: u32, w: i32, h: i32, _fmt: u32, _ty: u32, pixels: [u8]) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.UploadTex2d)
+            if st.recording {
+                let n: u64 = pixels.len()
+                st.tex2d_uploads.push(MockTex2dUploadRecord {
+                    tex: tex,
+                    w: w,
+                    h: h,
+                    byte_len: n,
+                    first_byte: if n > 0u64 { pixels[0u64] } else { 0u8 },
+                    last_byte: if n > 0u64 { pixels[n - 1u64] } else { 0u8 },
+                })
+            }
+            raise_scheduled_error(mut st, GlCallTag.UploadTex2d)
         })
     }
 
@@ -1842,11 +2387,11 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         w: i32,
         h: i32,
         layers: i32,
-        _internal_fmt: u32,
-        _fmt: u32,
-        _ty: u32,
-        _filter: i32,
-        _wrap: i32,
+        internal_fmt: u32,
+        fmt: u32,
+        ty: u32,
+        filter: i32,
+        wrap: i32,
     ) -> u32 {
         std.sync.Shared.with_mutex<MockGlState, u32>(s, |mut st: MockGlState| -> u32 {
             st.call_log.push(GlCallTag.CreateTex2dArray)
@@ -1856,6 +2401,17 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             let id: u32 = alloc_handle_u32(mut st)
             if id != 0u32 {
                 let _: bool = st.live_textures.insert(id)
+                st.tex2d_allocs.push(MockTex2dRecord {
+                    tex: id,
+                    w: w,
+                    h: h,
+                    internal_fmt: internal_fmt,
+                    fmt: fmt,
+                    ty: ty,
+                    filter: filter,
+                    wrap: wrap,
+                    layers: layers,
+                })
             }
             id
         })
@@ -1922,9 +2478,12 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
-    fn bind_tex2d(_unit: u32, _tex: u32) {
+    fn bind_tex2d(unit: u32, tex: u32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.BindTex2d)
+            if st.is_ready && unit.to_u64() < MOCK_TRACKED_TEX_UNITS {
+                st.bound_tex2d[unit.to_u64()] = tex
+            }
         })
     }
 
@@ -1955,6 +2514,9 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 while u < MOCK_TRACKED_TEX_UNITS {
                     if st.bound_tex2d_arrays[u] == tex {
                         st.bound_tex2d_arrays[u] = 0u32
+                    }
+                    if st.bound_tex2d[u] == tex {
+                        st.bound_tex2d[u] = 0u32
                     }
                     u += 1u64
                 }
@@ -2163,15 +2725,17 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
-    fn blit_depth(_src_fbo: u32, _dst_fbo: u32, _w: i32, _h: i32) {
+    fn blit_depth(src_fbo: u32, dst_fbo: u32, w: i32, h: i32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.BlitDepth)
+            record_blit(mut st, GlCallTag.BlitDepth, src_fbo, dst_fbo, w, h)
         })
     }
 
-    fn blit_color(_src_fbo: u32, _dst_fbo: u32, _sw: i32, _sh: i32, _dw: i32, _dh: i32, _linear: i32) {
+    fn blit_color(src_fbo: u32, dst_fbo: u32, _sw: i32, _sh: i32, dw: i32, dh: i32, _linear: i32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.BlitColor)
+            record_blit(mut st, GlCallTag.BlitColor, src_fbo, dst_fbo, dw, dh)
         })
     }
 
@@ -2188,6 +2752,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 let _: bool = st.live_buffers.insert(id)
                 mock_buf_alloc_store(mut st, id, size, false)
             }
+            raise_scheduled_error(mut st, GlCallTag.CreateBuffer)
             id
         })
     }
@@ -2199,9 +2764,12 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         })
     }
 
-    fn bind_ubo_base(_binding: u32, _buf: u32, _off: u64, _size: u64) {
+    fn bind_ubo_base(binding: u32, buf: u32, _off: u64, _size: u64) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.BindUboBase)
+            if st.is_ready && binding < 16u32 {
+                st.bound_ubos[binding.to_u64()] = buf
+            }
         })
     }
 
@@ -2258,6 +2826,13 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 let _: bool = remove_u32(mut st.indirect_buffers, buf)
                 let _: bool = remove_u32(mut st.mapped_buffers, buf)
                 mock_buf_remove(mut st.buffer_stores, buf)
+                let slot: u64 = 0u64
+                while slot < 16u64 {
+                    if st.bound_ubos[slot] == buf {
+                        st.bound_ubos[slot] = 0u32
+                    }
+                    slot += 1u64
+                }
                 if st.pending_pbo == buf {
                     st.pending_pbo = 0u32
                     st.pending_pbo_bytes = 0u64
@@ -2527,16 +3102,17 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
 
     // --- Draws ---
 
-    fn draw_fullscreen(_vao: u32) {
+    fn draw_fullscreen(vao: u32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.DrawFullscreen)
             if st.is_ready {
                 st.draw_count += 1u64
+                record_draw(mut st, GlCallTag.DrawFullscreen, vao, 1u32)
             }
         })
     }
 
-    fn draw_fullscreen_blended(_vao: u32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {
+    fn draw_fullscreen_blended(vao: u32, src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.DrawFullscreenBlended)
             if !st.is_ready {
@@ -2544,6 +3120,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             }
             apply_blend(mut st, 1i32, src_rgb, dst_rgb, src_alpha, dst_alpha)
             st.draw_count += 1u64
+            record_draw(mut st, GlCallTag.DrawFullscreenBlended, vao, 1u32)
         })
     }
 
@@ -2552,41 +3129,46 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.DrawUiInstanced)
             if st.is_ready && valid {
+                apply_blend(mut st, 1i32, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)
                 st.draw_count += 1u64
+                record_draw(mut st, GlCallTag.DrawUiInstanced, vao, count.to_u32())
             }
         })
     }
 
     fn draw_beams_instanced(
-        _prog: u32,
+        prog: u32,
         vao: u32,
         inst_vbo: u32,
         data: [u8],
         count: u32,
-        _ubo_buf: u32,
-        _additive: u32,
+        ubo_buf: u32,
+        additive: u32,
     ) {
         let valid: bool = vao != 0u32 && inst_vbo != 0u32 && count > 0u32 && data.len() >= count.to_u64() * 48u64
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.DrawBeamsInstanced)
             if st.is_ready && valid {
                 st.draw_count += 1u64
+                let no_tex: [u32; 0] = []
+                let dst: u32 = if additive != 0u32 { GL_ONE } else { GL_ONE_MINUS_SRC_ALPHA }
+                record_instanced_draw(mut st, GlCallTag.DrawBeamsInstanced, prog, vao, count, data, ubo_buf, 0u32, no_tex, .Some([GL_SRC_ALPHA, dst]), false)
             }
         })
     }
 
     fn draw_meshes_instanced(
-        _prog: u32,
+        prog: u32,
         vao: u32,
         idx_count: u32,
         inst_vbo: u32,
         inst_data: [u8],
         inst_count: u32,
-        _ubo_buf: u32,
-        _bone_ubo_buf: u32,
-        _atlas_tex: u32,
-        _mat_lut_tex: u32,
-        _lightmap_tex: u32,
+        ubo_buf: u32,
+        bone_ubo_buf: u32,
+        atlas_tex: u32,
+        mat_lut_tex: u32,
+        lightmap_tex: u32,
     ) {
         let valid: bool = vao != 0u32
             && inst_vbo != 0u32
@@ -2597,18 +3179,23 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.call_log.push(GlCallTag.DrawMeshesInstanced)
             if st.is_ready && valid {
                 st.draw_count += 1u64
+                let tex: [u32; 3] = [atlas_tex, mat_lut_tex, lightmap_tex]
+                record_instanced_draw(mut st, GlCallTag.DrawMeshesInstanced, prog, vao, inst_count, inst_data, ubo_buf, bone_ubo_buf, tex, .None, true)
+                if st.recording {
+                    st.draws[st.draws.len() - 1u64].index_count = idx_count
+                }
             }
         })
     }
 
     fn draw_particles_instanced(
-        _prog: u32,
+        prog: u32,
         vao: u32,
         inst_vbo: u32,
         data: [u8],
         count: u32,
-        _ubo_buf: u32,
-        _atlas_tex: u32,
+        ubo_buf: u32,
+        atlas_tex: u32,
         blend_mode: u32,
     ) {
         let valid: bool = vao != 0u32
@@ -2620,25 +3207,39 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.call_log.push(GlCallTag.DrawParticlesInstanced)
             if st.is_ready && valid {
                 st.draw_count += 1u64
+                let tex: [u32; 1] = [atlas_tex]
+                let factors: Option<[u32; 2]> = match blend_mode {
+                    0u32 => .None,
+                    1u32 => .Some([GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA]),
+                    _ => .Some([GL_ONE, GL_ONE]),
+                }
+                record_instanced_draw(mut st, GlCallTag.DrawParticlesInstanced, prog, vao, count, data, ubo_buf, 0u32, tex, factors, blend_mode == 0u32)
             }
         })
     }
 
     fn draw_chunk_quads(
-        _prog: u32,
+        prog: u32,
         vao: u32,
         quad_count: u32,
-        _ubo_buf: u32,
-        _atlas_tex: u32,
-        _origin_x: f32,
-        _origin_y: f32,
-        _origin_z: f32,
+        ubo_buf: u32,
+        atlas_tex: u32,
+        origin_x: f32,
+        origin_y: f32,
+        origin_z: f32,
         pass: u32,
     ) {
         std.sync.Shared.with_mutex<MockGlState, ()>(s, |mut st: MockGlState| {
             st.call_log.push(GlCallTag.DrawChunkQuads)
             if st.is_ready && vao != 0u32 && quad_count > 0u32 && pass <= 2u32 {
                 st.draw_count += 1u64
+                let no_data: [u8; 0] = []
+                let tex: [u32; 1] = [atlas_tex]
+                let factors: Option<[u32; 2]> = if pass == 2u32 { .Some([GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA]) } else { .None }
+                record_instanced_draw(mut st, GlCallTag.DrawChunkQuads, prog, vao, quad_count, no_data, ubo_buf, 0u32, tex, factors, pass != 2u32)
+                if st.recording {
+                    st.draws[st.draws.len() - 1u64].first_pos = [origin_x, origin_y, origin_z]
+                }
             }
         })
     }
@@ -2665,6 +3266,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.draw_count += 1u64
             st.indirect_draw_count += 1u64
             st.indirect_draw_commands += draw_count.to_u64()
+            record_draw(mut st, GlCallTag.MultiDrawArraysIndirect, vao, draw_count.to_u32())
             draw_count
         })
     }
@@ -2718,6 +3320,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             st.draw_count += 1u64
             st.indirect_draw_count += 1u64
             st.indirect_draw_commands += draw_count.to_u64()
+            record_draw(mut st, GlCallTag.MultiDrawElementsIndirect, vao, draw_count.to_u32())
             st.last_indirect_element_draw = .Some(MockMultiDrawElementsIndirectRecord {
                 vao: vao,
                 ebo: ebo,
@@ -2740,6 +3343,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
                 return 0i32
             }
             st.draw_count += 1u64
+            record_draw(mut st, GlCallTag.MultiDrawArraysFallback, vao, draw_count.to_u32())
             draw_count
         })
     }
@@ -2769,6 +3373,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             }
             st.last_base_vertex_index_type = GL_UNSIGNED_INT
             st.draw_count += 1u64
+            record_draw(mut st, GlCallTag.MultiDrawElementsBaseVertex, vao, draw_count.to_u32())
             draw_count
         })
     }
@@ -2802,6 +3407,7 @@ pub layer MockGlDispatch(s: std.sync.Shared<std.sync.Mutex<MockGlState>>): GlDis
             }
             st.last_base_vertex_index_type = index_type
             st.draw_count += 1u64
+            record_draw(mut st, GlCallTag.MultiDrawElementsBaseVertexTyped, vao, draw_count.to_u32())
             draw_count
         })
     }

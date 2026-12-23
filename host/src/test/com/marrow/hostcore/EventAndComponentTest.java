@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.ComponentInternBridge.DecodedDelta;
 import com.marrow.hostcore.ComponentInternBridge.DeltaSink;
@@ -27,11 +28,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
@@ -51,6 +52,7 @@ public final class EventAndComponentTest {
     }
 
     public static void main(String[] args) {
+        HostSuite.expectHostErrors("synthetic native shutdown failure");
         testWorldEventGateTripleFireAndDefId();
         testWorldEventGateDefIdUpgradeAndDedup();
         testWorldEventGateNonPlacementNoUpgrade();
@@ -71,6 +73,7 @@ public final class EventAndComponentTest {
         testMcd1DeltaParityAndCorruption();
         testEnchantedPickaxeRoundTripAndFailClosed();
         testInternBridgeRefcountLruAndBounds();
+        testInternBridgeMatchesAReferenceCountedLruModel();
         testInternBridgeBijectivityAndDeltaSinkRollback();
         testWorldEventGateServerEventParityAndMasking();
         testInternBridgeLookupZeroMutationAndEdgeBounds();
@@ -2269,6 +2272,17 @@ public final class EventAndComponentTest {
                 Collections.singletonList(ComponentEntry.present("bad\uD800key", new byte[0]))) == null,
                 "lone surrogate rejected");
 
+        byte[] longestKey = new byte[ComponentInternBridge.MAX_KEY_BYTES];
+        Arrays.fill(longestKey, (byte) 'k');
+        String longest = new String(longestKey, StandardCharsets.UTF_8);
+        byte[] withLongestKey = ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.removed(longest)));
+        check(ComponentInternBridge.isValidCanonicalPatch(withLongestKey, 0, withLongestKey.length),
+                "a key of MAX_KEY_BYTES is allowed");
+        check(ComponentInternBridge.encodePatchChecked(
+                Collections.singletonList(ComponentEntry.removed(longest + "k"))) == null,
+                "a key over MAX_KEY_BYTES is refused");
+
         // Truncated header.
         check(!ComponentInternBridge.isValidCanonicalPatch(new byte[11], 0, 11), "reject len 11");
 
@@ -2323,15 +2337,7 @@ public final class EventAndComponentTest {
         ComponentInternBridge.putI32Le(pbomb, 24, 0x7FFFFFFF);
         check(!ComponentInternBridge.isValidCanonicalPatch(pbomb, 0, pbomb.length), "reject payload_len overflow");
 
-        // Invalid UTF-8 key (0xFF and surrogate 0xED 0xA0 0x80 and overlong 0xC0 0xAF).
-        byte[][] badUtf8Keys = {
-            new byte[] { (byte) 0xFF },
-            new byte[] { (byte) 0xED, (byte) 0xA0, (byte) 0x80 },
-            new byte[] { (byte) 0xC0, (byte) 0xAF },
-            new byte[] { (byte) 0xF4, (byte) 0x90, (byte) 0x80, (byte) 0x80 },
-        };
-        for (int i = 0; i < badUtf8Keys.length; i++) {
-            byte[] bk = badUtf8Keys[i];
+        for (byte[] bk : Utf8Samples.MALFORMED) {
             byte[] buf = new byte[12 + 16 + bk.length];
             ComponentInternBridge.putI32Le(buf, 0, ComponentInternBridge.PATCH_MAGIC);
             ComponentInternBridge.putU16Le(buf, 4, 1);
@@ -2339,7 +2345,7 @@ public final class EventAndComponentTest {
             ComponentInternBridge.putI64Le(buf, 12, ComponentInternBridge.xxh64(bk, 0, bk.length, 0L));
             ComponentInternBridge.putU16Le(buf, 20, bk.length);
             System.arraycopy(bk, 0, buf, 28, bk.length);
-            check(!ComponentInternBridge.isValidCanonicalPatch(buf, 0, buf.length), "reject bad UTF-8 key #" + i);
+            check(!ComponentInternBridge.isValidCanonicalPatch(buf, 0, buf.length), "reject key bytes " + Arrays.toString(bk));
         }
 
         // Unsorted keys rejected.
@@ -2372,6 +2378,18 @@ public final class EventAndComponentTest {
         List<String> lore = Arrays.asList("First line", "", "Third line");
         byte[] loreBytes = ComponentInternBridge.encodeLorePayload(lore);
         check(lore.equals(ComponentInternBridge.decodeLorePayload(loreBytes)), "lore round-trip");
+
+        char[] chars = new char[ComponentInternBridge.MAX_PAYLOAD_BYTES - 8];
+        Arrays.fill(chars, 'x');
+        String fullLine = new String(chars);
+        byte[] fullLore = ComponentInternBridge.encodeLorePayload(Collections.singletonList(fullLine));
+        check(fullLore != null && Collections.singletonList(fullLine).equals(
+                ComponentInternBridge.decodeLorePayload(fullLore)), "lore may fill the payload limit exactly");
+        check(ComponentInternBridge.encodeLorePayload(Collections.singletonList(fullLine + "x")) == null,
+                "lore one byte over the payload limit is refused");
+        check(ComponentInternBridge.encodeEnchantmentsPayload(
+                Collections.singletonList(EnchantmentEntry.named("bad\uD800id", 1))) == null,
+                "enchantment id with a lone surrogate is refused");
 
         // Enchantment ordering: numeric before named, sorted by id then level.
         List<EnchantmentEntry> eFwd = Arrays.asList(
@@ -2734,6 +2752,88 @@ public final class EventAndComponentTest {
         check(byteBridge.contains(bb) && byteBridge.contains(bc), "unreferenced bb preserved on failed insert");
     }
 
+    // Compares 20,000 random operations with a plain model: pinned entries by reference count, and released
+    // entries in the order they were last used.
+    private static void testInternBridgeMatchesAReferenceCountedLruModel() {
+        final int capacity = 6;
+        final int patchCount = 12;
+        ComponentInternBridge bridge = new ComponentInternBridge(capacity, 1L << 20);
+        byte[][] patches = new byte[patchCount][];
+        for (int i = 0; i < patchCount; i++) {
+            patches[i] = makePatch("marrow:model" + i, i);
+        }
+        int[] ids = new int[patchCount];
+        int[] references = new int[patchCount];
+        List<Integer> released = new ArrayList<Integer>();
+        int pinned = 0;
+        Random random = new Random(20260L);
+        for (int step = 0; step < 20_000; step++) {
+            int p = random.nextInt(patchCount);
+            Integer key = Integer.valueOf(p);
+            boolean resident = references[p] > 0 || released.contains(key);
+            String at = "model step " + step + " patch " + p;
+            // Releases outnumber the operations that pin, so the table keeps evicting.
+            switch (random.nextInt(6)) {
+                case 0: {
+                    int id = bridge.internCanonical(patches[p]);
+                    if (!resident && pinned == capacity) {
+                        eq(id, ComponentInternBridge.META_ID_INVALID, at + ": intern refused while all are pinned");
+                        break;
+                    }
+                    if (!resident) {
+                        if (pinned + released.size() == capacity) {
+                            released.remove(0);
+                        }
+                    } else {
+                        eq(id, ids[p], at + ": resident patch keeps its id");
+                        released.remove(key);
+                    }
+                    ids[p] = id;
+                    pinned += references[p]++ == 0 ? 1 : 0;
+                    break;
+                }
+                case 1:
+                    if (!resident) {
+                        break;
+                    }
+                    check(bridge.retain(ids[p]), at + ": retain");
+                    released.remove(key);
+                    pinned += references[p]++ == 0 ? 1 : 0;
+                    break;
+                default:
+                    if (!resident) {
+                        break;
+                    }
+                    eq(bridge.release(ids[p]) ? 1 : 0, references[p] > 0 ? 1 : 0, at + ": release");
+                    if (references[p] > 0 && --references[p] == 0) {
+                        pinned--;
+                        released.add(key);
+                    }
+                    break;
+                case 3:
+                    if (!resident) {
+                        break;
+                    }
+                    check(Arrays.equals(bridge.lookupBytes(ids[p]), patches[p]), at + ": lookup");
+                    if (released.remove(key)) {
+                        released.add(key);
+                    }
+                    break;
+            }
+            for (int i = 0; i < patchCount; i++) {
+                boolean live = references[i] > 0 || released.contains(Integer.valueOf(i));
+                int id = bridge.lookupIdByBytes(patches[i], 0, patches[i].length);
+                if (id != (live ? ids[i] : ComponentInternBridge.META_ID_INVALID)
+                        || (live && bridge.refCount(id) != references[i])) {
+                    check(false, at + ": patch " + i + " id " + id + ", expected references " + references[i]);
+                }
+            }
+            eq(bridge.pinnedCount(), pinned, at + ": pinned entries");
+            eq(bridge.unreferencedCount(), released.size(), at + ": released entries");
+        }
+        check(bridge.evictedCount() > 500L, "the model run evicts often (" + bridge.evictedCount() + ")");
+    }
+
     private static void testInternBridgeBijectivityAndDeltaSinkRollback() {
         final boolean[] accept = { false };
         ComponentInternBridge bridge = new ComponentInternBridge(16, 4096L, new DeltaSink() {
@@ -2751,6 +2851,9 @@ public final class EventAndComponentTest {
         accept[0] = true;
         int idA = bridge.internCanonical(a);
         check(ComponentInternBridge.isJvmMetaId(idA), "accepted deltaSink commits intern");
+
+        check(!bridge.insertWithId(ComponentInternBridge.META_ID_INVALID, b, 0, b.length),
+                "the invalid id never becomes an entry");
 
         // Bijectivity conflict against pinned entry.
         check(!bridge.insertWithId(idA, b, 0, b.length), "conflict on pinned meta_id rejected");
@@ -3533,7 +3636,7 @@ public final class EventAndComponentTest {
                 shutdownCalls.incrementAndGet();
                 entered.countDown();
                 try {
-                    if (!release.await(5L, TimeUnit.SECONDS)) {
+                    if (!release.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS)) {
                         threadAFail.set(new AssertionError(label + ": timed out waiting to release shutdown"));
                     }
                 } catch (InterruptedException e) {
@@ -3559,7 +3662,7 @@ public final class EventAndComponentTest {
         threadA.start();
 
         try {
-            check(entered.await(5L, TimeUnit.SECONDS), label + ": thread A entered native shutdown");
+            check(entered.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), label + ": thread A entered native shutdown");
             check(!jni.isBound(), label + ": bound cleared before native shutdown finishes");
             eq(jni.trackedAllocationCount(), 2, label + ": allocations retained while thread A shuts down");
 
@@ -3583,7 +3686,7 @@ public final class EventAndComponentTest {
                 }
             }, "jni-shutdown-b-" + label);
             threadB.start();
-            threadB.join(5_000L);
+            threadB.join(HostSuite.HANG_SECONDS * 1_000L);
             check(!threadB.isAlive(), label + ": thread B returned without blocking on thread A");
             check(threadBFail.get() == null, label + ": thread B threw " + threadBFail.get());
             eq(shutdownCalls.get(), 1, label + ": native shutdown invoked once");
@@ -3596,7 +3699,7 @@ public final class EventAndComponentTest {
             release.countDown();
         }
 
-        threadA.join(5_000L);
+        threadA.join(HostSuite.HANG_SECONDS * 1_000L);
         check(!threadA.isAlive(), label + ": thread A exited");
         check(threadAFail.get() == null, label + ": thread A threw " + threadAFail.get());
         eq(jni.trackedAllocationCount(), 0, label + ": thread A cleared allocations after native shutdown");
@@ -4345,166 +4448,95 @@ public final class EventAndComponentTest {
             });
         }
 
-        SymbolTable buildSymbols(int mcCode) throws IOException {
+        SymbolTable buildSymbols(int mcCode) {
             String pRes = DfuStubResLoc.class.getName().replace('.', '/');
             String pReg = DfuStubRegistry.class.getName().replace('.', '/');
             String idMojang = isModern26
                     ? McComponentSerializers.MOJANG_IDENTIFIER
                     : McComponentSerializers.MOJANG_RESOURCE_LOCATION;
             String lookupMethod = isModern26 ? "getValue" : "get";
-            List<String[]> rows = new ArrayList<String[]>();
-            rows.add(new String[] { "C\t" + idMojang, pRes, "", String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE, I_TYPE, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_REGISTRY, pReg, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH, I_PATCH, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER, I_BUILDER, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\t" + McComponentSerializers.MOJANG_ITEM_STACK, I_STACK, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "F\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tEMPTY", "EMPTY",
-                    "L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_FIELD | SymbolTable.FLAG_STATIC) });
-            rows.add(new String[] {
+            List<MvEntry> rows = new ArrayList<MvEntry>();
+            rows.add(new MvEntry("C\t" + idMojang, pRes, "", SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE, I_TYPE, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_REGISTRY, pReg, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH, I_PATCH, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER, I_BUILDER, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\t" + McComponentSerializers.MOJANG_ITEM_STACK, I_STACK, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("F\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tEMPTY", "EMPTY",
+                    "L" + I_PATCH + ";", SymbolTable.KIND_FIELD | SymbolTable.FLAG_STATIC));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + "\tcodec\t()L" + I_CODEC + ";",
-                    "codec", "()L" + I_CODEC + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "codec", "()L" + I_CODEC + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_ITEM_STACK + "\tgetComponentsPatch\t()L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";",
-                    "getComponentsPatch", "()L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "getComponentsPatch", "()L" + I_PATCH + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tisEmpty\t()Z",
-                    "isEmpty", "()Z", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "isEmpty", "()Z", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tentrySet\t()Ljava/util/Set;",
-                    "entrySet", "()Ljava/util/Set;", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "entrySet", "()Ljava/util/Set;", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + "\tbuilder\t()L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
                     "builder", "()L" + I_BUILDER + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tset\t(L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";Ljava/lang/Object;)L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
                     "set", "(L" + I_TYPE + ";Ljava/lang/Object;)L" + I_BUILDER + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tremove\t(L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_TYPE + ";)L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + ";",
-                    "remove", "(L" + I_TYPE + ";)L" + I_BUILDER + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "remove", "(L" + I_TYPE + ";)L" + I_BUILDER + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH_BUILDER + "\tbuild\t()L"
                             + McComponentSerializers.MOJANG_DATA_COMPONENT_PATCH + ";",
-                    "build", "()L" + I_PATCH + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "build", "()L" + I_PATCH + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_REGISTRY + "\tgetKey\t(Ljava/lang/Object;)L" + idMojang + ";",
-                    "getKey", "(Ljava/lang/Object;)L" + pRes + ";", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    "getKey", "(Ljava/lang/Object;)L" + pRes + ";", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + McComponentSerializers.MOJANG_REGISTRY + "\t" + lookupMethod + "\t(L" + idMojang
                             + ";)Ljava/lang/Object;",
-                    lookupMethod, "(L" + pRes + ";)Ljava/lang/Object;", String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    lookupMethod, "(L" + pRes + ";)Ljava/lang/Object;", SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\t" + idMojang + "\ttryParse\t(Ljava/lang/String;)L" + idMojang + ";",
                     "tryParse", "(Ljava/lang/String;)L" + pRes + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
+                    SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC));
             String iHolders = isModern26 ? I_HOLDERS_26 : I_HOLDERS_21;
             String iSrv = isModern26 ? I_SRV_26 : I_SRV_21;
             String iConn = isModern26 ? I_CONN_26 : I_CONN_21;
-            rows.add(new String[] { "C\tnet/minecraft/core/HolderLookup$Provider", iHolders, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\tnet/minecraft/client/Minecraft", I_MC, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\tnet/minecraft/server/MinecraftServer", iSrv, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] { "C\tnet/minecraft/client/multiplayer/ClientPacketListener", iConn, "",
-                    String.valueOf(SymbolTable.KIND_CLASS) });
-            rows.add(new String[] {
+            rows.add(new MvEntry("C\tnet/minecraft/core/HolderLookup$Provider", iHolders, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\tnet/minecraft/client/Minecraft", I_MC, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\tnet/minecraft/server/MinecraftServer", iSrv, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry("C\tnet/minecraft/client/multiplayer/ClientPacketListener", iConn, "",
+                    SymbolTable.KIND_CLASS));
+            rows.add(new MvEntry(
                     "M\tnet/minecraft/client/Minecraft\tgetInstance\t()Lnet/minecraft/client/Minecraft;",
                     "getInstance", "()L" + I_MC + ";",
-                    String.valueOf(SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC));
+            rows.add(new MvEntry(
                     "M\tnet/minecraft/client/Minecraft\tgetSingleplayerServer\t()Lnet/minecraft/client/server/IntegratedServer;",
                     "getSingleplayerServer", "()Ljava/lang/Object;",
-                    String.valueOf(SymbolTable.KIND_METHOD) });
-            rows.add(new String[] {
+                    SymbolTable.KIND_METHOD));
+            rows.add(new MvEntry(
                     "M\tnet/minecraft/client/Minecraft\tgetConnection\t()Lnet/minecraft/client/multiplayer/ClientPacketListener;",
                     "getConnection", "()Ljava/lang/Object;",
-                    String.valueOf(SymbolTable.KIND_METHOD) });
-            Collections.sort(rows, new Comparator<String[]>() {
-                @Override
-                public int compare(String[] a, String[] b) {
-                    int c = Long.compareUnsigned(Xxh64.hash(a[0]), Xxh64.hash(b[0]));
-                    return c != 0 ? c : a[0].compareTo(b[0]);
-                }
-            });
-            ByteArrayOutputStream pool = new ByteArrayOutputStream();
-            int n = rows.size();
-            int[] ko = new int[n];
-            int[] kl = new int[n];
-            int[] no = new int[n];
-            int[] nl = new int[n];
-            int[] doff = new int[n];
-            int[] dl = new int[n];
-            int cc = 0;
-            int fc = 0;
-            int mc = 0;
-            for (int i = 0; i < n; i++) {
-                String[] r = rows.get(i);
-                byte[] kb = r[0].getBytes(StandardCharsets.UTF_8);
-                byte[] nb = r[1].getBytes(StandardCharsets.UTF_8);
-                byte[] db = r[2].getBytes(StandardCharsets.UTF_8);
-                ko[i] = pool.size();
-                kl[i] = kb.length;
-                pool.write(kb);
-                no[i] = pool.size();
-                nl[i] = nb.length;
-                pool.write(nb);
-                if (db.length > 0) {
-                    doff[i] = pool.size();
-                    dl[i] = db.length;
-                    pool.write(db);
-                }
-                int kind = Integer.parseInt(r[3]) & SymbolTable.KIND_MASK;
-                if (kind == SymbolTable.KIND_CLASS) {
-                    cc++;
-                } else if (kind == SymbolTable.KIND_FIELD) {
-                    fc++;
-                } else {
-                    mc++;
-                }
-            }
-            byte[] poolBytes = pool.toByteArray();
-            int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-            byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-            byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-            System.arraycopy(magic, 0, out, 0, 8);
-            Xxh64.putLe32(out, 8, mcCode);
-            Xxh64.putLe32(out, 12, cc);
-            Xxh64.putLe32(out, 16, fc);
-            Xxh64.putLe32(out, 20, mc);
-            Xxh64.putLe32(out, 24, poolBytes.length);
-            for (int i = 0; i < n; i++) {
-                String[] r = rows.get(i);
-                long h = Xxh64.hash(r[0]);
-                int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-                Xxh64.putLe32(out, off, (int) h);
-                Xxh64.putLe32(out, off + 4, (int) (h >>> 32));
-                Xxh64.putLe32(out, off + 8, ko[i]);
-                Xxh64.putLe32(out, off + 12, kl[i]);
-                Xxh64.putLe32(out, off + 16, no[i]);
-                Xxh64.putLe32(out, off + 20, nl[i]);
-                Xxh64.putLe32(out, off + 24, doff[i]);
-                Xxh64.putLe32(out, off + 28, dl[i]);
-                Xxh64.putLe32(out, off + 32, Integer.parseInt(r[3]));
-            }
-            System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES,
-                    poolBytes.length);
-            byte[] digest = Blake3.hash(out, 0, bodyLen);
-            System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-            return SymbolTable.parse(out);
+                    SymbolTable.KIND_METHOD));
+            return SymbolTable.parse(SyntheticMvmap.encode(mcCode, rows));
         }
     }
 
@@ -4659,6 +4691,25 @@ public final class EventAndComponentTest {
             check(decDmg != null && h.patchMaps.get(decDmg.hostPatch()).containsKey(tDamage),
                     tag + ": non-enchantment component decodes cleanly");
             check(h.lastParsedOps.get() == h.javaOpsProxy, tag + ": non-enchantment uses plain JavaOps");
+
+            // Minecraft reads marker components as an empty map, and "show_in_tooltip" as a boolean. The plain
+            // stub codec answers with the exact input it was given.
+            String[] markers = {
+                ComponentInternBridge.KEY_UNBREAKABLE, "minecraft:hide_tooltip",
+                "minecraft:hide_additional_tooltip", "minecraft:intangible_projectile",
+                "minecraft:creative_slot_lock", "minecraft:glider", "minecraft:fire_resistant"
+            };
+            for (String marker : markers) {
+                h.registerPlainType(marker);
+                check(Collections.emptyMap().equals(bridge.decodeHostTag(marker, JavaNbtMutf8.ByteTag.of((byte) 1))),
+                        tag + ": " + marker + " is a marker");
+            }
+            Map<String, Object> unbreakable = new HashMap<String, Object>();
+            unbreakable.put("show_in_tooltip", Boolean.FALSE);
+            unbreakable.put("other", Byte.valueOf((byte) 5));
+            check(unbreakable.equals(bridge.decodeHostTag(ComponentInternBridge.KEY_UNBREAKABLE,
+                    new JavaNbtMutf8.CompoundTag().putByte("show_in_tooltip", (byte) 0).putByte("other", (byte) 5))),
+                    tag + ": only show_in_tooltip becomes a boolean");
 
             // 7. Unknown enchantment fails closed via registry lookup.
             byte[] mcpUnknown = ComponentInternBridge.encodePatchChecked(Collections.singletonList(

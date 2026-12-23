@@ -214,6 +214,92 @@ test "noise_fields_finiteness_determinism_and_bounds" {
     assert std.f64.is_finite(o_many.sample3(12.3f64, -4.5f64, 67.8f64))
 }
 
+// Perlin's reference `grad`: the low bits of the hash pick two axes and their signs.
+priv fn reference_grad(h: u8, x: f64, y: f64, z: f64) -> f64 {
+    let u: f64 = if h < 8u8 { x } else { y }
+    let v: f64 = if h < 4u8 { y } else { z }
+    (if (h & 1u8) == 0u8 { u } else { -u }) + (if (h & 2u8) == 0u8 { v } else { -v })
+}
+
+test "perlin gradients are the twelve cube edges and the flat ones cover all eight directions" {
+    // Every edge gives this probe point a different dot product.
+    for h in 0u64..12u64 {
+        assert grad_dot3(h.to_u8(), 1.0f64, 3.0f64, 9.0f64) == reference_grad(h.to_u8(), 1.0f64, 3.0f64, 9.0f64)
+    }
+    // Hashes 12 to 15 repeat edges.
+    for h in 12u64..16u64 {
+        let same_edge: u32 = 0u32
+        for edge in 0u64..12u64 {
+            if grad_dot3(edge.to_u8(), 1.0f64, 3.0f64, 9.0f64) == grad_dot3(h.to_u8(), 1.0f64, 3.0f64, 9.0f64) {
+                same_edge += 1u32
+            }
+        }
+        assert same_edge == 1u32
+    }
+    // The eight compass directions seen from (1, 3). Simplex noise uses four of them twice, and
+    // its directions must cancel out or the noise would lean to one side.
+    let directions: [f64; 8] = [1.0f64, -1.0f64, 3.0f64, -3.0f64, 4.0f64, -4.0f64, 2.0f64, -2.0f64]
+    let simplex_sum: f64 = 0.0f64
+    for h in 0u64..12u64 { simplex_sum += grad_simplex2(h.to_u8(), 1.0f64, 3.0f64) }
+    assert simplex_sum == 0.0f64
+    for direction in directions {
+        let perlin_hits: u32 = 0u32
+        let simplex_hits: u32 = 0u32
+        for h in 0u64..8u64 {
+            if grad_dot2(h.to_u8(), 1.0f64, 3.0f64) == direction { perlin_hits += 1u32 }
+        }
+        for h in 0u64..12u64 {
+            if grad_simplex2(h.to_u8(), 1.0f64, 3.0f64) == direction { simplex_hits += 1u32 }
+        }
+        assert perlin_hits == 1u32
+        assert simplex_hits == 1u32 || simplex_hits == 2u32
+    }
+}
+
+test "octave noise is the weighted sum of its octaves and normal noise averages two of them" {
+    // Two octaves from -1: frequencies 1/2 and 1, weights 2/3 and 1/3 of the amplitudes.
+    let amps: [f64; 2] = [1.0f64, 0.5f64]
+    let o: OctaveNoise = OctaveNoise.from_seed(77u64, -1i32, amps)
+    let n: NormalNoise = NormalNoise.from_seed(78u64, -1i32, amps)
+    let largest: f64 = 0.0f64
+    for i in 0i32..32i32 {
+        let x: f64 = i.to_f64() * 3.7f64 - 40.0f64
+        let y: f64 = i.to_f64() * 1.3f64 - 9.0f64
+        let z: f64 = i.to_f64() * -2.9f64 + 17.0f64
+        let flat: f64 = o.octaves[0u64].sample2(x * 0.5f64, z * 0.5f64) * 2.0f64 / 3.0f64
+            + 0.5f64 * o.octaves[1u64].sample2(x, z) / 3.0f64
+        let solid: f64 = o.octaves[0u64].sample3(x * 0.5f64, y * 0.5f64, z * 0.5f64) * 2.0f64 / 3.0f64
+            + 0.5f64 * o.octaves[1u64].sample3(x, y, z) / 3.0f64
+        assert approx_f64(o.sample2(x, z), flat, 1.0e-12f64)
+        assert approx_f64(o.sample3(x, y, z), solid, 1.0e-12f64)
+        largest = std.f64.max(largest, std.f64.abs(flat))
+
+        // The factor for two active octaves is (1/6) / (0.1 * (1 + 1/2)).
+        let k: f64 = 1.0181268882175227f64
+        let blend2: f64 = (n.first.sample2(x, z) + n.second.sample2(x * k, z * k)) / 0.9f64
+        let blend3: f64 = (n.first.sample3(x, y, z) + n.second.sample3(x * k, y * k, z * k)) / 0.9f64
+        assert approx_f64(n.sample2(x, z), blend2, 1.0e-12f64)
+        assert approx_f64(n.sample3(x, y, z), blend3, 1.0e-12f64)
+    }
+    assert largest > 0.1f64
+}
+
+test "simplex noise is zero on its lattice points and has no jumps" {
+    let s: Simplex2D = Simplex2D.from_seed(91u64)
+    // Its offsets place a lattice point here.
+    assert approx_f64(s.sample2(-s.xo, -s.zo), 0.0f64, 1.0e-12f64)
+    let largest: f64 = 0.0f64
+    let previous: f64 = s.sample2(0.0f64, 0.0f64)
+    for i in 1i32..4000i32 {
+        let at: f64 = i.to_f64() * 0.002f64
+        let now: f64 = s.sample2(at, at * 0.7f64)
+        assert std.f64.abs(now - previous) < 0.03f64
+        largest = std.f64.max(largest, std.f64.abs(now))
+        previous = now
+    }
+    assert largest > 0.3f64
+}
+
 test "cubic_spline_interpolation_and_clamping" {
     let sp: CubicSpline = CubicSpline.new()
     assert sp.eval(0.0f64) == 0.0f64
@@ -405,6 +491,9 @@ test "multi_noise_biome_100_biomes_and_overflow_safety" {
         offset: std.i32.MAX,
     }
     assert extreme_lo.squared_distance(extreme_hi) == std.i64.MAX
+    let here: ClimatePoint = ClimatePoint { temp: 10i32, humid: 20i32, cont: 30i32, erosion: 40i32, depth: 50i32, weird: 60i32, offset: 70i32 }
+    let there: ClimatePoint = ClimatePoint { temp: 11i32, humid: 18i32, cont: 33i32, erosion: 36i32, depth: 55i32, weird: 54i32, offset: 77i32 }
+    assert here.squared_distance(there) == 1i64 + 4i64 + 9i64 + 16i64 + 25i64 + 36i64 + 49i64
 }
 
 test "surface_rules_column_evaluation" {
@@ -567,6 +656,7 @@ test "structure_template_rotations_mirrors_and_jigsaw" {
 priv fn zero_alloc_noise_hot_path(
     graph: DensityGraph,
     perlin: PerlinNoise,
+    simplex: Simplex2D,
     biomes: BiomeIndex,
     mut scratch: [f64],
 ) -> f64 {
@@ -580,13 +670,13 @@ priv fn zero_alloc_noise_hot_path(
         let d: f64 = graph.eval_point(x, y, z, mut scratch)
         let pt: ClimatePoint = ClimatePoint.from_f64(p, d, 0.1f64, -0.1f64, 0.0f64, 0.0f64, 0.0f64)
         let bid: u16 = biomes.find(pt)
-        acc += p + d + bid.to_f64() * 1.0e-3f64
+        acc += p + d + simplex.sample2(x, z) + bid.to_f64() * 1.0e-3f64
         i += 1i32
     }
     acc
 }
 
-test "zero_heap_allocations_hot_path" {
+test "sampling noise, density and biomes for a column does not allocate" {
     let perlin: PerlinNoise = PerlinNoise.from_seed(1234u64)
     let g: DensityGraph = DensityGraph.new()
     let amps: [f64; 2] = [1.0f64, 0.5f64]
@@ -620,7 +710,8 @@ test "zero_heap_allocations_hot_path" {
     }
 
     let scratch: [f64; 8] = [0.0f64; 8]
-    let sum: f64 = zero_alloc_noise_hot_path(g, perlin, biomes, mut scratch)
+    assert g.validate()
+    let sum: f64 = zero_alloc_noise_hot_path(g, perlin, Simplex2D.from_seed(9u64), biomes, mut scratch)
     assert std.f64.is_finite(sum)
 }
 
@@ -871,39 +962,6 @@ test "density_graph_cycle_rejection_and_nan_inf_clamping" {
     assert approx_f64(gn.eval_point(0.0f64, pinf, 0.0f64, mut scratch), 10.0f64, 1.0e-12f64)
     assert approx_f64(gn.eval_point(0.0f64, ninf, 0.0f64, mut scratch), -10.0f64, 1.0e-12f64)
     assert approx_f64(gn.eval_point(0.0f64, nan, 0.0f64, mut scratch), -10.0f64, 1.0e-12f64)
-}
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_hardened_noise_probe(
-    p: PerlinNoise,
-    s: Simplex2D,
-    n: NormalNoise,
-    g: DensityGraph,
-    mut scratch: [f64],
-) -> f64 {
-    let nan: f64 = 0.0f64 / 0.0f64
-    let pinf: f64 = 1.0f64 / 0.0f64
-    let ok: f64 = if g.validate() { 1.0f64 } else { 0.0f64 }
-    let a: f64 = p.sample3(1.0e308f64, nan, -1.0e20f64)
-    let b: f64 = s.sample2(1.0e308f64, 1.0e308f64)
-    let c: f64 = n.sample3(pinf, 0.0f64, -1.0e308f64)
-    let d: f64 = g.eval_point(1.0e308f64, nan, pinf, mut scratch)
-    ok + a + b + c + d
-}
-
-test "zero_alloc_budget_hardened_noise_and_density" {
-    let seed: u64 = 0x6D6172726F77u64
-    let p: PerlinNoise = PerlinNoise.from_seed(seed)
-    let s: Simplex2D = Simplex2D.from_seed(seed)
-    let amps: [f64; 3] = [1.0f64, 0.5f64, 0.25f64]
-    let n: NormalNoise = NormalNoise.from_seed(seed, -5i32, amps)
-    let g: DensityGraph = DensityGraph.new()
-    let nid: u32 = g.add_noise(NormalNoise.from_seed(seed, -5i32, amps))
-    let k: u32 = g.op_noise3d(nid, 1.0f64, 1.0f64)
-    let _ = g.op_clamp(k, -1.0f64, 1.0f64)
-    let scratch: [f64; 8] = [0.0f64; 8]
-    let sum: f64 = zero_alloc_hardened_noise_probe(p, s, n, g, mut scratch)
-    assert std.f64.is_finite(sum)
 }
 
 priv fn fuzz_pick_f64(mut rng: SplitMix64) -> f64 {

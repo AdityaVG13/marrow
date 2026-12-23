@@ -1,8 +1,5 @@
 namespace world_mirror
 
-// Unit, conservation, isolation, overflow, hot-reload eviction, and
-// `@budget(max_heap_allocs: 0)` verification tests for `PortBus`.
-
 priv const PBT_MOD_ENDERIO: u16 = 2u16
 priv const PBT_MOD_RS2: u16 = 3u16
 priv const PBT_MOD_MEKANISM: u16 = 4u16
@@ -134,10 +131,7 @@ test "port_bus cross-mod FE chain: Mekanism -> Ender IO -> RS2" {
     assert PortBus.dirty_len(bus) == 0u64
 
     // Generator discovers Ender IO conduit via neighbor query.
-    let .Some(nb1) = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 0i32, 64i32, 0i32, FACE_EAST, PortDomain.Energy) else {
-        assert false
-        return
-    }
+    let nb1 = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 0i32, 64i32, 0i32, FACE_EAST, PortDomain.Energy).get()?
     assert nb1.key == eio_in && nb1.owner_mod_slot == PBT_MOD_ENDERIO
 
     // Step 1: Mekanism (slot 4) -> Ender IO conduit (slot 2), capped by 16,000 FE conduit capacity.
@@ -154,10 +148,7 @@ test "port_bus cross-mod FE chain: Mekanism -> Ender IO -> RS2" {
     assert PortBus.transfer(mut bus, eio_in, eio_out, PBT_RES_FE, 0u32, 16000i64) == 16000i64
 
     // Step 2: Ender IO conduit (slot 2) -> RS2 controller (slot 3), capped by 10,000 FE capacity.
-    let .Some(nb2) = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 1i32, 64i32, 0i32, FACE_EAST, PortDomain.Energy) else {
-        assert false
-        return
-    }
+    let nb2 = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 1i32, 64i32, 0i32, FACE_EAST, PortDomain.Energy).get()?
     assert nb2.key == rs2_ctrl && nb2.owner_mod_slot == PBT_MOD_RS2
     let hop2: i64 = PortBus.transfer(mut bus, eio_out, rs2_ctrl, PBT_RES_FE, 0u32, 16000i64)
     assert hop2 == 10000i64
@@ -246,10 +237,7 @@ test "port_bus preserves meta_id 0x80000042, rejects mismatches, and honors filt
     )
     assert wrote == 64u64
     let slots_out: [PortSlotDesc; 1] = [port_slot_empty(); 1]
-    let .Some(hdr) = decode_port_mirror_sync(wire_buf, mut slots_out) else {
-        assert false
-        return
-    }
+    let hdr = decode_port_mirror_sync(wire_buf, mut slots_out).get()?
     assert hdr.slot_count == 1u16 && hdr.generation == sv.generation && slots_out[0u64] == slot_desc
     assert pb_check_invariants(bus)
 }
@@ -299,17 +287,11 @@ test "port_bus isolates Fluid, Chemical, Item, and Energy domains and simulate i
     // Un-sided FACE_NONE fallback when opposite face is absent, and explicit PortAccess.None blocks fallback.
     let unsided: PortEndpointKey = PortEndpointKey.new(DIM_OVERWORLD, 20i32, 64i32, 20i32, FACE_NONE, PortDomain.Chemical)
     assert PortBus.register_port(mut bus, unsided, PBT_MOD_MEKANISM, PortAccess.Both, 0u64, 0u32, 0i64, 1000i64, 0u32)
-    let .Some(fb) = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 19i32, 64i32, 20i32, FACE_EAST, PortDomain.Chemical) else {
-        assert false
-        return
-    }
+    let fb = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 19i32, 64i32, 20i32, FACE_EAST, PortDomain.Chemical).get()?
     assert fb.key == unsided && fb.access == PortAccess.Both
     let blocked_west: PortEndpointKey = PortEndpointKey.new(DIM_OVERWORLD, 20i32, 64i32, 20i32, FACE_WEST, PortDomain.Chemical)
     assert PortBus.register_port(mut bus, blocked_west, PBT_MOD_MEKANISM, PortAccess.None, 0u64, 0u32, 0i64, 0i64, 0u32)
-    let .Some(blk) = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 19i32, 64i32, 20i32, FACE_EAST, PortDomain.Chemical) else {
-        assert false
-        return
-    }
+    let blk = PortBus.query_neighbor_ports(bus, DIM_OVERWORLD, 19i32, 64i32, 20i32, FACE_EAST, PortDomain.Chemical).get()?
     assert blk.key == blocked_west && blk.access == PortAccess.None
     assert pb_check_invariants(bus)
 }
@@ -664,4 +646,137 @@ test "port_bus drain_dirty_endpoints deduplicates repeated removals" {
     assert PortBus.get_port(bus, k) is .None
     assert PortBus.get_port(bus, other) is .Some(_)
     assert pb_check_invariants(bus)
+}
+
+test "register_port drops unknown flags and the identity of an empty unfiltered endpoint" {
+    let bus: PortBus = PortBus.new()
+    let key: PortEndpointKey = PortEndpointKey.new(0i32, 1i32, 2i32, 3i32, FACE_UP, PortDomain.Item)
+    // Bit 31 is the bus's own "already queued" mark; a caller that sets it must not hide the endpoint from the host.
+    assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, PBT_RES_IRON, PBT_META_ENCH, 0i64, 64i64, 0xFFFF_FFFCu32)
+    let view: PortEndpointView = pbt_expect_view(bus, key)
+    assert view.flags == 0u32 && view.resource_hash == 0u64 && view.meta_id == 0u32
+    assert PortBus.dirty_len(bus) == 1u64
+
+    // Updating an endpoint that is still queued does not queue it again.
+    assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, PBT_RES_IRON, 0u32, 5i64, 64i64, 0u32)
+    assert PortBus.dirty_len(bus) == 1u64
+}
+
+test "dirty keys keep their order when the queue grows after a partial drain" {
+    let bus: PortBus = PortBus.with_capacity(4u64)
+    let one: [PortEndpointKey; 1] = [pb_empty_key()]
+    let drained: i32 = 0i32
+    for x in 0..40i32 {
+        let key: PortEndpointKey = PortEndpointKey.new(0i32, x, 0i32, 0i32, FACE_UP, PortDomain.Item)
+        assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, 0u64, 0u32, 0i64, 64i64, 0u32)
+        if x % 3i32 == 2i32 {
+            assert PortBus.drain_dirty_endpoints(mut bus, mut one) == 1u64
+            assert one[0].x == drained
+            drained += 1i32
+        }
+    }
+    while PortBus.drain_dirty_endpoints(mut bus, mut one) == 1u64 {
+        assert one[0].x == drained
+        drained += 1i32
+    }
+    assert drained == 40i32
+}
+
+/// Endpoint `k` in `0..48`: two dimensions and four domains.
+priv fn model_key(k: u64) -> PortEndpointKey {
+    PortEndpointKey {
+        dim: (k / 24u64).to_i32(),
+        x: ((k / 4u64) % 6u64).to_i32(),
+        y: 0i32,
+        z: 0i32,
+        face: FACE_UP,
+        domain: PortDomain.from_u8((k % 4u64).to_u8()) ?? PortDomain.Item,
+    }
+}
+
+priv fn stored_amount(bus: PortBus, key: PortEndpointKey) -> i64 {
+    if PortBus.get_port(bus, key) is .Some(view) { view.amount } else { -1i64 }
+}
+
+test "a host that applies every drained key ends up with the same endpoints as the bus" {
+    let seed: u64 = 0x6469_7274_7921u64
+    let bus: PortBus = PortBus.with_capacity(4u64)
+    // Amount per endpoint, -1 when absent: what the bus must hold, and what the host has been told.
+    let want: [i64; 48] = [-1i64; 48]
+    let host: [i64; 48] = [-1i64; 48]
+    for step in 0..1536u64 {
+        let r: u64 = pbt_rng(mut seed)
+        let k: u64 = (r >> 32u64) % 48u64
+        let key: PortEndpointKey = model_key(k)
+        let amount: i64 = ((r >> 40u64) % 64u64).to_i64() + 1i64
+        let op: u64 = r % 64u64
+        if op == 0u64 || op == 1u64 {
+            // Owner k % 3 leaves, or the whole dimension of k unloads.
+            let present: u64 = 0u64
+            for i in 0..48u64 {
+                let hit: bool = if op == 0u64 { i % 3u64 == k % 3u64 } else { model_key(i).dim == key.dim }
+                if hit && want[i] >= 0i64 {
+                    present += 1u64
+                    want[i] = -1i64
+                }
+            }
+            let removed: u64 = if op == 0u64 {
+                PortBus.unregister_mod(mut bus, (k % 3u64).to_u16())
+            } else {
+                PortBus.clear_dimension(mut bus, key.dim)
+            }
+            assert removed == present
+        } else if op < 12u64 {
+            assert PortBus.unregister_port(mut bus, key) == (want[k] >= 0i64)
+            want[k] = -1i64
+        } else if op < 24u64 {
+            let accepted: i64 = PortBus.insert(mut bus, key, 9u64, 0u32, amount, false)
+            assert accepted == (if want[k] < 0i64 { 0i64 } else { std.num.min<i64>(amount, 64i64 - want[k]) })
+            want[k] += accepted
+        } else if op < 48u64 {
+            assert PortBus.register_port(mut bus, key, (k % 3u64).to_u16(), PortAccess.Both, 9u64, 0u32, amount, 64i64, 0u32)
+            want[k] = amount
+        } else {
+            let drained: [PortEndpointKey; 5] = [pb_empty_key(); 5]
+            let count: u64 = PortBus.drain_dirty_endpoints(mut bus, mut drained)
+            for i in 0..count {
+                for j in 0..48u64 {
+                    if model_key(j) == drained[i] { host[j] = stored_amount(bus, drained[i]) }
+                }
+            }
+        }
+        assert stored_amount(bus, key) == want[k]
+        if step % 16u64 == 15u64 { assert pb_check_invariants(bus) }
+        assert !PortBus.dirty_overflow(bus)
+    }
+    let rest: [PortEndpointKey; 512] = [pb_empty_key(); 512]
+    let count: u64 = PortBus.drain_dirty_endpoints(mut bus, mut rest)
+    for i in 0..count {
+        for j in 0..48u64 {
+            if model_key(j) == rest[i] { host[j] = stored_amount(bus, rest[i]) }
+        }
+    }
+    for i in 0..48u64 {
+        assert stored_amount(bus, model_key(i)) == want[i]
+        assert host[i] == want[i]
+    }
+}
+
+test "a full directory refuses new endpoints and still updates existing ones" {
+    // Registering 262,144 endpoints would dominate the suite, so the live count is set directly.
+    let bus: PortBus = PortBus.new()
+    let key: PortEndpointKey = model_key(0u64)
+    assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, 0u64, 0u32, 0i64, 64i64, 0u32)
+    bus.count = MAX_PORT_BUS_ENDPOINTS
+    assert !PortBus.register_port(mut bus, model_key(1u64), 1u16, PortAccess.Both, 0u64, 0u32, 0i64, 64i64, 0u32)
+    assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, 9u64, 0u32, 3i64, 64i64, 0u32)
+    assert stored_amount(bus, key) == 3i64
+}
+
+test "a wire generation is never zero once the 64 bit counter passes 2^32" {
+    let bus: PortBus = PortBus.new()
+    let key: PortEndpointKey = model_key(0u64)
+    assert PortBus.register_port(mut bus, key, 1u16, PortAccess.Both, 0u64, 0u32, 0i64, 64i64, 0u32)
+    let view: PortEndpointView = PortEndpointView { generation: 0x1_0000_0000u64, ..pbt_expect_view(bus, key) }
+    assert PortEndpointView.to_slot_desc(view, 0u16).generation == 1u32
 }

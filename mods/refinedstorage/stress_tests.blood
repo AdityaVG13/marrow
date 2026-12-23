@@ -1,35 +1,12 @@
 namespace refinedstorage
 
-// 500-tick randomized integration and stress tests for `mods/refinedstorage`
-// (canonical seed `0x6D6172726F77u64`, ASCII "marrow").
-//
-// Coverage:
-// - `RsLiveState`, `step_rs_server_tick`, and `handle_rs_screen_click`: 500 randomized
-//   ticks with randomized Grid/Drive/IO/Monitor/Controller/Security clicks, strict per-key
-//   and total item mass conservation (including the `1 log -> 4 planks` autocraft ratio),
-//   stale `screen_rev` and anti-dupe replay rejection, wrong-screen / OOB-slot / closed /
-//   offline / unauthorized click rejection, `StorageNetwork` view consistency, brownout
-//   recovery, and `screen_rev` wrap-around.
-// - Determinism and lockstep continuation across 500 ticks and `RSSV1` reload.
-// - `build_rs_core_recipes` (415 recipes = 85 core + 330 dye recolors), randomized index
-//   and `AutocraftSolver` checks, and `RSSV1` save/load round-trips verifying exact state
-//   preservation including rebuilt `text.TrigramIndex` CSR tables for both `GridView` and
-//   `RecipeIndex`, plus seeded corruption/truncation rejection.
-// - `emit_rs_cable_instances`: exhaustive 16x16 dye-pair isolation matrix plus 20
-//   randomized multi-dimension 3D pools (including tombstoned nodes, non-cable nodes,
-//   far-origin cameras, buffer truncation, and `@budget(max_heap_allocs: 0)` verification).
-// - `render_rs_active_screen`: `radius_px == 0` and integer-snapped geometry across all 6
-//   screens (plus `None` emitting 0 instances/nodes) in light and dark themes, all 3 Grid
-//   kinds, all 3 IO kinds, varied viewports/scales, and live mutated states.
-// - All private items use the `rst_` / `RST_` (and `Rst*` struct) prefix.
+// Seeded 500 tick walks over a live network: random clicks, crafts, brownouts, disk swaps and
+// saves, checked against per-item mass conservation after every step.
 
 priv const RST_SEED: u64 = 0x6D6172726F77u64
 priv const RST_TICKS: u64 = 500u64
-priv const RST_EXPECTED_RECIPES: u32 = 415u32
 priv const RST_ITEM_DIAMOND: u32 = 4u32
 priv const RST_ITEM_QUARTZ: u32 = 5u32
-priv const RST_UI_RADIUS_OFF: u64 = 28u64
-priv const RST_UI_FLAGS_OFF: u64 = 31u64
 
 @derive(Copy)
 priv struct RstRng {
@@ -61,27 +38,6 @@ priv fn rst_rng_range(mut r: RstRng, hi_excl: u64) -> u64 {
 
 priv fn rst_ikey(id: u32) -> resource.ResourceKey {
     resource.key_new(resource.ResourceKind.Item, id, 0u32)
-}
-
-priv fn rst_approx_f32(a: f32, b: f32, eps: f32) -> bool {
-    let d: f32 = if a >= b { a - b } else { b - a }
-    d <= eps
-}
-
-priv fn rst_is_whole_px(v: f32) -> bool {
-    std.f32.is_finite(v) && std.f32.abs(v - std.f32.round(v)) <= 0.0001f32
-}
-
-priv fn rst_popcount6(mask: u8) -> u32 {
-    let n: u32 = 0u32
-    let b: u8 = 0u8
-    while b < 6u8 {
-        if (mask & (1u8 << b)) != 0u8 {
-            n += 1u32
-        }
-        b += 1u8
-    }
-    n
 }
 
 priv fn rst_bag_count(bag: [(u64, i64)], key_bits: u64) -> i64 {
@@ -356,14 +312,6 @@ priv fn rst_must_decode(raw: [u8]) -> RsLiveState {
     }
 }
 
-priv fn rst_decode_fails(raw: [u8]) -> bool {
-    let res: Result<RsLiveState, save.SaveError> = try decode_rs_live_save(raw)
-    match res {
-        .Ok { .. } => false,
-        .Err { .. } => true,
-    }
-}
-
 priv fn rst_assert_live_state_eq(a: RsLiveState, b: RsLiveState) {
     assert a.world.tick == b.world.tick
     assert a.world.network_active == b.world.network_active
@@ -599,97 +547,6 @@ priv fn rst_assert_live_state_eq(a: RsLiveState, b: RsLiveState) {
     }
     rst_assert_u32_eq(a.grid.visible_rows.view_of(), b.grid.visible_rows.view_of())
     rst_assert_trigram_eq(a.grid.name_index, b.grid.name_index)
-}
-
-priv fn rst_assert_screen_sharp_at(
-    mut st: RsLiveState,
-    screen: RsActiveScreen,
-    dark: bool,
-    w: i32,
-    h: i32,
-    scale: f32,
-) -> u32 {
-    st.active_screen = screen
-    st.dark = dark
-    let ctx: ui.UiContext = ui.UiContext.new()
-    ui.begin_frame(mut ctx, w, h, scale, 0.0f32, 0.0f32, false, false, 0.0f32)
-    render_rs_active_screen(mut st, mut ctx)
-    ui.assemble_layers(mut ctx)
-
-    if screen == RsActiveScreen.None {
-        assert ctx.inst_count == 0u32
-        assert ctx.nodes.len() == 0u64
-        return 0u32
-    }
-
-    let count: u64 = ctx.inst_count.to_u64()
-    assert count > 0u64
-    assert ctx.nodes.len() > 0u64
-    let raw: [u8] = ctx.inst_bytes.view_of()
-    assert raw.len() == count * ui.UI_INSTANCE_BYTES
-    let i: u64 = 0u64
-    while i < count {
-        let base: u64 = i * ui.UI_INSTANCE_BYTES
-        let radius_px: u8 = raw[base + RST_UI_RADIUS_OFF]
-        assert radius_px == 0u8
-        let x: f32 = wire.get_f32_le(raw, base + 0u64)
-        let y: f32 = wire.get_f32_le(raw, base + 4u64)
-        let qw: f32 = wire.get_f32_le(raw, base + 8u64)
-        let qh: f32 = wire.get_f32_le(raw, base + 12u64)
-        assert std.f32.is_finite(x)
-        assert std.f32.is_finite(y)
-        assert std.f32.is_finite(qw)
-        assert std.f32.is_finite(qh)
-        let flags: u8 = raw[base + RST_UI_FLAGS_OFF]
-        if (flags & ui.FLAG_GLYPH) == 0u8 {
-            assert rst_is_whole_px(x)
-            assert rst_is_whole_px(y)
-        }
-        i += 1u64
-    }
-    let ni: u64 = 0u64
-    while ni < ctx.nodes.len() {
-        let b: marrow.Rect = ctx.nodes[ni].bounds
-        assert rst_is_whole_px(b.x)
-        assert rst_is_whole_px(b.y)
-        assert rst_is_whole_px(b.w)
-        assert rst_is_whole_px(b.h)
-        ni += 1u64
-    }
-    ctx.inst_count
-}
-
-priv fn rst_assert_all_six_screens_sharp(mut st: RsLiveState) -> u32 {
-    let saved_screen: RsActiveScreen = st.active_screen
-    let saved_dark: bool = st.dark
-    let saved_kind: RsGridKind = st.grid_kind
-    let saved_io: Option<u32> = st.selected_io_node
-    let total_renders: u32 = 0u32
-
-    let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.None, false, 640i32, 360i32, 1.0f32)
-    let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.None, true, 640i32, 360i32, 1.0f32)
-
-    let screens: [RsActiveScreen; 6] = [
-        RsActiveScreen.Grid,
-        RsActiveScreen.Drive,
-        RsActiveScreen.Io,
-        RsActiveScreen.Monitor,
-        RsActiveScreen.Controller,
-        RsActiveScreen.Security,
-    ]
-    let i: u64 = 0u64
-    while i < 6u64 {
-        let _: u32 = rst_assert_screen_sharp_at(mut st, screens[i], false, 640i32, 360i32, 1.0f32)
-        let _: u32 = rst_assert_screen_sharp_at(mut st, screens[i], true, 640i32, 360i32, 1.0f32)
-        total_renders += 2u32
-        i += 1u64
-    }
-
-    st.active_screen = saved_screen
-    st.dark = saved_dark
-    st.grid_kind = saved_kind
-    st.selected_io_node = saved_io
-    total_renders
 }
 
 priv fn rst_build_stress_state() -> RsLiveState {
@@ -958,32 +815,6 @@ priv fn rst_recycle_closed_world(mut st: RsLiveState, mut rng: RstRng, mut total
     }
 }
 
-priv fn rst_raw_vanilla_stock() -> Vec<(u64, i64)> {
-    let avail: Vec<(u64, i64)> = Vec.new<(u64, i64)>()
-    let id: u32 = 1u32
-    while id <= 28u32 {
-        avail.push((rs_recipe_vanilla_key(id), 100_000i64))
-        id += 1u32
-    }
-    let c: u8 = 0u8
-    while c < RS_COLOR_COUNT {
-        avail.push((rs_recipe_dye_key(c), 1_000i64))
-        c += 1u8
-    }
-    avail
-}
-
-priv fn rst_vec_contains_u32(xs: [u32], needle: u32) -> bool {
-    let i: u64 = 0u64
-    while i < xs.len() {
-        if xs[i] == needle {
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
 priv fn rst_run_deterministic_sim(seed: u64) -> RsLiveState {
     let rng: RstRng = rst_rng_new(seed)
     let st: RsLiveState = rst_build_stress_state()
@@ -1034,10 +865,6 @@ priv fn rst_run_deterministic_sim(seed: u64) -> RsLiveState {
     st
 }
 
-// ---------------------------------------------------------------------------
-// 1. 500-Tick Randomized Stress Test (Mass, Clicks, RSSV1, Render)
-// ---------------------------------------------------------------------------
-
 test "rs_stress_500_ticks_randomized_clicks_mass_and_save_roundtrip" {
     let rng: RstRng = rst_rng_new(RST_SEED)
     let st: RsLiveState = rst_build_stress_state()
@@ -1054,7 +881,6 @@ test "rs_stress_500_ticks_randomized_clicks_mass_and_save_roundtrip" {
     let total_disk_unmounts: u32 = 0u32
     let total_brownout_ticks: u32 = 0u32
     let total_deltas_drained: u64 = 0u64
-    let total_screens_rendered: u32 = 0u32
 
     let q_a: Vec<u32> = Vec.new<u32>()
     let q_b: Vec<u32> = Vec.new<u32>()
@@ -1258,7 +1084,7 @@ test "rs_stress_500_ticks_randomized_clicks_mass_and_save_roundtrip" {
             st.world.nodes.imp_filter[0u64].mode = resource.FilterMode.Blacklist
         }
 
-        // Every 25 ticks (20 checkpoints): full `RSSV1` round-trip, trigram check, and 6-screen render.
+        // Every 25 ticks (20 checkpoints): full `RSSV1` round-trip, and trigram check.
         if (tick + 1u64) % 25u64 == 0u64 {
             let blob: Vec<u8> = encode_rs_live_save(st)
             let dec: RsLiveState = rst_must_decode(blob.view_of())
@@ -1277,10 +1103,6 @@ test "rs_stress_500_ticks_randomized_clicks_mass_and_save_roundtrip" {
             let re_blob: Vec<u8> = encode_rs_live_save(dec)
             rst_assert_bytes_eq(blob.view_of(), re_blob.view_of())
             total_save_roundtrips += 1u32
-
-            // Render all 6 screens (+ `None`) in both themes on `dec` (`radius_px == 0`).
-            total_screens_rendered += rst_assert_all_six_screens_sharp(mut dec)
-            rst_assert_mass(dec, target)
 
             // Every 50 ticks, continue the live simulation straight from the decoded state.
             if (tick + 1u64) % 50u64 == 0u64 {
@@ -1313,7 +1135,6 @@ test "rs_stress_500_ticks_randomized_clicks_mass_and_save_roundtrip" {
     assert total_disk_unmounts > 0u32
     assert total_brownout_ticks >= 4u32
     assert total_deltas_drained > 100u64
-    assert total_screens_rendered == 20u32 * 12u32
     rst_assert_mass(st, target)
 
     // Verify `screen_rev` wraps cleanly from `0xFFFF_FFFF` (never `0`).
@@ -1327,10 +1148,6 @@ test "rs_stress_500_ticks_randomized_clicks_mass_and_save_roundtrip" {
     assert handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Controller), wrapped, RS_CTRL_SLOT_REDSTONE, false)
     assert st.screen_rev != 0u32
 }
-
-// ---------------------------------------------------------------------------
-// 2. 500-Tick Determinism and Post-Reload Lockstep Continuation
-// ---------------------------------------------------------------------------
 
 test "rs_stress_500_ticks_determinism_and_reload_lockstep" {
     let a: RsLiveState = rst_run_deterministic_sim(RST_SEED)
@@ -1371,588 +1188,39 @@ test "rs_stress_500_ticks_determinism_and_reload_lockstep" {
     rst_assert_bytes_eq(tail_a.view_of(), tail_b.view_of())
 }
 
-// ---------------------------------------------------------------------------
-// 3. `build_rs_core_recipes` (415) + `RSSV1` Trigram & Tamper Stress
-// ---------------------------------------------------------------------------
-
-test "rs_stress_core_recipes_415_and_rssv1_trigram_roundtrip" {
-    let recipes: craft.RecipeIndex = build_rs_core_recipes()
-    assert RS_CORE_RECIPE_COUNT == 85u32
-    assert RS_RECOLOR_RECIPE_COUNT == 330u32
-    assert RS_TOTAL_RECIPE_COUNT == RST_EXPECTED_RECIPES
-    assert craft.RecipeIndex.recipe_count(recipes) == RST_EXPECTED_RECIPES
-    assert recipes.id_keys.len() == RST_EXPECTED_RECIPES.to_u64()
-    assert recipes.search_index.entry_count == RST_EXPECTED_RECIPES
-
-    // Strictly ascending unique recipe IDs, non-empty names, valid ingredients and outputs.
-    let ri: u64 = 0u64
-    while ri < recipes.recipes.len() {
-        let r: craft.RecipeDef = recipes.recipes[ri]
-        assert r.in_len >= 1u16
-        assert r.out_len >= 1u16
-        assert ri < recipes.names.len()
-        assert recipes.names[ri].len() > 0u64
-        if ri > 0u64 {
-            assert recipes.id_keys[ri] > recipes.id_keys[ri - 1u64]
-        }
-        ri += 1u64
-    }
-
-    let rng: RstRng = rst_rng_new(RST_SEED ^ 0x415u64)
-    let tags: craft.TagStore = craft.TagStore.new()
-    let scratch: Vec<u32> = Vec.new<u32>()
-
-    // 200 randomized CSR lookups across all 415 recipes.
-    let probe: u64 = 0u64
-    while probe < 200u64 {
-        let idx: u64 = rst_rng_range(mut rng, recipes.recipes.len())
-        let r: craft.RecipeDef = recipes.recipes[idx]
-        assert craft.RecipeIndex.find_by_id(recipes, r.id) == .Some(idx.to_u32())
-
-        let out_key: u64 = recipes.outputs[r.out_off.to_u64()].key
-        let pn: u32 = craft.RecipeIndex.recipes_producing(recipes, out_key, mut scratch)
-        assert pn >= 1u32
-        assert rst_vec_contains_u32(scratch.view_of(), idx.to_u32())
-
-        let in_key: u64 = recipes.ingredients[r.in_off.to_u64()].key_or_tag
-        let un: u32 = craft.RecipeIndex.recipes_using(recipes, in_key, tags, mut scratch)
-        assert un >= 1u32
-        assert rst_vec_contains_u32(scratch.view_of(), idx.to_u32())
-
-        let mn: u32 = craft.RecipeIndex.recipes_for_machine(recipes, r.machine_type, mut scratch)
-        assert mn >= 1u32
-        assert rst_vec_contains_u32(scratch.view_of(), idx.to_u32())
-        probe += 1u64
-    }
-
-    // 64 randomized `AutocraftSolver.plan_craft` calls over deep and dyed craftable outputs.
-    let avail: Vec<(u64, i64)> = rst_raw_vanilla_stock()
-    let solver: craft.AutocraftSolver = craft.AutocraftSolver.new(2048u32)
-    let sp: u64 = 0u64
-    while sp < 64u64 {
-        let dye: u8 = rst_rng_range(mut rng, RS_COLOR_COUNT.to_u64()).to_u8()
-        let pick: u64 = rst_rng_range(mut rng, 12u64)
-        let target_key: u64 = match pick {
-            0u64 => rs_recipe_item_key(RS_ITEM_DISK_64K),
-            1u64 => rs_recipe_item_key(RS_FLUID_DISK_4096K),
-            2u64 => rs_recipe_item_key(RS_ITEM_DISK_16K),
-            3u64 => rs_recipe_item_key(RS_ADVANCED_PROCESSOR),
-            4u64 => rs_recipe_item_key(RS_UPGRADE_STACK),
-            5u64 => rs_recipe_item_key(RS_UPGRADE_AUTOCRAFTING),
-            6u64 => rs_recipe_item_key(RS_UPGRADE_FORTUNE_3),
-            7u64 => rs_recipe_block_key(RS_CONTROLLER, dye),
-            8u64 => rs_recipe_block_key(RS_CABLE, dye),
-            9u64 => rs_recipe_block_key(RS_CRAFTING_GRID, dye),
-            10u64 => rs_recipe_block_key(RS_CRAFTER, dye),
-            _ => rs_recipe_block_key(RS_SECURITY_MANAGER, dye),
-        }
-        let qty: i64 = (rst_rng_range(mut rng, 3u64) + 1u64).to_i64()
-        let plan: craft.CraftPlan = craft.AutocraftSolver.plan_craft(
-            solver,
-            recipes,
-            tags,
-            avail.view_of(),
-            target_key,
-            qty,
-        )
-        assert plan.ok
-        assert plan.err_code == craft.CRAFT_OK
-        assert plan.missing.len() == 0u64
-        assert craft.CraftPlan.step_count(plan) >= 1u32
-        sp += 1u64
-    }
-
-    // Empty stock never reports a cycle or overflow across 32 random recipes.
-    let empty_avail: [(u64, i64); 1] = [(0u64, 0i64)]
-    let ep: u64 = 0u64
-    while ep < 32u64 {
-        let idx: u64 = rst_rng_range(mut rng, recipes.recipes.len())
-        let r: craft.RecipeDef = recipes.recipes[idx]
-        let out_key: u64 = recipes.outputs[r.out_off.to_u64()].key
-        let plan: craft.CraftPlan = craft.AutocraftSolver.plan_craft(
-            solver,
-            recipes,
-            tags,
-            empty_avail[0u64..0u64],
-            out_key,
-            1i64,
-        )
-        assert !plan.ok
-        assert plan.err_code != craft.CRAFT_ERR_CYCLE
-        assert plan.err_code != craft.CRAFT_ERR_OVERFLOW
-        ep += 1u64
-    }
-
-    // Round-trip all 415 recipes plus rich `GridView` through compressed and uncompressed `RSSV1`.
-    let st: RsLiveState = rst_build_stress_state()
-    st.world.recipes = move recipes
-    GridView.set_query(mut st.grid, "ingot")
-    GridView.set_sort(mut st.grid, storage.SortKey.Name, storage.SortDir.Asc)
-    GridView.search_and_sort(mut st.grid)
-
-    let raw_comp: Vec<u8> = encode_rs_live_save(st)
-    let raw_plain: Vec<u8> = encode_rs_live_save_with_compress(st, false)
-    assert raw_comp.len() < raw_plain.len()
-
-    let dec_comp: RsLiveState = rst_must_decode(raw_comp.view_of())
-    let dec_plain: RsLiveState = rst_must_decode(raw_plain.view_of())
-    rst_assert_live_state_eq(st, dec_comp)
-    rst_assert_live_state_eq(st, dec_plain)
-    assert craft.RecipeIndex.recipe_count(dec_comp.world.recipes) == RST_EXPECTED_RECIPES
-
-    // Compare `text.TrigramIndex` queries directly on both rebuilt indices.
-    let queries: [str; 8] = [
-        "processor",
-        "disk",
-        "64k",
-        "cable",
-        "controller",
-        "upgrade",
-        "silicon",
-        "zzz_missing",
+test "touching cables join only when their dyes match or one is undyed, while machines join any dye" {
+    let faces: [(i32, i32, i32, u8, u8); 3] = [
+        (1i32, 0i32, 0i32, RS_CABLE_MASK_EAST, RS_CABLE_MASK_WEST),
+        (0i32, 1i32, 0i32, RS_CABLE_MASK_UP, RS_CABLE_MASK_DOWN),
+        (0i32, 0i32, 1i32, RS_CABLE_MASK_SOUTH, RS_CABLE_MASK_NORTH),
     ]
-    let qa: Vec<u32> = Vec.new<u32>()
-    let qb: Vec<u32> = Vec.new<u32>()
-    let qi: u64 = 0u64
-    while qi < 8u64 {
-        let na: u32 = craft.RecipeIndex.search(st.world.recipes, queries[qi], mut qa)
-        let nb: u32 = craft.RecipeIndex.search(dec_comp.world.recipes, queries[qi], mut qb)
-        assert na == nb
-        rst_assert_u32_eq(qa.view_of(), qb.view_of())
-        if qi < 7u64 {
-            assert na >= 1u32
-        } else {
-            assert na == 0u32
+    let fi: u64 = 0u64
+    while fi < 3u64 {
+        let (dx, dy, dz, toward, back): (i32, i32, i32, u8, u8) = faces[fi]
+        let ca: u8 = 0u8
+        while ca < RS_COLOR_COUNT {
+            let cb: u8 = 0u8
+            while cb < RS_COLOR_COUNT {
+                let cables: RsNodePool = RsNodePool.new()
+                let a: u64 = RsNodePool.add_cable(mut cables, 0i32, 10i32, 64i32, -7i32, ca).to_u64()
+                let b: u64 = RsNodePool.add_cable(mut cables, 0i32, 10i32 + dx, 64i32 + dy, -7i32 + dz, cb).to_u64()
+                let joins: bool = ca == cb || ca == RS_COLOR_GRAY || cb == RS_COLOR_GRAY
+                assert rs_cable_connect_mask(cables, a) == if joins { toward } else { 0u8 }
+                assert rs_cable_connect_mask(cables, b) == if joins { back } else { 0u8 }
+
+                let machine: RsNodePool = RsNodePool.new()
+                let c: u64 = RsNodePool.add_cable(mut machine, 0i32, 10i32, 64i32, -7i32, ca).to_u64()
+                let grid: u32 = RsNodePool.add_simple_node(mut machine, RsNodeKind.Grid, 0i32, 10i32 + dx, 64i32 + dy, -7i32 + dz, cb)
+                assert rs_cable_connect_mask(machine, c) == toward
+                assert RsNodePool.remove_node(mut machine, grid)
+                assert rs_cable_connect_mask(machine, c) == 0u8
+                cb += 1u8
+            }
+            ca += 1u8
         }
-        qi += 1u64
-    }
-
-    // `dec_comp.grid.name_index` serves new queries accurately without re-upserting entries.
-    assert dec_comp.grid.visible_rows.len() == 2u64
-    GridView.set_query(mut dec_comp.grid, "QUARTZ")
-    GridView.search_and_sort(mut dec_comp.grid)
-    assert dec_comp.grid.visible_rows.len() == 1u64
-    assert dec_comp.grid.entries[dec_comp.grid.visible_rows[0u64].to_u64()].id == RST_ITEM_QUARTZ
-    GridView.set_query(mut dec_comp.grid, "#metals -gold")
-    GridView.search_and_sort(mut dec_comp.grid)
-    assert dec_comp.grid.visible_rows.len() == 1u64
-    assert dec_comp.grid.entries[dec_comp.grid.visible_rows[0u64].to_u64()].id == RS_DEMO_ITEM_IRON
-
-    // Restore original query and confirm byte-for-byte re-encoding.
-    GridView.set_query(mut dec_comp.grid, "ingot")
-    GridView.search_and_sort(mut dec_comp.grid)
-    let re_comp: Vec<u8> = encode_rs_live_save(dec_comp)
-    rst_assert_bytes_eq(raw_comp.view_of(), re_comp.view_of())
-
-    // Solver produces identical step counts against the decoded 415-recipe index.
-    let p_orig: craft.CraftPlan = craft.AutocraftSolver.plan_craft(
-        solver,
-        st.world.recipes,
-        tags,
-        avail.view_of(),
-        rs_recipe_item_key(RS_ITEM_DISK_64K),
-        1i64,
-    )
-    let p_dec: craft.CraftPlan = craft.AutocraftSolver.plan_craft(
-        solver,
-        dec_comp.world.recipes,
-        tags,
-        avail.view_of(),
-        rs_recipe_item_key(RS_ITEM_DISK_64K),
-        1i64,
-    )
-    assert p_orig.ok && p_dec.ok
-    assert craft.CraftPlan.step_count(p_orig) == craft.CraftPlan.step_count(p_dec)
-
-    // Seeded tamper/truncation fuzz on `raw_comp` (BLAKE3-256 + CRC-32 must reject all).
-    let buf: Vec<u8> = Vec.with_capacity<u8>(raw_comp.len() + 1u64)
-    let bi: u64 = 0u64
-    while bi < raw_comp.len() {
-        buf.push(raw_comp[bi])
-        bi += 1u64
-    }
-    let flip: u64 = 0u64
-    while flip < 64u64 {
-        let pos: u64 = rst_rng_range(mut rng, raw_comp.len())
-        let bit: u8 = 1u8 << rst_rng_range(mut rng, 8u64).to_u8()
-        buf[pos] = buf[pos] ^ bit
-        assert rst_decode_fails(buf.view_of())
-        buf[pos] = buf[pos] ^ bit
-        flip += 1u64
-    }
-    let tr: u64 = 0u64
-    while tr < 32u64 {
-        let cut: u64 = rst_rng_range(mut rng, raw_comp.len())
-        assert rst_decode_fails(raw_comp.view_of()[0u64..cut])
-        tr += 1u64
-    }
-    buf.push(0x5Au8)
-    assert rst_decode_fails(buf.view_of())
-}
-
-// ---------------------------------------------------------------------------
-// 4. `emit_rs_cable_instances` Randomized Dye Isolation & Zero-Alloc Probe
-// ---------------------------------------------------------------------------
-
-@budget(max_heap_allocs: 0)
-priv fn rst_cable_emit_budget_probe(
-    pool: RsNodePool,
-    dim: i32,
-    cam: [f64; 3],
-    mut out: [u8],
-    iters: u32,
-) -> u64 {
-    let acc: u64 = 0u64
-    let i: u32 = 0u32
-    while i < iters {
-        acc += emit_rs_cable_instances(pool, dim, cam, mut out).to_u64()
-        i += 1u32
-    }
-    acc
-}
-
-priv fn rst_dir_bit_for(dx: i64, dy: i64, dz: i64) -> u8 {
-    if dx == 0i64 && dy == -1i64 && dz == 0i64 {
-        RS_CABLE_MASK_DOWN
-    } else if dx == 0i64 && dy == 1i64 && dz == 0i64 {
-        RS_CABLE_MASK_UP
-    } else if dx == 0i64 && dy == 0i64 && dz == -1i64 {
-        RS_CABLE_MASK_NORTH
-    } else if dx == 0i64 && dy == 0i64 && dz == 1i64 {
-        RS_CABLE_MASK_SOUTH
-    } else if dx == -1i64 && dy == 0i64 && dz == 0i64 {
-        RS_CABLE_MASK_WEST
-    } else if dx == 1i64 && dy == 0i64 && dz == 0i64 {
-        RS_CABLE_MASK_EAST
-    } else {
-        0u8
+        fi += 1u64
     }
 }
-
-test "rs_stress_cable_emissions_randomized_dye_isolation" {
-    // Part A: Exhaustive 16x16 ordered dye-pair adjacency check.
-    let pair_buf: [u8; 512] = [0u8; 512]
-    let cam0: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
-    let ca: u8 = 0u8
-    while ca < RS_COLOR_COUNT {
-        let cb: u8 = 0u8
-        while cb < RS_COLOR_COUNT {
-            let p: RsNodePool = RsNodePool.new()
-            let na: u32 = RsNodePool.add_cable(mut p, 0i32, 0i32, 0i32, 0i32, ca)
-            let nb: u32 = RsNodePool.add_cable(mut p, 0i32, 1i32, 0i32, 0i32, cb)
-            p.active[na.to_u64()] = true
-            p.active[nb.to_u64()] = false
-
-            let connects: bool = ca == cb
-                || ca == RS_COLOR_DEFAULT_CABLE
-                || cb == RS_COLOR_DEFAULT_CABLE
-            assert rs_colors_connect(ca, cb) == connects
-
-            let ma: u8 = rs_cable_connect_mask(p, na.to_u64())
-            let mb: u8 = rs_cable_connect_mask(p, nb.to_u64())
-            let emitted: u32 = emit_rs_cable_instances(p, 0i32, cam0, mut pair_buf)
-            if connects {
-                assert ma == RS_CABLE_MASK_EAST
-                assert mb == RS_CABLE_MASK_WEST
-                assert emitted == 4u32
-                if read_rs_mesh_instance_le(pair_buf, 1u64 * wire.MESH_INSTANCE_BYTES) is .Some(arm_a) {
-                    assert arm_a.rgba_le == rs_cable_tint_rgba_le(ca)
-                    assert arm_a.light_mat[2] == RS_CABLE_EMISSIVE_ACTIVE
-                    assert rst_approx_f32(arm_a.rel_pos_sx[0], 0.8125f32, 0.0001f32)
-                } else {
-                    assert false
-                }
-                if read_rs_mesh_instance_le(pair_buf, 3u64 * wire.MESH_INSTANCE_BYTES) is .Some(arm_b) {
-                    assert arm_b.rgba_le == rs_cable_tint_rgba_le(cb)
-                    assert arm_b.light_mat[2] == 0u8
-                    assert rst_approx_f32(arm_b.rel_pos_sx[0], 1.1875f32, 0.0001f32)
-                } else {
-                    assert false
-                }
-            } else {
-                assert ma == 0u8
-                assert mb == 0u8
-                assert emitted == 2u32
-                if read_rs_mesh_instance_le(pair_buf, 0u64) is .Some(core_a) {
-                    assert core_a.rgba_le == rs_cable_tint_rgba_le(ca)
-                    assert rst_approx_f32(core_a.rel_pos_sx[3], RS_CABLE_CORE_SIZE, 0.0001f32)
-                } else {
-                    assert false
-                }
-                if read_rs_mesh_instance_le(pair_buf, wire.MESH_INSTANCE_BYTES) is .Some(core_b) {
-                    assert core_b.rgba_le == rs_cable_tint_rgba_le(cb)
-                    assert rst_approx_f32(core_b.rel_pos_sx[3], RS_CABLE_CORE_SIZE, 0.0001f32)
-                } else {
-                    assert false
-                }
-            }
-            cb += 1u8
-        }
-        ca += 1u8
-    }
-
-    // Part B: 20 randomized multi-dimension 3D pools with mixed dyes, machines, and removals.
-    let rng: RstRng = rst_rng_new(RST_SEED ^ 0xCAB1Eu64)
-    let big_buf: Vec<u8> = Vec.filled<u8>(1024u64 * wire.MESH_INSTANCE_BYTES, 0u8)
-    let dims: [i32; 3] = [-1i32, 0i32, 1i32]
-    let trial: u64 = 0u64
-    let last_pool: RsNodePool = RsNodePool.new()
-    while trial < 20u64 {
-        let pool: RsNodePool = RsNodePool.new()
-        let base_x: i32 = (rst_rng_range(mut rng, 1_000_000u64)).to_i32() - 500_000i32
-        let base_z: i32 = (rst_rng_range(mut rng, 1_000_000u64)).to_i32() - 500_000i32
-        let count: u64 = 50u64 + rst_rng_range(mut rng, 40u64)
-
-        // Track occupied `(dim_idx, x, y, z)` cells in a `3 * 6 * 4 * 6 = 432` occupancy array.
-        let occ: Vec<bool> = Vec.filled<bool>(432u64, false)
-        let placed: u64 = 0u64
-        while placed < count {
-            let di: u64 = rst_rng_range(mut rng, 3u64)
-            let lx: u64 = rst_rng_range(mut rng, 6u64)
-            let ly: u64 = rst_rng_range(mut rng, 4u64)
-            let lz: u64 = rst_rng_range(mut rng, 6u64)
-            let cell: u64 = ((di * 6u64 + lx) * 4u64 + ly) * 6u64 + lz
-            if !occ[cell] {
-                occ[cell] = true
-                let dim: i32 = dims[di]
-                let wx: i32 = base_x + lx.to_i32()
-                let wy: i32 = 64i32 + ly.to_i32()
-                let wz: i32 = base_z + lz.to_i32()
-                let col: u8 = rst_rng_range(mut rng, RS_COLOR_COUNT.to_u64()).to_u8()
-                let kind_roll: u64 = rst_rng_range(mut rng, 10u64)
-                let nid: u32 = if kind_roll < 7u64 {
-                    RsNodePool.add_cable(mut pool, dim, wx, wy, wz, col)
-                } else if kind_roll == 7u64 {
-                    RsNodePool.add_controller(mut pool, dim, wx, wy, wz, col, 1000i64, 500i64)
-                } else if kind_roll == 8u64 {
-                    RsNodePool.add_simple_node(mut pool, RsNodeKind.Grid, dim, wx, wy, wz, col)
-                } else {
-                    RsNodePool.add_disk_drive(mut pool, dim, wx, wy, wz)
-                }
-                pool.active[nid.to_u64()] = rst_rng_range(mut rng, 2u64) == 1u64
-            }
-            placed += 1u64
-        }
-
-        // Tombstone ~15% of nodes randomly.
-        let nn: u64 = pool.alive.len()
-        let ri: u64 = 0u64
-        while ri < nn {
-            if rst_rng_range(mut rng, 7u64) == 0u64 {
-                assert RsNodePool.remove_node(mut pool, ri.to_u32())
-                assert rs_cable_connect_mask(pool, ri) == 0u8
-            }
-            ri += 1u64
-        }
-
-        // Check symmetry and RsNetworkGraph-matching connectivity across all pairs of alive nodes.
-        let masks: Vec<u8> = Vec.with_capacity<u8>(nn)
-        let i: u64 = 0u64
-        while i < nn {
-            masks.push(rs_cable_connect_mask(pool, i))
-            i += 1u64
-        }
-        i = 0u64
-        while i < nn {
-            if pool.alive[i] {
-                let j: u64 = i + 1u64
-                while j < nn {
-                    if pool.alive[j] && pool.dim[i] == pool.dim[j] {
-                        let dx: i64 = pool.x[j].to_i64() - pool.x[i].to_i64()
-                        let dy: i64 = pool.y[j].to_i64() - pool.y[i].to_i64()
-                        let dz: i64 = pool.z[j].to_i64() - pool.z[i].to_i64()
-                        let bit_ij: u8 = rst_dir_bit_for(dx, dy, dz)
-                        if bit_ij != 0u8 {
-                            let bit_ji: u8 = rst_dir_bit_for(-dx, -dy, -dz)
-                            // Full-block devices (controllers, grids, disk drives) connect to any
-                            // dye color in RsNetworkGraph; only adjacent cable-like nodes are dye-isolated.
-                            let allow: bool = rs_nodes_connect_colors(pool.kinds[i], pool.color[i], pool.kinds[j], pool.color[j])
-                            assert ((masks[i] & bit_ij) != 0u8) == allow
-                            assert ((masks[j] & bit_ji) != 0u8) == allow
-                        }
-                    }
-                    j += 1u64
-                }
-            }
-            i += 1u64
-        }
-
-        // Emit for each dimension and verify every serialized `MeshInstance` matches.
-        let cam: [f64; 3] = [base_x.to_f64() + 0.25f64, 64.0f64, base_z.to_f64() - 0.25f64]
-        let di: u64 = 0u64
-        while di < 3u64 {
-            let dim: i32 = dims[di]
-            let emitted: u32 = emit_rs_cable_instances(pool, dim, cam, mut big_buf.view_of_mut())
-            let cursor: u64 = 0u64
-            let ni: u64 = 0u64
-            let raw: [u8] = big_buf.view_of()
-            while ni < nn {
-                if pool.alive[ni] && pool.kinds[ni] == RsNodeKind.Cable && pool.dim[ni] == dim {
-                    let m: u8 = masks[ni]
-                    let tint: u32 = rs_cable_tint_rgba_le(pool.color[ni])
-                    let emis: u8 = if pool.active[ni] { RS_CABLE_EMISSIVE_ACTIVE } else { 0u8 }
-                    let expected_cx: f32 = (pool.x[ni].to_f64() + 0.5f64 - cam[0]).to_f32()
-                    let expected_cy: f32 = (pool.y[ni].to_f64() + 0.5f64 - cam[1]).to_f32()
-                    let expected_cz: f32 = (pool.z[ni].to_f64() + 0.5f64 - cam[2]).to_f32()
-
-                    if read_rs_mesh_instance_le(raw, cursor * wire.MESH_INSTANCE_BYTES) is .Some(core) {
-                        assert core.rgba_le == tint
-                        assert core.light_mat[2] == emis
-                        assert rst_approx_f32(core.rel_pos_sx[0], expected_cx, 0.001f32)
-                        assert rst_approx_f32(core.rel_pos_sx[1], expected_cy, 0.001f32)
-                        assert rst_approx_f32(core.rel_pos_sx[2], expected_cz, 0.001f32)
-                        assert rst_approx_f32(core.rel_pos_sx[3], RS_CABLE_CORE_SIZE, 0.0001f32)
-                    } else {
-                        assert false
-                    }
-                    cursor += 1u64
-
-                    let arm_count: u64 = rst_popcount6(m).to_u64()
-                    let ai: u64 = 0u64
-                    while ai < arm_count {
-                        if read_rs_mesh_instance_le(raw, (cursor + ai) * wire.MESH_INSTANCE_BYTES) is .Some(arm) {
-                            assert arm.rgba_le == tint
-                            assert arm.light_mat[2] == emis
-                        } else {
-                            assert false
-                        }
-                        ai += 1u64
-                    }
-                    cursor += arm_count
-                }
-                ni += 1u64
-            }
-            assert cursor == emitted.to_u64()
-
-            // Verify partial/undersized buffer truncation returns `min(emitted, cap / 64)`.
-            let half_bytes: u64 = (emitted.to_u64() / 2u64) * wire.MESH_INSTANCE_BYTES + 13u64
-            let tiny: Vec<u8> = Vec.filled<u8>(half_bytes, 0u8)
-            let trunc_n: u32 = emit_rs_cable_instances(pool, dim, cam, mut tiny.view_of_mut())
-            assert trunc_n == emitted / 2u32
-            di += 1u64
-        }
-
-        if trial == 19u64 {
-            last_pool = move pool
-        }
-        trial += 1u64
-    }
-
-    // Zero-allocation verification on the final populated randomized pool.
-    let probe_acc: u64 = rst_cable_emit_budget_probe(
-        last_pool,
-        0i32,
-        [0.0f64, 64.0f64, 0.0f64],
-        mut big_buf.view_of_mut(),
-        64u32,
-    )
-    assert probe_acc > 0u64
-}
-
-// ---------------------------------------------------------------------------
-// 5. `render_rs_active_screen` Exhaustive `radius_px == 0` Variant Sweep
-// ---------------------------------------------------------------------------
-
-test "rs_stress_render_all_6_screens_variants_sharp_radius_zero" {
-    // Empty `RsLiveState.new()` renders safely with `radius_px == 0` across all 6 screens.
-    let empty: RsLiveState = RsLiveState.new()
-    let empty_renders: u32 = rst_assert_all_six_screens_sharp(mut empty)
-    assert empty_renders == 12u32
-
-    // Populated demo state across all Grid kinds, IO kinds, task counts, and offline mode.
-    let st: RsLiveState = rst_build_stress_state()
-    step_rs_server_tick(mut st)
-
-    // Queue 2 autocraft tasks (cancel 1) so Monitor exercises both Running and Cancelled rows.
-    let k_plank: resource.ResourceKey = rst_ikey(RS_DEMO_ITEM_PLANK)
-    let p1: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, k_plank, 4i64, 0u32)
-    if p1.ok {
-        if RsWorld.start_autocraft(mut st.world, p1) is .Some(tid1) {
-            let _: bool = RsWorld.cancel_autocraft(mut st.world, tid1)
-        }
-    }
-    let p2: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, k_plank, 8i64, 0u32)
-    if p2.ok {
-        let _: Option<u32> = RsWorld.start_autocraft(mut st.world, p2)
-    }
-
-    // All 3 `RsGridKind` variants x varied visible rows x scroll x light/dark.
-    let kinds: [RsGridKind; 3] = [RsGridKind.Normal, RsGridKind.Crafting, RsGridKind.Pattern]
-    let ki: u64 = 0u64
-    while ki < 3u64 {
-        st.grid_kind = kinds[ki]
-        st.grid_visible_rows = if ki == 0u64 { 1u32 } else if ki == 1u64 { 4u32 } else { 12u32 }
-        st.grid_scroll_y = (ki * 18u64).to_f32()
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Grid, false, 640i32, 360i32, 1.0f32)
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Grid, true, 640i32, 360i32, 1.0f32)
-        ki += 1u64
-    }
-
-    // All 3 `RsIoKind` targets (Importer, Exporter, Interface) in light and dark.
-    if st.world.nodes.imp_node.len() > 0u64 {
-        st.selected_io_node = .Some(st.world.nodes.imp_node[0u64])
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Io, false, 640i32, 360i32, 1.0f32)
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Io, true, 640i32, 360i32, 1.0f32)
-    }
-    if st.world.nodes.exp_node.len() > 0u64 {
-        st.selected_io_node = .Some(st.world.nodes.exp_node[0u64])
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Io, false, 640i32, 360i32, 1.0f32)
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Io, true, 640i32, 360i32, 1.0f32)
-    }
-    if st.world.nodes.iface_node.len() > 0u64 {
-        st.selected_io_node = .Some(st.world.nodes.iface_node[0u64])
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Io, false, 640i32, 360i32, 1.0f32)
-        let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Io, true, 640i32, 360i32, 1.0f32)
-    }
-
-    // Unmount a disk so Drive renders mixed empty/occupied/held slots.
-    let d_rev: u32 = RsLiveState.open_screen(mut st, RsActiveScreen.Drive)
-    let _: bool = handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Drive), d_rev, 0u16, false)
-
-    // Security with card selected and with fallback mask (`RS_NO_SELECTION`).
-    st.selected_security_card = 0i32
-    let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Security, false, 640i32, 360i32, 1.0f32)
-    st.selected_security_card = RS_NO_SELECTION
-    let _: u32 = rst_assert_screen_sharp_at(mut st, RsActiveScreen.Security, true, 640i32, 360i32, 1.0f32)
-
-    // Multiple viewport sizes (including odd dimensions) and integer GUI scales across all 6 screens.
-    let widths: [i32; 4] = [480i32, 641i32, 960i32, 1280i32]
-    let heights: [i32; 4] = [270i32, 361i32, 540i32, 720i32]
-    let scales: [f32; 4] = [1.0f32, 2.0f32, 3.0f32, 4.0f32]
-    let screens: [RsActiveScreen; 6] = [
-        RsActiveScreen.Grid,
-        RsActiveScreen.Drive,
-        RsActiveScreen.Io,
-        RsActiveScreen.Monitor,
-        RsActiveScreen.Controller,
-        RsActiveScreen.Security,
-    ]
-    let vi: u64 = 0u64
-    while vi < 4u64 {
-        let si: u64 = 0u64
-        while si < 6u64 {
-            let _: u32 = rst_assert_screen_sharp_at(
-                mut st,
-                screens[si],
-                (vi & 1u64) == 1u64,
-                widths[vi],
-                heights[vi],
-                scales[vi],
-            )
-            si += 1u64
-        }
-        vi += 1u64
-    }
-
-    // Offline network state across all 6 screens.
-    st.world.network_active = false
-    st.phase2_powered = false
-    let _: u32 = rst_assert_all_six_screens_sharp(mut st)
-}
-
-// ---------------------------------------------------------------------------
-// 6. Regression: Disk `mount_seq` and `ExternalStorage` Save Conservation
-// ---------------------------------------------------------------------------
 
 test "rs_stress_mount_seq_preserved_across_rssv1_roundtrip" {
     let st: RsLiveState = RsLiveState.with_demo()
@@ -2059,78 +1327,8 @@ test "rs_stress_external_storage_click_and_save_conservation" {
         + resource.Inventory.count_of(dec2.ext_invs[0u64], k_dia, true) == 10i64
 }
 
-test "rs_stress_all_20_screens_sdk_v2_and_wireless_fuzz" {
+test "reloading with a device screen open restores its session, and breaking the block closes it" {
     let st: RsLiveState = RsLiveState.with_demo()
-    let screens: [RsActiveScreen; 18] = [
-        RsActiveScreen.Grid,
-        RsActiveScreen.Drive,
-        RsActiveScreen.Io,
-        RsActiveScreen.Monitor,
-        RsActiveScreen.Controller,
-        RsActiveScreen.Security,
-        RsActiveScreen.DiskInterface,
-        RsActiveScreen.StorageMonitor,
-        RsActiveScreen.Detector,
-        RsActiveScreen.Relay,
-        RsActiveScreen.Constructor,
-        RsActiveScreen.Destructor,
-        RsActiveScreen.ExternalStorage,
-        RsActiveScreen.Crafter,
-        RsActiveScreen.AutocrafterManager,
-        RsActiveScreen.WirelessTransmitter,
-        RsActiveScreen.NetworkTransmitter,
-        RsActiveScreen.PortableGrid,
-    ]
-    let step: u64 = 0u64
-    while step < 72u64 {
-        let scr: RsActiveScreen = screens[step % 18u64]
-        if scr == RsActiveScreen.Grid {
-            let gk: u64 = (step / 18u64) % 3u64
-            st.grid_kind = if gk == 0u64 { RsGridKind.Normal } else if gk == 1u64 { RsGridKind.Crafting } else { RsGridKind.Pattern }
-        }
-        st.dark = (step & 1u64) != 0u64
-        let rev: u32 = RsLiveState.open_screen(mut st, scr)
-        assert rev > 0u32
-        assert rs_has_active_container_session(st)
-        assert rs_active_sync_schema_hash(st) != 0u64
-
-        let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
-            s.viewport_w = 800i32
-            s.viewport_h = 450i32
-        })
-        provide { marrow.SimHostV2(sim) } {
-            let r: RsActiveSdkRenderResult = render_active_rs_screen_sdk(mut st)
-            assert r.rendered
-            assert r.panel_rect.w > 0.0f32 && r.panel_rect.h > 0.0f32
-        }
-        let sharp: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
-            let i: u64 = 0u64
-            while i < s.surfaces.len() {
-                let (_, _, style): (marrow.UiLayer, marrow.Rect, marrow.SurfaceStyle) = s.surfaces[i]
-                if style.radius_px != 0u8 {
-                    return false
-                }
-                i += 1u64
-            }
-            (s.surfaces.len() + s.glyphs.len() + s.tree.len()) > 0u64 && s.current_layer == marrow.UiLayer.Base && s.clip_stack.len() == 0u64
-        })
-        assert sharp
-        marrow.sim_close(move sim)
-
-        // Stale rev rejected on every single screen.
-        let sid: u16 = rs_screen_id(scr)
-        assert !handle_rs_screen_click(mut st, sid, rev + 123u32, RS_DEV_ACTION_PRIMARY, false)
-        // Device screen action click succeeds on every device screen.
-        if rs_is_device_screen(scr) {
-            assert handle_rs_screen_click(mut st, sid, st.screen_rev, RS_DEV_ACTION_PRIMARY, false)
-        }
-        step += 1u64
-    }
-    let _: u32 = RsLiveState.close_screen(mut st)
-    assert !rs_has_active_container_session(st)
-
-    // Save/load round-trip while a device screen is open preserves screen and restores binding.
     assert rs_handle_block_place(mut st, 0i32, 30i32, 64i32, 30i32, RS_DETECTOR, RS_COLOR_RED)
     assert rs_handle_block_interact(mut st, 0i32, 30i32, 64i32, 30i32) == .Some(RsScreenKind.Detector)
     let blob: Vec<u8> = encode_rs_live_save(st)

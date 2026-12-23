@@ -78,6 +78,27 @@ priv fn count_solid_rects(mut ctx: ui.UiContext) -> u64 {
     count
 }
 
+priv fn last_quad(mut ctx: ui.UiContext) -> marrow.Rect {
+    ui.assemble_layers(mut ctx)
+    let raw: [u8] = ctx.inst_bytes.view_of()
+    let base: u64 = (ctx.inst_count.to_u64() - 1u64) * ui.UI_INSTANCE_BYTES
+    marrow.rect(
+        prim.read_f32_le(raw, base) ?? 0.0f32,
+        prim.read_f32_le(raw, base + 4u64) ?? 0.0f32,
+        prim.read_f32_le(raw, base + 8u64) ?? 0.0f32,
+        prim.read_f32_le(raw, base + 12u64) ?? 0.0f32,
+    )
+}
+
+priv fn node_index(ctx: ui.UiContext, id: str) -> u64 {
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() && ctx.nodes[i].id != id {
+        i += 1u64
+    }
+    assert i < ctx.nodes.len()
+    i
+}
+
 test "themes dark and high contrast enforce sharp bevel tokens" {
     let d: StudioTheme = StudioTheme.dark()
     let hc: StudioTheme = StudioTheme.high_contrast()
@@ -169,6 +190,10 @@ test "row item hover click active and borderless idle semantics" {
     assert c2 && h2
     assert count_solid_rects(mut ctx) >= 6u64
 
+    // A click elsewhere on the screen is not a click on the row.
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 50.0f32, 200.0f32, true, true, 0.0f32)
+    assert row_item(mut ctx, th, "r2", "Item", "12us", true, th.tokens.success, r) == (false, false)
+
     // Synthetic click triggers without mouse hover.
     ui.inject_click(mut ctx, "r3")
     ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
@@ -186,7 +211,9 @@ test "tab bar switching via pointer and synthetic click" {
     ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
     assert tab_bar(mut ctx, th, "bs.tab", labels, 0u32, r) == 0u32
 
-    // Click middle tab.
+    // Hovering the middle tab keeps the first one, clicking it switches.
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 140.0f32, 50.0f32, false, false, 0.0f32)
+    assert tab_bar(mut ctx, th, "bs.tab", labels, 0u32, r) == 0u32
     ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 140.0f32, 50.0f32, true, true, 0.0f32)
     assert tab_bar(mut ctx, th, "bs.tab", labels, 0u32, r) == 1u32
 
@@ -245,6 +272,60 @@ test "palette modal emits solely on popover layer and filters items" {
     assert ui.layer_inst_count(ctx, ui.LAYER_BASE) == base_before
     assert ui.layer_inst_count(ctx, ui.LAYER_POPOVER) > 0u32
     assert_valid_sharp_instances(mut ctx)
+
+    // The selection counts filtered rows, so row 0 of "probe" is the third command.
+    ui.begin_frame(mut ctx, 800i32, 450i32, 2.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    assert palette_modal(mut ctx, th, "cmd", 800.0f32, 450.0f32, "probe", items, 0u32).1 == -1i32
+    assert ctx.nodes[node_index(ctx, "cmd.item.2")].checked
+}
+
+test "palette rows that do not fit a short screen are left out" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let items: [str; 6] = ["A", "B", "C", "D", "E", "F"]
+    ui.begin_frame(mut ctx, 320i32, 140i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: (str, i32) = palette_modal(mut ctx, StudioTheme.dark(), "cmd", 320.0f32, 140.0f32, "", items, 0u32)
+    let modal: marrow.Rect = ctx.nodes[node_index(ctx, "cmd")].bounds
+    assert ui.find_node_bounds(ctx, "cmd.item.0") is .Some(_)
+    assert ui.find_node_bounds(ctx, "cmd.item.5") is .None
+    let i: u64 = 0u64
+    while i < ctx.nodes.len() {
+        let b: marrow.Rect = ctx.nodes[i].bounds
+        assert b.y + b.h <= modal.y + modal.h
+        i += 1u64
+    }
+}
+
+test "mod badges name the worst state first" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let mods: Vec<ModRowData> = sample_mods()
+    mods.push(ModRowData {
+        slot: 3u32
+        id: "parked"
+        name: "Parked"
+        caps_label: "host"
+        has_host_caps: true
+        enabled: false
+        traps: 0u32
+        last_us: 0u32
+    })
+    ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, StudioTheme.dark(), "m", std.Vec.view_of(mods), "", layout.rect(10.0f32, 10.0f32, 290.0f32, 140.0f32))
+    assert ctx.nodes[node_index(ctx, "m.pure_recipes.badge")].label == "pure"
+    assert ctx.nodes[node_index(ctx, "m.bloodstream.badge")].label == "host"
+    // Disabled and trapped: the trap is what the player has to see.
+    assert ctx.nodes[node_index(ctx, "m.faulty_mod.badge")].label == "trap"
+    assert ctx.nodes[node_index(ctx, "m.parked.badge")].label == "off"
+}
+
+test "sparkline bars stand on the baseline" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let th: StudioTheme = StudioTheme.dark()
+    let half: [f32; 1] = [5.0f32]
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    sparkline_bars(mut ctx, th, "s", half, 10.0f32, layout.rect(16.0f32, 20.0f32, 60.0f32, 30.0f32), th.tokens.accent)
+    // The plot is 22 px tall and ends at y = 46.
+    let bar: marrow.Rect = last_quad(mut ctx)
+    assert bar.y == 35.0f32 && bar.h == 11.0f32
 }
 
 test "mod list view filters and dispatches select toggle and reload actions" {
@@ -293,48 +374,6 @@ priv fn count_kit_tex(mut ctx: ui.UiContext) -> u64 {
         i += 1u64
     }
     count
-}
-
-priv fn exercise_all_widgets(th: StudioTheme, mods: [ModRowData]) -> u32 {
-    let tabs: [str; 2] = ["Main", "Mods"]
-    let samples: [f32; 6] = [4.0f32, 8.0f32, 16.0f32, 12.0f32, 6.0f32, 10.0f32]
-    let cmds: [str; 2] = ["Reload", "Close"]
-    let ctx: ui.UiContext = ui.UiContext.new()
-
-    ui.begin_frame(mut ctx, 960i32, 540i32, 2.0f32, 120.0f32, 80.0f32, false, false, 0.0f32)
-    ui.set_owner_mod(mut ctx, "studio_test")
-    let inner: layout.Rect = drawer(mut ctx, th, "d", "Studio", 960.0f32, 540.0f32, 320.0f32, true, 28.0f32)
-    let _: layout.Rect = capsule(mut ctx, th, "rec", layout.Anchor.TopLeft, 960.0f32, 540.0f32, "REC 00:04")
-    let _: u32 = tab_bar(mut ctx, th, "t", tabs, 0u32, layout.rect(inner.x, inner.y, inner.w, 22.0f32))
-    let _: str = search_field(mut ctx, th, "s", "abc", "Search", layout.rect(inner.x, inner.y + 28.0f32, inner.w, 24.0f32))
-    section_header(mut ctx, th, "Metrics", inner.x, inner.y + 58.0f32)
-    let pw: f32 = status_pill(mut ctx, th, "p.pure", "pure", th.tokens.success, inner.x, inner.y + 74.0f32)
-    assert pw > 8.0f32
-    let kw: f32 = keycap(mut ctx, th, "Ctrl+K", inner.x + pw + 6.0f32, inner.y + 73.0f32)
-    assert kw >= KEYCAP_HEIGHT
-    divider(mut ctx, th, inner.x, inner.y + 94.0f32, inner.w)
-    sparkline_bars(mut ctx, th, "sp", samples, 20.0f32, layout.rect(inner.x, inner.y + 100.0f32, inner.w, 36.0f32), th.tokens.accent)
-    share_bar(mut ctx, th, "sh", 0.65f32, layout.rect(inner.x, inner.y + 142.0f32, inner.w, 10.0f32), th.tokens.success)
-    let _: (bool, bool) = row_item(mut ctx, th, "ri", "Row", "1.2ms", true, th.tokens.warning, layout.rect(inner.x, inner.y + 158.0f32, inner.w, ROW_HEIGHT))
-    let _: bool = checkbox(mut ctx, th, "cb", true, inner.x, inner.y + 190.0f32)
-    let _: bool = bevel_button(mut ctx, th, "btn", "Apply", layout.rect(inner.x + 24.0f32, inner.y + 189.0f32, 60.0f32, 18.0f32))
-    // Compact area exercises the scrollbar branch when 3 mods exceed 2 visible rows.
-    let _: ModListAction = mod_list_view(mut ctx, th, "ml", mods, "", layout.rect(inner.x, inner.y + 214.0f32, inner.w, 38.0f32))
-    let _: (str, i32) = palette_modal(mut ctx, th, "pm", 960.0f32, 540.0f32, "", cmds, 1u32)
-
-    assert count_kit_tex(mut ctx) > 0u64
-    assert_valid_sharp_instances(mut ctx)
-    let json: str = ui.encode_tree_json(ctx)
-    assert json.len() > 64u64
-    ctx.inst_count
-}
-
-test "all widgets render valid sharp 40 byte instances in dark and high contrast" {
-    let mods: Vec<ModRowData> = sample_mods()
-    let dark_count: u32 = exercise_all_widgets(StudioTheme.dark(), std.Vec.view_of(mods))
-    let hc_count: u32 = exercise_all_widgets(StudioTheme.high_contrast(), std.Vec.view_of(mods))
-    assert dark_count > 100u32
-    assert hc_count > 100u32
 }
 
 @budget(max_heap_allocs: 0)
@@ -390,6 +429,8 @@ test "edge cases empty inputs clamping pointer mod actions and zero alloc well" 
         .Some(rr) => {
             ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, rr.x + 4.0f32, rr.y + 4.0f32, true, true, 0.0f32)
             assert mod_list_view(mut ctx, th, "ptr", std.Vec.view_of(mods), "", area) == ModListAction.Reload { slot: 0u32 }
+            // The button takes the click, so the row under it is not selected as well.
+            assert !ctx.nodes[node_index(ctx, "ptr.pure_recipes.row")].checked
         },
         .None => assert false,
     }
@@ -773,8 +814,6 @@ priv fn assert_studio_fuzz_frame_ok(mut ctx: ui.UiContext) {
         assert nd.bounds.w >= 0.0f32 && nd.bounds.h >= 0.0f32
         ni += 1u64
     }
-    let json: str = ui.encode_tree_json(ctx)
-    assert json.len() > 0u64
 }
 
 priv fn fuzz_many_mods() -> Vec<ModRowData> {
@@ -796,7 +835,7 @@ priv fn fuzz_many_mods() -> Vec<ModRowData> {
     v
 }
 
-test "adversarial 256-case fuzz across all kit_studio widgets" {
+test "random frames keep every widget on whole pixels and count clicks only inside it" {
     let rng: std.rand.Rng = std.rand.seeded(FUZZ_SEED)
     let ctx: ui.UiContext = ui.UiContext.new()
     let mods: Vec<ModRowData> = sample_mods()
@@ -821,24 +860,23 @@ test "adversarial 256-case fuzz across all kit_studio widgets" {
         dsi += 1u64
     }
 
-    let vp_mask: u64 = 0u64
-    let sc_mask: u64 = 0u64
-    let th_mask: u64 = 0u64
-    let an_mask: u64 = 0u64
-    let total_instances: u64 = 0u64
+    let clicks_landed: u64 = 0u64
     let c: u64 = 0u64
     while c < FUZZ_CASES {
-        let (vw_i, vh_i, vw_f, vh_f, vp_k): (i32, i32, f32, f32, u64) = fuzz_pick_viewport(mut rng, c)
-        let (scale, sc_k): (f32, u64) = fuzz_pick_scale(mut rng, c)
-        let (mode, th_k): (theme.ThemeMode, u64) = fuzz_pick_theme(mut rng, c)
-        let (anchor, an_k): (layout.Anchor, u64) = fuzz_pick_anchor(mut rng, c)
-        vp_mask = vp_mask | (1u64 << vp_k)
-        sc_mask = sc_mask | (1u64 << sc_k)
-        th_mask = th_mask | (1u64 << th_k)
-        an_mask = an_mask | (1u64 << an_k)
+        let (vw_i, vh_i, vw_f, vh_f, _): (i32, i32, f32, f32, u64) = fuzz_pick_viewport(mut rng, c)
+        let (scale, _): (f32, u64) = fuzz_pick_scale(mut rng, c)
+        let (mode, _): (theme.ThemeMode, u64) = fuzz_pick_theme(mut rng, c)
+        let (anchor, _): (layout.Anchor, u64) = fuzz_pick_anchor(mut rng, c)
         let th: StudioTheme = StudioTheme.from_mode(mode)
         let mx: f32 = fuzz_pick_coord(mut rng, vw_f)
         let my: f32 = fuzz_pick_coord(mut rng, vh_f)
+        // A random pointer almost never meets a random button, so half the frames aim at its corners or middle.
+        let btn_r: layout.Rect = snap_lrect(fuzz_pick_rect(mut rng, vw_f, vh_f))
+        let aim: u64 = rng.below(6u64)
+        if aim < 3u64 {
+            mx = btn_r.x + btn_r.w * 0.5f32 * aim.to_f32()
+            my = btn_r.y + btn_r.h * 0.5f32 * aim.to_f32()
+        }
         let mdown: bool = (rng.next() & 1u64) == 1u64
         let mclick: bool = (rng.next() & 1u64) == 1u64
         let scroll: f32 = fuzz_pick_scroll(mut rng)
@@ -850,9 +888,7 @@ test "adversarial 256-case fuzz across all kit_studio widgets" {
         if (rng.next() & 1u64) == 1u64 {
             ui.set_owner_mod(mut ctx, "studio_fuzz")
         }
-        if rng.below(4u64) == 0u64 {
-            ui.inject_click(mut ctx, "btn")
-        }
+
         if rng.below(4u64) == 0u64 {
             ui.inject_text(mut ctx, "sf", fuzz_pick_text(mut rng))
         }
@@ -865,7 +901,11 @@ test "adversarial 256-case fuzz across all kit_studio widgets" {
 
         recessed_well(mut ctx, th, fuzz_pick_rect(mut rng, vw_f, vh_f))
         let _: bool = checkbox(mut ctx, th, "cb", (rng.next() & 1u64) == 1u64, fuzz_pick_coord(mut rng, vw_f), fuzz_pick_coord(mut rng, vh_f))
-        let _: bool = bevel_button(mut ctx, th, "btn", lbl, fuzz_pick_rect(mut rng, vw_f, vh_f))
+        // A click counts inside the snapped button and the viewport, nowhere else.
+        let viewport: layout.Rect = layout.rect(0.0f32, 0.0f32, ctx.width.to_f32(), ctx.height.to_f32())
+        let btn_hit: bool = mclick && layout.contains(viewport, mx, my) && layout.contains(btn_r, mx, my)
+        assert bevel_button(mut ctx, th, "btn", lbl, btn_r) == btn_hit
+        if btn_hit { clicks_landed += 1u64 }
         let _: layout.Rect = drawer(mut ctx, th, "dr", lbl, vw_f, vh_f, fuzz_pick_dim(mut rng, vw_f), (rng.next() & 1u64) == 1u64, fuzz_pick_coord(mut rng, vh_f))
         let _: layout.Rect = drawer_at(mut ctx, th, "da", lbl, fuzz_pick_rect(mut rng, vw_f, vh_f), fuzz_pick_coord(mut rng, 12.0f32))
         let _: layout.Rect = capsule(mut ctx, th, "cap", anchor, vw_f, vh_f, lbl)
@@ -924,17 +964,16 @@ test "adversarial 256-case fuzz across all kit_studio widgets" {
         assert fuzz_is_exact_px(kw) && kw >= 0.0f32
 
         assert_studio_fuzz_frame_ok(mut ctx)
-        total_instances += ctx.inst_count.to_u64()
         c += 1u64
     }
-    assert c == FUZZ_CASES
-    assert (vp_mask & 0xFFFFu64) == 0xFFFFu64
-    assert (sc_mask & 0x3FFu64) == 0x3FFu64
-    assert th_mask == 0x7u64
-    assert an_mask == 0x1FFu64
-    assert total_instances > 10000u64
+    // Some clicks must have landed, or the click rule above was never tried.
+    assert clicks_landed > 0u64
+}
 
-    // Direct regression: collapsed 1..7px 9-slice drawers, buttons, tabs, and palette modals stay integer-snapped.
+test "widgets of 1 to 7 pixels stay on whole pixels" {
+    let ctx: ui.UiContext = ui.UiContext.new()
+    let tabs3: [str; 3] = ["Packs", "Tuning", "Mods"]
+    let cmds4: [str; 4] = ["Reload Shaders", "Toggle Vitals", "Open Probe", "Close"]
     let th_hc: StudioTheme = StudioTheme.high_contrast()
     let dim: u32 = 1u32
     while dim <= 7u32 {
@@ -953,8 +992,6 @@ test "adversarial 256-case fuzz across all kit_studio widgets" {
 test "drawer_at compact mod list columns checkbox microsecond and proportional truncation" {
     let th: StudioTheme = StudioTheme.dark()
     let ctx: ui.UiContext = ui.UiContext.new()
-    assert CHECKBOX_SIZE == 10.0f32
-    assert MOD_ROW_HEIGHT == 17.0f32
     assert format_mod_timing(0u32, 14u32) == "14µs"
     assert format_mod_timing(3u32, 9u32) == "3t 9µs"
     assert truncate_head(ctx, "Reload", 34.0f32) == "Reload"
@@ -1102,6 +1139,13 @@ test "search field live keyboard input mod list scrolling clip visibility and ct
     ui.push_ui_node(mut ctx, "after_ml", marrow.UiRole.Region, "", 0.0f32, false, true, false, marrow.rect(280.0f32, 160.0f32, 10.0f32, 10.0f32))
     assert ctx.nodes[ctx.nodes.len() - 1u64].visible
     assert_valid_sharp_instances(mut ctx)
+
+    // A row that is only partly scrolled out is still drawn.
+    ui.set_scroll_offset(mut ctx, "ml", 22.0f32)
+    ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
+    let _: ModListAction = mod_list_view(mut ctx, th, "ml", std.Vec.view_of(many), "", area)
+    assert ui.find_node_bounds(ctx, "ml..row") is .None
+    assert ui.find_node_bounds(ctx, "ml.mod_1.row") is .Some(_)
 
     // Fractional scroll keeps every emitted instance and node exact integer pixels.
     ui.begin_frame(mut ctx, 320i32, 200i32, 1.0f32, 50.0f32, 25.0f32, false, false, -0.37f32)

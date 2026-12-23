@@ -1214,6 +1214,133 @@ test "gl_api_mock_helpers_and_depth_state_zero_alloc" {
     mock_gl_close(move s)
 }
 
+test "recorded draws carry the state gl_dispatch.c gives each draw call" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    let data: [u8; 64] = [0u8; 64]
+    data[2u64] = 0x80u8
+    data[3u64] = 0x3Fu8
+    provide { MockGlDispatch(s) } {
+        GlDispatch.draw_fullscreen(5u32)
+        assert mock_gl_draws(s).len() == 0u64
+
+        GlDispatch.bind_tex2d(0u32, 40u32)
+        GlDispatch.use_program(41u32)
+        GlDispatch.set_depth_state(0i32, 0i32)
+        mock_gl_record(s)
+        GlDispatch.draw_fullscreen(5u32)
+        GlDispatch.draw_meshes_instanced(1u32, 2u32, 6u32, 3u32, data, 1u32, 10u32, 11u32, 12u32, 13u32, 14u32)
+        GlDispatch.draw_beams_instanced(1u32, 2u32, 3u32, data, 1u32, 10u32, 0u32)
+        GlDispatch.draw_beams_instanced(1u32, 2u32, 3u32, data, 1u32, 10u32, 1u32)
+        GlDispatch.draw_particles_instanced(1u32, 2u32, 3u32, data, 2u32, 10u32, 12u32, 0u32)
+        GlDispatch.draw_particles_instanced(1u32, 2u32, 3u32, data, 2u32, 10u32, 12u32, 1u32)
+        GlDispatch.draw_particles_instanced(1u32, 2u32, 3u32, data, 2u32, 10u32, 12u32, 2u32)
+        GlDispatch.draw_chunk_quads(1u32, 2u32, 9u32, 10u32, 12u32, 0.0f32, 0.0f32, 0.0f32, 0u32)
+        GlDispatch.draw_chunk_quads(1u32, 2u32, 9u32, 10u32, 12u32, 0.0f32, 0.0f32, 0.0f32, 2u32)
+    }
+    let draws: Vec<MockDrawRecord> = mock_gl_draws(s)
+    assert draws.len() == 9u64
+    // The caller's own state for a plain draw.
+    assert draws[0u64].program == 41u32 && draws[0u64].tex2d[0u64] == 40u32 && !draws[0u64].depth_test
+
+    let over: [u32; 2] = [GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA]
+    let opaque: Option<[u32; 2]> = .None
+    let blends: [Option<[u32; 2]>; 8] = [
+        opaque, .Some(over), .Some([GL_SRC_ALPHA, GL_ONE]), opaque, .Some(over), .Some([GL_ONE, GL_ONE]), opaque, .Some(over),
+    ]
+    let i: u64 = 0u64
+    while i < 8u64 {
+        let d: MockDrawRecord = draws[i + 1u64]
+        assert d.program == 1u32 && d.vao == 2u32 && d.ubos[7u64] == 10u32 && d.depth_test
+        // Blended passes read depth without writing it.
+        assert d.blend == blends[i].is_some() && d.depth_write == blends[i].is_none()
+        if blends[i] is .Some(factors) {
+            assert d.blend_rgb == factors
+        }
+        i += 1u64
+    }
+    let mesh: MockDrawRecord = draws[1u64]
+    assert mesh.ubos[6u64] == 11u32 && mesh.tex2d[0u64] == 12u32 && mesh.tex2d[1u64] == 13u32 && mesh.tex2d[2u64] == 14u32
+    assert mesh.index_count == 6u32 && mesh.first_pos == [1.0f32, 0.0f32, 0.0f32]
+    assert mock_gl_state(s).bound_program == 41u32 && mock_gl_state(s).bound_tex2d[0u64] == 40u32
+    mock_gl_close(move s)
+}
+
+test "save_state starts from the gl_dispatch.c baseline and restore_state brings every binding back" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        GlDispatch.set_blend(1i32, GL_ONE, GL_ONE, GL_ONE, GL_ONE)
+        GlDispatch.set_depth_state(1i32, 1i32)
+        GlDispatch.set_cull_face(1i32)
+        GlDispatch.set_color_mask(true, false, true, false)
+        GlDispatch.bind_tex2d(3u32, 40u32)
+        GlDispatch.bind_ubo_base(7u32, 41u32, 0u64, 0u64)
+        let host: SavedGlState = mock_gl_state(s)
+
+        GlDispatch.save_state()
+        let baseline: SavedGlState = mock_gl_state(s)
+        assert !baseline.blend_enabled && !baseline.depth_test_enabled && !baseline.depth_write_mask
+        assert !baseline.cull_face_enabled && baseline.color_mask == [true; 4]
+        GlDispatch.bind_tex2d(3u32, 50u32)
+        GlDispatch.bind_tex2d_array(2u32, 51u32)
+        GlDispatch.bind_sampler_unit(1u32, 52u32)
+        GlDispatch.bind_ubo_base(7u32, 53u32, 0u64, 0u64)
+        GlDispatch.bind_fbo(54u32, 64i32, 64i32)
+        GlDispatch.use_program(55u32)
+        GlDispatch.active_texture(5u32)
+        assert mock_gl_state(s) != host
+        GlDispatch.restore_state()
+        assert mock_gl_state(s) == host
+    }
+    mock_gl_close(move s)
+}
+
+test "recorded programs only know the uniforms their source declares" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        mock_gl_record(s)
+        let err: [u8; 64] = [0u8; 64]
+        let prog: u32 = GlDispatch.compile_program("uniform vec4 uRects[2];", "uniform float uAlpha; layout(std140) uniform Globals", mut err)
+        assert GlDispatch.query_uniform_loc(prog, "uAlph") == -1i32
+        assert GlDispatch.query_uniform_loc(prog, "uAlpha") >= 0i32
+        GlDispatch.uniform_4f(prog, "uRects[1]", 1.0f32, 2.0f32, 3.0f32, 4.0f32)
+        GlDispatch.uniform_1i(prog, "uMissing", 1i32)
+        GlDispatch.use_program(prog)
+        GlDispatch.uniform_1fv(GlDispatch.query_uniform_loc(prog, "uAlpha"), [0.5f32])
+        GlDispatch.bind_ubo_block(prog, "Globals", 7u32)
+        assert mock_gl_uniform(s, prog, "uRects[1]").view_of() == [1.0f32, 2.0f32, 3.0f32, 4.0f32]
+        assert mock_gl_uniform(s, prog, "uAlpha").view_of() == [0.5f32]
+        assert mock_gl_uniform(s, prog, "uRects[0]").len() == 0u64
+        assert mock_gl_ubo_binding(s, prog, "Globals") == 7i32
+        let undeclared: Vec<str> = mock_gl_undeclared_names(s)
+        assert undeclared.len() == 2u64 && undeclared[0u64] == "uAlph" && undeclared[1u64] == "uMissing"
+        GlDispatch.delete_program(prog)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
+test "scheduled failures hit the chosen allocation or call once" {
+    let s: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_new()
+    provide { MockGlDispatch(s) } {
+        mock_gl_fail_alloc_after(s, 1u64)
+        let first: u32 = GlDispatch.create_buffer(16u64, GL_DYNAMIC_DRAW)
+        assert first != 0u32 && GlDispatch.create_vao() == 0u32
+        assert !mock_gl_disarm_alloc_failure(s)
+        mock_gl_fail_alloc_after(s, 5u64)
+        assert mock_gl_disarm_alloc_failure(s)
+
+        // The handle is real and the error follows it, as with GL_OUT_OF_MEMORY from glBufferData.
+        mock_gl_raise_after(s, GlCallTag.CreateBuffer, GL_OUT_OF_MEMORY)
+        let second: u32 = GlDispatch.create_buffer(16u64, GL_DYNAMIC_DRAW)
+        assert second != 0u32
+        assert GlDispatch.get_error() == GL_OUT_OF_MEMORY && GlDispatch.get_error() == GL_NO_ERROR
+        GlDispatch.delete_buffer(first)
+        GlDispatch.delete_buffer(second)
+    }
+    assert mock_gl_is_clean(s)
+    mock_gl_close(move s)
+}
+
 test "gl_api_multi_draw_elements_indirect_and_copy_buffer_sub_data" {
     // Unready context rejects both calls and buffer allocation.
     let su: std.sync.Shared<std.sync.Mutex<MockGlState>> = mock_gl_uninitialized(GL_CAP_ALL)

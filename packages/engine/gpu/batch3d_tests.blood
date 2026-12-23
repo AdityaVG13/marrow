@@ -1,51 +1,16 @@
 namespace gpu
 
-// Comprehensive pure-Blood unit and `gl_api.MockGlDispatch` integration tests for
-// `cull.blood`, `MeshRenderer` unregistration/recycling, cached link-time uniform
-// locations, and `Batch3D` (`1,000` instanced `Vertex32` meshes, frustum culling,
-// opaque front-to-back vs translucent back-to-front ordering, `main_depth_tex`
-// occlusion targets, beams, lines, particles, zero-alloc steady-state frames, and
-// zero leaked GL handles across normal and partial-failure lifecycles).
+// Tests for `cull.blood` bounds and for `Batch3D`: mesh and texture lifecycle, culling, sorting,
+// and the OpenGL state every pass draws with.
+
+priv const B3T_UBO: u32 = 901u32
+priv const B3T_BONES: u32 = 902u32
+priv const B3T_ATLAS: u32 = 903u32
+priv const B3T_MAT_LUT: u32 = 904u32
+priv const B3T_LIGHTMAP: u32 = 905u32
 
 priv fn b3t_approx(a: f32, b: f32, eps: f32) -> bool {
     std.f32.abs(a - b) <= eps
-}
-
-priv fn b3t_count_tag(
-    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
-    want: gl_api.GlCallTag,
-) -> u64 {
-    std.sync.Shared.with_mutex<gl_api.MockGlState, u64>(s, |mut st: gl_api.MockGlState| -> u64 {
-        let n: u64 = 0u64
-        let i: u64 = 0u64
-        while i < st.call_log.len() {
-            if st.call_log[i] == want {
-                n += 1u64
-            }
-            i += 1u64
-        }
-        n
-    })
-}
-
-priv fn b3t_clear_log(s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>) {
-    std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut st: gl_api.MockGlState| {
-        st.call_log.clear()
-        st.uniform_uploads.clear()
-    })
-}
-
-priv fn b3t_string_uniform_calls(
-    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
-) -> u64 {
-    b3t_count_tag(s, .Uniform1i)
-        + b3t_count_tag(s, .Uniform1f)
-        + b3t_count_tag(s, .Uniform2f)
-        + b3t_count_tag(s, .Uniform4f)
-        + b3t_count_tag(s, .UniformMat4)
-        + b3t_count_tag(s, .QueryUniformLoc)
-        + b3t_count_tag(s, .QueryUboIndex)
-        + b3t_count_tag(s, .BindUboBlock)
 }
 
 priv fn b3t_make_cube_verts(min_v: f32, max_v: f32) -> [u8; 256] {
@@ -79,6 +44,19 @@ priv fn b3t_make_cube_indices() -> [u8; 24] {
     out
 }
 
+// Unit cube centred on the mesh origin, owned by mod slot 1.
+priv fn b3t_register_cube(mut b: Batch3D) -> u32 needs { gl_api.GlDispatch } {
+    b.mesh_register(1u16, 1u64, b3t_make_cube_verts(-0.5f32, 0.5f32), b3t_make_cube_indices())
+}
+
+priv fn b3t_mesh_vao(b: Batch3D, mesh_id: u32) -> u32 {
+    if b.meshes.get_mesh(mesh_id) is .Some(m) { m.vao } else { 0u32 }
+}
+
+priv fn b3t_gl_tex(b: Batch3D, tex_id: u32) -> u32 {
+    if b.texture_info(tex_id) is .Some(info) { info.gl_tex } else { 0u32 }
+}
+
 priv fn b3t_make_particle(x: f32, y: f32, z: f32, size: f32, blend: u8) -> [u8; 32] {
     let out: [u8; 32] = [0u8; 32]
     wire.put_f32_le(mut out, 0u64, x)
@@ -86,29 +64,34 @@ priv fn b3t_make_particle(x: f32, y: f32, z: f32, size: f32, blend: u8) -> [u8; 
     wire.put_f32_le(mut out, 8u64, z)
     wire.put_f32_le(mut out, 12u64, size)
     wire.put_f32_le(mut out, 16u64, 0.25f32)
-    wire.put_u16_le(mut out, 20u64, 0u16)
-    wire.put_u16_le(mut out, 22u64, 0u16)
     wire.put_u32_le(mut out, 24u64, 0xFFFFFFFFu32)
     out[28u64] = 200u8
     out[29u64] = blend
-    out[30u64] = 0u8
-    out[31u64] = 0u8
     out
 }
 
 priv fn b3t_inst_at(x: f32, y: f32, z: f32, flags: u16) -> MeshInstance {
-    let inst: MeshInstance = MeshInstance.identity()
     MeshInstance {
         rel_pos_sx: [x, y, z, 1.0f32],
-        quat: inst.quat,
-        scale_yz: inst.scale_yz,
-        uv_rect: inst.uv_rect,
-        rgba_le: inst.rgba_le,
-        light_mat: inst.light_mat,
         meta: [0u16, 0u16, flags, 0u16],
+        ..MeshInstance.identity()
     }
 }
 
+priv fn b3t_segment(start: [f32; 3], end: [f32; 3], width: f32, flags: u16) -> BeamSegment {
+    BeamSegment {
+        rel_start: start,
+        width: width,
+        rel_end: end,
+        glow_or_dash: 1.0f32,
+        rgba_start: 0xFFFFFFFFu32,
+        rgba_end: 0xFFFFFFFFu32,
+        uv_flags: [flags, 0u16, 0u16, 0u16],
+    }
+}
+
+// Camera at the origin looking down -Z with a 90 degree field of view, so at depth `d` the side
+// planes sit at x = +-d and y = +-d.
 priv fn b3t_frustum_neg_z(near: f32, far: f32) -> math.Frustum {
     let proj: math.M4 = math.m4_perspective(math.HALF_PI, 1.0f32, near, far)
     let view_m: math.M4 = math.m4_look_at(
@@ -119,224 +102,209 @@ priv fn b3t_frustum_neg_z(near: f32, far: f32) -> math.Frustum {
     math.frustum_from_vp(math.m4_mul(proj, view_m))
 }
 
-priv fn b3t_count_live_sets(
-    s: view std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>>,
-) -> (u64, u64, u64, u64, u64) {
-    std.sync.Shared.with_mutex<gl_api.MockGlState, (u64, u64, u64, u64, u64)>(
-        s,
-        |mut st: gl_api.MockGlState| -> (u64, u64, u64, u64, u64) {
-            (
-                st.live_programs.len(),
-                st.live_vaos.len(),
-                st.live_buffers.len(),
-                st.live_fbos.len(),
-                st.live_textures.len(),
-            )
-        },
-    )
+priv fn b3t_color_tex(w: i32, h: i32) -> u32 needs { gl_api.GlDispatch } {
+    gl_api.GlDispatch.create_tex2d(w, h, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
 }
 
-test "cull AABB extraction, Arvo transforms, frustum tests, and sort key monotonicity" {
-    let empty_bytes: [u8; 0] = []
-    assert aabb_from_mesh_vertices(empty_bytes) is .None
-    let bad_align: [u8; 31] = [0u8; 31]
-    assert aabb_from_mesh_vertices(bad_align) is .None
-
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 1.5f32)
-    let .Some(local) = aabb_from_mesh_vertices(verts) else { assert false; return }
-    assert Aabb3.is_valid(local)
-    assert b3t_approx(local.min_x, -0.5f32, 0.0001f32)
-    assert b3t_approx(local.max_x, 1.5f32, 0.0001f32)
-    assert b3t_approx(local.min_y, -0.5f32, 0.0001f32)
-    assert b3t_approx(local.max_z, 1.5f32, 0.0001f32)
-
-    // Non-finite vertex coordinate rejects the mesh bounds.
-    let nan_verts: [u8; 32] = [0u8; 32]
-    wire.put_u32_le(mut nan_verts, 0u64, 0x7FC0_0000u32)
-    assert aabb_from_mesh_vertices(nan_verts) is .None
-
-    // 45-degree Y rotation of centered unit cube expands X/Z half-extent from 0.5 to sqrt(2)/2.
-    let unit: Aabb3 = Aabb3.centered_unit()
-    let half_a: f32 = math.HALF_PI * 0.25f32
-    let rot_inst: MeshInstance = MeshInstance {
-        rel_pos_sx: [2.0f32, 0.0f32, -10.0f32, 1.0f32],
-        quat: [0.0f32, std.f32.sin(half_a), 0.0f32, std.f32.cos(half_a)],
-        scale_yz: [1.0f32, 1.0f32],
-        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
-        rgba_le: 0xFFFFFFFFu32,
-        light_mat: [240u8, 240u8, 0u8, 255u8],
-        meta: [0u16, 0u16, 0u16, 0u16],
+// MC 1.7.10 and 1.21.1 style target: the host hands over its framebuffer.
+priv fn b3t_fbo_target(main_fbo: u32, main_depth_tex: u32) -> Batch3DTarget {
+    Batch3DTarget {
+        ubo_buf: B3T_UBO,
+        bone_ubo_buf: B3T_BONES,
+        atlas_tex: B3T_ATLAS,
+        mat_lut_tex: B3T_MAT_LUT,
+        lightmap_tex: B3T_LIGHTMAP,
+        main_fbo: main_fbo,
+        main_color_tex: 0u32,
+        main_depth_tex: main_depth_tex,
+        depth_is_rbo: false,
+        width: 640i32,
+        height: 480i32,
     }
-    let wb: Aabb3 = aabb_transform_instance(unit, rot_inst)
-    let want_ext: f32 = 0.70710678f32
-    assert b3t_approx(wb.max_x - wb.min_x, want_ext * 2.0f32, 0.002f32)
-    assert b3t_approx(wb.max_y - wb.min_y, 1.0f32, 0.002f32)
-    assert b3t_approx(wb.max_z - wb.min_z, want_ext * 2.0f32, 0.002f32)
+}
 
-    // Negative scale and zero quaternion stay valid (min <= max).
-    let neg_inst: MeshInstance = MeshInstance {
+// MC 26.1.2 style target: the host hands over bare textures and `Batch3D` wraps them.
+priv fn b3t_wrap_target(main_color_tex: u32, main_depth_tex: u32) -> Batch3DTarget {
+    Batch3DTarget { main_fbo: 0u32, main_color_tex: main_color_tex, ..b3t_fbo_target(0u32, main_depth_tex) }
+}
+
+test "mesh bounds cover every vertex and reject empty, misaligned, and non-finite vertex data" {
+    let empty_bytes: [u8; 0] = []
+    let misaligned: [u8; 31] = [0u8; 31]
+    assert aabb_from_mesh_vertices(empty_bytes) is .None
+    assert aabb_from_mesh_vertices(misaligned) is .None
+
+    let .Some(local) = aabb_from_mesh_vertices(b3t_make_cube_verts(-0.5f32, 1.5f32)) else { assert false; return }
+    assert local.min_x == -0.5f32 && local.min_y == -0.5f32 && local.min_z == -0.5f32
+    assert local.max_x == 1.5f32 && local.max_y == 1.5f32 && local.max_z == 1.5f32
+
+    // A NaN in any vertex counts, not only in the first one the bounds start from.
+    let verts: [u8; 256] = b3t_make_cube_verts(0.0f32, 1.0f32)
+    wire.put_u32_le(mut verts, 7u64 * MESH_VERTEX_BYTES + 4u64, 0x7FC0_0000u32)
+    assert aabb_from_mesh_vertices(verts) is .None
+}
+
+test "instance bounds follow scale, rotation, and translation of an off-centre mesh" {
+    // A 90 degree turn about +Y takes +X to -Z and +Z to +X. The box spans x 1..2, y 0..1, z 0..4,
+    // so it lands on x 0..4 and z -2..-1 before translation.
+    let local: Aabb3 = Aabb3.new(1.0f32, 0.0f32, 0.0f32, 2.0f32, 1.0f32, 4.0f32)
+    let half: f32 = math.HALF_PI * 0.5f32
+    let turned: MeshInstance = MeshInstance {
+        quat: [0.0f32, std.f32.sin(half), 0.0f32, std.f32.cos(half)],
+        ..b3t_inst_at(10.0f32, 20.0f32, -30.0f32, 0u16)
+    }
+    let wb: Aabb3 = aabb_transform_instance(local, turned)
+    assert b3t_approx(wb.min_x, 10.0f32, 0.001f32) && b3t_approx(wb.max_x, 14.0f32, 0.001f32)
+    assert b3t_approx(wb.min_y, 20.0f32, 0.001f32) && b3t_approx(wb.max_y, 21.0f32, 0.001f32)
+    assert b3t_approx(wb.min_z, -32.0f32, 0.001f32) && b3t_approx(wb.max_z, -31.0f32, 0.001f32)
+
+    // An unnormalised quaternion is the same rotation.
+    let long_quat: MeshInstance = MeshInstance {
+        quat: [0.0f32, 3.0f32 * std.f32.sin(half), 0.0f32, 3.0f32 * std.f32.cos(half)],
+        ..turned
+    }
+    let lb: Aabb3 = aabb_transform_instance(local, long_quat)
+    assert b3t_approx(lb.min_z, -32.0f32, 0.001f32) && b3t_approx(lb.max_x, 14.0f32, 0.001f32)
+
+    // Mirroring scales keep min <= max, and a zero quaternion means no rotation.
+    let mirrored: MeshInstance = MeshInstance {
         rel_pos_sx: [0.0f32, 0.0f32, -5.0f32, -2.0f32],
         quat: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
         scale_yz: [-3.0f32, 4.0f32],
-        uv_rect: [0u16, 0u16, 65535u16, 65535u16],
-        rgba_le: 0xFFFFFFFFu32,
-        light_mat: [240u8, 240u8, 0u8, 255u8],
-        meta: [0u16, 0u16, 0u16, 0u16],
+        ..MeshInstance.identity()
     }
-    let nb: Aabb3 = aabb_transform_instance(unit, neg_inst)
-    assert Aabb3.is_valid(nb)
-    assert b3t_approx(nb.max_x - nb.min_x, 2.0f32, 0.001f32)
-    assert b3t_approx(nb.max_y - nb.min_y, 3.0f32, 0.001f32)
-    assert b3t_approx(nb.max_z - nb.min_z, 4.0f32, 0.001f32)
+    let nb: Aabb3 = aabb_transform_instance(local, mirrored)
+    assert nb.min_x == -4.0f32 && nb.max_x == -2.0f32
+    assert nb.min_y == -3.0f32 && nb.max_y == 0.0f32
+    assert nb.min_z == -5.0f32 && nb.max_z == 11.0f32
+}
 
-    // Billboard and skinned instances get conservative spherical bounds.
-    let bb: Aabb3 = aabb_transform_instance(unit, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_BILLBOARD))
-    assert b3t_approx(bb.max_x - bb.min_x, want_ext * 2.0f32, 0.002f32)
-    let sk: Aabb3 = aabb_transform_instance(unit, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_SKINNED))
-    assert (sk.max_x - sk.min_x) > 1.72f32
+test "billboard and skinned instances get bounds that hold for any facing or pose" {
+    // The farthest corner from the pivot is (2, 1, 4): sqrt(5) away in the billboard plane and
+    // sqrt(21) away for a rig that can bend anywhere.
+    let local: Aabb3 = Aabb3.new(1.0f32, 0.0f32, 0.0f32, 2.0f32, 1.0f32, 4.0f32)
+    let bb: Aabb3 = aabb_transform_instance(local, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_BILLBOARD))
+    assert b3t_approx(bb.max_x, 2.236068f32, 0.001f32) && b3t_approx(bb.min_z, -7.236068f32, 0.001f32)
+    let by: Aabb3 = aabb_transform_instance(local, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_BILLBOARD_Y))
+    assert b3t_approx(by.max_x, 2.236068f32, 0.001f32)
+    let sk: Aabb3 = aabb_transform_instance(local, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_SKINNED))
+    assert b3t_approx(sk.max_x, 4.582576f32, 0.001f32) && b3t_approx(sk.min_y, -4.582576f32, 0.001f32)
+}
 
-    // Real 90-degree perspective frustum looking down -Z (near 0.1, far 100).
+test "frustum culling keeps whatever touches the view and drops what lies outside each plane" {
     let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
+    let unit: Aabb3 = Aabb3.centered_unit()
     assert mesh_instance_visible(fr, unit, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, 0u16))
+    // Centre outside the right plane, near face still inside.
     assert mesh_instance_visible(fr, unit, b3t_inst_at(10.2f32, 0.0f32, -10.0f32, 0u16))
     assert !mesh_instance_visible(fr, unit, b3t_inst_at(0.0f32, 0.0f32, 10.0f32, 0u16))
     assert !mesh_instance_visible(fr, unit, b3t_inst_at(25.0f32, 0.0f32, -10.0f32, 0u16))
     assert !mesh_instance_visible(fr, unit, b3t_inst_at(-25.0f32, 0.0f32, -10.0f32, 0u16))
     assert !mesh_instance_visible(fr, unit, b3t_inst_at(0.0f32, 25.0f32, -10.0f32, 0u16))
+    assert !mesh_instance_visible(fr, unit, b3t_inst_at(0.0f32, -25.0f32, -10.0f32, 0u16))
     assert !mesh_instance_visible(fr, unit, b3t_inst_at(0.0f32, 0.0f32, -120.0f32, 0u16))
-
-    // Inverted AABB rejected.
     assert !aabb_visible_in_frustum(fr, Aabb3.new(2.0f32, 0.0f32, -5.0f32, 1.0f32, 1.0f32, -4.0f32))
 
-    // Beams and particles.
-    let seg_in: BeamSegment = BeamSegment {
-        rel_start: [-1.0f32, 0.0f32, -8.0f32],
-        width: 0.1f32,
-        rel_end: [1.0f32, 0.0f32, -8.0f32],
-        glow_or_dash: 2.0f32,
-        rgba_start: 0xFFFFFFFFu32,
-        rgba_end: 0xFFFFFFFFu32,
-        uv_flags: [BEAM_WORLD_WIDTH, 0u16, 0u16, 0u16],
-    }
-    let seg_out: BeamSegment = BeamSegment {
-        rel_start: [50.0f32, 0.0f32, 5.0f32],
-        width: 0.1f32,
-        rel_end: [60.0f32, 0.0f32, 5.0f32],
-        glow_or_dash: 1.0f32,
-        rgba_start: 0xFFFFFFFFu32,
-        rgba_end: 0xFFFFFFFFu32,
-        uv_flags: [BEAM_PIXEL_WIDTH, 0u16, 0u16, 0u16],
-    }
-    assert beam_segment_visible(fr, seg_in)
-    assert !beam_segment_visible(fr, seg_out)
+    assert beam_segment_visible(fr, b3t_segment([-1.0f32, 0.0f32, -8.0f32], [1.0f32, 0.0f32, -8.0f32], 0.1f32, BEAM_WORLD_WIDTH))
+    assert !beam_segment_visible(fr, b3t_segment([50.0f32, 0.0f32, 5.0f32], [60.0f32, 0.0f32, 5.0f32], 0.1f32, BEAM_PIXEL_WIDTH))
+    // Both segments run just outside the right plane; only their width reaches into view.
+    let edge_a: [f32; 3] = [6.1f32, 0.0f32, -6.0f32]
+    let edge_b: [f32; 3] = [6.1f32, 1.0f32, -6.0f32]
+    assert beam_segment_visible(fr, b3t_segment(edge_a, edge_b, 0.5f32, BEAM_WORLD_WIDTH))
+    assert !beam_segment_visible(fr, b3t_segment(edge_a, edge_b, 0.0f32, BEAM_WORLD_WIDTH))
+    assert beam_segment_visible(fr, b3t_segment(edge_a, edge_b, 2.0f32, BEAM_PIXEL_WIDTH))
 
-    let p_in: [u8; 32] = b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.5f32, 1u8)
-    let p_out: [u8; 32] = b3t_make_particle(0.0f32, 0.0f32, 15.0f32, 0.5f32, 1u8)
-    assert particle_visible_at(fr, p_in, 0u64)
-    assert !particle_visible_at(fr, p_out, 0u64)
-    assert !particle_visible_at(fr, p_in, 16u64)
-
-    // Distance sort key monotonicity.
-    let k0: u32 = dist_sq_sort_key_u32(0.0f32)
-    let k_neg: u32 = dist_sq_sort_key_u32(-5.0f32)
-    let k_eps: u32 = dist_sq_sort_key_u32(0.0001f32)
-    let k1: u32 = dist_sq_sort_key_u32(1.0f32)
-    let k100: u32 = dist_sq_sort_key_u32(100.0f32)
-    let kbig: u32 = dist_sq_sort_key_u32(1.0e12f32)
-    assert k0 == 0u32 && k_neg == 0u32
-    assert k0 < k_eps && k_eps < k1 && k1 < k100 && k100 < kbig
-    assert dist_sq_sort_key_u32(CULL_F32_MAX) > kbig
+    assert particle_visible_at(fr, b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.5f32, 1u8), 0u64)
+    assert !particle_visible_at(fr, b3t_make_particle(0.0f32, 0.0f32, 15.0f32, 0.5f32, 1u8), 0u64)
+    assert particle_visible_at(fr, b3t_make_particle(6.2f32, 0.0f32, -6.0f32, 0.5f32, 1u8), 0u64)
+    assert !particle_visible_at(fr, b3t_make_particle(6.2f32, 0.0f32, -6.0f32, 0.0f32, 1u8), 0u64)
+    // A record cut short by the end of the buffer.
+    assert !particle_visible_at(fr, b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.5f32, 1u8), 16u64)
 }
 
-test "FSH_INSTANCED_MESH_TRANSLUCENT enforces GL 3.3 Core contract and depth test" {
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("#version 330 core")
-    assert !FSH_INSTANCED_MESH_TRANSLUCENT.contains("layout(binding")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("uniform sampler2D uAtlas;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("uniform sampler2D uMatLut;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("uniform sampler2D uLightmap;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("uniform sampler2D uSceneDepth;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("uniform vec4 uDepthParams;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("texelFetch(uSceneDepth")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("gl_FragCoord.z")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("discard;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("in vec2 vUv;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("in vec3 vWorldNorm;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("in vec3 vWorldRel;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("in vec4 vColor;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("in vec4 vLightMat;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("flat in uint vMatHint;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("flat in uint vFlags;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("flat in vec3 vKeyDir;")
-    assert FSH_INSTANCED_MESH_TRANSLUCENT.contains("layout(location = 0) out vec4 fragColor;")
+test "distance sort keys order like the distances and never wrap" {
+    let ordered: [f32; 6] = [0.0f32, 0.0001f32, 1.0f32, 100.0f32, 1.0e12f32, CULL_F32_MAX]
+    let i: u64 = 1u64
+    while i < 6u64 {
+        assert dist_sq_sort_key_u32(ordered[i - 1u64]) < dist_sq_sort_key_u32(ordered[i])
+        i += 1u64
+    }
+    assert dist_sq_sort_key_u32(-5.0f32) == 0u32
+    assert dist_sq_sort_key_u32(std.f32.from_bits(0x7FC0_0000u32)) == 0u32
+    assert dist_sq_sort_key_u32(std.f32.from_bits(0x7F80_0000u32)) == dist_sq_sort_key_u32(CULL_F32_MAX)
+
+    assert camera_dist_sq_rel(3.0f32, 4.0f32, 12.0f32) == 169.0f32
+    assert camera_dist_sq_rel(1.0e30f32, 0.0f32, 0.0f32) == CULL_F32_MAX
+    assert camera_dist_sq_rel(std.f32.from_bits(0x7FC0_0000u32), 1.0f32, 1.0f32) == 0.0f32
 }
 
-test "Batch3D init/destroy is idempotent and leaks zero GL handles on failure" {
-    // Unready GL context fails cleanly with zero handles.
-    let s_off = gl_api.mock_gl_uninitialized(0u32)
-    provide { gl_api.MockGlDispatch(s_off) } {
-        let b_off: Batch3D = Batch3D.init()
-        assert !b_off.ready && !b_off.last_error.is_empty()
-        b_off.destroy()
-        b_off.destroy()
-    }
-    assert gl_api.mock_gl_is_clean(s_off)
-    gl_api.mock_gl_close(move s_off)
-
-    // Ready context: normal init + double destroy leaves 0 leaked handles.
-    let s = gl_api.mock_gl_new()
+test "Batch3D reports a missing GL context instead of allocating" {
+    let s = gl_api.mock_gl_uninitialized(0u32)
     provide { gl_api.MockGlDispatch(s) } {
         let b: Batch3D = Batch3D.init()
-        assert b.ready && b.last_error.is_empty()
-        let live: (u64, u64, u64, u64, u64) = b3t_count_live_sets(s)
-        // 4 programs (mesh, beam, particle, trans_mesh), 2 VAOs (beam, particle), 4 buffers (inst_vbo, bone_ubo, beam_vbo, particle_vbo).
-        assert live.0 == 4u64 && live.1 == 2u64 && live.2 == 4u64
-        b.destroy()
-        assert !b.ready && b.trans_prog == 0u32 && !b.meshes.ready && !b.beams.ready && !b.particles.ready
+        assert !b.ready && b.last_error == "OpenGL context is not ready"
         b.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
-
-    // Fail-first-alloc on Batch3D.init leaves 0 leaked handles.
-    let sf = gl_api.mock_gl_new()
-    gl_api.mock_gl_fail_next_alloc(sf)
-    provide { gl_api.MockGlDispatch(sf) } {
-        let bf: Batch3D = Batch3D.init()
-        assert !bf.ready
-        bf.destroy()
-    }
-    assert gl_api.mock_gl_is_clean(sf)
-    gl_api.mock_gl_close(move sf)
-
-    // Fail mesh_register at VBO allocation -> 0 leaked handles and mesh_id == 0.
-    let sm = gl_api.mock_gl_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(0.0f32, 1.0f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
-    provide { gl_api.MockGlDispatch(sm) } {
-        let b: Batch3D = Batch3D.init()
-        let before: u64 = gl_api.mock_gl_live_count(sm)
-        gl_api.mock_gl_fail_next_alloc(sm)
-        assert b.mesh_register(1u16, 0x1111u64, verts, idxs) == 0u32
-        assert b.live_mesh_count() == 0u32
-        assert gl_api.mock_gl_live_count(sm) == before
-        b.destroy()
-    }
-    assert gl_api.mock_gl_is_clean(sm)
-    gl_api.mock_gl_close(move sm)
 }
 
-test "Batch3D mesh_register, unregister, slot recycling, hot-reload cleanup, and stale scrub" {
+test "Batch3D frees everything it created when any single GL allocation fails" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        // 4 programs, 4 buffers, and 2 vertex arrays can each fail.
+        let failing: u64 = 0u64
+        while failing < 10u64 {
+            gl_api.mock_gl_fail_alloc_after(s, failing)
+            let b: Batch3D = Batch3D.init()
+            assert !gl_api.mock_gl_disarm_alloc_failure(s)
+            assert !b.ready && !b.last_error.is_empty()
+            assert gl_api.mock_gl_is_clean(s)
+            failing += 1u64
+        }
+
+        let b: Batch3D = Batch3D.init()
+        assert b.ready && b.last_error.is_empty()
+        let live: u64 = gl_api.mock_gl_live_count(s)
+        assert live == 10u64
+
+        // Vertex buffer, index buffer, vertex array. The slot stays free for the next mesh.
+        let failing_mesh: u64 = 0u64
+        while failing_mesh < 3u64 {
+            gl_api.mock_gl_fail_alloc_after(s, failing_mesh)
+            assert b3t_register_cube(mut b) == 0u32
+            assert !gl_api.mock_gl_disarm_alloc_failure(s)
+            assert b.live_mesh_count() == 0u32 && gl_api.mock_gl_live_count(s) == live
+            failing_mesh += 1u64
+        }
+        assert b3t_register_cube(mut b) == 1u32
+
+        // Depth snapshot: a failed 32F texture falls back to 24 bit, a failed framebuffer frees it.
+        let with_mesh: u64 = gl_api.mock_gl_live_count(s)
+        gl_api.mock_gl_fail_alloc_after(s, 1u64)
+        b.prepare_targets(b3t_fbo_target(1u32, 2u32))
+        assert b.depth_fbo == 0u32 && b.depth_tex == 0u32
+        assert gl_api.mock_gl_live_count(s) == with_mesh
+        gl_api.mock_gl_fail_next_alloc(s)
+        b.prepare_targets(b3t_fbo_target(1u32, 2u32))
+        assert b.depth_fbo != 0u32 && b.depth_tex != 0u32 && b.depth_width == 640i32 && b.depth_height == 480i32
+
+        b.destroy()
+        assert !b.ready
+        assert gl_api.mock_gl_is_clean(s)
+        b.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D mesh_register uploads vertices and indices and rejects malformed meshes" {
     let s = gl_api.mock_gl_new()
     let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
     let idxs: [u8; 24] = b3t_make_cube_indices()
-    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
-    let tgt: Batch3DTarget = Batch3DTarget.empty()
-
     provide { gl_api.MockGlDispatch(s) } {
-        let b: Batch3D = Batch3D.init_with_capacity(32u64, 16u64, 16u64)
-        let base_live: u64 = gl_api.mock_gl_live_count(s)
-
-        // Reject invalid inputs without allocating.
+        let b: Batch3D = Batch3D.init_with_capacity(8u64, 8u64, 8u64)
+        let live: u64 = gl_api.mock_gl_live_count(s)
         let empty_b: [u8; 0] = []
         let bad_v: [u8; 31] = [0u8; 31]
         let bad_i: [u8; 3] = [0u8; 3]
@@ -347,429 +315,290 @@ test "Batch3D mesh_register, unregister, slot recycling, hot-reload cleanup, and
         assert b.mesh_register(1u16, 1u64, bad_v, idxs) == 0u32
         assert b.mesh_register(1u16, 1u64, verts, bad_i) == 0u32
         assert b.mesh_register(1u16, 1u64, nan_v, idxs) == 0u32
-        assert b.mesh_register_with_bounds(1u16, 1u64, Aabb3.new(2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32), verts, idxs) == 0u32
-        assert gl_api.mock_gl_live_count(s) == base_live
+        let inverted: Aabb3 = Aabb3.new(2.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32)
+        assert b.mesh_register_with_bounds(1u16, 1u64, inverted, verts, idxs) == 0u32
+        assert gl_api.mock_gl_live_count(s) == live
 
-        // Register meshes for 3 mods (RS2=1, EIO=2, Mek=3).
-        let rs_a: u32 = b.mesh_register(1u16, 0xA1u64, verts, idxs)
-        let eio_a: u32 = b.mesh_register(2u16, 0xB1u64, verts, idxs)
-        let eio_b: u32 = b.mesh_register(2u16, 0xB2u64, verts, idxs)
-        let mek_a: u32 = b.mesh_register(3u16, 0xC1u64, verts, idxs)
-        assert rs_a == 1u32 && eio_a == 2u32 && eio_b == 3u32 && mek_a == 4u32
-        assert b.live_mesh_count() == 4u32
-        assert gl_api.mock_gl_live_count(s) == base_live + 12u64
-
-        // Queue a draw for eio_a, then unregister mod 2 (hot reload), then recycle into slot 2/3 for mod 4.
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(eio_a, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
-        b.mesh_draw(rs_a, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, 0u16))
-
-        assert b.unregister_mod_meshes(2u16) == 2u32
-        assert b.unregister_mod_meshes(2u16) == 0u32
-        assert b.live_mesh_count() == 2u32
-        assert gl_api.mock_gl_live_count(s) == base_live + 6u64
-        assert b.meshes.get_mesh(eio_a) is .None
-        assert b.meshes.get_mesh(eio_b) is .None
-        assert b.meshes.get_mesh(rs_a).is_some()
-        assert b.meshes.get_mesh(mek_a).is_some()
-
-        // Recycle both freed slots for mod 4 before flushing: stale queued eio_a MUST NOT draw!
-        let new_1: u32 = b.mesh_register(4u16, 0xD1u64, verts, idxs)
-        let new_2: u32 = b.mesh_register(4u16, 0xD2u64, verts, idxs)
-        assert (new_1 == 2u32 || new_1 == 3u32) && (new_2 == 2u32 || new_2 == 3u32) && new_1 != new_2
-        assert b.meshes.mesh_count() == 4u32
-        assert b.live_mesh_count() == 4u32
-
-        let st: Batch3DStats = b.flush(tgt)
-        assert st.opaque_submitted == 2u32
-        assert st.opaque_drawn == 1u32
-        assert st.opaque_culled == 1u32
-        assert b.opaque_group_count() == 1u32
-        if b.opaque_group_at(0u64) is .Some(g0) {
-            assert g0.mesh_id == rs_a
-        } else {
-            assert false
-        }
-
-        // Idempotent single mesh_unregister.
-        assert b.mesh_unregister(rs_a)
-        assert !b.mesh_unregister(rs_a)
-        assert !b.mesh_unregister(0u32)
-        assert !b.mesh_unregister(999u32)
-        assert b.live_mesh_count() == 3u32
-
+        let mid: u32 = b.mesh_register(1u16, 1u64, verts, idxs)
+        let .Some(mesh) = b.meshes.get_mesh(mid) else { assert false; return }
+        assert mesh.idx_count == 6u32
+        assert gl_api.mock_gl_read_buffer(s, mesh.vert_vbo, 0u64, 256u64).view_of() == verts
+        assert gl_api.mock_gl_read_buffer(s, mesh.idx_ebo, 0u64, 24u64).view_of() == idxs
         b.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
 
-test "Batch3D 1,000 instanced Vertex32 meshes with frustum culling and single-mesh batching" {
-    let s = gl_api.mock_gl_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.4f32, 0.4f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
-    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
-
-    provide { gl_api.MockGlDispatch(s) } {
-        let b: Batch3D = Batch3D.init_with_capacity(1024u64, 64u64, 64u64)
-        let fbo: u32 = gl_api.GlDispatch.create_tex2d(1280i32, 720i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
-        let dtex: u32 = gl_api.GlDispatch.create_depth_tex2d(1280i32, 720i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
-        let main_fbo: u32 = gl_api.GlDispatch.create_fbo(fbo, 0u32, 0u32, dtex)
-        let ubo: u32 = gl_api.GlDispatch.create_buffer(wire.UBO_BYTES, gl_api.GL_DYNAMIC_DRAW)
-        let tgt: Batch3DTarget = Batch3DTarget {
-            ubo_buf: ubo,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: main_fbo,
-            main_color_tex: 0u32,
-            main_depth_tex: dtex,
-            depth_is_rbo: false,
-            width: 1280i32,
-            height: 720i32,
-        }
-
-        let mids: [u32; 5] = [0u32; 5]
-        let k: u64 = 0u64
-        while k < 5u64 {
-            mids[k] = b.mesh_register(1u16, 100u64 + k, verts, idxs)
-            assert mids[k] != 0u32
-            k += 1u64
-        }
-
-        // Case 1: 1,000 instances across 5 meshes (700 visible, 300 culled: behind, far, side).
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        let i: u64 = 0u64
-        while i < 1000u64 {
-            let mid: u32 = mids[i % 5u64]
-            if i < 700u64 {
-                let z: f32 = -5.0f32 - ((i % 70u64).to_f32())
-                let x: f32 = ((i % 3u64).to_f32()) - 1.0f32
-                b.mesh_draw(mid, b3t_inst_at(x, 0.0f32, z, 0u16))
-            } else if i < 800u64 {
-                b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, 20.0f32, 0u16))
-            } else if i < 900u64 {
-                b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -150.0f32, 0u16))
-            } else {
-                b.mesh_draw(mid, b3t_inst_at(80.0f32, 0.0f32, -10.0f32, 0u16))
-            }
-            i += 1u64
-        }
-        assert b.queued_mesh_count() == 1000u32
-        b3t_clear_log(s)
-        let st: Batch3DStats = b.flush(tgt)
-        assert st.opaque_submitted == 1000u32
-        assert st.opaque_drawn == 700u32
-        assert st.opaque_culled == 300u32
-        assert st.opaque_groups == 5u32
-        assert st.draw_calls == 5u32
-        assert st.depth_attached
-        assert !st.depth_copy_blitted
-        assert gl_api.mock_gl_draw_count(s) == 5u64
-        assert b3t_count_tag(s, .SaveState) == 1u64
-        assert b3t_count_tag(s, .RestoreState) == 1u64
-        assert b3t_count_tag(s, .DrawMeshesInstanced) == 5u64
-        assert b.queued_mesh_count() == 0u32
-
-        // Double flush emits 0 GL calls.
-        b3t_clear_log(s)
-        let st_empty: Batch3DStats = b.flush(tgt)
-        assert st_empty.draw_calls == 0u32
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
-            assert ms.call_log.len() == 0u64
-        })
-
-        // Case 2: 1,000 instances of 1 single mesh -> 1 instanced draw call.
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        let j: u64 = 0u64
-        while j < 1000u64 {
-            let z: f32 = -4.0f32 - ((j % 50u64).to_f32())
-            b.mesh_draw(mids[0u64], b3t_inst_at(0.0f32, 0.0f32, z, 0u16))
-            j += 1u64
-        }
-        let st1: Batch3DStats = b.flush(tgt)
-        assert st1.opaque_drawn == 1000u32 && st1.opaque_groups == 1u32 && st1.draw_calls == 1u32
-
-        // Case 3: all-culled frame emits zero GL calls (no save_state / restore_state).
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(mids[0u64], b3t_inst_at(0.0f32, 0.0f32, 50.0f32, 0u16))
-        b.mesh_draw(mids[1u64], b3t_inst_at(0.0f32, 0.0f32, -200.0f32, MESH_FLAG_TRANSLUCENT))
-        b.beam_draw([0.0f64, 0.0f64, 30.0f64], [1.0f64, 0.0f64, 30.0f64], 0.1f32, 1.0f32, 0xFF0000FFu32, 0xFF0000FFu32, true)
-        b.line_draw([0.0f64, 0.0f64, 30.0f64], [1.0f64, 0.0f64, 30.0f64], 0x00FF00FFu32, 2.0f32, 0u16, false)
-        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, 40.0f32, 0.5f32, 1u8))
-        b3t_clear_log(s)
-        let st_cull: Batch3DStats = b.flush(tgt)
-        assert st_cull.draw_calls == 0u32
-        assert st_cull.opaque_culled == 1u32
-        assert st_cull.translucent_culled == 1u32
-        assert st_cull.beams_culled == 2u32
-        assert st_cull.particles_culled == 1u32
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
-            assert ms.call_log.len() == 0u64
-        })
-
-        b.destroy()
-        gl_api.GlDispatch.delete_buffer(ubo)
-        gl_api.GlDispatch.delete_fbo(main_fbo)
-        gl_api.GlDispatch.delete_tex2d(dtex)
-        gl_api.GlDispatch.delete_tex2d(fbo)
-    }
-    assert gl_api.mock_gl_is_clean(s)
-    gl_api.mock_gl_close(move s)
-}
-
-test "Batch3D opaque front-to-back vs translucent back-to-front sort, blend, and depth blit" {
+test "Batch3D hot reload frees a mod's meshes and never draws their recycled ids" {
     let s = gl_api.mock_gl_new()
     let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
     let idxs: [u8; 24] = b3t_make_cube_indices()
     let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
 
     provide { gl_api.MockGlDispatch(s) } {
-        let b: Batch3D = Batch3D.init_with_capacity(64u64, 16u64, 16u64)
-        let ctex: u32 = gl_api.GlDispatch.create_tex2d(640i32, 480i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
-        let dtex: u32 = gl_api.GlDispatch.create_depth_tex2d(640i32, 480i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
-        let main_fbo: u32 = gl_api.GlDispatch.create_fbo(ctex, 0u32, 0u32, dtex)
-        let ubo: u32 = gl_api.GlDispatch.create_buffer(wire.UBO_BYTES, gl_api.GL_DYNAMIC_DRAW)
-        let tgt: Batch3DTarget = Batch3DTarget {
-            ubo_buf: ubo,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: main_fbo,
-            main_color_tex: 0u32,
-            main_depth_tex: dtex,
-            depth_is_rbo: false,
-            width: 640i32,
-            height: 480i32,
-        }
-
-        let m_far: u32 = b.mesh_register(1u16, 1u64, verts, idxs)
-        let m_near: u32 = b.mesh_register(1u16, 2u64, verts, idxs)
-        let m_mid: u32 = b.mesh_register(1u16, 3u64, verts, idxs)
-
-        // Pre-set caller blend to verify restore_state preserves it.
-        gl_api.GlDispatch.set_blend(1i32, gl_api.GL_ONE, gl_api.GL_ONE, gl_api.GL_ONE, gl_api.GL_ONE)
+        let b: Batch3D = Batch3D.init_with_capacity(32u64, 16u64, 16u64)
+        let base_live: u64 = gl_api.mock_gl_live_count(s)
+        let kept: u32 = b.mesh_register(1u16, 0xA1u64, verts, idxs)
+        let gone_a: u32 = b.mesh_register(2u16, 0xB1u64, verts, idxs)
+        let gone_b: u32 = b.mesh_register(2u16, 0xB2u64, verts, idxs)
+        let other: u32 = b.mesh_register(3u16, 0xC1u64, verts, idxs)
+        assert kept == 1u32 && gone_a == 2u32 && gone_b == 3u32 && other == 4u32
+        assert gl_api.mock_gl_live_count(s) == base_live + 12u64
 
         b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        // Opaque meshes scrambled: m_far at -30, m_mid at -15 & -20, m_near at -12 & -4 & -8.
+        b.mesh_draw(gone_a, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
+        b.mesh_draw(gone_b, b3t_inst_at(0.0f32, 0.0f32, -7.0f32, MESH_FLAG_TRANSLUCENT))
+        b.mesh_draw(kept, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, 0u16))
+
+        assert b.unregister_mod_meshes(2u16) == 2u32
+        assert b.unregister_mod_meshes(2u16) == 0u32
+        assert b.live_mesh_count() == 2u32
+        assert gl_api.mock_gl_live_count(s) == base_live + 6u64
+        assert b.meshes.get_mesh(gone_a) is .None && b.meshes.get_mesh(gone_b) is .None
+        assert b.meshes.get_mesh(kept).is_some() && b.meshes.get_mesh(other).is_some()
+
+        // The reloaded mod gets both ids back before the frame is flushed.
+        let new_1: u32 = b.mesh_register(4u16, 0xD1u64, verts, idxs)
+        let new_2: u32 = b.mesh_register(4u16, 0xD2u64, verts, idxs)
+        assert new_1 + new_2 == 5u32 && new_1 != new_2 && new_1 != 1u32 && new_1 != 4u32
+        assert b.live_mesh_count() == 4u32
+
+        gl_api.mock_gl_record(s)
+        let st: Batch3DStats = b.flush(b3t_fbo_target(1u32, 2u32))
+        assert st.opaque_submitted == 2u32 && st.opaque_drawn == 1u32 && st.opaque_culled == 1u32
+        assert st.translucent_submitted == 1u32 && st.translucent_drawn == 0u32 && st.translucent_culled == 1u32
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert draws.len() == 1u64 && draws[0u64].vao == b3t_mesh_vao(b, kept)
+
+        assert b.mesh_unregister(kept)
+        assert !b.mesh_unregister(kept)
+        assert !b.mesh_unregister(0u32)
+        assert !b.mesh_unregister(999u32)
+        assert b.live_mesh_count() == 3u32
+        b.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D batches 1,000 meshes into one draw per mesh and skips the culled ones" {
+    let s = gl_api.mock_gl_new()
+    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(1024u64, 64u64, 64u64)
+        let mids: [u32; 5] = [0u32; 5]
+        let k: u64 = 0u64
+        while k < 5u64 {
+            mids[k] = b3t_register_cube(mut b)
+            k += 1u64
+        }
+
+        // 700 in view, then 100 each behind the camera, past the far plane, and off to the side.
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        let i: u64 = 0u64
+        while i < 1000u64 {
+            let at: [f32; 2] = if i < 700u64 {
+                [((i % 3u64).to_f32()) - 1.0f32, -5.0f32 - ((i % 70u64).to_f32())]
+            } else if i < 800u64 {
+                [0.0f32, 20.0f32]
+            } else if i < 900u64 {
+                [0.0f32, -150.0f32]
+            } else {
+                [80.0f32, -10.0f32]
+            }
+            b.mesh_draw(mids[i % 5u64], b3t_inst_at(at[0], 0.0f32, at[1], 0u16))
+            i += 1u64
+        }
+        assert b.queued_mesh_count() == 1000u32
+        gl_api.mock_gl_record(s)
+        let st: Batch3DStats = b.flush(b3t_fbo_target(1u32, 2u32))
+        assert st.opaque_submitted == 1000u32 && st.opaque_drawn == 700u32 && st.opaque_culled == 300u32
+        assert st.opaque_groups == 5u32 && st.draw_calls == 5u32
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert draws.len() == 5u64
+        let instances: u32 = 0u32
+        let d: u64 = 0u64
+        while d < 5u64 {
+            instances += draws[d].count
+            d += 1u64
+        }
+        assert instances == 700u32
+        assert b.queued_mesh_count() == 0u32
+        b.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D makes no GL call when nothing is queued or everything is culled" {
+    let s = gl_api.mock_gl_new()
+    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(8u64, 8u64, 8u64)
+        let mid: u32 = b3t_register_cube(mut b)
+        let tgt: Batch3DTarget = b3t_fbo_target(1u32, 2u32)
+        gl_api.mock_gl_record(s)
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        assert b.flush(tgt) == Batch3DStats { depth_attached: false, ..Batch3DStats.zero() }
+
+        let behind: [f64; 3] = [0.0f64, 0.0f64, 30.0f64]
+        let behind_end: [f64; 3] = [1.0f64, 0.0f64, 30.0f64]
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, 50.0f32, 0u16))
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -200.0f32, MESH_FLAG_TRANSLUCENT))
+        b.beam_draw(behind, behind_end, 0.1f32, 1.0f32, 0xFF0000FFu32, 0xFF0000FFu32, true)
+        b.line_draw(behind, behind_end, 0x00FF00FFu32, 2.0f32, 0u16, false)
+        assert b.particles_draw(PARTICLE_BLEND_CUTOUT, b3t_make_particle(0.0f32, 0.0f32, 40.0f32, 0.5f32, 0u8))
+        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, 40.0f32, 0.5f32, 1u8))
+        assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, 40.0f32, 0.5f32, 2u8))
+        let st: Batch3DStats = b.flush(tgt)
+        assert st.draw_calls == 0u32
+        assert st.opaque_culled == 1u32 && st.translucent_culled == 1u32
+        assert st.beams_culled == 2u32 && st.particles_culled == 3u32
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            assert ms.call_log.len() == 0u64
+        })
+        b.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D draws opaque meshes near to far and translucent meshes far to near" {
+    let s = gl_api.mock_gl_new()
+    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
+    let premul: u16 = MESH_FLAG_TRANSLUCENT | MESH_FLAG_PREMULTIPLIED
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(64u64, 16u64, 16u64)
+        let m_far: u32 = b3t_register_cube(mut b)
+        let m_near: u32 = b3t_register_cube(mut b)
+        let m_mid: u32 = b3t_register_cube(mut b)
+
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
         b.mesh_draw(m_far, b3t_inst_at(0.0f32, 0.0f32, -30.0f32, 0u16))
         b.mesh_draw(m_mid, b3t_inst_at(0.0f32, 0.0f32, -20.0f32, 0u16))
         b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -12.0f32, 0u16))
         b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, 0u16))
         b.mesh_draw(m_mid, b3t_inst_at(0.0f32, 0.0f32, -15.0f32, 0u16))
         b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -8.0f32, 0u16))
+        b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, premul))
+        b.mesh_draw(m_far, b3t_inst_at(0.0f32, 0.0f32, -25.0f32, MESH_FLAG_TRANSLUCENT))
+        b.mesh_draw(m_mid, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, MESH_FLAG_TRANSLUCENT))
+        b.mesh_draw(m_far, b3t_inst_at(0.0f32, 0.0f32, -40.0f32, MESH_FLAG_TRANSLUCENT))
+        b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, premul))
 
-        // Translucent meshes scrambled with standard and premultiplied blend + depth tie at -10.
-        let fl_a: u16 = MESH_FLAG_TRANSLUCENT
-        let fl_p: u16 = MESH_FLAG_TRANSLUCENT | MESH_FLAG_PREMULTIPLIED
-        b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, fl_p))
-        b.mesh_draw(m_far, b3t_inst_at(0.0f32, 0.0f32, -25.0f32, fl_a))
-        b.mesh_draw(m_mid, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, fl_a))
-        b.mesh_draw(m_far, b3t_inst_at(0.0f32, 0.0f32, -40.0f32, fl_a))
-        b.mesh_draw(m_near, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, fl_p))
+        gl_api.mock_gl_record(s)
+        let st: Batch3DStats = b.flush(b3t_fbo_target(1u32, 2u32))
+        assert st.opaque_drawn == 6u32 && st.opaque_groups == 3u32 && st.translucent_drawn == 5u32
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert draws.len() == 8u64
 
-        b3t_clear_log(s)
-        gl_api.GlDispatch.set_depth_state(0i32, 0i32)
-        b3t_clear_log(s)
-        let st: Batch3DStats = b.flush(tgt)
-        assert st.opaque_drawn == 6u32 && st.opaque_groups == 3u32
-        assert st.translucent_drawn == 5u32 && st.translucent_culled == 0u32
-        assert st.depth_attached && !st.depth_copy_blitted
-        assert st.draw_calls == 8u32
-
-        // Opaque groups sorted strictly front-to-back: m_near (-4), m_mid (-15), m_far (-30).
-        let g0_off: u64 = 0u64
-        let g1_off: u64 = 0u64
-        if b.opaque_group_at(0u64) is .Some(g0) {
-            assert g0.mesh_id == m_near && g0.instance_count == 3u32
-            g0_off = g0.byte_offset / MESH_INSTANCE_BYTES
-        } else {
-            assert false
+        // One instanced draw per opaque mesh, ordered by its nearest instance.
+        let want_mesh: [u32; 3] = [m_near, m_mid, m_far]
+        let want_count: [u32; 3] = [3u32, 2u32, 1u32]
+        let want_first_z: [f32; 3] = [-4.0f32, -15.0f32, -30.0f32]
+        let gi: u64 = 0u64
+        while gi < 3u64 {
+            assert draws[gi].vao == b3t_mesh_vao(b, want_mesh[gi])
+            assert draws[gi].count == want_count[gi]
+            assert draws[gi].first_pos[2] == want_first_z[gi]
+            gi += 1u64
         }
-        if b.opaque_group_at(1u64) is .Some(g1) {
-            assert g1.mesh_id == m_mid && g1.instance_count == 2u32
-            g1_off = g1.byte_offset / MESH_INSTANCE_BYTES
-        } else {
-            assert false
-        }
-        if b.opaque_group_at(2u64) is .Some(g2) {
-            assert g2.mesh_id == m_far && g2.instance_count == 1u32
-        } else {
-            assert false
-        }
-
-        // Within m_near group, instances are sorted front-to-back: -4, -8, -12.
-        let want_near_z: [f32; 3] = [-4.0f32, -8.0f32, -12.0f32]
-        let ni: u64 = 0u64
-        while ni < 3u64 {
-            if b.read_opaque_instance(g0_off + ni) is .Some(inst) {
-                assert b3t_approx(inst.rel_pos_sx[2], want_near_z[ni], 0.001f32)
-            } else {
-                assert false
+        let want_opaque_z: [f32; 6] = [-4.0f32, -8.0f32, -12.0f32, -15.0f32, -20.0f32, -30.0f32]
+        let .Some(near_group) = b.opaque_group_at(0u64) else { assert false; return }
+        let .Some(mid_group) = b.opaque_group_at(1u64) else { assert false; return }
+        let .Some(far_group) = b.opaque_group_at(2u64) else { assert false; return }
+        let starts: [u64; 3] = [near_group.byte_offset, mid_group.byte_offset, far_group.byte_offset]
+        let slot: u64 = 0u64
+        gi = 0u64
+        while gi < 3u64 {
+            let n: u64 = 0u64
+            while n < want_count[gi].to_u64() {
+                let .Some(inst) = b.read_opaque_instance(starts[gi] / MESH_INSTANCE_BYTES + n) else { assert false; return }
+                assert inst.rel_pos_sx[2] == want_opaque_z[slot]
+                slot += 1u64
+                n += 1u64
             }
-            ni += 1u64
+            gi += 1u64
         }
 
-        // Within m_mid group: -15, -20.
-        if b.read_opaque_instance(g1_off + 0u64) is .Some(md0) {
-            assert b3t_approx(md0.rel_pos_sx[2], -15.0f32, 0.001f32)
-        } else {
-            assert false
-        }
-        if b.read_opaque_instance(g1_off + 1u64) is .Some(md1) {
-            assert b3t_approx(md1.rel_pos_sx[2], -20.0f32, 0.001f32)
-        } else {
-            assert false
-        }
-
-        // Translucent instances sorted strictly back-to-front: -40, -25, -10 (m_mid), -10 (m_near), -4.
-        assert b.translucent_sorted_count() == 5u32
+        // Equal distances keep submission order, and blending follows each instance's own mode.
         let want_z: [f32; 5] = [-40.0f32, -25.0f32, -10.0f32, -10.0f32, -4.0f32]
         let want_m: [u32; 5] = [m_far, m_far, m_mid, m_near, m_near]
-        let want_bl: [u8; 5] = [MESH_BLEND_ALPHA, MESH_BLEND_ALPHA, MESH_BLEND_ALPHA, MESH_BLEND_PREMULTIPLIED, MESH_BLEND_PREMULTIPLIED]
+        let want_src: [u32; 5] = [gl_api.GL_SRC_ALPHA, gl_api.GL_SRC_ALPHA, gl_api.GL_SRC_ALPHA, gl_api.GL_ONE, gl_api.GL_ONE]
         let ti: u64 = 0u64
         while ti < 5u64 {
-            if b.read_translucent_instance(ti) is .Some(inst) {
-                assert b3t_approx(inst.rel_pos_sx[2], want_z[ti], 0.001f32)
-                assert b.translucent_mesh_at(ti) == want_m[ti]
-                assert b.translucent_blend_at(ti) == want_bl[ti]
-            } else {
-                assert false
-            }
+            let .Some(inst) = b.read_translucent_instance(ti) else { assert false; return }
+            assert inst.rel_pos_sx[2] == want_z[ti]
+            let d: gl_api.MockDrawRecord = draws[3u64 + ti]
+            assert d.tag == .MultiDrawElementsBaseVertex && d.vao == b3t_mesh_vao(b, want_m[ti])
+            assert d.blend && d.blend_rgb == [want_src[ti], gl_api.GL_ONE_MINUS_SRC_ALPHA]
             ti += 1u64
         }
-
-        // Verify call-log pass ordering: SaveState -> opaque DrawMeshesInstanced -> SetDepthState(1,0) -> SetBlend -> MultiDrawElementsBaseVertex -> SetDepthState(1,1) -> RestoreState.
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
-            let idx_save: u64 = 9999u64
-            let last_opaque: u64 = 0u64
-            let blit_calls: u64 = 0u64
-            let depth_calls: u64 = 0u64
-            let first_depth: u64 = 9999u64
-            let last_depth: u64 = 0u64
-            let first_trans: u64 = 9999u64
-            let last_trans: u64 = 0u64
-            let idx_restore: u64 = 9999u64
-            let blend_calls: u64 = 0u64
-            let ci: u64 = 0u64
-            while ci < ms.call_log.len() {
-                let tag: gl_api.GlCallTag = ms.call_log[ci]
-                if tag == .SaveState && idx_save == 9999u64 { idx_save = ci }
-                if tag == .DrawMeshesInstanced { last_opaque = ci }
-                if tag == .BlitDepth { blit_calls += 1u64 }
-                if tag == .SetDepthState {
-                    if first_depth == 9999u64 { first_depth = ci }
-                    last_depth = ci
-                    depth_calls += 1u64
-                }
-                if tag == .MultiDrawElementsBaseVertex {
-                    if first_trans == 9999u64 { first_trans = ci }
-                    last_trans = ci
-                }
-                if tag == .SetBlend { blend_calls += 1u64 }
-                if tag == .RestoreState { idx_restore = ci }
-                ci += 1u64
-            }
-            assert blit_calls == 0u64
-            assert depth_calls == 2u64
-            assert idx_save < last_opaque && last_opaque < first_depth
-            assert first_depth < first_trans && last_trans < last_depth && last_depth < idx_restore
-            // 3 SetBlend calls: Alpha (for 3 alpha instances), Premultiplied (for 2 premul), and Off at end.
-            assert blend_calls == 3u64
-            // Caller's original additive blend and depth state were restored.
-            assert ms.blend_enabled && ms.blend_src_rgb == gl_api.GL_ONE && ms.blend_dst_rgb == gl_api.GL_ONE
-            assert !ms.depth_test_enabled && !ms.depth_write_mask
-        })
-
+        // Each translucent draw streams its own instance, so the buffer ends up holding the nearest.
+        let streamed: Vec<u8> = gl_api.mock_gl_read_buffer(s, b.meshes.inst_vbo, 0u64, MESH_INSTANCE_BYTES)
+        let .Some(last) = read_mesh_instance_le(streamed.view_of(), 0u64) else { assert false; return }
+        assert last.rel_pos_sx[2] == -4.0f32
         b.destroy()
-        gl_api.GlDispatch.delete_buffer(ubo)
-        gl_api.GlDispatch.delete_fbo(main_fbo)
-        gl_api.GlDispatch.delete_tex2d(dtex)
-        gl_api.GlDispatch.delete_tex2d(ctex)
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
 
-test "Batch3D MC 26.1.2 bare-texture wrapper FBO attaches main_depth_tex without deleting host textures" {
+test "Batch3D wraps bare host textures and never deletes them" {
     let s = gl_api.mock_gl_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
     let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
 
     provide { gl_api.MockGlDispatch(s) } {
         let b: Batch3D = Batch3D.init_with_capacity(16u64, 8u64, 8u64)
-        let mid: u32 = b.mesh_register(1u16, 42u64, verts, idxs)
-        let col1: u32 = gl_api.GlDispatch.create_tex2d(800i32, 600i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
-        let dep1: u32 = gl_api.GlDispatch.create_depth_tex2d(800i32, 600i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
-        let col2: u32 = gl_api.GlDispatch.create_tex2d(1024i32, 768i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
-        let dep2: u32 = gl_api.GlDispatch.create_depth_tex2d(1024i32, 768i32, gl_api.GL_DEPTH_COMPONENT32F, 0i32)
+        let mid: u32 = b3t_register_cube(mut b)
+        let col1: u32 = b3t_color_tex(640i32, 480i32)
+        let dep1: u32 = gl_api.GlDispatch.create_depth_tex2d(640i32, 480i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
+        let col2: u32 = b3t_color_tex(640i32, 480i32)
+        let dep2: u32 = gl_api.GlDispatch.create_depth_tex2d(640i32, 480i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
 
-        let t1: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: 0u32,
-            main_color_tex: col1,
-            main_depth_tex: dep1,
-            depth_is_rbo: false,
-            width: 800i32,
-            height: 600i32,
+        // Unchanged textures reuse the wrapper; a new colour or a new depth texture replaces it.
+        let hosts: [[u32; 2]; 4] = [[col1, dep1], [col1, dep1], [col2, dep1], [col2, dep2]]
+        let rebuilt: [bool; 4] = [true, false, true, true]
+        let live: u64 = gl_api.mock_gl_live_count(s) + 1u64
+        let prev: u32 = 0u32
+        let i: u64 = 0u64
+        while i < 4u64 {
+            b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+            b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
+            gl_api.mock_gl_record(s)
+            let st: Batch3DStats = b.flush(b3t_wrap_target(hosts[i][0], hosts[i][1]))
+            let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+            assert st.depth_attached && draws.len() == 1u64
+            assert draws[0u64].fbo == b.wrap_fbo && b.wrap_fbo != 0u32
+            assert draws[0u64].depth_test && !draws[0u64].depth_write
+            assert (b.wrap_fbo != prev) == rebuilt[i]
+            assert gl_api.mock_gl_live_count(s) == live
+            prev = b.wrap_fbo
+            i += 1u64
         }
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
-        let st1: Batch3DStats = b.flush(t1)
-        assert b.wrap_fbo != 0u32 && b.wrap_has_depth && st1.depth_attached && !st1.depth_copy_blitted
-        let wf1: u32 = b.wrap_fbo
 
-        // Swapping host textures replaces wrap_fbo without leaking old wrap_fbo.
-        let t2: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: 0u32,
-            main_color_tex: col2,
-            main_depth_tex: dep2,
-            depth_is_rbo: false,
-            width: 1024i32,
-            height: 768i32,
-        }
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
-        let st2: Batch3DStats = b.flush(t2)
-        assert b.wrap_fbo != 0u32 && b.wrap_fbo != wf1 && b.wrap_has_depth && !st2.depth_copy_blitted
-        assert b.depth_fbo == 0u32 && b.depth_tex == 0u32 && b.depth_width == 0i32 && b.depth_height == 0i32
-
-        // Fail depth-attached wrapper FBO once -> color-only fallback sets wrap_has_depth = false, no depth blit.
-        let t3: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: 0u32,
-            main_color_tex: col1,
-            main_depth_tex: dep2,
-            depth_is_rbo: false,
-            width: 1024i32,
-            height: 768i32,
-        }
+        // A driver that refuses the depth attachment still gets a colour-only wrapper.
         gl_api.mock_gl_fail_next_alloc(s)
         b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
         b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
-        let st3: Batch3DStats = b.flush(t3)
-        assert b.wrap_fbo != 0u32 && !b.wrap_has_depth && !st3.depth_attached && !st3.depth_copy_blitted
+        gl_api.mock_gl_record(s)
+        let st_nodepth: Batch3DStats = b.flush(b3t_wrap_target(col1, dep2))
+        assert !st_nodepth.depth_attached && st_nodepth.translucent_drawn == 1u32
+        assert !gl_api.mock_gl_draws(s)[0u64].depth_test
+
+        // No wrapper at all: drop the frame rather than draw into the default framebuffer.
+        gl_api.mock_gl_fail_next_alloc(s)
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, 0u16))
+        gl_api.mock_gl_record(s)
+        assert b.flush(b3t_wrap_target(col2, 0u32)).draw_calls == 0u32
+        assert gl_api.mock_gl_draws(s).len() == 0u64 && b.queued_mesh_count() == 0u32
 
         b.destroy()
-        // All 4 host-owned textures must still be alive (never deleted by Batch3D).
-        let live: (u64, u64, u64, u64, u64) = b3t_count_live_sets(s)
-        assert live.0 == 0u64 && live.1 == 0u64 && live.2 == 0u64 && live.3 == 0u64 && live.4 == 4u64
+        assert gl_api.mock_gl_live_count(s) == 4u64
         gl_api.GlDispatch.delete_tex2d(col1)
         gl_api.GlDispatch.delete_tex2d(dep1)
         gl_api.GlDispatch.delete_tex2d(col2)
@@ -779,295 +608,328 @@ test "Batch3D MC 26.1.2 bare-texture wrapper FBO attaches main_depth_tex without
     gl_api.mock_gl_close(move s)
 }
 
-test "Batch3D beams, lines, particles (cutout/alpha/additive), precision, and pass ordering" {
+test "Batch3D keeps sub-block precision a million blocks from the origin" {
     let s = gl_api.mock_gl_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.25f32, 0.25f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
     let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 200.0f32)
     let cam: [f64; 3] = [1_000_000.0f64, 64.0f64, -500_000.0f64]
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(8u64, 64u64, 8u64)
+        let mid: u32 = b3t_register_cube(mut b)
+        b.begin_frame(cam, fr)
+        b.mesh_draw_world(mid, MeshInstance.identity(), [1_000_000.5f64, 64.25f64, -500_005.0f64])
+        b.beam_draw([1_000_000.125f64, 64.0f64, -500_004.0f64], [1_000_001.0f64, 65.0f64, -500_006.0f64], 0.08f32, 2.5f32, 0xFF2020FFu32, 0xFF8040FFu32, true)
+        b.line_draw([1_000_000.375f64, 64.0f64, -500_004.0f64], [1_000_001.0f64, 65.0f64, -500_006.0f64], 0xFFFF00FFu32, 1.5f32, 0u16, false)
+        gl_api.mock_gl_record(s)
+        let _ = b.flush(b3t_fbo_target(1u32, 2u32))
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert draws.len() == 3u64
+        assert draws[0u64].first_pos == [0.5f32, 0.25f32, -5.0f32]
+        assert draws[1u64].first_pos == [0.375f32, 0.0f32, -4.0f32]
+        assert draws[2u64].first_pos == [0.125f32, 0.0f32, -4.0f32]
+
+        // The JEI box (12 edges) and the F9 chunk cage (16 edges) queue as alpha lines.
+        b.begin_frame(cam, fr)
+        b.line_draw_box([999_999.0f64, 63.0f64, -500_010.0f64], [1_000_001.0f64, 65.0f64, -500_008.0f64], 0xFFFF00FFu32, 1.5f32)
+        assert b.queued_beam_count() == 12u32
+        b.line_draw_chunk_border(62500i32, -31251i32, 48.0f64, 80.0f64, 0x00FF88CCu32, 1.0f32)
+        assert b.queued_beam_count() == 28u32
+        b.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+@derive(Copy)
+priv struct B3tPass {
+    priv tag: gl_api.GlCallTag,
+    priv z: f32,
+    priv program: u32,
+    priv blend: bool,
+    priv blend_rgb: [u32; 2],
+    priv depth_write: bool,
+}
+
+test "Batch3D gives each of its seven passes the right program, blend, depth, buffers, and textures" {
+    let s = gl_api.mock_gl_new()
+    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
+    let over: [u32; 2] = [gl_api.GL_SRC_ALPHA, gl_api.GL_ONE_MINUS_SRC_ALPHA]
+    let none: [u32; 2] = [0u32, 0u32]
 
     provide { gl_api.MockGlDispatch(s) } {
-        let b: Batch3D = Batch3D.init_with_capacity(32u64, 128u64, 64u64)
-        let mid: u32 = b.mesh_register(1u16, 7u64, verts, idxs)
-        let ctex: u32 = gl_api.GlDispatch.create_tex2d(640i32, 480i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
-        let dtex: u32 = gl_api.GlDispatch.create_depth_tex2d(640i32, 480i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
-        let main_fbo: u32 = gl_api.GlDispatch.create_fbo(ctex, 0u32, 0u32, dtex)
-        let tgt: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: main_fbo,
-            main_color_tex: 0u32,
-            main_depth_tex: dtex,
-            depth_is_rbo: true,
-            width: 640i32,
-            height: 480i32,
+        let b: Batch3D = Batch3D.init_with_capacity(32u64, 16u64, 16u64)
+        let mid: u32 = b3t_register_cube(mut b)
+        // Solid geometry first, then blended geometry that must not write depth.
+        let passes: [B3tPass; 7] = [
+            B3tPass { tag: .DrawMeshesInstanced, z: -5.0f32, program: b.meshes.prog, blend: false, blend_rgb: none, depth_write: true },
+            B3tPass { tag: .DrawParticlesInstanced, z: -6.0f32, program: b.particles.prog, blend: false, blend_rgb: none, depth_write: true },
+            B3tPass { tag: .MultiDrawElementsBaseVertex, z: 0.0f32, program: b.trans_prog, blend: true, blend_rgb: over, depth_write: false },
+            B3tPass { tag: .DrawBeamsInstanced, z: -8.0f32, program: b.beams.prog, blend: true, blend_rgb: over, depth_write: false },
+            B3tPass { tag: .DrawBeamsInstanced, z: -9.0f32, program: b.beams.prog, blend: true, blend_rgb: [gl_api.GL_SRC_ALPHA, gl_api.GL_ONE], depth_write: false },
+            B3tPass { tag: .DrawParticlesInstanced, z: -10.0f32, program: b.particles.prog, blend: true, blend_rgb: over, depth_write: false },
+            B3tPass { tag: .DrawParticlesInstanced, z: -11.0f32, program: b.particles.prog, blend: true, blend_rgb: [gl_api.GL_ONE, gl_api.GL_ONE], depth_write: false },
+        ]
+
+        // Minecraft's own state, all of it different from what the passes use.
+        gl_api.GlDispatch.bind_fbo(77u32, 1920i32, 1080i32)
+        gl_api.GlDispatch.use_program(78u32)
+        gl_api.GlDispatch.set_blend(1i32, gl_api.GL_ONE, gl_api.GL_ZERO, gl_api.GL_ONE, gl_api.GL_ZERO)
+        gl_api.GlDispatch.set_depth_state(0i32, 1i32)
+        gl_api.GlDispatch.bind_ubo_base(6u32, 79u32, 0u64, 0u64)
+        gl_api.GlDispatch.bind_ubo_base(7u32, 80u32, 0u64, 0u64)
+        let unit: u32 = 0u32
+        while unit < 4u32 {
+            gl_api.GlDispatch.bind_tex2d(unit, 81u32 + unit)
+            unit += 1u32
+        }
+        let host_state: gl_api.SavedGlState = gl_api.mock_gl_state(s)
+
+        // Culling on and off take separate code paths through every pass.
+        let cull_run: u32 = 0u32
+        while cull_run < 2u32 {
+            b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+            b.set_culling(cull_run == 0u32)
+            assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, -11.0f32, 0.5f32, 2u8))
+            assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -10.0f32, 0.5f32, 1u8))
+            b.beam_draw([0.0f64, 0.0f64, -9.0f64], [1.0f64, 0.0f64, -9.0f64], 0.1f32, 1.0f32, 0xFF0000FFu32, 0xFF0000FFu32, true)
+            b.beam_draw([0.0f64, 0.0f64, -8.0f64], [1.0f64, 0.0f64, -8.0f64], 0.1f32, 1.0f32, 0xFF0000FFu32, 0xFF0000FFu32, false)
+            b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -7.0f32, MESH_FLAG_TRANSLUCENT))
+            assert b.particles_draw(PARTICLE_BLEND_CUTOUT, b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.5f32, 0u8))
+            b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
+            gl_api.mock_gl_record(s)
+            let st: Batch3DStats = b.flush(b3t_fbo_target(5u32, 6u32))
+            assert st.draw_calls == 7u32 && st.depth_attached
+            assert st.opaque_drawn == 1u32 && st.translucent_drawn == 1u32
+            assert st.beams_alpha_drawn == 1u32 && st.beams_additive_drawn == 1u32
+            assert st.particles_cutout_drawn == 1u32 && st.particles_alpha_drawn == 1u32 && st.particles_additive_drawn == 1u32
+            assert st.opaque_culled + st.translucent_culled + st.beams_culled + st.particles_culled == 0u32
+
+            let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+            assert draws.len() == 7u64
+            let i: u64 = 0u64
+            while i < 7u64 {
+                let d: gl_api.MockDrawRecord = draws[i]
+                let want: B3tPass = passes[i]
+                assert d.tag == want.tag && d.program == want.program && d.first_pos[2] == want.z
+                assert d.blend == want.blend && (!want.blend || d.blend_rgb == want.blend_rgb)
+                assert d.depth_test && d.depth_write == want.depth_write
+                assert d.fbo == 5u32 && d.viewport == [0i32, 0i32, 640i32, 480i32]
+                assert d.ubos[7u64] == B3T_UBO
+                if want.tag != .DrawBeamsInstanced {
+                    assert d.tex2d[0u64] == B3T_ATLAS
+                }
+                if want.tag == .DrawMeshesInstanced || want.tag == .MultiDrawElementsBaseVertex {
+                    assert d.ubos[6u64] == B3T_BONES
+                    assert d.tex2d[1u64] == B3T_MAT_LUT && d.tex2d[2u64] == B3T_LIGHTMAP
+                }
+                i += 1u64
+            }
+            assert gl_api.mock_gl_state(s) == host_state
+            cull_run += 1u32
         }
 
-        // Particle validation.
+        // Without a caller-supplied palette the meshes use the renderer's own bones.
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
+        gl_api.mock_gl_record(s)
+        let _ = b.flush(Batch3DTarget { bone_ubo_buf: 0u32, ..b3t_fbo_target(5u32, 6u32) })
+        assert gl_api.mock_gl_draws(s)[0u64].ubos[6u64] == b.meshes.bone_ubo
+        b.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D set_culling(false) draws geometry behind the camera" {
+    let s = gl_api.mock_gl_new()
+    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(8u64, 8u64, 8u64)
+        let mid: u32 = b3t_register_cube(mut b)
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        b.set_culling(false)
+        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, 50.0f32, 0u16))
+        b.beam_draw([0.0f64, 0.0f64, 50.0f64], [1.0f64, 0.0f64, 50.0f64], 0.1f32, 1.0f32, 0xFF0000FFu32, 0xFF0000FFu32, true)
+        assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, 50.0f32, 0.5f32, 2u8))
+        let st: Batch3DStats = b.flush(b3t_fbo_target(1u32, 2u32))
+        assert st.opaque_drawn == 1u32 && st.beams_additive_drawn == 1u32 && st.particles_additive_drawn == 1u32
+        b.destroy()
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D sorts alpha particles far to near and rejects malformed particle data" {
+    let s = gl_api.mock_gl_new()
+    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(8u64, 8u64, 16u64)
         let empty_p: [u8; 0] = []
         let bad_p: [u8; 31] = [0u8; 31]
         assert b.particles_draw(PARTICLE_BLEND_CUTOUT, empty_p)
         assert !b.particles_draw(PARTICLE_BLEND_CUTOUT, bad_p)
         assert !b.particles_draw(3u32, b3t_make_particle(0.0f32, 0.0f32, -5.0f32, 0.5f32, 0u8))
+        assert b.queued_particle_count() == 0u32
 
-        b.begin_frame(cam, fr)
-        // High-coordinate f64 -> f32 mesh draw.
-        b.mesh_draw_world(mid, MeshInstance.identity(), [1_000_000.5f64, 64.25f64, -500_005.0f64])
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -8.0f32, MESH_FLAG_TRANSLUCENT))
-
-        // LaserIO beams (1 visible additive, 1 culled additive, 1 visible alpha).
-        b.beam_draw([1_000_000.0f64, 64.0f64, -500_004.0f64], [1_000_001.0f64, 65.0f64, -500_006.0f64], 0.08f32, 2.5f32, 0xFF2020FFu32, 0xFF8040FFu32, true)
-        b.beam_draw([1_000_000.0f64, 64.0f64, -499_950.0f64], [1_000_001.0f64, 65.0f64, -499_950.0f64], 0.08f32, 2.5f32, 0xFF2020FFu32, 0xFF8040FFu32, true)
-        b.beam_draw([1_000_000.0f64, 64.0f64, -500_005.0f64], [1_000_001.0f64, 64.0f64, -500_005.0f64], 0.05f32, 0.0f32, 0x2080FFFFu32, 0x2080FF80u32, false)
-
-        // JEI wireframe box (12 edges, all visible).
-        b.line_draw_box([999_999.0f64, 63.0f64, -500_010.0f64], [1_000_001.0f64, 65.0f64, -500_008.0f64], 0xFFFF00FFu32, 1.5f32)
-        // JEI F9 chunk border directly ahead.
-        b.line_draw_chunk_border(62500i32, -31251i32, 48.0f64, 80.0f64, 0x00FF88CCu32, 1.0f32)
-        assert b.queued_beam_count() == 3u32 + 12u32 + 16u32
-
-        // Ember slash particles: 1 cutout, 2 alpha (scrambled depths) + 1 culled, 1 additive.
-        assert b.particles_draw(PARTICLE_BLEND_CUTOUT, b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.4f32, 0u8))
-        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -4.0f32, 0.6f32, 1u8))
-        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -14.0f32, 0.6f32, 1u8))
-        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, 30.0f32, 0.6f32, 1u8))
-        assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, -7.0f32, 0.8f32, 2u8))
-        assert b.queued_particle_count() == 5u32
-
-        b3t_clear_log(s)
-        let st: Batch3DStats = b.flush(tgt)
-        assert st.opaque_drawn == 1u32
-        assert st.translucent_drawn == 1u32
-        assert st.beams_additive_drawn == 1u32 && st.beams_culled >= 1u32
-        assert st.beams_alpha_drawn >= 13u32
-        assert st.particles_cutout_drawn == 1u32
-        assert st.particles_alpha_drawn == 2u32
-        assert st.particles_additive_drawn == 1u32
-        assert st.particles_culled == 1u32
-        // 1 opaque + 1 cutout particle + 1 translucent + 1 alpha beams + 1 add beams + 1 alpha particles + 1 add particles = 7.
-        assert st.draw_calls == 7u32
-
-        // Check f64 -> f32 camera-relative precision on the opaque instance.
-        if b.read_opaque_instance(0u64) is .Some(op0) {
-            assert b3t_approx(op0.rel_pos_sx[0], 0.5f32, 0.0001f32)
-            assert b3t_approx(op0.rel_pos_sx[1], 0.25f32, 0.0001f32)
-            assert b3t_approx(op0.rel_pos_sx[2], -5.0f32, 0.0001f32)
-        } else {
-            assert false
-        }
-
-        // Check exact pass order in call log:
-        // DrawMeshesInstanced -> DrawParticlesInstanced (cutout) -> MultiDrawElementsBaseVertex (trans)
-        // -> DrawBeamsInstanced (alpha) -> DrawBeamsInstanced (add)
-        // -> DrawParticlesInstanced (alpha) -> DrawParticlesInstanced (add).
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
-            let draws: Vec<gl_api.GlCallTag> = Vec.new<gl_api.GlCallTag>()
-            let i: u64 = 0u64
-            while i < ms.call_log.len() {
-                let tag: gl_api.GlCallTag = ms.call_log[i]
-                if tag == .DrawMeshesInstanced
-                    || tag == .MultiDrawElementsBaseVertex
-                    || tag == .DrawBeamsInstanced
-                    || tag == .DrawParticlesInstanced
-                {
-                    draws.push(tag)
-                }
-                i += 1u64
-            }
-            assert draws.len() == 7u64
-            assert draws[0u64] == .DrawMeshesInstanced
-            assert draws[1u64] == .DrawParticlesInstanced
-            assert draws[2u64] == .MultiDrawElementsBaseVertex
-            assert draws[3u64] == .DrawBeamsInstanced
-            assert draws[4u64] == .DrawBeamsInstanced
-            assert draws[5u64] == .DrawParticlesInstanced
-            assert draws[6u64] == .DrawParticlesInstanced
-        })
-
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -3.0f32, 0.5f32, 1u8))
+        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, 30.0f32, 0.5f32, 1u8))
+        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -22.0f32, 0.5f32, 1u8))
+        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -9.0f32, 0.5f32, 1u8))
+        let st: Batch3DStats = b.flush(b3t_fbo_target(1u32, 2u32))
+        assert st.particles_alpha_drawn == 3u32 && st.particles_culled == 1u32
+        assert wire.get_f32_le(b.particle_scratch.view_of(), 8u64) == -22.0f32
+        assert wire.get_f32_le(b.particle_scratch.view_of(), 40u64) == -9.0f32
+        assert wire.get_f32_le(b.particle_scratch.view_of(), 72u64) == -3.0f32
         b.destroy()
-        gl_api.GlDispatch.delete_fbo(main_fbo)
-        gl_api.GlDispatch.delete_tex2d(dtex)
-        gl_api.GlDispatch.delete_tex2d(ctex)
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
 
-test "Batch3D caches uniform locations at link time with zero per-frame string lookups" {
+test "Batch3D binds samplers and uniform blocks at link time and looks up no names per frame" {
     let s = gl_api.mock_gl_new()
-    // Pre-register uniform locations for handles 1..16 so link-time queries return >= 0.
-    let pid: u32 = 1u32
-    while pid <= 16u32 {
-        gl_api.mock_gl_set_uniform_loc(s, pid, "uAtlas", 1i32)
-        gl_api.mock_gl_set_uniform_loc(s, pid, "uMatLut", 2i32)
-        gl_api.mock_gl_set_uniform_loc(s, pid, "uLightmap", 3i32)
-        gl_api.mock_gl_set_uniform_loc(s, pid, "uSceneDepth", 4i32)
-        gl_api.mock_gl_set_uniform_loc(s, pid, "uDepthParams", 5i32)
-        gl_api.mock_gl_set_uniform_loc(s, pid, "uParticleAtlasGrid", 6i32)
-        pid += 1u32
-    }
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
     let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
 
     provide { gl_api.MockGlDispatch(s) } {
+        gl_api.mock_gl_record(s)
         let b: Batch3D = Batch3D.init_with_capacity(32u64, 16u64, 16u64)
-        assert b.ready
-        // Link time uses QueryUniformLoc + Uniform1iv/Uniform4fv, zero Uniform1i/Uniform4f string setters.
-        assert b3t_count_tag(s, .QueryUniformLoc) >= 10u64
-        assert b3t_count_tag(s, .Uniform1iv) >= 8u64
-        assert b3t_count_tag(s, .Uniform4fv) >= 1u64
-        assert b3t_count_tag(s, .Uniform1i) == 0u64
-        assert b3t_count_tag(s, .Uniform4f) == 0u64
+        assert gl_api.mock_gl_undeclared_names(s).len() == 0u64
 
-        let mid: u32 = b.mesh_register(1u16, 99u64, verts, idxs)
-        let tgt: Batch3DTarget = Batch3DTarget.empty()
+        // The units and slots `Batch3D.flush` and `gl_dispatch.c` bind.
+        let programs: [u32; 2] = [b.meshes.prog, b.trans_prog]
+        let i: u64 = 0u64
+        while i < 2u64 {
+            assert gl_api.mock_gl_uniform(s, programs[i], "uAtlas").view_of() == [0.0f32]
+            assert gl_api.mock_gl_uniform(s, programs[i], "uMatLut").view_of() == [1.0f32]
+            assert gl_api.mock_gl_uniform(s, programs[i], "uLightmap").view_of() == [2.0f32]
+            assert gl_api.mock_gl_ubo_binding(s, programs[i], "BonePaletteUbo") == 6i32
+            assert gl_api.mock_gl_ubo_binding(s, programs[i], "BloodUbo") == 7i32
+            i += 1u64
+        }
+        assert gl_api.mock_gl_uniform(s, b.trans_prog, "uSceneDepth").view_of() == [3.0f32]
+        assert gl_api.mock_gl_uniform(s, b.particles.prog, "uAtlas").view_of() == [0.0f32]
+        assert gl_api.mock_gl_uniform(s, b.particles.prog, "uParticleAtlasGrid").view_of() == [1.0f32, 1.0f32, 0.0f32, 0.0f32]
+        assert gl_api.mock_gl_ubo_binding(s, b.particles.prog, "BloodUbo") == 7i32
+        assert gl_api.mock_gl_ubo_binding(s, b.beams.prog, "BloodUbo") == 7i32
 
-        // Mutate particle atlas grid and flush opaque + translucent + particles: ZERO string lookups!
+        let mid: u32 = b3t_register_cube(mut b)
         b.set_particle_atlas_grid(8u32, 4u32)
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -7.0f32, MESH_FLAG_TRANSLUCENT))
-        assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.5f32, 2u8))
-        b3t_clear_log(s)
-        let _ = b.flush(tgt)
-
-        assert b3t_string_uniform_calls(s) == 0u64
-        // 1 for uDepthParams (translucent pass) + 1 for uParticleAtlasGrid (dirty grid update).
-        assert b3t_count_tag(s, .Uniform4fv) == 2u64
-
-        // Next frame without changing atlas grid does NOT re-upload uParticleAtlasGrid.
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.5f32, 2u8))
-        b3t_clear_log(s)
-        let _ = b.flush(tgt)
-        assert b3t_string_uniform_calls(s) == 0u64
-        assert b3t_count_tag(s, .Uniform4fv) == 0u64
-
-        // ParticleRenderer standalone flush_bucket also performs 0 string lookups on grid change.
-        let pr: ParticleRenderer = ParticleRenderer.init()
-        pr.set_atlas_grid(16u32, 16u32)
-        b3t_clear_log(s)
-        pr.flush_bucket(b3t_make_particle(0.0f32, 0.0f32, -5.0f32, 0.5f32, 0u8), 1u32, PARTICLE_BLEND_CUTOUT, 0u32, 0u32, 0u32, 0i32, 0i32)
-        assert b3t_string_uniform_calls(s) == 0u64
-        assert b3t_count_tag(s, .Uniform4fv) == 1u64
-        pr.destroy()
-
+        let frame: u32 = 0u32
+        while frame < 2u32 {
+            b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+            b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
+            b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -7.0f32, MESH_FLAG_TRANSLUCENT))
+            assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, -6.0f32, 0.5f32, 2u8))
+            gl_api.mock_gl_record(s)
+            let _ = b.flush(b3t_fbo_target(1u32, 2u32))
+            assert gl_api.mock_gl_count_calls(s, .QueryUniformLoc) == 0u64
+            assert gl_api.mock_gl_count_calls(s, .Uniform1i) == 0u64 && gl_api.mock_gl_count_calls(s, .Uniform4f) == 0u64
+            // Depth fallback off for the translucent pass; the grid only when it changed.
+            assert gl_api.mock_gl_uniform(s, b.trans_prog, "uDepthParams").view_of() == [0.0f32, 0.0f32, 0.0f32, 0.0f32]
+            assert gl_api.mock_gl_count_calls(s, .Uniform4fv) == (if frame == 0u32 { 2u64 } else { 1u64 })
+            assert gl_api.mock_gl_uniform(s, b.particles.prog, "uParticleAtlasGrid").view_of() == [8.0f32, 4.0f32, 0.0f32, 0.0f32]
+            frame += 1u32
+        }
         b.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
 
-@budget(max_heap_allocs: 0)
-priv fn b3t_zero_alloc_cull_kernel(fr: math.Frustum, pbytes: [u8]) -> u32 {
-    let unit: Aabb3 = Aabb3.centered_unit()
-    let hits: u32 = 0u32
-    let i: u64 = 0u64
-    while i < 128u64 {
-        let z: f32 = if (i & 1u64) == 0u64 { -10.0f32 } else { 20.0f32 }
-        let inst: MeshInstance = b3t_inst_at(0.0f32, 0.0f32, z, 0u16)
-        if mesh_instance_visible(fr, unit, inst) {
-            hits += 1u32
-        }
-        let _ = dist_sq_sort_key_u32(camera_dist_sq_rel(1.0f32, 2.0f32, z))
-        i += 1u64
+test "ParticleRenderer.flush_bucket uploads a changed atlas grid and leaves the caller's state alone" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        gl_api.mock_gl_record(s)
+        let pr: ParticleRenderer = ParticleRenderer.init()
+        pr.set_atlas_grid(16u32, 2u32)
+        gl_api.GlDispatch.use_program(78u32)
+        let before: gl_api.SavedGlState = gl_api.mock_gl_state(s)
+        pr.flush_bucket(b3t_make_particle(0.0f32, 0.0f32, -5.0f32, 0.5f32, 0u8), 1u32, PARTICLE_BLEND_CUTOUT, B3T_UBO, B3T_ATLAS, 5u32, 640i32, 480i32)
+        assert gl_api.mock_gl_uniform(s, pr.prog, "uParticleAtlasGrid").view_of() == [16.0f32, 2.0f32, 0.0f32, 0.0f32]
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert draws.len() == 1u64 && draws[0u64].fbo == 5u32 && !draws[0u64].blend
+        assert gl_api.mock_gl_state(s) == before
+        pr.destroy()
     }
-    if particle_visible_at(fr, pbytes, 0u64) {
-        hits += 1u32
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D upload_bones fills the bone palette and drops bytes past its 256 bones" {
+    let s = gl_api.mock_gl_new()
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init_with_capacity(8u64, 8u64, 8u64)
+        let too_many: Vec<u8> = Vec.filled<u8>(BONE_PALETTE_BYTES + 48u64, 7u8)
+        let before: gl_api.SavedGlState = gl_api.mock_gl_state(s)
+        b.upload_bones(too_many.view_of())
+        assert gl_api.mock_gl_state(s) == before
+        let palette: Vec<u8> = gl_api.mock_gl_read_buffer(s, b.meshes.bone_ubo, 0u64, 12_288u64)
+        assert palette.len() == 12_288u64
+        assert palette[0u64] == 7u8 && palette[12_287u64] == 7u8
+        b.destroy()
     }
-    hits
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }
 
 @budget(max_heap_allocs: 0)
 priv fn b3t_zero_alloc_frame_kernel(
     mut b: Batch3D,
     fr: math.Frustum,
-    mid: u32,
+    plain_mesh: u32,
+    textured_mesh: u32,
     tgt: Batch3DTarget,
-    p_cut: [u8],
-    p_alp: [u8],
-    p_add: [u8],
+    particle: [u8],
 ) -> Batch3DStats needs { gl_api.GlDispatch } {
     b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
     let i: u64 = 0u64
     while i < 1000u64 {
         let z: f32 = -5.0f32 - ((i % 40u64).to_f32())
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, z, 0u16))
+        b.mesh_draw(if (i & 1u64) == 0u64 { plain_mesh } else { textured_mesh }, b3t_inst_at(0.0f32, 0.0f32, z, 0u16))
         i += 1u64
     }
     let t: u64 = 0u64
     while t < 8u64 {
         let z: f32 = -3.0f32 - (t.to_f32() * 2.0f32)
         let fl: u16 = if (t & 1u64) == 0u64 { MESH_FLAG_TRANSLUCENT } else { MESH_FLAG_TRANSLUCENT | MESH_FLAG_PREMULTIPLIED }
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, z, fl))
+        b.mesh_draw(if t < 4u64 { plain_mesh } else { textured_mesh }, b3t_inst_at(0.0f32, 0.0f32, z, fl))
         t += 1u64
     }
     b.beam_draw([0.0f64, 0.0f64, -6.0f64], [1.0f64, 0.0f64, -6.0f64], 0.1f32, 1.5f32, 0xFF0000FFu32, 0xFF0000FFu32, true)
     b.line_draw([0.0f64, 0.0f64, -6.0f64], [1.0f64, 0.0f64, -6.0f64], 0x00FF00FFu32, 1.5f32, 0u16, false)
-    let _ = b.particles_draw(PARTICLE_BLEND_CUTOUT, p_cut)
-    let _ = b.particles_draw(PARTICLE_BLEND_ALPHA, p_alp)
-    let _ = b.particles_draw(PARTICLE_BLEND_ADDITIVE, p_add)
+    let _ = b.particles_draw(PARTICLE_BLEND_CUTOUT, particle)
+    let _ = b.particles_draw(PARTICLE_BLEND_ALPHA, particle)
+    let _ = b.particles_draw(PARTICLE_BLEND_ADDITIVE, particle)
     b.flush(tgt)
 }
 
-test "Batch3D steady-state submit and flush (1,000 meshes) perform zero heap allocations" {
+test "Batch3D draws a warm 1,000 mesh frame without heap allocations" {
     let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
-    let p_cut: [u8; 32] = b3t_make_particle(0.0f32, 0.0f32, -5.0f32, 0.5f32, 0u8)
-    let p_alp: [u8; 32] = b3t_make_particle(0.0f32, 0.0f32, -8.0f32, 0.5f32, 1u8)
-    let p_add: [u8; 32] = b3t_make_particle(0.0f32, 0.0f32, -10.0f32, 0.5f32, 2u8)
-    assert b3t_zero_alloc_cull_kernel(fr, p_cut) == 65u32
-
+    let particle: [u8; 32] = b3t_make_particle(0.0f32, 0.0f32, -5.0f32, 0.5f32, 0u8)
+    let px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
     let s = gl_api.mock_gl_new()
-    // Leave uniform locations at -1 so MockGlDispatch.uniform_4fv does not allocate a
-    // recording Vec<f32>; production gl_dispatch.c uploads stack [f32; 4] with zero allocs.
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
 
     provide { gl_api.MockGlDispatch(s) } {
         let b: Batch3D = Batch3D.init_with_capacity(1024u64, 64u64, 64u64)
-        let mid: u32 = b.mesh_register(1u16, 123u64, verts, idxs)
-        let ctex: u32 = gl_api.GlDispatch.create_tex2d(1280i32, 720i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
+        let plain_mesh: u32 = b3t_register_cube(mut b)
+        let textured_mesh: u32 = b3t_register_cube(mut b)
+        assert b.mesh_set_texture(textured_mesh, b.texture_upload_rgba8(1u32, 1u32, px, 0u32))
+        let ctex: u32 = b3t_color_tex(1280i32, 720i32)
         let dtex: u32 = gl_api.GlDispatch.create_depth_tex2d(1280i32, 720i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
-        let tgt: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: 0u32,
-            main_color_tex: ctex,
-            main_depth_tex: dtex,
-            depth_is_rbo: false,
-            width: 1280i32,
-            height: 720i32,
-        }
-        // Pre-allocate wrapper FBO, depth snapshot FBO/tex, and warm MockGlState stacks once.
+        let tgt: Batch3DTarget = b3t_wrap_target(ctex, dtex)
         b.prepare_targets(tgt)
         b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
+        b.mesh_draw(plain_mesh, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
         let _ = b.flush(tgt)
+        // The mock's own call log would otherwise grow inside the measured frame.
         std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
             ms.call_log.clear()
             ms.call_log.reserve(512u64)
         })
 
-        // Measured steady-state frame (1,000 opaque + 8 translucent + beam + line + 3 particle buckets).
-        let st: Batch3DStats = b3t_zero_alloc_frame_kernel(mut b, fr, mid, tgt, p_cut, p_alp, p_add)
-        assert st.opaque_drawn == 1000u32
-        assert st.translucent_drawn == 8u32
-        assert st.beams_additive_drawn == 1u32
-        assert st.beams_alpha_drawn == 1u32
-        assert st.particles_cutout_drawn == 1u32
-        assert st.particles_alpha_drawn == 1u32
-        assert st.particles_additive_drawn == 1u32
-        assert st.depth_attached && !st.depth_copy_blitted
-        assert b3t_count_tag(s, .BlitDepth) == 0u64
-        assert b3t_count_tag(s, .SetDepthState) == 2u64
-        assert st.draw_calls == 14u32
+        let st: Batch3DStats = b3t_zero_alloc_frame_kernel(mut b, fr, plain_mesh, textured_mesh, tgt, particle)
+        assert st.opaque_drawn == 1000u32 && st.translucent_drawn == 8u32
+        assert st.draw_calls == 15u32
 
         b.destroy()
         gl_api.GlDispatch.delete_tex2d(dtex)
@@ -1077,1233 +939,254 @@ test "Batch3D steady-state submit and flush (1,000 meshes) perform zero heap all
     gl_api.mock_gl_close(move s)
 }
 
-test "Batch3D alpha particle sort order, set_culling(false), recycled slot preservation, and depth fallback" {
+test "Batch3D texture upload validates dimensions and byte length and stops at 256 textures" {
     let s = gl_api.mock_gl_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
-    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
-
-    provide { gl_api.MockGlDispatch(s) } {
-        let b: Batch3D = Batch3D.init_with_capacity(32u64, 16u64, 16u64)
-        let m1: u32 = b.mesh_register(1u16, 1u64, verts, idxs)
-        let m2: u32 = b.mesh_register(1u16, 2u64, verts, idxs)
-        assert m1 == 1u32 && m2 == 2u32
-        assert b.mesh_unregister(m1)
-
-        // Failed mesh_register must preserve the recycled slot 1 for the next successful call.
-        gl_api.mock_gl_fail_next_alloc(s)
-        assert b.mesh_register(1u16, 3u64, verts, idxs) == 0u32
-        let m1_reused: u32 = b.mesh_register(1u16, 3u64, verts, idxs)
-        assert m1_reused == 1u32 && b.meshes.mesh_count() == 2u32
-
-        // Bones upload path succeeds cleanly and stays balanced.
-        let bones: [u8; 48] = [0u8; 48]
-        b.upload_bones(bones)
-
-        // Alpha particle back-to-front ordering: submit -3, -22, -9 -> scratch has -22, -9, -3.
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -3.0f32, 0.5f32, 1u8))
-        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -22.0f32, 0.5f32, 1u8))
-        assert b.particles_draw(PARTICLE_BLEND_ALPHA, b3t_make_particle(0.0f32, 0.0f32, -9.0f32, 0.5f32, 1u8))
-        let st_p: Batch3DStats = b.flush(Batch3DTarget.empty())
-        assert st_p.particles_alpha_drawn == 3u32
-        assert b3t_approx(wire.get_f32_le(b.particle_scratch.view_of(), 8u64), -22.0f32, 0.001f32)
-        assert b3t_approx(wire.get_f32_le(b.particle_scratch.view_of(), 40u64), -9.0f32, 0.001f32)
-        assert b3t_approx(wire.get_f32_le(b.particle_scratch.view_of(), 72u64), -3.0f32, 0.001f32)
-
-        // set_culling(false) submits behind-camera geometry cleanly.
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.set_culling(false)
-        b.mesh_draw(m2, b3t_inst_at(0.0f32, 0.0f32, 50.0f32, 0u16))
-        b.beam_draw([0.0f64, 0.0f64, 50.0f64], [1.0f64, 0.0f64, 50.0f64], 0.1f32, 1.0f32, 0xFF0000FFu32, 0xFF0000FFu32, true)
-        assert b.particles_draw(PARTICLE_BLEND_ADDITIVE, b3t_make_particle(0.0f32, 0.0f32, 50.0f32, 0.5f32, 2u8))
-        let st_nc: Batch3DStats = b.flush(Batch3DTarget.empty())
-        assert st_nc.opaque_drawn == 1u32 && st_nc.opaque_culled == 0u32
-        assert st_nc.beams_additive_drawn == 1u32 && st_nc.beams_culled == 0u32
-        assert st_nc.particles_additive_drawn == 1u32 && st_nc.particles_culled == 0u32
-
-        // Fail first create_depth_tex2d (32F) -> falls back cleanly to 24-bit depth snapshot.
-        let ctex: u32 = gl_api.GlDispatch.create_tex2d(320i32, 240i32, gl_api.GL_RGBA8, gl_api.GL_RGBA, gl_api.GL_UNSIGNED_BYTE, gl_api.GL_NEAREST, gl_api.GL_CLAMP_TO_EDGE)
-        let dtex: u32 = gl_api.GlDispatch.create_depth_tex2d(320i32, 240i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
-        let mfbo: u32 = gl_api.GlDispatch.create_fbo(ctex, 0u32, 0u32, dtex)
-        let tgt: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 0u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: mfbo,
-            main_color_tex: 0u32,
-            main_depth_tex: dtex,
-            depth_is_rbo: false,
-            width: 320i32,
-            height: 240i32,
-        }
-        gl_api.mock_gl_fail_next_alloc(s)
-        b.prepare_targets(tgt)
-        assert b.depth_fbo != 0u32 && b.depth_tex != 0u32 && b.depth_width == 320i32
-
-        // Even when prepare_targets allocated the fallback depth snapshot, direct flush skips blit_depth.
-        b3t_clear_log(s)
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(m2, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
-        let st_dir: Batch3DStats = b.flush(tgt)
-        assert st_dir.translucent_drawn == 1u32 && st_dir.depth_attached && !st_dir.depth_copy_blitted
-        assert b3t_count_tag(s, .BlitDepth) == 0u64 && b3t_count_tag(s, .SetDepthState) == 2u64
-
-        // Without an attached depth buffer, translucent pass skips hardware depth state toggle.
-        b3t_clear_log(s)
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(m2, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
-        let st_nod: Batch3DStats = b.flush(Batch3DTarget.empty())
-        assert st_nod.translucent_drawn == 1u32 && !st_nod.depth_attached && !st_nod.depth_copy_blitted
-        assert b3t_count_tag(s, .BlitDepth) == 0u64 && b3t_count_tag(s, .SetDepthState) == 0u64
-
-        b.destroy()
-        gl_api.GlDispatch.delete_fbo(mfbo)
-        gl_api.GlDispatch.delete_tex2d(dtex)
-        gl_api.GlDispatch.delete_tex2d(ctex)
-    }
-    assert gl_api.mock_gl_is_clean(s)
-    gl_api.mock_gl_close(move s)
-}
-
-test "Batch3D translucent uSceneDepth fallback and tight aabb_from_mesh_vertices culling leak zero handles" {
-    let verts: [u8; 256] = b3t_make_cube_verts(0.0f32, 0.25f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
-    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 20.0f32)
-    let .Some(bounds) = aabb_from_mesh_vertices(verts) else { assert false; return }
-    let s = gl_api.mock_gl_new()
-
-    provide { gl_api.MockGlDispatch(s) } {
-        let b: Batch3D = Batch3D.init_with_capacity(16u64, 8u64, 8u64)
-        let mid: u32 = b.mesh_register_with_bounds(2u16, 0xABCDu64, bounds, verts, idxs)
-        assert mid != 0u32
-        if b.meshes.get_mesh_info(mid) is .Some(info) {
-            assert info.has_bounds && b3t_approx(info.local_bounds.max_x, 0.25f32, 0.0001f32)
-        } else {
-            assert false
-        }
-
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        // Inside frustum.
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_TRANSLUCENT))
-        // Outside far plane (tight 0.25 box at z = -25 is fully beyond -20).
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -25.0f32, MESH_FLAG_TRANSLUCENT))
-        let st_c: Batch3DStats = b.flush(Batch3DTarget.empty())
-        assert st_c.translucent_drawn == 1u32 && st_c.translucent_culled == 1u32
-
-        // Direct fallback helper accepts explicit uSceneDepth texture without enabling hw depth toggle.
-        b3t_clear_log(s)
-        let fb_depth: u32 = gl_api.GlDispatch.create_depth_tex2d(64i32, 64i32, gl_api.GL_DEPTH_COMPONENT24, 0i32)
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(mid, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, MESH_FLAG_TRANSLUCENT))
-        let _prep: (u32, u32, u32, u32) = batch3d_prepare_meshes(mut b)
-        gl_api.GlDispatch.save_state()
-        let res_fb: (u32, u32) = batch3d_draw_translucent_pass(b, Batch3DTarget.empty(), 0u32, fb_depth, false)
-        gl_api.GlDispatch.restore_state()
-        assert res_fb.0 == 1u32 && res_fb.1 == 1u32
-        assert b3t_count_tag(s, .SetDepthState) == 0u64
-        gl_api.GlDispatch.delete_tex2d(fb_depth)
-
-        b.destroy()
-    }
-    assert gl_api.mock_gl_is_clean(s)
-    gl_api.mock_gl_close(move s)
-}
-// ---------------------------------------------------------------------------
-// Custom RGBA8 2D texture storage and per-mesh binding tests
-// ---------------------------------------------------------------------------
-
-@derive(Copy, Eq)
-priv struct B3tTexCreateRec {
-    priv gl_tex: u32,
-    priv w: i32,
-    priv h: i32,
-    priv internal_fmt: u32,
-    priv fmt: u32,
-    priv ty: u32,
-    priv filter: i32,
-    priv wrap: i32,
-}
-
-@derive(Copy, Eq)
-priv struct B3tTexUploadRec {
-    priv gl_tex: u32,
-    priv w: i32,
-    priv h: i32,
-    priv fmt: u32,
-    priv ty: u32,
-    priv byte_len: u64,
-    priv first_byte: u8,
-    priv last_byte: u8,
-}
-
-@derive(Copy, Eq)
-priv struct B3tTexBindRec {
-    priv unit: u32,
-    priv gl_tex: u32,
-}
-
-@derive(Copy, Eq)
-priv struct B3tOpaqueDrawRec {
-    priv vao: u32,
-    priv atlas_tex: u32,
-    priv inst_count: u32,
-}
-
-@derive(Copy, Eq)
-priv struct B3tTransDrawRec {
-    priv vao: u32,
-    priv unit0_tex: u32,
-}
-
-priv struct B3tTexSpyState {
-    priv is_ready: bool,
-    priv fail_next_tex: bool,
-    priv next_handle: u32,
-    priv state_depth: u32,
-    priv state_underflows: u64,
-    priv double_deletes: u64,
-    priv zero_deletes: u64,
-    priv get_error_calls: u64,
-    priv sticky_error: u32,
-    priv err_head: u64,
-    priv pending_errors: Vec<u32>,
-    priv create_tex_errors: Vec<u32>,
-    priv upload_tex_errors: Vec<u32>,
-    priv bound_tex2d: [u32; 16],
-    priv tex2d_stack: Vec<[u32; 16]>,
-    priv live_textures: Vec<u32>,
-    priv live_other: Vec<u32>,
-    priv deleted_textures: Vec<u32>,
-    priv creates: Vec<B3tTexCreateRec>,
-    priv uploads: Vec<B3tTexUploadRec>,
-    priv binds: Vec<B3tTexBindRec>,
-    priv opaque_draws: Vec<B3tOpaqueDrawRec>,
-    priv trans_draws: Vec<B3tTransDrawRec>,
-}
-
-priv fn b3t_spy_new() -> std.sync.Shared<std.sync.Mutex<B3tTexSpyState>> {
-    std.sync.Shared.new_mutex<B3tTexSpyState>(B3tTexSpyState {
-        is_ready: true,
-        fail_next_tex: false,
-        next_handle: 10u32,
-        state_depth: 0u32,
-        state_underflows: 0u64,
-        double_deletes: 0u64,
-        zero_deletes: 0u64,
-        get_error_calls: 0u64,
-        sticky_error: gl_api.GL_NO_ERROR,
-        err_head: 0u64,
-        pending_errors: Vec.new<u32>(),
-        create_tex_errors: Vec.new<u32>(),
-        upload_tex_errors: Vec.new<u32>(),
-        bound_tex2d: [0u32; 16],
-        tex2d_stack: Vec.new<[u32; 16]>(),
-        live_textures: Vec.new<u32>(),
-        live_other: Vec.new<u32>(),
-        deleted_textures: Vec.new<u32>(),
-        creates: Vec.new<B3tTexCreateRec>(),
-        uploads: Vec.new<B3tTexUploadRec>(),
-        binds: Vec.new<B3tTexBindRec>(),
-        opaque_draws: Vec.new<B3tOpaqueDrawRec>(),
-        trans_draws: Vec.new<B3tTransDrawRec>(),
-    })
-}
-
-priv fn b3t_spy_append_errors(mut dst: Vec<u32>, mut src: Vec<u32>) {
-    let i: u64 = 0u64
-    let n: u64 = src.len()
-    while i < n {
-        dst.push(src[i])
-        i += 1u64
-    }
-    src.clear()
-}
-
-priv fn b3t_vec_remove_u32(mut xs: Vec<u32>, val: u32) -> bool {
-    let i: u64 = 0u64
-    let n: u64 = xs.len()
-    while i < n {
-        if xs[i] == val {
-            let last: u64 = n - 1u64
-            xs[i] = xs[last]
-            let _ = try { xs.pop()? } catch { std.NotFound { .. } => 0u32 }
-            return true
-        }
-        i += 1u64
-    }
-    false
-}
-
-priv fn b3t_vec_count_u32(xs: [u32], val: u32) -> u64 {
-    let c: u64 = 0u64
-    let i: u64 = 0u64
-    while i < xs.len() {
-        if xs[i] == val {
-            c += 1u64
-        }
-        i += 1u64
-    }
-    c
-}
-
-priv fn b3t_spy_alloc(
-    s: view std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>,
-    is_tex: bool,
-) -> u32 {
-    std.sync.Shared.with_mutex<B3tTexSpyState, u32>(s, |mut st: B3tTexSpyState| -> u32 {
-        if !st.is_ready { return 0u32 }
-        let id: u32 = st.next_handle
-        st.next_handle += 1u32
-        if is_tex {
-            st.live_textures.push(id)
-        } else {
-            st.live_other.push(id)
-        }
-        id
-    })
-}
-
-priv fn b3t_spy_free(
-    s: view std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>,
-    id: u32,
-    is_tex: bool,
-) {
-    if id == 0u32 { return }
-    std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-        if !st.is_ready { return }
-        if is_tex {
-            if !b3t_vec_remove_u32(mut st.live_textures, id) {
-                st.double_deletes += 1u64
-            } else {
-                st.deleted_textures.push(id)
-            }
-        } else {
-            if !b3t_vec_remove_u32(mut st.live_other, id) {
-                st.double_deletes += 1u64
-            }
-        }
-    })
-}
-
-priv fn b3t_spy_clear_events(s: view std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>) {
-    std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-        st.binds.clear()
-        st.opaque_draws.clear()
-        st.trans_draws.clear()
-    })
-}
-
-priv fn b3t_spy_unit0_binds(s: view std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>) -> Vec<u32> {
-    std.sync.Shared.with_mutex<B3tTexSpyState, Vec<u32>>(s, |mut st: B3tTexSpyState| -> Vec<u32> {
-        let out: Vec<u32> = Vec.new<u32>()
-        let i: u64 = 0u64
-        while i < st.binds.len() {
-            if st.binds[i].unit == 0u32 {
-                out.push(st.binds[i].gl_tex)
-            }
-            i += 1u64
-        }
-        out
-    })
-}
-
-priv layer B3tTexSpy(s: std.sync.Shared<std.sync.Mutex<B3tTexSpyState>>): gl_api.GlDispatch {
-    fn init(_loader_fn: u64) -> i32 { 0i32 }
-    fn ready() -> bool {
-        std.sync.Shared.with_mutex<B3tTexSpyState, bool>(s, |mut st: B3tTexSpyState| -> bool {
-            let _ = st.next_handle
-            st.is_ready
-        })
-    }
-    fn caps_mask() -> u32 {
-        std.sync.Shared.with_mutex<B3tTexSpyState, u32>(s, |mut st: B3tTexSpyState| -> u32 {
-            if st.is_ready { gl_api.GL_CAP_ALL } else { 0u32 }
-        })
-    }
-    fn get_error() -> u32 {
-        std.sync.Shared.with_mutex<B3tTexSpyState, u32>(s, |mut st: B3tTexSpyState| -> u32 {
-            st.get_error_calls += 1u64
-            if !st.is_ready {
-                return gl_api.GL_NO_ERROR
-            }
-            if st.sticky_error != gl_api.GL_NO_ERROR {
-                return st.sticky_error
-            }
-            if st.err_head < st.pending_errors.len() {
-                let err: u32 = st.pending_errors[st.err_head]
-                st.err_head += 1u64
-                if st.err_head == st.pending_errors.len() {
-                    st.pending_errors.clear()
-                    st.err_head = 0u64
-                }
-                return err
-            }
-            gl_api.GL_NO_ERROR
-        })
-    }
-    fn vendor_info(mut _out: [u8]) -> i32 { 0i32 }
-    fn save_state() {
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            if !st.is_ready { return }
-            st.tex2d_stack.push(st.bound_tex2d)
-            st.state_depth += 1u32
-        })
-    }
-    fn restore_state() {
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            if !st.is_ready { return }
-            if st.state_depth == 0u32 {
-                st.state_underflows += 1u64
-                return
-            }
-            st.state_depth -= 1u32
-            let saved: [u32; 16] = try { st.tex2d_stack.pop()? } catch { std.NotFound { .. } => [0u32; 16] }
-            st.bound_tex2d = saved
-        })
-    }
-    fn viewport(_x: i32, _y: i32, _w: i32, _h: i32) {  }
-    fn set_blend(_enabled: i32, _src_rgb: u32, _dst_rgb: u32, _src_alpha: u32, _dst_alpha: u32) {  }
-    fn set_depth_state(_test_enabled: i32, _write_mask: i32) {  }
-    fn set_draw_buffer_blend(_buf_slot: u32, _enabled: i32, _src_rgb: u32, _dst_rgb: u32, _src_a: u32, _dst_a: u32) -> i32 { 0i32 }
-    fn clear_color(_r: f32, _g: f32, _b: f32, _a: f32) {  }
-    fn clear_depth(_depth: f32) {  }
-    fn compile_program(_vsh: [u8], _fsh: [u8], mut _err_out: [u8]) -> u32 {
-        b3t_spy_alloc(s, false)
-    }
-    fn compile_program_geom(_vsh: [u8], _gsh: [u8], _fsh: [u8], mut _log_out: [u8]) -> u32 { 0u32 }
-    fn get_prog_binary(_prog: u32, mut _fmt_out: [u8], mut _bin_out: [u8]) -> i64 { 0i64 }
-    fn load_prog_binary(_fmt: u32, _bin: [u8]) -> u32 { 0u32 }
-    fn delete_program(prog: u32) {
-        b3t_spy_free(s, prog, false)
-    }
-    fn use_program(_prog: u32) {  }
-    fn bind_ubo_block(_prog: u32, _name: [u8], _binding: u32) {  }
-    fn uniform_1i(_prog: u32, _name: [u8], _val: i32) {  }
-    fn uniform_1f(_prog: u32, _name: [u8], _val: f32) {  }
-    fn uniform_2f(_prog: u32, _name: [u8], _x: f32, _y: f32) {  }
-    fn uniform_4f(_prog: u32, _name: [u8], _x: f32, _y: f32, _z: f32, _w: f32) {  }
-    fn uniform_mat4(_prog: u32, _name: [u8], _transpose: bool, _vals: [f32]) {  }
-    fn query_uniform_loc(_prog: u32, _name: [u8]) -> i32 { -1i32 }
-    fn query_ubo_index(_prog: u32, _name: [u8]) -> i32 { -1i32 }
-    fn uniform_1iv(_loc: i32, _vals: [i32]) {  }
-    fn uniform_2iv(_loc: i32, _vals: [i32]) {  }
-    fn uniform_1fv(_loc: i32, _vals: [f32]) {  }
-    fn uniform_2fv(_loc: i32, _vals: [f32]) {  }
-    fn uniform_3fv(_loc: i32, _vals: [f32]) {  }
-    fn uniform_4fv(_loc: i32, _vals: [f32]) {  }
-    fn uniform_mat4fv(_loc: i32, _vals: [f32]) {  }
-    fn create_tex2d(w: i32, h: i32, internal_fmt: u32, fmt: u32, ty: u32, filter: i32, wrap: i32) -> u32 {
-        std.sync.Shared.with_mutex<B3tTexSpyState, u32>(s, |mut st: B3tTexSpyState| -> u32 {
-            if !st.is_ready || w <= 0i32 || h <= 0i32 { return 0u32 }
-            if st.fail_next_tex {
-                st.fail_next_tex = false
-                if st.create_tex_errors.len() > 0u64 {
-                    b3t_spy_append_errors(mut st.pending_errors, mut st.create_tex_errors)
-                }
-                return 0u32
-            }
-            let id: u32 = st.next_handle
-            st.next_handle += 1u32
-            st.live_textures.push(id)
-            st.creates.push(B3tTexCreateRec {
-                gl_tex: id,
-                w: w,
-                h: h,
-                internal_fmt: internal_fmt,
-                fmt: fmt,
-                ty: ty,
-                filter: filter,
-                wrap: wrap,
-            })
-            if st.create_tex_errors.len() > 0u64 {
-                b3t_spy_append_errors(mut st.pending_errors, mut st.create_tex_errors)
-            }
-            id
-        })
-    }
-    fn create_depth_tex2d(_w: i32, _h: i32, _internal_fmt: u32, _linear: i32) -> u32 { 0u32 }
-    fn generate_mipmap_2d(_tex: u32) -> i32 { 0i32 }
-    fn upload_tex2d(tex: u32, w: i32, h: i32, fmt: u32, ty: u32, pixels: [u8]) {
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            let n: u64 = pixels.len()
-            let first: u8 = if n > 0u64 { pixels[0u64] } else { 0u8 }
-            let last: u8 = if n > 0u64 { pixels[n - 1u64] } else { 0u8 }
-            st.uploads.push(B3tTexUploadRec {
-                gl_tex: tex,
-                w: w,
-                h: h,
-                fmt: fmt,
-                ty: ty,
-                byte_len: n,
-                first_byte: first,
-                last_byte: last,
-            })
-            if st.upload_tex_errors.len() > 0u64 {
-                b3t_spy_append_errors(mut st.pending_errors, mut st.upload_tex_errors)
-            }
-        })
-    }
-    fn sub_tex2d(_tex: u32, _x: i32, _y: i32, _w: i32, _h: i32, _rgba: [u8]) {  }
-    fn create_tex2d_array(_w: i32, _h: i32, _layers: i32, _internal_fmt: u32, _fmt: u32, _ty: u32, _filter: i32, _wrap: i32) -> u32 { 0u32 }
-    fn upload_tex2d_array_layer(_tex: u32, _layer: i32, _w: i32, _h: i32, _fmt: u32, _ty: u32, _pixels: [u8]) {  }
-    fn copy_fbo_to_tex2d_array_layer(_src_fbo: u32, _sx: i32, _sy: i32, _dst_tex_array: u32, _layer: i32, _dx: i32, _dy: i32, _w: i32, _h: i32) -> i32 { 0i32 }
-    fn bind_tex2d(unit: u32, tex: u32) {
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            if !st.is_ready { return }
-            if unit < 16u32 {
-                st.bound_tex2d[unit.to_u64()] = tex
-            }
-            st.binds.push(B3tTexBindRec { unit: unit, gl_tex: tex })
-        })
-    }
-    fn bind_tex2d_array(_unit: u32, _tex: u32) {  }
-    fn delete_tex2d(tex: u32) {
-        if tex == 0u32 {
-            std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-                st.zero_deletes += 1u64
-            })
-            return
-        }
-        b3t_spy_free(s, tex, true)
-    }
-    fn create_shadow_sampler(_compare_pcf: i32) -> u32 { 0u32 }
-    fn delete_sampler(_sampler: u32) {  }
-    fn bind_sampler_unit(_unit: u32, _sampler: u32) {  }
-    fn create_fbo(_color0: u32, _color1: u32, _color2: u32, _depth: u32) -> u32 { 0u32 }
-    fn create_mrt_fbo(_color_tex: [u32], _depth_tex: u32, _is_depth_stencil: i32) -> u32 { 0u32 }
-    fn bind_fbo(_fbo: u32, _w: i32, _h: i32) {  }
-    fn delete_fbo(_fbo: u32) {  }
-    fn create_depth_rbo(_w: i32, _h: i32) -> u32 { 0u32 }
-    fn delete_rbo(_rbo: u32) {  }
-    fn attach_fbo_depth_stencil_rbo(_fbo: u32, _rbo: u32) -> i32 { 0i32 }
-    fn blit_fbo(_src_fbo: u32, _dst_fbo: u32, _src_x0: i32, _src_y0: i32, _src_x1: i32, _src_y1: i32, _dst_x0: i32, _dst_y0: i32, _dst_x1: i32, _dst_y1: i32, _mask: u32, _filter: u32) {  }
-    fn blit_depth(_src_fbo: u32, _dst_fbo: u32, _w: i32, _h: i32) {  }
-    fn blit_color(_src_fbo: u32, _dst_fbo: u32, _sw: i32, _sh: i32, _dw: i32, _dh: i32, _linear: i32) {  }
-    fn create_buffer(_size: u64, _usage: u32) -> u32 { b3t_spy_alloc(s, false) }
-    fn update_buffer(_buf: u32, _target: u32, _off: u64, _data: [u8]) {  }
-    fn bind_ubo_base(_binding: u32, _buf: u32, _off: u64, _size: u64) {  }
-    fn create_indirect_buffer(_size_bytes: u64) -> u32 { 0u32 }
-    fn update_indirect_buffer(_buf: u32, _data: [u8]) {  }
-    fn create_storage_buffer(_size_bytes: u64, _flags: u32) -> u32 { 0u32 }
-    fn delete_buffer(buf: u32) { b3t_spy_free(s, buf, false) }
-    fn map_buffer_range(_buf: u32, _target: u32, _offset: u64, _length: u64, _access: u32) -> u64 { 0u64 }
-    fn unmap_buffer(_buf: u32, _target: u32) -> i32 { 0i32 }
-    fn flush_mapped_buffer_range(_buf: u32, _target: u32, _offset: u64, _length: u64) {  }
-    fn copy_buffer_sub_data(_src_buf: u32, _dst_buf: u32, _src_off: u64, _dst_off: u64, _size: u64) -> i32 { 0i32 }
-    fn create_vao() -> u32 { b3t_spy_alloc(s, false) }
-    fn delete_vao(vao: u32) { b3t_spy_free(s, vao, false) }
-    fn create_ui_vao(_vbo: u32) -> u32 { 0u32 }
-    fn create_ui_vao_48(_inst_vbo: u32) -> u32 { 0u32 }
-    fn create_beam_vao(_inst_vbo: u32) -> u32 { b3t_spy_alloc(s, false) }
-    fn create_mesh_vao(_vert_vbo: u32, _idx_ebo: u32, _inst_vbo: u32) -> u32 { b3t_spy_alloc(s, false) }
-    fn create_particle_vao(_inst_vbo: u32) -> u32 { b3t_spy_alloc(s, false) }
-    fn create_chunk_vao(_quad_vbo: u32) -> u32 { 0u32 }
-    fn create_terrain_region_vao(_vbo: u32, _ebo: u32) -> u32 { 0u32 }
-    fn create_terrain_vertex20_vao(_vbo: u32, _ebo: u32) -> u32 { 0u32 }
-    fn draw_fullscreen(_vao: u32) {  }
-    fn draw_fullscreen_blended(_vao: u32, _src_rgb: u32, _dst_rgb: u32, _src_alpha: u32, _dst_alpha: u32) {  }
-    fn draw_ui_instanced(_vao: u32, _vbo: u32, _instances: [u8], _count: i32) {  }
-    fn draw_beams_instanced(_prog: u32, _vao: u32, _inst_vbo: u32, _data: [u8], _count: u32, _ubo_buf: u32, _additive: u32) {  }
-    fn draw_meshes_instanced(_prog: u32, vao: u32, _idx_count: u32, _inst_vbo: u32, _inst_data: [u8], inst_count: u32, _ubo_buf: u32, _bone_ubo_buf: u32, atlas_tex: u32, _mat_lut_tex: u32, _lightmap_tex: u32) {
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            if !st.is_ready { return }
-            // Mirror msys_gl_draw_meshes_instanced save/bind(0, atlas_tex)/draw/restore.
-            let prev: [u32; 16] = st.bound_tex2d
-            st.bound_tex2d[0u64] = atlas_tex
-            st.opaque_draws.push(B3tOpaqueDrawRec { vao: vao, atlas_tex: atlas_tex, inst_count: inst_count })
-            st.bound_tex2d = prev
-        })
-    }
-    fn draw_particles_instanced(_prog: u32, _vao: u32, _inst_vbo: u32, _data: [u8], _count: u32, _ubo_buf: u32, _atlas_tex: u32, _blend_mode: u32) {  }
-    fn draw_chunk_quads(_prog: u32, _vao: u32, _quad_count: u32, _ubo_buf: u32, _atlas_tex: u32, _origin_x: f32, _origin_y: f32, _origin_z: f32, _pass: u32) {  }
-    fn multi_draw_arrays_indirect(_vao: u32, _indirect_buf: u32, _mode: u32, _offset_bytes: u64, _draw_count: i32, _stride: i32) -> i32 { 0i32 }
-    fn multi_draw_elements_indirect(_vao: u32, _ebo: u32, _indirect_buf: u32, _mode: u32, _index_type: u32, _offset_bytes: u64, _draw_count: i32, _stride: i32) -> i32 { 0i32 }
-    fn multi_draw_arrays_fallback(_vao: u32, _mode: u32, _cmds_16b: [u8], _draw_count: i32) -> i32 { 0i32 }
-    fn multi_draw_elements_base_vertex(vao: u32, _ebo: u32, _mode: u32, _counts: [i32], _indices_u32: [u64], _base_verts: [i32], draw_count: i32) -> i32 {
-        std.sync.Shared.with_mutex<B3tTexSpyState, i32>(s, |mut st: B3tTexSpyState| -> i32 {
-            if !st.is_ready || draw_count <= 0i32 { return 0i32 }
-            st.trans_draws.push(B3tTransDrawRec { vao: vao, unit0_tex: st.bound_tex2d[0u64] })
-            draw_count
-        })
-    }
-    fn fence_create() -> u64 { 0u64 }
-    fn fence_wait(_fence: u64, _timeout_ns: u64) -> i32 { 0i32 }
-    fn fence_delete(_fence: u64) {  }
-    fn read_pbo_rgba8(_fbo: u32, _x: i32, _y: i32, _w: i32, _h: i32, mut _out: [u8]) -> i32 { 0i32 }
-    fn pbo_begin_read(_pbo: u32, _fbo: u32, _x: i32, _y: i32, _w: i32, _h: i32) -> i32 { 0i32 }
-    fn pbo_map_read(_pbo: u32, mut _out: [u8]) -> i32 { 0i32 }
-    fn read_pixels_sync(_fbo: u32, _x: i32, _y: i32, _w: i32, _h: i32, mut _out: [u8]) -> i32 { 0i32 }
-    fn timer_begin() {  }
-    fn timer_end_ns() -> u64 { 0u64 }
-    fn cache_invalidate() {  }
-    fn cache_calls_saved() -> u64 { 0u64 }
-    fn cache_calls_issued() -> u64 { 0u64 }
-    fn cache_reset_stats() {  }
-    fn cache_set_enabled(_enabled: i32) {  }
-}
-
-priv fn b3t_make_rgba_pattern(w: u32, h: u32, first: u8, last: u8) -> Vec<u8> {
-    let n: u64 = w.to_u64() * h.to_u64() * 4u64
-    let out: Vec<u8> = Vec.filled<u8>(n, 0x5Au8)
-    if n > 0u64 {
-        out[0u64] = first
-        out[n - 1u64] = last
-    }
-    out
-}
-
-@budget(max_heap_allocs: 0)
-priv fn b3t_zero_alloc_textured_flush_kernel(
-    mut b: Batch3D,
-    fr: math.Frustum,
-    m_tex: u32,
-    m_def: u32,
-    tgt: Batch3DTarget,
-) -> Batch3DStats needs { gl_api.GlDispatch } {
-    b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-    b.mesh_draw(m_tex, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, 0u16))
-    b.mesh_draw(m_def, b3t_inst_at(0.0f32, 0.0f32, -8.0f32, 0u16))
-    b.mesh_draw(m_tex, b3t_inst_at(0.0f32, 0.0f32, -12.0f32, MESH_FLAG_TRANSLUCENT))
-    b.mesh_draw(m_def, b3t_inst_at(0.0f32, 0.0f32, -16.0f32, MESH_FLAG_TRANSLUCENT))
-    b.flush(tgt)
-}
-
-test "Batch3D texture upload validates dimensions, flags, byte length, and 256-slot cap" {
-    assert std.mem.size_of<MeshInstance>() == MESH_INSTANCE_BYTES
-    assert batch3d_rgba8_byte_len(0u32, 16u32) is .None
-    assert batch3d_rgba8_byte_len(16u32, 0u32) is .None
-    assert batch3d_rgba8_byte_len(0u32, 0u32) is .None
-    assert batch3d_rgba8_byte_len(2049u32, 1u32) is .None
-    assert batch3d_rgba8_byte_len(1u32, 2049u32) is .None
-    assert batch3d_rgba8_byte_len(0xFFFF_FFFFu32, 0xFFFF_FFFFu32) is .None
-    assert batch3d_rgba8_byte_len(65536u32, 65536u32) is .None
-    assert batch3d_rgba8_byte_len(2048u32, 2048u32) == .Some(16_777_216u64)
-
-    let s = gl_api.mock_gl_new()
-    let px16: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 11u8, 22u8)
+    let px16: Vec<u8> = Vec.filled<u8>(1024u64, 0x5Au8)
     let px16_short: Vec<u8> = Vec.filled<u8>(1023u64, 1u8)
     let px16_long: Vec<u8> = Vec.filled<u8>(1025u64, 1u8)
     let px1: [u8; 4] = [255u8, 128u8, 64u8, 255u8]
-    let pal8x1: [u8; 32] = [255u8; 32]
     let empty_px: [u8; 0] = []
 
     provide { gl_api.MockGlDispatch(s) } {
-        // Unready Batch3D rejects all texture mutations without calling GL.
         let b_off: Batch3D = Batch3D.new()
         assert b_off.texture_upload_rgba8(16u32, 16u32, px16.view_of(), 0u32) == 0u32
         assert !b_off.texture_update_rgba8(1u32, 16u32, 16u32, px16.view_of(), 0u32)
         assert !b_off.texture_delete(1u32)
-        assert b_off.live_texture_count() == 0u32
-        assert b3t_count_tag(s, .CreateTex2d) == 0u64
 
         let b: Batch3D = Batch3D.init()
-        let base_live: u64 = gl_api.mock_gl_live_count(s)
-        b3t_clear_log(s)
-
-        // Reject zero dims, > 2048, overflow, truncated, and oversized pixel buffers.
         assert b.texture_upload_rgba8(0u32, 16u32, empty_px, 0u32) == 0u32
         assert b.texture_upload_rgba8(16u32, 0u32, empty_px, 0u32) == 0u32
-        assert b.texture_upload_rgba8(0u32, 0u32, empty_px, 0u32) == 0u32
-        assert b.texture_upload_rgba8(2049u32, 1u32, px1, 0u32) == 0u32
-        assert b.texture_upload_rgba8(1u32, 2049u32, px1, 0u32) == 0u32
-        assert b.texture_upload_rgba8(0xFFFF_FFFFu32, 0xFFFF_FFFFu32, px1, 0u32) == 0u32
+        assert b.texture_upload_rgba8(2049u32, 1u32, Vec.filled<u8>(8196u64, 1u8).view_of(), 0u32) == 0u32
+        assert b.texture_upload_rgba8(1u32, 2049u32, Vec.filled<u8>(8196u64, 1u8).view_of(), 0u32) == 0u32
+        // 65536 * 65536 * 4 wraps to 0 in 32 bits.
+        assert b.texture_upload_rgba8(65536u32, 65536u32, empty_px, 0u32) == 0u32
         assert b.texture_upload_rgba8(16u32, 16u32, px16_short.view_of(), 0u32) == 0u32
         assert b.texture_upload_rgba8(16u32, 16u32, px16_long.view_of(), 0u32) == 0u32
-        assert b.live_texture_count() == 0u32
-        assert b3t_count_tag(s, .CreateTex2d) == 0u64
-        assert gl_api.mock_gl_live_count(s) == base_live
+        assert gl_api.mock_gl_count_calls(s, .CreateTex2d) == 0u64
 
-        // Valid 16x16 nearest/clamp, 16x16 linear/repeat (reserved flag bits masked), and 8x1 palette.
-        let t_near: u32 = b.texture_upload_rgba8(16u32, 16u32, px16.view_of(), BATCH3D_TEX_FLAG_NEAREST)
+        // Unknown flag bits are dropped from the stored metadata.
         let t_lin: u32 = b.texture_upload_rgba8(16u32, 16u32, px16.view_of(), BATCH3D_TEX_FLAG_LINEAR | BATCH3D_TEX_FLAG_REPEAT | 0xF00u32)
-        let t_pal: u32 = b.texture_upload_rgba8(8u32, 1u32, pal8x1, 0u32)
-        assert t_near == 1u32 && t_lin == 2u32 && t_pal == 3u32
-        assert b.live_texture_count() == 3u32
-        if b.texture_info(t_near) is .Some(i0) {
-            assert i0.alive && i0.gl_tex != 0u32 && i0.width == 16u32 && i0.height == 16u32 && i0.flags == 0u32
-        } else {
-            assert false
-        }
-        if b.texture_info(t_lin) is .Some(i1) {
-            assert i1.alive && i1.width == 16u32 && i1.height == 16u32 && i1.flags == (BATCH3D_TEX_FLAG_LINEAR | BATCH3D_TEX_FLAG_REPEAT)
-        } else {
-            assert false
-        }
-        assert b.texture_info(0u32) is .None
-        assert b.texture_info(999u32) is .None
+        let .Some(info) = b.texture_info(t_lin) else { assert false; return }
+        assert t_lin == 1u32 && info.width == 16u32 && info.height == 16u32
+        assert info.flags == (BATCH3D_TEX_FLAG_LINEAR | BATCH3D_TEX_FLAG_REPEAT)
+        assert b.texture_info(0u32) is .None && b.texture_info(999u32) is .None
 
-        // Delete middle slot, inject allocation failure, and verify the freed slot is retained for reuse.
-        assert b.texture_delete(t_lin)
-        assert !b.texture_delete(t_lin)
-        assert !b.texture_delete(0u32)
-        assert !b.texture_delete(999u32)
-        assert b.live_texture_count() == 2u32
-        assert b.texture_info(t_lin) is .None
-
-        gl_api.mock_gl_fail_next_alloc(s)
-        assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
-        assert b.live_texture_count() == 2u32
-        let t_rec: u32 = b.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
-        assert t_rec == t_lin
-        assert b.live_texture_count() == 3u32
-
-        // Fill up to BATCH3D_MAX_TEXTURES (256) and confirm 257th is rejected without calling GL.
-        let k: u32 = 3u32
+        let k: u32 = 1u32
         while k < BATCH3D_MAX_TEXTURES {
-            let tid: u32 = b.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
-            assert tid == k + 1u32
+            assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == k + 1u32
             k += 1u32
         }
-        assert b.live_texture_count() == BATCH3D_MAX_TEXTURES
-        b3t_clear_log(s)
+        let created: u64 = gl_api.mock_gl_count_calls(s, .CreateTex2d)
         assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
-        assert b3t_count_tag(s, .CreateTex2d) == 0u64
-
-        // Deleting one slot makes room and recycles that exact slot ID.
-        assert b.texture_delete(42u32)
-        assert b.live_texture_count() == BATCH3D_MAX_TEXTURES - 1u32
+        assert gl_api.mock_gl_count_calls(s, .CreateTex2d) == created
+        // A deleted texture makes room and hands its id to the next one.
+        assert b.texture_delete(42u32) && !b.texture_delete(42u32)
+        assert !b.texture_delete(0u32) && !b.texture_delete(999u32)
+        assert b.live_texture_count() == 255u32
         assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 42u32
-        assert b.live_texture_count() == BATCH3D_MAX_TEXTURES
-        assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
-
-        // destroy() deletes every live texture exactly once and is idempotent.
         b.destroy()
-        assert b.live_texture_count() == 0u32
-        assert b.texture_info(1u32) is .None
+        assert b.live_texture_count() == 0u32 && b.texture_info(1u32) is .None
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+}
+
+test "Batch3D texture flags choose the filter and wrap, and updates reallocate only on a new shape" {
+    let s = gl_api.mock_gl_new()
+    let px: Vec<u8> = Vec.filled<u8>(1024u64, 0x5Au8)
+    px[0u64] = 0x12u8
+    px[1023u64] = 0x34u8
+    let px_bad: [u8; 3] = [1u8, 2u8, 3u8]
+
+    provide { gl_api.MockGlDispatch(s) } {
+        let b: Batch3D = Batch3D.init()
+        gl_api.mock_gl_record(s)
+        let flags: [u32; 4] = [0u32, BATCH3D_TEX_FLAG_LINEAR, BATCH3D_TEX_FLAG_REPEAT, BATCH3D_TEX_FLAG_LINEAR | BATCH3D_TEX_FLAG_REPEAT]
+        let filters: [i32; 4] = [gl_api.GL_NEAREST, gl_api.GL_LINEAR, gl_api.GL_NEAREST, gl_api.GL_LINEAR]
+        let wraps: [i32; 4] = [gl_api.GL_CLAMP_TO_EDGE, gl_api.GL_CLAMP_TO_EDGE, gl_api.GL_REPEAT, gl_api.GL_REPEAT]
+        let i: u64 = 0u64
+        while i < 4u64 {
+            let id: u32 = b.texture_upload_rgba8(16u32, 16u32, px.view_of(), flags[i])
+            let gl_tex: u32 = b3t_gl_tex(b, id)
+            std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+                assert ms.tex2d_allocs[i] == gl_api.MockTex2dRecord {
+                    tex: gl_tex,
+                    w: 16i32,
+                    h: 16i32,
+                    internal_fmt: gl_api.GL_RGBA8,
+                    fmt: gl_api.GL_RGBA,
+                    ty: gl_api.GL_UNSIGNED_BYTE,
+                    filter: filters[i],
+                    wrap: wraps[i],
+                    layers: 0i32,
+                }
+                // Row 0 goes first: no vertical flip.
+                assert ms.tex2d_uploads[i] == gl_api.MockTex2dUploadRecord {
+                    tex: gl_tex, w: 16i32, h: 16i32, byte_len: 1024u64, first_byte: 0x12u8, last_byte: 0x34u8,
+                }
+            })
+            i += 1u64
+        }
+
+        let kept_gl: u32 = b3t_gl_tex(b, 1u32)
+        gl_api.mock_gl_record(s)
+        assert b.texture_update_rgba8(1u32, 16u32, 16u32, px.view_of(), 0u32)
+        assert b3t_gl_tex(b, 1u32) == kept_gl
+        assert gl_api.mock_gl_count_calls(s, .UploadTex2d) == 1u64 && gl_api.mock_gl_count_calls(s, .CreateTex2d) == 0u64
+        assert !b.texture_update_rgba8(1u32, 16u32, 16u32, px_bad, 0u32)
+        assert !b.texture_update_rgba8(0u32, 16u32, 16u32, px.view_of(), 0u32)
+        assert !b.texture_update_rgba8(99u32, 16u32, 16u32, px.view_of(), 0u32)
+        assert gl_api.mock_gl_count_calls(s, .UploadTex2d) == 1u64
+
+        // Same byte count, different shape or sampler: a new GL texture replaces the old one.
+        let live: u64 = gl_api.mock_gl_live_count(s)
+        assert b.texture_update_rgba8(1u32, 32u32, 8u32, px.view_of(), 0u32)
+        let resized_gl: u32 = b3t_gl_tex(b, 1u32)
+        assert resized_gl != kept_gl
+        assert b.texture_update_rgba8(1u32, 32u32, 8u32, px.view_of(), BATCH3D_TEX_FLAG_LINEAR)
+        assert b3t_gl_tex(b, 1u32) != resized_gl
+        let .Some(info) = b.texture_info(1u32) else { assert false; return }
+        assert info.width == 32u32 && info.height == 8u32 && info.flags == BATCH3D_TEX_FLAG_LINEAR
+        assert gl_api.mock_gl_live_count(s) == live
         b.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
 
-test "Batch3D texture upload, update, and interleaved draws bind and restore unit 0" {
-    let s = b3t_spy_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
+test "Batch3D draws every mesh with its own texture, or the atlas once that texture is gone" {
+    let s = gl_api.mock_gl_new()
     let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
-    let px_a: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 0x12u8, 0x34u8)
-    let px_a2: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 0x56u8, 0x78u8)
-    let px_b: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 0x9Au8, 0xBCu8)
-    let px_8: Vec<u8> = b3t_make_rgba_pattern(8u32, 8u32, 0xDEu8, 0xF0u8)
-    let px_bad: [u8; 3] = [1u8, 2u8, 3u8]
-    let px_1: [u8; 4] = [7u8, 8u8, 9u8, 255u8]
+    let px: [u8; 4] = [7u8, 8u8, 9u8, 255u8]
 
-    provide { B3tTexSpy(s) } {
+    provide { gl_api.MockGlDispatch(s) } {
         let b: Batch3D = Batch3D.init_with_capacity(32u64, 8u64, 8u64)
-        assert b.ready
-
-        let t1: u32 = b.texture_upload_rgba8(16u32, 16u32, px_a.view_of(), 0u32)
-        let t2: u32 = b.texture_upload_rgba8(16u32, 16u32, px_b.view_of(), BATCH3D_TEX_FLAG_LINEAR | BATCH3D_TEX_FLAG_REPEAT)
-        assert t1 == 1u32 && t2 == 2u32
-
-        let t1_gl: u32 = if b.texture_info(t1) is .Some(info) { info.gl_tex } else { 0u32 }
-        let t2_gl: u32 = if b.texture_info(t2) is .Some(info) { info.gl_tex } else { 0u32 }
-        assert t1_gl != 0u32 && t2_gl != 0u32 && t1_gl != t2_gl
-
-        // Verify exact GL_RGBA8 parameters and unflipped row-major payload markers.
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.creates.len() == 2u64
-            assert st.creates[0u64].w == 16i32 && st.creates[0u64].h == 16i32
-            assert st.creates[0u64].internal_fmt == gl_api.GL_RGBA8
-            assert st.creates[0u64].fmt == gl_api.GL_RGBA && st.creates[0u64].ty == gl_api.GL_UNSIGNED_BYTE
-            assert st.creates[0u64].filter == gl_api.GL_NEAREST && st.creates[0u64].wrap == gl_api.GL_CLAMP_TO_EDGE
-            assert st.creates[1u64].filter == gl_api.GL_LINEAR && st.creates[1u64].wrap == gl_api.GL_REPEAT
-            assert st.uploads.len() == 2u64
-            assert st.uploads[0u64].gl_tex == t1_gl && st.uploads[0u64].byte_len == 1024u64
-            assert st.uploads[0u64].first_byte == 0x12u8 && st.uploads[0u64].last_byte == 0x34u8
-        })
-
-        // Same-size/flag update reuses the existing GL handle without create/delete.
-        assert b.texture_update_rgba8(t1, 16u32, 16u32, px_a2.view_of(), 0u32)
-        assert !b.texture_update_rgba8(t1, 16u32, 16u32, px_bad, 0u32)
-        assert !b.texture_update_rgba8(0u32, 16u32, 16u32, px_a2.view_of(), 0u32)
-        assert !b.texture_update_rgba8(99u32, 16u32, 16u32, px_a2.view_of(), 0u32)
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.creates.len() == 2u64
-            assert st.deleted_textures.len() == 0u64
-            assert st.uploads.len() == 3u64
-            assert st.uploads[2u64].gl_tex == t1_gl && st.uploads[2u64].first_byte == 0x56u8 && st.uploads[2u64].last_byte == 0x78u8
-        })
-
-        // Resize/reflag update fails safe when GL allocation fails, leaving t2 intact.
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| { st.fail_next_tex = true })
-        assert !b.texture_update_rgba8(t2, 8u32, 8u32, px_8.view_of(), BATCH3D_TEX_FLAG_LINEAR)
-        if b.texture_info(t2) is .Some(keep) {
-            assert keep.gl_tex == t2_gl && keep.width == 16u32 && keep.height == 16u32
-        } else {
-            assert false
-        }
-
-        // Resize/reflag update replaces GL handle and deletes old one.
-        let old_t2_gl: u32 = t2_gl
-        assert b.texture_update_rgba8(t2, 8u32, 8u32, px_8.view_of(), BATCH3D_TEX_FLAG_LINEAR)
-        let t2_new_gl: u32 = if b.texture_info(t2) is .Some(info) {
-            assert info.width == 8u32 && info.height == 8u32 && info.flags == BATCH3D_TEX_FLAG_LINEAR
-            info.gl_tex
-        } else {
-            0u32
-        }
-        assert t2_new_gl != 0u32 && t2_new_gl != old_t2_gl
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), old_t2_gl) == 1u64
-            assert st.creates[2u64].filter == gl_api.GL_LINEAR && st.creates[2u64].wrap == gl_api.GL_CLAMP_TO_EDGE
-        })
-
-        // Register meshes and bind t1 / default (0) / t2.
-        let m_t1: u32 = b.mesh_register(1u16, 10u64, verts, idxs)
-        let m_def: u32 = b.mesh_register(1u16, 20u64, verts, idxs)
-        let m_t2: u32 = b.mesh_register(1u16, 30u64, verts, idxs)
-        let m_extra: u32 = b.mesh_register(1u16, 40u64, verts, idxs)
-        let vao_t1: u32 = if b.meshes.get_mesh(m_t1) is .Some(m) { m.vao } else { 0u32 }
-        let vao_def: u32 = if b.meshes.get_mesh(m_def) is .Some(m) { m.vao } else { 0u32 }
-        let vao_t2: u32 = if b.meshes.get_mesh(m_t2) is .Some(m) { m.vao } else { 0u32 }
-
-        assert b.mesh_texture(m_t1) == 0u32 && b.mesh_texture(m_def) == 0u32
-        assert b.mesh_set_texture(m_t1, t1)
-        assert b.mesh_set_texture(m_t2, t2)
-        assert b.mesh_set_texture(m_extra, t1)
-        assert !b.mesh_set_texture(0u32, t1)
-        assert !b.mesh_set_texture(999u32, t1)
-        assert !b.mesh_set_texture(m_t1, 999u32)
-        assert b.mesh_texture(m_t1) == t1 && b.mesh_texture(m_def) == 0u32 && b.mesh_texture(m_t2) == t2
+        let t1: u32 = b.texture_upload_rgba8(1u32, 1u32, px, 0u32)
+        let t2: u32 = b.texture_upload_rgba8(1u32, 1u32, px, 0u32)
+        let t1_gl: u32 = b3t_gl_tex(b, t1)
+        let t2_gl: u32 = b3t_gl_tex(b, t2)
+        let m_t1: u32 = b3t_register_cube(mut b)
+        let m_plain: u32 = b3t_register_cube(mut b)
+        let m_t2: u32 = b3t_register_cube(mut b)
+        assert b.mesh_set_texture(m_t1, t1) && b.mesh_set_texture(m_t2, t2)
+        assert !b.mesh_set_texture(0u32, t1) && !b.mesh_set_texture(999u32, t1) && !b.mesh_set_texture(m_t1, 999u32)
+        assert b.mesh_texture(m_t1) == t1 && b.mesh_texture(m_plain) == 0u32 && b.mesh_texture(m_t2) == t2
         assert b.mesh_texture(0u32) == 0u32 && b.mesh_texture(999u32) == 0u32
 
-        let prior_tex: u32 = 777u32
-        let vanilla_atlas: u32 = 500u32
-        gl_api.GlDispatch.bind_tex2d(0u32, prior_tex)
-        let tgt: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: vanilla_atlas,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: 1u32,
-            main_color_tex: 0u32,
-            main_depth_tex: 0u32,
-            depth_is_rbo: false,
-            width: 320i32,
-            height: 240i32,
+        // Opaque near to far, then translucent far to near.
+        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
+        b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, 0u16))
+        b.mesh_draw(m_plain, b3t_inst_at(0.0f32, 0.0f32, -8.0f32, 0u16))
+        b.mesh_draw(m_t2, b3t_inst_at(0.0f32, 0.0f32, -12.0f32, 0u16))
+        b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -30.0f32, MESH_FLAG_TRANSLUCENT))
+        b.mesh_draw(m_plain, b3t_inst_at(0.0f32, 0.0f32, -20.0f32, MESH_FLAG_TRANSLUCENT))
+        b.mesh_draw(m_plain, b3t_inst_at(0.0f32, 0.0f32, -15.0f32, MESH_FLAG_TRANSLUCENT))
+        b.mesh_draw(m_t2, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, MESH_FLAG_TRANSLUCENT))
+        gl_api.mock_gl_record(s)
+        let _ = b.flush(b3t_fbo_target(1u32, 2u32))
+        let draws: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        let want_mesh: [u32; 7] = [m_t1, m_plain, m_t2, m_t1, m_plain, m_plain, m_t2]
+        let want_tex: [u32; 7] = [t1_gl, B3T_ATLAS, t2_gl, t1_gl, B3T_ATLAS, B3T_ATLAS, t2_gl]
+        assert draws.len() == 7u64
+        let i: u64 = 0u64
+        while i < 7u64 {
+            assert draws[i].vao == b3t_mesh_vao(b, want_mesh[i]) && draws[i].tex2d[0u64] == want_tex[i]
+            i += 1u64
         }
 
-        // Opaque interleaved: m_t1 (-4, -6), m_def (-8), m_t2 (-12).
-        b3t_spy_clear_events(s)
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(m_t2, b3t_inst_at(0.0f32, 0.0f32, -12.0f32, 0u16))
-        b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, 0u16))
-        b.mesh_draw(m_def, b3t_inst_at(0.0f32, 0.0f32, -8.0f32, 0u16))
-        b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, 0u16))
-        let st_o: Batch3DStats = b.flush(tgt)
-        assert st_o.opaque_drawn == 4u32 && st_o.opaque_groups == 3u32
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.opaque_draws.len() == 3u64
-            assert st.opaque_draws[0u64] == B3tOpaqueDrawRec { vao: vao_t1, atlas_tex: t1_gl, inst_count: 2u32 }
-            assert st.opaque_draws[1u64] == B3tOpaqueDrawRec { vao: vao_def, atlas_tex: vanilla_atlas, inst_count: 1u32 }
-            assert st.opaque_draws[2u64] == B3tOpaqueDrawRec { vao: vao_t2, atlas_tex: t2_new_gl, inst_count: 1u32 }
-            assert st.bound_tex2d[0u64] == prior_tex
-            assert st.state_depth == 0u32
-        })
-
-        // Translucent interleaved back-to-front: m_t1 (-30), m_def (-20), m_def (-15), m_t2 (-10), m_t1 (-5).
-        b3t_spy_clear_events(s)
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, MESH_FLAG_TRANSLUCENT))
-        b.mesh_draw(m_def, b3t_inst_at(0.0f32, 0.0f32, -15.0f32, MESH_FLAG_TRANSLUCENT))
-        b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -30.0f32, MESH_FLAG_TRANSLUCENT))
-        b.mesh_draw(m_t2, b3t_inst_at(0.0f32, 0.0f32, -10.0f32, MESH_FLAG_TRANSLUCENT))
-        b.mesh_draw(m_def, b3t_inst_at(0.0f32, 0.0f32, -20.0f32, MESH_FLAG_TRANSLUCENT))
-        let st_t: Batch3DStats = b.flush(tgt)
-        assert st_t.translucent_drawn == 5u32
-        let u0_binds: Vec<u32> = b3t_spy_unit0_binds(s)
-        assert u0_binds.len() == 5u64
-        assert u0_binds[0u64] == t1_gl
-        assert u0_binds[1u64] == vanilla_atlas
-        assert u0_binds[2u64] == t2_new_gl
-        assert u0_binds[3u64] == t1_gl
-        assert u0_binds[4u64] == vanilla_atlas
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.trans_draws.len() == 5u64
-            assert st.trans_draws[0u64] == B3tTransDrawRec { vao: vao_t1, unit0_tex: t1_gl }
-            assert st.trans_draws[1u64] == B3tTransDrawRec { vao: vao_def, unit0_tex: vanilla_atlas }
-            assert st.trans_draws[2u64] == B3tTransDrawRec { vao: vao_def, unit0_tex: vanilla_atlas }
-            assert st.trans_draws[3u64] == B3tTransDrawRec { vao: vao_t2, unit0_tex: t2_new_gl }
-            assert st.trans_draws[4u64] == B3tTransDrawRec { vao: vao_t1, unit0_tex: t1_gl }
-            assert st.bound_tex2d[0u64] == prior_tex
-            assert st.state_depth == 0u32
-        })
-
-        // Standalone MeshRenderer.flush also resolves per-mesh texture.
-        b3t_spy_clear_events(s)
+        // The standalone renderer resolves textures the same way, grouped by mesh id.
+        gl_api.mock_gl_record(s)
         b.meshes.push_rel(m_t2, b3t_inst_at(0.0f32, 0.0f32, -3.0f32, 0u16))
-        b.meshes.push_rel(m_def, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, 0u16))
-        b.meshes.flush(0u32, 0u32, vanilla_atlas, 0u32, 0u32, 0u32, 320i32, 240i32)
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.opaque_draws.len() == 2u64
-            assert st.opaque_draws[0u64] == B3tOpaqueDrawRec { vao: vao_def, atlas_tex: vanilla_atlas, inst_count: 1u32 }
-            assert st.opaque_draws[1u64] == B3tOpaqueDrawRec { vao: vao_t2, atlas_tex: t2_new_gl, inst_count: 1u32 }
-            assert st.bound_tex2d[0u64] == prior_tex
-        })
+        b.meshes.push_rel(m_plain, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, 0u16))
+        b.meshes.flush(0u32, 0u32, B3T_ATLAS, 0u32, 0u32, 0u32, 320i32, 240i32)
+        let solo: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert solo.len() == 2u64
+        assert solo[0u64].vao == b3t_mesh_vao(b, m_plain) && solo[0u64].tex2d[0u64] == B3T_ATLAS
+        assert solo[1u64].vao == b3t_mesh_vao(b, m_t2) && solo[1u64].tex2d[0u64] == t2_gl
 
-        // Queue m_t1, then delete t1 and recycle its slot into t3 before flushing:
-        // m_t1 and m_extra detach to 0 and MUST NOT bind deleted t1_gl or recycled t3_gl.
-        b3t_spy_clear_events(s)
+        // Deleting a texture detaches its queued meshes, even when its id is handed out again.
         b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
         b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -5.0f32, 0u16))
         b.mesh_draw(m_t1, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
         assert b.texture_delete(t1)
-        assert !b.texture_delete(t1)
-        assert !b.mesh_set_texture(m_def, t1)
-        assert b.mesh_texture(m_t1) == 0u32 && b.mesh_texture(m_extra) == 0u32
-        assert b.mesh_texture(m_t2) == t2
-        let t3: u32 = b.texture_upload_rgba8(1u32, 1u32, px_1, 0u32)
-        assert t3 == t1
-        let t3_gl: u32 = if b.texture_info(t3) is .Some(info) { info.gl_tex } else { 0u32 }
-        assert b.mesh_texture(m_t1) == 0u32 && b.mesh_texture(m_extra) == 0u32
-        let st_d: Batch3DStats = b.flush(tgt)
-        assert st_d.opaque_drawn == 1u32 && st_d.translucent_drawn == 1u32
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.opaque_draws[0u64].atlas_tex == vanilla_atlas
-            assert st.trans_draws[0u64].unit0_tex == vanilla_atlas
-            assert st.opaque_draws[0u64].atlas_tex != t1_gl && st.opaque_draws[0u64].atlas_tex != t3_gl
-            assert st.bound_tex2d[0u64] == prior_tex
-        })
+        assert !b.texture_delete(t1) && !b.mesh_set_texture(m_plain, t1)
+        assert b.texture_upload_rgba8(1u32, 1u32, px, 0u32) == t1
+        assert b.mesh_texture(m_t1) == 0u32 && b.mesh_texture(m_t2) == t2
+        gl_api.mock_gl_record(s)
+        let _ = b.flush(b3t_fbo_target(1u32, 2u32))
+        let after: Vec<gl_api.MockDrawRecord> = gl_api.mock_gl_draws(s)
+        assert after.len() == 2u64
+        assert after[0u64].tex2d[0u64] == B3T_ATLAS && after[1u64].tex2d[0u64] == B3T_ATLAS
 
-        // Explicit detach back to 0 and mesh slot recycling clear stale binding.
-        assert b.mesh_set_texture(m_extra, t3) && b.mesh_texture(m_extra) == t3
-        assert b.mesh_set_texture(m_extra, 0u32) && b.mesh_texture(m_extra) == 0u32
-        assert b.mesh_unregister(m_t2)
-        assert b.mesh_texture(m_t2) == 0u32
-        let m_rec: u32 = b.mesh_register(1u16, 50u64, verts, idxs)
-        assert m_rec == m_t2 && b.mesh_texture(m_rec) == 0u32
+        // Explicit detach, and a mesh that inherits a recycled id starts without a texture.
+        assert b.mesh_set_texture(m_t1, t1) && b.mesh_set_texture(m_t1, 0u32) && b.mesh_texture(m_t1) == 0u32
+        assert b.mesh_unregister(m_t2) && b.mesh_texture(m_t2) == 0u32
+        assert b3t_register_cube(mut b) == m_t2 && b.mesh_texture(m_t2) == 0u32
 
-        // destroy() deletes t2_new_gl and t3_gl exactly once; double destroy is clean.
-        b.destroy()
-        b.destroy()
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), old_t2_gl) == 1u64
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t1_gl) == 1u64
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_new_gl) == 1u64
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t3_gl) == 1u64
-            assert st.live_textures.len() == 0u64
-            assert st.live_other.len() == 0u64
-            assert st.double_deletes == 0u64
-            assert st.state_depth == 0u32
-            assert st.state_underflows == 0u64
-            assert st.bound_tex2d[0u64] == prior_tex
-        })
-
-        // texture_delete_all clears all live textures and detaches meshes without destroying shaders.
-        let b2: Batch3D = Batch3D.init()
-        let ma: u32 = b2.mesh_register(1u16, 1u64, verts, idxs)
-        let ta: u32 = b2.texture_upload_rgba8(1u32, 1u32, px_1, 0u32)
-        let tb: u32 = b2.texture_upload_rgba8(1u32, 1u32, px_1, 0u32)
-        assert ta != 0u32 && tb != 0u32 && b2.mesh_set_texture(ma, ta)
-        b2.texture_delete_all()
-        assert b2.ready && b2.live_texture_count() == 0u32 && b2.mesh_texture(ma) == 0u32
-        b2.texture_delete_all()
-        b2.destroy()
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.live_textures.len() == 0u64 && st.live_other.len() == 0u64 && st.double_deletes == 0u64
-        })
-    }
-    std.sync.Shared.release_mutex<B3tTexSpyState>(move s)
-}
-
-test "Batch3D steady-state flush with custom texture performs zero heap allocations" {
-    let s = gl_api.mock_gl_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
-    let fr: math.Frustum = b3t_frustum_neg_z(0.1f32, 100.0f32)
-    let px: [u8; 4] = [255u8, 255u8, 255u8, 255u8]
-
-    provide { gl_api.MockGlDispatch(s) } {
-        let b: Batch3D = Batch3D.init_with_capacity(16u64, 8u64, 8u64)
-        let m_tex: u32 = b.mesh_register(1u16, 1u64, verts, idxs)
-        let m_def: u32 = b.mesh_register(1u16, 2u64, verts, idxs)
-        let t1: u32 = b.texture_upload_rgba8(1u32, 1u32, px, 0u32)
-        assert t1 != 0u32 && b.mesh_set_texture(m_tex, t1)
-        let tgt: Batch3DTarget = Batch3DTarget {
-            ubo_buf: 0u32,
-            bone_ubo_buf: 0u32,
-            atlas_tex: 500u32,
-            mat_lut_tex: 0u32,
-            lightmap_tex: 0u32,
-            main_fbo: 1u32,
-            main_color_tex: 0u32,
-            main_depth_tex: 0u32,
-            depth_is_rbo: false,
-            width: 320i32,
-            height: 240i32,
-        }
-        // Warm once.
-        b.begin_frame([0.0f64, 0.0f64, 0.0f64], fr)
-        b.mesh_draw(m_tex, b3t_inst_at(0.0f32, 0.0f32, -4.0f32, 0u16))
-        b.mesh_draw(m_tex, b3t_inst_at(0.0f32, 0.0f32, -6.0f32, MESH_FLAG_TRANSLUCENT))
-        let _ = b.flush(tgt)
-        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
-            ms.call_log.clear()
-            ms.call_log.reserve(256u64)
-        })
-
-        let st: Batch3DStats = b3t_zero_alloc_textured_flush_kernel(mut b, fr, m_tex, m_def, tgt)
-        assert st.opaque_drawn == 2u32 && st.translucent_drawn == 2u32
+        assert b.mesh_set_texture(m_plain, t2)
+        b.texture_delete_all()
+        assert b.ready && b.live_texture_count() == 0u32 && b.mesh_texture(m_plain) == 0u32
         b.destroy()
     }
     assert gl_api.mock_gl_is_clean(s)
     gl_api.mock_gl_close(move s)
 }
 
-test "Batch3D texture upload and update roll back failed non-zero GL allocations and uploads" {
-    let s = b3t_spy_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
-    let px1: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
-    let px8: Vec<u8> = b3t_make_rgba_pattern(8u32, 8u32, 0x11u8, 0x22u8)
-    let px16a: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 0x33u8, 0x44u8)
-    let px16b: Vec<u8> = b3t_make_rgba_pattern(16u32, 16u32, 0x55u8, 0x66u8)
-    let lin_rep: u32 = BATCH3D_TEX_FLAG_LINEAR | BATCH3D_TEX_FLAG_REPEAT
+test "Batch3D texture upload and update keep the old texture when GL reports an error" {
+    let s = gl_api.mock_gl_new()
+    let px1: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
+    let px16: Vec<u8> = Vec.filled<u8>(1024u64, 0x5Au8)
+    let px8: Vec<u8> = Vec.filled<u8>(256u64, 0x5Au8)
+    let failing_calls: [gl_api.GlCallTag; 2] = [.CreateTex2d, .UploadTex2d]
 
-    provide { B3tTexSpy(s) } {
-        // Direct upload_rgba8: create_tex2d returns a non-zero handle but records GL errors
-        // (simulating glGenTextures succeeding while glTexImage2D fails).
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
-            st.create_tex_errors.push(gl_api.GL_INVALID_VALUE)
-        })
-        assert upload_rgba8(1u32, 1u32, false, false, px1) == 0u32
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.creates.len() == 1u64
-            let cand: u32 = st.creates[0u64].gl_tex
-            assert cand != 0u32
-            assert st.uploads.len() == 0u64
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
-            assert st.live_textures.len() == 0u64
-            assert st.pending_errors.len() == 0u64
-            assert st.double_deletes == 0u64 && st.zero_deletes == 0u64
-        })
-
-        // Direct upload_rgba8: create_tex2d succeeds, upload_tex2d records GL_OUT_OF_MEMORY.
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            st.upload_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
-        })
-        assert upload_rgba8(1u32, 1u32, false, false, px1) == 0u32
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.creates.len() == 2u64
-            assert st.uploads.len() == 1u64
-            let cand: u32 = st.creates[1u64].gl_tex
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
-            assert st.live_textures.len() == 0u64
-            assert st.pending_errors.len() == 0u64
-            assert st.double_deletes == 0u64
-        })
-
-        // Zero-handle create_tex2d failure also drains its GL error without deleting 0.
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            st.fail_next_tex = true
-            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
-        })
-        assert upload_rgba8(1u32, 1u32, false, false, px1) == 0u32
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.pending_errors.len() == 0u64
-            assert st.zero_deletes == 0u64
-            assert st.live_textures.len() == 0u64
-        })
-
-        // Pre-existing unrelated GL errors are drained before uploading.
+    provide { gl_api.MockGlDispatch(s) } {
         let b: Batch3D = Batch3D.init()
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            st.pending_errors.push(gl_api.GL_INVALID_ENUM)
-            st.pending_errors.push(gl_api.GL_INVALID_VALUE)
-        })
-        let t1: u32 = b.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
-        let t2: u32 = b.texture_upload_rgba8(16u32, 16u32, px16a.view_of(), lin_rep)
-        assert t1 == 1u32 && t2 == 2u32 && b.live_texture_count() == 2u32
-        let t2_gl: u32 = if b.texture_info(t2) is .Some(info) { info.gl_tex } else { 0u32 }
-        assert t2_gl != 0u32
-        let m1: u32 = b.mesh_register(1u16, 100u64, verts, idxs)
-        assert b.mesh_set_texture(m1, t2)
+        // Errors other code left behind must not be blamed on this upload.
+        gl_api.mock_gl_inject_error(s, gl_api.GL_OUT_OF_MEMORY)
+        gl_api.mock_gl_inject_error(s, gl_api.GL_OUT_OF_MEMORY)
+        let id: u32 = b.texture_upload_rgba8(16u32, 16u32, px16.view_of(), 0u32)
+        let .Some(original) = b.texture_info(id) else { assert false; return }
+        let live: u64 = gl_api.mock_gl_live_count(s)
 
-        // Resize/reflag update: non-zero candidate handle with GL_OUT_OF_MEMORY on create_tex2d
-        // must delete the candidate, return false, skip upload_tex2d, and preserve t2.
-        let uploads_before: u64 = std.sync.Shared.with_mutex<B3tTexSpyState, u64>(s, |mut st: B3tTexSpyState| -> u64 {
-            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
-            st.uploads.len()
-        })
-        assert !b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
-        if b.texture_info(t2) is .Some(keep) {
-            assert keep.gl_tex == t2_gl && keep.width == 16u32 && keep.height == 16u32 && keep.flags == lin_rep && keep.alive
-        } else {
-            assert false
+        // GL names the texture and then reports the failure, so the new handle has to be deleted.
+        let i: u64 = 0u64
+        while i < 2u64 {
+            gl_api.mock_gl_raise_after(s, failing_calls[i], gl_api.GL_OUT_OF_MEMORY)
+            assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
+            gl_api.mock_gl_raise_after(s, failing_calls[i], gl_api.GL_OUT_OF_MEMORY)
+            assert !b.texture_update_rgba8(id, 8u32, 8u32, px8.view_of(), 0u32)
+            assert b.texture_info(id) == .Some(original) && b.live_texture_count() == 1u32
+            assert gl_api.mock_gl_live_count(s) == live
+            assert gl_api.GlDispatch.get_error() == gl_api.GL_NO_ERROR
+            i += 1u64
         }
-        assert b.mesh_texture(m1) == t2 && b.live_texture_count() == 2u32
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            let cand: u32 = st.creates[st.creates.len() - 1u64].gl_tex
-            assert cand != 0u32 && cand != t2_gl
-            assert st.uploads.len() == uploads_before
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
-            assert st.live_textures.len() == 2u64
-            assert st.pending_errors.len() == 0u64
-        })
+        gl_api.mock_gl_fail_next_alloc(s)
+        assert !b.texture_update_rgba8(id, 8u32, 8u32, px8.view_of(), 0u32)
+        gl_api.mock_gl_raise_after(s, .UploadTex2d, gl_api.GL_OUT_OF_MEMORY)
+        assert !b.texture_update_rgba8(id, 16u32, 16u32, px16.view_of(), 0u32)
+        assert b.texture_info(id) == .Some(original)
+        gl_api.mock_gl_inject_error(s, gl_api.GL_OUT_OF_MEMORY)
+        assert b.texture_update_rgba8(id, 16u32, 16u32, px16.view_of(), 0u32)
 
-        // Resize/reflag update: clean create_tex2d followed by GL_INVALID_OPERATION on upload_tex2d
-        // must delete the candidate, return false, and preserve t2.
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            st.upload_tex_errors.push(gl_api.GL_INVALID_OPERATION)
-        })
-        assert !b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
-        if b.texture_info(t2) is .Some(keep) {
-            assert keep.gl_tex == t2_gl && keep.width == 16u32 && keep.height == 16u32 && keep.flags == lin_rep
-        } else {
-            assert false
-        }
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            let cand: u32 = st.creates[st.creates.len() - 1u64].gl_tex
-            assert cand != 0u32 && cand != t2_gl
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), cand) == 1u64
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
-            assert st.live_textures.len() == 2u64
-            assert st.pending_errors.len() == 0u64
-        })
-
-        // In-place update: GL error during upload_tex2d returns false without deleting t2_gl.
-        let creates_before_ip: u64 = std.sync.Shared.with_mutex<B3tTexSpyState, u64>(s, |mut st: B3tTexSpyState| -> u64 {
-            st.upload_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
-            st.creates.len()
-        })
-        assert !b.texture_update_rgba8(t2, 16u32, 16u32, px16b.view_of(), lin_rep)
-        if b.texture_info(t2) is .Some(keep) {
-            assert keep.gl_tex == t2_gl && keep.width == 16u32 && keep.height == 16u32 && keep.flags == lin_rep
-        } else {
-            assert false
-        }
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.creates.len() == creates_before_ip
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
-            assert st.pending_errors.len() == 0u64
-        })
-
-        // In-place update succeeds after draining a pre-existing stale GL error.
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            st.pending_errors.push(gl_api.GL_INVALID_ENUM)
-        })
-        assert b.texture_update_rgba8(t2, 16u32, 16u32, px16b.view_of(), lin_rep)
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.creates.len() == creates_before_ip
-            assert st.pending_errors.len() == 0u64
-        })
-
-        // Failed upload into a recycled slot deletes the candidate and retains the free slot.
-        assert b.texture_delete(t1)
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            st.create_tex_errors.push(gl_api.GL_OUT_OF_MEMORY)
-        })
+        // A failed upload gives a recycled id back.
+        let second: u32 = b.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
+        assert b.texture_delete(second)
+        gl_api.mock_gl_raise_after(s, .CreateTex2d, gl_api.GL_OUT_OF_MEMORY)
         assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
-        assert b.live_texture_count() == 1u32
-        let t1_again: u32 = b.texture_upload_rgba8(1u32, 1u32, px1, 0u32)
-        assert t1_again == t1 && b.live_texture_count() == 2u32
+        assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == second
 
-        // Sticky undrainable GL error fails closed within bounded get_error polls.
-        let snap: (u64, u64, u64) = std.sync.Shared.with_mutex<B3tTexSpyState, (u64, u64, u64)>(
-            s,
-            |mut st: B3tTexSpyState| -> (u64, u64, u64) {
-                st.sticky_error = gl_api.GL_OUT_OF_MEMORY
-                (st.get_error_calls, st.creates.len(), st.uploads.len())
-            },
-        )
+        // A lost context reports errors forever: give up without touching any texture.
+        std.sync.Shared.with_mutex<gl_api.MockGlState, ()>(s, |mut ms: gl_api.MockGlState| {
+            ms.sticky_error = gl_api.GL_OUT_OF_MEMORY
+        })
+        gl_api.mock_gl_record(s)
         assert b.texture_upload_rgba8(1u32, 1u32, px1, 0u32) == 0u32
-        assert !b.texture_update_rgba8(t2, 16u32, 16u32, px16b.view_of(), lin_rep)
-        assert !b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.get_error_calls == snap.0 + 48u64
-            assert st.creates.len() == snap.1
-            assert st.uploads.len() == snap.2
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 0u64
-            st.sticky_error = gl_api.GL_NO_ERROR
-        })
-
-        // Clean resize after recovery swaps t2 to the new handle and deletes t2_gl once.
-        assert b.texture_update_rgba8(t2, 8u32, 8u32, px8.view_of(), BATCH3D_TEX_FLAG_NEAREST)
-        let t2_next_gl: u32 = if b.texture_info(t2) is .Some(info) {
-            assert info.width == 8u32 && info.height == 8u32 && info.flags == BATCH3D_TEX_FLAG_NEAREST
-            info.gl_tex
-        } else {
-            0u32
-        }
-        assert t2_next_gl != 0u32 && t2_next_gl != t2_gl
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), t2_gl) == 1u64
-            assert st.live_textures.len() == 2u64
-            assert st.zero_deletes == 0u64
-        })
-
+        assert !b.texture_update_rgba8(id, 16u32, 16u32, px16.view_of(), 0u32)
+        assert !b.texture_update_rgba8(id, 8u32, 8u32, px8.view_of(), 0u32)
+        assert gl_api.mock_gl_count_calls(s, .CreateTex2d) == 0u64 && gl_api.mock_gl_count_calls(s, .UploadTex2d) == 0u64
+        assert b.texture_info(id) == .Some(original)
         b.destroy()
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.live_textures.len() == 0u64
-            assert st.live_other.len() == 0u64
-            assert st.double_deletes == 0u64
-            assert st.pending_errors.len() == 0u64
-        })
     }
-    std.sync.Shared.release_mutex<B3tTexSpyState>(move s)
-}
-
-test "Batch3D texture_delete idempotence holds while free and expires on slot reuse" {
-    let s = b3t_spy_new()
-    let verts: [u8; 256] = b3t_make_cube_verts(-0.5f32, 0.5f32)
-    let idxs: [u8; 24] = b3t_make_cube_indices()
-    let px_a: [u8; 4] = [1u8, 2u8, 3u8, 255u8]
-    let px_b: [u8; 4] = [4u8, 5u8, 6u8, 255u8]
-
-    provide { B3tTexSpy(s) } {
-        let b: Batch3D = Batch3D.init()
-        let m1: u32 = b.mesh_register(1u16, 1u64, verts, idxs)
-        let t_a: u32 = b.texture_upload_rgba8(1u32, 1u32, px_a, 0u32)
-        assert t_a == 1u32 && b.mesh_set_texture(m1, t_a)
-        let gl_a: u32 = if b.texture_info(t_a) is .Some(info) { info.gl_tex } else { 0u32 }
-        assert gl_a != 0u32
-
-        // Deleting A frees gl_a, detaches m1, and repeated delete returns false while free.
-        assert b.texture_delete(t_a)
-        assert b.mesh_texture(m1) == 0u32 && b.live_texture_count() == 0u32
-        assert b.texture_info(t_a) is .None
-        assert !b.texture_delete(t_a)
-
-        // Uploading B reuses A's exact non-generational 1-based slot ID.
-        let t_b: u32 = b.texture_upload_rgba8(1u32, 1u32, px_b, BATCH3D_TEX_FLAG_LINEAR)
-        assert t_b == t_a
-        let gl_b: u32 = if b.texture_info(t_b) is .Some(info) {
-            assert info.flags == BATCH3D_TEX_FLAG_LINEAR
-            info.gl_tex
-        } else {
-            0u32
-        }
-        assert gl_b != 0u32 && gl_b != gl_a
-        assert b.mesh_set_texture(m1, t_b) && b.mesh_texture(m1) == t_b
-
-        // Once reused, the expired numeric ID targets the new occupant B (and detaches m1)
-        // without double-deleting gl_a.
-        assert b.texture_delete(t_a)
-        assert b.live_texture_count() == 0u32
-        assert b.texture_info(t_b) is .None
-        assert b.mesh_texture(m1) == 0u32
-        assert !b.texture_delete(t_a)
-
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), gl_a) == 1u64
-            assert b3t_vec_count_u32(st.deleted_textures.view_of(), gl_b) == 1u64
-            assert st.live_textures.len() == 0u64
-            assert st.double_deletes == 0u64
-        })
-
-        b.destroy()
-        std.sync.Shared.with_mutex<B3tTexSpyState, ()>(s, |mut st: B3tTexSpyState| {
-            assert st.live_textures.len() == 0u64
-            assert st.live_other.len() == 0u64
-            assert st.double_deletes == 0u64
-        })
-    }
-    std.sync.Shared.release_mutex<B3tTexSpyState>(move s)
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
 }

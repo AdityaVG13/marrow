@@ -26,12 +26,9 @@ import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.SimpleFileVisitor;
-import java.nio.file.attribute.BasicFileAttributes;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -80,6 +77,11 @@ public final class MinecraftAdapter26Test {
     private MinecraftAdapter26Test() {}
 
     public static void main(String[] args) throws Exception {
+        HostSuite.expectHostErrors("synthetic bridge26 failure", "synthetic vm failure", "further hook errors suppressed",
+            "MC_FONT_MISSING: ", "CLOT_MOUNT_FAIL: Failed to mount clot slot 0: ",
+            "Duplicate block registry name 'm26a:one'", "unreadable 26 patch",
+            "AD26 rejecting item write: failed applying cached component patch for metaId=0x1",
+            "AD26 rejecting item write: unresolved metaId=0x1", "HWA_META_NO_HOST_PATCH: Rejecting drop with metaId=0x1");
         Path tmp = Files.createTempDirectory("marrow-ad26-test-");
         try {
             testPatchPlanInvariants();
@@ -89,26 +91,26 @@ public final class MinecraftAdapter26Test {
             testPackRepositoryWrapExecution();
             testRealMinecraft26Jar();
             testEndToEndWithStubClasses(tmp);
-            testW8HostV3Fixes(tmp);
-            testV9ShadowPassDisconnectAndCreativeTabSync(tmp);
-            testV11WorldActionsDirtyGateAndHideGui(tmp);
-            testV13RenderLayersAndJeiTransfer(tmp);
-            testV15CloudsRetargetF1DropsAndHeldItem(tmp);
-            testV20JeiDefaultsUninstallAndSenderDeferral(tmp);
-            testV29VesselReadersMouseButtonsCommandExecAndCleanup(tmp);
-            testV46DefaultsKnownPackCommandExecAndEffectSync(tmp);
-            testV60FogSkyEffectsAndBlockInteractDefId(tmp);
-            testV79CommandVetoCombatUseOnAndCreative(tmp);
+            testRegistryRowRetryAndVirtualPackResources(tmp);
+            testShadowPassDisconnectAndCreativeTabSync(tmp);
+            testWorldActionsDirtyGateAndHideGui(tmp);
+            testRenderLayersAndJeiTransfer(tmp);
+            testCloudsRetargetF1DropsAndHeldItem(tmp);
+            testJeiDefaultsUninstallAndSenderDeferral(tmp);
+            testVesselReadersMouseButtonsCommandExecAndCleanup(tmp);
+            testDefaultsKnownPackCommandExecAndEffectSync(tmp);
+            testFogSkyEffectsAndBlockInteractDefId(tmp);
+            testCommandVetoCombatUseOnAndCreative(tmp);
             testVesselWireupHeldMetaAndCommittedBreak26(tmp);
             testShadowGuardEntityChunkKeybindAndNetBridge26(tmp);
             testPortBusSerializerStopClearAndBroadcastDedup26(tmp);
             testOpaquePortBusRebuildAndResolverEpoch26(tmp);
             testDropSuppressionNetS2cAndBeforeWorldLoad26(tmp);
             testScreenClosePauseBlockColorsAndPatchCache26(tmp);
-            testTrackF2PlacementFaceHudDeferAndInput26(tmp);
-            testTrackV4TerrainMdiAndScreenFlags26(tmp);
+            testPlacementFaceHudDeferAndInput26(tmp);
+            testTerrainMdiAndScreenFlags26(tmp);
         } finally {
-            deleteRecursive(tmp);
+            HostSuite.deleteTree(tmp);
             MinecraftAdapter26 cur = MinecraftAdapter26.active();
             if (cur != null) {
                 cur.uninstall();
@@ -1078,64 +1080,12 @@ public final class MinecraftAdapter26Test {
         public V13Disc26 payload() { return p; }
     }
 
-    private static byte[] buildV13Mvmap26(String[][] cls, String[][] flds, String[][] mtds) throws IOException {
-        List<Object[]> entries = new ArrayList<Object[]>();
-        for (String[] c : cls) {
-            String k = "C\t" + c[0];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
-        }
-        for (String[] fl : flds) {
-            String k = "F\t" + fl[0] + "\t" + fl[1];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, fl[2], fl[3], Integer.valueOf(SymbolTable.KIND_FIELD) });
-        }
-        for (String[] m : mtds) {
-            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
-        }
-        Collections.sort(entries, new java.util.Comparator<Object[]>() {
-            @Override public int compare(Object[] a, Object[] b) {
-                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = entries.size();
-        int[][] meta = new int[n][6];
-        for (int i = 0; i < n; i++) {
-            Object[] r = entries.get(i);
-            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
-            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
-            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
-            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
-            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
-            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
-        }
-        byte[] pb = pool.toByteArray();
-        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
-        byte[] out = new byte[body + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, HostAbi.MC_26_1_2);
-        Xxh64.putLe32(out, 12, cls.length);
-        Xxh64.putLe32(out, 16, flds.length);
-        Xxh64.putLe32(out, 20, mtds.length);
-        Xxh64.putLe32(out, 24, pb.length);
-        for (int i = 0; i < n; i++) {
-            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            putLe64_26(out, o, ((Long) entries.get(i)[0]).longValue());
-            for (int k = 0; k < 6; k++) { Xxh64.putLe32(out, o + 8 + k * 4, meta[i][k]); }
-            Xxh64.putLe32(out, o + 32, ((Integer) entries.get(i)[4]).intValue());
-        }
-        System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
-        System.arraycopy(Blake3.hash(out, 0, body), 0, out, body, SymbolTable.CHECKSUM_BYTES);
-        return out;
-    }
-
-    private static void testV13RenderLayersAndJeiTransfer(Path tmp) throws Exception {
+    private static void testRenderLayersAndJeiTransfer(Path tmp) throws Exception {
         VesselSuite.getInstance().resetForTest();
         try {
             ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-            Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-            Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-            fPcl.setAccessible(true); fPbc.setAccessible(true);
+            Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+            Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
 
             String cReg = W8Reg26.class.getName().replace('.', '/');
             String cRegs = W8Regs26.class.getName().replace('.', '/');
@@ -1146,7 +1096,7 @@ public final class MinecraftAdapter26Test {
             String cIbrt = V13Ibrt26.class.getName().replace('.', '/');
             String cLay = V13Layer26.class.getName().replace('.', '/');
 
-            byte[] rlMv = buildV13Mvmap26(
+            byte[] rlMv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
                 new String[][] {
                     { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cReg },
                     { "net/minecraft/core/registries/Registries", cRegs },
@@ -1250,7 +1200,7 @@ public final class MinecraftAdapter26Test {
             W8Reg26.ITEM.byObj.put(stick, stickId);
             final long stickHash = Xxh64.hash("minecraft:stick");
 
-            byte[] jeiMv = buildV13Mvmap26(
+            byte[] jeiMv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
                 new String[][] {
                     { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cReg },
                     { "net/minecraft/core/Registry", cReg },
@@ -1393,7 +1343,7 @@ public final class MinecraftAdapter26Test {
         return n;
     }
 
-    private static void testW8HostV3Fixes(Path tmp) throws Exception {
+    private static void testRegistryRowRetryAndVirtualPackResources(Path tmp) throws Exception {
         // Pure Java 8 (no javac needed): test #5, N2, and #7 gbuffer/portBus on MinecraftAdapter26.
         W8Reg26.reset();
         W8Id26.failFlaky = true;
@@ -1414,16 +1364,14 @@ public final class MinecraftAdapter26Test {
         ad.install();
         try {
             ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-            Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-            Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-            Field fPic = MinecraftAdapter26.class.getDeclaredField("proxyItemClass");
-            fPcl.setAccessible(true); fPbc.setAccessible(true); fPic.setAccessible(true);
+            Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+            Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
+            Field fPic = HostSuite.privateField(MinecraftAdapter26.class, "proxyItemClass");
             fPcl.set(ad, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
             fPbc.set(ad, W8ProxyBlk26.class);
             fPic.set(ad, W8ProxyItm26.class);
 
-            Field fDone = MinecraftAdapter26.class.getDeclaredField("registriesBootstrapped");
-            fDone.setAccessible(true);
+            Field fDone = HostSuite.privateField(MinecraftAdapter26.class, "registriesBootstrapped");
 
             // First call: m26b:flaky returns null from Identifier.tryParse -> MCNT_REG_ROW_FAIL, not sticky complete.
             ad.onRegisterContent(HostAbi.MC_26_1_2);
@@ -1555,7 +1503,7 @@ public final class MinecraftAdapter26Test {
         return path;
     }
 
-    private static void testV9ShadowPassDisconnectAndCreativeTabSync(Path tmp) throws Exception {
+    private static void testShadowPassDisconnectAndCreativeTabSync(Path tmp) throws Exception {
         String[][] cls = {
             { Mc26PatchPlan.CLS_MINECRAFT, V9Mc26.class.getName().replace('.', '/') },
             { ShaderShadowPassDriver.ChunkDrawFactory.MC26_CHUNK_SECTIONS_TO_RENDER, V9Sections26.class.getName().replace('.', '/') },
@@ -1571,49 +1519,7 @@ public final class MinecraftAdapter26Test {
                 ShaderShadowPassDriver.ChunkDrawFactory.MC26_RENDER_GROUP_DESC,
                 "renderGroup", "(" + lGrp + "Ljava/lang/Object;)V" },
         };
-        List<Object[]> entries = new ArrayList<Object[]>();
-        for (String[] c : cls) {
-            String k = "C\t" + c[0];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
-        }
-        for (String[] m : mtds) {
-            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
-        }
-        Collections.sort(entries, new java.util.Comparator<Object[]>() {
-            @Override public int compare(Object[] a, Object[] b) {
-                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = entries.size();
-        int[][] meta = new int[n][6];
-        for (int i = 0; i < n; i++) {
-            Object[] r = entries.get(i);
-            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
-            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
-            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
-            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
-            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
-            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
-        }
-        byte[] pb = pool.toByteArray();
-        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
-        byte[] mvmap = new byte[body + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, mvmap, 0, 8);
-        Xxh64.putLe32(mvmap, 8, HostAbi.MC_26_1_2);
-        Xxh64.putLe32(mvmap, 12, cls.length);
-        Xxh64.putLe32(mvmap, 16, 0);
-        Xxh64.putLe32(mvmap, 20, mtds.length);
-        Xxh64.putLe32(mvmap, 24, pb.length);
-        for (int i = 0; i < n; i++) {
-            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            putLe64_26(mvmap, o, ((Long) entries.get(i)[0]).longValue());
-            for (int k = 0; k < 6; k++) { Xxh64.putLe32(mvmap, o + 8 + k * 4, meta[i][k]); }
-            Xxh64.putLe32(mvmap, o + 32, ((Integer) entries.get(i)[4]).intValue());
-        }
-        System.arraycopy(pb, 0, mvmap, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
-        System.arraycopy(Blake3.hash(mvmap, 0, body), 0, mvmap, body, SymbolTable.CHECKSUM_BYTES);
+        byte[] mvmap = SyntheticMvmap.encode(HostAbi.MC_26_1_2, cls, new String[0][], mtds);
 
         MockBackend b = new MockBackend();
         HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v9-rt26"), HostAbi.MC_26_1_2, true, false, false);
@@ -1781,55 +1687,7 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()" + lBp },
             { "net/minecraft/world/item/Item$Properties", "<init>", "()V", "<init>", "()V" },
         };
-        List<Object[]> entries = new ArrayList<Object[]>();
-        for (String[] c : cls) {
-            String k = "C\t" + c[0];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
-        }
-        for (String[] fl : flds) {
-            String k = "F\t" + fl[0] + "\t" + fl[1];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, fl[2], fl[3], Integer.valueOf(SymbolTable.KIND_FIELD) });
-        }
-        for (String[] m : mtds) {
-            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
-        }
-        Collections.sort(entries, new java.util.Comparator<Object[]>() {
-            @Override public int compare(Object[] a, Object[] b) {
-                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = entries.size();
-        int[][] meta = new int[n][6];
-        for (int i = 0; i < n; i++) {
-            Object[] r = entries.get(i);
-            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
-            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
-            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
-            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
-            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
-            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
-        }
-        byte[] pb = pool.toByteArray();
-        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
-        byte[] out = new byte[body + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, HostAbi.MC_26_1_2);
-        Xxh64.putLe32(out, 12, cls.length);
-        Xxh64.putLe32(out, 16, flds.length);
-        Xxh64.putLe32(out, 20, mtds.length);
-        Xxh64.putLe32(out, 24, pb.length);
-        for (int i = 0; i < n; i++) {
-            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            putLe64_26(out, o, ((Long) entries.get(i)[0]).longValue());
-            for (int k = 0; k < 6; k++) { Xxh64.putLe32(out, o + 8 + k * 4, meta[i][k]); }
-            Xxh64.putLe32(out, o + 32, ((Integer) entries.get(i)[4]).intValue());
-        }
-        System.arraycopy(pb, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
-        System.arraycopy(Blake3.hash(out, 0, body), 0, out, body, SymbolTable.CHECKSUM_BYTES);
-        return out;
+        return SyntheticMvmap.encode(HostAbi.MC_26_1_2, cls, flds, mtds);
     }
 
     public static final class W8Id26 {
@@ -1985,7 +1843,7 @@ public final class MinecraftAdapter26Test {
         public V11Win26 getWindow() { return win; }
     }
 
-    private static void testV11WorldActionsDirtyGateAndHideGui(Path tmp) throws Exception {
+    private static void testWorldActionsDirtyGateAndHideGui(Path tmp) throws Exception {
         VesselPatchHooks.resetForTest();
         VesselConfigBridge.applyConfig("vessel.profile", "off");
         String[][] cls = {
@@ -2014,11 +1872,6 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/world/level/ItemLike", V11Item26.class.getName().replace('.', '/') },
             { "net/minecraft/world/item/ItemStack", V11Stack26.class.getName().replace('.', '/') },
         };
-        List<Object[]> entries = new ArrayList<Object[]>();
-        for (String[] c : cls) {
-            String k = "C\t" + c[0];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
-        }
         String lLvl = "L" + V11Level26.class.getName().replace('.', '/') + ";";
         String lChk = "L" + V11Chunk26.class.getName().replace('.', '/') + ";";
         String[][] mtds = {
@@ -2030,52 +1883,7 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/server/MinecraftServer", "overworld", "()Lnet/minecraft/server/level/ServerLevel;", "overworld", "()" + lLvl },
             { "net/minecraft/server/MinecraftServer", "getPlayerList", "()Lnet/minecraft/server/players/PlayerList;", "getPlayerList", "()L" + V11Plist26.class.getName().replace('.', '/') + ";" },
         };
-        for (String[] m : mtds) {
-            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
-        }
-        Collections.sort(entries, new java.util.Comparator<Object[]>() {
-            @Override public int compare(Object[] a, Object[] b) {
-                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = entries.size();
-        int[][] meta = new int[n][6];
-        for (int i = 0; i < n; i++) {
-            Object[] r = entries.get(i);
-            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
-            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
-            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
-            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
-            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
-            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
-        }
-        byte[] pb = pool.toByteArray();
-        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
-        byte[] mvmap = new byte[body + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, mvmap, 0, 8);
-        Xxh64.putLe32(mvmap, 8, HostAbi.MC_26_1_2);
-        Xxh64.putLe32(mvmap, 12, cls.length);
-        Xxh64.putLe32(mvmap, 16, 0);
-        Xxh64.putLe32(mvmap, 20, mtds.length);
-        Xxh64.putLe32(mvmap, 24, pb.length);
-        for (int i = 0; i < n; i++) {
-            Object[] r = entries.get(i);
-            long h = ((Long) r[0]).longValue();
-            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            for (int j = 0; j < 8; j++) mvmap[o + j] = (byte) (h >>> (j * 8));
-            Xxh64.putLe32(mvmap, o + 8, meta[i][0]);
-            Xxh64.putLe32(mvmap, o + 12, meta[i][1]);
-            Xxh64.putLe32(mvmap, o + 16, meta[i][2]);
-            Xxh64.putLe32(mvmap, o + 20, meta[i][3]);
-            Xxh64.putLe32(mvmap, o + 24, meta[i][4]);
-            Xxh64.putLe32(mvmap, o + 28, meta[i][5]);
-            Xxh64.putLe32(mvmap, o + 32, ((Integer) r[4]).intValue());
-        }
-        System.arraycopy(pb, 0, mvmap, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
-        byte[] sum = Blake3.hash(Arrays.copyOf(mvmap, body));
-        System.arraycopy(sum, 0, mvmap, body, SymbolTable.CHECKSUM_BYTES);
+        byte[] mvmap = SyntheticMvmap.encode(HostAbi.MC_26_1_2, cls, new String[0][], mtds);
 
         MockBackend b = new MockBackend();
         HostCoreRuntime rt = new HostCoreRuntime(b, tmp.resolve("v11-ad26"), HostAbi.MC_26_1_2, true, false, false);
@@ -2197,7 +2005,7 @@ public final class MinecraftAdapter26Test {
         public V11Win26 getWindow() { return win; }
     }
 
-    private static void testV15CloudsRetargetF1DropsAndHeldItem(Path tmp) throws Exception {
+    private static void testCloudsRetargetF1DropsAndHeldItem(Path tmp) throws Exception {
         // 1. Mc26PatchPlan.retargetToBridge handles HEAD_FILTER_INT_ARG0 and HEAD_FILTER_INT_ARG1_FROM_01.
         MethodHook f0 = MethodHook.headFilterIntArg0("_glUseProgram", "(I)V",
             Mc26PatchPlan.ADAPTER_OWNER, "onGlUseProgram", "(I)I");
@@ -2236,11 +2044,6 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/server/MinecraftServer", V11Srv26.class.getName().replace('.', '/') },
             { "net/minecraft/server/players/PlayerList", V11Plist26.class.getName().replace('.', '/') },
         };
-        List<Object[]> entries = new ArrayList<Object[]>();
-        for (String[] c : cls) {
-            String k = "C\t" + c[0];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, c[1], "", Integer.valueOf(SymbolTable.KIND_CLASS) });
-        }
         String lLvl = "L" + V11Level26.class.getName().replace('.', '/') + ";";
         String lStk = "L" + V15Stack26.class.getName().replace('.', '/') + ";";
         String lIt = "L" + V15Item26.class.getName().replace('.', '/') + ";";
@@ -2259,52 +2062,7 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/world/item/ItemStack", "getItem", "()Lnet/minecraft/world/item/Item;", "getItem", "()" + lIt },
             { "net/minecraft/world/item/ItemStack", "getCount", "()I", "getCount", "()I" },
         };
-        for (String[] m : mtds) {
-            String k = "M\t" + m[0] + "\t" + m[1] + "\t" + m[2];
-            entries.add(new Object[] { Long.valueOf(Xxh64.hash(k)), k, m[3], m[4], Integer.valueOf(SymbolTable.KIND_METHOD) });
-        }
-        Collections.sort(entries, new java.util.Comparator<Object[]>() {
-            @Override public int compare(Object[] a, Object[] b) {
-                return Long.compareUnsigned(((Long) a[0]).longValue(), ((Long) b[0]).longValue());
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = entries.size();
-        int[][] meta = new int[n][6];
-        for (int i = 0; i < n; i++) {
-            Object[] r = entries.get(i);
-            byte[] kb = ((String) r[1]).getBytes(StandardCharsets.UTF_8);
-            byte[] nb = ((String) r[2]).getBytes(StandardCharsets.UTF_8);
-            byte[] db = ((String) r[3]).getBytes(StandardCharsets.UTF_8);
-            meta[i][0] = pool.size(); meta[i][1] = kb.length; pool.write(kb);
-            meta[i][2] = pool.size(); meta[i][3] = nb.length; pool.write(nb);
-            meta[i][4] = db.length == 0 ? 0 : pool.size(); meta[i][5] = db.length; pool.write(db);
-        }
-        byte[] pb = pool.toByteArray();
-        int body = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + pb.length;
-        byte[] mvmap = new byte[body + SymbolTable.CHECKSUM_BYTES];
-        System.arraycopy(new byte[] { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 }, 0, mvmap, 0, 8);
-        Xxh64.putLe32(mvmap, 8, HostAbi.MC_26_1_2);
-        Xxh64.putLe32(mvmap, 12, cls.length);
-        Xxh64.putLe32(mvmap, 16, 0);
-        Xxh64.putLe32(mvmap, 20, mtds.length);
-        Xxh64.putLe32(mvmap, 24, pb.length);
-        for (int i = 0; i < n; i++) {
-            Object[] r = entries.get(i);
-            long h = ((Long) r[0]).longValue();
-            int o = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            for (int j = 0; j < 8; j++) mvmap[o + j] = (byte) (h >>> (j * 8));
-            Xxh64.putLe32(mvmap, o + 8, meta[i][0]);
-            Xxh64.putLe32(mvmap, o + 12, meta[i][1]);
-            Xxh64.putLe32(mvmap, o + 16, meta[i][2]);
-            Xxh64.putLe32(mvmap, o + 20, meta[i][3]);
-            Xxh64.putLe32(mvmap, o + 24, meta[i][4]);
-            Xxh64.putLe32(mvmap, o + 28, meta[i][5]);
-            Xxh64.putLe32(mvmap, o + 32, ((Integer) r[4]).intValue());
-        }
-        System.arraycopy(pb, 0, mvmap, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, pb.length);
-        byte[] sum = Blake3.hash(Arrays.copyOf(mvmap, body));
-        System.arraycopy(sum, 0, mvmap, body, SymbolTable.CHECKSUM_BYTES);
+        byte[] mvmap = SyntheticMvmap.encode(HostAbi.MC_26_1_2, cls, new String[0][], mtds);
 
         MockBackend b = new MockBackend();
         b.hooksMask = HostAbi.HOOK_FRAME_BEGIN | HostAbi.HOOK_ITEM_ACTION;
@@ -2423,14 +2181,14 @@ public final class MinecraftAdapter26Test {
         @Override public void execute(Runnable r) { tasks.add(r); }
     }
 
-    private static void testV20JeiDefaultsUninstallAndSenderDeferral(Path tmp) throws Exception {
+    private static void testJeiDefaultsUninstallAndSenderDeferral(Path tmp) throws Exception {
         try {
             String cId = V20Id26.class.getName().replace('.', '/');
             String cDisc = V20Disc26.class.getName().replace('.', '/');
             String cCb = V20CbPkt26.class.getName().replace('.', '/');
             String cConn = V20Conn26.class.getName().replace('.', '/');
             String cPl = V20Player26.class.getName().replace('.', '/');
-            byte[] mv = buildV13Mvmap26(
+            byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
                 new String[][] {
                     { "net/minecraft/resources/Identifier", cId },
                     { "net/minecraft/network/protocol/Packet", "java/lang/Object" },
@@ -2479,17 +2237,14 @@ public final class MinecraftAdapter26Test {
                     "26 integrated rejects non-matching recipient 2 locally");
 
                 // Simulate partial install (installed=false while callbacks are registered): uninstall still cleans up!
-                Field fInst = MinecraftAdapter26.class.getDeclaredField("installed");
-                fInst.setAccessible(true);
+                Field fInst = HostSuite.privateField(MinecraftAdapter26.class, "installed");
                 fInst.setBoolean(adInt, false);
                 adInt.uninstall();
                 check(rtInt.jeiRecipeResolver() == null, "26 uninstall after partial install clears JEI resolver");
                 check(rtInt.netS2cSender() == null, "26 uninstall after partial install clears NetS2cSender");
                 check(MarrowBridge.dispatcher != adInt, "26 uninstall after partial install clears dispatcher");
-                Field fPr = ProxyBlockFactory.class.getDeclaredField("posResolver");
-                fPr.setAccessible(true);
-                Field fSc = ProxyBlockFactory.class.getDeclaredField("stackCodec");
-                fSc.setAccessible(true);
+                Field fPr = HostSuite.privateField(ProxyBlockFactory.class, "posResolver");
+                Field fSc = HostSuite.privateField(ProxyBlockFactory.class, "stackCodec");
                 check(fPr.get(null) == null && fSc.get(null) == null,
                     "26 uninstall clears ProxyBlockFactory.posResolver and stackCodec");
             } finally {
@@ -3519,13 +3274,13 @@ public final class MinecraftAdapter26Test {
             // CMD_BLOCK_BATCH (v2 16 B header + 2 * 16 B BlockEdit) to Overworld (dim=0), visualOnly flag=1.
             ByteBuffer bb = ByteBuffer.allocate(16 + 32).order(ByteOrder.LITTLE_ENDIAN);
             bb.putInt(0).putInt(2).putInt(1).putInt(0);
-            bb.putLong(WorldEventGate.packBlockPos(1, 2, 3)).putInt(7).putShort((short) 3).putShort((short) 0);
+            bb.putLong(WorldEventGate.packBlockPos(1, 2, 3)).putInt(7).putShort((short) 0x0203).putShort((short) 0);
             bb.putLong(WorldEventGate.packBlockPos(-4, 5, -6)).putInt(9).putShort((short) 6).putShort((short) 15);
             byte[] bbRec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_BLOCK_BATCH, 0, bb.array(), 0, bb.capacity());
             check(rt.rings().serverCmd.tryPush(bbRec, 0, bbRec.length), "push CMD_BLOCK_BATCH");
             rt.drainServerCommands();
             check(resolvedBlocks.contains("-1:42:5:marrow:furnace"), "CMD_SET_BLOCK resolved dim=-1 meta=5");
-            check(resolvedBlocks.contains("0:7:3:null"), "CMD_BLOCK_BATCH[0] resolved dim=0 def=7 meta=3");
+            check(resolvedBlocks.contains("0:7:515:null"), "CMD_BLOCK_BATCH[0] resolved dim=0 def=7 16-bit meta");
             check(resolvedBlocks.contains("0:9:6:null"), "CMD_BLOCK_BATCH[1] resolved dim=0 def=9 meta=6");
             checkEq(1, ((Integer) getField(nether, "setBlockCalls")).intValue(), "Nether setBlock called once");
             checkEq(2, ((Integer) getField(ow, "setBlockCalls")).intValue(), "Overworld setBlock called twice");
@@ -4188,25 +3943,6 @@ public final class MinecraftAdapter26Test {
         return false;
     }
 
-    private static void deleteRecursive(Path root) throws IOException {
-        if (root == null || !Files.exists(root)) {
-            return;
-        }
-        Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
-            @Override
-            public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) throws IOException {
-                Files.deleteIfExists(file);
-                return FileVisitResult.CONTINUE;
-            }
-
-            @Override
-            public FileVisitResult postVisitDirectory(Path dir, IOException exc) throws IOException {
-                Files.deleteIfExists(dir);
-                return FileVisitResult.CONTINUE;
-            }
-        });
-    }
-
     private static void check(boolean cond, String msg) {
         if (cond) {
             passed++;
@@ -4330,7 +4066,7 @@ public final class MinecraftAdapter26Test {
         private void startUseItem() { useCalls++; }
     }
 
-    private static void testV29VesselReadersMouseButtonsCommandExecAndCleanup(Path tmp) throws Exception {
+    private static void testVesselReadersMouseButtonsCommandExecAndCleanup(Path tmp) throws Exception {
         VesselSuite suite = VesselSuite.getInstance();
         suite.resetForTest();
         String cMc = V29Mc26.class.getName().replace('.', '/');
@@ -4344,7 +4080,7 @@ public final class MinecraftAdapter26Test {
         String cBe = V29Be26.class.getName().replace('.', '/');
         String cBp = V29Pos26.class.getName().replace('.', '/');
         String cMe = V29MobEffects26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { Mc26PatchPlan.CLS_MINECRAFT, cMc },
                 { Mc26PatchPlan.CLS_LEVEL, cL },
@@ -4606,7 +4342,7 @@ public final class MinecraftAdapter26Test {
         public V46Ent26 getEntity() { return entity; }
     }
 
-    private static void testV46DefaultsKnownPackCommandExecAndEffectSync(Path tmp) throws Exception {
+    private static void testDefaultsKnownPackCommandExecAndEffectSync(Path tmp) throws Exception {
         // 1. Confirm applyDefaultProp was removed and explicit MBSP lit default=1 is preserved.
         boolean hasApplyDefault = false;
         for (Method m : MinecraftAdapter26.class.getDeclaredMethods()) {
@@ -4632,7 +4368,7 @@ public final class MinecraftAdapter26Test {
         String cBsp = V46Bsp26.class.getName().replace('.', '/');
         String cItm = W8Itm26.class.getName().replace('.', '/');
         String cIp = W8Ip26.class.getName().replace('.', '/');
-        byte[] mvReg = buildV13Mvmap26(
+        byte[] mvReg = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { Mc26PatchPlan.CLS_BUILT_IN_REGISTRIES, cReg },
                 { "net/minecraft/core/registries/Registries", cRegs },
@@ -4677,9 +4413,8 @@ public final class MinecraftAdapter26Test {
             adReg.install();
             try {
                 ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-                Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-                Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-                fPcl.setAccessible(true); fPbc.setAccessible(true);
+                Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+                Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
                 fPcl.set(adReg, new ProxyBlockFactory.ProxyChildClassLoader(tcl, tcl));
                 fPbc.set(adReg, V46ProxyBlk26.class);
                 adReg.onRegisterContent(HostAbi.MC_26_1_2);
@@ -4719,7 +4454,7 @@ public final class MinecraftAdapter26Test {
                     + "Lnet/minecraft/server/packs/repository/Pack;",
                 "readMetaAndCreate", "(L" + cLoc + ";L" + cSup + ";L" + cPt + ";L" + cSel + ";)L" + cPk + ";" },
         };
-        SymbolTable symNoKp = SymbolTable.parse(buildV13Mvmap26(new String[][] {
+        SymbolTable symNoKp = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, new String[][] {
             { "net/minecraft/network/chat/Component", cComp },
             { "net/minecraft/network/chat/MutableComponent", cComp },
             { "net/minecraft/server/packs/repository/PackSource", cPs },
@@ -4730,7 +4465,7 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/server/packs/PackType", cPt },
             { "net/minecraft/server/packs/repository/Pack", cPk },
         }, kpF, kpM));
-        SymbolTable symWithKp = SymbolTable.parse(buildV13Mvmap26(new String[][] {
+        SymbolTable symWithKp = SymbolTable.parse(SyntheticMvmap.encode(HostAbi.MC_26_1_2, new String[][] {
             { "net/minecraft/network/chat/Component", cComp },
             { "net/minecraft/network/chat/MutableComponent", cComp },
             { "net/minecraft/server/packs/repository/PackSource", cPs },
@@ -4775,7 +4510,7 @@ public final class MinecraftAdapter26Test {
         String cLvl = V46Lvl26.class.getName().replace('.', '/');
         String cSrv = V46Srv26.class.getName().replace('.', '/');
         String cCss = V46Css26.class.getName().replace('.', '/');
-        byte[] mvEff = buildV13Mvmap26(
+        byte[] mvEff = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/world/entity/Entity", cEnt },
                 { "net/minecraft/world/entity/LivingEntity", cLiv },
@@ -4832,8 +4567,7 @@ public final class MinecraftAdapter26Test {
             V46Lvl26 lvl = new V46Lvl26();
             V46Liv26 liv = new V46Liv26(88);
             lvl.ents.add(liv);
-            Field fSrv = MinecraftAdapter26.class.getDeclaredField("serverInstance");
-            fSrv.setAccessible(true);
+            Field fSrv = HostSuite.privateField(MinecraftAdapter26.class, "serverInstance");
             fSrv.set(ad, new V46Srv26(lvl));
 
             ad.onCommandExec(new V46Css26(liv), "/ember status", HostAbi.MC_26_1_2);
@@ -4985,7 +4719,7 @@ public final class MinecraftAdapter26Test {
         return raw;
     }
 
-    private static void testV60FogSkyEffectsAndBlockInteractDefId(Path tmp) throws Exception {
+    private static void testFogSkyEffectsAndBlockInteractDefId(Path tmp) throws Exception {
         ProxyEntityFactory.resetForTest();
         V60EffReg26.MOB_EFFECT.byKey.clear();
         try {
@@ -5009,7 +4743,7 @@ public final class MinecraftAdapter26Test {
             String cHit = V60Hit26.class.getName().replace('.', '/');
             String cLvl = V60Lvl26.class.getName().replace('.', '/');
             String cSrv = V60Srv26.class.getName().replace('.', '/');
-            byte[] mv = buildV13Mvmap26(
+            byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
                 new String[][] {
                     { Mc26PatchPlan.CLS_MINECRAFT, cMc },
                     { Mc26PatchPlan.CLS_GAME_RENDERER, cGr },
@@ -5088,10 +4822,10 @@ public final class MinecraftAdapter26Test {
                 V60Lvl26 lvl = new V60Lvl26();
                 V46Liv26 liv = new V46Liv26(33);
                 lvl.ents.add(liv);
-                Field fMc = MinecraftAdapter26.class.getDeclaredField("minecraftInstance");
-                fMc.setAccessible(true); fMc.set(ad, mc);
-                Field fSrv = MinecraftAdapter26.class.getDeclaredField("serverInstance");
-                fSrv.setAccessible(true); fSrv.set(ad, new V60Srv26(lvl));
+                Field fMc = HostSuite.privateField(MinecraftAdapter26.class, "minecraftInstance");
+                fMc.set(ad, mc);
+                Field fSrv = HostSuite.privateField(MinecraftAdapter26.class, "serverInstance");
+                fSrv.set(ad, new V60Srv26(lvl));
                 ad.install();
                 try {
                     // 1. SkyRenderState.skyColor + FogData.color populate uniforms when enabled.
@@ -5126,8 +4860,8 @@ public final class MinecraftAdapter26Test {
 
                     // Reload replaces stale mappings (1001 gone when only cA mounted).
                     rt.mountClots(Collections.singletonList(cA));
-                    Field fBoot = MinecraftAdapter26.class.getDeclaredField("registriesBootstrapped");
-                    fBoot.setAccessible(true); fBoot.setBoolean(ad, false);
+                    Field fBoot = HostSuite.privateField(MinecraftAdapter26.class, "registriesBootstrapped");
+                    fBoot.setBoolean(ad, false);
                     MinecraftAdapter26.onRegisterContentHook();
                     ad.onServerCommand(HostAbi.CMD_EFFECT_SYNC, 0, p1000, 0, 16);
                     check(V60EffReg26.MOB_EFFECT.byKey.get("x:hi") == liv.added.get(2).holder.val, "v60-26: reload remaps 1000 -> x:hi");
@@ -5266,7 +5000,7 @@ public final class MinecraftAdapter26Test {
         public V79Spgm26(V79Level26 level, V79Ent26 player) { this.level = level; this.player = player; }
     }
 
-    private static void testV79CommandVetoCombatUseOnAndCreative(Path tmp) throws Exception {
+    private static void testCommandVetoCombatUseOnAndCreative(Path tmp) throws Exception {
         String cId = V79Id26.class.getName().replace('.', '/');
         String cRk = V79Rk26.class.getName().replace('.', '/');
         String cHol = V79Holder26.class.getName().replace('.', '/');
@@ -5282,7 +5016,7 @@ public final class MinecraftAdapter26Test {
         String cPos = V79Pos26.class.getName().replace('.', '/');
         String cUoc = V79Uoc26.class.getName().replace('.', '/');
         String cSpgm = V79Spgm26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/resources/Identifier", cId },
                 { "net/minecraft/resources/ResourceKey", cRk },
@@ -5462,7 +5196,7 @@ public final class MinecraftAdapter26Test {
         String cLm = V95LightmapState26.class.getName().replace('.', '/');
         String cLvl = V79Level26.class.getName().replace('.', '/');
         String cPos = V79Pos26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { VesselLiveReaders.CLS_LIGHTMAP_RENDER_STATE, cLm },
                 { Mc26PatchPlan.CLS_LEVEL, cLvl },
@@ -5654,7 +5388,7 @@ public final class MinecraftAdapter26Test {
         String cEnt = WireEnt26.class.getName().replace('.', '/');
         String cEt = WireEntType26.class.getName().replace('.', '/');
         String cSr = WireSpawnReason26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { Mc26PatchPlan.CLS_MINECRAFT, cMc },
                 { "net/minecraft/client/Options", cOpt },
@@ -5860,13 +5594,12 @@ public final class MinecraftAdapter26Test {
     }
 
     private static void testPortBusSerializerStopClearAndBroadcastDedup26(Path tmp) throws Exception {
-        Field fSer = MinecraftAdapter26.class.getDeclaredField("portBusStackSerializer");
-        fSer.setAccessible(true);
+        Field fSer = HostSuite.privateField(MinecraftAdapter26.class, "portBusStackSerializer");
 
         // 1. Missing getComponentsPatch handle -> META_ID_INVALID (not META_ID_EMPTY).
         HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("miss26"), HostAbi.MC_26_1_2, true, false, false);
         try {
-            rtMiss.loadMappings(buildV13Mvmap26(new String[0][], new String[0][], new String[0][]));
+            rtMiss.loadMappings(SyntheticMvmap.encode(HostAbi.MC_26_1_2, new String[0][], new String[0][], new String[0][]));
             rtMiss.init(0L);
             MinecraftAdapter26 adMiss = new MinecraftAdapter26(rtMiss);
             @SuppressWarnings("unchecked")
@@ -5888,7 +5621,7 @@ public final class MinecraftAdapter26Test {
         // 2. Read-only encoding (no ref leak), error -> META_ID_INVALID, and ComponentPatchSerializer.
         String cStk = Stack26.class.getName().replace('.', '/');
         String cPat = Patch26.class.getName().replace('.', '/');
-        byte[] mvPat = buildV13Mvmap26(
+        byte[] mvPat = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/world/item/ItemStack", cStk },
                 { "net/minecraft/core/component/DataComponentPatch", cPat },
@@ -5987,7 +5720,7 @@ public final class MinecraftAdapter26Test {
         String cConn = LanConn26.class.getName().replace('.', '/');
         String cPl = LanPlayer26.class.getName().replace('.', '/');
         String mPay = "net/minecraft/network/protocol/common/custom/CustomPacketPayload";
-        byte[] mvLan = buildV13Mvmap26(
+        byte[] mvLan = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/resources/Identifier", cId },
                 { "net/minecraft/network/protocol/Packet", cPkt },
@@ -6042,8 +5775,7 @@ public final class MinecraftAdapter26Test {
         try {
             LanPlayer26 localPl = new LanPlayer26(1);
             LanPlayer26 guestPl = new LanPlayer26(2);
-            Field fPlayers = MinecraftAdapter26.class.getDeclaredField("serverPlayers");
-            fPlayers.setAccessible(true);
+            Field fPlayers = HostSuite.privateField(MinecraftAdapter26.class, "serverPlayers");
             @SuppressWarnings("unchecked")
             Map<Long, Object> pmap = (Map<Long, Object>) fPlayers.get(adLan);
             pmap.put(Long.valueOf(1L), localPl);
@@ -6104,7 +5836,7 @@ public final class MinecraftAdapter26Test {
         String cItm = OpaqueItem26.class.getName().replace('.', '/');
         String cStk = OpaqueStack26.class.getName().replace('.', '/');
         String cPat = OpaquePatch26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/world/level/ItemLike", cItm },
                 { "net/minecraft/world/item/Item", cItm },
@@ -6137,18 +5869,15 @@ public final class MinecraftAdapter26Test {
             final OpaqueItem26 swordItem = new OpaqueItem26();
             final long itemHash = ad.registerItem(itemId, swordItem);
 
-            Field fHostMap = MinecraftAdapter26.class.getDeclaredField("hostPatchByMetaId");
-            fHostMap.setAccessible(true);
+            Field fHostMap = HostSuite.privateField(MinecraftAdapter26.class, "hostPatchByMetaId");
             @SuppressWarnings("unchecked")
             Map<Integer, Object> hostPatchMap = (Map<Integer, Object>) fHostMap.get(ad);
 
-            Field fMetaMap = MinecraftAdapter26.class.getDeclaredField("metaIdByHostPatch");
-            fMetaMap.setAccessible(true);
+            Field fMetaMap = HostSuite.privateField(MinecraftAdapter26.class, "metaIdByHostPatch");
             @SuppressWarnings("unchecked")
             Map<Object, Integer> metaIdMap = (Map<Object, Integer>) fMetaMap.get(ad);
 
-            Field fSer = MinecraftAdapter26.class.getDeclaredField("portBusStackSerializer");
-            fSer.setAccessible(true);
+            Field fSer = HostSuite.privateField(MinecraftAdapter26.class, "portBusStackSerializer");
             @SuppressWarnings("unchecked")
             ComponentInternBridge.StackSerializer<Object> ser =
                 (ComponentInternBridge.StackSerializer<Object>) fSer.get(ad);
@@ -6254,7 +5983,7 @@ public final class MinecraftAdapter26Test {
         String cEnt = V79Ent26.class.getName().replace('.', '/');
         String cPos = V79Pos26.class.getName().replace('.', '/');
         String cSpgm = V79Spgm26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/resources/Identifier", cId },
                 { "net/minecraft/resources/ResourceKey", cRk },
@@ -6412,7 +6141,7 @@ public final class MinecraftAdapter26Test {
         String cEv = V15KeyEv26.class.getName().replace('.', '/');
         String cPl = V15Player26.class.getName().replace('.', '/');
         String cScr = PauseScreen26.class.getName().replace('.', '/');
-        byte[] mvScr = buildV13Mvmap26(
+        byte[] mvScr = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { Mc26PatchPlan.CLS_MINECRAFT, cMc },
                 { "net/minecraft/client/Options", cOpt },
@@ -6513,10 +6242,8 @@ public final class MinecraftAdapter26Test {
 
             // 2. Patch cache: duplicate reverse-map removal + recycled ID + same-epoch stale eviction.
             ComponentInternBridge cb = rt.componentBridge();
-            Field fHost = MinecraftAdapter26.class.getDeclaredField("hostPatchByMetaId");
-            Field fMeta = MinecraftAdapter26.class.getDeclaredField("metaIdByHostPatch");
-            fHost.setAccessible(true);
-            fMeta.setAccessible(true);
+            Field fHost = HostSuite.privateField(MinecraftAdapter26.class, "hostPatchByMetaId");
+            Field fMeta = HostSuite.privateField(MinecraftAdapter26.class, "metaIdByHostPatch");
             Map<Integer, Object> hostMap = (Map<Integer, Object>) fHost.get(ad);
             Map<Object, Integer> metaMap = (Map<Object, Integer>) fMeta.get(ad);
             Method mCache = MinecraftAdapter26.class.getDeclaredMethod("cacheHostPatch", int.class, Object.class, long.class);
@@ -6611,7 +6338,7 @@ public final class MinecraftAdapter26Test {
             { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "of", "()Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "of", "()L" + cBp + ";" },
             { "net/minecraft/world/level/block/state/BlockBehaviour$Properties", "setId", "(Lnet/minecraft/resources/ResourceKey;)Lnet/minecraft/world/level/block/state/BlockBehaviour$Properties;", "setId", "(Ljava/lang/Object;)L" + cBp + ";" },
         };
-        byte[] mvUnmapped = buildV13Mvmap26(baseCls, baseFld, baseMtd);
+        byte[] mvUnmapped = SyntheticMvmap.encode(HostAbi.MC_26_1_2, baseCls, baseFld, baseMtd);
 
         List<String[]> cList = new ArrayList<String[]>(Arrays.asList(baseCls));
         cList.add(new String[] { "net/minecraft/client/color/block/BlockColors", cBc });
@@ -6621,19 +6348,17 @@ public final class MinecraftAdapter26Test {
             "()Lnet/minecraft/client/color/block/BlockColors;", "getBlockColors", "()L" + cBc + ";" });
         mProxyList.add(new String[] { "net/minecraft/client/color/block/BlockColors", "register",
             "(Ljava/util/List;[Lnet/minecraft/world/level/block/Block;)V", "register", "(Ljava/util/List;[L" + cBlk + ";)V" });
-        byte[] mvProxy = buildV13Mvmap26(cList.toArray(new String[0][]), baseFld, mProxyList.toArray(new String[0][]));
+        byte[] mvProxy = SyntheticMvmap.encode(HostAbi.MC_26_1_2, cList.toArray(new String[0][]), baseFld, mProxyList.toArray(new String[0][]));
 
         cList.add(new String[] { "net/minecraft/client/color/block/BlockTintSources", cBtss });
         List<String[]> mConstList = new ArrayList<String[]>(mProxyList);
         mConstList.add(new String[] { "net/minecraft/client/color/block/BlockTintSources", "constant",
             "(I)Lnet/minecraft/client/color/block/BlockTintSource;", "constant", "(I)L" + cBts + ";" });
-        byte[] mvConst = buildV13Mvmap26(cList.toArray(new String[0][]), baseFld, mConstList.toArray(new String[0][]));
+        byte[] mvConst = SyntheticMvmap.encode(HostAbi.MC_26_1_2, cList.toArray(new String[0][]), baseFld, mConstList.toArray(new String[0][]));
 
         ClassLoader tcl = MinecraftAdapter26Test.class.getClassLoader();
-        Field fPcl = MinecraftAdapter26.class.getDeclaredField("proxyClassLoader");
-        Field fPbc = MinecraftAdapter26.class.getDeclaredField("proxyBlockClass");
-        fPcl.setAccessible(true);
-        fPbc.setAccessible(true);
+        Field fPcl = HostSuite.privateField(MinecraftAdapter26.class, "proxyClassLoader");
+        Field fPbc = HostSuite.privateField(MinecraftAdapter26.class, "proxyBlockClass");
 
         ProxyBlockFactory.resetRuntimeStateForTest();
         W8Reg26.reset();
@@ -6747,7 +6472,7 @@ public final class MinecraftAdapter26Test {
     }
     public static final class F2Gui26 {}
 
-    private static void testTrackF2PlacementFaceHudDeferAndInput26(Path tmp) throws Exception {
+    private static void testPlacementFaceHudDeferAndInput26(Path tmp) throws Exception {
         String cDir = F2Dir26.class.getName().replace('.', '/');
         String cPos = F2Pos26.class.getName().replace('.', '/');
         String cLvl = F2Level26.class.getName().replace('.', '/');
@@ -6755,7 +6480,7 @@ public final class MinecraftAdapter26Test {
         String cBtn = F2Btn26.class.getName().replace('.', '/');
         String cMc = F2Mc26.class.getName().replace('.', '/');
         String cGui = F2Gui26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { "net/minecraft/core/Direction", cDir },
                 { "net/minecraft/core/BlockPos", cPos },
@@ -6884,7 +6609,7 @@ public final class MinecraftAdapter26Test {
         public Object getModelManager() { modelManagerCalls++; return null; }
     }
 
-    private static void testTrackV4TerrainMdiAndScreenFlags26(Path tmp) throws Exception {
+    private static void testTerrainMdiAndScreenFlags26(Path tmp) throws Exception {
         String cMc = V4Mc26.class.getName().replace('.', '/');
         String cCs = V4ContainerScreen26.class.getName().replace('.', '/');
         String cCr = V4CreativeScreen26.class.getName().replace('.', '/');
@@ -6894,7 +6619,7 @@ public final class MinecraftAdapter26Test {
         String cCp = V4ChunkPos26.class.getName().replace('.', '/');
         String cCk = V4Chunk26.class.getName().replace('.', '/');
         String cLv = V4Level26.class.getName().replace('.', '/');
-        byte[] mv = buildV13Mvmap26(
+        byte[] mv = SyntheticMvmap.encode(HostAbi.MC_26_1_2,
             new String[][] {
                 { Mc26PatchPlan.CLS_MINECRAFT, cMc },
                 { "net/minecraft/client/gui/screens/inventory/AbstractContainerScreen", cCs },
@@ -7002,11 +6727,10 @@ public final class MinecraftAdapter26Test {
             checkEq(1L, mc.modelManagerCalls, "V4 26 Arm C invokes exportVesselMmdl2IfReady");
 
             // Live fog via lastFogColor + uniforms range + OPAQUE/TRANSLUCENT/TRIPWIRE/null + fail-open + shader bypass.
-            Field fHasFog = MinecraftAdapter26.class.getDeclaredField("hasLastFogColor");
-            Field fR = MinecraftAdapter26.class.getDeclaredField("lastFogR");
-            Field fG = MinecraftAdapter26.class.getDeclaredField("lastFogG");
-            Field fB = MinecraftAdapter26.class.getDeclaredField("lastFogB");
-            fHasFog.setAccessible(true); fR.setAccessible(true); fG.setAccessible(true); fB.setAccessible(true);
+            Field fHasFog = HostSuite.privateField(MinecraftAdapter26.class, "hasLastFogColor");
+            Field fR = HostSuite.privateField(MinecraftAdapter26.class, "lastFogR");
+            Field fG = HostSuite.privateField(MinecraftAdapter26.class, "lastFogG");
+            Field fB = HostSuite.privateField(MinecraftAdapter26.class, "lastFogB");
             fHasFog.setBoolean(ad, true); fR.setFloat(ad, 0.2f); fG.setFloat(ad, 0.4f); fB.setFloat(ad, 0.8f);
             ShaderGbufferBridge.ShaderFrameUniforms u = rt.shaderGbufferBridge().getUniforms();
             u.fogStart = 20.0f; u.fogEnd = 120.0f;

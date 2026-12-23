@@ -121,7 +121,7 @@ priv fn t_assert_bytes_eq(got: [u8], expect: [u8]) {
     }
 }
 
-test "encode_decode_roundtrip_and_flip_y" {
+test "encoding keeps every pixel, flipped or not" {
     let w: u32 = 3u32
     let h: u32 = 2u32
     let px: [u8; 24] = [
@@ -150,7 +150,7 @@ test "encode_decode_roundtrip_and_flip_y" {
     t_assert_bytes_eq(back_dec.pixels.view_of(), px)
 }
 
-test "encode_short_input_and_zero_dims" {
+test "missing pixels encode as zero" {
     let short_px: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
     let enc: Vec<u8> = encode_png_rgba8(2u32, 1u32, short_px, false)
     let dec: RgbaImage = decode_png_rgba8(enc.view_of())?
@@ -163,7 +163,7 @@ test "encode_short_input_and_zero_dims" {
     assert t_is_malformed(z0.view_of())
 }
 
-test "encode_decode_multi_stored_deflate_blocks" {
+test "an image larger than one stored DEFLATE block round-trips" {
     // 128 * 4 + 1 = 513 bytes/row; 129 rows = 66,177 bytes (> 65,535 stored block limit).
     let w: u32 = 128u32
     let h: u32 = 129u32
@@ -179,7 +179,7 @@ test "encode_decode_multi_stored_deflate_blocks" {
     t_assert_bytes_eq(dec.pixels.view_of(), px.view_of())
 }
 
-test "decode_multi_idat_and_empty_idat_and_ancillary" {
+test "split and empty IDAT chunks join, ancillary chunks are skipped" {
     let px: [u8; 16] = [
         1u8, 2u8, 3u8, 4u8,     250u8, 240u8, 230u8, 220u8,
         99u8, 88u8, 77u8, 66u8, 12u8, 34u8, 56u8, 78u8,
@@ -217,7 +217,7 @@ test "decode_multi_idat_and_empty_idat_and_ancillary" {
     assert t_is_malformed(bad.view_of())
 }
 
-test "decode_all_five_filters_and_wraparound" {
+test "all five scanline filters undo, on the first row too" {
     let w: u32 = 5u32
     let h: u32 = 5u32
     let bpp: u64 = 4u64
@@ -250,7 +250,7 @@ test "decode_all_five_filters_and_wraparound" {
     }
 }
 
-test "decode_color_types_gray_rgb_ga_rgba_and_trns" {
+test "8-bit color types expand to RGBA with color-key transparency" {
     // Color type 0: Gray without tRNS.
     let gray: [u8; 4] = [0u8, 17u8, 128u8, 255u8]
     let g_png: Vec<u8> = t_build_simple_png(2u32, 2u32, 0u8, 1u64, gray, [1u8, 3u8], [], [])
@@ -302,7 +302,7 @@ test "decode_color_types_gray_rgb_ga_rgba_and_trns" {
     t_assert_bytes_eq(rgba_dec.pixels.view_of(), [9u8, 8u8, 7u8, 6u8])
 }
 
-test "decode_indexed_plte_and_trns" {
+test "indexed pixels take palette color and per-entry alpha" {
     let pal: [u8; 9] = [255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
     let idx: [u8; 4] = [0u8, 1u8, 2u8, 0u8]
 
@@ -340,7 +340,7 @@ test "decode_indexed_plte_and_trns" {
     assert t_is_malformed(bad_trns.view_of())
 }
 
-test "decode_rejects_zlib_fdict_preset_dictionary" {
+test "a zlib preset dictionary is refused" {
     // ISO/IEC 15948 forbids preset dictionaries (FDICT=1) in PNG zlib streams.
     let raw: [u8; 5] = [0u8, 11u8, 22u8, 33u8, 44u8]
     let ihdr: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 6u8, 0u8, 0u8, 0u8)
@@ -385,149 +385,7 @@ test "decode_rejects_zlib_fdict_preset_dictionary" {
     }
 }
 
-test "decode_rejects_malformed_inputs" {
-    // Empty and truncated signature.
-    assert t_is_malformed([])
-    assert t_is_malformed([0x89u8, 0x50u8, 0x4eu8, 0x47u8])
-    assert t_is_malformed([0x88u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8])
-
-    // Valid baseline 1x1 PNG for mutation tests.
-    let valid: Vec<u8> = encode_png_rgba8(1u32, 1u32, [10u8, 20u8, 30u8, 40u8], false)
-
-    // Corrupted signature, IHDR CRC, IDAT payload, IDAT CRC, and IEND CRC.
-    for flip_idx in [0u64, 29u64, 42u64, valid.len() - 13u64, valid.len() - 1u64] {
-        let mut_copy: Vec<u8> = valid.slice(0u64, valid.len())
-        mut_copy[flip_idx] = mut_copy[flip_idx] ^ 0x01u8
-        assert t_is_malformed(mut_copy.view_of())
-    }
-
-    // Truncated at every prefix length.
-    for cut in 0..valid.len() {
-        assert t_is_malformed(valid.view_of()[0..cut])
-    }
-
-    // Oversized dimensions (> 16384 and w * h > 64_000_000).
-    let z_dummy: Vec<u8> = t_zlib_stored([0u8])
-    for dims in [(16385u32, 1u32), (1u32, 16385u32), (10000u32, 10000u32), (0u32, 4u32), (4u32, 0u32)] {
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        let ih: Vec<u8> = t_ihdr(dims.0, dims.1, 8u8, 0u8, 0u8, 0u8, 0u8)
-        t_chunk(mut o, b"IHDR", ih.view_of())
-        t_chunk(mut o, b"IDAT", z_dummy.view_of())
-        t_chunk(mut o, b"IEND", [])
-        assert t_is_malformed(o.view_of())
-    }
-
-    // Invalid bit depth (0, 3, 4 on RGB, 16 on indexed), bad color type (1, 5, 7), bad comp/filter/interlace.
-    let bad_hdrs: [(u8, u8, u8, u8, u8); 10] = [
-        (0u8, 0u8, 0u8, 0u8, 0u8),
-        (3u8, 0u8, 0u8, 0u8, 0u8),
-        (4u8, 2u8, 0u8, 0u8, 0u8),
-        (16u8, 3u8, 0u8, 0u8, 0u8),
-        (8u8, 1u8, 0u8, 0u8, 0u8),
-        (8u8, 5u8, 0u8, 0u8, 0u8),
-        (8u8, 7u8, 0u8, 0u8, 0u8),
-        (8u8, 6u8, 1u8, 0u8, 0u8),
-        (8u8, 6u8, 0u8, 1u8, 0u8),
-        (8u8, 6u8, 0u8, 0u8, 2u8),
-    ]
-    for hspec in bad_hdrs {
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        let ih: Vec<u8> = t_ihdr(1u32, 1u32, hspec.0, hspec.1, hspec.2, hspec.3, hspec.4)
-        t_chunk(mut o, b"IHDR", ih.view_of())
-        t_chunk(mut o, b"IDAT", z_dummy.view_of())
-        t_chunk(mut o, b"IEND", [])
-        assert t_is_malformed(o.view_of())
-    }
-
-    // Unknown critical chunk (uppercase first letter) rejected.
-    let crit: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut crit)
-    let ih1: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 0u8, 0u8, 0u8, 0u8)
-    t_chunk(mut crit, b"IHDR", ih1.view_of())
-    t_chunk(mut crit, b"Fake", [1u8])
-    let z_ok: Vec<u8> = t_zlib_stored([0u8, 42u8])
-    t_chunk(mut crit, b"IDAT", z_ok.view_of())
-    t_chunk(mut crit, b"IEND", [])
-    assert t_is_malformed(crit.view_of())
-
-    // Unknown scanline filter byte (5) rejected.
-    let bad_filt: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut bad_filt)
-    t_chunk(mut bad_filt, b"IHDR", ih1.view_of())
-    let z_bf: Vec<u8> = t_zlib_stored([5u8, 42u8])
-    t_chunk(mut bad_filt, b"IDAT", z_bf.view_of())
-    t_chunk(mut bad_filt, b"IEND", [])
-    assert t_is_malformed(bad_filt.view_of())
-
-    // Bad Adler-32 checksum inside valid chunk CRC rejected.
-    let bad_adler_z: Vec<u8> = z_ok.slice(0u64, z_ok.len())
-    bad_adler_z[bad_adler_z.len() - 1u64] = bad_adler_z[bad_adler_z.len() - 1u64] ^ 0xffu8
-    let bad_adler: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut bad_adler)
-    t_chunk(mut bad_adler, b"IHDR", ih1.view_of())
-    t_chunk(mut bad_adler, b"IDAT", bad_adler_z.view_of())
-    t_chunk(mut bad_adler, b"IEND", [])
-    assert t_is_malformed(bad_adler.view_of())
-
-    // Bad zlib FCHECK rejected.
-    let bad_zhdr_z: Vec<u8> = z_ok.slice(0u64, z_ok.len())
-    bad_zhdr_z[1] = 0x02u8
-    let bad_zhdr: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut bad_zhdr)
-    t_chunk(mut bad_zhdr, b"IHDR", ih1.view_of())
-    t_chunk(mut bad_zhdr, b"IDAT", bad_zhdr_z.view_of())
-    t_chunk(mut bad_zhdr, b"IEND", [])
-    assert t_is_malformed(bad_zhdr.view_of())
-
-    // Inflated stream longer than expected_raw rejected (decompression bomb guard).
-    let z_long: Vec<u8> = t_zlib_stored([0u8, 1u8, 2u8, 3u8])
-    let bomb: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut bomb)
-    t_chunk(mut bomb, b"IHDR", ih1.view_of())
-    t_chunk(mut bomb, b"IDAT", z_long.view_of())
-    t_chunk(mut bomb, b"IEND", [])
-    assert t_is_malformed(bomb.view_of())
-
-    // Missing IDAT rejected.
-    let no_idat: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut no_idat)
-    t_chunk(mut no_idat, b"IHDR", ih1.view_of())
-    t_chunk(mut no_idat, b"IEND", [])
-    assert t_is_malformed(no_idat.view_of())
-
-    // PLTE on grayscale rejected; tRNS on RGBA rejected.
-    assert t_is_malformed(t_build_simple_png(1u32, 1u32, 0u8, 1u64, [1u8], [0u8], [0u8, 0u8, 0u8], []).view_of())
-    assert t_is_malformed(t_build_simple_png(1u32, 1u32, 6u8, 4u64, [1u8, 2u8, 3u8, 4u8], [0u8], [], [0u8]).view_of())
-
-    // First chunk not IHDR rejected.
-    let no_ihdr_first: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut no_ihdr_first)
-    t_chunk(mut no_ihdr_first, b"tEXt", b"k\x00v")
-    t_chunk(mut no_ihdr_first, b"IHDR", ih1.view_of())
-    t_chunk(mut no_ihdr_first, b"IDAT", z_ok.view_of())
-    t_chunk(mut no_ihdr_first, b"IEND", [])
-    assert t_is_malformed(no_ihdr_first.view_of())
-
-    // Non-empty IEND rejected.
-    let bad_iend: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut bad_iend)
-    t_chunk(mut bad_iend, b"IHDR", ih1.view_of())
-    t_chunk(mut bad_iend, b"IDAT", z_ok.view_of())
-    t_chunk(mut bad_iend, b"IEND", [0u8])
-    assert t_is_malformed(bad_iend.view_of())
-
-    // Chunk length > 0x7fffffff rejected.
-    let huge_len: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut huge_len)
-    huge_len.push_u32_be(0x8000_0000u32)
-    huge_len.push_bytes(b"IHDR")
-    huge_len.push_u32_be(0u32)
-    assert t_is_malformed(huge_len.view_of())
-}
-
-test "decode_real_pack_noise_crop_and_huffman_fixtures" {
+test "PNGs from other encoders decode to known pixels" {
     // 1. 4x4 top-left crop of bench/mc-run/bloodstream-atlas/pack-noise/comp-reimagined.png
     //    encoded as RGB8 with wbits=9 (zlib header 0x18 0xd3) and filters [1, 2, 3, 4].
     let crop_png: [u8; 120] = [
@@ -631,7 +489,7 @@ test "decode_real_pack_noise_crop_and_huffman_fixtures" {
     assert std.hash.crc32_from(0u32, dyn_dec.pixels.view_of()) == 0xf0aa_5454u32
 }
 
-test "downsample_box2x_rgba8_cases" {
+test "downsampling averages 2x2 blocks with rounding" {
     // 2x2 -> 1x1 rounded average: (10+20+30+41+2)/4 = 25, (255*4+2)/4 = 255, (0+1+1+1+2)/4 = 1, (0+0+1+0+2)/4 = 0.
     let img2: [u8; 16] = [
         10u8, 255u8, 0u8, 0u8,  20u8, 255u8, 1u8, 0u8,
@@ -835,7 +693,7 @@ priv fn t_build_adam7_rgba16(w: u32, h: u32, rgba16_be: [u8]) -> Vec<u8> {
     t_build_png_raw(w, h, 16u8, 6u8, 1u8, all_filtered.view_of(), [], [])
 }
 
-test "decode_sub8_indexed_plte_and_trns" {
+test "indexed pixels below 8 bits unpack high bits first" {
     // 1-bit indexed (5x2): row bits MSB-first with trailing 3 padding bits forced to 1.
     // Row 0: [1, 0, 1, 1, 0] + pad 111 = 0b1011_0111 = 0xb7
     // Row 1: [0, 1, 0, 0, 1] + pad 111 = 0b0100_1111 = 0x4f
@@ -886,7 +744,7 @@ test "decode_sub8_indexed_plte_and_trns" {
     assert decode_png_reason(no_plte4.view_of()) == "missing PLTE"
 }
 
-test "decode_grayscale_1_2_4_16_bit_and_trns" {
+test "grayscale depths scale to 8 bits and match transparency on the raw sample" {
     // 1-bit grayscale (4x1): [0, 1, 1, 0] + pad 1111 = 0x6f.
     let g1: Vec<u8> = t_build_packed_png(4u32, 1u32, 1u8, 0u8, [0x6fu8], [0u8], [], [0u8, 1u8])
     let dg1: RgbaImage = decode_png_rgba8(g1.view_of())?
@@ -937,7 +795,7 @@ test "decode_grayscale_1_2_4_16_bit_and_trns" {
     t_assert_bytes_eq(dg16.pixels.view_of(), eg16)
 }
 
-test "decode_16bit_rgb_ga_rgba_and_trns" {
+test "16-bit samples keep the high byte and match transparency on all 16 bits" {
     // 16-bit RGB (2x2, bpp=6) with 6-byte tRNS key (0x1001, 0x2002, 0x3003).
     let rgb16: [u8; 24] = [
         0x10u8, 0x01u8, 0x20u8, 0x02u8, 0x30u8, 0x03u8,
@@ -992,7 +850,7 @@ test "decode_16bit_rgb_ga_rgba_and_trns" {
     t_assert_bytes_eq(d_rgba.pixels.view_of(), e_rgba)
 }
 
-test "decode_adam7_interlaced_sizes_and_formats" {
+test "Adam7 images decode at sizes that leave passes empty" {
     let dims: [(u32, u32); 6] = [
         (1u32, 1u32),
         (3u32, 5u32),
@@ -1082,7 +940,7 @@ test "decode_adam7_interlaced_sizes_and_formats" {
     assert decode_png_reason(bad_a7.view_of()) == "unexpected decompressed length"
 }
 
-test "decode_invalid_combos_and_reasons" {
+test "each malformed PNG reports its own reason" {
     let valid: Vec<u8> = encode_png_rgba8(1u32, 1u32, [10u8, 20u8, 30u8, 40u8], false)
     assert decode_png_reason(valid.view_of()) == "ok"
     assert decode_png_reason([]) == "truncated"
@@ -1186,7 +1044,7 @@ test "decode_invalid_combos_and_reasons" {
     assert decode_png_reason(z0.view_of()) == "invalid dimensions"
 }
 
-test "decode_zlib_window_bits_0_to_7_and_reject_8" {
+test "zlib window sizes up to 32 KiB are accepted" {
     let raw: [u8; 2] = [0u8, 99u8]
     let adler: u32 = std.compress.deflate.adler32(raw)
     let ih1: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 0u8, 0u8, 0u8, 0u8)
@@ -1229,7 +1087,7 @@ test "decode_zlib_window_bits_0_to_7_and_reject_8" {
     assert decode_png_reason(bo.view_of()) == "bad zlib header"
 }
 
-test "decode_reference_zlib_fixtures" {
+test "PNGs cross-checked with ffmpeg and WIC decode to the same pixels" {
     // 1. 7x5 4-bit indexed PNG (10-entry PLTE + 4-entry tRNS, wbits=12, all 5 filters),
     //    encoded with Bun node:zlib and cross-checked bit-for-bit against ffmpeg.
     let ref_idx4_png: [u8; 149] = [
@@ -1319,7 +1177,7 @@ test "decode_reference_zlib_fixtures" {
     assert std.hash.crc32_from(0u32, d_gray2.pixels.view_of()) == 0xdb98_25cdu32
 }
 
-test "encode_png_rgba8_compressed_roundtrip_and_shrinks" {
+test "compressed encoding round-trips and never grows past stored blocks" {
     let w: u32 = 64u32
     let h: u32 = 64u32
     let n: u64 = w.to_u64() * h.to_u64()
@@ -1468,359 +1326,171 @@ priv fn t_chunk_bounds(buf: [u8], target: u64) -> (u64, u64) {
     (0u64, 0u64)
 }
 
-test "decode_plte_trns_ihdr_and_chunk_adversarial" {
-    let ih_i8: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 3u8, 0u8, 0u8, 0u8)
-    let ih_i4: Vec<u8> = t_ihdr(1u32, 1u32, 4u8, 3u8, 0u8, 0u8, 0u8)
-    let ih_i2: Vec<u8> = t_ihdr(1u32, 1u32, 2u8, 3u8, 0u8, 0u8, 0u8)
-    let ih_i1: Vec<u8> = t_ihdr(1u32, 1u32, 1u8, 3u8, 0u8, 0u8, 0u8)
-    let ih_g8: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 0u8, 0u8, 0u8, 0u8)
-    let ih_rgb8: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 2u8, 0u8, 0u8, 0u8)
-    let ih_ga8: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 4u8, 0u8, 0u8, 0u8)
-    let ih_rgba8: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 6u8, 0u8, 0u8, 0u8)
-    let z1: Vec<u8> = t_zlib_stored([0u8, 0u8])
-    let z1_255: Vec<u8> = t_zlib_stored([0u8, 255u8])
-    let z3: Vec<u8> = t_zlib_stored([0u8, 10u8, 20u8, 30u8])
-    let z2: Vec<u8> = t_zlib_stored([0u8, 10u8, 20u8])
-    let z4: Vec<u8> = t_zlib_stored([0u8, 10u8, 20u8, 30u8, 40u8])
-
-    // PLTE length 0, non-multiple of 3, and > 768 bytes rejected.
-    for bad_len in [0u64, 1u64, 2u64, 4u64, 5u64, 7u64, 766u64, 767u64, 769u64, 770u64, 771u64, 774u64] {
-        let pal: Vec<u8> = Vec.filled<u8>(bad_len, 1u8)
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        t_chunk(mut o, b"IHDR", ih_i8.view_of())
-        t_chunk(mut o, b"PLTE", pal.view_of())
-        t_chunk(mut o, b"IDAT", z1.view_of())
-        t_chunk(mut o, b"IEND", [])
-        t_assert_reject(o.view_of(), "bad PLTE")
+/// A 1x1 PNG of the given format holding `chunks` between IHDR and IEND.
+priv fn t_1x1(bd: u8, ct: u8, chunks: [(str, Vec<u8>)]) -> Vec<u8> {
+    let o: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut o)
+    t_chunk(mut o, b"IHDR", t_ihdr(1u32, 1u32, bd, ct, 0u8, 0u8, 0u8).view_of())
+    for i in 0u64..chunks.len() {
+        t_chunk(mut o, chunks[i].0, chunks[i].1.view_of())
     }
+    t_chunk(mut o, b"IEND", [])
+    o.into_vec()
+}
 
-    // Exact 768-byte (256-entry) PLTE accepted for 8-bit indexed, pixel 255 resolves.
-    let pal256: Vec<u8> = Vec.filled<u8>(768u64, 0u8)
-    pal256[765u64] = 9u8
-    pal256[766u64] = 88u8
-    pal256[767u64] = 77u8
-    let ok256: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut ok256)
-    t_chunk(mut ok256, b"IHDR", ih_i8.view_of())
-    t_chunk(mut ok256, b"PLTE", pal256.view_of())
-    t_chunk(mut ok256, b"IDAT", z1_255.view_of())
-    t_chunk(mut ok256, b"IEND", [])
-    assert t_check_parity(ok256.view_of())
-    let dec256: RgbaImage = decode_png_rgba8(ok256.view_of())?
-    t_assert_bytes_eq(dec256.pixels.view_of(), [9u8, 88u8, 77u8, 255u8])
+/// Compressed scanline of one black pixel for an 8-bit image, valid for every smaller bit depth too.
+priv fn t_black(ct: u8) -> Vec<u8> {
+    t_zlib_stored(Vec.filled<u8>(1u64 + color_type_channels(ct), 0u8).view_of())
+}
 
-    // PLTE exceeding 2^bit_depth entries rejected for indexed 1/2/4-bit; exact bound accepted.
-    let pal_ok1: Vec<u8> = Vec.filled<u8>(6u64, 2u8)
-    let pal_bad1: Vec<u8> = Vec.filled<u8>(9u64, 2u8)
-    let pal_ok2: Vec<u8> = Vec.filled<u8>(12u64, 2u8)
-    let pal_bad2: Vec<u8> = Vec.filled<u8>(15u64, 2u8)
-    let pal_ok4: Vec<u8> = Vec.filled<u8>(48u64, 2u8)
-    let pal_bad4: Vec<u8> = Vec.filled<u8>(51u64, 2u8)
-    assert t_check_parity(t_build_png_raw(1u32, 1u32, 1u8, 3u8, 0u8, [0u8, 0u8], pal_ok1.view_of(), []).view_of())
-    t_assert_reject(t_build_png_raw(1u32, 1u32, 1u8, 3u8, 0u8, [0u8, 0u8], pal_bad1.view_of(), []).view_of(), "bad PLTE")
-    assert t_check_parity(t_build_png_raw(1u32, 1u32, 2u8, 3u8, 0u8, [0u8, 0u8], pal_ok2.view_of(), []).view_of())
-    t_assert_reject(t_build_png_raw(1u32, 1u32, 2u8, 3u8, 0u8, [0u8, 0u8], pal_bad2.view_of(), []).view_of(), "bad PLTE")
-    assert t_check_parity(t_build_png_raw(1u32, 1u32, 4u8, 3u8, 0u8, [0u8, 0u8], pal_ok4.view_of(), []).view_of())
-    t_assert_reject(t_build_png_raw(1u32, 1u32, 4u8, 3u8, 0u8, [0u8, 0u8], pal_bad4.view_of(), []).view_of(), "bad PLTE")
-
-    // Duplicate PLTE, PLTE on gray/gray+alpha, PLTE after IDAT, PLTE after tRNS on RGB.
-    let dup_plte: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut dup_plte)
-    t_chunk(mut dup_plte, b"IHDR", ih_i8.view_of())
-    t_chunk(mut dup_plte, b"PLTE", [1u8, 2u8, 3u8])
-    t_chunk(mut dup_plte, b"PLTE", [4u8, 5u8, 6u8])
-    t_chunk(mut dup_plte, b"IDAT", z1.view_of())
-    t_chunk(mut dup_plte, b"IEND", [])
-    t_assert_reject(dup_plte.view_of(), "bad PLTE")
-
-    let dup_plte_rgb: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut dup_plte_rgb)
-    t_chunk(mut dup_plte_rgb, b"IHDR", ih_rgb8.view_of())
-    t_chunk(mut dup_plte_rgb, b"PLTE", [1u8, 2u8, 3u8])
-    t_chunk(mut dup_plte_rgb, b"PLTE", [4u8, 5u8, 6u8])
-    t_chunk(mut dup_plte_rgb, b"IDAT", z3.view_of())
-    t_chunk(mut dup_plte_rgb, b"IEND", [])
-    t_assert_reject(dup_plte_rgb.view_of(), "bad PLTE")
-
-    let plte_ga: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut plte_ga)
-    t_chunk(mut plte_ga, b"IHDR", ih_ga8.view_of())
-    t_chunk(mut plte_ga, b"PLTE", [1u8, 2u8, 3u8])
-    t_chunk(mut plte_ga, b"IDAT", z2.view_of())
-    t_chunk(mut plte_ga, b"IEND", [])
-    t_assert_reject(plte_ga.view_of(), "bad PLTE")
-
-    let plte_after_idat: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut plte_after_idat)
-    t_chunk(mut plte_after_idat, b"IHDR", ih_i8.view_of())
-    t_chunk(mut plte_after_idat, b"IDAT", [])
-    t_chunk(mut plte_after_idat, b"PLTE", [1u8, 2u8, 3u8])
-    t_chunk(mut plte_after_idat, b"IDAT", z1.view_of())
-    t_chunk(mut plte_after_idat, b"IEND", [])
-    t_assert_reject(plte_after_idat.view_of(), "bad PLTE")
-
-    let plte_after_trns_rgb: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut plte_after_trns_rgb)
-    t_chunk(mut plte_after_trns_rgb, b"IHDR", ih_rgb8.view_of())
-    t_chunk(mut plte_after_trns_rgb, b"tRNS", [0u8, 1u8, 0u8, 2u8, 0u8, 3u8])
-    t_chunk(mut plte_after_trns_rgb, b"PLTE", [1u8, 2u8, 3u8])
-    t_chunk(mut plte_after_trns_rgb, b"IDAT", z3.view_of())
-    t_chunk(mut plte_after_trns_rgb, b"IEND", [])
-    t_assert_reject(plte_after_trns_rgb.view_of(), "bad PLTE")
-
-    let plte_before_trns_rgb: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut plte_before_trns_rgb)
-    t_chunk(mut plte_before_trns_rgb, b"IHDR", ih_rgb8.view_of())
-    t_chunk(mut plte_before_trns_rgb, b"PLTE", [1u8, 2u8, 3u8])
-    t_chunk(mut plte_before_trns_rgb, b"tRNS", [0u8, 1u8, 0u8, 2u8, 0u8, 3u8])
-    t_chunk(mut plte_before_trns_rgb, b"IDAT", z3.view_of())
-    t_chunk(mut plte_before_trns_rgb, b"IEND", [])
-    assert t_check_parity(plte_before_trns_rgb.view_of())
-
-    // tRNS empty/short/long/duplicate/misordered checks across color types.
-    let trns_empty_idx: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut trns_empty_idx)
-    t_chunk(mut trns_empty_idx, b"IHDR", ih_i8.view_of())
-    t_chunk(mut trns_empty_idx, b"PLTE", [5u8, 6u8, 7u8])
-    t_chunk(mut trns_empty_idx, b"tRNS", [])
-    t_chunk(mut trns_empty_idx, b"IDAT", z1.view_of())
-    t_chunk(mut trns_empty_idx, b"IEND", [])
-    assert t_check_parity(trns_empty_idx.view_of())
-    let dec_te: RgbaImage = decode_png_rgba8(trns_empty_idx.view_of())?
-    t_assert_bytes_eq(dec_te.pixels.view_of(), [5u8, 6u8, 7u8, 255u8])
-
-    let trns_dup_idx: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut trns_dup_idx)
-    t_chunk(mut trns_dup_idx, b"IHDR", ih_i8.view_of())
-    t_chunk(mut trns_dup_idx, b"PLTE", [5u8, 6u8, 7u8])
-    t_chunk(mut trns_dup_idx, b"tRNS", [])
-    t_chunk(mut trns_dup_idx, b"tRNS", [12u8])
-    t_chunk(mut trns_dup_idx, b"IDAT", z1.view_of())
-    t_chunk(mut trns_dup_idx, b"IEND", [])
-    t_assert_reject(trns_dup_idx.view_of(), "bad tRNS")
-
-    let trns_before_plte: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut trns_before_plte)
-    t_chunk(mut trns_before_plte, b"IHDR", ih_i8.view_of())
-    t_chunk(mut trns_before_plte, b"tRNS", [12u8])
-    t_chunk(mut trns_before_plte, b"PLTE", [5u8, 6u8, 7u8])
-    t_chunk(mut trns_before_plte, b"IDAT", z1.view_of())
-    t_chunk(mut trns_before_plte, b"IEND", [])
-    t_assert_reject(trns_before_plte.view_of(), "bad tRNS")
-
-    let trns_after_idat: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut trns_after_idat)
-    t_chunk(mut trns_after_idat, b"IHDR", ih_i1.view_of())
-    t_chunk(mut trns_after_idat, b"PLTE", [5u8, 6u8, 7u8])
-    t_chunk(mut trns_after_idat, b"IDAT", z1.view_of())
-    t_chunk(mut trns_after_idat, b"tRNS", [12u8])
-    t_chunk(mut trns_after_idat, b"IEND", [])
-    t_assert_reject(trns_after_idat.view_of(), "bad tRNS")
-
-    // Indexed 1/2/4-bit tRNS longer than PLTE entry count rejected.
-    t_assert_reject(t_build_png_raw(1u32, 1u32, 1u8, 3u8, 0u8, [0u8, 0u8], pal_ok1.view_of(), [1u8, 2u8, 3u8]).view_of(), "bad tRNS")
-    t_assert_reject(t_build_png_raw(1u32, 1u32, 2u8, 3u8, 0u8, [0u8, 0u8], pal_ok2.view_of(), [1u8, 2u8, 3u8, 4u8, 5u8]).view_of(), "bad tRNS")
-    let trns17: Vec<u8> = Vec.filled<u8>(17u64, 1u8)
-    t_assert_reject(t_build_png_raw(1u32, 1u32, 4u8, 3u8, 0u8, [0u8, 0u8], pal_ok4.view_of(), trns17.view_of()).view_of(), "bad tRNS")
-
-    // Gray tRNS wrong lengths (0, 1, 3, 4) and duplicate.
-    for gl in [0u64, 1u64, 3u64, 4u64] {
-        let tb: Vec<u8> = Vec.filled<u8>(gl, 0u8)
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        t_chunk(mut o, b"IHDR", ih_g8.view_of())
-        t_chunk(mut o, b"tRNS", tb.view_of())
-        t_chunk(mut o, b"IDAT", z1.view_of())
-        t_chunk(mut o, b"IEND", [])
-        t_assert_reject(o.view_of(), "bad tRNS")
+test "a palette must fit its color type, bit depth, length and position" {
+    for ct in [2u8, 3u8] {
+        for len in [0u64, 1u64, 2u64, 4u64, 767u64, 769u64, 771u64] {
+            t_assert_reject(t_1x1(8u8, ct, [("PLTE", Vec.filled<u8>(len, 1u8)), ("IDAT", t_black(ct))]).view_of(), "bad PLTE")
+        }
+        t_assert_reject(t_1x1(8u8, ct, [("PLTE", [1u8, 2u8, 3u8]), ("PLTE", [1u8, 2u8, 3u8]), ("IDAT", t_black(ct))]).view_of(), "bad PLTE")
+        t_assert_reject(t_1x1(8u8, ct, [("IDAT", []), ("PLTE", [1u8, 2u8, 3u8]), ("IDAT", t_black(ct))]).view_of(), "bad PLTE")
+        assert t_check_parity(t_1x1(8u8, ct, [("PLTE", Vec.filled<u8>(768u64, 1u8)), ("IDAT", t_black(ct))]).view_of())
     }
-    let g_dup_trns: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut g_dup_trns)
-    t_chunk(mut g_dup_trns, b"IHDR", ih_g8.view_of())
-    t_chunk(mut g_dup_trns, b"tRNS", [0u8, 1u8])
-    t_chunk(mut g_dup_trns, b"tRNS", [0u8, 2u8])
-    t_chunk(mut g_dup_trns, b"IDAT", z1.view_of())
-    t_chunk(mut g_dup_trns, b"IEND", [])
-    t_assert_reject(g_dup_trns.view_of(), "bad tRNS")
-
-    // RGB tRNS wrong lengths (0, 1, 2, 5, 7, 8) and duplicate.
-    for rl in [0u64, 1u64, 2u64, 5u64, 7u64, 8u64] {
-        let tb: Vec<u8> = Vec.filled<u8>(rl, 0u8)
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        t_chunk(mut o, b"IHDR", ih_rgb8.view_of())
-        t_chunk(mut o, b"tRNS", tb.view_of())
-        t_chunk(mut o, b"IDAT", z3.view_of())
-        t_chunk(mut o, b"IEND", [])
-        t_assert_reject(o.view_of(), "bad tRNS")
+    for bd in [1u8, 2u8, 4u8] {
+        let most: u64 = 3u64 << bd.to_u64()
+        assert t_check_parity(t_1x1(bd, 3u8, [("PLTE", Vec.filled<u8>(most, 1u8)), ("IDAT", t_black(3u8))]).view_of())
+        t_assert_reject(t_1x1(bd, 3u8, [("PLTE", Vec.filled<u8>(most + 3u64, 1u8)), ("IDAT", t_black(3u8))]).view_of(), "bad PLTE")
     }
-    let rgb_dup_trns: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut rgb_dup_trns)
-    t_chunk(mut rgb_dup_trns, b"IHDR", ih_rgb8.view_of())
-    t_chunk(mut rgb_dup_trns, b"tRNS", [0u8, 1u8, 0u8, 2u8, 0u8, 3u8])
-    t_chunk(mut rgb_dup_trns, b"tRNS", [0u8, 1u8, 0u8, 2u8, 0u8, 3u8])
-    t_chunk(mut rgb_dup_trns, b"IDAT", z3.view_of())
-    t_chunk(mut rgb_dup_trns, b"IEND", [])
-    t_assert_reject(rgb_dup_trns.view_of(), "bad tRNS")
+    for ct in [0u8, 4u8] {
+        t_assert_reject(t_1x1(8u8, ct, [("PLTE", [1u8, 2u8, 3u8]), ("IDAT", t_black(ct))]).view_of(), "bad PLTE")
+    }
+    let rgb_key: [u8; 6] = [0u8, 1u8, 0u8, 2u8, 0u8, 3u8]
+    t_assert_reject(t_1x1(8u8, 2u8, [("tRNS", rgb_key.to_vec()), ("PLTE", [1u8, 2u8, 3u8]), ("IDAT", t_black(2u8))]).view_of(), "bad PLTE")
+    assert t_check_parity(t_1x1(8u8, 2u8, [("PLTE", [1u8, 2u8, 3u8]), ("tRNS", rgb_key.to_vec()), ("IDAT", t_black(2u8))]).view_of())
+}
 
-    // Empty tRNS on Gray+Alpha and RGBA rejected.
-    let ga_trns: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut ga_trns)
-    t_chunk(mut ga_trns, b"IHDR", ih_ga8.view_of())
-    t_chunk(mut ga_trns, b"tRNS", [])
-    t_chunk(mut ga_trns, b"IDAT", z2.view_of())
-    t_chunk(mut ga_trns, b"IEND", [])
-    t_assert_reject(ga_trns.view_of(), "bad tRNS")
+test "transparency must fit its color type, length and position" {
+    // (color type, only accepted length)
+    for rule in [(0u8, 2u64), (2u8, 6u64)] {
+        let ct: u8 = rule.0
+        for len in 0u64..9u64 {
+            let png: Vec<u8> = t_1x1(8u8, ct, [("tRNS", Vec.filled<u8>(len, 0u8)), ("IDAT", t_black(ct))])
+            if len == rule.1 {
+                assert t_check_parity(png.view_of())
+            } else {
+                t_assert_reject(png.view_of(), "bad tRNS")
+            }
+        }
+        let key: Vec<u8> = Vec.filled<u8>(rule.1, 0u8)
+        t_assert_reject(t_1x1(8u8, ct, [("tRNS", key.clone()), ("tRNS", key.clone()), ("IDAT", t_black(ct))]).view_of(), "bad tRNS")
+        t_assert_reject(t_1x1(8u8, ct, [("IDAT", t_black(ct)), ("tRNS", key.clone())]).view_of(), "bad tRNS")
+    }
+    for ct in [4u8, 6u8] {
+        t_assert_reject(t_1x1(8u8, ct, [("tRNS", []), ("IDAT", t_black(ct))]).view_of(), "bad tRNS")
+    }
+    t_assert_reject(t_1x1(8u8, 3u8, [("tRNS", [12u8]), ("PLTE", [5u8, 6u8, 7u8]), ("IDAT", t_black(3u8))]).view_of(), "bad tRNS")
+    t_assert_reject(t_1x1(8u8, 3u8, [("PLTE", [5u8, 6u8, 7u8]), ("tRNS", [12u8, 13u8]), ("IDAT", t_black(3u8))]).view_of(), "bad tRNS")
 
-    let rgba_trns: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut rgba_trns)
-    t_chunk(mut rgba_trns, b"IHDR", ih_rgba8.view_of())
-    t_chunk(mut rgba_trns, b"tRNS", [])
-    t_chunk(mut rgba_trns, b"IDAT", z4.view_of())
-    t_chunk(mut rgba_trns, b"IEND", [])
-    t_assert_reject(rgba_trns.view_of(), "bad tRNS")
+    let opaque: RgbaImage = decode_png_rgba8(t_1x1(8u8, 3u8, [("PLTE", [5u8, 6u8, 7u8]), ("tRNS", []), ("IDAT", t_black(3u8))]).view_of())?
+    t_assert_bytes_eq(opaque.pixels.view_of(), [5u8, 6u8, 7u8, 255u8])
+}
 
-    // Duplicate IHDR and bad IHDR lengths (0, 12, 14).
-    for il in [0u64, 12u64, 14u64] {
-        let bad_ih: Vec<u8> = Vec.filled<u8>(il, 0u8)
+test "IHDR must come first, once, and hold 13 bytes" {
+    for len in [0u64, 12u64, 14u64] {
         let o: std.bytes.Bytes = std.bytes.Bytes.new()
         t_sig(mut o)
-        t_chunk(mut o, b"IHDR", bad_ih.view_of())
+        t_chunk(mut o, b"IHDR", Vec.filled<u8>(len, 0u8).view_of())
         t_chunk(mut o, b"IEND", [])
         t_assert_reject(o.view_of(), "bad IHDR")
     }
-    let dup_ih: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut dup_ih)
-    t_chunk(mut dup_ih, b"IHDR", ih_g8.view_of())
-    t_chunk(mut dup_ih, b"IHDR", ih_g8.view_of())
-    t_chunk(mut dup_ih, b"IDAT", z1.view_of())
-    t_chunk(mut dup_ih, b"IEND", [])
-    t_assert_reject(dup_ih.view_of(), "bad IHDR")
+    let again: Vec<u8> = t_ihdr(1u32, 1u32, 8u8, 0u8, 0u8, 0u8, 0u8)
+    t_assert_reject(t_1x1(8u8, 0u8, [("IHDR", move again), ("IDAT", t_black(0u8))]).view_of(), "bad IHDR")
 
-    // IHDR dimension boundary and overflow cases.
-    let bad_dims: [(u32, u32); 14] = [
+    let text_first: std.bytes.Bytes = std.bytes.Bytes.new()
+    t_sig(mut text_first)
+    t_chunk(mut text_first, b"tEXt", b"k\x00v")
+    text_first.push_bytes(t_1x1(8u8, 0u8, [("IDAT", t_black(0u8))]).view_of()[8u64..])
+    t_assert_reject(text_first.view_of(), "bad IHDR")
+}
+
+test "image dimensions stop at 16384 per side and 64 million pixels" {
+    let refused: [(u32, u32); 12] = [
         (0u32, 0u32),
         (0u32, 16384u32),
         (16384u32, 0u32),
-        (0u32, 0xffff_ffffu32),
+        (16385u32, 1u32),
+        (1u32, 16385u32),
         (0xffff_ffffu32, 1u32),
         (1u32, 0xffff_ffffu32),
         (0xffff_ffffu32, 0xffff_ffffu32),
         (0x4000_0000u32, 4u32),
         (65536u32, 65536u32),
-        (16384u32, 16384u32),
         (16384u32, 3907u32),
-        (3907u32, 16384u32),
-        (8000u32, 8001u32),
         (8001u32, 8000u32),
     ]
-    for dm in bad_dims {
-        let ih: Vec<u8> = t_ihdr(dm.0, dm.1, 16u8, 6u8, 0u8, 0u8, 0u8)
+    for dm in refused {
         let o: std.bytes.Bytes = std.bytes.Bytes.new()
         t_sig(mut o)
-        t_chunk(mut o, b"IHDR", ih.view_of())
+        t_chunk(mut o, b"IHDR", t_ihdr(dm.0, dm.1, 16u8, 6u8, 0u8, 0u8, 0u8).view_of())
         t_chunk(mut o, b"IEND", [])
         t_assert_reject(o.view_of(), "invalid dimensions")
+
+        // The encoder and the downsampler take the same limits and must not allocate the pixels.
+        assert encode_png_rgba8(dm.0, dm.1, [], false).len() < 128u64
+        assert encode_png_rgba8_compressed(dm.0, dm.1, [], true).len() < 128u64
+        let small: RgbaImage = downsample_box2x_rgba8(dm.0, dm.1, [])
+        assert small.width == 0u32 && small.height == 0u32 && small.pixels.len() == 0u64
     }
-    // Exact boundary dimensions (16384x3906 and 8000x8000) pass IHDR validation and hit missing IDAT.
-    for ok_dm in [(16384u32, 3906u32), (8000u32, 8000u32)] {
-        let ih: Vec<u8> = t_ihdr(ok_dm.0, ok_dm.1, 16u8, 6u8, 0u8, 0u8, 1u8)
+    for dm in [(16384u32, 3906u32), (8000u32, 8000u32)] {
         let o: std.bytes.Bytes = std.bytes.Bytes.new()
         t_sig(mut o)
-        t_chunk(mut o, b"IHDR", ih.view_of())
+        t_chunk(mut o, b"IHDR", t_ihdr(dm.0, dm.1, 16u8, 6u8, 0u8, 0u8, 1u8).view_of())
         t_chunk(mut o, b"IEND", [])
         t_assert_reject(o.view_of(), "missing IDAT")
     }
-
-    // Chunk length 0x7FFFFFFF (truncated) and >= 0x80000000 (bad chunk length), including u32 wraparound.
-    let len_max_ok: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut len_max_ok)
-    len_max_ok.push_u32_be(0x7fff_ffffu32)
-    len_max_ok.push_bytes(b"IHDR")
-    len_max_ok.push_u32_be(0u32)
-    t_assert_reject(len_max_ok.view_of(), "truncated")
-
-    for bad_clen in [0x8000_0000u32, 0x8000_0001u32, 0xffff_fff4u32, 0xffff_ffffu32] {
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        o.push_u32_be(bad_clen)
-        o.push_bytes(b"IHDR")
-        o.push_u32_be(0u32)
-        t_assert_reject(o.view_of(), "bad chunk length")
-    }
-
-    // Truncated CRC (0..3 bytes present) on IHDR, IDAT, and IEND.
-    let base: Vec<u8> = t_wrap_png_ihdr_z(ih_g8.view_of(), z1.view_of())
-    let ihdr_crc_end: u64 = 8u64 + 12u64 + 13u64
-    for keep in 0..4u64 {
-        t_assert_reject(base.view_of()[0u64..ihdr_crc_end - 4u64 + keep], "truncated")
-        t_assert_reject(base.view_of()[0u64..base.len() - 4u64 + keep], "truncated")
-    }
-
-    // Empty IDAT alone rejected as bad zlib header; empty IDAT then tEXt then IDAT is non-consecutive.
-    let empty_idat: Vec<u8> = t_wrap_png_ihdr_z(ih_g8.view_of(), [])
-    t_assert_reject(empty_idat.view_of(), "bad zlib header")
-
-    let gap_empty: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut gap_empty)
-    t_chunk(mut gap_empty, b"IHDR", ih_g8.view_of())
-    t_chunk(mut gap_empty, b"IDAT", [])
-    t_chunk(mut gap_empty, b"tEXt", b"k\x00v")
-    t_chunk(mut gap_empty, b"IDAT", z1.view_of())
-    t_chunk(mut gap_empty, b"IEND", [])
-    t_assert_reject(gap_empty.view_of(), "non-consecutive IDAT")
-
-    // Non-ASCII chunk types rejected even when bit 5 (ancillary) is set and CRC matches.
-    let bad_kinds: [[u8; 4]; 5] = [
-        [0x20u8, 0x61u8, 0x62u8, 0x63u8],
-        [0x00u8, 0x00u8, 0x00u8, 0x00u8],
-        [0x61u8, 0x31u8, 0x62u8, 0x63u8],
-        [0xffu8, 0x61u8, 0x62u8, 0x63u8],
-        [0x60u8, 0x7bu8, 0x61u8, 0x62u8],
-    ]
-    for bk in bad_kinds {
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        t_chunk(mut o, b"IHDR", ih_i2.view_of())
-        t_chunk(mut o, bk, [1u8])
-        t_chunk(mut o, b"PLTE", [1u8, 2u8, 3u8])
-        t_chunk(mut o, b"IDAT", z1.view_of())
-        t_chunk(mut o, b"IEND", [])
-        t_assert_reject(o.view_of(), "bad chunk type")
-    }
-
-    // Encoder and downsampler dimension-overflow guards (never trap or OOM).
-    let enc_huge: Vec<u8> = encode_png_rgba8(0xffff_ffffu32, 0xffff_ffffu32, [], false)
-    assert enc_huge.len() < 128u64
-    t_assert_reject(enc_huge.view_of(), "invalid dimensions")
-    let enc_zero_h: Vec<u8> = encode_png_rgba8(0u32, 0xffff_ffffu32, [], true)
-    assert enc_zero_h.len() < 128u64
-    t_assert_reject(enc_zero_h.view_of(), "invalid dimensions")
-    let enc_over_c: Vec<u8> = encode_png_rgba8_compressed(16385u32, 1u32, [], false)
-    assert enc_over_c.len() < 128u64
-    t_assert_reject(enc_over_c.view_of(), "invalid dimensions")
-    let enc_over_px: Vec<u8> = encode_png_rgba8(8001u32, 8000u32, [], false)
-    assert enc_over_px.len() < 128u64
-    t_assert_reject(enc_over_px.view_of(), "invalid dimensions")
-
-    for bad_dm in [(0xffff_ffffu32, 0xffff_ffffu32), (0u32, 0xffff_ffffu32), (16385u32, 1u32), (8001u32, 8000u32)] {
-        let ds: RgbaImage = downsample_box2x_rgba8(bad_dm.0, bad_dm.1, [])
-        assert ds.width == 0u32 && ds.height == 0u32 && ds.pixels.len() == 0u64
-    }
-
-    // Reference unused ih_i4 directly on a valid 4-bit indexed empty-trns check.
-    let ok_i4: std.bytes.Bytes = std.bytes.Bytes.new()
-    t_sig(mut ok_i4)
-    t_chunk(mut ok_i4, b"IHDR", ih_i4.view_of())
-    t_chunk(mut ok_i4, b"PLTE", [1u8, 2u8, 3u8])
-    t_chunk(mut ok_i4, b"tRNS", [255u8])
-    t_chunk(mut ok_i4, b"IDAT", z1.view_of())
-    t_chunk(mut ok_i4, b"IEND", [])
-    assert t_check_parity(ok_i4.view_of())
 }
 
-test "decode_enforces_zlib_cinfo_window_and_bomb_guards" {
+test "a chunk length past the file or past 2^31 is refused" {
+    for bad in [(0x7fff_ffffu32, "truncated"), (0x8000_0000u32, "bad chunk length"), (0xffff_fff4u32, "bad chunk length"), (0xffff_ffffu32, "bad chunk length")] {
+        let o: std.bytes.Bytes = std.bytes.Bytes.new()
+        t_sig(mut o)
+        o.push_u32_be(bad.0)
+        o.push_bytes(b"IHDR")
+        o.push_u32_be(0u32)
+        t_assert_reject(o.view_of(), bad.1)
+    }
+}
+
+test "a PNG cut at any byte is refused" {
+    let png: Vec<u8> = t_1x1(8u8, 0u8, [("IDAT", t_black(0u8))])
+    let first_iend_byte: u64 = png.len() - 12u64
+    for cut in 0u64..png.len() {
+        let reason: str = if cut == 8u64 { "missing IHDR" } else if cut == 33u64 { "missing IDAT" } else if cut == first_iend_byte { "missing IEND" } else { "truncated" }
+        t_assert_reject(png.view_of()[0u64..cut], reason)
+    }
+}
+
+test "chunk names, IDAT order and an IEND payload are checked" {
+    t_assert_reject(t_1x1(8u8, 0u8, [("Fake", [1u8]), ("IDAT", t_black(0u8))]).view_of(), "unknown critical chunk")
+    t_assert_reject(t_1x1(8u8, 0u8, [("IDAT", []), ("tEXt", [107u8, 0u8]), ("IDAT", t_black(0u8))]).view_of(), "non-consecutive IDAT")
+    // Bit 5 of the first byte marks these as ancillary, but they are not four letters.
+    for name in [" abc", "a1bc", "`{ab", "ab~c", "abc\x00"] {
+        t_assert_reject(t_1x1(8u8, 0u8, [(name.clone(), [1u8]), ("IDAT", t_black(0u8))]).view_of(), "bad chunk type")
+    }
+    let full_iend: std.bytes.Bytes = std.bytes.Bytes.new()
+    let good: Vec<u8> = t_1x1(8u8, 0u8, [("IDAT", t_black(0u8))])
+    full_iend.push_bytes(good.view_of()[0u64..good.len() - 12u64])
+    t_chunk(mut full_iend, b"IEND", [0u8])
+    t_assert_reject(full_iend.view_of(), "bad IEND")
+}
+
+test "compressed data too short for a zlib header and checksum is refused" {
+    let zlib: [u8; 5] = [0x78u8, 0x01u8, 0x01u8, 0x00u8, 0x00u8]
+    for len in 0u64..6u64 {
+        t_assert_reject(t_1x1(8u8, 0u8, [("IDAT", zlib[0u64..len].to_vec())]).view_of(), "bad zlib header")
+    }
+    let bad_check: Vec<u8> = t_black(0u8)
+    bad_check[1u64] = 0x02u8
+    t_assert_reject(t_1x1(8u8, 0u8, [("IDAT", move bad_check)]).view_of(), "bad zlib header")
+}
+
+test "decompression bombs and matches beyond the declared window are refused" {
     // Build a 600x1 Gray8 scanline (601 bytes): filter 0 + a 300-byte pseudorandom block
     // repeated twice so DEFLATE emits a back-reference of distance 300 (> 256, <= 512).
     let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
@@ -1970,7 +1640,7 @@ priv fn zero_alloc_image_adversarial_probe(
     hits
 }
 
-test "decode_zero_alloc_adversarial_probe" {
+test "refusing a malformed PNG allocates nothing" {
     let valid: Vec<u8> = encode_png_rgba8(1u32, 1u32, [1u8, 2u8, 3u8, 4u8], false)
     let bad_crc: Vec<u8> = t_clone_bytes(valid.view_of())
     bad_crc[29u64] = bad_crc[29u64] ^ 0x80u8
@@ -2036,7 +1706,7 @@ test "decode_zero_alloc_adversarial_probe" {
     assert hits == 35u64
 }
 
-test "decode_seeded_adversarial_mutation_fuzz_256" {
+test "mutated PNGs decode or fail, and both entry points agree" {
     let rng: std.rand.Rng = std.rand.seeded(0x6D6172726F77u64)
 
     // Diverse valid PNG corpus covering stored/compressed, all bit depths, PLTE+tRNS, and Adam7.
@@ -2181,23 +1851,7 @@ test "decode_seeded_adversarial_mutation_fuzz_256" {
     assert rejected > 200u64
 }
 
-test "decode_rejects_100000_bombs_and_decodes_ascii_png_128x128_indexed1" {
-    let huge: [(u32, u32); 5] = [
-        (100_000u32, 100_000u32),
-        (100_000u32, 1u32),
-        (1u32, 100_000u32),
-        (16_385u32, 1u32),
-        (1u32, 16_385u32),
-    ]
-    for dm in huge {
-        let ih: Vec<u8> = t_ihdr(dm.0, dm.1, 8u8, 6u8, 0u8, 0u8, 0u8)
-        let o: std.bytes.Bytes = std.bytes.Bytes.new()
-        t_sig(mut o)
-        t_chunk(mut o, b"IHDR", ih.view_of())
-        t_chunk(mut o, b"IEND", [])
-        t_assert_reject(o.view_of(), "invalid dimensions")
-    }
-
+test "a 128x128 1-bit font sheet decodes corner to corner" {
     // 128x128 1-bit indexed PNG (16 bytes/row * 128 rows = 2048 packed bytes), matching vanilla ascii.png.
     let packed: Vec<u8> = Vec.filled<u8>(2048u64, 0u8)
     let filters: Vec<u8> = Vec.filled<u8>(128u64, 0u8)
@@ -2225,7 +1879,7 @@ test "decode_rejects_100000_bombs_and_decodes_ascii_png_128x128_indexed1" {
     assert px[end] == 255u8 && px[end + 3u64] == 255u8
 }
 
-test "decode_rejects_duplicate_iend_and_trailing_bytes" {
+test "anything after IEND is refused" {
     let px: [u8; 4] = [10u8, 20u8, 30u8, 255u8]
     let valid: Vec<u8> = encode_png_rgba8(1u32, 1u32, px, false)
     assert decode_png_reason(valid.view_of()) == "ok"

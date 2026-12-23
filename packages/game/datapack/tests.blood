@@ -150,25 +150,19 @@ test "tags_paths_replace_cycles_optional_and_oredict" {
     assert parse_tag_path("data/demo/tags/../item/foo.json") is .None
     assert parse_tag_path("data/demo/tags/a:b/foo.json") is .None
 
-    match derive_oredict_alias("c:ingots/iron") {
-        .Some(a) => assert std.bytes.eq(a, "ingotIron"),
-        .None => assert false,
-    }
-    match derive_oredict_alias("c:ingots/dark_steel") {
-        .Some(a) => assert std.bytes.eq(a, "ingotDarkSteel"),
-        .None => assert false,
-    }
-    match derive_oredict_alias("c:storage_blocks/raw_gold") {
-        .Some(a) => assert std.bytes.eq(a, "blockRawGold"),
-        .None => assert false,
-    }
-    match derive_oredict_alias("c:rods/wooden") {
-        .Some(a) => assert std.bytes.eq(a, "stickWood"),
-        .None => assert false,
-    }
-    match derive_oredict_alias("c:planks") {
-        .Some(a) => assert std.bytes.eq(a, "plankWood"),
-        .None => assert false,
+    // The names 1.7.10 mods register in the Forge ore dictionary.
+    let ore_names: [(str, str); 8] = [
+        ("c:ingots/iron", "ingotIron"),
+        ("c:ingots/dark_steel", "ingotDarkSteel"),
+        ("c:storage_blocks/raw_gold", "blockRawGold"),
+        ("c:dusts/redstone", "dustRedstone"),
+        ("c:gems/diamond", "gemDiamond"),
+        ("c:rods/wooden", "stickWood"),
+        ("c:planks", "plankWood"),
+        ("c:cobblestones", "cobblestone"),
+    ]
+    for name in ore_names {
+        assert (derive_oredict_alias(name.0) ?? "no alias") == name.1
     }
     assert derive_oredict_alias("minecraft:logs") is .None
 
@@ -234,6 +228,16 @@ test "tags_paths_replace_cycles_optional_and_oredict" {
     assert !tag_has(empty.view_of(), .Item, id_hash("demo:a"), id_hash("demo:x"))
     let trunc: [u8] = mtag.view_of()[0u64..mtag.len() - 1u64]
     assert !verify_mtag(trunc)
+    // Lookups binary search, so a kind range past the table or unsorted tags must not pass.
+    let past_end: Vec<u8> = dp_clone_vec_u8(mtag.view_of())
+    let past_end_view = past_end.view_of_mut()
+    let _ = prim.write_u32_le(mut past_end_view, 20u64, 0xFFFF_FFFFu32)
+    assert !verify_mtag(past_end.view_of())
+    let unsorted: Vec<u8> = dp_clone_vec_u8(mtag.view_of())
+    let unsorted_view = unsorted.view_of_mut()
+    let first_item_tag: u64 = std.bytes.load_u32_le(mtag.view_of(), 20u64).to_u64()
+    let _ = prim.write_u32_le(mut unsorted_view, MTAG_HEADER_BYTES + first_item_tag * MTAG_DEF_BYTES + 4u64, 0xFFFF_FFFFu32)
+    assert !verify_mtag(unsorted.view_of())
     assert !tag_has(trunc, .Item, id_hash("demo:a"), id_hash("demo:x"))
 }
 
@@ -600,7 +604,35 @@ test "locale_mloc2_json_1710_lang_merge_and_en_us_fallback" {
         .None => assert false,
     }
     assert mloc2_get(lv, "fr_fr", "item.demo.missing_everywhere") is .None
+    // The hashed lookup used on the draw path falls back the same way.
+    match mloc2_get_hash(lv, "de_de", id_hash("item.demo.only_en")) {
+        .Some(v) => assert std.bytes.eq(v, "English Only"),
+        .None => assert false,
+    }
+    match mloc2_get_hash(lv, "ja_jp", id_hash("item.demo.ingot")) {
+        .Some(v) => assert std.bytes.eq(v, "Steel Ingot"),
+        .None => assert false,
+    }
+    match mloc2_locale_tag_at(lv, 0u16) {
+        .Some(tag) => assert std.bytes.eq(tag, "de_de"),
+        .None => assert false,
+    }
+    assert mloc2_locale_tag_at(lv, 3u16) is .None
     assert !verify_mloc2(lv[0u64..lv.len() - 1u64])
+
+    // Lookups search the locale directory, so its tags must be lower case, ordered and gap free.
+    let bad_tag_bytes: [(u64, u8); 4] = [(0u64, 'D'), (0u64, 'z'), (0u64, 0u8), (2u64, 0u8)]
+    for bad in bad_tag_bytes {
+        let broken: Vec<u8> = dp_clone_vec_u8(lv)
+        broken[MLOC2_HEADER_BYTES + bad.0] = bad.1
+        assert !verify_mloc2(broken.view_of())
+    }
+    // The second table may not start inside the first.
+    let overlap: Vec<u8> = dp_clone_vec_u8(lv)
+    let overlap_view = overlap.view_of_mut()
+    let first_start: u32 = std.bytes.load_u32_le(lv, MLOC2_HEADER_BYTES + 16u64)
+    let _ = prim.write_u32_le(mut overlap_view, MLOC2_HEADER_BYTES + MLOC2_DIR_BYTES + 16u64, first_start)
+    assert !verify_mloc2(overlap.view_of())
 
     // Without `en_us`, `default_idx` is absent.
     let lc2: LocaleCompiler = LocaleCompiler.new()
@@ -1258,8 +1290,14 @@ test "audit_regressions_26_1_textures_deprecated_lang_tags_and_recipes" {
     assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:iron_ingot")) == 1u32
     assert mrcp2_recipes_for_input_count(rv, id_hash("minecraft:planks")) == 0u32
 
-    // verify_mrcp2 rejects invalid atom kind, output kind, and out-of-range shaped local slot.
+    // verify_mrcp2 rejects a bad kind in any recipe, atom or output, and out-of-range shaped slots.
     let rn: u64 = std.bytes.load_u32_le(rv, 8u64).to_u64()
+    assert rn >= 2u64
+    for recipe in 0u64..rn {
+        let bad_kind: Vec<u8> = dp_clone_vec_u8(rv)
+        bad_kind[MRCP2_HEADER_BYTES + recipe * MRCP2_RECIPE_BYTES + 48u64] = 10u8
+        assert !verify_mrcp2(bad_kind.view_of())
+    }
     let sln: u64 = std.bytes.load_u32_le(rv, 12u64).to_u64()
     let an: u64 = std.bytes.load_u32_le(rv, 16u64).to_u64()
     let on: u64 = std.bytes.load_u32_le(rv, 20u64).to_u64()
@@ -1267,13 +1305,22 @@ test "audit_regressions_26_1_textures_deprecated_lang_tags_and_recipes" {
     let outs_off: u64 = atoms_off + an * MRCP2_ATOM_BYTES
     let shaped_off: u64 = outs_off + on * MRCP2_OUTPUT_BYTES
 
-    let bad_ak: Vec<u8> = dp_clone_vec_u8(rv)
-    bad_ak[atoms_off + 8u64] = 9u8
-    assert !verify_mrcp2(bad_ak.view_of())
-
-    let bad_ok: Vec<u8> = dp_clone_vec_u8(rv)
-    bad_ok[outs_off + 14u64] = 7u8
-    assert !verify_mrcp2(bad_ok.view_of())
+    for atom in 0u64..an {
+        let bad_ak: Vec<u8> = dp_clone_vec_u8(rv)
+        bad_ak[atoms_off + atom * MRCP2_ATOM_BYTES + 8u64] = 9u8
+        assert !verify_mrcp2(bad_ak.view_of())
+    }
+    for output in 0u64..on {
+        let bad_ok: Vec<u8> = dp_clone_vec_u8(rv)
+        bad_ok[outs_off + output * MRCP2_OUTPUT_BYTES + 14u64] = 7u8
+        assert !verify_mrcp2(bad_ok.view_of())
+    }
+    for slot in 0u64..sln {
+        let bad_slot: Vec<u8> = dp_clone_vec_u8(rv)
+        let bad_slot_view = bad_slot.view_of_mut()
+        let _ = prim.write_u32_le(mut bad_slot_view, MRCP2_HEADER_BYTES + rn * MRCP2_RECIPE_BYTES + slot * MRCP2_SLOT_BYTES, an.to_u32() + 1u32)
+        assert !verify_mrcp2(bad_slot.view_of())
+    }
 
     let bad_sh: Vec<u8> = dp_clone_vec_u8(rv)
     let sh_sl = bad_sh.view_of_mut()
@@ -1342,6 +1389,37 @@ priv fn t_out(rv: [u8], idx: u32) -> RecipeOutput {
             unreachable_out()
         },
     }
+}
+
+test "machine recipes keep the amount and kind of every input and output" {
+    let none: [u64; 1] = [0u64]
+    let no_tags: [u8; 1] = [0u8]
+    let rc: RecipeCompiler = RecipeCompiler.new(wire.MC_1_21_1)
+    let warns: Vec<str> = Vec.new<str>()
+    let crush: str = r#"{"type":"demo:crush","input":{"item":"minecraft:iron_ore","count":3},"output":{"id":"minecraft:raw_iron","count":5}}"#
+    let melt: str = r#"{"type":"demo:melt","input":{"item":"minecraft:ice"},"fluid_output":{"fluid":"minecraft:water","amount":250}}"#
+    assert rc.add_json("demo:crush", crush, none[0u64..0u64], no_tags[0u64..0u64], mut warns)
+    assert rc.add_json("demo:melt", melt, none[0u64..0u64], no_tags[0u64..0u64], mut warns)
+    let mrcp: Vec<u8> = rc.finish()
+    let rv: [u8] = mrcp.view_of()
+    assert verify_mrcp2(rv)
+
+    let crushing: RecipeRecord = t_find_rec(rv, "demo:crush")
+    assert crushing.in_len == 1u8 && crushing.out_len == 1u8
+    let ore_slot: RecipeIngredientSlot = t_slot(rv, crushing.in_off)
+    assert ore_slot.atom_len == 1u16
+    let ore: IngredientAtom = t_atom(rv, ore_slot.atom_off)
+    assert ore.id_hash == id_hash("minecraft:iron_ore") && ore.count == 3u32
+    let raw_iron: RecipeOutput = t_out(rv, crushing.out_off)
+    assert raw_iron.id_hash == id_hash("minecraft:raw_iron") && raw_iron.count == 5u32
+
+    let melting: RecipeRecord = t_find_rec(rv, "demo:melt")
+    assert melting.out_len == 1u8
+    let ice: IngredientAtom = t_atom(rv, t_slot(rv, melting.in_off).atom_off)
+    assert ice.count == 1u32
+    let water: RecipeOutput = t_out(rv, melting.out_off)
+    assert water.id_hash == id_hash("minecraft:water") && water.count == 250u32
+    assert water.kind != raw_iron.kind
 }
 
 test "rs2_custom_serializers_recoloring_storage_upgrade_and_enchanted_book" {

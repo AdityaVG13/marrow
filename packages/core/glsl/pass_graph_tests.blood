@@ -17,6 +17,31 @@ priv fn pgt_block_comment(inner: str) -> str {
     bytes_buf_to_str(b)
 }
 
+/// Unwraps a compiled graph, so a test that expects success fails with the compile error itself.
+priv fn pgt_graph(move res: Result<CompiledPassGraph, GlslErr>) -> CompiledPassGraph fails { GlslErr } {
+    match move res {
+        .Ok(g) => move g,
+        .Err(err) => fail move err,
+    }
+}
+
+/// Compiles `files` and returns `file:line` of the first `#if` that cannot be evaluated, or `"none"`.
+priv fn pgt_broken_if_location(files: SourceMap) -> str {
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    match compile_shaderpack_map(files, 0i32, "", no_ov.view_of()) {
+        .Err(.BadConditional { file, line, .. }) => "${file}:${line}",
+        _ => "none",
+    }
+}
+
+/// Returns `true` when filtering `src` keeps its `OK` marker and drops its `BAD` one.
+priv fn pgt_takes_ok_branch(src: str, env: Map<str, str>) -> bool {
+    match filter_active_glsl_with_env_checked(src, env) {
+        .Ok(out) => out.contains("OK") && !out.contains("BAD"),
+        .Err(_) => false,
+    }
+}
+
 priv fn pgt_build_sun_angle_map() -> SourceMap {
     let m: SourceMap = SourceMap.new()
     let common: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -69,13 +94,7 @@ test "pass_graph scans const directives only from active #if branches" {
     let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
 
     // Defaults: SHADER_STYLE=1, SUN_ANGLE=-1 -> sunPathRotation=0.0 (not trailing -60.0).
-    let g_def: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => {
-            assert false
-            return
-        },
-    }
+    let g_def: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m, 0i32, "", no_ov.view_of()))?
     assert pgt_near(g_def.consts.sun_path_rotation, 0.0f32, 0.0001f32)
     assert g_def.consts.shadow_map_resolution == 2048i32
     assert pgt_near(g_def.consts.shadow_distance, 192.0f32, 0.0001f32)
@@ -84,26 +103,14 @@ test "pass_graph scans const directives only from active #if branches" {
     // Override SHADER_STYLE=4 -> sunPathRotation=-40.0.
     let ov_unbound: Vec<OptionOverride> = Vec.new<OptionOverride>()
     ov_unbound.push(OptionOverride.set("SHADER_STYLE", "4"))
-    let g_unbound: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", ov_unbound.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => {
-            assert false
-            return
-        },
-    }
+    let g_unbound: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m, 0i32, "", ov_unbound.view_of()))?
     assert pgt_near(g_unbound.consts.sun_path_rotation, -40.0f32, 0.0001f32)
 
     // Override SUN_ANGLE=20 and SHADOW_QUALITY=5 -> picks middle #elif and high shadow branch.
     let ov_custom: Vec<OptionOverride> = Vec.new<OptionOverride>()
     ov_custom.push(OptionOverride.set("SUN_ANGLE", "20"))
     ov_custom.push(OptionOverride.set("SHADOW_QUALITY", "5"))
-    let g_custom: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", ov_custom.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => {
-            assert false
-            return
-        },
-    }
+    let g_custom: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m, 0i32, "", ov_custom.view_of()))?
     assert pgt_near(g_custom.consts.sun_path_rotation, 20.0f32, 0.0001f32)
     assert g_custom.consts.shadow_map_resolution == 4096i32
     assert pgt_near(g_custom.consts.shadow_distance, 256.0f32, 0.0001f32)
@@ -124,26 +131,14 @@ test "compile_shaderpack_map_with_env forwards props_env to block.properties and
     let m_env_26: Map<str, str> = Map.new<str, str>()
     seed_builtin_macros(mut m_env_26, BuiltinMacroConfig.defaults(260102u32, 410u32))
 
-    let g: CompiledPassGraph = match compile_shaderpack_map_with_env(m, 0i32, "", no_ov.view_of(), p_env_107, m_env_26) {
-        .Ok(ok) => move ok,
-        .Err(_) => {
-            assert false
-            return
-        },
-    }
+    let g: CompiledPassGraph = pgt_graph(compile_shaderpack_map_with_env(m, 0i32, "", no_ov.view_of(), p_env_107, m_env_26))?
     assert g.blocks.len() == 0u64
     assert pgt_near(g.consts.shadow_interval_size, 4.0f32, 0.0001f32)
 
     // Unclosed #if in block.properties falls back to unfiltered parsing without failing compilation.
     let m_bad: SourceMap = pgt_build_sun_angle_map()
     m_bad.insert("shaders/block.properties", "#if MC_VERSION >= 11300\nblock.10090 = beacon\n")
-    let g_bad: CompiledPassGraph = match compile_shaderpack_map_with_env(m_bad, 0i32, "", no_ov.view_of(), p_env_107, m_env_26) {
-        .Ok(ok) => move ok,
-        .Err(_) => {
-            assert false
-            return
-        },
-    }
+    let g_bad: CompiledPassGraph = pgt_graph(compile_shaderpack_map_with_env(m_bad, 0i32, "", no_ov.view_of(), p_env_107, m_env_26))?
     assert g_bad.blocks.lookup("minecraft:beacon", []) == .Some(10090i32)
 }
 
@@ -180,23 +175,13 @@ test "filter_active_glsl_with_env preserves block comments and handles define/un
     assert pgt_near(cd.sun_path_rotation, -25.0f32, 0.0001f32)
 }
 
-priv fn pgt_assert_cond_ok(expr: str, env: Map<str, str>, expected: bool) {
-    let src: std.bytes.Bytes = std.bytes.Bytes.new()
-    src.push_str("#if ")
-    src.push_str(expr)
-    src.push_str("\nYES\n#else\nNO\n#endif\n")
-    match filter_active_glsl_with_env_checked(bytes_buf_to_str(src), env) {
-        .Ok(out) => {
-            if expected {
-                assert out.contains("YES") && !out.contains("NO")
-            } else {
-                assert out.contains("NO") && !out.contains("YES")
-            }
-        },
-        .Err(_) => {
-            assert false
-        },
+/// Asserts that `#if expr` evaluates to `expected`, naming the expression when it does not.
+priv fn pgt_assert_cond_ok(expr: str, env: Map<str, str>, expected: bool) needs { std.test.Asserts } {
+    let taken: str = match filter_active_glsl_with_env_checked("#if ${expr}\nYES\n#else\nNO\n#endif\n", env) {
+        .Ok(out) => out.trim().clone(),
+        .Err(err) => glsl_cond_err_message(err.kind),
     }
+    std.test.assert_eq(expr, taken, if expected { "YES" } else { "NO" })
 }
 
 priv fn pgt_assert_cond_err(expr: str, env: Map<str, str>, expected: GlslCondErrKind) {
@@ -271,10 +256,7 @@ test "filter_active_glsl_with_env_checked evaluates GLSL integer operators and p
 
     // Skipped #elif and nested #if inside inactive #if 0 do not fail on unsupported expressions.
     let skipped: str = "#if 1\nOK\n#elif 1 ? 2 : 3\nBAD\n#endif\n#if 0\n#if 1 ? 2 : 3\nBAD2\n#endif\n#endif\n"
-    match filter_active_glsl_with_env_checked(skipped, env) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(skipped, env)
 }
 
 test "filter_active_glsl_with_env_checked reports invalid and unsupported GLSL conditionals" {
@@ -305,9 +287,12 @@ test "filter_active_glsl_with_env_checked reports invalid and unsupported GLSL c
     pgt_assert_cond_err("1 >> -1", env, .InvalidShift)
     pgt_assert_cond_err("9223372036854775807 + 1", env, .IntOverflow)
     pgt_assert_cond_err("99999999999999999999", env, .IntOverflow)
+    pgt_assert_cond_err("-(-9223372036854775807 - 1)", env, .IntOverflow)
     pgt_assert_cond_err("(1 + 2", env, .UnclosedParen)
     pgt_assert_cond_err("defined(1)", env, .InvalidDefined)
     pgt_assert_cond_err("CYCLE_A", env, .DepthExceeded)
+    let nested_1000: str = "${std.text.repeat("(", 1000u64)}1${std.text.repeat(")", 1000u64)}"
+    pgt_assert_cond_err(nested_1000, env, .DepthExceeded)
 
     // Unexpanded function-like macro invocation is rejected instead of returning false.
     let fn_src: str = "#define PICK(x) (x)\n#if PICK(1)\nYES\n#endif\n"
@@ -329,29 +314,13 @@ test "filter_active_glsl_with_env_checked reports invalid and unsupported GLSL c
     m.insert("shaders/composite.vsh", "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
     m.insert("shaders/composite.fsh", "#version 330 core\n#include \"/lib/bad.glsl\"\nvoid main() {}\n")
     let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
-    match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
-        .Ok(_) => assert false,
-        .Err(.BadConditional { file, line, reason }) => {
-            assert file == "shaders/lib/bad.glsl"
-            assert line == 2u32
-            assert !reason.is_empty()
-        },
-        .Err(_) => assert false,
-    }
+    assert pgt_broken_if_location(m) == "shaders/lib/bad.glsl:2"
 
     // compile_shaderpack_map still reports BadConditional when no `const` text appears in the stage.
     let m_noconst: SourceMap = SourceMap.new()
     m_noconst.insert("shaders/composite.vsh", "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
     m_noconst.insert("shaders/composite.fsh", "#version 330 core\n#if 1 / 0\n#endif\nvoid main() {}\n")
-    match compile_shaderpack_map(m_noconst, 0i32, "", no_ov.view_of()) {
-        .Ok(_) => assert false,
-        .Err(.BadConditional { file, line, reason }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 2u32
-            assert !reason.is_empty()
-        },
-        .Err(_) => assert false,
-    }
+    assert pgt_broken_if_location(m_noconst) == "shaders/composite.fsh:2"
 
     // Geometry shader #include without `const` reports the included file and line, not the parent .gsh.
     let m_geom: SourceMap = SourceMap.new()
@@ -359,15 +328,7 @@ test "filter_active_glsl_with_env_checked reports invalid and unsupported GLSL c
     m_geom.insert("shaders/composite.vsh", "#version 330 core\nvoid main() { gl_Position = vec4(0.0); }\n")
     m_geom.insert("shaders/composite.fsh", "#version 330 core\nvoid main() {}\n")
     m_geom.insert("shaders/composite.gsh", "#version 330 core\n#include \"/lib/bad_geom.glsl\"\nvoid main() {}\n")
-    match compile_shaderpack_map(m_geom, 0i32, "", no_ov.view_of()) {
-        .Ok(_) => assert false,
-        .Err(.BadConditional { file, line, reason }) => {
-            assert file == "shaders/lib/bad_geom.glsl"
-            assert line == 3u32
-            assert !reason.is_empty()
-        },
-        .Err(_) => assert false,
-    }
+    assert pgt_broken_if_location(m_geom) == "shaders/lib/bad_geom.glsl:3"
 }
 
 test "filter_active_glsl_with_env resolves __VERSION__ from defaults and MC_GLSL_VERSION" {
@@ -382,10 +343,7 @@ test "filter_active_glsl_with_env resolves __VERSION__ from defaults and MC_GLSL
     m.insert("shaders/composite.fsh", bytes_buf_to_str(fsh))
     let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
 
-    let g_def: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => { assert false; return },
-    }
+    let g_def: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m, 0i32, "", no_ov.view_of()))?
     assert g_def.colortex_formats[3u64] == FMT_RGBA16F
     assert g_def.colortex_formats[4u64] == FMT_RGBA8
 
@@ -393,10 +351,7 @@ test "filter_active_glsl_with_env resolves __VERSION__ from defaults and MC_GLSL
     let env_410: Map<str, str> = Map.new<str, str>()
     seed_builtin_macros(mut env_410, BuiltinMacroConfig.defaults(12101u32, 410u32))
     let empty_props: Map<str, str> = Map.new<str, str>()
-    let g_410: CompiledPassGraph = match compile_shaderpack_map_with_env(m, 0i32, "", no_ov.view_of(), empty_props, env_410) {
-        .Ok(g) => move g,
-        .Err(_) => { assert false; return },
-    }
+    let g_410: CompiledPassGraph = pgt_graph(compile_shaderpack_map_with_env(m, 0i32, "", no_ov.view_of(), empty_props, env_410))?
     assert g_410.colortex_formats[3u64] == FMT_RGBA16F
     assert g_410.colortex_formats[4u64] == FMT_RGB16F
 
@@ -406,33 +361,18 @@ test "filter_active_glsl_with_env resolves __VERSION__ from defaults and MC_GLSL
     env_override.insert("__VERSION__", "330")
     pgt_assert_cond_ok("__VERSION__ == 330 && defined(__VERSION__)", env_override, true)
     let undef_src: str = "#undef __VERSION__\n#if defined(__VERSION__) || __VERSION__ != 0\nBAD\n#else\nOK\n#endif\n"
-    match filter_active_glsl_with_env_checked(undef_src, env_410) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(undef_src, env_410)
 
     // Undefining or redefining MC_GLSL_VERSION does not alter the seeded __VERSION__ fallback.
     let undef_mc: str = "#undef MC_GLSL_VERSION\n#if __VERSION__ == 410 && defined(__VERSION__) && !defined(MC_GLSL_VERSION)\nOK\n#else\nBAD\n#endif\n"
-    match filter_active_glsl_with_env_checked(undef_mc, env_410) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(undef_mc, env_410)
     let redef_mc: str = "#define MC_GLSL_VERSION 450\n#if __VERSION__ == 410 && MC_GLSL_VERSION == 450\nOK\n#else\nBAD\n#endif\n"
-    match filter_active_glsl_with_env_checked(redef_mc, env_410) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(redef_mc, env_410)
     let undef_mc_ov: str = "#undef MC_GLSL_VERSION\n#if __VERSION__ == 330 && defined(__VERSION__)\nOK\n#else\nBAD\n#endif\n"
-    match filter_active_glsl_with_env_checked(undef_mc_ov, env_override) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(undef_mc_ov, env_override)
     let empty_env: Map<str, str> = Map.new<str, str>()
     let def_mc_empty: str = "#define MC_GLSL_VERSION 450\n#if defined(__VERSION__) || __VERSION__ != 0\nBAD\n#else\nOK\n#endif\n"
-    match filter_active_glsl_with_env_checked(def_mc_empty, empty_env) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(def_mc_empty, empty_env)
 }
 
 test "filter_active_glsl_with_env_checked skips leading single and multiline block comments before #" {
@@ -504,34 +444,19 @@ test "filter_active_glsl_with_env_checked splices logical lines before comments 
 
     // 1. Continued line comment keeps the following block comment and #define commented out.
     let cont_lf: str = "// disabled \\\n${tag} #define FLAG 1\n#ifdef FLAG\nBAD\n#else\nOK\n#endif\n"
-    match filter_active_glsl_with_env_checked(cont_lf, env) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(cont_lf, env)
     let cont_crlf: str = "// disabled \\\r\n${tag} #define FLAG 1\r\n#ifdef FLAG\r\nBAD\r\n#else\r\nOK\r\n#endif\r\n"
-    match filter_active_glsl_with_env_checked(cont_crlf, env) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(cont_crlf, env)
 
     // 2. Trailing space after backslash prevents splicing, so #define runs.
     let no_splice: str = "// disabled \\ \n${tag} #define FLAG 1\n#ifdef FLAG\nOK\n#else\nBAD\n#endif\n"
-    match filter_active_glsl_with_env_checked(no_splice, env) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(no_splice, env)
 
     // 3. Backslash-spliced line comment opener and block comment before #define.
     let split_line_cmt: str = "/\\\n/ #define FLAG 1\n#ifdef FLAG\nBAD\n#else\nOK\n#endif\n"
-    match filter_active_glsl_with_env_checked(split_line_cmt, env) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(split_line_cmt, env)
     let split_blk_cmt: str = "${open} ok \\\n${close} #define FLAG 1\n#ifdef FLAG\nOK\n#else\nBAD\n#endif\n"
-    match filter_active_glsl_with_env_checked(split_blk_cmt, env) {
-        .Ok(out) => assert out.contains("OK") && !out.contains("BAD"),
-        .Err(_) => assert false,
-    }
+    assert pgt_takes_ok_branch(split_blk_cmt, env)
 
     // 4. Continued line comment hides #endif inside #if 0 and does not open a block comment.
     let hide_endif: str = "#if 0\n// keep \\\n#endif\nHIDDEN\n#endif\nAFTER\n"
@@ -623,37 +548,19 @@ test "resolve_includes splices logical lines before include detection and preser
     m_trail.insert("shaders/composite.vsh", vsh)
     m_trail.insert("shaders/a.glsl", "float a = 1.0;\n")
     m_trail.insert("shaders/composite.fsh", "#include \"a.glsl\" ${open} hold \\\nmore\n#include \"missing.glsl\"\n${close}\n#if 1 / 0\n#endif\n")
-    match compile_shaderpack_map(m_trail, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 5u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_trail) == "shaders/composite.fsh:5"
 
     // 6. A dangling backslash at EOF of an included file (with or without newline) cannot splice the resume #line marker.
     let m_eof: SourceMap = SourceMap.new()
     m_eof.insert("shaders/composite.vsh", vsh)
     m_eof.insert("shaders/trail.glsl", "// trailing \\\n")
     m_eof.insert("shaders/composite.fsh", "#include \"trail.glsl\"\n#if 1 / 0\n#endif\n")
-    match compile_shaderpack_map(m_eof, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 2u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_eof) == "shaders/composite.fsh:2"
     let m_eof_nonl: SourceMap = SourceMap.new()
     m_eof_nonl.insert("shaders/composite.vsh", vsh)
     m_eof_nonl.insert("shaders/trail.glsl", "// trailing \\")
     m_eof_nonl.insert("shaders/composite.fsh", "#include \"trail.glsl\"\n#if 1 / 0\n#endif\n")
-    match compile_shaderpack_map(m_eof_nonl, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 2u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_eof_nonl) == "shaders/composite.fsh:2"
 }
 
 test "pg_resolve_line_loc ignores commented line markers after splicing and counts physical lines" {
@@ -667,36 +574,18 @@ test "pg_resolve_line_loc ignores commented line markers after splicing and coun
     let m_lf: SourceMap = SourceMap.new()
     m_lf.insert("shaders/composite.vsh", vsh)
     m_lf.insert("shaders/composite.fsh", "// disabled \\\n#line 900 0\n#if 1 / 0\n#endif\n")
-    match compile_shaderpack_map(m_lf, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 3u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_lf) == "shaders/composite.fsh:3"
     let m_crlf: SourceMap = SourceMap.new()
     m_crlf.insert("shaders/composite.vsh", vsh)
     m_crlf.insert("shaders/composite.fsh", "// disabled \\\r\n#line 900 0\r\n#if 1 / 0\r\n#endif\r\n")
-    match compile_shaderpack_map(m_crlf, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 3u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_crlf) == "shaders/composite.fsh:3"
 
     // 2. Combined spliced hidden include + active include containing a spliced hidden #line marker.
     let m_combo: SourceMap = SourceMap.new()
     m_combo.insert("shaders/composite.vsh", vsh)
     m_combo.insert("shaders/lib/bad.glsl", "// skip \\\n#line 900 0\n#if 1 / 0\n#endif\n")
     m_combo.insert("shaders/composite.fsh", "// skip \\\n#include \"missing.glsl\"\n#include \"/lib/bad.glsl\"\n")
-    match compile_shaderpack_map(m_combo, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/lib/bad.glsl"
-            assert line == 3u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_combo) == "shaders/lib/bad.glsl:3"
 
     // 3. Direct mapper checks for block comments, directive-opened blocks, and spliced #line directives.
     let ft: Vec<str> = Vec.new<str>()
@@ -747,23 +636,11 @@ test "inactive spliced line markers are ignored while generated include boundari
     let m_lf: SourceMap = SourceMap.new()
     m_lf.insert("shaders/composite.vsh", vsh)
     m_lf.insert("shaders/composite.fsh", inactive_lf)
-    match compile_shaderpack_map(m_lf, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 5u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_lf) == "shaders/composite.fsh:5"
     let m_crlf: SourceMap = SourceMap.new()
     m_crlf.insert("shaders/composite.vsh", vsh)
     m_crlf.insert("shaders/composite.fsh", "#if 0\r\n#li\\\r\nne 900 0\r\n#endif\r\n#if 1 / 0\r\n#endif\r\n")
-    match compile_shaderpack_map(m_crlf, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 5u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_crlf) == "shaders/composite.fsh:5"
     let ft: Vec<str> = Vec.new<str>()
     ft.push("shaders/main.fsh")
     ft.push("shaders/inc.glsl")
@@ -779,26 +656,14 @@ test "inactive spliced line markers are ignored while generated include boundari
     let m_spoof: SourceMap = SourceMap.new()
     m_spoof.insert("shaders/composite.vsh", vsh)
     m_spoof.insert("shaders/composite.fsh", "#define OFF 0\n#if OFF\n#line 900 0 // shaders/composite.fsh\n#endif\n#if 1 / 0\n#endif\n")
-    match compile_shaderpack_map(m_spoof, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 5u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_spoof) == "shaders/composite.fsh:5"
 
     // 4. Real #include inside #if 0 keeps its generated resume boundary even while skipping a user #line inside it.
     let m_inc_skip: SourceMap = SourceMap.new()
     m_inc_skip.insert("shaders/composite.vsh", vsh)
     m_inc_skip.insert("shaders/inc.glsl", "float a = 1.0;\n#li\\\nne 900 0\nfloat b = 2.0;\n")
     m_inc_skip.insert("shaders/composite.fsh", "#if 0\n#include \"inc.glsl\"\n#endif\n#if 1 / 0\n#endif\n")
-    match compile_shaderpack_map(m_inc_skip, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 4u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_inc_skip) == "shaders/composite.fsh:4"
 
     // 5. Real #include inside #if 0 that closes the conditional keeps its generated enter file/line
     //    and still ignores the inactive user #line before #endif.
@@ -806,13 +671,7 @@ test "inactive spliced line markers are ignored while generated include boundari
     m_inc_close.insert("shaders/composite.vsh", vsh)
     m_inc_close.insert("shaders/inc.glsl", "#line 900 0\n#endif\n#if 1 / 0\n#endif\n")
     m_inc_close.insert("shaders/composite.fsh", "#if 0\n#include \"inc.glsl\"\n#if 1\n#endif\n")
-    match compile_shaderpack_map(m_inc_close, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/inc.glsl"
-            assert line == 3u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_inc_close) == "shaders/inc.glsl:3"
 
     // 6. Active single-argument #line inside an included file preserves the included file ID,
     //    and dangling backslash EOF inside an inactive include still aligns the resume line.
@@ -820,35 +679,38 @@ test "inactive spliced line markers are ignored while generated include boundari
     m_single.insert("shaders/composite.vsh", vsh)
     m_single.insert("shaders/inc.glsl", "#line 50\n#if 1 / 0\n#endif\n")
     m_single.insert("shaders/composite.fsh", "#include \"inc.glsl\"\n")
-    match compile_shaderpack_map(m_single, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/inc.glsl"
-            assert line == 50u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_single) == "shaders/inc.glsl:50"
     let m_dangle: SourceMap = SourceMap.new()
     m_dangle.insert("shaders/composite.vsh", vsh)
     m_dangle.insert("shaders/trail.glsl", "// trailing \\\n")
     m_dangle.insert("shaders/composite.fsh", "#if 0\n#include \"trail.glsl\"\n#endif\n#if 1 / 0\n#endif\n")
-    match compile_shaderpack_map(m_dangle, 0i32, "", no_ov.view_of()) {
-        .Err(.BadConditional { file, line, .. }) => {
-            assert file == "shaders/composite.fsh"
-            assert line == 4u32
-        },
-        _ => assert false,
-    }
+    assert pgt_broken_if_location(m_dangle) == "shaders/composite.fsh:4"
 }
 
-priv fn pgt_find_pass(g: CompiledPassGraph, stage: str) -> Option<u64> {
+/// Lists the `colortex` slots `stage` draws to in slot order, plus ` flips` when exactly those buffers
+/// swap afterwards. Reads `"missing"` for an absent pass and `"bad mask"` when the masks disagree.
+priv fn pgt_targets(g: CompiledPassGraph, stage: str) -> str {
+    let idx: u64 = match g.find_exact_pass(stage) {
+        .Some(found) => found.to_u64(),
+        .None => return "missing",
+    }
+    let p: ShaderPass = g.passes[idx].clone()
+    let slots: Vec<str> = Vec.new<str>()
+    let written: u16 = 0u16
     let i: u64 = 0u64
-    while i < g.passes.len() {
-        if g.passes[i].stage == stage {
-            return .Some(i)
+    while i < p.draw_buffer_count.to_u64() {
+        let slot: i8 = p.draw_buffers[i]
+        slots.push("${slot}")
+        if slot >= 0i8 {
+            written = written | (1u16 << slot.to_u16())
         }
         i += 1u64
     }
-    .None
+    if p.write_colortex_mask != written || (p.flip_mask != 0u16 && p.flip_mask != written) {
+        return "bad mask"
+    }
+    let listed: str = std.text.join(slots, ",")
+    if p.flip_mask != 0u16 { "${listed} flips" } else { listed }
 }
 
 test "pass_graph parses RENDERTARGETS and DRAWBUFFERS strictly from active branches" {
@@ -924,87 +786,16 @@ test "pass_graph parses RENDERTARGETS and DRAWBUFFERS strictly from active branc
     m1.insert("shaders/final.vsh", vsh)
     m1.insert("shaders/final.fsh", "#version 330 core\n${open} RENDERTARGETS: 0,1 ${close}\nvoid main() {}\n")
 
-    let g1: CompiledPassGraph = match compile_shaderpack_map(m1, 0i32, "", no_ov.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => { assert false; return },
-    }
+    let g1: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m1, 0i32, "", no_ov.view_of()))?
 
-    if pgt_find_pass(g1, "gbuffers_terrain") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 2u8
-        assert p.draw_buffers[0u64] == 0i8 && p.draw_buffers[1u64] == 1i8
-        assert p.write_colortex_mask == 3u16
-    } else {
-        assert false
-    }
-
-    if pgt_find_pass(g1, "gbuffers_hand") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 4u8
-        assert p.draw_buffers[0u64] == 1i8 && p.draw_buffers[1u64] == 8i8
-        assert p.draw_buffers[2u64] == 15i8 && p.draw_buffers[3u64] == 2i8
-        let want: u16 = (1u16 << 1u16) | (1u16 << 8u16) | (1u16 << 15u16) | (1u16 << 2u16)
-        assert p.write_colortex_mask == want
-    } else {
-        assert false
-    }
-
-    if pgt_find_pass(g1, "gbuffers_water") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 3u8
-        assert p.draw_buffers[0u64] == 1i8 && p.draw_buffers[1u64] == 8i8
-        assert p.draw_buffers[2u64] == 15i8
-        let want: u16 = (1u16 << 1u16) | (1u16 << 8u16) | (1u16 << 15u16)
-        assert p.write_colortex_mask == want
-    } else {
-        assert false
-    }
-
-    if pgt_find_pass(g1, "composite") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 2u8
-        assert p.draw_buffers[0u64] == 0i8 && p.draw_buffers[1u64] == 2i8
-        assert p.write_colortex_mask == 5u16
-        assert p.flip_mask == 5u16
-    } else {
-        assert false
-    }
-
-    if pgt_find_pass(g1, "composite1") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 2u8
-        assert p.draw_buffers[0u64] == 1i8 && p.draw_buffers[1u64] == 3i8
-        assert p.write_colortex_mask == 10u16
-        assert p.flip_mask == 10u16
-    } else {
-        assert false
-    }
-
-    if pgt_find_pass(g1, "composite2") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 2u8
-        assert p.draw_buffers[0u64] == 0i8 && p.draw_buffers[1u64] == 3i8
-        assert p.write_colortex_mask == 9u16
-        assert p.flip_mask == 9u16
-    } else {
-        assert false
-    }
-
-    if pgt_find_pass(g1, "shadow") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 0u8
-        assert p.shadow_mask == SHADOW_TEX0_BIT
-    } else {
-        assert false
-    }
-
-    if pgt_find_pass(g1, "final") is .Some(idx) {
-        let p: ShaderPass = g1.passes[idx].clone()
-        assert p.draw_buffer_count == 0u8
-        assert p.write_colortex_mask == 0u16
-    } else {
-        assert false
-    }
+    assert pgt_targets(g1, "gbuffers_terrain") == "0,1"
+    assert pgt_targets(g1, "gbuffers_hand") == "1,8,15,2"
+    assert pgt_targets(g1, "gbuffers_water") == "1,8,15"
+    assert pgt_targets(g1, "composite") == "0,2 flips"
+    assert pgt_targets(g1, "composite1") == "1,3 flips"
+    assert pgt_targets(g1, "composite2") == "0,3 flips"
+    assert pgt_targets(g1, "shadow") == ""
+    assert pgt_targets(g1, "final") == ""
 
     // None of the inactive-only targets (4, 5, 6, 7, 9, 11) leaked into aggregate masks.
     let forbidden: u16 = (1u16 << 4u16) | (1u16 << 5u16) | (1u16 << 6u16)
@@ -1036,15 +827,9 @@ test "pass_graph draw buffers respect default MC_NORMAL_MAP off, macro_env opt-i
     m.insert("shaders/composite.fsh", bytes_buf_to_str(f_opt))
 
     // Default env leaves MC_NORMAL_MAP undefined; EXTRA_RT starts enabled.
-    let g_def: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
-        .Ok(g) => move g,
-        .Err(_) => { assert false; return },
-    }
-    assert g_def.passes[0u64].draw_buffer_count == 1u8
-    assert g_def.passes[0u64].draw_buffers[0u64] == 0i8
-    assert g_def.passes[1u64].draw_buffer_count == 2u8
-    assert g_def.passes[1u64].draw_buffers[0u64] == 0i8
-    assert g_def.passes[1u64].draw_buffers[1u64] == 4i8
+    let g_def: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m, 0i32, "", no_ov.view_of()))?
+    assert pgt_targets(g_def, "gbuffers_terrain") == "0"
+    assert pgt_targets(g_def, "composite") == "0,4 flips"
 
     // Enabling normal_map in macro_env activates 0,1,2; disabling EXTRA_RT falls back to default [0].
     let p_env: Map<str, str> = Map.new<str, str>()
@@ -1053,18 +838,9 @@ test "pass_graph draw buffers respect default MC_NORMAL_MAP off, macro_env opt-i
     cfg.normal_map = true
     seed_builtin_macros(mut m_env, cfg)
     let ovs: [OptionOverride; 1] = [OptionOverride.disable("EXTRA_RT")]
-    let g_opt: CompiledPassGraph = match compile_shaderpack_map_with_env(m, 0i32, "", ovs, p_env, m_env) {
-        .Ok(g) => move g,
-        .Err(_) => { assert false; return },
-    }
-    assert g_opt.passes[0u64].draw_buffer_count == 3u8
-    assert g_opt.passes[0u64].draw_buffers[0u64] == 0i8
-    assert g_opt.passes[0u64].draw_buffers[1u64] == 1i8
-    assert g_opt.passes[0u64].draw_buffers[2u64] == 2i8
-    assert g_opt.passes[1u64].draw_buffer_count == 1u8
-    assert g_opt.passes[1u64].draw_buffers[0u64] == 0i8
-    assert g_opt.passes[1u64].write_colortex_mask == 1u16
-    assert g_opt.passes[1u64].flip_mask == 1u16
+    let g_opt: CompiledPassGraph = pgt_graph(compile_shaderpack_map_with_env(m, 0i32, "", ovs, p_env, m_env))?
+    assert pgt_targets(g_opt, "gbuffers_terrain") == "0,1,2"
+    assert pgt_targets(g_opt, "composite") == "0 flips"
 }
 
 test "filter_active_glsl_with_env_checked retains active directive-body block comments only" {
@@ -1086,16 +862,9 @@ test "filter_active_glsl_with_env_checked retains active directive-body block co
     comp.push_str(pgt_block_comment(" RENDERTARGETS: 8 "))
     comp.push_str("\nvoid main() {}\n")
     m.insert("shaders/composite.fsh", bytes_buf_to_str(comp))
-    let g: CompiledPassGraph = match compile_shaderpack_map(m, 0i32, "", no_ov.view_of()) {
-        .Ok(cg) => move cg,
-        .Err(_) => { assert false; return },
-    }
+    let g: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m, 0i32, "", no_ov.view_of()))?
     assert g.passes.len() == 1u64
-    assert g.passes[0u64].draw_buffer_count == 2u8
-    assert g.passes[0u64].draw_buffers[0u64] == 0i8
-    assert g.passes[0u64].draw_buffers[1u64] == 3i8
-    assert g.passes[0u64].write_colortex_mask == 9u16
-    assert g.passes[0u64].flip_mask == 9u16
+    assert pgt_targets(g, "composite") == "0,3 flips"
 
     // 2. Macro tokens, line comments, and inactive directive-body comments are excluded;
     //    active block comments (including between # and keyword, spliced, and multiline) stay balanced.
@@ -1150,6 +919,90 @@ test "filter_active_glsl_with_env_checked retains active directive-body block co
     assert !out.contains("unclosed_in_if0")
     let db: DrawBufferDirective = parse_draw_buffers(out)
     assert db.present && db.count == 2u8 && db.buffers[0u64] == 0i8 && db.buffers[1u64] == 2i8
+}
+
+test "a repeated else cannot revive a finished conditional and deep nesting stays balanced" {
+    let env: Map<str, str> = Map.new<str, str>()
+    assert pgt_takes_ok_branch("#if 1\nOK\n#else\nBAD1\n#else\nBAD2\n#endif\n", env)
+
+    // 128 levels are tracked and deeper ones only counted, so the dead outer branch must stay dead.
+    let opens: str = std.text.repeat("#if 1\n", 140u64)
+    let closes: str = std.text.repeat("#endif\n", 140u64)
+    assert pgt_takes_ok_branch("#if 0\n${opens}${closes}BAD\n#endif\nOK\n", env)
+}
+
+test "a line directive with a file number keeps that file for later bare ones" {
+    let files: [str; 2] = ["shaders/main.fsh", "shaders/inc.glsl"]
+    let at: (str, u32) = pg_resolve_line_loc("#line 5 1\n#line 9\n#if 1 / 0\n", files, "shaders/main.fsh", 3u32)
+    assert at.0 == "shaders/inc.glsl" && at.1 == 9u32
+}
+
+test "sampler names mark the buffers a pass reads" {
+    // (source, colortex bits, shadow bits, depth bits)
+    let cases: [(str, u16, u8, u8); 22] = [
+        ("uniform sampler2D colortex0;", 0x0001u16, 0u8, 0u8),
+        ("uniform sampler2D colortex15;", 0x8000u16, 0u8, 0u8),
+        ("uniform sampler2D colortex16;", 0u16, 0u8, 0u8),
+        ("uniform sampler2D gaux1;", 0x0010u16, 0u8, 0u8),
+        ("uniform sampler2D gaux2;", 0x0020u16, 0u8, 0u8),
+        ("uniform sampler2D gaux3;", 0x0040u16, 0u8, 0u8),
+        ("uniform sampler2D gaux4;", 0x0080u16, 0u8, 0u8),
+        ("uniform sampler2D gcolor;", 0x0001u16, 0u8, 0u8),
+        ("vec4 d = texture2D(gdepth, uv);", 0x0002u16, 0u8, 0u8),
+        ("vec4 n = texelFetch(gnormal, p, 0);", 0x0004u16, 0u8, 0u8),
+        ("uniform sampler2D composite;", 0x0008u16, 0u8, 0u8),
+        ("float gnormal = 1.0;", 0u16, 0u8, 0u8),
+        ("uniform sampler2DShadow shadow;", 0u16, SHADOW_TEX0_BIT, 0u8),
+        ("uniform sampler2DShadow shadowtex1;", 0u16, SHADOW_TEX1_BIT, 0u8),
+        ("uniform sampler2D shadowcolor;", 0u16, SHADOW_COLOR0_BIT, 0u8),
+        ("uniform sampler2D shadowcolor1;", 0u16, SHADOW_COLOR1_BIT, 0u8),
+        ("uniform sampler2D depthtex0;", 0u16, 0u8, DEPTH_TEX0_BIT),
+        ("uniform sampler2D depthtex1;", 0u16, 0u8, DEPTH_TEX1_BIT),
+        ("uniform sampler2D depthtex2;", 0u16, 0u8, DEPTH_TEX2_BIT),
+        ("// uniform sampler2D colortex3;", 0u16, 0u8, 0u8),
+        ("/\x2A colortex3 \x2A/", 0u16, 0u8, 0u8),
+        ("// off\nuniform sampler2D colortex3;", 0x0008u16, 0u8, 0u8),
+    ]
+    let i: u64 = 0u64
+    while i < cases.len() {
+        let seen: SamplerMasks = SamplerMasks { colortex: 0u16, shadow: 0u8, depth: 0u8 }
+        scan_sampler_usage(cases[i].0, mut seen)
+        std.test.assert_eq(cases[i].0, seen, SamplerMasks { colortex: cases[i].1, shadow: cases[i].2, depth: cases[i].3 })
+        i += 1u64
+    }
+}
+
+test "every stage of a pass contributes its settings and only its own properties apply" {
+    let vsh: str = "#version 330 core\nvoid main() {}\n"
+    let m: SourceMap = SourceMap.new()
+    m.insert("shaders/shaders.properties", "alphaTest.gbuffers_basic = GREATER 0.5\nblend.gbuffers_water.colortex1 = ONE ONE\nblend.gbuffers_water = off\n")
+    m.insert("shaders/gbuffers_basic.vsh", vsh)
+    m.insert("shaders/gbuffers_basic.fsh", vsh)
+    m.insert("shaders/gbuffers_water.vsh", "const int noiseTextureResolution = 64;\n${vsh}")
+    m.insert("shaders/gbuffers_water.fsh", vsh)
+    m.insert("shaders/world-1/gbuffers_water.gsh", "uniform sampler2D depthtex2;\n${vsh}")
+    m.insert("shaders/composite99.vsh", vsh)
+    m.insert("shaders/composite99.fsh", vsh)
+    m.insert("shaders/composite5.fsh", vsh)
+
+    let no_ov: Vec<OptionOverride> = Vec.new<OptionOverride>()
+    let nether: CompiledPassGraph = pgt_graph(compile_shaderpack_map(m, -1i32, "", no_ov.view_of()))?
+    assert nether.pass_count() == 3u64
+    assert nether.passes[0u64].stage == "gbuffers_basic"
+    assert nether.passes[0u64].alpha_test is .Some(_)
+    let water: ShaderPass = nether.passes[1u64].clone()
+    assert water.stage == "gbuffers_water"
+    assert water.alpha_test is .None
+    if water.blend is .Some(blend) {
+        assert blend.buffer == -1i8 && !blend.enabled
+    } else {
+        assert false
+    }
+    assert water.geometry_path == .Some("shaders/world-1/gbuffers_water.gsh")
+    assert water.is_dim_override
+    assert water.depth_mask == DEPTH_TEX2_BIT
+    assert nether.consts.noise_texture_resolution == 64i32
+    assert nether.passes[2u64].stage == "composite99"
 }
 
 test "pass_graph extracts ambientOcclusionLevel from active #if branch across includes and stages" {

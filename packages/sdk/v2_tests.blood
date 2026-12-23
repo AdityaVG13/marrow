@@ -369,99 +369,7 @@ test "sdk_v2_ui_kit_primitives_and_gpu_world" {
     assert counts_ok
 }
 
-// ---------------------------------------------------------------------------
-// 4. VtableCallCtx, OP_* tables, and LE codec round-trips + zero-alloc check
-// ---------------------------------------------------------------------------
-
-@budget(max_heap_allocs: 0)
-priv fn zero_alloc_codec_smoke() -> bool {
-    let ctx: VtableCallCtx = VtableCallCtx {
-        vtable_addr: 0x1000u64
-        host_ctx: 0x2000u64
-        mod_slot: 3u32
-        granted_caps: abi_vtable.SVC_BIT_CORE | abi_vtable.SVC_BIT_WORLD_WRITE
-    }
-    if vtable_call_ctx_check(ctx, abi_vtable.SVC_CORE, OP_CORE_TICK) != abi_vtable.SVC_ERR_OK {
-        return false
-    }
-    if vtable_call_ctx_check(ctx, abi_vtable.SVC_ADMIN, OP_ADMIN_EXEC_CMD) != abi_vtable.SVC_ERR_DENIED {
-        return false
-    }
-    let buf: [u8; 64] = [0u8; 64]
-    if !encode_set_block_req(mut buf, -1i32, 10i32, 64i32, -20i32, 99u32) {
-        return false
-    }
-    let .Some((d, x, y, z, st)) = decode_set_block_req(buf) else {
-        return false
-    }
-    if !(d == -1i32 && x == 10i32 && y == 64i32 && z == -20i32 && st == 99u32) {
-        return false
-    }
-    let ev: EventContext = EventContext {
-        hook_id: 20u16
-        face: 4u8
-        hand: 1u8
-        flags: 3u32
-        dim: -1i32
-        x: 7i32
-        y: 64i32
-        z: -9i32
-        cx: 0i32
-        cz: -1i32
-        player_id: 12u32
-        block_state_id: 55u32
-        meta_id: 9u32
-        damage: 1.5f32
-        block_hash: 0xAA00_BB11_CC22_DD33u64
-        item_hash: 0x1122_3344_5566_7788u64
-    }
-    if !encode_event_context(mut buf, ev) {
-        return false
-    }
-    if decode_event_context(buf) != .Some(ev) {
-        return false
-    }
-    let cp: CameraPose = CameraPose {
-        x: 3.5f64
-        y: 68.0f64
-        z: -11.25f64
-        yaw: 45.0f32
-        pitch: -10.5f32
-        partial_tick: 0.5f32
-        dim: 1i32
-        pad: 0u64
-    }
-    let cbuf: [u8; 48] = [0u8; 48]
-    if !encode_camera_pose(mut cbuf, cp) {
-        return false
-    }
-    if decode_camera_pose(cbuf) != .Some(cp) {
-        return false
-    }
-    let psr: PortSyncStateReq = PortSyncStateReq {
-        key: port_endpoint_key(0i32, 3i32, 65i32, -7i32, mesh.FACE_NORTH, PORT_DOMAIN_ITEM)
-        meta_id: 19u32
-        resource_hash: 0xDEAD_BEEF_CAFE_0001u64
-        amount: 42i64
-    }
-    let pbuf: [u8; 40] = [0u8; 40]
-    if !encode_port_sync_state_req(mut pbuf, psr) {
-        return false
-    }
-    if decode_port_sync_state_req(pbuf) != .Some(psr) {
-        return false
-    }
-    let rbuf: [u8; 8] = [0u8; 8]
-    if !encode_read_clot_section_req(mut rbuf, 10u8, 4096u32) {
-        return false
-    }
-    decode_read_clot_section_req(rbuf) == .Some((10u8, 4096u32))
-}
-
-test "sdk_v2_vtable_ctx_opcodes_and_codecs" {
-    assert zero_alloc_codec_smoke()
-
-    // VtableCallCtx routing and abi_vtable offset parity across all 11 services.
+test "a vtable call reaches only granted services and known operations" {
     let vt: abi_vtable.MarrowServiceVtable = abi_vtable.vtable_empty()
     vt.mod_slot = 5u32
     vt.host_ctx = 0xDEAD_BEEFu64
@@ -481,109 +389,14 @@ test "sdk_v2_vtable_ctx_opcodes_and_codecs" {
 
     let svc: u32 = 0u32
     while svc < abi_vtable.SVC_COUNT {
-        let .Some(off) = vtable_call_ctx_slot_offset(svc) else { assert false; break }
-        assert off == abi_vtable.VTABLE_OFF_FN_CORE_CALL + svc.to_u64() * 8u64
-        let cnt: u32 = op_count_for_service(svc)
-        assert cnt > 0u32
-        let lo: u32 = 1u32
-        while lo <= cnt {
-            let op: u32 = (svc << 8u32) | lo
-            assert op_service_id(op) == svc
-            assert op_local_index(op) == lo
-            assert op_is_valid(svc, op)
-            lo += 1u32
-        }
-        assert !op_is_valid(svc, (svc << 8u32) | (cnt + 1u32))
+        assert vtable_call_ctx_slot_offset(svc) == .Some(abi_vtable.VTABLE_OFF_FN_CORE_CALL + svc.to_u64() * 8u64)
         svc += 1u32
     }
     assert vtable_call_ctx_slot_offset(abi_vtable.SVC_COUNT).is_none()
+}
 
-    // Fixed-layout round-trips and truncation rejection.
-    let buf: [u8; 160] = [0u8; 160]
-    let tiny: [u8; 2] = [0u8; 2]
-
-    assert encode_vtable_ctx(mut buf, ctx) && decode_vtable_ctx(buf) == .Some(ctx)
-    assert !encode_vtable_ctx(mut tiny, ctx) && decode_vtable_ctx(tiny).is_none()
-
-    assert encode_call_header(mut buf, abi_vtable.SVC_NET, OP_NET_SEND_SERVER, 64u32)
-    assert decode_call_header(buf) == .Some((abi_vtable.SVC_NET, OP_NET_SEND_SERVER, 64u32))
-
-    let pr: prim.Rect = rect_to_prim(rect(1.0f32, 2.0f32, 3.0f32, 4.0f32))
-    let mr: Rect = rect_from_prim(pr)
-    assert encode_rect(mut buf, mr)
-    let .Some(dr) = decode_rect(buf) else { assert false; return }
-    assert dr.x == 1.0f32 && dr.y == 2.0f32 && dr.w == 3.0f32 && dr.h == 4.0f32
-
-    let mi: ModInfo = ModInfo { slot: 2u32, caps_mask: 0xAAu64, hooks_mask: 0xBBu64, traps: 3u32, enabled: true, last_us: 99u32 }
-    assert encode_mod_info(mut buf, mi) && decode_mod_info(buf) == .Some(mi)
-
-    let sh: StackHandle = StackHandle { key: resource.key_from_bits(0x1122_3344_5566_7788u64), amount: -42i64, aux_val: 7u64 }
-    assert encode_stack_handle(mut buf, sh) && decode_stack_handle(buf) == .Some(sh)
-
-    let tr: TransferResult = TransferResult { moved: -5i64, remaining: -3i64, simulated: true }
-    assert encode_transfer_result(mut buf, tr) && decode_transfer_result(buf) == .Some(tr)
-
-    let inter: Interaction = Interaction { hovered: true, held: false, clicked: true, right_clicked: false, double_clicked: true, focused: true, hover_ms: 450u32 }
-    assert encode_interaction(mut buf, inter) && decode_interaction(buf) == .Some(inter)
-
-    let dp: DragPayload = DragPayload { kind: DRAG_KIND_FLUID, key: 77u64, meta_hash: 88u64, amount: 1000i64 }
-    assert encode_drag_payload(mut buf, dp) && decode_drag_payload(buf) == .Some(dp)
-
-    let qc: SlotAction = SlotAction.QuickCraft { drag_mode: 2u8, slot_count: 5u8 }
-    assert encode_slot_action(mut buf, qc) && decode_slot_action(buf) == .Some(qc)
-    assert encode_slot_action(mut buf, SlotAction.PickupAllMatching) && decode_slot_action(buf) == .Some(SlotAction.PickupAllMatching)
-    assert encode_slot_action(mut buf, SlotAction.HotbarSwap { bar_slot: 4u8 }) && decode_slot_action(buf) == .Some(SlotAction.HotbarSwap { bar_slot: 4u8 })
-    let bad_sa: [u8; 4] = [99u8, 0u8, 0u8, 0u8]
-    assert decode_slot_action(bad_sa).is_none()
-
-    let hit: BlockHit = BlockHit { dim: -1i32, x: 3i32, y: 40i32, z: -9i32, face: 2u8, block_id: 55u32, hit_pos: Vec3d { x: 3.5f64, y: 40.25f64, z: -9.0f64 }, dist: 4.5f32 }
-    assert encode_block_hit(mut buf, hit)
-    let .Some(dh) = decode_block_hit(buf) else { assert false; return }
-    assert dh.dim == -1i32 && dh.block_id == 55u32 && dh.face == 2u8 && dh.dist == 4.5f32
-
-    let tok: theme.ThemeTokens = theme.vanilla_dark()
-    assert encode_theme_tokens(mut buf, tok) && decode_theme_tokens(buf) == .Some(tok)
-
-    let st_req: StorageTransferReq = StorageTransferReq { dim: 0i32, x: 1i32, y: 2i32, z: 3i32, face: 4u8, simulate: true, key: sh.key, signed_delta: -64i64 }
-    assert encode_storage_transfer_req(mut buf, st_req) && decode_storage_transfer_req(buf) == .Some(st_req)
-
-    assert encode_fill_box_req(mut buf, 1i32, -2i32, 0i32, -3i32, 4i32, 5i32, 6i32, 8u32)
-    assert decode_fill_box_req(buf) == .Some(FillBoxReq { dim: 1i32, x0: -2i32, y0: 0i32, z0: -3i32, x1: 4i32, y1: 5i32, z1: 6i32, state_id: 8u32 })
-
-    assert encode_open_screen_req(mut buf, 7u32, 12u16, -1i32, 4i32, 65i32, 9i32)
-    let .Some((os_p, os_s, os_d, os_x, os_y, os_z)) = decode_open_screen_req(buf) else { assert false; return }
-    assert os_p == 7u32 && os_s == 12u16 && os_d == -1i32 && os_x == 4i32 && os_y == 65i32 && os_z == 9i32
-
-    assert encode_def_lookup_req(mut buf, 3u8, 0xABCDu64)
-    assert decode_def_lookup_req(buf) == .Some((3u8, 0xABCDu64))
-
-    // Variable-length round-trips and malformed input rejection.
-    let log_b: Vec<u8> = encode_log_req(LogLevel.Error, "boom")
-    assert decode_log_req(log_b.view_of()) == .Some((LogLevel.Error, "boom"))
-    let bad_log: [u8; 5] = [9u8, 0u8, 0u8, 0u8, 0u8]
-    assert decode_log_req(bad_log).is_none()
-
-    let cp_b: Vec<u8> = encode_channel_payload_req(999u64, "xyz")
-    let .Some((rch, rpl)) = decode_channel_payload_req(cp_b.view_of()) else { assert false; return }
-    assert rch == 999u64 && rpl.len() == 3u64 && rpl[1u64] == 'y'
-
-    let sp_b: Vec<u8> = encode_str_pair_req("k1", "v1")
-    assert decode_str_pair_req(sp_b.view_of()) == .Some(("k1", "v1"))
-
-    let ir: InputResult = InputResult { value: "hi", changed: true, submitted: false, focused: true, hovered: false, right_clicked: true, double_clicked: false }
-    let ir_b: Vec<u8> = encode_input_result(ir)
-    let .Some(dir) = decode_input_result(ir_b.view_of()) else { assert false; return }
-    assert dir.value == "hi" && dir.changed && !dir.submitted && dir.focused && dir.right_clicked
-
-    let nr_none: Vec<u8> = encode_net_recv_resp(.None, "")
-    assert decode_net_recv_resp(nr_none.view_of()) is .Some(.None)
-    let nr_some: Vec<u8> = encode_net_recv_resp(.Some((4u32, 10u32)), "ab")
-    let .Some(.Some((sid, tlen, nbytes))) = decode_net_recv_resp(nr_some.view_of()) else { assert false; return }
-    assert sid == 4u32 && tlen == 10u32 && nbytes.len() == 2u64
-    let bad_nr: [u8; 1] = [7u8]
-    assert decode_net_recv_resp(bad_nr).is_none()
-
-    // Remaining fixed scalar and request codecs.
+test "scalar replies survive the round trip" {
+    let buf: [u8; 8] = [0u8; 8]
     assert encode_u32_resp(mut buf, 123u32) && decode_u32_resp(buf) == .Some(123u32)
     assert encode_i32_resp(mut buf, -456i32) && decode_i32_resp(buf) == .Some(-456i32)
     assert encode_u64_resp(mut buf, 0xF00D_CAFEu64) && decode_u64_resp(buf) == .Some(0xF00D_CAFEu64)
@@ -592,36 +405,8 @@ test "sdk_v2_vtable_ctx_opcodes_and_codecs" {
     assert encode_bool_resp(mut buf, true) && decode_bool_resp(buf) == .Some(true)
     assert encode_bool_resp(mut buf, false) && decode_bool_resp(buf) == .Some(false)
     assert encode_f32_pair(mut buf, 1.25f32, -3.5f32) && decode_f32_pair(buf) == .Some((1.25f32, -3.5f32))
-    let v3: Vec3d = Vec3d { x: -1.5f64, y: 64.0f64, z: 3.25f64 }
-    assert encode_vec3d(mut buf, v3)
-    let .Some(dv3) = decode_vec3d(buf) else { assert false; return }
-    assert dv3.x == -1.5f64 && dv3.y == 64.0f64 && dv3.z == 3.25f64
-    let dev: DamageEvent = DamageEvent { target: ai.EntityId { bits: 5u64 }, attacker: ai.EntityId { bits: 9u64 }, damage_type: 2u64, amount: 8.0f32, mitigated: 3.0f32, final_damage: 5.0f32, cancelled: false }
-    assert encode_damage_event(mut buf, dev)
-    let .Some(ddev) = decode_damage_event(buf) else { assert false; return }
-    assert ddev.target.bits == 5u64 && ddev.final_damage == 5.0f32 && !ddev.cancelled
-    assert encode_block_pos_req(mut buf, 1i32, -2i32, 3i32, -4i32) && decode_block_pos_req(buf) == .Some((1i32, -2i32, 3i32, -4i32))
-    assert encode_chunk_pos_req(mut buf, -1i32, 7i32, -8i32) && decode_chunk_pos_req(buf) == .Some((-1i32, 7i32, -8i32))
-    assert encode_raycast_req(mut buf, 0i32, v3, Vec3d { x: 0.0f64, y: 1.0f64, z: 0.0f64 }, 16.0f32)
-    let .Some((rd, ro, rdir, rdist)) = decode_raycast_req(buf) else { assert false; return }
-    assert rd == 0i32 && ro.y == 64.0f64 && rdir.y == 1.0f64 && rdist == 16.0f32
-    assert encode_set_camera_req(mut buf, true, 1.0f64, 2.0f64, 3.0f64, 90.0f32, -45.0f32)
-    let .Some((ca, cp, cy, cpi)) = decode_set_camera_req(buf) else { assert false; return }
-    assert ca && cp.z == 3.0f64 && cy == 90.0f32 && cpi == -45.0f32
-    assert encode_weather_req(mut buf, 0i32, 0.5f32, 0.25f32)
-    let .Some((wd, wr, wt)) = decode_weather_req(buf) else { assert false; return }
-    assert wd == 0i32 && wr == 0.5f32 && wt == 0.25f32
-    assert encode_set_time_req(mut buf, -1i32, 24000i64) && decode_set_time_req(buf) == .Some((-1i32, 24000i64))
-    assert encode_ui_sprite_req(mut buf, 77u64, mr, dr, 0x1122_3344u32)
-    let .Some((sk, _, _, st)) = decode_ui_sprite_req(buf) else { assert false; return }
-    assert sk == 77u64 && st == 0x1122_3344u32
-    assert encode_ui_nine_slice_req(mut buf, 3u32, mr, 2.0f32, true, 0xFFFF_FFFFu32)
-    let .Some((nid, _, nsc, ntc, nt)) = decode_ui_nine_slice_req(buf) else { assert false; return }
-    assert nid == 3u32 && nsc == 2.0f32 && ntc && nt == 0xFFFF_FFFFu32
-    assert encode_ui_tiled_req(mut buf, 4u32, mr, 10.0f32, true, 2.0f32, 0xAABB_CCDDu32)
-    let .Some((tid2, _, tfp, tv, tsy, tt2)) = decode_ui_tiled_req(buf) else { assert false; return }
-    assert tid2 == 4u32 && tfp == 10.0f32 && tv && tsy == 2.0f32 && tt2 == 0xAABB_CCDDu32
 }
+
 // ---------------------------------------------------------------------------
 // 5. UiV2 scroll_offset, capture_mouse, ItemView, SURF_FLAG_BORDER_ONLY,
 //    UiRole.Toggle post-click state, ModInfo.is_builtin, and new codecs
@@ -757,7 +542,7 @@ test "sdk_v2_scroll_offset_retention_wheel_and_capture" {
     })
 }
 
-test "sdk_v2_item_view_toggle_surface_flag_mod_info_and_scroll_codecs" {
+test "sdk_v2_item_view_toggle_surface_flag_and_mod_info" {
     // SURF_FLAG_BORDER_ONLY is a non-zero u8 bit disjoint from all existing SURF_FLAG_* bits.
     let existing_surf_flags: u8 = SURF_FLAG_BORDER
         | SURF_FLAG_GLINT
@@ -778,39 +563,10 @@ test "sdk_v2_item_view_toggle_surface_flag_mod_info_and_scroll_codecs" {
     }
     assert (border_only_style.flags & SURF_FLAG_BORDER_ONLY) != 0u8
 
-    // New UiV2 opcodes and request codecs.
-    assert op_count_for_service(abi_vtable.SVC_UI) == 33u32
-    assert OP_UI_SCROLL_OFFSET == 0x051Eu32
-    assert OP_UI_SET_SCROLL_OFFSET == 0x051Fu32
-    assert OP_UI_CAPTURE_MOUSE == 0x0520u32
-
-    let sr: Rect = rect(4.0f32, 8.0f32, 120.0f32, 64.0f32)
-    let sc_b: Vec<u8> = encode_ui_scroll_offset_req("mods", sr, 400.0f32, 64.0f32, 18.0f32)
-    let .Some((sid, sarea, sch, svh, sstep)) = decode_ui_scroll_offset_req(sc_b.view_of()) else {
-        assert false
-        return
-    }
-    assert sid == "mods" && sarea.x == 4.0f32 && sarea.h == 64.0f32 && sch == 400.0f32 && svh == 64.0f32 && sstep == 18.0f32
-    let sc_slice: [u8] = sc_b.view_of()
-    assert decode_ui_scroll_offset_req(sc_slice[0u64..sc_slice.len() - 1u64]).is_none()
-
-    let ss_b: Vec<u8> = encode_ui_set_scroll_offset_req("mods", 72.5f32)
-    assert decode_ui_set_scroll_offset_req(ss_b.view_of()) == .Some(("mods", 72.5f32))
-    let ss_slice: [u8] = ss_b.view_of()
-    assert decode_ui_set_scroll_offset_req(ss_slice[0u64..ss_slice.len() - 1u64]).is_none()
-
-    // ModInfo.is_builtin defaults to false, encodes into reserved byte 25, and survives mod_toggle.
+    // ModInfo.is_builtin defaults to false and survives mod_toggle.
     let mi_def: ModInfo = ModInfo { slot: 0u32, caps_mask: 1u64, hooks_mask: 2u64, traps: 0u32, enabled: true, last_us: 5u32 }
     assert !mi_def.is_builtin
     let mi_bi: ModInfo = ModInfo { slot: 1u32, caps_mask: 3u64, hooks_mask: 4u64, traps: 0u32, enabled: true, last_us: 9u32, is_builtin: true }
-    let mbuf: [u8; 32] = [0u8; 32]
-    assert encode_mod_info(mut mbuf, mi_bi)
-    assert mbuf[25u64] == 1u8
-    assert decode_mod_info(mbuf) == .Some(mi_bi)
-    // Legacy encoder zero byte at offset 25 decodes is_builtin = false.
-    mbuf[25u64] = 0u8
-    let .Some(mi_legacy) = decode_mod_info(mbuf) else { assert false; return }
-    assert !mi_legacy.is_builtin
 
     // ItemView defaulted key and count_i64 + clone preservation.
     let iv_def: ItemView = ItemView {
@@ -962,69 +718,7 @@ priv fn spb_steady_state_ops(mut bus: SimPortBus, src: PortEndpointKey, dst: Por
     acc
 }
 
-test "sdk_v2_op_counts_and_cfg_pos_dim_port_bus_effects" {
-    assert op_count_for_service(abi_vtable.SVC_CORE) == 21u32
-    assert op_count_for_service(abi_vtable.SVC_INPUT) == 8u32
-    assert op_count_for_service(abi_vtable.SVC_GPU) == 16u32
-    assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 15u32
-    assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 22u32
-    assert op_count_for_service(abi_vtable.SVC_DATA) == 5u32
-    let total_ops: u32 = 0u32
-    let svc: u32 = 0u32
-    while svc < abi_vtable.SVC_COUNT {
-        total_ops += op_count_for_service(svc)
-        svc += 1u32
-    }
-    assert total_ops == 136u32
-    assert OP_CORE_CFG_GET_STR == 0x0009u32
-    assert OP_CORE_STATE_HANDLE_GET == 0x000Au32
-    assert OP_CORE_STATE_HANDLE_SET == 0x000Bu32
-    assert OP_CORE_EVENT_CONTEXT == 0x000Cu32
-    assert OP_CORE_GUI_SCREEN_OPEN == 0x000Du32
-    assert OP_CORE_GUI_SCREEN_ID == 0x000Eu32
-    assert OP_CORE_CAMERA_POSE == 0x000Fu32
-    assert OP_CORE_COMMAND_TEXT == 0x0010u32
-    assert OP_CORE_CANCEL_EVENT == 0x0011u32
-    assert OP_CORE_COMBAT_INFO == 0x0012u32
-    assert OP_CORE_SET_CLIPBOARD == 0x0013u32
-    assert OP_CORE_SEND_CHAT == 0x0014u32
-    assert OP_CORE_SUPPRESS_VANILLA_DROPS == 0x0015u32
-    assert OP_INPUT_KEY_JUST_PRESSED == 0x0107u32
-    assert OP_INPUT_KEY_JUST_RELEASED == 0x0108u32
-    assert OP_UI_SET_FOCUS == 0x0521u32
-    assert std.mem.size_of<EventContext>() == 64u64
-    assert std.mem.size_of<CameraPose>() == 48u64
-    assert std.mem.size_of<CombatEventInfo>() == 32u64
-    assert OP_GPU_MESH_UPLOAD_V32 == 0x060Au32
-    assert OP_GPU_MESH_UNREGISTER == 0x060Bu32
-    assert OP_GPU_TERRAIN_REGION_SUBMIT == 0x060Cu32
-    assert OP_GPU_TERRAIN_HOST_PASS == 0x060Du32
-    assert OP_GPU_TEX_DELETE == 0x060Eu32
-    assert OP_GPU_TEX_UPLOAD_RGBA8 == 0x060Fu32
-    assert OP_GPU_MESH_BIND_TEX == 0x0610u32
-    assert !op_is_valid(abi_vtable.SVC_GPU, 0x0611u32)
-    assert OP_WR_PLAYER_POS == 0x070Cu32
-    assert OP_WR_PLAYER_DIM == 0x070Du32
-    assert OP_WR_PORT_QUERY_NEIGHBOR == 0x070Eu32
-    assert OP_WR_PLAYER_SELECTED_SLOT == 0x070Fu32
-    assert !op_is_valid(abi_vtable.SVC_WORLD_READ, 0x0710u32)
-    assert OP_WW_PORT_REGISTER == 0x080Cu32
-    assert OP_WW_PORT_UNREGISTER == 0x080Du32
-    assert OP_WW_PORT_INSERT == 0x080Eu32
-    assert OP_WW_PORT_EXTRACT == 0x080Fu32
-    assert OP_WW_PORT_TRANSFER == 0x0810u32
-    assert OP_WW_PLAYER_EFFECT == 0x0811u32
-    assert OP_WW_PORT_SYNC_STATE == 0x0812u32
-    assert OP_WW_CLOSE_SCREEN == 0x0813u32
-    assert OP_WW_CHUNK_FORCE == 0x0814u32
-    assert OP_WW_COMPONENT_INTERN == 0x0815u32
-    assert OP_WW_SET_DAMAGE_OUT == 0x0816u32
-    assert OP_DATA_READ_CLOT_SECTION == 0x0A05u32
-    assert std.mem.size_of<PortSyncStateReq>() == PORT_SYNC_STATE_REQ_WIRE_BYTES
-    assert PORT_SYNC_STATE_REQ_WIRE_BYTES == 40u64
-    assert READ_CLOT_SECTION_REQ_WIRE_BYTES == 8u64
-    assert BMOD_MAX_CLOT_SECTION_RESP_BYTES == (32u64 * 1024u64 * 1024u64) + 12u64
-
+test "sdk_v2_cfg_pos_dim_port_bus_effects" {
     let s = sim_new()
     defer sim_close(move s)
 
@@ -1578,25 +1272,7 @@ test "sim_port_bus_i64_bounds_and_access_none" {
     assert vs_lo.amount == 0i64 && vs_lo.resource_hash == 0u64 && vs_lo.meta_id == 0u32
 }
 
-test "v38_sim_host_command_text_cancel_event_and_damage_out" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
-    assert OP_CORE_COMMAND_TEXT == 0x0010u32
-    assert OP_CORE_CANCEL_EVENT == 0x0011u32
-    assert OP_WW_SET_DAMAGE_OUT == 0x0816u32
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0010u32)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0011u32)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0012u32)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0013u32)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0014u32)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0015u32)
-    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0016u32)
-    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0814u32)
-    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0815u32)
-    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0816u32)
-    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0817u32)
-    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0816u32)
-
+test "command text, event cancelling and damage override reach the simulation" {
     let s = sim_new()
     defer sim_close(move s)
 
@@ -1673,10 +1349,6 @@ priv fn v2t_demo_palette_atlas_rgba8() -> [u8; 32] {
 }
 
 test "sdk_v2_gpu_tex_upload_bind_delete_terrain_and_default_compat" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
-
     let pal: [u8; 32] = v2t_demo_palette_atlas_rgba8()
 
     // External mock GpuV2 layer without the 5 additive methods compiles and returns safe defaults.
@@ -1832,11 +1504,6 @@ priv fn v2t_zero_alloc_chunk_force_codec_and_sim(
 }
 
 test "sdk_v2_chunk_force_sim_host_dedup_negative_coords_and_capacity" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
-    assert WORLD_MAX_FORCED_CHUNKS == 4096u64
-    assert OP_WW_CHUNK_FORCE == 0x0814u32
-
     let s = sim_new()
     defer sim_close(move s)
 
@@ -1933,26 +1600,6 @@ priv fn v2t_zero_alloc_focus_edges_and_rejects(
 }
 
 test "sdk_v2_focus_clipboard_chat_and_key_edges" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
-    assert CLIPBOARD_MAX_BYTES == 16384u64
-    assert CHAT_MAX_BYTES == 256u64
-    assert CHAT_MAX_PENDING == 64u64
-    assert OP_CORE_SET_CLIPBOARD == 0x0013u32
-    assert OP_CORE_SEND_CHAT == 0x0014u32
-    assert OP_INPUT_KEY_JUST_PRESSED == 0x0107u32
-    assert OP_INPUT_KEY_JUST_RELEASED == 0x0108u32
-    assert OP_UI_SET_FOCUS == 0x0521u32
-    assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_SET_CLIPBOARD)
-    assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_SEND_CHAT)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0015u32)
-    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0016u32)
-    assert op_is_valid(abi_vtable.SVC_INPUT, OP_INPUT_KEY_JUST_PRESSED)
-    assert op_is_valid(abi_vtable.SVC_INPUT, OP_INPUT_KEY_JUST_RELEASED)
-    assert !op_is_valid(abi_vtable.SVC_INPUT, 0x0109u32)
-    assert op_is_valid(abi_vtable.SVC_UI, OP_UI_SET_FOCUS)
-    assert !op_is_valid(abi_vtable.SVC_UI, 0x0522u32)
-
     let s = sim_new()
     defer sim_close(move s)
 
@@ -2110,47 +1757,10 @@ priv fn v2t_zero_alloc_drops_and_component_intern(
 }
 
 test "sdk_v2_suppress_vanilla_drops_and_component_intern" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
-    assert CMD_COMPONENT_INTERN_HEADER_BYTES == 16u64
-    assert CMD_COMPONENT_INTERN_MAX_BYTES == 65256u64
+    // One framed CMD_COMPONENT_INTERN record must fit the command ring.
     assert CMD_COMPONENT_INTERN_MAX_BYTES + CMD_COMPONENT_INTERN_HEADER_BYTES == wire.CMD_MAX_PAYLOAD_BYTES
-    assert COMPONENT_BLOOD_META_ID_MIN == 0x8000_0000u32
-    assert COMPONENT_BLOOD_META_ID_MAX == 0xFFFF_FFFEu32
-    assert COMPONENT_INTERN_MAX_PENDING == 4096u64
-    assert COMPONENT_INTERN_MAX_PENDING_BYTES == 16u64 * 1024u64 * 1024u64
-    assert OP_CORE_SUPPRESS_VANILLA_DROPS == 0x0015u32
-    assert OP_WW_COMPONENT_INTERN == 0x0815u32
-    assert op_count_for_service(abi_vtable.SVC_CORE) == 21u32
-    assert op_count_for_service(abi_vtable.SVC_WORLD_WRITE) == 22u32
-    assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_SUPPRESS_VANILLA_DROPS)
-    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0016u32)
-    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, OP_WW_COMPONENT_INTERN)
-    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, OP_WW_SET_DAMAGE_OUT)
-    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0817u32)
-    assert !op_is_valid(abi_vtable.SVC_CORE, OP_WW_COMPONENT_INTERN)
 
-    // Direct Blood meta_id range and payload-length validation.
-    assert !component_intern_args_valid(0u32, 1u64)
-    assert !component_intern_args_valid(1u32, 1u64)
-    assert !component_intern_args_valid(0x7FFF_FFFFu32, 1u64)
-    assert !component_intern_args_valid(0xFFFF_FFFFu32, 1u64)
-    assert component_intern_args_valid(COMPONENT_BLOOD_META_ID_MIN, 1u64)
-    assert component_intern_args_valid(COMPONENT_BLOOD_META_ID_MAX, CMD_COMPONENT_INTERN_MAX_BYTES)
-    assert !component_intern_args_valid(COMPONENT_BLOOD_META_ID_MIN, 0u64)
-    assert !component_intern_args_valid(COMPONENT_BLOOD_META_ID_MAX, CMD_COMPONENT_INTERN_MAX_BYTES + 1u64)
-
-    // Request framing codec round-trip and rejection checks.
     let sample: [u8; 12] = [0x4Du8, 0x43u8, 0x50u8, 0x31u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
-    let enc: Vec<u8> = encode_component_intern_req(0x8000_0042u32, sample)
-    assert enc.len() == 20u64
-    assert decode_component_intern_hdr(enc.view_of()) == .Some((0x8000_0042u32, 12u64))
-    assert decode_component_intern_hdr(enc.view_of()[0u64..7u64]).is_none()
-    assert decode_component_intern_hdr(enc.view_of()[0u64..19u64]).is_none()
-    enc.push(0x99u8)
-    assert decode_component_intern_hdr(enc.view_of()).is_none()
-
     let exact_max: Vec<u8> = Vec.filled<u8>(CMD_COMPONENT_INTERN_MAX_BYTES, 0x5Au8)
     let over_max: Vec<u8> = Vec.filled<u8>(CMD_COMPONENT_INTERN_MAX_BYTES + 1u64, 0x5Bu8)
     assert encode_component_intern_req(0x8000_0001u32, over_max.view_of()).len() == 0u64
@@ -2240,9 +1850,6 @@ priv fn v2t_zero_alloc_player_selected_slot(
 }
 
 test "sdk_v2_player_selected_slot_sim_host_clamp_and_zero_alloc" {
-    assert PLAYER_MAX_HOTBAR_SLOT == 8u32
-    assert OP_WR_PLAYER_SELECTED_SLOT == 0x070Fu32
-    assert PLAYER_SELECTED_SLOT_REQ_WIRE_BYTES == 8u64
     let s = sim_new()
     defer sim_close(move s)
 

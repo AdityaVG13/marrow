@@ -1,0 +1,674 @@
+namespace marrow
+
+// Byte layouts of every vtable request and reply. A `.bmod` carries the encoder it was built with and
+// the runtime carries its own decoder, so an old mod keeps working only while these bytes stay put.
+// Each layout is written out by hand, one group per field, with a different value in every field.
+
+priv fn hex_of(raw: [u8]) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len() * 2u64)
+    for byte in raw {
+        b.push_byte(digits[(byte >> 4u8).to_u64()])
+        b.push_byte(digits[(byte & 0xFu8).to_u64()])
+    }
+    utf8_from_slice(b.view_of()) ?? ""
+}
+
+priv fn without_spaces(layout: str) -> str {
+    let raw: [u8] = layout
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
+    for byte in raw {
+        if byte != ' ' { b.push_byte(byte) }
+    }
+    utf8_from_slice(b.view_of()) ?? ""
+}
+
+// `recode` decodes its input and encodes the result again. It answers `false` when either step refuses.
+priv fn check_fixed(
+    layout: str,
+    encode: (mut [u8]) -> bool,
+    recode: ([u8], mut [u8]) -> bool,
+) needs { std.test.Asserts } {
+    let want: str = without_spaces(layout)
+    let size: u64 = want.len() / 2u64
+    let sent: [u8; 64] = [0xA5u8; 64]
+    assert encode(mut sent[0u64..size])
+    assert hex_of(sent[0u64..size]) == want
+    let back: [u8; 64] = [0xA5u8; 64]
+    assert recode(sent[0u64..size], mut back[0u64..size])
+    assert hex_of(back[0u64..size]) == want
+
+    let short: u64 = 0u64
+    while short < size {
+        let room: [u8; 64] = [0u8; 64]
+        std.test.assert_eq("${want} decoded from only ${short} bytes", recode(sent[0u64..short], mut room), false)
+        std.test.assert_eq("${want} encoded into only ${short} bytes", encode(mut room[0u64..short]), false)
+        short += 1u64
+    }
+}
+
+// `length_at` is where the little-endian length or count of the last variable part sits.
+priv fn check_framed(
+    layout: str,
+    encoded: Vec<u8>,
+    length_at: u64,
+    recode: [u8] -> Option<Vec<u8>>,
+) needs { std.test.Asserts } {
+    let want: str = without_spaces(layout)
+    assert hex_of(encoded.view_of()) == want
+    let .Some(back) = recode(encoded.view_of()) else {
+        std.test.fail_msg("${want} was refused")
+        return
+    }
+    assert hex_of(back.view_of()) == want
+
+    let short: u64 = 0u64
+    while short < encoded.len() {
+        std.test.assert_eq("${want} decoded from only ${short} bytes", recode(encoded.view_of()[0u64..short]).is_some(), false)
+        short += 1u64
+    }
+    let hostile: Vec<u8> = copy_slice_to_vec(encoded.view_of())
+    wire.put_u32_le(mut hostile.view_of_mut(), length_at, 0xFFFF_FFFFu32)
+    std.test.assert_eq("${want} with a 4 GiB length", recode(hostile.view_of()).is_some(), false)
+}
+
+test "event, player and capability records keep their byte layout" {
+    check_fixed(
+        "02000000 01aa000000000000 02bb000000000000 03000000 01 00 0000 63000000",
+        { mut out => encode_mod_info(mut out, ModInfo { slot: 2u32, caps_mask: 0xAA01u64, hooks_mask: 0xBB02u64, traps: 3u32, enabled: true, last_us: 99u32, is_builtin: false }) },
+        { src, mut out => decode_mod_info(src) is .Some(v) && encode_mod_info(mut out, v) },
+    )
+    check_fixed(
+        "02000000 01aa000000000000 02bb000000000000 03000000 00 01 0000 63000000",
+        { mut out => encode_mod_info(mut out, ModInfo { slot: 2u32, caps_mask: 0xAA01u64, hooks_mask: 0xBB02u64, traps: 3u32, enabled: false, last_us: 99u32, is_builtin: true }) },
+        { src, mut out => decode_mod_info(src) is .Some(v) && encode_mod_info(mut out, v) },
+    )
+    check_fixed(
+        "1400 04 01 03000000 ffffffff 07000000 40000000 f7ffffff fbffffff 06000000 0c000000 37000000 09000000 0000c03f 33dd22cc11bb00aa 8877665544332211",
+        { mut out => encode_event_context(mut out, EventContext {
+                hook_id: 20u16, face: 4u8, hand: 1u8, flags: 3u32, dim: -1i32, x: 7i32, y: 64i32, z: -9i32, cx: -5i32, cz: 6i32,
+                player_id: 12u32, block_state_id: 55u32, meta_id: 9u32, damage: 1.5f32,
+                block_hash: 0xAA00_BB11_CC22_DD33u64, item_hash: 0x1122_3344_5566_7788u64,
+            }) },
+        { src, mut out => decode_event_context(src) is .Some(v) && encode_event_context(mut out, v) },
+    )
+    check_fixed(
+        "0000000000000c40 0000000000005140 00000000008026c0 00003442 000028c1 0000003f 01000000 0000000000000000",
+        { mut out => encode_camera_pose(mut out, CameraPose { x: 3.5f64, y: 68.0f64, z: -11.25f64, yaw: 45.0f32, pitch: -10.5f32, partial_tick: 0.5f32, dim: 1i32, pad: 0xDEADu64 }) },
+        { src, mut out => decode_camera_pose(src) is .Some(v) && encode_camera_pose(mut out, v) },
+    )
+    check_fixed(
+        "2a00000001000000 2923000002000000 0700fecaefbeadde 00003841 a5000000",
+        { mut out => encode_combat_event_info(mut out, CombatEventInfo { attacker_id: 0x1_0000_002Au64, target_id: 0x2_0000_2329u64, weapon_hash: 0xDEAD_BEEF_CAFE_0007u64, damage_in: 11.5f32, flags: 0xA5u32 }) },
+        { src, mut out => decode_combat_event_info(src) is .Some(v) && encode_combat_event_info(mut out, v) },
+    )
+    check_fixed(
+        "0500000000000000 0900000000000000 0200000000000000 00000041 00004040 0000a040 01 000000",
+        { mut out => encode_damage_event(mut out, DamageEvent {
+                target: ai.EntityId { bits: 5u64 }, attacker: ai.EntityId { bits: 9u64 }, damage_type: 2u64,
+                amount: 8.0f32, mitigated: 3.0f32, final_damage: 5.0f32, cancelled: true,
+            }) },
+        { src, mut out => decode_damage_event(src) is .Some(v) && encode_damage_event(mut out, v) },
+    )
+    check_fixed(
+        "ffffffff 03000000 28000000 f7ffffff 02 000000 37000000 0000000000000c40 0000000000204440 00000000008021c0 00009040",
+        { mut out => encode_block_hit(mut out, BlockHit {
+                dim: -1i32, x: 3i32, y: 40i32, z: -9i32, face: 2u8, block_id: 55u32,
+                hit_pos: Vec3d { x: 3.5f64, y: 40.25f64, z: -8.75f64 }, dist: 4.5f32,
+            }) },
+        { src, mut out => decode_block_hit(src) is .Some(v) && encode_block_hit(mut out, v) },
+    )
+    check_fixed(
+        "8877665544332211 d6ffffffffffffff 0700000000000000",
+        { mut out => encode_stack_handle(mut out, StackHandle { key: resource.key_from_bits(0x1122_3344_5566_7788u64), amount: -42i64, aux_val: 7u64 }) },
+        { src, mut out => decode_stack_handle(src) is .Some(v) && encode_stack_handle(mut out, v) },
+    )
+    check_fixed(
+        "fbffffffffffffff fdffffffffffffff 01",
+        { mut out => encode_transfer_result(mut out, TransferResult { moved: -5i64, remaining: -3i64, simulated: true }) },
+        { src, mut out => decode_transfer_result(src) is .Some(v) && encode_transfer_result(mut out, v) },
+    )
+    check_fixed(
+        "0040000000000000 efbeadde00000000 05000000 2104000000000000",
+        { mut out => encode_vtable_ctx(mut out, VtableCallCtx { vtable_addr: 0x4000u64, host_ctx: 0xDEAD_BEEFu64, mod_slot: 5u32, granted_caps: 0x421u64 }) },
+        { src, mut out => decode_vtable_ctx(src) is .Some(v) && encode_vtable_ctx(mut out, v) },
+    )
+    check_fixed(
+        "03000000 01030000 40000000",
+        { mut out => encode_call_header(mut out, 0x03u32, 0x0301u32, 64u32) },
+        { src, mut out => decode_call_header(src) is .Some(v) && encode_call_header(mut out, v.0, v.1, v.2) },
+    )
+}
+
+test "world, save and data requests keep their byte layout" {
+    check_fixed(
+        "01000000 feffffff 03000000 fcffffff",
+        { mut out => encode_block_pos_req(mut out, 1i32, -2i32, 3i32, -4i32) },
+        { src, mut out => decode_block_pos_req(src) is .Some(v) && encode_block_pos_req(mut out, v.0, v.1, v.2, v.3) },
+    )
+    check_fixed(
+        "ffffffff 0a000000 40000000 ecffffff 63000000",
+        { mut out => encode_set_block_req(mut out, -1i32, 10i32, 64i32, -20i32, 99u32) },
+        { src, mut out => decode_set_block_req(src) is .Some(v) && encode_set_block_req(mut out, v.0, v.1, v.2, v.3, v.4) },
+    )
+    check_fixed(
+        "01000000 feffffff 03000000 fcffffff 05000000 06000000 07000000 08000000",
+        { mut out => encode_fill_box_req(mut out, 1i32, -2i32, 3i32, -4i32, 5i32, 6i32, 7i32, 8u32) },
+        { src, mut out => decode_fill_box_req(src) is .Some(v) && encode_fill_box_req(mut out, v.dim, v.x0, v.y0, v.z0, v.x1, v.y1, v.z1, v.state_id) },
+    )
+    check_fixed(
+        "ffffffff 07000000 f8ffffff",
+        { mut out => encode_chunk_pos_req(mut out, -1i32, 7i32, -8i32) },
+        { src, mut out => decode_chunk_pos_req(src) is .Some(v) && encode_chunk_pos_req(mut out, v.0, v.1, v.2) },
+    )
+    check_fixed(
+        "ffffffff f7ffffff 0c000000 01 000000",
+        { mut out => encode_chunk_force_req(mut out, -1i32, -9i32, 12i32, true) },
+        { src, mut out => decode_chunk_force_req(src) is .Some(v) && encode_chunk_force_req(mut out, v.0, v.1, v.2, v.3) },
+    )
+    check_fixed(
+        "ffffffff 000000000000f8bf 0000000000005040 0000000000000a40 000000000000d03f 000000000000f0bf 000000000000e03f 00008041",
+        { mut out => encode_raycast_req(mut out, -1i32, Vec3d { x: -1.5f64, y: 64.0f64, z: 3.25f64 }, Vec3d { x: 0.25f64, y: -1.0f64, z: 0.5f64 }, 16.0f32) },
+        { src, mut out => decode_raycast_req(src) is .Some(v) && encode_raycast_req(mut out, v.0, v.1, v.2, v.3) },
+    )
+    check_fixed(
+        "ffffffff 01000000 02000000 03000000 04 01 0000 8877665544332211 c0ffffffffffffff",
+        { mut out => encode_storage_transfer_req(mut out, StorageTransferReq {
+                dim: -1i32, x: 1i32, y: 2i32, z: 3i32, face: 4u8, simulate: true,
+                key: resource.key_from_bits(0x1122_3344_5566_7788u64), signed_delta: -64i64,
+            }) },
+        { src, mut out => decode_storage_transfer_req(src) is .Some(v) && encode_storage_transfer_req(mut out, v) },
+    )
+    check_fixed(
+        "07000000 0c00 0000 ffffffff 04000000 41000000 09000000",
+        { mut out => encode_open_screen_req(mut out, 7u32, 12u16, -1i32, 4i32, 65i32, 9i32) },
+        { src, mut out => decode_open_screen_req(src) is .Some(v) && encode_open_screen_req(mut out, v.0, v.1, v.2, v.3, v.4, v.5) },
+    )
+    check_fixed(
+        "ffffffff 0000003f 0000803e",
+        { mut out => encode_weather_req(mut out, -1i32, 0.5f32, 0.25f32) },
+        { src, mut out => decode_weather_req(src) is .Some(v) && encode_weather_req(mut out, v.0, v.1, v.2) },
+    )
+    check_fixed(
+        "ffffffff c05d000000000000",
+        { mut out => encode_set_time_req(mut out, -1i32, 24000i64) },
+        { src, mut out => decode_set_time_req(src) is .Some(v) && encode_set_time_req(mut out, v.0, v.1) },
+    )
+    check_fixed(
+        "03 000000 cdab000000000000",
+        { mut out => encode_def_lookup_req(mut out, 3u8, 0xABCDu64) },
+        { src, mut out => decode_def_lookup_req(src) is .Some(v) && encode_def_lookup_req(mut out, v.0, v.1) },
+    )
+    check_fixed(
+        "0b 000000 00100000",
+        { mut out => encode_read_clot_section_req(mut out, 11u8, 4096u32) },
+        { src, mut out => decode_read_clot_section_req(src) is .Some(v) && encode_read_clot_section_req(mut out, v.0, v.1) },
+    )
+    check_fixed(
+        "2a00000000000000 0100fecaefbeadde a8fdffff 02 01 00 00",
+        { mut out => encode_player_effect_req(mut out, PlayerEffectReq {
+                player_entity_id: 42u64, effect_hash: 0xDEAD_BEEF_CAFE_0001u64, duration_ticks: -600i32,
+                amplifier: 2u8, ambient: true, show_particles: false, pad0: 0u8,
+            }) },
+        { src, mut out => decode_player_effect_req(src) is .Some(v) && encode_player_effect_req(mut out, v) },
+    )
+}
+
+test "port bus requests and views keep their byte layout" {
+    check_fixed(
+        "ffffffff 0a000000 ecffffff 1e000000 02 03 0000",
+        { mut out => encode_port_endpoint_key(mut out, port_endpoint_key(-1i32, 10i32, -20i32, 30i32, mesh.FACE_NORTH, PORT_DOMAIN_CHEMICAL)) },
+        { src, mut out => decode_port_endpoint_key(src) is .Some(v) && encode_port_endpoint_key(mut out, v) },
+    )
+    check_fixed(
+        "efcdab8967452301 2a00000000000000 6400000000000000 e703000000000000 0c000000 03000000 0500 ff 02 02 01 0000",
+        { mut out => encode_port_view(mut out, PortView {
+                resource_hash: 0x0123_4567_89AB_CDEFu64, amount: 42i64, capacity: 100i64, generation: 999u64, meta_id: 12u32,
+                flags: PORT_FLAG_FILTERED | PORT_FLAG_LOCKED, owner_mod_slot: 5u16, face: mesh.FACE_NONE,
+                domain: PORT_DOMAIN_ENERGY, access: PORT_ACCESS_EXTRACT, present: true, pad0: 0u16,
+            }) },
+        { src, mut out => decode_port_view(src) is .Some(v) && encode_port_view(mut out, v) },
+    )
+    check_fixed(
+        "ffffffff 0a000000 ecffffff 1e000000 02 03 0000 01 000000 50c3000000000000",
+        { mut out => encode_port_register_req(mut out, PortRegisterReq { key: port_endpoint_key(-1i32, 10i32, -20i32, 30i32, mesh.FACE_NORTH, PORT_DOMAIN_CHEMICAL), access: PORT_ACCESS_INSERT, pad0: 0u8, pad1: 0u16, capacity: 50_000i64 }) },
+        { src, mut out => decode_port_register_req(src) is .Some(v) && encode_port_register_req(mut out, v) },
+    )
+    check_fixed(
+        "ffffffff 0a000000 ecffffff 1e000000 02 03 0000 13000000 0100fecaefbeadde d6ffffffffffffff 01",
+        { mut out => encode_port_io_req(mut out, PortIoReq {
+                key: port_endpoint_key(-1i32, 10i32, -20i32, 30i32, mesh.FACE_NORTH, PORT_DOMAIN_CHEMICAL),
+                meta_id: 19u32, resource_hash: 0xDEAD_BEEF_CAFE_0001u64, amount: -42i64, simulate: true, pad0: 0u8, pad1: 0u16, pad2: 0u32,
+            }) },
+        { src, mut out => decode_port_io_req(src) is .Some(v) && encode_port_io_req(mut out, v) },
+    )
+    check_fixed(
+        "ffffffff 01000000 02000000 03000000 01000000 04000000 05000000 06000000 13000000 05 04 03 00 0100fecaefbeadde 2a00000000000000",
+        { mut out => encode_port_transfer_req(mut out, PortTransferReq {
+                src_dim: -1i32, sx: 1i32, sy: 2i32, sz: 3i32, dst_dim: 1i32, dx: 4i32, dy: 5i32, dz: 6i32, meta_id: 19u32,
+                sface: mesh.FACE_EAST, dface: mesh.FACE_WEST, domain: PORT_DOMAIN_CHEMICAL, pad0: 0u8,
+                resource_hash: 0xDEAD_BEEF_CAFE_0001u64, max_amount: 42i64,
+            }) },
+        { src, mut out => decode_port_transfer_req(src) is .Some(v) && encode_port_transfer_req(mut out, v) },
+    )
+    check_fixed(
+        "ffffffff 0a000000 ecffffff 1e000000 02 03 0000 13000000 0100fecaefbeadde 2a00000000000000",
+        { mut out => encode_port_sync_state_req(mut out, PortSyncStateReq {
+                key: port_endpoint_key(-1i32, 10i32, -20i32, 30i32, mesh.FACE_NORTH, PORT_DOMAIN_CHEMICAL),
+                meta_id: 19u32, resource_hash: 0xDEAD_BEEF_CAFE_0001u64, amount: 42i64,
+            }) },
+        { src, mut out => decode_port_sync_state_req(src) is .Some(v) && encode_port_sync_state_req(mut out, v) },
+    )
+}
+
+test "ui and gpu requests keep their byte layout" {
+    check_fixed(
+        "0000c03f 000010c0 00004040 00009040",
+        { mut out => encode_rect(mut out, rect(1.5f32, -2.25f32, 3.0f32, 4.5f32)) },
+        { src, mut out => decode_rect(src) is .Some(v) && encode_rect(mut out, v) },
+    )
+    check_fixed(
+        "000000000000f8bf 0000000000005040 0000000000000a40",
+        { mut out => encode_vec3d(mut out, Vec3d { x: -1.5f64, y: 64.0f64, z: 3.25f64 }) },
+        { src, mut out => decode_vec3d(src) is .Some(v) && encode_vec3d(mut out, v) },
+    )
+    check_fixed(
+        "2b 000000 c2010000",
+        { mut out => encode_interaction(mut out, Interaction { hovered: true, held: true, clicked: false, right_clicked: true, double_clicked: false, focused: true, hover_ms: 450u32 }) },
+        { src, mut out => decode_interaction(src) is .Some(v) && encode_interaction(mut out, v) },
+    )
+    check_fixed(
+        "02 00000000000000 4d00000000000000 5800000000000000 00f2052a01000000",
+        { mut out => encode_drag_payload(mut out, DragPayload { kind: DRAG_KIND_FLUID, key: 77u64, meta_hash: 88u64, amount: 5_000_000_000i64 }) },
+        { src, mut out => decode_drag_payload(src) is .Some(v) && encode_drag_payload(mut out, v) },
+    )
+    check_fixed(
+        "4d00000000000000 0000c03f 000010c0 00004040 00009040 0000a040 0000d040 0000e0c0 00000441 44332211",
+        { mut out => encode_ui_sprite_req(mut out, 77u64, rect(1.5f32, -2.25f32, 3.0f32, 4.5f32), rect(5.0f32, 6.5f32, -7.0f32, 8.25f32), 0x1122_3344u32) },
+        { src, mut out => decode_ui_sprite_req(src) is .Some(v) && encode_ui_sprite_req(mut out, v.0, v.1, v.2, v.3) },
+    )
+    check_fixed(
+        "03000000 0000c03f 000010c0 00004040 00009040 00000040 01 000000 ddccbbaa",
+        { mut out => encode_ui_nine_slice_req(mut out, 3u32, rect(1.5f32, -2.25f32, 3.0f32, 4.5f32), 2.0f32, true, 0xAABB_CCDDu32) },
+        { src, mut out => decode_ui_nine_slice_req(src) is .Some(v) && encode_ui_nine_slice_req(mut out, v.0, v.1, v.2, v.3, v.4) },
+    )
+    check_fixed(
+        "04000000 0000c03f 000010c0 00004040 00009040 00002041 00000040 01 000000 ddccbbaa",
+        { mut out => encode_ui_tiled_req(mut out, 4u32, rect(1.5f32, -2.25f32, 3.0f32, 4.5f32), 10.0f32, true, 2.0f32, 0xAABB_CCDDu32) },
+        { src, mut out => decode_ui_tiled_req(src) is .Some(v) && encode_ui_tiled_req(mut out, v.0, v.1, v.2, v.3, v.4, v.5) },
+    )
+    check_fixed(
+        "03 02 04 09 44332211 88776655 0a00 1400 1e00 2800 01 02 03 04",
+        { mut out => encode_surface_style(mut out, SurfaceStyle {
+                mode: 3u8, rgba0: 0x1122_3344u32, rgba1: 0x5566_7788u32, radius_px: 2u8, border_half_px: 4u8,
+                uv: (10u16, 20u16, 30u16, 40u16), aux: (1u8, 2u8, 3u8, 4u8), flags: 9u8,
+            }) },
+        { src, mut out => decode_surface_style(src) is .Some(v) && encode_surface_style(mut out, v) },
+    )
+    check_fixed(
+        "01 000000 000000000000f03f 0000000000000040 0000000000000840 0000b442 000034c2",
+        { mut out => encode_set_camera_req(mut out, true, 1.0f64, 2.0f64, 3.0f64, 90.0f32, -45.0f32) },
+        { src, mut out => decode_set_camera_req(src) is .Some(v) && encode_set_camera_req(mut out, v.0, v.1.x, v.1.y, v.1.z, v.2, v.3) },
+    )
+    check_fixed(
+        "07000000 09000000",
+        { mut out => encode_mesh_set_tex_req(mut out, 7u32, 9u32) },
+        { src, mut out => decode_mesh_set_tex_req(src) is .Some(v) && encode_mesh_set_tex_req(mut out, v.0, v.1) },
+    )
+    check_fixed(
+        "03 000000",
+        { mut out => encode_terrain_host_pass_req(mut out, 3u8) },
+        { src, mut out => decode_terrain_host_pass_req(src) is .Some(v) && encode_terrain_host_pass_req(mut out, v) },
+    )
+}
+
+test "text, message and item requests keep their byte layout and refuse hostile lengths" {
+    let gold: ItemView = ItemView {
+        id: "minecraft:gold", nbt_hash: 99u64, count: 64u32, max_damage: 32u32, damage: 3u32, cooldown01: 0.5f32,
+        glint: true, is_fluid: false, key: 0x1122_3344_5566_7788u64, count_i64: 9_000_000_000i64,
+    }
+    check_framed(
+        "02 04000000 626f6f6d",
+        encode_log_req(LogLevel.Error, "boom"),
+        1u64,
+        { src => if decode_log_req(src) is .Some(v) { .Some(encode_log_req(v.0, v.1)) } else { .None } },
+    )
+    check_framed(
+        "e703000000000000 03000000 78797a",
+        encode_channel_payload_req(999u64, "xyz"),
+        8u64,
+        { src => if decode_channel_payload_req(src) is .Some(v) { .Some(encode_channel_payload_req(v.0, v.1.view_of())) } else { .None } },
+    )
+    check_framed(
+        "02000000 6b31 03000000 76616c",
+        encode_str_pair_req("k1", "val"),
+        6u64,
+        { src => if decode_str_pair_req(src) is .Some(v) { .Some(encode_str_pair_req(v.0, v.1)) } else { .None } },
+    )
+    check_framed(
+        "16 02000000 6869",
+        encode_input_result(InputResult { value: "hi", changed: false, submitted: true, focused: true, hovered: false, right_clicked: true, double_clicked: false }),
+        1u64,
+        { src => if decode_input_result(src) is .Some(v) { .Some(encode_input_result(v)) } else { .None } },
+    )
+    check_framed(
+        "01 04000000 0a000000 02000000 6162",
+        encode_net_recv_resp(.Some((4u32, 10u32)), "ab"),
+        9u64,
+        { src => if decode_net_recv_resp(src) is .Some(.Some(v)) { .Some(encode_net_recv_resp(.Some((v.0, v.1)), v.2.view_of())) } else { .None } },
+    )
+    check_framed(
+        "04000000 6d6f6473 0000c03f 000010c0 00004040 00009040 0000c843 00008042 00009041",
+        encode_ui_scroll_offset_req("mods", rect(1.5f32, -2.25f32, 3.0f32, 4.5f32), 400.0f32, 64.0f32, 18.0f32),
+        0u64,
+        { src => if decode_ui_scroll_offset_req(src) is .Some(v) { .Some(encode_ui_scroll_offset_req(v.0, v.1, v.2, v.3, v.4)) } else { .None } },
+    )
+    check_framed(
+        "04000000 6d6f6473 00009142",
+        encode_ui_set_scroll_offset_req("mods", 72.5f32),
+        0u64,
+        { src => if decode_ui_set_scroll_offset_req(src) is .Some(v) { .Some(encode_ui_set_scroll_offset_req(v.0, v.1)) } else { .None } },
+    )
+    check_framed(
+        "0e000000 6d696e6563726166743a676f6c64 6300000000000000 40000000 20000000 03000000 0000003f 01 00 8877665544332211 001a711802000000",
+        encode_item_view(gold),
+        0u64,
+        { src => if decode_item_view(src) is .Some(v) { .Some(encode_item_view(v)) } else { .None } },
+    )
+    check_framed(
+        "42000080 04000000 4d435031",
+        encode_component_intern_req(0x8000_0042u32, [0x4Du8, 0x43u8, 0x50u8, 0x31u8]),
+        4u64,
+        { src => if decode_component_intern_hdr(src) is .Some(v) { .Some(encode_component_intern_req(v.0, src[8u64..(8u64 + v.1)])) } else { .None } },
+    )
+}
+
+test "gpu batches keep their byte layout and refuse hostile lengths" {
+    let instance: MeshInstance = MeshInstance {
+        rel_pos_sx: [1.0f32, 2.0f32, 3.0f32, 1.5f32], quat: [0.1f32, 0.2f32, 0.3f32, 0.9f32], scale_yz: [2.0f32, 3.0f32],
+        uv_rect: [0u16, 1u16, 65535u16, 65534u16], rgba_le: 0xAABB_CCDDu32, light_mat: [15u8, 12u8, 3u8, 7u8], meta: [4u16, 5u16, 6u16, 8u16],
+    }
+    let segment: BeamSegment = BeamSegment {
+        rel_start: [0.0f32, 1.0f32, 2.0f32], width: 0.25f32, rel_end: [3.0f32, 4.0f32, 5.0f32], glow_or_dash: 1.5f32,
+        rgba_start: 0xFF00_00FFu32, rgba_end: 0x00FF_00FFu32, uv_flags: [1u16, 2u16, 3u16, 4u16],
+    }
+    check_framed(
+        "07000000 01000000 0000803f 00000040 00004040 0000c03f cdcccc3d cdcc4c3e 9a99993e 6666663f 00000040 00004040 0000 0100 ffff feff ddccbbaa 0f 0c 03 07 0400 0500 0600 0800",
+        encode_mesh_draw_req(7u32, [instance]),
+        4u64,
+        { src => if decode_mesh_draw_req(src) is .Some(v) { .Some(encode_mesh_draw_req(v.0, v.1.view_of())) } else { .None } },
+    )
+    check_framed(
+        "01 000000 01000000 00000000 0000803f 00000040 0000803e 00004040 00008040 0000a040 0000c03f ff0000ff ff00ff00 0100 0200 0300 0400",
+        encode_beam_batch_req([segment], true),
+        4u64,
+        { src => if decode_beam_batch_req(src) is .Some(v) { .Some(encode_beam_batch_req(v.0.view_of(), v.1)) } else { .None } },
+    )
+    check_framed(
+        "1be1000000000000 07000000 04000000 02000000 1122334405000000 06000000",
+        encode_mesh_upload_v32_req(0xE11Bu64, [0x11u8, 0x22u8, 0x33u8, 0x44u8], [5u32, 6u32], 7u32),
+        12u64,
+        { src => if decode_mesh_upload_v32_req(src) is .Some(v) { .Some(encode_mesh_upload_v32_req(v.0, v.1.view_of(), v.2.view_of(), v.3)) } else { .None } },
+    )
+    check_framed(
+        "01000000 01000000 02000000 04000000 aabbccdd",
+        encode_tex_upload_rgba8_req(1u32, 1u32, [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8], 2u32),
+        12u64,
+        { src => if decode_tex_upload_rgba8_req(src) is .Some(v) { .Some(encode_tex_upload_rgba8_req(v.0, v.1, v.2.view_of(), v.3)) } else { .None } },
+    )
+    check_framed(
+        "02 000000 03000000 010203",
+        encode_terrain_region_submit_req(2u8, [1u8, 2u8, 3u8]),
+        4u64,
+        { src => if decode_terrain_region_submit_req(src) is .Some(v) { .Some(encode_terrain_region_submit_req(v.0, v.1.view_of())) } else { .None } },
+    )
+}
+
+priv fn check_opcodes(svc_id: u32, ops: [u32]) needs { std.test.Asserts } {
+    std.test.assert_eq("operations in service ${svc_id}", op_count_for_service(svc_id), ops.len().to_u32())
+    let i: u64 = 0u64
+    while i < ops.len() {
+        std.test.assert_eq("operation ${i + 1u64} of service ${svc_id}", ops[i], svc_id * 256u32 + i.to_u32() + 1u32)
+        assert op_is_valid(svc_id, ops[i])
+        i += 1u64
+    }
+    assert !op_is_valid(svc_id, svc_id * 256u32)
+    assert !op_is_valid(svc_id, svc_id * 256u32 + ops.len().to_u32() + 1u32)
+    assert !op_is_valid((svc_id + 1u32) % abi_vtable.SVC_COUNT, ops[0u64])
+}
+
+// Append only: a published `.bmod` calls these numbers.
+test "every operation keeps its number" {
+    check_opcodes(abi_vtable.SVC_CORE, [
+        OP_CORE_TICK, OP_CORE_DT, OP_CORE_WALL_TIME_NS, OP_CORE_MC_CODE, OP_CORE_HOST_CAPS_MASK, OP_CORE_LOG,
+        OP_CORE_MOD_META, OP_CORE_RNG_SEED, OP_CORE_CFG_GET_STR, OP_CORE_STATE_HANDLE_GET, OP_CORE_STATE_HANDLE_SET,
+        OP_CORE_EVENT_CONTEXT, OP_CORE_GUI_SCREEN_OPEN, OP_CORE_GUI_SCREEN_ID, OP_CORE_CAMERA_POSE,
+        OP_CORE_COMMAND_TEXT, OP_CORE_CANCEL_EVENT, OP_CORE_COMBAT_INFO, OP_CORE_SET_CLIPBOARD, OP_CORE_SEND_CHAT,
+        OP_CORE_SUPPRESS_VANILLA_DROPS,
+    ])
+    check_opcodes(abi_vtable.SVC_INPUT, [
+        OP_INPUT_KEY_DOWN, OP_INPUT_MOUSE_POS, OP_INPUT_MOUSE_BUTTONS, OP_INPUT_SCROLL_DELTA, OP_INPUT_TYPED_CHARS,
+        OP_INPUT_MODS_MASK, OP_INPUT_KEY_JUST_PRESSED, OP_INPUT_KEY_JUST_RELEASED,
+    ])
+    check_opcodes(abi_vtable.SVC_ASSETS, [
+        OP_ASSETS_READ_ASSET, OP_ASSETS_LOCALIZE, OP_ASSETS_ASSET_EXISTS,
+    ])
+    check_opcodes(abi_vtable.SVC_NET, [
+        OP_NET_SEND_SERVER, OP_NET_SEND_PLAYER, OP_NET_SEND_TRACKING, OP_NET_RECV,
+    ])
+    check_opcodes(abi_vtable.SVC_ADMIN, [
+        OP_ADMIN_EXEC_CMD, OP_ADMIN_SET_WEATHER, OP_ADMIN_SET_TIME, OP_ADMIN_BROADCAST,
+    ])
+    check_opcodes(abi_vtable.SVC_UI, [
+        OP_UI_VIEWPORT, OP_UI_TOKENS, OP_UI_MEASURE_TEXT, OP_UI_LINE_HEIGHT, OP_UI_SURFACE, OP_UI_GLYPH_RUN, OP_UI_ITEM,
+        OP_UI_REGION, OP_UI_SPRITE, OP_UI_NINE_SLICE, OP_UI_TILED_SPRITE, OP_UI_TEXT_EDIT, OP_UI_SENSE, OP_UI_SENSE_EX,
+        OP_UI_HIT_TEST, OP_UI_SLOT, OP_UI_SLOT_EX, OP_UI_HOVERED_INGREDIENT, OP_UI_EXCLUSIONS, OP_UI_DRAG_PAYLOAD,
+        OP_UI_SET_DRAG_PAYLOAD, OP_UI_DRAG_SLOTS, OP_UI_DRAG_AXIS, OP_UI_PUSH_CLIP, OP_UI_POP_CLIP, OP_UI_PUSH_LAYER,
+        OP_UI_POP_LAYER, OP_UI_BEGIN_TOOLTIP, OP_UI_TOOLTIP, OP_UI_SCROLL_OFFSET, OP_UI_SET_SCROLL_OFFSET,
+        OP_UI_CAPTURE_MOUSE, OP_UI_SET_FOCUS,
+    ])
+    check_opcodes(abi_vtable.SVC_GPU, [
+        OP_GPU_MESH_REGISTER, OP_GPU_MESH_DRAW_INSTANCED, OP_GPU_BONES_UPLOAD, OP_GPU_PARTICLES_DRAW, OP_GPU_SET_CAMERA,
+        OP_GPU_SET_FOV, OP_GPU_TEX_DESTROY, OP_GPU_LINE_DRAW, OP_GPU_BEAM_DRAW, OP_GPU_MESH_UPLOAD_V32,
+        OP_GPU_MESH_UNREGISTER, OP_GPU_TERRAIN_REGION_SUBMIT, OP_GPU_TERRAIN_HOST_PASS, OP_GPU_TEX_DELETE,
+        OP_GPU_TEX_UPLOAD_RGBA8, OP_GPU_MESH_BIND_TEX,
+    ])
+    check_opcodes(abi_vtable.SVC_WORLD_READ, [
+        OP_WR_GET_BLOCK, OP_WR_IS_LOADED, OP_WR_RAYCAST, OP_WR_LIGHT_AT, OP_WR_SEES_SKY, OP_WR_BIOME_AT,
+        OP_WR_REDSTONE_GET, OP_WR_ENTITY_QUERY_BOX, OP_WR_PLAYER_LIST, OP_WR_PLAYER_SLOT_GET, OP_WR_PORT_SLOT_GET,
+        OP_WR_PLAYER_POS, OP_WR_PLAYER_DIM, OP_WR_PORT_QUERY_NEIGHBOR, OP_WR_PLAYER_SELECTED_SLOT,
+    ])
+    check_opcodes(abi_vtable.SVC_WORLD_WRITE, [
+        OP_WW_SET_BLOCK, OP_WW_FILL_BOX, OP_WW_SPAWN_ENTITY, OP_WW_APPLY_DAMAGE, OP_WW_PLAY_SOUND,
+        OP_WW_SET_PLAYER_SLOT, OP_WW_SET_CARRIED, OP_WW_DROP_ITEM, OP_WW_STORAGE_TRANSFER, OP_WW_MARK_SECTION_DIRTY,
+        OP_WW_OPEN_SCREEN, OP_WW_PORT_REGISTER, OP_WW_PORT_UNREGISTER, OP_WW_PORT_INSERT, OP_WW_PORT_EXTRACT,
+        OP_WW_PORT_TRANSFER, OP_WW_PLAYER_EFFECT, OP_WW_PORT_SYNC_STATE, OP_WW_CLOSE_SCREEN, OP_WW_CHUNK_FORCE,
+        OP_WW_COMPONENT_INTERN, OP_WW_SET_DAMAGE_OUT,
+    ])
+    check_opcodes(abi_vtable.SVC_SAVE, [
+        OP_SAVE_SAVE_BLOB, OP_SAVE_LOAD_BLOB, OP_SAVE_MARK_DIRTY, OP_SAVE_CFG_GET, OP_SAVE_CFG_SET,
+    ])
+    check_opcodes(abi_vtable.SVC_DATA, [
+        OP_DATA_TAG_HAS, OP_DATA_RECIPE_COUNT, OP_DATA_FIND_DEF_ID, OP_DATA_CANONICAL_HASH, OP_DATA_READ_CLOT_SECTION,
+    ])
+    assert !op_is_valid(abi_vtable.SVC_COUNT, abi_vtable.SVC_COUNT * 256u32 + 1u32)
+}
+
+test "slot actions, widget roles and layers keep their wire tags" {
+    let actions: [(SlotAction, str); 11] = [
+        (SlotAction.None, "00000000"),
+        (SlotAction.PickupAll, "01000000"),
+        (SlotAction.PickupHalf, "02000000"),
+        (SlotAction.PlaceAll, "03000000"),
+        (SlotAction.PlaceOne, "04000000"),
+        (SlotAction.QuickMove, "05000000"),
+        (SlotAction.HotbarSwap { bar_slot: 8u8 }, "06080000"),
+        (SlotAction.Drop { full_stack: true }, "07010000"),
+        (SlotAction.Clone, "08000000"),
+        (SlotAction.PickupAllMatching, "09000000"),
+        (SlotAction.QuickCraft { drag_mode: 2u8, slot_count: 5u8 }, "0a020500"),
+    ]
+    for (action, layout) in actions {
+        check_fixed(
+            layout,
+            { mut out => encode_slot_action(mut out, action) },
+            { src, mut out => decode_slot_action(src) is .Some(v) && encode_slot_action(mut out, v) },
+        )
+    }
+    assert decode_slot_action([11u8, 0u8, 0u8, 0u8]).is_none()
+
+    let roles: [UiRole; 12] = [
+        UiRole.Panel, UiRole.Tab, UiRole.Button, UiRole.Slider, UiRole.Toggle, UiRole.Text,
+        UiRole.Input, UiRole.Plot, UiRole.Slot, UiRole.Popover, UiRole.Tooltip, UiRole.Region,
+    ]
+    let tag: u8 = 0u8
+    for role in roles {
+        assert ui_role_to_u8(role) == tag
+        assert ui_role_from_u8(tag) == .Some(role)
+        tag += 1u8
+    }
+    assert ui_role_from_u8(tag).is_none()
+
+    let layers: [UiLayer; 5] = [UiLayer.Bg, UiLayer.Base, UiLayer.Popover, UiLayer.Drag, UiLayer.Tooltip]
+    tag = 0u8
+    for layer in layers {
+        assert ui_layer_to_u8(layer) == tag
+        assert ui_layer_from_u8(tag) == .Some(layer)
+        tag += 1u8
+    }
+    assert ui_layer_from_u8(tag).is_none()
+}
+
+test "each interaction flag has its own bit" {
+    let bit: u64 = 0u64
+    while bit < 6u64 {
+        let flags: u8 = 1u8 << bit.to_u8()
+        let .Some(seen) = decode_interaction([flags, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]) else { assert false; return }
+        let got: [bool; 6] = [seen.hovered, seen.held, seen.clicked, seen.right_clicked, seen.double_clicked, seen.focused]
+        let .Some(edit) = decode_input_result([flags, 0u8, 0u8, 0u8, 0u8]) else { assert false; return }
+        let got_edit: [bool; 6] = [edit.changed, edit.submitted, edit.focused, edit.hovered, edit.right_clicked, edit.double_clicked]
+        let i: u64 = 0u64
+        while i < 6u64 {
+            std.test.assert_eq("interaction bit ${bit}, flag ${i}", got[i], i == bit)
+            std.test.assert_eq("text edit bit ${bit}, flag ${i}", got_edit[i], i == bit)
+            i += 1u64
+        }
+        let back: [u8; 8] = [0u8; 8]
+        assert encode_interaction(mut back, seen) && back[0u64] == flags
+        assert encode_input_result(edit).view_of()[0u64] == flags
+        bit += 1u64
+    }
+}
+
+test "theme tokens keep their byte layout" {
+    let sent: [u8; 133] = [0u8; 133]
+    let i: u64 = 0u64
+    while i < 132u64 {
+        sent[i] = (i + 1u64).to_u8()
+        i += 1u64
+    }
+    sent[132u64] = 1u8
+    let .Some(t) = decode_theme_tokens(sent) else { assert false; return }
+    let colors: [u32; 31] = [
+        t.surface_bg, t.surface_1, t.surface_2, t.surface_3, t.bevel_light, t.bevel_dark, t.border_outer,
+        t.border_inner, t.border_focus, t.text_primary, t.text_secondary, t.text_muted, t.text_disabled,
+        t.text_shadow, t.accent, t.accent_hover, t.accent_text, t.success, t.warning, t.danger, t.slot_bg,
+        t.slot_hover, t.slot_bevel_dark, t.slot_bevel_light, t.tooltip_bg, t.tooltip_border_top,
+        t.tooltip_border_bottom, t.gauge_energy, t.gauge_heat, t.gauge_water, t.gauge_steam,
+    ]
+    i = 0u64
+    while i < 31u64 {
+        std.test.assert_eq("color ${i}", colors[i], wire.get_u32_le(sent, i * 4u64))
+        i += 1u64
+    }
+    let sizes: [u8; 8] = [
+        t.radius_sm, t.radius_md, t.radius_lg, t.slot_px, t.pad_sm, t.pad_md, t.pad_lg, t.row_h,
+    ]
+    i = 0u64
+    while i < 8u64 {
+        std.test.assert_eq("size ${i}", sizes[i], sent[124u64 + i])
+        i += 1u64
+    }
+    assert t.use_bevels
+    let back: [u8; 133] = [0u8; 133]
+    assert encode_theme_tokens(mut back, t)
+    assert hex_of(back) == hex_of(sent)
+    assert decode_theme_tokens(sent[0u64..132u64]).is_none()
+    assert !encode_theme_tokens(mut back[0u64..132u64], t)
+}
+
+test "unknown tags are refused even when the rest of the message is well formed" {
+    let log: Vec<u8> = encode_log_req(LogLevel.Info, "ok")
+    log[0u64] = 3u8
+    assert decode_log_req(log.view_of()).is_none()
+
+    let packet: Vec<u8> = encode_net_recv_resp(.Some((4u32, 2u32)), "ab")
+    packet[0u64] = 2u8
+    assert decode_net_recv_resp(packet.view_of()).is_none()
+    assert decode_net_recv_resp(encode_net_recv_resp(.None, "").view_of()) is .Some(.None)
+
+    let text: Vec<u8> = encode_opt_str_resp(.Some("ok"))
+    assert decode_opt_str_resp(text.view_of()) == .Some(.Some("ok"))
+    text[0u64] = 2u8
+    assert decode_opt_str_resp(text.view_of()).is_none()
+    assert decode_opt_str_resp(encode_opt_str_resp(.None).view_of()) is .Some(.None)
+
+    let stack: Vec<u8> = encode_opt_item_view_resp(.Some(item_view_empty()))
+    assert decode_opt_item_view_resp(stack.view_of()) is .Some(.Some(_))
+    stack[0u64] = 2u8
+    assert decode_opt_item_view_resp(stack.view_of()).is_none()
+    assert decode_opt_item_view_resp(encode_opt_item_view_resp(.None).view_of()) is .Some(.None)
+}
+
+test "text that is not UTF-8 is refused" {
+    let cut_snowman: Vec<u8> = encode_str_pair_req("k", "\u{2603}")
+    cut_snowman[11u64] = 'x'
+    assert decode_str_pair_req(cut_snowman.view_of()).is_none()
+}
+
+test "bulk uploads refuse trailing bytes" {
+    let mesh_req: Vec<u8> = encode_mesh_upload_v32_req(1u64, [0u8; 32], [0u32, 1u32, 2u32], 0u32)
+    mesh_req.push(0u8)
+    assert decode_mesh_upload_v32_req(mesh_req.view_of()).is_none()
+    let tex_req: Vec<u8> = encode_tex_upload_rgba8_req(1u32, 1u32, [0u8; 4], 0u32)
+    tex_req.push(0u8)
+    assert decode_tex_upload_rgba8_req(tex_req.view_of()).is_none()
+    let region_req: Vec<u8> = encode_terrain_region_submit_req(0u8, [0u8; 4])
+    region_req.push(0u8)
+    assert decode_terrain_region_submit_req(region_req.view_of()).is_none()
+    let intern_req: Vec<u8> = encode_component_intern_req(COMPONENT_BLOOD_META_ID_MIN, [0u8; 4])
+    intern_req.push(0u8)
+    assert decode_component_intern_hdr(intern_req.view_of()).is_none()
+}
+
+test "upload limits are inclusive" {
+    assert mesh_upload_v32_dims_ok(1u64, MESH_UPLOAD_MAX_VERT_BYTES, MESH_UPLOAD_MAX_INDICES)
+    assert !mesh_upload_v32_dims_ok(1u64, MESH_UPLOAD_MAX_VERT_BYTES + 32u64, 3u64)
+    assert !mesh_upload_v32_dims_ok(1u64, 32u64, MESH_UPLOAD_MAX_INDICES + 1u64)
+    assert !mesh_upload_v32_dims_ok(0u64, 32u64, 3u64)
+    assert !mesh_upload_v32_dims_ok(1u64, 0u64, 3u64)
+    assert !mesh_upload_v32_dims_ok(1u64, 33u64, 3u64)
+    assert !mesh_upload_v32_dims_ok(1u64, 32u64, 0u64)
+
+    let edge_bytes: u64 = GPU_TEX_MAX_DIM.to_u64() * 4u64
+    assert tex_upload_rgba8_dims_ok(GPU_TEX_MAX_DIM, 1u32, edge_bytes)
+    assert tex_upload_rgba8_dims_ok(1u32, GPU_TEX_MAX_DIM, edge_bytes)
+    assert !tex_upload_rgba8_dims_ok(GPU_TEX_MAX_DIM + 1u32, 1u32, edge_bytes + 4u64)
+    assert !tex_upload_rgba8_dims_ok(1u32, GPU_TEX_MAX_DIM + 1u32, edge_bytes + 4u64)
+    assert !tex_upload_rgba8_dims_ok(0u32, 1u32, 0u64)
+    assert !tex_upload_rgba8_dims_ok(1u32, 0u32, 0u64)
+    assert !tex_upload_rgba8_dims_ok(2u32, 2u32, 15u64)
+    assert !tex_upload_rgba8_dims_ok(2u32, 2u32, 17u64)
+
+    assert terrain_region_submit_ok(GPU_TERRAIN_MAX_PASS_ID, GPU_TERRAIN_REGION_MAX_BYTES)
+    assert !terrain_region_submit_ok(GPU_TERRAIN_MAX_PASS_ID + 1u8, 1u64)
+    assert !terrain_region_submit_ok(0u8, 0u64)
+    assert !terrain_region_submit_ok(0u8, GPU_TERRAIN_REGION_MAX_BYTES + 1u64)
+
+    assert component_intern_args_valid(COMPONENT_BLOOD_META_ID_MIN, 1u64)
+    assert component_intern_args_valid(COMPONENT_BLOOD_META_ID_MAX, CMD_COMPONENT_INTERN_MAX_BYTES)
+    assert !component_intern_args_valid(COMPONENT_BLOOD_META_ID_MIN - 1u32, 1u64)
+    assert !component_intern_args_valid(COMPONENT_BLOOD_META_ID_MAX + 1u32, 1u64)
+    assert !component_intern_args_valid(COMPONENT_BLOOD_META_ID_MIN, 0u64)
+    assert !component_intern_args_valid(COMPONENT_BLOOD_META_ID_MIN, CMD_COMPONENT_INTERN_MAX_BYTES + 1u64)
+}

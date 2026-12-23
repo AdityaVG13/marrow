@@ -1,5 +1,6 @@
 package com.marrow.hostcore;
 
+import com.marrow.hostcore.SyntheticMvmap.MvEntry;
 import com.marrow.hostcore.ComponentInternBridge.ComponentEntry;
 import com.marrow.hostcore.ComponentInternBridge.EnchantmentEntry;
 import com.marrow.hostcore.JavaNbtMutf8.ByteArrayTag;
@@ -19,7 +20,6 @@ import com.marrow.hostcore.JavaNbtMutf8.ShortTag;
 import com.marrow.hostcore.JavaNbtMutf8.StringTag;
 import com.marrow.hostcore.JavaNbtMutf8.Tag;
 import com.marrow.hostcore.McComponentSerializers.ComponentTypeResolver;
-import com.marrow.hostcore.McComponentSerializers.EnergyValue;
 import com.marrow.hostcore.McComponentSerializers.HostStackFactory;
 import com.marrow.hostcore.McComponentSerializers.Legacy1710Serializer;
 import com.marrow.hostcore.McComponentSerializers.LegacyStack;
@@ -44,7 +44,6 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -71,6 +70,8 @@ public final class McComponentSerializersTest {
     }
 
     public static void main(String[] args) throws Exception {
+        HostSuite.expectHostErrors();
+        testEveryNbtTagTypeMatchesTheWireFormat();
         testJavaNbtAll13TagTypesAndStreams();
         testJavaNbtMutf8EncodingAndStrictValidation();
         testJavaNbtUtf8UnsignedSortOrder();
@@ -81,6 +82,7 @@ public final class McComponentSerializersTest {
         testModernTombstonesAndEnchantmentFormats();
         testModernSymbolTableMethodHandleAndNbtOpsCodec();
         testModernHostPatchScalarTypesAndNoTagLeak();
+        testValueByteBudgetIsExact();
         testCumulativeByteBudgetAndPrebuiltTagTraversal();
         testFailurePathsAndFailClosedBehavior();
 
@@ -94,6 +96,76 @@ public final class McComponentSerializersTest {
     // -----------------------------------------------------------------------
     // 1. JavaNbtMutf8: all 13 tag types, named/rootless/tagged, streams
     // -----------------------------------------------------------------------
+
+    // The wire bytes are written out by hand from the NBT format, so a tag that loses its value cannot hide
+    // behind an equally broken decoder or equals().
+    private static void testEveryNbtTagTypeMatchesTheWireFormat() throws Exception {
+        Tag[] tags = {
+            EndTag.INSTANCE,
+            ByteTag.of((byte) 7),
+            ShortTag.of((short) 300),
+            IntTag.of(-9),
+            LongTag.of(1234567890123L),
+            FloatTag.of(1.5f),
+            DoubleTag.of(2.75d),
+            ByteArrayTag.of(new byte[] { 1, -2 }),
+            StringTag.of("\u00E9"),
+            ListTag.empty(JavaNbtMutf8.TAG_BYTE).add(ByteTag.of((byte) 5)).add(ByteTag.of((byte) 6)),
+            new CompoundTag().putByte("a", (byte) 7),
+            IntArrayTag.of(new int[] { 7, -1 }),
+            LongArrayTag.of(new long[] { -7L, 1L }),
+        };
+        String[] wire = {
+            "00",
+            "01 07",
+            "02 012C",
+            "03 FFFFFFF7",
+            "04 0000011F71FB04CB",
+            "05 3FC00000",
+            "06 4006000000000000",
+            "07 00000002 01FE",
+            "08 0002 C3A9",
+            "09 01 00000002 05 06",
+            "0A 01 0001 61 07 00",
+            "0B 00000002 00000007 FFFFFFFF",
+            "0C 00000002 FFFFFFFFFFFFFFF9 0000000000000001",
+        };
+        for (int id = 0; id < tags.length; id++) {
+            byte[] expected = bytesOfHex(wire[id]);
+            check(Arrays.equals(expected, JavaNbtMutf8.writeTagged(tags[id], true)), "wire bytes of tag " + id);
+            Tag fromSlice = JavaNbtMutf8.readTagged(expected, 0, expected.length, 32, 4096);
+            Tag fromStream = JavaNbtMutf8.readTagged(
+                    new DataInputStream(new ByteArrayInputStream(expected)), 32, 4096, expected.length);
+            check(Arrays.equals(expected, JavaNbtMutf8.writeTagged(fromSlice, true)), "slice decode of tag " + id);
+            check(Arrays.equals(expected, JavaNbtMutf8.writeTagged(fromStream, true)), "stream decode of tag " + id);
+            for (int other = 0; other < tags.length; other++) {
+                eq(tags[id].equals(tags[other]) ? 1 : 0, id == other ? 1 : 0, "tag " + id + " equals tag " + other);
+            }
+            check(tags[id].equals(fromSlice), "tag " + id + " equals its decoded copy");
+        }
+        check(!IntArrayTag.of(new int[] { 7 }).equals(IntArrayTag.of(new int[] { 8 })), "int arrays differ by content");
+        check(!LongArrayTag.of(new long[] { 7 }).equals(LongArrayTag.of(new long[] { 8 })),
+                "long arrays differ by content");
+        String[] intArrays = { "0B 00000000", "0B 00000001 00000007", "0B 00000003 00000007 FFFFFFFF 80000000" };
+        String[] longArrays = { "0C 00000000", "0C 00000001 0123456789ABCDEF" };
+        for (String[] arrays : new String[][] { intArrays, longArrays }) {
+            for (String array : arrays) {
+                byte[] expected = bytesOfHex(array);
+                Tag fromStream = JavaNbtMutf8.readTagged(
+                        new DataInputStream(new ByteArrayInputStream(expected)), 32, 4096, expected.length);
+                check(Arrays.equals(expected, JavaNbtMutf8.writeTagged(fromStream, true)), "stream decode of " + array);
+            }
+        }
+        for (int badElementTag : new int[] { -1, 13 }) {
+            boolean threw = false;
+            try {
+                ListTag.empty(badElementTag);
+            } catch (IllegalArgumentException expected) {
+                threw = true;
+            }
+            check(threw, "list of unknown tag id " + badElementTag + " is refused");
+        }
+    }
 
     private static void testJavaNbtAll13TagTypesAndStreams() throws Exception {
         CompoundTag root = new CompoundTag();
@@ -136,35 +208,19 @@ public final class McComponentSerializersTest {
         eq(rootless[0] & 0xFF, JavaNbtMutf8.TAG_COMPOUND, "rootless starts with TAG_COMPOUND");
         CompoundTag fromRootless = JavaNbtMutf8.readRootlessCompound(rootless);
         check(root.equals(fromRootless), "rootless compound round-trip");
+        boolean trailingRejected = false;
+        try {
+            JavaNbtMutf8.readRootlessCompound(Arrays.copyOf(rootless, rootless.length + 1));
+        } catch (NbtFormatException expected) {
+            trailingRejected = true;
+        }
+        check(trailingRejected, "rootless compound with a trailing byte is rejected");
 
         // Empty named compound matches exact 4 bytes [0x0A, 0x00, 0x00, 0x00].
         byte[] emptyNamed = JavaNbtMutf8.writeNamedCompoundCanonical(new CompoundTag());
         check(Arrays.equals(emptyNamed, new byte[] { 0x0A, 0x00, 0x00, 0x00 }), "empty named compound bytes");
         byte[] emptyRootless = JavaNbtMutf8.writeRootlessCompound(new CompoundTag(), true);
         check(Arrays.equals(emptyRootless, new byte[] { 0x0A, 0x00 }), "empty rootless compound bytes");
-
-        // All 13 tag types via tagged framing (including TAG_END = 0).
-        Tag[] allTags = new Tag[] {
-            EndTag.INSTANCE,
-            ByteTag.of((byte) 7),
-            ShortTag.of((short) 300),
-            IntTag.of(-9),
-            LongTag.of(1234567890123L),
-            FloatTag.of(1.5f),
-            DoubleTag.of(2.75d),
-            ByteArrayTag.of(new byte[0]),
-            StringTag.of(""),
-            ListTag.empty(JavaNbtMutf8.TAG_END),
-            root,
-            IntArrayTag.of(new int[] { 7 }),
-            LongArrayTag.of(new long[] { -7L }),
-        };
-        for (int tid = 0; tid <= 12; tid++) {
-            eq(allTags[tid].tagId(), tid, "tagId " + tid);
-            byte[] encoded = JavaNbtMutf8.writeTagged(allTags[tid], true);
-            Tag decoded = JavaNbtMutf8.readTagged(encoded, 0, encoded.length, 32, 4096);
-            check(allTags[tid].equals(decoded), "tagged round-trip for tagId " + tid);
-        }
 
         // Streaming two consecutive compounds from one DataInputStream.
         ByteArrayOutputStream baos = new ByteArrayOutputStream();
@@ -242,6 +298,9 @@ public final class McComponentSerializersTest {
             new byte[] { (byte) 0xED, (byte) 0xB0, (byte) 0x80, (byte) 0xED, (byte) 0xA0, (byte) 0x80 }, // reversed
             new byte[] { (byte) 0xF0, (byte) 0x9F, (byte) 0x94, (byte) 0xA5 }, // 4-byte UTF-8
             new byte[] { (byte) 0xFF }, // invalid byte
+            new byte[] { (byte) 0xC3, (byte) 0xA9, 0x00 }, // raw NUL after a 2-byte character
+            new byte[] { (byte) 0xE2, (byte) 0x82, (byte) 0xAC, 0x00 }, // raw NUL after a 3-byte character
+            new byte[] { (byte) 0xED, (byte) 0xA0, (byte) 0xBD, (byte) 0xED, (byte) 0xB4, (byte) 0xA5, 0x00 },
         };
         for (int i = 0; i < badMutf8.length; i++) {
             check(!JavaNbtMutf8.isValidMutf8(badMutf8[i], 0, badMutf8[i].length), "reject bad MUTF-8 #" + i);
@@ -1068,7 +1127,7 @@ public final class McComponentSerializersTest {
                         + McComponentSerializers.MOJANG_RESOURCE_LOCATION + ";",
                 "a", "(Ljava/lang/String;)L" + pRes + ";", SymbolTable.KIND_METHOD | SymbolTable.FLAG_STATIC));
 
-        SymbolTable symbols = SymbolTable.parse(buildMvmap(SymbolTable.MC_1_21_1, mv));
+        SymbolTable symbols = SymbolTable.parse(SyntheticMvmap.encode(SymbolTable.MC_1_21_1, mv));
         FakeRegistry registry = new FakeRegistry();
         FakeCompType tDamage = registry.register(ComponentInternBridge.KEY_DAMAGE);
         FakeCompType tName = registry.register(ComponentInternBridge.KEY_CUSTOM_NAME);
@@ -1188,11 +1247,7 @@ public final class McComponentSerializersTest {
         String lookupMethod = mcCode >= SymbolTable.MC_26_1_2 ? "getValue" : "get";
         mv.add(new MvEntry("M\t" + McComponentSerializers.MOJANG_REGISTRY + "\t" + lookupMethod + "\t(L" + idMojang + ";)Ljava/lang/Object;", "a", "(L" + pRes + ";)Ljava/lang/Object;", SymbolTable.KIND_METHOD));
         mv.add(new MvEntry("M\t" + idMojang + "\ttryParse\t(Ljava/lang/String;)L" + idMojang + ";", "a", "(Ljava/lang/String;)L" + pRes + ";", SymbolTable.KIND_METHOD));
-        try {
-            return SymbolTable.parse(buildMvmap(mcCode, mv));
-        } catch (IOException e) {
-            throw new AssertionError(e);
-        }
+        return SymbolTable.parse(SyntheticMvmap.encode(mcCode, mv));
     }
 
     private static void testModernHostPatchScalarTypesAndNoTagLeak() throws Exception {
@@ -1399,6 +1454,43 @@ public final class McComponentSerializersTest {
         check(threw, label);
     }
 
+    // Sizes follow the NBT payload layout: a length of 4 bytes plus the elements, 5 bytes for a list header,
+    // and 1 + 2 + key + value + 1 bytes for a compound with one entry.
+    private static void testValueByteBudgetIsExact() throws Exception {
+        Object[][] sized = {
+            { new byte[10], Integer.valueOf(14) },
+            { new int[10], Integer.valueOf(44) },
+            { new long[10], Integer.valueOf(84) },
+            { ByteArrayTag.of(new byte[10]), Integer.valueOf(14) },
+            { IntArrayTag.of(new int[10]), Integer.valueOf(44) },
+            { LongArrayTag.of(new long[10]), Integer.valueOf(84) },
+            { "\u0000a\u00E9\u20AC", Integer.valueOf(2 + 2 + 1 + 2 + 3) },
+            { Arrays.asList(Integer.valueOf(1), Integer.valueOf(2)), Integer.valueOf(5 + 8) },
+            { Collections.singletonMap("key", Long.valueOf(1L)), Integer.valueOf(1 + 1 + 2 + 3 + 8) },
+        };
+        for (int i = 0; i < sized.length; i++) {
+            int bytes = ((Integer) sized[i][1]).intValue();
+            McComponentSerializers.NbtBudget budget = McComponentSerializers.NbtBudget.forMaxBytes(bytes);
+            McComponentSerializers.DfuCodecSupport.dfuJavaToTag(sized[i][0], 0, budget);
+            eq(budget.remainingBytes(), 0L, "value #" + i + " uses its exact NBT size");
+            expectDfuNbtFormat(sized[i][0], bytes - 1, "value #" + i + " is refused one byte short");
+        }
+
+        Object nestedLists = Integer.valueOf(1);
+        Object nestedMaps = Integer.valueOf(1);
+        for (int depth = 0; depth < JavaNbtMutf8.DEFAULT_MAX_DEPTH; depth++) {
+            nestedLists = Collections.singletonList(nestedLists);
+            nestedMaps = Collections.singletonMap("k", nestedMaps);
+        }
+        McComponentSerializers.NbtBudget roomy = McComponentSerializers.NbtBudget.forMaxBytes(65_536);
+        check(McComponentSerializers.DfuCodecSupport.dfuJavaToTag(nestedLists, 0, roomy) != null,
+                "lists nested to the depth cap are allowed");
+        check(McComponentSerializers.DfuCodecSupport.dfuJavaToTag(nestedMaps, 0, roomy) != null,
+                "maps nested to the depth cap are allowed");
+        expectDfuNbtFormat(Collections.singletonList(nestedLists), 65_536, "lists nested past the depth cap");
+        expectDfuNbtFormat(Collections.singletonMap("k", nestedMaps), 65_536, "maps nested past the depth cap");
+    }
+
     private static void testCumulativeByteBudgetAndPrebuiltTagTraversal() throws Exception {
         HostDiagRing diag = new HostDiagRing();
         ModernComponentSerializer ser = new ModernComponentSerializer(NbtOpsCodec.DEFAULT, null, diag);
@@ -1583,6 +1675,8 @@ public final class McComponentSerializersTest {
             threwObj = true;
         }
         check(threwObj, "unsupported object rejected fail-closed");
+        expectEncodeIae(modern, Collections.singletonMap("", Optional.<Object>of(IntTag.of(1))),
+                "a component without a name is refused instead of dropped");
 
         // Host-backed ModernStack without HostPatchBridge -> throws IllegalStateException.
         boolean threwBridge = false;
@@ -1690,6 +1784,15 @@ public final class McComponentSerializersTest {
         check(threw, msg);
     }
 
+    private static byte[] bytesOfHex(String hex) {
+        String digits = hex.replace(" ", "");
+        byte[] out = new byte[digits.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(digits.substring(2 * i, 2 * i + 2), 16);
+        }
+        return out;
+    }
+
     private static Map<String, ComponentEntry> indexEntries(byte[] mcp1) {
         List<ComponentEntry> list = ComponentInternBridge.decodePatch(mcp1, 0, mcp1.length);
         check(list != null, "MCP1 decodes cleanly");
@@ -1722,96 +1825,6 @@ public final class McComponentSerializersTest {
             }
         }
         return Integer.compare(a.length, b.length);
-    }
-
-    private static final class MvEntry {
-        final long hash;
-        final String key;
-        final String obfName;
-        final String obfDesc;
-        final int flags;
-
-        MvEntry(String key, String obfName, String obfDesc, int flags) {
-            this.hash = Xxh64.hash(key);
-            this.key = key;
-            this.obfName = obfName;
-            this.obfDesc = obfDesc;
-            this.flags = flags;
-        }
-    }
-
-    private static byte[] buildMvmap(int mcCode, List<MvEntry> input) throws IOException {
-        List<MvEntry> list = new ArrayList<MvEntry>(input);
-        Collections.sort(list, new Comparator<MvEntry>() {
-            @Override
-            public int compare(MvEntry a, MvEntry b) {
-                int c = Long.compareUnsigned(a.hash, b.hash);
-                return c != 0 ? c : a.key.compareTo(b.key);
-            }
-        });
-        ByteArrayOutputStream pool = new ByteArrayOutputStream();
-        int n = list.size();
-        int[] ko = new int[n];
-        int[] kl = new int[n];
-        int[] no = new int[n];
-        int[] nl = new int[n];
-        int[] doff = new int[n];
-        int[] dl = new int[n];
-        int cc = 0;
-        int fc = 0;
-        int mc = 0;
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            byte[] kb = e.key.getBytes(StandardCharsets.UTF_8);
-            byte[] nb = e.obfName.getBytes(StandardCharsets.UTF_8);
-            byte[] db = e.obfDesc.getBytes(StandardCharsets.UTF_8);
-            ko[i] = pool.size();
-            kl[i] = kb.length;
-            pool.write(kb);
-            no[i] = pool.size();
-            nl[i] = nb.length;
-            pool.write(nb);
-            if (db.length > 0) {
-                doff[i] = pool.size();
-                dl[i] = db.length;
-                pool.write(db);
-            }
-            int kind = e.flags & SymbolTable.KIND_MASK;
-            if (kind == SymbolTable.KIND_CLASS) {
-                cc++;
-            } else if (kind == SymbolTable.KIND_FIELD) {
-                fc++;
-            } else {
-                mc++;
-            }
-        }
-        byte[] poolBytes = pool.toByteArray();
-        int bodyLen = SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES + poolBytes.length;
-        byte[] out = new byte[bodyLen + SymbolTable.CHECKSUM_BYTES];
-        byte[] magic = { 'M', 'V', 'M', 'A', 'P', 0, 0, 1 };
-        System.arraycopy(magic, 0, out, 0, 8);
-        Xxh64.putLe32(out, 8, mcCode);
-        Xxh64.putLe32(out, 12, cc);
-        Xxh64.putLe32(out, 16, fc);
-        Xxh64.putLe32(out, 20, mc);
-        Xxh64.putLe32(out, 24, poolBytes.length);
-        for (int i = 0; i < n; i++) {
-            MvEntry e = list.get(i);
-            int off = SymbolTable.HEADER_BYTES + i * SymbolTable.ENTRY_BYTES;
-            Xxh64.putLe32(out, off, (int) e.hash);
-            Xxh64.putLe32(out, off + 4, (int) (e.hash >>> 32));
-            Xxh64.putLe32(out, off + 8, ko[i]);
-            Xxh64.putLe32(out, off + 12, kl[i]);
-            Xxh64.putLe32(out, off + 16, no[i]);
-            Xxh64.putLe32(out, off + 20, nl[i]);
-            Xxh64.putLe32(out, off + 24, doff[i]);
-            Xxh64.putLe32(out, off + 28, dl[i]);
-            Xxh64.putLe32(out, off + 32, e.flags);
-        }
-        System.arraycopy(poolBytes, 0, out, SymbolTable.HEADER_BYTES + n * SymbolTable.ENTRY_BYTES, poolBytes.length);
-        byte[] digest = Blake3.hash(out, 0, bodyLen);
-        System.arraycopy(digest, 0, out, bodyLen, SymbolTable.CHECKSUM_BYTES);
-        return out;
     }
 
     private static void check(boolean cond, String msg) {

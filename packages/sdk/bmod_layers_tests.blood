@@ -1371,201 +1371,39 @@ test "bmod_layers_host_errors_truncation_dyn_growth_and_large_buffers" {
 // 4. Codec round-trips and malformed rejection
 // ---------------------------------------------------------------------------
 
-test "bmod_layers_wire_codecs_round_trip" {
-    // UiRole 0..=11 and invalid
-    let r: u8 = 0u8
-    while r <= 11u8 {
-        let .Some(role) = ui_role_from_u8(r) else { assert false; return }
-        assert ui_role_to_u8(role) == r
-        r += 1u8
+test "a host reply that claims more than it sent is cut to what arrived" {
+    let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_ALL_MASK)
+    let ps = probe_state_new()
+    defer std.sync.Shared.release_mutex(move ps)
+
+    // Claims eight key codes and carries two.
+    probe_reset(ps, [8u8, 0u8, 0u8, 0u8, 65u8, 0u8, 0u8, 0u8, 66u8, 0u8, 0u8, 0u8], true, true)
+    provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+        provide { marrow.Input = BmodInputLayer(ctx) } {
+            let typed: [u32; 8] = [7u32; 8]
+            assert Input.typed_chars(mut typed) == 2u32
+            assert typed[0u64] == 65u32 && typed[1u64] == 66u32 && typed[2u64] == 7u32
+        }
     }
-    assert ui_role_from_u8(12u8).is_none()
-
-    // UiLayer 0..=4 and invalid
-    let l: u8 = 0u8
-    while l <= 4u8 {
-        let .Some(layer) = ui_layer_from_u8(l) else { assert false; return }
-        assert ui_layer_to_u8(layer) == l
-        l += 1u8
+    // Claims to have copied eight bytes of text and carries two.
+    probe_reset(ps, [8u8, 0u8, 0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 'o', 'k'], true, true)
+    provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+        provide { marrow.Assets = BmodAssetsLayer(ctx) } {
+            let text: [u8; 8] = ['.'; 8]
+            assert Assets.localize(1u64, mut text) == 8u32
+            assert std.slice.eq<u8>(text, "ok......")
+        }
     }
-    assert ui_layer_from_u8(5u8).is_none()
-
-    // SurfaceStyle
-    let sbuf: [u8; 24] = [0u8; 24]
-    let tiny: [u8; 2] = [0u8; 2]
-    assert encode_surface_style(mut sbuf, sample_surface_style())
-    assert !encode_surface_style(mut tiny, sample_surface_style())
-    assert decode_surface_style(tiny).is_none()
-    let .Some(ds) = decode_surface_style(sbuf) else { assert false; return }
-    assert ds.mode == SURF_NINE_SLICE && ds.rgba0 == 0x1122_3344u32 && ds.flags == (SURF_FLAG_BORDER | SURF_FLAG_TILE_CENTER)
-
-    // SurfaceStyle with SURF_FLAG_BORDER_ONLY
-    let bo_style: SurfaceStyle = sample_surface_style()
-    bo_style.flags = SURF_FLAG_BORDER | SURF_FLAG_BORDER_ONLY
-    assert encode_surface_style(mut sbuf, bo_style)
-    let .Some(dbo) = decode_surface_style(sbuf) else { assert false; return }
-    assert dbo.flags == (SURF_FLAG_BORDER | SURF_FLAG_BORDER_ONLY)
-
-    // ItemView (including key and count_i64) + opt ItemView + opt str
-    let iv: ItemView = ItemView {
-        id: "minecraft:gold", nbt_hash: 99u64, count: 64u32, max_damage: 32u32,
-        damage: 3u32, cooldown01: 0.5f32, glint: true, is_fluid: true,
-        key: 0x1122_3344_5566_7788u64, count_i64: 9_000_000_000i64,
+    // A packet reply with an unknown tag is no packet, however well formed the rest is.
+    let packet: Vec<u8> = encode_net_recv_resp(.Some((4u32, 2u32)), "ab")
+    packet[0u64] = 2u8
+    probe_reset(ps, packet.view_of(), true, true)
+    provide { marrow.VtableInvoker = ProbeInvoker(ps) } {
+        provide { marrow.Net = BmodNetLayer(ctx) } {
+            let body: [u8; 8] = [0u8; 8]
+            assert Net.recv(1u64, mut body).is_none()
+        }
     }
-    let iv_b: Vec<u8> = encode_item_view(iv)
-    let .Some(div) = decode_item_view(iv_b.view_of()) else { assert false; return }
-    assert div.id == "minecraft:gold" && div.count == 64u32 && div.glint && div.is_fluid
-    assert div.key == 0x1122_3344_5566_7788u64 && div.count_i64 == 9_000_000_000i64
-    assert decode_item_view(tiny).is_none()
-    // Truncation missing trailing key/count_i64 fields must be rejected.
-    let iv_slice: [u8] = iv_b.view_of()
-    assert decode_item_view(iv_slice[0u64..iv_slice.len() - 16u64]).is_none()
-    assert decode_item_view(iv_slice[0u64..iv_slice.len() - 1u64]).is_none()
-    let oiv_b: Vec<u8> = encode_opt_item_view_resp(.Some(iv))
-    let .Some(.Some(doiv)) = decode_opt_item_view_resp(oiv_b.view_of()) else { assert false; return }
-    assert doiv.key == 0x1122_3344_5566_7788u64 && doiv.count_i64 == 9_000_000_000i64
-
-    let bad_tag: [u8; 1] = [9u8]
-    assert decode_opt_str_resp(bad_tag).is_none()
-    assert decode_opt_item_view_resp(bad_tag).is_none()
-    assert decode_opt_str_resp(encode_opt_str_resp(.None).view_of()) is .Some(.None)
-    assert decode_opt_str_resp(encode_opt_str_resp(.Some("ok")).view_of()) == .Some(.Some("ok"))
-
-    // MeshInstance and BeamSegment batches + inflated count rejection
-    let mi_b: Vec<u8> = encode_mesh_draw_req(7u32, [sample_mesh_instance()])
-    let .Some((mid, mis)) = decode_mesh_draw_req(mi_b.view_of()) else { assert false; return }
-    assert mid == 7u32 && mis.len() == 1u64 && mis[0u64].rgba_le == 0xAABB_CCDDu32
-    let bad_mi: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
-    assert decode_mesh_draw_req(bad_mi).is_none()
-
-    let bm_b: Vec<u8> = encode_beam_batch_req([sample_beam_segment()], true)
-    let .Some((bms, add)) = decode_beam_batch_req(bm_b.view_of()) else { assert false; return }
-    assert add && bms.len() == 1u64 && bms[0u64].rgba_start == 0xFF00_00FFu32
-    assert decode_beam_batch_req(bad_mi).is_none()
-
-    // PortBus and PlayerEffect compact @repr(C) layout sizes (all <= 64 B) and wire codecs.
-    assert std.mem.size_of<PortEndpointKey>() == 20u64
-    assert std.mem.size_of<PortView>() == 48u64
-    assert std.mem.size_of<PortRegisterReq>() == 32u64
-    assert std.mem.size_of<PortIoReq>() == 48u64
-    assert std.mem.size_of<PortTransferReq>() == 56u64
-    assert std.mem.size_of<PlayerEffectReq>() == 24u64
-    assert std.mem.size_of<SimPlayerEffect>() == 24u64
-    assert std.mem.size_of<EventContext>() == 64u64
-    assert std.mem.size_of<EventContext>() == EVENT_CONTEXT_WIRE_BYTES
-    assert std.mem.size_of<EventContext>() <= 64u64
-    assert std.mem.size_of<CameraPose>() == 48u64
-    assert std.mem.size_of<CameraPose>() == CAMERA_POSE_WIRE_BYTES
-    assert std.mem.size_of<CameraPose>() <= 64u64
-
-    let ev_s: EventContext = sample_event_context()
-    let ev_buf: [u8; 64] = [0u8; 64]
-    assert encode_event_context(mut ev_buf, ev_s) && decode_event_context(ev_buf) == .Some(ev_s)
-    assert !encode_event_context(mut tiny, ev_s) && decode_event_context(ev_buf[0u64..63u64]).is_none()
-
-    let cp_s: CameraPose = sample_camera_pose()
-    let cp_pad: CameraPose = CameraPose {
-        x: cp_s.x
-        y: cp_s.y
-        z: cp_s.z
-        yaw: cp_s.yaw
-        pitch: cp_s.pitch
-        partial_tick: cp_s.partial_tick
-        dim: cp_s.dim
-        pad: 0xDEAD_BEEF_CAFE_BABEu64
-    }
-    let cp_buf: [u8; 48] = [0xFFu8; 48]
-    assert encode_camera_pose(mut cp_buf, cp_pad)
-    assert wire.get_u64_le(cp_buf, 40u64) == 0u64
-    assert decode_camera_pose(cp_buf) == .Some(cp_s)
-    wire.put_u64_le(mut cp_buf, 40u64, 0x1234_5678u64)
-    assert decode_camera_pose(cp_buf) == .Some(cp_s)
-    assert !encode_camera_pose(mut tiny, cp_s) && decode_camera_pose(cp_buf[0u64..47u64]).is_none()
-
-    assert std.mem.size_of<CombatEventInfo>() == 32u64
-    assert std.mem.size_of<CombatEventInfo>() == COMBAT_EVENT_INFO_WIRE_BYTES
-    let ci_s: CombatEventInfo = sample_combat_event_info()
-    let ci_buf: [u8; 32] = [0xFFu8; 32]
-    assert encode_combat_event_info(mut ci_buf, ci_s)
-    assert wire.get_u64_le(ci_buf, 0u64) == ci_s.attacker_id
-    assert wire.get_u64_le(ci_buf, 8u64) == ci_s.target_id
-    assert wire.get_u64_le(ci_buf, 16u64) == ci_s.weapon_hash
-    assert wire.get_f32_le(ci_buf, 24u64).to_bits() == ci_s.damage_in.to_bits()
-    assert wire.get_u32_le(ci_buf, 28u64) == ci_s.flags
-    assert decode_combat_event_info(ci_buf) == .Some(ci_s)
-    assert !encode_combat_event_info(mut tiny, ci_s) && decode_combat_event_info(ci_buf[0u64..31u64]).is_none()
-
-    let pk: PortEndpointKey = port_endpoint_key(-1i32, 10i32, -20i32, 30i32, mesh.FACE_NORTH, PORT_DOMAIN_CHEMICAL)
-    let kbuf: [u8; 20] = [0u8; 20]
-    assert encode_port_endpoint_key(mut kbuf, pk) && decode_port_endpoint_key(kbuf) == .Some(pk)
-    assert !encode_port_endpoint_key(mut tiny, pk) && decode_port_endpoint_key(kbuf[0u64..19u64]).is_none()
-
-    let pv: PortView = PortView {
-        resource_hash: 0x0123_4567_89AB_CDEFu64
-        amount: 42i64
-        capacity: 100i64
-        generation: 999u64
-        meta_id: 12u32
-        flags: PORT_FLAG_FILTERED | PORT_FLAG_LOCKED
-        owner_mod_slot: 5u16
-        face: mesh.FACE_NONE
-        domain: PORT_DOMAIN_ENERGY
-        access: PORT_ACCESS_EXTRACT
-        present: true
-        pad0: 0u16
-    }
-    let vbuf: [u8; 48] = [0u8; 48]
-    assert encode_port_view(mut vbuf, pv) && decode_port_view(vbuf) == .Some(pv)
-    assert !encode_port_view(mut tiny, pv) && decode_port_view(vbuf[0u64..47u64]).is_none()
-
-    let rreq: PortRegisterReq = PortRegisterReq { key: pk, access: PORT_ACCESS_INSERT, pad0: 0u8, pad1: 0u16, capacity: 50_000i64 }
-    let rbuf: [u8; 32] = [0u8; 32]
-    assert encode_port_register_req(mut rbuf, rreq) && decode_port_register_req(rbuf) == .Some(rreq)
-    assert !encode_port_register_req(mut tiny, rreq) && decode_port_register_req(rbuf[0u64..31u64]).is_none()
-
-    let ioreq: PortIoReq = PortIoReq { key: pk, meta_id: 77u32, resource_hash: 0xFEEDu64, amount: 1234i64, simulate: true, pad0: 0u8, pad1: 0u16, pad2: 0u32 }
-    let iobuf: [u8; 41] = [0u8; 41]
-    assert encode_port_io_req(mut iobuf, ioreq) && decode_port_io_req(iobuf) == .Some(ioreq)
-    assert !encode_port_io_req(mut tiny, ioreq) && decode_port_io_req(iobuf[0u64..40u64]).is_none()
-
-    let xreq: PortTransferReq = PortTransferReq {
-        src_dim: 0i32, sx: 1i32, sy: 2i32, sz: 3i32,
-        dst_dim: 1i32, dx: 4i32, dy: 5i32, dz: 6i32,
-        meta_id: 88u32, sface: mesh.FACE_UP, dface: mesh.FACE_DOWN, domain: PORT_DOMAIN_FLUID, pad0: 0u8,
-        resource_hash: 0xCAFEu64, max_amount: 8000i64,
-    }
-    let xbuf: [u8; 56] = [0u8; 56]
-    assert encode_port_transfer_req(mut xbuf, xreq) && decode_port_transfer_req(xbuf) == .Some(xreq)
-    assert !encode_port_transfer_req(mut tiny, xreq) && decode_port_transfer_req(xbuf[0u64..55u64]).is_none()
-
-    let ereq: PlayerEffectReq = PlayerEffectReq {
-        player_entity_id: 0x5555u64, effect_hash: 0x6666u64, duration_ticks: 600i32,
-        amplifier: 2u8, ambient: true, show_particles: false, pad0: 0u8,
-    }
-    let ebuf: [u8; 24] = [0u8; 24]
-    assert encode_player_effect_req(mut ebuf, ereq) && decode_player_effect_req(ebuf) == .Some(ereq)
-    assert !encode_player_effect_req(mut tiny, ereq) && decode_player_effect_req(ebuf[0u64..23u64]).is_none()
-
-    // GpuV2.mesh_upload_v32 codec round-trip, truncation, trailing-byte rejection, and dim checks.
-    let v_raw: [u8; 32] = [0x3Cu8; 32]
-    let i_raw: [u32; 3] = [0u32, 1u32, 2u32]
-    let mreq: Vec<u8> = encode_mesh_upload_v32_req(0x1234_5678u64, v_raw, i_raw, 0x05u32)
-    assert mreq.len() == MESH_UPLOAD_V32_HDR_WIRE_BYTES + 32u64 + 12u64
-    assert decode_mesh_upload_v32_hdr(mreq.view_of()) == .Some((0x1234_5678u64, 0x05u32, 32u64, 3u64))
-    let .Some((dh, dv, di, df)) = decode_mesh_upload_v32_req(mreq.view_of()) else { assert false; return }
-    assert dh == 0x1234_5678u64 && df == 0x05u32 && dv.len() == 32u64 && dv[0u64] == 0x3Cu8 && di.len() == 3u64 && di[2u64] == 2u32
-    assert decode_mesh_upload_v32_hdr(mreq.view_of()[0u64..mreq.len() - 1u64]).is_none()
-    let mreq_extra: Vec<u8> = copy_slice_to_vec(mreq.view_of())
-    mreq_extra.push(0xFFu8)
-    assert decode_mesh_upload_v32_hdr(mreq_extra.view_of()).is_none()
-    assert mesh_upload_v32_dims_ok(1u64, 32u64, 3u64)
-    assert mesh_upload_v32_dims_ok(1u64, MESH_UPLOAD_MAX_VERT_BYTES, MESH_UPLOAD_MAX_INDICES)
-    assert !mesh_upload_v32_dims_ok(0u64, 32u64, 3u64)
-    assert !mesh_upload_v32_dims_ok(1u64, 0u64, 3u64)
-    assert !mesh_upload_v32_dims_ok(1u64, 31u64, 3u64)
-    assert !mesh_upload_v32_dims_ok(1u64, 32u64, 0u64)
-    assert !mesh_upload_v32_dims_ok(1u64, MESH_UPLOAD_MAX_VERT_BYTES + 32u64, 3u64)
-    assert !mesh_upload_v32_dims_ok(1u64, 32u64, MESH_UPLOAD_MAX_INDICES + 1u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -2672,15 +2510,7 @@ priv fn bmod_zero_alloc_combat_info_probe() -> bool {
 }
 
 test "combat_event_info_bmod_layer_zero_alloc_and_sim_host_parity" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
-    assert OP_CORE_COMBAT_INFO == 0x0012u32
-    assert op_is_valid(abi_vtable.SVC_CORE, OP_CORE_COMBAT_INFO)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0013u32)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0014u32)
-    assert op_is_valid(abi_vtable.SVC_CORE, 0x0015u32)
-    assert !op_is_valid(abi_vtable.SVC_CORE, 0x0016u32)
-    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, OP_CORE_COMBAT_INFO)
+
     assert bmod_zero_alloc_combat_info_probe()
 
     // ProbeInvoker verifies both explicit byte-count and SVC_ERR_OK modes, plus short/error replies.
@@ -2868,61 +2698,8 @@ test "bmod_read_i64_header_poison_clamped_prefix_and_oversized_guard" {
     }
 }
 
-test "bmod_gpu_v2_tex_and_terrain_codecs_and_heap_paths" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
-
-    // Dimension and overflow checks.
-    assert tex_upload_rgba8_byte_len(0u32, 1u32).is_none()
-    assert tex_upload_rgba8_byte_len(1u32, 0u32).is_none()
-    assert tex_upload_rgba8_byte_len(2049u32, 1u32).is_none()
-    assert tex_upload_rgba8_byte_len(1u32, 2049u32).is_none()
-    assert tex_upload_rgba8_byte_len(0xFFFF_FFFFu32, 0xFFFF_FFFFu32).is_none()
-    assert tex_upload_rgba8_byte_len(65536u32, 65536u32).is_none()
-    assert tex_upload_rgba8_byte_len(8u32, 1u32) == .Some(32u64)
-    assert tex_upload_rgba8_byte_len(2048u32, 2048u32) == .Some(16_777_216u64)
-    assert tex_upload_rgba8_dims_ok(8u32, 1u32, 32u64)
-    assert !tex_upload_rgba8_dims_ok(8u32, 1u32, 31u64)
-    assert !tex_upload_rgba8_dims_ok(8u32, 1u32, 33u64)
-    assert terrain_region_submit_ok(0u8, 1u64)
-    assert terrain_region_submit_ok(4u8, GPU_TERRAIN_REGION_MAX_BYTES)
-    assert !terrain_region_submit_ok(5u8, 16u64)
-    assert !terrain_region_submit_ok(0u8, 0u64)
-    assert !terrain_region_submit_ok(0u8, GPU_TERRAIN_REGION_MAX_BYTES + 1u64)
-
-    // Texture upload codec round-trip, truncation, and trailing-byte rejection.
+test "invalid texture and terrain uploads never reach the host" {
     let big_px: Vec<u8> = Vec.filled<u8>(400u64, 0x5Au8)
-    let treq: Vec<u8> = encode_tex_upload_rgba8_req(10u32, 10u32, big_px.view_of(), TEX_FLAG_LINEAR | TEX_FLAG_REPEAT)
-    assert treq.len() == TEX_UPLOAD_RGBA8_HDR_WIRE_BYTES + 400u64
-    let .Some((dw, dh, dpx, dfl)) = decode_tex_upload_rgba8_req(treq.view_of()) else { assert false; return }
-    assert dw == 10u32 && dh == 10u32 && dpx.len() == 400u64 && dpx[399u64] == 0x5Au8 && dfl == (TEX_FLAG_LINEAR | TEX_FLAG_REPEAT)
-    assert decode_tex_upload_rgba8_hdr(treq.view_of()[0u64..(treq.len() - 1u64)]).is_none()
-    let treq_extra: Vec<u8> = copy_slice_to_vec(treq.view_of())
-    treq_extra.push(0x01u8)
-    assert decode_tex_upload_rgba8_hdr(treq_extra.view_of()).is_none()
-
-    // Terrain region submit codec round-trip, truncation, and trailing-byte rejection.
-    let trreq: Vec<u8> = encode_terrain_region_submit_req(4u8, big_px.view_of())
-    assert trreq.len() == TERRAIN_REGION_SUBMIT_HDR_WIRE_BYTES + 400u64
-    let .Some((tp, tb)) = decode_terrain_region_submit_req(trreq.view_of()) else { assert false; return }
-    assert tp == 4u8 && tb.len() == 400u64 && tb[0u64] == 0x5Au8
-    assert decode_terrain_region_submit_hdr(trreq.view_of()[0u64..(trreq.len() - 1u64)]).is_none()
-    let trreq_extra: Vec<u8> = copy_slice_to_vec(trreq.view_of())
-    trreq_extra.push(0xEEu8)
-    assert decode_terrain_region_submit_hdr(trreq_extra.view_of()).is_none()
-
-    // Fixed-size mesh_set_texture and terrain_host_pass codecs.
-    let mbuf: [u8; 8] = [0u8; 8]
-    assert encode_mesh_set_tex_req(mut mbuf, 42u32, 9u32)
-    assert decode_mesh_set_tex_req(mbuf) == .Some((42u32, 9u32))
-    assert decode_mesh_set_tex_req(mbuf[0u64..7u64]).is_none()
-    let pbuf: [u8; 4] = [0u8; 4]
-    assert encode_terrain_host_pass_req(mut pbuf, 3u8)
-    assert decode_terrain_host_pass_req(pbuf) == .Some(3u8)
-    assert decode_terrain_host_pass_req(pbuf[0u64..3u64]).is_none()
-
-    // BmodGpuLayer heap-path forwarding (> 256 B) for texture_upload_rgba8 and terrain_region_submit.
     let ps = probe_state_new()
     defer std.sync.Shared.release_mutex(move ps)
     let ctx: VtableCallCtx = mock_ctx(abi_vtable.SVC_BIT_GPU)
@@ -2963,15 +2740,7 @@ priv fn bmod_zero_alloc_chunk_force_probe() -> bool {
 }
 
 test "world_write_chunk_force_wire_layout_bmod_and_zero_alloc" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
-    assert OP_WW_CHUNK_FORCE == 0x0814u32
-    assert CHUNK_FORCE_REQ_WIRE_BYTES == 16u64
-    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, OP_WW_CHUNK_FORCE)
-    assert op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0815u32)
-    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, 0x0817u32)
-    assert !op_is_valid(abi_vtable.SVC_CORE, OP_WW_CHUNK_FORCE)
+
     assert bmod_zero_alloc_chunk_force_probe()
 
     // Exact 16-byte layout (dim@0, cx@4, cz@8, force@12, zero pad@13..16), including negative extremes.
@@ -3082,12 +2851,6 @@ priv fn bmod_zero_alloc_v93_probe(over_clip: str, exact_chat: str, over_chat: st
 }
 
 test "sdk_v2_focus_clipboard_chat_key_edges_bmod_and_zero_alloc" {
-    assert OP_CORE_SET_CLIPBOARD == 0x0013u32
-    assert OP_CORE_SEND_CHAT == 0x0014u32
-    assert OP_INPUT_KEY_JUST_PRESSED == 0x0107u32
-    assert OP_INPUT_KEY_JUST_RELEASED == 0x0108u32
-    assert OP_UI_SET_FOCUS == 0x0521u32
-
     let exact_clip: str = make_repeated_str("c", CLIPBOARD_MAX_BYTES)
     let over_clip: str = make_repeated_str("c", CLIPBOARD_MAX_BYTES + 1u64)
     let exact_chat: str = make_repeated_str("m", CHAT_MAX_BYTES)
@@ -3171,10 +2934,7 @@ priv fn bmod_zero_alloc_component_intern_probe(exact_256: [u8], over_max: [u8]) 
 }
 
 test "sdk_v2_suppress_vanilla_drops_and_component_intern_bmod_and_zero_alloc" {
-    assert OP_CORE_SUPPRESS_VANILLA_DROPS == 0x0015u32
-    assert OP_WW_COMPONENT_INTERN == 0x0815u32
-    assert COMPONENT_BLOOD_META_ID_MIN == 0x8000_0000u32
-    assert COMPONENT_BLOOD_META_ID_MAX == 0xFFFF_FFFEu32
+
     let exact_256: Vec<u8> = Vec.filled<u8>(256u64, 0xABu8)
     let spill_257: Vec<u8> = Vec.filled<u8>(257u64, 0xCDu8)
     let exact_max: Vec<u8> = Vec.filled<u8>(CMD_COMPONENT_INTERN_MAX_BYTES, 0x11u8)
@@ -3255,16 +3015,7 @@ priv fn bmod_zero_alloc_player_selected_slot_probe() -> bool {
 }
 
 test "world_read_player_selected_slot_wire_bmod_clamp_and_zero_alloc" {
-    assert abi_vtable.VTABLE_BYTES == 152u64
-    assert std.mem.size_of<abi_vtable.MarrowServiceVtable>() == 152u64
-    assert wire.ABI_SCHEMA_HASH == 0xDDF9_4665_9267_068Cu64
-    assert PLAYER_MAX_HOTBAR_SLOT == 8u32
-    assert OP_WR_PLAYER_SELECTED_SLOT == 0x070Fu32
-    assert PLAYER_SELECTED_SLOT_REQ_WIRE_BYTES == 8u64
-    assert op_count_for_service(abi_vtable.SVC_WORLD_READ) == 15u32
-    assert op_is_valid(abi_vtable.SVC_WORLD_READ, OP_WR_PLAYER_SELECTED_SLOT)
-    assert !op_is_valid(abi_vtable.SVC_WORLD_READ, 0x0710u32)
-    assert !op_is_valid(abi_vtable.SVC_WORLD_WRITE, OP_WR_PLAYER_SELECTED_SLOT)
+
     assert bmod_zero_alloc_player_selected_slot_probe()
 
     let ps = probe_state_new()

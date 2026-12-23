@@ -1,9 +1,5 @@
 namespace chunk
 
-// Unit, culling, winding, smooth AO, diagonal flip, lightmap averaging, fluid slope,
-// CaveGraph 36-bit BFS, checkerboard stress, and `@budget(max_heap_allocs: 0)` tests
-// for `packages/engine/chunk/fast_mesher.blood`.
-
 priv const FMT_STONE: u16 = 1u16
 priv const FMT_GLASS: u16 = 2u16
 priv const FMT_GLASS_ALT: u16 = 3u16
@@ -228,19 +224,13 @@ test "fast_mesher helpers: index, light nibbles, fixed-point pos, AO, color, and
     assert buf[4u64] == 0x34u8 && buf[5u64] == 0x12u8
     assert buf[12u64] == 0xEFu8 && buf[15u64] == 0xDEu8
     assert buf[23u64] == FACE_NORTH
-    let .Some(dec) = fast_vertex_decode_le(buf, 4u64) else {
-        assert false
-        return
-    }
+    let dec = fast_vertex_decode_le(buf, 4u64).get()?
     assert dec == v
 
     let vec_buf: Vec<u8> = Vec.new<u8>()
     fast_vertex_push_le(v, mut vec_buf)
     assert vec_buf.len() == FAST_VERTEX_BYTES
-    let .Some(dec2) = fast_vertex_decode_le(vec_buf.view_of(), 0u64) else {
-        assert false
-        return
-    }
+    let dec2 = fast_vertex_decode_le(vec_buf.view_of(), 0u64).get()?
     assert dec2 == v
 }
 
@@ -2059,6 +2049,192 @@ test "MesherScratch set_emit_mc_entity pads existing quads with zeros and guards
     assert ov.overflowed
     assert !ov.emit_mc_entity
     assert ov.quad_counts[0u64] == 0u32 && ov.quad_counts[1u64] == 0u32
+}
+
+/// The four vertices of quad `quad` in the `(pass, face)` bucket.
+priv fn fmt_quad(scratch: MesherScratch, pass: u8, face: u8, quad: u64) -> [FastTerrainVertex; 4] {
+    let bucket: [u8] = scratch.buckets[fast_bucket_index(pass, face)].view_of()
+    [
+        fmt_decode_vert(bucket, quad * 4u64), fmt_decode_vert(bucket, quad * 4u64 + 1u64),
+        fmt_decode_vert(bucket, quad * 4u64 + 2u64), fmt_decode_vert(bucket, quad * 4u64 + 3u64),
+    ]
+}
+
+/// Asserts `quad` is exactly face `face` of the unit cube at `(x, y, z)`, facing outward.
+priv fn fmt_assert_cube_face(quad: [FastTerrainVertex; 4], face: u8, x: u32, y: u32, z: u32) {
+    let lo: [u16; 3] = [65535u16; 3]
+    let hi: [u16; 3] = [0u16; 3]
+    for v in quad {
+        let p: [u16; 3] = [v.pos_x, v.pos_y, v.pos_z]
+        for axis in 0..3u64 {
+            lo[axis] = std.num.min<u16>(lo[axis], p[axis])
+            hi[axis] = std.num.max<u16>(hi[axis], p[axis])
+        }
+    }
+    let cube: [u32; 3] = [x, y, z]
+    let normal_axis: u64 = if face <= FACE_UP { 1u64 } else if face <= FACE_SOUTH { 2u64 } else { 0u64 }
+    for axis in 0..3u64 {
+        let near: u16 = fast_pos_from_block(cube[axis])
+        let far: u16 = fast_pos_from_block(cube[axis] + 1u32)
+        let plane: u16 = if face % 2u8 == 0u8 { near } else { far }
+        assert lo[axis] == (if axis == normal_axis { plane } else { near })
+        assert hi[axis] == (if axis == normal_axis { plane } else { far })
+    }
+    fmt_assert_ccw_normal(quad[0], quad[1], quad[2], face)
+}
+
+test "one open halo voxel exposes exactly the block face behind it on each side of a solid section" {
+    let tbl: BlockModelTable = fmt_make_table()
+    let scratch: MesherScratch = MesherScratch.new()
+    // (face, open halo voxel, block behind it); the two in-plane coordinates differ on purpose.
+    let openings: [(u8, i32, i32, i32, u32, u32, u32); 6] = [
+        (FACE_DOWN, 3i32, -1i32, 11i32, 3u32, 0u32, 11u32),
+        (FACE_UP, 3i32, 16i32, 11i32, 3u32, 15u32, 11u32),
+        (FACE_NORTH, 3i32, 11i32, -1i32, 3u32, 11u32, 0u32),
+        (FACE_SOUTH, 3i32, 11i32, 16i32, 3u32, 11u32, 15u32),
+        (FACE_WEST, -1i32, 3i32, 11i32, 0u32, 3u32, 11u32),
+        (FACE_EAST, 16i32, 3i32, 11i32, 15u32, 3u32, 11u32),
+    ]
+    let sec: PaddedSection18 = PaddedSection18.new()
+    for o in openings {
+        sec.fill_all(FMT_STONE, FMT_STONE_FLAGS, 0xFFu8, TINT_WHITE)
+        sec.set(o.1, o.2, o.3, 0u16, 0u8, 0xFFu8, TINT_WHITE)
+        assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 1u32
+        assert scratch.quad_counts[fast_bucket_index(FAST_PASS_SOLID, o.0)] == 1u32
+        fmt_assert_cube_face(fmt_quad(scratch, FAST_PASS_SOLID, o.0, 0u64), o.0, o.4, o.5, o.6)
+
+        // A custom model behind the opening is drawn by the model path, never as a cube.
+        sec.set(o.4.to_i32(), o.5.to_i32(), o.6.to_i32(), FMT_CUSTOM, FMT_STONE_FLAGS | VOXEL_FLAG_CUSTOM, 0xFFu8, TINT_WHITE)
+        assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 0u32
+    }
+}
+
+test "every face of a lone block has its own geometry and an upright sprite" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let tbl: BlockModelTable = fmt_make_table()
+    let scratch: MesherScratch = MesherScratch.new()
+    sec.fill_light(15u8, 15u8)
+    sec.set(3i32, 7i32, 11i32, FMT_STONE, FMT_STONE_FLAGS, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 6u32
+    for face in 0..FACE_COUNT {
+        let quad: [FastTerrainVertex; 4] = fmt_quad(scratch, FAST_PASS_SOLID, face, 0u64)
+        fmt_assert_cube_face(quad, face, 3u32, 7u32, 11u32)
+        if face >= FACE_NORTH {
+            // v = 200 is the top edge of the stone sprite, v = 400 the bottom edge.
+            for v in quad { assert v.v == (if v.pos_y == fast_pos_from_block(8u32) { 200u16 } else { 400u16 }) }
+        }
+    }
+}
+
+/// Height in sixteenths of the fluid surface of the block at y = 1 above corner `(x, z)`.
+priv fn fmt_surface_height(top: [FastTerrainVertex; 4], x: u32, z: u32) -> u32 {
+    for v in top {
+        if v.pos_x == fast_pos_from_block(x) && v.pos_z == fast_pos_from_block(z) {
+            for h in 0..=16u32 {
+                if v.pos_y == fast_pos_from_sub(16u32 + h) { return h }
+            }
+        }
+    }
+    999u32
+}
+
+test "fluid corners average the touching fluid columns and side faces meet the sloped surface" {
+    let tbl: BlockModelTable = fmt_make_table()
+    let scratch: MesherScratch = MesherScratch.new()
+    let sec: PaddedSection18 = PaddedSection18.new()
+    // Sources (14/16) at (3, 3) and (4, 3), flowing water (10/16) at (3, 4).
+    sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(3i32, 1i32, 4i32, FMT_WATER_FLOW, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    let _: u32 = mesh_section_fast(sec, tbl, 0u16, mut scratch)
+    let top: [FastTerrainVertex; 4] = fmt_quad(scratch, FAST_PASS_TRANSLUCENT, FACE_UP, 0u64)
+    assert fmt_surface_height(top, 3u32, 3u32) == 14u32
+    assert fmt_surface_height(top, 3u32, 4u32) == 12u32
+    assert fmt_surface_height(top, 4u32, 4u32) == 13u32 // (14 + 14 + 10) / 3 = 12.67
+    for face in FACE_NORTH..FACE_COUNT {
+        let bucket: u64 = fast_bucket_index(FAST_PASS_TRANSLUCENT, face)
+        for q in 0..scratch.quad_counts[bucket].to_u64() {
+            for v in fmt_quad(scratch, FAST_PASS_TRANSLUCENT, face, q) {
+                if v.pos_y != fast_pos_from_block(1u32) {
+                    let on_surface: bool = false
+                    for t in 0..3u64 {
+                        for s in fmt_quad(scratch, FAST_PASS_TRANSLUCENT, FACE_UP, t) {
+                            if s.pos_x == v.pos_x && s.pos_y == v.pos_y && s.pos_z == v.pos_z { on_surface = true }
+                        }
+                    }
+                    assert on_surface
+                }
+            }
+        }
+    }
+
+    // A neighbouring column with water above it is full, so the shared edge rises to the block top.
+    sec.clear()
+    sec.set(3i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 2i32, 3i32, FMT_WATER_SRC, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    let _: u32 = mesh_section_fast(sec, tbl, 0u16, mut scratch)
+    let rising: [FastTerrainVertex; 4] = fmt_quad(scratch, FAST_PASS_TRANSLUCENT, FACE_UP, 0u64)
+    assert fmt_surface_height(rising, 3u32, 3u32) == 14u32 && fmt_surface_height(rising, 4u32, 3u32) == 16u32
+
+    // Two unrelated fluids without a family keep their own level.
+    let plain: BlockModelTable = BlockModelTable.with_capacity(4u64)
+    plain.set(1u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_TRANSLUCENT, 0u8, 0u8, 0u8, 14u8))
+    plain.set(2u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_TRANSLUCENT, 0u8, 0u8, 0u8, 6u8))
+    sec.clear()
+    sec.set(3i32, 1i32, 3i32, 1u16, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    sec.set(4i32, 1i32, 3i32, 2u16, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    let _: u32 = mesh_section_fast(sec, plain, 0u16, mut scratch)
+    assert fmt_surface_height(fmt_quad(scratch, FAST_PASS_TRANSLUCENT, FACE_UP, 0u64), 4u32, 3u32) == 14u32
+}
+
+test "emissive blocks light their own faces and other faces take the light of the cell they look into" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let scratch: MesherScratch = MesherScratch.new()
+    let tbl: BlockModelTable = fmt_make_table()
+    tbl.set(12u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_SOLID, 0u8, 1u8, 9u8, 0u8))
+    tbl.set(13u16, block_appearance_uniform(sprite_rect_full(), FAST_PASS_SOLID, 0u8, 1u8, 200u8, 0u8))
+    // Emission 9 and an out of range 200 (clamped to 15), both smooth lit, in the dark.
+    sec.set(2i32, 2i32, 2i32, 12u16, FMT_STONE_FLAGS, 0u8, TINT_WHITE)
+    sec.set(6i32, 2i32, 2i32, 13u16, FMT_STONE_FLAGS, 0u8, TINT_WHITE)
+    assert mesh_section_fast(sec, tbl, 0u16, mut scratch) == 12u32
+    for v in fmt_quad(scratch, FAST_PASS_SOLID, FACE_UP, 0u64) {
+        assert v.light_block == 9u8 * 16u8
+        assert (v.material_bits & (FAST_MAT_EMISSIVE | FAST_MAT_AO)) == (FAST_MAT_EMISSIVE | FAST_MAT_AO)
+    }
+    for v in fmt_quad(scratch, FAST_PASS_SOLID, FACE_UP, 1u64) { assert v.light_block == 240u8 }
+
+    // The emissive voxel flag switches occlusion off: a block at the corner leaves the colour full white.
+    sec.clear()
+    sec.set(5i32, 5i32, 5i32, FMT_GLOW, FMT_STONE_FLAGS | VOXEL_FLAG_EMISSIVE, 0u8, TINT_WHITE)
+    sec.set(4i32, 6i32, 5i32, FMT_STONE, FMT_STONE_FLAGS, 0u8, TINT_WHITE)
+    let _: u32 = mesh_section_fast(sec, tbl, 0u16, mut scratch)
+    for v in fmt_quad(scratch, FAST_PASS_SOLID, FACE_UP, 0u64) {
+        assert v.color_abgr8 == 0xFFFF_FFFFu32 && (v.material_bits & FAST_MAT_AO) == 0u8
+    }
+
+    // A flat lit face takes the light of the cell it looks into, also when that block casts shade.
+    sec.clear()
+    sec.set(5i32, 5i32, 5i32, FMT_LEAVES, VOXEL_FLAG_CUTOUT, pack_light_nibble(1u8, 2u8), TINT_WHITE)
+    sec.set(5i32, 6i32, 5i32, FMT_TINTED_GLASS, FMT_GLASS_FLAGS | VOXEL_FLAG_OCCLUDES_LIGHT, pack_light_nibble(3u8, 7u8), TINT_WHITE)
+    let _: u32 = mesh_section_fast(sec, tbl, 0u16, mut scratch)
+    for v in fmt_quad(scratch, FAST_PASS_CUTOUT_MIPPED, FACE_UP, 0u64) {
+        assert v.light_block == 3u8 * 16u8 && v.light_sky == 7u8 * 16u8
+    }
+}
+
+test "block states past the mc_Entity table get entity 0 and biased positions round to nearest" {
+    let sec: PaddedSection18 = PaddedSection18.new()
+    let scratch: MesherScratch = MesherScratch.new()
+    sec.set(5i32, 5i32, 5i32, FMT_GLASS, FMT_GLASS_FLAGS, 0u8, TINT_WHITE)
+    let entities: [u16; 2] = [77u16, 78u16]
+    assert mesh_section_fast_with_entities(sec, fmt_make_table(), 0u16, true, entities, mut scratch) == 6u32
+    let ids: Vec<u16> = scratch.pack_entities_vec()
+    assert ids.len() == 24u64
+    for id in ids { assert id == 0u16 }
+
+    assert fast_pos_from_biased(-8.0f64 + 0.25f64 / 2048.0f64) == 0u16
+    assert fast_pos_from_biased(-8.0f64 + 0.75f64 / 2048.0f64) == 1u16
 }
 
 test "fast_pack_lighting_u16 exact quantization and non-zero sentinel invariant" {

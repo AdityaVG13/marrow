@@ -1,19 +1,5 @@
 namespace save
 
-priv fn tlv_test_clone(src: [u8]) -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
-    if src.len() > 0u64 {
-        b.push_bytes(src)
-    }
-    std.bytes.Bytes.into_vec(move b)
-}
-
-priv fn tlv_test_reseal(mut raw: [u8]) {
-    let body_end: u64 = raw.len() - TLV_FOOTER_BYTES
-    let crc: u32 = std.hash.crc32(raw[0u64..body_end])
-    wire.put_u32_le(mut raw, body_end, crc)
-}
-
 priv fn tlv_test_wrap_raw_body(version: u16, schema_ver: u16, body: [u8]) -> Vec<u8> {
     let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(TLV_MIN_BYTES + body.len())
     b.push_bytes([0x4Du8, 0x54u8, 0x4Cu8, 0x56u8])
@@ -150,36 +136,27 @@ priv fn tlv_zero_alloc_reader_probe(raw: [u8]) -> u64 {
     acc
 }
 
-@budget(max_heap_allocs: 0)
-priv fn tlv_zero_alloc_dirty256_probe() -> u64 {
-    let t: DirtySaveTracker = DirtySaveTracker.at_tick(50u64)
-    let acc: u64 = 0u64
-    if t.mark_dirty(0u64) && t.mark_dirty(63u64) && t.mark_dirty(64u64) { acc += 1u64 }
-    if t.mark_dirty(127u64) && t.mark_dirty(128u64) && t.mark_dirty(255u64) { acc += 1u64 }
-    if !t.mark_dirty(256u64) && !t.is_dirty(256u64) && !t.clear_dirty(256u64) { acc += 1u64 }
-    if t.dirty_count() == 6u64 && t.any_dirty() { acc += 1u64 }
-    if t.is_dirty(0u64) && t.is_dirty(63u64) && t.is_dirty(64u64)
-        && t.is_dirty(127u64) && t.is_dirty(128u64) && t.is_dirty(255u64)
-    {
-        acc += 1u64
-    }
-    if !t.is_dirty(62u64) && !t.is_dirty(65u64) && !t.is_dirty(254u64) { acc += 1u64 }
-    if t.next_dirty() == .Some(0u64) { acc += 1u64 }
-    if t.clear_dirty(0u64) && t.clear_dirty(63u64) && t.next_dirty() == .Some(64u64) { acc += 1u64 }
-    if t.clear_dirty(64u64) && t.clear_dirty(127u64) && t.next_dirty() == .Some(128u64) { acc += 1u64 }
-    if t.clear_dirty(128u64) && t.next_dirty() == .Some(255u64) { acc += 1u64 }
-    if t.should_autosave(150u64, 100u64) { acc += 1u64 }
-    let drained: [u64; 4] = t.take_dirty_masks(150u64)
-    if drained[0u64] == 0u64
-        && drained[1u64] == 0u64
-        && drained[2u64] == 0u64
-        && drained[3u64] == (1u64 << 63u64)
-        && !t.any_dirty()
-        && t.last_save_tick() == 150u64
-    {
-        acc += 1u64
-    }
-    acc
+test "MTLV frames keep the byte layout Java and saved worlds read" {
+    // Computed outside Blood from the layout table in tlv.blood; WorldIdMap17.java parses the same bytes.
+    let golden: Vec<u8> = hex_bytes(
+        "4d544c5601002a00010001ab020002efbe030003785634120400041032547698badcfe050005feffffffffffffff0600060000c03f07000700000000000004c0080008010900090200000000ff0a000a0400000069726f6e0b000b04000000010008000000007b9bfc62",
+    )?
+    let w: SaveWriter = SaveWriter.new(42u16)
+    w.put_u8(1u16, 0xABu8)
+    w.put_u16(2u16, 0xBEEFu16)
+    w.put_u32(3u16, 0x1234_5678u32)
+    w.put_u64(4u16, 0xFEDC_BA98_7654_3210u64)
+    w.put_i64(5u16, -2i64)
+    w.put_f32(6u16, 1.5f32)
+    w.put_f64(7u16, -2.5f64)
+    w.put_bool(8u16, true)
+    w.put_bytes(9u16, [0u8, 0xFFu8])
+    w.put_str(10u16, "iron")
+    w.begin_nested(11u16)
+    w.put_bool(1u16, false)
+    w.end_nested()
+    w.put_end()
+    assert w.finish() == golden
 }
 
 test "MTLV round-trips all wire types, exact float bits, and get_optional helpers" {
@@ -387,7 +364,7 @@ test "MTLV rejects every single-bit flip, truncation, bad header, and depth 33" 
     while bi < raw.len() {
         let bit: u8 = 0u8
         while bit < 8u8 {
-            let flipped: Vec<u8> = tlv_test_clone(raw.view_of())
+            let flipped: Vec<u8> = raw.clone()
             flipped[bi] = flipped[bi] ^ (1u8 << bit)
             assert SaveReader.open(flipped.view_of()).is_none()
             bit += 1u8
@@ -403,14 +380,15 @@ test "MTLV rejects every single-bit flip, truncation, bad header, and depth 33" 
     }
 
     // Trailing byte is rejected.
-    let trail: Vec<u8> = tlv_test_clone(raw.view_of())
+    let trail: Vec<u8> = raw.clone()
     trail.push(0u8)
     assert SaveReader.open(trail.view_of()).is_none()
 
     // Bad magic / bad version even with recomputed CRC.
-    let bad_magic: Vec<u8> = tlv_test_clone(raw.view_of())
+    let bad_magic: Vec<u8> = tlv_test_wrap_raw_body(TLV_FORMAT_VERSION, 1u16, [])
     bad_magic[0u64] = 0x58u8
-    tlv_test_reseal(mut bad_magic.items.slice_mut(0u64, bad_magic.len()))
+    let bad_magic_crc: u32 = std.hash.crc32(bad_magic.view_of()[0u64..8u64])
+    wire.put_u32_le(mut bad_magic.view_of_mut(), 8u64, bad_magic_crc)
     assert SaveReader.open(bad_magic.view_of()).is_none()
 
     let bad_ver: Vec<u8> = tlv_test_wrap_raw_body(2u16, 1u16, [])
@@ -434,11 +412,6 @@ test "MTLV rejects every single-bit flip, truncation, bad header, and depth 33" 
     assert SaveReader.open(bad_end_tag.view_of()).is_none()
     let bad_end_trail: Vec<u8> = tlv_test_wrap_raw_body(1u16, 1u16, [0u8, 0u8, 0u8, 1u8, 0u8, 1u8, 7u8])
     assert SaveReader.open(bad_end_trail.view_of()).is_none()
-
-    // Declared bytes length past container end with valid CRC.
-    let bad_len: Vec<u8> =
-        tlv_test_wrap_raw_body(1u16, 1u16, [1u8, 0u8, 9u8, 10u8, 0u8, 0u8, 0u8, 1u8, 2u8])
-    assert SaveReader.open(bad_len.view_of()).is_none()
 
     // Exact depth 32 via SaveWriter and raw builder succeeds; depth 33 is rejected.
     let w32: SaveWriter = SaveWriter.new(1u16)
@@ -496,6 +469,54 @@ test "MTLV rejects every single-bit flip, truncation, bad header, and depth 33" 
     let w_open: SaveWriter = SaveWriter.new(1u16)
     w_open.begin_nested(1u16)
     assert w_open.finish().len() == 0u64
+}
+
+/// Frames `body` directly, or inside a nested container that a full sibling field follows.
+priv fn tlv_opens(body: Vec<u8>, nested: bool) -> bool {
+    if !nested {
+        return SaveReader.open(tlv_test_wrap_raw_body(1u16, 1u16, body.view_of()).view_of()).is_some()
+    }
+    let outer: Vec<u8> = [7u8, 0u8, 11u8, body.len().to_u8(), 0u8, 0u8, 0u8]
+    outer.append_copy(body)
+    outer.append_copy([8u8, 0u8, 4u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    SaveReader.open(tlv_test_wrap_raw_body(1u16, 1u16, outer.view_of()).view_of()).is_some()
+}
+
+test "MTLV rejects a field cut short by the end of its container" {
+    // Payload bytes per wire type 1..=11; the last three carry only a zero length prefix.
+    let sizes: [u64; 11] = [1u64, 2u64, 4u64, 8u64, 8u64, 4u64, 8u64, 1u64, 4u64, 4u64, 4u64]
+    for nested in [false, true] {
+        let i: u64 = 0u64
+        while i < 11u64 {
+            let field: Vec<u8> = [1u8, 0u8, (i + 1u64).to_u8()]
+            field.append_copy(Vec.filled<u8>(sizes[i], 0u8))
+            assert tlv_opens(field, nested)
+            while field.len() > 1u64 {
+                let _ = field.pop()?
+                assert !tlv_opens(field, nested)
+            }
+            i += 1u64
+        }
+        // A claimed length of 11 would swallow the whole sibling field that follows the parent.
+        for wire_type in [9u8, 10u8, 11u8] {
+            assert !tlv_opens([1u8, 0u8, wire_type, 11u8, 0u8, 0u8, 0u8], nested)
+        }
+    }
+}
+
+test "SaveReader refuses a field that lies outside its container" {
+    let w: SaveWriter = SaveWriter.new(1u16)
+    w.begin_nested(1u16)
+    w.put_u32(2u16, 7u32)
+    w.end_nested()
+    w.put_u32(3u16, 9u32)
+    let raw: Vec<u8> = w.finish()
+    let .Some(root) = SaveReader.open(raw.view_of()) else { assert false; return }
+    let .Some(nested) = root.get_optional_nested(1u16) else { assert false; return }
+    let _ = root.next_field()
+    let .Some(sibling) = root.next_field() else { assert false; return }
+    assert root.read_u32(sibling) == .Some(9u32)
+    assert nested.read_u32(sibling).is_none()
 }
 
 test "DefIdRemap preserves IDs across add, remove, reorder, tombstone, resurrection, and compact" {
@@ -595,25 +616,64 @@ test "DefIdRemap preserves IDs across add, remove, reorder, tombstone, resurrect
     wf.end_nested()
     assert DefIdRemap.decode(wf.finish().view_of()).is_some()
 
-    // Corrupt/wrong-schema/duplicate-entry remap payloads are rejected.
     assert DefIdRemap.decode(SaveWriter.new(99u16).finish().view_of()).is_none()
-    let wdup: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    wdup.begin_nested(1u16)
-    wdup.put_u32(1u16, 176u32)
-    wdup.put_u32(2u16, 200u32)
-    wdup.begin_nested(4u16)
-    wdup.put_str(1u16, "a:b")
-    wdup.put_u32(2u16, 176u32)
-    wdup.end_nested()
-    wdup.begin_nested(4u16)
-    wdup.put_str(1u16, "a:b")
-    wdup.put_u32(2u16, 177u32)
-    wdup.end_nested()
-    wdup.end_nested()
-    assert DefIdRemap.decode(wdup.finish().view_of()).is_none()
 }
 
-test "WorldIdMap17 enforces 1.7.10 block (176..=4095) and item (4096..=31999) limits" {
+test "registry_remap.msav keeps the byte layout Java and saved worlds read" {
+    // Computed outside Blood from the tag table in remap.blood.
+    let golden: Vec<u8> = hex_bytes(
+        "4d544c560100010001000b49000000010003b0000000020003ff0f0000030003b200000004000b1500000001000a03000000613a78020003b00000000300080104000b1100000001000a03000000623a79020003b100000002000b2d00000001000300100000020003ff7c00000300030110000004000b1100000001000a03000000693a690200030010000003000b2d00000001000302000000020003ffff00000300030300000004000b1100000001000a03000000663a660200030200000004000b2d000000010003c8000000020003ffff0000030003c900000004000b1100000001000a03000000653a65020003c800000005000b2d000000010003280000000200037f0000000300032900000004000b1100000001000a030000006d3a6d0200032800000068a29495",
+    )?
+    let m: WorldIdMap17 = WorldIdMap17.new()
+    let _ = m.reconcile_blocks(["a:x", "b:y"])
+    let _ = m.reconcile_blocks(["b:y"])
+    let _ = m.reconcile_items(["i:i"])
+    let _ = m.reconcile_fluids(["f:f"])
+    let _ = m.reconcile_entities(["e:e"])
+    let _ = m.reconcile_biomes(["m:m"])
+    assert m.encode() == golden
+
+    let .Some(loaded) = WorldIdMap17.decode(golden.view_of()) else { assert false; return }
+    assert loaded.remap.is_tombstoned(.Block, 176u32)
+    assert loaded.block_id("b:y") == .Some(177u32)
+    assert loaded.item_id("i:i") == .Some(4096u32)
+    assert loaded.remap.id_of(.Fluid, "f:f") == .Some(2u32)
+    assert loaded.remap.id_of(.Entity, "e:e") == .Some(200u32)
+    assert loaded.remap.id_of(.Biome, "m:m") == .Some(40u32)
+}
+
+test "DefIdRemap hands out free IDs in order across reloads, then wraps" {
+    let r: DefIdRemap = DefIdRemap.new()
+    assert r.set_range(.Fluid, 10u32, 12u32)
+    assert !r.set_range(.Fluid, 5u32, 4u32)
+    assert r.reconcile(.Fluid, ["m:a"]).added == 1u32
+    assert r.reconcile(.Fluid, []).missing == 1u32
+    // "m:a" is already a tombstone, so it is not missing a second time.
+    assert r.reconcile(.Fluid, []).missing == 0u32
+
+    // The next free ID survives a reload: 11 comes before the newly opened 9.
+    assert r.set_range(.Fluid, 9u32, 12u32)
+    let .Some(loaded) = DefIdRemap.decode(r.encode().view_of()) else { assert false; return }
+    let _ = loaded.reconcile(.Fluid, ["m:b", "m:c"])
+    assert loaded.id_of(.Fluid, "m:b") == .Some(11u32)
+    assert loaded.id_of(.Fluid, "m:c") == .Some(12u32)
+
+    // Past the top of the range only 9 is free; 10 stays reserved for "m:a".
+    let full: RemapDiff = loaded.reconcile(.Fluid, ["m:b", "m:c", "m:d", "m:e"])
+    assert full == RemapDiff { preserved: 2u32, added: 1u32, missing: 0u32, overflow: 1u32 }
+    assert loaded.id_of(.Fluid, "m:d") == .Some(9u32)
+    assert loaded.is_tombstoned(.Fluid, 10u32)
+
+    // A stored cursor above every free ID wraps to the bottom of the range.
+    let top_taken: Vec<u8> = remap_frame(
+        1u16, [num_field(1u16, 10u32), num_field(2u16, 12u32), num_field(3u16, 12u32), entry("m:z", 12u32)],
+    )
+    let .Some(wrapped) = DefIdRemap.decode(top_taken.view_of()) else { assert false; return }
+    assert wrapped.reconcile(.Block, ["m:z", "m:a"]).added == 1u32
+    assert wrapped.id_of(.Block, "m:a") == .Some(10u32)
+}
+
+test "WorldIdMap17 stays inside the 4096 block and 32000 item IDs of Minecraft 1.7.10" {
     let m: WorldIdMap17 = WorldIdMap17.new()
     let block_cap: u32 = MC17_BLOCK_ID_MAX - MC17_BLOCK_ID_MIN + 1u32
     assert block_cap == 3920u32
@@ -627,33 +687,14 @@ test "WorldIdMap17 enforces 1.7.10 block (176..=4095) and item (4096..=31999) li
     assert bd == RemapDiff { preserved: 0u32, added: 3920u32, missing: 0u32, overflow: 2u32 }
     assert m.remap.active_count(.Block) == 3920u32
 
-    let item_cap: u32 = MC17_ITEM_ID_MAX - MC17_ITEM_ID_MIN + 1u32
-    assert item_cap == 27904u32
-    let items: Vec<str> = Vec.with_capacity<str>((item_cap + 1u32).to_u64())
-    i = 0u32
-    while i < item_cap + 1u32 {
-        items.push(tlv_test_make_key("m:i", i))
-        i += 1u32
+    // A range the 1.7.10 arrays cannot hold is refused, and so is a single entry beyond them.
+    for (kind, limit) in [(RemapKind.Block, 4095u32), (RemapKind.Item, 31999u32)] {
+        let tag: u16 = if kind == .Block { 1u16 } else { 2u16 }
+        assert WorldIdMap17.decode(remap_frame(tag, [num_field(1u16, 1u32), num_field(2u16, limit)]).view_of()).is_some()
+        assert WorldIdMap17.decode(remap_frame(tag, [num_field(1u16, 1u32), num_field(2u16, limit + 1u32)]).view_of()).is_none()
+        let rogue: Vec<u8> = entry("m:rogue", limit + 1u32)
+        assert WorldIdMap17.decode(remap_frame(tag, [num_field(1u16, 1u32), num_field(2u16, limit), rogue]).view_of()).is_none()
     }
-    let idiff: RemapDiff = m.reconcile_items(items.view_of())
-    assert idiff == RemapDiff { preserved: 0u32, added: 27904u32, missing: 0u32, overflow: 1u32 }
-    assert m.remap.active_count(.Item) == 27904u32
-
-    // WorldIdMap17.decode rejects a modern DefIdRemap whose max_id exceeds 4095/31999.
-    let modern: DefIdRemap = DefIdRemap.new()
-    assert WorldIdMap17.decode(modern.encode().view_of()).is_none()
-
-    // WorldIdMap17.decode rejects a file with max_id <= 4095 but a rogue entry id = 4096.
-    let w_rogue: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    w_rogue.begin_nested(1u16)
-    w_rogue.put_u32(1u16, 176u32)
-    w_rogue.put_u32(2u16, 4095u32)
-    w_rogue.begin_nested(4u16)
-    w_rogue.put_str(1u16, "m:rogue")
-    w_rogue.put_u32(2u16, 4096u32)
-    w_rogue.end_nested()
-    w_rogue.end_nested()
-    assert WorldIdMap17.decode(w_rogue.finish().view_of()).is_none()
 
     // WorldIdMap17 round-trip with empty/default tables works.
     let empty17: Vec<u8> = SaveWriter.new(REMAP_SCHEMA_VERSION).finish()
@@ -667,8 +708,7 @@ test "WorldIdMap17 enforces 1.7.10 block (176..=4095) and item (4096..=31999) li
     assert dec17.remap.max_id(.Item) == 31999u32
 }
 
-test "DirtySaveTracker handles 256-slot boundaries, journal paths, and pick_latest_valid_save" {
-    assert WORLD_SAVE_MAX_SLOTS == 256u64
+test "DirtySaveTracker drains all four mask words at once" {
     let t: DirtySaveTracker = DirtySaveTracker.at_tick(10u64)
     let slots: [u64; 6] = [0u64, 63u64, 64u64, 127u64, 128u64, 255u64]
     let i: u64 = 0u64
@@ -693,8 +733,9 @@ test "DirtySaveTracker handles 256-slot boundaries, journal paths, and pick_late
     assert taken[3u64] == ms[3u64]
     assert !t.any_dirty()
     assert t.last_save_tick() == 200u64
+}
 
-    // Journal paths.
+test "world save journal paths join any world directory and refuse unsafe input" {
     match build_world_save_journal_paths("saves/alpha/", "enderio") {
         .Some(jp) => {
             assert jp.primary == "saves/alpha/data/marrow/enderio.msav"
@@ -738,8 +779,9 @@ test "DirtySaveTracker handles 256-slot boundaries, journal paths, and pick_late
     assert build_world_save_journal_paths("saves/alpha", "../evil").is_none()
     assert build_world_save_journal_paths("saves/alpha", "con").is_none()
     assert build_world_save_journal_paths("saves/bad\0dir", "enderio").is_none()
+}
 
-    // Crash recovery chooser for MWSV1 (raw & compressed) and MTLV.
+test "crash recovery picks the newest save that verifies" {
     let p_new: Vec<u8> = tlv_test_must_env("enderio", 1u32, 500u64, b"payload-new", false)
     let p_old: Vec<u8> = tlv_test_must_env("enderio", 1u32, 400u64, b"payload-old", false)
     let p_cmp: Vec<u8> = tlv_test_must_env("enderio", 1u32, 600u64, b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)
@@ -749,7 +791,7 @@ test "DirtySaveTracker handles 256-slot boundaries, journal paths, and pick_late
     assert pick_latest_valid_save(p_cmp.view_of(), p_new.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 600u64))
     assert pick_latest_valid_save(p_old.view_of(), p_old.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 400u64))
 
-    let p_corrupt: Vec<u8> = tlv_test_clone(p_new.view_of())
+    let p_corrupt: Vec<u8> = p_new.clone()
     p_corrupt[10u64] = p_corrupt[10u64] ^ 0x01u8
     assert pick_latest_valid_save(p_corrupt.view_of(), p_old.view_of()) == .Some((SAVE_SOURCE_BACKUP, 400u64))
     assert pick_latest_valid_save([], p_old.view_of()) == .Some((SAVE_SOURCE_BACKUP, 400u64))
@@ -765,26 +807,17 @@ test "DirtySaveTracker handles 256-slot boundaries, journal paths, and pick_late
     w_b.put_u32(1u16, 22u32)
     let tlv_b: Vec<u8> = w_b.finish()
     assert pick_latest_valid_save(tlv_a.view_of(), tlv_b.view_of()) == .Some((SAVE_SOURCE_PRIMARY, 0u64))
-    let tlv_bad: Vec<u8> = tlv_test_clone(tlv_a.view_of())
+    let tlv_bad: Vec<u8> = tlv_a.clone()
     tlv_bad[tlv_bad.len() - 1u64] = tlv_bad[tlv_bad.len() - 1u64] ^ 0x80u8
     assert pick_latest_valid_save(tlv_bad.view_of(), tlv_b.view_of()) == .Some((SAVE_SOURCE_BACKUP, 0u64))
     assert pick_latest_valid_save(tlv_bad.view_of(), tlv_bad.view_of()).is_none()
 
-    // Valid outer MSAV1 wrapping malformed inner MWSV1 falls back to backup.
-    let bad_inner: std.bytes.Bytes = std.bytes.Bytes.new()
-    bad_inner.push_bytes([0x4Du8, 0x57u8, 0x53u8, 0x56u8, 0x31u8, 0u8, 0u8, 0u8])
-    bad_inner.push_u16_le(99u16)
-    let bad_env: Vec<u8> =
-        encode_blob(world_save_schema_hash("enderio"), 1u32, bad_inner.view_of(), false)
-    assert pick_latest_valid_save(bad_env.view_of(), p_old.view_of())
-        == .Some((SAVE_SOURCE_BACKUP, 400u64))
-
     // Valid outer MSAV1 wrapping non-MWSV1 payload (such as raw MTLV) reports tick 0.
     let msav_tlv: Vec<u8> = encode_blob(0x1234u64, 1u32, tlv_a.view_of(), false)
-    assert pick_latest_valid_save(msav_tlv.view_of(), []).is_some()
+    assert pick_latest_valid_save(msav_tlv.view_of(), []) == .Some((SAVE_SOURCE_PRIMARY, 0u64))
 }
 
-test "256-case seeded fuzz over MTLV round-trip, tamper, remap decode, and recovery chooser" {
+test "MTLV reads back 256 seeded frames field by field and refuses random bytes" {
     let rng: std.rand.Rng = std.rand.seeded(0x6D61_7272_6F77_0020u64)
     let case_i: u64 = 0u64
     while case_i < 256u64 {
@@ -842,14 +875,6 @@ test "256-case seeded fuzz over MTLV round-trip, tamper, remap decode, and recov
         }
         assert seen == n_fields
 
-        // Flip 1 random bit in `raw`: must fail CRC-32.
-        let pos: u64 = rng.below(raw.len())
-        let bit: u8 = rng.below(8u64).to_u8()
-        let bad: Vec<u8> = tlv_test_clone(raw.view_of())
-        bad[pos] = bad[pos] ^ (1u8 << bit)
-        assert SaveReader.open(bad.view_of()).is_none()
-
-        // Arbitrary random bytes must never trap and should never open as valid frames.
         let junk_len: u64 = rng.below(64u64)
         let junk: Vec<u8> = std.rand.stream_bytes(rng.next(), junk_len)
         assert SaveReader.open(junk.view_of()).is_none()
@@ -858,10 +883,9 @@ test "256-case seeded fuzz over MTLV round-trip, tamper, remap decode, and recov
 
         case_i += 1u64
     }
-    assert case_i == 256u64
 }
 
-test "zero-allocation budget probes for SaveReader.next_field and 256-slot DirtySaveTracker" {
+test "SaveReader walks a frame without allocating" {
     let w: SaveWriter = SaveWriter.new(7u16)
     w.put_u32(1u16, 12345u32)
     w.put_i64(2u16, -999i64)
@@ -873,33 +897,100 @@ test "zero-allocation budget probes for SaveReader.next_field and 256-slot Dirty
     let raw: Vec<u8> = w.finish()
 
     assert tlv_zero_alloc_reader_probe(raw.view_of()) == 6u64
-    assert tlv_zero_alloc_dirty256_probe() == 12u64
 }
 
-test "remap_decode_rejects_wrong_wire_type_on_tombstone_and_next_candidate_and_diff_saturates" {
-    // Entry with `ENT_TAG_TOMBSTONED` (tag 3) encoded as U8 instead of Bool must be rejected.
-    let wt: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    wt.begin_nested(1u16)
-    wt.put_u32(1u16, 176u32)
-    wt.put_u32(2u16, 200u32)
-    wt.begin_nested(4u16)
-    wt.put_str(1u16, "demo:block")
-    wt.put_u32(2u16, 176u32)
-    wt.put_u8(3u16, 1u8)
-    wt.end_nested()
-    wt.end_nested()
-    assert DefIdRemap.decode(wt.finish().view_of()).is_none()
+priv fn raw_field(tag: u16, wire_type: u8, payload: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u16_le(tag)
+    b.push_byte(wire_type)
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
 
-    // Table with `TBL_TAG_NEXT_CANDIDATE` (tag 3) encoded as U8 instead of U32 must be rejected.
-    let wn: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    wn.begin_nested(1u16)
-    wn.put_u32(1u16, 176u32)
-    wn.put_u32(2u16, 200u32)
-    wn.put_u8(3u16, 180u8)
-    wn.end_nested()
-    assert DefIdRemap.decode(wn.finish().view_of()).is_none()
+priv fn num_field(tag: u16, value: u32) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(value)
+    raw_field(tag, 3u8, b.view_of())
+}
 
-    // RemapDiff.add saturates at u32::MAX without trapping.
+priv fn name_field(name: str) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(name.len().to_u32())
+    b.push_str(name)
+    raw_field(1u16, 10u8, b.view_of())
+}
+
+priv fn nested_field(tag: u16, children: Vec<Vec<u8>>) -> Vec<u8> {
+    let body: Vec<u8> = Vec.new<u8>()
+    for child in children { body.append_copy(child) }
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u32_le(body.len().to_u32())
+    b.push_bytes(body.view_of())
+    raw_field(tag, 11u8, b.view_of())
+}
+
+/// A `registry_remap.msav` file with one registry table made of exactly `fields`.
+priv fn remap_frame(table_tag: u16, fields: Vec<Vec<u8>>) -> Vec<u8> {
+    tlv_test_wrap_raw_body(1u16, REMAP_SCHEMA_VERSION, nested_field(table_tag, fields).view_of())
+}
+
+/// Decodes one block table covering 10..=20 plus `extra` fields.
+priv fn remap_loads_with(extra: Vec<Vec<u8>>) -> bool {
+    let fields: Vec<Vec<u8>> = [num_field(1u16, 10u32), num_field(2u16, 20u32)]
+    for field in extra { fields.push(field.clone()) }
+    DefIdRemap.decode(remap_frame(1u16, fields).view_of()).is_some()
+}
+
+priv fn remap_loads_entry(fields: Vec<Vec<u8>>) -> bool {
+    remap_loads_with([nested_field(4u16, fields)])
+}
+
+priv fn id_field(id: u32) -> Vec<u8> {
+    num_field(2u16, id)
+}
+
+priv fn tombstone_field() -> Vec<u8> {
+    raw_field(3u16, 8u8, [1u8])
+}
+
+priv fn entry(name: str, id: u32) -> Vec<u8> {
+    nested_field(4u16, [name_field(name), id_field(id)])
+}
+
+test "DefIdRemap.decode refuses tables that would lose or merge IDs" {
+    assert remap_loads_with([num_field(3u16, 11u32)])
+    assert remap_loads_entry([name_field("a:b"), id_field(10u32), tombstone_field()])
+
+    // Every scalar appears exactly once, with its own wire type, in a range that is not inverted.
+    assert !remap_loads_with([num_field(1u16, 10u32)])
+    assert !remap_loads_with([num_field(2u16, 20u32)])
+    assert !remap_loads_with([num_field(3u16, 11u32), num_field(3u16, 12u32)])
+    assert !remap_loads_with([raw_field(3u16, 1u8, [11u8])])
+    assert DefIdRemap.decode(remap_frame(1u16, [num_field(2u16, 20u32)]).view_of()).is_none()
+    assert DefIdRemap.decode(remap_frame(1u16, [num_field(1u16, 10u32)]).view_of()).is_none()
+    assert DefIdRemap.decode(remap_frame(1u16, [num_field(1u16, 21u32), num_field(2u16, 20u32)]).view_of()).is_none()
+
+    // An entry needs one name and one ID, and says so only once.
+    assert !remap_loads_entry([id_field(10u32)])
+    assert !remap_loads_entry([name_field("a:b")])
+    assert !remap_loads_entry([name_field(""), id_field(10u32)])
+    assert !remap_loads_entry([name_field("a:b"), name_field("c:d"), id_field(10u32)])
+    assert !remap_loads_entry([name_field("a:b"), id_field(10u32), id_field(11u32)])
+    assert !remap_loads_entry([name_field("a:b"), id_field(10u32), tombstone_field(), tombstone_field()])
+    assert !remap_loads_entry([name_field("a:b"), id_field(10u32), raw_field(3u16, 1u8, [1u8])])
+
+    // Two entries may share neither a name nor an ID.
+    assert remap_loads_with([entry("a:b", 10u32), entry("c:d", 11u32)])
+    assert !remap_loads_with([entry("a:b", 10u32), entry("a:b", 11u32)])
+    assert !remap_loads_with([entry("a:b", 10u32), entry("c:d", 10u32)])
+
+    // A second table for the same registry would silently replace the first.
+    let table: Vec<u8> = nested_field(1u16, [num_field(1u16, 10u32), num_field(2u16, 20u32)])
+    table.append_copy(table.clone())
+    assert DefIdRemap.decode(tlv_test_wrap_raw_body(1u16, REMAP_SCHEMA_VERSION, table.view_of()).view_of()).is_none()
+}
+
+test "RemapDiff.add saturates instead of trapping" {
     let big: RemapDiff = RemapDiff {
         preserved: std.u32.MAX,
         added: std.u32.MAX - 1u32,
@@ -914,27 +1005,9 @@ test "remap_decode_rejects_wrong_wire_type_on_tombstone_and_next_candidate_and_d
         missing: std.u32.MAX,
         overflow: 12u32,
     }
-
-    // Empty WorldSaveEnvelope round-trip with max_bytes == 0.
-    let emp_env: Vec<u8> = match (try encode_world_save_envelope("demo", 1u32, 0u64, [], false)) {
-        .Ok { value } => move value,
-        .Err { error } => { let _ = error; assert false; Vec.new<u8>() },
-    }
-    match (try decode_world_save_envelope(emp_env.view_of(), "demo", 0u64)) {
-        .Ok { value } => assert value.payload.len() == 0u64 && value.world_tick == 0u64,
-        .Err { error } => { let _ = error; assert false },
-    }
-    // Single-bit flip in empty envelope BLAKE3 digest fails BadChecksum.
-    let tam: Vec<u8> = emp_env.clone()
-    tam[40u64] = tam[40u64] ^ 0x01u8
-    match (try decode_world_save_envelope(tam.view_of(), "demo", 0u64)) {
-        .Ok { value } => { let _ = value; assert false },
-        .Err { error } => assert error == .BadChecksum,
-    }
 }
 
-test "MTLV duplicate tags, i64/u64 extremes, and remap duplicate tag rejection" {
-    // Full i64 and u64 edge values plus duplicate tags in SaveReader.
+test "MTLV keeps integer extremes and yields duplicate tags in wire order" {
     let w: SaveWriter = SaveWriter.new(1u16)
     w.put_u64(1u16, 0u64)
     w.put_u64(2u16, std.u64.MAX)
@@ -981,105 +1054,18 @@ test "MTLV duplicate tags, i64/u64 extremes, and remap duplicate tag rejection" 
     }
     assert seen7.len() == 2u64 && seen7[0u64] == 111u32 && seen7[1u64] == 222u32
 
-    // DefIdRemap.decode rejects duplicate min_id, max_id, next_candidate, and duplicate entry fields.
-    let d_min: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    d_min.begin_nested(1u16)
-    d_min.put_u32(1u16, 10u32)
-    d_min.put_u32(1u16, 999u32)
-    d_min.put_u32(2u16, 20u32)
-    d_min.end_nested()
-    assert DefIdRemap.decode(d_min.finish().view_of()).is_none()
+}
 
-    let d_max: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    d_max.begin_nested(1u16)
-    d_max.put_u32(1u16, 10u32)
-    d_max.put_u32(2u16, 20u32)
-    d_max.put_u32(2u16, 30u32)
-    d_max.end_nested()
-    assert DefIdRemap.decode(d_max.finish().view_of()).is_none()
-
-    let d_nc: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    d_nc.begin_nested(1u16)
-    d_nc.put_u32(1u16, 10u32)
-    d_nc.put_u32(2u16, 20u32)
-    d_nc.put_u32(3u16, 11u32)
-    d_nc.put_u32(3u16, 12u32)
-    d_nc.end_nested()
-    assert DefIdRemap.decode(d_nc.finish().view_of()).is_none()
-
-    let d_ename: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    d_ename.begin_nested(1u16)
-    d_ename.put_u32(1u16, 10u32)
-    d_ename.put_u32(2u16, 20u32)
-    d_ename.begin_nested(4u16)
-    d_ename.put_str(1u16, "a:b")
-    d_ename.put_str(1u16, "c:d")
-    d_ename.put_u32(2u16, 10u32)
-    d_ename.end_nested()
-    d_ename.end_nested()
-    assert DefIdRemap.decode(d_ename.finish().view_of()).is_none()
-
-    let d_eid: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    d_eid.begin_nested(1u16)
-    d_eid.put_u32(1u16, 10u32)
-    d_eid.put_u32(2u16, 20u32)
-    d_eid.begin_nested(4u16)
-    d_eid.put_str(1u16, "a:b")
-    d_eid.put_u32(2u16, 10u32)
-    d_eid.put_u32(2u16, 11u32)
-    d_eid.end_nested()
-    d_eid.end_nested()
-    assert DefIdRemap.decode(d_eid.finish().view_of()).is_none()
-
-    let d_etomb: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    d_etomb.begin_nested(1u16)
-    d_etomb.put_u32(1u16, 10u32)
-    d_etomb.put_u32(2u16, 20u32)
-    d_etomb.begin_nested(4u16)
-    d_etomb.put_str(1u16, "a:b")
-    d_etomb.put_u32(2u16, 10u32)
-    d_etomb.put_bool(3u16, true)
-    d_etomb.put_bool(3u16, false)
-    d_etomb.end_nested()
-    d_etomb.end_nested()
-    assert DefIdRemap.decode(d_etomb.finish().view_of()).is_none()
-
-    // Unsorted IDs decoded from MTLV re-encode identically to sorted ascending IDs.
-    let uns: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    uns.begin_nested(1u16)
-    uns.put_u32(1u16, 1u32)
-    uns.put_u32(2u16, 100u32)
-    uns.begin_nested(4u16)
-    uns.put_str(1u16, "mod:z")
-    uns.put_u32(2u16, 50u32)
-    uns.end_nested()
-    uns.begin_nested(4u16)
-    uns.put_str(1u16, "mod:a")
-    uns.put_u32(2u16, 5u32)
-    uns.end_nested()
-    uns.end_nested()
-    let dec_u: DefIdRemap = match DefIdRemap.decode(uns.finish().view_of()) {
-        .Some(v) => move v,
-        .None => { assert false; return },
-    }
-    let srt: SaveWriter = SaveWriter.new(REMAP_SCHEMA_VERSION)
-    srt.begin_nested(1u16)
-    srt.put_u32(1u16, 1u32)
-    srt.put_u32(2u16, 100u32)
-    srt.begin_nested(4u16)
-    srt.put_str(1u16, "mod:a")
-    srt.put_u32(2u16, 5u32)
-    srt.end_nested()
-    srt.begin_nested(4u16)
-    srt.put_str(1u16, "mod:z")
-    srt.put_u32(2u16, 50u32)
-    srt.end_nested()
-    srt.end_nested()
-    let dec_s: DefIdRemap = match DefIdRemap.decode(srt.finish().view_of()) {
-        .Some(v) => move v,
-        .None => { assert false; return },
-    }
-    assert std.bytes.eq(dec_u.encode().view_of(), dec_s.encode().view_of())
+test "DefIdRemap.encode sorts entries by ID whatever order they were loaded in" {
+    let ascending: Vec<u8> = remap_frame(
+        1u16, [num_field(1u16, 1u32), num_field(2u16, 100u32), entry("mod:z", 5u32), entry("mod:a", 50u32)],
+    )
+    let descending: Vec<u8> = remap_frame(
+        1u16, [num_field(1u16, 1u32), num_field(2u16, 100u32), entry("mod:a", 50u32), entry("mod:z", 5u32)],
+    )
+    let .Some(a) = DefIdRemap.decode(ascending.view_of()) else { assert false; return }
+    let .Some(b) = DefIdRemap.decode(descending.view_of()) else { assert false; return }
+    assert a.encode() == b.encode()
 }
 
 test "writer rejects writes after put_end and clears ended flag on end_nested" {

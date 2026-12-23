@@ -235,6 +235,66 @@ priv fn pgr_t_assert_v3_bits_eq(a: math.V3, b: math.V3) {
     assert a.z.to_bits() == b.z.to_bits()
 }
 
+// Start and end of the next identifier at or after `from`; both equal at the closing brace.
+priv fn pgr_t_next_ident(block: [u8], from: u64) -> (u64, u64) {
+    let start: u64 = from
+    while block[start] != 125u8 && (block[start] <= 32u8 || block[start] == 59u8) {
+        start += 1u64
+    }
+    let end: u64 = start
+    while block[end] > 32u8 && block[end] != 59u8 && block[end] != 125u8 {
+        end += 1u64
+    }
+    (start, end)
+}
+
+// Where a GLSL compiler puts `field`: std140 aligns scalars to 4 bytes, `ivec2` to 8, and `vec4` and
+// `mat4` to 16.
+priv fn pgr_t_std140_offset(block: [u8], field: str) -> u64 {
+    let at: u64 = 0u64
+    while block[at] != 123u8 {
+        at += 1u64
+    }
+    at += 1u64
+    let offset: u64 = 0u64
+    loop {
+        let ty: (u64, u64) = pgr_t_next_ident(block, at)
+        if ty.0 == ty.1 {
+            return std.u64.MAX
+        }
+        let name: (u64, u64) = pgr_t_next_ident(block, ty.1)
+        let type_name: str = std.text.from_utf8_lossy(block[ty.0..ty.1])
+        let size: u64 = match type_name {
+            "mat4" => 64u64,
+            "vec4" => 16u64,
+            "ivec2" => 8u64,
+            _ => 4u64,
+        }
+        let align: u64 = if size == 64u64 { 16u64 } else { size }
+        offset = (offset + align - 1u64) / align * align
+        if std.text.from_utf8_lossy(block[name.0..name.1]) == field {
+            return offset
+        }
+        offset += size
+        at = name.1
+    }
+    std.u64.MAX
+}
+
+priv fn pgr_t_assert_std140_fields(
+    block: [u8],
+    packed: [u8],
+    fields: [(str, u32)],
+) needs { std.test.Asserts } {
+    let i: u64 = 0u64
+    while i < fields.len() {
+        let offset: u64 = pgr_t_std140_offset(block, fields[i].0)
+        assert offset < packed.len()
+        std.test.assert_eq(fields[i].0, wire.get_u32_le(packed, offset), fields[i].1)
+        i += 1u64
+    }
+}
+
 priv fn pgr_t_make_matrix(base: f32) -> math.M4 {
     let m: [f32; 16] = [0.0f32; 16]
     let i: u64 = 0u64
@@ -554,18 +614,9 @@ test "colortex_format_bpp and upload_info cover all glsl.FMT formats and integer
     assert f_rgba8i.0 == 0x8D99u32 && f_rgba8i.1 == 0x1400u32 && f_rgba8i.2
 }
 
-test "IrisUniformBlock std140 layout alignment, exact offsets, padding, and round-trip" {
-    assert IRIS_UBO_BYTES == 736u64
-    assert (IRIS_UBO_BYTES % 16u64) == 0u64
-    assert IRIS_UBO_SLOT == 7u32
+test "IrisUniformBlock packs every field at the offset its GLSL block gives it and round-trips" {
     assert IRIS_UBO_SLOT != TERRAIN_ORIGIN_UBO_SLOT
-    assert (IRIS_UBO_OFF_GBUFFER_MODEL_VIEW % 16u64) == 0u64
-    assert (IRIS_UBO_OFF_SUN_POSITION % 16u64) == 0u64
-    assert (IRIS_UBO_OFF_EYE_BRIGHTNESS % 8u64) == 0u64
-    assert (IRIS_UBO_OFF_EYE_BRIGHTNESS_SMOOTH % 8u64) == 0u64
-    assert (IRIS_UBO_OFF_FOG_COLOR % 16u64) == 0u64
-    assert (IRIS_UBO_OFF_SKY_COLOR % 16u64) == 0u64
-    assert IRIS_UBO_OFF_SKY_COLOR + 16u64 == IRIS_UBO_BYTES
+    assert pgr_t_std140_offset(IRIS_UNIFORM_BLOCK_GLSL, "_iris_skyColor") + 16u64 == IRIS_UBO_BYTES
 
     let u: IrisUniformBlock = IrisUniformBlock {
         gbuffer_model_view: pgr_t_make_matrix(1.0f32),
@@ -578,7 +629,7 @@ test "IrisUniformBlock std140 layout alignment, exact offsets, padding, and roun
         shadow_projection: pgr_t_make_matrix(70.0f32),
         sun_position: math.v3(1.5f32, 92.25f32, -38.75f32),
         moon_position: math.v3(-1.5f32, -92.25f32, 38.75f32),
-        shadow_light_position: math.v3(1.5f32, 92.25f32, -38.75f32),
+        shadow_light_position: math.v3(2.5f32, 92.25f32, -38.75f32),
         up_position: math.v3(0.0f32, 100.0f32, 0.0f32),
         camera_position: math.v3(123.5f32, 68.125f32, -456.25f32),
         previous_camera_position: math.v3(123.0f32, 68.0f32, -456.0f32),
@@ -628,11 +679,47 @@ test "IrisUniformBlock std140 layout alignment, exact offsets, padding, and roun
     assert wire.get_u32_le(buf, IRIS_UBO_OFF_FOG_COLOR + 12u64) == 0u32
     assert wire.get_u32_le(buf, IRIS_UBO_OFF_SKY_COLOR + 12u64) == 0u32
 
-    // Spot-check raw offsets and full round-trip.
-    assert wire.get_i32_le(buf, IRIS_UBO_OFF_WORLD_TIME) == 6000i32
-    assert wire.get_i32_le(buf, IRIS_UBO_OFF_WORLD_DAY) == 42i32
-    assert wire.get_i32_le(buf, IRIS_UBO_OFF_FRAME_COUNTER) == 123_456i32
-    assert wire.get_i32_le(buf, IRIS_UBO_OFF_IS_EYE_IN_WATER) == 1i32
+    // Every value sits where the GLSL block declares it.
+    pgr_t_assert_std140_fields(IRIS_UNIFORM_BLOCK_GLSL, buf, [
+        ("gbufferModelView", u.gbuffer_model_view.m[0].to_bits()),
+        ("gbufferModelViewInverse", u.gbuffer_model_view_inverse.m[0].to_bits()),
+        ("gbufferProjection", u.gbuffer_projection.m[0].to_bits()),
+        ("gbufferProjectionInverse", u.gbuffer_projection_inverse.m[0].to_bits()),
+        ("gbufferPreviousModelView", u.gbuffer_previous_model_view.m[0].to_bits()),
+        ("gbufferPreviousProjection", u.gbuffer_previous_projection.m[0].to_bits()),
+        ("shadowModelView", u.shadow_model_view.m[0].to_bits()),
+        ("shadowProjection", u.shadow_projection.m[0].to_bits()),
+        ("_iris_sunPosition", u.sun_position.x.to_bits()),
+        ("_iris_moonPosition", u.moon_position.x.to_bits()),
+        ("_iris_shadowLightPosition", u.shadow_light_position.x.to_bits()),
+        ("_iris_upPosition", u.up_position.x.to_bits()),
+        ("_iris_cameraPosition", u.camera_position.x.to_bits()),
+        ("_iris_previousCameraPosition", u.previous_camera_position.x.to_bits()),
+        ("eyeAltitude", u.eye_altitude.to_bits()),
+        ("worldTime", 6000u32),
+        ("worldDay", 42u32),
+        ("frameCounter", 123_456u32),
+        ("frameTime", u.frame_time.to_bits()),
+        ("frameTimeCounter", u.frame_time_counter.to_bits()),
+        ("rainStrength", u.rain_strength.to_bits()),
+        ("wetness", u.wetness.to_bits()),
+        ("nightVision", u.night_vision.to_bits()),
+        ("blindness", u.blindness.to_bits()),
+        ("darknessFactor", u.darkness_factor.to_bits()),
+        ("isEyeInWater", 1u32),
+        ("viewWidth", u.view_width.to_bits()),
+        ("viewHeight", u.view_height.to_bits()),
+        ("aspectRatio", u.aspect_ratio.to_bits()),
+        ("near", u.near.to_bits()),
+        ("far", u.far.to_bits()),
+        ("centerDepthSmooth", u.center_depth_smooth.to_bits()),
+        ("eyeBrightness", 204u32),
+        ("eyeBrightnessSmooth", 198u32),
+        ("fogStart", u.fog_start.to_bits()),
+        ("fogEnd", u.fog_end.to_bits()),
+        ("_iris_fogColor", u.fog_color.x.to_bits()),
+        ("_iris_skyColor", u.sky_color.x.to_bits()),
+    ])
     let rt: IrisUniformBlock = match unpack_iris_uniforms_std140(buf) {
         .Some(v) => move v,
         .None => {
@@ -679,11 +766,7 @@ test "IrisUniformBlock std140 layout alignment, exact offsets, padding, and roun
     pgr_t_assert_v3_bits_eq(u.sky_color, rt.sky_color)
     assert u.fog_start.to_bits() == rt.fog_start.to_bits()
     assert u.fog_end.to_bits() == rt.fog_end.to_bits()
-
     assert IRIS_UNIFORM_BLOCK_GLSL.contains("layout(std140) uniform IrisUniforms")
-    assert IRIS_UNIFORM_BLOCK_GLSL.contains("gbufferModelView")
-    assert IRIS_UNIFORM_BLOCK_GLSL.contains("centerDepthSmooth")
-    assert IRIS_UNIFORM_BLOCK_GLSL.contains("#define skyColor")
 }
 
 test "TargetPool pure metadata accessors, bounds checks, and matches_plan" {
@@ -1104,13 +1187,9 @@ test "gl_format_transfer covers normalized, float, integer, and depth formats" {
     assert pgr_t_zero_alloc_std_uniform_probe(plan) == 6u32
 }
 
-test "StdUniformFrame std140 packing, celestial math, and IrisUniformBlock conversion" {
-    assert STD_UNIFORM_UBO_BYTES == 896u64
-    assert (STD_UNIFORM_UBO_BYTES % 16u64) == 0u64
-    assert STD_UNIFORM_UBO_SLOT == 8u32
-    assert STD_UNIFORM_BLOCK_GLSL.contains("uniform StdUniforms")
-    assert STD_UNIFORM_BLOCK_GLSL.contains("entityColor")
-    assert STD_UNIFORM_BLOCK_GLSL.contains("alphaTestRef")
+test "StdUniformFrame packs every field at the offset its GLSL block gives it, tracks the sun, and converts to Iris" {
+    assert STD_UNIFORM_BLOCK_GLSL.contains("layout(std140) uniform StdUniforms")
+    assert pgr_t_std140_offset(STD_UNIFORM_BLOCK_GLSL, "eyeBrightnessSmooth") + 8u64 == STD_UNIFORM_UBO_BYTES
 
     let f: StdUniformFrame = StdUniformFrame.defaults()
     f.gbuffer_model_view = pgr_t_make_matrix(1.0f32)
@@ -1125,7 +1204,7 @@ test "StdUniformFrame std140 packing, celestial math, and IrisUniformBlock conve
     f.shadow_projection_inverse = pgr_t_make_matrix(10.0f32)
     f.sun_position = math.v3(10.0f32, 80.0f32, -20.0f32)
     f.moon_position = math.v3(-10.0f32, -80.0f32, 20.0f32)
-    f.shadow_light_position = math.v3(10.0f32, 80.0f32, -20.0f32)
+    f.shadow_light_position = math.v3(11.0f32, 80.0f32, -20.0f32)
     f.up_position = math.v3(0.0f32, 100.0f32, 0.0f32)
     f.camera_position = math.v3(123.5f32, 72.25f32, -456.75f32)
     f.previous_camera_position = math.v3(123.0f32, 72.25f32, -456.5f32)
@@ -1151,10 +1230,10 @@ test "StdUniformFrame std140 packing, celestial math, and IrisUniformBlock conve
     f.night_vision = 0.5f32
     f.blindness = 0.25f32
     f.darkness_factor = 0.125f32
-    f.sun_angle = 0.75f32
-    f.shadow_angle = 0.25f32
+    f.sun_angle = 0.7f32
+    f.shadow_angle = 0.3f32
     f.fog_start = 128.0f32
-    f.fog_end = 512.0f32
+    f.fog_end = 500.0f32
     f.eye_brightness = [160i32, 224i32]
     f.eye_brightness_smooth = [144i32, 208i32]
 
@@ -1170,6 +1249,52 @@ test "StdUniformFrame std140 packing, celestial math, and IrisUniformBlock conve
     assert wire.get_f32_le(buf, STD_UBO_OFF_SUN_POSITION + 12u64) == 0.0f32
     assert wire.get_f32_le(buf, STD_UBO_OFF_CAMERA_POSITION + 12u64) == 0.0f32
     assert wire.get_f32_le(buf, STD_UBO_OFF_PAD0) == 0.0f32
+    pgr_t_assert_std140_fields(STD_UNIFORM_BLOCK_GLSL, buf, [
+        ("gbufferModelView", f.gbuffer_model_view.m[0].to_bits()),
+        ("gbufferModelViewInverse", f.gbuffer_model_view_inverse.m[0].to_bits()),
+        ("gbufferProjection", f.gbuffer_projection.m[0].to_bits()),
+        ("gbufferProjectionInverse", f.gbuffer_projection_inverse.m[0].to_bits()),
+        ("gbufferPreviousModelView", f.gbuffer_previous_model_view.m[0].to_bits()),
+        ("gbufferPreviousProjection", f.gbuffer_previous_projection.m[0].to_bits()),
+        ("shadowModelView", f.shadow_model_view.m[0].to_bits()),
+        ("shadowProjection", f.shadow_projection.m[0].to_bits()),
+        ("shadowModelViewInverse", f.shadow_model_view_inverse.m[0].to_bits()),
+        ("shadowProjectionInverse", f.shadow_projection_inverse.m[0].to_bits()),
+        ("_std_sunPosition", f.sun_position.x.to_bits()),
+        ("_std_moonPosition", f.moon_position.x.to_bits()),
+        ("_std_shadowLightPosition", f.shadow_light_position.x.to_bits()),
+        ("_std_upPosition", f.up_position.x.to_bits()),
+        ("_std_cameraPosition", f.camera_position.x.to_bits()),
+        ("_std_previousCameraPosition", f.previous_camera_position.x.to_bits()),
+        ("entityColor", f.entity_color.x.to_bits()),
+        ("_std_fogColor", f.fog_color.x.to_bits()),
+        ("_std_skyColor", f.sky_color.x.to_bits()),
+        ("viewWidth", f.view_width.to_bits()),
+        ("viewHeight", f.view_height.to_bits()),
+        ("aspectRatio", f.aspect_ratio.to_bits()),
+        ("alphaTestRef", f.alpha_test_ref.to_bits()),
+        ("frameTime", f.frame_time.to_bits()),
+        ("frameTimeCounter", f.frame_time_counter.to_bits()),
+        ("frameCounter", 1024u32),
+        ("worldTime", 18000u32),
+        ("worldDay", 7u32),
+        ("isEyeInWater", 1u32),
+        ("eyeAltitude", f.eye_altitude.to_bits()),
+        ("rainStrength", f.rain_strength.to_bits()),
+        ("wetness", f.wetness.to_bits()),
+        ("near", f.near.to_bits()),
+        ("far", f.far.to_bits()),
+        ("centerDepthSmooth", f.center_depth_smooth.to_bits()),
+        ("nightVision", f.night_vision.to_bits()),
+        ("blindness", f.blindness.to_bits()),
+        ("darknessFactor", f.darkness_factor.to_bits()),
+        ("sunAngle", f.sun_angle.to_bits()),
+        ("shadowAngle", f.shadow_angle.to_bits()),
+        ("fogStart", f.fog_start.to_bits()),
+        ("fogEnd", f.fog_end.to_bits()),
+        ("eyeBrightness", 160u32),
+        ("eyeBrightnessSmooth", 144u32),
+    ])
 
     let .Some(rt) = unpack_std_uniform_frame_std140(buf) else {
         assert false
