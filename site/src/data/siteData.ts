@@ -91,8 +91,8 @@ export const HERO_SLIDES: readonly HeroSlide[] = [
 // packages/core/pack/lib.blood (MAX_SECTIONS), and packages/game/datapack/c_tags.blood (C_TAG_COUNT).
 export const SITE_COUNTS = {
   cliCommands: 41,
-  workspacePackages: 84,
-  workspaceEdges: 412,
+  workspacePackages: 73,
+  workspaceEdges: 387,
   hooks: 45,
   sdkV2Opcodes: 136,
   mvmapEntries: 3339,
@@ -990,8 +990,8 @@ export interface TierDagLayer {
   packages: readonly string[];
 }
 
-// Exact 84 canonical packages and Tier 0..7 assignments verified against cli/cmd_new_check.blood (package_tier).
-// Counts: 1, 21, 24, 9, 1, 4, 23, 1 (total = 84).
+// Exact 73 canonical packages and Tier 0..7 assignments verified against cli/cmd_new_check.blood (package_tier).
+// Counts: 1, 21, 24, 9, 1, 4, 12, 1 (total = 73).
 export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 0,
@@ -1047,14 +1047,12 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   },
   {
     tier: 6,
-    name: "Mods & Vessel Suite",
-    role: "Bloodstream, 6 showcase/example mods, 5 classic mod ports, and Vessel plus its 10 native performance modules.",
+    name: "Mods & Examples",
+    role: "Bloodstream, 6 showcase/example mods, and 5 classic mod ports.",
     ceiling: "Sandboxed engine caps (host caps opt-in)",
     packages: [
       "bloodstream", "vitals", "optic", "probe", "siphon", "ember",
       "showcase", "mekanism", "enderio", "refinedstorage", "jei", "laserio",
-      "vessel", "ferrite", "dynamicfps", "badopt", "entitycull", "hudcache",
-      "perf_terrain", "perf_batch", "perf_startup", "perf_sim", "c2me",
     ],
   },
   {
