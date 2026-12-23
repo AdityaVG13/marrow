@@ -56,6 +56,13 @@ public final class HostCoreLifecycleStressTest {
     private static final long DEFAULT_SEED = 0x5EEDC0DE4A7719F1L;
     /** Longest time a phase may go without one completed step, and longest wait for its threads to start. */
     private static final long PHASE_TIMEOUT_MS = 15_000L;
+    /**
+     * Longest time the whole run may take, about 200 times what it needs.
+     *
+     * <p>{@link #PHASE_TIMEOUT_MS} finds a deadlock within seconds on a machine of any speed, but every finished step
+     * restarts it, so a run in which each step has become very slow would never end. Only this limit stops that.
+     */
+    private static final long RUN_TIMEOUT_MS = 300_000L;
 
     private static final int WORKER_THREADS = 8;
     private static final int DIM_EVENTS = 50_000;
@@ -118,6 +125,7 @@ public final class HostCoreLifecycleStressTest {
     public static void main(String[] args) throws Exception {
         long seed = parseSeed(args);
         long t0 = System.nanoTime();
+        startWatchdog();
 
         int feature = NativeBackend.javaFeatureVersion();
         String forced = System.getProperty(NativeBackend.BACKEND_PROPERTY, "").trim();
@@ -136,6 +144,7 @@ public final class HostCoreLifecycleStressTest {
         );
 
         Path tmpRoot = Files.createTempDirectory("marrow-hc-stress-");
+        boolean failed = false;
         try {
             runPhase("1:cacheKey", new PhaseAction() {
                 @Override
@@ -191,11 +200,22 @@ public final class HostCoreLifecycleStressTest {
                     phase8AuditOrderingAndAgent(realBackend, tmpRoot);
                 }
             });
-        } finally {
-            VesselRuntime.endReload();
-            VesselRuntime.resetLazyDataFixerForTest();
-            realBackend.shutdown();
-            deleteRecursive(tmpRoot);
+        } catch (Throwable failure) {
+            // Printed before the cleanup, which may need the very lock that made the phase fail.
+            failure.printStackTrace();
+            failed = true;
+        }
+        runPhase("cleanup", new PhaseAction() {
+            @Override
+            public void run() throws Exception {
+                VesselRuntime.endReload();
+                VesselRuntime.resetLazyDataFixerForTest();
+                realBackend.shutdown();
+                deleteRecursive(tmpRoot);
+            }
+        });
+        if (failed) {
+            System.exit(1);
         }
 
         long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
@@ -2539,7 +2559,7 @@ public final class HostCoreLifecycleStressTest {
     /** Units of work finished in the running phase, by name, each with the time of the last one. */
     private static final ConcurrentHashMap<String, Step> STEPS = new ConcurrentHashMap<String, Step>();
     private static volatile long lastStepNs = System.nanoTime();
-    private static volatile String phaseName = "";
+    private static volatile String phaseName = "setup";
 
     private static final class Step {
         final AtomicLong count = new AtomicLong();
@@ -2563,9 +2583,11 @@ public final class HostCoreLifecycleStressTest {
     }
 
     private static String stallReport(String where) {
-        StringBuilder report = new StringBuilder(256);
-        report.append("Phase ").append(phaseName).append(" made no progress for ").append(PHASE_TIMEOUT_MS)
-            .append(" ms at ").append(where).append("; steps done:");
+        return "Phase " + phaseName + " made no progress for " + PHASE_TIMEOUT_MS + " ms at " + where + stepsDone();
+    }
+
+    private static String stepsDone() {
+        StringBuilder report = new StringBuilder("; steps done:");
         long now = System.nanoTime();
         for (Map.Entry<String, Step> e : new TreeMap<String, Step>(STEPS).entrySet()) {
             report.append("\n  ").append(e.getKey()).append(": ").append(e.getValue().count.get()).append(", last ")
@@ -2574,41 +2596,46 @@ public final class HostCoreLifecycleStressTest {
         return report.toString();
     }
 
-    private static void runPhase(final String name, PhaseAction action) throws Exception {
-        final CountDownLatch phaseDone = new CountDownLatch(1);
-        final long hardTimeoutMs = PHASE_TIMEOUT_MS + 2_000L;
-        STEPS.clear();
-        phaseName = name;
-        lastStepNs = System.nanoTime();
+    /**
+     * Ends the process with a report when a hang or a crawl reaches the main thread, which then cannot report it.
+     * Stays armed until the process ends, because cleanup and exit can hang too.
+     */
+    private static void startWatchdog() {
+        final long startNs = System.nanoTime();
         Thread watchdog = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    while (!phaseDone.await(100L, TimeUnit.MILLISECONDS)) {
-                        if (hasStalledFor(hardTimeoutMs)) {
-                            Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
-                            Thread[] list = all.keySet().toArray(new Thread[0]);
-                            System.err.println(
-                                "HARD WATCHDOG: " + stallReport("the phase's own thread") + "\n" + formatThreadDump(name, list)
-                            );
-                            System.err.flush();
-                            Runtime.getRuntime().halt(2);
+                    String problem = null;
+                    while (problem == null) {
+                        Thread.sleep(100L);
+                        if (hasStalledFor(PHASE_TIMEOUT_MS + 2_000L)) {
+                            problem = stallReport("the main thread");
+                        } else if (System.nanoTime() - startNs > TimeUnit.MILLISECONDS.toNanos(RUN_TIMEOUT_MS)) {
+                            problem = "Phase " + phaseName + " still makes progress, but the run took longer than "
+                                + RUN_TIMEOUT_MS + " ms" + stepsDone();
                         }
                     }
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
+                    System.err.println("HARD WATCHDOG: " + problem);
+                    Thread[] all = Thread.getAllStackTraces().keySet().toArray(new Thread[0]);
+                    System.err.println(formatThreadDump(phaseName, all));
+                } catch (InterruptedException e) {
+                    System.err.println("HARD WATCHDOG: interrupted");
+                } finally {
+                    Runtime.getRuntime().halt(2);
                 }
             }
-        }, "watchdog-" + name);
+        }, "watchdog");
         watchdog.setDaemon(true);
         watchdog.start();
+    }
+
+    private static void runPhase(String name, PhaseAction action) throws Exception {
         long t0 = System.nanoTime();
-        try {
-            action.run();
-        } finally {
-            phaseDone.countDown();
-            watchdog.join(1_000L);
-        }
+        STEPS.clear();
+        lastStepNs = t0;
+        phaseName = name;
+        action.run();
         long ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0);
         System.out.println("[HostCoreLifecycleStressTest] phase " + name + " OK (" + ms + " ms)");
     }
