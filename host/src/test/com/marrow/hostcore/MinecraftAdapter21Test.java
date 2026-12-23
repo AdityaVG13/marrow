@@ -30,9 +30,16 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.Collection;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
@@ -122,6 +129,7 @@ public final class MinecraftAdapter21Test {
         testHeadlessGlfwAndLayeredEscape21();
         testKeyMappingPatchLightRetryAndGuiScaleFallback21();
         testWorldLoadAccelAndBudgetedIngest21();
+        testWorldStemPrewarmerAndEmptyLight21();
         testRealMvmapAndJarVerification(repoRoot, explicitMvmap, requireReal);
 
         System.out.println("[MinecraftAdapter21Test] passed=" + passed + " failed=" + failed);
@@ -9023,6 +9031,634 @@ public final class MinecraftAdapter21Test {
                     }
                 }
                 checkEq(0L, clientTx.errorCount(), "CoreClassTransformer errorCount == 0 for world-load hooks");
+            }
+        }
+    }
+
+    private static void testWorldStemPrewarmerAndEmptyLight21() throws Exception {
+        // 1. LIGHT_LAYER_EMPTY retry policy: sy < 3 stays out of retries; sy >= 3 retries only when !lightCorrect.
+        for (int sy = -4; sy <= 2; sy++) {
+            check(!MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_EMPTY, MinecraftAdapter21.LIGHT_LAYER_PRESENT, false),
+                "Overworld underground sy=" + sy + " empty sky does not retry");
+            check(!MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_EMPTY, MinecraftAdapter21.LIGHT_LAYER_EMPTY, true),
+                "Overworld underground sy=" + sy + " lightCorrect empty sky does not retry");
+        }
+        for (int sy = 3; sy <= 6; sy++) {
+            check(MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_EMPTY, MinecraftAdapter21.LIGHT_LAYER_PRESENT, false),
+                "Overworld surface sy=" + sy + " empty sky retries when !lightCorrect");
+            check(!MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_EMPTY, MinecraftAdapter21.LIGHT_LAYER_MISSING, true),
+                "Overworld surface sy=" + sy + " empty sky skipped when lightCorrect");
+            check(!MinecraftAdapter21.shouldRetrySectionLight(
+                0, sy, MinecraftAdapter21.LIGHT_LAYER_PRESENT, MinecraftAdapter21.LIGHT_LAYER_MISSING, false),
+                "Overworld surface sy=" + sy + " present sky skipped");
+        }
+        check(!MinecraftAdapter21.shouldRetrySectionLight(
+            -1, 4, MinecraftAdapter21.LIGHT_LAYER_EMPTY, MinecraftAdapter21.LIGHT_LAYER_EMPTY, false),
+            "Nether empty block light does not retry");
+        check(MinecraftAdapter21.shouldRetrySectionLight(
+            -1, 4, MinecraftAdapter21.LIGHT_LAYER_EMPTY, MinecraftAdapter21.LIGHT_LAYER_MISSING, false),
+            "Nether missing block light still retries");
+
+        // 2. Single-use CAS claim semantics, key mismatches, eviction, shutdown, and fast_world_load=false.
+        SymbolTable emptySym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, Collections.<RawEntry>emptyList()));
+        final AtomicReference<String> clotKeyRef = new AtomicReference<String>("clot-v1");
+        final AtomicLong clock = new AtomicLong(1_000_000_000L);
+        WorldLoadAccel.PhaseTracker phases = new WorldLoadAccel.PhaseTracker(new LongSupplier() {
+            @Override
+            public long getAsLong() {
+                return clock.get();
+            }
+        });
+        HostDiagRing diag = new HostDiagRing();
+        WorldStemPrewarmer pw = new WorldStemPrewarmer(emptySym, phases, diag, new Supplier<String>() {
+            @Override
+            public String get() {
+                return clotKeyRef.get();
+            }
+        });
+        final String prevProp = System.getProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD);
+        try {
+            System.setProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD, "true");
+            WorldStemPrewarmer.WorldStemKey baseKey = new WorldStemPrewarmer.WorldStemKey(
+                HostAbi.MC_1_21_1, "clot-v1", Arrays.asList("vanilla", "marrow:clot"),
+                "feat-vanilla", "INTEGRATED", 2, false
+            );
+            final AtomicInteger closes1 = new AtomicInteger();
+            WorldStemPrewarmer.PrewarmedWorldBase base1 = new WorldStemPrewarmer.PrewarmedWorldBase(
+                new AutoCloseable() {
+                    @Override
+                    public void close() {
+                        closes1.incrementAndGet();
+                    }
+                },
+                "wg", "dpwg", "dpdim", "alc", baseKey, null
+            );
+            pw.installSlotForTest(new WorldStemPrewarmer.PrewarmSlot(
+                baseKey, CompletableFuture.completedFuture(base1), null, null
+            ));
+
+            // Mismatches on every single key dimension must miss AND leave the slot unconsumed and unclosed.
+            WorldStemPrewarmer.WorldStemKey[] mismatches = new WorldStemPrewarmer.WorldStemKey[] {
+                new WorldStemPrewarmer.WorldStemKey(HostAbi.MC_1_21_1, "clot-v1", Arrays.asList("vanilla", "file/custom"), "feat-vanilla", "INTEGRATED", 2, false),
+                new WorldStemPrewarmer.WorldStemKey(HostAbi.MC_1_21_1, "clot-v1", Arrays.asList("vanilla", "marrow:clot"), "feat-bundle", "INTEGRATED", 2, false),
+                new WorldStemPrewarmer.WorldStemKey(HostAbi.MC_1_21_1, "clot-v2", Arrays.asList("vanilla", "marrow:clot"), "feat-vanilla", "INTEGRATED", 2, false),
+                new WorldStemPrewarmer.WorldStemKey(HostAbi.MC_1_21_1, "clot-v1", Arrays.asList("vanilla", "marrow:clot"), "feat-vanilla", "INTEGRATED", 2, true),
+                new WorldStemPrewarmer.WorldStemKey(HostAbi.MC_1_21_1, "clot-v1", Arrays.asList("vanilla", "marrow:clot"), "feat-vanilla", "DEDICATED", 2, false),
+                new WorldStemPrewarmer.WorldStemKey(HostAbi.MC_1_21_1, "clot-v1", Arrays.asList("vanilla", "marrow:clot"), "feat-vanilla", "INTEGRATED", 4, false),
+                new WorldStemPrewarmer.WorldStemKey(HostAbi.MC_26_1_2, "clot-v1", Arrays.asList("vanilla", "marrow:clot"), "feat-vanilla", "INTEGRATED", 2, false),
+            };
+            for (int i = 0; i < mismatches.length; i++) {
+                check(pw.tryClaimSlot(mismatches[i]) == null, "WorldStemKey mismatch[" + i + "] returns null");
+                check(pw.hasSlot(), "WorldStemKey mismatch[" + i + "] does not consume slot");
+                checkEq(0, closes1.get(), "WorldStemKey mismatch[" + i + "] does not close rm");
+            }
+
+            // fast_world_load=false disables claim and leaves slot unconsumed.
+            System.setProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD, "false");
+            check(pw.tryClaimSlot(baseKey) == null, "fast_world_load=false misses claim");
+            check(pw.hasSlot(), "fast_world_load=false does not consume slot");
+            check(!pw.requestPrewarm(MinecraftAdapter21Test.class.getClassLoader()),
+                "fast_world_load=false suppresses requestPrewarm");
+            System.setProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD, "true");
+
+            // Concurrent CAS race: exactly 1 of 8 callers claims ownership.
+            int racers = 8;
+            final CountDownLatch ready = new CountDownLatch(racers);
+            final CountDownLatch go = new CountDownLatch(1);
+            final CountDownLatch done = new CountDownLatch(racers);
+            final AtomicInteger wins = new AtomicInteger();
+            final WorldStemPrewarmer pwRef = pw;
+            final WorldStemPrewarmer.WorldStemKey keyRef = baseKey;
+            ExecutorService pool = Executors.newFixedThreadPool(racers);
+            try {
+                for (int r = 0; r < racers; r++) {
+                    pool.execute(new Runnable() {
+                        @Override
+                        public void run() {
+                            ready.countDown();
+                            try {
+                                go.await(5L, TimeUnit.SECONDS);
+                                if (pwRef.tryClaimSlot(keyRef) != null) {
+                                    wins.incrementAndGet();
+                                }
+                            } catch (InterruptedException ignored) {
+                                Thread.currentThread().interrupt();
+                            } finally {
+                                done.countDown();
+                            }
+                        }
+                    });
+                }
+                check(ready.await(5L, TimeUnit.SECONDS), "CAS racers ready");
+                go.countDown();
+                check(done.await(5L, TimeUnit.SECONDS), "CAS racers finished");
+            } finally {
+                pool.shutdownNow();
+            }
+            checkEq(1, wins.get(), "exactly one concurrent caller wins CAS claim");
+            check(!pw.hasSlot(), "slot cleared after single-use CAS claim");
+            checkEq(0, closes1.get(), "claiming slot does not close caller-owned rm");
+            check(pw.tryClaimSlot(baseKey) == null, "second sequential claim misses after consume");
+
+            // Eviction closes already-completed unconsumed slot once; pending evicted slot closes on completion.
+            final AtomicInteger closesCompleted = new AtomicInteger();
+            final AtomicInteger closesPending = new AtomicInteger();
+            final AtomicInteger closesShutdown = new AtomicInteger();
+            WorldStemPrewarmer.PrewarmedWorldBase bComp = new WorldStemPrewarmer.PrewarmedWorldBase(
+                new AutoCloseable() { @Override public void close() { closesCompleted.incrementAndGet(); } },
+                "wg", "dpwg", "dpdim", "alc", baseKey, null
+            );
+            WorldStemPrewarmer.PrewarmedWorldBase bPend = new WorldStemPrewarmer.PrewarmedWorldBase(
+                new AutoCloseable() { @Override public void close() { closesPending.incrementAndGet(); } },
+                "wg", "dpwg", "dpdim", "alc", baseKey, null
+            );
+            WorldStemPrewarmer.PrewarmedWorldBase bShut = new WorldStemPrewarmer.PrewarmedWorldBase(
+                new AutoCloseable() { @Override public void close() { closesShutdown.incrementAndGet(); } },
+                "wg", "dpwg", "dpdim", "alc", baseKey, null
+            );
+            CompletableFuture<WorldStemPrewarmer.PrewarmedWorldBase> pendFut =
+                new CompletableFuture<WorldStemPrewarmer.PrewarmedWorldBase>();
+            pw.installSlotForTest(new WorldStemPrewarmer.PrewarmSlot(baseKey, CompletableFuture.completedFuture(bComp), null, null));
+            pw.installSlotForTest(new WorldStemPrewarmer.PrewarmSlot(baseKey, pendFut, null, null));
+            checkEq(1, closesCompleted.get(), "evicting completed unconsumed slot closes rm once");
+            checkEq(0, closesPending.get(), "pending slot not closed before completion");
+            pw.installSlotForTest(new WorldStemPrewarmer.PrewarmSlot(baseKey, CompletableFuture.completedFuture(bShut), null, null));
+            pendFut.complete(bPend);
+            checkEq(1, closesPending.get(), "evicted pending slot closes rm once when completed");
+
+            // Shutdown closes unconsumed slot once, never touches already-consumed base1, and is idempotent.
+            pw.shutdown();
+            pw.shutdown();
+            checkEq(1, closesShutdown.get(), "shutdown closes unconsumed slot exactly once");
+            checkEq(0, closes1.get(), "shutdown does not close already-consumed entry");
+            check(!pw.requestPrewarm(MinecraftAdapter21Test.class.getClassLoader()),
+                "shutdown rejects subsequent requestPrewarm");
+
+            // 3. End-to-end MarrowBridge.invokeWorldLoaderLoad against fake WorldLoader classes.
+            testWorldStemPrewarmerEndToEnd(clotKeyRef, phases, diag);
+
+            // 4. PhaseTracker records resources_cache_hit across beginWorldLoad and resets on next world load.
+            phases.recordResourcesCacheHit(true);
+            phases.beginWorldLoad();
+            String hitLine = phases.markFirstWorldFrameAndFormat();
+            check(hitLine != null && hitLine.contains("resources_cache_hit=1"),
+                "phase_ms promotes pre-doWorldLoad resources_cache_hit=1: " + hitLine);
+            phases.beginWorldLoad();
+            String missLine = phases.markFirstWorldFrameAndFormat();
+            check(missLine != null && missLine.contains("resources_cache_hit=0"),
+                "phase_ms resets resources_cache_hit=0 on next world load: " + missLine);
+        } finally {
+            pw.shutdown();
+            if (prevProp == null) {
+                System.clearProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD);
+            } else {
+                System.setProperty(WorldLoadAccel.PROP_FAST_WORLD_LOAD, prevProp);
+            }
+        }
+
+        // 5. JDK 25 ClassFile.verify() on patched real 1.21.1 WorldOpenFlows (ftm) and CreateWorldScreen (ftc).
+        Path prismDir = findPrismDir();
+        if (prismDir != null) {
+            Path jar21 = prismDir.resolve("libraries").resolve("com").resolve("mojang")
+                .resolve("minecraft").resolve("1.21.1").resolve("minecraft-1.21.1-client.jar");
+            if (Files.isRegularFile(jar21)) {
+                List<RawEntry> e21 = new ArrayList<RawEntry>();
+                e21.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT, "fgo"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_SCREEN, "fod"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_WORLD_OPEN_FLOWS, "ftm"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_CREATE_WORLD_SCREEN, "ftc"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_WORLD_LOADER, "alo"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_INIT_CONFIG, "alo$c"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_PACK_CONFIG, "alo$d"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_RESULT_FACTORY, "alo$e"));
+                e21.add(rawClass(WorldStemPrewarmer.MOJANG_WORLD_DATA_SUPPLIER, "alo$f"));
+                e21.add(rawMethod(WorldStemPrewarmer.MOJANG_WORLD_LOADER, "load",
+                    WorldStemPrewarmer.DESC_WORLD_LOADER_LOAD,
+                    "a", "(Lalo$c;Lalo$f;Lalo$e;Ljava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;"));
+                e21.add(rawMethod(WorldStemPrewarmer.MOJANG_WORLD_OPEN_FLOWS, "loadWorldDataBlocking",
+                    WorldStemPrewarmer.DESC_LOAD_WORLD_DATA_BLOCKING,
+                    "a", "(Lalo$d;Lalo$f;Lalo$e;)Ljava/lang/Object;"));
+                e21.add(rawMethod(WorldStemPrewarmer.MOJANG_CREATE_WORLD_SCREEN, "openFresh",
+                    WorldStemPrewarmer.DESC_CREATE_WORLD_OPEN_FRESH,
+                    "a", "(Lfgo;Lfod;)V"));
+                SymbolTable sym21 = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, e21));
+                HostCoreAgent.CoreClassTransformer srvTx = new HostCoreAgent.CoreClassTransformer(
+                    HostAbi.MC_1_21_1, false, true, sym21, null, null, diag);
+                check(!srvTx.mayTransformClass("ftm"), "dedicated server skips ftm");
+                check(!srvTx.mayTransformClass("ftc"), "dedicated server skips ftc");
+                HostCoreAgent.CoreClassTransformer cliTx = new HostCoreAgent.CoreClassTransformer(
+                    HostAbi.MC_1_21_1, false, false, sym21, null, null, diag);
+                List<Path> hJars = new ArrayList<Path>();
+                hJars.add(jar21);
+                Path libsDir = prismDir.resolve("libraries");
+                for (String rel : MC_1211_LIB_HINTS) {
+                    Path p = libsDir.resolve(rel.replace('/', File.separatorChar));
+                    if (Files.isRegularFile(p)) {
+                        hJars.add(p);
+                    }
+                }
+                Verifier24 v21 = Verifier24.create(hJars);
+                String[] targets = new String[] { "ftm", "ftc" };
+                try (JarFile jf = new JarFile(jar21.toFile())) {
+                    for (int i = 0; i < targets.length; i++) {
+                        String t = targets[i];
+                        check(cliTx.mayTransformClass(t), "client CoreClassTransformer targets " + t);
+                        JarEntry je = jf.getJarEntry(t + ".class");
+                        check(je != null, "1.21.1 jar contains " + t + ".class");
+                        byte[] orig = readEntry(jf, je);
+                        byte[] patched = cliTx.transform(null, t, null, null, orig);
+                        check(patched != null && !Arrays.equals(orig, patched), "WorldStem hook patches " + t);
+                        if (v21 != null && patched != null) {
+                            List<VerifyError> errs = v21.verify(patched);
+                            check(errs.isEmpty(), "ClassFile.verify(world-stem " + t + ")"
+                                + (errs.isEmpty() ? "" : ": " + errs.get(0)));
+                        }
+                    }
+                }
+                checkEq(0L, cliTx.errorCount(), "CoreClassTransformer errorCount == 0 for ftm/ftc");
+            }
+        }
+    }
+
+    private static void testWorldStemPrewarmerEndToEnd(
+        final AtomicReference<String> clotKeyRef,
+        WorldLoadAccel.PhaseTracker phases,
+        HostDiagRing diag
+    ) throws Exception {
+        FakeWsp.reset();
+        String pfx = FakeWsp.class.getName().replace('.', '/') + "$";
+        List<RawEntry> es = new ArrayList<RawEntry>();
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_UTIL, pfx + "Util"));
+        es.add(rawClass(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, pfx + "Server"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_COMMAND_SELECTION, pfx + "CmdSel"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS, pfx + "Layered"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_REGISTRY_ACCESS, pfx + "RegAcc"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_REGISTRY_ACCESS_FROZEN, pfx + "Frozen"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_REGISTRY_DATA_LOADER, pfx + "Rdl"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_REGISTRY_LAYER, pfx + "Layer"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_RELOADABLE_RESOURCES, pfx + "ReloadRes"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_WORLD_LOADER, pfx + "WorldLoader"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_DATA_LOAD_CONTEXT, pfx + "Ctx"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_DATA_LOAD_OUTPUT, pfx + "Out"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_INIT_CONFIG, pfx + "InitCfg"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_PACK_CONFIG, pfx + "PackCfg"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_RESULT_FACTORY, pfx + "Factory"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_WORLD_DATA_SUPPLIER, pfx + "Supplier"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_PACK_TYPE, pfx + "PackType"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_PACK, pfx + "Pack"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_PACK_REPOSITORY, pfx + "PackRepo"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_PACK_SOURCE, pfx + "PackSource"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_SERVER_PACKS_SOURCE, pfx + "SrvPacks"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_CLOSEABLE_RM, pfx + "CloseRm"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_MULTI_PACK_RM, pfx + "MultiRm"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_RESOURCE_MANAGER, pfx + "Rm"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_FEATURE_FLAG_SET, pfx + "Features"));
+        es.add(rawClass(WorldStemPrewarmer.MOJANG_WORLD_DATA_CONFIG, pfx + "Wdc"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_COMMAND_SELECTION, "INTEGRATED", "INTEGRATED", "L" + pfx + "CmdSel;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_REGISTRY_DATA_LOADER, "WORLDGEN_REGISTRIES", "WG", "Ljava/util/List;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_REGISTRY_DATA_LOADER, "DIMENSION_REGISTRIES", "DIM", "Ljava/util/List;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_REGISTRY_LAYER, "WORLDGEN", "WORLDGEN", "L" + pfx + "Layer;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_REGISTRY_LAYER, "DIMENSIONS", "DIMENSIONS", "L" + pfx + "Layer;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_PACK_TYPE, "SERVER_DATA", "SERVER_DATA", "L" + pfx + "PackType;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_PACK_SOURCE, "WORLD", "WORLD", "L" + pfx + "PackSource;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_PACK_SOURCE, "SERVER", "SERVER", "L" + pfx + "PackSource;"));
+        es.add(rawField(WorldStemPrewarmer.MOJANG_WORLD_DATA_CONFIG, "DEFAULT", "DEFAULT", "L" + pfx + "Wdc;"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_UTIL, "backgroundExecutor", "()Ljava/util/concurrent/ExecutorService;", "bg", "()Ljava/util/concurrent/ExecutorService;"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_WORLD_LOADER, "load", WorldStemPrewarmer.DESC_WORLD_LOADER_LOAD, "load", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_SERVER_PACKS_SOURCE, "createVanillaTrustedRepository", "()L" + WorldStemPrewarmer.MOJANG_PACK_REPOSITORY + ";", "create", ""));
+        es.add(rawMethod(WorldLoadAccel.MOJANG_MINECRAFT_SERVER, "configurePackRepository",
+            "(L" + WorldStemPrewarmer.MOJANG_PACK_REPOSITORY + ";L" + WorldStemPrewarmer.MOJANG_WORLD_DATA_CONFIG + ";ZZ)L" + WorldStemPrewarmer.MOJANG_WORLD_DATA_CONFIG + ";", "cfg", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK_REPOSITORY, "getSelectedPacks", "()Ljava/util/Collection;", "selected", "()Ljava/util/Collection;"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK_REPOSITORY, "openAllSelected", "()Ljava/util/List;", "openAll", "()Ljava/util/List;"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK, "getId", "()Ljava/lang/String;", "id", "()Ljava/lang/String;"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK, "getPackSource", "()L" + WorldStemPrewarmer.MOJANG_PACK_SOURCE + ";", "src", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_RESOURCE_MANAGER, "listResources", "(Ljava/lang/String;Ljava/util/function/Predicate;)Ljava/util/Map;", "listRes", "(Ljava/lang/String;Ljava/util/function/Predicate;)Ljava/util/Map;"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_REGISTRY_LAYER, "createRegistryAccess", "()L" + WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS + ";", "create", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS, "getAccessForLoading", "(Ljava/lang/Object;)L" + WorldStemPrewarmer.MOJANG_REGISTRY_ACCESS_FROZEN + ";", "forLoad", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS, "replaceFrom", "(Ljava/lang/Object;[L" + WorldStemPrewarmer.MOJANG_REGISTRY_ACCESS_FROZEN + ";)L" + WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS + ";", "replace", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_REGISTRY_DATA_LOADER, "load", "(L" + WorldStemPrewarmer.MOJANG_RESOURCE_MANAGER + ";L" + WorldStemPrewarmer.MOJANG_REGISTRY_ACCESS + ";Ljava/util/List;)L" + WorldStemPrewarmer.MOJANG_REGISTRY_ACCESS_FROZEN + ";", "load", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_RELOADABLE_RESOURCES, "loadResources",
+            "(L" + WorldStemPrewarmer.MOJANG_RESOURCE_MANAGER + ";L" + WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS + ";L" + WorldStemPrewarmer.MOJANG_FEATURE_FLAG_SET + ";L" + WorldStemPrewarmer.MOJANG_COMMAND_SELECTION + ";ILjava/util/concurrent/Executor;Ljava/util/concurrent/Executor;)Ljava/util/concurrent/CompletableFuture;", "loadRes", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_RELOADABLE_RESOURCES, "updateRegistryTags", "()V", "updateTags", "()V"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_WORLD_DATA_CONFIG, "enabledFeatures", "()L" + WorldStemPrewarmer.MOJANG_FEATURE_FLAG_SET + ";", "features", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_INIT_CONFIG, "packConfig", "()L" + WorldStemPrewarmer.MOJANG_PACK_CONFIG + ";", "packCfg", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_INIT_CONFIG, "commandSelection", "()L" + WorldStemPrewarmer.MOJANG_COMMAND_SELECTION + ";", "cmdSel", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_INIT_CONFIG, "functionCompilationLevel", "()I", "perm", "()I"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK_CONFIG, "packRepository", "()L" + WorldStemPrewarmer.MOJANG_PACK_REPOSITORY + ";", "repo", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK_CONFIG, "initialDataConfig", "()L" + WorldStemPrewarmer.MOJANG_WORLD_DATA_CONFIG + ";", "initial", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK_CONFIG, "safeMode", "()Z", "safe", "()Z"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_PACK_CONFIG, "initMode", "()Z", "init", "()Z"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_WORLD_DATA_SUPPLIER, "get", "(L" + WorldStemPrewarmer.MOJANG_DATA_LOAD_CONTEXT + ";)L" + WorldStemPrewarmer.MOJANG_DATA_LOAD_OUTPUT + ";", "get", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_DATA_LOAD_OUTPUT, "cookie", "()Ljava/lang/Object;", "cookie", "()Ljava/lang/Object;"));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_DATA_LOAD_OUTPUT, "finalDimensions", "()L" + WorldStemPrewarmer.MOJANG_REGISTRY_ACCESS_FROZEN + ";", "dims", ""));
+        es.add(rawMethod(WorldStemPrewarmer.MOJANG_RESULT_FACTORY, "create",
+            "(L" + WorldStemPrewarmer.MOJANG_CLOSEABLE_RM + ";L" + WorldStemPrewarmer.MOJANG_RELOADABLE_RESOURCES + ";L" + WorldStemPrewarmer.MOJANG_LAYERED_REGISTRY_ACCESS + ";Ljava/lang/Object;)Ljava/lang/Object;", "create", ""));
+
+        SymbolTable sym = SymbolTable.parse(buildMvmap(HostAbi.MC_1_21_1, es));
+        WorldStemPrewarmer pw = new WorldStemPrewarmer(sym, phases, diag, new Supplier<String>() {
+            @Override
+            public String get() {
+                return clotKeyRef.get();
+            }
+        });
+        MarrowBridge.WorldLoadHook prevHook = MarrowBridge.worldLoadHook;
+        Executor direct = new Executor() {
+            @Override
+            public void execute(Runnable r) {
+                r.run();
+            }
+        };
+        try {
+            MarrowBridge.setWorldLoadHook(WorldLoadAccel.createBridgeHook(sym, phases, diag, pw));
+            check(pw.requestPrewarm(FakeWsp.class.getClassLoader()), "requestPrewarm schedules background pre-warm");
+            check(FakeWsp.lastLoadLatch.get().await(5L, TimeUnit.SECONDS), "pre-warm completed loadResources");
+            // Wait briefly for whenComplete publication.
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5L);
+            while (System.nanoTime() < deadline && (!pw.hasSlot() || !FakeWsp.prewarmDone.get())) {
+                Thread.yield();
+            }
+            check(pw.hasSlot(), "pre-warm populated slot");
+            check(!pw.requestPrewarm(FakeWsp.class.getClassLoader()),
+                "duplicate requestPrewarm with same clotKey is a no-op");
+            checkEq(0, FakeWsp.updateTagsCalls.get(), "pre-warm must NOT call updateRegistryTags off game thread");
+            check(FakeWsp.lastReloaded.get() != null, "ReloadableServerResources created during pre-warm");
+
+            // World-sourced datapack misses and does NOT consume the pre-warmed slot.
+            FakeWsp.PackRepo customRepo = new FakeWsp.PackRepo(Arrays.asList(
+                new FakeWsp.Pack("vanilla", FakeWsp.PackSource.BUILT_IN),
+                new FakeWsp.Pack("marrow:clot", FakeWsp.PackSource.WORLD)
+            ));
+            FakeWsp.InitCfg customCfg = new FakeWsp.InitCfg(
+                new FakeWsp.PackCfg(customRepo, FakeWsp.Wdc.DEFAULT, false, false),
+                FakeWsp.CmdSel.INTEGRATED, 2
+            );
+            Object customRes = MarrowBridge.invokeWorldLoaderLoad(customCfg, FakeWsp.supplier("world-custom"), FakeWsp.FACTORY, direct, direct)
+                .get(5L, TimeUnit.SECONDS);
+            checkEq("vanilla-load", customRes, "world-sourced pack falls back to vanilla");
+            checkEq(1, FakeWsp.vanillaLoadCalls.get(), "vanilla WorldLoader.load called once on world-pack miss");
+            checkEq(0, phases.resourcesCacheHit(), "miss records resources_cache_hit=0");
+            check(pw.hasSlot(), "world-pack miss does not consume slot");
+
+            // Matching load consumes slot, merges finalDimensions, calls updateRegistryTags once, skips vanilla.
+            FakeWsp.PackRepo matchRepo = new FakeWsp.PackRepo(Arrays.asList(
+                new FakeWsp.Pack("vanilla", FakeWsp.PackSource.BUILT_IN),
+                new FakeWsp.Pack("marrow:clot", FakeWsp.PackSource.BUILT_IN)
+            ));
+            FakeWsp.InitCfg matchCfg = new FakeWsp.InitCfg(
+                new FakeWsp.PackCfg(matchRepo, FakeWsp.Wdc.DEFAULT, false, false),
+                FakeWsp.CmdSel.INTEGRATED, 2
+            );
+            Object hitRes = MarrowBridge.invokeWorldLoaderLoad(matchCfg, FakeWsp.supplier("world-1"), FakeWsp.FACTORY, direct, direct)
+                .get(5L, TimeUnit.SECONDS);
+            checkEq("stem:world-1:dims=dims-world-1", hitRes, "hit merges per-world finalDimensions and returns stem");
+            checkEq(1, FakeWsp.vanillaLoadCalls.get(), "hit skips vanilla WorldLoader.load");
+            checkEq(1, FakeWsp.updateTagsCalls.get(), "hit calls updateRegistryTags exactly once on game executor");
+            checkEq(1, phases.resourcesCacheHit(), "hit records resources_cache_hit=1");
+            check(!pw.hasSlot(), "hit consumes single-use slot");
+
+            // Second matching load misses (single-use slot already consumed).
+            Object missRes = MarrowBridge.invokeWorldLoaderLoad(matchCfg, FakeWsp.supplier("world-2"), FakeWsp.FACTORY, direct, direct)
+                .get(5L, TimeUnit.SECONDS);
+            checkEq("vanilla-load", missRes, "second matching load misses after consumption");
+            checkEq(2, FakeWsp.vanillaLoadCalls.get(), "second matching load invokes vanilla WorldLoader.load");
+            checkEq(0, phases.resourcesCacheHit(), "second load records resources_cache_hit=0");
+
+            // In-flight pre-warm that fails mid-flight fails open to vanilla and closes its rm once.
+            FakeWsp.failNextLoad.set(true);
+            FakeWsp.rmCloseCount.set(0);
+            CompletableFuture<FakeWsp.ReloadRes> gate = new CompletableFuture<FakeWsp.ReloadRes>();
+            FakeWsp.pendingGate.set(gate);
+            FakeWsp.lastLoadLatch.set(new CountDownLatch(1));
+            check(pw.requestPrewarm(FakeWsp.class.getClassLoader()), "re-warm after consumption succeeds");
+            check(FakeWsp.lastLoadLatch.get().await(5L, TimeUnit.SECONDS), "in-flight loadResources started");
+            CompletableFuture<?> inflightFut = MarrowBridge.invokeWorldLoaderLoad(
+                matchCfg, FakeWsp.supplier("world-3"), FakeWsp.FACTORY, direct, direct
+            );
+            gate.completeExceptionally(new RuntimeException("boom-prewarm"));
+            checkEq("vanilla-load", inflightFut.get(5L, TimeUnit.SECONDS), "failed in-flight pre-warm fails open to vanilla");
+            checkEq(3, FakeWsp.vanillaLoadCalls.get(), "failed in-flight pre-warm calls vanilla");
+            checkEq(0, phases.resourcesCacheHit(), "failed in-flight pre-warm records resources_cache_hit=0");
+            checkEq(1, FakeWsp.rmCloseCount.get(), "failed in-flight pre-warm closes rm once");
+
+            // dataSupplier throwing on a completed hit closes the consumed rm once and returns failed future.
+            FakeWsp.failNextLoad.set(false);
+            FakeWsp.pendingGate.set(null);
+            FakeWsp.rmCloseCount.set(0);
+            FakeWsp.prewarmDone.set(false);
+            FakeWsp.lastLoadLatch.set(new CountDownLatch(1));
+            check(pw.requestPrewarm(FakeWsp.class.getClassLoader()), "re-warm for supplier-throw test");
+            check(FakeWsp.lastLoadLatch.get().await(5L, TimeUnit.SECONDS), "supplier-throw pre-warm loaded");
+            FakeWsp.Supplier throwingSup = new FakeWsp.Supplier() {
+                @Override
+                public FakeWsp.Out get(FakeWsp.Ctx ctx) {
+                    throw new IllegalArgumentException("bad-level-dat");
+                }
+            };
+            CompletableFuture<?> badFut = MarrowBridge.invokeWorldLoaderLoad(matchCfg, throwingSup, FakeWsp.FACTORY, direct, direct);
+            boolean threw = false;
+            try {
+                badFut.get(5L, TimeUnit.SECONDS);
+            } catch (java.util.concurrent.ExecutionException expected) {
+                threw = expected.getCause() instanceof IllegalArgumentException;
+            }
+            check(threw, "dataSupplier failure propagates as failed CompletableFuture");
+            checkEq(1, FakeWsp.rmCloseCount.get(), "dataSupplier failure closes consumed rm once");
+        } finally {
+            pw.shutdown();
+            MarrowBridge.setWorldLoadHook(prevHook);
+            FakeWsp.shutdownPool();
+        }
+    }
+
+    static final class FakeWsp {
+        static final AtomicInteger vanillaLoadCalls = new AtomicInteger();
+        static final AtomicInteger updateTagsCalls = new AtomicInteger();
+        static final AtomicInteger rmCloseCount = new AtomicInteger();
+        static final AtomicReference<ReloadRes> lastReloaded = new AtomicReference<ReloadRes>();
+        static final AtomicReference<CountDownLatch> lastLoadLatch = new AtomicReference<CountDownLatch>(new CountDownLatch(1));
+        static final AtomicReference<CompletableFuture<ReloadRes>> pendingGate = new AtomicReference<CompletableFuture<ReloadRes>>();
+        static final java.util.concurrent.atomic.AtomicBoolean failNextLoad = new java.util.concurrent.atomic.AtomicBoolean();
+        static final java.util.concurrent.atomic.AtomicBoolean prewarmDone = new java.util.concurrent.atomic.AtomicBoolean();
+        static volatile ExecutorService bgPool;
+
+        static void reset() {
+            vanillaLoadCalls.set(0);
+            updateTagsCalls.set(0);
+            rmCloseCount.set(0);
+            lastReloaded.set(null);
+            lastLoadLatch.set(new CountDownLatch(1));
+            pendingGate.set(null);
+            failNextLoad.set(false);
+            prewarmDone.set(false);
+            bgPool = Executors.newSingleThreadExecutor();
+        }
+
+        static void shutdownPool() {
+            ExecutorService p = bgPool;
+            bgPool = null;
+            if (p != null) {
+                p.shutdownNow();
+            }
+        }
+
+        enum CmdSel { INTEGRATED, DEDICATED }
+        enum Layer {
+            WORLDGEN, DIMENSIONS;
+            static Layered create() { return new Layered("static"); }
+        }
+        enum PackType { SERVER_DATA }
+        enum PackSource { BUILT_IN, WORLD, SERVER }
+        static final class Features {
+            static final Features VANILLA = new Features("vanilla");
+            final String name;
+            Features(String name) { this.name = name; }
+            @Override public boolean equals(Object o) { return o instanceof Features && name.equals(((Features) o).name); }
+            @Override public int hashCode() { return name.hashCode(); }
+        }
+        static final class Wdc {
+            static final Wdc DEFAULT = new Wdc(Features.VANILLA);
+            final Features f;
+            Wdc(Features f) { this.f = f; }
+            Features features() { return f; }
+        }
+        static final class Pack {
+            final String id;
+            final PackSource src;
+            Pack(String id, PackSource src) { this.id = id; this.src = src; }
+            String id() { return id; }
+            PackSource src() { return src; }
+        }
+        static final class PackRepo {
+            final List<Pack> packs;
+            PackRepo(List<Pack> packs) { this.packs = packs; }
+            Collection<Pack> selected() { return packs; }
+            List<Object> openAll() { return Collections.<Object>singletonList("open"); }
+        }
+        static final class SrvPacks {
+            static PackRepo create() {
+                return new PackRepo(Arrays.asList(
+                    new Pack("vanilla", PackSource.BUILT_IN),
+                    new Pack("marrow:clot", PackSource.BUILT_IN)
+                ));
+            }
+        }
+        static final class Server {
+            static Wdc cfg(PackRepo r, Wdc init, boolean initMode, boolean safeMode) {
+                return init;
+            }
+        }
+        interface Rm {
+            Map<Object, Object> listRes(String dir, Predicate<Object> pred);
+        }
+        interface CloseRm extends Rm, AutoCloseable {
+            @Override void close();
+        }
+        static final class MultiRm implements CloseRm {
+            MultiRm(PackType pt, List<Object> packs) {}
+            @Override public Map<Object, Object> listRes(String dir, Predicate<Object> pred) { return Collections.emptyMap(); }
+            @Override public void close() { rmCloseCount.incrementAndGet(); }
+        }
+        interface RegAcc {}
+        static final class Frozen implements RegAcc {
+            final String label;
+            Frozen(String label) { this.label = label; }
+        }
+        static final class Layered {
+            final String label;
+            Layered(String label) { this.label = label; }
+            static Layered create() { return new Layered("static"); }
+            Frozen forLoad(Object layer) { return new Frozen("loading-" + layer); }
+            Layered replace(Object layer, Frozen... vals) {
+                return new Layered(label + "+" + layer + "=" + vals[0].label);
+            }
+        }
+        static final class Rdl {
+            static final List<String> WG = Collections.singletonList("wg");
+            static final List<String> DIM = Collections.singletonList("dim");
+            static Frozen load(Rm rm, RegAcc acc, List<String> regs) {
+                return new Frozen("rdl-" + regs.get(0));
+            }
+        }
+        static final class ReloadRes {
+            static CompletableFuture<ReloadRes> loadRes(
+                Rm rm, Layered l, Features f, CmdSel cmd, int perm, Executor bg, Executor apply
+            ) {
+                ReloadRes rr = new ReloadRes();
+                lastReloaded.set(rr);
+                CompletableFuture<ReloadRes> gate = pendingGate.get();
+                if (gate != null) {
+                    lastLoadLatch.get().countDown();
+                    return gate;
+                }
+                CompletableFuture<ReloadRes> fut = new CompletableFuture<ReloadRes>();
+                apply.execute(new Runnable() {
+                    @Override
+                    public void run() {
+                        fut.complete(rr);
+                        prewarmDone.set(true);
+                        lastLoadLatch.get().countDown();
+                    }
+                });
+                return fut;
+            }
+            void updateTags() { updateTagsCalls.incrementAndGet(); }
+        }
+        static final class Util {
+            static ExecutorService bg() { return bgPool; }
+        }
+        static final class PackCfg {
+            final PackRepo r; final Wdc w; final boolean safe; final boolean init;
+            PackCfg(PackRepo r, Wdc w, boolean safe, boolean init) { this.r = r; this.w = w; this.safe = safe; this.init = init; }
+            PackRepo repo() { return r; }
+            Wdc initial() { return w; }
+            boolean safe() { return safe; }
+            boolean init() { return init; }
+        }
+        static final class InitCfg {
+            final PackCfg pc; final CmdSel cmd; final int perm;
+            InitCfg(PackCfg pc, CmdSel cmd, int perm) { this.pc = pc; this.cmd = cmd; this.perm = perm; }
+            PackCfg packCfg() { return pc; }
+            CmdSel cmdSel() { return cmd; }
+            int perm() { return perm; }
+        }
+        static final class Ctx {
+            Ctx(Rm rm, Wdc w, Frozen wg, Frozen dim) {}
+        }
+        static final class Out {
+            final Object cookie; final Frozen dims;
+            Out(Object cookie, Frozen dims) { this.cookie = cookie; this.dims = dims; }
+            Object cookie() { return cookie; }
+            Frozen dims() { return dims; }
+        }
+        interface Supplier {
+            Out get(Ctx ctx);
+        }
+        interface Factory {
+            Object create(CloseRm rm, ReloadRes res, Layered l, Object cookie);
+        }
+        static Supplier supplier(final String name) {
+            return new Supplier() {
+                @Override
+                public Out get(Ctx ctx) {
+                    return new Out(name, new Frozen("dims-" + name));
+                }
+            };
+        }
+        static final Factory FACTORY = new Factory() {
+            @Override
+            public Object create(CloseRm rm, ReloadRes res, Layered l, Object cookie) {
+                int idx = l.label.lastIndexOf('=');
+                return "stem:" + cookie + ":dims=" + (idx >= 0 ? l.label.substring(idx + 1) : l.label);
+            }
+        };
+        static final class WorldLoader {
+            static CompletableFuture<Object> load(InitCfg ic, Supplier sup, Factory fac, Executor bg, Executor game) {
+                vanillaLoadCalls.incrementAndGet();
+                return CompletableFuture.<Object>completedFuture("vanilla-load");
             }
         }
     }

@@ -5,6 +5,8 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.FloatBuffer;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collector;
@@ -159,6 +161,10 @@ public final class MarrowBridge {
         void sleepWorldLoadPoll(long millis) throws InterruptedException;
         /** Increments the {@code Can't keep up!} counter in {@code MinecraftServer.runServer}. */
         void onServerCantKeepUp();
+        /** Replaces {@code WorldLoader.load(...)} in singleplayer 1.21.1 world-load flows. */
+        CompletableFuture<?> invokeWorldLoaderLoad(
+            Object initConfig, Object dataSupplier, Object resultFactory, Executor backgroundExecutor, Executor gameExecutor
+        );
     }
 
     /**
@@ -3229,6 +3235,24 @@ public final class MarrowBridge {
         } catch (Throwable t) {
             reportErrorAndRethrowFatal("onServerCantKeepUp", t);
         }
+    }
+
+    /** Bootstrap trampoline replacing {@code WorldLoader.load(...)} in singleplayer 1.21.1 world-load flows. */
+    public static CompletableFuture<?> invokeWorldLoaderLoad(
+        Object initConfig, Object dataSupplier, Object resultFactory, Executor backgroundExecutor, Executor gameExecutor
+    ) {
+        WorldLoadHook h = worldLoadHook;
+        if (h == null) {
+            h = worldLoadFallback;
+        }
+        if (h == null) {
+            IllegalStateException err = new IllegalStateException("WorldLoadHook is not installed");
+            reportError("invokeWorldLoaderLoad", err);
+            CompletableFuture<Object> failed = new CompletableFuture<Object>();
+            failed.completeExceptionally(err);
+            return failed;
+        }
+        return h.invokeWorldLoaderLoad(initConfig, dataSupplier, resultFactory, backgroundExecutor, gameExecutor);
     }
 
     /** Installs or clears the optional {@link CustomPayloadCodecMapWrapper} callback. */
