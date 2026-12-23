@@ -1626,6 +1626,109 @@ test "MeshRenderer edge cases: empty, overwrite, post-group push, growth, zero s
     assert read_material_hint_le(short63[0u64..15u64], 0u64) is .None
 }
 
+test "radiative Sky-LUT, VBSSGI + Radiance-Cascade ping-pong, and temporal pack_ubo contracts" {
+    let shaders: [str; 8] = [
+        VSH_FULLSCREEN,
+        FSH_SKY_LUT,
+        FSH_GI_CASCADE,
+        FSH_COMPOSITE,
+        FSH_BLOOM_DOWN,
+        FSH_BLOOM_UP,
+        FSH_FINAL,
+        FSH_TRANSITION,
+    ]
+    let si: u64 = 0u64
+    while si < 8u64 {
+        let s_src: str = shaders[si]
+        assert s_src.starts_with("#version 330 core")
+        assert !s_src.contains("layout(binding")
+        assert !s_src.contains("bitCount(")
+        si += 1u64
+    }
+    assert SKY_LUT_WIDTH == 192i32 && SKY_LUT_HEIGHT == 108i32
+    assert FSH_SKY_LUT.contains("phaseCornetteShanks")
+    assert FSH_SKY_LUT.contains("5.802e-3")
+    assert FSH_SKY_LUT.contains("0.650e-3")
+    assert FSH_GI_CASCADE.contains("popcount32")
+    assert FSH_GI_CASCADE.contains("bitRangeMask")
+    assert FSH_GI_CASCADE.contains("uGiHistory")
+    assert FSH_COMPOSITE.contains("raymarchNubisClouds")
+    assert FSH_COMPOSITE.contains("traceContactShadow")
+    assert FSH_COMPOSITE.contains("traceScreenSpaceReflection")
+    assert FSH_COMPOSITE.contains("gtaoMultiBounce")
+    assert FSH_FINAL.contains("rrtAndOdtFit")
+    assert FSH_FINAL.contains("tonemapAgX")
+
+    // Verify ping-pong GI history accumulation, resize reset, and zero-leak teardown on MockGlDispatch.
+    let s: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_uninitialized(gl_api.GL_CAP_ALL)
+    provide { gl_api.MockGlDispatch(s) } {
+        let g: GpuPipeline = init_gpu(0u64, "")
+        let st: ShaderHostState = ShaderHostState.new()
+        ensure_programs_uncached(mut st, mut g)
+        assert st.programs_ready
+        assert st.prog_sky_lut != 0u32 && st.prog_gi_cascade != 0u32 && st.prog_composite != 0u32
+
+        let host_col: u32 = gl_api.GlDispatch.create_tex2d(320i32, 180i32, 0x8058u32, 0x1908u32, 0x1401u32, 0x2601i32, 0x812Fi32)
+        let host_dep: u32 = gl_api.GlDispatch.create_tex2d(320i32, 180i32, 0x81A6u32, 0x1902u32, 0x1405u32, 0x2600i32, 0x812Fi32)
+        ensure_targets(mut g, 320i32, 180i32, 0u32, host_col, host_dep, false)
+        assert g.sky_lut_fbo != 0u32 && g.gi_fbo[0] != 0u32 && g.gi_fbo[1] != 0u32
+        assert !g.gi_history_valid && g.gi_ping == 0u8
+
+        let _t0: u64 = run_tier_a_radiative(
+            mut g, 0u32, host_col, host_dep,
+            st.prog_sky_lut, st.prog_gi_cascade, st.prog_composite,
+            st.prog_bloom_down, st.prog_bloom_up, st.prog_final, 0u32, 1.0f32,
+        )
+        assert g.gi_history_valid && g.gi_ping == 1u8
+
+        let _t1: u64 = run_tier_a_radiative(
+            mut g, 0u32, host_col, host_dep,
+            st.prog_sky_lut, st.prog_gi_cascade, st.prog_composite,
+            st.prog_bloom_down, st.prog_bloom_up, st.prog_final, 0u32, 1.0f32,
+        )
+        assert g.gi_history_valid && g.gi_ping == 0u8
+
+        // Resize invalidates GI temporal history cleanly.
+        ensure_targets(mut g, 640i32, 360i32, 0u32, host_col, host_dep, false)
+        assert !g.gi_history_valid && g.gi_ping == 0u8
+
+        gl_api.GlDispatch.delete_tex2d(host_dep)
+        gl_api.GlDispatch.delete_tex2d(host_col)
+        destroy(mut st)
+        destroy_gpu(mut g)
+    }
+    assert gl_api.mock_gl_is_clean(s)
+    gl_api.mock_gl_close(move s)
+
+    // Verify pack_ubo temporal reprojection extra[0..5] state machine and teleport cut.
+    let st_ubo: ShaderHostState = ShaderHostState.new()
+    st_ubo.active_pack = 8u32
+    let hf: Vec<u8> = Vec.filled<u8>(wire.HF_STATUS_LEN, 0u8)
+    let mv: math.M4 = math.m4_identity()
+    let proj: math.M4 = math.m4_perspective(1.22f32, 1.777f32, 0.05f32, 256.0f32)
+    math.m4_write_le(mv, mut hf.view_of_mut(), wire.HF_GBUFFER_MV)
+    math.m4_write_le(proj, mut hf.view_of_mut(), wire.HF_GBUFFER_PROJ)
+    wire.put_f64_le(mut hf.view_of_mut(), wire.HF_CAM_POS, 10.0f64)
+    wire.put_f64_le(mut hf.view_of_mut(), wire.HF_CAM_POS + 8u64, 70.0f64)
+    wire.put_f64_le(mut hf.view_of_mut(), wire.HF_CAM_POS + 16u64, -20.0f64)
+
+    pack_ubo(mut st_ubo, hf.view_of())
+    assert st_ubo.prev_vp_valid
+    assert wire.get_f32_le(st_ubo.ubo_buf, wire.UBO_EXTRA + 4u64 * 16u64) == 0.0f32
+    // Rethinking Voxels (pack 8) boosts GI strength to 1.45 in extra[5].x.
+    assert approx_eq(wire.get_f32_le(st_ubo.ubo_buf, wire.UBO_EXTRA + 5u64 * 16u64), 1.45f32, 0.001f32)
+
+    wire.put_f64_le(mut hf.view_of_mut(), wire.HF_CAM_POS, 11.5f64)
+    pack_ubo(mut st_ubo, hf.view_of())
+    assert wire.get_f32_le(st_ubo.ubo_buf, wire.UBO_EXTRA + 4u64 * 16u64) == 1.0f32
+    assert approx_eq(wire.get_f32_le(st_ubo.ubo_buf, wire.UBO_EXTRA + 4u64 * 16u64 + 4u64), 1.5f32, 0.001f32)
+
+    // Large teleport (> 16 blocks) rejects stale reprojection for one frame.
+    wire.put_f64_le(mut hf.view_of_mut(), wire.HF_CAM_POS, 100.0f64)
+    pack_ubo(mut st_ubo, hf.view_of())
+    assert wire.get_f32_le(st_ubo.ubo_buf, wire.UBO_EXTRA + 4u64 * 16u64) == 0.0f32
+}
+
 test "ParticleRenderer edge cases: empty, partial staging, overwrite, and growth" {
     let pr: ParticleRenderer = ParticleRenderer.with_capacity(0u64)
     assert pr.staging_capacity() == 0u32

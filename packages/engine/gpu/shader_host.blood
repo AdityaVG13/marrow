@@ -113,6 +113,10 @@ pub struct ShaderHostState {
     pub hover_preview: bool
     /// Timing and mode state for the active hairline sweep transition.
     pub transition: TransitionState
+    /// Compiled OpenGL program handle for `FSH_SKY_LUT` (`0` if uncompiled).
+    pub prog_sky_lut: u32
+    /// Compiled OpenGL program handle for `FSH_GI_CASCADE` (`0` if uncompiled).
+    pub prog_gi_cascade: u32
     /// Compiled OpenGL program handle for `FSH_COMPOSITE` (`0` if uncompiled).
     pub prog_composite: u32
     /// Compiled OpenGL program handle for `FSH_BLOOM_DOWN` (`0` if uncompiled).
@@ -123,8 +127,16 @@ pub struct ShaderHostState {
     pub prog_final: u32
     /// Compiled OpenGL program handle for `FSH_TRANSITION` (`0` if uncompiled).
     pub prog_trans: u32
-    /// `true` once all five Tier A OpenGL shader programs have compiled cleanly.
+    /// `true` once all seven Bloodstream OpenGL shader programs have compiled cleanly.
     pub programs_ready: bool
+    /// Previous frame's `gbufferProjection * gbufferModelView` matrix for temporal GI reprojection.
+    pub prev_view_proj: math.M4
+    /// `true` once `prev_view_proj` and `prev_vp_cam` store a valid camera state for `prev_vp_pack`.
+    pub prev_vp_valid: bool
+    /// Previous frame's world camera position `(x, y, z)` paired with `prev_view_proj`.
+    pub prev_vp_cam: [f32; 3]
+    /// Active preset index when `prev_view_proj` was recorded.
+    pub prev_vp_pack: u32
     /// Pre-allocated `1,792`-byte `std140` `BloodUbo` staging buffer (zero-alloc packing).
     pub ubo_buf: [u8; 1792]
     /// `true` when persistent settings have changed since the last config flush.
@@ -285,12 +297,18 @@ pub fn ShaderHostState.new() -> ShaderHostState {
         transition_ms: 420.0f32,
         hover_preview: true,
         transition: TransitionState.new(),
+        prog_sky_lut: 0u32,
+        prog_gi_cascade: 0u32,
         prog_composite: 0u32,
         prog_bloom_down: 0u32,
         prog_bloom_up: 0u32,
         prog_final: 0u32,
         prog_trans: 0u32,
         programs_ready: false,
+        prev_view_proj: math.m4_identity(),
+        prev_vp_valid: false,
+        prev_vp_cam: [0.0f32; 3],
+        prev_vp_pack: 0u32,
         ubo_buf: [0u8; 1792],
         dirty_config: false,
         splash_done: false,
@@ -903,6 +921,48 @@ pub fn pack_ubo(mut st: ShaderHostState, frame_bytes: [u8]) {
     put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 14u64 * 16u64, eff_exposure, p.bloom_threshold, eff_bloom, 0.0f32)
     put_vec4(mut st.ubo_buf, wire.UBO_FRAME + 15u64 * 16u64, p.contrast, eff_sat, p.vignette, p.tonemap_mode.to_f32())
     put_vec4(mut st.ubo_buf, wire.UBO_STYLE + 3u64 * 16u64, 0.0f32, 0.0f32, 0.0f32, p.tonemap_mode.to_f32())
+
+    // Populate BloodUbo.extra[0..5] (preserving extra[16..23] dimension/fog slots) for temporal
+    // Radiance-Cascade + VBSSGI reprojection and per-preset radiative feature controls.
+    let can_reproj: bool = st.prev_vp_valid && st.prev_vp_pack == st.active_pack && has_mv && has_proj
+    let cam_dx: f32 = if can_reproj { cam_x - st.prev_vp_cam[0u64] } else { 0.0f32 }
+    let cam_dy: f32 = if can_reproj { cam_y - st.prev_vp_cam[1u64] } else { 0.0f32 }
+    let cam_dz: f32 = if can_reproj { cam_z - st.prev_vp_cam[2u64] } else { 0.0f32 }
+    let jump2: f32 = cam_dx * cam_dx + cam_dy * cam_dy + cam_dz * cam_dz
+    let reproj_ok: bool = can_reproj && std.f32.is_finite(jump2) && jump2 < 256.0f32
+    math.m4_write_le(if reproj_ok { st.prev_view_proj } else { math.m4_identity() }, mut st.ubo_buf, wire.UBO_EXTRA)
+    put_vec4(
+        mut st.ubo_buf,
+        wire.UBO_EXTRA + 4u64 * 16u64,
+        if reproj_ok { 1.0f32 } else { 0.0f32 },
+        if reproj_ok { cam_dx } else { 0.0f32 },
+        if reproj_ok { cam_dy } else { 0.0f32 },
+        if reproj_ok { cam_dz } else { 0.0f32 },
+    )
+
+    let grp: str = pack_group(st.active_pack)
+    let gi_str: f32 = if st.active_pack == 8u32 { 1.45f32 } else if grp == "performance" { 0.70f32 } else { 1.0f32 }
+    let ssr_str: f32 = if grp == "performance" { 0.55f32 } else { 1.0f32 }
+    let csh_str: f32 = if grp == "performance" { 0.65f32 } else { 1.0f32 }
+    let cld_sty: f32 = if st.active_pack == 1u32 || grp == "vanilla-like" {
+        1.0f32
+    } else if grp == "horror" {
+        2.0f32
+    } else {
+        0.0f32
+    }
+    put_vec4(mut st.ubo_buf, wire.UBO_EXTRA + 5u64 * 16u64, gi_str, ssr_str, csh_str, cld_sty)
+
+    if has_mv && has_proj && st.active_pack != 0u32 {
+        let cur_mv: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_MV)
+        let cur_proj: math.M4 = math.m4_read_le(st.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        st.prev_view_proj = pr_sanitize_m4(math.m4_mul(cur_proj, cur_mv))
+        st.prev_vp_cam = [cam_x, cam_y, cam_z]
+        st.prev_vp_pack = st.active_pack
+        st.prev_vp_valid = true
+    } else {
+        st.prev_vp_valid = false
+    }
 }
 
 /// Internal shader-host helper `clear_hover_and_revert` exported for workspace callers.
@@ -2030,6 +2090,8 @@ pub fn should_skip_world_post(st: ShaderHostState) -> bool {
 /// Deletes all compiled OpenGL shader programs owned by `st` and resets handles to `0`.
 /// Safe to call multiple times or before `ensure_programs`.
 pub fn destroy(mut st: ShaderHostState) needs { gl_api.GlDispatch } {
+    if st.prog_sky_lut != 0u32 { gl_api.GlDispatch.delete_program(st.prog_sky_lut) }
+    if st.prog_gi_cascade != 0u32 { gl_api.GlDispatch.delete_program(st.prog_gi_cascade) }
     if st.prog_composite != 0u32 { gl_api.GlDispatch.delete_program(st.prog_composite) }
     if st.prog_bloom_down != 0u32 { gl_api.GlDispatch.delete_program(st.prog_bloom_down) }
     if st.prog_bloom_up != 0u32 { gl_api.GlDispatch.delete_program(st.prog_bloom_up) }
@@ -2038,12 +2100,15 @@ pub fn destroy(mut st: ShaderHostState) needs { gl_api.GlDispatch } {
     ShaderPassRuntime.destroy(mut st.pass_rt)
     st.active_compiled_pack = .None
     bs_reset_gpu_lighting_flags(mut st)
+    st.prog_sky_lut = 0u32
+    st.prog_gi_cascade = 0u32
     st.prog_composite = 0u32
     st.prog_bloom_down = 0u32
     st.prog_bloom_up = 0u32
     st.prog_final = 0u32
     st.prog_trans = 0u32
     st.programs_ready = false
+    st.prev_vp_valid = false
     st.trans_needs_capture = false
     st.trans_capture_pack = 0u32
     st.has_valid_trans_prev = false
@@ -2367,14 +2432,20 @@ pub fn bs_begin_gbuffer_frame(mut st: ShaderHostState) -> bool needs { gl_api.Gl
     ShaderPassRuntime.begin_gbuffer_frame(mut st.pass_rt)
 }
 
-/// Compiles the five Tier A OpenGL 3.3 Core shader programs without accessing the filesystem.
-/// Safe to call repeatedly; no-op once all five handles are ready or while `g` is unready.
+/// Compiles the seven Bloodstream OpenGL 3.3 Core shader programs without accessing the filesystem.
+/// Safe to call repeatedly; no-op once all seven handles are ready or while `g` is unready.
 pub fn ensure_programs_uncached(
     mut st: ShaderHostState,
     mut g: GpuPipeline,
 ) needs { gl_api.GlDispatch } {
     if st.programs_ready || !g.ready {
         return
+    }
+    if st.prog_sky_lut == 0u32 {
+        st.prog_sky_lut = compile_program_uncached(mut g, VSH_FULLSCREEN, FSH_SKY_LUT)
+    }
+    if st.prog_gi_cascade == 0u32 {
+        st.prog_gi_cascade = compile_program_uncached(mut g, VSH_FULLSCREEN, FSH_GI_CASCADE)
     }
     if st.prog_composite == 0u32 {
         st.prog_composite = compile_program_uncached(mut g, VSH_FULLSCREEN, FSH_COMPOSITE)
@@ -2391,7 +2462,9 @@ pub fn ensure_programs_uncached(
     if st.prog_trans == 0u32 {
         st.prog_trans = compile_program_uncached(mut g, VSH_FULLSCREEN, FSH_TRANSITION)
     }
-    st.programs_ready = st.prog_composite != 0u32
+    st.programs_ready = st.prog_sky_lut != 0u32
+        && st.prog_gi_cascade != 0u32
+        && st.prog_composite != 0u32
         && st.prog_bloom_down != 0u32
         && st.prog_bloom_up != 0u32
         && st.prog_final != 0u32
@@ -2595,14 +2668,17 @@ pub fn sh_world_post_run_tier_a(
                         gl_api.GlDispatch.save_state()
                         gl_api.GlDispatch.blit_color(target_fbo, g.trans_cur_fbo, g.width, g.height, g.width, g.height, 0i32)
                         gl_api.GlDispatch.restore_state()
+                        g.gi_history_valid = false
                         if !primed_ubo {
                             upload_capture_ubo(mut st, mut g, frame_bytes, capture_pack)
                         }
-                        let _: u64 = run_tier_a_composite(
+                        let _: u64 = run_tier_a_radiative(
                             mut g,
                             main_fbo,
                             main_color,
                             main_depth,
+                            st.prog_sky_lut,
+                            st.prog_gi_cascade,
                             st.prog_composite,
                             st.prog_bloom_down,
                             st.prog_bloom_up,
@@ -2610,6 +2686,7 @@ pub fn sh_world_post_run_tier_a(
                             0u32,
                             1.0f32,
                         )
+                        g.gi_history_valid = false
                         gl_api.GlDispatch.save_state()
                         gl_api.GlDispatch.blit_color(target_fbo, g.trans_prev_fbo, g.width, g.height, g.width, g.height, 0i32)
                         gl_api.GlDispatch.blit_color(g.trans_cur_fbo, target_fbo, g.width, g.height, g.width, g.height, 0i32)
@@ -2629,11 +2706,13 @@ pub fn sh_world_post_run_tier_a(
 
     pack_ubo(mut st, frame_bytes)
     upload_blood_ubo(mut g, st.ubo_buf, BLOOD_UBO_SLOT)
-    let elapsed: u64 = run_tier_a_composite(
+    let elapsed: u64 = run_tier_a_radiative(
         mut g,
         main_fbo,
         main_color,
         main_depth,
+        st.prog_sky_lut,
+        st.prog_gi_cascade,
         st.prog_composite,
         st.prog_bloom_down,
         st.prog_bloom_up,

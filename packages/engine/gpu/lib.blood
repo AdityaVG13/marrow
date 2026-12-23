@@ -93,6 +93,18 @@ pub struct GpuPipeline {
     pub snapshot_tex: u32,
     /// Framebuffer wrapping `snapshot_tex`.
     pub snapshot_fbo: u32,
+    /// Hillaire (EGSR 2020) `192x108` `GL_RGBA16F` non-linear Sky-View + Ozone + Multi-Scattering LUT texture.
+    pub sky_lut_tex: u32,
+    /// Framebuffer wrapping `sky_lut_tex`.
+    pub sky_lut_fbo: u32,
+    /// Half-resolution ping-pong `GL_RGBA16F` VBSSGI + Radiance-Cascade temporal history textures.
+    pub gi_tex: [u32; 2],
+    /// Framebuffers corresponding 1:1 with `gi_tex`.
+    pub gi_fbo: [u32; 2],
+    /// Active ping-pong write index (`0` or `1`) into `gi_tex` / `gi_fbo`.
+    pub gi_ping: u8,
+    /// `true` once the previous ping-pong GI buffer holds a valid frame for temporal reprojection.
+    pub gi_history_valid: bool,
     /// Six-level Karis Kawase bloom textures at `1/2`, `1/4`, `1/8`, `1/16`, `1/32`, and `1/64`.
     pub bloom_tex: [u32; 6],
     /// Framebuffers corresponding 1:1 with `bloom_tex`.
@@ -252,6 +264,12 @@ priv fn empty_pipeline(cache_dir: str) -> GpuPipeline {
         hdr_fbo: 0u32,
         snapshot_tex: 0u32,
         snapshot_fbo: 0u32,
+        sky_lut_tex: 0u32,
+        sky_lut_fbo: 0u32,
+        gi_tex: [0u32; 2],
+        gi_fbo: [0u32; 2],
+        gi_ping: 0u8,
+        gi_history_valid: false,
         bloom_tex: [0u32; 6],
         bloom_fbo: [0u32; 6],
         trans_prev_tex: 0u32,
@@ -776,6 +794,20 @@ priv fn destroy_sized_targets(mut gpu: GpuPipeline) needs { gl_api.GlDispatch } 
     gpu.snapshot_fbo = 0u32
     gpu.snapshot_tex = 0u32
 
+    gl_api.GlDispatch.delete_fbo(gpu.sky_lut_fbo)
+    gl_api.GlDispatch.delete_tex2d(gpu.sky_lut_tex)
+    gpu.sky_lut_fbo = 0u32
+    gpu.sky_lut_tex = 0u32
+
+    for gi in 0..2u64 {
+        gl_api.GlDispatch.delete_fbo(gpu.gi_fbo[gi])
+        gl_api.GlDispatch.delete_tex2d(gpu.gi_tex[gi])
+        gpu.gi_fbo[gi] = 0u32
+        gpu.gi_tex[gi] = 0u32
+    }
+    gpu.gi_ping = 0u8
+    gpu.gi_history_valid = false
+
     for i in 0..BLOOM_LEVELS {
         gl_api.GlDispatch.delete_fbo(gpu.bloom_fbo[i])
         gl_api.GlDispatch.delete_tex2d(gpu.bloom_tex[i])
@@ -872,6 +904,20 @@ pub fn ensure_targets(
         let snap: (u32, u32) = create_color_target(w, h, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE)
         gpu.snapshot_tex = snap.0
         gpu.snapshot_fbo = snap.1
+
+        let sky: (u32, u32) = create_color_target(SKY_LUT_WIDTH, SKY_LUT_HEIGHT, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT)
+        gpu.sky_lut_tex = sky.0
+        gpu.sky_lut_fbo = sky.1
+
+        let gi_w: i32 = bloom_dim(w, 0u64)
+        let gi_h: i32 = bloom_dim(h, 0u64)
+        for gi in 0..2u64 {
+            let gt: (u32, u32) = create_color_target(gi_w, gi_h, GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT)
+            gpu.gi_tex[gi] = gt.0
+            gpu.gi_fbo[gi] = gt.1
+        }
+        gpu.gi_ping = 0u8
+        gpu.gi_history_valid = false
 
         for i in 0..BLOOM_LEVELS {
             let bw: i32 = bloom_dim(w, i)
@@ -1008,17 +1054,49 @@ priv fn run_bloom_pyramid(
     gpu.bloom_tex[0]
 }
 
-/// Runs the Tier A universal post-processing chain inside a full `GlDispatch.save_state` /
-/// `GlDispatch.restore_state` firewall: optional depth-RBO blit, color snapshot copy,
-/// composite into `hdr_fbo`, six-level Kawase bloom down/up, final tone-map pass, and
-/// optional hairline transition overlay (skipped when idle with zero `trans_prev` blit).
-///
-/// Returns the most recently completed non-stalling GPU timer duration in nanoseconds.
+/// Runs the Tier A universal post-processing chain without auxiliary Sky-LUT / GI-Cascade
+/// programs (composite shader evaluates its inline Hillaire sky and 2-slice VBSSGI fallback).
 pub fn run_tier_a_composite(
     mut gpu: GpuPipeline,
     main_fbo: u32,
     main_color: u32,
     main_depth: u32,
+    composite_prog: u32,
+    bloom_down_prog: u32,
+    bloom_up_prog: u32,
+    final_prog: u32,
+    trans_prog: u32,
+    trans_progress: f32,
+) -> u64 needs { gl_api.GlDispatch } {
+    run_tier_a_radiative(
+        mut gpu,
+        main_fbo,
+        main_color,
+        main_depth,
+        0u32,
+        0u32,
+        composite_prog,
+        bloom_down_prog,
+        bloom_up_prog,
+        final_prog,
+        trans_prog,
+        trans_progress,
+    )
+}
+
+/// Runs the full multi-pass Bloodstream radiative-transfer & global-illumination chain inside a
+/// `GlDispatch.save_state` / `GlDispatch.restore_state` firewall: Hillaire (2020) `192x108`
+/// Sky-View LUT, half-res Therrien (2023) 32-bit Visibility-Bitmask SSGI + Sannikov (2024)
+/// Radiance-Cascade temporal accumulation, full-res bilateral HDR composite + Nubis 3D clouds +
+/// contact shadows + McGuire-Mara SSR, six-level Karis bloom pyramid, Stephen Hill ACES / Sobotka
+/// AgX display transform, and optional hairline sweep transition.
+pub fn run_tier_a_radiative(
+    mut gpu: GpuPipeline,
+    main_fbo: u32,
+    main_color: u32,
+    main_depth: u32,
+    sky_lut_prog: u32,
+    gi_cascade_prog: u32,
     composite_prog: u32,
     bloom_down_prog: u32,
     bloom_up_prog: u32,
@@ -1062,13 +1140,63 @@ pub fn run_tier_a_composite(
         main_color
     }
 
+    // Pass 1: Hillaire (2020) 192x108 Sky-View + Ozone + Multi-Scattering LUT.
+    let ran_sky_lut: bool = sky_lut_prog != 0u32 && gpu.sky_lut_fbo != 0u32 && gpu.sky_lut_tex != 0u32
+    if ran_sky_lut {
+        gl_api.GlDispatch.bind_fbo(gpu.sky_lut_fbo, SKY_LUT_WIDTH, SKY_LUT_HEIGHT)
+        gl_api.GlDispatch.use_program(sky_lut_prog)
+        gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
+    }
+
+    // Pass 2: Half-res 32-bit Visibility-Bitmask SSGI + Radiance-Cascade temporal ping-pong.
+    let gi_w: i32 = bloom_dim(w, 0u64)
+    let gi_h: i32 = bloom_dim(h, 0u64)
+    let cur_gi: u64 = (gpu.gi_ping & 1u8).to_u64()
+    let prev_gi: u64 = ((gpu.gi_ping ^ 1u8) & 1u8).to_u64()
+    let can_run_gi: bool = gi_cascade_prog != 0u32
+        && composite_prog != 0u32
+        && sample_depth != 0u32
+        && gpu.gi_fbo[cur_gi] != 0u32
+        && gpu.gi_tex[cur_gi] != 0u32
+    let active_gi_tex: u32 = if can_run_gi {
+        let hist_tex: u32 = if gpu.gi_history_valid { gpu.gi_tex[prev_gi] } else { 0u32 }
+        let has_sky_f: f32 = if ran_sky_lut { 1.0f32 } else { 0.0f32 }
+        let has_hist_f: f32 = if hist_tex != 0u32 { 1.0f32 } else { 0.0f32 }
+        gl_api.GlDispatch.bind_fbo(gpu.gi_fbo[cur_gi], gi_w, gi_h)
+        gl_api.GlDispatch.bind_tex2d(0u32, sample_color)
+        gl_api.GlDispatch.bind_tex2d(1u32, sample_depth)
+        gl_api.GlDispatch.bind_tex2d(2u32, if ran_sky_lut { gpu.sky_lut_tex } else { 0u32 })
+        gl_api.GlDispatch.bind_tex2d(3u32, hist_tex)
+        gl_api.GlDispatch.uniform_1i(gi_cascade_prog, "uColor", 0i32)
+        gl_api.GlDispatch.uniform_1i(gi_cascade_prog, "uDepth", 1i32)
+        gl_api.GlDispatch.uniform_1i(gi_cascade_prog, "uSkyLut", 2i32)
+        gl_api.GlDispatch.uniform_1i(gi_cascade_prog, "uGiHistory", 3i32)
+        gl_api.GlDispatch.uniform_4f(gi_cascade_prog, "uGiParams", has_sky_f, has_hist_f, gi_w.to_f32(), gi_h.to_f32())
+        gl_api.GlDispatch.use_program(gi_cascade_prog)
+        gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
+        gl_api.GlDispatch.bind_tex2d(3u32, 0u32)
+        gpu.gi_ping = gpu.gi_ping ^ 1u8
+        gpu.gi_history_valid = true
+        gpu.gi_tex[cur_gi]
+    } else {
+        0u32
+    }
+
+    // Pass 3: Full-res physically based HDR composite (bilateral GI/AO + Nubis clouds + contact shadows + SSR).
     if composite_prog != 0u32 {
+        let has_sky_f: f32 = if ran_sky_lut { 1.0f32 } else { 0.0f32 }
+        let has_gi_f: f32 = if active_gi_tex != 0u32 { 1.0f32 } else { 0.0f32 }
         gl_api.GlDispatch.bind_fbo(gpu.hdr_fbo, w, h)
         gl_api.GlDispatch.bind_tex2d(0u32, sample_color)
         gl_api.GlDispatch.bind_tex2d(1u32, sample_depth)
+        gl_api.GlDispatch.bind_tex2d(2u32, if ran_sky_lut { gpu.sky_lut_tex } else { 0u32 })
+        gl_api.GlDispatch.bind_tex2d(3u32, active_gi_tex)
         gl_api.GlDispatch.uniform_1i(composite_prog, "uColor", 0i32)
         gl_api.GlDispatch.uniform_1i(composite_prog, "uHdr", 0i32)
         gl_api.GlDispatch.uniform_1i(composite_prog, "uDepth", 1i32)
+        gl_api.GlDispatch.uniform_1i(composite_prog, "uSkyLut", 2i32)
+        gl_api.GlDispatch.uniform_1i(composite_prog, "uGiCascade", 3i32)
+        gl_api.GlDispatch.uniform_4f(composite_prog, "uRadiativeAux", has_sky_f, has_gi_f, gi_w.to_f32(), gi_h.to_f32())
         gl_api.GlDispatch.use_program(composite_prog)
         gl_api.GlDispatch.draw_fullscreen(gpu.fs_vao)
     } else if gpu.snapshot_fbo != 0u32 {
@@ -1077,8 +1205,10 @@ pub fn run_tier_a_composite(
         gl_api.GlDispatch.blit_color(target_fbo, gpu.hdr_fbo, w, h, w, h, 0i32)
     }
 
-    // Unbind depth before drawing back into `target_fbo` to avoid attachment feedback loops.
+    // Unbind depth and radiative attachments before drawing back into `target_fbo`.
     gl_api.GlDispatch.bind_tex2d(1u32, 0u32)
+    gl_api.GlDispatch.bind_tex2d(2u32, 0u32)
+    gl_api.GlDispatch.bind_tex2d(3u32, 0u32)
 
     let bloom_tex: u32 = run_bloom_pyramid(gpu, bloom_down_prog, bloom_up_prog)
 
