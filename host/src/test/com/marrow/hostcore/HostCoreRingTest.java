@@ -54,7 +54,8 @@ public final class HostCoreRingTest {
     private static final int STRESS_RECORDS = 40_000;
     private static final int STRESS_MAX_PAYLOAD = 512;
     private static final long STRESS_RING_CAP = 4096L;
-    private static final long STRESS_TIMEOUT_MS = 30_000L;
+    /** Longest wait for one record. Only a stuck ring reaches it, however slowly the machine schedules the threads. */
+    private static final long STRESS_RECORD_TIMEOUT_NS = TimeUnit.SECONDS.toNanos(30L);
 
     private HostCoreRingTest() {}
 
@@ -731,8 +732,6 @@ public final class HostCoreRingTest {
         final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
         final AtomicLong retryCount = new AtomicLong();
         final AtomicLong totalBytes = new AtomicLong();
-        final long startNs = System.nanoTime();
-        final long deadlineNs = startNs + TimeUnit.MILLISECONDS.toNanos(STRESS_TIMEOUT_MS);
 
         Thread producer = new Thread(new Runnable() {
             @Override
@@ -744,17 +743,16 @@ public final class HostCoreRingTest {
                     for (int seq = 0; seq < STRESS_RECORDS; seq++) {
                         int len = recordLengthFor(seq);
                         fillPattern(seq, len, buf);
+                        long waitStartNs = System.nanoTime();
                         while (!ring.tryPush(buf, 0, len)) {
                             retries++;
                             if (failure.get() != null) {
                                 return;
                             }
-                            if ((retries & 0x3FFL) == 0L) {
-                                if (System.nanoTime() > deadlineNs) {
-                                    throw new AssertionError("Producer timed out at seq=" + seq);
-                                }
-                                Thread.yield();
+                            if (System.nanoTime() - waitStartNs > STRESS_RECORD_TIMEOUT_NS) {
+                                throw new AssertionError("Producer stuck at seq=" + seq);
                             }
+                            Thread.yield();
                         }
                         bytes += len;
                     }
@@ -771,20 +769,17 @@ public final class HostCoreRingTest {
             public void run() {
                 try {
                     byte[] buf = new byte[STRESS_MAX_PAYLOAD];
-                    long spins = 0L;
                     for (int seq = 0; seq < STRESS_RECORDS; seq++) {
                         int got;
+                        long waitStartNs = System.nanoTime();
                         while ((got = ring.tryPop(buf, 0, buf.length)) < 0) {
-                            spins++;
                             if (failure.get() != null) {
                                 return;
                             }
-                            if ((spins & 0x3FFL) == 0L) {
-                                if (System.nanoTime() > deadlineNs) {
-                                    throw new AssertionError("Consumer timed out at seq=" + seq);
-                                }
-                                Thread.yield();
+                            if (System.nanoTime() - waitStartNs > STRESS_RECORD_TIMEOUT_NS) {
+                                throw new AssertionError("Consumer stuck at seq=" + seq);
                             }
+                            Thread.yield();
                         }
                         int expectedLen = recordLengthFor(seq);
                         if (got != expectedLen) {
@@ -802,28 +797,24 @@ public final class HostCoreRingTest {
 
         producer.start();
         consumer.start();
-        producer.join(STRESS_TIMEOUT_MS + 1000L);
-        consumer.join(STRESS_TIMEOUT_MS + 1000L);
+        producer.join();
+        consumer.join();
 
         if (failure.get() != null) {
             throw new AssertionError("Concurrent SPSC stress failed", failure.get());
         }
-        check(!producer.isAlive(), "producer thread must terminate");
-        check(!consumer.isAlive(), "consumer thread must terminate");
         check(ring.isEmpty(), "ring must be empty after stress");
         checkEq(ring.head(), ring.tail(), "head == tail after stress");
         checkEq(retryCount.get(), ring.dropped(), "dropped must equal exact failed tryPush count");
         long expectedCursor = (long) STRESS_RECORDS * DualSpscRing.RECORD_PREFIX_BYTES + totalBytes.get();
         checkEq(expectedCursor, ring.head(), "monotonic head cursor matches total framed bytes");
 
-        double elapsedMs = (System.nanoTime() - startNs) / 1_000_000.0;
         long wraps = expectedCursor / STRESS_RING_CAP;
         System.out.println(
             "[HostCoreRingTest] stress OK: " + STRESS_RECORDS + " records, "
                 + totalBytes.get() + " payload B, "
                 + wraps + " wraps, "
-                + retryCount.get() + " backpressure drops, "
-                + String.format(java.util.Locale.ROOT, "%.1f ms", elapsedMs)
+                + retryCount.get() + " backpressure drops"
         );
     }
 
@@ -3855,6 +3846,8 @@ public final class HostCoreRingTest {
             r.run();
         } catch (IllegalStateException expected) {
             return;
+        } catch (RuntimeException other) {
+            throw new AssertionError("FAIL: expected IllegalStateException for " + label + " but got " + other, other);
         }
         throw new AssertionError("FAIL: expected IllegalStateException for " + label);
     }
