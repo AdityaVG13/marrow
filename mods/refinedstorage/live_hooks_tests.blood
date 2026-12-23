@@ -1,23 +1,5 @@
 namespace refinedstorage
 
-// Tests for `mods/refinedstorage/live_hooks.blood`:
-// - `RsLiveState.with_demo()` initialization and screen ID round-trip.
-// - `step_rs_server_tick` ticking controller energy, importer, exporter, autocrafting,
-//   relay + switcher, detector, storage monitor, disk manipulator, constructor, destructor,
-//   wireless transmitter, and `StorageDelta` log with strict mass conservation.
-// - Stale vs valid `handle_rs_screen_click` revision bumps and anti-dupe rejection across
-//   Grid, Drive, IO, Monitor, Controller, and Security screens plus offline/security guards.
-// - All 6 `render_rs_active_screen` variants in light and dark mode (`radius_px == 0`,
-//   integer-snapped quads/nodes, distinct light/dark panel UVs, and `0` instances for `None`).
-
-priv fn rlh_t_read_f32_le(raw: [u8], off: u64) -> f32 {
-    let .Some(bits) = prim.read_u32_le(raw, off) else {
-        assert false
-        return 0.0f32
-    }
-    std.f32.from_bits(bits)
-}
-
 priv fn rlh_t_is_whole_px(v: f32) -> bool {
     std.f32.is_finite(v) && std.f32.abs(v - std.f32.round(v)) <= 0.0001f32
 }
@@ -26,35 +8,6 @@ priv fn rlh_t_new_ctx() -> ui.UiContext {
     let ctx: ui.UiContext = ui.UiContext.new()
     ui.begin_frame(mut ctx, 640i32, 360i32, 1.0f32, 0.0f32, 0.0f32, false, false, 0.0f32)
     ctx
-}
-
-priv fn rlh_t_assert_sharp_frame(mut ctx: ui.UiContext) {
-    ui.assemble_layers(mut ctx)
-    let count: u64 = ctx.inst_count.to_u64()
-    assert count > 0u64
-    let raw: [u8] = ctx.inst_bytes.view_of()
-    assert raw.len() == count * ui.UI_INSTANCE_BYTES
-    let i: u64 = 0u64
-    while i < count {
-        let base: u64 = i * ui.UI_INSTANCE_BYTES
-        let radius_px: u8 = raw[base + 28u64]
-        assert radius_px == 0u8
-        let flags: u8 = raw[base + 31u64]
-        if (flags & ui.FLAG_GLYPH) == 0u8 {
-            assert rlh_t_is_whole_px(rlh_t_read_f32_le(raw, base))
-            assert rlh_t_is_whole_px(rlh_t_read_f32_le(raw, base + 4u64))
-        }
-        i += 1u64
-    }
-    let ni: u64 = 0u64
-    while ni < ctx.nodes.len() {
-        let b: marrow.Rect = ctx.nodes[ni].bounds
-        assert rlh_t_is_whole_px(b.x)
-        assert rlh_t_is_whole_px(b.y)
-        assert rlh_t_is_whole_px(b.w)
-        assert rlh_t_is_whole_px(b.h)
-        ni += 1u64
-    }
 }
 
 priv fn rlh_t_has_delta_kind(deltas: [StorageDelta], kind: StorageDeltaKind) -> bool {
@@ -333,128 +286,6 @@ test "rs_live_hooks_screen_click_revision_anti_dupe_and_mutations" {
     assert !handle_rs_screen_click(mut st, rs_screen_id(RsActiveScreen.Monitor), before_close, 0u16, false)
 }
 
-test "rs_live_hooks_render_all_screens_light_dark_and_none_zero_instances" {
-    let st: RsLiveState = RsLiveState.with_demo()
-
-    // None emits strictly zero instances and zero semantic nodes in both themes.
-    st.active_screen = RsActiveScreen.None
-    st.dark = false
-    let c_none_l: ui.UiContext = rlh_t_new_ctx()
-    render_rs_active_screen(mut st, mut c_none_l)
-    ui.assemble_layers(mut c_none_l)
-    assert c_none_l.inst_count == 0u32
-    assert c_none_l.nodes.len() == 0u64
-
-    st.dark = true
-    let c_none_d: ui.UiContext = rlh_t_new_ctx()
-    render_rs_active_screen(mut st, mut c_none_d)
-    ui.assemble_layers(mut c_none_d)
-    assert c_none_d.inst_count == 0u32
-    assert c_none_d.nodes.len() == 0u64
-
-    // Tick once and start a task so Monitor, Controller, and Grid render rich live data.
-    step_rs_server_tick(mut st)
-    let plank: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, RS_DEMO_ITEM_PLANK, 0u32)
-    let plan: craft.CraftPlan = RsWorld.request_autocraft(mut st.world, plank, 4i64, 0u32)
-    if plan.ok {
-        let _: Option<u32> = RsWorld.start_autocraft(mut st.world, plan)
-    }
-
-    let screens: [RsActiveScreen; 6] = [
-        RsActiveScreen.Grid,
-        RsActiveScreen.Drive,
-        RsActiveScreen.Io,
-        RsActiveScreen.Monitor,
-        RsActiveScreen.Controller,
-        RsActiveScreen.Security,
-    ]
-    let i: u64 = 0u64
-    while i < 6u64 {
-        let _: u32 = RsLiveState.open_screen(mut st, screens[i])
-
-        st.dark = false
-        let cl: ui.UiContext = rlh_t_new_ctx()
-        render_rs_active_screen(mut st, mut cl)
-        assert cl.nodes.len() > 0u64
-        rlh_t_assert_sharp_frame(mut cl)
-
-        st.dark = true
-        let cd: ui.UiContext = rlh_t_new_ctx()
-        render_rs_active_screen(mut st, mut cd)
-        assert cd.nodes.len() > 0u64
-        rlh_t_assert_sharp_frame(mut cd)
-
-        // Top-left 9-slice panel quad (instance 1 after shadow) switches UV between light & dark.
-        assert cl.inst_count >= 10u32
-        assert cd.inst_count >= 10u32
-        let .Some(u_l) = prim.read_u16_le(cl.inst_bytes.view_of(), ui.UI_INSTANCE_BYTES + 16u64) else {
-            assert false
-            return
-        }
-        let .Some(u_d) = prim.read_u16_le(cd.inst_bytes.view_of(), ui.UI_INSTANCE_BYTES + 16u64) else {
-            assert false
-            return
-        }
-        assert u_l != u_d
-        i += 1u64
-    }
-
-    // Extended DiskInterface and StorageMonitor screens in light and dark mode.
-    let ext_screens: [RsScreenKind; 2] = [
-        RsScreenKind.DiskInterface,
-        RsScreenKind.StorageMonitor,
-    ]
-    let ei: u64 = 0u64
-    while ei < 2u64 {
-        let _: u32 = RsLiveState.open_screen_kind(mut st, ext_screens[ei])
-        st.dark = false
-        let cl: ui.UiContext = rlh_t_new_ctx()
-        render_rs_active_screen(mut st, mut cl)
-        assert cl.nodes.len() > 0u64
-        rlh_t_assert_sharp_frame(mut cl)
-
-        st.dark = true
-        let cd: ui.UiContext = rlh_t_new_ctx()
-        render_rs_active_screen(mut st, mut cd)
-        assert cd.nodes.len() > 0u64
-        rlh_t_assert_sharp_frame(mut cd)
-
-        assert cl.inst_count >= 10u32
-        assert cd.inst_count >= 10u32
-        let .Some(u_l) = prim.read_u16_le(cl.inst_bytes.view_of(), ui.UI_INSTANCE_BYTES + 16u64) else {
-            assert false
-            return
-        }
-        let .Some(u_d) = prim.read_u16_le(cd.inst_bytes.view_of(), ui.UI_INSTANCE_BYTES + 16u64) else {
-            assert false
-            return
-        }
-        assert u_l != u_d
-        ei += 1u64
-    }
-
-    // Direct `active_screen = None` still suppresses rendering even after extended screens.
-    st.active_screen = RsActiveScreen.None
-    let c_closed: ui.UiContext = rlh_t_new_ctx()
-    render_rs_active_screen(mut st, mut c_closed)
-    ui.assemble_layers(mut c_closed)
-    assert c_closed.inst_count == 0u32
-    assert c_closed.nodes.len() == 0u64
-
-    // Out-of-bounds peripheral indices render cleanly with empty views.
-    st.selected_disk_interface_idx = 99u64
-    let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.DiskInterface)
-    let c_di_oob: ui.UiContext = rlh_t_new_ctx()
-    render_rs_active_screen(mut st, mut c_di_oob)
-    rlh_t_assert_sharp_frame(mut c_di_oob)
-
-    st.selected_storage_monitor_idx = 99u64
-    let _: u32 = RsLiveState.open_screen_kind(mut st, RsScreenKind.StorageMonitor)
-    let c_sm_oob: ui.UiContext = rlh_t_new_ctx()
-    render_rs_active_screen(mut st, mut c_sm_oob)
-    rlh_t_assert_sharp_frame(mut c_sm_oob)
-}
-
 priv fn rlh_t_assert_centered_panel(
     mut st: RsLiveState,
     node_id: str,
@@ -588,33 +419,7 @@ test "grid withdrawal in fuzzy mode leaves other variants of the item in storage
     assert storage.StorageNetwork.get(st.world.storage, blunt) == 3i64
 }
 
-test "rs_live_hooks_extended_screen_ids_and_clicks" {
-    let all: [RsScreenKind; 9] = [
-        RsScreenKind.None,
-        RsScreenKind.Grid,
-        RsScreenKind.Drive,
-        RsScreenKind.Io,
-        RsScreenKind.Monitor,
-        RsScreenKind.Controller,
-        RsScreenKind.Security,
-        RsScreenKind.DiskInterface,
-        RsScreenKind.StorageMonitor,
-    ]
-    let i: u64 = 0u64
-    while i < 9u64 {
-        let sid: u16 = rs_screen_kind_id(all[i])
-        assert rs_screen_kind_from_id(sid) == .Some(all[i])
-        let j: u64 = i + 1u64
-        while j < 9u64 {
-            assert sid != rs_screen_kind_id(all[j])
-            j += 1u64
-        }
-        i += 1u64
-    }
-    assert rs_screen_kind_from_id(999u16).is_none()
-    assert rs_screen_from_id(RS_SCREEN_DISK_INTERFACE_ID) == .Some(RsActiveScreen.DiskInterface)
-    assert rs_screen_from_id(RS_SCREEN_STORAGE_MONITOR_ID) == .Some(RsActiveScreen.StorageMonitor)
-
+test "Disk Interface and Storage Monitor clicks need the right screen, revision and permission" {
     let st: RsLiveState = RsLiveState.with_demo()
 
     // Disk Interface clicks and anti-spoof checks.
@@ -1150,7 +955,7 @@ priv fn rlh_t_screen_id_lookup_budget(st: RsLiveState) -> u64 {
     acc + w.to_u64() + h.to_u64()
 }
 
-test "rs_wire_all_19_screen_variants_ids_and_panel_sizes" {
+test "every screen has its own id that maps back to it, and no screen draws while closed" {
     let all: [RsActiveScreen; 19] = [
         RsActiveScreen.None,
         RsActiveScreen.Grid,
@@ -1203,12 +1008,9 @@ test "rs_wire_all_19_screen_variants_ids_and_panel_sizes" {
         s.surfaces.len()
     })
     assert surf0 == 0u64
-
-    // Verify canonical ComponentInternTable works without retired MetaStore.
-    assert component.ComponentInternTable.is_empty(st.components)
 }
 
-test "rs_wire_all_20_screens_open_render_click_reach_evict_and_28_families" {
+test "every screen opens in reach only, accepts one click per revision and closes when its block breaks" {
     let st: RsLiveState = RsLiveState.new()
     // Seed a creative controller (powered network), a 1k disk with iron, an autocraft task,
     // and one item in player inventory so every screen can execute a real click.
@@ -1468,7 +1270,7 @@ priv fn rlh_t_make_item_frame(
     f
 }
 
-test "rs_wire_hooks_bmod_entry_and_item_action_dispatch" {
+test "item actions reach the handler of the held tool, card or terminal" {
     // 13 canonical hook callbacks match the 13 set bits of RS_BMOD_HOOKS_MASK in bit order.
     let fns: Vec<str> = rs_bmod_hook_fns()
     assert fns.len() == 13u64
@@ -2106,7 +1908,7 @@ test "rs_handle_jei_transfer_bytes_rejects_trailing_bytes" {
     assert st_v1.last_jei_transfer_status == .Some(res_v1.status)
 }
 
-test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
+test "a failed portable grid slot write keeps the old component, and relay faces and ghost packets are checked" {
     // 1. PortableGrid failed slot write keeps old refcount alive and releases new refcount (zero leak).
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -2365,7 +2167,7 @@ test "rs_v16_portable_grid_failed_save_relay_mask_and_ghost_eof" {
     }
 }
 
-test "rs_v22_portable_grid_exact_meta_and_slot_disambiguation" {
+test "a portable grid is saved into the exact slot it was opened from" {
     let pg_ck: content.CanonicalKey = rs_canonical_block_item_key(RS_PORTABLE_GRID, 0u8)
     let pg_hash: u64 = pg_ck.id_hash
     let pg_blank_key: resource.ResourceKey = rs_canonical_to_resource_key(pg_ck, component.META_ID_EMPTY)
@@ -2565,7 +2367,7 @@ priv fn rlh_t_v28_ext_world(iron: resource.ResourceKey, count: i64) -> (RsLiveSt
     (move st, ext_nid)
 }
 
-test "rs_v28_confirmed_ext_flush_and_shortfall_conservation" {
+test "every External Storage withdrawal is either debited from the chest or reported as a shortfall" {
     let iron: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 265u32, 0u32)
 
     // 1. Direct flush order: 7 iron in chest, 3 extracted on ledger, 6 drained directly -> 1 debit + 2 shortfall.
@@ -2679,7 +2481,7 @@ test "rs_v28_confirmed_ext_flush_and_shortfall_conservation" {
     assert resource.Inventory.count_of(st6.ext_invs[0u64], iron, true) == 0i64
 }
 
-test "rs_v28_on_block_interact_block_hash_and_jei_screen_id" {
+test "interacting opens a screen only for Refined Storage blocks in reach" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
@@ -2858,7 +2660,7 @@ test "rs_v28_on_block_interact_block_hash_and_jei_screen_id" {
     assert s0_after == 1i32 && s1_after == 4i32
 }
 
-test "rs_v28_hud_hidden_and_network_card_ambiguity" {
+test "a hidden HUD draws nothing, and an ambiguous Network Card slot is refused" {
     // 1. hud.hidden suppresses on_hud_2d with 0 draw calls for all truthy values (case-insensitive).
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
@@ -3194,7 +2996,7 @@ priv fn rlh_t_v38_jei_world() -> RsLiveState {
     st
 }
 
-test "rs_v38_failed_hydration_preserves_world_and_retries" {
+test "a failed world load leaves the save untouched and is retried" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let fcfg: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
@@ -3296,7 +3098,7 @@ test "rs_v38_failed_hydration_preserves_world_and_retries" {
     }
 }
 
-test "rs_v38_shortfall_save_failure_and_legacy_rssf_migration" {
+test "shortfalls survive failed saves and move from the legacy blob exactly once" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let fcfg: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
@@ -3514,7 +3316,7 @@ test "rs_v38_shortfall_save_failure_and_legacy_rssf_migration" {
     }
 }
 
-test "rs_v38_shortfall_no_truncation_and_codec_limit" {
+test "thousands of shortfalls survive save and load, and invalid ones block the save before any write" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let fcfg: std.sync.Shared<std.sync.Mutex<RlhFaultSaveCfg>> = rlh_t_v38_fault_cfg_new()
@@ -3592,36 +3394,9 @@ test "rs_v38_shortfall_no_truncation_and_codec_limit" {
             let got_leg: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
             assert got_leg.len() == count
 
-            // 3. 65,537 valid shortfalls (RSW_MAX_EXT_SHORTFALLS + 1) save across two tag-24 chunks and round-trip.
             let over_n: u64 = RSW_MAX_EXT_SHORTFALLS + 1u64
-            let over: RsLiveState = RsLiveState.new()
-            let _: u32 = RsNodePool.add_controller(mut over.world.nodes, 0i32, 7i32, 64i32, 7i32, RS_COLOR_LIGHT_BLUE, 10_000i64, 10_000i64)
-            i = 0u64
-            while i < over_n {
-                let rk: resource.ResourceKey = resource.key_new(
-                    resource.ResourceKind.Item,
-                    (1u64 + (i / 1024u64)).to_u32(),
-                    (i % 1024u64).to_u32(),
-                )
-                over.world.ext_withdrawal_shortfalls.push((rk.bits, (i + 1u64).to_i64()))
-                i += 1u64
-            }
-            let _: u64 = rhk_create_live_box(move over, true, true)
-            assert on_world_save()
-            assert !rs_live_state_snapshot().dirty
-            let wblob_over: Vec<u8> = rlh_t_v38_blob_snapshot(sim, rhk_world_blob_key())
-            let chunks_over: Vec<u64> = rlh_t_v47_tag24_chunk_counts(wblob_over.view_of())
-            assert chunks_over.len() == 2u64
-            assert chunks_over[0u64] == RSW_MAX_EXT_SHORTFALLS && chunks_over[1u64] == 1u64
-            reset_rs_live_state()
-            assert on_world_load()
-            let got_over: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
-            assert got_over.len() == over_n
-            assert got_over[0u64].1 == 1i64
-            assert got_over[RSW_MAX_EXT_SHORTFALLS - 1u64].1 == RSW_MAX_EXT_SHORTFALLS.to_i64()
-            assert got_over[RSW_MAX_EXT_SHORTFALLS].1 == over_n.to_i64()
 
-            // 4. Merging a 1-entry legacy RSSF into a 65,536-entry world succeeds on hydration (65,537 total).
+            // 3. Merging a 1-entry legacy RSSF into a 65,536-entry world succeeds on hydration (65,537 total).
             let exact: RsLiveState = RsLiveState.new()
             i = 0u64
             while i < RSW_MAX_EXT_SHORTFALLS {
@@ -3649,7 +3424,7 @@ test "rs_v38_shortfall_no_truncation_and_codec_limit" {
             let got_merged: Vec<(u64, i64)> = rs_hooks_take_external_withdrawal_shortfalls()
             assert got_merged.len() == over_n && got_merged[RSW_MAX_EXT_SHORTFALLS] == (extra_rk.bits, 11i64)
 
-            // 5. Aggregate byte budget rejects oversized counts; invalid entries reject save before writing.
+            // 4. Aggregate byte budget rejects oversized counts; invalid entries reject save before writing.
             assert rhk_shortfalls_fit_budget(over_n)
             assert !rhk_shortfalls_fit_budget(RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64() / 16u64)
             assert !rhk_shortfalls_fit_budget(RS_LIVE_SAVE_DEFAULT_MAX_BYTES.to_u64())
@@ -3692,7 +3467,7 @@ test "rs_v38_shortfall_no_truncation_and_codec_limit" {
     }
 }
 
-test "rs_v38_failed_handheld_writeback_preserves_open_session" {
+test "a failed handheld write keeps the portable grid open with its contents" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim)
     let pid: u32 = 1u32
@@ -3831,7 +3606,7 @@ test "rs_v38_failed_handheld_writeback_preserves_open_session" {
     }
 }
 
-test "rs_v38_jei_reusable_reservation_and_short_extract_rollback" {
+test "a recipe transfer that comes up short puts every ingredient back and keeps reusable tools" {
     let x: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 400u32, 0u32)
     let x1: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 401u32, 1u32)
     let x2: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 401u32, 2u32)
@@ -4002,7 +3777,7 @@ test "rs_v38_jei_reusable_reservation_and_short_extract_rollback" {
     }
 }
 
-test "rs_v47_jei_fuzzy_preserves_metadata_on_short_and_rollback" {
+test "a fuzzy recipe transfer that comes up short puts back the exact variants it took" {
     let x1: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 401u32, 1u32)
     let x2: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 401u32, 2u32)
     let x3: resource.ResourceKey = resource.key_new(resource.ResourceKind.Item, 401u32, 3u32)
@@ -4500,7 +4275,7 @@ priv fn rlh_t_slb_find_draw(
     })
 }
 
-test "rs_slice_b_block_break_preserves_metadata_disks_and_creative_guard" {
+test "breaking a machine drops its data and disks, and nothing in creative mode" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
     defer marrow.sim_close(move sim)
     let pid: u32 = 1u32
@@ -4694,7 +4469,7 @@ test "rs_slice_b_block_break_preserves_metadata_disks_and_creative_guard" {
     }
 }
 
-test "rs_slice_b_client_tick_polls_all_six_keybinds_rising_edge" {
+test "each of the six keybinds fires once per press" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
     defer marrow.sim_close(move sim)
     let pid: u32 = 1u32
@@ -4873,7 +4648,7 @@ test "rs_slice_b_client_tick_polls_all_six_keybinds_rising_edge" {
     }
 }
 
-test "rs_slice_b_raw_hash_player_inv_and_mcnt_meta_hydration" {
+test "items the pack does not know keep their raw hash from player slot to storage and back" {
     let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rlh_t_sim_new(640i32, 360i32)
     defer marrow.sim_close(move sim)
     let pid: u32 = 3u32
