@@ -46,8 +46,14 @@ pub const LOADER_ERR_HEADER: i32 = -5i32
 /// Loader return code: `MarrowServiceVtable` failed construction or `check_service_vtable`.
 pub const LOADER_ERR_VTABLE: i32 = -6i32
 
-/// Loader return code: `BMOD_OP_INIT` trapped or returned a non-zero status.
+/// Loader return code: `BMOD_OP_INIT` or `BMOD_OP_DESERIALIZE` trapped or returned a non-zero status.
 pub const LOADER_ERR_INIT: i32 = -7i32
+
+/// Loader return code: the module was built from other mods than the ones running in the slot.
+pub const LOADER_ERR_IDENTITY: i32 = -8i32
+
+/// `BmodSlot.dyn_slot` value of a slot that holds no module.
+pub const NO_DYN_SLOT: u32 = 0xFFFF_FFFFu32
 
 /// Return code from `extract_and_load_clot_bmod` when no matching `.bmod` subtable exists.
 pub const LOADER_ERR_NOT_FOUND: i32 = -1i32
@@ -84,8 +90,15 @@ pub struct BmodSlot {
     pub granted_caps: u64
     /// Mod identifier hash (`xxh64(mod_id, 0)`) from `BmodHeader.mod_id_hash`.
     pub mod_id_hash: u64
-    /// Backing `msys_dyn_*` slot index (`0..255`).
+    /// Backing `msys_dyn_*` slot index (`0..255`) or `NO_DYN_SLOT`. Every reload moves the mod to
+    /// another one, so never assume it equals the mod slot.
     pub dyn_slot: u32
+    /// Library file the running module was loaded from.
+    pub path: str
+    /// Manifest entries of the pack that filled this slot, kept until the slot is unloaded.
+    pub mods: Vec<FusedSiblingEntry>
+    /// `abi_vtable.SVC_BIT_*` services that pack was granted. A reload never gets more.
+    pub pack_caps: u64
     /// Little-endian encoded 152-byte `abi_vtable.MarrowServiceVtable` snapshot for this slot.
     pub vtable_bytes: [u8; 152]
     /// Duration of the most recent hook dispatch in microseconds (saturated to `u32.MAX`).
@@ -138,7 +151,10 @@ pub fn bmod_slot_empty() -> BmodSlot {
         hooks_mask: 0u64,
         granted_caps: 0u64,
         mod_id_hash: 0u64,
-        dyn_slot: 0u32,
+        dyn_slot: NO_DYN_SLOT,
+        path: "",
+        mods: Vec.new<FusedSiblingEntry>(),
+        pack_caps: 0u64,
         vtable_bytes: [0u8; 152],
         last_us: 0u32,
         trap_window_ns: [0u64; 3],
@@ -681,7 +697,11 @@ priv fn activate_fused_siblings_c_and_loader(
     if !loader_sibling_tail_available(ldr, owners, base_slot, n) {
         return (0u32, 0u32)
     }
-    let (_root, old_cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, base_slot)
+    let old_cnt: u32 = if ldr.sibling_count[bidx].to_u64() == n {
+        0u32
+    } else {
+        deactivate_fused_siblings_c_and_loader(mut ldr, base_slot).1
+    }
     let parent_eff: u64 = parent_granted_svc_mask & abi_vtable.SVC_ALL_MASK
     let base_tag: u16 = (base_slot + 1u32).to_u16()
     ldr.sibling_count[bidx] = n.to_u16()
@@ -822,12 +842,7 @@ pub fn unload_bmod_slot(mut ldr: BmodLoader, slot: u32) -> bool needs { sys.SysC
     if idx >= ldr.slots.len() || root >= MAX_MOD_SLOTS {
         return false
     }
-    if ldr.slots[idx].active {
-        let dslot: u32 = ldr.slots[idx].dyn_slot
-        if sys.SysC.msys_dyn_is_loaded(dslot) != 0i32 {
-            sys.SysC.msys_dyn_retire_slot(dslot)
-        }
-    }
+    sys.SysC.msys_dyn_retire_slot(ldr.slots[idx].dyn_slot)
     if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
         ldr.quarantined_count -= 1u32
     }
@@ -941,74 +956,229 @@ priv layer LiveLoaderDyn: LoaderDyn needs { sys.SysC } {
     }
 }
 
-priv fn load_bmod_file_into_with_dyn(
-    mut ldr: BmodLoader,
+/// Why a module could not be put into a mod slot.
+pub struct BmodLoadError {
+    /// `LOADER_ERR_*` code.
+    pub code: i32
+    /// Readable reason for `GET /logs` and the `mod_reload` reply.
+    pub msg: str
+}
+
+/// What a successful `install_module` did with the state of the module it replaced.
+pub struct BmodInstalled {
+    /// Bytes handed from the old module to the new one.
+    pub state_bytes: u64
+    /// Why the old module could not save its state, or `""`.
+    pub state_error: str
+}
+
+/// A module that is loaded and checked, but not bound to a mod slot yet.
+priv struct StagedModule {
+    priv dyn_slot: u32
+    priv hooks_mask: u64
+    priv granted: u64
+    priv mod_id_hash: u64
+    priv vtable: [u8; 152]
+}
+
+/// Everything the host keeps for the module that runs in a slot run. It is swapped as one value,
+/// so a module never runs, or shuts down, on what belongs to another one.
+priv struct SlotBinding {
+    priv vtable: [u8; 152]
+    priv caps: Vec<u64>
+    priv flags: Vec<u32>
+    priv state_handles: Vec<u64>
+}
+
+priv fn slot_binding_read(slot: u32, count: u32) -> SlotBinding needs { sys.SysC, RtC } {
+    let out: SlotBinding = SlotBinding {
+        vtable: [0u8; 152],
+        caps: Vec.new<u64>(),
+        flags: Vec.new<u32>(),
+        state_handles: Vec.filled<u64>(count.to_u64(), 0u64),
+    }
+    sys.SysC.msys_mem_copy(RtC.mrt_vtable_addr(slot), mut out.vtable)
+    let i: u32 = 0u32
+    while i < count {
+        out.caps.push(RtC.mrt_slot_caps_get(slot + i))
+        out.flags.push(RtC.mrt_slot_flags_get(slot + i))
+        i += 1u32
+    }
+    let bh: u64 = bridge_handle()
+    if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        i = 0u32
+        while i < count {
+            out.state_handles[i.to_u64()] = rt_state_handle_get(b, slot + i)
+            i += 1u32
+        }
+        std.hot.box_put<HostBridge>(bh, move b)
+    }
+    out
+}
+
+priv fn slot_binding_write(slot: u32, binding: SlotBinding) needs { sys.SysC, RtC } {
+    sys.SysC.msys_mem_write(RtC.mrt_vtable_addr(slot), binding.vtable)
+    let n: u64 = binding.caps.len()
+    let i: u64 = 0u64
+    while i < n {
+        RtC.mrt_slot_caps_set(slot + i.to_u32(), binding.caps[i], binding.flags[i])
+        i += 1u64
+    }
+    let bh: u64 = bridge_handle()
+    if bh == 0u64 {
+        return
+    }
+    let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+    i = 0u64
+    while i < n {
+        rt_state_handle_set(mut b, slot + i.to_u32(), binding.state_handles[i])
+        i += 1u64
+    }
+    std.hot.box_put<HostBridge>(bh, move b)
+}
+
+priv fn clone_fused_entries(src: [FusedSiblingEntry]) -> Vec<FusedSiblingEntry> {
+    let out: Vec<FusedSiblingEntry> = Vec.with_capacity<FusedSiblingEntry>(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(FusedSiblingEntry {
+            id: src[i].id.clone(),
+            caps_mask: src[i].caps_mask,
+            hooks_mask: src[i].hooks_mask,
+        })
+        i += 1u64
+    }
+    out
+}
+
+priv fn fused_entries_svc_mask(mods: [FusedSiblingEntry]) -> u64 {
+    let mask: u64 = 0u64
+    let i: u64 = 0u64
+    while i < mods.len() {
+        mask = mask | manifest.caps_to_svc_mask(mods[i].caps_mask & manifest.CAP_VALID_MASK)
+        i += 1u64
+    }
+    mask
+}
+
+// The slot's own index when it is free, so a mod alternates between two libraries across reloads.
+priv fn loader_spare_dyn_slot(ldr: BmodLoader, slot: u32) -> Option<u32> {
+    let used: [bool; 256] = [false; 256]
+    let i: u64 = 0u64
+    while i < ldr.slots.len() {
+        if ldr.slots[i].dyn_slot < MAX_MOD_SLOTS {
+            used[ldr.slots[i].dyn_slot.to_u64()] = true
+        }
+        i += 1u64
+    }
+    if !used[slot.to_u64()] {
+        return .Some(slot)
+    }
+    let s: u32 = MAX_MOD_SLOTS
+    while s > 0u32 {
+        s -= 1u32
+        if !used[s.to_u64()] {
+            return .Some(s)
+        }
+    }
+    .None
+}
+
+priv fn denied_services(caps_required: u64, allowed_caps: u64) -> str {
+    let out: str = ""
+    let svc: u32 = 0u32
+    while svc < abi_vtable.SVC_COUNT {
+        if abi_vtable.op_is_allowed(svc, caps_required & (~allowed_caps)) {
+            if out.len() > 0u64 {
+                out.push(", ")
+            }
+            out.push(abi_vtable.svc_name(svc))
+        }
+        svc += 1u32
+    }
+    out
+}
+
+priv fn stage_module(
+    ldr: BmodLoader,
     slot: u32,
     path: str,
-    frame_addr: u64,
     allowed_caps: u64,
     host_caps_mask: u64,
     mc_code: u32,
-    siblings: [FusedSiblingEntry],
-) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
-    if slot >= MAX_MOD_SLOTS || slot.to_u64() >= ldr.slots.len() || !loader_path_ok(path) {
-        ldr.last_error = "load_bmod_file: invalid slot or path"
-        return LOADER_ERR_INVALID
-    }
-    if ldr.parent_slot[slot.to_u64()] != 0u16 {
-        ldr.last_error = "load_bmod_file: target slot is reserved as a fused sibling"
-        return LOADER_ERR_INVALID
-    }
-    let sib_n: u64 = siblings.len()
-    if sib_n > 0u64 {
-        let owners: [u8; 256] = snapshot_clot_meta_owners()
-        if !loader_sibling_tail_available(ldr, owners, slot, sib_n) {
-            ldr.last_error = "load_bmod_file: fused sibling slot run unavailable or exceeds 256"
-            return LOADER_ERR_INVALID
-        }
-    }
+) -> Result<StagedModule, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     let shadow: str = if ldr.shadow_dir.len() > 0u64 {
         ldr.shadow_dir.clone()
     } else {
         DEFAULT_SHADOW_LEAF.clone()
     }
     if !loader_path_ok(shadow) {
-        ldr.last_error = "load_bmod_file: invalid shadow_dir"
-        return LOADER_ERR_INVALID
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "load_bmod_file: invalid shadow_dir" })
     }
-
+    let .Some(dyn_slot) = loader_spare_dyn_slot(ldr, slot) else {
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "load_bmod_file: no free library slot" })
+    }
     let path_bytes: [u8] = path
     let shadow_bytes: [u8] = shadow
-    let load_rc: i32 = LoaderDyn.load_slot(slot, path_bytes, shadow_bytes)
+    let load_rc: i32 = LoaderDyn.load_slot(dyn_slot, path_bytes, shadow_bytes)
     if load_rc != 0i32 {
-        ldr.last_error = "load_bmod_file: msys_dyn_load_slot failed (${load_rc})"
-        return LOADER_ERR_DLOPEN
+        let why: str = if load_rc == -2i32 {
+            "file missing or not readable"
+        } else if load_rc == -3i32 {
+            "not a loadable library for this system"
+        } else if load_rc == -4i32 {
+            "not a mod library, bmod_entry is not exported"
+        } else {
+            "no room for another library"
+        }
+        return .Err(BmodLoadError {
+            code: LOADER_ERR_DLOPEN,
+            msg: "load_bmod_file: msys_dyn_load_slot failed (${load_rc}): ${why}: ${path}",
+        })
     }
+    let checked: Result<StagedModule, BmodLoadError> = check_staged_module(
+        ldr,
+        slot,
+        dyn_slot,
+        allowed_caps,
+        host_caps_mask,
+        mc_code,
+    )
+    if checked is .Err {
+        LoaderDyn.retire_slot(dyn_slot)
+    }
+    checked
+}
 
+priv fn check_staged_module(
+    ldr: BmodLoader,
+    slot: u32,
+    dyn_slot: u32,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+) -> Result<StagedModule, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
     let trap_buf: [u8; 256] = [0u8; 256]
-    let ver_rc: i64 = LoaderDyn.call(slot, wire.BMOD_OP_ABI_VER, 0u64, 0u64, mut trap_buf)
+    let ver_rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_ABI_VER, 0u64, 0u64, mut trap_buf)
     if trap_buf[0u64] != 0u8 || ver_rc != abi_vtable.ABI_VTABLE_VERSION.to_i64() {
         let msg: str = if trap_buf[0u64] != 0u8 {
             cbuf_to_str(trap_buf)
         } else {
             "bmod ABI version mismatch: got ${ver_rc}"
         }
-        quarantine_slot(mut ldr, slot, msg)
-        LoaderDyn.retire_slot(slot)
-        return LOADER_ERR_ABI
+        return .Err(BmodLoadError { code: LOADER_ERR_ABI, msg: move msg })
     }
 
     let hdr_buf_addr: u64 = RtC.mrt_alloc_zero(abi_vtable.BMOD_HEADER_BYTES)
     if hdr_buf_addr == 0u64 {
-        quarantine_slot(mut ldr, slot, "bmod header scratch allocation failed")
-        LoaderDyn.retire_slot(slot)
-        return LOADER_ERR_EXPORT
+        return .Err(BmodLoadError { code: LOADER_ERR_EXPORT, msg: "bmod header scratch allocation failed" })
     }
     defer RtC.mrt_free(hdr_buf_addr)
 
     trap_buf[0u64] = 0u8
     let exp_rc: i64 = LoaderDyn.call(
-        slot,
+        dyn_slot,
         wire.BMOD_OP_EXPORT_VTBL,
         hdr_buf_addr,
         abi_vtable.BMOD_HEADER_BYTES,
@@ -1020,9 +1190,7 @@ priv fn load_bmod_file_into_with_dyn(
         } else {
             "bmod BMOD_OP_EXPORT_VTBL failed (${exp_rc})"
         }
-        quarantine_slot(mut ldr, slot, msg)
-        LoaderDyn.retire_slot(slot)
-        return LOADER_ERR_EXPORT
+        return .Err(BmodLoadError { code: LOADER_ERR_EXPORT, msg: move msg })
     }
 
     let hdr_bytes: [u8; 88] = [0u8; 88]
@@ -1031,9 +1199,10 @@ priv fn load_bmod_file_into_with_dyn(
     } else if exp_rc.to_u64() >= BMOD_MIN_PTR_ADDR {
         sys.SysC.msys_mem_copy(exp_rc.to_u64(), mut hdr_bytes)
     } else {
-        quarantine_slot(mut ldr, slot, "bmod BMOD_OP_EXPORT_VTBL invalid result (${exp_rc})")
-        LoaderDyn.retire_slot(slot)
-        return LOADER_ERR_EXPORT
+        return .Err(BmodLoadError {
+            code: LOADER_ERR_EXPORT,
+            msg: "bmod BMOD_OP_EXPORT_VTBL invalid result (${exp_rc})",
+        })
     }
 
     let hdr: abi_vtable.BmodHeader = match validate_bmod_header_for_slot(
@@ -1043,11 +1212,20 @@ priv fn load_bmod_file_into_with_dyn(
     ) {
         .Ok { value } => move value,
         .Err { error } => {
-            let label: str = abi_vtable.vtable_err_name(error)
-            quarantine_slot(mut ldr, slot, "bmod header rejected: ${label}")
-            LoaderDyn.retire_slot(slot)
-            return LOADER_ERR_HEADER
+            let msg: str = "bmod header rejected: ${abi_vtable.vtable_err_name(error)}"
+            if error == abi_vtable.VtableErr.CapsDenied {
+                let asked: u64 = wire.get_u64_le(hdr_bytes, abi_vtable.BMOD_OFF_CAPS_REQUIRED)
+                msg.push(" (its pack was not granted: ${denied_services(asked, allowed_caps)})")
+            }
+            return .Err(BmodLoadError { code: LOADER_ERR_HEADER, msg: move msg })
         },
+    }
+    let running_hash: u64 = ldr.slots[slot.to_u64()].mod_id_hash
+    if running_hash != 0u64 && hdr.mod_id_hash != running_hash {
+        return .Err(BmodLoadError {
+            code: LOADER_ERR_IDENTITY,
+            msg: "the slot runs ${fused_entries_label(ldr.slots[slot.to_u64()].mods.view_of())}, and this module was built from other mods",
+        })
     }
 
     let granted: u64 = hdr.caps_required & allowed_caps & host_caps_mask & abi_vtable.SVC_ALL_MASK
@@ -1069,78 +1247,286 @@ priv fn load_bmod_file_into_with_dyn(
     ) {
         .Some(pair) => move pair,
         .None => {
-            quarantine_slot(mut ldr, slot, "bmod service vtable validation failed")
-            LoaderDyn.retire_slot(slot)
-            return LOADER_ERR_VTABLE
+            return .Err(BmodLoadError { code: LOADER_ERR_VTABLE, msg: "bmod service vtable validation failed" })
         },
     }
-    let vt_bytes: [u8; 152] = built.1
-    let vt_addr: u64 = RtC.mrt_vtable_addr(slot)
-    if vt_addr == 0u64 {
-        quarantine_slot(mut ldr, slot, "bmod vtable address unavailable")
-        LoaderDyn.retire_slot(slot)
-        return LOADER_ERR_VTABLE
-    }
-    sys.SysC.msys_mem_write(vt_addr, vt_bytes)
+    .Ok(StagedModule {
+        dyn_slot: dyn_slot,
+        hooks_mask: hdr.hooks_mask,
+        granted: granted,
+        mod_id_hash: hdr.mod_id_hash,
+        vtable: built.1,
+    })
+}
 
-    // Populate active C-side caps/flags and bridge.mod_ids BEFORE BMOD_OP_INIT fires,
-    // returning HostBridge before invoking the library so mrt_svc_dispatch never deadlocks.
-    if sib_n > 0u64 {
-        let bh: u64 = bridge_handle()
-        let activated: u32 = if bh != 0u64 {
-            let b: HostBridge = std.hot.box_take<HostBridge>(bh)
-            let _old_cnt: u32 = deactivate_fused_sibling_slots(mut ldr, mut b, slot)
-            reset_bridge_slot_range_in(mut b, slot, sib_n.to_u32())
-            let n_act: u32 = activate_fused_sibling_slots(mut ldr, mut b, slot, siblings, granted)
-            std.hot.box_put<HostBridge>(bh, move b)
-            n_act
-        } else {
-            let (_oroot, _old_cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, slot)
-            let (n_act, _prev): (u32, u32) = activate_fused_siblings_c_and_loader(mut ldr, slot, siblings, granted)
-            n_act
+priv fn fused_entries_label(mods: [FusedSiblingEntry]) -> str {
+    if mods.len() == 0u64 {
+        return "another mod"
+    }
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < mods.len() {
+        if i > 0u64 {
+            out.push(" + ")
         }
-        if activated.to_u64() != sib_n {
-            quarantine_slot(mut ldr, slot, "bmod fused sibling slot activation failed")
-            LoaderDyn.retire_slot(slot)
-            return LOADER_ERR_INVALID
-        }
-    } else {
-        let (_oroot, prev_cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, slot)
-        reset_bridge_slot_range(slot, if prev_cnt > 1u32 { prev_cnt } else { 1u32 })
+        out.push(mods[i].id)
+        i += 1u64
+    }
+    out
+}
+
+// Publishes C-side caps/flags and bridge.mod_ids for the whole slot run. HostBridge is returned
+// before the library is called, so mrt_svc_dispatch never deadlocks.
+priv fn grant_slot_run(
+    mut ldr: BmodLoader,
+    slot: u32,
+    mods: [FusedSiblingEntry],
+    granted: u64,
+) -> bool needs { RtC } {
+    if mods.len() == 0u64 {
         sync_slot_c_state(slot, true, false, granted)
+        return true
     }
+    let bh: u64 = bridge_handle()
+    let activated: u32 = if bh != 0u64 {
+        let b: HostBridge = std.hot.box_take<HostBridge>(bh)
+        let n: u32 = activate_fused_sibling_slots(mut ldr, mut b, slot, mods, granted)
+        std.hot.box_put<HostBridge>(bh, move b)
+        n
+    } else {
+        activate_fused_siblings_c_and_loader(mut ldr, slot, mods, granted).0
+    }
+    activated.to_u64() == mods.len()
+}
 
-    trap_buf[0u64] = 0u8
-    let init_rc: i64 = LoaderDyn.call(slot, wire.BMOD_OP_INIT, frame_addr, vt_addr, mut trap_buf)
+// Leaves the state in the runtime's scratch buffer, where `start_module` reads it.
+priv fn save_module_state(dyn_slot: u32) -> Result<u64, str> needs { RtC, LoaderDyn } {
+    let cap: u64 = RtC.mrt_scratch_cap()
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_SERIALIZE, RtC.mrt_scratch_addr(), cap, mut trap_buf)
+    if trap_buf[0u64] != 0u8 {
+        return .Err(cbuf_to_str(trap_buf))
+    }
+    if rc < 0i64 || rc.to_u64() > cap {
+        return .Err("bmod BMOD_OP_SERIALIZE failed (${rc}, limit ${cap} bytes)")
+    }
+    .Ok(rc.to_u64())
+}
+
+priv fn start_module(
+    dyn_slot: u32,
+    frame_addr: u64,
+    vt_addr: u64,
+    state_len: u64,
+) -> Result<(), BmodLoadError> needs { RtC, LoaderDyn } {
+    let trap_buf: [u8; 256] = [0u8; 256]
+    let init_rc: i64 = LoaderDyn.call(dyn_slot, wire.BMOD_OP_INIT, frame_addr, vt_addr, mut trap_buf)
     if trap_buf[0u64] != 0u8 || init_rc != 0i64 {
         let msg: str = if trap_buf[0u64] != 0u8 {
             cbuf_to_str(trap_buf)
         } else {
             "bmod BMOD_OP_INIT failed (${init_rc})"
         }
-        quarantine_slot(mut ldr, slot, msg)
-        LoaderDyn.retire_slot(slot)
-        return LOADER_ERR_INIT
+        return .Err(BmodLoadError { code: LOADER_ERR_INIT, msg: move msg })
+    }
+    if state_len > 0u64 {
+        let rc: i64 = LoaderDyn.call(
+            dyn_slot,
+            wire.BMOD_OP_DESERIALIZE,
+            RtC.mrt_scratch_addr(),
+            state_len,
+            mut trap_buf,
+        )
+        if trap_buf[0u64] != 0u8 || rc != 0i64 {
+            let why: str = if trap_buf[0u64] != 0u8 { cbuf_to_str(trap_buf) } else { "returned ${rc}" }
+            return .Err(BmodLoadError {
+                code: LOADER_ERR_INIT,
+                msg: "bmod BMOD_OP_DESERIALIZE failed on ${state_len} bytes of saved state: ${why}",
+            })
+        }
+    }
+    .Ok(())
+}
+
+/// The only way a module gets into a mod slot, on first load and on reload.
+///
+/// ```text
+/// empty       -- install ok -->    active       -- install fails --> quarantined
+/// active      -- install ok -->    active (new) -- install fails --> active (old, untouched)
+/// quarantined -- install ok -->    active       -- install fails --> quarantined
+/// active      -- toggle off/on --> disabled, which reloads like active and stays disabled
+/// active      -- 3 traps -->       quarantined
+/// any         -- unload -->        empty
+/// ```
+///
+/// The new module is loaded next to the running one and must pass every check, INIT and, when the
+/// running one saved state, DESERIALIZE before the old one is shut down.
+priv fn install_module(
+    mut ldr: BmodLoader,
+    slot: u32,
+    path: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+    mods: [FusedSiblingEntry],
+) -> Result<BmodInstalled, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
+    if slot >= MAX_MOD_SLOTS || slot.to_u64() >= ldr.slots.len() || !loader_path_ok(path) {
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "load_bmod_file: invalid slot or path" })
+    }
+    let idx: u64 = slot.to_u64()
+    if ldr.parent_slot[idx] != 0u16 {
+        return .Err(BmodLoadError {
+            code: LOADER_ERR_INVALID,
+            msg: "load_bmod_file: target slot is reserved as a fused sibling",
+        })
+    }
+    if mods.len() > 0u64 {
+        let owners: [u8; 256] = snapshot_clot_meta_owners()
+        if !loader_sibling_tail_available(ldr, owners, slot, mods.len()) {
+            return .Err(BmodLoadError {
+                code: LOADER_ERR_INVALID,
+                msg: "load_bmod_file: fused sibling slot run unavailable or exceeds 256",
+            })
+        }
+    }
+    let running: bool = ldr.slots[idx].active
+    let run_len: u32 = if mods.len() > 0u64 { mods.len().to_u32() } else { 1u32 }
+
+    let checked: Result<StagedModule, BmodLoadError> =
+        stage_module(ldr, slot, path, allowed_caps, host_caps_mask, mc_code)
+    if checked is .Err(e) && (running || e.code == LOADER_ERR_DLOPEN) {
+        return .Err(BmodLoadError { code: e.code, msg: e.msg.clone() })
+    }
+    if !running && !ldr.slots[idx].quarantined {
+        let (_root, prev_cnt): (u32, u32) = deactivate_fused_siblings_c_and_loader(mut ldr, slot)
+        reset_bridge_slot_range(slot, if prev_cnt > run_len { prev_cnt } else { run_len })
+        ldr.slots[idx] = bmod_slot_empty()
+        ldr.slots[idx].mods = clone_fused_entries(mods)
+        ldr.slots[idx].pack_caps = fused_entries_svc_mask(mods) & allowed_caps & host_caps_mask
+        if checked is .Ok(ok) {
+            ldr.slots[idx].mod_id_hash = ok.mod_id_hash
+            if mods.len() == 0u64 {
+                ldr.slots[idx].pack_caps = ok.granted
+            }
+        }
+    }
+    let next: StagedModule = match move checked {
+        .Ok { value } => move value,
+        .Err { error } => {
+            quarantine_slot(mut ldr, slot, error.msg)
+            return .Err(move error)
+        },
     }
 
-    let idx: u64 = slot.to_u64()
+    let old_dyn: u32 = ldr.slots[idx].dyn_slot
+    let old_granted: u64 = ldr.slots[idx].granted_caps
+    let done: BmodInstalled = BmodInstalled { state_bytes: 0u64, state_error: "" }
+    if running {
+        match save_module_state(old_dyn) {
+            .Ok { value } => {
+                done.state_bytes = value
+            },
+            .Err { error } => {
+                done.state_error = move error
+            },
+        }
+    }
+
+    let old_binding: SlotBinding = slot_binding_read(slot, run_len)
+    let started: Result<(), BmodLoadError> = if grant_slot_run(mut ldr, slot, mods, next.granted) {
+        let fresh: SlotBinding = slot_binding_read(slot, run_len)
+        fresh.vtable = next.vtable
+        fresh.state_handles = Vec.filled<u64>(run_len.to_u64(), 0u64)
+        slot_binding_write(slot, fresh)
+        start_module(next.dyn_slot, frame_addr, RtC.mrt_vtable_addr(slot), done.state_bytes)
+    } else {
+        .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "bmod fused sibling slot activation failed" })
+    }
+    if move started is .Err(error) {
+        if running {
+            let _same_run: bool = grant_slot_run(mut ldr, slot, mods, old_granted)
+            slot_binding_write(slot, old_binding)
+        } else {
+            quarantine_slot(mut ldr, slot, error.msg)
+        }
+        LoaderDyn.retire_slot(next.dyn_slot)
+        return .Err(move error)
+    }
+    if old_dyn != NO_DYN_SLOT {
+        let new_binding: SlotBinding = slot_binding_read(slot, run_len)
+        slot_binding_write(slot, old_binding)
+        LoaderDyn.retire_slot(old_dyn)
+        slot_binding_write(slot, new_binding)
+    }
+
     if ldr.slots[idx].quarantined && ldr.quarantined_count > 0u32 {
         ldr.quarantined_count -= 1u32
     }
+    ldr.slots[idx].enabled = !running || ldr.slots[idx].enabled
     ldr.slots[idx].active = true
     ldr.slots[idx].quarantined = false
-    ldr.slots[idx].enabled = true
     ldr.slots[idx].trap_count = 0u32
-    ldr.slots[idx].hooks_mask = hdr.hooks_mask
-    ldr.slots[idx].granted_caps = granted
-    ldr.slots[idx].mod_id_hash = hdr.mod_id_hash
-    ldr.slots[idx].dyn_slot = slot
-    ldr.slots[idx].vtable_bytes = vt_bytes
+    ldr.slots[idx].hooks_mask = next.hooks_mask
+    ldr.slots[idx].granted_caps = next.granted
+    ldr.slots[idx].dyn_slot = next.dyn_slot
+    ldr.slots[idx].path = path.clone()
+    ldr.slots[idx].vtable_bytes = next.vtable
     ldr.slots[idx].last_us = 0u32
     ldr.slots[idx].trap_window_ns = [0u64; 3]
     ldr.slots[idx].trap_window_len = 0u32
     ldr.active_hooks_mask = loader_active_hooks_mask(ldr)
-    slot.to_i32()
+    .Ok(move done)
+}
+
+priv fn load_bmod_file_into_with_dyn(
+    mut ldr: BmodLoader,
+    slot: u32,
+    path: str,
+    frame_addr: u64,
+    allowed_caps: u64,
+    host_caps_mask: u64,
+    mc_code: u32,
+    siblings: [FusedSiblingEntry],
+) -> i32 needs { sys.SysC, RtC, LoaderDyn } {
+    match install_module(mut ldr, slot, path, frame_addr, allowed_caps, host_caps_mask, mc_code, siblings) {
+        .Ok { .. } => slot.to_i32(),
+        .Err { error } => {
+            ldr.last_error = error.msg.clone()
+            error.code
+        },
+    }
+}
+
+/// Replaces the module that runs in `slot`, or in the fused pack that owns `slot`, with the build
+/// at `path`. An empty `path` starts the current file again.
+///
+/// The services and the mod list come from the pack that filled the slot, never from the caller.
+priv fn reload_bmod_slot_with_dyn(
+    mut ldr: BmodLoader,
+    slot: u32,
+    path: str,
+    frame_addr: u64,
+    mc_code: u32,
+) -> Result<BmodInstalled, BmodLoadError> needs { sys.SysC, RtC, LoaderDyn } {
+    let root: u32 = loader_resolve_root_slot(ldr, slot)
+    if !loader_slot_active_or_quarantined(ldr, root) {
+        return .Err(BmodLoadError { code: LOADER_ERR_INVALID, msg: "no pack module runs in this slot" })
+    }
+    let idx: u64 = root.to_u64()
+    let file: str = if path.len() > 0u64 { path.clone() } else { ldr.slots[idx].path.clone() }
+    let mods: Vec<FusedSiblingEntry> = clone_fused_entries(ldr.slots[idx].mods.view_of())
+    let pack_caps: u64 = ldr.slots[idx].pack_caps
+    install_module(
+        mut ldr,
+        root,
+        file,
+        frame_addr,
+        pack_caps,
+        abi_vtable.SVC_ALL_MASK,
+        mc_code,
+        mods.view_of(),
+    )
 }
 
 /// Loads, validates, and initializes a `.bmod` shared library into explicit `slot` (`0..255`),
@@ -1330,12 +1716,7 @@ pub fn loader_shutdown_all(mut ldr: BmodLoader) needs { sys.SysC, RtC } {
     let n: u64 = ldr.slots.len()
     let i: u64 = 0u64
     while i < n {
-        if ldr.slots[i].active {
-            let dslot: u32 = ldr.slots[i].dyn_slot
-            if sys.SysC.msys_dyn_is_loaded(dslot) != 0i32 {
-                sys.SysC.msys_dyn_retire_slot(dslot)
-            }
-        }
+        sys.SysC.msys_dyn_retire_slot(ldr.slots[i].dyn_slot)
         ldr.slots[i] = bmod_slot_empty()
         i += 1u64
     }

@@ -103,6 +103,8 @@ public final class NativeE2eTest {
     private static final long HOOK_WORLD_RENDER_INSTANCED = 1L << 27;
 
     private static final int EMBER_MOD_SLOT = 5;
+    /** First slot after the built-in mods, where marrow_init puts the only module of game/mods. */
+    private static final long CHILD_MOD_SLOT = 8L;
     private static final int SHOWCASE_MOD_SLOT = 6;
     private static final int LASERIO_MOD_SLOT = 7;
     private static final long MAX_CLOT_SLOTS = 16L;
@@ -519,6 +521,19 @@ public final class NativeE2eTest {
                 checks.add(new Check("mmap_clot", "skipped", 0, "no --clot or --marrow-exe provided"));
             }
 
+            // A reload replaces a running module, so an idle one has to be there from the start.
+            ChildMods[] holder = new ChildMods[1];
+            if (bloodExe != null && Files.isRegularFile(bloodExe)) {
+                checks.add(runCheck("compile_child_mods", () -> {
+                    holder[0] = buildChildMods(bloodExe, stdStore, workDir.resolve("child-mods"));
+                    Path modsFolder = Files.createDirectories(gameDir.resolve("mods"));
+                    Files.copy(holder[0].idle, modsFolder.resolve("child.bmod." + libExt()));
+                    return "compiled idle, v1, v2, crashy";
+                }));
+            } else {
+                checks.add(new Check("compile_child_mods", "skipped", 0, "--blood not provided"));
+            }
+
             Check initCheck = runCheck("marrow_init", () -> {
                 int rc = (int) abi.init.invokeExact(frame, 0L);
                 req(rc == 0, "marrow_init returned " + rc);
@@ -627,19 +642,17 @@ public final class NativeE2eTest {
 
                 runAssetAndModelQueryChecks(checks, abi, workDir, resolvedClot);
 
-                // Compile & exercise v1, v2, crashy child --cdylib --rt-prefix bmod modules
-                if (bloodExe != null && Files.isRegularFile(bloodExe)) {
-                    ChildMods[] holder = new ChildMods[1];
-                    Path bExe = bloodExe, sStore = stdStore, fWorkMods = workDir.resolve("child-mods");
-                    checks.add(runCheck("compile_child_mods", () -> {
-                        holder[0] = buildChildMods(bExe, sStore, fWorkMods);
-                        return "compiled v1, v2, crashy";
-                    }));
-
-                    ChildMods cm = holder[0];
-                    if (cm != null) {
-                        checks.add(runCheck("rings_and_packet_arena", () -> {
+                // Exercise the v1, v2, crashy child --cdylib --rt-prefix bmod modules
+                ChildMods cm = holder[0];
+                if (cm != null) {
+                        checks.add(runCheck("reload_refuses_built_in_slot", () -> {
                             int rc = abi.callReloadMod(0L, cm.v1, shadowDir);
+                            req(rc < 0, "marrow_reload_mod replaced a built-in mod: " + rc);
+                            return "rc=" + rc;
+                        }));
+
+                        checks.add(runCheck("rings_and_packet_arena", () -> {
+                            int rc = abi.callReloadMod(CHILD_MOD_SLOT, cm.v1, shadowDir);
                             req(rc == 0, "marrow_reload_mod(v1) returned " + rc);
 
                             pushEvent(eventRing, EV_KEY, 0, 'B', 1, 0);
@@ -678,10 +691,12 @@ public final class NativeE2eTest {
                             String s1 = readStatus(frame);
                             req("v1:3".equals(s1), "expected v1 status 'v1:3', got '" + s1 + "'");
 
-                            int rc = abi.callReloadMod(0L, cm.v2, shadowDir);
+                            int rc = abi.callReloadMod(CHILD_MOD_SLOT, cm.v2, shadowDir);
                             req(rc == 0, "marrow_reload_mod(v2) returned " + rc);
 
                             tickFrame(frame);
+                            // The runtime restores a non-zero status length after every hook.
+                            frame.set(INT_LE, OFF_STATUS_LEN, 0);
                             int ignored = (int) abi.dispatch.invokeExact(faddr, HOOK_CLIENT_TICK);
                             String s2 = readStatus(frame);
                             req("v2:1003".equals(s2), "expected v2 status 'v2:1003', got '" + s2 + "'");
@@ -689,7 +704,7 @@ public final class NativeE2eTest {
                         }));
 
                         checks.add(runCheck("trap_firewall_quarantine", () -> {
-                            int rc = abi.callReloadMod(1L, cm.crashy, shadowDir);
+                            int rc = abi.callReloadMod(CHILD_MOD_SLOT, cm.crashy, shadowDir);
                             req(rc == 0, "marrow_reload_mod(crashy) returned " + rc);
 
                             int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
@@ -713,9 +728,20 @@ public final class NativeE2eTest {
                                 "quarantined mod should stop trapping: after4=" + trapsAfter4 + " after5=" + trapsAfter5);
                             return "traps " + trapsBefore + "->" + trapsAfter4 + ", quarantined " + qBefore + "->" + qAfter4 + " (JVM intact)";
                         }));
-                    }
-                } else {
-                    checks.add(new Check("compile_child_mods", "skipped", 0, "--blood not provided"));
+
+                        checks.add(runCheck("reload_leaves_quarantine", () -> {
+                            int trapsBefore = frame.get(INT_LE, OFF_TRAP_COUNT);
+                            int rc = abi.callReloadMod(CHILD_MOD_SLOT, cm.v2, shadowDir);
+                            req(rc == 0, "marrow_reload_mod(v2) on a quarantined slot returned " + rc);
+                            tickFrame(frame);
+                            frame.set(INT_LE, OFF_STATUS_LEN, 0);
+                            int ignored = (int) abi.dispatch.invokeExact(frame.address(), HOOK_CLIENT_TICK);
+                            String s = readStatus(frame);
+                            req("v2:1000".equals(s), "expected a clean start 'v2:1000', got '" + s + "'");
+                            req(frame.get(INT_LE, OFF_TRAP_COUNT) == trapsBefore, "traps after reload");
+                            req(frame.get(INT_LE, OFF_QUARANTINED_COUNT) == 0, "slot still counted as quarantined");
+                            return s;
+                        }));
                 }
 
                 // Live marrow/agent loopback HTTP/1.1 firewall & endpoints
@@ -883,13 +909,19 @@ public final class NativeE2eTest {
         return m.find() ? m.group(1) : null;
     }
 
-    private record ChildMods(Path v1, Path v2, Path crashy) {}
+    private record ChildMods(Path idle, Path v1, Path v2, Path crashy) {}
 
     private static final String HELPER_C = """
         #include <stdint.h>
         #include <string.h>
         static int64_t g_counter = 0;
         static int32_t g_did_cmd = 0;
+        /* BmodHeader: "MVT1" v1, 88 bytes, no services, one shared mod id, dispatch through bmod_entry. */
+        int64_t e2e_write_header(uint64_t dst, uint64_t hooks) {
+            const uint64_t h[11] = { 0x000000014D565431ull, 88u, hooks, 0u, 0xE2Eu, 0u, 1u, 0u, 0u, 0u, 0u };
+            memcpy((void *)(uintptr_t)dst, h, sizeof(h));
+            return (int64_t)sizeof(h);
+        }
         int64_t e2e_counter_get(void) { return g_counter; }
         void e2e_counter_set(int64_t v) { g_counter = v; }
         int32_t e2e_take_cmd_once(void) { int32_t r = g_did_cmd; g_did_cmd = 1; return r == 0 ? 1 : 0; }
@@ -905,12 +937,13 @@ public final class NativeE2eTest {
     private static ChildMods buildChildMods(Path bloodExe, Path stdStore, Path dir) throws Exception {
         Files.createDirectories(dir);
         Files.writeString(dir.resolve("workspace.blood"),
-            "Workspace {\n    members: [\"mod_v1\", \"mod_v2\", \"mod_crashy\"]\n}\n");
+            "Workspace {\n    members: [\"mod_idle\", \"mod_v1\", \"mod_v2\", \"mod_crashy\"]\n}\n");
 
         writeHelperMod(dir.resolve("mod_v1"), "mod_v1", """
             namespace mod_v1
 
             pub shareable extern service HelperC {
+                fn e2e_write_header(dst: u64, hooks: u64) -> i64 = "e2e_write_header"
                 fn e2e_counter_get() -> i64 = "e2e_counter_get"
                 fn e2e_counter_set(v: i64) = "e2e_counter_set"
                 fn e2e_take_cmd_once() -> i32 = "e2e_take_cmd_once"
@@ -1019,8 +1052,8 @@ public final class NativeE2eTest {
                             HelperC.e2e_counter_set(HelperC.e2e_read_u64(a0).to_i64())
                         }
                         0i64
-                    } else if op == 6u64 {
-                        0x14Cu64.to_i64()
+                    } else if op == 7u64 {
+                        HelperC.e2e_write_header(a0, 0x14Cu64)
                     } else {
                         0i64
                     }
@@ -1032,6 +1065,7 @@ public final class NativeE2eTest {
             namespace mod_v2
 
             pub shareable extern service HelperC {
+                fn e2e_write_header(dst: u64, hooks: u64) -> i64 = "e2e_write_header"
                 fn e2e_counter_get() -> i64 = "e2e_counter_get"
                 fn e2e_counter_set(v: i64) = "e2e_counter_set"
                 fn e2e_read_u64(addr: u64) -> u64 = "e2e_read_u64"
@@ -1076,8 +1110,8 @@ public final class NativeE2eTest {
                             HelperC.e2e_counter_set(HelperC.e2e_read_u64(a0).to_i64())
                         }
                         0i64
-                    } else if op == 6u64 {
-                        0x4u64.to_i64()
+                    } else if op == 7u64 {
+                        HelperC.e2e_write_header(a0, 0x4u64)
                     } else {
                         0i64
                     }
@@ -1085,17 +1119,34 @@ public final class NativeE2eTest {
             }
             """);
 
-        Path crashDir = dir.resolve("mod_crashy");
-        Files.createDirectories(crashDir);
-        Files.writeString(crashDir.resolve("package.blood"), """
-            Package {
-                name: "mod_crashy"
-                caps: []
-                ffi: Ffi { symbols: ["bmod_entry"] }
+        writeHelperMod(dir.resolve("mod_idle"), "mod_idle", """
+            namespace mod_idle
+
+            pub shareable extern service HelperC {
+                fn e2e_write_header(dst: u64, hooks: u64) -> i64 = "e2e_write_header"
+            }
+
+            /// Module without hooks that only holds the slot until the first reload.
+            @export("bmod_entry")
+            pub fn bmod_entry(op: u64, a0: u64, _a1: u64) -> i64 {
+                provide { HelperC } {
+                    if op == 0u64 {
+                        1i64
+                    } else if op == 7u64 {
+                        HelperC.e2e_write_header(a0, 0u64)
+                    } else {
+                        0i64
+                    }
+                }
             }
             """);
-        Files.writeString(crashDir.resolve("lib.blood"), """
+
+        writeHelperMod(dir.resolve("mod_crashy"), "mod_crashy", """
             namespace mod_crashy
+
+            pub shareable extern service HelperC {
+                fn e2e_write_header(dst: u64, hooks: u64) -> i64 = "e2e_write_header"
+            }
 
             priv fn trigger_oob(idx: u64) -> u8 {
                 let arr: [u8; 2] = [1u8, 2u8]
@@ -1104,25 +1155,30 @@ public final class NativeE2eTest {
 
             /// Child hot-reload entrypoint that deliberately panics out of bounds on dispatch.
             @export("bmod_entry")
-            pub fn bmod_entry(op: u64, _a0: u64, a1: u64) -> i64 {
-                if op == 0u64 {
-                    1i64
-                } else if op == 3u64 && a1 == 4u64 {
-                    trigger_oob(a1 + 99u64).to_i64()
-                } else if op == 6u64 {
-                    4i64
-                } else {
-                    0i64
+            pub fn bmod_entry(op: u64, a0: u64, a1: u64) -> i64 {
+                provide { HelperC } {
+                    if op == 0u64 {
+                        1i64
+                    } else if op == 3u64 && a1 == 4u64 {
+                        trigger_oob(a1 + 99u64).to_i64()
+                    } else if op == 7u64 {
+                        HelperC.e2e_write_header(a0, 0x4u64)
+                    } else {
+                        0i64
+                    }
                 }
             }
             """);
 
         String ext = libExt();
+        Path idleOut = dir.resolve("mod_idle." + ext);
         Path v1Out = dir.resolve("mod_v1." + ext);
         Path v2Out = dir.resolve("mod_v2." + ext);
         Path crOut = dir.resolve("mod_crashy." + ext);
         Map<String, String> env = stdStore != null ? Map.of("BLOOD_STD_STORE", stdStore.toString()) : Map.of();
 
+        exec(List.of(bloodExe.toString(), "--db", dir.resolve("db-idle").toString(),
+            "build", "mod_idle.bmod_entry", "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", idleOut.toString()), dir, env);
         exec(List.of(bloodExe.toString(), "--db", dir.resolve("db-v1").toString(),
             "build", "mod_v1.bmod_entry", "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", v1Out.toString()), dir, env);
         exec(List.of(bloodExe.toString(), "--db", dir.resolve("db-v2").toString(),
@@ -1130,7 +1186,7 @@ public final class NativeE2eTest {
         exec(List.of(bloodExe.toString(), "--db", dir.resolve("db-cr").toString(),
             "build", "mod_crashy.bmod_entry", "--dev", "--cdylib", "--rt-prefix", "bmod", "-o", crOut.toString()), dir, env);
 
-        return new ChildMods(v1Out, v2Out, crOut);
+        return new ChildMods(idleOut, v1Out, v2Out, crOut);
     }
 
     private static void writeHelperMod(Path modDir, String name, String libSrc) throws IOException {
