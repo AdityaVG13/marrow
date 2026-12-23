@@ -109,6 +109,7 @@ test "entity_world_spawn_despawn_reuse_5000_and_stale" {
         let old: EntityId = ids[j]
         assert EntityWorld.despawn(mut w, old)
         assert !EntityWorld.despawn(mut w, old)
+        assert EntityWorld.id_at(w, EntityId.index(old)) is .None
         assert !EntityWorld.is_alive(w, old)
         assert EntityWorld.index_of(w, old).is_none()
         stale.push(old)
@@ -307,6 +308,32 @@ test "spatial_grid_200_case_randomized_property_vs_brute_force" {
     assert SpatialGrid3D.query_box(grid, -1.0e15f64, -10.0f64, -10.0f64, 1.0e15f64, 10.0f64, 10.0f64, 0i32, mut both) == 2u32
 }
 
+test "a block stops motion toward it from all six sides and never catches a body passing beside it" {
+    let block: [ColliderBox; 1] = [collider_box(0.0f64, 0.0f64, 0.0f64, 1.0f64, 1.0f64, 1.0f64)]
+    let r: f64 = 0.3f64
+    for axis in 0u64..3u64 {
+        for sign in [1.0f64, -1.0f64] {
+            for sideways in 0u64..3u64 {
+                let c: [f64; 3] = [0.5f64, 0.5f64, 0.5f64]
+                c[axis] = 0.5f64 - sign * 2.0f64
+                if sideways != axis {
+                    c[sideways] = 2.0f64
+                }
+                let step: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]
+                step[axis] = sign * 5.0f64
+                let body: ColliderBox = collider_box(c[0u64] - r, c[1u64] - r, c[2u64] - r, c[0u64] + r, c[1u64] + r, c[2u64] + r)
+                let res: MoveResult = move_and_collide(mut body, step[0u64], step[1u64], step[2u64], 0.0f64, block)
+                // The centres start 2 apart, so a blocked body travels 2 - 0.5 - 0.3.
+                let blocked: bool = sideways == axis
+                let travel: f64 = if blocked { 1.2f64 } else { 5.0f64 }
+                let end: [f64; 3] = [body.min_x + r, body.min_y + r, body.min_z + r]
+                assert approx_f64(end[axis], c[axis] + sign * travel, 1.0e-9f64)
+                assert (res.hit_x || res.hit_y || res.hit_z) == blocked
+            }
+        }
+    }
+}
+
 test "physics_move_and_collide_and_projectile" {
     let floor: ColliderBox = collider_box(-20.0f64, -1.0f64, -20.0f64, 20.0f64, 0.0f64, 20.0f64)
     let slab: ColliderBox = collider_box(2.0f64, 0.0f64, -2.0f64, 5.0f64, 0.5f64, 2.0f64)
@@ -335,6 +362,13 @@ test "physics_move_and_collide_and_projectile" {
     let b_step0: ColliderBox = collider_from_entity(1.0f64, 0.0f64, 0.0f64, 0.3f64, 1.8f64)
     let r_step0: MoveResult = move_and_collide(mut b_step0, 1.5f64, 0.0f64, 0.0f64, 0.5f64, world)
     assert r_step0.stepped && approx_f64(b_step0.min_y, 0.5f64, 1.0e-9f64)
+
+    // Stepping up works along Z too, not only along X.
+    let b_step_z: ColliderBox = collider_from_entity(3.5f64, 0.0f64, -3.0f64, 0.3f64, 1.8f64)
+    let r_step_z: MoveResult = move_and_collide(mut b_step_z, 0.0f64, -0.08f64, 1.5f64, 0.5f64, world)
+    assert r_step_z.stepped && !r_step_z.hit_z
+    assert approx_f64(b_step_z.min_y, 0.5f64, 1.0e-9f64)
+    assert approx_f64(b_step_z.min_z, -1.8f64, 1.0e-9f64)
 
     // 1.5-block wall is blocked when step_height == 0.5 (even with no tunneling at dx = 100).
     let b_wall: ColliderBox = collider_from_entity(5.0f64, 0.0f64, 0.0f64, 0.3f64, 1.8f64)
@@ -371,6 +405,7 @@ test "physics_move_and_collide_and_projectile" {
     // Projectile hitting floor from above reports FACE_UP; NaN velocity safely misses.
     let p_down: ProjStep = step_projectile(0.0f64, 2.0f64, 0.0f64, 0.0f32, -4.0f32, 0.0f32, 0.05f32, 0.99f32, world)
     assert p_down.hit && p_down.hit_face == FACE_UP && approx_f32(p_down.hit_t, 0.5f32, 1.0e-5f32)
+    assert approx_f64(p_down.ny, 0.0f64, 1.0e-6f64)
     let p_nan: ProjStep = step_projectile(0.0f64, 1.0f64, 0.0f64, 0.0f32 / 0.0f32, 0.0f32, 0.0f32, 0.05f32, 0.99f32, world)
     assert !p_nan.hit && p_nan.hit_face == FACE_NONE
 }
@@ -573,6 +608,73 @@ priv fn zero_alloc_astar_probe(
     let r1: PathResult = AStar3D.find_path(mut solver, ox, oy, oz, sx, sy, sz, solid, start, goal, 2u32, 200u32, mut out_path)
     let r2: PathResult = AStar3D.find_path_fly(mut solver, ox, oy, oz, sx, sy, sz, solid, start, goal, 200u32, mut out_path)
     (r1.reached, r2.reached, r1.len, r2.len)
+}
+
+// Breadth first search: every flying step costs the same, so its distance is the true optimum.
+priv fn shortest_fly_steps(vox: [u8], sx: u32, sy: u32, sz: u32, start: BlockPos, goal: BlockPos) -> Option<u32> {
+    if vox[voxel_index(start.x.to_u32(), start.y.to_u32(), start.z.to_u32(), sx, sz)] != 0u8 {
+        return .None
+    }
+    let steps_to: Vec<u32> = Vec.filled<u32>(vox.len(), std.u32.MAX)
+    steps_to[voxel_index(start.x.to_u32(), start.y.to_u32(), start.z.to_u32(), sx, sz)] = 0u32
+    let queue: Vec<BlockPos> = [start]
+    let head: u64 = 0u64
+    let moves: [(i32, i32, i32); 6] = [
+        (1i32, 0i32, 0i32), (-1i32, 0i32, 0i32), (0i32, 1i32, 0i32),
+        (0i32, -1i32, 0i32), (0i32, 0i32, 1i32), (0i32, 0i32, -1i32),
+    ]
+    while head < queue.len() {
+        let at: BlockPos = queue[head]
+        head += 1u64
+        let steps: u32 = steps_to[voxel_index(at.x.to_u32(), at.y.to_u32(), at.z.to_u32(), sx, sz)]
+        if at == goal {
+            return .Some(steps)
+        }
+        for m in moves {
+            let x: i32 = at.x + m.0
+            let y: i32 = at.y + m.1
+            let z: i32 = at.z + m.2
+            if x >= 0i32 && x < sx.to_i32() && y >= 0i32 && y < sy.to_i32() && z >= 0i32 && z < sz.to_i32() {
+                let to: u64 = voxel_index(x.to_u32(), y.to_u32(), z.to_u32(), sx, sz)
+                if vox[to] == 0u8 && steps_to[to] == std.u32.MAX {
+                    steps_to[to] = steps + 1u32
+                    queue.push(block_pos(x, y, z))
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "the open list hands out nodes by cost, then by index" {
+    let nodes: Vec<u32> = Vec.new<u32>()
+    let costs: Vec<f32> = Vec.new<f32>()
+    // 37 is coprime to 128, so this visits every node once in scrambled order, eight per cost.
+    for i in 0u32..128u32 {
+        let node: u32 = (i * 37u32) % 128u32
+        heap_push(mut nodes, mut costs, node, (node / 8u32).to_f32())
+    }
+    for want in 0u32..128u32 {
+        assert heap_pop(mut nodes, mut costs) == .Some(want)
+    }
+    assert heap_pop(mut nodes, mut costs) is .None
+}
+
+test "in open space the search walks straight to the goal in every direction" {
+    let open: Vec<u8> = Vec.filled<u8>(17u64 * 17u64 * 17u64, 0u8)
+    let solver: AStar3D = AStar3D.new(open.len())
+    let path: Vec<BlockPos> = Vec.new<BlockPos>()
+    let centre: BlockPos = block_pos(8i32, 8i32, 8i32)
+    let goals: [BlockPos; 6] = [
+        block_pos(0i32, 8i32, 8i32), block_pos(16i32, 8i32, 8i32), block_pos(8i32, 0i32, 8i32),
+        block_pos(8i32, 16i32, 8i32), block_pos(8i32, 8i32, 0i32), block_pos(8i32, 8i32, 16i32),
+    ]
+    // A heuristic that misjudges a direction still finds a path, but burns the budget doing it.
+    for goal in goals {
+        let res: PathResult = AStar3D.find_path_fly(mut solver, 0i32, 0i32, 0i32, 17u32, 17u32, 17u32, open.view_of(), centre, goal, 4096u32, mut path)
+        assert res.reached && res.len == 9u32
+        assert res.expansions == 8u32
+    }
 }
 
 test "astar3d audit edge cases: airborne, jump height, diagonal clipping, budget, extremes" {
@@ -803,6 +905,15 @@ test "astar3d audit edge cases: airborne, jump height, diagonal clipping, budget
                 let dz: i32 = if p.z > prev.z { p.z - prev.z } else { prev.z - p.z }
                 assert dx + dy + dz == 1i32
             }
+        }
+
+        // With budget to spare the flying path is as short as breadth first search finds.
+        let free: PathResult = AStar3D.find_path_fly(mut solver, rox, roy, roz, rx, ry, rz, vox.view_of(), rst, rgl, 4096u32, mut path)
+        let from: BlockPos = block_pos(sx0.to_i32(), sy0.to_i32(), sz0.to_i32())
+        let to: BlockPos = block_pos(gx0.to_i32(), gy0.to_i32(), gz0.to_i32())
+        match shortest_fly_steps(vox.view_of(), rx, ry, rz, from, to) {
+            .Some(steps) => assert free.reached && free.len == steps + 1u32,
+            .None => assert !free.reached,
         }
     }
 
