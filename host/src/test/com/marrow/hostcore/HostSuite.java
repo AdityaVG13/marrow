@@ -5,12 +5,14 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.lang.reflect.Field;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.util.concurrent.TimeUnit;
 
 /** What every host suite needs around its checks: strict host errors, a deadline for hangs, and access to private state. */
 final class HostSuite {
@@ -42,6 +44,53 @@ final class HostSuite {
         Field field = owner.getDeclaredField(name);
         field.setAccessible(true);
         return field;
+    }
+
+    /** Runs threads that must end by themselves. Fails with the stack of one that is still running at the deadline. */
+    static void runThreads(Thread... threads) {
+        for (Thread thread : threads) {
+            thread.setDaemon(true); // A stuck one must not keep the process alive after the failure.
+            thread.start();
+        }
+        long deadlineNs = System.nanoTime() + TimeUnit.SECONDS.toNanos(HANG_SECONDS);
+        for (Thread thread : threads) {
+            try {
+                thread.join(Math.max(1L, TimeUnit.NANOSECONDS.toMillis(deadlineNs - System.nanoTime())));
+            } catch (InterruptedException e) {
+                throw new AssertionError(e);
+            }
+            if (thread.isAlive()) {
+                Throwable stack = new Throwable("where " + thread.getName() + " is");
+                stack.setStackTrace(thread.getStackTrace());
+                throw new AssertionError(thread.getName() + " is still running after " + HANG_SECONDS + " s", stack);
+            }
+        }
+    }
+
+    /**
+     * Runs a command and returns what it printed, with {@code \n} line ends. Fails if it exits with an error or is still
+     * running at the limit.
+     *
+     * <p>The output goes to a file, because reading a pipe blocks until the command ends and so defeats the limit.
+     */
+    static String runProcess(long limitSeconds, ProcessBuilder command) throws IOException, InterruptedException {
+        Path output = Files.createTempFile("marrow-suite-process-", ".log");
+        try {
+            Process process = command.redirectErrorStream(true).redirectOutput(output.toFile()).start();
+            boolean finished = process.waitFor(limitSeconds, TimeUnit.SECONDS);
+            if (!finished) {
+                process.destroyForcibly().waitFor();
+            }
+            String text = new String(Files.readAllBytes(output), StandardCharsets.UTF_8).replace("\r\n", "\n");
+            if (!finished || process.exitValue() != 0) {
+                throw new AssertionError(
+                    (finished ? "exit status " + process.exitValue() : "killed after " + limitSeconds + " s")
+                        + " from " + command.command() + ", output:\n" + text);
+            }
+            return text;
+        } finally {
+            tryDeleteTree(output);
+        }
     }
 
     static void deleteTree(Path root) throws IOException {

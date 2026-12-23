@@ -814,10 +814,11 @@ public final class InputDpiSyncTest {
                     done.countDown();
                 }
             });
+            worker.setDaemon(true);
             worker.start();
         }
         start.countDown();
-        done.await();
+        check(done.await(HostSuite.HANG_SECONDS, TimeUnit.SECONDS), "every producer finished");
         eq(accepted.get(), 200, "All 200 concurrent enqueues accepted within 256 cap");
         AtomicInteger drained = new AtomicInteger();
         eq(q.drain(cmd -> drained.incrementAndGet()), 200, "All 200 drained");

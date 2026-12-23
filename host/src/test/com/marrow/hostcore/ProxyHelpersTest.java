@@ -347,16 +347,8 @@ public final class ProxyHelpersTest {
                     }
                 }
             });
-            workers[t].start();
         }
-        for (int t = 0; t < workers.length; t++) {
-            try {
-                workers[t].join();
-            } catch (InterruptedException ie) {
-                Thread.currentThread().interrupt();
-                throw new AssertionError(ie);
-            }
-        }
+        HostSuite.runThreads(workers);
         check(boom.get() == null, "concurrent Msh2ShapeReader lookup/clearCache threw: " + boom.get());
     }
 
