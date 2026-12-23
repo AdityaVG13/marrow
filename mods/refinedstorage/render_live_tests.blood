@@ -903,50 +903,29 @@ test "render_live wireless transmitter glow and controller energy-type LED state
     assert rs_emit_wireless_transmitter_glow_v32(6u8, true, glow_uv, mut bad_b) == 0u32
     assert rs_emit_wireless_transmitter_glow_v32(0u8, false, glow_uv, mut bad_b) == 0u32
 
-    // Controller energy-type LED state: off, nearly_off, nearly_on, on.
-    let ctrl: u32 = RsNodePool.add_controller(mut w.nodes, 0i32, 4i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 1000i64, 0i64)
-    w.nodes.active[ctrl.to_u64()] = false
-    marrow.sim_advance_frame(sim)
-    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
-    let mc_off: u32 = RsRenderCache.node_mesh_id(cache, ctrl)
-    assert RsRenderCache.node_quad_count(cache, ctrl) == RS_CONTROLLER_LED_QUADS
-    let .Some(ic_off) = rrl_t_find_instance_by_mesh(sim, mc_off) else { assert false; return }
-    assert ic_off.light_mat[2u64] == RS_RENDER_EMISSIVE_OFF
-    let .Some(ec_off) = RsRenderCache.entry_index(cache, ctrl) else { assert false; return }
-    assert rrl_t_entry_has_mat(cache.entries[ec_off], RS_MAT_ID_LED_OFF)
-
+    // Controller and CreativeController render via real vanilla block models and must NOT
+    // submit coplanar 1x1x1 Vertex32 cube overlays in rs_submit_world_render (no Z-fighting).
+    let ctrl: u32 = RsNodePool.add_controller(mut w.nodes, 0i32, 4i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE, 1000i64, 950i64)
     w.nodes.active[ctrl.to_u64()] = true
-    w.nodes.ctrl_energy[0u64] = 100i64
-    marrow.sim_advance_frame(sim)
-    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
-    let mc_no: u32 = RsRenderCache.node_mesh_id(cache, ctrl)
-    let .Some(ic_no) = rrl_t_find_instance_by_mesh(sim, mc_no) else { assert false; return }
-    assert ic_no.light_mat[2u64] == RS_RENDER_EMISSIVE_NEARLY_OFF
-
-    w.nodes.ctrl_energy[0u64] = 500i64
-    marrow.sim_advance_frame(sim)
-    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
-    let mc_ny: u32 = RsRenderCache.node_mesh_id(cache, ctrl)
-    let .Some(ic_ny) = rrl_t_find_instance_by_mesh(sim, mc_ny) else { assert false; return }
-    assert ic_ny.light_mat[2u64] == RS_RENDER_EMISSIVE_NEARLY_ON
-
-    w.nodes.ctrl_energy[0u64] = 950i64
-    marrow.sim_advance_frame(sim)
-    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
-    let mc_on: u32 = RsRenderCache.node_mesh_id(cache, ctrl)
-    let .Some(ic_on) = rrl_t_find_instance_by_mesh(sim, mc_on) else { assert false; return }
-    assert ic_on.light_mat[2u64] == RS_RENDER_EMISSIVE_ON
-
-    assert mc_off != mc_no && mc_off != mc_ny && mc_off != mc_on
-    assert mc_no != mc_ny && mc_no != mc_on
-    assert mc_ny != mc_on
-
-    // CreativeController shares `On` mesh_id when active with same dye.
     let cctrl: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 8i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE)
     w.nodes.active[cctrl.to_u64()] = true
+    assert !rs_render_kind_supported(RsNodeKind.Controller)
+    assert !rs_render_kind_supported(RsNodeKind.CreativeController)
     marrow.sim_advance_frame(sim)
-    let _: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
-    assert RsRenderCache.node_mesh_id(cache, cctrl) == mc_on
+    let sc: RsRenderStats = provide { marrow.SimHostV2(sim) } { rs_submit_world_render(mut cache, w, p2, atlas, cam) }
+    assert sc.submitted_instances == 1u32
+    assert RsRenderCache.node_mesh_id(cache, ctrl) == 0u32
+    assert RsRenderCache.node_mesh_id(cache, cctrl) == 0u32
+
+    // Direct controller helper API stays intact for offline callers.
+    let cb_off: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert rs_emit_controller_led_v32(RsControllerEnergyType.Off, glow_uv, mut cb_off) == RS_CONTROLLER_LED_QUADS
+    let cb_on: mesh.Vertex32Builder = mesh.Vertex32Builder.new()
+    assert rs_emit_controller_led_v32(RsControllerEnergyType.On, glow_uv, mut cb_on) == RS_CONTROLLER_LED_QUADS
+    assert rs_controller_led_emissive(RsControllerEnergyType.Off) == RS_RENDER_EMISSIVE_OFF
+    assert rs_controller_led_emissive(RsControllerEnergyType.NearlyOff) == RS_RENDER_EMISSIVE_NEARLY_OFF
+    assert rs_controller_led_emissive(RsControllerEnergyType.NearlyOn) == RS_RENDER_EMISSIVE_NEARLY_ON
+    assert rs_controller_led_emissive(RsControllerEnergyType.On) == RS_RENDER_EMISSIVE_ON
 
     assert RsControllerEnergyType.name(RsControllerEnergyType.Off) == "off"
     assert RsControllerEnergyType.name(RsControllerEnergyType.NearlyOff) == "nearly_off"
@@ -1047,26 +1026,28 @@ test "render_live missing atlas sprites and live state wrapper fail safely" {
     let s: RsRenderStats = provide { marrow.SimHostV2(sim) } {
         rs_submit_live_world_render(mut cache, st, empty_atlas, cam)
     }
-    assert s.visited_nodes == 2u32
+    assert s.visited_nodes == 1u32
     assert s.submitted_instances == 0u32
     assert s.draw_calls == 0u32
     assert s.registered_meshes == 0u32
-    assert s.skipped_empty_or_missing == 2u32
+    assert s.skipped_empty_or_missing == 1u32
     assert rs_render_normalize_cable_dye(255u8) == RS_CABLE_DYE_DEFAULT
     assert rs_render_hash_v32(1u64, 0u8, 0u32, [], []) != 0u64
     assert !rs_render_kind_supported(RsNodeKind.MachineCasing)
+    assert !rs_render_kind_supported(RsNodeKind.Controller)
+    assert !rs_render_kind_supported(RsNodeKind.CreativeController)
     assert rs_render_kind_supported(RsNodeKind.Cable)
     assert rs_render_node_part_kind(RsNodeKind.Cable) == RS_PART_NONE
     assert rs_render_node_part_kind(RsNodeKind.Destructor) == RS_PART_DESTRUCTOR
 
-    // Late atlas load invalidates empty placeholder entries and submits real meshes.
+    // Late atlas load invalidates empty placeholder entries and submits the cable only (Controller stays vanilla).
     let full: RsAtlasUvs = rrl_t_full_atlas()
     marrow.sim_advance_frame(sim)
     let s_loaded: RsRenderStats = provide { marrow.SimHostV2(sim) } {
         rs_submit_live_world_render(mut cache, st, full, cam)
     }
-    assert s_loaded.rebuilt_nodes == 2u32
-    assert s_loaded.submitted_instances == 2u32
+    assert s_loaded.rebuilt_nodes == 1u32
+    assert s_loaded.submitted_instances == 1u32
     assert s_loaded.skipped_empty_or_missing == 0u32
 }
 
@@ -1229,13 +1210,14 @@ test "render_live mesh_upload_v32 payloads, eviction unregister, and release_gpu
 
     provide { RrlCountingGpu(counts) } {
         let s1: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
-        assert s1.submitted_instances == 9u32
-        assert s1.registered_meshes == 8u32
+        assert s1.submitted_instances == 8u32
+        assert s1.registered_meshes == 7u32
         assert RsRenderCache.node_mesh_id(cache, c1) == RsRenderCache.node_mesh_id(cache, c2)
+        assert RsRenderCache.node_mesh_id(cache, ctrl) == 0u32
 
         let g1: RrlGpuCounts = rrl_t_read_counts(counts)
         assert g1.register_calls == 0u32
-        assert g1.upload_calls == 8u32
+        assert g1.upload_calls == 7u32
         assert g1.bad_uploads == 0u32
         assert g1.unregister_calls == 0u32
         assert g1.total_vert_bytes > 0u64 && (g1.total_vert_bytes % 32u64) == 0u64
@@ -1244,9 +1226,9 @@ test "render_live mesh_upload_v32 payloads, eviction unregister, and release_gpu
         // Warm cache hit (including DiskDrive and DiskInterface protruding bays): 0 uploads and 0 heap allocations.
         let s2: RsRenderStats = rrl_t_zero_alloc_submit(mut cache, w, p2, atlas, cam)
         assert s2.rebuilt_nodes == 0u32
-        assert s2.cache_hits == 9u32
+        assert s2.cache_hits == 8u32
         assert s2.registered_meshes == 0u32
-        assert rrl_t_read_counts(counts).upload_calls == 8u32
+        assert rrl_t_read_counts(counts).upload_calls == 7u32
 
         // Evict one of two shared cables -> mesh_unregister must NOT fire yet.
         assert RsNodePool.remove_node(mut w.nodes, c1)
@@ -1260,18 +1242,18 @@ test "render_live mesh_upload_v32 payloads, eviction unregister, and release_gpu
         assert se2.evicted_nodes == 1u32
         assert rrl_t_read_counts(counts).unregister_calls == 1u32
 
-        // release_gpu_handles unregisters the remaining 7 handles while keeping built geometry.
+        // release_gpu_handles unregisters the remaining 6 handles while keeping built geometry.
         RsRenderCache.release_gpu_handles(mut cache)
-        assert rrl_t_read_counts(counts).unregister_calls == 8u32
+        assert rrl_t_read_counts(counts).unregister_calls == 7u32
         assert RsRenderCache.node_mesh_id(cache, c_cov) == 0u32
 
-        // Next frame re-uploads all 7 without rebuilding Vertex32 buffers.
+        // Next frame re-uploads all 6 without rebuilding Vertex32 buffers.
         let s3: RsRenderStats = rs_submit_world_render(mut cache, w, p2, atlas, cam)
         assert s3.rebuilt_nodes == 0u32
-        assert s3.cache_hits == 7u32
-        assert s3.registered_meshes == 7u32
+        assert s3.cache_hits == 6u32
+        assert s3.registered_meshes == 6u32
         let g3: RrlGpuCounts = rrl_t_read_counts(counts)
-        assert g3.upload_calls == 15u32
+        assert g3.upload_calls == 13u32
         assert g3.register_calls == 0u32
         assert g3.bad_uploads == 0u32
     }
@@ -1386,4 +1368,66 @@ test "rs_audit_render_live_handle_lifecycle_nan_cover_and_far_cam" {
         assert sf.submitted_instances == 0u32
         assert sf.draw_calls == 0u32
     }
+}
+
+test "rs_v265_full_cube_blocks_skipped_cutout_flag_and_monitor_outset" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move sim)
+
+    assert !rs_render_kind_supported(RsNodeKind.Controller)
+    assert !rs_render_kind_supported(RsNodeKind.CreativeController)
+    assert !rs_render_kind_supported(RsNodeKind.Grid)
+    assert !rs_render_kind_supported(RsNodeKind.CraftingGrid)
+    assert !rs_render_kind_supported(RsNodeKind.PatternGrid)
+    assert !rs_render_kind_supported(RsNodeKind.Interface)
+    assert !rs_render_kind_supported(RsNodeKind.Crafter)
+    assert !rs_render_kind_supported(RsNodeKind.StorageBlock)
+    assert !rs_render_kind_supported(RsNodeKind.Relay)
+    assert !rs_render_kind_supported(RsNodeKind.MachineCasing)
+    assert rs_render_kind_supported(RsNodeKind.Cable)
+    assert rs_render_kind_supported(RsNodeKind.Importer)
+    assert rs_render_kind_supported(RsNodeKind.Exporter)
+    assert rs_render_kind_supported(RsNodeKind.ExternalStorage)
+    assert rs_render_kind_supported(RsNodeKind.Constructor)
+    assert rs_render_kind_supported(RsNodeKind.Destructor)
+    assert rs_render_kind_supported(RsNodeKind.DiskDrive)
+    assert rs_render_kind_supported(RsNodeKind.DiskInterface)
+    assert rs_render_kind_supported(RsNodeKind.StorageMonitor)
+    assert rs_render_kind_supported(RsNodeKind.WirelessTransmitter)
+
+    let w: RsWorld = RsWorld.new()
+    let p2: Phase2State = Phase2State.new()
+    let atlas: RsAtlasUvs = rrl_t_full_atlas()
+    let cache: RsRenderCache = RsRenderCache.new()
+    let cam: RsRenderCamera = RsRenderCamera.new(0i32, 0.0f64, 64.0f64, 0.0f64, 32.0f64)
+
+    let ctrl: u32 = RsNodePool.add_creative_controller(mut w.nodes, 0i32, 1i32, 64i32, 0i32, RS_COLOR_LIGHT_BLUE)
+    w.nodes.active[ctrl.to_u64()] = true
+    let imp: u32 = RsNodePool.add_importer(mut w.nodes, 0i32, 2i32, 64i32, 0i32, RS_COLOR_GRAY, 0u32)
+    w.nodes.facings[imp.to_u64()] = content.FACE_WEST
+    let iron: resource.ResourceKey = rrl_t_ikey(10u32)
+    assert RsRenderCache.set_monitor_icon(mut cache, iron.bits, rrl_t_tile_uv(240u32))
+    p2.monitors.push(StorageMonitor.new(iron, false))
+    let mon: u32 = RsNodePool.add_node_ext(
+        mut w.nodes, RsNodeKind.StorageMonitor, RS_STORAGE_MONITOR,
+        0i32, 4i32, 64i32, 0i32, 0u8, 0u8, content.FACE_NORTH, 0u8, 0u32,
+    )
+    w.nodes.active[mon.to_u64()] = true
+
+    let st: RsRenderStats = provide { marrow.SimHostV2(sim) } {
+        rs_submit_world_render(mut cache, w, p2, atlas, cam)
+    }
+    assert st.submitted_instances == 2u32
+    assert RsRenderCache.node_mesh_id(cache, ctrl) == 0u32
+
+    let imp_mid: u32 = RsRenderCache.node_mesh_id(cache, imp)
+    let .Some(imp_inst) = rrl_t_find_instance_by_mesh(sim, imp_mid) else { assert false; return }
+    // Bit 3 (MESH_FLAG_CUTOUT = 8) discards alpha < 0.1 cutout texels on cables and bus parts.
+    assert (imp_inst.meta[2u64] & 8u16) == 8u16
+
+    let mon_mid: u32 = RsRenderCache.node_mesh_id(cache, mon)
+    let .Some(mon_inst) = rrl_t_find_instance_by_mesh(sim, mon_mid) else { assert false; return }
+    assert (mon_inst.meta[2u64] & 8u16) == 8u16
+    // StorageMonitor facing NORTH (-Z) is outset by 0.002 blocks so it never Z-fights the front face.
+    assert std.f32.abs(mon_inst.rel_pos_sx[2u64] - (-0.002f32)) < 1.0e-5f32
 }

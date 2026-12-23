@@ -9126,10 +9126,207 @@ pub fn rs_drive_insert_from_player_slot(
     true
 }
 
+/// Resolves a carried `storage.SlotStack` back into its `resource.ResourceKey` and registers
+/// any previously unseen raw 64-bit canonical item hash in `st.grid.meta` so later host
+/// write-backs and filter icon lookups never lose the high bits.
+priv fn rlh_register_and_resolve_raw_item_key(
+    mut st: RsLiveState,
+    item_hash: u64,
+    meta_id: u32,
+) -> resource.ResourceKey {
+    if item_hash == 0u64 {
+        return resource.key_empty()
+    }
+    let rk: resource.ResourceKey = rlh_ghost_hash_to_resource_key(st, item_hash, meta_id)
+    if !resource.key_is_empty(rk) && rk.bits != item_hash && resource.key_kind_raw(rk) == 0u8 {
+        let base_b: u64 = resource.key_base(rk).bits
+        if base_b != 0u64
+            && RsGridMetaTable.resolve_key_by_hash(st.grid.meta, item_hash).is_none()
+            && RsGridMetaTable.resolve_key_by_bits(st.grid.meta, base_b).is_none()
+        {
+            let no_tags: [str; 0] = []
+            let _: u32 = RsGridMetaTable.upsert(
+                mut st.grid.meta,
+                content.CanonicalKey.new(content.RES_KIND_ITEM, item_hash),
+                "",
+                "",
+                "",
+                no_tags,
+                "",
+            )
+            rlh_mark_raw_bridge_key(mut st, base_b)
+        }
+    }
+    rk
+}
+
+priv fn rlh_player_slot_to_carried_stack(
+    st: RsLiveState,
+    slot_idx: u64,
+    cur: resource.ResourceStack,
+) -> (storage.SlotStack, i64) {
+    let is_disk: bool = rs_disk_item_id_from_key(cur.key).is_some()
+    let max_stk: i32 = if is_disk {
+        1i32
+    } else if st.player_inv_slots_valid
+        && slot_idx < RS_PLAYER_INV_SLOTS.to_u64()
+        && st.player_inv_slots[slot_idx].max_stack > 0i32
+    {
+        st.player_inv_slots[slot_idx].max_stack
+    } else {
+        64i32
+    }
+    let take_i64: i64 = if is_disk {
+        1i64
+    } else if cur.amount > max_stk.to_i64() {
+        max_stk.to_i64()
+    } else {
+        cur.amount
+    }
+    let is_raw: bool = resource.key_kind_raw(cur.key) != 0u8
+        || RsGridMetaTable.resolve_key_by_hash(st.grid.meta, cur.key.bits).is_some()
+    let meta: u32 = if !is_raw {
+        resource.key_meta_hash(cur.key)
+    } else if st.player_inv_slots_valid && slot_idx < RS_PLAYER_INV_SLOTS.to_u64() {
+        st.player_inv_slots[slot_idx].meta_id
+    } else {
+        0u32
+    }
+    (storage.SlotStack.new(cur.key.bits, take_i64.to_i32(), max_stk, meta), take_i64)
+}
+
+priv fn rlh_carried_to_player_key(mut st: RsLiveState, carried: storage.SlotStack) -> resource.ResourceKey {
+    if rlh_disk_item_id_from_slot_stack(st, carried) is .Some((did, meta)) {
+        let raw_dk: resource.ResourceKey = rlh_ghost_hash_to_resource_key(st, carried.item_hash, meta)
+        if !resource.key_is_empty(raw_dk) {
+            return raw_dk
+        }
+        return resource.key_with_meta(rlh_ikey(did), meta)
+    }
+    rlh_register_and_resolve_raw_item_key(mut st, carried.item_hash, carried.meta_id)
+}
+
+priv fn rlh_apply_generic_player_slot_click(
+    mut st: RsLiveState,
+    slot_idx: u64,
+    mut carried: storage.SlotStack,
+) -> bool {
+    if slot_idx >= resource.Inventory.slot_count(st.player_inv) {
+        return false
+    }
+    let cur: resource.ResourceStack = resource.Inventory.get(st.player_inv, slot_idx)
+    if storage.SlotStack.is_empty(carried) {
+        if resource.stack_is_empty(cur) || cur.amount <= 0i64 {
+            return false
+        }
+        let (next_car, take_i64): (storage.SlotStack, i64) = rlh_player_slot_to_carried_stack(st, slot_idx, cur)
+        if take_i64 <= 0i64 {
+            return false
+        }
+        let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.player_inv, slot_idx, take_i64, false)
+        carried = next_car
+        return true
+    }
+    if rlh_player_inv_slot_is_opaque(st, slot_idx) || carried.count <= 0i32 {
+        return false
+    }
+    let c_rk: resource.ResourceKey = rlh_carried_to_player_key(mut st, carried)
+    if resource.key_is_empty(c_rk) {
+        return false
+    }
+    let c_amt: i64 = carried.count.to_i64()
+    let is_car_disk: bool = rlh_disk_item_id_from_slot_stack(st, carried).is_some()
+    let c_max: i64 = if is_car_disk {
+        1i64
+    } else if carried.max_stack > 0i32 {
+        carried.max_stack.to_i64()
+    } else {
+        64i64
+    }
+    if resource.stack_is_empty(cur) {
+        let place_amt: i64 = if is_car_disk { 1i64 } else { c_amt }
+        resource.Inventory.set(mut st.player_inv, slot_idx, resource.stack_new(c_rk, place_amt))
+        carried = storage.SlotStack.empty()
+        return true
+    }
+    let is_cur_disk: bool = rs_disk_item_id_from_key(cur.key).is_some()
+    if !is_cur_disk && !is_car_disk && cur.key.bits == c_rk.bits && cur.amount < c_max {
+        let space: i64 = c_max - cur.amount
+        let add: i64 = if c_amt < space { c_amt } else { space }
+        if add <= 0i64 {
+            return false
+        }
+        resource.Inventory.set(mut st.player_inv, slot_idx, resource.stack_new(cur.key, cur.amount + add))
+        let rem: i64 = c_amt - add
+        carried = if rem <= 0i64 {
+            storage.SlotStack.empty()
+        } else {
+            storage.SlotStack.new(carried.item_hash, rem.to_i32(), carried.max_stack, carried.meta_id)
+        }
+        return true
+    }
+    if cur.amount > 0i64 && cur.amount <= 64i64 {
+        let (next_car, _): (storage.SlotStack, i64) = rlh_player_slot_to_carried_stack(st, slot_idx, cur)
+        let place_amt: i64 = if is_car_disk { 1i64 } else { c_amt }
+        resource.Inventory.set(mut st.player_inv, slot_idx, resource.stack_new(c_rk, place_amt))
+        carried = next_car
+        return true
+    }
+    false
+}
+
+/// Handles clicking a player inventory slot (`0..36`) on any active non-Grid `gui_sdk` screen
+/// (picking up, placing, merging, or swapping any valid item onto the active cursor `carried`
+/// so ghost filter slots on Disk Drive, External Storage, Importer, Exporter, Interface, and
+/// other device screens accept vanilla and cross-mod 64-bit item hashes).
+pub fn rs_screen_click_player_slot(mut st: RsLiveState, slot_idx: u64) -> bool {
+    if !rlh_has_perm(st, PERM_MODIFY) {
+        return false
+    }
+    let _: bool = RsLiveState.ensure_active_binding(mut st)
+    if st.active_core_binding.is_some() {
+        let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
+        let .Some(b) = b_opt else {
+            return false
+        }
+        let carried: storage.SlotStack = b.session.carried
+        let changed: bool = rlh_apply_generic_player_slot_click(mut st, slot_idx, mut carried)
+        if changed {
+            b.session.carried = carried
+            rlh_sync_player_inv_to_session(st, mut b.session)
+            b.session.screen_rev = rlh_next_rev(b.session.screen_rev)
+        }
+        st.active_core_binding = .Some(move b)
+        if changed {
+            rlh_bump_local_rev(mut st)
+        }
+        return changed
+    }
+    if st.active_device_binding.is_some() {
+        let db_opt: Option<RsDeviceBinding> = std.mem.replace(mut st.active_device_binding, Option<RsDeviceBinding>.None)
+        let .Some(db) = db_opt else {
+            return false
+        }
+        let carried: storage.SlotStack = db.session.carried
+        let changed: bool = rlh_apply_generic_player_slot_click(mut st, slot_idx, mut carried)
+        if changed {
+            db.session.carried = carried
+            rlh_sync_player_inv_to_session(st, mut db.session)
+            db.session.screen_rev = rlh_next_rev(db.session.screen_rev)
+        }
+        st.active_device_binding = .Some(move db)
+        if changed {
+            rlh_bump_local_rev(mut st)
+        }
+        return changed
+    }
+    false
+}
+
 /// Handles clicking a Disk Drive player inventory slot (`0..36`) from `gui_sdk`.
 /// Shift-clicking a storage disk mounts it into the first empty drive slot; left-clicking
-/// picks a disk up onto `carried` or places a carried disk into an empty player slot.
-/// Returns `true` when state changed.
+/// picks up, places, merges, or swaps any valid item onto `carried` (including non-disk
+/// items for ghost filter slots). Returns `true` when state changed.
 pub fn rs_drive_click_player_slot(mut st: RsLiveState, slot_idx: u64, shift: bool) -> bool {
     rlh_drive_handle_sdk_slot_click(mut st, false, slot_idx, shift)
 }
@@ -9159,42 +9356,7 @@ priv fn rlh_drive_handle_sdk_slot_click(
         if shift {
             return rs_drive_insert_from_player_slot(mut st, slot_idx, Option<u64>.None)
         }
-        let b_opt: Option<RsScreenBinding> = std.mem.replace(mut st.active_core_binding, Option<RsScreenBinding>.None)
-        let .Some(b) = b_opt else {
-            return false
-        }
-        let carried: storage.SlotStack = b.session.carried
-        let cur: resource.ResourceStack = resource.Inventory.get(st.player_inv, slot_idx)
-        let changed: bool = false
-        if storage.SlotStack.is_empty(carried) {
-            if !resource.stack_is_empty(cur) && rs_disk_item_id_from_key(cur.key).is_some() {
-                let meta: u32 = resource.key_meta_hash(cur.key)
-                let _: resource.ResourceStack = resource.Inventory.extract_at(mut st.player_inv, slot_idx, 1i64, false)
-                b.session.carried = storage.SlotStack.new(cur.key.bits, 1i32, 1i32, meta)
-                changed = true
-            }
-        } else if resource.stack_is_empty(cur) && !rlh_player_inv_slot_is_opaque(st, slot_idx) {
-            if rlh_disk_item_id_from_slot_stack(st, carried) is .Some((did, meta)) {
-                let raw_dk: resource.ResourceKey = rlh_ghost_hash_to_resource_key(st, carried.item_hash, meta)
-                let dkey: resource.ResourceKey = if !resource.key_is_empty(raw_dk) {
-                    raw_dk
-                } else {
-                    resource.key_with_meta(rlh_ikey(did), meta)
-                }
-                resource.Inventory.set(mut st.player_inv, slot_idx, resource.stack_new(dkey, 1i64))
-                b.session.carried = storage.SlotStack.empty()
-                changed = true
-            }
-        }
-        if changed {
-            rlh_sync_player_inv_to_session(st, mut b.session)
-            b.session.screen_rev = rlh_next_rev(b.session.screen_rev)
-        }
-        st.active_core_binding = .Some(move b)
-        if changed {
-            rlh_bump_local_rev(mut st)
-        }
-        return changed
+        return rs_screen_click_player_slot(mut st, slot_idx)
     }
 
     if slot_idx >= RS_DISK_DRIVE_SLOTS {

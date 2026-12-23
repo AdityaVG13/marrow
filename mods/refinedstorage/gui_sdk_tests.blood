@@ -2598,3 +2598,365 @@ test "rs_v260_drive_ghost_filter_and_settings_persist_across_rejoin" {
     assert rs_decode_raw_item_meta_tag(tag26.view_of(), mut restored)? >= 1u32
     assert RsGridMetaTable.resolve_by_key_bits(restored.grid.meta, raw_bits).is_some()
 }
+
+priv fn rgst_find_item_draw_key(sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>, id: str) -> u64 {
+    std.sync.Shared.with_mutex<marrow.SimState, u64>(sim, |mut s: marrow.SimState| -> u64 {
+        let i: u64 = 0u64
+        while i < s.item_draws.len() {
+            if s.item_draws[i].id == id {
+                return s.item_draws[i].stack.key
+            }
+            i += 1u64
+        }
+        0u64
+    })
+}
+
+priv fn rgst_v265_block_ev(
+    hook_id: u16,
+    x: i32,
+    y: i32,
+    z: i32,
+    pid: u32,
+    block_hash: u64,
+) -> marrow.EventContext {
+    let ev: marrow.EventContext = marrow.event_context_empty()
+    ev.hook_id = hook_id
+    ev.dim = 0i32
+    ev.x = x
+    ev.y = y
+    ev.z = z
+    ev.player_id = pid
+    ev.block_hash = block_hash
+    ev
+}
+
+test "rs_v265_drive_filter_accepts_diamond_and_cross_mod_items" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let pid: u32 = 1u32
+    let _peid: ai.EntityId = marrow.sim_add_player(sim, pid, 0i32, marrow.Vec3d { x: 1.5f64, y: 64.5f64, z: 1.5f64 })
+
+    let diamond_h: u64 = content.canonical_parse_hash("minecraft:diamond")
+    let cap_h: u64 = content.canonical_parse_hash("enderio:basic_capacitor")
+    let unreg_h: u64 = content.canonical_parse_hash("mekanism:ingot_osmium")
+    assert diamond_h != 0u64 && cap_h != 0u64 && unreg_h != 0u64
+
+    provide { marrow.SimHostV2(sim) } {
+        let seed: RsLiveState = RsLiveState.new()
+        assert rs_handle_block_place(mut seed, 0i32, 1i32, 64i32, 0i32, RS_DISK_DRIVE, 0u8)
+        assert rs_handle_block_place(mut seed, 0i32, 2i32, 64i32, 0i32, RS_IMPORTER, RS_COLOR_GRAY)
+        assert rs_hooks_world_save(seed)
+
+        on_init()
+        assert on_world_load()
+
+        // Put 5 minecraft:diamond in hotbar slot 7 (inv_34) and 2 enderio:basic_capacitor in hotbar slot 1 (inv_28).
+        assert marrow.WorldWrite.set_player_slot(pid, 7u16, marrow.StackHandle {
+            key: resource.key_from_bits(diamond_h), amount: 5i64, aux_val: 0u64,
+        })
+        assert marrow.WorldWrite.set_player_slot(pid, 1u16, marrow.StackHandle {
+            key: resource.key_from_bits(cap_h), amount: 2i64, aux_val: 0u64,
+        })
+
+        // Open Disk Drive (hook_id 22 = BlockInteract).
+        marrow.sim_set_event_context(sim, rgst_v265_block_ev(22u16, 1i32, 64i32, 0i32, pid, 0u64))
+        assert on_block_interact()
+
+        // Shift-clicking diamond must NOT mount it into a disk slot or consume it.
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "inv_34", marrow.SlotAction.QuickMove)
+        assert on_hud_2d()
+        assert marrow.WorldRead.player_slot_get(pid, 7u16).amount == 5i64
+
+        // 1. Pick up minecraft:diamond onto cursor and click drive_filter_0.
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "inv_34", marrow.SlotAction.PickupAll)
+        assert on_hud_2d()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 7u16))
+
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "drive_filter_0", marrow.SlotAction.PlaceAll)
+        assert on_hud_2d()
+        // Put diamonds back down intact (count 5 preserved, never consumed by ghost slot).
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "inv_34", marrow.SlotAction.PlaceAll)
+        assert on_hud_2d()
+        let dia_back: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 7u16)
+        assert dia_back.key.bits == diamond_h && dia_back.amount == 5i64
+
+        // 2. Pick up enderio:basic_capacitor onto cursor and click drive_filter_1.
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PickupAll)
+        assert on_hud_2d()
+        assert marrow.stack_handle_is_empty(marrow.WorldRead.player_slot_get(pid, 1u16))
+
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "drive_filter_1", marrow.SlotAction.PlaceAll)
+        assert on_hud_2d()
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PlaceAll)
+        assert on_hud_2d()
+        let cap_back: marrow.StackHandle = marrow.WorldRead.player_slot_get(pid, 1u16)
+        assert cap_back.key.bits == cap_h && cap_back.amount == 2i64
+
+        // Render frame and verify emitted UiV2 filter slots resolve back to exact 64-bit XXH64 hashes.
+        rgst_clear_frame(sim)
+        assert on_hud_2d()
+        assert rgst_find_item_draw_key(sim, "drive_filter_0") == diamond_h
+        assert rgst_find_item_draw_key(sim, "drive_filter_1") == cap_h
+
+        // 3. JEI ghost drop of an unseen raw 64-bit XXH64 hash registers and displays cleanly.
+        rgst_clear_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.drag_payload = marrow.DragPayload { kind: marrow.DRAG_KIND_ITEM, key: unreg_h, meta_hash: 0u64, amount: 1i64 }
+            s.hovered_id = "drive_filter_2"
+        })
+        marrow.sim_click(sim, "drive_filter_2")
+        assert on_hud_2d()
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+            s.drag_payload = marrow.DragPayload { kind: 0u8, key: 0u64, meta_hash: 0u64, amount: 0i64 }
+            s.hovered_id = ""
+        })
+        rgst_clear_frame(sim)
+        assert on_hud_2d()
+        assert rgst_find_item_draw_key(sim, "drive_filter_2") == unreg_h
+
+        // Save, reload, and confirm all 3 raw 64-bit XXH64 filters survive intact.
+        assert on_world_save()
+        assert on_world_load()
+        marrow.sim_set_event_context(sim, rgst_v265_block_ev(22u16, 1i32, 64i32, 0i32, pid, 0u64))
+        assert on_block_interact()
+        rgst_clear_frame(sim)
+        assert on_hud_2d()
+        assert rgst_find_item_draw_key(sim, "drive_filter_0") == diamond_h
+        assert rgst_find_item_draw_key(sim, "drive_filter_1") == cap_h
+        assert rgst_find_item_draw_key(sim, "drive_filter_2") == unreg_h
+
+        // 4. Importer (Io screen) player slot click also picks up enderio:basic_capacitor into io_filter_0.
+        marrow.sim_set_event_context(sim, rgst_v265_block_ev(22u16, 2i32, 64i32, 0i32, pid, 0u64))
+        assert on_block_interact()
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PickupAll)
+        assert on_hud_2d()
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "io_filter_0", marrow.SlotAction.PlaceAll)
+        assert on_hud_2d()
+        rgst_clear_frame(sim)
+        marrow.sim_set_slot_action(sim, "inv_28", marrow.SlotAction.PlaceAll)
+        assert on_hud_2d()
+        assert marrow.WorldRead.player_slot_get(pid, 1u16).amount == 2i64
+        rgst_clear_frame(sim)
+        assert on_hud_2d()
+        assert rgst_find_item_draw_key(sim, "io_filter_0") == cap_h
+
+        on_shutdown()
+    }
+}
+
+@derive(Copy, Eq)
+priv struct RgstV265Counters {
+    pub exists_calls: u32
+    pub read_calls: u32
+    pub tex_uploads: u32
+    pub mesh_uploads: u32
+    pub nonzero_rgb_trans: u32
+    pub missing_cutout_flag: u32
+    pub next_tex_id: u32
+    pub next_mesh_id: u32
+}
+
+priv layer RgstV265CountingAssets(
+    sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>>,
+    cnt: std.sync.Shared<std.sync.Mutex<RgstV265Counters>>,
+): marrow.Assets {
+    fn read_asset(path_hash: u64, mut out: [u8]) -> i64 {
+        std.sync.Shared.with_mutex<RgstV265Counters, ()>(cnt, |mut c: RgstV265Counters| {
+            c.read_calls += 1u32
+        })
+        std.sync.Shared.with_mutex<marrow.SimState, i64>(sim, |mut s: marrow.SimState| -> i64 {
+            match s.assets.get_view(path_hash) {
+                .Some(data) => {
+                    let n: u64 = if data.len() < out.len() { data.len() } else { out.len() }
+                    let i: u64 = 0u64
+                    while i < n {
+                        out[i] = data[i]
+                        i += 1u64
+                    }
+                    data.len().to_i64()
+                },
+                .None => -1i64,
+            }
+        })
+    }
+    fn localize(_key_hash: u64, mut _out: [u8]) -> u32 { 0u32 }
+    fn asset_exists(path_hash: u64) -> bool {
+        std.sync.Shared.with_mutex<RgstV265Counters, ()>(cnt, |mut c: RgstV265Counters| {
+            c.exists_calls += 1u32
+        })
+        std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut s: marrow.SimState| -> bool {
+            s.assets.get_view(path_hash).is_some()
+        })
+    }
+}
+
+priv layer RgstV265CountingGpu(
+    cnt: std.sync.Shared<std.sync.Mutex<RgstV265Counters>>,
+): marrow.GpuV2 {
+    fn mesh_register(_asset_hash: u64) -> u32 { 0u32 }
+    fn mesh_draw_instanced(_mesh_id: u32, instances: [marrow.MeshInstance]) {
+        let miss: u32 = 0u32
+        let i: u64 = 0u64
+        while i < instances.len() {
+            if (instances[i].meta[2u64] & 8u16) == 0u16 {
+                miss += 1u32
+            }
+            i += 1u64
+        }
+        if miss > 0u32 {
+            std.sync.Shared.with_mutex<RgstV265Counters, ()>(cnt, |mut c: RgstV265Counters| {
+                c.missing_cutout_flag += miss
+            })
+        }
+    }
+    fn bones_upload(_first_bone: u16, _mats_3x4: [f32]) -> bool { false }
+    fn particles_draw(_blend: u8, _instances_32b: [u8]) -> bool { false }
+    fn set_camera(_active: bool, _x: f64, _y: f64, _z: f64, _yaw: f32, _pitch: f32) {}
+    fn set_fov(_scale: f32) {}
+    fn tex_destroy(_tex_id: u32) -> bool { false }
+    fn line_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn beam_draw(_segments: [marrow.BeamSegment], _additive: bool) {}
+    fn mesh_upload_v32(_asset_hash: u64, _verts_32b: [u8], _indices: [u32], _flags: u32) -> u32 {
+        std.sync.Shared.with_mutex<RgstV265Counters, u32>(cnt, |mut c: RgstV265Counters| -> u32 {
+            c.mesh_uploads += 1u32
+            c.next_mesh_id += 1u32
+            c.next_mesh_id
+        })
+    }
+    fn mesh_unregister(_mesh_id: u32) -> bool { true }
+    fn texture_upload_rgba8(_width: u32, _height: u32, rgba: [u8], _flags: u32) -> u32 {
+        let bad: u32 = 0u32
+        let i: u64 = 0u64
+        while i + 3u64 < rgba.len() {
+            if rgba[i + 3u64] == 0u8 && (rgba[i] != 0u8 || rgba[i + 1u64] != 0u8 || rgba[i + 2u64] != 0u8) {
+                bad += 1u32
+            }
+            i += 4u64
+        }
+        std.sync.Shared.with_mutex<RgstV265Counters, u32>(cnt, |mut c: RgstV265Counters| -> u32 {
+            c.tex_uploads += 1u32
+            c.nonzero_rgb_trans += bad
+            c.next_tex_id += 1u32
+            c.next_tex_id
+        })
+    }
+    fn mesh_set_texture(_mesh_id: u32, _tex_id: u32) -> bool { true }
+    fn texture_delete(_tex_id: u32) -> bool { true }
+}
+
+test "rs_v265_atlas_loads_once_and_zeroes_transparent_rgb" {
+    let sim: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = rgst_sim(640i32, 360i32)
+    defer marrow.sim_close(move sim)
+    let cnt: std.sync.Shared<std.sync.Mutex<RgstV265Counters>> = std.sync.Shared.new_mutex<RgstV265Counters>(RgstV265Counters {
+        exists_calls: 0u32, read_calls: 0u32, tex_uploads: 0u32, mesh_uploads: 0u32,
+        nonzero_rgb_trans: 0u32, missing_cutout_flag: 0u32, next_tex_id: 0u32, next_mesh_id: 0u32,
+    })
+    defer std.sync.Shared.release_mutex(move cnt)
+
+    // Foreign shared manifest + cable/gray.png containing RGBA(255,255,255,0) cutout texels + opaque part_border.png.
+    let foreign: str = "{\"width\":256,\"height\":256,\"sprites\":[{\"path\":\"assets/enderio/textures/block/conduit/energy.png\",\"x\":0,\"y\":0,\"w\":16,\"h\":16}]}"
+    let f_bytes: [u8] = foreign
+    let f_vec: Vec<u8> = Vec.with_capacity<u8>(f_bytes.len())
+    let fi: u64 = 0u64
+    while fi < f_bytes.len() { f_vec.push(f_bytes[fi]); fi += 1u64 }
+
+    let cable_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0u8)
+    let cy: u64 = 0u64
+    while cy < 16u64 {
+        let cx: u64 = 0u64
+        while cx < 16u64 {
+            let off: u64 = (cy * 16u64 + cx) * 4u64
+            if cx >= 7u64 && cx <= 8u64 && cy >= 7u64 && cy <= 8u64 {
+                cable_px[off] = 255u8
+                cable_px[off + 1u64] = 255u8
+                cable_px[off + 2u64] = 255u8
+                cable_px[off + 3u64] = 0u8
+            } else {
+                cable_px[off] = 0x3Bu8
+                cable_px[off + 1u64] = 0x3Bu8
+                cable_px[off + 2u64] = 0x3Bu8
+                cable_px[off + 3u64] = 0xFFu8
+            }
+            cx += 1u64
+        }
+        cy += 1u64
+    }
+    let cable_png: Vec<u8> = image.encode_png_rgba8(16u32, 16u32, cable_px.view_of(), true)
+    let border_px: Vec<u8> = Vec.filled<u8>(16u64 * 16u64 * 4u64, 0x34u8)
+    let bi: u64 = 0u64
+    while bi < border_px.len() { border_px[bi + 3u64] = 0xFFu8; bi += 4u64 }
+    let border_png: Vec<u8> = image.encode_png_rgba8(16u32, 16u32, border_px.view_of(), false)
+
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut s: marrow.SimState| {
+        s.assets.insert(marrow.channel_hash(RS_ATLAS_MANIFEST_PATH), move f_vec)
+        s.assets.insert(marrow.channel_hash(rs_cable_texture_path(RS_COLOR_GRAY)), move cable_png)
+        s.assets.insert(marrow.channel_hash(RS_PART_BORDER_TEXTURE_PATH), move border_png)
+    })
+
+    let cam: RsRenderCamera = RsRenderCamera.new(0i32, 0.5f64, 65.5f64, 3.5f64, 64.0f64)
+    let rbuf: [u8; 40] = [0u8; 40]
+    assert rs_encode_render_camera(cam, mut rbuf)
+
+    provide { marrow.SimHostV2(sim) } {
+        provide { RgstV265CountingAssets(sim, cnt) } {
+            provide { RgstV265CountingGpu(cnt) } {
+                on_init()
+                assert marrow.Save.save_blob(RS_SAVE_KEY_RENDER_CAM, rbuf)
+                // Place Importer + CreativeController: only Importer renders via GpuV2 (CreativeController uses vanilla model).
+                let seed_ev1: marrow.EventContext = rgst_v265_block_ev(
+                    20u16, 0i32, 64i32, 0i32, 1u32,
+                    rs_canonical_block_key(RS_IMPORTER, RS_COLOR_GRAY).id_hash,
+                )
+                seed_ev1.face = world_pool.FACE_EAST
+                marrow.sim_set_event_context(sim, seed_ev1)
+                assert on_block_place()
+                let seed_ev2: marrow.EventContext = rgst_v265_block_ev(
+                    20u16, 2i32, 64i32, 0i32, 1u32,
+                    rs_canonical_block_key(RS_CREATIVE_CONTROLLER, RS_COLOR_LIGHT_BLUE).id_hash,
+                )
+                marrow.sim_set_event_context(sim, seed_ev2)
+                assert on_block_place()
+
+                // Cold frame: stitches atlas once, uploads importer mesh once, clears transparent RGB, sets cutout flag.
+                assert on_world_render_instanced() == 1u32
+                let c1: RgstV265Counters = std.sync.Shared.with_mutex<RgstV265Counters, RgstV265Counters>(cnt, |mut c: RgstV265Counters| -> RgstV265Counters {
+                    let snap: RgstV265Counters = c
+                    c.exists_calls = 0u32
+                    c.read_calls = 0u32
+                    c.tex_uploads = 0u32
+                    c.mesh_uploads = 0u32
+                    snap
+                })
+                assert c1.tex_uploads == 1u32
+                assert c1.mesh_uploads == 1u32
+                assert c1.nonzero_rgb_trans == 0u32
+                assert c1.missing_cutout_flag == 0u32
+
+                // Warm frames 2..10: zero asset probes, zero asset reads, zero texture uploads, zero mesh uploads.
+                let f: u32 = 0u32
+                while f < 9u32 {
+                    assert on_world_render_instanced() == 1u32
+                    assert rs_hooks_last_render_stats().rebuilt_nodes == 0u32
+                    f += 1u32
+                }
+                let c2: RgstV265Counters = std.sync.Shared.with_mutex<RgstV265Counters, RgstV265Counters>(cnt, |mut c: RgstV265Counters| -> RgstV265Counters { c })
+                assert c2.exists_calls == 0u32
+                assert c2.read_calls == 0u32
+                assert c2.tex_uploads == 0u32
+                assert c2.mesh_uploads == 0u32
+                assert c2.missing_cutout_flag == 0u32
+                on_shutdown()
+            }
+        }
+    }
+}

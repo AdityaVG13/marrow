@@ -6659,6 +6659,10 @@ priv fn rhk_carried_matches_stack(
     if slot.item_hash == stack.key.bits {
         return true
     }
+    let resolved: resource.ResourceKey = rlh_ghost_hash_to_resource_key(st, slot.item_hash, slot.meta_id)
+    if !resource.key_is_empty(resolved) && resolved.bits == stack.key.bits {
+        return true
+    }
     if rs_disk_item_id_from_key(stack.key) is .Some(k_did) {
         if rlh_disk_item_id_from_slot_stack(st, slot) is .Some((s_did, s_meta)) {
             return k_did == s_did && s_meta == slot.meta_id
@@ -9177,10 +9181,6 @@ priv fn rhk_build_vfs_stitched_atlas(
     rhk_push_unique_atlas_path(mut paths, mut seen, RS_DISK_TEXTURE_PATH)
     rhk_push_unique_atlas_path(mut paths, mut seen, RS_FLUID_DISK_TEXTURE_PATH)
     rhk_push_unique_atlas_path(mut paths, mut seen, RS_DISK_LEDS_TEXTURE_PATH)
-    rhk_push_unique_atlas_path(mut paths, mut seen, "assets/refinedstorage/textures/block/controller/cutouts/off.png")
-    rhk_push_unique_atlas_path(mut paths, mut seen, "assets/refinedstorage/textures/block/controller/cutouts/nearly_off.png")
-    rhk_push_unique_atlas_path(mut paths, mut seen, "assets/refinedstorage/textures/block/controller/cutouts/nearly_on.png")
-    rhk_push_unique_atlas_list(mut paths, mut seen, cache.ctrl_on_paths.view_of())
     rhk_push_unique_atlas_list(mut paths, mut seen, cache.wireless_paths.view_of())
 
     let atlas_w: u32 = 256u32
@@ -9214,8 +9214,20 @@ priv fn rhk_build_vfs_stitched_atlas(
                         let x: u64 = 0u64
                         let row_bytes: u64 = cw.to_u64() * 4u64
                         while x < row_bytes {
-                            pixels[dst_row + x] = img.pixels[src_row + x]
-                            x += 1u64
+                            let a: u8 = img.pixels[src_row + x + 3u64]
+                            if a == 0u8 {
+                                // Clear un-premultiplied RGB on transparent cutout texels (e.g. cable/gray.png).
+                                pixels[dst_row + x] = 0u8
+                                pixels[dst_row + x + 1u64] = 0u8
+                                pixels[dst_row + x + 2u64] = 0u8
+                                pixels[dst_row + x + 3u64] = 0u8
+                            } else {
+                                pixels[dst_row + x] = img.pixels[src_row + x]
+                                pixels[dst_row + x + 1u64] = img.pixels[src_row + x + 1u64]
+                                pixels[dst_row + x + 2u64] = img.pixels[src_row + x + 2u64]
+                                pixels[dst_row + x + 3u64] = a
+                            }
+                            x += 4u64
                         }
                         y += 1u32
                     }
@@ -9247,30 +9259,14 @@ priv fn rhk_build_vfs_stitched_atlas(
 }
 
 priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets, marrow.GpuV2 } {
+    // Once an atlas is loaded and texture upload has been attempted, skip all per-frame VFS probes.
+    if box_val.atlas_loaded && box_val.render_cache.atlas_tex_attempted {
+        return
+    }
     let max_bytes: u64 = if RHK_ATLAS_MAX_BYTES < marrow.BMOD_MAX_RESP_BYTES - 12u64 {
         RHK_ATLAS_MAX_BYTES
     } else {
         marrow.BMOD_MAX_RESP_BYTES - 12u64
-    }
-    if box_val.atlas_loaded && box_val.render_cache.atlas_from_vfs_fallback {
-        let mod_len: i64 = rhk_probe_asset_len(RS_MOD_ATLAS_MANIFEST_PATH)
-        if mod_len > 0i64 && mod_len.to_u64() != box_val.render_cache.atlas_mod_rejected_len {
-            match rhk_read_asset_bounded(RS_MOD_ATLAS_MANIFEST_PATH, max_bytes) {
-                .Found(raw) => match RsAtlasUvs.from_manifest_json(raw.view_of()) {
-                    .Some(parsed) => {
-                        rrl_set_atlas_texture(mut box_val.render_cache, 0u32)
-                        box_val.render_atlas = move parsed
-                        box_val.render_cache.atlas_from_mod_scope = true
-                        box_val.render_cache.atlas_from_vfs_fallback = false
-                        box_val.render_cache.atlas_tex_attempted = false
-                        box_val.render_cache.atlas_mod_rejected_len = 0u64
-                    },
-                    .None => { box_val.render_cache.atlas_mod_rejected_len = mod_len.to_u64() },
-                },
-                .Invalid => { box_val.render_cache.atlas_mod_rejected_len = mod_len.to_u64() },
-                .Missing => {}
-            }
-        }
     }
     if !box_val.atlas_loaded {
         let from_mod: bool = false
@@ -9345,6 +9341,8 @@ priv fn rhk_ensure_render_atlas(mut box_val: RhkLiveBox) needs { marrow.Assets, 
                     },
                     .None => { box_val.render_cache.atlas_vfs_probed_miss = true },
                 }
+            } else {
+                box_val.render_cache.atlas_vfs_probed_miss = true
             }
         }
     }
@@ -9378,11 +9376,18 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             let box_val: RhkLiveBox = move slot
             defer rhk_release_live_box(handle, persisted, move box_val)
             if !rhk_ensure_world_hydrated_data(mut box_val) || !box_val.has_world || box_val.state.world.nodes.alive.len() == 0u64 {
-                RsRenderCache.clear(mut box_val.render_cache)
-                RsRenderCache.release_gpu_handles(mut box_val.render_cache)
-                box_val.atlas_loaded = false
-                box_val.render_atlas = RsAtlasUvs.new()
-                box_val.render_cache.atlas_shared_rejected_len = 0u64
+                if box_val.atlas_loaded
+                    || box_val.render_cache.entries.len() > 0u64
+                    || box_val.render_cache.hash_to_mesh_id.len() > 0u64
+                    || box_val.render_cache.pending_unregisters.len() > 0u64
+                    || box_val.render_cache.atlas_tex_id != 0u32
+                {
+                    RsRenderCache.clear(mut box_val.render_cache)
+                    RsRenderCache.release_gpu_handles(mut box_val.render_cache)
+                    box_val.atlas_loaded = false
+                    box_val.render_atlas = RsAtlasUvs.new()
+                    box_val.render_cache.atlas_shared_rejected_len = 0u64
+                }
                 box_val.last_render_stats = RsRenderStats.zero()
                 return 0u32
             }
@@ -9410,11 +9415,6 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             } else {
                 fallback_cam
             }
-            let _cam_loaded: bool = marrow.WorldRead.is_loaded(
-                cam.dim,
-                rhk_chunk_coord(cam.x.to_i32()),
-                rhk_chunk_coord(cam.z.to_i32()),
-            )
             let stats: RsRenderStats = rs_submit_world_render(
                 mut box_val.render_cache,
                 box_val.state.world,

@@ -93,7 +93,6 @@ priv const RRL_DOMAIN_CABLE: u64 = 1u64
 priv const RRL_DOMAIN_DISK_DRIVE: u64 = 2u64
 priv const RRL_DOMAIN_MONITOR: u64 = 3u64
 priv const RRL_DOMAIN_WIRELESS: u64 = 4u64
-priv const RRL_DOMAIN_CONTROLLER: u64 = 5u64
 priv const RRL_DOMAIN_DISK_INTERFACE: u64 = 6u64
 priv const RRL_RENDER_TAG_DISK_INTERFACE: u16 = 0x0600u16
 priv const RRL_U32_MAX_U64: u64 = 0xFFFF_FFFFu64
@@ -101,6 +100,20 @@ priv const RRL_QUAD_VERTS: u64 = 4u64
 priv const RRL_LIGHT_FULL: u8 = 240u8
 priv const RRL_AO_FULL: u8 = 255u8
 priv const RRL_DISK_ONLINE_BIT: u32 = 1u32 << 24u32
+priv const RRL_MESH_FLAG_CUTOUT: u16 = 1u16 << 3u16
+priv const RRL_OVERLAY_OUTSET_BLOCKS: f32 = 0.002f32
+
+priv fn rrl_face_outset(facing: u8, dist: f32) -> (f32, f32, f32) {
+    match facing {
+        0u8 => (0.0f32, -dist, 0.0f32),
+        1u8 => (0.0f32, dist, 0.0f32),
+        2u8 => (0.0f32, 0.0f32, -dist),
+        3u8 => (0.0f32, 0.0f32, dist),
+        4u8 => (-dist, 0.0f32, 0.0f32),
+        5u8 => (dist, 0.0f32, 0.0f32),
+        _ => (0.0f32, 0.0f32, 0.0f32),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 2. Public Visual State & Configuration Types
@@ -291,8 +304,8 @@ pub fn rs_render_kind_supported(kind: RsNodeKind) -> bool {
         .DiskInterface => true,
         .StorageMonitor => true,
         .WirelessTransmitter => true,
-        .Controller => true,
-        .CreativeController => true,
+        // Controller and CreativeController render via real vanilla block models.
+        // Submitting a coplanar 1x1x1 Vertex32 cube over them causes Z-fighting.
         _ => false,
     }
 }
@@ -1407,35 +1420,6 @@ priv fn rrl_find_wireless_creative(
     false
 }
 
-priv fn rrl_resolve_controller_state(
-    pool: RsNodePool,
-    idx: u64,
-    kind: RsNodeKind,
-    active: bool,
-) -> (RsControllerEnergyType, u8, bool) {
-    let creative: bool = kind == RsNodeKind.CreativeController
-    let energy: i64 = 0i64
-    let capacity: i64 = 0i64
-    let pidx: u32 = pool.payload_idx[idx]
-    if pidx != RS_NO_PAYLOAD {
-        let ci: u64 = pidx.to_u64()
-        if ci < pool.ctrl_creative.len() {
-            creative = creative || pool.ctrl_creative[ci]
-            energy = pool.ctrl_energy[ci]
-            capacity = pool.ctrl_capacity[ci]
-        }
-    }
-    let mode: RsControllerMode = if creative { RsControllerMode.Creative } else { RsControllerMode.Standard }
-    let et: RsControllerEnergyType = rs_controller_energy_type(energy, capacity, active, mode)
-    let stage: u8 = if !active {
-        0u8
-    } else if creative {
-        RS_CONTROLLER_MAX_STAGE
-    } else {
-        controller_fill_stage(energy, capacity, true)
-    }
-    (et, stage, creative)
-}
 
 priv fn rrl_lookup_or(atlas: RsAtlasUvs, path: str, fallback: mesh.SpriteUv) -> mesh.SpriteUv {
     match RsAtlasUvs.lookup(atlas, path) {
@@ -1496,21 +1480,6 @@ priv fn rrl_wireless_glow_uv(cache: RsRenderCache, atlas: RsAtlasUvs, dye: u8) -
     rrl_lookup_or_empty(atlas, cache.wireless_paths[norm])
 }
 
-priv fn rrl_controller_led_uv(cache: RsRenderCache, atlas: RsAtlasUvs, et: RsControllerEnergyType, dye: u8) -> mesh.SpriteUv {
-    match et {
-        .Off => rrl_lookup_or_empty(atlas, "assets/refinedstorage/textures/block/controller/cutouts/off.png"),
-        .NearlyOff => rrl_lookup_or_empty(atlas, "assets/refinedstorage/textures/block/controller/cutouts/nearly_off.png"),
-        .NearlyOn => rrl_lookup_or_empty(atlas, "assets/refinedstorage/textures/block/controller/cutouts/nearly_on.png"),
-        .On => {
-            let norm: u64 = (if dye < RS_COLOR_COUNT { dye } else { RS_COLOR_DEFAULT_NETWORK }).to_u64()
-            if norm >= cache.ctrl_on_paths.len() {
-                rrl_empty_uv()
-            } else {
-                rrl_lookup_or_empty(atlas, cache.ctrl_on_paths[norm])
-            }
-        },
-    }
-}
 
 priv fn rrl_compute_node_key(
     cache: RsRenderCache,
@@ -1664,24 +1633,17 @@ priv fn rrl_compute_node_key(
         }
     }
 
-    // Controller / CreativeController
-    let norm_dye: u8 = if raw_col < RS_COLOR_COUNT { raw_col } else { RS_COLOR_DEFAULT_NETWORK }
-    let (et, stage, creative): (RsControllerEnergyType, u8, bool) = rrl_resolve_controller_state(pool, idx, kind, active)
-    let led_state: u32 = RsControllerEnergyType.to_u8(et).to_u32()
-        | (stage.to_u32() << 2u32)
-        | (if creative { 1u32 << 8u32 } else { 0u32 })
-    let led_uv: mesh.SpriteUv = rrl_controller_led_uv(cache, atlas, et, norm_dye)
-    rrl_hash_uv(mut uh, led_uv)
+    // Full-cube blocks render via real vanilla block models (never via GpuV2 cubes).
     RsRenderNodeKey {
         id: node_id
         connect_mask: 0u8
         active: active
         cover_mask: 0u16
-        led_state: led_state
+        led_state: 0u32
         kind_u8: kind_u8
-        dye: norm_dye
+        dye: 0u8
         facing: facing
-        uv_hash: std.hash.Xxh64.finish(uh)
+        uv_hash: 0u64
     }
 }
 
@@ -1861,24 +1823,8 @@ priv fn rrl_build_node_mesh(
         }
     }
 
-    // Controller / CreativeController
-    let (et, _, _): (RsControllerEnergyType, u8, bool) = rrl_resolve_controller_state(pool, idx, kind, key.active)
-    let led_uv: mesh.SpriteUv = rrl_controller_led_uv(cache, atlas, et, key.dye)
-    let q: u32 = rs_emit_controller_led_v32(et, led_uv, mut b)
-    if q == 0u32 {
-        return rrl_empty_built()
-    }
-    let state_tag: u32 = RsControllerEnergyType.to_u8(et).to_u32()
-    let ah: u64 = rs_render_hash_v32(RRL_DOMAIN_CONTROLLER, key.dye, state_tag, b.verts.view_of(), b.indices.view_of())
-    RrlBuiltMeta {
-        quad_count: q
-        asset_hash: ah
-        emissive: rs_controller_led_emissive(et)
-        rgba_le: RS_RENDER_TINT_WHITE_LE
-        meta_tag: RS_RENDER_TAG_CONTROLLER
-            | (RsControllerEnergyType.to_u8(et).to_u16() << 4u16)
-            | (key.dye.to_u16() & 15u16)
-    }
+    // Full-cube blocks (including Controller and CreativeController) render via vanilla block models.
+    rrl_empty_built()
 }
 
 priv fn rrl_resolve_mesh_id(
@@ -2210,14 +2156,19 @@ pub fn rs_submit_world_render(
                         }
 
                         if mesh_id != 0u32 {
+                            let (ox, oy, oz): (f32, f32, f32) = if kind == RsNodeKind.StorageMonitor {
+                                rrl_face_outset(key.facing, RRL_OVERLAY_OUTSET_BLOCKS)
+                            } else {
+                                (0.0f32, 0.0f32, 0.0f32)
+                            }
                             let inst: marrow.MeshInstance = marrow.MeshInstance {
-                                rel_pos_sx: [rx, ry, rz, 1.0f32]
+                                rel_pos_sx: [rx + ox, ry + oy, rz + oz, 1.0f32]
                                 quat: [0.0f32, 0.0f32, 0.0f32, 1.0f32]
                                 scale_yz: [1.0f32, 1.0f32]
                                 uv_rect: [0u16, 0u16, 65535u16, 65535u16]
                                 rgba_le: rgba_le
                                 light_mat: [RRL_LIGHT_FULL, RRL_LIGHT_FULL, emissive, RRL_AO_FULL]
-                                meta: [0u16, 0u16, 0u16, meta_tag]
+                                meta: [0u16, 0u16, RRL_MESH_FLAG_CUTOUT, meta_tag]
                             }
                             rrl_push_instance(mut cache, mesh_id, inst)
                             stats.submitted_instances += 1u32
