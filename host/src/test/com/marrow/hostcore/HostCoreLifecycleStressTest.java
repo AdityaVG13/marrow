@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -53,6 +54,7 @@ import java.util.zip.CRC32;
  */
 public final class HostCoreLifecycleStressTest {
     private static final long DEFAULT_SEED = 0x5EEDC0DE4A7719F1L;
+    /** Longest time a phase may go without one completed step, and longest wait for its threads to start. */
     private static final long PHASE_TIMEOUT_MS = 15_000L;
 
     private static final int WORKER_THREADS = 8;
@@ -336,7 +338,7 @@ public final class HostCoreLifecycleStressTest {
     // -------------------------------------------------------------------------
 
     private static void phase2EnsureServerInitializedRace(NativeBackend realBackend, Path tmpRoot) throws Exception {
-        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PHASE_TIMEOUT_MS);
+
         long mask = HostAbi.HOOK_SERVER_TICK | HostAbi.HOOK_WORLD_LOAD | HostAbi.HOOK_BLOCK_INTERACT;
 
         // Unbound backend race: all 8 threads observe false and initCalls stays 0.
@@ -346,7 +348,7 @@ public final class HostCoreLifecycleStressTest {
             unbound, tmpRoot.resolve("p2-unbound"), HostAbi.MC_1_21_1, true, false, true,
             1024L, 1024L, 1024L, new HostDiagRing(64, 0L)
         );
-        int unboundTrue = runEightThreadEnsureInit(rtUnbound, "p2-unbound", deadlineNs);
+        int unboundTrue = runEightThreadEnsureInit(rtUnbound, "p2-unbound");
         checkEq(0, unboundTrue, "unbound ensureServerInitialized returns 0 trues");
         checkEq(0, unbound.initCalls.get(), "unbound backend.init never called");
         rtUnbound.shutdown();
@@ -361,7 +363,7 @@ public final class HostCoreLifecycleStressTest {
                 mock, tmpRoot.resolve("p2-r" + round), HostAbi.MC_26_1_2, true, false, true,
                 1024L, 1024L, 1024L, new HostDiagRing(64, 0L)
             );
-            int trueCount = runEightThreadEnsureInit(rt, "p2-r" + round, deadlineNs);
+            int trueCount = runEightThreadEnsureInit(rt, "p2-r" + round);
             checkEq(WORKER_THREADS, trueCount, "round " + round + " all 8 threads saw true");
             checkEq(1, mock.initCalls.get(), "round " + round + " backend.init called exactly once");
             checkEq(0L, mock.lastGlLoader, "round " + round + " glLoaderAddr is 0");
@@ -370,13 +372,13 @@ public final class HostCoreLifecycleStressTest {
             checkEq(mask, rt.activeHooksMask(), "round " + round + " activeHooksMask synced");
 
             // Second wave after init stays idempotent.
-            int repeatTrue = runEightThreadEnsureInit(rt, "p2-rep-" + round, deadlineNs);
+            int repeatTrue = runEightThreadEnsureInit(rt, "p2-rep-" + round);
             checkEq(WORKER_THREADS, repeatTrue, "round " + round + " repeat wave all true");
             checkEq(1, mock.initCalls.get(), "round " + round + " repeat wave init still 1");
 
             // Concurrent idempotent shutdown (first 4 rounds) then post-shutdown race.
             if (round < 4) {
-                runEightThreadShutdown(rt, "p2-sd-" + round, deadlineNs);
+                runEightThreadShutdown(rt, "p2-sd-" + round);
             } else {
                 rt.shutdown();
                 rt.shutdown();
@@ -384,14 +386,14 @@ public final class HostCoreLifecycleStressTest {
             check(rt.isShutdown(), "round " + round + " shutdown flag set");
             checkEq(1, mock.shutdownCalls.get(), "round " + round + " backend.shutdown called once");
 
-            int afterShutdownTrue = runEightThreadEnsureInit(rt, "p2-post-" + round, deadlineNs);
+            int afterShutdownTrue = runEightThreadEnsureInit(rt, "p2-post-" + round);
             checkEq(0, afterShutdownTrue, "round " + round + " post-shutdown returns false");
             checkEq(1, mock.initCalls.get(), "round " + round + " post-shutdown init still 1");
         }
     }
 
     private static int runEightThreadEnsureInit(
-        final HostCoreRuntime rt, final String prefix, final long deadlineNs
+        final HostCoreRuntime rt, final String prefix
     ) throws Exception {
         final CyclicBarrier start = new CyclicBarrier(WORKER_THREADS);
         final CountDownLatch done = new CountDownLatch(WORKER_THREADS);
@@ -418,12 +420,12 @@ public final class HostCoreLifecycleStressTest {
             threads[i].setDaemon(true);
             threads[i].start();
         }
-        awaitLatchOrFail(done, deadlineNs, prefix, threads, failure);
+        awaitLatchOrFail(done, prefix, threads, failure);
         return okCount.get();
     }
 
     private static void runEightThreadShutdown(
-        final HostCoreRuntime rt, final String prefix, final long deadlineNs
+        final HostCoreRuntime rt, final String prefix
     ) throws Exception {
         final CyclicBarrier start = new CyclicBarrier(WORKER_THREADS);
         final CountDownLatch done = new CountDownLatch(WORKER_THREADS);
@@ -447,7 +449,7 @@ public final class HostCoreLifecycleStressTest {
             threads[i].setDaemon(true);
             threads[i].start();
         }
-        awaitLatchOrFail(done, deadlineNs, prefix, threads, failure);
+        awaitLatchOrFail(done, prefix, threads, failure);
     }
 
     // -------------------------------------------------------------------------
@@ -457,7 +459,7 @@ public final class HostCoreLifecycleStressTest {
     private static void phase3DimensionIsolation50k(
         NativeBackend realBackend, Path tmpRoot, final long seed
     ) throws Exception {
-        final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PHASE_TIMEOUT_MS);
+
         final DelegatingMockBackend mock = new DelegatingMockBackend(realBackend);
         mock.hooksMask = HostAbi.HOOK_CLIENT_TICK
             | HostAbi.HOOK_FRAME_BEGIN
@@ -559,7 +561,7 @@ public final class HostCoreLifecycleStressTest {
                     final long needed = HostAbi.EVENT_RECORD_BYTES + DualSpscRing.RECORD_PREFIX_BYTES;
                     for (int i = 0; i < DIM_EVENTS; i++) {
                         while (rt.rings().serverEvent.freeBytes() < needed) {
-                            ensureNotAborted(deadlineNs, failure, "p3-server wait serverEvent");
+                            ensureNotAborted(failure, "p3-server wait serverEvent");
                             Thread.yield();
                         }
                         int kind = blockEventKindFor(i);
@@ -579,6 +581,7 @@ public final class HostCoreLifecycleStressTest {
                             false, false, kind, 1L + (i & 255), dim,
                             pos, face, defId, meta, hand, sneaking, null
                         );
+                        step("p3 events sent");
                         // Interleave rejected client-side and duplicate events every 16th step.
                         if ((i & 15) == 0) {
                             rt.onBlockEvent(
@@ -608,7 +611,7 @@ public final class HostCoreLifecycleStressTest {
                     Xorshift64 rng = new Xorshift64(seed ^ 0xB2L);
                     int iter = 0;
                     while (!serverDone.get() || clientDispatches.get() < 4_000) {
-                        ensureNotAborted(deadlineNs, failure, "p3-client loop");
+                        ensureNotAborted(failure, "p3-client loop");
                         int cDim = CLIENT_DIM_BASE + rng.nextInt(CLIENT_DIM_SPAN);
                         expectedClientDim.set(cDim);
                         rt.setClientDimension(cDim);
@@ -649,7 +652,7 @@ public final class HostCoreLifecycleStressTest {
                             if (serverDone.get() && rt.rings().serverEvent.isEmpty()) {
                                 break;
                             }
-                            ensureNotAborted(deadlineNs, failure, "p3-consumer drain");
+                            ensureNotAborted(failure, "p3-consumer drain");
                             Thread.yield();
                             continue;
                         }
@@ -670,6 +673,7 @@ public final class HostCoreLifecycleStressTest {
                         checkEq(expPos, pos, "p3 serverEvent pos seq=" + seq);
                         checkEq(expPayload, payload, "p3 serverEvent payload seq=" + seq);
                         seq++;
+                        step("p3 events received");
                     }
                     poppedEvents.set(seq);
                 } catch (Throwable t) {
@@ -685,7 +689,7 @@ public final class HostCoreLifecycleStressTest {
             threads[i].setDaemon(true);
             threads[i].start();
         }
-        awaitLatchOrFail(done, deadlineNs, "p3-dim50k", threads, failure);
+        awaitLatchOrFail(done, "p3-dim50k", threads, failure);
 
         checkEq(DIM_EVENTS, serverDispatches.get(), "p3 all 50,000 server block events dispatched");
         check(clientDispatches.get() >= 4_000, "p3 client dispatches ran concurrently");
@@ -713,7 +717,7 @@ public final class HostCoreLifecycleStressTest {
     // -------------------------------------------------------------------------
 
     private static void phase4VesselDfuAndReload(final long seed) throws Exception {
-        final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PHASE_TIMEOUT_MS);
+
         VesselRuntime.endReload();
         VesselRuntime.resetDedupCounters();
         VesselRuntime.resetLazyDataFixerForTest();
@@ -741,7 +745,7 @@ public final class HostCoreLifecycleStressTest {
                         while (!stop.get()) {
                             int r = activeRound.get();
                             if (r == lastSeen) {
-                                ensureNotAborted(deadlineNs, failure, "p4a consumer spin");
+                                ensureNotAborted(failure, "p4a consumer spin");
                                 Thread.yield();
                                 continue;
                             }
@@ -793,7 +797,7 @@ public final class HostCoreLifecycleStressTest {
                 check(fut != null && fut.isDone() && !fut.isCompletedExceptionally(), "p4a future completed r=" + r);
 
                 while (roundDone.get() < consumers) {
-                    ensureNotAborted(deadlineNs, failure, "p4a wait consumers r=" + r);
+                    ensureNotAborted(failure, "p4a wait consumers r=" + r);
                     Thread.yield();
                 }
 
@@ -809,12 +813,13 @@ public final class HostCoreLifecycleStressTest {
                 checkEq(1, grabs, "p4a LOW #21 DFU set lost or duplicated at round=" + r);
                 checkEq(expected, roundGrabbed.get(r), "p4a DFU set contents round=" + r);
                 check(VesselRuntime.pendingOptimizeTypes().isEmpty(), "p4a pending empty after round=" + r);
+                step("p4a rounds");
             }
         } finally {
             stop.set(true);
             activeRound.set(-2);
         }
-        awaitLatchOrFail(consumersDone, deadlineNs, "p4a-dfu-consumers", consumerThreads, failure);
+        awaitLatchOrFail(consumersDone, "p4a-dfu-consumers", consumerThreads, failure);
         checkEq((long) DFU_RACE_ROUNDS, VesselRuntime.deferredOptimizeCount(), "p4a deferredOptimizeCount exact");
 
         // Sub-phase 4b: Concurrent multi-producer deferDataFixerOptimize + consumer (valid unmodifiable snapshots).
@@ -872,8 +877,9 @@ public final class HostCoreLifecycleStressTest {
                                 }
                             }
                             validSnapshots.incrementAndGet();
+                            step("p4b sets received");
                         } else {
-                            ensureNotAborted(deadlineNs, fail4b, "p4b consumer");
+                            ensureNotAborted(fail4b, "p4b consumer");
                             Thread.yield();
                         }
                     }
@@ -888,7 +894,7 @@ public final class HostCoreLifecycleStressTest {
             t4b[i].setDaemon(true);
             t4b[i].start();
         }
-        awaitLatchOrFail(d4, deadlineNs, "p4b-dfu", t4b, fail4b);
+        awaitLatchOrFail(d4, "p4b-dfu", t4b, fail4b);
         checkEq((long) prodThreads * perProd, VesselRuntime.deferredOptimizeCount(), "p4b total deferred count");
         check(validSnapshots.get() > 0, "p4b observed valid snapshots");
 
@@ -925,7 +931,7 @@ public final class HostCoreLifecycleStressTest {
     // -------------------------------------------------------------------------
 
     private static void phase5PlayerInvAndMetaIntern(final long seed) throws Exception {
-        final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PHASE_TIMEOUT_MS);
+
         final int patchCount = 512;
         final int bloodCount = 256;
         final byte[][] jvmPatches = new byte[patchCount][];
@@ -977,6 +983,7 @@ public final class HostCoreLifecycleStressTest {
                             }
                             byte[] raw = bridge.lookupBytes(id);
                             check(Arrays.equals(jvmPatches[idx], raw), "p5 lookupBytes matches idx=" + idx);
+                            step("p5 patches interned");
                         }
                         // Exercise concurrent insertWithId on disjoint Blood-side IDs.
                         for (int i = 0; i < bloodCount; i++) {
@@ -1002,7 +1009,7 @@ public final class HostCoreLifecycleStressTest {
             threads[t].setDaemon(true);
             threads[t].start();
         }
-        awaitLatchOrFail(done, deadlineNs, "p5-meta-intern", threads, failure);
+        awaitLatchOrFail(done, "p5-meta-intern", threads, failure);
 
         // Verify exact refcounts and uniqueness of all assigned JVM meta_ids.
         Set<Integer> distinctJvmIds = new HashSet<Integer>(patchCount * 2);
@@ -1117,6 +1124,7 @@ public final class HostCoreLifecycleStressTest {
                             if (id != ComponentInternBridge.META_ID_INVALID) {
                                 small.release(id);
                             }
+                            step("p5 patches released");
                             if ((i & 15) == 0) {
                                 small.evictUnreferenced();
                             }
@@ -1131,7 +1139,7 @@ public final class HostCoreLifecycleStressTest {
             ethreads[t].setDaemon(true);
             ethreads[t].start();
         }
-        awaitLatchOrFail(ed, deadlineNs, "p5-evict", ethreads, efail);
+        awaitLatchOrFail(ed, "p5-evict", ethreads, efail);
         small.evictUnreferenced();
         check(small.size() <= 32, "p5 bounded size <= 32");
         check(small.liveBytes() <= 4_096L, "p5 bounded liveBytes <= 4096");
@@ -1145,7 +1153,7 @@ public final class HostCoreLifecycleStressTest {
     private static void phase6EightThreadLifecycle(
         NativeBackend realBackend, Path tmpRoot, final long seed
     ) throws Exception {
-        final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PHASE_TIMEOUT_MS);
+
         VesselRuntime.endReload();
         VesselRuntime.resetDedupCounters();
         VesselRuntime.resetLazyDataFixerForTest();
@@ -1353,11 +1361,12 @@ public final class HostCoreLifecycleStressTest {
                         int mods = i & 0x3F;
                         int sum = mix32(CLIENT_EV_MAGIC, i, mods);
                         while (rt.rings().clientEvent.freeBytes() < HostAbi.EVENT_RECORD_BYTES + DualSpscRing.RECORD_PREFIX_BYTES) {
-                            ensureNotAborted(deadlineNs, failure, "t1 wait clientEvent");
+                            ensureNotAborted(failure, "t1 wait clientEvent");
                             rt.drainClientCommands();
                             Thread.yield();
                         }
                         check(rt.pushClientEvent(HostAbi.EV_KEY, mods, i, CLIENT_EV_MAGIC, sum), "t1 pushClientEvent");
+                        step("t1 client events sent");
                         rt.onClientTick();
                         if ((i & 3) == 0) {
                             rt.onFrameBegin();
@@ -1366,7 +1375,7 @@ public final class HostCoreLifecycleStressTest {
                     }
                     clientTickDone.set(true);
                     while (!clientCmdProducerDone.get() || !rt.rings().clientCmd.isEmpty()) {
-                        ensureNotAborted(deadlineNs, failure, "t1 drain clientCmd tail");
+                        ensureNotAborted(failure, "t1 drain clientCmd tail");
                         int n = rt.drainClientCommands();
                         if (n == 0) {
                             Thread.yield();
@@ -1398,7 +1407,7 @@ public final class HostCoreLifecycleStressTest {
                         || evSeq < P6_CLIENT_TICKS
                         || chunkSeq < P6_CHUNK_SECTIONS
                         || frames < P6_MIN_RENDER_FRAMES) {
-                        ensureNotAborted(deadlineNs, failure, "t2 render loop");
+                        ensureNotAborted(failure, "t2 render loop");
                         rt.onHud2d((frames & 15) * 0.0625f);
                         rt.onFrameEnd(null);
                         if ((frames & 63) == 0) {
@@ -1421,6 +1430,7 @@ public final class HostCoreLifecycleStressTest {
                             checkEq(CLIENT_EV_MAGIC, magic, "t2 clientEvent magic");
                             checkEq(mix32(magic, seq, mods), sum, "t2 clientEvent checksum");
                             evSeq++;
+                            step("t2 client events received");
                         }
                         for (int k = 0; k < 8 && chunkSeq < P6_CHUNK_SECTIONS; k++) {
                             if (!rt.readChunkSection(rec)) {
@@ -1428,6 +1438,7 @@ public final class HostCoreLifecycleStressTest {
                             }
                             verifyChunkSection(rec, chunkSeq);
                             chunkSeq++;
+                            step("t2 chunk sections read");
                         }
                         // Concurrent VesselRuntime dedup against reloader.
                         int tpl = frames & 63;
@@ -1436,7 +1447,10 @@ public final class HostCoreLifecycleStressTest {
                         TestShape sIn = new TestShape(tpl, tpl * 13);
                         Object sOut = VesselRuntime.dedupShape(sIn);
                         check(sOut instanceof TestShape && sIn.equals(sOut), "t2 dedupShape contents");
-                        frames++;
+                        // Later frames only wait for other threads, so they are not progress.
+                        if (frames++ < P6_MIN_RENDER_FRAMES) {
+                            step("t2 frames");
+                        }
                         if (clientTickDone.get() && chunkWorkerDone.get() && frames >= P6_MIN_RENDER_FRAMES) {
                             Thread.yield();
                         }
@@ -1469,7 +1483,7 @@ public final class HostCoreLifecycleStressTest {
                         || !rt.rings().serverCmd.isEmpty()
                         || !VesselRuntime.pendingOptimizeTypes().isEmpty()
                         || ticks < P6_MIN_SERVER_TICKS) {
-                        ensureNotAborted(deadlineNs, failure, "t3 server-tick loop");
+                        ensureNotAborted(failure, "t3 server-tick loop");
 
                         // Drain serverEvent without holding serverDomainLock.
                         for (int k = 0; k < 64 && evSeq < P6_BLOCK_EVENTS; k++) {
@@ -1489,6 +1503,7 @@ public final class HostCoreLifecycleStressTest {
                             checkEq(uniqueBlockPos(evSeq), pos, "t3 pos seq=" + evSeq);
                             checkEq(WorldEventGate.packStatePayload(1 + (evSeq & 0x3FF), (evSeq >>> 4) & 0xFF), payload, "t3 payload");
                             evSeq++;
+                            step("t3 server events received");
                         }
 
                         // Consume any deferred DFU set posted by T7.
@@ -1533,7 +1548,9 @@ public final class HostCoreLifecycleStressTest {
                                 checkEq(PlayerInvSync.PLAYER_INV_SNAPSHOT_BYTES, enc, "t3 inv snap bytes");
                             }
                         }
-                        ticks++;
+                        if (ticks++ < P6_MIN_SERVER_TICKS) {
+                            step("t3 server ticks");
+                        }
                         if ((ticks & 15) == 0) {
                             Thread.yield();
                         }
@@ -1560,7 +1577,7 @@ public final class HostCoreLifecycleStressTest {
                     for (int seq = 0; seq < P6_CHUNK_SECTIONS; seq++) {
                         prepareChunkSection(scratch, seq);
                         while (!writePreparedChunkSection(chunkRing, scratch, seq)) {
-                            ensureNotAborted(deadlineNs, failure, "t4 writeChunkSection seq=" + seq);
+                            ensureNotAborted(failure, "t4 writeChunkSection seq=" + seq);
                             Thread.yield();
                         }
                         // Push 3 structured diag records per section.
@@ -1572,10 +1589,11 @@ public final class HostCoreLifecycleStressTest {
                                 sev, diagSent & 15, "CHUNK_OK_" + (diagSent & 31), "m=" + diagSent
                             );
                             while (!rt.rings().diag.tryPush(rawDiag)) {
-                                ensureNotAborted(deadlineNs, failure, "t4 push diag " + diagSent);
+                                ensureNotAborted(failure, "t4 push diag " + diagSent);
                                 Thread.yield();
                             }
                             diagSent++;
+                            step("t4 diagnostics sent");
                         }
                         if ((seq & 3) == 0) {
                             internAndVerifyJvm(rt.componentBridge(), jvmPatches, jvmMetaIds, rng.nextInt(P6_JVM_META_COUNT));
@@ -1589,10 +1607,11 @@ public final class HostCoreLifecycleStressTest {
                             HostDiagRing.Severity.INFO, diagSent & 15, "CHUNK_TAIL", "m=" + diagSent
                         );
                         while (!rt.rings().diag.tryPush(rawDiag)) {
-                            ensureNotAborted(deadlineNs, failure, "t4 push diag tail " + diagSent);
+                            ensureNotAborted(failure, "t4 push diag tail " + diagSent);
                             Thread.yield();
                         }
                         diagSent++;
+                        step("t4 diagnostics sent");
                     }
                 } catch (Throwable t) {
                     recordFailure(failure, t);
@@ -1640,10 +1659,11 @@ public final class HostCoreLifecycleStressTest {
                             ringSounds++;
                         }
                         while (!rt.rings().clientCmd.tryPush(rec)) {
-                            ensureNotAborted(deadlineNs, failure, "t5 push clientCmd " + i);
+                            ensureNotAborted(failure, "t5 push clientCmd " + i);
                             rt.soundQueue().drain(soundDispatcher, 16);
                             Thread.yield();
                         }
+                        step("t5 client commands sent");
                         if (directDone < P6_DIRECT_SOUNDS && (i & 1) == 0) {
                             long voiceId = 9_000_000L + directDone;
                             long hash = SOUND_HASH_SALT ^ (voiceId * 0x9E3779B97F4A7C15L);
@@ -1688,7 +1708,7 @@ public final class HostCoreLifecycleStressTest {
                         byte[] payload = HostCoreRuntime.encodeComponentInternPayload(bloodId, 0, bloodPatches[i]);
                         byte[] rec = HostCoreRuntime.encodeCommandRecord(HostAbi.CMD_COMPONENT_INTERN, 0, payload, 0, payload.length);
                         while (!rt.rings().serverCmd.tryPush(rec)) {
-                            ensureNotAborted(deadlineNs, failure, "t6 push blood intern " + i);
+                            ensureNotAborted(failure, "t6 push blood intern " + i);
                             Thread.yield();
                         }
                     }
@@ -1700,7 +1720,7 @@ public final class HostCoreLifecycleStressTest {
 
                     for (int i = 0; i < P6_BLOCK_EVENTS; i++) {
                         while (rt.rings().serverEvent.freeBytes() < evNeed) {
-                            ensureNotAborted(deadlineNs, failure, "t6 wait serverEvent " + i);
+                            ensureNotAborted(failure, "t6 wait serverEvent " + i);
                             Thread.yield();
                         }
                         int kind = blockEventKindFor(i);
@@ -1755,11 +1775,12 @@ public final class HostCoreLifecycleStressTest {
                                 invSent++;
                             }
                             while (!rt.rings().serverCmd.tryPush(rec)) {
-                                ensureNotAborted(deadlineNs, failure, "t6 push serverCmd " + srvCmdSent);
+                                ensureNotAborted(failure, "t6 push serverCmd " + srvCmdSent);
                                 Thread.yield();
                             }
                             srvCmdSent++;
                         }
+                        step("t6 block events sent");
                         if ((i & 63) == 0) {
                             internAndVerifyJvm(rt.componentBridge(), jvmPatches, jvmMetaIds, rng.nextInt(P6_JVM_META_COUNT));
                         }
@@ -1800,10 +1821,11 @@ public final class HostCoreLifecycleStressTest {
                         );
                         check(fut != null && fut.isDone(), "t7 defer DFU completed future");
                         while (dfuConsumedCount.get() < cycle + 1) {
-                            ensureNotAborted(deadlineNs, failure, "t7 wait DFU consumed cycle=" + cycle);
+                            ensureNotAborted(failure, "t7 wait DFU consumed cycle=" + cycle);
                             Thread.yield();
                         }
                         rt.endResourceReload();
+                        step("t7 reload cycles");
                         internAndVerifyJvm(rt.componentBridge(), jvmPatches, jvmMetaIds, rng.nextInt(P6_JVM_META_COUNT));
                     }
                 } catch (Throwable t) {
@@ -1833,7 +1855,7 @@ public final class HostCoreLifecycleStressTest {
                         && blockProducerDone.get()
                         && reloaderDone.get()
                         && rt.rings().diag.isEmpty())) {
-                        ensureNotAborted(deadlineNs, failure, "t8 diag reader loop");
+                        ensureNotAborted(failure, "t8 diag reader loop");
                         rt.drainNativeDiag();
                         List<HostDiagRing.Entry> delta = diag.snapshotSince(sinceSeq);
                         long prevSeq = sinceSeq - 1L;
@@ -1876,7 +1898,7 @@ public final class HostCoreLifecycleStressTest {
             all[i].setDaemon(true);
             all[i].start();
         }
-        awaitLatchOrFail(done, deadlineNs, "p6-8thread", all, failure);
+        awaitLatchOrFail(done, "p6-8thread", all, failure);
 
         // Final reload close and drain.
         rt.endResourceReload();
@@ -1982,7 +2004,7 @@ public final class HostCoreLifecycleStressTest {
         // Open a reload window right before shutdown to verify shutdown closes it cleanly.
         rt.beginResourceReload();
         check(VesselRuntime.isReloadActive(), "p6 reload active before shutdown");
-        runEightThreadShutdown(rt, "p6-shutdown", deadlineNs);
+        runEightThreadShutdown(rt, "p6-shutdown");
         rt.shutdown();
         check(rt.isShutdown(), "p6 isShutdown true");
         check(!rt.isInitialized(), "p6 isInitialized false");
@@ -2006,7 +2028,7 @@ public final class HostCoreLifecycleStressTest {
     // -------------------------------------------------------------------------
 
     private static void phase7FiveRingWrapAndDiagEvict(NativeBackend realBackend, final long seed) throws Exception {
-        final long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PHASE_TIMEOUT_MS);
+
         DualSpscRing.DualDomainRings rings = DualSpscRing.DualDomainRings.allocate(realBackend, 256L, 256L, 128L);
         final DualSpscRing[] arr = new DualSpscRing[] {
             rings.clientEvent, rings.serverEvent, rings.clientCmd, rings.serverCmd, rings.diag
@@ -2023,6 +2045,7 @@ public final class HostCoreLifecycleStressTest {
 
         for (int r = 0; r < arr.length; r++) {
             final int idx = r;
+            final String poppedStep = "p7 records popped from ring " + idx;
             final DualSpscRing ring = arr[r];
             prodDone[r] = new AtomicBoolean();
             final AtomicBoolean pd = prodDone[r];
@@ -2076,7 +2099,7 @@ public final class HostCoreLifecycleStressTest {
                         while (!pd.get() || !ring.isEmpty()) {
                             int len = ring.tryPop(buf, 0, buf.length);
                             if (len < 0) {
-                                ensureNotAborted(deadlineNs, failure, "p7-cons-" + idx);
+                                ensureNotAborted(failure, "p7-cons-" + idx);
                                 Thread.yield();
                                 continue;
                             }
@@ -2096,6 +2119,7 @@ public final class HostCoreLifecycleStressTest {
                                 }
                             }
                             gotCount++;
+                            step(poppedStep);
                         }
                         popped.set(idx, gotCount);
                     } catch (Throwable t) {
@@ -2110,7 +2134,7 @@ public final class HostCoreLifecycleStressTest {
             threads[i].setDaemon(true);
             threads[i].start();
         }
-        awaitLatchOrFail(done, deadlineNs, "p7-5rings", threads, failure);
+        awaitLatchOrFail(done, "p7-5rings", threads, failure);
 
         for (int r = 0; r < arr.length; r++) {
             checkEq(recordsPerRing, pushed.get(r) + dropped.get(r), "p7 total ring=" + r);
@@ -2134,6 +2158,7 @@ public final class HostCoreLifecycleStressTest {
                         db.await(PHASE_TIMEOUT_MS, TimeUnit.MILLISECONDS);
                         for (int i = 0; i < 500; i++) {
                             tinyDiag.info("T" + tid, tid, "msg-" + i);
+                            step("p7 diagnostics recorded");
                             if ((i & 7) == 0) {
                                 List<HostDiagRing.Entry> snap = tinyDiag.snapshot();
                                 check(snap.size() <= 32, "p7 tinyDiag size <= 32");
@@ -2155,7 +2180,7 @@ public final class HostCoreLifecycleStressTest {
             dt[t].setDaemon(true);
             dt[t].start();
         }
-        awaitLatchOrFail(dd, deadlineNs, "p7-diag", dt, dfail);
+        awaitLatchOrFail(dd, "p7-diag", dt, dfail);
         checkEq(2_000L, tinyDiag.totalRecorded(), "p7 tinyDiag totalRecorded");
         checkEq(32, tinyDiag.size(), "p7 tinyDiag retained size");
         checkEq(2_000L - 32L, tinyDiag.totalDropped(), "p7 tinyDiag evicted count");
@@ -2511,22 +2536,64 @@ public final class HostCoreLifecycleStressTest {
         void run() throws Exception;
     }
 
+    /** Units of work finished in the running phase, by name, each with the time of the last one. */
+    private static final ConcurrentHashMap<String, Step> STEPS = new ConcurrentHashMap<String, Step>();
+    private static volatile long lastStepNs = System.nanoTime();
+    private static volatile String phaseName = "";
+
+    private static final class Step {
+        final AtomicLong count = new AtomicLong();
+        volatile long lastNs;
+    }
+
+    /** Records progress. Loops that only wait for another thread must not call this. */
+    private static void step(String unit) {
+        Step step = STEPS.get(unit);
+        if (step == null) {
+            STEPS.putIfAbsent(unit, new Step());
+            step = STEPS.get(unit);
+        }
+        step.count.incrementAndGet();
+        step.lastNs = System.nanoTime();
+        lastStepNs = step.lastNs;
+    }
+
+    private static boolean hasStalledFor(long limitMs) {
+        return System.nanoTime() - lastStepNs > TimeUnit.MILLISECONDS.toNanos(limitMs);
+    }
+
+    private static String stallReport(String where) {
+        StringBuilder report = new StringBuilder(256);
+        report.append("Phase ").append(phaseName).append(" made no progress for ").append(PHASE_TIMEOUT_MS)
+            .append(" ms at ").append(where).append("; steps done:");
+        long now = System.nanoTime();
+        for (Map.Entry<String, Step> e : new TreeMap<String, Step>(STEPS).entrySet()) {
+            report.append("\n  ").append(e.getKey()).append(": ").append(e.getValue().count.get()).append(", last ")
+                .append(TimeUnit.NANOSECONDS.toMillis(now - e.getValue().lastNs)).append(" ms ago");
+        }
+        return report.toString();
+    }
+
     private static void runPhase(final String name, PhaseAction action) throws Exception {
         final CountDownLatch phaseDone = new CountDownLatch(1);
         final long hardTimeoutMs = PHASE_TIMEOUT_MS + 2_000L;
+        STEPS.clear();
+        phaseName = name;
+        lastStepNs = System.nanoTime();
         Thread watchdog = new Thread(new Runnable() {
             @Override
             public void run() {
                 try {
-                    if (!phaseDone.await(hardTimeoutMs, TimeUnit.MILLISECONDS)) {
-                        Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
-                        Thread[] list = all.keySet().toArray(new Thread[0]);
-                        System.err.println(
-                            "HARD WATCHDOG TIMEOUT in phase " + name + " after " + hardTimeoutMs + " ms\n"
-                                + formatThreadDump(name, list)
-                        );
-                        System.err.flush();
-                        Runtime.getRuntime().halt(2);
+                    while (!phaseDone.await(100L, TimeUnit.MILLISECONDS)) {
+                        if (hasStalledFor(hardTimeoutMs)) {
+                            Map<Thread, StackTraceElement[]> all = Thread.getAllStackTraces();
+                            Thread[] list = all.keySet().toArray(new Thread[0]);
+                            System.err.println(
+                                "HARD WATCHDOG: " + stallReport("the phase's own thread") + "\n" + formatThreadDump(name, list)
+                            );
+                            System.err.flush();
+                            Runtime.getRuntime().halt(2);
+                        }
                     }
                 } catch (InterruptedException ie) {
                     Thread.currentThread().interrupt();
@@ -2575,15 +2642,13 @@ public final class HostCoreLifecycleStressTest {
         }
     }
 
-    private static void ensureNotAborted(
-        long deadlineNs, AtomicReference<Throwable> failure, String where
-    ) {
+    private static void ensureNotAborted(AtomicReference<Throwable> failure, String where) {
         Throwable prev = failure.get();
         if (prev != null) {
             throw new AbortSignal("Peer thread failed during " + where, prev);
         }
-        if (System.nanoTime() > deadlineNs) {
-            throw new AssertionError("Watchdog timeout in " + where);
+        if (hasStalledFor(PHASE_TIMEOUT_MS)) {
+            throw new AssertionError(stallReport(where));
         }
     }
 
@@ -2597,13 +2662,16 @@ public final class HostCoreLifecycleStressTest {
 
     private static void awaitLatchOrFail(
         CountDownLatch latch,
-        long deadlineNs,
+
         String label,
         Thread[] threads,
         AtomicReference<Throwable> failure
     ) throws InterruptedException {
-        long remNs = Math.max(1L, deadlineNs - System.nanoTime());
-        boolean finished = latch.await(remNs, TimeUnit.NANOSECONDS);
+        boolean finished = latch.await(100L, TimeUnit.MILLISECONDS);
+        // Spinning threads report a stall themselves with a better location, so give them a moment to do it first.
+        while (!finished && !hasStalledFor(PHASE_TIMEOUT_MS + 1_000L)) {
+            finished = latch.await(100L, TimeUnit.MILLISECONDS);
+        }
         if (!finished) {
             String dump = formatThreadDump(label, threads);
             for (int i = 0; i < threads.length; i++) {
@@ -2612,8 +2680,9 @@ public final class HostCoreLifecycleStressTest {
                 }
             }
             Throwable f = failure.get();
-            throw new AssertionError("Watchdog deadlock/timeout in " + label + "\n" + dump, f);
+            throw new AssertionError(stallReport(label) + "\n" + dump, f);
         }
+        step("thread groups finished");
         Throwable f = failure.get();
         if (f != null) {
             throw new AssertionError("Phase " + label + " failed: " + f, f);
