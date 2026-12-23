@@ -9574,8 +9574,8 @@ public final class MinecraftAdapter21Test {
         public V29GrAmbig21 j = new V29GrAmbig21();
     }
 
-    private static List<RawEntry> buildLightmapBaseEntries(Class<?> mcCls) {
-        List<RawEntry> e = new ArrayList<RawEntry>();
+    private static List<MvEntry> buildLightmapBaseEntries(Class<?> mcCls) {
+        List<MvEntry> e = new ArrayList<MvEntry>();
         e.add(rawClass(Mc21PatchPlan.MOJANG_MINECRAFT, iname(mcCls)));
         e.add(rawClass(Mc21PatchPlan.MOJANG_LEVEL, iname(V29Level21.class)));
         e.add(rawClass(Mc21PatchPlan.MOJANG_CLIENT_LEVEL, iname(V29Level21.class)));
@@ -9615,7 +9615,7 @@ public final class MinecraftAdapter21Test {
         Path tmp = Files.createTempDirectory("marrow-ad21-lm-latch-");
         try {
             // 1. Unique boolean fallback on LightTexture prevents caching when updateLightTexture == false.
-            List<RawEntry> e = buildLightmapBaseEntries(V29Mc21.class);
+            List<MvEntry> e = buildLightmapBaseEntries(V29Mc21.class);
             e.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(V29Gr21.class)));
             e.add(rawClass(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, iname(V29Lt21.class)));
             e.add(rawClass("net/minecraft/client/gui/screens/Screen", "java/lang/Object"));
@@ -9628,7 +9628,7 @@ public final class MinecraftAdapter21Test {
                 "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", "m", "()" + ldesc(V29Lt21.class)));
 
             HostCoreRuntime rt = new HostCoreRuntime(new MockBackend(), tmp.resolve("c1"), HostAbi.MC_1_21_1, true, false, false);
-            rt.loadMappings(buildMvmap(HostAbi.MC_1_21_1, e));
+            rt.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, e));
             MinecraftAdapter21 ad = new MinecraftAdapter21(rt);
             try {
                 ad.install();
@@ -9739,9 +9739,9 @@ public final class MinecraftAdapter21Test {
             }
 
             // 2. Missing LightTexture mapping fails open.
-            List<RawEntry> eMiss = buildLightmapBaseEntries(V29Mc21.class);
+            List<MvEntry> eMiss = buildLightmapBaseEntries(V29Mc21.class);
             HostCoreRuntime rtMiss = new HostCoreRuntime(new MockBackend(), tmp.resolve("c2"), HostAbi.MC_1_21_1, true, false, false);
-            rtMiss.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eMiss));
+            rtMiss.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, eMiss));
             MinecraftAdapter21 adMiss = new MinecraftAdapter21(rtMiss);
             try {
                 adMiss.install();
@@ -9756,14 +9756,14 @@ public final class MinecraftAdapter21Test {
             }
 
             // 3. Ambiguous unmapped LightTexture (two boolean fields) fails open; explicit mapping binds cleanly.
-            List<RawEntry> eAmb = buildLightmapBaseEntries(V29McAmbig21.class);
+            List<MvEntry> eAmb = buildLightmapBaseEntries(V29McAmbig21.class);
             eAmb.add(rawClass(Mc21PatchPlan.MOJANG_GAME_RENDERER, iname(V29GrAmbig21.class)));
             eAmb.add(rawClass(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, iname(V29LtAmbig21.class)));
             eAmb.add(rawField(Mc21PatchPlan.MOJANG_MINECRAFT, "gameRenderer", "j", ldesc(V29GrAmbig21.class)));
             eAmb.add(rawMethod(Mc21PatchPlan.MOJANG_GAME_RENDERER, "lightTexture",
                 "()L" + Mc21PatchPlan.MOJANG_LIGHT_TEXTURE + ";", "m", "()" + ldesc(V29LtAmbig21.class)));
             HostCoreRuntime rtAmb = new HostCoreRuntime(new MockBackend(), tmp.resolve("c3"), HostAbi.MC_1_21_1, true, false, false);
-            rtAmb.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eAmb));
+            rtAmb.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, eAmb));
             MinecraftAdapter21 adAmb = new MinecraftAdapter21(rtAmb);
             try {
                 adAmb.install();
@@ -9779,7 +9779,7 @@ public final class MinecraftAdapter21Test {
 
             eAmb.add(rawField(Mc21PatchPlan.MOJANG_LIGHT_TEXTURE, "updateLightTexture", "g", "Z"));
             HostCoreRuntime rtExp = new HostCoreRuntime(new MockBackend(), tmp.resolve("c4"), HostAbi.MC_1_21_1, true, false, false);
-            rtExp.loadMappings(buildMvmap(HostAbi.MC_1_21_1, eAmb));
+            rtExp.loadMappings(SyntheticMvmap.encode(HostAbi.MC_1_21_1, eAmb));
             MinecraftAdapter21 adExp = new MinecraftAdapter21(rtExp);
             try {
                 adExp.install();
@@ -9801,7 +9801,7 @@ public final class MinecraftAdapter21Test {
             }
         } finally {
             suite.resetForTest();
-            deleteRecursive(tmp);
+            HostSuite.tryDeleteTree(tmp);
         }
     }
     private static void checkEq(float expected, float actual, String msg) {
