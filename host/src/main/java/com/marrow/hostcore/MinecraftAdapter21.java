@@ -1385,6 +1385,14 @@ public final class MinecraftAdapter21
                 runtime.inputNormalizer().updateGlfwViewport(w, h, w, h, 0);
             }
         }
+        ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+        if (gb != null) {
+            gb.invalidateCachedGlLimits();
+        }
+        ShaderShadowPassDriver sd = this.shadowDriver;
+        if (sd != null) {
+            sd.invalidateCachedGlLimits();
+        }
         runtime.onResize(target, w, h);
     }
 

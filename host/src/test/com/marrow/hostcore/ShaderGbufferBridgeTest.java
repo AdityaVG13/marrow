@@ -76,6 +76,7 @@ public final class ShaderGbufferBridgeTest {
         testAtlasSizeInvalidateTextureDimensionCacheOffThread();
         testSkyVoidSkirtIndexedBlendSaveDisableRestoreAndFallback();
         testWarmFrameSkipsRedundantGlQueries();
+        testWarmFrameZeroGlQueriesAndResizeInvalidation();
         testPackWaterEntityAttribSetRestoreAndDisable();
         System.out.println("[ShaderGbufferBridgeTest] PASS (" + passed + " checks)");
     }
@@ -5599,7 +5600,7 @@ public final class ShaderGbufferBridgeTest {
         }
     }
 
-    private static final class PbrAtlasSkyGl extends FakeExtendedGl {
+    private static class PbrAtlasSkyGl extends FakeExtendedGl {
         int activeTex = ShaderGbufferBridge.GL_TEXTURE0;
         final Map<Integer, Integer> boundTexByUnit = new HashMap<Integer, Integer>();
         final Map<Integer, byte[]> texPixels = new HashMap<Integer, byte[]>();
@@ -7195,5 +7196,137 @@ public final class ShaderGbufferBridgeTest {
         bridge.endFrame();
         checkEq(0, gl.indexedBlendQueryCalls, "fast warm sky void skirt: zero isGlCapEnabledIndexed calls");
         checkEq(0, gl.maxDrawBufferQueries, "fast warm sky void skirt: zero GL_MAX_DRAW_BUFFERS calls");
+    }
+
+    private static void testWarmFrameZeroGlQueriesAndResizeInvalidation() {
+        final int[] queryCount = new int[1];
+        final StringBuilder queryLog = new StringBuilder();
+        PbrAtlasSkyGl base = new PbrAtlasSkyGl() {
+            private void q(String name) {
+                queryCount[0]++;
+                if (queryLog.length() > 0) { queryLog.append(", "); }
+                queryLog.append(name);
+            }
+            @Override public void blitDepth(int sf, int df, int sw, int sh, int dw, int dh) {
+                if (!ShaderGbufferBridge.hasBlitRestoreHint()) {
+                    q("blitDepth.queryFbo");
+                    q("blitDepth.queryReadFbo");
+                }
+                super.blitDepth(sf, df, sw, sh, dw, dh);
+            }
+            @Override public int getBoundFramebuffer() { q("getBoundFramebuffer"); return super.getBoundFramebuffer(); }
+            @Override public int getBoundReadFramebuffer() { q("getBoundReadFramebuffer"); return super.getBoundReadFramebuffer(); }
+            @Override public int getBoundProgram() { q("getBoundProgram"); return super.getBoundProgram(); }
+            @Override public boolean getViewport(int[] out4) { q("getViewport"); return super.getViewport(out4); }
+            @Override public int getUniformLocation(int p, String n) { q("getUniformLocation(" + n + ")"); return super.getUniformLocation(p, n); }
+            @Override public boolean isGlCapEnabled(int c) { q("isGlCapEnabled(0x" + Integer.toHexString(c) + ")"); return super.isGlCapEnabled(c); }
+            @Override public boolean isGlCapEnabledIndexed(int c, int i) { q("isGlCapEnabledIndexed"); return super.isGlCapEnabledIndexed(c, i); }
+            @Override public void getColorWriteMask(boolean[] o) { q("getColorWriteMask"); super.getColorWriteMask(o); }
+            @Override public boolean getDepthWriteMask() { q("getDepthWriteMask"); return super.getDepthWriteMask(); }
+            @Override public void getClearColor(float[] o) { q("getClearColor"); super.getClearColor(o); }
+            @Override public double getClearDepth() { q("getClearDepth"); return super.getClearDepth(); }
+            @Override public int getGlInteger(int p) { q("getGlInteger(0x" + Integer.toHexString(p) + ")"); return super.getGlInteger(p); }
+            @Override public int getFramebufferAttachmentObjectType(int t, int a) { q("getFboAttach"); return super.getFramebufferAttachmentObjectType(t, a); }
+            @Override public int getTexLevelParameteri(int t, int l, int p) { q("getTexLevelParameteri"); return super.getTexLevelParameteri(t, l, p); }
+        };
+        base.indexedCapsSupported = true;
+        base.maxDrawBuffers = 8;
+        base.boundFbo = 7;
+        base.viewportW = 1280;
+        base.viewportH = 720;
+        base.attachedColors.add(Integer.valueOf(0));
+        base.attachedColors.add(Integer.valueOf(1));
+        base.hasDepthAttachment = true;
+
+        ShaderGbufferBridge bridge = new ShaderGbufferBridge(base);
+        bridge.setDrawScopedSwap(false);
+        bridge.configureFramebuffers(10, 15, 20, 1024);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC, 101);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN, 102);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_GBUFFERS_WATER, 103);
+        bridge.setStageProgram(ShaderGbufferBridge.STAGE_SHADOW, 104);
+        bridge.setStageDrawBuffers(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN,
+                new int[] { ShaderGbufferBridge.GL_COLOR_ATTACHMENT0, ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1 });
+        bridge.setDefaultDrawBuffers(new int[] {
+                ShaderGbufferBridge.GL_COLOR_ATTACHMENT0, ShaderGbufferBridge.GL_COLOR_ATTACHMENT0 + 1 });
+        bridge.setEnabled(true);
+
+        // Cold frame 1 (strict) primes caches.
+        bridge.beginFrame();
+        bridge.beginRenderLevel();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        check(bridge.shouldSuppressBindWrite(7), "shouldSuppressBindWrite suppresses main FBO");
+        bridge.endStage();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        bridge.endStage();
+        bridge.endRenderLevel();
+        bridge.endFrame();
+
+        // Warm frame 2 (strict) establishes baseline warm query count.
+        queryCount[0] = 0;
+        queryLog.setLength(0);
+        bridge.beginFrame();
+        bridge.beginRenderLevel();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        check(bridge.shouldSuppressBindWrite(7), "strict warm shouldSuppressBindWrite");
+        bridge.endStage();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        bridge.endStage();
+        bridge.endRenderLevel();
+        bridge.endFrame();
+        int strictWarmQueries = queryCount[0];
+        check(strictWarmQueries >= 15, "strict warm frame runs full query path, got " + strictWarmQueries);
+
+        // Warm frame 3 (fastHostStateRestore = true): ZERO glGet*/glIsEnabled* queries across full frame.
+        bridge.setFastHostStateRestore(true);
+        queryCount[0] = 0;
+        queryLog.setLength(0);
+        int blitsBefore = base.blitCount;
+        bridge.beginFrame();
+        bridge.beginRenderLevel();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_SKYBASIC);
+        bridge.endStage();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        check(bridge.shouldSuppressBindWrite(7), "fast warm shouldSuppressBindWrite");
+        bridge.endStage();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_WATER);
+        bridge.endStage();
+        bridge.endRenderLevel();
+        bridge.endFrame();
+        checkEq(blitsBefore + 1, base.blitCount, "depthtex1 blit still runs once before water");
+        checkEq(0, queryCount[0], "fast warm full frame queries must be 0, got " + queryCount[0] + ": " + queryLog);
+        checkEq(7, base.boundFbo, "fast warm endFrame restores main FBO 7");
+
+        // Also test fast warm frame without defaultDrawBuffers configured (must still be 0 queries).
+        bridge.setDefaultDrawBuffers(null);
+        // Prime snapshot after config change (none invalidated, run one frame with null defaultDrawBuffers).
+        queryCount[0] = 0;
+        queryLog.setLength(0);
+        bridge.beginFrame();
+        bridge.beginRenderLevel();
+        bridge.beginStage(ShaderGbufferBridge.STAGE_GBUFFERS_TERRAIN);
+        bridge.endStage();
+        bridge.endRenderLevel();
+        bridge.endFrame();
+        checkEq(0, queryCount[0], "fast warm frame with null defaultDrawBuffers must be 0, got " + queryCount[0] + ": " + queryLog);
+
+        // Resize via setViewportSize invalidates warm snapshot so the next frame picks up new main FBO & viewport.
+        base.boundFbo = 9;
+        base.viewportW = 1920;
+        base.viewportH = 1080;
+        bridge.setViewportSize(1920, 1080);
+        bridge.beginFrame();
+        bridge.endFrame();
+        checkEq(9, base.boundFbo, "post-resize frame captures and restores new main FBO 9");
+        queryCount[0] = 0;
+        queryLog.setLength(0);
+        bridge.beginFrame();
+        bridge.endFrame();
+        checkEq(0, queryCount[0], "warm frame after resize returns to 0 queries: " + queryLog);
+        System.out.println("  [query-count] ShaderGbufferBridge warm frame: strict=" + strictWarmQueries + " -> fast=0");
     }
 }

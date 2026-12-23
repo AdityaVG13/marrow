@@ -16409,6 +16409,71 @@ test "v267_rt_shadow_frustum_culling_and_fallback" {
     assert math.frustum_test_aabb(open_id, math.v3(9000.0f32, 0.0f32, 0.0f32), math.v3(9016.0f32, 16.0f32, 16.0f32))
 }
 
+test "v272_rt_shadow_frustum_camera_bounded_culling" {
+    // Camera at origin looking down -Z (identity model-view), 70-deg vertical FOV, 16:9 aspect, far = 256.
+    let cam_mv: math.M4 = math.m4_identity()
+    let cam_proj: math.M4 = math.m4_perspective(70.0f32 * (math.PI / 180.0f32), 16.0f32 / 9.0f32, 0.05f32, 256.0f32)
+    // Sun behind and above the camera (+Z, +Y): shadows cast forward along -Z into the view frustum.
+    let sm: (math.M4, math.M4, math.M4, math.M4) = math.build_shadow_ortho_snapped(
+        math.v3(0.0f32, 0.5f32, 0.8660254f32),
+        0.0f32,
+        256.0f32,
+        2048.0f32,
+        0.0f64,
+        64.0f64,
+        0.0f64,
+    )
+    let base: math.Frustum = rt_build_shadow_frustum(sm.0, sm.1, 256.0f32, 1.0f32)
+    let tight: math.Frustum = rt_build_shadow_frustum_with_camera(sm.0, sm.1, cam_mv, cam_proj, 256.0f32, 1.0f32)
+
+    // (a) Section far to the side of the camera frustum (inside shadowDistance = 256):
+    // kept by the untightened shadow box, culled by the camera-bounded shadow frustum.
+    // With 30-deg 1:1 FOV and far = 256, half-width at far is ~68.6 blocks (+32 pad = ~100.6).
+    let narrow_proj: math.M4 = math.m4_perspective(30.0f32 * (math.PI / 180.0f32), 1.0f32, 0.05f32, 256.0f32)
+    let tight_side: math.Frustum = rt_build_shadow_frustum_with_camera(sm.0, sm.1, cam_mv, narrow_proj, 256.0f32, 1.0f32)
+    let side_min: math.V3 = math.v3(180.0f32, -8.0f32, -40.0f32)
+    let side_max: math.V3 = math.v3(196.0f32, 8.0f32, -24.0f32)
+    assert math.frustum_test_aabb(base, side_min, side_max)
+    assert !math.frustum_test_aabb(tight_side, side_min, side_max)
+
+    // With standard 70-deg 16:9 FOV and shadowDistance = 256, a section strictly behind the
+    // camera under an overhead sun (cannot cast a shadow into the forward frustum) is culled.
+    let sm_noon: (math.M4, math.M4, math.M4, math.M4) = math.build_shadow_ortho_snapped(
+        math.v3(0.0f32, 1.0f32, 0.0f32),
+        0.0f32,
+        256.0f32,
+        2048.0f32,
+        0.0f64,
+        64.0f64,
+        0.0f64,
+    )
+    let base_noon: math.Frustum = rt_build_shadow_frustum(sm_noon.0, sm_noon.1, 256.0f32, 1.0f32)
+    let tight_noon: math.Frustum = rt_build_shadow_frustum_with_camera(sm_noon.0, sm_noon.1, cam_mv, cam_proj, 256.0f32, 1.0f32)
+    let behind_noon_min: math.V3 = math.v3(-8.0f32, -8.0f32, 160.0f32)
+    let behind_noon_max: math.V3 = math.v3(8.0f32, 8.0f32, 176.0f32)
+    assert math.frustum_test_aabb(base_noon, behind_noon_min, behind_noon_max)
+    assert !math.frustum_test_aabb(tight_noon, behind_noon_min, behind_noon_max)
+
+    // (b) Section directly behind the camera in the sunward direction (+Z, +Y) whose shadow
+    // falls into the camera view must be KEPT because the sun-facing near plane stays open.
+    let caster_min: math.V3 = math.v3(-8.0f32, 16.0f32, 40.0f32)
+    let caster_max: math.V3 = math.v3(8.0f32, 32.0f32, 56.0f32)
+    assert math.frustum_test_aabb(tight, caster_min, caster_max)
+    assert math.frustum_test_aabb(tight_side, caster_min, caster_max)
+
+    // (c) Degenerate or non-perspective camera matrices safely fall back to the full shadow frustum.
+    let zero_m: math.M4 = math.M4 { m: [0.0f32; 16] }
+    let fb_zero: math.Frustum = rt_build_shadow_frustum_with_camera(sm_noon.0, sm_noon.1, zero_m, cam_proj, 256.0f32, 1.0f32)
+    assert math.frustum_test_aabb(fb_zero, behind_noon_min, behind_noon_max)
+    let fb_id: math.Frustum = rt_build_shadow_frustum_with_camera(sm_noon.0, sm_noon.1, cam_mv, math.m4_identity(), 256.0f32, 1.0f32)
+    assert math.frustum_test_aabb(fb_id, behind_noon_min, behind_noon_max)
+    let fb_ortho_cam: math.Frustum = rt_build_shadow_frustum_with_camera(sm_noon.0, sm_noon.1, cam_mv, sm_noon.1, 256.0f32, 1.0f32)
+    assert math.frustum_test_aabb(fb_ortho_cam, behind_noon_min, behind_noon_max)
+    // Non-orthographic shadow projection also falls back cleanly.
+    let fb_persp_sh: math.Frustum = rt_build_shadow_frustum_with_camera(cam_mv, cam_proj, cam_mv, cam_proj, 256.0f32, 1.0f32)
+    assert math.frustum_test_aabb(fb_persp_sh, math.v3(-8.0f32, -8.0f32, -32.0f32), math.v3(8.0f32, 8.0f32, -16.0f32))
+}
+
 test "v267_rt_terrain_rebuild_budget_burst_and_steady" {
     assert RT_TERRAIN_REBUILD_BUDGET == 16u32
     assert rt_terrain_rebuild_budget_for_frame(0u32, 500u64, 0u64) == 0u32

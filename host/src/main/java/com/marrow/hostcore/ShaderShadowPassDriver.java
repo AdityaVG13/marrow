@@ -504,10 +504,16 @@ public final class ShaderShadowPassDriver {
             boolean lockedOnGbuf = bridge.isRenderLevelFboLocked()
                     && bridge.isStageFboBound()
                     && bridge.getGbufferFbo() > 0;
-            savedDrawFbo = lockedOnGbuf
-                    ? bridge.getGbufferFbo()
-                    : gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING);
-            savedReadFbo = savedDrawFbo;
+            if (lockedOnGbuf) {
+                savedDrawFbo = bridge.getGbufferFbo();
+                savedReadFbo = savedDrawFbo;
+            } else if (bridge.hasTrackedBoundFbo()) {
+                savedDrawFbo = bridge.getTrackedDrawFbo();
+                savedReadFbo = bridge.getTrackedReadFbo();
+            } else {
+                savedDrawFbo = gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+                savedReadFbo = savedDrawFbo;
+            }
             savedProgram = (bridge.isInFrame() || bridge.isRenderLevelFboLocked())
                     ? bridge.getTrackedCurrentProgram()
                     : gl.getInteger(GL_CURRENT_PROGRAM);
@@ -591,11 +597,14 @@ public final class ShaderShadowPassDriver {
             try {
                 bridge.setShadowFbo(shadowFbo);
                 bridge.setShadowResolution(resolution);
+                float effSunRot = shadowConfigExplicit ? sunPathRotationDeg : bridge.getSunPathRotationDeg();
+                float effShadowDist = shadowConfigExplicit ? shadowDistance : bridge.getShadowDistance();
+                float effInterval = shadowConfigExplicit ? shadowIntervalSize : bridge.getShadowIntervalSize();
                 if (shadowConfigExplicit) {
                     bridge.configureShadow(sunPathRotationDeg, shadowDistance, shadowIntervalSize);
                 }
                 ShaderFrameUniforms uniforms = bridge.getUniforms();
-                uniforms.computeCelestialPositions(uniforms.sunAngle, sunPathRotationDeg);
+                uniforms.computeCelestialPositions(uniforms.sunAngle, effSunRot);
 
                 enteredBridge = bridge.beginShadowPass(
                         savedDrawFbo, savedReadFbo, savedProgram, savedHasViewport, savedViewport);
@@ -603,12 +612,15 @@ public final class ShaderShadowPassDriver {
                     return false;
                 }
                 camera.extractFromUniforms(
-                        uniforms, sunPathRotationDeg, shadowDistance, shadowEntityRenderDistance, shadowIntervalSize);
+                        uniforms, effSunRot, effShadowDist, shadowEntityRenderDistance, effInterval);
 
-                if (!bridge.sharesGl(gl)) {
+                boolean sharedShadowGl = bridge.sharesGl(gl);
+                if (!sharedShadowGl) {
                     bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
                 }
-                gl.viewport(0, 0, resolution, resolution);
+                if (!sharedShadowGl || bridge.getShadowResolution() != resolution) {
+                    gl.viewport(0, 0, resolution, resolution);
+                }
                 setScissorTest(gl, useIndexedScissor, false);
                 gl.drawBuffers(hasColorAttachments ? SHADOW_COLOR_DRAW_BUFFERS : NONE_DRAW_BUFFERS);
                 gl.colorMask(true, true, true, true);
@@ -651,7 +663,9 @@ public final class ShaderShadowPassDriver {
                 bridge.beginBypass();
                 try {
                     setScissorTest(gl, useIndexedScissor, false);
-                    gl.blitDepth(shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution);
+                    ShaderGbufferBridge.blitDepthWithRestoreHint(
+                            gl, shadowFbo, depthCopyFbo, resolution, resolution, resolution, resolution,
+                            fast ? shadowFbo : -1, fast ? shadowFbo : -1);
                     shadowTex1CopyCount++;
                     if (drawWater != null) {
                         bindShadowFramebuffer(bridge, gl, GL_FRAMEBUFFER, shadowFbo);
@@ -754,7 +768,8 @@ public final class ShaderShadowPassDriver {
                                 diag, "executeShadowPass.scissorTest", primaryFailure, restoreFailure, t);
                     }
                 }
-                if (savedHasViewport) {
+                boolean sharedGl = bridge.sharesGl(gl);
+                if (savedHasViewport && !(endShadowOk && sharedGl)) {
                     try {
                         gl.viewport(savedViewport[0], savedViewport[1], savedViewport[2], savedViewport[3]);
                     } catch (Throwable t) {
@@ -762,7 +777,6 @@ public final class ShaderShadowPassDriver {
                                 diag, "executeShadowPass.viewport", primaryFailure, restoreFailure, t);
                     }
                 }
-                boolean sharedGl = bridge.sharesGl(gl);
                 try {
                     if (!(endShadowOk && sharedGl && !bridge.isEffectiveDrawScopedSwap())) {
                         if (fast) {
@@ -2800,8 +2814,14 @@ public final class ShaderShadowPassDriver {
                 : ShaderGbufferBridge.STAGE_SHADOW;
         int res = shadowRes > 0 ? shadowRes : bridge.getShadowResolution();
         if (!bridge.isInShadowPass()) {
-            int observedDraw = gl != null ? gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING) : -1;
-            if (!bridge.beginShadowPass(observedDraw)) {
+            boolean enteredShadow;
+            if (bridge.isFastHostStateRestore() && bridge.hasTrackedBoundFbo()) {
+                enteredShadow = bridge.beginShadowPassFromTracked();
+            } else {
+                int observedDraw = gl != null ? gl.getInteger(GL_DRAW_FRAMEBUFFER_BINDING) : -1;
+                enteredShadow = bridge.beginShadowPass(observedDraw);
+            }
+            if (!enteredShadow) {
                 scope[0] = SCOPE_SKIP_DRAW;
                 return;
             }
@@ -4137,6 +4157,9 @@ public final class ShaderShadowPassDriver {
     private static void bindShadowFramebuffer(
             ShaderGbufferBridge bridge, ShadowGl gl, int target, int framebuffer) {
         gl.bindFramebuffer(target, framebuffer);
+        if (bridge != null) {
+            bridge.noteTrackedFramebufferBind(target, framebuffer);
+        }
         ManagedGlStateSync sync = bridge != null ? bridge.getManagedGlStateSync() : null;
         if (sync != null) {
             sync.bindFramebuffer(target, framebuffer);

@@ -2206,7 +2206,225 @@ priv fn rt_build_shadow_frustum(
     fr
 }
 
-priv fn rt_resolve_shadow_frustum(bs: bloodstream.BloodstreamState, frame_bytes: [u8]) -> math.Frustum {
+priv const RT_SHADOW_CAM_PAD: f64 = 32.0f64
+
+priv fn rt_shadow_proj_is_ortho(proj: math.M4) -> bool {
+    let m: [f32; 16] = proj.m
+    std.f32.abs(m[3]) <= 1.0e-4f32
+        && std.f32.abs(m[7]) <= 1.0e-4f32
+        && std.f32.abs(m[11]) <= 1.0e-4f32
+        && std.f32.abs(m[15] - 1.0f32) <= 1.0e-4f32
+        && std.f32.abs(m[0]) > 1.0e-7f32
+        && std.f32.abs(m[5]) > 1.0e-7f32
+        && std.f32.abs(m[10]) > 1.0e-7f32
+}
+
+priv fn rt_m4_is_inverse(a: math.M4, inv: math.M4) -> bool {
+    let prod: math.M4 = math.m4_mul(a, inv)
+    for c in 0..4u64 {
+        for r in 0..4u64 {
+            let v: f32 = prod.m[c * 4u64 + r]
+            let target: f32 = if c == r { 1.0f32 } else { 0.0f32 }
+            if !std.f32.is_finite(v) || std.f32.abs(v - target) > 1.0e-2f32 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn rt_normalize_plane_f64(a: f64, b: f64, c: f64, d: f64) -> Option<math.V4> {
+    let l2: f64 = a * a + b * b + c * c
+    if !std.f64.is_finite(l2) || !(l2 > 1.0e-18f64) || !std.f64.is_finite(d) {
+        return .None
+    }
+    let inv: f64 = 1.0f64 / std.f64.sqrt(l2)
+    let px: f32 = (a * inv).to_f32()
+    let py: f32 = (b * inv).to_f32()
+    let pz: f32 = (c * inv).to_f32()
+    let pw: f32 = (d * inv).to_f32()
+    if std.f32.is_finite(px) && std.f32.is_finite(py) && std.f32.is_finite(pz) && std.f32.is_finite(pw) {
+        .Some(math.v4(px, py, pz, pw))
+    } else {
+        .None
+    }
+}
+
+priv fn rt_build_shadow_frustum_with_camera(
+    shadow_mv: math.M4,
+    shadow_proj: math.M4,
+    cam_mv: math.M4,
+    cam_proj: math.M4,
+    shadow_distance: f32,
+    render_mul: f32,
+) -> math.Frustum {
+    let base: math.Frustum = rt_build_shadow_frustum(shadow_mv, shadow_proj, shadow_distance, render_mul)
+    if !rt_shadow_mats_valid(shadow_mv, shadow_proj) || !rt_shadow_proj_is_ortho(shadow_proj) {
+        return base
+    }
+    if !rt_m4_is_finite(cam_mv)
+        || rt_is_zero_mat4(cam_mv)
+        || !rt_m4_is_finite(cam_proj)
+        || rt_is_zero_mat4(cam_proj)
+        || rt_is_identity_mat4(cam_proj)
+    {
+        return base
+    }
+    let nf: (f32, f32) = match gpu.extract_perspective_near_far(cam_proj) {
+        .Some(pair) => pair,
+        .None => return base,
+    }
+    let cam_near: f32 = nf.0
+    let cam_far: f32 = nf.1
+    let cam_mv_inv: math.M4 = math.m4_invert(cam_mv)
+    let cam_proj_inv: math.M4 = math.m4_invert(cam_proj)
+    if !rt_m4_is_inverse(cam_mv, cam_mv_inv) || !rt_m4_is_inverse(cam_proj, cam_proj_inv) {
+        return base
+    }
+    let eff_mul: f32 = if std.f32.is_finite(render_mul) && render_mul > 0.0f32 {
+        render_mul
+    } else {
+        1.0f32
+    }
+    let has_dist: bool = std.f32.is_finite(shadow_distance) && shadow_distance > 1.0f32
+    let clip_far: f64 = cam_far.to_f64()
+    if has_dist {
+        let cap: f64 = (shadow_distance * eff_mul).to_f64() + RT_SHADOW_CAM_PAD
+        if cap < clip_far {
+            clip_far = cap
+        }
+    }
+    let min_far: f64 = cam_near.to_f64() + 0.1f64
+    if clip_far < min_far {
+        clip_far = min_far
+    }
+    if clip_far > cam_far.to_f64() {
+        clip_far = cam_far.to_f64()
+    }
+    let z_ndc_far_raw: f64 = (cam_proj.m[10].to_f64() * (-clip_far) + cam_proj.m[14].to_f64()) / clip_far
+    if !std.f64.is_finite(z_ndc_far_raw) {
+        return base
+    }
+    let z_ndc_far: f32 = if z_ndc_far_raw < -1.0f64 {
+        -1.0f32
+    } else if z_ndc_far_raw > 1.0f64 {
+        1.0f32
+    } else {
+        z_ndc_far_raw.to_f32()
+    }
+    let shadow_vp: math.M4 = math.m4_mul(shadow_proj, shadow_mv)
+    if !rt_m4_is_finite(shadow_vp) || rt_is_zero_mat4(shadow_vp) {
+        return base
+    }
+    let min_x: f64 = 1.0e30f64
+    let max_x: f64 = -1.0e30f64
+    let min_y: f64 = 1.0e30f64
+    let max_y: f64 = -1.0e30f64
+    let max_z: f64 = -1.0e30f64
+    for ci in 0..8u64 {
+        let nx: f32 = if (ci & 1u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let ny: f32 = if (ci & 2u64) == 0u64 { -1.0f32 } else { 1.0f32 }
+        let nz: f32 = if (ci & 4u64) == 0u64 { -1.0f32 } else { z_ndc_far }
+        let vc: math.V4 = math.m4_mul_v4(cam_proj_inv, math.v4(nx, ny, nz, 1.0f32))
+        if !std.f32.is_finite(vc.x) || !std.f32.is_finite(vc.y) || !std.f32.is_finite(vc.z) || !std.f32.is_finite(vc.w) || std.f32.abs(vc.w) <= 1.0e-7f32 {
+            return base
+        }
+        let inv_vw: f32 = 1.0f32 / vc.w
+        let wc: math.V4 = math.m4_mul_v4(cam_mv_inv, math.v4(vc.x * inv_vw, vc.y * inv_vw, vc.z * inv_vw, 1.0f32))
+        if !std.f32.is_finite(wc.x) || !std.f32.is_finite(wc.y) || !std.f32.is_finite(wc.z) || !std.f32.is_finite(wc.w) || std.f32.abs(wc.w) <= 1.0e-7f32 {
+            return base
+        }
+        let inv_ww: f32 = 1.0f32 / wc.w
+        let sc: math.V4 = math.m4_mul_v4(shadow_vp, math.v4(wc.x * inv_ww, wc.y * inv_ww, wc.z * inv_ww, 1.0f32))
+        if !std.f32.is_finite(sc.x) || !std.f32.is_finite(sc.y) || !std.f32.is_finite(sc.z) || !std.f32.is_finite(sc.w) || std.f32.abs(sc.w) <= 1.0e-7f32 {
+            return base
+        }
+        let inv_sw: f64 = 1.0f64 / sc.w.to_f64()
+        let sx: f64 = sc.x.to_f64() * inv_sw
+        let sy: f64 = sc.y.to_f64() * inv_sw
+        let sz: f64 = sc.z.to_f64() * inv_sw
+        if !std.f64.is_finite(sx) || !std.f64.is_finite(sy) || !std.f64.is_finite(sz) {
+            return base
+        }
+        if sx < min_x { min_x = sx }
+        if sx > max_x { max_x = sx }
+        if sy < min_y { min_y = sy }
+        if sy > max_y { max_y = sy }
+        if sz > max_z { max_z = sz }
+    }
+    let pad_x: f64 = RT_SHADOW_CAM_PAD * std.f64.abs(shadow_proj.m[0].to_f64())
+    let pad_y: f64 = RT_SHADOW_CAM_PAD * std.f64.abs(shadow_proj.m[5].to_f64())
+    let pad_z: f64 = RT_SHADOW_CAM_PAD * std.f64.abs(shadow_proj.m[10].to_f64())
+    let lo_x: f64 = if min_x - pad_x < -1.0f64 { -1.0f64 } else { min_x - pad_x }
+    let hi_x: f64 = if max_x + pad_x > 1.0f64 { 1.0f64 } else { max_x + pad_x }
+    let lo_y: f64 = if min_y - pad_y < -1.0f64 { -1.0f64 } else { min_y - pad_y }
+    let hi_y: f64 = if max_y + pad_y > 1.0f64 { 1.0f64 } else { max_y + pad_y }
+    let hi_z: f64 = if max_z + pad_z > 1.0f64 { 1.0f64 } else { max_z + pad_z }
+    if !(lo_x < hi_x) || !(lo_y < hi_y) || hi_z <= -1.0f64 {
+        return base
+    }
+    let m: [f32; 16] = shadow_vp.m
+    let r0x: f64 = m[0].to_f64()
+    let r0y: f64 = m[4].to_f64()
+    let r0z: f64 = m[8].to_f64()
+    let r0w: f64 = m[12].to_f64()
+    let r1x: f64 = m[1].to_f64()
+    let r1y: f64 = m[5].to_f64()
+    let r1z: f64 = m[9].to_f64()
+    let r1w: f64 = m[13].to_f64()
+    let r2x: f64 = m[2].to_f64()
+    let r2y: f64 = m[6].to_f64()
+    let r2z: f64 = m[10].to_f64()
+    let r2w: f64 = m[14].to_f64()
+    let r3x: f64 = m[3].to_f64()
+    let r3y: f64 = m[7].to_f64()
+    let r3z: f64 = m[11].to_f64()
+    let r3w: f64 = m[15].to_f64()
+    let out: math.Frustum = base
+    if lo_x > -1.0f64 {
+        if rt_normalize_plane_f64(r0x - lo_x * r3x, r0y - lo_x * r3y, r0z - lo_x * r3z, r0w - lo_x * r3w) is .Some(pl) {
+            out.planes[0] = pl
+        }
+    }
+    if hi_x < 1.0f64 {
+        if rt_normalize_plane_f64(hi_x * r3x - r0x, hi_x * r3y - r0y, hi_x * r3z - r0z, hi_x * r3w - r0w) is .Some(pl) {
+            out.planes[1] = pl
+        }
+    }
+    if lo_y > -1.0f64 {
+        if rt_normalize_plane_f64(r1x - lo_y * r3x, r1y - lo_y * r3y, r1z - lo_y * r3z, r1w - lo_y * r3w) is .Some(pl) {
+            out.planes[2] = pl
+        }
+    }
+    if hi_y < 1.0f64 {
+        if rt_normalize_plane_f64(hi_y * r3x - r1x, hi_y * r3y - r1y, hi_y * r3z - r1z, hi_y * r3w - r1w) is .Some(pl) {
+            out.planes[3] = pl
+        }
+    }
+    // Keep plane 4 (near, sun-facing z_ndc = -1) open so casters behind the camera toward
+    // the sun still project shadows into the visible camera frustum. Tighten plane 5 (far,
+    // down-sun) only for standard right-handed ortho projections (m[10] < 0).
+    if shadow_proj.m[10] < 0.0f32 && hi_z < 1.0f64 {
+        if rt_normalize_plane_f64(hi_z * r3x - r2x, hi_z * r3y - r2y, hi_z * r3z - r2z, hi_z * r3w - r2w) is .Some(pl) {
+            out.planes[5] = pl
+        }
+    }
+    out
+}
+
+priv fn rt_cam_mats_are_perspective(mv: math.M4, proj: math.M4) -> bool {
+    rt_m4_is_finite(mv)
+        && !rt_is_zero_mat4(mv)
+        && rt_m4_is_finite(proj)
+        && gpu.extract_perspective_near_far(proj).is_some()
+}
+
+priv fn rt_resolve_shadow_frustum(
+    bs: bloodstream.BloodstreamState,
+    frame_bytes: [u8],
+    frame_cam_mv: math.M4,
+    frame_cam_proj: math.M4,
+) -> math.Frustum {
     let shadow_dist: f32 = match bs.active_zip_pack {
         .Some(idx) => {
             let i: u64 = idx.to_u64()
@@ -2214,28 +2432,73 @@ priv fn rt_resolve_shadow_frustum(bs: bloodstream.BloodstreamState, frame_bytes:
         },
         .None => 0.0f32,
     }
+    let has_cam: bool = rt_cam_mats_are_perspective(frame_cam_mv, frame_cam_proj)
+    let cam_mv: math.M4 = frame_cam_mv
+    let cam_proj: math.M4 = frame_cam_proj
+    let has_sh: bool = false
+    let sh_mv: math.M4 = math.m4_identity()
+    let sh_proj: math.M4 = math.m4_identity()
     if bloodstream.bs_has_pending_msfu(bs) {
         let pending: [u8; 992] = bloodstream.bs_pending_msfu_bytes(bs)
         if gpu.parse_msfu_uniforms(pending) is .Some((mf, _dim_id)) {
+            if !has_cam && rt_cam_mats_are_perspective(mf.gbuffer_model_view, mf.gbuffer_projection) {
+                cam_mv = mf.gbuffer_model_view
+                cam_proj = mf.gbuffer_projection
+                has_cam = true
+            }
             if rt_shadow_mats_valid(mf.shadow_model_view, mf.shadow_projection) {
-                return rt_build_shadow_frustum(mf.shadow_model_view, mf.shadow_projection, shadow_dist, 1.0f32)
+                sh_mv = mf.shadow_model_view
+                sh_proj = mf.shadow_projection
+                has_sh = true
             }
         }
     }
+    let ubo_cam_end: u64 = wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ + 64u64
+    if !has_cam && frame_bytes.len() >= ubo_cam_end {
+        let u_cmv: math.M4 = math.m4_read_le(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_MV)
+        let u_cproj: math.M4 = math.m4_read_le(frame_bytes, wire.UBO_OFFSET + wire.UBO_GBUFFER_PROJ)
+        if rt_cam_mats_are_perspective(u_cmv, u_cproj) {
+            cam_mv = u_cmv
+            cam_proj = u_cproj
+            has_cam = true
+        }
+    }
     let ubo_end: u64 = wire.UBO_OFFSET + wire.UBO_SHADOW_PROJ + 64u64
-    if frame_bytes.len() >= ubo_end {
+    if !has_sh && frame_bytes.len() >= ubo_end {
         let ubo_mv: math.M4 = math.m4_read_le(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_MV)
         let ubo_proj: math.M4 = math.m4_read_le(frame_bytes, wire.UBO_OFFSET + wire.UBO_SHADOW_PROJ)
         if rt_shadow_mats_valid(ubo_mv, ubo_proj) {
-            return rt_build_shadow_frustum(ubo_mv, ubo_proj, shadow_dist, 1.0f32)
+            sh_mv = ubo_mv
+            sh_proj = ubo_proj
+            has_sh = true
         }
     }
-    let bs_mv: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_MV)
-    let bs_proj: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_PROJ)
-    if rt_shadow_mats_valid(bs_mv, bs_proj) {
-        return rt_build_shadow_frustum(bs_mv, bs_proj, shadow_dist, 1.0f32)
+    if !has_cam {
+        let bs_cmv: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_GBUFFER_MV)
+        let bs_cproj: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_GBUFFER_PROJ)
+        if rt_cam_mats_are_perspective(bs_cmv, bs_cproj) {
+            cam_mv = bs_cmv
+            cam_proj = bs_cproj
+            has_cam = true
+        }
     }
-    gpu.frustum_open_all()
+    if !has_sh {
+        let bs_mv: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_MV)
+        let bs_proj: math.M4 = math.m4_read_le(bs.ubo_buf, wire.UBO_SHADOW_PROJ)
+        if rt_shadow_mats_valid(bs_mv, bs_proj) {
+            sh_mv = bs_mv
+            sh_proj = bs_proj
+            has_sh = true
+        }
+    }
+    if !has_sh {
+        return gpu.frustum_open_all()
+    }
+    if has_cam {
+        rt_build_shadow_frustum_with_camera(sh_mv, sh_proj, cam_mv, cam_proj, shadow_dist, 1.0f32)
+    } else {
+        rt_build_shadow_frustum(sh_mv, sh_proj, shadow_dist, 1.0f32)
+    }
 }
 
 priv fn rt_msfu_has_identity_camera(mf: gpu.StdUniformFrame) -> bool {
@@ -7196,7 +7459,7 @@ priv fn rt_dispatch_inner(frame_addr: u64, hook_bit: u64) -> u32 needs {
                 let mv_mat: math.M4 = if mv_ok { raw_mv } else { math.m4_identity() }
                 let proj_mat: math.M4 = if proj_ok { raw_proj } else { math.m4_identity() }
                 let frustum: math.Frustum = if is_shadow_req {
-                    rt_resolve_shadow_frustum(mods.bloodstream, core.frame.bytes)
+                    rt_resolve_shadow_frustum(mods.bloodstream, core.frame.bytes, mv_mat, proj_mat)
                 } else if mv_ok && proj_ok {
                     math.frustum_from_vp(math.m4_mul(proj_mat, mv_mat))
                 } else {

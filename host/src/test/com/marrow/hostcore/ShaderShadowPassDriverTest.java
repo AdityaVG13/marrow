@@ -5881,7 +5881,7 @@ public final class ShaderShadowPassDriverTest {
         checkEq(0, gl.indexedQueryCalls, "fast warm: zero glIsEnabledi queries");
         checkEq(0, gl.maxViewportsQueries, "fast warm: zero GL_MAX_VIEWPORTS queries");
         checkEq(0, gl.maxDrawBuffersQueries, "fast warm: zero GL_MAX_DRAW_BUFFERS queries");
-        check(gl.queryCalls <= 1, "fast warm: at most 1 draw-FBO query when stageFboBound is false");
+        checkEq(0, gl.queryCalls, "fast warm: zero glGet*/glIsEnabled* queries when tracked FBO is live");
         checkEq(10, gl.drawFbo, "fast warm: draw FBO restored");
         checkEq(1280, gl.viewport[2], "fast warm: viewport width restored");
         checkEq(720, gl.viewport[3], "fast warm: viewport height restored");
@@ -5889,5 +5889,30 @@ public final class ShaderShadowPassDriverTest {
                 "fast warm: vanilla scalar state restored");
         bridge.endRenderLevel();
         bridge.endFrame();
+
+        // 4. Compare strict vs fast warm shadow pass query counts including shadowtex1 blit and
+        //    verify driver inherits bridge.configureShadow when driver.configureShadow was not called.
+        driver.setExternalShadowTarget(20, 21, 2048, true);
+        bridge.configureShadow(-40.0f, 256.0f, 4.0f);
+        driver.setFastHostStateRestore(false);
+        bridge.setFastHostStateRestore(false);
+        gl.queryCalls = 0;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "strict warm shadow pass with copy ok");
+        int strictShadowQueries = gl.queryCalls;
+        check(Math.abs(driver.camera().sunPathRotationDeg() - (-40.0f)) < 1.0e-4f,
+                "driver inherits bridge sunPathRotationDeg when shadowConfigExplicit is false");
+
+        driver.setFastHostStateRestore(true);
+        bridge.setFastHostStateRestore(true);
+        bridge.beginFrame();
+        bridge.beginRenderLevel();
+        gl.queryCalls = 0;
+        gl.indexedQueryCalls = 0;
+        check(driver.executeShadowPass(bridge, gl, null, null, null, null), "fast warm shadow pass with copy ok");
+        checkEq(0, gl.queryCalls, "fast warm shadow pass with copy: zero queries");
+        checkEq(0, gl.indexedQueryCalls, "fast warm shadow pass with copy: zero indexed queries");
+        bridge.endRenderLevel();
+        bridge.endFrame();
+        System.out.println("  [query-count] ShaderShadowPassDriver warm pass: strict=" + strictShadowQueries + " -> fast=0");
     }
 }

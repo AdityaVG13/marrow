@@ -2236,6 +2236,14 @@ public final class MinecraftAdapter26
                 syncViewportFromWindow(win, mc);
             }
         }
+        ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+        if (gb != null) {
+            gb.invalidateCachedGlLimits();
+        }
+        ShaderShadowPassDriver sd = this.shadowDriver;
+        if (sd != null) {
+            sd.invalidateCachedGlLimits();
+        }
         runtime.onResize(gameRenderer, width, height);
     }
 
@@ -2243,6 +2251,14 @@ public final class MinecraftAdapter26
         if (window != null) {
             ensureClientHandles(window);
             syncViewportFromWindow(window, minecraftInstance);
+        }
+        ShaderGbufferBridge gb = runtime.shaderGbufferBridge();
+        if (gb != null) {
+            gb.invalidateCachedGlLimits();
+        }
+        ShaderShadowPassDriver sd = this.shadowDriver;
+        if (sd != null) {
+            sd.invalidateCachedGlLimits();
         }
         runtime.onResize(window, width, height);
     }

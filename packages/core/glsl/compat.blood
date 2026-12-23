@@ -669,6 +669,7 @@ priv struct CompatState {
     priv warned_nonconst_frag: bool,
     priv body: std.bytes.Bytes,
     priv bindings: Vec<(str, u32)>,
+    priv defined_macros: Map<str, u8>,
     priv warnings: Vec<str>,
 }
 
@@ -1881,6 +1882,9 @@ priv fn compat_process_define(
 
     let p: u64 = skip_hspace(raw, dir_end, ce)
     let name_end: u64 = scan_ident_end(raw, p, ce)
+    if st.target_version < 430u16 && name_end > p {
+        st.defined_macros.insert(std.text.from_utf8_lossy(raw[p..name_end]), 1u8)
+    }
     let body_start: u64 = name_end
     let macro_param_mask: u32 = 0u32
     // Function-like macro parameter lists have no whitespace between name and `(`.
@@ -1964,6 +1968,126 @@ priv fn compat_process_define(
     after_nl
 }
 
+/// Returns `true` when `id` is a GLSL built-in or externally injected compatibility macro
+/// that may be defined outside the current preprocessed shader source.
+priv fn compat_is_extern_pp_macro(id: [u8]) -> bool {
+    starts_at(id, 0u64, "__")
+        || starts_at(id, 0u64, "GL_")
+        || starts_at(id, 0u64, "MC_")
+        || starts_at(id, 0u64, "IRIS_FEATURE_")
+        || starts_at(id, 0u64, "marrow_")
+        || compat_bytes_eq(id, "IS_IRIS")
+        || compat_bytes_eq(id, "texelFetch2D")
+        || compat_bytes_eq(id, "true")
+        || compat_bytes_eq(id, "false")
+}
+
+/// Returns `true` when the macro `name` is currently marked defined (`1`) in `defined_macros`.
+priv fn compat_is_macro_defined(defined_macros: Map<str, u8>, name: str) -> bool {
+    if defined_macros.index_of_str_opt(name) is .Some(slot) {
+        let vals: [u8] = defined_macros.values_view()
+        vals[slot] == 1u8
+    } else {
+        false
+    }
+}
+
+/// Returns `true` when the next non-whitespace, non-comment token in `raw[start..end]` is `(`.
+priv fn compat_pp_next_is_lparen(raw: [u8], start: u64, end: u64) -> bool {
+    let p: u64 = start
+    while p < end {
+        if raw[p] == CH_BSLASH {
+            let after: u64 = compat_skip_line_splice(raw, p, end)
+            if after > p {
+                p = after
+                continue
+            }
+        }
+        if is_hspace(raw[p]) {
+            p += 1u64
+        } else if is_block_open_at(raw, p, end) {
+            p = compat_skip_block_comment(raw, p, end)
+        } else {
+            return raw[p] == CC_LPAREN
+        }
+    }
+    false
+}
+
+/// Emits the expression tail `raw[expr_start..end_nl]` of an `#if` or `#elif` directive for
+/// GLSL Core versions below `430`, replacing bare undefined identifiers (not consumed by
+/// `defined` and not called as function-like macros) with `0` so strict preprocessors such as
+/// Apple OpenGL 4.1 do not reject them with a syntax error.
+priv fn compat_emit_if_expr(
+    raw: [u8],
+    expr_start: u64,
+    end_nl: u64,
+    flatten_splice: bool,
+    defined_macros: Map<str, u8>,
+    mut out: std.bytes.Bytes,
+) {
+    let p: u64 = expr_start
+    let expect_defined_operand: bool = false
+    while p < end_nl {
+        if raw[p] == CH_BSLASH {
+            let after: u64 = compat_skip_line_splice(raw, p, end_nl)
+            if after > p {
+                if flatten_splice {
+                    out.push_byte(32u8)
+                } else {
+                    out.push_bytes(raw[p..after])
+                }
+                p = after
+                continue
+            }
+        }
+        if is_line_comment_at(raw, p, end_nl) {
+            compat_push_spliced_slice(raw, p, end_nl, flatten_splice, mut out)
+            return
+        }
+        if is_block_open_at(raw, p, end_nl) {
+            let after: u64 = compat_skip_block_comment(raw, p, end_nl)
+            compat_push_spliced_slice(raw, p, after, flatten_splice, mut out)
+            p = after
+        } else if raw[p] >= '0' && raw[p] <= '9' {
+            let ns: u64 = p
+            p += 1u64
+            while p < end_nl && is_ident_cont(raw[p]) {
+                p += 1u64
+            }
+            out.push_bytes(raw[ns..p])
+            expect_defined_operand = false
+        } else if is_ident_start(raw[p]) {
+            let ie: u64 = scan_ident_end(raw, p, end_nl)
+            let id: [u8] = raw[p..ie]
+            if compat_bytes_eq(id, "defined") {
+                out.push_bytes(id)
+                expect_defined_operand = true
+            } else if expect_defined_operand {
+                out.push_bytes(id)
+                expect_defined_operand = false
+            } else if compat_is_extern_pp_macro(id)
+                || compat_pp_next_is_lparen(raw, ie, end_nl)
+                || compat_is_macro_defined(defined_macros, std.text.from_utf8_lossy(id))
+            {
+                out.push_bytes(id)
+            } else {
+                out.push_byte(48u8)
+            }
+            p = ie
+        } else {
+            let c: u8 = raw[p]
+            out.push_byte(c)
+            if c == CC_LPAREN && expect_defined_operand {
+                expect_defined_operand = true
+            } else if !is_hspace(c) && c != CC_CR && c != CC_LF {
+                expect_defined_operand = false
+            }
+            p += 1u64
+        }
+    }
+}
+
 /// Processes a single preprocessor directive line starting at `line_start` (with `#` at `hash_pos`).
 /// Returns the byte offset immediately after the directive (including newline).
 priv fn compat_process_directive(
@@ -2008,14 +2132,30 @@ priv fn compat_process_directive(
         }
     }
 
-    // Preserve `#line`, `#if*`, `#else`, `#elif`, `#endif`, `#undef`, `#pragma`, `#error`, etc. verbatim.
+    if st.target_version < 430u16 && st.pp_depth == 0u32 && compat_bytes_eq(dir, "undef") {
+        let us: u64 = skip_hspace(raw, de, ce)
+        let ue: u64 = scan_ident_end(raw, us, ce)
+        if ue > us {
+            st.defined_macros.insert(std.text.from_utf8_lossy(raw[us..ue]), 0u8)
+        }
+    }
+
+    // Preserve `#line`, `#if*`, `#else`, `#elif`, `#endif`, `#undef`, `#pragma`, `#error`, etc. verbatim,
+    // except under GLSL Core < 430 (e.g. Apple GL 4.1) where undefined identifiers inside `#if`/`#elif`
+    // (not consumed by `defined`) are syntax errors rather than evaluating to 0.
     let end_ce: u64 = ce
     let end_nl: u64 = after_nl
     while compat_ends_with_backslash(raw, line_start, end_ce) && end_nl < n {
         end_ce = compat_find_line_content_end(raw, end_nl, n)
         end_nl = compat_after_newline(raw, end_ce, n)
     }
-    compat_push_spliced_slice(raw, line_start, end_nl, st.target_version < 420u16, mut st.body)
+    let flatten_splice: bool = st.target_version < 420u16
+    if st.target_version < 430u16 && (compat_bytes_eq(dir, "if") || compat_bytes_eq(dir, "elif")) {
+        compat_push_spliced_slice(raw, line_start, de, flatten_splice, mut st.body)
+        compat_emit_if_expr(raw, de, end_nl, flatten_splice, st.defined_macros, mut st.body)
+    } else {
+        compat_push_spliced_slice(raw, line_start, end_nl, flatten_splice, mut st.body)
+    }
     st.in_block_comment = compat_scan_block_comment_state(raw, de, end_ce, false)
 
     if compat_bytes_eq(dir, "endif")
@@ -5143,6 +5283,7 @@ pub fn upgrade_to_core_with_pbr(
         warned_nonconst_frag: false,
         body: std.bytes.Bytes.with_capacity(raw.len() + 64u64),
         bindings: Vec.new<(str, u32)>(),
+        defined_macros: Map.new<str, u8>(),
         warnings: move warnings,
     }
 
