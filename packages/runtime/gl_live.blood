@@ -1074,8 +1074,8 @@ priv struct RtIconTri {
     pub flip_winding: bool
 }
 
-priv const RT_TERRAIN_PENDING_MAX_OPS: u64 = 4096u64
-priv const RT_TERRAIN_PENDING_MAX_BYTES: u64 = 64u64 * 1024u64 * 1024u64
+priv const RT_TERRAIN_PENDING_MAX_OPS: u64 = 32768u64
+priv const RT_TERRAIN_PENDING_MAX_BYTES: u64 = 128u64 * 1024u64 * 1024u64
 
 priv struct RtPendingTerrainOp {
     /// Raw validated `ChunkIngestRecord` bytes (empty for unload ops).
@@ -1116,6 +1116,16 @@ priv struct RtGlAux {
     pub pending_terrain_ops: Vec<RtPendingTerrainOp>
     /// Sum of `raw.len()` across `pending_terrain_ops`.
     pub pending_terrain_bytes: u64
+    /// Maps each queued section load key to `(ops_index, seq)` for O(1) in-place deduplication.
+    pub pending_terrain_load_idx: Map<RtTerrainSecKey, (u64, u64)>
+    /// Maps each queued column unload key to the `seq` at which it was enqueued (preserves unload-vs-load order).
+    pub pending_terrain_col_unload_seq: Map<RtTerrainColKey, u64>
+    /// Monotonic sequence counter for `pending_terrain_load_idx` and `pending_terrain_col_unload_seq`.
+    pub pending_terrain_seq: u64
+    /// Cumulative count of queued terrain load ops evicted because `pending_terrain_ops` hit capacity.
+    pub terrain_pending_dropped_loads: u64
+    /// Last `terrain_pending_dropped_loads` count reported to `core.agent.logs`.
+    pub terrain_pending_warned_drops: u64
     /// `true` when resident terrain sections in `terrain_pipe` must be unloaded on the render thread before use.
     pub terrain_pending_clear: bool
     /// `true` after a terrain queue overflow promoted unloads into a full clear, requesting a mirror resync.
@@ -1269,6 +1279,11 @@ priv fn RtGlAux.new() -> RtGlAux {
         pending_mmdl2_crc32: 0u32,
         pending_terrain_ops: Vec.new<RtPendingTerrainOp>(),
         pending_terrain_bytes: 0u64,
+        pending_terrain_load_idx: Map.new<RtTerrainSecKey, (u64, u64)>(),
+        pending_terrain_col_unload_seq: Map.new<RtTerrainColKey, u64>(),
+        pending_terrain_seq: 0u64,
+        terrain_pending_dropped_loads: 0u64,
+        terrain_pending_warned_drops: 0u64,
         terrain_pending_clear: false,
         terrain_pending_resync: false,
         terrain_seen_dims: Vec.new<i32>(),
@@ -1545,6 +1560,11 @@ priv fn rt_gl_aux_reset_cpu(mut aux: RtGlAux) {
     aux.pending_mmdl2_crc32 = 0u32
     aux.pending_terrain_ops.clear()
     aux.pending_terrain_bytes = 0u64
+    aux.pending_terrain_load_idx.clear()
+    aux.pending_terrain_col_unload_seq.clear()
+    aux.pending_terrain_seq = 0u64
+    aux.terrain_pending_dropped_loads = 0u64
+    aux.terrain_pending_warned_drops = 0u64
     aux.terrain_pending_clear = false
     aux.terrain_pending_resync = false
     aux.terrain_seen_dims.clear()
@@ -2541,6 +2561,7 @@ priv fn rt_terrain_pipe_has_resident(tp: gpu.VesselTerrainPipeline) -> bool {
 priv fn rt_gl_aux_clear_pending_terrain_ops(mut aux: RtGlAux) {
     aux.pending_terrain_ops.clear()
     aux.pending_terrain_bytes = 0u64
+    rt_gl_aux_terrain_queue_clear_index(mut aux)
 }
 
 priv fn rt_gl_aux_terrain_record_seen_dim(mut aux: RtGlAux, dim: i32) {
@@ -2657,6 +2678,57 @@ priv fn rt_gl_aux_has_any_mmdl2() -> bool needs { RtC } {
     rt_gl_aux_terrain_has_any_mmdl2_inner(mut aux)
 }
 
+priv fn rt_gl_aux_terrain_queue_clear_index(mut aux: RtGlAux) {
+    aux.pending_terrain_load_idx.clear()
+    aux.pending_terrain_col_unload_seq.clear()
+    aux.pending_terrain_seq = 0u64
+}
+
+priv fn rt_gl_aux_terrain_queue_index_push(
+    mut aux: RtGlAux,
+    idx: u64,
+    op_mode: u8,
+    dim: i32,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+) {
+    if op_mode == ING_OP_UNLOAD_COL {
+        let next_seq: u64 = std.u64.wrapping_add(aux.pending_terrain_seq, 1u64)
+        aux.pending_terrain_seq = if next_seq == 0u64 { 1u64 } else { next_seq }
+        aux.pending_terrain_col_unload_seq.insert(
+            RtTerrainColKey { dim: dim, cx: cx, cz: cz },
+            aux.pending_terrain_seq,
+        )
+    } else if op_mode == ING_OP_UNLOAD_SEC {
+        let _: Option<(u64, u64)> = aux.pending_terrain_load_idx.remove(
+            RtTerrainSecKey { dim: dim, cx: cx, cy: cy, cz: cz },
+        )
+    } else {
+        let next_seq: u64 = std.u64.wrapping_add(aux.pending_terrain_seq, 1u64)
+        aux.pending_terrain_seq = if next_seq == 0u64 { 1u64 } else { next_seq }
+        aux.pending_terrain_load_idx.insert(
+            RtTerrainSecKey { dim: dim, cx: cx, cy: cy, cz: cz },
+            (idx, aux.pending_terrain_seq),
+        )
+    }
+}
+
+priv fn rt_gl_aux_terrain_queue_rebuild_index(mut aux: RtGlAux) {
+    rt_gl_aux_terrain_queue_clear_index(mut aux)
+    let n: u64 = aux.pending_terrain_ops.len()
+    let i: u64 = 0u64
+    while i < n {
+        let op_mode: u8 = aux.pending_terrain_ops[i].op_mode
+        let dim: i32 = aux.pending_terrain_ops[i].dim
+        let cx: i32 = aux.pending_terrain_ops[i].cx
+        let cy: i32 = aux.pending_terrain_ops[i].cy
+        let cz: i32 = aux.pending_terrain_ops[i].cz
+        rt_gl_aux_terrain_queue_index_push(mut aux, i, op_mode, dim, cx, cy, cz)
+        i += 1u64
+    }
+}
+
 priv fn rt_gl_aux_terrain_queue_remove_at(mut aux: RtGlAux, idx: u64) {
     let n: u64 = aux.pending_terrain_ops.len()
     if idx >= n {
@@ -2678,6 +2750,7 @@ priv fn rt_gl_aux_terrain_queue_remove_at(mut aux: RtGlAux, idx: u64) {
         i += 1u64
     }
     let _dropped: RtPendingTerrainOp = aux.pending_terrain_ops.pop() ?? rt_pending_terrain_op_empty()
+    rt_gl_aux_terrain_queue_clear_index(mut aux)
 }
 
 priv fn rt_gl_aux_terrain_op_is_unload(mode: u8) -> bool {
@@ -2804,6 +2877,7 @@ priv fn rt_gl_aux_terrain_queue_compact_redundant(mut aux: RtGlAux) {
         let _dropped: RtPendingTerrainOp = aux.pending_terrain_ops.pop() ?? rt_pending_terrain_op_empty()
     }
     aux.pending_terrain_bytes = new_bytes
+    rt_gl_aux_terrain_queue_rebuild_index(mut aux)
 }
 
 // Ensures room for at least one op of `extra_bytes` without ever dropping a queued unload.
@@ -2836,6 +2910,10 @@ priv fn rt_gl_aux_terrain_queue_trim_for(mut aux: RtGlAux, extra_bytes: u64) -> 
             rt_gl_aux_terrain_schedule_overflow_clear(mut aux)
             return true
         }
+        aux.terrain_pending_dropped_loads = std.u64.saturating_add(aux.terrain_pending_dropped_loads, 1u64)
+        if aux.terrain_pipe.is_some() {
+            aux.terrain_pending_resync = true
+        }
         rt_gl_aux_terrain_queue_remove_at(mut aux, victim)
     }
     false
@@ -2864,6 +2942,7 @@ priv fn rt_gl_aux_terrain_enqueue_chunk_unload_inner(mut aux: RtGlAux, dim: i32,
         }
         return
     }
+    let new_idx: u64 = aux.pending_terrain_ops.len()
     aux.pending_terrain_ops.push(RtPendingTerrainOp {
         raw: Vec.new<u8>(),
         op_mode: ING_OP_UNLOAD_COL,
@@ -2872,6 +2951,7 @@ priv fn rt_gl_aux_terrain_enqueue_chunk_unload_inner(mut aux: RtGlAux, dim: i32,
         cy: 0i32,
         cz: cz,
     })
+    rt_gl_aux_terrain_queue_index_push(mut aux, new_idx, ING_OP_UNLOAD_COL, dim, cx, 0i32, cz)
 }
 
 priv fn rt_gl_aux_terrain_enqueue_section_unload_inner(mut aux: RtGlAux, dim: i32, sx: i32, sy: i32, sz: i32) {
@@ -2899,6 +2979,7 @@ priv fn rt_gl_aux_terrain_enqueue_section_unload_inner(mut aux: RtGlAux, dim: i3
         }
         return
     }
+    let new_idx: u64 = aux.pending_terrain_ops.len()
     aux.pending_terrain_ops.push(RtPendingTerrainOp {
         raw: Vec.new<u8>(),
         op_mode: ING_OP_UNLOAD_SEC,
@@ -2907,6 +2988,7 @@ priv fn rt_gl_aux_terrain_enqueue_section_unload_inner(mut aux: RtGlAux, dim: i3
         cy: sy,
         cz: sz,
     })
+    rt_gl_aux_terrain_queue_index_push(mut aux, new_idx, ING_OP_UNLOAD_SEC, dim, sx, sy, sz)
 }
 
 priv fn rt_terrain_decode_light_biomes(
@@ -3148,9 +3230,9 @@ priv const RT_TERRAIN_UPLOAD_STEADY_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 priv const RT_TERRAIN_UPLOAD_BURST_BYTES: u64 = 4u64 * 1024u64 * 1024u64
 priv const RT_TERRAIN_REBUILD_TIME_STEADY_NS: u64 = 2_000_000u64
 priv const RT_TERRAIN_REBUILD_TIME_BURST_NS: u64 = 5_000_000u64
-priv const RT_TERRAIN_REPLAY_TIME_BUDGET_NS: u64 = 2_000_000u64
-priv const RT_TERRAIN_REPLAY_MIN_OPS: u64 = 16u64
-priv const RT_TERRAIN_FLUSH_MAX_OPS: u64 = 128u64
+priv const RT_TERRAIN_REPLAY_TIME_BUDGET_NS: u64 = 4_000_000u64
+priv const RT_TERRAIN_REPLAY_MIN_OPS: u64 = 64u64
+priv const RT_TERRAIN_FLUSH_MAX_OPS: u64 = 512u64
 priv const RT_TERRAIN_ASYNC_DISPATCH_MAX: u32 = 64u32
 priv const RT_TERRAIN_ASYNC_DISPATCH_CHUNK: u32 = 8u32
 priv const RT_TERRAIN_ASYNC_DISPATCH_TIME_NS: u64 = 2_000_000u64
@@ -3200,6 +3282,24 @@ priv fn rt_floor_section_coord(v: f64) -> i32 {
     let r: i64 = bi % 16i64
     let s: i64 = if r < 0i64 { q - 1i64 } else { q }
     std.num.clamp<i64>(s, std.i32.MIN.to_i64(), std.i32.MAX.to_i64()).to_i32()
+}
+
+/// Returns the number of additional operations `pending_terrain_ops` can accept before
+/// reaching `RT_TERRAIN_PENDING_MAX_OPS` (`0` when full by count or byte cap).
+pub fn rt_gl_aux_terrain_pending_headroom() -> u32 needs { RtC } {
+    let h: u64 = RtC.mrt_slot_get(SLOT_GL_AUX)
+    if h == 0u64 {
+        return RT_TERRAIN_PENDING_MAX_OPS.to_u32()
+    }
+    let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
+    let len: u64 = aux.pending_terrain_ops.len()
+    let bytes: u64 = aux.pending_terrain_bytes
+    std.hot.box_put<RtGlAux>(h, move aux)
+    if len >= RT_TERRAIN_PENDING_MAX_OPS || bytes >= RT_TERRAIN_PENDING_MAX_BYTES {
+        0u32
+    } else {
+        (RT_TERRAIN_PENDING_MAX_OPS - len).to_u32()
+    }
 }
 
 // Returns true when validated `ChunkIngestRecord`s should be queued for the terrain pipeline
@@ -3257,10 +3357,61 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
     let sy: i32 = wire.get_i32_le(buf, 16u64)
     let sz: i32 = wire.get_i32_le(buf, 20u64)
     let n: u64 = buf.len()
+    let sk: RtTerrainSecKey = RtTerrainSecKey { dim: dim, cx: sx, cy: sy, cz: sz }
+    let ck: RtTerrainColKey = RtTerrainColKey { dim: dim, cx: sx, cz: sz }
+    let preserve_immediate: bool = false
+    if aux.pending_terrain_load_idx.lookup(sk) is .Some(entry) {
+        let prev_idx: u64 = entry.0
+        let load_seq: u64 = entry.1
+        let col_ok: bool = match aux.pending_terrain_col_unload_seq.lookup(ck) {
+            .Some(u_seq) => u_seq < load_seq,
+            .None => true,
+        }
+        if col_ok
+            && prev_idx < aux.pending_terrain_ops.len()
+            && !rt_gl_aux_terrain_op_is_unload(aux.pending_terrain_ops[prev_idx].op_mode)
+            && aux.pending_terrain_ops[prev_idx].dim == dim
+            && aux.pending_terrain_ops[prev_idx].cx == sx
+            && aux.pending_terrain_ops[prev_idx].cy == sy
+            && aux.pending_terrain_ops[prev_idx].cz == sz
+        {
+            let old_len: u64 = aux.pending_terrain_ops[prev_idx].raw.len()
+            if old_len >= 8u64 {
+                let old_flags: u16 = wire.get_u16_le(aux.pending_terrain_ops[prev_idx].raw.view_of(), 6u64)
+                if (old_flags & ING_FLAG_PLAYER_EDIT) != 0u16 {
+                    preserve_immediate = true
+                }
+            }
+            let base_bytes: u64 = if old_len <= aux.pending_terrain_bytes {
+                aux.pending_terrain_bytes - old_len
+            } else {
+                0u64
+            }
+            if n <= RT_TERRAIN_PENDING_MAX_BYTES - base_bytes {
+                let copy_rep: Vec<u8> = Vec.filled<u8>(n, 0u8)
+                let _: u64 = std.slice.copy_bytes(mut copy_rep.view_of_mut(), buf)
+                if preserve_immediate && n >= 8u64 {
+                    let nf: u16 = wire.get_u16_le(copy_rep.view_of(), 6u64) | ING_FLAG_PLAYER_EDIT
+                    wire.put_u16_le(mut copy_rep.view_of_mut(), 6u64, nf)
+                }
+                aux.pending_terrain_ops[prev_idx].op_mode = op_mode
+                aux.pending_terrain_ops[prev_idx].raw = move copy_rep
+                aux.pending_terrain_bytes = base_bytes + n
+                rt_gl_aux_terrain_queue_index_push(mut aux, prev_idx, op_mode, dim, sx, sy, sz)
+                return
+            }
+            rt_gl_aux_terrain_queue_remove_at(mut aux, prev_idx)
+        }
+    }
     let _overflow_cleared: bool = rt_gl_aux_terrain_queue_trim_for(mut aux, n)
     let copy: Vec<u8> = Vec.filled<u8>(n, 0u8)
     let _: u64 = std.slice.copy_bytes(mut copy.view_of_mut(), buf)
+    if preserve_immediate && n >= 8u64 {
+        let nf: u16 = wire.get_u16_le(copy.view_of(), 6u64) | ING_FLAG_PLAYER_EDIT
+        wire.put_u16_le(mut copy.view_of_mut(), 6u64, nf)
+    }
     aux.pending_terrain_bytes += n
+    let new_idx: u64 = aux.pending_terrain_ops.len()
     aux.pending_terrain_ops.push(RtPendingTerrainOp {
         raw: move copy,
         op_mode: op_mode,
@@ -3269,6 +3420,7 @@ priv fn rt_gl_aux_terrain_enqueue_record(buf: [u8]) needs { RtC } {
         cy: sy,
         cz: sz,
     })
+    rt_gl_aux_terrain_queue_index_push(mut aux, new_idx, op_mode, dim, sx, sy, sz)
 }
 
 priv fn rt_gl_aux_terrain_apply_record_to_pipe(
@@ -3437,7 +3589,14 @@ priv fn rt_gl_aux_terrain_requeue_tail(
             rt_pending_terrain_op_empty(),
         )
         aux.pending_terrain_bytes += rem_op.raw.len()
+        let dst_idx: u64 = aux.pending_terrain_ops.len()
+        let rm: u8 = rem_op.op_mode
+        let rd: i32 = rem_op.dim
+        let rx: i32 = rem_op.cx
+        let ry: i32 = rem_op.cy
+        let rz: i32 = rem_op.cz
         aux.pending_terrain_ops.push(move rem_op)
+        rt_gl_aux_terrain_queue_index_push(mut aux, dst_idx, rm, rd, rx, ry, rz)
         ri += 1u64
     }
 }
@@ -3536,6 +3695,7 @@ priv fn rt_gl_aux_terrain_replay_pending_capped(
         Vec.new<RtPendingTerrainOp>(),
     )
     aux.pending_terrain_bytes = 0u64
+    rt_gl_aux_terrain_queue_clear_index(mut aux)
     let limit: u64 = std.num.min<u64>(ops.len(), max_ops)
     let has_load: bool = rt_gl_aux_terrain_ops_has_load(ops, limit)
     let sky: Vec<u8> = if has_load { Vec.filled<u8>(2048u64, 0u8) } else { Vec.new<u8>() }
@@ -3588,6 +3748,7 @@ priv fn rt_gl_aux_terrain_replay_pending_timed(
         Vec.new<RtPendingTerrainOp>(),
     )
     aux.pending_terrain_bytes = 0u64
+    rt_gl_aux_terrain_queue_clear_index(mut aux)
     let limit: u64 = ops.len()
     let has_load: bool = rt_gl_aux_terrain_ops_has_load(ops, limit)
     let sky: Vec<u8> = if has_load { Vec.filled<u8>(2048u64, 0u8) } else { Vec.new<u8>() }
@@ -5352,6 +5513,17 @@ priv fn rt_gl_aux_apply_agent_key_mirror(
     let aux: RtGlAux = std.hot.box_take<RtGlAux>(h)
     defer std.hot.box_put<RtGlAux>(h, move aux)
     let _: u32 = rt_gl_aux_terrain_resync_from_core(mut aux, core)
+    if aux.terrain_pending_dropped_loads > aux.terrain_pending_warned_drops {
+        let dropped: u64 = aux.terrain_pending_dropped_loads
+        aux.terrain_pending_warned_drops = dropped
+        agent.record_log(
+            mut core.agent,
+            1u8,
+            "runtime",
+            "TERRAIN_PENDING_OVERFLOW: evicted ${dropped} queued terrain load op(s) at cap",
+            "",
+        )
+    }
 
     let desired: [u64; 8] = [0u64; 8]
     let any_desired: bool = false

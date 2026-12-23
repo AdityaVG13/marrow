@@ -17319,3 +17319,139 @@ test "v274_rt_terrain_async_frame_dispatch_immediate_lane_and_zero_pool_fallback
     assert gl_api.mock_gl_is_clean(mock)
 }
 
+test "v275_rt_terrain_pending_queue_8000_unique_zero_drops_dedup_and_headroom" {
+    let mock: std.sync.Shared<std.sync.Mutex<gl_api.MockGlState>> = gl_api.mock_gl_new()
+    defer gl_api.mock_gl_close(move mock)
+    provide { RtC } {
+        provide { gl_api.MockGlDispatch(mock) } {
+            rt_gl_aux_reset_offline()
+            defer rt_gl_aux_destroy_gpu()
+
+            assert RT_TERRAIN_PENDING_MAX_OPS == 32768u64
+            assert RT_TERRAIN_PENDING_MAX_BYTES == 128u64 * 1024u64 * 1024u64
+            assert RT_TERRAIN_FLUSH_MAX_OPS == 512u64
+            assert RT_TERRAIN_REPLAY_MIN_OPS == 64u64
+            assert RT_TERRAIN_REPLAY_TIME_BUDGET_NS == 4_000_000u64
+            assert rt_gl_aux_terrain_pending_headroom() == 32768u32
+
+            let pack: Vec<u8> = v123_build_mmdl2_cube_pack(4u32, 1u32, 2u32)
+            let crc: u32 = std.hash.crc32(pack.view_of())
+            assert rt_gl_aux_stage_mmdl2_bytes(move pack, crc)
+
+            // 1. In-place deduplication for the same (dim, sx, sy, sz) keeps only the latest
+            //    snapshot while preserving ING_FLAG_PLAYER_EDIT priority.
+            let dup_rec: [u8; 40] = [0u8; 40]
+            wire.put_u32_le(mut dup_rec, 0u64, 40u32)
+            dup_rec[4u64] = ING_OP_UNIFORM
+            wire.put_u16_le(mut dup_rec, 6u64, (15u16 << 4u16) | ING_FLAG_PLAYER_EDIT)
+            wire.put_i32_le(mut dup_rec, 8u64, 0i32)
+            wire.put_i32_le(mut dup_rec, 12u64, 1i32)
+            wire.put_i32_le(mut dup_rec, 16u64, 2i32)
+            wire.put_i32_le(mut dup_rec, 20u64, 3i32)
+            wire.put_u16_le(mut dup_rec, 24u64, 1u16)
+            wire.put_u16_le(mut dup_rec, 32u64, 1u16)
+            rt_gl_aux_terrain_enqueue_record(dup_rec)
+
+            let di: u32 = 0u32
+            while di < 500u32 {
+                wire.put_u16_le(mut dup_rec, 6u64, 15u16 << 4u16)
+                wire.put_u16_le(mut dup_rec, 32u64, if di == 499u32 { 2u16 } else { 1u16 })
+                rt_gl_aux_terrain_enqueue_record(dup_rec)
+                di += 1u32
+            }
+            assert rt_gl_aux_terrain_pending_headroom() == 32767u32
+            let ah: u64 = rt_gl_aux_handle()
+            let a_dup: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a_dup.pending_terrain_ops.len() == 1u64
+            assert a_dup.pending_terrain_bytes == 40u64
+            assert a_dup.terrain_pending_dropped_loads == 0u64
+            assert wire.get_u16_le(a_dup.pending_terrain_ops[0u64].raw.view_of(), 32u64) == 2u16
+            assert (wire.get_u16_le(a_dup.pending_terrain_ops[0u64].raw.view_of(), 6u64) & ING_FLAG_PLAYER_EDIT) != 0u16
+            std.hot.box_put<RtGlAux>(ah, move a_dup)
+
+            // 2. Unload-vs-load ordering: neither UNLOAD_SEC nor UNLOAD_COL lets a later load
+            //    overwrite a pre-unload load in place.
+            let ul_sec: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_SEC, 0i32, 1i32, 2i32, 3i32)
+            rt_gl_aux_terrain_enqueue_record(ul_sec.view_of())
+            wire.put_u16_le(mut dup_rec, 32u64, 1u16)
+            rt_gl_aux_terrain_enqueue_record(dup_rec)
+            let ul_col: Vec<u8> = test_build_unload_ingest_rec(ING_OP_UNLOAD_COL, 0i32, 1i32, 0i32, 3i32)
+            rt_gl_aux_terrain_enqueue_record(ul_col.view_of())
+            wire.put_u16_le(mut dup_rec, 32u64, 2u16)
+            rt_gl_aux_terrain_enqueue_record(dup_rec)
+            let a_ord: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a_ord.pending_terrain_ops.len() == 5u64
+            assert a_ord.pending_terrain_ops[1u64].op_mode == ING_OP_UNLOAD_SEC
+            assert a_ord.pending_terrain_ops[3u64].op_mode == ING_OP_UNLOAD_COL
+            assert wire.get_u16_le(a_ord.pending_terrain_ops[4u64].raw.view_of(), 32u64) == 2u16
+            std.hot.box_put<RtGlAux>(ah, move a_ord)
+
+            // Initialize terrain_pipe and replay those 5 ordered ops (section (1,2,3) survives).
+            assert rt_gl_aux_terrain_pipe_sync_and_rebuild(true, true, 0.0f64, 0.0f64, 0.0f64, 1u32)
+            assert v123_terrain_active_sections() == 1u32
+            assert rt_gl_aux_terrain_pending_headroom() == 32768u32
+            assert rt_gl_aux_terrain_on_world_unload(true, 0i32) is .Some(false)
+
+            // 3. Enqueue 8,000 unique section loads interleaved with small flush steps: 0 drops.
+            let rec: [u8; 40] = [0u8; 40]
+            wire.put_u32_le(mut rec, 0u64, 40u32)
+            rec[4u64] = ING_OP_UNIFORM
+            wire.put_u16_le(mut rec, 6u64, 15u16 << 4u16)
+            wire.put_i32_le(mut rec, 8u64, 0i32)
+            wire.put_u16_le(mut rec, 24u64, 1u16)
+            wire.put_u16_le(mut rec, 32u64, 1u16)
+            let count: i32 = 8000i32
+            let i: i32 = 0i32
+            while i < count {
+                let sx: i32 = i % 20i32
+                let sy: i32 = (i / 20i32) % 20i32
+                let sz: i32 = i / 400i32
+                wire.put_i32_le(mut rec, 12u64, sx)
+                wire.put_i32_le(mut rec, 16u64, sy)
+                wire.put_i32_le(mut rec, 20u64, sz)
+                rt_gl_aux_terrain_enqueue_record(rec)
+                if (i & 1023i32) == 1023i32 {
+                    let ul_flag: bool = false
+                    let _: bool = rt_gl_aux_terrain_flush_if_live(mut ul_flag)
+                }
+                i += 1i32
+            }
+            // Also push duplicate updates across the still-queued tail and confirm in-place overwrite.
+            let a_mid: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            let mid_len: u64 = a_mid.pending_terrain_ops.len()
+            assert mid_len > 0u64
+            let tail_op_sx: i32 = a_mid.pending_terrain_ops[mid_len - 1u64].cx
+            let tail_op_sy: i32 = a_mid.pending_terrain_ops[mid_len - 1u64].cy
+            let tail_op_sz: i32 = a_mid.pending_terrain_ops[mid_len - 1u64].cz
+            std.hot.box_put<RtGlAux>(ah, move a_mid)
+            wire.put_i32_le(mut rec, 12u64, tail_op_sx)
+            wire.put_i32_le(mut rec, 16u64, tail_op_sy)
+            wire.put_i32_le(mut rec, 20u64, tail_op_sz)
+            wire.put_u16_le(mut rec, 32u64, 2u16)
+            rt_gl_aux_terrain_enqueue_record(rec)
+            let a_mid2: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a_mid2.pending_terrain_ops.len() == mid_len
+            assert wire.get_u16_le(a_mid2.pending_terrain_ops[mid_len - 1u64].raw.view_of(), 32u64) == 2u16
+            std.hot.box_put<RtGlAux>(ah, move a_mid2)
+
+            // Replay every remaining queued op (with max_rebuild_sections = 0 so replay is tested directly).
+            let _: bool = rt_gl_aux_terrain_pipe_sync_and_rebuild(true, false, 0.0f64, 0.0f64, 0.0f64, 0u32)
+            assert rt_gl_aux_terrain_pending_headroom() == 32768u32
+            let a_end: RtGlAux = std.hot.box_take<RtGlAux>(ah)
+            assert a_end.pending_terrain_ops.len() == 0u64
+            assert a_end.terrain_pending_dropped_loads == 0u64
+            let opt_tp: Option<gpu.VesselTerrainPipeline> =
+                std.mem.replace<Option<gpu.VesselTerrainPipeline>>(mut a_end.terrain_pipe, .None)
+            if opt_tp is .Some(tp) {
+                assert tp.scheduler.len() == 8000u64
+                a_end.terrain_pipe = .Some(move tp)
+            } else {
+                assert false
+            }
+            std.hot.box_put<RtGlAux>(ah, move a_end)
+        }
+    }
+    assert gl_api.mock_gl_is_balanced(mock)
+    assert gl_api.mock_gl_is_clean(mock)
+}
+
