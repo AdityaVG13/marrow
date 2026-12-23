@@ -1468,6 +1468,8 @@ priv struct EhkLiveBox {
     pub render_atlas: EioRenderAtlas
     /// Hash key of the last successfully applied atlas manifest (`0` when unset).
     pub render_atlas_hash: u64
+    /// Cached `EioRenderAtlas.uv_sig(render_atlas)` (`0` when recomputation is needed).
+    priv render_atlas_uv_sig: u64
     /// `true` once an existing atlas manifest has been probed/synced for this box.
     pub render_atlas_synced: bool
     /// `true` once unbound backing PNG textures for `render_atlas` have been uploaded.
@@ -1561,6 +1563,7 @@ priv fn ehk_fresh_box(gen: u64) -> EhkLiveBox {
         render_cache: EioRenderCache.new()
         render_atlas: EioRenderAtlas.full()
         render_atlas_hash: 0u64
+        render_atlas_uv_sig: 0u64
         render_atlas_synced: false
         render_textures_synced: false
         port_eps: Vec.new<EhkPortEntry>()
@@ -9113,6 +9116,7 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
 }
 
 priv const EHK_HUD_HIDDEN_CFG_KEY: str = "hud.hidden"
+priv const EHK_MC_PAUSE_SCREEN_CFG_KEY: str = "ui.mc_pause_screen"
 priv const EHK_ENERGY_PATCH_KEY: str = "enderio:energy"
 
 priv fn ehk_eq_ascii_icase(a: [u8], b: [u8]) -> bool {
@@ -9141,6 +9145,55 @@ priv fn ehk_cfg_is_truthy(raw: str) -> bool {
     }
     let b: [u8] = trimmed
     ehk_eq_ascii_icase(b, "true") || ehk_eq_ascii_icase(b, "on") || ehk_eq_ascii_icase(b, "yes")
+}
+
+priv fn ehk_mc_pause_screen_open() -> bool needs { marrow.Core } {
+    ehk_cfg_is_truthy(marrow.Core.cfg_get_str(EHK_MC_PAUSE_SCREEN_CFG_KEY, "0"))
+}
+
+priv fn ehk_player_in_list(ids: [u32], lim: u64, target: u32) -> bool {
+    let i: u64 = 0u64
+    while i < lim {
+        if ids[i] == target {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn ehk_resolve_live_player_id(preferred: u64, fallback_local: u64) -> u32 needs { marrow.WorldRead } {
+    let pref32: u32 = if preferred != 0u64 && preferred <= std.u32.MAX.to_u64() {
+        preferred.to_u32()
+    } else {
+        0u32
+    }
+    let fb32: u32 = if fallback_local != 0u64 && fallback_local <= std.u32.MAX.to_u64() {
+        fallback_local.to_u32()
+    } else {
+        0u32
+    }
+    let ids: [u32; 256] = [0u32; 256]
+    let n: u32 = marrow.WorldRead.player_list(mut ids)
+    let lim: u64 = if n.to_u64() < ids.len() { n.to_u64() } else { ids.len() }
+    if lim > 0u64 {
+        if pref32 != 0u32 && ehk_player_in_list(ids, lim, pref32) {
+            return pref32
+        }
+        if fb32 != 0u32 && ehk_player_in_list(ids, lim, fb32) {
+            return fb32
+        }
+        if ids[0u64] != 0u32 {
+            return ids[0u64]
+        }
+    }
+    if pref32 != 0u32 {
+        pref32
+    } else if fb32 != 0u32 {
+        fb32
+    } else {
+        1u32
+    }
 }
 
 priv fn ehk_render_cache_has_handles(cache: EioRenderCache) -> bool {
@@ -9259,7 +9312,8 @@ pub fn on_hud_2d() -> (f32, f32) needs { marrow.Core, marrow.UiV2, marrow.Input,
             }
             ehk_ensure_input_loaded(mut box_val)
             box_val.live.state.dark = marrow.Save.cfg_get(EIO_CFG_DARK_THEME, "0") == "1"
-            let sync_pid: u32 = if sess.player_id != 0u64 { sess.player_id.to_u32() } else { 1u32 }
+            let ev_pid: u64 = marrow.Core.event_context().player_id.to_u64()
+            let sync_pid: u32 = ehk_resolve_live_player_id(sess.player_id, ev_pid)
             let iw: i32 = if vp_w > 0.0f32 && std.f32.is_finite(vp_w) {
                 if vp_w >= 2_147_483_520.0f32 { 2_147_483_520i32 } else { vp_w.to_i32() }
             } else { 0i32 }
@@ -10183,6 +10237,9 @@ priv fn ehk_block_break_step() -> (bool, u32) needs { marrow.Core, marrow.WorldR
 /// of the 26 core/extended Ender IO screens, emits refunds, and notifies `WorldWrite.open_screen`.
 pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
     let _tick: u64 = marrow.Core.tick()
+    if ehk_mc_pause_screen_open() {
+        return false
+    }
     let .Some((ev, from_live)) = ehk_find_block_event(EIO_BLOCK_OP_INTERACT) else {
         return false
     }
@@ -10195,9 +10252,13 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
             if !ehk_ensure_world_hydrated(mut box_val) {
                 return false
             }
-            let pid: u64 = if ev.player_id != 0u64 { ev.player_id } else { 1u64 }
-            let h_wrench: u64 = content.id_hash_full("enderio:yeta_wrench")
             let live_ev: marrow.EventContext = marrow.Core.event_context()
+            let pid: u64 = if ev.player_id != 0u64 {
+                ev.player_id
+            } else {
+                ehk_resolve_live_player_id(0u64, live_ev.player_id.to_u64()).to_u64()
+            }
+            let h_wrench: u64 = content.id_hash_full("enderio:yeta_wrench")
             let interact_meta: u32 = if from_live { live_ev.meta_id } else { 0u32 }
             let interact_hand: u8 = if from_live && (live_ev.hand != 0u8 || (live_ev.flags & EHK_EV_FLAG_OFFHAND) != 0u32) {
                 1u8
@@ -10226,6 +10287,9 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
                     box_val.world_checked = true
                     box_val.world_status = EhkWorldStatus.Loaded
                     box_val.live.dirty = true
+                    if ehk_read_active_session().is_some() {
+                        ehk_pull_player_inv_cache(mut box_val, pid.to_u32())
+                    }
                     marrow.Save.mark_dirty()
                 }
                 return ext_ok
@@ -10238,6 +10302,9 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
                 if ehk_ext_place(mut box_val, ev.dim, ev.x, ev.y, ev.z, hydrate_bhash, 0i64) is .Some(true) {
                     ehk_commit_placed_block(mut box_val, ev.dim, ev.x, ev.y, ev.z)
                     if ehk_ext_interact(mut box_val, ev, pid, h_wrench, interact_meta, interact_hand) is .Some(ext_ok) {
+                        if ext_ok && ehk_read_active_session().is_some() {
+                            ehk_pull_player_inv_cache(mut box_val, pid.to_u32())
+                        }
                         return ext_ok
                     }
                 }
@@ -10280,6 +10347,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
                         active: true,
                     })
                     box_val.sess_synced = true
+                    ehk_pull_player_inv_cache(mut box_val, pid.to_u32())
                     let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), EIO_SCREEN_STONEWORKS_FACTORY.to_u16(), ev.dim, ev.x, ev.y, ev.z)
                     return true
                 }
@@ -10377,6 +10445,7 @@ pub fn on_block_interact() -> bool needs { marrow.Core, marrow.WorldRead, marrow
                     active: true,
                 })
                 box_val.sess_synced = true
+                let _: u32 = eio_sync_player_inv(pid.to_u32(), mut box_val.live.host.base.container, false)
                 let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), sid.to_u16(), ev.dim, ev.x, ev.y, ev.z)
             }
             if out.consume_held > 0i32 && eio_conduit_from_item_hash(ev.held_item_hash).is_some() {
@@ -10692,6 +10761,7 @@ priv fn ehk_ensure_render_atlas_and_textures(mut box_val: EhkLiveBox) needs { ma
             return
         }
         box_val.render_atlas_synced = true
+        let prev_hash: u64 = box_val.render_atlas_hash
         if eio_sync_render_atlas_from_assets(
             mut box_val.render_atlas,
             mut box_val.render_cache,
@@ -10700,6 +10770,9 @@ priv fn ehk_ensure_render_atlas_and_textures(mut box_val: EhkLiveBox) needs { ma
         ) {
             EioRenderCache.clear_texture_bindings(mut box_val.render_cache)
             box_val.render_textures_synced = false
+            box_val.render_atlas_uv_sig = 0u64
+        } else if box_val.render_atlas_hash != prev_hash {
+            box_val.render_atlas_uv_sig = 0u64
         }
     }
     if !box_val.render_textures_synced && box_val.render_atlas_hash != 0u64 {
@@ -10745,11 +10818,15 @@ pub fn on_world_render_instanced() -> u32 needs { marrow.Core, marrow.GpuV2, mar
             if yeta_mask != YETA_MASK_ALL {
                 frame = EioRenderFrame.with_yeta(move frame, yeta_mask, .DimOthers)
             }
-            let stats: EioRenderStats = eio_submit_world_render(
+            if box_val.render_atlas_uv_sig == 0u64 {
+                box_val.render_atlas_uv_sig = EioRenderAtlas.uv_sig(box_val.render_atlas)
+            }
+            let stats: EioRenderStats = erw_submit_world_render_with_sig(
                 mut box_val.render_cache,
                 box_val.live.state,
                 box_val.render_atlas,
                 frame,
+                box_val.render_atlas_uv_sig,
             )
             stats.opaque_instances
                 + stats.cutout_instances

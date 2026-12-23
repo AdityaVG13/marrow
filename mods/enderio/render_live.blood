@@ -589,6 +589,56 @@ priv fn erw_resolve_textures(
     }
 }
 
+priv fn erw_merge_texture_asset_at(
+    mut list: Vec<ErwTextureAssetEntry>,
+    idx: u64,
+    asset_path: str,
+    from_oversized_page: bool,
+) {
+    if list[idx].asset_path.len() == 0u64 && asset_path.len() > 0u64 {
+        list[idx].asset_path = asset_path.clone()
+    }
+    if !from_oversized_page {
+        list[idx].from_oversized_page = false
+    }
+}
+
+priv fn erw_register_texture_asset_indexed(
+    mut list: Vec<ErwTextureAssetEntry>,
+    mut index: Map<u64, u64>,
+    tex: EioSpriteTexture,
+    asset_path: str,
+    from_oversized_page: bool,
+) {
+    if EioSpriteTexture.is_default(tex) {
+        return
+    }
+    let kh: u64 = erw_hash_sprite_texture(0u64, tex)
+    if index.lookup(kh) is .Some(existing_idx) {
+        if existing_idx < list.len() && list[existing_idx].tex == tex {
+            erw_merge_texture_asset_at(mut list, existing_idx, asset_path, from_oversized_page)
+            return
+        }
+        let i: u64 = 0u64
+        while i < list.len() {
+            if list[i].tex == tex {
+                erw_merge_texture_asset_at(mut list, i, asset_path, from_oversized_page)
+                return
+            }
+            i += 1u64
+        }
+    }
+    let ni: u64 = list.len()
+    list.push(ErwTextureAssetEntry {
+        tex: tex,
+        asset_path: asset_path.clone(),
+        from_oversized_page: from_oversized_page,
+    })
+    if index.lookup(kh).is_none() {
+        index.insert(kh, ni)
+    }
+}
+
 priv fn erw_register_texture_asset_ex(
     mut list: Vec<ErwTextureAssetEntry>,
     tex: EioSpriteTexture,
@@ -601,12 +651,7 @@ priv fn erw_register_texture_asset_ex(
     let i: u64 = 0u64
     while i < list.len() {
         if list[i].tex == tex {
-            if list[i].asset_path.len() == 0u64 && asset_path.len() > 0u64 {
-                list[i].asset_path = asset_path.clone()
-            }
-            if !from_oversized_page {
-                list[i].from_oversized_page = false
-            }
+            erw_merge_texture_asset_at(mut list, i, asset_path, from_oversized_page)
             return
         }
         i += 1u64
@@ -1140,6 +1185,7 @@ priv fn erw_parse_manifest_inner(raw: [u8], fallback: mesh.SpriteUv) -> Option<E
     let entries: Vec<EioSpriteUvEntry> = Vec.new<EioSpriteUvEntry>()
     let entry_textures: Vec<EioSpriteTexture> = Vec.new<EioSpriteTexture>()
     let tex_assets: Vec<ErwTextureAssetEntry> = Vec.new<ErwTextureAssetEntry>()
+    let tex_asset_idx: Map<u64, u64> = Map.new<u64, u64>()
     let seen: Map<u64, bool> = Map.new<u64, bool>()
     let has_eio: bool = false
     if sprites_opt is .Some(sp_cur) {
@@ -1155,11 +1201,11 @@ priv fn erw_parse_manifest_inner(raw: [u8], fallback: mesh.SpriteUv) -> Option<E
                             entries.push(entry)
                             entry_textures.push(tex)
                             if from_oversized {
-                                erw_register_texture_asset_ex(mut tex_assets, tex, sp_asset, true)
+                                erw_register_texture_asset_indexed(mut tex_assets, mut tex_asset_idx, tex, sp_asset, true)
                             } else {
                                 let pu: u64 = tex.page.to_u64()
                                 let ap: str = if pu < page_assets.len() { page_assets[pu].clone() } else { "" }
-                                erw_register_texture_asset(mut tex_assets, tex, ap)
+                                erw_register_texture_asset_indexed(mut tex_assets, mut tex_asset_idx, tex, ap, false)
                             }
                             if is_eio {
                                 has_eio = true
@@ -1183,7 +1229,7 @@ priv fn erw_parse_manifest_inner(raw: [u8], fallback: mesh.SpriteUv) -> Option<E
                             seen.insert(entry.sprite_hash, true)
                             entries.push(entry)
                             entry_textures.push(tex)
-                            erw_register_texture_asset(mut tex_assets, tex, asset_path)
+                            erw_register_texture_asset_indexed(mut tex_assets, mut tex_asset_idx, tex, asset_path, false)
                             if is_eio {
                                 has_eio = true
                             }
@@ -4721,6 +4767,16 @@ pub fn eio_submit_world_render(
     atlas: EioRenderAtlas,
     frame: EioRenderFrame,
 ) -> EioRenderStats needs { marrow.GpuV2 } {
+    erw_submit_world_render_with_sig(mut cache, state, atlas, frame, EioRenderAtlas.uv_sig(atlas))
+}
+
+priv fn erw_submit_world_render_with_sig(
+    mut cache: EioRenderCache,
+    state: EnderIoModState,
+    atlas: EioRenderAtlas,
+    frame: EioRenderFrame,
+    atlas_sig: u64,
+) -> EioRenderStats needs { marrow.GpuV2 } {
     let stats: EioRenderStats = EioRenderStats.zero()
     erw_drain_pending_unregister(mut cache)
     if !std.f64.is_finite(frame.camera.x)
@@ -4738,7 +4794,6 @@ pub fn eio_submit_world_render(
     let safe_time: f64 = if std.f64.is_finite(frame.time_sec) { frame.time_sec } else { 0.0f64 }
 
     erw_begin_frame(mut cache)
-    let atlas_sig: u64 = EioRenderAtlas.uv_sig(atlas)
     if cache.last_atlas_sig != 0u64 && cache.last_atlas_sig != atlas_sig {
         EioRenderCache.invalidate_all(mut cache)
         erw_clear_keyed_meshes(mut cache)

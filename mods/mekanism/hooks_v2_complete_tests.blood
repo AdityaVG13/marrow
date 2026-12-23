@@ -419,16 +419,19 @@ test "mek_v2_full_live_vertical_slice_lifecycle" {
         on_hud_2d()
         assert marrow.Save.cfg_get("jei.open_category", "") == "mekanism:enriching"
 
-        // Press Escape in on_hud_2d -> closes screen via WorldWrite.close_screen() (no spurious open_screen(0))
+        // Press Escape -> on_hud_2d keeps screen open so host screen state stays intact until on_client_tick closes it
         let screen_events_before_esc: u64 = mhvt_screen_events_len(sim)
         marrow.sim_advance_frame(sim)
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
         on_hud_2d()
+        assert mek_live_active_screen() != .None
+        assert on_client_tick()
         assert mek_live_active_screen() == .None
         assert mhvt_screen_events_len(sim) == screen_events_before_esc
         let (esc_open, esc_id, esc_grab): (bool, u32, bool) = mhvt_gui_screen_state(sim)
         assert !esc_open && esc_id == 0u32 && esc_grab
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        let _: bool = on_client_tick()
 
         // Open DigitalMiner & click Start
         mhvt_interact_ev(sim, 0i32, 14i32, 64i32, 0i32, world_pool.FACE_NORTH, 0u32, 0u64)
@@ -1208,13 +1211,20 @@ test "mek_on_hud_2d_escape_calls_worldwrite_close_screen" {
         })
         let evs_before: u64 = mhvt_screen_events_len(sim)
         marrow.sim_advance_frame(sim)
+        std.sync.Shared.with_mutex<marrow.SimState, ()>(sim, |mut st: marrow.SimState| { st.event_cancelled = false })
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, true)
         on_hud_2d()
+        assert mek_live_active_screen() != .None
+        let (hud_open, _, _): (bool, u32, bool) = mhvt_gui_screen_state(sim)
+        assert hud_open
+        on_input()
         assert mek_live_active_screen() == .None
         assert mhvt_screen_events_len(sim) == evs_before
         let (is_open, sid, grabbed): (bool, u32, bool) = mhvt_gui_screen_state(sim)
         assert !is_open && sid == 0u32 && grabbed
+        assert std.sync.Shared.with_mutex<marrow.SimState, bool>(sim, |mut st: marrow.SimState| -> bool { st.event_cancelled })
         marrow.sim_set_key(sim, marrow.KEY_ESCAPE, false)
+        let _: bool = on_client_tick()
         on_shutdown()
     }
 }
@@ -1364,6 +1374,14 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
     let sim2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     defer marrow.sim_close(move sim2)
     let _p18: ai.EntityId = marrow.sim_add_player(sim2, 18u32, 0i32, marrow.Vec3d { x: 4.5f64, y: 64.0f64, z: 2.0f64 })
+    let cobble_raw: u64 = content.id_hash("minecraft", "cobblestone")
+    provide { marrow.SimHostV2(sim2) } {
+        assert marrow.WorldWrite.set_player_slot(18u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(cobble_raw),
+            amount: 16i64,
+            aux_val: 0u64,
+        })
+    }
     mhvt_set_viewport(sim2, 640i32, 360i32)
     let hg_hash: u64 = content.id_hash("mekanismgenerators", "heat_generator")
     let mi_hash: u64 = content.id_hash("mekanism", "metallurgic_infuser")
@@ -1376,6 +1394,16 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
 
         mhvt_interact_ev_as(sim2, 18u32, 0i32, 4i32, 64i32, 0i32, hg_hash, 0u32, 0u64)
         assert mek_live_active_screen() == .Machine
+        // Hotbar slot 0 (UI index 27) is synced immediately on on_block_interact after rejoin.
+        let h_imm: u64 = mhvt_load_handle()
+        match std.hot.try_box_claim<MekLiveState>(h_imm) {
+            .Claimed { value } => {
+                assert value.state.ui.player_inv_keys[27u64] == cobble_raw
+                assert value.state.ui.player_inv_amounts[27u64] == 16i64
+                let _: Option<MekLiveState> = std.hot.try_box_put<MekLiveState>(h_imm, move value)
+            },
+            _ => { assert false; return },
+        }
         let (opened_p18, grab1): (bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool)>(sim2, |mut s: marrow.SimState| -> (bool, bool) {
             let last_ok: bool = if s.screens.len() > 0u64 {
                 let ev: marrow.ScreenEvent = s.screens[s.screens.len() - 1u64]
@@ -1390,12 +1418,16 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
         // Render after rejoin: coal icon keeps its canonical 64-bit hash and backdrop uses UiLayer.Bg.
         marrow.sim_advance_frame(sim2)
         on_hud_2d()
-        let (saw_coal, saw_bg): (bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool)>(sim2, |mut s: marrow.SimState| -> (bool, bool) {
+        let (saw_coal, saw_hb, saw_bg): (bool, bool, bool) = std.sync.Shared.with_mutex<marrow.SimState, (bool, bool, bool)>(sim2, |mut s: marrow.SimState| -> (bool, bool, bool) {
             let sc: bool = false
+            let shb: bool = false
             let i: u64 = 0u64
             while i < s.item_draws.len() {
                 if s.item_draws[i].id == "mgs.mach.in" && s.item_draws[i].stack.key == coal_raw && s.item_draws[i].stack.count == 63u32 {
                     sc = true
+                }
+                if s.item_draws[i].id == "mgs.inv.27" && s.item_draws[i].stack.key == cobble_raw && s.item_draws[i].stack.count == 16u32 {
+                    shb = true
                 }
                 i += 1u64
             }
@@ -1408,9 +1440,9 @@ test "mek_hooks_v2_rejoin_new_player_id_opens_machines_and_lazy_hydrates" {
                 }
                 j += 1u64
             }
-            (sc, sb)
+            (sc, shb, sb)
         })
-        assert saw_coal && saw_bg
+        assert saw_coal && saw_hb && saw_bg
 
         // Also open the saved Metallurgic Infuser as entity ID 18.
         mhvt_interact_ev_as(sim2, 18u32, 0i32, 6i32, 64i32, 0i32, mi_hash, 0u32, 0u64)
@@ -1506,10 +1538,14 @@ test "mek_hooks_v2_escape_single_tap_on_input_client_tick_and_hud" {
         assert !on_client_tick()
         assert mek_live_active_screen() == .Machine
 
-        // 6. Fresh single-tap Escape on next frame in on_hud_2d dismisses immediately.
+        // 6. Fresh single-tap Escape in on_hud_2d leaves screen open until on_client_tick dismisses it.
         marrow.sim_advance_frame(sim)
         marrow.sim_tap_key(sim, marrow.KEY_ESCAPE)
         on_hud_2d()
+        assert mek_live_active_screen() == .Machine
+        let (ho_mid, _, _): (bool, u32, bool) = mhvt_gui_screen_state(sim)
+        assert ho_mid
+        assert on_client_tick()
         assert mek_live_active_screen() == .None
         let (ho, hid, hgrab): (bool, u32, bool) = mhvt_gui_screen_state(sim)
         assert !ho && hid == 0u32 && hgrab

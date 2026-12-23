@@ -3938,3 +3938,133 @@ test "hv2_sneak_interact_pass_conduit_rejoin_and_stirling_reclaim" {
 
     provide { marrow.SimHostV2(s) } { on_shutdown() }
 }
+
+test "hv2_pause_guard_and_rejoin_hotbar_sync" {
+    let s1: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s1)
+    marrow.sim_set_active_mod_slot(s1, HV2_SLOT_EIO)
+    let _p1: ai.EntityId = marrow.sim_add_player(s1, HV2_PID, 0i32, marrow.Vec3d { x: 14.5f64, y: 110.0f64, z: -86.5f64 })
+    marrow.sim_set_camera_pose(s1, hv2_cam(0i32, 14.5f64, 111.5f64, -85.5f64, 0.0f32, 0.0f32))
+    provide { marrow.SimHostV2(s1) } { on_init() }
+    assert hv2_place(s1, 14i32, 110i32, -88i32, "enderio:alloy_smelter")
+
+    // 1. While ui.mc_pause_screen is "1", on_block_interact must not open the Alloy Smelter GUI.
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s1, |mut st_m: marrow.SimState| {
+        st_m.config.insert("ui.mc_pause_screen", "1")
+    })
+    assert !hv2_interact(s1, 14i32, 110i32, -88i32, "", FACE_SOUTH, 0u32)
+    assert provide { marrow.SimHostV2(s1) } { ehk_read_active_session().is_none() }
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s1, |mut st_m: marrow.SimState| {
+        st_m.config.insert("ui.mc_pause_screen", "0")
+    })
+    assert provide { marrow.SimHostV2(s1) } { on_world_save() }
+    let wkey: u64 = save.world_save_schema_hash(EIO_WORLD_SAVE_MOD_ID)
+    let saved_blob: Vec<u8> = std.sync.Shared.with_mutex<marrow.SimState, Vec<u8>>(s1, |mut st_m: marrow.SimState| -> Vec<u8> {
+        match st_m.save_blobs.get_view(wkey) {
+            .Some(raw) => {
+                let out: Vec<u8> = Vec.with_capacity<u8>(raw.len())
+                let i: u64 = 0u64
+                while i < raw.len() {
+                    out.push(raw[i])
+                    i += 1u64
+                }
+                out
+            },
+            .None => Vec.new<u8>(),
+        }
+    })
+    assert saved_blob.len() > 0u64
+    provide { marrow.SimHostV2(s1) } { on_shutdown() }
+
+    // 2. Rejoin with new entity ID 18 and ev.player_id == 0 -> resolves live player from player_list
+    //    and syncs hotbar immediately on on_block_interact and on_hud_2d.
+    let s2: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    defer marrow.sim_close(move s2)
+    marrow.sim_set_active_mod_slot(s2, HV2_SLOT_EIO)
+    let _p18: ai.EntityId = marrow.sim_add_player(s2, 18u32, 0i32, marrow.Vec3d { x: 14.5f64, y: 110.0f64, z: -86.5f64 })
+    let diamond_raw: u64 = content.id_hash_full("minecraft:diamond")
+    marrow.sim_set_camera_pose(s2, hv2_cam(0i32, 14.5f64, 111.5f64, -85.5f64, 0.0f32, 0.0f32))
+    hv2_set_viewport(s2, 640i32, 360i32)
+    provide { marrow.SimHostV2(s2) } {
+        assert marrow.WorldWrite.set_player_slot(18u32, 0u16, marrow.StackHandle {
+            key: resource.key_from_bits(diamond_raw),
+            amount: 3i64,
+            aux_val: 0u64,
+        })
+        on_init()
+        assert marrow.Save.save_blob(wkey, saved_blob.view_of())
+        assert on_world_load()
+    }
+    marrow.sim_set_event_context(
+        s2,
+        hv2_ev(HV2_HOOK_INTERACT, 0i32, 14i32, 110i32, -88i32, FACE_SOUTH, 0u32, content.id_hash_full("enderio:alloy_smelter"), 0u64, 0u32, 0u32),
+    )
+    assert provide { marrow.SimHostV2(s2) } { on_block_interact() }
+    marrow.sim_set_event_context(s2, marrow.event_context_empty())
+    let sess_opt: Option<EioActiveSessionRecord> = provide { marrow.SimHostV2(s2) } { ehk_read_active_session() }
+    match sess_opt {
+        .Some(rec) => assert rec.player_id == 18u64,
+        .None => assert false,
+    }
+    let h2: u64 = hv2_read_box_handle(s2)
+    match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let bv: EhkLiveBox = move value
+            let found_hb: bool = false
+            let i: u64 = 0u64
+            while i < bv.live.host.base.container.defs.len() {
+                let d: storage.SlotDef = bv.live.host.base.container.defs[i]
+                if d.kind == .PlayerHotbar {
+                    let st_k: storage.SlotStack = storage.ContainerSession.get_slot(bv.live.host.base.container, d.id)
+                    if st_k.item_hash == diamond_raw && st_k.count == 3i32 {
+                        found_hb = true
+                    }
+                    break
+                }
+                i += 1u64
+            }
+            assert found_hb
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move bv)
+        },
+        _ => { assert false; return },
+    }
+    marrow.sim_advance_frame(s2)
+    provide { marrow.SimHostV2(s2) } {
+        let _: (f32, f32) = on_hud_2d()
+    }
+    let drew_hb: bool = std.sync.Shared.with_mutex<marrow.SimState, bool>(s2, |mut st_m: marrow.SimState| -> bool {
+        let ok: bool = false
+        let i: u64 = 0u64
+        while i < st_m.item_draws.len() {
+            if st_m.item_draws[i].stack.key == diamond_raw && st_m.item_draws[i].stack.count == 3u32 {
+                ok = true
+            }
+            i += 1u64
+        }
+        ok
+    })
+    assert drew_hb
+
+    // 3. Cached render_atlas_uv_sig stays populated across warm on_world_render_instanced frames.
+    let _: u32 = provide { marrow.SimHostV2(s2) } { on_world_render_instanced() }
+    let sig1: u64 = match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let sg: u64 = value.render_atlas_uv_sig
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move value)
+            sg
+        },
+        _ => 0u64,
+    }
+    assert sig1 != 0u64
+    let _: u32 = provide { marrow.SimHostV2(s2) } { on_world_render_instanced() }
+    let sig2: u64 = match std.hot.try_box_claim<EhkLiveBox>(h2) {
+        .Claimed { value } => {
+            let sg: u64 = value.render_atlas_uv_sig
+            let _: Option<EhkLiveBox> = std.hot.try_box_put<EhkLiveBox>(h2, move value)
+            sg
+        },
+        _ => 0u64,
+    }
+    assert sig2 == sig1
+    provide { marrow.SimHostV2(s2) } { on_shutdown() }
+}

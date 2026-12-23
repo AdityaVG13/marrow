@@ -5501,16 +5501,24 @@ priv fn mhk_cycle_item_mode(mut live: MekLiveState, held_hash: u64) {
 }
 
 priv fn mhk_poll_escape_press(mut live: MekLiveState, tick: u64) -> bool needs { marrow.Input } {
-    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
-    let esc_just: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
-    let was_down: bool = live.prev_escape_down
-    if !esc_just || (live.esc_tap_consumed && tick != live.esc_tap_consumed_tick) {
+    if live.esc_tap_consumed && tick != live.esc_tap_consumed_tick {
         live.esc_tap_consumed = false
     }
+    let has_open: bool = live.state.active_screen != .None
+    let esc_down: bool = marrow.Input.key_down(marrow.KEY_ESCAPE)
+    let was_down: bool = live.prev_escape_down
     let rising: bool = esc_down && !was_down
-    let tap: bool = !esc_down && !was_down && esc_just && !live.esc_tap_consumed
+    let tap: bool = false
+    if !esc_down && !was_down && (has_open || live.esc_tap_consumed) {
+        let esc_just: bool = marrow.Input.key_just_pressed(marrow.KEY_ESCAPE)
+        if !esc_just {
+            live.esc_tap_consumed = false
+        } else if has_open && !live.esc_tap_consumed {
+            tap = true
+        }
+    }
     live.prev_escape_down = esc_down
-    if (rising || tap) && live.state.active_screen != .None {
+    if (rising || tap) && has_open {
         live.esc_tap_consumed = true
         live.esc_tap_consumed_tick = tick
         return true
@@ -9459,7 +9467,11 @@ pub fn on_input() needs { marrow.Core, marrow.Input, marrow.WorldWrite, marrow.S
         .Claimed { value } => {
             let live: MekLiveState = move value
             defer mhk_release_live_state(h, true, move live)
-            if mhk_poll_escape_press(mut live, tick) && live.state.active_screen != .None {
+            let has_open: bool = live.state.active_screen != .None
+            if !has_open && !live.prev_escape_down && !live.esc_tap_consumed {
+                return
+            }
+            if mhk_poll_escape_press(mut live, tick) && has_open {
                 mhk_close_active_screen(mut live)
                 marrow.Core.cancel_event()
             }
@@ -9516,10 +9528,11 @@ pub fn on_server_tick() -> u64 needs { marrow.Core, marrow.WorldRead, marrow.Wor
 
 /// Canonical SDK v2 `HOOK_HUD_2D` entrypoint (`bmod_entry`): syncs the 36 live player inventory
 /// slots, renders all 35 `gui_sdk.blood` screens + 24 standalone variants + radiation HUD strictly
-/// via `marrow.UiV2`, handles rising-edge `KEY_ESCAPE` dismissal, and dispatches every
-/// `MekGuiSdkActionKind` variant against the resident `std.hot` `MekLiveState`.
+/// via `marrow.UiV2`, and dispatches every `MekGuiSdkActionKind` variant against the resident
+/// `std.hot` `MekLiveState`. `KEY_ESCAPE` dismissal stays in `on_input` and `on_client_tick` so
+/// host screen state remains intact until synthetic input suppression runs.
 pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldRead, marrow.WorldWrite, marrow.Save } {
-    let tick: u64 = marrow.Core.tick()
+    let _tick: u64 = marrow.Core.tick()
     match mhk_acquire_live_state() {
         .Busy => {},
         .Ready { handle, persisted, state } => {
@@ -9527,15 +9540,13 @@ pub fn on_hud_2d() needs { marrow.Core, marrow.UiV2, marrow.Input, marrow.WorldR
             defer mhk_release_live_state(handle, persisted, move live)
             let lmb_down: bool = (marrow.Input.mouse_buttons() & 1u32) != 0u32
             live.prev_lmb_down = lmb_down
-            let esc_tapped: bool = mhk_poll_escape_press(mut live, tick)
-            if esc_tapped || live.state.active_screen != .None || live.pending_host_open_screen {
-                mhk_sync_local_player_id(mut live, 0u64, false)
+            if live.state.active_screen != .None || live.pending_host_open_screen {
+                let ev_pid: u64 = marrow.Core.event_context().player_id.to_u64()
+                mhk_sync_local_player_id(mut live, ev_pid, false)
             }
             let pid_u32: u32 = mhk_active_player_id_u32(live)
             mhk_flush_pending_player_inv(mut live)
-            if esc_tapped && live.state.active_screen != .None {
-                mhk_close_active_screen(mut live)
-            } else if live.pending_host_close_screen {
+            if live.pending_host_close_screen {
                 live.pending_host_close_screen = false
                 if live.state.active_screen == .None {
                     let _: bool = marrow.WorldWrite.close_screen()
@@ -10083,6 +10094,7 @@ pub fn on_block_interact() needs { marrow.Core, marrow.WorldRead, marrow.WorldWr
                     live.gui_sdk.module_tweaker_mode = false
                     live.pending_host_open_screen = false
                     live.pending_host_close_screen = false
+                    let _: u32 = mek_sync_player_inv_snapshot(mut live.state, pid.to_u32())
                     let _: Option<MekGuiSdkVariant> = mhk_sync_gui_variant(mut live)
                 }
                 let _: bool = marrow.WorldWrite.open_screen(pid.to_u32(), screen_id, ev.dim, ev.x, ev.y, ev.z)
