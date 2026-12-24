@@ -1,0 +1,109 @@
+# Marrow v3 Architecture Cut: Plan
+
+Status: **In progress**
+Default branch: `main`
+Legacy archive branch: `archive/legacy-multi-version` (pinned at `6bcfd4e1`, preserving `1.7.10`, `1.21.1`, `26.1.2`, Java 8, and JNI)
+Target Minecraft version: `26.4.1` (latest stable, unobfuscated, JDK 25)
+
+## Goal
+
+Use the move to Minecraft `26.4.1` to remove five full problem classes before external modders lock onto the API:
+
+1. Java 8, JNI, `MVMAP`, reflection, and hand-rolled JVM bytecode emitters on an unobfuscated JDK 25 game.
+2. Dual SDKs (v1 and v2), 4-way hand-written opcode marshaling, and silent capability-denial failures.
+3. Ambient global events, manual `std.hot` mod-state boilerplate, and singleplayer-only APIs coupled behind one global runtime lock.
+4. Mod-specific hooks (JEI, Ender IO, Mekanism, Vessel, Bloodstream) and closed interop enums inside core.
+5. Heavy SDK kernel dependencies and temp-copy workspace staging caused by upstream Blood limitations.
+
+## Execution Rules
+
+- Commit and push directly to `main` after each verified milestone.
+- Fetch and rebase onto `origin/main` before every push so parallel sessions (including `26.4.1` support and issue fixes) merge cleanly.
+- Keep `main` compiling and passing targeted checks at every commit. No stubs, no silent fallbacks, no em dashes, no hardcoded local paths.
+- Use a private Blood `--db` directory per run.
+- Keep `.github/workflows/*.yml`, `host/src/build-core.ps1`, and `host/src/build-core.sh` on LF line endings.
+
+## Milestones
+
+### Phase 0: Archive and Plan
+- [x] **M0.1** Push `archive/legacy-multi-version` at `6bcfd4e1` so `1.7.10`, `1.21.1`, `26.1.2`, and Java 8/JNI remain preserved.
+- [x] **M0.2** Commit `plan.md` to `main`.
+
+### Phase 1: Thin JDK 25 Host for `26.4.1`
+- [ ] **M1.1 Drop Java 8, JNI, and legacy `1.7.10` / `1.21.1` adapters.**
+  - Delete `MinecraftAdapter17`, `Mc17PatchPlan`, `WorldIdMap17`, `MinecraftAdapter21`, `Mc21PatchPlan`, `VanillaChunkEntityAttrib21`, `JniNativeBackend`, and their dedicated test suites (`MinecraftAdapter17Test`, `MinecraftAdapter21Test`, `VanillaChunkEntityAttrib21Test`).
+  - Move `FfmNativeBackend` from `host/src/main/java25/` into `host/src/main/java/com/marrow/hostcore/`.
+  - Switch `host/src/build-core.ps1` and `host/src/build-core.sh` to `--release 25` only (remove `Multi-Release: true`, `--jni-only`, Java 8 fallback, and `MARROW_JAVA8_HOME`).
+  - Update `.github/workflows/ci.yml` `host-java` job to JDK 25 only (keep `host/probe` compatible with JDK 25).
+  - Fix remaining references in `HostCoreAgent`, `HostCoreRuntime`, `NativeBackend`, `Mc26PatchPlan`, and host tests, plus any JDK 25 `-Xlint:all -Werror` findings.
+  - Exit check: `host/src/build-core.ps1` builds and passes all remaining host suites and `--self-test` on JDK 25.
+- [ ] **M1.2 Add JDK 25 `java.lang.classfile` hooker.**
+  - Implement `ClassFileHooker.java` using the standard `java.lang.classfile.ClassFile` API (automatic `StackMapTable` generation, zero manual constant-pool or offset rewriting) with unit tests verifying `ClassFile.verify`.
+  - Migrate active `26.x` hooks onto `ClassFileHooker`, then delete `ClassFilePatcherV2` and `McptLowerer` once no callers remain.
+  - Exit check: `ClassFileHookerTest` passes and all active hook plans produce verified classfiles.
+- [ ] **M1.3 Direct-compiled `26.4.1` typed host adapter and proxies.**
+  - Rebase on `origin/main` first and merge with any parallel `26.4.1` work if it landed.
+  - Add `MC_26_4_1` to `packages/core/wire` and regenerate `HostAbi.java` via `marrow abi-gen`.
+  - Cache the SHA-1-verified official Mojang `26.4.1` `client.jar` (`c51ee711a01fe08367403248f57ab6be85b372ac`) and compile-only libraries outside git (`host/build/mc-cache/26.4.1/` or `MARROW_MC_JAR`).
+  - Build `com.marrow.mc264` with `javac --release 25` directly against `26.4.1`: plain typed `MarrowBlock`, `MarrowItem`, `MarrowBlockItem`, `MarrowPayload`, `Mc264Hooks` (via `ClassFileHooker`), and `Mc264Adapter`.
+  - Retire `ProxyBlockFactory`, `ProxyItemFactory`, `ProxyEntityFactory`, `MinecraftAdapter26`, `SymbolTable`, and `MVMAP` once `Mc264Adapter` reaches parity with the active host contract.
+  - Exit check: `com.marrow.mc264` compiles cleanly with zero reflection against `26.4.1`, passes `ClassFile.verify` on every hooked class in the real `26.4.1` JAR, and passes host tests.
+- [ ] **M1.4 Remove dead JNI exports from Blood and C shims.**
+  - Remove `packages/runtime/jni_exports.blood` and unused `Java_com_marrow_*` C11 JNI bridge code.
+  - Exit check: C11 strict syntax check passes and `runtime` checks/builds cleanly.
+
+### Phase 2: SDK v3 (Single, Schema-Generated, Fail-Loud, Side-Split)
+- [ ] **M2.1 Delete SDK v1 and unify on one clean service surface.**
+  - Remove legacy `Host`, `Ui`, `Gpu`, `World`, and `Data` services from `packages/sdk/lib.blood` and legacy `SimHost` (retain shared value types).
+  - Migrate `packages/runtime/layers.blood`, `examples/*`, `cli/cmd_new_check.blood`, and tests off SDK v1.
+  - Remove additive duplicates and signature mismatches: merge `tex_destroy` / `texture_delete`, align `player_selected_slot` to `u32`, drop `Core.cfg_get_str` in favor of `Save.cfg_get`, move client-only calls (`camera_pose`, `gui_screen_open`, `set_clipboard`, `send_chat`) out of `Core` into a `Client` service, and require explicit `player_id` on `player_pos`, `player_dim`, and `close_screen`.
+  - Rename `UiV2`, `GpuV2`, `DataV2`, and `SimHostV2` to `Ui`, `Gpu`, `Data`, and `SimHost`; bump `SDK_VERSION` to `3`.
+  - Exit check: `blood test` passes on `marrow` (SDK), `runtime`, and `examples/*`.
+- [ ] **M2.2 Fail loudly on denied or broken `.bmod` calls.**
+  - Stop swallowing `SVC_ERR_DENIED`, `SVC_ERR_UNKNOWN_OP`, and `SVC_ERR_BAD_ARG` into `0` / `false` / `0.0` in `packages/sdk/bmod_layers.blood`.
+  - Surface explicit error diagnostics / `SdkError` (trap or record and propagate on capability denial and ABI mismatch; return `Result` on recoverable host failures).
+  - Exit check: SDK and loader tests prove denied and unknown opcodes fail loudly instead of returning silent defaults.
+- [ ] **M2.3 Generate the entire SDK boundary from one schema.**
+  - Extend `packages/core/wire/abi_schema.blood` and `marrow abi-gen` to declare all SDK services, methods, types, side (`Common`, `Client`, `Server`), and capability bits.
+  - Generate `OP_*` tables, `vtable_proxy` codecs, `bmod_layers`, and `runtime` dispatch from the schema, enforced by `marrow abi-gen --check`.
+  - Provide direct typed `provide` wiring for fused `.clot` packs (zero byte-marshaling) and keep the versioned vtable strictly for standalone `.bmod`s.
+  - Exit check: `marrow abi-gen --check` passes with zero drift; SDK and runtime loader tests pass.
+- [ ] **M2.4 Typed runtime-owned mod state and typed event arguments.**
+  - Update `packages/core/manifest/codegen.blood` and `packages/sdk` so the generated entrypoint shim owns each mod's `State` (removing per-mod `std.hot.try_box_*` and `state_handle_get`/`set` boilerplate).
+  - Pass typed event structs into hooks and return `EventOutcome`, replacing ambient `Core.event_context()`, `Core.cancel_event()`, `Core.combat_info()`, and `WorldWrite.set_damage_out()`.
+  - Migrate `examples/*` to the typed state and event contract.
+  - Exit check: `manifest`, `sdk`, `runtime`, and `examples/*` tests pass; `marrow fuse` builds the examples cleanly.
+- [ ] **M2.5 Split `Client` and `Server` runtime instances.**
+  - Replace the single process-wide `g_mrt_lock` and global 64 KiB scratch buffer in `packages/runtime/c/rt_slot.c` with per-instance locks and buffers.
+  - Run `Client` and `Server` as independent runtime instances even in singleplayer, communicating only through `Net`.
+  - Exit check: C11 strict check and `runtime` concurrency/ring tests pass with independent client and server instances.
+
+### Phase 3: Evict Mod-Specific Hooks and Open Generic Contracts
+- [ ] **M3.1 Remove mod-specific constants from `VirtualPackV2`.**
+  - Delete hardcoded `enderio:*` and `mekanism:*` model/texture fallbacks from `VirtualPackV2.java`; move upstream-JAR asset normalization into `packages/agent/importer` at build time.
+  - Exit check: `VirtualPackV2Test` and `importer` tests pass; zero mod namespaces remain in `VirtualPackV2.java`.
+- [ ] **M3.2 Replace `VanillaJeiTransferBridge` and add stateful recipe hook.**
+  - Replace JEI-specific `marrow:jei_utility` / `JUT1` / `JUT2` code in `hostcore` with a generic server-side container slot-transfer contract.
+  - Add a first-class stateful / crafting-remainder recipe hook to the SDK so custom serializers do not stall in `VirtualPackV2.getRaw`.
+  - Exit check: host and SDK tests pass; zero `jei` references remain in `host/src/main`.
+- [ ] **M3.3 Open `PortBus` to namespaced resource domains.**
+  - Replace the closed 4-value `u8` `PORT_DOMAIN_*` enum with namespaced `u64` domain hashes, keeping well-known constants for `marrow:item`, `marrow:fluid`, `marrow:energy`, and `marrow:chemical`.
+  - Exit check: `sdk`, `world_mirror`, `runtime`, and `VanillaPortBusBridgeTest` pass, including a custom third-party domain test.
+- [ ] **M3.4 Evict `Vessel` and `Bloodstream` remnants from core.**
+  - Remove `packages/runtime/shader_drawer.blood` and the `bloodstream.host_drawer` string-flag IPC; replace `hud.hidden` config IPC with a typed `Client` call.
+  - Move `VesselMmdl2Exporter`, `VesselSectionCompileDelegate`, `ShaderGbufferBridge`, `ShaderShadowPassDriver`, `NativeShaderBridge`, and `packages/core/glsl` out of core behind a minimal `Renderpearl`-aligned RHI / host-extension contract.
+  - Exit check: zero `bloodstream` or `vessel` coupling remains in `host/src/main` or `packages/runtime`; host and runtime tests pass.
+- [ ] **M3.5 Shrink `packages/sdk` kernel and clarify `packages/game` surface.**
+  - Move minimal shared IDs (such as `EntityId`) into `prim` and remove `combat`, `ai`, `theme`, and `mesh` from `packages/sdk/package.blood`.
+  - Keep `packages/game/*` as opt-in libraries outside the core SDK ABI; audit zero-consumer packages (`thermo`, `world_pool`) against external `MarrowMC/*` repos before removing or relocating.
+  - Exit check: `marrow check .` passes with zero DAG violations and a smaller `packages/sdk` dependency set.
+
+### Phase 4: Upstream Blood Toolchain, E2E Probes, and Docs Sync
+- [ ] **M4.1 External workspace dependencies in Blood (`BLD-006`).**
+  - Open a PR on `anomalyco/blood` (or `anomalyco/blood-private`, whichever is canonical) to support external `path:` / package dependencies in `workspace.blood`.
+  - Once released, retire `stage_sdk_and_mods_workspace` temp-copy staging in `cli/util.blood`.
+- [ ] **M4.2 Safe `--cdylib` unload in Blood (`BLD-001`).**
+  - Open a PR upstream to unregister the runtime TLS destructor (`FlsFree` / `pthread_key_delete`) on library unload.
+- [ ] **M4.3 Live world probes (`BLK-028`) and docs sync.**
+  - Expose blocks, inventories, and ports in `GET /state` for live E2E assertions.
+  - Update `AGENTS.md`, `site/docs/specs/MARROW_ARCHITECTURE.md`, `README.md`, and `site/` guides to match JDK 25 `26.4.1` and SDK v3, then deploy `marrowmc.com`.
