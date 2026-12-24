@@ -242,7 +242,7 @@ export function HomePage() {
 
           <div className="home-stats-note">
             <span>
-              Offline measurements on Windows 11 and macOS ARM64 (fused pack.clot size pending).
+              Measured on Windows 11 x64 and macOS ARM64.
             </span>
             <Link href="/docs/vessel-and-aot-patching/" className="text-link">
               <span>Performance docs</span>

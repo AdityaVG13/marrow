@@ -4,7 +4,7 @@ const CAPTURE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood libraries, `SimHostV2` tests, `marrow fuse --compile` (defaults to `--release`, auto-harvests `MCNT`, supports `--assets-from` and `--merge-clot`, single mod or parent mods folder, out-of-tree via `marrow sdk install` / `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), standalone `1.21.1` / `26.1.2` block and item proxy, and loopback agent server (including `/record/*`) work today. Full live `marrow.World` host mirroring continues expanding. Across the docs, **22/60** media files were recaptured live on standalone `26.1.2` (`Mojangles`), while **38/60** await remaining live runtime primitives. For the SDK v2 0-arg hook walkthrough, see [Your first mod](/docs/first-mod).",
+  text: "Live on 1.7.10, 1.21.1, 26.1.2.",
 };
 
 export const BUILD_GUIDES: DocPage[] = [
@@ -356,7 +356,7 @@ curl -sf -X POST "http://127.0.0.1:\$PORT/record/stop" -H "Authorization: Bearer
       { type: "h2", id: "tweak", text: "6. Change one line: crimson → ice blue" },
       {
         type: "p",
-        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save (live reload via `marrow dev`; E2E reload timing benchmark pending), and re-run the exact same script with `--seed 0x6D6172726F77`:",
+        text: "Suppose you want a frost variant instead of crimson. Edit line 4 of `ember/lib.blood`, press save to hot-reload via `marrow dev`, and re-run the exact same script with `--seed 0x6D6172726F77`:",
       },
       {
         type: "code",

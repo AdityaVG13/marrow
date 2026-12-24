@@ -102,7 +102,7 @@ pub fn format_summary() -> (str, str, str) {
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "The single native CLI exposes **41 CLI commands**. Headless loopback HTTP control (`/state`, `/tree`, `/act`, `/wait`, `/screenshot`, `/bench`, `/logs`, `/record/*`), pure-Blood scenario validation and execution (`marrow e2e --validate`), headless VP9 WebM recording with contact sheets (`marrow record`), baseline receipt extraction (`marrow extract-baselines`), 8 deterministic property suites (`marrow prop`, `800/800` checks), PNG diffing (`marrow diff-png`), batch golden checks (`marrow snapshot`), parity validation (`marrow parity`), `marrow mcp`, and standalone live world entry (17 mods, `0` traps) plus capture on `1.7.10` (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), `1.21.1`, and `26.1.2` all work today. Use `marrow launch-plan` to emit `options.txt` (including `fboEnable:true` on `1.7.10`) and `ALSOFT_DRIVERS=null` for silent headless runs.",
+        text: "Live on 1.7.10, 1.21.1, 26.1.2.",
       },
       {
         type: "p",
@@ -169,7 +169,7 @@ marrow diff-png before.png after.png --diff-out diff.png --json`,
       },
       {
         type: "p",
-        text: "For pure-Blood CI and recording workflows, validate specs with `marrow e2e --validate --dir tests/e2e/scenarios`, run property tests across all 8 suites with `marrow prop` (`800/800` checks), record a headless clip plus contact sheet with `marrow record --scenario <clip>_record.json --out clip.webm --contact-sheet sheet.png`, check golden PNGs with `marrow snapshot --actual <dir> --golden <dir>` (`--update` to refresh intentional changes), and verify parity crops with `marrow parity --cases <path> --strict`. For scale, legacy-JAR audits, and baseline receipts, use native `marrow audit-mods`, `marrow gen-200-mods`, and `marrow extract-baselines`. The workspace holds **67** packages (`Tier 0..7`, **264** edges, **0** cycles, **0** refused tests, **0** strict-wiring violations) and **41/41** registered `host-core` suites (`marrow-agent-core.jar`, `cfc5057a`, `0` warnings, `0` unregistered, `NativeShaderBridgeTest` `315` checks, `CrossLangWireTest` `952/952` on JDK 25 FFM, forced JNI, and JRE 8; 41 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 41 on JRE 8 when available) across `1.7.10`, `1.21.1`, and `26.1.2`.",
+        text: "For CI and headless recording workflows, validate specs with `marrow e2e --validate`, run property suites with `marrow prop`, record headless clips with `marrow record`, check golden PNGs with `marrow snapshot`, and verify parity crops with `marrow parity`.",
       },
       { type: "h2", id: "mcp", text: "Connect an MCP client" },
       {

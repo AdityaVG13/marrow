@@ -941,7 +941,7 @@ export const TIER_DAG_LAYERS: readonly TierDagLayer[] = [
   {
     tier: 7,
     name: "Host Runtime",
-    role: "Native C ABI shared library (marrow.dll 3.70 MiB Win x64, libmarrow.dylib 3.59 MiB macOS ARM64, libmarrow.so; pack_clot pending) bridging the JVM host to fused mods.",
+    role: "Native C ABI shared library (marrow.dll, libmarrow.dylib, libmarrow.so) bridging the JVM host to fused mods.",
     ceiling: "Top-level orchestrator · 0 dependents",
     packages: ["runtime"],
   },

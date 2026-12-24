@@ -26,8 +26,8 @@ export const COMING_FROM_LOADERS: DocPage[] = [
       {
         type: "callout",
         tone: "status",
-        title: "Shipping today vs. actively finishing",
-        text: "The 11-service capability-split SDK v2 (**136 opcodes**), `marrow.SimHostV2` in-memory tests, `content.ContentPackBuilder`, `resource.Inventory`, `net`, `kit_vanilla`, `marrow fuse --compile` (defaulting to `--release`, auto-harvesting `MCNT`, with `--assets-from` and `--merge-clot`), and the unified multi-release `host-core` agent (`marrow-agent-core.jar`) across `1.7.10`, `1.21.1`, and `26.1.2` ship today. All 3 versions enter a real world live with 17 mods and `0` traps; full live `marrow.World` host mirroring and mod parity continue expanding.",
+        title: "Status",
+        text: "Live on 1.7.10, 1.21.1, 26.1.2.",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -727,13 +727,13 @@ marrow dev compass --game-dir ./run`,
       },
       {
         type: "p",
-        text: "Marrow attaches to unmodified vanilla `1.7.10` through the unified multi-release `host-core` agent (`marrow-agent-core.jar`, `--release 8` base) with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. Standalone `1.7.10` passes live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, clean exit `0`) and enters a real world live with 17 mods, `0` traps, and missing-texture `FileNotFoundException` counts cut `666 -> 26` in `all17-v3`, with all `26/26` lookups resolved in `e0a219b` and `all17-v4` (`34b5018`) confirming `0` live `FileNotFoundException`, `0` `WARN` entries, `0` `ERROR` entries, and `25` total log lines; after the Ender IO block expansion, `a1d67353` resolved all `34/34` newly added fallback textures in `VirtualPackV2` and filtered `5` missing `.ogg` `sounds.json` entries (verified `34/34 ok` against `all17-v6-1.7.10.clot`; live `all18-v7` re-verification running). One Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2` without maintaining separate Java 8 and Java 25 branches.",
+        text: "Marrow attaches directly to unmodified vanilla `1.7.10` on Java 8 through `marrow-agent-core.jar` with zero Forge, zero ASM, zero Mixin, and zero LWJGL3ify. One Blood codebase targets `1.7.10`, `1.21.1`, and `26.1.2`.",
       },
       {
         type: "callout",
         tone: "status",
-        title: "1.7.10 standalone host status",
-        text: "The unified multi-release `host-core` build (`host/src/`) compiles `marrow-bridge-core.jar` (`--release 8`) and `marrow-agent-core.jar` (`--release 8` base for Java 8 JNI + LWJGL 2, plus `META-INF/versions/25` FFM overlay) and passes **41/41** registered `host-core` suites (`0` unregistered, `0` warnings, `cfc5057a`, registering `NativeShaderBridgeTest` `315` checks alongside `ProxyEntityFactoryTest` `183/183`, `VesselLightSimTest` `260/260`, `VesselServerAccelTest` `583/583`, and `CrossLangWireTest` `952/952` on JDK 25 FFM, forced JNI, and JRE 8; 41 on JDK 25 with `0` `sun.misc.Unsafe` warnings, 3 repeated with forced JNI, 41 on JRE 8 when available). **Standalone `1.7.10` host is live (`10/10` cold-start `200 OK`, `fboEnable:true`) and enters a real world with 17 mods, `0` traps, and `FileNotFoundException` counts cut `666 -> 26` in `all17-v3`, all `26/26` lookups resolved in `e0a219b`, `all17-v4` (`34b5018`) confirming `0` live `FileNotFoundException`, and `a1d67353` resolving all `34/34` newly added Ender IO block fallback textures plus filtering `5` missing `.ogg` `sounds.json` entries in `VirtualPackV2` (verified `34/34 ok` against `all17-v6-1.7.10.clot`; live `all18-v7` re-verification running).** Attach it with a single `-javaagent:` and `-Xss8m` via `marrow install --prism <dir> --mc 1.7.10`.",
+        title: "Status",
+        text: "Live on vanilla 1.7.10 (Java 8).",
       },
       { type: "h2", id: "at-a-glance", text: "At a glance" },
       {
@@ -1341,7 +1341,7 @@ test "overworld_min_y handles 1.7.10 and modern versions" {
       { type: "h2", id: "one-manifest", text: "5. One manifest for all three versions" },
       {
         type: "p",
-        text: "List every target Minecraft version in `marrow.blood` and fuse once. All three versions share the unified `host-core` agent (`marrow-agent-core.jar`): `1.21.1` and `26.1.2` run on the Java 25 FFM overlay, and `1.7.10` runs on the `--release 8` JNI base with `10/10` cold-start `200 OK` captures and live world entry with 17 mods and `0` traps (`FileNotFoundException` `666 -> 26` in `all17-v3`, `26/26` lookups resolved in `e0a219b`, `0` live `FileNotFoundException` in `all17-v4` at `34b5018`, and `a1d67353` resolving all `34/34` newly added Ender IO block fallback textures plus filtering `5` missing `.ogg` `sounds.json` entries in `VirtualPackV2` [verified `34/34 ok` against `all17-v6-1.7.10.clot`; live `all18-v7` re-verification running]; remaining mod parity continues expanding).",
+        text: "List every target Minecraft version in `marrow.blood` and fuse per target version. All three versions share `marrow-agent-core.jar` (Java 8 JNI on `1.7.10`, Java 21 JNI or Java 25 FFM on `1.21.1` and `26.1.2`).",
       },
       {
         type: "code",

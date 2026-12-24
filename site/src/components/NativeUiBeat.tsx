@@ -26,10 +26,7 @@ export function NativeUiBeat() {
       />
 
       <p className="hero-caption">
-        Integer-snapped light stone and dark slate panels using Minecraft&apos;s own
-        ascii.png, nonlatin_european.png, and default.json from the active ResourceManager or
-        running JAR (no fake fallback font). Static sample timings are shown inside the inspector
-        drawer.
+        Integer-snapped light stone and dark slate panels rendered with Minecraft&apos;s native fonts.
       </p>
     </div>
   );

@@ -15,8 +15,8 @@ const BENCH_TABS: readonly { id: BenchTab; label: string }[] = [
 ];
 
 const SHADER_PACK_TABS: readonly { id: ShaderPackId; label: string; note: string }[] = [
-  { id: "bsl", label: "BSL v10.1.1", note: "Volumetric clouds · MAE 0.0372 vs Iris" },
-  { id: "makeup", label: "MakeUp 9.6b", note: "Shadows and clouds · MAE 0.0424 vs Iris" },
+  { id: "bsl", label: "BSL v10.1.1", note: "Volumetric clouds · MAE 0.0266 vs Iris" },
+  { id: "makeup", label: "MakeUp 9.6b", note: "Shadows and clouds · MAE 0.0526 vs Iris" },
 ];
 
 const SHADED_MAX_FPS = Math.max(...M4_SHADED_BENCH.map((p) => Math.max(p.irisFps, p.marrowFps)));

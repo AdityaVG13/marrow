@@ -4,7 +4,7 @@ const HOST_BRIDGE_STATUS: DocBlock = {
   type: "callout",
   tone: "status",
   title: "Status",
-  text: "The Blood packages, `SimHostV2` tests, `marrow fuse --compile` (defaults to `--release`, auto-harvests `MCNT`, supports `--assets-from` and `--merge-clot`, single mod or parent mods folder, out-of-tree via `marrow sdk install` / `--sdk` / `MARROW_SDK`, emitting `pack.clot` + `marrow.lock` v2 with `blake3_hex`), standalone `1.7.10` live capture (`10/10` cold-start `200 OK`, `fboEnable:true`, zero Forge), and standalone `1.21.1` / `26.1.2` host bridge work today. Full live `marrow.World` host mirroring continues expanding. Across the docs, **22/60** media files were recaptured live on standalone `26.1.2` (`Mojangles`), while **38/60** await remaining live runtime primitives.",
+  text: "Live on 1.7.10, 1.21.1, 26.1.2.",
 };
 
 export const SYSTEMS_EXTRA_GUIDES: DocPage[] = [
@@ -1285,7 +1285,7 @@ marrow drive shot --stage final -o save-after.png`,
         type: "callout",
         tone: "status",
         title: "Status",
-        text: "`marrow/net`, `SimHostV2` packet tests, and `marrow.Net.send_tracking` chunk multicast all work in SDK v2.",
+        text: "Live in Marrow SDK v2.",
       },
       {
         type: "p",

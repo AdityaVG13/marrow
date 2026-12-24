@@ -7096,7 +7096,7 @@ public final class ShaderGbufferBridge {
             boolean isDay = sa < 0.5f;
             float sha = toShadowAngle(sa);
             double orbitRad = (double) sa * 2.0 * Math.PI;
-            double rotRad = Float.isFinite(sunPathRotationDeg) ? Math.toRadians(sunPathRotationDeg) : 0.0;
+            double rotRad = Float.isFinite(sunPathRotationDeg) ? Math.toRadians(-sunPathRotationDeg) : 0.0;
             double sx0 = Math.cos(orbitRad) * 100.0;
             double sy0 = Math.sin(orbitRad) * 100.0;
             double sy = sy0 * Math.cos(rotRad);
@@ -7143,7 +7143,7 @@ public final class ShaderGbufferBridge {
             this.shadowAngle = sha;
 
             double orbitRad = (double) sha * 2.0 * Math.PI;
-            double rotRad = Float.isFinite(sunPathRotationDeg) ? Math.toRadians(sunPathRotationDeg) : 0.0;
+            double rotRad = Float.isFinite(sunPathRotationDeg) ? Math.toRadians(-sunPathRotationDeg) : 0.0;
             double ca = Math.cos(orbitRad);
             double sn = Math.sin(orbitRad);
             double cr = Math.cos(rotRad);

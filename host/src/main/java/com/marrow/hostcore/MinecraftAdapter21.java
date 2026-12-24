@@ -582,12 +582,16 @@ public final class MinecraftAdapter21
             if (inShadowPass || (gb != null && gb.isInShadowPass())) {
                 return;
             }
-            if (gb != null && gb.isEnabled()) {
+            boolean gbEnabled = gb != null && gb.isEnabled();
+            if (gbEnabled) {
                 syncWorldMatrices(modelView, projection);
                 runtime.flushRenderToHostFrame();
                 runtime.syncShaderUniforms();
             }
             maybeRunShadowPass(levelRenderer, camX, camY, camZ, modelView, projection);
+            if (gbEnabled) {
+                runtime.syncShaderUniforms();
+            }
         }
     };
     private final Object vesselLock = new Object();
@@ -1777,8 +1781,15 @@ public final class MinecraftAdapter21
             runtime.flushRenderToHostFrame();
             runtime.syncShaderUniforms();
         }
-        if (!isShadow) {
+        if (isShadow) {
+            if (gbEnabled) {
+                runtime.syncShaderUniforms();
+            }
+        } else {
             maybeRunShadowPass(levelRenderer, camX, camY, camZ, frustumMat, projMat);
+            if (gbEnabled) {
+                runtime.syncShaderUniforms();
+            }
         }
         if (shaderActive && !shadedMdi) {
             return false;
@@ -7126,6 +7137,16 @@ public final class MinecraftAdapter21
             return hwa.handleTeleport(srv, flags, payload, offset, length);
         }
         if (srv != null && !isSameServerThread(hnd, srv) && srv instanceof Executor) {
+            if (cmd.playerId == 0 && hnd != null && hnd.gMcPlayer != null && minecraftInstance != null) {
+                try {
+                    Object localPlayer = hnd.gMcPlayer.invoke(minecraftInstance);
+                    hwa.snapClientPlayerImmediate(srv, localPlayer, cmd);
+                } catch (Throwable t) {
+                    if (t instanceof VirtualMachineError) {
+                        throw (VirtualMachineError) t;
+                    }
+                }
+            }
             runOnServer(hnd, srv, new Runnable() {
                 @Override
                 public void run() {

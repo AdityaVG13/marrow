@@ -3232,6 +3232,9 @@ public final class HostWorldActions {
                     ? tryInvokeTeleport8Then6(sh, player, targetLevel, x, y, z, yaw, pitch)
                     : tryInvokeTeleport6Then8(sh, player, targetLevel, x, y, z, yaw, pitch);
             if (tpResult != null) {
+                if (tpResult.booleanValue()) {
+                    zeroEntityMotion(sh, player);
+                }
                 return tpResult.booleanValue();
             }
         }
@@ -3250,6 +3253,7 @@ public final class HostWorldActions {
                 if (sh.entitySetYHeadRot != null) {
                     sh.entitySetYHeadRot.invoke(player, yaw);
                 }
+                zeroEntityMotion(sh, player);
                 return true;
             } catch (Throwable t) {
                 recordThrowable("HWA_TP_CONN_ERR", "ServerGamePacketListenerImpl.teleport", t);
@@ -3262,6 +3266,7 @@ public final class HostWorldActions {
                 if (sh.entitySetYHeadRot != null) {
                     sh.entitySetYHeadRot.invoke(player, yaw);
                 }
+                zeroEntityMotion(sh, player);
                 return true;
             } catch (Throwable t) {
                 recordThrowable("HWA_TP_ABSMOVE_ERR", "Entity.absMoveTo", t);
@@ -3292,6 +3297,70 @@ public final class HostWorldActions {
             return invokeTeleport6(sh.playerTeleport6, player, level, x, y, z, yaw, pitch);
         }
         return null;
+    }
+
+    /**
+     * Immediately snaps a singleplayer client {@code LocalPlayer} (and its previous-tick
+     * interpolation fields {@code xo/yo/zo/xOld/yOld/zOld/yRotO/xRotO}) on the render thread
+     * before the authoritative server {@link #handleTeleport} task runs, eliminating 20 Hz
+     * Netty round-trip jitter and gravity sag during {@code camera_sweep} recordings.
+     */
+    public void snapClientPlayerImmediate(Object serverOrContext, Object clientPlayer, TeleportCommand cmd) {
+        if (clientPlayer == null || cmd == null) {
+            return;
+        }
+        if (!Double.isFinite(cmd.x) || !Double.isFinite(cmd.y) || !Double.isFinite(cmd.z)
+                || !Float.isFinite(cmd.yaw) || !Float.isFinite(cmd.pitch)) {
+            return;
+        }
+        ServerHandles sh = ensureServerHandles(serverOrContext != null ? serverOrContext : clientPlayer);
+        if (sh == null || sh.entityAbsMoveTo == null) {
+            return;
+        }
+        Object clientLevel = invokeObj0(sh.entityLevel, clientPlayer, "Entity.level");
+        if (clientLevel != null) {
+            Integer curDim = readDimensionIdOrNull(sh, clientLevel);
+            if (curDim != null && curDim.intValue() != cmd.dim) {
+                return;
+            }
+        }
+        float pitch = Math.max(-90.0f, Math.min(90.0f, cmd.pitch));
+        try {
+            sh.entityAbsMoveTo.invoke(clientPlayer, cmd.x, cmd.y, cmd.z, cmd.yaw, pitch);
+            if (sh.entitySetYHeadRot != null) {
+                sh.entitySetYHeadRot.invoke(clientPlayer, cmd.yaw);
+            }
+            zeroEntityMotion(sh, clientPlayer);
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
+    }
+
+    private void zeroEntityMotion(ServerHandles sh, Object entity) {
+        if (sh == null || entity == null) {
+            return;
+        }
+        try {
+            if (sh.entitySetDeltaMovement != null) {
+                sh.entitySetDeltaMovement.invoke(entity, 0.0d, 0.0d, 0.0d);
+            } else {
+                if (sh.entityMotionXSet != null) {
+                    sh.entityMotionXSet.invoke(entity, 0.0d);
+                }
+                if (sh.entityMotionYSet != null) {
+                    sh.entityMotionYSet.invoke(entity, 0.0d);
+                }
+                if (sh.entityMotionZSet != null) {
+                    sh.entityMotionZSet.invoke(entity, 0.0d);
+                }
+            }
+        } catch (Throwable t) {
+            if (t instanceof VirtualMachineError) {
+                throw (VirtualMachineError) t;
+            }
+        }
     }
 
     private Boolean invokeTeleport6(

@@ -2666,6 +2666,9 @@ public final class MinecraftAdapter26
             runtime.syncShaderUniforms();
         }
         maybeRunShadowPass(sections, sampler);
+        if (gbEnabled) {
+            runtime.syncShaderUniforms();
+        }
         // External .zip shaderpack bypass when G-buffer MDI is not handling geometry; native Tier-A (1..999) uses Vessel MDI.
         if (gbEnabled || runtime.isExternalZipShaderActive()) {
             return false;

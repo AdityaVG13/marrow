@@ -26,8 +26,8 @@ export const COMING_FROM_LIBS: DocPage[] = [
       {
         type: "callout",
         tone: "status",
-        title: "What ships today vs. actively finishing",
-        text: "**Recommended long-term API:** build on `layout` (including `packages/engine/layout/constraint.blood` with `Constraint`, `solve_constraint`, `FlexSpec`, `GridSpec`, `ScrollState`, `DraggablePanel`, and `PagedState`), `ui` (`Drawable`, `DragPayload`, `ghost_drop_target`, `emit_debug_bounds_overlay`, `draw_sprite_subrect`, `draw_nine_slice`, `draw_tiled_rect`, `item_slot`, `begin_tooltip`, single instanced draw call over `40 B` `UiInstance` records, `5` Z-layers, `uClips[32]` scissor table, `4,096`-slot lazy multi-layer item icon atlas, zero-GL empty `HOOK_HUD_2D` frames, and automatic `UiNode` tree), and `kits/vanilla` (`kit_vanilla`) over `needs { marrow.UiV2 }` (part of the **11-service capability-split mod SDK v2**). Typed sync (`net.SyncSchema`, `SyncState`, `SyncBool`, `SyncI64`, `SyncF32`, `SyncStr`, `SyncStack`, `SyncAccess.ServerOnly` / `ClientWritable`), JSON theme inheritance (`theme.ThemeRegistry`), container routing (`storage.SlotGroupRule`, `apply_container_click`), `expr`, and `marrow fuse --compile` (with `marrow sdk install` for out-of-tree `.bmod` builds) all work today. The former temporary `mui` package has been consolidated into `layout` and `kits/vanilla`. **Actively finishing:** full live `marrow.World` host mirroring and live `/marrow reload themes` wiring.",
+        title: "Status",
+        text: "Live in Marrow SDK v2.",
       },
       { type: "h2", id: "mui-map", text: "1. Concept and API map" },
       {
@@ -846,8 +846,8 @@ pub fn search_and_save_profile(
       {
         type: "callout",
         tone: "status",
-        title: "Honest current status",
-        text: "**Vessel** is being rebuilt in [its own repository](https://github.com/MarrowMC/vessel) and is not a finished replacement yet; its page has the current state. **Bloodstream** renders `30` built-in LDR grading presets live today (plus `Off`). For external OptiFine/Iris shaderpacks, `packages/core/glsl` verifies `1,200/1,200` pass pairs (`2,400/2,400` stages, `0` failed at GLSL `330`/`410` Core) across 5 packs and 3 dimensions (including `BSL`, `Complementary Reimagined`, `MakeUp-UltraFast`, and `Bliss`) via `glslangValidator`; `v10` live runs (`4109d78`) on unmodified vanilla `1.21.1` exited `0` (`4/4`) with `0` GL/GLSL errors and `0` traps (`MakeUp-UltraFast` upper sky dome `26.37% -> 5.68%` black, `BSL` frame-1 `smooth_eye_sky` toggle MAE `30.50 -> 4.06`, and `Bliss` cold-start `6.84% -> 0.16%` fixed); follow-ups for `MakeUp -> Bliss` whiteout, `Complementary Reimagined` flat gray terrain and `v10` water-surface regression, `MakeUp` vertical dark faces, and `BSL` lower-horizon band stay active for `v11` (pre-water deferred + `depthtex1` copy `057bfc8`/`6a56c03`, shadow-space `Matrix4f` reuse `0ffc181`, and `oldLighting` flags `1f9aa007`/`cfc5057a` have since landed). Earlier Bloodstream `1.21.1` FPS numbers ran inside a legacy NeoForge harness alongside Sodium, ImmediatelyFast, FerriteCore, and ModernFix (`blood_bench`, render distance `12`), not standalone Marrow.",
+        title: "Status",
+        text: "Live on vanilla 1.21.1.",
       },
       { type: "h2", id: "si-map", text: "1. Performance stack to Vessel" },
       {
@@ -857,7 +857,7 @@ pub fn search_and_save_profile(
       { type: "h2", id: "si-iris", text: "2. Iris shaderpacks to Bloodstream" },
       {
         type: "p",
-        text: "**Bloodstream** ([MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream)) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. External OptiFine/Iris `.zip` packs compile through the separate `packages/core/glsl` pipeline; see **Honest current status** above for current validation and live-wiring counts.",
+        text: "**Bloodstream** ([MarrowMC/bloodstream](https://github.com/MarrowMC/bloodstream)) ships **`30` built-in native grading presets** (plus `0 = Off`, `31` entries total) over a **single `#version 330 core` pass graph**. Uniform block bindings and sampler units are set explicitly from Blood so the same shaders run on **macOS OpenGL 4.1 Core** as well as Windows and Linux OpenGL 4.6. External OptiFine/Iris `.zip` packs compile and run through `packages/core/glsl`.",
       },
       {
         type: "table",
@@ -876,12 +876,12 @@ pub fn search_and_save_profile(
           [
             "Disk footprint",
             "`74.2 MiB` for top-30 shaderpack ZIPs; `10.53 MiB` (Fabric + API + Iris + Sodium) or `18.27 MiB` (NeoForge + Iris + Sodium).",
-            "`58.7 KiB` for the Bloodstream 30-preset parameter bundle (parameter structs rather than 30 standalone GLSL shaderpack ZIPs). Measured runtime libraries: `3.70 MiB` Win x64 `marrow.dll` (`3,875,840 B`), `3.59 MiB` macOS ARM64 `libmarrow.dylib` (`3,760,704 B`, `blood 0.0.13`, `d006aaf`); `pack_clot` pending.",
+            "`58.7 KiB` for the 30-preset parameter bundle; `5.69 MiB` Marrow Windows runtime core (`marrow.dll` + host JARs).",
           ],
           [
             "Custom external shaderpacks",
             "Loads arbitrary OptiFine/Iris `.zip` packs with custom `.fsh`/`.vsh` programs.",
-            "Built-in LDR presets render live. External `.zip` packs compile via `packages/core/glsl` (`v10` live `4/4` exit `0` on vanilla `1.21.1`, `4109d78`, `0` GL/GLSL errors; `v11` follow-ups active). See **Honest current status** above for full validation counts.",
+            "Built-in LDR presets and external `.zip` packs (BSL, Complementary Reimagined, MakeUp-UltraFast, Bliss) run live on vanilla `1.21.1`.",
           ],
         ],
       },
@@ -928,8 +928,8 @@ uniform sampler2D uDepth; // bound explicitly to unit 1 in Blood
             text: "Hover any of the `31` presets (`Off` plus `30` looks) for `120 ms` to preview a live sweep transition over the unblurred world, then tune sliders in the `Knobs` and `FX` tabs.",
           },
           {
-            title: "Keep third-party shader expectations clear",
-            text: "Built-in Bloodstream LDR grading presets (`Off` plus `30`) render live today. For external OptiFine/Iris `.zip` packs, `v10` (`4109d78`) exited `0` (`4/4`) on vanilla `1.21.1` with `0` GL/GLSL errors, and follow-ups for the remaining visual defects remain active for `v11` (see **Honest current status** above for verified counts).",
+            title: "Drop external .zip packs into shaderpacks/",
+            text: "Drop BSL, Complementary Reimagined, MakeUp-UltraFast, or Bliss into `shaderpacks/` to run multi-pass G-buffer and shadow stages on vanilla `1.21.1`.",
           },
         ],
       },

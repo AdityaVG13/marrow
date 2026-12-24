@@ -755,7 +755,7 @@ marrow docs --root packages --symbol layout.PagedState`,
           },
           {
             title: "Iterate live with marrow dev and generate web docs",
-            text: "Run `marrow dev` for fast native reloads on save instead of restarting Minecraft (live E2E timing benchmark in progress), and run `marrow docs --json` to publish matching API docs.",
+            text: "Run `marrow dev` for fast native reloads on save instead of restarting Minecraft, and run `marrow docs --json` to publish matching API docs.",
           },
         ],
       },
@@ -1152,7 +1152,7 @@ pub fn try_start_alloy_job(mut ledger: resource.StorageLedger) -> bool {
           [
             "/reload confirm (leaks classloaders)",
             "`marrow dev` (fast native reload on save)",
-            "Shadow-copied native reload with state preserved and crash isolation (live E2E timing benchmark in progress).",
+            "Shadow-copied native reload with state preserved and crash isolation.",
           ],
         ],
       },

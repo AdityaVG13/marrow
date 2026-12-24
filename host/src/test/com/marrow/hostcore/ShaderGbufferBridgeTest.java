@@ -490,6 +490,13 @@ public final class ShaderGbufferBridgeTest {
         checkNear(-100.0f, u.sunPosition[1], 1.0e-4f, "night sun y");
         checkNear(100.0f, u.moonPosition[1], 1.0e-4f, "night moon y");
         checkNear(u.moonPosition[1], u.shadowLightPosition[1], 1.0e-4f, "night shadowLight == moon");
+
+        // OptiFine/Iris sunPathRotation=-40 deg at dayTime=4500 (sunAngle=0.1875) tilts sun toward +Z (South).
+        u.reset();
+        u.computeCelestialPositions(0.1875f, -40.0f);
+        u.computeShadowMatrices(0.1875f, -40.0f, 160.0f, 2.0f);
+        check(u.sunPosition[2] > 50.0f, "negative sunPathRotation tilts daytime sun to +Z (South)");
+        checkNear(u.sunPosition[2] / 100.0f, u.shadowModelView[10], 1.0e-4f, "shadowMV +Z light row matches sunPosition.z");
     }
 
     private static float[] projectShadowWorldPoint(ShaderFrameUniforms u, double px, double py, double pz) {

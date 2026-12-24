@@ -487,7 +487,27 @@ public final class HostCoreRuntime {
     private final int[] shaderStageFbosScratch = new int[HostAbi.SHADER_STAGE_FBOS_COUNT];
     private final int[] lastShaderStageFbos = new int[HostAbi.SHADER_STAGE_FBOS_COUNT];
     private boolean hasShaderStageFbos;
+    static final long QUERY_SHADER_SHADOW_CFG = 18L;
+    static final int SHADER_SHADOW_CFG_BYTES = 12;
+    private static final float FIXED_SHADER_FRAME_TIME_SEC = parseFixedShaderFrameTimeSec();
+
+    private static float parseFixedShaderFrameTimeSec() {
+        String raw = System.getProperty("marrow.shader.fixedFrameTimeSec");
+        if (raw == null || raw.trim().isEmpty()) {
+            return -1.0f;
+        }
+        try {
+            double v = Double.parseDouble(raw.trim());
+            if (Double.isFinite(v) && v >= 0.0d) {
+                double wrapped = v - Math.floor(v / 3600.0d) * 3600.0d;
+                return (float) wrapped;
+            }
+        } catch (NumberFormatException ignored) {
+        }
+        return -1.0f;
+    }
     private final byte[] shaderPackMetaBytesScratch = new byte[HostAbi.SHADER_PACK_META_BYTES];
+    private final byte[] shaderShadowCfgBytesScratch = new byte[SHADER_SHADOW_CFG_BYTES];
     private long lastShaderPackMetaApplyCount = Long.MIN_VALUE;
     private boolean hasShaderPackMeta;
     private volatile int packWaterEntityId;
@@ -524,6 +544,7 @@ public final class HostCoreRuntime {
      * Lock order: {@code eventContextLock} / {@code this} -> {@code chunkIngestConsumerLock} -> {@code chunkIngestLock}.
      */
     private final Object chunkIngestConsumerLock = new Object();
+    private final Object serverCmdDrainLock = new Object();
     private final Object chunkIngestLock = new Object();
     private volatile OffHeapRegion chunkIngestRing;
     private volatile boolean pendingWorldLoadChunkIngest;
@@ -3718,6 +3739,9 @@ public final class HostCoreRuntime {
             dispatchClientHookWithDimension(HostAbi.HOOK_NET_S2C);
         }
         drainClientCommands();
+        if (!dedicatedServer) {
+            drainServerCommands();
+        }
         drainSoundQueueIfPlayerAttached(mc);
         return out;
     }
@@ -5067,8 +5091,14 @@ public final class HostCoreRuntime {
         return true;
     }
 
-    /** Drains pending commands from {@code rings.serverCmd} (server thread only). */
+    /** Drains pending commands from {@code rings.serverCmd} (serialized via {@code serverCmdDrainLock}). */
     public int drainServerCommands() {
+        synchronized (serverCmdDrainLock) {
+            return drainServerCommandsLocked();
+        }
+    }
+
+    private int drainServerCommandsLocked() {
         int processed = 0;
         boolean rootDrain = (serverCmdDrainDepth == 0);
         serverCmdDrainDepth++;
@@ -6252,6 +6282,9 @@ public final class HostCoreRuntime {
                 } else {
                     gbufferBridge.beginFrame();
                 }
+                if (FIXED_SHADER_FRAME_TIME_SEC >= 0.0f) {
+                    gbufferBridge.getUniforms().frameTimeCounter = FIXED_SHADER_FRAME_TIME_SEC;
+                }
             } finally {
                 syncGbufferInterceptActive();
             }
@@ -6381,6 +6414,7 @@ public final class HostCoreRuntime {
             ensureOffHeapAddressesBound();
         }
         long rc;
+        long rcShadowCfg = 0L;
         synchronized (queryLock) {
             if (queryBuf.address() == 0L || queryBuf.byteSize() < HostAbi.SHADER_PACK_META_BYTES) {
                 return false;
@@ -6390,6 +6424,12 @@ public final class HostCoreRuntime {
             if (rc == HostAbi.SHADER_PACK_META_BYTES) {
                 backend.acquireFence();
                 queryBuf.getBytes(0L, shaderPackMetaBytesScratch, 0, HostAbi.SHADER_PACK_META_BYTES);
+                rcShadowCfg = backend.query(
+                    QUERY_SHADER_SHADOW_CFG, 0L, queryBuf.address(), SHADER_SHADOW_CFG_BYTES);
+                if (rcShadowCfg == SHADER_SHADOW_CFG_BYTES) {
+                    backend.acquireFence();
+                    queryBuf.getBytes(0L, shaderShadowCfgBytesScratch, 0, SHADER_SHADOW_CFG_BYTES);
+                }
             }
         }
         lastShaderPackMetaApplyCount = applyCount;
@@ -6399,6 +6439,10 @@ public final class HostCoreRuntime {
             blockMapEpoch = 0;
             packBlockRuleCount = 0;
             gbufferBridge.setPackWaterEntityId(0);
+            gbufferBridge.configureShadow(
+                0.0f,
+                ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE,
+                ShaderGbufferBridge.DEFAULT_SHADOW_INTERVAL_SIZE);
             blockEntityLutQueried = false;
             blockEntityLutQueriedEpoch = 0;
             clearBlockEntityLutLocked();
@@ -6423,6 +6467,19 @@ public final class HostCoreRuntime {
         int nextRules = Math.max(0, Xxh64.le32(shaderPackMetaBytesScratch, 12));
         packBlockRuleCount = nextRules;
         gbufferBridge.setPackWaterEntityId(packWaterEntityId);
+        if (rcShadowCfg == SHADER_SHADOW_CFG_BYTES) {
+            float sunRot = Float.intBitsToFloat(Xxh64.le32(shaderShadowCfgBytesScratch, 0));
+            float shDist = Float.intBitsToFloat(Xxh64.le32(shaderShadowCfgBytesScratch, 4));
+            float shInt = Float.intBitsToFloat(Xxh64.le32(shaderShadowCfgBytesScratch, 8));
+            float safeRot = Float.isFinite(sunRot) ? sunRot : 0.0f;
+            float safeDist = (Float.isFinite(shDist) && shDist > 0.0f)
+                ? shDist
+                : ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE;
+            float safeInt = (Float.isFinite(shInt) && shInt >= 0.0f)
+                ? shInt
+                : ShaderGbufferBridge.DEFAULT_SHADOW_INTERVAL_SIZE;
+            gbufferBridge.configureShadow(safeRot, safeDist, safeInt);
+        }
         hasShaderPackMeta = true;
         boolean shouldQueryLut = !blockEntityLutQueried
             || nextEpoch != blockEntityLutQueriedEpoch
@@ -6576,6 +6633,10 @@ public final class HostCoreRuntime {
         blockMapEpoch = 0;
         packBlockRuleCount = 0;
         gbufferBridge.setPackWaterEntityId(0);
+        gbufferBridge.configureShadow(
+            0.0f,
+            ShaderGbufferBridge.DEFAULT_SHADOW_DISTANCE,
+            ShaderGbufferBridge.DEFAULT_SHADOW_INTERVAL_SIZE);
         hasShaderPackMeta = false;
         lastShaderPackMetaApplyCount = Long.MIN_VALUE;
         blockEntityLutQueried = false;
@@ -6787,7 +6848,7 @@ public final class HostCoreRuntime {
             } else {
                 sunAngle = (float) ((double) dayRem / 24000.0d);
             }
-            u.computeCelestialPositions(sunAngle, 0.0f);
+            u.computeCelestialPositions(sunAngle, gbufferBridge.getSunPathRotationDeg());
 
             long frameIdx = frame.getLong(HostAbi.HF_FRAME_INDEX);
             if (frameIdx > 0L) {
@@ -6795,7 +6856,9 @@ public final class HostCoreRuntime {
             }
             long vns = frame.getLong(HostAbi.HF_VIRTUAL_TIME_NS);
             long tns = vns > 0L ? vns : ((dtSec <= 0.0f && u.frameTimeCounter == 0.0f) ? frame.getLong(HostAbi.HF_WALL_TIME_NS) : 0L);
-            if (tns > 0L) {
+            if (FIXED_SHADER_FRAME_TIME_SEC >= 0.0f) {
+                u.frameTimeCounter = FIXED_SHADER_FRAME_TIME_SEC;
+            } else if (tns > 0L) {
                 double secs = (double) tns * 1.0e-9d;
                 double wrapped = secs - Math.floor(secs / 3600.0d) * 3600.0d;
                 u.frameTimeCounter = (float) wrapped;
